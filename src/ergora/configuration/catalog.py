@@ -181,6 +181,10 @@ def _agent_route_label(binding: object) -> str:
 
 def _require_agent_effort(binding: dict, effort_field: str, supported: tuple[str, ...], floor: str) -> None:
     effort = binding.get(effort_field)
+    if effort is None and binding.get("tool") == "antigravity-cli" and isinstance(binding.get("model"), str):
+        info = antigravity_model_effort_info(binding["model"])
+        if info is not None:
+            effort = info[0]
     if effort not in supported or supported.index(effort) < supported.index(floor):
         raise ValueError(
             f"Agent invocation got {effort!r} on {_agent_route_label(binding)}, requires {effort_field} at least {floor}"

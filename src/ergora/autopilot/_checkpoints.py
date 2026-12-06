@@ -504,6 +504,88 @@ def _end_failed_round(ctx, run, reason):
     return _store.save_run_state(ctx.run_dir, run)
 
 
+_MAX_REVIEWER_FEEDBACK_EXCERPT_CHARS = 4_096
+_MAX_TOTAL_REVIEWER_FEEDBACK_CHARS = 8_192
+
+
+def _verified_reviewer_excerpt(ctx: ExecContext, run: dict[str, Any], leaf: dict[str, Any]) -> str | None:
+    path = leaf["path"]
+    node = run["node_states"].get(path)
+    if isinstance(node, dict) and node.get("status") == "completed":
+        synthetic = _store.live_runner_outcome(ctx, run, path)
+        if synthetic is not None:
+            return synthetic.response_excerpt
+    try:
+        verified = _receipts.verify_leaf(ctx.state, run, leaf)
+    except (ValueError, OSError):
+        return None
+    _, _, excerpt = _agent_receipts.extract_structured_fields(verified.document, leaf["role"])
+    return excerpt
+
+
+def _clip_feedback_text(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    marker = "\n[truncated]"
+    if limit <= len(marker):
+        return text[:limit]
+    return text[: limit - len(marker)] + marker
+
+
+def _reviewer_rejection_notes(
+    ctx: ExecContext,
+    run: dict[str, Any],
+    leaves: Sequence[dict[str, Any]],
+    report: dict[str, Any],
+    rejected: set[str],
+) -> str:
+    items: list[tuple[str, str | None]] = []
+    for row, leaf in zip(report["leaf_results"], leaves, strict=True):
+        if row["short_node"] not in rejected:
+            continue
+        summary = str(row.get("summary") or "").strip()
+        run_id = row.get("agent_run_id")
+        sha = row.get("output_sha256")
+        ref = f" [run={run_id} sha256={str(sha)[:12]}]" if run_id and sha else ""
+        header = f"{row['short_node']}{ref}: {summary}"
+        excerpt = _verified_reviewer_excerpt(ctx, run, leaf)
+        cleaned = excerpt.strip() if isinstance(excerpt, str) and excerpt.strip() and excerpt.strip() != summary else None
+        items.append((header, cleaned))
+    with_excerpts = sum(1 for _, exc in items if exc is not None)
+    separator = "\n\n" if with_excerpts else "; "
+    header_chars = sum(len(header) for header, _ in items) + len(separator) * max(0, len(items) - 1)
+    excerpt_prefix = "\nFindings excerpt:\n"
+    remaining_for_excerpts = max(0, _MAX_TOTAL_REVIEWER_FEEDBACK_CHARS - header_chars - with_excerpts * len(excerpt_prefix))
+    per_excerpt = (
+        min(_MAX_REVIEWER_FEEDBACK_EXCERPT_CHARS, remaining_for_excerpts // with_excerpts)
+        if with_excerpts
+        else 0
+    )
+    entries = [
+        f"{header}{excerpt_prefix}{_clip_feedback_text(cleaned, per_excerpt)}"
+        if cleaned is not None and per_excerpt > 0
+        else header
+        for header, cleaned in items
+    ]
+    return _clip_feedback_text(separator.join(entries), _MAX_TOTAL_REVIEWER_FEEDBACK_CHARS)
+
+
+def _can_auto_accept(
+    run: dict[str, Any],
+    leaves: Sequence[dict[str, Any]],
+    report: dict[str, Any],
+    evidence_trust: dict[str, Any] | None,
+) -> bool:
+    if report["all_reviews_approved"]:
+        return True
+    if not leaves or report["review_verdicts"] or evidence_trust is not None or "benchmark" in run["config"].get("loop", {}):
+        return False
+    return (
+        all(row["status"] == "completed" for row in report["leaf_results"])
+        and all("capability" not in leaf and bool(leaf.get("readonly_safe")) for leaf in leaves)
+    )
+
+
 def finish_round_or_loop(ctx: ExecContext, run: dict[str, Any]) -> dict[str, Any]:
     """Persist a new auto-revision round or the final acceptance state."""
     leaves = _store.bind_frozen_review_requirements(ctx.run_dir, run, complete=True)
@@ -524,9 +606,8 @@ def finish_round_or_loop(ctx: ExecContext, run: dict[str, Any]) -> dict[str, Any
         return _end_failed_round(ctx, run, f"{decision}: {detail}" if detail else decision)
     metric_loop = "feedback_node" in run["config"].get("loop", {})
     if decision == "continue" and not report.get("retained_rejections"):
-        notes = "; ".join(f"{row['short_node']}: {row['summary']}" for row in report["leaf_results"] if row["short_node"] in rejected)
-        details = begin_next_round(run, source="loop-feedback" if metric_loop else "independent-reviewer",
-                                   note=carried if metric_loop else notes)
+        notes = carried if metric_loop else _reviewer_rejection_notes(ctx, run, leaves, report, rejected)
+        details = begin_next_round(run, source="loop-feedback" if metric_loop else "independent-reviewer", note=notes)
         persisted = _store.save_run_state(ctx.run_dir, run)
         _events.append_event(ctx.run_dir, "round_started", details, on_event=ctx.on_event)
         return persisted
@@ -535,8 +616,8 @@ def finish_round_or_loop(ctx: ExecContext, run: dict[str, Any]) -> dict[str, Any
     adoption_blocked = evidence_trust is not None and not evidence_trust["measured_adoption_eligible"]
     if decision in ("max_rounds", "recurring_stall"):
         run["loop_stop_reason"] = decision
-    if (final_gate["mode"] == "human" or rejected or not report["all_reviews_approved"] or adoption_blocked
-            or decision in ("max_rounds", "recurring_stall")):
+    if (final_gate["mode"] == "human" or rejected or not _can_auto_accept(run, leaves, report, evidence_trust)
+            or adoption_blocked or decision in ("max_rounds", "recurring_stall")):
         _pause_final_acceptance(ctx, run, report, rejected=bool(rejected), evidence_trust=evidence_trust)
         return _store.save_run_state(ctx.run_dir, run)
     run["status"] = "completed"
@@ -577,7 +658,10 @@ def _final_acceptance_reason_and_options(
         limit = " and max_rounds was reached" if at_max else ""
         reason = f"Independent review requested changes{limit}. Operator decision required."
     elif not report["all_reviews_approved"]:
-        reason = "Required reviewer approval is missing. Operator acceptance required."
+        if not report["review_verdicts"]:
+            reason = "All workflow nodes completed (no reviewer leaf declared); ready for operator acceptance."
+        else:
+            reason = "Required reviewer approval is missing. Operator acceptance required."
     else:
         reason = "All workflow nodes completed; ready for final human acceptance."
     options = ["approve", "abort"] if at_max else ["approve", "revise", "abort"]
@@ -794,7 +878,7 @@ def release_pending_checkpoint_if_unblocked(
     run["acceptance_report"] = report
     adoption_blocked = evidence_trust is not None and not evidence_trust["measured_adoption_eligible"]
     exhausted = run.get("loop_stop_reason") in ("max_rounds", "recurring_stall")
-    if report["all_reviews_approved"] and not adoption_blocked and not exhausted:
+    if _can_auto_accept(run, leaves, report, evidence_trust) and not adoption_blocked and not exhausted:
         require_release_id()
         run["pending_decision"] = None
         run["status"] = "running"

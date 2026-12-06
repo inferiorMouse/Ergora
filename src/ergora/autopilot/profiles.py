@@ -45,6 +45,7 @@ DEFAULT_WALL_SECONDS = 1800
 DEFAULT_INACTIVITY_TIMEOUT_SECONDS = 600
 REVIEW_DEFAULT_WALL_SECONDS = 3600
 REVIEW_DEFAULT_INACTIVITY_TIMEOUT_SECONDS = 1200
+SPECIALIST_DEFAULT_WALL_SECONDS = 3600
 DEFAULT_MAX_CONCURRENCY = 2
 MIN_MAX_CONCURRENCY = 1
 MAX_MAX_CONCURRENCY = 8
@@ -281,19 +282,30 @@ def _normalize_optional_leaf_timeout(raw_value: Any, wall_seconds: int, maximum:
     return leaf
 
 
-def _is_review_leaves_workflow(workflow: str, version: str | None) -> bool:
-    return any(
-        item["runtime"] == "review-leaves"
-        and (workflow == name or (workflow == item["root"]["id"] and version in (None, item["root"]["version"])))
-        for name, item in workflow_definitions.presets_by_id().items()
-    )
+def _preset_budget_kind(item: dict[str, Any]) -> str:
+    if item.get("runtime") == "review-leaves":
+        return "review-leaves"
+    coverage = item.get("coverage")
+    if isinstance(coverage, dict) and coverage.get("kind") == "specialist-fanout":
+        return "specialist-fanout"
+    return "default"
 
 
-def _workflow_defaults(review: bool) -> dict[str, int | None]:
-    if review:
+def _workflow_budget_kind(workflow: str, version: str | None) -> str:
+    for name, item in workflow_definitions.presets_by_id().items():
+        if workflow == name or (workflow == item["root"]["id"] and version in (None, item["root"]["version"])):
+            return _preset_budget_kind(item)
+    return "default"
+
+
+def _workflow_defaults(kind: str) -> dict[str, int | None]:
+    if kind == "review-leaves":
         return {"wall_seconds": REVIEW_DEFAULT_WALL_SECONDS, "max_rounds": REVIEW_DEFAULT_MAX_ROUNDS,
                 "leaf_timeout_seconds": REVIEW_DEFAULT_WALL_SECONDS,
                 "inactivity_timeout_seconds": REVIEW_DEFAULT_INACTIVITY_TIMEOUT_SECONDS}
+    if kind == "specialist-fanout":
+        return {"wall_seconds": SPECIALIST_DEFAULT_WALL_SECONDS, "max_rounds": DEFAULT_MAX_ROUNDS,
+                "leaf_timeout_seconds": None, "inactivity_timeout_seconds": DEFAULT_INACTIVITY_TIMEOUT_SECONDS}
     return {"wall_seconds": DEFAULT_WALL_SECONDS, "max_rounds": DEFAULT_MAX_ROUNDS,
             "leaf_timeout_seconds": None, "inactivity_timeout_seconds": DEFAULT_INACTIVITY_TIMEOUT_SECONDS}
 
@@ -314,8 +326,8 @@ def timeout_ceiling(budget: dict) -> int:
     return max(3600, declared_budget(budget).get("wall_seconds", 0))
 
 
-def _normalize_budget(raw: Any, *, review_defaults: bool = False) -> dict[str, Any]:
-    defaults = _workflow_defaults(review_defaults)
+def _normalize_budget(raw: Any, *, budget_kind: str = "default") -> dict[str, Any]:
+    defaults = _workflow_defaults(budget_kind)
     if raw is None:
         raw = {}
     if not isinstance(raw, dict):
@@ -362,25 +374,43 @@ def _normalize_budget(raw: Any, *, review_defaults: bool = False) -> dict[str, A
 
 def bind_workflow_budget(config: dict, root: dict, presets: dict) -> None:
     """Apply defaults for the exact installed root after its identity becomes known."""
-    review = any(item["root"] == root and item["runtime"] == "review-leaves" for item in presets.values())
-    config["budget"] = _normalize_budget(declared_budget(config["budget"]), review_defaults=review)
+    matched = next((item for item in presets.values() if item["root"] == root), None)
+    kind = _preset_budget_kind(matched) if matched is not None else "default"
+    config["budget"] = _normalize_budget(declared_budget(config["budget"]), budget_kind=kind)
+
+
+def antigravity_fixed_effort(model: str | None) -> str | None:
+    """Return the fixed effort tier baked into an Antigravity model ID, if any."""
+    if model is None:
+        return None
+    info = catalog.antigravity_model_effort_info(model)
+    return info[0] if info is not None else None
+
+
+def antigravity_default_review_effort(model: str | None) -> str:
+    """Default reviewer/supervisor effort for Antigravity, honoring fixed-effort model tiers."""
+    return antigravity_fixed_effort(model) or GEMINI_REVIEW_DEFAULT_EFFORT
 
 
 def _default_review_effort(
     backend: str | None,
     review_backend: str | None,
     review_effort: str | None,
+    *,
+    model: str | None = None,
+    review_model: str | None = None,
 ) -> str | None:
     if review_effort is not None:
         return review_effort
     effective_review_backend = review_backend or backend
     if effective_review_backend == "antigravity-cli":
-        return GEMINI_REVIEW_DEFAULT_EFFORT
+        effective_model = review_model if review_model is not None else (model if review_backend is None else None)
+        return antigravity_default_review_effort(effective_model)
     return None
 
 
 def _is_fixed_antigravity_model(model: str | None) -> bool:
-    return model is not None and catalog.antigravity_model_effort_info(model) is not None
+    return antigravity_fixed_effort(model) is not None
 
 
 def _validate_direct_antigravity_routing(normalized: dict[str, Any]) -> None:
@@ -414,7 +444,7 @@ def _validate_direct_antigravity_routing(normalized: dict[str, Any]) -> None:
     if review_model is not None:
         catalog.validate_antigravity_model_effort(review_model, review_effort)
         return
-    if inherit_primary and model is not None and review_effort != GEMINI_REVIEW_DEFAULT_EFFORT:
+    if inherit_primary and model is not None:
         catalog.validate_antigravity_model_effort(model, review_effort)
 
 
@@ -473,7 +503,7 @@ def _resolve_leaf_timeouts(config: dict, path: str, review_templates: set[str]) 
         lineage.append(lineage[-1].rsplit("/", 1)[0])
     template = next((ancestor for ancestor in lineage if ancestor in review_templates), None)
     source = f"workflow_defaults[{template!r}]" if template else "global_defaults"
-    defaults = _timeout_selections(_workflow_defaults(template is not None), source)
+    defaults = _timeout_selections(_workflow_defaults("review-leaves" if template is not None else "default"), source)
     explicit = _timeout_selections(declared_budget(config["budget"]), "budget")
     overrides = config["routing"].get("node_overrides", {})
     node_fields = {}
@@ -542,14 +572,22 @@ def _normalize_routing(raw: Any, maximum: int) -> dict[str, Any]:
         raise ValueError("Autopilot routing must be a mapping")
     _check_allowed_keys(raw, _ROUTING_KEYS, "routing")
     backend = _optional_str(raw.get("backend"), "routing.backend", max_len=64)
+    model = _optional_str(raw.get("model"), "routing.model", max_len=128)
     review_backend = _optional_str(raw.get("review_backend"), "routing.review_backend", max_len=64)
+    review_model = _optional_str(raw.get("review_model"), "routing.review_model", max_len=128)
     effort = _optional_str(raw.get("effort"), "routing.effort", max_len=32)
     if effort is not None and effort not in VALID_EFFORTS:
         raise ValueError(f"routing.effort must be one of {sorted(VALID_EFFORTS)}")
     review_effort = _optional_str(raw.get("review_effort"), "routing.review_effort", max_len=32)
     if review_effort is not None and review_effort not in VALID_EFFORTS:
         raise ValueError(f"routing.review_effort must be one of {sorted(VALID_EFFORTS)}")
-    review_effort = _default_review_effort(backend, review_backend, review_effort)
+    review_effort = _default_review_effort(
+        backend,
+        review_backend,
+        review_effort,
+        model=model,
+        review_model=review_model,
+    )
     allow_switch = _require_bool(raw.get("allow_provider_switch", False), "routing.allow_provider_switch")
     backend_reason = _optional_str(raw.get("backend_reason"), "routing.backend_reason", max_len=512)
     if allow_switch and backend_reason is None:
@@ -559,7 +597,7 @@ def _normalize_routing(raw: Any, maximum: int) -> dict[str, Any]:
     node_overrides = _normalize_node_overrides(raw.get("node_overrides", {}), maximum)
     normalized: dict[str, Any] = {
         "backend": backend,
-        "model": _optional_str(raw.get("model"), "routing.model", max_len=128),
+        "model": model,
         "effort": effort,
         "routing_profile": _optional_str(raw.get("routing_profile"), "routing.routing_profile", max_len=64),
         "use_project_bindings": _require_bool(
@@ -568,7 +606,7 @@ def _normalize_routing(raw: Any, maximum: int) -> dict[str, Any]:
         ),
         "codex_config": codex_config,
         "review_backend": review_backend,
-        "review_model": _optional_str(raw.get("review_model"), "routing.review_model", max_len=128),
+        "review_model": review_model,
         "review_effort": review_effort,
         "allow_provider_switch": allow_switch,
         "backend_reason": backend_reason,
@@ -874,7 +912,7 @@ def normalize_config(raw: dict[str, Any], *, require_goal: bool = False) -> dict
     version = _optional_str(raw.get("workflow_version"), "workflow_version", max_len=64)
     if require_goal and goal is None and inputs["task_text"] is None and inputs["task_file"] is None:
         raise ValueError("Autopilot run requires a goal, inputs.task_text, or inputs.task_file")
-    budget = _normalize_budget(raw.get("budget"), review_defaults=_is_review_leaves_workflow(workflow, version))
+    budget = _normalize_budget(raw.get("budget"), budget_kind=_workflow_budget_kind(workflow, version))
     result: dict[str, Any] = {
         "schema_version": 1,
         "name": validated_name,
@@ -893,7 +931,8 @@ def normalize_config(raw: dict[str, Any], *, require_goal: bool = False) -> dict
     }
     if _require_bool(raw.get("distill_lessons", False), "distill_lessons"):
         result["distill_lessons"] = True
-    if ((validated_name or inputs["context_files"] or "repo_view" in inputs) and mode == "text-only"
+    if ((validated_name or inputs["context_files"] or "repo_view" in inputs or raw.get("mode_defaulted") is True)
+            and mode == "text-only"
             and _require_bool(raw.get("mode_defaulted", "mode" not in raw), "mode_defaulted")):
         result["mode_defaulted"] = True
     if "loop" in raw:

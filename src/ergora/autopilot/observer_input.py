@@ -11,6 +11,7 @@ from ergora.agents.backend_adapters.codex import historical_usage
 from ergora.autopilot import (
     _agent_receipts,
     _checkpoints,
+    _dispatch,
     _events,
     _owner_receipts,
     _receipts,
@@ -202,6 +203,7 @@ def _completed(state, directory, run, project, snapshot, *, verified_excerpts=Fa
         raise ValueError("Source excerpts cannot establish complete observation")
     for item in run["initial_context"].get("evidence_files", []):
         workflows.OperatorEvidence.from_snapshot(item)
+    _store.external_context(directory, run["initial_context"], verify=True)
     events = _events_for(directory, run)
     attempts = {}
     retried = _retry_costs(state, directory, run, leaves, events)
@@ -366,29 +368,122 @@ def _failure_events(events, run):
     return attempts
 
 
+def _timeout_signal_details(orig: dict, timing: dict, end: dict, observed: dict, dispatch: dict, run: dict) -> tuple[str, str, str]:
+    stage = timing.get("terminal_stage")
+    if not isinstance(stage, str) or not re.fullmatch(r"timed_out_[a-zA-Z0-9_.-]{1,54}", stage):
+        raise ValueError("Unbound timeout signature")
+    reference = timing.get("error_reference")
+    if reference is not None and (not isinstance(reference, dict) or reference.get("stage") != stage):
+        raise ValueError("Unbound timeout signature")
+    reason = end.get("timeout_reason")
+    if not isinstance(reason, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", reason):
+        raise ValueError("Unbound timeout reason")
+    raw_reason = orig.get("timeout_reason")
+    orig_reason = str(raw_reason).strip() if isinstance(raw_reason, str) and raw_reason.strip() else None
+    if orig_reason is not None and reason != orig_reason:
+        raise ValueError("Timeout reason differs from the original timed-out reservation")
+    if orig_reason is None and reason not in {"leaf_timeout", "wall_timeout"}:
+        raise ValueError("Timeout reason differs from the original timed-out reservation")
+    telemetry = observed.get("telemetry")
+    if isinstance(telemetry, dict) and telemetry.get("available"):
+        term = telemetry.get("termination_reason")
+        if reason == "inactivity" and term != "timeout_inactivity":
+            raise ValueError("Timeout reason differs from sealed adapter telemetry")
+        if reason in {"leaf_timeout", "wall_timeout"} and term != "timeout_wall":
+            raise ValueError("Timeout reason differs from sealed adapter telemetry")
+    error_text = end.get("error")
+    if not isinstance(error_text, str) or not error_text:
+        raise ValueError("Missing timeout diagnostic")
+    raw_sources = orig.get("timeout_sources")
+    expected_suffix = ""
+    if raw_sources is not None:
+        if not isinstance(raw_sources, dict):
+            raise ValueError("Malformed timeout_sources in original timed-out reservation")
+        source_label = raw_sources.get(reason)
+        if not isinstance(source_label, str) or not source_label.strip():
+            raise ValueError("Timeout reason is not bound in original timeout_sources")
+        expected_suffix = f" ({source_label})"
+    if expected_suffix:
+        if not error_text.endswith(expected_suffix):
+            raise ValueError("Timeout diagnostic differs from the original timed-out reservation")
+        body = error_text[:-len(expected_suffix)]
+    else:
+        body = error_text
+    if reason == "inactivity":
+        _, expected = _dispatch._timeout_outcome_details(orig, inactivity_timeout=orig.get("inactivity_timeout"))
+        valid = body == expected
+    elif reason == "wall_timeout":
+        _, expected = _dispatch._timeout_outcome_details(orig, has_leaf_timeout_cap=False)
+        valid = body == expected
+    elif reason == "leaf_timeout":
+        raw_err = orig.get("error")
+        err_text = str(raw_err).strip() if isinstance(raw_err, str) and raw_err.strip() else None
+        if err_text is not None:
+            valid = body == err_text
+        elif body == "leaf timeout":
+            valid = True
+        else:
+            match = re.fullmatch(r"leaf timeout after ([1-9][0-9]*)s", body)
+            raw_hard = dispatch.get("hard_timeout_seconds")
+            ceiling = (
+                math.ceil(float(raw_hard))
+                if isinstance(raw_hard, int | float) and not isinstance(raw_hard, bool) and raw_hard > 0
+                else int(run["config"]["budget"]["wall_seconds"])
+            )
+            valid = match is not None and 1 <= int(match.group(1)) <= ceiling
+    else:
+        _, expected = _dispatch._timeout_outcome_details(orig)
+        valid = body == expected
+    if not valid:
+        raise ValueError("Timeout diagnostic differs from the original timed-out reservation")
+    return stage, reason, error_text
+
+
+def _attempt_tokens(state, observed, attempt):
+    telemetry, tokens = _usage(state, observed, attempt)
+    orig = observed["run"]
+    if tokens is None and orig.get("status") == "timed_out" and isinstance(telemetry, dict) and telemetry.get("available"):
+        expected_term = "timeout_inactivity" if orig.get("timeout_reason") == "inactivity" else "timeout_wall"
+        if telemetry.get("termination_reason") == expected_term:
+            tokens = 0
+    return tokens
+
+
 def _failed_signal(directory, run, leaf, observed, dispatch, end):
     attempt = dispatch["agent_run_id"]
     orig, supplied, timing = observed["run"], observed["input"], observed["stage_timing"]
     error = timing.get("terminal_error")
+    is_timeout = orig["status"] == "timed_out"
     if (orig["status"] not in {"failed", "timed_out"} or orig["id"] != attempt or orig["project"] != run["project"]
             or orig["role"] != leaf["role"] or not observed["prompt"]["available"] or not supplied["available"]
             or orig["input_digest"] != supplied["digest"] or supplied["digest"] != dispatch["input_digest"]
             or supplied["request"]["instance"] != leaf["path"] or supplied["request"]["preview_sha256"] != run["preview_sha256"]
             or not timing["available"] or timing["state"] != "available" or timing["status"] != orig["status"]
-            or timing["sha256"] != orig["stage_timing_sha256"] or not isinstance(error, str) or not error
-            or end["status"] != orig["status"]
-            or end["error"] != str(orig.get("error") or error)[:_agent_receipts.MAX_SUMMARY_CHARS]):
+            or timing["sha256"] != orig["stage_timing_sha256"] or end["status"] != orig["status"]):
+        raise ValueError("Terminal failure differs from the original failed reservation or diagnostic")
+    if not is_timeout and (
+        not isinstance(error, str) or not error
+        or end["error"] != str(orig.get("error") or error)[:_agent_receipts.MAX_SUMMARY_CHARS]
+    ):
         raise ValueError("Terminal failure differs from the original failed reservation or diagnostic")
     _agent_receipts._verify_provenance(orig, run, leaf["path"], True)
     _agent_receipts.read_bound_leaf_task(supplied, run, leaf, dispatch["round"], directory)
-    reference = timing["error_reference"]
-    stage, event = timing["terminal_stage"], reference["event_type"]
-    if (reference["stage"] != stage or timing["backend"] != orig["binding"]["tool"]
-            or timing["mode"] != dispatch["mode"] or not all(re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", key) for key in (stage, event))):
+    if timing["backend"] != orig["binding"]["tool"] or timing["mode"] != dispatch["mode"]:
         raise ValueError("Unbound failure signature")
+    if is_timeout:
+        stage, event, error_text = _timeout_signal_details(orig, timing, end, observed, dispatch, run)
+        ambiguous = False
+    else:
+        reference = timing["error_reference"]
+        stage, event = timing["terminal_stage"], reference["event_type"]
+        if (reference["stage"] != stage
+                or not all(re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", key) for key in (stage, event))):
+            raise ValueError("Unbound failure signature")
+        error_text = error
+        ambiguous = event == "process_exit"
     return {"category": "failure_signature", "attempt": attempt, "signature": f"{stage}/{event}", "backend": timing["backend"],
             "conditions": f"{leaf['path']} ({timing['backend']}, {timing['mode']})",
-            "ambiguous": event == "process_exit", "error_sha256": hashlib.sha256(error.encode()).hexdigest(),
+            "ambiguous": ambiguous, "error_sha256": hashlib.sha256(error_text.encode()).hexdigest(),
             "source": {"uri": f"runs/{attempt}/stage-timing.json", "revision": timing["sha256"]}}
 
 
@@ -411,7 +506,7 @@ def _failed_attempt(state, directory, view, leaf, node, events):
                 _job_receipt(state, attempt, node)
             return 0, None
     observed = runs.inspect_run(state, view["project"], attempt)
-    _, tokens = _usage(state, observed, attempt)
+    tokens = _attempt_tokens(state, observed, attempt)
     if type(tokens) is not int or tokens < 0:
         raise ValueError("Missing provider metering")
     if receipt is not None:
@@ -458,7 +553,7 @@ def _retry_costs(state, directory, run, leaves, events):
             observed = runs.inspect_run(state, run["project"], attempt)
             _failed_signal(directory, run, leaf, observed, dispatch, end)
             _seconds(end["elapsed_seconds"])
-            _, count = _usage(state, observed, attempt)
+            count = _attempt_tokens(state, observed, attempt)
             if type(count) is not int or count < 0:
                 raise ValueError("Missing provider metering for retried attempt")
             costs[attempt] = count
@@ -493,6 +588,7 @@ def _failed_lesson(state, directory, run):
     raw = _raw_events(directory, run)
     events = _failure_events(raw, run)
     _verify_failure_reservations(directory, run, events)
+    _store.external_context(directory, run["initial_context"], verify=True)
     signals, seen = [], {}
     retried = _retry_costs(state, directory, run, leaves, raw)
     for attempt in retried:
@@ -552,7 +648,17 @@ def lesson_evidence(state: State, project: str, run_id: str, snapshot: str) -> d
         seconds = _seconds(run["execution_elapsed_seconds"])
         if _store.load_run_state(local, run_id)[1]["state_sha256"] != run["state_sha256"]:
             return {**result, "reason": "snapshot-drift"}
-        if type(tokens) is not int or tokens <= 0 or seconds <= 0:
+        timeout_only = (
+            run["status"] == "failed"
+            and bool(signals)
+            and all(
+                s.get("category") == "failure_signature"
+                and not s.get("ambiguous")
+                and str(s.get("signature", "")).startswith("timed_out_")
+                for s in signals
+            )
+        )
+        if type(tokens) is not int or (tokens < 0 if timeout_only else tokens <= 0) or seconds <= 0:
             return {**result, "reason": "insufficient-evidence"}
         result.update(verified=True, repo_scope=scope, metered_tokens=tokens, wall_seconds=seconds, signals=signals,
                       state_sha256=run["state_sha256"], terminal_at=run["finished_at"],

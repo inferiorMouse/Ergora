@@ -59,6 +59,8 @@ REVIEW_STAGE_MEASURED_ADOPTION = "measured-adoption"
 MEASURED_ADOPTION_STATUS_MISSING = "missing_evidence"
 MEASURED_ADOPTION_STATUS_UNAVAILABLE = "unavailable_requires_trusted_readback"
 _OWNER_RUN_VIEW = "autopilot-owner-run-view"
+MAX_SPILLED_EVIDENCE_BYTES = 16 * 1024 * 1024
+MAX_SPILLED_EVIDENCE_FILES = 64
 
 
 @dataclass(frozen=True)
@@ -507,10 +509,10 @@ def read_repo_text(
     return rel, text, len(raw)
 
 
-def _snapshot_evidence_file(path: Path) -> dict[str, Any]:
+def _snapshot_evidence_file(path: Path, *, max_bytes: int = MAX_EVIDENCE_FILE_BYTES) -> dict[str, Any]:
     selected = path.expanduser()
     name = SAFE_SLUG_RE.sub("_", selected.name).strip("._-")[:128] or "evidence"
-    raw = read_regular_bytes(selected, max_bytes=MAX_EVIDENCE_FILE_BYTES, reject_symlink_ancestors=True)
+    raw = read_regular_bytes(selected, max_bytes=max_bytes, reject_symlink_ancestors=True)
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as error:
@@ -520,14 +522,14 @@ def _snapshot_evidence_file(path: Path) -> dict[str, Any]:
     return {"name": name, "sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw), "text": text}
 
 
-def _make_frozen_evidence_entry(name: str, text: str) -> dict[str, Any]:
+def _make_frozen_evidence_entry(name: str, text: str, *, max_bytes: int = MAX_EVIDENCE_FILE_BYTES) -> dict[str, Any]:
     raw = text.encode("utf-8")
-    if len(raw) > MAX_EVIDENCE_FILE_BYTES or "\x00" in text:
-        raise ValueError(f"Review packet attachment {name} exceeds {MAX_EVIDENCE_FILE_BYTES} byte limit or is invalid")
+    if len(raw) > max_bytes or "\x00" in text:
+        raise ValueError(f"Review packet attachment {name} exceeds {max_bytes} byte limit or is invalid")
     return {"name": name, "sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw), "text": text}
 
 
-def _packet_context_entries(packet: dict, prefix: str) -> tuple[list[dict], list[str]]:
+def _packet_context_entries(packet: dict, prefix: str, *, max_entry_bytes: int = MAX_EVIDENCE_FILE_BYTES) -> tuple[list[dict], list[str]]:
     entries, index = [], []
     source = packet["source"]
     for number, path in enumerate(packet["context_paths"], 1):
@@ -537,7 +539,7 @@ def _packet_context_entries(packet: dict, prefix: str) -> tuple[list[dict], list
         blob = source["blobs"][oid]
         slug = SAFE_SLUG_RE.sub("_", path)[:80]
         name = f"{prefix}-ctx{number:02d}-{slug}"
-        entries.append(_make_frozen_evidence_entry(name, blob["text"]))
+        entries.append(_make_frozen_evidence_entry(name, blob["text"], max_bytes=max_entry_bytes))
         index.append(f"- {path} ({revision}, sha256={blob['sha256']}): {name}")
     return entries, index
 
@@ -556,7 +558,11 @@ def _packet_head_diagnostics(documents: list[dict], head: str) -> list[dict]:
     return diagnostics
 
 
-def _snapshot_review_packet(packet_dir: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def _snapshot_review_packet(
+    packet_dir: Path,
+    *,
+    max_entry_bytes: int = MAX_EVIDENCE_FILE_BYTES,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     verified = review_packets.read(packet_dir)
     packet_sha = str(verified["packet_sha256"])
     packet = verified["packet"]
@@ -566,7 +572,7 @@ def _snapshot_review_packet(packet_dir: Path) -> tuple[list[dict[str, Any]], dic
     req = packet["requirements"]
     ev_docs = list(packet["evidence"])
     prefix = f"review-packet-{packet_sha[:12]}"
-    context_entries, context_index = _packet_context_entries(packet, prefix)
+    context_entries, context_index = _packet_context_entries(packet, prefix, max_entry_bytes=max_entry_bytes)
     diagnostics = _packet_head_diagnostics(ev_docs, repo["head"])
     summary_lines = [
         f"# Verified Review Packet ({packet_sha})",
@@ -582,17 +588,14 @@ def _snapshot_review_packet(packet_dir: Path) -> tuple[list[dict[str, Any]], dic
         f"## Requirements ({req['name']}, sha256={req['sha256']})",
         req["text"].rstrip("\n"),
     ]
-    entries = [_make_frozen_evidence_entry(f"{prefix}-summary.md", "\n".join(summary_lines) + "\n")]
+    entries = [_make_frozen_evidence_entry(f"{prefix}-summary.md", "\n".join(summary_lines) + "\n", max_bytes=max_entry_bytes)]
     for idx, doc in enumerate(ev_docs, start=1):
         safe_doc = SAFE_SLUG_RE.sub("_", str(doc["name"])).strip("._-")[:80] or f"doc-{idx}"
-        entries.append(_make_frozen_evidence_entry(f"{prefix}-ev{idx:02d}-{safe_doc}", doc["text"]))
+        entries.append(_make_frozen_evidence_entry(f"{prefix}-ev{idx:02d}-{safe_doc}", doc["text"], max_bytes=max_entry_bytes))
     entries.extend(context_entries)
     diff_text = str(packet["source"].get("diff") or "")
     if diff_text:
-        diff_chunks = _evidence.split_attachment(diff_text.encode("utf-8"))
-        for idx, chunk in enumerate(diff_chunks, start=1):
-            suffix = ".patch" if len(diff_chunks) == 1 else f"-part{idx:02d}.patch"
-            entries.append(_make_frozen_evidence_entry(f"{prefix}-diff{suffix}", chunk.decode("utf-8")))
+        entries.append(_make_frozen_evidence_entry(f"{prefix}-diff.patch", diff_text, max_bytes=max_entry_bytes))
     metadata = {
         "packet_sha256": packet_sha,
         "repository": dict(repo),
@@ -605,16 +608,127 @@ def _snapshot_review_packet(packet_dir: Path) -> tuple[list[dict[str, Any]], dic
     return entries, metadata
 
 
+def _expand_packet_diff_chunks(entries: list[dict[str, Any]], packet_meta: dict[str, Any] | None) -> list[dict[str, Any]]:
+    if packet_meta is None:
+        return list(entries)
+    prefix = f"review-packet-{packet_meta['packet_sha256'][:12]}"
+    diff_name = f"{prefix}-diff.patch"
+    expanded: list[dict[str, Any]] = []
+    for item in entries:
+        if item["name"] == diff_name and item["size"] > MAX_CONTEXT_FILE_BYTES:
+            chunks = _evidence.split_attachment(item["text"].encode("utf-8"))
+            for idx, chunk in enumerate(chunks, start=1):
+                expanded.append(_make_frozen_evidence_entry(f"{prefix}-diff-part{idx:02d}.patch", chunk.decode("utf-8")))
+        else:
+            expanded.append(item)
+    return expanded
+
+
+def _evidence_part_count(entry: dict[str, Any]) -> int:
+    if entry["size"] <= MAX_CONTEXT_FILE_BYTES:
+        return 1
+    return len(_evidence.split_attachment(entry["text"].encode("utf-8")))
+
+
+def _needs_evidence_spill(entries: list[dict[str, Any]], *, base_files: int) -> bool:
+    if base_files + len(entries) > profiles.MAX_CONTEXT_FILES:
+        return True
+    if sum(item["size"] for item in entries) > MAX_EVIDENCE_FILE_BYTES:
+        return True
+    return sum(_evidence_part_count(item) for item in entries) > MAX_EVIDENCE_FILES
+
+
+def _partition_evidence_entries(
+    entries: list[dict[str, Any]],
+    *,
+    base_files: int,
+    summary_name: str | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    total_bytes = sum(item["size"] for item in entries)
+    if total_bytes > MAX_SPILLED_EVIDENCE_BYTES:
+        raise ValueError(f"Combined operator evidence exceeds {MAX_SPILLED_EVIDENCE_BYTES} byte spilled artifact limit")
+    part_counts = [_evidence_part_count(item) for item in entries]
+    order = sorted(
+        range(len(entries)),
+        key=lambda idx: (
+            entries[idx]["name"] == summary_name,
+            entries[idx]["size"] <= MAX_CONTEXT_FILE_BYTES,
+            -entries[idx]["size"],
+            idx,
+        ),
+    )
+    spilled_indices: set[int] = set()
+    rem_files = len(entries)
+    rem_bytes = total_bytes
+    rem_parts = sum(part_counts)
+    for idx in order:
+        if (
+            base_files + rem_files <= profiles.MAX_CONTEXT_FILES
+            and rem_bytes <= MAX_EVIDENCE_FILE_BYTES
+            and rem_parts <= MAX_EVIDENCE_FILES
+        ):
+            break
+        spilled_indices.add(idx)
+        rem_files -= 1
+        rem_bytes -= entries[idx]["size"]
+        rem_parts -= part_counts[idx]
+    if len(spilled_indices) > MAX_SPILLED_EVIDENCE_FILES:
+        raise ValueError(f"Oversized operator evidence exceeds {MAX_SPILLED_EVIDENCE_FILES} spilled artifact handles")
+    inline = [item for idx, item in enumerate(entries) if idx not in spilled_indices]
+    spilled = [item for idx, item in enumerate(entries) if idx in spilled_indices]
+    return inline, spilled
+
+
+def _register_spilled_evidence(entry: dict[str, Any], staging: Path, index: int) -> dict[str, Any]:
+    staging.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "posix":
+        staging.chmod(0o700)
+    root = staging / "evidence"
+    root.mkdir(mode=0o700, exist_ok=True)
+    if os.name == "posix":
+        root.chmod(0o700)
+    locator = f"{index:04d}"
+    target = root / locator
+    raw = entry["text"].encode("utf-8")
+    with target.open("xb") as output:
+        output.write(raw)
+        output.flush()
+        os.fsync(output.fileno())
+    target.chmod(0o400)
+    handle = LocalReadOnlyArtifactStore().register(
+        root,
+        locator,
+        block_table_dir=staging / "blocks",
+        media_type="text/plain; charset=utf-8",
+        provenance={"name": entry["name"]},
+        sealed_readonly=True,
+    )
+    return {
+        "name": entry["name"],
+        "uri": f"evidence/{locator}",
+        "sha256": entry["sha256"],
+        "size": entry["size"],
+        "handle": handle,
+    }
+
+
 def _collect_evidence_snapshots(
     packet_entries: list[dict[str, Any]],
     evidence_files: tuple[Path, ...],
+    *,
+    max_file_bytes: int = MAX_EVIDENCE_FILE_BYTES,
+    enforce_inline_total: bool = True,
 ) -> list[dict[str, Any]]:
     snapshots = []
     used = 0
-    for item in chain(packet_entries, map(_snapshot_evidence_file, evidence_files)):
+    total_limit = MAX_EVIDENCE_FILE_BYTES if enforce_inline_total else MAX_SPILLED_EVIDENCE_BYTES
+    max_items = profiles.MAX_CONTEXT_FILES if enforce_inline_total else profiles.MAX_CONTEXT_FILES + MAX_SPILLED_EVIDENCE_FILES
+    for item in chain(packet_entries, (_snapshot_evidence_file(p, max_bytes=max_file_bytes) for p in evidence_files)):
+        if len(snapshots) >= max_items:
+            raise ValueError(f"Combined operator evidence exceeds {max_items} files")
         used += item["size"]
-        if used > MAX_EVIDENCE_FILE_BYTES:
-            raise ValueError(f"Combined operator evidence exceeds {MAX_EVIDENCE_FILE_BYTES} byte limit")
+        if used > total_limit:
+            raise ValueError(f"Combined operator evidence exceeds {total_limit} byte limit")
         snapshots.append(item)
     return snapshots
 
@@ -670,6 +784,48 @@ def spilled_context(context: dict, leaf: dict | None = None) -> list[dict]:
         (PurePosixPath("workspace") / item["source"]).is_relative_to(scope) for scope in scopes)]
 
 
+def spilled_evidence(context: dict) -> list[dict]:
+    raw = context.get("spilled_evidence")
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > MAX_SPILLED_EVIDENCE_FILES:
+        raise ValueError("Spilled evidence list is malformed or exceeds capacity")
+    for item in raw:
+        if not isinstance(item, dict) or not isinstance(item.get("handle"), dict):
+            raise ValueError("Spilled evidence entry must contain a handle object")
+    return raw
+
+
+def _verify_spilled_evidence_grants(
+    directory: Path, context: dict, tables: Path, *, verify: bool,
+) -> dict[str, dict[str, Any]]:
+    ev_root = directory / "artifacts/evidence"
+    resources: dict[str, dict[str, Any]] = {}
+    total_bytes = 0
+    for index, item in enumerate(spilled_evidence(context)):
+        handle = item["handle"]
+        locator = f"{index:04d}"
+        size = item.get("size")
+        if (
+            item.get("uri") != f"evidence/{locator}"
+            or type(size) is not int
+            or not 0 < size <= MAX_SPILLED_EVIDENCE_BYTES
+            or handle.get("locator") != locator
+            or handle.get("provenance") != {"name": item.get("name")}
+            or handle.get("sha256") != item.get("sha256")
+            or handle.get("size_bytes") != size
+            or handle.get("sealed_readonly") is not True
+        ):
+            raise ValueError("Spilled evidence artifact differs from its frozen source")
+        total_bytes += size
+        if total_bytes > MAX_SPILLED_EVIDENCE_BYTES:
+            raise ValueError("Spilled evidence exceeds maximum total byte limit")
+        if verify:
+            LocalReadOnlyArtifactStore().verify(handle, grant_root=ev_root, block_table_dir=tables, verify_all_blocks=True)
+        resources[item["uri"]] = {"handle": handle, "grant_root": str(ev_root), "block_table_dir": str(tables)}
+    return resources
+
+
 def external_context(directory: Path, context: dict, *, verify: bool = False, leaf: dict | None = None) -> dict:
     root, tables = directory / "artifacts/context", directory / "artifacts/blocks"
     resources = {}
@@ -679,12 +835,13 @@ def external_context(directory: Path, context: dict, *, verify: bool = False, le
             continue
         handle = item["handle"]
         locator = f"{index:04d}"
-        if (item.get("uri") != f"context/{locator}" or handle.get("locator") != locator
-                or handle.get("provenance") != {"source": item["source"]}):
+        if (not isinstance(handle, dict) or item.get("uri") != f"context/{locator}" or handle.get("locator") != locator
+                or handle.get("provenance") != {"source": item["source"]} or handle.get("sealed_readonly") is not True):
             raise ValueError("Context artifact differs from its frozen source")
         if verify:
             LocalReadOnlyArtifactStore().verify(handle, grant_root=root, block_table_dir=tables, verify_all_blocks=True)
         resources[item["uri"]] = {"handle": handle, "grant_root": str(root), "block_table_dir": str(tables)}
+    resources.update(_verify_spilled_evidence_grants(directory, context, tables, verify=verify))
     return resources
 
 
@@ -747,6 +904,68 @@ def leaf_read_grants(directory: Path, run: dict, leaf: dict) -> tuple[dict | Non
     return external or None, view
 
 
+@dataclass(frozen=True)
+class _EvidenceResolutionPlan:
+    packet_meta: dict[str, Any] | None
+    base_files: int
+    has_excerpts: bool
+    artifact_staging: Path | None
+    paged: Callable[[dict], bool]
+    total_bytes: int
+
+
+def _resolve_evidence_snapshots(
+    raw_entries: list[dict[str, Any]],
+    context: dict[str, Any],
+    plan: _EvidenceResolutionPlan,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    expanded = _expand_packet_diff_chunks(raw_entries, plan.packet_meta)
+    if not _needs_evidence_spill(expanded, base_files=plan.base_files):
+        if plan.paged(context):
+            _evidence.task_mcp_parts(expanded)
+        else:
+            _validate_inline_evidence(expanded, plan.total_bytes + sum(item["size"] for item in expanded))
+        return expanded, []
+    can_spill = plan.artifact_staging is not None and plan.paged({**context, "spilled_evidence": [{"handle": {}}]})
+    if not can_spill:
+        if plan.base_files + len(expanded) > profiles.MAX_CONTEXT_FILES:
+            label = (
+                "Combined context_files, source_excerpts and --evidence-file"
+                if plan.has_excerpts
+                else "Combined context_files and --evidence-file"
+            )
+            raise ValueError(f"{label} exceed {profiles.MAX_CONTEXT_FILES} files")
+        if sum(item["size"] for item in expanded) > MAX_EVIDENCE_FILE_BYTES:
+            raise ValueError(f"Combined operator evidence exceeds {MAX_EVIDENCE_FILE_BYTES} byte limit")
+        if plan.paged(context):
+            _evidence.task_mcp_parts(expanded)
+        else:
+            _validate_inline_evidence(expanded, plan.total_bytes + sum(item["size"] for item in expanded))
+        return expanded, []
+    assert plan.artifact_staging is not None
+    summary_name = f"review-packet-{plan.packet_meta['packet_sha256'][:12]}-summary.md" if plan.packet_meta else None
+    inline_raw, spill_raw = _partition_evidence_entries(
+        raw_entries, base_files=plan.base_files, summary_name=summary_name
+    )
+    if inline_raw:
+        _evidence.task_mcp_parts(inline_raw)
+    spilled = [_register_spilled_evidence(item, plan.artifact_staging, idx) for idx, item in enumerate(spill_raw)]
+    return inline_raw, spilled
+
+
+def _snapshot_context_files(
+    repo: Path, sources: list[str], remaining: int, artifact_staging: Path | None,
+) -> tuple[list[dict[str, Any]], int]:
+    snapshots: list[dict[str, Any]] = []
+    used_total = 0
+    for index, source in enumerate(sources):
+        snapshot, size = _context_file(repo, source, remaining, artifact_staging, index)
+        snapshots.append(snapshot)
+        remaining -= size
+        used_total += size
+    return snapshots, used_total
+
+
 def snapshot_initial_context(
     config: dict[str, Any],
     project: dict[str, Any],
@@ -759,10 +978,15 @@ def snapshot_initial_context(
     inputs = config["inputs"]
     source_excerpt_specs: list[dict[str, Any]] = list(inputs.get("source_excerpts") or ())
     options = options or StartOptions()
-    evidence_files = options.evidence_files
-    packet_entries, packet_meta = _snapshot_review_packet(options.review_packet) if options.review_packet is not None else ([], None)
-    total_files = len(inputs["context_files"]) + len(source_excerpt_specs) + len(evidence_files) + len(packet_entries)
-    if total_files > profiles.MAX_CONTEXT_FILES:
+    max_entry_bytes = MAX_SPILLED_EVIDENCE_BYTES if artifact_staging is not None else MAX_EVIDENCE_FILE_BYTES
+    packet_entries, packet_meta = (
+        _snapshot_review_packet(options.review_packet, max_entry_bytes=max_entry_bytes)
+        if options.review_packet is not None
+        else ([], None)
+    )
+    base_files = len(inputs["context_files"]) + len(source_excerpt_specs)
+    explicit_files = base_files + len(options.evidence_files)
+    if explicit_files > profiles.MAX_CONTEXT_FILES:
         label = (
             "Combined context_files, source_excerpts and --evidence-file"
             if source_excerpt_specs
@@ -778,19 +1002,20 @@ def snapshot_initial_context(
     excerpt_snapshots, total_bytes = _snapshot_source_excerpts(source_excerpt_specs, repo, total_bytes)
     if total_bytes > MAX_TOTAL_CONTEXT_BYTES:
         raise ValueError(f"Inline task and source context exceed {MAX_TOTAL_CONTEXT_BYTES} byte limit")
-    evidence_snapshots = _collect_evidence_snapshots(packet_entries, evidence_files)
-    evidence_bytes = sum(item["size"] for item in evidence_snapshots)
+    raw_evidence = _collect_evidence_snapshots(
+        packet_entries,
+        options.evidence_files,
+        max_file_bytes=max_entry_bytes,
+        enforce_inline_total=artifact_staging is None,
+    )
+    evidence_bytes = sum(item["size"] for item in raw_evidence)
     remaining = MAX_TOTAL_CONTEXT_BYTES - total_bytes
     paged = paged_evidence or (lambda _: config["mode"] == "task-mcp")
     # Inline evidence takes priority over optional context files. Larger evidence needs a paged route.
     if evidence_bytes <= remaining and not paged({}):
         remaining -= evidence_bytes
-    context_snapshots = []
-    for index, source in enumerate(inputs["context_files"]):
-        snapshot, size = _context_file(repo, source, remaining, artifact_staging, index)
-        context_snapshots.append(snapshot)
-        remaining -= size
-        total_bytes += size
+    context_snapshots, context_bytes = _snapshot_context_files(repo, inputs["context_files"], remaining, artifact_staging)
+    total_bytes += context_bytes
     context: dict[str, Any] = {
         "goal": config["goal"],
         "task_text": inputs["task_text"],
@@ -800,12 +1025,20 @@ def snapshot_initial_context(
     }
     if excerpt_snapshots:
         context["source_excerpts"] = excerpt_snapshots
-    if evidence_snapshots:
-        if paged(context):
-            _evidence.task_mcp_parts(evidence_snapshots)
-        else:
-            _validate_inline_evidence(evidence_snapshots, total_bytes + evidence_bytes)
-        context["evidence_files"] = evidence_snapshots
+    if raw_evidence:
+        plan = _EvidenceResolutionPlan(
+            packet_meta=packet_meta,
+            base_files=base_files,
+            has_excerpts=bool(source_excerpt_specs),
+            artifact_staging=artifact_staging,
+            paged=paged,
+            total_bytes=total_bytes,
+        )
+        inline_evidence, spilled = _resolve_evidence_snapshots(raw_evidence, context, plan)
+        if inline_evidence:
+            context["evidence_files"] = inline_evidence
+        if spilled:
+            context["spilled_evidence"] = spilled
     if packet_meta is not None:
         context["review_packet"] = packet_meta
     return context
@@ -844,11 +1077,39 @@ def _is_frozen_evidence_file(item: object) -> bool:
     return len(raw) == size and hashlib.sha256(raw).hexdigest() == item["sha256"]
 
 
+def _is_spilled_evidence_entry(item: object, index: int) -> bool:
+    if not isinstance(item, dict):
+        return False
+    name, size, handle = item.get("name"), item.get("size"), item.get("handle")
+    locator = f"{index:04d}"
+    return (
+        isinstance(name, str) and "\x00" not in name and 0 < len(name.strip()) <= 256
+        and item.get("uri") == f"evidence/{locator}"
+        and type(size) is int and 0 < size <= MAX_SPILLED_EVIDENCE_BYTES
+        and _is_sha256(item.get("sha256"))
+        and isinstance(handle, dict)
+        and handle.get("kind") == "ergora.artifact_handle"
+        and handle.get("store") == "local_ro"
+        and handle.get("locator") == locator
+        and handle.get("sealed_readonly") is True
+        and handle.get("provenance") == {"name": name}
+        and handle.get("sha256") == item["sha256"]
+        and handle.get("size_bytes") == size
+        and _is_sha256(handle.get("block_table_sha256"))
+    )
+
+
 def _has_frozen_evidence_material(initial_context: dict, extra: dict) -> bool:
     files = initial_context.get("evidence_files")
     if (
         isinstance(files, list) and 1 <= len(files) <= MAX_EVIDENCE_FILES
         and all(_is_frozen_evidence_file(item) for item in files)
+    ):
+        return True
+    spilled = initial_context.get("spilled_evidence")
+    if (
+        isinstance(spilled, list) and 1 <= len(spilled) <= MAX_SPILLED_EVIDENCE_FILES
+        and all(_is_spilled_evidence_entry(item, idx) for idx, item in enumerate(spilled))
     ):
         return True
     digests = extra.get("evidence_digests")
@@ -925,6 +1186,7 @@ def admission_report(
     files = [item["source"] for item in initial_context["context_files"]]
     excerpts = initial_context.get("source_excerpts", [])
     evidence = initial_context.get("evidence_files", [])
+    spilled = spilled_evidence(initial_context)
     diagnostics = list(sections.diagnostics)
     if (
         mode == "text-only"
@@ -933,6 +1195,7 @@ def admission_report(
         and not files
         and not excerpts
         and not evidence
+        and not spilled
     ):
         diagnostics.append({
             "code": "workspace_context_unavailable",
@@ -956,6 +1219,8 @@ def admission_report(
         ]
     if evidence:
         context["evidence_files"] = [{key: item[key] for key in ("name", "sha256", "size")} for item in evidence]
+    if spilled:
+        context["spilled_evidence"] = [{key: item[key] for key in ("name", "uri", "sha256", "size")} for item in spilled]
     if isinstance(initial_context.get("review_packet"), dict):
         context["review_packet"] = dict(initial_context["review_packet"])
         diagnostics.extend(context["review_packet"].get("diagnostics", ()))
@@ -1004,6 +1269,29 @@ def verify_leaf_skill_bindings(checked: dict, run: dict) -> None:
         raise ValueError("Autopilot leaf_skills differ from the frozen manifest")
 
 
+def _bind_manifest_leaf(leaf: dict[str, Any], agents: dict[str, dict[str, Any]], run_id: str) -> dict[str, Any]:
+    instance = agents.get(leaf["path"])
+    if (
+        instance is None
+        or instance.get("role", "tool") != leaf["role"]
+        or instance.get("capability") != leaf.get("capability")
+        or instance.get("ref") != leaf.get("ref")
+        or ("short_path" in leaf and leaf["short_path"] != leaf["path"].removeprefix("root/"))
+    ):
+        raise ValueError(f"Autopilot run {run_id} leaf {leaf['path']} differs from frozen manifest instance")
+    if instance["kind"] == "agent":
+        perms = instance.get("permissions") or {}
+        frozen_readonly = not (perms.get("write") or perms.get("shell") or perms.get("network"))
+        if not frozen_readonly and leaf.get("readonly_safe") is True:
+            raise ValueError(f"Autopilot run {run_id} leaf {leaf['path']} readonly_safe differs from frozen manifest")
+        effective_readonly = frozen_readonly and bool(leaf.get("readonly_safe", frozen_readonly))
+        leaf = {**leaf, "readonly_safe": effective_readonly}
+    if instance.get("role") == "reviewer":
+        requirement = frozen_review_requirement(leaf, instance, run_id)
+        leaf = {**leaf, "review_requirement": requirement}
+    return leaf
+
+
 def bind_frozen_review_requirements(
     run_dir: Path, run: dict[str, Any], *, complete: bool = False,
 ) -> list[dict[str, Any]]:
@@ -1017,16 +1305,7 @@ def bind_frozen_review_requirements(
     require_unique_leaf_paths(instances, "Frozen Autopilot manifest")
     require_unique_leaf_paths(leaves, "Stored Autopilot run")
     agents = {instance["path"]: instance for instance in instances}
-    bound_leaves = []
-    for leaf in leaves:
-        instance = agents.get(leaf["path"])
-        if (instance is None or instance.get("role", "tool") != leaf["role"] or instance.get("capability") != leaf.get("capability") or instance.get("ref") != leaf.get("ref")
-                or ("short_path" in leaf and leaf["short_path"] != leaf["path"].removeprefix("root/"))):
-            raise ValueError(f"Autopilot run {run['run_id']} leaf {leaf['path']} differs from frozen manifest instance")
-        if instance.get("role") == "reviewer":
-            requirement = frozen_review_requirement(leaf, instance, run["run_id"])
-            leaf = {**leaf, "review_requirement": requirement}
-        bound_leaves.append(leaf)
+    bound_leaves = [_bind_manifest_leaf(leaf, agents, run["run_id"]) for leaf in leaves]
     manifest_reviewers = {path for path, instance in agents.items() if instance.get("role") == "reviewer"}
     bound_reviewers = {leaf["path"] for leaf in bound_leaves if leaf["role"] == "reviewer"}
     if bound_reviewers != manifest_reviewers:

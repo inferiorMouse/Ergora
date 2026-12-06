@@ -7,9 +7,11 @@ import importlib.util
 import json
 import os
 import re
+import signal
 import sys
 import tempfile
-from contextlib import aclosing
+import threading
+from contextlib import aclosing, contextmanager, suppress
 from dataclasses import dataclass
 from difflib import get_close_matches
 from functools import wraps
@@ -799,6 +801,63 @@ async def _stdin_lines():
             transport.close()
 
 
+class _GracefulShutdown(BaseException):
+    """Signal-triggered graceful shutdown before or after the stdio event loop."""
+
+
+def _can_manage_sigterm() -> bool:
+    return (
+        os.name == "posix"
+        and hasattr(signal, "SIGTERM")
+        and threading.current_thread() is threading.main_thread()
+    )
+
+
+@contextmanager
+def _sigterm_as_graceful_shutdown():
+    if not _can_manage_sigterm():
+        yield
+        return
+
+    def _handle(_signum, _frame):
+        raise _GracefulShutdown()
+
+    previous = signal.signal(signal.SIGTERM, _handle)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+@contextmanager
+def _loop_sigterm_cancel(lifetime):
+    installed = False
+    if _can_manage_sigterm():
+        loop = asyncio.get_running_loop()
+        with suppress(NotImplementedError, RuntimeError, ValueError):
+            loop.add_signal_handler(signal.SIGTERM, lifetime.cancel)
+            installed = True
+    try:
+        yield
+    finally:
+        if installed:
+            masked = False
+            if hasattr(signal, "pthread_sigmask"):
+                with suppress(OSError, ValueError):
+                    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+                    masked = True
+            try:
+                with suppress(NotImplementedError, RuntimeError, ValueError):
+                    asyncio.get_running_loop().remove_signal_handler(signal.SIGTERM)
+                # Keep SIGTERM ignored while unwinding into serve()'s closed-event flush.
+                with suppress(ValueError):
+                    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            finally:
+                if masked:
+                    with suppress(OSError, ValueError):
+                        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+
+
 async def _serve_stdio(view, writer):
     import anyio
     from mcp.server.stdio import stdio_server
@@ -824,7 +883,7 @@ async def _serve_stdio(view, writer):
         return result
 
     server = _build_server(view, observe)._lowlevel_server
-    with anyio.CancelScope() as lifetime:
+    with anyio.CancelScope() as lifetime, _loop_sigterm_cancel(lifetime):
         async with aclosing(_stdin_lines()) as lines, stdio_server(stdin=cast(Any, lines)) as (requests, responses):
             await server.run(requests, responses, server.create_initialization_options())
 
@@ -850,11 +909,16 @@ def serve(path: Path, digest: str, audit: Path) -> None:
         if stream.tell():
             raise ValueError("Task MCP requires an unused audit file")
         writer = _AuditWriter(stream, digest)
-        writer.record(event="started", identity=processes.identity(os.getpid()), environment_keys=sorted(os.environ))
-        try:
-            anyio.run(_serve_stdio, view, writer)
-        finally:
-            stream.write(writer.closed)
+        with _sigterm_as_graceful_shutdown():
+            try:
+                with suppress(_GracefulShutdown):
+                    writer.record(event="started", identity=processes.identity(os.getpid()), environment_keys=sorted(os.environ))
+                    anyio.run(_serve_stdio, view, writer)
+            finally:
+                if stream.tell():
+                    if _can_manage_sigterm():
+                        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                    stream.write(writer.closed)
 
 
 async def _cancel_probe_on_stop(scope, stop_requested, remaining) -> None:

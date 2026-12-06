@@ -423,18 +423,25 @@ def test_zero_review_specialist_requires_human_acceptance(tmp_path: Path, monkey
     state, _ = _make_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
     workflow_definitions.install_preset(state, "training-optimization-specialists")
-    run = engine.start_run(
+    # Pure read-only 0-reviewer workflow auto-completes when auto_accept=True, but execution handoff still fails closed.
+    auto_run = engine.start_run(
         state, raw_config=_training_run_config(auto_accept=True, workflow="ergora-specialist-design"),
+    )
+    assert auto_run["status"] == "completed"
+    assert auto_run["acceptance_report"]["review_verdicts"] == []
+    assert auto_run["acceptance_report"]["all_reviews_approved"] is False
+    with pytest.raises(ValueError, match="final acceptance|independent reviewer approval"):
+        handoff.export_execution_handoff(state, auto_run["run_id"], kind="development-work")
+
+    # Default auto_accept=False pauses for human acceptance and unlocks execution handoff after explicit approval.
+    run = engine.start_run(
+        state, raw_config=_training_run_config(auto_accept=False, workflow="ergora-specialist-design"),
     )
     assert run["status"] == "awaiting_acceptance"
     assert run["acceptance_report"]["review_verdicts"] == []
     assert run["acceptance_report"]["all_reviews_approved"] is False
     assert "approve" in run["pending_decision"]["options"]
     run_id = run["run_id"]
-    _resign_run_state(state, run_id, lambda doc: doc["acceptance_report"].update(all_reviews_approved=True))
-    paused = engine.set_checkpoint(state, run_id, "final_accept", mode="auto")
-    assert paused["status"] == "awaiting_acceptance"
-    assert paused["checkpoint_changes"][-1]["released_paused_checkpoint"] is False
     decision_id = run["pending_decision"]["decision_id"]
     accepted = engine.decide_run(
         state, run_id, "approve", engine.DecisionOptions(expected_decision_id=decision_id),

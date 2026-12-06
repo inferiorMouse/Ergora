@@ -47,13 +47,33 @@ def _expiry(evidence: dict) -> datetime:
     return min(memory.parse_expiry(evidence.get("expires_at")) or maximum, maximum)
 
 
+def _allows_zero_tokens(evidence: dict) -> bool:
+    if not isinstance(evidence, dict):
+        return False
+    signals = evidence.get("signals")
+    return (
+        evidence.get("terminal_status") == "failed"
+        and isinstance(signals, list)
+        and bool(signals)
+        and all(
+            isinstance(signal, dict)
+            and signal.get("category") == "failure_signature"
+            and not signal.get("ambiguous")
+            and isinstance(signal.get("signature"), str)
+            and signal["signature"].startswith("timed_out_")
+            for signal in signals
+        )
+    )
+
+
 def _eligible(evidence: dict) -> bool:
+    min_tokens = 0 if _allows_zero_tokens(evidence) else 1
     return (isinstance(evidence, dict) and evidence.get("verified") is True and not evidence.get("already_distilled")
             and evidence.get("terminal_status") in ("completed", "failed")
             and _digest(evidence.get("snapshot")) and _digest(evidence.get("state_sha256"))
             and _text(evidence.get("run_id"), 128) and memory.valid_lesson_scope(evidence.get("repo_scope"))
             and evidence["repo_scope"]["project"] == evidence.get("project")
-            and type(evidence.get("metered_tokens")) is int and evidence["metered_tokens"] > 0
+            and type(evidence.get("metered_tokens")) is int and evidence["metered_tokens"] >= min_tokens
             and _finite(evidence.get("wall_seconds")) and evidence["wall_seconds"] > 0
             and evidence.get("projection_sha256") == canonical_sha256({k: v for k, v in evidence.items() if k != "projection_sha256"})
             and _expiry(evidence) > datetime.now(UTC))

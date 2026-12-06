@@ -2476,3 +2476,239 @@ def test_autopilot_owner_retains_spilled_context_and_pinned_tree(scoped, mounted
     retained.chmod(0o400)
     with pytest.raises(ValueError, match="changed"):
         handoff.inspect_handoff(State(state.root), rid, record["handoff_id"])
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native Task MCP requires Linux")
+def test_processes_run_allows_clean_task_mcp_child_closed_event(scoped, tmp_path: Path, source_task_mcp):
+    """Clean CLI exit gives a Task MCP descendant a short SIGTERM grace window to flush its closed event."""
+    import textwrap
+
+    _, _, scope = scoped
+    scope_path = Path(scope["path"])
+    scope_sha = scope["sha256"]
+    audit_path = tmp_path / "run.mcp-native.jsonl"
+
+    # Fake agent CLI: spawn real task-mcp server, run initialize + tools/list, then exit 0
+    # immediately without waiting for the MCP child (mirroring codex exec exit timing).
+    fake_cli = tmp_path / "fake_cli.py"
+    fake_cli.write_text(
+        textwrap.dedent(
+            """\
+            import json, os, subprocess, sys
+
+            mcp_python, scope_path, scope_sha, audit_path = sys.argv[1:5]
+            mcp_cmd = [mcp_python, "-I", "-m", "ergora.agents.mcp", scope_path, scope_sha, audit_path]
+            child = subprocess.Popen(mcp_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            assert child.stdin is not None and child.stdout is not None
+            def send(msg):
+                child.stdin.write((json.dumps(msg) + "\\n").encode("utf-8"))
+                child.stdin.flush()
+            send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "fake", "version": "1"}}})
+            assert json.loads(child.stdout.readline().decode("utf-8"))["id"] == 1
+            send({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+            send({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+            resp = json.loads(child.stdout.readline().decode("utf-8"))
+            assert resp["id"] == 2 and resp["result"]["tools"]
+            # Leave stdin open via a background sleeper so the MCP child relies on SIGTERM grace, not just EOF.
+            subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"], stdin=child.stdin)
+            os._exit(0)
+            """
+        ),
+        encoding="utf-8",
+    )
+    mcp_python = str(source_task_mcp / "bin" / "python")
+    src_root = str(Path(task_mcp.__file__).resolve().parents[2])
+    out_dir = tmp_path / "proc-out"
+    result = processes.run([sys.executable, str(fake_cli), mcp_python, str(scope_path), scope_sha, str(audit_path)], tmp_path, out_dir, 30)
+    assert result["status"] == "succeeded" and result["returncode"] == 0, (out_dir / "stderr.txt").read_text(encoding="utf-8")
+    raw = audit_path.read_bytes()
+    cleanup = task_mcp.verify_cleanup(raw, scope_sha)
+    assert cleanup["state"] == "closed"
+    receipt = task_mcp.verify_native(audit_path, scope_sha)
+    assert receipt["ready"] is True
+
+    # Also verify supervised=True in an isolated child process (to avoid mutating pytest's subreaper flag).
+    sup_audit = tmp_path / "sup.mcp-native.jsonl"
+    sup_out = tmp_path / "sup-out"
+    sup_script = textwrap.dedent(
+        """\
+        import sys
+        from pathlib import Path
+        sys.path.insert(0, sys.argv[6])
+        from ergora.runtime import processes
+        res = processes.run(
+            [sys.executable, sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]],
+            Path(sys.argv[7]), Path(sys.argv[8]), None, supervised=True,
+        )
+        assert res["status"] == "succeeded" and res["returncode"] == 0, res
+        """
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", sup_script, str(fake_cli), mcp_python, str(scope_path), scope_sha, str(sup_audit), src_root, str(tmp_path), str(sup_out)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert task_mcp.verify_cleanup(sup_audit.read_bytes(), scope_sha)["state"] == "closed"
+
+    # Non-zero exit still escalates immediately to SIGKILL (no grace delay) and kills SIGTERM-ignoring descendants.
+    stubborn = tmp_path / "stubborn.py"
+    stubborn.write_text(
+        "import signal, subprocess, sys\n"
+        "subprocess.Popen([sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'])\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    bad = processes.run([sys.executable, str(stubborn)], tmp_path, tmp_path / "bad-out", 10)
+    assert bad["status"] == "failed" and bad["returncode"] == 1
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native Task MCP requires Linux")
+def test_oversized_review_packet_spills_to_sealed_artifact_handle_readable_and_queryable_via_task_mcp(
+    scoped, tmp_path: Path, monkeypatch, source_task_mcp,
+):
+    """A >2 MiB review packet spills oversized diff entries to sealed ArtifactHandles readable & queryable via Task MCP."""
+    from mcp import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    from ergora.autopilot import _store, engine, handoff
+    from ergora.development.review import packets as review_packets
+
+    state, _, _ = scoped
+    repo = Path(state.project("demo")["repo"])
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Tester",
+        "GIT_AUTHOR_EMAIL": "tester@example.com",
+        "GIT_COMMITTER_NAME": "Tester",
+        "GIT_COMMITTER_EMAIL": "tester@example.com",
+    }
+    big_file = repo / "large_module.py"
+    big_file.write_text("HEADER = 'base'\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "large_module.py"], check=True, env=git_env)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "base"], check=True, env=git_env)
+    base_sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+    # Build a >2.2 MiB diff (36+ 64 KiB chunks, exceeding the 32-attachment inline Task MCP ceiling).
+    filler_line = "VALUE = '" + ("x" * 100) + "'\n"
+    needle = "DEEP_SENTINEL_BUG_MARKER_2026 = 99991\n"
+    body = (filler_line * 21_500) + needle + (filler_line * 100)
+    assert len(body.encode("utf-8")) > 2_300_000
+    big_file.write_text(body, encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "large_module.py"], check=True, env=git_env)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "large-change"], check=True, env=git_env)
+    head_sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+    req_file = tmp_path / "req.md"
+    req_file.write_text("# Review Request\nFind the deep sentinel bug.\n", encoding="utf-8")
+    packet_dir = tmp_path / "large-packet"
+    review_packets.prepare(
+        repo,
+        repository_id="demo",
+        base=base_sha,
+        head=head_sha,
+        requirements=req_file,
+        destination=packet_dir,
+        max_source_bytes=4_000_000,
+    )
+
+    # 1. Explicit mode=text-only still fails closed for an oversized (>2 MiB) packet.
+    with pytest.raises(ValueError, match="exceed"):
+        engine.start_run(
+            state,
+            raw_config={"project": "demo", "workflow": "inner", "goal": "Review large diff", "mode": "text-only"},
+            options=engine.StartOptions(review_packet=packet_dir, auto_advance=False),
+        )
+
+    # 2. Omitting mode auto-upgrades to task-mcp and spills the >2.2 MiB diff to a sealed ArtifactHandle.
+    run = engine.start_run(
+        state,
+        raw_config={"project": "demo", "workflow": "inner", "goal": "Review large diff"},
+        options=engine.StartOptions(review_packet=packet_dir, auto_advance=False),
+    )
+    assert run["admission"]["routes"][0]["mode"] == "task-mcp"
+    spilled = run["initial_context"]["spilled_evidence"]
+    assert len(spilled) == 1
+    diff_item = spilled[0]
+    assert diff_item["uri"] == "evidence/0000"
+    assert diff_item["name"].endswith("-diff.patch")
+    assert diff_item["size"] > 2_300_000
+    assert diff_item["handle"]["sealed_readonly"] is True
+    assert any(item["name"].endswith("-summary.md") for item in run["initial_context"]["evidence_files"])
+
+    # 3. Real Task MCP server exposes both read() and query() over evidence/0000 (finding needle past 2 MiB).
+    async def exercise_mcp(server, stderr):
+        async with (
+            stdio_client(StdioServerParameters(**server), errlog=stderr) as (reader, writer),
+            ClientSession(reader, writer) as session,
+        ):
+            await session.initialize()
+            tool_names = sorted(item.name for item in (await session.list_tools()).tools)
+            assert tool_names == ["list", "query", "read"]
+            listing = json.loads((await session.call_tool("list", {})).content[0].text)["files"]
+            for entry in listing:
+                if entry.get("sources") and not entry["inlined_in_prompt"]:
+                    assert not (await session.call_tool("read", {"path": entry["uri"]})).is_error
+            ev_entry = next(entry for entry in listing if entry["uri"] == "evidence/0000")
+            assert ev_entry["size"] == diff_item["size"]
+            head_page = json.loads((await session.call_tool("read", {"path": "evidence/0000", "offset": 0, "max_bytes": 512})).content[0].text)
+            assert "large_module.py" in head_page["content"] and head_page["next_offset"] == 512
+            q_res = await session.call_tool(
+                "query",
+                {
+                    "uri": "evidence/0000",
+                    "adapter": "structured_filter",
+                    "query": {"mode": "regex", "pattern": "DEEP_SENTINEL_BUG_MARKER_2026"},
+                },
+            )
+            assert not q_res.is_error, q_res.content
+            q_payload = json.loads(q_res.content[0].text)
+            assert q_payload["receipt"]["artifact_sha256"] == diff_item["handle"]["sha256"]
+            assert any("DEEP_SENTINEL_BUG_MARKER_2026" in str(m) for m in q_payload["result"]["matches"])
+
+    def invoke(binding, role, prompt, cwd, output, timeout, schema, *, task_mcp, **kwargs):
+        assert "evidence/0000" in prompt and diff_item["handle"]["sha256"] in prompt
+        with (tmp_path / "ev-client.stderr").open("w", encoding="utf-8", newline="\n") as stderr:
+            asyncio.run(exercise_mcp(task_mcp, stderr))
+        protocol = output.with_suffix(".protocol")
+        protocol.mkdir()
+        (protocol / "prompt.txt").write_bytes(prompt.encode())
+        output.mkdir()
+        raw = json.dumps({"summary": "Found sentinel", "decision": "approve", "artifacts": {"response": "Approved"}}).encode()
+        (output / "result.json").write_bytes(raw)
+        return {
+            "status": "succeeded",
+            "returncode": 0,
+            "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+            "result_sha256": hashlib.sha256(raw).hexdigest(),
+        }
+
+    monkeypatch.setattr(agents, "invoke", invoke)
+    rid = run["run_id"]
+    pending = engine.advance_run(State(state.root), rid)
+    assert pending["status"] == "awaiting_acceptance", pending.get("stop_reason") or pending["node_states"]
+    engine.decide_run(state, rid, "approve", engine.DecisionOptions(expected_decision_id=pending["pending_decision"]["decision_id"]))
+    record = handoff.export_execution_handoff(state, rid, kind="development-work")
+    assert handoff.inspect_handoff(State(state.root), rid, record["handoff_id"])
+
+    # 4. Tampering one byte of the sealed spilled evidence or flipping sealed_readonly fails closed everywhere.
+    run_dir = state.root / "autopilot/runs" / rid
+    assert _store.external_context(run_dir, run["initial_context"], verify=True)
+    bad_ctx = deepcopy(run["initial_context"])
+    bad_ctx["spilled_evidence"][0]["handle"]["sealed_readonly"] = False
+    with pytest.raises(ValueError, match="differs from its frozen source"):
+        _store.external_context(run_dir, bad_ctx, verify=True)
+    with pytest.raises(ValueError, match="malformed|handle object"):
+        _store.external_context(run_dir, {**run["initial_context"], "spilled_evidence": ["bad"]}, verify=True)
+    spilled_path = run_dir / "artifacts/evidence/0000"
+    spilled_path.chmod(0o600)
+    data = bytearray(spilled_path.read_bytes())
+    data[0] ^= 0x01
+    spilled_path.write_bytes(bytes(data))
+    spilled_path.chmod(0o400)
+    with pytest.raises(ValueError, match="changed|digest"):
+        _store.external_context(run_dir, run["initial_context"], verify=True)
+    with pytest.raises(ValueError, match="changed|digest"):
+        handoff.inspect_handoff(State(state.root), rid, record["handoff_id"])

@@ -1663,16 +1663,6 @@ def test_single_source_antigravity_fixed_tier_validation_for_bindings_and_autopi
             },
             r"gemini-4-neon-high.*conflicts with --effort=xhigh",
         ),
-        (
-            {
-                "backend": "codex",
-                "model": "gpt-6.2-sol",
-                "effort": "high",
-                "review_backend": "antigravity-cli",
-                "review_model": "gemini-4-neon-high",
-            },
-            r"gemini-4-neon-high.*conflicts with --effort=xhigh",
-        ),
     ):
         with pytest.raises(ValueError, match=expected_match):
             autopilot_profiles.normalize_config(
@@ -1738,7 +1728,7 @@ def test_single_source_antigravity_fixed_tier_validation_for_bindings_and_autopi
     assert reviewless_cfg["workflow"] == "training-flow-map"
     assert reviewless_cfg["routing"]["model"] == "gemini-4-neon-high"
     assert reviewless_cfg["routing"]["effort"] == "high"
-    assert reviewless_cfg["routing"]["review_effort"] == "xhigh"
+    assert reviewless_cfg["routing"]["review_effort"] == "high"
     assert autopilot_profiles.normalize_config(reviewless_cfg) == reviewless_cfg
     saved_reviewless = autopilot_profiles.save_profile(state, "reviewless-neon-high", reviewless_cfg)
     assert saved_reviewless["config"]["routing"]["model"] == "gemini-4-neon-high"
@@ -1837,3 +1827,86 @@ def test_prepared_leaf_minimum_reports_binding_effort_and_leaf_context(tmp_path)
         match=r"got codex:gpt-6.1-sol.*requires explicit Codex model gpt-6.2-sol.*reasoning_effort at least max",
     ):
         agent_runs.check_input(state, "demo", prepared, model="gpt-6.1-sol")
+
+
+def test_fixed_effort_antigravity_model_infers_tier_when_effort_omitted():
+    from ergora.autopilot import _dispatch
+
+    # 1. Fixed-effort Antigravity SKU without explicit effort satisfies matching floor; lower tier or non-fixed model still fails.
+    high_floor = {"model": "gpt-6.2-sol", "reasoning_effort": "high"}
+    components.validate_agent_minimum(
+        {"tool": "antigravity-cli", "model": "gemini-4-neon-high"},
+        high_floor,
+        allow_provider_switch=True,
+    )
+    components.validate_agent_minimum(
+        {"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh"},
+        {"model": "gpt-6.2-sol", "reasoning_effort": "max"},
+        allow_provider_switch=True,
+    )
+    with pytest.raises(ValueError, match="got 'low'.*requires effort at least high"):
+        components.validate_agent_minimum(
+            {"tool": "antigravity-cli", "model": "gemini-4-neon-low"},
+            high_floor,
+            allow_provider_switch=True,
+        )
+    with pytest.raises(ValueError, match="got None.*requires effort at least high"):
+        components.validate_agent_minimum(
+            {"tool": "antigravity-cli", "model": "gemini-2.5-pro"},
+            high_floor,
+            allow_provider_switch=True,
+        )
+
+    # 2. Omitting review_effort with fixed-effort Antigravity review_model infers its fixed tier cleanly.
+    cfg = autopilot_profiles.normalize_config(
+        {
+            "project": "demo",
+            "workflow": "engineering-review-orthogonal",
+            "routing": {
+                "backend": "codex",
+                "model": "gpt-6.2-sol",
+                "effort": "high",
+                "review_backend": "antigravity-cli",
+                "review_model": "gemini-4-neon-high",
+            },
+        }
+    )
+    assert cfg["routing"]["review_effort"] == "high"
+    leaf_route = _dispatch.routing_for_leaf(cfg["routing"], "reviewer", leaf_path="root/correctness")
+    assert leaf_route["model"] == "gemini-4-neon-high" and leaf_route["effort"] == "high"
+
+    # 3. Per-node override to fixed-effort Antigravity model aligns effort for both reviewer and planner leaves.
+    override_cfg = autopilot_profiles.normalize_config(
+        {
+            "project": "demo",
+            "workflow": "engineering-review-orthogonal",
+            "routing": {
+                "backend": "antigravity-cli",
+                "model": "gemini-4-neon-xhigh",
+                "effort": "xhigh",
+                "node_overrides": {
+                    "root/correctness": {"model": "gemini-4-neon-high"},
+                    "root/planner": {"backend": "antigravity-cli", "model": "gemini-4-neon-high"},
+                },
+            },
+        }
+    )
+    rev = _dispatch.routing_for_leaf(override_cfg["routing"], "reviewer", leaf_path="root/correctness")
+    assert rev["model"] == "gemini-4-neon-high" and rev["effort"] == "high"
+    switched_cfg = autopilot_profiles.normalize_config(
+        {
+            "project": "demo",
+            "workflow": "engineering-review-orthogonal",
+            "routing": {
+                "backend": "codex",
+                "model": "gpt-6.2-sol",
+                "effort": "high",
+                "node_overrides": {
+                    "root/correctness": {"backend": "antigravity-cli", "model": "gemini-4-neon-high"},
+                },
+            },
+        }
+    )
+    switched_rev = _dispatch.routing_for_leaf(switched_cfg["routing"], "reviewer", leaf_path="root/correctness")
+    assert switched_rev["backend"] == "antigravity-cli"
+    assert switched_rev["model"] == "gemini-4-neon-high" and switched_rev["effort"] == "high"

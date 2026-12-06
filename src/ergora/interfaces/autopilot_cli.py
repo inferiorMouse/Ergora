@@ -784,6 +784,14 @@ def _register_run_parsers(ops: Any) -> None:
 
     distill_cmd = ops.add_parser("distill", help="Inspect verified terminal evidence for one local lesson")
     distill_cmd.add_argument("run_id", help="Autopilot run ID")
+    distill_cmd.add_argument("--backend", help="Opt-in backend for synthesizing an ambiguous terminal signal")
+    distill_cmd.add_argument("--model", help="Optional model when --backend is set")
+    distill_cmd.add_argument(
+        "--effort",
+        choices=sorted(profiles.VALID_EFFORTS),
+        help="Optional reasoning effort when --backend is set",
+    )
+    distill_cmd.add_argument("--codex-config", help="Optional Codex config.toml path when --backend is codex")
 
     status_cmd = ops.add_parser("status", help="Inspect full state and pending decision card for an Autopilot run")
     status_cmd.add_argument("run_id", help="Autopilot run ID")
@@ -1103,6 +1111,26 @@ def _handle_decide(state: State, args: Any) -> int:
     return _emit_run(args, run, 0 if args.no_advance else _execution_exit_code(run))
 
 
+def _handle_distill(state: State, args: Any) -> int:
+    backend = getattr(args, "backend", None)
+    model = getattr(args, "model", None)
+    effort = getattr(args, "effort", None)
+    codex_config = getattr(args, "codex_config", None)
+    if backend is None and any(value is not None for value in (model, effort, codex_config)):
+        raise ValueError("--model, --effort, and --codex-config require --backend")
+    synthesis = (
+        engine.DistillSynthesisOptions(
+            backend=backend,
+            model=model,
+            effort=effort,
+            codex_config=codex_config,
+        )
+        if backend is not None
+        else None
+    )
+    return _emit_json(engine.distill_terminal_lessons(state, args.run_id, synthesis=synthesis))
+
+
 def handle_autopilot(args: Any) -> int:
     """Dispatch ``ergora workflow autopilot`` subcommands."""
     if args.operation == "handoff":
@@ -1115,7 +1143,7 @@ def handle_autopilot(args: Any) -> int:
     handlers = {
         "profile": _handle_profile,
         "start": _handle_start,
-        "distill": lambda st, a: _emit_json(engine.distill_terminal_lessons(st, a.run_id)),
+        "distill": _handle_distill,
         "status": _handle_status,
         "events": _handle_events,
         "advance": _handle_advance,

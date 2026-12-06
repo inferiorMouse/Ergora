@@ -202,7 +202,10 @@ def test_absolute_deadline_covers_setup_and_post_spawn_wait(tmp_path, monkeypatc
     assert result['status'] == ('succeeded' if setup_seconds < 1 else 'timed_out')
     assert result['returncode'] == (0 if setup_seconds < 1 else None)
     assert waits == ([.25, None] if setup_seconds < 1 else [])
-    assert len(killed) == (1 if setup_seconds < 1 else 0)
+    if setup_seconds < 1:
+        assert killed[0] == (123, processes.signal.SIGTERM) and killed[-1] == (123, processes.signal.SIGKILL)
+    else:
+        assert killed == []
 
 
 @pytest.mark.skipif(os.name == 'nt', reason='Validate the POSIX prelaunch deadline')

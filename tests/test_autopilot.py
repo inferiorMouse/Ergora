@@ -2543,7 +2543,7 @@ print(json.dumps({{"type": "turn.completed"}}), flush=True)
             "routing": {"backend": "codex", "model": "gpt-6.2-sol"},
         },
     )
-    assert run_ok["status"] == "awaiting_acceptance"
+    assert run_ok["status"] == "completed"
     assert run_ok["acceptance_report"]["all_reviews_approved"] is False
     assert run_ok["config"]["budget"]["leaf_timeout_seconds"] is None
     assert run_ok["config"]["budget"]["inactivity_timeout_seconds"] == 1
@@ -7283,7 +7283,7 @@ def test_node_overrides_heterogeneous_backend_model_routing_and_preflight(tmp_pa
     assert arch_route["backend"] == "codex" and arch_route["model"] is None and arch_route["effort"] is None
     cq_route = _dispatch.routing_for_leaf(cfg["routing"], "reviewer", leaf_path="root/code-quality")
     assert (cq_route["backend"], cq_route["model"], cq_route["effort"]) == (
-        "antigravity-cli", "gemini-4-neon-high", profiles.GEMINI_REVIEW_DEFAULT_EFFORT,
+        "antigravity-cli", "gemini-4-neon-high", "high",
     )
 
     seen_preflight: dict[str, tuple[str, str | None]] = {}
@@ -7922,7 +7922,7 @@ def test_revise_from_requires_an_admitted_leaf(tmp_path):
 def test_human_final_accept_wait_reason(tmp_path):
     state, _ = _make_project(tmp_path)
     run = engine.start_run(state, raw_config={"project": "demo-proj", "workflow": "evidence-report",
-                           "goal": "Report the evidence", "auto_accept": True},
+                           "goal": "Report the evidence", "auto_accept": False},
                            options=engine.StartOptions(leaf_runner=lambda _: {"status": "succeeded", "result": {"summary": "Report ready"}}))
     assert run["status"] == "awaiting_acceptance"
     waiting, = [row for row in engine.read_run_events(state, run["run_id"])["events"] if row["event"] == "checkpoint_waiting"]
@@ -8014,3 +8014,288 @@ def test_independent_reviewer_revision_guards_for_author_and_reviewer(tmp_path):
     assert _dispatch._REVIEWER_REVISION_GUARD not in _dispatch.build_leaf_task(op_round3, reviewer_leaf).content.decode("utf-8")
     assert _dispatch._AUTHOR_REVISION_GUARD in _dispatch.build_leaf_task(op_round3, author_leaf).content.decode("utf-8")
     assert _dispatch._reviewer_feedback_guard(author_leaf, run["feedback_notes"], 2, receipt_backed=True) is None
+
+
+def test_auto_accept_matrix_for_reviewerless_and_reviewed_workflows(tmp_path):
+    from fixtures.workflow_support import definition, imported
+
+    from ergora.autopilot import _checkpoints, _store, handoff
+
+    state, _ = _make_project(tmp_path)
+
+    def ok_runner(attempt):
+        if attempt["leaf"]["role"] == "reviewer":
+            return {"status": "succeeded", "result": {"summary": "advisory ok", "verdict": "approve"}}
+        return {"status": "succeeded", "result": {"summary": "mapped cleanly"}}
+
+    # 1. Pure read-only 0-reviewer workflow (training-flow-map) auto-completes when auto_accept=True,
+    # while keeping all_reviews_approved strictly False and still blocking execution handoff.
+    auto_run = engine.start_run(
+        state,
+        raw_config={"project": "demo-proj", "workflow": "training-flow-map", "goal": "Map flow", "auto_accept": True},
+        options=engine.StartOptions(leaf_runner=ok_runner),
+    )
+    assert auto_run["status"] == "completed"
+    assert auto_run["acceptance_report"]["all_reviews_approved"] is False
+    assert auto_run["acceptance_report"]["review_verdicts"] == []
+    with pytest.raises(ValueError, match="final acceptance|independent reviewer approval"):
+        handoff.export_execution_handoff(state, auto_run["run_id"], kind="development-work")
+
+    # 2. Same workflow with auto_accept=False pauses with clear no-reviewer reason; releasing final_accept->auto works
+    # when the leaf receipt is verified (and still fails closed if custom-runner receipts are unverified).
+    paused_run = engine.start_run(
+        state,
+        raw_config={"project": "demo-proj", "workflow": "training-flow-map", "goal": "Map flow", "auto_accept": False},
+        options=engine.StartOptions(leaf_runner=ok_runner),
+    )
+    assert paused_run["status"] == "awaiting_acceptance"
+    assert "no reviewer leaf declared" in paused_run["pending_decision"]["summary"]
+    run_dir, loaded = _store.load_run_state(state, paused_run["run_id"])
+    loaded["checkpoints"]["final_accept"] = {"mode": "auto", "when": "after"}
+    assert _checkpoints.release_pending_checkpoint_if_unblocked(
+        engine.ExecContext(state, run_dir, leaf_runner=ok_runner),
+        loaded,
+        "final_accept",
+        {"mode": "auto", "when": "after"},
+        engine.CheckpointOptions(expected_decision_id=paused_run["pending_decision"]["decision_id"]),
+    ) is True
+    assert loaded["status"] == "running" and loaded["pending_decision"] is None
+    _store.save_run_state(run_dir, loaded)
+    finished = engine.advance_run(state, paused_run["run_id"], leaf_runner=ok_runner)
+    assert finished["status"] == "completed"
+    assert finished["acceptance_report"]["all_reviews_approved"] is False
+
+    # 3. Workflow with an advisory-only reviewer leaf STILL pauses under auto_accept=True.
+    reviewer_ref = workflow_ref(agent_definitions.import_bundle(state, EXAMPLES / "agents/architecture-reviewer"), "agent")
+    advisory_wf = definition("advisory-only-wf", [{**workflow_leaf("adv", reviewer_ref), "review_requirement": "advisory"}])
+    imported((state, None, tmp_path), advisory_wf)
+    advisory_run = engine.start_run(
+        state,
+        raw_config={"project": "demo-proj", "workflow": "advisory-only-wf", "goal": "Advisory check", "auto_accept": True},
+        options=engine.StartOptions(leaf_runner=ok_runner),
+    )
+    assert advisory_run["status"] == "awaiting_acceptance"
+    assert advisory_run["acceptance_report"]["all_reviews_approved"] is False
+
+    # 4. Non-readonly, tool-capability, measured-adoption, and benchmark 0-reviewer shapes NEVER auto-accept.
+    base_report = {
+        "all_reviews_approved": False,
+        "review_verdicts": [],
+        "leaf_results": [{"node": "root/step", "status": "completed"}],
+    }
+    base_run = {"config": {"loop": {}}}
+    ro_leaf = {"path": "root/step", "readonly_safe": True}
+    assert _checkpoints._can_auto_accept(base_run, [ro_leaf], base_report, None) is True
+    assert _checkpoints._can_auto_accept(base_run, [{"path": "root/step", "readonly_safe": False}], base_report, None) is False
+    assert _checkpoints._can_auto_accept(base_run, [{**ro_leaf, "capability": "job.local"}], base_report, None) is False
+    assert _checkpoints._can_auto_accept({"config": {"loop": {"benchmark": {}}}}, [ro_leaf], base_report, None) is False
+    assert _checkpoints._can_auto_accept(base_run, [ro_leaf], base_report, {"measured_adoption_eligible": False}) is False
+    unverified_report = {**base_report, "leaf_results": [{"node": "root/step", "status": "unverified"}]}
+    assert _checkpoints._can_auto_accept(base_run, [ro_leaf], unverified_report, None) is False
+
+
+def test_reviewer_rejection_feedback_includes_bounded_excerpt_and_receipt_ref(tmp_path):
+    from ergora.autopilot import _checkpoints, _dispatch
+
+    state, _ = _make_project(tmp_path)
+    seen_tasks: dict[tuple[int, str], str] = {}
+    detailed_finding = "BLOCKER: src/core.py:42 leaks state across rounds.\n" + ("evidence-line\n" * 400)
+
+    def runner(attempt):
+        seen_tasks[(attempt["round"], attempt["leaf"]["path"])] = attempt["task_text"]
+        if attempt["leaf"]["role"] == "reviewer":
+            if attempt["round"] == 1:
+                return {
+                    "status": "succeeded",
+                    "result": {
+                        "summary": "Found blocking state leak",
+                        "decision": "request-changes",
+                        "artifacts": {"response": detailed_finding},
+                    },
+                }
+            return {"status": "succeeded", "result": {"summary": "Fix verified", "decision": "approve", "artifacts": {"response": "OK"}}}
+        return {"status": "succeeded", "result": {"summary": f"proposal r{attempt['round']}"}}
+
+    run = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo-proj",
+            "workflow": "template-forge",
+            "goal": "Carry concrete findings into revision round",
+            "auto_accept": True,
+            "budget": {"max_rounds": 2},
+        },
+        options=engine.StartOptions(leaf_runner=runner),
+    )
+    assert run["status"] == "completed" and run["round"] == 2
+    note = run["feedback_notes"][0]["note"]
+    assert "[run=" in note and "sha256=" in note
+    assert "Found blocking state leak" in note
+    assert "Findings excerpt:\nBLOCKER: src/core.py:42 leaks state across rounds." in note
+    assert "[truncated]" in note
+    assert len(note) <= _checkpoints._MAX_TOTAL_REVIEWER_FEEDBACK_CHARS
+    author_r2 = seen_tasks[(2, "root/author-and-pack")]
+    assert "BLOCKER: src/core.py:42 leaks state across rounds." in author_r2
+    author_leaf = next(item for item in run["leaves"] if item["path"] == "root/author-and-pack")
+    _dispatch.verify_leaf_task_prefix(author_r2.encode("utf-8"), run, author_leaf, 2, [])
+
+    # Multi-reviewer rejections reserve every reviewer header/summary before dividing excerpt budget.
+    three_leaves = [{"path": f"root/r{i}", "short_path": f"r{i}", "role": "reviewer"} for i in (1, 2, 3)]
+    three_report = {
+        "leaf_results": [
+            {"node": f"root/r{i}", "short_node": f"r{i}", "status": "completed", "summary": f"summary-{i}",
+             "agent_run_id": f"{i:032x}", "output_sha256": f"{i:064x}"}
+            for i in (1, 2, 3)
+        ],
+    }
+    three_run = {"node_states": {f"root/r{i}": {"status": "completed"} for i in (1, 2, 3)}}
+    three_ctx = engine.ExecContext(state, tmp_path)
+    orig_excerpt = _checkpoints._verified_reviewer_excerpt
+    try:
+        _checkpoints._verified_reviewer_excerpt = lambda _ctx, _run, leaf: f"detail-{leaf['short_path']}-" + ("z" * 5000)
+        multi_note = _checkpoints._reviewer_rejection_notes(three_ctx, three_run, three_leaves, three_report, {"r1", "r2", "r3"})
+    finally:
+        _checkpoints._verified_reviewer_excerpt = orig_excerpt
+    assert len(multi_note) <= _checkpoints._MAX_TOTAL_REVIEWER_FEEDBACK_CHARS
+    for idx in (1, 2, 3):
+        assert f"r{idx} [" in multi_note and f": summary-{idx}" in multi_note and f"detail-r{idx}-" in multi_note
+
+
+def test_specialist_fanout_defaults_to_3600s_wall_seconds():
+    spec_cfg = profiles.normalize_config(
+        {"project": "demo-proj", "workflow": "training-optimization-specialists", "goal": "Screen all domains"}
+    )
+    assert spec_cfg["budget"]["wall_seconds"] == profiles.SPECIALIST_DEFAULT_WALL_SECONDS == 3600
+    assert "wall_seconds" in spec_cfg["budget"]["defaulted_fields"]
+    assert spec_cfg["budget"]["max_rounds"] == profiles.DEFAULT_MAX_ROUNDS == 3
+    assert spec_cfg["budget"]["leaf_timeout_seconds"] is None
+    assert spec_cfg["budget"]["inactivity_timeout_seconds"] == profiles.DEFAULT_INACTIVITY_TIMEOUT_SECONDS == 600
+    assert profiles.normalize_config(spec_cfg) == spec_cfg
+
+    # Explicit operator override is preserved as non-defaulted.
+    explicit_cfg = profiles.normalize_config(
+        {
+            "project": "demo-proj",
+            "workflow": "training-optimization-specialists",
+            "goal": "Quick screen",
+            "budget": {"wall_seconds": 1800},
+        }
+    )
+    assert explicit_cfg["budget"]["wall_seconds"] == 1800
+    assert "wall_seconds" not in explicit_cfg["budget"]["defaulted_fields"]
+
+    # Direct root workflow ID also resolves specialist-fanout default, while other presets keep 1800s.
+    by_root = profiles.normalize_config(
+        {"project": "demo-proj", "workflow": "ergora-training-specialist-proposal", "goal": "Screen"}
+    )
+    assert by_root["budget"]["wall_seconds"] == 3600
+    flow_cfg = profiles.normalize_config({"project": "demo-proj", "workflow": "training-flow-map", "goal": "Map"})
+    assert flow_cfg["budget"]["wall_seconds"] == profiles.DEFAULT_WALL_SECONDS == 1800
+
+
+def test_explicit_node_overrides_and_review_backend_waive_switch_boilerplate_while_enforcing_floor(tmp_path):
+    state, _ = _make_project(tmp_path)
+
+    # 1. Explicit node_overrides with backend/model waives allow_provider_switch + backend_reason boilerplate.
+    node_run = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo-proj",
+            "workflow": "training-flow-map",
+            "goal": "Switch single leaf explicitly",
+            "routing": {
+                "node_overrides": {
+                    "root/map": {"backend": "antigravity-cli", "model": "gemini-4-neon-high"},
+                },
+            },
+        },
+        options=engine.StartOptions(auto_advance=False),
+    )
+    route, = node_run["admission"]["routes"]
+    assert route["tool"] == "antigravity-cli" and route["model"] == "gemini-4-neon-high"
+    leaf_route = _dispatch.routing_for_leaf(node_run["config"]["routing"], "performance-analyst", leaf_path="root/map")
+    assert leaf_route["allow_provider_switch"] is True
+    assert leaf_route["backend_reason"] == "explicit routing.node_overrides['root/map']"
+
+    # 2. invocation_minimum floor is STILL strictly enforced on explicit node_overrides.
+    with pytest.raises(ValueError, match=r"root/map.*got 'low'.*requires effort at least high"):
+        engine.start_run(
+            state,
+            raw_config={
+                "project": "demo-proj",
+                "workflow": "training-flow-map",
+                "goal": "Below-floor override must still fail",
+                "routing": {
+                    "node_overrides": {
+                        "root/map": {"backend": "antigravity-cli", "model": "gemini-4-neon-low"},
+                    },
+                },
+            },
+            options=engine.StartOptions(auto_advance=False),
+        )
+
+    # 3. Explicit review_backend / review_model waives boilerplate for reviewer leaves only.
+    rev_run = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo-proj",
+            "workflow": "engineering-review-orthogonal",
+            "goal": "Switch reviewer leaves explicitly",
+            "routing": {
+                "review_backend": "antigravity-cli",
+                "review_model": "gemini-4-neon-xhigh",
+            },
+        },
+        options=engine.StartOptions(auto_advance=False),
+    )
+    assert all(row["tool"] == "antigravity-cli" and row["model"] == "gemini-4-neon-xhigh" for row in rev_run["admission"]["routes"])
+    rev_route = _dispatch.routing_for_leaf(rev_run["config"]["routing"], "reviewer", leaf_path="root/correctness")
+    assert rev_route["allow_provider_switch"] is True
+    assert rev_route["backend_reason"] == "explicit routing.review_backend/review_model"
+
+    # 4. Top-level backend switch without node_overrides / review_backend STILL requires allow_provider_switch + backend_reason.
+    with pytest.raises(ValueError, match=r"allow-provider-switch.*backend-reason"):
+        engine.start_run(
+            state,
+            raw_config={
+                "project": "demo-proj",
+                "workflow": "training-flow-map",
+                "goal": "Unqualified top-level switch must still require explicit reason",
+                "routing": {"backend": "antigravity-cli", "model": "gemini-4-neon-high"},
+            },
+            options=engine.StartOptions(auto_advance=False),
+        )
+
+    # 5. Redundant same-provider review_backend or node_overrides[leaf].backend MUST NOT bypass model pinning.
+    with pytest.raises(ValueError, match=r"requires explicit Codex model"):
+        engine.start_run(
+            state,
+            raw_config={
+                "project": "demo-proj",
+                "workflow": "training-flow-map",
+                "goal": "No-op same-backend override must not bypass model pin",
+                "routing": {
+                    "backend": "codex",
+                    "model": "gpt-6.1-sol",
+                    "effort": "high",
+                    "node_overrides": {"root/map": {"backend": "codex"}},
+                },
+            },
+            options=engine.StartOptions(auto_advance=False),
+        )
+    with pytest.raises(ValueError, match=r"requires explicit Codex model"):
+        engine.start_run(
+            state,
+            raw_config={
+                "project": "demo-proj",
+                "workflow": "engineering-review-orthogonal",
+                "goal": "No-op same-backend review_backend must not bypass model pin",
+                "routing": {
+                    "backend": "codex",
+                    "model": "gpt-6.1-sol",
+                    "effort": "xhigh",
+                    "review_backend": "codex",
+                },
+            },
+            options=engine.StartOptions(auto_advance=False),
+        )

@@ -242,7 +242,7 @@ def _review(verdict: str | None = "approve") -> dict:
 @pytest.mark.parametrize(
     ("verdicts", "measured", "status"),
     [
-        ((), False, "awaiting_acceptance"),
+        ((), False, "completed"),
         (("approve",), False, "completed"),
         (("approve", "request-changes"), False, "awaiting_acceptance"),
         (("approve", None), False, "awaiting_acceptance"),
@@ -280,13 +280,17 @@ def test_auto_accept_requires_independent_review(
     assert run["status"] == status
     report = run["acceptance_report"]
     assert [item["verdict"] for item in report["review_verdicts"]] == [verdict or "unknown" for verdict in verdicts]
+    if not verdicts:
+        assert report["all_reviews_approved"] is False
+        with pytest.raises(ValueError, match="final acceptance|independent reviewer approval"):
+            handoff.export_execution_handoff(state, run["run_id"], kind="development-work")
     if measured:
         assert report["all_reviews_approved"] and report["evidence_trust"]["tier"] == 2
         assert "approve" not in run["pending_decision"]["options"]
         with pytest.raises(ValueError, match="Cannot approve measured-adoption acceptance"):
             engine.decide_run(state, run["run_id"], "approve", engine.DecisionOptions(leaf_runner=_no_dispatch))
         assert engine.inspect_run(state, run["run_id"])["status"] == "awaiting_acceptance"
-    if status == "completed":
+    if status == "completed" and verdicts:
         run_id = run["run_id"]
         path = state.root / "autopilot" / "runs" / run_id / "state.json"
         reordered = json.loads(path.read_bytes())

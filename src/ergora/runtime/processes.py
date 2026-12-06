@@ -372,6 +372,80 @@ def _observe_direct_child_start(pid: int) -> dict:
         return {'state': 'invalid', 'error': str(error)}
 
 
+_GRACEFUL_DESCENDANT_SHUTDOWN_SECONDS = 0.5
+_GRACEFUL_DESCENDANT_POLL_SECONDS = 0.01
+_REAL_SLEEP = time.sleep
+
+
+def _sleep_bounded(seconds: float) -> None:
+    if seconds <= 0:
+        return
+    getattr(time, "sleep", _REAL_SLEEP)(seconds)
+
+
+def _terminate_process_group(pgid: int, *, grace_seconds: float = 0.0) -> None:
+    if grace_seconds > 0 and hasattr(signal, "SIGTERM"):
+        os.killpg(pgid, signal.SIGTERM)
+        deadline = time.monotonic() + grace_seconds
+        max_polls = max(1, math.ceil(grace_seconds / _GRACEFUL_DESCENDANT_POLL_SECONDS))
+        for _ in range(max_polls):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            _sleep_bounded(min(_GRACEFUL_DESCENDANT_POLL_SECONDS, remaining))
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                return
+    os.killpg(pgid, signal.SIGKILL)
+
+
+def _gracefully_reap_batch(
+    pids: list[int], observed: dict[int, dict], grace_deadline: float, waited: list[dict], max_polls: int,
+) -> list[int]:
+    remaining = list(pids)
+    for pid in remaining:
+        with suppress(FileNotFoundError, ProcessLookupError, PermissionError):
+            os.kill(pid, signal.SIGTERM)
+    for _ in range(max_polls):
+        still_running = []
+        for pid in remaining:
+            try:
+                actual, status = os.waitpid(pid, os.WNOHANG)
+                if actual == 0:
+                    still_running.append(pid)
+                else:
+                    waited.append({'process': observed.get(pid), 'wait_pid': actual, 'wait_status': status})
+            except ChildProcessError:
+                waited.append({'process': observed.get(pid), 'wait_pid': None, 'wait_status': None})
+        remaining = still_running
+        left = grace_deadline - time.monotonic()
+        if not remaining or left <= 0:
+            break
+        _sleep_bounded(min(_GRACEFUL_DESCENDANT_POLL_SECONDS, left))
+    return remaining
+
+
+def _gracefully_reap_children(grace_seconds: float) -> list[dict]:
+    if grace_seconds <= 0 or not hasattr(signal, "SIGTERM"):
+        return []
+    waited: list[dict] = []
+    grace_deadline = time.monotonic() + grace_seconds
+    max_polls = max(1, math.ceil(grace_seconds / _GRACEFUL_DESCENDANT_POLL_SECONDS))
+    while time.monotonic() < grace_deadline:
+        pids = _direct_children()
+        if not pids:
+            return waited
+        observed = {}
+        for pid in pids:
+            with suppress(OSError, IndexError, ValueError):
+                observed[pid] = _process_stamp(pid)
+        remaining = _gracefully_reap_batch(pids, observed, grace_deadline, waited, max_polls)
+        if remaining:
+            return waited
+    return waited
+
+
 def _reap_children() -> list[dict]:
     waited = []
     while True:
@@ -581,7 +655,12 @@ def run(argv: list[str], cwd: Path, output: Path, timeout: float | None, stdin: 
                             else:
                                 reaped = getattr(process, 'returncode', None) is not None
                                 if not (reaped and _leader_pid_recycled(process.pid, leader_stamp)):
-                                    os.killpg(process.pid, signal.SIGKILL)
+                                    grace = (
+                                        _GRACEFUL_DESCENDANT_SHUTDOWN_SECONDS
+                                        if status == "succeeded" and process.returncode == 0 and not should_stop()
+                                        else 0.0
+                                    )
+                                    _terminate_process_group(process.pid, grace_seconds=grace)
                         except ProcessLookupError:
                             pass
                         try:
@@ -594,7 +673,13 @@ def run(argv: list[str], cwd: Path, output: Path, timeout: float | None, stdin: 
                                             stream.close()
                 finally:
                     if supervised:
-                        descendants = _reap_children()
+                        grace = (
+                            _GRACEFUL_DESCENDANT_SHUTDOWN_SECONDS
+                            if status == "succeeded" and process is not None and process.returncode == 0 and not should_stop()
+                            else 0.0
+                        )
+                        grace_waited = _gracefully_reap_children(grace) if grace > 0 else []
+                        descendants = [*grace_waited, *_reap_children()]
                         if payload_executable is not None:
                             # Process termination precedes publishing its cleanup receipt, which may outlast a deadline.
                             stopped_at_cleanup = should_stop()

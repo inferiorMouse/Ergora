@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import json
+import math
+import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+import ergora.agents.invocation as agent_invocation
 import ergora.agents.mcp as task_mcp
+import ergora.configuration.routing as configuration_routing
+import ergora.definitions.agents as agent_definitions
 import ergora.definitions.workflows as workflow_definitions
 from ergora.agents import graphs
 from ergora.autopilot import (
@@ -46,8 +53,15 @@ from ergora.autopilot._types import (
     LeafRunner,
     StartOptions,
 )
-from ergora.improvement import lessons
-from ergora.storage.assets import canonical_sha256, fsync_directory, is_link, write_immutable_record
+from ergora.improvement import lessons, rsi_policy
+from ergora.storage.assets import (
+    canonical_json_bytes,
+    canonical_sha256,
+    fsync_directory,
+    is_link,
+    read_regular_bytes,
+    write_immutable_record,
+)
 from ergora.storage.state import State, now
 
 AdvanceInProgress = _scheduler.AdvanceInProgress
@@ -122,13 +136,7 @@ def _copy_config_for_overrides(config: dict[str, Any], options: StartOptions) ->
     return merged
 
 
-def _apply_start_overrides(config: dict[str, Any], options: StartOptions) -> dict[str, Any]:
-    merged = _copy_config_for_overrides(config, options)
-    if options.goal is not None:
-        merged["goal"] = options.goal
-    if options.mode is not None:
-        merged.pop("mode_defaulted", None)
-        merged["mode"] = options.mode
+def _apply_budget_start_overrides(merged: dict[str, Any], options: StartOptions) -> None:
     if options.wall_seconds is not None:
         merged["budget"]["wall_seconds"] = options.wall_seconds
         if (
@@ -137,14 +145,22 @@ def _apply_start_overrides(config: dict[str, Any], options: StartOptions) -> dic
             and merged["budget"]["leaf_timeout_seconds"] > options.wall_seconds
         ):
             merged["budget"]["leaf_timeout_seconds"] = options.wall_seconds
-    if options.inactivity_timeout_seconds is not None:
-        merged["budget"]["inactivity_timeout_seconds"] = options.inactivity_timeout_seconds
-    if options.max_concurrency is not None:
-        merged["budget"]["max_concurrency"] = options.max_concurrency
-    if options.max_rounds is not None:
-        merged["budget"]["max_rounds"] = options.max_rounds
-    if options.checkpoint_ttl_seconds is not None:
-        merged["budget"]["checkpoint_ttl_seconds"] = options.checkpoint_ttl_seconds
+    for attr in ("inactivity_timeout_seconds", "max_concurrency", "max_rounds", "checkpoint_ttl_seconds"):
+        value = getattr(options, attr)
+        if value is not None:
+            merged["budget"][attr] = value
+
+
+def _apply_start_overrides(config: dict[str, Any], options: StartOptions) -> dict[str, Any]:
+    merged = _copy_config_for_overrides(config, options)
+    if options.goal is not None:
+        merged["goal"] = options.goal
+    if options.mode is not None:
+        merged.pop("mode_defaulted", None)
+        merged["mode"] = options.mode
+    elif "mode" not in config and (options.review_packet is not None or options.evidence_files):
+        merged["mode_defaulted"] = True
+    _apply_budget_start_overrides(merged, options)
     if options.auto_accept is True and profiles.FINAL_ACCEPT_GATE in options.human_gates:
         raise ValueError("Conflicting options: --auto-accept cannot be combined with --human-gate final_accept")
     return profiles.normalize_config(merged, require_goal=True)
@@ -623,6 +639,7 @@ def _resource_mode(config, leaf, *, spilled=False):
 
 def _resource_modes(config, leaves, context, opts):
     unclaimed = {item["source"] for item in _store.spilled_context(context)}
+    spilled_ev = _store.spilled_evidence(context)
     view = config["inputs"].get("repo_view")
     overrides = config["routing"].setdefault("node_overrides", {})
     repo_paths = []
@@ -633,11 +650,15 @@ def _resource_modes(config, leaves, context, opts):
             unclaimed.difference_update(item["source"] for item in selected)
             spilled = selected[0]["source"] if selected else None
             workspace = "workspace" in leaf["permissions"]["read"]
-            mode = _resource_mode(config, leaf, spilled=bool(spilled))
+            mode = _resource_mode(config, leaf, spilled=bool(spilled) or bool(spilled_ev))
             if mode != _dispatch.effective_leaf_mode(config, path):
                 overrides.setdefault(path, {})["mode"] = mode
             if spilled and (mode != "task-mcp" or opts.leaf_runner is not None):
                 raise ValueError(f"{path}: context file {spilled} requires a native task-mcp backend (mode={mode})")
+            if spilled_ev and (mode != "task-mcp" or opts.leaf_runner is not None):
+                raise ValueError(
+                    f"{path}: oversized evidence {spilled_ev[0]['name']} requires a native task-mcp backend (mode={mode})"
+                )
             if workspace and mode == "task-mcp":
                 repo_paths.append(path)
     if unclaimed:
@@ -682,8 +703,11 @@ def _freeze_start_context(config, project, leaves, opts, artifacts):
     if config["inputs"].get("repo_view", {}).get("commit") == "packet-head" and opts.review_packet is None:
         raise ValueError("inputs.repo_view commit packet-head requires --review-packet")
     def paged_evidence(context):
-        return {_resource_mode(config, leaf, spilled=bool(_store.spilled_context(context, leaf)))
-                for leaf in leaves if "capability" not in leaf} == {"task-mcp"}
+        has_ev_spill = bool(_store.spilled_evidence(context))
+        return {
+            _resource_mode(config, leaf, spilled=bool(_store.spilled_context(context, leaf)) or has_ev_spill)
+            for leaf in leaves if "capability" not in leaf
+        } == {"task-mcp"}
 
     initial_context = _store.snapshot_initial_context(
         config, project, options=opts, artifact_staging=artifacts, paged_evidence=paged_evidence,
@@ -704,6 +728,17 @@ def _bind_revision_target(admission, config, bundled, leaves):
         if "feedback_node" in rule and rule["feedback_node"] not in reset:
             raise ValueError("revise_from must rerun the loop feedback_node for each measurement")
         admission["revise_from"] = revise_from
+
+
+def _format_spilled_admission_error(error: ValueError, initial_context: dict[str, Any]) -> ValueError:
+    sources = [item["source"] for item in _store.spilled_context(initial_context)]
+    spilled_ev = [item["name"] for item in _store.spilled_evidence(initial_context)]
+    details = []
+    if sources:
+        details.append(f"Frozen context files: {', '.join(sources)}")
+    if spilled_ev:
+        details.append(f"Spilled evidence files: {', '.join(spilled_ev)}")
+    return ValueError(f"{error}. {'; '.join(details)}") if details else error
 
 
 def _prepare_start_admission(
@@ -753,7 +788,8 @@ def _prepare_start_admission(
     _validate_override_paths(config, raw_leaves, effective_leaves, coverage_doc)
     base_resolved_checkpoints = _checkpoints.resolve_checkpoint_map(config["checkpoints"], effective_leaves)
     effective_checkpoints = _apply_runtime_checkpoint_overrides(base_resolved_checkpoints, config, effective_leaves, opts)
-    scratch = Path(staging.enter_context(TemporaryDirectory(dir=state.root))) if config["inputs"]["context_files"] else None
+    needs_staging = bool(config["inputs"]["context_files"] or opts.review_packet is not None or opts.evidence_files)
+    scratch = Path(staging.enter_context(TemporaryDirectory(dir=state.root))) if needs_staging else None
     artifacts = scratch / "artifacts" if scratch else None
     initial_context, repo_paths = _freeze_start_context(config, project, effective_leaves, opts, artifacts)
     packet = ({"directory": str(opts.review_packet.absolute()), "packet_sha256": initial_context["review_packet"]["packet_sha256"]}
@@ -767,9 +803,9 @@ def _prepare_start_admission(
     try:
         bound = graphs.bind_round_options(previewed, root_inputs, options, native=(state, project), selected_paths=leaf_modes)
     except ValueError as error:
-        sources = [item["source"] for item in _store.spilled_context(initial_context)]
-        if sources:
-            raise ValueError(f"{error}. Frozen context files: {', '.join(sources)}") from error
+        detailed = _format_spilled_admission_error(error, initial_context)
+        if detailed is not error:
+            raise detailed from error
         raise
     routes = bound.bindings
     scope = _store.admission_repo_scope(project, config, initial_context, previewed["root"], routes)
@@ -857,7 +893,10 @@ def _prepare_run_manifest(directory: Path, admitted: dict, config: dict, owner_r
 def _publish_read_grants(run_dir, admitted, config, project):
     artifacts = admitted["artifacts"]
     if artifacts and artifacts.exists():
-        fsync_directory(artifacts / "context")
+        for subdir in ("context", "evidence", "blocks"):
+            target = artifacts / subdir
+            if target.exists():
+                fsync_directory(target)
         fsync_directory(artifacts)
         artifacts.rename(run_dir / "artifacts")
         fsync_directory(run_dir)
@@ -993,8 +1032,142 @@ def start_run(
         staging.close()
 
 
-def distill_terminal_lessons(state: State, run_id: str, *, send=None, budget=None) -> dict:
+_DISTILL_MIN_WALL_SECONDS = 60.0
+_DISTILL_MAX_WALL_SECONDS = 180.0
+_DISTILL_MIN_TOKENS = 65_536
+_DISTILL_MAX_TOKENS = 262_144
+
+
+def _decode_synthesis_response(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, str):
+        raise ValueError("Synthesis backend returned non-string artifacts.response")
+    text = raw.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 2 and lines[-1].strip() == "```":
+            text = "\n".join(lines[1:-1]).strip()
+    parsed = json.loads(text)
+    if not isinstance(parsed, dict):
+        raise ValueError("Synthesis backend artifacts.response must be a JSON object")
+    return parsed
+
+
+def _metered_synthesis_tokens(document: dict[str, Any]) -> int:
+    telemetry = document.get("telemetry")
+    if isinstance(telemetry, dict) and type(telemetry.get("total_tokens")) is int and telemetry["total_tokens"] > 0:
+        return int(telemetry["total_tokens"])
+    native = document.get("native_usage")
+    if isinstance(native, dict) and native.get("available"):
+        sdk_tokens = native.get("sdk_tokens")
+        if isinstance(sdk_tokens, dict) and type(sdk_tokens.get("totalTokens")) is int and sdk_tokens["totalTokens"] > 0:
+            return int(sdk_tokens["totalTokens"])
+    raise ValueError("Synthesis backend returned no positive metered token count")
+
+
+def _build_distill_sender(
+    backend: str,
+    *,
+    model: str | None = None,
+    effort: str | None = None,
+    codex_config: Path | str | None = None,
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    binding: dict[str, Any] = {"tool": backend}
+    if model is not None:
+        binding["model"] = model
+    if effort is not None:
+        binding = configuration_routing.apply_tool_effort(binding, effort)
+    agent_invocation.validate_binding("reviewer", binding, formal=True)
+    schema = agent_definitions.result_schema(["response"], False)
+    resolved_codex = Path(codex_config).expanduser() if codex_config is not None else None
+
+    def send(request: dict[str, Any]) -> dict[str, Any]:
+        payload = canonical_json_bytes(request).decode("utf-8")
+        prompt = (
+            "You are performing a read-only 2-pass lesson distillation on a verified Ergora terminal signal.\n"
+            "Follow request.passes strictly against the observation JSON below without assuming unverified causes.\n"
+            "Set artifacts.response to ONLY one raw JSON object (no prose, no markdown fences) with exact keys:\n"
+            '{"evidence_sha256": "<exact request.evidence_sha256>", "selected_fact": "<category>" or null}\n'
+            "Use null for selected_fact unless the evidence unambiguously supports the requested category.\n\n"
+            f"Observation JSON:\n{payload}\n"
+        )
+        raw_timeout = request["timeout_seconds"]
+        if not isinstance(raw_timeout, int | float) or isinstance(raw_timeout, bool) or not math.isfinite(raw_timeout) or raw_timeout <= 0:
+            raise ValueError("Retrospective wall or cost cap exhausted")
+        timeout = min(_DISTILL_MAX_WALL_SECONDS, float(raw_timeout))
+        deadline = time.monotonic() + timeout
+        inactivity = min(120.0, timeout)
+        with TemporaryDirectory(prefix="ergora-distill-") as tmp:
+            root = Path(tmp)
+            cwd = root / "cwd"
+            cwd.mkdir(mode=0o700)
+            output = root / "out"
+            doc = agent_invocation.invoke(
+                binding,
+                "reviewer",
+                prompt,
+                cwd,
+                output,
+                timeout,
+                schema,
+                codex_config=resolved_codex,
+                mode="text-only",
+                deadline=deadline,
+                inactivity_timeout=inactivity,
+            )
+            if doc.get("status") != "succeeded" or not isinstance(doc.get("result"), str):
+                raise RuntimeError(f"Synthesis backend failed: {doc.get('error') or doc.get('status')}")
+            result = json.loads(read_regular_bytes(Path(doc["result"]), max_bytes=262_144).decode("utf-8"))
+            response = _decode_synthesis_response((result.get("artifacts") or {}).get("response"))
+            return {"tokens": _metered_synthesis_tokens(doc), "response": response}
+
+    return send
+
+
+@dataclass(frozen=True)
+class DistillSynthesisOptions:
+    """Opt-in read-only backend routing for synthesizing an ambiguous terminal signal."""
+
+    backend: str
+    model: str | None = None
+    effort: str | None = None
+    codex_config: Path | str | None = None
+
+
+def _default_distill_budget(evidence: dict[str, Any]) -> rsi_policy.ObserverBudget:
+    raw_wall = evidence.get("wall_seconds")
+    wall = (
+        float(raw_wall)
+        if isinstance(raw_wall, int | float) and not isinstance(raw_wall, bool)
+        else _DISTILL_MIN_WALL_SECONDS
+    )
+    seconds = min(_DISTILL_MAX_WALL_SECONDS, max(_DISTILL_MIN_WALL_SECONDS, wall))
+    raw_tokens = evidence.get("metered_tokens")
+    observed_tokens = int(raw_tokens) if type(raw_tokens) is int and raw_tokens > 0 else _DISTILL_MIN_TOKENS
+    tokens = min(_DISTILL_MAX_TOKENS, max(_DISTILL_MIN_TOKENS, observed_tokens))
+    return rsi_policy.ObserverBudget(time.monotonic() + seconds, tokens, seconds)
+
+
+def distill_terminal_lessons(
+    state: State,
+    run_id: str,
+    *,
+    send=None,
+    budget=None,
+    synthesis: DistillSynthesisOptions | None = None,
+) -> dict:
     """Read the committed terminal evidence and recheck its identity before saving a local lesson."""
+    if synthesis is not None and send is not None:
+        raise ValueError("Cannot combine explicit send transport with synthesis options")
+    sender = (
+        _build_distill_sender(
+            synthesis.backend,
+            model=synthesis.model,
+            effort=synthesis.effort,
+            codex_config=synthesis.codex_config,
+        )
+        if synthesis is not None
+        else send
+    )
     directory, run = _store.load_run_projection(state, run_id)
     snapshot = run["admission"]["coverage"]["root_digest"]
 
@@ -1007,7 +1180,18 @@ def distill_terminal_lessons(state: State, run_id: str, *, send=None, budget=Non
             _, current = _store.load_run_projection(state, run_id)
             yield current["state_sha256"] == expected
 
-    return lessons.distill_lessons(state, evidence(), send=send, budget=budget, recheck=evidence, commit_guard=commit_guard)
+    current_evidence = evidence()
+    effective_budget = budget
+    if sender is not None and effective_budget is None and synthesis is not None:
+        effective_budget = _default_distill_budget(current_evidence)
+    return lessons.distill_lessons(
+        state,
+        current_evidence,
+        send=sender,
+        budget=effective_budget,
+        recheck=evidence,
+        commit_guard=commit_guard,
+    )
 
 
 def _after_transition(state: State, run: dict) -> dict:
@@ -1216,6 +1400,7 @@ def decide_run(
         if "owner_clock" in run and opts.leaf_runner is not None:
             raise ValueError("Owner-backed decisions require the native runner")
         if action != "abort":
+            _store.external_context(directory, run["initial_context"], verify=True)
             _checkpoints.verify_benchmark_history(state, directory, run)
         _checkpoints.require_checkpoint_clock(run, opts.clock)
         expected_id = opts.expected_decision_id

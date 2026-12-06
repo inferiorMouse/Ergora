@@ -118,6 +118,7 @@ def requires_mcp_receipt(run: dict, leaf: dict) -> bool:
         return False
     context = run["initial_context"]
     return ("owner_clock" in run or bool(_store.spilled_context(context, leaf))
+            or bool(_store.spilled_evidence(context))
             or ("repo_view" in context and "workspace" in leaf["permissions"]["read"]))
 
 

@@ -915,3 +915,128 @@ def test_observer_budget_remaining_never_exceeds_wall_cap_from_float_rounding(mo
     budget = rsi_policy.ObserverBudget.from_task(600, 1000, 0.2, 0.1)
     assert budget.remaining() == 120.0
     assert budget.reserve(50).remaining() == 120.0
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Executable provider fixture")
+def test_timed_out_run_distills_deterministic_lesson_and_recalls_next_run(base, monkeypatch):
+    from ergora.autopilot import _dispatch, engine, observer_input
+    from ergora.improvement import lessons, memory
+
+    state, _, workspace = base
+    state_init, prev_run, snapshot = _terminal_review(base, monkeypatch, failed=False, distill=False)
+    assert state_init is state
+    provider = workspace / "codex"
+    provider.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(10)\n", encoding="utf-8")
+    provider.chmod(0o755)
+    config = {
+        **prev_run["config"],
+        "goal": "Distill a real inactivity timeout without LLM spend",
+        "distill_lessons": True,
+        "budget": {"wall_seconds": 30, "inactivity_timeout_seconds": 1, "max_rounds": 1},
+    }
+    run = engine.start_run(state, raw_config=config)
+    assert run["status"] == "failed"
+    assert run["node_states"]["root/review"]["timeout_reason"] == "inactivity"
+
+    evidence = observer_input.lesson_evidence(state, "demo", run["run_id"], snapshot)
+    assert evidence["verified"] is True, evidence
+    assert evidence["metered_tokens"] == 0
+    signal, = evidence["signals"]
+    assert signal["category"] == "failure_signature"
+    assert signal["ambiguous"] is False
+    assert signal["signature"] == "timed_out_before_first_event/inactivity"
+
+    # Auto-distillation already recorded the deterministic lesson with zero LLM calls; repeat is a no-op.
+    assert engine.distill_terminal_lessons(
+        state, run["run_id"], send=lambda _: pytest.fail("timeout distillation must not call LLM")
+    ) == {"status": "no-new-lesson"}
+    active = memory.list_active_local(state, "demo")
+    assert len(active) == 1
+    card = memory.lesson_from_markdown(active[0]["text"], active[0]["source"])
+    assert card["error_signature"] == "timed_out_before_first_event/inactivity"
+
+    # Next run recalls the distilled timeout lesson in the frozen shared prefix.
+    next_run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    recalled = next_run["initial_context"]["recalled_lessons"]
+    assert len(recalled["handles"]) == 1 and recalled["text"].startswith(lessons.HEADER)
+    assert card["statement"].encode() in _dispatch.shared_task_prefix(next_run, "root/review")
+
+    # Tampering the recorded timeout diagnostic or forging timeout_reason across timeout_sources fails closed.
+    events_path = state.root / "autopilot" / "runs" / run["run_id"] / "events.jsonl"
+    raw_events = events_path.read_bytes()
+    assert b"inactivity timeout" in raw_events
+    events_path.write_bytes(raw_events.replace(b"inactivity timeout", b"fabricated timeout", 1))
+    assert observer_input.lesson_evidence(state, "demo", run["run_id"], snapshot)["verified"] is False
+    events_path.write_bytes(raw_events)
+    assert lessons.select_lesson_signal(None) == {"status": "no-new-lesson"}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Executable provider fixture")
+def test_distill_cli_opt_in_backend_synthesizes_ambiguous_process_exit(base, monkeypatch, capsys):
+    import json
+
+    from ergora.agents import invocation
+    from ergora.autopilot import engine
+    from ergora.improvement import memory
+    from ergora.interfaces import cli
+
+    state, _, _ = base
+    state_init, run, _ = _terminal_review(base, monkeypatch, failed=True, process_exit=True, distill=False)
+    assert state_init is state
+
+    # Default CLI distill without --backend performs zero LLM calls on ambiguous process_exit.
+    monkeypatch.setattr(invocation, "invoke", lambda *a, **kw: pytest.fail("default distill must not invoke backend"))
+    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "distill", run["run_id"]]) == 0
+    assert json.loads(capsys.readouterr().out) == {"status": "no-new-lesson"}
+    assert not memory.list_active_local(state, "demo")
+
+    # --model without --backend fails fast.
+    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "distill", run["run_id"], "--model", "gpt-6.2-sol"]) != 0
+    assert "require --backend" in capsys.readouterr().err
+    with pytest.raises(ValueError, match="Cannot combine explicit send"):
+        engine.distill_terminal_lessons(
+            state,
+            run["run_id"],
+            send=lambda _: {},
+            synthesis=engine.DistillSynthesisOptions(backend="codex"),
+        )
+
+    # Opt-in --backend invokes read-only text-only synthesis and records the lesson.
+    seen_calls: list[dict] = []
+
+    def fake_invoke(binding, role, prompt, cwd, output, timeout, schema, **kwargs):
+        seen_calls.append({"binding": binding, "role": role, "mode": kwargs.get("mode"), "cwd_empty": not list(cwd.iterdir())})
+        marker = "Observation JSON:\n"
+        obs = json.loads(prompt.split(marker, 1)[1].strip())
+        output.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "summary": "Confirmed failure signature",
+            "artifacts": {
+                "response": json.dumps({
+                    "evidence_sha256": obs["evidence_sha256"],
+                    "selected_fact": obs["signal"]["category"],
+                })
+            },
+        }
+        result_path = output / "result.json"
+        result_path.write_text(json.dumps(payload), encoding="utf-8")
+        return {"status": "succeeded", "result": str(result_path), "telemetry": {"total_tokens": 321}}
+
+    monkeypatch.setattr(invocation, "invoke", fake_invoke)
+    rc = cli.main([
+        "--home", str(state.root), "workflow", "autopilot", "distill", run["run_id"],
+        "--backend", "codex", "--model", "gpt-6.2-sol", "--effort", "high",
+    ])
+    assert rc == 0
+    emitted = json.loads(capsys.readouterr().out)
+    assert emitted["status"] == "recorded"
+    assert len(seen_calls) == 1
+    assert seen_calls[0]["mode"] == "text-only" and seen_calls[0]["cwd_empty"] is True
+    assert seen_calls[0]["binding"] == {"tool": "codex", "model": "gpt-6.2-sol", "reasoning_effort": "high"}
+    assert len(memory.list_active_local(state, "demo")) == 1
+
+    # Second call sees the already-recorded lesson and spends zero tokens.
+    monkeypatch.setattr(invocation, "invoke", lambda *a, **kw: pytest.fail("duplicate distill must not invoke backend"))
+    assert engine.distill_terminal_lessons(
+        state, run["run_id"], synthesis=engine.DistillSynthesisOptions(backend="codex", model="gpt-6.2-sol")
+    ) == {"status": "no-new-lesson"}

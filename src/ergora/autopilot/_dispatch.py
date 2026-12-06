@@ -491,14 +491,22 @@ def _render_advisory_blocker_lines(blockers: list[dict[str, Any]]) -> list[str]:
 
 
 def _operator_evidence_lines(run: dict, leaf_path: str) -> list[str]:
+    lines: list[str] = []
     if items := _scoped_evidence(run, leaf_path):
         index = workflow_definitions.operator_evidence_index(items)
-        return ["", "Operator Evidence (read by URI through task-mcp):",
-                *(json.dumps(entry, separators=(",", ":")) for entry in index)]
-    lines = []
-    for item in run["initial_context"].get("evidence_files", ()):
-        lines.extend(["", f"Operator Evidence ({item['name']}):", f"SHA-256: {item['sha256']}",
-                      item["text"], "End Operator Evidence"])
+        lines.extend(["", "Operator Evidence (read by URI through task-mcp):",
+                      *(json.dumps(entry, separators=(",", ":")) for entry in index)])
+    else:
+        for item in run["initial_context"].get("evidence_files", ()):
+            lines.extend(["", f"Operator Evidence ({item['name']}):", f"SHA-256: {item['sha256']}",
+                          item["text"], "End Operator Evidence"])
+    if spilled := _store.spilled_evidence(run["initial_context"]):
+        lines.extend(["", "Oversized Operator Evidence (read/query by URI through task-mcp):"])
+        for item in spilled:
+            lines.append(
+                f"- {item['name']}: uri={item['uri']} bytes={item['size']} "
+                f"sha256={item['handle']['sha256']} (handle {canonical_sha256(item['handle'])})"
+            )
     return lines
 
 
@@ -687,7 +695,11 @@ def verify_opening_rendering(task: bytes, run: dict, leaf: dict, dispatch_round:
         return
     # The receipt reader has already bound the header at the sealed byte offset.
     # Rebuild the opening when corroborating operator evidence or an owner reservation.
-    if not run["initial_context"].get("evidence_files") and "owner_clock" not in run:
+    if (
+        not run["initial_context"].get("evidence_files")
+        and not _store.spilled_evidence(run["initial_context"])
+        and "owner_clock" not in run
+    ):
         return
     opening = _dispatched_opening(task, run, leaf, dispatch_round)
     if request.get("shared_task_bytes") != opening.shared_size or (
@@ -895,10 +907,12 @@ def _apply_leaf_routing_override(
         eff_effort: str | None = override["effort"]
     elif switched_backend:
         eff_effort = (
-            profiles.GEMINI_REVIEW_DEFAULT_EFFORT
+            profiles.antigravity_default_review_effort(eff_model)
             if eff_backend == "antigravity-cli" and role in ("reviewer", "supervisor")
             else None
         )
+    elif "model" in override and eff_backend == "antigravity-cli" and eff_model != model:
+        eff_effort = profiles.antigravity_fixed_effort(eff_model) or effort
     else:
         eff_effort = effort
     return eff_backend, eff_model, eff_effort
@@ -911,16 +925,28 @@ def routing_for_leaf(routing: dict[str, Any], role: str, *, leaf_path: str | Non
         model = routing["review_model"] or (routing["model"] if same_backend else None)
         inherited_effort = routing["effort"] if same_backend else None
         effort = routing["review_effort"] or (
-            profiles.GEMINI_REVIEW_DEFAULT_EFFORT if backend == "antigravity-cli" else inherited_effort
+            profiles.antigravity_default_review_effort(model) if backend == "antigravity-cli" else inherited_effort
         )
     else:
         backend = routing["backend"]
         model = routing["model"]
         effort = routing["effort"]
         if effort is None and role == "supervisor" and backend == "antigravity-cli":
-            effort = profiles.GEMINI_REVIEW_DEFAULT_EFFORT
+            effort = profiles.antigravity_default_review_effort(model)
     override = routing.get("node_overrides", {}).get(leaf_path, {}) if leaf_path is not None else {}
     eff_backend, eff_model, eff_effort = _apply_leaf_routing_override(backend, model, effort, role, override)
+    explicit_node_switch = "model" in override or ("backend" in override and eff_backend != backend)
+    explicit_review_switch = role == "reviewer" and (
+        routing["review_model"] is not None
+        or (routing["review_backend"] is not None and routing["review_backend"] != routing["backend"])
+    )
+    allow_switch = bool(routing["allow_provider_switch"] or explicit_node_switch or explicit_review_switch)
+    backend_reason = routing["backend_reason"]
+    if backend_reason is None and allow_switch:
+        if explicit_node_switch:
+            backend_reason = f"explicit routing.node_overrides[{leaf_path!r}]"
+        elif explicit_review_switch:
+            backend_reason = "explicit routing.review_backend/review_model"
     codex_cfg = _codex_config_path(routing)
     return {
         "backend": eff_backend,
@@ -929,8 +955,8 @@ def routing_for_leaf(routing: dict[str, Any], role: str, *, leaf_path: str | Non
         "routing_profile": routing["routing_profile"],
         "use_project_bindings": routing["use_project_bindings"],
         "codex_config": Path(codex_cfg).expanduser() if codex_cfg else None,
-        "allow_provider_switch": routing["allow_provider_switch"],
-        "backend_reason": routing["backend_reason"],
+        "allow_provider_switch": allow_switch,
+        "backend_reason": backend_reason,
     }
 
 
