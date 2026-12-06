@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+Autopilot admits paged operator evidence, freezes the review packet head on request and renews failed leaf timeouts within the remaining run budget. Automatic specialist revisions retain verified upstream attempts. Evidence readback now requires a digest-matched JSON list, and the Antigravity stream audit verifies indexed pre-execution denials. [Checks and receipt replay](delivery/graph-execution.md#operator-evidence-and-selective-revision)
+
 Autopilot now binds frozen repository views and oversized context to native leaf receipts. Bounded runs expose external-action and budget decisions, and may recall and distill source-bound local lessons. The selected Linux suites passed 1,090 tests and skipped one Temporal CLI case. [Run integration](delivery/graph-execution.md#frozen-inputs-and-run-decisions) · [Source checks](delivery/foundation-hardening.md#run-integration-checks)
 
 The integrated source now includes adapter telemetry, card-bound checkpoint edits, Job cancellation attribution and bounded artifact queries. The selected Linux suites passed 680 tests and skipped five native Windows cases. [Integration checks](delivery/foundation-hardening.md#integrated-source-checks)
@@ -16,7 +18,7 @@ The repository Ruff gate covers Python examples and checks complexity in evaluat
 
 Supervisor chat binds approvals to the displayed decision ID. CLI and HTTP route previews report the selected leaf bindings. Manual research and Skill evaluation remain available after retirement of scheduled research and automated Skill search. Linux source validation passed 2,047 distinct cases with two skips. [Delivery record](delivery/graph-execution.md#operator-decisions-and-route-previews)
 
-Autopilot records each leaf's hard and idle timeout sources at admission. Parallel review and same-round retry use the original per-leaf grants. All 268 selected timeout, Autopilot and governance tests passed. [Delivery record](delivery/bundled-presets.md#per-leaf-timeout-grants)
+The earlier timeout delivery froze hard and idle settings at admission. Parallel review and same-round retry used the original per-leaf grants. All 268 selected timeout, Autopilot and governance tests passed. [Delivery record](delivery/bundled-presets.md#per-leaf-timeout-grants)
 
 Autopilot now archives completed and partially revised rounds in immutable, digest-addressed files. A storage test with 50 archived rounds kept the current state at 27,967 bytes. Recovery and handoff inspection verify the original round bytes. [Delivery record](delivery/graph-execution.md#immutable-round-history)
 

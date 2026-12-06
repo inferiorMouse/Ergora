@@ -466,4 +466,8 @@ def format_event_line(entry: dict[str, Any]) -> str:
         if details.get("max_concurrency") is not None:
             parts.append(f"max_concurrency={details['max_concurrency']}")
     parts.extend(_event_extra_fields(event_type, details))
+    if event_type == "checkpoint_waiting" and details.get("node") == "final_accept" and details.get("summary"):
+        reason = _sanitize_inline_text(details["summary"])
+        if reason:
+            parts.append("reason=" + (reason if len(reason) <= 240 else reason[:237].rstrip() + "..."))
     return " ".join(parts)

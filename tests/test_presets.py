@@ -14,6 +14,7 @@ import pytest
 
 from ergora.agents import flow_map, mcp
 from ergora.autopilot import _scheduler, specialist_selection
+from ergora.configuration.catalog import validate_agent_minimum
 from ergora.definitions import agents, skills, workflows
 from ergora.development.dags import ReviewDAG
 from ergora.improvement import retrospectives
@@ -24,8 +25,8 @@ from ergora.storage.state import State
 _PRESETS_ROOT = workflows._PRESETS
 _SPECIALIST_PRESET = 'training-optimization-specialists'
 _PRESET_BUNDLE_DIGESTS = {
-    _SPECIALIST_PRESET: 'fe57007a43427f21b309f84f463b1f031dc0437e45d25307504d1f0a34bea1d5',
-    'engineering-review-orthogonal': 'b39c8dfc77b4baf04dfe53b9c4ef6f2a5f392a4de50f347a6fe7d2d3604429fb',
+    _SPECIALIST_PRESET: '4258e867dff9414c83d9dacfb85e8edd26a194c0cd750ba87a01d581bd973723',
+    'engineering-review-orthogonal': '383049c2542f80b2c3de5825ea90870f032d82fd32d1fce1a17fb9848f7b4c46',
     'training-flow-map': 'cbdbc589a46deff2a4d70f8c3cdb73faeea275c9b299ae746af7c016f294a512',
     'evidence-report': '0e99ef3973922a3f05182da50c8eb54ed9329d7ac33cd2b43df6b2dda2e1b9f5',
     'optimization-report': '3005a87d8b17ae2c536ba4b1e10e732c861848e1fd2eb784716a322c1f576773',
@@ -41,6 +42,8 @@ _HISTORICAL_ROOTS = {
               '80dbf840f498948460ce5a72222d8e5d9f9c4d28ddfcbca2937951b201f3988f'),
     '1.0.4': ('b7f4a63f321966d5d22df1cd6a0b5e0a0d3a981b1e26e7cd8bdfc658423746f1',
               'd46abfb7d2e05b0d0c582457eb6fa09126eb4560a93e88f42ab96df4b33144fb'),
+    '1.0.5': ('62cdaf3c35c4a04e585525ff841d7233f06856ef275d07f3564b13ca8dd4841d',
+              '5fb6ef4b9ba81aab2943e46907eb35d9c349199a5d4eef7fe4bd53c402abf2a4'),
 }
 _REPORT_SKILL = 'ergora-evidence-report'
 _REPORT_SKILL_DIGEST = 'be26f7002a57717fbb6159af0256f00d643847fee5323158a2e7708c7024fb3d'
@@ -69,6 +72,7 @@ def test_catalog_contains_exact_release_bundles_and_installs_idempotently(tmp_pa
     state = State(tmp_path / 'state')
     listed = workflows.presets_by_id()
     assert listed.keys() == _PRESET_BUNDLE_DIGESTS.keys()
+    assert listed["training-optimization-specialists"]["revise_from"] == "root/design/synthesize"
     recipes = [workflows.install_preset(state, name) for name in listed]
     for recipe in recipes:
         name = recipe['id']
@@ -568,8 +572,8 @@ def test_training_optimization_specialists_compiles_seven_leaf_four_stage_dag_an
     extracted = _scheduler.extract_leaves(graph)
     expected_leaves = [
         ('root/probe/inventory', 'ergora-runtime-probe-analyst', '1.0.3', 'performance-analyst', []),
-        ('root/specialists/kernels-compile', 'ergora-domain-kernels-compile-analyst', '1.0.2', 'kernel-tuner', ['root/probe/inventory']),
-        ('root/specialists/moe-comm', 'ergora-domain-moe-comm-analyst', '1.0.2', 'performance-analyst', ['root/probe/inventory']),
+        ('root/specialists/kernels-compile', 'ergora-domain-kernels-compile-analyst', '1.0.3', 'kernel-tuner', ['root/probe/inventory']),
+        ('root/specialists/moe-comm', 'ergora-domain-moe-comm-analyst', '1.0.3', 'performance-analyst', ['root/probe/inventory']),
         ('root/specialists/parallel-memory', 'ergora-domain-parallel-memory-analyst', '1.0.2', 'performance-analyst', ['root/probe/inventory']),
         ('root/specialists/pipeline-schedule', 'ergora-domain-pipeline-schedule-analyst', '1.0.2', 'performance-analyst', ['root/probe/inventory']),
         (
@@ -607,7 +611,7 @@ def test_training_optimization_specialists_compiles_seven_leaf_four_stage_dag_an
 
     coverage = workflows.preset_coverage(_SPECIALIST_PRESET)
     assert coverage is not None and len(coverage['canonical_directions']) == 19
-    assert canonical_sha256(coverage) == '5fb6ef4b9ba81aab2943e46907eb35d9c349199a5d4eef7fe4bd53c402abf2a4'
+    assert canonical_sha256(coverage) == '7ed25326d37bd7321e744059e44a40c134e7d477470d2de4c40a7a7d232f3d00'
     declared = {
         leaf['path']: (leaf['agent_id'], leaf['agent_version'], leaf['role'], leaf['depends_on'])
         for leaf in coverage['required_leaves']
@@ -630,8 +634,13 @@ def test_training_optimization_specialists_compiles_seven_leaf_four_stage_dag_an
         if path in ('root/design/synthesize', 'root/measurement/review'):
             assert leaf['backend_request'] == leaf['invocation_minimum'] == expected_gemini
         else:
-            floor = 'high' if path == 'root/probe/inventory' else 'max'
-            assert leaf['backend_request'] == {'tool': 'codex', 'model': 'gpt-6.2-sol', 'reasoning_effort': floor}
+            default = 'high' if path == 'root/probe/inventory' else 'max'
+            assert leaf['backend_request'] == {'tool': 'codex', 'model': 'gpt-6.2-sol', 'reasoning_effort': default}
+            floor = default
+            if path in ('root/specialists/kernels-compile', 'root/specialists/moe-comm'):
+                floor = 'xhigh'
+                validate_agent_minimum({'tool': 'codex', 'model': 'gpt-6.2-astra', 'reasoning_effort': 'xhigh'},
+                                       leaf['invocation_minimum'], allow_provider_switch=True)
             assert leaf['invocation_minimum'] == {'model': 'gpt-6.2-sol', 'reasoning_effort': floor}
     assert instances_by_path['root/measurement/review']['review_requirement'] == 'required'
 
@@ -722,7 +731,7 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
     installed = workflows.install_preset(state, 'engineering-review-orthogonal')
     assert workflows.install_preset(state, 'engineering-review-orthogonal') == installed
     assert installed['runtime'] == 'review-leaves' and installed['execution_authorized'] is False
-    assert installed['root']['id'] == 'ergora-orthogonal-review' and installed['root']['version'] == '1.0.6'
+    assert installed['root']['id'] == 'ergora-orthogonal-review' and installed['root']['version'] == '1.0.7'
 
     root = workflows.get(state, installed['root']['id'], installed['root']['version'])['definition']
     assert root['limits']['concurrency'] == 4

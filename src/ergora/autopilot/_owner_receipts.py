@@ -13,7 +13,8 @@ from itertools import islice
 from pathlib import Path
 from typing import Any
 
-from ergora.autopilot._rounds import resolve_round_history
+from ergora.autopilot import _evidence
+from ergora.autopilot._rounds import resolve_round_history, revision_leaves
 from ergora.autopilot._types import MAX_RUN_STATE_BYTES, StartOptions
 from ergora.autopilot.profiles import FINAL_ACCEPT_GATE
 from ergora.definitions.workflows import has_owner_manifest_marker
@@ -317,6 +318,8 @@ def _opening_scope(run: dict[str, Any]) -> dict[str, Any]:
     }
     if "render_policy" in run:
         scope["render_policy"] = run["render_policy"]
+    if "revise_from" in run.get("admission", {}):
+        scope["revise_from"] = run["admission"]["revise_from"]
     return scope
 
 
@@ -625,9 +628,13 @@ def _retained_attempts(active: dict[str, dict], selected: Any) -> dict[str, dict
     return retained
 
 
-def _revision_attempts(active: dict[str, dict], original: dict, leaves: dict[str, dict]) -> dict[str, dict]:
+def _revision_attempts(active: dict[str, dict], original: dict, leaves: dict[str, dict], revise_from: str | None) -> dict[str, dict]:
     retained = _retained_attempts(active, original.get("retained"))
     checkpoint = original.get("checkpoint")
+    if checkpoint is None and revise_from is not None:
+        if active.keys() != leaves.keys() or retained.keys() != leaves.keys() - revision_leaves(leaves, revise_from):
+            raise ValueError("Selective revision differs from its admitted retained leaf selection")
+        return retained
     if checkpoint is None or (isinstance(checkpoint, dict) and checkpoint.get("kind") == "final_acceptance"):
         if retained:
             raise ValueError("A full Autopilot revision cannot retain earlier leaf attempts")
@@ -651,7 +658,7 @@ def _original_reservations(receipts: list[dict[str, Any]], leaves: dict[str, dic
     for step in receipts:
         original = step["original"]
         if step["change"] == "revision":
-            active = _revision_attempts(active, original, leaves)
+            active = _revision_attempts(active, original, leaves, receipts[0]["original"].get("revise_from"))
         elif step["change"] == "reservation":
             for item in _leaf_records(original.get("attempts")):
                 node, agent_id = item["node"], item["agent_run_id"]
@@ -691,7 +698,7 @@ def confirm_acceptance(run_dir: Path, run: dict[str, Any]) -> str | None:
     projection = _read_projection(control, terminal["sequence"], terminal)
     verified = resolve_round_history(run_dir, projection)
     if (
-        terminal["change"] != "acceptance" or canonical_sha256(verified) != canonical_sha256(run)
+        terminal["change"] != "acceptance" or canonical_sha256(verified) != canonical_sha256(_evidence.compact(run))
         or receipts[0]["original"] != _opening_scope(run)
     ):
         raise ValueError("Autopilot handoff has no matching committed owner acceptance")

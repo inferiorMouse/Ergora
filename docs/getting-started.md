@@ -217,7 +217,7 @@ The console uses first-party assets with no Node build and no external CDN. Open
 
 Ergora keeps three decisions separate so an agent message never grants approval.
 
-1. **Proposal**: `ergora-training-specialist-proposal@1.0.5` recommends changes under readonly permissions (`training-flow-map`, plans, and reviews).
+1. **Proposal**: `ergora-training-specialist-proposal@1.0.6` recommends changes under readonly permissions (`training-flow-map`, plans, and reviews).
 2. **Execution** requires an explicit grant for the selected Job request.
 3. **Adoption** requires the project owner to review the measured results and correctness checks for the exact candidate.
 

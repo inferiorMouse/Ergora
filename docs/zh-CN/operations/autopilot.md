@@ -16,7 +16,7 @@ budget:
   wall_seconds: 1800
 ```
 
-`training-optimization-specialists`（`ergora-training-specialist-proposal@1.0.5`）是默认预设，用于并行瓶颈筛选。通过 `ergora workflow presets` 离线查看准确根版本与经校验的 `coverage`。
+`training-optimization-specialists`（`ergora-training-specialist-proposal@1.0.6`）是默认预设，用于并行瓶颈筛选。通过 `ergora workflow presets` 离线查看准确根版本与经校验的 `coverage`。
 
 如需针对已知瓶颈显式筛选领域子集，可配置顶层可选字段 `specialist_groups`（省略时默认运行全部 4 组），并可按需配合 `inputs.source_excerpts` 与 `inputs.carryover_blockers` 使用：
 
@@ -56,7 +56,7 @@ ergora workflow autopilot start --profile opt-train --owner-receipts --no-advanc
 ergora workflow autopilot start --profile opt-train --evidence-file ./baseline.json --no-advance
 ```
 
-`--evidence-file` 是面向本地操作者的显式 CLI 选项（可重复传入），仅接受普通 UTF-8 文本文件：拒绝符号链接（含任意祖先符号链接）、NUL 字节及超限文件（与上下文快照共享单文件 `64 KiB` 与总计 `256 KiB` 上限）。启动时会将原始 UTF-8 字节内容、大小与 SHA-256 冻结进运行快照，而准入元数据仅记录安全文件名、大小与 SHA-256，绝不记录宿主机绝对路径。YAML 中的 `inputs.context_files` 仍严格限定为仓库内相对路径，`ergora workflow autopilot handoff attach-evidence` 也仍专用于执行后的交接证据回传。
+每个本地 UTF-8 证据文件可用一次 `--evidence-file` 指定。自动驾驶拒绝含 NUL 的文本和符号链接（包括上级目录链接），冻结原始字节、字节数和 SHA-256。准入记录显示可移植文件名、字节数和摘要。只要有 Agent 叶节点将证据内联到提示词，单文件就须在 64 KiB 以内，内联上下文合计须在 256 KiB 以内。所有 Agent 叶节点都使用任务 MCP 时，每个叶节点收到最多 32 个附件的索引，每个附件至多 64 KiB。较大文件按 UTF-8 字符边界分成有序的部分。原始证据文件、材料包条目、上下文文件和源码摘录合计最多 32 项。`inputs.context_files` 使用仓库相对路径，执行后的证据可通过 `handoff attach-evidence` 回传。
 
 `ergora workflow autopilot` 的全部子命令均支持唯一前缀补全（例如 `ergora wo au p l` 等价于 `ergora workflow autopilot profile list`）。
 
@@ -86,7 +86,7 @@ ergora workflow autopilot start review.json --leaf-skill root/correctness=ergora
 
 ## 冻结文件与仓库检查
 
-自动驾驶先为任务文本、任务文件、源码摘录和证据预留内联空间，再按声明顺序处理 `inputs.context_files`。文件原始大小不超过 65,536 字节且内联总量不超过 262,144 字节时，完整文件保留在提示中。内联内容必须是有效的 UTF-8 且不含 NUL 字符，否则准入失败。超过单文件或累计额度的文件以字节流原样存入本次运行的制品目录，可包含任意字节。继承的读取授权覆盖该工作区路径的叶节点收到虚拟 URI 和摘要，原文件删除后仍能分页读取或查询原始字节。未显式指定的模式可解析为 `task-mcp`。若显式模式或后端不兼容，准入会指出受影响的叶节点。
+自动驾驶先为任务文本、任务文件、源码摘录和需要写入提示词的证据预留内联空间，再按声明顺序处理 `inputs.context_files`。文件原始大小不超过 65,536 字节且内联总量不超过 262,144 字节时，完整文件保留在提示中。内联内容必须是有效的 UTF-8 且不含 NUL 字符，否则准入失败。超过单文件或累计额度的文件以字节流原样存入本次运行的制品目录，可包含任意字节。继承的读取授权覆盖该工作区路径的叶节点收到虚拟 URI 和摘要，原文件删除后仍能分页读取或查询原始字节。未显式指定的模式可解析为 `task-mcp`。若显式模式或后端不兼容，准入会指出受影响的叶节点。
 
 检查已提交的源码时，将 `inputs.repo_view.commit` 设为完整 Git 提交 OID，可在 `inputs.repo_view.paths` 中列出相对路径。任务 MCP 叶节点须继承 `workspace` 读取授权。准入记录含提交和实际模式。宿主一次性固化普通 Git 文件，叶节点可列举、读取和搜索冻结树。工作树中未提交的改动不在视图中。已准入的 `review.hotspots` 节点可以直接使用核验后的 `--review-packet DIR`。命令作业仍须提供选定的请求、shell 权限和 `--allow-tool`。
 
@@ -101,8 +101,9 @@ ergora workflow autopilot start review.json --leaf-skill root/correctness=ergora
 - 执行模式支持 `text-only`（默认）、`task-mcp` 和 `readonly-tools`。使用 `readonly-tools` 时，每个叶都须获得整个 `workspace` 的读取授权，并选择具备原生只读检查工具的后端。
 - 叶节点输出会重置空闲计时器。提案叶节点的默认空闲超时为 600 秒。正交审查叶节点的默认空闲超时为 1,200 秒，硬时限为 3,600 秒。按已安装工作流标识启动或将其嵌为子模板时同样生效。
 - 可在 `routing.node_overrides` 中分别设置 `leaf_timeout_seconds` 与 `inactivity_timeout_seconds`。每个字段依次取叶节点、最近的祖先覆盖项、显式运行预算、所属工作流默认值及全局默认值。祖先条目只接受超时字段。例如，`root/review` 可设定子树的空闲时限，`root/review/correctness` 可另设硬时限。显式设置 10 至 86,400 秒的 `budget.wall_seconds` 后，显式叶节点与空闲时限可延长到该授权值。超过 3,600 秒的原生自动驾驶派发需要 Linux 同次启动时钟，将已预留的截止时间绑定到原尝试、轮次、叶节点和已准备的输入。省略运行时间授权时，显式字段的上限仍为 3,600 秒。节点的两个时限均来自显式设置时，空闲时限不得超过硬时限。
-- 查看 `admission.resolved_timeouts` 可得知每个叶节点的时限与来源。派发时还受整图剩余运行时间及作业原始授权时限的约束。同轮重试沿用原始截止时间。作业工具在提交时执行自身时限与剩余运行配额。它们没有流式输出活动接口，准入阶段会拒绝对这类工具指定节点级空闲时限。
+- 查看 `admission.resolved_timeouts` 可得知每个叶节点的时限与来源。派发时还受整图剩余运行时间及作业原始授权时限的约束。恢复仍在执行的尝试时沿用原始截止时间。作业工具在提交时执行自身时限与剩余运行配额。它们没有流式输出活动接口，准入阶段会拒绝对这类工具指定节点级空闲时限。
 - 审查叶节点默认采用 `review_requirement: required`（必需）。只有必需审查者给出 `request-changes` 才会触发自动修订。若尚未达到 `budget.max_rounds`，Autopilot 将审查意见带入下一轮。
+- 将 `loop.revise_from` 设为叶节点完整路径，可在审查后重跑该叶节点及其下游。专家预设从 `root/design/synthesize` 开始修订，复用探查和专家节点的原始回执。指标循环必须重新执行反馈节点。若保留的必需审查节点要求修改，最终检查点会等待操作者决策。基准测试每轮重新测量。
 - 启用 `auto_accept: true` 时，必须至少有一位 `required` 审查者，且每位必需审查者都须明确给出 `approve`。`advisory`（建议性）结论供操作者参考，不触发自动修订，也不阻止自动验收。交接时仍须核验冻结清单中每位审查者的回执，包括建议性审查者。
 - 所有叶节点完成后默认停在最终验收门禁 `final_accept`（`status: awaiting_acceptance`），生成结构化 `acceptance_report` 供操作者最终确认。
 
@@ -247,6 +248,6 @@ CLI 使用以下 `ergora.autopilot.handoff` API。
 
 在 `routing.node_overrides` 中按编译后的叶路径设置覆盖项。例如 `root/review: {backend: codex, model: YOUR_MODEL_ID}` 指定该叶的后端与模型。路径取自展开后的工作流，所选后端须支持该模型。
 
-对于运行类型为 `review-leaves` 的预设，默认运行时限为 3,600 秒，空闲超时为 1,200 秒，轮数上限为一轮。使用 `ergora workflow autopilot start CONFIG --review-packet DIR`，其中目录须包含 `packet.json`。它是 `ergora run review prepare` 的输出目录，或 `ergora run review collect` 输出下的 `material/` 子目录。自动驾驶核验材料包摘要，并在上下文容量限制内冻结需求、证据与差异（每个文件 64 KiB，总计 256 KiB）。系统还冻结每个选定的未改动上下文文件的正文，并在索引中记录路径、修订、SHA-256 和附件名。计算上下文预算时应计入这些正文。
+对于运行类型为 `review-leaves` 的预设，默认运行时限为 3,600 秒，空闲超时为 1,200 秒，轮数上限为一轮。使用 `ergora workflow autopilot start CONFIG --review-packet DIR`，其中目录须包含 `packet.json`。它是 `ergora run review prepare` 的输出目录，或 `ergora run review collect` 输出下的 `material/` 子目录。自动驾驶核验材料包摘要，并按上述证据容量限制冻结需求、证据与差异。系统还冻结每个选定的未改动上下文文件的正文，并在索引中记录路径、修订、SHA-256 和附件名。要冻结材料包 head 对应的本地 Git 提交，请在 `CONFIG --review-packet DIR` 之后附加 `--repo-view`。若放在 `CONFIG` 之前，请用 `--repo-view=packet-head` 显式指定选项值。配置文件可用 `inputs: {repo_view: {commit: packet-head}}` 请求相同视图。也可用 `--repo-view COMMIT` 直接指定本地提交的完整 OID。
 
-只读 Agent 叶节点失败后，使用 `ergora workflow autopilot advance RUN_ID --retry-failed` 在原预算内重试符合条件的叶节点，并复用已核验的完成节点。部分完成的审查仍为未完成。
+只读 Agent 叶节点失败后，使用 `ergora workflow autopilot advance RUN_ID --retry-failed` 为符合条件的叶节点重新分配超时窗口。新窗口以剩余运行时间为上限，已完成的同级节点保留原回执。部分完成的审查仍为未完成。

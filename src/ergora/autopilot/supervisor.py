@@ -171,6 +171,18 @@ def list_sessions(state: State) -> list[dict[str, Any]]:
     return rows
 
 
+def _bind_config_file(session: dict[str, Any], path: Path) -> dict[str, Any]:
+    document = profiles.read_config_document(path)
+    config = profiles.normalize_config(document)
+    # An unnamed session config can become a named profile on a later turn.
+    if config["mode"] == "text-only" and document.get("mode_defaulted", "mode" not in document) is True:
+        config["mode_defaulted"] = True
+    session["inline_config"] = config
+    session["profile_name"] = config["name"]
+    session["project"] = config["project"]
+    return config
+
+
 def open_session(state: State, options: OpenSessionOptions | None = None) -> dict[str, Any]:
     """Create or resume a persistent Supervisor session with optional profile/config/run binding."""
     opts = options or OpenSessionOptions()
@@ -202,10 +214,7 @@ def open_session(state: State, options: OpenSessionOptions | None = None) -> dic
             session["inline_config"] = loaded["config"]
             session["project"] = loaded["config"]["project"]
         if opts.config_path is not None:
-            cfg = profiles.load_config_file(opts.config_path, require_goal=False)
-            session["inline_config"] = cfg
-            session["profile_name"] = cfg.get("name")
-            session["project"] = cfg["project"]
+            _bind_config_file(session, opts.config_path)
         if opts.run_id is not None:
             run = engine.inspect_run(state, opts.run_id)
             session["active_run_id"] = run["run_id"]
@@ -392,10 +401,7 @@ def _handle_profile_commands(state: State, session: dict[str, Any], text: str) -
 
     match_load = _RE_LOAD_CONFIG.match(text)
     if match_load:
-        cfg = profiles.load_config_file(Path(match_load.group(1).strip()), require_goal=False)
-        session["inline_config"] = cfg
-        session["profile_name"] = cfg.get("name")
-        session["project"] = cfg["project"]
+        cfg = _bind_config_file(session, Path(match_load.group(1).strip()))
         return _turn_payload(
             session,
             "load_config",

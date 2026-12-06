@@ -118,6 +118,16 @@ def test_tool_paths_cannot_escape_or_read_other_input_assets(scoped, path):
             operation(path)
 
 
+def test_unknown_long_resource_skips_closest_match_and_bounds_error(claim_scope, monkeypatch):
+    _, path, scope = claim_scope
+    view = task_mcp.ResourceView.load(path, scope["sha256"])
+    monkeypatch.setattr(task_mcp, "get_close_matches", lambda *a, **kw: pytest.fail("unexpected closest-match lookup"))
+    with pytest.raises(ValueError, match="Unknown task resource") as unknown:
+        view.read("x" * 4096)
+    assert "x" * 256 in str(unknown.value) and "x" * 257 not in str(unknown.value)
+    assert "..." in str(unknown.value) and "Call list()" in str(unknown.value)
+
+
 def test_pages_reassemble_exact_bytes_and_keep_complete_metadata(scoped):
     _, _, scope = scoped
     view = task_mcp.ResourceView.load(Path(scope["path"]), scope["sha256"])
@@ -336,7 +346,8 @@ def test_antigravity_task_mcp_private_registration_and_hook(scoped, tmp_path, mo
     adapter = AntigravityBackend({"tool": "antigravity-cli", "executable": sys.executable})
     try:
         argv, stdin = adapter.command(request)
-        assert "ergora_task list and read" in json.loads(stdin)["message"]["content"]
+        notice = json.loads(stdin)["message"]["content"].split("\n\n", 1)[0]
+        assert "mcp_ergora_task_list, mcp_ergora_task_read" in notice and "max_bytes=65536" in notice
         assert argv[argv.index("--agent") + 1] == "ergora-task-mcp"
         assert "--disable-slash-commands" in argv and "--sandbox" not in argv
         settings = json.loads(argv[argv.index("--settings") + 1])
@@ -358,6 +369,7 @@ def test_antigravity_task_mcp_private_registration_and_hook(scoped, tmp_path, mo
         }}}
         definition = private / "agents/ergora-task-mcp.md"
         assert definition.samefile(config / "agents/ergora-task-mcp.md")
+        assert notice in definition.read_text()
         assert 'tools: ["finish"]' in definition.read_text()
         for name in ("antigravity-oauth-token", "installation_id"):
             copy = private / "antigravity-cli" / name
@@ -1765,6 +1777,13 @@ def test_claim_scope_serves_verified_bytes_over_sdk_stdio(claim_scope, tmp_path)
     from ergora._paths import IMPORT_ROOT
 
     _, path, scope = claim_scope
+    view = task_mcp.ResourceView.load(path, scope["sha256"])
+    uri = view.list("operator-evidence")["files"][0]["uri"]
+    typo = uri + "x"
+    with pytest.raises(ValueError, match="Unknown task resource") as unknown:
+        view.read(typo)
+    assert repr(typo) in str(unknown.value) and "Call list()" in str(unknown.value)
+    assert f"Closest available URI: {uri}" in str(unknown.value)
     audit = tmp_path / "audit.jsonl"
     config = task_mcp.launch(scope, audit)
     # Exercise this checkout even when the isolated interpreter has a different installed wheel.
@@ -1778,6 +1797,9 @@ def test_claim_scope_serves_verified_bytes_over_sdk_stdio(claim_scope, tmp_path)
         ):
             await session.initialize()
             await session.list_tools()
+            refused = await session.call_tool("read", {"path": typo})
+            assert refused.is_error and isinstance(refused.content[0], TextContent)
+            assert str(unknown.value) in refused.content[0].text
             listing = await session.call_tool("list", {"path": "operator-evidence"})
             assert isinstance(listing.content[0], TextContent)
             files = json.loads(listing.content[0].text)["files"]

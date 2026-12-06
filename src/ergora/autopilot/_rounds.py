@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 from contextlib import suppress
+from graphlib import TopologicalSorter
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,17 @@ from ergora.storage.assets import (
 
 class RoundHistoryError(ValueError):
     """The committed history cannot be recovered from its original archives."""
+
+
+def revision_leaves(leaves: dict[str, dict], start: str) -> set[str]:
+    if start not in leaves:
+        raise ValueError(f"revise_from must select an admitted leaf: {start!r}")
+    deps = {path: leaf["depends_on"] for path, leaf in leaves.items()}
+    reset = {start}
+    for path in TopologicalSorter(deps).static_order():
+        if reset.intersection(deps[path]):
+            reset.add(path)
+    return reset
 
 
 def _blob_relpath(number: Any, digest: Any) -> str:

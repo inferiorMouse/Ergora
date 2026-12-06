@@ -11,6 +11,7 @@ import sys
 import tempfile
 from contextlib import aclosing
 from dataclasses import dataclass
+from difflib import get_close_matches
 from functools import wraps
 from itertools import count
 from pathlib import Path
@@ -546,9 +547,16 @@ class ResourceView:
                 "next_offset": offset + len(selected) if offset + len(selected) < len(names) else None}
 
     def read(self, path: str, offset: int = 0, max_bytes: int = 65536) -> dict:
-        definition_bundles.relative_path(path, "Task MCP")
         if path not in self.contents and path not in self.external:
-            raise ValueError("Unknown task resource")
+            hint = ""
+            if len(path) <= 512:
+                definition_bundles.relative_path(path, "Task MCP")
+                matches = get_close_matches(path, sorted(self.contents.keys() | self.external.keys()), n=1)
+                if matches:
+                    hint = f" Closest available URI: {matches[0]}"
+            display = path[:256] + ("..." if len(path) > 256 else "")
+            raise ValueError(f"Unknown task resource: {display!r}. Call list() to inspect valid URIs.{hint}")
+        definition_bundles.relative_path(path, "Task MCP")
         content = self.external[path] if path in self.external else self.contents[path]
         details = self._list_entry(path)
         size = details["size"]
@@ -664,7 +672,8 @@ _LIST_TOOL_DESCRIPTION = (
 )
 _READ_TOOL_DESCRIPTION = (
     "Read up to 64 KiB of a scoped resource by virtual URI. Use inlined_in_prompt=false entries "
-    "to retrieve Skill attachments and frozen operator evidence. Paginate with next_offset."
+    "to retrieve Skill attachments and frozen operator evidence. For large files, pass max_bytes=65536 "
+    "(the default) to minimize round-trips. Paginate with next_offset."
 )
 
 
@@ -683,22 +692,27 @@ class _QueryArguments:
 
 def _build_server(view: ResourceView, observe=None):
     from mcp.server import MCPServer
+    from mcp.server.mcpserver.exceptions import ToolError
     from mcp.types import ToolAnnotations
 
     middleware = [observe] if observe is not None else []
     server = MCPServer("ergora-task", version="1", middleware=middleware, log_level="ERROR")
     annotations = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)  # pyright: ignore[reportCallIssue]
 
-    @server.tool(name="list", description=_LIST_TOOL_DESCRIPTION, annotations=annotations)
-    def list_resources(path: str = "", offset: int = 0, max_entries: int = 100) -> dict:
-        return view.list(path, offset, max_entries)
+    def client_errors(fn):
+        @wraps(fn)
+        def call(*args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except ValueError as exc:
+                raise ToolError(str(exc)) from exc
+        return call
 
-    @server.tool(name="read", description=_READ_TOOL_DESCRIPTION, annotations=annotations)
-    def read_resource(path: str, offset: int = 0, max_bytes: int = 65536) -> dict:
-        return view.read(path, offset, max_bytes)
+    server.add_tool(client_errors(view.list), name="list", description=_LIST_TOOL_DESCRIPTION, annotations=annotations)
+    server.add_tool(client_errors(view.read), name="read", description=_READ_TOOL_DESCRIPTION, annotations=annotations)
 
     if "repo_view" in view.document:
-        server.add_tool(view.grep, name="grep", annotations=annotations, structured_output=False,
+        server.add_tool(client_errors(view.grep), name="grep", annotations=annotations, structured_output=False,
                         description="Search a UTF-8 literal in pinned repository files. Optional ASCII case folding. "
                                     "Resume the same search with next_cursor. Hit offsets are bytes within the file.")
 
@@ -710,7 +724,7 @@ def _build_server(view: ResourceView, observe=None):
                 arguments.pop("max_rows", None)
             return view.query(**arguments)
 
-        server.add_tool(query_resource, name="query", annotations=annotations, structured_output=False,
+        server.add_tool(client_errors(query_resource), name="query", annotations=annotations, structured_output=False,
                         description="Run bounded read-only SQL or a structured line filter on a declared external artifact.")
 
     return server

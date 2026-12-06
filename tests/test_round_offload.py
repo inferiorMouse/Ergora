@@ -368,9 +368,25 @@ def test_required_text_and_evidence_precede_optional_inline_context(tmp_path):
     (tmp_path / "binary").write_bytes(b"\xff" * 65537)
     config = profiles.normalize_config({"project": "demo", "workflow": "analysis",
         "inputs": {"task_text": "a" * 65536, "context_files": ["large", "binary", "large", "small"]}})
-    context = _store.snapshot_initial_context(config, {"repo": tmp_path}, evidence_files=(tmp_path / "large",),
+    context = _store.snapshot_initial_context(config, {"repo": tmp_path}, options=engine.StartOptions(evidence_files=(tmp_path / "large",)),
                                                artifact_staging=tmp_path / "run/artifacts")
     entries = context["context_files"]
     assert ["handle" in item for item in entries] == [False, True, False, True]
     assert entries[1]["handle"]["size_bytes"] == 65537
     assert entries[-1]["handle"]["sha256"] == hashlib.sha256((tmp_path / "small").read_bytes()).hexdigest()
+
+def test_paged_evidence_accounts_for_json_escaping_in_run_state(tmp_path):
+    from ergora.autopilot import _evidence, profiles
+
+    directory, run = _run(State(tmp_path / "data"))
+    report = tmp_path / "report.txt"
+    report.write_bytes(b"\x01" * (250 * 1024))
+    (tmp_path / "context.txt").write_bytes(b"\x01" * (50 * 1024))
+    config = profiles.normalize_config({"project": "demo", "workflow": "review", "mode": "task-mcp",
+                                        "inputs": {"context_files": ["context.txt", "context.txt"]}})
+    context = _store.snapshot_initial_context(config, {"repo": tmp_path}, options=engine.StartOptions(evidence_files=(report,)))
+    run["initial_context"] = context
+    assert len(canonical_json_bytes(run)) > MAX_RUN_STATE_BYTES
+    _evidence.publish(directory, context)
+    _store.save_run_state(directory, run)
+    assert _store.load_run_state(State(tmp_path / "data"), run["run_id"])[1]["initial_context"] == context

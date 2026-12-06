@@ -62,14 +62,17 @@ def ceiling_claim():
     }
 
 
-@pytest.mark.parametrize(("target", "expected"), [(2, "target"), (3, "max_rounds")])
-def test_checkpointed_agent_local_job_feedback_rounds(base, monkeypatch, target, expected):
+@pytest.mark.parametrize(("target", "expected", "selective"), [(2, "target", False), (3, "max_rounds", False),
+                                                      (2, "target", True)])
+def test_checkpointed_agent_local_job_feedback_rounds(base, monkeypatch, target, expected, selective):
     state, _, _ = base
     doc = install(base, "local", agents=True)
     request = {"command": [sys.executable, "-c", "print('sample measured')"], "timeout_seconds": 10}
     config = {"project": "demo", "workflow": doc["id"], "goal": "Measure sample count", "auto_accept": True,
               "loop": {"feedback_node": "root/feedback", "metric": "samples", "comparison": "at_least", "target": target},
               "inputs": {"extra": {"request": request}}, "budget": {"max_rounds": 2}}
+    if selective:
+        config["loop"]["revise_from"] = "root/measure"
     calls = []
     used = []
     drive = kernel.run_window
@@ -107,7 +110,8 @@ def test_checkpointed_agent_local_job_feedback_rounds(base, monkeypatch, target,
             expected_decision_id=decision, leaf_runner=respond))
     assert run["status"] == ("awaiting_acceptance" if expected == "max_rounds" else "completed")
     assert run["loop_stop_reason"] == expected and run["round"] == 2 and used
-    assert calls == [("plan", 1), ("feedback", 1), ("plan", 2), ("feedback", 2)]
+    second_round = [("feedback", 2)] if selective else [("plan", 2), ("feedback", 2)]
+    assert calls == [("plan", 1), ("feedback", 1), *second_round]
     assert run["round_history"][0]["loop_feedback"]["falsified_constraints"] == card_feedback(1)["falsified_constraints"]
     if expected == "max_rounds":
         assert run["round_history"][0]["loop_feedback"]["ceiling_reached"] == ceiling_claim()

@@ -16,6 +16,7 @@ from ergora.autopilot import (
     _checkpoints,
     _dispatch,
     _events,
+    _evidence,
     _owner_receipts,
     _scheduler,
     _store,
@@ -24,7 +25,7 @@ from ergora.autopilot import (
     specialist_selection,
     tool_nodes,
 )
-from ergora.autopilot._rounds import RoundHistoryError
+from ergora.autopilot._rounds import RoundHistoryError, revision_leaves
 from ergora.autopilot._types import (
     DEFAULT_EVENT_READ_LIMIT,
     MAX_CONTEXT_FILE_BYTES,
@@ -111,6 +112,13 @@ def _copy_config_for_overrides(config: dict[str, Any], options: StartOptions) ->
         for path, ids in profiles.normalize_leaf_skills(options.leaf_skills).items():
             bindings[path] = [*bindings.get(path, ()), *ids]
         merged["leaf_skills"] = bindings
+    if options.repo_view is not None:
+        inputs = merged.get("inputs")
+        if inputs is None:
+            inputs = {}
+        if not isinstance(inputs, dict) or not isinstance(inputs.get("repo_view", {}), dict):
+            raise ValueError("inputs and inputs.repo_view must be mappings")
+        merged["inputs"] = {**inputs, "repo_view": {**inputs.get("repo_view", {}), "commit": options.repo_view}}
     return merged
 
 
@@ -383,32 +391,6 @@ def _admit_generic_base(
     return list(preview_leaves), coverage_doc, [diag]
 
 
-def _admit_review_leaves_coverage(
-    preview_leaves: list[dict[str, Any]],
-    requested_groups: list[str] | None,
-    root_digest: str,
-) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, str]]]:
-    if requested_groups is not None:
-        raise ValueError("specialist_groups is only supported on specialist-fanout workflows with declared coverage")
-    coverage_doc: dict[str, Any] = {
-        "coverage_status": "review-leaves",
-        "kind": "review-leaves",
-        "root_digest": root_digest,
-        "active_specialist_leaves": 0,
-        "total_available_specialists": 0,
-        "recommended_preset": None,
-        "selected_groups": [],
-        "skipped_groups": [],
-        "skipped_leaf_paths": [],
-        "declared_leaves": [str(leaf["path"]) for leaf in preview_leaves],
-        "probe_leaf": None,
-        "design_leaf": None,
-        "review_leaf": None,
-        "canonical_directions": [],
-    }
-    return list(preview_leaves), coverage_doc, []
-
-
 def _admit_preset_coverage(
     previewed: dict[str, Any],
     preview_leaves: list[dict[str, Any]],
@@ -419,13 +401,12 @@ def _admit_preset_coverage(
 ) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, str]]]:
     root_digest = str(previewed["root"]["digest"])
     if raw_coverage is None:
-        if preset_runtime == "review-leaves":
-            return _admit_review_leaves_coverage(preview_leaves, requested_groups, root_digest)
         if requested_groups is not None:
             raise ValueError("specialist_groups is only supported on specialist-fanout workflows with declared coverage")
+        kind = preset_runtime or "custom-unclassified"
         coverage_doc: dict[str, Any] = {
-            "coverage_status": "custom-unclassified",
-            "kind": "custom-unclassified",
+            "coverage_status": kind,
+            "kind": kind,
             "root_digest": root_digest,
             "active_specialist_leaves": 0,
             "total_available_specialists": 0,
@@ -433,18 +414,18 @@ def _admit_preset_coverage(
             "selected_groups": [],
             "skipped_groups": [],
             "skipped_leaf_paths": [],
-            "declared_leaves": [],
+            "declared_leaves": [leaf["path"] for leaf in preview_leaves] if preset_runtime else [],
             "probe_leaf": None,
             "design_leaf": None,
             "review_leaf": None,
             "canonical_directions": [],
         }
-        diag = {
+        diagnostics = [] if preset_runtime else [{
             "code": "workflow_coverage_unclassified",
             "severity": "info",
             "message": "Workflow has no preset coverage classification (custom-unclassified; active_specialist_leaves=0).",
-        }
-        return list(preview_leaves), coverage_doc, [diag]
+        }]
+        return list(preview_leaves), coverage_doc, diagnostics
     kind = raw_coverage.get("kind")
     if kind == "generic-base":
         return _admit_generic_base(raw_coverage, preview_leaves, requested_groups, root_digest)
@@ -616,7 +597,7 @@ def _build_initial_run_doc(
 
 
 def _round_options(previewed, config, leaves, opts, packet):
-    if "loop" in config and not any(item["kind"] == "agent" and item["path"] == config["loop"]["feedback_node"]
+    if "feedback_node" in config.get("loop", {}) and not any(item["kind"] == "agent" and item["path"] == config["loop"]["feedback_node"]
                                     for item in previewed["instances"]):
         raise ValueError("Loop feedback_node must select an admitted Agent leaf")
     modes = {leaf["path"]: _dispatch.effective_leaf_mode(config, leaf["path"]) for leaf in leaves}
@@ -631,6 +612,15 @@ def _round_options(previewed, config, leaves, opts, packet):
         resolved_timeouts=profiles.resolve_timeouts(config, leaves, previewed["instances"], workflow_definitions.presets_by_id()))
 
 
+def _resource_mode(config, leaf, *, spilled=False):
+    path = leaf["path"]
+    has_view = "repo_view" in config["inputs"] and "workspace" in leaf["permissions"]["read"]
+    if ((spilled or has_view) and leaf["readonly_safe"] and config.get("mode_defaulted")
+            and "mode" not in config["routing"].get("node_overrides", {}).get(path, {})):
+        return "task-mcp"
+    return _dispatch.effective_leaf_mode(config, path)
+
+
 def _resource_modes(config, leaves, context, opts):
     unclaimed = {item["source"] for item in _store.spilled_context(context)}
     view = config["inputs"].get("repo_view")
@@ -638,14 +628,13 @@ def _resource_modes(config, leaves, context, opts):
     repo_paths = []
     for leaf in leaves:
         path = leaf["path"]
-        mode = _dispatch.effective_leaf_mode(config, path)
         if "capability" not in leaf and leaf["readonly_safe"]:
             selected = _store.spilled_context(context, leaf)
             unclaimed.difference_update(item["source"] for item in selected)
             spilled = selected[0]["source"] if selected else None
             workspace = "workspace" in leaf["permissions"]["read"]
-            if (spilled or (view and workspace)) and config.get("mode_defaulted") and "mode" not in overrides.get(path, {}):
-                mode = "task-mcp"
+            mode = _resource_mode(config, leaf, spilled=bool(spilled))
+            if mode != _dispatch.effective_leaf_mode(config, path):
                 overrides.setdefault(path, {})["mode"] = mode
             if spilled and (mode != "task-mcp" or opts.leaf_runner is not None):
                 raise ValueError(f"{path}: context file {spilled} requires a native task-mcp backend (mode={mode})")
@@ -689,6 +678,34 @@ def _freeze_lessons(state, config, context, scope, routes):
         context["recalled_lessons"] = {**recalled, "handles": list(recalled["handles"])}
 
 
+def _freeze_start_context(config, project, leaves, opts, artifacts):
+    if config["inputs"].get("repo_view", {}).get("commit") == "packet-head" and opts.review_packet is None:
+        raise ValueError("inputs.repo_view commit packet-head requires --review-packet")
+    def paged_evidence(context):
+        return {_resource_mode(config, leaf, spilled=bool(_store.spilled_context(context, leaf)))
+                for leaf in leaves if "capability" not in leaf} == {"task-mcp"}
+
+    initial_context = _store.snapshot_initial_context(
+        config, project, options=opts, artifact_staging=artifacts, paged_evidence=paged_evidence,
+    )
+    view = config["inputs"].get("repo_view")
+    if view and view["commit"] == "packet-head":
+        view["commit"] = initial_context["review_packet"]["repository"]["head"]
+    return initial_context, _resource_modes(config, leaves, initial_context, opts)
+
+
+def _bind_revision_target(admission, config, bundled, leaves):
+    rule = config.get("loop", {})
+    revise_from = rule.get("revise_from")
+    if bundled and "benchmark" not in rule and revise_from is None:
+        revise_from = bundled.get("revise_from")
+    if revise_from is not None:
+        reset = revision_leaves({leaf["path"]: leaf for leaf in leaves}, revise_from)
+        if "feedback_node" in rule and rule["feedback_node"] not in reset:
+            raise ValueError("revise_from must rerun the loop feedback_node for each measurement")
+        admission["revise_from"] = revise_from
+
+
 def _prepare_start_admission(
     state: State,
     config: dict[str, Any],
@@ -709,7 +726,8 @@ def _prepare_start_admission(
     raw_coverage = workflow_definitions.preset_coverage_for_root(
         previewed["root"], preset_id=preset_id, catalog=preset_map,
     )
-    preset_runtime = str(preset_map[preset_id].get("runtime") or "") if preset_id and preset_id in preset_map else None
+    bundled = next((item for item in preset_map.values() if item["root"] == previewed["root"]), {})
+    preset_runtime = bundled.get("runtime")
     effective_leaves, coverage_doc, coverage_diags = _admit_preset_coverage(
         previewed, raw_leaves, raw_coverage, config.get("specialist_groups"), preset_runtime=preset_runtime
     )
@@ -737,10 +755,7 @@ def _prepare_start_admission(
     effective_checkpoints = _apply_runtime_checkpoint_overrides(base_resolved_checkpoints, config, effective_leaves, opts)
     scratch = Path(staging.enter_context(TemporaryDirectory(dir=state.root))) if config["inputs"]["context_files"] else None
     artifacts = scratch / "artifacts" if scratch else None
-    initial_context = _store.snapshot_initial_context(
-        config, project, evidence_files=opts.evidence_files, review_packet=opts.review_packet, artifact_staging=artifacts,
-    )
-    repo_paths = _resource_modes(config, effective_leaves, initial_context, opts)
+    initial_context, repo_paths = _freeze_start_context(config, project, effective_leaves, opts, artifacts)
     packet = ({"directory": str(opts.review_packet.absolute()), "packet_sha256": initial_context["review_packet"]["packet_sha256"]}
               if opts.review_packet else None)
     options = _round_options(previewed, config, effective_leaves, opts, packet)
@@ -785,6 +800,7 @@ def _prepare_start_admission(
             evidence_trust=evidence_trust,
         ),
     )
+    _bind_revision_target(admission, config, bundled, effective_leaves)
     admission["resolved_timeouts"] = bound.resolved_timeouts
     if benchmark:
         admission["diagnostic_rounds"] = int("diagnostic" in config["loop"]["benchmark"])
@@ -846,6 +862,7 @@ def _publish_read_grants(run_dir, admitted, config, project):
         artifacts.rename(run_dir / "artifacts")
         fsync_directory(run_dir)
     context = admitted["initial_context"]
+    _evidence.publish(run_dir, context)
     if request := config["inputs"].get("repo_view"):
         context["repo_view"] = _store.freeze_repo_view(run_dir, Path(project["repo"]), request)
         for route in admitted["admission"]["routes"]:

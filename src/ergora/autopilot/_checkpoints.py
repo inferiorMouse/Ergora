@@ -19,6 +19,7 @@ from ergora.autopilot import (
     profiles,
     tool_nodes,
 )
+from ergora.autopilot._rounds import revision_leaves
 from ergora.autopilot._types import (
     AutopilotConflictError,
     CheckpointOptions,
@@ -182,6 +183,15 @@ def _receipt_failure(report: dict) -> str | None:
     return next((row["summary"] for row in report["leaf_results"] if row["status"] != "completed"), None)
 
 
+def _retained_rejections(run: dict, leaves: Sequence[dict], verdicts: list[dict]) -> list[str]:
+    start = run.get("admission", {}).get("revise_from")
+    rejected = {row["node"] for row in verdicts if row["review_requirement"] == "required" and row["verdict"] == "request-changes"}
+    if not start or not rejected:
+        return []
+    reset = revision_leaves({leaf["path"]: leaf for leaf in leaves}, start)
+    return [leaf["path"] for leaf in leaves if leaf["short_path"] in rejected and leaf["path"] not in reset]
+
+
 def build_acceptance_report(
     ctx: ExecContext, run: dict[str, Any], leaves: Sequence[dict], *, evidence_trust: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -204,6 +214,8 @@ def build_acceptance_report(
         "review_verdicts": review_verdicts,
         "leaf_results": leaf_rows,
     }
+    if retained := _retained_rejections(run, leaves, review_verdicts):
+        report["retained_rejections"] = retained
     if evidence_trust is not None:
         report["review_stage"] = evidence_trust["review_stage"]
         report["evidence_trust_level"] = evidence_trust["evidence_trust_level"]
@@ -295,16 +307,27 @@ def begin_next_round(
     note: str,
     carryover_blockers: Sequence[str] | None = None,
 ) -> dict[str, Any]:
+    leaves = [leaf["path"] for leaf in run["leaves"]]
+    reset = set(leaves)
+    preserved = []
+    if (start := run.get("admission", {}).get("revise_from")) and source in ("loop-feedback", "independent-reviewer"):
+        reset = revision_leaves({leaf["path"]: leaf for leaf in run["leaves"]}, start)
+        preserved = [path for path in leaves if path not in reset]
+        if any(run["node_states"][path]["status"] != "completed" for path in preserved):
+            raise ValueError("Selective revision requires an admitted target and completed preserved leaves")
     carried = _select_carryover_blockers(run, carryover_blockers)
     _archive_round(run)
     run["round"] += 1
-    run["cursor"] = 0
+    run["cursor"] = next(index for index, path in enumerate(leaves) if path in reset)
     run["acceptance_report"] = None
     run["advisory_blocker_handoffs"] = carried
     run["feedback_notes"].append({"round": run["round"], "source": source, "note": note})
-    for nstate in run["node_states"].values():
-        _store.reset_node_outcome(nstate)
-    return _round_started_details(run, source, note)
+    for path in reset:
+        node = run["node_states"][path]
+        _store.reset_node_outcome(node)
+        node.pop("timeout_grant", None)
+    return {**_round_started_details(run, source, note), "preserved_leaves": preserved,
+            "reset_leaves": [path for path in leaves if path in reset]}
 
 
 def _round_started_details(run: dict[str, Any], source: str, note: str) -> dict[str, Any]:
@@ -460,8 +483,8 @@ def _round_decision(ctx, run, leaves, report, rejected):
     if _receipt_failure(report):
         return "unverified", ""
     rule = run["config"].get("loop", {})
-    loop = LoopNode(run["config"]["budget"]["max_rounds"], **{k: v for k, v in rule.items() if k != "feedback_node"})
-    if not rule:
+    loop = LoopNode(run["config"]["budget"]["max_rounds"], rule.get("metric"), rule.get("comparison", "at_least"), rule.get("target"))
+    if "feedback_node" not in rule:
         return loop.decide(run["round"], stopped=False, repeat=rejected), ""
     leaf = next(item for item in leaves if item["path"] == rule["feedback_node"])
     custom = _store.live_runner_outcome(ctx, run, leaf["path"])
@@ -499,11 +522,11 @@ def finish_round_or_loop(ctx: ExecContext, run: dict[str, Any]) -> dict[str, Any
             {"continue", "target", "max_rounds", "ceiling_reached", "recurring_stall"}):
         detail = run["loop_feedback"].get("review_error")
         return _end_failed_round(ctx, run, f"{decision}: {detail}" if detail else decision)
-    rule = run["config"].get("loop")
-    if decision == "continue":
+    metric_loop = "feedback_node" in run["config"].get("loop", {})
+    if decision == "continue" and not report.get("retained_rejections"):
         notes = "; ".join(f"{row['short_node']}: {row['summary']}" for row in report["leaf_results"] if row["short_node"] in rejected)
-        details = begin_next_round(run, source="loop-feedback" if rule else "independent-reviewer",
-                                   note=carried if rule else notes)
+        details = begin_next_round(run, source="loop-feedback" if metric_loop else "independent-reviewer",
+                                   note=carried if metric_loop else notes)
         persisted = _store.save_run_state(ctx.run_dir, run)
         _events.append_event(ctx.run_dir, "round_started", details, on_event=ctx.on_event)
         return persisted
@@ -548,8 +571,11 @@ def _final_acceptance_reason_and_options(
         return "Verified stall. Diagnostic authorization or time is exhausted. Further work needs a fresh grant.", ["approve", "abort"]
     if run.get("loop_stop_reason") == "max_rounds" and not rejected:
         return "Round budget exhausted. Review the completed evidence. Further work needs a fresh grant.", ["approve", "abort"]
-    if rejected:
-        reason = "Independent review requested changes and max_rounds was reached; operator decision required."
+    if retained := report.get("retained_rejections"):
+        reason = f"Required review requested changes outside the revision scope: {', '.join(retained)}. Operator decision required."
+    elif rejected:
+        limit = " and max_rounds was reached" if at_max else ""
+        reason = f"Independent review requested changes{limit}. Operator decision required."
     elif not report["all_reviews_approved"]:
         reason = "Required reviewer approval is missing. Operator acceptance required."
     else:

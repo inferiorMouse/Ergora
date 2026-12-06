@@ -25,6 +25,7 @@ from ergora.autopilot import (
     _checkpoints,
     _dispatch,
     _events,
+    _evidence,
     _owner_receipts,
     _scheduler,
     _store,
@@ -79,7 +80,8 @@ _DEMO_FLOW_MAP_RESPONSE = json.dumps(
 )
 
 
-def _install_stub_backends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, reviewer_verdict: str = "approve") -> Path:
+def _install_stub_backends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, reviewer_verdict: str = "approve",
+                           request_first_revision: bool = False) -> Path:
     bin_dir = tmp_path / "stub-bin"
     bin_dir.mkdir(exist_ok=True)
     prompt_log = tmp_path / "stub-prompts.jsonl"
@@ -111,8 +113,8 @@ prompt = sys.stdin.read()
 with pathlib.Path({str(prompt_log)!r}).open("a", encoding="utf-8") as fh:
     fh.write(json.dumps({{"tool": "claude", "prompt": prompt}}) + "\\n")
 result = {{
-    "summary": "Independent review approved candidate and measurement plan",
-    "decision": {reviewer_verdict!r},
+    "summary": "Supply the missing measurement" if {request_first_revision!r} and "(round 1/" in prompt else "Independent review approved candidate and measurement plan",
+    "decision": "request-changes" if {request_first_revision!r} and "(round 1/" in prompt else {reviewer_verdict!r},
     "artifacts": {{"response": "Verified paired A/B plan and invariant coverage"}},
 }}
 print(json.dumps({{"type": "result", "structured_output": result, "is_error": False}}))
@@ -3175,15 +3177,30 @@ def test_owner_opening_binds_render_policy_before_dispatch(tmp_path, monkeypatch
         _store.save_run_state(run_dir, run)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Task MCP requires Linux or WSL2")
-def test_autopilot_leaves_share_frozen_attachments_after_reopen(tmp_path, monkeypatch, source_task_mcp):
+def _advance_reading_task_mcp(state, run_id, tmp_path, monkeypatch):
     import asyncio
     from functools import partial
 
-    pytest.importorskip("mcp")
-    from fixtures import workflow_support as ws
     from fixtures.full_stage_resources import read_all
     from mcp.client import stdio
+
+    backend = invocation.invoke
+
+    def model(*args, task_mcp, **kwargs):
+        asyncio.run(read_all(task_mcp))
+        return backend(*args, task_mcp=task_mcp, **kwargs)
+
+    monkeypatch.setattr(invocation, "invoke", model)
+    # The SDK's default stderr may have been captured during import by another test.
+    with (tmp_path / "resource-reader.stderr").open("w") as errors, monkeypatch.context() as reader:
+        reader.setattr(stdio, "stdio_client", partial(stdio.stdio_client, errlog=errors))
+        return engine.advance_run(state, run_id)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Task MCP requires Linux or WSL2")
+def test_autopilot_leaves_share_frozen_attachments_after_reopen(tmp_path, monkeypatch, source_task_mcp):
+    pytest.importorskip("mcp")
+    from fixtures import workflow_support as ws
 
     from ergora.agents import mcp
     from ergora.autopilot import _receipts, observer_input
@@ -3214,17 +3231,7 @@ def test_autopilot_leaves_share_frozen_attachments_after_reopen(tmp_path, monkey
     opening, = engine.list_runs(state)
     run_id = opening["run_id"]
     evidence.unlink()
-    backend = invocation.invoke
-
-    def model(*args, task_mcp, **kwargs):
-        asyncio.run(read_all(task_mcp))
-        return backend(*args, task_mcp=task_mcp, **kwargs)
-
-    monkeypatch.setattr(invocation, "invoke", model)
-    # The SDK's default stderr may have been captured during import by another test.
-    with (tmp_path / "resource-reader.stderr").open("w") as errors, monkeypatch.context() as reader:
-        reader.setattr(stdio, "stdio_client", partial(stdio.stdio_client, errlog=errors))
-        run = engine.advance_run(State(state.root), run_id)
+    run = _advance_reading_task_mcp(State(state.root), run_id, tmp_path, monkeypatch)
     assert run["status"] == "completed", run["stop_reason"]
     exported_handoff = handoff.export_execution_handoff(state, run_id, kind="development-work")
     relocated = tmp_path / "relocated"
@@ -4006,3 +4013,135 @@ def test_ordinary_extended_wall_producer_receipt_verifies_for_dependent(tmp_path
         assert final["node_states"][leaf["path"]]["status"] == "completed"
         verified = _receipts.verify_leaf(State(state.root), final, leaf)
         assert verified.receipt["verified"] is True
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native owner receipts require Linux")
+def test_selective_revision_retains_original_receipts_through_handoff_and_observation(tmp_path, monkeypatch):
+    from ergora.autopilot import observer_input
+
+    state, _ = _make_project(tmp_path)
+    prompts = _install_stub_backends(tmp_path, monkeypatch, request_first_revision=True)
+    config = _training_run_config(workflow="training-optimization-specialists")
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(owner_receipts=True))
+    assert run["status"] == "awaiting_acceptance", run["stop_reason"]
+    assert run["round"] == 2 and run["acceptance_report"]["all_reviews_approved"]
+    run = _approve_owner(state, run)
+    synthesized, review = "root/design/synthesize", "root/measurement/review"
+    reset = [synthesized, review]
+    before, = run["round_history"]
+    retained = [leaf["path"] for leaf in run["leaves"] if leaf["path"] not in reset]
+    assert len(retained) == 5
+    for path, node in run["node_states"].items():
+        if path in retained:
+            assert node["attempts"] == 1 and node["completed_round"] == 1
+            assert node["last_run_id"] == before["node_states"][path]["last_run_id"]
+        else:
+            assert node["attempts"] == 2 and node["completed_round"] == 2
+            assert node["last_run_id"] != before["node_states"][path]["last_run_id"]
+    events = engine.read_run_events(state, run["run_id"])["events"]
+    revision, = [e["details"] for e in events if e["event"] == "round_started" and e["details"]["round"] == 2]
+    assert revision["reset_leaves"] == reset and revision["preserved_leaves"] == retained
+    assert 'Supply the missing measurement' in revision["note"]
+    prompt, = [json.loads(line)["prompt"] for line in prompts.read_text().splitlines()
+               if f"Target Leaf: {synthesized}" in line and "(round 2/" in line]
+    assert "Supply the missing measurement" in prompt
+    exported = handoff.export_execution_handoff(state, run["run_id"], kind="training-experiment")
+    assert handoff.inspect_handoff(state, run["run_id"], exported["handoff_id"]) == exported
+    observed = observer_input.read(state, run["project"], run["run_id"], run["admission"]["coverage"]["root_digest"])
+    assert len(observed["attempts"]) == 9
+    assert sorted(row["node"] for row in observed["attempts"].values() if row["round"] == 2) == reset
+
+    control = _store.run_dir(state, run["run_id"]) / "owner-receipts"
+    head, history = _owner_receipts.history(control)
+    revision_step, = [step for step in history if step["change"] == "revision"]
+    revision_step["original"]["retained"].pop()
+    monkeypatch.setattr(_owner_receipts, "history", lambda _: (head, history))
+    with pytest.raises(ValueError, match="admitted retained leaf selection"):
+        handoff.inspect_handoff(state, run["run_id"], exported["handoff_id"])
+
+
+@pytest.mark.parametrize("digest", [None, "A" * 64, "g" * 64, "0" * 63, "0" * 65])
+def test_frozen_operator_evidence_rejects_invalid_digest(tmp_path, digest):
+    (tmp_path / "operator-evidence.json").write_bytes(b"[]")
+    with pytest.raises(ValueError, match="^Frozen operator evidence is missing or invalid$"):
+        _evidence.expand(tmp_path, {"initial_context": {"evidence_blob_sha256": digest}})
+
+
+@pytest.mark.parametrize("blob", [None, b"\xff", b"[", b"{}"], ids=["missing", "invalid-utf8", "invalid-json", "non-list"])
+def test_frozen_operator_evidence_rejects_missing_or_invalid_blob(tmp_path, blob):
+    digest = hashlib.sha256(blob or b"").hexdigest()
+    if blob is not None:
+        (tmp_path / "operator-evidence.json").write_bytes(blob)
+    with pytest.raises(ValueError, match="^Frozen operator evidence is missing or invalid$"):
+        _evidence.expand(tmp_path, {"initial_context": {"evidence_blob_sha256": digest}})
+
+
+def test_frozen_operator_evidence_rejects_nonfinite_numbers(tmp_path):
+    blob = b"[NaN]"
+    (tmp_path / "operator-evidence.json").write_bytes(blob)
+    with pytest.raises(ValueError):
+        _evidence.expand(tmp_path, {"initial_context": {"evidence_blob_sha256": hashlib.sha256(blob).hexdigest()}})
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Task MCP admission requires Linux")
+@pytest.mark.parametrize("source", ["review-packet", "evidence-file"])
+def test_large_operator_evidence_admission_and_sealed_parts(tmp_path, monkeypatch, source, source_task_mcp):
+    pytest.importorskip("mcp")
+    from fixtures.review_support import make_packet_source, packet_commit, packet_git
+
+    from ergora.autopilot import _receipts
+    from ergora.development.review import packets
+
+    repo, _, options = make_packet_source(tmp_path)
+    state = State(tmp_path / "state")
+    projects.create(state, "demo", repo)
+    _install_stub_backends(tmp_path, monkeypatch)
+    workflow = _install_single_reviewer_workflow(state, tmp_path, "required")
+    config = {"project": "demo", "workflow": workflow, "goal": "Inspect frozen material",
+              "auto_accept": True, "routing": _training_run_config()["routing"]}
+    payload = ("測定値" * 36_500 + "\r\n").encode()
+    if source == "review-packet":
+        (repo / "observations.txt").write_bytes(payload)
+        packet_git(repo, "add", "observations.txt")
+        options["head"] = packet_commit(repo, "Record observations")
+        directory = tmp_path / "packet"
+        packets.prepare(repo, destination=directory, **options)
+        expected = packets.read(directory)["packet"]["source"]["diff"].encode()
+        opts = engine.StartOptions(auto_advance=False, review_packet=directory)
+    else:
+        file = tmp_path / "observations.txt"
+        file.write_bytes(payload)
+        expected = payload
+        opts = engine.StartOptions(auto_advance=False, evidence_files=(file,))
+    assert len(expected) > engine.MAX_TOTAL_CONTEXT_BYTES
+    with pytest.raises(ValueError, match="byte limit"):
+        engine.start_run(state, raw_config={**config, "mode": "text-only"}, options=opts)
+    mixed = {**config, "workflow": "engineering-review-orthogonal", "mode": "task-mcp",
+             "routing": {"node_overrides": {"root/architecture": {"mode": "text-only"}}}}
+    with pytest.raises(ValueError, match="byte limit"):
+        engine.start_run(state, raw_config=mixed, options=opts)
+    run = engine.start_run(state, raw_config={**config, "mode": "task-mcp"}, options=opts)
+    directory, reopened = _store.load_run_state(State(state.root), run["run_id"])
+    assert reopened["initial_context"] == run["initial_context"]
+    assert (directory / "state.json").stat().st_size < len(expected)
+    if source == "evidence-file":
+        opts.evidence_files[0].unlink()
+
+    done = _advance_reading_task_mcp(state, run["run_id"], tmp_path, monkeypatch)
+    assert done["status"] == "completed", done["stop_reason"]
+    leaf, = done["leaves"]
+    verified = _receipts.verify_leaf(state, done, leaf)
+    prepared = verified.supplied_input
+    request = prepared["request"]
+    index = [item for item in request["operator_evidence"] if source == "evidence-file" or "-diff" in item["name"]]
+    assert all(0 < item["size"] <= engine.MAX_CONTEXT_FILE_BYTES for item in index)
+    material = [workflow_definitions.read_attachment(Path(prepared["inventory_root"]), request["attachment_inventory"]["files"][item["uri"]])
+                for item in index]
+    assert b"".join(material) == expected and payload[:512] not in verified.task
+    exported = handoff.export_execution_handoff(state, done["run_id"], kind="development-work")
+    assert handoff.inspect_handoff(state, done["run_id"], exported["handoff_id"]) == exported
+    blob = directory / "operator-evidence.json"
+    blob.chmod(0o600)
+    blob.write_bytes(b"[]")
+    with pytest.raises(ValueError, match="differs from the admitted snapshot"):
+        engine.inspect_run(state, run["run_id"])

@@ -16,6 +16,18 @@ Final module verification for source tree `c7e6982fcc52e38e18525f4990ec2e4dd5705
 
 [Original finite-controller decision](https://github.com/inferiorMouse/Ergora/blob/c973f70a50f32ee579242a8a2d60895df9aad2e1/docs/architecture/decisions/0011-finite-training-cycle-controller-and-flock-veto.md)
 
+## Operator evidence and selective revision
+
+Two Linux source cases used an isolated Task MCP reader and local model CLI fixtures. One supplied a review packet with a diff above 320 KiB. The other supplied a single UTF-8 evidence file above 320 KiB. Paged reads reproduced the original bytes and handoff inspection verified their receipts. Text-only and mixed routes rejected the same inputs. Replacing the stored evidence blob invalidated readback.
+
+A required reviewer requested changes on the seven-leaf specialist workflow. The second round dispatched synthesis and review with feedback. Five earlier attempt IDs survived manual acceptance and handoff verification. The Observer counted nine distinct attempts. Receipt replay rejected a revision record missing a retained attempt. The metric-loop checks also exercised a new local measurement while retaining a completed planning leaf.
+
+The requested Autopilot, review packet, composition invocation, preset and CLI suites passed 758 cases. Timeout, round storage, graph loop, CLI/TUI, governance and architecture checks added 282 passing cases. The timeout and graph loop rerun exercised the updated extended-retry expectation and local Temporal worker replacement. Ruff, preset synchronization, production Pyright and the diff check passed. Full Pyright reported the same 64 test diagnostics on the starting revision and the working tree.
+
+Follow-up regression tests reproduced three failures. The Antigravity audit accepted a hook denial carrying tool output, missing evidence raised a filesystem exception, and saving an unnamed Supervisor config lost the distinction between an omitted mode and explicit `text-only`. The corrected stream audit checks the step index, denial type and message, and attributes an unresolved attempt to `step_update`. Evidence readback verifies the SHA-256 before decoding a bounded, finite JSON list. Both Supervisor config-loading paths preserve the mode declaration when saving a profile.
+
+All 788 selected Linux source cases passed, including the 13 Supervisor cases and local Temporal worker replacement. Task MCP skipped closest-match lookup for a long unknown URI and bounded the displayed path. Specialist revision used the public preset catalog. All 16 affected version references across six bilingual guide pairs matched the bundled catalog, and both documented positions for `--repo-view` parsed correctly. Ruff, Pyright on source and CI targets, preset synchronization, bilingual documentation, public-repository hygiene and the diff check passed.
+
 ## Frozen inputs and run decisions
 
 A read-only leaf can use a commit-pinned Task MCP view and read or query spilled context from its original run directory. An owner reservation records the planned grant digest. Settlement and handoff inspection reopen the native input, scope, advertised tools, access audit and cleanup receipt for the original parent, leaf and round. Linux owner runs require the native clock and runner and a manual final decision.

@@ -765,8 +765,8 @@ def _normalize_context_files(raw: Any) -> list[str]:
 
 def _normalize_repo_view(view) -> dict:
     if (not isinstance(view, dict) or view.keys() - {"commit", "paths"} or not isinstance(view.get("commit"), str)
-            or not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", view["commit"])):
-        raise ValueError("inputs.repo_view requires a full commit OID and optional relative paths")
+            or not re.fullmatch(r"packet-head|[a-f0-9]{40}(?:[a-f0-9]{24})?", view["commit"])):
+        raise ValueError("inputs.repo_view requires a full commit OID or packet-head and optional relative paths")
     result = {"commit": view["commit"]}
     if "paths" in view:
         if not isinstance(view["paths"], list):
@@ -832,6 +832,26 @@ def _validate_config_header(raw: dict[str, Any]) -> tuple[str | None, str, str, 
     return validated_name, project, workflow, mode, default_gate
 
 
+def _normalize_loop(rule, max_rounds):
+    from ergora.graph.loop import LoopNode
+
+    metric_fields = {"feedback_node", "metric", "comparison", "target"}
+    if not isinstance(rule, dict) or (rule.keys() != {"revise_from"} and rule.keys() - {"benchmark", "revise_from"} != metric_fields):
+        raise ValueError("Loop requires feedback_node, metric, comparison and target, or revise_from")
+    if "revise_from" in rule:
+        validate_checkpoint_target(rule["revise_from"])
+        if "benchmark" in rule:
+            raise ValueError("Benchmark rounds require fresh job receipts and do not support revise_from")
+    if "feedback_node" in rule:
+        validate_checkpoint_target(rule["feedback_node"])
+        LoopNode(max_rounds, rule["metric"], rule["comparison"], rule["target"])
+    if "benchmark" in rule:
+        from ergora.autopilot.benchmark import validate_grant
+
+        validate_grant(rule)
+    return dict(rule)
+
+
 def normalize_config(raw: dict[str, Any], *, require_goal: bool = False) -> dict[str, Any]:
     """Validate and canonicalize an Autopilot configuration mapping."""
     if not isinstance(raw, dict):
@@ -873,22 +893,11 @@ def normalize_config(raw: dict[str, Any], *, require_goal: bool = False) -> dict
     }
     if _require_bool(raw.get("distill_lessons", False), "distill_lessons"):
         result["distill_lessons"] = True
-    if ((inputs["context_files"] or "repo_view" in inputs) and mode == "text-only"
+    if ((validated_name or inputs["context_files"] or "repo_view" in inputs) and mode == "text-only"
             and _require_bool(raw.get("mode_defaulted", "mode" not in raw), "mode_defaulted")):
         result["mode_defaulted"] = True
     if "loop" in raw:
-        from ergora.graph.loop import LoopNode
-
-        rule = raw["loop"]
-        if not isinstance(rule, dict) or rule.keys() - {"benchmark"} != {"feedback_node", "metric", "comparison", "target"}:
-            raise ValueError("Loop requires feedback_node, metric, comparison and target")
-        validate_checkpoint_target(rule["feedback_node"])
-        LoopNode(result["budget"]["max_rounds"], rule["metric"], rule["comparison"], rule["target"])
-        if "benchmark" in rule:
-            from ergora.autopilot.benchmark import validate_grant
-
-            validate_grant(rule)
-        result["loop"] = dict(rule)
+        result["loop"] = _normalize_loop(raw["loop"], result["budget"]["max_rounds"])
     if "leaf_skills" in raw:
         result["leaf_skills"] = normalize_leaf_skills(raw["leaf_skills"])
     if specialist_groups is not None:

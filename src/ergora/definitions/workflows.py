@@ -487,6 +487,8 @@ def inspect_preset_catalog(directory: Path, catalog: dict) -> list[dict]:
                 "runtime": entry["runtime"],
                 "root": _reference(root, "workflow"),
             }
+            if "revise_from" in entry:
+                item["revise_from"] = entry["revise_from"]
             if "coverage" in entry:
                 item["coverage"] = _validate_preset_coverage(identity, entry["coverage"], known_presets=known)
             items.append(item)

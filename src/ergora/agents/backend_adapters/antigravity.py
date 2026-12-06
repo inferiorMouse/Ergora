@@ -62,6 +62,8 @@ _AGY_READONLY_ALLOWED_TOOLS = frozenset(
     }
 )
 _AGY_ISOLATED_TOOLS = ("readonly-tools", "task-mcp")
+_AGY_HOOK_DENY_REASON = "Tool is outside the Ergora {mode} allowlist"
+_AGY_MAX_PENDING_DENIALS = 1024
 
 
 def _allowed_tools(mode: str, task_tools: tuple[str, ...] | list[str]) -> frozenset[str]:
@@ -70,8 +72,10 @@ def _allowed_tools(mode: str, task_tools: tuple[str, ...] | list[str]) -> frozen
     return _AGY_READONLY_ALLOWED_TOOLS
 
 def _task_notice(tools: list[str]) -> str:
-    names = ", ".join(tools[:-1]) + " and " + tools[-1]
-    return (f"Ergora task-mcp mode. Use only ergora_task {names} for scoped read-only resources. "
+    names = ", ".join(sorted(_allowed_tools("task-mcp", tools) - {"finish"}))
+    return (f"Ergora task-mcp mode. Use only {names} for scoped read-only resources. "
+            "Never call the built-in list_resources or read_resource. "
+            "For large files, pass max_bytes=65536 (the default) to minimize sequential round-trips. "
             "Do not attempt host, shell, filesystem, network, or subagent tools.")
 
 
@@ -337,7 +341,7 @@ def _stage_isolated_agy_home(iso_home: Path, mode: str, task_tools: list[str]) -
     _write_exclusive_text(cli / "settings.json", json.dumps(settings) + "\n")
     name = f"ergora-{mode}"
     hook = config / f"{name}-hook.py"
-    reason = f"Tool is outside the Ergora {mode} allowlist"
+    reason = _AGY_HOOK_DENY_REASON.format(mode=mode)
     _write_exclusive_text(hook, _agy_pre_tool_hook_script(_allowed_tools(mode, task_tools), reason))
     _write_exclusive_text(config / "hooks.json", _agy_hook_config_json(f"{name}-allowlist", hook))
 
@@ -689,17 +693,63 @@ def _check_scratch_location(scratch: Path, protocol: Path) -> None:
         raise ValueError("Antigravity scratch directory must not overlap with the protocol directory")
 
 
-def audit_readonly_tool_step(step: dict, mode: str = "readonly-tools", task_tools: tuple[str, ...] | list[str] = ()) -> None:
-    tool_name = step.get("tool_name")
-    if not isinstance(tool_name, str) or not tool_name.strip():
-        raise ValueError(f"Antigravity {mode} tool step is missing a valid tool_name")
-    tool_info = step.get("tool_info")
-    if tool_info is not None and not isinstance(tool_info, dict):
-        raise ValueError(f"Antigravity {mode} tool step has malformed tool_info")
-    if isinstance(tool_info, dict) and "name" in tool_info and tool_info["name"] != tool_name:
-        raise ValueError(f"Antigravity {mode} tool step has conflicting tool_name and tool_info.name")
-    if tool_name not in _allowed_tools(mode, task_tools):
-        raise ValueError(f"Antigravity {mode} call invoked disallowed tool: {tool_name!r}")
+class ReadonlyToolAudit:
+    """Correlate disallowed tool attempts with the isolated mode's pre-tool hook denials."""
+
+    def __init__(self, mode: str, task_tools: tuple[str, ...] | list[str]):
+        self.mode = mode
+        self.allowed = _allowed_tools(mode, task_tools)
+        self.denial = "tool call denied by pre-tool hook: " + _AGY_HOOK_DENY_REASON.format(mode=mode)
+        self.pending: dict[int, str] = {}
+
+    def observe(self, step: dict) -> None:
+        raw_index = step.get("step_index")
+        index = raw_index if type(raw_index) is int and raw_index >= 0 else None
+        previous = self.pending.get(index) if index is not None else None
+        tool_name = step.get("tool_name")
+        if previous is not None and (step.get("step_type") != "tool" or previous != tool_name):
+            raise ValueError(f"Antigravity {self.mode} disallowed tool changed at step {index}: {previous!r}")
+        if step.get("step_type") != "tool":
+            return
+        if not isinstance(tool_name, str) or not tool_name.strip():
+            raise ValueError(f"Antigravity {self.mode} tool step is missing a valid tool_name")
+        tool_info = step.get("tool_info")
+        if tool_info is not None and not isinstance(tool_info, dict):
+            raise ValueError(f"Antigravity {self.mode} tool step has malformed tool_info")
+        if isinstance(tool_info, dict) and "name" in tool_info and tool_info["name"] != tool_name:
+            raise ValueError(f"Antigravity {self.mode} tool step has conflicting tool_name and tool_info.name")
+        if tool_name in self.allowed:
+            return
+        state = step.get("state")
+        error = tool_info.get("error") if tool_info else None
+        if (
+            state == "ERROR"
+            and index is not None
+            and isinstance(tool_info, dict)
+            and set(tool_info) <= {"name", "parameters", "error"}
+            and isinstance(error, dict)
+            and error.get("type") == "TOOL_ERROR"
+            and error.get("message") == self.denial
+        ):
+            self.pending.pop(index, None)
+            return
+        # Keep the streaming observer bounded; never drop an unresolved attempt.
+        if (
+            state == "ACTIVE"
+            and index is not None
+            and previous is None
+            and (tool_info is None or set(tool_info) <= {"name", "parameters"})
+            and len(self.pending) < _AGY_MAX_PENDING_DENIALS
+        ):
+            self.pending[index] = tool_name
+            return
+        raise ValueError(f"Antigravity {self.mode} call invoked disallowed tool: {tool_name!r}")
+
+    def unresolved_error(self) -> str | None:
+        if self.pending:
+            index, name = next(iter(self.pending.items()))
+            return f"Antigravity {self.mode} disallowed tool {name!r} at step {index} lacks a hook denial"
+        return None
 
 
 class AntigravityBackend(HeadlessCliBackend):
@@ -817,8 +867,7 @@ class AntigravityBackend(HeadlessCliBackend):
                        'Session-only --settings grants only the frozen MCP operations '
                        'and denies host commands, file access, URL tools and unsandboxed execution.')
             model_tools = ("Only scoped ergora_task tools and native finish pass the exact-name PreToolUse allowlist. "
-                           "agy also declares manage_task, list_resources and read_resource. The hook denies them "
-                           "before execution and the fail-closed stream audit rejects any such step. The native "
+                           "agy also declares manage_task, list_resources and read_resource. The native "
                            "MCP audit records server discovery, resource reads and process closure.")
         else:
             sandbox_scope = ("Linux Landlock LSM enforces read-only workspace access without isolating networking; "
@@ -830,8 +879,10 @@ class AntigravityBackend(HeadlessCliBackend):
                        "active workspace config.json/hooks/plugins/MCP/sidecars/settings entries are rejected "
                        "fail-closed; session-only --settings denies command, write_file, mcp, read_url, "
                        "download_url, execute_url, and unsandboxed rules")
-            model_tools = ("exact file inspection tool allowlist and native finish through PreToolUse in a "
-                           "Linux Landlock LSM read-only workspace; the native transcript is also audited")
+            model_tools = ("The PreToolUse allowlist permits file inspection tools and native finish in a "
+                           "Linux Landlock LSM read-only workspace.")
+        model_tools += (" The hook denies disallowed tools before execution. The stream audit rejects any "
+                        "disallowed tool step lacking a matching PreToolUse hook denial.")
         policy = restricted_policy(
             mode, ["finish"] if task else sorted(_AGY_READONLY_ALLOWED_TOOLS),
             "Native Antigravity CLI authentication staged into isolated per-call HOME; not checked",
@@ -842,7 +893,7 @@ class AntigravityBackend(HeadlessCliBackend):
             ambient_configuration=ambient, model_tools=model_tools,
             host_isolation=(f"Linux Landlock LSM filesystem restriction (ABI v{probe.abi_version}); network unrestricted"
                             if probe.supported else "unsupported (Linux Landlock LSM required)"),
-            native_errors="Any non-SUCCESS status or disallowed/malformed tool or stream event rejects this call; no implicit retry",
+            native_errors="A non-SUCCESS status or a failed stream audit rejects this call without an implicit retry.",
         )
         policy["capabilities"].update(
             tool_network_origins={
@@ -1032,7 +1083,8 @@ class AntigravityBackend(HeadlessCliBackend):
         return argv, json.dumps(message, ensure_ascii=False) + "\n"
 
     @staticmethod
-    def _audit_step_entry(step: object, identity: str, request: Invocation, allowed_steps: frozenset[str]) -> str:
+    def _audit_step_entry(step: object, identity: str, request: Invocation, allowed_steps: frozenset[str],
+                          tool_audit: ReadonlyToolAudit | None) -> str:
         if not isinstance(step, dict):
             raise ValueError("Antigravity emitted a malformed step_update event")
         step_cid = step.get("conversation_id")
@@ -1044,15 +1096,16 @@ class AntigravityBackend(HeadlessCliBackend):
         restricted = request.mode != "native"
         if restricted and step_type not in allowed_steps:
             raise ValueError(f"Antigravity {request.mode} call executed disallowed step: {step_type}")
-        if request.mode in _AGY_ISOLATED_TOOLS and step_type == "tool":
-            audit_readonly_tool_step(step, request.mode, request.task_tools)
-        elif restricted and (step.get("tool_name") is not None or step.get("tool_info") is not None):
+        if tool_audit is not None:
+            tool_audit.observe(step)
+        if restricted and step_type != "tool" and (step.get("tool_name") is not None or step.get("tool_info") is not None):
             raise ValueError(f"Antigravity {request.mode} non-tool step carried unexpected tool metadata")
         return step_type
 
     @classmethod
     def _audit_steps(cls, events: list[dict], identity: str, request: Invocation) -> list[str]:
         restricted = request.mode != "native"
+        tool_audit = ReadonlyToolAudit(request.mode, request.task_tools) if request.mode in _AGY_ISOLATED_TOOLS else None
         allowed_steps = _AGY_READONLY_TOOLS_STEP_TYPES if request.mode in _AGY_ISOLATED_TOOLS else _AGY_TEXT_ONLY_STEP_TYPES
         step_types: list[str] = []
         for event in events:
@@ -1063,7 +1116,11 @@ class AntigravityBackend(HeadlessCliBackend):
             if restricted and kind not in _AGY_TEXT_ONLY_EVENTS:
                 raise ValueError(f"Antigravity {request.mode} call emitted disallowed event: {kind!r}")
             if kind == "step_update":
-                step_types.append(cls._audit_step_entry(event.get("step_update"), identity, request, allowed_steps))
+                step_types.append(cls._audit_step_entry(event.get("step_update"), identity, request, allowed_steps, tool_audit))
+            elif kind == "result" and tool_audit and (error := tool_audit.unresolved_error()):
+                raise ValueError(error)
+        if tool_audit and (error := tool_audit.unresolved_error()):
+            raise ValueError(error)
         return step_types
 
     def cleanup_invocation(self, request: Invocation) -> None:

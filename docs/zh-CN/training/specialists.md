@@ -8,7 +8,7 @@
 
 ```bash
 ergora workflow install-preset training-optimization-specialists
-ergora workflow show ergora-training-specialist-proposal 1.0.5 --material
+ergora workflow show ergora-training-specialist-proposal 1.0.6 --material
 ```
 
 运行时探针读取实际配置和原报告，定位有效运行路径并记录缺失证据。为诊断准备可复现症状的反馈命令、实际入口、固定工作负载、硬件和原采样窗口。缺少可比报告时保留 `unknown`，由原运行方补充有界测量。

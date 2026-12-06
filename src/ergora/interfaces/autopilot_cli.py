@@ -753,6 +753,8 @@ def _register_run_parsers(ops: Any) -> None:
         "--review-packet", type=Path, metavar="DIR",
         help="Verify and freeze a local review packet directory (created by ergora run review prepare/collect)",
     )
+    start_cmd.add_argument("--repo-view", nargs="?", const="packet-head", metavar="COMMIT",
+                           help="Freeze a repository view at a full commit OID (defaults to the review packet head)")
     start_cmd.add_argument(
         "--mode",
         choices=sorted(profiles.VALID_MODES),
@@ -883,7 +885,7 @@ def _handle_init(args: Any) -> int:
 def _handle_profile(state: State, args: Any) -> int:
     op = args.profile_op
     if op == "save":
-        cfg = profiles.load_config_file(args.config, require_goal=False)
+        cfg = profiles.read_config_document(args.config)
         saved = profiles.save_profile(state, args.name, cfg, overwrite=not bool(args.no_overwrite))
         return _emit_json(saved)
     if op == "list":
@@ -1028,7 +1030,7 @@ def _handle_start(state: State, args: Any) -> int:
     stream_format = str(getattr(args, "stream_format", "human"))
     on_event = _build_stream_callback(stream_enabled, stream_format)
     overrides = {key: getattr(args, key, None) for key in ("goal", "mode", "wall_seconds", "max_concurrency",
-                                                            "max_rounds", "review_packet", "owner_receipts")}
+                                                            "max_rounds", "review_packet", "repo_view", "owner_receipts")}
     overrides.update(human_gates=args.human_gate, auto_accept=True if args.auto_accept else None,
                      inactivity_timeout_seconds=getattr(args, "inactivity_timeout", None),
                      checkpoint_ttl_seconds=args.checkpoint_ttl, evidence_files=args.evidence_file,

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from ergora.agents import runs as agent_runs
-from ergora.autopilot import _store, benchmark, profiles
+from ergora.autopilot import _evidence, _store, benchmark, profiles
 from ergora.autopilot._rounds import load_round_history_entry
 from ergora.autopilot._types import (
     APPROVE_TOKENS,
@@ -142,10 +142,7 @@ def scoped_evidence(run: dict[str, Any], leaf_path: str) -> tuple[workflow_defin
         or effective_leaf_mode(run["config"], leaf_path) != "task-mcp"
     ):
         return ()
-    return tuple(
-        workflow_definitions.OperatorEvidence.from_snapshot(item)
-        for item in run["initial_context"].get("evidence_files", ())
-    )
+    return _evidence.task_mcp_parts(run["initial_context"].get("evidence_files", []))
 
 
 def verify_operator_evidence(run: dict[str, Any], request: dict[str, Any], leaf_path: str | None = None) -> None:

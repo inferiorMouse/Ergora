@@ -813,6 +813,85 @@ def test_antigravity_isolated_stream_audit_allows_readonly_and_rejects_disallowe
                 adapter.validate_native_completion(write_stream(name, [init_ev, step, ok_res]), req)
 
 
+@pytest.mark.parametrize("terminal,accepted", [
+    ({"state": "ERROR"}, True),
+    ({"state": "DONE"}, False),
+    (None, False),
+    ({"state": "ERROR", "tool_info": {"error": {"type": "TOOL_ERROR", "message": "tool call denied by pre-tool hook: other hook"}}}, False),
+    ({"state": "ERROR", "step_index": 34}, False),
+    ({"state": "ERROR", "tool_name": "read_resource"}, False),
+    ({"state": "DONE", "step_type": "agent_response", "tool_name": None}, False),
+])
+def test_antigravity_hook_denial_stream_and_transcript(tmp_path, terminal, accepted):
+    tracker = agents._StageTimingTracker("antigravity-cli", "task-mcp", task_tools=["list", "read"])
+    active = {"step_index": 33, "step_type": "tool", "tool_name": "list_resources", "state": "ACTIVE"}
+    events = [{"event": "init", "conversation_id": "cid", "init": {"cwd": str(tmp_path), "agent": "ergora-task-mcp"}}]
+
+    def observe(step):
+        event = {"event": "step_update", "step_update": step}
+        events.append(event)
+        tracker.on_output("stdout", (json.dumps(event) + "\n").encode(), tracker.mono_start)
+
+    observe(active)
+    assert tracker.disallowed_tool_error is None
+    if terminal is not None:
+        info = {"name": "list_resources", "parameters": {}, "error": {"type": "TOOL_ERROR", "message":
+                "tool call denied by pre-tool hook: Tool is outside the Ergora task-mcp allowlist"}}
+        observe({**active, "tool_info": info, **terminal})
+        if terminal.get("step_index", 33) == 33:
+            assert (tracker.disallowed_tool_error is None) == accepted
+    tracker.on_exit(tracker.mono_start)
+    assert (tracker.disallowed_tool_error is None) == accepted
+    if not accepted:
+        assert tracker.last_stream_error_event == "step_update"
+
+    events.append({"event": "result", "result": {"conversation_id": "cid", "status": "SUCCESS",
+                                                  "num_turns": 1, "response": "ok"}})
+    (tmp_path / "stdout.txt").write_text("".join(json.dumps(event) + "\n" for event in events))
+    backend = agent_backends.for_binding({"tool": "antigravity-cli"})
+    request = Invocation("reviewer", "Inspect.", tmp_path, tmp_path, 30, None, mode="task-mcp")
+    if accepted:
+        backend.validate_native_completion(tmp_path, request)
+    else:
+        with pytest.raises(ValueError, match="disallowed tool"):
+            backend.validate_native_completion(tmp_path, request)
+
+
+@pytest.mark.parametrize("index,error_type,extra_info", [
+    (None, "TOOL_ERROR", {}),
+    (-1, "TOOL_ERROR", {}),
+    (False, "TOOL_ERROR", {}),
+    (0, "OTHER_ERROR", {}),
+    (0, "TOOL_ERROR", {"output": ""}),
+])
+def test_antigravity_rejects_malformed_hook_denial(index, error_type, extra_info):
+    audit = antigravity.ReadonlyToolAudit("task-mcp", ["list", "read"])
+    step = {"state": "ERROR", "step_type": "tool", "tool_name": "list_resources",
+            "tool_info": {"name": "list_resources", "parameters": {},
+                          "error": {"type": error_type, "message": audit.denial}, **extra_info}}
+    if index is not None:
+        step["step_index"] = index
+    with pytest.raises(ValueError, match="disallowed tool"):
+        audit.observe(step)
+
+
+def test_antigravity_rejects_active_tool_step_with_unexpected_output_keys():
+    audit = antigravity.ReadonlyToolAudit("task-mcp", ["list", "read"])
+    step = {"step_index": 0, "state": "ACTIVE", "step_type": "tool", "tool_name": "list_resources",
+            "tool_info": {"name": "list_resources", "parameters": {}, "output": "leaked"}}
+    with pytest.raises(ValueError, match="disallowed tool"):
+        audit.observe(step)
+
+
+def test_antigravity_result_attributes_unresolved_active_tool_to_step_update():
+    tracker = agents._StageTimingTracker("antigravity-cli", "task-mcp", task_tools=["list", "read"])
+    active = {"step_index": 0, "step_type": "tool", "tool_name": "list_resources", "state": "ACTIVE"}
+    for event in ({"event": "step_update", "step_update": active}, {"event": "result", "result": {"status": "SUCCESS"}}):
+        tracker.on_output("stdout", (json.dumps(event) + "\n").encode(), tracker.mono_start)
+    assert tracker.disallowed_tool_error and "lacks a hook denial" in tracker.disallowed_tool_error
+    assert tracker.last_stream_error_event == "step_update"
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity restricted modes require Linux or WSL2")
 def test_readonly_evidence_files_reject_unsupported_modes_and_unsafe_names(tmp_path, monkeypatch):
     monkeypatch.setattr(

@@ -194,9 +194,9 @@ print(json.dumps({"type": "turn.completed"}))
 
 
 @pytest.mark.parametrize(("leaf_cap", "remaining", "source"), [
-    (8, 3, "leaf"), (25, 5, "wall"), (5, 0, "leaf"), (None, 0, "wall"),
+    (3, 3, "leaf"), (25, 5, "wall"), (None, 5, "wall"),
 ])
-def test_retry_uses_original_remaining_grant(state, leaf_cap, remaining, source):
+def test_retry_failed_renews_leaf_window_within_remaining_run_budget(state, leaf_cap, remaining, source):
     path = "root/map"
     tick = [100.0]
     seen = []
@@ -214,17 +214,14 @@ def test_retry_uses_original_remaining_grant(state, leaf_cap, remaining, source)
               "input_digest": node["last_input_digest"], "status": "failed"}
     with state.connect() as db:
         db.execute("INSERT INTO agent_runs VALUES (?, ?, ?)", (native["id"], "demo", json.dumps(native)))
-    if leaf_cap is None:
-        tick[0] += 6
+    tick[0] = node["timeout_grant"]["deadline_epoch"] + 20
     resumed = engine.retry_failed_run(State(state.root), failed["run_id"], leaf_runner=runner, clock=lambda: tick[0])
     first = min(10, leaf_cap or 10)
-    assert seen == ([first, remaining] if remaining else [first])
+    assert seen == [first, remaining]
     retried = resumed["node_states"][path]
     assert retried["timeout_grant"]["source"] == (f"routing.node_overrides[{path!r}].{HARD}" if source == "leaf" else "budget.wall_seconds")
-    if not remaining:
-        assert retried["timeout_grant"] == node["timeout_grant"]
-        assert retried["timeout_reason"] == ("leaf_timeout" if leaf_cap else "wall_timeout")
-        assert "exhausted before leaf launch" in retried["summary"]
+    assert retried["timeout_grant"]["booked_epoch"] > node["timeout_grant"]["deadline_epoch"]
+    assert retried["timeout_grant"]["deadline_epoch"] - retried["timeout_grant"]["booked_epoch"] == remaining
 
 
 def test_recovered_reservation_retains_original_deadline_and_source(tmp_path):
@@ -386,7 +383,7 @@ def test_job_cancellation_cause_survives_later_provider_confirmation(state, tmp_
     assert json.loads((operation / "terminal.json").read_bytes())["status"] == "cancelled"
 
 
-def test_extended_leaf_deadline_uses_remaining_original_grant(state):
+def test_retry_failed_renews_extended_leaf_deadline(state):
     path = "root/map"
     tick = [1000.0]
     seen = []
@@ -405,9 +402,9 @@ def test_extended_leaf_deadline_uses_remaining_original_grant(state):
               "input_digest": node["last_input_digest"], "status": "failed"}
     with state.connect() as db:
         db.execute("INSERT INTO agent_runs VALUES (?, ?, ?)", (native["id"], "demo", json.dumps(native)))
-    tick[0] += 300
+    tick[0] = node["timeout_grant"]["deadline_epoch"] + 300
     engine.retry_failed_run(State(state.root), failed["run_id"], leaf_runner=interrupt, clock=lambda: tick[0])
-    assert seen == [5400, 5000]
+    assert seen == [5400, 5400]
     for budget in ({IDLE: 4000}, {"wall_seconds": 4000}):
         with pytest.raises(ValueError, match="integer"):
             profiles.normalize_config({**settings, "budget": budget})

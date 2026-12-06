@@ -968,7 +968,9 @@ def _prepare_retry_failed_locked(ctx: ExecContext, run_id: str) -> None:
             if _store.live_runner_outcome(ctx, run, leaf["path"]) is None:
                 _receipts.verify_leaf(ctx.state, run, leaf, require_policy=True)
         for leaf in retryable:
-            _store.reset_node_outcome(run["node_states"][leaf["path"]])
+            node = run["node_states"][leaf["path"]]
+            _store.reset_node_outcome(node)
+            node.pop("timeout_grant", None)
         run["status"] = "running"
         run["stop_reason"] = None
         run["finished_at"] = None

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import ergora.agents.backends as agent_backends
-from ergora.agents.backend_adapters.antigravity import audit_readonly_tool_step
+from ergora.agents.backend_adapters.antigravity import ReadonlyToolAudit
 from ergora.agents.backend_adapters.base import (
     AgentBackend,
     Invocation,
@@ -304,7 +304,8 @@ class _StageTimingTracker:
 
     def __init__(self, backend: str, mode: str, progress: _LiveProgress | None = None, *,
                  task_tools: tuple[str, ...] | list[str] = ()) -> None:
-        self.task_tools = task_tools
+        self._antigravity_tool_audit = (ReadonlyToolAudit(mode, task_tools)
+                                        if backend == "antigravity-cli" and mode in ("readonly-tools", "task-mcp") else None)
         self.progress = progress
         self.backend = backend
         self.mode = mode
@@ -472,6 +473,7 @@ class _StageTimingTracker:
                 stream_stamp = self._last_stream_stamp[stream] or fallback_stamp
                 self._handle_line(stream, bytes(buf), stream_stamp)
             buf.clear()
+        self._check_unresolved_antigravity_tools()
 
     def _handle_line(self, stream: str, raw_line: bytes, stamp: _Stamp) -> None:
         if stream == "stderr":
@@ -671,6 +673,12 @@ class _StageTimingTracker:
                     short_tool = "read" if tool_name == "mcp__ergora_task__read" else tool_name
                     self._record_read_completion({"server": server, "tool": short_tool, "item_id": call_id}, stamp)
 
+    def _check_unresolved_antigravity_tools(self) -> None:
+        if self._antigravity_tool_audit and self.disallowed_tool_error is None:
+            self.disallowed_tool_error = self._antigravity_tool_audit.unresolved_error()
+            if self.disallowed_tool_error is not None:
+                self.last_stream_error_event = "step_update"
+
     def _observe_antigravity_event(self, event: dict[str, Any], stamp: _Stamp) -> None:
         kind = _safe_token(event.get("event"))
         if kind == "init":
@@ -680,6 +688,7 @@ class _StageTimingTracker:
             if isinstance(step, dict):
                 self._observe_antigravity_step(step, stamp)
         elif kind == "result":
+            self._check_unresolved_antigravity_tools()
             self.terminal_event = {
                 "type": "result",
                 "at": stamp[0],
@@ -693,14 +702,13 @@ class _StageTimingTracker:
     def _antigravity_disallowed_step_error(self, step_type: str | None, step: dict[str, Any]) -> str | None:
         if self.mode == "text-only" and step_type in ("tool", "subagent"):
             return "Antigravity text-only call executed disallowed step"
-        if self.mode in ("readonly-tools", "task-mcp"):
+        if self._antigravity_tool_audit:
             if step_type == "subagent":
                 return f"Antigravity {self.mode} call attempted disallowed step: subagent"
-            if step_type == "tool":
-                try:
-                    audit_readonly_tool_step(step, self.mode, self.task_tools)
-                except ValueError as error:
-                    return str(error)
+            try:
+                self._antigravity_tool_audit.observe(step)
+            except ValueError as error:
+                return str(error)
         return None
 
     def _observe_antigravity_step(self, step: dict[str, Any], stamp: _Stamp) -> None:

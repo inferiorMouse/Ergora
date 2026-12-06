@@ -921,6 +921,24 @@ def test_non_readonly_leaf_never_silently_escalates_permissions(tmp_path: Path):
     assert aborted["status"] == "aborted"
 
 
+@pytest.mark.parametrize("load_in_chat", [False, True])
+@pytest.mark.parametrize("mode", [None, "text-only"])
+def test_supervisor_save_profile_preserves_declared_mode(tmp_path, load_in_chat, mode):
+    state = State(tmp_path / "state")
+    raw = {"project": "demo-proj", "workflow": "engineering-review-orthogonal"}
+    if mode is not None:
+        raw["mode"] = mode
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps(raw))
+    options = supervisor.OpenSessionOptions(config_path=None if load_in_chat else path)
+    session_id = supervisor.open_session(state, options)["session_id"]
+    if load_in_chat:
+        supervisor.handle_message(state, session_id, f"load config {path}")
+    supervisor.handle_message(state, session_id, "save profile reusable")
+    saved = profiles.load_profile(state, "reusable")
+    assert saved["config"] == profiles.normalize_config({**raw, "name": "reusable"})
+
+
 def test_conversational_supervisor_and_cli_and_tui_integration(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     state, _ = _make_project(tmp_path)
     wf = install_training_dag(state, tmp_path, require_flow_map=False)
@@ -7834,3 +7852,100 @@ def test_autopilot_rejects_continue_after_failure_before_publication(tmp_path):
         engine.start_run(state, raw_config={"project": "demo-proj", "workflow": doc["id"], "goal": "Review"},
                          options=engine.StartOptions(auto_advance=False))
     assert not (state.root / "autopilot" / "runs").exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Frozen repository views require Linux")
+def test_repo_view_packet_head_config_and_cli(tmp_path, capsys):
+    from fixtures.review_support import make_packet_source, packet_git
+
+    from ergora.development.review import packets
+
+    repo, anchor, options = make_packet_source(tmp_path)
+    directory = tmp_path / "packet"
+    packets.prepare(repo, destination=directory, **options)
+    packet_git(repo, "checkout", "--detach", anchor)
+    state = State(tmp_path / "state")
+    projects.create(state, "demo", repo)
+    config = {"project": "demo", "workflow": "engineering-review-orthogonal", "goal": "Review selected source"}
+    view = {"commit": "packet-head", "paths": ["caller.py"]}
+    selected = {**config, "inputs": {"repo_view": view}}
+    with pytest.raises(ValueError, match="packet-head requires --review-packet"):
+        engine.start_run(state, raw_config=selected)
+    run = engine.start_run(state, raw_config=selected, options=engine.StartOptions(review_packet=directory, auto_advance=False))
+    file = tmp_path / "review.json"
+    file.write_text(json.dumps(config))
+    args = ["--home", str(state.root), "workflow", "autopilot", "start", str(file), "--no-advance", "--repo-view"]
+    assert cli.main(args) != 0
+    assert "requires --review-packet" in capsys.readouterr().err
+    assert cli.main([*args, "--review-packet", str(directory)]) == 0
+    cli_run = json.loads(capsys.readouterr().out)
+    for admitted, paths in ((run, ["caller.py"]), (cli_run, None)):
+        frozen = admitted["initial_context"]["repo_view"]
+        assert frozen["commit"] == admitted["config"]["inputs"]["repo_view"]["commit"] == options["head"]
+        root = _store.run_dir(state, admitted["run_id"])
+        descriptor = json.loads((root / "artifacts/repo-view.json").read_bytes())
+        assert descriptor["paths"] == paths
+        assert (root / "artifacts/repo/caller.py").read_bytes() == packet_git(repo, "show", f"{options['head']}:caller.py")
+    cli_view = _store.run_dir(state, cli_run["run_id"]) / "artifacts/repo/src/train.py"
+    assert cli_view.read_bytes() == packet_git(repo, "show", f"{options['head']}:src/train.py") != (repo / "src/train.py").read_bytes()
+    profiles.save_profile(state, "review", config)
+    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", "--profile", "review",
+                     "--repo-view", anchor, "--no-advance"]) == 0
+    assert json.loads(capsys.readouterr().out)["initial_context"]["repo_view"]["commit"] == anchor
+    other = tmp_path / "unrelated"
+    other.mkdir()
+    packet_git(other, "init", "-q")
+    projects.create(state, "other", other)
+    with pytest.raises(ValueError, match="Cannot freeze repo_view"):
+        engine.start_run(state, raw_config={**selected, "project": "other"}, options=engine.StartOptions(review_packet=directory))
+
+
+@pytest.mark.parametrize("preset", ["training-flow-map", "template-forge", "evidence-report", "optimization-report"])
+def test_bundled_proposal_coverage(tmp_path, preset):
+    state, _ = _make_project(tmp_path)
+    run = engine.start_run(state, raw_config={"project": "demo-proj", "workflow": preset, "goal": "Classify leaves"},
+                           options=engine.StartOptions(auto_advance=False))
+    admission = run["admission"]
+    assert admission["coverage"]["coverage_status"] == "proposal-leaves"
+    assert admission["coverage"]["declared_leaves"] == [leaf["path"] for leaf in run["leaves"]]
+    assert not any(row["code"] == "workflow_coverage_unclassified" for row in admission["diagnostics"])
+
+
+def test_revise_from_requires_an_admitted_leaf(tmp_path):
+    state, _ = _make_project(tmp_path)
+    with pytest.raises(ValueError, match="revise_from must select an admitted leaf"):
+        engine.start_run(state, raw_config={"project": "demo-proj", "workflow": "training-optimization-specialists",
+                         "goal": "Revise selected leaves", "specialist_groups": ["kernels-compile"],
+                         "loop": {"revise_from": "root/specialists/parallel-memory"}})
+
+
+def test_human_final_accept_wait_reason(tmp_path):
+    state, _ = _make_project(tmp_path)
+    run = engine.start_run(state, raw_config={"project": "demo-proj", "workflow": "evidence-report",
+                           "goal": "Report the evidence", "auto_accept": True},
+                           options=engine.StartOptions(leaf_runner=lambda _: {"status": "succeeded", "result": {"summary": "Report ready"}}))
+    assert run["status"] == "awaiting_acceptance"
+    waiting, = [row for row in engine.read_run_events(state, run["run_id"])["events"] if row["event"] == "checkpoint_waiting"]
+    assert run["pending_decision"]["summary"] in autopilot_cli.format_stream_event_line(waiting)
+    waiting["details"]["summary"] = "\x1b[31mReason\x1b[0m\n" + "a" * 400
+    line = autopilot_cli.format_stream_event_line(waiting)
+    assert "reason=Reason " in line and line.endswith("...") and "\x1b" not in line and "\n" not in line
+
+
+def test_selective_revision_requires_fresh_feedback(tmp_path):
+    state, _ = _make_project(tmp_path)
+    config = {"project": "demo-proj", "workflow": "engineering-review-orthogonal",
+              "goal": "Review the design", "loop": {"revise_from": "root/architecture"}, "auto_accept": True,
+              "budget": {"max_rounds": 2}}
+    metric = {"feedback_node": "root/correctness", "metric": "checks", "target": 1, "comparison": "at_least"}
+    with pytest.raises(ValueError, match="must rerun the loop feedback_node"):
+        engine.start_run(state, raw_config={**config, "loop": {**config["loop"], **metric}})
+
+    def review(attempt):
+        decision = "request-changes" if attempt["leaf"]["path"] == "root/correctness" else "approve"
+        return {"status": "succeeded", "result": {"summary": decision, "verdict": decision}}
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=review))
+    assert run["status"] == "awaiting_acceptance" and run["round"] == 1
+    assert "root/correctness" in run["pending_decision"]["summary"]
+    assert "revise" in run["pending_decision"]["options"]

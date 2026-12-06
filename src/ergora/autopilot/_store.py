@@ -9,6 +9,7 @@ import re
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from itertools import chain
 from pathlib import Path, PurePosixPath
 from threading import Lock
 from types import MethodType
@@ -16,7 +17,7 @@ from typing import Any
 from weakref import WeakKeyDictionary, WeakMethod, ref
 
 from ergora.agents import mcp as task_mcp
-from ergora.autopilot import _events, _owner_receipts, profiles, specialist_selection
+from ergora.autopilot import _events, _evidence, _owner_receipts, profiles, specialist_selection
 from ergora.autopilot._rounds import compact_round_history, resolve_round_history
 from ergora.autopilot._types import (
     MAX_CONTEXT_FILE_BYTES,
@@ -31,6 +32,7 @@ from ergora.autopilot._types import (
     ExecContext,
     LeafOutcome,
     LeafRunner,
+    StartOptions,
 )
 from ergora.definitions import workflows as workflow_definitions
 from ergora.development.review import packets as review_packets
@@ -227,7 +229,7 @@ def save_run_state(directory: Path, run: dict[str, Any], *, owner_opening: bool 
     if "resource_meter" in run:
         body["resource_meter"] = resource_summary(run, directory)
     body["updated_at"] = now()
-    projection = compact_round_history(directory, body)
+    projection = _evidence.compact(compact_round_history(directory, body))
     digest = canonical_sha256(projection)
     persisted = {**projection, "state_sha256": digest}
     encoded = canonical_json_bytes(persisted) + b"\n"
@@ -318,7 +320,7 @@ def load_run_projection(state: State, run_id: str) -> tuple[Path, dict[str, Any]
 
 def load_run_state(state: State, run_id: str) -> tuple[Path, dict[str, Any]]:
     directory, record = load_run_projection(state, run_id)
-    return directory, resolve_round_history(directory, record)
+    return directory, _evidence.expand(directory, resolve_round_history(directory, record))
 
 
 def allocate_input_dir(directory: Path, run: dict[str, Any], leaf: dict[str, Any]) -> Path:
@@ -508,7 +510,7 @@ def read_repo_text(
 def _snapshot_evidence_file(path: Path) -> dict[str, Any]:
     selected = path.expanduser()
     name = SAFE_SLUG_RE.sub("_", selected.name).strip("._-")[:128] or "evidence"
-    raw = read_regular_bytes(selected, max_bytes=MAX_CONTEXT_FILE_BYTES, reject_symlink_ancestors=True)
+    raw = read_regular_bytes(selected, max_bytes=MAX_EVIDENCE_FILE_BYTES, reject_symlink_ancestors=True)
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as error:
@@ -520,32 +522,9 @@ def _snapshot_evidence_file(path: Path) -> dict[str, Any]:
 
 def _make_frozen_evidence_entry(name: str, text: str) -> dict[str, Any]:
     raw = text.encode("utf-8")
-    if len(raw) > MAX_CONTEXT_FILE_BYTES or "\x00" in text:
-        raise ValueError(f"Review packet attachment {name} exceeds {MAX_CONTEXT_FILE_BYTES} byte limit or is invalid")
+    if len(raw) > MAX_EVIDENCE_FILE_BYTES or "\x00" in text:
+        raise ValueError(f"Review packet attachment {name} exceeds {MAX_EVIDENCE_FILE_BYTES} byte limit or is invalid")
     return {"name": name, "sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw), "text": text}
-
-
-def _split_utf8_chunks(text: str, max_bytes: int) -> list[str]:
-    encoded = text.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return [text] if text else []
-    chunks: list[str] = []
-    current: list[str] = []
-    current_bytes = 0
-    for line in text.splitlines(keepends=True):
-        line_bytes = len(line.encode("utf-8"))
-        if line_bytes > max_bytes:
-            raise ValueError(f"Review packet diff line exceeds {max_bytes} byte single-file limit")
-        if current and current_bytes + line_bytes > max_bytes:
-            chunks.append("".join(current))
-            current = [line]
-            current_bytes = line_bytes
-        else:
-            current.append(line)
-            current_bytes += line_bytes
-    if current:
-        chunks.append("".join(current))
-    return chunks
 
 
 def _packet_context_entries(packet: dict, prefix: str) -> tuple[list[dict], list[str]]:
@@ -610,10 +589,10 @@ def _snapshot_review_packet(packet_dir: Path) -> tuple[list[dict[str, Any]], dic
     entries.extend(context_entries)
     diff_text = str(packet["source"].get("diff") or "")
     if diff_text:
-        diff_chunks = _split_utf8_chunks(diff_text, MAX_CONTEXT_FILE_BYTES)
+        diff_chunks = _evidence.split_attachment(diff_text.encode("utf-8"))
         for idx, chunk in enumerate(diff_chunks, start=1):
             suffix = ".patch" if len(diff_chunks) == 1 else f"-part{idx:02d}.patch"
-            entries.append(_make_frozen_evidence_entry(f"{prefix}-diff{suffix}", chunk))
+            entries.append(_make_frozen_evidence_entry(f"{prefix}-diff{suffix}", chunk.decode("utf-8")))
     metadata = {
         "packet_sha256": packet_sha,
         "repository": dict(repo),
@@ -629,20 +608,22 @@ def _snapshot_review_packet(packet_dir: Path) -> tuple[list[dict[str, Any]], dic
 def _collect_evidence_snapshots(
     packet_entries: list[dict[str, Any]],
     evidence_files: tuple[Path, ...],
-    total_bytes: int,
 ) -> list[dict[str, Any]]:
-    snapshots = list(packet_entries)
-    for snapshot in snapshots:
-        total_bytes += int(snapshot["size"])
-    for path in evidence_files:
-        snapshot = _snapshot_evidence_file(path)
-        total_bytes += snapshot["size"]
-        snapshots.append(snapshot)
-    if total_bytes > MAX_TOTAL_CONTEXT_BYTES:
-        raise ValueError(
-            f"Combined task_file, context_files and --evidence-file exceed {MAX_TOTAL_CONTEXT_BYTES} byte limit"
-        )
+    snapshots = []
+    used = 0
+    for item in chain(packet_entries, map(_snapshot_evidence_file, evidence_files)):
+        used += item["size"]
+        if used > MAX_EVIDENCE_FILE_BYTES:
+            raise ValueError(f"Combined operator evidence exceeds {MAX_EVIDENCE_FILE_BYTES} byte limit")
+        snapshots.append(item)
     return snapshots
+
+
+def _validate_inline_evidence(files: list[dict], combined_bytes: int) -> None:
+    if any(item["size"] > MAX_CONTEXT_FILE_BYTES for item in files):
+        raise ValueError(f"Inline operator evidence exceeds {MAX_CONTEXT_FILE_BYTES} byte limit per file")
+    if combined_bytes > MAX_TOTAL_CONTEXT_BYTES:
+        raise ValueError(f"Combined operator evidence and context exceed {MAX_TOTAL_CONTEXT_BYTES} byte limit")
 
 
 def _context_file(repo: Path, source: str, remaining: int, staging: Path | None, index: int) -> tuple[dict, int]:
@@ -745,7 +726,10 @@ def freeze_repo_view(directory: Path, repo: Path, request: dict) -> dict:
     artifacts.mkdir(mode=0o700, exist_ok=True)
     if os.name == "posix":
         artifacts.chmod(0o700)
-    view = task_mcp.materialize_repo_view(repo, request["commit"], artifacts / "repo", paths=request.get("paths"))
+    try:
+        view = task_mcp.materialize_repo_view(repo, request["commit"], artifacts / "repo", paths=request.get("paths"))
+    except ValueError as error:
+        raise ValueError(f"Cannot freeze repo_view at {request['commit']} in the project repository: {error}") from error
     write_immutable_record(artifacts / "repo-view.json", view)
     return {"commit": view["commit"], "sha256": canonical_sha256(view)}
 
@@ -767,14 +751,16 @@ def snapshot_initial_context(
     config: dict[str, Any],
     project: dict[str, Any],
     *,
-    evidence_files: tuple[Path, ...] = (),
-    review_packet: Path | None = None,
+    options: StartOptions | None = None,
     artifact_staging: Path | None = None,
+    paged_evidence: Callable[[dict], bool] | None = None,
 ) -> dict[str, Any]:
     repo = Path(str(project["repo"])).resolve(strict=True)
     inputs = config["inputs"]
     source_excerpt_specs: list[dict[str, Any]] = list(inputs.get("source_excerpts") or ())
-    packet_entries, packet_meta = _snapshot_review_packet(review_packet) if review_packet is not None else ([], None)
+    options = options or StartOptions()
+    evidence_files = options.evidence_files
+    packet_entries, packet_meta = _snapshot_review_packet(options.review_packet) if options.review_packet is not None else ([], None)
     total_files = len(inputs["context_files"]) + len(source_excerpt_specs) + len(evidence_files) + len(packet_entries)
     if total_files > profiles.MAX_CONTEXT_FILES:
         label = (
@@ -790,12 +776,20 @@ def snapshot_initial_context(
         total_bytes += size
         task_file_snapshot = {"source": rel, "text": text}
     excerpt_snapshots, total_bytes = _snapshot_source_excerpts(source_excerpt_specs, repo, total_bytes)
-    evidence_snapshots = _collect_evidence_snapshots(packet_entries, evidence_files, total_bytes)
-    total_bytes += sum(item["size"] for item in evidence_snapshots)
+    if total_bytes > MAX_TOTAL_CONTEXT_BYTES:
+        raise ValueError(f"Inline task and source context exceed {MAX_TOTAL_CONTEXT_BYTES} byte limit")
+    evidence_snapshots = _collect_evidence_snapshots(packet_entries, evidence_files)
+    evidence_bytes = sum(item["size"] for item in evidence_snapshots)
+    remaining = MAX_TOTAL_CONTEXT_BYTES - total_bytes
+    paged = paged_evidence or (lambda _: config["mode"] == "task-mcp")
+    # Inline evidence takes priority over optional context files. Larger evidence needs a paged route.
+    if evidence_bytes <= remaining and not paged({}):
+        remaining -= evidence_bytes
     context_snapshots = []
     for index, source in enumerate(inputs["context_files"]):
-        snapshot, size = _context_file(repo, source, MAX_TOTAL_CONTEXT_BYTES - total_bytes, artifact_staging, index)
+        snapshot, size = _context_file(repo, source, remaining, artifact_staging, index)
         context_snapshots.append(snapshot)
+        remaining -= size
         total_bytes += size
     context: dict[str, Any] = {
         "goal": config["goal"],
@@ -807,6 +801,10 @@ def snapshot_initial_context(
     if excerpt_snapshots:
         context["source_excerpts"] = excerpt_snapshots
     if evidence_snapshots:
+        if paged(context):
+            _evidence.task_mcp_parts(evidence_snapshots)
+        else:
+            _validate_inline_evidence(evidence_snapshots, total_bytes + evidence_bytes)
         context["evidence_files"] = evidence_snapshots
     if packet_meta is not None:
         context["review_packet"] = packet_meta
@@ -834,7 +832,7 @@ def _is_frozen_evidence_file(item: object) -> bool:
     name, size, text = item.get("name"), item.get("size"), item.get("text")
     if (
         not isinstance(name, str) or "\x00" in name or not 0 < len(name.strip()) <= 256
-        or type(size) is not int or not 0 < size <= MAX_CONTEXT_FILE_BYTES
+        or type(size) is not int or not 0 < size <= MAX_EVIDENCE_FILE_BYTES
         or not isinstance(text, str) or not 0 < len(text) <= size or "\x00" in text
         or not _is_sha256(item.get("sha256"))
     ):
