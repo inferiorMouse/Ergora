@@ -572,3 +572,32 @@ def test_standalone_check_runs_registered_oracle_and_rereads_original_receipt(re
     observed = check_operations.candidate_check_status(state, 'demo', 'check', job_sha256=job['job_sha256'])
     assert observed['cleanup_confirmed'] and observed['candidate_sha'] == exported['candidate_sha']
     assert observed['fixed_results_sha256'] == receipt['artifacts'][0]['sha256']
+
+
+def test_retry_windows_sharing_handles_crt_eacces_without_winerror(monkeypatch):
+    import errno
+
+    from ergora.runtime.jobs import local_worker
+
+    monkeypatch.setattr(local_worker.os, 'name', 'nt')
+    monkeypatch.setattr(local_worker.time, 'sleep', lambda _: None)
+
+    calls = 0
+
+    def open_after_crt_eacces():
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            raise PermissionError(errno.EACCES, 'Permission denied', 'result.json')
+        return 'ok'
+
+    assert local_worker.retry_windows_sharing(open_after_crt_eacces) == 'ok'
+    assert calls == 3
+
+    def non_retryable_winerror():
+        err = PermissionError(errno.EACCES, 'Other', 'result.json')
+        err.winerror = 999
+        raise err
+
+    with pytest.raises(PermissionError):
+        local_worker.retry_windows_sharing(non_retryable_winerror)

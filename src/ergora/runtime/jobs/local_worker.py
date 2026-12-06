@@ -1,5 +1,6 @@
 """Dedicated process owner for one bounded local command."""
 
+import errno
 import hashlib
 import json
 import os
@@ -23,7 +24,9 @@ def retry_windows_sharing(operation):
         try:
             return operation()
         except PermissionError as error:
-            if getattr(error, "winerror", None) not in (5, 32) or attempt == 24:
+            winerror = getattr(error, "winerror", None)
+            retryable = winerror in (5, 32) or (winerror is None and error.errno == errno.EACCES)
+            if not retryable or attempt == 24:
                 raise
             time.sleep(0.005 * (attempt + 1))
     raise AssertionError("Unreachable")
