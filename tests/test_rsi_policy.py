@@ -970,6 +970,122 @@ def test_timed_out_run_distills_deterministic_lesson_and_recalls_next_run(base, 
     events_path.write_bytes(raw_events)
     assert lessons.select_lesson_signal(None) == {"status": "no-new-lesson"}
 
+    # On-disk telemetry.json tamper fails closed through runs.inspect_run() -> lesson_evidence().
+    attempt_id = run["node_states"]["root/review"]["last_run_id"]
+    telemetry_path = state.root / "runs" / f"{attempt_id}.protocol" / "telemetry.json"
+    raw_telemetry = telemetry_path.read_bytes()
+    telemetry_path.write_bytes(raw_telemetry.replace(b"timeout_inactivity", b"timeout_wall", 1))
+    assert observer_input.lesson_evidence(state, "demo", run["run_id"], snapshot)["verified"] is False
+    telemetry_path.write_bytes(raw_telemetry)
+    assert observer_input.lesson_evidence(state, "demo", run["run_id"], snapshot)["verified"] is True
+
+    # End-to-end 0-token empty-stdout process_exit failure: default distill spends 0 tokens and skips,
+    # while opt-in synthesis records the verified lesson with metered_tokens == 0.
+    crash_provider = workspace / "codex"
+    crash_provider.write_text("#!/usr/bin/env python3\nimport sys\nsys.stderr.write('boom\\n')\nsys.exit(7)\n", encoding="utf-8")
+    crash_provider.chmod(0o755)
+    crash_run = engine.start_run(
+        state,
+        raw_config={**config, "goal": "Distill a zero-token empty-stdout process_exit", "distill_lessons": False},
+    )
+    assert crash_run["status"] == "failed"
+    crash_ev = observer_input.lesson_evidence(state, "demo", crash_run["run_id"], snapshot)
+    assert crash_ev["verified"] is True and crash_ev["metered_tokens"] == 0, crash_ev
+    assert crash_ev["signals"][0]["ambiguous"] is True
+    assert crash_ev["signals"][0]["signature"].endswith("/process_exit")
+    assert engine.distill_terminal_lessons(state, crash_run["run_id"]) == {"status": "no-new-lesson"}
+
+
+def test_zero_token_telemetry_eligibility_and_distill_budget_cross_platform(tmp_path):
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+    from ergora.autopilot import engine, observer_input
+    from ergora.improvement import lessons
+    from ergora.storage.state import State
+
+    state = State(tmp_path)
+    attempt_id = "attempt-zero-token-1"
+
+    # Timed-out sealed empty-stdout or observed partial telemetry yields 0; unhashed/over_capacity/corrupt fail closed.
+    base_timeout = {
+        "run": {"status": "timed_out", "timeout_reason": "inactivity", "binding": {"tool": "antigravity-cli"}},
+        "telemetry": {
+            "available": False,
+            "attempt_id": attempt_id,
+            "source": "antigravity-cli",
+            "termination_reason": "timeout_inactivity",
+            "source_artifact": "stdout.txt",
+            "source_sha256": observer_input._EMPTY_SHA256,
+            "evidence_state": "invalid",
+            "total_tokens": None,
+        },
+    }
+    assert observer_input._attempt_tokens(state, base_timeout, attempt_id) == 0
+    assert observer_input._attempt_tokens(
+        state,
+        {**base_timeout, "telemetry": {**base_timeout["telemetry"], "evidence_state": "observed", "source_sha256": "a" * 64}},
+        attempt_id,
+    ) == 0
+    for bad_fields in (
+        {"evidence_state": "invalid", "source_sha256": "a" * 64},
+        {"evidence_state": "over_capacity", "source_sha256": None},
+        {"evidence_state": "missing", "source_sha256": None},
+        {"evidence_state": "unsupported", "source_artifact": None, "source_sha256": None},
+        {"source_artifact": "native-result.json"},
+        {"available": False, "state": "mismatch", "error": "Adapter telemetry differs"},
+    ):
+        bad_tel = bad_fields if "error" in bad_fields else {**base_timeout["telemetry"], **bad_fields}
+        assert observer_input._attempt_tokens(state, {**base_timeout, "telemetry": bad_tel}, attempt_id) is None
+
+    # Failed empty stdout.txt yields 0; non-empty stdout or sidecar artifact fails closed.
+    base_failed = {
+        "run": {"status": "failed", "binding": {"tool": "antigravity-cli"}},
+        "telemetry": {
+            "available": False,
+            "attempt_id": attempt_id,
+            "source": "antigravity-cli",
+            "termination_reason": "failed",
+            "source_artifact": "stdout.txt",
+            "source_sha256": observer_input._EMPTY_SHA256,
+            "evidence_state": "invalid",
+            "total_tokens": None,
+        },
+    }
+    assert observer_input._attempt_tokens(state, base_failed, attempt_id) == 0
+    for bad_fields in (
+        {"source_sha256": "a" * 64},
+        {"source_artifact": "native-result.json"},
+        {"evidence_state": "over_capacity", "source_sha256": None},
+    ):
+        assert observer_input._attempt_tokens(
+            state, {**base_failed, "telemetry": {**base_failed["telemetry"], **bad_fields}}, attempt_id
+        ) is None
+
+    # AntigravityBackend.provider_metrics observes empty/partial valid JSONL while rejecting corrupt JSON.
+    assert AntigravityBackend.provider_metrics(b"").total_tokens is None
+    partial = b'{"event":"init","conversation_id":"c1","init":{"model":"gemini-4-neon-high"}}\n{"event":"step_update","step_update":{"step_index":0}}\n'
+    assert AntigravityBackend.provider_metrics(partial).observed_model_id == "gemini-4-neon-high"
+    with pytest.raises(ValueError):
+        AntigravityBackend.provider_metrics(b'{"event":"init"\nnot-json\n')
+
+    # Single-source zero-token eligibility covers timeout & ambiguous process_exit only.
+    assert lessons.allows_zero_token_failure(
+        "failed", [{"category": "failure_signature", "ambiguous": False, "signature": "timed_out_before_first_event/inactivity"}]
+    ) is True
+    assert lessons.allows_zero_token_failure(
+        "failed", [{"category": "failure_signature", "ambiguous": True, "signature": "startup_failed/process_exit"}]
+    ) is True
+    for status, sig in (
+        ("completed", {"category": "failure_signature", "ambiguous": False, "signature": "timed_out_before_first_event/inactivity"}),
+        ("failed", {"category": "failure_signature", "ambiguous": False, "signature": "timed_out_x/process_exit"}),
+        ("failed", {"category": "failure_signature", "ambiguous": False, "signature": "startup_failed/process_exit"}),
+        ("failed", {"category": "failure_signature", "ambiguous": True, "signature": "startup_failed/other"}),
+        ("failed", {"category": "failure_signature", "signature": "timed_out_before_first_event/inactivity"}),
+    ):
+        assert lessons.allows_zero_token_failure(status, [sig]) is False
+
+    budget = engine._default_distill_budget({"wall_seconds": 0.5, "metered_tokens": 0})
+    assert budget.wall_cap == 180.0 and budget.tokens == 65_536
+
 
 @pytest.mark.skipif(os.name == "nt", reason="Executable provider fixture")
 def test_distill_cli_opt_in_backend_synthesizes_ambiguous_process_exit(base, monkeypatch, capsys):

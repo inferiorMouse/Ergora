@@ -1106,6 +1106,76 @@ def test_unsupported_source_rejects_the_whole_packet_with_known_uncovered_paths(
     assert not destination.exists()
 
 
+def test_unchanged_ancestor_agents_symlink_is_skipped_while_changed_or_context_symlink_fails_closed(source, tmp_path):
+    repository, _, options = source
+    (repository / "CLAUDE.md").write_text("Repo rules.\n", encoding="utf-8")
+    git(repository, "add", "CLAUDE.md")
+    oid = git(repository, "hash-object", "-w", "--stdin", input=b"CLAUDE.md").decode().strip()
+    git(repository, "update-index", "--add", "--cacheinfo", "120000", oid, "AGENTS.md")
+    base = commit(repository, "add symlinked AGENTS.md")
+    (repository / "src/train.py").write_text("VALUE = 3\n", encoding="utf-8")
+    git(repository, "add", "src/train.py")
+    head = commit(repository, "update train.py")
+
+    destination = tmp_path / "symlink-agents-ok"
+    result = review_packets.prepare(
+        repository,
+        destination=destination,
+        **{**options, "base": base, "head": head, "context_paths": ["CLAUDE.md"]},
+    )
+    packet = review_packets.read(destination, sha256=result["packet_sha256"])["packet"]
+    assert "AGENTS.md" in packet["source"]["scope"]
+    assert "AGENTS.md" not in packet["source"]["head"]["files"]
+    assert "CLAUDE.md" in packet["source"]["head"]["files"]
+
+    # Explicit --context on a symlink must still fail closed.
+    with pytest.raises(ValueError, match="ordinary Git file: AGENTS.md"):
+        review_packets.prepare(
+            repository,
+            destination=tmp_path / "explicit-context-symlink",
+            **{**options, "base": base, "head": head, "context_paths": ["AGENTS.md"]},
+        )
+
+    # Modifying a symlinked AGENTS.md in the diff must still fail closed.
+    oid2 = git(repository, "hash-object", "-w", "--stdin", input=b"OTHER.md").decode().strip()
+    git(repository, "update-index", "--cacheinfo", "120000", oid2, "AGENTS.md")
+    changed_head = commit(repository, "repoint AGENTS.md symlink")
+    with pytest.raises(ValueError, match="ordinary Git file: AGENTS.md"):
+        review_packets.prepare(
+            repository,
+            destination=tmp_path / "changed-agents-symlink",
+            **{**options, "base": base, "head": changed_head},
+        )
+
+    # A symlink-to-regular transition on base (base != diff_base in merge-base mode) must fail closed.
+    git(repository, "checkout", "-q", "-f", "-B", "base-regular", base)
+    git(repository, "rm", "-q", "AGENTS.md")
+    (repository / "AGENTS.md").write_text("Regular instructions on base.\n", encoding="utf-8")
+    git(repository, "add", "AGENTS.md")
+    base_with_regular = commit(repository, "replace AGENTS.md symlink with regular file on base")
+    with pytest.raises(ValueError, match="ordinary Git file: AGENTS.md"):
+        review_packets.prepare(
+            repository,
+            destination=tmp_path / "base-transition-fail",
+            **{**options, "base": base_with_regular, "head": head, "comparison": "merge-base"},
+        )
+
+    # A gitlink (160000) or directory at AGENTS.md must still fail closed.
+    git(repository, "checkout", "-q", "-f", "-B", "gitlink-agents", base)
+    git(repository, "rm", "-q", "AGENTS.md")
+    git(repository, "update-index", "--add", "--cacheinfo", "160000", base, "AGENTS.md")
+    gitlink_base = commit(repository, "gitlink AGENTS.md")
+    (repository / "src/train.py").write_text("VALUE = 4\n", encoding="utf-8")
+    git(repository, "add", "src/train.py")
+    gitlink_head = commit(repository, "change train under gitlink AGENTS.md")
+    with pytest.raises(ValueError, match="ordinary Git file: AGENTS.md"):
+        review_packets.prepare(
+            repository,
+            destination=tmp_path / "gitlink-agents-fail",
+            **{**options, "base": gitlink_base, "head": gitlink_head},
+        )
+
+
 def test_missing_promisor_blob_does_not_fetch_even_with_an_available_local_remote(source, tmp_path):
     repository, _, options = source
     remote = tmp_path / "remote.git"

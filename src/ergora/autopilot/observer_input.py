@@ -21,12 +21,13 @@ from ergora.autopilot import (
 )
 from ergora.autopilot.specialist_selection import verify_frozen_selection
 from ergora.definitions import workflows
-from ergora.improvement import memory
+from ergora.improvement import lessons, memory
 from ergora.storage.assets import canonical_sha256, decode_record, read_regular_bytes
 from ergora.storage.git import GitMaterials
 from ergora.storage.state import State
 
 _MAX_BYTES = 8 * 1024 * 1024
+_EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 
 
 def _raw_events(directory: Path, run: dict) -> list[dict]:
@@ -368,6 +369,18 @@ def _failure_events(events, run):
     return attempts
 
 
+def _sealed_telemetry(observed: dict, attempt: str) -> dict | None:
+    telemetry = observed.get("telemetry")
+    if (
+        isinstance(telemetry, dict)
+        and telemetry.get("attempt_id") == attempt
+        and telemetry.get("source") == observed["run"]["binding"]["tool"]
+        and "error" not in telemetry
+    ):
+        return telemetry
+    return None
+
+
 def _timeout_signal_details(orig: dict, timing: dict, end: dict, observed: dict, dispatch: dict, run: dict) -> tuple[str, str, str]:
     stage = timing.get("terminal_stage")
     if not isinstance(stage, str) or not re.fullmatch(r"timed_out_[a-zA-Z0-9_.-]{1,54}", stage):
@@ -384,8 +397,8 @@ def _timeout_signal_details(orig: dict, timing: dict, end: dict, observed: dict,
         raise ValueError("Timeout reason differs from the original timed-out reservation")
     if orig_reason is None and reason not in {"leaf_timeout", "wall_timeout"}:
         raise ValueError("Timeout reason differs from the original timed-out reservation")
-    telemetry = observed.get("telemetry")
-    if isinstance(telemetry, dict) and telemetry.get("available"):
+    telemetry = _sealed_telemetry(observed, dispatch["agent_run_id"])
+    if telemetry is not None:
         term = telemetry.get("termination_reason")
         if reason == "inactivity" and term != "timeout_inactivity":
             raise ValueError("Timeout reason differs from sealed adapter telemetry")
@@ -440,13 +453,32 @@ def _timeout_signal_details(orig: dict, timing: dict, end: dict, observed: dict,
 
 
 def _attempt_tokens(state, observed, attempt):
-    telemetry, tokens = _usage(state, observed, attempt)
+    _, tokens = _usage(state, observed, attempt)
+    if tokens is not None:
+        return tokens
     orig = observed["run"]
-    if tokens is None and orig.get("status") == "timed_out" and isinstance(telemetry, dict) and telemetry.get("available"):
+    sealed = _sealed_telemetry(observed, attempt)
+    if sealed is None:
+        return None
+    evidence_state = sealed.get("evidence_state")
+    empty_stdout = (
+        sealed.get("source_artifact") == "stdout.txt"
+        and sealed.get("source_sha256") == _EMPTY_SHA256
+    )
+    if orig.get("status") == "timed_out":
         expected_term = "timeout_inactivity" if orig.get("timeout_reason") == "inactivity" else "timeout_wall"
-        if telemetry.get("termination_reason") == expected_term:
-            tokens = 0
-    return tokens
+        if sealed.get("termination_reason") == expected_term and (
+            evidence_state == "observed" or (evidence_state == "invalid" and empty_stdout)
+        ):
+            return 0
+    elif (
+        orig.get("status") == "failed"
+        and sealed.get("termination_reason") == "failed"
+        and evidence_state in {"observed", "invalid"}
+        and empty_stdout
+    ):
+        return 0
+    return None
 
 
 def _failed_signal(directory, run, leaf, observed, dispatch, end):
@@ -648,17 +680,8 @@ def lesson_evidence(state: State, project: str, run_id: str, snapshot: str) -> d
         seconds = _seconds(run["execution_elapsed_seconds"])
         if _store.load_run_state(local, run_id)[1]["state_sha256"] != run["state_sha256"]:
             return {**result, "reason": "snapshot-drift"}
-        timeout_only = (
-            run["status"] == "failed"
-            and bool(signals)
-            and all(
-                s.get("category") == "failure_signature"
-                and not s.get("ambiguous")
-                and str(s.get("signature", "")).startswith("timed_out_")
-                for s in signals
-            )
-        )
-        if type(tokens) is not int or (tokens < 0 if timeout_only else tokens <= 0) or seconds <= 0:
+        zero_token_failure = lessons.allows_zero_token_failure(run["status"], signals)
+        if type(tokens) is not int or (tokens < 0 if zero_token_failure else tokens <= 0) or seconds <= 0:
             return {**result, "reason": "insufficient-evidence"}
         result.update(verified=True, repo_scope=scope, metered_tokens=tokens, wall_seconds=seconds, signals=signals,
                       state_sha256=run["state_sha256"], terminal_at=run["finished_at"],

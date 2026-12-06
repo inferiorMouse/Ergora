@@ -160,13 +160,19 @@ def prepare(repository: Path, *, repository_id: str, base: str, head: str, requi
         raise ValueError("Review packet not published; complete change inventory unavailable: " + str(error)) from error
     contexts = sorted(set(context_paths or []))
     selected = [item["path"] for item in changes] + contexts
-    scope = sorted(set(selected + _instructions(selected)))
+    instructions = _instructions(selected)
+    optional_instructions = frozenset(instructions) - frozenset(selected)
+    scope = sorted(set(selected + instructions))
     try:
         if len(scope) > 500:
             raise ValueError("Review scope exceeds 500 selected paths")
         for path in scope:
             relative_path(path, "Review source")
-        source = reader.repository_sources({"base": base, "diff_base": diff_base, "head": head}, scope)
+        source = reader.repository_sources(
+            {"base": base, "diff_base": diff_base, "head": head},
+            scope,
+            skip_symlink_paths=optional_instructions,
+        )
         source["diff"] = reader.read("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-relative",
             "--no-color", "--text", "--diff-algorithm=myers", "--no-indent-heuristic", "--unified=3",
             "--src-prefix=a/", "--dst-prefix=b/", "--ignore-submodules=none", "-O", os.devnull,

@@ -93,9 +93,12 @@ class GitMaterials:
                          reject_stderr=reject_stderr)
 
     def repository_sources(self, commits: dict[str, str], paths: list[str], *,
-                           authorize: Callable[[str], bool] | None = None) -> dict:
+                           authorize: Callable[[str], bool] | None = None,
+                           skip_symlink_paths: set[str] | frozenset[str] | None = None) -> dict:
         """Read each full blob once after a batched size check; preserve CRLF."""
         repository, objects = {}, set()
+        skipped_symlinks: set[str] = set()
+        ordinary_files: set[str] = set()
         for label, commit in commits.items():
             files = {}
             tree = self.read("ls-tree", "-r", "-z", commit, "--", *paths)
@@ -105,13 +108,20 @@ class GitMaterials:
                 metadata, name = entry.split(b"\t", 1)
                 mode, kind, oid = metadata.decode("ascii").split()
                 path = name.decode("utf-8")
+                if mode == "120000" and kind == "blob" and skip_symlink_paths and path in skip_symlink_paths:
+                    skipped_symlinks.add(path)
+                    continue
                 if kind != "blob" or mode not in ("100644", "100755"):
                     raise ValueError("Review source must be an ordinary Git file: " + path)
                 if authorize is not None and not authorize(path):
                     raise ValueError("Review source exceeds the leaf read scope: " + path)
                 files[path] = {"git_object": oid, "mode": mode}
+                ordinary_files.add(path)
                 objects.add(oid)
             repository[label] = {"commit": commit, "files": files}
+        mixed = skipped_symlinks & ordinary_files
+        if mixed:
+            raise ValueError("Review source must be an ordinary Git file: " + sorted(mixed)[0])
         ordered = sorted(objects)
         requests = "".join(oid + "\n" for oid in ordered).encode("ascii")
         sizes = self.read("cat-file", "--batch-check", input_data=requests).splitlines()

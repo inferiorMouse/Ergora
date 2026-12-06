@@ -47,23 +47,28 @@ def _expiry(evidence: dict) -> datetime:
     return min(memory.parse_expiry(evidence.get("expires_at")) or maximum, maximum)
 
 
+def allows_zero_token_failure(terminal_status: object, signals: object) -> bool:
+    """True when all terminal signals are verified zero-token timeout or ambiguous process_exit failures."""
+    if terminal_status != "failed" or not isinstance(signals, list) or not signals:
+        return False
+    for signal in signals:
+        if not isinstance(signal, dict) or signal.get("category") != "failure_signature":
+            return False
+        signature = signal.get("signature")
+        ambiguous = signal.get("ambiguous")
+        if not isinstance(signature, str):
+            return False
+        is_timeout = ambiguous is False and signature.startswith("timed_out_") and not signature.endswith("/process_exit")
+        is_process_exit = ambiguous is True and signature.endswith("/process_exit")
+        if not (is_timeout or is_process_exit):
+            return False
+    return True
+
+
 def _allows_zero_tokens(evidence: dict) -> bool:
     if not isinstance(evidence, dict):
         return False
-    signals = evidence.get("signals")
-    return (
-        evidence.get("terminal_status") == "failed"
-        and isinstance(signals, list)
-        and bool(signals)
-        and all(
-            isinstance(signal, dict)
-            and signal.get("category") == "failure_signature"
-            and not signal.get("ambiguous")
-            and isinstance(signal.get("signature"), str)
-            and signal["signature"].startswith("timed_out_")
-            for signal in signals
-        )
-    )
+    return allows_zero_token_failure(evidence.get("terminal_status"), evidence.get("signals"))
 
 
 def _eligible(evidence: dict) -> bool:

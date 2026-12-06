@@ -764,7 +764,16 @@ class AntigravityBackend(HeadlessCliBackend):
 
     @staticmethod
     def provider_metrics(raw: bytes) -> ProviderMetrics:
-        opening, terminal = headless_turn(provider_events(raw), "event", "init", "result")
+        events = list(provider_events(raw))
+        if not any(event.get("event") == "result" for event in events):
+            inits = [event for event in events if event.get("event") == "init"]
+            if len(inits) > 1:
+                raise ValueError("Antigravity telemetry has multiple init events")
+            if inits and not inits[0].get("conversation_id"):
+                raise ValueError("Antigravity telemetry init lacks conversation_id")
+            model = unique_model((fields(inits[0].get("init")).get("model"),)) if inits else None
+            return ProviderMetrics(model)
+        opening, terminal = headless_turn(events, "event", "init", "result")
         result = fields(terminal.get("result"))
         if not opening.get("conversation_id") or result.get("conversation_id") != opening["conversation_id"]:
             raise ValueError("Antigravity telemetry belongs to an unknown conversation")

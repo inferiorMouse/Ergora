@@ -1032,8 +1032,8 @@ def start_run(
         staging.close()
 
 
-_DISTILL_MIN_WALL_SECONDS = 60.0
-_DISTILL_MAX_WALL_SECONDS = 180.0
+_DISTILL_MIN_WALL_SECONDS = 180.0
+_DISTILL_MAX_WALL_SECONDS = 300.0
 _DISTILL_MIN_TOKENS = 65_536
 _DISTILL_MAX_TOKENS = 262_144
 
@@ -1095,7 +1095,7 @@ def _build_distill_sender(
             raise ValueError("Retrospective wall or cost cap exhausted")
         timeout = min(_DISTILL_MAX_WALL_SECONDS, float(raw_timeout))
         deadline = time.monotonic() + timeout
-        inactivity = min(120.0, timeout)
+        inactivity = min(180.0, timeout)
         with TemporaryDirectory(prefix="ergora-distill-") as tmp:
             root = Path(tmp)
             cwd = root / "cwd"
