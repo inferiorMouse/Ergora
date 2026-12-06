@@ -19,8 +19,8 @@ from ergora.storage.state import State
 
 
 def test_installation_profiles_are_discoverable_without_creating_state(tmp_path):
-    expected = {"control": ["web"], "development": ["web", "temporal"],
-                "research": ["web", "temporal", "gepa"]}
+    expected = {"control": ["web"], "development": ["web"],
+                "research": ["web"]}
     view = tools.installation_profiles()
     assert view["default"] == "control" and view["scope"] == "sdk-installation-recipes"
     assert {name: recipe["extras"] for name, recipe in view["profiles"].items()} == expected
@@ -57,8 +57,6 @@ def test_binding_matrix_preserves_acceptance_and_rejection():
         "command": [{"tool": "command", "argv": [sys.executable, "-c", "print('ready')"]}],
         "sqlite": [{"tool": "sqlite"}], "manual": [{"tool": "manual"}], "urls": [{"tool": "urls"}],
         "reme": [{"tool": "reme", "endpoint": "https://example.org/memory", "token_env": "REME_TOKEN"}],
-        "gepa": [{"tool": "gepa", "proposer_argv": [sys.executable, "propose.py"]}],
-        "temporal": [{"tool": "temporal", "address": "localhost:7233", "namespace": "default", "task_queue": "demo"}],
         "forgekernel": [{"tool": "forgekernel", "checkout": str(fixture_root / "forge"),
                           "python": sys.executable, "task": str(fixture_root / "forge/task")}],
         "github": [{"tool": "github", "project": "owner/repo"}],
@@ -181,7 +179,7 @@ def test_cli_works_when_optional_sdks_are_unavailable(tmp_path):
 import importlib.abc, sys
 class AbsentSDKs(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.split('.')[0] in {'fastapi', 'gepa', 'temporalio', 'minisweagent', 'deepseek_harness'}:
+        if fullname.split('.')[0] in {'fastapi', 'temporalio', 'minisweagent', 'deepseek_harness'}:
             raise ImportError('optional SDK deliberately unavailable')
 sys.meta_path.insert(0, AbsentSDKs())
 from ergora.interfaces.cli import main

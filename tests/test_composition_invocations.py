@@ -100,7 +100,7 @@ def test_standalone_graph_executes_nested_ports_and_keeps_original_attempts(prep
     original_result = {'summary': 'Review', 'artifacts': {'response': 'Verified output'}, 'decision': 'approve'}
     if case == 'result-budget':
         single_result_bytes = len(json.dumps(original_result, sort_keys=True).encode('utf-8'))
-        monkeypatch.setattr(graphs, '_RESULT_LIMIT', single_result_bytes + single_result_bytes//2)
+        monkeypatch.setattr(graphs, 'RESULT_LIMIT', single_result_bytes + single_result_bytes//2)
     state, _, _ = prepared()
     child = workflows.get(state, 'structure-review', '1.0.0')
     root = child['definition']
@@ -133,9 +133,18 @@ def test_standalone_graph_executes_nested_ports_and_keeps_original_attempts(prep
             compiled.append(instance)
             return compile_input(comp, instance, *args, **kwargs)
 
+        bind = graphs.bind_round_options
+        selections = []
+
+        def observe_binding(composition, inputs, options, **context):
+            selections.append((options.route, options.manifest_digest, context["native"][1]["revision"]))
+            return bind(composition, inputs, options, **context)
+
         with monkeypatch.context() as patch:
             patch.setattr(workflows, 'compile_input', observe_compilation)
+            patch.setattr(graphs, 'bind_round_options', observe_binding)
             assert main([*invocation, '--grant', str(grant_path), '--admission', str(route_path)]) == 0
+        assert selections == [('standalone', selected['digest'], 1)]
         assert compiled == ['root/nested/review']
         inspected = json.loads(capsys.readouterr().out)
         assert inspected['composition'] == workflows.inspect_manifest(manifest, material=True)['composition']
@@ -626,12 +635,10 @@ def command(backend, request):
 backends.CodexBackend.command = command
 backends.CodexBackend.check_invocation = lambda self: None
 
-def before_observation(self):
-    for future, attempt in self.running.items():
-        if (attempt['instance'] == 'root/dependency' and future.done()
-                and future.result()['status'] == 'failed'):
-            hold()
-    return original_collect(self)
+def before_observation(self, ticket, outcome):
+    if ticket.path == 'root/dependency' and outcome.result()['status'] == 'failed':
+        hold()
+    return original_settle(self, ticket, outcome)
 
 def after_observation(self):
     original_save(self)
@@ -647,9 +654,9 @@ def hold():
     directory.with_name('interrupted').touch(exist_ok=False)
     signal.pause()
 
-original_collect, original_save = graphs._GraphRun.collect_finished, graphs._GraphRun.save
+original_settle, original_save = graphs._GraphRun.settle_node, graphs._GraphRun.save
 if cut == 'before':
-    graphs._GraphRun.collect_finished = before_observation
+    graphs._GraphRun.settle_node = before_observation
 elif cut == 'after' or mode == 'parallel':
     graphs._GraphRun.save = after_observation
 raise SystemExit(main(sys.argv[6:]))
@@ -949,7 +956,7 @@ def test_standalone_graph_rechecks_admission_after_saving_an_attempt(
     if condition == 'budget':
         task = {'name': 'a', 'wait_for': 'release-a'}
         result = {'summary': 'a', 'decision': 'approve', 'artifacts': {'response': json.dumps(task)}}
-        monkeypatch.setattr(graphs, '_RESULT_LIMIT', len(json.dumps(result).encode('utf-8')))
+        monkeypatch.setattr(graphs, 'RESULT_LIMIT', len(json.dumps(result).encode('utf-8')))
     previous_status = {'failure': 'failed', 'stop': 'cancelled', 'budget': 'succeeded'}[condition]
     witnesses = tmp_path/'witnesses'
     original_save = graphs._GraphRun.save
@@ -964,7 +971,7 @@ def test_standalone_graph_rechecks_admission_after_saving_an_attempt(
                 (witnesses/'stop').touch()
             else:
                 (witnesses/'release-a').touch()
-                first, = graph.running
+                first, = graph.frame.active
                 assert first.result(timeout=10)['status'] == previous_status
         original_save(graph)
 
@@ -983,7 +990,7 @@ def test_standalone_graph_rechecks_admission_after_saving_an_attempt(
 def test_standalone_graph_charges_parallel_results_to_one_budget(parallel_graph, monkeypatch):
     from ergora.agents import graphs
 
-    monkeypatch.setattr(graphs, '_RESULT_LIMIT', 180)
+    monkeypatch.setattr(graphs, 'RESULT_LIMIT', 180)
     receipt, witnesses, state = parallel_graph(2, 2, 2, 'over-budget')
     assert receipt['status'] == 'failed' and 'remaining' in receipt['error']
     assert 'outputs' not in receipt
@@ -1096,7 +1103,7 @@ if case == 'archived-rendering' and checkpoint != 'none':
         return encoded, fixed, options
     graphs.preflight_graph = historical_opening
 if case == 'result-budget':
-    graphs._RESULT_LIMIT = 1200
+    graphs.RESULT_LIMIT = 1200
 if clock_jump == 'jump':
     current_clock = budget_clock._clock
     def discontinuity():
@@ -1113,13 +1120,13 @@ def hold(phase):
     raise AssertionError('Fixture should terminate its original coordinator')
 
 if checkpoint == 'successor':
-    dispatch = graphs._GraphRun.dispatch_leaf
-    def before_successor(self, executor, node, task):
+    dispatch = graphs._GraphRun.reserve_leaf
+    def before_successor(self, node, task):
         if node['path'] == 'root/second':
             assert self.receipt['leaves'][0]['status'] == 'succeeded'
             hold('successor')
-        return dispatch(self, executor, node, task)
-    graphs._GraphRun.dispatch_leaf = before_successor
+        return dispatch(self, node, task)
+    graphs._GraphRun.reserve_leaf = before_successor
 elif checkpoint == 'reserved':
     save = graphs._GraphRun.save
     def retain_prior_progress(self):
@@ -1136,13 +1143,12 @@ elif checkpoint == 'reserved':
         return settled
     graphs._GraphRun.check_leaf_admission = before_submit
 elif checkpoint == 'lost':
-    collect = graphs._GraphRun.collect_finished
-    def before_receipt(self):
-        if self.running and any(future.done() and future.result()['status'] == 'succeeded'
-                                for future in self.running):
+    settle = graphs._GraphRun.settle_node
+    def before_receipt(self, ticket, outcome):
+        if outcome.result()['status'] == 'succeeded':
             hold('lost')
-        return collect(self)
-    graphs._GraphRun.collect_finished = before_receipt
+        return settle(self, ticket, outcome)
+    graphs._GraphRun.settle_node = before_receipt
 elif checkpoint in ('before-choice', 'after-choice'):
     choose = graphs._GraphRun.choose_agent
     def around_choice(self, node, source):
@@ -1611,15 +1617,15 @@ def test_standalone_graph_readonly_tools_recovery_requires_the_original_mode_and
     assert admission['capability']['status'] == 'admitted'
     assert [binding['mode'] for binding in admission['bindings']] == [mode, mode]
     assert not calls and not destination.exists()
-    dispatch = graphs._GraphRun.dispatch_leaf
+    dispatch = graphs._GraphRun.reserve_leaf
 
-    def lose_coordinator(run, executor, node, task):
+    def lose_coordinator(run, node, task):
         if node['path'] == 'root/followup':
             raise RuntimeError('Controlled graph interruption')
-        dispatch(run, executor, node, task)
+        return dispatch(run, node, task)
 
     with monkeypatch.context() as fault:
-        fault.setattr(graphs._GraphRun, 'dispatch_leaf', lose_coordinator)
+        fault.setattr(graphs._GraphRun, 'reserve_leaf', lose_coordinator)
         with pytest.raises(RuntimeError, match='graph interruption'):
             graphs.run_graph(state, 'demo', manifest, selected['digest'], inputs, destination, 50_000, 30,
                              recoverable=True, mode=mode)
@@ -1737,7 +1743,7 @@ def test_graph_route_preview_and_cli_dispatch_share_the_decoded_tree_bound(prepa
         path.write_text(json.dumps(data), encoding='utf-8')
     cli = ['--home', str(state.root)]
     assert main([*cli, 'workflow', 'preview', root['id'], root['version'], '--grant', str(grant_path),
-                 '--admission', str(execution_path)]) == 0
+                 '--admission', str(execution_path)]) == 1
     admission = json.loads(capsys.readouterr().out)['route_admission']
     assert admission['capability']['status'] == 'blocked'
     reason = admission['capability']['reason']
@@ -2791,6 +2797,15 @@ def test_workflow_tool_binds_one_original_campaign(prepared, tmp_path, monkeypat
         clock[0] = setup_finished
         return kernel.FORGE_COMMIT, True
 
+    def stop_worker(stop_requested):
+        import time
+
+        os.kill(os.getpid(), signal.SIGTERM)
+        # Python delivers the signal on the coordinator thread.
+        until = time.monotonic() + 2
+        while not stop_requested() and time.monotonic() < until:
+            time.sleep(.001)
+
     def source_dispatch(argv, output, deadline, stop_requested):
         assert deadline == graph_deadline and not stop_requested()
         if argv[-2:] == ['rev-parse', 'HEAD']:
@@ -2803,7 +2818,7 @@ def test_workflow_tool_binds_one_original_campaign(prepared, tmp_path, monkeypat
         calls.append('source-status')
         clock[0] = graph_deadline
         if terminal == 'cancelled':
-            os.kill(os.getpid(), signal.SIGTERM)
+            stop_worker(stop_requested)
         assert stop_requested() == (terminal == 'cancelled')
         return {'status': terminal}
 
@@ -2827,7 +2842,7 @@ def test_workflow_tool_binds_one_original_campaign(prepared, tmp_path, monkeypat
                 assert not options['stop_requested']()
                 return {'status': terminal, 'output': str(output)}
             if terminal == 'cancelled':
-                os.kill(os.getpid(), signal.SIGTERM)
+                stop_worker(options['stop_requested'])
                 assert options['stop_requested']()
                 return {'status': terminal, 'output': str(output)}
         (native / 'best').mkdir(parents=True, exist_ok=True)
@@ -3180,24 +3195,19 @@ def test_task_mcp_closed_audit_cannot_certify_a_still_live_original_process():
 
 
 @pytest.mark.parametrize('stop', [False, True])
-def test_candidate_source_task_mcp_closes_its_actual_original_process(prepared, tmp_path, stop):
+@pytest.mark.skipif(sys.platform != 'linux', reason='Source stdio fixture uses a Linux interpreter')
+def test_candidate_source_task_mcp_closes_its_actual_original_process(prepared, tmp_path, stop, source_task_mcp):
     import asyncio
     import importlib.util
 
     import ergora.agents.mcp as task_mcp
 
-    if sys.platform != 'linux' or importlib.util.find_spec('mcp') is None:
-        pytest.skip('Explicit Linux source stdio MCP fixture requires task-mcp extra')
+    if importlib.util.find_spec('mcp') is None:
+        pytest.skip('Source stdio MCP fixture requires task-mcp extra')
     _, _, source = prepared()
     scope = task_mcp.freeze(workflows.inspect_input(source, material=True), 'f' * 32, tmp_path / 'source-scope.json')
     audit = tmp_path / 'source-audit.jsonl'
-    # Production launch deliberately uses -I and the installed package. This
-    # controlled source child checks these changed server bytes independently.
-    source_root = str(IMPORT_ROOT)
-    configuration = {'command': sys.executable, 'args': ['-P', '-c',
-        'import sys;from pathlib import Path;sys.path.insert(0,sys.argv[1]);import ergora.agents.mcp as task_mcp;'
-        "assert Path(task_mcp.__file__).resolve()==Path(sys.argv[1])/'ergora/agents/mcp.py';"
-        'task_mcp.serve(Path(sys.argv[2]),sys.argv[3],Path(sys.argv[4]))', source_root, scope['path'], scope['sha256'], str(audit)]}
+    configuration = task_mcp.launch(scope, audit)
 
     def stopped():
         return stop and audit.exists() and bool(audit.read_bytes())
@@ -3912,14 +3922,21 @@ def test_independent_call_persists_unexpected_preparation_failure(prepared, monk
 
     def fail(*args, **kwargs):
         saved, = agent_runs.runs(state, "demo")
-        assert saved["status"] == ("preparing" if stage == "snapshot" else "running")
+        assert saved["status"] == "preparing"
+        raise RecursionError("preparation could not finish")
+
+    def allowance():
+        saved, = agent_runs.runs(state, "demo")
+        if saved["status"] != "running":
+            return 60
         raise RecursionError("preparation could not finish")
 
     if stage == "snapshot":
         monkeypatch.setattr(shutil, "copytree", fail)
     monkeypatch.setattr(processes, "run", lambda *a, **k: pytest.fail("Preparation failed before dispatch"))
     with pytest.raises(RecursionError, match="preparation could not finish"):
-        agent_runs.run_input(state, "demo", source, run_id=run_id, remaining=fail)
+        agent_runs.run_input(state, "demo", source, run_id=run_id,
+                             remaining=None if stage == "snapshot" else allowance)
 
     saved, = agent_runs.runs(State(state.root), "demo")
     assert saved["status"] == "failed" and saved["finished"]
@@ -4324,8 +4341,8 @@ else:
 
     def unblock_independent_design(run, path, error, *, original=None):
         record_block(run, path, error, original=original)
-        blocked_while_design_running.append(any(not future.done() and row['instance']=='root/analysis/design'
-                                                for future, row in run.running.items()))
+        blocked_while_design_running.append(any(not future.done() and ticket.path == 'root/analysis/design'
+                                                for future, ticket in run.frame.active.items()))
         resume_design.touch()
 
     if reason:
@@ -4373,8 +4390,8 @@ else:
         def release_design_after_original_result_block(run, node, attempt, observed, **options):
             blocked = block_profile_result(run, node, attempt, observed, **options)
             if blocked and not resume_design.exists():
-                overlapping_design.append(any(not future.done() and job['instance'] == 'root/analysis/design'
-                                              for future, job in run.running.items()))
+                overlapping_design.append(any(not future.done() and ticket.path == 'root/analysis/design'
+                                              for future, ticket in run.frame.active.items()))
                 if case == 'stop-profile-result':
                     stopped.touch()
                 else:
@@ -4384,16 +4401,18 @@ else:
         monkeypatch.setattr(graphs._GraphRun, 'block_profile_result', release_design_after_original_result_block)
 
     if case in ('resume-success', 'resume-kernel', 'resume-kernel-late-missing-profile'):
-        structural = graphs._GraphRun.open_structure
+        from ergora.graph.kernel import RoundFrame
+
+        structural = RoundFrame.open_structure
         interrupted_at = 'root/analysis' if case == 'resume-success' else 'root/measurement'
 
-        def stop_before_consumer(run, node, opened):
+        def stop_before_consumer(frame, node):
             if node['path'] == interrupted_at:
                 raise RuntimeError('Controlled coordinator loss before opening a consumer')
-            return structural(run, node, opened)
+            return structural(frame, node)
 
         with monkeypatch.context() as fault:
-            fault.setattr(graphs._GraphRun, 'open_structure', stop_before_consumer)
+            fault.setattr(RoundFrame, 'open_structure', stop_before_consumer)
             with pytest.raises(RuntimeError, match='coordinator loss'):
                 graphs.run_graph(state, 'demo', manifest, frozen['digest'], {'task':task}, destination,
                                  500000, graph_timeout, recoverable=True)
@@ -4420,13 +4439,8 @@ else:
         save = graphs._GraphRun.save
 
         def stop_after_local_block(run):
-            if (run.receipt.get('flow_map_blocks') or
+            if not run.frame.active and (run.receipt.get('flow_map_blocks') or
                     any('profile_result_block' in row for row in run.receipt['leaves'])):
-                from concurrent.futures import wait
-
-                while run.running:
-                    wait(run.running)
-                    run.collect_finished()
                 save(run)
                 raise RuntimeError('Controlled coordinator loss after the dependent block')
             save(run)
@@ -4603,3 +4617,139 @@ def test_freeze_rejects_unknown_required_flow_map_port(prepared, tmp_path):
     with pytest.raises(ValueError, match='Unknown required FlowMap input port'):
         workflows.revise(state, draft['id'], original['definition']['version'], original['digest'], draft,
                          publish=True)
+
+
+@pytest.mark.parametrize("fail_review", [False, True])
+def test_round_routes_share_nested_order_capacity_and_original_tool_evidence(base, monkeypatch, fail_review):
+    import time
+    from collections import Counter
+    from threading import Barrier, Lock
+
+    from fixtures.workflow_support import imported, leaf
+
+    from ergora.agents import graphs, job_tool, replay
+    from ergora.autopilot import engine
+    from ergora.graph import kernel
+    from ergora.improvement.rsi_policy import ObserverBudget
+    from ergora.storage.assets import canonical_sha256
+
+    state, reviewer, directory = base
+    repo = directory / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    projects.create(state, "demo", repo)
+    siblings = ["root/pair/" + name for name in ("left", "right", "third")]
+    pair = workflow_definition("paired-review", [leaf(path.split("/")[-1], reviewer) for path in siblings] + [
+        {"id": "join", "join": "all", "depends_on": ["left", "right", "third"]}])
+    pair["limits"]["concurrency"] = 2
+    fixture_tool = {"id": "measure", "operation": "tool", "capability": "job.local", "depends_on": ["pair"],
+                    "inputs": {"request": {"input": "request"}}}
+    root = workflow_definition("nested-measurement", [child("pair", ref(imported(base, pair), "workflow")), fixture_tool,
+        {**leaf("review", reviewer), "depends_on": ["pair", "measure"], "inputs": {"task": {"node": "pair", "output": "result"}}},
+        {**leaf("finish", reviewer), "depends_on": ["review"]}])
+    root["permissions"]["shell"] = True
+    root["inputs"].append("request")
+    root["outputs"]["original"] = {"input": "task"}
+    imported(base, root)
+    grant = {"schema_version": 1, "permissions": root["permissions"], "limits": root["limits"]}
+    manifest = directory / "manifest"
+    frozen = workflows.prepare_manifest(state.root, root["id"], root["version"], grant, manifest)
+    inputs = {"task": "Check measurements", "request": {"command": [sys.executable, "-c", "print(42)"], "timeout_seconds": 30}}
+    result = {"summary": "Checked", "decision": "approve", "artifacts": {"response": "Verified"}}
+    paths = [*siblings, "root/measure", "root/review", "root/finish"]
+    traces, peak = {}, {}
+    route = "standalone"
+    lock = Lock()
+    rendezvous = Barrier(2, timeout=10)
+    active = Counter()
+    interpret = kernel.run_round
+
+    def trace(plan, frame, *, dispatch, **hooks):
+        def execute(ticket, stopped):
+            path = ticket.path
+            with lock:
+                traces.setdefault(route, []).append(("start", path))
+                if path in siblings:
+                    active[route] += 1
+                    peak[route] = max(peak.get(route, 0), active[route])
+            try:
+                if path in siblings[:2]:
+                    rendezvous.wait()
+                return dispatch(ticket, stopped)
+            finally:
+                with lock:
+                    traces[route].append(("finish", path))
+                    if path in siblings:
+                        active[route] -= 1
+        return interpret(plan, frame, dispatch=execute, **hooks)
+
+    monkeypatch.setattr(kernel, "run_round", trace)
+
+    def native(binding, role, prompt, cwd, output, *args, **kwargs):
+        request = json.loads((output.with_suffix(".input") / "request.json").read_bytes())
+        assert kwargs["mode"] == "text-only"
+        protocol = output.with_suffix(".protocol")
+        protocol.mkdir()
+        (protocol / "prompt.txt").write_bytes(prompt.encode())
+        output.mkdir()
+        if fail_review and request["instance"] == "root/review":
+            return {"returncode": 1, "status": "failed"}
+        raw = canonical_json_bytes(result)
+        (output / "result.json").write_bytes(raw)
+        return {"returncode": 0, "status": "succeeded", "result_sha256": hashlib.sha256(raw).hexdigest()}
+
+    monkeypatch.setattr(agents, "invoke", native)
+    monkeypatch.setattr(agent_backends.CodexBackend, "check_invocation", lambda self: None)
+    standalone = graphs.run_graph(state, "demo", manifest, frozen["digest"], inputs, directory / "graph", 65536, 60,
+                                  allowed_tools=["job.local"])
+    route = "autopilot"
+    autopilot = engine.start_run(state, raw_config={"project": "demo", "goal": inputs["task"], "workflow": root["id"],
+        "inputs": {"extra": inputs}, "budget": {"max_concurrency": 4, "wall_seconds": 60, "max_rounds": 1},
+        "auto_accept": True, "routing": {"backend": "codex", "review_backend": "codex"}},
+        options=engine.StartOptions(allowed_tools=("job.local",)))
+    assert standalone["status"] == ("failed" if fail_review else "succeeded"), standalone.get("error")
+    assert autopilot["status"] == ("failed" if fail_review else "completed"), autopilot.get("stop_reason")
+
+    native_tool, = standalone["tool_runs"]
+    original_id = native_tool["operation_id"]
+    ap_id = autopilot["node_states"]["root/measure"]["last_run_id"]
+    assert ap_id and ap_id != original_id
+    tool_root = state.root / "graph-jobs"
+    assert {path.name for path in tool_root.iterdir()} == {ap_id, original_id}
+    output = json.loads((tool_root / original_id / "output.json").read_bytes())
+    assert native_tool.get("result_sha256") == canonical_sha256(output), (native_tool, standalone.get("error"))
+    fixture = {"result": output, "request_sha256": canonical_sha256(inputs["request"]), "attempt": original_id}
+    limits = {"max_prompt_bytes": 65536, "max_concurrency": 4, "tool_results": {"root/measure": fixture},
+              "max_leaf_tokens": 32, "model_revision": "frozen-model"}
+    route = "replay"
+    monkeypatch.setattr(job_tool, "_runner", lambda *_: pytest.fail("Replay dispatched a Job"))
+
+    def send(request):
+        if request["instance"] == "root/review":
+            assert output["handle"]["uid"] in request["prompt"]
+        model_result = {} if fail_review and request["instance"] == "root/review" else result
+        return {"response": model_result, "model_revision": request["model_revision"], "tokens": 3}
+
+    budget = ObserverBudget(time.monotonic() + 60, 256)
+    checked = workflows.inspect_manifest(manifest, material=True)
+    if fail_review:
+        with pytest.raises(ValueError):
+            replay.run_case(checked, {"ports": inputs}, directory / "replay", budget, limits, send=send)
+    else:
+        replayed = replay.run_case(checked, {"ports": inputs}, directory / "replay", budget, limits, send=send)
+        assert replayed["outputs"] == standalone["outputs"] == {"result": result, "original": inputs["task"]}
+        assert replayed["tools"]["root/measure"]["attempt"] == original_id
+        final_id = autopilot["node_states"]["root/finish"]["last_run_id"]
+        assert agent_runs.inspect_run(state, "demo", final_id)["result"]["document"] == replayed["outputs"]["result"]
+        for attempt in standalone["leaves"]:
+            if attempt["instance"] in siblings:
+                observed = agent_runs.inspect_run(state, "demo", attempt["run_id"])
+                assert replayed["leaves"][attempt["instance"]]["prompt_sha256"] == observed["input"]["request"]["prompt_sha256"]
+    assert budget.tokens == 256 - 3 * (4 if fail_review else 5)
+    assert {path.name for path in tool_root.iterdir()} == {ap_id, original_id}
+    assert peak == dict.fromkeys(("standalone", "autopilot", "replay"), 2)
+    for events in traces.values():
+        assert Counter(path for event, path in events if event == "start") == Counter(paths[:-1] if fail_review else paths)
+        assert max(events.index(("finish", path)) for path in siblings) < events.index(("start", "root/measure"))
+        assert events.index(("finish", "root/measure")) < events.index(("start", "root/review"))
+        if not fail_review:
+            assert events.index(("finish", "root/review")) < events.index(("start", "root/finish"))

@@ -1,6 +1,5 @@
 import itertools
 import json
-import math
 import os
 import shutil
 import subprocess
@@ -16,7 +15,6 @@ import ergora.configuration.projects as projects
 import ergora.definitions.skills as skill_assets
 import ergora.improvement.evaluation as evaluation
 import ergora.improvement.memory as memory
-import ergora.improvement.optimization as optimization
 import ergora.improvement.skill_adoption as skills
 from ergora.storage.state import State
 
@@ -166,22 +164,6 @@ def test_historical_split_overlap_remains_readable_but_cannot_support_adoption(s
         skills.adopt(state, "demo", base_id, candidate_id, 1, "Duplicate train and holdout evidence")
     assert skill_assets.versions(state, "demo")["active"][0]["digest"] == baseline["digest"]
     assert evaluation.get(state, "demo", candidate_id) == runs[-1]
-
-
-def test_gepa_refuses_historical_split_overlap_before_evaluation(skill_project):
-    pytest.importorskip("gepa")
-    state, _, _, baseline, suite = skill_project
-    manifest = suite["manifest"]
-    manifest["cases"][-1]["input"] = manifest["cases"][0]["input"]
-    digest = evaluation.manifest_sha256(manifest)
-    with state.connect() as db:
-        db.execute("INSERT INTO evaluation_suites VALUES (?, ?, ?)",
-                   ("demo", digest, json.dumps({**suite, "digest": digest})))
-    projects.bind(state, "demo", "optimizer", {"tool": "gepa", "proposer_argv": [sys.executable]}, 1)
-    with pytest.raises(ValueError, match="split overlap"):
-        optimization.optimize(state, "demo", baseline["digest"], digest, "Select disjoint cases")
-    assert optimization.listing(state, "demo") == []
-    assert evaluation.listing(state, "demo")["runs"] == []
 
 
 def test_evaluation_suite_read_requires_frozen_manifest_identity(skill_project):
@@ -492,138 +474,6 @@ def test_skill_symlinks_and_malformed_evaluator_output_fail_visibly(skill_projec
     assert evaluation.get(State(state.root), "demo", result["id"])["status"] == "failed"
 
 
-def test_real_gepa_engine_uses_bounded_visible_cases_without_adopting(skill_project):
-    pytest.importorskip("gepa")
-    state, repo, source, baseline, suite = skill_project
-    proposer = repo / "propose.py"
-    proposer.write_text('''import json,sys,pathlib
-request=json.load(sys.stdin)
-pathlib.Path("seen-proposer.json").write_text(json.dumps(request))
-print(json.dumps({"skill":request["candidate"]["skill"].replace("BASELINE","IMPROVED"),"cost":0}))
-''')
-    projects.bind(state, "demo", "optimizer", {"tool": "gepa", "proposer_argv": [sys.executable, str(proposer)]}, 1)
-    result = optimization.optimize(state, "demo", baseline["digest"], suite["digest"], "Improve fixture score", 4, 1, 20)
-    assert result["status"] == "succeeded", result
-    assert result["best_candidate"] != baseline["digest"]
-    assert result["metric_calls"] <= 4 and result["proposals"] <= 1
-    assert skill_assets.versions(state, "demo")["active"][0]["digest"] == baseline["digest"]
-    assert "SECRET_HELDOUT_VALUE" not in repo.joinpath("seen-proposer.json").read_text()
-    for run_id in result["evaluations"]:
-        run = evaluation.get(state, "demo", run_id)
-        assert all(c["split"] != "holdout" for c in run["cases"])
-        snapshot = json.loads(Path(run["output"], "suite.json").read_bytes())
-        assert snapshot["partial"] is True and snapshot["suite_digest"] == run["suite"] == suite["digest"]
-        assert [case["id"] for case in snapshot["cases"]] == [case["id"] for case in run["cases"]]
-        assert all(case["split"] != "holdout" for case in snapshot["cases"])
-
-
-@pytest.mark.parametrize("proposal_unit", ["USD", "EUR"])
-def test_real_gepa_enforces_pinned_evaluation_cost_unit(skill_project, proposal_unit):
-    pytest.importorskip("gepa")
-    state, repo, _, baseline, original = skill_project
-    identity = {"provider": "fixture", "model": "cpu-local", "cost_unit": "USD"}
-    scorer = repo / "pinned-scorer.py"
-    scorer.write_text(f'''
-import json, pathlib, sys
-request = json.load(sys.stdin)
-improved = "IMPROVED" in (pathlib.Path(request["skill_dir"]) / "SKILL.md").read_text()
-print(json.dumps({{"score": .9 if improved else .5, "passed": True, "cost": .125,
-                  "feedback": "fixture", "execution_identity": {identity!r}}}))
-''', encoding="utf-8")
-    proposer = repo / "pinned-proposer.py"
-    proposer.write_text(f'''
-import json, sys
-request = json.load(sys.stdin)
-assert request["response"]["cost_unit"] == "USD"
-print(json.dumps({{"skill": request["candidate"]["skill"].replace("BASELINE", "IMPROVED"),
-                  "cost": .25, "cost_unit": {proposal_unit!r}}}))
-''', encoding="utf-8")
-    specification = {key: value for key, value in original["manifest"].items()
-                     if key not in ("file_sha256", "path_bindings")}
-    specification.update(evaluator_argv=[sys.executable, str(scorer)], evaluator_files=[str(scorer)],
-                         execution_identity=identity)
-    suite = evaluation.register(state, "demo", specification)
-    projects.bind(state, "demo", "optimizer", {"tool": "gepa", "proposer_argv": [sys.executable, str(proposer)]}, 1)
-    result = optimization.optimize(state, "demo", baseline["digest"], suite["digest"], "Improve fixture score", 4, 1, 20)
-    subtotal = sum(evaluation.get(state, "demo", item)["reported_cost"] for item in result["evaluations"])
-    assert result["cost_unit"] == "USD" and result["proposals"] == 1
-    if proposal_unit == "USD":
-        assert result["status"] == "succeeded" and result["reported_cost_complete"]
-        assert result["reported_cost"] == subtotal + .25
-    else:
-        assert result["status"] == "failed" and not result["reported_cost_complete"]
-        assert "cost unit differs" in result["error"] and result["reported_cost"] == subtotal
-        raw = Path(result["output"], "proposal-1", "stdout.txt").read_bytes()
-        assert json.loads(raw)["cost_unit"] == "EUR"
-    assert skill_assets.versions(state, "demo")["active"][0]["digest"] == baseline["digest"]
-
-
-@pytest.mark.parametrize("newline", [b"\n", b"\r\n"], ids=["lf", "crlf"])
-def test_real_gepa_stops_with_unknown_proposer_cost_when_cost_fields_conflict(skill_project, newline):
-    pytest.importorskip("gepa")
-    state, repo, _, _, original = skill_project
-    source = repo / "cost-skill"
-    source.mkdir()
-    skill_bytes = b"---\nname: cost-skill\ndescription: Local cost fixture\n---\nBASELINE\n".replace(b"\n", newline)
-    (source / "SKILL.md").write_bytes(skill_bytes)
-    baseline = skill_assets.import_bundle(state, "demo", source)
-    scorer = repo / "cost-scorer.py"
-    scorer.write_text('''import json, pathlib, sys
-request = json.load(sys.stdin)
-text = pathlib.Path(request["skill_dir"], "SKILL.md").read_text()
-print(json.dumps({"score": .9 if "IMPROVED" in text else .5, "passed": True, "cost": .125, "feedback": "fixture"}))
-''', encoding="utf-8")
-    proposer = repo / "ambiguous-proposer.py"
-    proposer.write_text('''import json, sys
-request = json.load(sys.stdin)
-skill = request["candidate"]["skill"].replace("BASELINE", "IMPROVED")
-print('{"skill":' + json.dumps(skill) + ',"cost":2,"cost":0}')
-''', encoding="utf-8")
-    manifest = {key: value for key, value in original["manifest"].items() if key not in ("file_sha256", "path_bindings")}
-    manifest.update(evaluator_argv=[sys.executable, str(scorer)], evaluator_files=[str(scorer)])
-    suite = evaluation.register(state, "demo", manifest)
-    projects.bind(state, "demo", "optimizer", {"tool": "gepa", "proposer_argv": [sys.executable, str(proposer)]}, 1)
-
-    result = optimization.optimize(state, "demo", baseline["digest"], suite["digest"], "Improve fixture score", 4, 1, 20)
-    raw = Path(result["output"], "proposal-1", "stdout.txt").read_bytes()
-    assert raw.rstrip().endswith(b',"cost":2,"cost":0}')
-    assert result["status"] == "failed" and result["reported_cost_complete"] is False, result
-    assert "Duplicate JSON key" in result["error"] and "cost" in result["error"]
-    children = [evaluation.get(state, "demo", run_id) for run_id in result["evaluations"]]
-    assert all(run["skill"] == baseline["digest"] and run["reported_cost_complete"] for run in children)
-    assert result["baseline"] == baseline["digest"]
-    for run in children:
-        for case in run["cases"]:
-            request = json.loads(Path(case["output"], "stdin.txt").read_bytes())
-            assert request["skill_dir"] == baseline["path"]
-            assert Path(request["skill_dir"], "SKILL.md").read_bytes() == skill_bytes
-    request = json.loads(Path(result["output"], "proposal-1", "stdin.txt").read_bytes())
-    assert request["candidate"]["skill"].encode("utf-8") == skill_bytes
-    assert result["reported_cost"] == sum(run["reported_cost"] for run in children) > 0
-    assert result["proposals"] == 1 and result["candidates"] == [baseline["digest"]]
-    assert optimization.listing(State(state.root), "demo")[0] == result
-
-
-def test_real_gepa_retains_failed_proposer_and_cost_budget_evidence(skill_project):
-    pytest.importorskip("gepa")
-    state, repo, source, baseline, suite = skill_project
-    proposer = repo / "invalid-proposer.py"
-    proposer.write_text("print('{}')")
-    projects.bind(state, "demo", "optimizer", {"tool": "gepa", "proposer_argv": [sys.executable, str(proposer)]}, 1)
-    result = optimization.optimize(state, "demo", baseline["digest"], suite["digest"], "Reject invalid output", 8, 2, 20)
-    assert result["status"] == "failed" and result["error"]
-    assert result["proposals"] == 1
-    assert optimization.listing(state, "demo")[0]["status"] == "failed"
-    scorer = repo / "costly.py"
-    scorer.write_text('print(\'{"score":0.5,"cost":2,"passed":true,"feedback":"fixture cost"}\')')
-    manifest = {k: v for k, v in suite["manifest"].items() if k not in ("file_sha256", "path_bindings")}
-    manifest.update(evaluator_argv=[sys.executable, str(scorer)], evaluator_files=[str(scorer)])
-    costly = evaluation.register(state, "demo", manifest)
-    evaluation_result = evaluation.evaluate(state, "demo", baseline["digest"], costly["digest"])
-    assert evaluation_result["status"] == "budget_exhausted"
-    assert len(evaluation_result["cases"]) == 1 and evaluation_result["reported_cost"] == 2
-
-
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable mode evidence; Windows content evidence is covered separately")
 def test_executable_bits_and_undeclared_scorer_arguments_are_bound(skill_project):
     state, repo, source, baseline, suite = skill_project
@@ -646,176 +496,6 @@ def test_executable_bits_and_undeclared_scorer_arguments_are_bound(skill_project
         evaluation.evaluate(state, "demo", baseline["digest"], implicit["digest"])
 
 
-def test_real_gepa_cannot_report_success_when_all_evaluators_fail(skill_project):
-    pytest.importorskip("gepa")
-    state, repo, source, baseline, suite = skill_project
-    scorer = repo / "invalid-scorer.py"
-    scorer.write_text("print('[]')")
-    manifest = {k: v for k, v in suite["manifest"].items() if k not in ("file_sha256", "path_bindings")}
-    manifest.update(evaluator_argv=[sys.executable, str(scorer)], evaluator_files=[str(scorer)])
-    invalid = evaluation.register(state, "demo", manifest)
-    projects.bind(state, "demo", "optimizer", {"tool": "gepa", "proposer_argv": [sys.executable, "-c", "print('{}')"]}, 1)
-    result = optimization.optimize(state, "demo", baseline["digest"], invalid["digest"], "Reject broken evaluator", 4, 1, 20)
-    assert result["status"] == "failed" and result["error"]
-    assert result["proposals"] == 0
-
-
-def test_real_gepa_passes_remaining_cost_into_each_evaluation_batch(skill_project):
-    pytest.importorskip("gepa")
-    state, repo, source, baseline, suite = skill_project
-    scorer = repo / "batch-cost.py"
-    scorer.write_text('''import json,sys,pathlib
-request=json.load(sys.stdin)
-text=pathlib.Path(request["skill_dir"],"SKILL.md").read_text()
-print(json.dumps({"score":.9 if "IMPROVED" in text else .5,"cost":.1,"passed":True,"feedback":"fixture"}))
-''')
-    proposer = repo / "batch-proposer.py"
-    proposer.write_text('''import json,sys
-request=json.load(sys.stdin)
-print(json.dumps({"skill":request["candidate"]["skill"].replace("BASELINE","IMPROVED"),"cost":0}))
-''')
-    manifest = {k: v for k, v in suite["manifest"].items() if k not in ("file_sha256", "path_bindings")}
-    manifest.update(evaluator_argv=[sys.executable, str(scorer)], evaluator_files=[str(scorer)], max_reported_cost=.45)
-    manifest["cases"] = [*manifest["cases"], {"id": "validation-two", "split": "validation", "input": {}}]
-    bounded = evaluation.register(state, "demo", manifest)
-    projects.bind(state, "demo", "optimizer", {"tool": "gepa", "proposer_argv": [sys.executable, str(proposer)]}, 1)
-    result = optimization.optimize(state, "demo", baseline["digest"], bounded["digest"], "Stop after first over-budget case", 8, 1, 20)
-    assert result["status"] == "budget_exhausted", result
-    assert math.isclose(result["reported_cost"], .5)
-    runs = [evaluation.get(state, "demo", rid) for rid in result["evaluations"]]
-    assert runs[-1]["status"] == "budget_exhausted" and len(runs[-1]["cases"]) == 1
-
-
-def test_real_gepa_evaluator_receives_shrinking_budgets_without_future_call_grants(skill_project, monkeypatch):
-    pytest.importorskip("gepa")
-    state, repo, source, baseline, suite = skill_project
-    scorer = repo / "budget-scorer.py"
-    scorer.write_text('''import json,sys,pathlib
-request=json.load(sys.stdin)
-text=pathlib.Path(request["skill_dir"],"SKILL.md").read_text()
-print(json.dumps({"score":.9 if "IMPROVED" in text else .5,"cost":.1,"passed":True,"feedback":json.dumps(request["budget"])}))
-''')
-    proposer = repo / "budget-proposer.py"
-    proposer.write_text('''import json,sys
-request=json.load(sys.stdin)
-print(json.dumps({"skill":request["candidate"]["skill"].replace("BASELINE","IMPROVED"),"cost":0}))
-''')
-    manifest = {k: v for k, v in suite["manifest"].items() if k not in ("file_sha256", "path_bindings")}
-    manifest.update(evaluator_argv=[sys.executable, str(scorer)], evaluator_files=[str(scorer)], timeout_seconds=60)
-    manifest["cases"].append({"id": "validation-two", "split": "validation", "input": {}})
-    bounded = evaluation.register(state, "demo", manifest)
-    projects.bind(state, "demo", "optimizer", {"tool": "gepa", "proposer_argv": [sys.executable, str(proposer)]}, 1)
-    # The Windows child admission gate reads the system monotonic clock.
-    clock = [time.monotonic()]
-    started = clock[0]
-    for owner in (optimization, evaluation, optimization.processes):
-        monkeypatch.setattr(owner, "time", SimpleNamespace(monotonic=lambda: clock[0]))
-    run = optimization.processes.run
-    budgets = []
-
-    def advance(argv, cwd, output, timeout, stdin="", **kwargs):
-        if output.parent.name == "cases":
-            budgets.append(json.loads(stdin)["budget"])
-        outcome = run(argv, cwd, output, timeout, stdin, **kwargs)
-        clock[0] += 1
-        return outcome
-
-    monkeypatch.setattr(optimization.processes, "run", advance)
-    result = optimization.optimize(state, "demo", baseline["digest"], bounded["digest"], "Expose effective limits", 6, 1, 20)
-    assert result["status"] == "succeeded", result
-    assert result["metric_calls"] == 6 and result["proposals"] == 1
-    runs = [evaluation.get(state, "demo", run_id) for run_id in result["evaluations"]]
-    received = [json.loads(case["feedback"]) for record in runs for case in record["cases"]]
-    assert received == budgets
-    assert all(budget["deadline_monotonic"] == started + 20 for budget in budgets)
-    assert [budget["remaining_seconds"] for budget in budgets] == pytest.approx(
-        [20, 19, 18, 16, 15, 14], rel=0, abs=math.ulp(started + 20))
-    assert [budget["remaining_batch_calls"] for budget in budgets] == [2, 1, 1, 1, 2, 1]
-    assert [budget["unreserved_metric_calls"] for budget in budgets] == [4, 4, 3, 2, 0, 0]
-    assert all(math.isclose(budget["remaining_reported_cost"], 1 - index * .1) for index, budget in enumerate(budgets))
-    assert skill_assets.versions(state, "demo")["active"][0]["digest"] == baseline["digest"]
-
-
-def test_real_gepa_retains_batch_reservation_when_setup_exhausts_deadline(skill_project, monkeypatch):
-    pytest.importorskip("gepa")
-    state, repo, source, baseline, suite = skill_project
-    projects.bind(state, "demo", "optimizer", {"tool": "gepa", "proposer_argv": [sys.executable, "-c", "print('{}')"]}, 1)
-    manifest = {k: v for k, v in suite["manifest"].items() if k not in ("file_sha256", "path_bindings")}
-    manifest["cases"].append({"id": "validation-two", "split": "validation", "input": {}})
-    bounded = evaluation.register(state, "demo", manifest)
-    clock = [time.monotonic()]
-    for owner in (optimization, evaluation, optimization.processes):
-        monkeypatch.setattr(owner, "time", SimpleNamespace(monotonic=lambda: clock[0]))
-    write = Path.write_text
-
-    def expire(path, *args, **kwargs):
-        result = write(path, *args, **kwargs)
-        if path.name == "stdin.txt":
-            clock[0] += 20
-        return result
-
-    monkeypatch.setattr(Path, "write_text", expire)
-    monkeypatch.setattr(optimization.processes.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("Expired evaluator was dispatched"))
-    result = optimization.optimize(state, "demo", baseline["digest"], bounded["digest"], "Keep reserved attempts consumed", 6, 1, 20)
-    assert result["status"] == "timed_out", result
-    assert result["metric_calls"] == 2 and result["proposals"] == 0
-    record = evaluation.get(State(state.root), "demo", result["evaluations"][0])
-    assert record["status"] == "timed_out" and len(record["cases"]) == 1
-    assert record["cases"][0]["returncode"] is None
-    assert optimization.listing(state, "demo")[0]["metric_calls"] == 2
-
-
-@pytest.mark.parametrize(("expire_during_setup", "budget", "remaining"), [
-    (False, 20, .25),
-    (True, 20, .25),
-    (False, 500, 400.25),
-])
-def test_real_gepa_proposer_keeps_fractional_remaining_time(skill_project, monkeypatch, expire_during_setup, budget, remaining):
-    pytest.importorskip("gepa")
-    state, repo, source, baseline, suite = skill_project
-    proposer = repo / "fractional-proposer.py"
-    proposer.write_text('''import json,sys,pathlib
-request=json.load(sys.stdin)
-pathlib.Path("proposal-dispatched").touch()
-print(json.dumps({"skill":request["candidate"]["skill"].replace("BASELINE","IMPROVED"),"cost":0}))
-''')
-    projects.bind(state, "demo", "optimizer", {"tool": "gepa", "proposer_argv": [sys.executable, str(proposer)]}, 1)
-    clock = [time.monotonic()]
-    started = clock[0]
-    for owner in (optimization, evaluation, optimization.processes):
-        monkeypatch.setattr(owner, "time", SimpleNamespace(monotonic=lambda: clock[0]))
-    run = optimization.processes.run
-    proposals = []
-    evaluated = 0
-    write = Path.write_text
-
-    def expire(path, *args, **kwargs):
-        result = write(path, *args, **kwargs)
-        if expire_during_setup and path.name == "stdin.txt" and path.parent.name.startswith("proposal-"):
-            clock[0] = started + budget
-        return result
-
-    monkeypatch.setattr(Path, "write_text", expire)
-
-    def advance(argv, cwd, output, timeout, stdin="", **kwargs):
-        nonlocal evaluated
-        if output.name.startswith("proposal-"):
-            proposals.append((timeout, kwargs.get("deadline"), kwargs.get("inactivity_timeout")))
-        outcome = run(argv, cwd, output, timeout, stdin, **kwargs)
-        if output.parent.name == "cases":
-            evaluated += 1
-            if evaluated == 2:
-                clock[0] = started + budget - remaining
-        return outcome
-
-    monkeypatch.setattr(optimization.processes, "run", advance)
-    result = optimization.optimize(state, "demo", baseline["digest"], suite["digest"], "Keep approved budget", 4, 1, budget)
-    assert result["status"] == ("timed_out" if expire_during_setup else "succeeded"), result
-    assert proposals == [(remaining, started + budget, 300)]
-    assert (repo / "proposal-dispatched").exists() is not expire_during_setup
-    assert result["metric_calls"] == (2 if expire_during_setup else 4) and result["proposals"] == 1
-
-
 def test_undeclared_scorer_symlink_retarget_invalidates_suite(skill_project):
     state, repo, source, baseline, suite = skill_project
     link = repo / "score-link.py"
@@ -830,21 +510,6 @@ def test_undeclared_scorer_symlink_retarget_invalidates_suite(skill_project):
     link.symlink_to(replacement)
     with pytest.raises(ValueError, match="path changed"):
         evaluation.evaluate(state, "demo", baseline["digest"], frozen["digest"])
-
-
-def test_real_gepa_scorer_change_during_proposal_is_terminal(skill_project):
-    pytest.importorskip("gepa")
-    state, repo, source, baseline, suite = skill_project
-    proposer = repo / "mutate-scorer.py"
-    proposer.write_text('''import json,sys,pathlib
-request=json.load(sys.stdin)
-pathlib.Path("evaluate.py").write_text("print('mutated scorer')")
-print(json.dumps({"skill":request["candidate"]["skill"].replace("BASELINE","IMPROVED"),"cost":0}))
-''')
-    projects.bind(state, "demo", "optimizer", {"tool": "gepa", "proposer_argv": [sys.executable, str(proposer)]}, 1)
-    result = optimization.optimize(state, "demo", baseline["digest"], suite["digest"], "Preserve trusted scorer", 3, 1, 20)
-    assert result["status"] == "failed" and "evaluator changed" in result["error"]
-    assert skill_assets.versions(state, "demo")["active"][0]["digest"] == baseline["digest"]
 
 
 def _reported_outcome(output, raw, *, status="succeeded"):
@@ -1201,158 +866,6 @@ def test_completed_evaluation_checks_cap_at_archived_precision(skill_project, mo
         assert any("cost limit is ambiguous" in reason for reason in comparison["reasons"])
         with pytest.raises(ValueError, match="not eligible"):
             skills.adopt(state, "demo", base_run["id"], candidate_run["id"], 1, "Ambiguous recorded cap")
-
-
-@pytest.mark.parametrize("failure,expected_subtotal,complete,expected_status", [
-    ("nonzero", .375, False, "failed"), ("unknown", .375, False, "failed"),
-    ("known", .625, True, "failed"), ("overshoot", 2.375, True, "budget_exhausted"),
-])
-def test_reported_cost_optimization_halts_after_partial_evaluator_report(skill_project, monkeypatch, failure,
-                                                                       expected_subtotal, complete, expected_status):
-    gepa = pytest.importorskip("gepa")
-    state, _, _, baseline, suite = skill_project
-    projects.bind(state, "demo", "optimizer", {"tool": "gepa", "proposer_argv": [sys.executable, "unused-proposer"]}, 1)
-    calls = []
-
-    def process(argv, cwd, output, timeout, stdin, **options):
-        pending = optimization.listing(State(state.root), "demo")[0]
-        assert pending["reported_cost_complete"] is False
-        assert pending["reported_cost"] == (0 if not calls else .25)
-        calls.append(output)
-        if len(calls) == 3:
-            if failure == "nonzero":
-                return _reported_outcome(output, '{"score":1,"passed":true,"cost":99,"feedback":"failed output"}',
-                                         status="failed")
-            cost = {"unknown": None, "known": .25, "overshoot": 2}[failure]
-            return _reported_outcome(output, json.dumps({"outcome": "unevaluable", "cost": cost, "feedback": "No score"}))
-        return _reported_outcome(output, json.dumps({"score": .5, "passed": True, "cost": .25 if len(calls) == 1 else .125,
-                                                    "feedback": "accepted report"}))
-
-    def engine(**request):
-        adapter, seed = request["adapter"], request["seed_candidate"]
-        adapter.evaluate([request["trainset"][0]], seed)
-        saved = optimization.listing(State(state.root), "demo")[0]
-        assert saved["reported_cost_complete"] and saved["reported_cost"] == .25
-        with pytest.raises(ValueError):
-            adapter.evaluate([request["trainset"][0], request["valset"][0]], seed)
-        for repeat in (lambda: adapter.evaluate([request["trainset"][0]], seed),
-                       lambda: request["custom_candidate_proposer"](seed, {}, ["skill"])):
-            with pytest.raises(ValueError, match="already terminated"):
-                repeat()
-        return SimpleNamespace(best_candidate=seed)
-
-    monkeypatch.setattr(gepa, "optimize", engine)
-    monkeypatch.setattr(optimization.processes, "run", process)
-    result = optimization.optimize(state, "demo", baseline["digest"], suite["digest"], "Retain incomplete reports", 6, 2, 20)
-    assert result["status"] == expected_status and result["reported_cost"] == expected_subtotal
-    assert result["reported_cost_complete"] is complete
-    assert len(calls) == 3 and result["metric_calls"] == 3 and result["proposals"] == 0
-    assert len(result["evaluations"]) == 2 and optimization.listing(State(state.root), "demo")[0] == result
-    last_evaluation = evaluation.get(State(state.root), "demo", result["evaluations"][-1])
-    assert {"score", "passed"}.isdisjoint(last_evaluation["cases"][-1])
-
-
-@pytest.mark.parametrize("failure", ["nonzero", "malformed", "invalid-cost", "interrupt", "overshoot", "overflow"])
-def test_reported_cost_proposer_retains_prefix_and_unknown_on_failure(skill_project, monkeypatch, failure):
-    gepa = pytest.importorskip("gepa")
-    state, _, _, baseline, original = skill_project
-    manifest = {key: value for key, value in original["manifest"].items() if key not in ("file_sha256", "path_bindings")}
-    prefix = 1e308 if failure == "overflow" else .25
-    manifest["max_reported_cost"] = 1e308 if failure == "overflow" else 1
-    suite = evaluation.register(state, "demo", manifest)
-    projects.bind(state, "demo", "optimizer", {"tool": "gepa", "proposer_argv": [sys.executable, "unused-proposer"]}, 1)
-    calls = []
-
-    def process(argv, cwd, output, timeout, stdin, **options):
-        pending = optimization.listing(State(state.root), "demo")[0]
-        assert pending["reported_cost_complete"] is False
-        calls.append(output)
-        if len(calls) == 1:
-            return _reported_outcome(output, json.dumps({"score": .5, "passed": True, "cost": prefix, "feedback": "known prefix"}))
-        assert len(calls) == 2 and pending["reported_cost"] == prefix and pending["proposals"] == 1
-        if failure == "interrupt":
-            raise KeyboardInterrupt()
-        if failure == "malformed":
-            raw = "{}"
-        else:
-            raw = json.dumps({"skill": json.loads(stdin)["candidate"]["skill"],
-                              "cost": float("nan") if failure == "invalid-cost" else 1e308 if failure == "overflow" else 2})
-        return _reported_outcome(output, raw, status="failed" if failure == "nonzero" else "succeeded")
-
-    def engine(**request):
-        seed = request["seed_candidate"]
-        request["adapter"].evaluate([request["trainset"][0]], seed)
-        with pytest.raises(ValueError):
-            request["custom_candidate_proposer"](seed, {}, ["skill"])
-        with pytest.raises(ValueError, match="already terminated"):
-            request["adapter"].evaluate([request["trainset"][0]], seed)
-        return SimpleNamespace(best_candidate=seed)
-
-    monkeypatch.setattr(gepa, "optimize", engine)
-    monkeypatch.setattr(optimization.processes, "run", process)
-    result = optimization.optimize(state, "demo", baseline["digest"], suite["digest"], "Retain proposer uncertainty", 6, 2, 20)
-    assert len(calls) == 2 and result["proposals"] == 1 and result["metric_calls"] == 1
-    assert result["status"] == ("cancelled" if failure == "interrupt" else "budget_exhausted" if failure == "overshoot" else "failed")
-    assert result["reported_cost"] == (prefix + 2 if failure == "overshoot" else prefix)
-    assert result["reported_cost_complete"] is (failure == "overshoot")
-    assert optimization.listing(State(state.root), "demo")[0] == result
-
-
-def test_reported_cost_evaluation_subtotals_cannot_overflow_search_total(skill_project, monkeypatch):
-    gepa = pytest.importorskip("gepa")
-    state, _, _, baseline, original = skill_project
-    manifest = {key: value for key, value in original["manifest"].items() if key not in ("file_sha256", "path_bindings")}
-    manifest["max_reported_cost"] = 1e308
-    suite = evaluation.register(state, "demo", manifest)
-    projects.bind(state, "demo", "optimizer", {"tool": "gepa", "proposer_argv": [sys.executable, "unused-proposer"]}, 1)
-    calls = []
-
-    def process(argv, cwd, output, *args, **kwargs):
-        calls.append(output)
-        assert len(calls) <= 2
-        return _reported_outcome(output, '{"score":1,"passed":true,"cost":1e308,"feedback":"finite batch cost"}')
-
-    def engine(**request):
-        seed = request["seed_candidate"]
-        request["adapter"].evaluate([request["trainset"][0]], seed)
-        with pytest.raises(ValueError, match="total is not finite"):
-            request["adapter"].evaluate([request["valset"][0]], seed)
-        with pytest.raises(ValueError, match="already terminated"):
-            request["adapter"].evaluate([request["trainset"][0]], seed)
-        return SimpleNamespace(best_candidate=seed)
-
-    monkeypatch.setattr(gepa, "optimize", engine)
-    monkeypatch.setattr(optimization.processes, "run", process)
-    result = optimization.optimize(state, "demo", baseline["digest"], suite["digest"], "Preserve finite search total", 4, 1, 20)
-    assert result["status"] == "failed" and "total is not finite" in result["error"]
-    assert result["reported_cost"] == 1e308 and result["reported_cost_complete"] is False
-    assert len(calls) == len(result["evaluations"]) == 2 and result["proposals"] == 0
-    assert "Infinity" not in json.dumps(optimization.listing(State(state.root), "demo"), allow_nan=False)
-
-
-@pytest.mark.parametrize("interrupted", [False, True])
-def test_reported_cost_lost_evaluation_return_stays_unresolved(skill_project, monkeypatch, interrupted):
-    gepa = pytest.importorskip("gepa")
-    state, _, _, baseline, suite = skill_project
-    projects.bind(state, "demo", "optimizer", {"tool": "gepa", "proposer_argv": [sys.executable, "unused-proposer"]}, 1)
-
-    def evaluation_entry(*args, **kwargs):
-        pending = optimization.listing(State(state.root), "demo")[0]
-        assert pending["reported_cost_complete"] is False and pending["metric_calls"] == 1
-        if interrupted:
-            raise KeyboardInterrupt()
-        raise OSError("Lost evaluation return")
-
-    def engine(**request):
-        request["adapter"].evaluate([request["trainset"][0]], request["seed_candidate"])
-
-    monkeypatch.setattr(gepa, "optimize", engine)
-    monkeypatch.setattr(evaluation, "evaluate", evaluation_entry)
-    monkeypatch.setattr(optimization.processes, "run", lambda *a, **k: pytest.fail("Lost report must not dispatch a proposal"))
-    result = optimization.optimize(state, "demo", baseline["digest"], suite["digest"], "Retain lost return", 4, 1, 20)
-    assert result["status"] == ("cancelled" if interrupted else "failed")
-    assert result["reported_cost"] == 0 and result["reported_cost_complete"] is False
-    assert result["proposals"] == 0 and optimization.listing(State(state.root), "demo")[0] == result
 
 
 @pytest.fixture
@@ -2139,7 +1652,7 @@ def test_benchmark_observer_replays_only_pinned_tool_output(observer_run, change
 
     def no_job(*args, **kwargs):
         pytest.fail("Observer or replay attempted live job dispatch")
-    monkeypatch.setattr(graphs._GraphRun, "dispatch_tool", no_job)
+    monkeypatch.setattr(graphs._GraphRun, "reserve_tool", no_job)
     monkeypatch.setattr(job_tool, "_runner", no_job)
     monkeypatch.setattr(cli, "_observer_request", send)
     args = ["--home", str(state.root), "run", "retrospective"]
@@ -2408,3 +1921,54 @@ def test_ablate_root_skill_sections_preserves_exact_bytes(observer_run, tmp_path
     assert revised == ("\ufeff---\r\nname: guide\r\ndescription: Read evidence.\r\n---\r\n"
                        "Read the packet.\r\n## Control\r\nKeep it.")
     assert workflows.inspect_manifest(manifest)["digest"] == before["digest"]
+
+
+def test_replay_and_preview_use_public_agent_interfaces():
+    import ast
+    import inspect
+
+    from ergora.interfaces import cli, composition_preview
+
+    for module in (cli, composition_preview):
+        tree = ast.parse(inspect.getsource(module))
+        assert not any(isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                       and node.value.id == "graphs" and node.attr.startswith("_") for node in ast.walk(tree))
+        assert not any(isinstance(node, ast.ImportFrom) and node.module == "ergora.agents.graphs"
+                       and any(name.name.startswith("_") for name in node.names) for node in ast.walk(tree))
+
+
+def test_replay_waits_for_inflight_token_refund(base, monkeypatch):
+    from threading import Event
+
+    from fixtures.workflow_support import definition, grant, imported, leaf
+
+    from ergora.agents import replay
+    from ergora.definitions import workflows
+    from ergora.graph import kernel
+    from ergora.improvement.rsi_policy import ObserverBudget
+
+    state, reviewer, directory = base
+    doc = definition("parallel-review", [leaf("left", reviewer), leaf("right", reviewer)])
+    imported(base, doc)
+    frozen = workflows.prepare_manifest(state.root, doc["id"], doc["version"], grant(), directory / "manifest")
+    manifest = workflows.inspect_manifest(Path(frozen["path"]), material=True)
+    budget = ObserverBudget.from_task(20, 40, 1, 1)
+    pending = Event()
+    ready = kernel.RoundFrame.ready
+
+    def observe_ready(frame, plan, **kwargs):
+        batch = ready(frame, plan, **kwargs)
+        if frame.active and batch:
+            pending.set()
+        return batch
+
+    def send(payload):
+        assert pending.wait(5) and payload["max_total_tokens"] == 32
+        return {"tokens": 3, "response": {"summary": "Reviewed", "decision": "approve", "artifacts": {"response": "ok"}}}
+
+    monkeypatch.setattr(kernel.RoundFrame, "ready", observe_ready)
+    result = replay.run_case(manifest, {"task": "Review"}, directory / "case", budget,
+                             {"max_prompt_bytes": 65536, "max_concurrency": 2, "max_leaf_tokens": 32, "tool_results": {}},
+                             send=send)
+    assert {path: row["tokens"] for path, row in result["leaves"].items()} == {"root/left": 3, "root/right": 3}
+    assert budget.tokens == 34

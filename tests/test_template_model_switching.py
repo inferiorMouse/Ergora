@@ -693,6 +693,17 @@ def test_standalone_graph_supports_routing_profile_and_leaf_overrides(tmp_path, 
         claude_leaf: {"tool": "claude-code", "model": "claude-sonnet-4-6", "effort": "max"},
         "role:reviewer": {"tool": "antigravity-cli", "model": "gemini-2.5-pro", "effort": "xhigh"},
     }
+    from ergora.interfaces.composition_preview import preview
+
+    report = preview(state.root, root["id"], root["version"], grant, {
+        "route": "standalone-graph", "project": "demo", "inputs": {"task": {"summary": "Audit change"}},
+        "max_prompt_bytes": 500_000, "backend_overrides": overrides,
+        "allow_provider_switch": True, "backend_reason": "Hybrid Gemini + Claude review graph",
+    })
+    assert report["composition"] == graph
+    admission = report["route_admission"]
+    assert admission["capability"]["status"] == "admitted", admission
+    assert not dispatched
     receipt = graphs.run_graph(
         state,
         "demo",
@@ -708,6 +719,9 @@ def test_standalone_graph_supports_routing_profile_and_leaf_overrides(tmp_path, 
     )
     assert receipt["status"] == "succeeded", receipt
     assert "leaf_bindings" in receipt
+    for row in admission["bindings"]:
+        bound = receipt["leaf_bindings"][row["instance"]]["binding"]
+        assert (row["tool"], row["model"]) == (bound["tool"], bound["model"])
     assert receipt["leaf_bindings"][claude_leaf]["binding"]["tool"] == "claude-code"
     assert receipt["leaf_bindings"][gemini_leaf]["binding"]["tool"] == "antigravity-cli"
     programs = {prog for prog, _ in dispatched}

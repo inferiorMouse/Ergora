@@ -451,7 +451,7 @@ def test_external_collection_accepts_long_valid_proxy_and_project_configuration(
     else:
         route = prefix + '/projects/' + project.replace('/', '%2F')
         native_repository = {'id': 88, 'path_with_namespace': project}
-        review_route = prefix + '/projects/88/merge_requests/11'
+        review_route = f"{prefix}/projects/{document['project_id']}/merge_requests/{document['iid']}"
 
     def read():
         path = service.calls[-1]['path']

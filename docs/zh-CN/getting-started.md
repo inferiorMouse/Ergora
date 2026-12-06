@@ -217,7 +217,7 @@ ergora ui web
 
 Ergora 将三类决定彼此隔离，因此任何 Agent 消息都不会自动授予批准。
 
-1. **提案**：`ergora-training-specialist-proposal@1.0.4` 在只读权限下给出优化建议（`training-flow-map`、实验方案与测量审查）。
+1. **提案**：`ergora-training-specialist-proposal@1.0.5` 在只读权限下给出优化建议（`training-flow-map`、实验方案与测量审查）。
 2. **执行**需要为选定的作业请求显式授权。
 3. **采用**需要项目负责人核对该候选的实测结果与正确性检查。
 

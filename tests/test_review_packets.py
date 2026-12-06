@@ -400,7 +400,7 @@ def test_review_hotspots_workflow_keeps_the_original_deadline(hotspot_workflow, 
     graph_record = json.loads(graph_path.read_bytes())
     original_attempt = graph_record["tool_runs"][0]
     for fields in (
-        {"returncode": 0}, {"status": "unknown"}, {"result_sha256": "a" * 64},
+        {"returncode": 0}, {"status": "bogus"}, {"result_sha256": "a" * 64},
         {"status": "succeeded", "result_sha256": True}, {"status": "succeeded", "result_sha256": "incomplete"},
     ):
         graph_record["tool_runs"][0] = {**original_attempt, **fields}

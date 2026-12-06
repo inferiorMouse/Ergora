@@ -34,7 +34,7 @@ ergora run agent output my-project RUN_ID
 
 精确叶定义提供默认后端；`--backend` 与 `--model` 仅覆盖本次调用。切换后端时须重新选择模型，切勿沿用另一后端的模型名。执行与审查应优先选用不同后端；当 Claude 不可用时，显式选择 Codex/ChatGPT 并通过 `--backend-reason` 记录原因。失败不会暗中切换后端重试。退出码 0 表示成功，1 表示模型失败、超时、启动配置或结构错误，2 表示输入包或模式准入错误。
 
-独立叶默认在后端连续 600 秒没有标准输出或标准错误输出时超时。后端启动后，每次有新输出都重新计时。用 `--inactivity-timeout` 设置无活动时限，或用 `--timeout` 设置后端的固定执行时限。两个参数同时设置时，先达到的时限结束调用。每个参数可设为 1–3600 秒。无活动超时在原 Run 中记录为 `timeout_reason: "inactivity"`。
+独立叶节点默认允许连续 600 秒无活动。启动后，新的标准输出、标准错误输出以及受支持 SDK 的新进度事件或心跳均会重置计时。用 `--inactivity-timeout` 调整无活动时限。显式设置的 `--timeout` 从准入和准备开始前计算总耗时。两个参数同时设置时，先达到的时限结束调用。每个参数可设为 1–3600 秒。无活动超时在原 Run 中记录为 `timeout_reason: "inactivity"`。
 
 也可以在精确叶定义中配置 [DeepSeek Harness 只读叶后端](../../agents/deepseek-harness.md#deepseek-harness-只读叶后端)，保留完整解释器、模型、API 服务与凭据变量引用，避免仅用不完整的 `--backend` 覆盖。它支持 `text-only` 和 `task-mcp`。原生工作区执行、正式任务恢复与持久会话仍不受该后端支持。持久项目会话遵循[项目原生开发会话合同](../../agents/deepseek-harness.md#项目原生开发会话)。
 
@@ -79,7 +79,7 @@ ergora workflow check-input my-project ./prepared-review --mode task-mcp --backe
 
 该命令与 `run-input` 共用当前准入逻辑。结果中的 `policy.permission_ceilings` 列出从所供授权经根到叶的完整结构权限链，`requested_permissions` 为叶请求，`context.resources` 保留全部祖先与自身资源来源。读取路径表示权限上限，列出 workspace 不会自动提供项目文件工具。完整内联材料与固定附件的支持分别展示，`text-only` 不会宣称附件可读。
 
-`policy.capabilities` 将支持级别分为 `enforced`（可信 CLI 或任务 URI 服务实现的机制）、`advisory`（无强制保证的请求/提示）和 `unsupported`（无对应能力）。Codex 实际发送只读请求但不宣称宿主机隔离；Claude 禁用原生工具但不额外请求操作系统沙箱。任务 MCP 仅提供已声明固定材料的 list/read；实时工作区访问、写入、shell、工具网络 origin 与外部 MCP 仍不支持。基础设施推理 HTTP、stdio 进程及日志/状态写入依然存在。
+`policy.capabilities` 将支持级别分为 `enforced`（可信 CLI 或任务 URI 服务实现的机制）、`advisory`（无强制保证的请求/提示）和 `unsupported`（无对应能力）。Codex 实际发送只读请求但不宣称宿主机隔离；Claude 禁用原生工具但不额外请求操作系统沙箱。任务 MCP 为冻结材料提供 `list` 和 `read`，挂载外部制品时增加 `query`，挂载仓库视图时增加 `grep`。原生回执核对实际挂载的完整工具清单。实时工作区访问、写入、shell、工具网络 origin 与外部 MCP 仍不支持。基础设施推理 HTTP、stdio 进程及日志/状态写入依然存在。
 
 这是一份实现合同与当前准入报告，不启动服务或模型、不创建运行，也不检查 CLI 版本或认证。对 Codex 调用，`check-input` 准入报告附带 `inference_routing`，记录本次是否显式传入 `--codex-config` 或默认受 `--ignore-user-config` 约束，展示经脱敏的 provider/传输元数据（不含密钥值），并在省略 `--codex-config` 时仅做只读预检提示宿主 Codex 配置中的 `model_provider` 而绝不暗中加载。`run-input` 原回执记录配置来源、是否检测到宿主配置以及是否忽略该配置。本机配置路径、provider URL 和凭据状态不写入回执。使用 Codex 的 `--codex-config` 时，检查与运行共用推理字段解析与校验；不可读文件、无效 TOML、非法 provider 表、非法凭据环境变量名或无法编码字段会在创建运行前被拒绝。它不验证 provider 接受度、模型可用性或容量；Claude 忽略该 Codex 专用参数。`task-mcp` 仅检查 Linux 与顶层 SDK 存在性，实际 SDK 兼容性与连接在运行期预检。检查通过不构成正式批准，`formal_execution_authorized` 保持 false。实际执行会重新执行准入并保存同结构 `policy`，不会将先前检查当作授权令牌。
 
@@ -108,7 +108,7 @@ ergora workflow run-input my-project ./prepared-review --mode task-mcp --backend
 
 此模式保留祖先指令、上下文与 Skill 说明的完整内联交付，并额外向模型提供 `ergora_task` 服务的 `list` 与 `read` 工具。先用 `list` 查看虚拟 URI，再用 `read` 读取本叶及全部结构祖先声明的材料与 Skill 附件。普通正文仅开放已声明文件，Skill 开放其完整的冻结目录。兄弟模板、未声明邻近文件、整个输入资产库与实时项目文件均不可访问。材料不作为程序执行；write、shell 与工具 network 请求仍在调用前被拒绝。
 
-每次调用生成独立的 [task-mcp-scope v1](../../../../src/ergora/data/schemas/task-mcp-scope.json)，保存原始字节、摘要与来源；上限为 10 MB / 500 文件，完整序列化 scope 上限为 16 MB，超限拒绝。服务校验 scope 后仅查询内存，绝不将模型提供的 URI 当作宿主路径。Linux 上的固定资源读取在每一层级使用不跟随链接的文件描述符，拒绝符号链接、硬链接与特殊文件。Windows 上此模式目前给出 Linux/WSL2 提示，既有 Windows 功能保持可用。
+每次调用冻结一份[任务 MCP 范围声明](../../../../src/ergora/data/schemas/task-mcp-scope.json)。独立快照使用 v1，共享附件清单使用 v2。冻结附件最多 500 个文件，共 10,000,000 字节。内联范围序列化后上限为 16,000,000 字节，外部制品描述符另有 262,144 字节额度，仓库视图描述符另有 2,097,152 字节额度。服务解析获准的 URI，读取文件分页时重新打开经核验的文件。Linux 上的固定资源读取在每一层级使用不跟随链接的文件描述符，拒绝符号链接、硬链接与特殊文件。Windows 上此模式目前给出 Linux/WSL2 提示，既有 Windows 功能保持可用。
 
 `list(path="",offset=0,max_entries=100)` 分页返回授权 URI（每页条目元数据最多约 64 KiB）及 `inlined_in_prompt` 布尔标记（`true` 表示已在 `prompt.txt` 原文内联的 instructions、context 与 `SKILL.md`，`false` 表示附加 Skill 附件）；`read(path,offset=0,max_bytes=65536)` 按字节分页读取。响应包含文件大小、SHA256 与 `next_offset`；可解码块使用 UTF-8，二进制块或跨编码边界切分显式使用 base64。须按 `next_offset` 读完全部内容，不能将单次工具响应当作整个目录或文件，并使单叶任务正文范围与 `reasoning_effort` 与 `--timeout` 预算相匹配。
 
@@ -118,12 +118,28 @@ ergora workflow run-input my-project ./prepared-review --mode task-mcp --backend
 
 执行成功和最终 `approve` 都不能证明附件已读全。应比对冻结输入、`task_mcp.scope` 的 URI/大小/SHA/来源，以及本次调用原生事件中的实际 `list`/`read` 回复；每个文件的成功页应连续覆盖原始字节，并保留失败或重复窗口。scope 记录的是可用材料，原生读取记录才表明模型本次实际请求了哪些字节。输入包在源库移动后仍可使用；应先核验并保留源库与完整输入包，避免误删唯一副本。
 
-MCP 配置仅为本次调用生成。Codex 仅选用该服务的两个工具，原生 MCP 资源发现/响应或交互入口可能保留；服务不注册额外 resources/templates/prompts。Claude 使用 `--bare --restricted`、空原生工具与严格显式 MCP；bare 模式仅使用受支持的 API 环境变量认证，不读取常规 OAuth 或系统钥匙串凭据。需要 OAuth 登录的用户可继续使用 `text-only`，或为此模式配置后端支持的 API 环境变量；凭据无需写入定义、scope 或对话。不同后端不会自动共享模型名或认证。
+MCP 配置仅为本次调用生成。Codex 仅选用该服务冻结的只读工具集（基础为 `list` 和 `read`，挂载外部制品时增加 `query`，挂载只读仓库视图时增加 `grep`），原生 MCP 资源发现/响应或交互入口可能保留；服务不注册额外 resources/templates/prompts。Claude 使用 `--bare --restricted`、空原生工具与严格显式 MCP；bare 模式仅使用受支持的 API 环境变量认证，不读取常规 OAuth 或系统钥匙串凭据。需要 OAuth 登录的用户可继续使用 `text-only`，或为此模式配置后端支持的 API 环境变量；凭据无需写入定义、scope 或对话。不同后端不会自动共享模型名或认证。
 
-运行记录的 `task_mcp` 包含冻结 scope 身份、预检结果与本次原生连接回执。预检与原生回执分开记录；后者要求该 scope 发生实际 SDK 成功的 `tools/list` 且返回工具恰好为 list/read。旧握手与新版无握手请求分别记录实际协议与 `handshake_observed`。即使模型最终返回有效 JSON，缺少真实服务回执仍会使运行失败。scope 与回执随完整 State 备份保留，运行列表仅保留摘要；这不提供操作系统隔离，也不扩大模板或项目授权。
+运行记录的 `task_mcp` 包含冻结 scope 身份、预检结果与本次原生连接回执。预检与原生回执分开记录；后者要求该 scope 发生实际 SDK 成功的 `tools/list` 且返回工具与冻结授权清单完全一致（基础为 `list`/`read`，仅在挂载对应授权时包含 `query` 和/或 `grep`）。旧握手与新版无握手请求分别记录实际协议与 `handshake_observed`。即使模型最终返回有效 JSON，缺少真实服务回执仍会使运行失败。scope 与回执随完整 State 备份保留，运行列表仅保留摘要；这不提供操作系统隔离，也不扩大模板或项目授权。
 
 执行过程还会检查本次原生后端已报告的任务 MCP 传输错误：即便模型随后重连并返回有效结果，本次运行仍记为 failed 并保留原始 stdout。未知资源或无效 URI 等服务端领域拒绝允许模型修正并继续，不等同于连接失效。此模式下 Claude 保存原始 stream-json 事件并提取最终结构化结果，普通原生/text-only 输出处理不变。该检查不提供持续心跳，无法检测无后续调用且无原生错误事件的静默断连。
 
 继续阅读：[选择与调用 Agent 后端](../../agents/backends.md) · [继承资源、权限与静态预算](permissions.md)。
 
 附件定位符 `control:<relative-path>` 相对于原生运行所在的控制目录解析，`snapshot:.` 指向快照所在目录。复制完整目录树后，可在新位置重新读取冻结附件。读取时仍核验清单与叶节点授权。旧绝对定位符按记录的原路径解析。
+
+### 查询已声明的外部制品
+
+调用 `ergora.agents.mcp.freeze` 时，可通过 `external_artifacts` 将虚拟 URI 映射到 `handle`、`grant_root` 和 `block_table_dir`。已登记本地制品的两个目录均使用绝对路径。冻结范围可独立容纳 32 个外部条目及 256 KiB 的描述信息。存在外部条目时，服务会公布额外的 `query` 工具。工具调用使用返回的 URI。`list` 提供内容身份、媒体类型和索引可用状态。`read` 对每次读取的分页进行校验，每页最多 64 KiB。登记外部制品时，分块大小最多为 16 MiB。
+
+连接此显式挂载范围的 SDK 客户端可以向 `query` 提交以下参数对象。直接运行已准备叶节点的命令行授予 `list` 和 `read`。自动驾驶还可为准入的任务 MCP 叶节点挂载溢出上下文以使用 `query`，或挂载冻结的仓库视图以使用 `grep`。
+
+```json
+{"uri":"external/profile","adapter":"sqlite_ro","query":"SELECT name, duration FROM kernels WHERE duration > ? ORDER BY duration DESC","params":[10],"max_rows":5}
+```
+
+SQLite 接受单条只读语句、按位置或名称绑定的参数，以及表和索引的元数据查询。服务将数据库流式复制到私有临时目录，校验内容及分块摘要后以只读方式打开副本。需预留与所选数据库等大的临时空间。存在兼容的派生索引时默认选择该索引。可通过 `target` 显式指定 `raw` 或 `derived_index`。查询派生索引时会核对记录的父制品摘要，并校验实际使用的索引字节。
+
+`structured_filter` 接受查询对象。`{"mode":"lines","start_line":20,"max_matches":5}` 从编号 20 的行起最多返回五行，行号从零开始。`regex` 接受最多 512 字节的 UTF-8 模式 `pattern`。`ndjson_filter` 支持形如 `{"key":"duration","op":"gte","value":10}` 的过滤条件，可用 `fields` 指定输出字段，用数值字段 `order_by` 降序选取匹配项。支持 `eq`、字符串 `contains`、`gt`、`gte`、`lt` 和 `lte` 比较。每行最多 64 KiB。扫描开始时验证分块摘要表，复用该表来校验每次读取，并在返回结果前再次核验原表。超过 64 KiB 的摘要表使用临时存储。`match_count` 表示实际交付的条数，`truncated` 表示还有匹配数据。
+
+任务 MCP 服务限制每次冻结调用的累计查询尝试次数（`23acff67` 版本为 32 次）。查询工作进程的默认上限为 200 行、65,536 字节规范化结果和十秒。结构化查询显式提供 `max_matches` 并省略 `max_rows` 时最多可选 1,000 行。工作进程上限为 1,000 行、65,536 字节和 30 秒。DeepSeek 的 SDK 工具请求在 15 秒后超时。查询和绑定参数的规范化 JSON 合计上限为 64 KiB。工作进程的完整响应也有 64 KiB 上限，收集行或匹配项前会先为 JSON 封装和回执预留空间。回执通过摘要绑定制品、所选目标、适配器、查询、参数和结果。可使用 `ergora.identity.canonical_sha256(result)` 复算输出摘要。审计记录保存查询回执以及每个实际交付分页的摘要。

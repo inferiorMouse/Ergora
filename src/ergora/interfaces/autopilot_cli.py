@@ -368,6 +368,8 @@ def _format_pending_decision_lines(run: dict[str, Any]) -> list[str]:
         f"  Summary    : {_clean_inline(pending.get('summary'))}",
         f"  Options    : {options}",
     ]
+    if "action" in pending:
+        lines.append(f"  Action     : {json.dumps(pending['action'], ensure_ascii=False)} ({pending['action_sha256']})")
     expires_at = _clean_inline(pending.get("expires_at"))
     if expires_at:
         suffix = " (overdue)" if run.get("checkpoint_overdue") else ""
@@ -700,8 +702,8 @@ def _register_handoff_parser(ops: Any) -> None:
     attach.add_argument("--metrics", type=Path, metavar="FILE", help="UTF-8 JSON object of operator-supplied metrics")
     attach.add_argument("--summary", default="", help="Operator summary of the evidence")
 
-    verify = commands.add_parser("verify", help="Verify an evidence packet and its referenced file digests")
-    verify.add_argument("packet", type=Path, help="Path to the recorded evidence packet")
+    verify = commands.add_parser("verify", help="Verify an operator-attested Autopilot JSON evidence packet and its referenced files")
+    verify.add_argument("packet", type=Path, help="Path to the attested Autopilot JSON evidence packet")
 
     for parser in (export, listing, inspect, attach, verify):
         _add_output_format_argument(parser)
@@ -773,10 +775,13 @@ def _register_run_parsers(ops: Any) -> None:
     start_cmd.add_argument("--no-advance", action="store_true", help="Freeze manifest and stop before advancing leaves")
     start_cmd.add_argument(
         "--owner-receipts", action="store_true",
-        help="Record original owner receipts on Linux for text-only workflows with read-only leaves and manual final acceptance",
+        help="Record original owner receipts on Linux for text-only or audited Task MCP leaves and manual final acceptance",
     )
     _add_run_output_arguments(start_cmd)
     _add_stream_arguments(start_cmd)
+
+    distill_cmd = ops.add_parser("distill", help="Inspect verified terminal evidence for one local lesson")
+    distill_cmd.add_argument("run_id", help="Autopilot run ID")
 
     status_cmd = ops.add_parser("status", help="Inspect full state and pending decision card for an Autopilot run")
     status_cmd.add_argument("run_id", help="Autopilot run ID")
@@ -919,7 +924,7 @@ def _format_handoff_result(op: str, result: dict[str, Any]) -> str:
         ])
     if op == "verify":
         summary = (
-            f"Evidence {_clean_inline(result['evidence_id'])}: {result['status']} "
+            f"Attested Autopilot JSON evidence {_clean_inline(result['evidence_id'])}: {result['status']} "
             f"({result['verified_files']}/{result['file_count']} files verified)"
         )
         return "\n".join([summary, *(_clean_inline(error) for error in result.get("errors", []))])
@@ -947,7 +952,7 @@ def _handle_handoff(args: Any) -> int:
     op = args.handoff_op
     if op == "verify":
         result = handoff.verify_evidence_packet(args.packet)
-        return _emit_handoff(args, result, 0 if result["verified"] else 1)
+        return _emit_handoff(args, {**result, "handoff_format": "attested-autopilot-json"}, 0 if result["verified"] else 1)
 
     state = State(getattr(args, "home", None), existing_only=True)
     if op == "export":
@@ -1022,24 +1027,14 @@ def _handle_start(state: State, args: Any) -> int:
     stream_enabled = bool(getattr(args, "stream", False))
     stream_format = str(getattr(args, "stream_format", "human"))
     on_event = _build_stream_callback(stream_enabled, stream_format)
-    options = engine.StartOptions(
-        goal=args.goal,
-        mode=getattr(args, "mode", None),
-        human_gates=tuple(args.human_gate or ()),
-        auto_accept=True if args.auto_accept else None,
-        wall_seconds=args.wall_seconds,
-        inactivity_timeout_seconds=getattr(args, "inactivity_timeout", None),
-        max_concurrency=getattr(args, "max_concurrency", None),
-        max_rounds=args.max_rounds,
-        checkpoint_ttl_seconds=args.checkpoint_ttl,
-        auto_advance=not bool(args.no_advance),
-        on_event=on_event,
-        evidence_files=tuple(args.evidence_file or ()),
-        review_packet=getattr(args, "review_packet", None),
-        leaf_skills=_parse_leaf_skills(getattr(args, "leaf_skill", None) or []) or None,
-        allowed_tools=tuple(getattr(args, "allow_tool", ())),
-        owner_receipts=bool(getattr(args, "owner_receipts", False)),
-    )
+    overrides = {key: getattr(args, key, None) for key in ("goal", "mode", "wall_seconds", "max_concurrency",
+                                                            "max_rounds", "review_packet", "owner_receipts")}
+    overrides.update(human_gates=args.human_gate, auto_accept=True if args.auto_accept else None,
+                     inactivity_timeout_seconds=getattr(args, "inactivity_timeout", None),
+                     checkpoint_ttl_seconds=args.checkpoint_ttl, evidence_files=args.evidence_file,
+                     leaf_skills=_parse_leaf_skills(getattr(args, "leaf_skill", None) or []) or None,
+                     allowed_tools=getattr(args, "allow_tool", None))
+    options = engine.bind_start_options(overrides, auto_advance=not args.no_advance, on_event=on_event)
     run = engine.start_run(state, profile_name=args.profile, config_path=args.config, options=options)
     code = _execution_exit_code(run)
     if getattr(args, "output_format", "json") == "human":
@@ -1118,6 +1113,7 @@ def handle_autopilot(args: Any) -> int:
     handlers = {
         "profile": _handle_profile,
         "start": _handle_start,
+        "distill": lambda st, a: _emit_json(engine.distill_terminal_lessons(st, a.run_id)),
         "status": _handle_status,
         "events": _handle_events,
         "advance": _handle_advance,

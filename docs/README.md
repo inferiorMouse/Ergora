@@ -78,7 +78,7 @@ Use [optimization specialists](training/specialists.md) to investigate the workl
 
 Read the [graph guide](improvement/campaigns.md) for STOP fences, original receipts, signed notices and durable waits.
 
-The [improvement workflow](improvement/workflow.md) connects [source-bound retrospective candidates](improvement/retrospectives.md), [project memory and optional ReMe](improvement/memory.md), [trusted Skill evaluation/adoption](improvement/skills-and-evaluation.md), and [bounded research/scheduling](improvement/research-and-schedules.md). Generation, evaluation, adoption and a new task's frozen context are separate operations.
+The [improvement workflow](improvement/workflow.md) connects [source-bound retrospective candidates](improvement/retrospectives.md), [project memory and optional ReMe](improvement/memory.md), [trusted Skill evaluation/adoption](improvement/skills-and-evaluation.md), and [bounded source research](improvement/research.md). Generation, evaluation, adoption and a new task's frozen context are separate operations.
 
 ## Understand and change the implementation
 

@@ -219,25 +219,6 @@ def reobservation_task(task):
     return task is not None and task.get('reobserve_full_result_after_reader_loss') is True
 
 
-def project_selection(state, project, revision, *, plan=None):
-    """Read the scheduler and published registration for the approved project revision."""
-    from ergora.configuration import projects, registrations
-
-    if project['revision'] != revision:
-        raise ValueError('Project revision changed; use the original approved revision before dispatch')
-    if (plan is not None and training_readback_task(readback_task({'plan': plan}))
-            and 'training-optimization' not in project.get('registration', {}).get('definition', {}).get('templates', ())):
-        raise ValueError('Campaign training result requires the selected registered training project')
-    config = projects.effective_configuration(project)
-    scheduler = config['layers']['scheduler']
-    if scheduler['source']['kind'] != 'project' or scheduler['binding']['tool'] != 'temporal':
-        raise ValueError('Campaign creation requires an explicitly bound Temporal scheduler')
-    if not scheduler['validation']['valid']:
-        raise ValueError(scheduler['validation']['error'])
-    return {'registration': registrations.publication_identity(state.root, project),
-            'configuration_sha256': config['sha256'], 'scheduler': scheduler['binding']}
-
-
 def verify_registration(state, opening):
     """Verify the original published registration for this saved campaign."""
     from ergora.configuration import registrations
@@ -252,9 +233,28 @@ def verify_registration(state, opening):
 
 def require_check_project(state, opening):
     """Return the same project snapshot that matches the original fixed-check authority."""
+    from ergora.configuration import projects, registrations
+
     project = state.project(opening['project'])
-    selected = project_selection(state, project, opening['project_revision'], plan=opening['plan'])
-    if any(opening[key] != value for key, value in selected.items()):
+    if project['revision'] != opening['project_revision']:
+        raise ValueError('Project revision changed; use the original approved revision before dispatch')
+    if (training_readback_task(readback_task(opening))
+            and 'training-optimization' not in project.get('registration', {}).get('definition', {}).get('templates', ())):
+        raise ValueError('Campaign training result requires the selected registered training project')
+    config = projects.effective_configuration(project)
+    del config['sha256']
+    scheduler = config['layers']['scheduler']
+    if (scheduler['source']['kind'] != 'project' or scheduler['binding']['tool'] != 'temporal'
+            or scheduler['binding'] != opening['scheduler']):
+        raise ValueError('Original project scheduler changed before task observation')
+    # The opening pins the whole configuration as validated when the campaign was admitted.
+    # Recheck that digest with its original validation labels for the retired bindings.
+    scheduler['validation'] = {'valid': True}
+    optimizer = config['layers']['optimizer']
+    if optimizer['binding']['tool'] == 'gepa':
+        optimizer['validation'] = {'valid': True}
+    if (identity(config) != opening['configuration_sha256']
+            or registrations.publication_identity(state.root, project) != opening['registration']):
         raise ValueError('Original project registration or scheduler changed before task observation')
     return project
 

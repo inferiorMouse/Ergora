@@ -11,4 +11,9 @@ def canonical_json_bytes(value: object) -> bytes:
 
 def canonical_sha256(value: object) -> str:
     """Compute the canonical SHA-256 digest of a JSON-compatible value."""
-    return hashlib.sha256(canonical_json_bytes(value)).hexdigest()
+    return sha256_bytes(canonical_json_bytes(value))
+
+
+def sha256_bytes(raw: bytes) -> str:
+    """Hash the complete, already encoded bytes."""
+    return hashlib.sha256(raw).hexdigest()

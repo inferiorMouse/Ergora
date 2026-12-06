@@ -17,8 +17,15 @@ from uuid import uuid4
 
 from ergora.runtime import gpu_guard, processes
 from ergora.runtime.gpu_pool import LocalGpuPool
-from ergora.runtime.jobs.contract import JobArtifacts, JobHandle, JobObservation, JobSpec, JobState, resource_name
-from ergora.runtime.jobs.local_worker import publish
+from ergora.runtime.jobs.contract import (
+    JobArtifacts,
+    JobHandle,
+    JobObservation,
+    JobSpec,
+    JobState,
+    resource_name,
+)
+from ergora.runtime.jobs.local_worker import blackbox_command, publish, retry_windows_sharing
 
 _ARTIFACT_LIMIT = 16 * 1024 * 1024
 
@@ -42,7 +49,7 @@ class GpuLease:
     before_request: Callable[[dict, str, dict], None] | None = None
 
 
-def _guarded_command(lease: GpuLease, root: Path, deadline: float) -> dict:
+def _guarded_command(lease: GpuLease, root: Path, deadline: float, uid: str) -> dict:
     stop_reason = None
 
     def stopped():
@@ -72,6 +79,7 @@ def _guarded_command(lease: GpuLease, root: Path, deadline: float) -> dict:
             lease.before_request(request, lease_id, guardian)
 
     if stopped():
+        publish(root / "gpu-unsent.json", {"status": stop_reason, "uid": uid})
         return {"status": stop_reason, "returncode": None, "output": None}
     try:
         receipt = gpu_guard.run_owned_guard(
@@ -91,8 +99,13 @@ def _guarded_command(lease: GpuLease, root: Path, deadline: float) -> dict:
     except gpu_guard.GuardAdmissionRefused:
         if stop_reason is None:
             raise
+        publish(root / "gpu-unsent.json", {"status": stop_reason, "uid": uid})
         return {"status": stop_reason, "returncode": None, "output": None}
     publish(root / "gpu-guard.json", receipt)
+    if (stop_reason and receipt["request_id"] is None and receipt["resource"] is None
+            and receipt["process_result"] is None and receipt["guard_returncode"] == 0):
+        publish(root / "gpu-unsent.json", {"status": stop_reason, "uid": uid})
+        return {"status": stop_reason, "returncode": None, "output": None}
     resource = receipt.get("resource") or {}
     if resource.get("status") in ("cancelled", "expired", "rejected") and receipt["process_result"] is None:
         return {
@@ -113,9 +126,11 @@ def _guarded_command(lease: GpuLease, root: Path, deadline: float) -> dict:
 
 
 class LocalJobRunner:
-    def __init__(self, directory: Path | None = None, *, gpu_lease: Callable[[JobSpec], GpuLease] | None = None):
+    def __init__(self, directory: Path | None = None, *, gpu_lease: Callable[[JobSpec], GpuLease] | None = None,
+                 stop_requested: Callable[[], bool] | None = None):
         self.directory = (directory or Path(".ergora/jobs")).absolute()
         self.gpu_lease = gpu_lease
+        self.stop_requested = stop_requested
 
     def submit(self, spec: JobSpec) -> JobHandle:
         if sys.platform != "linux" and os.name != "nt":
@@ -150,6 +165,14 @@ class LocalJobRunner:
             )
         root = self.directory / resource_name(spec.run_id, spec.job_id)
         root.mkdir(parents=True, exist_ok=False, mode=0o700)
+        command = spec.command
+        env = None
+        if spec.blackbox:
+            devices = lease.device_uuids if lease else ()
+            command, cwd, env = blackbox_command(spec, root, cwd, devices, deadline, self.stop_requested)
+            if lease is not None:
+                env["CUDA_VISIBLE_DEVICES"] = ",".join(lease.device_uuids)
+                lease = replace(lease, command=command, working_directory=cwd, environment=env)
         handle = JobHandle("local", spec.run_id, spec.job_id, uuid4().hex)
         if sys.platform == "linux":
             publish(root / "owner.json", processes.identity(os.getpid()))
@@ -158,10 +181,10 @@ class LocalJobRunner:
         def execute():
             try:
                 if lease is not None:
-                    result = _guarded_command(lease, root, deadline)
+                    result = _guarded_command(lease, root, deadline, handle.uid)
                     publish(root / "result.json", result)
                 else:
-                    request = {"command": spec.command, "cwd": str(cwd), "directory": str(root), "deadline": deadline}
+                    request = {"command": command, "env": env, "cwd": str(cwd), "directory": str(root), "deadline": deadline}
                     child = subprocess.run(
                         [sys.executable, "-m", "ergora.runtime.jobs.local_worker"],
                         input=json.dumps(request),
@@ -213,7 +236,7 @@ class LocalJobRunner:
                     )
             if not result_path.exists():
                 return observation
-        result = json.loads(result_path.read_bytes())
+        result = json.loads(retry_windows_sharing(result_path.read_bytes))
         return JobObservation(result["status"], result["returncode"], result.get("reason"))
 
     def cancel(self, handle: JobHandle) -> JobObservation:
@@ -224,9 +247,9 @@ class LocalJobRunner:
 
     def fetch_artifacts(self, handle: JobHandle) -> JobArtifacts:
         root = self._directory_for(handle)
-        result = json.loads((root / "result.json").read_bytes())
+        result = json.loads(retry_windows_sharing((root / "result.json").read_bytes))
         paths = [root / "result.json"]
-        paths.extend(root / name for name in ("gpu-request.json", "gpu-guard.json") if (root / name).exists())
+        paths.extend(root / name for name in ("gpu-request.json", "gpu-guard.json", "isolation.json") if (root / name).exists())
         if result["output"] is not None:
             output = Path(result["output"])
             paths.extend(output / name for name in ("stdout.txt", "stderr.txt"))
@@ -237,7 +260,8 @@ class LocalJobRunner:
             flags = (
                 os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
             )
-            with os.fdopen(os.open(path, flags), "rb") as stream:
+            descriptor = retry_windows_sharing(lambda p=path, f=flags: os.open(p, f))
+            with os.fdopen(descriptor, "rb") as stream:
                 if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                     raise ValueError("Local job artifact must be an ordinary file")
                 data = stream.read(_ARTIFACT_LIMIT + 1)

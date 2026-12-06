@@ -10,7 +10,45 @@
     "run_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
     "input_digest": {"$ref": "#/$defs/digest"},
     "instance": {"type": "string", "maxLength": 1100, "pattern": "^root(?:/[a-z0-9]+(?:-[a-z0-9]+)*)+$"},
-    "tools": {"const": ["list", "read"]},
+    "tools": {"enum": [["list", "read"], ["list", "query", "read"], ["grep", "list", "read"], ["grep", "list", "query", "read"]]},
+    "repo_view": {
+      "type": "object", "additionalProperties": false, "required": ["repository", "root", "commit", "paths", "files", "materialization_sha256"],
+      "properties": {
+        "repository": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "root": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "commit": {"type": "string", "pattern": "^[a-f0-9]{40}(?:[a-f0-9]{24})?$"},
+        "paths": {"type": ["array", "null"], "maxItems": 4096, "uniqueItems": true,
+                  "items": {"type": "string", "minLength": 1, "maxLength": 1024}},
+        "overlay": {"type": "object", "minProperties": 1, "maxProperties": 4096,
+                    "propertyNames": {"type": "string", "minLength": 1, "maxLength": 1024},
+                    "additionalProperties": {"type": "string", "pattern": "^[a-f0-9]{40}(?:[a-f0-9]{24})?$"}},
+        "overlay_sha256": {"$ref": "#/$defs/digest"},
+        "materialization_sha256": {"$ref": "#/$defs/digest"},
+        "files": {
+          "type": "object", "maxProperties": 4096,
+          "propertyNames": {"type": "string", "minLength": 1, "maxLength": 1024},
+          "additionalProperties": {
+            "type": "object", "additionalProperties": false, "required": ["size", "sha256"],
+            "properties": {
+              "size": {"type": "integer", "minimum": 0, "maximum": 134217728},
+              "sha256": {"$ref": "#/$defs/digest"}
+            }
+          }
+        }
+      }
+    },
+    "external_artifacts": {
+      "type": "object", "maxProperties": 32,
+      "propertyNames": {"type": "string", "minLength": 1, "maxLength": 1100},
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false, "required": ["handle", "grant_root", "block_table_dir"],
+        "properties": {
+          "handle": {"type": "object"},
+          "grant_root": {"type": "string", "minLength": 1, "maxLength": 4096},
+          "block_table_dir": {"type": "string", "minLength": 1, "maxLength": 4096}
+        }
+      }
+    },
     "inventory_root": {"type": "string", "minLength": 1, "maxLength": 4096},
     "files": {
       "type": "object", "maxProperties": 500,
@@ -36,6 +74,15 @@
       }
     }
   },
+  "allOf": [{
+    "if": {"required": ["external_artifacts"], "properties": {"external_artifacts": {"minProperties": 1}}},
+    "then": {"properties": {"tools": {"contains": {"const": "query"}}}},
+    "else": {"properties": {"tools": {"not": {"contains": {"const": "query"}}}}}
+  }, {
+    "if": {"required": ["repo_view"]},
+    "then": {"properties": {"tools": {"contains": {"const": "grep"}}}},
+    "else": {"properties": {"tools": {"not": {"contains": {"const": "grep"}}}}}
+  }],
   "if": {"properties": {"schema_version": {"const": 2}}},
   "then": {"required": ["inventory_root"], "properties": {"files": {"additionalProperties": {"required": ["relative_path"]}}}},
   "else": {"not": {"required": ["inventory_root"]}, "properties": {"files": {"additionalProperties": {"not": {"required": ["relative_path"]}}}}},

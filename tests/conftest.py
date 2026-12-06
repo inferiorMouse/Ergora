@@ -94,3 +94,22 @@ def native_correction_case(native_session_case):
 @pytest.fixture
 def review_manifest(tmp_path: Path):
     return make_review_manifest(tmp_path)
+
+
+@pytest.fixture
+def source_task_mcp(tmp_path, monkeypatch):
+    import shutil
+    import site
+    import sys
+    import venv
+
+    from ergora._paths import IMPORT_ROOT
+
+    # Exercise canonical -I -m startup with this checkout and the invoking interpreter's SDK.
+    interpreter = tmp_path / "interpreter"
+    venv.EnvBuilder(with_pip=False, symlinks=True).create(interpreter)
+    packages, = interpreter.glob("lib/python*/site-packages")
+    shutil.copytree(IMPORT_ROOT / "ergora", packages / "ergora", ignore=shutil.ignore_patterns("__pycache__"))
+    (packages / "dependencies.pth").write_text("\n".join(site.getsitepackages()) + "\n", encoding="utf-8", newline="\n")
+    monkeypatch.setattr(sys, "executable", str(interpreter / "bin/python"))
+    return interpreter

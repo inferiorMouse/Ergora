@@ -67,11 +67,26 @@ def _selection(request):
     return {"directory": spelling, "packet_sha256": request["packet_sha256"]}
 
 
-def prepare(state, project, revision, request):
-    selection = _selection(request)
+def packet_selection(directory: Path, *, packet_sha256: str) -> dict:
+    return _selection({"directory": str(directory), "packet_sha256": packet_sha256})
+
+
+def request_from_packet(directory: Path, *, packet_sha256: str) -> dict:
+    """Derive the analyzer's complete read request from an explicitly selected, verified packet."""
+    selection = packet_selection(directory, packet_sha256=packet_sha256)
+    _read_selection(selection)
+    return selection
+
+
+def _read_selection(selection):
     directory = Path(selection["directory"])
     check_input_path(directory / "packet.json", directory)
-    material = packets.read(directory, sha256=selection["packet_sha256"])
+    return packets.read(directory, sha256=selection["packet_sha256"])
+
+
+def prepare(state, project, revision, request):
+    selection = _selection(request)
+    material = _read_selection(selection)
     return {**selection, "head": material["packet"]["repository"]["head"]}
 
 
@@ -88,11 +103,14 @@ def _child_environment() -> dict[str, str]:
 
 
 def run(state, identity: dict, timeout: float, stop_requested, *, deadline: float):
-    if state.project(identity["project"])["revision"] != identity["project_revision"]:
+    project = state.project(identity["project"])
+    if project["revision"] != identity["project_revision"]:
         raise ValueError("Project revision changed before hotspot dispatch")
     operation_id = identity["operation_id"]
     intent = identity["intent"]
     operation = _operation(state, operation_id)
+    if operation.resolve().is_relative_to(Path(project["repo"]).resolve()):
+        raise ValueError("Hotspot output storage must be outside the target repository")
     operation.mkdir(parents=True, mode=0o700)
     write_atomic_bytes(operation / "intent.json", canonical_json_bytes(identity))
     argv = [sys.executable, "-I", "-B", "-c", _DRIVER, str(IMPORT_ROOT), intent["directory"], intent["packet_sha256"]]

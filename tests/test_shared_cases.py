@@ -271,3 +271,49 @@ def test_invalid_case_draft_is_rejected_before_library_mutation(library, tmp_pat
     with pytest.raises(ValueError, match=error):
         _publish(library, draft, 0)
     assert list(library.iterdir()) == []
+
+
+def test_lesson_publication_requires_review_and_recall_matches_both_scopes(library, tmp_path):
+    from datetime import UTC, datetime
+
+    from ergora.improvement import lessons
+
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    state = State(tmp_path / "state")
+    projects.create(state, "demo", repo)
+    scope = {"project": "demo", "repo_identity": "source", "commit": "c" * 40,
+             "applicability": {"platform": "linux", "workflow": "plan@1", "workload": "image"}}
+    source = {"uri": "runs/failure/stage-timing.json", "revision": "e" * 64}
+    card = {"category": "failure_signature", "error_signature": "schema-mismatch", "terminal_at": datetime.now(UTC).isoformat(),
+            "evidence_sha256": source["revision"], "repo_scope": scope, "run_id": "original", "statement": "Schema mismatch at exit."}
+    row = memory.record_lesson_card(state, "demo", card, source)
+    assert row is not None
+    draft = tmp_path / "lesson.md"
+    draft.write_text(shared_cases.lesson_draft(row), encoding="utf-8")
+    assert not list(library.iterdir())
+    published = _publish(library, draft, 0)["record"]
+    assert published["sources"] == [source] and published["expires_at"] == row["expires_at"]
+    assert published["aliases"] == ["failure_signature"] and published["error_signatures"] == ["schema-mismatch"]
+    facts = {"technology": "source", "project": "demo", "environment": "linux", "version": "c" * 40}
+    assert shared_cases.search(library, "schema-mismatch", facts=facts)["results"][0]["sha256"] == published["sha256"]
+    def recall(**override):
+        return lessons.recall_lessons(state, "demo", repo_scope={**scope, "shared_library": library, **override})["handles"]
+    assert len(recall()) == 1
+    memory.delete(state, "demo", row["id"], 1)
+    handle, = recall()
+    assert handle["sha256"] == published["sha256"] and handle["uri"].startswith("shared-case://")
+    assert not recall(commit="d" * 40) and not recall(applicability={"workflow": "plan@1", "platform": "linux"})
+    assert not recall(repo_identity="unrelated")
+
+    broad = {**card, "run_id": "second", "repo_scope": {**scope, "verified_across_commits": True,
+                                                        "applicability": {"workflow": "plan@1"}}}
+    other = memory.record_lesson_card(state, "demo", broad, source)
+    assert other is not None
+    draft.write_text(shared_cases.lesson_draft(other), encoding="utf-8")
+    _publish(library, draft, 0)
+    memory.delete(state, "demo", other["id"], 1)
+    assert not recall(commit="d" * 40)
+    handle, = recall(applicability={"workflow": "plan@1", "platform": "windows"})
+    assert handle["uri"].startswith("shared-case://" + other["id"])
+    assert not recall(commit="d" * 40, applicability={**scope["applicability"], "workload": "video"})

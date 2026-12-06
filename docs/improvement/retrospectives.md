@@ -2,6 +2,12 @@
 
 English · [简体中文](../zh-CN/improvement/retrospectives.md) · [Documentation](../README.md)
 
+## Local lessons at run boundaries
+
+At start, Autopilot queries local active lesson revisions for the selected project, commit and applicable workflow. It freezes up to three matching handles and the bundle digest alongside the rendered `historical-advisory` text. The 4,096-byte limit measures only that UTF-8 text. Each leaf receives workflow-wide cards and cards matching its admitted backend. Optional advice can be omitted to fit the compiled prompt. Empty recall adds no prompt text. Retrieval performs no remote sync. Reopening the run uses the frozen selection.
+
+Set `distill_lessons: true` in the profile to inspect a committed completion or failure after the run lock is released. To request inspection for an existing run, use `ergora workflow autopilot distill RUN_ID`. Verified contradictions, strict incumbent improvements and failures matched to original attempts can produce one local card. Ineligible or duplicate evidence returns `no-new-lesson` without a model call or a new card. Both the automatic hook and the explicit CLI command abstain on ambiguous process exits. An SDK caller can request synthesis by supplying a metered callback and the owner’s remaining observer allowance. Sharing a card remains a separate publication decision.
+
 ## Observe a completed run and verify a proposed workflow
 
 Select a settled Autopilot run, its installed root workflow bundle digest and a pinned `workflow-replay` suite. Supply a metered HTTPS inference endpoint and explicit shares of the original wall time and provider tokens. Both shares must be greater than zero and at most one. Observation and all replay arms share that allowance. The observer reads original receipts, prompts, resources and usage. It may propose one contiguous edit to declared instruction or Skill text, or add or remove one declared optional node.

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-specialist-measurement-review",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "Independent measurement and proposal-readiness review for the specialist training-optimization proposal graph.",
   "resources": [
     {
@@ -41,8 +41,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-measurement-reviewer",
-        "version": "2.0.7",
-        "digest": "523d578e9cdea84adef150f6a5aea30258f7b7a57bac85bc2bb2e3022b14e826"
+        "version": "2.0.8",
+        "digest": "c38ef9526a66801a053814aa0c81b302c056edacf66198c7325aec5c0a444f55"
       },
       "role": "reviewer",
       "depends_on": [],

@@ -13,6 +13,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any
 
+from ergora.autopilot._rounds import resolve_round_history
 from ergora.autopilot._types import MAX_RUN_STATE_BYTES, StartOptions
 from ergora.autopilot.profiles import FINAL_ACCEPT_GATE
 from ergora.definitions.workflows import has_owner_manifest_marker
@@ -136,15 +137,20 @@ def require_manual_final(gate: dict[str, str] | None) -> None:
         raise ValueError("Owner receipts require manual final acceptance after all leaves")
 
 
-def admit(home: Path, config: dict, leaves: list[dict], options: StartOptions) -> dict[str, Any] | None:
+def admit(home: Path, config: dict, leaves: list[dict], options: StartOptions, modes: dict) -> dict[str, Any] | None:
     """Admit the resolved Autopilot DAG and effective checkpoint policy before allocating a run."""
     if not options.owner_receipts:
         return None
-    if config["mode"] != "text-only" or options.leaf_runner is not None or options.clock is not None:
-        raise ValueError("Owner receipts require text-only mode with the native runner and clock")
+    if options.leaf_runner is not None or options.clock is not None:
+        raise ValueError("Owner receipts require the native runner and clock")
     require_manual_final(config["checkpoints"].get(FINAL_ACCEPT_GATE))
     for leaf in leaves:
-        if not leaf["readonly_safe"] and "capability" not in leaf:
+        if "capability" in leaf:
+            continue
+        mode = modes[leaf["path"]]
+        if mode not in ("text-only", "task-mcp"):
+            raise ValueError(f"Owner receipts require text-only or audited task-mcp for {leaf['path']}, got {mode}")
+        if not leaf["readonly_safe"]:
             raise ValueError(f"Owner receipts require readonly-safe leaves. Leaf {leaf['path']} requires workspace authorization")
     return admission_clock(home)
 
@@ -223,7 +229,7 @@ def _read_projection(control: Path, sequence: int, step: dict[str, Any], *, dura
         control, _projection_name(sequence, step["projection_sha256"]), MAX_RUN_STATE_BYTES, durable=durable,
     )
     if (
-        hashlib.sha256(raw).hexdigest() != step["projection_sha256"]
+        hashlib.sha256(raw).hexdigest() != step["projection_sha256"] or canonical_json_bytes(projection) + b"\n" != raw
         or projection.get("run_id") != step["run_id"] or projection.get("round") != step["round"]
     ):
         raise ValueError("Autopilot recovery projection differs from its committed owner receipt")
@@ -247,12 +253,14 @@ def current(control: Path) -> tuple[int, str, dict[str, Any]]:
 
 
 def history(control: Path) -> tuple[str, list[dict[str, Any]]]:
-    head, receipts, _ = _read_history(control)
+    sequence, head, step = current(control)
+    resolve_round_history(control.parent, step["snapshot"])
+    _, receipts, _ = _read_history(control, (sequence, head))
     return head, receipts
 
 
-def _read_history(control: Path) -> tuple[str, list[dict[str, Any]], int]:
-    sequence, head = _read_head(control)
+def _read_history(control: Path, start: tuple[int, str] | None = None) -> tuple[str, list[dict[str, Any]], int]:
+    sequence, head = _read_head(control) if start is None else start
     if sequence > _MAX_HISTORY_STEPS:
         raise ValueError("Autopilot owner history exceeds its step limit")
     step, size = _read_step(control, sequence, head, byte_limit=_MAX_HISTORY_BYTES)
@@ -292,7 +300,8 @@ def _verify_rounds(receipts: list[dict[str, Any]]) -> None:
 def _completed(run: dict[str, Any]) -> list[dict[str, Any]]:
     return [
         {"node": path, "round": node["completed_round"], "agent_run_id": node["last_run_id"],
-         "input_digest": node["last_input_digest"], "result_sha256": node["output_sha256"]}
+         "input_digest": node["last_input_digest"], "result_sha256": node["output_sha256"],
+         **({"grant_sha256": node["grant_sha256"]} if "grant_sha256" in node else {})}
         for path, node in sorted(run["node_states"].items()) if node["status"] == "completed"
     ]
 
@@ -485,11 +494,12 @@ def _never_committed(control: Path, head: str, attempts: list[dict[str, Any]]) -
     return used_bytes
 
 
-def _require_reservation_only(before: dict[str, Any], pending: dict[str, Any]) -> None:
+def _require_reservation_only(directory: Path, before: dict[str, Any], pending: dict[str, Any]) -> None:
     original = {key: value for key, value in before.items() if key not in _RESERVATION_FIELDS}
     retry = {key: value for key, value in pending.items() if key not in _RESERVATION_FIELDS}
     body = {key: value for key, value in pending.items() if key != "state_sha256"}
-    if original != retry or pending.get("state_sha256") != canonical_sha256(body):
+    if (canonical_sha256(resolve_round_history(directory, original)) != canonical_sha256(resolve_round_history(directory, retry))
+            or pending.get("state_sha256") != canonical_sha256(body)):
         raise ValueError("Uncommitted Autopilot reservation differs from the original policy or state identity")
 
 
@@ -528,7 +538,7 @@ def pending_reservation(run_dir: Path, run: dict[str, Any]) -> PendingReservatio
     if run["state_sha256"] != before["state_sha256"]:
         raise ValueError("Autopilot state changed before the original reservation could be recovered")
     snapshot = _read_projection(control, next_sequence, step, durable=True)
-    _require_reservation_only(before, snapshot)
+    _require_reservation_only(run_dir, before, snapshot)
     attempts = _leaf_records(step["original"].get("attempts"))
     history_bytes = (
         _never_committed(control, head, attempts)
@@ -546,6 +556,7 @@ def recommit_reservation(pending: PendingReservation) -> None:
     sequence = _reservation_sequence(pending)
     name = _step_name(sequence, pending.sha256)
     _require_history_room(sequence, pending.history_bytes + len(_read_bytes(pending.control, name, _MAX_STEP_BYTES)))
+    resolve_round_history(pending.control.parent, pending.snapshot)
     _publish_head(pending.control, sequence, pending.sha256)
     _retire_projections(pending.control, pending.projection_name)
 
@@ -580,6 +591,7 @@ def require_reserved(run_dir: Path, identity: dict[str, Any], *, manifest_digest
         or not requires_owner_receipts(run_dir)
     ):
         raise ValueError("Autopilot Agent dispatch differs from its original owner manifest")
+    resolve_round_history(run_dir, step["snapshot"])
     require_clock(step["snapshot"].get("owner_clock"))
     attempts = step["snapshot"]["in_flight_leaves"]
     if not any(all(item[key] == value for key, value in identity.items()) for item in attempts):
@@ -602,7 +614,7 @@ def _retained_attempts(active: dict[str, dict], selected: Any) -> dict[str, dict
     for receipt in _leaf_records(selected):
         path = receipt["node"]
         attempt = active.get(path)
-        if attempt is None or path in retained or any(
+        if attempt is None or path in retained or receipt.get("grant_sha256") != attempt.get("grant_sha256") or any(
             receipt[key] != attempt[key] for key in ("round", "agent_run_id", "input_digest")
         ):
             raise ValueError("Autopilot owner selection cites a leaf outside its original reservation")
@@ -676,9 +688,10 @@ def confirm_acceptance(run_dir: Path, run: dict[str, Any]) -> str | None:
         return None
     head, receipts = history(control)
     terminal = receipts[-1]
-    projection_sha = hashlib.sha256(canonical_json_bytes(run) + b"\n").hexdigest()
+    projection = _read_projection(control, terminal["sequence"], terminal)
+    verified = resolve_round_history(run_dir, projection)
     if (
-        terminal["change"] != "acceptance" or terminal["projection_sha256"] != projection_sha
+        terminal["change"] != "acceptance" or canonical_sha256(verified) != canonical_sha256(run)
         or receipts[0]["original"] != _opening_scope(run)
     ):
         raise ValueError("Autopilot handoff has no matching committed owner acceptance")
@@ -698,6 +711,7 @@ def require_ticket(run_dir, ticket):
             "agent_run_id": ticket.agent_run_id,
             "input_digest": ticket.input_digest,
             "window_deadline": ticket.window_deadline,
+            **({"grant_sha256": ticket.grant_sha256} if ticket.grant_sha256 else {}),
         },
         manifest_digest=ticket.owner_manifest_digest,
     )

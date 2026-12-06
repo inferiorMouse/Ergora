@@ -16,7 +16,7 @@ budget:
   wall_seconds: 1800
 ```
 
-`training-optimization-specialists`（`ergora-training-specialist-proposal@1.0.4`）是默认预设，用于并行瓶颈筛选。通过 `ergora workflow presets` 离线查看准确根版本与经校验的 `coverage`。
+`training-optimization-specialists`（`ergora-training-specialist-proposal@1.0.5`）是默认预设，用于并行瓶颈筛选。通过 `ergora workflow presets` 离线查看准确根版本与经校验的 `coverage`。
 
 如需针对已知瓶颈显式筛选领域子集，可配置顶层可选字段 `specialist_groups`（省略时默认运行全部 4 组），并可按需配合 `inputs.source_excerpts` 与 `inputs.carryover_blockers` 使用：
 
@@ -42,7 +42,7 @@ ergora workflow autopilot start --profile opt-train --goal "降低注意力层�
 ergora workflow autopilot start ./autopilot.yaml
 ```
 
-在本地 Linux 运行专家提案时，`--owner-receipts` 会记录原预留、修订保留的尝试与最终批准。使用精确的 `training-optimization-specialists` 预设、`text-only` 模式和人工终审。批准或修订时提供当前的 `--decision-id`。训练交接记录已提交的 owner head，正式执行仍需单独授权。
+在本地 Linux 运行专家提案时，`--owner-receipts` 会记录原预留、修订保留的尝试与最终批准。使用精确的 `training-optimization-specialists` 预设，只读叶节点采用 `text-only` 或经过审计的 `task-mcp` 模式，并保留人工终审。批准或修订时提供当前的 `--decision-id`。训练交接记录已提交的 owner head，正式执行仍需单独授权。
 
 ```bash
 ergora workflow autopilot start --profile opt-train --owner-receipts --no-advance
@@ -70,17 +70,27 @@ ergora workflow autopilot start --profile opt-train --evidence-file ./baseline.j
 ergora workflow autopilot start review.json --leaf-skill root/correctness=ergora-pretraining-reviewer
 ```
 
+运行 `ergora workflow presets` 或 `ergora project skill list PROJECT` 可查看所有内置共享 Skill 的 ID。
+
 配置文件和已保存的配置档都支持 `"leaf_skills": {"root/correctness": "ergora-pretraining-reviewer"}`。键为 Agent 叶节点的完整路径，值为单个 ID 或 ID 列表。可重复使用该命令行选项，向配置追加 Skill。每个叶节点按 ID 排序并去重后加载。
 
 每棵完整的 Skill 目录树在运行中只冻结一份。准入记录按叶节点列出 Skill ID、目录树摘要及相对于运行目录的路径。只有被选中的叶节点能在其读取授权内收到对应指令与附件句柄。文本模式及只读工具模式将附属文件内联到提示中，任务 MCP 模式通过 URI 提供读取。准入时检查完整提示的字节上限，推进和重试都会在派发前复核冻结目录树。独立导出包包含整个工作流，供操作者独立核验。后端仅接收所选叶节点的提示，任务 MCP 模式还会提供该叶获准读取的 URI。
 
 ### 运行专家基准测试
 
-将 `loop.feedback_node` 设为 `root/measurement/review`，指定指标、比较方向和目标。在 `loop.benchmark` 中冻结作业请求、初始候选、允许的候选摘要、基线、工作负载、质量判据、约束和单位。本地请求固定驱动文件的 SHA-256，Kubernetes 请求固定镜像摘要且重试次数为零。启动时传入匹配的 `--allow-tool job.local` 或 `--allow-tool job.k8s`，图中会增加一个 `root/benchmark` 工具节点。专家 Agent 叶节点保持只读权限。
+将 `loop.feedback_node` 设为 `root/measurement/review`，指定指标、比较方向和目标。在 `loop.benchmark` 中冻结作业请求、初始候选、允许的候选摘要、基线、工作负载、质量判据、约束和单位。本地请求固定驱动文件的 SHA-256。严格本地评分还要求通过 `executable_sha256` 固定可执行文件。Kubernetes 请求固定镜像摘要且重试次数为零。启动时传入匹配的 `--allow-tool job.local` 或 `--allow-tool job.k8s`，图中会增加一个 `root/benchmark` 工具节点。专家 Agent 叶节点保持只读权限。
 
-每个测量轮次结束时，检查点读取成功作业的原始输出，按配对样本的候选列重算均值。只有独立评审、质量判据、评分窗口和相对初始基线的漂移检查均通过，且指标严格改善，才更新当前最优候选。基线漂移容差默认为零。
+每个测量轮次结束时，检查点读取成功作业的原始输出，按配对样本的候选列重算均值。只有独立评审、质量判据、评分窗口和相对初始基线的漂移检查均通过，且指标严格改善，才更新当前最优候选。基线漂移容差默认为零。严格黑盒评分还要求挑战者提交官方证据，对冻结的比较对象交错测量 8 至 128 对有效样本，且不启用性能剖析。配对自助法 95% 区间的下界必须严格高于冻结的改进阈值。授权要求等价性检查时，还须提供独立的等价性证据。
 
 连续两轮改善不足 1% 且距目标超过 10%，或连续两轮因同一资源限制发生内存不足，会触发停滞判定。若已显式授权诊断，可在剩余预算内使用下一个普通轮次运行微基准，超时为 180–300 秒。诊断证明的物理界限必须适用于冻结约束下的所有候选。当设计与独立评审均佐证该界限时，状态与已验收的交接包将 `loop_stop_reason` 记为 `ceiling_reached`，并在 `decision_card` 中记录当前最优候选、物理瓶颈及可能放宽的约束。
+
+## 冻结文件与仓库检查
+
+自动驾驶先为任务文本、任务文件、源码摘录和证据预留内联空间，再按声明顺序处理 `inputs.context_files`。文件原始大小不超过 65,536 字节且内联总量不超过 262,144 字节时，完整文件保留在提示中。内联内容必须是有效的 UTF-8 且不含 NUL 字符，否则准入失败。超过单文件或累计额度的文件以字节流原样存入本次运行的制品目录，可包含任意字节。继承的读取授权覆盖该工作区路径的叶节点收到虚拟 URI 和摘要，原文件删除后仍能分页读取或查询原始字节。未显式指定的模式可解析为 `task-mcp`。若显式模式或后端不兼容，准入会指出受影响的叶节点。
+
+检查已提交的源码时，将 `inputs.repo_view.commit` 设为完整 Git 提交 OID，可在 `inputs.repo_view.paths` 中列出相对路径。任务 MCP 叶节点须继承 `workspace` 读取授权。准入记录含提交和实际模式。宿主一次性固化普通 Git 文件，叶节点可列举、读取和搜索冻结树。工作树中未提交的改动不在视图中。已准入的 `review.hotspots` 节点可以直接使用核验后的 `--review-packet DIR`。命令作业仍须提供选定的请求、shell 权限和 `--allow-tool`。
+
+只读任务与私有暂存区内的探索沿用原有轮次和时间授权。命令工具声明写入、网络访问或共享导出时，运行会在派发前展示所选动作。批准时须提供显示的 `--decision-id`。运行时间耗尽后只能中止。循环轮次用尽，或已用诊断额度后再次核实停滞时，运行暂停等待最终决策。继续执行需要新授权。显式人工关卡、独立评审和基于所有者回执的人工终审仍然适用。
 
 ## 2. 默认全自动、受控并发、超时语义与可插拔检查点
 
@@ -89,10 +99,9 @@ ergora workflow autopilot start review.json --leaf-skill root/correctness=ergora
 - 所有只读 DAG 叶节点默认自动流转（`default_gate: auto`），底层通过冻结清单（`prepare-manifest`）与逐叶冻结输入包（`prepare-from-manifest`）执行，并通过 `agent_runs.inspect_run` 校验原结构化结果与 SHA-256 回执后，将上游正文证据传递给后继叶节点。
 - 彼此无依赖且已就绪的 DAG 分支可在 `budget.max_concurrency` 上限内并行推进（同时受冻结图依赖边与祖先并发配额约束）。
 - 执行模式支持 `text-only`（默认）、`task-mcp` 和 `readonly-tools`。使用 `readonly-tools` 时，每个叶都须获得整个 `workspace` 的读取授权，并选择具备原生只读检查工具的后端。
-- 叶节点超时明确区分**无输出超时**与**硬时长上限**：
-  - 提案预设默认空闲超时为 600 秒，审查预设为 1,200 秒。有输出活动时重新计算空闲时间。
-  - `budget.leaf_timeout_seconds` 为可选的显式单叶硬上限，用于在你希望无论是否有持续输出都限制单叶总耗时时启用。
-  - 上述两者始终受限于整图剩余的 `budget.wall_seconds` 预算。
+- 叶节点输出会重置空闲计时器。提案叶节点的默认空闲超时为 600 秒。正交审查叶节点的默认空闲超时为 1,200 秒，硬时限为 3,600 秒。按已安装工作流标识启动或将其嵌为子模板时同样生效。
+- 可在 `routing.node_overrides` 中分别设置 `leaf_timeout_seconds` 与 `inactivity_timeout_seconds`。每个字段依次取叶节点、最近的祖先覆盖项、显式运行预算、所属工作流默认值及全局默认值。祖先条目只接受超时字段。例如，`root/review` 可设定子树的空闲时限，`root/review/correctness` 可另设硬时限。显式设置 10 至 86,400 秒的 `budget.wall_seconds` 后，显式叶节点与空闲时限可延长到该授权值。超过 3,600 秒的原生自动驾驶派发需要 Linux 同次启动时钟，将已预留的截止时间绑定到原尝试、轮次、叶节点和已准备的输入。省略运行时间授权时，显式字段的上限仍为 3,600 秒。节点的两个时限均来自显式设置时，空闲时限不得超过硬时限。
+- 查看 `admission.resolved_timeouts` 可得知每个叶节点的时限与来源。派发时还受整图剩余运行时间及作业原始授权时限的约束。同轮重试沿用原始截止时间。作业工具在提交时执行自身时限与剩余运行配额。它们没有流式输出活动接口，准入阶段会拒绝对这类工具指定节点级空闲时限。
 - 审查叶节点默认采用 `review_requirement: required`（必需）。只有必需审查者给出 `request-changes` 才会触发自动修订。若尚未达到 `budget.max_rounds`，Autopilot 将审查意见带入下一轮。
 - 启用 `auto_accept: true` 时，必须至少有一位 `required` 审查者，且每位必需审查者都须明确给出 `approve`。`advisory`（建议性）结论供操作者参考，不触发自动修订，也不阻止自动验收。交接时仍须核验冻结清单中每位审查者的回执，包括建议性审查者。
 - 所有叶节点完成后默认停在最终验收门禁 `final_accept`（`status: awaiting_acceptance`），生成结构化 `acceptance_report` 供操作者最终确认。
@@ -129,7 +138,7 @@ inputs:
 
 ## 3. 查看状态、实时流式进度、决策、调整检查点与停止
 
-每次在人工检查点暂停时，Autopilot 都会生成携带唯一 `decision_id`（防止重复或过期提交）和可选过期时间（`checkpoint_ttl_seconds`）的待决策卡片。叶派发、周期耗时心跳、并行分支状态、检查点暂停与终态回执等结构化事件均会持续写入 `events.jsonl`，并通过 `events` 接口、CLI 实时流式输出与 TUI 实时面板展示：
+每次在人工检查点暂停时，Autopilot 都会生成携带唯一 `decision_id`和可选过期时间（`checkpoint_ttl_seconds`）的待决策卡片。聊天审批绑定到所显示的标识。由所有者回执支持的决策和外部动作决策要求提供该标识。普通命令行决策可省略标识；提供时会拒绝发给其他卡片的决策。叶派发、周期耗时心跳、并行分支状态、检查点暂停与终态回执等结构化事件均会持续写入 `events.jsonl`，并通过 `events` 接口、CLI 实时流式输出与 TUI 实时面板展示：
 
 ```bash
 # 查看运行状态、待决策卡片与各叶节点原回执（可附带最近事件）
@@ -177,7 +186,9 @@ ergora workflow autopilot chat --session sup-opt --profile opt-train -m "启动 
 
 在 `ergora ui terminal` 中，同一套持久化监管者会话同时支撑 `/autopilot <指令>` 命令、运行期间的 TUI 实时状态面板刷新，以及 `/goal` 目标锁定契约的跨重启持久化（通过 `--resume SESSION_ID` 自动恢复）。
 
-常用监管者对话指令包括：`配置列表` / `profiles`、`使用配置 <名>` / `use profile <name>`、`读取配置 <路径>` / `load config <path>`、`保存配置 <名>` / `save profile <name>`、`启动 [目标]` / `start [goal]`、`继续` / `advance`、`需要我决策` / `status`、`在 <节点> 前暂停` / `pause [before|after] <node>`、`自动 <节点>` / `auto <node>`、`同意 [备注]` / `approve [note]`、`修改 <意见>` / `revise <note>`、`停止 [原因]` / `stop [reason]`、`取消 [原因]` / `abort [reason]`。
+常用监管者对话指令包括：`配置列表` / `profiles`、`使用配置 <名>` / `use profile <name>`、`读取配置 <路径>` / `load config <path>`、`保存配置 <名>` / `save profile <name>`、`启动 [目标]` / `start [goal]`、`继续` / `advance`、`需要我决策` / `status`、`在 <节点> 前暂停` / `pause [before|after] <node>`、`自动 <节点>` / `auto <node>`、`同意 <decision_id> [备注]` / `approve <decision_id> [note]`、`修改 <意见>` / `revise <note>`、`停止 [原因]` / `stop [reason]`、`取消 [原因]` / `abort [reason]`。
+
+要通过编辑检查点放行当前待决卡片，请在命令末尾加上卡片显示的决策 ID，例如 `自动 flow/map <decision_id>`。调整未来的检查点可省略该参数。
 
 ## 5. Web 控制台 Autopilot 看板
 
@@ -185,7 +196,7 @@ ergora workflow autopilot chat --session sup-opt --profile opt-train -m "启动 
 
 - **配置档、运行列表与实时详情**：管理已保存配置档（`/api/autopilot/profiles`），按项目启动或浏览 Autopilot 运行记录（`GET` / `POST /api/autopilot/runs`），并查看节点进度、并行分支状态与叶节点回执（`GET /api/autopilot/runs/{run_id}`）。
 - **检查点审批卡片**：当运行暂停在叶节点检查点或 `final_accept` 时，界面展示带精确 `decision_id` CAS 校验的待决策卡片，支持一键提交 `approve`、`revise` 与 `abort`（`POST /api/autopilot/runs/{run_id}/decide`）。
-- **运行中无阻塞控制**：继续推进待推进运行（`POST /api/autopilot/runs/{run_id}/advance`）、按原运行身份动态切换叶节点或 `final_accept` 的 `human` / `auto` 检查点（`POST /api/autopilot/runs/{run_id}/checkpoint`），或在不阻塞运行中叶进程的情况下立即触发人工 `STOP`（`POST /api/autopilot/runs/{run_id}/stop`）。
+- **运行中无阻塞控制**：继续推进待推进运行（`POST /api/autopilot/runs/{run_id}/advance`）、按原运行身份动态切换叶节点或 `final_accept` 的 `human` / `auto` 检查点（`POST /api/autopilot/runs/{run_id}/checkpoint`），或在不阻塞运行中叶进程的情况下立即触发人工 `STOP`（`POST /api/autopilot/runs/{run_id}/stop`）。 向 advance 端点提交 `{"retry_failed":true}` 可重试符合条件的失败叶节点。
 - **监管者对话面板**：直接在浏览器中与中英双语持久化监管者交互（`GET /api/autopilot/sessions`、`POST /api/autopilot/chat`），与 CLI 及 TUI 共享同一会话与运行状态。
 
 所有写入类 `/api/autopilot/*` 请求均沿用控制台同源校验与 `X-Ergora-Request: 1` 安全护栏。
@@ -224,10 +235,10 @@ CLI 使用以下 `ergora.autopilot.handoff` API。
 ## 7. 安全与权限边界
 
 - **配置与指标零密钥**：严禁在配置文件、已保存配置档或挂载的实测指标中写入密钥字段（如 `api_key`、`token`、`secret`、`password`、`authorization`）；同时拒绝 YAML 锚点/别名、非 JSON 原生类型、`NaN` / `Infinity` 非有限数值与符号链接路径。
-- **上下文文件限仓内读取**：`inputs.task_file` 与 `inputs.context_files` 必须为仓库内普通相对路径，禁止 `..` 越界与中间符号链接，并受单文件（`64 KiB`）与总计（`256 KiB`）大小限制。
+- **上下文文件限仓内读取**：`inputs.task_file` 与 `inputs.context_files` 必须为仓库内普通相对路径，禁止 `..` 越界与中间符号链接。内联材料的上限为每文件 64 KiB、总计 256 KiB。获准读取的上下文超出内联限额时使用本次运行的制品句柄。
 - **绝不静默扩权**：Autopilot 仅执行只读叶准入（`text-only`、`task-mcp` 或 `readonly-tools`）。遇到申请工作区 `write`、`shell` 或 `network` 权限的叶节点时会自动 fail-closed（`workspace_handoff_required`），此时可中止运行，通过项目自身的开发流程取得工作区授权。获授权的作业工具可以执行冻结的请求。包含`choose-agent`、`verify-evidence` 或 `verify-fixed-check` 节点的图会在启动前拒收，需改用 `ergora workflow run`。
 - **交接权限**。导出包记录 `execution_authorized: false`。接收项目依据自己的授权运行基准作业或候选检查。
-- **预算与超时硬约束**：Autopilot 与模板监管者均不能绕过冻结的 `budget.wall_seconds`、`budget.inactivity_timeout_seconds`、`budget.leaf_timeout_seconds`、`budget.max_concurrency`、`budget.max_rounds` 与 `budget.checkpoint_ttl_seconds` 上限。
+- Autopilot 与模板监管者执行冻结的逐叶超时、整图运行时间、并发、轮数和检查点有效期限制。
 - **运行中无阻塞控制与失联恢复**：`stop` 与 `checkpoint` 均在推进锁之外立即登记控制意图，不会被正在运行的叶进程阻塞；`stop` 通过 `stop_requested` 通知底层回收子进程（`stopping` → `stopped`）并永久禁止再次推进。每次派发后端前，Autopilot 会先持久化具体 `agent_run_id` 与 `input_digest`（`status: dispatched`）；若驱动进程异常失联，后续 `advance` 仅只读核验该原尝试，在状态未明时保留 `needs_reconciliation`，绝不盲目重复拉起第二个后端进程。
 
 [有界轮次、作业授权与指标反馈](../training/controllers.md)
@@ -236,6 +247,6 @@ CLI 使用以下 `ergora.autopilot.handoff` API。
 
 在 `routing.node_overrides` 中按编译后的叶路径设置覆盖项。例如 `root/review: {backend: codex, model: YOUR_MODEL_ID}` 指定该叶的后端与模型。路径取自展开后的工作流，所选后端须支持该模型。
 
-对于运行类型为 `review-leaves` 的预设，默认运行时限为 3,600 秒，空闲超时为 1,200 秒，轮数上限为一轮。使用 `ergora workflow autopilot start CONFIG --review-packet DIR`，其中目录须包含 `packet.json`。它是 `ergora run review prepare` 的输出目录，或 `ergora run review collect` 输出下的 `material/` 子目录。自动驾驶核验材料包摘要，并在上下文容量限制内冻结需求、证据与差异（每个文件 64 KiB，总计 256 KiB）。未改动的上下文文件按路径列出。
+对于运行类型为 `review-leaves` 的预设，默认运行时限为 3,600 秒，空闲超时为 1,200 秒，轮数上限为一轮。使用 `ergora workflow autopilot start CONFIG --review-packet DIR`，其中目录须包含 `packet.json`。它是 `ergora run review prepare` 的输出目录，或 `ergora run review collect` 输出下的 `material/` 子目录。自动驾驶核验材料包摘要，并在上下文容量限制内冻结需求、证据与差异（每个文件 64 KiB，总计 256 KiB）。系统还冻结每个选定的未改动上下文文件的正文，并在索引中记录路径、修订、SHA-256 和附件名。计算上下文预算时应计入这些正文。
 
 只读 Agent 叶节点失败后，使用 `ergora workflow autopilot advance RUN_ID --retry-failed` 在原预算内重试符合条件的叶节点，并复用已核验的完成节点。部分完成的审查仍为未完成。

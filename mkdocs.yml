@@ -141,7 +141,7 @@ plugins:
             Project Memory: 项目记忆
             Retrospectives: 复盘与文档修正
             Skills & Evaluation: Skill 评估与优化
-            Research & Schedules: 有界研究与定时调度
+            Source Research: 有界来源调研
             Console, TUI & Operations: 控制台、TUI 与运维
             Interactive TUI & Themes: 交互式 TUI、快捷键与主题
             Autopilot: 配置化 Autopilot
@@ -230,7 +230,7 @@ nav:
           - Project Memory: improvement/memory.md
           - Retrospectives: improvement/retrospectives.md
           - Skills & Evaluation: improvement/skills-and-evaluation.md
-          - Research & Schedules: improvement/research-and-schedules.md
+          - Source Research: improvement/research.md
       - Console, TUI & Operations:
           - Interactive TUI & Themes: operations/tui-and-themes.md
           - Autopilot: operations/autopilot.md

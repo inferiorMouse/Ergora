@@ -17,12 +17,15 @@ Its source digest pins both physical operands and their applicability.
 from __future__ import annotations
 
 import hashlib
+import math
+import random
 import re
 import statistics
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from ergora.agents import job_tool
 from ergora.autopilot.experiment_cards import validate_ceiling
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256, decode_record, read_raw
 
@@ -70,7 +73,7 @@ def _positive(value):
 def validate_grant(rule):
     grant = rule["benchmark"]
     fields = {"capability", "request", "seed", "candidates", "baseline", "workload", "oracle", "unit", "constraints"}
-    if (not isinstance(grant, dict) or not fields <= grant.keys() <= fields | {"diagnostic", "driver_sha256", "driver_arg", "baseline_relative_tolerance"}
+    if (not isinstance(grant, dict) or not fields <= grant.keys() <= fields | {"diagnostic", "driver_sha256", "driver_arg", "baseline_relative_tolerance", "min_relative_improvement", "parity_oracle_sha256", "parity_verifier", "comparison_ref"}
             or len(canonical_json_bytes(grant)) > _LIMIT or rule["feedback_node"] != REVIEW
             or not _positive(rule["target"]) or not _name(rule["metric"]) or not _name(grant["unit"])):
         raise ValueError("Invalid specialist benchmark grant or metric")
@@ -88,7 +91,32 @@ def validate_grant(rule):
     req = grant["request"]
     if not isinstance(req, dict) or not isinstance(req.get("command"), list):
         raise ValueError("Benchmark requires an operator-selected literal job request")
+    if job_tool.is_blackbox(req) and not _strict(grant):
+        raise ValueError("A black-box benchmark requires a pre-run strict scoring grant")
+    if req.get("authority") == "exploratory":
+        raise ValueError("Official benchmark scoring requires official Job authority")
+    threshold = grant.get("min_relative_improvement", 0)
+    if type(threshold) not in (int, float) or not 0 <= threshold < 1:
+        raise ValueError("Benchmark min_relative_improvement must be a finite fraction in [0, 1)")
+    if "parity_oracle_sha256" in grant and not _digest(grant["parity_oracle_sha256"]):
+        raise ValueError("Invalid frozen parity oracle digest")
+    if "comparison_ref" in grant and (not _strict(grant) or not _digest(grant["comparison_ref"])):
+        raise ValueError("A comparison reference requires a strict grant and a pinned digest")
+    if "parity_verifier" in grant:
+        verifier = grant["parity_verifier"]
+        if ("parity_oracle_sha256" not in grant or not isinstance(verifier, dict)
+                or verifier.keys() != {"cases_sha256", "tolerances", "outputs"} or not _digest(verifier["cases_sha256"])
+                or not _errors(verifier["tolerances"]) or not isinstance(verifier["outputs"], dict)
+                or verifier["outputs"].keys() - set(grant["candidates"])):
+            raise ValueError("Invalid independent parity verifier grant")
+        for selected in verifier["outputs"].values():
+            if (not isinstance(selected, dict) or selected.keys() != {"operation_id", "name", "sha256"}
+                    or not isinstance(selected["operation_id"], str) or not re.fullmatch("[a-f0-9]{32}", selected["operation_id"])
+                    or not isinstance(selected["name"], str) or not selected["name"] or not _digest(selected["sha256"])):
+                raise ValueError("Invalid independent parity output selection")
     if grant["capability"] == "job.local":
+        if _strict(grant) and not _digest(req.get("executable_sha256")):
+            raise ValueError("Strict local scoring requires a pinned executable")
         cmd = req["command"]
         index = grant.get("driver_arg", 0)
         if (not _digest(grant.get("driver_sha256")) or type(index) is not int or not 0 <= index < len(cmd)
@@ -135,6 +163,41 @@ def seed_reference(rule, seed):
             "seed_receipt": seed["receipt"]}
 
 
+def _strict(grant):
+    return "min_relative_improvement" in grant or "parity_oracle_sha256" in grant
+
+
+def _errors(values):
+    return (isinstance(values, dict) and bool(values) and all(isinstance(k, str) and k and type(v) in (float, int)
+            and 0 <= v < math.inf for k, v in values.items()))
+
+
+def paired_bootstrap(pairs, direction: str, comparison_ref: str, min_relative_improvement: float) -> dict:
+    """Sum both columns with fsum. The binary64 lower bound must strictly exceed the frozen threshold."""
+    if (direction not in ("at_least", "at_most") or not _digest(comparison_ref)
+            or type(min_relative_improvement) not in (float, int) or not 0 <= min_relative_improvement < 1
+            or not isinstance(pairs, list | tuple) or not 8 <= len(pairs) <= 128
+            or any(not isinstance(p, list | tuple) or len(p) != 2 or not all(_positive(v) for v in p) for p in pairs)):
+        raise ValueError("Strict timing requires 8 to 128 positive paired blocks, a comparator, direction and threshold")
+    digest = canonical_sha256(pairs)
+    rng = random.Random(int(digest, 16))
+    sign = 1 if direction == "at_least" else -1
+    n = len(pairs)
+
+    def effect(sample):
+        ref = math.fsum(p[0] for p in sample)
+        candidate = math.fsum(p[1] for p in sample)
+        relative = sign * (candidate - ref) / ref
+        if not math.isfinite(relative):
+            raise ValueError("Strict timing produced a non-finite relative effect")
+        return relative
+
+    effects = sorted(effect([pairs[int(rng.random() * n)] for _ in range(n)]) for _ in range(4096))
+    return {"method": "paired_bootstrap_percentile_95_v1", "pair_digest": digest, "sample_count": n,
+            "point_effect": effect(pairs), "ci_low": effects[102], "ci_high": effects[3993], "direction": direction,
+            "comparison_ref": comparison_ref, "min_relative_improvement": min_relative_improvement}
+
+
 def data_argument(rule, previous):
     grant = rule["benchmark"]
     if previous and not previous["next_candidate"]:
@@ -146,6 +209,15 @@ def data_argument(rule, previous):
     if candidate not in grant["candidates"]:
         raise ValueError("Candidate differs from the benchmark grant")
     argument = {k: grant[k] for k in ("baseline", "workload", "oracle", "constraints", "unit")}
+    if _strict(grant):
+        incumbent = previous["current_best"]["candidate"] if previous and previous["current_best"] else grant["baseline"]
+        # An optional pre-run pin qualifies the initial challenger. A promoted
+        # incumbent supplies its own committed identity to every later round.
+        ref = grant.get("comparison_ref", incumbent) if previous and incumbent == grant["seed"] else incumbent
+        argument.update(comparison_ref=ref,
+                        timing="unprofiled_interleaved_blocks", min_relative_improvement=grant.get("min_relative_improvement", .01))
+        if "parity_oracle_sha256" in grant:
+            argument["parity_oracle_sha256"] = grant["parity_oracle_sha256"]
     return {**argument, "candidate": candidate, "metric": rule["metric"], "target": rule["target"],
             "mode": "diagnostic" if diagnostic else "trial",
             **({"diagnostic": grant["diagnostic"]} if diagnostic else {})}
@@ -157,9 +229,14 @@ def effective_binding(binding, rule, argument):
     if req != grant["request"] or binding["capability"] != grant["capability"]:
         raise ValueError("Benchmark request differs from the frozen operator selection")
     cmd = req["command"]
-    if binding["capability"] == "job.local":
+    changes: dict = {}
+    if _strict(grant):
+        changes.update(kind="blackbox_node/v1", authority=req.get("authority", "official"))
+        if binding["capability"] == "job.local":
+            changes.update(driver_arg=grant.get("driver_arg", 0), driver_sha256=grant["driver_sha256"])
+    elif binding["capability"] == "job.local":
         cmd = [sys.executable, "-I", "-c", _LOCAL_DRIVER, str(grant.get("driver_arg", 0)), grant["driver_sha256"], *cmd]
-    changes = {"command": [*cmd, canonical_json_bytes(argument).decode()]}
+    changes["command"] = [*cmd, canonical_json_bytes(argument).decode()]
     if argument["mode"] == "diagnostic":
         changes["timeout_seconds"] = grant["diagnostic"]["timeout_seconds"]
     request = {**req, **changes}
@@ -196,7 +273,15 @@ def measurement(record, result):
     payload = decode_record(raw)
     if canonical_sha256(payload.get("parameters")) != canonical_sha256(record["parameters"]):
         raise ValueError("Effective parameters differ from the frozen benchmark selection")
-    return {"trial": payload, "receipt": digest, "job": handle["uid"], "stream": name,
+    evidence = {}
+    if job_tool.is_blackbox(intent) or "authority" in result:
+        identity = job_tool.blackbox_identity(record)
+        if (result.get("kind") != "blackbox_node/v1" or result.get("authority") != intent.get("authority", "official")
+                or result.get("attempt_sha256") != canonical_sha256(identity)):
+            raise ValueError("Benchmark lacks its host-bound Job authority")
+        evidence = {"authority": result["authority"], "attempt_sha256": result["attempt_sha256"],
+                    "measurement_mode": record["parameters"]["mode"], "parity_evidence": record.get("parity_evidence")}
+    return {**evidence, "trial": payload, "receipt": digest, "job": handle["uid"], "stream": name,
             "operation_id": record["operation_id"], "job_output_sha256": canonical_sha256(result)}
 
 
@@ -413,8 +498,6 @@ class RoundReview:
 
 
 def _baseline_comparison(rule, trial, previous, score):
-    if previous and trial.get("window_sha256") and previous.get("window_sha256") not in (None, trial["window_sha256"]):
-        raise ValueError("Benchmark scoring window changed")
     baseline = statistics.mean(pair[0] for pair in trial["paired_samples"]) if score is not None else None
     reference = previous["reference_baseline"] if previous else baseline
     tolerance = rule["benchmark"].get("baseline_relative_tolerance", 0)
@@ -422,25 +505,96 @@ def _baseline_comparison(rule, trial, previous, score):
     return baseline, reference, comparable
 
 
+def _parity_matches(grant, params, observed):
+    if "parity_oracle_sha256" not in grant:
+        return True
+    verifier = grant.get("parity_verifier", {})
+    selected = verifier.get("outputs", {}).get(params["candidate"])
+    evidence = observed.get("parity_evidence")
+    if (not selected or not isinstance(evidence, dict) or evidence.get("operation_id") != selected["operation_id"]
+            or evidence["operation_id"] == observed["operation_id"] or evidence.get("authority") != "official"
+            or evidence.get("sha256") != selected["sha256"] or observed["trial"].get("parity_receipt_sha256") != selected["sha256"]):
+        return False
+    receipt = evidence["receipt"]
+    expected = {"candidate": params["candidate"], "baseline": params["baseline"], "workload": params["workload"],
+                "oracle_sha256": grant["parity_oracle_sha256"], "cases_sha256": verifier["cases_sha256"],
+                "tolerances": verifier["tolerances"]}
+    errors = receipt.get("observed_errors")
+    return (receipt.get("passed") is True and all(receipt.get(k) == v for k, v in expected.items())
+            and _errors(errors) and errors.keys() == verifier["tolerances"].keys()
+            and all(v <= verifier["tolerances"][k] for k, v in errors.items()))
+
+
+def _strict_comparison(rule, params, observed, old):
+    # The approved timing driver attests to acquisition order, block IDs and profiling state.
+    trial = observed["trial"]
+    if not _parity_matches(rule["benchmark"], params, observed):
+        return "parity_failed", None
+    if (observed.get("measurement_mode") != "trial" or trial.get("profiled") is not False
+            or trial.get("interleaved") is not True):
+        return "insufficient_evidence", None
+    ref = params["comparison_ref"]
+    if ref != (old["candidate"] if old else params["baseline"]):
+        return "comparison_mismatch", None
+    baseline = trial["paired_samples"]
+    pairs = baseline if ref == params["baseline"] else trial.get("comparison_pairs")
+    ids = trial.get("block_ids")
+    if (not isinstance(pairs, list) or not 1 <= len(pairs) == len(baseline) <= 128
+            or not isinstance(ids, list) or len(ids) != len(pairs)
+            or not all(type(i) in (str, int) and i != "" for i in ids) or len(set(ids)) != len(ids)
+            or any(not isinstance(p, list) or len(p) != 2 or not all(_positive(v) for v in p)
+                   or p[1] != b[1] for p, b in zip(pairs, baseline, strict=True))):
+        return "insufficient_evidence", None
+    if len(pairs) < 8:
+        return "insufficient_evidence", {"method": "paired_bootstrap_percentile_95_v1", "pair_digest": canonical_sha256(pairs),
+                "sample_count": len(pairs), "direction": rule["comparison"], "comparison_ref": ref,
+                "min_relative_improvement": params["min_relative_improvement"], "point_effect": None, "ci_low": None, "ci_high": None}
+    ci = paired_bootstrap(pairs, rule["comparison"], ref, params["min_relative_improvement"])
+    return ("seed" if not old else "improved" if params["candidate"] != ref and ci["ci_low"] > params["min_relative_improvement"]
+            else "no_material_improvement"), ci
+
+
 def verdict(rule, number, previous, observed, responses: RoundReview):
     trial = observed["trial"]
     params = data_argument(rule, previous)
     if trial.get("parameters") != params:
         raise ValueError("Benchmark measurement differs from the committed candidate")
-    score = _trial(observed)
+    strict = _strict(rule["benchmark"])
+    ineligible = None
+    if observed.get("authority") == "exploratory":
+        ineligible = "exploratory_rejected"
+    elif strict and (observed.get("authority") != "official" or not _digest(observed.get("attempt_sha256"))):
+        ineligible = "unbound_job"
+    elif previous and trial.get("window_sha256") and previous.get("window_sha256") not in (None, trial["window_sha256"]):
+        if not strict:
+            raise ValueError("Benchmark scoring window changed")
+        ineligible = "window_mismatch"
+    elif strict and trial.get("disposition") == "measured":
+        if trial.get("quality_passed") is not True:
+            ineligible = "quality_failed"
+        elif not isinstance(trial.get("paired_samples"), list) or not 1 <= len(trial["paired_samples"]) <= 128:
+            ineligible = "insufficient_evidence"
+    score = None if ineligible else _trial(observed)
     baseline, reference, comparable = _baseline_comparison(rule, trial, previous, score)
     old = previous["current_best"] if previous else None
     diagnostic = params["mode"] == "diagnostic"
-    rejection, error, card = responses.assess(rule, observed, old, score, comparable)
+    rejection, error, card = (ineligible, None, None) if ineligible else responses.assess(rule, observed, old, score, comparable)
     trusted = rejection is None
     direction = 1 if rule["comparison"] == "at_least" else -1
     gain = None
     best = old
     reason = trial["disposition"]
+    ci = None
     if rejection:
         reason = rejection
     elif score is not None and not comparable:
         reason = "baseline_drift"
+    elif strict and score is not None and not diagnostic:
+        reason, ci = _strict_comparison(rule, params, observed, old)
+        if ci and old:
+            gain = ci["point_effect"]
+        if reason in ("seed", "improved"):
+            best = {"candidate": params["candidate"], "value": score, "unit": params["unit"], "receipt": observed["receipt"]}
     elif score is not None and not diagnostic:
         if old:
             gain = direction * (score - old["value"]) / old["value"]
@@ -469,9 +623,15 @@ def verdict(rule, number, previous, observed, responses: RoundReview):
                       "falsification_condition": condition, "status": reason})
         rows.append({"card_id": card_id, "observed_metric": observation, "window": observed["receipt"], "stop_reason": reason,
                      "hardware_bound": trial.get("wall", "unavailable")})
-    return {"current_best": best, "reason": reason, "value": score, "receipt": observed["receipt"], "job": observed["job"],
+    window = trial.get("window_sha256") or (previous or {}).get("window_sha256")
+    if ineligible:
+        window = (previous or {}).get("window_sha256")
+    strict_fields = {"paired_bootstrap": ci, "authority": observed.get("authority"),
+                     "comparison_ref": params.get("comparison_ref"), "min_relative_improvement": params.get("min_relative_improvement"),
+                     "parity_receipt_sha256": (observed.get("parity_evidence") or {}).get("sha256")} if strict else {}
+    return {**strict_fields, "current_best": best, "reason": reason, "value": score, "receipt": observed["receipt"], "job": observed["job"],
             "operation_id": observed["operation_id"], "stream": observed["stream"], "job_output_sha256": observed["job_output_sha256"],
-            "window_sha256": trial.get("window_sha256") or (previous or {}).get("window_sha256"),
+            "window_sha256": window,
             "reference_baseline": reference, "baseline": baseline, "slow": slow, "wall": wall, "stall": stall, "decision_card": card,
             "next_candidate": responses.design["candidate"] if trusted and not card else None,
             "experiment_cards": cards, "falsified_constraints": rows, **({"review_error": error} if error else {})}

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ergora.agents import workflow_tools
 from ergora.autopilot import (
     _agent_receipts,
     _events,
@@ -19,6 +20,8 @@ from ergora.autopilot import (
     tool_nodes,
 )
 from ergora.autopilot._types import (
+    AutopilotConflictError,
+    CheckpointOptions,
     ClockFn,
     EventCallback,
     ExecContext,
@@ -73,6 +76,26 @@ def gate_for_leaf(run: dict[str, Any], leaf_path: str) -> dict[str, str]:
     if specific is not None:
         return specific
     return {"mode": run["config"]["default_gate"], "when": "before"}
+
+
+def external_action(run: dict, leaf: dict) -> bool:
+    binding = run.get("admission", {}).get("tool_bindings", {}).get(leaf["path"])
+    if not binding or workflow_tools.is_read_only_analyzer(binding["capability"]):
+        return False
+    permissions = leaf["permissions"]
+    return bool(permissions["write"] or permissions["network"] or binding["intent"].get("shared_export"))
+
+
+def action_digest(record: dict) -> str:
+    return canonical_sha256({key: value for key, value in record.items() if key != "operation_id"})
+
+
+def require_action_approval(run: dict, leaf: dict, record: dict) -> None:
+    if external_action(run, leaf) and not any(
+        entry["node"] == leaf["path"] and entry["round"] == run["round"] and entry["action"] == "approve"
+        and entry.get("action_sha256") == action_digest(record) for entry in reversed(run["decision_history"])
+    ):
+        raise ValueError(f"{leaf['path']}: external action differs from the approved request")
 
 
 def needs_before_checkpoint(run: dict[str, Any], leaf: dict[str, Any], nstate: dict[str, Any]) -> bool:
@@ -248,6 +271,23 @@ def expire_if_past_deadline(
     return True
 
 
+def _archive_round(run: dict, *, revised_node: str | None = None) -> None:
+    entry = {
+        "round": run["round"], "partial": revised_node is not None, "completed_at": now(),
+        "node_states": {path: dict(node) for path, node in run["node_states"].items()},
+    }
+    if revised_node is not None:
+        entry["revised_node"] = revised_node
+    elif "loop_feedback" in run:
+        entry["loop_feedback"] = run["loop_feedback"]
+    for field in ("benchmark_sha256", "artifact_handles"):
+        if field in run:
+            entry[field] = run.pop(field)
+    if run.get("advisory_blocker_handoffs"):
+        entry["advisory_blocker_handoffs"] = [dict(item) for item in run["advisory_blocker_handoffs"]]
+    run["round_history"].append(entry)
+
+
 def begin_next_round(
     run: dict[str, Any],
     *,
@@ -256,19 +296,7 @@ def begin_next_round(
     carryover_blockers: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     carried = _select_carryover_blockers(run, carryover_blockers)
-    history_entry: dict[str, Any] = {
-        "round": run["round"],
-        "partial": False,
-        "completed_at": now(),
-        "node_states": {k: dict(v) for k, v in run["node_states"].items()},
-    }
-    if "benchmark_sha256" in run:
-        history_entry["benchmark_sha256"] = run.pop("benchmark_sha256")
-    if "loop_feedback" in run:
-        history_entry["loop_feedback"] = run["loop_feedback"]
-    if run.get("advisory_blocker_handoffs"):
-        history_entry["advisory_blocker_handoffs"] = [dict(item) for item in run["advisory_blocker_handoffs"]]
-    run["round_history"].append(history_entry)
+    _archive_round(run)
     run["round"] += 1
     run["cursor"] = 0
     run["acceptance_report"] = None
@@ -319,10 +347,10 @@ def _benchmark_verdict(state, run, leaves, previous):
     result = benchmark.verdict(rule, run["round"], previous, observed, responses)
     loop = LoopNode(run["config"]["budget"]["max_rounds"], rule["metric"], rule["comparison"], rule["target"])
     best = result["current_best"]
-    if result["reason"] in ("metric_mismatch", "review_rejected"):
-        reason = result["reason"]
-    elif result["decision_card"]:
+    if result["decision_card"]:
         reason = "ceiling_reached"
+    elif result["next_candidate"] is None:
+        reason = result["reason"]
     elif not best:
         reason = "no_incumbent"
     else:
@@ -348,7 +376,7 @@ def verify_benchmark_history(state, directory, run):
         raise ValueError("Benchmark history is incomplete")
     if run["status"] in ("completed", "awaiting_acceptance") and "benchmark_sha256" not in run:
         raise ValueError("Benchmark final status lacks a committed verdict")
-    previous = _replay_benchmark_rounds(state, directory, run)
+    previous = _replay_benchmark_rounds(state, directory, _store.resolve_round_history(directory, run))
     if previous and (canonical_sha256(run.get("current_best")) != canonical_sha256(previous["current_best"])
                      or run.get("decision_card") != previous["decision_card"]
                      or run.get("committed_loop_round", previous["round"]) != previous["round"]
@@ -368,7 +396,7 @@ def _replay_benchmark_rounds(state, directory, run):
             raise ValueError("Benchmark round order changed")
         saved = decode_record(read_raw(path, 65_536)) if unpublished else benchmark.read_round(directory, run, number)
         expected, _ = _benchmark_verdict(state, {**run, **snapshot}, run["leaves"], previous)
-        _schedule_diagnostic(run["config"]["loop"], expected, saved["available_seconds"])
+        _schedule_diagnostic(run, expected, saved["available_seconds"], previous)
         if canonical_sha256(saved) != canonical_sha256(expected):
             raise ValueError("Benchmark history differs from its original job and decision receipts")
         if snapshot is not run and saved["decision"] != "continue":
@@ -378,12 +406,19 @@ def _replay_benchmark_rounds(state, directory, run):
     return previous
 
 
-def _schedule_diagnostic(rule, verdict, available):
-    diag = rule["benchmark"].get("diagnostic")
+def _schedule_diagnostic(run, verdict, available, previous):
+    diag = run["config"]["loop"]["benchmark"].get("diagnostic")
+    limit = run["admission"].get("diagnostic_rounds")
     verdict["available_seconds"] = available
-    verdict["next_diagnostic"] = bool(verdict["stall"] and diag and available >= 180 and verdict["decision"] == "continue")
+    spent = limit is not None and previous and (previous["next_diagnostic"] or previous.get("diagnostic_spent"))
+    if spent:
+        verdict["diagnostic_spent"] = True
+    verdict["next_diagnostic"] = bool(verdict["stall"] and not spent and diag and limit != 0
+                                      and available >= 180 and verdict["decision"] == "continue")
     if verdict["stall"] and not verdict["next_diagnostic"]:
         verdict["missing_evidence"] = "Diagnostic authorization, time or rounds exhausted"
+        if limit is not None and verdict["decision"] == "continue":
+            verdict.update(decision="recurring_stall", next_candidate=None)
 
 
 def _commit_benchmark(ctx, run, leaves):
@@ -399,7 +434,7 @@ def _commit_benchmark(ctx, run, leaves):
     if path.exists():
         saved = decode_record(read_raw(path, 65_536))
         available = saved["available_seconds"]
-    _schedule_diagnostic(rule, verdict, max(0, int(available)))
+    _schedule_diagnostic(run, verdict, max(0, int(available)), previous)
     seed = benchmark.read_round(ctx.run_dir, run, 1) if previous else verdict
     write_immutable_record(path, verdict)
     run["benchmark_sha256"] = canonical_sha256(verdict)
@@ -440,6 +475,12 @@ def _round_decision(ctx, run, leaves, report, rejected):
     return decision, carried
 
 
+def _end_failed_round(ctx, run, reason):
+    run.update(status="failed", stop_reason=reason, finished_at=now())
+    _events.append_event(ctx.run_dir, "run_failed", {"reason": reason}, on_event=ctx.on_event)
+    return _store.save_run_state(ctx.run_dir, run)
+
+
 def finish_round_or_loop(ctx: ExecContext, run: dict[str, Any]) -> dict[str, Any]:
     """Persist a new auto-revision round or the final acceptance state."""
     leaves = _store.bind_frozen_review_requirements(ctx.run_dir, run, complete=True)
@@ -452,13 +493,12 @@ def finish_round_or_loop(ctx: ExecContext, run: dict[str, Any]) -> dict[str, Any
         return finalize_stopped(ctx.run_dir, run, stop, on_event=ctx.on_event)
     try:
         decision, carried = _round_decision(ctx, run, leaves, report, bool(rejected))
-        if decision in ("review_rejected", "metric_mismatch", "no_incumbent"):
-            detail = run["loop_feedback"].get("review_error")
-            raise ValueError(f"{decision}: {detail}" if detail else decision)
     except (OSError, ValueError, RecursionError) as error:
-        run.update(status="failed", stop_reason=f"Invalid loop feedback: {error}", finished_at=now())
-        _events.append_event(ctx.run_dir, "run_failed", {"reason": run["stop_reason"]}, on_event=ctx.on_event)
-        return _store.save_run_state(ctx.run_dir, run)
+        return _end_failed_round(ctx, run, f"Invalid loop feedback: {error}")
+    if ("benchmark" in run["config"].get("loop", {}) and decision not in
+            {"continue", "target", "max_rounds", "ceiling_reached", "recurring_stall"}):
+        detail = run["loop_feedback"].get("review_error")
+        return _end_failed_round(ctx, run, f"{decision}: {detail}" if detail else decision)
     rule = run["config"].get("loop")
     if decision == "continue":
         notes = "; ".join(f"{row['short_node']}: {row['summary']}" for row in report["leaf_results"] if row["short_node"] in rejected)
@@ -470,7 +510,10 @@ def finish_round_or_loop(ctx: ExecContext, run: dict[str, Any]) -> dict[str, Any
     final_gate = run["checkpoints"].get(profiles.FINAL_ACCEPT_GATE, {"mode": "human", "when": "after"})
     run["acceptance_report"] = report
     adoption_blocked = evidence_trust is not None and not evidence_trust["measured_adoption_eligible"]
-    if final_gate["mode"] == "human" or rejected or not report["all_reviews_approved"] or adoption_blocked:
+    if decision in ("max_rounds", "recurring_stall"):
+        run["loop_stop_reason"] = decision
+    if (final_gate["mode"] == "human" or rejected or not report["all_reviews_approved"] or adoption_blocked
+            or decision in ("max_rounds", "recurring_stall")):
         _pause_final_acceptance(ctx, run, report, rejected=bool(rejected), evidence_trust=evidence_trust)
         return _store.save_run_state(ctx.run_dir, run)
     run["status"] = "completed"
@@ -501,6 +544,10 @@ def _final_acceptance_reason_and_options(
     if evidence_trust is not None and not report["all_reviews_approved"]:
         reason = "Measured-adoption acceptance requires independent reviewer approval."
         return reason, (["abort"] if at_max else ["revise", "abort"])
+    if run.get("loop_stop_reason") == "recurring_stall":
+        return "Verified stall. Diagnostic authorization or time is exhausted. Further work needs a fresh grant.", ["approve", "abort"]
+    if run.get("loop_stop_reason") == "max_rounds" and not rejected:
+        return "Round budget exhausted. Review the completed evidence. Further work needs a fresh grant.", ["approve", "abort"]
     if rejected:
         reason = "Independent review requested changes and max_rounds was reached; operator decision required."
     elif not report["all_reviews_approved"]:
@@ -580,6 +627,12 @@ def pause_at_leaf(
             "development workflow before executing that leaf."
         )
         options = ["abort"]
+    elif kind == "budget_exhausted":
+        summary = f"{run['stop_reason']}. Further work requires a fresh wall grant."
+        options = ["abort"]
+    elif kind == "external_action":
+        summary = f"Approve the external action by {leaf['path']} for round {run['round']}."
+        options = ["approve", "abort"]
     elif phase == "before":
         summary = f"Human checkpoint before node {leaf['short_path']} (role={leaf['role']}, round {run['round']})."
         options = ["approve", "revise", "abort"]
@@ -588,6 +641,11 @@ def pause_at_leaf(
         options = ["approve", "abort"] if run["round"] >= run["config"]["budget"]["max_rounds"] else ["approve", "revise", "abort"]
     expires_epoch, expires_iso = checkpoint_expiry(run, ctx.clock)
     decision_id = new_decision_id(run, leaf["path"], phase)
+    action_fields = {}
+    if kind == "external_action":
+        action = tool_nodes.request(ctx.state, run, leaf, decision_id)
+        action_fields = {"action": action["binding"]["request"], "action_sha256": action_digest(action)}
+        decision_id = canonical_sha256([decision_id, action_fields["action_sha256"]])[:16]
     if phase == "after" and "benchmark" in run["config"].get("loop", {}):
         options = [v for v in options if v != "revise"]
     run["pending_decision"] = {
@@ -600,6 +658,7 @@ def pause_at_leaf(
         "role": leaf["role"],
         "summary": summary,
         "verdict": nstate.get("verdict"),
+        **action_fields,
         "agent_run_id": nstate.get("last_run_id"),
         "input_digest": nstate.get("last_input_digest"),
         "expires_at": expires_iso,
@@ -683,7 +742,7 @@ def _approve_node_checkpoint(ctx: ExecContext, run: dict) -> None:
 
 
 def release_pending_checkpoint_if_unblocked(
-    ctx: ExecContext, run: dict[str, Any], canonical: str, spec: dict[str, str],
+    ctx: ExecContext, run: dict[str, Any], canonical: str, spec: dict[str, str], edit: CheckpointOptions,
 ) -> bool:
     leaves = _store.bind_frozen_review_requirements(ctx.run_dir, run, complete=canonical == profiles.FINAL_ACCEPT_GATE)
     pending = run.get("pending_decision")
@@ -694,14 +753,23 @@ def release_pending_checkpoint_if_unblocked(
         or checkpoint_still_gates_pending(pending, spec)
     ):
         return False
+    def require_release_id():
+        if edit.require_release_id and edit.expected_decision_id != pending["decision_id"]:
+            raise AutopilotConflictError(
+                f"Review the current decision card and append its decision_id {pending['decision_id']} to the edit"
+            )
+
     if pending["kind"] == "node_checkpoint":
+        require_release_id()
         _approve_node_checkpoint(ctx, run)
         return True
     evidence_trust = _store.evaluate_run_evidence_trust(run)
     report = build_acceptance_report(ctx, run, leaves, evidence_trust=evidence_trust)
     run["acceptance_report"] = report
     adoption_blocked = evidence_trust is not None and not evidence_trust["measured_adoption_eligible"]
-    if report["all_reviews_approved"] and not adoption_blocked:
+    exhausted = run.get("loop_stop_reason") in ("max_rounds", "recurring_stall")
+    if report["all_reviews_approved"] and not adoption_blocked and not exhausted:
+        require_release_id()
         run["pending_decision"] = None
         run["status"] = "running"
         return True
@@ -789,6 +857,12 @@ def apply_node_decision(ctx: ExecContext, run: dict, request: DecisionRequest) -
     nstate = run["node_states"][target_path]
     note = request.note
     if request.action == "approve":
+        if pending["kind"] == "external_action":
+            leaf = next(item for item in run["leaves"] if item["path"] == target_path)
+            tool_nodes.verify_grant(ctx.run_dir, run)
+            action = tool_nodes.request(ctx.state, run, leaf, pending["decision_id"])
+            if action_digest(action) != pending["action_sha256"] or action["binding"]["request"] != pending["action"]:
+                raise ValueError("External action differs from the displayed decision")
         _approve_node_checkpoint(ctx, run)
         if note is not None:
             run["feedback_notes"].append({"round": run["round"], "source": "operator-checkpoint", "note": note})
@@ -804,16 +878,7 @@ def apply_node_decision(ctx: ExecContext, run: dict, request: DecisionRequest) -
         if run["round"] >= run["config"]["budget"]["max_rounds"]:
             raise ValueError("Cannot re-run node after revision: budget.max_rounds reached")
         carried = _select_carryover_blockers(run, request.carryover_blockers)
-        history_entry: dict[str, Any] = {
-            "round": run["round"],
-            "partial": True,
-            "revised_node": pending["short_node"],
-            "completed_at": now(),
-            "node_states": {k: dict(v) for k, v in run["node_states"].items()},
-        }
-        if run.get("advisory_blocker_handoffs"):
-            history_entry["advisory_blocker_handoffs"] = [dict(item) for item in run["advisory_blocker_handoffs"]]
-        run["round_history"].append(history_entry)
+        _archive_round(run, revised_node=pending["short_node"])
         run["round"] += 1
         run["acceptance_report"] = None
         run["advisory_blocker_handoffs"] = carried
@@ -841,6 +906,10 @@ def _apply_transition(ctx: ExecContext, run: dict, request: DecisionRequest) -> 
         run["pending_decision"] = None
         run["finished_at"] = now()
         return "run_aborted", {"reason": run["stop_reason"], "round": run["round"]}
+    if run["pending_decision"]["kind"] == "budget_exhausted":
+        raise ValueError("Further execution requires a fresh wall grant")
+    if run["pending_decision"]["kind"] == "external_action" and request.action != "approve":
+        raise ValueError("The external action requires approval of the displayed decision ID")
     if run["pending_decision"]["kind"] == "workspace_handoff_required":
         raise ValueError("Abort this Autopilot run. The leaf requires formal workspace authorization through the project's development workflow.")
     if final:
@@ -857,6 +926,8 @@ def apply_decision(ctx: ExecContext, run: dict, request: DecisionRequest) -> dic
         "node": pending["node"], "short_node": pending["short_node"], "phase": pending["phase"],
         "round": run["round"], "note": request.note, "carryover_blockers": list(request.carryover_blockers),
     }
+    if "action_sha256" in pending:
+        entry["action_sha256"] = pending["action_sha256"]
     event = _apply_transition(ctx, run, request)
     planned: list[dict[str, Any]] = [{"event": "decision_recorded"}]
     if event is not None:

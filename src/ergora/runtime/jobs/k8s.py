@@ -7,7 +7,7 @@ import re
 import subprocess
 import tempfile
 import time
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ergora.runtime.jobs.contract import JobArtifacts, JobHandle, JobObservation, JobSpec, resource_name
@@ -30,16 +30,22 @@ def _labels(run_id: str, job_id: str) -> dict[str, str]:
     return {"ergora.io/run-id": run_id, "ergora.io/job-id": job_id}
 
 
+def _verifier_command(command) -> list[str]:
+    # Kubelet substitutes $(VAR) and reduces $$ to $. Neither proves an exact literal argv.
+    if any(re.search(r"\$\$|\$\([^)]*\)", arg) for arg in command):
+        raise ValueError("Kubernetes verifier command requires literal arguments without kubelet expansion")
+    return list(command)
+
+
 def render_manifest(spec: JobSpec, namespace: str = "default") -> dict:
     _namespace(namespace)
     if not isinstance(spec.image, str) or len(spec.image) > 512 or not re.fullmatch(_IMAGE, spec.image, re.ASCII):
         raise ValueError("Kubernetes Job requires a valid container image reference")
     labels = _labels(spec.run_id, spec.job_id)
-    # Kubernetes expands $(VAR) in command arguments. Escape dollars for literal argv.
     container: dict[str, Any] = {
         "name": "job",
         "image": spec.image,
-        "command": [s.replace("$", "$$") for s in spec.command],
+        "command": _verifier_command(spec.command) if spec.blackbox else [s.replace("$", "$$") for s in spec.command],
     }
     if spec.working_directory is not None:
         if not PurePosixPath(spec.working_directory).is_absolute():
@@ -48,6 +54,30 @@ def render_manifest(spec: JobSpec, namespace: str = "default") -> dict:
     if spec.gpu_count:
         quantity = {"nvidia.com/gpu": str(spec.gpu_count)}
         container["resources"] = {"limits": quantity.copy(), "requests": quantity}
+    pod: dict = {"restartPolicy": "Never", "containers": [container]}
+    if spec.blackbox:
+        if "@sha256:" not in spec.image:
+            raise ValueError("A black-box Kubernetes Job requires a digest-pinned image")
+        if any(x is not None for x in (spec.isolation, spec.env_allowlist, spec.executable_sha256, spec.driver_sha256)):
+            raise ValueError("Kubernetes cannot enforce local executable, environment or isolation policies")
+        if spec.declared_outputs and spec.shared_export is None:
+            raise ValueError("Kubernetes declared outputs require a shared export volume bound to the Job UID")
+        if spec.shared_export is not None and spec.backoff_limit:
+            raise ValueError("Kubernetes shared output requires zero retries")
+        if spec.shared_export is not None:
+            export = spec.shared_export
+            if (not isinstance(export, dict) or export.keys() != {"claim", "host_root"}
+                    or not isinstance(export["claim"], str) or not re.fullmatch(_DNS_LABEL, export["claim"])
+                    or not isinstance(export["host_root"], str) or not Path(export["host_root"]).is_absolute()
+                    or ".." in Path(export["host_root"]).parts):
+                raise ValueError("Shared export requires a PVC claim and its absolute host root")
+            mount = "/ergora/outputs"
+            pod["volumes"] = [{"name": "export", "persistentVolumeClaim": {"claimName": export["claim"]}}]
+            container["env"] = [
+                {"name": "JOB_UID", "valueFrom": {"fieldRef": {"fieldPath": "metadata.labels['batch.kubernetes.io/controller-uid']"}}},
+                {"name": "ERGORA_OUTPUT_DIR", "value": mount},
+            ]
+            container["volumeMounts"] = [{"name": "export", "mountPath": mount, "subPathExpr": "$(JOB_UID)"}]
     return {
         "apiVersion": "batch/v1",
         "kind": "Job",
@@ -57,7 +87,7 @@ def render_manifest(spec: JobSpec, namespace: str = "default") -> dict:
             "activeDeadlineSeconds": spec.timeout_seconds,
             "template": {
                 "metadata": {"labels": labels.copy()},
-                "spec": {"restartPolicy": "Never", "containers": [container]},
+                "spec": pod,
             },
         },
     }
@@ -85,6 +115,55 @@ def _controller_label(job: dict, uid: str) -> str:
         if labels.get(key) == uid:
             return key
     raise ValueError("Kubernetes Job lacks a controller selector bound to its UID")
+
+
+def _owned_pods(snapshot: dict, handle: JobHandle) -> list[dict]:
+    items = snapshot.get("items")
+    if not isinstance(items, list) or len(items) > 32 or snapshot.get("metadata", {}).get("continue"):
+        raise ValueError("Kubernetes Pod inventory is incomplete or exceeds capacity")
+    for pod in items:
+        meta = pod["metadata"]
+        name = meta["name"]
+        if (
+            not isinstance(name, str)
+            or len(name) > 253
+            or not all(re.fullmatch(_DNS_LABEL, s) for s in name.split("."))
+            or meta.get("namespace") != handle.namespace
+            or not meta.get("uid")
+            or not any(
+                owner.get("controller") is True and owner.get("kind") == "Job" and owner.get("uid") == handle.uid
+                for owner in meta.get("ownerReferences", [])
+            )
+        ):
+            raise ValueError("Pod differs from the original Kubernetes Job")
+    return items
+
+
+def verified_image_digest(snapshot: dict, handle: JobHandle, image: str, command: list[str]) -> str:
+    """Bind the granted verifier to the successful container in the retained Pod inventory."""
+    _, separator, digest = image.rpartition("@sha256:")
+    if not separator or not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise ValueError("Kubernetes Job requires a digest-pinned verifier image")
+    try:
+        succeeded = [pod for pod in _owned_pods(snapshot, handle) if pod.get("status", {}).get("phase") == "Succeeded"]
+    except (AttributeError, KeyError, TypeError) as error:
+        raise ValueError("Invalid Kubernetes Pod inventory") from error
+    expected_command = _verifier_command(command)
+    if not succeeded or not all(_matches_container(pod, image, expected_command, digest) for pod in succeeded):
+        raise ValueError("Successful Kubernetes Pod execution differs from its verifier grant")
+    return digest
+
+
+def _matches_container(pod: dict, image: str, command: list[str], digest: str) -> bool:
+    match pod:
+        case {"spec": {"containers": [{"name": "job"} as container]} as spec,
+              "status": {"containerStatuses": [{"name": "job", "imageID": str(image_id),
+                                                "state": {"terminated": {"exitCode": code}}}]}}:
+            return (container.get("image") == image and container.get("command") == command
+                    and container.get("args", []) == [] and spec.get("initContainers", []) == []
+                    and spec.get("ephemeralContainers", []) == [] and type(code) is int and code == 0
+                    and image_id.endswith("@sha256:" + digest))
+    return False
 
 
 def _observation(job: dict) -> JobObservation:
@@ -173,25 +252,7 @@ class KubernetesJobRunner:
         selector = f"{handle.controller_label}={handle.uid}"
         raw = self._command([*self._args(handle.context), "get", "pods", "-l", selector, "-o", "json"])
         snapshot = json.loads(raw)
-        items = snapshot["items"]
-        if not isinstance(items, list) or len(items) > 32 or snapshot.get("metadata", {}).get("continue"):
-            raise ValueError("Kubernetes Pod inventory is incomplete or exceeds capacity")
-        for pod in items:
-            meta = pod["metadata"]
-            name = meta["name"]
-            if (
-                not isinstance(name, str)
-                or len(name) > 253
-                or not all(re.fullmatch(_DNS_LABEL, s) for s in name.split("."))
-                or meta.get("namespace") != self.namespace
-                or not meta.get("uid")
-                or not any(
-                    owner.get("controller") is True and owner.get("kind") == "Job" and owner.get("uid") == handle.uid
-                    for owner in meta.get("ownerReferences", [])
-                )
-            ):
-                raise ValueError("Pod differs from the original Kubernetes Job")
-        return raw, items
+        return raw, _owned_pods(snapshot, handle)
 
     def _absent(self, handle: JobHandle, *, cancellation_requested: bool = False) -> JobObservation:
         if not cancellation_requested and handle not in self._deleting:

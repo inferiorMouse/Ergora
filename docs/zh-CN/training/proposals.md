@@ -9,10 +9,10 @@
 ## 记忆、Skill 与来源
 
 - 将经核验的项目约定保存为带出处和修订号的记忆。`ergora run agent run --recall QUERY` 会把选中的项目记忆作为可核验观察传入。
-- 将操作性知识保存在标准 Skill 目录中。手动编写或由 GEPA 生成候选后，须在固定的 `train / validation / holdout` 切分上评估正确性、报告成本与泛化边界，再显式采用。这只优化文本资产，不更新模型权重。
-- 可为明确的官方文档或论文来源配置有界 URL 观察；内容变化会生成待审阅提案。Temporal Schedule 可持久触发，默认暂停，且每次调用拥有独立预算。
+- 将操作性知识保存在标准 Skill 目录中。导入候选后，须在固定的 `train / validation / holdout` 切分上评估正确性、报告成本与泛化边界，再显式采用。这只优化文本资产，不更新模型权重。
+- 可为明确的官方文档或论文来源配置有界 URL 观察；内容变化会生成待审阅提案。
 
-JSON 输入输出与采用流程见[Skill 评价](../improvement/skills-and-evaluation.md)、[记忆与 ReMe](../improvement/memory.md)以及[调研与调度](../improvement/research-and-schedules.md)。基础[安装](../install/linux.md)、[控制台操作](../operations/console.md)与[备份恢复](../operations/backup-recovery.md)由各自独立指南负责。
+JSON 输入输出与采用流程见[Skill 评价](../improvement/skills-and-evaluation.md)、[记忆与 ReMe](../improvement/memory.md)以及[来源调研](../improvement/research.md)。基础[安装](../install/linux.md)、[控制台操作](../operations/console.md)与[备份恢复](../operations/backup-recovery.md)由各自独立指南负责。
 
 ## 集成专长 Agent
 
@@ -24,7 +24,7 @@ JSON 输入输出与采用流程见[Skill 评价](../improvement/skills-and-eval
 
 ## 可选实验专家提案
 
-安装 `training-optimization-specialists` 可运行只读的七叶四级提案图。运行时探针后并行筛选四个领域，随后进行跨域综合与独立测量审查。见[领域及叶节点](specialists.md)。设计专家 `ergora-experiment-designer@2.1.6` 与测量审查者 `ergora-measurement-reviewer@2.0.7` 保留定义中的实际后端与强度要求。
+安装 `training-optimization-specialists` 可运行只读的七叶四级提案图。运行时探针后并行筛选四个领域，随后进行跨域综合与独立测量审查。见[领域及叶节点](specialists.md)。设计专家 `ergora-experiment-designer@2.1.7` 与测量审查者 `ergora-measurement-reviewer@2.0.8` 保留定义中的实际后端与强度要求。
 
 为每项改动记录源码或测量依据、不变量、预算、停止条件和回退步骤。明确标出缺失的测量。
 
@@ -54,7 +54,7 @@ ergora workflow run-input my-project ./flow-map-input --backend codex \
 
 ```bash
 ergora workflow install-preset training-optimization-specialists
-ergora workflow prepare-manifest ergora-training-specialist-proposal 1.0.4 \
+ergora workflow prepare-manifest ergora-training-specialist-proposal 1.0.5 \
   --grant ./proposal-grant.json --directory ./proposal-manifest
 ergora workflow run PROJECT ./proposal-manifest --manifest-digest MANIFEST_SHA256 \
   --inputs ./proposal-inputs.json --directory ./original-proposal-run \

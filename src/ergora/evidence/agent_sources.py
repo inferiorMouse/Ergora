@@ -6,8 +6,6 @@ material and never publishes a record, starts a process or constructs State.
 """
 from __future__ import annotations
 
-import hashlib
-import json
 import os
 import stat
 from pathlib import Path
@@ -15,6 +13,7 @@ from typing import TYPE_CHECKING
 
 from ergora.configuration import validation as contracts
 from ergora.definitions.bundles import parse_json
+from ergora.identity import canonical_json_bytes, sha256_bytes
 from ergora.storage.assets import is_link
 
 if TYPE_CHECKING:
@@ -118,14 +117,14 @@ def session_id(value, label='Session ID'):
 
 
 def encode(value):
-    raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('utf-8')
+    raw = canonical_json_bytes(value)
     if len(raw) > PACKET_BYTES:
         raise ValueError(f'Complete encoded session packet exceeds {PACKET_BYTES} bytes; it was not truncated')
     return raw
 
 
 def sha(value):
-    return hashlib.sha256(encode(value)).hexdigest()
+    return sha256_bytes(encode(value))
 
 
 def sync_directory_chain(directory):
@@ -189,7 +188,7 @@ def request(state, project_id: str, run_id: str) -> dict:
             or original.get('submitted') != document.get('submitted')):
         raise ValueError('Native source differs from its original request/submission')
     prompt = original.get('prompt')
-    if not isinstance(prompt, str) or hashlib.sha256(prompt.encode('utf-8')).hexdigest() != document.get('prompt_sha256'):
+    if not isinstance(prompt, str) or sha256_bytes(prompt.encode('utf-8')) != document.get('prompt_sha256'):
         raise ValueError('Native effective prompt differs from its original identity')
     return {'document': document, 'request': original, 'request_sha256': document['request_sha256'],
             'prompt_sha256': document['prompt_sha256']}
@@ -210,7 +209,7 @@ def result(state, project_id: str, run_id: str) -> dict:
     if original['schema'] is not None:
         raise ValueError('Automatic correction suggestions require an ordinary plaintext native result')
     raw = artifact(state.root / 'runs' / run_id, 'result.txt', 8_388_608, confirm_durable=True)
-    if hashlib.sha256(raw).hexdigest() != final.get('result_sha256'):
+    if sha256_bytes(raw) != final.get('result_sha256'):
         raise ValueError('Native result differs from its original complete bytes')
     raw.decode('utf-8')
     return {**source, 'final': final, 'result': raw, 'result_sha256': final['result_sha256']}

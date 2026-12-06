@@ -1,14 +1,11 @@
-import asyncio
 import contextlib
 import os
 import subprocess
 import sys
 import threading
 import time
-import uuid
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -505,54 +502,3 @@ research.run(State(Path(sys.argv[1])),"demo",[sys.argv[2]],allow_private=True,ru
     resumed = research.run(state, "demo", [base + "/page"], allow_private=True, run_id="rename-crash")
     assert resumed["status"] == "succeeded"
     assert "Version one" in research.proposal(state, "demo", resumed["results"][0]["proposal"])["text"]
-
-
-@pytest.mark.skipif(not os.environ.get("ERGORA_TEMPORAL_TEST_ADDRESS"), reason="requires an explicitly selected isolated Temporal server")
-def test_real_temporal_schedule_trigger_and_worker(source_project):
-    pytest.importorskip("temporalio")
-    from temporalio.client import Client
-    from temporalio.worker import Worker
-
-    import ergora.improvement.scheduling as scheduling
-
-    state, base, _, _, _ = source_project
-    address = os.environ["ERGORA_TEMPORAL_TEST_ADDRESS"]
-    queue = "ergora-test-" + uuid.uuid4().hex
-    projects.bind(state, "demo", "scheduler", {"tool": "temporal", "address": address, "namespace": "default", "task_queue": queue}, 1)
-
-    async def check():
-        client = await Client.connect(address)
-        activities = scheduling.ResearchActivities(state, "demo")
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            async with Worker(client, task_queue=queue, workflows=[scheduling.SourceObservation],
-                              activities=[activities.observe], activity_executor=executor):
-                name = "acceptance-" + uuid.uuid4().hex[:12]
-                created = await scheduling.create(state, "demo", name, [base + "/page"], 86400, timeout=5, allow_private=True)
-                try:
-                    with pytest.raises(ValueError, match="unique URLs"):
-                        await scheduling.create(state, "demo", "duplicate", [base + "/page", base + "/page"], 86400, allow_private=True)
-                    assert created["paused"] is True
-                    await scheduling.control(state, "demo", name, "trigger")
-                    for _ in range(100):
-                        status = await scheduling.control(state, "demo", name, "status")
-                        runs = research.listing(state, "demo")["runs"]
-                        if runs and runs[0]["status"] == "succeeded" and not status["running_actions"]:
-                            break
-                        await asyncio.sleep(.1)
-                    assert runs[0]["status"] == "succeeded" and status["actions"] >= 1
-                    assert not (await scheduling.control(state, "demo", name, "resume"))["paused"]
-                    assert (await scheduling.control(state, "demo", name, "pause"))["paused"]
-                    for project_id in ("p", "p-a"):
-                        projects.create(state, project_id, Path(state.project("demo")["repo"]))
-                        projects.bind(state, project_id, "scheduler", state.project("demo")["bindings"]["scheduler"], 1)
-                    suffix = uuid.uuid4().hex[:12]
-                    first = await scheduling.create(state, "p", "a-b-" + suffix, [base + "/page"], 86400, allow_private=True)
-                    second = await scheduling.create(state, "p-a", "b-" + suffix, [base + "/page"], 86400, allow_private=True)
-                    assert first["id"] != second["id"]
-                    await scheduling.control(state, "p", "a-b-" + suffix, "delete")
-                    assert (await scheduling.control(state, "p-a", "b-" + suffix, "status"))["paused"]
-                    await scheduling.control(state, "p-a", "b-" + suffix, "delete")
-                finally:
-                    await scheduling.control(state, "demo", name, "delete")
-
-    asyncio.run(check())

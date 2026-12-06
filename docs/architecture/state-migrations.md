@@ -33,7 +33,7 @@ DDL runs only during storage initialization. Issues, memory, Skills, evaluation,
 
 ## Backup before upgrading
 
-First stop CLI work, the console, research workers and optional executors, and reconcile external work in flight; then back up the entire persistent home. SQLite and local assets, business repositories, the full reference distribution / Temporal / MLflow state each need their respective backups. A directory copy while files are changing cannot be called a consistent recovery point.
+First stop CLI work, the console, research runs and optional executors, and reconcile external work in flight; then back up the entire persistent home. SQLite and local assets, business repositories, the full reference distribution / Temporal / MLflow state each need their respective backups. A directory copy while files are changing cannot be called a consistent recovery point.
 
 Initializing a nonempty unversioned database creates `schema-v0-<random-id>.sqlite3` under the home's `backups/`. One open saves just one original database snapshot. The initialization connection holds the SQLite write lock, and another read-only connection uses the standard-library SQLite backup API to capture the original database, including committed WAL data; only after integrity_check does the temporary `.part` file become a final file. Initialization does not start if backup fails, and never rewrites existing rows or file assets.
 

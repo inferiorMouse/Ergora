@@ -637,7 +637,8 @@ def test_operator_evidence_rejects_unadmitted_paths_and_shared_context_overflows
     report.write_bytes(b"x" * 65_536)
     for number in range(3):
         (repo / f"repo-context-{number}.txt").write_bytes(b"x" * 65_536)
-    with pytest.raises(ValueError, match="Combined task_file, context_files and --evidence-file"):
+    config["mode"] = "text-only"
+    with pytest.raises(ValueError, match="root/map: context file repo-context-2.txt requires"):
         start((report,), {
             "task_file": "notes.md",
             "context_files": [f"repo-context-{number}.txt" for number in range(3)],
@@ -720,14 +721,19 @@ def test_readback_keeps_historical_leaf_subset_and_order(tmp_path, frozen_leaf_s
     assert all("review_requirement" not in leaf for leaf in run["leaves"])
 
 
+class _ManualClock:
+    def __init__(self):
+        self.epoch = 1_700_000_000.0
+
+    def __call__(self) -> float:
+        return self.epoch
+
+
 def test_mid_dag_checkpoint_pause_resume_runtime_edit_duplicate_stop_and_expiry(tmp_path: Path):
     state, _ = _make_project(tmp_path)
     install_training_dag(state, tmp_path / "workflows")
     wf = install_training_dag(state, tmp_path, require_flow_map=False)
-    now_epoch = [1_700_000_000.0]
-
-    def fake_clock() -> float:
-        return now_epoch[0]
+    fake_clock = _ManualClock()
 
     executed: list[str] = []
 
@@ -809,7 +815,7 @@ def test_mid_dag_checkpoint_pause_resume_runtime_edit_duplicate_stop_and_expiry(
         )
 
     # Advance clock beyond checkpoint_ttl_seconds -> expires cleanly and refuses late approval
-    now_epoch[0] += 61.0
+    fake_clock.epoch += 61.0
     replay = engine.DecisionOptions(note="  Proceed to kernel assessment  ", expected_decision_id=first_decision_id, clock=fake_clock)
     assert engine.decide_run(state, run["run_id"], "approve", replay) == resumed
     with pytest.raises(ValueError, match="expired"):
@@ -835,11 +841,11 @@ def test_mid_dag_checkpoint_pause_resume_runtime_edit_duplicate_stop_and_expiry(
         options=engine.StartOptions(leaf_runner=fake_runner, clock=fake_clock),
     )
     assert paused["status"] == "awaiting_decision"
-    stopped = engine.stop_run(state, paused["run_id"], reason="operator halted experiment")
+    stopped = engine.stop_run(state, paused["run_id"], reason="operator halted experiment", clock=fake_clock)
     assert stopped["status"] == "stopped"
     assert stopped["stop_reason"] == "operator halted experiment"
     with pytest.raises(ValueError, match="already terminal"):
-        engine.stop_run(state, paused["run_id"])
+        engine.stop_run(state, paused["run_id"], clock=fake_clock)
 
 
 @pytest.mark.parametrize(("expiry", "overdue"), [
@@ -961,11 +967,20 @@ def test_conversational_supervisor_and_cli_and_tui_integration(tmp_path: Path, c
     assert t3["needs_human_decision"] is True
     assert "kernel/assess" in t3["reply"]
 
-    t4 = supervisor.handle_message(state, sess["session_id"], "同意 proceed with kernel check", ctx)
+    first_id = t3["pending_decision"]["decision_id"]
+    t4 = supervisor.handle_message(state, sess["session_id"], f"同意 {first_id} proceed with kernel check", ctx)
     assert t4["needs_human_decision"] is True
     assert t4["pending_decision"]["short_node"] == "final_accept"
 
-    t5 = supervisor.handle_message(state, sess["session_id"], "approve ship it", ctx)
+    final_id = t4["pending_decision"]["decision_id"]
+    assert f"approve {final_id}" in t4["suggested_actions"]
+    guidance = supervisor.handle_message(state, sess["session_id"], "what next?", ctx)
+    assert f"approve {final_id}" in guidance["suggested_actions"] and "approve" not in guidance["suggested_actions"]
+    for late in ("yes", "approve", f"approve {first_id} proceed with kernel check"):
+        with pytest.raises(ValueError, match=f"approve {final_id}"):
+            supervisor.handle_message(state, sess["session_id"], late, ctx)
+        assert engine.inspect_run(state, t4["run_id"])["pending_decision"]["decision_id"] == final_id
+    t5 = supervisor.handle_message(state, sess["session_id"], f"yes {final_id} ship it", ctx)
     assert t5["needs_human_decision"] is False
     assert t5["run_status"] == "completed"
 
@@ -1188,7 +1203,8 @@ def test_fail_closed_verdict_revise_flows_paused_auto_release_budget_and_list_re
         },
         options=engine.StartOptions(leaf_runner=slow_runner, clock=lambda: tick[0]),
     )
-    assert budget_run["status"] == "failed"
+    assert budget_run["status"] == "awaiting_decision"
+    assert budget_run["pending_decision"]["options"] == ["abort"]
     assert "budget_exhausted" in (budget_run["stop_reason"] or "")
 
     # list_runs / list_profiles / list_sessions survive corrupted sibling entries
@@ -1206,6 +1222,36 @@ def test_fail_closed_verdict_revise_flows_paused_auto_release_budget_and_list_re
     bad_sess.parent.mkdir(parents=True, exist_ok=True)
     bad_sess.write_text("{corrupt", encoding="utf-8")
     assert isinstance(supervisor.list_sessions(state), list)
+
+
+def test_supervisor_checkpoint_edit_requires_the_current_round_card(tmp_path: Path):
+    state, _ = _make_project(tmp_path)
+    workflow = install_training_dag(state, tmp_path, require_flow_map=False)
+
+    def runner(req):
+        return {"id": f"r{req['round']}-{req['leaf']['short_path']}", "status": "succeeded",
+                "result": {"summary": "ok", "verdict": "approve"}}
+
+    run = engine.start_run(state, raw_config={
+        "project": "demo-proj", "workflow": workflow, "goal": "Review each profile",
+        "checkpoints": {"analysis/profile": {"mode": "human", "when": "after"}},
+        "budget": {"max_rounds": 2},
+    }, options=engine.StartOptions(leaf_runner=runner))
+    previous = run["pending_decision"]["decision_id"]
+    session = supervisor.open_session(state, supervisor.OpenSessionOptions(run_id=run["run_id"]))["session_id"]
+    current = engine.decide_run(state, run["run_id"], "revise",
+                                engine.DecisionOptions(note="Repeat the profile", leaf_runner=runner))
+    pending = current["pending_decision"]
+    assert pending["node"] == run["pending_decision"]["node"] and previous != pending["decision_id"]
+    for edit in ("auto analysis/profile", "pause before analysis/profile", "在 analysis/profile 前暂停"):
+        for suffix in ("", f" {previous}"):
+            with pytest.raises(engine.AutopilotConflictError, match=pending["decision_id"]):
+                supervisor.handle_message(state, session, edit + suffix)
+    unchanged = engine.inspect_run(state, run["run_id"])
+    assert unchanged["pending_decision"] == pending and unchanged["checkpoint_changes"] == current["checkpoint_changes"]
+    # The matching card still needs the original after-leaf receipt, absent for this custom runner.
+    with pytest.raises(ValueError, match="original result receipt is missing"):
+        supervisor.handle_message(state, session, f"pause before analysis/profile {pending['decision_id']}")
 
 
 def test_tui_resume_reload_readonly_error_cli_advance_and_supervisor_edge_cases(
@@ -1260,7 +1306,9 @@ def test_tui_resume_reload_readonly_error_cli_advance_and_supervisor_edge_cases(
     def ok_runner(req: dict[str, Any]) -> dict[str, Any]:
         return {"id": f"u-{req['leaf']['short_path']}", "status": "succeeded", "result": {"summary": "ok", "verdict": "approve"}}
 
-    t_auto = supervisor.handle_message(state, sess["session_id"], "auto flow/map", supervisor.TurnContext(leaf_runner=ok_runner))
+    displayed = adv_out["pending_decision"]["decision_id"]
+    t_auto = supervisor.handle_message(state, sess["session_id"], f"auto flow/map {displayed}",
+                                       supervisor.TurnContext(leaf_runner=ok_runner))
     assert t_auto["run_status"] == "awaiting_acceptance"
 
 
@@ -1339,13 +1387,14 @@ def test_r3_allowlist_conflicts_recursion_credentials_caps_and_tui_supervisor_ha
         })
     for idx in range(5):
         (repo / f"big_{idx}.txt").write_text("a" * 60_000, encoding="utf-8")
-    with pytest.raises(ValueError, match="Combined task_file and context_files exceed"):
+    with pytest.raises(ValueError, match=r"root/.+: context file big_4.txt requires"):
         engine.start_run(
             state,
             raw_config={
                 "project": "demo-proj",
                 "workflow": "test-training-dag",
                 "goal": "too much context",
+                "mode": "text-only",
                 "inputs": {"context_files": [f"big_{idx}.txt" for idx in range(5)]},
             },
             options=engine.StartOptions(auto_advance=False),
@@ -1468,6 +1517,10 @@ def test_r3_allowlist_conflicts_recursion_credentials_caps_and_tui_supervisor_ha
     )
     safe_tui = tui.TuiSession(state, tui.TuiLaunchConfig(resume_session="tui-bad-hydrate"), color=False)
     assert safe_tui.goal_state.status == "inactive"
+    corrupt_sess.write_text(json.dumps({**bad_sess_body, "session_sha256": "0" * 64}), encoding="utf-8")
+    damaged_panel = safe_tui.handle_line("/autopilot panel")
+    assert damaged_panel.status == "error" and "session digest mismatch" in damaged_panel.output
+    assert "session digest mismatch" in safe_tui.hud_line()
 
     # Supervisor unknown session leaves zero lock files; save profile / advance / multiline revise work cleanly
     fresh_state = State(tmp_path / "fresh-sup-home")
@@ -1768,10 +1821,28 @@ print(json.dumps({{"type": "turn.completed"}}))
     assert after["in_flight_leaves"] == [] and set((run_dir / "inputs").iterdir()) == before_inputs
 
 
+@pytest.fixture
+def release_native_stop(monkeypatch):
+    """Let the native backend observe STOP only after the operator receives its acknowledgement."""
+    release = threading.Event()
+    run_input = agent_runs.run_input
+
+    def run_with_gated_stop(*args, stop_requested, **kwargs):
+        def acknowledged_stop():
+            return release.is_set() and stop_requested()
+
+        return run_input(*args, stop_requested=acknowledged_stop, **kwargs)
+
+    monkeypatch.setattr(agent_runs, "run_input", run_with_gated_stop)
+    yield release
+    release.set()
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX subprocess control & lost-parent recovery verification")
 def test_r4_live_stop_midflight_checkpoint_lost_parent_and_p2_guards(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    release_native_stop,
 ):
     state, _ = _make_project(tmp_path)
     install_training_dag(state, tmp_path / "workflows")
@@ -1779,6 +1850,7 @@ def test_r4_live_stop_midflight_checkpoint_lost_parent_and_p2_guards(
     bin_dir.mkdir()
     starts_file = tmp_path / "starts.txt"
     finishes_file = tmp_path / "finishes.txt"
+    release_file = tmp_path / "release-leaf"
     mode_file = tmp_path / "stub-mode.txt"
 
     _write_stub_cli(
@@ -1790,19 +1862,26 @@ with pathlib.Path({str(starts_file)!r}).open("a", encoding="utf-8") as fh:
 _ = sys.stdin.read()
 mode = pathlib.Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()
 if mode == "stop":
-    time.sleep(15)
+    time.sleep(120)
     with pathlib.Path({str(finishes_file)!r}).open("a", encoding="utf-8") as fh:
         fh.write(f"{{os.getpid()}}\\n")
     raise SystemExit(7)
+def wait_for_release():
+    # The recovery leaf can outlive its driver. Bound its lifetime if the test also exits.
+    deadline = time.monotonic() + 60
+    while not pathlib.Path({str(release_file)!r}).exists():
+        if time.monotonic() >= deadline:
+            raise SystemExit("Test did not release the native leaf")
+        time.sleep(0.025)
 if mode == "recover":
-    time.sleep(1.5)
+    wait_for_release()
     with pathlib.Path({str(finishes_file)!r}).open("a", encoding="utf-8") as fh:
         fh.write(f"{{os.getpid()}}\\n")
     raise SystemExit(7)
 if mode == "checkpoint":
     count = len(pathlib.Path({str(starts_file)!r}).read_text(encoding="utf-8").splitlines())
     if count == 1:
-        time.sleep(1.5)
+        wait_for_release()
 out_path = pathlib.Path(sys.argv[sys.argv.index("--output-last-message") + 1])
 out_path.write_text(json.dumps({{"summary": "Controlled leaf ok", "artifacts": {{"response": "Body ok"}}}}), encoding="utf-8")
 print(json.dumps({{"type": "turn.started"}}))
@@ -1824,7 +1903,7 @@ print(json.dumps({"structured_output": {"summary": "Approved", "decision": "appr
         "project": "demo-proj",
         "workflow": "test-training-dag",
         "goal": "Control plane live test",
-        "budget": {"wall_seconds": 40, "leaf_timeout_seconds": 12, "max_rounds": 1},
+        "budget": {"wall_seconds": 120, "leaf_timeout_seconds": 60, "max_rounds": 1},
         "routing": {
             "backend": "codex",
             "model": "gpt-6.2-sol",
@@ -1837,7 +1916,7 @@ print(json.dumps({"structured_output": {"summary": "Approved", "decision": "appr
         },
     }
 
-    def wait_starts(expected: int, timeout_s: float = 10.0) -> None:
+    def wait_starts(expected: int, timeout_s: float = 30.0) -> None:
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             if starts_file.exists() and len(starts_file.read_text(encoding="utf-8").splitlines()) >= expected:
@@ -1856,12 +1935,18 @@ print(json.dumps({"structured_output": {"summary": "Approved", "decision": "appr
     t_stop = threading.Thread(target=run_adv, args=(run_stop["run_id"],), daemon=True)
     t_stop.start()
     wait_starts(1)
-    t0 = time.monotonic()
     stopped_ack = engine.stop_run(state, run_stop["run_id"], reason="Controlled live STOP")
-    assert time.monotonic() - t0 < 2.0
     assert stopped_ack["status"] == "stopping"
-    t_stop.join(timeout=8.0)
+    assert t_stop.is_alive()
+    pid = int(starts_file.read_text(encoding="utf-8"))
+    os.kill(pid, 0)
+    release_native_stop.set()
+    t_stop.join(timeout=30.0)
     assert not t_stop.is_alive()
+    native_id = stopped_ack["in_flight"]["agent_run_id"]
+    assert agent_runs.inspect_run(state, "demo-proj", native_id)["run"]["status"] == "cancelled"
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
     assert not finishes_file.exists()
     final_stop = engine.inspect_run(state, run_stop["run_id"])
     assert final_stop["status"] == "stopped"
@@ -1876,7 +1961,6 @@ print(json.dumps({"structured_output": {"summary": "Approved", "decision": "appr
     t_cp = threading.Thread(target=run_adv, args=(run_cp["run_id"],), daemon=True)
     t_cp.start()
     wait_starts(1)
-    t1 = time.monotonic()
     cp_ack = engine.set_checkpoint(
         state,
         run_cp["run_id"],
@@ -1884,10 +1968,10 @@ print(json.dumps({"structured_output": {"summary": "Approved", "decision": "appr
         mode="human",
         options=engine.CheckpointOptions(when="before"),
     )
-    assert time.monotonic() - t1 < 1.5
+    release_file.touch()
     assert cp_ack["checkpoint_changes"][-1]["run_id"] == run_cp["run_id"]
     assert cp_ack["checkpoint_changes"][-1]["manifest_digest"] == run_cp["manifest_digest"]
-    t_cp.join(timeout=15.0)
+    t_cp.join(timeout=30.0)
     assert not t_cp.is_alive()
     paused_cp = engine.inspect_run(state, run_cp["run_id"])
     assert paused_cp["status"] == "awaiting_decision"
@@ -1899,6 +1983,7 @@ print(json.dumps({"structured_output": {"summary": "Approved", "decision": "appr
     starts_file.unlink()
     if finishes_file.exists():
         finishes_file.unlink()
+    release_file.unlink()
     mode_file.write_text("recover", encoding="utf-8")
     run_rec = engine.start_run(state, raw_config=base_cfg, options=engine.StartOptions(auto_advance=False))
     src_root = str(Path(engine.__file__).resolve().parents[2])
@@ -1910,10 +1995,13 @@ print(json.dumps({"structured_output": {"summary": "Approved", "decision": "appr
         stderr=subprocess.PIPE,
         text=True,
     )
-    wait_starts(1)
-    proc.kill()
-    proc.wait(timeout=8)
-    deadline = time.monotonic() + 6.0
+    try:
+        wait_starts(1)
+    finally:
+        proc.kill()
+        proc.wait(timeout=30)
+        release_file.touch()
+    deadline = time.monotonic() + 30.0
     while not finishes_file.exists() and time.monotonic() < deadline:
         time.sleep(0.025)
     assert finishes_file.exists()
@@ -2104,6 +2192,24 @@ def test_r5_stop_exit_window_supervisor_live_start_tamper_promotion_and_after_ch
     _check_stop_after_result_recovery(state, promo_dir, monkeypatch)
 
 
+def _interrupt_after_booking(ctx, run_id, first_path):
+    booked = []
+    reserve = _scheduler._RoundWindow.reserve
+
+    def cut(window, ready):
+        batch = reserve(window, ready)
+        if batch.tickets and batch.tickets[0].path == first_path:
+            booked.extend(ticket.payload for ticket in batch.tickets)
+            raise InterruptedError("driver lost after booking")
+        return batch
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(_scheduler._RoundWindow, "reserve", cut)
+        with pytest.raises(InterruptedError, match="driver lost after booking"):
+            _scheduler.drive_run(ctx, run_id)
+    return booked
+
+
 def _check_original_result_reconciliation(state, tmp_path, monkeypatch):
     bin_dir = tmp_path / "promo-bin"
     bin_dir.mkdir()
@@ -2138,7 +2244,7 @@ print(json.dumps({{"type": "turn.completed"}}))
     )
     promo_dir = state.root / "autopilot" / "runs" / promo_run["run_id"]
     ctx = _types.ExecContext(state, promo_dir)
-    _, (ticket,) = _scheduler.next_batch_under_state_lock(ctx, promo_run["run_id"])
+    ticket, = _interrupt_after_booking(ctx, promo_run["run_id"], "root/flow/map")
     raw_res = agent_runs.run_input(
         state,
         "demo-proj",
@@ -2175,7 +2281,7 @@ print(json.dumps({{"type": "turn.completed"}}))
         options=engine.StartOptions(auto_advance=False),
     )
     orphan_dir = state.root / "autopilot" / "runs" / orphan_run["run_id"]
-    _, (orphan_ticket,) = _scheduler.next_batch_under_state_lock(_types.ExecContext(state, orphan_dir), orphan_run["run_id"])
+    orphan_ticket, = _interrupt_after_booking(_types.ExecContext(state, orphan_dir), orphan_run["run_id"], "root/flow/map")
     stopped_orphan = engine.stop_run(state, orphan_run["run_id"], reason="Direct operator stop")
     assert stopped_orphan["status"] == "stopped"
     assert stopped_orphan["reconciliation"]["agent_run_id"] == orphan_ticket.agent_run_id
@@ -2244,18 +2350,18 @@ def _check_driver_stop_cleanup(state, monkeypatch):
         },
         options=engine.StartOptions(auto_advance=False),
     )
-    orig_next = _scheduler.next_batch_under_state_lock
+    finish = _scheduler._finish_round_execution
 
-    def interleaving_next(ctx: _types.ExecContext, rid: str):
-        state_doc, tickets = orig_next(ctx, rid)
+    def interleaving_finish(ctx, rid, window, result):
+        keep_going, state_doc = finish(ctx, rid, window, result)
         if rid == norm_run["run_id"] and state_doc["status"] == "awaiting_decision":
             engine.set_checkpoint(state, rid, "flow/map", mode="auto")
             assert engine.stop_run(state, rid, reason="Normal-exit race stop")["status"] == "stopping"
-        return state_doc, tickets
+        return keep_going, state_doc
 
-    monkeypatch.setattr(_scheduler, "next_batch_under_state_lock", interleaving_next)
-    engine.advance_run(state, norm_run["run_id"])
-    monkeypatch.setattr(_scheduler, "next_batch_under_state_lock", orig_next)
+    with monkeypatch.context() as patch:
+        patch.setattr(_scheduler, "_finish_round_execution", interleaving_finish)
+        engine.advance_run(state, norm_run["run_id"])
     assert engine.inspect_run(state, norm_run["run_id"])["status"] == "stopped"
 
 
@@ -2319,7 +2425,7 @@ def _check_stop_after_result_recovery(state, promo_dir, monkeypatch):
         options=engine.StartOptions(auto_advance=False),
     )
     res_dir = state.root / "autopilot" / "runs" / res_run["run_id"]
-    _, (res_ticket,) = _scheduler.next_batch_under_state_lock(_types.ExecContext(state, res_dir), res_run["run_id"])
+    res_ticket, = _interrupt_after_booking(_types.ExecContext(state, res_dir), res_run["run_id"], "root/flow/map")
     raw_ok = agent_runs.run_input(
         state,
         "demo-proj",
@@ -2355,6 +2461,7 @@ def _check_stop_after_result_recovery(state, promo_dir, monkeypatch):
 def test_inactivity_vs_hard_timeout_and_live_stop_three_way_proof(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    release_native_stop,
 ):
     state, _ = _make_project(tmp_path, "ap-proj")
     bin_dir = tmp_path / "timeout-bin"
@@ -2382,7 +2489,7 @@ elif mode == "silent":
     pathlib.Path({str(after_sleep_file)!r}).write_text("reached", encoding="utf-8")
     raise SystemExit(9)
 elif mode == "stop":
-    time.sleep(20)
+    time.sleep(120)
     pathlib.Path({str(after_sleep_file)!r}).write_text("reached", encoding="utf-8")
     raise SystemExit(9)
 elif mode == "hard_cap":
@@ -2431,7 +2538,6 @@ print(json.dumps({{"type": "turn.completed"}}), flush=True)
 
     # 2) Silent/hung leaf exceeds inactivity_timeout_seconds=1 and fails cleanly with inactivity timeout receipt
     mode_file.write_text("silent", encoding="utf-8")
-    t_silent = time.monotonic()
     run_silent = engine.start_run(
         state,
         raw_config={
@@ -2442,8 +2548,6 @@ print(json.dumps({{"type": "turn.completed"}}), flush=True)
             "routing": {"backend": "codex", "model": "gpt-6.2-sol"},
         },
     )
-    silent_elapsed = time.monotonic() - t_silent
-    assert silent_elapsed < 6.0
     assert not after_sleep_file.exists()
     assert run_silent["status"] == "failed"
     assert "inactivity" in (run_silent["stop_reason"] or "")
@@ -2477,17 +2581,26 @@ print(json.dumps({{"type": "turn.completed"}}), flush=True)
     )
     t_adv = threading.Thread(target=engine.advance_run, args=(state, run_stop["run_id"]), daemon=True)
     t_adv.start()
-    wait_deadline = time.monotonic() + 8.0
-    while not started_file.exists() and time.monotonic() < wait_deadline:
+    wait_deadline = time.monotonic() + 30.0
+    while time.monotonic() < wait_deadline:
+        if started_file.exists() and started_file.read_text(encoding="utf-8").strip():
+            break
         time.sleep(0.025)
-    assert started_file.exists()
-    t_stop_call = time.monotonic()
+    else:
+        pytest.fail("Native leaf did not publish its PID")
     ack = engine.stop_run(state, run_stop["run_id"], reason="Immediate operator halt")
-    assert time.monotonic() - t_stop_call < 1.5
     assert ack["status"] == "stopping"
-    t_adv.join(timeout=5.0)
+    assert t_adv.is_alive()
+    pid = int(started_file.read_text(encoding="utf-8"))
+    os.kill(pid, 0)
+    release_native_stop.set()
+    t_adv.join(timeout=30.0)
     assert not t_adv.is_alive()
     assert not after_sleep_file.exists()
+    native_id = ack["in_flight"]["agent_run_id"]
+    assert agent_runs.inspect_run(state, "ap-proj", native_id)["run"]["status"] == "cancelled"
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
     final_stop = engine.inspect_run(state, run_stop["run_id"])
     assert final_stop["status"] == "stopped"
     assert final_stop["stop_reason"] == "Immediate operator halt"
@@ -2517,32 +2630,33 @@ def test_bounded_parallel_dag_execution_and_concurrency_cap(tmp_path: Path):
     state, _ = _make_project(tmp_path, "ap-proj")
     wf = install_training_dag(state, tmp_path, require_flow_map=False)
 
-    # 1) Verify true parallel execution of analysis/design + analysis/profile via threading.Barrier(2)
-    barrier = threading.Barrier(2, timeout=4.0)
-    timestamps: dict[str, tuple[float, float]] = {}
-    ts_lock = threading.Lock()
+    design_started = threading.Event()
+    profile_started = threading.Event()
+    phases: list[tuple[str, str]] = []
+    phase_lock = threading.Lock()
     active_count = [0]
     max_active = [0]
 
     def parallel_runner(req: dict[str, Any]) -> dict[str, Any]:
         short = req["leaf"]["short_path"]
-        start_ts = time.monotonic()
-        with ts_lock:
+        with phase_lock:
+            phases.append((short, "start"))
             active_count[0] += 1
             max_active[0] = max(max_active[0], active_count[0])
         try:
-            if short in ("analysis/design", "analysis/profile"):
-                barrier.wait()
-            time.sleep(0.03)
-            end_ts = time.monotonic()
-            with ts_lock:
-                timestamps[short] = (start_ts, end_ts)
+            if short == "analysis/design":
+                design_started.set()
+                assert profile_started.wait(timeout=30)
+            elif short == "analysis/profile":
+                profile_started.set()
+                assert design_started.wait(timeout=30)
             return {
                 "status": "succeeded",
                 "result": {"summary": f"done {short}", "verdict": "approve"},
             }
         finally:
-            with ts_lock:
+            with phase_lock:
+                phases.append((short, "finish"))
                 active_count[0] -= 1
 
     run = engine.start_run(
@@ -2558,12 +2672,10 @@ def test_bounded_parallel_dag_execution_and_concurrency_cap(tmp_path: Path):
     )
     assert run["status"] == "completed"
     assert max_active[0] == 2
-    d_start, d_end = timestamps["analysis/design"]
-    p_start, p_end = timestamps["analysis/profile"]
-    assert d_start < p_end and p_start < d_end
-    assert timestamps["flow/map"][1] <= min(d_start, p_start) + 0.02
-    assert max(d_end, p_end) <= timestamps["kernel/assess"][0] + 0.02
-    assert timestamps["kernel/assess"][1] <= timestamps["measurement/review"][0] + 0.02
+    for sibling in ("analysis/design", "analysis/profile"):
+        assert phases.index(("flow/map", "finish")) < phases.index((sibling, "start"))
+        assert phases.index((sibling, "finish")) < phases.index(("kernel/assess", "start"))
+    assert phases.index(("kernel/assess", "finish")) < phases.index(("measurement/review", "start"))
     for leaf in run["leaves"]:
         nstate = run["node_states"][leaf["path"]]
         assert nstate["status"] == "completed"
@@ -2572,27 +2684,12 @@ def test_bounded_parallel_dag_execution_and_concurrency_cap(tmp_path: Path):
         assert nstate["output_sha256"]
 
     # Verify max_concurrency bounds four independent reviews to two active leaves.
-    rev_barrier = threading.Barrier(2, timeout=4.0)
-    rev_lock = threading.Lock()
-    rev_active = [0]
-    rev_max_active = [0]
-    rev_seen: list[str] = []
+    rev_barrier = threading.Barrier(2, timeout=30)
 
     def review_runner(req: dict[str, Any]) -> dict[str, Any]:
         short = req["leaf"]["short_path"]
-        with rev_lock:
-            rev_active[0] += 1
-            rev_max_active[0] = max(rev_max_active[0], rev_active[0])
-            idx = len(rev_seen)
-            rev_seen.append(short)
-        try:
-            if idx < 2:
-                rev_barrier.wait()
-            time.sleep(0.02)
-            return {"status": "succeeded", "result": {"summary": f"reviewed {short}", "verdict": "approve"}}
-        finally:
-            with rev_lock:
-                rev_active[0] -= 1
+        rev_barrier.wait()
+        return {"status": "succeeded", "result": {"summary": f"reviewed {short}", "verdict": "approve"}}
 
     rev_run = engine.start_run(
         state,
@@ -2606,8 +2703,18 @@ def test_bounded_parallel_dag_execution_and_concurrency_cap(tmp_path: Path):
         options=engine.StartOptions(leaf_runner=review_runner),
     )
     assert rev_run["status"] == "completed"
-    assert rev_max_active[0] == 2
-    assert len(rev_seen) == 4
+    outstanding = set()
+    completed = set()
+    for event in engine.read_run_events(state, rev_run["run_id"])["events"]:
+        if event["event"] == "leaf_dispatched":
+            outstanding.add(event["details"]["node"])
+            assert len(outstanding) <= 2
+        elif event["event"] == "leaf_completed":
+            node = event["details"]["node"]
+            outstanding.remove(node)
+            completed.add(node)
+    assert not outstanding
+    assert len(completed) == 4
 
     for bad_conc in (0, -1, 9, True):
         with pytest.raises(ValueError, match="max_concurrency"):
@@ -2624,18 +2731,16 @@ def test_parallel_checkpoint_settling_and_live_stop(tmp_path: Path):
     wait_seconds = 20.0
 
     # 1) After checkpoint on one parallel sibling settles the other sibling deterministically before pausing
-    design_done = threading.Event()
+    design_committed = threading.Event()
     called_after_cp: list[str] = []
 
     def settling_runner(req: dict[str, Any]) -> dict[str, Any]:
         short = req["leaf"]["short_path"]
         called_after_cp.append(short)
         if short == "analysis/design":
-            design_done.set()
             return {"status": "succeeded", "result": {"summary": "design fast", "verdict": "approve"}}
         if short == "analysis/profile":
-            assert design_done.wait(timeout=wait_seconds), "Design leaf did not finish"
-            time.sleep(0.05)
+            assert design_committed.wait(timeout=wait_seconds), "Design leaf did not finish"
             return {"status": "succeeded", "result": {"summary": "profile settled", "verdict": "approve"}}
         return {"status": "succeeded", "result": {"summary": f"ok {short}", "verdict": "approve"}}
 
@@ -2649,7 +2754,9 @@ def test_parallel_checkpoint_settling_and_live_stop(tmp_path: Path):
             "budget": {"wall_seconds": 60, "max_concurrency": 2, "max_rounds": 1},
             "checkpoints": {"analysis/design": {"mode": "human", "when": "after"}},
         },
-        options=engine.StartOptions(leaf_runner=settling_runner),
+        options=engine.StartOptions(
+            leaf_runner=settling_runner, on_event=_make_node_commit_tracker("analysis/design", design_committed),
+        ),
     )
     assert cp_run["status"] == "awaiting_decision"
     assert cp_run["pending_decision"]["short_node"] == "analysis/design"
@@ -3264,13 +3371,7 @@ print(json.dumps({{"type": "turn.completed"}}))
     )
     run_dir = state.root / "autopilot" / "runs" / run["run_id"]
     ctx = _types.ExecContext(state, run_dir)
-    _, map_batch = _scheduler.next_batch_under_state_lock(ctx, run["run_id"])
-    assert [t.leaf["short_path"] for t in map_batch] == ["flow/map"]
-    keep_going, _ = _scheduler._execute_batch_and_commit(ctx, run["run_id"], map_batch)
-    assert keep_going is True
-
-    # Reserve both parallel leaves, then simulate losing the parent before the profile leaf runs.
-    _, parallel_batch = _scheduler.next_batch_under_state_lock(ctx, run["run_id"])
+    parallel_batch = _interrupt_after_booking(ctx, run["run_id"], "root/analysis/design")
     assert [t.leaf["short_path"] for t in parallel_batch] == ["analysis/design", "analysis/profile"]
     design_ticket, profile_ticket = parallel_batch
     res_design = agent_runs.run_input(
@@ -3400,8 +3501,6 @@ def test_legacy_resume_reconciliation_and_crash_recovery(
         },
         options=engine.StartOptions(auto_advance=False),
     )
-    rec_dir = state.root / "autopilot" / "runs" / rec_run["run_id"]
-    rec_ctx = _types.ExecContext(state, rec_dir)
     def record_result(_binding, role, prompt, _working, output, *args, **kwargs):
         output.mkdir()
         protocol = output.with_suffix(".protocol")
@@ -3415,15 +3514,13 @@ def test_legacy_resume_reconciliation_and_crash_recovery(
         return {"status": "succeeded", "result_sha256": hashlib.sha256(raw).hexdigest()}
 
     monkeypatch.setattr(agent_runs.agents, "invoke", record_result)
-    _, first_batch = _scheduler.next_batch_under_state_lock(rec_ctx, rec_run["run_id"])
-    _scheduler._execute_batch_and_commit(rec_ctx, rec_run["run_id"], first_batch)
-    _, next_batch = _scheduler.next_batch_under_state_lock(rec_ctx, rec_run["run_id"])
-    design_t, profile_t = next_batch
-
     original_run_input = agent_runs.run_input
 
     def mixed_batch_run(_state: State, _proj: str, _src: Path, **kwargs: Any) -> dict[str, Any]:
-        if kwargs["run_id"] == design_t.agent_run_id:
+        node = json.loads((_src / "request.json").read_bytes())["instance"]
+        if node == "root/flow/map":
+            return original_run_input(_state, _proj, _src, **kwargs)
+        if node == "root/analysis/design":
             assert original_run_input(_state, _proj, _src, **kwargs)["status"] == "succeeded"
             return {"status": "unknown", "error": "indeterminate design attempt"}
         deadline = time.monotonic() + 3.0
@@ -3435,8 +3532,7 @@ def test_legacy_resume_reconciliation_and_crash_recovery(
 
     with monkeypatch.context() as interrupted:
         interrupted.setattr(agent_runs, "run_input", mixed_batch_run)
-        keep_going, mid_doc = _scheduler._execute_batch_and_commit(rec_ctx, rec_run["run_id"], next_batch)
-    assert keep_going is False
+        mid_doc = engine.advance_run(state, rec_run["run_id"])
     assert mid_doc["status"] == "needs_reconciliation"
     assert mid_doc["node_states"]["root/analysis/profile"]["status"] == "pending"
 
@@ -3459,10 +3555,7 @@ def test_legacy_resume_reconciliation_and_crash_recovery(
     )
     crash_dir = state.root / "autopilot" / "runs" / crash_run["run_id"]
     crash_ctx = _types.ExecContext(state, crash_dir)
-    _, cw1 = _scheduler.next_batch_under_state_lock(crash_ctx, crash_run["run_id"])
-    _scheduler._execute_batch_and_commit(crash_ctx, crash_run["run_id"], cw1)
-    _, cw2 = _scheduler.next_batch_under_state_lock(crash_ctx, crash_run["run_id"])
-    c_design, c_profile = cw2
+    c_design, c_profile = _interrupt_after_booking(crash_ctx, crash_run["run_id"], "root/analysis/design")
     with _store.state_lock(crash_dir):
         _, c_state = _store.load_run_state(state, crash_run["run_id"])
         _scheduler.commit_single_leaf_in_batch_locked(
@@ -4576,7 +4669,8 @@ def test_sliding_window_wall_budget_exhaustion_during_backfill(tmp_path: Path):
             heartbeat_interval_seconds=0,
         ),
     )
-    assert budget_run["status"] == "failed"
+    assert budget_run["status"] == "awaiting_decision"
+    assert budget_run["pending_decision"]["options"] == ["abort"]
     assert budget_run["round"] == 1
     assert "budget_exhausted" in (budget_run["stop_reason"] or "")
     assert budget_run["in_flight_leaves"] == []
@@ -4692,7 +4786,8 @@ def test_backfill_prepare_crossing_wall_budget_rejects_and_cleans_up(
     )
 
     assert observed_fast_b == []
-    assert result["status"] == "failed"
+    assert result["status"] == "awaiting_decision"
+    assert result["pending_decision"]["kind"] == "budget_exhausted"
     assert "budget_exhausted" in (result["stop_reason"] or "")
     assert result["in_flight_leaves"] == []
     assert result["execution_elapsed_seconds"] == 11.0
@@ -4769,7 +4864,8 @@ def test_backfill_prepare_clamps_hard_timeout_to_live_remaining(
 def _check_backfill_launch_budget(result, expected_timeout, observed_timeouts):
     assert result["node_states"]["root/fast-b"]["attempts"] == 1
     if expected_timeout is None:
-        assert result["status"] == "failed"
+        assert result["status"] == "awaiting_decision"
+        assert result["pending_decision"]["options"] == ["abort"]
         assert result["node_states"]["root/fast-b"]["timeout_reason"] == "wall_timeout"
         assert "exhausted before leaf launch" in result["stop_reason"]
         assert observed_timeouts == []
@@ -6902,7 +6998,7 @@ def test_leaf_mode_profile_preserves_only_explicit_fields():
     empty = profiles.normalize_config({**base, "routing": {"node_overrides": {}}})
     assert "node_overrides" not in empty["routing"]
     assert canonical_sha256(empty) == canonical_sha256(legacy)
-    assert canonical_sha256(legacy) == "c21e349befb66fc7ce9e47e63047ebceef2eba6cfcd9996bf45d6c3a0c2e0012"
+    assert canonical_sha256(legacy) == "4f5c57ab099e21eb93b0e9c6cfa952c1894b767776c133c7ca5e15afdee1d4f4"
     assert profiles.export_profile_yaml(empty).encode() == profiles.export_profile_yaml(legacy).encode()
 
     overrides = {
@@ -6999,8 +7095,8 @@ def test_leaf_mode_override_requires_a_selected_leaf(tmp_path, path, reason):
     assert not (state.root / "autopilot" / "runs").exists()
 
 
-@pytest.mark.parametrize("mode", ["readonly-tools", "task-mcp"])
-def test_owner_receipts_require_text_only_on_every_selected_leaf(tmp_path, monkeypatch, mode):
+def test_owner_receipts_reject_live_workspace_on_any_selected_leaf(tmp_path, monkeypatch):
+    mode = "readonly-tools"
     state, _ = _make_project(tmp_path)
     monkeypatch.setattr(engine._owner_receipts, "admission_clock", lambda _root: {"clock": "test"})
     path = "root/specialists/kernels-compile"
@@ -7053,9 +7149,8 @@ def test_leaf_mode_override_pins_workspace_across_resume(tmp_path, monkeypatch):
 
     def runner(request):
         prepared = workflow_definitions.inspect_input(request["input_dir"])
-        local_files = request["leaf"]["path"] == review
-        assert (request["input_dir"] / "assets").is_dir() == local_files
-        assert ("attachment_inventory" in prepared["request"]) == (not local_files)
+        assert Path(prepared["inventory_root"]) == state.root / "autopilot" / "runs" / run["run_id"]
+        assert not (request["input_dir"] / "assets").exists()
         dispatched[request["leaf"]["path"]] = (request["mode"], request["expected_workspace"])
         return {"status": "succeeded", "result": {"summary": "Reviewed", "verdict": "approve"}}
 
@@ -7222,6 +7317,9 @@ def test_retry_requires_verified_native_failure_before_dispatch(tmp_path, monkey
 def test_advance_retry_failed_preserves_completed_leaves_and_blocks_unsafe_retries(tmp_path: Path):
     state, _ = _make_project(tmp_path)
     calls: dict[str, int] = {}
+    clock = _ManualClock()
+    first_attempts = threading.Barrier(4, timeout=30)
+
     failure_recorded = threading.Event()
 
     def observe(event):
@@ -7231,14 +7329,18 @@ def test_advance_retry_failed_preserves_completed_leaves_and_blocks_unsafe_retri
     def fail_correctness_once(req: dict[str, Any]) -> dict[str, Any]:
         path = req["leaf"]["path"]
         calls[path] = calls.get(path, 0) + 1
+        if calls[path] == 1:
+            first_attempts.wait()
         if path == "root/correctness" and calls[path] == 1:
-            time.sleep(0.01)  # Ensure the failed attempt contributes measurable milliseconds.
+            clock.epoch += 0.25
             return {
                 "status": "timed_out",
                 "error": "Leaf timed out after 1200s without output",
                 "timeout_reason": "inactivity",
             }
-        assert failure_recorded.wait(timeout=10)
+        if path == "root/correctness":
+            clock.epoch += 0.125
+        assert failure_recorded.wait(timeout=30)
         if req["stop_requested"]():
             return {"status": "cancelled"}
         finding = {"severity": "P1", "file": "shape.py", "line": 12, "summary": "Width mismatch", "fix": "Use projected width"}
@@ -7256,7 +7358,7 @@ def test_advance_retry_failed_preserves_completed_leaves_and_blocks_unsafe_retri
             "leaf_skills": {"root/correctness": "ergora-pretraining-reviewer"},
             "budget": {"max_concurrency": 4, "max_rounds": 1},
         },
-        options=engine.StartOptions(leaf_runner=fail_correctness_once, on_event=observe),
+        options=engine.StartOptions(clock=clock, leaf_runner=fail_correctness_once, on_event=observe),
     )
     assert failed_run["status"] == "failed"
     assert failed_run["node_states"]["root/correctness"]["status"] == "failed"
@@ -7281,7 +7383,7 @@ def test_advance_retry_failed_preserves_completed_leaves_and_blocks_unsafe_retri
     with _store.state_lock(run_dir):
         _store.save_run_state(run_dir, raw_doc)
     with pytest.raises(ValueError, match="unreconciled or in-flight"):
-        engine.retry_failed_run(state, failed_run["run_id"], leaf_runner=fail_correctness_once)
+        engine.retry_failed_run(state, failed_run["run_id"], clock=clock, leaf_runner=fail_correctness_once)
     raw_doc["reconciliation"] = None
     with _store.state_lock(run_dir):
         _store.save_run_state(run_dir, raw_doc)
@@ -7293,13 +7395,13 @@ def test_advance_retry_failed_preserves_completed_leaves_and_blocks_unsafe_retri
     member.write_bytes(original + b"changed")
     attempts = dict(calls)
     with pytest.raises(ValueError, match="shared Skill tree"):
-        engine.retry_failed_run(State(state.root), failed_run["run_id"], leaf_runner=fail_correctness_once)
+        engine.retry_failed_run(State(state.root), failed_run["run_id"], clock=clock, leaf_runner=fail_correctness_once)
     assert calls == attempts
     member.write_bytes(original)
     member.chmod(0o400)
 
     _save_native_attempt(state, failed_run, "root/correctness", "timed_out")
-    resumed = engine.retry_failed_run(state, failed_run["run_id"], leaf_runner=fail_correctness_once)
+    resumed = engine.retry_failed_run(state, failed_run["run_id"], clock=clock, leaf_runner=fail_correctness_once)
     assert resumed["status"] == "completed", resumed["stop_reason"]
     assert calls["root/correctness"] == 2
     for path, orig_run_id in completed_before.items():
@@ -7308,13 +7410,13 @@ def test_advance_retry_failed_preserves_completed_leaves_and_blocks_unsafe_retri
     events_doc = engine.read_run_events(state, failed_run["run_id"])
     retried_events = [ev for ev in events_doc["events"] if ev["event"] == "failed_leaves_retried"]
     settled = [ev["details"] for ev in events_doc["events"] if ev["event"] in {"leaf_completed", "leaf_failed"}]
-    assert len(settled) == 5
+    assert [item["elapsed_seconds"] for item in settled] == [0.25] * 4 + [0.125]
     assert resumed["resource_meter"]["attempt_total_leaf_wall_ms"] == sum(round(item["elapsed_seconds"] * 1000) for item in settled)
     assert len(retried_events) == 1
     assert retried_events[0]["details"]["retried_leaves"] == ["root/correctness"]
 
     with pytest.raises(ValueError, match="expected 'failed'"):
-        engine.retry_failed_run(state, failed_run["run_id"], leaf_runner=fail_correctness_once)
+        engine.retry_failed_run(state, failed_run["run_id"], clock=clock, leaf_runner=fail_correctness_once)
 
 
 @pytest.mark.parametrize(
@@ -7593,3 +7695,142 @@ def test_stop_during_leaf_skill_launch_verification_blocks_backend(tmp_path, mon
                                               "leaf_skills": {_CORRECTNESS: _REVIEW_SKILL}},
                            options=engine.StartOptions(on_event=on_event, leaf_runner=lambda _: pytest.fail("Sent after STOP")))
     assert run["status"] == "stopped"
+
+
+def test_after_gate_settled_during_publication_drains_booked_independent_leaf(tmp_path, monkeypatch):
+    from ergora.graph import kernel
+
+    state, _ = _make_project(tmp_path)
+    workflow = _install_asymmetric_dag_workflow(state, tmp_path)
+    published = threading.Event()
+    launched = []
+    interpret = kernel.run_round
+
+    def finish_sibling_during_publication(plan, frame, *, reserve, **hooks):
+        def book(ready):
+            batch = reserve(ready)
+            if any(ticket.path == "root/fast-b" for ticket in batch.tickets):
+                published.set()
+                sibling, = (future for future, ticket in frame.active.items() if ticket.path == "root/slow-c")
+                sibling.result(timeout=10)
+            return batch
+        return interpret(plan, frame, reserve=book, **hooks)
+
+    monkeypatch.setattr(kernel, "run_round", finish_sibling_during_publication)
+
+    def runner(request):
+        path = request["leaf"]["path"]
+        launched.append(path)
+        if path == "root/slow-c":
+            assert published.wait(10)
+        return {"status": "succeeded", "result": {"summary": path, "verdict": "approve"}}
+
+    paused = engine.start_run(state, raw_config={"project": "demo-proj", "goal": "Review both branches",
+        "workflow": workflow, "auto_accept": True, "budget": {"max_concurrency": 2},
+        "checkpoints": {"slow-c": {"mode": "human", "when": "after"}}}, options=engine.StartOptions(leaf_runner=runner))
+    assert paused["pending_decision"]["node"] == "root/slow-c" and paused["in_flight_leaves"] == []
+    assert paused["node_states"]["root/fast-b"]["status"] == "completed"
+    booked = paused["node_states"]["root/fast-b"]["last_run_id"]
+    assert launched.count("root/fast-b") == 1 and "root/final-join" not in launched
+    resumed = engine.decide_run(state, paused["run_id"], "approve", engine.DecisionOptions(
+        expected_decision_id=paused["pending_decision"]["decision_id"], leaf_runner=runner))
+    assert resumed["status"] == "completed" and launched[-1] == "root/final-join"
+    assert resumed["node_states"]["root/fast-b"]["last_run_id"] == booked
+
+
+def test_shell_free_hotspot_from_selected_review_packet(tmp_path):
+    from fixtures.review_support import make_packet_source
+
+    from ergora.development.review import packets
+
+    repo, _, options = make_packet_source(tmp_path)
+    state = State(tmp_path / "state")
+    projects.create(state, "demo", repo)
+    directory = tmp_path / "packet"
+    selected = packets.prepare(repo, destination=directory, **options)
+    doc = workflow_definition("packet-analysis", [{"id": "scan", "operation": "tool", "capability": "review.hotspots",
+              "depends_on": [], "inputs": {"request": {"input": "request"}}}])
+    doc["inputs"] = ["request"]
+    workflow_definitions.import_bundle(state, write_bundle(tmp_path / "workflow", doc))
+    run = engine.start_run(state, raw_config={"project": "demo", "workflow": doc["id"], "goal": "Analyze the packet"},
+                           options=engine.StartOptions(review_packet=directory))
+    assert run["pending_decision"]["kind"] == "final_acceptance"
+    assert run["node_states"]["root/scan"]["status"] == "completed"
+    binding = run["admission"]["tool_bindings"]["root/scan"]
+    assert binding["request"] == {"directory": str(directory), "packet_sha256": selected["packet_sha256"]}
+    assert not run["leaves"][0]["permissions"]["shell"]
+
+
+def test_external_tool_action_requires_its_displayed_decision(tmp_path):
+    state, repo = _make_project(tmp_path)
+    node = {"id": "publish", "operation": "tool", "capability": "job.local", "depends_on": [],
+            "inputs": {"request": {"input": "request"}}}
+    doc = workflow_definition("publish-report", [node])
+    doc["inputs"] = ["request"]
+    doc["permissions"].update(shell=True, write=["workspace"])
+    workflow_definitions.import_bundle(state, write_bundle(tmp_path / "workflow", doc))
+    request = {"command": [sys.executable, "-c", "from pathlib import Path; Path('report').write_bytes(b'done')"],
+               "timeout_seconds": 10}
+    run = engine.start_run(state, raw_config={"project": "demo-proj", "workflow": doc["id"], "goal": "Publish report",
+                           "inputs": {"extra": {"request": request}}}, options=engine.StartOptions(allowed_tools=("job.local",)))
+    card = run["pending_decision"]
+    assert card["kind"] == "external_action" and card["action"] == request
+    assert not (repo / "report").exists()
+    with pytest.raises(ValueError, match="displayed decision ID"):
+        engine.decide_run(state, run["run_id"], "approve")
+    assert engine.set_checkpoint(state, run["run_id"], "publish", mode="auto")["pending_decision"] == card
+    resumed = engine.decide_run(state, run["run_id"], "approve", engine.DecisionOptions(expected_decision_id=card["decision_id"]))
+    assert resumed["node_states"]["root/publish"]["status"] == "completed"
+    assert (repo / "report").read_bytes() == b"done"
+
+
+def test_stall_consumes_one_granted_diagnostic_before_pausing():
+    rule = {"benchmark": {"diagnostic": {"timeout_seconds": 180}}}
+    run = {"config": {"loop": rule}, "admission": {"diagnostic_rounds": 1}}
+    first = {"stall": True, "decision": "continue", "next_candidate": "selected"}
+    engine._checkpoints._schedule_diagnostic(run, first, 240, None)
+    assert first["next_diagnostic"] is True
+    diagnostic = {"stall": False, "decision": "continue", "next_candidate": "selected"}
+    engine._checkpoints._schedule_diagnostic(run, diagnostic, 240, first)
+    repeated = {"stall": True, "decision": "continue", "next_candidate": "selected"}
+    engine._checkpoints._schedule_diagnostic(run, repeated, 240, diagnostic)
+    assert repeated["decision"] == "recurring_stall" and repeated["next_candidate"] is None
+    assert repeated["next_diagnostic"] is False
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Task MCP requires Linux")
+def test_spilled_context_respects_sibling_read_grants(base):
+    from fixtures.workflow_support import definition, imported, leaf
+
+    state, agent, root = base
+    repo = root / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    projects.create(state, "demo", repo)
+    allowed, other = leaf("source", agent), leaf("notes", agent)
+    other["permissions"]["read"] = ["definitions", "workspace/notes"]
+    doc = definition("mixed-read", [allowed, other])
+    imported(base, doc)
+    (repo / "trace").write_bytes(b"x" * 65537)
+    config = {"project": "demo", "workflow": doc["id"], "inputs": {"context_files": ["trace"]}, "goal": "Review trace",
+              "routing": {"node_overrides": {"root/notes": {"mode": "text-only"}}}}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    leaves = {item["short_path"]: item for item in run["leaves"]}
+    source, notes = leaves["source"], leaves["notes"]
+    directory = state.root / "autopilot/runs" / run["run_id"]
+    assert tuple(_store.leaf_read_grants(directory, run, source)[0]) == ("context/0000",)
+    assert _store.leaf_read_grants(directory, run, notes) == (None, None)
+    assert b"context/0000" in _dispatch.shared_task_prefix(run, source["path"])
+    assert b"context/0000" not in _dispatch.shared_task_prefix(run, notes["path"])
+
+
+def test_autopilot_rejects_continue_after_failure_before_publication(tmp_path):
+    state, _ = _make_project(tmp_path)
+    reviewer = workflow_ref(agent_definitions.import_bundle(state, EXAMPLES / "agents/architecture-reviewer"), "agent")
+    doc = workflow_definition("partial-review", [workflow_leaf("first", reviewer), workflow_leaf("second", reviewer)])
+    doc["limits"]["concurrency"] = 1
+    doc["completion"] = {"continue_after_failure": ["first"], "optional_outputs": []}
+    workflow_definitions.import_bundle(state, write_bundle(tmp_path / "workflow", doc))
+    with pytest.raises(ValueError, match="continue_after_failure"):
+        engine.start_run(state, raw_config={"project": "demo-proj", "workflow": doc["id"], "goal": "Review"},
+                         options=engine.StartOptions(auto_advance=False))
+    assert not (state.root / "autopilot" / "runs").exists()

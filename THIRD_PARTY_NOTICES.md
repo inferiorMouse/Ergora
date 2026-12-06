@@ -22,7 +22,7 @@ The Temporal CLI used for integration tests is pinned in [the CI declaration](sc
 
 ## Optional dependencies and tools
 
-FastAPI, Uvicorn, PyYAML, GEPA, Temporal, and other SDKs are installed from their
+FastAPI, Uvicorn, PyYAML, and other SDKs are installed from their
 own distributions. Codex, Claude Code, ReMe, and optional agent tools are not
 relicensed or bundled by naming an adapter. Consult each installed package or
 upstream repository for its license and notices. Authentication, model access,

@@ -13,8 +13,21 @@ from stat import S_ISREG
 from typing import NoReturn
 from urllib.parse import unquote, urlsplit
 
-from ergora.agents.backend_adapters.base import AgentBackend, Invocation, restricted_policy
+from ergora.agents.backend_adapters.base import (
+    AgentBackend,
+    Invocation,
+    ProviderMetrics,
+    TokenUsage,
+    complete_sum,
+    fields,
+    provider_events,
+    restricted_policy,
+    token,
+    unique_model,
+)
 from ergora.agents.backend_adapters.headless import read_events
+from ergora.evidence import agent_sources
+from ergora.evidence.mcp_cleanup import launch_tools
 from ergora.runtime import processes
 
 _CODEX_RESTRICTED_TOP_KEYS = (
@@ -292,9 +305,43 @@ def _codex_routing_guidance(
     return None, None
 
 
+def _turn_metrics(raw: bytes) -> tuple[ProviderMetrics, dict]:
+    models = []
+    terminal = []
+    for event in provider_events(raw):
+        kind = event.get("type")
+        if kind in ("thread.started", "turn.started", "turn.completed"):
+            models.append(event.get("model") or event.get("model_id"))
+        if kind in ("turn.completed", "turn.failed", "error"):
+            terminal.append(event)
+    model = unique_model(models)
+    if len(terminal) != 1 or terminal[0]["type"] != "turn.completed":
+        return ProviderMetrics(model), {}
+    usage = fields(terminal[0].get("usage"))
+    counters = TokenUsage(token(usage.get("input_tokens")), token(usage.get("cached_input_tokens")),
+                          token(usage.get("output_tokens")), True if usage else None)
+    return ProviderMetrics(model, counters, complete_sum((counters.input_tokens, counters.output_tokens))), usage
+
+
+def historical_usage(output: Path) -> tuple[dict | None, int | None]:
+    """Project old Codex turns that predate a persisted telemetry envelope."""
+    raw = agent_sources.artifact(output, "stdout.txt", 8_388_608)
+    metrics, original = _turn_metrics(raw)
+    if metrics.total_tokens is None:
+        return None, None
+    return {"tokens": original, "source_sha256": hashlib.sha256(raw).hexdigest()}, metrics.total_tokens
+
+
 class CodexBackend(AgentBackend):
     invocation_modes = ("native", "text-only", "task-mcp", "workspace-task-mcp")
     guidance = ("Use codex login, then ergora tools check PROJECT --probe; stored credentials do not verify account access or quota.",)
+
+    telemetry_artifact = "stdout.txt"
+    progress_events = ("turn.started", "item.started", "item.updated", "item.completed", "turn.completed")
+
+    @staticmethod
+    def provider_metrics(raw: bytes) -> ProviderMetrics:
+        return _turn_metrics(raw)[0]
 
     def executable(self) -> str:
         return self.options.get("executable") or "codex"
@@ -448,7 +495,7 @@ class CodexBackend(AgentBackend):
             config = {**restricted, **_CODEX_RESTRICTED_DEFAULTS, "features.shell_tool": mode == "workspace-task-mcp"}
             if task_mcp is not None:
                 config["mcp_servers"] = {"ergora_task": {**task_mcp,
-                    "enabled_tools": ["list", "read"], "required": True,
+                    "enabled_tools": launch_tools(task_mcp), "required": True,
                     "startup_timeout_sec": 15, "tool_timeout_sec": 15}}
         else:
             restricted = config
@@ -676,11 +723,24 @@ class CodexBackend(AgentBackend):
 
     def read_result(self, output: Path, request: Invocation) -> dict:
         if request.mode in ("task-mcp", "workspace-task-mcp"):
+            response_items = {"agent_message", "reasoning", "error", "request_user_input", "todo_list"}
+            if request.mode == "workspace-task-mcp":
+                response_items.update(("command_execution", "file_change"))
             for event in read_events(output):
                 item = event.get("item", {})
-                if (event.get("type") == "item.completed" and item.get("type") == "mcp_tool_call"
-                        and item.get("server") == "ergora_task" and item.get("error") is not None):
-                    raise ValueError("Required task MCP transport failed; see native stdout.txt")
+                if event.get("type") not in ("item.started", "item.updated", "item.completed"):
+                    continue
+                kind = item.get("type")
+                if kind == "mcp_tool_call":
+                    if item.get("server") != "ergora_task" or item.get("tool") not in request.task_tools:
+                        raise ValueError("Codex reported a tool outside the Task MCP grant")
+                    if item.get("error") is not None:
+                        raise ValueError("Required task MCP transport failed; see native stdout.txt")
+                elif kind in ("list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"):
+                    if item.get("server", "ergora_task") != "ergora_task":
+                        raise ValueError("Codex reported a server outside the Task MCP grant")
+                elif kind not in response_items:
+                    raise ValueError("Codex reported an item outside the Task MCP grant")
         return json.loads((request.protocol / "result.json").read_text(encoding="utf-8"))
 
     def probe_commands(self, cwd: Path) -> list[tuple[str, list[str]]]:

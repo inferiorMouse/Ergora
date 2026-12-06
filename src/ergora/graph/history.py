@@ -33,7 +33,7 @@ async def _read_history(files, opening, attempt, result, stop):
 
         from ergora.graph import temporal_history
     except ImportError as error:
-        raise ValueError("Original Temporal history requires ergora[temporal]") from error
+        raise ValueError("Original Temporal history requires the temporalio SDK (1.34.0)") from error
     service = opening["scheduler"]
     async with asyncio.timeout(30):
         client = await Client.connect(service["address"], namespace=service["namespace"])

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-template-author",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Propose one bounded template change for a caller.",
   "roles": [
     "implementer"
@@ -19,7 +19,7 @@
       "id": "ergora-template-author-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "81999079e3c46f4fd6c7ddf1462622a31b97b0b8ea1075a91605c53b4975788f"
+      "sha256": "e8c11237fa839f7a39ea85ed61655e90e4dd3edb4cdcef45dd1f2cf91129aba8"
     }
   ],
   "invocation_minimum": {

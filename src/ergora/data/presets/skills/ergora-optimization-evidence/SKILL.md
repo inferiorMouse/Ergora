@@ -4,6 +4,7 @@ description: Bind optimization findings, cross-direction handoffs and graduation
 ---
 
 Read the complete supplied task, structural ancestor material and predecessor originals. For domain screening, use the probe inventory to prune inapplicable sub-directions. All rules are in the frozen text for `text-only` use. Stay read-only and fit the evidence needed by successors within downstream compiled byte budgets.
+Explore bottlenecks with granted queries and probes without mid-run approval. Label profiles and their timings `exploratory`.
 
 Bind each finding and handoff to its full `producer leaf/run/round + local ID`. Preserve upstream IDs. For line citations require the supplied path, `source_commit`, `file_sha256` and 1-based line range. Otherwise cite `file::Symbol` or JSON path. Label values `measured`, `estimated`, `operator-supplied` or `synthetic`. Where evidence is missing, name the gap and smallest faithful probe.
 
@@ -19,3 +20,4 @@ Report cross-domain blockers in `advisory_blocker_handoffs` with `blocker`, `sug
 - Measurement — model-verification, cluster-resiliency.
 
 For graduation require zero-legacy deletion of defeated branches and dead toggles, five-rung contract-parity replay including Rung 4 checkpoint save/restore strict resume parity, the environment change record, repository lint/tests and two-axis measured-adoption review. Proposal handoffs confer no execution or adoption authority.
+For final acceptance, require independent correctness parity and paired, unprofiled baseline and candidate benchmarks on the frozen workload.

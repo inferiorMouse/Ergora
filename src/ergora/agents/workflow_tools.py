@@ -2,6 +2,8 @@
 
 from collections.abc import Iterable
 from copy import deepcopy
+from pathlib import Path
+from typing import TypedDict, Unpack
 
 from ergora.agents import job_tool
 from ergora.configuration import catalog
@@ -48,6 +50,12 @@ def resolve(capability: str) -> WorkflowTool:
         raise ValueError(f"Unknown workflow tool capability: {capability}") from None
 
 
+def is_read_only_analyzer(capability: str) -> bool:
+    """Only registered operations with a verified read grant can use packet-based admission."""
+    tool = resolve(capability)
+    return tool.node["authorization"] == "selected_review_packet" and not tool.requires_shell
+
+
 def catalog_nodes() -> dict[str, list[dict]]:
     """Project registered capabilities into the existing workflow-node catalog shape."""
     nodes: dict[str, list[dict]] = {}
@@ -67,8 +75,35 @@ def root_input_port(node, nodes, port):
     return None
 
 
-def admit_tools(state, project, composition, inputs, allowed_tools):
+class _ReadGrants(TypedDict, total=False):
+    include_request: bool
+    review_packet: dict | None
+
+
+def _tool_request(node, nodes, inputs, allowed_tools, review_packet):
+    capability = node["capability"]
+    if review_packet is not None and is_read_only_analyzer(capability):
+        port = root_input_port(node, nodes, 'request') if 'request' in node['inputs'] else None
+        request = hotspot_tool.packet_selection(Path(review_packet["directory"]),
+                                                  packet_sha256=review_packet["packet_sha256"])
+        if port in inputs and inputs[port] != request:
+            raise ValueError("Tool request differs from the selected review packet")
+    else:
+        if capability not in allowed_tools:
+            raise ValueError(f'Confirm tool execution with --allow-tool {capability}')
+        port = root_input_port(node, nodes, 'request')
+        if port is None:
+            raise ValueError('Tool request must come from a selected root input')
+        if port not in inputs:
+            raise ValueError(f"Missing tool request at root input {port}")
+        request = inputs[port]
+    return request
+
+
+def admit_tools(state, project, composition, inputs, allowed_tools, **grants: Unpack[_ReadGrants]):
     """Bind each capability to its operator-selected source before dispatch."""
+    if unknown := grants.keys() - _ReadGrants.__annotations__.keys():
+        raise TypeError(f'Unknown workflow tool grants: {sorted(unknown)}')
     nodes = {item['path']: item for item in composition['instances']}
     bindings, selections = {}, set()
     for path, node in nodes.items():
@@ -81,20 +116,16 @@ def admit_tools(state, project, composition, inputs, allowed_tools):
             raise RouteBlocked(path, str(error)) from error
         if tool.requires_shell and node["permissions"].get("shell") is not True:
             raise RouteBlocked(path, "A command Job requires the frozen shell permission")
-        if capability not in allowed_tools:
-            raise RouteBlocked(path, f'Confirm tool execution with --allow-tool {capability}')
-        port = root_input_port(node, nodes, 'request')
-        if port is None:
-            raise RouteBlocked(path, 'Tool request must come from a selected root input')
-        if port not in inputs:
-            raise RouteBlocked(path, f"Missing tool request at root input {port}")
         try:
-            intent = tool.prepare(state, project['id'], project['revision'], inputs[port])
+            request = _tool_request(node, nodes, inputs, allowed_tools, grants.get("review_packet"))
+            intent = tool.prepare(state, project['id'], project['revision'], request)
         except (OSError, ValueError) as error:
             raise RouteBlocked(path, str(error)) from error
         identity = (capability, agent_sources.sha(intent))
         if identity in selections:
             raise RouteBlocked(path, 'An original tool selection can supply only one instance per workflow')
         selections.add(identity)
-        bindings[path] = {'capability': capability, 'intent': intent, 'input_sha256': agent_sources.sha(inputs[port])}
+        bindings[path] = {'capability': capability, 'intent': intent, 'input_sha256': agent_sources.sha(request)}
+        if grants.get("include_request"):
+            bindings[path]["request"] = request
     return bindings

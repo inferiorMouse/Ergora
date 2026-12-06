@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from ergora.agents import runs as agent_runs
-from ergora.autopilot import benchmark
+from ergora.autopilot import _store, benchmark, profiles
+from ergora.autopilot._rounds import load_round_history_entry
 from ergora.autopilot._types import (
     APPROVE_TOKENS,
     MAX_RESPONSE_EXCERPT_CHARS,
@@ -112,6 +113,29 @@ def uses_scoped_rendering(run: dict) -> bool:
     return workflow_definitions.uses_scoped_rendering(run.get("render_policy"), latest=workflow_definitions.RENDER_POLICY_V3)
 
 
+def requires_mcp_receipt(run: dict, leaf: dict) -> bool:
+    if "capability" in leaf or effective_leaf_mode(run["config"], leaf["path"]) != "task-mcp":
+        return False
+    context = run["initial_context"]
+    return ("owner_clock" in run or bool(_store.spilled_context(context, leaf))
+            or ("repo_view" in context and "workspace" in leaf["permissions"]["read"]))
+
+
+def extended_wall_grant(run: dict[str, Any]) -> int | None:
+    wall = profiles.declared_budget(run["config"]["budget"]).get("wall_seconds")
+    return wall if wall is not None and wall > 3600 else None
+
+
+def requires_leaf_envelope(run: dict[str, Any], leaf: dict[str, Any]) -> bool:
+    return "owner_clock" in run or requires_mcp_receipt(run, leaf) or extended_wall_grant(run) is not None
+
+
+def mcp_identity(parent: str, path: str, number: int, grant: str | None) -> dict | None:
+    if grant is None:
+        return None
+    return {"parent_run_id": parent, "instance": path, "dispatch_round": number, "grant_sha256": grant}
+
+
 def scoped_evidence(run: dict[str, Any], leaf_path: str) -> tuple[workflow_definitions.OperatorEvidence, ...]:
     if (
         not uses_scoped_rendering(run)
@@ -162,7 +186,7 @@ def read_bound_leaf_task(supplied: dict, run: dict, leaf: dict, dispatch_round: 
     if hashlib.sha256(task).hexdigest() != request["task_sha256"]:
         raise ReceiptVerificationError(path, "frozen task SHA-256 mismatch")
     envelope = supplied.get("leaf_envelope")
-    if "owner_clock" in run:
+    if requires_leaf_envelope(run, leaf):
         if not isinstance(envelope, dict) or (envelope["parent_run_id"], envelope["instance"], envelope["dispatch_round"]) != (
             run["run_id"], path, dispatch_round,
         ):
@@ -303,13 +327,25 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict, *, require_policy: bo
         control = Path(observed["run"].get("input_path") or supplied["path"]).parent.parent
     run_dir = control / "autopilot" / "runs" / run["run_id"]
     dispatch_round, task = read_bound_leaf_task(supplied, run, leaf, node.get("completed_round"), run_dir)
+    scope = {}
+    if "grant_sha256" in node or requires_mcp_receipt(run, leaf):
+        external, repo = _store.leaf_read_grants(run_dir, run, leaf)
+        grant = agent_runs.task_mcp_grant_digest(external_artifacts=external, repo_view=repo)
+        if grant != node.get("grant_sha256"):
+            raise ReceiptVerificationError(path, "Task MCP grant differs from the reservation")
+        try:
+            verified = agent_runs.verify_task_mcp_receipt(state, run["project"], run_id, input_digest=supplied["digest"],
+                parent_run_id=run["run_id"], instance=path, dispatch_round=dispatch_round, grant_sha256=grant)
+        except (OSError, ValueError) as error:
+            raise ReceiptVerificationError(path, str(error)) from error
+        scope = {key: verified[key] for key in ("grant_sha256", "scope_sha256")}
     binding = observed["run"].get("binding") or {}
     receipt = {
         "node": path, "short_node": leaf["short_path"], "role": leaf["role"], "agent_ref": dict(leaf["ref"]),
         "agent_run_id": run_id, "input_digest": supplied["digest"], "prompt_sha256": observed["prompt"]["sha256"],
         "result_sha256": observed["result"]["sha256"], "result_bytes": size, "result_relpath": f"runs/{run_id}/result.json",
         "backend": binding.get("tool"), "model": binding.get("model"), "verdict": verdict, "summary": summary or "(completed)",
-        "verified": True,
+        "verified": True, **scope,
     }
     return VerifiedLeafReceipt(receipt, document, supplied, task, dispatch_round)
 
@@ -324,7 +360,8 @@ def benchmark_response(original: VerifiedLeafReceipt) -> dict:
 def verify_benchmark_successor(state, run, previous):
     """Authenticate both selections again before preparing or reconciling their successor."""
     number = previous["round"]
-    history = run["round_history"][number - 1]
+    directory = state.root / "autopilot" / "runs" / run["run_id"]
+    history = load_round_history_entry(directory, run["round_history"][number - 1])
     prior = {**run, "round": number, "node_states": history["node_states"]}
     for leaf in run["leaves"]:
         if leaf["path"] not in (benchmark.DESIGN, benchmark.REVIEW):

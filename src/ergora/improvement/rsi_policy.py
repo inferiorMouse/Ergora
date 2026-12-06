@@ -112,6 +112,7 @@ class ObserverBudget:
 
     deadline: float
     tokens: int
+    wall_cap: float | None = None
 
     @classmethod
     def from_task(cls, wall_seconds, tokens, wall_share, cost_share):
@@ -122,7 +123,8 @@ class ObserverBudget:
             raise ValueError("Original provider token cost is incomplete")
         if type(wall_seconds) not in (int, float) or not math.isfinite(wall_seconds) or wall_seconds <= 0:
             raise ValueError("Original task wall time is incomplete")
-        budget = cls(time.monotonic() + wall_seconds * wall_share, int(tokens * cost_share))
+        cap = wall_seconds * wall_share
+        budget = cls(time.monotonic() + cap, int(tokens * cost_share), cap)
         budget.remaining()
         return budget
 
@@ -130,14 +132,14 @@ class ObserverBudget:
         seconds = self.deadline - time.monotonic()
         if seconds <= 0 or self.tokens <= 0:
             raise ValueError("Retrospective wall or cost cap exhausted")
-        return seconds
+        return min(seconds, self.wall_cap) if self.wall_cap is not None else seconds
 
     def reserve(self, tokens: int):
         self.remaining()
         if not 0 < tokens <= self.tokens:
             raise ValueError("Retrospective cost cap cannot fund the frozen replay leaf allowance")
         self.tokens -= tokens
-        return ObserverBudget(self.deadline, tokens)
+        return ObserverBudget(self.deadline, tokens, self.wall_cap)
 
     def invoke(self, send, request: dict) -> dict:
         # The trusted data-only transport owns metering and enforces the total request cap.
@@ -285,27 +287,57 @@ def _owner(state, project):
     return owner
 
 
-def observe(state: State, project: str, run: str, snapshot: str, suite: Path, *, wall_share: float, cost_share: float,
+def _recover_observation(state, owner, run, attempt, rows) -> dict | None:
+    prior = next((r for r in rows if r["run"] == run), None)
+    if prior:
+        _confirm_replay_selection(owner, prior)
+        return prior
+    proposal_file = attempt / "proposal.json"
+    if proposal_file.exists():
+        result = json.loads(proposal_file.read_bytes())
+        write_immutable_record(owner / (result["proposal"] + ".json"), result)
+        return result
+    reservation = attempt / "reservation.json"
+    if reservation.exists():
+        original = json.loads(reservation.read_bytes())
+        original["selected_digest"] = _best(state, owner, original)
+        return _record(state, owner, {**original, "reason": "Reserved observer invocation has no confirmed reply"})
+    return None
+
+
+def _observer_patch(response, run, snapshot, budget) -> dict:
+    if (set(response) != {"run", "snapshot", "patch"} or response["run"] != run or response["snapshot"] != snapshot):
+        raise ValueError("Observer response differs from its run, snapshot or patch contract")
+    budget.remaining()
+    patch = response["patch"]
+    if patch is None:
+        raise ValueError("Observer proposed no change")
+    if not isinstance(patch, dict):
+        raise ValueError("Observer must return at most one patch")
+    return patch
+
+
+def _check_observer_admission(row, telemetry, checked, spec, rows) -> None:
+    if row["selected_digest"] != row["snapshot"]:
+        raise ValueError("Stale selected workflow head")
+    evaluation.replay_graph(checked, spec)
+    admission = check_milestone_rsi_admission(row["run"], completed_milestones=[telemetry["run"]], recorded_reviews=rows)
+    if not admission["admitted"]:
+        raise ValueError(admission["reason"])
+
+
+def observe(state: State, project: str, run: str, snapshot: str, suite: Path, *, wall_share: float, cost_share: float,  # noqa: PLR0913, RUF100 - public call signature
             read, send) -> dict:
     owner = _owner(state, project)
     attempt = owner / hashlib.sha256(run.encode()).hexdigest()
     with file_lock(owner / ".lock"):
         _finish_append(state, owner)
         rows = _observer_rows(owner)
-        prior = next((r for r in rows if r["run"] == run), None)
-        if prior:
-            _confirm_replay_selection(owner, prior)
+        prior = _recover_observation(state, owner, run, attempt, rows)
+        if prior is not None:
             return prior
         proposal_file = attempt / "proposal.json"
-        if proposal_file.exists():
-            result = json.loads(proposal_file.read_bytes())
-            write_immutable_record(owner / (result["proposal"] + ".json"), result)
-            return result
         reservation = attempt / "reservation.json"
-        if reservation.exists():
-            original = json.loads(reservation.read_bytes())
-            original["selected_digest"] = _best(state, owner, original)
-            return _record(state, owner, {**original, "reason": "Reserved observer invocation has no confirmed reply"})
         row = _receipt(run, snapshot, None, None, snapshot)
         try:
             started = time.monotonic()
@@ -315,14 +347,8 @@ def observe(state: State, project: str, run: str, snapshot: str, suite: Path, *,
             telemetry, checked = retrospectives.observer_source(state, project, run, snapshot, spec, read)
             if "frozen_incumbent" in telemetry:
                 row["frozen_incumbent"] = snapshot
-            selected = _best(state, owner, row)
-            row["selected_digest"] = selected
-            if selected != snapshot:
-                raise ValueError("Stale selected workflow head")
-            evaluation.replay_graph(checked, spec)
-            admission = check_milestone_rsi_admission(run, completed_milestones=[telemetry["run"]], recorded_reviews=rows)
-            if not admission["admitted"]:
-                raise ValueError(admission["reason"])
+            row["selected_digest"] = _best(state, owner, row)
+            _check_observer_admission(row, telemetry, checked, spec, rows)
             # Only metered Agent calls fund data-only inference. A Job contributes no allowance.
             tokens = telemetry.get("agent_tokens", telemetry["tokens"])
             budget = ObserverBudget.from_task(telemetry["wall_seconds"], tokens, wall_share, cost_share)
@@ -346,14 +372,7 @@ def observe(state: State, project: str, run: str, snapshot: str, suite: Path, *,
             write_immutable_record(reservation, row)
             fsync_directory(owner)
             response = budget.invoke(send, request)
-            if (set(response) != {"run", "snapshot", "patch"} or response["run"] != run or response["snapshot"] != snapshot):
-                raise ValueError("Observer response differs from its run, snapshot or patch contract")
-            budget.remaining()
-            patch = response["patch"]
-            if patch is None:
-                raise ValueError("Observer proposed no change")
-            if not isinstance(patch, dict):
-                raise ValueError("Observer must return at most one patch")
+            patch = _observer_patch(response, run, snapshot, budget)
             row["patch"] = hashlib.sha256(canonical_json_bytes(patch)).hexdigest()
             with tempfile.TemporaryDirectory(dir=attempt) as temp:
                 candidate = retrospectives.observer_candidate(state, source, Path(temp) / "assets", patch, spec)
@@ -386,17 +405,7 @@ def _timing_repeats(results: dict, spec: dict) -> set[str]:
     return repeats
 
 
-def measure_template_trial(state: State, baseline: Path, candidate: Path, suite: Path, directory: Path,
-                           replay, budget: ObserverBudget, limits: dict, *, tool_attempts: dict,
-                           suite_sha256: str | None = None, source: dict | None = None) -> dict:
-    """Freeze every arm before replaying any case under the original shared allowance."""
-    suite_sha, spec = evaluation.workflow_suite(suite, suite_sha256)
-    if "pairs" not in spec:
-        raise ValueError("Template measurement needs a paired suite")
-    limits = {**limits, "model_revision": spec["model_revision"],
-              "max_prompt_bytes": min(limits["max_prompt_bytes"], spec.get("max_prompt_bytes", 16_384))}
-    if limits["max_leaf_tokens"] != spec["max_leaf_tokens"] or limits["endpoint"] != spec["replay_endpoint"]:
-        raise ValueError("Measurement requires the suite's frozen replay limits and endpoint")
+def _freeze_trial_inputs(directory, baseline, candidate, budget) -> dict:
     check_input_path(directory.absolute(), directory.absolute().parent)
     if any(directory.resolve().is_relative_to(path.resolve()) for path in (baseline, candidate)):
         raise ValueError("Trial capture requires a new directory outside both input manifests")
@@ -410,6 +419,36 @@ def measure_template_trial(state: State, baseline: Path, candidate: Path, suite:
         manifests[label] = workflows.inspect_manifest(frozen)
         if manifests[label]["digest"] != original["digest"]:
             raise ValueError("Workflow changed during trial capture")
+    return manifests
+
+
+def _measure_trial_arms(manifests, arms, spec, measure) -> None:
+    # Freeze every deletion before spending tokens. A broken bypass gives no retention witness.
+    results = {}
+    if len(manifests) != len(arms):
+        return
+    for label in manifests:
+        results[label] = measure(label, "replay")
+        if not results[label]["complete"]:
+            return
+    repeats = _timing_repeats(results, spec)
+    for label in reversed(manifests):
+        if label in repeats and not measure(label, "repeat")["complete"]:
+            return
+
+
+def measure_template_trial(state: State, baseline: Path, candidate: Path, suite: Path, directory: Path,  # noqa: PLR0913, RUF100 - public call signature
+                           replay, budget: ObserverBudget, limits: dict, *, tool_attempts: dict,
+                           suite_sha256: str | None = None, source: dict | None = None) -> dict:
+    """Freeze every arm before replaying any case under the original shared allowance."""
+    suite_sha, spec = evaluation.workflow_suite(suite, suite_sha256)
+    if "pairs" not in spec:
+        raise ValueError("Template measurement needs a paired suite")
+    limits = {**limits, "model_revision": spec["model_revision"],
+              "max_prompt_bytes": min(limits["max_prompt_bytes"], spec.get("max_prompt_bytes", 16_384))}
+    if limits["max_leaf_tokens"] != spec["max_leaf_tokens"] or limits["endpoint"] != spec["replay_endpoint"]:
+        raise ValueError("Measurement requires the suite's frozen replay limits and endpoint")
+    manifests = _freeze_trial_inputs(directory, baseline, candidate, budget)
     candidate = Path(manifests["candidate"]["path"])
     original = manifests["baseline"]["manifest"]
     if (original["root"]["id"] != spec["workflow"] or original["grant"] != manifests["candidate"]["manifest"]["grant"]
@@ -439,18 +478,7 @@ def measure_template_trial(state: State, baseline: Path, candidate: Path, suite:
         arms[label][sample + "_sha256"] = result["ref"]
         return result
 
-    # Freeze every deletion before spending tokens. A broken bypass gives no retention witness.
-    results = {}
-    if len(manifests) == len(arms):
-        for label in manifests:
-            results[label] = measure(label, "replay")
-            if not results[label]["complete"]:
-                break
-        else:
-            repeats = _timing_repeats(results, spec)
-            for label in reversed(manifests):
-                if label in repeats and not measure(label, "repeat")["complete"]:
-                    break
+    _measure_trial_arms(manifests, arms, spec, measure)
     path = directory / "ablation.json"
     index = {"format": "workflow-ablation", "suite_sha256": suite_sha, "evaluator_sha256": spec["evaluator_sha256"],
              "source": source, "model_revision": spec["model_revision"], "limits": limits, "arms": arms,
@@ -462,46 +490,74 @@ def measure_template_trial(state: State, baseline: Path, candidate: Path, suite:
     return {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest()}
 
 
-def _measure_proposal(state, row, suite, spec, source, candidate, scratch, replay, budget, limits, telemetry):
-    attempts = telemetry["attempts"]
-    snapshot = row["snapshot"]
-    if "pairs" in spec:
-        sealed = measure_template_trial(state, source, Path(candidate["path"]), suite, scratch / "trial",
-                                        replay, budget, limits, tool_attempts=attempts, suite_sha256=row["suite"],
-                                        source={"project": row["project"], "run": row["run"], "proposal": row["proposal"],
-                                                "snapshot": snapshot, "manifest_sha256": telemetry["manifest_digest"]})
-        archive = Path(sealed["path"])
-        row["ablation"] = {**sealed, "path": archive.relative_to(scratch.parent).as_posix()}
-        report = evaluation.ablation_report(suite, archive, sealed["sha256"])
+@dataclass
+class _ProposalReplay:
+    state: State
+    suite: Path
+    scratch: Path
+    replay: Any
+    budget: ObserverBudget
+    source: Path
+
+    def measure(self, row, spec, candidate, limits, telemetry):
+        attempts = telemetry["attempts"]
+        snapshot = row["snapshot"]
+        if "pairs" in spec:
+            sealed = measure_template_trial(self.state, self.source, Path(candidate["path"]), self.suite, self.scratch / "trial",
+                                            self.replay, self.budget, limits, tool_attempts=attempts, suite_sha256=row["suite"],
+                                            source={"project": row["project"], "run": row["run"], "proposal": row["proposal"],
+                                                    "snapshot": snapshot, "manifest_sha256": telemetry["manifest_digest"]})
+            archive = Path(sealed["path"])
+            row["ablation"] = {**sealed, "path": archive.relative_to(self.scratch.parent).as_posix()}
+            report = evaluation.ablation_report(self.suite, archive, sealed["sha256"])
+            self._record_trial_receipts(row, candidate, report, archive)
+            return report["eligible"], report["reason"], report["deltas"]
+        results = []
+        for label, manifest in (("baseline", self.source), ("candidate", Path(candidate["path"]))):
+            evaluation.workflow_suite(self.suite, row["suite"])
+            result = evaluation.workflow_replay(manifest, spec, self.scratch / label, self.replay, self.budget, limits, tool_attempts=attempts)
+            results.append(result)
+            row[label + "_replay"] = {"sha256": result["ref"], "path": str(Path(result["path"]).relative_to(self.scratch.parent))}
+            if not result["complete"]:
+                raise ValueError(result["reason"] or "Incomplete replay")
+        evaluation.workflow_suite(self.suite, row["suite"])
+        baseline, revised = results
+        promote, reason, deltas = evaluation.workflow_verdict(baseline["metrics"], revised["metrics"], spec)
+        if baseline["reason"] or revised["reason"]:
+            return False, baseline["reason"] or revised["reason"], deltas
+        if any(new < old - spec["score_tolerance"] for old, new in zip(baseline["scores"], revised["scores"], strict=True)):
+            return False, "End-to-end case quality regressed", deltas
+        if promote:
+            evaluation.confirm_workflow_replay(baseline, spec, snapshot)
+            evaluation.confirm_workflow_replay(revised, spec, candidate["manifest"]["root"]["digest"])
+        return promote, reason, deltas
+
+    def _record_trial_receipts(self, row, candidate, report, archive) -> None:
+        snapshot = row["snapshot"]
         for label, digest in (("baseline", snapshot), ("candidate", candidate["manifest"]["root"]["digest"])):
             arm = report["receipts"][label]
             if arm["root"]["digest"] != digest or (label == "candidate" and arm["manifest_sha256"] != candidate["digest"]):
                 raise ValueError("Trial arm differs from the reserved proposal")
             if "replay_sha256" in arm:
                 path = archive.parent / label / "replay" / "result.json"
-                row[label + "_replay"] = {"sha256": arm["replay_sha256"], "path": path.relative_to(scratch.parent).as_posix()}
+                row[label + "_replay"] = {"sha256": arm["replay_sha256"], "path": path.relative_to(self.scratch.parent).as_posix()}
         row["paired"] = {label: {k: arm[k] for k in ("recall", "false_alarm_rate")}
                          for label in ("baseline", "candidate") if "metrics" in (arm := report["arms"][label])}
-        return report["eligible"], report["reason"], report["deltas"]
-    results = []
-    for label, manifest in (("baseline", source), ("candidate", Path(candidate["path"]))):
-        evaluation.workflow_suite(suite, row["suite"])
-        result = evaluation.workflow_replay(manifest, spec, scratch / label, replay, budget, limits, tool_attempts=attempts)
-        results.append(result)
-        row[label + "_replay"] = {"sha256": result["ref"], "path": str(Path(result["path"]).relative_to(scratch.parent))}
-        if not result["complete"]:
-            raise ValueError(result["reason"] or "Incomplete replay")
-    evaluation.workflow_suite(suite, row["suite"])
-    baseline, revised = results
-    promote, reason, deltas = evaluation.workflow_verdict(baseline["metrics"], revised["metrics"], spec)
-    if baseline["reason"] or revised["reason"]:
-        return False, baseline["reason"] or revised["reason"], deltas
-    if any(new < old - spec["score_tolerance"] for old, new in zip(baseline["scores"], revised["scores"], strict=True)):
-        return False, "End-to-end case quality regressed", deltas
-    if promote:
-        evaluation.confirm_workflow_replay(baseline, spec, snapshot)
-        evaluation.confirm_workflow_replay(revised, spec, candidate["manifest"]["root"]["digest"])
-    return promote, reason, deltas
+
+    def confirm_selection(self, row, candidate, document, read) -> None:
+        self.budget.remaining()
+        ref = document["candidate"]
+        if workflows.inspect_manifest(Path(candidate["path"]))["digest"] != candidate["digest"]:
+            raise ValueError("Replayed candidate manifest changed before publication")
+        telemetry = read(self.state, document["project"], document["run"], document["snapshot"])
+        if hashlib.sha256(canonical_json_bytes(telemetry)).hexdigest() != document["telemetry"]:
+            raise ValueError("Source telemetry changed during replay")
+        evaluation.workflow_suite(self.suite, document["suite"])
+        self.budget.remaining()
+        row.update(verdict="promote", selected_digest=ref["digest"], version=ref["version"])
+        if "frozen_incumbent" in row:
+            row["replay_selection"] = {"path": Path(candidate["path"]).relative_to(self.scratch.parent).as_posix(),
+                                       "sha256": candidate["digest"]}
 
 
 def _check_verify_retry(prior: dict, document: dict, proposal: str, verification: dict) -> None:
@@ -519,29 +575,58 @@ def _check_verify_retry(prior: dict, document: dict, proposal: str, verification
         raise ValueError("Verification retry conflicts with the settled suite or expected incumbent")
 
 
-def verify(state: State, project: str, proposal: str, suite: Path, expected_best: str | None = None, *, read, replay) -> dict:
+def _read_reserved_proposal(owner, proposal, project) -> dict:
+    document = json.loads((owner / (proposal + ".json")).read_bytes())
+    if (document.pop("proposal") != proposal or document["project"] != project
+            or hashlib.sha256(canonical_json_bytes(document)).hexdigest() != proposal):
+        raise ValueError("Proposal differs from the original reserved response")
+    return document
+
+
+def _recover_verification(state, owner, document, proposal, verification) -> dict | None:
+    run = document["run"]
+    prior = next((r for r in _observer_rows(owner) if r["run"] == run), None)
+    if prior:
+        _check_verify_retry(prior, document, proposal, verification)
+    recovered = _finish_append(state, owner)
+    if recovered and recovered["run"] == run:
+        return recovered
+    if prior:
+        _confirm_replay_selection(owner, prior)
+        return prior
+    return None
+
+
+def _verification_inputs(state, suite, row, document, read):
+    project, run, snapshot = document["project"], document["run"], document["snapshot"]
+    selected = row["selected_digest"]
+    expected_best = row["verification"]["expected_best"]
+    submitted_suite = row["verification"]["suite"]
+    if snapshot != selected or (expected_best is not None and expected_best != selected):
+        raise ValueError("Stale expected incumbent")
+    if submitted_suite != document["suite"]:
+        raise ValueError("Registered workflow suite or benchmark bytes changed")
+    _, spec = evaluation.workflow_suite(suite, submitted_suite)
+    telemetry, _ = retrospectives.observer_source(state, project, run, snapshot, spec, read)
+    if hashlib.sha256(canonical_json_bytes(telemetry)).hexdigest() != document["telemetry"]:
+        raise ValueError("Original run telemetry changed after observation")
+    return spec, telemetry
+
+
+def verify(state: State, project: str, proposal: str, suite: Path, expected_best: str | None = None, *, read, replay) -> dict:  # noqa: PLR0913, RUF100 - public call signature
     if not re.fullmatch("[a-f0-9]{64}", proposal):
         raise ValueError("Invalid observer proposal digest")
     owner = _owner(state, project)
     with file_lock(owner / ".lock"):
-        document = json.loads((owner / (proposal + ".json")).read_bytes())
-        if (document.pop("proposal") != proposal or document["project"] != project
-                or hashlib.sha256(canonical_json_bytes(document)).hexdigest() != proposal):
-            raise ValueError("Proposal differs from the original reserved response")
+        document = _read_reserved_proposal(owner, proposal, project)
         run, snapshot = document["run"], document["snapshot"]
         try:
             submitted_suite = evaluation.workflow_suite_digest(suite)
         except (OSError, ValueError) as error:
             raise ValueError(f"Cannot identify verification suite: {error}") from error
         verification = {"suite": submitted_suite, "expected_best": expected_best}
-        prior = next((r for r in _observer_rows(owner) if r["run"] == run), None)
-        if prior:
-            _check_verify_retry(prior, document, proposal, verification)
-        recovered = _finish_append(state, owner)
-        if recovered and recovered["run"] == run:
-            return recovered
-        if prior:
-            _confirm_replay_selection(owner, prior)
+        prior = _recover_verification(state, owner, document, proposal, verification)
+        if prior is not None:
             return prior
         workflow = document["candidate"]["id"]
         row = _receipt(run, snapshot, document["suite"], workflow, snapshot)
@@ -553,14 +638,7 @@ def verify(state: State, project: str, proposal: str, suite: Path, expected_best
         scratch = owner / (proposal + "-replay")
         budget = ObserverBudget(time.monotonic() + document["seconds"], document["tokens"])
         try:
-            if snapshot != selected or (expected_best is not None and expected_best != selected):
-                raise ValueError("Stale expected incumbent")
-            if submitted_suite != document["suite"]:
-                raise ValueError("Registered workflow suite or benchmark bytes changed")
-            _, spec = evaluation.workflow_suite(suite, submitted_suite)
-            telemetry, _ = retrospectives.observer_source(state, project, run, snapshot, spec, read)
-            if hashlib.sha256(canonical_json_bytes(telemetry)).hexdigest() != document["telemetry"]:
-                raise ValueError("Original run telemetry changed after observation")
+            spec, telemetry = _verification_inputs(state, suite, row, document, read)
             if scratch.exists():
                 raise ValueError("Original replay reservation ended without a committed selection")
             scratch.mkdir()
@@ -573,22 +651,11 @@ def verify(state: State, project: str, proposal: str, suite: Path, expected_best
                       "max_leaf_tokens": spec["max_leaf_tokens"], "endpoint": spec["replay_endpoint"]}
             if "pairs" in spec:
                 row["project"] = project
-            promote, reason, deltas = _measure_proposal(state, row, suite, spec, source, candidate, scratch, replay,
-                                                       budget, limits, telemetry)
+            session = _ProposalReplay(state, suite, scratch, replay, budget, source)
+            promote, reason, deltas = session.measure(row, spec, candidate, limits, telemetry)
             row.update(reason=reason, deltas=deltas)
             if promote:
-                budget.remaining()
-                ref = document["candidate"]
-                if workflows.inspect_manifest(Path(candidate["path"]))["digest"] != candidate["digest"]:
-                    raise ValueError("Replayed candidate manifest changed before publication")
-                if hashlib.sha256(canonical_json_bytes(read(state, project, run, snapshot))).hexdigest() != document["telemetry"]:
-                    raise ValueError("Source telemetry changed during replay")
-                evaluation.workflow_suite(suite, document["suite"])
-                budget.remaining()
-                row.update(verdict="promote", selected_digest=ref["digest"], version=ref["version"])
-                if "frozen_incumbent" in row:
-                    row["replay_selection"] = {"path": Path(candidate["path"]).relative_to(owner).as_posix(),
-                                               "sha256": candidate["digest"]}
+                session.confirm_selection(row, candidate, document, read)
         except (ValueError, OSError, KeyError, TypeError, RuntimeError) as error:
             row.update(reason=str(error))
         return _record(state, owner, row, budget)

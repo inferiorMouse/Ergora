@@ -326,6 +326,15 @@ def _snapshot_from_run_and_events(
     }
 
 
+def _active_supervisor_run(state: State, session_id: str) -> str | None:
+    try:
+        session = autopilot_supervisor.load_session(state, session_id)
+    except autopilot_engine.AutopilotNotFoundError:
+        return None
+    run_id = session.get("active_run_id")
+    return run_id if isinstance(run_id, str) and run_id else None
+
+
 def _build_autopilot_progress_snapshot(
     state: State,
     supervisor_session_id: str,
@@ -333,20 +342,21 @@ def _build_autopilot_progress_snapshot(
     events_limit: int = 10,
 ) -> dict[str, Any] | None:
     try:
-        sess = autopilot_supervisor.load_session(state, supervisor_session_id)
-        run_id = sess.get("active_run_id")
-        if not isinstance(run_id, str) or not run_id:
+        run_id = _active_supervisor_run(state, supervisor_session_id)
+        if run_id is None:
             return None
         run = autopilot_engine.inspect_run(state, run_id)
         events_doc = autopilot_engine.read_run_events(state, run_id, after_seq=0, limit=events_limit)
-    except (OSError, ValueError):
-        return None
+    except (OSError, ValueError) as error:
+        return {"error": str(error)}
     return _snapshot_from_run_and_events(run, events_doc)
 
 
 def _format_autopilot_hud_badge(snapshot: dict[str, Any] | None) -> str:
     if snapshot is None:
         return ""
+    if "error" in snapshot:
+        return f"autopilot error: {snapshot['error']}"
     cp = snapshot.get("pending_checkpoint")
     if isinstance(cp, dict):
         return (
@@ -369,6 +379,8 @@ def _format_autopilot_hud_badge(snapshot: dict[str, Any] | None) -> str:
 def _format_autopilot_panel_text(snapshot: dict[str, Any] | None, *, events_limit: int = 8) -> str:
     if snapshot is None:
         return "Autopilot panel: no active run bound to this session. Use `/autopilot start <goal>`."
+    if "error" in snapshot:
+        return f"Autopilot panel error: {snapshot['error']}"
     lines = [
         f"Autopilot Progress Panel — run={snapshot['run_id']} ({snapshot['workflow']})",
         f"  Phase      : {snapshot['phase']} (round {snapshot['round']}/{snapshot['max_rounds']}, "
@@ -424,15 +436,14 @@ def _fetch_live_autopilot_update(
 ) -> tuple[str | None, int, list[dict[str, Any]], dict[str, Any] | None]:
     """Read supervisor session, run state, and incremental events in one single off-loop pass."""
     try:
-        sess = autopilot_supervisor.load_session(session.state, session.supervisor_session_id)
-        run_id = sess.get("active_run_id")
-        if not isinstance(run_id, str) or not run_id:
+        run_id = _active_supervisor_run(session.state, session.supervisor_session_id)
+        if run_id is None:
             return None, 0, [], None
         after_seq = cursor_seq if cursor_run_id == run_id else 0
         run = autopilot_engine.inspect_run(session.state, run_id)
         events_doc = autopilot_engine.read_run_events(session.state, run_id, after_seq=after_seq, limit=50)
-    except (OSError, ValueError):
-        return cursor_run_id, cursor_seq, [], session._cached_autopilot_progress
+    except (OSError, ValueError) as error:
+        return cursor_run_id, cursor_seq, [], {"error": str(error)}
     new_events = list(events_doc["events"])
     next_seq = int(events_doc["last_seq"]) if new_events else after_seq
     prev_recent = (
@@ -460,6 +471,7 @@ async def _poll_autopilot_events_once(
         int(cursor.get("seq") or 0),
     )
     session._cached_autopilot_progress = snap
+    app.invalidate()
     if run_id is None:
         return
     cursor["run_id"] = run_id
@@ -467,7 +479,6 @@ async def _poll_autopilot_events_once(
     if new_events:
         lines = [autopilot_engine.format_event_line(ev) for ev in new_events]
         append("\n".join(lines))
-    app.invalidate()
 
 
 async def _run_live_autopilot_poller(
@@ -478,8 +489,8 @@ async def _run_live_autopilot_poller(
 ) -> None:
     initial = await asyncio.to_thread(session.autopilot_progress_snapshot, events_limit=1)
     cursor: dict[str, Any] = {
-        "run_id": initial["run_id"] if initial is not None else None,
-        "seq": initial["latest_event_seq"] if initial is not None else 0,
+        "run_id": (initial or {}).get("run_id"),
+        "seq": (initial or {}).get("latest_event_seq", 0),
     }
     while not stop_poll.is_set():
         await asyncio.sleep(0.25)
@@ -957,11 +968,12 @@ class TuiSession:
             return CommandResult(
                 output=self.format_autopilot_panel(snapshot, events_limit=12),
                 data={"autopilot_progress": snapshot},
+                status="error" if snapshot and "error" in snapshot else "ok",
             )
         try:
             try:
                 autopilot_supervisor.load_session(self.state, self.supervisor_session_id)
-            except ValueError:
+            except autopilot_engine.AutopilotNotFoundError:
                 autopilot_supervisor.open_session(
                     self.state,
                     autopilot_supervisor.OpenSessionOptions(
@@ -987,7 +999,6 @@ class TuiSession:
             output=(
                 "Independent verification & review gates:\n"
                 "  - Review packets  : ergora run review ...\n"
-                "  - Task acceptance : ergora run campaign ...\n"
                 f"  - Goal Lock       : {self.goal_state.status} (autopilot-supervisor session={self.supervisor_session_id})"
             )
         )

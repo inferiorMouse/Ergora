@@ -20,6 +20,7 @@
       "tests/test_kernel_safety_matrix.py",
       "tests/test_a2a_outbound.py",
       "tests/test_autopilot.py",
+      "tests/test_per_leaf_timeouts.py",
       "tests/test_cluster_allocators.py",
       "tests/test_components.py",
       "tests/test_command_completion.py",
@@ -49,10 +50,12 @@
       "tests/test_workflow_tool_lifecycle.py"
     ],
     [
+      "tests/test_adapter_telemetry.py",
       "tests/test_composition_invocations.py",
       "tests/test_composition_manifests.py",
       "tests/test_docs_terminal_demos.py",
       "tests/test_fixed_observations.py",
+      "tests/test_identity.py",
       "tests/test_job_runners.py",
       "tests/test_local_gpu_pool.py",
       "tests/test_local_gpu_guard.py",
@@ -62,6 +65,8 @@
       "tests/test_project_configuration.py",
       "tests/test_review_hotspots.py",
       "tests/test_review_packets.py",
+      "tests/test_artifact_query.py",
+      "tests/test_large_artifacts.py",
       "tests/test_task_mcp.py"
     ],
     [
@@ -70,6 +75,7 @@
       "tests/test_schema_contracts.py",
       "tests/test_skills_evaluation.py",
       "tests/test_rsi_policy.py",
+      "tests/test_round_offload.py",
       "tests/test_autopilot_handoff.py"
     ],
     [

@@ -6,6 +6,26 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+Autopilot now binds frozen repository views and oversized context to native leaf receipts. Bounded runs expose external-action and budget decisions, and may recall and distill source-bound local lessons. The selected Linux suites passed 1,090 tests and skipped one Temporal CLI case. [Run integration](delivery/graph-execution.md#frozen-inputs-and-run-decisions) · [Source checks](delivery/foundation-hardening.md#run-integration-checks)
+
+The integrated source now includes adapter telemetry, card-bound checkpoint edits, Job cancellation attribution and bounded artifact queries. The selected Linux suites passed 680 tests and skipped five native Windows cases. [Integration checks](delivery/foundation-hardening.md#integrated-source-checks)
+
+Agent attempts now record provider model and token observations with their source digests. Fresh SDK notifications can extend a silent leaf’s inactivity window up to its original wall deadline. [Delivery record](delivery/graph-execution.md#adapter-telemetry-and-inactivity)
+
+The repository Ruff gate covers Python examples and checks complexity in evaluation, retrospectives and RSI policy. Autopilot timing tests use an injected clock for retry accounting and verify native cancellation before the driver settles. [Source delivery](delivery/foundation-hardening.md#evaluation-governance-and-autopilot-timing)
+
+Supervisor chat binds approvals to the displayed decision ID. CLI and HTTP route previews report the selected leaf bindings. Manual research and Skill evaluation remain available after retirement of scheduled research and automated Skill search. Linux source validation passed 2,047 distinct cases with two skips. [Delivery record](delivery/graph-execution.md#operator-decisions-and-route-previews)
+
+Autopilot records each leaf's hard and idle timeout sources at admission. Parallel review and same-round retry use the original per-leaf grants. All 268 selected timeout, Autopilot and governance tests passed. [Delivery record](delivery/bundled-presets.md#per-leaf-timeout-grants)
+
+Autopilot now archives completed and partially revised rounds in immutable, digest-addressed files. A storage test with 50 archived rounds kept the current state at 27,967 bytes. Recovery and handoff inspection verify the original round bytes. [Delivery record](delivery/graph-execution.md#immutable-round-history)
+
+Task MCP scopes can grant external artifact pages and bounded read-only queries. All 191 selected Linux source tests and 106 additional architecture and CI checks passed. [Delivery record](delivery/foundation-hardening.md#external-artifact-queries)
+
+Local artifact handles now bind external files to packed block hashes. Task MCP uses the shared reader for its existing snapshot pages. The selected Linux source suites passed 374 tests and skipped eight optional integration cases. [Delivery record](delivery/foundation-hardening.md#local-artifact-handles)
+
+Maintainers can check and update bundled definition pins before publication. Native packets and storage observations now share the canonical JSON encoder. [Delivery record](delivery/bundled-presets.md#synchronizing-bundled-definitions)
+
 Diagnostic benchmark prompts identify the raw stdout digest and frozen candidate set. The measurement reviewer receives the proposed card digest and checks its physical evidence before deciding whether to approve. Reviewers also receive the seed measurement and scoring window for cross-round comparisons. Accepted handoffs expose the verified stop reason and incumbent. [Delivery record](delivery/graph-execution.md#benchmark-round-feedback-and-handoff)
 
 Review recovery now checks the original native attempt before retrying. Packet admission supplies frozen context to reviewers and identifies check logs that declare another commit. All 832 selected source tests passed. [Source delivery](delivery/bundled-presets.md#review-recovery-and-source-evidence)

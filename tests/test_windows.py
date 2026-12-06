@@ -110,6 +110,38 @@ def test_windows_nofollow_rejects_nul_before_native_path_conversion(tmp_path, wi
     convert.assert_not_called()
 
 
+def test_windows_round_publication_releases_directory_handle_for_cleanup(tmp_path, windows_file_api):
+    api, convert = windows_file_api
+    folder = tmp_path / 'rounds'
+    folder.mkdir()
+
+    def directory_attributes(_handle, _kind, out, _size):
+        ctypes.cast(out, ctypes.POINTER(ctypes.c_uint32))[0] = 0x10
+        return 1
+
+    api.GetFileInformationByHandleEx.side_effect = directory_attributes
+    convert.return_value = os.open(os.devnull, os.O_RDONLY)
+    with assets.pinned_directory(folder) as descriptor:
+        assert descriptor is None
+        os.fstat(convert.return_value)
+        assets.write_atomic_bytes(folder / 'round.json', b'{}', exclusive=True)
+    # Pin the directory with FILE_TRAVERSE | FILE_READ_ATTRIBUTES and FILE_SHARE_READ | FILE_SHARE_WRITE (no FILE_SHARE_DELETE).
+    api.CreateFileW.assert_called_once_with(str(folder.absolute()), 0xA0, 3, None, 3, 0x02200000, None)
+    with pytest.raises(OSError):
+        os.fstat(convert.return_value)
+    shutil.rmtree(folder)
+
+
+def test_windows_round_publication_rejects_a_regular_file(tmp_path, windows_file_api):
+    api, convert = windows_file_api
+    path = tmp_path / 'rounds'
+    path.touch()
+    with pytest.raises(ValueError, match='Expected a directory: rounds'), assets.pinned_directory(path):
+        pytest.fail('Regular file admitted as a publication directory')
+    api.CloseHandle.assert_called_once_with(101)
+    convert.assert_not_called()
+
+
 @pytest.mark.parametrize('failure', ['reparse', 'attributes', 'crt'])
 def test_windows_control_input_rejects_unsafe_handle_and_closes_it(tmp_path, windows_file_api, failure):
     api, convert = windows_file_api
@@ -203,6 +235,66 @@ def test_windows_strict_read_rechecks_ancestor_after_open_before_read(tmp_path, 
     api.CloseHandle.assert_not_called()
     with pytest.raises(OSError):
         os.fstat(descriptors[0])
+
+
+def _win_permission_error(code: int, message: str) -> PermissionError:
+    if os.name == 'nt':
+        return PermissionError(errno.EACCES, message, None, code)
+
+    class _SimulatedWinPermissionError(PermissionError):
+        pass
+
+    err = _SimulatedWinPermissionError(errno.EACCES, message)
+    err.winerror = code  # type: ignore[attr-defined]
+    return err
+
+
+def test_windows_write_atomic_bytes_retries_transient_sharing_violations(tmp_path, monkeypatch):
+    target = tmp_path / 'marker.json'
+    target.write_bytes(b'old')
+    sleeps: list[float] = []
+    replace_calls = 0
+    real_replace = os.replace
+
+    def flaky_replace(src, dst):
+        nonlocal replace_calls
+        replace_calls += 1
+        if replace_calls < 3:
+            raise _win_permission_error(32, 'Sharing violation')
+        return real_replace(src, dst)
+
+    def fatal_replace(src, dst):
+        raise _win_permission_error(19, 'Write protected')
+
+    simulated_os = SimpleNamespace(**{**vars(os), 'name': 'nt', 'replace': flaky_replace})
+    monkeypatch.setattr(assets, 'os', simulated_os)
+    monkeypatch.setattr(assets.time, 'sleep', sleeps.append)
+
+    assets.write_atomic_bytes(target, b'new')
+    assert target.read_bytes() == b'new'
+    assert replace_calls == 3 and len(sleeps) == 2
+
+    simulated_os.replace = fatal_replace
+    with pytest.raises(PermissionError, match='Write protected'):
+        assets.write_atomic_bytes(target, b'blocked')
+    assert len(sleeps) == 2 and not list(tmp_path.glob('.pending-*'))
+
+    exclusive_target = tmp_path / 'exclusive.json'
+    renames: list[tuple[str, Path]] = []
+    real_rename = os.rename
+
+    def exclusive_rename(src, dst):
+        renames.append((src, dst))
+        if Path(dst).exists():
+            raise FileExistsError(dst)
+        return real_rename(src, dst)
+
+    simulated_os.rename = exclusive_rename
+    assets.write_atomic_bytes(exclusive_target, b'once', exclusive=True)
+    assert exclusive_target.read_bytes() == b'once' and len(renames) == 1
+    with pytest.raises(FileExistsError):
+        assets.write_atomic_bytes(exclusive_target, b'twice', exclusive=True)
+    assert exclusive_target.read_bytes() == b'once' and not list(tmp_path.glob('.pending-*'))
 
 
 @_NATIVE_WINDOWS

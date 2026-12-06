@@ -131,7 +131,7 @@
     "scheduler": {
       "kind": "support",
       "title": "任务调度",
-      "description": "手动触发或使用 Temporal 持久调度",
+      "description": "手动触发资料观察",
       "icon": "◷",
       "display_order": 11,
       "requires": [],
@@ -575,56 +575,6 @@
       "note": "",
       "installation": null
     },
-    "gepa": {
-      "kind": "support",
-      "implementation": "gepa",
-      "layers": [
-        "optimizer"
-      ],
-      "capabilities": [],
-      "operations": {
-        "optimizer": [
-          "skill.optimize"
-        ]
-      },
-      "platforms": [],
-      "probe": "python-module",
-      "configuration": {
-        "type": "object",
-        "properties": {
-          "tool": {
-            "const": "gepa"
-          },
-          "proposer_argv": {
-            "type": "array",
-            "title": "提案器参数 JSON 数组",
-            "items": {
-              "type": "string",
-              "minLength": 1,
-              "not": {
-                "pattern": "\u0000"
-              }
-            },
-            "minItems": 1,
-            "default": [
-              "python3",
-              "/path/to/propose-skill.py"
-            ]
-          }
-        },
-        "required": [
-          "tool",
-          "proposer_argv"
-        ],
-        "additionalProperties": false
-      },
-      "note": "提案器遵守 JSON 输入/输出协议。GEPA 需要安装可选依赖，仍须固定评价和显式采用。",
-      "installation": {
-        "kind": "extra",
-        "extra": "gepa"
-      },
-      "module": "gepa"
-    },
     "urls": {
       "kind": "support",
       "implementation": "urls",
@@ -653,64 +603,6 @@
       },
       "note": "",
       "installation": null
-    },
-    "temporal": {
-      "kind": "support",
-      "implementation": "temporal",
-      "layers": [
-        "scheduler"
-      ],
-      "capabilities": [],
-      "operations": {
-        "scheduler": [
-          "research.schedule",
-          "research.worker"
-        ]
-      },
-      "platforms": [],
-      "probe": "python-module",
-      "configuration": {
-        "type": "object",
-        "properties": {
-          "tool": {
-            "const": "temporal"
-          },
-          "address": {
-            "type": "string",
-            "title": "Temporal 地址",
-            "default": "127.0.0.1:7233",
-            "minLength": 1,
-            "pattern": "\\S"
-          },
-          "namespace": {
-            "type": "string",
-            "title": "命名空间",
-            "default": "default",
-            "minLength": 1,
-            "pattern": "\\S"
-          },
-          "task_queue": {
-            "type": "string",
-            "title": "项目 Task Queue",
-            "minLength": 1,
-            "x-ergora-project-default": "ergora-{project_id}-research",
-            "pattern": "\\S"
-          }
-        },
-        "required": [
-          "tool",
-          "address",
-          "namespace",
-          "task_queue"
-        ],
-        "additionalProperties": false
-      },
-      "note": "Schedule 和 worker 使用 CLI 创建和启动。各项目使用独立 task queue；新 Schedule 默认暂停。",
-      "installation": {
-        "kind": "extra",
-        "extra": "temporal"
-      },
-      "module": "temporalio"
     },
     "forgekernel": {
       "kind": "support",
@@ -1169,10 +1061,9 @@
       "development": {
         "title": "正式开发控制面",
         "extras": [
-          "web",
-          "temporal"
+          "web"
         ],
-        "description": "轻量控制面及Temporal SDK，为持久工作流配置客户端能力。",
+        "description": "本地控制面与开发项目配置。",
         "requirements": [
           "完整六阶段执行使用Linux/WSL2中的参考运行时。",
           "Temporal服务、参考组件和所选Agent需单独安装配置。"
@@ -1181,13 +1072,11 @@
       "research": {
         "title": "实验与改进控制面",
         "extras": [
-          "web",
-          "temporal",
-          "gepa"
+          "web"
         ],
-        "description": "开发控制面及GEPA SDK，支持有界资料调度与Skill候选优化。",
+        "description": "手动观察资料、评价 Skill 候选并显式采用。",
         "requirements": [
-          "需单独提供评价器、提案器和所选外部服务。",
+          "需单独提供可信评价器。",
           "GPU、ForgeKernel及训练运行时按工作负载另行配置。"
         ]
       }

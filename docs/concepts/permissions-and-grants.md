@@ -50,7 +50,7 @@ In `demo-opt`, `$WORK_DIR/grant.json` restricts `ergora-training-flow-map@1.1.4`
 
 ## Permission ceilings vs runtime isolation
 
-Read paths in `grant.json` do not automatically expose host files to a model. In `text-only` mode, Ergora disables file, shell, web, and MCP tools, so you pass source text inside `task.json`. In `task-mcp` mode on Linux or WSL2, the model receives only fixed `list` and `read` tools over declared frozen attachments.
+Read paths in `grant.json` do not automatically expose host files to a model. In `text-only` mode, Ergora disables file, shell, web, and MCP tools, so you pass source text inside `task.json`. In `task-mcp` mode on Linux or WSL2, the base scope grants `list` and `read` over declared frozen attachments. External artifact mounts add `query`, and a frozen repository view adds `grep`. The native receipt must confirm the exact mounted tools.
 
 Check `policy.capabilities` in `ergora workflow check-input` output. It separates controls into three clear buckets:
 

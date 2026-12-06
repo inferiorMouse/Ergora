@@ -4,7 +4,7 @@ English · [简体中文](../zh-CN/delivery/graph-execution.md) · [Current plan
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
-Standalone graphs and Autopilot use the same sliding window. Both settle original completions before reserving newly ready work. Per-leaf binding, the original prompt bytes, review requirements and the operation identity stay with the run. Local and Kubernetes job nodes require a selected root request, a shell grant and explicit tool permission. A missing submission acknowledgement never authorizes another create.
+Standalone graphs and Autopilot use the same sliding window. Both settle original completions before reserving newly ready work. The run retains the original prompt bytes, review requirements and operation identity. Current Autopilot admission freezes each resolved native leaf binding for dispatch, resume and retry. Earlier runs that recorded only routing selectors lack that guarantee. Local and Kubernetes job nodes require a selected root request, a shell grant and explicit tool permission. A missing submission acknowledgement never authorizes another create.
 
 `LoopNode` bounds rounds, compares the selected metric, validates feedback through the experiment-card contract and checks the STOP fence. A Temporal workflow can wait or continue as new with its original identity and deadline. The registered finite selection retains its measured-prefix, no-effect skip, original-run and executor-reap checks at the experimental owner. Historical receipts and signed fixed-check hints are available through `ergora run graph`. [Operator guide](../training/controllers.md)
 
@@ -15,6 +15,14 @@ The focused integration run passed 335 cases. A real local Temporal server exerc
 Final module verification for source tree `c7e6982fcc52e38e18525f4990ec2e4dd57057c5` recorded 3,827 passed, 21 skipped and zero failed. The full parallel run timed out in one simulated Codex version probe. The serial rerun of `tests/test_agents.py` passed. The aggregate counts each original case once. All 41 governance and 38 architecture checks passed. Ruff found no violations, and Pyright found zero errors across all 232 production Python files and across the governance target sets. The isolated wheel retained all 65 baseline preset files and reproduced all five complete compositions.
 
 [Original finite-controller decision](https://github.com/inferiorMouse/Ergora/blob/c973f70a50f32ee579242a8a2d60895df9aad2e1/docs/architecture/decisions/0011-finite-training-cycle-controller-and-flock-veto.md)
+
+## Frozen inputs and run decisions
+
+A read-only leaf can use a commit-pinned Task MCP view and read or query spilled context from its original run directory. An owner reservation records the planned grant digest. Settlement and handoff inspection reopen the native input, scope, advertised tools, access audit and cleanup receipt for the original parent, leaf and round. Linux owner runs require the native clock and runner and a manual final decision.
+
+The packet supplies the request for the registered hotspot analyzer. On Linux, native Autopilot books leaf timeouts above 3,600 seconds against the run wall grant. The reservation binds the attempt and prepared input to the deadline on the original boot. Same-round retries use the remaining run budget. External action cards bind the selected request before dispatch. A verified stall can consume an authorized diagnostic round. Exhausted grants require an operator decision. [Operator guide](../operations/autopilot.md)
+
+On Linux, 11 regression cases failed against `23acff67` and passed with the lesson and Observer changes. They exercised retries at synthesis reservation and card insertion, mixed-backend recall, read-only analyzer receipts, and exact prompt capacity at admission and downstream dispatch. Both capacity cases exported the accepted handoff. A separate SQLite contention test verified that a retry can invalidate the observation while the card writer waits.
 
 ## Package boundaries and observer replay
 
@@ -45,3 +53,35 @@ During a diagnostic round, the designer receives the SHA-256 of raw stdout for `
 Offline replay of an archived GPU diagnostic reproduced the original card digest and identified the whole-Job digest in its evidence field. Changing that field to the original stdout digest in memory cleared the provenance error. The archived decision remained `review_rejected`.
 
 All 500 cases in the six selected source suites passed, along with Ruff and Pyright. With a local CPU driver, a text-only reviewer echoing the host digests reached `ceiling_reached` on approval. An explicit request for changes with the same digests produced `review_rejected` and no card. A reviewer that approved only a valid fallback reached the round limit with no certified ceiling.
+
+## Operator decisions and route previews
+
+Supervisor chat accepts approval only with the pending card’s decision ID. The CLI returns status 1 and a JSON reason for a blocked execution preview. Graph previews use the same routing selection and preflight as dispatch. The console offers the restricted modes declared by each backend. The CLI lists bundled shared Skills alongside the available presets and project Skills.
+
+The research CLI continues to collect and review source snapshots. Skill candidates can be imported, evaluated and adopted. The research scheduling and automated Skill search commands have been removed. Existing optimization rows retain their original SQLite schema. Job ZIP verification and attested Autopilot JSON verification use their respective CLI commands.
+
+The Linux source checks passed 2,047 distinct tests across 32 files after rerunning both Pyright governance checks. The live graph worker replacement test requires a local Temporal CLI. The native unsupported-platform service test skips on Linux. Ruff, the strict bilingual site build, the publication scan and the acyclic package check passed. Full-tree Pyright reported the same 32 test and fixture diagnostics as the baseline at `4f139483`.
+
+A database created by that baseline reopened with its original optimization row and passed SQLite integrity checking. The graph reader verified the original configuration digest and published registration. Project diagnostics reported the retired bindings as unavailable. The console picker was exercised against the backend catalog for all three restricted modes.
+
+## Immutable round history
+
+Each full or partial revision archives the original node states and feedback under the run's `rounds/` directory. The coordinator publishes canonical JSON exclusively and syncs the archive before committing its reference in the run state or owner receipt. The owner-backed `state.json` remains a small presentation view. The owner projection holds the authoritative references. Each archive read is bounded by the 2 MiB limit for a single live run state.
+
+Run loading verifies each reference's path, raw SHA-256, canonical SHA-256, round and metadata before exposing the archived entries to callers. Owner reservation recovery and handoff replay authenticate the original projection. Historical inline projections retain their original state and packet identities on inspection.
+
+The Linux storage stress test exercised 25 full and 25 partial checkpoints with eight leaves each. The 50 archives contained 2,736,763 bytes and the final `state.json` occupied 27,967 bytes. The stress test drives the storage and checkpoint functions directly. The profile admission limit is 20 rounds.
+
+A cross-version check created two accepted two-round runs and their handoff packages at `4f139483`, one with owner receipts and one without. The new reader reopened both original packets, preserved their complete file hashes and state digests, and verified the original owner head. Additional checks interrupted a second-round reservation during the transition from inline to compact history and exercised STOP against the original Job UID after an archive was removed.
+
+All 405 round storage, Autopilot, handoff and governance tests passed on Linux. The CI runner suite passed 71 cases. The benchmark and observer suites passed 235 tests with one optional skip. The file and portability suites passed 97 tests and skipped six. The Windows API fixture checked the no-follow directory flags, handle release and cleanup. Native Windows execution remains unverified. Ruff passed, with zero top-level package cycles. Full Pyright reported the same 32 diagnostics in unrelated tests as the baseline, with zero diagnostics in production or changed test files.
+
+## Adapter telemetry and inactivity
+
+Composition run inspection checks the attempt’s telemetry receipt against the recorded digest, then decodes the original provider artifact again. Observers use a provider total or the exact sum of documented counters when all required terms are available. The `cache_included_in_input` field is true for inclusive Codex input, false for the separate cache buckets reported by Claude Code, Antigravity and DeepSeek, and null when the semantics are unknown. Missing counters and ambiguous model identities remain null. The mini-swe-agent trajectory supplies a response model when present. Its normalized LiteLLM token counts lack a provider provenance marker. Historical Codex runs can still be read from their original JSONL.
+
+Live subscribers receive the attempt ID, backend and monotonic observation time. The process owner watches stdout and stderr growth and accepts fresh SDK notifications from the per-attempt event file during silence. Cancellation, policy stops and the wall deadline retain their original process-tree cleanup.
+
+The telemetry, Agent, governance and handoff suites passed 420 tests and skipped eight, including all 27 telemetry cases among the passes. All 228 composition invocation cases and 31 selected observer cases passed. The combined telemetry, process, stage-timing and DeepSeek run passed 164 and skipped four. An early one-second cancellation fixture expired before its child wrote a PID. It passed in isolation and in the completed Agent suite.
+
+Independent review checked the provider wire formats and the original process and artifact boundaries. Configured Ruff and scoped Pyright checks passed. The top-level package graph has zero cycle edges. Applying all five additional complexity rules to the complete modified Python files reports 59 findings, down from 61 at the starting revision. All 59 occur in functions already flagged for the same rule. These checks exercised local processes and provider fixtures.

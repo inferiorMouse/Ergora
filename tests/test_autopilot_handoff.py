@@ -2228,7 +2228,7 @@ def test_owner_start_rejects_unsupported_selection_before_run_allocation(tmp_pat
     if invalid == "groups":
         config["workflow"] = "test-training-dag"
     elif invalid == "mode":
-        config["mode"] = "task-mcp"
+        config["mode"] = "readonly-tools"
     elif invalid == "auto":
         config["auto_accept"] = True
     elif invalid == "version":
@@ -2256,8 +2256,7 @@ def test_owner_run_reconciles_original_result_and_stops_after_clock_domain_chang
     run_id = admitted["run_id"]
     run_dir, _ = _store.load_run_state(state, run_id)
     ctx = _types.ExecContext(state, run_dir)
-    _, tickets = _scheduler.next_batch_under_state_lock(ctx, run_id)
-    ticket, = tickets
+    ticket, = _book_owner_tickets(ctx, run_id)
     outcome, _ = _dispatch.execute_dispatch_unlocked(ctx, ticket)
     assert outcome.status == "succeeded"
     before = prompt_log.read_bytes()
@@ -2740,13 +2739,27 @@ def test_owner_run_preserves_committed_backfill_when_presentation_write_fails(tm
     with monkeypatch.context() as crash:
         crash.setattr(_store, "_write_owner_view", interrupt_view)
         with _store.state_lock(run_dir), pytest.raises(OSError, match="owner presentation write interrupted"):
-            _scheduler._prepare_backfill_tickets_locked(ctx, run, run["leaves"][:1], _dispatch.measure_tick(None))
+            _scheduler._prepare_batch_locked(ctx, run, run["leaves"][:1], _dispatch.measure_tick(None))
 
     original, = engine.inspect_run(state, run_id)["in_flight_leaves"]
     recovered = engine.advance_run(state, run_id)
     assert recovered["status"] == "needs_reconciliation"
     assert recovered["in_flight_leaves"] == [original]
     assert not prompt_log.exists()
+
+
+def _book_owner_tickets(ctx, run_id):
+    from concurrent.futures import Future
+
+    from ergora.graph.kernel import Ticket
+
+    _, run = _store.load_run_state(ctx.state, run_id)
+    window = _scheduler._RoundWindow(ctx, run)
+    for entry in _store.active_in_flight_list(run):
+        window.frame.active[Future()] = Ticket(entry["node"], None)
+        window.started = _dispatch.measure_tick(None)
+    batch = window.reserve(window.frame.ready(window.plan))
+    return [ticket.payload for ticket in batch.tickets]
 
 
 def _owner_window_with_completed_sibling(
@@ -2761,13 +2774,13 @@ def _owner_window_with_completed_sibling(
     run_id = admitted["run_id"]
     run_dir, _ = _store.load_run_state(state, run_id)
     ctx = _types.ExecContext(state, run_dir)
-    _, (probe,) = _scheduler.next_batch_under_state_lock(ctx, run_id)
+    probe, = _book_owner_tickets(ctx, run_id)
     outcome, elapsed = _dispatch.execute_dispatch_unlocked(ctx, probe)
     assert outcome.status == "succeeded"
     with _store.state_lock(run_dir):
         _, run = _store.load_run_state(state, run_id)
         _scheduler.commit_single_leaf_in_batch_locked(ctx, run, probe, outcome, elapsed)
-    _, (first, sibling) = _scheduler.next_batch_under_state_lock(ctx, run_id)
+    first, sibling = _book_owner_tickets(ctx, run_id)
     sibling_outcome, _ = _dispatch.execute_dispatch_unlocked(ctx, sibling)
     assert sibling_outcome.status == "succeeded"
     outcome, elapsed = _dispatch.execute_dispatch_unlocked(ctx, first)
@@ -2784,8 +2797,8 @@ def _interrupt_backfill(ctx: _types.ExecContext, run: dict[str, Any], monkeypatc
 
     with monkeypatch.context() as cut:
         cut.setattr(_owner_receipts, "_publish_head", fail_head)
-        with _store.state_lock(ctx.run_dir), pytest.raises(OSError, match="backfill receipt written before head"):
-            _scheduler._try_backfill_locked(ctx, run, 1, _dispatch.measure_tick(None))
+        with pytest.raises(OSError, match="backfill receipt written before head"):
+            _book_owner_tickets(ctx, run["run_id"])
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Owner receipts require a verifiable Linux clock domain")
@@ -2835,8 +2848,8 @@ def test_owner_backfill_clock_failure_preserves_committed_sibling(tmp_path, monk
     ctx, before = _owner_window_with_completed_sibling(tmp_path, monkeypatch)
     with monkeypatch.context() as changed:
         changed.setattr(_owner_receipts, "clock_domain", lambda: {**before["owner_clock"], "boot_id": "another-boot"})
-        with _store.state_lock(ctx.run_dir), pytest.raises(ValueError, match="clock domain changed"):
-            _scheduler._try_backfill_locked(ctx, copy.deepcopy(before), 1, _dispatch.measure_tick(None))
+        with pytest.raises(ValueError, match="clock domain changed"):
+            _book_owner_tickets(ctx, before["run_id"])
     assert engine.inspect_run(ctx.state, before["run_id"]) == before
     recovered = engine.advance_run(ctx.state, before["run_id"])
     sibling, = before["in_flight_leaves"]
@@ -3160,23 +3173,6 @@ def test_owner_opening_binds_render_policy_before_dispatch(tmp_path, monkeypatch
     del run["render_policy"]
     with pytest.raises(ValueError, match="original admitted scope"):
         _store.save_run_state(run_dir, run)
-
-
-@pytest.fixture
-def source_task_mcp(monkeypatch):
-    from ergora._paths import IMPORT_ROOT
-    from ergora.agents import mcp
-
-    launch = mcp.launch
-
-    def launch_from_source(scope, audit):
-        server = launch(scope, audit)
-        # Isolated MCP subprocesses must exercise the same implementation as the coordinator.
-        entry = "import runpy,sys;sys.path.insert(0,sys.argv.pop(1));runpy.run_module('ergora.agents.mcp',run_name='__main__')"
-        server["args"] = ["-I", "-c", entry, str(IMPORT_ROOT), *server["args"][3:]]
-        return server
-
-    monkeypatch.setattr(mcp, "launch", launch_from_source)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Task MCP requires Linux or WSL2")
@@ -3542,6 +3538,7 @@ def test_historical_revision_cannot_replay_an_unknown_carryover_selection(tmp_pa
     assert engine.decide_run(state, run_id, "revise", options, carryover_blockers=selected) == revised
 
     def omit_request(doc):
+        doc["round_history"] = revised["round_history"]  # This historical writer stored inline snapshots.
         entry = doc["decision_history"][-1]
         del entry["carryover_blockers"], entry["planned_events"]
 
@@ -3627,8 +3624,8 @@ def test_writable_workflow_rejected_before_owner_allocation(tmp_path):
 
 
 @pytest.mark.parametrize("error", [ValueError("reservation conflict"), OSError("storage unavailable")])
-@pytest.mark.parametrize("backfill", [False, True])
-def test_scheduler_propagates_infrastructure_failure(tmp_path, monkeypatch, error, backfill):
+@pytest.mark.parametrize("window_started", [None, 0.0])
+def test_scheduler_propagates_infrastructure_failure(tmp_path, monkeypatch, error, window_started):
     def fail_prepare(*args, **kwargs):
         raise error
 
@@ -3636,10 +3633,7 @@ def test_scheduler_propagates_infrastructure_failure(tmp_path, monkeypatch, erro
     context = _types.ExecContext(State(tmp_path / "home"), tmp_path / "run")
     candidates = [{"path": "root/probe"}]
     with pytest.raises(type(error)) as raised:
-        if backfill:
-            _scheduler._prepare_backfill_tickets_locked(context, {}, candidates, 0.0)
-        else:
-            _scheduler._prepare_wave_tickets_locked(context, {}, "run", candidates)
+        _scheduler._prepare_batch_locked(context, {}, candidates, window_started)
     assert raised.value is error
 
 
@@ -3876,3 +3870,139 @@ def test_handoff_requires_original_ceiling_decision(tmp_path, monkeypatch):
     ))
     with pytest.raises(ValueError, match="original benchmark grant"):
         handoff.export_execution_handoff(state, run["run_id"], kind="training-experiment")
+
+
+@pytest.mark.parametrize("source", ["profile", "explicit_config", "implicit_model", "changed_after_booking"])
+def test_native_reviewer_uses_binding_admitted_before_upgrade(tmp_path, monkeypatch, source):
+    from ergora.agents import runs
+    from ergora.agents.backend_adapters.codex import CodexBackend
+    from ergora.configuration import routing
+
+    state, _ = _make_project(tmp_path)
+
+    native_command = CodexBackend.command
+
+    def command(self, request):
+        argv, _ = native_command(self, request)
+        assert argv[argv.index("--model") + 1] == "gpt-5.4"
+        program = "import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())"
+        reply = {"summary": "Reviewed", "decision": "approve", "artifacts": {"response": "ok"}}
+        return [sys.executable, "-c", program, str(request.protocol / "result.json")], json.dumps(reply)
+
+    monkeypatch.setattr(CodexBackend, "command", command)
+    workflow = _install_single_reviewer_workflow(state, tmp_path, "required")
+    config = _training_run_config(workflow=workflow, auto_accept=True)
+    config["routing"] = {"routing_profile": "all-codex"}
+    profile = routing._PROFILES_BY_ID["all-codex"]["roles"]["reviewer"]
+    explicit = tmp_path / "inference.toml"
+    if source == "profile":
+        monkeypatch.setitem(profile, "model", "gpt-5.4")
+    else:
+        explicit.write_text('model="gpt-5.4"\n' if source == "explicit_config" else "", encoding="utf-8")
+        config["routing"] = {"codex_config": str(explicit)}
+    admitted = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    route, = admitted["admission"]["routes"]
+    assert route.get("model") == ("gpt-5.4" if source in ("profile", "explicit_config") else None)
+    if source == "profile":
+        monkeypatch.setitem(profile, "model", "gpt-6.2-sol")
+    elif source != "changed_after_booking":
+        explicit.write_text('model="gpt-6.2-sol"\n', encoding="utf-8")
+    cold = State(state.root)
+    if source == "implicit_model":
+        with pytest.raises(ValueError, match="admitted leaf binding"):
+            engine.advance_run(cold, admitted["run_id"])
+        assert not (state.root / "autopilot" / "runs" / admitted["run_id"] / "inputs").exists()
+        assert runs.runs(cold, admitted["project"]) == []
+        return
+    if source == "changed_after_booking":
+        def change_config(event):
+            if event["event"] == "leaf_dispatched":
+                explicit.write_text('model="gpt-6.2-sol"\n', encoding="utf-8")
+
+        failed = engine.advance_run(cold, admitted["run_id"], on_event=change_config)
+        assert failed["status"] == "failed" and "originally admitted model" in failed["stop_reason"]
+        assert runs.runs(cold, admitted["project"]) == []
+        return
+    final = engine.advance_run(cold, admitted["run_id"])
+    assert final["status"] == "completed", final.get("stop_reason")
+    native = runs.inspect_run(cold, final["project"], final["node_states"][route["path"]]["last_run_id"])["run"]
+    assert (native["binding"]["tool"], native["binding"]["model"], native["policy"]["mode"]) == (
+        route["tool"], "gpt-5.4", route["mode"])
+    # Historical completed runs have only their reporting rows and original native receipts.
+    (state.root / "autopilot" / "runs" / final["run_id"] / "leaf-bindings.json").unlink()
+    _resign_run_state(state, final["run_id"], lambda doc: doc["admission"].pop("leaf_bindings_sha256"))
+    assert engine.inspect_run(cold, final["run_id"])["admission"]["routes"] == [route]
+
+
+def test_pre_pin_historical_run_keeps_admitted_model_after_profile_upgrade(tmp_path, monkeypatch):
+    from ergora.agents import runs
+    from ergora.agents.backend_adapters.codex import CodexBackend
+    from ergora.configuration import routing as routing_config
+
+    state, _ = _make_project(tmp_path)
+    native_command = CodexBackend.command
+
+    def command(self, request):
+        argv, _ = native_command(self, request)
+        assert argv[argv.index("--model") + 1] == "gpt-5.4"
+        program = "import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())"
+        reply = {"summary": "Reviewed", "decision": "approve", "artifacts": {"response": "ok"}}
+        return [sys.executable, "-c", program, str(request.protocol / "result.json")], json.dumps(reply)
+
+    monkeypatch.setattr(CodexBackend, "command", command)
+    workflow = _install_single_reviewer_workflow(state, tmp_path, "required")
+    profile = routing_config._PROFILES_BY_ID["all-codex"]["roles"]["reviewer"]
+    monkeypatch.setitem(profile, "model", "gpt-5.4")
+    config = _training_run_config(workflow=workflow, auto_accept=True)
+    config["routing"] = {"routing_profile": "all-codex"}
+    admitted = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    route, = admitted["admission"]["routes"]
+    # Simulate an unpinned run admitted before leaf-bindings.json existed, then mutate the built-in profile.
+    (state.root / "autopilot" / "runs" / admitted["run_id"] / "leaf-bindings.json").unlink()
+    _resign_run_state(state, admitted["run_id"], lambda doc: doc["admission"].pop("leaf_bindings_sha256"))
+    monkeypatch.setitem(profile, "model", "gpt-6.2-sol")
+    cold = State(state.root)
+    final = engine.advance_run(cold, admitted["run_id"])
+    assert final["status"] == "completed", final.get("stop_reason")
+    native = runs.inspect_run(cold, final["project"], final["node_states"][route["path"]]["last_run_id"])["run"]
+    assert (native["binding"]["tool"], native["binding"]["model"]) == (route["tool"], "gpt-5.4")
+
+
+def test_ordinary_extended_wall_producer_receipt_verifies_for_dependent(tmp_path, monkeypatch):
+    from fixtures import workflow_support as ws
+
+    from ergora.agents.backend_adapters.codex import CodexBackend
+    from ergora.autopilot import _receipts
+    from ergora.definitions import agents
+
+    state, _ = _make_project(tmp_path)
+
+    def command(self, request):
+        program = "import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())"
+        reply = (
+            {"summary": "Reviewed", "decision": "approve", "artifacts": {"response": "ok"}}
+            if request.role == "reviewer"
+            else {"summary": "Implemented", "artifacts": {"response": "ok"}}
+        )
+        return [sys.executable, "-c", program, str(request.protocol / "result.json")], json.dumps(reply)
+
+    monkeypatch.setattr(CodexBackend, "command", command)
+    impl = agents.import_bundle(state, ws.EXAMPLES / "agents/validation-implementer")
+    rev = agents.import_bundle(state, ws.EXAMPLES / "agents/architecture-reviewer")
+    nodes = [
+        {**ws.leaf("producer", ws.ref(impl, "agent")), "role": "implementer"},
+        {**ws.leaf("dependent", ws.ref(rev, "agent")), "role": "reviewer", "depends_on": ["producer"]},
+    ]
+    workflow = ws.definition("extended-wall-chain", nodes)
+    workflow_definitions.import_bundle(state, ws.write_bundle(tmp_path / "extended-wall-chain", workflow))
+    config = _training_run_config(workflow=workflow["id"], auto_accept=True)
+    config["routing"] = {"routing_profile": "all-codex"}
+    config["budget"].update({"wall_seconds": 5400, "leaf_timeout_seconds": 120})
+    admitted = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    final = engine.advance_run(State(state.root), admitted["run_id"])
+    assert final["status"] == "completed", final.get("stop_reason")
+    assert any(leaf.get("depends_on") for leaf in final["leaves"])
+    for leaf in final["leaves"]:
+        assert final["node_states"][leaf["path"]]["status"] == "completed"
+        verified = _receipts.verify_leaf(State(state.root), final, leaf)
+        assert verified.receipt["verified"] is True

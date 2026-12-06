@@ -4,6 +4,12 @@
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Run integration checks
+
+The source checks exercise context spill at the individual and aggregate byte limits, a native SDK stdio read after source deletion, refusal of altered retained bytes or native audit, and original deadlines across retries. Local lesson tests cover terminal evidence and frozen recall. These checks use controlled provider fixtures on Linux. Hosted CI, installed-wheel qualification and authenticated provider execution remain separate.
+
+The 14 selected Linux source suites passed 1,090 tests. One worker-replacement case requires a local Temporal CLI and was skipped. The separate review-association suite passed all 64 tests. Preset synchronization, Ruff and source Pyright passed. The 14 top-level packages had zero dependency cycles. The strict MkDocs build rendered 80 English and Simplified Chinese page pairs.
+
 ## Shared document admission
 
 URL readers share lexical validation. Tracker identity preserves the accepted historical API spelling. Definition, Skill and Autopilot YAML readers share a bounded loader and retain their own tag and anchor policies.
@@ -39,3 +45,47 @@ The direct development and training operation suites passed 278 tests. Two addit
 The CI runner verifies that pytest resolves `ergora` from a non-editable site-packages installation whose `RECORD` entries and installed file digests match the selected candidate wheel before recording candidate-bound qualification output. Autopilot enforces original Agent policy and project revision provenance on current-format runs at final acceptance and handoff, verifies completed leaf receipts before releasing or approving after-leaf checkpoints, and rejects ambiguous legacy revision replays lacking recorded carryover blocker selections.
 
 Invalid tagged YAML booleans raise a validation error and map to HTTP 400 rather than HTTP 500, and both English and Simplified Chinese interface guides document the HTTP `owner_receipts` and `carryover_blockers` fields.
+
+## Evaluation governance and Autopilot timing
+
+The repository checks Ruff on Python examples and applies its five complexity rules to evaluation, retrospective proposals and RSI policy. The three modules retain all 39 public function signatures from `4f139483`. Twelve public declarations have line-specific argument-count exceptions. Retrospective inputs and receipts use the canonical JSON encoder. Workflow replay binds the full bytes of `evaluation.py`. A new suite for this source must pin its new evaluator SHA-256. Historical suites, pending proposals and sealed archives require their original evaluator for replay and verification.
+
+Six Autopilot cases each passed ten times on Linux with pytest duration reporting enabled. The retry case measures four 250 ms attempts and a 125 ms retry with the injected clock. Sibling events establish execution order. Both live STOP cases observe the original child PID at acknowledgement, release the native cancellation check, and verify the cancellation receipt and the disappearance of that PID after the driver settles.
+
+The combined source run passed 445 governance, Skill evaluation, RSI policy and Autopilot tests. The handoff suite passed all 147 tests, and the document correction suite passed all 22. Ruff passed on source, tests and examples and on the three complexity targets. Pyright reported zero errors and warnings on the five selected files. The import graph contained zero package cycles.
+
+## Local artifact handles
+
+Registration streams a granted regular file once and publishes a packed SHA-256 table under its content digest. Each slice authenticates the table and checks every intersecting block. Full verification also hashes the complete source and recursively checks derived indexes. Task MCP uses the same reader with its original 64 KiB page size. External handles default to 1 MiB blocks.
+
+Each table directory can hold one block layout per content digest. A retry accepts an identical table. Registering the same content with an incompatible layout requires a separate table directory.
+
+The 128 MiB sparse fixture checks the full digest, packed table, handle size and a slice spanning two blocks. A separate allocation check uses one-byte blocks to detect buffering of the complete hash table. The initial sparse-file check exceeded its 8 MiB allocation limit with the filesystem's default write buffer. The sidecar writer now uses a 64 KiB buffer. Independent review identified a publication race. Registration now authenticates the final named table before returning, including on retry.
+
+The full source and test Pyright run started with 32 diagnostics in existing tests and fixtures. After correcting those test contracts, Pyright reported zero diagnostics. The additional schema, architecture, platform and fixture checks passed 125 tests and skipped five native Windows cases on Linux. Native Windows artifact execution remains unverified.
+
+The four selected Linux source suites passed 374 tests, including all 31 artifact tests. Eight optional integration cases skipped and FastAPI emitted one OpenTelemetry deprecation warning. An earlier socket fixture exceeded the Unix socket path limit in a longer temporary directory. A shorter temporary path fixed the fixture. The bilingual governance check passed after the delivery heading was added to the Chinese record. Repository Ruff checks, the storage complexity checks and package dependency checks passed.
+
+## External artifact queries
+
+A frozen Task MCP scope can mount external handles under an independent descriptor quota. The SDK integration exercises a 128 MiB artifact and a SQLite database, including a cross-block page, a refused modified page and native query receipt verification. The adapters cover indexed queries and bounded text or NDJSON scans. [Skill arguments and limits](../definitions/workflows/leaf-calls.md#query-a-declared-external-artifact)
+
+The four selected Linux source suites passed 191 tests. The architecture and CI runner suites passed 106 additional tests. Repository Ruff and Pyright reported zero errors, and the storage complexity and package-cycle checks passed. The SDK fixture ran the server from the source checkout. Wheel and native Windows execution remain unverified for these queries.
+
+Integration review identified interactions at the inline and descriptor byte limits, oversized listing metadata, tool inventory verification and repeated block-table hashing. The revised tests query a scope with both quotas filled, check the declared native inventory, and count sidecar opens during a 16 MiB scan with 4 KiB blocks. A changed sidecar fails the scan before result delivery.
+
+## Integrated source checks
+
+The integration of eight changes from `4f139483` exposed a filesystem-dependent allocation in the verified artifact scan. On a filesystem with a 4 MiB preferred I/O size, the 16 MiB log fixture peaked at 9,244,762 traced bytes. Capping the fixed-file reader and spooled hash-table file buffers at 64 KiB brought the same scan below its 2 MiB limit.
+
+The Windows API fixtures check that round publication pins its directory with traverse and read-attribute access, releases the handle and reports a regular file at the directory path as a validation error. Native Windows execution requires a separate run.
+
+A fresh local state installed the three updated preset roots. The documented commands opened the training workflow and selected agents, and froze the orthogonal review manifest. All 69 current guide and example references checked against the shipped catalog matched. Historical delivery records retain their original versions.
+
+All 959 tests in the 15 selected Linux source suites passed, including the CLI and TUI suite in `test_ui_cli_tui.py`. Separate Windows API, graph-loop and Autopilot HTTP checks passed 99 cases and skipped six that require native Windows or a local Temporal CLI. The additional regular-file rejection regression passed. Preset pins were synchronized. Ruff, source Pyright, bilingual link checks and the strict 80-pair site build passed. The 14 top-level packages had zero dependency cycles. The public hygiene scan had zero matches. External publication rules still require a separately configured scan.
+
+The combined source includes the provider telemetry change from `184d0694`. Supervisor checkpoint edits check the displayed decision ID under the run lock before releasing a live card. A Job cancellation attempt records its original UID and trigger before the provider call. On recovery, the frozen leaf reservation identifies which deadline expired, and the provider receipt records whether cleanup completed.
+
+External artifact blocks have a 16 MiB maximum. The query worker budgets the result and its receipt together. The boundary test captured a 65,536-byte stdout frame and verified the result digest. The Task MCP caller owns the waiting Windows worker through a kill-on-close Job. The storage and runtime packages retain independent dependency roots. At that revision, ordinary leaves had no external artifact grant. Autopilot now grants eligible frozen leaves access to spilled context through Task MCP. Native Windows supervisor-loss testing remains open. [Autopilot context files](../operations/autopilot.md)
+
+The eleven selected Linux source suites passed 680 tests, including all 27 adapter telemetry cases. Five cases require native Windows. Preset synchronization, Ruff and source Pyright passed. The 14 top-level packages had zero dependency cycles. The additional graph-loop, architecture and Autopilot HTTP suites passed 122 tests on Linux. The worker-replacement test requires a local Temporal CLI.

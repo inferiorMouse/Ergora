@@ -8,9 +8,27 @@ The six presets cover specialist training optimization, orthogonal engineering r
 
 Install `template-forge` with `ergora workflow install-preset template-forge`. Supply the caller's task, the exact incumbent or catalog identity, and examples of a defect and its clean control. The read-only author returns a bounded JSON string in `proposal.artifacts.response`. The required auditor receives the original task and complete proposal. Its native decision is available in `result.decision`. The external evaluator owns grading and promotion.
 
-The installed root `ergora-template-forge@1.0.0` carries the shared method at `skills/ergora-template-forge/SKILL.md`. Offline checks patched this file and `instructions.md` separately in scratch, preserving both agent digests, the review requirement and the read-only grants. The static prompts measured 3,459 bytes for the author and 3,980 bytes for the auditor. Live model quality and promotion require separate evaluation on the frozen suite.
+The current root `ergora-template-forge@1.0.1` carries the shared method at `skills/ergora-template-forge/SKILL.md`. On version 1.0.0, offline checks patched this file and `instructions.md` separately in scratch, preserving both agent digests, the review requirement and the read-only grants. The static prompts measured 3,459 bytes for the author and 3,980 bytes for the auditor. Live model quality and promotion require separate evaluation on the frozen suite.
 
 All 144 source tests in the preset, model switching, architecture boundary and repository governance suites passed. Two consecutive preset installs from a locally built wheel reproduced the source closure digest.
+
+### Per-leaf timeout grants
+
+Profiles can set an idle limit and a hard deadline for a single leaf or a workflow subtree. Admission freezes each field with its source. The orthogonal review preset and its installed root both supply a 1,200-second idle limit and a 3,600-second hard cap.
+
+A Linux test ran four independent native review processes in one batch. The two-second hard cap and one-second idle limit produced distinct timeout receipts. The two longer reviews finished. Recovery also dispatched the eligible siblings after an interruption left the shortest original reservation expired. Job tests verified the submitted intent limit and the source of a deadline exhausted before submission.
+
+All 268 tests in the timeout, Autopilot and repository governance suites passed, including 32 timeout cases. The 16 selected owner reservation tests and 12 workflow tool lifecycle tests also passed. Ruff, the repository complexity checks and the public hygiene scans passed. The top-level package graph has zero cycles. Pyright reported zero errors in production code and the changed tests. Across all source and tests it reported the same 32 diagnostics as the parent revision in unrelated tests.
+
+### Synchronizing bundled definitions
+
+From the checkout, run `PYTHONPATH=src python scripts/dev/sync_presets.py --check` to see stale pins. Use `--write` to apply the diff. The helper compares materialized bundles with Git HEAD, increments the patch version of each changed definition that still has its released version, and updates dependent references and catalog pins. Use `--root DIR` for a copy and `--baseline DIR` to select a previously synchronized release tree explicitly.
+
+Changing the shared optimization evidence Skill in a copy updated seven agents, four child workflows and one root. All six presets installed alongside the released versions. The specialist root retained its original coverage on historical lookup and a second write changed zero bytes.
+
+The storage, evidence, composition, architecture and definition suites passed 1,000 tests with two skips. Native and storage identity tests checked fixed Unicode digests, the byte limit and nonfinite rejection. Ruff and full-source Pyright passed. The Linux Pyright run originally reported 32 diagnostics in test fixtures. The Windows cancellation fixture also passed static checking for Windows.
+
+The final preset, agent, review packet, identity and governance run passed 369 tests with eight skips. Two earlier runs reached the one-second native startup deadline before the fixture recorded its child PID. The final run used a populated Python bytecode cache and the original deadline. A separate preset rerun passed after temporary directory cleanup returned a filesystem busy error.
 
 ### Review recovery and source evidence
 

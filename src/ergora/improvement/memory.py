@@ -2,22 +2,34 @@
 
 import json
 import os
+import re
+import shutil
 import sqlite3
 import time
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, closing, nullcontext
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from ipaddress import IPv6Address
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import EllipsisType
 from typing import Self
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from ergora.configuration import catalog as components
-from ergora.storage.assets import canonical_sha256
-from ergora.storage.state import State, file_lock, now
+from ergora.improvement.case_markdown import split_front_matter
+from ergora.storage.assets import canonical_sha256, decode_record
+from ergora.storage.state import (
+    State,
+    file_lock,
+    inspect_schema,
+    now,
+    peek_header_ids,
+    tracked_connection,
+    unsupported_schema_message,
+)
 from ergora.storage.urls import parse_http_url
 
 
@@ -60,6 +72,68 @@ def catalog(state: State, project_id: str) -> dict:
 def records(state: State, project_id: str, include_deleted: bool = False) -> list[dict]:
     return [item["record"] for item in catalog(state, project_id)["records"]
             if item["validity"] == "valid" or (include_deleted and item["validity"] == "deleted")]
+
+
+def observation_time(value: datetime | str | None) -> datetime:
+    if isinstance(value, datetime):
+        if value.utcoffset() is None:
+            raise ValueError("Local recall requires a timestamp with timezone")
+        return value.astimezone(UTC)
+    return parse_expiry(value) or datetime.now(UTC)
+
+
+def _file_version(path: Path) -> tuple | None:
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _local_documents(state: State, project: str) -> list[dict]:
+    database = state.root / "ergora.sqlite3"
+    wal, shm, journal = (database.with_name(database.name + suffix) for suffix in ("-wal", "-shm", "-journal"))
+    before = _file_version(database), _file_version(wal)
+    header = peek_header_ids(database) if before[1] is None else None
+    if (header is not None and not header[2]) or journal.exists() or (before[1] is not None and shm.exists()):
+        with State(state.root, read_only=True).connect() as db:
+            db.execute("BEGIN")
+            return _project_memories(db, project)
+
+    # A checkpointed database still has a WAL-mode header. A normal mode=ro
+    # schema read would create an empty WAL and shared-memory index beside it.
+    uri = database.as_uri() + "?mode=ro&immutable=1"
+    with tracked_connection(database, lambda: sqlite3.connect(uri, uri=True), precheck_current=True) as db:
+        if before[1] is None:
+            status, version, _ = inspect_schema(db)
+            if status != "current":
+                raise ValueError(unsupported_schema_message(version))
+            documents = _project_memories(db, project)
+        else:
+            # After an interrupted writer, committed WAL frames can survive without
+            # an index. Let SQLite rebuild its index in a private copy.
+            with TemporaryDirectory() as temporary:
+                private = Path(temporary) / database.name
+                with closing(sqlite3.connect(private)) as copy:
+                    db.backup(copy)
+                shutil.copyfile(wal, private.with_name(wal.name))
+                with State(private.parent, read_only=True).connect() as copy:
+                    documents = _project_memories(copy, project)
+    if before != (_file_version(database), _file_version(wal)) or journal.exists():
+        raise ValueError("Project database changed during local recall")
+    return documents
+
+
+def _project_memories(db: sqlite3.Connection, project: str) -> list[dict]:
+    if db.execute("SELECT 1 FROM projects WHERE id=?", (project,)).fetchone() is None:
+        raise ValueError(f"Unknown project: {project}")
+    return _latest_documents(db, project)
+
+
+def list_active_local(state: State, project: str, *, now: datetime | str | None = None) -> list[dict]:
+    """Read current SQLite revisions at one instant, including for mirror-backed projects."""
+    observed = observation_time(now)
+    return [doc for doc in _local_documents(state, project) if doc["status"] == "active" and _validity(doc, observed) == "valid"]
 
 
 def history(state: State, project_id: str, memory_id: str) -> list[dict]:
@@ -109,6 +183,117 @@ def save(state: State, project_id: str, text: str, source: dict, memory_id: str 
         db.execute("INSERT INTO memories VALUES (?, ?, ?, ?)",
                    (project_id, memory_id, document["revision"], json.dumps(document)))
     return document
+
+
+LESSON_CATEGORIES = ("falsified_constraints", "verified_win", "failure_signature")
+
+
+def _line(value, limit: int) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and value.isprintable() and len(value.encode()) <= limit
+
+
+def valid_lesson_scope(scope) -> bool:
+    if not isinstance(scope, dict) or not _line(scope.get("project"), 128) or not _line(scope.get("repo_identity"), 128):
+        return False
+    facts = scope.get("applicability")
+    return (isinstance(scope.get("commit"), str) and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", scope["commit"]) is not None
+            and isinstance(facts, dict) and _line(facts.get("workflow"), 128)
+            and facts.keys() <= {"workflow", "platform", "backend", "workload", "oracle"}
+            and all(_line(v, 128) for v in facts.values())
+            and type(scope.get("verified_across_commits", False)) is bool)
+
+
+def lesson_applies(scope: dict, target: dict, *, backends: frozenset[str] = frozenset()) -> bool:
+    """The source proves one commit. All its causal facts must also match."""
+    if not valid_lesson_scope(scope) or not valid_lesson_scope(target):
+        return False
+    facts = target["applicability"]
+    backend = scope["applicability"].get("backend")
+    if "backend" not in facts and backend in backends:
+        facts = {**facts, "backend": backend}
+    return (all(scope[k] == target[k] for k in ("project", "repo_identity", "commit"))
+            and scope["applicability"].items() <= facts.items())
+
+
+def lesson_id(project: str, card: dict) -> str:
+    return canonical_sha256([project, card["run_id"], card["category"], card["evidence_sha256"]])
+
+
+def lesson_recorded(state: State, project: str, card: dict) -> bool:
+    with State(state.root, read_only=True).connect() as db:
+        return db.execute("SELECT 1 FROM memories WHERE project=? AND id=? LIMIT 1",
+                          (project, lesson_id(project, card))).fetchone() is not None
+
+
+def _validate_card(card: dict, source: dict) -> None:
+    validate_source(source)
+    if (not {"category", "run_id", "repo_scope", "evidence_sha256", "statement", "terminal_at"} <= card.keys()
+            <= {"category", "run_id", "repo_scope", "evidence_sha256", "statement", "terminal_at", "error_signature"}
+            or card["category"] not in LESSON_CATEGORIES or not _line(card["statement"], 4096)
+            or not _line(card["run_id"], 128) or not valid_lesson_scope(card["repo_scope"])
+            or card["repo_scope"].keys() - {"project", "repo_identity", "commit", "applicability", "verified_across_commits"}
+            or not _line(source["uri"], 2048) or not re.fullmatch("[0-9a-f]{64}", source["revision"])
+            or source["revision"] != card["evidence_sha256"] or parse_expiry(card["terminal_at"]) is None
+            or ("error_signature" in card and not _line(card["error_signature"], 512))):
+        raise ValueError("Invalid atomic lesson or original evidence reference")
+
+
+def lesson_from_markdown(text: str, source: dict) -> dict | None:
+    """Decode the structured identity and single Markdown claim from a current revision."""
+    try:
+        header, body = split_front_matter(text)
+        if len(header.encode()) > 8192:
+            return None
+        meta = decode_record(header.encode())
+        card = {**meta, "statement": body.strip()}
+        _validate_card(card, source)
+    except (TypeError, ValueError, KeyError):
+        return None
+    return card
+
+
+def record_lesson_card(state: State, project: str, card: dict, source: dict, *, expires_at: str | None = None,
+                       commit_guard=None) -> dict | None:
+    """Insert revision one once. Corrections, expiry and tombstones survive terminal retries."""
+    state.project(project)
+    _validate_card(card, source)
+    if card["repo_scope"]["project"] != project:
+        raise ValueError("Lesson belongs to another project")
+    terminal = parse_expiry(card["terminal_at"])
+    assert terminal is not None
+    maximum = terminal + timedelta(days=30)
+    expiry = min(maximum, parse_expiry(expires_at) or maximum)
+    key = lesson_id(project, card)
+    metadata = {k: v for k, v in card.items() if k != "statement"}
+    metadata["repo_scope"] = {k: v for k, v in card["repo_scope"].items() if k != "verified_across_commits"}
+    text = "---\n" + json.dumps(metadata, ensure_ascii=False, sort_keys=True) + "\n---\n" + card["statement"]
+    doc = {"project": project, "id": key, "revision": 1, "status": "active",
+           "expires_at": expiry.isoformat(), "source": source, "text": text}
+    with state.connect() as db:
+        return _insert_lesson(db, doc, expiry, commit_guard)
+
+
+def _insert_lesson(db, doc, expiry, guard):
+    # A competing SQLite writer must not hold up the retry owner's state lock.
+    timeout_ms = db.execute("PRAGMA busy_timeout").fetchone()[0]
+    deadline = time.monotonic() + timeout_ms / 1000
+    if guard is not None:
+        db.execute("PRAGMA busy_timeout=0")
+    while True:
+        with (guard() if guard else nullcontext(True)) as current:
+            doc["observed"] = now()
+            if not current or expiry <= datetime.fromisoformat(doc["observed"]):
+                return None
+            try:
+                with db:  # Commit or roll back before releasing the guard.
+                    row = db.execute("""INSERT INTO memories SELECT ?, ?, 1, ?
+                        WHERE NOT EXISTS (SELECT 1 FROM memories WHERE project=? AND id=?)""",
+                        (doc["project"], doc["id"], json.dumps(doc), doc["project"], doc["id"]))
+                return doc if row.rowcount else None
+            except sqlite3.OperationalError as error:
+                if error.sqlite_errorcode != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                    raise
+        time.sleep(.02)
 
 
 def delete(state: State, project_id: str, memory_id: str, expected_revision: int) -> dict:

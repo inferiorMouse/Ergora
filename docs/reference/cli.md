@@ -136,8 +136,8 @@ Use `ergora workflow run` or `ergora workflow autopilot start` to dispatch a gra
 | `ergora run retrospective observe` | `PROJECT --run ID --snapshot DIGEST --suite FILE --endpoint URL --wall-share FRACTION --cost-share FRACTION` | Request one bounded hypothesis from a completed run. |
 | `ergora run retrospective verify` | `PROJECT --proposal DIGEST --suite FILE --expected-best DIGEST` | Replay both immutable workflows and record the selection. [Observer and replay](../improvement/retrospectives.md) |
 | `ergora project memory` | `list`, `catalog`, `search`, `save`, `history`, `delete`, `restore`, `sync`, `shared` | Store and retrieve project memory in SQLite or optional ReMe HTTP |
-| `ergora project skill` | `import`, `list`, `export`, `adopt`, `rollback`, `optimize`, `optimizations` | Manage versioned Skills and bounded GEPA candidate optimization |
+| `ergora project skill` | `import`, `list`, `export`, `adopt`, `rollback` | Manage versioned Skills and list bundled shared Skill IDs |
 | `ergora run evaluation` | `register`, `run`, `list`, `show`, `compare` | Run paired evaluation suites and compare candidate metrics |
-| `ergora project research` | `run`, `list`, `show`, `cancel`, `proposal`, `review`, `schedule`, `worker` | Collect bounded explicit-URL source snapshots and review proposals |
+| `ergora project research` | `run`, `list`, `show`, `cancel`, `proposal`, `review` | Collect bounded explicit-URL source snapshots and review proposals |
 
 Read [Review materials](../review/materials.md) and [Improvement workflow](../improvement/workflow.md).

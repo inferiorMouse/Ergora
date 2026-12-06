@@ -977,6 +977,7 @@ def _verify_live_run_for_handoff(
     safe_run_id: str,
 ) -> tuple[_VerifiedRunAcceptance, list[dict[str, Any]], str]:
     run_dir = _run_dir(state, safe_run_id)
+    _store.external_context(run_dir, run["initial_context"], verify=True)
     acceptance = _verify_run_acceptance(run, safe_run_id)
     owner_head = _owner_receipts.confirm_acceptance(run_dir, run)
     if owner_head is not None and acceptance.acceptance_source != "human_final_accept":

@@ -13,7 +13,7 @@ async def wait_for_next_round(loop: LoopNode, checkpoint: dict, *, wake_at: floa
     try:
         from temporalio import workflow
     except ImportError as error:
-        raise RuntimeError("Durable graph waits require ergora[temporal]") from error
+        raise RuntimeError("Durable graph waits require the temporalio SDK (1.34.0)") from error
 
     info = workflow.info()
     if (checkpoint["workflow_id"] != info.workflow_id

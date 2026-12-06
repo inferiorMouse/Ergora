@@ -702,9 +702,6 @@ def test_loopback_auth_token_protects_console_and_api(tmp_path):
 
 
 @pytest.mark.parametrize(("route", "service", "body", "limits", "budget_offset"), [
-    pytest.param("optimizations", "ergora.improvement.optimization.optimize",
-                 {"baseline": "fixture-baseline", "suite": "fixture-suite", "objective": "Fixture objective"},
-                 {"max_evaluations": (20, 2), "max_proposals": (5, 1), "timeout": (300, 3600)}, 3, id="optimize"),
     pytest.param("research-runs", "ergora.improvement.research.run", {"urls": ["https://example.invalid/source"]},
                  {"max_bytes": (1_000_000, 10_000_000), "timeout": (30, 300)}, 1, id="research"),
     pytest.param("kernel-runs", "ergora.improvement.kernel.create", {}, {"timeout": (30, 1)}, 1, id="kernel-create"),

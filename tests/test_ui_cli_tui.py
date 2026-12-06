@@ -767,7 +767,7 @@ def test_autopilot_init_valid_yaml_exclusive_output_and_no_state(tmp_path, capsy
     ("inspect", "inspect_handoff", ["ho-sample"], "Handoff ho-sample"),
     ("attach-evidence", "attach_execution_evidence",
      ["ho-sample", "--correctness", "failed", "--evidence-file", "evidence.log"], "Recorded evidence sample"),
-    ("verify", "verify_evidence_packet", [], "Evidence sample: failed (0/1 files verified)"),
+    ("verify", "verify_evidence_packet", [], "Attested Autopilot JSON evidence sample: failed (0/1 files verified)"),
 ])
 def test_autopilot_handoff_human_format_and_default_json(
     operation, entry_point, tail, expected, monkeypatch, tmp_path, capsys,
@@ -784,6 +784,8 @@ def test_autopilot_handoff_human_format_and_default_json(
     argv = ["--home", str(tmp_path), "workflow", "autopilot", "handoff", operation, target, *tail]
     code = int(operation == "verify")
     expected_json = {"schema_version": 1, "handoffs": result} if operation == "list" else result
+    if operation == "verify":
+        expected_json = {**record, "handoff_format": "attested-autopilot-json"}
     assert cli.main(argv) == code
     assert capsys.readouterr().out == json.dumps(expected_json, ensure_ascii=False, indent=2) + "\n"
     assert cli.main([*argv, "--format", "human"]) == code

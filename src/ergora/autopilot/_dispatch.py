@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -10,15 +11,17 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import ergora.agents.backends as agent_backends
 import ergora.agents.runs as agent_runs
 import ergora.definitions.workflows as workflow_definitions
 import ergora.evidence.agent_sources as agent_sources
-from ergora.agents import flow_map
+from ergora.agents import flow_map, graphs
 from ergora.autopilot import (
     _agent_receipts,
     _checkpoints,
@@ -37,12 +40,14 @@ from ergora.autopilot._types import (
     ExecContext,
     LeafOutcome,
     RunVerificationPolicy,
+    current_epoch,
     measure_tick,
 )
 from ergora.configuration import catalog
-from ergora.configuration import routing as model_routing
+from ergora.configuration import routing as routing_config
 from ergora.configuration import validation as contracts
-from ergora.storage.assets import canonical_sha256, parse_json
+from ergora.improvement import lessons
+from ergora.storage.assets import canonical_sha256, decode_record, parse_json, read_raw
 from ergora.storage.state import State, now
 
 _SHA256_HEX_RE = re.compile(r"^[a-f0-9]{64}$")
@@ -381,7 +386,7 @@ def _check_upstream_byte_quota(
     producer_path, run_id = producer_info
     effective_limit = _effective_compiled_limit(run, leaf["path"])
     if composition is not None:
-        task = build_leaf_task(run, leaf, upstream=lines)
+        task = build_leaf_task(_without_lessons(run), leaf, upstream=lines)
         actual_bytes = _compiled_prompt_bytes(composition, leaf["path"], task)
     else:
         actual_bytes = sum(len(line.encode("utf-8")) + 1 for line in lines)
@@ -486,6 +491,24 @@ def _operator_evidence_lines(run: dict, leaf_path: str) -> list[str]:
     return lines
 
 
+def _context_file_lines(run: dict, path: str) -> list[str]:
+    ctx = run["initial_context"]
+    lines = []
+    scoped = ()
+    if _store.spilled_context(ctx):
+        leaf = next(item for item in run["leaves"] if item["path"] == path)
+        scoped = _store.spilled_context(ctx, leaf)
+    for item in ctx["context_files"]:
+        if "handle" in item:
+            if item not in scoped:
+                continue
+            lines.extend(["", f"Context File ({item['source']}), read via task-mcp: {item['uri']}",
+                          f"SHA-256: {item['handle']['sha256']} (handle {canonical_sha256(item['handle'])})"])
+        else:
+            lines.extend(["", f"Context File ({item['source']}):", item["text"]])
+    return lines
+
+
 def _context_lines(run: dict, path: str) -> list[str]:
     ctx = run["initial_context"]
     lines: list[str] = []
@@ -495,8 +518,14 @@ def _context_lines(run: dict, path: str) -> list[str]:
         lines.extend(["", "Task Instructions:", ctx["task_text"]])
     if ctx["task_file"]:
         lines.extend(["", f"Task File ({ctx['task_file']['source']}):", ctx["task_file"]["text"]])
-    for item in ctx["context_files"]:
-        lines.extend(["", f"Context File ({item['source']}):", item["text"]])
+    lines.extend(_context_file_lines(run, path))
+    if "repo_view" in ctx and any(route.get("path") == path and route.get("requested_mode") == "repo-ro"
+                                 for route in run["admission"]["routes"]):
+        lines.extend(["", f"Frozen repository: repo/ at {ctx['repo_view']['commit']} (view {ctx['repo_view']['sha256']})"])
+    if recalled := ctx.get("recalled_lessons"):
+        route = _selected_route(run, path)
+        if advice := lessons.text_for_backend(recalled, route["tool"] if route else None):
+            lines.extend(["", advice])
     lines.extend(_render_source_excerpt_lines(list(ctx.get("source_excerpts") or ())))
     if ctx["extra"]:
         lines.extend(["", "Structured Parameters:", json.dumps(ctx["extra"], sort_keys=True, ensure_ascii=False)])
@@ -616,6 +645,18 @@ def build_leaf_task(run: dict[str, Any], leaf: dict[str, Any], *, upstream: list
     return LeafTask(opening.content + _task_bytes(lines), opening.shared_size) if lines else opening
 
 
+def _without_lessons(run):
+    return {**run, "initial_context": {**run["initial_context"], "recalled_lessons": None}}
+
+
+def _dispatched_opening(task, run, leaf, dispatch_round):
+    opening = _opening_task(run, leaf, dispatch_round)
+    if run["initial_context"].get("recalled_lessons") and not task.startswith(opening.content):
+        # Optional advice can be omitted when the original upstream receipts fill the prompt.
+        return _opening_task(_without_lessons(run), leaf, dispatch_round)
+    return opening
+
+
 def verify_opening_rendering(task: bytes, run: dict, leaf: dict, dispatch_round: int, request: dict) -> None:
     """Check the frozen task and its sealed layout against the original opening."""
     if not _agent_receipts.uses_scoped_rendering(run):
@@ -624,7 +665,7 @@ def verify_opening_rendering(task: bytes, run: dict, leaf: dict, dispatch_round:
     # Rebuild the opening when corroborating operator evidence or an owner reservation.
     if not run["initial_context"].get("evidence_files") and "owner_clock" not in run:
         return
-    opening = _opening_task(run, leaf, dispatch_round)
+    opening = _dispatched_opening(task, run, leaf, dispatch_round)
     if request.get("shared_task_bytes") != opening.shared_size or (
         task != opening.content and not task.startswith(opening.content + b"\n")
     ):
@@ -635,7 +676,7 @@ def verify_leaf_task_prefix(
     task: bytes, run: dict[str, Any], leaf: dict[str, Any], dispatch_round: int, upstream: list[str],
 ) -> None:
     """Check the generated bytes at their original position, leaving round notes opaque."""
-    expected = _opening_task(run, leaf, dispatch_round).content + (_task_bytes(upstream) if upstream else b"")
+    expected = _dispatched_opening(task, run, leaf, dispatch_round).content + (_task_bytes(upstream) if upstream else b"")
     tail = task[len(expected):]
     if not task.startswith(expected) or (
         tail and not tail.startswith((_task_bytes(["", _ADVISORY_HEADING]), _task_bytes(["", _FEEDBACK_HEADING])))
@@ -900,62 +941,6 @@ def check_initial_prompt_capacity(
             ) from error
 
 
-def preflight_readonly_leaves(
-    project: dict[str, Any],
-    composition: dict[str, Any],
-    leaves: list[dict[str, Any]],
-    config: dict[str, Any],
-) -> list[dict[str, Any]]:
-    """Admit the same routes that dispatch will use for the read-only leaves."""
-    overrides = config["routing"].get("node_overrides", {})
-    mode_paths = {path for path, fields in overrides.items() if "mode" in fields}
-    preflight_paths = {leaf["path"] for leaf in leaves if leaf["readonly_safe"] or leaf["path"] in mode_paths}
-    selections = []
-    for leaf in composition["instances"]:
-        path = leaf["path"]
-        if leaf["kind"] != "agent" or path not in preflight_paths:
-            continue
-        role = leaf["role"]
-        mode = effective_leaf_mode(config, path)
-        route = routing_for_leaf(config["routing"], role, leaf_path=path)
-        try:
-            binding, source = model_routing.resolve_leaf_binding(
-                project,
-                leaf,
-                model_routing.LeafBindingRequest(
-                    backend=route["backend"], model=route["model"], effort=route["effort"],
-                    routing_profile=route["routing_profile"], use_project_bindings=route["use_project_bindings"],
-                ),
-            )
-            if not agent_backends.supports_mode(binding["tool"], mode):
-                raise ValueError(f"{binding['tool']} does not support {mode} composition calls")
-        except ValueError as error:
-            raise ValueError(f"Autopilot leaf {path} (role={role}) cannot use {mode}: {error}") from error
-        selections.append((leaf, route, binding, source, mode))
-
-    # Check every mode before local runtime prerequisites can hide an incompatible downstream leaf.
-    admitted = []
-    for leaf, route, binding, source, mode in selections:
-        path, tool = leaf["path"], binding["tool"]
-        try:
-            agent_runs.preflight_graph_leaf(
-                leaf, route["codex_config"], binding=binding,
-                allow_provider_switch=route["allow_provider_switch"], mode=mode,
-            )
-        except (OSError, ValueError) as error:
-            raise ValueError(f"Autopilot leaf {path} (role={leaf['role']}) cannot use {tool} in {mode}: {error}") from error
-        row: dict[str, Any] = {"path": path, "tool": tool, "source": source, "mode": mode}
-        if overrides:
-            spec = catalog.tool_effort_spec(tool)
-            row.update(requested_effort=route["effort"], effective_effort=binding.get(spec[0]) if spec else None)
-        if mode_paths:
-            row["mode_source"] = "routing.node_overrides" if path in mode_paths else "mode"
-        if "model" in binding:
-            row["model"] = binding["model"]
-        admitted.append(row)
-    return admitted
-
-
 def route_admission_diagnostics(
     config: dict[str, Any], routes: list[dict[str, Any]],
 ) -> list[dict[str, str]]:
@@ -1113,10 +1098,23 @@ def _verified_failed_outcome(observed: dict[str, Any], target: LeafVerificationT
     return LeafOutcome(status="failed", summary=summary, verdict=None, output_sha256=None, response_excerpt=None, error=summary)
 
 
+def _inspected_timeout(run_meta: dict, target: LeafVerificationTarget) -> LeafOutcome:
+    sources = run_meta.get("timeout_sources", {})
+    has_cap = target.policy.has_leaf_timeout_cap if target.policy is not None else "leaf_timeout" in sources
+    reason, message = _timeout_outcome_details(run_meta, inactivity_timeout=run_meta.get("inactivity_timeout"),
+                                                has_leaf_timeout_cap=has_cap)
+    if source := sources.get(reason):
+        message = f"{message} ({source})"
+    return LeafOutcome("timed_out", message, None, None, None, error=message, timeout_reason=reason)
+
+
 def inspect_verified_leaf_outcome(state: State, target: LeafVerificationTarget) -> LeafOutcome:
     """Inspect an original agent run against both input/result digests and admission policy."""
     try:
         observed = agent_runs.inspect_run(state, target.project_id, target.agent_run_id)
+        if target.policy and target.policy.mcp_identity and observed["run"]["status"] == "succeeded":
+            agent_runs.verify_task_mcp_receipt(state, target.project_id, target.agent_run_id,
+                input_digest=target.expected_input_digest, **target.policy.mcp_identity)
     except (OSError, ValueError) as error:
         return _reconciliation_outcome(
             "needs_reconciliation",
@@ -1131,22 +1129,7 @@ def inspect_verified_leaf_outcome(state: State, target: LeafVerificationTarget) 
             f"inspect via `ergora run graph leaf {target.project_id} {target.agent_run_id}`",
         )
     if status == "timed_out":
-        inact = run_meta.get("inactivity_timeout") if type(run_meta.get("inactivity_timeout")) is int else None
-        has_cap = target.policy.has_leaf_timeout_cap if target.policy is not None else False
-        timeout_reason, err = _timeout_outcome_details(
-            run_meta,
-            inactivity_timeout=inact,
-            has_leaf_timeout_cap=has_cap,
-        )
-        return LeafOutcome(
-            status="timed_out",
-            summary=err,
-            verdict=None,
-            output_sha256=None,
-            response_excerpt=None,
-            error=err,
-            timeout_reason=timeout_reason,
-        )
+        return _inspected_timeout(run_meta, target)
     if status == "failed":
         return _verified_failed_outcome(observed, target)
     if status != "succeeded":
@@ -1182,7 +1165,7 @@ def compute_leaf_timeouts(budget: dict[str, Any], remaining: float) -> tuple[int
     if leaf_cap is None:
         return None, remaining, inactivity_timeout
     hard_cap = min(float(leaf_cap), remaining)
-    explicit_timeout = min(int(leaf_cap), max(1, int(remaining)))
+    explicit_timeout = min(int(leaf_cap), max(1, math.ceil(remaining)))
     return explicit_timeout, hard_cap, inactivity_timeout
 
 
@@ -1212,12 +1195,35 @@ def _cleanup_staged_input_dirs(staged_dirs: list[Path], run: dict[str, Any], ini
     run["input_seq"] = initial_input_seq
 
 
+def _fit_leaf_task(run, composition, leaf, upstream, diagnostic):
+    limit = run["config"]["budget"]["max_prompt_bytes"]
+    path = leaf["path"]
+    task = build_leaf_task(run, leaf, upstream=upstream, diagnostic=diagnostic)
+    if run["initial_context"].get("recalled_lessons"):
+        try:
+            _check_compiled_prompt_capacity(run, composition, path, task, limit)
+            return task
+        except workflow_definitions.PromptCapacityError:
+            task = build_leaf_task(_without_lessons(run), leaf, upstream=upstream, diagnostic=diagnostic)
+    try:
+        _check_compiled_prompt_capacity(run, composition, path, task, limit)
+    except workflow_definitions.PromptCapacityError as error:
+        actual_bytes = _compiled_prompt_bytes(composition, path, task)
+        eff_limit = _effective_compiled_limit(run, path)
+        sources = ", ".join(f"{dep} (Run {run['node_states'][dep]['last_run_id']})" for dep in leaf["depends_on"])
+        detail = f" including upstream evidence from {sources}" if sources else ""
+        raise workflow_definitions.PromptCapacityError(
+            f"Autopilot leaf {path} cannot fit its complete prompt{detail} "
+            f"(compiled {actual_bytes} UTF-8 bytes > {eff_limit} limit, shortfall {max(0, actual_bytes - eff_limit)} bytes): {error}"
+        ) from error
+    return task
+
+
 def _compile_leaf_tasks(
     ctx: ExecContext,
     run: dict[str, Any],
     leaves: list[dict[str, Any]],
     composition: dict[str, Any],
-    limit: int,
 ) -> list[tuple[dict[str, Any], LeafTask, dict[str, Any] | None]]:
     tasks: list[tuple[dict[str, Any], LeafTask, dict[str, Any] | None]] = []
     rule = run["config"].get("loop", {})
@@ -1233,25 +1239,10 @@ def _compile_leaf_tasks(
             tasks.append((leaf, LeafTask(b"", None), None))
             continue
         upstream, references, diagnostic = format_upstream_evidence(ctx, run, leaf, composition=composition)
-        task = build_leaf_task(run, leaf, upstream=upstream, diagnostic=diagnostic)
-        try:
-            _check_compiled_prompt_capacity(run, composition, leaf["path"], task, limit)
-        except workflow_definitions.PromptCapacityError as error:
-            actual_bytes = _compiled_prompt_bytes(composition, leaf["path"], task)
-            eff_limit = _effective_compiled_limit(run, leaf["path"])
-            shortfall = max(0, actual_bytes - eff_limit)
-            sources = ", ".join(
-                f"{path} (Run {run['node_states'][path]['last_run_id']})"
-                for path in leaf.get("depends_on", ())
-            )
-            detail = f" including upstream evidence from {sources}" if sources else ""
-            raise workflow_definitions.PromptCapacityError(
-                f"Autopilot leaf {leaf['path']} cannot fit its complete prompt{detail} "
-                f"(compiled {actual_bytes} UTF-8 bytes > {eff_limit} limit, shortfall {shortfall} bytes): {error}"
-            ) from error
+        task = _fit_leaf_task(run, composition, leaf, upstream, diagnostic)
         envelope = None
-        if "owner_clock" in run:
-            if len(references) != len(leaf.get("depends_on", ())):
+        if _agent_receipts.requires_leaf_envelope(run, leaf):
+            if "owner_clock" in run and len(references) != len(leaf.get("depends_on", ())):
                 raise LeafAdmissionRejectionError(leaf["path"], "requires verified original upstream evidence")
             envelope = {
                 "parent_run_id": run["run_id"],
@@ -1284,14 +1275,12 @@ def _stage_prepared_inputs(
             staged_dirs.append(input_dir)
             if "capability" in leaf:
                 operation_id = uuid.uuid4().hex
-                prepared = tool_nodes.prepare(input_dir, tool_nodes.request(ctx.state, run, leaf, operation_id))
+                record = tool_nodes.request(ctx.state, run, leaf, operation_id)
+                _checkpoints.require_action_approval(run, leaf, record)
+                prepared = tool_nodes.prepare(input_dir, record)
                 prepared_items.append((leaf, input_dir, b"", prepared, operation_id))
                 continue
-            route = _selected_route(run, leaf["path"])
-            # Antigravity's task MCP Landlock policy grants individual files in the native leaf snapshot.
-            local_files = effective_leaf_mode(run["config"], leaf["path"]) == "task-mcp" and (
-                route is None or route["tool"] == "antigravity-cli"
-            )
+            local_files = effective_leaf_mode(run["config"], leaf["path"]) == "task-mcp" and _selected_route(run, leaf["path"]) is None
             # Shared inputs recheck the run manifest before publication. A standalone copy verifies its own tree.
             checked = workflow_definitions.inspect_manifest(ctx.run_dir / "manifest", material=True) if local_files else manifest
             prepared = workflow_definitions._stage_manifest_input(
@@ -1307,6 +1296,7 @@ def _stage_prepared_inputs(
                 operator_evidence=_scoped_evidence(run, leaf["path"]),
             )
             prepared_items.append((leaf, input_dir, task.content, prepared, uuid.uuid4().hex))
+        sampled_at = measure_tick(ctx.clock)
         remaining = _remaining_wall_seconds(run, ctx, window_started)
         if remaining < 1.0:
             _cleanup_staged_input_dirs(staged_dirs, run, initial_input_seq)
@@ -1314,7 +1304,7 @@ def _stage_prepared_inputs(
     except BaseException:
         _cleanup_staged_input_dirs(staged_dirs, run, initial_input_seq)
         raise
-    return prepared_items, remaining
+    return prepared_items, sampled_at + remaining
 
 
 def _seal_completed_dependencies(run: dict[str, Any], leaf: dict[str, Any]) -> None:
@@ -1328,16 +1318,80 @@ def _seal_completed_dependencies(run: dict[str, Any], leaf: dict[str, Any]) -> N
             )
 
 
-def _dispatch_ticket(
-    run: dict[str, Any], leaf: dict[str, Any], entry: dict[str, Any], task: bytes,
-) -> DispatchTicket:
+def _frozen_timeout_policy(run: dict, path: str) -> dict:
+    resolved = run.get("admission", {}).get("resolved_timeouts")
+    if resolved is not None:
+        return resolved[path]
+    # Existing runs retain their recorded run-wide policy.
     budget = run["config"]["budget"]
+    return {k: {"value": budget.get(k), "source": f"budget.{k}"} for k in profiles.TIMEOUT_FIELDS}
+
+
+def _read_binding_pins(run, directory):
+    pins = directory / "leaf-bindings.json"
+    digest = run.get("admission", {}).get("leaf_bindings_sha256")
+    if digest is None and not pins.exists():
+        return None  # Historical admissions only recorded the requested selectors.
+    record = decode_record(read_raw(pins))
+    if (canonical_sha256(record) != digest or record["run_id"] != run["run_id"]
+            or record["manifest_digest"] != run["manifest_digest"]):
+        raise ValueError("Autopilot leaf bindings differ from the original admission")
+    return record["leaves"]
+
+
+def _ticket_routing(run, leaf, pins):
+    path = leaf["path"]
+    routing = routing_for_leaf(run["config"]["routing"], leaf["role"], leaf_path=path)
+    if "capability" in leaf:
+        return routing
+    mode = effective_leaf_mode(run["config"], path)
+    row = _selected_route(run, path)
+    if pins is None:
+        if not row:
+            return routing
+        if row["mode"] != mode:
+            raise ValueError(f"Autopilot route differs from the admitted leaf binding: {path}")
+        admitted_model = row.get("model")
+        if admitted_model is None:
+            profile_name = routing.get("routing_profile")
+            profile_model = (
+                routing_config.profile_bindings(profile_name)[leaf["role"]].get("model")
+                if profile_name is not None else None
+            )
+            if (profile_model is not None
+                    or graphs.effective_leaf_model({"tool": row["tool"]}, routing["codex_config"], mode) is not None):
+                raise ValueError(f"Autopilot route differs from the admitted leaf binding: {path}")
+        return {**routing, "backend": row["tool"], "model": admitted_model,
+                "backend_reason": routing["backend_reason"] or row["source"]}
+    pin = pins[path]
+    binding = pin["binding"]
+    model = binding.get("model")
+    if (not row or row["mode"] != mode or mode != pin["mode"] or row["tool"] != binding["tool"]
+            or row.get("model") != model or graphs.effective_leaf_model(binding, routing["codex_config"], mode) != model):
+        raise ValueError(f"Autopilot route differs from the admitted leaf binding: {path}")
+    spec = catalog.tool_effort_spec(binding["tool"])
+    return {**routing, "binding_override": binding, "backend": binding["tool"], "model": binding.get("model"),
+            "effort": binding.get(spec[0]) if spec else None, "backend_reason": routing["backend_reason"] or row["source"]}
+
+
+def _dispatch_ticket(
+    run: dict[str, Any], leaf: dict[str, Any], entry: dict[str, Any], task: bytes, routing: dict,
+) -> DispatchTicket:
+    policy = _frozen_timeout_policy(run, leaf["path"])
+    budget = {k: v["value"] for k, v in policy.items()}
     mode = effective_leaf_mode(run["config"], leaf["path"])
     remaining = entry["remaining_seconds"]
     timeout, hard_timeout, inactivity = compute_leaf_timeouts(budget, remaining)
+    leaf_cap = leaf_cap_is_binding(budget, remaining)
     revision = run.get("project_revision")
     workspace = run.get("workspace") if mode == "readonly-tools" else None
+    external, repo, grant = None, None, None
+    if _agent_receipts.requires_mcp_receipt(run, leaf):
+        external, repo = _store.leaf_read_grants(Path(entry["input_dir"]).parent.parent, run, leaf)
+        grant = agent_runs.task_mcp_grant_digest(external_artifacts=external, repo_view=repo)
     return DispatchTicket(
+        external_artifacts=external, repo_view=repo, grant_sha256=grant,
+        max_timeout_seconds=profiles.declared_budget(run["config"]["budget"]).get("wall_seconds"),
         leaf=leaf,
         agent_run_id=entry["agent_run_id"],
         input_dir=Path(entry["input_dir"]),
@@ -1347,13 +1401,15 @@ def _dispatch_ticket(
         hard_timeout_seconds=hard_timeout,
         inactivity_timeout=inactivity,
         mode=mode,
-        routing=routing_for_leaf(run["config"]["routing"], leaf["role"], leaf_path=leaf["path"]),
+        routing=routing,
         round_num=run["round"],
         project=run["project"],
         run_id=run["run_id"],
         expected_revision=revision if type(revision) is int else None,
         expected_workspace=dict(workspace) if isinstance(workspace, dict) else None,
-        leaf_cap_enforced=leaf_cap_is_binding(budget, remaining),
+        leaf_cap_enforced=leaf_cap,
+        hard_timeout_source=policy["leaf_timeout_seconds"]["source"] if leaf_cap else "budget.wall_seconds",
+        inactivity_timeout_source=policy["inactivity_timeout_seconds"]["source"],
         window_deadline=entry["window_deadline"],
         owner_manifest_digest=run["manifest_digest"] if "owner_clock" in run else None,
         leaf_skill_manifest_digest=run["manifest_digest"] if run.get("admission", {}).get("leaf_skills") else None,
@@ -1368,34 +1424,60 @@ def _mark_reserved_leaf(run: dict[str, Any], leaf: dict[str, Any], entry: dict[s
     node["last_run_id"] = entry["agent_run_id"]
     node["last_input_digest"] = entry["input_digest"]
     node["last_task_sha256"] = task_sha
+    if "grant_sha256" in entry:
+        node["grant_sha256"] = entry["grant_sha256"]
     if "prompt_bytes" in entry:
         node["prompt_bytes"] = entry["prompt_bytes"]
     node["used_custom_runner"] = entry["used_custom_runner"]
     node["timeout_reason"] = None
+    if "timeout_sources" in entry:
+        node["timeout_sources"] = entry["timeout_sources"]
+    if "timeout_grant" in entry:
+        node["timeout_grant"] = entry["timeout_grant"]
+
+
+def _reserve_deadline(ticket: DispatchTicket, run: dict, booked: float, epoch: float) -> tuple[DispatchTicket, dict]:
+    hard = ticket.hard_timeout_seconds
+    source = ticket.hard_timeout_source
+    capped = ticket.leaf_cap_enforced
+    deadline = booked + hard
+    if ticket.window_deadline is not None and ticket.window_deadline < deadline:
+        deadline = ticket.window_deadline
+        hard = max(0.0, deadline - booked)
+        source, capped = "budget.wall_seconds", False
+    grant = {"round": ticket.round_num, "booked_monotonic": booked, "booked_epoch": epoch,
+             "deadline": deadline, "deadline_epoch": epoch + hard,
+             "source": source, "has_leaf_timeout_cap": capped}
+    previous = run["node_states"][ticket.leaf["path"]].get("timeout_grant")
+    if previous and previous["round"] == ticket.round_num:
+        # Both clocks bound the original reservation, even across a driver restart.
+        if booked < previous["booked_monotonic"] or epoch < previous["booked_epoch"]:
+            raise ValueError("Cannot retry the original leaf grant after its clock moved backwards")
+        left = min(previous["deadline"] - booked, previous["deadline_epoch"] - epoch)
+        if left <= hard:
+            grant = previous
+            deadline = min(deadline, previous["deadline"], booked + left)
+            hard = max(0.0, left)
+            source, capped = previous["source"], previous["has_leaf_timeout_cap"]
+    return replace(ticket, window_deadline=deadline, hard_timeout_seconds=hard, hard_timeout_source=source,
+                   leaf_cap_enforced=capped), grant
 
 
 def _book_prepared_tickets(
     ctx: ExecContext,
     run: dict[str, Any],
     prepared_items: list[tuple[dict[str, Any], Path, bytes, dict[str, Any], str]],
-    remaining: float,
-    window_deadline: float | None,
+    wall_deadline: float,
+    routes: dict,
 ) -> list[DispatchTicket]:
-    budget = run["config"]["budget"]
-    _, hard_timeout_seconds, _ = compute_leaf_timeouts(budget, remaining)
-    cap_enforced = leaf_cap_is_binding(budget, remaining)
     in_flight_entries: list[dict[str, Any]] = []
     tickets: list[DispatchTicket] = []
     dispatched_at = now()
-    used_custom_runner = ctx.leaf_runner is not None
-    owner_recorded = "owner_clock" in run
-    booked_at = measure_tick(ctx.clock) if owner_recorded else None
-    if owner_recorded:
-        assert booked_at is not None
-        reservation_deadline = booked_at + hard_timeout_seconds
-        window_deadline = reservation_deadline if window_deadline is None else min(window_deadline, reservation_deadline)
+    booked_at = measure_tick(ctx.clock)
+    epoch = current_epoch(ctx.clock)
+    remaining = max(0.0, wall_deadline - booked_at)
     for leaf, input_dir, task_bytes, prepared, agent_run_id in prepared_items:
-        in_flight_entries.append({
+        entry = {
             "node": leaf["path"],
             "short_node": leaf["short_path"],
             "role": leaf["role"],
@@ -1405,19 +1487,24 @@ def _book_prepared_tickets(
             "prompt_bytes": prepared["request"]["prompt_bytes"],
             "input_dir": str(input_dir),
             "dispatched_at": dispatched_at,
-            "used_custom_runner": used_custom_runner and "capability" not in leaf,
-            "has_leaf_timeout_cap": cap_enforced,
-        })
-        if owner_recorded:
-            in_flight_entries[-1]["remaining_seconds"] = remaining
-            in_flight_entries[-1]["window_deadline"] = window_deadline
-            in_flight_entries[-1]["hard_timeout_seconds"] = hard_timeout_seconds
-            in_flight_entries[-1]["owner_clock"] = run["owner_clock"]
-            in_flight_entries[-1]["booked_monotonic"] = booked_at
-            in_flight_entries[-1]["task_sha256"] = prepared["request"]["task_sha256"]
-        _mark_reserved_leaf(run, leaf, in_flight_entries[-1], str(prepared["request"]["task_sha256"]))
-        ticket_entry = {**in_flight_entries[-1], "remaining_seconds": remaining, "window_deadline": window_deadline}
-        tickets.append(_dispatch_ticket(run, leaf, ticket_entry, task_bytes))
+            "used_custom_runner": ctx.leaf_runner is not None and "capability" not in leaf,
+            "remaining_seconds": remaining,
+            "window_deadline": wall_deadline,
+        }
+        ticket = _dispatch_ticket(run, leaf, entry, task_bytes, routes[leaf["path"]])
+        if ticket.grant_sha256:
+            entry["grant_sha256"] = ticket.grant_sha256
+        ticket, grant = _reserve_deadline(ticket, run, booked_at, epoch)
+        entry.update(window_deadline=ticket.window_deadline, hard_timeout_seconds=ticket.hard_timeout_seconds,
+                     has_leaf_timeout_cap=ticket.leaf_cap_enforced, timeout_sources=ticket.timeout_sources)
+        if "owner_clock" in run:
+            entry.update(owner_clock=run["owner_clock"], booked_monotonic=booked_at,
+                         task_sha256=prepared["request"]["task_sha256"])
+        else:
+            entry["timeout_grant"] = grant
+        _mark_reserved_leaf(run, leaf, entry, str(prepared["request"]["task_sha256"]))
+        in_flight_entries.append(entry)
+        tickets.append(ticket)
     merged_in_flight = _merge_in_flight_entries(run, in_flight_entries)
     _store.set_in_flight_leaves(run, merged_in_flight)
     active_short = [entry["short_node"] for entry in merged_in_flight]
@@ -1433,6 +1520,9 @@ def _book_prepared_tickets(
                 "agent_run_id": ticket.agent_run_id,
                 "input_digest": ticket.input_digest,
                 "mode": ticket.mode,
+                "hard_timeout_seconds": ticket.hard_timeout_seconds,
+                "inactivity_timeout_seconds": ticket.inactivity_timeout if "capability" not in ticket.leaf else None,
+                "timeout_sources": ticket.timeout_sources,
                 "batch_size": len(tickets),
                 "active_leaves": active_short,
             },
@@ -1521,10 +1611,13 @@ def _pending_budget_ticket(run: dict[str, Any], leaf: dict[str, Any], attempt: d
         or remaining > float(run["config"]["budget"]["wall_seconds"]) - run["execution_elapsed_seconds"]
     ):
         raise ValueError("Uncommitted Autopilot reservation lacks its original bounded deadline")
-    ticket = _dispatch_ticket(run, leaf, attempt, task)
+    pins = _read_binding_pins(run, Path(attempt["input_dir"]).parent.parent)
+    ticket = _dispatch_ticket(run, leaf, attempt, task, _ticket_routing(run, leaf, pins))
     if (
-        deadline > booked + ticket.hard_timeout_seconds or ticket.hard_timeout_seconds != attempt["hard_timeout_seconds"]
+        ticket.grant_sha256 != attempt.get("grant_sha256")
+        or deadline > booked + ticket.hard_timeout_seconds or ticket.hard_timeout_seconds != attempt["hard_timeout_seconds"]
         or ticket.leaf_cap_enforced is not attempt["has_leaf_timeout_cap"]
+        or attempt.get("timeout_sources", ticket.timeout_sources) != ticket.timeout_sources
     ):
         raise ValueError("Uncommitted Autopilot reservation differs from its original budget policy")
     return ticket
@@ -1585,9 +1678,11 @@ def _recover_reservation_locked(
     if _store.read_stop_reason(ctx.run_dir, run) is not None:
         raise ValueError("Cannot recover a stopped original Autopilot reservation")
     started = measure_tick(ctx.clock)
-    for ticket, attempt in zip(tickets, pending.attempts, strict=True):
-        if started < attempt["booked_monotonic"] or _ticket_at_launch(ticket, started) is None:
-            raise ValueError("The original Autopilot reservation deadline expired or its clock changed")
+    if any(started < attempt["booked_monotonic"] for attempt in pending.attempts) or all(
+        _ticket_at_launch(ticket, started) is None for ticket in tickets
+    ):
+        raise ValueError("The original Autopilot reservation deadline expired or its clock changed")
+    # Recommit the exact original batch. Launch settles expired leaves individually.
     _store.recommit_run_reservation(ctx.run_dir, pending)
     return tickets
 
@@ -1620,6 +1715,8 @@ def prepare_tickets_locked(
     _verify_frozen_flow_map_bindings(composition, leaves)
     leaves = verified_leaves
     for leaf in leaves:
+        if ctx.leaf_runner is not None and _agent_receipts.requires_mcp_receipt(run, leaf):
+            raise ValueError(f"{leaf['path']}: frozen Task MCP resources require the native runner")
         if "capability" not in leaf:
             agent_runs.check_restricted_permissions(leaf["permissions"], effective_leaf_mode(run["config"], leaf["path"]))
     pending = _owner_receipts.pending_reservation(ctx.run_dir, run) if owner_recorded else None
@@ -1627,19 +1724,14 @@ def prepare_tickets_locked(
         if window_started is not None:
             raise ValueError("Cannot recover an uncommitted Autopilot backfill inside an active window")
         return _recover_reservation_locked(ctx, run, leaves, pending)
-    limit = int(run["config"]["budget"]["max_prompt_bytes"])
-    tasks = _compile_leaf_tasks(ctx, run, leaves, composition, limit)
+    pins = _read_binding_pins(run, ctx.run_dir)
+    routes = {leaf["path"]: _ticket_routing(run, leaf, pins) for leaf in leaves}
+    tasks = _compile_leaf_tasks(ctx, run, leaves, composition)
     staged = _stage_prepared_inputs(ctx, run, tasks, manifest, window_started)
     if staged is None:
         return None
-    prepared_items, remaining = staged
-    window_deadline = (
-        window_started + float(run["config"]["budget"]["wall_seconds"]) - float(run["execution_elapsed_seconds"])
-        if window_started is not None else None
-    )
-    if "tool_clock" in run["admission"] or (window_deadline is None and run["admission"].get("leaf_skills")):
-        window_deadline = measure_tick(ctx.clock) + remaining
-    return _book_prepared_tickets(ctx, run, prepared_items, remaining, window_deadline)
+    prepared_items, wall_deadline = staged
+    return _book_prepared_tickets(ctx, run, prepared_items, wall_deadline, routes)
 
 
 def _require_owner_dispatch(ctx: ExecContext, run: dict[str, Any]) -> None:
@@ -1677,7 +1769,7 @@ def _start_heartbeat_worker(
                     "round": ticket.round_num,
                     "agent_run_id": ticket.agent_run_id,
                     "elapsed_seconds": elapsed,
-                    "inactivity_timeout_seconds": ticket.inactivity_timeout,
+                    "inactivity_timeout_seconds": ticket.inactivity_timeout if "capability" not in ticket.leaf else None,
                     "hard_timeout_seconds": round(ticket.hard_timeout_seconds, 2),
                 },
                 on_event=ctx.on_event,
@@ -1727,12 +1819,31 @@ def _invoke_custom_runner(
     return outcome
 
 
+@contextmanager
+def _native_codex_config(ticket):
+    config = ticket.routing["codex_config"]
+    binding = ticket.routing.get("binding_override", {})
+    if config is None or binding.get("tool") != "codex" or "model" in binding:
+        yield config
+        return
+    # The adapter reads the config again at command construction. Verify and use the same
+    # private copy so an explicitly unselected model stays unselected through that read.
+    with TemporaryDirectory() as directory:
+        snapshot = Path(directory) / "config.toml"
+        shutil.copyfile(config, snapshot)
+        if graphs.effective_leaf_model(binding, snapshot, ticket.mode) is not None:
+            raise ValueError("Codex configuration changed the originally admitted model")
+        yield snapshot
+
+
 def _invoke_agent_backend(
     ctx: ExecContext,
     ticket: DispatchTicket,
     stop_fn: Callable[[], bool],
 ) -> LeafOutcome:
-    extra_kwargs: dict[str, Any] = {}
+    selectors = ("backend", "model", "effort", "use_project_bindings", "routing_profile")
+    extra_kwargs = ({"binding_override": ticket.routing["binding_override"]} if "binding_override" in ticket.routing else
+                    {key: ticket.routing[key] for key in selectors})
     if ticket.mode == "readonly-tools":
         if ticket.expected_workspace is None:
             err = "Read-only tools leaf dispatch requires a pinned workspace identity"
@@ -1743,28 +1854,51 @@ def _invoke_agent_backend(
         deadline = min(deadline, ticket.window_deadline)
     try:
         _owner_receipts.require_ticket(ctx.run_dir, ticket)
-        result_doc = agent_runs.run_input(
-            ctx.state,
-            ticket.project,
-            ticket.input_dir,
-            timeout=ticket.timeout,
-            inactivity_timeout=ticket.inactivity_timeout,
-            backend=ticket.routing["backend"],
-            model=ticket.routing["model"],
-            effort=ticket.routing["effort"],
-            reason=ticket.routing["backend_reason"],
-            codex_config=ticket.routing["codex_config"],
-            mode=ticket.mode,
-            use_project_bindings=ticket.routing["use_project_bindings"],
-            routing_profile=ticket.routing["routing_profile"],
-            allow_provider_switch=ticket.routing["allow_provider_switch"],
-            input_digest=ticket.input_digest,
-            run_id=ticket.agent_run_id,
-            expected_revision=ticket.expected_revision,
-            stop_requested=stop_fn,
-            deadline=deadline,
-            **extra_kwargs,
+        needs_extended_wall = (
+            ticket.max_timeout_seconds is not None
+            and ticket.max_timeout_seconds > 3600
+            and ((ticket.timeout is not None and ticket.timeout > 3600) or ticket.hard_timeout_seconds > 3600)
         )
+        effective_max_timeout = (
+            ticket.max_timeout_seconds
+            if ticket.max_timeout_seconds is None or needs_extended_wall
+            else min(ticket.max_timeout_seconds, 3600)
+        )
+        if needs_extended_wall:
+            assert ticket.max_timeout_seconds is not None
+            agent_runs.reserve_input_wall(
+                ctx.state,
+                ticket.project,
+                ticket.agent_run_id,
+                parent_run_id=ticket.run_id,
+                dispatch_round=ticket.round_num,
+                instance=ticket.leaf["path"],
+                input_digest=ticket.input_digest,
+                max_timeout_seconds=ticket.max_timeout_seconds,
+                deadline=deadline,
+            )
+        with _native_codex_config(ticket) as config:
+            result_doc = agent_runs.run_input(
+                ctx.state,
+                ticket.project,
+                ticket.input_dir,
+                timeout=ticket.timeout,
+                inactivity_timeout=ticket.inactivity_timeout,
+                max_timeout_seconds=effective_max_timeout,
+                external_artifacts=ticket.external_artifacts,
+                repo_view=ticket.repo_view,
+                timeout_sources=ticket.timeout_sources,
+                reason=ticket.routing["backend_reason"],
+                codex_config=config,
+                mode=ticket.mode,
+                allow_provider_switch=ticket.routing["allow_provider_switch"],
+                input_digest=ticket.input_digest,
+                run_id=ticket.agent_run_id,
+                expected_revision=ticket.expected_revision,
+                stop_requested=stop_fn,
+                deadline=deadline,
+                **extra_kwargs,
+            )
     except (OSError, ValueError, RuntimeError) as error:
         return LeafOutcome(
             status="failed",
@@ -1812,6 +1946,7 @@ def _invoke_agent_backend(
             role=ticket.leaf["role"],
             policy=RunVerificationPolicy(
                 mode=ticket.mode,
+                mcp_identity=_agent_receipts.mcp_identity(ticket.run_id, ticket.leaf["path"], ticket.round_num, ticket.grant_sha256),
                 expected_workspace=ticket.expected_workspace,
                 has_leaf_timeout_cap=ticket.leaf_cap_enforced,
             ),
@@ -1825,10 +1960,10 @@ def _ticket_at_launch(ticket: DispatchTicket, started: float) -> DispatchTicket 
     remaining = ticket.window_deadline - started
     if remaining <= 0:
         return None
-    if remaining >= ticket.hard_timeout_seconds:
-        return ticket
-    timeout = min(ticket.timeout, max(1, int(remaining))) if ticket.timeout is not None else None
-    return replace(ticket, timeout=timeout, hard_timeout_seconds=remaining, leaf_cap_enforced=False)
+    timeout = min(ticket.timeout, max(1, math.ceil(remaining))) if ticket.timeout is not None else None
+    hard = min(remaining, ticket.hard_timeout_seconds)
+    return replace(ticket, timeout=timeout, hard_timeout_seconds=hard,
+                   inactivity_timeout=min(ticket.inactivity_timeout, max(1, math.ceil(hard))))
 
 
 def _verify_launch_skills(ctx: ExecContext, ticket: DispatchTicket, stop_requested: Callable[[], bool]) -> None:
@@ -1842,12 +1977,12 @@ def execute_dispatch_unlocked(
     ctx: ExecContext,
     ticket: DispatchTicket,
     *,
-    abort_event: threading.Event | None = None,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> tuple[LeafOutcome, float]:
     """Run one pre-dispatched leaf OUTSIDE .state.lock so STOP and checkpoint edits never block."""
 
     def stop_fn() -> bool:
-        return _store.stop_flag_present(ctx.run_dir) or (abort_event is not None and abort_event.is_set())
+        return _store.stop_flag_present(ctx.run_dir) or (stop_requested is not None and stop_requested())
 
     try:
         _verify_launch_skills(ctx, ticket, stop_fn)
@@ -1869,9 +2004,10 @@ def execute_dispatch_unlocked(
     started = measure_tick(ctx.clock)
     current_ticket = _ticket_at_launch(ticket, started)
     if current_ticket is None:
-        error = "Autopilot execution wall_seconds budget exhausted before leaf launch"
+        reason = "leaf_timeout" if ticket.leaf_cap_enforced else "wall_timeout"
+        error = f"Autopilot {ticket.hard_timeout_source} exhausted before leaf launch"
         return LeafOutcome(status="timed_out", summary=error, verdict=None, output_sha256=None,
-                           response_excerpt=None, error=error, timeout_reason="wall_timeout"), 0.0
+                           response_excerpt=None, error=error, timeout_reason=reason), 0.0
     hb_done, hb_worker = _start_heartbeat_worker(ctx, current_ticket, started, stop_fn)
     try:
         outcome = (
@@ -1885,4 +2021,7 @@ def execute_dispatch_unlocked(
         if hb_worker is not None:
             hb_worker.join(timeout=1.0)
     elapsed = max(0.0, measure_tick(ctx.clock) - started)
+    if "capability" not in ticket.leaf and outcome.timeout_reason in ticket.timeout_sources:
+        detail = f"{outcome.summary} ({ticket.timeout_sources[outcome.timeout_reason]})"
+        outcome = replace(outcome, summary=detail, error=detail)
     return outcome, elapsed

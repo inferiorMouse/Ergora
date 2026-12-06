@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
-from ergora.agents import workflow_tools
+from ergora.agents import job_tool, workflow_tools
 from ergora.autopilot import _agent_receipts, _owner_receipts, _store, benchmark, specialist_selection
 from ergora.autopilot._types import DispatchTicket, LeafOutcome
 from ergora.runtime import budget_clock
 from ergora.runtime.jobs import JobHandle, get_job_runner
+from ergora.storage.artifacts import LocalReadOnlyArtifactStore
 from ergora.storage.assets import (
     canonical_json_bytes,
     canonical_sha256,
@@ -25,14 +28,16 @@ from ergora.storage.assets import (
 
 
 class ToolEnded(ValueError):
-    def __init__(self, status: str, capability: str):
-        self.status = {"native_failed": "failed", "not_dispatched": "cancelled"}.get(status, status)
+    def __init__(self, status: str, capability: str, timeout_source: str | None = None):
+        self.timeout_source = timeout_source
+        cancellation = "timed_out" if timeout_source == "deadline" else "cancelled"
+        self.status = {"native_failed": "failed", "not_dispatched": cancellation, "cancelled": cancellation}.get(status, status)
         super().__init__(f"{capability} ended with {status}")
 
 
-def _require_result(status, capability):
+def _require_result(status, capability, timeout_source=None):
     if status in {"failed", "timed_out", "cancelled", "native_failed", "not_dispatched"}:
-        raise ToolEnded(status, capability)
+        raise ToolEnded(status, capability, timeout_source)
 
 
 def grant_clock(seconds):
@@ -54,6 +59,51 @@ def remaining_budget(run):
     return seconds - max(wall, elapsed)
 
 
+def submit_exploratory_probe(state, run_id: str, parent_operation_id: str, arguments: list[str], *,
+                             operation_id: str, stop_requested: Callable[[], bool], deadline: float) -> dict:
+    """Append literal arguments within a live diagnosis leaf's frozen local Job grant."""
+    if (operation_id == parent_operation_id or not isinstance(arguments, list)
+            or not all(isinstance(arg, str) for arg in arguments)):
+        raise ValueError("Probe requires a distinct operation and literal arguments")
+
+    def reservation():
+        directory, run = _store.load_run_projection(state, run_id)
+        entries = [entry for entry in _store.active_in_flight_list(run) if entry["agent_run_id"] == parent_operation_id]
+        if (run["status"] != "running" or _store.stop_flag_present(directory) or len(entries) != 1
+                or entries[0]["round"] != run["round"] or entries[0]["role"] != "diagnosis"):
+            raise ValueError("Probe requires a live diagnosis reservation")
+        entry = entries[0]
+        req = entry.get("probe_request")
+        if not isinstance(req, dict) or req.get("authority") != "exploratory" or not req.get("executable_sha256"):
+            raise ValueError("Diagnosis reservation lacks a pinned exploratory Job grant")
+        if "tool_clock" not in run["admission"] or type(entry.get("window_deadline")) not in (int, float):
+            raise ValueError("Diagnosis reservation lacks its original clock or deadline")
+        now = time.monotonic()
+        expires = min(entry["window_deadline"], now + remaining_budget(run))
+        if time.monotonic() >= expires:
+            raise ValueError("Original diagnosis deadline expired")
+        identity = {"project": run["project"], "project_revision": run["project_revision"], "run_id": run_id,
+                    "round": run["round"], "instance": entry["node"], "parent_operation_id": parent_operation_id}
+        return identity, entry, expires
+
+    identity, entry, expires = reservation()
+    deadline = min(expires, deadline)
+    def stopped():
+        if stop_requested():
+            return True
+        try:
+            live, current, _ = reservation()
+            return live != identity or current != entry
+        except (OSError, KeyError, ValueError):
+            return True
+
+    req = entry["probe_request"]
+    request = {**req, "command": [*req["command"], *arguments]}
+    intent = job_tool.prepare("local", state, identity["project"], identity["project_revision"], request)
+    return job_tool.run(state, {**identity, "operation_id": operation_id, "intent": intent}, req["timeout_seconds"],
+                        stopped, deadline=deadline)
+
+
 def selection(run, leaf):
     binding = run["admission"]["tool_bindings"][leaf["path"]]
     if binding["capability"] != leaf["capability"]:
@@ -62,7 +112,12 @@ def selection(run, leaf):
 
 
 def request(state, run, leaf, operation_id, *, round_number=None):
-    number = run["round"] if round_number is None else round_number
+    snapshot = run if round_number is None else {**run, "round": round_number}
+    return _round_request(state, snapshot, leaf, operation_id, cancel_dispatch=None)
+
+
+def _round_request(state, run, leaf, operation_id, *, cancel_dispatch):
+    number = run["round"]
     binding = selection(run, leaf)
     extra = {}
     rule = run["config"].get("loop", {})
@@ -70,23 +125,59 @@ def request(state, run, leaf, operation_id, *, round_number=None):
         directory = state.root / "autopilot" / "runs" / run["run_id"]
         previous = benchmark.read_round(directory, run, number - 1) if number > 1 else None
         if previous:
-            _agent_receipts.verify_benchmark_successor(state, run, previous)
+            # A sent job has its own original dispatch and provider identity for STOP.
+            if cancel_dispatch is None:
+                _agent_receipts.verify_benchmark_successor(state, run, previous)
             extra["selection"] = previous["sources"]
             extra["round_sha256"] = canonical_sha256(previous)
         parameters = benchmark.data_argument(rule, previous)
+        if "parity_oracle_sha256" in parameters:
+            extra["parity_evidence"] = _parity_evidence(state, run, operation_id, parameters)
         extra["parameters"] = parameters
         binding = benchmark.effective_binding(binding, rule, parameters)
-    return {"project": run["project"], "project_revision": run["project_revision"], "run_id": run["run_id"],
+    record = {"project": run["project"], "project_revision": run["project_revision"], "run_id": run["run_id"],
             "manifest_digest": run["manifest_digest"], "instance": leaf["path"], "round": number,
             "operation_id": operation_id, "binding": binding, **extra,
             "upstream": [{"instance": dep, "run_id": run["node_states"][dep]["last_run_id"],
                           "input_digest": run["node_states"][dep]["last_input_digest"],
                           "result_sha256": run["node_states"][dep]["output_sha256"]} for dep in leaf["depends_on"]]}
+    if cancel_dispatch is not None and canonical_sha256(cancel_dispatch) != canonical_sha256(_identity(record)):
+        raise ValueError("Job cancellation differs from its original dispatch")
+    return record
+
+
+def _parity_evidence(state, run, operation_id, params):
+    """Resolve the preselected verifier output before launching the measurement."""
+    grant = run["config"]["loop"]["benchmark"]
+    selected = grant.get("parity_verifier", {}).get("outputs", {}).get(params["candidate"])
+    if not selected or selected["operation_id"] == operation_id:
+        return None
+    try:
+        identity, handle, root, tables = job_tool.original_output(state, run["project"], run["project_revision"],
+                                                                 selected["operation_id"], selected["name"])
+        intent = identity["intent"]
+        oracle = handle["provenance"].get("verifier_sha256")
+        producer = intent.get("driver_sha256") or intent.get("executable_sha256") or oracle
+        trial_driver = grant.get("driver_sha256") or grant["request"].get("image", "").partition("@sha256:")[2]
+        origin = (identity.get("run_id"), identity.get("instance"))
+        if (not all(isinstance(field, str) and field for field in origin) or type(identity.get("round")) is not int
+                or identity["round"] < 1 or producer in (params["candidate"], trial_driver)
+                or oracle in (params["candidate"], trial_driver) or identity.get("parent_operation_id") == operation_id
+                or oracle != params["parity_oracle_sha256"] or handle["provenance"]["authority"] != "official"
+                or handle["sha256"] != selected["sha256"] or handle["size_bytes"] > 16_384):
+            return None
+        raw = LocalReadOnlyArtifactStore().read_slice(handle, grant_root=root, block_table_dir=tables,
+                                                     offset=0, max_bytes=16_384)
+        return {"operation_id": selected["operation_id"], "sha256": handle["sha256"], "authority": "official",
+                "receipt": decode_record(raw)}
+    except (OSError, KeyError, ValueError):
+        return None
 
 
 def benchmark_grant(run):
     if binding := specialist_selection.benchmark_binding(run.get("config", {})):
-        return {"benchmark_sha256": binding["sha256"]}
+        return {"benchmark_sha256": binding["sha256"],
+                **{k: v for k, v in run["admission"].items() if k == "diagnostic_rounds"}}
     return {}
 
 
@@ -120,6 +211,8 @@ def original(directory, digest):
 
 
 def _identity(record):
+    if record["binding"]["capability"] in ("job.local", "job.k8s") and job_tool.is_blackbox(record["binding"]["intent"]):
+        return job_tool.blackbox_identity(record)
     return workflow_tools.operation_identity(record["project"], record["project_revision"],
                                              record["binding"]["intent"], record["operation_id"])
 
@@ -143,21 +236,28 @@ def inspect(state, run, leaf, entry, *, recover=False, cancel=False):
         raise ValueError("Tool receipt is outside its original run")
     verify_grant(directory, run)
     record = original(source, entry["input_digest"])
-    if record != request(state, run, leaf, entry["agent_run_id"], round_number=entry["round"]):
+    snapshot = {**run, "round": entry["round"]}
+    dispatch = source / "dispatch.json"
+    sent = decode_record(read_raw(dispatch, 65_536)) if recover and cancel and dispatch.exists() else None
+    if record != _round_request(state, snapshot, leaf, entry["agent_run_id"], cancel_dispatch=sent):
         raise ValueError("Tool attempt differs from its original round or binding")
     tool = workflow_tools.resolve(leaf["capability"])
     args = state, _identity(record), record["binding"]["request"]
-    if recover and not (source / "dispatch.json").exists():
+    if recover and not dispatch.exists():
         if tool.observe(*args)["native_status"] == "unconfirmed":
             raise ToolEnded("not_dispatched", leaf["capability"])
         raise ValueError("Provider has original evidence outside the recorded dispatch")
     observed = tool.reconcile(*args, cancel=cancel) if recover and tool.reconcile else tool.observe(*args)
     status = observed["native_status"]
-    _require_result(status, leaf["capability"])
+    _require_result(status, leaf["capability"], observed.get("timeout_source"))
     if status != tool.result_status or "result" not in observed:
         raise ValueError(f"Original {leaf['capability']} operation has status {status}")
     result = observed["result"]
     if "parameters" in record:
+        if sent is not None and entry["round"] > 1:
+            # Completion may race cancellation. A successful result still needs its original selection.
+            previous = benchmark.read_round(directory, snapshot, entry["round"] - 1)
+            _agent_receipts.verify_benchmark_successor(state, snapshot, previous)
         _verify_benchmark_result(state, record, result, source)
     return record, result
 
@@ -166,15 +266,30 @@ def _verify_benchmark_result(state, record, result, source):
     folder = state.root / "graph-jobs" / record["operation_id"]
     handle = JobHandle(**result["handle"])
     terminal = {"operation_id": record["operation_id"], "status": "succeeded", "output_sha256": canonical_sha256(result)}
-    if (decode_record(read_raw(source / "dispatch.json", 65_536)) != _identity(record)
-            or read_raw(folder / "submit-attempt.json", 128) != record["operation_id"].encode()
+    identity = _identity(record)
+    if any(row.get("authority") == "exploratory" for row in (result, identity["intent"])):
+        raise ValueError("Benchmark verification requires official Job authority")
+    if "gpu_pool_selection" in identity["intent"]:
+        terminal["gpu_release"] = result["gpu_release"]
+    if job_tool.is_blackbox(identity["intent"]):
+        terminal["authority"] = identity["intent"].get("authority", "official")
+        intent = identity["intent"]
+        if handle.runner == "local" and not intent.get("executable_sha256"):
+            raise ValueError("Official benchmark execution requires a pinned executable")
+        if ("confinement_enforced" not in result or result.get("authority") != "official"
+                or result.get("attempt_sha256") != canonical_sha256(identity)):
+            raise ValueError("Benchmark authority differs from its original host attempt")
+        job_tool.verify_blackbox_output(state, identity, result)
+    if (decode_record(read_raw(source / "dispatch.json", 65_536)) != identity
+            or read_raw(folder / "submit-attempt.json", 4096) != job_tool.attempt_bytes(identity)
             or decode_record(read_raw(folder / "terminal.json", 4096)) != terminal
             or ((source / "terminal.json").exists() and decode_record(read_raw(source / "terminal.json", 4096)) != terminal)):
         raise ValueError("Benchmark differs from its original job dispatch and terminal receipt")
     if handle.runner == "local":
         artifacts = get_job_runner("local", directory=folder).fetch_artifacts(handle)
         names = {name for name, _ in artifacts.files}
-        if names != result["artifacts"].keys() or (sys.platform == "linux" and "process-cleanup.json" not in names):
+        cleanup_proof = "gpu-guard.json" if "gpu_pool_selection" in identity["intent"] else "process-cleanup.json"
+        if names != result["artifacts"].keys() or (sys.platform == "linux" and cleanup_proof not in names):
             raise ValueError("Local benchmark lacks original artifacts or cleanup")
         for name, data in artifacts.files:
             if result["artifacts"][name]["sha256"] != hashlib.sha256(data).hexdigest():
@@ -187,12 +302,28 @@ def _verify_benchmark_result(state, record, result, source):
         raise ValueError("Benchmark log belongs to a different Kubernetes Job")
 
 
+def _ended_outcome(error: ToolEnded, sources: dict, path: str) -> LeafOutcome:
+    reason = None
+    detail = str(error)
+    if error.status == "timed_out":
+        if error.timeout_source == "intent.timeout_seconds":
+            reason = "intent_timeout"
+            detail += f" (tool_intent[{path!r}].timeout_seconds)"
+        elif error.timeout_source == "deadline":
+            reason = "leaf_timeout" if "leaf_timeout" in sources else "wall_timeout"
+            if reason in sources:
+                detail += f" ({sources[reason]})"
+        else:
+            reason = "tool_timeout"
+    return LeafOutcome(error.status, detail, None, None, None, error=detail, timeout_reason=reason)
+
+
 def reconcile(state, run, leaf, entry, *, refresh=False, cancel=False):
     try:
         return _outcome(*inspect(state, run, leaf, entry, recover=refresh, cancel=cancel))
     except ToolEnded as error:
-        return LeafOutcome(error.status, str(error), None, None, None, error=str(error))
-    except (OSError, ValueError, RuntimeError) as error:
+        return _ended_outcome(error, entry.get("timeout_sources", {}), leaf["path"])
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
         return LeafOutcome("unknown", str(error), None, None, None, needs_reconciliation=True)
 
 
@@ -223,7 +354,7 @@ def execute(ctx, ticket: DispatchTicket, stopped):
 
     def record_terminal(terminal):
         write_immutable_record(ticket.input_dir / "terminal.json", terminal)
-        _require_result(terminal["status"], binding["capability"])
+        _require_result(terminal["status"], binding["capability"], terminal.get("timeout_source"))
 
     try:
         if "parameters" in record:
@@ -233,8 +364,10 @@ def execute(ctx, ticket: DispatchTicket, stopped):
                 raise ValueError("Benchmark launch differs from its confirmed original selection")
         _owner_receipts.require_ticket(ctx.run_dir, ticket)
         remaining = deadline - time.monotonic()
-        if stop_job() or remaining < 1:
+        if stop_job():
             raise ToolEnded("not_dispatched", binding["capability"])
+        if remaining < 1:
+            raise ToolEnded("timed_out", binding["capability"], "deadline")
         write_atomic_bytes(ticket.input_dir / "dispatch.json", canonical_json_bytes(_identity(record)), exclusive=True)
         terminal = tool.invoke(ctx.state, _identity(record), (deadline, deadline - time.monotonic()), stop_job)
         result = tool.finish(ctx.state, terminal, record_terminal)
@@ -245,6 +378,6 @@ def execute(ctx, ticket: DispatchTicket, stopped):
             return LeafOutcome("timed_out", message, None, None, None, error=message)
         if isinstance(error, InterruptedError):
             return LeafOutcome("unknown", str(error), None, None, None, needs_reconciliation=True)
-        return LeafOutcome(error.status, str(error), None, None, None, error=str(error))
-    except (OSError, ValueError, RuntimeError) as error:
+        return _ended_outcome(error, ticket.timeout_sources, ticket.leaf["path"])
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
         return LeafOutcome("unknown", str(error), None, None, None, needs_reconciliation=True)

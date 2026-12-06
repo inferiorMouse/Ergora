@@ -28,6 +28,8 @@ ergora workflow preview structure-review 1.0.0 \
 
 For `standalone-graph`, use the same port values and limits intended for `ergora workflow run`. Select both `manifest` and `manifest_digest` to check a particular frozen directory against the current preview. Optional `timeout`, `recoverable`, `pause_before_route` and `codex_config` select the corresponding graph options. The graph gate checks known backend configuration and compiles prompts whose leaf inputs are directly forwarded from the root. Producer-dependent and conditionally skipped leaves keep their execution-time admission checks. The report shows the exact static blocker and the requested backend and mode at admitted leaves. Output location, model authentication and live backend readiness belong to the actual execution path.
 
+Graph previews accept `routing_profile`, `use_project_bindings`, `backend_overrides`, `allow_provider_switch` and `backend_reason` with the same selection rules as graph runs. A blocked CLI preview prints its JSON report and exits with status 1.
+
 To preview the bounded Python fixed-review follow-up, supply `fixed_follow_up` with `branch`, `manifest`, `manifest_digest` and `inputs`. Select the original `pause_before_route` with `recoverable: true`. The preview uses the same local admission checks as `run_graph` and reports the selected branch, manifest digest, grant digest, inputs digest and output projection. Errors tied to a child instance retain the child path. Approval and the live check of the original Job remain part of executing the selected follow-up.
 
 
@@ -282,18 +284,18 @@ Run `ergora workflow presets` to retrieve the exact roots and versions in your i
 
 | Preset | Current workflow root | Purpose |
 |---|---|---|
-| `training-optimization-specialists` | `ergora-training-specialist-proposal@1.0.4` | Runtime probe, four parallel domain specialists, synthesis, and independent measurement review across nineteen canonical directions. [Direction selection](../../training/specialists.md) |
-| `engineering-review-orthogonal` | `ergora-orthogonal-review@1.0.5` | Four required reviews of the same candidate covering architecture, code quality, correctness, and test quality. [Invoke and aggregate](../../review/invoke-and-aggregate.md) |
+| `training-optimization-specialists` | `ergora-training-specialist-proposal@1.0.5` | Runtime probe, four parallel domain specialists, synthesis, and independent measurement review across nineteen canonical directions. [Direction selection](../../training/specialists.md) |
+| `engineering-review-orthogonal` | `ergora-orthogonal-review@1.0.6` | Four required reviews of the same candidate covering architecture, code quality, correctness, and test quality. [Invoke and aggregate](../../review/invoke-and-aggregate.md) |
 | `training-flow-map` | `ergora-training-flow-map@1.1.4` | Map complete training source and configuration through `root/map`. [Getting Started](../../getting-started.md) |
 | `evidence-report` | `ergora-evidence-report@1.0.5` | Author engineering, research, or experiment reports from original materials through `root/author`. [Evidence reports](../../review/evidence-reports.md) |
 | `optimization-report` | `ergora-optimization-report@1.0.3` | Report original baselines, candidates, measurements, and decisions through `root/author`. [Optimization reports](../../review/evidence-reports.md) |
-| `template-forge` | `ergora-template-forge@1.0.0` | Propose one template change and audit it against the original task. [Template authoring](../../delivery/bundled-presets.md) |
+| `template-forge` | `ergora-template-forge@1.0.1` | Propose one template change and audit it against the original task. [Template authoring](../../delivery/bundled-presets.md) |
 
 ```bash
 ergora workflow presets
 ergora workflow install-preset engineering-review-orthogonal
-ergora workflow show ergora-orthogonal-review 1.0.5 --material
-ergora workflow agents show ergora-architecture-reviewer 1.0.1 --material
+ergora workflow show ergora-orthogonal-review 1.0.6 --material
+ergora workflow agents show ergora-architecture-reviewer 1.0.4 --material
 ```
 
 Preview and freeze the selected root using the [complete-manifest procedure](#save-and-share-a-complete-composition), or use `workflow lock --preset` and `workflow sync` to share the exact dependency closure. Both report authors consume the same Skill from the shared library. Each frozen bundle includes the complete resources and digests. Attach pretraining and posttraining Skills to [custom domain reviewers](../../review/training.md) when needed.

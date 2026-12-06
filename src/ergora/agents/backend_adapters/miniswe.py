@@ -6,11 +6,27 @@ import sys
 from pathlib import Path
 
 from ergora._paths import DATA_ROOT
-from ergora.agents.backend_adapters.base import AgentBackend, Invocation
+from ergora.agents.backend_adapters.base import AgentBackend, Invocation, ProviderMetrics, fields, unique_model
 from ergora.runtime import processes
+from ergora.storage.assets import parse_json
 
 
 class MiniSweBackend(AgentBackend):
+    telemetry_artifact = "trajectory.json"
+    telemetry_in_protocol = True
+
+    @staticmethod
+    def provider_metrics(raw: bytes) -> ProviderMetrics:
+        trajectory = fields(parse_json(raw.decode(), "mini-swe-agent trajectory", finite=True, bounded=True))
+        models = []
+        for message in trajectory.get("messages", []):
+            response = fields(fields(message).get("extra")).get("response")
+            if isinstance(response, dict):
+                models.append(response.get("model"))
+        # LiteLLM's serialized responses do not identify the provenance of normalized
+        # token counters. Only the returned model identity can be observed here.
+        return ProviderMetrics(unique_model(models))
+
     def executable(self) -> str:
         return self.binding.get("python", sys.executable)
 

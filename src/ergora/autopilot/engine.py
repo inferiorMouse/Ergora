@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-import shutil
 import uuid
 from collections.abc import Sequence
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
 import ergora.agents.mcp as task_mcp
-import ergora.agents.runs as agent_runs
 import ergora.definitions.workflows as workflow_definitions
-from ergora.agents import workflow_tools
+from ergora.agents import graphs
 from ergora.autopilot import (
     _checkpoints,
     _dispatch,
@@ -21,10 +19,12 @@ from ergora.autopilot import (
     _owner_receipts,
     _scheduler,
     _store,
+    observer_input,
     profiles,
     specialist_selection,
     tool_nodes,
 )
+from ergora.autopilot._rounds import RoundHistoryError
 from ergora.autopilot._types import (
     DEFAULT_EVENT_READ_LIMIT,
     MAX_CONTEXT_FILE_BYTES,
@@ -35,6 +35,7 @@ from ergora.autopilot._types import (
     NON_EDITABLE_STATUSES,
     RUN_ID_RE,
     TERMINAL_STATUSES,
+    AutopilotConflictError,
     AutopilotNotFoundError,
     CheckpointOptions,
     ClockFn,
@@ -44,9 +45,11 @@ from ergora.autopilot._types import (
     LeafRunner,
     StartOptions,
 )
-from ergora.storage.assets import is_link, write_immutable_record
+from ergora.improvement import lessons
+from ergora.storage.assets import canonical_sha256, fsync_directory, is_link, write_immutable_record
 from ergora.storage.state import State, now
 
+AdvanceInProgress = _scheduler.AdvanceInProgress
 resolve_checkpoint_target = _checkpoints.resolve_checkpoint_target
 format_event_line = _events.format_event_line
 
@@ -56,6 +59,8 @@ __all__ = [
     "MAX_RUN_STATE_BYTES",
     "MAX_SUMMARY_CHARS",
     "MAX_TOTAL_CONTEXT_BYTES",
+    "AdvanceInProgress",
+    "AutopilotConflictError",
     "AutopilotNotFoundError",
     "CheckpointOptions",
     "ClockFn",
@@ -64,7 +69,9 @@ __all__ = [
     "LeafRunner",
     "StartOptions",
     "advance_run",
+    "bind_start_options",
     "decide_run",
+    "distill_terminal_lessons",
     "format_event_line",
     "inspect_run",
     "list_runs",
@@ -77,28 +84,30 @@ __all__ = [
 ]
 
 
+def bind_start_options(overrides, *, auto_advance: bool, on_event: EventCallback | None = None) -> StartOptions:
+    """Bind the present transport values, retaining absent profile overrides."""
+    values = {key: value for key, value in overrides.items() if value is not None}
+    for key in ("human_gates", "allowed_tools", "evidence_files"):
+        if key in values:
+            values[key] = tuple(values[key])
+    return StartOptions(**values, auto_advance=auto_advance, on_event=on_event)
+
+
 def _copy_config_for_overrides(config: dict[str, Any], options: StartOptions) -> dict[str, Any]:
-    raw_inputs = config["inputs"]
-    inputs_copy: dict[str, Any] = {
-        **raw_inputs,
-        "context_files": list(raw_inputs["context_files"]),
-        "extra": dict(raw_inputs["extra"]),
-    }
-    if "source_excerpts" in raw_inputs:
-        inputs_copy["source_excerpts"] = [dict(item) for item in raw_inputs["source_excerpts"]]
-    if "carryover_blockers" in raw_inputs:
-        inputs_copy["carryover_blockers"] = [dict(item) for item in raw_inputs["carryover_blockers"]]
-    merged: dict[str, Any] = {
-        **config,
-        "budget": dict(config["budget"]),
-        "routing": dict(config["routing"]),
-        "checkpoints": {k: dict(v) for k, v in config["checkpoints"].items()},
-        "inputs": inputs_copy,
-    }
-    if "specialist_groups" in config:
-        merged["specialist_groups"] = list(config["specialist_groups"])
+    if not isinstance(config, dict):
+        raise ValueError("Autopilot config must be a mapping")
+    budget = config.get("budget")
+    if budget is None:
+        budget = {}
+    if not isinstance(budget, dict):
+        raise ValueError("Autopilot budget must be a mapping")
+    merged = {**config, "budget": dict(budget)}
+    if "defaulted_fields" in budget:
+        profiles.declared_budget(budget)  # Validate provenance before removing overridden defaults.
+        merged["budget"]["defaulted_fields"] = [
+            key for key in budget["defaulted_fields"] if getattr(options, key, None) is None]
     if options.leaf_skills is not None:
-        bindings = dict(config.get("leaf_skills", {}))
+        bindings = profiles.normalize_leaf_skills(config.get("leaf_skills", {}))
         for path, ids in profiles.normalize_leaf_skills(options.leaf_skills).items():
             bindings[path] = [*bindings.get(path, ()), *ids]
         merged["leaf_skills"] = bindings
@@ -110,11 +119,13 @@ def _apply_start_overrides(config: dict[str, Any], options: StartOptions) -> dic
     if options.goal is not None:
         merged["goal"] = options.goal
     if options.mode is not None:
+        merged.pop("mode_defaulted", None)
         merged["mode"] = options.mode
     if options.wall_seconds is not None:
         merged["budget"]["wall_seconds"] = options.wall_seconds
         if (
-            merged["budget"]["leaf_timeout_seconds"] is not None
+            type(merged["budget"].get("leaf_timeout_seconds")) is int
+            and type(options.wall_seconds) is int
             and merged["budget"]["leaf_timeout_seconds"] > options.wall_seconds
         ):
             merged["budget"]["leaf_timeout_seconds"] = options.wall_seconds
@@ -195,9 +206,9 @@ def _load_base_config(
     if profile_name is not None:
         return profiles.load_profile(state, profile_name)["config"]
     if config_path is not None:
-        return profiles.load_config_file(config_path, require_goal=False)
+        return profiles.read_config_document(config_path)
     assert raw_config is not None
-    return profiles.normalize_config(raw_config, require_goal=False)
+    return raw_config
 
 
 def _validate_coverage_leaf(
@@ -604,26 +615,78 @@ def _build_initial_run_doc(
     }
 
 
-def _admit_graph_operations(state, project, previewed, config, allowed_tools):
+def _round_options(previewed, config, leaves, opts, packet):
     if "loop" in config and not any(item["kind"] == "agent" and item["path"] == config["loop"]["feedback_node"]
                                     for item in previewed["instances"]):
         raise ValueError("Loop feedback_node must select an admitted Agent leaf")
-    root_inputs = config["inputs"]["extra"]
-    if benchmark := config.get("loop", {}).get("benchmark"):
-        root_inputs = {**root_inputs, "benchmark-request": benchmark["request"]}
-    tool_bindings = workflow_tools.admit_tools(state, project, previewed, root_inputs, allowed_tools)
-    nodes = {node["path"]: node for node in previewed["instances"]}
-    for path, binding in tool_bindings.items():
-        binding["request"] = root_inputs[workflow_tools.root_input_port(nodes[path], nodes, "request")]
+    modes = {leaf["path"]: _dispatch.effective_leaf_mode(config, leaf["path"]) for leaf in leaves}
+    overrides = config["routing"].get("node_overrides", {})
+    mode_paths = frozenset(path for path, fields in overrides.items() if "mode" in fields)
+    return graphs.RoundOptions("autopilot", config["budget"]["max_prompt_bytes"], mode=config["mode"],
+        review_packet=packet, allowed_tools=opts.allowed_tools, modes=modes, mode_paths=mode_paths,
+        max_concurrency=config["budget"]["max_concurrency"],
+        report_effort=any(fields.keys() - profiles.TIMEOUT_FIELDS for fields in overrides.values()),
+        leaf_routes={leaf["path"]: _dispatch.routing_for_leaf(config["routing"], leaf["role"], leaf_path=leaf["path"])
+                     for leaf in leaves if leaf["readonly_safe"] or leaf["path"] in mode_paths},
+        resolved_timeouts=profiles.resolve_timeouts(config, leaves, previewed["instances"], workflow_definitions.presets_by_id()))
 
-    return tool_bindings
+
+def _resource_modes(config, leaves, context, opts):
+    unclaimed = {item["source"] for item in _store.spilled_context(context)}
+    view = config["inputs"].get("repo_view")
+    overrides = config["routing"].setdefault("node_overrides", {})
+    repo_paths = []
+    for leaf in leaves:
+        path = leaf["path"]
+        mode = _dispatch.effective_leaf_mode(config, path)
+        if "capability" not in leaf and leaf["readonly_safe"]:
+            selected = _store.spilled_context(context, leaf)
+            unclaimed.difference_update(item["source"] for item in selected)
+            spilled = selected[0]["source"] if selected else None
+            workspace = "workspace" in leaf["permissions"]["read"]
+            if (spilled or (view and workspace)) and config.get("mode_defaulted") and "mode" not in overrides.get(path, {}):
+                mode = "task-mcp"
+                overrides.setdefault(path, {})["mode"] = mode
+            if spilled and (mode != "task-mcp" or opts.leaf_runner is not None):
+                raise ValueError(f"{path}: context file {spilled} requires a native task-mcp backend (mode={mode})")
+            if workspace and mode == "task-mcp":
+                repo_paths.append(path)
+    if unclaimed:
+        raise ValueError(f"No Agent leaf has a read grant for spilled context: {sorted(unclaimed)}")
+    if view and (not repo_paths or opts.leaf_runner is not None):
+        raise ValueError("inputs.repo_view requires an admitted native task-mcp leaf with workspace read permission")
+    return repo_paths
 
 
-def _check_owner_leaf_modes(options, leaf_modes):
-    if options.owner_receipts:
-        for path, mode in leaf_modes.items():
-            if mode != "text-only":
-                raise ValueError(f"Owner receipts require text-only mode for every leaf, but {path} uses {mode}")
+def _unsupported_override_paths(overrides: dict, leaves: list[dict]) -> set[str]:
+    paths = {leaf["path"] for leaf in leaves}
+    return {
+        path for path, fields in overrides.items() if path not in paths and (
+            fields.keys() - profiles.TIMEOUT_FIELDS or not any(leaf.startswith(path + "/") for leaf in paths)
+        )
+    }
+
+
+def _validate_override_paths(config: dict, raw_leaves: list[dict], selected: list[dict], coverage: dict) -> None:
+    overrides = config["routing"].get("node_overrides", {})
+    unknown = _unsupported_override_paths(overrides, raw_leaves + selected)
+    if unknown:
+        raise ValueError(f"routing.node_overrides refers to unknown leaf path(s): {', '.join(sorted(unknown))}")
+    excluded = _unsupported_override_paths(overrides, selected)
+    if excluded:
+        raise ValueError(
+            f"routing.node_overrides leaf path(s) excluded by specialist selection: {', '.join(sorted(excluded))} "
+            f"(selected groups: {', '.join(coverage['selected_groups'])})"
+        )
+
+
+def _freeze_lessons(state, config, context, scope, routes):
+    recalled = lessons.recall_lessons(state, config["project"], repo_scope=scope, backends=frozenset(row["tool"] for row in routes),
+                                      goal=config["goal"] or config["inputs"]["task_text"] or "", limit=3, max_bytes=4096)
+    if scope:
+        context["repo_scope"] = scope
+    if recalled["handles"]:
+        context["recalled_lessons"] = {**recalled, "handles": list(recalled["handles"])}
 
 
 def _prepare_start_admission(
@@ -641,11 +704,8 @@ def _prepare_start_admission(
     definition = root_doc["definition"]
     grant = {"schema_version": 1, "permissions": definition["permissions"], "limits": definition["limits"]}
     previewed = workflow_definitions.preview(state.root, root_id, root_version, grant)
+    profiles.bind_workflow_budget(config, previewed["root"], preset_map)
     raw_leaves = _scheduler.extract_leaves(previewed)
-    override_paths = set(config["routing"].get("node_overrides", {}))
-    unknown_paths = override_paths.difference(leaf["path"] for leaf in raw_leaves)
-    if unknown_paths:
-        raise ValueError(f"routing.node_overrides refers to unknown leaf path(s): {', '.join(sorted(unknown_paths))}")
     raw_coverage = workflow_definitions.preset_coverage_for_root(
         previewed["root"], preset_id=preset_id, catalog=preset_map,
     )
@@ -653,12 +713,6 @@ def _prepare_start_admission(
     effective_leaves, coverage_doc, coverage_diags = _admit_preset_coverage(
         previewed, raw_leaves, raw_coverage, config.get("specialist_groups"), preset_runtime=preset_runtime
     )
-    excluded_paths = override_paths.difference(leaf["path"] for leaf in effective_leaves)
-    if excluded_paths:
-        raise ValueError(
-            f"routing.node_overrides leaf path(s) excluded by specialist selection: {', '.join(sorted(excluded_paths))} "
-            f"(selected groups: {', '.join(coverage_doc['selected_groups'])})"
-        )
     definitions_root = state.root
     benchmark = specialist_selection.benchmark_binding(config)
     if benchmark and coverage_doc["kind"] != "specialist-fanout":
@@ -678,17 +732,33 @@ def _prepare_start_admission(
         effective_leaves = selected_leaves
         root_id, root_version = previewed["root"]["id"], previewed["root"]["version"]
         coverage_doc.update(root_digest=previewed["root"]["digest"], skipped_leaf_paths=[], selection_sha256=selection_sha)
-    tool_bindings = _admit_graph_operations(state, project, previewed, config, opts.allowed_tools)
-    leaf_modes = {leaf["path"]: _dispatch.effective_leaf_mode(config, leaf["path"]) for leaf in effective_leaves}
-    _check_owner_leaf_modes(opts, leaf_modes)
-    workspace = agent_runs.readonly_tools_workspace(project) if "readonly-tools" in leaf_modes.values() else None
+    _validate_override_paths(config, raw_leaves, effective_leaves, coverage_doc)
     base_resolved_checkpoints = _checkpoints.resolve_checkpoint_map(config["checkpoints"], effective_leaves)
     effective_checkpoints = _apply_runtime_checkpoint_overrides(base_resolved_checkpoints, config, effective_leaves, opts)
-    owner_clock = _owner_receipts.admit(state.root, config, effective_leaves, opts)
-    routes = _dispatch.preflight_readonly_leaves(project, previewed, effective_leaves, config)
+    scratch = Path(staging.enter_context(TemporaryDirectory(dir=state.root))) if config["inputs"]["context_files"] else None
+    artifacts = scratch / "artifacts" if scratch else None
     initial_context = _store.snapshot_initial_context(
-        config, project, evidence_files=opts.evidence_files, review_packet=opts.review_packet,
+        config, project, evidence_files=opts.evidence_files, review_packet=opts.review_packet, artifact_staging=artifacts,
     )
+    repo_paths = _resource_modes(config, effective_leaves, initial_context, opts)
+    packet = ({"directory": str(opts.review_packet.absolute()), "packet_sha256": initial_context["review_packet"]["packet_sha256"]}
+              if opts.review_packet else None)
+    options = _round_options(previewed, config, effective_leaves, opts, packet)
+    leaf_modes = options.modes
+    owner_clock = _owner_receipts.admit(state.root, config, effective_leaves, opts, leaf_modes)
+    root_inputs = config["inputs"]["extra"]
+    if benchmark:
+        root_inputs = {**root_inputs, "benchmark-request": config["loop"]["benchmark"]["request"]}
+    try:
+        bound = graphs.bind_round_options(previewed, root_inputs, options, native=(state, project), selected_paths=leaf_modes)
+    except ValueError as error:
+        sources = [item["source"] for item in _store.spilled_context(initial_context)]
+        if sources:
+            raise ValueError(f"{error}. Frozen context files: {', '.join(sources)}") from error
+        raise
+    routes = bound.bindings
+    scope = _store.admission_repo_scope(project, config, initial_context, previewed["root"], routes)
+    _freeze_lessons(state, config, initial_context, scope, routes)
     evidence_trust, trust_diags = _admit_evidence_trust(initial_context)
     flow_map_reqs, flow_map_diags = _build_flow_map_requirements(effective_leaves, initial_context)
     workspace_requested = any(
@@ -715,10 +785,16 @@ def _prepare_start_admission(
             evidence_trust=evidence_trust,
         ),
     )
-    if tool_bindings:
-        admission["tool_bindings"] = tool_bindings
+    admission["resolved_timeouts"] = bound.resolved_timeouts
+    if benchmark:
+        admission["diagnostic_rounds"] = int("diagnostic" in config["loop"]["benchmark"])
+    if bound.tool_bindings:
+        admission["tool_bindings"] = bound.tool_bindings
     return {
+        "artifacts": artifacts,
+        "repo_paths": repo_paths,
         "owner_clock": owner_clock,
+        "leaf_bindings": bound.leaf_bindings,
         "definitions_root": definitions_root,
         "root_id": root_id,
         "root_version": root_version,
@@ -726,7 +802,7 @@ def _prepare_start_admission(
         "grant": grant,
         "previewed": previewed,
         "leaves": effective_leaves,
-        "workspace": workspace,
+        "workspace": bound.workspace,
         "checkpoints": effective_checkpoints,
         "initial_context": initial_context,
         "admission": admission,
@@ -760,6 +836,21 @@ def _prepare_run_manifest(directory: Path, admitted: dict, config: dict, owner_r
     if selection:
         admitted["admission"]["leaf_skills"] = _store.leaf_skill_bindings(checked)
     return checked
+
+
+def _publish_read_grants(run_dir, admitted, config, project):
+    artifacts = admitted["artifacts"]
+    if artifacts and artifacts.exists():
+        fsync_directory(artifacts / "context")
+        fsync_directory(artifacts)
+        artifacts.rename(run_dir / "artifacts")
+        fsync_directory(run_dir)
+    context = admitted["initial_context"]
+    if request := config["inputs"].get("repo_view"):
+        context["repo_view"] = _store.freeze_repo_view(run_dir, Path(project["repo"]), request)
+        for route in admitted["admission"]["routes"]:
+            if route["path"] in admitted["repo_paths"]:
+                route.update(requested_mode="repo-ro", effective_mode="task-mcp", commit=request["commit"])
 
 
 def _save_opening(run_dir: Path, run: dict[str, Any]) -> dict[str, Any]:
@@ -796,7 +887,11 @@ def start_run(
         run_dir = _store.run_dir(state, run_id, create=True)
         with _store.state_lock(run_dir):
             owner_run_id = run_id if owner_clock is not None else None
+            _publish_read_grants(run_dir, admitted, config, project)
             checked = _prepare_run_manifest(run_dir / "manifest", admitted, config, owner_run_id)
+            bindings = {"run_id": run_id, "manifest_digest": checked["digest"], "leaves": admitted["leaf_bindings"]}
+            write_immutable_record(run_dir / "leaf-bindings.json", bindings)
+            admission["leaf_bindings_sha256"] = canonical_sha256(bindings)
             workflow_meta = {"id": root_id, "version": root_version, "preset": preset_id}
             run = _build_initial_run_doc(
                 run_id,
@@ -817,6 +912,9 @@ def start_run(
             )
             specialist_selection.verify_frozen_selection(checked, run, _scheduler.extract_leaves)
             prompt_budgets = _dispatch.compute_initial_prompt_budgets(run, checked["composition"])
+            if run["initial_context"].get("recalled_lessons") and any(b["base_headroom_bytes"] < 0 for b in prompt_budgets.values()):
+                del run["initial_context"]["recalled_lessons"]
+                prompt_budgets = _dispatch.compute_initial_prompt_budgets(run, checked["composition"])
             _dispatch.check_initial_prompt_capacity(run, checked["composition"], prompt_budgets)
             admission["prompt_budgets"] = prompt_budgets
             admission["diagnostics"].extend(_dispatch.prompt_headroom_diagnostics(prompt_budgets))
@@ -867,13 +965,38 @@ def start_run(
             opts.on_event,
             opts.heartbeat_interval_seconds,
         )
-        return _scheduler.drive_run(ctx, run_id)
+        return _after_transition(state, _scheduler.drive_run(ctx, run_id))
     except Exception:
         if run_dir is not None and not state_persisted and _owner_receipts.directory(run_dir) is None:
-            shutil.rmtree(run_dir, ignore_errors=True)
+            # TemporaryDirectory also reclaims sealed read-only trees on rollback.
+            with TemporaryDirectory(dir=run_dir.parent) as cleanup:
+                run_dir.rename(Path(cleanup) / "unpublished")
         raise
     finally:
         staging.close()
+
+
+def distill_terminal_lessons(state: State, run_id: str, *, send=None, budget=None) -> dict:
+    """Read the committed terminal evidence and recheck its identity before saving a local lesson."""
+    directory, run = _store.load_run_projection(state, run_id)
+    snapshot = run["admission"]["coverage"]["root_digest"]
+
+    def evidence():
+        return observer_input.lesson_evidence(state, run["project"], run_id, snapshot)
+
+    @contextmanager
+    def commit_guard(expected):
+        with _store.state_lock(directory):
+            _, current = _store.load_run_projection(state, run_id)
+            yield current["state_sha256"] == expected
+
+    return lessons.distill_lessons(state, evidence(), send=send, budget=budget, recheck=evidence, commit_guard=commit_guard)
+
+
+def _after_transition(state: State, run: dict) -> dict:
+    if run["status"] in ("completed", "failed") and run["config"].get("distill_lessons"):
+        distill_terminal_lessons(state, run["run_id"])
+    return run
 
 
 def _prepare_advance_context(
@@ -885,6 +1008,10 @@ def _prepare_advance_context(
     on_event: EventCallback | None = None,
 ) -> ExecContext:
     run_dir, run = _store.load_run_state(state, run_id)
+    _checkpoints.require_checkpoint_clock(run, clock)
+    if "owner_clock" in run and leaf_runner is not None:
+        raise ValueError("Owner-backed dispatch requires the native runner")
+    _store.external_context(run_dir, run["initial_context"], verify=True)
     _store.bind_frozen_review_requirements(run_dir, run)
     if specialist_selection.benchmark_binding(run["config"]):
         manifest = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True, include_inventory=True)
@@ -903,7 +1030,7 @@ def advance_run(
 ) -> dict[str, Any]:
     """Continue a runnable Autopilot run until completion, checkpoint, or reconciliation."""
     ctx = _prepare_advance_context(state, run_id, leaf_runner=leaf_runner, clock=clock, on_event=on_event)
-    return _scheduler.drive_run(ctx, run_id)
+    return _after_transition(state, _scheduler.drive_run(ctx, run_id))
 
 
 def retry_failed_run(
@@ -916,7 +1043,7 @@ def retry_failed_run(
 ) -> dict[str, Any]:
     """Retry failed read-only Agent leaves in a failed Autopilot run while preserving verified siblings."""
     ctx = _prepare_advance_context(state, run_id, leaf_runner=leaf_runner, clock=clock, on_event=on_event)
-    return _scheduler.drive_run(ctx, run_id, retry_failed=True)
+    return _after_transition(state, _scheduler.drive_run(ctx, run_id, retry_failed=True))
 
 
 def set_checkpoint(
@@ -934,16 +1061,18 @@ def set_checkpoint(
         _, run = _store.load_run_state(state, run_id)
         if _checkpoints.expire_if_past_deadline(run_dir, run, opts.clock):
             _store.save_run_state(run_dir, run)
-            raise ValueError(f"Autopilot run {run_id} expired: {run['stop_reason']}")
+            raise AutopilotConflictError(f"Autopilot run {run_id} expired: {run['stop_reason']}")
         if run["status"] in NON_EDITABLE_STATUSES:
-            raise ValueError(f"Cannot modify checkpoints on run {run_id} (status={run['status']})")
+            raise AutopilotConflictError(f"Cannot modify checkpoints on run {run_id} (status={run['status']})")
         canonical = _checkpoints.resolve_checkpoint_target(target, run["leaves"])
         spec_input: Any = {"mode": mode, **({"when": opts.when} if opts.when is not None else {})}
         spec = profiles.normalize_checkpoint_spec(canonical, spec_input)
         if "owner_clock" in run and canonical == profiles.FINAL_ACCEPT_GATE:
             _owner_receipts.require_manual_final(spec)
         scope = _checkpoints.checkpoint_scope(run, canonical, spec)
-        released_pending = _checkpoints.release_pending_checkpoint_if_unblocked(ExecContext(state, run_dir), run, canonical, spec)
+        released_pending = _checkpoints.release_pending_checkpoint_if_unblocked(
+            ExecContext(state, run_dir), run, canonical, spec, opts,
+        )
         change_record = {
             "recorded_at": now(),
             "run_id": run["run_id"],
@@ -971,32 +1100,34 @@ def stop_run(
     clock: ClockFn | None = None,
 ) -> dict[str, Any]:
     """Explicitly register human STOP without blocking on an in-flight leaf."""
-    run_dir, _ = _store.load_run_state(state, run_id)
+    run_dir, _ = _store.load_run_projection(state, run_id)
+    archive_error = None
     with _store.state_lock(run_dir):
-        _, run = _store.load_run_state(state, run_id)
+        _, run = _store.load_run_projection(state, run_id)
         # An invalid saved expiry cannot prevent an explicit STOP.
         with suppress(_checkpoints.InvalidCheckpointExpiry):
             if _checkpoints.expire_if_past_deadline(run_dir, run, clock):
                 _store.save_run_state(run_dir, run)
-                raise ValueError(f"Autopilot run {run_id} already expired: {run['stop_reason']}")
+                raise AutopilotConflictError(f"Autopilot run {run_id} already expired: {run['stop_reason']}")
         if run["status"] in TERMINAL_STATUSES:
-            raise ValueError(f"Autopilot run {run_id} is already terminal (status={run['status']})")
+            raise AutopilotConflictError(f"Autopilot run {run_id} is already terminal (status={run['status']})")
         cleaned = reason.strip() if isinstance(reason, str) and reason.strip() else "stopped by operator"
         stop_record = _store.write_stop_flag(run_dir, run_id, cleaned)
         run["stop_request"] = stop_record
-        if run["status"] in ("running", "stopping") and _store.driver_is_active(run_dir):
-            if run["status"] != "stopping":
-                run["status"] = "stopping"
-                run["stop_reason"] = cleaned
-                _events.append_event(run_dir, "stop_requested", {"run_id": run_id, "round": run["round"], "reason": cleaned})
-            return _store.save_run_state(run_dir, run)
-        if not (run.get("admission") or {}).get("tool_bindings") or not _store.active_in_flight_list(run):
-            extra_event = _scheduler.observe_in_flight_for_stop(state, run)
-            return _checkpoints.finalize_stopped(run_dir, run, cleaned, extra_event=extra_event)
-        run.update(status="stopping", stop_reason=cleaned)
-        _store.save_run_state(run_dir, run)
+        try:
+            run = _store.resolve_round_history(run_dir, run)
+        except RoundHistoryError as error:
+            if _store.driver_is_active(run_dir):
+                raise
+            archive_error = error
+        else:
+            completed = _record_stop_locked(state, run_dir, run, cleaned)
+            if completed is not None:
+                return completed
     # STOP is durable before a provider is contacted. Recovery addresses the saved UID only.
     observed = _scheduler.refresh_tool_attempts(state, run, cancel=True)
+    if archive_error is not None:
+        raise archive_error
     with _store.state_lock(run_dir):
         _, run = _store.load_run_state(state, run_id)
         if run["status"] in TERMINAL_STATUSES:
@@ -1009,21 +1140,45 @@ def stop_run(
         return _checkpoints.finalize_stopped(run_dir, run, cleaned, extra_event=extra_event)
 
 
+def _record_stop_locked(state: State, run_dir: Path, run: dict, reason: str) -> dict | None:
+    if run["status"] in ("running", "stopping") and _store.driver_is_active(run_dir):
+        if run["status"] != "stopping":
+            run.update(status="stopping", stop_reason=reason)
+            _events.append_event(run_dir, "stop_requested", {"run_id": run["run_id"], "round": run["round"], "reason": reason})
+        return _store.save_run_state(run_dir, run)
+    if not (run.get("admission") or {}).get("tool_bindings") or not _store.active_in_flight_list(run):
+        extra_event = _scheduler.observe_in_flight_for_stop(state, run)
+        return _checkpoints.finalize_stopped(run_dir, run, reason, extra_event=extra_event)
+    run.update(status="stopping", stop_reason=reason)
+    _store.save_run_state(run_dir, run)
+    return None
+
+
 def _commit_pending_decision(
     ctx: ExecContext, run: dict, request: _checkpoints.DecisionRequest, expected_id: str | None,
 ) -> tuple[dict, dict]:
     if _checkpoints.expire_if_past_deadline(ctx.run_dir, run, ctx.clock, on_event=ctx.on_event):
         _store.save_run_state(ctx.run_dir, run)
-        raise ValueError(f"Autopilot checkpoint expired for run {run['run_id']}: {run['stop_reason']}")
+        raise AutopilotConflictError(f"Autopilot checkpoint expired for run {run['run_id']}: {run['stop_reason']}")
     pending = run.get("pending_decision")
     if run["status"] not in ("awaiting_decision", "awaiting_acceptance") or pending is None:
-        raise ValueError(f"Autopilot run {run['run_id']} has no pending human decision (status={run['status']})")
+        raise AutopilotConflictError(f"Autopilot run {run['run_id']} has no pending human decision (status={run['status']})")
+    if pending["kind"] == "external_action" and expected_id is None:
+        raise ValueError(f"External action requires the displayed decision ID {pending['decision_id']}")
     if "owner_clock" in run and request.action in ("approve", "revise") and expected_id is None:
         raise ValueError("Owner-backed Autopilot decisions require the original decision ID")
     if expected_id is not None and pending["decision_id"] != expected_id:
-        raise ValueError(f"Stale or duplicate decision_id {expected_id!r}; current pending is {pending['decision_id']!r}")
+        raise AutopilotConflictError(f"Stale or duplicate decision_id {expected_id!r}; current pending is {pending['decision_id']!r}")
     entry = _checkpoints.apply_decision(ctx, run, request)
     return _store.save_run_state(ctx.run_dir, run), entry
+
+
+def _require_pending_id(run: dict, action: str, expected_id: str | None) -> None:
+    pending = run.get("pending_decision")
+    if pending is None:
+        raise AutopilotConflictError(f"No pending decision to {action}. Use status to inspect the current run.")
+    if expected_id != pending["decision_id"]:
+        raise AutopilotConflictError(f"Review the current decision card and send: {action} {pending['decision_id']}")
 
 
 def decide_run(
@@ -1041,26 +1196,33 @@ def decide_run(
     ctx = ExecContext(state, directory, opts.leaf_runner, opts.clock, opts.on_event, opts.heartbeat_interval_seconds)
     with _store.state_lock(directory):
         _, run = _store.load_run_state(state, run_id)
+        if "owner_clock" in run and opts.leaf_runner is not None:
+            raise ValueError("Owner-backed decisions require the native runner")
         if action != "abort":
             _checkpoints.verify_benchmark_history(state, directory, run)
         _checkpoints.require_checkpoint_clock(run, opts.clock)
         expected_id = opts.expected_decision_id
+        if opts.require_pending:
+            _require_pending_id(run, action, expected_id)
         entry = next((item for item in run["decision_history"] if item["decision_id"] == expected_id), None)
         if entry is None:
             run, entry = _commit_pending_decision(ctx, run, request, expected_id)
         else:
-            request.require_match(entry)
+            try:
+                request.require_match(entry)
+            except ValueError as error:
+                raise AutopilotConflictError(str(error)) from error
             _store.confirm_decision_view(directory, run)
         _checkpoints.publish_decision_events(ctx, entry)
         resumable = run["status"] == "running" and run["decision_history"][-1]["decision_id"] == entry["decision_id"]
     if resumable and opts.auto_advance:
         try:
-            return _scheduler.drive_run(ctx, run_id)
+            return _after_transition(state, _scheduler.drive_run(ctx, run_id))
         except _scheduler.AdvanceInProgress:
             if expected_id is None:
                 raise
             return _store.load_run_state(state, run_id)[1]
-    return run
+    return _after_transition(state, run)
 
 
 def inspect_run(state: State, run_id: str, *, clock: ClockFn | None = None) -> dict[str, Any]:

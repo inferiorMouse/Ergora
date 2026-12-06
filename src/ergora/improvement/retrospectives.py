@@ -20,6 +20,8 @@ import ergora.evidence.handoff as handoff
 import ergora.improvement.memory as memory
 from ergora._paths import DATA_ROOT
 from ergora.configuration import validation as contracts
+from ergora.identity import canonical_json_bytes as _encoded
+from ergora.identity import canonical_sha256
 from ergora.storage.assets import (
     digest_tree,
     inventory_tree,
@@ -119,10 +121,6 @@ _WORKFLOW_REQUEST['properties'].update({
 })
 
 
-def _encoded(value) -> bytes:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('utf-8')
-
-
 def read_baseline_files(directory: Path, files: dict) -> dict:
     """Read complete bounded UTF-8 material against an original tree inventory."""
     selected, remaining = {}, BASELINE_LIMIT
@@ -165,7 +163,7 @@ def _file_manifest(files: dict, name: str) -> dict:
     return manifest
 
 
-def prepare(state: State, project_id: str, packet: Path, selection: list[dict], *, packet_sha256: str,
+def prepare(state: State, project_id: str, packet: Path, selection: list[dict], *, packet_sha256: str,  # noqa: PLR0913, RUF100 - public call signature
             name: str, digest: str, head_revision: int, objective: str, manifest: Path, instance: str,
             destination: Path, max_prompt_bytes: int) -> dict:
     """Freeze selected evidence and the current complete baseline into an original leaf input."""
@@ -219,10 +217,9 @@ def inspect_input(source: Path, *, project_id: str) -> dict:
 
 
 def _read_proposal(source: Path, result: Path, result_sha256: str | None,
-                   request_schema: dict, proposal_schema: dict, *,
-                   project_id: str | None = None, input_digest: str | None = None) -> tuple[dict, dict, dict, dict, str]:
+                   request_schema: dict, proposal_schema: dict, **request_identity: str | None) -> tuple[dict, dict, dict, dict, str]:
     """Read one bounded original result and its complete frozen request for either target."""
-    prepared, task = _read_request(source, request_schema, project_id=project_id, input_digest=input_digest)
+    prepared, task = _read_request(source, request_schema, **request_identity)
     with result.open('rb') as stream:
         raw = stream.read(RESULT_LIMIT + 1)
     if len(raw) > RESULT_LIMIT:
@@ -241,7 +238,7 @@ def _read_proposal(source: Path, result: Path, result_sha256: str | None,
 def _check_sources(task: dict, proposal: dict) -> None:
     """Check complete evidence identities and the proposal's exact selected citations."""
     baseline, evidence = task['baseline'], task['evidence']
-    if hashlib.sha256(_encoded({key: value for key, value in evidence.items() if key != 'sha256'})).hexdigest() != evidence['sha256']:
+    if canonical_sha256({key: value for key, value in evidence.items() if key != 'sha256'}) != evidence['sha256']:
         raise ValueError('Frozen retrospective evidence differs from its declared selection identity')
     if proposal['evidence_sha256'] != evidence['sha256'] or proposal['baseline_digest'] != baseline['digest']:
         raise ValueError('Retrospective proposal differs from its frozen source or baseline')
@@ -295,7 +292,7 @@ def _export_location(source: Path, destination: Path) -> Path:
     return destination
 
 
-def export(source: Path, result: Path, destination: Path, *, result_sha256: str, candidate_digest: str,
+def export(source: Path, result: Path, destination: Path, *, result_sha256: str, candidate_digest: str,  # noqa: PLR0913, RUF100 - public call signature
            project_id: str | None = None, input_digest: str | None = None) -> dict:
     """Explicitly export a selected complete candidate; original owners still evaluate and adopt."""
     checked, proposal = _checked_proposal(source, result, result_sha256, project_id=project_id, input_digest=input_digest)
@@ -326,7 +323,7 @@ def export(source: Path, result: Path, destination: Path, *, result_sha256: str,
             'quality_evaluated': False, 'adoption_authorized': False, 'origin_authenticated': False}
 
 
-def prepare_memory(state: State, project_id: str, packet: Path, selection: list[dict], *, packet_sha256: str,
+def prepare_memory(state: State, project_id: str, packet: Path, selection: list[dict], *, packet_sha256: str,  # noqa: PLR0913, RUF100 - public call signature
                    memory_id: str | None, revision: int, objective: str, manifest: Path, instance: str,
                    destination: Path, max_prompt_bytes: int) -> dict:
     """Freeze a complete current valid memory or an explicit new-record baseline."""
@@ -345,7 +342,7 @@ def prepare_memory(state: State, project_id: str, packet: Path, selection: list[
     elif revision != 0:
         raise ValueError('A new memory retrospective requires revision zero')
     baseline = {'record': record, 'observed_at': catalog['observed_at'],
-                'digest': hashlib.sha256(_encoded({'project': project_id, 'record': record})).hexdigest()}
+                'digest': canonical_sha256({'project': project_id, 'record': record})}
     task = {'schema_version': 1, 'format': 'ergora-memory-retrospective-request', 'project': project_id,
             'objective': objective, 'evidence': evidence, 'baseline': baseline, 'proposal_schema': _MEMORY_SCHEMA}
     return workflow_definitions.prepare_input_from_manifest(manifest, instance, _encoded(task), destination, max_prompt_bytes)
@@ -358,7 +355,7 @@ def _checked_memory(source: Path, result: Path, result_sha256: str | None, *,
     _check_sources(task, proposal)
     baseline, evidence = task['baseline'], task['evidence']
     record = baseline['record']
-    if (hashlib.sha256(_encoded({'project': task['project'], 'record': record})).hexdigest() != baseline['digest']
+    if (canonical_sha256({'project': task['project'], 'record': record}) != baseline['digest']
             or (record is not None and record['project'] != task['project'])
             or evidence['index']['project'] != task['project']):
         raise ValueError('Frozen retrospective memory differs from its declared project or baseline identity')
@@ -368,7 +365,7 @@ def _checked_memory(source: Path, result: Path, result_sha256: str | None, *,
         save = {'text': candidate['text'],
                 'source': {'uri': 'ergora-handoff:sha256:' + evidence['packet_sha256'], 'revision': evidence['sha256']},
                 'memory_id': record['id'] if record else None, 'expected_revision': record['revision'] if record else 0}
-        candidate_digest = hashlib.sha256(_encoded({'baseline_digest': baseline['digest'], 'save': save})).hexdigest()
+        candidate_digest = canonical_sha256({'baseline_digest': baseline['digest'], 'save': save})
     return {'schema_version': 1, 'format': 'ergora-memory-retrospective-check',
             'input_digest': prepared['digest'], 'result_sha256': observed_sha256, 'candidate_digest': candidate_digest,
             'content_changed': candidate is not None and (record is None or candidate['text'] != record['text']),
@@ -382,7 +379,7 @@ def check_memory(source: Path, result: Path, *, result_sha256: str | None = None
     return _checked_memory(source, result, result_sha256, project_id=project_id, input_digest=input_digest)[0]
 
 
-def export_memory(source: Path, result: Path, destination: Path, *, result_sha256: str, candidate_digest: str,
+def export_memory(source: Path, result: Path, destination: Path, *, result_sha256: str, candidate_digest: str,  # noqa: PLR0913, RUF100 - public call signature
                   project_id: str | None = None, input_digest: str | None = None) -> dict:
     """Export text and exact original-save coordinates, without saving or renewing memory."""
     checked, proposal = _checked_memory(source, result, result_sha256, project_id=project_id, input_digest=input_digest)
@@ -411,7 +408,7 @@ def export_memory(source: Path, result: Path, destination: Path, *, result_sha25
     return receipt
 
 
-def prepare_workflow(state: State, project_id: str, packet: Path, selection: list[dict], *, packet_sha256: str,
+def prepare_workflow(state: State, project_id: str, packet: Path, selection: list[dict], *, packet_sha256: str,  # noqa: PLR0913, RUF100 - public call signature
                      target_manifest: Path, target_digest: str, next_version: str, objective: str,
                      manifest: Path, instance: str, destination: Path, max_prompt_bytes: int) -> dict:
     """Freeze an operator-selected complete target graph for a bounded root revision."""
@@ -437,7 +434,7 @@ def prepare_workflow(state: State, project_id: str, packet: Path, selection: lis
         raise ValueError('Retrospective target manifest changed during reading')
     task = {'schema_version': 1, 'format': 'ergora-workflow-retrospective-request', 'project': project_id,
             'objective': objective, 'evidence': evidence, 'proposal_schema': _WORKFLOW_SCHEMA,
-            'baseline': {'digest': hashlib.sha256(_encoded({'manifest_digest': target_digest, 'directories': directories})).hexdigest(),
+            'baseline': {'digest': canonical_sha256({'manifest_digest': target_digest, 'directories': directories}),
                          'manifest_digest': target_digest, 'directories': directories,
                          'definition': definition, 'next_version': next_version, 'files': frozen}}
     return workflow_definitions.prepare_input_from_manifest(manifest, instance, _encoded(task), destination, max_prompt_bytes)
@@ -465,6 +462,35 @@ def _workflow_scope(baseline: dict, definition: dict) -> None:
         raise ValueError('Workflow proposal must preserve every node and existing dependency')
 
 
+def _workflow_snapshot(baseline: dict) -> dict:
+    files, total = {}, 0
+    for name, item in baseline['files'].items():
+        raw = item['text'].encode('utf-8')
+        total += len(raw)
+        if total > BASELINE_LIMIT:
+            raise ValueError('Complete retrospective baseline exceeds 1 MiB')
+        if b'\0' in raw:
+            raise ValueError('Retrospective baselines require UTF-8 text without NUL')
+        files[name] = {'content_base64': base64.b64encode(raw).decode('ascii'), 'executable_bits': item['executable_bits']}
+    if canonical_sha256({key: baseline[key] for key in ('manifest_digest', 'directories')}) != baseline['digest']:
+        raise ValueError('Frozen workflow files and directories differ from the baseline identity')
+    return {'digest': baseline['manifest_digest'], 'files': files}
+
+
+def _check_resource_changes(changes: dict, original: dict) -> None:
+    for operation in changes['operations']:
+        if operation['op'] == 'write':
+            raw = base64.b64decode(operation['content_base64'], validate=True)
+            raw.decode('utf-8')
+            if b'\0' in raw:
+                raise ValueError('Workflow retrospective writes require UTF-8 text without NUL')
+        path = operation['path']
+        if not any(path == resource['path'] or
+                   (resource['kind'] == 'skill' and path.startswith(resource['path'] + '/'))
+                   for resource in original['definition']['resources']):
+            raise ValueError('Workflow resource changes must stay within declared root resources')
+
+
 @contextmanager
 def _workflow_proposal(source: Path, result: Path, result_sha256: str | None, *,
                        project_id: str | None = None, input_digest: str | None = None):
@@ -475,18 +501,7 @@ def _workflow_proposal(source: Path, result: Path, result_sha256: str | None, *,
     baseline = task['baseline']
     if task['evidence']['index']['project'] != task['project']:
         raise ValueError('Frozen retrospective evidence belongs to a different project')
-    files, total = {}, 0
-    for name, item in baseline['files'].items():
-        raw = item['text'].encode('utf-8')
-        total += len(raw)
-        if total > BASELINE_LIMIT:
-            raise ValueError('Complete retrospective baseline exceeds 1 MiB')
-        if b'\0' in raw:
-            raise ValueError('Retrospective baselines require UTF-8 text without NUL')
-        files[name] = {'content_base64': base64.b64encode(raw).decode('ascii'), 'executable_bits': item['executable_bits']}
-    if hashlib.sha256(_encoded({key: baseline[key] for key in ('manifest_digest', 'directories')})).hexdigest() != baseline['digest']:
-        raise ValueError('Frozen workflow files and directories differ from the baseline identity')
-    snapshot = {'digest': baseline['manifest_digest'], 'files': files}
+    snapshot = _workflow_snapshot(baseline)
     with tempfile.TemporaryDirectory(prefix='.retrospective-workflow-') as temporary:
         restored = workflow_definitions.restore_manifest(snapshot, Path(temporary) / 'manifest')
         for name in baseline['directories']:
@@ -505,17 +520,7 @@ def _workflow_proposal(source: Path, result: Path, result_sha256: str | None, *,
             args = (root['id'], root['version'], root['digest'], candidate['definition'])
             changes = candidate['resource_changes']
             revision = library.revise(*args, resource_changes=changes, preview_resources=True)
-            for operation in changes['operations']:
-                if operation['op'] == 'write':
-                    raw = base64.b64decode(operation['content_base64'], validate=True)
-                    raw.decode('utf-8')
-                    if b'\0' in raw:
-                        raise ValueError('Workflow retrospective writes require UTF-8 text without NUL')
-                path = operation['path']
-                if not any(path == resource['path'] or
-                           (resource['kind'] == 'skill' and path.startswith(resource['path'] + '/'))
-                           for resource in original['definition']['resources']):
-                    raise ValueError('Workflow resource changes must stay within declared root resources')
+            _check_resource_changes(changes, original)
             library.revise(root['id'], root['version'], root['digest'], revision['definition'],
                            resource_changes=changes, accepted_candidate=revision['candidate'], publish=True)
             compiled = workflow_definitions.preview(library.root, root['id'], baseline['next_version'], restored['manifest']['grant'])
@@ -536,7 +541,7 @@ def check_workflow(source: Path, result: Path, *, result_sha256: str | None = No
         return checked
 
 
-def export_workflow(source: Path, result: Path, destination: Path, *, result_sha256: str, candidate_digest: str,
+def export_workflow(source: Path, result: Path, destination: Path, *, result_sha256: str, candidate_digest: str,  # noqa: PLR0913, RUF100 - public call signature
                     project_id: str | None = None, input_digest: str | None = None) -> dict:
     """Export a complete selected root bundle for the original explicit import/selection."""
     with _workflow_proposal(source, result, result_sha256, project_id=project_id, input_digest=input_digest) as (checked, library):
@@ -565,15 +570,19 @@ def _editable_resources(definition: dict) -> set[str]:
         r["path"] + "/SKILL.md" for r in definition["resources"] if r["kind"] == "skill"}
 
 
-def _sections(text: str):
-    """Yield exact source spans, leaving metadata, BOM and fenced examples intact."""
-    lines = text.removeprefix("\ufeff").splitlines(keepends=True)
-    start = 0
+def _markdown_body_start(lines: list[str]) -> int:
     if lines and lines[0].rstrip("\r\n") == "---":
         end = next((i for i in range(1, len(lines)) if lines[i].rstrip("\r\n") == "---"), None)
         if end is None:
             raise ValueError("Unterminated Markdown frontmatter")
-        start = end + 1
+        return end + 1
+    return 0
+
+
+def _sections(text: str):
+    """Yield exact source spans, leaving metadata, BOM and fenced examples intact."""
+    lines = text.removeprefix("\ufeff").splitlines(keepends=True)
+    start = _markdown_body_start(lines)
     heading = None
     seen = set()
     fence = ""
@@ -602,6 +611,20 @@ def _sections(text: str):
         yield heading, before
 
 
+def _optional_node_units(definition: dict, slots):
+    nodes = {n["id"]: n for n in definition["nodes"]}
+    if not isinstance(slots, dict):
+        raise ValueError("Expected a mapping of optional workflow nodes")
+    for name, slot in sorted(slots.items()):
+        if not isinstance(slot, dict) or not isinstance(slot.get("node"), dict) or slot["node"].get("id") != name:
+            raise ValueError("Optional node selector differs from its declared node ID")
+        if name in nodes:
+            if nodes[name] != slot["node"]:
+                raise ValueError("Optional node differs from its declared before image")
+            yield {"selector": {"optional_node": name, "before_sha256": canonical_sha256(slot)},
+                   "patch": {"operation": "remove", "optional_node": name}}
+
+
 def ablation_units(manifest: Path, spec: dict, *, baseline: Path | None = None) -> list[dict]:
     """Inventory one-unit deletions from the complete candidate in stable source order."""
     checked = workflow_definitions.inspect_manifest(manifest)
@@ -627,19 +650,96 @@ def ablation_units(manifest: Path, spec: dict, *, baseline: Path | None = None) 
             units.append({"selector": {"path": path, "section": heading,
                                        "before_sha256": hashlib.sha256(before.encode()).hexdigest()},
                           "patch": {"path": path, "before": before, "after": ""}})
-    nodes = {n["id"]: n for n in definition["nodes"]}
-    slots = spec["optional_nodes"]
-    if not isinstance(slots, dict):
-        raise ValueError("Expected a mapping of optional workflow nodes")
-    for name, slot in sorted(slots.items()):
-        if not isinstance(slot, dict) or not isinstance(slot.get("node"), dict) or slot["node"].get("id") != name:
-            raise ValueError("Optional node selector differs from its declared node ID")
-        if name in nodes:
-            if nodes[name] != slot["node"]:
-                raise ValueError("Optional node differs from its declared before image")
-            units.append({"selector": {"optional_node": name, "before_sha256": hashlib.sha256(_encoded(slot)).hexdigest()},
-                          "patch": {"operation": "remove", "optional_node": name}})
+    units.extend(_optional_node_units(definition, spec["optional_nodes"]))
     return units
+
+
+def _update_text_resources(bundle, definition, name, raw, remove_empty) -> None:
+    # A headingless instruction is one unit. Its empty declaration cannot compile.
+    if remove_empty:
+        matching = [r for r in definition["resources"] if r["path"] == name]
+        if len(matching) != 1 or matching[0]["kind"] != "instructions":
+            raise ValueError("Empty text would also remove protected material")
+        definition["resources"].remove(matching[0])
+        (bundle / name).unlink()
+    for resource in definition["resources"]:
+        if resource["path"] == name:
+            resource["sha256"] = hashlib.sha256(raw).hexdigest()
+        elif resource["path"] + "/SKILL.md" == name:
+            resource["digest"] = digest_tree(bundle / resource["path"])[0]
+
+
+def _apply_text_patch(bundle, original, definition, patch, spec) -> None:
+    name, before, after = (patch[k] for k in ("path", "before", "after"))
+    eligible = _editable_resources(definition)
+    if name not in eligible.intersection(spec["editable_text"]) or original["files"][name]["executable_bits"]:
+        raise ValueError("Patch target is outside declared editable instruction or Skill text")
+    text = (Path(original["path"]) / name).read_bytes().decode()
+    if (not isinstance(before, str) or not isinstance(after, str) or not before or before == after
+            or text.count(before) != 1 or "\0" in after):
+        raise ValueError("One unambiguous text hunk with its exact before image is required")
+    revised = text.replace(before, after)
+    raw = revised.encode()
+    if len(raw) > BASELINE_LIMIT:
+        raise ValueError("Candidate text exceeds capacity")
+    diff = SequenceMatcher(None, text.splitlines(keepends=True), revised.splitlines(keepends=True))
+    if sum(tag != "equal" for tag, *_ in diff.get_opcodes()) != 1:
+        raise ValueError("Patch must change a single contiguous text hunk")
+    (bundle / name).write_bytes(raw)
+    _update_text_resources(bundle, definition, name, raw, not revised.removeprefix("\ufeff").strip() and not after)
+
+
+def _rewire_optional_ports(nodes, slot, operation) -> None:
+    node, consumers = slot["node"], slot["consumers"]
+    name = node["id"]
+    ports = slot.get("ports", {})
+    if not isinstance(ports, dict) or not ports.keys() <= set(consumers):
+        raise ValueError("Optional-node port wiring requires declared consumers")
+    for consumer, port in ports.items():
+        target = nodes[consumer]
+        if target.get("ref", {}).get("kind") != "agent" or target["role"] == "reviewer" or "required_flow_map" in target:
+            raise ValueError("Optional nodes cannot replace a protected review or verifier input")
+        bypass = node["inputs"]["task"]
+        connected = {"node": name, "output": "result"}
+        before, after = (connected, bypass) if operation == "remove" else (bypass, connected)
+        if target["inputs"].get(port) != before:
+            raise ValueError("Optional-node port differs from the exact before image")
+        target["inputs"][port] = deepcopy(after)
+
+
+def _apply_node_patch(state, scratch, definition, patch, slots) -> None:
+    slot = slots.get(patch["optional_node"])
+    if not isinstance(slot, dict):
+        raise ValueError("Node is outside the suite's declared optional nodes")
+    node, consumers = slot["node"], slot["consumers"]
+    nodes = {n["id"]: n for n in definition["nodes"]}
+    name = node["id"]
+    if (name != patch["optional_node"] or node.get("ref", {}).get("kind") != "agent" or node["role"] == "reviewer"
+            or set(node) != {"id", "depends_on", "inputs", "permissions", "ref", "role"}
+            or node["permissions"]["write"] or node["permissions"]["shell"] or node["permissions"]["network"]
+            or not set(consumers) <= nodes.keys() or name in consumers
+            or any(nodes[c].get("operation") == "tool" for c in consumers)
+            or any(not set(node["depends_on"]) <= set(nodes[c]["depends_on"]) for c in consumers)
+            or any(v.get("node") == name for v in definition["outputs"].values())):
+        raise ValueError("Optional node would change protected gates, outputs or authority")
+    _rewire_optional_ports(nodes, slot, patch["operation"])
+    if patch["operation"] == "remove" and nodes.get(name) == node:
+        if {k for k, n in nodes.items() if name in n["depends_on"]} != set(consumers):
+            raise ValueError("Optional-node wiring differs from the declared before image")
+        definition["nodes"].remove(nodes[name])
+        for consumer in consumers:
+            nodes[consumer]["depends_on"].remove(name)
+    elif patch["operation"] == "add" and name not in nodes:
+        ref = node["ref"]
+        if state is None:
+            raise ValueError("Adding a node requires its installed definition")
+        agent = agent_definitions.library(state.root).get(ref["id"], ref["version"])
+        agent_definitions.library(scratch).import_bundle(Path(agent["path"]), expected_digest=ref["digest"])
+        definition["nodes"].append(deepcopy(node))
+        for consumer in consumers:
+            nodes[consumer]["depends_on"].append(name)
+    else:
+        raise ValueError("Optional-node operation differs from its before image")
 
 
 def observer_candidate(state: State | None, manifest: Path, scratch: Path, patch: dict, spec: dict) -> dict:
@@ -657,79 +757,9 @@ def observer_candidate(state: State | None, manifest: Path, scratch: Path, patch
     bundle = scratch.parent / "revision"
     library.export(root["id"], root["version"], bundle)
     if set(patch) == {"path", "before", "after"}:
-        name, before, after = (patch[k] for k in ("path", "before", "after"))
-        eligible = _editable_resources(definition)
-        if name not in eligible.intersection(spec["editable_text"]) or original["files"][name]["executable_bits"]:
-            raise ValueError("Patch target is outside declared editable instruction or Skill text")
-        text = (Path(original["path"]) / name).read_bytes().decode()
-        if (not isinstance(before, str) or not isinstance(after, str) or not before or before == after
-                or text.count(before) != 1 or "\0" in after):
-            raise ValueError("One unambiguous text hunk with its exact before image is required")
-        revised = text.replace(before, after)
-        raw = revised.encode()
-        if len(raw) > BASELINE_LIMIT:
-            raise ValueError("Candidate text exceeds capacity")
-        diff = SequenceMatcher(None, text.splitlines(keepends=True), revised.splitlines(keepends=True))
-        if sum(tag != "equal" for tag, *_ in diff.get_opcodes()) != 1:
-            raise ValueError("Patch must change a single contiguous text hunk")
-        (bundle / name).write_bytes(raw)
-        # A headingless instruction is one unit. Its empty declaration cannot compile.
-        if not revised.removeprefix("\ufeff").strip() and not after:
-            matching = [r for r in definition["resources"] if r["path"] == name]
-            if len(matching) != 1 or matching[0]["kind"] != "instructions":
-                raise ValueError("Empty text would also remove protected material")
-            definition["resources"].remove(matching[0])
-            (bundle / name).unlink()
-        for resource in definition["resources"]:
-            if resource["path"] == name:
-                resource["sha256"] = hashlib.sha256(raw).hexdigest()
-            elif resource["path"] + "/SKILL.md" == name:
-                resource["digest"] = digest_tree(bundle / resource["path"])[0]
+        _apply_text_patch(bundle, original, definition, patch, spec)
     elif set(patch) == {"operation", "optional_node"}:
-        slot = spec["optional_nodes"].get(patch["optional_node"])
-        if not isinstance(slot, dict):
-            raise ValueError("Node is outside the suite's declared optional nodes")
-        node, consumers = slot["node"], slot["consumers"]
-        nodes = {n["id"]: n for n in definition["nodes"]}
-        name = node["id"]
-        if (name != patch["optional_node"] or node.get("ref", {}).get("kind") != "agent" or node["role"] == "reviewer"
-                or set(node) != {"id", "depends_on", "inputs", "permissions", "ref", "role"}
-                or node["permissions"]["write"] or node["permissions"]["shell"] or node["permissions"]["network"]
-                or not set(consumers) <= nodes.keys() or name in consumers
-                or any(nodes[c].get("operation") == "tool" for c in consumers)
-                or any(not set(node["depends_on"]) <= set(nodes[c]["depends_on"]) for c in consumers)
-                or any(v.get("node") == name for v in definition["outputs"].values())):
-            raise ValueError("Optional node would change protected gates, outputs or authority")
-        ports = slot.get("ports", {})
-        if not isinstance(ports, dict) or not ports.keys() <= set(consumers):
-            raise ValueError("Optional-node port wiring requires declared consumers")
-        for consumer, port in ports.items():
-            target = nodes[consumer]
-            if target.get("ref", {}).get("kind") != "agent" or target["role"] == "reviewer" or "required_flow_map" in target:
-                raise ValueError("Optional nodes cannot replace a protected review or verifier input")
-            bypass = node["inputs"]["task"]
-            connected = {"node": name, "output": "result"}
-            before, after = (connected, bypass) if patch["operation"] == "remove" else (bypass, connected)
-            if target["inputs"].get(port) != before:
-                raise ValueError("Optional-node port differs from the exact before image")
-            target["inputs"][port] = deepcopy(after)
-        if patch["operation"] == "remove" and nodes.get(name) == node:
-            if {k for k, n in nodes.items() if name in n["depends_on"]} != set(consumers):
-                raise ValueError("Optional-node wiring differs from the declared before image")
-            definition["nodes"].remove(nodes[name])
-            for consumer in consumers:
-                nodes[consumer]["depends_on"].remove(name)
-        elif patch["operation"] == "add" and name not in nodes:
-            ref = node["ref"]
-            if state is None:
-                raise ValueError("Adding a node requires its installed definition")
-            agent = agent_definitions.library(state.root).get(ref["id"], ref["version"])
-            agent_definitions.library(scratch).import_bundle(Path(agent["path"]), expected_digest=ref["digest"])
-            definition["nodes"].append(deepcopy(node))
-            for consumer in consumers:
-                nodes[consumer]["depends_on"].append(name)
-        else:
-            raise ValueError("Optional-node operation differs from its before image")
+        _apply_node_patch(state, scratch, definition, patch, spec["optional_nodes"])
     else:
         raise ValueError("Observer response must contain one atomic patch")
     (bundle / "workflow.json").write_bytes(_encoded(definition) + b"\n")
@@ -738,7 +768,7 @@ def observer_candidate(state: State | None, manifest: Path, scratch: Path, patch
                                                 scratch.parent / "candidate-manifest")
 
 
-def observer_source(state, project, run, snapshot, spec, read):
+def observer_source(state, project, run, snapshot, spec, read):  # noqa: PLR0913, RUF100 - public call signature
     telemetry = read(state, project, run, snapshot)
     root = telemetry["root"]
     if (telemetry["project"] != project or telemetry["run"] != run or root["digest"] != snapshot

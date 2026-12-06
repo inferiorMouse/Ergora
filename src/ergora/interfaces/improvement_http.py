@@ -1,4 +1,4 @@
-"""Improvement, retrospective, memory, skill, evaluation, optimization, and research HTTP routes."""
+"""Improvement, retrospective, memory, skill, evaluation, and research HTTP routes."""
 
 from pathlib import Path
 from typing import Annotated, Literal
@@ -11,7 +11,6 @@ import ergora.evidence.handoff as handoff
 import ergora.improvement.document_corrections as document_corrections
 import ergora.improvement.evaluation as evaluation
 import ergora.improvement.memory as memory
-import ergora.improvement.optimization as optimization
 import ergora.improvement.research as research
 import ergora.improvement.retrospectives as retrospectives
 import ergora.improvement.skill_adoption as skills
@@ -131,15 +130,6 @@ class RollbackPayload(RevisionPayload):
 class EvaluationPayload(Payload):
     digest: str
     suite: str
-
-
-class OptimizePayload(Payload):
-    baseline: str
-    suite: str
-    objective: str
-    max_evaluations: int = Field(default=20, strict=True)
-    max_proposals: int = Field(default=5, strict=True)
-    timeout: int = Field(default=300, strict=True)
 
 
 class ResearchPayload(Payload):
@@ -295,11 +285,6 @@ def build_improvement_router(state: State, *, allow_private_research: bool) -> A
     @router.get("/api/projects/{project_id}/evaluations/compare")
     def compare_evaluations(project_id: str, baseline: str, candidate: str):
         return evaluation.compare(state, project_id, baseline, candidate)
-
-    @router.post("/api/projects/{project_id}/optimizations")
-    def optimize_skill(project_id: str, body: OptimizePayload):
-        return optimization.optimize(state, project_id, body.baseline, body.suite, body.objective,
-                                     body.max_evaluations, body.max_proposals, body.timeout)
 
     @router.post("/api/projects/{project_id}/research-runs")
     def observe_sources(project_id: str, body: ResearchPayload):

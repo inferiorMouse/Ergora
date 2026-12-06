@@ -24,8 +24,7 @@ try {
     [IO.File]::WriteAllText($sentinel, 'persistent project data')
     for ($iteration = 0; $iteration -lt 3; $iteration++) {
         $selectedProfile = @('control', 'research', 'research')[$iteration]
-        & $installer -Python $python -InstallRoot $installRoot -BinDir $binDir -Profile $selectedProfile `
-            -WithGepa:($iteration -eq 2) -WithTemporal:($iteration -eq 2)
+        & $installer -Python $python -InstallRoot $installRoot -BinDir $binDir -Profile $selectedProfile
         & $entry --version
         if ($LASTEXITCODE -ne 0) { throw 'Installed launcher failed' }
         & $entry --version
@@ -35,7 +34,7 @@ try {
         if ($LASTEXITCODE -ne 0 -or $recipes.default -ne 'control' -or (Test-Path -LiteralPath $uncreated)) { throw 'Profile discovery failed or created state' }
         if ($iteration -gt 0) {
             $venvPython = Join-Path $installRoot 'venv\Scripts\python.exe'
-            & $venvPython -c 'import importlib.metadata as m,sys;print(m.version(sys.argv[1]));print(m.version(sys.argv[2]))' gepa temporalio
+            & $venvPython -c 'import fastapi, uvicorn'
             if ($LASTEXITCODE -ne 0) { throw 'Research profile SDKs were not installed' }
         }
         if ($PROFILE -cne $shellProfile -or [IO.File]::ReadAllText($sentinel) -ne 'persistent project data') { throw 'Installer changed shell profile or project data' }

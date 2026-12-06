@@ -197,7 +197,8 @@ def test_public_workflow_tool_lifecycle(workflow_tool, tmp_path, monkeypatch, ca
     receipt = json.loads(path.read_bytes())
     assert receipt["status"] == graph_status
     attempt, = receipt["tool_runs"]
-    assert attempt["status"] == (tool.terminal_status if evidence else "attempted")
+    expected_status = tool.terminal_status if evidence else ("not_dispatched" if phase == "attempt-stop" else "attempted")
+    assert attempt["status"] == expected_status
     if evidence:
         assert attempt["result_sha256"] == agent_sources.sha(receipt["outputs"]["evidence"])
         if phase == "mismatching":

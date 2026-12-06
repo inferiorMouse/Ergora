@@ -43,7 +43,7 @@ ergora run agent output my-project RUN_ID
 
 这里使用叶定义的完整后端配置。单独传入 `--backend deepseek-harness` 不会补充所需的解释器、服务地址和凭据变量名。只含内联材料时可显式选择 `text-only`；包含 Skill 附件时使用 `task-mcp`，并按[叶调用与完整读取核验](../definitions/workflows/leaf-calls.md#核验附件完整读取)检查原回执。
 
-默认调用使用全新原生 home/session、固定最小 profile 与生成补丁，不含原生 shell、文件、工作目录或额外 MCP 工具。task-mcp 仅暴露原 scope 的 list/read。适配器将原生身份、完整 prompt、事件和终值保存到本次调用的 `.protocol` 目录，整体时限与停止仍由原进程所有者负责。这不提供操作系统级隔离。
+默认调用使用全新原生 home/session、固定最小 profile 与生成补丁，不含原生 shell、文件、工作目录或额外 MCP 工具。task-mcp 仅暴露原 scope 冻结的只读工具集（基础为 `list`/`read`，挂载外部制品时增加 `query`，挂载只读仓库视图时增加 `grep`）。原生回执须确认实际挂载的完整清单。SDK 工具传输的请求时限为 15 秒，制品查询工作进程的时限上限为 30 秒。适配器将原生身份、完整 prompt、事件和终值保存到本次调用的 `.protocol` 目录，整体时限与停止仍由原进程所有者负责。这不提供操作系统级隔离。
 
 必须同时核对完成状态、严格 JSON/原结果 schema 以及原 MCP 连接回执；任一原生工具错误均使本次调用失败，不隐式重试或续接会话。上游可能在插件失败或断连后仍返回 completed，因此最终文本本身不能代表成功。失败或结果未知时，须先按原 run ID 检查证据再继续，不能通过新建另一次调用冒充恢复。正式六阶段执行、持久会话和其他平台须分别满足各自支持的后端合同与验收。
 

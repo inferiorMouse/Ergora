@@ -65,7 +65,7 @@ Choose the target project's actual extension seam and preserve its normalization
 
 Use the original memory, Skills, retrospective and evaluation modules for generation, checks, adoption and rollback. Recovery uses the original frozen inputs.
 
-GEPA text search, research sources, mirrored memory, and native kernel tools have actual selection/lifecycle owners in `optimization`, `research` / `scheduling`, `memory`, and `kernel` respectively. These domains are not all unified under one ABC/plugin bus. Check existing support and actual consumers first; when a multiple-implementation seam is needed, define a slice in its own family rather than adding a universal tool dispatcher to scheduling. Report optional tool declarations, installation, native identity, authentication, supported operations, and actual execution separately; state specific gaps when unavailable rather than pretending success.
+Research sources, mirrored memory, and native kernel tools have actual selection/lifecycle owners in `research`, `memory`, and `kernel` respectively. These domains are not all unified under one ABC/plugin bus. Check existing support and actual consumers first; when a multiple-implementation seam is needed, define a slice in its own family rather than adding a universal tool dispatcher to scheduling. Report optional tool declarations, installation, native identity, authentication, supported operations, and actual execution separately; state specific gaps when unavailable rather than pretending success.
 
 ## Interaction entry points
 

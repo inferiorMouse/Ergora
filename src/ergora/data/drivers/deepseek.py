@@ -139,6 +139,26 @@ def installed_versions():
     return versions
 
 
+def verify_mcp_tools(events: list, tools: list[str]) -> None:
+    """The SDK imports the server inventory directly. Check executed tools against that same inventory."""
+    allowed = {"mcp__ergora_task__" + tool for tool in tools}
+    pending = set()
+    for event in events:
+        if event.get("type") == "tool/call":
+            call = event["data"]
+            identity = call.get("callId")
+            if call.get("name") not in allowed or not isinstance(identity, str) or not identity or identity in pending:
+                raise ValueError("DeepSeek Harness tool call is outside the frozen inventory or has an invalid identity")
+            pending.add(identity)
+        elif event.get("type") == "tool/result":
+            identity = event["data"]["message"].get("toolCallId")
+            if identity not in pending:
+                raise ValueError("DeepSeek Harness tool result has no original scoped call")
+            pending.remove(identity)
+    if pending:
+        raise ValueError("DeepSeek Harness tool call has no terminal result")
+
+
 def main():
     versions = installed_versions()
     if sys.argv[1] == "--check":
@@ -196,6 +216,7 @@ def main():
             native = {"session_id": result.session_id, "finish_reason": result.finish_reason,
                       "final_response": result.final_response, "events": result.events}
             (path.parent / "native-result.json").write_text(json.dumps(native, ensure_ascii=False), encoding="utf-8")
+            verify_mcp_tools(result.events, request.get("task_tools", []))
     print(result.final_response)
 
 

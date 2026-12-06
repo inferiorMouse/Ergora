@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from threading import Lock
 from types import MethodType
 from typing import Any
 from weakref import WeakKeyDictionary, WeakMethod, ref
 
+from ergora.agents import mcp as task_mcp
 from ergora.autopilot import _events, _owner_receipts, profiles, specialist_selection
+from ergora.autopilot._rounds import compact_round_history, resolve_round_history
 from ergora.autopilot._types import (
     MAX_CONTEXT_FILE_BYTES,
     MAX_EVIDENCE_FILE_BYTES,
@@ -31,16 +34,19 @@ from ergora.autopilot._types import (
 )
 from ergora.definitions import workflows as workflow_definitions
 from ergora.development.review import packets as review_packets
+from ergora.storage.artifacts import LocalReadOnlyArtifactStore, VerifiedBlockFile
 from ergora.storage.assets import (
     canonical_json_bytes,
     canonical_sha256,
     check_input_path,
+    decode_record,
     fsync_directory,
     is_link,
     parse_json,
     read_regular_bytes,
     relative_input_path,
     write_atomic_bytes,
+    write_immutable_record,
 )
 from ergora.storage.git import GitMaterials, GitMaterialSizeError
 from ergora.storage.state import State, file_lock, now
@@ -195,6 +201,7 @@ def _attempt_wall_ms(run: dict, directory: Path, timings: dict) -> int | None:
 def resource_summary(run: dict[str, Any], directory: Path) -> dict[str, int | None]:
     """Count original attempts once, including completions retained across partial revisions."""
     attempts, timings = {}, {}
+    run = resolve_round_history(directory, run)
     for snapshot in (*run.get("round_history", ()), run):
         for path, node in snapshot.get("node_states", {}).items():
             status = node.get("status")
@@ -215,12 +222,14 @@ def resource_summary(run: dict[str, Any], directory: Path) -> dict[str, int | No
 
 
 def save_run_state(directory: Path, run: dict[str, Any], *, owner_opening: bool = False) -> dict[str, Any]:
+    run = resolve_round_history(directory, run)
     body = {k: v for k, v in run.items() if k != "state_sha256"}
     if "resource_meter" in run:
         body["resource_meter"] = resource_summary(run, directory)
     body["updated_at"] = now()
-    digest = canonical_sha256(body)
-    persisted = {**body, "state_sha256": digest}
+    projection = compact_round_history(directory, body)
+    digest = canonical_sha256(projection)
+    persisted = {**projection, "state_sha256": digest}
     encoded = canonical_json_bytes(persisted) + b"\n"
     if len(encoded) > MAX_RUN_STATE_BYTES:
         raise ValueError(f"Autopilot run state exceeds {MAX_RUN_STATE_BYTES} byte limit")
@@ -232,7 +241,7 @@ def save_run_state(directory: Path, run: dict[str, Any], *, owner_opening: bool 
         if "owner_clock" in persisted or _owner_receipts.requires_owner_receipts(directory):
             raise ValueError("Owner-backed Autopilot state requires its original owner receipts")
         write_atomic_bytes(directory / "state.json", encoded, mode=0o600)
-    return persisted
+    return {**body, "state_sha256": digest}
 
 
 def _owner_view_bytes(snapshot: dict[str, Any]) -> bytes:
@@ -280,7 +289,8 @@ def _read_run_projection(directory: Path, safe_id: str) -> Any:
         raise ValueError(f"Corrupted Autopilot run state {safe_id}: {error}") from error
 
 
-def load_run_state(state: State, run_id: str) -> tuple[Path, dict[str, Any]]:
+def load_run_projection(state: State, run_id: str) -> tuple[Path, dict[str, Any]]:
+    """Authenticate the stored projection. STOP can fence active work even with a damaged archive."""
     safe_id = validate_run_id(run_id)
     directory = run_dir(state, safe_id, create=False)
     control = _owner_receipts.directory(directory)
@@ -304,6 +314,11 @@ def load_run_state(state: State, run_id: str) -> tuple[Path, dict[str, Any]]:
     if recorded_sha != canonical_sha256(body):
         raise ValueError(f"Autopilot run state digest mismatch: {safe_id}")
     return directory, record
+
+
+def load_run_state(state: State, run_id: str) -> tuple[Path, dict[str, Any]]:
+    directory, record = load_run_projection(state, run_id)
+    return directory, resolve_round_history(directory, record)
 
 
 def allocate_input_dir(directory: Path, run: dict[str, Any], leaf: dict[str, Any]) -> Path:
@@ -630,12 +645,131 @@ def _collect_evidence_snapshots(
     return snapshots
 
 
+def _context_file(repo: Path, source: str, remaining: int, staging: Path | None, index: int) -> tuple[dict, int]:
+    path = check_input_path(repo / source, repo)
+    before = path.stat()
+    if before.st_size <= min(remaining, MAX_CONTEXT_FILE_BYTES):
+        raw = read_regular_bytes(path, max_bytes=min(remaining, MAX_CONTEXT_FILE_BYTES), reject_symlink_ancestors=True)
+        text = raw.decode("utf-8")
+        if "\x00" in text:
+            raise ValueError(f"inputs.context_files must be UTF-8 text without NUL bytes: {source}")
+        entry, used = {"source": source, "text": text}, len(raw)
+    else:
+        if staging is None:
+            raise ValueError(f"Context file {source} needs run-owned artifact storage")
+        staging.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name == "posix":
+            staging.chmod(0o700)
+        root = staging / "context"
+        root.mkdir(mode=0o700, exist_ok=True)
+        if os.name == "posix":
+            root.chmod(0o700)
+        locator = f"{index:04d}"
+        with VerifiedBlockFile(repo, source).open(before.st_size) as blocks, (root / locator).open("xb") as output:
+            blocks.scan(lambda _: None, copy_to=output)
+            output.flush()
+            os.fsync(output.fileno())
+        (root / locator).chmod(0o400)
+        handle = LocalReadOnlyArtifactStore().register(root, locator, block_table_dir=staging / "blocks",
+            media_type="application/octet-stream", provenance={"source": source}, sealed_readonly=True)
+        entry, used = {"source": source, "uri": f"context/{locator}", "handle": handle}, 0
+    after = path.stat()
+    if not os.path.samestat(before, after) or (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+            after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+        raise ValueError(f"Context file changed while freezing {source}")
+    return entry, used
+
+
+def spilled_context(context: dict, leaf: dict | None = None) -> list[dict]:
+    items = [item for item in context.get("context_files", []) if "handle" in item]
+    if not items or leaf is None:
+        return items
+    scopes = leaf["permissions"]["read"]
+    return [item for item in items if any(
+        (PurePosixPath("workspace") / item["source"]).is_relative_to(scope) for scope in scopes)]
+
+
+def external_context(directory: Path, context: dict, *, verify: bool = False, leaf: dict | None = None) -> dict:
+    root, tables = directory / "artifacts/context", directory / "artifacts/blocks"
+    resources = {}
+    selected = spilled_context(context, leaf)
+    for index, item in enumerate(context.get("context_files", [])):
+        if item not in selected:
+            continue
+        handle = item["handle"]
+        locator = f"{index:04d}"
+        if (item.get("uri") != f"context/{locator}" or handle.get("locator") != locator
+                or handle.get("provenance") != {"source": item["source"]}):
+            raise ValueError("Context artifact differs from its frozen source")
+        if verify:
+            LocalReadOnlyArtifactStore().verify(handle, grant_root=root, block_table_dir=tables, verify_all_blocks=True)
+        resources[item["uri"]] = {"handle": handle, "grant_root": str(root), "block_table_dir": str(tables)}
+    return resources
+
+
+def _repo_identity(repo: Path, commit: str) -> str:
+    roots = sorted(
+        line for line in GitMaterials(repo).read("rev-list", "--max-parents=0", commit).decode("ascii").splitlines() if line
+    )
+    if not roots:
+        raise ValueError("Missing Git root commits for repository identity")
+    return "git-roots-sha256:" + canonical_sha256(roots)
+
+
+def lesson_scope(project: dict, root: dict, benchmark: dict, commit: str) -> dict:
+    facts = {"workflow": f"{root['id']}@{root['version']}", **{k: benchmark[k] for k in ("workload", "oracle") if k in benchmark}}
+    return {"project": project["id"], "repo_identity": _repo_identity(Path(project["repo"]), commit),
+            "commit": commit, "applicability": facts}
+
+
+def admission_repo_scope(project: dict, config: dict, context: dict, root: dict, routes: list) -> dict:
+    packet = context.get("review_packet", {}).get("repository", {})
+    revisions = {row["source_commit"] for row in context.get("source_excerpts", [])}
+    revisions.update(v for v in (packet.get("head"), config["inputs"].get("repo_view", {}).get("commit")) if v)
+    if len(revisions) > 1:
+        return {}
+    try:
+        commit = _resolve_git_commit(GitMaterials(Path(project["repo"])), next(iter(revisions), "HEAD"), label="Lesson")
+        scope = lesson_scope(project, root, config.get("loop", {}).get("benchmark", {}), commit)
+    except ValueError:
+        # Unborn repositories and packets from another repository cannot supply a local lesson scope.
+        return {}
+    backends = {route["tool"] for route in routes}
+    if len(backends) == 1:
+        scope["applicability"]["backend"] = backends.pop()
+    return scope
+
+
+def freeze_repo_view(directory: Path, repo: Path, request: dict) -> dict:
+    artifacts = directory / "artifacts"
+    artifacts.mkdir(mode=0o700, exist_ok=True)
+    if os.name == "posix":
+        artifacts.chmod(0o700)
+    view = task_mcp.materialize_repo_view(repo, request["commit"], artifacts / "repo", paths=request.get("paths"))
+    write_immutable_record(artifacts / "repo-view.json", view)
+    return {"commit": view["commit"], "sha256": canonical_sha256(view)}
+
+
+def leaf_read_grants(directory: Path, run: dict, leaf: dict) -> tuple[dict | None, dict | None]:
+    context = run["initial_context"]
+    external = external_context(directory, context, leaf=leaf)
+    view = None
+    if "repo_view" in context and "workspace" in leaf["permissions"]["read"]:
+        view = decode_record(read_regular_bytes(directory / "artifacts/repo-view.json",
+                             max_bytes=2 << 20, reject_symlink_ancestors=True))
+        if (view["root"] != str(directory / "artifacts/repo")
+                or context["repo_view"] != {"commit": view["commit"], "sha256": canonical_sha256(view)}):
+            raise ValueError("Repository view differs from its original grant")
+    return external or None, view
+
+
 def snapshot_initial_context(
     config: dict[str, Any],
     project: dict[str, Any],
     *,
     evidence_files: tuple[Path, ...] = (),
     review_packet: Path | None = None,
+    artifact_staging: Path | None = None,
 ) -> dict[str, Any]:
     repo = Path(str(project["repo"])).resolve(strict=True)
     inputs = config["inputs"]
@@ -649,20 +783,20 @@ def snapshot_initial_context(
             else "Combined context_files and --evidence-file"
         )
         raise ValueError(f"{label} exceed {profiles.MAX_CONTEXT_FILES} files")
-    total_bytes = 0
+    total_bytes = len((inputs["task_text"] or "").encode("utf-8"))
     task_file_snapshot: dict[str, str] | None = None
     if inputs["task_file"]:
         rel, text, size = read_repo_text(inputs["task_file"], repo, "inputs.task_file")
         total_bytes += size
         task_file_snapshot = {"source": rel, "text": text}
-    context_snapshots: list[dict[str, str]] = []
-    for entry in inputs["context_files"]:
-        rel, text, size = read_repo_text(entry, repo, "inputs.context_files", preserve_bom=True)
-        total_bytes += size
-        if total_bytes > MAX_TOTAL_CONTEXT_BYTES:
-            raise ValueError(f"Combined task_file and context_files exceed {MAX_TOTAL_CONTEXT_BYTES} byte limit")
-        context_snapshots.append({"source": rel, "text": text})
     excerpt_snapshots, total_bytes = _snapshot_source_excerpts(source_excerpt_specs, repo, total_bytes)
+    evidence_snapshots = _collect_evidence_snapshots(packet_entries, evidence_files, total_bytes)
+    total_bytes += sum(item["size"] for item in evidence_snapshots)
+    context_snapshots = []
+    for index, source in enumerate(inputs["context_files"]):
+        snapshot, size = _context_file(repo, source, MAX_TOTAL_CONTEXT_BYTES - total_bytes, artifact_staging, index)
+        context_snapshots.append(snapshot)
+        total_bytes += size
     context: dict[str, Any] = {
         "goal": config["goal"],
         "task_text": inputs["task_text"],
@@ -672,7 +806,6 @@ def snapshot_initial_context(
     }
     if excerpt_snapshots:
         context["source_excerpts"] = excerpt_snapshots
-    evidence_snapshots = _collect_evidence_snapshots(packet_entries, evidence_files, total_bytes)
     if evidence_snapshots:
         context["evidence_files"] = evidence_snapshots
     if packet_meta is not None:
@@ -944,6 +1077,7 @@ def reset_node_outcome(nstate: dict[str, Any]) -> None:
     nstate["completed_round"] = 0
     nstate.pop("prompt_bytes", None)
     nstate.pop("last_task_sha256", None)
+    nstate.pop("grant_sha256", None)
     nstate.pop("flow_map_block", None)
 
 

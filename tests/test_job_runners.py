@@ -1,5 +1,6 @@
 """Process ownership and Kubernetes API contracts for the job runners."""
 
+import hashlib
 import json
 import os
 import signal
@@ -7,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -249,6 +251,7 @@ class Kubectl:
         self.calls: list[list[str]] = []
         self.pods_linger = False
         self.log = b"source output\n"
+        self.pod: dict[str, Any] = {}
 
     def run(self, argv, *, input, stdout, stderr, timeout):
         assert argv[:2] == ["stub-kubectl", "--request-timeout=10s"] and timeout > 0
@@ -267,6 +270,10 @@ class Kubectl:
                 assert self.job is not None
                 self.job["metadata"]["uid"] = "original-uid"
                 self.job["spec"]["selector"] = {"matchLabels": {self.controller_label: "original-uid"}}
+                spec = deepcopy(self.job["spec"]["template"]["spec"])
+                self.pod = {"spec": spec, "status": {"phase": "Succeeded", "containerStatuses": [
+                    {"name": "job", "imageID": "docker-pullable://" + spec["containers"][0]["image"],
+                     "state": {"terminated": {"exitCode": 0}}}]}}
                 result = json.dumps(self.job).encode()
             elif action[:2] == ["get", "job"]:
                 assert "--ignore-not-found" in action
@@ -294,6 +301,7 @@ class Kubectl:
                 assert action[2:] == ["-l", self.controller_label + "=original-uid", "-o", "json"]
                 items = [
                     {
+                        **self.pod,
                         "metadata": {
                             "name": "original-1",
                             "namespace": "work",
@@ -407,3 +415,452 @@ def test_missing_kubectl_fails_visibly(tmp_path):
         KubernetesJobRunner(kubectl=str(tmp_path / "absent")).submit(SPEC)
     with pytest.raises(ValueError, match="namespace"):
         KubernetesJobRunner(namespace="../other")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux GPU lease coordination")
+def test_graph_gpu_probe_queue_stop_release_and_cold_reconciliation(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from ergora.agents import job_tool
+    from ergora.autopilot import _store, benchmark, tool_nodes
+    from ergora.runtime import gpu_pool
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    state = SimpleNamespace(root=tmp_path, project=lambda _: {"revision": 2, "repo": str(repo)})
+    with fake_pool(tmp_path / "pool", count=1) as (pool, config, _):
+        selection = {"configuration": config, "session_id": pool.session["session_id"], "runtime_sha256": gpu_pool.runtime_source_sha256(),
+                     "ordered_device_uuids": config["device_uuids"]}
+        parent = uuid4().hex
+        run_id = uuid4().hex
+        directory = _store.run_dir(state, run_id, create=True)
+        probe = {"command": [sys.executable], "timeout_seconds": 30, "gpu_count": 1,
+                 "authority": "exploratory", "isolation": "isolated_env", "trusted_host_command": True,
+                 "gpu_pool_selection": selection,
+                 "executable_sha256": hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest(),
+                 "declared_outputs": [{"name": "trace", "rel_path": "trace", "media_type": "text/plain", "max_bytes": 128},
+                                      {"name": "idx", "rel_path": "idx", "media_type": "text/plain", "max_bytes": 8}],
+                 "derived_index": {"source": "trace", "index": "idx", "indexer_id": "fixture", "indexer_version": "1"}}
+        entry = {"node": "root/diagnosis", "role": "diagnosis", "round": 3, "agent_run_id": parent,
+                 "window_deadline": time.monotonic() + 60, "probe_request": probe}
+        run = {"kind": "autopilot-run", "schema_version": 1, "run_id": run_id, "project": "sample",
+               "project_revision": 2, "round": 3, "status": "running", "in_flight_leaves": [entry],
+               "config": {"budget": {"wall_seconds": 60}}, "admission": {"tool_clock": tool_nodes.grant_clock(60)}}
+        _store.save_run_state(directory, run)
+        stop_run, stop_queue = threading.Event(), threading.Event()
+        pid_file = repo / "pid"
+        code = ("import pathlib,subprocess,sys,time;"
+                "p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'],start_new_session=True);"
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid));time.sleep(60)")
+        def submit(op, args, stop):
+            return tool_nodes.submit_exploratory_probe(state, run_id, parent, ["-c", args], operation_id=op,
+                                                     stop_requested=stop.is_set, deadline=time.monotonic() + 30)
+
+        def wait_until(check):
+            deadline = time.monotonic() + 10
+            while not check() and time.monotonic() < deadline:
+                time.sleep(.04)
+            assert check()
+
+        with pytest.raises(ValueError, match="live diagnosis"):
+            tool_nodes.submit_exploratory_probe(state, run_id, uuid4().hex, [], operation_id=uuid4().hex,
+                                                stop_requested=lambda: False, deadline=time.monotonic() + 300)
+        _store.save_run_state(directory, {**run, "in_flight_leaves": [{**entry, "window_deadline": time.monotonic() - 1}]})
+        with pytest.raises(ValueError, match="deadline expired"):
+            submit(uuid4().hex, "", stop_run)
+        _store.save_run_state(directory, run)
+        with ThreadPoolExecutor(2) as workers:
+            running = workers.submit(submit, uuid4().hex, code, stop_run)
+            try:
+                wait_until(pid_file.exists)
+                queued = workers.submit(submit, uuid4().hex, "raise RuntimeError('must stay queued')", stop_queue)
+                wait_until(lambda: any(x["state"] == "pending" for x in pool.inspect()["requests"]))
+                stop_queue.set()
+                assert queued.result(timeout=10)["status"] == "cancelled"
+            finally:
+                stop_queue.set()
+                _store.write_stop_flag(directory, run_id, "operator stop")
+            assert running.result(timeout=10)["status"] == "cancelled"
+            assert not Path("/proc", pid_file.read_text()).exists()
+        with pytest.raises(ValueError, match="live diagnosis"):
+            submit(uuid4().hex, "", stop_run)
+        # Subsequent probes belong to a new live run. The original remains fenced.
+        run_id, parent = uuid4().hex, uuid4().hex
+        directory = _store.run_dir(state, run_id, create=True)
+        _store.save_run_state(directory, {**run, "run_id": run_id, "in_flight_leaves": [{**entry, "agent_run_id": parent}]})
+        unsent_op = uuid4().hex
+        unsent_folder = state.root / "graph-jobs" / unsent_op
+        early = tool_nodes.submit_exploratory_probe(state, run_id, parent, ["-c", "raise AssertionError()"],
+                 operation_id=unsent_op, stop_requested=lambda: any(unsent_folder.glob("*/gpu-request.json")),
+                 deadline=time.monotonic() + 10)
+        assert early["status"] == "cancelled" and early["gpu_release"]["status"] == "not_requested"
+        assert len(pool.inspect()["requests"]) == 2
+        op = uuid4().hex
+        grant_for_score = {"baseline": "1"*64, "workload": "2"*64, "oracle": "3"*64, "unit": "samples",
+                           "constraints": {"devices": "one"}, "seed": "4"*64, "candidates": ["4"*64],
+                           "min_relative_improvement": .01}
+        rule = {"benchmark": grant_for_score, "metric": "rate", "target": 120, "comparison": "at_least"}
+        params = benchmark.data_argument(rule, None)
+        trial = {"parameters": params, "authority": "official", "disposition": "measured", "quality_passed": True,
+                 "paired_samples": [[100, 105]] * 8, "block_ids": list(range(8)), "profiled": False,
+                 "interleaved": True, "window_sha256": "5"*64}
+        args = ("import json,os,pathlib;pathlib.Path('idx').write_text('index');"
+                "pathlib.Path('trace').write_text(os.environ['CUDA_VISIBLE_DEVICES']);"
+                f"print(json.dumps({trial!r}))")
+        terminal_result = submit(op, args, threading.Event())
+        assert terminal_result["authority"] == "exploratory"
+        folder = state.root / "graph-jobs" / op
+        identity = json.loads((folder / "intent.json").read_bytes())
+        req = {k: v for k, v in identity["intent"].items() if k not in ("working_directory", "provider")}
+        output = job_tool.observe(state, identity, req)["result"]
+        assert json.loads((folder / "submit-attempt.json").read_bytes())["authority"] == output["authority"] == "exploratory"
+        trace = output["artifact_handles"]["trace"]
+        assert trace["provenance"]["parent_operation_id"] == parent
+        assert trace["derived_index"]["index_handle"]["provenance"]["authority"] == "exploratory"
+        assert trace["sha256"] == hashlib.sha256(config["device_uuids"][0].encode()).hexdigest()
+        record = {**identity, "binding": {"intent": identity["intent"]}, "parameters": params}
+        record["binding"]["capability"] = "job.local"
+        with pytest.raises(ValueError, match="official"):
+            tool_nodes._verify_benchmark_result(state, record, output, folder)
+        measured = benchmark.measurement(record, output)
+        proposal = {"candidate": grant_for_score["seed"]}
+        review = benchmark.RoundReview(proposal, {**proposal, "metrics": {"rate": 105}}, True)
+        verdict = benchmark.verdict(rule, 1, None, measured, review)
+        assert verdict["reason"] == "exploratory_rejected" and verdict["current_best"] is None
+        with pytest.raises(ValueError, match="authority"):
+            benchmark.measurement(record, {**output, "authority": "official"})
+        # Remove an original proof after successful publication. A cold reader must not reissue the lease.
+        request, = folder.rglob("gpu-request.json")
+        lease_id = json.loads(request.read_bytes())["lease_id"]
+        guard = request.with_name("gpu-guard.json")
+        before = guard.read_bytes()
+        guard.write_text(json.dumps({**json.loads(before), "resource": None}))
+        assert job_tool.reconcile(state, identity, req) == {"native_status": "unknown"}
+        guard.write_bytes(before)
+        (pool.proof_directory(lease_id) / "stopped.json").unlink()
+        assert job_tool.reconcile(state, identity, req) == {"native_status": "unknown"}
+        assert len(pool.inspect()["requests"]) == 3
+
+
+@pytest.mark.parametrize("pending", [0, 1])
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux physical GPU inventory")
+def test_graph_gpu_admission_rejects_mig_inventory(tmp_path, pending):
+    from types import SimpleNamespace
+
+    from ergora.agents import job_tool
+    from ergora.runtime import gpu_pool
+
+    setup = "rows=json.loads(inventory_path.read_text());rows[0]['mig_mode']=" + repr(
+        {"status": "available", "current": 1 - pending, "pending": pending}) + ";inventory_path.write_text(json.dumps(rows))"
+    with fake_pool(tmp_path / "pool", count=1, _setup=setup) as (pool, config, _):
+        state = SimpleNamespace(project=lambda _: {"revision": 1, "repo": str(tmp_path)})
+        req = {"command": ["unused"], "timeout_seconds": 5, "gpu_count": 1, "gpu_pool_selection": {
+            "session_id": pool.session["session_id"], "runtime_sha256": gpu_pool.runtime_source_sha256(),
+            "configuration": config, "ordered_device_uuids": config["device_uuids"]}}
+        with pytest.raises(ValueError, match="MIG"):
+            job_tool.prepare("local", state, "sample", 1, req)
+        assert pool.inspect()["requests"] == []
+
+
+def test_kubernetes_declared_output_needs_uid_scoped_export(tmp_path):
+    from ergora.runtime.jobs.contract import DeclaredOutput
+
+    spec = replace(SPEC, image="example/worker@sha256:" + "a" * 64, command=("capture",),
+                   declared_outputs=(DeclaredOutput("trace", "out.bin", "application/octet-stream", 128),))
+    with pytest.raises(ValueError, match="shared export"):
+        render_manifest(spec)
+    spec = replace(spec, shared_export={"claim": "outputs", "host_root": str(tmp_path)})
+    with pytest.raises(ValueError, match="zero retries"):
+        render_manifest(spec)
+    pod = render_manifest(replace(spec, backoff_limit=0))["spec"]["template"]["spec"]
+    container, = pod["containers"]
+    assert pod["volumes"][0]["persistentVolumeClaim"] == {"claimName": "outputs"}
+    assert container["volumeMounts"][0]["subPathExpr"] == "$(JOB_UID)"
+    assert "controller-uid" in container["env"][0]["valueFrom"]["fieldRef"]["fieldPath"]
+    assert container["resources"]["requests"] == {"nvidia.com/gpu": "2"}
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux isolation profiles")
+def test_blackbox_isolation_probes_only_authorized_profiles(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ergora.runtime.jobs import local_worker
+
+    spec = JobSpec("run", "job", (sys.executable, "-c", "pass"), 10, kind="blackbox_node/v1",
+                   executable_sha256=hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest())
+    monkeypatch.setattr(local_worker.landlock, "probe_landlock", lambda: SimpleNamespace(supported=True, handled_access_fs=0x1fff))
+    calls = []
+    monkeypatch.setattr(local_worker, "_profile_runs", lambda prefix, *args: calls.append(prefix) or False)
+    which = local_worker.shutil.which
+    monkeypatch.setattr(local_worker.shutil, "which", lambda cmd, *a, **kw: "/usr/bin/bwrap" if cmd == "bwrap" else which(cmd, *a, **kw))
+    with pytest.raises(ValueError, match="trusted host"):
+        replace(spec, isolation="isolated_env")
+    for mode in (None, "isolated_env", "auto_bwrap_or_fallback", "landlock"):
+        calls.clear()
+        folder = tmp_path / str(mode)
+        folder.mkdir()
+        args = replace(spec, isolation=mode, trusted_host_command=mode == "isolated_env"), folder, tmp_path, (), time.monotonic() + 10
+        if mode == "isolated_env":
+            local_worker.blackbox_command(*args)
+            controls = json.loads((folder / "isolation.json").read_bytes())
+            assert controls["effective_isolation"] == mode and controls["confinement_enforced"] is False
+        else:
+            with pytest.raises(ValueError, match="confinement"):
+                local_worker.blackbox_command(*args)
+            assert not (folder / "isolation.json").exists()
+        assert len(calls) == int(mode in (None, "auto_bwrap_or_fallback"))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux isolation profiles")
+def test_blackbox_pinned_executable_probes_memfd_exec_and_falls_back_to_landlock(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ergora.runtime.jobs import local_worker
+
+    digest = hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()
+    spec = JobSpec("run", "job", (sys.executable, "-I", "-c", "pass"), 10, kind="blackbox_node/v1",
+                   executable_sha256=digest)
+    monkeypatch.setattr(local_worker.landlock, "probe_landlock",
+                        lambda: SimpleNamespace(supported=True, abi_version=4, handled_access_fs=0x7FFF))
+    which = local_worker.shutil.which
+    monkeypatch.setattr(local_worker.shutil, "which",
+                        lambda cmd, *a, **kw: "/usr/bin/bwrap" if cmd == "bwrap" else which(cmd, *a, **kw))
+    probes = []
+
+    def fake_probe(prefix, cwd, env, deadline, probe_argv=("/bin/true",)):
+        probes.append((prefix[0], probe_argv))
+        return prefix[0] != "/usr/bin/bwrap"
+
+    monkeypatch.setattr(local_worker, "_profile_runs", fake_probe)
+    folder = tmp_path / "fallback"
+    folder.mkdir()
+    command, _, _ = local_worker.blackbox_command(spec, folder, tmp_path, (), time.monotonic() + 10)
+    controls = json.loads((folder / "isolation.json").read_bytes())
+    assert controls["effective_isolation"] == "landlock" and controls["confinement_enforced"] is True
+    assert len(probes) == 2 and probes[0][0] == "/usr/bin/bwrap" and probes[1][0] == sys.executable
+    assert all(argv[3] == local_worker._PINNED_LINUX and argv[4] == digest for _, argv in probes)
+    assert command[2] == local_worker.landlock.__file__
+
+
+@pytest.mark.parametrize("interrupted_file", ["output.json", "terminal.json"])
+def test_kubernetes_export_admission_and_recovery_after_original_job_disappears(tmp_path, monkeypatch, interrupted_file):
+    from types import SimpleNamespace
+
+    from ergora.agents import job_tool
+
+    root = tmp_path / "mount"
+    state = SimpleNamespace(root=tmp_path, project=lambda _: {"revision": 1})
+    req = {"kind": "blackbox_node/v1", "command": ["capture", "price $5"], "timeout_seconds": 7, "gpu_count": 2,
+           "namespace": "work", "context": "cluster-a", "image": "example/worker@sha256:" + "a"*64,
+           "declared_outputs": [{"name": "profile", "rel_path": "report", "media_type": "application/octet-stream", "max_bytes": 64}],
+           "shared_export": {"claim": "outputs", "host_root": str(root)}}
+    server = Kubectl()
+    monkeypatch.setattr(job_tool.shutil, "which", lambda name: name)
+    with pytest.raises((FileNotFoundError, ValueError)):
+        job_tool.prepare("k8s", state, "sample", 1, req)
+    root.mkdir()
+    op = "a"*32
+    for argument in ("$(HOME)", "$$"):
+        with pytest.raises(ValueError, match="kubelet expansion"):
+            job_tool.prepare("k8s", state, "sample", 1, {**req, "command": ["capture", argument]})
+    identity = {"project": "sample", "project_revision": 1, "operation_id": op,
+                "intent": job_tool.prepare("k8s", state, "sample", 1, req)}
+    def run_api(argv, **kwargs):
+        if "get" in argv and "job" in argv and server.job:
+            server.job["status"] = {"conditions": [{"type": "Complete", "status": "True"}]}
+        return server.run(["stub-kubectl", *argv[1:]], **kwargs)
+    monkeypatch.setattr(subprocess, "run", run_api)
+    for uid in ("original-uid", "foreign-uid"):
+        (root / uid).mkdir()
+        (root / uid / "report").write_bytes(uid.encode())
+    folder = tmp_path / "graph-jobs" / op
+    write = job_tool.write_immutable_record
+    def lose_terminal(path, value):
+        if path == folder / interrupted_file:
+            raise OSError("Terminal publication interrupted")
+        write(path, value)
+    with monkeypatch.context() as m:
+        m.setattr(job_tool, "write_immutable_record", lose_terminal)
+        with pytest.raises(OSError, match="interrupted"):
+            job_tool.run(state, identity, 10, lambda: False, deadline=time.monotonic() + 10)
+    if interrupted_file == "output.json":
+        assert not (folder / "output.json").exists()
+    (root / "original-uid" / "report").unlink()
+    server.job = None
+    calls = len(server.calls)
+    if interrupted_file == "output.json":
+        receipt_path = folder / "published/original-uid/receipt.json"
+        original = receipt_path.read_bytes()
+        receipt = json.loads(original)
+        receipt["output"]["artifacts"] = {}
+        receipt_path.write_text(json.dumps(receipt))
+        with pytest.raises(ValueError, match="output digest"):
+            job_tool.reconcile(state, identity, req)
+        receipt_path.write_bytes(original)
+    output = job_tool.reconcile(state, identity, req)["result"]
+    assert job_tool.reconcile(state, identity, req)["result"] == output
+    assert len(server.calls) == calls
+    handle = output["artifact_handles"]["profile"]
+    assert handle["sha256"] == hashlib.sha256(b"original-uid").hexdigest()
+    assert handle["provenance"]["job_uid"] == "original-uid"
+    assert handle["provenance"]["verifier_sha256"] == output["verifier_sha256"] == "a" * 64
+    pod_digest = output["artifacts"]["pods.json"]["sha256"]
+    snapshot = folder / f"pods-{pod_digest}.json"
+    if interrupted_file == "output.json":
+        snapshot.unlink()
+    else:
+        snapshot.write_bytes(b"{}")
+    with pytest.raises(ValueError, match="receipt (is missing|changed)"):
+        job_tool.reconcile(state, identity, req)
+
+
+@pytest.mark.parametrize(("path", "value"), [
+    (("status", "containerStatuses", 0, "imageID"), "worker@sha256:" + "b" * 64),
+    (("status", "containerStatuses", 0, "imageID"), None),
+    (("status", "containerStatuses", 0, "state", "terminated", "exitCode"), 1),
+    (("status", "phase"), "Running"),
+    (("spec", "containers", 0, "image"), "other"),
+    (("spec", "containers", 0, "command"), ["other"]),
+    (("spec", "containers", 0, "args"), ["other"]),
+    (("spec", "containers"), [{"name": "sidecar", "image": "helper"}]),
+    (("spec", "initContainers"), [{"name": "init"}]),
+    (("spec", "ephemeralContainers"), [{"name": "debug"}]),
+])
+def test_kubernetes_blackbox_rejects_unverified_pod(tmp_path, monkeypatch, path, value):
+    from types import SimpleNamespace
+
+    from ergora.agents import job_tool
+
+    state = SimpleNamespace(root=tmp_path, project=lambda _: {"revision": 1})
+    server = Kubectl()
+    image = "worker@sha256:" + "a" * 64
+    request = {"kind": "blackbox_node/v1", "command": ["verify"], "timeout_seconds": 10, "image": image,
+               "namespace": "work", "context": "cluster-a"}
+    monkeypatch.setattr(job_tool.shutil, "which", lambda name: name)
+    identity = {"project": "sample", "project_revision": 1, "operation_id": "c" * 32,
+                "intent": job_tool.prepare("k8s", state, "sample", 1, request)}
+
+    def run_api(argv, **kwargs):
+        response = server.run(["stub-kubectl", *argv[1:]], **kwargs)
+        if "create" in argv:
+            server.job["status"] = {"conditions": [{"type": "Complete", "status": "True"}]}
+            field = server.pod
+            for key in path[:-1]:
+                field = field[key]
+            if value is None:
+                del field[path[-1]]
+            elif path == ("spec", "containers"):
+                field["containers"].extend(value)
+            else:
+                field[path[-1]] = value
+        return response
+
+    monkeypatch.setattr(subprocess, "run", run_api)
+    with pytest.raises(ValueError, match="Pod"):
+        job_tool.run(state, identity, 10, lambda: False, deadline=time.monotonic() + 10)
+    folder = tmp_path / "graph-jobs" / identity["operation_id"]
+    assert not (folder / "output.json").exists() and not (folder / "terminal.json").exists()
+
+
+@pytest.mark.parametrize("key", ["kind", "authority"])
+def test_explicit_null_contract_does_not_dispatch_an_ordinary_job(tmp_path, key):
+    from types import SimpleNamespace
+
+    from ergora.agents import job_tool
+
+    state = SimpleNamespace(project=lambda _: {"revision": 1, "repo": str(tmp_path)})
+    with pytest.raises(ValueError, match="black-box"):
+        job_tool.prepare("local", state, "sample", 1, {"command": ["unused"], "timeout_seconds": 7, key: None})
+
+
+def test_official_local_job_requires_executable_pin_before_dispatch(tmp_path):
+    from types import SimpleNamespace
+
+    from ergora.agents import job_tool
+
+    state = SimpleNamespace(project=lambda _: {"repo": str(tmp_path), "revision": 1})
+    for options in ({}, {"driver_sha256": "a" * 64}):
+        with pytest.raises(ValueError, match="executable_sha256"):
+            job_tool.prepare("local", state, "sample", 1, {
+                "command": ["unused"], "timeout_seconds": 2, "authority": "official", **options})
+
+
+@pytest.mark.parametrize("names, paths", [
+    (["NUL.txt"], ["out"]), (["report."], ["out"]), (["a"], ["aux/data"]), (["a"], ["out."]),
+    (["Trace", "TRACE"], ["one", "two"]), (["one", "two"], ["data/Trace", "DATA/trace"]),
+])
+def test_declared_outputs_reject_portable_aliases(names, paths):
+    from ergora.runtime.jobs.contract import DeclaredOutput
+
+    with pytest.raises(ValueError):
+        outputs = tuple(DeclaredOutput(name, path, "text/plain", 64) for name, path in zip(names, paths, strict=True))
+        replace(SPEC, declared_outputs=outputs)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux filesystem confinement")
+def test_required_confinement_protects_host_file_or_refuses_launch(tmp_path):
+    from ergora.runtime.jobs.contract import resource_name
+
+    host = tmp_path / "owner-record"
+    host.write_text("original")
+    code = f"""import errno
+from pathlib import Path
+try:
+    Path({str(host)!r}).write_text('changed')
+except OSError as exc:
+    if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+        raise
+Path('private-output').touch()
+"""
+    runner = get_job_runner("local", directory=tmp_path / "jobs")
+    spec = JobSpec("run", "confined", (sys.executable, "-I", "-c", code), 15, kind="blackbox_node/v1",
+                   executable_sha256=hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest())
+    root = tmp_path / "jobs" / resource_name(spec.run_id, spec.job_id)
+    try:
+        handle = runner.submit(spec)
+    except ValueError as exc:
+        assert "confinement could not be enforced" in str(exc)
+        assert not (root / "handle.json").exists()
+    else:
+        observation = terminal(runner, handle)
+        controls = json.loads((root / "isolation.json").read_bytes())
+        stderr = (root / "output" / "stderr.txt").read_text(encoding="utf-8", errors="replace")[-4096:]
+        assert observation.state == "succeeded", (observation, controls, stderr)
+        assert controls["confinement_enforced"] is True and controls["effective_isolation"] in {"bwrap", "landlock"}
+        assert (root / "declared-outputs/private-output").is_file()
+    assert host.read_text() == "original"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Local native executable format")
+def test_pinned_script_requires_an_explicit_interpreter(tmp_path):
+    script = tmp_path / "script"
+    script.write_bytes(b"#!/bin/sh\nexit 0\n")
+    script.chmod(0o755)
+    runner = get_job_runner("local", directory=tmp_path / "jobs")
+    spec = JobSpec("run", "script", (str(script),), 5, trusted_host_command=True, isolation="isolated_env",
+                   executable_sha256=hashlib.sha256(script.read_bytes()).hexdigest())
+    with pytest.raises(ValueError, match="native image"):
+        runner.submit(spec)
+    assert not list((tmp_path / "jobs").rglob("handle.json"))
+
+
+def test_stop_fences_private_driver_copy_before_payload(tmp_path):
+    from ergora.runtime.jobs.contract import JobPreparationStopped
+
+    driver = tmp_path / "large-driver"
+    with driver.open("wb") as stream:
+        stream.truncate(4 << 20)
+    observed = []
+    def stop():
+        observed.append(True)
+        return len(observed) >= 3
+    runner = get_job_runner("local", directory=tmp_path / "jobs", stop_requested=stop)
+    spec = JobSpec("run", "job", (sys.executable, str(driver)), 15, driver_sha256="a"*64, driver_arg=1,
+                   executable_sha256=hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest())
+    with pytest.raises(JobPreparationStopped):
+        runner.submit(spec)
+    partial, = (tmp_path / "jobs").glob("*/driver/large-driver")
+    assert partial.stat().st_size < driver.stat().st_size
+    assert not list((tmp_path / "jobs").rglob("handle.json"))

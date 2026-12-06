@@ -41,12 +41,10 @@ The default profile is `control`. From the source directory, run `bash scripts/i
 |Profile|Installed SDKs|Additional setup|
 |---|---|---|
 |`control`|Web console|The selected Agent CLI and authentication; local projects can start with SQLite and manual operations|
-|`development`|Web, Temporal|SDK for workflows using Temporal|
-|`research`|Web, Temporal, GEPA|Evaluators and proposers. Provision GPU tools for the selected workload.|
+|`development`|Web console|Selected development tools and credentials|
+|`research`|Web console|Trusted evaluators. Provision GPU tools for the selected workload.|
 
 After installation, run `ergora tools profiles` to view recipes from the same source; the local API is `GET /api/installation-profiles`. These descriptions are installation recipes. Check `ergora tools check PROJECT` and task acceptance separately for actual status. Installation profiles do not start services, log into models or run training. An installed SDK does not establish service connectivity, tool authentication or validated results.
-
-The existing `--with-gepa` and `--with-temporal` options remain available and add dependencies to the selected profile as a set, for example `bash scripts/install.sh --profile development --with-gepa`. Rerun the installer in the same directory to upgrade or add packages; switching back to a smaller profile does not automatically uninstall SDKs. If a source feature has not been released, first switch to the feature branch supplied by the maintainer.
 
 ### Prepare offline dependencies
 
@@ -55,7 +53,7 @@ In a connected environment, prepare all build/runtime wheels for the target OS, 
 ```bash
 mkdir -p "$HOME/.local/share/ergora-tools/wheels"
 python3 -m pip wheel --wheel-dir "$HOME/.local/share/ergora-tools/wheels" \
-  '.[web,temporal,gepa]' setuptools wheel
+  '.[web]' setuptools wheel
 PIP_NO_INDEX=1 PIP_FIND_LINKS="$HOME/.local/share/ergora-tools/wheels" \
   bash scripts/install.sh --profile research
 ```

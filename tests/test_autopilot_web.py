@@ -220,6 +220,11 @@ def test_autopilot_run_lifecycle_events_checkpoint_and_stop(autopilot_console):
     assert run["initial_context"]["goal"] == "Check training step latency"
     assert isinstance(run["events"], list) and any(ev.get("event") == "run_started" for ev in run["events"])
 
+    retry = client.post(f"/api/autopilot/runs/{run_id}/advance", json={"retry_failed": True})
+    assert retry.status_code == 400 and "expected 'failed'" in retry.json()["error"]
+    assert client.get(f"/api/autopilot/runs/{run_id}").json()["events"] == run["events"]
+    assert client.post(f"/api/autopilot/runs/{run_id}/advance", json={"retry_failed": "yes"}).status_code == 422
+
     # Also test starting from inline YAML content
     inline_started = client.post(
         "/api/autopilot/runs",
@@ -512,6 +517,9 @@ def test_autopilot_supervisor_chat_and_sessions_round_trip(autopilot_console):
     assert d3["pending_decision"]["short_node"] == "flow/map"
     assert "flow/map" in d3["reply"]
 
+    late = client.post("/api/autopilot/chat", json={"session_id": session_id, "message": "yes"})
+    assert late.status_code == 409 and d3["pending_decision"]["decision_id"] in late.json()["error"]
+
     # Mid-flight checkpoint command via Chinese Supervisor chat
     t4 = client.post("/api/autopilot/chat", json={"session_id": session_id, "message": "暂停 kernel/assess"})
     assert t4.status_code == 200, t4.text
@@ -571,7 +579,7 @@ def test_autopilot_cli_and_supervisor_status_summarize_recorded_handoffs(autopil
     assert cli.main([*prefix, "chat", "--run", run_id, "--message", "aproove", "--json"]) == 0
     guidance = json.loads(capsys.readouterr().out)
     assert guidance["intent"] == "guidance"
-    commands = ["help", "status", "profiles", "start", "advance", "approve", "revise", "abort", "stop", "checkpoint"]
+    commands = ["help", "status", "profiles", "start", "advance", "revise", "abort", "stop", "checkpoint"]
     assert guidance["suggested_actions"] == commands
     assert ", ".join(commands) in guidance["reply"]
 
@@ -2001,3 +2009,31 @@ def test_event_append_preserves_clean_boundaries_and_rejects_nonregular_paths(tm
         os.mkfifo(fifo)
         with pytest.raises((ValueError, OSError)):
             _events._write_event_line(fifo, b"{}\n")
+
+
+def test_cli_and_http_bind_the_same_present_start_overrides(autopilot_console, monkeypatch):
+    client, state, _ = autopilot_console
+    bound = []
+    bind = engine.bind_start_options
+
+    def capture(overrides, **defaults):
+        options = bind(overrides, **defaults)
+        bound.append(options)
+        return options
+
+    monkeypatch.setattr(engine, "bind_start_options", capture)
+    # Capture at the domain entry after both transports have parsed their real command/payload.
+    monkeypatch.setattr(engine, "start_run", lambda *args, **kwargs: {"status": "running", "run_id": "fixture"})
+    monkeypatch.setattr(engine, "read_recent_run_events", lambda *args, **kwargs: [])
+    command = ["--home", str(state.root), "workflow", "autopilot", "start", "--profile", "demo"]
+    assert cli.main([*command, "--mode", "text-only", "--max-concurrency", "3", "--inactivity-timeout", "17",
+                     "--leaf-skill", "root/review=evidence", "--human-gate", "final_accept"]) == 0
+    values = {"profile": "demo", "mode": "text-only", "max_concurrency": 3, "inactivity_timeout_seconds": 17,
+              "leaf_skills": {"root/review": ["evidence"]}, "human_gates": ["final_accept"]}
+    assert client.post("/api/autopilot/runs", json={**values, "advance": True}).status_code == 200
+    assert bound[0] == bound[1] and bound[0].auto_advance
+    assert client.post("/api/autopilot/runs", json={**values, "auto_accept": False}).status_code == 200
+    assert bound[-1].auto_accept is False and bound[-1].auto_advance is False
+    assert bound[0].auto_accept is None
+    assert cli.main([*command, "--no-advance"]) == 0 and not bound[-1].auto_advance
+    assert client.post("/api/autopilot/runs", json={**values, "evidence_files": ["local"]}).status_code == 422

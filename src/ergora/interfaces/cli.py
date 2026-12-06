@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 import errno
 import json
 import os
@@ -26,7 +25,6 @@ import ergora.definitions.workflows as workflow_definitions
 import ergora.improvement.evaluation as evaluation
 import ergora.improvement.kernel as kernel
 import ergora.improvement.memory as memory
-import ergora.improvement.optimization as optimization
 import ergora.improvement.research as research
 import ergora.improvement.skill_adoption as skills
 import ergora.interfaces.autopilot_cli as autopilot_cli
@@ -200,11 +198,11 @@ def _register_retrospective_document_parsers(operations) -> None:
 
 
 def _register_handoff_parser(commands) -> None:
-    handoff = commands.add_parser("handoff", help="Verify a portable evidence bundle")
+    handoff = commands.add_parser("handoff", help="Verify or read a portable Job handoff ZIP")
     operations = handoff.add_subparsers(dest="operation", required=True)
     for name in ("verify", "read"):
         operation = operations.add_parser(name)
-        operation.add_argument("path", type=Path)
+        operation.add_argument("path", type=Path, help="Job handoff ZIP file")
         operation.add_argument("--sha256", help="Independently obtained whole-packet SHA256")
         if name == "read":
             operation.add_argument("--selection", type=Path, help="JSON array of exact job_id/name pairs; omitted reads the complete index")
@@ -840,7 +838,7 @@ def _register_skill_parser(commands) -> None:
     skill = commands.add_parser("skill", help="Import, evaluate, adopt and roll back Agent Skills")
     skill.set_defaults(command="skill")
     operations = skill.add_subparsers(dest="operation", required=True)
-    for name in ("import", "list", "export", "adopt", "rollback", "optimize", "optimizations"):
+    for name in ("import", "list", "export", "adopt", "rollback"):
         operation = operations.add_parser(name)
         operation.add_argument("project")
         if name == "import":
@@ -858,13 +856,6 @@ def _register_skill_parser(commands) -> None:
         if name in ("adopt", "rollback"):
             operation.add_argument("--revision", type=int, required=True)
             operation.add_argument("--reason", required=True)
-        if name == "optimize":
-            operation.add_argument("--baseline", required=True)
-            operation.add_argument("--suite", required=True)
-            operation.add_argument("--objective", required=True)
-            operation.add_argument("--max-evaluations", type=int, default=20)
-            operation.add_argument("--max-proposals", type=int, default=5)
-            operation.add_argument("--timeout", type=int, default=300)
 
 
 def _register_evaluation_parser(commands) -> None:
@@ -886,10 +877,10 @@ def _register_evaluation_parser(commands) -> None:
 
 
 def _register_research_parser(commands) -> None:
-    sources = commands.add_parser("research", help="Bounded source snapshots and optional Temporal schedules")
+    sources = commands.add_parser("research", help="Bounded source snapshots and proposal review")
     sources.set_defaults(command="research")
     operations = sources.add_subparsers(dest="operation", required=True)
-    for name in ("run", "list", "show", "cancel", "proposal", "review", "schedule", "worker"):
+    for name in ("run", "list", "show", "cancel", "proposal", "review"):
         operation = operations.add_parser(name)
         operation.add_argument("project")
         if name == "run":
@@ -901,12 +892,7 @@ def _register_research_parser(commands) -> None:
             operation.add_argument("--status", choices=["reviewed", "dismissed"], required=True)
             operation.add_argument("--revision", type=int, required=True)
             operation.add_argument("--reason", required=True)
-        if name == "schedule":
-            operation.add_argument("action", choices=["create", "status", "pause", "resume", "trigger", "delete"])
-            operation.add_argument("name")
-            operation.add_argument("--url", action="append")
-            operation.add_argument("--interval", type=int, default=86400)
-        if name in ("run", "schedule"):
+        if name == "run":
             operation.add_argument("--max-bytes", type=int, default=1_000_000)
             operation.add_argument("--timeout", type=int, default=30)
             operation.add_argument("--allow-private", action="store_true")
@@ -1069,7 +1055,7 @@ def _handle_handoff(args) -> int:
     output = (handoff.verify(args.path, sha256=args.sha256) if args.operation == "verify" else
               handoff.evidence(args.path, definition_bundles.read_json(args.selection) if args.selection else None,
                                sha256=args.sha256))
-    return _emit(output)
+    return _emit({**output, "handoff_format": "job-zip"} if args.operation == "verify" else output)
 
 
 def _handle_retrospective_document(args) -> int:
@@ -1182,96 +1168,11 @@ def _observer_request(endpoint: str, data: dict) -> dict:
         connection.close()
 
 
-def _check_replay_ports(nodes, inputs, fixtures):
-    from ergora.agents.workflow_tools import root_input_port
-    from ergora.storage.assets import canonical_sha256
-
-    by_path = {n["path"]: n for n in nodes}
-    if not isinstance(inputs, dict) or set(inputs) != set(by_path["root"]["inputs"]):
-        raise ValueError("Replay inputs differ from the complete workflow ports")
-    shell_scopes = set()
-    for path, fixture in fixtures.items():
-        node = by_path[path]
-        port = root_input_port(node, by_path, "request")
-        if port not in inputs or canonical_sha256(inputs[port]) != fixture["request_sha256"]:
-            raise ValueError(f"Replay inputs differ from the original tool request at {path}")
-        while node:
-            shell_scopes.add(node["path"])
-            node = by_path.get(node["parent"])
-    for node in nodes:
-        permissions = node["permissions"]
-        scope = node["parent"] if node["kind"] == "join" else node["path"]
-        if (node["kind"] not in {"agent", "workflow", "join", "tool"} or node.get("required_flow_map")
-                or permissions["write"] or permissions["network"] or (permissions["shell"] and scope not in shell_scopes)):
-            raise ValueError("This graph requires capabilities outside data-only replay")
-
-
 def _replay_workflow_case(manifest, case, directory, budget, limits):
-    from ergora.agents import graphs
-    from ergora.autopilot import observer_input
-    from ergora.storage.assets import canonical_sha256
+    from ergora.agents import replay
 
-    composition = manifest["composition"]
-    limit = limits["max_prompt_bytes"]
-    inputs = case.get("ports", {"task": case["task"]})
-    fixtures = limits["tool_results"]
-    _check_replay_ports(composition["instances"], inputs, fixtures)
-    tool_dependencies = observer_input.replay_tool_dependencies(composition) if fixtures else {}
-    directory.mkdir()
-    leaves = {}
-    tools = {}
-
-    class Replay(graphs._GraphRun):
-        def dispatch_tool(self, executor, node):
-            path = node["path"]
-            fixture = fixtures[path]
-            result = fixture["result"]
-            self.result_bytes += len(graphs._bounded_json(result, self.result_limit - self.result_bytes))
-            self.completed[path] = {"result": result}
-            tools[path] = {"attempt": fixture["attempt"], "result_sha256": canonical_sha256(result)}
-
-        def dispatch_leaf(self, executor, node, task):
-            path = node["path"]
-            evidence = {dep: self.completed[dep]["result"] for dep in tool_dependencies.get(path, ())}
-            if evidence:
-                task = {"task": task, "tool_results": evidence}
-            task_bytes = graphs._bounded_json(task, limit)
-            request, prompt = workflow_definitions.compile_input(
-                composition, path, task_bytes, limit, input_origin="workflow-port",
-                shared_task_bytes=len(task_bytes), leaf_scope_note=self.leaf_inputs.scoped)
-            schema = graphs._leaf_result_schema(node)
-            allowance = budget.reserve(limits["max_leaf_tokens"])
-            def invoke():
-                self.check_active()
-                result = allowance.invoke(lambda data: _observer_request(limits["endpoint"], data), {
-                    "operation": "replay-leaf", "agent": node["ref"], "instance": path,
-                    "prompt": prompt.decode(), "response_schema": schema,
-                    **({"model_revision": limits["model_revision"]} if "model_revision" in limits else {})})
-                agent_definitions.validate_result(result, schema)
-                return result, allowance.tokens
-            future = executor.submit(invoke)
-            self.active_slots.update(scope["path"] for scope in node["concurrency_scopes"])
-            self.running[future] = {"instance": path, "request": request, "status": "attempted"}
-            if "model_revision" in limits:
-                self.running[future]["paired_receipt"] = {"prompt": prompt.decode(), "model_revision": limits["model_revision"]}
-
-        def finish_leaf(self, future, attempt):
-            result, unused = future.result()
-            budget.tokens += unused
-            self.result_bytes += len(graphs._bounded_json(result, self.result_limit - self.result_bytes))
-            request = attempt["request"]
-            leaves[attempt["instance"]] = {
-                "prompt_bytes": request["prompt_bytes"], "prompt_sha256": request["prompt_sha256"],
-                "result": result, "tokens": limits["max_leaf_tokens"] - unused, "result_sha256": canonical_sha256(result),
-                **attempt.get("paired_receipt", {})}
-            return {"result": result}
-
-    receipt = {"manifest_digest": manifest["digest"], "max_prompt_bytes": limit, "render_policy": workflow_definitions.RENDER_POLICY_V3, "leaves": []}
-    graph = Replay(None, {}, composition, directory, receipt, budget.deadline, None, None, None)
-    outputs = graph.workflow(inputs, limits["max_concurrency"])
-    if outputs is None:
-        raise ValueError("Replay did not reach the complete workflow outputs")
-    return {"status": "completed", "outputs": outputs, "leaves": leaves, **({"tools": tools} if tools else {})}
+    return replay.run_case(manifest, case, directory, budget, limits,
+                           send=lambda data: _observer_request(limits["endpoint"], data))
 
 
 def _handle_retrospective_trial(args) -> int:
@@ -1371,15 +1272,9 @@ def _project_import_reference(state: State, args):
     return registrations.preview_import(state, specification, args.revision)
 
 
-def _enrich_model_catalog(catalog: dict) -> dict:
-    for tool, meta in catalog.items():
-        meta["invocation_modes"] = list(agent_backends.supported_modes(tool))
-    return catalog
-
-
 def _project_role_bindings(state: State, args):
     matrix = model_routing.role_matrix(state, args.id, template=args.template)
-    _enrich_model_catalog(matrix["model_catalog"])
+    agent_backends.enrich_model_catalog(matrix["model_catalog"])
     return matrix
 
 
@@ -1481,7 +1376,7 @@ def _handle_issue(args) -> int:
 
 def _tools_routing_profiles():
     payload = model_routing.routing_profiles()
-    _enrich_model_catalog(payload["model_catalog"])
+    agent_backends.enrich_model_catalog(payload["model_catalog"])
     return payload
 
 
@@ -1723,6 +1618,7 @@ def _handle_composition(args) -> int:
     }
     output = operations[args.operation]()
     failed = ((args.operation == "run-input" and output["status"] != "succeeded")
+              or (args.operation == "preview" and output.get("route_admission", {}).get("capability", {}).get("status") == "blocked")
               or (args.operation == "sync" and output["status"] == "missing"))
     return _emit(output, int(failed))
 
@@ -1832,17 +1728,12 @@ def _handle_skill(args) -> int:
     state = State(args.home)
     operations = {
         "import": lambda: skill_assets.import_bundle(state, args.project, args.directory, args.hypothesis),
-        "list": lambda: skill_assets.versions(state, args.project),
+        "list": lambda: {**skill_assets.versions(state, args.project), "available_shared_skills": workflow_definitions.bundled_skill_ids()},
         "export": lambda: skill_assets.export(state, args.project, args.digest, args.destination),
         "adopt": lambda: skills.adopt(state, args.project, args.baseline_run, args.candidate_run, args.revision, args.reason),
         "rollback": lambda: skill_assets.rollback(state, args.project, args.name, args.digest, args.revision, args.reason),
-        "optimizations": lambda: optimization.listing(state, args.project),
     }
-    if args.operation in operations:
-        return _emit(operations[args.operation]())
-    output = optimization.optimize(state, args.project, args.baseline, args.suite, args.objective,
-                                   args.max_evaluations, args.max_proposals, args.timeout)
-    return _emit(output, 0 if output["status"] == "succeeded" else 1)
+    return _emit(operations[args.operation]())
 
 
 def _handle_evaluation(args) -> int:
@@ -1859,27 +1750,6 @@ def _handle_evaluation(args) -> int:
     return _emit(output, 0 if output["status"] == "succeeded" else 1)
 
 
-def _handle_research_schedule(state: State, args) -> int:
-    try:
-        import ergora.improvement.scheduling as scheduling
-    except ModuleNotFoundError as error:
-        if error.name and error.name.startswith("temporalio"):
-            raise ValueError("Install ergora[temporal] before using persistent schedules") from error
-        raise
-    if args.operation == "worker":
-        asyncio.run(scheduling.serve(state, args.project))
-        return 0
-    if args.action == "create":
-        if not args.url:
-            raise ValueError("Schedule creation requires --url")
-        output = asyncio.run(scheduling.create(
-            state, args.project, args.name, args.url, args.interval,
-            args.max_bytes, args.timeout, args.allow_private))
-    else:
-        output = asyncio.run(scheduling.control(state, args.project, args.name, args.action))
-    return _emit(output)
-
-
 def _handle_research(args) -> int:
     state = State(args.home)
     if args.operation == "run":
@@ -1892,9 +1762,7 @@ def _handle_research(args) -> int:
         "proposal": lambda: research.proposal(state, args.project, args.id),
         "review": lambda: research.review(state, args.project, args.id, args.status, args.revision, args.reason),
     }
-    if args.operation in operations:
-        return _emit(operations[args.operation]())
-    return _handle_research_schedule(state, args)
+    return _emit(operations[args.operation]())
 
 
 _COMMAND_HANDLERS = {

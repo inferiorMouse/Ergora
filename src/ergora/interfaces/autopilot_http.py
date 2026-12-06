@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
@@ -13,23 +12,6 @@ from pydantic import ConfigDict, Field
 from ergora.autopilot import engine, profiles, supervisor
 from ergora.interfaces.http_models import Payload
 from ergora.storage.state import State
-
-_CONFLICT_RE = re.compile(
-    r"^(?:"
-    r"Stale or duplicate decision_id\b"
-    r"|Conflicting request for committed decision_id\b"
-    r"|Autopilot profile already exists: "
-    r"|Autopilot checkpoint expired for run [a-f0-9]{12,64}:"
-    r"|Autopilot run [a-f0-9]{12,64} ("
-    r"has no pending human decision\b"
-    r"|is currently advancing in another process$"
-    r"|is already terminal\b"
-    r"|already expired:"
-    r"|expired:"
-    r")"
-    r"|Cannot modify checkpoints on run [a-f0-9]{12,64}\b"
-    r")"
-)
 
 
 class AutopilotPayload(Payload):
@@ -50,6 +32,10 @@ class StartRunPayload(AutopilotPayload):
     content: str | None = Field(default=None, max_length=profiles.MAX_CONFIG_BYTES)
     format: Literal["yaml", "yml", "toml", "json"] = "yaml"
     goal: str | None = Field(default=None, max_length=16_384)
+    mode: Literal["text-only", "readonly-tools", "task-mcp"] | None = None
+    inactivity_timeout_seconds: int | None = Field(default=None, ge=1, le=86_400)
+    max_concurrency: int | None = Field(default=None, ge=profiles.MIN_MAX_CONCURRENCY, le=profiles.MAX_MAX_CONCURRENCY)
+    leaf_skills: dict[str, str | list[str]] | None = None
     human_gates: list[str] = Field(default_factory=list, max_length=128)
     auto_accept: bool | None = None
     wall_seconds: int | None = Field(default=None, ge=10, le=86_400)
@@ -61,7 +47,7 @@ class StartRunPayload(AutopilotPayload):
 
 
 class AdvanceRunPayload(AutopilotPayload):
-    pass
+    retry_failed: bool = False
 
 
 class DecideRunPayload(AutopilotPayload):
@@ -94,7 +80,7 @@ def _map_value_error(error: ValueError) -> JSONResponse:
     message = str(error)
     if isinstance(error, engine.AutopilotNotFoundError):
         return JSONResponse({"error": message}, status_code=404)
-    if _CONFLICT_RE.match(message):
+    if isinstance(error, engine.AutopilotConflictError | engine.AdvanceInProgress):
         return JSONResponse({"error": message}, status_code=409)
     return JSONResponse({"error": message}, status_code=400)
 
@@ -110,7 +96,7 @@ def _parse_inline_content(content: str, fmt: str) -> dict[str, Any]:
     raw_bytes = content.encode("utf-8")
     if len(raw_bytes) > profiles.MAX_CONFIG_BYTES:
         raise ValueError(f"Autopilot config exceeds {profiles.MAX_CONFIG_BYTES} byte limit")
-    return profiles.parse_config_bytes(raw_bytes, f".{fmt}", require_goal=False)
+    return profiles.config_document(raw_bytes, f".{fmt}")
 
 
 def _run_payload(state: State, run: dict[str, Any], *, event_limit: int = 100) -> dict[str, Any]:
@@ -149,17 +135,8 @@ def _start_run_action(state: State, body: StartRunPayload) -> dict[str, Any]:
         raw_config = _parse_inline_content(body.content, body.format)
     else:
         raw_config = body.config
-    options = engine.StartOptions(
-        goal=body.goal,
-        human_gates=tuple(body.human_gates),
-        auto_accept=body.auto_accept,
-        wall_seconds=body.wall_seconds,
-        max_rounds=body.max_rounds,
-        checkpoint_ttl_seconds=body.checkpoint_ttl_seconds,
-        allowed_tools=tuple(body.allowed_tools),
-        owner_receipts=body.owner_receipts,
-        auto_advance=body.advance,
-    )
+    overrides = body.model_dump(exclude_unset=True, exclude={"profile", "config", "content", "format", "advance"})
+    options = engine.bind_start_options(overrides, auto_advance=body.advance)
     run = engine.start_run(state, profile_name=profile_name, raw_config=raw_config, options=options)
     return _run_payload(state, run)
 
@@ -228,8 +205,8 @@ def _register_run_routes(router: APIRouter, state: State) -> None:
 
     @router.post("/api/autopilot/runs/{run_id}/advance")
     def advance_autopilot_run(run_id: str, body: AdvanceRunPayload | None = None):
-        _ = body
-        return _run_route(lambda: _run_payload(state, engine.advance_run(state, run_id)))
+        advance = engine.retry_failed_run if body and body.retry_failed else engine.advance_run
+        return _run_route(lambda: _run_payload(state, advance(state, run_id)))
 
     @router.post("/api/autopilot/runs/{run_id}/decide")
     def decide_autopilot_run(run_id: str, body: DecideRunPayload):

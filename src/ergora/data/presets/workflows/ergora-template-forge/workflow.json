@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-template-forge",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Read-only template authoring with a required adversarial review.",
   "resources": [
     {
@@ -14,7 +14,7 @@
       "id": "ergora-template-forge-skill",
       "kind": "skill",
       "path": "skills/ergora-template-forge",
-      "digest": "48f46b2c66574a916e192ba69295795a431c911db2886f14447c5c325a734a7c"
+      "digest": "5434d9189dc48fe72bfc1295ac6017f8c9891d03b6bc9656f57c715ce1c1e22b"
     }
   ],
   "permissions": {
@@ -51,8 +51,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-template-author",
-        "version": "1.0.0",
-        "digest": "31709c642106af879fd4dab30436056cbfaf90b1cc3efeb4d03c89e7251ff9e9"
+        "version": "1.0.1",
+        "digest": "bf02a9ac3ac3288abe83c344cbbfc939d35bde4c79704113c1f7227fe89ef5aa"
       },
       "role": "implementer",
       "depends_on": [],
@@ -76,8 +76,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-template-stress-auditor",
-        "version": "1.0.0",
-        "digest": "21b4d033e9b93a1e4b9014d6b9a9655e3ebdef28fdb82b39b6e4a1a13295288c"
+        "version": "1.0.1",
+        "digest": "d6e294f6cd2168dfc632f87ddbb648c993546f0b8592fb076409fbb28f1c3718"
       },
       "role": "reviewer",
       "review_requirement": "required",

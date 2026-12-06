@@ -41,12 +41,10 @@ python3 -m venv .venv
 |Profile|已安装的 SDK|额外准备|
 |---|---|---|
 |`control`|Web 控制台|所选 Agent CLI 与认证；本地项目可先使用 SQLite 与手动操作|
-|`development`|Web、Temporal|供使用 Temporal 的工作流调用的 SDK|
-|`research`|Web、Temporal、GEPA|评价器与提案器。按选定负载配置 GPU 工具。|
+|`development`|Web 控制台|所选开发工具与凭据|
+|`research`|Web 控制台|可信评价器。按选定负载配置 GPU 工具。|
 
 安装后运行 `ergora tools profiles` 查看同源配方（本地 API：`GET /api/installation-profiles`）。该描述仅是安装配方，实际状态需另行通过 `ergora tools check PROJECT` 与任务验收核查。安装 profile 不会启动服务、登录模型或运行训练；SDK 已安装不证明服务连通、工具已认证或结果已验证。
-
-原有的 `--with-gepa` 与 `--with-temporal` 选项继续可用，并以集合形式追加到所选 profile（如 `bash scripts/install.sh --profile development --with-gepa`）。在同一目录重跑安装器可升级或补充依赖；改回较小 profile 不会自动卸载已有 SDK。若某源码特性尚未发布，先切换到维护者提供的功能分支。
 
 ### 准备离线依赖
 
@@ -55,7 +53,7 @@ python3 -m venv .venv
 ```bash
 mkdir -p "$HOME/.local/share/ergora-tools/wheels"
 python3 -m pip wheel --wheel-dir "$HOME/.local/share/ergora-tools/wheels" \
-  '.[web,temporal,gepa]' setuptools wheel
+  '.[web]' setuptools wheel
 PIP_NO_INDEX=1 PIP_FIND_LINKS="$HOME/.local/share/ergora-tools/wheels" \
   bash scripts/install.sh --profile research
 ```

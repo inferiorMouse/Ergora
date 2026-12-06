@@ -28,17 +28,10 @@ class RoleBindingsApplyPayload(Payload):
     preview_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
-def enrich_model_catalog(catalog: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Attach each agent backend's exact declared invocation modes from backends.py."""
-    for tool, meta in catalog.items():
-        meta["invocation_modes"] = list(agent_backends.supported_modes(tool))
-    return catalog
-
-
 def enriched_routing_profiles() -> dict[str, Any]:
     """Return built-in routing profiles and model catalog enriched with verified backend modes."""
     payload = routing.routing_profiles()
-    enrich_model_catalog(payload["model_catalog"])
+    agent_backends.enrich_model_catalog(payload["model_catalog"])
     return payload
 
 
@@ -52,7 +45,7 @@ def build_routing_router(state: State) -> APIRouter:
     @router.get("/api/projects/{project_id}/role-bindings")
     def get_project_role_bindings(project_id: str, template: str | None = None):
         matrix = routing.role_matrix(state, project_id, template=template)
-        enrich_model_catalog(matrix["model_catalog"])
+        agent_backends.enrich_model_catalog(matrix["model_catalog"])
         return matrix
 
     @router.post("/api/projects/{project_id}/role-bindings/preview")

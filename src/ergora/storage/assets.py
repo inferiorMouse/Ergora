@@ -9,8 +9,10 @@ import os
 import stat
 import sys
 import tempfile
-from contextlib import closing
-from pathlib import Path, PurePosixPath
+import time
+import uuid
+from contextlib import ExitStack, closing, contextmanager, suppress
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from ergora.identity import canonical_json_bytes as canonical_json_bytes
@@ -78,13 +80,22 @@ def observation_bytes(value: Any, limit: int = INPUT_LIMIT) -> bytes:
         elif item is not None and type(item) not in (str, bool, int, float):
             raise ValueError('Configuration observations must be finite JSON values')
     try:
-        raw = json.dumps(value, sort_keys=True, ensure_ascii=False,
-                         separators=(',', ':'), allow_nan=False).encode('utf-8')
+        raw = canonical_json_bytes(value)
     except (ValueError, UnicodeError, RecursionError) as error:
         raise ValueError('Configuration observations must be finite bounded JSON') from error
     if len(raw) > limit:
         raise ValueError('Configuration observation exceeds its complete read capacity')
     return raw
+
+
+def relative_path(value: str, label: str = "Definition") -> Path:
+    path = PurePosixPath(value)
+    if (not path.parts or path.is_absolute() or PureWindowsPath(value).drive or
+            path.as_posix() != value or any(part in (".", "..") for part in path.parts) or
+            any(char in value for char in '\\:<>"|?*') or any(ord(char) < 32 for char in value) or
+            any(part.endswith((".", " ")) or PureWindowsPath(part).is_reserved() for part in path.parts)):
+        raise ValueError(f"{label} resource requires a portable relative path: {value!r}")
+    return Path(*path.parts)
 
 
 def relative_input_path(value: Any) -> str:
@@ -156,23 +167,59 @@ def fsync_directory(directory: Path, *, nofollow_ancestors: bool = False) -> Non
         os.close(descriptor)
 
 
+def _write_synced_bytes(descriptor: int, data: bytes, mode: int) -> None:
+    with os.fdopen(descriptor, 'wb') as stream:
+        if os.name != 'nt':
+            os.fchmod(stream.fileno(), mode)
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def write_exclusive_bytes_at(directory_fd: int, name: str, data: bytes) -> None:
+    """Publish private bytes without replacing a name or reopening a pinned POSIX directory."""
+    if not name or Path(name).name != name or name in ('.', '..'):
+        raise ValueError('Expected a single filename')
+    temporary = '.pending-' + uuid.uuid4().hex
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory_fd)
+    try:
+        _write_synced_bytes(descriptor, data, 0o600)
+        os.link(temporary, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd, follow_symlinks=False)
+        os.fsync(directory_fd)
+    finally:
+        os.unlink(temporary, dir_fd=directory_fd)
+
+
+def _retry_windows_sharing(operation, *, codes: tuple[int, ...] = (5, 32)):
+    if os.name != 'nt':
+        return operation()
+    for attempt in range(25):
+        try:
+            return operation()
+        except PermissionError as error:
+            if getattr(error, 'winerror', None) not in codes or attempt == 24:
+                raise
+            time.sleep(0.005 * (attempt + 1))
+    raise AssertionError('Unreachable')
+
+
 def write_atomic_bytes(path: Path, data: bytes, *, mode: int = 0o600, exclusive: bool = False) -> None:
     """Durably write bytes via a sibling temp file, fsync, atomic link/replace, and parent fsync."""
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix='.pending-')
     try:
-        with os.fdopen(descriptor, 'wb') as stream:
-            if os.name != 'nt':
-                os.fchmod(stream.fileno(), mode)
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
+        _write_synced_bytes(descriptor, data, mode)
         if exclusive:
-            os.link(temporary, path)
+            if os.name == 'nt':
+                # Windows MoveFileW fails with FileExistsError if destination exists and leaves no hardlink to unlink.
+                _retry_windows_sharing(lambda: os.rename(temporary, path))
+            else:
+                os.link(temporary, path)
         else:
-            os.replace(temporary, path)
+            _retry_windows_sharing(lambda: os.replace(temporary, path))
         fsync_directory(path.parent)
     finally:
-        Path(temporary).unlink(missing_ok=True)
+        if Path(temporary).exists():
+            _retry_windows_sharing(lambda: Path(temporary).unlink(missing_ok=True))
 
 
 def write_immutable_record(path: Path, value: object) -> None:
@@ -192,7 +239,7 @@ def write_atomic_text(path: Path, content: str, *, mode: int = 0o600, exclusive:
     write_atomic_bytes(path, content.encode('utf-8'), mode=mode, exclusive=exclusive)
 
 
-def open_windows_nofollow_fd(path: Path, *, share_write: bool, writable: bool = False) -> int:
+def open_windows_nofollow_fd(path: Path, *, share_write: bool, writable: bool = False, directory: bool = False) -> int:
     """Open the final Windows path without traversing a reparse point, then transfer it to the CRT."""
     if sys.platform != 'win32':
         raise OSError('Windows file opening requires Windows')
@@ -214,7 +261,11 @@ def open_windows_nofollow_fd(path: Path, *, share_write: bool, writable: bool = 
     share_mode = 3 if share_write else 1
     # FlushFileBuffers needs GENERIC_WRITE. Readers request only GENERIC_READ.
     access = 0xC0000000 if writable else 0x80000000
-    native = api.CreateFileW(name, access, share_mode, None, 3, 0x00200000, None)
+    flags = 0x00200000  # FILE_FLAG_OPEN_REPARSE_POINT
+    if directory:
+        flags |= 0x02000000  # FILE_FLAG_BACKUP_SEMANTICS
+        access = 0xA0  # FILE_TRAVERSE | FILE_READ_ATTRIBUTES; omitting FILE_SHARE_DELETE pins against rename/delete
+    native = api.CreateFileW(name, access, share_mode, None, 3, flags, None)
     if native == handle(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
@@ -224,6 +275,8 @@ def open_windows_nofollow_fd(path: Path, *, share_write: bool, writable: bool = 
             raise ctypes.WinError(ctypes.get_last_error())
         if attributes[0] & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             raise WindowsReparsePointError(f'Refusing symlink or reparse point: {path.name}')
+        if directory and not attributes[0] & stat.FILE_ATTRIBUTE_DIRECTORY:
+            raise NotADirectoryError(name)
         descriptor = msvcrt.open_osfhandle(native, (os.O_RDWR if writable else os.O_RDONLY) | os.O_BINARY)
         native = None  # Only the CRT closes the handle after a successful transfer.
         return descriptor
@@ -232,20 +285,115 @@ def open_windows_nofollow_fd(path: Path, *, share_write: bool, writable: bool = 
             api.CloseHandle(native)
 
 
+@contextmanager
+def fixed_directory(root: Path, label: str, *, create: bool = False):
+    """Pin each component without following links, including while creating sidecars."""
+    if ".." in root.parts or (root.anchor and not root.is_absolute()):
+        raise ValueError(f"{label} requires a complete directory path without traversal segments")
+    absolute = root.absolute()
+    if sys.platform == "win32":
+        with ExitStack() as pins:
+            for directory in (*reversed(absolute.parents), absolute):
+                if create and directory.name:
+                    directory.mkdir(mode=0o700, exist_ok=True)
+                # Share read/write (without FILE_SHARE_DELETE) so NTFS pins the directory while permitting child links/renames.
+                pin = open_windows_nofollow_fd(directory, share_write=True, directory=True)
+                pins.callback(os.close, pin)
+            yield None
+        return
+    if sys.platform != "linux" or not all(hasattr(os, flag) for flag in ("O_PATH", "O_DIRECTORY", "O_NOFOLLOW")):
+        raise ValueError(f"{label} snapshot reads require Linux no-follow directory descriptors")
+    if PureWindowsPath(root.as_posix()).drive:
+        raise ValueError(f"{label} requires a complete directory path without traversal segments")
+    descriptor = _directory_fd(absolute, create=create)
+    try:
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def _directory_fd(absolute: Path, *, create: bool = False) -> int:
+    flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
+    descriptor = os.open(absolute.anchor, flags)
+    try:
+        for part in absolute.parts[1:]:
+            try:
+                child = os.open(part, flags, dir_fd=descriptor)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                with suppress(FileExistsError):
+                    os.mkdir(part, mode=0o700, dir_fd=descriptor)
+                child = os.open(part, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+@contextmanager
+def fixed_file(root: Path, name: str, label: str):
+    """Open a regular file beneath the pinned root without blocking on special files."""
+    relative = relative_path(name, label)
+    if sys.platform == "win32" and not root.anchor:
+        root = root.absolute()
+    with fixed_directory(root / relative.parent, label) as directory:
+        if directory is None:
+            path = check_input_path(root / relative, root)
+            expected = path.lstat()
+            fd = open_windows_nofollow_fd(path, share_write=False)
+        else:
+            expected = None
+            fd = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        try:
+            details = os.fstat(fd)
+            if expected is None:
+                if not stat.S_ISREG(details.st_mode) or details.st_nlink != 1:
+                    raise ValueError(f"{label} resources must be ordinary files without hard links")
+            elif (not stat.S_ISREG(details.st_mode) or details.st_nlink > 1
+                  or (expected.st_ino and not os.path.samestat(expected, details))):
+                raise ValueError(f"{label} requires the original regular file without hard links")
+            stream = os.fdopen(fd, "rb", buffering=65_536)
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream:
+            yield stream, details
+
+
 def _open_from_root(path: Path, leaf_flags: int) -> int:
     """Open the selected path relative to pinned directory descriptors."""
     if not path.name:
         return os.open(path.anchor, leaf_flags)
-    directory_flags = getattr(os, 'O_PATH', os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
-    parent = os.open(path.anchor, directory_flags)
+    parent = _directory_fd(path.parent)
     try:
-        for part in path.parts[1:-1]:
-            child = os.open(part, directory_flags, dir_fd=parent)
-            os.close(parent)
-            parent = child
         return os.open(path.name, leaf_flags, dir_fd=parent)
     finally:
         os.close(parent)
+
+
+@contextmanager
+def pinned_directory(path: Path):
+    """Hold a verified directory for publication. Windows denies renames while the handle is open."""
+    path = check_input_path(path.absolute(), path.absolute().parent)
+    windows = sys.platform == 'win32'
+    if windows:
+        try:
+            # Share read/write (without FILE_SHARE_DELETE) so NTFS pins the directory while permitting child publication.
+            descriptor = open_windows_nofollow_fd(path, share_write=True, directory=True)
+        except NotADirectoryError as error:
+            raise ValueError(f'Expected a directory: {path.name}') from error
+    else:
+        descriptor = _open_from_root(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        yield None if windows else descriptor
+        if not windows and not os.path.samestat(os.fstat(descriptor), path.lstat()):
+            raise ValueError(f'Directory changed during publication: {path.name}')
+        check_input_path(path, path.parent)
+    finally:
+        os.close(descriptor)
 
 
 def _supports_pinned_open() -> bool:
@@ -294,7 +442,7 @@ def _open_regular_fd(path: Path, reject_symlink_ancestors: bool) -> tuple[int, o
         if not stat.S_ISREG(expected.st_mode):
             raise ValueError(f'Expected a regular file: {path.name}')
     if windows:
-        return open_windows_nofollow_fd(path, share_write=True), expected
+        return _retry_windows_sharing(lambda: open_windows_nofollow_fd(path, share_write=True), codes=(32,)), expected
     try:
         descriptor = _open_from_root(path, flags) if pinned else os.open(path, flags)
     except OSError as error:
@@ -579,17 +727,23 @@ def digest_tree(directory: Path) -> tuple[str, dict]:
 
 def publish_directory(staged: Path, destination: Path) -> None:
     """Publish once without replacing even a concurrently created empty directory."""
+    rename_exclusive(staged, destination)
+    fsync_directory(destination.parent)
+
+
+def rename_exclusive(staged: Path, destination: Path, *, dir_fd: int | None = None) -> None:
+    """Atomically publish a staged file or directory while preserving an existing entry."""
     if os.name == "nt":
         staged.rename(destination)
     elif sys.platform == "linux":
         rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
         if rename is None:
-            raise ValueError("Atomic directory publication requires Linux renameat2 or Windows")
+            raise ValueError("Atomic publication requires Linux renameat2 or Windows")
         rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
         rename.restype = ctypes.c_int
-        if rename(-100, os.fsencode(staged), -100, os.fsencode(destination), 1) != 0:  # AT_FDCWD, RENAME_NOREPLACE
+        base = -100 if dir_fd is None else dir_fd  # AT_FDCWD
+        if rename(base, os.fsencode(staged), base, os.fsencode(destination), 1) != 0:  # RENAME_NOREPLACE
             code = ctypes.get_errno()
             raise OSError(code, os.strerror(code), str(destination))
     else:
-        raise ValueError("Atomic directory publication is supported on Linux and Windows")
-    fsync_directory(destination.parent)
+        raise ValueError("Atomic publication is supported on Linux and Windows")

@@ -3600,3 +3600,135 @@ def test_readonly_evidence_index_bounds_original_reads(tmp_path, monkeypatch, se
     assert "readonly_evidence" not in document
     assert reads == ([] if scenario == "selection" else ["first"])
     assert parts_read == ([b"x\n", b"y\n"] if scenario == "part" else [])
+
+
+def test_native_leaf_timeout_uses_explicit_run_wall_grant(tmp_path, monkeypatch):
+    from ergora.definitions import workflows
+
+    state, _ = project(tmp_path)
+    workflow = _import_skill_attachment_workflow(state, tmp_path / "stage", workflow_id="timed", with_attachments=False)
+    grant = {"schema_version": 1, **{k: workflow["definition"][k] for k in ("permissions", "limits")}}
+    source = tmp_path / "input"
+    manifest = tmp_path / "manifest"
+    workflows.prepare_manifest(state.root, "timed", "1.0.0", grant, manifest)
+    parent, instance = "b" * 16, "root/review"
+    workflows.prepare_input_from_manifest(manifest, instance, b"Inspect.", source, 65536, input_origin="operator-supplied",
+        leaf_envelope={"instance": instance, "parent_run_id": parent, "dispatch_round": 1, "inputs_extra": {}, "upstream": []})
+    digest = workflows.inspect_input(source)["digest"]
+    windows = []
+
+    def invoke(binding, role, prompt, cwd, output, timeout, schema, **options):
+        windows.append((timeout, options.get("inactivity_timeout"), options.get("deadline")))
+        return {"status": "succeeded", "returncode": 0}
+
+    monkeypatch.setattr(agent_runs.agents, "invoke", invoke)
+    for limit in (None, 5399, 7200, 86401, True):
+        with pytest.raises(ValueError):
+            agent_runs.run_input(state, "demo", source, timeout=5400, max_timeout_seconds=limit)
+    run = agent_runs.run_input(state, "demo", source, remaining=lambda: 9000, deadline=time.monotonic() + 8000)
+    assert run["max_timeout_seconds"] == 3600 and 0 < windows[-1][0] <= 3600
+    assert windows[-1][2] == run["deadline_monotonic"]
+    agent_runs.run_input(state, "demo", source)
+    assert windows[-1] == (None, agent_runs.DEFAULT_LEAF_INACTIVITY_TIMEOUT, None)
+    # A generous remaining callback cannot renew a wall exhausted by the snapshot copy.
+    from types import SimpleNamespace
+
+    ticks = [100.0]
+    copy = workflows.copy_input_member
+    def delayed_copy(*args):
+        ticks[0] += 31
+        return copy(*args)
+    with monkeypatch.context() as clock:
+        clock.setattr(agent_runs, "time", SimpleNamespace(monotonic=lambda: ticks[0]))
+        clock.setattr(workflows, "copy_input_member", delayed_copy)
+        expired = agent_runs.run_input(state, "demo", source, max_timeout_seconds=30, remaining=lambda: 9000)
+    assert expired["status"] == "timed_out" and len(windows) == 2
+    if sys.platform != "linux":
+        return
+    for index, parent_remaining in enumerate((7200, 30)):
+        ident = str(index) * 32
+        booked = time.monotonic() + 5300
+        options = {"input_digest": digest, "parent_run_id": parent, "dispatch_round": 1,
+                   "instance": instance, "max_timeout_seconds": 7200, "deadline": booked}
+        agent_runs.reserve_input_wall(state, "demo", ident, **options)
+        with pytest.raises(ValueError, match="immutable|Immutable"):
+            agent_runs.reserve_input_wall(state, "demo", ident, **{**options, "deadline": booked + 5})
+        run = agent_runs.run_input(state, "demo", source, run_id=ident, timeout=5400 if index == 0 else None,
+                                   max_timeout_seconds=7200, inactivity_timeout=7000,
+                                   remaining=lambda value=parent_remaining: value)
+        timeout, idle, deadline = windows[-1]
+        assert run["status"] == "succeeded" and run["max_timeout_seconds"] == 7200
+        assert run["wall_reservation"]["input_digest"] == digest
+        assert 0 < timeout == idle <= min(5300, parent_remaining) and deadline <= booked
+    agent_runs.reserve_input_wall(state, "demo", "c" * 32, **{**options, "dispatch_round": 2})
+    with pytest.raises(ValueError, match="original attempt"):
+        agent_runs.run_input(state, "demo", source, run_id="c" * 32, max_timeout_seconds=7200)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Task MCP requires Linux")
+@pytest.mark.parametrize("shared_inventory", [False, True])
+def test_task_mcp_preflight_readback_from_original_audit(tmp_path, monkeypatch, shared_inventory):
+    from ergora.agents import mcp
+    from ergora.definitions import workflows
+
+    pytest.importorskip("mcp")
+    state, _ = project(tmp_path)
+    workflow = _import_skill_attachment_workflow(state, tmp_path, workflow_id="inspection", with_attachments=False)
+    grant = {"schema_version": 1, **{k: workflow["definition"][k] for k in ("permissions", "limits")}}
+    owner = tmp_path / "graph"
+    manifest = owner / "manifest"
+    selected = workflows.prepare_manifest(state.root, "inspection", "1.0.0", grant, manifest)
+    source = owner / "inputs" / "leaf"
+    workflows.prepare_input_from_manifest(manifest, "root/review", b"Inspect.", source, 65536,
+        inventory_root=owner if shared_inventory else None, manifest_digest=selected["digest"])
+
+    def write_audit(server):
+        digest, path = server["args"][-2:]
+        process = {"pid": 2147483647, "start_ticks": "1", "boot_id": "00000000-0000-4000-8000-000000000000"}
+        events = [{"event": "started", "identity": process, "environment_keys": []},
+                  {"method": "initialize", "success": True, "protocol_version": "2025-11-25"},
+                  {"method": "tools/list", "success": True, "tools": ["list", "read"], "protocol_version": "2025-11-25"},
+                  {"method": "tools/call", "tool": "list", "success": True, "protocol_version": "2025-11-25"},
+                  {"event": "closed"}]
+        Path(path).write_text("".join(json.dumps({"pid": process["pid"], "scope_sha256": digest, **e}) + "\n" for e in events))
+
+    async def probe(server, stderr, **kwargs):
+        write_audit(server)
+        return {"initialized": True, "tools": ["list", "read"], "read_only_probe": "succeeded"}
+
+    def invoke(*args, task_mcp, **kwargs):
+        write_audit(task_mcp)
+        return {"status": "succeeded", "returncode": 0}
+
+    monkeypatch.setattr(mcp, "probe", probe)
+    monkeypatch.setattr(agent_runs.agents, "invoke", invoke)
+    run = agent_runs.run_input(state, "demo", source, mode="task-mcp")
+    assert run["status"] == "succeeded", run.get("error")
+    native = run["task_mcp"]
+    scope = json.loads(Path(native["scope"]["path"]).read_bytes())
+    assert scope["schema_version"] == (2 if shared_inventory else 1) and scope["tools"] == ["list", "read"]
+    def verify():
+        return agent_runs.verify_task_mcp_receipt(state, "demo", run["id"], input_digest=run["input_digest"], instance="root/review")
+
+    path = state.root / "runs" / (run["id"] + ".mcp-preflight.jsonl")
+    raw, digest = path.read_bytes(), native["scope"]["sha256"]
+    cleanup = mcp.verify_cleanup(raw, digest)
+    if shared_inventory:
+        with pytest.raises(ValueError, match="preflight audit"):
+            verify()
+    else:
+        assert verify()["preflight_cleanup"] == cleanup
+        path.write_bytes(raw.replace(b'"tools": ["list", "read"]', b'"tools": ["list"]'))
+        with pytest.raises(ValueError, match="tools/list"):
+            verify()
+        path.unlink()
+        with pytest.raises(ValueError, match="missing"):
+            verify()
+        path.write_bytes(raw)
+
+    for key, value in (("cleanup", cleanup), ("receipt", mcp.native_receipt(raw, path, digest))):
+        native["preflight"][key] = value
+        agent_runs._store(state, run)
+        with pytest.raises(ValueError, match="preflight audit"):
+            verify()
+        del native["preflight"][key]

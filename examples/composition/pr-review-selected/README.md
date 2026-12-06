@@ -6,7 +6,7 @@ From a source checkout, install the preset and freeze a read-only manifest in a 
 
 ```bash
 ergora --home ./review-home workflow install-preset engineering-review-orthogonal
-ergora --home ./review-home workflow prepare-manifest ergora-orthogonal-review 1.0.2 \
+ergora --home ./review-home workflow prepare-manifest ergora-orthogonal-review 1.0.6 \
   --grant examples/composition/pr-review-selected/grant.json --directory ./review-manifest
 ergora --home ./review-home project add review-project --repo /path/to/repository
 ```

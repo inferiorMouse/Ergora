@@ -5,12 +5,12 @@ Run with the installed Ergora interpreter from a checkout:
 """
 
 import argparse
-from fractions import Fraction
 import json
 import math
 import os
-from pathlib import Path
 import subprocess
+from fractions import Fraction
+from pathlib import Path
 
 import ergora.development.review.packets as review_packets
 

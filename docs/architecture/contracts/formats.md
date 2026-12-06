@@ -35,7 +35,7 @@ Evaluation manifests enforce strict integer `schema_version: 1`, rejecting `1.0`
 
 Change existing driver configuration structures in component configuration; forms, catalog and core structural validation take effect together with the package. Cross-field role capabilities, credentials, trusted files and approval rules remain in responsible modules; adding descriptions creates no SDK adapters. Tests should verify actual inputs/failure paths, CLI/API consistency and necessary old identities, rather than simply copying the same description into another assertion.
 
-New format versions or digest-encoding changes require designed migration, old-client access and rollback; schema defaults, DTO coercion or dumping data again cannot replace them. The base package adds only the schema stack; Web / GEPA / Temporal and others remain optional dependencies.
+New format versions or digest-encoding changes require designed migration, old-client access and rollback; schema defaults, DTO coercion or dumping data again cannot replace them. The base package adds only the schema stack; Web and TUI integrations have separate optional dependencies.
 
 ## Resource limits and original evidence
 

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import os
+import sys
 
 import pytest
 
@@ -335,3 +337,581 @@ def test_case_measurement_accepts_subtick_zero_latency_and_rejects_invalid_timin
     else:
         with pytest.raises(ValueError, match="Incomplete graph cost, prompt or timing records"):
             evaluation._case_measurement(observation, case, graph, limits, latency)
+
+
+def _terminal_review(base, monkeypatch, *, failed, owner=False, distill=False, excerpts=True, process_exit=False):
+    import os
+    import subprocess
+    import sys
+
+    from fixtures.workflow_support import definition, imported, leaf
+
+    from ergora.autopilot import engine
+    from ergora.configuration import projects
+
+    state, reviewer, workspace = base
+    repo = workspace / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "input").write_text("original\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "input"], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=Fixture", "-c", "user.email=user@example.org",
+                    "commit", "-qm", "Input"], check=True)
+    projects.create(state, "demo", repo)
+    doc = definition("review-evidence", [leaf("review", reviewer)])
+    root = imported(base, doc)
+    program = workspace / "codex"
+    program.write_text(
+        f"#!{sys.executable}\nimport json, pathlib, sys\n"
+        "task = sys.stdin.read()\n"
+        "print(json.dumps({'type':'turn.completed','usage':{'input_tokens':300,'output_tokens':40}}))\n"
+        f"fail = {failed!r} and '(round 2/2)' in task\n"
+        f"if fail and {process_exit!r}: sys.exit(2)\n"
+        "result = {} if fail else {'summary':'Checked', 'decision':'approve', 'artifacts':{'response':'Evidence'}}\n"
+        "pathlib.Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(json.dumps(result))\n"
+    )
+    program.chmod(0o700)
+    monkeypatch.setenv("PATH", str(workspace) + os.pathsep + os.environ["PATH"])
+    config = {"project": "demo", "workflow": doc["id"], "goal": "Review the input", "budget": {"max_rounds": 2},
+              "inputs": {"source_excerpts": [{"path": "input", "start_line": 1, "end_line": 1}]},
+              "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "high"}}
+    if not excerpts:
+        del config["inputs"]
+    config["distill_lessons"] = distill
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(owner_receipts=owner))
+    assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
+    def decide(run, action):
+        opts = engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"], note="Recheck the input")
+        return engine.decide_run(state, run["run_id"], action, opts)
+    run = decide(run, "revise")
+    if not failed:
+        run = decide(run, "approve")
+    assert run["status"] == ("failed" if failed else "completed"), run.get("stop_reason")
+    return state, run, root["digest"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Executable provider fixture")
+@pytest.mark.parametrize(("failed", "owner"), [(True, False), (False, False),
+                         pytest.param(True, True, marks=pytest.mark.skipif(sys.platform != "linux", reason="Linux owner receipts"))])
+def test_terminal_lesson_reader_reopens_original_rounds_and_native_attempts(base, monkeypatch, failed, owner):
+    import json
+
+    from ergora.autopilot import observer_input
+    from ergora.improvement import lessons
+
+    state, run, snapshot = _terminal_review(base, monkeypatch, failed=failed, owner=owner)
+    ident = run["run_id"]
+    def read():
+        return observer_input.lesson_evidence(state, "demo", ident, snapshot)
+    result = read()
+    assert result["verified"] and result["metered_tokens"] == 680, result
+    assert result["terminal_status"] == run["status"] and result["repo_scope"]["commit"] == run["initial_context"]["source_excerpts"][0]["source_commit"]
+    assert not observer_input.lesson_evidence(state, "demo", ident, "0" * 64)["verified"]
+    with pytest.raises(ValueError, match="settled completed|Source excerpts"):
+        observer_input.read(state, "demo", ident, snapshot)
+    legacy = dict(run["initial_context"])
+    del legacy["repo_scope"]
+    root = {"id": run["config"]["workflow"], "version": "1.0.0"}
+    import shutil
+    from pathlib import Path
+
+    from ergora.autopilot import _store
+    project = state.project("demo")
+    excerpt = observer_input._lesson_scope(state, {**run, "initial_context": legacy}, root)
+    packet = {"review_packet": {"repository": {"head": excerpt["commit"], "id": "packet-label"}}}
+    assert observer_input._lesson_scope(state, {**run, "initial_context": packet}, root) == excerpt
+    admitted_excerpt = _store.admission_repo_scope(project, run["config"], legacy, root, [])
+    admitted_packet = _store.admission_repo_scope(project, run["config"], packet, root, [])
+    assert admitted_excerpt == admitted_packet == excerpt
+    relocated = Path(project["repo"]).parent / "relocated-repo"
+    if not relocated.exists():
+        shutil.copytree(project["repo"], relocated)
+    assert _store.admission_repo_scope({**project, "repo": str(relocated)}, run["config"], legacy, root, []) == excerpt
+    if failed:
+        import hashlib
+
+        signal, = result["signals"]
+        sidecar = state.root / signal["source"]["uri"]
+        raw = sidecar.read_bytes()
+        assert signal["source"]["revision"] == hashlib.sha256(raw).hexdigest() == result["evidence_sha256"]
+        assert signal["error_sha256"] == hashlib.sha256(json.loads(raw)["terminal_error"].encode()).hexdigest()
+        assert lessons.distill_lessons(state, result, recheck=read)["status"] == "recorded"
+        sidecar.write_bytes(raw + b" ")
+        assert not read()["verified"]
+        sidecar.write_bytes(raw)
+    else:
+        assert result["signals"] == [] and lessons.distill_lessons(state, result, recheck=read)["status"] == "no-new-lesson"
+    archive, = (state.root / "autopilot" / "runs" / ident / "rounds").glob("*.json")
+    archive.write_bytes(archive.read_bytes() + b" ")
+    assert not read()["verified"]
+
+
+def test_benchmark_lesson_requires_an_official_comparative_win_or_measured_falsification():
+    from ergora.autopilot import observer_input
+
+    rule = {"metric": "rate", "benchmark": {"parity_oracle_sha256": "e" * 64}}
+    previous = {"current_best": {"candidate": "a" * 64}}
+    plain = {"current_best": {"candidate": "b" * 64}, "reason": "improved", "experiment_cards": [], "falsified_constraints": []}
+    assert observer_input._benchmark_signal(plain, previous, rule) is None
+    strict = {**plain, "authority": "official", "parity_receipt_sha256": "e" * 64,
+              "paired_bootstrap": {"comparison_ref": "a" * 64, "ci_low": .02, "ci_high": .04, "point_effect": .03,
+                                   "min_relative_improvement": .01}}
+    win = observer_input._benchmark_signal(strict, previous, rule)
+    assert win["comparator"] == "a" * 64 and win["effect"] == .03 and win["ci"] == [.02, .04] and win["parity"] == "verified"
+    for reason in ("seed", "tie", "no_material_improvement"):
+        assert observer_input._benchmark_signal({**strict, "reason": reason}, previous, rule) is None
+    assert observer_input._benchmark_signal({**strict, "authority": "exploratory"}, previous, rule) is None
+    assert observer_input._benchmark_signal(strict, plain, rule) is None
+    regression = {**plain, "reason": "regression",
+                  "experiment_cards": [{"id": "trial", "baseline_ref": "a" * 64, "candidate_delta": "b" * 64}],
+                  "falsified_constraints": [{"card_id": "trial", "observed_metric": {"rate": 8}, "stop_reason": "regression"}]}
+    constraint = observer_input._benchmark_signal(regression, previous, rule)
+    assert constraint["category"] == "falsified_constraints" and "rate=8" in constraint["observation"]
+
+
+def test_observer_authenticates_combined_task_scope_above_inline_limit(tmp_path):
+    import base64
+    import hashlib
+    import json
+
+    from ergora.agents import mcp
+    from ergora.autopilot import observer_input
+    from ergora.storage.artifacts import LocalReadOnlyArtifactStore
+    from ergora.storage.state import State
+
+    state = State(tmp_path / "state")
+    runs = state.root / "runs"
+    runs.mkdir(exist_ok=True)
+    attempt, digest = "a" * 32, "f" * 64
+    leaf = {"path": "root/review"}
+    prepared = {"digest": digest}
+    (tmp_path / "trace").write_bytes(b"sample")
+    table = tmp_path / "blocks"
+    handle = LocalReadOnlyArtifactStore().register(tmp_path, "trace", media_type="text/plain", block_table_dir=table,
+                                                 provenance={"note": "v" * 220_000})
+    scope = {"schema_version": 1, "kind": "task-mcp-scope", "run_id": attempt, "input_digest": digest,
+             "instance": leaf["path"], "files": {}, "tools": ["list", "query", "read"],
+             "external_artifacts": {"trace": {"handle": handle, "grant_root": str(tmp_path), "block_table_dir": str(table)}}}
+    files = scope["files"]
+    raw = b"x" * 5_000_000
+    sha = hashlib.sha256(raw).hexdigest()
+    source = {"instance": "root/" + "p" * 995, "definition": {"kind": "agent", "id": "review", "version": "1", "digest": digest},
+              "resource_id": "input", "path": "input", "uri": "input"}
+    for uri in ("first", "second"):
+        files[uri] = {"content_base64": base64.b64encode(raw).decode(), "size": len(raw), "sha256": sha, "sources": [{**source, "uri": uri}]}
+    for n in range(3):
+        uri = f"part-{n}"
+        files[uri] = {"content_base64": "", "size": 0, "sha256": hashlib.sha256(b"").hexdigest(),
+                      "sources": [{**source, "uri": uri}] * 685}
+    inventory = {uri: {k: v[k] for k in ("sha256", "size", "sources")} for uri, v in files.items()}
+    path, audit = runs / (attempt + ".scope.json"), runs / (attempt + ".mcp-native.jsonl")
+    def verify(doc, tools):
+        encoded = json.dumps(doc, ensure_ascii=False, sort_keys=True).encode()
+        sha = hashlib.sha256(encoded).hexdigest()
+        path.write_bytes(encoded)
+        def listed(names):
+            return json.dumps({"scope_sha256": sha, "method": "tools/list", "success": True, "tools": names}) + "\n"
+        audit.write_text(listed(doc["tools"]))
+        native = {"scope": {"path": str(path), "sha256": sha},
+                  "native": mcp.native_receipt(audit.read_bytes(), audit, sha, expected_tools=doc["tools"])}
+        audit.write_text(listed(tools))
+        observer_input._verify_workspace_mcp(state, native, prepared, leaf, attempt, inventory)
+    assert 16_000_000 < len(json.dumps(scope).encode()) < 16_262_144
+    verify(scope, scope["tools"])
+    files.clear()
+    inventory.clear()
+    with pytest.raises(ValueError, match="tools/list"):
+        verify(scope, ["list", "read"])
+    scope.pop("external_artifacts")
+    scope["tools"] = ["list", "read"]
+    verify(scope, scope["tools"])
+    with pytest.raises(ValueError, match="tools/list"):
+        verify(scope, ["list", "query", "read"])
+
+
+@pytest.mark.parametrize("strict", [False, True], ids=["regression", "strict-win"])
+def test_distill_completed_benchmark_from_original_job_and_review(base, monkeypatch, strict):
+    import hashlib
+    import json
+    import subprocess
+    from pathlib import Path
+
+    from ergora.agents.backend_adapters.codex import CodexBackend
+    from ergora.autopilot import engine, observer_input
+    from ergora.configuration import projects
+    from ergora.definitions import workflows
+    from ergora.improvement import lessons
+
+    state, _, workspace = base
+    repo = workspace / "project"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    driver = repo / "measure.py"
+    driver.write_text('import json, sys\np = json.loads(sys.argv[-1])\n'
+                      'print(json.dumps({"parameters": p, "disposition": "measured", "quality_passed": True, '
+                      '"window_sha256": "d"*64, "paired_samples": [[100, 100 if p["candidate"] == p["baseline"] else 80]]}))\n')
+    if strict:
+        driver.write_text("import json, sys\np = json.loads(sys.argv[-1])\n"
+                          "pairs = [[100, 110 if p['candidate'] != p['baseline'] else 100]] * 8\n"
+                          "print(json.dumps(dict(parameters=p, paired_samples=pairs, quality_passed=True, "
+                          "disposition='measured', profiled=False, interleaved=True, block_ids=list(range(8)), "
+                          "window_sha256='d'*64)))\n")
+    subprocess.run(["git", "-C", str(repo), "add", "measure.py"], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=Fixture", "-c", "user.email=user@example.org",
+                    "commit", "-qm", "Measurement"], check=True)
+    projects.create(state, "demo", repo)
+    def command(self, request):
+        score = 100 if "(round 1/2)" in request.prompt else (110 if strict else 80)
+        response = {"candidate": "b" * 64}
+        doc = {"summary": "Measured", "artifacts": {}}
+        if "Target Leaf: root/measurement/review" in request.prompt:
+            response["metrics"] = {"rate": score}
+            doc["decision"] = "approve"
+        doc["artifacts"]["response"] = json.dumps(response)
+        program = ("import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read()); "
+                   """print('{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":10}}')""")
+        return [sys.executable, "-c", program, str(request.protocol / "result.json")], json.dumps(doc)
+    monkeypatch.setattr(CodexBackend, "command", command)
+    grant = {"capability": "job.local", "request": {"command": [sys.executable, str(driver)], "timeout_seconds": 60},
+             "driver_arg": 1, "driver_sha256": hashlib.sha256(driver.read_bytes()).hexdigest(), "seed": "a" * 64,
+             "candidates": ["a" * 64, "b" * 64], "baseline": "a" * 64, "workload": "c" * 64, "oracle": "d" * 64,
+             "constraints": {"devices": "one"}, "unit": "samples"}
+    if strict:
+        grant["min_relative_improvement"] = .01
+        grant["request"].update(executable_sha256=hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest(),
+                                isolation="isolated_env", trusted_host_command=True)
+    config = {"project": "demo", "workflow": "training-optimization-specialists", "goal": "Compare paired samples",
+              "auto_accept": True, "specialist_groups": ["parallel-memory"], "budget": {"max_rounds": 2},
+              "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "max",
+                          "allow_provider_switch": True, "backend_reason": "Offline benchmark fixture"},
+              "inputs": {"source_excerpts": [{"path": "measure.py", "start_line": 1, "end_line": 1}]},
+              "loop": {"benchmark": grant, "metric": "rate", "comparison": "at_least", "target": 200,
+                       "feedback_node": "root/measurement/review"}}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(allowed_tools=("job.local",)))
+    assert run["status"] == "awaiting_acceptance" and run["loop_stop_reason"] == "max_rounds"
+    run = engine.decide_run(state, run["run_id"], "approve",
+                            engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"]))
+    directory = state.root / "autopilot" / "runs" / run["run_id"]
+    snapshot = workflows.inspect_manifest(directory / "manifest")["manifest"]["root"]["digest"]
+    def read():
+        return observer_input.lesson_evidence(state, "demo", run["run_id"], snapshot)
+    evidence = read()
+    assert evidence["verified"], evidence
+    signal, = evidence["signals"]
+    if strict:
+        assert signal["category"] == "verified_win" and signal["ci"] == [.1, .1]
+    else:
+        assert signal["category"] == "falsified_constraints" and "rate=80" in signal["observation"]
+    saved = lessons.distill_lessons(state, evidence, recheck=read, send=lambda _: pytest.fail("fully specified measurement"))
+    assert saved["card"]["source"]["revision"] == run["benchmark_sha256"]
+    source = directory / "benchmark" / "round-2.json"
+    verdict = json.loads(source.read_bytes())
+    if strict:
+        job = next(node["tool_attempt"] for node in run["node_states"].values() if "tool_attempt" in node)
+        (Path(job["input_dir"]) / "terminal.json").unlink()
+        assert not read()["verified"]
+        return
+    verdict["falsified_constraints"][0]["observed_metric"] = {"rate": 20}
+    source.write_text(json.dumps(verdict))
+    assert not read()["verified"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Executable provider fixture")
+@pytest.mark.parametrize("configured", [False, True])
+def test_engine_distills_terminal_failure_and_freezes_matching_recall(base, monkeypatch, configured):
+    from ergora.autopilot import _dispatch, engine
+    from ergora.improvement import lessons
+
+    state, run, _ = _terminal_review(base, monkeypatch, failed=True, distill=configured)
+    def no_send(_):
+        pytest.fail("A verified failure needs no synthesis")
+
+    assert "recalled_lessons" not in run["initial_context"]
+    if not configured:
+        assert engine.distill_terminal_lessons(state, run["run_id"], send=no_send)["status"] == "recorded"
+    assert engine.distill_terminal_lessons(state, run["run_id"], send=no_send)["status"] == "no-new-lesson"
+    next_run = engine.start_run(state, raw_config=run["config"], options=engine.StartOptions(auto_advance=False))
+    recalled = next_run["initial_context"]["recalled_lessons"]
+    assert len(recalled["handles"]) == 1 and recalled["text"].startswith(lessons.HEADER)
+    assert len(recalled["text"].encode()) <= 4096
+    assert recalled["text"].encode() in _dispatch.shared_task_prefix(next_run, "root/review")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Executable provider fixture")
+def test_same_round_retry_meters_both_failures_and_distills_only_current_receipt(base, monkeypatch):
+    from ergora.autopilot import engine, observer_input
+    from ergora.improvement import lessons
+
+    state, run, snapshot = _terminal_review(base, monkeypatch, failed=True, excerpts=False)
+    def read():
+        return observer_input.lesson_evidence(state, "demo", run["run_id"], snapshot)
+    stale = read()
+    retried = engine.retry_failed_run(state, run["run_id"])
+    assert retried["status"] == "failed"
+    live = read()
+    assert live["verified"] and live["metered_tokens"] == 1020
+    signal, = live["signals"]
+    assert signal["attempt"] == retried["node_states"]["root/review"]["last_run_id"] != stale["signals"][0]["attempt"]
+    assert lessons.distill_lessons(state, stale, recheck=read)["status"] == "no-new-lesson"
+    assert lessons.distill_lessons(state, live, recheck=read)["card"]["source"] == signal["source"]
+    directory = state.root / "autopilot" / "runs" / run["run_id"]
+    events = directory / "events.jsonl"
+    raw = events.read_bytes()
+    assert b"failed_leaves_retried" in raw
+    events.write_bytes(raw.replace(b"failed_leaves_retried", b"unconfirmed_retry"))
+    assert not read()["verified"]
+    events.write_bytes(raw)
+    prior = state.root / stale["signals"][0]["source"]["uri"]
+    original = prior.read_bytes()
+    prior.write_bytes(original + b" ")
+    assert not read()["verified"]
+    prior.write_bytes(original)
+
+    provider = base[2] / "codex"
+    provider.write_text(provider.read_text().replace("fail = True", "fail = False"))
+    review = engine.retry_failed_run(state, run["run_id"])
+    engine.decide_run(state, run["run_id"], "approve",
+                      engine.DecisionOptions(expected_decision_id=review["pending_decision"]["decision_id"]))
+    completed = read()
+    assert completed["terminal_status"] == "completed" and completed["signals"] == []
+    assert completed["verified"] and completed["metered_tokens"] == 1360
+    observed = observer_input.read(state, "demo", run["run_id"], snapshot)
+    assert observed["tokens"] == 1360 and len(observed["attempts"]) == 2
+    prior.write_bytes(original + b" ")
+    with pytest.raises(ValueError):
+        observer_input.read(state, "demo", run["run_id"], snapshot)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native Task MCP requires Linux")
+def test_restricted_observer_rejects_changed_artifact_and_issued_tool_list(base, monkeypatch, source_task_mcp):
+    import asyncio
+    import json
+    import subprocess
+    from pathlib import Path
+
+    from fixtures.workflow_support import definition, grant, imported, leaf
+
+    from ergora.agents import invocation, mcp, runs
+    from ergora.autopilot import observer_input
+    from ergora.configuration import projects
+    from ergora.definitions import workflows
+    from ergora.storage.artifacts import LocalReadOnlyArtifactStore
+
+    pytest.importorskip("mcp")
+    state, reviewer, workspace = base
+    repo = workspace / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    projects.create(state, "demo", repo)
+    imported(base, definition("test-scope", [leaf("review", reviewer)]))
+    source = workspace / "input"
+    workflows.prepare_input(state.root, "test-scope", "1.0.0", "root/review", grant(), b"Read the source.", source, 30000)
+    artifact = workspace / "trace"
+    artifact.write_bytes(b"sample")
+    tables = workspace / "blocks"
+    handle = LocalReadOnlyArtifactStore().register(workspace, "trace", media_type="text/plain", block_table_dir=tables, provenance={})
+    grants = {"trace": {"handle": handle, "grant_root": str(workspace), "block_table_dir": str(tables)}}
+
+    def invoke(*args, task_mcp, **kwargs):
+        asyncio.run(mcp.probe(task_mcp, workspace / "client.stderr"))
+        return {"status": "succeeded", "returncode": 0}
+
+    monkeypatch.setattr(invocation, "invoke", invoke)
+    run = runs.run_input(state, "demo", source, mode="task-mcp", external_artifacts=grants)
+    assert run["status"] == "succeeded", run.get("error")
+    observed = runs.inspect_run(state, "demo", run["id"])
+    instance = next(i for i in observed["input"]["composition"]["instances"] if i["path"] == "root/review")
+    def verify():
+        return observer_input._resources(state, observed, instance, run["id"], "task-mcp")
+    assert verify()
+    artifact.write_bytes(b"edited")
+    with pytest.raises(ValueError, match="changed|digest"):
+        verify()
+    artifact.write_bytes(b"sample")
+    audit = Path(run["task_mcp"]["native"]["receipt"])
+    events = [json.loads(line) for line in audit.read_bytes().splitlines()]
+    for event in events:
+        if event.get("method") == "tools/list":
+            event["tools"] = ["list", "read"]
+    audit.write_bytes(b"".join(json.dumps(event).encode() + b"\n" for event in events))
+    with pytest.raises(ValueError, match="tools/list"):
+        verify()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Executable provider fixture")
+@pytest.mark.parametrize("boundary", ["deterministic-insert", "reservation", "synthesized-insert"])
+def test_retry_committed_after_recheck_fences_lesson_writes(base, monkeypatch, boundary):
+    import json
+
+    from ergora.autopilot import engine, observer_input
+    from ergora.improvement import memory
+    from ergora.improvement.rsi_policy import ObserverBudget
+
+    ambiguous = boundary != "deterministic-insert"
+    state, run, _ = _terminal_review(base, monkeypatch, failed=True, process_exit=ambiguous)
+    read = observer_input.lesson_evidence
+    checks, requests = [], []
+    budget = ObserverBudget.from_task(600, 100, 1, 1)
+
+    def read_then_retry(*args):
+        result = read(*args)
+        assert result["signals"][0]["ambiguous"] is ambiguous
+        checks.append(result["state_sha256"])
+        if len(checks) == (3 if boundary == "synthesized-insert" else 2):
+            retried = engine.retry_failed_run(state, run["run_id"])
+            assert retried["status"] == "failed" and retried["state_sha256"] != result["state_sha256"]
+        return result
+
+    def send(request):
+        from ergora.storage.state import file_lock
+
+        directory = state.root / "autopilot" / "runs" / run["run_id"]
+        with file_lock(directory / ".state.lock", blocking=False):
+            requests.append(request)
+        return {"tokens": 5, "response": {"evidence_sha256": request["evidence_sha256"], "selected_fact": "failure_signature"}}
+
+    monkeypatch.setattr(observer_input, "lesson_evidence", read_then_retry)
+    assert engine.distill_terminal_lessons(state, run["run_id"], budget=budget, send=send) == {"status": "no-new-lesson"}
+    assert not memory.list_active_local(state, "demo")
+    markers = list(state.root.rglob("lesson-*.json"))
+    if boundary == "synthesized-insert":
+        assert len(requests) == len(markers) == 1 and budget.tokens == 95
+        assert json.loads(markers[0].read_bytes())["status"] == "settled"
+    else:
+        assert not requests and not markers and budget.tokens == 100
+
+
+def _provider_review(monkeypatch, *, failed, response="Reviewed"):
+    import json
+
+    from ergora.agents.backend_adapters.codex import CodexBackend
+
+    def command(self, request):
+        program = ("import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read()); "
+                   """print('{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":10}}')""")
+        result = json.dumps({} if failed else {"summary": "Checked", "decision": "approve", "artifacts": {"response": response}})
+        return [sys.executable, "-c", program, str(request.protocol / "result.json")], result
+
+    monkeypatch.setattr(CodexBackend, "command", command)
+
+
+@pytest.mark.parametrize("failed", [True, False])
+def test_observer_verifies_hotspot_sibling_with_native_leaf_receipt(base, monkeypatch, failed):
+    from fixtures.review_support import make_packet_source
+    from fixtures.workflow_support import definition, imported, leaf
+
+    from ergora.autopilot import engine, observer_input
+    from ergora.configuration import projects
+    from ergora.development.review import packets
+
+    state, reviewer, workspace = base
+    repo, _, options = make_packet_source(workspace)
+    projects.create(state, "demo", repo)
+    packet = workspace / "packet"
+    packets.prepare(repo, destination=packet, **options)
+    review = {**leaf("review", reviewer), "depends_on": ["scan"]}
+    doc = definition("packet-review", [{"id": "scan", "operation": "tool", "capability": "review.hotspots",
+                      "depends_on": [], "inputs": {"request": {"input": "request"}}}, review])
+    doc["inputs"].append("request")
+    root = imported(base, doc)
+    _provider_review(monkeypatch, failed=failed)
+    config = {"project": "demo", "workflow": doc["id"], "goal": "Review the packet",
+              "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "high"}}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(review_packet=packet))
+    ident = run["run_id"]
+    if not failed:
+        run = engine.decide_run(state, ident, "approve", engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"]))
+        general = observer_input.read(state, "demo", ident, root["digest"])
+        assert general["tokens"] == 110 and len(general["attempts"]) == 2
+    assert run["status"] == ("failed" if failed else "completed")
+    def evidence():
+        return observer_input.lesson_evidence(state, "demo", ident, root["digest"])
+    verified = evidence()
+    assert verified["verified"] and verified["metered_tokens"] == 110
+    assert bool(verified["signals"]) is failed
+    operation = run["node_states"]["root/scan"]["last_run_id"]
+    (state.root / "review-hotspots" / operation / "process" / "stdout.txt").write_bytes(b"changed")
+    assert not evidence()["verified"]
+
+
+def test_mixed_backend_rerun_delivers_failure_only_to_matching_leaf(base, monkeypatch):
+    from fixtures.review_support import make_packet_source
+    from fixtures.workflow_support import definition, imported, leaf
+
+    from ergora.autopilot import _dispatch, engine
+    from ergora.configuration import projects
+    from ergora.improvement import memory
+
+    state, reviewer, workspace = base
+    repo, _, _ = make_packet_source(workspace)
+    projects.create(state, "demo", repo)
+    doc = definition("mixed-review", [leaf("first", reviewer), {**leaf("second", reviewer), "depends_on": ["first"]}])
+    imported(base, doc)
+    config = {"project": "demo", "workflow": doc["id"], "goal": "Review the input",
+              "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "high",
+                          "allow_provider_switch": True, "backend_reason": "Independent review",
+                          "node_overrides": {"root/second": {"backend": "claude-code", "model": "claude-opus-4-6"}}}}
+    _provider_review(monkeypatch, failed=True)
+    run = engine.start_run(state, raw_config=config)
+    assert run["status"] == "failed"
+    scope = run["initial_context"]["repo_scope"]
+    assert "backend" not in scope["applicability"]
+    recorded = engine.distill_terminal_lessons(state, run["run_id"])["card"]
+    failure = memory.lesson_from_markdown(recorded["text"], recorded["source"])
+    assert failure["repo_scope"]["applicability"]["backend"] == "codex"
+    common = {**failure, "repo_scope": scope, "evidence_sha256": "d" * 64, "statement": "Shared observation."}
+    memory.record_lesson_card(state, "demo", common, {"uri": "runs/common", "revision": common["evidence_sha256"]})
+    rerun = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    first, second = [_dispatch.build_leaf_task(rerun, leaf).content for leaf in rerun["leaves"]]
+    assert b"Shared observation." in first and b"Shared observation." in second
+    assert failure["statement"].encode() in first and failure["statement"].encode() not in second
+    assert len(rerun["initial_context"]["recalled_lessons"]["text"].encode()) <= 4096
+
+
+@pytest.mark.parametrize("upstream", [False, True], ids=["initial", "with-upstream"])
+def test_advice_yields_to_exact_compiled_prompt_limit(base, monkeypatch, upstream):
+    from datetime import UTC, datetime
+
+    from fixtures.review_support import make_packet_source
+    from fixtures.workflow_support import definition, imported, leaf
+
+    from ergora.agents import runs
+    from ergora.autopilot import engine, handoff
+    from ergora.configuration import projects
+    from ergora.improvement import memory
+
+    state, reviewer, workspace = base
+    repo, _, _ = make_packet_source(workspace)
+    projects.create(state, "demo", repo)
+    nodes = [leaf("first", reviewer)]
+    if upstream:
+        nodes.append({**leaf("second", reviewer), "depends_on": ["first"]})
+    doc = definition("prompt-capacity", nodes)
+    imported(base, doc)
+    _provider_review(monkeypatch, failed=False, response="evidence " * 256)
+    config = {"project": "demo", "workflow": doc["id"], "goal": "Review source. " * 100,
+              "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "high"}}
+    baseline = engine.start_run(state, raw_config=config)
+    assert baseline["status"] == "awaiting_acceptance"
+    limit = max(node["prompt_bytes"] for node in baseline["node_states"].values())
+    source = {"uri": "runs/original", "revision": "d" * 64}
+    card = {"category": "failure_signature", "repo_scope": baseline["initial_context"]["repo_scope"],
+            "run_id": "original", "statement": "Optional advice.", "terminal_at": datetime.now(UTC).isoformat(),
+            "evidence_sha256": source["revision"]}
+    memory.record_lesson_card(state, "demo", card, source)
+    exact = engine.start_run(state, raw_config={**config, "budget": {"max_prompt_bytes": limit}})
+    assert exact["status"] == "awaiting_acceptance"
+    prompts = [runs.inspect_run(state, "demo", node["last_run_id"])["input"]["prompt"] for node in exact["node_states"].values()]
+    assert ("Optional advice." in prompts[0]) is upstream
+    assert "Optional advice." not in prompts[-1] and len(prompts[-1].encode()) == limit
+    if upstream:
+        assert "evidence " * 256 in prompts[-1]
+    engine.decide_run(state, exact["run_id"], "approve", engine.DecisionOptions(expected_decision_id=exact["pending_decision"]["decision_id"]))
+    assert handoff.export_execution_handoff(state, exact["run_id"], kind="development-work")
+
+
+def test_observer_budget_remaining_never_exceeds_wall_cap_from_float_rounding(monkeypatch):
+    from ergora.improvement import rsi_policy
+
+    # On coarse monotonic clocks (e.g. Windows), (4000.1 + 120.0) - 4000.1 rounds above 120.0.
+    monkeypatch.setattr(rsi_policy.time, "monotonic", lambda: 4000.1)
+    budget = rsi_policy.ObserverBudget.from_task(600, 1000, 0.2, 0.1)
+    assert budget.remaining() == 120.0
+    assert budget.reserve(50).remaining() == 120.0

@@ -38,6 +38,36 @@ def files(root):
     return {str(item.relative_to(root)): item.read_bytes() for item in root.rglob('*') if item.is_file()}
 
 
+def test_original_campaign_configuration_survives_tool_retirement(registration):
+    from ergora.configuration import projects, registrations
+    from ergora.graph.receipt_fields import require_check_project
+
+    state, definition = registration
+    project = registrations.register(state, definition, 0)
+    scheduler = {"tool": "temporal", "address": "localhost:7233", "namespace": "default", "task_queue": "original"}
+    project["bindings"].update(scheduler=scheduler, optimizer={"tool": "gepa", "proposer_argv": ["original"]})
+    with state.connect() as db:
+        db.execute("UPDATE projects SET document=? WHERE id=?", (json.dumps(project), project["id"]))
+        db.execute("INSERT INTO optimizations VALUES (?, ?, ?)", ("original", project["id"], '{"score":7}'))
+    original = projects.effective_configuration(project)
+    del original["sha256"]
+    for layer in ("scheduler", "optimizer"):
+        assert original["layers"][layer]["validation"]["valid"] is False
+        original["layers"][layer]["validation"] = {"valid": True}
+    opening = {"project": project["id"], "project_revision": project["revision"], "plan": {},
+               "registration": registrations.publication_identity(state.root, project),
+               "scheduler": scheduler, "configuration_sha256": receipt_identity(original)}
+    reopened = State(state.root)
+    assert require_check_project(reopened, opening) == project
+    with reopened.connect() as db:
+        assert db.execute("SELECT document FROM optimizations WHERE id='original'").fetchone()[0] == '{"score":7}'
+    project["bindings"]["optimizer"]["proposer_argv"] = ["changed"]
+    with reopened.connect() as db:
+        db.execute("UPDATE projects SET document=? WHERE id=?", (json.dumps(project), project["id"]))
+    with pytest.raises(ValueError, match="changed"):
+        require_check_project(reopened, opening)
+
+
 def test_campaign_fixed_task_plan_checks_exact_dag_and_source():
     from ergora.graph.frozen_plan import validate_tasks
     from ergora.graph.receipt_fields import FIXED_TASK_SOURCE

@@ -54,6 +54,10 @@ ClockFn = Callable[[], float]
 EventCallback = Callable[[dict[str, Any]], None]
 
 
+class AutopilotConflictError(ValueError):
+    """The requested operation conflicts with the current Autopilot state."""
+
+
 class AutopilotNotFoundError(ValueError):
     """The requested Autopilot resource does not exist."""
 
@@ -94,14 +98,17 @@ class DecisionOptions:
     clock: ClockFn | None = None
     on_event: EventCallback | None = None
     heartbeat_interval_seconds: float | None = None
+    require_pending: bool = False
 
 
 @dataclass(frozen=True)
 class CheckpointOptions:
-    """Optional timing and clock parameters for runtime checkpoint updates."""
+    """Timing and optional decision binding for runtime checkpoint edits."""
 
     when: str | None = None
     clock: ClockFn | None = None
+    require_release_id: bool = False
+    expected_decision_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -137,8 +144,22 @@ class DispatchTicket:
     expected_workspace: dict[str, Any] | None = None
     leaf_cap_enforced: bool = False
     window_deadline: float | None = None
+    hard_timeout_source: str = "budget.wall_seconds"
+    inactivity_timeout_source: str = "budget.inactivity_timeout_seconds"
+    external_artifacts: dict | None = None
+    repo_view: dict | None = None
+    grant_sha256: str | None = None
+    max_timeout_seconds: int | None = None
     owner_manifest_digest: str | None = None
     leaf_skill_manifest_digest: str | None = None
+
+    @property
+    def timeout_sources(self) -> dict[str, str]:
+        hard_reason = "leaf_timeout" if self.leaf_cap_enforced else "wall_timeout"
+        sources = {hard_reason: self.hard_timeout_source}
+        if "capability" not in self.leaf:
+            sources["inactivity"] = self.inactivity_timeout_source
+        return sources
 
 
 @dataclass(frozen=True)
@@ -148,6 +169,7 @@ class RunVerificationPolicy:
     mode: str | None = None
     expected_workspace: dict[str, Any] | None = None
     has_leaf_timeout_cap: bool = False
+    mcp_identity: dict | None = None
 
 
 @dataclass(frozen=True)

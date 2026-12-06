@@ -5,13 +5,23 @@ import json
 import os
 import stat
 import time
+from collections.abc import Callable
+from contextlib import suppress
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import ergora.agents.backends as agent_backends
 from ergora.agents.backend_adapters.antigravity import audit_readonly_tool_step
-from ergora.agents.backend_adapters.base import AgentBackend, Invocation, ReadonlyEvidenceFiles
+from ergora.agents.backend_adapters.base import (
+    AgentBackend,
+    Invocation,
+    ProgressEvent,
+    ProgressKind,
+    ReadonlyEvidenceFiles,
+    TerminationReason,
+)
 from ergora.configuration import bindings as layer_bindings
 from ergora.configuration import catalog as components
 from ergora.configuration.catalog import (
@@ -29,7 +39,7 @@ from ergora.configuration.catalog import (
 from ergora.definitions import agents as agent_definitions
 from ergora.evidence import agent_sources
 from ergora.runtime import processes
-from ergora.storage.assets import write_atomic_bytes
+from ergora.storage.assets import is_link, write_atomic_bytes
 
 STAGE_TIMING_SCHEMA_VERSION = 1
 STAGE_TIMING_KIND = "agent-stage-timing"
@@ -260,10 +270,42 @@ def _publish_stage_timing(document: dict[str, Any], output: Path, tracker: "_Sta
         document.pop("stage_timing_sha256", None)
 
 
+class _LiveProgress:
+    def __init__(self, output: Path, backend: AgentBackend, on_progress: Callable[[ProgressEvent], None] | None):
+        self.attempt_id = output.name
+        self.backend = backend
+        self.on_progress = on_progress
+        self.reader = backend.progress_reader(output.with_name(output.name + ".protocol"))
+
+    def emit(self, kind: ProgressKind, timestamp: float) -> None:
+        if self.on_progress is not None:
+            # A diagnostic subscriber must not disable the stream policy audit.
+            with suppress(Exception):
+                self.on_progress({"attempt_id": self.attempt_id, "monotonic_seconds": timestamp,
+                                  "source": self.backend.binding["tool"], "kind": kind})
+
+    def provider_event(self, event: dict, timestamp: float) -> None:
+        if self.on_progress is not None:
+            kind = self.backend.progress_kind(event)
+            if kind is not None:
+                self.emit(kind, timestamp)
+
+    def poll(self) -> float | None:
+        kind = self.reader() if self.reader else None
+        if kind not in ("provider_progress", "provider_heartbeat"):
+            return None
+        timestamp = time.monotonic()
+        self.emit(kind, timestamp)
+        return timestamp
+
+
 class _StageTimingTracker:
     """Streaming O(1)-memory observer for invocation stages and receive timestamps."""
 
-    def __init__(self, backend: str, mode: str) -> None:
+    def __init__(self, backend: str, mode: str, progress: _LiveProgress | None = None, *,
+                 task_tools: tuple[str, ...] | list[str] = ()) -> None:
+        self.task_tools = task_tools
+        self.progress = progress
         self.backend = backend
         self.mode = mode
         self.wall_start = datetime.now(UTC)
@@ -314,6 +356,8 @@ class _StageTimingTracker:
         if not chunk or stream not in self._buffers:
             return
         self.live_observed = True
+        if self.progress:
+            self.progress.emit(cast(ProgressKind, stream), mono_ts)
         self._record_chunk(stream, chunk, self._stamp(mono_ts))
 
     def on_exit(self, mono_ts: float) -> None:
@@ -462,6 +506,8 @@ class _StageTimingTracker:
             self._observe_antigravity_event(event, stamp)
         elif self.backend == "deepseek-cli":
             self._observe_deepseek_event(event, stamp)
+        if self.progress and stamp[1] is not None:
+            self.progress.provider_event(event, time.monotonic())
 
     def _record_first_model_event(
         self,
@@ -647,12 +693,12 @@ class _StageTimingTracker:
     def _antigravity_disallowed_step_error(self, step_type: str | None, step: dict[str, Any]) -> str | None:
         if self.mode == "text-only" and step_type in ("tool", "subagent"):
             return "Antigravity text-only call executed disallowed step"
-        if self.mode == "readonly-tools":
+        if self.mode in ("readonly-tools", "task-mcp"):
             if step_type == "subagent":
-                return "Antigravity readonly-tools call attempted disallowed step: subagent"
+                return f"Antigravity {self.mode} call attempted disallowed step: subagent"
             if step_type == "tool":
                 try:
-                    audit_readonly_tool_step(step)
+                    audit_readonly_tool_step(step, self.mode, self.task_tools)
                 except ValueError as error:
                     return str(error)
         return None
@@ -869,8 +915,8 @@ def invoke(binding: dict, role: str, prompt: str, cwd: Path, output: Path, timeo
            deadline: float | None = None, on_start=None, observe_direct_child_start: bool = False,
            launch_prefix: list[str] | None = None, payload_executable: tuple[int, int] | None = None,
            allow_omitted_response: bool = False, inactivity_timeout: float | None = None,
-           readonly_evidence_files: ReadonlyEvidenceFiles = ()) -> dict:
-    """A successful process is not evidence acceptance; structured consumers validate separately."""
+           readonly_evidence_files: ReadonlyEvidenceFiles = (), on_progress: Callable[[ProgressEvent], None] | None = None) -> dict:
+    """Invoke the selected backend. Live progress subscribers run synchronously and must return promptly."""
     validate_binding(role, binding, formal=bool(schema))
     backend = agent_backends.for_binding(binding, {"codex": {
         "arguments": codex_options, "executable": codex_bin, "config": codex_config}})
@@ -897,11 +943,38 @@ def invoke(binding: dict, role: str, prompt: str, cwd: Path, output: Path, timeo
             (
                 output, env, supervised, lock_fd, stop_requested, record_lifecycle,
                 deadline, on_start, observe_direct_child_start, launch_prefix,
-                payload_executable, allow_omitted_response, inactivity_timeout,
+                payload_executable, allow_omitted_response, inactivity_timeout, on_progress,
             ),
         )
     finally:
         _cleanup_invocation(backend, request)
+
+
+def _termination_reason(document: dict, policy_stop: bool) -> TerminationReason:
+    if document["status"] == "timed_out":
+        return "timeout_inactivity" if document.get("timeout_reason") == "inactivity" else "timeout_wall"
+    if policy_stop:
+        return "policy_failed"
+    if document["status"] == "succeeded":
+        return "completed"
+    return "cancelled" if document["status"] == "cancelled" else "failed"
+
+
+def record_telemetry(document: dict, output: Path, backend: AgentBackend, *, policy_stop: bool = False) -> dict:
+    reason = _termination_reason(document, policy_stop)
+    receipt = asdict(backend.telemetry(output, reason, time.monotonic(), source=backend.binding["tool"]))
+    document["telemetry"] = receipt
+    try:
+        raw = agent_sources.encode(receipt)
+        protocol = output.with_name(output.name + ".protocol")
+        if is_link(protocol):
+            raise ValueError("Telemetry requires the original ordinary protocol directory")
+        write_atomic_bytes(protocol / "telemetry.json", raw, mode=0o600, exclusive=True)
+        document["telemetry_sha256"] = hashlib.sha256(raw).hexdigest()
+    except (OSError, ValueError):
+        # inspect_run reports the missing evidence separately from the process outcome.
+        pass
+    return document
 
 
 def _invoke_body(
@@ -916,7 +989,7 @@ def _invoke_body(
     (
         output, env, supervised, lock_fd, stop_requested, record_lifecycle,
         deadline, on_start, observe_direct_child_start, launch_prefix,
-        payload_executable, allow_omitted_response, inactivity_timeout,
+        payload_executable, allow_omitted_response, inactivity_timeout, on_progress,
     ) = options
     argv, stdin = backend.command(request)
     if launch_prefix is not None:
@@ -925,26 +998,25 @@ def _invoke_body(
         argv = [*launch_prefix, *argv]
     if stop_requested is not None and stop_requested():
         timing = build_pre_launch_stage_timing(binding["tool"], mode, "cancelled")
-        return {
+        return record_telemetry({
             'status': 'cancelled',
             'returncode': None,
             'error': 'Parent stopped before native spawn',
             'stage_timing': timing,
-        }
-    tracker = _StageTimingTracker(binding["tool"], mode)
+        }, output, backend)
+    progress = _LiveProgress(output, backend, on_progress)
+    tracker = _StageTimingTracker(binding["tool"], mode, progress, task_tools=request.task_tools)
     run_kwargs: dict[str, Any] = {
         "supervised": supervised,
         "command_record": protocol / "command.json" if mode != "native" or session is not None else None,
         "stream_observer": tracker,
     }
-    if deadline is not None:
-        run_kwargs["deadline"] = deadline
-    if inactivity_timeout is not None:
-        run_kwargs["inactivity_timeout"] = inactivity_timeout
-    if on_start is not None:
-        run_kwargs["on_start"] = on_start
-    if payload_executable is not None:
-        run_kwargs["payload_executable"] = payload_executable
+    optional = {
+        "deadline": deadline, "inactivity_timeout": inactivity_timeout, "on_start": on_start,
+        "payload_executable": payload_executable, "lock_fd": lock_fd,
+        "poll_progress": progress.poll if progress.reader is not None else None,
+    }
+    run_kwargs.update((key, value) for key, value in optional.items() if value is not None)
     if observe_direct_child_start:
         run_kwargs["observe_direct_child_start"] = True
     policy_stop = False
@@ -955,17 +1027,17 @@ def _invoke_body(
         policy_stop = not operator_stopped and tracker.disallowed_tool_error is not None
         return bool(operator_stopped or policy_stop)
 
-    if binding["tool"] == "antigravity-cli" and mode in ("text-only", "readonly-tools"):
+    if binding["tool"] == "antigravity-cli" and mode in ("text-only", "readonly-tools", "task-mcp"):
         run_kwargs["stop_requested"] = stop_disallowed_tool_activity
     elif stop_requested is not None:
         run_kwargs["stop_requested"] = stop_requested
     if record_lifecycle:
         run_kwargs["record_lifecycle"] = True
-    if lock_fd is not None:
-        run_kwargs["lock_fd"] = lock_fd
     document = processes.run(argv, cwd, output, timeout, stdin, env, **run_kwargs)
     _backfill_stage_timing(tracker, output, document)
-    if document["status"] == "cancelled" and policy_stop:
+    if document["status"] in ("succeeded", "failed") and tracker.disallowed_tool_error:
+        policy_stop = True
+    if policy_stop and document["status"] != "timed_out":
         document.update(status="failed", error=f"{tracker.disallowed_tool_error}. See native stdout.txt.")
     process_succeeded = document["status"] == "succeeded"
     if process_succeeded and schema:
@@ -1011,4 +1083,4 @@ def _invoke_body(
         if usage is not None:
             document["native_usage"] = usage
     _publish_stage_timing(document, output, tracker)
-    return document
+    return record_telemetry(document, output, backend, policy_stop=policy_stop)

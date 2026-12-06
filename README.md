@@ -31,7 +31,7 @@ ergora ui web
 
 Read the login token from the file shown by `ergora ui web`, then sign in to the console. The packaged console needs no Node build or runtime CDN. Registered candidate checks require Linux/WSL2 and an explicitly trusted container. [Console sign-in](docs/operations/services.md#sign-in-to-the-local-console) · [Windows installation](docs/install/windows.md)
 
-The default `control` profile installs the web control plane. `development` adds the Temporal SDK; `research` also adds GEPA. [Installation](docs/install/linux.md) covers profiles and offline wheels. Profiles do not authenticate Agents, start services or run training. Pin a complete Git commit when reproducing an acceptance record; the package version alone does not identify equivalent source.
+The `control` (default), `development` and `research` profiles install the web control plane. [Installation](docs/install/linux.md) covers profiles and offline wheels. Profiles do not authenticate Agents, start services or run training. Pin a complete Git commit when reproducing an acceptance record; the package version alone does not identify equivalent source.
 
 ## Choose a task
 

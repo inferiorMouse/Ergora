@@ -15,9 +15,9 @@ Ergora `0.2.0` provides a native Windows CLI and local graphical console using t
 |Offline handoff-package verification|Supported by the basic CLI; no online service or SDK required|Supported|
 |Original graph history|Offline receipts|Online reads require the original Temporal service|
 |Standalone Codex / Claude Code role calls|Native `.exe`; each tool owns authentication|Linux CLI|
-|Custom Agents, evaluators and GEPA proposers|Native programs or explicit interpreters; argv and UTF-8 stdin|Linux programs|
+|Custom Agents and evaluators|Native programs or explicit interpreters; argv and UTF-8 stdin|Linux programs|
 |SQLite memory, Skill versions, evaluation, adoption and rollback|Supported|Supported|
-|ReMe HTTP, GEPA, bounded source observation, Temporal SDK / worker|Optional integrations; configure remote services separately|Optional integrations|
+|ReMe HTTP and bounded source observation|Optional integrations; configure remote services separately|Optional integrations|
 |mini-swe-agent Bash driver, native ForgeKernel campaigns|Use WSL2|Linux driver supported; prepare devices and models separately|
 |Supervisor-managed services and registered fixed checks|Use WSL2/Linux|Fixed checks require the trusted Linux container|
 
@@ -52,13 +52,11 @@ Optional arguments:
 
 ```powershell
 .\scripts\install.ps1 -Profile research -AddToPath
-# Legacy switches still add SDKs to the selected profile.
-.\scripts\install.ps1 -WithGepa -WithTemporal -AddToPath
 # Select an existing interpreter and separate installation directories.
 .\scripts\install.ps1 -Python 'C:\Path\To\python.exe' -InstallRoot "$HOME\Apps\Ergora" -BinDir "$HOME\bin"
 ```
 
-`-Profile` aliases `-InstallationProfile`; the choices are `control` (default), `development` and `research`. Both platforms consume the same [installation profiles](linux.md#choose-an-installation-profile). They install SDKs; complete six-stage execution remains on Linux/WSL2. Rerunning the installer preserves the separate data directory. Returning to a smaller profile does not uninstall existing SDKs. After installation, use `ergora tools profiles` to inspect the recipes; check authentication, connections and task prerequisites separately.
+`-Profile` aliases `-InstallationProfile`; the choices are `control` (default), `development` and `research`. Both platforms consume the same [installation profiles](linux.md#choose-an-installation-profile). They install SDKs; complete six-stage execution remains on Linux/WSL2. Rerunning the installer preserves the separate data directory. After installation, use `ergora tools profiles` to inspect the recipes; check authentication, connections and task prerequisites separately.
 
 Default directories:
 
@@ -70,7 +68,7 @@ Default directories:
 
 `ERGORA_INSTALL_ROOT`, `ERGORA_BIN_DIR` and `ERGORA_PYTHON` can replace the corresponding installer arguments. Runtime data has a location independent of the installation. Set `$env:ERGORA_HOME = "$HOME\ErgoraData"` before starting, or use `ergora --home PATH ...`. The installer does not start background services, log in to Agents, invoke models or run training.
 
-Developers can instead create an environment with `py -3 -m venv .venv`, then use `.\.venv\Scripts\python.exe -m pip install '.[dev,web,gepa,temporal]'` and `.\.venv\Scripts\ergora.exe ui web`. Activating a script is unnecessary.
+Developers can instead create an environment with `py -3 -m venv .venv`, then use `.\.venv\Scripts\python.exe -m pip install '.[dev,web]'` and `.\.venv\Scripts\ergora.exe ui web`. Activating a script is unnecessary.
 
 ## Install and authenticate Agents
 
@@ -88,7 +86,7 @@ Get-Command claude.exe
 claude.exe --version
 ```
 
-Ergora prefers the matching `.exe`. It explicitly refuses `.cmd` and `.bat` entry points for Agents, evaluators and proposers to prevent Windows' implicit shell from rewriting arguments. If an npm command only supplies a batch shim, use the tool's native installer. Start custom scripts through an explicit interpreter, for example `{"tool":"command","argv":["C:\\Python312\\python.exe","C:\\Agents\\review.py"]}`. Relative script arguments resolve from the business project's working directory. See the [Agent guide](../agents/backends.md) and [integration guide](../improvement/workflow.md) for the complete structured protocol.
+Ergora prefers the matching `.exe`. It explicitly refuses `.cmd` and `.bat` entry points for Agents and evaluators to prevent Windows' implicit shell from rewriting arguments. If an npm command only supplies a batch shim, use the tool's native installer. Start custom scripts through an explicit interpreter, for example `{"tool":"command","argv":["C:\\Python312\\python.exe","C:\\Agents\\review.py"]}`. Relative script arguments resolve from the business project's working directory. See the [Agent guide](../agents/backends.md) and [integration guide](../improvement/workflow.md) for the complete structured protocol.
 
 Command input, archives and application-owned text files use UTF-8. The CLI accepts a UTF-8 BOM for binding JSON, evaluation manifests, prompts, memory bodies and Skill frontmatter. PowerShell 5.1's `Set-Content -Encoding UTF8` can write these inputs. Use UTF-8 without a BOM for external JSON consumed by the original contract compiler to retain compatibility with the frozen reference implementation.
 

@@ -28,6 +28,8 @@ ergora workflow preview structure-review 1.0.0 \
 
 对于 `standalone-graph`，使用与 `ergora workflow run` 相同的端口值和上限。同时提供 `manifest` 与 `manifest_digest` 可对照当前预览校验特定冻结目录。可选的 `timeout`、`recoverable`、`pause_before_route` 和 `codex_config` 选择对应图选项。图门禁检查已知后端配置，并编译叶输入直接由根转发的提示；依赖生产者或条件跳过的叶保留其执行期准入检查。报告展示精确静态阻塞点以及已准入叶请求的后端与模式。输出位置、模型认证与后端实时就绪属于实际执行路径。
 
+图预览支持 `routing_profile`、`use_project_bindings`、`backend_overrides`、`allow_provider_switch` 和 `backend_reason`，使用与图执行相同的选择规则。CLI 预览受阻时输出 JSON 报告并返回退出码 1。
+
 要预览有界的 Python 固定审查跟进，提供包含 `branch`、`manifest`、`manifest_digest` 和 `inputs` 的 `fixed_follow_up`，并选择原 `pause_before_route` 与 `recoverable: true`。预览使用与 `run_graph` 相同的本地准入检查，报告所选分支、manifest 摘要、grant 摘要、inputs 摘要与输出投影。与子实例绑定的错误保留子路径。批准与原 Job 的实时检查仍属于执行所选跟进的步骤。
 
 
@@ -282,18 +284,18 @@ ergora workflow run my-project ./conditional-review-manifest --manifest-digest M
 
 |预设|当前工作流根|用途|
 |---|---|---|
-| `training-optimization-specialists` | `ergora-training-specialist-proposal@1.0.4` | 运行时探针、四个并行领域专家、跨域综合与独立测量审查，覆盖十九个规范方向。[方向选择](../../training/specialists.md) |
-| `engineering-review-orthogonal` | `ergora-orthogonal-review@1.0.5` | 对同一候选执行架构、代码质量、行为正确性和测试质量四项必需审查。[调用与汇总](../../review/invoke-and-aggregate.md) |
+| `training-optimization-specialists` | `ergora-training-specialist-proposal@1.0.5` | 运行时探针、四个并行领域专家、跨域综合与独立测量审查，覆盖十九个规范方向。[方向选择](../../training/specialists.md) |
+| `engineering-review-orthogonal` | `ergora-orthogonal-review@1.0.6` | 对同一候选执行架构、代码质量、行为正确性和测试质量四项必需审查。[调用与汇总](../../review/invoke-and-aggregate.md) |
 | `training-flow-map` | `ergora-training-flow-map@1.1.4` | 对完整训练源码与配置绘制流图。调用 `root/map`。[上手示例](../../getting-started.md) |
 | `evidence-report` | `ergora-evidence-report@1.0.5` | 从原工程、实验或研究材料撰写报告。调用 `root/author`。[证据报告](../../review/evidence-reports.md) |
 | `optimization-report` | `ergora-optimization-report@1.0.3` | 从原基线、候选、测量与决策撰写优化报告。调用 `root/author`。[优化报告](../../review/evidence-reports.md) |
-| `template-forge` | `ergora-template-forge@1.0.0` | 提出一项模板变更，并根据原始任务审查提案。[模板编写](../../delivery/bundled-presets.md) |
+| `template-forge` | `ergora-template-forge@1.0.1` | 提出一项模板变更，并根据原始任务审查提案。[模板编写](../../delivery/bundled-presets.md) |
 
 ```bash
 ergora workflow presets
 ergora workflow install-preset engineering-review-orthogonal
-ergora workflow show ergora-orthogonal-review 1.0.5 --material
-ergora workflow agents show ergora-architecture-reviewer 1.0.1 --material
+ergora workflow show ergora-orthogonal-review 1.0.6 --material
+ergora workflow agents show ergora-architecture-reviewer 1.0.4 --material
 ```
 
 导入后可按[完整清单流程](#保存和分享完整组合)预览并冻结选定工作流，或用 `workflow lock --preset` 锁定依赖，再用 `workflow sync` 在其他环境导入完整闭包。两个报告作者从共享库取得同一 Skill，冻结包各自保留完整资源及摘要。预训练和后训练领域 Skill 可按需加入[自定义审查定义](../../review/training.md)。

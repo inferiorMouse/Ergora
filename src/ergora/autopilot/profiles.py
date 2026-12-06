@@ -12,7 +12,7 @@ from typing import Any
 
 import yaml
 
-from ergora.autopilot._types import AutopilotNotFoundError
+from ergora.autopilot._types import AutopilotConflictError, AutopilotNotFoundError
 from ergora.configuration import catalog
 from ergora.configuration import validation as contracts
 from ergora.configuration.document_yaml import load_document_yaml
@@ -93,6 +93,8 @@ _DISALLOWED_KEY_SEGMENT_RE = re.compile(
 
 _TOP_LEVEL_KEYS = frozenset({
     "loop",
+    "distill_lessons",
+    "mode_defaulted",
     "schema_version",
     "name",
     "description",
@@ -111,7 +113,10 @@ _TOP_LEVEL_KEYS = frozenset({
     "auto_accept",
     "inputs",
 })
+TIMEOUT_FIELDS = frozenset({"leaf_timeout_seconds", "inactivity_timeout_seconds"})
+_WORKFLOW_BUDGET_FIELDS = TIMEOUT_FIELDS | {"wall_seconds", "max_rounds"}
 _BUDGET_KEYS = frozenset({
+    "defaulted_fields",
     "wall_seconds",
     "inactivity_timeout_seconds",
     "leaf_timeout_seconds",
@@ -136,10 +141,10 @@ _ROUTING_KEYS = frozenset({
     "backend_reason",
 })
 _BACKEND_CONFIG_KEYS = frozenset({"codex"})
-_NODE_OVERRIDE_KEYS = frozenset({"backend", "model", "effort", "mode"})
+_NODE_OVERRIDE_KEYS = TIMEOUT_FIELDS | {"backend", "model", "effort", "mode"}
 _INSTANCE_PATH_SCHEMA = contracts.COMPOSITION_INPUT["properties"]["instance"]
 _INSTANCE_PATH_RE = re.compile(_INSTANCE_PATH_SCHEMA["pattern"])
-_INPUT_KEYS = frozenset({"task_text", "task_file", "context_files", "source_excerpts", "carryover_blockers", "extra"})
+_INPUT_KEYS = frozenset({"repo_view", "task_text", "task_file", "context_files", "source_excerpts", "carryover_blockers", "extra"})
 _SOURCE_EXCERPT_KEYS = frozenset({"path", "start_line", "end_line", "source_commit"})
 _CARRYOVER_BLOCKER_KEYS = frozenset({
     "producer_leaf",
@@ -267,54 +272,70 @@ def _require_int_range(value: Any, label: str, minimum: int, maximum: int) -> in
     return value
 
 
-def _normalize_optional_leaf_timeout(raw_value: Any, wall_seconds: int) -> int | None:
+def _normalize_optional_leaf_timeout(raw_value: Any, wall_seconds: int, maximum: int) -> int | None:
     if raw_value is None:
         return None
-    leaf = _require_int_range(raw_value, "budget.leaf_timeout_seconds", 1, 3600)
+    leaf = _require_int_range(raw_value, "budget.leaf_timeout_seconds", 1, maximum)
     if leaf > wall_seconds:
         raise ValueError("budget.leaf_timeout_seconds must not exceed budget.wall_seconds")
     return leaf
 
 
-def _is_review_leaves_workflow(workflow: str) -> bool:
-    preset = workflow_definitions.presets_by_id().get(workflow)
-    return isinstance(preset, dict) and preset.get("runtime") == "review-leaves"
-
-
-def _normalize_budget(raw: Any, *, review_defaults: bool = False) -> dict[str, int | None]:
-    default_wall = REVIEW_DEFAULT_WALL_SECONDS if review_defaults else DEFAULT_WALL_SECONDS
-    default_inactivity = (
-        REVIEW_DEFAULT_INACTIVITY_TIMEOUT_SECONDS if review_defaults else DEFAULT_INACTIVITY_TIMEOUT_SECONDS
+def _is_review_leaves_workflow(workflow: str, version: str | None) -> bool:
+    return any(
+        item["runtime"] == "review-leaves"
+        and (workflow == name or (workflow == item["root"]["id"] and version in (None, item["root"]["version"])))
+        for name, item in workflow_definitions.presets_by_id().items()
     )
-    default_rounds = REVIEW_DEFAULT_MAX_ROUNDS if review_defaults else DEFAULT_MAX_ROUNDS
+
+
+def _workflow_defaults(review: bool) -> dict[str, int | None]:
+    if review:
+        return {"wall_seconds": REVIEW_DEFAULT_WALL_SECONDS, "max_rounds": REVIEW_DEFAULT_MAX_ROUNDS,
+                "leaf_timeout_seconds": REVIEW_DEFAULT_WALL_SECONDS,
+                "inactivity_timeout_seconds": REVIEW_DEFAULT_INACTIVITY_TIMEOUT_SECONDS}
+    return {"wall_seconds": DEFAULT_WALL_SECONDS, "max_rounds": DEFAULT_MAX_ROUNDS,
+            "leaf_timeout_seconds": None, "inactivity_timeout_seconds": DEFAULT_INACTIVITY_TIMEOUT_SECONDS}
+
+
+def declared_budget(budget: dict[str, Any], expected_defaults: dict | None = None) -> dict[str, Any]:
+    """Recover the operator's budget selections from a materialized profile."""
+    defaults = budget.get("defaulted_fields", [])
+    if not isinstance(defaults, list) or any(not isinstance(k, str) or k not in _WORKFLOW_BUDGET_FIELDS for k in defaults):
+        raise ValueError("budget.defaulted_fields must list workflow-dependent budget fields")
+    if expected_defaults is not None:
+        # Editing a materialized value makes it explicit, including on a loaded profile.
+        defaults = [k for k in defaults if type(budget.get(k)) is type(expected_defaults[k]) and budget.get(k) == expected_defaults[k]]
+    return {k: v for k, v in budget.items() if k != "defaulted_fields" and k not in defaults}
+
+
+def timeout_ceiling(budget: dict) -> int:
+    # Existing small overrides may exceed the remaining wall. Dispatch clamps them at launch.
+    return max(3600, declared_budget(budget).get("wall_seconds", 0))
+
+
+def _normalize_budget(raw: Any, *, review_defaults: bool = False) -> dict[str, Any]:
+    defaults = _workflow_defaults(review_defaults)
     if raw is None:
-        return {
-            "wall_seconds": default_wall,
-            "inactivity_timeout_seconds": default_inactivity,
-            "leaf_timeout_seconds": None,
-            "max_concurrency": DEFAULT_MAX_CONCURRENCY,
-            "max_rounds": default_rounds,
-            "max_prompt_bytes": DEFAULT_MAX_PROMPT_BYTES,
-            "checkpoint_ttl_seconds": None,
-        }
+        raw = {}
     if not isinstance(raw, dict):
         raise ValueError("Autopilot budget must be a mapping")
     _check_allowed_keys(raw, _BUDGET_KEYS, "budget")
-    wall = _require_int_range(raw.get("wall_seconds", default_wall), "budget.wall_seconds", 10, 86_400)
-    inactivity = _require_int_range(
-        raw.get("inactivity_timeout_seconds", default_inactivity),
-        "budget.inactivity_timeout_seconds",
-        1,
-        3600,
-    )
-    leaf = _normalize_optional_leaf_timeout(raw.get("leaf_timeout_seconds"), wall)
+    raw = declared_budget(raw, defaults)
+    wall = _require_int_range(raw.get("wall_seconds", defaults["wall_seconds"]), "budget.wall_seconds", 10, 86_400)
+    maximum = timeout_ceiling(raw)
+    inactivity = _require_int_range(raw.get("inactivity_timeout_seconds", defaults["inactivity_timeout_seconds"]),
+                                    "budget.inactivity_timeout_seconds", 1, maximum)
+    leaf = _normalize_optional_leaf_timeout(raw.get("leaf_timeout_seconds"), wall, maximum)
+    if "leaf_timeout_seconds" not in raw:
+        leaf = defaults["leaf_timeout_seconds"]
     max_concurrency = _require_int_range(
         raw.get("max_concurrency", DEFAULT_MAX_CONCURRENCY),
         "budget.max_concurrency",
         MIN_MAX_CONCURRENCY,
         MAX_MAX_CONCURRENCY,
     )
-    rounds = _require_int_range(raw.get("max_rounds", default_rounds), "budget.max_rounds", 1, 20)
+    rounds = _require_int_range(raw.get("max_rounds", defaults["max_rounds"]), "budget.max_rounds", 1, 20)
     max_prompt = _require_int_range(
         raw.get("max_prompt_bytes", DEFAULT_MAX_PROMPT_BYTES),
         "budget.max_prompt_bytes",
@@ -328,6 +349,7 @@ def _normalize_budget(raw: Any, *, review_defaults: bool = False) -> dict[str, i
         else _require_int_range(ttl_raw, "budget.checkpoint_ttl_seconds", 1, 604_800)
     )
     return {
+        "defaulted_fields": sorted(_WORKFLOW_BUDGET_FIELDS.difference(raw)),
         "wall_seconds": wall,
         "inactivity_timeout_seconds": inactivity,
         "leaf_timeout_seconds": leaf,
@@ -336,6 +358,12 @@ def _normalize_budget(raw: Any, *, review_defaults: bool = False) -> dict[str, i
         "max_prompt_bytes": max_prompt,
         "checkpoint_ttl_seconds": ttl,
     }
+
+
+def bind_workflow_budget(config: dict, root: dict, presets: dict) -> None:
+    """Apply defaults for the exact installed root after its identity becomes known."""
+    review = any(item["root"] == root and item["runtime"] == "review-leaves" for item in presets.values())
+    config["budget"] = _normalize_budget(declared_budget(config["budget"]), review_defaults=review)
 
 
 def _default_review_effort(
@@ -390,13 +418,17 @@ def _validate_direct_antigravity_routing(normalized: dict[str, Any]) -> None:
         catalog.validate_antigravity_model_effort(model, review_effort)
 
 
-def _normalize_single_node_override(override: Any, entry: str) -> dict[str, str]:
+def _normalize_single_node_override(override: Any, entry: str, maximum: int) -> dict[str, Any]:
     if not isinstance(override, dict):
         raise ValueError(f"{entry} must be a mapping")
     _check_allowed_keys(override, _NODE_OVERRIDE_KEYS, entry)
     if not override:
-        raise ValueError(f"{entry} must contain at least one of backend, model, effort, or mode")
-    fields: dict[str, str] = {}
+        raise ValueError(f"{entry} must contain at least one of backend, model, effort, or mode, or a timeout field")
+    fields: dict[str, Any] = {
+        k: _require_int_range(override[k], f"{entry}.{k}", 1, maximum) for k in TIMEOUT_FIELDS.intersection(override)
+    }
+    if fields.keys() >= TIMEOUT_FIELDS:
+        _check_timeout_pair(fields, entry)
     for key, max_len in (("backend", 64), ("model", 128)):
         if key in override:
             text = _optional_str(override[key], f"{entry}.{key}", max_len=max_len)
@@ -412,17 +444,63 @@ def _normalize_single_node_override(override: Any, entry: str) -> dict[str, str]
     return fields
 
 
-def _normalize_node_overrides(raw: Any) -> dict[str, dict[str, str]]:
+def _check_timeout_pair(values: dict[str, Any], label: str) -> None:
+    hard = values["leaf_timeout_seconds"]
+    if hard is not None and values["inactivity_timeout_seconds"] > hard:
+        raise ValueError(f"{label}: inactivity_timeout_seconds must not exceed leaf_timeout_seconds")
+
+
+def _normalize_node_overrides(raw: Any, maximum: int) -> dict[str, dict[str, Any]]:
     label = "routing.node_overrides"
     if not isinstance(raw, dict):
         raise ValueError(f"{label} must be a mapping")
-    normalized: dict[str, dict[str, str]] = {}
+    normalized: dict[str, dict[str, Any]] = {}
     for path, override in raw.items():
-        # The root is a compiled instance too. Admission will reject it as a non-leaf.
         if path != "root" and (len(path) > _INSTANCE_PATH_SCHEMA["maxLength"] or not _INSTANCE_PATH_RE.fullmatch(path)):
             raise ValueError(f"Malformed leaf path in {label}: {path!r}")
-        normalized[path] = _normalize_single_node_override(override, f"{label}[{path!r}]")
+        normalized[path] = _normalize_single_node_override(override, f"{label}[{path!r}]", maximum)
     return normalized
+
+
+def _timeout_selections(values: dict, source: str) -> dict:
+    return {field: {"value": values[field], "source": f"{source}.{field}"}
+            for field in TIMEOUT_FIELDS.intersection(values)}
+
+
+def _resolve_leaf_timeouts(config: dict, path: str, review_templates: set[str]) -> dict:
+    lineage = [path]
+    while "/" in lineage[-1]:
+        lineage.append(lineage[-1].rsplit("/", 1)[0])
+    template = next((ancestor for ancestor in lineage if ancestor in review_templates), None)
+    source = f"workflow_defaults[{template!r}]" if template else "global_defaults"
+    defaults = _timeout_selections(_workflow_defaults(template is not None), source)
+    explicit = _timeout_selections(declared_budget(config["budget"]), "budget")
+    overrides = config["routing"].get("node_overrides", {})
+    node_fields = {}
+    for node in reversed(lineage):
+        if node in overrides:
+            node_fields.update(_timeout_selections(overrides[node], f"routing.node_overrides[{node!r}]"))
+    explicit.update(node_fields)
+    # Run-wide budgets historically allow the hard deadline to preempt a longer idle window.
+    if node_fields and explicit.keys() >= TIMEOUT_FIELDS:
+        _check_timeout_pair({k: v["value"] for k, v in explicit.items()}, path)
+    return {**defaults, **explicit}
+
+
+def resolve_timeouts(config: dict, leaves: list[dict], instances: list[dict], presets: dict) -> dict:
+    review_roots = [item["root"] for item in presets.values() if item["runtime"] == "review-leaves"]
+    review_templates = {item["path"] for item in instances if item["kind"] == "workflow" and item["ref"] in review_roots}
+    policies = {}
+    for leaf in leaves:
+        path = leaf["path"]
+        policy = _resolve_leaf_timeouts(config, path, review_templates)
+        if "capability" in leaf:
+            idle = policy["inactivity_timeout_seconds"]
+            if idle["source"].startswith("routing.node_overrides"):
+                raise ValueError(f"{path}: {leaf['capability']} does not expose output activity for {idle['source']}")
+            idle["enforced"] = False
+        policies[path] = policy
+    return policies
 
 
 def normalize_leaf_skills(raw: object) -> dict[str, list[str]]:
@@ -457,7 +535,7 @@ def _normalize_backend_configs(raw: Any, codex_alias: str | None) -> dict[str, s
     return normalized
 
 
-def _normalize_routing(raw: Any) -> dict[str, Any]:
+def _normalize_routing(raw: Any, maximum: int) -> dict[str, Any]:
     if raw is None:
         raw = {}
     if not isinstance(raw, dict):
@@ -478,7 +556,7 @@ def _normalize_routing(raw: Any) -> dict[str, Any]:
         raise ValueError("routing.allow_provider_switch requires a non-empty routing.backend_reason")
     codex_config = _optional_str(raw.get("codex_config"), "routing.codex_config", max_len=1024)
     backend_configs = _normalize_backend_configs(raw.get("backend_configs", {}), codex_config)
-    node_overrides = _normalize_node_overrides(raw.get("node_overrides", {}))
+    node_overrides = _normalize_node_overrides(raw.get("node_overrides", {}), maximum)
     normalized: dict[str, Any] = {
         "backend": backend,
         "model": _optional_str(raw.get("model"), "routing.model", max_len=128),
@@ -685,6 +763,18 @@ def _normalize_context_files(raw: Any) -> list[str]:
     return context_files
 
 
+def _normalize_repo_view(view) -> dict:
+    if (not isinstance(view, dict) or view.keys() - {"commit", "paths"} or not isinstance(view.get("commit"), str)
+            or not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", view["commit"])):
+        raise ValueError("inputs.repo_view requires a full commit OID and optional relative paths")
+    result = {"commit": view["commit"]}
+    if "paths" in view:
+        if not isinstance(view["paths"], list):
+            raise ValueError("inputs.repo_view.paths must be a list of repository paths")
+        result["paths"] = [relative_input_path(path) for path in view["paths"]]
+    return result
+
+
 def _normalize_inputs(raw: Any) -> dict[str, Any]:
     if raw is None:
         return {"task_text": None, "task_file": None, "context_files": [], "extra": {}}
@@ -712,6 +802,8 @@ def _normalize_inputs(raw: Any) -> dict[str, Any]:
         "context_files": context_files,
         "extra": extra_raw,
     }
+    if "repo_view" in raw:
+        result["repo_view"] = _normalize_repo_view(raw["repo_view"])
     if source_excerpts:
         result["source_excerpts"] = source_excerpts
     if carryover_blockers:
@@ -759,24 +851,31 @@ def normalize_config(raw: dict[str, Any], *, require_goal: bool = False) -> dict
     )
     goal = _optional_str(raw.get("goal"), "goal", max_len=16_384, allow_newlines=True)
     inputs = _normalize_inputs(raw.get("inputs"))
+    version = _optional_str(raw.get("workflow_version"), "workflow_version", max_len=64)
     if require_goal and goal is None and inputs["task_text"] is None and inputs["task_file"] is None:
         raise ValueError("Autopilot run requires a goal, inputs.task_text, or inputs.task_file")
+    budget = _normalize_budget(raw.get("budget"), review_defaults=_is_review_leaves_workflow(workflow, version))
     result: dict[str, Any] = {
         "schema_version": 1,
         "name": validated_name,
         "description": _optional_str(raw.get("description"), "description", max_len=512),
         "project": project,
         "workflow": workflow,
-        "workflow_version": _optional_str(raw.get("workflow_version"), "workflow_version", max_len=64),
+        "workflow_version": version,
         "goal": goal,
         "mode": mode,
         "default_gate": default_gate,
         "auto_accept": effective_auto_accept,
-        "budget": _normalize_budget(raw.get("budget"), review_defaults=_is_review_leaves_workflow(workflow)),
-        "routing": _normalize_routing(raw.get("routing")),
+        "budget": budget,
+        "routing": _normalize_routing(raw.get("routing"), timeout_ceiling(budget)),
         "checkpoints": checkpoints,
         "inputs": inputs,
     }
+    if _require_bool(raw.get("distill_lessons", False), "distill_lessons"):
+        result["distill_lessons"] = True
+    if ((inputs["context_files"] or "repo_view" in inputs) and mode == "text-only"
+            and _require_bool(raw.get("mode_defaulted", "mode" not in raw), "mode_defaulted")):
+        result["mode_defaulted"] = True
     if "loop" in raw:
         from ergora.graph.loop import LoopNode
 
@@ -797,8 +896,8 @@ def normalize_config(raw: dict[str, Any], *, require_goal: bool = False) -> dict
     return result
 
 
-def parse_config_bytes(raw: bytes, suffix: str, *, require_goal: bool = False) -> dict[str, Any]:
-    """Parse YAML, TOML, or JSON config bytes into a normalized Autopilot config."""
+def config_document(raw: bytes, suffix: str) -> dict[str, Any]:
+    """Read an operator configuration before applying run-specific options."""
     ext = suffix.lower()
     text = raw.decode("utf-8-sig")
     if ext in (".yaml", ".yml"):
@@ -817,14 +916,21 @@ def parse_config_bytes(raw: bytes, suffix: str, *, require_goal: bool = False) -
         raise ValueError(f"Unsupported Autopilot config extension {ext!r}; use .yaml, .yml, .toml, or .json")
     if not isinstance(loaded, dict):
         raise ValueError("Autopilot config file must decode to a mapping")
-    return normalize_config(loaded, require_goal=require_goal)
+    return loaded
+
+
+def parse_config_bytes(raw: bytes, suffix: str, *, require_goal: bool = False) -> dict[str, Any]:
+    return normalize_config(config_document(raw, suffix), require_goal=require_goal)
+
+
+def read_config_document(path: Path) -> dict[str, Any]:
+    resolved = path.expanduser()
+    raw = read_regular_bytes(resolved, max_bytes=MAX_CONFIG_BYTES)
+    return config_document(raw, resolved.suffix)
 
 
 def load_config_file(path: Path, *, require_goal: bool = False) -> dict[str, Any]:
-    """Read and validate an Autopilot YAML/TOML/JSON config file safely."""
-    resolved = path.expanduser()
-    raw = read_regular_bytes(resolved, max_bytes=MAX_CONFIG_BYTES)
-    return parse_config_bytes(raw, resolved.suffix, require_goal=require_goal)
+    return normalize_config(read_config_document(path), require_goal=require_goal)
 
 
 def autopilot_root(state: State, *, create: bool = False) -> Path:
@@ -872,7 +978,7 @@ def save_profile(
     target = _profile_path(state, safe_name, create_dir=True)
     with file_lock(directory / ".profiles.lock"):
         if not overwrite and (target.exists() or target.is_symlink()):
-            raise ValueError(f"Autopilot profile already exists: {safe_name}")
+            raise AutopilotConflictError(f"Autopilot profile already exists: {safe_name}")
         write_atomic_bytes(target, encoded, mode=0o600, exclusive=not overwrite)
     return {**record, "path": str(target)}
 
@@ -893,7 +999,11 @@ def _read_profile_record(path: Path, expected_name: str) -> dict[str, Any]:
         raise ValueError(f"Corrupted Autopilot profile record: {expected_name}")
     if record.get("name") != expected_name:
         raise ValueError(f"Autopilot profile name mismatch on disk: {expected_name}")
-    config = normalize_config(record.get("config", {}), require_goal=False)
+    stored = record.get("config", {})
+    config = normalize_config(stored)
+    if "defaulted_fields" not in (stored.get("budget") or {}):
+        # Records predating timeout provenance are sealed over their materialized values.
+        config["budget"].pop("defaulted_fields")
     expected_digest = canonical_sha256(config)
     if record.get("config_sha256") != expected_digest:
         raise ValueError(f"Autopilot profile digest mismatch: {expected_name}")
@@ -971,16 +1081,14 @@ def export_profile_yaml(profile: dict[str, Any]) -> str:
         clean["specialist_groups"] = list(normalized["specialist_groups"])
     if normalized.get("leaf_skills"):
         clean["leaf_skills"] = normalized["leaf_skills"]
-    if normalized["name"]:
-        clean["name"] = normalized["name"]
-    if normalized["description"]:
-        clean["description"] = normalized["description"]
-    if normalized["goal"]:
-        clean["goal"] = normalized["goal"]
-    clean["mode"] = normalized["mode"]
+    for key in ("name", "description", "goal", "distill_lessons"):
+        if normalized.get(key):
+            clean[key] = normalized[key]
+    if not normalized.get("mode_defaulted"):
+        clean["mode"] = normalized["mode"]
     clean["default_gate"] = normalized["default_gate"]
     clean["auto_accept"] = normalized["auto_accept"]
-    clean["budget"] = normalized["budget"]
+    clean["budget"] = declared_budget(normalized["budget"])
     if "loop" in normalized:
         clean["loop"] = normalized["loop"]
     routing = {k: v for k, v in normalized["routing"].items() if v not in (None, False)}

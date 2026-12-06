@@ -58,9 +58,8 @@ else:
 @pytest.mark.skipif(os.name == "nt", reason="Bash installer; native PowerShell installer has a Windows CI check")
 @pytest.mark.parametrize("options,extras", [
     ([], "web"),
-    (["--profile", "development"], "web,temporal"),
-    (["--profile", "research"], "web,temporal,gepa"),
-    (["--profile", "control", "--with-gepa", "--with-temporal", "--with-gepa"], "web,gepa,temporal"),
+    (["--profile", "development"], "web"),
+    (["--profile", "research"], "web"),
 ])
 def test_installer_upgrades_symlinked_directories_and_preserves_foreign_command(tmp_path, options, extras):
     """Run the real shell entry point; only venv/package installation is substituted."""

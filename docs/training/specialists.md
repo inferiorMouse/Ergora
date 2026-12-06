@@ -8,7 +8,7 @@ Install `training-optimization-specialists`. Run `ergora workflow presets` to ch
 
 ```bash
 ergora workflow install-preset training-optimization-specialists
-ergora workflow show ergora-training-specialist-proposal 1.0.4 --material
+ergora workflow show ergora-training-specialist-proposal 1.0.5 --material
 ```
 
 The runtime probe reads actual configuration and original reports to identify the effective execution path and evidence gaps. Supply a reproducible symptom, entry point, fixed workload, hardware and the original sampling window. Keep gaps `unknown` and request bounded measurements from the original runner.

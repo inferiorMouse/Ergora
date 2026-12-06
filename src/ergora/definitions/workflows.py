@@ -397,8 +397,9 @@ def _preset_catalog() -> dict:
 class _PresetBundles:
     """Cache verified bundles and keep materialized Skills alive for the operation."""
 
-    def __init__(self, operation: ExitStack):
+    def __init__(self, operation: ExitStack, directory: Path | None = None):
         self._operation = operation
+        self._directory = _PRESETS if directory is None else directory
         self._cache: dict[Path, dict] = {}
         self._shared: dict[str, Path] | None = None
         self._stage: Path | None = None
@@ -411,7 +412,7 @@ class _PresetBundles:
 
     def _shared_source(self, name: str) -> Path | None:
         if self._shared is None:
-            self._shared = definition_bundles.shared_skill_sources(_PRESETS / "skills")
+            self._shared = definition_bundles.shared_skill_sources(self._directory / "skills")
         return self._shared.get(name)
 
     def resolve(self, kind: str, selectors: object) -> list[dict]:
@@ -427,7 +428,7 @@ class _PresetBundles:
             seen.add(selector)
             identity = _cov_id(selector, label)
             relative = definition_bundles.relative_path(f"{kind}s/{identity}", label)
-            source = _PRESETS / relative
+            source = self._directory / relative
             if source not in self._cache:
                 materialized = definition_bundles.materialize_shared_skills(
                     source, manifest, self._shared_source, partial(self._destination, relative),
@@ -446,25 +447,43 @@ class _PresetBundles:
         if root not in workflows:
             raise ValueError("Bundled preset workflow root must be a declared workflow")
         if "bundle_sha256" in entry:
-            refs = {kind + "s": sorted((_reference(doc, kind) for doc in documents), key=lambda ref: ref["id"])
+            refs = {kind + "s": [_reference(doc, kind) for doc in documents]
                     for kind, documents in (("agent", agents), ("workflow", workflows))}
-            if canonical_sha256(refs) != entry["bundle_sha256"]:
+            if preset_bundle_sha256(refs) != entry["bundle_sha256"]:
                 raise ValueError("Bundled preset differs from its pinned definition closure")
         return agents, workflows, root
 
 
-def presets() -> list[dict]:
-    """List shipped recipes without creating State or probing execution tools."""
-    catalog = _preset_catalog()
+def bundled_skill_ids(directory: Path | None = None) -> list[str]:
+    """List shared Skill IDs available for explicit per-leaf selection."""
+    return sorted(definition_bundles.shared_skill_sources((directory or _PRESETS) / "skills"))
+
+
+def preset_bundle_sha256(refs: dict[str, list[dict]]) -> str:
+    """Bind the complete agent and workflow references independent of selector order."""
+    return canonical_sha256({key: sorted(items, key=lambda ref: ref["id"]) for key, items in refs.items()})
+
+
+def preset_reference(directory: Path, kind: str, selector: str) -> dict:
+    """Inspect a bundled definition with its shared Skills and return its installable identity."""
+    with ExitStack() as operation:
+        document, = _PresetBundles(operation, directory).resolve(kind, [selector])
+        return _reference(document, kind)
+
+
+def inspect_preset_catalog(directory: Path, catalog: dict) -> list[dict]:
+    """Verify the selected catalog, materialized bundles and historical coverage."""
     known = set(catalog)
+    shared_skills = bundled_skill_ids(directory)
     items: list[dict] = []
     with ExitStack() as operation:
-        bundles = _PresetBundles(operation)
+        bundles = _PresetBundles(operation, directory)
         for identity, entry in catalog.items():
             _, _, root = bundles.recipe(entry)
             item: dict[str, Any] = {
                 "id": identity,
                 "description": entry["description"],
+                "available_shared_skills": shared_skills.copy(),
                 "runtime": entry["runtime"],
                 "root": _reference(root, "workflow"),
             }
@@ -473,6 +492,11 @@ def presets() -> list[dict]:
             items.append(item)
         _catalog_coverage_history({item["id"]: item for item in items}, catalog)
     return items
+
+
+def presets() -> list[dict]:
+    """List shipped recipes without creating State or probing execution tools."""
+    return inspect_preset_catalog(_PRESETS, _preset_catalog())
 
 
 def preset_coverage(identity: str) -> dict | None:
@@ -623,7 +647,7 @@ def install_preset(state: State, identity: str) -> dict:
     """
     catalog = _preset_catalog()
     if identity not in catalog:
-        raise ValueError(f"Unknown bundled composition: {identity}")
+        raise ValueError(f"Unknown bundled composition: {identity}. Available presets: {', '.join(sorted(catalog))}")
     entry = catalog[identity]
     with ExitStack() as operation:
         bundles = _PresetBundles(operation)
@@ -783,7 +807,7 @@ def stage_leaf_skills(directory: Path, selection: dict[str, list[str]], *, index
     pins = {}
     for identity in ids:
         if identity not in catalog:
-            raise ValueError(f"Unknown bundled shared Skill ID: {identity}")
+            raise ValueError(f"Unknown bundled shared Skill ID: {identity}. Available IDs: {', '.join(sorted(catalog))}")
         source = catalog[identity]
         original = inventory_tree(source, reject_symlink_ancestors=True, max_directories=500, max_depth=32)
         target = directory / identity

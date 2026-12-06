@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-specialist-fanout",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Parallel four-domain readonly screening fanout over kernels/compile, MoE/comm, parallel/memory, and pipeline/schedule.",
   "resources": [
     {
@@ -42,8 +42,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-domain-kernels-compile-analyst",
-        "version": "1.0.1",
-        "digest": "dec923bf2007fa530e7dc826bc2b9f53a139d07bf6be30182ab90875a89b9bcc"
+        "version": "1.0.2",
+        "digest": "2a925d01a9b00c13e5a0da25f5e673bf769dbc0b0897766011917a7ce0d1c2a0"
       },
       "role": "kernel-tuner",
       "depends_on": [],
@@ -74,8 +74,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-domain-moe-comm-analyst",
-        "version": "1.0.1",
-        "digest": "b1a09fb708e1ee7de34e9dcad11c7f2b26ed406bc54b26a615591a3aa59bb7b9"
+        "version": "1.0.2",
+        "digest": "f16d1d1b35bb08a780e3a030917fccbce63e1a293a63c825c33b9429ac1c9cb3"
       },
       "role": "performance-analyst",
       "depends_on": [],
@@ -106,8 +106,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-domain-parallel-memory-analyst",
-        "version": "1.0.1",
-        "digest": "2ceabed2b608c8462cf1379c2dc421aeb382809eeb7f1596052c537673cd6d9b"
+        "version": "1.0.2",
+        "digest": "b24ce021b185d474918a016b6bc8b1737a67c2d4874ed0a31dee8dee74a5d885"
       },
       "role": "performance-analyst",
       "depends_on": [],
@@ -138,8 +138,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-domain-pipeline-schedule-analyst",
-        "version": "1.0.1",
-        "digest": "08f6700969fa507440d339e008ea85d3432dfe650746ea49670d2ebcf13ca74c"
+        "version": "1.0.2",
+        "digest": "d985f47dd84df08701343833ffce44cc46c234911d2323f3bc6a6e7bfdd745c8"
       },
       "role": "performance-analyst",
       "depends_on": [],

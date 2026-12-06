@@ -105,7 +105,7 @@ def test_checkpointed_agent_local_job_feedback_rounds(base, monkeypatch, target,
         decision = run["pending_decision"]["decision_id"]
         run = engine.decide_run(state, run["run_id"], "approve", options=engine.DecisionOptions(
             expected_decision_id=decision, leaf_runner=respond))
-    assert run["status"] == "completed", run.get("stop_reason") or run.get("acceptance_report")
+    assert run["status"] == ("awaiting_acceptance" if expected == "max_rounds" else "completed")
     assert run["loop_stop_reason"] == expected and run["round"] == 2 and used
     assert calls == [("plan", 1), ("feedback", 1), ("plan", 2), ("feedback", 2)]
     assert run["round_history"][0]["loop_feedback"]["falsified_constraints"] == card_feedback(1)["falsified_constraints"]
@@ -456,7 +456,8 @@ def test_driver_loss_charges_original_job_deadline_before_feedback(base, monkeyp
 
     monkeypatch.setattr(budget_clock, "datetime", Later)
     resumed = engine.advance_run(state, run["run_id"], leaf_runner=agent)
-    assert resumed["status"] == "failed" and "budget" in resumed["stop_reason"]
+    assert resumed["status"] == "awaiting_decision" and "budget" in resumed["stop_reason"]
+    assert resumed["pending_decision"]["options"] == ["abort"]
     assert leaves == ["root/plan"]
 
 
@@ -529,7 +530,7 @@ if p["mode"] == "diagnostic":
                     "source": p["diagnostic"]["source"], "provenance": PROVENANCE}
 print(json.dumps(row))
 '''.replace('PROVENANCE', repr(provenance)), encoding="utf-8")
-    grant = {"capability": "job.local", "request": {"command": [sys.executable, str(script)], "timeout_seconds": 20},
+    grant = {"capability": "job.local", "request": {"command": [sys.executable, str(script)], "timeout_seconds": 60},
              "driver_sha256": hashlib.sha256(script.read_bytes()).hexdigest(), "driver_arg": 1,
              "candidates": ids, "seed": ids[0], "workload": "a"*64, "baseline": ids[0], "oracle": "b"*64,
              "constraints": {"devices": "one"}, "unit": "samples/window",
@@ -625,6 +626,7 @@ def test_diagnostic_card_verification_in_text_only_prompts(base, monkeypatch, sc
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(allowed_tools=("job.local",)))
     nodes = run["node_states"]
     assert run["config"]["mode"] == "text-only"
+    assert nodes[benchmark.JOB]["status"] == "completed", (run["status"], run.get("stop_reason"), nodes[benchmark.JOB])
     job_dir = state.root / "graph-jobs" / nodes[benchmark.JOB]["last_run_id"]
     output = json.loads((job_dir / "output.json").read_bytes())
     stdout = hashlib.sha256(output["artifacts"]["stdout.txt"]["text"].encode()).hexdigest()
@@ -846,6 +848,62 @@ def test_stopped_benchmark_preserves_original_round(base, monkeypatch):
     assert not (state.root / "graph-jobs").exists()
 
 
+def test_stop_uses_sent_benchmark_uid_when_round_archive_is_missing(base, monkeypatch):
+    from ergora.agents import job_tool
+    from ergora.autopilot import _store, benchmark, tool_nodes
+    from ergora.runtime.jobs.contract import JobObservation
+
+    state, _, _ = base
+    config = benchmark_config(base, rounds=2)
+    config["specialist_groups"] = ["parallel-memory"]
+    benchmark_agents(monkeypatch, config, "measured")
+    write = job_tool.write_immutable_record
+    completed = []
+
+    def interrupt_second_result(path, value):
+        if path.name == "terminal.json":
+            completed.append(value)
+            if len(completed) == 2:
+                raise OSError("Lost second Job result")
+        write(path, value)
+
+    monkeypatch.setattr(job_tool, "write_immutable_record", interrupt_second_result)
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(allowed_tools=("job.local",)))
+    assert run["round"] == 2 and run["status"] == "needs_reconciliation"
+    directory = state.root / "autopilot" / "runs" / run["run_id"]
+    entry, = run["in_flight_leaves"]
+    operation = state.root / "graph-jobs" / entry["agent_run_id"]
+    expected = json.loads((operation / "handle.json").read_bytes())
+    blob, = (directory / "rounds").iterdir()
+    blob.unlink()
+    cancelled = []
+
+    class Draining:
+        def cancel(self, handle):
+            cancelled.append(handle.uid)
+            return JobObservation("cancelling")
+
+    monkeypatch.setattr(job_tool, "get_job_runner", lambda *args, **kwargs: Draining())
+    dispatch = Path(entry["input_dir"]) / "dispatch.json"
+    original = dispatch.read_bytes()
+    dispatch.write_bytes(b"{}")
+    with pytest.raises(ValueError, match="round blob"):
+        engine.stop_run(state, run["run_id"])
+    assert not cancelled
+    dispatch.write_bytes(original)
+    with pytest.raises(ValueError, match="round blob"):
+        engine.stop_run(state, run["run_id"])
+    assert cancelled == [expected["uid"]]
+    assert json.loads((operation / "cancel-attempt.json").read_bytes()) == {"uid": expected["uid"], "cause": "stop"}
+
+    # Completion can race STOP. Only promote a result whose original selection still verifies.
+    write(operation / "terminal.json", completed[1])
+    projection = _store.load_run_projection(state, run["run_id"])[1]
+    job = next(leaf for leaf in run["leaves"] if leaf["path"] == benchmark.JOB)
+    with pytest.raises(ValueError, match="round blob"):
+        tool_nodes.inspect(state, projection, job, entry, recover=True, cancel=True)
+
+
 @pytest.mark.parametrize("late", [False, True])
 def test_two_oom_receipts_select_one_diagnostic_and_close_grant(base, monkeypatch, late):
     from ergora.autopilot import tool_nodes
@@ -1027,6 +1085,9 @@ def test_benchmark_review_and_handoff_use_committed_evidence(base, monkeypatch):
     config["loop"]["benchmark"]["baseline_relative_tolerance"] = .02
     prompts = benchmark_agents(monkeypatch, config, "measured")
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(allowed_tools=("job.local",)))
+    assert run["pending_decision"]["options"] == ["approve", "abort"]
+    run = engine.decide_run(state, run["run_id"], "approve",
+                            engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"]))
     assert run["status"] == "completed", run["stop_reason"]
     run_id = run["run_id"]
     seed = json.loads((state.root / "autopilot" / "runs" / run_id / "benchmark" / "round-1.json").read_bytes())
@@ -1058,3 +1119,342 @@ def test_benchmark_review_and_handoff_use_committed_evidence(base, monkeypatch):
         stored.write_text(json.dumps({**modified, "handoff_sha256": canonical_sha256(modified)}), encoding="utf-8")
         with pytest.raises(ValueError, match="does not match live completed run"):
             handoff.inspect_handoff(state, run_id, record["handoff_id"])
+
+
+def _paired_case(pairs, *, direction="at_least", threshold=.01, foreign_baseline=False):
+    from statistics import mean
+
+    from ergora.autopilot import benchmark
+
+    first, second = "a"*64, "b"*64
+    baseline = "9"*64 if foreign_baseline else first
+    rule = {"metric": "rate", "comparison": direction, "target": 200, "benchmark": {
+        "baseline": baseline, "workload": "c"*64, "oracle": "d"*64, "constraints": {"devices": "one"},
+        "unit": "samples", "seed": first, "candidates": [first, second], "request": {"timeout_seconds": 10},
+        "min_relative_improvement": threshold}}
+    old = {"current_best": {"candidate": first, "value": 100, "unit": "samples", "receipt": "1"*64},
+           "next_candidate": second, "next_diagnostic": False, "reference_baseline": 100,
+           "window_sha256": "e"*64, "slow": False, "wall": None}
+    trial = {"parameters": benchmark.data_argument(rule, old), "disposition": "measured", "quality_passed": True,
+             "paired_samples": pairs, "window_sha256": "e"*64, "interleaved": True, "profiled": False,
+             "block_ids": list(range(len(pairs))), "authority": "official"}
+    observed = {"trial": trial, "receipt": "f"*64, "job": "original", "stream": "stdout.txt", "measurement_mode": "trial",
+                "operation_id": "a"*32, "job_output_sha256": "0"*64, "authority": "official", "attempt_sha256": "3"*64}
+    design = {"candidate": second}
+    review = benchmark.RoundReview(design, {**design, "metrics": {"rate": mean(p[1] for p in pairs)}}, True)
+    return rule, old, observed, review
+
+
+@pytest.mark.parametrize(("direction", "delta", "threshold", "count", "reason"), [
+    ("at_least", 0, 0, 8, "no_material_improvement"), ("at_least", 1, .01, 8, "no_material_improvement"),
+    ("at_least", .01, .01, 8, "no_material_improvement"), ("at_least", .01, .01, 2, "insufficient_evidence"),
+    ("at_least", 4, .01, 7, "insufficient_evidence"), ("at_least", 4, .01, 129, "insufficient_evidence"), ("at_most", -3, .01, 8, "improved"),
+    ("at_most", 3, 0, 8, "no_material_improvement"), ("at_least", 3, .01, 8, "improved"),
+])
+def test_strict_paired_promotion(direction, delta, threshold, count, reason):
+    from ergora.autopilot import benchmark
+
+    rule, old, obs, review = _paired_case([[100, 100+delta]] * count, direction=direction, threshold=threshold)
+    result = benchmark.verdict(rule, 2, old, obs, review)
+    assert result["reason"] == reason
+    assert (result["current_best"] != old["current_best"]) == (reason == "improved")
+    if 8 <= count <= 128:
+        ci = result["paired_bootstrap"]
+        assert ci["ci_low"] == pytest.approx(delta / 100 * (1 if direction == "at_least" else -1))
+        if delta == 1:
+            assert ci["ci_low"] == threshold
+
+
+@pytest.mark.parametrize(("candidate", "reason"), [(.11, "no_material_improvement"), (.11000000000000001, "improved")])
+def test_fractional_paired_threshold_uses_fsum(candidate, reason):
+    import math
+
+    from ergora.autopilot import benchmark
+
+    pairs = [[.1, candidate]] * 8
+    rule, old, obs, review = _paired_case(pairs, threshold=.10)
+    old["reference_baseline"] = .1
+    verdict = benchmark.verdict(rule, 2, old, obs, review)
+    ref = math.fsum([.1] * 8)
+    effect = (math.fsum([candidate] * 8) - ref) / ref
+    assert [verdict["paired_bootstrap"][key] for key in ("point_effect", "ci_low", "ci_high")] == [effect] * 3
+    assert verdict["reason"] == reason
+
+
+def test_nonfinite_derived_relative_effect_is_rejected():
+    from ergora.autopilot import benchmark
+
+    with pytest.raises(ValueError, match="non-finite relative effect"):
+        benchmark.paired_bootstrap([[5e-324, 1.0]] * 8, "at_least", "a" * 64, .10)
+
+
+def test_strict_interleaved_blocks_and_incumbent_comparator():
+    from ergora.autopilot import benchmark
+    from ergora.identity import canonical_sha256
+
+    pairs = [[x, x+3] for x in [98, 99, 100, 101, 102, 101, 100, 99]]
+    rule, old, obs, review = _paired_case([[100, cand] for _, cand in pairs], foreign_baseline=True)
+    trial = obs["trial"]
+    def decide():
+        return benchmark.verdict(rule, 2, old, obs, review)
+    assert decide()["reason"] == "insufficient_evidence"
+    trial["comparison_pairs"] = pairs
+    assert decide()["paired_bootstrap"] == {
+        "method": "paired_bootstrap_percentile_95_v1", "sample_count": 8, "pair_digest": canonical_sha256(pairs),
+        "direction": "at_least", "comparison_ref": old["current_best"]["candidate"], "min_relative_improvement": .01,
+        "point_effect": .03, "ci_low": 24/807, "ci_high": 24/793}
+    assert decide()["reason"] == "improved"
+    for key, value in (("profiled", True), ("block_ids", ["same"] * 8), ("interleaved", False),
+                       ("comparison_pairs", [[c, c + 1] for c, _ in pairs])):
+        saved = trial[key]
+        trial[key] = value
+        assert decide()["reason"] == "insufficient_evidence"
+        trial[key] = saved
+    rule["benchmark"]["comparison_ref"] = rule["benchmark"]["baseline"]
+    trial["parameters"] = benchmark.data_argument(rule, old)
+    assert decide()["reason"] == "comparison_mismatch"
+    obs["authority"] = "exploratory"
+    assert decide()["reason"] == "exploratory_rejected" and decide()["current_best"] == old["current_best"]
+    obs.pop("authority")
+    assert decide()["reason"] == "unbound_job"
+
+
+def test_legacy_paired_verdict_serialization_identity():
+    from ergora.autopilot import benchmark
+    from ergora.identity import canonical_sha256
+
+    rule, _, observed, review = _paired_case([[100, 100.01], [100, 100]])
+    del rule["benchmark"]["min_relative_improvement"]
+    observed["trial"] = {"parameters": benchmark.data_argument(rule, None), "disposition": "measured", "quality_passed": True,
+                         "paired_samples": [[100, 100.01], [100, 100]], "window_sha256": "e"*64}
+    observed["job"] = "local"
+    for key in ("authority", "attempt_sha256", "measurement_mode"):
+        del observed[key]
+    # Canonical bytes of the original two-block seed decision on this input.
+    assert canonical_sha256(benchmark.verdict(rule, 1, None, observed, review)) == "ded0e98f5423addf3116a49588218fe1bcc4bdef1f61de52e29225e0d4aa7a16"
+
+
+@pytest.mark.parametrize("fault", [None, "failed", "foreign", "error", "exploratory", "argument", "missing_origin", "driver_only"])
+def test_parity_reads_independently_selected_job_output(base, fault):
+    import time
+
+    from ergora.agents import job_tool
+    from ergora.autopilot import benchmark, tool_nodes
+    from ergora.identity import canonical_sha256
+
+    state, _, _ = base
+    config = benchmark_config(base, rounds=2)
+    rule, old, obs, review = _paired_case([[100, 103]] * 8)
+    grant = rule["benchmark"]
+    revision = state.project(config["project"])["revision"]
+    repo = Path(state.project(config["project"])["repo"])
+    verifier = repo / "verify.py"
+    verifier.write_text("from pathlib import Path\nimport sys\nPath('receipt').write_text(sys.argv[1])\n")
+    driver = hashlib.sha256(verifier.read_bytes()).hexdigest()
+    executable = hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()
+    oracle = driver if fault == "driver_only" else canonical_sha256({
+        "executable_sha256": executable, "driver_arg": 2, "driver_sha256": driver})
+    cases, op = "9"*64, "7"*32
+    candidate = old["next_candidate"]
+    receipt = {"passed": fault != "failed", "candidate": "0"*64 if fault == "foreign" else candidate,
+               "oracle_sha256": oracle, "baseline": grant["baseline"], "workload": grant["workload"], "cases_sha256": cases,
+               "tolerances": {"max_abs": .01}, "observed_errors": {"max_abs": .1 if fault == "error" else .001}}
+    raw = json.dumps(receipt)
+    digest = hashlib.sha256(raw.encode()).hexdigest()
+    req = {"command": [sys.executable, "-I", str(verifier), raw], "driver_sha256": driver, "driver_arg": 2, "timeout_seconds": 10,
+           "executable_sha256": executable, "isolation": "isolated_env", "trusted_host_command": True,
+           "declared_outputs": [{"name": "parity", "rel_path": "receipt", "media_type": "application/json", "max_bytes": 2048}],
+           "authority": "exploratory" if fault == "exploratory" else "official"}
+    if fault == "argument":
+        req.update(command=[sys.executable, "-c", "from pathlib import Path;import sys;Path('receipt').write_text(sys.argv[2])",
+                            str(verifier), raw], driver_arg=3)
+    identity = {"project": config["project"], "project_revision": revision, "operation_id": op,
+                "intent": job_tool.prepare("local", state, config["project"], revision, req)}
+    if fault != "missing_origin":
+        identity.update(run_id="6" * 32, round=1, instance="root/verifier")
+    job_tool.run(state, identity, 10, lambda: False, deadline=time.monotonic() + 10)
+    grant.update(parity_oracle_sha256=oracle, parity_verifier={"outputs": {candidate: {"operation_id": op, "name": "parity", "sha256": digest}},
+                 "cases_sha256": cases, "tolerances": {"max_abs": .01}})
+    params = benchmark.data_argument(rule, old)
+    obs["trial"].update(parameters=params, parity_receipt_sha256=digest)
+    run = {"config": {"loop": rule}, "project": config["project"], "project_revision": revision}
+    obs["parity_evidence"] = tool_nodes._parity_evidence(state, run, obs["operation_id"], params)
+    result = benchmark.verdict(rule, 2, old, obs, review)
+    assert result["reason"] == ("parity_failed" if fault else "improved")
+    assert (result["current_best"] == old["current_best"]) == bool(fault)
+    obs["trial"]["parity_receipt_sha256"] = "0"*64
+    assert benchmark.verdict(rule, 2, old, obs, review)["reason"] == "parity_failed"
+
+
+@pytest.mark.parametrize("rejection", [None, "window_mismatch", "quality_failed"])
+def test_strict_benchmark_cold_recomputes_original_interval_and_output(base, monkeypatch, rejection):
+    from ergora.autopilot import benchmark, handoff
+    from ergora.storage.state import State
+
+    state, _, _ = base
+    config = benchmark_config(base, rounds=3 if rejection else 2)
+    config["specialist_groups"] = ["parallel-memory"]
+    grant = config["loop"]["benchmark"]
+    grant["min_relative_improvement"] = .01
+    grant["request"].update(executable_sha256=hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest(),
+                            isolation="isolated_env", trusted_host_command=True)
+    driver = Path(grant["request"]["command"][1])
+    driver.write_text("""import json, sys
+from pathlib import Path
+p = json.loads(sys.argv[-1])
+pairs = [[x, x + (0 if p['candidate'] == p['baseline'] else 3)] for x in (98,99,100,101,102,101,100,99)]
+Path('blocks.json').write_text(json.dumps(pairs))
+rejection = REJECTION if p['candidate'] != p['baseline'] else None
+print(json.dumps(dict(parameters=p, paired_samples=pairs, quality_passed=rejection != 'quality_failed', disposition='measured',
+                      profiled=False, interleaved=True, block_ids=list(range(8)), window_sha256=('d' if rejection == 'window_mismatch' else 'c')*64)))
+""".replace('REJECTION', repr(rejection)))
+    grant["driver_sha256"] = hashlib.sha256(driver.read_bytes()).hexdigest()
+    grant["request"]["declared_outputs"] = [{"name": "blocks", "rel_path": "blocks.json", "media_type": "application/json", "max_bytes": 1024}]
+    benchmark_agents(monkeypatch, config, "measured")
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(allowed_tools=("job.local",)))
+    if rejection:
+        directory = state.root / "autopilot" / "runs" / run["run_id"]
+        committed = benchmark.read_round(directory, run, 2)
+        assert committed["decision"] == committed["reason"] == rejection and committed["next_candidate"] is None
+        cold = State(state.root)
+        for final in (run, engine.inspect_run(cold, run["run_id"]), engine.advance_run(cold, run["run_id"])):
+            assert final["status"] == "failed" and final["round"] == 2
+            assert final["stop_reason"] == final["loop_stop_reason"] == rejection
+            assert final["current_best"] == benchmark.read_round(directory, run, 1)["current_best"]
+        assert len(list((state.root / "graph-jobs").glob("*/submit-attempt.json"))) == 2
+        return
+    assert run["status"] == "awaiting_acceptance" and run["loop_stop_reason"] == "max_rounds"
+    run = engine.decide_run(state, run["run_id"], "approve",
+                            engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"]))
+    assert run["status"] == "completed", run.get("stop_reason")
+    directory = state.root / "autopilot" / "runs" / run["run_id"]
+    original = benchmark.read_round(directory, run, 2)
+    assert original["reason"] == "improved" and original["paired_bootstrap"]["ci_low"] == 24/807
+    cold = State(state.root)
+    assert engine.inspect_run(cold, run["run_id"])["current_best"] == original["current_best"]
+    record = handoff.export_execution_handoff(cold, run["run_id"], kind="training-experiment")
+    assert handoff.inspect_handoff(cold, run["run_id"], record["handoff_id"])["current_best"] == original["current_best"]
+    assert len(list((state.root / "graph-jobs").glob("*/submit-attempt.json"))) == 2
+
+
+def test_legacy_local_benchmark_request_bytes(monkeypatch):
+    from types import SimpleNamespace
+
+    from ergora.autopilot import benchmark
+    from ergora.identity import canonical_sha256
+
+    monkeypatch.setattr(benchmark, "sys", SimpleNamespace(executable="/worker/python"))
+    req = {"command": ["/worker/python", "/inputs/driver.py"], "timeout_seconds": 10}
+    rule = {"benchmark": {"request": req, "capability": "job.local", "driver_sha256": "d"*64, "driver_arg": 1}}
+    binding = {"capability": "job.local", "request": req, "intent": {**req, "working_directory": "/workspace", "provider": "local"}}
+    # Includes the literal launcher source frozen into previously issued requests.
+    assert canonical_sha256(benchmark.effective_binding(binding, rule, {"mode": "trial"})) == "83328aa5a8613fedcc4d7727a66138747266ce970c95e6a71f4821bbf5636ffb"
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("min_relative_improvement", -0.01), ("min_relative_improvement", 1), ("min_relative_improvement", True),
+    ("min_relative_improvement", float("nan")), ("min_relative_improvement", float("inf")),
+    ("parity_oracle_sha256", "A"*64), ("parity_oracle_sha256", "0"*63),
+])
+def test_strict_grant_rejects_invalid_policy_before_sampling(base, field, value):
+    from ergora.autopilot import benchmark
+
+    rule = benchmark_config(base, rounds=1)["loop"]
+    rule["benchmark"][field] = value
+    with pytest.raises(ValueError):
+        benchmark.validate_grant(rule)
+
+
+def test_strict_challenger_uses_the_new_incumbent_after_promotion():
+    from ergora.autopilot import benchmark
+
+    rule, old, obs, review = _paired_case([[100, 103]] * 8)
+    grant = rule["benchmark"]
+    grant["comparison_ref"] = old["current_best"]["candidate"]
+    promoted = benchmark.verdict(rule, 2, old, obs, review)
+    assert promoted["reason"] == "improved"
+    promoted["next_diagnostic"] = False
+    assert benchmark.data_argument(rule, promoted)["comparison_ref"] == promoted["current_best"]["candidate"]
+    obs["trial"]["quality_passed"] = False
+    assert benchmark.verdict(rule, 2, old, obs, review)["reason"] == "quality_failed"
+    obs["trial"].update(quality_passed=True, window_sha256="0"*64)
+    changed = benchmark.verdict(rule, 2, old, obs, review)
+    assert changed["current_best"] == old["current_best"] and changed["reason"] == "window_mismatch"
+
+
+@pytest.mark.parametrize("cut", ["publication", "interrupted_write", "published", "accepted", "before_accept", "settlement"])
+def test_interrupted_job_submission_preserves_original_status(base, monkeypatch, cut):
+    state, _, directory = base
+    doc = install(base, "local", agents=False)
+    grant = {"schema_version": 1, "permissions": doc["permissions"], "limits": doc["limits"]}
+    frozen = workflows.prepare_manifest(state.root, doc["id"], doc["version"], grant, directory / "manifest")
+    graph_dir = directory / "output"
+    request = {"command": [sys.executable, "-c", "print(1)"], "timeout_seconds": 10}
+    stopped = False
+    save = graphs._GraphRun.save
+    submit = kernel.ThreadPoolExecutor.submit
+
+    def stop_at_publication(graph):
+        nonlocal stopped
+        save(graph)
+        if graph.receipt.get("tool_runs") and not stopped:
+            stopped = True
+            if cut == "interrupted_write":
+                raise KeyboardInterrupt
+
+    def lose_future(pool, *args):
+        if cut == "accepted":
+            submit(pool, *args).result(timeout=10)
+        raise KeyboardInterrupt
+
+    reserve = graphs._GraphRun.reserve_node
+
+    def lose_reservation(graph, ready):
+        reserve(graph, ready)
+        raise KeyboardInterrupt
+
+    def lose_settlement(graph, ticket, outcome):
+        assert outcome.result()["status"] == "succeeded"
+        raise KeyboardInterrupt
+
+    if cut == "published":
+        monkeypatch.setattr(graphs._GraphRun, "reserve_node", lose_reservation)
+    elif cut == "settlement":
+        monkeypatch.setattr(graphs._GraphRun, "settle_node", lose_settlement)
+    elif cut in {"publication", "interrupted_write"}:
+        monkeypatch.setattr(graphs._GraphRun, "save", stop_at_publication)
+    else:
+        monkeypatch.setattr(kernel.ThreadPoolExecutor, "submit", lose_future)
+    run = graphs.run_graph(state, "demo", directory / "manifest", frozen["digest"], {"request": request},
+                           graph_dir, 65536, 30, allowed_tools=("job.local",), stop_requested=lambda: stopped)
+    assert run["status"] == "cancelled"
+    attempt, = graphs.inspect_graph(state, "demo", graph_dir, frozen["digest"])["tool_runs"]
+    sent = list((state.root / "graph-jobs").glob("*/submit-attempt.json"))
+    if cut not in {"accepted", "settlement"}:
+        assert attempt["status"] == "not_dispatched" and sent == []
+    else:
+        assert attempt["status"] == attempt["native_status"] == "succeeded"
+        assert [path.parent.name for path in sent] == [attempt["operation_id"]]
+
+
+@pytest.mark.parametrize("dependent", [False, True])
+def test_after_gate_holds_dependencies_and_scope_until_release(dependent):
+    nodes = [{"kind": "workflow", "path": "root", "inputs": {}, "outputs": {}, "limits": {"concurrency": 1}},
+             {"kind": "agent", "path": "root/a", "parent": "root", "inputs": {}}]
+    if dependent:
+        nodes.append({"kind": "agent", "path": "root/b", "parent": "root", "inputs": {}, "depends_on": ["root/a"]})
+    plan, frame = kernel.RoundPlan(nodes), kernel.RoundFrame({}, 1)
+    sent = []
+
+    def settle(ticket, outcome):
+        return kernel.NodeEffects({ticket.path: {"result": outcome.result()}}, waiting=[ticket.path] if ticket.path == "root/a" else [])
+
+    def advance():
+        return kernel.run_round(plan, frame, reserve=lambda ready: kernel.Reservation([kernel.Ticket(ready[0][0]["path"], None)]),
+                                dispatch=lambda ticket, stop: sent.append(ticket.path), settle=settle, control=kernel.RoundControl)
+
+    assert advance() == kernel.RoundExit("paused", path="root/a")
+    assert sent == ["root/a"] and "root" not in frame.completed
+    frame.waiting.remove("root/a")
+    assert advance().status == "complete"
+    assert sent == (["root/a", "root/b"] if dependent else ["root/a"])

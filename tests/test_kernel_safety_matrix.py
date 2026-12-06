@@ -407,7 +407,9 @@ def test_revision_keeps_the_original_wall_budget_under_clock_rollback(
     assert second["status"] == "awaiting_decision" and second["execution_elapsed_seconds"] == 10
     monkeypatch.setattr(processes, "run", _no_dispatch)
     failed = resume(second)
-    assert failed["status"] == "failed" and "budget_exhausted" in failed["stop_reason"]
+    assert failed["status"] == "awaiting_decision"
+    assert failed["pending_decision"]["kind"] == "budget_exhausted"
+    assert "budget_exhausted" in (failed["stop_reason"] or "")
     assert failed["round"] == 2 and failed["execution_elapsed_seconds"] == 10
     assert engine.advance_run(State(state.root), paused["run_id"], clock=clock) == failed
 

@@ -78,7 +78,7 @@
 
 [图决策指南](zh-CN/improvement/campaigns.md)介绍 STOP 围栏、原始回执、签名通知及持久等待。
 
-[改进工作流](zh-CN/improvement/workflow.md)连接[来源绑定的复盘候选](zh-CN/improvement/retrospectives.md)、[项目记忆与可选 ReMe](zh-CN/improvement/memory.md)、[可信 Skill 评价/采用](zh-CN/improvement/skills-and-evaluation.md)及[有界调研/调度](zh-CN/improvement/research-and-schedules.md)。生成、评价、采用和新任务冻结上下文是独立操作。
+[改进工作流](zh-CN/improvement/workflow.md)连接[来源绑定的复盘候选](zh-CN/improvement/retrospectives.md)、[项目记忆与可选 ReMe](zh-CN/improvement/memory.md)、[可信 Skill 评价/采用](zh-CN/improvement/skills-and-evaluation.md)及[有界来源调研](zh-CN/improvement/research.md)。生成、评价、采用和新任务冻结上下文是独立操作。
 
 ## 理解和修改实现
 

@@ -100,11 +100,16 @@ class _InactivityClock:
     def _sizes(self):
         return tuple(os.fstat(fd).st_size for fd in self.files)
 
+    def observe_progress(self, timestamp: float) -> None:
+        if self.last_activity < timestamp <= min(time.monotonic(), self.last_activity + self.seconds):
+            self.last_activity = timestamp
+
     def remaining(self) -> float:
         current = self._sizes()
         now = time.monotonic()
-        if current != self.evidence:
-            self.evidence, self.last_activity = current, now
+        if any(size > before for size, before in zip(current, self.evidence, strict=True)):
+            self.last_activity = now
+        self.evidence = current
         return self.seconds - (now - self.last_activity)
 
 
@@ -202,6 +207,17 @@ def _notify_observer(observer: Any, method: str) -> None:
             callback(time.monotonic())
 
 
+def _poll_activity(tailer, activity, poll_progress) -> float | None:
+    if tailer is not None:
+        tailer.poll()
+    timestamp = poll_progress() if poll_progress is not None else None
+    if activity is None:
+        return None
+    if timestamp is not None:
+        activity.observe_progress(timestamp)
+    return activity.remaining()
+
+
 def _wait_deadline(timeout: float | None, deadline: float | None) -> float | None:
     if deadline is None and timeout is not None:
         return time.monotonic() + timeout
@@ -209,7 +225,7 @@ def _wait_deadline(timeout: float | None, deadline: float | None) -> float | Non
 
 
 def _run_windows(argv, cwd, output, timeout, stdin, env, deadline=None, stop_requested=None, *,
-                 inactivity_timeout=None, stream_observer=None):
+                 inactivity_timeout=None, stream_observer=None, poll_progress=None):
     from ergora.runtime.windows_job import Job
 
     environment = dict(os.environ if env is None else env, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
@@ -239,9 +255,7 @@ def _run_windows(argv, cwd, output, timeout, stdin, env, deadline=None, stop_req
                     poll_step = 0.05 if tailer is not None else 0.2
                     payload = request
                     while True:
-                        if tailer is not None:
-                            tailer.poll()
-                        idle_remaining = activity.remaining() if activity is not None else None
+                        idle_remaining = _poll_activity(tailer, activity, poll_progress)
                         if stop_requested is not None and stop_requested():
                             status = "cancelled"
                             break
@@ -413,7 +427,7 @@ def run(argv: list[str], cwd: Path, output: Path, timeout: float | None, stdin: 
         payload_executable: tuple[int, int] | None = None,
         on_supervised_stop: Callable[[int], None] | None = None,
         stdio_exchange: Callable | None = None, inactivity_timeout: float | None = None,
-        stream_observer: Any = None) -> dict:
+        stream_observer: Any = None, poll_progress: Callable[[], float | None] | None = None) -> dict:
     if inactivity_timeout is not None and (type(inactivity_timeout) not in (int, float)
             or not math.isfinite(inactivity_timeout) or inactivity_timeout <= 0):
         raise ValueError("Process inactivity timeout must be finite and positive")
@@ -428,6 +442,8 @@ def run(argv: list[str], cwd: Path, output: Path, timeout: float | None, stdin: 
     if payload_executable is not None and (sys.platform != 'linux' or on_start is None
             or len(payload_executable) != 2 or not all(type(value) is int and value > 0 for value in payload_executable)):
         raise ValueError('Selected payload exec witness requires Linux, a native start observer and the pinned inode')
+    if not supervised and (stream_observer is not None or poll_progress is not None or inactivity_timeout is not None) and timeout is not None:
+        deadline = _wait_deadline(timeout, deadline)
     if deadline is not None:
         if supervised:
             raise ValueError('Supervised processes require their original stop owner, not an ordinary deadline')
@@ -450,7 +466,7 @@ def run(argv: list[str], cwd: Path, output: Path, timeout: float | None, stdin: 
         command_record.write_text(json.dumps(argv), encoding="utf-8", newline="\n")
     if os.name == "nt":
         return _run_windows(argv, cwd, output, timeout, stdin, env, deadline, stop_requested,
-                            inactivity_timeout=inactivity_timeout, stream_observer=stream_observer)
+                            inactivity_timeout=inactivity_timeout, stream_observer=stream_observer, poll_progress=poll_progress)
     status = "succeeded"
     inactivity_expired = False
     if supervised:
@@ -517,7 +533,7 @@ def run(argv: list[str], cwd: Path, output: Path, timeout: float | None, stdin: 
                 try:
                     if stdio_exchange is not None:
                         stdio_exchange(process, stdout)
-                    if supervised or stop_requested is not None or inactivity_timeout is not None or tailer is not None:
+                    if supervised or stop_requested is not None or inactivity_timeout is not None or tailer is not None or poll_progress is not None:
                         # TERM only requests cancellation, including during final cleanup.
                         wait_deadline = None if supervised else _wait_deadline(timeout, deadline)
                         activity = (None if inactivity_timeout is None
@@ -525,9 +541,7 @@ def run(argv: list[str], cwd: Path, output: Path, timeout: float | None, stdin: 
                         poll_step = 0.05 if tailer is not None else 0.2
                         while not should_stop():
                             observe_payload_exec()
-                            if tailer is not None:
-                                tailer.poll()
-                            idle_remaining = activity.remaining() if activity is not None else None
+                            idle_remaining = _poll_activity(tailer, activity, poll_progress)
                             interval = poll_step if wait_deadline is None else min(poll_step, wait_deadline - time.monotonic())
                             if interval <= 0:
                                 status = "timed_out"

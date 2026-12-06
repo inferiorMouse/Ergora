@@ -9,10 +9,10 @@ Preserve the frozen manifest, leaf inputs, original results and actual backend r
 ## Memory, Skills and sources
 
 - Save verified project conventions as memory with provenance and revisions. `ergora run agent run --recall QUERY` passes selected project memories as checkable observations.
-- Save operational knowledge in standard Skill directories. After manually or GEPA-generated candidates, evaluate fixed train / validation / holdout splits, checking correctness, reported costs and generalization limits before explicit adoption. This optimizes text assets, without updating model weights.
-- Configure bounded URL observations for explicit official documentation/paper sources. Changes generate proposals awaiting review. Temporal Schedule can trigger durably, is paused by default and has a separate budget per invocation.
+- Save operational knowledge in standard Skill directories. Evaluate candidate Skills on fixed train / validation / holdout splits, checking correctness, reported costs and generalization limits before explicit adoption. This optimizes text assets, without updating model weights.
+- Configure bounded URL observations for explicit official documentation/paper sources. Changes generate proposals awaiting review.
 
-For JSON inputs/outputs and adoption, use [Skill evaluation](../improvement/skills-and-evaluation.md), [memory/ReMe](../improvement/memory.md) and [research scheduling](../improvement/research-and-schedules.md). Base [installation](../install/linux.md), [console operation](../operations/console.md) and [backup](../operations/backup-recovery.md) have separate owners.
+For JSON inputs/outputs and adoption, use [Skill evaluation](../improvement/skills-and-evaluation.md), [memory/ReMe](../improvement/memory.md) and [source research](../improvement/research.md). Base [installation](../install/linux.md), [console operation](../operations/console.md) and [backup](../operations/backup-recovery.md) have separate owners.
 
 ## Integrating specialized Agents
 
@@ -24,7 +24,7 @@ Keep generator reports with the candidate. Verify its correctness and performanc
 
 ## Optional experiment-expert proposals
 
-Install `training-optimization-specialists` for the seven-leaf, four-stage read-only proposal graph. The runtime probe precedes parallel screening in four domains, cross-domain synthesis, and independent measurement review. See [domain ownership and leaf paths](specialists.md). The design and review leaves select the backends and effort declared by `ergora-experiment-designer@2.1.6` and `ergora-measurement-reviewer@2.0.7`.
+Install `training-optimization-specialists` for the seven-leaf, four-stage read-only proposal graph. The runtime probe precedes parallel screening in four domains, cross-domain synthesis, and independent measurement review. See [domain ownership and leaf paths](specialists.md). The design and review leaves select the backends and effort declared by `ergora-experiment-designer@2.1.7` and `ergora-measurement-reviewer@2.0.8`.
 
 For each intervention, record its source or measurement evidence, invariants, budget, stop conditions and rollback procedure. Mark missing measurements explicitly.
 
@@ -54,7 +54,7 @@ In `proposal-inputs.json`, put the complete request, original source, effective 
 
 ```bash
 ergora workflow install-preset training-optimization-specialists
-ergora workflow prepare-manifest ergora-training-specialist-proposal 1.0.4 \
+ergora workflow prepare-manifest ergora-training-specialist-proposal 1.0.5 \
   --grant ./proposal-grant.json --directory ./proposal-manifest
 ergora workflow run PROJECT ./proposal-manifest --manifest-digest MANIFEST_SHA256 \
   --inputs ./proposal-inputs.json --directory ./original-proposal-run \

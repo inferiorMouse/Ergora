@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from dataclasses import dataclass
@@ -36,11 +37,11 @@ _RE_SAVE_PROFILE = re.compile(
 _RE_START = re.compile(r"^(?:start|run|launch|启动|开始|执行)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 _RE_ADVANCE = re.compile(r"^(?:advance|resume|continue|继续|推进)$", re.IGNORECASE)
 _RE_PAUSE = re.compile(
-    r"^(?:pause|checkpoint|gate|暂停|检查点)\s+(?:(before|after|both)\s+)?([A-Za-z0-9_./-]+)(?:\s+(human|auto))?$",
+    r"^(?:pause|checkpoint|gate|暂停|检查点)\s+(?:(before|after|both)\s+)?([A-Za-z0-9_./-]+)(?:\s+(human|auto))?(?:\s+([0-9a-f]{16}))?$",
     re.IGNORECASE,
 )
-_RE_PAUSE_ZH = re.compile(r"^在\s*([A-Za-z0-9_./-]+)\s*(前|后)?\s*(?:暂停|加检查点|人工检查)$")
-_RE_AUTO_NODE = re.compile(r"^(?:auto|unpause|自动|取消暂停)\s+([A-Za-z0-9_./-]+)$", re.IGNORECASE)
+_RE_PAUSE_ZH = re.compile(r"^在\s*([A-Za-z0-9_./-]+)\s*(前|后)?\s*(?:暂停|加检查点|人工检查)(?:\s+([0-9a-f]{16}))?$")
+_RE_AUTO_NODE = re.compile(r"^(?:auto|unpause|自动|取消暂停)\s+([A-Za-z0-9_./-]+)(?:\s+([0-9a-f]{16}))?$", re.IGNORECASE)
 _RE_APPROVE = re.compile(r"^(?:approve|accept|ok|yes|同意|通过|验收通过)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 _RE_REVISE = re.compile(r"^(?:revise|changes|redo|修改|退回|重做)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 _RE_ABORT = re.compile(r"^(?:abort|cancel|取消|放弃)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
@@ -52,7 +53,7 @@ _RE_STATUS = re.compile(
 _RE_EVENTS = re.compile(r"^(?:events|progress|log|事件|进度日志)(?:\s+(\d+))?$", re.IGNORECASE)
 _RE_LIST_PROFILES = re.compile(r"^(?:profiles|list\s+profiles|配置列表|查看配置)$", re.IGNORECASE)
 _RE_HELP = re.compile(r"^(?:help|\?|帮助|命令)$", re.IGNORECASE)
-_GUIDANCE_COMMANDS = ("help", "status", "profiles", "start", "advance", "approve", "revise", "abort", "stop", "checkpoint")
+_GUIDANCE_COMMANDS = ("help", "status", "profiles", "start", "advance", "revise", "abort", "stop", "checkpoint")
 
 
 @dataclass(frozen=True)
@@ -248,20 +249,27 @@ def sync_goal_contract(
         return _save_session(path, session)
 
 
+def _decision_summary(run, pending):
+    commands = [f"approve {pending['decision_id']}" if option == "approve" else option for option in pending["options"]]
+    lines = [
+        f"Run {run['run_id']} ({run['workflow']['preset'] or run['workflow']['id']}) is waiting for your decision.",
+        f"  Checkpoint : {pending['short_node']} ({pending['phase']}, round {pending['round']})",
+        f"  Decision ID: {pending['decision_id']}",
+        f"  Summary    : {pending['summary']}",
+        f"  Options    : {', '.join(commands)}",
+    ]
+    if "action" in pending:
+        lines.append(f"  Action     : {json.dumps(pending['action'], ensure_ascii=False)} ({pending['action_sha256']})")
+    if pending.get("expires_at"):
+        lines.append(f"  Expires At : {pending['expires_at']}")
+    return "\n".join(lines), True, commands
+
+
 def _format_run_summary(run: dict[str, Any]) -> tuple[str, bool, list[str]]:
     status = run["status"]
     pending = run.get("pending_decision")
     if status in ("awaiting_decision", "awaiting_acceptance") and isinstance(pending, dict):
-        lines = [
-            f"Run {run['run_id']} ({run['workflow']['preset'] or run['workflow']['id']}) is waiting for your decision.",
-            f"  Checkpoint : {pending['short_node']} ({pending['phase']}, round {pending['round']})",
-            f"  Decision ID: {pending['decision_id']}",
-            f"  Summary    : {pending['summary']}",
-            f"  Options    : {', '.join(pending['options'])}",
-        ]
-        if pending.get("expires_at"):
-            lines.append(f"  Expires At : {pending['expires_at']}")
-        return "\n".join(lines), True, list(pending["options"])
+        return _decision_summary(run, pending)
     lines = [
         f"Run {run['run_id']} status={status} (round {run['round']}/{run['config']['budget']['max_rounds']})",
         f"  Project  : {run['project']}",
@@ -317,7 +325,8 @@ def _help_text() -> str:
         "  status / 需要我决策                  - inspect progress and pending human decision card\n"
         "  pause [before|after] <node>         - insert a manual checkpoint on any DAG node\n"
         "  auto <node> / 自动 <节点>           - return a node to automatic progression\n"
-        "  approve [note] / 同意 [备注]        - approve pending checkpoint or final acceptance\n"
+        "  Append the displayed decision_id to a checkpoint edit that releases a pending card.\n"
+        "  approve <decision_id> [note] / 同意 <decision_id> [备注]        - approve pending checkpoint or final acceptance\n"
         "  revise <note> / 修改 <意见>         - request targeted revision and resume automatically\n"
         "  stop [reason] / 停止 [原因]         - stop active run immediately\n"
         "  abort [reason] / 取消 [原因]        - abort pending decision"
@@ -573,7 +582,8 @@ def _handle_checkpoint_commands(
             run_id,
             target,
             mode=mode,
-            options=engine.CheckpointOptions(when=when, clock=turn_ctx.clock),
+            options=engine.CheckpointOptions(when=when, clock=turn_ctx.clock, require_release_id=True,
+                                             expected_decision_id=match_pause.group(4)),
         )
         latest = run["checkpoint_changes"][-1]
         prefix = f"Updated checkpoint on {latest['node']} -> mode={latest['updated']['mode']} when={latest['updated']['when']} ({latest['applies_to']})."
@@ -590,7 +600,8 @@ def _handle_checkpoint_commands(
             run_id,
             target,
             mode="human",
-            options=engine.CheckpointOptions(when=when, clock=turn_ctx.clock),
+            options=engine.CheckpointOptions(when=when, clock=turn_ctx.clock, require_release_id=True,
+                                             expected_decision_id=match_zh.group(3)),
         )
         latest = run["checkpoint_changes"][-1]
         prefix = f"Updated checkpoint on {latest['node']} -> mode=human when={latest['updated']['when']} ({latest['applies_to']})."
@@ -605,12 +616,22 @@ def _handle_checkpoint_commands(
             run_id,
             match_auto.group(1),
             mode="auto",
-            options=engine.CheckpointOptions(clock=turn_ctx.clock),
+            options=engine.CheckpointOptions(clock=turn_ctx.clock, require_release_id=True,
+                                             expected_decision_id=match_auto.group(2)),
         )
         latest = run["checkpoint_changes"][-1]
         prefix = f"Set {latest['node']} back to automatic progression ({latest['applies_to']})."
         return _checkpoint_turn_reply(state, session, run, prefix, turn_ctx)
     return None
+
+
+def _decision_arguments(state, run_id, action, arguments, clock):
+    if action == "approve":
+        parts = (arguments or "").split(maxsplit=1)
+        return (parts[0] if parts else None, parts[1] if len(parts) == 2 else None)
+    current = engine.inspect_run(state, run_id, clock=clock)
+    pending = current.get("pending_decision")
+    return (pending["decision_id"] if isinstance(pending, dict) else None, arguments)
 
 
 def _handle_decision_commands(
@@ -634,10 +655,7 @@ def _handle_decision_commands(
             continue
         if not run_id:
             raise ValueError(f"No active Autopilot run for decision '{action}'")
-        current = engine.inspect_run(state, run_id, clock=turn_ctx.clock)
-        pending = current.get("pending_decision")
-        expected_id = pending["decision_id"] if isinstance(pending, dict) else None
-        note = (match.group(1) or "").strip() or None
+        expected_id, note = _decision_arguments(state, run_id, action, match.group(1), turn_ctx.clock)
         run = engine.decide_run(
             state,
             run_id,
@@ -645,6 +663,7 @@ def _handle_decision_commands(
             engine.DecisionOptions(
                 note=note,
                 expected_decision_id=expected_id,
+                require_pending=action == "approve",
                 auto_advance=True,
                 leaf_runner=turn_ctx.leaf_runner,
                 clock=turn_ctx.clock,
@@ -706,8 +725,12 @@ def handle_message(
                 if working.get("active_run_id")
                 else None
             )
-            hint = "I did not recognize that directive. Supported commands are " + ", ".join(_GUIDANCE_COMMANDS) + "."
-            turn = _turn_payload(working, "guidance", hint, run, suggested=list(_GUIDANCE_COMMANDS))
+            suggested: list[str] = list(_GUIDANCE_COMMANDS)
+            pending = (run or {}).get("pending_decision")
+            if pending and "approve" in pending["options"]:
+                suggested.append(f"approve {pending['decision_id']}")
+            hint = "I did not recognize that directive. Supported commands are " + ", ".join(suggested) + "."
+            turn = _turn_payload(working, "guidance", hint, run, suggested=suggested)
 
     with file_lock(lock_path):
         latest = _read_session_file(path, safe_id)

@@ -7,6 +7,8 @@ from ergora.definitions import workflows
 from ergora.definitions.graph_contracts import RouteBlocked
 from ergora.storage.state import State
 
+_GRAPH_ROUTING_FIELDS = {'backend_overrides', 'use_project_bindings', 'routing_profile', 'allow_provider_switch', 'backend_reason'}
+
 
 def _path(value, name):
     if not isinstance(value, str) or not value.strip() or '\0' in value:
@@ -15,7 +17,7 @@ def _path(value, name):
 
 
 def _standalone(state, project, composition, selection, result):
-    from ergora.agents import graphs, runs, workflow_tools
+    from ergora.agents import graphs
     from ergora.evidence import agent_sources
 
     recoverable = selection.get('recoverable', False)
@@ -24,7 +26,6 @@ def _standalone(state, project, composition, selection, result):
     override = selection.get('codex_config')
     config = _path(override, 'codex_config') if override is not None else None
     capacity = selection['max_prompt_bytes']
-    graphs.graph_options(capacity, selection.get('timeout', 300), recoverable=recoverable, codex_config=config)
     manifest_digest = selection.get('manifest_digest')
     manifest = selection.get('manifest')
     if manifest is not None or manifest_digest is not None:
@@ -40,22 +41,28 @@ def _standalone(state, project, composition, selection, result):
         follow_up = graphs.PinnedFixedReview(follow_up['branch'], _path(follow_up['manifest'], 'fixed follow-up manifest'),
                                            follow_up['manifest_digest'], follow_up['inputs'])
     mode = selection.get('mode', 'text-only')
-    encoded, _, options = graphs.preflight_graph(composition, selection['inputs'], capacity, manifest_digest=manifest_digest,
-        recoverable=recoverable, pause_before_route=selection.get('pause_before_route'), codex_config=config,
-        packaging_consultation=selection.get('packaging_consultation', False), fixed_follow_up=follow_up, mode=mode)
+    routing = {key: selection[key] for key in _GRAPH_ROUTING_FIELDS if key in selection}
+    for key in ('use_project_bindings', 'allow_provider_switch'):
+        if key in routing and type(routing[key]) is not bool:
+            raise ValueError(f'{key} must be a boolean')
+    for key in ('routing_profile', 'backend_reason'):
+        if key in routing and not isinstance(routing[key], str):
+            raise ValueError(f'{key} must be a string')
     allowed = selection.get('allowed_tools', [])
     if not isinstance(allowed, list) or not all(isinstance(item, str) for item in allowed):
         raise ValueError('Allowed workflow tools must be a list of capability IDs')
-    tools = workflow_tools.admit_tools(state, project, composition, selection['inputs'], allowed)
-    if tools:
-        result['tool_bindings'] = tools
-    if mode == 'readonly-tools':
-        result['workspace'] = runs.readonly_tools_workspace(project)
+    bound = graphs.bind_round_options(composition, selection['inputs'], graphs.RoundOptions(
+        'standalone', capacity, mode=mode, timeout=selection.get('timeout', 300), manifest_digest=manifest_digest,
+        recoverable=recoverable, pause_before_route=selection.get('pause_before_route'), codex_config=config,
+        packaging_consultation=selection.get('packaging_consultation', False), fixed_follow_up=follow_up,
+        allowed_tools=tuple(allowed), **routing), native=(state, project))
+    if bound.tool_bindings:
+        result['tool_bindings'] = bound.tool_bindings
+    if bound.workspace is not None:
+        result['workspace'] = bound.workspace
     result.update(capability={'route': 'standalone-graph', 'status': 'admitted'}, manifest_digest=manifest_digest,
-        inputs_sha256=hashlib.sha256(encoded).hexdigest(),
-        bindings=[{'instance': node['path'], 'role': node['role'], 'mode': mode,
-                   **{key: node['backend_request'][key] for key in ('tool', 'model') if key in node['backend_request']}}
-                  for node in composition['instances'] if node['kind'] == 'agent'])
+                  inputs_sha256=hashlib.sha256(bound.encoded_inputs).hexdigest(), bindings=bound.bindings)
+    options = bound.receipt_options
     if 'fixed_follow_up' in options:
         binding = options['fixed_follow_up']
         result['fixed_follow_up'] = {**{key: value for key, value in binding.items() if key != 'inputs'},
@@ -96,7 +103,7 @@ def preview(home: Path, identity: str, version: str, grant: dict, admission: dic
     if route == 'standalone-graph':
         required = ['project', 'inputs', 'max_prompt_bytes']
         optional = {'revision', 'manifest', 'manifest_digest', 'timeout', 'recoverable', 'pause_before_route',
-                    'codex_config', 'packaging_consultation', 'fixed_follow_up', 'allowed_tools', 'mode'}
+                    'codex_config', 'packaging_consultation', 'fixed_follow_up', 'allowed_tools', 'mode'} | _GRAPH_ROUTING_FIELDS
     elif route == 'single-leaf':
         required = ['project', 'directory', 'input_digest']
         optional = {'revision', 'mode', 'backend', 'model', 'backend_reason', 'codex_config'}

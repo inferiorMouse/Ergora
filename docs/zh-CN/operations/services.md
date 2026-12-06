@@ -4,13 +4,13 @@
 
 ## 诊断与修复
 
-`ergora tools check PROJECT` 基于有效绑定展示安装、版本、认证、连通性、任务前置条件与修复指引，并附带项目修订与配置摘要。默认仅做本地安装检查，不连接外部服务也不调用模型。`ergora tools check PROJECT --probe --timeout 5` 主动探测原生 CLI 版本、Codex 凭据状态及 ReMe/Temporal TCP 可达性；`--timeout` 为全部主动探测共享的 1–30 秒预算，本地安装检查与进程清理另计。工具绑定页面提供相同主动探测入口，API 为 `POST /api/projects/PROJECT/doctor`（请求体 `{"timeout":5}`，保留本地写请求头 `X-Ergora-Request: 1`）。
+`ergora tools check PROJECT` 基于有效绑定展示安装、版本、认证、连通性、任务前置条件与修复指引，并附带项目修订与配置摘要。默认仅做本地安装检查，不连接外部服务也不调用模型。`ergora tools check PROJECT --probe --timeout 5` 主动探测原生 CLI 版本、Codex 凭据状态及 ReMe TCP 可达性；`--timeout` 为全部主动探测共享的 1–30 秒预算，本地安装检查与进程清理另计。工具绑定页面提供相同主动探测入口，API 为 `POST /api/projects/PROJECT/doctor`（请求体 `{"timeout":5}`，保留本地写请求头 `X-Ergora-Request: 1`）。
 
-`credentials_present` 仅表示 CLI/环境中存在凭据，不证明账号、额度或模型可用；`tcp_reachable` 仅证明传输可达，不证明服务协议、授权、命名空间或 Worker 就绪。`not_checked`、`not_confirmed`、超时与预算耗尽均不得视作通过。doctor 不会执行自定义命令；Claude/mini/GEPA/Forge 的认证与真实任务仍需按修复指引显式验收，且 Forge 版本须匹配固定提交。`task_availability: available` 仅表示 SQLite/手动操作等本地前置条件可用，不等于正式六阶段验收。原始探测输出既不返回也不持久化，仅返回版本号或状态。
+`credentials_present` 仅表示 CLI/环境中存在凭据，不证明账号、额度或模型可用；`tcp_reachable` 仅证明传输可达，不证明服务协议、授权、命名空间或 Worker 就绪。`not_checked`、`not_confirmed`、超时与预算耗尽均不得视作通过。doctor 不会执行自定义命令；Claude/mini/Forge 的认证与真实任务仍需按修复指引显式验收，且 Forge 版本须匹配固定提交。`task_availability: available` 仅表示 SQLite/手动操作等本地前置条件可用，不等于正式六阶段验收。原始探测输出既不返回也不持久化，仅返回版本号或状态。
 
 ## 服务停止后读取记录
 
-可离线核验已保存的交接包。读取在线 Temporal 历史需要原服务。确认应答丢失后，先按原操作标识核对记录。
+可离线核验已保存的交接包。如需在线读取图历史，在读取器环境中运行 `python -m pip install temporalio==1.34.0` 安装 SDK，并连接原 Temporal 服务。确认应答丢失后，先按原操作标识核对记录。
 
 ## 显式服务管理
 
@@ -115,7 +115,7 @@ ssh -L 8977:127.0.0.1:8977 user@server
 
 本地接口强制校验同源、自定义请求头与 `Host`，以当前用户权限操作可信项目。团队身份认证、公网托管与逐 Agent 操作系统隔离须单独集成。若容器不支持 namespace 沙箱，应用绝不会为求调用成功而自动关闭 Agent 沙箱。
 
-应用在前台运行。在 Linux/WSL2 上可用 Supervisor 管理 `ergora ui web` 及各项目的 `ergora project research worker PROJECT`；原生 Windows 在前台终端启动。安装不会自动执行后台任务、调用模型或启动研究。停止写入后请备份完整 `ERGORA_HOME` 与业务 Git 仓库，恢复时核对实际仓库路径与工具登录。删除记忆不会清除独立备份或历史归档的调用输入。
+应用在前台运行。在 Linux/WSL2 上可用 Supervisor 管理 `ergora ui web`；原生 Windows 在前台终端启动。安装不会自动执行后台任务、调用模型或启动研究。停止写入后请备份完整 `ERGORA_HOME` 与业务 Git 仓库，恢复时核对实际仓库路径与工具登录。删除记忆不会清除独立备份或历史归档的调用输入。
 
 在另一台机器开发或续接时，先阅读[当前计划](../PLAN.md)，再检查分支、`git status` 与近期提交。默认测试不调用付费模型，外部服务与 GPU 结果验收独立记录。
 

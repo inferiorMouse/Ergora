@@ -2,6 +2,7 @@
 
 import hashlib
 import heapq
+import json
 import os
 import re
 import stat
@@ -12,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from ergora.improvement import memory
 from ergora.improvement.case_markdown import CASE_ID, MAX_MARKDOWN_BYTES, MAX_REVISION, decode_markdown, validate_id
 from ergora.improvement.memory import parse_expiry, validate_source
 from ergora.storage.assets import is_link, publish_directory
@@ -209,8 +211,7 @@ def _excerpt(text: str, query: str, words: set[str]) -> tuple[str, bool]:
     return raw[:MAX_EXCERPT_BYTES].decode("utf-8", errors="ignore"), True
 
 
-def _candidates(cases: Path, query: str, observed: datetime, facts: dict):
-    words = set(_WORDS.findall(query))
+def _active_cases(cases: Path, observed: datetime):
     if not _directory(cases):
         return
     for path in cases.iterdir():
@@ -223,11 +224,17 @@ def _candidates(cases: Path, query: str, observed: datetime, facts: dict):
         record = case.record(observed)
         if record["validity"] != "valid":
             continue
+        yield case, record
+
+
+def _candidates(cases: Path, query: str, observed: datetime, facts: dict):
+    words = set(_WORDS.findall(query))
+    for case, record in _active_cases(cases, observed):
+        applicability = _matching_facts(record["applicability"], facts)
         rank = _rank(case, query, words)
         if rank is None:
             continue
         priority, field, text = rank
-        applicability = _matching_facts(record["applicability"], facts)
         excerpt, truncated = _excerpt(text, query, words)
         result = {**record, "applicability_match": applicability, "match": {
             "field": field, "excerpt": excerpt, "truncated": truncated}}
@@ -254,6 +261,43 @@ def search(library: Path, query: str, *, limit: int = DEFAULT_LIMIT, facts: dict
                           _provided_facts(facts))
     results = [result for _, result in heapq.nsmallest(limit, matches, key=lambda item: item[0])]
     return {"scope": "shared", "observed_at": observed_at, "results": results}
+
+
+def _case_facts(scope: dict, card_scope: dict) -> dict:
+    facts = scope["applicability"]
+    dimension = "platform" if "platform" in card_scope["applicability"] else "workflow"
+    return {"project": scope["project"], "technology": scope["repo_identity"],
+            "environment": facts[dimension], "version": scope["commit"]}
+
+
+def lesson_draft(document: dict, *, revision: int = 1) -> str:
+    """Project a local revision into reviewable Markdown. Publication still requires its reviewed digest."""
+    card = memory.lesson_from_markdown(document["text"], document["source"])
+    if (card is None or document["status"] != "active" or not document.get("expires_at")
+            or memory.lesson_id(document["project"], card) != document["id"]):
+        raise ValueError("Select an active atomic lesson with its original source")
+    scope = card["repo_scope"]
+    facts = _case_facts(scope, scope)
+    meta = {"id": document["id"], "revision": revision, "title": card["category"].replace("_", " "),
+            "aliases": [card["category"]], "error_signatures": [card["error_signature"]] if "error_signature" in card else [],
+            "applicability": {**{k: v for k, v in facts.items() if k != "version"}, "versions": [scope["commit"]]},
+            "sources": [document["source"]], "expires_at": document["expires_at"], "status": "verified"}
+    draft = "---\n" + json.dumps(meta, ensure_ascii=False, sort_keys=True) + "\n---\n" + document["text"]
+    _parse(draft.encode(), hashlib.sha256(draft.encode()).hexdigest())
+    return draft
+
+
+def applicable_lesson_cards(library: Path, scope: dict, observed: datetime, *, backends: frozenset[str] = frozenset()):
+    """Stream reviewed atomic projections into the combined local ranking, without a per-library top K."""
+    for case, record in _active_cases(_case_root(library), observed):
+        if record["status"] != "verified" or not record["expires_at"]:
+            continue
+        source = record["sources"][0]
+        card = memory.lesson_from_markdown(case.body, source)
+        if card is None or card["category"] not in record["aliases"] or not memory.lesson_applies(card["repo_scope"], scope, backends=backends):
+            continue
+        if _matching_facts(record["applicability"], _case_facts(scope, card["repo_scope"]))["status"] == "matched":
+            yield card, record
 
 
 def show(library: Path, case_id: str, *, revision: int | None = None, sha256: str | None = None,

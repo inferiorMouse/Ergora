@@ -852,3 +852,247 @@ def test_memory_retrospective_null_and_explicit_export_selection_cannot_overwrit
     assert workflows.inspect_input(options['destination'])['digest'] == prepared['digest']
     assert memory.history(state, 'alpha', record['id']) == [record]
     assert not list(tmp_path.glob('.retrospective-memory-*'))
+
+
+def _lesson_scope():
+    return {"project": "alpha", "repo_identity": "checkout", "commit": "1" * 40,
+            "applicability": {"workflow": "review@1.0.0", "platform": "linux"}}
+
+
+def _lesson_observation(*, ambiguous=False, **changes):
+    from datetime import UTC, datetime
+
+    from ergora.storage.assets import canonical_sha256
+
+    source = {"uri": "runs/attempt/stage-timing.json", "revision": "c" * 64}
+    signal = {"category": "failure_signature", "signature": "invalid_structured_result", "attempt": "attempt",
+              "conditions": "review on linux", "error_sha256": "e" * 64, "source": source, "ambiguous": ambiguous}
+    body = {"verified": True, "terminal_status": "failed", "project": "alpha", "run_id": "original",
+            "state_sha256": "a" * 64, "snapshot": "d" * 64, "repo_scope": _lesson_scope(), "evidence_sha256": source["revision"],
+            "signals": [signal], "terminal_at": datetime.now(UTC).isoformat(), "wall_seconds": 600, "metered_tokens": 10000, **changes}
+    return {**body, "projection_sha256": canonical_sha256(body)}
+
+
+@pytest.mark.parametrize("changes", [
+    {"signals": [], "terminal_status": "completed"}, {"terminal_status": "completed"}, {"terminal_status": "running"},
+    {"verified": False}, {"already_distilled": True}, {"terminal_status": "stopped"}, {"metered_tokens": None},
+    {"expires_at": "2000-01-01T00:00:00Z"}, {"evidence_sha256": "f" * 64},
+])
+def test_no_lesson_needs_no_reservation_or_model(memories, changes):
+    from ergora.improvement import lessons
+
+    evidence = _lesson_observation(ambiguous=True, **changes)
+    result = lessons.distill_lessons(memories, evidence, recheck=lambda: evidence,
+                                     send=lambda _: pytest.fail("unexpected synthesis"))
+    assert result == {"status": "no-new-lesson"}
+    assert not memory.list_active_local(memories, "alpha")
+    assert not (memories.root / "retrospectives").exists()
+
+
+def test_duplicate_terminal_notifications_preserve_all_local_revisions(memories):
+    from datetime import datetime, timedelta
+
+    from ergora.improvement import lessons
+
+    evidence = _lesson_observation()
+    def notify(_):
+        return lessons.distill_lessons(memories, evidence, recheck=lambda: evidence, send=lambda _: pytest.fail("unexpected synthesis"))
+    with ThreadPoolExecutor(4) as pool:
+        deliveries = list(pool.map(notify, range(8)))
+    assert [row["status"] for row in deliveries].count("recorded") == 1
+    doc, = memory.list_active_local(memories, "alpha")
+    assert doc["source"] == evidence["signals"][0]["source"]
+    assert datetime.fromisoformat(doc["expires_at"]) - datetime.fromisoformat(evidence["terminal_at"]) == timedelta(days=30)
+    assert memory.lesson_from_markdown(doc["text"], doc["source"])["statement"] == "invalid_structured_result occurred under review on linux."
+    memory.save(memories, "alpha", "corrected", doc["source"], doc["id"], 1)
+    assert notify(None)["status"] == "no-new-lesson"
+    assert len(memory.history(memories, "alpha", doc["id"])) == 2
+    memory.delete(memories, "alpha", doc["id"], 2)
+    assert notify(None)["status"] == "no-new-lesson"
+    assert not memory.list_active_local(memories, "alpha")
+
+
+@pytest.mark.parametrize("outcome", ["claim", "unsupported", "abstain", "uncited", "timeout", "over-budget", "drift", "source-replaced"])
+def test_one_metered_reflection_with_both_passes(memories, outcome):
+    from ergora.improvement import lessons
+    from ergora.improvement.rsi_policy import ObserverBudget
+
+    evidence = _lesson_observation(ambiguous=True)
+    budget = ObserverBudget.from_task(600, 1000, .2, .1)
+    calls = []
+    def recheck():
+        return {**evidence, "verified": False} if outcome == "source-replaced" and calls else evidence
+    def send(request):
+        calls.append(request)
+        if outcome == "timeout":
+            raise TimeoutError("reply lost")
+        if outcome == "drift":
+            evidence["repo_scope"]["commit"] = "3" * 40
+        if outcome == "unsupported":
+            return {"tokens": 7, "response": {"evidence_sha256": request["evidence_sha256"], "claim": "Irreparable GPU damage."}}
+        return {"tokens": 120 if outcome == "over-budget" else 7,
+                "response": {"evidence_sha256": "b" * 64 if outcome == "uncited" else request["evidence_sha256"],
+                             "selected_fact": None if outcome == "abstain" else request["signal"]["category"]}}
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(lambda _: lessons.distill_lessons(memories, evidence, budget=budget, send=send, recheck=recheck), range(2)))
+    assert len(calls) == 1
+    assert len(calls[0]["passes"]) == 2 and calls[0]["mode"] == "read-only"
+    assert 0 < calls[0]["timeout_seconds"] <= 120 and calls[0]["max_total_tokens"] == 100
+    assert sum(row["status"] == "recorded" for row in results) == (outcome == "claim")
+    if outcome == "claim":
+        assert next(r["card"]["text"] for r in results if "card" in r).endswith("invalid_structured_result occurred under review on linux.")
+    if outcome in {"abstain", "uncited", "unsupported"}:
+        marker, = memories.root.rglob("lesson-*.json")
+        assert json.loads(marker.read_bytes())["tokens"] == 7 and budget.tokens == 93
+    assert len(memory.list_active_local(memories, "alpha")) == (outcome == "claim")
+    assert lessons.distill_lessons(memories, evidence, recheck=lambda: evidence, send=lambda _: pytest.fail("duplicate dispatch"))["status"] == "no-new-lesson"
+
+
+def test_recall_charges_exact_utf8_bytes_and_reads_only_local_revisions(reme_memory, monkeypatch):
+    from datetime import datetime
+
+    from ergora.improvement import lessons
+
+    state, _ = reme_memory
+    def no_remote(*args, **kwargs):
+        pytest.fail("local recall touched the mirror")
+    monkeypatch.setattr(memory, "sync", no_remote)
+    monkeypatch.setattr(memory, "_job", no_remote)
+    evidence = _lesson_observation()
+    doc = lessons.distill_lessons(state, evidence, recheck=lambda: evidence)["card"]
+    scope = evidence["repo_scope"]
+    def recall(**kwargs):
+        return lessons.recall_lessons(state, "alpha", repo_scope=scope, **kwargs)
+    first = recall()
+    statement = memory.lesson_from_markdown(doc["text"], doc["source"])["statement"]
+    room = 4096 - (len(first["text"].encode()) - len(statement.encode()))
+    replacement = "界" * (room // 3) + "x" * (room % 3)
+    memory.save(state, "alpha", doc["text"].removesuffix(statement) + replacement, doc["source"], doc["id"], 1)
+    exact = recall()
+    assert exact["text"].startswith(lessons.HEADER) and exact["text"].endswith(replacement)
+    assert len(exact["text"].encode()) == 4096 and exact["handles"][0]["revision"] == 2
+    assert recall(max_bytes=4095)["text"] == "" and recall(limit=0)["handles"] == ()
+    assert not recall(now=datetime.fromisoformat(doc["expires_at"]))["handles"]
+    memory.delete(state, "alpha", doc["id"], 2)
+    assert not recall()["text"]
+
+
+def test_recall_ranks_scope_signature_relevance_and_recency_before_applying_limit(memories):
+    from datetime import UTC, datetime, timedelta
+
+    from ergora.improvement import lessons
+    from ergora.storage.assets import canonical_sha256
+
+    stamp = datetime.now(UTC)
+    scope = _lesson_scope()
+    rows = {}
+    for name, hours, statement, signature, commit in [
+        ("other", 0, "A different observation.", "unused", "1"),
+        ("recent", 1, "The parser stalled.", "parse", "1"),
+        ("older", 2, "The parser stalled.", "parse", "1"),
+        ("relevant", 0, "The parser stalled.", "unused", "1"),
+        ("broader", 0, "The parser stalled.", "parse", "2"),
+    ]:
+        digest = canonical_sha256(name)
+        card = {"category": "failure_signature", "error_signature": signature, "evidence_sha256": digest, "run_id": name,
+                "terminal_at": (stamp - timedelta(hours=hours)).isoformat(), "statement": statement,
+                "repo_scope": {**scope, "commit": commit * 40, "verified_across_commits": commit == "2"}}
+        rows[name] = memory.record_lesson_card(memories, "alpha", card, {"uri": f"runs/{name}", "revision": digest})
+    result = lessons.recall_lessons(memories, "alpha", repo_scope=scope, goal="parser stalled", limit=100, now=stamp.isoformat())
+    assert [h["sha256"] for h in result["handles"]] == [canonical_sha256(rows[k]) for k in ("recent", "older", "relevant")]
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_distillation_requires_current_source_before_spending_or_saving(memories, ambiguous):
+    from ergora.improvement import lessons
+
+    evidence = _lesson_observation(ambiguous=ambiguous)
+    def no_send(_):
+        pytest.fail("Stale source authorized synthesis")
+    for recheck in (None, lambda: _lesson_observation(ambiguous=ambiguous, state_sha256="b" * 64)):
+        assert lessons.distill_lessons(memories, evidence, send=no_send, recheck=recheck) == {"status": "no-new-lesson"}
+    assert not memory.list_active_local(memories, "alpha")
+    assert not list(memories.root.rglob("lesson-*.json"))
+
+
+def test_mirror_recall_reads_committed_wal_and_leaves_closed_database_untouched(reme_memory, monkeypatch, tmp_path):
+    from ergora.improvement import lessons
+
+    state, _ = reme_memory
+    monkeypatch.setattr(memory, "_job", lambda *args: pytest.fail("Recall contacted the mirror"))
+    scope = _lesson_scope()
+    def recall():
+        return lessons.recall_lessons(state, "alpha", repo_scope=scope)["handles"]
+    with state.connect() as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("BEGIN")
+        writer.execute("SELECT count(*) FROM memories").fetchone()
+        assert not recall()
+        evidence = _lesson_observation()
+        doc = lessons.distill_lessons(state, evidence, recheck=lambda: evidence)["card"]
+        assert (state.root / "ergora.sqlite3-wal").stat().st_size > 0
+        assert recall()[0]["revision"] == doc["revision"]
+        orphaned = tmp_path / "recovered"
+        orphaned.mkdir()
+        for name in ("ergora.sqlite3", "ergora.sqlite3-wal"):
+            (orphaned / name).write_bytes((state.root / name).read_bytes())
+    snapshot = set(orphaned.iterdir())
+    retained = lessons.recall_lessons(State(orphaned, read_only=True), "alpha", repo_scope=scope)
+    assert retained["handles"] == recall()
+    assert set(orphaned.iterdir()) == snapshot
+    before = set(state.root.iterdir())
+    assert not any(p.name.endswith(("-wal", "-shm")) for p in before)
+    assert recall()[0]["revision"] == doc["revision"]
+    assert set(state.root.iterdir()) == before
+
+
+def test_recall_crlf_revision_preserves_original_digest_and_requires_exact_commit(memories):
+    from ergora.improvement import lessons
+    from ergora.storage.assets import canonical_sha256
+
+    scope = {**_lesson_scope(), "verified_across_commits": True}
+    evidence = _lesson_observation(repo_scope=scope)
+    doc = lessons.distill_lessons(memories, evidence, recheck=lambda: evidence)["card"]
+    assert "verified_across_commits" not in doc["text"]
+    _, header, body = doc["text"].split("---\n")
+    metadata = json.loads(header)
+    metadata["repo_scope"]["verified_across_commits"] = True
+    historical = "\ufeff---\r\n" + json.dumps(metadata) + "\r\n---\r\n" + body
+    revision = memory.save(memories, "alpha", historical, doc["source"], doc["id"], 1)
+    handle, = lessons.recall_lessons(memories, "alpha", repo_scope=scope)["handles"]
+    assert handle["revision"] == 2 and handle["sha256"] == canonical_sha256(revision)
+    assert not lessons.recall_lessons(memories, "alpha", repo_scope={**scope, "commit": "2" * 40})["handles"]
+
+def test_ambiguous_synthesis_requires_owner_budget(memories):
+    from ergora.improvement import lessons
+
+    evidence = _lesson_observation(ambiguous=True)
+    result = lessons.distill_lessons(memories, evidence, recheck=lambda: evidence,
+                                     send=lambda _: pytest.fail("Synthesis spent without an owner budget"))
+    assert result == {"status": "no-new-lesson"}
+    assert not list(memories.root.rglob("lesson-*.json"))
+    assert not memory.list_active_local(memories, "alpha")
+
+
+def test_busy_lesson_insert_releases_guard_and_rechecks_before_retry(memories):
+    from contextlib import contextmanager
+
+    from ergora.improvement import lessons
+
+    evidence = _lesson_observation()
+    checks = []
+    with memories.connect() as writer:
+        writer.execute("BEGIN IMMEDIATE")
+
+        @contextmanager
+        def guard(expected):
+            assert expected == evidence["state_sha256"]
+            checks.append(expected)
+            yield len(checks) == 1
+            # A different writer owned SQLite during the first guarded insert.
+            writer.rollback()
+
+        result = lessons.distill_lessons(memories, evidence, recheck=lambda: evidence, commit_guard=guard)
+    assert result["status"] == "no-new-lesson" and len(checks) == 2
+    assert not memory.list_active_local(memories, "alpha")

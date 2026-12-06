@@ -136,8 +136,8 @@ Autopilot 的 `start`、`advance`、`status` 与 `decide` 默认输出 JSON。�
 | `ergora run retrospective observe` | `PROJECT --run ID --snapshot DIGEST --suite FILE --endpoint URL --wall-share FRACTION --cost-share FRACTION` | 在指定预算内根据已完成的运行生成一项提案。 |
 | `ergora run retrospective verify` | `PROJECT --proposal DIGEST --suite FILE --expected-best DIGEST` | 回放两个不可变工作流并记录选择结果。[观察与回放](../improvement/retrospectives.md) |
 | `ergora project memory` | `list`、`catalog`、`search`、`save`、`history`、`delete`、`restore`、`sync`、`shared` | 在 SQLite 或可选 ReMe HTTP 中存取与检索项目记忆 |
-| `ergora project skill` | `import`、`list`、`export`、`adopt`、`rollback`、`optimize`、`optimizations` | 管理版本化 Skill 与有界 GEPA 候选优化 |
+| `ergora project skill` | `import`、`list`、`export`、`adopt`、`rollback` | 管理版本化 Skill 并列出内置共享 Skill ID |
 | `ergora run evaluation` | `register`、`run`、`list`、`show`、`compare` | 运行配对评测套件并对比候选指标 |
-| `ergora project research` | `run`、`list`、`show`、`cancel`、`proposal`、`review`、`schedule`、`worker` | 采集显式 URL 的有界资料快照并评审研究提案 |
+| `ergora project research` | `run`、`list`、`show`、`cancel`、`proposal`、`review` | 采集显式 URL 的有界资料快照并评审研究提案 |
 
 详见 [审查材料包](../review/materials.md) 与 [改进工作流](../improvement/workflow.md)。

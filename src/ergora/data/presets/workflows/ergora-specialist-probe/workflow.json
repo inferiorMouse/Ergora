@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-specialist-probe",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Readonly runtime probe and source-flow inventory covering profiling, performance diagnosis, memory snapshots, and sequence packing.",
   "resources": [
     {
@@ -41,8 +41,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-runtime-probe-analyst",
-        "version": "1.0.2",
-        "digest": "3e174672d92553c83827f6800b207d94f0a605b02b9d4ed1774441b3f0dcd07e"
+        "version": "1.0.3",
+        "digest": "6630129174b33240d767f7930c7985df595d968bdb30debcc6cc609b0e63d11a"
       },
       "role": "performance-analyst",
       "depends_on": [],

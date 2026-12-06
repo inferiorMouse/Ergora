@@ -1,22 +1,104 @@
 """Shared native Agent backend invocation contract."""
 
+import hashlib
+import io
 import json
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
+from typing import Literal, TypedDict
 
 from ergora.configuration import catalog as components
 from ergora.configuration import validation as contracts
+from ergora.evidence import agent_sources
 from ergora.runtime import processes
+from ergora.storage.assets import parse_json
 
 ReadonlyEvidenceFiles = tuple[tuple[str, bytes], ...]
+
+
+ProgressKind = Literal["stdout", "stderr", "provider_heartbeat", "provider_progress"]
+TerminationReason = Literal["completed", "timeout_wall", "timeout_inactivity", "cancelled", "failed", "policy_failed"]
+
+
+class ProgressEvent(TypedDict):
+    attempt_id: str
+    monotonic_seconds: float
+    source: str
+    kind: ProgressKind
+
+
+@dataclass(frozen=True)
+class TokenUsage:
+    input_tokens: int | None = None
+    cached_input_tokens: int | None = None
+    output_tokens: int | None = None
+    # True for inclusive input, False for separately counted cache, None when unknown.
+    cache_included_in_input: bool | None = None
+
+
+@dataclass(frozen=True)
+class ProviderMetrics:
+    observed_model_id: str | None = None
+    usage: TokenUsage = field(default_factory=TokenUsage)
+    total_tokens: int | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class AdapterTelemetry(ProviderMetrics):
+    attempt_id: str
+    monotonic_seconds: float
+    source: str
+    termination_reason: TerminationReason
+    source_artifact: str | None
+    source_sha256: str | None
+    evidence_state: str
+
+
+def token(value: object) -> int | None:
+    if value is not None and (type(value) is not int or value < 0):
+        raise ValueError("Invalid provider token counter")
+    return value
+
+
+def complete_sum(values: Iterable[int | None]) -> int | None:
+    total = 0
+    for value in values:
+        if value is None:
+            return None
+        total += value
+    return total
+
+
+def fields(value: object) -> dict:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("Invalid provider metadata object")
+    return value
+
+
+def unique_model(values: Iterable[object]) -> str | None:
+    models = {v for v in values if isinstance(v, str) and 0 < len(v) <= 256 and v.strip() and v.isprintable()}
+    return models.pop() if len(models) == 1 else None
+
+
+def provider_events(raw: bytes) -> Iterator[dict]:
+    for line in io.BytesIO(raw):
+        if line.strip():
+            event = parse_json(line.decode(), "Provider event", finite=True, bounded=True)
+            if not isinstance(event, dict):
+                raise ValueError("Expected a provider event object")
+            yield event
 
 
 def restricted_policy(mode: str, native_tools: list[str], credentials: str, sandbox: dict) -> dict:
     task = mode == "task-mcp"
     return {"mode": mode,
         "basis": "Backend implementation contract; installed CLI, authentication and provider capacity have not been probed",
-        "model_tools": ("explicit task MCP list/read; " if task else "no file, shell, web or MCP tools; ") +
+        "model_tools": ("explicit frozen task MCP tools; " if task else "no file, shell, web or MCP tools; ") +
                        "native response/interaction tools may remain",
         "native_companion_tools": native_tools,
         "resources": "complete inline instructions/context; declared fixed resources via MCP" if task else
@@ -51,6 +133,15 @@ class Invocation:
     task_mcp: dict | None = None
     session: dict | None = None
     readonly_evidence_files: ReadonlyEvidenceFiles = ()
+
+
+    @cached_property
+    def task_tools(self) -> list[str]:
+        from ergora.evidence.mcp_cleanup import TOOLS, launch_tools
+
+        if self.task_mcp is not None:
+            return launch_tools(self.task_mcp)
+        return list(TOOLS) if self.mode == "task-mcp" else []
 
 
 class AgentBackend(ABC):
@@ -116,6 +207,44 @@ class AgentBackend(ABC):
 
     def validate_native_completion(self, output: Path, request: Invocation) -> None:
         """Check any backend-specific completion evidence for a plain invocation."""
+        return None
+
+    telemetry_artifact: str | None = None
+    telemetry_in_protocol = False
+
+    @staticmethod
+    def provider_metrics(raw: bytes) -> ProviderMetrics:
+        return ProviderMetrics()
+
+    @classmethod
+    def telemetry(cls, output: Path, reason: TerminationReason, monotonic_seconds: float, *, source: str) -> AdapterTelemetry:
+        """Decode and hash the same bounded bytes from this attempt's fixed provider artifact."""
+        metrics = ProviderMetrics()
+        digest = None
+        state = "unsupported"
+        if cls.telemetry_artifact:
+            directory = output.with_name(output.name + ".protocol") if cls.telemetry_in_protocol else output
+            try:
+                raw = agent_sources.artifact(directory, cls.telemetry_artifact, 8_388_608)
+                digest = hashlib.sha256(raw).hexdigest()
+                metrics = cls.provider_metrics(raw)
+                state = "observed"
+            except (ValueError, TypeError, OSError, RecursionError) as error:
+                state = agent_sources.observation_failure(error)["state"]
+        return AdapterTelemetry(attempt_id=output.name, source=source, termination_reason=reason,
+                                monotonic_seconds=monotonic_seconds, observed_model_id=metrics.observed_model_id,
+                                usage=metrics.usage, total_tokens=metrics.total_tokens,
+                                source_artifact=cls.telemetry_artifact, source_sha256=digest, evidence_state=state)
+
+    progress_event_key = "type"
+    progress_events: tuple[str, ...] = ()
+
+    def progress_kind(self, event: dict) -> ProgressKind | None:
+        name = event.get(self.progress_event_key)
+        return "provider_progress" if name in self.progress_events else None
+
+    def progress_reader(self, protocol: Path) -> Callable[[], ProgressKind | None] | None:
+        """Return a nonblocking poll of fresh out-of-band notifications for this invocation."""
         return None
 
     def native_usage(self, protocol: Path, mode: str, *, expected_sha256: str | None = None) -> dict | None:

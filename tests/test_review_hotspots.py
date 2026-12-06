@@ -248,7 +248,7 @@ def test_delta_branch_count_for_match_case_comprehensions_and_multiline_boolop()
     assert by_name["check_guard"]["delta_branch_count"] == 3
 
 
-def test_real_review_packet_integration_preserves_packet_and_sha256(tmp_path: Path):
+def test_real_review_packet_integration_preserves_packet_and_sha256(tmp_path: Path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
@@ -314,6 +314,40 @@ def test_real_review_packet_integration_preserves_packet_and_sha256(tmp_path: Pa
     assert hit["end_lineno"] == 6
     assert hit["branch_count"] == 3
     assert hit["max_nesting"] == 2
+
+    from ergora.agents import workflow_tools
+    from ergora.configuration import projects
+    from ergora.development.review import hotspot_tool
+    from ergora.storage.state import State
+
+    state = State(tmp_path / "state")
+    project = projects.create(state, "demo", repo)
+    capability = "review.hotspots"
+    assert workflow_tools.is_read_only_analyzer(capability)
+    assert not workflow_tools.is_read_only_analyzer("job.local")
+    request = hotspot_tool.request_from_packet(packet_dir, packet_sha256=before_sha)
+    with pytest.raises(ValueError, match="expected SHA256"):
+        hotspot_tool.request_from_packet(packet_dir, packet_sha256="0" * 64)
+    node = {"path": "root/report", "kind": "tool", "parent": "root", "capability": capability,
+            "inputs": {"request": {"input": "request"}}, "permissions": {"shell": False}}
+    reads = []
+    read = packets.read
+    def counted(*args, **kwargs):
+        reads.append(kwargs["sha256"])
+        return read(*args, **kwargs)
+    with monkeypatch.context() as tracking:
+        tracking.setattr(packets, "read", counted)
+        admitted = workflow_tools.admit_tools(state, project, {"instances": [node]}, {}, set(), review_packet=request)
+    assert reads == [before_sha]
+    identity = workflow_tools.operation_identity("demo", project["revision"], admitted[node["path"]]["intent"], "b" * 32)
+    terminal = hotspot_tool.run(state, identity, 10, lambda: False, deadline=time.monotonic() + 10)
+    actual = hotspot_tool.result(state, terminal)
+    assert actual["packet_sha256"] == before_sha
+    assert actual["hotspots"] == report["hotspots"]
+    assert hotspot_tool.observe(state, identity, request)["result"] == actual
+    assert (state.root / "review-hotspots" / identity["operation_id"] / "intent.json").is_file()
+    assert packet_json_path.read_bytes() == before_bytes
+    assert subprocess.check_output(["git", "status", "--porcelain"], cwd=repo) == b""
 
 
 def test_adversarial_dos_malformed_sources_status_invariants_and_surrogates():

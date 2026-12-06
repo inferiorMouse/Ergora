@@ -85,6 +85,9 @@ CLEAN_COMPLEXITY_TARGETS = (
     "src/ergora/graph/task_acceptance.py",
     "src/ergora/improvement/__init__.py",
     "src/ergora/improvement/case_markdown.py",
+    "src/ergora/improvement/evaluation.py",
+    "src/ergora/improvement/retrospectives.py",
+    "src/ergora/improvement/rsi_policy.py",
     "src/ergora/improvement/shared_cases.py",
     "src/ergora/interfaces/__init__.py",
     "src/ergora/interfaces/autopilot_cli.py",
@@ -100,6 +103,9 @@ CLEAN_COMPLEXITY_TARGETS = (
     "src/ergora/runtime/fixed_checks.py",
     "src/ergora/runtime/windows_job.py",
     "src/ergora/storage/__init__.py",
+    "src/ergora/agents/artifact_query.py",
+    "src/ergora/storage/artifact_query.py",
+    "src/ergora/storage/artifacts.py",
     "src/ergora/storage/urls.py",
 )
 
@@ -578,7 +584,7 @@ def test_whole_repo_ruff_ratchet_and_clean_targets():
     ruff_bin = _find_tool("ruff")
     assert ruff_bin is not None, "ruff binary must be installed to enforce whole-repo static gates"
 
-    repo_violations = _ruff_violations(ruff_bin, "src/ergora", "tests")
+    repo_violations = _ruff_violations(ruff_bin, "src/ergora", "tests", "examples")
     assert not repo_violations, (
         "Whole-repo Ruff deep rules must stay at 0 violations: "
         + ", ".join(f"{v['filename']}:{v['location']['row']} {v['code']}" for v in repo_violations[:10])

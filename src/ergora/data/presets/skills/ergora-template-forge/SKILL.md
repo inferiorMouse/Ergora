@@ -5,7 +5,7 @@ description: Design or revise a workflow template when a caller needs a change t
 
 ## Scope and subtraction
 
-Trace a real caller from its input to the decision it makes with the output. Try deletion, reuse of an installed definition and a Skill-only edit before adding a workflow. Add a leaf only for a distinct deliverable with a named consumer.
+Trace the caller's input to its decision. Try deletion or a Skill edit first. Compose installed workflows and share parameter resolvers. Each new leaf needs a distinct output and a named consumer.
 
 ## Atomic proposal
 
@@ -19,7 +19,9 @@ The author returns one unfenced JSON object encoded as a string in `artifacts.re
 
 ## Delivery and ablation
 
-Give each rule one owner across root, nested workflow, agent and Skill. Inline the minimum method for text-only and task-mcp. Tie attachment claims to the bytes available in the selected mode. Keep each compiled static leaf prompt within 12,000 UTF-8 bytes and size the complete successor input with its predecessor result.
+Give each rule one owner. Grant exploration, coding, optimization, diagnosis and review leaves the read, query and probe tools their work needs.
+Enforce resource queuing and descendant cleanup silently. Reserve other hard gates for irreversible external effects and clean final acceptance.
+Inline the minimum method for text-only and task-mcp. Cite available bytes. Keep static leaf prompts within 12,000 UTF-8 bytes and size successor inputs with predecessor results.
 
 Specify how to remove one section or leaf, reconnect its consumer and replay both siblings at matched budget. Predict which observable result would change.
 

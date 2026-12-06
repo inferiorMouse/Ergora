@@ -523,8 +523,22 @@ export function agentDialog(data, base, refresh, origin = null) {
 }
 
 export function compositionDialog(data, base, origin, onResult) {
-  const backends = new Map(app.agentRoles.flatMap((role) => app.bootstrap.tools[role].map((item) =>
-    [item.tool, item.supported === false ? `${item.tool} · WSL2/Linux` : item.tool])));
+  const backends = app.agentRoles.flatMap((role) => app.bootstrap.tools[role]).filter((item) => item.supported);
+  const modes = ["text-only", "task-mcp", "readonly-tools"].filter((mode) =>
+    backends.some((item) => item.invocation_modes.includes(mode)));
+  const modeField = selectField("执行模式", modes, "text-only", "mode");
+  const backendField = selectField("叶后端", [], "", "backend");
+  const modeSelect = modeField.querySelector("select");
+  const backendSelect = backendField.querySelector("select");
+  function updateBackends() {
+    const previous = backendSelect.value;
+    const tools = new Set(backends.filter((item) => item.invocation_modes.includes(modeSelect.value)).map((item) => item.tool));
+    backendSelect.replaceChildren(node("option", { value: "" }, "使用冻结定义的请求"),
+      ...Array.from(tools, (tool) => node("option", { value: tool }, tool)));
+    backendSelect.value = tools.has(previous) ? previous : "";
+  }
+  updateBackends();
+  modeSelect.addEventListener("change", updateBackends);
   const checkButton = node("button", { type: "submit", className: "primary" }, "检查当前只读准入");
   const checkStatus = node("div", { "aria-live": "polite" });
   const callStatus = node("div", { "aria-live": "polite" });
@@ -532,7 +546,7 @@ export function compositionDialog(data, base, origin, onResult) {
   const checkFields = node("fieldset", {}, node("legend", {}, "原冻结输入与本次后端"),
     field("冻结 input 路径", "directory", "", "text", { required: true, autocomplete: "off" }),
     field("冻结 input digest", "input_digest", "", "text", { required: true, spellcheck: "false" }),
-    selectField("叶后端", [["", "使用冻结定义的请求"], ...backends], "", "backend"),
+    modeField, backendField,
     field("叶模型（可选）", "model"), field("后端选择原因（可选）", "reason"),
     field("Codex 推理配置路径（可选）", "codex_config", "", "text", { autocomplete: "off" }), row(checkButton));
   const checkForm = node("form", { onsubmit: (event) => { event.preventDefault(); return check(); } }, checkFields);
@@ -543,7 +557,7 @@ export function compositionDialog(data, base, origin, onResult) {
   const runForm = node("form", { onsubmit: (event) => { event.preventDefault(); return invoke(); } }, runFields);
   const records = node("div", { "aria-live": "polite" });
   const view = node("div", {},
-    panel("冻结 input 的单叶调用", "只运行原 text-only 模式，交付全部冻结祖先资料；不运行图端口、workspace 或正式 Task。准入是当前观察，执行前原 owner 会重新核对。", checkForm, checkStatus, runForm, attempted, callStatus),
+    panel("冻结 input 的单叶调用", "按选定模式检查冻结输入和后端能力。准入是当前观察，执行前原 owner 会重新核对。", checkForm, checkStatus, runForm, attempted, callStatus),
     panel("原调用记录", "明确读取当前项目最近最多100条原记录。丢回复或切页不表示没有调用；先核对 input digest、原后端、时间与状态，不自动重发。",
       row(button("读取原调用记录", readRecords)), records));
   const active = () => origin.isConnected && view.isConnected && view.closest("dialog")?.open && app.data === data && app.project === data.project.id;

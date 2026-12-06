@@ -3,6 +3,8 @@
 import json
 import os
 import shutil
+import subprocess
+import sys
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
@@ -22,12 +24,12 @@ from ergora.storage.state import State
 _PRESETS_ROOT = workflows._PRESETS
 _SPECIALIST_PRESET = 'training-optimization-specialists'
 _PRESET_BUNDLE_DIGESTS = {
-    _SPECIALIST_PRESET: '81e7b616dbd01d5afca591f9ceac5eee0db6220335b08473e68b30c0954e254f',
-    'engineering-review-orthogonal': 'c080a746fc782c60b8d3375effc2affabf90cd712f595b91a59baecec91a979d',
+    _SPECIALIST_PRESET: 'fe57007a43427f21b309f84f463b1f031dc0437e45d25307504d1f0a34bea1d5',
+    'engineering-review-orthogonal': 'b39c8dfc77b4baf04dfe53b9c4ef6f2a5f392a4de50f347a6fe7d2d3604429fb',
     'training-flow-map': 'cbdbc589a46deff2a4d70f8c3cdb73faeea275c9b299ae746af7c016f294a512',
     'evidence-report': '0e99ef3973922a3f05182da50c8eb54ed9329d7ac33cd2b43df6b2dda2e1b9f5',
     'optimization-report': '3005a87d8b17ae2c536ba4b1e10e732c861848e1fd2eb784716a322c1f576773',
-    'template-forge': '7a1491355ddaed4e31c9362000b2246577a897c5d6612d9e54c0d38d6f9704ad',
+    'template-forge': 'f2d1795d560b3d6a6c978e895f0b8eb18fecbe2bf3fefe741091dde52b29321a',
 }
 _HISTORICAL_COVERAGE_SHA256 = '47d15f6f3c2f9b0d86700e2b202121bc00e907d556d2308cf2b5a5b14a73d502'
 _HISTORICAL_ROOTS = {
@@ -37,6 +39,8 @@ _HISTORICAL_ROOTS = {
               '64220e9dbe424520c42069adf9a7ecb8b097a77ddcadeb98ee40cd2a9544fa57'),
     '1.0.3': ('c0e5aee7da0842488ffcf9209cde3e911f349a500a4c9d32efdc3010e11430a6',
               '80dbf840f498948460ce5a72222d8e5d9f9c4d28ddfcbca2937951b201f3988f'),
+    '1.0.4': ('b7f4a63f321966d5d22df1cd6a0b5e0a0d3a981b1e26e7cd8bdfc658423746f1',
+              'd46abfb7d2e05b0d0c582457eb6fa09126eb4560a93e88f42ab96df4b33144fb'),
 }
 _REPORT_SKILL = 'ergora-evidence-report'
 _REPORT_SKILL_DIGEST = 'be26f7002a57717fbb6159af0256f00d643847fee5323158a2e7708c7024fb3d'
@@ -81,11 +85,125 @@ def test_catalog_contains_exact_release_bundles_and_installs_idempotently(tmp_pa
         assert set(root.rglob(f'{kind}.json')) == {root / name / f'{kind}.json' for name in published}
 
 
+def _sync_presets(mode, *args, expected=0):
+    script = Path(__file__).resolve().parents[1] / 'scripts' / 'dev' / 'sync_presets.py'
+    result = subprocess.run([sys.executable, script, mode, *args], capture_output=True, text=True, check=False)
+    assert result.returncode == expected, result.stdout + result.stderr
+    return result.stdout + result.stderr
+
+
+def _preset_bytes(root):
+    return {path.relative_to(root): path.read_bytes() for path in root.rglob('*') if path.is_file()}
+
+
+def test_preset_sync_checks_the_shipped_tree():
+    assert _sync_presets('--check') == '0 preset file(s) out of sync.\n'
+
+
+def test_sync_shared_skill_advances_the_closure_and_preserves_released_installs(tmp_path, monkeypatch):
+    tree = Path(shutil.copytree(_PRESETS_ROOT, tmp_path / 'presets'))
+    args = ('--root', tree, '--baseline', _PRESETS_ROOT)
+    shipped = _preset_bytes(tree)
+    assert _sync_presets('--write', *args) == '0 preset file(s) updated.\n'
+    assert _preset_bytes(tree) == shipped
+
+    state = State(tmp_path / 'state')
+    old = {name: workflows.install_preset(state, name) for name in _PRESET_BUNDLE_DIGESTS}
+    original = old[_SPECIALIST_PRESET]
+    old_coverage = workflows.preset_coverage(_SPECIALIST_PRESET)
+    leaf = tree / 'skills' / 'ergora-optimization-evidence' / 'SKILL.md'
+    leaf.write_bytes(leaf.read_bytes() + b'\nReport the original evidence source.\n')
+    dirty = _preset_bytes(tree)
+    report = _sync_presets('--check', *args, expected=1)
+    affected = {Path(kind) / ref['id'] / filename for kind, filename in
+                [('agents', 'agent.json'), ('workflows', 'workflow.json')] for ref in original[kind]}
+    affected.add(Path('presets.json'))
+    assert all(path.as_posix() in report for path in affected)
+    assert _preset_bytes(tree) == dirty
+    _sync_presets('--write', *args)
+    synced = _preset_bytes(tree)
+    assert {path for path in synced if synced[path] != dirty[path]} == affected
+    _sync_presets('--check', *args)
+    assert _sync_presets('--write', *args) == '0 preset file(s) updated.\n'
+    assert _preset_bytes(tree) == synced
+
+    monkeypatch.setattr(workflows, '_PRESETS', tree)
+    listed = workflows.presets_by_id()
+    assert listed.keys() == old.keys()
+    for name, entry in listed.items():
+        current = workflows.install_preset(state, name)
+        assert current['root'] == entry['root']
+        if name != _SPECIALIST_PRESET:
+            assert current == old[name]
+    new = workflows.install_preset(state, _SPECIALIST_PRESET)
+    for kind in ('agents', 'workflows'):
+        for before, after in zip(original[kind], new[kind], strict=True):
+            assert before['id'] == after['id'] and before['digest'] != after['digest']
+            major, minor, patch = before['version'].split('.')
+            assert after['version'] == f'{major}.{minor}.{int(patch) + 1}'
+    for index, root in enumerate((original['root'], new['root'])):
+        _manifest(state, root, tmp_path / f'manifest-{index}')
+    assert workflows.preset_coverage_for_root(
+        original['root'], preset_id=_SPECIALIST_PRESET, include_historical=True,
+    ) == old_coverage
+    assert workflows.preset_coverage_for_root(new['root']) != old_coverage
+
+
+def test_sync_repairs_a_stale_catalog_and_recomputes_a_prompt_pin(tmp_path, monkeypatch):
+    tree = Path(shutil.copytree(_PRESETS_ROOT, tmp_path / 'presets'))
+    args = ('--root', tree, '--baseline', _PRESETS_ROOT)
+    catalog_path = tree / 'presets.json'
+    catalog = json.loads(catalog_path.read_bytes())
+    catalog['presets']['engineering-review-orthogonal']['bundle_sha256'] = '0' * 64
+    specialists = catalog['presets'][_SPECIALIST_PRESET]
+    specialists['workflows'].remove(specialists['root'])
+    specialists['workflows'].insert(0, specialists['root'])
+    catalog_path.write_text(json.dumps(catalog, indent=2) + '\n', encoding='utf-8')
+    directory = tree / 'agents' / 'ergora-training-flow-analyst'
+    prompt = directory / 'instructions.md'
+    prompt.write_bytes(prompt.read_bytes() + b'\nInclude file names.\n')
+    report = _sync_presets('--check', *args, expected=1)
+    assert 'agent.json' in report and 'workflow.json' in report and 'presets.json' in report
+    _sync_presets('--write', *args)
+    _sync_presets('--check', *args)
+    definition = json.loads((directory / 'agent.json').read_bytes())
+    pin, = (r['sha256'] for r in definition['resources'] if r['path'] == prompt.name)
+    assert pin == sha256(prompt.read_bytes()).hexdigest()
+    monkeypatch.setattr(workflows, '_PRESETS', tree)
+    catalog = json.loads(catalog_path.read_bytes())['presets']
+    assert catalog['engineering-review-orthogonal']['bundle_sha256'] == _PRESET_BUNDLE_DIGESTS['engineering-review-orthogonal']
+    state = State(tmp_path / 'state')
+    assert workflows.install_preset(state, _SPECIALIST_PRESET)['root']['id'] == specialists['root']
+    flow = workflows.install_preset(state, 'training-flow-map')
+    assert catalog['training-flow-map']['bundle_sha256'] == canonical_sha256({kind: flow[kind] for kind in ('agents', 'workflows')})
+
+
+@pytest.mark.parametrize('error', ['omits dependencies', 'required for released coverage lookup'])
+def test_sync_rejects_incomplete_catalog_before_writing_any_pins(tmp_path, error):
+    tree = Path(shutil.copytree(_PRESETS_ROOT, tmp_path / 'presets'))
+    manifest = tree / 'presets.json'
+    catalog = json.loads(manifest.read_bytes())
+    if error == 'omits dependencies':
+        catalog['presets']['template-forge']['agents'].pop()
+    else:
+        del catalog['presets'][_SPECIALIST_PRESET]
+    manifest.write_text(json.dumps(catalog), encoding='utf-8')
+    prompt = tree / 'agents' / 'ergora-template-author' / 'instructions.md'
+    prompt.write_bytes(prompt.read_bytes() + b'\nInclude source files.\n')
+    before = _preset_bytes(tree)
+    result = _sync_presets('--write', '--root', tree, '--baseline', _PRESETS_ROOT, expected=2)
+    assert error in result
+    assert _preset_bytes(tree) == before
+
+
 def test_preset_listing_and_installation_are_offline_cli_operations(tmp_path, capsys):
     home = tmp_path / 'state'
     command = ['--home', str(home), 'workflow']
     assert main([*command, 'presets']) == 0
-    assert json.loads(capsys.readouterr().out) == workflows.presets()
+    listed = json.loads(capsys.readouterr().out)
+    assert listed == workflows.presets()
+    available = sorted(path.name for path in (_PRESETS_ROOT / "skills").iterdir() if (path / "SKILL.md").is_file())
+    assert len(available) == 8 and all(item["available_shared_skills"] == available for item in listed)
     assert not home.exists()
     assert main([*command, 'install-preset', _SPECIALIST_PRESET]) == 0
     assert json.loads(capsys.readouterr().out)['runtime'] == 'proposal-leaves'
@@ -292,7 +410,7 @@ def template_forge(tmp_path):
 def test_template_forge_freezes_one_root_method_and_two_readonly_leaves(template_forge):
     state, recipe, manifest = template_forge
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('proposal-leaves', _FORGE_ROOT, '1.0.0')
+    assert (recipe['runtime'], root['id'], root['version']) == ('proposal-leaves', _FORGE_ROOT, '1.0.1')
     assert recipe['workflows'] == [root]
     shared = _PRESETS_ROOT / 'skills' / _FORGE_ROOT
     raw = (shared / 'SKILL.md').read_bytes()
@@ -325,7 +443,7 @@ def test_template_forge_freezes_one_root_method_and_two_readonly_leaves(template
     assert author['ref']['digest'] != audit['ref']['digest']
     assert workflow['permissions'] == {'read': ['workspace', 'definitions'], 'write': [], 'shell': False, 'network': []}
     for leaf, agent_id in ((author, 'ergora-template-author'), (audit, 'ergora-template-stress-auditor')):
-        assert (leaf['ref']['id'], leaf['ref']['version']) == (agent_id, '1.0.0')
+        assert (leaf['ref']['id'], leaf['ref']['version']) == (agent_id, '1.0.1')
         assert leaf['permissions'] == workflow['permissions']
         method, = (r for r in leaf['resources'] if r['kind'] == 'skill')
         origin, = method['sources']
@@ -363,7 +481,7 @@ def test_template_forge_compiles_scoped_ports_and_delivers_the_method(template_f
     scope = tmp_path / f'{run_id}.scope.json'
     frozen = mcp.freeze(selected, run_id, scope)
     view = mcp.ResourceView.load(scope, frozen['sha256'])
-    uri = f'definitions/workflow/{_FORGE_ROOT}/1.0.0/{_FORGE_METHOD}'
+    uri = f'definitions/workflow/{_FORGE_ROOT}/1.0.1/{_FORGE_METHOD}'
     assert view.read(uri)['content'].encode() == raw
     assert all(entry['inlined_in_prompt'] for entry in view.list()['files'])
 
@@ -386,9 +504,21 @@ def test_template_forge_rejects_auditor_bound_to_author_digest(tmp_path, preset_
     audit['ref']['digest'] = author['ref']['digest']
     file.write_bytes(json.dumps(definition).encode())
     state = State(tmp_path / 'state')
+    with pytest.raises(ValueError, match='Bundled preset differs from its pinned definition closure'):
+        workflows.install_preset(state, 'template-forge')
+
+    # Pin the altered fixture so installation reaches the auditor's own digest check.
+    catalog_file = preset_copy / 'presets.json'
+    catalog = json.loads(catalog_file.read_bytes())
+    entry = catalog['presets']['template-forge']
+    entry['bundle_sha256'] = workflows.preset_bundle_sha256({
+        kind + 's': [workflows.preset_reference(preset_copy, kind, name) for name in entry[kind + 's']]
+        for kind in ('agent', 'workflow')
+    })
+    catalog_file.write_bytes(json.dumps(catalog).encode())
     with pytest.raises(ValueError, match='Definition reference digest mismatch: ergora-template-stress-auditor'):
         workflows.install_preset(state, 'template-forge')
-    assert workflows.library(state.root).lookup(_FORGE_ROOT, '1.0.0') is None
+    assert workflows.library(state.root).lookup(_FORGE_ROOT, '1.0.1') is None
 
 
 @pytest.mark.parametrize('target', ['instructions.md', _FORGE_METHOD])
@@ -406,7 +536,7 @@ def test_template_forge_observer_changes_only_selected_root_text(template_forge,
     )
     checked = workflows.inspect_manifest(Path(candidate['path']), material=True)
     ref = checked['manifest']['root']
-    assert ref['version'] == '1.0.1' and ref['digest'] != root['digest']
+    assert ref['version'] == '1.0.2' and ref['digest'] != root['digest']
     revised = workflows.library(scratch).get(ref['id'], ref['version'])
     assert revised['files'].keys() == original['files'].keys()
     assert {f for f in revised['files'] if revised['files'][f] != original['files'][f]} == {target, 'workflow.json'}
@@ -437,15 +567,15 @@ def test_training_optimization_specialists_compiles_seven_leaf_four_stage_dag_an
     graph = workflows.inspect_manifest(manifest, material=True)['composition']
     extracted = _scheduler.extract_leaves(graph)
     expected_leaves = [
-        ('root/probe/inventory', 'ergora-runtime-probe-analyst', '1.0.2', 'performance-analyst', []),
-        ('root/specialists/kernels-compile', 'ergora-domain-kernels-compile-analyst', '1.0.1', 'kernel-tuner', ['root/probe/inventory']),
-        ('root/specialists/moe-comm', 'ergora-domain-moe-comm-analyst', '1.0.1', 'performance-analyst', ['root/probe/inventory']),
-        ('root/specialists/parallel-memory', 'ergora-domain-parallel-memory-analyst', '1.0.1', 'performance-analyst', ['root/probe/inventory']),
-        ('root/specialists/pipeline-schedule', 'ergora-domain-pipeline-schedule-analyst', '1.0.1', 'performance-analyst', ['root/probe/inventory']),
+        ('root/probe/inventory', 'ergora-runtime-probe-analyst', '1.0.3', 'performance-analyst', []),
+        ('root/specialists/kernels-compile', 'ergora-domain-kernels-compile-analyst', '1.0.2', 'kernel-tuner', ['root/probe/inventory']),
+        ('root/specialists/moe-comm', 'ergora-domain-moe-comm-analyst', '1.0.2', 'performance-analyst', ['root/probe/inventory']),
+        ('root/specialists/parallel-memory', 'ergora-domain-parallel-memory-analyst', '1.0.2', 'performance-analyst', ['root/probe/inventory']),
+        ('root/specialists/pipeline-schedule', 'ergora-domain-pipeline-schedule-analyst', '1.0.2', 'performance-analyst', ['root/probe/inventory']),
         (
             'root/design/synthesize',
             'ergora-experiment-designer',
-            '2.1.6',
+            '2.1.7',
             'experiment-planner',
             [
                 'root/probe/inventory',
@@ -458,7 +588,7 @@ def test_training_optimization_specialists_compiles_seven_leaf_four_stage_dag_an
         (
             'root/measurement/review',
             'ergora-measurement-reviewer',
-            '2.0.7',
+            '2.0.8',
             'reviewer',
             [
                 'root/probe/inventory',
@@ -477,7 +607,7 @@ def test_training_optimization_specialists_compiles_seven_leaf_four_stage_dag_an
 
     coverage = workflows.preset_coverage(_SPECIALIST_PRESET)
     assert coverage is not None and len(coverage['canonical_directions']) == 19
-    assert canonical_sha256(coverage) == 'd46abfb7d2e05b0d0c582457eb6fa09126eb4560a93e88f42ab96df4b33144fb'
+    assert canonical_sha256(coverage) == '5fb6ef4b9ba81aab2943e46907eb35d9c349199a5d4eef7fe4bd53c402abf2a4'
     declared = {
         leaf['path']: (leaf['agent_id'], leaf['agent_version'], leaf['role'], leaf['depends_on'])
         for leaf in coverage['required_leaves']
@@ -592,7 +722,7 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
     installed = workflows.install_preset(state, 'engineering-review-orthogonal')
     assert workflows.install_preset(state, 'engineering-review-orthogonal') == installed
     assert installed['runtime'] == 'review-leaves' and installed['execution_authorized'] is False
-    assert installed['root']['id'] == 'ergora-orthogonal-review' and installed['root']['version'] == '1.0.5'
+    assert installed['root']['id'] == 'ergora-orthogonal-review' and installed['root']['version'] == '1.0.6'
 
     root = workflows.get(state, installed['root']['id'], installed['root']['version'])['definition']
     assert root['limits']['concurrency'] == 4
@@ -640,7 +770,7 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
     assert all(not predecessors for predecessors in dag.predecessors.values())
     for path, (agent_id, markers, forbidden) in expected_leaves.items():
         leaf = dag.members[path]
-        expected_version = '1.0.3' if path in ('root/architecture', 'root/correctness') else '1.0.2'
+        expected_version = {'root/architecture': '1.0.4', 'root/correctness': '1.0.3'}.get(path, '1.0.2')
         assert leaf['ref']['id'] == agent_id and leaf['ref']['version'] == expected_version
         assert leaf['role'] == 'reviewer' and leaf['review_requirement'] == 'required'
         assert leaf['backend_request'] == {'tool': 'codex', 'model': 'gpt-6.2-sol', 'reasoning_effort': 'high'}

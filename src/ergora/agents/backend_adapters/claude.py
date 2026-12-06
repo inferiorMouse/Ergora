@@ -4,15 +4,75 @@ import json
 from pathlib import Path
 from typing import cast
 
-from ergora.agents.backend_adapters.base import AgentBackend, Invocation, restricted_policy
+from ergora.agents.backend_adapters.base import (
+    AgentBackend,
+    Invocation,
+    ProviderMetrics,
+    TokenUsage,
+    complete_sum,
+    fields,
+    provider_events,
+    restricted_policy,
+    token,
+    unique_model,
+)
 from ergora.agents.backend_adapters.headless import read_events
 from ergora.runtime import processes
+from ergora.storage.assets import parse_json
+
+
+def _verify_tool_blocks(blocks, event, names, calls):
+    for block in blocks:
+        if block.get("type", "").endswith("tool_use"):
+            name = block.get("name")
+            if block["type"] != "tool_use" or name not in names | {"StructuredOutput"}:
+                raise ValueError("Claude reported a tool outside the Task MCP grant")
+            calls[block["id"]] = name
+        if block.get("type") == "tool_result":
+            name = calls.get(block.get("tool_use_id"))
+            if name is None:
+                raise ValueError("Claude reported a result without a granted tool call")
+            if name in names and block.get("is_error") and not isinstance(event.get("tool_use_result"), dict):
+                # Recoverable server errors carry a CallToolResult. Transport failures do not.
+                raise ValueError("Required task MCP transport failed; see native stdout.txt")
 
 
 class ClaudeCodeBackend(AgentBackend):
     invocation_modes = ("native", "text-only", "task-mcp")
     guidance = ("Use claude auth login; authentication is not checked by this driver.",
                 "Task MCP uses --bare: configure its supported API environment credentials; stored OAuth/keychain credentials are not read.")
+
+    telemetry_artifact = "stdout.txt"
+    progress_events = ("assistant", "stream_event", "result")
+
+    @staticmethod
+    def provider_metrics(raw: bytes) -> ProviderMetrics:
+        # Native/text-only may pretty-print a single result. Task MCP emits JSONL.
+        try:
+            events = [fields(parse_json(raw.decode(), "Claude Code output", finite=True, bounded=True))]
+        except ValueError:
+            events = provider_events(raw)
+        models, results = [], []
+        for event in events:
+            if event.get("type") == "assistant":
+                models.append(fields(event.get("message")).get("model"))
+            elif event.get("type") == "system" and event.get("subtype") == "init":
+                models.append(event.get("model"))
+            elif event.get("type") == "result":
+                results.append(event)
+        if len(results) != 1:
+            return ProviderMetrics(unique_model(models))
+        result = results[0]
+        models.extend(fields(result.get("modelUsage")))
+        models.append(result.get("model"))
+        usage = fields(result.get("usage"))
+        counters = TokenUsage(token(usage.get("input_tokens")), token(usage.get("cache_read_input_tokens")),
+                              token(usage.get("output_tokens")), False if usage else None)
+        total = token(usage.get("total_tokens"))
+        if total is None:
+            total = complete_sum((counters.input_tokens, counters.cached_input_tokens,
+                                  token(usage.get("cache_creation_input_tokens")), counters.output_tokens))
+        return ProviderMetrics(unique_model(models), counters, total)
 
     def executable(self) -> str:
         return "claude"
@@ -32,7 +92,7 @@ class ClaudeCodeBackend(AgentBackend):
                      "--mcp-config", json.dumps({"mcpServers": servers}), "--max-turns", "24" if servers else "3"]
             if servers:
                 argv[argv.index("--output-format") + 1] = "stream-json"
-                argv += ["--verbose", "--bare", "--allowedTools", "mcp__ergora_task__list", "mcp__ergora_task__read"]
+                argv += ["--verbose", "--bare", "--allowedTools", *("mcp__ergora_task__" + tool for tool in request.task_tools)]
             else:
                 argv += ["--safe-mode"]
         elif request.role != "implementer":
@@ -47,20 +107,18 @@ class ClaudeCodeBackend(AgentBackend):
 
     def read_result(self, output: Path, request: Invocation) -> dict:
         if request.mode == "task-mcp":
-            calls, result = set(), None
+            calls, result = {}, None
+            names = {"mcp__ergora_task__" + tool for tool in request.task_tools}
             for event in read_events(output):
                 if event.get("type") in ("assistant", "user"):
-                    for block in event["message"]["content"]:
-                        if block.get("type") == "tool_use" and block.get("name") in (
-                                "mcp__ergora_task__list", "mcp__ergora_task__read"):
-                            calls.add(block["id"])
-                        if (block.get("type") == "tool_result" and block.get("tool_use_id") in calls
-                                and block.get("is_error") and not isinstance(event.get("tool_use_result"), dict)):
-                            # Server CallToolResult errors remain recoverable; native
-                            # connection failures have no server result payload.
-                            raise ValueError("Required task MCP transport failed; see native stdout.txt")
-                elif event.get("type") == "result":
-                    result = event
+                    blocks = event["message"]["content"]
+                elif event.get("type") == "stream_event" and event["event"].get("type") == "content_block_start":
+                    blocks = [event["event"]["content_block"]]
+                else:
+                    if event.get("type") == "result":
+                        result = event
+                    continue
+                _verify_tool_blocks(blocks, event, names, calls)
             if result is None:
                 raise ValueError("Claude Code stream has no terminal result")
         else:

@@ -28,7 +28,7 @@ This example prepares `root/correctness` from a local packet. Write `review-gran
 
 ```bash
 ergora workflow install-preset engineering-review-orthogonal
-ergora workflow prepare-manifest ergora-orthogonal-review 1.0.5 \
+ergora workflow prepare-manifest ergora-orthogonal-review 1.0.6 \
   --grant ./review-grant.json --directory ./reviews/engineering-manifest
 
 ergora run review prepare-input ./reviews/candidate-01 \

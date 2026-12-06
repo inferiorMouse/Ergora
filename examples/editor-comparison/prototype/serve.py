@@ -2,8 +2,9 @@
 import argparse
 from pathlib import Path
 
-from fastapi.staticfiles import StaticFiles
 import uvicorn
+from fastapi.staticfiles import StaticFiles
+
 from ergora.interfaces.web import create_app
 
 parser = argparse.ArgumentParser()

@@ -105,46 +105,18 @@ def test_missing_reme_credential_is_distinct_from_tcp_reachable(project, monkeyp
     assert result["task_availability"] == "blocked"
 
 
-@pytest.mark.parametrize("scheme", ["", "http://", "https://"])
-def test_temporal_probe_uses_the_configured_host_and_port(project, monkeypatch, scheme):
+@pytest.mark.parametrize("address,port", [("http://127.0.0.1", "80"), ("https://example.invalid", "443")])
+def test_reme_probe_preserves_default_url_port(project, monkeypatch, address, port):
     state, _ = project
     monkeypatch.setattr(agents, "available", lambda *args: False)
-    with socket.socket() as server:
-        server.bind(("127.0.0.1", 0))
-        server.listen()
-        port = server.getsockname()[1]
-        projects.bind(state, "demo", "scheduler", {"tool": "temporal", "address": f"{scheme}127.0.0.1:{port}",
-                                                  "namespace": "default", "task_queue": "fixture"}, 1)
-        result = checks(tools.doctor(state, "demo", probe=True))["scheduler"]
-    assert result["connectivity"] == "tcp_reachable"
-    assert result["task_availability"] != "available" and result["authentication"] == "not_checked"
-
-
-@pytest.mark.parametrize("address,port", [("http://example.invalid", "80"), ("https://example.invalid", "443"), ("example.invalid", "80")])
-def test_temporal_probe_preserves_default_url_port(project, monkeypatch, address, port):
-    state, _ = project
-    monkeypatch.setattr(agents, "available", lambda *args: False)
-    projects.bind(state, "demo", "scheduler", {"tool": "temporal", "address": address,
-                                              "namespace": "default", "task_queue": "fixture"}, 1)
+    projects.bind(state, "demo", "memory", {"tool": "reme", "endpoint": address}, 1)
     calls = []
     def run(argv, *args):
         calls.append(argv)
         return {"status": "failed", "returncode": 1}
     monkeypatch.setattr(processes, "run", run)
     tools.doctor(state, "demo", probe=True)
-    assert len(calls) == 1 and calls[0][-2:] == ["example.invalid", port]
-
-
-@pytest.mark.parametrize("address", ["http://example.invalid:0", "ftp://example.invalid"])
-def test_invalid_endpoint_does_not_fall_back_to_other_target(project, monkeypatch, address):
-    state, _ = project
-    monkeypatch.setattr(agents, "available", lambda *args: False)
-    projects.bind(state, "demo", "scheduler", {"tool": "temporal", "address": address,
-                                              "namespace": "default", "task_queue": "fixture"}, 1)
-    def unexpected(*args, **kwargs):
-        pytest.fail("Do not substitute a different endpoint for explicit port 0")
-    monkeypatch.setattr(processes, "run", unexpected)
-    assert checks(tools.doctor(state, "demo", probe=True))["scheduler"]["connectivity"] == "invalid_endpoint"
+    assert len(calls) == 1 and calls[0][-2:] == [address.split("//")[1], port]
 
 
 def test_whole_active_budget_includes_child_timeout(project, monkeypatch):

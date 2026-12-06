@@ -21,7 +21,6 @@ import ergora.definitions.skills as skill_assets
 import ergora.improvement.evaluation as evaluation
 import ergora.improvement.kernel as kernel
 import ergora.improvement.memory as memory
-import ergora.improvement.optimization as optimization
 import ergora.improvement.research as research
 import ergora.issues.application as issues
 import ergora.issues.writebacks as issue_writebacks
@@ -274,7 +273,7 @@ def create_app(home: Path | None = None, *, auth_token: str | None = None,
                 "tools": tools.doctor(state, project_id, project=project),
                 "agent_runs": agent_runs.runs(state, project_id), "memories": memory.records(state, project_id),
                 "skills": skill_assets.versions(state, project_id), "evaluations": evaluation.listing(state, project_id),
-                "optimizations": optimization.listing(state, project_id), "research": research.listing(state, project_id),
+                "research": research.listing(state, project_id),
                 "kernel_runs": kernel.listing(state, project_id)}
 
     @application.get("/api/projects/{project_id}/configuration")

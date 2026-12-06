@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from copy import deepcopy
 from itertools import pairwise
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path
 from typing import Any
 
 import yaml
@@ -36,17 +36,8 @@ from ergora.storage.assets import (
 from ergora.storage.assets import (
     parse_json as parse_json,
 )
+from ergora.storage.assets import relative_path as relative_path
 from ergora.storage.state import file_lock
-
-
-def relative_path(value: str, label: str = "Definition") -> Path:
-    path = PurePosixPath(value)
-    if (not path.parts or path.is_absolute() or PureWindowsPath(value).drive or
-            path.as_posix() != value or any(part in (".", "..") for part in path.parts) or
-            any(char in value for char in '\\:<>"|?*') or any(ord(char) < 32 for char in value) or
-            any(part.endswith((".", " ")) or PureWindowsPath(part).is_reserved() for part in path.parts)):
-        raise ValueError(f"{label} resource requires a portable relative path: {value!r}")
-    return Path(*path.parts)
 
 
 def read_json(path: Path, expected: str | None = None) -> Any:

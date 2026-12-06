@@ -16,7 +16,7 @@ budget:
   wall_seconds: 1800
 ```
 
-`training-optimization-specialists` (`ergora-training-specialist-proposal@1.0.4`) is the default preset for parallel bottleneck screening. Use `ergora workflow presets` to inspect the exact root and validated `coverage` offline.
+`training-optimization-specialists` (`ergora-training-specialist-proposal@1.0.5`) is the default preset for parallel bottleneck screening. Use `ergora workflow presets` to inspect the exact root and validated `coverage` offline.
 
 To focus on a known bottleneck subset instead of running all four domain groups (the default when `specialist_groups` is omitted), set top-level `specialist_groups`, optionally paired with `inputs.source_excerpts` and `inputs.carryover_blockers`:
 
@@ -42,7 +42,7 @@ You can also launch directly from a file without saving a profile:
 ergora workflow autopilot start ./autopilot.yaml
 ```
 
-For a local Linux specialist run, `--owner-receipts` records original reservations, retained attempts and final acceptance. Use the exact `training-optimization-specialists` preset in `text-only` mode with manual final acceptance. Approve or revise with the current `--decision-id`. The training handoff records the committed owner head and still requires separate formal execution authorization.
+For a local Linux specialist run, `--owner-receipts` records original reservations, retained attempts and final acceptance. Use the exact `training-optimization-specialists` preset with read-only `text-only` or audited `task-mcp` leaves and manual final acceptance. Approve or revise with the current `--decision-id`. The training handoff records the committed owner head and still requires separate formal execution authorization.
 
 ```bash
 ergora workflow autopilot start --profile opt-train --owner-receipts --no-advance
@@ -70,17 +70,27 @@ For `engineering-review-orthogonal`, attach a bundled domain Skill to the correc
 ergora workflow autopilot start review.json --leaf-skill root/correctness=ergora-pretraining-reviewer
 ```
 
+Run `ergora workflow presets` or `ergora project skill list PROJECT` to see the available shared Skill IDs.
+
 In a config or saved profile, use `"leaf_skills": {"root/correctness": "ergora-pretraining-reviewer"}`. Each full Agent leaf path accepts one ID or a list. Repeating the flag adds to the configured selection. Each leaf loads its distinct IDs in sorted order.
 
 The run freezes each complete tree once. Its admission record lists the Skill ID, tree digest and run-relative path for each selected leaf. Only that leaf receives the instructions and attachment handles under its read grant. Text-only and readonly-tools prompts inline supporting files. Task MCP exposes them by URI. Admission checks the complete prompt against the leaf’s byte limit. Advance and retry verify the frozen trees before dispatch. Standalone exports include the complete workflow for independent verification. The backend receives the selected prompt and, in Task MCP mode, its permitted URIs.
 
 ### Run a specialist benchmark
 
-Set `loop.feedback_node` to `root/measurement/review` and specify the metric, comparison and target. In `loop.benchmark`, freeze the job request, seed, allowed candidate digests, baseline, workload, quality oracle, constraints and unit. A local request pins the driver's SHA-256. A Kubernetes request pins the image digest and sets zero retries. At start, pass the matching `--allow-tool job.local` or `--allow-tool job.k8s`. This adds a single tool slot at `root/benchmark`. The specialist Agent leaves retain read-only permissions.
+Set `loop.feedback_node` to `root/measurement/review` and specify the metric, comparison and target. In `loop.benchmark`, freeze the job request, seed, allowed candidate digests, baseline, workload, quality oracle, constraints and unit. A local request pins the driver's SHA-256. Strict local scoring also requires `executable_sha256` for the executable. A Kubernetes request pins the image digest and sets zero retries. At start, pass the matching `--allow-tool job.local` or `--allow-tool job.k8s`. This adds a single tool slot at `root/benchmark`. The specialist Agent leaves retain read-only permissions.
 
-For each measured round, the checkpoint reads the original successful job output and recomputes the mean of the candidate column in the paired samples. It checks the independent review, quality result, scoring window and drift from the seed baseline before advancing the incumbent on a strict improvement. Baseline drift tolerance defaults to zero.
+For each measured round, the checkpoint reads the original successful job output and recomputes the mean of the candidate column in the paired samples. It checks the independent review, quality result, scoring window and drift from the seed baseline before advancing the incumbent on a strict improvement. Baseline drift tolerance defaults to zero. In strict black-box scoring, a challenger also needs official evidence for 8–128 valid, unprofiled interleaved pairs against the frozen comparator. The lower bound of the paired 95% bootstrap interval must strictly exceed the frozen improvement threshold. A grant that requests parity also requires independent parity evidence.
 
 Two consecutive gains below 1% with a target gap above 10%, or two consecutive out-of-memory trials hitting the same wall, flag a stall. An explicitly granted diagnostic can use the next ordinary round with a 180–300 second timeout, subject to the remaining budget. A verified diagnostic bound must cover every admitted candidate under the frozen constraints. When the design and independent review corroborate that bound, status and the accepted handoff carry `loop_stop_reason` set to `ceiling_reached` and a `decision_card` with the incumbent, physical bottleneck and possible constraint relaxations.
+
+## Frozen files and repository inspection
+
+Autopilot reserves inline space for task text, the task file, source excerpts and evidence. It then visits `inputs.context_files` in order. A file stays inline if its full raw size is at most 65,536 bytes and the inline total fits 262,144 bytes. Inline content must decode as UTF-8 and contain no NUL characters. Admission rejects an invalid inline file. Each larger or overflowing file goes whole into run-owned artifact storage as an octet stream and may contain arbitrary bytes. Leaves whose inherited read grants cover the workspace path receive a virtual URI and digest and can page or query the original bytes after the source is removed. An implicit mode can resolve to `task-mcp`. An explicit incompatible mode or backend blocks admission for the affected leaf.
+
+To inspect committed source, set `inputs.repo_view.commit` to the full Git commit OID and optionally list relative paths in `inputs.repo_view.paths`. A Task MCP leaf needs an inherited `workspace` read grant. Admission records the commit and effective mode. The host materializes ordinary Git blobs once and the leaf can list, read and search the frozen tree. Dirty working-tree edits are outside that view. An admitted `review.hotspots` node can use the verified `--review-packet DIR` directly. Command Jobs still require the selected request, shell permission and `--allow-tool`.
+
+Read-only work and privately staged exploration use the existing round and wall grants. A command tool with declared writes, network access or a shared export shows its selected action before dispatch. Approve it with the displayed `--decision-id`. Wall exhaustion permits abort only. A loop that exhausts its rounds or repeats a verified stall after its diagnostic allowance pauses for a final decision. Further execution needs a fresh grant. Explicit human gates, independent review and owner-backed manual acceptance still apply.
 
 ## 2. Default Automation, Concurrency, Timeout Semantics, and Checkpoints
 
@@ -89,10 +99,9 @@ By default:
 - Every read-only DAG leaf runs automatically (`default_gate: auto`) through frozen manifests (`prepare-manifest`) and per-leaf inputs (`prepare-from-manifest`), verifying structured results and SHA-256 receipts through `agent_runs.inspect_run` and passing upstream evidence bodies to downstream leaves.
 - Independent ready DAG branches can execute in parallel up to `budget.max_concurrency` (bounded by the frozen workflow graph's dependency edges and per-ancestor concurrency limits).
 - Execution mode supports `text-only` (default), `task-mcp`, and `readonly-tools`. Use `readonly-tools` only when each leaf has the whole `workspace` read grant and a backend with native read-only inspection tools.
-- Leaf execution separates **inactivity tolerance** from **hard wall caps**:
-  - The default inactivity timeout is 600 seconds for proposal presets and 1,200 seconds for review presets. Output activity resets this timer.
-  - `budget.leaf_timeout_seconds` is an optional explicit hard upper bound per leaf when you want to cap total single-leaf runtime regardless of ongoing output.
-  - Both are always bounded by the remaining run-level `budget.wall_seconds` budget.
+- Output resets the idle timer. Proposal leaves default to 600 seconds of inactivity. Orthogonal review leaves default to 1,200 seconds of inactivity and a 3,600-second hard cap, including when selected by installed workflow ID or embedded as a template.
+- Set `leaf_timeout_seconds` and `inactivity_timeout_seconds` independently in `routing.node_overrides`. A leaf inherits each omitted field from its nearest enclosing override, then the explicit run `budget`, the enclosing workflow default, and finally the global default. Ancestor entries accept timeout fields only. For example, `root/review` can set the subtree's idle limit while `root/review/correctness` sets its own hard cap. An explicit `budget.wall_seconds` grant of 10–86,400 seconds permits explicit leaf and idle limits through that grant. Native Autopilot dispatch above 3,600 seconds requires the Linux same-boot clock and binds the booked deadline to the attempt, round, leaf and prepared input. An omitted wall keeps the 3,600-second ceiling on explicit fields. When a node selects an explicit pair across these layers, the idle limit must fit the hard cap.
+- Inspect `admission.resolved_timeouts` for the value and source of each leaf setting. Each dispatch also checks the remaining run wall time and any Job intent deadline. A retry in the same round retains its original deadline. Job tools enforce their own submitted timeout and the remaining runtime grant. They do not expose streaming output activity, so admission rejects node-level idle overrides for those tools.
 - Reviewer leaves default to `review_requirement: required`. Only a required reviewer’s `request-changes` verdict triggers automatic revision. Autopilot carries the feedback into the next round if `budget.max_rounds` allows it.
 - `auto_accept: true` requires at least one `required` reviewer and an explicit `approve` verdict from every required reviewer. An `advisory` verdict can inform the operator without triggering revision or blocking auto-acceptance. Handoff still verifies receipts for every reviewer in the frozen manifest, including advisory reviewers.
 - By default, the run pauses at `final_accept` (`status: awaiting_acceptance`) with a structured `acceptance_report` so the operator performs final sign-off.
@@ -129,7 +138,7 @@ This example uses each leaf's definition-selected backend, model, and effort. If
 
 ## 3. Inspect, Stream Progress, Decide, Adjust Checkpoints, and Stop
 
-Every paused run emits a pending decision card with a unique `decision_id` (preventing duplicate or stale approvals) and optional expiration timestamp (`checkpoint_ttl_seconds`). Structured lifecycle events—including leaf dispatch, periodic elapsed heartbeats, parallel branch states, checkpoint pauses, and terminal receipts—are appended to `events.jsonl` and surfaced through the `events` feed, CLI live progress streaming, and the TUI live Autopilot panel:
+Every paused run emits a pending decision card with a unique `decision_id` and optional expiration timestamp (`checkpoint_ttl_seconds`). Chat binds approval to the displayed ID. Owner-backed and external-action decisions require that ID. For ordinary CLI decisions it is optional. Supplying it rejects a decision for a different card. Structured lifecycle events—including leaf dispatch, periodic elapsed heartbeats, parallel branch states, checkpoint pauses, and terminal receipts—are appended to `events.jsonl` and surfaced through the `events` feed, CLI live progress streaming, and the TUI live Autopilot panel:
 
 ```bash
 # Inspect state, pending decision card, and leaf receipts (optionally with recent events)
@@ -177,7 +186,9 @@ ergora workflow autopilot chat --session sup-opt --profile opt-train -m "start O
 
 Inside `ergora ui terminal`, the same Supervisor session backs `/autopilot <message>`, refreshes the TUI live Autopilot status panel during active runs, and persists `/goal` contracts across restarts (`--resume SESSION_ID`).
 
-Supported Supervisor directives include `profiles`, `use profile <name>`, `load config <path>`, `save profile <name>`, `start [goal]`, `advance`, `status`, `pause [before|after] <node>`, `auto <node>`, `approve [note]`, `revise <note>`, `stop [reason]`, and `abort [reason]` (matching Chinese directives are also accepted; see the Simplified Chinese guide for the full Chinese command table).
+Supported Supervisor directives include `profiles`, `use profile <name>`, `load config <path>`, `save profile <name>`, `start [goal]`, `advance`, `status`, `pause [before|after] <node>`, `auto <node>`, `approve <decision_id> [note]`, `revise <note>`, `stop [reason]`, and `abort [reason]` (matching Chinese directives are also accepted; see the Simplified Chinese guide for the full Chinese command table).
+
+Append the displayed decision ID to an edit that releases a pending card, for example `auto flow/map <decision_id>`. Future checkpoint edits can omit it.
 
 ## 5. Web Console Autopilot Dashboard
 
@@ -185,7 +196,7 @@ The local Web Console (`ergora ui web`, see [Web Console](console.md)) exposes t
 
 - **Run list, profiles, and live detail**: manage saved profiles (`/api/autopilot/profiles`), launch or browse Autopilot runs by project (`GET` / `POST /api/autopilot/runs`), and inspect node progress, concurrency status, and leaf receipts (`GET /api/autopilot/runs/{run_id}`).
 - **Checkpoint approval cards**: when a run pauses at a leaf checkpoint or `final_accept`, the dashboard renders the pending decision card with `approve`, `revise`, and `abort` actions bound to the exact `decision_id` compare-and-swap token (`POST /api/autopilot/runs/{run_id}/decide`).
-- **Live control**: advance runnable runs (`POST /api/autopilot/runs/{run_id}/advance`), toggle `human`/`auto` checkpoints for a leaf or `final_accept` under the original run identity (`POST /api/autopilot/runs/{run_id}/checkpoint`), and trigger immediate `STOP` (`POST /api/autopilot/runs/{run_id}/stop`) without waiting on an in-flight leaf.
+- **Live control**: advance runnable runs (`POST /api/autopilot/runs/{run_id}/advance`), toggle `human`/`auto` checkpoints for a leaf or `final_accept` under the original run identity (`POST /api/autopilot/runs/{run_id}/checkpoint`), and trigger immediate `STOP` (`POST /api/autopilot/runs/{run_id}/stop`) without waiting on an in-flight leaf. Submit `{"retry_failed":true}` to the advance endpoint to retry eligible failed leaves.
 - **Supervisor chat panel**: converse with persistent bilingual Supervisor sessions directly from the browser (`GET /api/autopilot/sessions`, `POST /api/autopilot/chat`) while sharing state with CLI and TUI sessions.
 
 All mutating `/api/autopilot/*` requests retain the Web Console's same-origin check and `X-Ergora-Request: 1` guard.
@@ -224,10 +235,10 @@ The CLI uses the `ergora.autopilot.handoff` APIs below.
 ## 7. Security and Permission Boundaries
 
 - **Zero secrets in configs and metrics**: Autopilot rejects credential-named keys (such as `api_key`, `token`, `secret`, `password`, `authorization`) anywhere in configs, saved profiles, or attached evidence metrics, rejects YAML anchors/aliases, rejects non-JSON native types and non-finite `NaN`/`Infinity` numbers, and refuses symlinked paths.
-- **Repository-contained inputs**: `inputs.task_file` and `inputs.context_files` must be ordinary repository-relative paths with no `..` traversal or intermediate symlinks, bounded by per-file (`64 KiB`) and combined (`256 KiB`) limits.
+- **Repository-contained inputs**: `inputs.task_file` and `inputs.context_files` must be ordinary repository-relative paths with no `..` traversal or intermediate symlinks. The limits are 64 KiB per file and 256 KiB total for inline material. Eligible context overflow uses a run-owned artifact handle.
 - **No silent privilege escalation**: Agent calls execute within read-only leaf admission (`text-only`, `task-mcp`, or `readonly-tools`). If a workflow reaches a leaf requesting workspace `write`, `shell`, or `network` permissions, Autopilot fails closed with `workspace_handoff_required` and offers the abort action. Obtain workspace authorization in the project’s development workflow. A granted job tool can execute its frozen request. Graphs containing `choose-agent`, `verify-evidence`, or `verify-fixed-check` nodes fail closed at start and should run via `ergora workflow run`.
 - **Handoff authority**. Exports record `execution_authorized: false`. The receiving project authorizes a benchmark Job or candidate check under its own grant.
-- **Budget and TTL enforcement**: Neither Autopilot nor the Supervisor can exceed frozen `budget.wall_seconds`, `budget.inactivity_timeout_seconds`, `budget.leaf_timeout_seconds`, `budget.max_concurrency`, `budget.max_rounds`, or `budget.checkpoint_ttl_seconds`.
+- Autopilot and the Supervisor enforce the frozen per-leaf timeouts, run wall budget, concurrency, round count and checkpoint TTL.
 - **Non-blocking live control and lost-parent recovery**: `stop` and `checkpoint` update run control state without waiting on in-flight leaf processes; `stop` signals active leaves through `stop_requested` (`stopping` → `stopped`) and permanently blocks further `advance`. Before spawning any leaf backend, Autopilot persists the exact `agent_run_id` and `input_digest` (`status: dispatched`); if the driver process exits unexpectedly, a later `advance` inspects only that original attempt and holds `needs_reconciliation` rather than blindly dispatching a duplicate backend process.
 
 [Bounded rounds, Job grants and metric feedback](../training/controllers.md)
@@ -236,6 +247,6 @@ The CLI uses the `ergora.autopilot.handoff` APIs below.
 
 Set `routing.node_overrides` by compiled leaf path. An entry such as `root/review: {backend: codex, model: YOUR_MODEL_ID}` selects that leaf’s backend and model. Use a path from the expanded workflow and a model supported by the selected backend.
 
-For a preset with runtime `review-leaves`, defaults are 3,600 seconds for the run, 1,200 seconds of inactivity and one round. Use `ergora workflow autopilot start CONFIG --review-packet DIR` with the directory containing `packet.json`. This is the output of `ergora run review prepare`, or the `material/` subdirectory from `ergora run review collect`. Autopilot verifies the packet digest and freezes the requirements, evidence and diff within the context limits (64 KiB per file, 256 KiB total). It lists unchanged context paths by name.
+For a preset with runtime `review-leaves`, defaults are 3,600 seconds for the run, 1,200 seconds of inactivity and one round. Use `ergora workflow autopilot start CONFIG --review-packet DIR` with the directory containing `packet.json`. This is the output of `ergora run review prepare`, or the `material/` subdirectory from `ergora run review collect`. Autopilot verifies the packet digest and freezes the requirements, evidence and diff within the context limits (64 KiB per file, 256 KiB total). It also freezes the text of each selected unchanged context blob. The packet index records its path, revision, SHA-256 and attachment name. Include those bodies in the context budget.
 
 After a failed read-only Agent leaf, use `ergora workflow autopilot advance RUN_ID --retry-failed` to retry eligible leaves under the original budget and reuse verified completed siblings. A partial review remains incomplete.

@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Ergora artifact_handle/v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "kind", "store", "locator", "size_bytes", "sha256", "block_bytes",
+               "block_table_sha256", "media_type", "format_hint", "sealed_readonly", "provenance"],
+  "properties": {
+    "schema_version": {"type": "integer", "const": 1},
+    "kind": {"const": "ergora.artifact_handle"},
+    "store": {"type": "string", "pattern": "^[a-z]", "not": {"pattern": "[^a-z0-9_]"}, "examples": ["local_ro", "shared_fs", "s3"]},
+    "locator": {
+      "type": "string", "minLength": 1,
+      "not": {"anyOf": [
+        {"pattern": "(^|/)(/|$)|[\\\\:<>\"|?*\\u0000-\\u001f]|[. ](/|$)"},
+        {"pattern": "(?:^|/)(?:[Cc][Oo][Nn](?:(?:[Ii][Nn]|[Oo][Uu][Tt])\\$)?|[Aa][Uu][Xx]|[Nn][Uu][Ll]|[Pp][Rr][Nn]|(?:[Cc][Oo][Mm]|[Ll][Pp][Tt])[1-9\u00b9\u00b2\u00b3]) *(?:[./]|$)"}
+      ]}
+    },
+    "size_bytes": {"type": "integer", "minimum": 0},
+    "sha256": {"$ref": "#/$defs/sha256"},
+    "block_bytes": {"type": "integer", "minimum": 1, "maximum": 16777216, "default": 1048576},
+    "block_table_sha256": {"$ref": "#/$defs/sha256"},
+    "media_type": {"type": "string", "minLength": 1},
+    "format_hint": {"type": ["string", "null"]},
+    "sealed_readonly": {"type": "boolean"},
+    "provenance": {"type": "object"},
+    "derived_index": {
+      "type": ["null", "object"], "additionalProperties": false,
+      "required": ["source_sha256", "indexer_id", "indexer_version", "index_handle"],
+      "properties": {
+        "source_sha256": {"$ref": "#/$defs/sha256"},
+        "indexer_id": {"type": "string", "minLength": 1},
+        "indexer_version": {"type": "string", "minLength": 1},
+        "index_handle": {"$ref": "#"}
+      }
+    }
+  },
+  "$defs": {"sha256": {"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$"}}
+}

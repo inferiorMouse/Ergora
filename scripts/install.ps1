@@ -6,8 +6,6 @@ param(
     [string]$BinDir = $env:ERGORA_BIN_DIR,
     [Alias('Profile')]
     [string]$InstallationProfile,
-    [switch]$WithGepa,
-    [switch]$WithTemporal,
     [switch]$InstallPrerequisites,
     [switch]$AddToPath
 )
@@ -19,7 +17,7 @@ $manifestPath = Join-Path $sourceRoot 'src\ergora\data\components.json'
 $recipes = ([IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json).installation_profiles
 if (-not $InstallationProfile) { $InstallationProfile = $recipes.default }
 if (@($recipes.profiles.PSObject.Properties.Name) -cnotcontains $InstallationProfile) {
-    throw "Unknown installation profile: $InstallationProfile. See docs/USAGE.md."
+    throw "Unknown installation profile: $InstallationProfile. See docs/install/windows.md."
 }
 $selectedProfile = $recipes.profiles.PSObject.Properties[$InstallationProfile].Value
 
@@ -82,9 +80,6 @@ foreach ($name in @('ergora.cmd', 'ergora.ps1', 'ergora.bat')) {
 [IO.Directory]::CreateDirectory($BinDir) | Out-Null
 Invoke-Checked $Python ($pythonArguments + @('-m', 'venv', $venv))
 $extras = @($selectedProfile.extras)
-if ($WithGepa) { $extras += 'gepa' }
-if ($WithTemporal) { $extras += 'temporal' }
-$extras = @($extras | Select-Object -Unique)
 $requirement = $sourceRoot + '[' + ($extras -join ',') + ']'
 Invoke-Checked $venvPython @('-X', 'utf8', '-m', 'pip', 'install', $requirement)
 Invoke-Checked $venvPython @('-X', 'utf8', '-m', 'pip', 'install', '--force-reinstall', '--no-deps', $sourceRoot)

@@ -1671,7 +1671,7 @@ function buildTranscriptElements(transcript) {
   if (!Array.isArray(transcript) || !transcript.length) {
     return [
       empty(
-        "发送中/英文指令与模板监管者交互，例如：profiles / 配置列表、use profile <name> / 使用配置 <名>、status / 需要我决策、pause <node> / 暂停 <节点>、approve / 同意。",
+        "发送中/英文指令与模板监管者交互，例如：profiles / 配置列表、use profile <name> / 使用配置 <名>、status / 需要我决策、pause <node> / 暂停 <节点>、approve <decision_id> / 同意 <decision_id>。",
       ),
     ];
   }
@@ -1800,7 +1800,7 @@ function renderSupervisorChatSection(container, expectedScope) {
       node("input", {
         type: "text",
         value: viewState.chatInput,
-        placeholder: "输入监管者指令（中文或英文）… 例如：status / 需要我决策 / 暂停 kernel/assess / approve",
+        placeholder: "输入监管者指令（中文或英文）… 例如：status / 需要我决策 / 暂停 kernel/assess / approve <decision_id>",
         "aria-label": "监管者指令输入",
         "data-autopilot-chat-input": "1",
         oninput: (event) => {

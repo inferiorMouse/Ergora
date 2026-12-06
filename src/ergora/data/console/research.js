@@ -1,5 +1,4 @@
 import { api } from "./api.js";
-import { bindingFor } from "./state.js";
 import {
   $, node, button, pre, lines, short, heading, panel, empty, row,
   field, selectField, checkbox, status, notify, form, modal, table,
@@ -141,18 +140,6 @@ export function researchView(data, base, { refresh }) {
               : null,
           ),
         ]),
-      ),
-    ),
-    panel(
-      "持久调度",
-      `当前调度工具：${bindingFor(data, "scheduler").tool}`,
-      pre(
-        `ergora project research worker ${data.project.id}\nergora project research schedule ${data.project.id} create docs-check --url https://example.com/official-doc --interval 86400\nergora project research schedule ${data.project.id} trigger docs-check\nergora project research schedule ${data.project.id} resume docs-check`,
-      ),
-      node(
-        "p",
-        {},
-        "Temporal Schedule 默认暂停；先配置 scheduler、启动 worker 并核对一次触发结果，再启用。每次有独立预算，长期总量由频率和预算共同决定。",
       ),
     ),
   ];

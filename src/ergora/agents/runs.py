@@ -1,8 +1,10 @@
 """Independent Agent invocations, frozen context and durable run records."""
 
 import asyncio
+import copy
 import hashlib
 import json
+import math
 import os
 import shutil
 import signal
@@ -13,11 +15,12 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from dataclasses import asdict
 from pathlib import Path
 from threading import Thread
-from typing import Any, cast
+from typing import Any, cast, get_args
 
 import ergora.agents.backends as agent_backends
 import ergora.agents.invocation as agents
@@ -29,6 +32,7 @@ import ergora.definitions.workflows as workflow_definitions
 import ergora.evidence.agent_sources as agent_sources
 import ergora.improvement.document_corrections as document_corrections
 from ergora._paths import IMPORT_ROOT
+from ergora.agents.backend_adapters.base import ProgressEvent, TerminationReason
 from ergora.agents.recipient_gate import (
     RecipientBlocked,
     RecipientGate,
@@ -41,8 +45,9 @@ from ergora.definitions.bundles import parse_json
 from ergora.definitions.graph_contracts import fixed_check_review
 from ergora.definitions.workflows import OriginalEvidenceRef
 from ergora.graph.receipts import CampaignFiles
+from ergora.identity import canonical_sha256
 from ergora.runtime import budget_clock, processes
-from ergora.storage.assets import inventory_tree, is_link, publish_directory
+from ergora.storage.assets import fixed_file, inventory_tree, is_link, publish_directory, write_immutable_record
 from ergora.storage.state import State, file_lock, now
 
 _MAX_SESSION_TURNS = 10_000
@@ -64,6 +69,9 @@ def _record_pre_launch_stage_timing(
         return
     binding = document.get("binding")
     backend = binding["tool"] if isinstance(binding, dict) and isinstance(binding.get("tool"), str) else "unknown"
+    protocol = output.with_name(output.name + ".protocol")
+    if error_kind == "FileNotFoundError" and isinstance(binding, dict) and protocol.is_dir() and not is_link(protocol):
+        agents.record_telemetry(document, output, agent_backends.for_binding(binding))
     timing = agents.build_pre_launch_stage_timing(
         backend,
         mode,
@@ -271,8 +279,6 @@ def _admission(state, project_id, prepared, *, backend, model, reason, mode, cod
             binding_override=binding_override,
         ),
     )
-    if "inventory_root" in prepared and mode == "task-mcp" and binding["tool"] == "antigravity-cli":
-        raise ValueError("Antigravity task-mcp grants local snapshot files. Export a standalone input for this backend.")
     if "original_evidence" in prepared["request"] and (
         binding.get("tool") != "antigravity-cli" or mode != "readonly-tools"
     ):
@@ -343,9 +349,12 @@ def _composition_policy(leaf, binding, mode, policy_options, *, prompt_bytes: in
 
 
 def preflight_graph_leaf(leaf, codex_config, *, binding=None, allow_provider_switch=False,
-                         mode="text-only", prompt_bytes: int | None = None):
+                         mode=None, prompt_bytes: int | None = None, external_artifacts=None, repo_view=None):
     """Check the selected mode and any compiled prompt length before graph execution."""
+    mode = agent_backends.scoped_mode(mode, external_artifacts=external_artifacts, repo_view=repo_view)
     check_restricted_permissions(leaf["permissions"], mode)
+    if repo_view is not None and "workspace" not in leaf["permissions"]["read"]:
+        raise ValueError("Repository view requires an explicit workspace read grant")
     selected = binding if binding is not None else leaf['backend_request']
     _composition_policy(
         leaf, selected, mode,
@@ -435,15 +444,19 @@ def _admit_readonly_evidence(
 
 def check_input(state: State, project_id: str, source: Path, *, backend: str | None = None,
                 model: str | None = None, effort: str | None = None, reason: str | None = None,
-                mode: str = "text-only", codex_config: Path | None = None, input_digest: str | None = None,
+                mode: str | None = None, codex_config: Path | None = None, input_digest: str | None = None,
                 use_project_bindings: bool = False, routing_profile: str | None = None,
                 allow_provider_switch: bool = False,
-                readonly_evidence: tuple[OriginalEvidenceRef, ...] = ()) -> dict:
+                readonly_evidence: tuple[OriginalEvidenceRef, ...] = (), external_artifacts: dict | None = None,
+                repo_view: dict | None = None) -> dict:
     """Current admission only: no model, server, run record or formal authorization."""
+    requested = mode
+    mode = agent_backends.scoped_mode(mode, external_artifacts=external_artifacts, repo_view=repo_view)
     prepared, document = _admit_input(state, project_id, source, backend=backend, model=model, effort=effort,
                                reason=reason, mode=mode, codex_config=codex_config, input_digest=input_digest,
                                use_project_bindings=use_project_bindings, routing_profile=routing_profile,
                                allow_provider_switch=allow_provider_switch)
+    _bind_scope_grant(state, document, requested, external_artifacts, repo_view)
     _admit_readonly_evidence(state, document, readonly_evidence)
     if mode == "text-only":
         leaf = next(
@@ -463,10 +476,186 @@ def check_input(state: State, project_id: str, source: Path, *, backend: str | N
 DEFAULT_LEAF_INACTIVITY_TIMEOUT = 600
 
 
+def task_mcp_grant_digest(*, external_artifacts: dict | None = None, repo_view: dict | None = None) -> str:
+    """Return the descriptor digest to reserve before dispatch and match at readback."""
+    return canonical_sha256({"external_artifacts": external_artifacts or {}, "repo_view": repo_view})
+
+
+def _native_input_digest(input_digest, grant, wall_digest=None):
+    binding = {"input_digest": input_digest, "scope_grant_sha256": grant}
+    if wall_digest is not None:
+        binding["wall_grant_sha256"] = wall_digest
+    return canonical_sha256(binding)
+
+
+def verify_task_mcp_receipt(state: State, project_id: str, run_id: str, *, input_digest: str, instance: str,
+                            parent_run_id: str | None = None, dispatch_round: int | None = None,
+                            grant_sha256: str | None = None) -> dict:
+    """Reopen an original successful restricted attempt using the owner's reserved identities and grant."""
+    agent_sources.session_id(run_id, "Agent run ID")
+    run = agent_sources.record(state, project_id, run_id)
+    directory = state.root / "runs"
+    prepared = workflow_definitions.inspect_input(directory / (run_id + ".input"), material=True,
+        expected_digest=input_digest, expected_owner=run.get("inventory_root"))
+    envelope = prepared.get("leaf_envelope", {})
+    policy = run.get("policy")
+    if (run.get("status") != "succeeded"
+            or run.get("kind") != "composition-agent-run" or run.get("formal_execution_authorized") is not False
+            or not isinstance(policy, dict) or policy.get("mode") != "task-mcp" or prepared["request"]["instance"] != instance
+            or run.get("input_request") != prepared["request"] or run.get("input_digest") != input_digest
+            or envelope.get("parent_run_id") != parent_run_id or envelope.get("dispatch_round") != dispatch_round
+            or (dispatch_round is not None and type(dispatch_round) is not int)):
+        raise ValueError("Task MCP attempt differs from the original run, round or leaf input")
+    native = run.get("task_mcp")
+    if not isinstance(native, dict) or not all(isinstance(native.get(k), dict) for k in ("scope", "preflight", "native")):
+        raise ValueError("Original Task MCP receipt is incomplete")
+    path = directory / (run_id + ".scope.json")
+    digest = native["scope"].get("sha256")
+    scope = task_mcp.read_scope(path, digest)
+    repo, external = scope.get("repo_view"), scope.get("external_artifacts")
+    grant = task_mcp_grant_digest(external_artifacts=external, repo_view=repo)
+    wall = run.get("wall_grant_sha256")
+    reservation = _wall_reservation(state, run_id)
+    if (reservation != run.get("wall_reservation") or wall != native["scope"].get("wall_grant_sha256")
+            or (reservation is not None and wall is None) or (wall is not None and wall != _wall_digest(run))):
+        raise ValueError("Task MCP wall grant differs from its original reservation")
+    if external or repo is not None or wall is not None:
+        binding = {"native_input_sha256": _native_input_digest(input_digest, grant, wall)}
+        if external or repo is not None:
+            binding["scope_grant_sha256"] = grant
+        if wall is not None:
+            binding["wall_grant_sha256"] = wall
+        if any(run.get(k) != value or native["scope"].get(k) != value for k, value in binding.items()):
+            raise ValueError("Task MCP descriptor binding differs from the reserved native input")
+    def _same_run_file(recorded: object, actual: Path) -> bool:
+        return (isinstance(recorded, str)
+                and Path(recorded).name == actual.name
+                and Path(recorded).parent.name == actual.parent.name)
+
+    if (scope["run_id"] != run_id or scope["instance"] != instance or scope["input_digest"] != input_digest
+            or grant != (grant_sha256 if grant_sha256 is not None else task_mcp_grant_digest())
+            or not _same_run_file(native["scope"].get("path"), path) or native["scope"].get("input_digest") != input_digest
+            or native["scope"].get("instance") != instance
+            or native["scope"].get("files") != len(scope["files"]) + len(external or {}) + len((repo or {}).get("files", {}))
+            or policy.get("capabilities", {}).get("task_mcp", {}).get("tools") != scope["tools"]
+            or native["preflight"].get("tools") != scope["tools"] or native["preflight"].get("initialized") is not True):
+        raise ValueError("Task MCP scope differs from the reserved input or frozen grant")
+    task_mcp.verify_input_inventory(prepared, scope, path)
+    view = task_mcp.ResourceView(scope, scope=path)
+    view.verify_external_contents()
+    preflight_path = directory / (run_id + ".mcp-preflight.jsonl")
+    preflight_cleanup = task_mcp.verify_preflight(preflight_path, digest, scope, native["preflight"])
+    audit_path = directory / (run_id + ".mcp-native.jsonl")
+    raw = task_mcp.read_audit(audit_path)
+    receipt = task_mcp.native_receipt(raw, audit_path, digest, expected_tools=scope["tools"])
+    if not task_mcp.same_receipt(native["native"], receipt, audit_path):
+        raise ValueError("Task MCP native audit differs from the recorded receipt")
+    return {"run_id": run_id, "instance": instance, "parent_run_id": parent_run_id, "dispatch_round": dispatch_round,
+            "input_digest": input_digest, "grant_sha256": grant, "scope_sha256": digest, "native": receipt,
+            "preflight_cleanup": preflight_cleanup, "coverage": task_mcp.verify_reads(scope, raw), "cleanup": task_mcp.verify_cleanup(raw, digest)}
+
+
+def _bind_scope_grant(state, document, requested, external_artifacts, repo_view):
+    if not external_artifacts and repo_view is None:
+        return
+    policy = document["policy"]
+    if repo_view is not None:
+        if ("workspace" not in policy["requested_permissions"]["read"]
+                or repo_view.get("repository") != state.project(document["project"])["repo"]):
+            raise ValueError("Repository view requires a workspace read grant for its registered repository")
+        task_mcp.verify_repo_materialization(repo_view, check_git=True)
+        policy["capabilities"]["workspace_read"] = {
+            "status": "enforced", "effective": "repo-ro", "commit": repo_view["commit"],
+            "materialization_sha256": repo_view["materialization_sha256"],
+            **({"overlay_sha256": repo_view["overlay_sha256"]} if "overlay" in repo_view else {})}
+    policy.update(requested_mode=requested, effective_mode="task-mcp")
+    policy["capabilities"]["task_mcp"]["tools"] = task_mcp.scope_tools(external_artifacts, repo_view)
+    grant = task_mcp_grant_digest(external_artifacts=external_artifacts, repo_view=repo_view)
+    document.update(scope_grant_sha256=grant, native_input_sha256=_native_input_digest(document["input_digest"], grant))
+
+
+def reserve_input_wall(state: State, project_id: str, run_id: str, *, parent_run_id: str, dispatch_round: int,
+                       instance: str, input_digest: str, max_timeout_seconds: int, deadline: float) -> None:
+    """Publish the coordinator's already booked monotonic deadline before dispatching its original attempt."""
+    agent_sources.session_id(run_id, "Agent run ID")
+    contracts.validate(max_timeout_seconds, {"type": "integer", "minimum": 1, "maximum": 86400}, "Run wall grant")
+    if type(deadline) not in (int, float) or not math.isfinite(deadline) or deadline > time.monotonic() + max_timeout_seconds:
+        raise ValueError("Reserved deadline exceeds the original run wall grant")
+    record = {"project": project_id, "run_id": run_id, "parent_run_id": parent_run_id, "dispatch_round": dispatch_round,
+              "instance": instance, "input_digest": input_digest, "max_timeout_seconds": max_timeout_seconds,
+              "deadline": deadline, "boot_id": budget_clock.read_clock()[0]}
+    write_immutable_record(state.root / "runs" / (run_id + ".wall.json"), record)
+
+
+def _wall_reservation(state, run_id):
+    directory, name = state.root / "runs", run_id + ".wall.json"
+    if not os.path.lexists(directory / name):
+        return None
+    with fixed_file(directory, name, "Native wall grant") as (stream, details):
+        if details.st_size > 8192:
+            raise ValueError("Oversized native wall grant")
+        record = json.loads(stream.read(8193))
+        if not isinstance(record, dict):
+            raise ValueError("Invalid native wall grant")
+        return record
+
+
+def _wall_digest(document):
+    return canonical_sha256({"run_id": document["id"], "input_digest": document["input_digest"],
+        "max_timeout_seconds": document["max_timeout_seconds"], "deadline_monotonic": document["deadline_monotonic"],
+        "reservation": document.get("wall_reservation")})
+
+
+def _input_wall(state, document, prepared, maximum, timeout, deadline, remaining, started):
+    run_id = document["id"]
+    reservation = _wall_reservation(state, run_id)
+    ceiling = 3600
+    if reservation is not None:
+        envelope = prepared.get("leaf_envelope") or {}
+        identity = {"project": document["project"], "run_id": run_id, "instance": prepared["request"]["instance"],
+                    "input_digest": prepared["digest"], "parent_run_id": envelope.get("parent_run_id"),
+                    "dispatch_round": envelope.get("dispatch_round"), "boot_id": budget_clock.read_clock()[0]}
+        if not envelope or any(reservation.get(k) != v for k, v in identity.items()):
+            raise ValueError("Native wall grant differs from the original attempt or input")
+        ceiling = reservation["max_timeout_seconds"]
+        contracts.validate(ceiling, {"type": "integer", "minimum": 1, "maximum": 86400}, "Reserved run wall grant")
+        document["wall_reservation"] = reservation
+    if maximum is not None:
+        contracts.validate(maximum, {"type": "integer", "minimum": 1, "maximum": ceiling}, "Run wall grant")
+        ceiling = maximum
+    if all(value is None for value in (reservation, maximum, timeout, deadline, remaining)):
+        return None
+    if timeout is not None:
+        contracts.validate(timeout, {"type": "integer", "minimum": 1, "maximum": ceiling}, "Agent timeout")
+    limits = [started + (timeout or ceiling)]
+    if reservation is not None:
+        limits.append(reservation["deadline"])
+    if deadline is not None:
+        limits.append(deadline)
+    if not all(math.isfinite(value) for value in limits):
+        raise ValueError("Native wall deadline must be finite")
+    document.update(max_timeout_seconds=ceiling, deadline_monotonic=min(limits))
+    document["wall_grant_sha256"] = _wall_digest(document)
+    return min(limits)
+
+
+class _NativeWallExpired(ValueError):
+    pass
+
+
+def _parent_remaining(remaining):
+    value = remaining()
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError("Remaining run wall time must be finite")
+    return value
+
+
 def run_input(state: State, project_id: str, source: Path, timeout: int | None = None, *,
-              inactivity_timeout: int | None = None,
+              inactivity_timeout: int | None = None, timeout_sources: dict[str, str] | None = None,
+              max_timeout_seconds: int | None = None, external_artifacts: dict | None = None, repo_view: dict | None = None,
+              on_progress: Callable[[ProgressEvent], None] | None = None,
               backend: str | None = None, model: str | None = None, effort: str | None = None,
-              reason: str | None = None, codex_config: Path | None = None, mode: str = "text-only",
+              reason: str | None = None, codex_config: Path | None = None, mode: str | None = None,
               use_project_bindings: bool = False, routing_profile: str | None = None,
               allow_provider_switch: bool = False, binding_override: dict | None = None,
               result_schema: dict | None = None, env: dict | None = None,
@@ -477,35 +666,45 @@ def run_input(state: State, project_id: str, source: Path, timeout: int | None =
               readonly_evidence: tuple[OriginalEvidenceRef, ...] = (),
               _fixed_check_proof: dict | None = None, _allow_omitted_response: bool = False) -> dict:
     """Run a restricted leaf through explicit admission and retain its original authority."""
-    limits = {"type": "integer", "minimum": 1, "maximum": 3600}
-    if timeout is not None:
-        contracts.validate(timeout, limits, "Agent timeout")
-    if inactivity_timeout is not None:
-        contracts.validate(inactivity_timeout, limits, "Agent inactivity timeout")
-    if timeout is None and inactivity_timeout is None and deadline is None and remaining is None and not supervised:
-        inactivity_timeout = DEFAULT_LEAF_INACTIVITY_TIMEOUT
+    started = time.monotonic()
+    requested = mode
+    external_artifacts, repo_view = copy.deepcopy((external_artifacts, repo_view))
+    mode = agent_backends.scoped_mode(mode, external_artifacts=external_artifacts, repo_view=repo_view)
     prepared, document = _admit_input(state, project_id, source, backend=backend, model=model, effort=effort,
                                       reason=reason, mode=mode, codex_config=codex_config,
                                       use_project_bindings=use_project_bindings, routing_profile=routing_profile,
                                       allow_provider_switch=allow_provider_switch,
                                       binding_override=binding_override, input_digest=input_digest,
                                       _fixed_check_proof=_fixed_check_proof)
+    _bind_scope_grant(state, document, requested, external_artifacts, repo_view)
+    document["id"] = agent_sources.session_id(run_id, "Agent run ID") if run_id is not None else uuid.uuid4().hex
+    cancel_before_launch = deadline is not None
+    deadline = _input_wall(state, document, prepared, max_timeout_seconds, timeout, deadline, remaining, started)
+    if "wall_grant_sha256" in document:
+        document["native_input_sha256"] = _native_input_digest(document["input_digest"],
+            document.get("scope_grant_sha256", task_mcp_grant_digest()), document["wall_grant_sha256"])
+    if deadline is None and inactivity_timeout is None and not supervised:
+        inactivity_timeout = DEFAULT_LEAF_INACTIVITY_TIMEOUT
+    if inactivity_timeout is not None:
+        contracts.validate(inactivity_timeout, {"type": "integer", "minimum": 1,
+                           "maximum": document.get("max_timeout_seconds", 3600)}, "Agent inactivity timeout")
+    if timeout_sources is not None:
+        document["timeout_sources"] = dict(timeout_sources)
     if expected_revision is not None and document['project_revision'] != expected_revision:
         raise ValueError('Project revision changed before the workflow leaf was admitted')
     if expected_workspace is not None and document["policy"].get("workspace") != expected_workspace:
         raise ValueError("Registered checkout changed before the workflow leaf was admitted")
     evidence_files = _admit_readonly_evidence(state, document, readonly_evidence)
-    if run_id is not None:
-        agent_sources.session_id(run_id, 'Agent run ID')
-        document['id'] = run_id
     agent_backends.attach_inference_routing(document, mode=mode, codex_config=codex_config, for_receipt=True)
     observe_direct_child_start = (run_id is not None and not supervised and mode == 'text-only'
                                   and prepared['request']['input_origin'] == 'workflow-port')
     return _run_prepared(state, prepared, document, timeout, mode=mode, codex_config=codex_config,
         result_schema=result_schema, env=env, codex_bin=codex_bin, supervised=supervised,
         stop_requested=stop_requested, remaining=remaining, record_lifecycle=record_lifecycle, deadline=deadline,
+        cancel_before_launch=cancel_before_launch,
         observe_direct_child_start=observe_direct_child_start, inactivity_timeout=inactivity_timeout,
-        readonly_evidence_files=evidence_files,
+        readonly_evidence_files=evidence_files, on_progress=on_progress,
+        external_artifacts=external_artifacts, repo_view=repo_view,
         **({'allow_omitted_response': True} if _allow_omitted_response else {}))
 
 
@@ -540,8 +739,9 @@ def run_workspace(state: State, project_id: str, source: Path, cwd: Path, author
 
 def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, result_schema, env,
                   codex_bin, supervised, workspace=None, stop_requested=None, remaining=None,
-                  record_lifecycle=False, deadline=None, observe_direct_child_start=False,
-                  allow_omitted_response=False, inactivity_timeout=None, readonly_evidence_files=()):
+                  record_lifecycle=False, deadline=None, cancel_before_launch=False, observe_direct_child_start=False,
+                  allow_omitted_response=False, inactivity_timeout=None, readonly_evidence_files=(), on_progress=None,
+                  external_artifacts=None, repo_view=None):
     """One immutable snapshot, MCP lifecycle and native invocation evidence owner."""
     run_id = document.get("id") or uuid.uuid4().hex
     output = state.root / "runs" / run_id
@@ -555,9 +755,16 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
     invocation_entered = False
     escaping = None
 
+    def wall_remaining():
+        assert deadline is not None
+        seconds = deadline - time.monotonic()
+        return seconds if remaining is None else min(seconds, _parent_remaining(remaining))
+
     def active():
+        if deadline is not None and wall_remaining() <= 0:
+            raise _NativeWallExpired("Original native wall deadline expired")
         if stop_requested is not None and stop_requested():
-            if deadline is not None:
+            if cancel_before_launch:
                 raise KeyboardInterrupt
             raise ValueError('Original parent stopped during composition preparation')
 
@@ -589,14 +796,18 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
         if mode in ("task-mcp", "workspace-task-mcp"):
             scope = task_mcp.freeze(
                 saved, run_id, output.with_name(run_id + ".scope.json"), reference_input=True,
+                external_artifacts=external_artifacts or None, repo_view=repo_view,
             )
+            scope.update({k: document[k] for k in ("scope_grant_sha256", "wall_grant_sha256", "native_input_sha256")
+                          if k in document})
             active()
             document["task_mcp"] = {"scope": scope}
             _store(state, document)
             preflight = task_mcp.launch(scope, output.with_name(run_id + ".mcp-preflight.jsonl"))
             document["task_mcp"]["preflight"] = asyncio.run(task_mcp.probe(
                 preflight, output.with_name(run_id + ".mcp-preflight.stderr"),
-                **({'stop_requested': stop_requested, 'remaining': remaining} if stop_requested is not None else {})))
+                **({'stop_requested': stop_requested, 'remaining': wall_remaining} if deadline is not None else
+                   {'stop_requested': stop_requested} if stop_requested is not None else {})))
             active()
             native_audit = output.with_name(run_id + ".mcp-native.jsonl")
             native_mcp = task_mcp.launch(scope, native_audit)
@@ -614,11 +825,9 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
         if record_lifecycle:
             document['invocation_entered'] = True
             _store(state, document)
-        invoke_kwargs: dict[str, Any] = {}
+        invoke_kwargs: dict[str, Any] = {} if on_progress is None else {'on_progress': on_progress}
         if stop_requested is not None:
             invoke_kwargs['stop_requested'] = stop_requested
-        if deadline is not None:
-            invoke_kwargs['deadline'] = deadline
         if inactivity_timeout is not None:
             invoke_kwargs['inactivity_timeout'] = inactivity_timeout
         if record_lifecycle:
@@ -629,9 +838,17 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
             invoke_kwargs['allow_omitted_response'] = True
         if readonly_evidence_files:
             invoke_kwargs['readonly_evidence_files'] = readonly_evidence_files
-        if remaining is not None:
-            parent_budget = remaining()
-            timeout = parent_budget if timeout is None else min(timeout, parent_budget)
+        if deadline is not None:
+            left = wall_remaining()
+            if left <= 0:
+                raise _NativeWallExpired("Original native wall deadline expired")
+            if not supervised:
+                invoke_kwargs["deadline"] = min(deadline, time.monotonic() + left)
+            # Preserve the explicit duration hint when the process also receives its absolute wall.
+            if timeout is None or supervised or remaining is not None or "wall_reservation" in document:
+                timeout = left
+        if inactivity_timeout is not None and timeout is not None:
+            invoke_kwargs["inactivity_timeout"] = min(inactivity_timeout, timeout)
         invocation_entered = True
         invoked = agents.invoke(document["binding"], document["role"], saved["prompt"], working, output,
             timeout, schema, codex_config=codex_config, mode=mode, task_mcp=native_mcp, env=env, codex_bin=codex_bin,
@@ -643,9 +860,13 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
             document.update(process_start_receipt=receipt, process_start_sha256=agent_sources.sha(receipt))
         if mode in ("task-mcp", "workspace-task-mcp") and document["status"] == "succeeded":
             assert native_audit is not None and scope is not None
-            document["task_mcp"]["native"] = task_mcp.verify_native(native_audit, scope["sha256"])
-        if document['status'] != 'cancelled' or (deadline is None and document['returncode'] is None):
+            document["task_mcp"]["native"] = task_mcp.verify_native(
+                native_audit, scope["sha256"], expected_tools=document["policy"]["capabilities"]["task_mcp"]["tools"])
+        if document['status'] not in ('timed_out', 'cancelled') or (deadline is None and document['returncode'] is None):
             active()
+    except _NativeWallExpired as error:
+        document.update(status="timed_out", error=str(error))
+        _record_pre_launch_stage_timing(document, output, mode, error_kind=type(error).__name__)
     except (OSError, ValueError) as error:
         document.update(status="failed", error=str(error))
         _record_pre_launch_stage_timing(document, output, mode, error_kind=type(error).__name__)
@@ -835,6 +1056,31 @@ def _observe_stage_timing(document: dict[str, Any], storage: Path, run_id: str) 
         return {"available": False, **agent_sources.observation_failure(error)}
 
 
+def _observe_telemetry(run: dict, storage: Path, run_id: str) -> dict | None:
+    protocol = storage / (run_id + ".protocol")
+    if {"telemetry", "telemetry_sha256"}.isdisjoint(run) and not os.path.lexists(protocol / "telemetry.json"):
+        return None
+    try:
+        raw = agent_sources.artifact(protocol, "telemetry.json", 65_536)
+        receipt = run["telemetry"]
+        if hashlib.sha256(raw).hexdigest() != run["telemetry_sha256"] or agent_sources.encode(receipt) != raw:
+            raise agent_sources.ArtifactIdentityError("Adapter telemetry differs from the original receipt")
+        if receipt["termination_reason"] not in get_args(TerminationReason):
+            raise ValueError("Unknown adapter termination reason")
+        stamp = receipt["monotonic_seconds"]
+        if type(stamp) is not float or not math.isfinite(stamp) or stamp < 0:
+            raise ValueError("Invalid monotonic time in adapter telemetry")
+        source = run["binding"]["tool"]
+        # Offline readback uses the registered decoder without constructing a live binding.
+        adapter = agent_backends._BACKENDS[components.COMPONENTS[source]["implementation"]]
+        current = adapter.telemetry(storage / run_id, receipt["termination_reason"], stamp, source=source)
+        if agent_sources.encode(asdict(current)) != raw:
+            raise agent_sources.ArtifactIdentityError("Provider telemetry differs from the original attempt or source")
+        return {"available": current.evidence_state == "observed", **receipt}
+    except (OSError, KeyError, ValueError, TypeError, RecursionError) as error:
+        return {"available": False, **agent_sources.observation_failure(error)}
+
+
 def inspect_run(state: State, project_id: str, run_id: str, *, max_result_bytes: int = 8_388_608) -> dict:
     """Observe original composition material without current admission or redispatch."""
     contracts.validate(run_id, {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"}, "Run ID")
@@ -844,7 +1090,7 @@ def inspect_run(state: State, project_id: str, run_id: str, *, max_result_bytes:
         raise ValueError("Select an original composition agent run")
     storage = state.root / "runs"
     run = {name: value for name, value in document.items()
-           if name not in _PROCESS_START_FIELDS and name != "native_usage"}
+           if name not in _PROCESS_START_FIELDS and name not in ("native_usage", "telemetry", "telemetry_sha256")}
     observed = {"schema_version": 1, "kind": "composition-run-observation", "run": run,
                 "formal_execution_authorized": False}
     request = document.get("input_request")
@@ -900,6 +1146,11 @@ def inspect_run(state: State, project_id: str, run_id: str, *, max_result_bytes:
                                   "document": parse_json(raw.decode("utf-8"), "Agent result", finite=True, bounded=True)}
         except (OSError, ValueError, RecursionError) as error:
             observed["result"] = {"available": False, **agent_sources.observation_failure(error)}
+    telemetry = _observe_telemetry(document, storage, run_id)
+    if telemetry is not None:
+        observed["telemetry"] = telemetry
+        if "attempt_id" in telemetry:
+            run.update(telemetry=document["telemetry"], telemetry_sha256=document["telemetry_sha256"])
     if "native_usage" in document:
         usage = document["native_usage"]
         try:

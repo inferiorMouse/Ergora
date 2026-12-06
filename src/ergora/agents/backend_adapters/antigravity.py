@@ -1,6 +1,5 @@
 """Antigravity CLI and restricted invocation policy."""
 
-import hashlib
 import json
 import os
 import re
@@ -14,13 +13,22 @@ from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import cast
 
-from ergora._paths import DATA_ROOT
-from ergora.agents.backend_adapters.base import Invocation, ReadonlyEvidenceFiles, restricted_policy
+from ergora.agents.backend_adapters.base import (
+    Invocation,
+    ProviderMetrics,
+    ReadonlyEvidenceFiles,
+    TokenUsage,
+    fields,
+    provider_events,
+    restricted_policy,
+    token,
+    unique_model,
+)
 from ergora.agents.backend_adapters.headless import HeadlessCliBackend, check_headless_cwd, headless_turn, read_events
 from ergora.configuration import catalog as components
-from ergora.configuration import validation as contracts
+from ergora.evidence.mcp_cleanup import launch_scope, read_scope, repo_manifest_path, shared_scope_root
 from ergora.runtime import landlock
-from ergora.storage.assets import check_input_path, read_regular_bytes, relative_input_path
+from ergora.storage.assets import check_input_path, relative_input_path
 
 _AGY_TEXT_ONLY_EVENTS = frozenset({"init", "result", "step_update"})
 _AGY_TEXT_ONLY_STEP_TYPES = frozenset({"user_input", "agent_response", "finish", "thinking", "reasoning"})
@@ -31,10 +39,6 @@ _AGY_TEXT_ONLY_NOTICE = (
 _AGY_READONLY_TOOLS_NOTICE = (
     "Ergora readonly-tools mode. Use only approved read-only file inspection tools. Do not invoke "
     "subagents, workflows, scheduling, shell commands, writes, or network tools."
-)
-_AGY_TASK_MCP_NOTICE = (
-    "Ergora task-mcp mode. Use only ergora_task list and read for scoped read-only resources. "
-    "Do not attempt host, shell, filesystem, network, or subagent tools."
 )
 # agy 1.5.22 truncated restricted prompts at 192,000 wrapped user-text bytes
 # in loopback probes. Reserve room for the mode notice and agy's own framing.
@@ -57,9 +61,20 @@ _AGY_READONLY_ALLOWED_TOOLS = frozenset(
         "finish",
     }
 )
-_AGY_TASK_MCP_ALLOWED_TOOLS = frozenset({"mcp_ergora_task_list", "mcp_ergora_task_read", "finish"})
-_AGY_TASK_MCP_TOOLS = ("list", "read")
-_AGY_ISOLATED_TOOLS = {"readonly-tools": _AGY_READONLY_ALLOWED_TOOLS, "task-mcp": _AGY_TASK_MCP_ALLOWED_TOOLS}
+_AGY_ISOLATED_TOOLS = ("readonly-tools", "task-mcp")
+
+
+def _allowed_tools(mode: str, task_tools: tuple[str, ...] | list[str]) -> frozenset[str]:
+    if mode == "task-mcp":
+        return frozenset(["finish", *("mcp_ergora_task_" + name for name in task_tools)])
+    return _AGY_READONLY_ALLOWED_TOOLS
+
+def _task_notice(tools: list[str]) -> str:
+    names = ", ".join(tools[:-1]) + " and " + tools[-1]
+    return (f"Ergora task-mcp mode. Use only ergora_task {names} for scoped read-only resources. "
+            "Do not attempt host, shell, filesystem, network, or subagent tools.")
+
+
 _AGY_TASK_AGENT = "ergora-task-mcp"
 _AGY_TASK_AGENT_DEFINITION = f"""---
 name: {_AGY_TASK_AGENT}
@@ -69,7 +84,7 @@ subagent: false
 commandExecutionPolicy: "off"
 tools: ["finish"]
 ---
-{_AGY_TASK_MCP_NOTICE}
+{{notice}}
 """
 _AGY_ISOLATED_EXEC_CODE = (
     "import os, shutil, subprocess, sys\n"
@@ -154,7 +169,7 @@ _AGY_WORKSPACE_FORBIDDEN_GEMINI_ENTRIES = (
 )
 
 
-def _agy_session_settings(mode: str) -> str:
+def _agy_session_settings(mode: str, task_tools: tuple[str, ...] | list[str] = ()) -> str:
     deny = ["command(*)", "write_file(*)", "write_file(/)", "read_url(*)", "download_url(*)", "execute_url(*)",
             "unsandboxed(*)"]
     permissions = {"deny": deny}
@@ -162,7 +177,7 @@ def _agy_session_settings(mode: str) -> str:
     if mode != "readonly-tools":
         deny.extend(("read_file(*)", "read_file(/)"))
     if mode == "task-mcp":
-        permissions["allow"] = [f"mcp(ergora_task/{tool})" for tool in _AGY_TASK_MCP_TOOLS]
+        permissions["allow"] = [f"mcp(ergora_task/{tool})" for tool in task_tools]
         settings.update(toolPermission="request-review", enableTerminalSandbox=False)
     else:
         deny.append("mcp(*)")
@@ -311,7 +326,7 @@ def _stage_isolated_auth(iso_cli: Path, *, copy_auth: bool) -> list[Path]:
         os.close(host_gemini_fd)
 
 
-def _stage_isolated_agy_home(iso_home: Path, mode: str) -> None:
+def _stage_isolated_agy_home(iso_home: Path, mode: str, task_tools: list[str]) -> None:
     gemini = iso_home / ".gemini"
     cli = gemini / "antigravity-cli"
     config = gemini / "config"
@@ -323,7 +338,7 @@ def _stage_isolated_agy_home(iso_home: Path, mode: str) -> None:
     name = f"ergora-{mode}"
     hook = config / f"{name}-hook.py"
     reason = f"Tool is outside the Ergora {mode} allowlist"
-    _write_exclusive_text(hook, _agy_pre_tool_hook_script(_AGY_ISOLATED_TOOLS[mode], reason))
+    _write_exclusive_text(hook, _agy_pre_tool_hook_script(_allowed_tools(mode, task_tools), reason))
     _write_exclusive_text(config / "hooks.json", _agy_hook_config_json(f"{name}-allowlist", hook))
 
 
@@ -580,57 +595,76 @@ def _check_readonly_path_boundaries(ws_root: Path, protocol_root: Path, writable
             raise ValueError("Antigravity readonly-tools workspace must not overlap with a writable runtime directory")
 
 
-def _task_scope_files(scope: Path, digest: str) -> list[Path]:
-    """Project file grants from the same sealed manifest the stdio server will verify."""
-    raw = read_regular_bytes(scope, max_bytes=16_000_000, reject_symlink_ancestors=True)
-    if hashlib.sha256(raw).hexdigest() != digest:
-        raise ValueError("Antigravity task-mcp scope digest mismatch")
-    document = json.loads(raw)
-    schema = json.loads((DATA_ROOT / "schemas/task-mcp-scope.json").read_bytes())
-    contracts.validate(document, schema, "Task MCP scope")
-    files = [scope]
+def _task_input_files(scope: Path, document: dict) -> list[Path]:
+    run_id = document["run_id"]
+    if document["schema_version"] == 2:
+        root = shared_scope_root(document, scope)
+        binding = scope.with_name(f"{run_id}.inventory.json")
+        return [binding, root / ".attachment-manifest",
+                *(check_input_path(root / relative_input_path(entry["relative_path"]), root)
+                  for entry in document["files"].values())]
+    assets = scope.with_name(f"{run_id}.input") / "assets"
+    files = []
     for entry in document["files"].values():
-        if "asset_path" not in entry:
-            continue
-        run_id = document["run_id"]
-        if scope.name != f"{run_id}.scope.json":
-            raise ValueError("Antigravity task-mcp file-backed scope differs from its original run")
-        assets = scope.with_name(f"{run_id}.input") / "assets"
-        asset = check_input_path(assets / relative_input_path(entry["asset_path"]), assets)
-        st = asset.lstat()
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-            raise ValueError("Antigravity task-mcp requires ordinary snapshot asset files")
-        files.append(asset)
+        if "asset_path" in entry:
+            if scope.name != f"{run_id}.scope.json":
+                raise ValueError("Antigravity task-mcp file-backed scope differs from its original run")
+            files.append(check_input_path(assets / relative_input_path(entry["asset_path"]), assets))
     return files
 
 
-def _register_task_mcp(home: Path, server: dict | None) -> tuple[list[Path], Path]:
-    match server:
-        case {
-            "command": command,
-            "args": ["-I", "-m", "ergora.agents.mcp", str(path), str(digest), str(receipt)] as args,
-        } if command == sys.executable and len(server) == 2:
-            scope, audit = Path(path), Path(receipt)
-        case _:
-            raise ValueError("Antigravity task-mcp requires the per-call Ergora stdio server")
-    if not scope.is_absolute() or audit.parent != audit.parent.resolve(strict=True):
-        raise ValueError("Antigravity task-mcp requires absolute scope and audit paths without symlinks")
-    files = _task_scope_files(scope, digest)
+def _task_scope_files(scope: Path, document: dict) -> list[Path]:
+    """Project file grants from the same sealed manifest the stdio server will verify."""
+    files = [scope, *_task_input_files(scope, document)]
+    if "repo_view" in document:
+        files.append(repo_manifest_path(document["repo_view"]))
+    for name in document.get("repo_view", {}).get("files", {}):
+        root = Path(document["repo_view"]["root"])
+        files.append(check_input_path(root / relative_input_path(name), root))
+    for resource in document.get("external_artifacts", {}).values():
+        handle = resource["handle"]
+        root, tables = Path(resource["grant_root"]), Path(resource["block_table_dir"])
+        while handle is not None:
+            files.extend((check_input_path(root / relative_input_path(handle["locator"]), root),
+                          check_input_path(tables / relative_input_path(handle["sha256"] + ".blocks"), tables)))
+            handle = (handle.get("derived_index") or {}).get("index_handle")
+    for path in files:
+        st = path.lstat()
+        if not path.is_absolute() or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise ValueError("Antigravity task-mcp requires ordinary snapshot asset files")
+    if document["schema_version"] == 2:
+        # Only this leaf's compact input directory is enumerated for its tree digest.
+        files.append(scope.with_name(document["run_id"] + ".input"))
+    return files
+
+
+def _register_task_mcp(home: Path, server: dict | None, temporary: Path) -> tuple[list[Path], Path, list[Path]]:
+    scope, digest, audit = launch_scope(server)
+    document = read_scope(scope, digest)
+    task_tools = document["tools"]
+    files = _task_scope_files(scope, document)
+    budgets = [scope.with_name(document["run_id"] + ".queries")] if document.get("external_artifacts") else []
+    for budget in budgets:
+        _require_real_directory(check_input_path(budget, scope.parent), "query budget")
     config = home / ".gemini/config"
-    registration = {"command": command, "args": list(args), "enabledTools": _AGY_TASK_MCP_TOOLS,
-                    "tools": {tool: {"eager": True} for tool in _AGY_TASK_MCP_TOOLS}, "timeoutSeconds": 10}
+    assert server is not None
+    registration = {**server, "enabledTools": task_tools,
+                    "tools": {tool: {"eager": True} for tool in task_tools}, "timeoutSeconds": 10}
+    if budgets:
+        # Stdio clients sanitize inherited environment. SQLite staging needs this private writable directory.
+        registration["env"] = {"TMPDIR": str(temporary)}
     _write_exclusive_text(config / "mcp_config.json", json.dumps({"mcpServers": {"ergora_task": registration}}) + "\n")
     # agy discovers global agents in its config directory.
     agents = config / "agents"
     agents.mkdir(mode=0o700)
-    _write_exclusive_text(agents / f"{_AGY_TASK_AGENT}.md", _AGY_TASK_AGENT_DEFINITION)
+    _write_exclusive_text(agents / f"{_AGY_TASK_AGENT}.md", _AGY_TASK_AGENT_DEFINITION.format(notice=_task_notice(task_tools)))
     (config.parent / "agents").symlink_to("config/agents", target_is_directory=True)
-    return files, audit
+    return files, audit, budgets
 
 
 def _task_mcp_landlock(request: Invocation, runtime: Path, home: Path, readonly: list[Path],
                        rollback: ExitStack) -> landlock.LandlockPolicy:
-    files, audit = _register_task_mcp(home, request.task_mcp)
+    files, audit, budgets = _register_task_mcp(home, request.task_mcp, runtime / "tmp")
     # The runs directory also holds other invocations. Grant only the new receipt inode.
     _write_exclusive_text(audit, "")
     rollback.callback(audit.unlink, missing_ok=True)
@@ -645,7 +679,7 @@ def _task_mcp_landlock(request: Invocation, runtime: Path, home: Path, readonly:
     return landlock.build_policy(
         "landlock-workspace", workspace=runtime, include_system_defaults=False,
         extra_readonly_paths=[*readonly, home, *files, *(Path(path) for path in system if Path(path).exists())],
-        extra_writable_paths=[*mutable, audit, "/dev/null"],
+        extra_writable_paths=[*mutable, *budgets, audit, "/dev/null"],
     )
 
 
@@ -655,7 +689,7 @@ def _check_scratch_location(scratch: Path, protocol: Path) -> None:
         raise ValueError("Antigravity scratch directory must not overlap with the protocol directory")
 
 
-def audit_readonly_tool_step(step: dict, mode: str = "readonly-tools") -> None:
+def audit_readonly_tool_step(step: dict, mode: str = "readonly-tools", task_tools: tuple[str, ...] | list[str] = ()) -> None:
     tool_name = step.get("tool_name")
     if not isinstance(tool_name, str) or not tool_name.strip():
         raise ValueError(f"Antigravity {mode} tool step is missing a valid tool_name")
@@ -664,7 +698,7 @@ def audit_readonly_tool_step(step: dict, mode: str = "readonly-tools") -> None:
         raise ValueError(f"Antigravity {mode} tool step has malformed tool_info")
     if isinstance(tool_info, dict) and "name" in tool_info and tool_info["name"] != tool_name:
         raise ValueError(f"Antigravity {mode} tool step has conflicting tool_name and tool_info.name")
-    if tool_name not in _AGY_ISOLATED_TOOLS[mode]:
+    if tool_name not in _allowed_tools(mode, task_tools):
         raise ValueError(f"Antigravity {mode} call invoked disallowed tool: {tool_name!r}")
 
 
@@ -673,6 +707,21 @@ class AntigravityBackend(HeadlessCliBackend):
     invocation_modes = ("native", "text-only", "readonly-tools", "task-mcp")
     guidance = ("Sign in interactively with agy before a headless call.",
                 "The native sandbox is requested and requires host namespace support. Check actual edits and test results.")
+
+    telemetry_artifact = "stdout.txt"
+    progress_event_key = "event"
+    progress_events = ("init", "step_update", "result")
+
+    @staticmethod
+    def provider_metrics(raw: bytes) -> ProviderMetrics:
+        opening, terminal = headless_turn(provider_events(raw), "event", "init", "result")
+        result = fields(terminal.get("result"))
+        if not opening.get("conversation_id") or result.get("conversation_id") != opening["conversation_id"]:
+            raise ValueError("Antigravity telemetry belongs to an unknown conversation")
+        model = unique_model((fields(opening.get("init")).get("model"), result.get("model")))
+        usage = fields(result.get("usage"))
+        return ProviderMetrics(model, TokenUsage(token(usage.get("input_tokens")), token(usage.get("cache_read_tokens")),
+            token(usage.get("output_tokens")), False if usage else None), token(usage.get("total_tokens")))
 
     def __init__(self, binding: dict, options: dict | None = None) -> None:
         super().__init__(binding, options or {})
@@ -765,9 +814,9 @@ class AntigravityBackend(HeadlessCliBackend):
                              "the native receipt and /dev/null. Inference networking remains available.")
             ambient = ('An isolated HOME contains read-only auth copies, one eager ergora_task stdio server '
                        'and a custom primary agent with tools: ["finish"]. Slash commands are disabled. '
-                       'Session-only --settings grants only mcp(ergora_task/list) and mcp(ergora_task/read) '
+                       'Session-only --settings grants only the frozen MCP operations '
                        'and denies host commands, file access, URL tools and unsandboxed execution.')
-            model_tools = ("Only ergora_task list/read and native finish pass the exact-name PreToolUse allowlist. "
+            model_tools = ("Only scoped ergora_task tools and native finish pass the exact-name PreToolUse allowlist. "
                            "agy also declares manage_task, list_resources and read_resource. The hook denies them "
                            "before execution and the fail-closed stream audit rejects any such step. The native "
                            "MCP audit records server discovery, resource reads and process closure.")
@@ -916,7 +965,7 @@ class AntigravityBackend(HeadlessCliBackend):
             home = (scratch if task else runtime) / "home"
             tmp = runtime / "tmp"
             tmp.mkdir(mode=0o700)
-            _stage_isolated_agy_home(home, request.mode)
+            _stage_isolated_agy_home(home, request.mode, request.task_tools)
             readonly = [cwd, executable]
             cli = home / ".gemini/antigravity-cli"
             evidence = scratch / "evidence"
@@ -931,7 +980,10 @@ class AntigravityBackend(HeadlessCliBackend):
                     notice = _readonly_evidence_notice(evidence)
                 policy = landlock.build_policy("landlock-workspace", workspace=runtime, extra_readonly_paths=readonly)
             _check_readonly_path_boundaries(cwd, protocol, policy.writable_paths)
-            _write_exclusive_text(policy_file, json.dumps(policy.to_dict(), indent=2, sort_keys=True) + "\n")
+            policy_text = json.dumps(policy.to_dict(), indent=2, sort_keys=True) + "\n"
+            if len(policy_text.encode()) > _AGY_MAX_LANDLOCK_POLICY_BYTES:
+                raise ValueError("Antigravity filesystem grants exceed the recovery policy limit")
+            _write_exclusive_text(policy_file, policy_text)
             rollback.callback(policy_file.unlink, missing_ok=True)
             # Publish the original cleanup locator before copying credentials or evidence.
             if task:
@@ -957,7 +1009,7 @@ class AntigravityBackend(HeadlessCliBackend):
         if request.mode not in _AGY_ISOLATED_TOOLS:
             argv.append("--sandbox")
         if request.mode != "native":
-            argv.extend(("--disable-slash-commands", "--settings", _agy_session_settings(request.mode)))
+            argv.extend(("--disable-slash-commands", "--settings", _agy_session_settings(request.mode, request.task_tools)))
         if request.mode == "text-only":
             self._install_text_only_hook(request)
             notice = _AGY_TEXT_ONLY_NOTICE
@@ -974,7 +1026,7 @@ class AntigravityBackend(HeadlessCliBackend):
             argv.extend(("--json-schema", json.dumps(request.schema)))
         if request.mode in _AGY_ISOLATED_TOOLS:
             argv, evidence_notice = self._prepare_isolated_tools(request, argv)
-            notice = _AGY_TASK_MCP_NOTICE if request.mode == "task-mcp" else _AGY_READONLY_TOOLS_NOTICE
+            notice = _task_notice(request.task_tools) if request.mode == "task-mcp" else _AGY_READONLY_TOOLS_NOTICE
             prompt = f"{notice}{evidence_notice}\n\n{prompt}"
         message = {"event": "user", "message": {"content": prompt}}
         return argv, json.dumps(message, ensure_ascii=False) + "\n"
@@ -993,7 +1045,7 @@ class AntigravityBackend(HeadlessCliBackend):
         if restricted and step_type not in allowed_steps:
             raise ValueError(f"Antigravity {request.mode} call executed disallowed step: {step_type}")
         if request.mode in _AGY_ISOLATED_TOOLS and step_type == "tool":
-            audit_readonly_tool_step(step, request.mode)
+            audit_readonly_tool_step(step, request.mode, request.task_tools)
         elif restricted and (step.get("tool_name") is not None or step.get("tool_info") is not None):
             raise ValueError(f"Antigravity {request.mode} non-tool step carried unexpected tool metadata")
         return step_type

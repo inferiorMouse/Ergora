@@ -7,24 +7,20 @@ ergora_install_root="${ERGORA_INSTALL_ROOT:-$HOME/.local/share/ergora-app}"
 ergora_bin_dir="${ERGORA_BIN_DIR:-$HOME/.local/bin}"
 ergora_python="${ERGORA_PYTHON:-python3}"
 ergora_profile=""
-ergora_optional_extras=()
 
 while (($#)); do
   case "$1" in
     --profile)
       if (($# < 2)); then echo "--profile requires a profile name" >&2; exit 2; fi
       ergora_profile="$2"; shift ;;
-    --with-gepa) ergora_optional_extras+=(gepa) ;;
-    --with-temporal) ergora_optional_extras+=(temporal) ;;
     --help|-h)
       cat <<'EOF'
-Usage: bash scripts/install.sh [--profile NAME] [--with-gepa] [--with-temporal]
+Usage: bash scripts/install.sh [--profile NAME]
 
 Installs the CLI and local console into ~/.local/share/ergora-app/venv.
 Creates ~/.local/bin/ergora. Requires Python 3.11+ with venv and pip.
-Profiles: control (default), development, research. See docs/USAGE.md.
-Profiles and optional extras install SDKs; they do not start services or invoke models.
-Legacy --with-gepa / --with-temporal flags add to the selected profile.
+Profiles: control (default), development, research. See docs/install/linux.md.
+Profiles install the local console; they do not start services or invoke models.
 For prepared offline caches use pip's PIP_NO_INDEX and PIP_FIND_LINKS.
 
 Overrides: ERGORA_INSTALL_ROOT, ERGORA_BIN_DIR, ERGORA_PYTHON.
@@ -37,14 +33,14 @@ EOF
 done
 
 "$ergora_python" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else "Python 3.11+ is required")'
-ergora_recipe="$("$ergora_python" - "$ergora_source_root/src/ergora/data/components.json" "$ergora_profile" "${ergora_optional_extras[@]}" <<'PY'
+ergora_recipe="$("$ergora_python" - "$ergora_source_root/src/ergora/data/components.json" "$ergora_profile" <<'PY'
 import json, sys
 from pathlib import Path
 recipes = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))["installation_profiles"]
 selected = sys.argv[2] or recipes["default"]
 if selected not in recipes["profiles"]:
     raise SystemExit("Unknown installation profile: " + selected + "; choices: " + ", ".join(recipes["profiles"]))
-extras = dict.fromkeys([*recipes["profiles"][selected]["extras"], *sys.argv[3:]])
+extras = recipes["profiles"][selected]["extras"]
 print(selected)
 print(",".join(extras))
 PY

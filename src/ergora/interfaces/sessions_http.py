@@ -1,7 +1,7 @@
 """Agent runs, sessions, composition inputs, and kernel HTTP routes."""
 
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Query
 from pydantic import Field
@@ -16,6 +16,7 @@ from ergora.storage.state import State
 class CompositionInputPayload(Payload):
     directory: str
     input_digest: str
+    mode: Literal["text-only", "task-mcp", "readonly-tools"] = "text-only"
     backend: str | None = None
     model: str | None = None
     reason: str | None = None
@@ -104,12 +105,12 @@ def build_sessions_router(state: State) -> APIRouter:
     @router.post("/api/projects/{project_id}/composition-inputs/check")
     def check_composition_input(project_id: str, body: CompositionInputPayload):
         arguments = body.arguments()
-        admission = agent_runs.check_input(state, project_id, mode="text-only", **arguments)
-        return agent_backends.attach_inference_routing(admission, mode="text-only", codex_config=arguments["codex_config"])
+        admission = agent_runs.check_input(state, project_id, **arguments)
+        return agent_backends.attach_inference_routing(admission, mode=body.mode, codex_config=arguments["codex_config"])
 
     @router.post("/api/projects/{project_id}/composition-inputs/run")
     def run_composition_input(project_id: str, body: CompositionRunPayload):
-        return agent_runs.run_input(state, project_id, mode="text-only", **body.arguments())
+        return agent_runs.run_input(state, project_id, **body.arguments())
 
     @router.post("/api/projects/{project_id}/kernel-runs")
     def kernel_create(project_id: str, body: KernelPayload):

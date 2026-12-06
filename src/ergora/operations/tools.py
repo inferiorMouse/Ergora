@@ -8,9 +8,7 @@ import sqlite3
 import sys
 import tempfile
 import time
-from contextlib import suppress
 from copy import deepcopy
-from importlib import metadata
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -104,15 +102,6 @@ def _local_check(binding: dict, repo: Path) -> dict:
     elif tool == "reme":
         check["authentication"] = ("credentials_present" if os.environ.get(binding["token_env"]) else "credentials_missing") if binding.get("token_env") else "external"
         check["remediation"].append("Start the ReMe endpoint and set the named token environment variable if required; run memory sync to verify its protocol and authorization.")
-    elif component["probe"] == "python-module":
-        check["installed"] = importlib.util.find_spec(component["module"]) is not None
-        with suppress(metadata.PackageNotFoundError):
-            check["version"] = metadata.version(component["module"])
-        check["remediation"].append(f"Install ergora[{component['installation']['extra']}] in the environment running Ergora.")
-        if tool == "temporal":
-            check["remediation"].append("Start the selected Temporal service and project worker; a reachable TCP port does not verify namespace, authorization or task queue readiness.")
-        else:
-            check["remediation"].append("Verify the configured proposer and evaluator with a bounded candidate evaluation; SDK installation alone does not verify optimization.")
     if not supported:
         check.update(installed=False, task_availability="unsupported")
         check["remediation"].append(check["platform_note"])
@@ -133,15 +122,14 @@ def _probe_check(check: dict, binding: dict, repo: Path, deadline: float) -> Non
         except (OSError, ValueError):
             check.update(installed=False, probe_status="failed", task_availability="blocked")
             return
-    elif tool in ("reme", "temporal"):
+    elif tool == "reme":
         try:
-            address = binding["endpoint"] if tool == "reme" else binding["address"]
+            address = binding["endpoint"]
             endpoint = urlsplit(address if "://" in address else "//" + address)
             if endpoint.scheme not in ("", "http", "https"):
                 raise ValueError("Unsupported endpoint scheme")
             port = endpoint.port
             if port is None:
-                # Temporal's SDK supplies http:// for a bare address; URL defaults still apply.
                 port = 443 if endpoint.scheme == "https" else 80
             if not endpoint.hostname or not port:
                 raise ValueError("Missing endpoint host/port")

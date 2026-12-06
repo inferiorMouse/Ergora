@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { app, bindingFor } from "./state.js";
+import { app } from "./state.js";
 import { submissionForm, recordRefreshNote as refreshNote } from "./submissions.js";
 import {
   $, node, button, pre, short, heading, panel, empty, row, select,
@@ -334,61 +334,6 @@ export function skillsView(data, base) {
         "版本与活动状态",
         null,
         items.length ? items : empty("还没有 Skill。先导入一个标准目录。"),
-      ),
-    ),
-    panel(
-      "有限优化",
-      `当前优化工具：${bindingFor(data, "optimizer").tool}。优化只产生候选，采用继续使用上方证据门禁。`,
-      bindingFor(data, "optimizer").tool === "gepa"
-        ? submissionForm(
-            [
-              field("优化目标", "objective", "", "textarea", {
-                required: true,
-              }),
-              node(
-                "div",
-                { className: "form-grid" },
-                field("最多 metric calls", "max_evaluations", 20, "number", {
-                  min: 1,
-                  max: 1000,
-                }),
-                field("最多提案", "max_proposals", 5, "number", {
-                  min: 1,
-                  max: 100,
-                }),
-                field("总时限（秒）", "timeout", 300, "number", {
-                  min: 1,
-                  max: 3600,
-                }),
-              ),
-            ],
-            "运行 GEPA 优化",
-            `${base}/optimizations`,
-            (values) => {
-              if (!baseline.value || !suite.value)
-                throw new Error("先选择基线和评价集");
-              return {
-                baseline: baseline.value,
-                suite: suite.value,
-                objective: values.get("objective"),
-                max_evaluations: Number(values.get("max_evaluations")),
-                max_proposals: Number(values.get("max_proposals")),
-                timeout: Number(values.get("timeout")),
-              };
-            },
-            active,
-          )
-        : node(
-            "p",
-            {},
-            "可手动导入改进候选，或在工具绑定中选择 GEPA 并配置 JSON 提案器。",
-          ),
-      ...data.optimizations.slice(0, 5).map((item) =>
-        row(
-          status(item.status),
-          node("code", {}, short(item.id)),
-          button("查看证据", () => modal("优化证据", pre(item)), "text-button"),
-        ),
       ),
     ),
     panel(

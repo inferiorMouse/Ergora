@@ -58,13 +58,7 @@ def split_overlap(cases: list[dict]) -> str | None:
     return None
 
 
-def register(state: State, project_id: str, manifest: dict) -> dict:
-    project = state.project(project_id)
-    contracts.validate(manifest, contracts.EVALUATION_MANIFEST, "Evaluation manifest")
-    if type(manifest["schema_version"]) is not int or manifest["schema_version"] != 1:
-        raise ValueError("Evaluation manifest at /schema_version: requires integer version 1")
-    argv = manifest["evaluator_argv"]
-    cases = manifest["cases"]
+def _check_suite_cases(cases: list[dict]) -> None:
     ids = set()
     for case in cases:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", case["id"]) or case["id"] in ids:
@@ -74,6 +68,16 @@ def register(state: State, project_id: str, manifest: dict) -> dict:
         raise ValueError("Train, validation and holdout splits are required")
     if overlap := split_overlap(cases):
         raise ValueError(overlap)
+
+
+def register(state: State, project_id: str, manifest: dict) -> dict:
+    project = state.project(project_id)
+    contracts.validate(manifest, contracts.EVALUATION_MANIFEST, "Evaluation manifest")
+    if type(manifest["schema_version"]) is not int or manifest["schema_version"] != 1:
+        raise ValueError("Evaluation manifest at /schema_version: requires integer version 1")
+    argv = manifest["evaluator_argv"]
+    cases = manifest["cases"]
+    _check_suite_cases(cases)
     argv = list(argv)
     executable = processes.resolve_program(argv[0], Path(project["repo"]))
     argv[0] = str(Path(executable).resolve())
@@ -164,7 +168,63 @@ def _read_result(directory: Path, expected_identity: dict | None) -> tuple[dict,
     return result, identity, hashlib.sha256(raw).hexdigest()
 
 
-def evaluate(state: State, project_id: str, digest: str, suite_digest: str, case_ids: list[str] | None = None,
+def _case_deadline(timeout_seconds: float, deadline: float | None) -> tuple[float, float]:
+    current = time.monotonic()
+    call_deadline = current + timeout_seconds
+    if deadline is not None:
+        call_deadline = min(call_deadline, deadline)
+    return call_deadline, call_deadline - current
+
+
+def _case_snapshot(specification: dict, suite_digest: str, case_ids: list[str] | None) -> dict:
+    cases = specification["cases"]
+    if case_ids is not None:
+        if not case_ids or not set(case_ids).issubset({case["id"] for case in cases}):
+            raise ValueError("Unknown evaluation case IDs")
+        cases = [case for case in cases if case["id"] in case_ids]
+    if len(cases) < len(specification["cases"]):
+        return {**specification, "cases": cases, "partial": True, "suite_digest": suite_digest}
+    return specification
+
+
+def _record_case_result(document: dict, row: dict, case_id: str, output: Path, expected_identity: dict | None) -> None:
+    result, observed_identity, result_sha256 = _read_result(output, expected_identity)
+    row["stdout_sha256"] = result_sha256
+    cost = result["cost"]
+    countable_cost = cost
+    identity_mismatch = False
+    if expected_identity is not None:
+        row["execution_identity"] = observed_identity
+        identity_mismatch = observed_identity != expected_identity
+        if observed_identity is None or observed_identity["cost_unit"] != expected_identity["cost_unit"]:
+            countable_cost = None
+    unevaluable = identity_mismatch or result.get("outcome") == "unevaluable"
+    row.update(cost=cost, feedback=result["feedback"], reported_cost_complete=countable_cost is not None)
+    if identity_mismatch:
+        row["error"] = "Reported evaluator execution identity differs from the frozen suite"
+    if unevaluable:
+        row["outcome"] = "unevaluable"
+    else:
+        row.update(score=result["score"], passed=result["passed"])
+    if countable_cost is not None:
+        total = document["reported_cost"] + countable_cost
+        if not math.isfinite(total):
+            raise ValueError("Reported cost total is not finite")
+        document.update(reported_cost=total, reported_cost_complete=True)
+    if document["reported_cost"] > document["cost_limit"]:
+        document["status"] = "budget_exhausted"
+    elif identity_mismatch:
+        document.update(status="failed", error=f"Case {case_id}: {row['error']}")
+    elif unevaluable:
+        document.update(status="failed", error=f"Case {case_id}: evaluator returned an unevaluable result")
+
+
+def _save_evaluation(state: State, document: dict) -> None:
+    with state.connect() as db:
+        db.execute("UPDATE evaluations SET document=? WHERE id=?", (json.dumps(document), document["id"]))
+
+
+def evaluate(state: State, project_id: str, digest: str, suite_digest: str, case_ids: list[str] | None = None,  # noqa: PLR0913, RUF100 - public call signature
              deadline: float | None = None, remaining_cost: float | None = None, *,
              unreserved_metric_calls: int | None = None) -> dict:
     candidate = skill_assets.get(state, project_id, digest)
@@ -173,14 +233,8 @@ def evaluate(state: State, project_id: str, digest: str, suite_digest: str, case
     cost_limit = specification["max_reported_cost"]
     if remaining_cost is not None:
         cost_limit = min(cost_limit, remaining_cost)
-    cases = specification["cases"]
-    if case_ids is not None:
-        if not case_ids or not set(case_ids).issubset({case["id"] for case in cases}):
-            raise ValueError("Unknown evaluation case IDs")
-        cases = [case for case in cases if case["id"] in case_ids]
-    snapshot = specification
-    if len(cases) < len(specification["cases"]):
-        snapshot = {**specification, "cases": cases, "partial": True, "suite_digest": suite_digest}
+    snapshot = _case_snapshot(specification, suite_digest, case_ids)
+    cases = snapshot["cases"]
     run_id = uuid.uuid4().hex
     directory = state.root / "evaluations" / run_id
     directory.mkdir(parents=True)
@@ -195,18 +249,10 @@ def evaluate(state: State, project_id: str, digest: str, suite_digest: str, case
     with state.connect() as db:
         db.execute("INSERT INTO evaluations VALUES (?, ?, ?)", (run_id, project_id, json.dumps(document)))
 
-    def persist():
-        with state.connect() as db:
-            db.execute("UPDATE evaluations SET document=? WHERE id=?", (json.dumps(document), run_id))
-
     for index, case in enumerate(cases):
         row = None
         try:
-            current = time.monotonic()
-            call_deadline = current + specification["timeout_seconds"]
-            if deadline is not None:
-                call_deadline = min(call_deadline, deadline)
-            timeout = call_deadline - current
+            call_deadline, timeout = _case_deadline(specification["timeout_seconds"], deadline)
             if timeout <= 0:
                 document["status"] = "timed_out"
                 break
@@ -221,43 +267,15 @@ def evaluate(state: State, project_id: str, digest: str, suite_digest: str, case
                    "reported_cost_complete": False}
             document["cases"].append(row)
             document["reported_cost_complete"] = False
-            persist()
+            _save_evaluation(state, document)
             outcome = processes.run(specification["evaluator_argv"], working, case_output,
                                     timeout, payload, deadline=call_deadline)
             row.update(outcome)
             if outcome["status"] != "succeeded":
                 document["status"] = outcome["status"]
                 break
-            result, observed_identity, result_sha256 = _read_result(Path(outcome["output"]), expected_identity)
-            row["stdout_sha256"] = result_sha256
-            cost = result["cost"]
-            countable_cost = cost
-            identity_mismatch = False
-            if expected_identity is not None:
-                row["execution_identity"] = observed_identity
-                identity_mismatch = observed_identity != expected_identity
-                if observed_identity is None or observed_identity["cost_unit"] != expected_identity["cost_unit"]:
-                    countable_cost = None
-            unevaluable = identity_mismatch or result.get("outcome") == "unevaluable"
-            row.update(cost=cost, feedback=result["feedback"], reported_cost_complete=countable_cost is not None)
-            if identity_mismatch:
-                row["error"] = "Reported evaluator execution identity differs from the frozen suite"
-            if unevaluable:
-                row["outcome"] = "unevaluable"
-            else:
-                row.update(score=result["score"], passed=result["passed"])
-            if countable_cost is not None:
-                total = document["reported_cost"] + countable_cost
-                if not math.isfinite(total):
-                    raise ValueError("Reported cost total is not finite")
-                document.update(reported_cost=total, reported_cost_complete=True)
-            if document["reported_cost"] > cost_limit:
-                document["status"] = "budget_exhausted"
-            elif identity_mismatch:
-                document.update(status="failed", error=f"Case {case['id']}: {row['error']}")
-            elif unevaluable:
-                document.update(status="failed", error=f"Case {case['id']}: evaluator returned an unevaluable result")
-            persist()
+            _record_case_result(document, row, case["id"], Path(outcome["output"]), expected_identity)
+            _save_evaluation(state, document)
             if document["status"] != "running":
                 break
         except (ValueError, KeyError, OSError) as error:
@@ -274,7 +292,7 @@ def evaluate(state: State, project_id: str, digest: str, suite_digest: str, case
     except (ValueError, OSError) as error:
         document.update(status="failed", error=str(error))
     document["finished"] = now()
-    persist()
+    _save_evaluation(state, document)
     return document
 
 
@@ -299,6 +317,32 @@ def _check_evaluation_input(row: dict, directory: Path, skill_path: str, case: d
             {name: observed[name] for name in expected}) != manifest_sha256(expected):
         raise ValueError(f"case {case['id']} request differs from the frozen Skill or case input")
     return observed
+
+
+def _check_case_budget(request, case_id, budgeted, batch_limit, total) -> bool:
+    has_budget = "budget" in request
+    if budgeted is not None and has_budget != budgeted:
+        raise ValueError(f"case {case_id} budget envelope differs from the archived batch format")
+    if has_budget:
+        budget = request["budget"]
+        remaining = budget.get("remaining_reported_cost") if isinstance(budget, dict) else None
+        if type(remaining) not in (int, float) or remaining != max(0.0, batch_limit - total):
+            raise ValueError(f"case {case_id} remaining cost differs from the original evaluation budget")
+    return has_budget
+
+
+def _archived_case_cost(row, case_directory, expected_identity):
+    case_id = row["id"]
+    result, identity, result_sha = _read_result(case_directory, expected_identity)
+    if row.get("stdout_sha256", result_sha) != result_sha:
+        raise ValueError(f"case {case_id} output differs from its recorded digest")
+    if expected_identity is not None and (identity != expected_identity or row.get("execution_identity") != identity):
+        raise ValueError(f"case {case_id} evaluator execution identity differs from the frozen suite")
+    if result.get("outcome") == "unevaluable" or any(
+            type(row.get(field)) is not type(result[field]) or row[field] != result[field]
+            for field in ("score", "passed", "cost", "feedback")):
+        raise ValueError(f"case {case_id} summary differs from the original evaluator result")
+    return result["cost"]
 
 
 def _check_evaluation_archive(run: dict, specification: dict, skill_path: str) -> None:
@@ -330,26 +374,8 @@ def _check_evaluation_archive(run: dict, specification: dict, skill_path: str) -
                 or row.get("returncode") != 0):
             raise ValueError(f"case {case_id} lacks a matching completed output")
         request = _check_evaluation_input(row, case_directory, skill_path, case)
-        has_budget = "budget" in request
-        if budgeted is None:
-            budgeted = has_budget
-        if has_budget != budgeted:
-            raise ValueError(f"case {case_id} budget envelope differs from the archived batch format")
-        if has_budget:
-            budget = request["budget"]
-            remaining = budget.get("remaining_reported_cost") if isinstance(budget, dict) else None
-            if type(remaining) not in (int, float) or remaining != max(0.0, batch_limit - total):
-                raise ValueError(f"case {case_id} remaining cost differs from the original evaluation budget")
-        result, identity, result_sha = _read_result(case_directory, expected_identity)
-        if row.get("stdout_sha256", result_sha) != result_sha:
-            raise ValueError(f"case {case_id} output differs from its recorded digest")
-        if expected_identity is not None and (identity != expected_identity or row.get("execution_identity") != identity):
-            raise ValueError(f"case {case_id} evaluator execution identity differs from the frozen suite")
-        if result.get("outcome") == "unevaluable" or any(
-                type(row.get(field)) is not type(result[field]) or row[field] != result[field]
-                for field in ("score", "passed", "cost", "feedback")):
-            raise ValueError(f"case {case_id} summary differs from the original evaluator result")
-        total += result["cost"]
+        budgeted = _check_case_budget(request, case_id, budgeted, batch_limit, total)
+        total += _archived_case_cost(row, case_directory, expected_identity)
     if not math.isfinite(total) or total > batch_limit:
         raise ValueError("evaluation exceeds its original reported-cost limit")
     if (budgeted and total > 2 ** sys.float_info.mant_dig and total == float(batch_limit)
@@ -358,6 +384,24 @@ def _check_evaluation_archive(run: dict, specification: dict, skill_path: str) -
         raise ValueError("original evaluation cost limit is ambiguous at the archived precision")
     if type(run.get("reported_cost")) not in (int, float) or run["reported_cost"] != total:
         raise ValueError("recorded total differs from the original case costs")
+
+
+def _combined_reported_cost(costs: list) -> float:
+    if any(type(cost) not in (int, float) or not 0 <= cost <= sys.float_info.max
+           for cost in costs):
+        raise ValueError("Recorded evaluation costs must be finite nonnegative numbers")
+    reported_cost = sum(costs, 0.0)
+    if not math.isfinite(reported_cost):
+        raise ValueError("Combined reported cost total is not finite")
+    return reported_cost
+
+
+def _check_score_gain(averages, specification, reasons) -> None:
+    if len(averages) == 2:
+        if averages["candidate"]["validation"] < averages["baseline"]["validation"] + specification["minimum_gain"]:
+            reasons.append("Candidate does not meet the validation improvement gate")
+        if averages["candidate"]["holdout"] < averages["baseline"]["holdout"]:
+            reasons.append("Candidate regressed on the holdout split")
 
 
 def compare(state: State, project_id: str, baseline_run: str, candidate_run: str) -> dict:
@@ -396,17 +440,8 @@ def compare(state: State, project_id: str, baseline_run: str, candidate_run: str
             reasons.append("Candidate failed a required correctness check")
         averages[label] = {split: sum(c["score"] for c in run["cases"] if c["split"] == split) /
                           sum(c["split"] == split for c in run["cases"]) for split in ("train", "validation", "holdout")}
-    if len(averages) == 2:
-        if averages["candidate"]["validation"] < averages["baseline"]["validation"] + specification["minimum_gain"]:
-            reasons.append("Candidate does not meet the validation improvement gate")
-        if averages["candidate"]["holdout"] < averages["baseline"]["holdout"]:
-            reasons.append("Candidate regressed on the holdout split")
-    if any(type(cost) not in (int, float) or not 0 <= cost <= sys.float_info.max
-           for cost in costs):
-        raise ValueError("Recorded evaluation costs must be finite nonnegative numbers")
-    reported_cost = sum(costs, 0.0)
-    if not math.isfinite(reported_cost):
-        raise ValueError("Combined reported cost total is not finite")
+    _check_score_gain(averages, specification, reasons)
+    reported_cost = _combined_reported_cost(costs)
     return {"baseline": baseline["skill"], "candidate": candidate["skill"], "suite": candidate["suite"],
             "eligible": not reasons, "reasons": reasons, "averages": averages,
             "reported_cost": reported_cost,
@@ -519,6 +554,18 @@ def workflow_suite_digest(path: Path) -> str:
     return hashlib.sha256(agent_sources.artifact(path.absolute().parent, path.name, 1_048_576)).hexdigest()
 
 
+def _workflow_prompt_policy(spec, order) -> None:
+    if "pairs" in spec or "max_prompt_bytes" in spec:
+        cap = spec.get("max_prompt_bytes", 16_384)
+        if type(cap) is not int or cap <= 0:
+            raise ValueError("Replay requires a positive compiled prompt byte cap")
+    if "pairs" in spec:
+        if not isinstance(spec.get("model_revision"), str) or not spec["model_revision"].strip():
+            raise ValueError("Paired replay needs a pinned model_revision")
+        if order is not None and order != ["nodes", "prompt_bytes", "latency"]:
+            raise ValueError("Paired replay ranks nodes, prompt_bytes and latency in order")
+
+
 def _workflow_policy(spec: dict) -> None:
     for field in ("score_tolerance", "latency_tolerance_seconds"):
         value = spec[field]
@@ -532,15 +579,7 @@ def _workflow_policy(spec: dict) -> None:
     if order is not None and (not isinstance(order, list) or len(order) != 3
                               or set(order) != {"nodes", "prompt_bytes", "latency"}):
         raise ValueError("Simplicity order must rank nodes, prompt_bytes and latency")
-    if "pairs" in spec or "max_prompt_bytes" in spec:
-        cap = spec.get("max_prompt_bytes", 16_384)
-        if type(cap) is not int or cap <= 0:
-            raise ValueError("Replay requires a positive compiled prompt byte cap")
-    if "pairs" in spec:
-        if not isinstance(spec.get("model_revision"), str) or not spec["model_revision"].strip():
-            raise ValueError("Paired replay needs a pinned model_revision")
-        if order is not None and order != ["nodes", "prompt_bytes", "latency"]:
-            raise ValueError("Paired replay ranks nodes, prompt_bytes and latency in order")
+    _workflow_prompt_policy(spec, order)
 
 
 def workflow_suite(path: Path, digest: str | None = None) -> tuple[str, dict]:
@@ -689,7 +728,7 @@ def _metrics(rows: list[dict]) -> dict:
     return values
 
 
-def workflow_replay(manifest: Path, spec: dict, scratch: Path, replay, budget, limits: dict,
+def workflow_replay(manifest: Path, spec: dict, scratch: Path, replay, budget, limits: dict,  # noqa: PLR0913, RUF100 - public call signature
                     *, tool_attempts: dict | None = None) -> dict:
     """Measure final graph outputs; a model reply can neither score itself nor approve adoption."""
     from ergora.definitions import workflows
@@ -824,16 +863,8 @@ def _confirmed_timing(baseline: dict, candidate: dict, spec: dict) -> bool:
             and (after["latency"] < before["latency"]) == faster)
 
 
-def _deletion_verdict(candidate: dict, deletion: dict, spec: dict) -> dict:
-    if "error" in deletion or "error" in candidate:
-        return {"verdict": "inconclusive", "reason": deletion.get("error") or candidate.get("error")}
-    lost = sorted(set(deletion["failed"]) - set(candidate["failed"]))
-    required = sorted(set(deletion["required_failures"]) - set(candidate["required_failures"]))
-    simpler, reason, delta = workflow_verdict(candidate["metrics"], deletion["metrics"], spec)
-    if lost or required:
-        return {"verdict": "keep", "witnesses": sorted(set(lost + required)), "deltas": delta}
-    if candidate["failed"]:
-        return {"verdict": "inconclusive", "reason": "Full candidate failed paired controls", "deltas": delta}
+def _deletion_cost_verdict(candidate, deletion, spec, comparison) -> dict:
+    simpler, reason, delta = comparison
     if delta["cost"] > 0:
         return {"verdict": "keep", "reason": "Deletion increased metered tokens", "deltas": delta}
     if timing_only(candidate["metrics"], deletion["metrics"], spec) and _confirmed_timing(candidate, deletion, spec):
@@ -843,6 +874,20 @@ def _deletion_verdict(candidate: dict, deletion: dict, spec: dict) -> dict:
     if delta["cost"] < 0 and delta["latency"] <= spec["latency_tolerance_seconds"] and delta["nodes"] == delta["prompt_bytes"] == 0:
         return {"verdict": "prune", "reason": "Deletion reduced metered tokens", "deltas": delta}
     return {"verdict": "inconclusive", "reason": "No reproducible deletion witness", "deltas": delta}
+
+
+def _deletion_verdict(candidate: dict, deletion: dict, spec: dict) -> dict:
+    if "error" in deletion or "error" in candidate:
+        return {"verdict": "inconclusive", "reason": deletion.get("error") or candidate.get("error")}
+    lost = sorted(set(deletion["failed"]) - set(candidate["failed"]))
+    required = sorted(set(deletion["required_failures"]) - set(candidate["required_failures"]))
+    comparison = workflow_verdict(candidate["metrics"], deletion["metrics"], spec)
+    delta = comparison[2]
+    if lost or required:
+        return {"verdict": "keep", "witnesses": sorted(set(lost + required)), "deltas": delta}
+    if candidate["failed"]:
+        return {"verdict": "inconclusive", "reason": "Full candidate failed paired controls", "deltas": delta}
+    return _deletion_cost_verdict(candidate, deletion, spec, comparison)
 
 
 def assess_ablation(spec: dict, arms: dict, units: list[dict]) -> dict:
@@ -868,15 +913,15 @@ def assess_ablation(spec: dict, arms: dict, units: list[dict]) -> dict:
             "arms": arms, "units": decisions}
 
 
-def _read_trial_arm(directory, label, arm, spec, limits, candidate, unit):
+def _read_trial_arm(path, arm, spec, limits, deletion):
     from ergora.definitions import workflows
     from ergora.improvement import retrospectives
 
-    path = check_input_path(directory / label / "manifest", directory)
     checked = workflows.inspect_manifest(path, material=True)
     if checked["digest"] != arm["manifest_sha256"] or checked["manifest"]["root"] != arm["root"]:
         raise ValueError("Archived manifest differs from its pinned arm")
-    if unit is not None:
+    if deletion is not None:
+        candidate, unit = deletion
         with tempfile.TemporaryDirectory() as temp:
             expected = retrospectives.observer_candidate(None, candidate, Path(temp) / "assets", unit["patch"], spec)
             if checked["digest"] != expected["digest"]:
@@ -929,7 +974,9 @@ def ablation_report(suite: Path, archive: Path, archive_sha256: str) -> dict:
             if "replay_sha256" not in arm:
                 details = arm.get("error") or "missing replay receipt"
                 raise ValueError(f"Incomplete {label}: {details}")
-            arms[label] = _read_trial_arm(directory, label, arm, spec, limits, candidate, unit)
+            path = check_input_path(directory / label / "manifest", directory)
+            deletion = (candidate, unit) if unit is not None else None
+            arms[label] = _read_trial_arm(path, arm, spec, limits, deletion)
         except (KeyError, TypeError, ValueError, OSError) as error:
             arms[label] = {"error": str(error)}
     return {**assess_ablation(spec, arms, selectors), "suite_sha256": suite_sha, "archive_sha256": archive_sha256,

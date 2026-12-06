@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-domain-parallel-memory-analyst",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Co-account parallelism meshes, Megatron FSDP, hierarchical CP, activation recompute, memory headroom, and CPU offloading.",
   "roles": [
     "performance-analyst",
@@ -30,7 +30,7 @@
       "id": "ergora-optimization-evidence-skill",
       "kind": "skill",
       "path": "skills/ergora-optimization-evidence",
-      "digest": "81e1155d252cf4c330339b538d8acc9722e18d90965b1c4b33ff572e7f7721f5"
+      "digest": "680d620353c3121c35e8c26057bd196da2a526d8b175298fbe9ba76a12f1cb0f"
     },
     {
       "id": "ergora-domain-parallel-memory-analyst-skill",

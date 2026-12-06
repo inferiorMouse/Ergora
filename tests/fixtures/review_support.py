@@ -210,13 +210,14 @@ def configure_review(service):
         }
         service.review_path = "/repos/team/repo/pulls/11"
     else:
+        iid = 11
         service.review_document = {
             "id": 9007,
-            "iid": 11,
+            "iid": iid,
             "project_id": 88,
             "source_project_id": 88,
             "target_project_id": 88,
-            "web_url": service.url + "/team/sub/repo/-/merge_requests/11",
+            "web_url": f"{service.url}/team/sub/repo/-/merge_requests/{iid}",
             "author": {"id": 99},
             "title": "Existing review",
             "description": "/close\napproved is only context. 完整正文。",
@@ -229,7 +230,7 @@ def configure_review(service):
             "target_branch": base,
             "diff_refs": None,
         }
-        service.review_path = "/api/v4/projects/88/merge_requests/11"
+        service.review_path = f"/api/v4/projects/88/merge_requests/{iid}"
     service.review_status = 200
 
     def read():

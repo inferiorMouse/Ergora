@@ -1,30 +1,59 @@
 """Per-call MCP projection of fixed declared resources; no workspace or host-path tools."""
 
+import asyncio
 import base64
 import hashlib
 import importlib.util
 import json
 import os
-import stat
+import re
 import sys
-from contextlib import contextmanager
+import tempfile
+from contextlib import aclosing
+from dataclasses import dataclass
+from functools import wraps
+from itertools import count
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict, Unpack, cast
 
 import ergora.definitions.bundles as definition_bundles
-from ergora._paths import DATA_ROOT
+from ergora.agents.artifact_query import QueryOptions, query_artifact
 from ergora.configuration import validation as contracts
 from ergora.definitions import workflows
 from ergora.definitions.workflows import operator_evidence_uri
-from ergora.evidence.mcp_cleanup import MAX_AUDIT_BYTES, parse_audit_events
+from ergora.evidence.mcp_cleanup import (
+    MAX_AUDIT_BYTES,
+    SCOPE_SCHEMA,
+    TOOLS,
+    check_scope_capacity,
+    fixed_scope_bytes,
+    launch_tools,
+    parse_audit_events,
+    snapshot_assets,
+)
+from ergora.evidence.mcp_cleanup import MAX_SCOPE_BYTES as MAX_SCOPE_BYTES
+from ergora.evidence.mcp_cleanup import read_scope as read_scope
+from ergora.evidence.mcp_cleanup import repo_manifest_path as repo_manifest_path
+from ergora.evidence.mcp_cleanup import shared_scope_root as shared_scope_root
 from ergora.evidence.mcp_cleanup import verify_cleanup as verify_cleanup
-from ergora.storage.assets import check_input_path, open_windows_nofollow_fd, read_regular_with_stat, write_atomic_bytes
+from ergora.identity import canonical_json_bytes, canonical_sha256
+from ergora.storage.artifact_query import select_query_target
+from ergora.storage.artifacts import LocalReadOnlyArtifactStore, VerifiedBlockFile
+from ergora.storage.assets import (
+    fixed_directory,
+    fixed_file,
+    fsync_directory,
+    pinned_directory,
+    rename_exclusive,
+    write_atomic_bytes,
+)
+from ergora.storage.git import GitMaterials
 
-MAX_SCOPE_BYTES = 16_000_000
 _MAX_RESOURCE_BYTES = 10_000_000
 _PAGE_BYTES = 65_536
-TOOLS = ["list", "read"]
-_SCHEMA = json.loads((DATA_ROOT / "schemas/task-mcp-scope.json").read_text(encoding="utf-8"))
+_REPO_BYTES = 128 << 20
+_SCAN_BYTES = 8 << 20
+_MAX_QUERIES = 256
 
 
 def check_available() -> None:
@@ -143,65 +172,6 @@ def text_only_skill_attachment_diagnostic(
     }
 
 
-def _open_fixed_dir(root: Path) -> int:
-    if (sys.platform != "linux" or not hasattr(os, "O_PATH")
-            or not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW")):
-        raise ValueError("Task MCP snapshot reads require Linux no-follow directory descriptors")
-    prefix = root.as_posix()[:2]
-    drive_prefix = prefix.endswith(":") and prefix[0].isascii() and prefix[0].isalpha()
-    if ".." in root.parts or drive_prefix or (root.anchor and not root.is_absolute()):
-        raise ValueError("Task MCP requires a complete directory path without traversal segments")
-    absolute = root.absolute()
-    directory_flags = os.O_PATH | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
-    descriptor = os.open(absolute.anchor, directory_flags)
-    try:
-        for part in absolute.parts[1:]:
-            parent = descriptor
-            descriptor = os.open(part, directory_flags | os.O_NOFOLLOW, dir_fd=parent)
-            os.close(parent)
-    except BaseException:
-        os.close(descriptor)
-        raise
-    return descriptor
-
-
-@contextmanager
-def _fixed_file(root: Path, name: str):
-    """Open one ordinary file without following replaced or linked components."""
-    relative = definition_bundles.relative_path(name, "Task MCP")
-    descriptor = _open_fixed_dir(root / relative.parent)
-    try:
-        file = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=descriptor)
-        try:
-            stream = os.fdopen(file, "rb")
-        except BaseException:
-            os.close(file)
-            raise
-        with stream:
-            details = os.fstat(stream.fileno())
-            if not stat.S_ISREG(details.st_mode) or details.st_nlink != 1:
-                raise ValueError("Task MCP resources must be ordinary files without hard links")
-            yield stream, details.st_size
-    finally:
-        os.close(descriptor)
-
-
-def _fixed_bytes(root: Path, name: str, expected: str, limit: int = _MAX_RESOURCE_BYTES) -> bytes:
-    with _fixed_file(root, name) as (stream, size):
-        if size > limit:
-            raise ValueError(f"Task MCP resource identity changed: {name}")
-        content = stream.read(size + 1)
-    if len(content) != size or hashlib.sha256(content).hexdigest() != expected:
-        raise ValueError(f"Task MCP resource identity changed: {name}")
-    return content
-
-
-def _snapshot_assets(scope: Path, run_id: str) -> Path:
-    if scope.name != f"{run_id}.scope.json":
-        raise ValueError("Task MCP scope path differs from its original run")
-    return scope.with_name(f"{run_id}.input") / "assets"
-
-
 def _scope_resources(assets: Path, leaf: dict, request: dict) -> dict:
     projected = workflows.projected_resources(assets, leaf, {}, "Task MCP", for_scope=True)
     for ordinal, evidence in enumerate(request.get("operator_evidence", ()), 1):
@@ -218,10 +188,10 @@ def _scope_resources(assets: Path, leaf: dict, request: dict) -> dict:
 def _local_scope_entries(prepared: dict, leaf: dict, run_id: str, destination: Path, reference_input: bool) -> dict:
     assets = Path(prepared["path"]) / "assets"
     if reference_input:
-        if assets.absolute() != _snapshot_assets(destination, run_id).absolute():
+        if assets.absolute() != snapshot_assets(destination, run_id).absolute():
             raise ValueError("Task MCP file-backed scope requires the original run input snapshot")
-        os.close(_open_fixed_dir(destination.parent))
-        os.close(_open_fixed_dir(assets))
+        with fixed_directory(assets, "Task MCP"):
+            pass  # Check the entire input path even when the leaf has no resources.
     projected = _scope_resources(assets, leaf, prepared["request"])
     entries = {}
     for uri, item in projected.items():
@@ -229,21 +199,147 @@ def _local_scope_entries(prepared: dict, leaf: dict, run_id: str, destination: P
             path = item["bundle"] / item["name"]
             asset_path = path.relative_to(assets).as_posix()
             name = (Path(f"{run_id}.input") / "assets" / asset_path).as_posix()
-            with _fixed_file(destination.parent, name) as (_, size):
-                entry = {"size": size, "asset_path": asset_path}
+            with fixed_file(destination.parent, name, "Task MCP") as (_, details):
+                entry = {"size": details.st_size, "asset_path": asset_path}
         else:
-            content = _fixed_bytes(item["bundle"], item["name"], item["sha256"])
+            content = fixed_scope_bytes(item["bundle"], item["name"], item["sha256"])
             entry = {"size": len(content), "content_base64": base64.b64encode(content).decode("ascii")}
         entries[uri] = {**entry, "sha256": item["sha256"], "sources": item["sources"]}
     return entries
 
 
-def freeze(prepared: dict, run_id: str, destination: Path, *, reference_input: bool = False) -> dict:
+def _repo_objects(git, commit, paths, overlay):
+    if git.read("rev-parse", "--verify", commit + "^{commit}").strip().decode() != commit:
+        raise ValueError("Repository view requires a commit object")
+    tree = git.read("ls-tree", "-rlz", commit, "--", *(paths or ()), limit=2 << 20) if paths != [] else b""
+    objects = {}
+    for entry in tree.split(b"\0"):
+        if entry:
+            header, raw_name = entry.split(b"\t", 1)
+            mode, kind, oid, size = header.split()
+            if mode in (b"100644", b"100755") and kind == b"blob" and b".git" not in raw_name.lower().split(b"/"):
+                objects[raw_name.decode("utf-8")] = (oid.decode("ascii"), int(size))
+    for name, blob in overlay.items():
+        relative = definition_bundles.relative_path(name, "Repository overlay")
+        if (not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", blob) or ".git" in name.lower().split("/")
+                or (paths is not None and not any(relative.is_relative_to(path) for path in paths))):
+            raise ValueError("Repository overlay requires a selected path and a full frozen blob OID")
+        header = git.read("cat-file", "--batch-check", input_data=(blob + "\n").encode()).split()
+        if len(header) != 3 or header[:2] != [blob.encode(), b"blob"]:
+            raise ValueError("Repository overlay requires an existing frozen blob")
+        objects[name] = (blob, int(header[2]))
+    return objects
+
+
+def _repo_files(git: GitMaterials, commit: str, paths: list[str] | None, overlay: dict[str, str],
+                staging: Path | None) -> dict:
+    objects = _repo_objects(git, commit, paths, overlay)
+    if len(objects) > 4096 or sum(size for _, size in objects.values()) > _REPO_BYTES:
+        raise ValueError("Repository view exceeds its bounded inventory")
+    files = {}
+    for name, (blob, size) in objects.items():
+        relative = definition_bundles.relative_path(name, "Repository view")
+        content = git.read("cat-file", "blob", blob, limit=size)
+        if len(content) != size:
+            raise ValueError("Git blob differs from its pinned inventory")
+        files[name] = {"size": size, "sha256": hashlib.sha256(content).hexdigest()}
+        if staging is not None:
+            target = staging / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            write_atomic_bytes(target, content, mode=0o400, exclusive=True)
+    for path in paths or ():
+        if not any(name == path or name.startswith(path + "/") for name in files):
+            raise ValueError(f"Repository selection has no ordinary files: {path}")
+    return files
+
+
+def verify_repo_materialization(repo: dict, *, check_git: bool = False) -> None:
+    """Match the complete descriptor to its immutable publication and the host-selected Git objects."""
+    contracts.validate(repo, {**SCOPE_SCHEMA["properties"]["repo_view"], "$defs": SCOPE_SCHEMA["$defs"]}, "Repository view")
+    record = {key: value for key, value in repo.items() if key != "materialization_sha256"}
+    digest = canonical_sha256(record)
+    if digest != repo.get("materialization_sha256"):
+        raise ValueError("Repository descriptor differs from its materialization")
+    root = Path(repo["root"])
+    if not root.is_absolute() or root.is_relative_to(Path(repo["repository"])):
+        raise ValueError("Invalid repository materialization root")
+    manifest = repo_manifest_path(repo)
+    try:
+        with fixed_file(root, manifest.name, "Repository materialization") as (stream, info):
+            expected = canonical_json_bytes(record)
+            if info.st_mode & 0o222 or info.st_size != len(expected) or stream.read(info.st_size + 1) != expected:
+                raise ValueError("Repository materialization record differs from its descriptor")
+    except FileNotFoundError as error:
+        raise ValueError("Repository materialization record is missing") from error
+    overlay = repo.get("overlay", {})
+    if repo.get("overlay_sha256") != (canonical_sha256(overlay) if overlay else None):
+        raise ValueError("Repository overlay differs from its frozen selection")
+    if check_git:
+        git = GitMaterials(Path(repo["repository"]))
+        if _repo_files(git, repo["commit"], repo["paths"], overlay, None) != repo["files"]:
+            raise ValueError("Repository materialization differs from its reserved Git objects")
+
+
+def materialize_repo_view(repository: Path, commit: str, destination: Path, *, paths: list[str] | None = None,
+                          overlay: dict[str, str] | None = None) -> dict:
+    """Publish a pinned Git view. An optional overlay maps selected paths to frozen Git blob OIDs."""
+    if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", commit):
+        raise ValueError("Repository view requires a full commit OID")
+    repository = repository.resolve(strict=True)
+    destination = destination.absolute()
+    if destination.resolve().is_relative_to(repository):
+        raise ValueError("Repository view storage must be outside the source repository")
+    for name in paths or ():
+        definition_bundles.relative_path(name, "Repository view")
+    paths = sorted(set(paths)) if paths is not None else None
+    with pinned_directory(destination.parent) as parent:
+        base = Path(f"/proc/self/fd/{parent}") if parent is not None else destination.parent
+        if parent is not None:
+            owner = os.fstat(parent)
+            if owner.st_uid != os.geteuid() or owner.st_mode & 0o022:
+                raise ValueError("Repository view publication requires a private host-owned parent")
+        if base.resolve(strict=True).is_relative_to(repository):
+            raise ValueError("Repository view storage must be outside the source repository")
+        with tempfile.TemporaryDirectory(dir=base) as scratch:
+            staging = Path(scratch)
+            files = _repo_files(GitMaterials(repository), commit, paths, overlay or {}, staging)
+            record = {"repository": str(repository), "root": str(destination), "commit": commit, "paths": paths, "files": files}
+            if overlay:
+                record.update(overlay=dict(overlay), overlay_sha256=canonical_sha256(overlay))
+            descriptor = {**record, "materialization_sha256": canonical_sha256(record)}
+            contracts.validate(descriptor, {**SCOPE_SCHEMA["properties"]["repo_view"], "$defs": SCOPE_SCHEMA["$defs"]}, "Repository view")
+            check_scope_capacity({"repo_view": descriptor})
+            write_atomic_bytes(staging / repo_manifest_path(descriptor).name, canonical_json_bytes(record),
+                               mode=0o400, exclusive=True)
+            for directory, _, _ in os.walk(staging, topdown=False):
+                os.chmod(directory, 0o500)
+            if parent is None:
+                rename_exclusive(staging, destination)
+            else:
+                rename_exclusive(Path(staging.name), Path(destination.name), dir_fd=parent)
+                os.fsync(parent)
+    return descriptor
+
+
+def scope_tools(external_artifacts: dict | None, repo_view: dict | None) -> list[str]:
+    return sorted([*TOOLS, *(["query"] if external_artifacts else []), *(["grep"] if repo_view is not None else [])])
+
+
+class ScopeMounts(TypedDict, total=False):
+    external_artifacts: dict | None
+    repo_view: dict | None
+
+
+def freeze(prepared: dict, run_id: str, destination: Path, *, reference_input: bool = False,
+           **mounts: Unpack[ScopeMounts]) -> dict:
     """Consume an already-verified input and freeze only the selected structural chain."""
+    if unknown := mounts.keys() - ScopeMounts.__annotations__.keys():
+        raise TypeError(f"Unknown Task MCP scope options: {sorted(unknown)}")
+    external_artifacts, repo_view = mounts.get("external_artifacts"), mounts.get("repo_view")
     leaf = next(item for item in prepared["composition"]["instances"] if item["path"] == prepared["request"]["instance"])
     inventory = prepared["request"].get("attachment_inventory")
     if inventory is not None:
-        if Path(prepared["path"]).absolute() != _snapshot_assets(destination, run_id).parent.absolute():
+        if Path(prepared["path"]).absolute() != snapshot_assets(destination, run_id).parent.absolute():
             raise ValueError("Shared task scope requires its original run input")
         entries = inventory["files"]
     else:
@@ -252,15 +348,23 @@ def freeze(prepared: dict, run_id: str, destination: Path, *, reference_input: b
     document = {"schema_version": 2 if inventory is not None else 1, "kind": "task-mcp-scope", "run_id": run_id,
                 "input_digest": prepared["digest"], "instance": leaf["path"], "tools": TOOLS,
                 "files": dict(sorted(entries.items()))}
+    if external_artifacts is not None:
+        document["external_artifacts"] = external_artifacts
+    if repo_view is not None:
+        if "workspace" not in leaf["permissions"]["read"]:
+            raise ValueError("Repository view requires an explicit workspace read grant")
+        document["repo_view"] = repo_view
+    document["tools"] = scope_tools(external_artifacts, repo_view)
     if inventory is not None:
         document["inventory_root"] = workflows.inventory_locator(Path(prepared["path"]), prepared["inventory_root"])
     ResourceView(document, scope=destination)
     encoded = json.dumps(document, sort_keys=True, ensure_ascii=False).encode("utf-8")
-    if len(encoded) > MAX_SCOPE_BYTES:
-        raise ValueError("Complete task MCP scope exceeds 16 MB; resources were not truncated")
+    if external_artifacts:
+        destination.with_name(run_id + ".queries").mkdir(mode=0o700, exist_ok=True)
     write_atomic_bytes(destination, encoded, mode=0o600, exclusive=True)
     return {"path": str(destination), "sha256": hashlib.sha256(encoded).hexdigest(),
-            "files": len(entries), "input_digest": prepared["digest"], "instance": leaf["path"]}
+            "files": len(entries) + len(external_artifacts or {}) + len((repo_view or {}).get("files", {})),
+            "input_digest": prepared["digest"], "instance": leaf["path"]}
 
 
 def _is_inlined_in_prompt(uri: str, details: dict) -> bool:
@@ -283,100 +387,86 @@ def _check_resource_sources(uri: str, details: dict) -> None:
         raise ValueError("Task MCP operator evidence differs from its sealed source")
 
 
-@contextmanager
-def _windows_file(root: Path, name: str):
-    path = check_input_path(root / definition_bundles.relative_path(name, "Task MCP"), root)
-    expected = path.lstat()
-    descriptor = open_windows_nofollow_fd(path, share_write=False)
-    try:
-        with os.fdopen(descriptor, "rb", closefd=False) as stream:
-            opened = os.fstat(descriptor)
-            check_input_path(path, root)
-            if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink > 1
-                    or (expected.st_ino and not os.path.samestat(opened, expected))):
-                raise ValueError("Task MCP requires the original regular file without hard links")
-            yield stream, opened.st_size
-    finally:
-        os.close(descriptor)
-
-
 class _SnapshotResource:
-    """Verify an entire asset once, then check only the blocks touched by each byte range."""
+    """Keep the verified hash table of a bounded task snapshot in memory."""
 
     def __init__(self, root: Path, name: str, size: int, expected: str, *, sealed: bool = False):
-        self.sealed = sealed
-        self.root, self.name, self.size = root, name, size
+        self.file = VerifiedBlockFile(root, name, _PAGE_BYTES, sealed, "Task MCP")
+        self.size = size
         self.blocks: list[bytes] = []
-        digest = hashlib.sha256()
-        with self._open() as stream:
-            for offset in range(0, size, _PAGE_BYTES):
-                block = self._block(stream, offset)
-                digest.update(block)
-                self.blocks.append(hashlib.sha256(block).digest())
-        if digest.hexdigest() != expected:
-            raise ValueError("Task MCP snapshot resource differs from its scope identity")
-
-    @contextmanager
-    def _open(self):
-        open_file = _windows_file if sys.platform == "win32" else _fixed_file
-        with open_file(self.root, self.name) as (stream, actual_size):
-            if actual_size != self.size:
-                raise ValueError("Task MCP snapshot resource size changed")
-            if self.sealed and os.fstat(stream.fileno()).st_mode & 0o222:
-                raise ValueError("Published attachment is writable")
-            yield stream
-
-    def _block(self, stream, offset: int) -> bytes:
-        remaining = min(_PAGE_BYTES, self.size - offset)
-        chunks = []
-        while remaining:
-            if sys.platform == "win32":
-                stream.seek(offset)
-                chunk = stream.read(remaining)
-            else:
-                chunk = os.pread(stream.fileno(), remaining, offset)
-            if not chunk:
-                raise ValueError("Task MCP snapshot resource size changed")
-            chunks.append(chunk)
-            remaining -= len(chunk)
-            offset += len(chunk)
-        return b"".join(chunks)
+        with self.file.open(size) as source:
+            if source.scan(self.blocks.append) != expected:
+                raise ValueError("Task MCP snapshot resource differs from its scope identity")
 
     def read(self, start: int, end: int) -> bytes:
-        with self._open() as stream:
-            if start == end:
-                return b""
-            first = start // _PAGE_BYTES
-            blocks = []
-            for index in range(first, (end - 1) // _PAGE_BYTES + 1):
-                block = self._block(stream, index * _PAGE_BYTES)
-                if hashlib.sha256(block).digest() != self.blocks[index]:
-                    raise ValueError("Task MCP snapshot resource block changed")
-                blocks.append(block)
-        start_in_block = start % _PAGE_BYTES
-        return b"".join(blocks)[start_in_block:start_in_block + end - start]
+        with self.file.open(self.size) as source:
+            return source.read(start, end, self.blocks.__getitem__)
 
 
-def _claim_root(document: dict, scope: Path | None) -> Path:
-    if scope is None:
-        raise ValueError("Shared task scope requires its original run input")
-    snapshot = _snapshot_assets(scope, document["run_id"]).parent
-    prepared = workflows.inspect_input(snapshot, expected_digest=document["input_digest"], expected_owner=document["inventory_root"])
+def verify_input_inventory(prepared: dict, scope: dict, path: Path) -> None:
+    """Reconstruct the exact resource selection from the original admitted leaf."""
+    leaf = next(item for item in prepared["composition"]["instances"] if item["path"] == prepared["request"]["instance"])
     inventory = prepared["request"].get("attachment_inventory")
-    if (inventory is None or prepared["request"]["instance"] != document["instance"] or inventory["files"] != document["files"]):
-        raise ValueError("Task scope differs from the authorized leaf input")
-    return Path(prepared["inventory_root"])
+    if inventory is None:
+        expected = _local_scope_entries(prepared, leaf, scope["run_id"], path, True)
+    else:
+        expected = inventory["files"]
+    if scope["files"] != expected or scope["schema_version"] != (2 if inventory is not None else 1):
+        raise ValueError("Task MCP inventory differs from the original input")
+
+
+class _ExternalArtifact:
+    def __init__(self, descriptor: dict):
+        self.handle = descriptor["handle"]
+        self.root = Path(descriptor["grant_root"])
+        self.tables = Path(descriptor["block_table_dir"])
+        if not self.root.is_absolute() or not self.tables.is_absolute():
+            raise ValueError("External artifacts require absolute grant and block table directories")
+        self.store = LocalReadOnlyArtifactStore()
+        self.store.verify(self.handle, grant_root=self.root, block_table_dir=self.tables)
+
+    def metadata(self) -> dict:
+        return {"kind": "external_artifact", "size": self.handle["size_bytes"], "sha256": self.handle["sha256"],
+                "media_type": self.handle["media_type"], "format_hint": self.handle["format_hint"],
+                "has_derived_index": bool(self.handle.get("derived_index")), "inlined_in_prompt": False}
+
+    def read(self, start: int, end: int) -> bytes:
+        try:
+            return self.store.read_slice(self.handle, grant_root=self.root, block_table_dir=self.tables,
+                                         offset=start, max_bytes=end - start)
+        except OSError:
+            raise ValueError("External artifact is unavailable under its grant") from None
+
+
+def _external_resources(document: dict) -> dict[str, _ExternalArtifact]:
+    resources = {}
+    for uri, descriptor in document.get("external_artifacts", {}).items():
+        definition_bundles.relative_path(uri, "External artifact")
+        if uri in document["files"]:
+            raise ValueError("External artifact URI already exists in the task scope")
+        resource = _ExternalArtifact(descriptor)
+        if len(json.dumps({"uri": uri, **resource.metadata()}, ensure_ascii=False).encode()) > _PAGE_BYTES:
+            raise ValueError("External artifact metadata exceeds the list page limit")
+        resources[uri] = resource
+    return resources
 
 
 class ResourceView:
     """A bounded, verified URI table. Tool arguments never address host files."""
 
     def __init__(self, document: dict, *, scope: Path | None = None):
-        contracts.validate(document, _SCHEMA, "Task MCP scope")
+        contracts.validate(document, SCOPE_SCHEMA, "Task MCP scope")
+        check_scope_capacity(document)
         self.document = document
+        self.external = _external_resources(document)
+        self.repo_files: dict[str, dict] = {}
+        self._scope = scope
+        self._query_slots = count()
         self.contents: dict[str, bytes | _SnapshotResource] = {}
+        if "repo_view" in document:
+            self._mount_repo(document["repo_view"])
         if document["schema_version"] == 2:
-            root = _claim_root(document, scope)
+            root = shared_scope_root(document, scope)
             self.contents.update({uri: _SnapshotResource(root, handle["relative_path"], handle["size"],
                                                          handle["sha256"], sealed=True)
                                   for uri, handle in document["files"].items()})
@@ -393,7 +483,7 @@ class ResourceView:
                 if scope is None:
                     raise ValueError("Task MCP file-backed scope requires its original run path")
                 relative = definition_bundles.relative_path(details["asset_path"], "Task MCP asset")
-                assets = _snapshot_assets(scope, document["run_id"])
+                assets = snapshot_assets(scope, document["run_id"])
                 name = (assets / relative).relative_to(scope.parent).as_posix()
                 self.contents[uri] = _SnapshotResource(scope.parent, name, size, details["sha256"])
                 continue
@@ -402,17 +492,33 @@ class ResourceView:
                 raise ValueError("Task MCP scope content is oversized or differs from its identity")
             self.contents[uri] = content
 
+    def _mount_repo(self, repo: dict) -> None:
+        root = Path(repo["root"])
+        if (not root.is_absolute() or not Path(repo["repository"]).is_absolute()
+                or ".git" in (part.lower() for part in root.parts)
+                or sum(item["size"] for item in repo["files"].values()) > _REPO_BYTES):
+            raise ValueError("Invalid repository root or inventory size")
+        verify_repo_materialization(repo)
+        if any(uri == "repo" or uri.startswith("repo/") for uri in self.external.keys() | self.document["files"].keys()):
+            raise ValueError("Repository resource namespace overlaps another grant")
+        for name, item in repo["files"].items():
+            relative = definition_bundles.relative_path(name, "Repository view")
+            uri = "repo/" + name
+            if ".git" in (part.lower() for part in relative.parts):
+                raise ValueError("Forbidden repository control path")
+            self.contents[uri] = _SnapshotResource(root, name, item["size"], item["sha256"], sealed=True)
+            self.repo_files[uri] = item
+
     @classmethod
     def load(cls, path: Path, expected: str):
-        if sys.platform == "win32":
-            encoded, details = read_regular_with_stat(path, max_bytes=MAX_SCOPE_BYTES, reject_symlink_ancestors=True)
-            if details.st_nlink > 1 or hashlib.sha256(encoded).hexdigest() != expected:
-                raise ValueError("Task MCP scope identity changed")
-        else:
-            encoded = _fixed_bytes(path.parent, path.name, expected, MAX_SCOPE_BYTES)
-        return cls(json.loads(encoded), scope=path)
+        return cls(read_scope(path, expected), scope=path)
 
     def _list_entry(self, name: str) -> dict:
+        if name in self.repo_files:
+            return {"uri": name, **self.repo_files[name], "kind": "repo_file", "inlined_in_prompt": False,
+                    **{k: v for k, v in self.document["repo_view"].items() if k in ("commit", "overlay_sha256")}}
+        if name in self.external:
+            return {"uri": name, **self.external[name].metadata()}
         raw = self.document["files"][name]
         details = {key: raw[key] for key in ("sha256", "size", "sources")}
         return {"uri": name, **details, "inlined_in_prompt": _is_inlined_in_prompt(name, raw)}
@@ -422,15 +528,15 @@ class ResourceView:
             definition_bundles.relative_path(path, "Task MCP")
         contracts.validate(offset, {"type": "integer", "minimum": 0}, "List offset")
         contracts.validate(max_entries, {"type": "integer", "minimum": 1, "maximum": 100}, "List page size")
-        names = [name for name in sorted(self.contents) if not path or name.startswith(path + "/")]
-        if path and not names:
+        names = [name for name in sorted(self.contents.keys() | self.external.keys()) if not path or name.startswith(path + "/")]
+        if path and not names and not (path == "repo" and "repo_view" in self.document):
             raise ValueError("Unknown task resource directory")
         if offset > len(names):
             raise ValueError("List offset exceeds the selected directory")
-        selected, size = [], 0
+        selected, size = [], len(json.dumps({"files": [], "next_offset": len(names)}))
         for name in names[offset:offset + max_entries]:
             entry = self._list_entry(name)
-            size += len(json.dumps(entry, ensure_ascii=False).encode("utf-8"))
+            size += len(json.dumps(entry, ensure_ascii=False).encode("utf-8")) + 2
             if size > 65536:
                 if not selected:
                     raise ValueError("Task resource metadata exceeds the 64 KiB list page limit")
@@ -441,10 +547,10 @@ class ResourceView:
 
     def read(self, path: str, offset: int = 0, max_bytes: int = 65536) -> dict:
         definition_bundles.relative_path(path, "Task MCP")
-        if path not in self.contents:
+        if path not in self.contents and path not in self.external:
             raise ValueError("Unknown task resource")
-        content = self.contents[path]
-        details = self.document["files"][path]
+        content = self.external[path] if path in self.external else self.contents[path]
+        details = self._list_entry(path)
         size = details["size"]
         contracts.validate(offset, {"type": "integer", "minimum": 0, "maximum": size}, "Read offset")
         contracts.validate(max_bytes, {"type": "integer", "minimum": 1, "maximum": _PAGE_BYTES}, "Read page size")
@@ -455,8 +561,97 @@ class ResourceView:
         except UnicodeDecodeError:
             text, encoding = base64.b64encode(chunk).decode("ascii"), "base64"
         return {"uri": path, "sha256": details["sha256"], "size": size,
+                **{k: details[k] for k in ("commit", "overlay_sha256") if k in details},
                 "offset": offset, "encoding": encoding, "content": text,
                 "next_offset": end if end < size else None}
+
+    def grep(self, literal: str, *, ignore_case: bool = False, cursor: int = 0,
+             max_scan_bytes: int = _SCAN_BYTES, max_hits: int = 100) -> dict:
+        """Search UTF-8 literal bytes, optionally folding ASCII case. Cursor counts bytes in sorted files."""
+        if "repo_view" not in self.document:
+            raise ValueError("Repository search requires a frozen repository view")
+        if not isinstance(literal, str) or len(literal) > 1024:
+            raise ValueError("Expected a literal of 1–1024 bytes")
+        needle = literal.encode("utf-8")
+        if not 1 <= len(needle) <= 1024 or type(ignore_case) is not bool:
+            raise ValueError("Expected a literal of 1–1024 bytes and a boolean case option")
+        contracts.validate(max_scan_bytes, {"type": "integer", "minimum": len(needle), "maximum": _SCAN_BYTES}, "Scan bytes")
+        contracts.validate(max_hits, {"type": "integer", "minimum": 1, "maximum": 100}, "Hit count")
+        total = sum(item["size"] for item in self.repo_files.values())
+        contracts.validate(cursor, {"type": "integer", "minimum": 0, "maximum": total}, "Search cursor")
+        needle = needle.lower() if ignore_case else needle
+        return self._search_page(needle, ignore_case, cursor, max_scan_bytes, max_hits)
+
+    def _search_page(self, needle, ignore_case, cursor, max_scan_bytes, max_hits):
+        hits: list[dict] = []
+        scanned = base = response_bytes = 0
+
+        def page(next_cursor):
+            return {"hits": hits, "scanned_bytes": scanned, "next_cursor": next_cursor}
+
+        for uri in sorted(self.repo_files):
+            size = self.repo_files[uri]["size"]
+            pos = max(0, cursor - base)
+            while pos + len(needle) <= size:
+                width = min(_PAGE_BYTES, size - pos, max_scan_bytes - scanned)
+                if width < len(needle):
+                    return page(base + pos)
+                resource = self.contents[uri]
+                assert isinstance(resource, _SnapshotResource)
+                data = resource.read(pos, pos + width)
+                scanned += width
+                if ignore_case:
+                    data = data.lower()
+                start = 0
+                while (index := data.find(needle, start)) >= 0:
+                    hit = {"uri": uri, "offset": pos + index}
+                    response_bytes += len(json.dumps(hit, indent=2).encode()) + 32
+                    if response_bytes > _PAGE_BYTES - 256:
+                        return page(base + pos + index)
+                    hits.append(hit)
+                    start = index + 1
+                    if len(hits) == max_hits:
+                        return page(base + pos + start)
+                # Start the next chunk at the first candidate not fully examined.
+                pos += width - len(needle) + 1
+            base += size
+        return page(None)
+
+    def verify_external_contents(self) -> None:
+        for resource in self.external.values():
+            resource.store.verify(resource.handle, grant_root=resource.root, block_table_dir=resource.tables,
+                                  verify_all_blocks=True)
+
+    def _claim_query(self) -> None:
+        # Frozen scopes consume slots before execution, including across concurrent servers and restarts.
+        for slot in self._query_slots:
+            if slot >= _MAX_QUERIES:
+                raise ValueError("Task MCP query count limit reached")
+            if self._scope is None:
+                return
+            budget = self._scope.with_name(self.document["run_id"] + ".queries")
+            name = str(slot)
+            with fixed_directory(budget, "Task MCP query budget") as parent:
+                path = budget / name if parent is None else name
+                try:
+                    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent)
+                except FileExistsError:
+                    continue
+                os.close(fd)
+                fsync_directory(budget, nofollow_ancestors=True)
+                return
+
+    def query(self, uri: str, adapter: str, query: str | dict, **options: Unpack[QueryOptions]) -> dict:
+        if uri not in self.external:
+            raise ValueError("Unknown external artifact")
+        if adapter not in ("sqlite_ro", "structured_filter"):
+            raise ValueError("Unsupported artifact adapter")
+        self._claim_query()
+        resource = self.external[uri]
+        response = query_artifact(resource.handle, grant_root=resource.root, block_table_dir=resource.tables,
+                                  adapter=adapter, query=query, **options)
+        response["receipt"]["uri"] = uri
+        return response
 
 
 def launch(scope: dict, audit: Path) -> dict:
@@ -471,6 +666,19 @@ _READ_TOOL_DESCRIPTION = (
     "Read up to 64 KiB of a scoped resource by virtual URI. Use inlined_in_prompt=false entries "
     "to retrieve Skill attachments and frozen operator evidence. Paginate with next_offset."
 )
+
+
+@dataclass(kw_only=True)
+class _QueryArguments:
+    """Flat input schema advertised to MCP clients."""
+    uri: str
+    adapter: str
+    query: str | dict
+    params: dict | list | None = None
+    target: str | None = None
+    max_rows: int | None = None
+    max_output_bytes: int = 65_536
+    timeout_seconds: float = 10
 
 
 def _build_server(view: ResourceView, observe=None):
@@ -489,24 +697,101 @@ def _build_server(view: ResourceView, observe=None):
     def read_resource(path: str, offset: int = 0, max_bytes: int = 65536) -> dict:
         return view.read(path, offset, max_bytes)
 
+    if "repo_view" in view.document:
+        server.add_tool(view.grep, name="grep", annotations=annotations, structured_output=False,
+                        description="Search a UTF-8 literal in pinned repository files. Optional ASCII case folding. "
+                                    "Resume the same search with next_cursor. Hit offsets are bytes within the file.")
+
+    if view.external:
+        # The SDK inspects the wrapped signature to publish and validate each named wire argument.
+        @wraps(_QueryArguments)
+        def query_resource(**arguments):
+            if arguments.get("max_rows") is None:
+                arguments.pop("max_rows", None)
+            return view.query(**arguments)
+
+        server.add_tool(query_resource, name="query", annotations=annotations, structured_output=False,
+                        description="Run bounded read-only SQL or a structured line filter on a declared external artifact.")
+
     return server
 
 
-def serve(path: Path, digest: str, audit: Path) -> None:
-    # -I ignores Python path/user-site injection before module execution. This
-    # service has no credentials and never passes inference environment to MCP.
-    environment = {key: value for key, value in os.environ.items() if key in (
-        "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "LANG", "LC_ALL", "PYTHONUTF8", "PYTHONIOENCODING")}
-    os.environ.clear()
-    os.environ.update(environment)
+def _audit_call(view: ResourceView, name: str, success: bool, payload: dict, arguments: dict) -> dict:
+    fields: dict = {"tool": name}
+    result = json.loads(payload["content"][0]["text"]) if success else payload.get("content", [])
+    uri = arguments.get("path", arguments.get("uri", "repo" if name == "grep" else ""))
+    operation = {"attempt": view.document["run_id"], "commit": view.document.get("repo_view", {}).get("commit"),
+                 "tool": name, "success": success, "uri": uri if isinstance(uri, str) and len(uri) <= 1100 else None,
+                 "offset": arguments.get("cursor" if name == "grep" else "offset", 0) if success else None,
+                 "arguments_sha256": canonical_sha256(arguments), "output_sha256": canonical_sha256(result)}
+    fields.update(operation=operation, operation_sha256=canonical_sha256(operation))
+    if not success or name not in ("read", "query"):
+        return fields
+    returned = result
+    if name == "query":
+        receipt = returned["receipt"]
+        fields.update(receipt=receipt, receipt_sha256=canonical_sha256(receipt))
+    else:
+        content = (returned["content"].encode() if returned["encoding"] == "utf-8"
+                   else base64.b64decode(returned["content"], validate=True))
+        read = {key: returned[key] for key in ("uri", "sha256", "size", "offset")}
+        read["bytes"] = len(content)
+        if read["uri"] in view.external or read["uri"] in view.repo_files:
+            kind = "repo_file" if read["uri"] in view.repo_files else "external_artifact"
+            read.update(kind=kind, slice_sha256=hashlib.sha256(content).hexdigest())
+            fields["receipt_sha256"] = canonical_sha256(read)
+        fields["read"] = read
+    return fields
 
-    check_available()
-    view = ResourceView.load(path, digest)
-    def record(**fields):
-        with audit.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps({"pid": os.getpid(), "scope_sha256": digest, **fields}) + "\n")
+
+class _AuditCapacityReached(ValueError):
+    pass
+
+
+class _AuditWriter:
+    """One stdio process owns each audit. Reserve both terminal records before serving a reply."""
+
+    def __init__(self, stream, digest: str):
+        self.stream = stream
+        self.identity = {"pid": os.getpid(), "scope_sha256": digest}
+        self.closed = self.encode({"event": "closed"})
+        self.capacity = self.encode({"event": "audit_capacity"})
+        self.exhausted = False
+
+    def encode(self, fields: dict) -> bytes:
+        return (json.dumps({**self.identity, **fields}) + "\n").encode()
+
+    def record(self, **fields) -> None:
+        raw = self.encode(fields)
+        if not self.exhausted and self.stream.tell() + len(raw) + len(self.capacity) + len(self.closed) <= MAX_AUDIT_BYTES:
+            self.stream.write(raw)
+            return
+        if not self.exhausted:
+            self.stream.write(self.capacity)
+            self.exhausted = True
+        raise _AuditCapacityReached("Task MCP audit capacity reached")
+
+
+async def _stdin_lines():
+    # The SDK's default reader waits in a blocking readline thread. A pipe reader
+    # lets a full audit cancel an idle connection while the client still owns stdin.
+    reader = asyncio.StreamReader(limit=sys.maxsize)
+    with os.fdopen(os.dup(sys.stdin.fileno()), "rb", buffering=0) as pipe:
+        transport, _ = await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), pipe)
+        try:
+            async for line in reader:
+                yield line.decode("utf-8", errors="replace")
+        finally:
+            transport.close()
+
+
+async def _serve_stdio(view, writer):
+    import anyio
+    from mcp.server.stdio import stdio_server
 
     async def observe(ctx, call_next):
+        if writer.exhausted:
+            raise ValueError("Task MCP audit capacity reached")
         result = await call_next(ctx)
         if ctx.method in ("initialize", "tools/list", "tools/call"):
             payload = result.model_dump(mode="json", by_alias=True) if hasattr(result, "model_dump") else result
@@ -515,24 +800,47 @@ def serve(path: Path, digest: str, audit: Path) -> None:
             if ctx.method == "tools/list":
                 fields["tools"] = sorted(tool["name"] for tool in payload["tools"])
             if ctx.method == "tools/call":
-                fields["tool"] = ctx.params.get("name")
-                if fields['tool'] == 'read' and fields['success']:
-                    returned = json.loads(payload['content'][0]['text'])
-                    content = (returned['content'].encode('utf-8') if returned['encoding'] == 'utf-8' else
-                               base64.b64decode(returned['content'], validate=True))
-                    fields['read'] = {key: returned[key] for key in ('uri', 'sha256', 'size', 'offset')}
-                    fields['read']['bytes'] = len(content)
-            record(**fields)
+                fields.update(_audit_call(view, ctx.params.get("name"), fields["success"], payload,
+                                          ctx.params.get("arguments") or {}))
+            try:
+                writer.record(**fields)
+            except _AuditCapacityReached:
+                lifetime.cancel()
+                raise
         return result
 
-    server = _build_server(view, observe)
+    server = _build_server(view, observe)._lowlevel_server
+    with anyio.CancelScope() as lifetime:
+        async with aclosing(_stdin_lines()) as lines, stdio_server(stdin=cast(Any, lines)) as (requests, responses):
+            await server.run(requests, responses, server.create_initialization_options())
+
+
+def serve(path: Path, digest: str, audit: Path) -> None:
+    # -I ignores Python path/user-site injection before module execution. This
+    # service has no credentials and never passes inference environment to MCP.
+    environment = {key: value for key, value in os.environ.items() if key in (
+        "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "PYTHONUTF8", "PYTHONIOENCODING")}
+    os.environ.clear()
+    os.environ.update(environment)
+
+    check_available()
+    view = ResourceView.load(path, digest)
+    import fcntl
+
+    import anyio
 
     from ergora.runtime import processes
-    record(event="started", identity=processes.identity(os.getpid()), environment_keys=sorted(os.environ))
-    try:
-        server.run(transport="stdio")
-    finally:
-        record(event="closed")
+
+    with audit.open("ab", buffering=0) as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if stream.tell():
+            raise ValueError("Task MCP requires an unused audit file")
+        writer = _AuditWriter(stream, digest)
+        writer.record(event="started", identity=processes.identity(os.getpid()), environment_keys=sorted(os.environ))
+        try:
+            anyio.run(_serve_stdio, view, writer)
+        finally:
+            stream.write(writer.closed)
 
 
 async def _cancel_probe_on_stop(scope, stop_requested, remaining) -> None:
@@ -552,6 +860,22 @@ def _probe_error_detail(error: BaseException) -> str:
     return detail
 
 
+async def _probe_resources(session, names: list[str]) -> None:
+    from mcp.types import TextContent
+
+    result = await session.call_tool("list", {})
+    if result.is_error:
+        raise ValueError("Task MCP resource probe failed")
+    if "grep" in names:
+        listing = await session.call_tool("list", {"path": "repo", "max_entries": 1})
+        first = listing.content[0]
+        if not isinstance(first, TextContent) or listing.is_error:
+            raise ValueError("Task MCP repository inventory probe failed")
+        entries = json.loads(first.text)["files"]
+        if entries and (await session.call_tool("read", {"path": entries[0]["uri"], "max_bytes": 1})).is_error:
+            raise ValueError("Task MCP repository read probe failed")
+
+
 async def probe(configuration: dict, stderr: Path, *, stop_requested=None, remaining=None) -> dict:
     stopped = stop_requested or (lambda: False)
     stage = "spawn"
@@ -564,6 +888,7 @@ async def probe(configuration: dict, stderr: Path, *, stop_requested=None, remai
             raise ValueError("Task MCP requires a working mcp 2.3.0 installation; reinstall 'ergora[task-mcp]'") from error
         if stopped():
             raise ValueError('Parent stopped before task MCP preflight')
+        expected_tools = launch_tools(configuration)
         limit = min(15, remaining()) if remaining is not None else 15
         with stderr.open("w", encoding="utf-8") as errors:
             with anyio.fail_after(limit):
@@ -578,19 +903,23 @@ async def probe(configuration: dict, stderr: Path, *, stop_requested=None, remai
                         await session.initialize()
                         stage = "tools/list"
                         tools = await session.list_tools()
-                        if sorted(tool.name for tool in tools.tools) != TOOLS:
-                            raise ValueError("Task MCP did not expose exactly list/read")
+                        names = sorted(tool.name for tool in tools.tools)
+                        if names != expected_tools:
+                            raise ValueError("Invalid Task MCP tool inventory")
                         stage = "tools/call"
-                        result = await session.call_tool("list", {})
-                        if result.is_error:
-                            raise ValueError("Task MCP resource probe failed")
+                        await _probe_resources(session, names)
                         stage = "close"
                     group.cancel_scope.cancel()
                 if remaining is not None and remaining() <= 0:
                     raise TimeoutError("Task MCP preflight deadline expired")
                 if stopped():
                     raise ValueError('Parent stopped during task MCP preflight')
-                return {"initialized": True, "tools": TOOLS, "read_only_probe": "succeeded"}
+                audit = Path(configuration["args"][5])
+                digest = configuration["args"][4]
+                raw = read_audit(audit)
+                receipt = native_receipt(raw, audit, digest, expected_tools=names)
+                return {"initialized": True, "tools": names, "read_only_probe": "succeeded",
+                        "receipt": receipt, "cleanup": verify_cleanup(raw, digest)}
     except (Exception, BaseExceptionGroup) as error:
         message = f"Task MCP preflight failed at {stage} ({stderr.name}): {_probe_error_detail(error)}"
         with stderr.open("a", encoding="utf-8") as errors:
@@ -600,7 +929,7 @@ async def probe(configuration: dict, stderr: Path, *, stop_requested=None, remai
         raise ValueError(message) from error
 
 
-def _read_audit_bytes(audit: Path) -> bytes:
+def read_audit(audit: Path) -> bytes:
     """Read a native MCP audit file once without following symlinks or blocking on FIFOs."""
     import errno
 
@@ -616,28 +945,70 @@ def _read_audit_bytes(audit: Path) -> bytes:
         raise
 
 
-def verify_native(audit: Path, scope_sha256: str) -> dict:
-    raw = _read_audit_bytes(audit)
+def verify_native(audit: Path, scope_sha256: str, *, expected_tools: list[str] | None = None) -> dict:
+    scope = None
+    if re.fullmatch(r"[a-f0-9]{32}\.mcp-native\.jsonl", audit.name):
+        scope = read_scope(audit.with_name(audit.name.removesuffix(".mcp-native.jsonl") + ".scope.json"), scope_sha256)
+        if expected_tools is not None and expected_tools != scope["tools"]:
+            raise ValueError("Expected tools differ from the authenticated Task MCP scope")
+        expected_tools = scope["tools"]
+    raw = read_audit(audit)
+    return native_receipt(raw, audit, scope_sha256, expected_tools=expected_tools, scope=scope)
+
+
+def same_receipt(recorded: object, recomputed: dict, path: Path) -> bool:
+    return (isinstance(recorded, dict) and isinstance(recorded.get("receipt"), str)
+            and Path(recorded["receipt"]).name == path.name
+            and Path(recorded["receipt"]).parent.name == path.parent.name
+            and {k: v for k, v in recorded.items() if k != "receipt"}
+            == {k: v for k, v in recomputed.items() if k != "receipt"})
+
+
+def verify_preflight(path: Path, digest: str, scope: dict, recorded: dict) -> dict:
+    raw = read_audit(path)
+    cleanup = verify_cleanup(raw, digest)
+    receipt = native_receipt(raw, path, digest, expected_tools=scope["tools"], scope=scope)
+    if recorded.get("cleanup") == cleanup and same_receipt(recorded.get("receipt"), receipt, path):
+        return cleanup
+    if (scope["schema_version"] == 1 and scope["tools"] == TOOLS and not {"external_artifacts", "repo_view"} & scope.keys()
+            and not {"cleanup", "receipt"} & recorded.keys()):
+        # Original probes called list successfully before operation receipts were recorded.
+        calls = [e for e in parse_audit_events(raw, "Task MCP preflight") if e.get("method") == "tools/call"]
+        if calls and all(e.get("tool") == "list" and e.get("success") is True and "operation" not in e for e in calls):
+            return cleanup
+    raise ValueError("Task MCP preflight audit differs from the recorded receipt")
+
+
+def native_receipt(raw: bytes, audit: Path, scope_sha256: str, *, expected_tools: list[str] | None = None,
+                   scope: dict | None = None) -> dict:
     events = parse_audit_events(raw, "Native task MCP receipt")
+    expected = TOOLS if expected_tools is None else expected_tools
     ready = next(
         (
             event
             for event in events
-            if event.get("method") == "tools/list" and event.get("success") is True and event.get("tools") == TOOLS
+            if event.get("method") == "tools/list" and event.get("success") is True and event.get("tools") == expected
+            and expected in SCOPE_SCHEMA["properties"]["tools"]["enum"]
         ),
         None,
     )
-    if not events or any(event.get("scope_sha256") != scope_sha256 for event in events) or ready is None:
+    if ready is None or any(event.get("scope_sha256") != scope_sha256 or (
+        event.get("method") == "tools/list" and event.get("tools") != expected) or (
+        event.get("method") == "tools/call" and event.get("success") is True and event.get("tool") not in expected)
+        for event in events):
         raise ValueError("Required native task MCP tools/list did not succeed")
+    if scope is not None:
+        list(_scoped_reads(scope, events))
     # SDK v2 also accepts protocol-valid stateless requests without initialize.
     # Its successful tools/list response is readiness evidence for both eras.
     return {
         "ready": True,
+        **({"audit_capacity_reached": True} if any(e.get("event") == "audit_capacity" for e in events) else {}),
         "handshake_observed": any(
             event.get("method") == "initialize" and event.get("success") is True for event in events
         ),
         "protocol_version": ready.get("protocol_version"),
-        "tools": TOOLS,
+        "tools": ready["tools"],
         "receipt": str(audit),
         "receipt_sha256": hashlib.sha256(raw).hexdigest(),
     }
@@ -663,6 +1034,49 @@ def _validated_read_range(files: dict, event: dict) -> tuple[str, tuple[int, int
     return uri, (offset, offset + count)
 
 
+def _external_delivery(event: dict, resources: dict) -> bool:
+    receipt = event.get("receipt") or event.get("read") or {}
+    if not isinstance(receipt, dict):
+        return False
+    uri = receipt.get("uri")
+    is_external = receipt.get("kind") == "external_artifact" or event.get("tool") == "query"
+    if not isinstance(uri, str) or uri not in resources:
+        if is_external:
+            raise ValueError("External artifact receipt differs from its fixed scope")
+        return False
+    handle = resources[uri]["handle"]
+    if not is_external:
+        raise ValueError("External artifact read lacks its verified slice receipt")
+    if event["tool"] == "query":
+        target, selected = select_query_target(handle, receipt["adapter"], receipt["target"])
+        expected_index = selected["sha256"] if target == "derived_index" else None
+        if receipt["artifact_sha256"] != handle["sha256"] or receipt["derived_index_sha256"] != expected_index:
+            raise ValueError("External query receipt differs from its fixed scope")
+    else:
+        _validated_read_range({uri: {"size": handle["size_bytes"], "sha256": handle["sha256"]}}, event)
+    return True
+
+
+def _scoped_reads(scope: dict, events: list[dict]):
+    """Validate scoped calls and yield inline resource ranges eligible for mandatory coverage."""
+    repo = scope.get("repo_view", {})
+    repo_files = {"repo/" + name: row for name, row in repo.get("files", {}).items()}
+    for event in events:
+        if event.get("method") != "tools/call":
+            continue
+        if repo or scope.get("external_artifacts") or "operation" in event:
+            op = event.get("operation") or {}
+            if (op.get("attempt") != scope.get("run_id") or op.get("commit") != repo.get("commit")
+                    or (event.get("success") and event["tool"] not in scope["tools"])):
+                raise ValueError("Operation audit differs from its fixed scope")
+        if event.get("success") is not True or _external_delivery(event, scope.get("external_artifacts", {})):
+            continue
+        if isinstance(event.get("read"), dict) and event["read"].get("kind") == "repo_file":
+            _validated_read_range(repo_files, event)
+        elif (delivered := _validated_read_range(scope["files"], event)) is not None:
+            yield delivered
+
+
 def verify_reads(scope: dict, audit: bytes) -> dict:
     """Require continuous byte delivery of resources absent from the inline prompt.
 
@@ -676,12 +1090,12 @@ def verify_reads(scope: dict, audit: bytes) -> dict:
     scope_digest = None
     if "run_id" in scope:
         scope_digest = hashlib.sha256(json.dumps(scope, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
-    for event in parse_audit_events(audit, 'Native resource read audit'):
-        if scope_digest is not None and event.get("scope_sha256") != scope_digest:
-            raise ValueError("Read receipt belongs to a different task scope")
-        delivered = _validated_read_range(files, event)
-        if delivered is not None and delivered[0] in ranges:
-            ranges[delivered[0]].append(delivered[1])
+    events = parse_audit_events(audit, 'Native resource read audit')
+    if scope_digest is not None and any(event.get("scope_sha256") != scope_digest for event in events):
+        raise ValueError("Read receipt belongs to a different task scope")
+    for uri, span in _scoped_reads(scope, events):
+        if uri in ranges:
+            ranges[uri].append(span)
     coverage = {}
     for uri, intervals in ranges.items():
         end = 0

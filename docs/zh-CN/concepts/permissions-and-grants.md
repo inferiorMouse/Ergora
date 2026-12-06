@@ -50,7 +50,7 @@ flowchart TD
 
 ## 权限上限与运行时隔离的区别
 
-`grant.json` 中的读取路径不会自动将宿主机文件暴露给模型。在 `text-only` 模式下，Ergora 禁用文件、Shell、Web 与 MCP 工具，因此需要把源码正文放入 `task.json`；在 Linux 或 WSL2 的 `task-mcp` 模式下，模型仅获得针对声明冻结附件的只读 `list` 与 `read` 工具。
+`grant.json` 中的读取路径不会自动将宿主机文件暴露给模型。在 `text-only` 模式下，Ergora 禁用文件、Shell、Web 与 MCP 工具，因此需要把源码正文放入 `task.json`；在 Linux 或 WSL2 的 `task-mcp` 模式下，基础范围授予对已声明冻结附件的 `list` 和 `read`。挂载外部制品时增加 `query`，挂载冻结的仓库视图时增加 `grep`。原生回执必须确认实际挂载的完整工具清单。
 
 核查 `ergora workflow check-input` 输出中的 `policy.capabilities`，它将能力清晰分为三类：
 

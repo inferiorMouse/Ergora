@@ -26,9 +26,24 @@ def supported_modes(tool: str) -> tuple[str, ...]:
     return _BACKENDS[implementation].invocation_modes
 
 
+def enrich_model_catalog(catalog: dict) -> None:
+    """Project the registered backends' invocation modes into a routing catalog."""
+    for tool, meta in catalog.items():
+        meta["invocation_modes"] = list(supported_modes(tool))
+
+
 def supports_mode(tool: str, mode: str) -> bool:
     """Read the registered backend's mode declaration without constructing it."""
     return mode in supported_modes(tool)
+
+
+def scoped_mode(requested: str | None, *, external_artifacts: dict | None, repo_view: dict | None) -> str:
+    """Resolve a frozen read request before selecting and checking the actual backend."""
+    if external_artifacts or repo_view is not None:
+        if requested not in (None, "task-mcp"):
+            raise ValueError(f"Frozen resources require task-mcp and cannot be delivered in {requested} mode")
+        return "task-mcp"
+    return "text-only" if requested is None else requested
 
 
 def for_binding(binding: dict, configurations: dict | None = None) -> AgentBackend:

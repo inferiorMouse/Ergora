@@ -15,9 +15,9 @@ Ergora `0.2.0` 提供原生 Windows CLI 与本地图形控制台，与 Linux 共
 |离线交接包核验|基础 CLI 支持，无需在线服务或 SDK|支持|
 |原图历史|离线回执|在线读取需要原 Temporal 服务|
 |独立 Codex / Claude Code 角色调用|原生 `.exe`，由各工具负责认证|Linux CLI|
-|自定义 Agent、评价器与 GEPA 提案器|原生程序或显式解释器；使用 argv 与 UTF-8 stdin|Linux 程序|
+|自定义 Agent 与评价器|原生程序或显式解释器；使用 argv 与 UTF-8 stdin|Linux 程序|
 |SQLite 记忆、Skill 版本、评价、采用与回退|支持|支持|
-|ReMe HTTP、GEPA、有界来源观察、Temporal SDK / Worker|可选集成；远端服务另行配置|可选集成|
+|ReMe HTTP 与有界来源观察|可选集成；远端服务另行配置|可选集成|
 |mini-swe-agent Bash 驱动、ForgeKernel 原生 campaign|使用 WSL2|支持 Linux 驱动；设备与模型另行准备|
 |Supervisor 管理的服务与登记固定检查|使用 WSL2/Linux|固定检查需要受信任的 Linux 容器|
 
@@ -52,13 +52,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -I
 
 ```powershell
 .\scripts\install.ps1 -Profile research -AddToPath
-# 旧开关仍可向所选 profile 追加 SDK。
-.\scripts\install.ps1 -WithGepa -WithTemporal -AddToPath
 # 选择已有解释器与独立安装目录。
 .\scripts\install.ps1 -Python 'C:\Path\To\python.exe' -InstallRoot "$HOME\Apps\Ergora" -BinDir "$HOME\bin"
 ```
 
-`-Profile` 是 `-InstallationProfile` 的别名，可选 `control`（默认）、`development` 与 `research`。两个平台共用同一套[安装 profile](linux.md#选择安装-profile)，仅安装 SDK，完整六阶段仍在 Linux/WSL2 运行。重跑安装器会保留独立数据目录；切回较小 profile 不会卸载已有 SDK。安装后可用 `ergora tools profiles` 查看配方，认证、连接与任务前置条件须另行核验。
+`-Profile` 是 `-InstallationProfile` 的别名，可选 `control`（默认）、`development` 与 `research`。两个平台共用同一套[安装 profile](linux.md#选择安装-profile)，仅安装 SDK，完整六阶段仍在 Linux/WSL2 运行。重跑安装器会保留独立数据目录。安装后可用 `ergora tools profiles` 查看配方，认证、连接与任务前置条件须另行核验。
 
 默认目录：
 
@@ -70,7 +68,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -I
 
 `ERGORA_INSTALL_ROOT`、`ERGORA_BIN_DIR` 与 `ERGORA_PYTHON` 可替代对应安装参数。运行数据独立于安装路径，可在启动前设置 `$env:ERGORA_HOME = "$HOME\ErgoraData"`，或使用 `ergora --home PATH ...`。安装器不启动后台服务、不登录 Agent、不调用模型，也不运行训练。
 
-开发者也可自行使用 `py -3 -m venv .venv`，随后执行 `.\.venv\Scripts\python.exe -m pip install '.[dev,web,gepa,temporal]'` 和 `.\.venv\Scripts\ergora.exe ui web`，无需激活脚本。
+开发者也可自行使用 `py -3 -m venv .venv`，随后执行 `.\.venv\Scripts\python.exe -m pip install '.[dev,web]'` 和 `.\.venv\Scripts\ergora.exe ui web`，无需激活脚本。
 
 ## 安装与认证 Agent
 
@@ -88,7 +86,7 @@ Get-Command claude.exe
 claude.exe --version
 ```
 
-Ergora 优先匹配 `.exe`，并显式拒绝 Agent、评价器与提案器的 `.cmd`/`.bat` 入口，防止 Windows 隐式 shell 改写参数。若 npm 命令仅提供批处理 shim，请改用该工具的原生安装器。自定义脚本通过显式解释器启动，例如 `{"tool":"command","argv":["C:\\Python312\\python.exe","C:\\Agents\\review.py"]}`，相对脚本参数相对业务项目工作目录解析。完整结构化协议见[Agent 后端指南](../agents/backends.md)与[改进工作流](../improvement/workflow.md)。
+Ergora 优先匹配 `.exe`，并显式拒绝 Agent 与评价器的 `.cmd`/`.bat` 入口，防止 Windows 隐式 shell 改写参数。若 npm 命令仅提供批处理 shim，请改用该工具的原生安装器。自定义脚本通过显式解释器启动，例如 `{"tool":"command","argv":["C:\\Python312\\python.exe","C:\\Agents\\review.py"]}`，相对脚本参数相对业务项目工作目录解析。完整结构化协议见[Agent 后端指南](../agents/backends.md)与[改进工作流](../improvement/workflow.md)。
 
 命令输入、归档与应用自管文本文件均使用 UTF-8。CLI 对绑定 JSON、评价 manifest、prompt、记忆正文和 Skill frontmatter 接受 UTF-8 BOM，可用 PowerShell 5.1 的 `Set-Content -Encoding UTF8` 生成；但供原合同编译器消费的外部 JSON 请使用无 BOM UTF-8，以保持与冻结参考实现的兼容。
 
