@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-template-stress-auditor",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Challenge a template proposal against a failure and its clean control.",
   "roles": [
     "reviewer"
@@ -19,7 +19,7 @@
       "id": "ergora-template-stress-auditor-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "14aadf8a4af81592868b91b69fcbe3b7cb062837455b765c50819823bd1f4373"
+      "sha256": "e3b45e99069d817440759269fe912e3abcaa327d51566c088370d6395c5d3d90"
     }
   ],
   "invocation_minimum": {

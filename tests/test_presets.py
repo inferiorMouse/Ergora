@@ -25,12 +25,12 @@ from ergora.storage.state import State
 _PRESETS_ROOT = workflows._PRESETS
 _SPECIALIST_PRESET = 'training-optimization-specialists'
 _PRESET_BUNDLE_DIGESTS = {
-    _SPECIALIST_PRESET: '4258e867dff9414c83d9dacfb85e8edd26a194c0cd750ba87a01d581bd973723',
+    _SPECIALIST_PRESET: 'b4e1da864992e19b74a433c19e15898bbc277e152953214b0baf03eea5e85986',
     'engineering-review-orthogonal': '383049c2542f80b2c3de5825ea90870f032d82fd32d1fce1a17fb9848f7b4c46',
     'training-flow-map': 'cbdbc589a46deff2a4d70f8c3cdb73faeea275c9b299ae746af7c016f294a512',
     'evidence-report': '0e99ef3973922a3f05182da50c8eb54ed9329d7ac33cd2b43df6b2dda2e1b9f5',
     'optimization-report': '3005a87d8b17ae2c536ba4b1e10e732c861848e1fd2eb784716a322c1f576773',
-    'template-forge': 'f2d1795d560b3d6a6c978e895f0b8eb18fecbe2bf3fefe741091dde52b29321a',
+    'template-forge': '1c4ad4f11a85e888826d1f0b29efc9ae12fc6055d213b5feef1d6fcf5fa46f07',
 }
 _HISTORICAL_COVERAGE_SHA256 = '47d15f6f3c2f9b0d86700e2b202121bc00e907d556d2308cf2b5a5b14a73d502'
 _HISTORICAL_ROOTS = {
@@ -44,6 +44,8 @@ _HISTORICAL_ROOTS = {
               'd46abfb7d2e05b0d0c582457eb6fa09126eb4560a93e88f42ab96df4b33144fb'),
     '1.0.5': ('62cdaf3c35c4a04e585525ff841d7233f06856ef275d07f3564b13ca8dd4841d',
               '5fb6ef4b9ba81aab2943e46907eb35d9c349199a5d4eef7fe4bd53c402abf2a4'),
+    '1.0.6': ('ca067f14e3137f372b1dc9d970228156ca2735667988260ba8b45fc7cfe5317a',
+              '7ed25326d37bd7321e744059e44a40c134e7d477470d2de4c40a7a7d232f3d00'),
 }
 _REPORT_SKILL = 'ergora-evidence-report'
 _REPORT_SKILL_DIGEST = 'be26f7002a57717fbb6159af0256f00d643847fee5323158a2e7708c7024fb3d'
@@ -414,7 +416,7 @@ def template_forge(tmp_path):
 def test_template_forge_freezes_one_root_method_and_two_readonly_leaves(template_forge):
     state, recipe, manifest = template_forge
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('proposal-leaves', _FORGE_ROOT, '1.0.1')
+    assert (recipe['runtime'], root['id'], root['version']) == ('proposal-leaves', _FORGE_ROOT, '1.0.2')
     assert recipe['workflows'] == [root]
     shared = _PRESETS_ROOT / 'skills' / _FORGE_ROOT
     raw = (shared / 'SKILL.md').read_bytes()
@@ -446,8 +448,11 @@ def test_template_forge_freezes_one_root_method_and_two_readonly_leaves(template
     assert recipe['agents'] == [author['ref'], audit['ref']]
     assert author['ref']['digest'] != audit['ref']['digest']
     assert workflow['permissions'] == {'read': ['workspace', 'definitions'], 'write': [], 'shell': False, 'network': []}
-    for leaf, agent_id in ((author, 'ergora-template-author'), (audit, 'ergora-template-stress-auditor')):
-        assert (leaf['ref']['id'], leaf['ref']['version']) == (agent_id, '1.0.1')
+    for leaf, agent_id, expected_ver in (
+        (author, 'ergora-template-author', '1.0.1'),
+        (audit, 'ergora-template-stress-auditor', '1.0.2'),
+    ):
+        assert (leaf['ref']['id'], leaf['ref']['version']) == (agent_id, expected_ver)
         assert leaf['permissions'] == workflow['permissions']
         method, = (r for r in leaf['resources'] if r['kind'] == 'skill')
         origin, = method['sources']
@@ -485,7 +490,7 @@ def test_template_forge_compiles_scoped_ports_and_delivers_the_method(template_f
     scope = tmp_path / f'{run_id}.scope.json'
     frozen = mcp.freeze(selected, run_id, scope)
     view = mcp.ResourceView.load(scope, frozen['sha256'])
-    uri = f'definitions/workflow/{_FORGE_ROOT}/1.0.1/{_FORGE_METHOD}'
+    uri = f'definitions/workflow/{_FORGE_ROOT}/1.0.2/{_FORGE_METHOD}'
     assert view.read(uri)['content'].encode() == raw
     assert all(entry['inlined_in_prompt'] for entry in view.list()['files'])
 
@@ -522,7 +527,7 @@ def test_template_forge_rejects_auditor_bound_to_author_digest(tmp_path, preset_
     catalog_file.write_bytes(json.dumps(catalog).encode())
     with pytest.raises(ValueError, match='Definition reference digest mismatch: ergora-template-stress-auditor'):
         workflows.install_preset(state, 'template-forge')
-    assert workflows.library(state.root).lookup(_FORGE_ROOT, '1.0.1') is None
+    assert workflows.library(state.root).lookup(_FORGE_ROOT, '1.0.2') is None
 
 
 @pytest.mark.parametrize('target', ['instructions.md', _FORGE_METHOD])
@@ -540,7 +545,7 @@ def test_template_forge_observer_changes_only_selected_root_text(template_forge,
     )
     checked = workflows.inspect_manifest(Path(candidate['path']), material=True)
     ref = checked['manifest']['root']
-    assert ref['version'] == '1.0.2' and ref['digest'] != root['digest']
+    assert ref['version'] == '1.0.3' and ref['digest'] != root['digest']
     revised = workflows.library(scratch).get(ref['id'], ref['version'])
     assert revised['files'].keys() == original['files'].keys()
     assert {f for f in revised['files'] if revised['files'][f] != original['files'][f]} == {target, 'workflow.json'}
@@ -592,7 +597,7 @@ def test_training_optimization_specialists_compiles_seven_leaf_four_stage_dag_an
         (
             'root/measurement/review',
             'ergora-measurement-reviewer',
-            '2.0.8',
+            '2.0.9',
             'reviewer',
             [
                 'root/probe/inventory',
@@ -611,7 +616,7 @@ def test_training_optimization_specialists_compiles_seven_leaf_four_stage_dag_an
 
     coverage = workflows.preset_coverage(_SPECIALIST_PRESET)
     assert coverage is not None and len(coverage['canonical_directions']) == 19
-    assert canonical_sha256(coverage) == '7ed25326d37bd7321e744059e44a40c134e7d477470d2de4c40a7a7d232f3d00'
+    assert canonical_sha256(coverage) == '1d66958900a0113608f4ea6bcd4fc6a325e737f74cf480fd1c179292af131bf8'
     declared = {
         leaf['path']: (leaf['agent_id'], leaf['agent_version'], leaf['role'], leaf['depends_on'])
         for leaf in coverage['required_leaves']
@@ -968,3 +973,10 @@ def test_validate_preset_coverage_rejects_malformed_declarations():
         lambda c: c['required_leaves'][0]['depends_on'].append('root/specialists/moe-comm'),
         'cycle',
     )
+
+
+def test_loop_reviewers_reserve_request_changes_for_blocking_defects():
+    for agent_id in ('ergora-template-stress-auditor', 'ergora-measurement-reviewer'):
+        text = (_PRESETS_ROOT / 'agents' / agent_id / 'instructions.md').read_text(encoding='utf-8')
+        assert 'blocking defects' in text
+        assert 'non-blocking notes under `approve`' in text

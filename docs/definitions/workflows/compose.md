@@ -284,12 +284,12 @@ Run `ergora workflow presets` to retrieve the exact roots and versions in your i
 
 | Preset | Current workflow root | Purpose |
 |---|---|---|
-| `training-optimization-specialists` | `ergora-training-specialist-proposal@1.0.6` | Runtime probe, four parallel domain specialists, synthesis, and independent measurement review across nineteen canonical directions. [Direction selection](../../training/specialists.md) |
+| `training-optimization-specialists` | `ergora-training-specialist-proposal@1.0.7` | Runtime probe, four parallel domain specialists, synthesis, and independent measurement review across nineteen canonical directions. [Direction selection](../../training/specialists.md) |
 | `engineering-review-orthogonal` | `ergora-orthogonal-review@1.0.7` | Four required reviews of the same candidate covering architecture, code quality, correctness, and test quality. [Invoke and aggregate](../../review/invoke-and-aggregate.md) |
 | `training-flow-map` | `ergora-training-flow-map@1.1.4` | Map complete training source and configuration through `root/map`. [Getting Started](../../getting-started.md) |
 | `evidence-report` | `ergora-evidence-report@1.0.5` | Author engineering, research, or experiment reports from original materials through `root/author`. [Evidence reports](../../review/evidence-reports.md) |
 | `optimization-report` | `ergora-optimization-report@1.0.3` | Report original baselines, candidates, measurements, and decisions through `root/author`. [Optimization reports](../../review/evidence-reports.md) |
-| `template-forge` | `ergora-template-forge@1.0.1` | Propose one template change and audit it against the original task. [Template authoring](../../delivery/bundled-presets.md) |
+| `template-forge` | `ergora-template-forge@1.0.2` | Propose one template change and audit it against the original task. [Template authoring](../../delivery/bundled-presets.md) |
 
 ```bash
 ergora workflow presets

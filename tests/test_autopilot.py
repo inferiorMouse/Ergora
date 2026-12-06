@@ -7949,3 +7949,68 @@ def test_selective_revision_requires_fresh_feedback(tmp_path):
     assert run["status"] == "awaiting_acceptance" and run["round"] == 1
     assert "root/correctness" in run["pending_decision"]["summary"]
     assert "revise" in run["pending_decision"]["options"]
+
+
+def test_independent_reviewer_revision_guards_for_author_and_reviewer(tmp_path):
+    from ergora.autopilot import _dispatch
+
+    state, _ = _make_project(tmp_path)
+    seen_tasks: dict[tuple[int, str], str] = {}
+
+    def runner(attempt):
+        key = (attempt["round"], attempt["leaf"]["path"])
+        seen_tasks[key] = attempt["task_text"]
+        if attempt["leaf"]["role"] == "reviewer":
+            verdict = "request-changes" if attempt["round"] == 1 else "approve"
+            return {"status": "succeeded", "result": {"summary": f"round {attempt['round']} verdict", "verdict": verdict}}
+        return {"status": "succeeded", "result": {"summary": f"round {attempt['round']} proposal"}}
+
+    run = engine.start_run(
+        state,
+        raw_config={"project": "demo-proj", "workflow": "template-forge", "goal": "Harden loop",
+                    "auto_accept": True, "budget": {"max_rounds": 2}},
+        options=engine.StartOptions(leaf_runner=runner),
+    )
+    assert run["status"] == "completed" and run["round"] == 2
+    author_path = "root/author-and-pack"
+    reviewer_path = "root/adversarial-stress-auditor"
+    author_r1 = seen_tasks[(1, author_path)]
+    author_r2 = seen_tasks[(2, author_path)]
+    reviewer_r2 = seen_tasks[(2, reviewer_path)]
+
+    # Round 1 has no revision feedback guard
+    assert _dispatch._AUTHOR_REVISION_GUARD not in author_r1
+    assert _dispatch._REVIEWER_REVISION_GUARD not in seen_tasks[(1, reviewer_path)]
+    # Round 2 injects role-specific guards alongside independent-reviewer notes
+    assert _dispatch._AUTHOR_REVISION_GUARD in author_r2
+    assert _dispatch._REVIEWER_REVISION_GUARD not in author_r2
+    assert _dispatch._REVIEWER_REVISION_GUARD in reviewer_r2
+    assert _dispatch._AUTHOR_REVISION_GUARD not in reviewer_r2
+
+    # Prefix verifier still accepts Round-2 guarded tasks; operator-only / loop-feedback notes stay unguarded
+    author_leaf = next(item for item in run["leaves"] if item["path"] == author_path)
+    reviewer_leaf = next(item for item in run["leaves"] if item["path"] == reviewer_path)
+    _dispatch.verify_leaf_task_prefix(seen_tasks[(2, author_path)].encode("utf-8"), run, author_leaf, 2, [])
+    upstream_sample = ["", _dispatch.UPSTREAM_HEADING, f"- {author_path}: round 2 proposal"]
+    rev_built = _dispatch.build_leaf_task(run, reviewer_leaf, upstream=upstream_sample)
+    assert _dispatch._REVIEWER_REVISION_GUARD in rev_built.content.decode("utf-8")
+    _dispatch.verify_leaf_task_prefix(rev_built.content, run, reviewer_leaf, 2, upstream_sample)
+
+    for source in ("operator-checkpoint", "loop-feedback"):
+        non_rev = {**run, "feedback_notes": [{"round": 2, "source": source, "note": "Keep strict cap"}]}
+        rendered = _dispatch.build_leaf_task(non_rev, author_leaf).content.decode("utf-8")
+        assert _dispatch._AUTHOR_REVISION_GUARD not in rendered
+        assert f"[round 2 / {source}] Keep strict cap" in rendered
+
+    # Operator-triggered Round 3 lifts reviewer scope freeze while retaining author guard for historical reviewer notes
+    op_round3 = {
+        **run,
+        "round": 3,
+        "feedback_notes": [
+            *run["feedback_notes"],
+            {"round": 3, "source": "operator-acceptance", "note": "Add new requirement"},
+        ],
+    }
+    assert _dispatch._REVIEWER_REVISION_GUARD not in _dispatch.build_leaf_task(op_round3, reviewer_leaf).content.decode("utf-8")
+    assert _dispatch._AUTHOR_REVISION_GUARD in _dispatch.build_leaf_task(op_round3, author_leaf).content.decode("utf-8")
+    assert _dispatch._reviewer_feedback_guard(author_leaf, run["feedback_notes"], 2, receipt_backed=True) is None

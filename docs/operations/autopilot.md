@@ -16,7 +16,7 @@ budget:
   wall_seconds: 1800
 ```
 
-`training-optimization-specialists` (`ergora-training-specialist-proposal@1.0.6`) is the default preset for parallel bottleneck screening. Use `ergora workflow presets` to inspect the exact root and validated `coverage` offline.
+`training-optimization-specialists` (`ergora-training-specialist-proposal@1.0.7`) is the default preset for parallel bottleneck screening. Use `ergora workflow presets` to inspect the exact root and validated `coverage` offline.
 
 To focus on a known bottleneck subset instead of running all four domain groups (the default when `specialist_groups` is omitted), set top-level `specialist_groups`, optionally paired with `inputs.source_excerpts` and `inputs.carryover_blockers`:
 
