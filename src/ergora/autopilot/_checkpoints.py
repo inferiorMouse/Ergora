@@ -192,6 +192,19 @@ def _retained_rejections(run: dict, leaves: Sequence[dict], verdicts: list[dict]
     return [leaf["path"] for leaf in leaves if leaf["short_path"] in rejected and leaf["path"] not in reset]
 
 
+def _has_revision_producer(run: dict[str, Any], leaves: Sequence[dict[str, Any]]) -> bool:
+    """Return True if the revision scope includes a producer leaf or multi-stage dependency."""
+    by_path = {leaf["path"]: leaf for leaf in leaves}
+    start = run.get("admission", {}).get("revise_from")
+    target_paths = revision_leaves(by_path, start) if start else set(by_path)
+    return any(
+        by_path[path]["role"] != "reviewer"
+        or any(dep in target_paths for dep in by_path[path].get("depends_on", ()))
+        for path in target_paths
+        if path in by_path
+    )
+
+
 def build_acceptance_report(
     ctx: ExecContext, run: dict[str, Any], leaves: Sequence[dict], *, evidence_trust: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -605,7 +618,8 @@ def finish_round_or_loop(ctx: ExecContext, run: dict[str, Any]) -> dict[str, Any
         detail = run["loop_feedback"].get("review_error")
         return _end_failed_round(ctx, run, f"{decision}: {detail}" if detail else decision)
     metric_loop = "feedback_node" in run["config"].get("loop", {})
-    if decision == "continue" and not report.get("retained_rejections"):
+    review_only_no_producer = not metric_loop and bool(rejected) and not _has_revision_producer(run, leaves)
+    if decision == "continue" and not report.get("retained_rejections") and not review_only_no_producer:
         notes = carried if metric_loop else _reviewer_rejection_notes(ctx, run, leaves, report, rejected)
         details = begin_next_round(run, source="loop-feedback" if metric_loop else "independent-reviewer", note=notes)
         persisted = _store.save_run_state(ctx.run_dir, run)
@@ -626,6 +640,16 @@ def finish_round_or_loop(ctx: ExecContext, run: dict[str, Any]) -> dict[str, Any
     persisted = _store.save_run_state(ctx.run_dir, run)
     _events.append_event(ctx.run_dir, "run_completed", {"round": run["round"], "auto_accepted": True}, on_event=ctx.on_event)
     return persisted
+
+
+def _rejected_acceptance_reason(run: dict[str, Any], at_max: bool) -> str:
+    if "feedback_node" not in run["config"].get("loop", {}) and not _has_revision_producer(run, run["leaves"]):
+        return (
+            "Independent review requested changes on a review-only workflow "
+            "(no producer leaf to revise the candidate). Operator decision required."
+        )
+    limit = " and max_rounds was reached" if at_max else ""
+    return f"Independent review requested changes{limit}. Operator decision required."
 
 
 def _final_acceptance_reason_and_options(
@@ -655,8 +679,7 @@ def _final_acceptance_reason_and_options(
     if retained := report.get("retained_rejections"):
         reason = f"Required review requested changes outside the revision scope: {', '.join(retained)}. Operator decision required."
     elif rejected:
-        limit = " and max_rounds was reached" if at_max else ""
-        reason = f"Independent review requested changes{limit}. Operator decision required."
+        reason = _rejected_acceptance_reason(run, at_max)
     elif not report["all_reviews_approved"]:
         if not report["review_verdicts"]:
             reason = "All workflow nodes completed (no reviewer leaf declared); ready for operator acceptance."

@@ -18,7 +18,7 @@ The workflow manifest retains ancestor instructions, Skills and narrowed permiss
 
 ## Built-in specialists
 
-`ergora workflow install-preset engineering-review-orthogonal` imports four independent reviewers and their workflow. See the [bundled catalog](workflows/compose.md#use-bundled-domain-compositions). Each instance pins its Agent version and may select its own backend. Publish a new version along the parent references when revising resources.
+`ergora workflow install-preset engineering-review` imports four independent reviewers and their workflow. See the [bundled catalog](workflows/compose.md#use-bundled-domain-compositions). Each instance pins its Agent version and may select its own backend. Publish a new version along the parent references when revising resources.
 
 The web console's “Agent and composition library” can import these compositions before a project is registered, select an exact Agent version, and show its canonical document, complete own resources and bundle-file identities. See the [page instructions](workflows/compose.md#browse-and-preview-definitions-in-the-page). The default backend is a request; successful import does not establish authentication. Downloading definition JSON saves only the `agent.json` document. Use `export` below for a complete portable bundle with Skill attachments. When a child workflow references the Agent, select and preview that workflow to inspect all ancestor resources and the assembled instructions for the instance.
 

@@ -4,10 +4,10 @@
 
 ## 通用性能诊断
 
-安装 `training-optimization-specialists`，在 `ergora workflow presets` 输出的 `coverage` 中核对当前根与十九个规范方向。
+安装 `training-optimization`，在 `ergora workflow presets` 输出的 `coverage` 中核对当前根与十九个规范方向。
 
 ```bash
-ergora workflow install-preset training-optimization-specialists
+ergora workflow install-preset training-optimization
 ergora workflow show ergora-training-specialist-proposal 1.0.7 --material
 ```
 

@@ -6,7 +6,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import stat
 import subprocess
 import sys
@@ -30,7 +29,7 @@ _VALID_AGY_RULE_RE = re.compile(
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity restricted modes require Linux or WSL2")
-@pytest.mark.parametrize("mode", ["text-only", "readonly-tools", "task-mcp"])
+@pytest.mark.parametrize("mode", ["text-only", "task-mcp"])
 @pytest.mark.parametrize("size", [24, 190_000, 190_001])
 def test_antigravity_restricted_command_checks_complete_utf8_prompt_before_setup(tmp_path, monkeypatch, mode, size):
     cwd = tmp_path / "cwd"
@@ -41,22 +40,22 @@ def test_antigravity_restricted_command_checks_complete_utf8_prompt_before_setup
     assert len(prompt.encode("utf-8")) == size
     request = Invocation("reviewer", prompt, cwd, protocol, 30, None, mode=mode)
     adapter = agent_backends.for_binding({"tool": "antigravity-cli"})
-    readonly_calls = []
+    scoped_calls = []
 
-    def prepare_readonly(self, request, argv):
-        readonly_calls.append(request)
-        return argv, ""
+    def prepare_task_mcp(self, request, argv):
+        scoped_calls.append(request)
+        return argv
 
-    monkeypatch.setattr(antigravity.AntigravityBackend, "_prepare_isolated_tools", prepare_readonly)
+    monkeypatch.setattr(antigravity.AntigravityBackend, "_prepare_task_mcp", prepare_task_mcp)
     if size > 190_000:
         with pytest.raises(ValueError, match="190,001 UTF-8 bytes.*190,000.*agy 1.5.22.*reprepare"):
             adapter.command(request)
-        assert not readonly_calls and not list(cwd.iterdir()) and not list(protocol.iterdir())
+        assert not scoped_calls and not list(cwd.iterdir()) and not list(protocol.iterdir())
     else:
         _, stdin = adapter.command(request)
         content = json.loads(stdin)["message"]["content"]
         assert content.partition("\n\n")[2].encode("utf-8") == prompt.encode("utf-8")
-        assert readonly_calls == ([] if mode == "text-only" else [request])
+        assert scoped_calls == ([] if mode == "text-only" else [request])
 
 
 def test_antigravity_effort_gate_uses_catalog_ssot_and_rejects_invalid_values(tmp_path):
@@ -509,8 +508,33 @@ def test_cli_prompt_and_task_reject_inline_text_missing_and_directory_cleanly(tm
         assert f"ERROR: {option} expects a readable UTF-8 file path (pass a file path, not inline text):" in captured.err
 
 
-def test_antigravity_readonly_tools_contract_settings_and_fail_closed_guards(tmp_path, monkeypatch):
-    assert agent_backends.supports_mode("antigravity-cli", "readonly-tools")
+def _minimal_task_mcp_server(root: Path, tag: str = "run-1") -> dict:
+    import hashlib
+
+    from ergora.agents import mcp as task_mcp
+    from ergora.identity import canonical_json_bytes, canonical_sha256
+
+    run_id = hashlib.sha256(tag.encode("utf-8")).hexdigest()[:32]
+    scope_path = root / f"{run_id}.scope.json"
+    scope_doc = {
+        "schema_version": 1,
+        "kind": "task-mcp-scope",
+        "run_id": run_id,
+        "input_digest": "a" * 64,
+        "instance": "root/review",
+        "tools": ["list", "read"],
+        "max_response_bytes": 9_216,
+        "files": {},
+    }
+    scope_path.write_bytes(canonical_json_bytes(scope_doc))
+    scope = {**scope_doc, "path": str(scope_path), "sha256": canonical_sha256(scope_doc)}
+    audit = root / f"{run_id}.mcp-native.jsonl"
+    return task_mcp.launch(scope, audit)
+
+
+def test_antigravity_task_mcp_contract_settings_and_fail_closed_guards(tmp_path, monkeypatch):
+    assert not agent_backends.supports_mode("antigravity-cli", "readonly-tools")
+    assert agent_backends.supports_mode("antigravity-cli", "task-mcp")
     fake_home = tmp_path / "fake-home"
     host_local_bin = fake_home / ".local" / "bin"
     host_local_share = fake_home / ".local" / "share" / "ergora"
@@ -527,14 +551,17 @@ def test_antigravity_readonly_tools_contract_settings_and_fail_closed_guards(tmp
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
     adapter = agent_backends.for_binding({"tool": "antigravity-cli", "executable": str(fake_agy), "effort": "high"})
 
+    with pytest.raises(ValueError, match="does not support readonly-tools"):
+        adapter.check_mode("readonly-tools")
+
     # Refuse unsupported hosts before launch and report unsupported capabilities.
     monkeypatch.setattr(
         landlock,
         "probe_landlock",
         lambda: landlock.LandlockProbe(False, None, "linux", "x86_64", 0, "simulated disabled"),
     )
-    policy_unavail = adapter.composition_policy("readonly-tools")
-    assert policy_unavail["mode"] == "readonly-tools"
+    policy_unavail = adapter.composition_policy("task-mcp")
+    assert policy_unavail["mode"] == "task-mcp"
     assert policy_unavail["capabilities"]["backend_sandbox"]["status"] == "unsupported"
     assert policy_unavail["capabilities"]["host_isolation"]["status"] == "unsupported"
     assert policy_unavail["capabilities"]["workspace_read"] == {"status": "unsupported", "effective": []}
@@ -546,44 +573,43 @@ def test_antigravity_readonly_tools_contract_settings_and_fail_closed_guards(tmp
     )
     unsupported_host = "Linux Landlock LSM" if sys.platform == "linux" else "requires Linux or WSL2"
     with pytest.raises(ValueError, match=unsupported_host):
-        adapter.check_mode("readonly-tools")
+        adapter.check_mode("task-mcp")
     proto_fail = tmp_path / "proto-fail"
     proto_fail.mkdir()
-    ws = tmp_path / "repo"
-    ws.mkdir()
-    (ws / "existing.py").write_text("VALUE = 1\n", encoding="utf-8")
+    cwd = tmp_path / "empty-cwd"
+    cwd.mkdir()
+    scope_dir = tmp_path / "scopes"
+    scope_dir.mkdir()
+    server = _minimal_task_mcp_server(scope_dir, "fail-1")
     with pytest.raises(ValueError, match=unsupported_host):
-        adapter.command(Invocation("reviewer", "Inspect.", ws, proto_fail, 30, None, mode="readonly-tools"))
-    assert not (proto_fail / "readonly-scratch").exists()
+        adapter.command(Invocation("reviewer", "Inspect.", cwd, proto_fail, 30, None, mode="task-mcp", task_mcp=server))
     assert not (proto_fail / "landlock-readonly.json").exists()
     if sys.platform != "linux":
         return
 
-    # Supported Landlock: verify isolated launcher (-I), narrow allowlists, isolated HOME, and zero ws pollution.
+    # Supported Landlock: verify isolated launcher (-I), narrow allowlists, isolated HOME, and zero cwd pollution.
     monkeypatch.setattr(
         landlock,
         "probe_landlock",
         lambda: landlock.LandlockProbe(True, 1, "linux", "x86_64", 0x1FFF, "simulated abi v1"),
     )
-    adapter.check_mode("readonly-tools")
-    policy_ok = adapter.composition_policy("readonly-tools")
+    adapter.check_mode("task-mcp")
+    policy_ok = adapter.composition_policy("task-mcp")
     assert policy_ok["capabilities"]["backend_sandbox"]["status"] == "enforced"
     assert policy_ok["capabilities"]["host_isolation"]["status"] == "enforced"
     assert policy_ok["capabilities"]["write"]["status"] == "unsupported"
     assert policy_ok["capabilities"]["shell"]["status"] == "unsupported"
-    assert "read_file" in policy_ok["native_companion_tools"]
-    assert "run_command" not in policy_ok["native_companion_tools"]
-    assert "PreToolUse allowlist" in policy_ok["ambient_configuration"]
+    assert policy_ok["native_companion_tools"] == ["finish"]
 
     proto_ok = tmp_path / "proto-ok"
     proto_ok.mkdir()
-    argv, stdin_text = adapter.command(
-        Invocation("reviewer", "Inspect repo.", ws, proto_ok, 30, None, mode="readonly-tools")
-    )
+    server_ok = _minimal_task_mcp_server(scope_dir, "ok-1")
+    req_ok = Invocation("reviewer", "Inspect frozen materials.", cwd, proto_ok, 30, None, mode="task-mcp", task_mcp=server_ok)
+    argv, stdin_text = adapter.command(req_ok)
     notice, separator, task = json.loads(stdin_text)["message"]["content"].partition("\n\n")
-    assert separator and task == "Inspect repo."
-    assert "Do not invoke subagents" in notice
-    assert sorted(p.name for p in ws.iterdir()) == ["existing.py"]
+    assert separator and task == "Inspect frozen materials."
+    assert "mcp_ergora_task_list" in notice
+    assert list(cwd.iterdir()) == []
     assert argv[:3] == [sys.executable, "-I", str(Path(landlock.__file__).resolve())]
     assert "-m" not in argv[:5]
     assert "--sandbox" not in argv
@@ -593,112 +619,74 @@ def test_antigravity_readonly_tools_contract_settings_and_fail_closed_guards(tmp
     settings = json.loads(argv[argv.index("--settings") + 1])
     deny = settings["permissions"]["deny"]
     assert all(_VALID_AGY_RULE_RE.match(rule) for rule in deny), deny
-    assert {"write_file(*)", "write_file(/)", "mcp(*)", "read_url(*)", "download_url(*)", "execute_url(*)", "unsandboxed(*)"} <= set(deny)
-    assert "read_file(*)" not in deny and "command(*)" in deny
+    assert {"command(*)", "read_file(*)", "read_file(/)", "write_file(*)", "write_file(/)", "read_url(*)", "download_url(*)", "execute_url(*)", "unsandboxed(*)"} <= set(deny)
 
     policy_file = proto_ok / "landlock-readonly.json"
     saved_policy = json.loads(policy_file.read_text(encoding="utf-8"))
-    scratch_dir = Path(saved_policy["workspace"])
+    scratch_dir = Path(saved_policy["workspace"]).parent
     iso_cli = scratch_dir / "home" / ".gemini" / "antigravity-cli"
     iso_config = iso_cli.parent / "config"
     assert saved_policy["mode"] == "landlock-workspace"
     assert saved_policy["network_isolated"] is False
     assert not scratch_dir.is_relative_to(proto_ok.resolve())
-    assert scratch_dir.name.startswith("ergora-agy-ro-")
     assert str(fake_agy.resolve()) in argv
-    assert str(ws.resolve()) in saved_policy["readonly_paths"]
+    assert str(cwd.resolve()) in saved_policy["readonly_paths"]
     assert str(fake_agy.resolve()) in saved_policy["readonly_paths"]
     assert str((fake_home / ".local").resolve()) not in saved_policy["readonly_paths"]
     assert str(host_local_bin.resolve()) not in saved_policy["readonly_paths"]
     assert str(proto_ok.parent.resolve()) not in saved_policy["readonly_paths"]
-    assert str(ws.resolve()) not in saved_policy["writable_paths"]
+    assert str(cwd.resolve()) not in saved_policy["writable_paths"]
     assert str((fake_home / ".gemini").resolve()) not in saved_policy["writable_paths"]
     assert str((fake_home / ".gemini").resolve()) not in saved_policy["readonly_paths"]
-    assert str((host_gemini_cli / "antigravity-oauth-token").resolve()) in saved_policy["readonly_paths"]
-    assert str((host_gemini_cli / "settings.json").resolve()) not in saved_policy["readonly_paths"]
-    assert str(scratch_dir.resolve()) in saved_policy["writable_paths"]
     assert stat.S_IMODE(scratch_dir.stat().st_mode) == 0o700
     assert stat.S_IMODE(policy_file.stat().st_mode) == 0o600
-    assert sorted(p.name for p in iso_cli.iterdir()) == ["antigravity-oauth-token", "installation_id", "settings.json"]
-    assert json.loads((iso_cli / "settings.json").read_text(encoding="utf-8")) == {
-        "enableTerminalSandbox": False,
-        "toolPermission": "always-proceed",
-    }
-    assert (iso_cli / "antigravity-oauth-token").is_symlink()
-    assert (iso_cli / "antigravity-oauth-token").resolve() == (host_gemini_cli / "antigravity-oauth-token").resolve()
-    assert sorted(p.name for p in iso_config.iterdir()) == ["ergora-readonly-tools-hook.py", "hooks.json"]
-    assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in iso_config.iterdir())
+    assert (iso_cli / "antigravity-oauth-token").read_bytes() == b"tok-secret\n"
+    assert not (iso_cli / "antigravity-oauth-token").is_symlink()
+    assert stat.S_IMODE((iso_cli / "antigravity-oauth-token").stat().st_mode) == 0o400
     assert "PreToolUse" in json.loads((iso_config / "hooks.json").read_text(encoding="utf-8"))[
-        "ergora-readonly-tools-allowlist"
+        "ergora-task-mcp-allowlist"
     ]
     assert sorted(p.name for p in proto_ok.iterdir()) == ["landlock-readonly.json"]
-    shutil.rmtree(scratch_dir, ignore_errors=True)
+    adapter.cleanup_invocation(req_ok)
+    assert not scratch_dir.exists()
 
-    # Reject symlinked cwd, workspace/protocol bidirectional overlap, ws == HOME, PATH-hijack bare exe, and workspace hooks/settings.
-    ws_link = tmp_path / "ws-link"
-    ws_link.symlink_to(ws)
+    # Reject symlinked cwd, non-empty cwd, cwd/protocol bidirectional overlap, cwd == HOME, non-exec exe, TMPDIR overlap, FIFO auth.
+    cwd_link = tmp_path / "cwd-link"
+    cwd_link.symlink_to(cwd)
     proto_link = tmp_path / "proto-link"
     proto_link.mkdir()
     with pytest.raises(ValueError, match="non-symlink directory"):
-        adapter.command(Invocation("reviewer", "Inspect.", ws_link, proto_link, 30, None, mode="readonly-tools"))
+        adapter.command(Invocation("reviewer", "Inspect.", cwd_link, proto_link, 30, None, mode="task-mcp", task_mcp=_minimal_task_mcp_server(scope_dir, "l1")))
     assert list(proto_link.iterdir()) == []
 
-    proto_in_ws = ws / "nested-proto"
-    proto_in_ws.mkdir()
-    with pytest.raises(ValueError, match="must not overlap with the protocol directory"):
-        adapter.command(Invocation("reviewer", "Inspect.", ws, proto_in_ws, 30, None, mode="readonly-tools"))
-    proto_in_ws.rmdir()
+    nonempty_cwd = tmp_path / "nonempty-cwd"
+    nonempty_cwd.mkdir()
+    (nonempty_cwd / "stray.txt").write_text("x", encoding="utf-8")
+    proto_nonempty = tmp_path / "proto-nonempty"
+    proto_nonempty.mkdir()
+    with pytest.raises(ValueError, match="empty isolated working directory"):
+        adapter.command(Invocation("reviewer", "Inspect.", nonempty_cwd, proto_nonempty, 30, None, mode="task-mcp", task_mcp=_minimal_task_mcp_server(scope_dir, "ne1")))
 
-    ws_in_proto = tmp_path / "proto-parent" / "ws-inside"
-    ws_in_proto.mkdir(parents=True)
+    proto_in_cwd = cwd / "nested-proto"
+    proto_in_cwd.mkdir()
+    with pytest.raises(ValueError, match="must not overlap with the protocol directory"):
+        adapter.command(Invocation("reviewer", "Inspect.", cwd, proto_in_cwd, 30, None, mode="task-mcp", task_mcp=_minimal_task_mcp_server(scope_dir, "ov1")))
+    proto_in_cwd.rmdir()
+
+    cwd_in_proto = tmp_path / "proto-parent" / "cwd-inside"
+    cwd_in_proto.mkdir(parents=True)
     with pytest.raises(ValueError, match="must not overlap with the protocol directory"):
         adapter.command(
-            Invocation("reviewer", "Inspect.", ws_in_proto, ws_in_proto.parent, 30, None, mode="readonly-tools")
+            Invocation("reviewer", "Inspect.", cwd_in_proto, cwd_in_proto.parent, 30, None, mode="task-mcp", task_mcp=_minimal_task_mcp_server(scope_dir, "ov2"))
         )
 
     proto_home = tmp_path / "proto-home"
     proto_home.mkdir()
     with pytest.raises(ValueError, match="user home directory"):
-        adapter.command(Invocation("reviewer", "Inspect.", fake_home, proto_home, 30, None, mode="readonly-tools"))
+        adapter.command(Invocation("reviewer", "Inspect.", fake_home, proto_home, 30, None, mode="task-mcp", task_mcp=_minimal_task_mcp_server(scope_dir, "h1")))
     assert list(proto_home.iterdir()) == []
 
-    # Reject bare executable resolving inside untrusted workspace (e.g. PATH containing workspace or '.').
-    ws_rogue_agy = ws / "rogue-agy"
-    ws_rogue_agy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    ws_rogue_agy.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{ws}:{os.environ.get('PATH', '')}")
-    bare_adapter = agent_backends.for_binding({"tool": "antigravity-cli", "executable": "rogue-agy"})
-    proto_bare = tmp_path / "proto-bare"
-    proto_bare.mkdir()
-    with pytest.raises(ValueError, match="bare executable resolved inside the workspace"):
-        bare_adapter.command(Invocation("reviewer", "Inspect.", ws, proto_bare, 30, None, mode="readonly-tools"))
-    ws_rogue_agy.unlink()
-
-    for rel in (
-        ".agents/config.json",
-        ".agents/hooks.json",
-        ".agents/plugins.txt",
-        ".agents/agents.txt",
-        ".agents/sidecars",
-        ".agent/plugins.json",
-        ".agent/skills.txt",
-        "_agents/mcp_config.json",
-        ".gemini/config.json",
-        ".gemini/plugins.txt",
-        ".gemini/settings.json",
-        ".gemini/antigravity-cli",
-    ):
-        bad_ws = tmp_path / f"bad-{rel.replace('/', '-')}"
-        target = bad_ws / rel
-        target.parent.mkdir(parents=True)
-        target.write_text("{}\n", encoding="utf-8")
-        proto_hook = tmp_path / f"proto-{rel.replace('/', '-')}"
-        proto_hook.mkdir()
-        with pytest.raises(ValueError, match="active workspace customization entry"):
-            adapter.command(Invocation("reviewer", "Inspect.", bad_ws, proto_hook, 30, None, mode="readonly-tools"))
-        assert list(proto_hook.iterdir()) == []
-
-    # Reject non-executable file and expand ~/... executable paths cleanly without joining into workspace.
+    # Reject non-executable file and expand ~/... executable paths cleanly without joining into cwd.
     non_exec = tmp_path / "non-exec-agy"
     non_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     non_exec.chmod(0o644)
@@ -706,7 +694,7 @@ def test_antigravity_readonly_tools_contract_settings_and_fail_closed_guards(tmp
     proto_non_exec.mkdir()
     with pytest.raises(ValueError, match="existing executable file"):
         agent_backends.for_binding({"tool": "antigravity-cli", "executable": str(non_exec)}).command(
-            Invocation("reviewer", "Inspect.", ws, proto_non_exec, 30, None, mode="readonly-tools")
+            Invocation("reviewer", "Inspect.", cwd, proto_non_exec, 30, None, mode="task-mcp", task_mcp=_minimal_task_mcp_server(scope_dir, "nx1"))
         )
     home_bin = fake_home / "bin"
     home_bin.mkdir()
@@ -717,7 +705,7 @@ def test_antigravity_readonly_tools_contract_settings_and_fail_closed_guards(tmp
     tilde_adapter = agent_backends.for_binding({"tool": "antigravity-cli", "executable": "~/bin/fake-agy"})
     proto_tilde = tmp_path / "proto-tilde"
     proto_tilde.mkdir()
-    tilde_req = Invocation("reviewer", "Inspect.", ws, proto_tilde, 30, None, mode="readonly-tools")
+    tilde_req = Invocation("reviewer", "Inspect.", cwd, proto_tilde, 30, None, mode="task-mcp", task_mcp=_minimal_task_mcp_server(scope_dir, "t1"))
     tilde_argv, _ = tilde_adapter.command(tilde_req)
     assert str(tilde_exe.resolve()) in tilde_argv
     tilde_adapter.cleanup_invocation(tilde_req)
@@ -731,17 +719,8 @@ def test_antigravity_readonly_tools_contract_settings_and_fail_closed_guards(tmp
         tmp_ctx.setenv("TMPDIR", str(state_runs))
         tmp_ctx.setattr(tempfile, "tempdir", None)
         with pytest.raises(ValueError, match="must not overlap with the protocol directory"):
-            adapter.command(Invocation("reviewer", "Inspect.", ws, proto_in_runs, 30, None, mode="readonly-tools"))
+            adapter.command(Invocation("reviewer", "Inspect.", cwd, proto_in_runs, 30, None, mode="task-mcp", task_mcp=_minimal_task_mcp_server(scope_dir, "tmp1")))
     assert list(proto_in_runs.iterdir()) == []
-
-    # Symlinked .agents directory in workspace also fails closed.
-    sym_ws = tmp_path / "sym-agents-ws"
-    sym_ws.mkdir()
-    (sym_ws / ".agents").symlink_to(tmp_path)
-    proto_sym = tmp_path / "proto-sym"
-    proto_sym.mkdir()
-    with pytest.raises(ValueError, match="symlink workspace customization path"):
-        adapter.command(Invocation("reviewer", "Inspect.", sym_ws, proto_sym, 30, None, mode="readonly-tools"))
 
     # FIFO auth file in host ~/.gemini fails closed immediately without blocking.
     fifo_home = tmp_path / "fifo-home"
@@ -752,12 +731,12 @@ def test_antigravity_readonly_tools_contract_settings_and_fail_closed_guards(tmp
     proto_fifo = tmp_path / "proto-fifo"
     proto_fifo.mkdir()
     with pytest.raises(ValueError, match="invalid auth file"):
-        adapter.command(Invocation("reviewer", "Inspect.", ws, proto_fifo, 30, None, mode="readonly-tools"))
+        adapter.command(Invocation("reviewer", "Inspect.", cwd, proto_fifo, 30, None, mode="task-mcp", task_mcp=_minimal_task_mcp_server(scope_dir, "f1")))
     assert list(proto_fifo.iterdir()) == []
 
 
-@pytest.mark.parametrize("mode", ["readonly-tools", "task-mcp"])
-def test_antigravity_isolated_stream_audit_allows_readonly_and_rejects_disallowed(tmp_path, mode):
+def test_antigravity_isolated_stream_audit_allows_task_mcp_and_rejects_disallowed(tmp_path):
+    mode = "task-mcp"
     adapter = agent_backends.for_binding({"tool": "antigravity-cli"})
     ws = tmp_path / "ws"
     ws.mkdir()
@@ -774,8 +753,8 @@ def test_antigravity_isolated_stream_audit_allows_readonly_and_rejects_disallowe
     init_ev = {"event": "init", "conversation_id": "cid-1", "init": {"cwd": str(ws), "agent": "ergora-task-mcp"}}
     ok_res = {"event": "result", "conversation_id": "cid-1", "result": {"conversation_id": "cid-1", "status": "SUCCESS", "num_turns": 1, "response": "ok"}}
 
-    # Valid read-only tool calls pass.
-    allowed = ["read_file"] if mode == "readonly-tools" else ["mcp_ergora_task_list", "mcp_ergora_task_read", "finish"]
+    # Valid task-mcp tool calls pass.
+    allowed = ["mcp_ergora_task_list", "mcp_ergora_task_read", "finish"]
     valid_out = write_stream(
         "out-valid",
         [
@@ -892,229 +871,19 @@ def test_antigravity_result_attributes_unresolved_active_tool_to_step_update():
     assert tracker.last_stream_error_event == "step_update"
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Antigravity restricted modes require Linux or WSL2")
-def test_readonly_evidence_files_reject_unsupported_modes_and_unsafe_names(tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        landlock, "probe_landlock",
-        lambda: landlock.LandlockProbe(True, 1, "linux", "x86_64", 0x1FFF, "simulated abi v1"),
-    )
-    cwd = tmp_path / "repo"
-    cwd.mkdir()
-    output = tmp_path / "output"
-    manifest = ("manifest.json", b"{}")
-    for backend, mode in (("codex", "text-only"), ("antigravity-cli", "native"), ("antigravity-cli", "text-only")):
-        with pytest.raises(ValueError, match="require antigravity-cli in readonly-tools mode"):
-            agents.invoke({"tool": backend}, "reviewer", "Inspect.", cwd, output, 10,
-                          mode=mode, readonly_evidence_files=(manifest,))
-
-    for files, error in (
-        ((("segment.txt", b"body"),), "require manifest.json"),
-        ((manifest, manifest), "filenames must be unique"),
-        ((manifest, ("../outside.txt", b"body")), "ordinary filename"),
-        ((manifest, ("fake\\segment.txt", b"body")), "ordinary filename"),
-    ):
-        with pytest.raises(ValueError, match=error):
-            agents.invoke({"tool": "antigravity-cli"}, "reviewer", "Inspect.", cwd, output, 10,
-                          mode="readonly-tools", readonly_evidence_files=files)
-    assert list(tmp_path.iterdir()) == [cwd]
-
-
 @pytest.mark.skipif(
     sys.platform != "linux" or not landlock.probe_landlock().supported,
     reason="Requires Linux kernel with Landlock LSM",
 )
-def test_antigravity_readonly_evidence_uses_sealed_sibling_and_preserves_frozen_prompt(tmp_path, monkeypatch):
-    home = tmp_path / "source-home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    cwd = tmp_path / "repo"
-    cwd.mkdir()
-    (cwd / "source.txt").write_bytes(b"registered workspace")
-    decoy = tmp_path / "outside.txt"
-    decoy.write_bytes(b"outside evidence grant")
-    fake_agy = tmp_path / "read-evidence"
-    fake_agy.write_text(
-        f"#!{sys.executable}\n"
-        "import json, os, re, sys\n"
-        "from pathlib import Path\n"
-        "content = json.loads(sys.stdin.readline())['message']['content']\n"
-        "notice, _, prompt = content.partition('\\n\\n')\n"
-        "assert prompt == 'Inspect. 证据。'\n"
-        "match = re.search(r'with read_file at (.+?)\\. Use it', notice)\n"
-        "manifest = Path(json.loads(match[1]))\n"
-        "evidence = manifest.parent\n"
-        "runtime = Path.home().parent\n"
-        "assert runtime.name == 'runtime' and evidence.name == 'evidence' and runtime.parent == evidence.parent\n"
-        "assert (evidence.stat().st_mode & 0o777) == 0o500\n"
-        "item = evidence / json.loads(manifest.read_bytes())['file']\n"
-        "assert (item.stat().st_mode & 0o777) == 0o444\n"
-        "assert item.read_bytes() == '原证据\\r\\n'.encode()\n"
-        "assert (Path.cwd() / 'source.txt').read_bytes() == b'registered workspace'\n"
-        "assert os.environ['TMPDIR'] == str(runtime / 'tmp')\n"
-        "def denied(action):\n"
-        "    try:\n"
-        "        action()\n"
-        "    except PermissionError:\n"
-        "        return True\n"
-        "    return False\n"
-        "assert denied(lambda: item.write_bytes(b'overwrite'))\n"
-        "assert denied(lambda: (evidence / 'new').write_bytes(b'new'))\n"
-        "assert denied(lambda: (evidence.parent / 'new').write_bytes(b'new'))\n"
-        f"assert denied(lambda: Path({str(decoy)!r}).read_bytes())\n"
-        "cid = 'sealed-evidence-test'\n"
-        "print(json.dumps({'event':'init','conversation_id':cid,'init':{'cwd':str(Path.cwd())}}))\n"
-        "print(json.dumps({'event':'step_update','step_update':{'conversation_id':cid,'step_type':'tool','tool_name':'read_file','state':'DONE'}}))\n"
-        "print(json.dumps({'event':'result','result':{'conversation_id':cid,'status':'SUCCESS','num_turns':1,'response':'verified'}}))\n",
-        encoding="utf-8",
-    )
-    fake_agy.chmod(0o700)
-    binding = {"tool": "antigravity-cli", "executable": str(fake_agy)}
-    output = tmp_path / "output"
-    prompt = "Inspect. 证据。"
-    files = (("manifest.json", b'{"file":"segment.txt"}'), ("segment.txt", "原证据\r\n".encode()))
-    result = agents.invoke(binding, "reviewer", prompt, cwd, output, 10,
-                           mode="readonly-tools", readonly_evidence_files=files)
-    assert result["status"] == "succeeded", (output / "stderr.txt").read_text()
-    protocol = output.with_name("output.protocol")
-    policy = json.loads((protocol / "landlock-readonly.json").read_text())
-    runtime = Path(policy["workspace"])
-    evidence = runtime.with_name("evidence")
-    assert not runtime.parent.exists()
-    assert str(evidence) in policy["readonly_paths"] and str(runtime) in policy["writable_paths"]
-    assert str(runtime.parent) not in policy["writable_paths"]
-    assert (protocol / "prompt.txt").read_bytes() == prompt.encode()
-    assert not (protocol / "segment.txt").exists()
-    assert decoy.read_bytes() == b"outside evidence grant"
+def test_antigravity_task_mcp_kernel_enforces_isolation_and_hook_allowlist(tmp_path, monkeypatch):
+    from ergora._paths import IMPORT_ROOT
 
+    build = landlock.build_policy
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Antigravity readonly-tools requires Linux or WSL2")
-def test_antigravity_readonly_evidence_cleanup_recovers_only_its_original_scratch(tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        landlock, "probe_landlock",
-        lambda: landlock.LandlockProbe(True, 1, "linux", "x86_64", 0x1FFF, "simulated abi v1"),
-    )
-    host_home = tmp_path / "home"
-    host_home.mkdir()
-    monkeypatch.setenv("HOME", str(host_home))
-    cwd = tmp_path / "checkout"
-    cwd.mkdir()
-    protocol = tmp_path / "protocol"
-    foreign_protocol = tmp_path / "foreign-protocol"
-    ordinary_protocol = tmp_path / "ordinary-protocol"
-    protocol.mkdir()
-    foreign_protocol.mkdir()
-    ordinary_protocol.mkdir()
-    binding = {"tool": "antigravity-cli", "executable": sys.executable}
-    files = (("manifest.json", b"{}"),)
-    request = Invocation("reviewer", "Inspect.", cwd, protocol, 10, None,
-                         mode="readonly-tools", readonly_evidence_files=files)
-    foreign_request = Invocation("reviewer", "Inspect.", cwd, foreign_protocol, 10, None,
-                                 mode="readonly-tools", readonly_evidence_files=files)
-    ordinary_request = Invocation("reviewer", "Inspect.", cwd, ordinary_protocol, 10, None, mode="readonly-tools")
-    original = agent_backends.for_binding(binding)
-    recovered = agent_backends.for_binding(binding)
-    policy_path = protocol / "landlock-readonly.json"
-    stage_evidence = antigravity._stage_readonly_evidence
+    def with_source_root(mode, *, extra_readonly_paths, **options):
+        return build(mode, extra_readonly_paths=[*extra_readonly_paths, IMPORT_ROOT], **options)
 
-    def stage_after_publishing_cleanup_locator(evidence, staged_files):
-        saved_runtime = Path(json.loads(policy_path.read_bytes())["workspace"])
-        assert saved_runtime.parent == evidence.parent
-        stage_evidence(evidence, staged_files)
-
-    with monkeypatch.context() as staging:
-        staging.setattr(antigravity, "_stage_readonly_evidence", stage_after_publishing_cleanup_locator)
-        original.command(request)
-    original.command(foreign_request)
-    original.command(ordinary_request)
-    original_bytes = policy_path.read_bytes()
-    owned = Path(json.loads(original_bytes)["workspace"]).parent
-    foreign_bytes = (foreign_protocol / "landlock-readonly.json").read_bytes()
-    foreign = Path(json.loads(foreign_bytes)["workspace"]).parent
-    ordinary_bytes = (ordinary_protocol / "landlock-readonly.json").read_bytes()
-    ordinary = Path(json.loads(ordinary_bytes)["workspace"])
-    outside = tmp_path / owned.name
-    outside.mkdir()
-    (outside / "runtime").mkdir()
-    try:
-        for unowned in (ordinary_bytes, foreign_bytes, json.dumps({"workspace": str(foreign)}).encode(),
-                        json.dumps({"workspace": str(outside / "runtime")}).encode()):
-            policy_path.write_bytes(unowned)
-            recovered.cleanup_invocation(request)
-            assert (foreign / "evidence" / "manifest.json").read_bytes() == b"{}"
-            assert owned.exists() and outside.exists() and ordinary.exists()
-        policy_path.write_bytes(original_bytes)
-        recovered.cleanup_invocation(request)
-        assert not owned.exists()
-        assert foreign.exists() and outside.exists() and ordinary.exists()
-    finally:
-        policy_path.write_bytes(original_bytes)
-        original.cleanup_invocation(request)
-        original.cleanup_invocation(foreign_request)
-        original.cleanup_invocation(ordinary_request)
-    assert not foreign.exists()
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="Antigravity readonly-tools requires Linux or WSL2")
-def test_antigravity_ordinary_readonly_cleanup_preserves_sibling_evidence_scratch(tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        landlock, "probe_landlock",
-        lambda: landlock.LandlockProbe(True, 1, "linux", "x86_64", 0x1FFF, "simulated abi v1"),
-    )
-    host_home = tmp_path / "home"
-    host_home.mkdir()
-    monkeypatch.setenv("HOME", str(host_home))
-    cwd = tmp_path / "checkout"
-    cwd.mkdir()
-    evidence_protocol = tmp_path / "evidence-protocol"
-    ordinary_protocol = tmp_path / "ordinary-protocol"
-    evidence_protocol.mkdir()
-    ordinary_protocol.mkdir()
-    binding = {"tool": "antigravity-cli", "executable": sys.executable}
-    evidence_request = Invocation(
-        "reviewer", "Inspect.", cwd, evidence_protocol, 10, None,
-        mode="readonly-tools", readonly_evidence_files=(("manifest.json", b"{}"),),
-    )
-    ordinary_request = Invocation(
-        "reviewer", "Inspect.", cwd, ordinary_protocol, 10, None, mode="readonly-tools",
-    )
-    original = agent_backends.for_binding(binding)
-    recovered = agent_backends.for_binding(binding)
-    original.command(evidence_request)
-    original.command(ordinary_request)
-    evidence_policy = evidence_protocol / "landlock-readonly.json"
-    ordinary_policy = ordinary_protocol / "landlock-readonly.json"
-    evidence_bytes = evidence_policy.read_bytes()
-    ordinary_bytes = ordinary_policy.read_bytes()
-    owned = Path(json.loads(evidence_bytes)["workspace"]).parent
-    ordinary = Path(json.loads(ordinary_bytes)["workspace"])
-    try:
-        for tampered in (
-            evidence_bytes,
-            json.dumps({"workspace": str(owned / "runtime")}).encode("utf-8"),
-            json.dumps({"workspace": str(owned)}).encode("utf-8"),
-            json.dumps({"workspace": str(owned / "evidence")}).encode("utf-8"),
-        ):
-            ordinary_policy.write_bytes(tampered)
-            recovered.cleanup_invocation(ordinary_request)
-            assert (owned / "evidence" / "manifest.json").read_bytes() == b"{}"
-            assert (owned / "runtime").exists()
-            assert owned.exists() and ordinary.exists()
-        ordinary_policy.write_bytes(ordinary_bytes)
-        recovered.cleanup_invocation(ordinary_request)
-        assert not ordinary.exists()
-        assert owned.exists() and (owned / "evidence" / "manifest.json").read_bytes() == b"{}"
-    finally:
-        ordinary_policy.write_bytes(ordinary_bytes)
-        original.cleanup_invocation(ordinary_request)
-        original.cleanup_invocation(evidence_request)
-    assert not owned.exists()
-
-
-@pytest.mark.skipif(
-    sys.platform != "linux" or not landlock.probe_landlock().supported,
-    reason="Requires Linux kernel with Landlock LSM",
-)
-def test_antigravity_readonly_tools_kernel_enforces_readonly_workspace_and_allows_reads(tmp_path, monkeypatch):
+    monkeypatch.setattr(landlock, "build_policy", with_source_root)
     fake_home = tmp_path / "host-home"
     host_gemini = fake_home / ".gemini" / "antigravity-cli"
     host_gemini.mkdir(parents=True)
@@ -1130,15 +899,10 @@ def test_antigravity_readonly_tools_kernel_enforces_readonly_workspace_and_allow
     monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "parent-csrf-secret")
     monkeypatch.setenv("ERGORA_A2A_PEER_TOKEN", "parent-a2a-secret")
 
-    ws = tmp_path / "repo"
-    ws.mkdir()
-    (ws / "hello.txt").write_text("KERNEL_READ_OK\n", encoding="utf-8")
-    # Decoy modules inside untrusted workspace must never hijack pre-Landlock Python startup.
-    (ws / "ctypes.py").write_text("raise RuntimeError('HIJACKED_CTYPES')\n", encoding="utf-8")
-    decoy_pkg = ws / "ergora" / "runtime"
-    decoy_pkg.mkdir(parents=True)
-    (decoy_pkg / "landlock.py").write_text("raise RuntimeError('HIJACKED_LANDLOCK')\n", encoding="utf-8")
-
+    cwd = tmp_path / "empty-cwd"
+    cwd.mkdir()
+    scope_dir = tmp_path / "scopes"
+    scope_dir.mkdir()
     sibling_secret = tmp_path / "sibling-secret.txt"
     sibling_secret.write_text("SIBLING_SECRET\n", encoding="utf-8")
     fake_agy = tmp_path / "fake-agy.py"
@@ -1149,20 +913,18 @@ def test_antigravity_readonly_tools_kernel_enforces_readonly_workspace_and_allow
         "payload = json.loads(sys.stdin.readline())\n"
         "cwd = Path.cwd()\n"
         "hook_file = Path.home() / '.gemini' / 'config' / 'hooks.json'\n"
-        "hook = json.loads(hook_file.read_text())['ergora-readonly-tools-allowlist']['PreToolUse'][0]\n"
+        "hook = json.loads(hook_file.read_text())['ergora-task-mcp-allowlist']['PreToolUse'][0]\n"
         "assert hook['matcher'] == '*'\n"
         "hook_argv = shlex.split(hook['hooks'][0]['command'])\n"
         "def gate(tool_call):\n"
         "    raw = json.dumps({'hookEventName': 'PreToolUse', 'toolCall': tool_call})\n"
         "    result = subprocess.check_output(hook_argv, input=raw, text=True, timeout=5)\n"
         "    return json.loads(result)['decision']\n"
-        "assert gate({'name': 'read_file'}) == gate({'name': 'finish'}) == 'allow'\n"
-        "for name in ('invoke_subagent', 'define_subagent', 'run_workflow', 'schedule', 'run_command',\n"
-        "             'edit_file', 'write_file', 'search_web', 'mcp__other__read_file', ' read_file', 'READ_FILE'):\n"
+        "assert gate({'name': 'mcp_ergora_task_list'}) == gate({'name': 'mcp_ergora_task_read'}) == gate({'name': 'finish'}) == 'allow'\n"
+        "for name in ('read_file', 'invoke_subagent', 'define_subagent', 'run_workflow', 'schedule', 'run_command',\n"
+        "             'edit_file', 'write_file', 'search_web', 'mcp__other__read_file', ' mcp_ergora_task_list'):\n"
         "    assert gate({'name': name}) == 'deny', name\n"
         "assert gate({'name': 42}) == gate(None) == 'deny'\n"
-        "content = (cwd / 'hello.txt').read_text(encoding='utf-8').strip()\n"
-        "cat_out = subprocess.check_output(['cat', 'hello.txt'], text=True).strip()\n"
         "with tempfile.NamedTemporaryFile('w', delete=True) as handle:\n"
         "    handle.write('scratch-ok')\n"
         "    tmp_ok = True\n"
@@ -1181,13 +943,13 @@ def test_antigravity_readonly_tools_kernel_enforces_readonly_workspace_and_allow
         "iso_tok = (Path(os.environ['HOME']) / '.gemini' / 'antigravity-cli' / 'antigravity-oauth-token').read_text(encoding='utf-8').strip()\n"
         "env_tmp_aligned = os.environ['TMPDIR'] == os.environ['TMP'] == os.environ['TEMP']\n"
         "leaked_env = [k for k in os.environ if k.startswith('ANTIGRAVITY_') or k == 'ERGORA_A2A_PEER_TOKEN']\n"
-        "cid = 'cid-ro-kernel'\n"
-        "print(json.dumps({'event': 'init', 'conversation_id': cid, 'init': {'cwd': str(cwd)}}))\n"
-        "print(json.dumps({'event': 'step_update', 'conversation_id': cid, 'step_update': {'conversation_id': cid, 'step_type': 'tool', 'tool_name': 'read_file', 'tool_info': {'name': 'read_file'}, 'state': 'DONE'}}))\n"
+        "cid = 'cid-mcp-kernel'\n"
+        "print(json.dumps({'event': 'init', 'conversation_id': cid, 'init': {'cwd': str(cwd), 'agent': 'ergora-task-mcp'}}))\n"
+        "print(json.dumps({'event': 'step_update', 'conversation_id': cid, 'step_update': {'conversation_id': cid, 'step_type': 'tool', 'tool_name': 'mcp_ergora_task_list', 'tool_info': {'name': 'mcp_ergora_task_list'}, 'state': 'DONE'}}))\n"
         "if 'TRIGGER_SUBAGENT' in payload['message']['content']:\n"
         "    print(json.dumps({'event': 'step_update', 'conversation_id': cid, 'step_update': {'conversation_id': cid, 'step_type': 'subagent', 'tool_name': 'invoke_subagent', 'subagent_info': {'subagents': []}, 'state': 'ERROR'}}), flush=True)\n"
         "    time.sleep(30)\n"
-        "print(json.dumps({'event': 'result', 'conversation_id': cid, 'result': {'conversation_id': cid, 'status': 'SUCCESS', 'num_turns': 1, 'response': json.dumps({'content': content, 'cat': cat_out, 'tmp_ok': tmp_ok, 'write_denied': write_denied, 'host_gemini_denied': host_gemini_denied, 'host_tok_write_denied': host_tok_write_denied, 'host_settings_read_denied': host_settings_read_denied, 'host_secret_denied': host_secret_denied, 'sibling_denied': sibling_denied, 'iso_tok': iso_tok, 'env_tmp_aligned': env_tmp_aligned, 'leaked_env': leaked_env})}}))\n",
+        "print(json.dumps({'event': 'result', 'conversation_id': cid, 'result': {'conversation_id': cid, 'status': 'SUCCESS', 'num_turns': 1, 'response': json.dumps({'tmp_ok': tmp_ok, 'write_denied': write_denied, 'host_gemini_denied': host_gemini_denied, 'host_tok_write_denied': host_tok_write_denied, 'host_settings_read_denied': host_settings_read_denied, 'host_secret_denied': host_secret_denied, 'sibling_denied': sibling_denied, 'iso_tok': iso_tok, 'env_tmp_aligned': env_tmp_aligned, 'leaked_env': leaked_env})}}))\n",
         encoding="utf-8",
     )
     fake_agy.chmod(0o755)
@@ -1196,25 +958,24 @@ def test_antigravity_readonly_tools_kernel_enforces_readonly_workspace_and_allow
     doc = agents.invoke(
         {"tool": "antigravity-cli", "executable": str(fake_agy), "effort": "low"},
         "reviewer",
-        "Inspect hello.txt safely.",
-        ws,
+        "Inspect frozen task safely.",
+        cwd,
         out_ok,
         30,
-        mode="readonly-tools",
+        mode="task-mcp",
+        task_mcp=_minimal_task_mcp_server(scope_dir, "k-ok"),
     )
     assert doc["status"] == "succeeded", doc
-    assert not (ws / "evil.txt").exists()
+    assert not (cwd / "evil.txt").exists()
     assert not (host_gemini / "poison.json").exists()
-    assert sorted(p.name for p in ws.iterdir()) == ["ctypes.py", "ergora", "hello.txt"]
+    assert list(cwd.iterdir()) == []
     proto_ok = out_ok.with_name(out_ok.name + ".protocol")
     assert all(not p.is_symlink() and p.name != "antigravity-oauth-token" for p in proto_ok.rglob("*"))
     saved_ok = json.loads((proto_ok / "landlock-readonly.json").read_text(encoding="utf-8"))
-    assert not Path(saved_ok["workspace"]).exists()
+    assert not Path(saved_ok["workspace"]).parent.exists()
     events = [json.loads(line) for line in (out_ok / "stdout.txt").read_text(encoding="utf-8").splitlines() if line.strip()]
     summary = json.loads(events[-1]["result"]["response"])
     assert summary == {
-        "content": "KERNEL_READ_OK",
-        "cat": "KERNEL_READ_OK",
         "tmp_ok": True,
         "write_denied": True,
         "host_gemini_denied": True,
@@ -1232,28 +993,37 @@ def test_antigravity_readonly_tools_kernel_enforces_readonly_workspace_and_allow
         {"tool": "antigravity-cli", "executable": str(fake_agy), "effort": "low"},
         "reviewer",
         "TRIGGER_SUBAGENT",
-        ws,
+        cwd,
         out_bad,
         30,
-        mode="readonly-tools",
+        mode="task-mcp",
+        task_mcp=_minimal_task_mcp_server(scope_dir, "k-bad"),
         inactivity_timeout=3,
     )
     assert rejected["status"] == "failed"
     assert "disallowed step: subagent" in rejected["error"]
     assert rejected["returncode"] != 0
     assert rejected["stage_timing"]["events"]["terminal_event"] is None
-    assert not (ws / "evil.txt").exists()
+    assert not (cwd / "evil.txt").exists()
     proto_bad = out_bad.with_name(out_bad.name + ".protocol")
     assert all(not p.is_symlink() and p.name != "antigravity-oauth-token" for p in proto_bad.rglob("*"))
     saved_bad = json.loads((proto_bad / "landlock-readonly.json").read_text(encoding="utf-8"))
-    assert not Path(saved_bad["workspace"]).exists()
+    assert not Path(saved_bad["workspace"]).parent.exists()
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Antigravity readonly-tools requires Linux Landlock LSM")
-def test_antigravity_readonly_tools_host_cleanup_covers_failed_timeout_and_stop(tmp_path, monkeypatch):
+@pytest.mark.skipif(sys.platform != "linux", reason="Antigravity task-mcp requires Linux Landlock LSM")
+def test_antigravity_task_mcp_host_cleanup_covers_failed_timeout_and_stop(tmp_path, monkeypatch):
     if not landlock.probe_landlock().supported:
         pytest.skip("Linux Landlock LSM is unavailable in this kernel")
 
+    from ergora._paths import IMPORT_ROOT
+
+    build = landlock.build_policy
+
+    def with_source_root(mode, *, extra_readonly_paths, **options):
+        return build(mode, extra_readonly_paths=[*extra_readonly_paths, IMPORT_ROOT], **options)
+
+    monkeypatch.setattr(landlock, "build_policy", with_source_root)
     fake_home = tmp_path / "host-home"
     host_cli = fake_home / ".gemini" / "antigravity-cli"
     host_cli.mkdir(parents=True)
@@ -1272,9 +1042,10 @@ def test_antigravity_readonly_tools_host_cleanup_covers_failed_timeout_and_stop(
     monkeypatch.setenv("TMPDIR", str(custom_tmp))
     monkeypatch.setattr(tempfile, "tempdir", None)
 
-    ws = tmp_path / "workspace"
-    ws.mkdir()
-    (ws / "hello.txt").write_text("ok\n", encoding="utf-8")
+    cwd = tmp_path / "empty-cwd"
+    cwd.mkdir()
+    scope_dir = tmp_path / "scopes"
+    scope_dir.mkdir()
 
     fake_agy = tmp_path / "fake-agy-lifecycle"
     fake_agy.write_text(
@@ -1284,33 +1055,34 @@ def test_antigravity_readonly_tools_host_cleanup_covers_failed_timeout_and_stop(
         "payload = json.loads(sys.stdin.readline())\n"
         "mode = payload['message']['content'].split('\\n\\n', 1)[1]\n"
         "home = Path(os.environ['HOME'])\n"
+        "cache = home / '.gemini' / 'antigravity-cli' / 'cache'\n"
         "staged_token = home / '.gemini' / 'antigravity-cli' / 'antigravity-oauth-token'\n"
-        "assert staged_token.is_symlink() and staged_token.read_text(encoding='utf-8') == 'synthetic-oauth-token\\n'\n"
+        "assert not staged_token.is_symlink() and staged_token.read_text(encoding='utf-8') == 'synthetic-oauth-token\\n'\n"
         "if mode == 'FAIL':\n"
         "    sys.stderr.write('simulated crash\\n')\n"
         "    raise SystemExit(7)\n"
         "if mode == 'SUCCEED_ZERO_MODE':\n"
-        "    zero_dir = home / 'zero_sub'\n"
+        "    zero_dir = cache / 'zero_sub'\n"
         "    zero_dir.mkdir()\n"
         "    (zero_dir / 'leaf.txt').write_text('x', encoding='utf-8')\n"
         "    os.chmod(zero_dir, 0o000)\n"
         "    cid = 'c-zero'\n"
-        "    print(json.dumps({'event': 'init', 'conversation_id': cid, 'init': {'cwd': os.getcwd()}}))\n"
-        "    print(json.dumps({'event': 'step_update', 'conversation_id': cid, 'step_update': {'conversation_id': cid, 'step_type': 'tool', 'tool_name': 'read_file', 'tool_info': {'name': 'read_file'}, 'state': 'DONE'}}))\n"
+        "    print(json.dumps({'event': 'init', 'conversation_id': cid, 'init': {'cwd': os.getcwd(), 'agent': 'ergora-task-mcp'}}))\n"
+        "    print(json.dumps({'event': 'step_update', 'conversation_id': cid, 'step_update': {'conversation_id': cid, 'step_type': 'tool', 'tool_name': 'mcp_ergora_task_list', 'tool_info': {'name': 'mcp_ergora_task_list'}, 'state': 'DONE'}}))\n"
         "    print(json.dumps({'event': 'result', 'conversation_id': cid, 'result': {'conversation_id': cid, 'status': 'SUCCESS', 'num_turns': 1, 'response': 'ok'}}))\n"
         "    raise SystemExit(0)\n"
         "if mode in ('TIMEOUT', 'STOP'):\n"
-        "    zero_dir = home / 'zero_dir'\n"
+        "    zero_dir = cache / 'zero_dir'\n"
         "    zero_dir.mkdir(exist_ok=True)\n"
         "    (zero_dir / 'marker.txt').write_text('x', encoding='utf-8')\n"
         "    os.chmod(zero_dir, 0o000)\n"
-        "    ro_dir = home / 'ro_symlink_dir'\n"
+        "    ro_dir = cache / 'ro_symlink_dir'\n"
         "    ro_dir.mkdir(exist_ok=True)\n"
         f"    os.symlink({str(external_target)!r}, ro_dir / 'ext-link')\n"
         "    os.chmod(ro_dir, 0o500)\n"
         "    if mode == 'TIMEOUT':\n"
-        "        os.chmod(home.parent, 0o000)\n"
-        "    sys.stdout.write(json.dumps({'event': 'init', 'conversation_id': 'c1', 'init': {'cwd': os.getcwd()}}) + '\\n')\n"
+        "        os.chmod(cache, 0o000)\n"
+        "    sys.stdout.write(json.dumps({'event': 'init', 'conversation_id': 'c1', 'init': {'cwd': os.getcwd(), 'agent': 'ergora-task-mcp'}}) + '\\n')\n"
         "    sys.stdout.flush()\n"
         "    time.sleep(30)\n",
         encoding="utf-8",
@@ -1320,28 +1092,29 @@ def test_antigravity_readonly_tools_host_cleanup_covers_failed_timeout_and_stop(
 
     # 1. Success with a 0o000 subdirectory inside scratch cleans up without TypeError or turning succeeded into failed.
     out_ok = tmp_path / "run-ok-zero"
-    doc_ok = agents.invoke(binding, "reviewer", "SUCCEED_ZERO_MODE", ws, out_ok, 10, mode="readonly-tools")
+    doc_ok = agents.invoke(binding, "reviewer", "SUCCEED_ZERO_MODE", cwd, out_ok, 10,
+                           mode="task-mcp", task_mcp=_minimal_task_mcp_server(scope_dir, "lc-ok"))
     assert doc_ok["status"] == "succeeded", doc_ok
     saved_ok = json.loads((out_ok.with_name(out_ok.name + ".protocol") / "landlock-readonly.json").read_text(encoding="utf-8"))
-    assert not Path(saved_ok["workspace"]).exists()
+    assert not Path(saved_ok["workspace"]).parent.exists()
 
-    # 2. Non-zero exit failure cleans up scratch and staged antigravity-oauth-token link.
+    # 2. Non-zero exit failure cleans up scratch and staged antigravity-oauth-token copy.
     out_fail = tmp_path / "run-fail"
-    doc_fail = agents.invoke(binding, "reviewer", "FAIL", ws, out_fail, 10, mode="readonly-tools")
+    doc_fail = agents.invoke(binding, "reviewer", "FAIL", cwd, out_fail, 10,
+                             mode="task-mcp", task_mcp=_minimal_task_mcp_server(scope_dir, "lc-fail"))
     assert doc_fail["status"] == "failed"
     saved_fail = json.loads((out_fail.with_name(out_fail.name + ".protocol") / "landlock-readonly.json").read_text(encoding="utf-8"))
-    assert not Path(saved_fail["workspace"]).exists()
+    assert not Path(saved_fail["workspace"]).parent.exists()
 
-    # 3. Ordinary timeout with 0o000 scratch root, 0o000 subdir, and 0o500 dir containing external symlink
+    # 3. Ordinary timeout with 0o000 subdir and 0o500 dir containing external symlink
     #    cleans up scratch completely without mutating scratch.parent (custom_tmp) or external_target permissions.
-    for files in ((), (("manifest.json", b"{}"),)):
-        out_timeout = tmp_path / ("run-timeout-evidence" if files else "run-timeout")
-        doc_timeout = agents.invoke(binding, "reviewer", "TIMEOUT", ws, out_timeout, 1,
-                                    mode="readonly-tools", readonly_evidence_files=files)
-        assert doc_timeout["status"] == "timed_out"
-        policy = out_timeout.with_name(out_timeout.name + ".protocol") / "landlock-readonly.json"
-        runtime = Path(json.loads(policy.read_text(encoding="utf-8"))["workspace"])
-        assert not (runtime.parent if files else runtime).exists()
+    out_timeout = tmp_path / "run-timeout"
+    doc_timeout = agents.invoke(binding, "reviewer", "TIMEOUT", cwd, out_timeout, 1,
+                                mode="task-mcp", task_mcp=_minimal_task_mcp_server(scope_dir, "lc-to"))
+    assert doc_timeout["status"] == "timed_out"
+    policy = out_timeout.with_name(out_timeout.name + ".protocol") / "landlock-readonly.json"
+    runtime = Path(json.loads(policy.read_text(encoding="utf-8"))["workspace"])
+    assert not runtime.parent.exists()
     assert (custom_tmp.stat().st_mode & 0o7777) == 0o755
     assert external_target.read_text(encoding="utf-8") == "must-stay-intact\n"
     assert (external_target.stat().st_mode & 0o7777) == 0o600
@@ -1357,30 +1130,31 @@ def test_antigravity_readonly_tools_host_cleanup_covers_failed_timeout_and_stop(
         binding,
         "reviewer",
         "STOP",
-        ws,
+        cwd,
         out_stop,
         15,
-        mode="readonly-tools",
+        mode="task-mcp",
+        task_mcp=_minimal_task_mcp_server(scope_dir, "lc-stop"),
         supervised=True,
         on_start=_on_start,
         stop_requested=lambda: started["flag"],
     )
     assert doc_stop["status"] == "cancelled"
     saved_stop = json.loads((out_stop.with_name(out_stop.name + ".protocol") / "landlock-readonly.json").read_text(encoding="utf-8"))
-    assert not Path(saved_stop["workspace"]).exists()
+    assert not Path(saved_stop["workspace"]).parent.exists()
 
-    # 5. Pre-spawn STOP also removes staged evidence before the native process starts.
+    # 5. Pre-spawn STOP also removes staged scratch before the native process starts.
     out_prespawn = tmp_path / "run-prespawn-stop"
     doc_prespawn = agents.invoke(
         binding,
         "reviewer",
         "STOP",
-        ws,
+        cwd,
         out_prespawn,
         15,
-        mode="readonly-tools",
+        mode="task-mcp",
+        task_mcp=_minimal_task_mcp_server(scope_dir, "lc-pre"),
         stop_requested=lambda: True,
-        readonly_evidence_files=(("manifest.json", b"{}"),),
     )
     assert doc_prespawn["status"] == "cancelled"
     saved_prespawn = json.loads((out_prespawn.with_name(out_prespawn.name + ".protocol") / "landlock-readonly.json").read_text(encoding="utf-8"))
@@ -1444,3 +1218,154 @@ def test_antigravity_readonly_tools_host_cleanup_covers_failed_timeout_and_stop(
     antigravity._rmtree_readonly_scratch(kb_scratch)
     assert not kb_scratch.exists()
     monkeypatch.setattr(tempfile, "tempdir", None)
+
+
+def test_antigravity_checkpoint_step_allowed_in_task_mcp_only_without_tool_metadata(tmp_path):
+    ws = tmp_path / "ws"
+    proto = tmp_path / "proto"
+    ws.mkdir()
+    proto.mkdir()
+    cid = "cid-checkpoint-1"
+    payload = {"summary": "Reviewed", "decision": "approve", "artifacts": {"response": "Verified"}}
+    checkpoint_step = {
+        "conversation_id": cid,
+        "step_index": 230,
+        "state": "DONE",
+        "step_type": "checkpoint",
+        "duration_seconds": 60.6,
+        "usage": {
+            "input_tokens": 23007,
+            "output_tokens": 6830,
+            "cache_read_tokens": 502889,
+            "total_tokens": 29837,
+        },
+    }
+    init_ev = {"event": "init", "conversation_id": cid, "init": {"cwd": str(ws), "agent": "ergora-task-mcp"}}
+    read_ev = {
+        "event": "step_update",
+        "step_update": {
+            "conversation_id": cid,
+            "step_index": 229,
+            "state": "DONE",
+            "step_type": "tool",
+            "tool_name": "mcp_ergora_task_read",
+            "tool_info": {"name": "mcp_ergora_task_read"},
+        },
+    }
+    checkpoint_ev = {"event": "step_update", "step_update": checkpoint_step}
+    result_ev = {
+        "event": "result",
+        "conversation_id": cid,
+        "result": {
+            "conversation_id": cid,
+            "status": "SUCCESS",
+            "num_turns": 1,
+            "response": "Verified",
+            "structured_output": payload,
+        },
+    }
+
+    def write_stream(name: str, events: list[dict]) -> Path:
+        out = tmp_path / name
+        out.mkdir()
+        (out / "stdout.txt").write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+        return out
+
+    adapter = agent_backends.for_binding({"tool": "antigravity-cli"})
+    schema = agent_definitions.result_schema(["response"], review=True)
+    req_task_mcp = Invocation("reviewer", "Inspect.", ws, proto, 30, schema, mode="task-mcp")
+
+    # 1. Valid checkpoint step in task-mcp passes _terminal, read_result, and live stream tracker.
+    ok_events = [init_ev, read_ev, checkpoint_ev, result_ev]
+    ok_out = write_stream("out-checkpoint-ok", ok_events)
+    assert antigravity.AntigravityBackend._terminal(ok_out, req_task_mcp)["status"] == "SUCCESS"
+    assert adapter.read_result(ok_out, req_task_mcp) == payload
+    tracker = agents._StageTimingTracker("antigravity-cli", "task-mcp", task_tools=["list", "read"])
+    for event in ok_events:
+        tracker.on_output("stdout", (json.dumps(event) + "\n").encode("utf-8"), tracker.mono_start)
+    tracker.on_exit(tracker.mono_start)
+    assert tracker.disallowed_tool_error is None
+
+    # 2. checkpoint carrying tool_name or tool_info fails closed in task-mcp.
+    for label, extra in (
+        ("with-tool-name", {"tool_name": "mcp_ergora_task_read"}),
+        ("with-tool-info", {"tool_info": {"name": "mcp_ergora_task_read"}}),
+    ):
+        bad_out = write_stream(
+            f"out-checkpoint-{label}",
+            [init_ev, {"event": "step_update", "step_update": {**checkpoint_step, **extra}}, result_ev],
+        )
+        with pytest.raises(ValueError, match="non-tool step carried unexpected tool metadata"):
+            adapter.read_result(bad_out, req_task_mcp)
+
+    # 3. checkpoint remains forbidden in text-only mode.
+    req_text_only = Invocation("reviewer", "Inspect.", ws, proto, 30, schema, mode="text-only")
+    text_init = {"event": "init", "conversation_id": cid, "init": {"cwd": str(ws)}}
+    text_out = write_stream("out-checkpoint-text-only", [text_init, checkpoint_ev, result_ev])
+    with pytest.raises(ValueError, match="executed disallowed step: checkpoint"):
+        adapter.read_result(text_out, req_text_only)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Antigravity task-mcp requires Linux Landlock LSM")
+def test_antigravity_task_mcp_rejects_oversized_scope_response_limit(tmp_path, monkeypatch):
+    from ergora.agents import mcp as task_mcp
+    from ergora.identity import canonical_json_bytes, canonical_sha256
+
+    monkeypatch.setattr(
+        landlock,
+        "probe_landlock",
+        lambda: landlock.LandlockProbe(True, 1, "linux", "x86_64", 0x1FFF, "simulated abi v1"),
+    )
+    fake_home = tmp_path / "fake-home"
+    fake_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    fake_agy = tmp_path / "fake-agy"
+    fake_agy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_agy.chmod(0o755)
+
+    adapter = agent_backends.for_binding({"tool": "antigravity-cli", "executable": str(fake_agy)})
+    assert adapter.max_task_mcp_response_bytes() == 9_216
+
+    def make_server(run_id: str, limit: int | None) -> dict:
+        scope_path = tmp_path / f"{run_id}.scope.json"
+        doc = {
+            "schema_version": 1,
+            "kind": "task-mcp-scope",
+            "run_id": run_id,
+            "input_digest": "a" * 64,
+            "instance": "root/review",
+            "tools": ["list", "read"],
+            "files": {},
+        }
+        if limit is not None:
+            doc["max_response_bytes"] = limit
+        scope_path.write_bytes(canonical_json_bytes(doc))
+        return task_mcp.launch(
+            {**doc, "path": str(scope_path), "sha256": canonical_sha256(doc)},
+            tmp_path / f"{run_id}.mcp-native.jsonl",
+        )
+
+    cwd, proto_bad, proto_missing, proto_ok = (
+        tmp_path / "cwd", tmp_path / "proto-bad", tmp_path / "proto-missing", tmp_path / "proto-ok",
+    )
+    for directory in (cwd, proto_bad, proto_missing, proto_ok):
+        directory.mkdir()
+
+    with pytest.raises(ValueError, match="requires max_response_bytes within CLI truncation ceiling"):
+        adapter.command(
+            Invocation("reviewer", "Inspect.", cwd, proto_bad, 30, None, mode="task-mcp", task_mcp=make_server("1" * 32, 9_217))
+        )
+    assert list(proto_bad.iterdir()) == [] and list(cwd.iterdir()) == []
+
+    with pytest.raises(ValueError, match="requires max_response_bytes within CLI truncation ceiling"):
+        adapter.command(
+            Invocation("reviewer", "Inspect.", cwd, proto_missing, 30, None, mode="task-mcp", task_mcp=make_server("3" * 32, None))
+        )
+    assert list(proto_missing.iterdir()) == [] and list(cwd.iterdir()) == []
+
+    req_ok = Invocation("reviewer", "Inspect.", cwd, proto_ok, 30, None, mode="task-mcp", task_mcp=make_server("2" * 32, 9_216))
+    try:
+        adapter.command(req_ok)
+    finally:
+        adapter.cleanup_invocation(req_ok)
+

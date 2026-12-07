@@ -66,7 +66,7 @@ def test_empty_global_library_imports_all_presets_and_shares_exact_cli_versions(
 
 def test_http_preview_preserves_full_ancestors_and_leaves_permission_failure_with_owner(library_console):
     client, state = library_console
-    root = client.post('/api/composition/presets/engineering-review-orthogonal/install', json={}).json()['root']
+    root = client.post('/api/composition/presets/engineering-review/install', json={}).json()['root']
     definition = workflows.get(state, root['id'], root['version'])['definition']
     grant = {'schema_version': 1, 'permissions': definition['permissions'], 'limits': definition['limits']}
     payload = {'id': root['id'], 'version': root['version'], 'grant': grant}
@@ -120,7 +120,7 @@ def test_http_preview_attaches_route_facts_outside_the_pinned_graph(library_cons
 
 def test_manifest_handoff_shares_cli_identity_and_reads_without_live_library(library_console, tmp_path, capsys, monkeypatch):
     client, state = library_console
-    root = client.post('/api/composition/presets/engineering-review-orthogonal/install', json={}).json()['root']
+    root = client.post('/api/composition/presets/engineering-review/install', json={}).json()['root']
     definition = workflows.get(state, root['id'], root['version'])['definition']
     grant = {'schema_version': 1, 'permissions': definition['permissions'], 'limits': definition['limits']}
     payload = {'id': root['id'], 'version': root['version'], 'grant': grant}
@@ -157,7 +157,7 @@ def test_manifest_handoff_shares_cli_identity_and_reads_without_live_library(lib
 
 def test_historical_http_details_remain_readable_when_current_backend_admission_changes(library_console, monkeypatch):
     client, state = library_console
-    imported = client.post('/api/composition/presets/engineering-review-orthogonal/install', json={}).json()
+    imported = client.post('/api/composition/presets/engineering-review/install', json={}).json()
     root, agent = imported['root'], imported['agents'][0]
     workflow_before = client.get(f"/api/workflow-definitions/{root['id']}/{root['version']}").json()
     agent_before = client.get(f"/api/agent-definitions/{agent['id']}/{agent['version']}").json()
@@ -203,7 +203,7 @@ def test_historical_http_details_remain_readable_when_current_backend_admission_
 @pytest.mark.parametrize('kind,command', [('agent', ['workflow', 'agents']), ('workflow', ['workflow'])])
 def test_revision_http_and_cli_share_candidate_identity_and_keep_base(library_console, tmp_path, capsys, kind, command):
     client, state = library_console
-    preset = client.post('/api/composition/presets/engineering-review-orthogonal/install', json={}).json()
+    preset = client.post('/api/composition/presets/engineering-review/install', json={}).json()
     reference = preset['agents'][0] if kind == 'agent' else preset['root']
     base_url = f"/api/{kind}-definitions/{reference['id']}/{reference['version']}"
     original = client.get(base_url).json()
@@ -231,7 +231,7 @@ def test_revision_http_and_cli_share_candidate_identity_and_keep_base(library_co
 def test_save_edited_graph_as_an_independent_workflow(library_console):
     client, state = library_console
     base = client.post('/api/composition/presets/training-flow-map/install', json={}).json()['root']
-    review = client.post('/api/composition/presets/engineering-review-orthogonal/install', json={}).json()['root']
+    review = client.post('/api/composition/presets/engineering-review/install', json={}).json()['root']
     base_url = f"/api/workflow-definitions/{base['id']}/{base['version']}"
     original = client.get(base_url).json()
     draft = deepcopy(original['definition'])
@@ -273,7 +273,7 @@ def test_save_edited_graph_as_an_independent_workflow(library_console):
 def test_resource_revision_cli_http_roundtrip_preserves_complete_tree(library_console, tmp_path, capsys, kind, command):
     client, state = library_console
     module = agent_definitions if kind == 'agent' else workflows
-    installed = workflows.install_preset(state, 'engineering-review-orthogonal')
+    installed = workflows.install_preset(state, 'engineering-review')
     reference = installed['agents'][0] if kind == 'agent' else installed['root']
     source = tmp_path / 'base-package'
     module.export(state, reference['id'], reference['version'], source)
@@ -359,7 +359,7 @@ def test_resource_revision_cli_http_roundtrip_preserves_complete_tree(library_co
     module.export(state, reference['id'], '1.0.11', exported)
     assert inventory_tree(exported)[2] == preview['candidate']['directories']
     other = State(tmp_path / 'other')
-    workflows.install_preset(other, 'engineering-review-orthogonal')
+    workflows.install_preset(other, 'engineering-review')
     assert module.import_bundle(other, exported)['digest'] == preview['digest']
     assert inventory_tree(Path(module.get(other, reference['id'], '1.0.11')['path']))[2] == preview['candidate']['directories']
     read_url = f"/api/{kind}-definitions/{reference['id']}/1.0.11/files/read"

@@ -60,8 +60,6 @@ def test_role_matrix_static_security_and_css_hygiene():
     for class_name in (
         ".badge[hidden]",
         ".role-matrix-panel",
-        ".role-matrix-preset-grid",
-        ".role-matrix-preset-card.selected",
         ".role-matrix-batch-bar",
         ".role-matrix-error",
         ".tool-meta",
@@ -406,7 +404,7 @@ const SAMPLE_ROLE_BINDINGS = {{
   roles: [
     {{
       role: 'inspector',
-      title: '仓库盘点 Agent',
+      title: '仓库盘点 Agent <img src=x onerror=alert(1)>',
       description: 'desc',
       icon: '⌕',
       binding: {{ tool: 'codex', sandbox: 'read-only' }},
@@ -436,31 +434,6 @@ const SAMPLE_ROLE_BINDINGS = {{
       validation: {{ valid: true }},
       templates: ['training-optimization'],
       compatible_tools: ['codex', 'claude-code', 'antigravity-cli'],
-    }},
-  ],
-  profiles: [
-    {{
-      id: 'hybrid-gemini-codex',
-      title: 'Hybrid Gemini + Codex',
-      title_zh: 'Gemini 调研决策 + Codex 执行 <img src=x onerror=alert(1)>',
-      recommended: true,
-      description_zh: '推荐混合架构',
-      roles: {{
-        inspector: {{ tool: 'antigravity-cli', effort: 'high' }},
-        implementer: {{ tool: 'codex', reasoning_effort: 'high' }},
-        'experiment-planner': {{ tool: 'antigravity-cli', effort: 'high' }},
-      }},
-    }},
-    {{
-      id: 'all-claude',
-      title_zh: '全 Claude',
-      recommended: false,
-      description_zh: '全部角色使用 Claude Code',
-      roles: {{
-        inspector: {{ tool: 'claude-code' }},
-        implementer: {{ tool: 'claude-code' }},
-        'experiment-planner': {{ tool: 'claude-code' }},
-      }},
     }},
   ],
   model_catalog: {{
@@ -628,12 +601,19 @@ const staleApplyErrorText = panelEl.querySelector('[data-role-matrix-error-slot]
 const applyDisabledAfterStaleApply = panelEl.querySelector('[data-role-matrix-apply]').disabled === true;
 mockMode = 'normal';
 
-// Reset draft cleanly before testing preset + batch flow
+// Reset draft cleanly before testing manual per-role + tool batch flow
 await panelEl.querySelector('[data-role-matrix-reset]').dispatch('click');
 
-// Click hybrid-gemini-codex preset
-const hybridBtn = panelEl.querySelector('[data-profile-id="hybrid-gemini-codex"]');
-await hybridBtn.dispatch('click');
+// Manually switch inspector & experiment-planner to antigravity-cli and raise implementer effort to high
+const inspSel = panelEl.querySelector('[data-role-tool="inspector"]');
+inspSel.value = 'antigravity-cli';
+await inspSel.dispatch('change');
+const expSel = panelEl.querySelector('[data-role-tool="experiment-planner"]');
+expSel.value = 'antigravity-cli';
+await expSel.dispatch('change');
+const implEffort = panelEl.querySelector('[data-role-effort="implementer"]');
+implEffort.value = 'high';
+await implEffort.dispatch('change');
 
 // Tool-level batch override for antigravity-cli -> fills inspector & experiment-planner, leaves implementer (codex) untouched
 const agyBatchRow = panelEl.querySelector('[data-batch-tool="antigravity-cli"]');

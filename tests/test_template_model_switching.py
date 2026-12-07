@@ -42,9 +42,10 @@ def _init_project(tmp_path: Path, project_id: str = "demo") -> tuple[State, Path
 def test_antigravity_supports_all_specialist_roles_and_text_only_composition():
     for role in components.ROLE_CAPABILITIES:
         assert "antigravity-cli" in components.CHOICES[role], role
-    assert agent_backends.supported_modes("antigravity-cli") == ("native", "text-only", "readonly-tools", "task-mcp")
+    assert agent_backends.supported_modes("antigravity-cli") == ("native", "text-only", "task-mcp")
     assert agent_backends.supports_mode("antigravity-cli", "text-only") is True
     assert agent_backends.supports_mode("antigravity-cli", "task-mcp") is True
+    assert agent_backends.supports_mode("antigravity-cli", "readonly-tools") is False
 
     adapter = agent_backends.for_binding({"tool": "antigravity-cli", "model": "gemini-2.5-pro", "effort": "high"})
     policy = adapter.composition_policy("text-only")
@@ -355,22 +356,21 @@ def test_validate_agent_minimum_preserves_codex_floor_and_enforces_switched_effo
             )
 
 
-def test_routing_profiles_preview_and_atomic_bind_roles(tmp_path):
+def test_role_bindings_preview_and_atomic_bind_roles(tmp_path):
     state, _ = _init_project(tmp_path)
-    profiles = model_routing.routing_profiles()
-    hybrid = next(item for item in profiles["profiles"] if item["id"] == "hybrid-gemini-codex")
-    assert hybrid["recommended"] is True
-    assert hybrid["roles"]["implementer"]["tool"] == "codex"
-    assert hybrid["roles"]["inspector"]["tool"] == "antigravity-cli"
-    assert hybrid["roles"]["reviewer"]["tool"] == "antigravity-cli"
-
+    hybrid_bindings = {
+        "inspector": {"tool": "antigravity-cli", "effort": "xhigh"},
+        "planner": {"tool": "antigravity-cli", "effort": "xhigh"},
+        "implementer": {"tool": "codex", "reasoning_effort": "max"},
+        "reviewer": {"tool": "antigravity-cli", "effort": "xhigh"},
+    }
     preview = model_routing.preview_role_bindings(
         state,
         "demo",
         model_routing.RoleSwitchRequest(
             expected_revision=1,
-            profile="hybrid-gemini-codex",
             template="large-change",
+            bindings=hybrid_bindings,
             tool_models={"antigravity-cli": "gemini-2.5-pro", "codex": "gpt-5.4"},
         ),
     )
@@ -419,7 +419,9 @@ def test_routing_profiles_preview_and_atomic_bind_roles(tmp_path):
     # Stale revision fails cleanly
     with pytest.raises(ValueError, match="Project revision changed"):
         model_routing.preview_role_bindings(
-            state, "demo", model_routing.RoleSwitchRequest(expected_revision=1, profile="all-claude")
+            state,
+            "demo",
+            model_routing.RoleSwitchRequest(expected_revision=1, bindings={"reviewer": {"tool": "claude-code"}}),
         )
 
     # TA-B4: invalid template or cross-template role rejected; zero-change commit does not bump revision
@@ -478,7 +480,7 @@ def test_routing_profiles_preview_and_atomic_bind_roles(tmp_path):
     )
     assert partial_saved["project"]["revision"] == 3 and partial_saved["updated_roles"] == ["reviewer"]
 
-    # TA-B5: legacy inherited-bindings project applying hybrid-gemini-codex must honor signed preview_sha256
+    # TA-B5: legacy inherited-bindings project updating explicit role bindings honors signed preview_sha256
     legacy_doc = state.project("demo")
     legacy_doc["bindings"] = {
         "implementer": {"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh"}
@@ -487,10 +489,21 @@ def test_routing_profiles_preview_and_atomic_bind_roles(tmp_path):
     legacy_doc.pop("native_authority_revisions", None)
     with state.connect() as db:
         db.execute("UPDATE projects SET document=? WHERE id=?", (json.dumps(legacy_doc), "demo"))
+    legacy_target = {
+        "implementer": {"tool": "codex", "reasoning_effort": "max"},
+        **{
+            role: {"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh"}
+            for role in ("inspector", "planner", "reviewer", "experiment-planner", "performance-analyst", "kernel-tuner")
+        },
+    }
     legacy_preview = model_routing.preview_role_bindings(
-        state, "demo", model_routing.RoleSwitchRequest(expected_revision=4, profile="hybrid-gemini-codex")
+        state,
+        "demo",
+        model_routing.RoleSwitchRequest(
+            expected_revision=4,
+            bindings=legacy_target,
+        ),
     )
-    # implementer switches to codex:max while all 6 inherited non-implementer roles stay agy neon-xhigh
     assert legacy_preview["changed_count"] == 1
     legacy_saved = model_routing.apply_role_bindings(
         state,
@@ -513,21 +526,6 @@ def test_routing_profiles_preview_and_atomic_bind_roles(tmp_path):
             "effort": "xhigh",
         }
         assert legacy_saved["project"]["native_authority_revisions"][non_impl] == 4
-
-    # Default hybrid-gemini-codex emits gemini-4-neon-xhigh + effort=xhigh without requiring --tool-model
-    neon_preview = model_routing.preview_role_bindings(
-        state,
-        "demo",
-        model_routing.RoleSwitchRequest(
-            expected_revision=5,
-            profile="hybrid-gemini-codex",
-        ),
-    )
-    for role, binding in neon_preview["resolved_bindings"].items():
-        if binding["tool"] == "antigravity-cli":
-            assert binding == {"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh"}, role
-        else:
-            assert binding == {"tool": "codex", "reasoning_effort": "max"}, role
 
 
 def test_parse_role_spec_and_tool_overrides():
@@ -657,8 +655,8 @@ def test_composition_input_project_bindings_and_provider_switch_audit(tmp_path, 
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity headless invocation requires Linux")
-@pytest.mark.parametrize("preset", ["engineering-review-orthogonal", "template-forge"])
-def test_standalone_graph_supports_routing_profile_and_leaf_overrides(tmp_path, monkeypatch, preset):
+@pytest.mark.parametrize("preset", ["engineering-review", "template-forge"])
+def test_standalone_graph_supports_leaf_overrides(tmp_path, monkeypatch, preset):
     state, _ = _init_project(tmp_path)
     installed = workflows.install_preset(state, preset)
     root = workflows.get(state, installed["root"]["id"], installed["root"]["version"])["definition"]
@@ -751,19 +749,31 @@ def test_standalone_graph_supports_routing_profile_and_leaf_overrides(tmp_path, 
         )
 
 
-def test_cli_role_bindings_bind_roles_and_routing_profiles(tmp_path, capsys):
+def test_cli_role_bindings_and_bind_roles(tmp_path, capsys):
     state, repo = _init_project(tmp_path)
     home = str(state.root)
-
-    assert cli.main(["--home", home, "tools", "routing-profiles"]) == 0
-    profiles_out = json.loads(capsys.readouterr().out)
-    assert any(p["id"] == "hybrid-gemini-codex" and p["recommended"] for p in profiles_out["profiles"])
-    assert "text-only" in profiles_out["model_catalog"]["antigravity-cli"]["invocation_modes"]
 
     assert cli.main(["--home", home, "project", "role-bindings", "demo", "--template", "training-optimization"]) == 0
     matrix = json.loads(capsys.readouterr().out)
     assert [row["role"] for row in matrix["roles"]] == ["experiment-planner", "performance-analyst", "kernel-tuner"]
+    assert "text-only" in matrix["model_catalog"]["antigravity-cli"]["invocation_modes"]
+    assert "profiles" not in matrix
 
+    bindings_file = tmp_path / "role-bindings.json"
+    bindings_file.write_text(
+        json.dumps(
+            {
+                "inspector": {"tool": "antigravity-cli", "effort": "xhigh"},
+                "planner": {"tool": "antigravity-cli", "effort": "xhigh"},
+                "reviewer": {"tool": "antigravity-cli", "effort": "xhigh"},
+                "experiment-planner": {"tool": "antigravity-cli", "effort": "xhigh"},
+                "performance-analyst": {"tool": "antigravity-cli", "effort": "xhigh"},
+                "kernel-tuner": {"tool": "antigravity-cli", "effort": "xhigh"},
+                "implementer": {"tool": "codex", "reasoning_effort": "max"},
+            }
+        ),
+        encoding="utf-8",
+    )
     assert (
         cli.main(
             [
@@ -772,8 +782,8 @@ def test_cli_role_bindings_bind_roles_and_routing_profiles(tmp_path, capsys):
                 "project",
                 "bind-roles",
                 "demo",
-                "--profile",
-                "hybrid-gemini-codex",
+                "--bindings-file",
+                str(bindings_file),
                 "--tool-model",
                 "antigravity-cli=gemini-2.5-pro",
                 "--tool-model",
@@ -797,8 +807,8 @@ def test_cli_role_bindings_bind_roles_and_routing_profiles(tmp_path, capsys):
                 "project",
                 "bind-roles",
                 "demo",
-                "--profile",
-                "hybrid-gemini-codex",
+                "--bindings-file",
+                str(bindings_file),
                 "--tool-model",
                 "antigravity-cli=gemini-2.5-pro",
                 "--tool-model",
@@ -850,12 +860,11 @@ def test_http_routing_endpoints_and_bootstrap_contract(tmp_path):
     bootstrap = client.get("/api/bootstrap")
     assert bootstrap.status_code == 200
     boot_data = bootstrap.json()
-    assert any(p["id"] == "hybrid-gemini-codex" for p in boot_data["routing_profiles"])
+    assert "routing_profiles" not in boot_data
     assert "antigravity-cli" in boot_data["model_catalog"]
     assert "text-only" in boot_data["model_catalog"]["antigravity-cli"]["invocation_modes"]
 
-    rp = client.get("/api/routing-profiles")
-    assert rp.status_code == 200 and rp.json()["schema_version"] == 1
+    assert client.get("/api/routing-profiles").status_code == 404
 
     matrix = client.get("/api/projects/demo/role-bindings", params={"template": "large-change"})
     assert matrix.status_code == 200
@@ -869,9 +878,13 @@ def test_http_routing_endpoints_and_bootstrap_contract(tmp_path):
         headers=headers,
         json={
             "revision": 1,
-            "profile": "hybrid-gemini-codex",
             "template": "large-change",
-            "bindings": {"reviewer": {"tool": "claude-code", "model": "claude-sonnet-4-6", "effort": "high"}},
+            "bindings": {
+                "inspector": {"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh"},
+                "planner": {"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh"},
+                "implementer": {"tool": "codex", "reasoning_effort": "max"},
+                "reviewer": {"tool": "claude-code", "model": "claude-sonnet-4-6", "effort": "high"},
+            },
         },
     )
     assert preview_res.status_code == 200, preview_res.text
@@ -922,13 +935,15 @@ def test_tui_backend_and_model_commands(tmp_path):
     session = TuiSession(state, TuiLaunchConfig(project="demo"), color=False)
 
     show = session.handle_line("/backend")
-    assert show.status == "ok" and "hybrid-gemini-codex [recommended]" in show.output
+    assert show.status == "ok" and "/backend set" in show.output
 
-    preview = session.handle_line("/backend profile hybrid-gemini-codex --template large-change")
+    preview = session.handle_line("/backend set inspector=antigravity-cli:gemini-4-neon-xhigh:xhigh implementer=codex::max")
     assert preview.status == "ok" and "preview_sha256:" in preview.output
     assert state.project("demo")["revision"] == 1
 
-    applied = session.handle_line("/backend profile hybrid-gemini-codex --template large-change --apply")
+    applied = session.handle_line(
+        "/backend set inspector=antigravity-cli:gemini-4-neon-xhigh:xhigh implementer=codex::max --apply"
+    )
     assert applied.status == "ok" and "rev.1 -> rev.2" in applied.output
     assert state.project("demo")["bindings"]["inspector"]["tool"] == "antigravity-cli"
     assert state.project("demo")["bindings"]["implementer"]["tool"] == "codex"
@@ -947,151 +962,8 @@ def test_tui_backend_and_model_commands(tmp_path):
     assert model_set.status == "ok" and session.model == "gemini-2.5-pro"
 
 
-def test_all_builtin_routing_profiles_satisfy_every_bundled_template_leaf_minimum(tmp_path):
-    """Every built-in profile must satisfy the applicable invocation floors."""
-    state, _ = _init_project(tmp_path)
-    profiles = model_routing.routing_profiles()["profiles"]
-    assert len(profiles) == 5
-
-    checked_leaves = 0
-    seen_roles: set[str] = set()
-    for preset in workflows.presets():
-        installed = workflows.install_preset(state, preset["id"])
-        root = installed["root"]
-        shown = workflows.get(state, root["id"], root["version"], material=False)
-        defn = shown["definition"]
-        grant = {"schema_version": 1, "permissions": defn["permissions"], "limits": defn["limits"]}
-        preview = workflows.preview(state.root, root["id"], root["version"], grant)
-        for inst in preview["instances"]:
-            if inst.get("kind") != "agent":
-                continue
-            checked_leaves += 1
-            role = inst["role"]
-            seen_roles.add(role)
-            minimum = inst.get("invocation_minimum")
-            for profile in profiles:
-                binding = profile["roles"][role]
-                agents.validate_binding(role, binding, formal=True)
-                components.validate_agent_minimum(binding, minimum, allow_provider_switch=True)
-                if (
-                    profile["id"] in {"hybrid-gemini-codex", "all-gemini"}
-                    and isinstance(minimum, dict)
-                    and minimum.get("tool") == "antigravity-cli"
-                ):
-                    components.validate_agent_minimum(binding, minimum, allow_provider_switch=False)
-    assert checked_leaves == 16
-    assert seen_roles == {
-        "experiment-planner",
-        "implementer",
-        "kernel-tuner",
-        "performance-analyst",
-        "reviewer",
-    }
-
-
-def test_routing_profile_preserves_same_tool_operational_fields_without_cross_tool_leak(tmp_path):
-    """DEFECT-BENCH-05: applying a profile keeps same-tool sandbox/executable without leaking across tools."""
-    state, _ = _init_project(tmp_path)
-    initial = model_routing.preview_role_bindings(
-        state,
-        "demo",
-        model_routing.RoleSwitchRequest(
-            expected_revision=1,
-            bindings={
-                "implementer": {"tool": "codex", "sandbox": "current-container", "reasoning_effort": "high"},
-                "planner": {"tool": "codex", "sandbox": "current-container", "reasoning_effort": "high"},
-                "inspector": {"tool": "antigravity-cli", "executable": "/opt/agy/bin/agy", "effort": "high"},
-            },
-        ),
-    )
-    model_routing.apply_role_bindings(
-        state,
-        "demo",
-        expected_revision=1,
-        bindings=initial["resolved_bindings"],
-        preview_sha256=initial["preview_sha256"],
-    )
-
-    # Leaf-level routing_profile preserves same-tool host fields too
-    project = state.project("demo")
-    impl_binding, impl_src = model_routing.resolve_leaf_binding(
-        project,
-        {"role": "implementer", "backend_request": {"tool": "codex"}},
-        model_routing.LeafBindingRequest(routing_profile="hybrid-gemini-codex"),
-    )
-    assert impl_src == "routing-profile:hybrid-gemini-codex"
-    assert impl_binding == {"tool": "codex", "sandbox": "current-container", "reasoning_effort": "max"}
-
-    insp_binding, _ = model_routing.resolve_leaf_binding(
-        project,
-        {"role": "inspector", "backend_request": {"tool": "codex"}},
-        model_routing.LeafBindingRequest(routing_profile="hybrid-gemini-codex"),
-    )
-    assert insp_binding == {
-        "tool": "antigravity-cli",
-        "model": "gemini-4-neon-xhigh",
-        "executable": "/opt/agy/bin/agy",
-        "effort": "xhigh",
-    }
-
-    # Project-level profile preview + commit preserves same-tool fields and strips cross-tool fields
-    prof_preview = model_routing.preview_role_bindings(
-        state,
-        "demo",
-        model_routing.RoleSwitchRequest(expected_revision=2, profile="hybrid-gemini-codex"),
-    )
-    assert prof_preview["resolved_bindings"]["implementer"] == {
-        "tool": "codex",
-        "sandbox": "current-container",
-        "reasoning_effort": "max",
-    }
-    assert prof_preview["resolved_bindings"]["inspector"] == {
-        "tool": "antigravity-cli",
-        "model": "gemini-4-neon-xhigh",
-        "executable": "/opt/agy/bin/agy",
-        "effort": "xhigh",
-    }
-    assert prof_preview["resolved_bindings"]["planner"] == {
-        "tool": "antigravity-cli",
-        "model": "gemini-4-neon-xhigh",
-        "effort": "xhigh",
-    }
-    assert "sandbox" not in prof_preview["resolved_bindings"]["planner"]
-
-    saved = model_routing.apply_role_bindings(
-        state,
-        "demo",
-        expected_revision=2,
-        bindings=prof_preview["resolved_bindings"],
-        preview_sha256=prof_preview["preview_sha256"],
-    )
-    assert saved["project"]["revision"] == 3
-    assert saved["project"]["bindings"]["implementer"]["sandbox"] == "current-container"
-    assert saved["project"]["bindings"]["inspector"]["executable"] == "/opt/agy/bin/agy"
-
-    # Explicit role bindings update still lets operators intentionally clear sandbox
-    clear_preview = model_routing.preview_role_bindings(
-        state,
-        "demo",
-        model_routing.RoleSwitchRequest(
-            expected_revision=3,
-            bindings={"implementer": {"tool": "codex", "reasoning_effort": "max"}},
-        ),
-    )
-    assert "sandbox" not in clear_preview["resolved_bindings"]["implementer"]
-    cleared = model_routing.apply_role_bindings(
-        state,
-        "demo",
-        expected_revision=3,
-        bindings=clear_preview["resolved_bindings"],
-        preview_sha256=clear_preview["preview_sha256"],
-    )
-    assert "sandbox" not in cleared["project"]["bindings"]["implementer"]
-
-
-def test_legacy_inherited_implementer_sandbox_never_leaks_to_readonly_roles_and_effort_single_source(tmp_path):
-    """B3 P1 fix & single-source-of-truth: inherited implementer sandbox never leaks; efforts derive from catalog."""
-    # Single source of truth: catalog.tool_effort_spec and routing.MODEL_CATALOG match components.json
+def test_effort_catalog_single_source_and_explicit_binding_clear(tmp_path):
+    """Single-source-of-truth: catalog.tool_effort_spec and routing.MODEL_CATALOG match components.json."""
     for tool in ("codex", "claude-code", "antigravity-cli"):
         spec = components.tool_effort_spec(tool)
         assert spec is not None
@@ -1102,80 +974,38 @@ def test_legacy_inherited_implementer_sandbox_never_leaks_to_readonly_roles_and_
         assert tuple(model_routing.MODEL_CATALOG[tool]["effort_choices"]) == values
 
     state, _ = _init_project(tmp_path)
-    legacy_doc = state.project("demo")
-    legacy_doc["bindings"] = {
-        "implementer": {
-            "tool": "codex",
-            "sandbox": "current-container",
-            "reasoning_effort": "high",
-        }
-    }
-    legacy_doc["revision"] = 2
-    legacy_doc.pop("native_authority_revisions", None)
-    with state.connect() as db:
-        db.execute("UPDATE projects SET document=? WHERE id=?", (json.dumps(legacy_doc), "demo"))
-
-    legacy_project = state.project("demo")
-    readonly_roles = ("inspector", "planner", "reviewer", "experiment-planner", "performance-analyst", "kernel-tuner")
-
-    # Leaf-level all-codex must keep sandbox ONLY on explicit implementer, never inherited roles
-    impl_leaf, _ = model_routing.resolve_leaf_binding(
-        legacy_project,
-        {"role": "implementer", "backend_request": {"tool": "codex"}},
-        model_routing.LeafBindingRequest(routing_profile="all-codex"),
+    initial = model_routing.preview_role_bindings(
+        state,
+        "demo",
+        model_routing.RoleSwitchRequest(
+            expected_revision=1,
+            bindings={"implementer": {"tool": "codex", "sandbox": "current-container", "reasoning_effort": "high"}},
+        ),
     )
-    assert impl_leaf["sandbox"] == "current-container"
-    for ro_role in readonly_roles:
-        ro_leaf, _ = model_routing.resolve_leaf_binding(
-            legacy_project,
-            {"role": ro_role, "backend_request": {"tool": "codex"}},
-            model_routing.LeafBindingRequest(routing_profile="all-codex"),
-        )
-        assert "sandbox" not in ro_leaf, ro_role
-
-    # Project-level all-codex preview + apply keeps implementer sandbox only and never persists it to read-only roles
-    all_codex_preview = model_routing.preview_role_bindings(
-        state, "demo", model_routing.RoleSwitchRequest(expected_revision=2, profile="all-codex")
+    model_routing.apply_role_bindings(
+        state,
+        "demo",
+        expected_revision=1,
+        bindings=initial["resolved_bindings"],
+        preview_sha256=initial["preview_sha256"],
     )
-    assert all_codex_preview["resolved_bindings"]["implementer"]["sandbox"] == "current-container"
-    for ro_role in readonly_roles:
-        assert "sandbox" not in all_codex_preview["resolved_bindings"][ro_role], ro_role
-
-    saved = model_routing.apply_role_bindings(
+    clear_preview = model_routing.preview_role_bindings(
+        state,
+        "demo",
+        model_routing.RoleSwitchRequest(
+            expected_revision=2,
+            bindings={"implementer": {"tool": "codex", "reasoning_effort": "max"}},
+        ),
+    )
+    assert "sandbox" not in clear_preview["resolved_bindings"]["implementer"]
+    cleared = model_routing.apply_role_bindings(
         state,
         "demo",
         expected_revision=2,
-        bindings=all_codex_preview["resolved_bindings"],
-        preview_sha256=all_codex_preview["preview_sha256"],
+        bindings=clear_preview["resolved_bindings"],
+        preview_sha256=clear_preview["preview_sha256"],
     )
-    assert saved["project"]["bindings"]["implementer"]["sandbox"] == "current-container"
-    for ro_role in readonly_roles:
-        assert "sandbox" not in saved["project"]["bindings"][ro_role], ro_role
-
-    # Follow-up hybrid-gemini-codex keeps implementer codex sandbox and cleanly switches read-only roles
-    hybrid_preview = model_routing.preview_role_bindings(
-        state, "demo", model_routing.RoleSwitchRequest(expected_revision=3, profile="hybrid-gemini-codex")
-    )
-    assert hybrid_preview["resolved_bindings"]["implementer"]["sandbox"] == "current-container"
-    for ro_role in readonly_roles:
-        assert hybrid_preview["resolved_bindings"][ro_role]["tool"] == "antigravity-cli"
-        assert "sandbox" not in hybrid_preview["resolved_bindings"][ro_role], ro_role
-
-    # Legacy inherited antigravity-cli implementer with custom executable must not leak executable to read-only roles
-    legacy_agy = state.project("demo")
-    legacy_agy["bindings"] = {
-        "implementer": {"tool": "antigravity-cli", "executable": "/opt/agy/bin/agy", "effort": "high"}
-    }
-    legacy_agy["revision"] = 4
-    legacy_agy.pop("native_authority_revisions", None)
-    with state.connect() as db:
-        db.execute("UPDATE projects SET document=? WHERE id=?", (json.dumps(legacy_agy), "demo"))
-    agy_preview = model_routing.preview_role_bindings(
-        state, "demo", model_routing.RoleSwitchRequest(expected_revision=4, profile="all-gemini")
-    )
-    assert agy_preview["resolved_bindings"]["implementer"]["executable"] == "/opt/agy/bin/agy"
-    for ro_role in readonly_roles:
-        assert "executable" not in agy_preview["resolved_bindings"][ro_role], ro_role
+    assert "sandbox" not in cleared["project"]["bindings"]["implementer"]
 
 
 def test_antigravity_fixed_effort_family_table_and_cross_provider_floor_capping():
@@ -1279,55 +1109,21 @@ def test_antigravity_fixed_effort_family_table_and_cross_provider_floor_capping(
         )
 
 
-def test_model_catalog_codex_and_gemini_profile_defaults_and_custom_overrides(tmp_path, capsys):
-    """Codex catalog lists gpt-6.2-sol first; Gemini profiles default to neon-xhigh and stay overridable."""
+def test_model_catalog_and_custom_role_overrides(tmp_path, capsys):
+    """Codex and Antigravity model catalog defaults stay explicit and overridable via --set / --tool-model."""
     state, _ = _init_project(tmp_path)
     home = str(state.root)
     expected_gemini = {"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh"}
     expected_codex = {"tool": "codex", "reasoning_effort": "max"}
-    non_impl_roles = (
-        "inspector",
-        "planner",
-        "reviewer",
-        "experiment-planner",
-        "performance-analyst",
-        "kernel-tuner",
-    )
 
     assert model_routing.MODEL_CATALOG["codex"]["suggested_models"][0] == "gpt-6.2-sol"
     assert model_routing.MODEL_CATALOG["antigravity-cli"]["suggested_models"][0] == "gemini-4-neon-xhigh"
 
-    assert cli.main(["--home", home, "tools", "routing-profiles"]) == 0
-    profiles_payload = json.loads(capsys.readouterr().out)
-    assert profiles_payload["model_catalog"]["codex"]["suggested_models"][0] == "gpt-6.2-sol"
-    assert profiles_payload["model_catalog"]["antigravity-cli"]["suggested_models"][0] == "gemini-4-neon-xhigh"
-
     assert cli.main(["--home", home, "project", "role-bindings", "demo"]) == 0
     matrix_payload = json.loads(capsys.readouterr().out)
     assert matrix_payload["model_catalog"]["codex"]["suggested_models"][0] == "gpt-6.2-sol"
+    assert matrix_payload["model_catalog"]["antigravity-cli"]["suggested_models"][0] == "gemini-4-neon-xhigh"
 
-    hybrid_map = model_routing.profile_bindings("hybrid-gemini-codex")
-    assert hybrid_map["implementer"] == expected_codex
-    for role in non_impl_roles:
-        assert hybrid_map[role] == expected_gemini, role
-
-    all_gemini_map = model_routing.profile_bindings("all-gemini")
-    for role in (*non_impl_roles, "implementer"):
-        assert all_gemini_map[role] == expected_gemini, role
-
-    # CLI bind-roles without --tool-model persists exact Gemini default model + xhigh and Codex max
-    assert cli.main(["--home", home, "project", "bind-roles", "demo", "--profile", "hybrid-gemini-codex", "--revision", "1"]) == 0
-    applied = json.loads(capsys.readouterr().out)
-    assert applied["project"]["bindings"]["implementer"] == expected_codex
-    for role in non_impl_roles:
-        assert applied["project"]["bindings"][role] == expected_gemini, role
-
-    assert cli.main(["--home", home, "project", "bind-roles", "demo", "--profile", "all-gemini", "--revision", "2", "--dry-run"]) == 0
-    all_gemini_preview = json.loads(capsys.readouterr().out)
-    for role in (*non_impl_roles, "implementer"):
-        assert all_gemini_preview["resolved_bindings"][role] == expected_gemini, role
-
-    # Explicit --tool-model and --set cleanly override the default Gemini model
     assert (
         cli.main(
             [
@@ -1336,8 +1132,29 @@ def test_model_catalog_codex_and_gemini_profile_defaults_and_custom_overrides(tm
                 "project",
                 "bind-roles",
                 "demo",
-                "--profile",
-                "hybrid-gemini-codex",
+                "--set",
+                "reviewer=antigravity-cli:gemini-4-neon-xhigh:xhigh",
+                "--set",
+                "implementer=codex::max",
+                "--revision",
+                "1",
+            ]
+        )
+        == 0
+    )
+    applied = json.loads(capsys.readouterr().out)
+    assert applied["project"]["bindings"]["implementer"] == expected_codex
+    assert applied["project"]["bindings"]["reviewer"] == expected_gemini
+
+    # --tool-model overrides matching bound roles cleanly on dry-run
+    assert (
+        cli.main(
+            [
+                "--home",
+                home,
+                "project",
+                "bind-roles",
+                "demo",
                 "--tool-model",
                 "antigravity-cli=custom-gemini-pro",
                 "--revision",
@@ -1349,61 +1166,32 @@ def test_model_catalog_codex_and_gemini_profile_defaults_and_custom_overrides(tm
     )
     tool_model_preview = json.loads(capsys.readouterr().out)
     assert tool_model_preview["resolved_bindings"]["implementer"] == expected_codex
-    for role in non_impl_roles:
-        assert tool_model_preview["resolved_bindings"][role] == {
-            "tool": "antigravity-cli",
-            "model": "custom-gemini-pro",
-            "effort": "xhigh",
-        }, role
-
-    assert (
-        cli.main(
-            [
-                "--home",
-                home,
-                "project",
-                "bind-roles",
-                "demo",
-                "--profile",
-                "hybrid-gemini-codex",
-                "--set",
-                "reviewer=antigravity-cli:custom-reviewer-model:high",
-                "--revision",
-                "2",
-                "--dry-run",
-            ]
-        )
-        == 0
-    )
-    set_preview = json.loads(capsys.readouterr().out)
-    assert set_preview["resolved_bindings"]["reviewer"] == {
+    assert tool_model_preview["resolved_bindings"]["reviewer"] == {
         "tool": "antigravity-cli",
-        "model": "custom-reviewer-model",
-        "effort": "high",
+        "model": "custom-gemini-pro",
+        "effort": "xhigh",
     }
-    assert set_preview["resolved_bindings"]["inspector"] == expected_gemini
-    assert set_preview["resolved_bindings"]["implementer"] == expected_codex
 
-    # Leaf-level routing_profile keeps default neon-xhigh and stays overridable via explicit model
+    # Leaf-level project bindings stay overridable via explicit model
     project = state.project("demo")
     default_leaf, default_src = model_routing.resolve_leaf_binding(
         project,
         {"role": "reviewer", "backend_request": {"tool": "codex"}},
-        model_routing.LeafBindingRequest(routing_profile="hybrid-gemini-codex"),
+        model_routing.LeafBindingRequest(use_project_bindings=True),
     )
-    assert default_src == "routing-profile:hybrid-gemini-codex"
+    assert default_src == "project-binding:reviewer"
     assert default_leaf == expected_gemini
     custom_leaf, _ = model_routing.resolve_leaf_binding(
         project,
         {"role": "reviewer", "backend_request": {"tool": "codex"}},
-        model_routing.LeafBindingRequest(routing_profile="hybrid-gemini-codex", model="custom-leaf-model"),
+        model_routing.LeafBindingRequest(use_project_bindings=True, model="custom-leaf-model"),
     )
     assert custom_leaf == {"tool": "antigravity-cli", "model": "custom-leaf-model", "effort": "xhigh"}
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity headless invocation requires Linux")
-def test_gemini_profile_fixed_tier_conflict_overrides_fail_before_dispatch(tmp_path, monkeypatch):
-    """Incompatible fixed-tier overrides on Gemini profiles fail before dispatch via catalog.antigravity_model_effort_info."""
+def test_gemini_fixed_tier_conflict_overrides_fail_before_dispatch(tmp_path, monkeypatch):
+    """Incompatible fixed-tier overrides on Antigravity bindings fail before dispatch via catalog.antigravity_model_effort_info."""
     from fixtures.review_support import make_restricted_composition_prepared
 
     def forbid_dispatch(*_args, **_kwargs):
@@ -1419,9 +1207,14 @@ def test_gemini_profile_fixed_tier_conflict_overrides_fail_before_dispatch(tmp_p
         binding={"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh"},
         minimum=None,
     )
-    # Default profile binding, matching fixed-tier override, and custom model override all admit cleanly
+    projects.bind_roles(
+        free_state,
+        "demo",
+        {"reviewer": {"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh"}},
+        expected_revision=1,
+    )
     admitted_default = agent_runs.check_input(
-        free_state, "demo", free_source, routing_profile="hybrid-gemini-codex"
+        free_state, "demo", free_source, use_project_bindings=True
     )
     assert admitted_default["binding"] == {
         "tool": "antigravity-cli",
@@ -1432,7 +1225,7 @@ def test_gemini_profile_fixed_tier_conflict_overrides_fail_before_dispatch(tmp_p
         free_state,
         "demo",
         free_source,
-        routing_profile="hybrid-gemini-codex",
+        use_project_bindings=True,
         model="gemini-4-neon-high",
         effort="high",
     )
@@ -1445,7 +1238,7 @@ def test_gemini_profile_fixed_tier_conflict_overrides_fail_before_dispatch(tmp_p
         free_state,
         "demo",
         free_source,
-        routing_profile="hybrid-gemini-codex",
+        use_project_bindings=True,
         model="custom-gemini-pro",
         effort="max",
     )
@@ -1458,7 +1251,7 @@ def test_gemini_profile_fixed_tier_conflict_overrides_fail_before_dispatch(tmp_p
         free_state,
         "demo",
         free_source,
-        routing_profile="hybrid-gemini-codex",
+        use_project_bindings=True,
         model="gemini-2.5-pro",
         effort="low",
     )
@@ -1469,31 +1262,30 @@ def test_gemini_profile_fixed_tier_conflict_overrides_fail_before_dispatch(tmp_p
     }
 
     # Conflicting fixed-tier overrides fail cleanly before dispatch
-    for profile_id, override_model, override_effort, expected_match in (
-        ("hybrid-gemini-codex", None, "low", r"gemini-4-neon-xhigh.*conflicts with --effort=low"),
-        ("hybrid-gemini-codex", "gemini-4-neon-high", None, r"gemini-4-neon-high.*conflicts with --effort=xhigh"),
-        ("hybrid-gemini-codex", "gemini-4-neon-high", "max", r"gemini-4-neon-high.*conflicts with --effort=max"),
-        ("all-gemini", None, "max", r"gemini-4-neon-xhigh.*conflicts with --effort=max"),
+    for override_model, override_effort, expected_match in (
+        (None, "low", r"gemini-4-neon-xhigh.*conflicts with --effort=low"),
+        ("gemini-4-neon-high", None, r"gemini-4-neon-high.*conflicts with --effort=xhigh"),
+        ("gemini-4-neon-high", "max", r"gemini-4-neon-high.*conflicts with --effort=max"),
+        (None, "max", r"gemini-4-neon-xhigh.*conflicts with --effort=max"),
     ):
         with pytest.raises(ValueError, match=expected_match):
             agent_runs.check_input(
                 free_state,
                 "demo",
                 free_source,
-                routing_profile=profile_id,
+                use_project_bindings=True,
                 model=override_model,
                 effort=override_effort,
             )
 
-    # Preview, profile expansion, parse_role_spec, and apply_role_bindings all reject fixed-tier conflicts BEFORE persistence
+    # Preview, parse_role_spec, and apply_role_bindings all reject fixed-tier conflicts BEFORE persistence
     before_project = free_state.project("demo")
     with pytest.raises(ValueError, match=r"gemini-4-neon-high.*conflicts with --effort=xhigh"):
         model_routing.preview_role_bindings(
             free_state,
             "demo",
             model_routing.RoleSwitchRequest(
-                expected_revision=1,
-                profile="hybrid-gemini-codex",
+                expected_revision=2,
                 tool_models={"antigravity-cli": "gemini-4-neon-high"},
             ),
         )
@@ -1502,20 +1294,17 @@ def test_gemini_profile_fixed_tier_conflict_overrides_fail_before_dispatch(tmp_p
             free_state,
             "demo",
             model_routing.RoleSwitchRequest(
-                expected_revision=1,
-                profile="hybrid-gemini-codex",
+                expected_revision=2,
                 tool_efforts={"antigravity-cli": "low"},
             ),
         )
-    with pytest.raises(ValueError, match=r"gemini-4-neon-xhigh.*conflicts with --effort=low"):
-        model_routing.profile_bindings("hybrid-gemini-codex", tool_efforts={"antigravity-cli": "low"})
     with pytest.raises(ValueError, match=r"gemini-4-neon-xhigh.*conflicts with --effort=low"):
         model_routing.parse_role_spec("reviewer=antigravity-cli:gemini-4-neon-xhigh:low")
     with pytest.raises(ValueError, match=r"gemini-4-neon-high.*conflicts with --effort=xhigh"):
         model_routing.apply_role_bindings(
             free_state,
             "demo",
-            expected_revision=1,
+            expected_revision=2,
             bindings={"reviewer": {"tool": "antigravity-cli", "model": "gemini-4-neon-high", "effort": "xhigh"}},
         )
     assert free_state.project("demo") == before_project
@@ -1534,15 +1323,6 @@ def test_gemini_profile_fixed_tier_conflict_overrides_fail_before_dispatch(tmp_p
         agent_runs.check_input(free_state, "demo", free_source, use_project_bindings=True)
     with pytest.raises(ValueError, match=r"gemini-4-neon-high.*conflicts with --effort=xhigh"):
         agent_backends.for_binding(legacy_conflict).check_invocation()
-
-    # Default hybrid-gemini-codex and all-gemini natively satisfy antigravity-cli neon-xhigh minimums
-    min_dir = tmp_path / "agy-min"
-    min_dir.mkdir()
-    agy_min = {"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh"}
-    min_state, _, min_source = make_restricted_composition_prepared(min_dir)(binding=agy_min, minimum=agy_min)
-    for profile_id in ("hybrid-gemini-codex", "all-gemini"):
-        admitted = agent_runs.check_input(min_state, "demo", min_source, routing_profile=profile_id)
-        assert admitted["binding"] == agy_min
 
 
 def test_single_source_antigravity_fixed_tier_validation_for_bindings_and_autopilot_profiles(tmp_path, monkeypatch):
@@ -1582,7 +1362,7 @@ def test_single_source_antigravity_fixed_tier_validation_for_bindings_and_autopi
         "demo",
         model_routing.RoleSwitchRequest(
             expected_revision=1,
-            profile="hybrid-gemini-codex",
+            bindings={"reviewer": {"tool": "antigravity-cli"}},
             tool_models={"antigravity-cli": "gemini-2.5-pro"},
             tool_efforts={"antigravity-cli": "low"},
         ),
@@ -1597,7 +1377,7 @@ def test_single_source_antigravity_fixed_tier_validation_for_bindings_and_autopi
         "demo",
         model_routing.RoleSwitchRequest(
             expected_revision=1,
-            profile="hybrid-gemini-codex",
+            bindings={"planner": {"tool": "antigravity-cli"}},
             tool_models={"antigravity-cli": "gemini-4-neon-high"},
             tool_efforts={"antigravity-cli": "high"},
         ),
@@ -1608,7 +1388,11 @@ def test_single_source_antigravity_fixed_tier_validation_for_bindings_and_autopi
         "effort": "high",
     }
 
-    # 3. Autopilot profile normalization rejects explicit direct fixed-tier conflicts
+    # 3. Autopilot profile normalization rejects unknown routing_profile and explicit direct fixed-tier conflicts
+    with pytest.raises(ValueError, match="routing_profile"):
+        autopilot_profiles.normalize_config(
+            {"project": "demo", "workflow": "training-flow-map", "routing": {"routing_profile": "all-gemini"}}
+        )
     for bad_routing, expected_match in (
         (
             {"backend": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "low"},
@@ -1629,14 +1413,6 @@ def test_single_source_antigravity_fixed_tier_validation_for_bindings_and_autopi
         (
             {"model": "gemini-4-neon-xhigh", "effort": "low"},
             r"gemini-4-neon-xhigh.*conflicts with --effort=low",
-        ),
-        (
-            {"routing_profile": "all-gemini", "model": "gemini-4-neon-xhigh", "effort": "low"},
-            r"gemini-4-neon-xhigh.*conflicts with --effort=low",
-        ),
-        (
-            {"routing_profile": "all-gemini", "review_model": "gemini-4-neon-xhigh", "review_effort": "high"},
-            r"gemini-4-neon-xhigh.*conflicts with --effort=high",
         ),
         (
             {"backend": "antigravity-cli", "model": "gemini-4-neon-xhigh", "review_effort": "low"},
@@ -1697,21 +1473,21 @@ def test_single_source_antigravity_fixed_tier_validation_for_bindings_and_autopi
     review_only_cfg = autopilot_profiles.normalize_config(
         {
             "project": "demo",
-            "workflow": "engineering-review-orthogonal",
+            "workflow": "engineering-review",
             "routing": {
-                "routing_profile": "all-gemini",
+                "backend": "antigravity-cli",
                 "effort": "low",
                 "review_effort": "xhigh",
             },
         }
     )
-    assert review_only_cfg["workflow"] == "engineering-review-orthogonal"
-    assert review_only_cfg["routing"]["routing_profile"] == "all-gemini"
+    assert review_only_cfg["workflow"] == "engineering-review"
+    assert review_only_cfg["routing"]["backend"] == "antigravity-cli"
     assert review_only_cfg["routing"]["effort"] == "low"
     assert review_only_cfg["routing"]["review_effort"] == "xhigh"
     assert autopilot_profiles.normalize_config(review_only_cfg) == review_only_cfg
     saved_review_only = autopilot_profiles.save_profile(state, "review-only-gemini", review_only_cfg)
-    assert saved_review_only["config"]["routing"]["routing_profile"] == "all-gemini"
+    assert saved_review_only["config"]["routing"]["backend"] == "antigravity-cli"
     assert saved_review_only["config"]["routing"]["review_effort"] == "xhigh"
 
     reviewless_cfg = autopilot_profiles.normalize_config(
@@ -1734,23 +1510,8 @@ def test_single_source_antigravity_fixed_tier_validation_for_bindings_and_autopi
     assert saved_reviewless["config"]["routing"]["model"] == "gemini-4-neon-high"
     assert saved_reviewless["config"]["routing"]["effort"] == "high"
 
-    # Valid overrides, auto-filled review_effort, cross-backend switches, and role-dependent profiles pass normalization
+    # Valid overrides, auto-filled review_effort, cross-backend switches, and project bindings pass normalization
     for valid_routing in (
-        {"routing_profile": "hybrid-gemini-codex"},
-        {"routing_profile": "hybrid-gemini-codex", "effort": "low"},
-        {"routing_profile": "hybrid-gemini-codex", "review_effort": "high"},
-        {"routing_profile": "hybrid-gemini-codex", "model": "gemini-4-neon-high"},
-        {"routing_profile": "all-gemini", "effort": "low", "review_effort": "xhigh"},
-        {"routing_profile": "hybrid-gemini-codex", "model": "gemini-2.5-pro", "effort": "low"},
-        {"routing_profile": "hybrid-gemini-codex", "model": "gemini-4-neon-high", "effort": "high"},
-        {"routing_profile": "hybrid-gemini-codex", "backend": "codex", "effort": "high"},
-        {
-            "routing_profile": "hybrid-gemini-codex",
-            "backend": "codex",
-            "effort": "high",
-            "review_backend": "antigravity-cli",
-        },
-        {"routing_profile": "hybrid-gemini-codex", "review_backend": "codex", "review_effort": "high"},
         {"backend": "codex", "model": "gpt-6.2-sol", "effort": "high", "review_backend": "antigravity-cli"},
         {
             "backend": "codex",
@@ -1861,7 +1622,7 @@ def test_fixed_effort_antigravity_model_infers_tier_when_effort_omitted():
     cfg = autopilot_profiles.normalize_config(
         {
             "project": "demo",
-            "workflow": "engineering-review-orthogonal",
+            "workflow": "engineering-review",
             "routing": {
                 "backend": "codex",
                 "model": "gpt-6.2-sol",
@@ -1879,7 +1640,7 @@ def test_fixed_effort_antigravity_model_infers_tier_when_effort_omitted():
     override_cfg = autopilot_profiles.normalize_config(
         {
             "project": "demo",
-            "workflow": "engineering-review-orthogonal",
+            "workflow": "engineering-review",
             "routing": {
                 "backend": "antigravity-cli",
                 "model": "gemini-4-neon-xhigh",
@@ -1896,7 +1657,7 @@ def test_fixed_effort_antigravity_model_infers_tier_when_effort_omitted():
     switched_cfg = autopilot_profiles.normalize_config(
         {
             "project": "demo",
-            "workflow": "engineering-review-orthogonal",
+            "workflow": "engineering-review",
             "routing": {
                 "backend": "codex",
                 "model": "gpt-6.2-sol",

@@ -25,7 +25,7 @@ bash scripts/install.sh
 export PATH="$HOME/.local/bin:$PATH"
 
 ergora workflow presets
-ergora workflow install-preset engineering-review-orthogonal
+ergora workflow install-preset engineering-review
 ergora ui web
 ```
 

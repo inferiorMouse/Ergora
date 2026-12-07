@@ -35,7 +35,6 @@ Output and exit-code rules:
 | `ergora ui resume` | List recent sessions for a project | `--project`, `--json` |
 | `ergora tools list` | List built-in agent and support component definitions | — |
 | `ergora tools profiles` | Show installation profile recipes (`control`, `development`, `research`) | — |
-| `ergora tools routing-profiles` | List five built-in multi-provider routing presets and model catalog | — |
 | `ergora tools check` | Check registered project tool readiness | Project ID |
 | `ergora tools remote-github` | Read GitHub repositories, issues, pull requests or exact branch refs | `--repo` on the selected action |
 | `ergora ops cluster` | Inspect cluster jobs, resource release and capacity | `list`, `probe`, `job-release`, `quota` |
@@ -75,7 +74,7 @@ Read [Interactive TUI, Console Shortcuts, and Themes](../operations/tui-and-them
 | `ergora project show` | Inspect bindings and revision | PROJECT |
 | `ergora project bind` | Save a typed tool or issue-tracker binding for one revision | `--binding`, `--revision` |
 | `ergora project role-bindings` | Show per-role backend, model, and effort matrix for a project | `--template` |
-| `ergora project bind-roles` | Preview or atomically apply multi-role bindings by revision and digest | `--profile`, `--template`, `--set`, `--tool-model`, `--tool-effort`, `--revision`, `--dry-run`, `--preview-sha256` |
+| `ergora project bind-roles` | Preview or atomically apply multi-role bindings by revision and digest | `--bindings-file`, `--template`, `--set`, `--tool-model`, `--tool-effort`, `--revision`, `--dry-run`, `--preview-sha256` |
 | `ergora project issue show` | Read one GitHub or GitLab issue as read-only context | Project ID, issue number |
 | `ergora project issue capture` | Save one immutable content-addressed issue snapshot | `--revision` |
 | `ergora project issue snapshots` | Page through saved snapshots | `--limit`, `--after` |
@@ -101,10 +100,10 @@ Read [Register a project](../projects/registration.md) and [Project issues](../p
 | `ergora workflow preview` | Resolve graph expansion and permissions under a grant (`preview_sha256`) | `--grant`, `--admission` |
 | `ergora workflow freeze-manifest` | Freeze an immutable static manifest bound to `--preview-sha256` | `--grant`, `--preview-sha256` |
 | `ergora workflow verify-manifest` | Check a frozen manifest digest offline | Manifest path |
-| `ergora workflow prepare-from-manifest` | Assemble one specialist leaf input bundle and digest | `--task FILE`, `--directory`, `--max-prompt-bytes`, `--original-evidence RUN_ID INPUT_SHA256 RESULT_SHA256` |
+| `ergora workflow prepare-from-manifest` | Assemble one specialist leaf input bundle and digest | `--task FILE`, `--directory`, `--max-prompt-bytes` |
 | `ergora workflow verify-input` | Check a prepared leaf input bundle offline | Input directory |
-| `ergora workflow check-input` | Run static admission checks for one project and leaf input | `--input-digest`, `--mode`, `--original-evidence RUN_ID INPUT_SHA256 RESULT_SHA256`, `--backend`, `--model`, `--effort`, `--use-project-bindings`, `--routing-profile`, `--allow-provider-switch`, `--backend-reason`, `--codex-config` |
-| `ergora workflow run-input` | Invoke one admitted leaf under strict read-only policy | `--input-digest`, `--mode`, `--original-evidence RUN_ID INPUT_SHA256 RESULT_SHA256`, `--backend`, `--model`, `--effort`, `--use-project-bindings`, `--routing-profile`, `--allow-provider-switch`, `--backend-reason`, `--codex-config`, `--inactivity-timeout`, `--timeout` |
+| `ergora workflow check-input` | Run static admission checks for one project and leaf input | `--input-digest`, `--mode`, `--backend`, `--model`, `--effort`, `--use-project-bindings`, `--allow-provider-switch`, `--backend-reason`, `--codex-config` |
+| `ergora workflow run-input` | Invoke one admitted leaf under strict read-only policy | `--input-digest`, `--mode`, `--backend`, `--model`, `--effort`, `--use-project-bindings`, `--allow-provider-switch`, `--backend-reason`, `--codex-config`, `--inactivity-timeout`, `--timeout` |
 | `ergora run graph leaf` | Inspect original input, prompt, and result receipts for one run ID | `--max-result-bytes` |
 | `ergora workflow revise` | Check or publish a revision | `--base-digest`, `--document`, `--check`, `--impact` |
 | `ergora workflow plan-revisions` | Inspect a revision plan | SELECTION |

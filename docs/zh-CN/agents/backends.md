@@ -6,7 +6,7 @@
 
 ## 项目选择与独立调用
 
-通过控制台“工具绑定”为每个角色选择工具（既可使用顶部的“角色后端与模型路由矩阵”按模板批量切换，也可点各角色卡片单独配置），也可以使用 JSON。`GET /api/routing-profiles` 暴露的内置路由预设包括推荐的 `hybrid-gemini-codex`（盘点、规划、审查与分析角色使用 `antigravity-cli`，`implementer` 使用 `codex`）、`hybrid-claude-codex`、`all-gemini`、`all-claude` 与 `all-codex`。`POST /api/projects/{project_id}/role-bindings/preview` 在零写入下计算确定性 `preview_sha256`。控制台批量确认提交该 `preview_sha256` 和期望项目 `revision`。HTTP `PUT /api/projects/{project_id}/role-bindings` 要求传入两项，并在写入前校验。对 schema 声明了 `model` 字段的后端，绑定在 `model_catalog` 建议之外完全支持任意自定义模型 ID，既不改写已冻结的运行中任务，也绝不静默切换模型：
+通过控制台“工具绑定”为每个角色选择工具（既可使用顶部的“角色后端与模型路由矩阵”按模板批量切换，也可点各角色卡片单独配置），也可以使用 JSON。`POST /api/projects/{project_id}/role-bindings/preview` 在零写入下计算确定性 `preview_sha256`。控制台批量确认提交该 `preview_sha256` 和期望项目 `revision`。HTTP `PUT /api/projects/{project_id}/role-bindings` 要求传入两项，并在写入前校验。对 schema 声明了 `model` 字段的后端，绑定在 `model_catalog` 建议之外完全支持任意自定义模型 ID，既不改写已冻结的运行中任务，也绝不静默切换模型：
 
 ```json
 {"tool":"codex","model":"YOUR_MODEL_ID"}
@@ -120,30 +120,9 @@ ergora run agent run PROJECT implementer --prompt task.md --timeout 300
 
 Antigravity 使用原生登录，可在绑定中设置可选的 `model` 和 `effort`。对于原生实现调用，Ergora 通过 `--sandbox` 请求终端沙箱，实际效果取决于 Linux namespace 支持与原生权限。无头模式可能拒绝需要审批的工具请求后仍返回成功答复，须以实际 Git diff 和测试结果确认实现是否完成。[Antigravity 无头模式权限](https://antigravity.google/docs/cli/headless) · [沙箱要求](https://antigravity.google/docs/sandbox/)
 
-独立调用的 `text-only` 在隔离目录中安装 `PreToolUse` 拒绝钩子，并传入仅本次会话生效的工具拒绝规则。显式选择 `readonly-tools` 时，可用原生工具读取文件、搜索和列目录。会话规则拒绝模型调用 shell、写入、MCP 和 URL 工具，Ergora 审计原生工具事件。Linux Landlock 限制文件系统访问，写入限于工作区之外的运行时路径。适配器固定可执行文件，为每次调用设置独立 `HOME` 和临时目录，仅读取认证材料。检测到启用的工作区自定义配置时拒绝启动。Landlock 不隔离宿主网络，CLI 仍会连接推理服务。[只读工作区调用](../definitions/workflows/leaf-calls.md#用只读工具检查登记的工作区)
+独立调用的 `text-only` 在隔离目录中安装 `PreToolUse` 拒绝钩子并传入仅本次会话生效的工具拒绝规则；`task-mcp` 则在 Linux Landlock 文件系统边界内仅开放 Ergora 的冻结只读 `ergora_task` 工具。适配器固定可执行文件，在隔离的空工作目录中运行，为每次调用设置独立 `HOME`、临时目录与只读认证副本，并审计原生工具事件。Landlock 不隔离宿主网络，CLI 仍会连接推理服务。[通过任务 MCP 读取固定附件](../definitions/workflows/leaf-calls.md#通过任务-mcp-读取固定附件)
 
-Antigravity CLI 1.5.22 会在封装后的用户正文达到 192,000 个 UTF-8 字节时截断。Ergora 在 `text-only` 和 `readonly-tools` 中将编译后的提示词限制为 190,000 字节，超限时报告实际大小。可以缩减可选上下文后重新准备输入，也可以显式选择其他已获准的后端。获得工作区读取权限后，`readonly-tools` 可以按需检查已登记工作区中的大文件。
-
-独立审查时，选择同一项目中的一个原组合运行。准备允许使用 Antigravity 且显式授予 `workspace` 读取权限的审查叶。在 `original-run.json` 中检查 `run.status` 为 `succeeded`。检查 `result.document.artifacts.response` 含有可读文本。将 `run.id`、`input.digest` 和 `result.sha256` 分别填入 `RUN_ID`、`INPUT_SHA256` 和 `RESULT_SHA256`。
-
-```bash
-ergora run graph leaf my-project RUN_ID > ./original-run.json
-
-ergora workflow prepare-from-manifest ./review-manifest root/review \
-  --task ./review-task.txt --directory ./prepared-review --max-prompt-bytes 190000 \
-  --original-evidence RUN_ID INPUT_SHA256 RESULT_SHA256
-```
-
-将准备结果的 `digest` 填入 `INPUT_DIGEST`。可在 `prepare` 或 `prepare-from-manifest` 重复传入 `--original-evidence`，按读取顺序冻结多条原证据。输入摘要覆盖证据选择，提示词仅增加简短的读取指引。以下两个命令都从已准备的输入读取引用。调用时若另传引用，其内容和顺序须与冻结选择相同。对于准备时未冻结证据选择的输入，调用时传入的引用记录在该次调用中。
-
-```bash
-ergora workflow check-input my-project ./prepared-review \
-  --backend antigravity-cli --mode readonly-tools --input-digest "$INPUT_DIGEST" &&
-ergora workflow run-input my-project ./prepared-review \
-  --backend antigravity-cli --mode readonly-tools --input-digest "$INPUT_DIGEST"
-```
-
-Ergora 在启动审查者前检查原输入、提示词和结果。审查者通过只读清单读取响应分段。每段最多 40,000 个 UTF-8 字节和 500 行。审查结果仅供参考。调用记录中的 `formal_execution_authorized` 为 `false`。
+Antigravity CLI 1.5.22 会在封装后的用户正文达到 192,000 个 UTF-8 字节时截断。Ergora 在 `text-only` 和 `task-mcp` 中将编译后的提示词限制为 190,000 字节，超限时报告实际大小。可以缩减可选上下文、通过 `task-mcp` 附件或冻结仓库视图按需读取大材料，或显式选择其他已获准的后端。由于 Antigravity CLI 还会将超过 10 KiB（10,240 字节）的 MCP 工具输出截断到不可读的临时文件，Ergora 为 `antigravity-cli` 的 `task-mcp` 范围将 `max_response_bytes` 固定为 9,216 个序列化字节，并在回执核验时交叉验证完整的原生读取交付摘要。
 
 DeepSeek 使用原生配置的默认模型，通过 `headless` profile 和原生 `workspace-write` 预设运行。Ergora 从 stdin 提供任务，并用最终 CLI 叠加配置选择新会话与 JSON 输出。随附的 DeepSeek Harness CLI 0.2.2-rc.2 无头配置按启动环境变量、工作目录 `.env`、`DSH_HOME/.env` 的顺序解析 API key。使用 GUI 管理的密钥或登录状态需在原生配置中显式启用对应 provider。[DeepSeek 无头凭据](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.2/packages/bundle/headless/README.md#credentials)
 
@@ -167,7 +146,7 @@ python -m ergora.agents.a2a_codex_peer --workspace "$PWD" --ready-file ./peer.js
 
 表单目前支持 string、number、integer、array 和 enum。`x-ergora-*` 字段仅提供表单枚举标签、平台默认值、项目 task queue 默认值与输入步长。描述不会注入已保存绑定或运行快照，也不改变 Agent 运行时默认值。核心使用同一配置 JSON Schema 进行结构校验，既有角色、路径、URL 和可信门禁继续由业务所有者负责；具体类型、错误路径及兼容规则见[结构化格式合同](../architecture/contracts/formats.md)。目录不加载用户 Python 插件，也不保存密钥值。
 
-Claude Code 的独立组合叶支持 `text-only` 和 `task-mcp`。任务 MCP 只读取所选叶及其祖先的固定资源，使用 Claude 的 bare 模式认证。这两种模式通过 CLI 和服务限制工具。Antigravity 的工作区 `readonly-tools` 模式见上文。[通过任务 MCP 读取固定附件](../definitions/workflows/leaf-calls.md#通过任务-mcp-读取固定附件)
+Claude Code 与 Antigravity CLI 的独立组合叶均支持 `text-only` 和 `task-mcp`。任务 MCP 仅读取所选叶及其祖先的固定资源、挂载的外部制品与冻结仓库视图；Claude 使用 bare 模式认证，Antigravity 通过 Linux Landlock 隔离进程。[通过任务 MCP 读取固定附件](../definitions/workflows/leaf-calls.md#通过任务-mcp-读取固定附件)
 
 独立组合调用前可用 `workflow check-input` 检查[能力与权限链](../definitions/workflows/leaf-calls.md#调用前查看能力与权限)。报告结合当前后端合同与原准入规则生成。实际调用会重复准入检查并保存相同结构的 policy。新增受限后端必须为对应模式实现 `composition_policy`。
 

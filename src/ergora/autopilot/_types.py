@@ -142,7 +142,6 @@ class DispatchTicket:
     project: str
     run_id: str
     expected_revision: int | None = None
-    expected_workspace: dict[str, Any] | None = None
     leaf_cap_enforced: bool = False
     window_deadline: float | None = None
     hard_timeout_source: str = "budget.wall_seconds"
@@ -168,7 +167,6 @@ class RunVerificationPolicy:
     """Expected admission/policy contract when verifying an inspected agent run."""
 
     mode: str | None = None
-    expected_workspace: dict[str, Any] | None = None
     has_leaf_timeout_cap: bool = False
     mcp_identity: dict | None = None
 

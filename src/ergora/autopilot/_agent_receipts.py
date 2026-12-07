@@ -184,7 +184,12 @@ def read_bound_leaf_task(supplied: dict, run: dict, leaf: dict, dispatch_round: 
     if hashlib.sha256(task).hexdigest() != request["task_sha256"]:
         raise ReceiptVerificationError(path, "frozen task SHA-256 mismatch")
     envelope = supplied.get("leaf_envelope")
-    if requires_leaf_envelope(run, leaf):
+    spilled_upstream = envelope.get("spilled_upstream") if isinstance(envelope, dict) else None
+    mode = effective_leaf_mode(run["config"], path)
+    if spilled_upstream and mode != "task-mcp":
+        raise ReceiptVerificationError(path, "spilled upstream artifacts require task-mcp mode")
+    expects_envelope = requires_leaf_envelope(run, leaf) or (mode == "task-mcp" and bool(spilled_upstream))
+    if expects_envelope:
         if not isinstance(envelope, dict) or (envelope["parent_run_id"], envelope["instance"], envelope["dispatch_round"]) != (
             run["run_id"], path, dispatch_round,
         ):
@@ -252,23 +257,17 @@ def matches_policy(run_meta: dict[str, Any], policy: RunVerificationPolicy | Non
         return True
     observed_policy = run_meta.get("policy")
     if isinstance(observed_policy, dict):
-        if policy.mode is not None and observed_policy.get("mode") != policy.mode:
-            return False
-        return not (
-            policy.mode == "readonly-tools"
-            and observed_policy.get("workspace") != policy.expected_workspace
-        )
-    return policy.mode != "readonly-tools"
+        return policy.mode is None or observed_policy.get("mode") == policy.mode
+    return True
 
 
 def _verify_provenance(original: dict, run: dict, path: str, required: bool) -> None:
     required = required or "owner_clock" in run or uses_scoped_rendering(run)
     mode = effective_leaf_mode(run["config"], path)
-    expected_ws = run.get("workspace") if mode == "readonly-tools" else None
-    policy = RunVerificationPolicy(mode=mode, expected_workspace=expected_ws)
+    policy = RunVerificationPolicy(mode=mode)
     missing_policy = (required or "policy" in original) and not isinstance(original.get("policy"), dict)
     if missing_policy or not matches_policy(original, policy):
-        raise ReceiptVerificationError(path, "original Agent policy differs from the admitted mode or workspace")
+        raise ReceiptVerificationError(path, "original Agent policy differs from the admitted mode")
     revision = run.get("project_revision")
     if required or (revision is not None and "project_revision" in original):
         observed = original.get("project_revision")
@@ -301,6 +300,22 @@ def completed_node(run: dict, path: str) -> dict:
     return node
 
 
+def _verify_spilled_upstream_sources(state: State, path: str, spilled_upstream: list[dict[str, Any]] | None) -> None:
+    for item in spilled_upstream or ():
+        try:
+            _, document = _result_document(state, item["run_id"], item["result_sha256"], item["instance"])
+        except ReceiptVerificationError as error:
+            raise ReceiptVerificationError(path, f"spilled upstream source could not be verified: {error}") from error
+        except (ValueError, RecursionError, FileNotFoundError) as error:
+            raise ReceiptVerificationError(path, f"spilled upstream source could not be verified: {error}") from error
+        text = response_text(document)
+        if text is None:
+            raise ReceiptVerificationError(path, f"spilled upstream {item['instance']} has no original response body")
+        raw = text.encode("utf-8")
+        if len(raw) != item["size"] or hashlib.sha256(raw).hexdigest() != item["sha256"]:
+            raise ReceiptVerificationError(path, f"spilled upstream {item['instance']} differs from its original response bytes")
+
+
 def verify_agent_leaf(state: State, run: dict, leaf: dict, *, require_policy: bool = False) -> VerifiedLeafReceipt:
     path = leaf["path"]
     if "capability" in leaf:
@@ -326,8 +341,15 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict, *, require_policy: bo
     run_dir = control / "autopilot" / "runs" / run["run_id"]
     dispatch_round, task = read_bound_leaf_task(supplied, run, leaf, node.get("completed_round"), run_dir)
     scope = {}
-    if "grant_sha256" in node or requires_mcp_receipt(run, leaf):
-        external, repo = _store.leaf_read_grants(run_dir, run, leaf)
+    spilled_upstream = (supplied.get("leaf_envelope") or {}).get("spilled_upstream")
+    if "grant_sha256" in node or requires_mcp_receipt(run, leaf) or spilled_upstream:
+        _verify_spilled_upstream_sources(state, path, spilled_upstream)
+        try:
+            external, repo = _store.leaf_read_grants(
+                run_dir, run, leaf, spilled_upstream=spilled_upstream, verify=bool(spilled_upstream),
+            )
+        except (OSError, ValueError) as error:
+            raise ReceiptVerificationError(path, str(error)) from error
         grant = agent_runs.task_mcp_grant_digest(external_artifacts=external, repo_view=repo)
         if grant != node.get("grant_sha256"):
             raise ReceiptVerificationError(path, "Task MCP grant differs from the reservation")

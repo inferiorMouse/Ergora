@@ -34,7 +34,7 @@ ergora run agent output my-project RUN_ID
 
 精确叶定义提供默认后端；`--backend` 与 `--model` 仅覆盖本次调用。切换后端时须重新选择模型，切勿沿用另一后端的模型名。执行与审查应优先选用不同后端；当 Claude 不可用时，显式选择 Codex/ChatGPT 并通过 `--backend-reason` 记录原因。失败不会暗中切换后端重试。退出码 0 表示成功，1 表示模型失败、超时、启动配置或结构错误，2 表示输入包或模式准入错误。
 
-独立叶节点默认允许连续 600 秒无活动。启动后，新的标准输出、标准错误输出以及受支持 SDK 的新进度事件或心跳均会重置计时。用 `--inactivity-timeout` 调整无活动时限。显式设置的 `--timeout` 从准入和准备开始前计算总耗时。两个参数同时设置时，先达到的时限结束调用。每个参数可设为 1–3600 秒。无活动超时在原 Run 中记录为 `timeout_reason: "inactivity"`。
+独立叶节点默认允许连续 1,200 秒无活动。启动后，新的标准输出、标准错误输出以及受支持 SDK 的新进度事件或心跳均会重置计时。用 `--inactivity-timeout` 调整无活动时限。显式设置的 `--timeout` 从准入和准备开始前计算总耗时。两个参数同时设置时，先达到的时限结束调用。每个参数可设为 1–3600 秒。无活动超时在原 Run 中记录为 `timeout_reason: "inactivity"`。
 
 也可以在精确叶定义中配置 [DeepSeek Harness 只读叶后端](../../agents/deepseek-harness.md#deepseek-harness-只读叶后端)，保留完整解释器、模型、API 服务与凭据变量引用，避免仅用不完整的 `--backend` 覆盖。它支持 `text-only` 和 `task-mcp`。原生工作区执行、正式任务恢复与持久会话仍不受该后端支持。持久项目会话遵循[项目原生开发会话合同](../../agents/deepseek-harness.md#项目原生开发会话)。
 
@@ -83,19 +83,6 @@ ergora workflow check-input my-project ./prepared-review --mode task-mcp --backe
 
 这是一份实现合同与当前准入报告，不启动服务或模型、不创建运行，也不检查 CLI 版本或认证。对 Codex 调用，`check-input` 准入报告附带 `inference_routing`，记录本次是否显式传入 `--codex-config` 或默认受 `--ignore-user-config` 约束，展示经脱敏的 provider/传输元数据（不含密钥值），并在省略 `--codex-config` 时仅做只读预检提示宿主 Codex 配置中的 `model_provider` 而绝不暗中加载。`run-input` 原回执记录配置来源、是否检测到宿主配置以及是否忽略该配置。本机配置路径、provider URL 和凭据状态不写入回执。使用 Codex 的 `--codex-config` 时，检查与运行共用推理字段解析与校验；不可读文件、无效 TOML、非法 provider 表、非法凭据环境变量名或无法编码字段会在创建运行前被拒绝。它不验证 provider 接受度、模型可用性或容量；Claude 忽略该 Codex 专用参数。`task-mcp` 仅检查 Linux 与顶层 SDK 存在性，实际 SDK 兼容性与连接在运行期预检。检查通过不构成正式批准，`formal_execution_authorized` 保持 false。实际执行会重新执行准入并保存同结构 `policy`，不会将先前检查当作授权令牌。
 
-## 用只读工具检查登记的工作区
-
-在支持 Landlock 的 Linux/WSL2 上登录 Antigravity CLI，再显式选择 `--mode readonly-tools`。叶的读取权限必须明确包含整个 `workspace`，且请求须在所供授权及每级祖先的范围内。准入会拒绝请求写入、shell 或工具网络访问的叶。读取范围更窄时，可用 `text-only` 内联材料或为 `task-mcp` 声明固定资源。
-
-```bash
-ergora workflow check-input my-project ./prepared-review --mode readonly-tools --backend antigravity-cli
-ergora workflow run-input my-project ./prepared-review --mode readonly-tools --backend antigravity-cli
-```
-
-此模式读取登记工作区中的实时文件。准入 policy 记录登记路径与目录身份，运行另存冻结的叶输入。适配器允许原生工具读取文件、搜索和列目录，拒绝 shell 命令、写入、MCP 和 URL 工具，并审计原生工具事件。Landlock 强制工作区文件系统只读。宿主网络不隔离，CLI 仍会连接推理服务。[Antigravity 后端细节](../../agents/backends.md#antigravity-cli-与-deepseek-cli)
-
-对独立图运行，可在 `workflow run` 中指定 `--mode readonly-tools`。每个 Agent 叶都必须声明整工作区读取权限并选择支持该模式的后端。图的默认模式为 `text-only`。
-
 ## 通过任务 MCP 读取固定附件
 
 在 Linux/WSL2 上，于运行 Ergora 的同一 Python 环境中安装可选依赖。在仓库根目录运行：
@@ -110,7 +97,7 @@ ergora workflow run-input my-project ./prepared-review --mode task-mcp --backend
 
 每次调用冻结一份[任务 MCP 范围声明](../../../../src/ergora/data/schemas/task-mcp-scope.json)。独立快照使用 v1，共享附件清单使用 v2。冻结附件最多 500 个文件，共 10,000,000 字节。内联范围序列化后上限为 16,000,000 字节，外部制品描述符另有 262,144 字节额度，仓库视图描述符另有 2,097,152 字节额度。服务解析获准的 URI，读取文件分页时重新打开经核验的文件。Linux 上的固定资源读取在每一层级使用不跟随链接的文件描述符，拒绝符号链接、硬链接与特殊文件。Windows 上此模式目前给出 Linux/WSL2 提示，既有 Windows 功能保持可用。
 
-`list(path="",offset=0,max_entries=100)` 分页返回授权 URI（每页条目元数据最多约 64 KiB）及 `inlined_in_prompt` 布尔标记（`true` 表示已在 `prompt.txt` 原文内联的 instructions、context 与 `SKILL.md`，`false` 表示附加 Skill 附件）；`read(path,offset=0,max_bytes=65536)` 按字节分页读取。响应包含文件大小、SHA256 与 `next_offset`；可解码块使用 UTF-8，二进制块或跨编码边界切分显式使用 base64。须按 `next_offset` 读完全部内容，不能将单次工具响应当作整个目录或文件，并使单叶任务正文范围与 `reasoning_effort` 与 `--timeout` 预算相匹配。
+`list(path="",offset=0,max_entries=100)` 分页返回授权 URI（每页条目元数据最多约 64 KiB）及 `inlined_in_prompt` 布尔标记（`true` 表示已在 `prompt.txt` 原文内联的 instructions、context 与 `SKILL.md`，`false` 表示附加 Skill 附件）；`read(path,offset=0,max_bytes=65536)` 按字节分页读取。响应包含文件大小、SHA256 与 `next_offset`；可解码块使用 UTF-8，二进制块或跨编码边界切分显式使用 base64。须按 `next_offset` 读完全部内容，不能将单次工具响应当作整个目录或文件，并使单叶任务正文范围与 `reasoning_effort` 与 `--timeout` 预算相匹配。范围声明还可按后端固定序列化响应上限（`max_response_bytes`，例如 `antigravity-cli` 上为 9,216 字节并在回执核验时交叉校验原生读取输出摘要）；`read` 除规范 URI 外还接受精确的范围局部选择器（如 `operator-evidence/0001`）。
 
 ### 核验附件完整读取
 

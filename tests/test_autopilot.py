@@ -101,7 +101,7 @@ def test_final_checkpoint_rechecks_frozen_evidence_stage(tmp_path: Path):
         state,
         raw_config={
             "project": "demo-proj",
-            "workflow": "training-optimization-specialists",
+            "workflow": "training-optimization",
             "goal": "Review operator-attested measured results",
             "specialist_groups": ["kernels-compile"],
             "auto_accept": True,
@@ -151,7 +151,7 @@ def _make_project(tmp_path: Path, project_id: str = "demo-proj") -> tuple[State,
         ((), "request_changes", "awaiting_acceptance", 1),
         (("approve",), "request_changes", "completed", 1),
         (("approve",), "reject", "completed", 1),
-        (("approve", "request_changes"), "approve", "awaiting_acceptance", 2),
+        (("approve", "request_changes"), "approve", "awaiting_acceptance", 1),
         (("approve", "approve"), "reject", "completed", 1),
     ],
 )
@@ -222,7 +222,7 @@ def test_review_routing_inherits_model_and_effort_only_for_same_backend(review, 
     ("antigravity-cli", "text-only", 189_999, 189_999),
     ("antigravity-cli", "text-only", 190_000, 190_000),
     ("antigravity-cli", "text-only", 190_001, 190_000),
-    ("antigravity-cli", "readonly-tools", 240_000, 190_000),
+    ("antigravity-cli", "task-mcp", 240_000, 190_000),
     ("codex", "task-mcp", 240_000, 240_000),
 ])
 def test_effective_prompt_limit_uses_the_selected_route_and_configured_budget(tool, mode, budget, expected):
@@ -261,7 +261,7 @@ def test_initial_leaf_prompt_capacity_refuses_run_before_backend(tmp_path: Path,
 
 
 @pytest.mark.parametrize(("settings", "reason"), [
-    ({"mode": "readonly-tools"}, "root/flow/map.*codex.*does not support readonly-tools"),
+    ({"mode": "readonly-tools"}, r"mode must be one of \['task-mcp', 'text-only'\]"),
     ({"routing": {"review_effort": "max"}}, "root/measurement/review.*antigravity-cli.*conflicts with --effort=max"),
     ({"routing": {"review_backend": "claude-code", "review_model": "claude-opus-4-6", "review_effort": "ultracode",
                   "allow_provider_switch": True, "backend_reason": "Exercise the original reasoning floor"}},
@@ -309,15 +309,13 @@ def test_mixed_autopilot_admits_text_only_with_frozen_route_order(tmp_path):
     assert agent_runs.runs(state, "demo-proj") == []
 
 
-@pytest.mark.parametrize("source", ["operator-override", "routing-profile:all-gemini", "project-binding:performance-analyst"])
+@pytest.mark.parametrize("source", ["operator-override", "project-binding:performance-analyst"])
 def test_autopilot_preflight_reports_effective_leaf_binding(tmp_path, source):
     state, _ = _make_project(tmp_path)
     binding = {"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh"}
     routing = {"allow_provider_switch": True, "backend_reason": "Confirm the selected route"}
     if source == "operator-override":
         routing.update(backend=binding["tool"], model=binding["model"], effort=binding["effort"])
-    elif source == "routing-profile:all-gemini":
-        routing.update(routing_profile="all-gemini", model=binding["model"])
     else:
         projects.bind_roles(state, "demo-proj", {"performance-analyst": binding}, expected_revision=1)
         routing["use_project_bindings"] = True
@@ -382,7 +380,7 @@ def test_declarative_config_formats_defaults_and_security_guards(tmp_path: Path,
     )
     toml_cfg = profiles.load_config_file(toml_path)
     assert toml_cfg["budget"]["leaf_timeout_seconds"] is None
-    assert toml_cfg["budget"]["inactivity_timeout_seconds"] == 600
+    assert toml_cfg["budget"]["inactivity_timeout_seconds"] == 1200
     assert toml_cfg["budget"]["max_concurrency"] == 2
     assert toml_cfg["budget"]["checkpoint_ttl_seconds"] == 300
     assert toml_cfg["checkpoints"]["kernel/assess"] == {"mode": "human", "when": "before"}
@@ -925,7 +923,7 @@ def test_non_readonly_leaf_never_silently_escalates_permissions(tmp_path: Path):
 @pytest.mark.parametrize("mode", [None, "text-only"])
 def test_supervisor_save_profile_preserves_declared_mode(tmp_path, load_in_chat, mode):
     state = State(tmp_path / "state")
-    raw = {"project": "demo-proj", "workflow": "engineering-review-orthogonal"}
+    raw = {"project": "demo-proj", "workflow": "engineering-review"}
     if mode is not None:
         raw["mode"] = mode
     path = tmp_path / "profile.json"
@@ -1637,7 +1635,7 @@ def test_native_codex_routing_diagnostic_uses_verified_failure(tmp_path: Path, m
 
 
 def test_verified_leaf_failure_keeps_the_specific_agent_error(tmp_path, monkeypatch):
-    specific = "Antigravity readonly-tools call attempted disallowed step: subagent"
+    specific = "Antigravity task-mcp call attempted disallowed step: subagent"
     observed = {
         "run": {"status": "failed", "input_digest": "expected-input", "error": specific},
         "stage_timing": {"state": "available", "available": True, "terminal_error": "startup_failed: event step_update"},
@@ -2713,7 +2711,7 @@ def test_bounded_parallel_dag_execution_and_concurrency_cap(tmp_path: Path):
         state,
         raw_config={
             "project": "ap-proj",
-            "workflow": "engineering-review-orthogonal",
+            "workflow": "engineering-review",
             "goal": "Bound 4-way review to max_concurrency=2",
             "auto_accept": True,
             "budget": {"wall_seconds": 60, "max_concurrency": 2, "max_rounds": 1},
@@ -2855,41 +2853,43 @@ def test_parallel_checkpoint_settling_and_live_stop(tmp_path: Path):
     assert final_par["node_states"]["root/kernel/assess"]["status"] == "pending"
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Antigravity readonly-tools runs on Linux")
-def test_readonly_tools_mode_config_cli_dispatch_and_fail_closed_guard(
+@pytest.mark.skipif(sys.platform != "linux", reason="Antigravity task-mcp runs on Linux")
+def test_task_mcp_mode_config_cli_dispatch_and_fail_closed_guard(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ):
-    state, repo = _make_project(tmp_path, "ap-proj")
-    assert set(profiles.VALID_MODES) == {"text-only", "task-mcp", "readonly-tools"}
+    state, _ = _make_project(tmp_path, "ap-proj")
+    assert set(profiles.VALID_MODES) == {"text-only", "task-mcp"}
     monkeypatch.setattr(landlock, "probe_landlock", lambda: landlock.LandlockProbe(True, 3, "linux", "fixture", 0, "fixture"))
-    readonly_routing = {
+    monkeypatch.setattr(agent_runs.task_mcp, "check_available", lambda: None)
+    scoped_routing = {
         "backend": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh",
-        "allow_provider_switch": True, "backend_reason": "Select the supported read-only tools backend",
+        "allow_provider_switch": True, "backend_reason": "Select the supported task-mcp backend",
     }
 
-    expected_workspace = agent_runs.readonly_tools_workspace(state.project("ap-proj"))
+    with pytest.raises(ValueError, match=r"mode must be one of \['task-mcp', 'text-only'\]"):
+        profiles.normalize_config({"project": "ap-proj", "workflow": "training-flow-map", "mode": "readonly-tools"})
 
-    cfg_yaml = tmp_path / "ro-tools.yaml"
+    cfg_yaml = tmp_path / "task-mcp.yaml"
     cfg_yaml.write_text(
         "project: ap-proj\n"
         "workflow: training-flow-map\n"
-        "goal: Inspect codebase with read-only tools\n"
-        "mode: readonly-tools\n",
+        "goal: Inspect frozen materials with task-mcp\n"
+        "mode: task-mcp\n",
         encoding="utf-8",
     )
     loaded = profiles.load_config_file(cfg_yaml, require_goal=True)
-    assert loaded["mode"] == "readonly-tools"
-    saved = profiles.save_profile(state, "ro-tools-prof", loaded)
+    assert loaded["mode"] == "task-mcp"
+    saved = profiles.save_profile(state, "task-mcp-prof", loaded)
     roundtripped = profiles.parse_config_bytes(profiles.export_profile_yaml(saved).encode("utf-8"), ".yaml")
-    assert roundtripped["mode"] == "readonly-tools"
+    assert roundtripped["mode"] == "task-mcp"
 
-    # CLI --mode readonly-tools pins project_revision + workspace in state.json
+    # CLI --mode task-mcp pins project_revision in state.json
     base_json = tmp_path / "base.json"
     base_json.write_text(
         json.dumps({"project": "ap-proj", "workflow": "training-flow-map", "goal": "CLI mode override",
-                    "routing": readonly_routing}),
+                    "routing": scoped_routing}),
         encoding="utf-8",
     )
     assert cli.main([
@@ -2900,7 +2900,7 @@ def test_readonly_tools_mode_config_cli_dispatch_and_fail_closed_guard(
         "start",
         str(base_json),
         "--mode",
-        "readonly-tools",
+        "task-mcp",
         "--max-concurrency",
         "3",
         "--inactivity-timeout",
@@ -2908,29 +2908,28 @@ def test_readonly_tools_mode_config_cli_dispatch_and_fail_closed_guard(
         "--no-advance",
     ]) == 0
     started_cli = json.loads(capsys.readouterr().out)
-    assert started_cli["config"]["mode"] == "readonly-tools"
+    assert started_cli["config"]["mode"] == "task-mcp"
     assert started_cli["config"]["budget"]["max_concurrency"] == 3
     assert started_cli["config"]["budget"]["inactivity_timeout_seconds"] == 120
     assert started_cli["project_revision"] == state.project("ap-proj")["revision"]
-    assert isinstance(started_cli["workspace"], dict)
-    assert started_cli["workspace"] == expected_workspace
+    assert "workspace" not in started_cli
 
-    # Custom leaf_runner receives exact mode, expected_revision, and expected_workspace
+    # Custom leaf_runner receives exact mode and expected_revision
     seen_reqs: list[dict[str, Any]] = []
 
     def capture_mode_runner(req: dict[str, Any]) -> dict[str, Any]:
         seen_reqs.append(req)
-        return {"status": "succeeded", "result": {"summary": "read-only ok"}}
+        return {"status": "succeeded", "result": {"summary": "task-mcp ok"}}
 
     completed = engine.advance_run(state, started_cli["run_id"], leaf_runner=capture_mode_runner)
     assert completed["status"] == "awaiting_acceptance"
-    assert seen_reqs[0]["mode"] == "readonly-tools"
+    assert seen_reqs[0]["mode"] == "task-mcp"
     assert seen_reqs[0]["inactivity_timeout"] == 120
     assert seen_reqs[0]["timeout"] is None
     assert seen_reqs[0]["expected_revision"] == started_cli["project_revision"]
-    assert seen_reqs[0]["expected_workspace"] == started_cli["workspace"]
+    assert "expected_workspace" not in seen_reqs[0]
 
-    # Backend run_input spy verifies exact mode, expected_revision, expected_workspace, timeout=None, inactivity_timeout=600
+    # Backend run_input spy verifies exact mode, expected_revision, timeout=None, inactivity_timeout=1200
     captured_kwargs: dict[str, Any] = {}
 
     def spy_run_input(*args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -2944,80 +2943,58 @@ def test_readonly_tools_mode_config_cli_dispatch_and_fail_closed_guard(
         raw_config={
             "project": "ap-proj",
             "workflow": "training-flow-map",
-            "goal": "Verify run_input kwargs for readonly-tools",
-            "mode": "readonly-tools",
-            "routing": readonly_routing,
+            "goal": "Verify run_input kwargs for task-mcp",
+            "mode": "task-mcp",
+            "routing": scoped_routing,
         },
     )
     assert spy_run["status"] == "failed"
-    assert captured_kwargs["kwargs"]["mode"] == "readonly-tools"
+    assert captured_kwargs["kwargs"]["mode"] == "task-mcp"
     assert captured_kwargs["kwargs"]["timeout"] is None
-    assert captured_kwargs["kwargs"]["inactivity_timeout"] == 600
+    assert captured_kwargs["kwargs"]["inactivity_timeout"] == 1200
     assert captured_kwargs["kwargs"]["expected_revision"] == spy_run["project_revision"]
-    assert captured_kwargs["kwargs"]["expected_workspace"] == spy_run["workspace"]
 
-    # Checkout identity drift between start_run and advance_run fails closed
-    drift_run = engine.start_run(
-        state,
-        raw_config={
-            "project": "ap-proj",
-            "workflow": "training-flow-map",
-            "goal": "Detect workspace drift on resume",
-            "mode": "readonly-tools",
-            "routing": readonly_routing,
-        },
-        options=engine.StartOptions(auto_advance=False),
-    )
-    with monkeypatch.context() as staged:
-        staged.setattr(agent_runs, "readonly_tools_workspace",
-                       lambda project: {"path": str(project["repo"]), "identity": [99, 9999]})
-        with pytest.raises(ValueError, match="Registered checkout changed"):
-            engine.advance_run(state, drift_run["run_id"], leaf_runner=capture_mode_runner)
-
-    with pytest.raises(ValueError, match="explicit workspace read grant"):
+    with pytest.raises(ValueError, match="Composition call mode"):
         agent_runs.check_restricted_permissions(
-            {"read": ["definitions"], "write": [], "shell": False, "network": []},
+            {"read": ["workspace"], "write": [], "shell": False, "network": []},
             "readonly-tools",
         )
 
-    # Inspected result whose policy.workspace mismatches pinned workspace fails closed to needs_reconciliation
+    # Inspected result whose policy.mode mismatches admitted mode fails closed to needs_reconciliation
     mismatched_obs = {
         "run": {
             "status": "succeeded",
             "input_digest": "dig1",
             "result_sha256": "sha1",
-            "policy": {"mode": "readonly-tools", "workspace": {"path": str(repo), "identity": {"dev": 0, "ino": 0}}},
+            "policy": {"mode": "text-only"},
         },
         "input": {"available": True},
         "prompt": {"available": True},
         "result": {"available": True, "sha256": "sha1", "document": {"summary": "ok"}},
     }
     monkeypatch.setattr(agent_runs, "inspect_run", lambda *_a, **_k: mismatched_obs)
-    ws_mismatch_out = _dispatch.inspect_verified_leaf_outcome(
+    mode_mismatch_out = _dispatch.inspect_verified_leaf_outcome(
         state,
         _dispatch.LeafVerificationTarget(
             project_id="ap-proj",
             agent_run_id="run123",
             expected_input_digest="dig1",
             role="analyst",
-            policy=_dispatch.RunVerificationPolicy(
-                mode="readonly-tools",
-                expected_workspace=expected_workspace,
-            ),
+            policy=_dispatch.RunVerificationPolicy(mode="task-mcp"),
         ),
     )
-    assert ws_mismatch_out.needs_reconciliation is True
+    assert mode_mismatch_out.needs_reconciliation is True
 
-    # Read-only workflow invariants still fail closed on write/shell leaves under readonly-tools
+    # Read-only workflow invariants still fail closed on write/shell leaves under task-mcp
     workspace_workflow = install_workspace_workflow(state, tmp_path / "workflows")
     workspace_run = engine.start_run(
         state,
         raw_config={
             "project": "ap-proj",
             "workflow": workspace_workflow,
-            "goal": "Ensure readonly-tools never executes write leaves",
-            "mode": "readonly-tools",
-            "routing": readonly_routing,
+            "goal": "Ensure task-mcp never executes write leaves",
+            "mode": "task-mcp",
+            "routing": scoped_routing,
         },
         options=engine.StartOptions(auto_advance=False),
     )
@@ -3908,7 +3885,7 @@ def test_admission_display_cli_and_tui(
     empty_ctx_lines = "\n".join(
         autopilot_cli.format_admission_lines(
             {
-                "mode": "readonly-tools",
+                "mode": "task-mcp",
                 "context": {
                     "access": "custom-future-access",
                     "task_text_provided": False,
@@ -3921,7 +3898,7 @@ def test_admission_display_cli_and_tui(
             indent="",
         )
     )
-    assert "mode=readonly-tools | access=custom-future-access" in empty_ctx_lines
+    assert "mode=task-mcp | access=custom-future-access" in empty_ctx_lines
     assert "task_text=no | task_file=docs/task.md | context_files=none" in empty_ctx_lines
     assert "Evidence (" not in empty_ctx_lines
     assert "Routes      : none" in empty_ctx_lines
@@ -5141,7 +5118,7 @@ def test_backfill_rejection_preserves_in_flight_needs_reconciliation(
 def test_preset_coverage_and_specialist_subset_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     state, _ = _make_project(tmp_path)
     presets = workflow_definitions.presets()
-    specialist_id = "training-optimization-specialists"
+    specialist_id = "training-optimization"
     spec_preset = next(item for item in presets if item["id"] == specialist_id)
     spec_coverage = spec_preset["coverage"]
 
@@ -5155,7 +5132,7 @@ def test_preset_coverage_and_specialist_subset_admission(tmp_path: Path, monkeyp
     assert "carryover_blockers" not in legacy_norm["inputs"]
     subset_norm = profiles.normalize_config({
         "project": "demo-proj",
-        "workflow": "training-optimization-specialists",
+        "workflow": "training-optimization",
         "goal": "g",
         "specialist_groups": ["kernels-compile", "moe-comm"],
     })
@@ -5195,7 +5172,7 @@ def test_preset_coverage_and_specialist_subset_admission(tmp_path: Path, monkeyp
         state,
         raw_config={
             "project": "demo-proj",
-            "workflow": "training-optimization-specialists",
+            "workflow": "training-optimization",
             "goal": "Full specialist fanout",
             "auto_accept": True,
             "budget": {"wall_seconds": 60, "max_concurrency": 4, "max_rounds": 1},
@@ -5215,7 +5192,7 @@ def test_preset_coverage_and_specialist_subset_admission(tmp_path: Path, monkeyp
         state,
         raw_config={
             "project": "demo-proj",
-            "workflow": "training-optimization-specialists",
+            "workflow": "training-optimization",
             "goal": "Focused kernel + MoE specialist subset",
             "specialist_groups": ["kernels-compile", "moe-comm"],
             "auto_accept": True,
@@ -5252,7 +5229,7 @@ def test_preset_coverage_and_specialist_subset_admission(tmp_path: Path, monkeyp
             state,
             raw_config={
                 "project": "demo-proj",
-                "workflow": "training-optimization-specialists",
+                "workflow": "training-optimization",
                 "goal": "Unknown group",
                 "specialist_groups": ["nonexistent-group"],
             },
@@ -5261,7 +5238,7 @@ def test_preset_coverage_and_specialist_subset_admission(tmp_path: Path, monkeyp
     with pytest.raises(ValueError, match="non-empty list"):
         profiles.normalize_config({
             "project": "demo-proj",
-            "workflow": "training-optimization-specialists",
+            "workflow": "training-optimization",
             "goal": "Empty list",
             "specialist_groups": [],
         })
@@ -5289,7 +5266,7 @@ def test_preset_coverage_and_specialist_subset_admission(tmp_path: Path, monkeyp
                 state,
                 raw_config={
                     "project": "demo-proj",
-                    "workflow": "training-optimization-specialists",
+                    "workflow": "training-optimization",
                     "goal": "Reject malformed coverage contract",
                 },
                 options=engine.StartOptions(auto_advance=False),
@@ -6708,7 +6685,7 @@ def test_node_overrides_validate_original_workflow_before_selected_specialists(t
             state,
             raw_config={
                 "project": "demo-proj",
-                "workflow": "training-optimization-specialists",
+                "workflow": "training-optimization",
                 "goal": "Inspect the compiled routes",
                 "specialist_groups": ["kernels-compile"],
                 "routing": {"node_overrides": {path: {"effort": "max"} for path in paths}},
@@ -6790,8 +6767,8 @@ def test_ambient_codex_config_guidance_uses_a_sanitized_path(tmp_path, monkeypat
     ambient.mkdir()
     (ambient / "config.toml").write_text('model_provider = "private-provider"\n', encoding="utf-8")
     monkeypatch.setenv("CODEX_HOME", str(ambient))
-    config = profiles.normalize_config({"project": "demo-proj", "workflow": "training-flow-map", "mode": "readonly-tools"})
-    routes = [{"tool": "antigravity-cli", "mode": "readonly-tools"}, {"tool": "codex", "mode": "text-only"}]
+    config = profiles.normalize_config({"project": "demo-proj", "workflow": "training-flow-map", "mode": "task-mcp"})
+    routes = [{"tool": "antigravity-cli", "mode": "task-mcp"}, {"tool": "codex", "mode": "text-only"}]
     warning, = _dispatch.route_admission_diagnostics(config, routes)
     assert warning["ambient_config_path"] == "$CODEX_HOME/config.toml"
     assert warning["ambient_config_path"] in warning["message"]
@@ -6962,9 +6939,8 @@ def test_scoped_evidence_uses_frozen_files_and_reduces_compiled_bytes(tmp_path, 
     archived = dict(run)
     del archived["render_policy"]
     inline = _dispatch.build_leaf_task(archived, leaf).content
-    for mode in ("text-only", "readonly-tools"):
-        mode_task = _dispatch.build_leaf_task({**run, "config": {**run["config"], "mode": mode}}, leaf)
-        assert all(raw in mode_task.content for raw in bodies)
+    mode_task = _dispatch.build_leaf_task({**run, "config": {**run["config"], "mode": "text-only"}}, leaf)
+    assert all(raw in mode_task.content for raw in bodies)
     assert all(raw in inline for raw in bodies)
 
     def inspect_dispatch(attempt):
@@ -6997,6 +6973,7 @@ def test_scoped_evidence_uses_frozen_files_and_reduces_compiled_bytes(tmp_path, 
 @pytest.mark.parametrize(("override", "message"), [
     ({}, "at least one of backend, model, effort, or mode"),
     ({"mode": "native"}, "mode must be one of"),
+    ({"mode": "readonly-tools"}, "mode must be one of"),
     ({"mode": None}, "mode must be one of"),
     ({"mode": ["text-only"]}, "mode must be one of"),
     ({"mode": "text-only", "tool": "codex"}, "Unknown key.*tool"),
@@ -7016,7 +6993,7 @@ def test_leaf_mode_profile_preserves_only_explicit_fields():
     empty = profiles.normalize_config({**base, "routing": {"node_overrides": {}}})
     assert "node_overrides" not in empty["routing"]
     assert canonical_sha256(empty) == canonical_sha256(legacy)
-    assert canonical_sha256(legacy) == "4f5c57ab099e21eb93b0e9c6cfa952c1894b767776c133c7ca5e15afdee1d4f4"
+    assert canonical_sha256(legacy) == "dbd68d70970f58967b3fd6739adcd45ded4eacd65f30c772d1785d0dc2efad69"
     assert profiles.export_profile_yaml(empty).encode() == profiles.export_profile_yaml(legacy).encode()
 
     overrides = {
@@ -7061,11 +7038,11 @@ def test_mixed_leaf_modes_dispatch_with_admitted_prompt_limits_after_reload(tmp_
         assert row["mode_source"] == ("routing.node_overrides" if row["path"] in overrides else "mode")
         if row["path"] == "root/analysis/design":
             assert row["source"] == "definition-selected" and row["requested_effort"] is None
-    assert started["workspace"] is None
+    assert "workspace" not in started
     dispatched = {}
 
     def runner(request):
-        assert request["expected_workspace"] is None
+        assert "expected_workspace" not in request
         dispatched[request["leaf"]["path"]] = request["mode"]
         return {"status": "succeeded", "result": {"summary": "Reviewed", "verdict": "approve"}}
 
@@ -7077,7 +7054,6 @@ def test_mixed_leaf_modes_dispatch_with_admitted_prompt_limits_after_reload(tmp_
 
 @pytest.mark.parametrize(("selection", "details"), [
     (("test-training-dag", "root/analysis/design", "task-mcp"), ("experiment-planner", "antigravity-cli", "requires Linux")),
-    (("test-training-dag", "root/flow/map", "readonly-tools"), ("performance-analyst", "codex", "does not support")),
     (("test-training-dag", "root/flow/map", "task-mcp"), ("performance-analyst", "codex", "requires Linux")),
     (("test-workspace-work", "root/implement", "task-mcp"), ("implementer", "codex", "cannot satisfy write")),
 ])
@@ -7107,22 +7083,22 @@ def test_leaf_mode_override_requires_a_selected_leaf(tmp_path, path, reason):
     state, _ = _make_project(tmp_path)
     with pytest.raises(ValueError, match=rf"{reason}.*{path}"):
         engine.start_run(state, raw_config={
-            "project": "demo-proj", "workflow": "training-optimization-specialists", "goal": "Select specialists",
+            "project": "demo-proj", "workflow": "training-optimization", "goal": "Select specialists",
             "specialist_groups": ["kernels-compile"], "routing": {"node_overrides": {path: {"mode": "task-mcp"}}},
         })
     assert not (state.root / "autopilot" / "runs").exists()
 
 
-def test_owner_receipts_reject_live_workspace_on_any_selected_leaf(tmp_path, monkeypatch):
+def test_owner_receipts_reject_retired_readonly_tools_on_any_selected_leaf(tmp_path, monkeypatch):
     mode = "readonly-tools"
     state, _ = _make_project(tmp_path)
     monkeypatch.setattr(engine._owner_receipts, "admission_clock", lambda _root: {"clock": "test"})
     path = "root/specialists/kernels-compile"
-    with pytest.raises(ValueError, match=rf"Owner receipts require text-only.*{path}.*{mode}"):
+    with pytest.raises(ValueError, match=r"mode must be one of"):
         engine.start_run(
             state,
             raw_config={
-                "project": "demo-proj", "workflow": "training-optimization-specialists", "goal": "Review specialists",
+                "project": "demo-proj", "workflow": "training-optimization", "goal": "Review specialists",
                 "mode": "text-only", "routing": {"node_overrides": {path: {"mode": mode}}},
             },
             options=engine.StartOptions(owner_receipts=True, auto_advance=False),
@@ -7147,45 +7123,6 @@ def test_leaf_mode_override_enforces_adapter_prompt_capacity(tmp_path):
         })
     assert engine.list_runs(state) == []
     assert agent_runs.runs(state, "demo-proj") == []
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="Antigravity readonly-tools requires Linux")
-def test_leaf_mode_override_pins_workspace_across_resume(tmp_path, monkeypatch):
-    state, repo = _make_project(tmp_path)
-    monkeypatch.setattr(landlock, "probe_landlock", lambda: landlock.LandlockProbe(True, 3, "linux", "fixture", 0, "fixture"))
-    monkeypatch.setattr(agent_runs.task_mcp, "check_available", lambda: None)
-    path = "root/analysis/design"
-    review = "root/measurement/review"
-    run = engine.start_run(state, raw_config={
-        "project": "demo-proj", "workflow": install_training_dag(state, tmp_path, require_flow_map=False),
-        "goal": "Inspect the registered checkout", "auto_accept": True,
-        "routing": {"node_overrides": {path: {"mode": "readonly-tools"}, review: {"mode": "task-mcp"}}},
-    }, options=engine.StartOptions(auto_advance=False))
-    workspace = agent_runs.readonly_tools_workspace(state.project("demo-proj"))
-    assert run["workspace"] == workspace
-    dispatched = {}
-
-    def runner(request):
-        prepared = workflow_definitions.inspect_input(request["input_dir"])
-        assert Path(prepared["inventory_root"]) == state.root / "autopilot" / "runs" / run["run_id"]
-        assert not (request["input_dir"] / "assets").exists()
-        dispatched[request["leaf"]["path"]] = (request["mode"], request["expected_workspace"])
-        return {"status": "succeeded", "result": {"summary": "Reviewed", "verdict": "approve"}}
-
-    original = repo.rename(tmp_path / "original")
-    repo.mkdir()
-    with pytest.raises(ValueError, match="Registered checkout changed"):
-        engine.advance_run(state, run["run_id"], leaf_runner=runner)
-    assert dispatched == {}
-    repo.rmdir()
-    original.rename(repo)
-    finished = engine.advance_run(state, run["run_id"], leaf_runner=runner)
-    assert finished["status"] == "completed", finished["stop_reason"]
-    assert dispatched == {
-        **dict.fromkeys((leaf["path"] for leaf in run["leaves"]), ("text-only", None)),
-        path: ("readonly-tools", workspace),
-        review: ("task-mcp", None),
-    }
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backend")
@@ -7230,17 +7167,17 @@ def test_review_leaves_budget_defaults_and_coverage_classification(tmp_path: Pat
     state, _ = _make_project(tmp_path)
     cfg = profiles.normalize_config({
         "project": "demo-proj",
-        "workflow": "engineering-review-orthogonal",
+        "workflow": "engineering-review",
         "goal": "Review candidate diff",
     })
     assert cfg["budget"]["wall_seconds"] == profiles.REVIEW_DEFAULT_WALL_SECONDS
-    assert cfg["budget"]["inactivity_timeout_seconds"] == profiles.REVIEW_DEFAULT_INACTIVITY_TIMEOUT_SECONDS
+    assert cfg["budget"]["inactivity_timeout_seconds"] == profiles.DEFAULT_INACTIVITY_TIMEOUT_SECONDS
     assert cfg["budget"]["max_rounds"] == profiles.REVIEW_DEFAULT_MAX_ROUNDS
     assert profiles.normalize_config(cfg) == cfg
 
     explicit = profiles.normalize_config({
         "project": "demo-proj",
-        "workflow": "engineering-review-orthogonal",
+        "workflow": "engineering-review",
         "goal": "Explicit budget wins",
         "budget": {"wall_seconds": 900, "inactivity_timeout_seconds": 300, "max_rounds": 2},
     })
@@ -7263,7 +7200,7 @@ def test_node_overrides_heterogeneous_backend_model_routing_and_preflight(tmp_pa
     state, _ = _make_project(tmp_path)
     cfg = profiles.normalize_config({
         "project": "demo-proj",
-        "workflow": "engineering-review-orthogonal",
+        "workflow": "engineering-review",
         "goal": "Mix Gemini and Codex across review axes",
         "mode": "text-only",
         "routing": {
@@ -7370,7 +7307,7 @@ def test_advance_retry_failed_preserves_completed_leaves_and_blocks_unsafe_retri
         state,
         raw_config={
             "project": "demo-proj",
-            "workflow": "engineering-review-orthogonal",
+            "workflow": "engineering-review",
             "goal": "Retry single timed-out review leaf without rerunning completed siblings",
             "auto_accept": True,
             "leaf_skills": {"root/correctness": "ergora-pretraining-reviewer"},
@@ -7494,7 +7431,7 @@ def test_start_run_with_review_packet_verifies_and_freezes_candidate_evidence(tm
         state,
         raw_config={
             "project": "demo-proj",
-            "workflow": "engineering-review-orthogonal",
+            "workflow": "engineering-review",
             "goal": "Review prepared local packet",
             "mode": mode,
         },
@@ -7545,7 +7482,7 @@ def test_start_run_with_review_packet_verifies_and_freezes_candidate_evidence(tm
             state,
             raw_config={
                 "project": "demo-proj",
-                "workflow": "engineering-review-orthogonal",
+                "workflow": "engineering-review",
                 "goal": "Reject tampered packet",
             },
             options=engine.StartOptions(auto_advance=False, review_packet=packet_dir),
@@ -7567,7 +7504,7 @@ def test_group_review_findings_groups_by_file_and_severity_without_lossy_merge()
 
 
 _REVIEW_SKILL = "ergora-pretraining-reviewer"
-_REVIEW_CONFIG = {"project": "demo-proj", "workflow": "engineering-review-orthogonal",
+_REVIEW_CONFIG = {"project": "demo-proj", "workflow": "engineering-review",
                   "goal": "Review candidate changes", "auto_accept": True}
 _CORRECTNESS = "root/correctness"
 
@@ -7866,7 +7803,7 @@ def test_repo_view_packet_head_config_and_cli(tmp_path, capsys):
     packet_git(repo, "checkout", "--detach", anchor)
     state = State(tmp_path / "state")
     projects.create(state, "demo", repo)
-    config = {"project": "demo", "workflow": "engineering-review-orthogonal", "goal": "Review selected source"}
+    config = {"project": "demo", "workflow": "engineering-review", "goal": "Review selected source"}
     view = {"commit": "packet-head", "paths": ["caller.py"]}
     selected = {**config, "inputs": {"repo_view": view}}
     with pytest.raises(ValueError, match="packet-head requires --review-packet"):
@@ -7914,7 +7851,7 @@ def test_bundled_proposal_coverage(tmp_path, preset):
 def test_revise_from_requires_an_admitted_leaf(tmp_path):
     state, _ = _make_project(tmp_path)
     with pytest.raises(ValueError, match="revise_from must select an admitted leaf"):
-        engine.start_run(state, raw_config={"project": "demo-proj", "workflow": "training-optimization-specialists",
+        engine.start_run(state, raw_config={"project": "demo-proj", "workflow": "training-optimization",
                          "goal": "Revise selected leaves", "specialist_groups": ["kernels-compile"],
                          "loop": {"revise_from": "root/specialists/parallel-memory"}})
 
@@ -7934,7 +7871,7 @@ def test_human_final_accept_wait_reason(tmp_path):
 
 def test_selective_revision_requires_fresh_feedback(tmp_path):
     state, _ = _make_project(tmp_path)
-    config = {"project": "demo-proj", "workflow": "engineering-review-orthogonal",
+    config = {"project": "demo-proj", "workflow": "engineering-review",
               "goal": "Review the design", "loop": {"revise_from": "root/architecture"}, "auto_accept": True,
               "budget": {"max_rounds": 2}}
     metric = {"feedback_node": "root/correctness", "metric": "checks", "target": 1, "comparison": "at_least"}
@@ -7949,6 +7886,59 @@ def test_selective_revision_requires_fresh_feedback(tmp_path):
     assert run["status"] == "awaiting_acceptance" and run["round"] == 1
     assert "root/correctness" in run["pending_decision"]["summary"]
     assert "revise" in run["pending_decision"]["options"]
+
+
+def test_review_only_workflow_does_not_auto_loop_even_with_higher_max_rounds(tmp_path):
+    state, _ = _make_project(tmp_path)
+    calls: list[tuple[int, str]] = []
+
+    def review(attempt):
+        calls.append((attempt["round"], attempt["leaf"]["path"]))
+        decision = "request-changes" if attempt["leaf"]["path"] == "root/correctness" else "approve"
+        return {"status": "succeeded", "result": {"summary": f"verdict={decision}", "verdict": decision}}
+
+    run = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo-proj",
+            "workflow": "engineering-review",
+            "goal": "Review frozen candidate without pointless re-loops",
+            "auto_accept": True,
+            "budget": {"max_rounds": 3},
+        },
+        options=engine.StartOptions(leaf_runner=review),
+    )
+    assert run["status"] == "awaiting_acceptance"
+    assert run["round"] == 1
+    assert len(calls) == 4
+    assert "review-only workflow" in run["pending_decision"]["summary"]
+    assert run["acceptance_report"]["all_reviews_approved"] is False
+
+    # Targeting revise_from strictly at a downstream reviewer in a mixed workflow also stops at round 1.
+    mixed_calls: list[tuple[int, str]] = []
+
+    def mixed_review(attempt):
+        mixed_calls.append((attempt["round"], attempt["leaf"]["path"]))
+        if attempt["leaf"]["role"] == "reviewer":
+            return {"status": "succeeded", "result": {"summary": "blocked", "verdict": "request-changes"}}
+        return {"status": "succeeded", "result": {"summary": "authored"}}
+
+    mixed_run = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo-proj",
+            "workflow": "template-forge",
+            "goal": "Revise_from pointing only at reviewer should not auto-loop",
+            "auto_accept": True,
+            "loop": {"revise_from": "root/adversarial-stress-auditor"},
+            "budget": {"max_rounds": 3},
+        },
+        options=engine.StartOptions(leaf_runner=mixed_review),
+    )
+    assert mixed_run["status"] == "awaiting_acceptance"
+    assert mixed_run["round"] == 1
+    assert len(mixed_calls) == 2
+    assert "review-only workflow" in mixed_run["pending_decision"]["summary"]
 
 
 def test_independent_reviewer_revision_guards_for_author_and_reviewer(tmp_path):
@@ -8163,20 +8153,20 @@ def test_reviewer_rejection_feedback_includes_bounded_excerpt_and_receipt_ref(tm
 
 def test_specialist_fanout_defaults_to_3600s_wall_seconds():
     spec_cfg = profiles.normalize_config(
-        {"project": "demo-proj", "workflow": "training-optimization-specialists", "goal": "Screen all domains"}
+        {"project": "demo-proj", "workflow": "training-optimization", "goal": "Screen all domains"}
     )
     assert spec_cfg["budget"]["wall_seconds"] == profiles.SPECIALIST_DEFAULT_WALL_SECONDS == 3600
     assert "wall_seconds" in spec_cfg["budget"]["defaulted_fields"]
     assert spec_cfg["budget"]["max_rounds"] == profiles.DEFAULT_MAX_ROUNDS == 3
     assert spec_cfg["budget"]["leaf_timeout_seconds"] is None
-    assert spec_cfg["budget"]["inactivity_timeout_seconds"] == profiles.DEFAULT_INACTIVITY_TIMEOUT_SECONDS == 600
+    assert spec_cfg["budget"]["inactivity_timeout_seconds"] == profiles.DEFAULT_INACTIVITY_TIMEOUT_SECONDS == 1200
     assert profiles.normalize_config(spec_cfg) == spec_cfg
 
     # Explicit operator override is preserved as non-defaulted.
     explicit_cfg = profiles.normalize_config(
         {
             "project": "demo-proj",
-            "workflow": "training-optimization-specialists",
+            "workflow": "training-optimization",
             "goal": "Quick screen",
             "budget": {"wall_seconds": 1800},
         }
@@ -8239,7 +8229,7 @@ def test_explicit_node_overrides_and_review_backend_waive_switch_boilerplate_whi
         state,
         raw_config={
             "project": "demo-proj",
-            "workflow": "engineering-review-orthogonal",
+            "workflow": "engineering-review",
             "goal": "Switch reviewer leaves explicitly",
             "routing": {
                 "review_backend": "antigravity-cli",
@@ -8288,7 +8278,7 @@ def test_explicit_node_overrides_and_review_backend_waive_switch_boilerplate_whi
             state,
             raw_config={
                 "project": "demo-proj",
-                "workflow": "engineering-review-orthogonal",
+                "workflow": "engineering-review",
                 "goal": "No-op same-backend review_backend must not bypass model pin",
                 "routing": {
                     "backend": "codex",

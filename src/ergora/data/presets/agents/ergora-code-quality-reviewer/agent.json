@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-code-quality-reviewer",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Review micro code quality: intra-function duplication, guard proportionality, fragile cold-path tricks, and subtraction checks.",
   "roles": [
     "reviewer"
@@ -26,7 +26,7 @@
       "id": "ergora-code-quality-reviewer-skill",
       "kind": "skill",
       "path": "skills/ergora-code-quality-reviewer",
-      "digest": "78b3bf2dc9673dcc06b32d50b62fab21c8c38dd0c31cc8fed64145de196c5d08"
+      "digest": "1b371a422e830f5324da86f322a9818a6177a789660c04fc02d978a4e30099e2"
     }
   ],
   "invocation_minimum": {

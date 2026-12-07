@@ -11,6 +11,7 @@ import signal
 import sys
 import tempfile
 import threading
+import time
 from contextlib import aclosing, contextmanager, suppress
 from dataclasses import dataclass
 from difflib import get_close_matches
@@ -40,7 +41,7 @@ from ergora.evidence.mcp_cleanup import repo_manifest_path as repo_manifest_path
 from ergora.evidence.mcp_cleanup import shared_scope_root as shared_scope_root
 from ergora.evidence.mcp_cleanup import verify_cleanup as verify_cleanup
 from ergora.identity import canonical_json_bytes, canonical_sha256
-from ergora.storage.artifact_query import select_query_target
+from ergora.storage.artifact_query import MAX_SECONDS, bounded_integer, select_query_target
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore, VerifiedBlockFile
 from ergora.storage.assets import (
     fixed_directory,
@@ -331,6 +332,71 @@ def scope_tools(external_artifacts: dict | None, repo_view: dict | None) -> list
 class ScopeMounts(TypedDict, total=False):
     external_artifacts: dict | None
     repo_view: dict | None
+    max_response_bytes: int | None
+
+
+def _serialized_response_bytes(payload: dict) -> int:
+    """Upper bound on MCP JSON tool-output UTF-8 byte length (matches indent=2 wire format)."""
+    return len(json.dumps(payload, indent=2, ensure_ascii=True).encode("utf-8"))
+
+
+def _read_result(uri: str, details: dict, offset: int, chunk: bytes) -> dict:
+    size = details["size"]
+    end = offset + len(chunk)
+    try:
+        text, encoding = chunk.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        text, encoding = base64.b64encode(chunk).decode("ascii"), "base64"
+    return {"uri": uri, "sha256": details["sha256"], "size": size,
+            **{k: details[k] for k in ("commit", "overlay_sha256") if k in details},
+            "offset": offset, "encoding": encoding, "content": text,
+            "next_offset": end if end < size else None}
+
+
+def _decode_utf8_prefix(window: bytes, *, allow_tail_trim: bool) -> str | None:
+    try:
+        return window.decode("utf-8")
+    except UnicodeDecodeError:
+        if not allow_tail_trim:
+            return None
+        for trim in (1, 2, 3):
+            if len(window) <= trim:
+                break
+            try:
+                return window[:-trim].decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+        return None
+
+
+def _fit_read_payload(uri: str, details: dict, offset: int, window: bytes, limit: int) -> dict:
+    payload = _read_result(uri, details, offset, window)
+    if limit >= _PAGE_BYTES or _serialized_response_bytes(payload) <= limit:
+        return payload
+    text = _decode_utf8_prefix(window, allow_tail_trim=offset + len(window) < details["size"])
+    if text is not None:
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            candidate = _read_result(uri, details, offset, text[:mid].encode("utf-8"))
+            if _serialized_response_bytes(candidate) <= limit:
+                lo = mid
+            else:
+                hi = mid - 1
+        fitted = _read_result(uri, details, offset, text[:lo].encode("utf-8"))
+    else:
+        lo, hi = 0, len(window)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            candidate = _read_result(uri, details, offset, window[:mid])
+            if _serialized_response_bytes(candidate) <= limit:
+                lo = mid
+            else:
+                hi = mid - 1
+        fitted = _read_result(uri, details, offset, window[:lo])
+    if (window and lo == 0) or _serialized_response_bytes(fitted) > limit:
+        raise ValueError("Task MCP read response metadata exceeds response byte limit")
+    return fitted
 
 
 def freeze(prepared: dict, run_id: str, destination: Path, *, reference_input: bool = False,
@@ -339,6 +405,7 @@ def freeze(prepared: dict, run_id: str, destination: Path, *, reference_input: b
     if unknown := mounts.keys() - ScopeMounts.__annotations__.keys():
         raise TypeError(f"Unknown Task MCP scope options: {sorted(unknown)}")
     external_artifacts, repo_view = mounts.get("external_artifacts"), mounts.get("repo_view")
+    max_response_bytes = mounts.get("max_response_bytes")
     leaf = next(item for item in prepared["composition"]["instances"] if item["path"] == prepared["request"]["instance"])
     inventory = prepared["request"].get("attachment_inventory")
     if inventory is not None:
@@ -351,6 +418,8 @@ def freeze(prepared: dict, run_id: str, destination: Path, *, reference_input: b
     document = {"schema_version": 2 if inventory is not None else 1, "kind": "task-mcp-scope", "run_id": run_id,
                 "input_digest": prepared["digest"], "instance": leaf["path"], "tools": TOOLS,
                 "files": dict(sorted(entries.items()))}
+    if max_response_bytes is not None:
+        document["max_response_bytes"] = max_response_bytes
     if external_artifacts is not None:
         document["external_artifacts"] = external_artifacts
     if repo_view is not None:
@@ -447,10 +516,7 @@ def _external_resources(document: dict) -> dict[str, _ExternalArtifact]:
         definition_bundles.relative_path(uri, "External artifact")
         if uri in document["files"]:
             raise ValueError("External artifact URI already exists in the task scope")
-        resource = _ExternalArtifact(descriptor)
-        if len(json.dumps({"uri": uri, **resource.metadata()}, ensure_ascii=False).encode()) > _PAGE_BYTES:
-            raise ValueError("External artifact metadata exceeds the list page limit")
-        resources[uri] = resource
+        resources[uri] = _ExternalArtifact(descriptor)
     return resources
 
 
@@ -461,11 +527,14 @@ class ResourceView:
         contracts.validate(document, SCOPE_SCHEMA, "Task MCP scope")
         check_scope_capacity(document)
         self.document = document
+        self.max_response_bytes: int = document.get("max_response_bytes", _PAGE_BYTES)
         self.external = _external_resources(document)
         self.repo_files: dict[str, dict] = {}
         self._scope = scope
         self._query_slots = count()
         self.contents: dict[str, bytes | _SnapshotResource] = {}
+        self._evidence_selectors: dict[str, str] = {}
+        self._uri_to_selector: dict[str, str] = {}
         if "repo_view" in document:
             self._mount_repo(document["repo_view"])
         if document["schema_version"] == 2:
@@ -473,7 +542,12 @@ class ResourceView:
             self.contents.update({uri: _SnapshotResource(root, handle["relative_path"], handle["size"],
                                                          handle["sha256"], sealed=True)
                                   for uri, handle in document["files"].items()})
-            return
+        else:
+            self._load_inline_files(document, scope)
+        self._index_evidence_selectors()
+        self._validate_list_entry_limits()
+
+    def _load_inline_files(self, document: dict, scope: Path | None) -> None:
         total = 0
         for uri, details in document["files"].items():
             definition_bundles.relative_path(uri, "Task MCP")
@@ -494,6 +568,23 @@ class ResourceView:
             if len(content) != size or hashlib.sha256(content).hexdigest() != details["sha256"]:
                 raise ValueError("Task MCP scope content is oversized or differs from its identity")
             self.contents[uri] = content
+
+    def _validate_list_entry_limits(self) -> None:
+        all_names = self.contents.keys() | self.external.keys()
+        worst_next = max(len(all_names), 1000)
+        for name in all_names:
+            if _serialized_response_bytes({"files": [self._list_entry(name)], "next_offset": worst_next}) > self.max_response_bytes:
+                raise ValueError("Task resource metadata exceeds the list page limit")
+
+    def _index_evidence_selectors(self) -> None:
+        for uri, details in self.document["files"].items():
+            sources = details["sources"]
+            if len(sources) == 1 and sources[0].get("kind") == "operator_evidence":
+                selector = f"operator-evidence/{sources[0]['ordinal']:04d}"
+                if selector in self._evidence_selectors or selector in self.contents or selector in self.external:
+                    raise ValueError("Duplicate operator evidence selector in Task MCP scope")
+                self._evidence_selectors[selector] = uri
+                self._uri_to_selector[uri] = selector
 
     def _mount_repo(self, repo: dict) -> None:
         root = Path(repo["root"])
@@ -524,7 +615,10 @@ class ResourceView:
             return {"uri": name, **self.external[name].metadata()}
         raw = self.document["files"][name]
         details = {key: raw[key] for key in ("sha256", "size", "sources")}
-        return {"uri": name, **details, "inlined_in_prompt": _is_inlined_in_prompt(name, raw)}
+        entry = {"uri": name, **details, "inlined_in_prompt": _is_inlined_in_prompt(name, raw)}
+        if selector := self._uri_to_selector.get(name):
+            entry["selector"] = selector
+        return entry
 
     def list(self, path: str = "", offset: int = 0, max_entries: int = 100) -> dict:
         if path:
@@ -536,44 +630,41 @@ class ResourceView:
             raise ValueError("Unknown task resource directory")
         if offset > len(names):
             raise ValueError("List offset exceeds the selected directory")
-        selected, size = [], len(json.dumps({"files": [], "next_offset": len(names)}))
+        selected: list[dict] = []
         for name in names[offset:offset + max_entries]:
             entry = self._list_entry(name)
-            size += len(json.dumps(entry, ensure_ascii=False).encode("utf-8")) + 2
-            if size > 65536:
+            candidate_next = offset + len(selected) + 1 if offset + len(selected) + 1 < len(names) else None
+            if _serialized_response_bytes({"files": [*selected, entry], "next_offset": candidate_next}) > self.max_response_bytes:
                 if not selected:
-                    raise ValueError("Task resource metadata exceeds the 64 KiB list page limit")
+                    raise ValueError("Task resource metadata exceeds the list page limit")
                 break
             selected.append(entry)
         return {"files": selected,
                 "next_offset": offset + len(selected) if offset + len(selected) < len(names) else None}
 
     def read(self, path: str, offset: int = 0, max_bytes: int = 65536) -> dict:
-        if path not in self.contents and path not in self.external:
+        canonical = self._evidence_selectors.get(path, path)
+        if canonical not in self.contents and canonical not in self.external:
             hint = ""
             if len(path) <= 512:
                 definition_bundles.relative_path(path, "Task MCP")
-                matches = get_close_matches(path, sorted(self.contents.keys() | self.external.keys()), n=1)
+                candidates = sorted(self.contents.keys() | self.external.keys() | self._evidence_selectors.keys())
+                matches = get_close_matches(path, candidates, n=1)
                 if matches:
-                    hint = f" Closest available URI: {matches[0]}"
+                    matched = self._evidence_selectors.get(matches[0], matches[0])
+                    selector = self._uri_to_selector.get(matched)
+                    hint = f" Closest available URI: {matched}" + (f" (selector: {selector})" if selector else "")
             display = path[:256] + ("..." if len(path) > 256 else "")
             raise ValueError(f"Unknown task resource: {display!r}. Call list() to inspect valid URIs.{hint}")
-        definition_bundles.relative_path(path, "Task MCP")
-        content = self.external[path] if path in self.external else self.contents[path]
-        details = self._list_entry(path)
+        definition_bundles.relative_path(canonical, "Task MCP")
+        content = self.external[canonical] if canonical in self.external else self.contents[canonical]
+        details = self._list_entry(canonical)
         size = details["size"]
         contracts.validate(offset, {"type": "integer", "minimum": 0, "maximum": size}, "Read offset")
         contracts.validate(max_bytes, {"type": "integer", "minimum": 1, "maximum": _PAGE_BYTES}, "Read page size")
         end = min(offset + max_bytes, size)
         chunk = content[offset:end] if isinstance(content, bytes) else content.read(offset, end)
-        try:
-            text, encoding = chunk.decode("utf-8"), "utf-8"
-        except UnicodeDecodeError:
-            text, encoding = base64.b64encode(chunk).decode("ascii"), "base64"
-        return {"uri": path, "sha256": details["sha256"], "size": size,
-                **{k: details[k] for k in ("commit", "overlay_sha256") if k in details},
-                "offset": offset, "encoding": encoding, "content": text,
-                "next_offset": end if end < size else None}
+        return _fit_read_payload(canonical, details, offset, chunk, self.max_response_bytes)
 
     def grep(self, literal: str, *, ignore_case: bool = False, cursor: int = 0,
              max_scan_bytes: int = _SCAN_BYTES, max_hits: int = 100) -> dict:
@@ -594,7 +685,8 @@ class ResourceView:
 
     def _search_page(self, needle, ignore_case, cursor, max_scan_bytes, max_hits):
         hits: list[dict] = []
-        scanned = base = response_bytes = 0
+        scanned = base = 0
+        cursor_bound = max(sum(item["size"] for item in self.repo_files.values()), 1000)
 
         def page(next_cursor):
             return {"hits": hits, "scanned_bytes": scanned, "next_cursor": next_cursor}
@@ -615,8 +707,11 @@ class ResourceView:
                 start = 0
                 while (index := data.find(needle, start)) >= 0:
                     hit = {"uri": uri, "offset": pos + index}
-                    response_bytes += len(json.dumps(hit, indent=2).encode()) + 32
-                    if response_bytes > _PAGE_BYTES - 256:
+                    # Reserve the worst-case digit width for scanned_bytes and next_cursor (or JSON null).
+                    candidate = {"hits": [*hits, hit], "scanned_bytes": max_scan_bytes, "next_cursor": cursor_bound}
+                    if _serialized_response_bytes(candidate) > self.max_response_bytes:
+                        if not hits:
+                            raise ValueError("Task search hit exceeds the grep page limit")
                         return page(base + pos + index)
                     hits.append(hit)
                     start = index + 1
@@ -656,12 +751,37 @@ class ResourceView:
             raise ValueError("Unknown external artifact")
         if adapter not in ("sqlite_ro", "structured_filter"):
             raise ValueError("Unsupported artifact adapter")
+        requested_output = bounded_integer(options.get("max_output_bytes", _PAGE_BYTES), "max_output_bytes", 1, _PAGE_BYTES)
+        timeout = options.get("timeout_seconds", 10)
+        if type(timeout) not in (float, int) or not 0 < timeout <= MAX_SECONDS:
+            raise ValueError("timeout_seconds must be positive and at most 30")
         self._claim_query()
         resource = self.external[uri]
-        response = query_artifact(resource.handle, grant_root=resource.root, block_table_dir=resource.tables,
-                                  adapter=adapter, query=query, **options)
-        response["receipt"]["uri"] = uri
-        return response
+        if self.max_response_bytes >= _PAGE_BYTES:
+            response = query_artifact(resource.handle, grant_root=resource.root, block_table_dir=resource.tables,
+                                      adapter=adapter, query=query, **options)
+            response["receipt"]["uri"] = uri
+            return response
+        start = time.monotonic()
+        deadline = start + timeout
+        budget = min(requested_output, max(512, self.max_response_bytes - 1536))
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise ValueError("Artifact query timed out")
+            bounded_options = cast(QueryOptions, {**options, "max_output_bytes": budget, "timeout_seconds": left})
+            response = query_artifact(resource.handle, grant_root=resource.root, block_table_dir=resource.tables,
+                                      adapter=adapter, query=query, **bounded_options)
+            elapsed = time.monotonic() - start
+            if elapsed > timeout:
+                raise ValueError("Artifact query timed out")
+            response["receipt"]["uri"] = uri
+            response["receipt"]["wall_ms"] = int(elapsed * 1000)
+            if _serialized_response_bytes(response) <= self.max_response_bytes:
+                return response
+            if budget <= 256:
+                raise ValueError("External artifact query response exceeds response byte limit")
+            budget = max(256, budget // 2)
 
 
 def launch(scope: dict, audit: Path) -> dict:
@@ -670,13 +790,24 @@ def launch(scope: dict, audit: Path) -> dict:
 
 _LIST_TOOL_DESCRIPTION = (
     "List this call's read-only resources. Entries with inlined_in_prompt=true are already in the prompt. "
-    "Additional resources include Skill attachments and frozen operator evidence. Paginate with next_offset."
+    "Additional resources include Skill attachments, frozen operator evidence, and spilled upstream outputs. "
+    "Paginate with next_offset."
 )
 _READ_TOOL_DESCRIPTION = (
-    "Read up to 64 KiB of a scoped resource by virtual URI. Use inlined_in_prompt=false entries "
-    "to retrieve Skill attachments and frozen operator evidence. For large files, pass max_bytes=65536 "
+    "Read up to 64 KiB of a scoped resource by virtual URI or exact operator-evidence selector "
+    "(e.g. operator-evidence/0001). Use inlined_in_prompt=false entries to retrieve Skill attachments, "
+    "frozen operator evidence, and spilled upstream outputs. For large files, pass max_bytes=65536 "
     "(the default) to minimize round-trips. Paginate with next_offset."
 )
+
+
+def _read_tool_description(max_response_bytes: int) -> str:
+    if max_response_bytes >= _PAGE_BYTES:
+        return _READ_TOOL_DESCRIPTION
+    return (
+        "Read a scoped resource by virtual URI or exact operator-evidence selector (e.g. operator-evidence/0001). "
+        f"Responses are paged to stay within {max_response_bytes} serialized bytes. Paginate with next_offset."
+    )
 
 
 @dataclass(kw_only=True)
@@ -711,7 +842,8 @@ def _build_server(view: ResourceView, observe=None):
         return call
 
     server.add_tool(client_errors(view.list), name="list", description=_LIST_TOOL_DESCRIPTION, annotations=annotations)
-    server.add_tool(client_errors(view.read), name="read", description=_READ_TOOL_DESCRIPTION, annotations=annotations)
+    server.add_tool(client_errors(view.read), name="read", description=_read_tool_description(view.max_response_bytes),
+                    annotations=annotations)
 
     if "repo_view" in view.document:
         server.add_tool(client_errors(view.grep), name="grep", annotations=annotations, structured_output=False,
@@ -735,7 +867,8 @@ def _build_server(view: ResourceView, observe=None):
 def _audit_call(view: ResourceView, name: str, success: bool, payload: dict, arguments: dict) -> dict:
     fields: dict = {"tool": name}
     result = json.loads(payload["content"][0]["text"]) if success else payload.get("content", [])
-    uri = arguments.get("path", arguments.get("uri", "repo" if name == "grep" else ""))
+    uri = (result["uri"] if success and name == "read"
+           else arguments.get("path", arguments.get("uri", "repo" if name == "grep" else "")))
     operation = {"attempt": view.document["run_id"], "commit": view.document.get("repo_view", {}).get("commit"),
                  "tool": name, "success": success, "uri": uri if isinstance(uri, str) and len(uri) <= 1100 else None,
                  "offset": arguments.get("cursor" if name == "grep" else "offset", 0) if success else None,
@@ -1152,14 +1285,16 @@ def _scoped_reads(scope: dict, events: list[dict]):
         if isinstance(event.get("read"), dict) and event["read"].get("kind") == "repo_file":
             _validated_read_range(repo_files, event)
         elif (delivered := _validated_read_range(scope["files"], event)) is not None:
-            yield delivered
+            op = event.get("operation")
+            yield delivered[0], delivered[1], op.get("output_sha256") if isinstance(op, dict) else None
 
 
-def verify_reads(scope: dict, audit: bytes) -> dict:
+def verify_reads(scope: dict, audit: bytes, *, delivered_output_digests: frozenset[str] | None = None) -> dict:
     """Require continuous byte delivery of resources absent from the inline prompt.
 
-    The original invocation owns the scope/audit identities. These successful
-    server responses prove delivered ranges, not that a model understood them.
+    The original invocation owns the scope/audit identities. When native delivery
+    digests are supplied, only server read responses matched to intact native
+    tool outputs earn coverage credit.
     Inline instructions, context and SKILL.md are already in the sealed prompt.
     """
     files = scope['files']
@@ -1171,7 +1306,9 @@ def verify_reads(scope: dict, audit: bytes) -> dict:
     events = parse_audit_events(audit, 'Native resource read audit')
     if scope_digest is not None and any(event.get("scope_sha256") != scope_digest for event in events):
         raise ValueError("Read receipt belongs to a different task scope")
-    for uri, span in _scoped_reads(scope, events):
+    for uri, span, output_digest in _scoped_reads(scope, events):
+        if delivered_output_digests is not None and output_digest not in delivered_output_digests:
+            continue
         if uri in ranges:
             ranges[uri].append(span)
     coverage = {}
@@ -1184,8 +1321,10 @@ def verify_reads(scope: dict, audit: bytes) -> dict:
         if not intervals or end != required[uri]['size']:
             raise ValueError('Required scoped resource was not completely read: ' + uri)
         coverage[uri] = {'sha256': required[uri]['sha256'], 'size': required[uri]['size'], 'covered_bytes': end}
-    return {'schema_version': 1, 'kind': 'complete-resource-coverage', 'attachments': coverage,
-            'basis': 'Complete sealed inline material and continuous successful native read responses'}
+    basis = ('Complete sealed inline material and intact native read responses matched to server receipts'
+             if delivered_output_digests is not None
+             else 'Complete sealed inline material and continuous successful native read responses')
+    return {'schema_version': 1, 'kind': 'complete-resource-coverage', 'attachments': coverage, 'basis': basis}
 
 
 if __name__ == "__main__":

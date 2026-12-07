@@ -81,7 +81,7 @@ SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/rewind", "Inspect checkpoints and rewind session notes/transcript"),
     ("/clear", "Clear session transcript while preserving active local Goal Lock"),
     ("/model", "Show or switch session model preference and inspect project role bindings"),
-    ("/backend", "Inspect or switch per-role backends/models and routing profiles for the active project"),
+    ("/backend", "Inspect or switch per-role backends and models for the active project"),
     ("/permissions", "Show current execution mode and approval boundary"),
     ("/context", "Show pinned @references, #constraints, and session context"),
     ("/compact", "Compact transcript while preserving #constraints and Goal Lock"),
@@ -1100,11 +1100,7 @@ class TuiSession:
         lines = [header + ":"]
         for row in matrix["roles"]:
             lines.append(f"  - {row['role']:<20} {self._format_binding(row['binding'])}")
-        lines.append("Routing profiles:")
-        for prof in matrix["profiles"]:
-            tag = " [recommended]" if prof["recommended"] else ""
-            lines.append(f"  - {prof['id']}{tag}: {prof['title']}")
-        lines.append("Usage: /backend profile <id> [--template <kind>] [--apply] | /backend set <role=tool[:model[:effort]]> [--apply]")
+        lines.append("Usage: /backend [show [template]] | /backend set <role=tool[:model[:effort]]> [--apply]")
         return CommandResult(output="\n".join(lines), data=matrix)
 
     def _backend_commit_or_preview(self, preview: dict[str, Any], *, apply: bool) -> CommandResult:
@@ -1142,35 +1138,6 @@ class TuiSession:
             data=saved,
         )
 
-    def _backend_profile(self, tokens: list[str]) -> CommandResult:
-        if not self.project:
-            return CommandResult(output="Select a project (`ergora ui terminal --project <id>`) first.", status="error")
-        if not tokens:
-            return CommandResult(output="Usage: /backend profile <id> [--template <kind>] [--apply]", status="error")
-        profile_id = tokens[0]
-        apply = False
-        template: str | None = None
-        idx = 1
-        while idx < len(tokens):
-            tok = tokens[idx]
-            if tok == "--apply":
-                apply = True
-            elif tok == "--template" and idx + 1 < len(tokens):
-                template = tokens[idx + 1]
-                idx += 1
-            else:
-                return CommandResult(output=f"Unsupported option {tok!r} for /backend profile.", status="error")
-            idx += 1
-        project = self.state.project(self.project)
-        preview = model_routing.preview_role_bindings(
-            self.state,
-            self.project,
-            model_routing.RoleSwitchRequest(
-                expected_revision=project["revision"], profile=profile_id, template=template,
-            ),
-        )
-        return self._backend_commit_or_preview(preview, apply=apply)
-
     def _backend_set(self, tokens: list[str]) -> CommandResult:
         if not self.project:
             return CommandResult(output="Select a project (`ergora ui terminal --project <id>`) first.", status="error")
@@ -1196,14 +1163,12 @@ class TuiSession:
             if not tokens or tokens[0] == "show":
                 template = tokens[1] if len(tokens) > 1 and tokens[0] == "show" else None
                 return self._backend_show(template)
-            if tokens[0] == "profile":
-                return self._backend_profile(tokens[1:])
             if tokens[0] == "set":
                 return self._backend_set(tokens[1:])
         except ValueError as error:
             return CommandResult(output=f"Backend switch error: {error}", status="error")
         return CommandResult(
-            output="Usage: /backend [show [template]] | /backend profile <id> [--template <kind>] [--apply] | /backend set <role=tool[:model[:effort]]> [--apply]",
+            output="Usage: /backend [show [template]] | /backend set <role=tool[:model[:effort]]> [--apply]",
             status="error",
         )
 

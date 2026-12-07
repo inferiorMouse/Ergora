@@ -758,7 +758,7 @@ def _register_run_parsers(ops: Any) -> None:
     start_cmd.add_argument(
         "--mode",
         choices=sorted(profiles.VALID_MODES),
-        help="Override leaf execution mode (text-only, task-mcp, or readonly-tools)",
+        help="Override leaf execution mode (text-only or task-mcp)",
     )
     start_cmd.add_argument(
         "--human-gate",
@@ -833,7 +833,7 @@ def register_autopilot_parser(commands: Any) -> None:
     _register_run_parsers(ops)
 
     init_cmd = ops.add_parser("init", help="Write a starter Autopilot YAML config")
-    init_cmd.add_argument("--workflow", default="training-optimization-specialists", help="Bundled workflow preset")
+    init_cmd.add_argument("--workflow", default="training-optimization", help="Bundled workflow preset")
     init_cmd.add_argument("--out", type=Path, help="Create a new file instead of writing to stdout")
 
     decide_cmd = ops.add_parser("decide", help="Approve, revise, or abort a paused Autopilot checkpoint")

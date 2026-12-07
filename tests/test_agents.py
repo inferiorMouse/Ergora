@@ -3388,50 +3388,17 @@ def test_check_input_text_only_skill_attachment_diagnostic_is_non_blocking_and_p
 
     # check_input appends text-only diagnostics non-destructively when earlier admission diagnostics exist.
     existing = {"code": "prior_notice", "severity": "info", "message": "retained"}
-    orig_admit_readonly = agent_runs._admit_readonly_evidence
+    orig_bind_scope = agent_runs._bind_scope_grant
 
-    def _inject_prior_diag(st, doc, refs):
+    def _inject_prior_diag(st, doc, requested, external_artifacts, repo_view):
         doc["diagnostics"] = [existing]
-        return orig_admit_readonly(st, doc, refs)
+        return orig_bind_scope(st, doc, requested, external_artifacts, repo_view)
 
-    monkeypatch.setattr(agent_runs, "_admit_readonly_evidence", _inject_prior_diag)
+    monkeypatch.setattr(agent_runs, "_bind_scope_grant", _inject_prior_diag)
     preserved = agent_runs.check_input(state, "demo", Path(prepared_with["path"]), mode="text-only", backend="codex")
     assert len(preserved["diagnostics"]) == 2
     assert preserved["diagnostics"][0] == existing
     assert preserved["diagnostics"][1]["code"] == "text_only_unreadable_skill_attachments"
-
-
-def test_readonly_evidence_chunks_never_split_crlf_or_stall(monkeypatch):
-    limit = agent_runs._READONLY_EVIDENCE_CHUNK_BYTES
-
-    # Case 1: ASCII payload with \r at index limit-1 and \n at index limit.
-    raw_ascii = b"a" * (limit - 1) + b"\r\n" + b"tail-line\r\n"
-    chunks = list(agent_runs._readonly_evidence_chunks(raw_ascii))
-    assert b"".join(chunks) == raw_ascii
-    assert len(chunks) == 2
-    assert not (chunks[0].endswith(b"\r") and chunks[1].startswith(b"\n"))
-    assert chunks[0] == b"a" * (limit - 1)
-    assert chunks[1] == b"\r\ntail-line\r\n"
-    assert all(len(chunk) <= limit for chunk in chunks)
-    # Universal-newline readback must not invent an extra blank line across chunk boundary.
-    assert "".join(chunk.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n") for chunk in chunks) == (
-        raw_ascii.decode("utf-8").replace("\r\n", "\n")
-    )
-
-    # Case 2: Multi-byte UTF-8 right before \r\n at the exact chunk boundary.
-    prefix_utf8 = "中".encode()  # 3 bytes
-    filler = b"x" * (limit - 1 - len(prefix_utf8))
-    raw_utf8 = filler + prefix_utf8 + b"\r\n" + "尾行\r\n".encode()
-    assert len(filler + prefix_utf8) == limit - 1
-    utf8_chunks = list(agent_runs._readonly_evidence_chunks(raw_utf8))
-    assert b"".join(utf8_chunks) == raw_utf8
-    assert all(chunk.decode("utf-8") for chunk in utf8_chunks)
-    assert not (utf8_chunks[0].endswith(b"\r") and utf8_chunks[1].startswith(b"\n"))
-
-    # Case 3: Minimal chunk size (1 byte) on b"\r\n" must never stall (end > offset invariant).
-    monkeypatch.setattr(agent_runs, "_READONLY_EVIDENCE_CHUNK_BYTES", 1)
-    tiny_chunks = list(agent_runs._readonly_evidence_chunks(b"\r\n"))
-    assert tiny_chunks == [b"\r", b"\n"]
 
 
 def test_optimization_report_template_and_sibling_attachment_visibility(tmp_path):
@@ -3533,73 +3500,6 @@ def test_linux_task_mcp_remediation_reflects_optional_dependency(tmp_path, monke
         backend="antigravity-cli", allow_provider_switch=True, reason="test mcp present",
     )["diagnostics"][0]["remediation"]
     assert agy_present.startswith("Use --mode task-mcp with antigravity-cli") and "ergora[task-mcp]" not in agy_present
-
-
-@pytest.mark.parametrize("sealed", [False, True])
-@pytest.mark.parametrize("scenario", ["selection", "source", "part", "fits"])
-def test_readonly_evidence_index_bounds_original_reads(tmp_path, monkeypatch, sealed, scenario):
-
-    state = State(tmp_path / "state")
-    references = (
-        agent_runs.OriginalEvidenceRef("first", "a" * 64, "b" * 64),
-        agent_runs.OriginalEvidenceRef("second", "c" * 64, "d" * 64),
-    )
-    selection = [{"run_id": ref.run_id, "input_digest": ref.input_digest, "result_sha256": ref.result_sha256}
-                 for ref in references]
-    document = {"role": "reviewer", "project": "demo", "binding": {"tool": "antigravity-cli"},
-                "policy": {"mode": "readonly-tools"},
-                "input_request": {"original_evidence": selection} if sealed else {}}
-    expected_sources = []
-    expected_files = []
-    expected_chunks = ((b"one\n", b"two\n"), (b"other",)) if scenario == "fits" else ((b"x",), (b"y",))
-    for index, (selected, chunks) in enumerate(zip(selection, expected_chunks, strict=True), start=1):
-        parts = []
-        offset = 0
-        for part, content in enumerate(chunks, start=1):
-            name = f"source-{index}-part-{part}.txt"
-            parts.append({"name": name, "offset": offset, "size": len(content),
-                          "sha256": hashlib.sha256(content).hexdigest()})
-            expected_files.append((name, content))
-            offset += len(content)
-        expected_sources.append({**selected, "parts": parts, "response_bytes": offset,
-                                 "response_sha256": hashlib.sha256(b"".join(chunks)).hexdigest()})
-    manifest = {"schema_version": 1, "kind": "readonly-original-evidence", "project": "demo",
-                "sources": expected_sources}
-    encoded = agent_sources.encode(manifest)
-    limit = len(encoded) - 1 if scenario == "selection" else len(encoded)
-    monkeypatch.setattr(agent_runs, "_READONLY_EVIDENCE_CHUNK_BYTES", limit)
-    monkeypatch.setattr(agent_runs, "_READONLY_EVIDENCE_CHUNK_LINES", 1)
-
-    first_response = {"selection": b"x", "source": b"ordinary text", "part": b"x\ny\nz\n", "fits": b"one\ntwo\n"}[scenario]
-    responses = {"first": first_response, "second": b"other" if scenario == "fits" else b"y"}
-    reads = []
-    parts_read = []
-    split = agent_runs._readonly_evidence_chunks
-
-    def read(selected_state, project, reference):
-        assert selected_state is state and project == "demo"
-        reads.append(reference.run_id)
-        return responses[reference.run_id]
-
-    def observe_parts(raw):
-        for part in split(raw):
-            parts_read.append(part)
-            yield part
-
-    monkeypatch.setattr(agent_runs, "_original_evidence_response", read)
-    monkeypatch.setattr(agent_runs, "_readonly_evidence_chunks", observe_parts)
-    arguments = (state, document, () if sealed else references)
-    if scenario == "fits":
-        assert agent_runs._admit_readonly_evidence(*arguments) == (("manifest.json", encoded), *expected_files)
-        assert document["readonly_evidence"] == {**manifest, "manifest_sha256": hashlib.sha256(encoded).hexdigest()}
-        assert reads == ["first", "second"]
-        return
-
-    with pytest.raises(ValueError, match="Original evidence index exceeds the native read limit"):
-        agent_runs._admit_readonly_evidence(*arguments)
-    assert "readonly_evidence" not in document
-    assert reads == ([] if scenario == "selection" else ["first"])
-    assert parts_read == ([b"x\n", b"y\n"] if scenario == "part" else [])
 
 
 def test_native_leaf_timeout_uses_explicit_run_wall_grant(tmp_path, monkeypatch):

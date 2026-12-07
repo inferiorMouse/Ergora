@@ -1,11 +1,11 @@
 # Review an exact PR or MR candidate
 
-The `engineering-review-orthogonal` preset provides four required reviewers covering architecture, code quality, correctness, and test quality. Give each reviewer the same original requirements, exact base and head, complete changes, and applicable callers, configuration, standards, and check results. Prepare the [complete local or external source](../../../docs/review/materials.md) first.
+The `engineering-review` preset provides four required reviewers covering architecture, code quality, correctness, and test quality. Give each reviewer the same original requirements, exact base and head, complete changes, and applicable callers, configuration, standards, and check results. Prepare the [complete local or external source](../../../docs/review/materials.md) first.
 
 From a source checkout, install the preset and freeze a read-only manifest in a dedicated control home.
 
 ```bash
-ergora --home ./review-home workflow install-preset engineering-review-orthogonal
+ergora --home ./review-home workflow install-preset engineering-review
 ergora --home ./review-home workflow prepare-manifest ergora-orthogonal-review 1.0.6 \
   --grant examples/composition/pr-review-selected/grant.json --directory ./review-manifest
 ergora --home ./review-home project add review-project --repo /path/to/repository

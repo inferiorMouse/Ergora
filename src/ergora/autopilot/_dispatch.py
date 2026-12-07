@@ -44,7 +44,6 @@ from ergora.autopilot._types import (
     measure_tick,
 )
 from ergora.configuration import catalog
-from ergora.configuration import routing as routing_config
 from ergora.configuration import validation as contracts
 from ergora.improvement import lessons
 from ergora.storage.assets import canonical_sha256, decode_record, parse_json, read_raw
@@ -97,18 +96,11 @@ _scoped_evidence = _agent_receipts.scoped_evidence
 
 
 def verify_run_binding(state: State, run: dict[str, Any]) -> None:
-    """Re-verify pinned project revision and readonly-tools workspace identity before dispatch/resume."""
+    """Re-verify pinned project revision before dispatch/resume."""
     project = state.project(run["project"])
     expected_rev = run.get("project_revision")
     if expected_rev is not None and project.get("revision") != expected_rev:
         raise ValueError("Project revision changed before Autopilot leaf admission")
-    if any(effective_leaf_mode(run["config"], leaf["path"]) == "readonly-tools" for leaf in run["leaves"]):
-        expected_ws = run.get("workspace")
-        if not isinstance(expected_ws, dict):
-            raise ValueError("Read-only tools Autopilot run is missing its pinned workspace identity")
-        current_ws = agent_runs.readonly_tools_workspace(project)
-        if current_ws != expected_ws:
-            raise ValueError("Registered checkout changed before Autopilot leaf admission")
 
 
 class LeafAdmissionRejectionError(ValueError):
@@ -387,28 +379,202 @@ def render_original_upstream(reference: dict[str, str], document: dict[str, Any]
     return evidence
 
 
-def _check_upstream_byte_quota(
+@dataclass(frozen=True)
+class _UpstreamEntry:
+    producer_leaf: dict[str, Any]
+    run_id: Any
+    inline_lines: list[str]
+    reference: dict[str, str] | None
+    original: _agent_receipts.VerifiedLeafReceipt | None
+    response_text: str | None
+    response_bytes: int
+
+
+def _spilled_upstream_lines(
+    reference: dict[str, str],
+    document: dict[str, Any],
+    role: str,
+    meta: dict[str, Any],
+) -> list[str]:
+    summary, verdict, _ = _agent_receipts.extract_structured_fields(document, role)
+    verdict_text = f" verdict={verdict}" if verdict is not None else ""
+    return [
+        f"- {reference['instance']} [run={reference['run_id']} input_sha256={reference['input_digest']} "
+        f"result_sha256={reference['result_sha256']}{verdict_text}]",
+        f"  Verified Summary: {summary or '(no summary)'}",
+        f"  Verified Response Spilled to Task MCP (read/query by URI via task-mcp): "
+        f"uri={meta['uri']} bytes={meta['size']} sha256={meta['sha256']} (handle {meta['handle_digest']})",
+    ]
+
+
+def render_spilled_upstream(
+    reference: dict[str, str], document: dict[str, Any], role: str, spilled: dict[str, Any],
+) -> list[str]:
+    return _spilled_upstream_lines(
+        reference,
+        document,
+        role,
+        {
+            "uri": str(spilled["uri"]),
+            "size": int(spilled["size"]),
+            "sha256": str(spilled["sha256"]),
+            "handle_digest": canonical_sha256(spilled["handle"]),
+        },
+    )
+
+
+def _compiled_upstream_bytes(
     run: dict[str, Any],
     leaf: dict[str, Any],
     lines: list[str],
-    producer_info: tuple[str, Any],
+    diagnostic: dict[str, Any],
     composition: dict[str, Any] | None,
+) -> int:
+    if composition is not None:
+        task = build_leaf_task(_without_lessons(run), leaf, upstream=lines, diagnostic=diagnostic)
+        return _compiled_prompt_bytes(composition, leaf["path"], task)
+    return sum(len(line.encode("utf-8")) + 1 for line in lines)
+
+
+def _raise_upstream_capacity_error(
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    actual_bytes: int,
+    producer_info: tuple[str, Any],
 ) -> None:
     producer_path, run_id = producer_info
     effective_limit = _effective_compiled_limit(run, leaf["path"])
-    if composition is not None:
-        task = build_leaf_task(_without_lessons(run), leaf, upstream=lines)
-        actual_bytes = _compiled_prompt_bytes(composition, leaf["path"], task)
-    else:
-        actual_bytes = sum(len(line.encode("utf-8")) + 1 for line in lines)
-    if actual_bytes > effective_limit:
-        shortfall = actual_bytes - effective_limit
-        backend_detail = _backend_overflow_detail(run, leaf["path"], actual_bytes)
-        raise workflow_definitions.PromptCapacityError(
-            f"Autopilot leaf {leaf['path']} cannot fit its complete prompt and exceeds its {effective_limit} byte "
-            f"prompt limit with upstream evidence from {producer_path} (Run {run_id}): "
-            f"compiled {actual_bytes} UTF-8 bytes > {effective_limit} limit (shortfall {shortfall} bytes){backend_detail}"
+    shortfall = actual_bytes - effective_limit
+    backend_detail = _backend_overflow_detail(run, leaf["path"], actual_bytes)
+    raise workflow_definitions.PromptCapacityError(
+        f"Autopilot leaf {leaf['path']} cannot fit its complete prompt and exceeds its {effective_limit} byte "
+        f"prompt limit with upstream evidence from {producer_path} (Run {run_id}): "
+        f"compiled {actual_bytes} UTF-8 bytes > {effective_limit} limit (shortfall {shortfall} bytes){backend_detail}"
+    )
+
+
+def _candidate_spilled_lines(entry: _UpstreamEntry) -> list[str]:
+    assert entry.reference is not None and entry.original is not None
+    uri = f"upstream/run-{entry.reference['run_id']}.md"
+    return _spilled_upstream_lines(
+        entry.reference,
+        entry.original.document,
+        entry.producer_leaf["role"],
+        {
+            "uri": uri,
+            "size": entry.response_bytes,
+            "sha256": "0" * 64,
+            "handle_digest": "0" * 64,
+        },
+    )
+
+
+def _render_candidate_upstream_lines(entries: list[_UpstreamEntry], spilled_indices: set[int]) -> list[str]:
+    lines = ["", UPSTREAM_HEADING]
+    for idx, entry in enumerate(entries):
+        if idx in spilled_indices:
+            lines.extend(_candidate_spilled_lines(entry))
+        else:
+            lines.extend(entry.inline_lines)
+    return lines
+
+
+def _eligible_spill_candidates(entries: list[_UpstreamEntry]) -> list[int]:
+    scored: list[tuple[int, int]] = []
+    for idx, entry in enumerate(entries):
+        if (
+            "capability" in entry.producer_leaf
+            or entry.reference is None
+            or entry.original is None
+            or entry.response_text is None
+            or not 0 < entry.response_bytes <= _store.MAX_SPILLED_UPSTREAM_BYTES
+        ):
+            continue
+        inline_bytes = sum(len(line.encode("utf-8")) + 1 for line in entry.inline_lines)
+        spilled_bytes = sum(len(line.encode("utf-8")) + 1 for line in _candidate_spilled_lines(entry))
+        saved = inline_bytes - spilled_bytes
+        if saved > 0:
+            scored.append((-saved, idx))
+    scored.sort()
+    return [idx for _, idx in scored]
+
+
+def _first_overflow_producer(
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    entries: list[_UpstreamEntry],
+    sizing: tuple[dict[str, Any], dict[str, Any] | None],
+    effective_limit: int,
+) -> tuple[int, tuple[str, Any]]:
+    diagnostic, composition = sizing
+    lines = ["", UPSTREAM_HEADING]
+    actual = 0
+    for entry in entries:
+        lines.extend(entry.inline_lines)
+        actual = _compiled_upstream_bytes(run, leaf, lines, diagnostic, composition)
+        if actual > effective_limit:
+            return actual, (entry.producer_leaf["path"], entry.run_id)
+    last = entries[-1]
+    return actual, (last.producer_leaf["path"], last.run_id)
+
+
+def _materialize_spilled_upstream(
+    ctx: ExecContext, entries: list[_UpstreamEntry], spilled_indices: set[int],
+) -> tuple[list[str], list[dict[str, Any]]]:
+    spilled_records: list[dict[str, Any]] = []
+    final_lines = ["", UPSTREAM_HEADING]
+    for idx, entry in enumerate(entries):
+        if idx in spilled_indices:
+            assert entry.reference is not None and entry.original is not None and entry.response_text is not None
+            spilled = _store.register_spilled_upstream(ctx.run_dir, entry.reference, entry.response_text)
+            spilled_records.append(spilled)
+            final_lines.extend(render_spilled_upstream(
+                entry.reference, entry.original.document, entry.producer_leaf["role"], spilled,
+            ))
+        else:
+            final_lines.extend(entry.inline_lines)
+    return final_lines, spilled_records
+
+
+def _fit_upstream_entries(
+    ctx: ExecContext,
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    entries: list[_UpstreamEntry],
+    sizing: tuple[dict[str, Any], dict[str, Any] | None],
+) -> tuple[list[str], list[dict[str, Any]]]:
+    if not entries:
+        return [], []
+    diagnostic, composition = sizing
+    effective_limit = _effective_compiled_limit(run, leaf["path"])
+    inline_lines = ["", UPSTREAM_HEADING, *(line for entry in entries for line in entry.inline_lines)]
+    if _compiled_upstream_bytes(run, leaf, inline_lines, diagnostic, composition) <= effective_limit:
+        return inline_lines, []
+    can_spill = effective_leaf_mode(run["config"], leaf["path"]) == "task-mcp" and ctx.leaf_runner is None
+    if not can_spill:
+        actual, producer = _first_overflow_producer(run, leaf, entries, sizing, effective_limit)
+        _raise_upstream_capacity_error(run, leaf, actual, producer)
+    existing_external, _ = _store.leaf_read_grants(ctx.run_dir, run, leaf)
+    max_new = max(0, _store.MAX_EXTERNAL_ARTIFACTS - len(existing_external or {}))
+    spilled_indices: set[int] = set()
+    spilled_bytes = 0
+    actual = _compiled_upstream_bytes(run, leaf, inline_lines, diagnostic, composition)
+    for idx in _eligible_spill_candidates(entries):
+        if len(spilled_indices) >= max_new:
+            break
+        if spilled_bytes + entries[idx].response_bytes > _store.MAX_SPILLED_UPSTREAM_BYTES:
+            continue
+        spilled_indices.add(idx)
+        spilled_bytes += entries[idx].response_bytes
+        actual = _compiled_upstream_bytes(
+            run, leaf, _render_candidate_upstream_lines(entries, spilled_indices), diagnostic, composition,
         )
+        if actual <= effective_limit:
+            break
+    if actual > effective_limit:
+        last = entries[-1]
+        _raise_upstream_capacity_error(run, leaf, actual, (last.producer_leaf["path"], last.run_id))
+    return _materialize_spilled_upstream(ctx, entries, spilled_indices)
 
 
 def format_upstream_evidence(
@@ -417,7 +583,7 @@ def format_upstream_evidence(
     leaf: dict[str, Any],
     *,
     composition: dict[str, Any] | None = None,
-) -> tuple[list[str], list[dict[str, str]], dict]:
+) -> tuple[list[str], list[dict[str, str]], dict, list[dict[str, Any]]]:
     by_path = {item["path"]: item for item in run["leaves"]}
     required_flow_producer = _check_required_flow_map_producer(run, leaf, by_path)
     dependencies = list(leaf.get("depends_on", ()))
@@ -427,20 +593,17 @@ def format_upstream_evidence(
             reason="unverified-producer",
             producer=None,
         )
-    lines = ["", UPSTREAM_HEADING] if dependencies else []
-    references = []
-    benchmark_receipts = {}
+    entries: list[_UpstreamEntry] = []
+    references: list[dict[str, str]] = []
+    benchmark_receipts: dict[str, _agent_receipts.VerifiedLeafReceipt] = {}
     validated_flow_map = False
     for path in dependencies:
         nstate = run["node_states"].get(path)
         if path not in by_path or nstate is None or nstate["status"] != "completed":
             raise LeafAdmissionRejectionError(leaf["path"], f"has no completed upstream evidence from {path}")
+        producer_leaf = by_path[path]
         evidence, reference, original = _render_single_upstream_entry(
-            ctx,
-            run,
-            leaf,
-            by_path[path],
-            required_flow_producer,
+            ctx, run, leaf, producer_leaf, required_flow_producer,
         )
         if required_flow_producer == path:
             validated_flow_map = True
@@ -448,15 +611,25 @@ def format_upstream_evidence(
             references.append(reference)
         if original is not None and path in (benchmark.JOB, benchmark.DESIGN):
             benchmark_receipts[path] = original
-        lines.extend(evidence)
-        _check_upstream_byte_quota(run, leaf, lines, (path, nstate.get("last_run_id")), composition)
+        response = _agent_receipts.response_text(original.document) if original is not None else None
+        entries.append(_UpstreamEntry(
+            producer_leaf=producer_leaf,
+            run_id=nstate.get("last_run_id"),
+            inline_lines=evidence,
+            reference=reference,
+            original=original,
+            response_text=response,
+            response_bytes=len(response.encode("utf-8")) if response is not None else 0,
+        ))
     if required_flow_producer is not None and not validated_flow_map:
         raise FlowMapBlockError(
             f"Autopilot leaf {leaf['path']} did not verify required FlowMap producer {required_flow_producer}",
             reason="unverified-producer",
             producer=None,
         )
-    return lines, references, _benchmark_diagnostic_context(run, leaf["path"], benchmark_receipts)
+    diagnostic = _benchmark_diagnostic_context(run, leaf["path"], benchmark_receipts)
+    lines, spilled = _fit_upstream_entries(ctx, run, leaf, entries, (diagnostic, composition))
+    return lines, references, diagnostic, spilled
 
 
 def _render_source_excerpt_lines(excerpts: list[dict[str, Any]]) -> list[str]:
@@ -952,7 +1125,6 @@ def routing_for_leaf(routing: dict[str, Any], role: str, *, leaf_path: str | Non
         "backend": eff_backend,
         "model": eff_model,
         "effort": eff_effort,
-        "routing_profile": routing["routing_profile"],
         "use_project_bindings": routing["use_project_bindings"],
         "codex_config": Path(codex_cfg).expanduser() if codex_cfg else None,
         "allow_provider_switch": allow_switch,
@@ -1288,10 +1460,12 @@ def _compile_leaf_tasks(
                     _receipts.verify_leaf(ctx.state, run, producer, require_policy=True)
             tasks.append((leaf, LeafTask(b"", None), None))
             continue
-        upstream, references, diagnostic = format_upstream_evidence(ctx, run, leaf, composition=composition)
+        upstream, references, diagnostic, spilled_upstream = format_upstream_evidence(
+            ctx, run, leaf, composition=composition,
+        )
         task = _fit_leaf_task(run, composition, leaf, upstream, diagnostic)
         envelope = None
-        if _agent_receipts.requires_leaf_envelope(run, leaf):
+        if _agent_receipts.requires_leaf_envelope(run, leaf) or spilled_upstream:
             if "owner_clock" in run and len(references) != len(leaf.get("depends_on", ())):
                 raise LeafAdmissionRejectionError(leaf["path"], "requires verified original upstream evidence")
             envelope = {
@@ -1300,6 +1474,7 @@ def _compile_leaf_tasks(
                 "dispatch_round": run["round"],
                 "inputs_extra": run["initial_context"]["extra"],
                 "upstream": references,
+                **({"spilled_upstream": spilled_upstream} if spilled_upstream else {}),
             }
         tasks.append((leaf, task, envelope))
     return tasks
@@ -1311,11 +1486,11 @@ def _stage_prepared_inputs(
     tasks: list[tuple[dict[str, Any], LeafTask, dict[str, Any] | None]],
     manifest: dict[str, Any],
     window_started: float | None,
-) -> tuple[list[tuple[dict[str, Any], Path, bytes, dict[str, Any], str]], float] | None:
+) -> tuple[list[tuple[dict[str, Any], Path, bytes, dict[str, Any], str, list[dict[str, Any]]]], float] | None:
     limit = int(run["config"]["budget"]["max_prompt_bytes"])
     initial_input_seq = int(run.get("input_seq", 0))
     staged_dirs: list[Path] = []
-    prepared_items: list[tuple[dict[str, Any], Path, bytes, dict[str, Any], str]] = []
+    prepared_items: list[tuple[dict[str, Any], Path, bytes, dict[str, Any], str, list[dict[str, Any]]]] = []
     try:
         for leaf, task, envelope in tasks:
             if _remaining_wall_seconds(run, ctx, window_started) < 1.0:
@@ -1328,7 +1503,7 @@ def _stage_prepared_inputs(
                 record = tool_nodes.request(ctx.state, run, leaf, operation_id)
                 _checkpoints.require_action_approval(run, leaf, record)
                 prepared = tool_nodes.prepare(input_dir, record)
-                prepared_items.append((leaf, input_dir, b"", prepared, operation_id))
+                prepared_items.append((leaf, input_dir, b"", prepared, operation_id, list[dict[str, Any]]()))
                 continue
             local_files = effective_leaf_mode(run["config"], leaf["path"]) == "task-mcp" and _selected_route(run, leaf["path"]) is None
             # Shared inputs recheck the run manifest before publication. A standalone copy verifies its own tree.
@@ -1345,7 +1520,10 @@ def _stage_prepared_inputs(
                 shared_task_bytes=task.shared_size,
                 operator_evidence=_scoped_evidence(run, leaf["path"]),
             )
-            prepared_items.append((leaf, input_dir, task.content, prepared, uuid.uuid4().hex))
+            spilled: list[dict[str, Any]] = (
+                list(envelope.get("spilled_upstream") or ()) if isinstance(envelope, dict) else []
+            )
+            prepared_items.append((leaf, input_dir, task.content, prepared, uuid.uuid4().hex, spilled))
         sampled_at = measure_tick(ctx.clock)
         remaining = _remaining_wall_seconds(run, ctx, window_started)
         if remaining < 1.0:
@@ -1402,15 +1580,8 @@ def _ticket_routing(run, leaf, pins):
         if row["mode"] != mode:
             raise ValueError(f"Autopilot route differs from the admitted leaf binding: {path}")
         admitted_model = row.get("model")
-        if admitted_model is None:
-            profile_name = routing.get("routing_profile")
-            profile_model = (
-                routing_config.profile_bindings(profile_name)[leaf["role"]].get("model")
-                if profile_name is not None else None
-            )
-            if (profile_model is not None
-                    or graphs.effective_leaf_model({"tool": row["tool"]}, routing["codex_config"], mode) is not None):
-                raise ValueError(f"Autopilot route differs from the admitted leaf binding: {path}")
+        if admitted_model is None and graphs.effective_leaf_model({"tool": row["tool"]}, routing["codex_config"], mode) is not None:
+            raise ValueError(f"Autopilot route differs from the admitted leaf binding: {path}")
         return {**routing, "backend": row["tool"], "model": admitted_model,
                 "backend_reason": routing["backend_reason"] or row["source"]}
     pin = pins[path]
@@ -1425,8 +1596,13 @@ def _ticket_routing(run, leaf, pins):
 
 
 def _dispatch_ticket(
-    run: dict[str, Any], leaf: dict[str, Any], entry: dict[str, Any], task: bytes, routing: dict,
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    entry: dict[str, Any],
+    payload: tuple[bytes, list[dict[str, Any]] | None],
+    routing: dict,
 ) -> DispatchTicket:
+    task, spilled_upstream = payload
     policy = _frozen_timeout_policy(run, leaf["path"])
     budget = {k: v["value"] for k, v in policy.items()}
     mode = effective_leaf_mode(run["config"], leaf["path"])
@@ -1434,10 +1610,11 @@ def _dispatch_ticket(
     timeout, hard_timeout, inactivity = compute_leaf_timeouts(budget, remaining)
     leaf_cap = leaf_cap_is_binding(budget, remaining)
     revision = run.get("project_revision")
-    workspace = run.get("workspace") if mode == "readonly-tools" else None
     external, repo, grant = None, None, None
-    if _agent_receipts.requires_mcp_receipt(run, leaf):
-        external, repo = _store.leaf_read_grants(Path(entry["input_dir"]).parent.parent, run, leaf)
+    if _agent_receipts.requires_mcp_receipt(run, leaf) or spilled_upstream:
+        external, repo = _store.leaf_read_grants(
+            Path(entry["input_dir"]).parent.parent, run, leaf, spilled_upstream=spilled_upstream,
+        )
         grant = agent_runs.task_mcp_grant_digest(external_artifacts=external, repo_view=repo)
     return DispatchTicket(
         external_artifacts=external, repo_view=repo, grant_sha256=grant,
@@ -1456,7 +1633,6 @@ def _dispatch_ticket(
         project=run["project"],
         run_id=run["run_id"],
         expected_revision=revision if type(revision) is int else None,
-        expected_workspace=dict(workspace) if isinstance(workspace, dict) else None,
         leaf_cap_enforced=leaf_cap,
         hard_timeout_source=policy["leaf_timeout_seconds"]["source"] if leaf_cap else "budget.wall_seconds",
         inactivity_timeout_source=policy["inactivity_timeout_seconds"]["source"],
@@ -1516,7 +1692,7 @@ def _reserve_deadline(ticket: DispatchTicket, run: dict, booked: float, epoch: f
 def _book_prepared_tickets(
     ctx: ExecContext,
     run: dict[str, Any],
-    prepared_items: list[tuple[dict[str, Any], Path, bytes, dict[str, Any], str]],
+    prepared_items: list[tuple[dict[str, Any], Path, bytes, dict[str, Any], str, list[dict[str, Any]]]],
     wall_deadline: float,
     routes: dict,
 ) -> list[DispatchTicket]:
@@ -1526,7 +1702,7 @@ def _book_prepared_tickets(
     booked_at = measure_tick(ctx.clock)
     epoch = current_epoch(ctx.clock)
     remaining = max(0.0, wall_deadline - booked_at)
-    for leaf, input_dir, task_bytes, prepared, agent_run_id in prepared_items:
+    for leaf, input_dir, task_bytes, prepared, agent_run_id, spilled_upstream in prepared_items:
         entry = {
             "node": leaf["path"],
             "short_node": leaf["short_path"],
@@ -1541,7 +1717,7 @@ def _book_prepared_tickets(
             "remaining_seconds": remaining,
             "window_deadline": wall_deadline,
         }
-        ticket = _dispatch_ticket(run, leaf, entry, task_bytes, routes[leaf["path"]])
+        ticket = _dispatch_ticket(run, leaf, entry, (task_bytes, spilled_upstream), routes[leaf["path"]])
         if ticket.grant_sha256:
             entry["grant_sha256"] = ticket.grant_sha256
         ticket, grant = _reserve_deadline(ticket, run, booked_at, epoch)
@@ -1647,10 +1823,18 @@ def _pending_input_ticket(
     ):
         raise ValueError("Uncommitted Autopilot reservation differs from its original prepared input")
     _, task = _agent_receipts.read_bound_leaf_task(prepared, run, leaf, run["round"], ctx.run_dir)
-    return _pending_budget_ticket(run, leaf, attempt, task)
+    spilled = (prepared.get("leaf_envelope") or {}).get("spilled_upstream")
+    return _pending_budget_ticket(run, leaf, attempt, task, spilled_upstream=spilled)
 
 
-def _pending_budget_ticket(run: dict[str, Any], leaf: dict[str, Any], attempt: dict[str, Any], task: bytes) -> DispatchTicket:
+def _pending_budget_ticket(
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    attempt: dict[str, Any],
+    task: bytes,
+    *,
+    spilled_upstream: list[dict[str, Any]] | None = None,
+) -> DispatchTicket:
     remaining = attempt.get("remaining_seconds")
     deadline = attempt.get("window_deadline")
     booked = attempt.get("booked_monotonic")
@@ -1662,7 +1846,7 @@ def _pending_budget_ticket(run: dict[str, Any], leaf: dict[str, Any], attempt: d
     ):
         raise ValueError("Uncommitted Autopilot reservation lacks its original bounded deadline")
     pins = _read_binding_pins(run, Path(attempt["input_dir"]).parent.parent)
-    ticket = _dispatch_ticket(run, leaf, attempt, task, _ticket_routing(run, leaf, pins))
+    ticket = _dispatch_ticket(run, leaf, attempt, (task, spilled_upstream), _ticket_routing(run, leaf, pins))
     if (
         ticket.grant_sha256 != attempt.get("grant_sha256")
         or deadline > booked + ticket.hard_timeout_seconds or ticket.hard_timeout_seconds != attempt["hard_timeout_seconds"]
@@ -1851,7 +2035,6 @@ def _invoke_custom_runner(
             "inactivity_timeout": ticket.inactivity_timeout,
             "mode": ticket.mode,
             "expected_revision": ticket.expected_revision,
-            "expected_workspace": ticket.expected_workspace,
             "routing": ticket.routing,
             "stop_requested": stop_fn,
         })
@@ -1891,14 +2074,9 @@ def _invoke_agent_backend(
     ticket: DispatchTicket,
     stop_fn: Callable[[], bool],
 ) -> LeafOutcome:
-    selectors = ("backend", "model", "effort", "use_project_bindings", "routing_profile")
+    selectors = ("backend", "model", "effort", "use_project_bindings")
     extra_kwargs = ({"binding_override": ticket.routing["binding_override"]} if "binding_override" in ticket.routing else
                     {key: ticket.routing[key] for key in selectors})
-    if ticket.mode == "readonly-tools":
-        if ticket.expected_workspace is None:
-            err = "Read-only tools leaf dispatch requires a pinned workspace identity"
-            return LeafOutcome(status="failed", summary=err, verdict=None, output_sha256=None, response_excerpt=None, error=err)
-        extra_kwargs["expected_workspace"] = ticket.expected_workspace
     deadline = time.monotonic() + ticket.hard_timeout_seconds
     if ctx.clock is None and ticket.window_deadline is not None:
         deadline = min(deadline, ticket.window_deadline)
@@ -1997,7 +2175,6 @@ def _invoke_agent_backend(
             policy=RunVerificationPolicy(
                 mode=ticket.mode,
                 mcp_identity=_agent_receipts.mcp_identity(ticket.run_id, ticket.leaf["path"], ticket.round_num, ticket.grant_sha256),
-                expected_workspace=ticket.expected_workspace,
                 has_leaf_timeout_cap=ticket.leaf_cap_enforced,
             ),
         ),

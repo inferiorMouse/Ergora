@@ -380,6 +380,7 @@ class _VerifiedLeaf:
     task: bytes
     dispatch_round: int
     envelope: dict[str, Any] | None
+    document: dict[str, Any]
 
 
 def _upstream_reference(receipt: dict[str, Any]) -> dict[str, str]:
@@ -699,7 +700,10 @@ def _verify_single_leaf_receipt(
         _dispatch.render_original_upstream(_upstream_reference(receipt), original.document, leaf["role"])
         if verify_ctx.owner_backed and used_as_producer else []
     )
-    return _VerifiedLeaf(receipt, rendered, original.task, original.dispatch_round, original.supplied_input.get("leaf_envelope"))
+    return _VerifiedLeaf(
+        receipt, rendered, original.task, original.dispatch_round,
+        original.supplied_input.get("leaf_envelope"), original.document,
+    )
 
 
 def _validate_admission_group_list(raw: Any, expected: set[str], label: str, run_id: str) -> None:
@@ -951,9 +955,21 @@ def _verify_owner_dependencies(
     if "capability" in leaf:
         return  # Tool input and original grant were verified with the provider receipt.
     _verify_owner_parameters(verify_ctx, leaf["path"], envelope["inputs_extra"])
+    spilled_by_instance = {item["instance"]: item for item in envelope.get("spilled_upstream", ())}
     rendered = ["", _dispatch.UPSTREAM_HEADING] if producers else []
     for producer in producers:
-        rendered.extend(producer.rendered_evidence)
+        spilled = spilled_by_instance.get(producer.receipt["node"])
+        if spilled is not None:
+            rendered.extend(
+                _dispatch.render_spilled_upstream(
+                    _upstream_reference(producer.receipt),
+                    producer.document,
+                    producer.receipt["role"],
+                    spilled,
+                )
+            )
+        else:
+            rendered.extend(producer.rendered_evidence)
     _dispatch.verify_leaf_task_prefix(original.task, run, manifest_leaf, original.dispatch_round, rendered)
 
 

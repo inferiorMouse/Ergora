@@ -6,7 +6,7 @@ Inspect the project role matrix with `ergora project role-bindings PROJECT`. Sel
 
 ## Project selection and standalone calls
 
-Select a tool for each role in “Tool bindings”, or use JSON. Use the top Role Backend and Model Routing Matrix to switch multiple roles by template. `GET /api/routing-profiles` lists five presets: recommended `hybrid-gemini-codex`, `hybrid-claude-codex`, `all-gemini`, `all-claude`, and `all-codex`. In `hybrid-gemini-codex`, `antigravity-cli` handles inspection, planning, review, and analysis, and `codex` handles `implementer`. `POST /api/projects/{project_id}/role-bindings/preview` computes `preview_sha256` without writing files. Console batch apply sends `preview_sha256` with the expected project `revision`. `PUT /api/projects/{project_id}/role-bindings` requires both values. Ergora checks them before writing. Backends with a `model` schema field accept custom model IDs alongside `model_catalog` suggestions. Batch updates keep frozen running tasks unchanged and never switch models silently:
+Select a tool for each role in “Tool bindings”, or use JSON. Use the top Role Backend and Model Routing Matrix to switch multiple roles by template or edit per-role bindings directly. `POST /api/projects/{project_id}/role-bindings/preview` computes `preview_sha256` without writing files. Console batch apply sends `preview_sha256` with the expected project `revision`. `PUT /api/projects/{project_id}/role-bindings` requires both values. Ergora checks them before writing. Backends with a `model` schema field accept custom model IDs alongside `model_catalog` suggestions. Batch updates keep frozen running tasks unchanged and never switch models silently:
 
 ```json
 {"tool":"codex","model":"YOUR_MODEL_ID"}
@@ -120,30 +120,9 @@ ergora run agent run PROJECT implementer --prompt task.md --timeout 300
 
 Antigravity uses its native login. Its binding can set optional `model` and `effort`. For native implementer calls, Ergora requests the terminal sandbox with `--sandbox`. Its effect depends on Linux namespace support and native permissions. Headless Antigravity can deny a tool request that needs approval and still return a successful answer. Check the actual Git diff and test results to confirm implementation. [Antigravity headless permissions](https://antigravity.google/docs/cli/headless) · [Sandbox requirements](https://antigravity.google/docs/sandbox/)
 
-For standalone calls, `text-only` installs an isolated `PreToolUse` deny hook and session-only tool deny rules. The opt-in `readonly-tools` mode allows native workspace inspection such as file reads, search and listing. Session-only rules deny model shell, writes, MCP and URL tools, and Ergora audits the native tool events. Linux Landlock provides the filesystem boundary and confines writes to runtime paths outside the checkout. The adapter pins the executable, uses a per-call `HOME` and temporary directory with read-only authentication material, and refuses active workspace customizations. Landlock leaves host networking unisolated, and the CLI still contacts its inference provider. [Read-only workspace calls](../definitions/workflows/leaf-calls.md#inspect-the-registered-checkout-with-read-only-tools)
+For standalone calls, `text-only` installs an isolated `PreToolUse` deny hook and session-only tool deny rules, while `task-mcp` exposes only Ergora's frozen read-only `ergora_task` tools inside a Linux Landlock filesystem boundary. The adapter pins the executable, runs in an empty isolated working directory with a per-call `HOME`, temporary directory, and read-only authentication copy, and audits native tool events. Landlock leaves host networking unisolated, and the CLI still contacts its inference provider. [Fixed attachments through task MCP](../definitions/workflows/leaf-calls.md#read-fixed-attachments-through-task-mcp)
 
-Antigravity CLI 1.5.22 truncates wrapped user text at 192,000 UTF-8 bytes. Ergora limits the compiled prompt to 190,000 bytes in `text-only` and `readonly-tools`. It reports the actual size when the prompt exceeds the limit. Shorten optional context and prepare the input again, or explicitly select another approved backend. With a workspace read grant, `readonly-tools` can inspect large files in the registered checkout on demand.
-
-For an independent review, select an original composition run from the same project. Prepare a reviewer leaf that permits Antigravity and has an explicit `workspace` read grant. In `original-run.json`, check that `run.status` is `succeeded`. Check that `result.document.artifacts.response` contains readable text. Use `run.id`, `input.digest`, and `result.sha256` for `RUN_ID`, `INPUT_SHA256`, and `RESULT_SHA256`, respectively.
-
-```bash
-ergora run graph leaf my-project RUN_ID > ./original-run.json
-
-ergora workflow prepare-from-manifest ./review-manifest root/review \
-  --task ./review-task.txt --directory ./prepared-review --max-prompt-bytes 190000 \
-  --original-evidence RUN_ID INPUT_SHA256 RESULT_SHA256
-```
-
-Set `INPUT_DIGEST` to the `digest` returned by preparation. Repeat `--original-evidence` on `prepare` or `prepare-from-manifest` to freeze more sources in read order. The input digest covers the selection, and the prompt carries a short locator. Both commands below load the references from the prepared input. If you also pass references at invocation, they must match the frozen selection in order. For an input prepared without a selection, references passed at invocation are recorded with that call.
-
-```bash
-ergora workflow check-input my-project ./prepared-review \
-  --backend antigravity-cli --mode readonly-tools --input-digest "$INPUT_DIGEST" &&
-ergora workflow run-input my-project ./prepared-review \
-  --backend antigravity-cli --mode readonly-tools --input-digest "$INPUT_DIGEST"
-```
-
-Ergora checks the original input, prompt, and result before it starts the reviewer. The reviewer reads the response through a read-only manifest and parts of at most 40,000 UTF-8 bytes and 500 lines each. The review is advisory. The call records `formal_execution_authorized: false`.
+Antigravity CLI 1.5.22 truncates wrapped user text at 192,000 UTF-8 bytes. Ergora limits the compiled prompt to 190,000 bytes in `text-only` and `task-mcp`. It reports the actual size when the prompt exceeds the limit. Shorten optional context, spill large materials through `task-mcp` attachments or a frozen repository view, or explicitly select another approved backend. Because Antigravity CLI also truncates MCP tool outputs above 10 KiB (10,240 bytes) into unreadable scratch files, Ergora pins `max_response_bytes` to 9,216 serialized bytes on `antigravity-cli` `task-mcp` scopes and cross-checks intact native read output digests during receipt verification.
 
 DeepSeek uses the configured default model and the headless profile with the native `workspace-write` preset. Ergora supplies the task on stdin and uses a final CLI overlay to select a fresh session and JSON output. The shipped DeepSeek Harness CLI 0.2.2-rc.2 headless profile resolves API keys from the launch environment, the working directory's `.env`, then `DSH_HOME/.env`. Using GUI-managed keys or sign-ins requires explicitly enabling their providers in native configuration. [DeepSeek headless credentials](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.2/packages/bundle/headless/README.md#credentials)
 
@@ -167,7 +146,7 @@ To reuse the existing `command` driver, add a packaged component with `implement
 
 Forms currently support string, number, integer, array and enum. `x-ergora-*` fields supply only form enum labels, platform defaults, project task-queue defaults and input steps. Descriptions are not injected into saved bindings/run snapshots and do not change Agent runtime defaults. Core structural validation uses the same configuration JSON Schema; business owners retain role, path, URL and trusted-gate checks. See [contracts and identities](../architecture/contracts/formats.md) for types, error paths and compatibility. The catalog loads no user Python plugins or key values.
 
-Claude Code supports `text-only` and `task-mcp` for independent composition leaves. Task MCP reads only the selected leaf's and ancestors' fixed resources and uses Claude's bare-mode authentication. These modes use CLI and service controls. Antigravity offers the separate `readonly-tools` workspace mode described above. [Fixed attachments through task MCP](../definitions/workflows/leaf-calls.md#read-fixed-attachments-through-task-mcp)
+Claude Code and Antigravity CLI support `text-only` and `task-mcp` for independent composition leaves. Task MCP reads only the selected leaf's and ancestors' fixed resources, mounted external artifacts, and any frozen repository view. Claude uses bare-mode authentication, while Antigravity confines the subprocess with Linux Landlock. [Fixed attachments through task MCP](../definitions/workflows/leaf-calls.md#read-fixed-attachments-through-task-mcp)
 
 Before independent composition calls, use `workflow check-input` to inspect [capabilities and permission chains](../definitions/workflows/leaf-calls.md#inspect-capabilities-and-permissions-before-invocation). The report combines current backend contracts with original admission. The actual call repeats admission and saves a policy with the same structure. A new restricted backend must implement `composition_policy` for its mode.
 

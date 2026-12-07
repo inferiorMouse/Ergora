@@ -97,7 +97,7 @@ Create your own Git repository first. Issues remain in that project; a central m
 ```powershell
 git init "$HOME\source\my-project"
 ergora project add my-project --repo "$HOME\source\my-project"
-ergora workflow install-preset engineering-review-orthogonal
+ergora workflow install-preset engineering-review
 ergora tools check my-project
 ergora ui web
 ```

@@ -16,9 +16,6 @@ from ergora.evidence import agent_sources
 from ergora.runtime import processes
 from ergora.storage.assets import parse_json
 
-ReadonlyEvidenceFiles = tuple[tuple[str, bytes], ...]
-
-
 ProgressKind = Literal["stdout", "stderr", "provider_heartbeat", "provider_progress"]
 TerminationReason = Literal["completed", "timeout_wall", "timeout_inactivity", "cancelled", "failed", "policy_failed"]
 
@@ -132,7 +129,6 @@ class Invocation:
     mode: str = "native"
     task_mcp: dict | None = None
     session: dict | None = None
-    readonly_evidence_files: ReadonlyEvidenceFiles = ()
 
 
     @cached_property
@@ -179,16 +175,17 @@ class AgentBackend(ABC):
         """Return the adapter's compiled UTF-8 prompt limit for this mode, if defined."""
         return None
 
+    def max_task_mcp_response_bytes(self) -> int | None:
+        """Return the serialized Task MCP tool response limit for this backend, if bounded."""
+        return None
+
+    def delivered_task_mcp_read_digests(self, output: Path, scope: dict) -> frozenset[str] | None:
+        """Return intact native Task MCP read output digests when delivery must be cross-checked."""
+        return None
+
     def check_prompt_size(self, mode: str, prompt_bytes: int) -> None:
         """Check the complete compiled UTF-8 length against the selected mode's transport limit."""
         return None
-
-    def check_readonly_evidence_files(self, mode: str, files: ReadonlyEvidenceFiles) -> None:
-        """Require an explicit backend and mode with a per-call read-only evidence transport."""
-        if type(files) is not tuple:
-            raise ValueError("Read-only evidence files require an immutable tuple")
-        if files:
-            raise ValueError("Read-only evidence files require antigravity-cli in readonly-tools mode")
 
     def composition_policy(self, mode: str) -> dict:
         """Describe an admitted restricted mode; declaring its name is insufficient."""

@@ -309,7 +309,7 @@ def test_advance_rejects_missing_frozen_reviewer(tmp_path: Path) -> None:
         state,
         raw_config={
             "project": "demo-proj",
-            "workflow": "engineering-review-orthogonal",
+            "workflow": "engineering-review",
             "goal": "Review the candidate",
             "auto_accept": True,
             "budget": {"max_rounds": 1},
@@ -422,7 +422,7 @@ def _build_nested_dict(levels: int) -> dict[str, Any]:
 def test_zero_review_specialist_requires_human_acceptance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     state, _ = _make_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
-    workflow_definitions.install_preset(state, "training-optimization-specialists")
+    workflow_definitions.install_preset(state, "training-optimization")
     # Pure read-only 0-reviewer workflow auto-completes when auto_accept=True, but execution handoff still fails closed.
     auto_run = engine.start_run(
         state, raw_config=_training_run_config(auto_accept=True, workflow="ergora-specialist-design"),
@@ -462,7 +462,7 @@ def test_zero_review_specialist_requires_human_acceptance(tmp_path: Path, monkey
 def test_historical_zero_review_acceptance_keeps_original_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     state, _ = _make_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
-    workflow_definitions.install_preset(state, "training-optimization-specialists")
+    workflow_definitions.install_preset(state, "training-optimization")
     run = _run_accepted_proposal(state, workflow="ergora-specialist-design")
     run_id = run["run_id"]
     state_path = state.root / "autopilot" / "runs" / run_id / "state.json"
@@ -512,7 +512,7 @@ def test_historical_zero_review_acceptance_keeps_original_report(tmp_path: Path,
 def test_measured_zero_review_cannot_use_cached_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     state, repo = _make_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
-    workflow_definitions.install_preset(state, "training-optimization-specialists")
+    workflow_definitions.install_preset(state, "training-optimization")
     evidence = repo / "measured.txt"
     evidence.write_text("Original operator-attested timing.\n", encoding="utf-8")
     run = engine.start_run(
@@ -1278,7 +1278,7 @@ def test_retained_handoff_path_must_still_identify_the_opened_file(tmp_path, mon
 
 
 def test_historical_specialist_handoff_uses_exact_coverage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    preset = "training-optimization-specialists"
+    preset = "training-optimization"
     catalog = workflow_definitions.presets_by_id()
     current = catalog[preset]["root"]
     original = {
@@ -1468,7 +1468,7 @@ def test_evidence_trust_tiers_legacy_packet_and_specialist_subset_handoff(
     # A configured subset freezes exactly the selected leaves and receives matching receipts.
     subset_run = engine.start_run(
         state,
-        raw_config={**_training_run_config(auto_accept=True, workflow="training-optimization-specialists"),
+        raw_config={**_training_run_config(auto_accept=True, workflow="training-optimization"),
                     "specialist_groups": ["kernels-compile"]},
     )
     assert subset_run["status"] == "completed"
@@ -1583,8 +1583,8 @@ def test_handoff_rejects_ineligible_specialist_selections(tmp_path, monkeypatch)
     state, _ = _make_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
 
-    # Probe 4B: Real 7-leaf training-optimization-specialists run cannot skip reviewer or drop below min_specialists
-    full_spec = _run_accepted_proposal(state, auto_accept=True, workflow="training-optimization-specialists")
+    # Probe 4B: Real 7-leaf training-optimization run cannot skip reviewer or drop below min_specialists
+    full_spec = _run_accepted_proposal(state, auto_accept=True, workflow="training-optimization")
     full_rid = full_spec["run_id"]
     full_state_path = state.root / "autopilot" / "runs" / full_rid / "state.json"
     full_orig = full_state_path.read_bytes()
@@ -1636,7 +1636,7 @@ def test_handoff_rejects_ineligible_specialist_selections(tmp_path, monkeypatch)
     subset_spec = engine.start_run(
         state,
         raw_config={
-            **_training_run_config(auto_accept=True, workflow="training-optimization-specialists"),
+            **_training_run_config(auto_accept=True, workflow="training-optimization"),
             "specialist_groups": ["kernels-compile"],
         },
     )
@@ -1696,7 +1696,7 @@ def test_handoff_rejects_ineligible_specialist_selections(tmp_path, monkeypatch)
 
     def _forge_fanout_and_preset_id(doc: dict[str, Any]) -> None:
         _forge_fanout_with_config(doc)
-        doc["workflow"]["preset"] = "training-optimization-specialists"
+        doc["workflow"]["preset"] = "training-optimization"
 
     _resign_run_state(state, gen_rid, _forge_fanout_and_preset_id)
     with pytest.raises(ValueError, match="differs from the frozen workflow root"):
@@ -1830,7 +1830,7 @@ def test_handoff_cross_checks_frozen_task_trust_and_skipped_upstream_evidence(
         handoff.list_handoffs(state, tier2_rid)
 
     # Probe 4B-4: Completed 7-leaf specialist run retroactively mutated to pretend 3 executed specialists were skipped
-    full_spec = _run_accepted_proposal(state, auto_accept=True, workflow="training-optimization-specialists")
+    full_spec = _run_accepted_proposal(state, auto_accept=True, workflow="training-optimization")
     assert len(full_spec["leaves"]) == 7
     full_rid = full_spec["run_id"]
     full_state_path = state.root / "autopilot" / "runs" / full_rid / "state.json"
@@ -1884,7 +1884,7 @@ def test_handoff_cross_checks_frozen_task_trust_and_skipped_upstream_evidence(
     subset_two = engine.start_run(
         state,
         raw_config={
-            **_training_run_config(auto_accept=True, workflow="training-optimization-specialists"),
+            **_training_run_config(auto_accept=True, workflow="training-optimization"),
             "specialist_groups": ["kernels-compile", "parallel-memory"],
         },
     )
@@ -1918,7 +1918,7 @@ def test_handoff_cross_checks_frozen_task_trust_and_skipped_upstream_evidence(
 def test_selected_specialists_freeze_and_handoff_without_operator_definitions(tmp_path, monkeypatch, capsys):
     state, _ = _make_project(tmp_path)
     prompt_log = _install_stub_backends(tmp_path, monkeypatch)
-    preset = "training-optimization-specialists"
+    preset = "training-optimization"
     groups = ["kernels-compile", "parallel-memory"]
     config = {**_training_run_config(workflow=preset), "specialist_groups": groups}
     source_root = workflow_definitions.presets_by_id()[preset]["root"]
@@ -2084,7 +2084,7 @@ def _check_selected_handoff_readback(state, run, agents, prompt_log, monkeypatch
 def test_ordinary_frozen_workflow_cannot_claim_another_preset(tmp_path, monkeypatch):
     state, _ = _make_project(tmp_path)
     prompt_log = _install_stub_backends(tmp_path, monkeypatch)
-    preset = "training-optimization-specialists"
+    preset = "training-optimization"
     workflow_definitions.install_preset(state, preset)
     run = engine.start_run(
         state, raw_config=_training_run_config(workflow="ergora-specialist-design"),
@@ -2103,7 +2103,7 @@ def test_ordinary_frozen_workflow_cannot_claim_another_preset(tmp_path, monkeypa
 
 def _specialist_handoff_config() -> dict[str, Any]:
     return {
-        **_training_run_config(auto_accept=True, workflow="training-optimization-specialists"),
+        **_training_run_config(auto_accept=True, workflow="training-optimization"),
         "specialist_groups": ["kernels-compile", "parallel-memory"],
     }
 
@@ -2252,7 +2252,7 @@ def test_owner_start_rejects_unsupported_selection_before_run_allocation(tmp_pat
     assert cli.main([
         "--home", str(state.root), "workflow", "autopilot", "start", str(source), "--owner-receipts",
     ]) == 2
-    message = {"groups": "specialist_groups", "version": "pins workflow"}.get(invalid, "owner receipts")
+    message = {"groups": "specialist_groups", "version": "pins workflow", "mode": "mode"}.get(invalid, "owner receipts")
     assert message in capsys.readouterr().err.lower()
     assert not (state.root / "autopilot" / "runs").exists()
 
@@ -3566,9 +3566,9 @@ def test_historical_revision_cannot_replay_an_unknown_carryover_selection(tmp_pa
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Owner receipts bind the original Linux clock")
 @pytest.mark.parametrize(("workflow", "kind", "groups"), [
-    ("engineering-review-orthogonal", "development-work", None),
-    ("training-optimization-specialists", "training-experiment", None),
-    ("training-optimization-specialists", "training-experiment", ["moe-comm"]),
+    ("engineering-review", "development-work", None),
+    ("training-optimization", "training-experiment", None),
+    ("training-optimization", "training-experiment", ["moe-comm"]),
 ])
 def test_owner_receipts_follow_the_resolved_workflow(tmp_path, monkeypatch, capsys, workflow, kind, groups):
     state, _ = _make_project(tmp_path)
@@ -3886,11 +3886,11 @@ def test_handoff_requires_original_ceiling_decision(tmp_path, monkeypatch):
         handoff.export_execution_handoff(state, run["run_id"], kind="training-experiment")
 
 
-@pytest.mark.parametrize("source", ["profile", "explicit_config", "implicit_model", "changed_after_booking"])
+@pytest.mark.parametrize("source", ["project_binding", "explicit_config", "implicit_model", "changed_after_booking"])
 def test_native_reviewer_uses_binding_admitted_before_upgrade(tmp_path, monkeypatch, source):
     from ergora.agents import runs
     from ergora.agents.backend_adapters.codex import CodexBackend
-    from ergora.configuration import routing
+    from ergora.configuration import projects
 
     state, _ = _make_project(tmp_path)
 
@@ -3906,19 +3906,18 @@ def test_native_reviewer_uses_binding_admitted_before_upgrade(tmp_path, monkeypa
     monkeypatch.setattr(CodexBackend, "command", command)
     workflow = _install_single_reviewer_workflow(state, tmp_path, "required")
     config = _training_run_config(workflow=workflow, auto_accept=True)
-    config["routing"] = {"routing_profile": "all-codex"}
-    profile = routing._PROFILES_BY_ID["all-codex"]["roles"]["reviewer"]
     explicit = tmp_path / "inference.toml"
-    if source == "profile":
-        monkeypatch.setitem(profile, "model", "gpt-5.4")
+    if source == "project_binding":
+        projects.bind_roles(state, "demo-proj", {"reviewer": {"tool": "codex", "model": "gpt-5.4"}}, expected_revision=1)
+        config["routing"] = {"use_project_bindings": True}
     else:
         explicit.write_text('model="gpt-5.4"\n' if source == "explicit_config" else "", encoding="utf-8")
         config["routing"] = {"codex_config": str(explicit)}
     admitted = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
     route, = admitted["admission"]["routes"]
-    assert route.get("model") == ("gpt-5.4" if source in ("profile", "explicit_config") else None)
-    if source == "profile":
-        monkeypatch.setitem(profile, "model", "gpt-6.2-sol")
+    assert route.get("model") == ("gpt-5.4" if source in ("project_binding", "explicit_config") else None)
+    if source == "project_binding":
+        projects.bind_roles(state, "demo-proj", {"reviewer": {"tool": "codex", "model": "gpt-6.2-sol"}}, expected_revision=2)
     elif source != "changed_after_booking":
         explicit.write_text('model="gpt-6.2-sol"\n', encoding="utf-8")
     cold = State(state.root)
@@ -3937,6 +3936,11 @@ def test_native_reviewer_uses_binding_admitted_before_upgrade(tmp_path, monkeypa
         assert failed["status"] == "failed" and "originally admitted model" in failed["stop_reason"]
         assert runs.runs(cold, admitted["project"]) == []
         return
+    if source == "project_binding":
+        # Project revision changed after admission, so advance_run fails closed on revision drift rather than switching models.
+        with pytest.raises(ValueError, match="project revision|revision"):
+            engine.advance_run(cold, admitted["run_id"])
+        return
     final = engine.advance_run(cold, admitted["run_id"])
     assert final["status"] == "completed", final.get("stop_reason")
     native = runs.inspect_run(cold, final["project"], final["node_states"][route["path"]]["last_run_id"])["run"]
@@ -3948,10 +3952,9 @@ def test_native_reviewer_uses_binding_admitted_before_upgrade(tmp_path, monkeypa
     assert engine.inspect_run(cold, final["run_id"])["admission"]["routes"] == [route]
 
 
-def test_pre_pin_historical_run_keeps_admitted_model_after_profile_upgrade(tmp_path, monkeypatch):
+def test_pre_pin_historical_run_keeps_admitted_model_after_config_upgrade(tmp_path, monkeypatch):
     from ergora.agents import runs
     from ergora.agents.backend_adapters.codex import CodexBackend
-    from ergora.configuration import routing as routing_config
 
     state, _ = _make_project(tmp_path)
     native_command = CodexBackend.command
@@ -3965,16 +3968,16 @@ def test_pre_pin_historical_run_keeps_admitted_model_after_profile_upgrade(tmp_p
 
     monkeypatch.setattr(CodexBackend, "command", command)
     workflow = _install_single_reviewer_workflow(state, tmp_path, "required")
-    profile = routing_config._PROFILES_BY_ID["all-codex"]["roles"]["reviewer"]
-    monkeypatch.setitem(profile, "model", "gpt-5.4")
+    explicit = tmp_path / "inference.toml"
+    explicit.write_text('model="gpt-5.4"\n', encoding="utf-8")
     config = _training_run_config(workflow=workflow, auto_accept=True)
-    config["routing"] = {"routing_profile": "all-codex"}
+    config["routing"] = {"codex_config": str(explicit)}
     admitted = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
     route, = admitted["admission"]["routes"]
-    # Simulate an unpinned run admitted before leaf-bindings.json existed, then mutate the built-in profile.
+    # Simulate an unpinned run admitted before leaf-bindings.json existed, then mutate the codex config.
     (state.root / "autopilot" / "runs" / admitted["run_id"] / "leaf-bindings.json").unlink()
     _resign_run_state(state, admitted["run_id"], lambda doc: doc["admission"].pop("leaf_bindings_sha256"))
-    monkeypatch.setitem(profile, "model", "gpt-6.2-sol")
+    explicit.write_text('model="gpt-6.2-sol"\n', encoding="utf-8")
     cold = State(state.root)
     final = engine.advance_run(cold, admitted["run_id"])
     assert final["status"] == "completed", final.get("stop_reason")
@@ -4010,7 +4013,7 @@ def test_ordinary_extended_wall_producer_receipt_verifies_for_dependent(tmp_path
     workflow = ws.definition("extended-wall-chain", nodes)
     workflow_definitions.import_bundle(state, ws.write_bundle(tmp_path / "extended-wall-chain", workflow))
     config = _training_run_config(workflow=workflow["id"], auto_accept=True)
-    config["routing"] = {"routing_profile": "all-codex"}
+    config["routing"] = {"backend": "codex", "effort": "max", "review_effort": "xhigh"}
     config["budget"].update({"wall_seconds": 5400, "leaf_timeout_seconds": 120})
     admitted = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
     final = engine.advance_run(State(state.root), admitted["run_id"])
@@ -4028,7 +4031,7 @@ def test_selective_revision_retains_original_receipts_through_handoff_and_observ
 
     state, _ = _make_project(tmp_path)
     prompts = _install_stub_backends(tmp_path, monkeypatch, request_first_revision=True)
-    config = _training_run_config(workflow="training-optimization-specialists")
+    config = _training_run_config(workflow="training-optimization")
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(owner_receipts=True))
     assert run["status"] == "awaiting_acceptance", run["stop_reason"]
     assert run["round"] == 2 and run["acceptance_report"]["all_reviews_approved"]
@@ -4123,7 +4126,7 @@ def test_large_operator_evidence_admission_and_sealed_parts(tmp_path, monkeypatc
     assert len(expected) > engine.MAX_TOTAL_CONTEXT_BYTES
     with pytest.raises(ValueError, match="byte limit"):
         engine.start_run(state, raw_config={**config, "mode": "text-only"}, options=opts)
-    mixed = {**config, "workflow": "engineering-review-orthogonal", "mode": "task-mcp",
+    mixed = {**config, "workflow": "engineering-review", "mode": "task-mcp",
              "routing": {"node_overrides": {"root/architecture": {"mode": "text-only"}}}}
     with pytest.raises(ValueError, match="byte limit"):
         engine.start_run(state, raw_config=mixed, options=opts)

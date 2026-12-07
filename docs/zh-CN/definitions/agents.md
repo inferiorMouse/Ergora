@@ -18,7 +18,7 @@ Agent 定义包保存一名专家的角色、专长、后端、初始指令、�
 
 ## 内置专家
 
-`ergora workflow install-preset engineering-review-orthogonal` 导入四名独立审查者及其工作流。参阅[随包目录](workflows/compose.md#使用内置领域组合)。每个实例固定 Agent 的准确版本，按需选择后端。修订资源后沿父引用发布新版本。
+`ergora workflow install-preset engineering-review` 导入四名独立审查者及其工作流。参阅[随包目录](workflows/compose.md#使用内置领域组合)。每个实例固定 Agent 的准确版本，按需选择后端。修订资源后沿父引用发布新版本。
 
 Web 控制台的“Agent 与组合库”可在未注册项目时导入这些组合，选择精确 Agent 版本并查看标准正文、自身完整资源与包文件身份；操作见[在页面浏览与预览定义](workflows/compose.md#在页面浏览与预览定义)。默认后端仅是请求；导入成功不证明认证通过。下载定义 JSON 只保存 `agent.json` 正文；包含 Skill 附件的完整可移植包仍使用下文的 `export`。当子工作流引用该 Agent 时，选择并预览对应工作流可查看该实例的全部祖先资源和装配后的指令。
 

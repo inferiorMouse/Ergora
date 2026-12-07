@@ -299,11 +299,6 @@ def _register_web_parser(commands) -> None:
     web.add_argument("--port", type=int, default=8977)
 
 
-def _add_original_evidence_argument(parser, help_text: str) -> None:
-    parser.add_argument("--original-evidence", action="append", nargs=3, default=[],
-                        metavar=("RUN_ID", "INPUT_SHA256", "RESULT_SHA256"), help=help_text)
-
-
 def _register_composition_execution_parsers(operations) -> None:
     from_manifest = operations.add_parser("prepare-from-manifest", help="Prepare an independent leaf input from a verified static package")
     from_manifest.add_argument("manifest", type=Path)
@@ -317,25 +312,19 @@ def _register_composition_execution_parsers(operations) -> None:
     )
     from_manifest.add_argument("--directory", type=Path, required=True, help="New complete input bundle directory")
     from_manifest.add_argument("--max-prompt-bytes", type=int, required=True, help="Complete user prompt limit; not a model token guarantee")
-    _add_original_evidence_argument(from_manifest, "Freeze an exact original result reference for this reviewer (repeatable)")
     for name in ("check-input", "run-input"):
         operation = operations.add_parser(name, help="Check current leaf capabilities" if name == "check-input" else
                                          "Independent restricted leaf call; no workflow ports or formal approval")
         operation.add_argument("project")
         operation.add_argument("directory", type=Path)
         operation.add_argument("--input-digest", help="Require this complete input digest before admission")
-        operation.add_argument("--mode", choices=("text-only", "readonly-tools", "task-mcp"), default="text-only")
-        _add_original_evidence_argument(
-            operation, "Select exact original results for an Antigravity readonly reviewer (repeatable). "
-                       "For a frozen selection the arguments must match in order.")
+        operation.add_argument("--mode", choices=("text-only", "task-mcp"), default="text-only")
         operation.add_argument("--backend", choices=sorted({tool for choices in agents.CHOICES.values() for tool in choices}),
                                help="Registered Agent backend; unsupported role/mode/configuration fails admission")
         operation.add_argument("--model")
         operation.add_argument("--effort", help="Reasoning effort level mapped to the backend's native effort field")
         operation.add_argument("--use-project-bindings", action="store_true",
                                help="Resolve the leaf backend/model from the project's bound role configuration")
-        operation.add_argument("--routing-profile",
-                               help="Resolve the leaf backend from a built-in routing profile (e.g. hybrid-gemini-codex)")
         operation.add_argument("--allow-provider-switch", action="store_true",
                                help="Explicitly authorize switching away from an agent's invocation_minimum backend/model (requires --backend-reason)")
         operation.add_argument("--backend-reason")
@@ -359,7 +348,7 @@ def _register_composition_execution_parsers(operations) -> None:
     graph.add_argument("--inputs", type=Path, required=True, help="JSON object of the exact root input port values")
     graph.add_argument("--directory", type=Path, required=True, help="New directory for the original graph run and receipts")
     graph.add_argument("--max-prompt-bytes", type=int, required=True)
-    graph.add_argument("--mode", choices=("text-only", "readonly-tools"), default="text-only",
+    graph.add_argument("--mode", choices=("text-only",), default="text-only",
                        help="Leaf execution mode for read-only workflow nodes")
     graph.add_argument("--timeout", type=int, default=300, help="Overall graph deadline in seconds")
     graph.add_argument(
@@ -372,8 +361,6 @@ def _register_composition_execution_parsers(operations) -> None:
     )
     graph.add_argument("--use-project-bindings", action="store_true",
                        help="Resolve each workflow leaf from the project's bound role configuration")
-    graph.add_argument("--routing-profile",
-                       help="Resolve workflow leaves from a built-in routing profile (e.g. hybrid-gemini-codex)")
     graph.add_argument("--backend-overrides", type=Path,
                        help="JSON mapping leaf path, role:<role>, or * to a backend binding object")
     graph.add_argument("--allow-provider-switch", action="store_true",
@@ -441,7 +428,6 @@ def _register_composition_manifest_parsers(operations) -> None:
                 )
                 operation.add_argument("--directory", type=Path, required=True, help="New complete input bundle directory")
                 operation.add_argument("--max-prompt-bytes", type=int, required=True, help="Complete user prompt limit; not a model token guarantee")
-                _add_original_evidence_argument(operation, "Freeze an exact original result reference for this reviewer (repeatable)")
             elif name == "prepare-manifest":
                 operation.add_argument("--directory", type=Path, required=True, help="New complete static composition directory")
             elif name == "freeze-manifest":
@@ -523,15 +509,14 @@ def _register_project_parser(commands) -> None:
     bind.add_argument("layer")
     bind.add_argument("--binding", type=Path, required=True, help="JSON tool binding")
     bind.add_argument("--revision", type=int, required=True)
-    role_matrix = operations.add_parser("role-bindings", help="Inspect agent role backend/model matrix and routing profiles")
+    role_matrix = operations.add_parser("role-bindings", help="Inspect agent role backend/model matrix")
     role_matrix.add_argument("id")
     role_matrix.add_argument("--template", choices=role_contracts.TEMPLATES,
                              help="Optional template filter (repository-governance, large-change, training-optimization)")
     bind_roles = operations.add_parser("bind-roles", help="Preview or atomically switch multiple agent role backends and models")
     bind_roles.add_argument("id")
-    bind_roles.add_argument("--profile", help="Built-in routing profile (e.g. hybrid-gemini-codex, all-gemini, all-claude, all-codex)")
     bind_roles.add_argument("--template", choices=role_contracts.TEMPLATES,
-                            help="Limit profile or tool overrides to roles used by one template")
+                            help="Limit bindings or tool overrides to roles used by one template")
     bind_roles.add_argument("--set", dest="role_specs", action="append", default=[], metavar="ROLE=TOOL[:MODEL[:EFFORT]]",
                             help="Explicit per-role override (repeatable)")
     bind_roles.add_argument("--bindings-file", type=Path, help="JSON object mapping agent role names to binding objects")
@@ -635,7 +620,6 @@ def _register_tools_parser(commands) -> None:
     cluster_cli.register_remote_github_parser(operations)
     operations.add_parser("list", help="List registered tools")
     operations.add_parser("profiles", help="Describe SDK installation combinations and their external requirements")
-    operations.add_parser("routing-profiles", help="List built-in multi-agent backend/model routing profiles and model suggestions")
     doctor = operations.add_parser("check", help="Check tools for a project")
     doctor.add_argument("project")
     doctor.add_argument("--probe", action="store_true", help="Explicit local version/credential status and TCP probes; never calls a model")
@@ -1297,7 +1281,6 @@ def _project_bind_roles(state: State, args):
         args.id,
         model_routing.RoleSwitchRequest(
             expected_revision=args.revision,
-            profile=args.profile,
             template=args.template,
             bindings=explicit_bindings or None,
             tool_models=tool_models,
@@ -1374,16 +1357,9 @@ def _handle_issue(args) -> int:
     return _emit(output, code)
 
 
-def _tools_routing_profiles():
-    payload = model_routing.routing_profiles()
-    agent_backends.enrich_model_catalog(payload["model_catalog"])
-    return payload
-
-
 def _handle_tools(args) -> int:
     operations = {
         "profiles": tools.installation_profiles,
-        "routing-profiles": _tools_routing_profiles,
         "list": tools.catalog,
         "show": lambda: tools.describe(args.tool),
         "check": lambda: tools.doctor(State(args.home), args.project, probe=args.probe, timeout=args.timeout),
@@ -1453,7 +1429,7 @@ def _handle_composition_graph(args) -> int:
                 recoverable=args.recoverable, pause_before_route=args.pause_before_route,
                 packaging_consultation=args.packaging_consultation,
                 backend_overrides=_read_utf8_json(args.backend_overrides) if args.backend_overrides is not None else None,
-                use_project_bindings=args.use_project_bindings, routing_profile=args.routing_profile,
+                use_project_bindings=args.use_project_bindings,
                 allow_provider_switch=args.allow_provider_switch, backend_reason=args.backend_reason,
                 allowed_tools=args.allow_tool)
         else:
@@ -1498,14 +1474,12 @@ def _composition_prepare_input(args):
         "--task",
         contracts.COMPOSITION_INPUT["properties"]["max_prompt_bytes"]["maximum"] + 1,
     )
-    evidence = _composition_evidence(args)
     if args.operation == "prepare":
         return workflow_definitions.prepare_input(
             resolve_home(args.home), args.id, args.version, args.instance,
-            definition_bundles.read_json(args.grant), task, args.directory, args.max_prompt_bytes,
-            original_evidence=evidence)
+            definition_bundles.read_json(args.grant), task, args.directory, args.max_prompt_bytes)
     return workflow_definitions.prepare_input_from_manifest(
-        args.manifest, args.instance, task, args.directory, args.max_prompt_bytes, original_evidence=evidence)
+        args.manifest, args.instance, task, args.directory, args.max_prompt_bytes)
 
 
 def _composition_preview(args):
@@ -1516,17 +1490,13 @@ def _composition_preview(args):
         resolve_home(args.home), args.id, args.version, definition_bundles.read_json(args.grant), selection)
 
 
-def _composition_evidence(args) -> tuple[workflow_definitions.OriginalEvidenceRef, ...]:
-    return tuple(workflow_definitions.OriginalEvidenceRef(*reference) for reference in args.original_evidence)
-
-
 def _composition_check_input(args) -> dict:
     admission = agent_runs.check_input(
         State(args.home), args.project, args.directory,
         backend=args.backend, model=args.model, effort=args.effort, reason=args.backend_reason, mode=args.mode,
         codex_config=args.codex_config, input_digest=args.input_digest,
-        use_project_bindings=args.use_project_bindings, routing_profile=args.routing_profile,
-        allow_provider_switch=args.allow_provider_switch, readonly_evidence=_composition_evidence(args))
+        use_project_bindings=args.use_project_bindings,
+        allow_provider_switch=args.allow_provider_switch)
     return agent_backends.attach_inference_routing(admission, mode=args.mode, codex_config=args.codex_config)
 
 
@@ -1605,8 +1575,8 @@ def _handle_composition(args) -> int:
             inactivity_timeout=args.inactivity_timeout,
             backend=args.backend, model=args.model, effort=args.effort, reason=args.backend_reason,
             codex_config=args.codex_config, mode=args.mode, input_digest=args.input_digest,
-            use_project_bindings=args.use_project_bindings, routing_profile=args.routing_profile,
-            allow_provider_switch=args.allow_provider_switch, readonly_evidence=_composition_evidence(args)),
+            use_project_bindings=args.use_project_bindings,
+            allow_provider_switch=args.allow_provider_switch),
         "import": lambda: workflow_definitions.import_bundle(State(args.home), args.directory),
         "revise": lambda: workflow_definitions.revise(
             State(args.home), args.id, args.version, args.base_digest, **_definition_revision_options(args)),

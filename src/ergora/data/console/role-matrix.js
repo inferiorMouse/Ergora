@@ -12,16 +12,6 @@ function safeDomId(prefix, raw) {
   return `${prefix}-${String(raw || "item").replace(/[^a-zA-Z0-9_-]/g, "_")}`;
 }
 
-export function extractProfileRoleSpec(spec) {
-  if (typeof spec === "string" && spec.trim()) {
-    return { tool: spec.trim() };
-  }
-  if (spec && typeof spec === "object" && typeof spec.tool === "string" && spec.tool.trim()) {
-    return { ...spec, tool: spec.tool.trim() };
-  }
-  return null;
-}
-
 export function getToolMeta(modelCatalog, tool) {
   const entry = modelCatalog && typeof modelCatalog === "object" ? modelCatalog[tool] : null;
   if (!entry || typeof entry !== "object") {
@@ -168,7 +158,6 @@ export function roleMatrixPanel(data, base, { refresh }) {
   let generation = 0;
   let snapshot = null;
   let activeTemplate = "";
-  let selectedProfile = "";
   let preview = null;
   let busy = false;
   let errorMessage = "";
@@ -196,7 +185,6 @@ export function roleMatrixPanel(data, base, { refresh }) {
     for (const item of snapshot.roles) {
       drafts.set(item.role, { ...(item.binding || {}) });
     }
-    selectedProfile = "";
     preview = null;
     errorMessage = "";
   }
@@ -208,41 +196,6 @@ export function roleMatrixPanel(data, base, { refresh }) {
 
   function hasLocalChanges() {
     return visibleRoles().some((item) => !bindingsEqual(item.binding, drafts.get(item.role)));
-  }
-
-  function applyPresetToVisibleRoles(profile) {
-    if (!snapshot || !profile || typeof profile !== "object") return;
-    const roleSpecs = profile.roles && typeof profile.roles === "object" ? profile.roles : {};
-    const catalog = snapshot.model_catalog || app.bootstrap?.model_catalog || {};
-    for (const roleItem of visibleRoles()) {
-      const spec = extractProfileRoleSpec(roleSpecs[roleItem.role]);
-      if (!spec) continue;
-      if (
-        Array.isArray(roleItem.compatible_tools) &&
-        roleItem.compatible_tools.length > 0 &&
-        !roleItem.compatible_tools.includes(spec.tool)
-      ) {
-        continue;
-      }
-      const meta = getToolMeta(catalog, spec.tool);
-      const specEffort =
-        meta.effort_field && typeof spec[meta.effort_field] === "string"
-          ? spec[meta.effort_field]
-          : "";
-      const nextBinding = normalizeRoleBinding({
-        originalBinding: roleItem.binding,
-        nextTool: spec.tool,
-        model: spec.model ?? "",
-        effort: specEffort,
-        modelCatalog: catalog,
-        preserveOtherFields: true,
-        allowModel: supportsModelField(app.bootstrap?.tools, roleItem.role, spec.tool, catalog),
-      });
-      drafts.set(roleItem.role, nextBinding);
-    }
-    selectedProfile = String(profile.id || "");
-    invalidatePreview();
-    render();
   }
 
   function applyToolOverride(tool, modelValue, effortValue) {
@@ -265,7 +218,6 @@ export function roleMatrixPanel(data, base, { refresh }) {
       touched += 1;
     }
     if (touched > 0) {
-      selectedProfile = "";
       invalidatePreview();
       render();
       notify(`已将 ${tool} 的模型配置填充到 ${touched} 个角色（请预览并确认后生效）`);
@@ -414,7 +366,7 @@ export function roleMatrixPanel(data, base, { refresh }) {
         node(
           "p",
           {},
-          "按模板筛选 Agent 角色，一键套用推荐混合预设或逐角色指定后端、模型与推理强度。所有修改均需先预览差异并携带修订号显式确认，绝不静默切换模型。",
+          "按模板筛选 Agent 角色，按后端批量调整或逐角色指定后端、模型与推理强度。所有修改均需先预览差异并携带修订号显式确认，绝不静默切换模型。",
         ),
       ),
       row(
@@ -426,7 +378,7 @@ export function roleMatrixPanel(data, base, { refresh }) {
           },
           "secondary",
           {
-            disabled: busy || !snapshot || (!hasLocalChanges() && !preview && !selectedProfile),
+            disabled: busy || !snapshot || (!hasLocalChanges() && !preview),
             "data-role-matrix-reset": "1",
           },
         ),
@@ -458,41 +410,6 @@ export function roleMatrixPanel(data, base, { refresh }) {
             "data-template-filter": value || "all",
           },
         ),
-      ),
-    );
-  }
-
-  function renderPresets() {
-    const profiles = Array.isArray(snapshot?.profiles) ? snapshot.profiles : [];
-    if (!profiles.length) return null;
-    return node(
-      "div",
-      { className: "role-matrix-presets" },
-      node("div", { className: "role-matrix-section-label" }, "快捷路由预设（点击填充当前范围草稿，需预览确认后写入）"),
-      node(
-        "div",
-        { className: "role-matrix-preset-grid" },
-        ...profiles.map((profile) => {
-          const isSelected = selectedProfile === profile.id;
-          return node(
-            "button",
-            {
-              type: "button",
-              className: `role-matrix-preset-card${isSelected ? " selected" : ""}`,
-              disabled: busy,
-              "data-profile-id": profile.id,
-              "aria-pressed": String(isSelected),
-              onclick: () => applyPresetToVisibleRoles(profile),
-            },
-            node(
-              "div",
-              { className: "role-matrix-preset-head" },
-              node("strong", {}, profile.title_zh || profile.title || profile.id),
-              profile.recommended ? badge("推荐", "purple") : null,
-            ),
-            node("small", {}, profile.description_zh || profile.description || profile.id),
-          );
-        }),
       ),
     );
   }
@@ -639,7 +556,6 @@ export function roleMatrixPanel(data, base, { refresh }) {
                 allowModel: nextAllowsModel,
               });
               drafts.set(roleItem.role, nextBinding);
-              selectedProfile = "";
               invalidatePreview();
               render();
             },
@@ -684,7 +600,6 @@ export function roleMatrixPanel(data, base, { refresh }) {
                     allowModel: true,
                   });
                   drafts.set(roleItem.role, nextBinding);
-                  selectedProfile = "";
                   invalidatePreview();
                   updateInlineAfterEdit(roleItem.role);
                 },
@@ -720,7 +635,6 @@ export function roleMatrixPanel(data, base, { refresh }) {
                       allowModel: modelAllowed,
                     });
                     drafts.set(roleItem.role, nextBinding);
-                    selectedProfile = "";
                     invalidatePreview();
                     render();
                   },
@@ -784,7 +698,7 @@ export function roleMatrixPanel(data, base, { refresh }) {
     const dirtyBadge = $("[data-role-matrix-dirty-badge]", root);
     if (dirtyBadge) dirtyBadge.hidden = !hasLocalChanges();
     const resetBtn = $("[data-role-matrix-reset]", root);
-    if (resetBtn) resetBtn.disabled = busy || !snapshot || (!hasLocalChanges() && !preview && !selectedProfile);
+    if (resetBtn) resetBtn.disabled = busy || !snapshot || (!hasLocalChanges() && !preview);
     if (editedRole && snapshot) {
       const roleItem = snapshot.roles.find((item) => item.role === editedRole);
       const rowBadge = [...root.querySelectorAll("[data-role-dirty-badge]")].find(
@@ -803,10 +717,6 @@ export function roleMatrixPanel(data, base, { refresh }) {
         ? `确认应用（${preview.changed_count} 项 · 修订 ${preview.expected_revision}）`
         : "确认应用（请先预览）";
     }
-    root.querySelectorAll(".role-matrix-preset-card.selected").forEach((card) => {
-      card.classList.remove("selected");
-      card.setAttribute("aria-pressed", "false");
-    });
   }
 
   function renderPreviewPanel() {
@@ -865,7 +775,6 @@ export function roleMatrixPanel(data, base, { refresh }) {
 
     children.push(
       renderTemplateFilters(),
-      renderPresets(),
       renderToolBatchBar(),
       renderRoleTable(),
       node("div", { "data-role-matrix-error-slot": "1" }, errorNode),

@@ -326,7 +326,7 @@ def test_antigravity_task_mcp_requires_linux_landlock(monkeypatch, platform, mes
 
 @pytest.mark.skipif(not landlock.probe_landlock().supported, reason="Requires Linux Landlock")
 def test_antigravity_task_mcp_private_registration_and_hook(scoped, tmp_path, monkeypatch):
-    _, _, scope = scoped
+    _, prepared, _ = scoped
     host = tmp_path / "account"
     account = host / ".gemini/antigravity-cli"
     ambient = host / ".gemini/config"
@@ -341,13 +341,16 @@ def test_antigravity_task_mcp_private_registration_and_hook(scoped, tmp_path, mo
     cwd.mkdir()
     protocol.mkdir()
     audit = protocol / "native.jsonl"
+    adapter = AntigravityBackend({"tool": "antigravity-cli", "executable": sys.executable})
+    scope = task_mcp.freeze(
+        prepared, "a" * 32, tmp_path / "agy-scope.json", max_response_bytes=adapter.max_task_mcp_response_bytes(),
+    )
     server = task_mcp.launch(scope, audit)
     request = Invocation("reviewer", "Inspect.", cwd, protocol, 10, None, "task-mcp", server)
-    adapter = AntigravityBackend({"tool": "antigravity-cli", "executable": sys.executable})
     try:
         argv, stdin = adapter.command(request)
         notice = json.loads(stdin)["message"]["content"].split("\n\n", 1)[0]
-        assert "mcp_ergora_task_list, mcp_ergora_task_read" in notice and "max_bytes=65536" in notice
+        assert "mcp_ergora_task_list, mcp_ergora_task_read" in notice and "operator-evidence/0001" in notice
         assert argv[argv.index("--agent") + 1] == "ergora-task-mcp"
         assert "--disable-slash-commands" in argv and "--sandbox" not in argv
         settings = json.loads(argv[argv.index("--settings") + 1])
@@ -439,8 +442,9 @@ from mcp.client.stdio import stdio_client
 def emit(kind, **fields):
     print(json.dumps({{"event": kind, "conversation_id": "test", kind: fields}}), flush=True)
 
-def tool(name):
-    emit("step_update", step_type="tool", state="DONE", tool_name="mcp_ergora_task_" + name)
+def tool(name, output=None):
+    extra = {{"tool_info": {{"name": "mcp_ergora_task_" + name, "output": output}}}} if output is not None else {{}}
+    emit("step_update", step_type="tool", state="DONE", tool_name="mcp_ergora_task_" + name, **extra)
 
 async def run():
     assert not list(Path.cwd().iterdir())
@@ -475,7 +479,7 @@ async def run():
             data = base64.b64decode(page["content"]) if page["encoding"] == "base64" else page["content"].encode()
             assert hashlib.sha256(data).hexdigest() == entry["sha256"]
             digests.append(entry["sha256"])
-            tool("read")
+            tool("read", result.content[0].text)
     return digests
 
 assert json.loads(sys.stdin.readline())["event"] == "user"
@@ -510,7 +514,12 @@ emit("result", conversation_id="test", status="SUCCESS", num_turns=1, response=r
 @pytest.mark.skipif(not landlock.probe_landlock().supported, reason="Requires Linux Landlock")
 @pytest.mark.parametrize("change", ["command", "scope-digest", "asset-link"])
 def test_antigravity_task_mcp_refuses_unbound_files_before_launch(snapshot_scope, tmp_path, monkeypatch, change):
-    _, run_id, path, digest = snapshot_scope
+    prepared, run_id, path, _ = snapshot_scope
+    path.unlink()
+    adapter = AntigravityBackend({"tool": "antigravity-cli", "executable": sys.executable})
+    digest = task_mcp.freeze(
+        prepared, run_id, path, reference_input=True, max_response_bytes=adapter.max_task_mcp_response_bytes(),
+    )["sha256"]
     cwd, protocol, account = (tmp_path / name for name in ("empty", "protocol", "account"))
     for directory in (cwd, protocol, account):
         directory.mkdir()
@@ -526,7 +535,6 @@ def test_antigravity_task_mcp_refuses_unbound_files_before_launch(snapshot_scope
         asset = path.with_name(run_id + ".input") / "assets" / entry["asset_path"]
         target = asset.rename(tmp_path / "external-file")
         asset.symlink_to(target)
-    adapter = AntigravityBackend({"tool": "antigravity-cli", "executable": sys.executable})
     with pytest.raises(ValueError, match="Task MCP scope launcher|digest mismatch|symlink"):
         adapter.command(Invocation("reviewer", "Inspect.", cwd, protocol, 10, None, "task-mcp", server))
     assert list(protocol.iterdir()) == [] and list(cwd.iterdir()) == []
@@ -1583,7 +1591,8 @@ def test_operator_evidence_read_pages_and_provenance(scoped, tmp_path, reference
         page = view.list("operator-evidence", offset=ordinal - 1, max_entries=1)
         assert page["next_offset"] == (ordinal if ordinal < len(evidence) else None)
         entry, = page["files"]
-        assert entry == {"uri": uri, "size": len(item.content), "sha256": digest, "inlined_in_prompt": False,
+        assert entry == {"uri": uri, "selector": f"operator-evidence/{ordinal:04d}",
+                         "size": len(item.content), "sha256": digest, "inlined_in_prompt": False,
                          "sources": [{"kind": "operator_evidence", "ordinal": ordinal, "name": item.name,
                                       "sha256": digest, "size": len(item.content)}]}
         assert view.read(uri)["content"].encode() == item.content
@@ -2231,8 +2240,15 @@ def test_native_adapters_select_exact_frozen_operations(scoped, mounted_resource
     if landlock.probe_landlock().supported:
         monkeypatch.setenv("HOME", str(tmp_path / "account"))
         adapter = AntigravityBackend({"tool": "antigravity-cli", "executable": sys.executable})
+        agy_scope = task_mcp.freeze(
+            prepared, "b" * 32, tmp_path / "agy-tools.json",
+            external_artifacts=grants if external else None, repo_view=repo if repository else None,
+            max_response_bytes=adapter.max_task_mcp_response_bytes(),
+        )
+        agy_launch = task_mcp.launch(agy_scope, protocol / "agy-native.jsonl")
+        agy_invocation = Invocation("reviewer", "inspect", cwd, protocol, 10, None, "task-mcp", agy_launch)
         try:
-            argv, _ = adapter.command(invocation)
+            argv, _ = adapter.command(agy_invocation)
             policy = json.loads(Path(argv[argv.index("--policy-json") + 1]).read_bytes())
             settings = json.loads(argv[argv.index("--settings") + 1])
             assert settings["permissions"]["allow"] == [f"mcp(ergora_task/{t})" for t in expected]
@@ -2250,7 +2266,7 @@ def test_native_adapters_select_exact_frozen_operations(scoped, mounted_resource
                 assert str(tmp_path / ("b" * 32 + ".queries")) in policy["writable_paths"]
                 assert str(tmp_path) not in policy["writable_paths"]
         finally:
-            adapter.cleanup_invocation(invocation)
+            adapter.cleanup_invocation(agy_invocation)
 
 
 def test_preflight_stop_closes_the_original_server(scoped, source_task_mcp, tmp_path):
@@ -2712,3 +2728,1289 @@ def test_oversized_review_packet_spills_to_sealed_artifact_handle_readable_and_q
         _store.external_context(run_dir, run["initial_context"], verify=True)
     with pytest.raises(ValueError, match="changed|digest"):
         handoff.inspect_handoff(State(state.root), rid, record["handoff_id"])
+
+
+def _install_fan_in_workflow(state: State, tmp_path: Path, name: str) -> tuple[str, str]:
+    source = tmp_path / f"{name}-agent"
+    shutil.copytree(EXAMPLES / "agents/architecture-reviewer", source)
+    doc = json.loads((source / "agent.json").read_text(encoding="utf-8"))
+    doc["id"] = f"{name}-reviewer"
+    doc["roles"] = ["planner", "reviewer"]
+    doc["resources"] = [r for r in doc["resources"] if r["kind"] != "skill"]
+    (source / "agent.json").write_text(json.dumps(doc), encoding="utf-8")
+    agent = agent_definitions.import_bundle(state, source)
+    ref = {"kind": "agent", "id": agent["definition"]["id"], "version": "1.0.0", "digest": agent["digest"]}
+    wf_dir = tmp_path / f"{name}-wf"
+    wf_dir.mkdir()
+    nodes = [
+        {"id": "spec-a", "ref": ref, "role": "planner", "permissions": deepcopy(READ),
+         "depends_on": [], "inputs": {"task": {"input": "task"}}},
+        {"id": "spec-b", "ref": ref, "role": "planner", "permissions": deepcopy(READ),
+         "depends_on": [], "inputs": {"task": {"input": "task"}}},
+        {"id": "synth", "ref": ref, "role": "reviewer", "permissions": deepcopy(READ),
+         "depends_on": ["spec-a", "spec-b"], "inputs": {"task": {"input": "task"}}},
+    ]
+    (wf_dir / "workflow.json").write_text(json.dumps({
+        "schema_version": 1, "id": name, "version": "1.0.0", "description": "Fan-in spill test workflow",
+        "permissions": READ, "limits": LIMITS, "inputs": ["task"],
+        "outputs": {"result": {"node": "synth", "output": "result"}}, "nodes": nodes, "resources": [],
+    }), encoding="utf-8")
+    wf = workflows.import_bundle(state, wf_dir)
+    return name, wf["digest"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native Task MCP requires Linux")
+@pytest.mark.parametrize("owner_receipts", [True, False])
+def test_task_mcp_spills_oversized_upstream_leaf_responses_and_verifies_cold(
+    scoped, tmp_path: Path, monkeypatch, source_task_mcp, owner_receipts: bool,
+):
+    """Oversized multi-specialist upstream outputs spill to sealed ArtifactHandles in task-mcp mode."""
+    from mcp import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    from ergora.autopilot import _agent_receipts, engine, handoff, observer_input
+
+    state, _, _ = scoped
+    wf_id, wf_digest = _install_fan_in_workflow(state, tmp_path, f"fanin-{'owner' if owner_receipts else 'std'}")
+    filler = "Analysis finding line " + ("z" * 80) + "\n"
+    spec_a_body = "# Kernel Specialist\n" + (filler * 460) + "SENTINEL_ALPHA_KERNEL_OPT = 42\n"
+    spec_b_body = "# Memory Specialist\n" + (filler * 450) + "SENTINEL_BETA_MEMORY_OPT = 99\n"
+    assert len(spec_a_body.encode("utf-8")) > 46_000 and len(spec_b_body.encode("utf-8")) > 45_000
+
+    observed_synth: dict[str, object] = {}
+
+    async def exercise_synth_mcp(server, stderr):
+        async with (
+            stdio_client(StdioServerParameters(**server), errlog=stderr) as (reader, writer),
+            ClientSession(reader, writer) as session,
+        ):
+            await session.initialize()
+            tool_names = sorted(item.name for item in (await session.list_tools()).tools)
+            assert tool_names == ["list", "query", "read"]
+            listing = json.loads((await session.call_tool("list", {"path": "upstream"})).content[0].text)["files"]
+            assert len(listing) >= 1
+            uris = [entry["uri"] for entry in listing]
+            observed_synth["uris"] = uris
+            found_alpha = False
+            for entry in listing:
+                uri = entry["uri"]
+                assert uri.startswith("upstream/run-") and uri.endswith(".md")
+                page = json.loads((await session.call_tool("read", {"path": uri, "offset": 0, "max_bytes": 512})).content[0].text)
+                assert page["content"] and page["next_offset"] == 512
+                q_res = await session.call_tool(
+                    "query",
+                    {
+                        "uri": uri,
+                        "adapter": "structured_filter",
+                        "query": {"mode": "regex", "pattern": "SENTINEL_ALPHA_KERNEL_OPT"},
+                    },
+                )
+                assert not q_res.is_error, q_res.content
+                q_payload = json.loads(q_res.content[0].text)
+                assert q_payload["receipt"]["artifact_sha256"] == entry["sha256"]
+                if any("SENTINEL_ALPHA_KERNEL_OPT" in str(m) for m in q_payload["result"]["matches"]):
+                    found_alpha = True
+            assert found_alpha
+
+    async def touch_mcp(server, stderr):
+        async with (
+            stdio_client(StdioServerParameters(**server), errlog=stderr) as (reader, writer),
+            ClientSession(reader, writer) as session,
+        ):
+            await session.initialize()
+            await session.list_tools()
+
+    def invoke(binding, role, prompt, cwd, output, timeout, schema, *, task_mcp, **kwargs):
+        if "Target Leaf: root/spec-a" in prompt:
+            with (tmp_path / f"spec-a-{owner_receipts}.stderr").open("w", encoding="utf-8", newline="\n") as stderr:
+                asyncio.run(touch_mcp(task_mcp, stderr))
+            raw = json.dumps({"summary": "Kernel specialist findings", "artifacts": {"response": spec_a_body}}).encode()
+        elif "Target Leaf: root/spec-b" in prompt:
+            with (tmp_path / f"spec-b-{owner_receipts}.stderr").open("w", encoding="utf-8", newline="\n") as stderr:
+                asyncio.run(touch_mcp(task_mcp, stderr))
+            raw = json.dumps({"summary": "Memory specialist findings", "artifacts": {"response": spec_b_body}}).encode()
+        else:
+            assert "Target Leaf: root/synth" in prompt
+            assert len(prompt.encode("utf-8")) <= 65_536
+            assert "Verified Response Spilled to Task MCP" in prompt
+            assert "SENTINEL_ALPHA_KERNEL_OPT" not in prompt
+            observed_synth["prompt_bytes"] = len(prompt.encode("utf-8"))
+            with (tmp_path / f"synth-{owner_receipts}.stderr").open("w", encoding="utf-8", newline="\n") as stderr:
+                asyncio.run(exercise_synth_mcp(task_mcp, stderr))
+            raw = json.dumps({
+                "summary": "Synthesized both specialists", "decision": "approve",
+                "artifacts": {"response": "Approved synthesis after reading spilled upstream artifacts."},
+            }).encode()
+        protocol = output.with_suffix(".protocol")
+        protocol.mkdir()
+        (protocol / "prompt.txt").write_bytes(prompt.encode())
+        output.mkdir()
+        (output / "result.json").write_bytes(raw)
+        (output / "stdout.txt").write_bytes(b"")
+        return {
+            "status": "succeeded",
+            "returncode": 0,
+            "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+            "result_sha256": hashlib.sha256(raw).hexdigest(),
+        }
+
+    monkeypatch.setattr(agents, "invoke", invoke)
+    run = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo", "workflow": wf_id, "goal": "Synthesize large specialist reports",
+            "mode": "task-mcp", "budget": {"max_prompt_bytes": 65_536},
+            "auto_accept": not owner_receipts,
+        },
+        options=engine.StartOptions(owner_receipts=owner_receipts),
+    )
+    rid = run["run_id"]
+    if owner_receipts:
+        assert run["status"] == "awaiting_acceptance", run.get("stop_reason") or run["node_states"]
+        run = engine.decide_run(
+            state, rid, "approve",
+            engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"]),
+        )
+    assert run["status"] == "completed", run.get("stop_reason") or run["node_states"]
+    assert observed_synth.get("uris")
+
+    # Cold verification succeeds across handoff, observer_input, and _agent_receipts.
+    record = handoff.export_execution_handoff(state, rid, kind="development-work")
+    assert handoff.inspect_handoff(State(state.root), rid, record["handoff_id"])
+    observed = observer_input.read(State(state.root), "demo", rid, wf_digest)
+    assert observed["run"] == rid
+
+    # 1-byte tamper on the spilled upstream artifact fails closed everywhere.
+    run_dir = state.root / "autopilot/runs" / rid
+    spilled_files = sorted((run_dir / "artifacts/upstream").glob("run-*.md"))
+    assert spilled_files
+    spilled_path = spilled_files[0]
+    spilled_path.chmod(0o600)
+    data = bytearray(spilled_path.read_bytes())
+    data[0] ^= 0x01
+    spilled_path.write_bytes(bytes(data))
+    spilled_path.chmod(0o400)
+    synth_leaf = next(leaf for leaf in run["leaves"] if leaf["path"] == "root/synth")
+    with pytest.raises(ValueError, match="changed|digest"):
+        _agent_receipts.verify_agent_leaf(State(state.root), run, synth_leaf)
+    with pytest.raises(ValueError, match="changed|digest"):
+        handoff.inspect_handoff(State(state.root), rid, record["handoff_id"])
+    with pytest.raises(ValueError, match="changed|digest"):
+        observer_input.read(State(state.root), "demo", rid, wf_digest)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native Task MCP requires Linux")
+def test_text_only_and_manifest_overflow_fail_closed_without_spilling(scoped, tmp_path: Path, monkeypatch, source_task_mcp):
+    """text-only mode and sub-manifest prompt ceilings still fail closed with PromptCapacityError."""
+    from mcp import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    from ergora.autopilot import _dispatch, engine
+
+    state, _, _ = scoped
+    wf_id, _ = _install_fan_in_workflow(state, tmp_path, "fanin-failclosed")
+    big_body = "Finding " + ("q" * 45_000)
+
+    async def touch_mcp(server, stderr):
+        async with (
+            stdio_client(StdioServerParameters(**server), errlog=stderr) as (reader, writer),
+            ClientSession(reader, writer) as session,
+        ):
+            await session.initialize()
+            await session.list_tools()
+
+    def invoke(binding, role, prompt, cwd, output, timeout, schema, *, task_mcp=None, **kwargs):
+        if task_mcp is not None:
+            with (tmp_path / f"fc-{output.name}.stderr").open("w", encoding="utf-8", newline="\n") as stderr:
+                asyncio.run(touch_mcp(task_mcp, stderr))
+        raw = json.dumps({"summary": "Big specialist output", "artifacts": {"response": big_body}}).encode()
+        protocol = output.with_suffix(".protocol")
+        protocol.mkdir()
+        (protocol / "prompt.txt").write_bytes(prompt.encode())
+        output.mkdir()
+        (output / "result.json").write_bytes(raw)
+        (output / "stdout.txt").write_bytes(b"")
+        return {
+            "status": "succeeded",
+            "returncode": 0,
+            "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+            "result_sha256": hashlib.sha256(raw).hexdigest(),
+        }
+
+    monkeypatch.setattr(agents, "invoke", invoke)
+    # 1. text-only never spills and fails closed on upstream prompt capacity overflow.
+    run = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo", "workflow": wf_id, "goal": "Overflow in text-only",
+            "mode": "text-only", "budget": {"max_prompt_bytes": 65_536}, "auto_accept": True,
+        },
+    )
+    assert run["status"] == "failed"
+    assert "prompt limit" in (run.get("stop_reason") or "").lower()
+    assert not (state.root / "autopilot/runs" / run["run_id"] / "artifacts/upstream").exists()
+
+    # 2. task-mcp where even compact manifest cannot fit leaves zero spilled files and fails closed.
+    probe_run = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo", "workflow": wf_id, "goal": "Tight manifest ceiling check",
+            "mode": "task-mcp", "budget": {"max_prompt_bytes": 65_536}, "auto_accept": True,
+        },
+        options=engine.StartOptions(auto_advance=False),
+    )
+    composition = workflows.inspect_manifest(
+        state.root / "autopilot/runs" / probe_run["run_id"] / "manifest", material=True,
+    )["composition"]
+    synth_leaf = next(leaf for leaf in probe_run["leaves"] if leaf["path"] == "root/synth")
+    base_bytes = _dispatch.compute_leaf_prompt_budget(probe_run, composition, synth_leaf)["base_compiled_bytes"]
+    tight_run = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo", "workflow": wf_id, "goal": "Tight manifest ceiling check",
+            "mode": "task-mcp", "budget": {"max_prompt_bytes": base_bytes + 128}, "auto_accept": True,
+        },
+    )
+    assert tight_run["status"] == "failed", tight_run.get("stop_reason")
+    assert "prompt limit" in (tight_run.get("stop_reason") or "").lower()
+    assert not (state.root / "autopilot/runs" / tight_run["run_id"] / "artifacts/upstream").exists()
+
+    # 3. Spill candidate filter excludes tool leaves, net-negative tiny responses, and >16 MiB cumulative spills.
+    from ergora.autopilot import _agent_receipts, _store
+
+    def _entry(path: str, run_id: str, text: str, *, capability: str | None = None):
+        ref = {"instance": path, "run_id": run_id, "input_digest": "a" * 64, "result_sha256": "b" * 64}
+        doc = {"summary": "s", "artifacts": {"response": text}}
+        leaf_doc: dict = {"path": path, "role": "planner", **({"capability": capability} if capability else {})}
+        orig = _agent_receipts.VerifiedLeafReceipt(run_id, "a" * 64, "b" * 64, doc, None)
+        inline = _dispatch.render_original_upstream(ref, doc, "planner")
+        return _dispatch._UpstreamEntry(leaf_doc, run_id, inline, ref, orig, text, len(text.encode("utf-8")))
+
+    e_tool = _entry("root/job", "1" * 32, "T" * 10_000, capability="job.local")
+    e_tiny = _entry("root/tiny", "2" * 32, "short")
+    e_big = _entry("root/big", "3" * 32, "B" * 20_000)
+    assert _dispatch._eligible_spill_candidates([e_tool, e_tiny, e_big]) == [2]
+
+    # Cumulative byte cap check (monkeypatched cap) fails closed with PromptCapacityError without writing files.
+    cap_run = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo", "workflow": wf_id, "goal": "Cumulative spill cap check",
+            "mode": "task-mcp", "budget": {"max_prompt_bytes": 65_536}, "auto_accept": True,
+        },
+        options=engine.StartOptions(auto_advance=False),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(_store, "MAX_SPILLED_UPSTREAM_BYTES", 40_000)
+        cap_done = engine.advance_run(state, cap_run["run_id"])
+    assert cap_done["status"] == "failed"
+    assert "prompt limit" in (cap_done.get("stop_reason") or "").lower()
+    assert not (state.root / "autopilot/runs" / cap_run["run_id"] / "artifacts/upstream").exists()
+
+
+def test_bounded_task_mcp_responses_stay_within_ceiling(scoped, tmp_path: Path):
+    import sqlite3
+    from contextlib import closing
+
+    from ergora.identity import canonical_json_bytes, canonical_sha256
+    from ergora.storage.artifacts import LocalReadOnlyArtifactStore
+
+    limit = 9_216
+    bounded_desc = task_mcp._read_tool_description(limit)
+    assert str(limit) in bounded_desc and "operator-evidence/0001" in bounded_desc
+    assert "max_bytes=65536" not in bounded_desc
+    unbounded_desc = task_mcp._read_tool_description(65_536)
+    assert "max_bytes=65536" in unbounded_desc and "operator-evidence/0001" in unbounded_desc
+
+    def serialized_bytes(payload: dict) -> int:
+        return len(json.dumps(payload, indent=2, ensure_ascii=True).encode("utf-8"))
+
+    # Materialize a sealed repository view covering read(), list(), and grep() ceiling cases.
+    repo_root = tmp_path / "repo-view"
+    repo_root.mkdir()
+    payloads = {
+        "read/escaped.txt": b'"\\\n\t' * 2_500,
+        "read/multibyte.txt": ("中文边界测试😀\n" * 3_500).encode("utf-8"),
+        "read/binary.bin": bytes(range(256)) * 80,
+        # Exact digit-growth case: small file with 90 hits followed by a large non-matching file.
+        "a" + "x" * 42 + ".txt": b"hit " * 90,
+        "z_big.txt": b"z" * 120_000,
+    }
+    assert len(payloads["read/multibyte.txt"]) > 65_536
+    for idx in range(55):
+        payloads[f"long/{'segment-' * 10}{idx:03d}.txt"] = (f"line-{idx} hit\n" * 4).encode("utf-8")
+
+    repo_files: dict[str, dict] = {}
+    for rel, raw in payloads.items():
+        target = repo_root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw)
+        target.chmod(0o400)
+        repo_files[rel] = {"size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+
+    repo_record = {
+        "repository": str((tmp_path / "source-repo").resolve()),
+        "root": str(repo_root.resolve()),
+        "commit": "a" * 40,
+        "paths": None,
+        "files": repo_files,
+    }
+    repo_view = {**repo_record, "materialization_sha256": canonical_sha256(repo_record)}
+    manifest = repo_root / task_mcp.repo_manifest_path(repo_view).name
+    manifest.write_bytes(canonical_json_bytes(repo_record))
+    manifest.chmod(0o400)
+
+    # Register quote-heavy text and SQLite external artifacts for query() ceiling checks.
+    grant_root = tmp_path / "external-grant"
+    grant_root.mkdir()
+    tables_dir = tmp_path / "external-tables"
+    quote_line = '"quoted\\\\field"\t中文\n'
+    (grant_root / "quotes.txt").write_bytes((quote_line * 800).encode("utf-8"))
+    with closing(sqlite3.connect(grant_root / "quotes.sqlite")) as db:
+        db.execute("CREATE TABLE items(id INTEGER, label TEXT)")
+        db.executemany(
+            "INSERT INTO items VALUES (?, ?)",
+            [(i, f'row-{i} "quoted\\text"\t中文') for i in range(600)],
+        )
+        db.commit()
+    store = LocalReadOnlyArtifactStore()
+    external = {}
+    for name, media in (("quotes.txt", "text/plain"), ("quotes.sqlite", "application/vnd.sqlite3")):
+        handle = store.register(grant_root, name, media_type=media, block_table_dir=tables_dir, provenance={})
+        external["external/" + name] = {"handle": handle, "grant_root": str(grant_root), "block_table_dir": str(tables_dir)}
+
+    scope_doc = {
+        "schema_version": 1,
+        "kind": "task-mcp-scope",
+        "run_id": "c" * 32,
+        "input_digest": "d" * 64,
+        "instance": "root/review",
+        "tools": ["grep", "list", "query", "read"],
+        "max_response_bytes": limit,
+        "repo_view": repo_view,
+        "external_artifacts": external,
+        "files": {},
+    }
+    view = task_mcp.ResourceView(scope_doc)
+
+    # 1. read() pagination under max_response_bytes=9216 for escaped ASCII, multi-byte UTF-8, and binary.
+    for rel, expected_enc in (
+        ("read/escaped.txt", "utf-8"),
+        ("read/multibyte.txt", "utf-8"),
+        ("read/binary.bin", "base64"),
+    ):
+        uri = "repo/" + rel
+        reassembled = bytearray()
+        offset: int | None = 0
+        pages = 0
+        while offset is not None:
+            page = view.read(uri, offset=offset)
+            size = serialized_bytes(page)
+            assert size <= limit < 10_240, (uri, offset, size)
+            assert page["encoding"] == expected_enc, (uri, offset, page["encoding"])
+            chunk = page["content"].encode("utf-8") if page["encoding"] == "utf-8" else base64.b64decode(page["content"])
+            assert len(chunk) > 0
+            reassembled.extend(chunk)
+            offset = page["next_offset"]
+            pages += 1
+        assert pages >= 2
+        assert bytes(reassembled) == payloads[rel]
+        assert hashlib.sha256(reassembled).hexdigest() == repo_files[rel]["sha256"]
+
+    # 2. list() pagination under max_response_bytes=9216 returns every entry without loss.
+    listed_uris: list[str] = []
+    list_offset: int | None = 0
+    list_pages = 0
+    while list_offset is not None:
+        page = view.list(offset=list_offset)
+        assert serialized_bytes(page) <= limit
+        listed_uris.extend(entry["uri"] for entry in page["files"])
+        list_offset = page["next_offset"]
+        list_pages += 1
+    assert list_pages >= 3
+    assert listed_uris == sorted({*view.contents, *view.external})
+
+    # 3. grep() pagination under max_response_bytes=9216 stays <= 9216 across digit-width growth and returns all hits.
+    expected_hits = []
+    for rel in sorted(payloads):
+        raw = payloads[rel]
+        pos = 0
+        while (idx := raw.find(b"hit", pos)) >= 0:
+            expected_hits.append({"uri": "repo/" + rel, "offset": idx})
+            pos = idx + 1
+    collected_hits: list[dict] = []
+    cursor: int | None = 0
+    grep_pages = 0
+    while cursor is not None:
+        page = view.grep("hit", cursor=cursor)
+        assert serialized_bytes(page) <= limit, (cursor, serialized_bytes(page), page["scanned_bytes"], page["next_cursor"])
+        collected_hits.extend(page["hits"])
+        cursor = page["next_cursor"]
+        grep_pages += 1
+    assert grep_pages >= 2
+    assert collected_hits == expected_hits
+
+    # 4. query() under max_response_bytes=9216 bounds both structured_filter and sqlite_ro outputs.
+    sf = view.query("external/quotes.txt", "structured_filter", {"mode": "lines"})
+    assert serialized_bytes(sf) <= limit
+    assert sf["result"]["matches"] and sf["result"]["truncated"] is True
+
+    sq = view.query("external/quotes.sqlite", "sqlite_ro", "SELECT id, label FROM items ORDER BY id")
+    assert serialized_bytes(sq) <= limit
+    assert sq["result"]["rows"] and sq["result"]["truncated"] is True
+
+    for bad_limit in (True, 0, 999_999):
+        with pytest.raises(ValueError, match="max_output_bytes"):
+            view.query("external/quotes.txt", "structured_filter", {"mode": "lines"}, max_output_bytes=bad_limit)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Audited native Task MCP requires Linux")
+def test_antigravity_native_read_delivery_crosscheck_and_historical_receipt_preservation(
+    scoped, tmp_path: Path, monkeypatch, source_task_mcp,
+):
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    from ergora.identity import canonical_sha256
+
+    state, direct, _ = scoped
+    request = direct["request"]
+
+    # Part 1: Replay truncated native read output [0, 65504) with partial intact rereads leaving a 17,500-byte gap.
+    evidence_bytes = b"E" * 65_504
+    evidence_sha = hashlib.sha256(evidence_bytes).hexdigest()
+    evidence_uri = workflows.operator_evidence_uri(1, evidence_sha)
+    replay_run_id = "e" * 32
+    replay_scope = {
+        "schema_version": 1,
+        "kind": "task-mcp-scope",
+        "run_id": replay_run_id,
+        "input_digest": "f" * 64,
+        "instance": request["instance"],
+        "tools": ["list", "read"],
+        "max_response_bytes": 9_216,
+        "files": {
+            evidence_uri: {
+                "size": len(evidence_bytes),
+                "sha256": evidence_sha,
+                "content_base64": base64.b64encode(evidence_bytes).decode("ascii"),
+                "sources": [{
+                    "kind": "operator_evidence",
+                    "ordinal": 1,
+                    "name": "report.txt",
+                    "sha256": evidence_sha,
+                    "size": len(evidence_bytes),
+                }],
+            }
+        },
+    }
+    scope_sha = hashlib.sha256(json.dumps(replay_scope, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+    def make_read_event(offset: int, length: int) -> tuple[dict, str]:
+        chunk = evidence_bytes[offset:offset + length]
+        end = offset + length
+        response = {
+            "uri": evidence_uri,
+            "sha256": evidence_sha,
+            "size": len(evidence_bytes),
+            "offset": offset,
+            "encoding": "utf-8",
+            "content": chunk.decode("utf-8"),
+            "next_offset": end if end < len(evidence_bytes) else None,
+        }
+        arguments = {"path": evidence_uri, "offset": offset, "max_bytes": length}
+        operation = {
+            "attempt": replay_run_id,
+            "commit": None,
+            "tool": "read",
+            "success": True,
+            "uri": evidence_uri,
+            "offset": offset,
+            "arguments_sha256": canonical_sha256(arguments),
+            "output_sha256": canonical_sha256(response),
+        }
+        audit_ev = {
+            "pid": 12345,
+            "scope_sha256": scope_sha,
+            "method": "tools/call",
+            "protocol_version": "2024-11-05",
+            "success": True,
+            "tool": "read",
+            "operation": operation,
+            "operation_sha256": canonical_sha256(operation),
+            "read": {
+                "uri": evidence_uri,
+                "sha256": evidence_sha,
+                "size": len(evidence_bytes),
+                "offset": offset,
+                "bytes": length,
+            },
+        }
+        return audit_ev, json.dumps(response, indent=2, ensure_ascii=True)
+
+    full_ev, _ = make_read_event(0, 65_504)
+    head_ev, head_text = make_read_event(0, 7_500)
+    tail_ev, tail_text = make_read_event(25_000, 40_504)
+    gap1_ev, gap1_text = make_read_event(7_500, 8_750)
+    gap2_ev, gap2_text = make_read_event(16_250, 8_750)
+
+    def encode_jsonl(events: list[dict]) -> bytes:
+        return "".join(json.dumps(e) + "\n" for e in events).encode("utf-8")
+
+    cid = "cid-trunc-replay"
+    base_stdout = [
+        {"event": "init", "conversation_id": cid, "init": {"cwd": str(tmp_path), "agent": "ergora-task-mcp"}},
+        {
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": cid,
+                "step_index": 1,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "mcp_ergora_task_read",
+                "tool_info": {
+                    "name": "mcp_ergora_task_read",
+                    "output": (
+                        "The tool's output was truncated due to being too long. "
+                        "You can find the full output in a file at file:///tmp/scratch/output.txt.\n\n"
+                        "Here is a preview with the middle of the output truncated:\n{\"uri\": ..."
+                    ),
+                },
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": cid,
+                "step_index": 2,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "mcp_ergora_task_read",
+                "tool_info": {"name": "mcp_ergora_task_read", "output": head_text},
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": cid,
+                "step_index": 3,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "mcp_ergora_task_read",
+                "tool_info": {"name": "mcp_ergora_task_read", "output": tail_text},
+            },
+        },
+    ]
+    terminal_ev = {
+        "event": "result",
+        "conversation_id": cid,
+        "result": {"conversation_id": cid, "status": "SUCCESS", "num_turns": 1, "response": "done"},
+    }
+
+    replay_out = tmp_path / "replay-out"
+    replay_out.mkdir()
+    (replay_out / "stdout.txt").write_bytes(encode_jsonl([*base_stdout, terminal_ev]))
+    gapped_audit = encode_jsonl([
+        {"pid": 12345, "scope_sha256": scope_sha, "method": "tools/list", "success": True, "tools": ["list", "read"]},
+        full_ev,
+        head_ev,
+        tail_ev,
+    ])
+    digests_gapped = AntigravityBackend.native_read_output_digests(replay_out)
+    assert full_ev["operation"]["output_sha256"] not in digests_gapped
+    assert head_ev["operation"]["output_sha256"] in digests_gapped
+    assert tail_ev["operation"]["output_sha256"] in digests_gapped
+    with pytest.raises(ValueError, match="Required scoped resource was not completely read"):
+        task_mcp.verify_reads(replay_scope, gapped_audit, delivered_output_digests=digests_gapped)
+
+    # Adding intact DONE rereads covering [7500, 25000) closes the gap and passes verify_reads.
+    complete_stdout = [
+        *base_stdout,
+        {
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": cid,
+                "step_index": 4,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "mcp_ergora_task_read",
+                "tool_info": {"name": "mcp_ergora_task_read", "output": gap1_text},
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": cid,
+                "step_index": 5,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "mcp_ergora_task_read",
+                "tool_info": {"name": "mcp_ergora_task_read", "output": gap2_text},
+            },
+        },
+        terminal_ev,
+    ]
+    (replay_out / "stdout.txt").write_bytes(encode_jsonl(complete_stdout))
+    complete_audit = encode_jsonl([
+        {"pid": 12345, "scope_sha256": scope_sha, "method": "tools/list", "success": True, "tools": ["list", "read"]},
+        full_ev,
+        head_ev,
+        tail_ev,
+        gap1_ev,
+        gap2_ev,
+    ])
+    coverage = task_mcp.verify_reads(
+        replay_scope,
+        complete_audit,
+        delivered_output_digests=AntigravityBackend.native_read_output_digests(replay_out),
+    )
+    assert coverage["attachments"][evidence_uri]["covered_bytes"] == 65_504
+    assert "intact native read responses" in coverage["basis"]
+
+    # Part 2: verify_task_mcp_receipt enforces native delivery when max_response_bytes is present,
+    # and preserves pre-change historical scopes without max_response_bytes.
+    source_dir = tmp_path / "run-input"
+    workflows.prepare_input(
+        state.root, "outer", "1.0.0", request["instance"], request["grant"], b"Review evidence.", source_dir, 30_000,
+    )
+    prepared = workflows.inspect_input(source_dir, material=True)
+
+    def make_invoker(*, include_read_outputs: bool):
+        async def drive(server, stderr):
+            read_texts: list[str] = []
+            async with (
+                stdio_client(StdioServerParameters(**server), errlog=stderr) as (reader, writer),
+                ClientSession(reader, writer) as session,
+            ):
+                await session.initialize()
+                await session.list_tools()
+                listing = json.loads((await session.call_tool("list", {})).content[0].text)["files"]
+                for entry in listing:
+                    if entry["inlined_in_prompt"]:
+                        continue
+                    offset = 0
+                    while offset is not None:
+                        res = await session.call_tool("read", {"path": entry["uri"], "offset": offset})
+                        assert not res.is_error
+                        raw_text = res.content[0].text
+                        read_texts.append(raw_text)
+                        offset = json.loads(raw_text)["next_offset"]
+            return read_texts
+
+        def invoke(binding, role, prompt, cwd, output, timeout, schema, *, task_mcp, **kwargs):
+            with (tmp_path / f"native-{output.name}.stderr").open("w", encoding="utf-8") as stderr:
+                read_texts = asyncio.run(drive(task_mcp, stderr))
+            protocol = output.with_suffix(".protocol")
+            protocol.mkdir()
+            (protocol / "prompt.txt").write_bytes(prompt.encode("utf-8"))
+            output.mkdir()
+            stream_events = [
+                {"event": "init", "conversation_id": "cid-run", "init": {"cwd": str(cwd), "agent": "ergora-task-mcp"}},
+                *[
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "conversation_id": "cid-run",
+                            "step_index": i,
+                            "state": "DONE",
+                            "step_type": "tool",
+                            "tool_name": "mcp_ergora_task_read",
+                            "tool_info": (
+                                {"name": "mcp_ergora_task_read", "output": text}
+                                if include_read_outputs
+                                else {"name": "mcp_ergora_task_read"}
+                            ),
+                        },
+                    }
+                    for i, text in enumerate(read_texts, 1)
+                ],
+                {
+                    "event": "result",
+                    "conversation_id": "cid-run",
+                    "result": {"conversation_id": "cid-run", "status": "SUCCESS", "num_turns": 1, "response": "ok"},
+                },
+            ]
+            (output / "stdout.txt").write_bytes(encode_jsonl(stream_events))
+            result_bytes = json.dumps({"summary": "ok", "decision": "approve", "artifacts": {"response": "ok"}}).encode()
+            (output / "result.json").write_bytes(result_bytes)
+            return {
+                "status": "succeeded",
+                "returncode": 0,
+                "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+                "result_sha256": hashlib.sha256(result_bytes).hexdigest(),
+            }
+
+        return invoke
+
+    binding = {"tool": "antigravity-cli", "executable": sys.executable}
+    monkeypatch.setattr(agents, "invoke", make_invoker(include_read_outputs=True))
+    bounded_run = agent_runs.run_input(
+        state, "demo", source_dir, timeout=30, mode="task-mcp",
+        binding_override=binding, allow_provider_switch=True, reason="Verify bounded native receipt",
+        input_digest=prepared["digest"],
+    )
+    assert bounded_run["status"] == "succeeded", bounded_run.get("error")
+    bounded_scope = json.loads(Path(bounded_run["task_mcp"]["scope"]["path"]).read_bytes())
+    assert bounded_scope["max_response_bytes"] == 9_216
+    verified_bounded = agent_runs.verify_task_mcp_receipt(
+        state, "demo", bounded_run["id"], input_digest=prepared["digest"], instance=request["instance"],
+    )
+    assert "intact native read responses" in verified_bounded["coverage"]["basis"]
+
+    # Truncating a native read output in stdout.txt makes verify_task_mcp_receipt fail closed.
+    bounded_stdout = state.root / "runs" / bounded_run["id"] / "stdout.txt"
+    stdout_events = [json.loads(line) for line in bounded_stdout.read_text(encoding="utf-8").splitlines()]
+    first_read_step = next(e for e in stdout_events if e.get("event") == "step_update")
+    first_read_step["step_update"]["tool_info"]["output"] = "The tool's output was truncated due to being too long."
+    bounded_stdout.write_bytes(encode_jsonl(stdout_events))
+    with pytest.raises(ValueError, match="Required scoped resource was not completely read"):
+        agent_runs.verify_task_mcp_receipt(
+            state, "demo", bounded_run["id"], input_digest=prepared["digest"], instance=request["instance"],
+        )
+
+    # Pre-change historical scope (omitting max_response_bytes) preserves readback without native output digests.
+    monkeypatch.setattr(agents, "invoke", make_invoker(include_read_outputs=False))
+    with monkeypatch.context() as mp:
+        mp.setattr(AntigravityBackend, "max_task_mcp_response_bytes", lambda self: None)
+        historical_run = agent_runs.run_input(
+            state, "demo", source_dir, timeout=30, mode="task-mcp",
+            binding_override=binding, allow_provider_switch=True, reason="Historical receipt check",
+            input_digest=prepared["digest"],
+        )
+    assert historical_run["status"] == "succeeded", historical_run.get("error")
+    historical_scope = json.loads(Path(historical_run["task_mcp"]["scope"]["path"]).read_bytes())
+    assert "max_response_bytes" not in historical_scope
+    adapter = AntigravityBackend(binding)
+    assert adapter.delivered_task_mcp_read_digests(state.root / "runs" / historical_run["id"], historical_scope) is None
+    verified_hist = agent_runs.verify_task_mcp_receipt(
+        state, "demo", historical_run["id"], input_digest=prepared["digest"], instance=request["instance"],
+    )
+    assert "continuous successful native read responses" in verified_hist["coverage"]["basis"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Audited native Task MCP requires Linux")
+def test_operator_evidence_selector_resolution_audit_and_fail_closed(
+    scoped, tmp_path: Path, monkeypatch, source_task_mcp,
+):
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    from ergora.evidence.mcp_cleanup import parse_audit_events
+
+    state, direct, _ = scoped
+    request = direct["request"]
+    evidence = (
+        workflows.OperatorEvidence("notes.txt", b"first notes body"),
+        workflows.OperatorEvidence("notes.txt", b"second notes body"),
+        workflows.OperatorEvidence("summary.txt", b"third summary body"),
+    )
+    source_dir = tmp_path / "selector-input"
+    workflows.prepare_input(
+        state.root, "outer", "1.0.0", request["instance"], request["grant"],
+        b"Inspect sealed operator evidence.", source_dir, 30_000, operator_evidence=evidence,
+    )
+    prepared = workflows.inspect_input(source_dir, material=True)
+    expected_canonical = {
+        ordinal: (
+            f"operator-evidence/{ordinal:04d}",
+            workflows.operator_evidence_uri(ordinal, hashlib.sha256(item.content).hexdigest()),
+            hashlib.sha256(item.content).hexdigest(),
+            item.content,
+        )
+        for ordinal, item in enumerate(evidence, 1)
+    }
+
+    async def exercise(server, stderr):
+        read_outputs: list[str] = []
+        async with (
+            stdio_client(StdioServerParameters(**server), errlog=stderr) as (reader, writer),
+            ClientSession(reader, writer) as session,
+        ):
+            await session.initialize()
+            await session.list_tools()
+
+            ev_list = json.loads((await session.call_tool("list", {"path": "operator-evidence"})).content[0].text)["files"]
+            assert [entry["selector"] for entry in ev_list] == [
+                "operator-evidence/0001", "operator-evidence/0002", "operator-evidence/0003",
+            ]
+            assert [entry["uri"] for entry in ev_list] == [expected_canonical[i][1] for i in (1, 2, 3)]
+
+            # Read each operator evidence item strictly by exact scope-local selector (including duplicate display names).
+            for ordinal in (1, 2, 3):
+                selector, canonical_uri, digest, raw = expected_canonical[ordinal]
+                res = await session.call_tool("read", {"path": selector})
+                assert not res.is_error, res.content
+                text = res.content[0].text
+                page = json.loads(text)
+                assert page["uri"] == canonical_uri and page["sha256"] == digest
+                assert page["content"].encode("utf-8") == raw
+                read_outputs.append(text)
+
+            # Read remaining non-inlined skill attachments so verify_task_mcp_receipt checks complete coverage.
+            for entry in json.loads((await session.call_tool("list", {})).content[0].text)["files"]:
+                if entry["inlined_in_prompt"] or entry["uri"].startswith("operator-evidence/"):
+                    continue
+                res = await session.call_tool("read", {"path": entry["uri"]})
+                assert not res.is_error
+                read_outputs.append(res.content[0].text)
+
+            # Unknown ordinal and mistyped 65-hex URI fail closed; fuzzy hint suggests canonical URI + selector only.
+            bad_ordinal = await session.call_tool("read", {"path": "operator-evidence/0099"})
+            assert bad_ordinal.is_error
+            assert "Unknown task resource" in bad_ordinal.content[0].text
+            assert "first notes" not in bad_ordinal.content[0].text and "second notes" not in bad_ordinal.content[0].text
+
+            _, canonical_2, _, _ = expected_canonical[2]
+            mistyped_65_hex = canonical_2.replace(".txt", "a.txt")
+            bad_hash = await session.call_tool("read", {"path": mistyped_65_hex})
+            assert bad_hash.is_error
+            err_text = bad_hash.content[0].text
+            assert "Unknown task resource" in err_text
+            assert f"Closest available URI: {canonical_2} (selector: operator-evidence/0002)" in err_text
+            assert "second notes body" not in err_text
+
+            # Mistyped short selector surfaces canonical URI + exact selector suggestion without auto-selecting.
+            _, canonical_1, _, _ = expected_canonical[1]
+            bad_short = await session.call_tool("read", {"path": "operator-evidence/001"})
+            assert bad_short.is_error
+            short_err = bad_short.content[0].text
+            assert "Unknown task resource" in short_err
+            assert f"Closest available URI: {canonical_1} (selector: operator-evidence/0001)" in short_err
+            assert "first notes body" not in short_err
+        return read_outputs
+
+    def invoke(binding, role, prompt, cwd, output, timeout, schema, *, task_mcp, **kwargs):
+        with (tmp_path / "selector.stderr").open("w", encoding="utf-8") as stderr:
+            read_outputs = asyncio.run(exercise(task_mcp, stderr))
+        protocol = output.with_suffix(".protocol")
+        protocol.mkdir()
+        (protocol / "prompt.txt").write_bytes(prompt.encode("utf-8"))
+        output.mkdir()
+        events = [
+            {"event": "init", "conversation_id": "cid-sel", "init": {"cwd": str(cwd), "agent": "ergora-task-mcp"}},
+            *[
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": "cid-sel",
+                        "step_index": i,
+                        "state": "DONE",
+                        "step_type": "tool",
+                        "tool_name": "mcp_ergora_task_read",
+                        "tool_info": {"name": "mcp_ergora_task_read", "output": text},
+                    },
+                }
+                for i, text in enumerate(read_outputs, 1)
+            ],
+            {
+                "event": "result",
+                "conversation_id": "cid-sel",
+                "result": {"conversation_id": "cid-sel", "status": "SUCCESS", "num_turns": 1, "response": "ok"},
+            },
+        ]
+        (output / "stdout.txt").write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+        result_bytes = json.dumps({"summary": "ok", "decision": "approve", "artifacts": {"response": "ok"}}).encode()
+        (output / "result.json").write_bytes(result_bytes)
+        return {
+            "status": "succeeded",
+            "returncode": 0,
+            "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+            "result_sha256": hashlib.sha256(result_bytes).hexdigest(),
+        }
+
+    monkeypatch.setattr(agents, "invoke", invoke)
+    run = agent_runs.run_input(
+        state, "demo", source_dir, timeout=30, mode="task-mcp",
+        binding_override={"tool": "antigravity-cli", "executable": sys.executable},
+        allow_provider_switch=True, reason="Verify operator evidence selectors",
+        input_digest=prepared["digest"],
+    )
+    assert run["status"] == "succeeded", run.get("error")
+
+    scope_info = run["task_mcp"]["scope"]
+    scope_doc = json.loads(Path(scope_info["path"]).read_bytes())
+    audit_path = Path(run["task_mcp"]["native"]["receipt"])
+    audit_raw = audit_path.read_bytes()
+    audit_events = parse_audit_events(audit_raw, "Selector audit")
+
+    # Every successful operator-evidence read via selector records canonical URI + full SHA-256 in operation and read.
+    ev_reads = [
+        e for e in audit_events
+        if e.get("method") == "tools/call" and e.get("tool") == "read" and e.get("success") is True
+        and e.get("read", {}).get("uri", "").startswith("operator-evidence/")
+    ]
+    assert len(ev_reads) == 3
+    for ordinal, event in zip((1, 2, 3), ev_reads, strict=True):
+        _, canonical_uri, digest, _ = expected_canonical[ordinal]
+        assert event["operation"]["uri"] == event["read"]["uri"] == canonical_uri
+        assert event["read"]["sha256"] == digest
+
+    # Failed selector/URI attempts are recorded as unsuccessful and never credit coverage.
+    failed_reads = [
+        e for e in audit_events
+        if e.get("method") == "tools/call" and e.get("tool") == "read" and e.get("success") is False
+    ]
+    assert len(failed_reads) == 3
+
+    assert task_mcp.verify_native(audit_path, scope_info["sha256"])["ready"] is True
+    assert task_mcp.verify_reads(scope_doc, audit_raw)["attachments"].keys() >= {
+        expected_canonical[i][1] for i in (1, 2, 3)
+    }
+    verified = agent_runs.verify_task_mcp_receipt(
+        state, "demo", run["id"], input_digest=prepared["digest"], instance=request["instance"],
+    )
+    assert {expected_canonical[i][1] for i in (1, 2, 3)} <= verified["coverage"]["attachments"].keys()
+
+
+def test_antigravity_native_read_digests_unicode_sep_errors_and_turn_boundaries(tmp_path: Path):
+    from ergora.identity import canonical_sha256
+
+    cid = "cid-unicode-guard"
+    ok_payload = {
+        "uri": "operator-evidence/0001-" + ("a" * 64) + ".txt",
+        "sha256": "a" * 64,
+        "size": 12,
+        "offset": 0,
+        "encoding": "utf-8",
+        "content": "line1\u2028line2\u2029",
+        "next_offset": None,
+    }
+    err_payload = {**ok_payload, "content": "error-step"}
+    pre_payload = {**ok_payload, "content": "before-init"}
+    post_payload = {**ok_payload, "content": "after-result"}
+
+    def read_step(idx: int, payload: dict, *, step_cid: str | None = cid, top_cid: str | None = None,
+                  error: object = None, ensure_ascii: bool = True) -> dict:
+        tool_info: dict[str, object] = {
+            "name": "mcp_ergora_task_read",
+            "output": json.dumps(payload, ensure_ascii=ensure_ascii),
+        }
+        if error is not None:
+            tool_info["error"] = error
+        step: dict[str, object] = {
+            "step_index": idx,
+            "state": "DONE",
+            "step_type": "tool",
+            "tool_name": "mcp_ergora_task_read",
+            "tool_info": tool_info,
+        }
+        if step_cid is not None:
+            step["conversation_id"] = step_cid
+        event: dict[str, object] = {"event": "step_update", "step_update": step}
+        if top_cid is not None:
+            event["conversation_id"] = top_cid
+        return event
+
+    init_ev = {"event": "init", "conversation_id": cid, "init": {"cwd": str(tmp_path), "agent": "ergora-task-mcp"}}
+    result_ev = {
+        "event": "result",
+        "conversation_id": cid,
+        "result": {"conversation_id": cid, "status": "SUCCESS", "num_turns": 1, "response": "ok"},
+    }
+
+    def write_raw(name: str, events: list[dict]) -> Path:
+        out = tmp_path / name
+        out.mkdir()
+        raw = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in events).encode("utf-8")
+        (out / "stdout.txt").write_bytes(raw)
+        return out
+
+    # Unescaped U+2028/U+2029 stays LF-framed; error steps and outside-turn steps earn zero credit.
+    out_ok = write_raw("ok", [
+        read_step(0, pre_payload),
+        init_ev,
+        read_step(1, ok_payload, ensure_ascii=False),
+        read_step(2, err_payload, error={"type": "TOOL_ERROR", "message": "failed"}),
+        result_ev,
+        read_step(3, post_payload),
+    ])
+    raw_bytes = (out_ok / "stdout.txt").read_bytes()
+    assert "\u2028".encode() in raw_bytes and "\u2029".encode() in raw_bytes
+    digests = AntigravityBackend.native_read_output_digests(out_ok)
+    assert digests == frozenset({canonical_sha256(ok_payload)})
+    assert canonical_sha256(err_payload) not in digests
+    assert canonical_sha256(pre_payload) not in digests
+    assert canonical_sha256(post_payload) not in digests
+
+    # Mismatched top-level or nested conversation_id fails closed.
+    out_bad_top = write_raw("bad-top", [init_ev, read_step(1, ok_payload, top_cid="cid-foreign"), result_ev])
+    with pytest.raises(ValueError, match="unknown conversation"):
+        AntigravityBackend.native_read_output_digests(out_bad_top)
+
+    out_bad_step = write_raw("bad-step", [init_ev, read_step(1, ok_payload, step_cid="cid-foreign"), result_ev])
+    with pytest.raises(ValueError, match="unknown conversation"):
+        AntigravityBackend.native_read_output_digests(out_bad_step)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="External artifact block verification uses Linux descriptors")
+def test_bounded_query_validation_slot_preservation_and_shared_deadline(tmp_path: Path, monkeypatch):
+    from ergora.storage.artifacts import LocalReadOnlyArtifactStore
+
+    grant_root = tmp_path / "grant"
+    grant_root.mkdir()
+    tables_dir = tmp_path / "tables"
+    (grant_root / "rows.txt").write_bytes(b"alpha\nbeta\n")
+    handle = LocalReadOnlyArtifactStore().register(
+        grant_root, "rows.txt", media_type="text/plain", block_table_dir=tables_dir, provenance={},
+    )
+    run_id = "1" * 32
+    scope_path = tmp_path / f"{run_id}.scope.json"
+    queries_dir = tmp_path / f"{run_id}.queries"
+    queries_dir.mkdir(mode=0o700)
+    scope_doc = {
+        "schema_version": 1,
+        "kind": "task-mcp-scope",
+        "run_id": run_id,
+        "input_digest": "2" * 64,
+        "instance": "root/review",
+        "tools": ["list", "query", "read"],
+        "max_response_bytes": 9_216,
+        "external_artifacts": {
+            "external/rows.txt": {"handle": handle, "grant_root": str(grant_root), "block_table_dir": str(tables_dir)},
+        },
+        "files": {},
+    }
+    view = task_mcp.ResourceView(scope_doc, scope=scope_path)
+
+    # Invalid max_output_bytes and timeout_seconds fail BEFORE claiming any .queries slot.
+    for bad_output in (True, 0, 999_999):
+        with pytest.raises(ValueError, match="max_output_bytes"):
+            view.query("external/rows.txt", "structured_filter", {"mode": "lines"}, max_output_bytes=bad_output)
+    for bad_timeout in (True, 0, -1, 31, float("nan")):
+        with pytest.raises(ValueError, match="timeout_seconds"):
+            view.query("external/rows.txt", "structured_filter", {"mode": "lines"}, timeout_seconds=bad_timeout)
+    assert list(queries_dir.iterdir()) == []
+
+    # Shared monotonic deadline across bounded retry updates wall_ms to total elapsed and decrements timeout_seconds.
+    clock = [100.0]
+    seen_calls: list[dict] = []
+
+    def fake_monotonic() -> float:
+        return clock[0]
+
+    def fake_query_artifact(*args, **kwargs):
+        seen_calls.append({"max_output_bytes": kwargs["max_output_bytes"], "timeout_seconds": kwargs["timeout_seconds"]})
+        if len(seen_calls) == 1:
+            clock[0] += 0.4
+            payload = "X" * 12_000
+            attempt_ms = 400
+        else:
+            clock[0] += 0.3
+            payload = "ok"
+            attempt_ms = 300
+        return {
+            "result": {"match_count": 1, "matches": [payload], "truncated": True},
+            "receipt": {
+                "tool": "artifact_query",
+                "artifact_sha256": handle["sha256"],
+                "derived_index_sha256": None,
+                "target": "raw",
+                "adapter": "structured_filter",
+                "query_sha256": "3" * 64,
+                "params_sha256": "4" * 64,
+                "output_sha256": "5" * 64,
+                "output_bytes": len(payload),
+                "truncated": True,
+                "wall_ms": attempt_ms,
+            },
+        }
+
+    monkeypatch.setattr(task_mcp.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(task_mcp, "query_artifact", fake_query_artifact)
+    response = view.query("external/rows.txt", "structured_filter", {"mode": "lines"}, timeout_seconds=1.0)
+    assert len(seen_calls) == 2
+    assert seen_calls[0]["timeout_seconds"] == pytest.approx(1.0)
+    assert seen_calls[1]["timeout_seconds"] == pytest.approx(0.6)
+    assert seen_calls[1]["max_output_bytes"] < seen_calls[0]["max_output_bytes"]
+    assert response["receipt"]["wall_ms"] == 700
+    assert len(list(queries_dir.iterdir())) == 1
+
+    # Exhausting the shared deadline on attempt 1 fails closed without a second attempt.
+    exhaust_calls = 0
+
+    def slow_query_artifact(*args, **kwargs):
+        nonlocal exhaust_calls
+        exhaust_calls += 1
+        clock[0] += 1.0
+        return {
+            "result": {"match_count": 1, "matches": ["X" * 12_000], "truncated": True},
+            "receipt": {"tool": "artifact_query", "wall_ms": 1000},
+        }
+
+    monkeypatch.setattr(task_mcp, "query_artifact", slow_query_artifact)
+    with pytest.raises(ValueError, match="Artifact query timed out"):
+        view.query("external/rows.txt", "structured_filter", {"mode": "lines"}, timeout_seconds=1.0)
+    assert exhaust_calls == 1
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="External artifact block verification uses Linux descriptors")
+def test_resource_view_rejects_oversized_list_entry_beyond_page_zero_and_null_width(tmp_path: Path):
+    from ergora.storage.artifacts import LocalReadOnlyArtifactStore
+
+    def def_source(idx: int) -> dict:
+        return {
+            "instance": f"root/branch-{idx:03d}/leaf",
+            "definition": {"kind": "agent", "id": "reviewer", "version": "1.0.0", "digest": "a" * 64},
+            "resource_id": f"res-{idx:03d}",
+            "path": f"skills/guide/ref-{idx:03d}.md",
+            "uri": f"definitions/agent/reviewer/1.0.0/skills/guide/ref-{idx:03d}.md",
+        }
+
+    body = b"small"
+    body_b64 = base64.b64encode(body).decode("ascii")
+    body_sha = hashlib.sha256(body).hexdigest()
+    files = {
+        f"a-{i:03d}.txt": {"size": len(body), "sha256": body_sha, "content_base64": body_b64, "sources": [def_source(0)]}
+        for i in range(40)
+    }
+    # Entry beyond page 0 with many sources exceeds max_response_bytes=4096.
+    files["z-oversized.txt"] = {
+        "size": len(body),
+        "sha256": body_sha,
+        "content_base64": body_b64,
+        "sources": [def_source(i) for i in range(25)],
+    }
+    doc_oversized = {
+        "schema_version": 1,
+        "kind": "task-mcp-scope",
+        "run_id": "4" * 32,
+        "input_digest": "5" * 64,
+        "instance": "root/review",
+        "tools": ["list", "read"],
+        "max_response_bytes": 4_096,
+        "files": files,
+    }
+    with pytest.raises(ValueError, match="Task resource metadata exceeds the list page limit"):
+        task_mcp.ResourceView(doc_oversized)
+
+    # External entry whose serialized size fits next_offset=1 by 1-2 bytes but exceeds next_offset=null/1000.
+    grant_root = tmp_path / "grant"
+    grant_root.mkdir()
+    tables_dir = tmp_path / "tables"
+    (grant_root / "item.txt").write_bytes(b"hello")
+    handle = LocalReadOnlyArtifactStore().register(
+        grant_root, "item.txt", media_type="text/plain", block_table_dir=tables_dir, provenance={},
+    )
+    base_entry = {
+        "uri": "ext/",
+        "kind": "external_artifact",
+        "size": handle["size_bytes"],
+        "sha256": handle["sha256"],
+        "media_type": handle["media_type"],
+        "format_hint": handle["format_hint"],
+        "has_derived_index": False,
+        "inlined_in_prompt": False,
+    }
+    base_len_1 = task_mcp._serialized_response_bytes({"files": [base_entry], "next_offset": 1})
+    # Pick a URI with Unicode characters so escaped JSON length lands 1 byte under 4096 for next_offset=1
+    # and 2 bytes over 4096 for next_offset=null/1000 (within the 1100-char schema propertyNames limit).
+    pad_needed = 4_095 - base_len_1
+    u_count, ascii_rem = divmod(pad_needed, 6)
+    uri = "ext/" + ("\u00e9" * u_count) + ("a" * ascii_rem)
+    assert len(uri) <= 1100
+    tight_entry = {**base_entry, "uri": uri}
+    assert task_mcp._serialized_response_bytes({"files": [tight_entry], "next_offset": 1}) == 4_095
+    assert task_mcp._serialized_response_bytes({"files": [tight_entry], "next_offset": None}) == 4_098
+    doc_tight = {
+        "schema_version": 1,
+        "kind": "task-mcp-scope",
+        "run_id": "6" * 32,
+        "input_digest": "7" * 64,
+        "instance": "root/review",
+        "tools": ["list", "query", "read"],
+        "max_response_bytes": 4_096,
+        "external_artifacts": {
+            uri: {"handle": handle, "grant_root": str(grant_root), "block_table_dir": str(tables_dir)},
+        },
+        "files": {},
+    }
+    with pytest.raises(ValueError, match="Task resource metadata exceeds the list page limit"):
+        task_mcp.ResourceView(doc_tight)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Audited native Task MCP requires Linux")
+def test_task_mcp_receipt_verification_rejects_malformed_run_binding(
+    scoped, tmp_path: Path, monkeypatch, source_task_mcp,
+):
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    from ergora.autopilot import observer_input
+
+    state, direct, _ = scoped
+    request = direct["request"]
+    source_dir = tmp_path / "binding-check-input"
+    workflows.prepare_input(
+        state.root, "outer", "1.0.0", request["instance"], request["grant"], b"Check binding.", source_dir, 30_000,
+    )
+    prepared = workflows.inspect_input(source_dir, material=True)
+
+    async def read_all(server, stderr):
+        async with (
+            stdio_client(StdioServerParameters(**server), errlog=stderr) as (reader, writer),
+            ClientSession(reader, writer) as session,
+        ):
+            await session.initialize()
+            await session.list_tools()
+            for entry in json.loads((await session.call_tool("list", {})).content[0].text)["files"]:
+                if not entry["inlined_in_prompt"]:
+                    assert not (await session.call_tool("read", {"path": entry["uri"]})).is_error
+
+    def invoke(binding, role, prompt, cwd, output, timeout, schema, *, task_mcp, **kwargs):
+        with (tmp_path / "binding-native.stderr").open("w", encoding="utf-8") as stderr:
+            asyncio.run(read_all(task_mcp, stderr))
+        protocol = output.with_suffix(".protocol")
+        protocol.mkdir()
+        (protocol / "prompt.txt").write_bytes(prompt.encode("utf-8"))
+        output.mkdir()
+        result_bytes = json.dumps({"summary": "ok", "decision": "approve", "artifacts": {"response": "ok"}}).encode()
+        (output / "result.json").write_bytes(result_bytes)
+        return {
+            "status": "succeeded",
+            "returncode": 0,
+            "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+            "result_sha256": hashlib.sha256(result_bytes).hexdigest(),
+        }
+
+    monkeypatch.setattr(agents, "invoke", invoke)
+    run = agent_runs.run_input(
+        state, "demo", source_dir, timeout=30, mode="task-mcp",
+        binding_override={"tool": "codex"}, allow_provider_switch=True, reason="Test binding guard",
+        input_digest=prepared["digest"],
+    )
+    assert run["status"] == "succeeded", run.get("error")
+    run_id = run["id"]
+    with state.connect() as db:
+        original_doc = json.loads(db.execute("SELECT document FROM agent_runs WHERE id=?", (run_id,)).fetchone()[0])
+
+    leaf = next(i for i in prepared["composition"]["instances"] if i["path"] == request["instance"])
+    snapshot_prepared = workflows.inspect_input(state.root / "runs" / (run_id + ".input"), material=True)
+    inventory = observer_input._resource_inventory(snapshot_prepared, leaf)
+
+    missing_binding = object()
+    malformed_bindings = (
+        missing_binding,
+        None,
+        "codex",
+        {},
+        {"tool": None},
+        {"tool": ["bad"]},
+        {"tool": "unknown-backend"},
+        {"tool": "github"},
+    )
+    for bad_binding in malformed_bindings:
+        mutated = deepcopy(original_doc)
+        if bad_binding is missing_binding:
+            mutated.pop("binding", None)
+        else:
+            mutated["binding"] = bad_binding
+        with state.connect() as db:
+            db.execute("UPDATE agent_runs SET document=? WHERE id=?", (json.dumps(mutated), run_id))
+        with pytest.raises(ValueError, match="Invalid run binding"):
+            agent_runs.verify_task_mcp_receipt(
+                state, "demo", run_id, input_digest=prepared["digest"], instance=request["instance"],
+            )
+        with pytest.raises(ValueError, match="Invalid run binding"):
+            observer_input._verify_workspace_mcp(state, mutated, snapshot_prepared, leaf, run_id, inventory)
+
+

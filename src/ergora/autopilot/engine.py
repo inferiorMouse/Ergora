@@ -577,7 +577,6 @@ def _build_initial_run_doc(
         "run_id": run_id,
         "project": config["project"],
         "project_revision": metadata["project_revision"],
-        "workspace": metadata["workspace"],
         "profile_name": profile_name or config.get("name"),
         "workflow": metadata["workflow"],
         "manifest_digest": metadata["manifest_digest"],
@@ -854,7 +853,6 @@ def _prepare_start_admission(
         "grant": grant,
         "previewed": previewed,
         "leaves": effective_leaves,
-        "workspace": bound.workspace,
         "checkpoints": effective_checkpoints,
         "initial_context": initial_context,
         "admission": admission,
@@ -955,7 +953,6 @@ def start_run(
                 profile_name,
                 {
                     "project_revision": project_revision,
-                    "workspace": admitted["workspace"],
                     "workflow": workflow_meta,
                     "manifest_digest": checked["digest"],
                     "preview_sha256": checked["manifest"]["preview_sha256"],

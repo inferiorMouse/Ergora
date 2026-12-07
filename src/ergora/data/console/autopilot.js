@@ -114,7 +114,7 @@ export function buildStarterYaml(projectId) {
   const project = projectId || "demo-project";
   return [
     `project: ${project}`,
-    "workflow: training-optimization-specialists",
+    "workflow: training-optimization",
     "goal: Inspect baseline and propose bounded improvements",
     "human_gates:",
     "  - final_accept",

@@ -24,7 +24,7 @@ JSON 输入输出与采用流程见[Skill 评价](../improvement/skills-and-eval
 
 ## 可选实验专家提案
 
-安装 `training-optimization-specialists` 可运行只读的七叶四级提案图。运行时探针后并行筛选四个领域，随后进行跨域综合与独立测量审查。见[领域及叶节点](specialists.md)。设计专家 `ergora-experiment-designer@2.1.7` 与测量审查者 `ergora-measurement-reviewer@2.0.9` 保留定义中的实际后端与强度要求。
+安装 `training-optimization` 可运行只读的七叶四级提案图。运行时探针后并行筛选四个领域，随后进行跨域综合与独立测量审查。见[领域及叶节点](specialists.md)。设计专家 `ergora-experiment-designer@2.1.7` 与测量审查者 `ergora-measurement-reviewer@2.0.9` 保留定义中的实际后端与强度要求。
 
 为每项改动记录源码或测量依据、不变量、预算、停止条件和回退步骤。明确标出缺失的测量。
 
@@ -53,7 +53,7 @@ ergora workflow run-input my-project ./flow-map-input --backend codex \
 在 `proposal-inputs.json` 的根 `task` 对象内提供完整需求、原始源码、实际配置和可比基线。按[完整清单流程](../definitions/workflows/compose.md#保存和分享完整组合)准备只读授权，使用清单回执中的摘要。
 
 ```bash
-ergora workflow install-preset training-optimization-specialists
+ergora workflow install-preset training-optimization
 ergora workflow prepare-manifest ergora-training-specialist-proposal 1.0.7 \
   --grant ./proposal-grant.json --directory ./proposal-manifest
 ergora workflow run PROJECT ./proposal-manifest --manifest-digest MANIFEST_SHA256 \

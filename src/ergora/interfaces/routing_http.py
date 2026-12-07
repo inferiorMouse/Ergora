@@ -1,4 +1,4 @@
-"""HTTP routes for multi-agent role routing profiles, previews, and atomic switching."""
+"""HTTP routes for multi-agent role routing matrix, previews, and atomic switching."""
 
 from __future__ import annotations
 
@@ -15,7 +15,6 @@ from ergora.storage.state import State
 
 class RoleBindingsPreviewPayload(Payload):
     revision: int = Field(strict=True, ge=1)
-    profile: str | None = None
     template: str | None = None
     bindings: dict[str, dict[str, Any]] | None = None
     tool_models: dict[str, str] | None = None
@@ -28,19 +27,15 @@ class RoleBindingsApplyPayload(Payload):
     preview_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
-def enriched_routing_profiles() -> dict[str, Any]:
-    """Return built-in routing profiles and model catalog enriched with verified backend modes."""
-    payload = routing.routing_profiles()
-    agent_backends.enrich_model_catalog(payload["model_catalog"])
-    return payload
+def enriched_model_catalog() -> dict[str, dict[str, Any]]:
+    """Return the backend model catalog enriched with verified backend modes."""
+    catalog = routing.model_catalog()
+    agent_backends.enrich_model_catalog(catalog)
+    return catalog
 
 
 def build_routing_router(state: State) -> APIRouter:
     router = APIRouter()
-
-    @router.get("/api/routing-profiles")
-    def get_routing_profiles():
-        return enriched_routing_profiles()
 
     @router.get("/api/projects/{project_id}/role-bindings")
     def get_project_role_bindings(project_id: str, template: str | None = None):
@@ -55,7 +50,6 @@ def build_routing_router(state: State) -> APIRouter:
             project_id,
             routing.RoleSwitchRequest(
                 expected_revision=body.revision,
-                profile=body.profile,
                 template=body.template,
                 bindings=body.bindings,
                 tool_models=body.tool_models,

@@ -168,11 +168,17 @@ def preserve_coverage(entry: dict, old: dict, root: dict, old_root: dict) -> Non
 def sync_catalog(root: Path, refs: dict[Key, dict], baseline: Path, released: dict[Key, dict]) -> None:
     document = catalog_at(root)
     originals = catalog_at(baseline)['presets']
+    by_root = {entry['root']: entry for entry in document['presets'].values()}
+    old_by_root = {entry['root']: (old_name, entry) for old_name, entry in originals.items()}
     for name in originals.keys() - document['presets'].keys():
-        if {'coverage', 'historical_coverage'} & originals[name].keys():
+        old = originals[name]
+        if {'coverage', 'historical_coverage'} & old.keys() and old['root'] not in by_root:
             raise ValueError(f'Preset {name} is required for released coverage lookup')
     for name, entry in document['presets'].items():
-        old = originals.get(name, {})
+        if name in originals:
+            old_name, old = name, originals[name]
+        else:
+            old_name, old = old_by_root.get(entry['root'], (name, {}))
         digest = closure(entry, refs)
         order_selectors(root, name, entry, refs)
         if 'bundle_sha256' in entry or 'bundle_sha256' in old or not old or digest != closure(old, released):
@@ -181,6 +187,13 @@ def sync_catalog(root: Path, refs: dict[Key, dict], baseline: Path, released: di
             sync_coverage_leaves(entry['coverage'], refs)
         if {'coverage', 'historical_coverage'} & old.keys():
             preserve_coverage(entry, old, refs['workflow', entry['root']], released['workflow', old['root']])
+            aliases = list(dict.fromkeys([
+                *old.get('historical_preset_ids', ()),
+                *entry.get('historical_preset_ids', ()),
+                *([old_name] if old_name != name else ()),
+            ]))
+            if aliases:
+                entry['historical_preset_ids'] = aliases
     workflows.inspect_preset_catalog(root, document['presets'])
     save_json(root / 'presets.json', document)
 

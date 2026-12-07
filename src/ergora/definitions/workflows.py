@@ -11,7 +11,7 @@ import stat
 import tempfile
 from contextlib import ExitStack, suppress
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from functools import cache, partial
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path, PurePosixPath
@@ -24,6 +24,7 @@ import ergora.definitions.skills as skill_assets
 from ergora._paths import DATA_ROOT
 from ergora.configuration import validation as contracts
 from ergora.definitions.graph_contracts import fixed_check_review
+from ergora.storage.artifacts import validated_handles
 from ergora.storage.assets import (
     MAX_TREE_BYTES,
     canonical_json_bytes,
@@ -471,9 +472,26 @@ def preset_reference(directory: Path, kind: str, selector: str) -> dict:
         return _reference(document, kind)
 
 
+def _historical_preset_aliases(catalog: dict) -> dict[str, str]:
+    aliases: dict[str, str] = {}
+    for canonical, entry in catalog.items():
+        raw = entry.get("historical_preset_ids") if isinstance(entry, dict) else None
+        if raw is None:
+            continue
+        if not isinstance(raw, list) or not raw:
+            raise ValueError(f"Preset {canonical!r} historical_preset_ids must be a nonempty list")
+        for alias in raw:
+            _cov_id(alias, "Historical preset ID")
+            if alias in catalog or alias in aliases:
+                raise ValueError(f"Historical preset ID {alias!r} collides with another preset")
+            aliases[alias] = canonical
+    return aliases
+
+
 def inspect_preset_catalog(directory: Path, catalog: dict) -> list[dict]:
     """Verify the selected catalog, materialized bundles and historical coverage."""
     known = set(catalog)
+    _historical_preset_aliases(catalog)
     shared_skills = bundled_skill_ids(directory)
     items: list[dict] = []
     with ExitStack() as operation:
@@ -501,15 +519,18 @@ def presets() -> list[dict]:
     return inspect_preset_catalog(_PRESETS, _preset_catalog())
 
 
-def preset_coverage(identity: str) -> dict | None:
+def preset_coverage(identity: str, *, include_historical: bool = False) -> dict | None:
     """Return a validated copy of a bundled preset's declared coverage contract, if any."""
     if not isinstance(identity, str) or not identity:
         return None
     catalog = _preset_catalog()
-    entry = catalog.get(identity)
+    resolved = identity
+    if resolved not in catalog and include_historical:
+        resolved = _historical_preset_aliases(catalog).get(resolved, resolved)
+    entry = catalog.get(resolved)
     if not isinstance(entry, dict) or "coverage" not in entry:
         return None
-    return _validate_preset_coverage(identity, entry["coverage"], known_presets=set(catalog))
+    return _validate_preset_coverage(resolved, entry["coverage"], known_presets=set(catalog))
 
 
 def presets_by_id() -> dict[str, dict]:
@@ -615,9 +636,12 @@ def preset_coverage_for_root(
     history = _catalog_coverage_history(catalog, shipped)
     if preset_id is not None:
         _cov_id(preset_id, "Preset ID")
-        item = catalog.get(preset_id)
+        resolved = preset_id
+        if resolved not in catalog and include_historical:
+            resolved = _historical_preset_aliases(shipped).get(resolved, resolved)
+        item = catalog.get(resolved)
         if item is not None:
-            binding = _coverage_binding_for_root(item, identity, history.get(preset_id, {}))
+            binding = _coverage_binding_for_root(item, identity, history.get(resolved, {}))
             if binding is not None:
                 return _copy_root_coverage(binding)
         raise ValueError(f"Preset {preset_id!r} differs from the frozen workflow root")
@@ -1594,50 +1618,6 @@ def operator_evidence_index(items: tuple[OperatorEvidence, ...]) -> list[dict]:
     return [item.entry(ordinal) for ordinal, item in enumerate(items, 1)]
 
 
-@dataclass(frozen=True)
-class OriginalEvidenceRef:
-    """Select a completed composition leaf's exact input and result."""
-
-    run_id: str
-    input_digest: str
-    result_sha256: str
-
-
-# Reserve space for the native reader's line labels in each evidence file.
-READONLY_EVIDENCE_FILE_BYTES = 40_000
-
-
-def check_original_evidence_selection(references: tuple[OriginalEvidenceRef, ...]) -> None:
-    if len({reference.run_id for reference in references}) != len(references):
-        raise ValueError("Original evidence run IDs must be unique")
-
-
-def check_readonly_evidence_index_size(size: int, limit: int) -> None:
-    if size > limit:
-        raise ValueError("Original evidence index exceeds the native read limit; select fewer results")
-
-
-def readonly_evidence_part(source: int, part: int, offset: int, size: int) -> dict[str, Any]:
-    return {"name": f"source-{source}-part-{part}.txt", "offset": offset, "size": size, "sha256": "0" * 64}
-
-
-def minimum_readonly_evidence_index(
-    project: str, references: tuple[OriginalEvidenceRef, ...], *, limit: int = READONLY_EVIDENCE_FILE_BYTES,
-) -> tuple[dict[str, Any], int]:
-    """Count the smallest possible response per source. Use an empty project for the preparation bound."""
-    sources: list[dict[str, Any]] = []
-    manifest = {"schema_version": 1, "kind": "readonly-original-evidence", "project": project, "sources": sources}
-    index_bytes = len(canonical_json_bytes(manifest))
-    for index, reference in enumerate(references, start=1):
-        source = {"run_id": reference.run_id, "input_digest": reference.input_digest,
-                  "result_sha256": reference.result_sha256, "response_bytes": 1, "response_sha256": "0" * 64,
-                  "parts": [readonly_evidence_part(index, 1, 0, 1)]}
-        index_bytes += len(canonical_json_bytes(source)) + (1 if sources else 0)
-        check_readonly_evidence_index_size(index_bytes, limit)
-        sources.append(source)
-    return manifest, index_bytes
-
-
 class _MaterialOptions(TypedDict, total=False):
     leaf_scope_note: bool
     operator_evidence: tuple[OperatorEvidence, ...]
@@ -1649,7 +1629,6 @@ class _RenderOptions(_MaterialOptions, total=False):
 
 class _InputOptions(_RenderOptions, total=False):
     input_origin: str
-    original_evidence: tuple[OriginalEvidenceRef, ...]
 
 
 def _render_request(composition: dict, document: dict, *, leaf_scope_note: bool = False,
@@ -1671,22 +1650,12 @@ def _render_request(composition: dict, document: dict, *, leaf_scope_note: bool 
 _HOST_PORT_SCOPE = "Host invocation metadata: this invocation has not executed workflow ports."
 
 
-def _task_label(selected: dict, document: dict, references: tuple[OriginalEvidenceRef, ...]) -> str:
+def _task_label(document: dict) -> str:
     origin = document["input_origin"]
     operator_label = (document["host_port_scope"] + "\nOperator supplied task:" if "host_port_scope" in document
                       else "Operator supplied task (workflow ports have not been executed):")
-    label = {"operator-supplied": operator_label,
-             "workflow-port": "Workflow task port (JSON value):"}[origin]
-    if references:
-        if origin != "operator-supplied" or selected["role"] != "reviewer":
-            raise ValueError("Frozen original evidence requires an independent reviewer input")
-        check_original_evidence_selection(references)
-        evidence = [asdict(reference) for reference in references]
-        document["original_evidence"] = evidence
-        evidence_digest = hashlib.sha256(_encoded(evidence)).hexdigest()
-        label = (f"Original evidence selection SHA-256: {evidence_digest}\n"
-                 f"Read the selected responses through the read-only evidence manifest.\n\n{label}")
-    return label
+    return {"operator-supplied": operator_label,
+            "workflow-port": "Workflow task port (JSON value):"}[origin]
 
 
 def _prefix_ordered_prompt(selected: dict, label: str, task: bytes, shared_size: int, *, port=False) -> bytes:
@@ -1738,7 +1707,7 @@ def _compile_input(composition: dict, instance: str, task: bytes, max_prompt_byt
         document["host_port_scope"] = host_port_scope
     scope = _render_request(composition, document, leaf_scope_note=options.get("leaf_scope_note", False),
                             operator_evidence=options.get("operator_evidence", ()))
-    label = scope + _task_label(selected, document, options.get("original_evidence", ()))
+    label = scope + _task_label(document)
     if shared_task_bytes is None:
         prompt = (selected["prompt"] + "\n\n" + label + "\n" + text).encode("utf-8")
     else:
@@ -1758,6 +1727,55 @@ def _manifest_fields(composition: dict) -> dict:
             "root": composition["root"], "grant": composition["grant"], "preview_sha256": composition["preview_sha256"]}
 
 
+_ENVELOPE_FIELDS = frozenset({"parent_run_id", "instance", "dispatch_round", "inputs_extra", "upstream"})
+_SPILLED_UPSTREAM_FIELDS = frozenset({"instance", "run_id", "result_sha256", "uri", "sha256", "size", "handle"})
+_MAX_SPILLED_UPSTREAM_FILES = 32
+_MAX_SPILLED_UPSTREAM_BYTES = 16 * 1024 * 1024
+
+
+def _validate_spilled_upstream_envelope(spilled: Any, upstream_by_instance: dict[str, dict[str, str]]) -> None:
+    if not isinstance(spilled, list) or not 1 <= len(spilled) <= _MAX_SPILLED_UPSTREAM_FILES:
+        raise ValueError("Invalid spilled upstream list in frozen leaf envelope")
+    seen_instances: set[str] = set()
+    seen_run_ids: set[str] = set()
+    total_bytes = 0
+    for item in spilled:
+        if not isinstance(item, dict) or set(item) != _SPILLED_UPSTREAM_FIELDS:
+            raise ValueError("Invalid spilled upstream entry in frozen leaf envelope")
+        instance = item["instance"]
+        ref = upstream_by_instance.get(instance) if isinstance(instance, str) else None
+        if ref is None or instance in seen_instances:
+            raise ValueError("Spilled upstream entry does not match a unique upstream reference")
+        seen_instances.add(instance)
+        run_id, result_sha, size, sha, handle = (
+            item["run_id"], item["result_sha256"], item["size"], item["sha256"], item["handle"],
+        )
+        if not isinstance(run_id, str) or run_id in seen_run_ids:
+            raise ValueError("Spilled upstream entry has duplicate or invalid producer run ID")
+        seen_run_ids.add(run_id)
+        locator = f"run-{run_id}.md"
+        if (
+            (run_id, result_sha) != (ref["run_id"], ref["result_sha256"])
+            or item["uri"] != f"upstream/{locator}"
+            or type(size) is not int or not 0 < size <= _MAX_SPILLED_UPSTREAM_BYTES
+            or not isinstance(sha, str) or re.fullmatch(r"[a-f0-9]{64}", sha) is None
+            or not isinstance(handle, dict)
+        ):
+            raise ValueError("Spilled upstream metadata differs from its verified producer")
+        validated_handles(handle)
+        if (
+            handle.get("locator") != locator or handle.get("sha256") != sha
+            or handle.get("size_bytes") != size or handle.get("sealed_readonly") is not True
+            or handle.get("media_type") != "text/markdown; charset=utf-8"
+            or handle.get("format_hint") != "markdown"
+            or handle.get("provenance") != {"instance": instance, "run_id": run_id, "result_sha256": result_sha}
+        ):
+            raise ValueError("Spilled upstream handle differs from its verified producer")
+        total_bytes += size
+        if total_bytes > _MAX_SPILLED_UPSTREAM_BYTES:
+            raise ValueError("Spilled upstream entries exceed the maximum byte limit")
+
+
 def _read_leaf_envelope(path: Path, resource: dict, request: dict) -> dict:
     if request["input_origin"] != "operator-supplied" or resource["executable_bits"]:
         raise ValueError("Leaf envelope requires a non-executable operator-supplied input file")
@@ -1769,9 +1787,10 @@ def _read_leaf_envelope(path: Path, resource: dict, request: dict) -> dict:
         envelope = parse_json(raw.decode("utf-8"), "Leaf envelope", finite=True, bounded=True)
     except RecursionError as error:
         raise ValueError("Leaf envelope exceeds the JSON nesting limit") from error
+    keys = set(envelope) if isinstance(envelope, dict) else set()
     if (
         not isinstance(envelope, dict)
-        or set(envelope) != {"parent_run_id", "instance", "dispatch_round", "inputs_extra", "upstream"}
+        or keys not in (_ENVELOPE_FIELDS, _ENVELOPE_FIELDS | {"spilled_upstream"})
         or not isinstance(envelope["parent_run_id"], str)
         or re.fullmatch(r"[a-f0-9]{12,64}", envelope["parent_run_id"]) is None
         or envelope["instance"] != request["instance"]
@@ -1784,6 +1803,7 @@ def _read_leaf_envelope(path: Path, resource: dict, request: dict) -> dict:
         raise ValueError("Invalid frozen leaf envelope")
     instance_pattern = contracts.COMPOSITION_INPUT["properties"]["instance"]["pattern"]
     seen = {request["instance"]}
+    upstream_by_instance: dict[str, dict[str, str]] = {}
     for item in envelope["upstream"]:
         if (
             not isinstance(item, dict)
@@ -1797,6 +1817,9 @@ def _read_leaf_envelope(path: Path, resource: dict, request: dict) -> dict:
         ):
             raise ValueError("Invalid or duplicate upstream leaf envelope reference")
         seen.add(item["instance"])
+        upstream_by_instance[item["instance"]] = item
+    if "spilled_upstream" in envelope:
+        _validate_spilled_upstream_envelope(envelope["spilled_upstream"], upstream_by_instance)
     return envelope
 
 
@@ -2102,12 +2125,11 @@ def _bundle_member(source: Path, name: str, files: dict) -> bytes:
 
 def _recompile_input(source: Path, request: dict, composition: dict, files: dict, required: set[str],
                      inventory_root: Path | None = None) -> tuple[dict, bytes]:
-    references = tuple(OriginalEvidenceRef(**item) for item in request.get("original_evidence", ()))
     evidence = (_claimed_evidence(inventory_root, request["attachment_inventory"], request) if inventory_root is not None else
                 _sealed_evidence(source, request.get("operator_evidence", []), files, required))
     return _compile_input(composition, request["instance"], _bundle_member(source, "task.txt", files),
                          request["max_prompt_bytes"], host_port_scope=request.get("host_port_scope"),
-                         input_origin=request["input_origin"], original_evidence=references,
+                         input_origin=request["input_origin"],
                          shared_task_bytes=request.get("shared_task_bytes"),
                          leaf_scope_note=request.get("leaf_scope_note", False), operator_evidence=evidence)
 
@@ -2348,8 +2370,6 @@ def _prepare_bundle(root: Path | None, composition: dict, destination: Path, doc
 def _input_documents(composition: dict, instance: str, task: bytes, max_prompt_bytes: int,
                      **options: Unpack[_InputOptions]) -> dict[str, bytes]:
     request, prompt = compile_input(composition, instance, task, max_prompt_bytes, **options)
-    if references := options.get("original_evidence"):
-        minimum_readonly_evidence_index("", references)
     documents = {"request.json": _encoded(request), "task.txt": task, "prompt.txt": prompt}
     for entry, item in zip(request.get("operator_evidence", ()), options.get("operator_evidence", ()), strict=True):
         documents["assets/" + entry["uri"]] = item.content
@@ -2357,12 +2377,11 @@ def _input_documents(composition: dict, instance: str, task: bytes, max_prompt_b
 
 
 def prepare_input(root: Path, identity: str, version: str, instance: str, grant: dict, task: bytes,
-                  destination: Path, max_prompt_bytes: int, *,
-                  original_evidence: tuple[OriginalEvidenceRef, ...] = (), **rendering: Unpack[_RenderOptions]) -> dict:
+                  destination: Path, max_prompt_bytes: int, **rendering: Unpack[_RenderOptions]) -> dict:
     """Atomically export a complete, bounded, operator-supplied leaf input; never run it."""
     composition = preview(root, identity, version, grant)
     documents = _input_documents(composition, instance, task, max_prompt_bytes, input_origin="operator-supplied",
-                                 original_evidence=original_evidence, **rendering)
+                                 **rendering)
     return _prepare_bundle(root, composition, destination, documents, inspect_input)
 
 

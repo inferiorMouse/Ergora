@@ -152,14 +152,12 @@ def _apply_observed_leaf_result(
 
 def _verification_policy_for_entry(run: dict[str, Any], leaf: dict, entry: dict[str, Any]) -> RunVerificationPolicy:
     mode = _dispatch.effective_leaf_mode(run["config"], str(entry.get("node") or ""))
-    expected_ws = run.get("workspace") if mode == "readonly-tools" else None
     grant = entry.get("grant_sha256")
-    if _agent_receipts.requires_mcp_receipt(run, leaf) and (
+    if (_agent_receipts.requires_mcp_receipt(run, leaf) or "grant_sha256" in run["node_states"][leaf["path"]]) and (
             not grant or grant != run["node_states"][leaf["path"]].get("grant_sha256")):
         raise ValueError(f"{leaf['path']}: missing or mismatched Task MCP reservation")
     return RunVerificationPolicy(
         mode=mode,
-        expected_workspace=expected_ws if isinstance(expected_ws, dict) else None,
         has_leaf_timeout_cap=bool(entry.get("has_leaf_timeout_cap", False)),
         mcp_identity=_agent_receipts.mcp_identity(run["run_id"], entry["node"], entry["round"], grant),
     )

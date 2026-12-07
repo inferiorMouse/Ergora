@@ -7,7 +7,7 @@ from ergora.definitions import workflows
 from ergora.definitions.graph_contracts import RouteBlocked
 from ergora.storage.state import State
 
-_GRAPH_ROUTING_FIELDS = {'backend_overrides', 'use_project_bindings', 'routing_profile', 'allow_provider_switch', 'backend_reason'}
+_GRAPH_ROUTING_FIELDS = {'backend_overrides', 'use_project_bindings', 'allow_provider_switch', 'backend_reason'}
 
 
 def _path(value, name):
@@ -45,9 +45,8 @@ def _standalone(state, project, composition, selection, result):
     for key in ('use_project_bindings', 'allow_provider_switch'):
         if key in routing and type(routing[key]) is not bool:
             raise ValueError(f'{key} must be a boolean')
-    for key in ('routing_profile', 'backend_reason'):
-        if key in routing and not isinstance(routing[key], str):
-            raise ValueError(f'{key} must be a string')
+    if 'backend_reason' in routing and not isinstance(routing['backend_reason'], str):
+        raise ValueError('backend_reason must be a string')
     allowed = selection.get('allowed_tools', [])
     if not isinstance(allowed, list) or not all(isinstance(item, str) for item in allowed):
         raise ValueError('Allowed workflow tools must be a list of capability IDs')
@@ -58,8 +57,6 @@ def _standalone(state, project, composition, selection, result):
         allowed_tools=tuple(allowed), **routing), native=(state, project))
     if bound.tool_bindings:
         result['tool_bindings'] = bound.tool_bindings
-    if bound.workspace is not None:
-        result['workspace'] = bound.workspace
     result.update(capability={'route': 'standalone-graph', 'status': 'admitted'}, manifest_digest=manifest_digest,
                   inputs_sha256=hashlib.sha256(bound.encoded_inputs).hexdigest(), bindings=bound.bindings)
     options = bound.receipt_options

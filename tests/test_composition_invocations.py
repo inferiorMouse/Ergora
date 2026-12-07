@@ -62,10 +62,10 @@ def test_recoverable_graph_save_retries_the_run_directory_sync_once(tmp_path, mo
 
 
 @pytest.mark.parametrize("preset,instance,effort", [
-    ("training-optimization-specialists", "root/probe/inventory", "medium"),
-    ("training-optimization-specialists", "root/specialists/kernels-compile", "high"),
-    ("engineering-review-orthogonal", "root/architecture", "medium"),
-    ("engineering-review-orthogonal", "root/correctness", "medium"),
+    ("training-optimization", "root/probe/inventory", "medium"),
+    ("training-optimization", "root/specialists/kernels-compile", "high"),
+    ("engineering-review", "root/architecture", "medium"),
+    ("engineering-review", "root/correctness", "medium"),
 ])
 def test_selected_specialist_floor_rejects_lower_override_before_any_native_call(
         tmp_path, monkeypatch, preset, instance, effort):
@@ -563,7 +563,7 @@ def branch_completion(tmp_path):
     inventory_definition = inventory_record['definition']
     permissions = inventory_definition['permissions']
     leaves = []
-    selected = workflows.install_preset(state, 'engineering-review-orthogonal')['root']
+    selected = workflows.install_preset(state, 'engineering-review')['root']
     review = workflows.get(state, selected['id'], selected['version'])['definition']
     reviewers = {node['id']: node['ref'] for node in review['nodes'] if 'ref' in node}
     for name, reviewer in (('dependency', 'code-quality'), ('structure', 'architecture')):
@@ -1549,16 +1549,14 @@ def test_inspect_graph_joins_original_attempts_after_a_lost_reply(parallel_graph
 
 @pytest.mark.parametrize('mode, permission, reason', [
     ('text-only', ('write', ['workspace']), 'requires a read-only leaf'),
-    ('readonly-tools', ('network', ['https://example.com']), 'requires a read-only leaf'),
-    ('readonly-tools', ('read', ['workspace/src', 'definitions']), 'workspace'),
+    ('text-only', ('network', ['https://example.com']), 'requires a read-only leaf'),
 ])
 def test_standalone_graph_rejects_disallowed_leaf_before_reserving_any_effect(prepared, tmp_path, mode, permission, reason):
     from ergora.agents.graphs import run_graph
     from ergora.definitions.graph_contracts import RouteBlocked
     from ergora.interfaces import composition_preview
 
-    state, _, _ = prepared(binding={'tool': 'antigravity-cli'} if mode == 'readonly-tools' else None,
-                           permission=permission)
+    state, _, _ = prepared(permission=permission)
     definition = workflows.get(state, 'structure-review', '1.0.0')['definition']
     grant = {'schema_version': 1, 'permissions': definition['permissions'], 'limits': definition['limits']}
     manifest, destination = tmp_path/'manifest', tmp_path/'graph-run'
@@ -1572,104 +1570,6 @@ def test_standalone_graph_rejects_disallowed_leaf_before_reserving_any_effect(pr
     assert inspection['route_admission']['capability'] == {'route': 'standalone-graph', 'status': 'blocked',
                                                            'instance': expected.instance, 'reason': expected.reason}
     assert not destination.exists() and agent_runs.runs(state, 'demo') == []
-
-
-@pytest.mark.skipif(sys.platform != 'linux', reason='Recoverable readonly-tools graphs require Linux')
-def test_standalone_graph_readonly_tools_recovery_requires_the_original_mode_and_workspace(prepared, tmp_path, monkeypatch):
-    from ergora.agents import graphs
-    from ergora.interfaces import composition_preview
-    from ergora.runtime import landlock
-
-    mode = 'readonly-tools'
-    state, repository, _ = prepared(binding={'tool': 'antigravity-cli', 'model': 'fixture-model'})
-    base = workflows.get(state, 'structure-review', '1.0.0')
-    root = base['definition']
-    draft = {**root, 'id': 'readonly-review', 'nodes': [root['nodes'][0],
-        {**root['nodes'][0], 'id': 'followup', 'depends_on': ['review'],
-         'inputs': {'task': {'node': 'review', 'output': 'result'}}}],
-        'outputs': {'findings': {'node': 'followup', 'output': 'result'}}}
-    workflows.revise(state, root['id'], root['version'], base['digest'], draft, publish=True)
-    grant = {'schema_version': 1, 'permissions': draft['permissions'], 'limits': draft['limits']}
-    manifest, destination = tmp_path / 'readonly-manifest', tmp_path / 'readonly-run'
-    selected = workflows.prepare_manifest(state.root, draft['id'], draft['version'], grant, manifest)
-    inputs = {'task': 'Original review input'}
-    native_result = {'summary': 'Review', 'artifacts': {'response': 'Review fixture'}, 'decision': 'approve'}
-    calls = []
-
-    def invoke(binding, role, prompt, cwd, output, *_args, **options):
-        assert binding == {'tool': 'antigravity-cli', 'model': 'fixture-model'} and role == 'reviewer'
-        assert options['mode'] == mode and cwd == repository.resolve()
-        protocol = output.with_name(output.name + '.protocol')
-        protocol.mkdir()
-        (protocol / 'prompt.txt').write_bytes(prompt.encode('utf-8'))
-        output.mkdir()
-        raw = agent_sources.encode(native_result)
-        (output / 'result.json').write_bytes(raw)
-        calls.append(output.name)
-        return {'status': 'succeeded', 'result_sha256': hashlib.sha256(raw).hexdigest(), 'returncode': 0}
-
-    monkeypatch.setattr(agent_backends.AntigravityBackend, 'check_invocation', lambda self: None)
-    monkeypatch.setattr(landlock, 'probe_landlock', lambda: landlock.LandlockProbe(True, 3, 'linux', 'fixture', 0, 'fixture'))
-    monkeypatch.setattr(agents, 'invoke', invoke)
-    preview = composition_preview.preview(state.root, draft['id'], draft['version'], grant,
-        {'route': 'standalone-graph', 'project': 'demo', 'inputs': inputs, 'mode': mode, 'max_prompt_bytes': 50_000})
-    admission = preview['route_admission']
-    assert admission['capability']['status'] == 'admitted'
-    assert [binding['mode'] for binding in admission['bindings']] == [mode, mode]
-    assert not calls and not destination.exists()
-    dispatch = graphs._GraphRun.reserve_leaf
-
-    def lose_coordinator(run, node, task):
-        if node['path'] == 'root/followup':
-            raise RuntimeError('Controlled graph interruption')
-        return dispatch(run, node, task)
-
-    with monkeypatch.context() as fault:
-        fault.setattr(graphs._GraphRun, 'reserve_leaf', lose_coordinator)
-        with pytest.raises(RuntimeError, match='graph interruption'):
-            graphs.run_graph(state, 'demo', manifest, selected['digest'], inputs, destination, 50_000, 30,
-                             recoverable=True, mode=mode)
-    receipt_path = destination / 'run.json'
-    original_raw = receipt_path.read_bytes()
-    original = json.loads(original_raw)
-    first, = original['leaves']
-    assert original['mode'] == mode and original['workspace'] == admission['workspace']
-    assert first['status'] == 'succeeded' and calls == [first['run_id']]
-    resume = (state.root, 'demo', destination, selected['digest'])
-    changed = {key: value for key, value in original.items() if key not in ('mode', 'workspace')}
-    receipt_path.write_bytes(agent_sources.encode(changed))
-    with pytest.raises(ValueError, match='Recovery authorization differs'):
-        graphs.resume_graph(*resume)
-    receipt_path.write_bytes(original_raw)
-
-    retained = repository.rename(tmp_path / 'original-repository')
-    shutil.copytree(retained, repository)
-    with pytest.raises(ValueError, match='Registered workspace differs'):
-        graphs.resume_graph(*resume)
-    repository.rename(tmp_path / 'replacement-repository')
-    retained.rename(repository)
-
-    first_run = agent_sources.record(state, 'demo', first['run_id'])
-
-    def store_first_run(document):
-        with state.connect() as database:
-            database.execute('UPDATE agent_runs SET document=? WHERE id=?', (json.dumps(document), first['run_id']))
-
-    store_first_run({**first_run, 'policy': {**first_run['policy'], 'mode': 'text-only'}})
-    observed = graphs.inspect_graph(state, 'demo', destination, selected['digest'])
-    assert observed['agent_attempts'][0]['original_run']['state'] == 'mismatch'
-    with pytest.raises(ValueError, match='matching original Agent input, prompt and result evidence'):
-        graphs.resume_graph(*resume)
-    assert receipt_path.read_bytes() == original_raw and calls == [first['run_id']]
-    store_first_run(first_run)
-
-    completed = graphs.resume_graph(*resume)
-    assert completed['status'] == 'succeeded' and completed['mode'] == mode
-    assert completed['recovery_sha256'] == original['recovery_sha256'] and completed['leaves'][0] == first
-    assert calls == [leaf['run_id'] for leaf in completed['leaves']]
-    observed = graphs.inspect_graph(state, 'demo', destination, selected['digest'])
-    assert observed['graph_receipt']['mode'] == mode and observed['graph_receipt']['workspace'] == admission['workspace']
-    assert all(row['original_run']['graph_outcome_agreement'] == 'matching' for row in observed['agent_attempts'])
 
 
 def test_leaf_route_preview_binds_the_same_prepared_input_and_policy(prepared):
@@ -2063,7 +1963,7 @@ def test_supervised_packaging_consultation_requires_exact_original_reply(tmp_pat
     repo = tmp_path / 'repository'
     subprocess.run(['git', 'init', str(repo)], capture_output=True, check=True)
     projects.create(state, 'demo', repo)
-    selected = workflows.install_preset(state, 'engineering-review-orthogonal')['root']
+    selected = workflows.install_preset(state, 'engineering-review')['root']
     review = workflows.get(state, selected['id'], selected['version'])['definition']
     reviewers = {node['id']: node['ref'] for node in review['nodes'] if 'ref' in node}
     source, directory, manifest, calls = (tmp_path / name for name in ('workflow', 'graph', 'manifest', 'calls'))
@@ -3539,12 +3439,13 @@ def test_command_cannot_claim_text_only_capability(prepared):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity restricted modes require Linux or WSL2")
-@pytest.mark.parametrize("mode", ["text-only", "readonly-tools"])
+@pytest.mark.parametrize("mode", ["text-only", "task-mcp"])
 def test_antigravity_prepared_leaf_rejects_oversize_prompt_before_creating_run(prepared, tmp_path, monkeypatch, mode):
     from ergora.runtime import landlock
 
     monkeypatch.setattr(landlock, "probe_landlock", lambda: landlock.LandlockProbe(
         True, 1, "linux", "x86_64", 0x1FFF, "simulated abi v1"))
+    monkeypatch.setattr(agent_runs.task_mcp, "check_available", lambda: None)
     binding = {"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh"}
     state, _, short_input = prepared(binding=binding, permission=("read", ["workspace", "definitions"]))
     short = workflows.inspect_input(short_input, material=True)
@@ -3568,263 +3469,6 @@ def test_antigravity_prepared_leaf_rejects_oversize_prompt_before_creating_run(p
     assert agent_runs.runs(state, "demo") == []
     assert not (state.root / "runs").exists()
     assert workflows.inspect_input(source)["digest"] == long["digest"]
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="Antigravity readonly-tools requires Linux or WSL2")
-def test_readonly_review_binds_original_evidence_and_preserves_complete_utf8(prepared, tmp_path, monkeypatch, capsys):
-    from ergora.runtime import landlock
-
-    state, _, source = prepared(permission=("read", ["workspace", "definitions"]))
-    response = "x\r\n" * 1200 + "原始材料😀" * 18_000 + "end\n"
-    original_json = tmp_path / "producer-result.json"
-    original_json.write_text(json.dumps({"summary": "Measured output", "decision": "approve",
-                                         "artifacts": {"response": response}}, ensure_ascii=False), encoding="utf-8")
-    copy = tmp_path / "producer.py"
-    copy.write_text("from pathlib import Path\nimport sys\nPath(sys.argv[2]).write_bytes(Path(sys.argv[1]).read_bytes())\n",
-                    encoding="utf-8")
-    original_command = agent_backends.CodexBackend.command
-
-    def producer(backend, request):
-        argv, prompt = original_command(backend, request)
-        output = argv[argv.index("--output-last-message") + 1]
-        return [sys.executable, str(copy), str(original_json), output], prompt
-
-    monkeypatch.setattr(agent_backends.CodexBackend, "command", producer)
-    original = agent_runs.run_input(state, "demo", source)
-    assert original["status"] == "succeeded"
-    reference = agent_runs.OriginalEvidenceRef(original["id"], original["input_digest"], original["result_sha256"])
-    monkeypatch.setattr(landlock, "probe_landlock", lambda: landlock.LandlockProbe(
-        True, 1, "linux", "x86_64", 0x1FFF, "simulated abi v1"))
-
-    selected = {"mode": "readonly-tools", "backend": "antigravity-cli", "readonly_evidence": (reference,)}
-    cli = ["--home", str(state.root), "workflow"]
-    inputs = ["demo", str(source), "--mode", "readonly-tools", "--backend", "antigravity-cli",
-              "--original-evidence", reference.run_id, reference.input_digest, reference.result_sha256]
-    capsys.readouterr()
-    assert main([*cli, "check-input", *inputs]) == 0
-    admitted = json.loads(capsys.readouterr().out)
-    forwarded = []
-
-    def receiver(*args, readonly_evidence_files, **kwargs):
-        forwarded.extend(readonly_evidence_files)
-        return {"status": "succeeded", "returncode": 0}
-
-    monkeypatch.setattr(agents, "invoke", receiver)
-    assert main([*cli, "run-input", *inputs]) == 0
-    run = json.loads(capsys.readouterr().out)
-    assert run["status"] == "succeeded"
-    assert run["readonly_evidence"] == admitted["readonly_evidence"]
-    files = dict(forwarded)
-    manifest = json.loads(files.pop("manifest.json"))
-    assert hashlib.sha256(dict(forwarded)["manifest.json"]).hexdigest() == run["readonly_evidence"]["manifest_sha256"]
-    producer_record, = manifest["sources"]
-    assert producer_record["run_id"] == reference.run_id
-    assert producer_record["input_digest"] == reference.input_digest
-    assert producer_record["result_sha256"] == reference.result_sha256
-    raw = b"".join(files[part["name"]] for part in producer_record["parts"])
-    assert raw == response.encode("utf-8")
-    assert len(raw) > 200_000
-    assert producer_record["response_sha256"] == hashlib.sha256(raw).hexdigest()
-    offset = 0
-    for part in producer_record["parts"]:
-        chunk = files[part["name"]]
-        assert chunk.decode("utf-8")
-        assert part["offset"] == offset and part["size"] == len(chunk)
-        assert part["sha256"] == hashlib.sha256(chunk).hexdigest()
-        assert len(chunk) <= 40_000 and chunk.count(b"\n") <= 500
-        offset += len(chunk)
-
-    with pytest.raises(ValueError, match="Antigravity reviewer in readonly-tools mode"):
-        agent_runs.check_input(state, "demo", source, readonly_evidence=(reference,))
-    count = len(agent_runs.runs(state, "demo"))
-    original_result = state.root / "runs" / original["id"] / "result.json"
-    original_result.write_bytes(original_result.read_bytes() + b"\n")
-    with pytest.raises(ValueError, match="did not verify its selected input and result"):
-        agent_runs.run_input(state, "demo", source, **selected)
-    assert len(agent_runs.runs(state, "demo")) == count
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="Antigravity readonly-tools requires Linux or WSL2")
-@pytest.mark.parametrize("prepare_command", ["prepare", "prepare-from-manifest"])
-def test_prepared_original_evidence_pins_check_run_and_readback(prepared, tmp_path, monkeypatch, capsys, prepare_command):
-    from ergora.runtime import landlock
-
-    state, repo, original = prepared(permission=("read", ["workspace", "definitions"]))
-    response = "原始响应\r\n" * 20_000
-    payload = json.dumps({"summary": "Original result", "artifacts": {"response": response}}).encode()
-    forwarded = []
-
-    def invoke(binding, role, prompt, cwd, output, *_args, **kwargs):
-        forwarded.append(kwargs.get("readonly_evidence_files"))
-        output.mkdir()
-        (output / "result.json").write_bytes(payload)
-        protocol = output.with_name(output.name + ".protocol")
-        protocol.mkdir()
-        (protocol / "prompt.txt").write_bytes(prompt.encode())
-        return {"status": "succeeded", "returncode": 0, "result_sha256": hashlib.sha256(payload).hexdigest()}
-
-    monkeypatch.setattr(agents, "invoke", invoke)
-    monkeypatch.setattr(landlock, "probe_landlock", lambda: landlock.LandlockProbe(
-        True, 1, "linux", "x86_64", 0x1FFF, "simulated abi v1"))
-    original_run = agent_runs.run_input(state, "demo", original)
-    other_run = agent_runs.run_input(state, "demo", original)
-    keys = ("id", "input_digest", "result_sha256")
-    reference = [original_run[key] for key in keys]
-    other_reference = [other_run[key] for key in keys]
-    fields = ("run_id", "input_digest", "result_sha256")
-    selected = [dict(zip(fields, value, strict=True)) for value in (reference, other_reference)]
-
-    cli = ["--home", str(state.root), "workflow"]
-    assert "original_evidence" not in workflows.inspect_input(original)["request"]
-    installed = workflows.install_preset(state, "training-optimization-specialists")
-    root = next(item for item in installed["workflows"] if item["id"] == "ergora-specialist-measurement-review")
-    definition = workflows.get(state, root["id"], root["version"])["definition"]
-    grant = {"schema_version": 1, "permissions": definition["permissions"], "limits": definition["limits"]}
-    if prepare_command == "prepare":
-        grant_path = tmp_path / "grant.json"
-        grant_path.write_text(json.dumps(grant), encoding="utf-8")
-        selection = [root["id"], root["version"], "--grant", str(grant_path)]
-    else:
-        manifest = tmp_path / "manifest"
-        workflows.prepare_manifest(state.root, root["id"], root["version"], grant, manifest)
-        selection = [str(manifest)]
-    source = tmp_path / "frozen-review"
-    task = tmp_path / "task.txt"
-    task.write_bytes(b"Review the frozen evidence.")
-    assert main([*cli, prepare_command, *selection, "root/review",
-                 "--task", str(task), "--directory", str(source), "--max-prompt-bytes", "30000",
-                 "--original-evidence", *reference, "--original-evidence", *other_reference]) == 0
-    sealed = json.loads(capsys.readouterr().out)
-    assert sealed["request"]["original_evidence"] == selected
-    assert sealed["request"]["prompt_bytes"] < 30_000
-    assert workflows.inspect_input(source)["digest"] == sealed["digest"]
-
-    arguments = ["demo", str(source), "--input-digest", sealed["digest"], "--mode", "readonly-tools"]
-    assert main([*cli, "check-input", *arguments]) == 0
-    admitted = json.loads(capsys.readouterr().out)
-    assert admitted["binding"]["tool"] == "antigravity-cli"
-    assert admitted["backend_reason"] == "definition-selected backend"
-    assert admitted["policy"]["workspace"]["path"] == str(repo.resolve())
-    assert admitted["formal_execution_authorized"] is False
-    count = len(agent_runs.runs(state, "demo"))
-    assert main([*cli, "run-input", *arguments, "--original-evidence", *other_reference,
-                 "--original-evidence", *reference]) == 2
-    assert "differs from the frozen" in capsys.readouterr().err
-    with monkeypatch.context() as context:
-        context.setattr(agent_runs, "_composition_policy",
-                        lambda *_args, **_kwargs: pytest.fail("Unsupported selection reached backend policy"))
-        for operation in (agent_runs.check_input, agent_runs.run_input):
-            with pytest.raises(ValueError, match="Antigravity reviewer in readonly-tools mode"):
-                operation(state, "demo", source, backend="codex", mode="readonly-tools")
-            with pytest.raises(ValueError, match="Antigravity reviewer in readonly-tools mode"):
-                operation(state, "demo", source)
-    assert len(agent_runs.runs(state, "demo")) == count
-    assert len(forwarded) == 2
-
-    assert main([*cli, "run-input", *arguments]) == 0
-    run = json.loads(capsys.readouterr().out)
-    assert run["readonly_evidence"] == admitted["readonly_evidence"]
-    observed = agent_runs.inspect_run(state, "demo", run["id"])
-    assert observed["prompt"]["input_compared"] is True
-    assert observed["input"]["request"]["original_evidence"] == selected
-    files = dict(forwarded[-1])
-    sources = json.loads(files["manifest.json"])["sources"]
-    assert [{name: evidence[name] for name in fields} for evidence in sources] == selected
-    for evidence in sources:
-        assert b"".join(files[part["name"]] for part in evidence["parts"]) == response.encode()
-
-    overridden = agent_runs.run_input(state, "demo", source, mode="readonly-tools",
-        input_digest=sealed["digest"], binding_override=admitted["binding"])
-    assert overridden["backend_reason"] == "binding-override"
-    assert overridden["readonly_evidence"] == admitted["readonly_evidence"]
-
-    request_path = source / "request.json"
-    changed = json.loads(request_path.read_bytes())
-    changed.pop("original_evidence")
-    request_path.write_bytes(json.dumps(changed).encode())
-    with pytest.raises(ValueError, match="differs from its complete stored material"):
-        workflows.inspect_input(source)
-
-
-def test_original_evidence_is_validated_offline(prepared, tmp_path):
-    state, _, source = prepared(permission=("read", ["definitions"]))
-    original = workflows.inspect_input(source, material=True)
-    manifest = tmp_path / "manifest"
-    request = original["request"]
-    root = request["root"]
-    workflows.prepare_manifest(state.root, root["id"], root["version"], request["grant"], manifest)
-    # Well-formed references are compiled without contacting the original project or resolving the runs.
-    reference = agent_runs.OriginalEvidenceRef("missing-run", "a" * 64, "b" * 64)
-    task = b'{"kind":"analyst-test-packet"}'
-    target = tmp_path / "analysis"
-    result = workflows.prepare_input_from_manifest(
-        manifest, request["instance"], task, target, 30000, original_evidence=(reference,),
-    )
-    assert result["request"]["original_evidence"][0]["run_id"] == "missing-run"
-    with pytest.raises(ValueError, match="explicit workspace read grant"):
-        agent_runs.check_input(state, "demo", target, backend="antigravity-cli", mode="readonly-tools")
-    with pytest.raises(ValueError, match="run IDs must be unique"):
-        workflows.compile_input(original["composition"], request["instance"], task, 30000,
-                                original_evidence=(reference, reference))
-    with pytest.raises(ValueError, match="Composition input"):
-        workflows.compile_input(original["composition"], request["instance"], task, 30000,
-            original_evidence=(agent_runs.OriginalEvidenceRef("../escape", "a" * 64, "b" * 64),))
-    with pytest.raises(ValueError, match="independent reviewer input"):
-        workflows.compile_input(original["composition"], request["instance"], task, 30000,
-                                input_origin="workflow-port", original_evidence=(reference,))
-
-    assert not (state.root / "runs").exists()
-
-
-def test_existing_input_over_original_evidence_limit_remains_readable(prepared, tmp_path):
-    state, _, source = prepared(permission=("read", ["workspace", "definitions"]))
-    original = workflows.inspect_input(source, material=True)
-    composition = original["composition"]
-    instance = original["request"]["instance"]
-    target = tmp_path / "archived-input"
-    task = b"Review the selected proposal results."
-    references = tuple(workflows.OriginalEvidenceRef(f"run-{i:04d}", "a" * 64, "b" * 64) for i in range(200))
-    request, prompt = workflows.compile_input(composition, instance, task, 30000, original_evidence=references)
-    # Reconstruct the exact scope label and request of the published input.
-    scope = request.pop("host_port_scope").encode() + b"\nOperator supplied task:"
-    prompt = prompt.replace(scope, b"Operator supplied task (workflow ports have not been executed):", 1)
-    request.update(prompt_sha256=hashlib.sha256(prompt).hexdigest(), prompt_bytes=len(prompt))
-    archived = workflows._prepare_bundle(
-        state.root, composition, target,
-        {"request.json": canonical_json_bytes(request), "task.txt": task, "prompt.txt": prompt},
-        workflows.inspect_input,
-    )
-    observed = workflows.inspect_input(target, material=True)
-    # These digests were produced by the previous released preparation path.
-    assert observed["digest"] == archived["digest"] == "c2ab289b63dc38f68a01a45d16e4e1633d7aae9acccf0a9054446b030a2ea260"
-    assert observed["request"] == request
-    assert request["prompt_sha256"] == "f7e1302652af7f9ae90fc92e5051c6ff6f9d78ea3f2d881d84c32242fef0e058"
-    assert (target / "prompt.txt").read_bytes() == prompt
-
-
-@pytest.mark.parametrize("from_manifest", [False, True], ids=["library", "manifest"])
-def test_prepare_rejects_original_evidence_index_exceeding_read_limit(prepared, tmp_path, from_manifest):
-    state, _, source = prepared(permission=("read", ["workspace", "definitions"]))
-    request = workflows.inspect_input(source)["request"]
-    root = request["root"]
-    target = tmp_path / "evidence-input"
-    task = b"Review the selected proposal results."
-    references = tuple(workflows.OriginalEvidenceRef(f"run-{i:04d}", "a" * 64, "b" * 64) for i in range(200))
-    if from_manifest:
-        manifest = tmp_path / "manifest"
-        workflows.prepare_manifest(state.root, root["id"], root["version"], request["grant"], manifest)
-        with pytest.raises(ValueError, match="Original evidence index exceeds the native read limit"):
-            workflows.prepare_input_from_manifest(
-                manifest, request["instance"], task, target, 30000, original_evidence=references,
-            )
-    else:
-        with pytest.raises(ValueError, match="Original evidence index exceeds the native read limit"):
-            workflows.prepare_input(
-                state.root, root["id"], root["version"], request["instance"], request["grant"], task,
-                target, 30000, original_evidence=references,
-            )
-    assert not target.exists()
-    assert not (state.root / "runs").exists()
 
 
 def test_historical_input_does_not_bypass_current_admission_when_overriding_backend(prepared, monkeypatch):
@@ -4146,7 +3790,7 @@ def test_unsuccessful_calls_are_visible_in_cli_and_durable_record(prepared, monk
 
 def _flow_map_proposal(state, directory):
     flow = workflows.install_preset(state, 'training-flow-map')['root']
-    installed = workflows.install_preset(state, 'training-optimization-specialists')
+    installed = workflows.install_preset(state, 'training-optimization')
     references = {item['id']: item for item in installed['workflows']}
 
     def selected_node(identity, node_id):

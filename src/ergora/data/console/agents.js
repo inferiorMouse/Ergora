@@ -524,7 +524,7 @@ export function agentDialog(data, base, refresh, origin = null) {
 
 export function compositionDialog(data, base, origin, onResult) {
   const backends = app.agentRoles.flatMap((role) => app.bootstrap.tools[role]).filter((item) => item.supported);
-  const modes = ["text-only", "task-mcp", "readonly-tools"].filter((mode) =>
+  const modes = ["text-only", "task-mcp"].filter((mode) =>
     backends.some((item) => item.invocation_modes.includes(mode)));
   const modeField = selectField("执行模式", modes, "text-only", "mode");
   const backendField = selectField("叶后端", [], "", "backend");

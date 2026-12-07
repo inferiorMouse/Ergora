@@ -47,7 +47,13 @@ def scoped_mode(requested: str | None, *, external_artifacts: dict | None, repo_
 
 
 def for_binding(binding: dict, configurations: dict | None = None) -> AgentBackend:
-    implementation = components.COMPONENTS[binding["tool"]]["implementation"]
+    if not isinstance(binding, dict):
+        raise ValueError("Invalid run binding")
+    tool = binding.get("tool")
+    component = components.COMPONENTS.get(tool) if isinstance(tool, str) else None
+    implementation = component.get("implementation") if component and component.get("kind") == "agent" else None
+    if not isinstance(implementation, str) or implementation not in _BACKENDS:
+        raise ValueError("Invalid run binding")
     return _BACKENDS[implementation](binding, (configurations or {}).get(implementation, {}))
 
 

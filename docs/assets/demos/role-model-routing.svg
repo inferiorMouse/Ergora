@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 412" width="860" height="412" role="img" aria-labelledby="term-title term-desc">
   <title id="term-title">ergora · multi-provider role &amp; model routing</title>
-  <desc id="term-desc">Terminal demonstration of listing routing presets, previewing role bindings with preview_sha256, and applying hybrid-gemini-codex atomically.</desc>
+  <desc id="term-desc">Terminal demonstration of inspecting project role bindings, previewing updates with preview_sha256, and applying per-role bindings atomically.</desc>
   <rect x="0.5" y="0.5" width="859" height="411" rx="10" fill="#0D0F12" stroke="#232833" stroke-width="1"/>
   <path d="M1 10.5A9.5 9.5 0 0 1 10.5 1h839A9.5 9.5 0 0 1 859 10.5V38H1Z" fill="#13161B"/>
   <line x1="1" y1="38.5" x2="859" y2="38.5" stroke="#232833" stroke-width="1"/>
@@ -11,12 +11,12 @@
   <rect x="658" y="9" width="184" height="20" rx="6" fill="#1A1E25" stroke="#232833" stroke-width="1"/>
   <text x="750.0" y="22.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#949BA8">preview_sha256 · atomic</text>
   <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#E6E9EF">
-    <text x="18" y="69" xml:space="preserve"><tspan fill="#5B9CF6">$</tspan><tspan fill="#E6E9EF"> ergora tools routing-profiles</tspan></text>
-    <text x="18" y="89" xml:space="preserve"><tspan fill="#3FB978">★</tspan><tspan fill="#E6E9EF"> hybrid-gemini-codex  (recommended)  inspect/plan/review -&gt; antigravity-cli · implementer -&gt; codex</tspan></text>
-    <text x="18" y="109" xml:space="preserve"><tspan fill="#E6E9EF">  hybrid-claude-codex                 inspect/plan/review -&gt; claude-code     · implementer -&gt; codex</tspan></text>
-    <text x="18" y="129" xml:space="preserve"><tspan fill="#E6E9EF">  all-gemini · all-claude · all-codex  uniform provider presets across all 7 specialist roles</tspan></text>
+    <text x="18" y="69" xml:space="preserve"><tspan fill="#5B9CF6">$</tspan><tspan fill="#E6E9EF"> ergora project role-bindings demo --template repository-governance</tspan></text>
+    <text x="18" y="89" xml:space="preserve"><tspan fill="#3FB978">✓</tspan><tspan fill="#E6E9EF"> revision=1  roles=[inspector, planner, implementer, reviewer]</tspan></text>
+    <text x="18" y="109" xml:space="preserve"><tspan fill="#E6E9EF">  current bindings: inspector/planner/reviewer/implementer -&gt; codex (default)</tspan></text>
+    <text x="18" y="129" xml:space="preserve"><tspan fill="#E6E9EF">  bindings file: roles.json sets antigravity-cli for inspect/plan/review and codex for implementer</tspan></text>
     <text x="18" y="169" xml:space="preserve"><tspan fill="#5B9CF6">$</tspan><tspan fill="#E6E9EF"> ergora project bind-roles demo --template repository-governance \</tspan></text>
-    <text x="18" y="189" xml:space="preserve"><tspan fill="#E6E9EF">    --profile hybrid-gemini-codex --revision 1 --dry-run</tspan></text>
+    <text x="18" y="189" xml:space="preserve"><tspan fill="#E6E9EF">    --bindings-file ./roles.json --revision 1 --dry-run</tspan></text>
     <text x="18" y="209" xml:space="preserve"><tspan fill="#9E7BFF">PREVIEW</tspan><tspan fill="#E6E9EF"> project=demo  revision=1  template=repository-governance  changed_count=4</tspan></text>
     <text x="18" y="229" xml:space="preserve"><tspan fill="#E6E9EF">  inspector    codex -&gt; </tspan><tspan fill="#5B9CF6">antigravity-cli</tspan><tspan fill="#E6E9EF">  effort=xhigh</tspan></text>
     <text x="18" y="249" xml:space="preserve"><tspan fill="#E6E9EF">  planner      codex -&gt; </tspan><tspan fill="#5B9CF6">antigravity-cli</tspan><tspan fill="#E6E9EF">  effort=xhigh</tspan></text>
@@ -24,7 +24,7 @@
     <text x="18" y="289" xml:space="preserve"><tspan fill="#E6E9EF">  implementer  codex -&gt; </tspan><tspan fill="#D99B38">codex</tspan><tspan fill="#E6E9EF">            reasoning_effort=max</tspan></text>
     <text x="18" y="309" xml:space="preserve"><tspan fill="#E6E9EF">  </tspan><tspan fill="#8B93A7">preview_sha256:</tspan><tspan fill="#E6E9EF"> </tspan><tspan fill="#3FB978">7c94b2d8e1a5...f039</tspan><tspan fill="#E6E9EF">  (zero files written)</tspan></text>
     <text x="18" y="349" xml:space="preserve"><tspan fill="#5B9CF6">$</tspan><tspan fill="#E6E9EF"> ergora project bind-roles demo --template repository-governance \</tspan></text>
-    <text x="18" y="369" xml:space="preserve"><tspan fill="#E6E9EF">    --profile hybrid-gemini-codex --revision 1 --preview-sha256 7c94b2d8e1a5...f039</tspan></text>
+    <text x="18" y="369" xml:space="preserve"><tspan fill="#E6E9EF">    --bindings-file ./roles.json --revision 1 --preview-sha256 7c94b2d8e1a5...f039</tspan></text>
     <text x="18" y="389" xml:space="preserve"><tspan fill="#3FB978">APPLIED</tspan><tspan fill="#E6E9EF"> revision=2  updated_roles=[inspector, planner, implementer, reviewer]  frozen_tasks_changed=false</tspan></text>
   </g>
 </svg>

@@ -6,6 +6,7 @@ import re
 from collections import Counter
 from pathlib import Path, PureWindowsPath
 
+from ergora.agents import backends as agent_backends
 from ergora.agents import job_tool, mcp, runs
 from ergora.agents.backend_adapters.codex import historical_usage
 from ergora.autopilot import (
@@ -101,7 +102,7 @@ def _resources(state, observed, leaf, attempt, mode, *, receipt=None):
     elif mode == "task-mcp":
         _verify_restricted_mcp(state, observed, leaf["path"], attempt, receipt)
     elif mode == "workspace-task-mcp":
-        _verify_workspace_mcp(state, observed["run"]["task_mcp"], prepared, leaf, attempt, inventory)
+        _verify_workspace_mcp(state, observed["run"], prepared, leaf, attempt, inventory)
     else:
         raise ValueError("Original workspace tool telemetry is incomplete")
     return inventory
@@ -119,7 +120,8 @@ def _verify_restricted_mcp(state, observed, path, attempt, receipt):
         dispatch_round=envelope.get("dispatch_round"), grant_sha256=grant)
 
 
-def _verify_workspace_mcp(state, native, prepared, leaf, attempt, inventory):
+def _verify_workspace_mcp(state, run, prepared, leaf, attempt, inventory):
+    native = run["task_mcp"]
     directory = state.root / "runs"
     scope_file = directory / (attempt + ".scope.json")
     digest = native["scope"]["sha256"]
@@ -128,6 +130,13 @@ def _verify_workspace_mcp(state, native, prepared, leaf, attempt, inventory):
             or scope["run_id"] != attempt or scope["instance"] != leaf["path"]
             or {uri: {k: entry[k] for k in ("size", "sha256", "sources")} for uri, entry in scope["files"].items()} != inventory):
         raise ValueError("Resource scope differs from the original leaf input")
+    binding = run.get("binding")
+    if not isinstance(binding, dict):
+        raise ValueError("Invalid run binding")
+    adapter = agent_backends.for_binding(binding)
+    response_limit = adapter.max_task_mcp_response_bytes()
+    if response_limit is not None and "max_response_bytes" in scope and scope["max_response_bytes"] > response_limit:
+        raise ValueError("Resource scope response limit exceeds backend ceiling")
     audit_file = directory / (attempt + ".mcp-native.jsonl")
     audit = read_regular_bytes(audit_file, max_bytes=mcp.MAX_AUDIT_BYTES, reject_symlink_ancestors=True)
     verified = mcp.verify_native(audit_file, digest, expected_tools=scope["tools"])
@@ -139,7 +148,8 @@ def _verify_workspace_mcp(state, native, prepared, leaf, attempt, inventory):
     if (verified != native["native"]
             or hashlib.sha256(audit).hexdigest() != native["native"]["receipt_sha256"]):
         raise ValueError("Changed resource delivery receipt")
-    mcp.verify_reads(scope, audit)
+    delivered = adapter.delivered_task_mcp_read_digests(directory / attempt, scope)
+    mcp.verify_reads(scope, audit, delivered_output_digests=delivered)
 
 
 def _usage(state, observed, attempt):

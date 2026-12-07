@@ -32,7 +32,7 @@ class StartRunPayload(AutopilotPayload):
     content: str | None = Field(default=None, max_length=profiles.MAX_CONFIG_BYTES)
     format: Literal["yaml", "yml", "toml", "json"] = "yaml"
     goal: str | None = Field(default=None, max_length=16_384)
-    mode: Literal["text-only", "readonly-tools", "task-mcp"] | None = None
+    mode: Literal["text-only", "task-mcp"] | None = None
     inactivity_timeout_seconds: int | None = Field(default=None, ge=1, le=86_400)
     max_concurrency: int | None = Field(default=None, ge=profiles.MIN_MAX_CONCURRENCY, le=profiles.MAX_MAX_CONCURRENCY)
     leaf_skills: dict[str, str | list[str]] | None = None

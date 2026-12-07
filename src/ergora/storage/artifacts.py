@@ -146,7 +146,7 @@ def handle_digest(handle: dict[str, Any]) -> str:
     return canonical_sha256(handle)
 
 
-def _validated_handles(handle: dict[str, Any]) -> list[dict[str, Any]]:
+def validated_handles(handle: dict[str, Any]) -> list[dict[str, Any]]:
     error = next(_VALIDATOR.iter_errors(handle), None)
     if error is not None:
         raise ValueError(f"Artifact handle at {error.json_path}: {error.message}") from error
@@ -221,7 +221,7 @@ def _record(handle: dict, root: Path, stream: BinaryIO) -> None:
         handle["size_bytes"] = source.size
         handle["sha256"] = source.scan(record_hash)
     handle["block_table_sha256"] = table.hexdigest()
-    _validated_handles(handle)
+    validated_handles(handle)
 
 
 def _publish_table(handle: dict, root: Path, directory: Path) -> None:
@@ -277,7 +277,7 @@ class LocalReadOnlyArtifactStore:
     def scan_session(self, handle: dict[str, Any], *, grant_root: Path,
                      block_table_dir: Path) -> Iterator["LocalReadOnlyArtifactStore"]:
         """Authenticate the sidecar once for repeated slice reads in a single scan."""
-        for member in _validated_handles(handle)[1:]:
+        for member in validated_handles(handle)[1:]:
             _verify_one(member, grant_root, block_table_dir, full=False)
         with SpooledTemporaryFile(max_size=65_536, buffering=65_536) as private:
             _table_hashes(handle, block_table_dir, copy_to=private.write)
@@ -305,13 +305,13 @@ class LocalReadOnlyArtifactStore:
     def verify(self, handle: dict[str, Any], *, grant_root: Path, block_table_dir: Path,
                verify_all_blocks: bool = False) -> None:
         """Check nested handles and their tables. Full verification also streams their contents."""
-        for member in _validated_handles(handle):
+        for member in validated_handles(handle):
             _verify_one(member, grant_root, block_table_dir, full=verify_all_blocks)
 
     def copy_verified(self, handle: dict[str, Any], destination: BinaryIO, *, grant_root: Path,
                       block_table_dir: Path) -> None:
         """Copy authenticated bytes to private staging. Discard the copy on any failure."""
-        members = _validated_handles(handle)
+        members = validated_handles(handle)
         _verify_one(members[0], grant_root, block_table_dir, full=True, copy_to=destination)
         for nested in members[1:]:
             _verify_one(nested, grant_root, block_table_dir, full=False)
@@ -319,7 +319,7 @@ class LocalReadOnlyArtifactStore:
     def read_slice(self, handle: dict[str, Any], *, grant_root: Path, block_table_dir: Path,
                    offset: int, max_bytes: int) -> bytes:
         """Return up to max_bytes from offset, verifying every intersecting block through EOF."""
-        members = _validated_handles(handle)
+        members = validated_handles(handle)
         if (type(offset) is not int or type(max_bytes) is not int
                 or not 0 <= offset <= handle["size_bytes"] or max_bytes < 0):
             raise ValueError("Invalid artifact slice bounds")

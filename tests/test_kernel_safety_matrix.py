@@ -67,8 +67,6 @@ def test_original_evidence_invalidates_and_recovers(
     assert original["input"]["digest"] == prepared["digest"] == attempt["input_digest"]
     assert original["prompt"]["input_compared"]
     assert original["result"]["document"] == result
-    reference = workflows.OriginalEvidenceRef(run_id, prepared["digest"], original["result"]["sha256"])
-    assert runs._original_evidence_response(state, "demo", reference) == b"Verified evidence"
 
     storage = state.root / "runs"
     path = {
@@ -81,12 +79,9 @@ def test_original_evidence_invalidates_and_recovers(
     damaged = runs.inspect_run(state, "demo", run_id)
     assert damaged[artifact]["available"] is False
     assert damaged["run"] == original["run"]
-    with pytest.raises(ValueError, match="did not verify its selected input and result"):
-        runs._original_evidence_response(state, "demo", reference)
 
     path.write_bytes(raw)
     assert runs.inspect_run(state, "demo", run_id) == original
-    assert runs._original_evidence_response(state, "demo", reference) == b"Verified evidence"
 
 
 @pytest.fixture
@@ -151,9 +146,11 @@ def test_write_scope_narrows_at_every_boundary(
     )
     monkeypatch.setattr(processes, "run", _no_dispatch)
     if leaf_write:
-        for mode in ("text-only", "task-mcp", "readonly-tools"):
+        for mode in ("text-only", "task-mcp"):
             with pytest.raises(ValueError, match="cannot satisfy write"):
                 runs.run_input(state, "demo", target, mode=mode)
+        with pytest.raises(ValueError, match="Composition call mode"):
+            runs.run_input(state, "demo", target, mode="readonly-tools")
     else:
         policy = runs.check_input(state, "demo", target)["policy"]
         assert [row["permissions"]["write"] for row in policy["permission_ceilings"]] == [

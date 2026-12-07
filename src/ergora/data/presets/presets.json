@@ -1,9 +1,12 @@
 {
   "schema_version": 1,
   "presets": {
-    "training-optimization-specialists": {
+    "training-optimization": {
+      "historical_preset_ids": [
+        "training-optimization-specialists"
+      ],
       "revise_from": "root/design/synthesize",
-      "description": "Readonly seven-leaf specialist optimization proposal: runtime probe, four parallel domain screening leaves covering all nineteen canonical directions, cross-domain experiment synthesis, and independent measurement review.",
+      "description": "Readonly seven-leaf training optimization proposal: runtime probe, four parallel domain screening leaves covering all nineteen canonical directions, cross-domain experiment synthesis, and independent measurement review.",
       "runtime": "proposal-leaves",
       "root": "ergora-training-specialist-proposal",
       "historical_coverage": {
@@ -1254,8 +1257,8 @@
         "ergora-optimization-report"
       ]
     },
-    "engineering-review-orthogonal": {
-      "description": "Readonly four-leaf orthogonal engineering review separating macro architecture, micro code quality, behavioral correctness, and test quality.",
+    "engineering-review": {
+      "description": "Readonly four-leaf engineering review covering architecture, code quality, behavioral correctness, and test quality.",
       "runtime": "review-leaves",
       "root": "ergora-orthogonal-review",
       "agents": [
@@ -1267,7 +1270,7 @@
       "workflows": [
         "ergora-orthogonal-review"
       ],
-      "bundle_sha256": "383049c2542f80b2c3de5825ea90870f032d82fd32d1fce1a17fb9848f7b4c46"
+      "bundle_sha256": "c69bc666d5daa6fea32a1a591c26a525f0c0e939c73c79c096c3bad197d2b330"
     },
     "template-forge": {
       "description": "Read-only template proposals with a required adversarial audit of the failure and clean control.",

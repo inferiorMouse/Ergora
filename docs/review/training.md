@@ -8,7 +8,7 @@ Use the [pretraining review Skill](../../src/ergora/data/presets/skills/ergora-p
 
 1. Follow the [local material guide](materials.md) to freeze the original requirements, exact base and head, full changes, actual callers, configuration and original checks.
 2. Copy the complete selected Skill into a custom Agent bundle's `skills/` directory, [declare its path and tree digest](../definitions/agents.md), and publish a new Agent version. Derive the orthogonal correctness Agent or define a separate domain reviewer. Publish the selected review root with the new exact reference.
-3. Use [frozen review and leaf calls](invoke-and-aggregate.md) to prepare the complete manifest and invoke every selected reviewer against the same source, or pass the frozen review packet directory via `ergora workflow autopilot start --review-packet <dir>` with `engineering-review-orthogonal`.
+3. Use [frozen review and leaf calls](invoke-and-aggregate.md) to prepare the complete manifest and invoke every selected reviewer against the same source, or pass the frozen review packet directory via `ergora workflow autopilot start --review-packet <dir>` with `engineering-review`.
 
 Each instance inherits complete resources and permission ceilings along its structural path. When using `task-mcp`, verify attachment reads. Aggregate original replies from the same exact source and manifest, preserving missing materials, unrun checks and dissent.
 

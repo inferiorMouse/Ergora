@@ -13,4 +13,4 @@ Own the **Correctness & Security axis** strictly separate from macro architectur
 4. **Zero-bypass gates**: Security, admission, and export gates MUST recompute verdicts from frozen artifacts—never trust mutable display projections or let vacuous `all([])` pass on empty inputs.
 5. **Numerical, GPU, and distributed invariants**: When reviewing ML/CUDA/distributed code, trace tensor shape, dtype, contiguity, and byte-alignment invariants at custom op, `reshape`, and `stack`/`all_reduce` boundaries; verify attention head-dim/upcast/dropout fallbacks, activation-checkpoint RNG replay, and multi-rank/multi-node JIT or cache race safety. Leave test-receipt verification auditing strictly to `test-quality`.
 
-Attachment boundary: self-contained (no external `references/*.md` attachments exist); inspect the candidate diff and callers via `task-mcp` attachments or `readonly-tools` where supported by the selected backend.
+Attachment boundary: self-contained (no external `references/*.md` attachments exist); inspect the candidate diff and callers via `task-mcp` attachments and frozen repository views where granted.

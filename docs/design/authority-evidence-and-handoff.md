@@ -60,7 +60,7 @@ Ergora extracts **one shared, acyclic receipt verifier** sitting below both `_ch
 
 ### 2. Capability predicates instead of hardcoded preset allowlists
 
-Hardcoding `if preset == "training-optimization-specialists"` to gate `--owner-receipts` fails the `1 -> 2 -> N` test the moment a second workflow (such as `engineering-review-orthogonal`) needs owner-backed auditability. Turning a 1-item allowlist into a 2-item allowlist only delays the problem.
+Hardcoding `if preset == "training-optimization"` to gate `--owner-receipts` fails the `1 -> 2 -> N` test the moment a second workflow (such as `engineering-review`) needs owner-backed auditability. Turning a 1-item allowlist into a 2-item allowlist only delays the problem.
 
 Instead, Ergora gates owner receipts via **structural capability predicates** evaluated against the frozen manifest and runtime contract:
 

@@ -1,4 +1,4 @@
-"""CLI hygiene regressions for broken pipes, readonly-tools flags, and portable subcommands."""
+"""CLI hygiene regressions for broken pipes, execution-mode flags, and portable subcommands."""
 
 from __future__ import annotations
 
@@ -156,7 +156,7 @@ def test_cli_main_handles_broken_stderr_when_reporting_errors(
 
 
 @pytest.mark.parametrize("operation", ("check-input", "run-input"))
-@pytest.mark.parametrize("mode", ("text-only", "readonly-tools", "task-mcp"))
+@pytest.mark.parametrize("mode", ("text-only", "task-mcp"))
 def test_workflow_leaf_cli_accepts_supported_modes(operation: str, mode: str) -> None:
     command_parser = cli.parser()
     parsed = command_parser.parse_args(["workflow", operation, "demo", "input-dir", "--mode", mode])
@@ -167,14 +167,14 @@ def test_workflow_leaf_cli_accepts_supported_modes(operation: str, mode: str) ->
 
 
 @pytest.mark.parametrize("operation", ("check-input", "run-input"))
-def test_workflow_leaf_cli_rejects_unknown_mode(operation: str) -> None:
+@pytest.mark.parametrize("mode", ("invalid-mode", "readonly-tools"))
+def test_workflow_leaf_cli_rejects_unknown_mode(operation: str, mode: str) -> None:
     with pytest.raises(SystemExit) as exited:
-        cli.parser().parse_args(["workflow", operation, "demo", "input-dir", "--mode", "invalid-mode"])
+        cli.parser().parse_args(["workflow", operation, "demo", "input-dir", "--mode", mode])
     assert exited.value.code == 2
 
 
-@pytest.mark.parametrize("mode", ("text-only", "readonly-tools"))
-def test_workflow_run_cli_accepts_readonly_modes_and_rejects_unsupported(mode: str) -> None:
+def test_workflow_run_cli_accepts_text_only_and_rejects_unsupported() -> None:
     command_parser = cli.parser()
     base = [
         "workflow", "run", "demo", "manifest.json",
@@ -184,11 +184,12 @@ def test_workflow_run_cli_accepts_readonly_modes_and_rejects_unsupported(mode: s
         "--max-prompt-bytes", "1024",
     ]
     assert command_parser.parse_args(base).mode == "text-only"
-    assert command_parser.parse_args([*base, "--mode", mode]).mode == mode
+    assert command_parser.parse_args([*base, "--mode", "text-only"]).mode == "text-only"
 
-    with pytest.raises(SystemExit) as exited:
-        command_parser.parse_args([*base, "--mode", "task-mcp"])
-    assert exited.value.code == 2
+    for rejected in ("task-mcp", "readonly-tools"):
+        with pytest.raises(SystemExit) as exited:
+            command_parser.parse_args([*base, "--mode", rejected])
+        assert exited.value.code == 2
 
 
 def test_workflow_run_forwards_selected_mode_to_graph(
@@ -215,9 +216,9 @@ def test_workflow_run_forwards_selected_mode_to_graph(
     monkeypatch.setattr(graphs, "run_graph", fake_run_graph_with_mode)
     assert cli.main(base) == 0
     assert json.loads(capsys.readouterr().out)["mode"] == "text-only"
-    assert cli.main([*base, "--mode", "readonly-tools"]) == 0
-    assert json.loads(capsys.readouterr().out)["mode"] == "readonly-tools"
-    assert recorded_modes == ["text-only", "readonly-tools"]
+    assert cli.main([*base, "--mode", "text-only"]) == 0
+    assert json.loads(capsys.readouterr().out)["mode"] == "text-only"
+    assert recorded_modes == ["text-only", "text-only"]
 
 
 def test_workflow_bundle_export_remains_available() -> None:

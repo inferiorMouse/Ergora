@@ -11,7 +11,7 @@ from ergora.storage.state import State
 
 
 def _selected_engineering_review(state):
-    installed = workflows.install_preset(state, "engineering-review-orthogonal")
+    installed = workflows.install_preset(state, "engineering-review")
     base = installed["root"]
     return installed, workflows.get(state, base["id"], base["version"])
 

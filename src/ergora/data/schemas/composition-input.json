@@ -51,20 +51,6 @@
         }
       }
     },
-    "original_evidence": {
-      "type": "array",
-      "minItems": 1,
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["run_id", "input_digest", "result_sha256"],
-        "properties": {
-          "run_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},
-          "input_digest": {"$ref": "#/$defs/digest"},
-          "result_sha256": {"$ref": "#/$defs/digest"}
-        }
-      }
-    },
     "task_sha256": {"$ref": "#/$defs/digest"},
     "preview_sha256": {"$ref": "#/$defs/digest"},
     "prompt_sha256": {"$ref": "#/$defs/digest"},

@@ -1269,7 +1269,7 @@ def observer_run(tmp_path, monkeypatch, request):
                  "driver_sha256": hashlib.sha256(driver.read_bytes()).hexdigest(), "seed": "c" * 64,
                  "candidates": ["c" * 64], "baseline": "b" * 64, "workload": "a" * 64, "oracle": "d" * 64,
                  "unit": "samples", "constraints": {"devices": "one"}}
-        config.update(workflow="training-optimization-specialists", specialist_groups=["parallel-memory"],
+        config.update(workflow="training-optimization", specialist_groups=["parallel-memory"],
                       routing={"backend": "codex", "model": "gpt-6.2-sol", "effort": "max",
                                "allow_provider_switch": True, "backend_reason": "Offline replay fixture"},
                       loop={"benchmark": grant, "metric": "rate", "comparison": "at_least", "target": 42,

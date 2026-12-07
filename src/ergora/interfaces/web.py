@@ -35,7 +35,7 @@ from ergora.interfaces.autopilot_http import build_autopilot_router
 from ergora.interfaces.definitions_http import build_definitions_router
 from ergora.interfaces.http_models import Payload, RevisionPayload
 from ergora.interfaces.improvement_http import build_improvement_router
-from ergora.interfaces.routing_http import build_routing_router, enriched_routing_profiles
+from ergora.interfaces.routing_http import build_routing_router, enriched_model_catalog
 from ergora.interfaces.sessions_http import build_sessions_router
 from ergora.interfaces.ui_http import build_ui_router
 from ergora.storage.assets import write_atomic_text
@@ -228,13 +228,11 @@ def create_app(home: Path | None = None, *, auth_token: str | None = None,
 
     @application.get("/api/bootstrap")
     def bootstrap():
-        routing_info = enriched_routing_profiles()
         return {"version": __version__, "projects": projects.list_projects(state), "tools": tools.catalog(),
                 "layers": components.LAYERS,
                 "templates": list(role_contracts.TEMPLATES),
                 "agent_contracts": {kind: role_contracts.agent_contract(kind) for kind in role_contracts.TEMPLATES},
-                "routing_profiles": routing_info["profiles"],
-                "model_catalog": routing_info["model_catalog"],
+                "model_catalog": enriched_model_catalog(),
                 "platform": sys.platform, "state_directory": str(state.root),
                 "boundary": "local trusted-user control plane"}
 

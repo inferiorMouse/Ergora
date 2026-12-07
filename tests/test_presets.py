@@ -23,10 +23,10 @@ from ergora.storage.assets import canonical_sha256, digest_tree, inventory_tree
 from ergora.storage.state import State
 
 _PRESETS_ROOT = workflows._PRESETS
-_SPECIALIST_PRESET = 'training-optimization-specialists'
+_SPECIALIST_PRESET = 'training-optimization'
 _PRESET_BUNDLE_DIGESTS = {
     _SPECIALIST_PRESET: 'b4e1da864992e19b74a433c19e15898bbc277e152953214b0baf03eea5e85986',
-    'engineering-review-orthogonal': '383049c2542f80b2c3de5825ea90870f032d82fd32d1fce1a17fb9848f7b4c46',
+    'engineering-review': 'c69bc666d5daa6fea32a1a591c26a525f0c0e939c73c79c096c3bad197d2b330',
     'training-flow-map': 'cbdbc589a46deff2a4d70f8c3cdb73faeea275c9b299ae746af7c016f294a512',
     'evidence-report': '0e99ef3973922a3f05182da50c8eb54ed9329d7ac33cd2b43df6b2dda2e1b9f5',
     'optimization-report': '3005a87d8b17ae2c536ba4b1e10e732c861848e1fd2eb784716a322c1f576773',
@@ -74,7 +74,7 @@ def test_catalog_contains_exact_release_bundles_and_installs_idempotently(tmp_pa
     state = State(tmp_path / 'state')
     listed = workflows.presets_by_id()
     assert listed.keys() == _PRESET_BUNDLE_DIGESTS.keys()
-    assert listed["training-optimization-specialists"]["revise_from"] == "root/design/synthesize"
+    assert listed["training-optimization"]["revise_from"] == "root/design/synthesize"
     recipes = [workflows.install_preset(state, name) for name in listed]
     for recipe in recipes:
         name = recipe['id']
@@ -160,7 +160,7 @@ def test_sync_repairs_a_stale_catalog_and_recomputes_a_prompt_pin(tmp_path, monk
     args = ('--root', tree, '--baseline', _PRESETS_ROOT)
     catalog_path = tree / 'presets.json'
     catalog = json.loads(catalog_path.read_bytes())
-    catalog['presets']['engineering-review-orthogonal']['bundle_sha256'] = '0' * 64
+    catalog['presets']['engineering-review']['bundle_sha256'] = '0' * 64
     specialists = catalog['presets'][_SPECIALIST_PRESET]
     specialists['workflows'].remove(specialists['root'])
     specialists['workflows'].insert(0, specialists['root'])
@@ -177,7 +177,7 @@ def test_sync_repairs_a_stale_catalog_and_recomputes_a_prompt_pin(tmp_path, monk
     assert pin == sha256(prompt.read_bytes()).hexdigest()
     monkeypatch.setattr(workflows, '_PRESETS', tree)
     catalog = json.loads(catalog_path.read_bytes())['presets']
-    assert catalog['engineering-review-orthogonal']['bundle_sha256'] == _PRESET_BUNDLE_DIGESTS['engineering-review-orthogonal']
+    assert catalog['engineering-review']['bundle_sha256'] == _PRESET_BUNDLE_DIGESTS['engineering-review']
     state = State(tmp_path / 'state')
     assert workflows.install_preset(state, _SPECIALIST_PRESET)['root']['id'] == specialists['root']
     flow = workflows.install_preset(state, 'training-flow-map')
@@ -733,10 +733,10 @@ def test_specialist_subset_freezes_only_selected_groups_and_dependencies(tmp_pat
 
 def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tmp_path):
     state = State(tmp_path / 'orthogonal-state')
-    installed = workflows.install_preset(state, 'engineering-review-orthogonal')
-    assert workflows.install_preset(state, 'engineering-review-orthogonal') == installed
+    installed = workflows.install_preset(state, 'engineering-review')
+    assert workflows.install_preset(state, 'engineering-review') == installed
     assert installed['runtime'] == 'review-leaves' and installed['execution_authorized'] is False
-    assert installed['root']['id'] == 'ergora-orthogonal-review' and installed['root']['version'] == '1.0.7'
+    assert installed['root']['id'] == 'ergora-orthogonal-review' and installed['root']['version'] == '1.0.8'
 
     root = workflows.get(state, installed['root']['id'], installed['root']['version'])['definition']
     assert root['limits']['concurrency'] == 4
@@ -784,7 +784,7 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
     assert all(not predecessors for predecessors in dag.predecessors.values())
     for path, (agent_id, markers, forbidden) in expected_leaves.items():
         leaf = dag.members[path]
-        expected_version = {'root/architecture': '1.0.4', 'root/correctness': '1.0.3'}.get(path, '1.0.2')
+        expected_version = {'root/architecture': '1.0.5', 'root/correctness': '1.0.4'}.get(path, '1.0.3')
         assert leaf['ref']['id'] == agent_id and leaf['ref']['version'] == expected_version
         assert leaf['role'] == 'reviewer' and leaf['review_requirement'] == 'required'
         assert leaf['backend_request'] == {'tool': 'codex', 'model': 'gpt-6.2-sol', 'reasoning_effort': 'high'}
@@ -798,7 +798,8 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
             200_000,
         )
         prompt = workflows.inspect_input(Path(prepared['path']), material=True)['prompt']
-        assert 'Attachment boundary:' in prompt and 'task-mcp' in prompt and 'readonly-tools' in prompt
+        assert 'Attachment boundary:' in prompt and 'task-mcp' in prompt and 'frozen repository views' in prompt
+        assert 'Reserve `decision="request-changes"` strictly for verified blocking defects' in prompt
         assert 'blocks automatic acceptance' in prompt
         for marker in markers:
             assert marker in prompt, (path, marker)
@@ -807,7 +808,7 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
 
 
 def test_preset_root_coverage_rejects_ambiguous_and_invalid_references(monkeypatch):
-    name = "training-optimization-specialists"
+    name = "training-optimization"
     original = workflows.presets_by_id()[name]
     root = original["root"]
     catalog = {name: original}
@@ -858,6 +859,21 @@ def test_historical_coverage_reuses_one_body_and_resolves_exact_original_roots()
             workflows.preset_coverage_for_root(
                 {**root, 'digest': '0' * 64}, preset_id=_SPECIALIST_PRESET, catalog=catalog, include_historical=True,
             )
+        # Historical renamed preset IDs resolve strictly on readback and never on new admission.
+        assert workflows.preset_coverage_for_root(
+            root, preset_id='training-optimization-specialists', catalog=catalog, include_historical=True,
+        ) == body
+    assert 'training-optimization-specialists' not in catalog
+    assert workflows.preset_coverage('training-optimization-specialists') is None
+    assert workflows.preset_coverage('training-optimization-specialists', include_historical=True) == catalog[_SPECIALIST_PRESET]['coverage']
+    current_root = catalog[_SPECIALIST_PRESET]['root']
+    assert workflows.preset_coverage_for_root(
+        current_root, preset_id='training-optimization-specialists', catalog=catalog, include_historical=True,
+    ) == catalog[_SPECIALIST_PRESET]['coverage']
+    with pytest.raises(ValueError, match='differs from the frozen workflow root'):
+        workflows.preset_coverage_for_root(
+            current_root, preset_id='training-optimization-specialists', catalog=catalog, include_historical=False,
+        )
 
 
 @pytest.mark.parametrize(('damage', 'error'), [
@@ -902,7 +918,7 @@ def test_invalid_historical_bindings_fail_listing_and_partial_lookup(monkeypatch
 @pytest.mark.parametrize('selectors', [['../ergora-architecture-reviewer'], ['ergora-architecture-reviewer'] * 2])
 def test_invalid_bundle_selectors_are_rejected_before_publication(tmp_path, monkeypatch, selectors):
     shipped = workflows._preset_catalog()
-    name = 'engineering-review-orthogonal'
+    name = 'engineering-review'
     shipped[name]['agents'] = selectors
     monkeypatch.setattr(workflows, '_preset_catalog', lambda: shipped)
     state = State(tmp_path / 'state')
@@ -914,7 +930,7 @@ def test_invalid_bundle_selectors_are_rejected_before_publication(tmp_path, monk
 
 
 def test_validate_preset_coverage_rejects_malformed_declarations():
-    valid = workflows.preset_coverage('training-optimization-specialists')
+    valid = workflows.preset_coverage('training-optimization')
     assert valid is not None
 
     def _check_invalid(mutator, match: str) -> None:
@@ -922,7 +938,7 @@ def test_validate_preset_coverage_rejects_malformed_declarations():
         mutator(broken)
         with pytest.raises(ValueError, match=match):
             workflows._validate_preset_coverage(
-                'training-optimization-specialists',
+                'training-optimization',
                 broken,
                 known_presets=set(_PRESET_BUNDLE_DIGESTS),
             )

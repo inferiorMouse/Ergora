@@ -8,7 +8,7 @@
 
 1. 先按[本地材料说明](materials.md)冻结原要求、准确 base/head、完整变更、真实调用方、配置与原检查。
 2. 把选定的完整 Skill 目录加入自定义 Agent 包的 `skills/`，按[资源定义](../definitions/agents.md)声明路径与树摘要，发布新 Agent 版本。可从正交审查的正确性 Agent 派生，也可创建独立领域 Agent。调整审查根并固定新的精确引用。
-3. 按[冻结审查与单叶调用](invoke-and-aggregate.md)准备完整清单，通过同一来源调用每个选定的审查者；若使用 Autopilot 并发正交审查，可直接通过 `ergora workflow autopilot start --review-packet <dir>` 将冻结材料包传入 `engineering-review-orthogonal`。
+3. 按[冻结审查与单叶调用](invoke-and-aggregate.md)准备完整清单，通过同一来源调用每个选定的审查者；若使用 Autopilot 并发正交审查，可直接通过 `ergora workflow autopilot start --review-packet <dir>` 将冻结材料包传入 `engineering-review`。
 
 每个实例继承其结构祖先的完整材料和权限上限。选用 `task-mcp` 时核对实际附件读取。用同一精确来源和清单汇总全部原始审查结果，明确记录缺失材料、未执行的核验和不同意见。
 

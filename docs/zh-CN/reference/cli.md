@@ -35,7 +35,6 @@ ergora --help
 | `ergora ui resume` | 列出指定项目的近期交互会话 | `--project`、`--json` |
 | `ergora tools list` | 列出内置 Agent 与支撑组件定义 | — |
 | `ergora tools profiles` | 查看安装配置档配方（`control`、`development`、`research`） | — |
-| `ergora tools routing-profiles` | 列出五套内置多提供商路由预设与模型目录 | — |
 | `ergora tools check` | 检查指定已注册项目的工具绑定就绪状态 | 项目 ID |
 | `ergora tools remote-github` | 读取 GitHub 仓库、Issue、Pull Request 或精确分支引用 | 在所选操作中指定 `--repo` |
 | `ergora ops cluster` | 查询集群作业、资源释放和容量 | `list`、`probe`、`job-release`、`quota` |
@@ -75,7 +74,7 @@ ergora --help
 | `ergora project show` | 查看绑定与修订 | PROJECT |
 | `ergora project bind` | 为指定项目修订号保存类型化工具或工单来源绑定 | `--binding`、`--revision` |
 | `ergora project role-bindings` | 查看项目逐角色后端、模型与推理强度矩阵 | `--template` |
-| `ergora project bind-roles` | 按修订号与预览摘要原子预览或应用多角色绑定 | `--profile`、`--template`、`--set`、`--tool-model`、`--tool-effort`、`--revision`、`--dry-run`、`--preview-sha256` |
+| `ergora project bind-roles` | 按修订号与预览摘要原子预览或应用多角色绑定 | `--bindings-file`、`--template`、`--set`、`--tool-model`、`--tool-effort`、`--revision`、`--dry-run`、`--preview-sha256` |
 | `ergora project issue show` | 以只读上下文方式读取单条 GitHub 或 GitLab 工单 | 项目 ID、工单编号 |
 | `ergora project issue capture` | 保存一条不可变的内容寻址工单快照 | `--revision` |
 | `ergora project issue snapshots` | 分页查看已保存的快照 | `--limit`, `--after` |
@@ -101,10 +100,10 @@ ergora --help
 | `ergora workflow preview` | 在授权上限下展开图结构与权限（输出 `preview_sha256`） | `--grant`、`--admission` |
 | `ergora workflow freeze-manifest` | 基于 `--preview-sha256` 冻结不可变静态清单 | `--grant`、`--preview-sha256` |
 | `ergora workflow verify-manifest` | 离线校验冻结清单的内容摘要 | 清单路径 |
-| `ergora workflow prepare-from-manifest` | 为单个专家叶节点装配输入包与摘要 | `--task FILE`、`--directory`、`--max-prompt-bytes`、`--original-evidence RUN_ID INPUT_SHA256 RESULT_SHA256` |
+| `ergora workflow prepare-from-manifest` | 为单个专家叶节点装配输入包与摘要 | `--task FILE`、`--directory`、`--max-prompt-bytes` |
 | `ergora workflow verify-input` | 离线校验已装配的叶节点输入包 | 输入目录 |
-| `ergora workflow check-input` | 对项目与叶节点输入执行静态准入检查 | `--input-digest`、`--mode`、`--original-evidence RUN_ID INPUT_SHA256 RESULT_SHA256`、`--backend`、`--model`、`--effort`、`--use-project-bindings`、`--routing-profile`、`--allow-provider-switch`、`--backend-reason`、`--codex-config` |
-| `ergora workflow run-input` | 在严格只读策略下调用单个已准入叶节点 | `--input-digest`、`--mode`、`--original-evidence RUN_ID INPUT_SHA256 RESULT_SHA256`、`--backend`、`--model`、`--effort`、`--use-project-bindings`、`--routing-profile`、`--allow-provider-switch`、`--backend-reason`、`--codex-config`、`--inactivity-timeout`、`--timeout` |
+| `ergora workflow check-input` | 对项目与叶节点输入执行静态准入检查 | `--input-digest`、`--mode`、`--backend`、`--model`、`--effort`、`--use-project-bindings`、`--allow-provider-switch`、`--backend-reason`、`--codex-config` |
+| `ergora workflow run-input` | 在严格只读策略下调用单个已准入叶节点 | `--input-digest`、`--mode`、`--backend`、`--model`、`--effort`、`--use-project-bindings`、`--allow-provider-switch`、`--backend-reason`、`--codex-config`、`--inactivity-timeout`、`--timeout` |
 | `ergora run graph leaf` | 按运行 ID 离线核查原始输入、提示词与结果回执 | `--max-result-bytes` |
 | `ergora workflow revise` | 检查或发布修订 | `--base-digest`, `--document`, `--check`, `--impact` |
 | `ergora workflow plan-revisions` | 查看修订计划 | SELECTION |

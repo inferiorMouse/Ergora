@@ -43,7 +43,6 @@ from ergora.configuration import validation as contracts
 from ergora.configuration.bindings import validate_binding
 from ergora.definitions.bundles import parse_json
 from ergora.definitions.graph_contracts import fixed_check_review
-from ergora.definitions.workflows import OriginalEvidenceRef
 from ergora.graph.receipts import CampaignFiles
 from ergora.identity import canonical_sha256
 from ergora.runtime import budget_clock, processes
@@ -54,8 +53,6 @@ _MAX_SESSION_TURNS = 10_000
 _PROCESS_START_FIELDS = frozenset({'process_start_receipt', 'process_start_sha256'})
 _RECALL_HEADING = '\n\nProject observations with provenance (verify their applicability):\n'
 _TEMPLATE_ROLE_HEADING = '\n\nTemplate role requirements (return exactly one matching JSON object):\n'
-_READONLY_EVIDENCE_CHUNK_BYTES = workflow_definitions.READONLY_EVIDENCE_FILE_BYTES
-_READONLY_EVIDENCE_CHUNK_LINES = 500
 
 
 def _record_pre_launch_stage_timing(
@@ -209,31 +206,21 @@ def run_agent(state: State, project_id: str, role: str, prompt: str, timeout: in
     return document
 
 
-_RESTRICTED_MODES = ("text-only", "task-mcp", "readonly-tools")
-
-
-def readonly_tools_workspace(project: dict) -> dict:
-    """Bind the live readonly workspace to its registered path and directory identity."""
-    workspace = Path(project["repo"])
-    if not workspace.is_absolute() or workspace.resolve(strict=True) != workspace:
-        raise ValueError("Read-only tools require the registered checkout at its original path")
-    return {"path": str(workspace), "identity": agent_sources.directory_identity(workspace)}
+_RESTRICTED_MODES = ("text-only", "task-mcp")
 
 
 def check_restricted_permissions(permissions: dict, mode: str) -> None:
     """Require the same declared authority for preview and execution."""
     contracts.validate(mode, {"enum": list(_RESTRICTED_MODES)}, "Composition call mode")
     if any(permissions[name] for name in ("write", "shell", "network")):
-        label = {"text-only": "Text-only", "task-mcp": "Task MCP", "readonly-tools": "Read-only tools"}[mode]
+        label = {"text-only": "Text-only", "task-mcp": "Task MCP"}[mode]
         raise ValueError(f"{label} calls cannot satisfy write, shell or network requests; use a read-only leaf")
-    if mode == "readonly-tools" and "workspace" not in permissions["read"]:
-        raise ValueError("Read-only tools require an explicit workspace read grant for the registered checkout")
 
 
 def _admit_input(state: State, project_id: str, source: Path, *, backend: str | None,
                  model: str | None, reason: str | None, mode: str, codex_config: Path | None,
                  effort: str | None = None, use_project_bindings: bool = False,
-                 routing_profile: str | None = None, allow_provider_switch: bool = False,
+                 allow_provider_switch: bool = False,
                  binding_override: dict | None = None, input_digest: str | None = None,
                  _fixed_check_proof: dict | None = None) -> tuple[dict, dict]:
     """One current admission produces both the preview and the persisted call contract."""
@@ -250,12 +237,12 @@ def _admit_input(state: State, project_id: str, source: Path, *, backend: str | 
     check_restricted_permissions(leaf["permissions"], mode)
     return prepared, _admission(state, project_id, prepared, backend=backend, model=model, effort=effort,
         reason=reason, mode=mode, codex_config=codex_config, use_project_bindings=use_project_bindings,
-        routing_profile=routing_profile, allow_provider_switch=allow_provider_switch,
+        allow_provider_switch=allow_provider_switch,
         binding_override=binding_override)
 
 
 def _admission(state, project_id, prepared, *, backend, model, reason, mode, codex_config, binding_override,
-               effort=None, use_project_bindings=False, routing_profile=None, allow_provider_switch=False):
+               effort=None, use_project_bindings=False, allow_provider_switch=False):
     """Share selection and evidence, while each caller owns its authority checks."""
     if prepared["request"].get("operator_evidence") and mode != "task-mcp":
         raise ValueError("This input delivers its sealed operator evidence through task-mcp")
@@ -275,14 +262,9 @@ def _admission(state, project_id, prepared, *, backend, model, reason, mode, cod
             model=model,
             effort=effort,
             use_project_bindings=use_project_bindings,
-            routing_profile=routing_profile,
             binding_override=binding_override,
         ),
     )
-    if "original_evidence" in prepared["request"] and (
-        binding.get("tool") != "antigravity-cli" or mode != "readonly-tools"
-    ):
-        raise ValueError("Frozen original evidence requires an Antigravity reviewer in readonly-tools mode")
     policy = _composition_policy(
         leaf, binding, mode,
         (codex_config, allow_provider_switch), prompt_bytes=prepared["request"]["prompt_bytes"],
@@ -300,11 +282,6 @@ def _admission(state, project_id, prepared, *, backend, model, reason, mode, cod
                   read_scope_semantics=("Declared upper bounds; actual guarantees are in capabilities" if mode == "workspace-task-mcp" else
                                         "Permission paths are upper bounds; only declared fixed resources are provided"),
                   sdk_check="top-level package presence only; actual compatibility/readiness checked during run" if mode in ("task-mcp", "workspace-task-mcp") else "not required")
-    if mode == "readonly-tools":
-        policy.update(
-            workspace=readonly_tools_workspace(project),
-            read_scope_semantics="The explicit workspace grant maps to the registered checkout; native reads use live files",
-        )
     effective_reason = reason or (
         "operator-selected override" if backend or model or effort
         else (binding_source if binding_source != "definition-selected" else "definition-selected backend")
@@ -362,102 +339,21 @@ def preflight_graph_leaf(leaf, codex_config, *, binding=None, allow_provider_swi
     )
 
 
-def _readonly_evidence_chunks(raw: bytes) -> Iterator[bytes]:
-    offset = 0
-    while offset < len(raw):
-        end = min(offset + _READONLY_EVIDENCE_CHUNK_BYTES, len(raw))
-        newline = offset - 1
-        for _ in range(_READONLY_EVIDENCE_CHUNK_LINES):
-            newline = raw.find(b"\n", newline + 1, end)
-            if newline == -1:
-                break
-        if newline != -1:
-            end = newline + 1
-        while end < len(raw) and raw[end] & 0xC0 == 0x80:
-            end -= 1
-        if end < len(raw) and raw[end - 1:end + 1] == b"\r\n" and end > offset + 1:
-            end -= 1
-        yield raw[offset:end]
-        offset = end
-
-
-def _original_evidence_response(state: State, project_id: str, reference: OriginalEvidenceRef) -> bytes:
-    observed = inspect_run(state, project_id, reference.run_id)
-    original_input, original_result = observed["input"], observed["result"]
-    if (observed["run"]["status"] != "succeeded" or not observed["prompt"].get("input_compared")
-            or original_input.get("digest") != reference.input_digest
-            or not original_result.get("available")
-            or original_result.get("sha256") != reference.result_sha256):
-        raise ValueError(f"Original evidence run {reference.run_id} did not verify its selected input and result")
-    result = original_result.get("document")
-    artifacts = result.get("artifacts") if isinstance(result, dict) else None
-    response = artifacts.get("response") if isinstance(artifacts, dict) else None
-    if not isinstance(response, str) or response.strip() in ("", "null") or "\0" in response:
-        raise ValueError(f"Original evidence run {reference.run_id} has no readable response text")
-    return response.encode("utf-8")
-
-
-def _admit_readonly_evidence(
-    state: State, document: dict[str, Any], references: tuple[OriginalEvidenceRef, ...],
-) -> tuple[tuple[str, bytes], ...]:
-    frozen = document["input_request"].get("original_evidence")
-    if frozen is not None:
-        selected = tuple(OriginalEvidenceRef(**item) for item in frozen)
-        if references and references != selected:
-            raise ValueError("Original evidence selection differs from the frozen input")
-        references = selected
-    if not references:
-        return ()
-    if (document["role"] != "reviewer" or document["binding"]["tool"] != "antigravity-cli"
-            or document["policy"]["mode"] != "readonly-tools"):
-        raise ValueError("Original evidence reads require an Antigravity reviewer in readonly-tools mode")
-    workflow_definitions.check_original_evidence_selection(references)
-    limit = _READONLY_EVIDENCE_CHUNK_BYTES
-    manifest, index_bytes = workflow_definitions.minimum_readonly_evidence_index(
-        document["project"], references, limit=limit,
-    )
-    files: list[tuple[str, bytes]] = []
-    for index, (reference, source) in enumerate(zip(references, manifest["sources"], strict=True), start=1):
-        raw = _original_evidence_response(state, document["project"], reference)
-        minimum_source_bytes = len(agent_sources.encode(source))
-        source["response_bytes"] = len(raw)
-        index_bytes += len(agent_sources.encode(source)) - minimum_source_bytes
-        workflow_definitions.check_readonly_evidence_index_size(index_bytes, limit)
-        parts = source["parts"]
-        minimum_part_bytes = len(agent_sources.encode(parts.pop()))
-        offset = 0
-        for part, payload in enumerate(_readonly_evidence_chunks(raw), start=1):
-            entry = workflow_definitions.readonly_evidence_part(index, part, offset, len(payload))
-            # Replace the first reserved part. Each additional part also adds a comma.
-            index_bytes += len(agent_sources.encode(entry)) + (1 if parts else -minimum_part_bytes)
-            workflow_definitions.check_readonly_evidence_index_size(index_bytes, limit)
-            entry["sha256"] = hashlib.sha256(payload).hexdigest()
-            parts.append(entry)
-            files.append((entry["name"], payload))
-            offset += len(payload)
-        source["response_sha256"] = hashlib.sha256(raw).hexdigest()
-    payload = agent_sources.encode(manifest)
-    workflow_definitions.check_readonly_evidence_index_size(len(payload), limit)
-    document["readonly_evidence"] = {**manifest, "manifest_sha256": hashlib.sha256(payload).hexdigest()}
-    return (("manifest.json", payload), *files)
-
-
 def check_input(state: State, project_id: str, source: Path, *, backend: str | None = None,
                 model: str | None = None, effort: str | None = None, reason: str | None = None,
                 mode: str | None = None, codex_config: Path | None = None, input_digest: str | None = None,
-                use_project_bindings: bool = False, routing_profile: str | None = None,
+                use_project_bindings: bool = False,
                 allow_provider_switch: bool = False,
-                readonly_evidence: tuple[OriginalEvidenceRef, ...] = (), external_artifacts: dict | None = None,
+                external_artifacts: dict | None = None,
                 repo_view: dict | None = None) -> dict:
     """Current admission only: no model, server, run record or formal authorization."""
     requested = mode
     mode = agent_backends.scoped_mode(mode, external_artifacts=external_artifacts, repo_view=repo_view)
     prepared, document = _admit_input(state, project_id, source, backend=backend, model=model, effort=effort,
                                reason=reason, mode=mode, codex_config=codex_config, input_digest=input_digest,
-                               use_project_bindings=use_project_bindings, routing_profile=routing_profile,
+                               use_project_bindings=use_project_bindings,
                                allow_provider_switch=allow_provider_switch)
     _bind_scope_grant(state, document, requested, external_artifacts, repo_view)
-    _admit_readonly_evidence(state, document, readonly_evidence)
     if mode == "text-only":
         leaf = next(
             item for item in prepared["composition"]["instances"]
@@ -473,7 +369,7 @@ def check_input(state: State, project_id: str, source: Path, *, backend: str | N
     return document
 
 
-DEFAULT_LEAF_INACTIVITY_TIMEOUT = 600
+DEFAULT_LEAF_INACTIVITY_TIMEOUT = 1200
 
 
 def task_mcp_grant_digest(*, external_artifacts: dict | None = None, repo_view: dict | None = None) -> str:
@@ -541,6 +437,13 @@ def verify_task_mcp_receipt(state: State, project_id: str, run_id: str, *, input
             or native["preflight"].get("tools") != scope["tools"] or native["preflight"].get("initialized") is not True):
         raise ValueError("Task MCP scope differs from the reserved input or frozen grant")
     task_mcp.verify_input_inventory(prepared, scope, path)
+    binding = run.get("binding")
+    if not isinstance(binding, dict):
+        raise ValueError("Invalid run binding")
+    adapter = agent_backends.for_binding(binding)
+    response_limit = adapter.max_task_mcp_response_bytes()
+    if response_limit is not None and "max_response_bytes" in scope and scope["max_response_bytes"] > response_limit:
+        raise ValueError("Task MCP scope response limit exceeds backend ceiling")
     view = task_mcp.ResourceView(scope, scope=path)
     view.verify_external_contents()
     preflight_path = directory / (run_id + ".mcp-preflight.jsonl")
@@ -550,9 +453,12 @@ def verify_task_mcp_receipt(state: State, project_id: str, run_id: str, *, input
     receipt = task_mcp.native_receipt(raw, audit_path, digest, expected_tools=scope["tools"])
     if not task_mcp.same_receipt(native["native"], receipt, audit_path):
         raise ValueError("Task MCP native audit differs from the recorded receipt")
+    delivered = adapter.delivered_task_mcp_read_digests(directory / run_id, scope)
     return {"run_id": run_id, "instance": instance, "parent_run_id": parent_run_id, "dispatch_round": dispatch_round,
             "input_digest": input_digest, "grant_sha256": grant, "scope_sha256": digest, "native": receipt,
-            "preflight_cleanup": preflight_cleanup, "coverage": task_mcp.verify_reads(scope, raw), "cleanup": task_mcp.verify_cleanup(raw, digest)}
+            "preflight_cleanup": preflight_cleanup,
+            "coverage": task_mcp.verify_reads(scope, raw, delivered_output_digests=delivered),
+            "cleanup": task_mcp.verify_cleanup(raw, digest)}
 
 
 def _bind_scope_grant(state, document, requested, external_artifacts, repo_view):
@@ -656,14 +562,13 @@ def run_input(state: State, project_id: str, source: Path, timeout: int | None =
               on_progress: Callable[[ProgressEvent], None] | None = None,
               backend: str | None = None, model: str | None = None, effort: str | None = None,
               reason: str | None = None, codex_config: Path | None = None, mode: str | None = None,
-              use_project_bindings: bool = False, routing_profile: str | None = None,
+              use_project_bindings: bool = False,
               allow_provider_switch: bool = False, binding_override: dict | None = None,
               result_schema: dict | None = None, env: dict | None = None,
               codex_bin: str = "codex", supervised: bool = False,
               input_digest: str | None = None, stop_requested=None, remaining=None,
               record_lifecycle: bool = False, deadline: float | None = None, run_id: str | None = None,
-              expected_revision: int | None = None, expected_workspace: dict | None = None,
-              readonly_evidence: tuple[OriginalEvidenceRef, ...] = (),
+              expected_revision: int | None = None,
               _fixed_check_proof: dict | None = None, _allow_omitted_response: bool = False) -> dict:
     """Run a restricted leaf through explicit admission and retain its original authority."""
     started = time.monotonic()
@@ -672,7 +577,7 @@ def run_input(state: State, project_id: str, source: Path, timeout: int | None =
     mode = agent_backends.scoped_mode(mode, external_artifacts=external_artifacts, repo_view=repo_view)
     prepared, document = _admit_input(state, project_id, source, backend=backend, model=model, effort=effort,
                                       reason=reason, mode=mode, codex_config=codex_config,
-                                      use_project_bindings=use_project_bindings, routing_profile=routing_profile,
+                                      use_project_bindings=use_project_bindings,
                                       allow_provider_switch=allow_provider_switch,
                                       binding_override=binding_override, input_digest=input_digest,
                                       _fixed_check_proof=_fixed_check_proof)
@@ -692,9 +597,6 @@ def run_input(state: State, project_id: str, source: Path, timeout: int | None =
         document["timeout_sources"] = dict(timeout_sources)
     if expected_revision is not None and document['project_revision'] != expected_revision:
         raise ValueError('Project revision changed before the workflow leaf was admitted')
-    if expected_workspace is not None and document["policy"].get("workspace") != expected_workspace:
-        raise ValueError("Registered checkout changed before the workflow leaf was admitted")
-    evidence_files = _admit_readonly_evidence(state, document, readonly_evidence)
     agent_backends.attach_inference_routing(document, mode=mode, codex_config=codex_config, for_receipt=True)
     observe_direct_child_start = (run_id is not None and not supervised and mode == 'text-only'
                                   and prepared['request']['input_origin'] == 'workflow-port')
@@ -703,7 +605,7 @@ def run_input(state: State, project_id: str, source: Path, timeout: int | None =
         stop_requested=stop_requested, remaining=remaining, record_lifecycle=record_lifecycle, deadline=deadline,
         cancel_before_launch=cancel_before_launch,
         observe_direct_child_start=observe_direct_child_start, inactivity_timeout=inactivity_timeout,
-        readonly_evidence_files=evidence_files, on_progress=on_progress,
+        on_progress=on_progress,
         external_artifacts=external_artifacts, repo_view=repo_view,
         **({'allow_omitted_response': True} if _allow_omitted_response else {}))
 
@@ -740,7 +642,7 @@ def run_workspace(state: State, project_id: str, source: Path, cwd: Path, author
 def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, result_schema, env,
                   codex_bin, supervised, workspace=None, stop_requested=None, remaining=None,
                   record_lifecycle=False, deadline=None, cancel_before_launch=False, observe_direct_child_start=False,
-                  allow_omitted_response=False, inactivity_timeout=None, readonly_evidence_files=(), on_progress=None,
+                  allow_omitted_response=False, inactivity_timeout=None, on_progress=None,
                   external_artifacts=None, repo_view=None):
     """One immutable snapshot, MCP lifecycle and native invocation evidence owner."""
     run_id = document.get("id") or uuid.uuid4().hex
@@ -794,9 +696,11 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
         scope = None
         native_audit = None
         if mode in ("task-mcp", "workspace-task-mcp"):
+            adapter = agent_backends.for_binding(document["binding"])
             scope = task_mcp.freeze(
                 saved, run_id, output.with_name(run_id + ".scope.json"), reference_input=True,
                 external_artifacts=external_artifacts or None, repo_view=repo_view,
+                max_response_bytes=adapter.max_task_mcp_response_bytes(),
             )
             scope.update({k: document[k] for k in ("scope_grant_sha256", "wall_grant_sha256", "native_input_sha256")
                           if k in document})
@@ -814,12 +718,7 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
         document["status"] = "running"
         _store(state, document)
         working = workspace if workspace is not None else output.with_name(run_id + ".cwd")
-        if mode == "readonly-tools":
-            scope = document["policy"]["workspace"]
-            working = Path(scope["path"])
-            if working.resolve(strict=True) != working or agent_sources.directory_identity(working) != scope["identity"]:
-                raise ValueError("Registered checkout changed before the read-only Agent started")
-        elif workspace is None:
+        if workspace is None:
             working.mkdir(mode=0o700)
         active()
         if record_lifecycle:
@@ -836,8 +735,6 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
             invoke_kwargs['observe_direct_child_start'] = True
         if allow_omitted_response:
             invoke_kwargs['allow_omitted_response'] = True
-        if readonly_evidence_files:
-            invoke_kwargs['readonly_evidence_files'] = readonly_evidence_files
         if deadline is not None:
             left = wall_remaining()
             if left <= 0:

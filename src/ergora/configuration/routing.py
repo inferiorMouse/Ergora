@@ -1,4 +1,4 @@
-"""Multi-agent backend & model routing profiles, previews, and atomic switching."""
+"""Multi-agent backend & model routing matrix, previews, and atomic switching."""
 
 from __future__ import annotations
 
@@ -13,15 +13,6 @@ import ergora.configuration.projects as projects
 from ergora.configuration import catalog as components
 from ergora.configuration import role_contracts
 from ergora.storage.state import State
-
-_NON_EXECUTION_ROLES: tuple[str, ...] = (
-    "inspector",
-    "planner",
-    "reviewer",
-    "experiment-planner",
-    "performance-analyst",
-    "kernel-tuner",
-)
 
 _ALL_AGENT_ROLES: tuple[str, ...] = tuple(
     role
@@ -85,116 +76,9 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
 }
 
 
-_PRESERVED_SAME_TOOL_FIELDS: tuple[str, ...] = ("sandbox", "executable")
-
-
-def _profile_roles(
-    research_binding: dict[str, Any],
-    execution_binding: dict[str, Any],
-    review_binding: dict[str, Any],
-) -> dict[str, dict[str, Any]]:
-    roles: dict[str, dict[str, Any]] = {role: deepcopy(research_binding) for role in _NON_EXECUTION_ROLES}
-    roles["reviewer"] = deepcopy(review_binding)
-    roles["implementer"] = deepcopy(execution_binding)
-    return roles
-
-
-def _preserve_operational_fields(resolved_current: dict[str, Any], target: dict[str, Any]) -> dict[str, Any]:
-    merged = deepcopy(target)
-    if resolved_current.get("source", {}).get("kind") != "project":
-        return merged
-    current = resolved_current["binding"]
-    if current.get("tool") == merged.get("tool"):
-        for field in _PRESERVED_SAME_TOOL_FIELDS:
-            if field in current and field not in merged:
-                merged[field] = deepcopy(current[field])
-    return merged
-
-
-_RAW_PROFILES: tuple[dict[str, Any], ...] = (
-    {
-        "id": "hybrid-gemini-codex",
-        "title": "Hybrid: Gemini Research/Review + Codex Execution",
-        "title_zh": "混合架构：Gemini 调研/规划/审查 + Codex 执行（推荐）",
-        "recommended": True,
-        "description": (
-            "Uses antigravity-cli (Gemini) for research, planning, review, and analysis roles, "
-            "and codex (GPT) for implementer execution."
-        ),
-        "description_zh": "调研、规划、审查与分析角色使用 antigravity-cli（Gemini），代码实现角色使用 codex（GPT）。",
-        "roles": _profile_roles(
-            {"tool": "antigravity-cli", "model": _DEFAULT_ANTIGRAVITY_MODEL, "effort": "xhigh"},
-            {"tool": "codex", "reasoning_effort": "max"},
-            {"tool": "antigravity-cli", "model": _DEFAULT_ANTIGRAVITY_MODEL, "effort": "xhigh"},
-        ),
-    },
-    {
-        "id": "hybrid-claude-codex",
-        "title": "Hybrid: Claude Research/Review + Codex Execution",
-        "title_zh": "混合架构：Claude 调研/规划/审查 + Codex 执行",
-        "recommended": False,
-        "description": (
-            "Uses claude-code (Claude) for research, planning, review, and analysis roles, "
-            "and codex (GPT) for implementer execution."
-        ),
-        "description_zh": "调研、规划、审查与分析角色使用 claude-code（Claude），代码实现角色使用 codex（GPT）。",
-        "roles": _profile_roles(
-            {"tool": "claude-code", "effort": "max"},
-            {"tool": "codex", "reasoning_effort": "max"},
-            {"tool": "claude-code", "effort": "xhigh"},
-        ),
-    },
-    {
-        "id": "all-gemini",
-        "title": "All Gemini (Antigravity CLI)",
-        "title_zh": "全角色 Gemini（Antigravity CLI）",
-        "recommended": False,
-        "description": "Assigns antigravity-cli to every specialist and implementation role.",
-        "description_zh": "全部专家与实现角色统一绑定到 antigravity-cli（Gemini）。",
-        "roles": _profile_roles(
-            {"tool": "antigravity-cli", "model": _DEFAULT_ANTIGRAVITY_MODEL, "effort": "xhigh"},
-            {"tool": "antigravity-cli", "model": _DEFAULT_ANTIGRAVITY_MODEL, "effort": "xhigh"},
-            {"tool": "antigravity-cli", "model": _DEFAULT_ANTIGRAVITY_MODEL, "effort": "xhigh"},
-        ),
-    },
-    {
-        "id": "all-claude",
-        "title": "All Claude (Claude Code)",
-        "title_zh": "全角色 Claude（Claude Code）",
-        "recommended": False,
-        "description": "Assigns claude-code to every specialist and implementation role.",
-        "description_zh": "全部专家与实现角色统一绑定到 claude-code（Claude）。",
-        "roles": _profile_roles(
-            {"tool": "claude-code", "effort": "max"},
-            {"tool": "claude-code", "effort": "max"},
-            {"tool": "claude-code", "effort": "xhigh"},
-        ),
-    },
-    {
-        "id": "all-codex",
-        "title": "All Codex (GPT)",
-        "title_zh": "全角色 Codex（GPT）",
-        "recommended": False,
-        "description": "Assigns codex to every specialist and implementation role.",
-        "description_zh": "全部专家与实现角色统一绑定到 codex（GPT）。",
-        "roles": _profile_roles(
-            {"tool": "codex", "reasoning_effort": "max"},
-            {"tool": "codex", "reasoning_effort": "max"},
-            {"tool": "codex", "reasoning_effort": "xhigh"},
-        ),
-    },
-)
-
-_PROFILES_BY_ID: dict[str, dict[str, Any]] = {item["id"]: item for item in _RAW_PROFILES}
-
-
-def routing_profiles() -> dict[str, Any]:
-    """Return isolated copies of built-in multi-agent routing profiles and model suggestions."""
-    return {
-        "schema_version": 1,
-        "profiles": deepcopy(list(_RAW_PROFILES)),
-        "model_catalog": deepcopy(MODEL_CATALOG),
-    }
+def model_catalog() -> dict[str, dict[str, Any]]:
+    """Return an isolated copy of backend model and effort suggestions."""
+    return deepcopy(MODEL_CATALOG)
 
 
 def _template_role_index() -> dict[str, list[str]]:
@@ -283,26 +167,6 @@ def _apply_tool_overrides(
     return updated
 
 
-def profile_bindings(
-    profile_id: str,
-    *,
-    template: str | None = None,
-    tool_models: dict[str, str] | None = None,
-    tool_efforts: dict[str, str] | None = None,
-) -> dict[str, dict[str, Any]]:
-    """Expand a built-in routing profile into validated per-role bindings."""
-    if profile_id not in _PROFILES_BY_ID:
-        raise ValueError(f"Unknown routing profile: {profile_id!r}; choices: {sorted(_PROFILES_BY_ID)}")
-    selected_roles = template_roles(template)
-    raw = _PROFILES_BY_ID[profile_id]["roles"]
-    resolved: dict[str, dict[str, Any]] = {}
-    for role in selected_roles:
-        binding = _apply_tool_overrides(raw[role], tool_models=tool_models, tool_efforts=tool_efforts)
-        layer_bindings.validate_agent_binding(role, binding)
-        resolved[role] = binding
-    return resolved
-
-
 def role_matrix(state: State, project_id: str, *, template: str | None = None) -> dict[str, Any]:
     """Return the project's current per-role backend/model matrix for CLI, TUI, and Web Console."""
     project = state.project(project_id)
@@ -332,7 +196,6 @@ def role_matrix(state: State, project_id: str, *, template: str | None = None) -
         "template": template,
         "templates": list(role_contracts.TEMPLATES),
         "roles": rows,
-        "profiles": deepcopy(list(_RAW_PROFILES)),
         "model_catalog": deepcopy(MODEL_CATALOG),
     }
 
@@ -370,7 +233,6 @@ class RoleSwitchRequest:
     """Validated inputs for previewing an atomic multi-role binding update."""
 
     expected_revision: int
-    profile: str | None = None
     template: str | None = None
     bindings: dict[str, dict[str, Any]] | None = None
     tool_models: dict[str, str] | None = None
@@ -385,7 +247,6 @@ class LeafBindingRequest:
     model: str | None = None
     effort: str | None = None
     use_project_bindings: bool = False
-    routing_profile: str | None = None
     binding_override: dict[str, Any] | None = None
 
 
@@ -416,18 +277,6 @@ def _validate_explicit_role_bindings(
 def _resolve_requested_roles(project: dict[str, Any], request: RoleSwitchRequest) -> dict[str, dict[str, Any]]:
     allowed_roles = set(template_roles(request.template)) if request.template is not None else None
     resolved: dict[str, dict[str, Any]] = {}
-    if request.profile is not None:
-        profile_map = profile_bindings(
-            request.profile,
-            template=request.template,
-            tool_models=request.tool_models,
-            tool_efforts=request.tool_efforts,
-        )
-        for role, target in profile_map.items():
-            resolved_current = components.resolve_binding(project, role)
-            merged = _preserve_operational_fields(resolved_current, target)
-            layer_bindings.validate_agent_binding(role, merged)
-            resolved[role] = merged
     if request.bindings is not None:
         resolved.update(
             _validate_explicit_role_bindings(
@@ -447,7 +296,7 @@ def _resolve_requested_roles(project: dict[str, Any], request: RoleSwitchRequest
             layer_bindings.validate_agent_binding(role, updated)
             resolved[role] = updated
     if not resolved:
-        raise ValueError("Provide a routing profile, explicit role bindings, or tool overrides to preview")
+        raise ValueError("Provide explicit role bindings or tool overrides to preview")
     return resolved
 
 
@@ -475,7 +324,6 @@ def preview_role_bindings(state: State, project_id: str, request: RoleSwitchRequ
         "schema_version": 1,
         "project": {key: project[key] for key in ("id", "revision")},
         "expected_revision": request.expected_revision,
-        "profile": request.profile,
         "template": request.template,
         "changes": changes,
         "resolved_bindings": ordered_resolved,
@@ -522,16 +370,8 @@ def resolve_leaf_binding(
     request: LeafBindingRequest,
 ) -> tuple[dict[str, Any], str]:
     """Resolve one composition leaf's effective binding and explicit source label."""
-    selectors = sum(
-        bool(flag)
-        for flag in (
-            request.binding_override is not None,
-            request.use_project_bindings,
-            request.routing_profile is not None,
-        )
-    )
-    if selectors > 1:
-        raise ValueError("Choose at most one of binding_override, use_project_bindings, or routing_profile")
+    if request.binding_override is not None and request.use_project_bindings:
+        raise ValueError("Choose at most one of binding_override or use_project_bindings")
     if request.binding_override is not None and (
         request.backend is not None or request.model is not None or request.effort is not None
     ):
@@ -540,11 +380,7 @@ def resolve_leaf_binding(
     role = leaf["role"]
     if request.binding_override is not None:
         return deepcopy(request.binding_override), "binding-override"
-    if request.routing_profile is not None:
-        resolved_current = components.resolve_binding(project, role)
-        base = _preserve_operational_fields(resolved_current, profile_bindings(request.routing_profile)[role])
-        source = f"routing-profile:{request.routing_profile}"
-    elif request.use_project_bindings:
+    if request.use_project_bindings:
         base = deepcopy(components.resolve_binding(project, role)["binding"])
         source = f"project-binding:{role}"
     else:

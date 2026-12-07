@@ -60,7 +60,7 @@ Ergora 抽取了**唯一的无环底层原件核验器**，位于 `_checkpoints`
 
 ### 2. 用结构化能力谓词替代硬编码白名单
 
-在 `--owner-receipts` 中写死 `if preset == "training-optimization-specialists"`，会在第二个合规工作流（如 `engineering-review-orthogonal`）需要属主回执时立刻失灵；而把写死 1 个改成写死 2 个只是拖延问题。
+在 `--owner-receipts` 中写死 `if preset == "training-optimization"`，会在第二个合规工作流（如 `engineering-review`）需要属主回执时立刻失灵；而把写死 1 个改成写死 2 个只是拖延问题。
 
 Ergora 改为基于冻结清单与运行契约的**结构化能力谓词**进行准入：
 

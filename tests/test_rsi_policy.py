@@ -498,10 +498,10 @@ def test_observer_authenticates_combined_task_scope_above_inline_limit(tmp_path)
               "resource_id": "input", "path": "input", "uri": "input"}
     for uri in ("first", "second"):
         files[uri] = {"content_base64": base64.b64encode(raw).decode(), "size": len(raw), "sha256": sha, "sources": [{**source, "uri": uri}]}
-    for n in range(3):
-        uri = f"part-{n}"
+    for n in range(60):
+        uri = f"part-{n:02d}"
         files[uri] = {"content_base64": "", "size": 0, "sha256": hashlib.sha256(b"").hexdigest(),
-                      "sources": [{**source, "uri": uri}] * 685}
+                      "sources": [{**source, "uri": uri}] * 34}
     inventory = {uri: {k: v[k] for k in ("sha256", "size", "sources")} for uri, v in files.items()}
     path, audit = runs / (attempt + ".scope.json"), runs / (attempt + ".mcp-native.jsonl")
     def verify(doc, tools):
@@ -514,7 +514,9 @@ def test_observer_authenticates_combined_task_scope_above_inline_limit(tmp_path)
         native = {"scope": {"path": str(path), "sha256": sha},
                   "native": mcp.native_receipt(audit.read_bytes(), audit, sha, expected_tools=doc["tools"])}
         audit.write_text(listed(tools))
-        observer_input._verify_workspace_mcp(state, native, prepared, leaf, attempt, inventory)
+        observer_input._verify_workspace_mcp(
+            state, {"task_mcp": native, "binding": {"tool": "codex"}}, prepared, leaf, attempt, inventory,
+        )
     assert 16_000_000 < len(json.dumps(scope).encode()) < 16_262_144
     verify(scope, scope["tools"])
     files.clear()
@@ -578,7 +580,7 @@ def test_distill_completed_benchmark_from_original_job_and_review(base, monkeypa
         grant["min_relative_improvement"] = .01
         grant["request"].update(executable_sha256=hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest(),
                                 isolation="isolated_env", trusted_host_command=True)
-    config = {"project": "demo", "workflow": "training-optimization-specialists", "goal": "Compare paired samples",
+    config = {"project": "demo", "workflow": "training-optimization", "goal": "Compare paired samples",
               "auto_accept": True, "specialist_groups": ["parallel-memory"], "budget": {"max_rounds": 2},
               "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "max",
                           "allow_provider_switch": True, "backend_reason": "Offline benchmark fixture"},

@@ -149,7 +149,7 @@ def test_committed_terminal_demo_svgs_are_safe_non_overlapping_and_accurate():
     assert "workflow verify-manifest" in gates_svg and "execution_authorized: false" in gates_svg
 
     routing_svg = (DEMOS_DIR / "role-model-routing.svg").read_text(encoding="utf-8")
-    assert "hybrid-gemini-codex" in routing_svg
+    assert "bind-roles" in routing_svg
     assert "preview_sha256" in routing_svg
     assert "antigravity-cli" in routing_svg
     assert "reasoning_effort=max" in routing_svg

@@ -24,7 +24,7 @@ from ergora.storage.state import State
 
 HARD = "leaf_timeout_seconds"
 IDLE = "inactivity_timeout_seconds"
-REVIEW = "engineering-review-orthogonal"
+REVIEW = "engineering-review"
 ROOT_ID = "ergora-orthogonal-review"
 
 
@@ -68,7 +68,7 @@ def test_defaults_bind_to_actual_installed_workflow(state, tmp_path):
     run = engine.start_run(state, raw_config=_config(ROOT_ID), options=engine.StartOptions(auto_advance=False))
     assert run["workflow"]["version"] == "2.0.0"
     assert run["config"]["budget"]["wall_seconds"] == 1800
-    assert run["admission"]["resolved_timeouts"]["root/custom"] == _pair(None, "global_defaults", 600, "global_defaults")
+    assert run["admission"]["resolved_timeouts"]["root/custom"] == _pair(None, "global_defaults", 1200, "global_defaults")
 
 
 def test_nested_template_and_fieldwise_profile_inheritance(state, tmp_path):
@@ -82,7 +82,7 @@ def test_nested_template_and_fieldwise_profile_inheritance(state, tmp_path):
     options = engine.StartOptions(auto_advance=False)
     nested = "root/review/correctness"
     implicit = engine.start_run(state, raw_config=cfg, options=options)["admission"]["resolved_timeouts"]
-    assert implicit["root/standalone"] == _pair(None, "global_defaults", 600, "global_defaults")
+    assert implicit["root/standalone"] == _pair(None, "global_defaults", 1200, "global_defaults")
     assert implicit[nested] == _pair(3600, "workflow_defaults['root/review']", 1200, "workflow_defaults['root/review']")
 
     # An explicit value equal to a default still belongs to the operator after YAML/profile round trips.

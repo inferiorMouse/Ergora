@@ -32,7 +32,7 @@ from ergora.storage.state import State, file_lock, resolve_home
 
 RESULT_LIMIT = 8_388_608
 _RECEIPT_LIMIT = 10_000_000
-_GRAPH_MODES = {'enum': ['text-only', 'readonly-tools']}
+_GRAPH_MODES = {'enum': ['text-only']}
 _TERMINAL_STATUSES = ('succeeded', 'failed', 'cancelled', 'timed_out')
 _VERIFICATION_NODES = ('verify-evidence', 'verify-fixed-check')
 _RECOVERY_FIELDS = ('project', 'project_revision', 'root', 'manifest_digest', 'inputs', 'timeout', 'max_prompt_bytes')
@@ -323,17 +323,11 @@ def _leaf_mode(path, bindings, default):
     return (bindings or {}).get(path, {}).get("mode", default)
 
 
-def _uses_workspace(bindings, default):
-    return default == "readonly-tools" or any(spec.get("mode") == "readonly-tools" for spec in (bindings or {}).values())
-
-
 def _matches_leaf_policy(original, node, receipt):
     policy = original.get('policy')
     return (original.get('role') == node['role']
             and original.get('binding') == _expected_leaf_binding(node, receipt.get('leaf_bindings'))
-            and isinstance(policy, dict) and policy.get('mode') == _leaf_mode(node['path'], receipt.get('leaf_bindings'), receipt.get('mode', 'text-only'))
-            and (policy['mode'] != 'readonly-tools'
-                 or agent_sources.encode(policy.get('workspace')) == agent_sources.encode(receipt['workspace'])))
+            and isinstance(policy, dict) and policy.get('mode') == _leaf_mode(node['path'], receipt.get('leaf_bindings'), receipt.get('mode', 'text-only')))
 
 
 def _matches_original_leaf(observed, attempt, node, receipt):
@@ -703,8 +697,6 @@ class _GraphRun:
         except BaseException:
             attempt['status'] = 'not_dispatched'
             raise
-        if mode == 'readonly-tools':
-            options['expected_workspace'] = self.receipt['workspace']
         self.leaf_started[run_id] = (time.monotonic(), request['prompt_bytes'])
         invoke = partial(runs.run_input, self.state, self.project['id'], source, self.receipt['timeout'],
             mode=mode,
@@ -1509,7 +1501,6 @@ class RoundOptions:
 
     backend_overrides: object = None
     use_project_bindings: bool = False
-    routing_profile: str | None = None
     allow_provider_switch: bool = False
     backend_reason: str | None = None
 
@@ -1543,17 +1534,14 @@ def _select_graph_leaf_binding(project, leaf, overrides, routing: RoundOptions):
     route = routing.leaf_routes.get(path, {})
     return model_routing.resolve_leaf_binding(project, leaf, model_routing.LeafBindingRequest(
         backend=route.get("backend"), model=route.get("model"), effort=route.get("effort"),
-        use_project_bindings=route.get("use_project_bindings", routing.use_project_bindings),
-        routing_profile=route.get("routing_profile", routing.routing_profile)))
+        use_project_bindings=route.get("use_project_bindings", routing.use_project_bindings)))
 
 
 def _resolve_graph_leaf_bindings(composition, project, routing: RoundOptions):
     leaves = {item['path']: item for item in composition['instances'] if item['kind'] == 'agent'}
     overrides = _validate_graph_overrides(routing.backend_overrides, leaves)
-    if not (overrides or routing.use_project_bindings or routing.routing_profile or routing.allow_provider_switch):
+    if not (overrides or routing.use_project_bindings or routing.allow_provider_switch):
         return None
-    if routing.use_project_bindings and routing.routing_profile is not None:
-        raise ValueError('Choose either use_project_bindings or routing_profile for a workflow graph')
     reason = routing.backend_reason.strip() if isinstance(routing.backend_reason, str) else ''
     if routing.allow_provider_switch and not reason:
         raise ValueError('Provider switch requires an explicit non-empty backend reason')
@@ -1590,10 +1578,6 @@ def _graph_inputs(composition, inputs, max_prompt_bytes, *, recoverable=False, l
                 'Recoverable graphs support only Agent, Workflow, all-join, choose-agent and the fixed-check review gate')
         if any(node['kind'] == 'verify-fixed-check' for node in composition['instances']):
             fixed_check_review(composition)
-    if _uses_workspace(leaf_bindings, mode):
-        fixed_check = next((node for node in composition['instances'] if node['kind'] == 'verify-fixed-check'), None)
-        if fixed_check is not None:
-            raise RouteBlocked(fixed_check['path'], 'Fixed-check review graphs require text-only mode')
     for leaf in (item for item in composition['instances'] if item['kind'] == 'agent'):
         if any(leaf['permissions'][name] for name in ('write', 'shell', 'network')):
             raise RouteBlocked(leaf['path'], 'Standalone workflow requires a read-only leaf')
@@ -1643,13 +1627,11 @@ def _preflight_leaves(leaf_inputs, inputs, codex_config, context=None, *, mode='
             raise RouteBlocked(path, str(error)) from error
 
 
-def _check_consultation_mode(packaging_consultation, fixed_follow_up, mode):
+def _check_consultation_mode(packaging_consultation, fixed_follow_up):
     if type(packaging_consultation) is not bool:
         raise ValueError('packaging_consultation must be a boolean')
     if packaging_consultation and fixed_follow_up is not None:
         raise ValueError('Select either the packaging consultation or a pinned fixed review')
-    if mode == 'readonly-tools' and (packaging_consultation or fixed_follow_up is not None):
-        raise ValueError('Packaging consultation and pinned fixed reviews require text-only mode')
 
 
 def preflight_graph(composition, inputs, max_prompt_bytes, *, manifest_digest=None, recoverable=False,
@@ -1660,7 +1642,7 @@ def preflight_graph(composition, inputs, max_prompt_bytes, *, manifest_digest=No
         _check_route_pause(composition, pause_before_route, recoverable)
     encoded = _graph_inputs(composition, inputs, max_prompt_bytes, recoverable=recoverable, leaf_bindings=leaf_bindings,
                             mode=mode)
-    _check_consultation_mode(packaging_consultation, fixed_follow_up, 'readonly-tools' if _uses_workspace(leaf_bindings, mode) else mode)
+    _check_consultation_mode(packaging_consultation, fixed_follow_up)
     selected_packaging = packaging.binding(composition, inputs, pause_before_route) if packaging_consultation else None
     _verify_sources(composition, inputs)
     fixed = None
@@ -1774,7 +1756,6 @@ class BoundRoundOptions:
     bindings: list[dict]
     concurrency: int
     tool_bindings: dict = field(default_factory=dict)
-    workspace: dict | None = None
     resolved_timeouts: dict = field(default_factory=dict)
     encoded_inputs: bytes = b""
     fixed_review: dict | None = None
@@ -1810,9 +1791,7 @@ def bind_round_options(composition, inputs, options: RoundOptions, *, native: tu
         tools = workflow_tools.admit_tools(state, project, composition, inputs, options.allowed_tools,
                                           review_packet=options.review_packet, include_request=True)
         routes, pins = _autopilot_bindings(project, leaves, options)
-        workspace = runs.readonly_tools_workspace(project) if (
-            "readonly-tools" in options.modes.values() or any(row["mode"] == "readonly-tools" for row in routes)) else None
-        return BoundRoundOptions(routes, cap, tools, workspace, options.resolved_timeouts, leaf_bindings=pins)
+        return BoundRoundOptions(routes, cap, tools, options.resolved_timeouts, leaf_bindings=pins)
     if options.route != "standalone":
         raise ValueError(f"Unknown round execution route: {options.route}")
     graph_options(options.max_prompt_bytes, options.timeout, recoverable=options.recoverable, codex_config=options.codex_config)
@@ -1821,12 +1800,11 @@ def bind_round_options(composition, inputs, options: RoundOptions, *, native: tu
         manifest_digest=options.manifest_digest, recoverable=options.recoverable, pause_before_route=options.pause_before_route,
         codex_config=options.codex_config, packaging_consultation=options.packaging_consultation,
         fixed_follow_up=options.fixed_follow_up, leaf_bindings=bindings, mode=options.mode)
-    workspace = runs.readonly_tools_workspace(project) if _uses_workspace(bindings, options.mode) else None
     tools = workflow_tools.admit_tools(state, project, composition, inputs, options.allowed_tools)
     rows = [{"instance": node["path"], "role": node["role"], "mode": _leaf_mode(node["path"], bindings, options.mode),
              **{k: v for k, v in _expected_leaf_binding(node, bindings).items()
                 if k in ("tool", "model", "effort", "reasoning_effort")}} for node in leaves if node["kind"] == "agent"]
-    return BoundRoundOptions(rows, cap, tools, workspace, encoded_inputs=encoded, fixed_review=fixed, receipt_options=receipt)
+    return BoundRoundOptions(rows, cap, tools, encoded_inputs=encoded, fixed_review=fixed, receipt_options=receipt)
 
 
 def _execute_graph(run):
@@ -1905,7 +1883,7 @@ def run_graph(state: State, project_id: str, manifest: Path, manifest_digest: st
               max_prompt_bytes: int, timeout: int, *, codex_config: Path | None = None, stop_requested=None,
               recoverable=False, pause_before_route: str | None = None, fixed_follow_up: PinnedFixedReview | None = None,
               packaging_consultation=False, backend_overrides: dict | None = None,
-              use_project_bindings: bool = False, routing_profile: str | None = None,
+              use_project_bindings: bool = False,
               allow_provider_switch: bool = False, backend_reason: str | None = None, allowed_tools=(),
               mode: str = 'text-only') -> dict:
     """Run a bounded, dependency-ready read-only graph with no resubmission through this entry."""
@@ -1913,7 +1891,7 @@ def run_graph(state: State, project_id: str, manifest: Path, manifest_digest: st
                       codex_config=codex_config, stop_requested=stop_requested, recoverable=recoverable,
                       pause_before_route=pause_before_route, fixed_follow_up=fixed_follow_up,
                       packaging_consultation=packaging_consultation, backend_overrides=backend_overrides,
-                      use_project_bindings=use_project_bindings, routing_profile=routing_profile,
+                      use_project_bindings=use_project_bindings,
                       allow_provider_switch=allow_provider_switch, backend_reason=backend_reason,
                       allowed_tools=allowed_tools, mode=mode)
 
@@ -1921,7 +1899,7 @@ def run_graph(state: State, project_id: str, manifest: Path, manifest_digest: st
 def _run_graph(state, project_id, manifest, manifest_digest, inputs, directory, max_prompt_bytes, timeout, *,
                codex_config=None, stop_requested=None, recoverable=False, pause_before_route=None,
                fixed_follow_up=None, follow_up_parent=None, packaging_consultation=False,
-               backend_overrides=None, use_project_bindings=False, routing_profile=None,
+               backend_overrides=None, use_project_bindings=False,
                allow_provider_switch=False, backend_reason=None, allowed_tools=(), mode='text-only'):
     graph_options(max_prompt_bytes, timeout, recoverable=recoverable, codex_config=codex_config)
     deadline = time.monotonic() + timeout
@@ -1953,12 +1931,10 @@ def _run_graph(state, project_id, manifest, manifest_digest, inputs, directory, 
     bound = bind_round_options(composition, inputs, RoundOptions("standalone", max_prompt_bytes, mode=mode,
         timeout=timeout, manifest_digest=manifest_digest, recoverable=recoverable, pause_before_route=pause_before_route,
         codex_config=codex_config, packaging_consultation=packaging_consultation, fixed_follow_up=fixed_follow_up,
-        backend_overrides=backend_overrides, use_project_bindings=use_project_bindings, routing_profile=routing_profile,
+        backend_overrides=backend_overrides, use_project_bindings=use_project_bindings,
         allow_provider_switch=allow_provider_switch, backend_reason=backend_reason, allowed_tools=tuple(allowed_tools or ())),
         native=(state, project))
     encoded_inputs, fixed_review, options = bound.encoded_inputs, bound.fixed_review, bound.receipt_options
-    if bound.workspace is not None:
-        options['workspace'] = bound.workspace
     if fixed_review is not None:
         inputs = json.loads(encoded_inputs)
     directory = directory.expanduser().absolute()
@@ -2063,8 +2039,6 @@ def resume_graph(home: Path | None, project_id: str, directory: Path, manifest_d
             _check_route_pause(composition, receipt['pause_before_route'], True)
         _graph_inputs(composition, inputs, receipt['max_prompt_bytes'], recoverable=True,
                       leaf_bindings=receipt.get('leaf_bindings'), mode=receipt.get('mode', 'text-only'))
-        if 'workspace' in receipt and runs.readonly_tools_workspace(project) != receipt['workspace']:
-            raise agent_sources.ArtifactIdentityError('Registered workspace differs from the original graph authority')
         if ('packaging_consultation' in receipt and receipt['packaging_consultation']
                 != packaging.binding(composition, inputs, receipt['pause_before_route'], admit=False)):
             raise ValueError('Saved packaging consultation differs from its original selection')
@@ -2317,15 +2291,8 @@ def _read_graph_receipt(project, directory, manifest_digest):
         raise ValueError('Graph receipt differs from the selected project or manifest digest')
     mode = receipt.get('mode', 'text-only')
     contracts.validate(mode, _GRAPH_MODES, 'Receipt standalone graph mode')
-    if _uses_workspace(receipt.get('leaf_bindings'), mode):
-        workspace = receipt.get('workspace')
-        if (not isinstance(workspace, dict) or workspace.keys() != {'path', 'identity'}
-                or not isinstance(workspace['path'], str) or not Path(workspace['path']).is_absolute()
-                or not isinstance(workspace['identity'], list) or len(workspace['identity']) != 2
-                or any(type(value) is not int or value < 0 for value in workspace['identity'])):
-            raise ValueError('Read-only tools graph receipt requires its original workspace identity')
-    elif 'workspace' in receipt:
-        raise ValueError('Only read-only tools graph receipts bind a workspace')
+    if 'workspace' in receipt:
+        raise ValueError('Standalone graph receipts do not bind a live workspace')
     return raw, receipt
 
 
@@ -2849,7 +2816,6 @@ def inspect_graph(state: State, project: str, directory: Path, manifest_digest: 
             'project_revision': receipt['project_revision'], 'root': receipt['root'], 'manifest_digest': manifest_digest,
             'graph_receipt': {'directory': str(directory), 'sha256': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw),
                               'status': status, 'mode': receipt.get('mode', 'text-only'), 'input_ports': list(root['inputs']),
-                              **({'workspace': receipt['workspace']} if 'workspace' in receipt else {}),
                               'recorded_output_ports': list(outputs or {})},
             'ordering': {'agent_attempts': 'graph_receipt_reservation_order', 'verification_reads': 'graph_receipt_read_order',
                          'route_decisions': 'graph_receipt_decision_order', 'nodes': 'frozen_manifest_order'},

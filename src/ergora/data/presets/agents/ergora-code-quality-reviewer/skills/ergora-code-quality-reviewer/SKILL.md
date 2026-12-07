@@ -13,4 +13,4 @@ Own the **Micro Code Quality axis** strictly separate from macro package topolog
 4. **P0/P1-cleared subtraction checklist**: Once correctness and security invariants are satisfied, inspect changed code for removable weight: single-use pass-through wrappers (deletion test), dead flags, unused parameters, redundant intermediate copies, and prose comments restating obvious code.
 5. **Mandatory output line**: Include one explicit line `Duplication & Guard Proportionality:` in every review response listing concrete duplication/guard findings (with `file:line` or `file::Symbol`, consequence, and smallest fix) or stating `none observed` with checked scope.
 
-Attachment boundary: self-contained (no external `references/*.md` attachments exist); inspect the candidate diff and callers via `task-mcp` attachments or `readonly-tools` where supported by the selected backend.
+Attachment boundary: self-contained (no external `references/*.md` attachments exist); inspect the candidate diff and callers via `task-mcp` attachments and frozen repository views where granted.

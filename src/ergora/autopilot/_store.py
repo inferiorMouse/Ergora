@@ -61,6 +61,9 @@ MEASURED_ADOPTION_STATUS_UNAVAILABLE = "unavailable_requires_trusted_readback"
 _OWNER_RUN_VIEW = "autopilot-owner-run-view"
 MAX_SPILLED_EVIDENCE_BYTES = 16 * 1024 * 1024
 MAX_SPILLED_EVIDENCE_FILES = 64
+MAX_SPILLED_UPSTREAM_BYTES = 16 * 1024 * 1024
+MAX_EXTERNAL_ARTIFACTS = 32
+_UPSTREAM_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 
 @dataclass(frozen=True)
@@ -891,9 +894,118 @@ def freeze_repo_view(directory: Path, repo: Path, request: dict) -> dict:
     return {"commit": view["commit"], "sha256": canonical_sha256(view)}
 
 
-def leaf_read_grants(directory: Path, run: dict, leaf: dict) -> tuple[dict | None, dict | None]:
+def register_spilled_upstream(run_dir: Path, reference: dict[str, str], response: str) -> dict[str, Any]:
+    run_id = reference.get("run_id")
+    if not isinstance(run_id, str) or _UPSTREAM_RUN_ID_RE.fullmatch(run_id) is None:
+        raise ValueError(f"Invalid upstream run ID for spilled response: {run_id!r}")
+    raw = response.encode("utf-8")
+    size = len(raw)
+    if not 0 < size <= MAX_SPILLED_UPSTREAM_BYTES:
+        raise ValueError(f"Upstream response size {size} is outside the spilled artifact limit")
+    staging = run_dir / "artifacts"
+    staging.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "posix":
+        staging.chmod(0o700)
+    root = staging / "upstream"
+    root.mkdir(mode=0o700, exist_ok=True)
+    if os.name == "posix":
+        root.chmod(0o700)
+    locator = f"run-{run_id}.md"
+    target = root / locator
+    try:
+        write_atomic_bytes(target, raw, mode=0o400, exclusive=True)
+        target.chmod(0o400)
+    except FileExistsError:
+        existing = read_regular_bytes(target, max_bytes=MAX_SPILLED_UPSTREAM_BYTES, reject_symlink_ancestors=True)
+        if existing != raw or (os.name == "posix" and target.lstat().st_mode & 0o222):
+            raise ValueError(f"Spilled upstream artifact {locator} differs from verified response") from None
+    provenance = {
+        "instance": reference["instance"],
+        "run_id": run_id,
+        "result_sha256": reference["result_sha256"],
+    }
+    handle = LocalReadOnlyArtifactStore().register(
+        root,
+        locator,
+        block_table_dir=staging / "blocks",
+        media_type="text/markdown; charset=utf-8",
+        format_hint="markdown",
+        provenance=provenance,
+        sealed_readonly=True,
+    )
+    return {
+        **provenance,
+        "uri": f"upstream/{locator}",
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "size": size,
+        "handle": handle,
+    }
+
+
+def _check_spilled_upstream_item(item: Any, seen: set[str]) -> tuple[str, int, dict[str, Any]]:
+    if not isinstance(item, dict) or not isinstance(item.get("handle"), dict):
+        raise ValueError("Spilled upstream entry must contain a handle object")
+    instance, run_id, result_sha = item.get("instance"), item.get("run_id"), item.get("result_sha256")
+    size, handle = item.get("size"), item["handle"]
+    if not isinstance(instance, str) or instance in seen or not isinstance(run_id, str) or _UPSTREAM_RUN_ID_RE.fullmatch(run_id) is None:
+        raise ValueError("Spilled upstream artifact has duplicate or invalid producer identity")
+    seen.add(instance)
+    locator = f"run-{run_id}.md"
+    uri = f"upstream/{locator}"
+    provenance = {"instance": instance, "run_id": run_id, "result_sha256": result_sha}
+    if (
+        item.get("uri") != uri or type(size) is not int or not 0 < size <= MAX_SPILLED_UPSTREAM_BYTES
+        or handle.get("locator") != locator or handle.get("provenance") != provenance
+        or handle.get("sha256") != item.get("sha256") or handle.get("size_bytes") != size
+        or handle.get("sealed_readonly") is not True
+        or handle.get("media_type") != "text/markdown; charset=utf-8"
+        or handle.get("format_hint") != "markdown"
+    ):
+        raise ValueError("Spilled upstream artifact differs from its verified producer")
+    return uri, size, handle
+
+
+def verify_spilled_upstream_grants(
+    directory: Path, entries: list[dict[str, Any]] | None, *, verify: bool = False,
+) -> dict[str, dict[str, Any]]:
+    if not entries:
+        return {}
+    if not isinstance(entries, list) or len(entries) > MAX_EXTERNAL_ARTIFACTS:
+        raise ValueError("Spilled upstream list is malformed or exceeds capacity")
+    up_root, tables = directory / "artifacts/upstream", directory / "artifacts/blocks"
+    resources: dict[str, dict[str, Any]] = {}
+    seen: set[str] = set()
+    total_bytes = 0
+    for item in entries:
+        uri, size, handle = _check_spilled_upstream_item(item, seen)
+        if uri in resources:
+            raise ValueError("Spilled upstream artifact has duplicate producer URI")
+        total_bytes += size
+        if total_bytes > MAX_SPILLED_UPSTREAM_BYTES:
+            raise ValueError("Spilled upstream artifacts exceed maximum total byte limit")
+        if verify:
+            LocalReadOnlyArtifactStore().verify(handle, grant_root=up_root, block_table_dir=tables, verify_all_blocks=True)
+        resources[uri] = {"handle": handle, "grant_root": str(up_root), "block_table_dir": str(tables)}
+    return resources
+
+
+def leaf_read_grants(
+    directory: Path,
+    run: dict,
+    leaf: dict,
+    *,
+    spilled_upstream: list[dict[str, Any]] | None = None,
+    verify: bool = False,
+) -> tuple[dict | None, dict | None]:
     context = run["initial_context"]
-    external = external_context(directory, context, leaf=leaf)
+    external = external_context(directory, context, verify=verify, leaf=leaf)
+    if spilled_upstream:
+        upstream = verify_spilled_upstream_grants(directory, spilled_upstream, verify=verify)
+        if external.keys() & upstream.keys():
+            raise ValueError("Spilled upstream artifact URI collides with existing external artifact")
+        if len(external) + len(upstream) > MAX_EXTERNAL_ARTIFACTS:
+            raise ValueError(f"Combined external artifacts exceed {MAX_EXTERNAL_ARTIFACTS} handle limit")
+        external.update(upstream)
     view = None
     if "repo_view" in context and "workspace" in leaf["permissions"]["read"]:
         view = decode_record(read_regular_bytes(directory / "artifacts/repo-view.json",
@@ -1206,7 +1318,6 @@ def admission_report(
         "access": {
             "text-only": "frozen-prompt",
             "task-mcp": "frozen-resources",
-            "readonly-tools": "live-workspace",
         }[mode],
         "task_text_provided": bool(initial_context["task_text"]),
         "task_file": task_snapshot["source"] if task_snapshot else None,

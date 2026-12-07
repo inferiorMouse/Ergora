@@ -97,7 +97,7 @@ Ergora 优先匹配 `.exe`，并显式拒绝 Agent 与评价器的 `.cmd`/`.bat`
 ```powershell
 git init "$HOME\source\my-project"
 ergora project add my-project --repo "$HOME\source\my-project"
-ergora workflow install-preset engineering-review-orthogonal
+ergora workflow install-preset engineering-review
 ergora tools check my-project
 ergora ui web
 ```

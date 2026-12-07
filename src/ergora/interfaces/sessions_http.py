@@ -16,7 +16,7 @@ from ergora.storage.state import State
 class CompositionInputPayload(Payload):
     directory: str
     input_digest: str
-    mode: Literal["text-only", "task-mcp", "readonly-tools"] = "text-only"
+    mode: Literal["text-only", "task-mcp"] = "text-only"
     backend: str | None = None
     model: str | None = None
     reason: str | None = None

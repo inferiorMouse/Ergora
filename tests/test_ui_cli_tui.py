@@ -623,7 +623,7 @@ def multi_leaf_autopilot_run():
     return {
         "run_id": "0123456789abcdef",
         "project": "demo",
-        "workflow": {"preset": "training-optimization-specialists", "id": "review", "version": "1"},
+        "workflow": {"preset": "training-optimization", "id": "review", "version": "1"},
         "round": 1,
         "status": "awaiting_acceptance",
         "state_sha256": "f" * 64,
@@ -710,7 +710,7 @@ def test_autopilot_full_decision_id_and_human_mutation_output(multi_leaf_autopil
         "event": "decision_required", "details": {"decision_id": decision_id},
     })
     snapshot = {
-        "run_id": run["run_id"], "workflow": "training-optimization-specialists", "phase": run["status"],
+        "run_id": run["run_id"], "workflow": "training-optimization", "phase": run["status"],
         "round": 1, "max_rounds": 1, "mode": "text-only", "max_concurrency": 1, "completed_leaves": 12,
         "total_leaves": 12, "elapsed_seconds": 1.0, "pending_checkpoint": decision,
     }
@@ -745,14 +745,14 @@ def test_autopilot_init_valid_yaml_exclusive_output_and_no_state(tmp_path, capsy
     assert cli.main(prefix) == 0
     stdout = capsys.readouterr().out
     config = profiles.parse_config_bytes(stdout.encode(), ".yaml", require_goal=True)
-    assert config["workflow"] == "training-optimization-specialists"
+    assert config["workflow"] == "training-optimization"
 
     path = tmp_path / "starter.yaml"
-    command = [*prefix, "--workflow", "engineering-review-orthogonal", "--out", str(path)]
+    command = [*prefix, "--workflow", "engineering-review", "--out", str(path)]
     assert cli.main(command) == 0
     assert capsys.readouterr().out == ""
     created = path.read_bytes()
-    assert profiles.load_config_file(path, require_goal=True)["workflow"] == "engineering-review-orthogonal"
+    assert profiles.load_config_file(path, require_goal=True)["workflow"] == "engineering-review"
     assert cli.main(command) == 2
     assert "Refusing to overwrite existing config" in capsys.readouterr().err
     assert path.read_bytes() == created

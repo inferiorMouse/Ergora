@@ -19,7 +19,6 @@ from ergora.agents.backend_adapters.base import (
     Invocation,
     ProgressEvent,
     ProgressKind,
-    ReadonlyEvidenceFiles,
     TerminationReason,
 )
 from ergora.configuration import bindings as layer_bindings
@@ -305,7 +304,7 @@ class _StageTimingTracker:
     def __init__(self, backend: str, mode: str, progress: _LiveProgress | None = None, *,
                  task_tools: tuple[str, ...] | list[str] = ()) -> None:
         self._antigravity_tool_audit = (ReadonlyToolAudit(mode, task_tools)
-                                        if backend == "antigravity-cli" and mode in ("readonly-tools", "task-mcp") else None)
+                                        if backend == "antigravity-cli" and mode == "task-mcp" else None)
         self.progress = progress
         self.backend = backend
         self.mode = mode
@@ -923,7 +922,7 @@ def invoke(binding: dict, role: str, prompt: str, cwd: Path, output: Path, timeo
            deadline: float | None = None, on_start=None, observe_direct_child_start: bool = False,
            launch_prefix: list[str] | None = None, payload_executable: tuple[int, int] | None = None,
            allow_omitted_response: bool = False, inactivity_timeout: float | None = None,
-           readonly_evidence_files: ReadonlyEvidenceFiles = (), on_progress: Callable[[ProgressEvent], None] | None = None) -> dict:
+           on_progress: Callable[[ProgressEvent], None] | None = None) -> dict:
     """Invoke the selected backend. Live progress subscribers run synchronously and must return promptly."""
     validate_binding(role, binding, formal=bool(schema))
     backend = agent_backends.for_binding(binding, {"codex": {
@@ -933,7 +932,6 @@ def invoke(binding: dict, role: str, prompt: str, cwd: Path, output: Path, timeo
     else:
         backend.validate_session_configuration(session['configuration'], cwd)
     backend.check_mode(mode)
-    backend.check_readonly_evidence_files(mode, readonly_evidence_files)
     if (mode in ("task-mcp", "workspace-task-mcp")) != (task_mcp is not None):
         raise ValueError("Task MCP mode requires its explicit per-call server configuration")
     protocol = output.with_name(output.name + ".protocol")
@@ -941,8 +939,7 @@ def invoke(binding: dict, role: str, prompt: str, cwd: Path, output: Path, timeo
     (protocol / "prompt.txt").write_text(prompt, encoding="utf-8", newline="\n")
     if schema:
         (protocol / "schema.json").write_text(json.dumps(schema), encoding="utf-8", newline="\n")
-    request = Invocation(role, prompt, cwd, protocol, timeout, schema, mode, task_mcp, session,
-                         readonly_evidence_files=readonly_evidence_files)
+    request = Invocation(role, prompt, cwd, protocol, timeout, schema, mode, task_mcp, session)
     try:
         return _invoke_body(
             binding,
@@ -1035,7 +1032,7 @@ def _invoke_body(
         policy_stop = not operator_stopped and tracker.disallowed_tool_error is not None
         return bool(operator_stopped or policy_stop)
 
-    if binding["tool"] == "antigravity-cli" and mode in ("text-only", "readonly-tools", "task-mcp"):
+    if binding["tool"] == "antigravity-cli" and mode in ("text-only", "task-mcp"):
         run_kwargs["stop_requested"] = stop_disallowed_tool_activity
     elif stop_requested is not None:
         run_kwargs["stop_requested"] = stop_requested

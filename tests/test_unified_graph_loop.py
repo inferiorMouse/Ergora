@@ -540,7 +540,7 @@ print(json.dumps(row))
              "constraints": {"devices": "one"}, "unit": "samples/window",
              "diagnostic": {"model": "throughput_cap", "constraint": "devices", "source": canonical_sha256(provenance),
                  "timeout_seconds": 200}}
-    return {"workflow": "training-optimization-specialists", "project": "benchmark", "goal": "Improve sample rate",
+    return {"workflow": "training-optimization", "project": "benchmark", "goal": "Improve sample rate",
             "auto_accept": True, "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "max",
             "allow_provider_switch": True, "backend_reason": "Offline result-file measurement"},
             "budget": {"max_rounds": rounds, "wall_seconds": 900, "max_prompt_bytes": 65_536},

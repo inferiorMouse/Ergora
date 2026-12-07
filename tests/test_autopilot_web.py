@@ -382,7 +382,7 @@ def test_autopilot_checkpoint_decision_card_cas_and_acceptance(autopilot_console
     monkeypatch.setattr(invocation, "invoke", record_result)
     accept_run = engine.start_run(
         state,
-        raw_config={"project": "demo", "workflow": "engineering-review-orthogonal", "goal": "Final acceptance test"},
+        raw_config={"project": "demo", "workflow": "engineering-review", "goal": "Final acceptance test"},
     )
     assert accept_run["status"] == "awaiting_acceptance"
 
@@ -1312,7 +1312,7 @@ console.log(JSON.stringify({{
     assert proc.returncode == 0, f"Node test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     res = json.loads([line for line in proc.stdout.splitlines() if line.strip()][-1])
     assert profiles.parse_config_bytes(res["starterYaml"].encode(), ".yaml")["workflow"] == (
-        "training-optimization-specialists"
+        "training-optimization"
     )
     assert res["xssImgCount"] == 0
     assert res["xssScriptCount"] == 0
@@ -1610,7 +1610,7 @@ const nullCasesAllNull = [
 // Empty context_files, attached task_file, unknown access string, empty routes array, absent evidence_files
 const minimalCard = ap.renderAdmissionSection({{
   admission: {{
-    mode: 'readonly-tools',
+    mode: 'task-mcp',
     context: {{ access: 'custom-access-mode', task_text_provided: false, task_file: 'docs/task.md', context_files: [] }},
     routes: [],
     diagnostics: [],
@@ -1689,7 +1689,7 @@ console.log(JSON.stringify({{
     assert proc.returncode == 0, f"Node admission test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     res = json.loads([line for line in proc.stdout.splitlines() if line.strip()][-1])
     assert res["nullCasesAllNull"] is True
-    assert "mode: readonly-tools" in res["minimalText"]
+    assert "mode: task-mcp" in res["minimalText"]
     assert "access: custom-access-mode" in res["minimalText"]
     assert "task_text: no" in res["minimalText"]
     assert "docs/task.md" in res["minimalText"]

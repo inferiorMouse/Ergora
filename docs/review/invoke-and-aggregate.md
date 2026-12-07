@@ -22,13 +22,13 @@ Set scope before selecting/freezing reviewers. Once a formal review graph is sel
 
 ## Hand off to domain or specialist review leaves
 
-Install `engineering-review-orthogonal` for four reviews of the same candidate covering architecture, code quality, correctness and test quality. For pretraining or posttraining, attach the relevant Skill to a [custom reviewer](training.md). Each leaf inherits the expertise, complete materials and permissions of its frozen composition.
+Install `engineering-review` for four reviews of the same candidate covering architecture, code quality, correctness and test quality. For pretraining or posttraining, attach the relevant Skill to a [custom reviewer](training.md). Each leaf inherits the expertise, complete materials and permissions of its frozen composition.
 
 This example prepares `root/correctness` from a local packet. Write `review-grant.json` from the selected root's permissions and limits. See [complete-manifest sharing](../definitions/workflows/compose.md#save-and-share-a-complete-composition). Take `MANIFEST_DIGEST` from the manifest receipt and `PACKET_SHA256` from the original material receipt.
 
 ```bash
-ergora workflow install-preset engineering-review-orthogonal
-ergora workflow prepare-manifest ergora-orthogonal-review 1.0.7 \
+ergora workflow install-preset engineering-review
+ergora workflow prepare-manifest ergora-orthogonal-review 1.0.8 \
   --grant ./review-grant.json --directory ./reviews/engineering-manifest
 
 ergora run review prepare-input ./reviews/candidate-01 \

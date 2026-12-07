@@ -290,7 +290,7 @@ def verify_frozen_selection(
         if expected_sha is not None or benchmark_binding(config):
             raise ValueError("Invalid frozen specialist selection admission")
         if preset is not None:
-            coverage = workflows.preset_coverage(preset)
+            coverage = workflows.preset_coverage(preset, include_historical=True)
             if coverage is not None and coverage["kind"] == "specialist-fanout":
                 workflows.preset_coverage_for_root(root, preset_id=preset, include_historical=True)
         return None

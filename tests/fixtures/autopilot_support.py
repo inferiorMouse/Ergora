@@ -16,7 +16,7 @@ def install_training_dag(state: State, stage: Path, *, require_flow_map: bool = 
         return root_id
 
     flow = workflows.install_preset(state, "training-flow-map")
-    specialists = workflows.install_preset(state, "training-optimization-specialists")
+    specialists = workflows.install_preset(state, "training-optimization")
     specialist_agents = {item["id"]: item for item in specialists["agents"]}
 
     def publish(document: dict) -> dict:

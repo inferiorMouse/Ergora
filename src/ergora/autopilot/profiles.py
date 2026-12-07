@@ -34,7 +34,7 @@ MAX_CONFIG_BYTES = 262_144
 MAX_EXTRA_BYTES = 65_536
 MAX_CONTEXT_FILES = 32
 MAX_CARRYOVER_BLOCKERS = 32
-VALID_MODES = frozenset({"text-only", "task-mcp", "readonly-tools"})
+VALID_MODES = frozenset({"text-only", "task-mcp"})
 VALID_GATE_MODES = frozenset({"auto", "human"})
 VALID_CHECKPOINT_WHEN = frozenset({"before", "after", "both"})
 VALID_EFFORTS = frozenset({
@@ -42,9 +42,8 @@ VALID_EFFORTS = frozenset({
 })
 
 DEFAULT_WALL_SECONDS = 1800
-DEFAULT_INACTIVITY_TIMEOUT_SECONDS = 600
+DEFAULT_INACTIVITY_TIMEOUT_SECONDS = 1200
 REVIEW_DEFAULT_WALL_SECONDS = 3600
-REVIEW_DEFAULT_INACTIVITY_TIMEOUT_SECONDS = 1200
 SPECIALIST_DEFAULT_WALL_SECONDS = 3600
 DEFAULT_MAX_CONCURRENCY = 2
 MIN_MAX_CONCURRENCY = 1
@@ -130,7 +129,6 @@ _ROUTING_KEYS = frozenset({
     "backend",
     "model",
     "effort",
-    "routing_profile",
     "use_project_bindings",
     "codex_config",
     "backend_configs",
@@ -302,7 +300,7 @@ def _workflow_defaults(kind: str) -> dict[str, int | None]:
     if kind == "review-leaves":
         return {"wall_seconds": REVIEW_DEFAULT_WALL_SECONDS, "max_rounds": REVIEW_DEFAULT_MAX_ROUNDS,
                 "leaf_timeout_seconds": REVIEW_DEFAULT_WALL_SECONDS,
-                "inactivity_timeout_seconds": REVIEW_DEFAULT_INACTIVITY_TIMEOUT_SECONDS}
+                "inactivity_timeout_seconds": DEFAULT_INACTIVITY_TIMEOUT_SECONDS}
     if kind == "specialist-fanout":
         return {"wall_seconds": SPECIALIST_DEFAULT_WALL_SECONDS, "max_rounds": DEFAULT_MAX_ROUNDS,
                 "leaf_timeout_seconds": None, "inactivity_timeout_seconds": DEFAULT_INACTIVITY_TIMEOUT_SECONDS}
@@ -416,10 +414,10 @@ def _is_fixed_antigravity_model(model: str | None) -> bool:
 def _validate_direct_antigravity_routing(normalized: dict[str, Any]) -> None:
     """Validate only directly supplied Antigravity (model, effort) pairs.
 
-    Role-dependent routing_profile defaults and auto-filled GEMINI_REVIEW_DEFAULT_EFFORT
-    when review_model is omitted are left to actual-leaf workflow admission because
-    config normalization does not know which roles a workflow executes (and must remain
-    idempotent across re-normalization in start_run / save_profile).
+    Auto-filled GEMINI_REVIEW_DEFAULT_EFFORT when review_model is omitted is left to
+    actual-leaf workflow admission because config normalization does not know which
+    roles a workflow executes (and must remain idempotent across re-normalization in
+    start_run / save_profile).
     """
     backend = normalized["backend"]
     model = normalized["model"]
@@ -599,7 +597,6 @@ def _normalize_routing(raw: Any, maximum: int) -> dict[str, Any]:
         "backend": backend,
         "model": model,
         "effort": effort,
-        "routing_profile": _optional_str(raw.get("routing_profile"), "routing.routing_profile", max_len=64),
         "use_project_bindings": _require_bool(
             raw.get("use_project_bindings", False),
             "routing.use_project_bindings",

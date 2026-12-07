@@ -164,7 +164,7 @@ print(json.dumps({{"type": "turn.completed"}}), flush=True)
 
     assert run["status"] == status
     assert run.get("timeout_reason") == reason
-    assert run.get("inactivity_timeout") == (limits.get("inactivity_timeout") if limits else 600)
+    assert run.get("inactivity_timeout") == (limits.get("inactivity_timeout") if limits else 1200)
     assert agent_runs.inspect_run(state, "demo", run["id"])["run"]["status"] == status
 
 
@@ -489,7 +489,7 @@ time.sleep(20)
         state, "demo", prepared, codex_bin=str(fake_codex), stop_requested=marker.exists,
     )
     assert standalone["status"] == "cancelled"
-    assert standalone["inactivity_timeout"] == 600
+    assert standalone["inactivity_timeout"] == 1200
 
     # Pre-spawn STOP with deadline preserves original cancelled status and records pre-launch timing.
     pre_stopped = agent_runs.run_input(

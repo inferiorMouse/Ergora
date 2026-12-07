@@ -4,10 +4,10 @@ English · [简体中文](../zh-CN/training/specialists.md) · [Documentation](.
 
 ## General performance diagnosis
 
-Install `training-optimization-specialists`. Run `ergora workflow presets` to check the exact root and its nineteen canonical directions under `coverage`.
+Install `training-optimization`. Run `ergora workflow presets` to check the exact root and its nineteen canonical directions under `coverage`.
 
 ```bash
-ergora workflow install-preset training-optimization-specialists
+ergora workflow install-preset training-optimization
 ergora workflow show ergora-training-specialist-proposal 1.0.7 --material
 ```
 
