@@ -915,3 +915,41 @@ def test_workspace_capture_freezes_readonly_repo_view_for_downstream_reviewer(tm
     assert any(hit["uri"] == "repo/untouched_owner.py" for hit in hits)
     assert any(hit["uri"] == "repo/forked_caller.py" for hit in view.grep("duplicate_resolver")["hits"])
 
+
+def test_workspace_leaf_task_includes_execution_budget_and_verifies_historical_round(tmp_path: Path) -> None:
+    from ergora.autopilot import _dispatch
+
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    _register_project(state, repo)
+    run = engine.start_run(
+        state,
+        raw_config={
+            "schema_version": 1,
+            "project": "demo",
+            "workflow": "dev-loop",
+            "goal": "Implement budget-aware workspace slice",
+            "workspace_dir": str(repo),
+            "budget": {
+                "wall_seconds": 7200,
+                "max_rounds": 4,
+                "leaf_timeout_seconds": 1800,
+                "inactivity_timeout_seconds": 900,
+            },
+        },
+        options=engine.StartOptions(auto_advance=False),
+    )
+    develop_leaf = next(item for item in run["leaves"] if item["path"] == "root/develop")
+    drop_dir = tmp_path / "drop"
+    drop_dir.mkdir()
+    built = _dispatch.build_leaf_task(run, develop_leaf, round_evidence_dir=drop_dir)
+    text = built.content.decode("utf-8")
+    assert "- Execution Budget: round=1/4, leaf_timeout_seconds=1800, inactivity_timeout_seconds=900" in text
+    assert "- Round Evidence Drop Directory (" in text and str(drop_dir) in text
+
+    # Historical prefix verification for Round 1 must still pass after the run advances to Round 2.
+    advanced = {**run, "round": 2}
+    _dispatch.verify_leaf_task_prefix(built.content, advanced, develop_leaf, 1, [])
+
+
