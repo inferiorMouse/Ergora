@@ -1696,7 +1696,7 @@ def test_benchmark_observer_replays_only_pinned_tool_output(observer_run, change
 
 
 @pytest.mark.parametrize("name,terms", [
-    ("ergora-root-cause-diagnosis", ("caller", "probe", "matched control", "receipt", "unresolved")),
+    ("ergora-root-cause-diagnosis", ("caller", "probe", "matched control", "receipt", "unresolved", "untested remedy")),
     ("ergora-design-rfc-review", ("real caller", "failure path", "rollback", "accept, revise or defer")),
 ])
 def test_lightweight_shared_skill(name, terms):

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-correctness-quality-reviewer",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "Review behavioral correctness, spec compliance, concurrency, atomic durability, and fail-closed security boundaries.",
   "roles": [
     "reviewer"
@@ -11,26 +11,27 @@
     "security-boundaries"
   ],
   "backend": {
-    "tool": "codex",
-    "model": "gpt-6.2-sol",
-    "reasoning_effort": "high"
+    "tool": "antigravity-cli",
+    "model": "gemini-4-neon-xhigh",
+    "effort": "xhigh"
   },
   "resources": [
     {
       "id": "ergora-correctness-quality-reviewer-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "ef7e3a49127e996a93b91b322df443a514de588b076a320ec69eb5e0ca508a80"
+      "sha256": "79663463655107c1facb41878ec782305a544aab16b01316b6cfcdffece92e9c"
     },
     {
       "id": "ergora-correctness-quality-reviewer-skill",
       "kind": "skill",
       "path": "skills/ergora-correctness-quality-reviewer",
-      "digest": "4860242c5545af9c6e3fc9cb4314d2dab79686e0fbffa0c5ee43361bb918f651"
+      "digest": "5754f7ca053dff7d467f0f21057050c6ed3c8ff797fed84f77dd367972f1f55c"
     }
   ],
   "invocation_minimum": {
-    "model": "gpt-6.2-sol",
-    "reasoning_effort": "high"
+    "tool": "antigravity-cli",
+    "model": "gemini-4-neon-xhigh",
+    "effort": "xhigh"
   }
 }

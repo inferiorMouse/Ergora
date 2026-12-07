@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-test-quality-reviewer",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Review regression test value, public seams, anti-tautological deletion checks, and cross-platform determinism.",
   "roles": [
     "reviewer"
@@ -11,26 +11,27 @@
     "determinism-verification"
   ],
   "backend": {
-    "tool": "codex",
-    "model": "gpt-6.2-sol",
-    "reasoning_effort": "high"
+    "tool": "antigravity-cli",
+    "model": "gemini-4-neon-xhigh",
+    "effort": "xhigh"
   },
   "resources": [
     {
       "id": "ergora-test-quality-reviewer-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "0205134eb0aa9fc9d7915c9ce42be6756a7e4f69c46eda559e146c8531ddb55e"
+      "sha256": "5f93e6110a0f00191a80aba26741ecd23484f4a543f93985217cdef6d176c32b"
     },
     {
       "id": "ergora-test-quality-reviewer-skill",
       "kind": "skill",
       "path": "skills/ergora-test-quality-reviewer",
-      "digest": "7a0d42bff16af5be1371bc9b492ffbbb7c0147548e17ff2bd22f99142e544eb1"
+      "digest": "d55be8987522cceee054564b20bd1d842ec0071c8e558f895cd09200d8a3ab5c"
     }
   ],
   "invocation_minimum": {
-    "model": "gpt-6.2-sol",
-    "reasoning_effort": "high"
+    "tool": "antigravity-cli",
+    "model": "gemini-4-neon-xhigh",
+    "effort": "xhigh"
   }
 }

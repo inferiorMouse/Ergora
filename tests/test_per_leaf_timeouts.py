@@ -152,7 +152,7 @@ print(json.dumps({"type": "turn.completed"}))
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
     short, idle = "root/architecture", "root/correctness"
-    routing = {"backend": "codex", "review_backend": "codex", "review_model": "gpt-6.2-sol",
+    routing = {"backend": "codex", "review_backend": "codex", "review_model": "gpt-6.2-sol", "review_effort": "xhigh",
                "allow_provider_switch": True, "backend_reason": "Use the local test executable",
                "node_overrides": {"root": {HARD: 30}, short: {HARD: 2}, idle: {IDLE: 1}}}
     run = engine.start_run(state, raw_config=_config(REVIEW, routing=routing, budget={"max_concurrency": 4}),

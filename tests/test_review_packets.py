@@ -549,7 +549,10 @@ def reviewed_source(source, review_manifest, tmp_path, monkeypatch):
             review_requests.prepare(packet, source_kind="local", source_sha256=receipt["packet_sha256"],
                 manifest=Path(manifest["path"]), manifest_digest=manifest["digest"], instance=leaf["path"],
                 destination=directory, max_prompt_bytes=1_000_000)
-            run = agent_runs.run_input(state, "demo", directory, backend="codex", reason="Explicit fixture backend")
+            run = agent_runs.run_input(
+                state, "demo", directory, backend="codex", model="gpt-6.2-astra", effort="xhigh",
+                allow_provider_switch=True, reason="Explicit fixture backend",
+            )
             assert run["status"] == "succeeded"
             selections[leaf["path"]] = run["id"]
         return state, packet, {"source_kind": "local", "source_sha256": receipt["packet_sha256"],

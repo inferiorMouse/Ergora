@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-domain-pipeline-schedule-analyst",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Screen recipe/model construction, cross-submodule execution scheduling, host synchronization overhead, and DataLoader pipelines.",
   "roles": [
     "performance-analyst",
@@ -14,9 +14,9 @@
     "stream-and-recompute-safety"
   ],
   "backend": {
-    "tool": "codex",
-    "model": "gpt-6.2-sol",
-    "reasoning_effort": "max"
+    "tool": "antigravity-cli",
+    "model": "gemini-4-neon-xhigh",
+    "effort": "xhigh"
   },
   "resources": [
     {
@@ -29,17 +29,18 @@
       "id": "ergora-optimization-evidence-skill",
       "kind": "skill",
       "path": "skills/ergora-optimization-evidence",
-      "digest": "680d620353c3121c35e8c26057bd196da2a526d8b175298fbe9ba76a12f1cb0f"
+      "digest": "0b98dc2a21496a07282049e4c64930dbb59ef0a735b942f550e95ff8483bccc7"
     },
     {
       "id": "ergora-domain-pipeline-schedule-analyst-skill",
       "kind": "skill",
       "path": "skills/ergora-domain-pipeline-schedule-analyst",
-      "digest": "72b00e881210e916fa18d64a0d698d5b03fc93798ad25efc8fd6ce897d36d918"
+      "digest": "4bbab3a165f1132206c6b71f6dfca0a6c4f4bc59a937ffd88d361157c6752e76"
     }
   ],
   "invocation_minimum": {
-    "model": "gpt-6.2-sol",
-    "reasoning_effort": "max"
+    "tool": "antigravity-cli",
+    "model": "gemini-4-neon-xhigh",
+    "effort": "xhigh"
   }
 }

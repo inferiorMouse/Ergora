@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-domain-moe-comm-analyst",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Screen MoE dispatchers, MoE communication overlap, and TP/DP/PP communication overlap from probe evidence.",
   "roles": [
     "performance-analyst",
@@ -14,9 +14,9 @@
     "multi-rank-collective-boundaries"
   ],
   "backend": {
-    "tool": "codex",
-    "model": "gpt-6.2-sol",
-    "reasoning_effort": "max"
+    "tool": "antigravity-cli",
+    "model": "gemini-4-neon-xhigh",
+    "effort": "xhigh"
   },
   "resources": [
     {
@@ -29,17 +29,18 @@
       "id": "ergora-optimization-evidence-skill",
       "kind": "skill",
       "path": "skills/ergora-optimization-evidence",
-      "digest": "680d620353c3121c35e8c26057bd196da2a526d8b175298fbe9ba76a12f1cb0f"
+      "digest": "0b98dc2a21496a07282049e4c64930dbb59ef0a735b942f550e95ff8483bccc7"
     },
     {
       "id": "ergora-domain-moe-comm-analyst-skill",
       "kind": "skill",
       "path": "skills/ergora-domain-moe-comm-analyst",
-      "digest": "de1a724ee3e07a33d310872bf6007589127d6346dba8ab9b2c37c3926d971499"
+      "digest": "4ab114fa67cc688d3fa0887fc96e728a24d6bdbf3ded49c8bb80e1269d73903b"
     }
   ],
   "invocation_minimum": {
-    "model": "gpt-6.2-sol",
-    "reasoning_effort": "xhigh"
+    "tool": "antigravity-cli",
+    "model": "gemini-4-neon-xhigh",
+    "effort": "xhigh"
   }
 }

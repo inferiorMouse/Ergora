@@ -300,7 +300,7 @@ def test_mixed_autopilot_admits_text_only_with_frozen_route_order(tmp_path):
     assert run["status"] == "running"
     assert [(row["path"], row["tool"]) for row in run["admission"]["routes"]] == [
         ("root/flow/map", "codex"), ("root/analysis/design", "antigravity-cli"),
-        ("root/analysis/profile", "codex"), ("root/kernel/assess", "codex"),
+        ("root/analysis/profile", "codex"), ("root/kernel/assess", "antigravity-cli"),
         ("root/measurement/review", "antigravity-cli"),
     ]
     assert all(row["source"] == "definition-selected" and row["mode"] == "text-only"
@@ -6703,11 +6703,11 @@ def test_node_overrides_drive_mixed_admission_and_dispatch_after_reload(tmp_path
         "root/flow/map": "ultra",
         "root/analysis/design": "xhigh",
         "root/analysis/profile": "max",
-        "root/kernel/assess": "max",
+        "root/kernel/assess": "xhigh",
         "root/measurement/review": "xhigh",
     }
     overrides = {path: {"effort": expected_efforts[path]} for path in (
-        "root/flow/map", "root/analysis/design", "root/measurement/review",
+        "root/flow/map", "root/analysis/design", "root/kernel/assess", "root/measurement/review",
     )}
     started = engine.start_run(
         state,
@@ -7017,7 +7017,7 @@ def test_mixed_leaf_modes_dispatch_with_admitted_prompt_limits_after_reload(tmp_
         "root/flow/map": ("codex", "task-mcp", 240_000),
         "root/analysis/design": ("antigravity-cli", "text-only", 190_000),
         "root/analysis/profile": ("codex", "task-mcp", 240_000),
-        "root/kernel/assess": ("codex", "task-mcp", 240_000),
+        "root/kernel/assess": ("antigravity-cli", "task-mcp", 190_000),
         "root/measurement/review": ("antigravity-cli", "text-only", 190_000),
     }
     started = engine.start_run(
@@ -8232,13 +8232,14 @@ def test_explicit_node_overrides_and_review_backend_waive_switch_boilerplate_whi
             "workflow": "engineering-review",
             "goal": "Switch reviewer leaves explicitly",
             "routing": {
-                "review_backend": "antigravity-cli",
-                "review_model": "gemini-4-neon-xhigh",
+                "review_backend": "codex",
+                "review_model": "gpt-6.2-astra",
+                "review_effort": "xhigh",
             },
         },
         options=engine.StartOptions(auto_advance=False),
     )
-    assert all(row["tool"] == "antigravity-cli" and row["model"] == "gemini-4-neon-xhigh" for row in rev_run["admission"]["routes"])
+    assert all(row["tool"] == "codex" and row["model"] == "gpt-6.2-astra" for row in rev_run["admission"]["routes"])
     rev_route = _dispatch.routing_for_leaf(rev_run["config"]["routing"], "reviewer", leaf_path="root/correctness")
     assert rev_route["allow_provider_switch"] is True
     assert rev_route["backend_reason"] == "explicit routing.review_backend/review_model"
@@ -8273,7 +8274,7 @@ def test_explicit_node_overrides_and_review_backend_waive_switch_boilerplate_whi
             },
             options=engine.StartOptions(auto_advance=False),
         )
-    with pytest.raises(ValueError, match=r"requires explicit Codex model"):
+    with pytest.raises(ValueError, match=r"requires explicit antigravity-cli model"):
         engine.start_run(
             state,
             raw_config={
@@ -8281,10 +8282,11 @@ def test_explicit_node_overrides_and_review_backend_waive_switch_boilerplate_whi
                 "workflow": "engineering-review",
                 "goal": "No-op same-backend review_backend must not bypass model pin",
                 "routing": {
-                    "backend": "codex",
-                    "model": "gpt-6.1-sol",
-                    "effort": "xhigh",
-                    "review_backend": "codex",
+                    "backend": "antigravity-cli",
+                    "model": "gemini-4-neon-high",
+                    "effort": "high",
+                    "review_backend": "antigravity-cli",
+                    "review_effort": "high",
                 },
             },
             options=engine.StartOptions(auto_advance=False),

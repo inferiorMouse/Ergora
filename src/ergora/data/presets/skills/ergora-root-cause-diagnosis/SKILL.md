@@ -10,4 +10,4 @@ For each plausible cause, predict an observation that would rule it out. Choose 
 
 Start with one investigator. Request an independent challenger only when a discriminating probe has been tried, two live explanations would lead to different fixes, and the challenger can test a distinct prediction within the remaining budget. Missing access calls for the missing artifact.
 
-Return the cause, trigger, refuted alternative, evidence reference and smallest verification of the fix. If the evidence cannot separate the survivors, report unresolved and name the next decisive observation. Preserve the original failed attempt.
+Confirming a cause earns no credit for an untested remedy: for every proposed fix, name the concrete probe and observable outcome that would refute it, and mark the remedy unverified until executed. Return the cause, trigger, refuted alternative, evidence reference and smallest verification of the fix. If the evidence cannot separate the survivors, report unresolved and name the next decisive observation. Preserve the original failed attempt.

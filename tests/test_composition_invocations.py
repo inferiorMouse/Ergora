@@ -580,13 +580,15 @@ from pathlib import Path
 import sys
 import time
 
-path, directory, fault, mode = sys.argv[1:]
+path, directory, fault, mode, proto, req_json = sys.argv[1:7]
 result, directory = Path(path), Path(directory)
-request = json.loads((result.parent.with_suffix('.input') / 'request.json').read_bytes())
+request = json.loads(Path(req_json).read_bytes())
 instance = request['instance']
 witnesses = directory.with_name('witnesses')
 name = instance.replace('/', '-')
-task = json.JSONDecoder().raw_decode(sys.stdin.read().split('Workflow task port (JSON value):\n')[-1])[0]
+raw_in = sys.stdin.read()
+text_in = json.loads(raw_in)['message']['content'] if proto == 'agy' else raw_in
+task = json.JSONDecoder().raw_decode(text_in.split('Workflow task port (JSON value):\n')[-1])[0]
 started = witnesses / (name + '.started')
 assert not started.exists(), f'Duplicate native start: {instance}'
 staged = started.with_suffix('.pending')
@@ -599,12 +601,22 @@ def wait_for(condition):
         assert time.monotonic() < end
         time.sleep(.01)
 
+def emit(payload):
+    if proto == 'agy':
+        cid = 'conv-' + name
+        print(json.dumps({'event': 'init', 'conversation_id': cid, 'init': {'cwd': path}}))
+        for idx, kind in enumerate(('user_input', 'agent_response', 'finish')):
+            print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': cid, 'step_index': idx, 'step_type': kind, 'state': 'DONE'}}))
+        print(json.dumps({'event': 'result', 'result': {'conversation_id': cid, 'status': 'SUCCESS', 'response': json.dumps(payload), 'num_turns': 1, 'structured_output': payload}}))
+    else:
+        result.write_text(json.dumps(payload), encoding='utf-8')
+
 if instance == 'root/dependency' and fault == 'exit':
     if mode == 'parallel':
         wait_for(lambda: (witnesses / 'root-structure.started').exists())
     raise SystemExit(7)
 if instance == 'root/dependency' and fault == 'malformed':
-    result.write_text('{}', encoding='utf-8')
+    emit({})
     raise SystemExit(0)
 if instance == 'root/structure' and mode == 'parallel':
     wait_for(lambda: (witnesses / 'dependency-failure-saved').exists())
@@ -614,7 +626,7 @@ if instance == 'root/structure' and mode == 'stop':
 document = {'summary': instance, 'artifacts': {'response': 'Original ' + instance}}
 if instance in ('root/dependency', 'root/structure'):
     document['decision'] = 'approve'
-result.write_text(json.dumps(document), encoding='utf-8')
+emit(document)
 ''', encoding='utf-8')
     coordinator = tmp_path / 'coordinator.py'
     coordinator.write_text(r'''from pathlib import Path
@@ -627,13 +639,24 @@ from ergora.interfaces.cli import main
 provider, path, fault, mode, cut = sys.argv[1:6]
 directory = Path(path)
 original_command = backends.CodexBackend.command
+original_agy_command = backends.AntigravityBackend.command
 def command(backend, request):
     argv, prompt = original_command(backend, request)
     assert argv[argv.index('--sandbox') + 1] == 'read-only'
     result = argv[argv.index('--output-last-message') + 1]
-    return [sys.executable, provider, result, path, fault, mode], prompt
+    req_json = str(Path(result).parent.with_suffix('.input') / 'request.json')
+    return [sys.executable, provider, result, path, fault, mode, 'codex', req_json], prompt
+def agy_command(backend, request):
+    argv, prompt = original_agy_command(backend, request)
+    assert '--sandbox' in argv and '--disable-slash-commands' in argv
+    req_json = str(request.protocol.with_suffix('.input') / 'request.json')
+    return [sys.executable, provider, str(request.cwd.resolve()), path, fault, mode, 'agy', req_json], prompt
 backends.CodexBackend.command = command
 backends.CodexBackend.check_invocation = lambda self: None
+backends.AntigravityBackend.command = agy_command
+backends.AntigravityBackend.check_invocation = lambda self: None
+if sys.platform != 'linux':
+    backends.AntigravityBackend._install_text_only_hook = staticmethod(lambda request: None)
 
 def before_observation(self, ticket, outcome):
     if ticket.path == 'root/dependency' and outcome.result()['status'] == 'failed':
@@ -1995,9 +2018,10 @@ def test_supervised_packaging_consultation_requires_exact_original_reply(tmp_pat
     model = r'''
 import json, sys
 from pathlib import Path
-output, calls = map(Path, sys.argv[1:3])
+cwd, calls = sys.argv[1], Path(sys.argv[2])
 case = sys.argv[3]
-task = json.JSONDecoder().raw_decode(sys.stdin.read().rsplit('Workflow task port (JSON value):\n', 1)[1])[0]
+content = json.loads(sys.stdin.read())['message']['content']
+task = json.JSONDecoder().raw_decode(content.rsplit('Workflow task port (JSON value):\n', 1)[1])[0]
 with calls.open('a', encoding='utf-8') as stream:
     stream.write(json.dumps(task) + '\n')
 if 'request_id' in task:
@@ -2013,17 +2037,23 @@ else:
     if case == 'wrong-evidence':
         response['pyproject_excerpt'] = task['private']
     artifacts = {'route': 'dependency', 'response': json.dumps(response)}
-output.write_text(json.dumps({'summary': 'Private marker in the original review', 'decision': 'request-changes',
-                              'artifacts': artifacts}))
+payload = {'summary': 'Private marker in the original review', 'decision': 'request-changes', 'artifacts': artifacts}
+cid = 'conv-' + ('dep' if 'request_id' in task else 'analyze')
+print(json.dumps({'event': 'init', 'conversation_id': cid, 'init': {'cwd': cwd}}))
+for idx, kind in enumerate(('user_input', 'agent_response', 'finish')):
+    print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': cid, 'step_index': idx, 'step_type': kind, 'state': 'DONE'}}))
+print(json.dumps({'event': 'result', 'result': {'conversation_id': cid, 'status': 'SUCCESS', 'response': json.dumps(payload), 'num_turns': 1, 'structured_output': payload}}))
 '''
-    command = agent_backends.CodexBackend.command
+    command = agent_backends.AntigravityBackend.command
 
     def controlled(backend, request):
-        argv, prompt = command(backend, request)
-        return [sys.executable, '-c', model, argv[argv.index('--output-last-message') + 1], str(calls), case], prompt
+        _, prompt = command(backend, request)
+        return [sys.executable, '-c', model, str(request.cwd.resolve()), str(calls), case], prompt
 
-    monkeypatch.setattr(agent_backends.CodexBackend, 'command', controlled)
-    monkeypatch.setattr(agent_backends.CodexBackend, 'check_invocation', lambda self: None)
+    monkeypatch.setattr(agent_backends.AntigravityBackend, 'command', controlled)
+    monkeypatch.setattr(agent_backends.AntigravityBackend, 'check_invocation', lambda self: None)
+    if sys.platform != 'linux':
+        monkeypatch.setattr(agent_backends.AntigravityBackend, '_install_text_only_hook', staticmethod(lambda request: None))
     inputs = {'task': {'input_id': 'original-input', 'candidate_id': 'original-candidate',
                        'candidate_import': 'from temporalio import workflow',
                        'pyproject_excerpt': '[project.optional-dependencies]\ntemporal = ["temporalio"]',
@@ -2231,8 +2261,10 @@ def test_pinned_fixed_review_recovers_only_the_original_child(prepared, tmp_path
     model = r'''
 import json, sys
 from pathlib import Path
-output, calls = map(Path, sys.argv[1:])
-task = json.JSONDecoder().raw_decode(sys.stdin.read().rsplit('Workflow task port (JSON value):\n', 1)[1])[0]
+target, calls, proto = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
+raw_in = sys.stdin.read()
+text_in = json.loads(raw_in)['message']['content'] if proto == 'agy' else raw_in
+task = json.JSONDecoder().raw_decode(text_in.rsplit('Workflow task port (JSON value):\n', 1)[1])[0]
 artifacts = {'response': 'Original review'}
 if 'route' in task:
     artifacts['route'] = task['route']
@@ -2243,17 +2275,34 @@ if 'route' not in task and 'CONTROL' == 'failed':
 if 'route' not in task and 'CONTROL' == 'agent-expiry':
     import time
     time.sleep(30)
-output.write_text(json.dumps({'summary': 'Review', 'decision': 'approve', 'artifacts': artifacts}))
+payload = {'summary': 'Review', 'decision': 'approve', 'artifacts': artifacts}
+if proto == 'agy':
+    cid = 'conv-' + ('route' if 'route' in task else 'child')
+    print(json.dumps({'event': 'init', 'conversation_id': cid, 'init': {'cwd': target}}))
+    for idx, kind in enumerate(('user_input', 'agent_response', 'finish')):
+        print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': cid, 'step_index': idx, 'step_type': kind, 'state': 'DONE'}}))
+    print(json.dumps({'event': 'result', 'result': {'conversation_id': cid, 'status': 'SUCCESS', 'response': json.dumps(payload), 'num_turns': 1, 'structured_output': payload}}))
+else:
+    Path(target).write_text(json.dumps(payload))
 '''
     model = model.replace('CONTROL', cut)
     command = agent_backends.CodexBackend.command
+    agy_orig = agent_backends.AntigravityBackend.command
 
     def controlled(backend, request):
         argv, prompt = command(backend, request)
-        return [sys.executable, '-c', model, argv[argv.index('--output-last-message') + 1], str(calls)], prompt
+        return [sys.executable, '-c', model, argv[argv.index('--output-last-message') + 1], str(calls), 'codex'], prompt
+
+    def controlled_agy(backend, request):
+        _, prompt = agy_orig(backend, request)
+        return [sys.executable, '-c', model, str(request.cwd.resolve()), str(calls), 'agy'], prompt
 
     monkeypatch.setattr(agent_backends.CodexBackend, 'command', controlled)
     monkeypatch.setattr(agent_backends.CodexBackend, 'check_invocation', lambda self: None)
+    monkeypatch.setattr(agent_backends.AntigravityBackend, 'command', controlled_agy)
+    monkeypatch.setattr(agent_backends.AntigravityBackend, 'check_invocation', lambda self: None)
+    if sys.platform != 'linux':
+        monkeypatch.setattr(agent_backends.AntigravityBackend, '_install_text_only_hook', staticmethod(lambda request: None))
     monkeypatch.setattr(action_observations, 'observe', status)
     monkeypatch.setattr(application, 'read_fixed_check_proof', proof)
     bound = graphs.PinnedFixedReview('root/dependency', Path(child['path']), child['digest'], inputs)
@@ -2331,6 +2380,7 @@ output.write_text(json.dumps({'summary': 'Review', 'decision': 'approve', 'artif
             patch.setattr(action_observations, 'observe', forbidden)
             patch.setattr(application, 'read_fixed_check_proof', forbidden)
             patch.setattr(agent_backends.CodexBackend, 'check_invocation', forbidden)
+            patch.setattr(agent_backends.AntigravityBackend, 'check_invocation', forbidden)
             result = graphs.inspect_graph(State(state.root, read_only=True), 'demo', directory, parent['digest'])
         cli = subprocess.run([sys.executable, '-P', '-m', 'ergora', '--home', str(state.root), 'run', 'graph', 'inspect', 'demo', str(directory), '--manifest-digest', parent['digest']],
                              env={**os.environ, 'PYTHONPATH': str(IMPORT_ROOT)}, capture_output=True, text=True, timeout=15)
@@ -3911,8 +3961,10 @@ elif stage == 'design':
         raise SystemExit(9)
 elif stage == 'measurement':
     value['decision'] = 'request-changes'
-elif case == 'oversize-measurement' and stage in ('profile', 'kernel'):
-    value['artifacts']['response'] = stage[0] * 255000
+elif case == 'oversize-measurement' and stage == 'profile':
+    value['artifacts']['response'] = stage[0] * 150000
+elif case == 'oversize-measurement' and stage == 'kernel':
+    value['artifacts']['response'] = stage[0] * 360000
 elif case.startswith('backend-oversize-measurement') and stage in ('profile', 'kernel'):
     value['artifacts']['response'] = stage[0] * 100000
 if proto == 'agy':
@@ -3941,7 +3993,9 @@ else:
         assert '--sandbox' in argv and '--disable-slash-commands' in argv
         assert '--model=gemini-4-neon-xhigh' in argv
         assert argv[argv.index('--effort') + 1] == 'xhigh'
-        stage = {'experiment-planner': 'design', 'reviewer': 'measurement'}[request.role]
+        stage = {'experiment-planner': 'design', 'reviewer': 'measurement', 'kernel-tuner': 'kernel'}.get(request.role)
+        if stage is None:
+            stage = 'flow' if 'Map the exact supplied training source before' in request.prompt else 'profile'
         return [sys.executable, str(backend), 'agy', str(request.cwd.resolve()),
                 str(log), stage, case, str(started), str(resume_design), str(prompt_only_map_bytes)], stdin_text
 

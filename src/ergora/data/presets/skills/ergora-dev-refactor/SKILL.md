@@ -1,14 +1,13 @@
 ---
 name: ergora-dev-refactor
-description: Lightweight development and refactoring discipline for verifying live callers, preferring subtraction, slicing through real entrypoints, and binding verification receipts.
+description: Development and refactoring discipline for active-caller verification, subtraction, real-entrypoint slicing, and bound receipts.
 ---
 
 # Development and refactoring discipline
 
-- **Scope and subtraction before code**: Trace a live caller to the failure and the cheapest falsifying check. Try deletion, merging or reuse first. Name any behavior retired.
-- When a second caller needs a flow, parameter resolver or identity helper, extract one public injectable core and share its resolver. Keep entrypoints thin. Flag copies and inheritance from private classes in review.
-- Let agents read, query and probe within their grants. Queue resources and clean up descendants silently. Reserve other gates for irreversible effects (push, merge, publish, delete) and clean final acceptance.
-- **Refactoring parity**: Before renaming, moving, or deleting code, verify every active caller, entrypoint string, and public contract. Remove dead aliases and obsolete compatibility shims in the same slice unless a verified active caller requires them. Never re-sign historical sealed receipts; bind new checks to the new revision.
-- **Real-entrypoint vertical slice**: Land the smallest working slice that crosses the real delivery boundary early—clean installed package for packaging changes, target OS for platform or timing changes, and numerical invariants or paired measurements for training changes.
-- **Bound verification**: Report exact candidate identity, environment, raw commands, and observed results. Narrow every claim to match missing checks. Keep failed runs intact and bind each revision to a new candidate.
-- **Proportional review**: Run one independent engineering review (`engineering-review`) per integrable result. Request an upfront architecture or subtraction review only before high-blast-radius changes; offload repeated verification to a Job only once manual reruns become a real cost.
+- **Scope and subtraction before code**: Trace a live caller to the failure and cheapest falsifying check. Try deletion, merging, or reuse first, and name retired behavior.
+- **Single semantic owner**: When a second caller needs a flow, resolver, or identity helper, extract one public injectable core and keep entrypoints thin. Flag copies and private-class inheritance in review.
+- **No unablated toggles or dead fast paths**: Every new env var, opt-in toggle, or optimization path must have a verified active caller under real runtime flags (speculative future retention requires explicit human approval), standalone attribution for any claimed gain, and tests through the real entrypoint rather than synthetic guard mirrors. Reopen retention immediately on the first guard disabling the claimed workload; when a second guard against the same invariant is needed, stop stacking guards and redesign or delete at the semantic owner.
+- **Refactoring parity**: Verify active callers, entrypoints, and public contracts before moving or deleting code; remove dead aliases and shims in the same slice. Keep README entries as concise pointers instead of copying mutable config constants. Never re-sign historical receipts.
+- **Real-entrypoint vertical slice & bound verification**: Cross the real delivery boundary early (clean install, target OS, or paired measurements). Report exact candidate identity, environment, raw commands, and observed results; narrow claims to match missing checks. Keep hard gates for irreversible effects and clean final acceptance while letting exploration run freely within grants.
+- **Proportional review**: Run one independent review (`engineering-review`) per integrable change.

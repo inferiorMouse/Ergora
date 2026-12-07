@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-code-quality-reviewer",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Review micro code quality: intra-function duplication, guard proportionality, fragile cold-path tricks, and subtraction checks.",
   "roles": [
     "reviewer"
@@ -11,26 +11,27 @@
     "guard-proportionality"
   ],
   "backend": {
-    "tool": "codex",
-    "model": "gpt-6.2-sol",
-    "reasoning_effort": "high"
+    "tool": "antigravity-cli",
+    "model": "gemini-4-neon-xhigh",
+    "effort": "xhigh"
   },
   "resources": [
     {
       "id": "ergora-code-quality-reviewer-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "c054874d6b824b7b5e930085ae639abb78b8c6598b0557dfcefb851bbc645274"
+      "sha256": "af565b2ab01ac3576d5d4419206ea8ef049ed5410a2c1d1325343b33fdfeab4b"
     },
     {
       "id": "ergora-code-quality-reviewer-skill",
       "kind": "skill",
       "path": "skills/ergora-code-quality-reviewer",
-      "digest": "1b371a422e830f5324da86f322a9818a6177a789660c04fc02d978a4e30099e2"
+      "digest": "660b1be3b8c756938468c55202a79b4e5d0abc0163098498991812c07cbe3439"
     }
   ],
   "invocation_minimum": {
-    "model": "gpt-6.2-sol",
-    "reasoning_effort": "high"
+    "tool": "antigravity-cli",
+    "model": "gemini-4-neon-xhigh",
+    "effort": "xhigh"
   }
 }

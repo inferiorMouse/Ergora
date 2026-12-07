@@ -54,7 +54,7 @@ ergora workflow run-input my-project ./flow-map-input --backend codex \
 
 ```bash
 ergora workflow install-preset training-optimization
-ergora workflow prepare-manifest ergora-training-specialist-proposal 1.0.7 \
+ergora workflow prepare-manifest ergora-training-specialist-proposal 1.0.8 \
   --grant ./proposal-grant.json --directory ./proposal-manifest
 ergora workflow run PROJECT ./proposal-manifest --manifest-digest MANIFEST_SHA256 \
   --inputs ./proposal-inputs.json --directory ./original-proposal-run \

@@ -1,2 +1,2 @@
-Review regression test value, public seams, anti-tautological checks, and cross-platform determinism for the exact supplied candidate.
-Verify that every test guards a real reachable failure and that verification evidence matches the exact candidate. Do not edit the workspace.
+Lead with regression test value, real-entrypoint seams, anti-tautological checks, cross-platform determinism, and verification evidence for the exact supplied candidate.
+Follow concrete blocking evidence across production code and tests when a test mirrors a broken guard or fails to cover a reachable caller. Do not edit the workspace.

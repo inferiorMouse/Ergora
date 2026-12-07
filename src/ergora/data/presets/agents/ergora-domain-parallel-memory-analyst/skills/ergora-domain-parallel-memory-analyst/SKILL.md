@@ -5,10 +5,10 @@ description: Co-account parallelism meshes, Megatron FSDP, hierarchical CP, acti
 
 # Parallelism and unified memory ledger
 
-1. **Scope and pruning (`P1..Pn`)**: Cover canonical directions `parallelism`, `megatron-fsdp`, `hierarchical-cp`, `activation-recompute`, `memory-tuning`, and `cpu-offloading`. Prune inapplicable directions in one compact line using upstream `probe` evidence (for example skip `hierarchical-cp` on short context, skip `cpu-offloading` when headroom is ample) to prevent response bloat, expanding only evidence-triggered directions.
-2. **Co-accounted memory and topology ledger**:
-   - **Unified capacity budget**: Co-account parameters/grads/optimizer states, saved activations, comm workspaces, CUDAGraph private pools, and allocator reserve headroom on the hottest rank/phase—never optimize one bucket blind to another.
-   - **Allocator and lifetime hazards**: Detect `expandable_segments` thrash, `awaiting-free` non-reusable blocks, cross-layer tensor lifetimes held across submodules/backward, and duplicate copies.
-   - **Recompute, FSDP, and checkpoint boundaries**: Audit non-reentrant AC hooks with FSDP/DDP/reshard flags, shared-storage or aliased parameter hazards on checkpoint save/load resume parity, mesh divisibility/rank order, and host/pinned/NUMA offload costs.
+1. **Scope and brevity**: Cover `parallelism`, `megatron-fsdp`, `hierarchical-cp`, `activation-recompute`, `memory-tuning`, and `cpu-offloading`. Be concise: emit findings ONLY for directions where actual evidence changes a design decision; prune inapplicable directions in one compact line (for example skip `hierarchical-cp` on short context or `cpu-offloading` when headroom is ample) rather than writing empty checklist rows.
+2. **Focus**:
+   - **Co-accounted capacity and microbatch/GAS**: Jointly account for parameters/grads/optimizer states, saved activations, comm workspaces, CUDAGraph pools, and allocator reserve on the hottest rank/phase—evaluate interactions across microbatch/GAS, EP/FSDP sharding granularity, and activation recompute together rather than holding one fixed by assumption.
+   - **Allocator and lifetime hazards**: Detect `expandable_segments` thrash, non-reusable `awaiting-free` blocks, cross-layer tensor lifetimes, and redundant copies.
+   - **Recompute, FSDP, and checkpoint boundaries**: Audit non-reentrant AC hooks with FSDP/DDP/reshard flags, shared-storage or aliased parameter hazards on checkpoint save/load parity, mesh divisibility/rank order, and host/pinned/NUMA offload costs.
 
-Carry the probe’s R/F anchors into each P finding. Prioritize critical-path memory and parallelism bottlenecks. Without snapshots or hottest-rank peaks, return verification questions and the smallest next probe.
+Prioritize critical-path memory and parallelism bottlenecks anchored to supplied probe evidence and source. Without snapshots or hottest-rank peaks, return only the decisive verification questions and cheapest next probe.

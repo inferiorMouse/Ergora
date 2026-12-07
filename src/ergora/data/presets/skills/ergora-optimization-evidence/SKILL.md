@@ -1,23 +1,15 @@
 ---
 name: ergora-optimization-evidence
-description: Bind optimization findings, cross-direction handoffs and graduation checks to the original workload and producer.
+description: Evidence and claim discipline for read-only optimization proposals, cross-domain blockers, and measured acceptance.
 ---
 
-Read the complete supplied task, structural ancestor material and predecessor originals. For domain screening, use the probe inventory to prune inapplicable sub-directions. All rules are in the frozen text for `text-only` use. Stay read-only and fit the evidence needed by successors within downstream compiled byte budgets.
-Explore bottlenecks with granted queries and probes without mid-run approval. Label profiles and their timings `exploratory`.
+Read the supplied task, ancestor material, and predecessor originals. All rules live in frozen text for `text-only` use. Stay read-only, keep responses concise, and fit successor-needed evidence well inside downstream compiled byte budgets.
+Explore bottlenecks freely within granted probes without mid-run approval. Label profiled runs and timings `exploratory`.
 
-Bind each finding and handoff to its full `producer leaf/run/round + local ID`. Preserve upstream IDs. For line citations require the supplied path, `source_commit`, `file_sha256` and 1-based line range. Otherwise cite `file::Symbol` or JSON path. Label values `measured`, `estimated`, `operator-supplied` or `synthetic`. Where evidence is missing, name the gap and smallest faithful probe.
+Cite concrete code locations (`file:line` or `file::Symbol`), JSON paths, or runtime receipt identities (source identities are already preserved in runtime receipts; avoid redundant SHA-256 boilerplate). Label values `measured`, `estimated`, `operator-supplied`, or `synthetic`. Where evidence is missing, name the gap and cheapest falsifying probe.
 
-For early screening, freeze baseline code/config/patch/data/workload, algorithm and precision redlines. Verify the actual `runtime_overlay_or_wheel`, precision, `cache_state` and device group. Require the smallest faithful topology correctness check or mark it `unverified`. Give the scoring window and original receipts. Preserve failures, `no_gain`, noise and unknowns. Attribute combined results to the combination.
+Freeze baseline code/config/patch/data/workload, algorithm, and precision redlines. Verify actual `runtime_overlay_or_wheel`, precision, `cache_state`, and device group, and confirm target-caller reachability under real runtime flags. Preserve failures, `no_gain`, noise, and unknowns. Attribute combined runs to the bundle before claiming individual component gains. Never declare a physical ceiling while user-authorized levers (batch/GAS, parallelism, recompute, memory layout, or kernels) remain untested—state "best measured under this budget" instead.
 
-Report cross-domain blockers in `advisory_blocker_handoffs` with `blocker`, `suggested_direction`, `needed_result`, `unblock_condition`, `evidence_ref` and `authority_effect: "none"`. An advisory cannot change permissions, precision or thresholds. Use one canonical direction for routing:
+Emit `advisory_blocker_handoffs` only when genuinely blocked across domains, with `blocker`, `suggested_direction`, `needed_result`, `unblock_condition`, `evidence_ref`, and `authority_effect: "none"`. An advisory cannot alter permissions, precision, or thresholds.
 
-- Probe — profiling, performance-diagnosis, memory-snapshot, sequence-packing.
-- Kernels — kernel, cuda-graphs, low-precision.
-- Communication — moe-dispatcher, moe-overlap, tp-dp-overlap.
-- Parallelism and memory — parallelism, megatron-fsdp, hierarchical-cp, activation-recompute, memory-tuning, cpu-offloading.
-- Scheduling — recipe-model.
-- Measurement — model-verification, cluster-resiliency.
-
-For graduation require zero-legacy deletion of defeated branches and dead toggles, five-rung contract-parity replay including Rung 4 checkpoint save/restore strict resume parity, the environment change record, repository lint/tests and two-axis measured-adoption review. Proposal handoffs confer no execution or adoption authority.
-For final acceptance, require independent correctness parity and paired, unprofiled baseline and candidate benchmarks on the frozen workload.
+Keep exploratory tactics (branching, profiling cadence, retries, stopping) advisory under existing authority and resource limits. Enforce hard gates only in Stage B final acceptance: independent correctness/numerical parity, paired unprofiled baseline-vs-candidate benchmarks on the frozen workload, default-environment verification for default claims, ablation at the granularity of each claimed gain, real-entrypoint tests, and zero-legacy deletion of defeated branches, dead toggles, and stacked guards (reopen retention immediately on the first guard disabling the claimed workload; redesign or delete at the semantic owner if a second guard against the same invariant is needed). Proposal handoffs confer no execution or adoption authority.

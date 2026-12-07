@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-domain-parallel-memory-analyst",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Co-account parallelism meshes, Megatron FSDP, hierarchical CP, activation recompute, memory headroom, and CPU offloading.",
   "roles": [
     "performance-analyst",
@@ -15,9 +15,9 @@
     "memory-capacity-ledger"
   ],
   "backend": {
-    "tool": "codex",
-    "model": "gpt-6.2-sol",
-    "reasoning_effort": "max"
+    "tool": "antigravity-cli",
+    "model": "gemini-4-neon-xhigh",
+    "effort": "xhigh"
   },
   "resources": [
     {
@@ -30,17 +30,18 @@
       "id": "ergora-optimization-evidence-skill",
       "kind": "skill",
       "path": "skills/ergora-optimization-evidence",
-      "digest": "680d620353c3121c35e8c26057bd196da2a526d8b175298fbe9ba76a12f1cb0f"
+      "digest": "0b98dc2a21496a07282049e4c64930dbb59ef0a735b942f550e95ff8483bccc7"
     },
     {
       "id": "ergora-domain-parallel-memory-analyst-skill",
       "kind": "skill",
       "path": "skills/ergora-domain-parallel-memory-analyst",
-      "digest": "5a03458f147c9b455b78cb4f264a82adcbdb940f65885cb69ff4e3f8e0d0abfe"
+      "digest": "fb26a98e24fa36f1497b136d8214235f5b132284acf7791e41f6dae778c9cb04"
     }
   ],
   "invocation_minimum": {
-    "model": "gpt-6.2-sol",
-    "reasoning_effort": "max"
+    "tool": "antigravity-cli",
+    "model": "gemini-4-neon-xhigh",
+    "effort": "xhigh"
   }
 }

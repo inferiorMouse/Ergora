@@ -28,7 +28,7 @@
 
 ```bash
 ergora workflow install-preset engineering-review
-ergora workflow prepare-manifest ergora-orthogonal-review 1.0.8 \
+ergora workflow prepare-manifest ergora-orthogonal-review 1.0.9 \
   --grant ./review-grant.json --directory ./reviews/engineering-manifest
 
 ergora run review prepare-input ./reviews/candidate-01 \
