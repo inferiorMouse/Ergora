@@ -27,6 +27,8 @@ IDLE = "inactivity_timeout_seconds"
 REVIEW = "engineering-review"
 ROOT_ID = "ergora-orthogonal-review"
 
+pytestmark = pytest.mark.usefixtures("supported_headless_preflight")
+
 
 @pytest.fixture
 def state(tmp_path):

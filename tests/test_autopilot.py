@@ -7011,13 +7011,14 @@ def test_mixed_leaf_modes_dispatch_with_admitted_prompt_limits_after_reload(tmp_
     monkeypatch.setattr(agent_runs.task_mcp, "check_available", lambda: None)
     overrides = {
         "root/analysis/design": {"mode": "text-only"},
+        "root/kernel/assess": {"mode": "text-only"},
         "root/measurement/review": {"mode": "text-only", "effort": "xhigh"},
     }
     expected = {
         "root/flow/map": ("codex", "task-mcp", 240_000),
         "root/analysis/design": ("antigravity-cli", "text-only", 190_000),
         "root/analysis/profile": ("codex", "task-mcp", 240_000),
-        "root/kernel/assess": ("antigravity-cli", "task-mcp", 190_000),
+        "root/kernel/assess": ("antigravity-cli", "text-only", 190_000),
         "root/measurement/review": ("antigravity-cli", "text-only", 190_000),
     }
     started = engine.start_run(

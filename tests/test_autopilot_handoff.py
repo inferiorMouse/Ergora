@@ -297,6 +297,7 @@ def test_final_acceptance_rejects_conflicting_review_requirement(
     assert engine.inspect_run(state, run_id)["state_sha256"] == historical["state_sha256"]
 
 
+@pytest.mark.usefixtures("supported_headless_preflight")
 def test_advance_rejects_missing_frozen_reviewer(tmp_path: Path) -> None:
     state, _ = _make_project(tmp_path)
     omitted = "root/architecture"
