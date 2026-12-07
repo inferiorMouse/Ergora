@@ -49,15 +49,17 @@ The new directory is a complete composition input in the original format. `task.
 
 `verify-input` rereads complete materials using the independent source digest, then checks them against the fixed input's task and `input_digest`. `manifest_digest` preserves the original selection declaration in the task; this command does not reread the original manifest or independently authenticate its provenance. The first prepare directly checks the original manifest and compiled graph; provide a trusted input digest when sharing. If only the input directory remains, `ergora workflow verify-input` can check its own integrity without rechecking the original source packet.
 
-For actual invocation, first register a project and configure an available backend using [single-leaf invocation](../definitions/workflows/leaf-calls.md#call-a-prepared-leaf), then run the original `ergora workflow check-input` / `run-input`. For example, registered project `demo` can explicitly select Codex:
+For actual invocation, first register a project and configure an available backend using [single-leaf invocation](../definitions/workflows/leaf-calls.md#call-a-prepared-leaf), then run the original `ergora workflow check-input` / `run-input`. Bundled `engineering-review` leaves default to `antigravity-cli` (`gemini-4-neon-xhigh`, `effort: "xhigh"`), which requires Linux or WSL2. On native Windows or when switching providers, pass `--allow-provider-switch` with an explicit model, mapped effort floor, and `--backend-reason` — for example, selecting Codex on registered project `demo`:
 
 ```bash
 ergora workflow check-input demo ./reviews/correctness-input \
   --mode text-only \
-  --backend codex --backend-reason "Operator selected an available review backend"
+  --backend codex --model gpt-6.2-astra --effort xhigh \
+  --allow-provider-switch --backend-reason "Operator selected an available review backend"
 ergora workflow run-input demo ./reviews/correctness-input \
   --mode text-only \
-  --backend codex --backend-reason "Operator selected an available review backend" --timeout 240
+  --backend codex --model gpt-6.2-astra --effort xhigh \
+  --allow-provider-switch --backend-reason "Operator selected an available review backend" --timeout 240
 ```
 
 Backend authentication, supported modes, and actual capabilities still follow the original admission checks. The run receipt's `input_digest` should match the selected input receipt. Prefer different backends for executor and reviewer; record actual reasons for fallback and do not call same-backend invocations heterogeneous review. Results and complete frozen inputs remain in the original run; on failure or unknown, read that run first rather than repeating the call automatically. This entry point handles single-leaf review input only and grants no formal candidate or platform approval.

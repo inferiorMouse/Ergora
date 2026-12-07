@@ -27,10 +27,10 @@ _SPECIALIST_PRESET = 'training-optimization'
 _PRESET_BUNDLE_DIGESTS = {
     _SPECIALIST_PRESET: '901ead909cd5cfe88a40e9e2d368b103fa2a8206894ee4d9ba0c08c19691f0fd',
     'engineering-review': '79acfad16102925d030b035ef214f7befc37961d773a5361678e0ffc2e287f10',
-    'training-flow-map': 'cbdbc589a46deff2a4d70f8c3cdb73faeea275c9b299ae746af7c016f294a512',
-    'evidence-report': '0e99ef3973922a3f05182da50c8eb54ed9329d7ac33cd2b43df6b2dda2e1b9f5',
-    'optimization-report': '3005a87d8b17ae2c536ba4b1e10e732c861848e1fd2eb784716a322c1f576773',
-    'template-forge': 'f24f5305fc0663921831a67736f26ee2f50151243d415b50af276526a422ccd7',
+    'training-flow-map': '4e41f04259b16ed0a797fc352cab17c853c199c53dd1620f374983923a3b9cb1',
+    'evidence-report': '6eb8207c8a691147f95ed004db4fbc3b929928c83a474a422b27a0c86414f085',
+    'optimization-report': '1bbf9a2b149b455acdb3d2c9ba4bd0e3f8f2cc62c38af3116db865932e416e9c',
+    'template-forge': '18fa48aa3ad8045119ac6e422c5df4a8638fa9f1400b208135415d518a9d889a',
 }
 _HISTORICAL_COVERAGE_SHA256 = '47d15f6f3c2f9b0d86700e2b202121bc00e907d556d2308cf2b5a5b14a73d502'
 _HISTORICAL_ROOTS = {
@@ -370,6 +370,14 @@ def test_shared_skill_materializes_attachments_empty_directories_and_context(tmp
     workflow = json.loads(root.read_bytes())
     workflow['nodes'][0]['ref']['digest'] = agent_digest
     root.write_text(json.dumps(workflow), encoding='utf-8')
+    catalog_file = preset_copy / 'presets.json'
+    catalog = json.loads(catalog_file.read_bytes())
+    entry = catalog['presets']['evidence-report']
+    entry['bundle_sha256'] = workflows.preset_bundle_sha256({
+        kind + 's': [workflows.preset_reference(preset_copy, kind, name) for name in entry[kind + 's']]
+        for kind in ('agent', 'workflow')
+    })
+    catalog_file.write_bytes(json.dumps(catalog).encode())
 
     state = State(tmp_path / 'state')
     installed = workflows.install_preset(state, 'evidence-report')
@@ -419,7 +427,7 @@ def template_forge(tmp_path):
 def test_template_forge_freezes_one_root_method_and_two_readonly_leaves(template_forge):
     state, recipe, manifest = template_forge
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('proposal-leaves', _FORGE_ROOT, '1.0.3')
+    assert (recipe['runtime'], root['id'], root['version']) == ('proposal-leaves', _FORGE_ROOT, '1.0.4')
     assert recipe['workflows'] == [root]
     shared = _PRESETS_ROOT / 'skills' / _FORGE_ROOT
     raw = (shared / 'SKILL.md').read_bytes()
@@ -456,8 +464,8 @@ def test_template_forge_freezes_one_root_method_and_two_readonly_leaves(template
     assert author['ref']['digest'] != audit['ref']['digest']
     assert workflow['permissions'] == {'read': ['workspace', 'definitions'], 'write': [], 'shell': False, 'network': []}
     for leaf, agent_id, expected_ver in (
-        (author, 'ergora-template-author', '1.0.1'),
-        (audit, 'ergora-template-stress-auditor', '1.0.3'),
+        (author, 'ergora-template-author', '1.0.2'),
+        (audit, 'ergora-template-stress-auditor', '1.0.4'),
     ):
         assert (leaf['ref']['id'], leaf['ref']['version']) == (agent_id, expected_ver)
         assert leaf['permissions'] == workflow['permissions']
@@ -497,7 +505,7 @@ def test_template_forge_compiles_scoped_ports_and_delivers_the_method(template_f
     scope = tmp_path / f'{run_id}.scope.json'
     frozen = mcp.freeze(selected, run_id, scope)
     view = mcp.ResourceView.load(scope, frozen['sha256'])
-    uri = f'definitions/workflow/{_FORGE_ROOT}/1.0.3/{_FORGE_METHOD}'
+    uri = f'definitions/workflow/{_FORGE_ROOT}/1.0.4/{_FORGE_METHOD}'
     assert view.read(uri)['content'].encode() == raw
     assert all(entry['inlined_in_prompt'] for entry in view.list()['files'])
 
@@ -534,7 +542,7 @@ def test_template_forge_rejects_auditor_bound_to_author_digest(tmp_path, preset_
     catalog_file.write_bytes(json.dumps(catalog).encode())
     with pytest.raises(ValueError, match='Definition reference digest mismatch: ergora-template-stress-auditor'):
         workflows.install_preset(state, 'template-forge')
-    assert workflows.library(state.root).lookup(_FORGE_ROOT, '1.0.3') is None
+    assert workflows.library(state.root).lookup(_FORGE_ROOT, '1.0.4') is None
 
 
 @pytest.mark.parametrize('target', ['instructions.md', _FORGE_METHOD])
@@ -552,7 +560,7 @@ def test_template_forge_observer_changes_only_selected_root_text(template_forge,
     )
     checked = workflows.inspect_manifest(Path(candidate['path']), material=True)
     ref = checked['manifest']['root']
-    assert ref['version'] == '1.0.4' and ref['digest'] != root['digest']
+    assert ref['version'] == '1.0.5' and ref['digest'] != root['digest']
     revised = workflows.library(scratch).get(ref['id'], ref['version'])
     assert revised['files'].keys() == original['files'].keys()
     assert {f for f in revised['files'] if revised['files'][f] != original['files'][f]} == {target, 'workflow.json'}

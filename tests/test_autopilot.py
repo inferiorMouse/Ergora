@@ -1607,7 +1607,10 @@ def test_native_codex_routing_diagnostic_uses_verified_failure(tmp_path: Path, m
 
     config_path = tmp_path / "routing.yaml"
     config_path.write_text(
-        "project: demo-proj\nworkflow: training-flow-map\ngoal: Trace the supplied workload\n", encoding="utf-8",
+        "project: demo-proj\nworkflow: training-flow-map\ngoal: Trace the supplied workload\n"
+        "routing:\n  backend: codex\n  model: gpt-6.2-sol\n  effort: xhigh\n"
+        "  allow_provider_switch: true\n  backend_reason: test\n",
+        encoding="utf-8",
     )
     assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", str(config_path), "--stream"]) == 1
     output = capsys.readouterr()
@@ -2538,7 +2541,8 @@ print(json.dumps({{"type": "turn.completed"}}), flush=True)
             "goal": "Prove continuous output survives past inactivity_timeout_seconds",
             "auto_accept": True,
             "budget": {"wall_seconds": 30, "inactivity_timeout_seconds": 1, "max_rounds": 1},
-            "routing": {"backend": "codex", "model": "gpt-6.2-sol"},
+            "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "xhigh",
+                        "allow_provider_switch": True, "backend_reason": "test"},
         },
     )
     assert run_ok["status"] == "completed"
@@ -2561,7 +2565,8 @@ print(json.dumps({{"type": "turn.completed"}}), flush=True)
             "workflow": "training-flow-map",
             "goal": "Prove silent leaf triggers inactivity timeout",
             "budget": {"wall_seconds": 30, "inactivity_timeout_seconds": 1, "max_rounds": 1},
-            "routing": {"backend": "codex", "model": "gpt-6.2-sol"},
+            "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "xhigh",
+                        "allow_provider_switch": True, "backend_reason": "test"},
         },
     )
     assert not after_sleep_file.exists()
@@ -2591,7 +2596,8 @@ print(json.dumps({{"type": "turn.completed"}}), flush=True)
             "workflow": "training-flow-map",
             "goal": "Prove live STOP cancels immediately",
             "budget": {"wall_seconds": 60, "inactivity_timeout_seconds": 30, "max_rounds": 1},
-            "routing": {"backend": "codex", "model": "gpt-6.2-sol"},
+            "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "xhigh",
+                        "allow_provider_switch": True, "backend_reason": "test"},
         },
         options=engine.StartOptions(auto_advance=False),
     )
@@ -2635,7 +2641,8 @@ print(json.dumps({{"type": "turn.completed"}}), flush=True)
                 "leaf_timeout_seconds": 1,
                 "max_rounds": 1,
             },
-            "routing": {"backend": "codex", "model": "gpt-6.2-sol"},
+            "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "xhigh",
+                        "allow_provider_switch": True, "backend_reason": "test"},
         },
     )
     assert run_cap["status"] == "failed"
@@ -4388,7 +4395,8 @@ raise SystemExit(99)
                 "max_concurrency": 2,
                 "max_rounds": 2,
             },
-            "routing": {"backend": "codex", "model": "gpt-6.2-sol"},
+            "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "xhigh",
+                        "allow_provider_switch": True, "backend_reason": "test"},
         },
         options=engine.StartOptions(on_event=tamper_fast_a_on_commit, heartbeat_interval_seconds=0),
     )
@@ -6748,7 +6756,7 @@ def test_node_effort_below_floor_identifies_leaf_and_role_before_dispatch(tmp_pa
     state, _ = _make_project(tmp_path)
     with pytest.raises(
         ValueError,
-        match=r"root/map.*role=performance-analyst.*got 'medium' on codex:gpt-6.2-sol.*at least high",
+        match=r"root/map.*role=performance-analyst.*conflicts with --effort=medium",
     ):
         engine.start_run(
             state,
@@ -8196,20 +8204,20 @@ def test_explicit_node_overrides_and_review_backend_waive_switch_boilerplate_whi
             "goal": "Switch single leaf explicitly",
             "routing": {
                 "node_overrides": {
-                    "root/map": {"backend": "antigravity-cli", "model": "gemini-4-neon-high"},
+                    "root/map": {"backend": "codex", "model": "gpt-6.2-astra", "effort": "xhigh"},
                 },
             },
         },
         options=engine.StartOptions(auto_advance=False),
     )
     route, = node_run["admission"]["routes"]
-    assert route["tool"] == "antigravity-cli" and route["model"] == "gemini-4-neon-high"
+    assert route["tool"] == "codex" and route["model"] == "gpt-6.2-astra"
     leaf_route = _dispatch.routing_for_leaf(node_run["config"]["routing"], "performance-analyst", leaf_path="root/map")
     assert leaf_route["allow_provider_switch"] is True
     assert leaf_route["backend_reason"] == "explicit routing.node_overrides['root/map']"
 
     # 2. invocation_minimum floor is STILL strictly enforced on explicit node_overrides.
-    with pytest.raises(ValueError, match=r"root/map.*got 'low'.*requires effort at least high"):
+    with pytest.raises(ValueError, match=r"root/map.*got 'low'.*requires reasoning_effort at least xhigh"):
         engine.start_run(
             state,
             raw_config={
@@ -8218,7 +8226,7 @@ def test_explicit_node_overrides_and_review_backend_waive_switch_boilerplate_whi
                 "goal": "Below-floor override must still fail",
                 "routing": {
                     "node_overrides": {
-                        "root/map": {"backend": "antigravity-cli", "model": "gemini-4-neon-low"},
+                        "root/map": {"backend": "codex", "model": "gpt-6.2-astra", "effort": "low"},
                     },
                 },
             },
@@ -8253,13 +8261,13 @@ def test_explicit_node_overrides_and_review_backend_waive_switch_boilerplate_whi
                 "project": "demo-proj",
                 "workflow": "training-flow-map",
                 "goal": "Unqualified top-level switch must still require explicit reason",
-                "routing": {"backend": "antigravity-cli", "model": "gemini-4-neon-high"},
+                "routing": {"backend": "codex", "model": "gpt-6.2-astra", "effort": "xhigh"},
             },
             options=engine.StartOptions(auto_advance=False),
         )
 
     # 5. Redundant same-provider review_backend or node_overrides[leaf].backend MUST NOT bypass model pinning.
-    with pytest.raises(ValueError, match=r"requires explicit Codex model"):
+    with pytest.raises(ValueError, match=r"requires explicit antigravity-cli model"):
         engine.start_run(
             state,
             raw_config={
@@ -8267,10 +8275,10 @@ def test_explicit_node_overrides_and_review_backend_waive_switch_boilerplate_whi
                 "workflow": "training-flow-map",
                 "goal": "No-op same-backend override must not bypass model pin",
                 "routing": {
-                    "backend": "codex",
-                    "model": "gpt-6.1-sol",
+                    "backend": "antigravity-cli",
+                    "model": "gemini-4-neon-high",
                     "effort": "high",
-                    "node_overrides": {"root/map": {"backend": "codex"}},
+                    "node_overrides": {"root/map": {"backend": "antigravity-cli"}},
                 },
             },
             options=engine.StartOptions(auto_advance=False),

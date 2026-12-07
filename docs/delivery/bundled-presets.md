@@ -8,7 +8,7 @@ The six presets cover specialist training optimization, orthogonal engineering r
 
 Install `template-forge` with `ergora workflow install-preset template-forge`. Supply the caller's task, the exact incumbent or catalog identity, and examples of a defect and its clean control. The read-only author returns a bounded JSON string in `proposal.artifacts.response`. The required auditor receives the original task and complete proposal. Its native decision is available in `result.decision`. The external evaluator owns grading and promotion.
 
-The current root `ergora-template-forge@1.0.2` carries the shared method at `skills/ergora-template-forge/SKILL.md`. On version 1.0.0, offline checks patched this file and `instructions.md` separately in scratch, preserving both agent digests, the review requirement and the read-only grants. The static prompts measured 3,459 bytes for the author and 3,980 bytes for the auditor. Live model quality and promotion require separate evaluation on the frozen suite.
+The current root `ergora-template-forge@1.0.4` carries the shared method at `skills/ergora-template-forge/SKILL.md`. On version 1.0.0, offline checks patched this file and `instructions.md` separately in scratch, preserving both agent digests, the review requirement and the read-only grants. The static prompts measured 3,459 bytes for the author and 3,980 bytes for the auditor. Live model quality and promotion require separate evaluation on the frozen suite.
 
 All 144 source tests in the preset, model switching, architecture boundary and repository governance suites passed. Two consecutive preset installs from a locally built wheel reproduced the source closure digest.
 

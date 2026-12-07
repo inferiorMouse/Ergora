@@ -1403,7 +1403,7 @@
       "workflows": [
         "ergora-training-flow-map"
       ],
-      "bundle_sha256": "cbdbc589a46deff2a4d70f8c3cdb73faeea275c9b299ae746af7c016f294a512"
+      "bundle_sha256": "4e41f04259b16ed0a797fc352cab17c853c199c53dd1620f374983923a3b9cb1"
     },
     "evidence-report": {
       "description": "Readonly source-linked evidence reports with Markdown and self-contained HTML; no collection, execution or release authority.",
@@ -1414,7 +1414,8 @@
       ],
       "workflows": [
         "ergora-evidence-report"
-      ]
+      ],
+      "bundle_sha256": "6eb8207c8a691147f95ed004db4fbc3b929928c83a474a422b27a0c86414f085"
     },
     "optimization-report": {
       "description": "Readonly optimization reports: scope, algorithm/data flow, redundancy hypotheses, comparable baseline/candidate progression, decisions and original evidence; no collection, execution or adoption authority.",
@@ -1425,7 +1426,8 @@
       ],
       "workflows": [
         "ergora-optimization-report"
-      ]
+      ],
+      "bundle_sha256": "1bbf9a2b149b455acdb3d2c9ba4bd0e3f8f2cc62c38af3116db865932e416e9c"
     },
     "engineering-review": {
       "description": "Readonly four-leaf engineering review covering architecture, code quality, behavioral correctness, and test quality.",
@@ -1453,7 +1455,7 @@
       "workflows": [
         "ergora-template-forge"
       ],
-      "bundle_sha256": "f24f5305fc0663921831a67736f26ee2f50151243d415b50af276526a422ccd7"
+      "bundle_sha256": "18fa48aa3ad8045119ac6e422c5df4a8638fa9f1400b208135415d518a9d889a"
     }
   }
 }

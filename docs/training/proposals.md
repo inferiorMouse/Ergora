@@ -32,10 +32,10 @@ For each intervention, record its source or measurement evidence, invariants, bu
 
 ```bash
 ergora workflow install-preset training-flow-map
-ergora workflow show ergora-training-flow-map 1.1.4 --material
+ergora workflow show ergora-training-flow-map 1.1.5 --material
 ```
 
-This root provides independent read-only leaf `root/map`, with Agent `ergora-training-flow-analyst@1.1.3`. Generate grant/manifest for root `ergora-training-flow-map@1.1.4` through [complete manifest and single-leaf input](../definitions/workflows/leaf-calls.md#prepare-complete-single-leaf-input), supplying complete training entry points, callers, actual configuration, requirements and existing original reports. Complete `review read` results from an [exact local package](../review/materials.md) can also serve as task. The Skill is self-contained without external attachments and supports authenticated backends' `text-only` mode.
+This root provides independent read-only leaf `root/map`, with Agent `ergora-training-flow-analyst@1.1.4`. Generate grant/manifest for root `ergora-training-flow-map@1.1.5` through [complete manifest and single-leaf input](../definitions/workflows/leaf-calls.md#prepare-complete-single-leaf-input), supplying complete training entry points, callers, actual configuration, requirements and existing original reports. Complete `review read` results from an [exact local package](../review/materials.md) can also serve as task. The Skill is self-contained without external attachments and supports authenticated backends' `text-only` mode.
 
 ```bash
 ergora workflow prepare-from-manifest ./flow-map-manifest root/map \

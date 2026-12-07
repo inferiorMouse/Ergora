@@ -24,7 +24,7 @@ flowchart TD
 
 ## 权限字段与静态预算
 
-在 `demo-opt` 中，`$WORK_DIR/grant.json` 将 `ergora-training-flow-map@1.1.4` 约束在只读上限与有界静态展开内：
+在 `demo-opt` 中，`$WORK_DIR/grant.json` 将 `ergora-training-flow-map@1.1.5` 约束在只读上限与有界静态展开内：
 
 ```json
 {

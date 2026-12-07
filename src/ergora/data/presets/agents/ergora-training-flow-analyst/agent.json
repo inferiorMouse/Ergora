@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-training-flow-analyst",
-  "version": "1.1.3",
+  "version": "1.1.4",
   "description": "Readonly source-anchored training algorithm, dependency and lifetime analysis.",
   "roles": [
     "performance-analyst",
@@ -13,9 +13,9 @@
     "redundancy-hypotheses"
   ],
   "backend": {
-    "tool": "codex",
-    "model": "gpt-6.2-sol",
-    "reasoning_effort": "high"
+    "tool": "antigravity-cli",
+    "model": "gemini-4-neon-xhigh",
+    "effort": "xhigh"
   },
   "resources": [
     {
@@ -32,7 +32,8 @@
     }
   ],
   "invocation_minimum": {
-    "model": "gpt-6.2-sol",
-    "reasoning_effort": "high"
+    "tool": "antigravity-cli",
+    "model": "gemini-4-neon-xhigh",
+    "effort": "xhigh"
   }
 }

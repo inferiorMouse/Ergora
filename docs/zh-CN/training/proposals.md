@@ -32,10 +32,10 @@ JSON 输入输出与采用流程见[Skill 评价](../improvement/skills-and-eval
 
 ```bash
 ergora workflow install-preset training-flow-map
-ergora workflow show ergora-training-flow-map 1.1.4 --material
+ergora workflow show ergora-training-flow-map 1.1.5 --material
 ```
 
-该根提供独立只读叶节点 `root/map`，绑定 Agent `ergora-training-flow-analyst@1.1.3`。请通过[完整清单与单叶输入](../definitions/workflows/leaf-calls.md#准备完整的单叶输入)为根 `ergora-training-flow-map@1.1.4` 生成授权文件和清单，并提供完整训练入口、调用方、实际配置、要求及已有原报告。来自[精确本地材料包](../review/materials.md)的完整 `review read` 结果也可作为任务输入。该 Skill 自包含且无外部附件，支持已认证后端的 `text-only` 模式。
+该根提供独立只读叶节点 `root/map`，绑定 Agent `ergora-training-flow-analyst@1.1.4`。请通过[完整清单与单叶输入](../definitions/workflows/leaf-calls.md#准备完整的单叶输入)为根 `ergora-training-flow-map@1.1.5` 生成授权文件和清单，并提供完整训练入口、调用方、实际配置、要求及已有原报告。来自[精确本地材料包](../review/materials.md)的完整 `review read` 结果也可作为任务输入。该 Skill 自包含且无外部附件，支持已认证后端的 `text-only` 模式。
 
 ```bash
 ergora workflow prepare-from-manifest ./flow-map-manifest root/map \

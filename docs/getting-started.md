@@ -66,7 +66,7 @@ cat > "$WORK_DIR/grant.json" <<'EOF'
   "limits": {"depth": 8, "instances": 16, "concurrency": 4, "material_bytes": 262144}
 }
 EOF
-ergora workflow preview ergora-training-flow-map 1.1.4 --grant "$WORK_DIR/grant.json" \
+ergora workflow preview ergora-training-flow-map 1.1.5 --grant "$WORK_DIR/grant.json" \
   > "$WORK_DIR/preview.json"
 ```
 
@@ -77,7 +77,7 @@ read_receipt_field() {
   python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$1" "$2"
 }
 PREVIEW_SHA="$(read_receipt_field "$WORK_DIR/preview.json" preview_sha256)"
-ergora workflow freeze-manifest ergora-training-flow-map 1.1.4 \
+ergora workflow freeze-manifest ergora-training-flow-map 1.1.5 \
   --grant "$WORK_DIR/grant.json" --preview-sha256 "$PREVIEW_SHA" \
   > "$WORK_DIR/manifest-receipt.json"
 MANIFEST_PATH="$(read_receipt_field "$WORK_DIR/manifest-receipt.json" path)"
@@ -217,7 +217,7 @@ The console uses first-party assets with no Node build and no external CDN. Open
 
 Ergora keeps three decisions separate so an agent message never grants approval.
 
-1. **Proposal**: `ergora-training-specialist-proposal@1.0.7` recommends changes under readonly permissions (`training-flow-map`, plans, and reviews).
+1. **Proposal**: `ergora-training-specialist-proposal@1.0.8` recommends changes under readonly permissions (`training-flow-map`, plans, and reviews).
 2. **Execution** requires an explicit grant for the selected Job request.
 3. **Adoption** requires the project owner to review the measured results and correctness checks for the exact candidate.
 

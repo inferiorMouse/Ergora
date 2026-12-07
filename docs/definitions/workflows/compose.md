@@ -284,18 +284,18 @@ Run `ergora workflow presets` to retrieve the exact roots and versions in your i
 
 | Preset | Current workflow root | Purpose |
 |---|---|---|
-| `training-optimization` | `ergora-training-specialist-proposal@1.0.7` | Runtime probe, four parallel domain specialists, synthesis, and independent measurement review across nineteen canonical directions. [Direction selection](../../training/specialists.md) |
-| `engineering-review` | `ergora-orthogonal-review@1.0.8` | Four required reviews of the same candidate covering architecture, code quality, correctness, and test quality. [Invoke and aggregate](../../review/invoke-and-aggregate.md) |
-| `training-flow-map` | `ergora-training-flow-map@1.1.4` | Map complete training source and configuration through `root/map`. [Getting Started](../../getting-started.md) |
-| `evidence-report` | `ergora-evidence-report@1.0.5` | Author engineering, research, or experiment reports from original materials through `root/author`. [Evidence reports](../../review/evidence-reports.md) |
-| `optimization-report` | `ergora-optimization-report@1.0.3` | Report original baselines, candidates, measurements, and decisions through `root/author`. [Optimization reports](../../review/evidence-reports.md) |
-| `template-forge` | `ergora-template-forge@1.0.2` | Propose one template change and audit it against the original task. [Template authoring](../../delivery/bundled-presets.md) |
+| `training-optimization` | `ergora-training-specialist-proposal@1.0.8` | Runtime probe, four parallel domain specialists, synthesis, and independent measurement review across nineteen canonical directions. [Direction selection](../../training/specialists.md) |
+| `engineering-review` | `ergora-orthogonal-review@1.0.9` | Four required reviews of the same candidate covering architecture, code quality, correctness, and test quality. [Invoke and aggregate](../../review/invoke-and-aggregate.md) |
+| `training-flow-map` | `ergora-training-flow-map@1.1.5` | Map complete training source and configuration through `root/map`. [Getting Started](../../getting-started.md) |
+| `evidence-report` | `ergora-evidence-report@1.0.6` | Author engineering, research, or experiment reports from original materials through `root/author`. [Evidence reports](../../review/evidence-reports.md) |
+| `optimization-report` | `ergora-optimization-report@1.0.4` | Report original baselines, candidates, measurements, and decisions through `root/author`. [Optimization reports](../../review/evidence-reports.md) |
+| `template-forge` | `ergora-template-forge@1.0.4` | Propose one template change and audit it against the original task. [Template authoring](../../delivery/bundled-presets.md) |
 
 ```bash
 ergora workflow presets
 ergora workflow install-preset engineering-review
-ergora workflow show ergora-orthogonal-review 1.0.8 --material
-ergora workflow agents show ergora-architecture-reviewer 1.0.4 --material
+ergora workflow show ergora-orthogonal-review 1.0.9 --material
+ergora workflow agents show ergora-architecture-reviewer 1.0.6 --material
 ```
 
 Preview and freeze the selected root using the [complete-manifest procedure](#save-and-share-a-complete-composition), or use `workflow lock --preset` and `workflow sync` to share the exact dependency closure. Both report authors consume the same Skill from the shared library. Each frozen bundle includes the complete resources and digests. Attach pretraining and posttraining Skills to [custom domain reviewers](../../review/training.md) when needed.

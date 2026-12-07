@@ -1213,9 +1213,10 @@ def _install_observer_workflow(state, tmp_path, variant):
 
 
 @pytest.fixture
-def observer_run(tmp_path, monkeypatch, request):
+def observer_run(tmp_path, monkeypatch, request, supported_headless_preflight):
     import hashlib
 
+    from ergora.agents import backends as agent_backends
     from ergora.agents import invocation
     from ergora.autopilot import engine
     from ergora.definitions import workflows
@@ -1246,9 +1247,24 @@ def observer_run(tmp_path, monkeypatch, request):
             body["artifacts"] = {"response": json.dumps(response)}
         raw = json.dumps(body).encode()
         (output / "result.json").write_bytes(raw)
-        event = {"type": "turn.completed", "usage": {"input_tokens": 9000, "output_tokens": 1000}}
-        (output / "stdout.txt").write_bytes(json.dumps(event).encode() + b"\n")
-        return {"status": "succeeded", "result_sha256": hashlib.sha256(raw).hexdigest()}
+        if binding.get("tool") == "antigravity-cli":
+            cid = "conv-observer"
+            events = [
+                {"event": "init", "conversation_id": cid, "init": {"model": binding.get("model", "gemini-4-neon-xhigh")}},
+                {"event": "result", "conversation_id": cid, "result": {
+                    "conversation_id": cid, "model": binding.get("model", "gemini-4-neon-xhigh"),
+                    "usage": {"input_tokens": 9000, "cache_read_tokens": 0, "output_tokens": 1000, "total_tokens": 10000},
+                }},
+            ]
+            (output / "stdout.txt").write_bytes(b"".join(json.dumps(e).encode() + b"\n" for e in events))
+        else:
+            event = {"type": "turn.completed", "usage": {"input_tokens": 9000, "output_tokens": 1000}}
+            (output / "stdout.txt").write_bytes(json.dumps(event).encode() + b"\n")
+        return invocation.record_telemetry(
+            {"status": "succeeded", "result_sha256": hashlib.sha256(raw).hexdigest()},
+            output,
+            agent_backends.for_binding(binding),
+        )
 
     monkeypatch.setattr(invocation, "invoke", native)
     # Simulate a long completed production task with a deterministic advancing clock,

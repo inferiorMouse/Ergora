@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-template-forge",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Read-only template authoring with a required adversarial review.",
   "resources": [
     {
@@ -51,8 +51,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-template-author",
-        "version": "1.0.1",
-        "digest": "bf02a9ac3ac3288abe83c344cbbfc939d35bde4c79704113c1f7227fe89ef5aa"
+        "version": "1.0.2",
+        "digest": "61c427dc3320428cb36adb43c12c1ebdd15e60e0ba1020402dfa2e4e9e62ae96"
       },
       "role": "implementer",
       "depends_on": [],
@@ -76,8 +76,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-template-stress-auditor",
-        "version": "1.0.3",
-        "digest": "dcca40eedf46b1d11a40bfbc4ef012121f6b6db50743f68035ec0bb8688ccb7e"
+        "version": "1.0.4",
+        "digest": "1ff132e1f9c66d73f9b5401f0c4d327b83f23929a6d82b1ec742285b288b7067"
       },
       "role": "reviewer",
       "review_requirement": "required",

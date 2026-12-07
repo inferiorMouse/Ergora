@@ -2,20 +2,20 @@
 
 [English](../../review/evidence-reports.md) · 简体中文 · [文档目录](../../README.zh-CN.md)
 
-`evidence-report` preset 提供只读报告作者 `ergora-evidence-report-author@1.0.4`、工作流根 `ergora-evidence-report@1.0.5` 及独立叶 `root/author`。它将操作员完整提供的工程、研究或实验材料整理为 Markdown 与静态自包含 HTML，附带来源、实际覆盖范围与未验证范围。与不调用 LLM、直接读取原审查运行的程序化命令 [`review report`](materials.md) 不同，该叶是一次显式的报告作者调用，不签发正式批准。
+`evidence-report` preset 提供只读报告作者 `ergora-evidence-report-author@1.0.5`、工作流根 `ergora-evidence-report@1.0.6` 及独立叶 `root/author`。它将操作员完整提供的工程、研究或实验材料整理为 Markdown 与静态自包含 HTML，附带来源、实际覆盖范围与未验证范围。与不调用 LLM、直接读取原审查运行的程序化命令 [`review report`](materials.md) 不同，该叶是一次显式的报告作者调用，不签发正式批准。
 
 ## 优化报告
 
-显式选择 `optimization-report` 可使用工作流根 `ergora-optimization-report@1.0.3` 与作者 `ergora-optimization-report-author@1.0.2`，保持相同的 `root/author`、只读上限与四字段响应。它完整保留通用证据报告 Skill，并新增专用的[优化报告 Skill](../../../src/ergora/data/presets/agents/ergora-optimization-report-author/skills/ergora-optimization-report/SKILL.md)与[占位结构模板](../../../src/ergora/data/presets/agents/ergora-optimization-report-author/skills/ergora-optimization-report/assets/optimization-report-template.md)（模板全文作为上下文资源进入冻结 prompt）。
+显式选择 `optimization-report` 可使用工作流根 `ergora-optimization-report@1.0.4` 与作者 `ergora-optimization-report-author@1.0.3`，保持相同的 `root/author`、只读上限与四字段响应。它完整保留通用证据报告 Skill，并新增专用的[优化报告 Skill](../../../src/ergora/data/presets/agents/ergora-optimization-report-author/skills/ergora-optimization-report/SKILL.md)与[占位结构模板](../../../src/ergora/data/presets/agents/ergora-optimization-report-author/skills/ergora-optimization-report/assets/optimization-report-template.md)（模板全文作为上下文资源进入冻结 prompt）。
 
 请提供完整原任务、算法/计算/数据流分析（例如原 `training-flow-map` 结果）、冗余证据、基线以及每次保留试次的完整配置、实际输出路径、原始测量与质量检查。报告依次涵盖范围/目标、源码流与冗余假设、可比基线/候选表格、诊断、决策与剩余瓶颈，完整保留组合配置、负结果、缺失证据以及实测/估算/未验证区分。不同阶段、硬件或有效工作量分表呈现，MFU 按需选用。该作者既不运行流图前驱，也不执行性能测量。
 
 ```bash
 ergora workflow install-preset optimization-report
-ergora workflow show ergora-optimization-report 1.0.3 --material
+ergora workflow show ergora-optimization-report 1.0.4 --material
 ```
 
-随后沿用下文的授权与显式调用流程，将 `prepare-manifest` 工作流与版本替换为 `ergora-optimization-report 1.0.3`并使用新的 manifest/输入/输出目录。原证据、静态 HTML 检查与显式导出义务保持不变。报告既不校验工作负载，也不构成性能验收。
+随后沿用下文的授权与显式调用流程，将 `prepare-manifest` 工作流与版本替换为 `ergora-optimization-report 1.0.4` 并使用新的 manifest/输入/输出目录。原证据、静态 HTML 检查与显式导出义务保持不变。报告既不校验工作负载，也不构成性能验收。
 
 ## 准备原始材料
 
@@ -40,7 +40,7 @@ ergora workflow show ergora-optimization-report 1.0.3 --material
 
 ```bash
 ergora workflow install-preset evidence-report
-ergora workflow show ergora-evidence-report 1.0.5 --material
+ergora workflow show ergora-evidence-report 1.0.6 --material
 ```
 
 按新根的精确只读上限保存 `report-grant.json`：
@@ -54,18 +54,17 @@ ergora workflow show ergora-evidence-report 1.0.5 --material
 ```
 
 ```bash
-ergora workflow prepare-manifest ergora-evidence-report 1.0.5 \
+ergora workflow prepare-manifest ergora-evidence-report 1.0.6 \
   --grant ./report-grant.json --directory ./report-manifest
 ergora workflow prepare-from-manifest ./report-manifest root/author \
-  --task ./report-task.md --directory ./report-input --max-prompt-bytes 250000
+  --task ./report-task.md --directory ./report-input --max-prompt-bytes 190000
 ergora workflow verify-input ./report-input --material
-ergora workflow check-input my-project ./report-input --mode text-only --backend codex
-ergora workflow run-input my-project ./report-input --mode text-only --backend codex \
-  --backend-reason "Explicit report author selection" --timeout 300
+ergora workflow check-input my-project ./report-input --mode text-only
+ergora workflow run-input my-project ./report-input --mode text-only --timeout 300
 ergora run graph leaf my-project RUN_ID > ./report-observation.json
 ```
 
-完整 Skill 自包含，在 `text-only` 模式下直接内联即可，无需 MCP 附件或新工具授权。`max-prompt-bytes` 约束完整 UTF-8 prompt 长度，不承诺模型上下文容量。内置作者要求 Codex `gpt-6.2-sol` 且思考强度至少 `high`，覆盖须满足该定义下限；其他后端示例仅适用于未声明此下限的自定义定义且仍须通过角色/模式准入。必要时通过 `--codex-config` 提供操作员既有 provider 配置，模板不存 provider 凭据。准入检查不调用模型，也不证明安装或认证。失败不自动回退或隐式重发；失败、未知或超时的原运行须保留并沿原所有者对账。
+完整 Skill 自包含，在 `text-only` 模式下直接内联即可，无需 MCP 附件或新工具授权。`max-prompt-bytes` 约束完整 UTF-8 prompt 长度，不承诺模型上下文容量。内置作者默认使用 `antigravity-cli` `gemini-4-neon-xhigh`（`effort: "xhigh"`，Linux 或 WSL2），覆盖须满足该定义下限；切换后端（含原生 Windows 环境）须传入 `--allow-provider-switch`、目标模型、映射后满足下限的推理强度及 `--backend-reason`。切换到自定义 Codex provider 时可通过 `--codex-config` 提供操作员既有配置，模板不存 provider 凭据。准入检查不调用模型，也不证明安装或认证。失败不自动回退或隐式重发；失败、未知或超时的原运行须保留并沿原所有者对账。
 
 ## 检查原结果并导出阅读视图
 

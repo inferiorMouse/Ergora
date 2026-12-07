@@ -49,15 +49,17 @@ ergora run review verify-input ./reviews/candidate-01 \
 
 `verify-input` 会使用独立来源摘要重新读取完整材料，再与固定输入中的任务和 `input_digest` 核对。`manifest_digest` 保留任务中的原始选择声明；该命令不重新读取原始 manifest，也不独立认证其来源。首次 prepare 会直接检查原始 manifest 和编译后的图；共享时请提供可信的输入摘要。如果仅剩输入目录，可使用 `ergora workflow verify-input` 校验其自身完整性，而无需复核原始来源材料包。
 
-实际调用前，请先按[单叶调用](../definitions/workflows/leaf-calls.md#调用准备好的叶)登记项目并配置可用后端，再运行原 `ergora workflow check-input` / `run-input`。例如，已登记项目 `demo` 可以显式选择 Codex：
+实际调用前，请先按[单叶调用](../definitions/workflows/leaf-calls.md#调用准备好的叶)登记项目并配置可用后端，再运行原 `ergora workflow check-input` / `run-input`。内置 `engineering-review` 叶默认绑定 `antigravity-cli`（`gemini-4-neon-xhigh`、`effort: "xhigh"`），要求运行在 Linux 或 WSL2。在原生 Windows 或需要切换后端时，须同时传入 `--allow-provider-switch`、目标模型、满足映射下限的 `--effort` 与 `--backend-reason`——例如为已登记项目 `demo` 显式切换至 Codex：
 
 ```bash
 ergora workflow check-input demo ./reviews/correctness-input \
   --mode text-only \
-  --backend codex --backend-reason "操作者选择了可用的审查后端"
+  --backend codex --model gpt-6.2-astra --effort xhigh \
+  --allow-provider-switch --backend-reason "操作者选择了可用的审查后端"
 ergora workflow run-input demo ./reviews/correctness-input \
   --mode text-only \
-  --backend codex --backend-reason "操作者选择了可用的审查后端" --timeout 240
+  --backend codex --model gpt-6.2-astra --effort xhigh \
+  --allow-provider-switch --backend-reason "操作者选择了可用的审查后端" --timeout 240
 ```
 
 后端认证、受支持模式与实际能力仍遵循原有的准入检查。运行回执中的 `input_digest` 应与所选输入回执一致。执行者与审查者优先使用不同后端；回退至同一后端时须记录实际原因，不得将同后端调用称为异构审查。结果与完整冻结输入保留在原运行记录中；发生失败或未知结果时应先读取该原运行，不要自动重复调用。此入口仅处理单叶审查输入，不授予任何正式候选或平台批准。

@@ -3417,7 +3417,11 @@ def test_optimization_report_template_and_sibling_attachment_visibility(tmp_path
     inspected = workflow_definitions.inspect_input(Path(prepared["path"]), material=True)
     leaf = next(i for i in inspected["composition"]["instances"] if i["path"] == "root/author")
     assert any(r["kind"] == "context" and any(s["path"] == template_rel for s in r["sources"]) for r in leaf["resources"])
-    checked = agent_runs.check_input(state, "demo", Path(prepared["path"]), mode="text-only", backend="codex")
+    checked = agent_runs.check_input(
+        state, "demo", Path(prepared["path"]), mode="text-only",
+        backend="codex", model="gpt-6.2-astra", effort="xhigh",
+        allow_provider_switch=True, reason="Check optimization report template visibility",
+    )
     assert "diagnostics" not in checked
 
     # Same-bundle context excludes template.md; workflow-owned same-named context does NOT mask agent's guide.md.
