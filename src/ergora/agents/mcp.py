@@ -12,6 +12,8 @@ import sys
 import tempfile
 import threading
 import time
+from bisect import bisect_left
+from collections.abc import Callable
 from contextlib import aclosing, contextmanager, suppress
 from dataclasses import dataclass
 from difflib import get_close_matches
@@ -54,11 +56,14 @@ from ergora.storage.assets import (
 from ergora.storage.git import GitMaterials
 
 _MAX_RESOURCE_BYTES = 10_000_000
+_MAX_EXTERNAL_LINE_INDEX_BYTES = 10 << 20
 _PAGE_BYTES = 65_536
 _REPO_BYTES = 128 << 20
 _SCAN_BYTES = 8 << 20
 _MAX_QUERIES = 256
 _GREP_PREVIEW_BYTES = 160
+_LINE_BREAK_RE = re.compile(rb"\r\n|\n|\r")
+_MAX_UNREAD_RANGES = 16
 
 
 def check_available() -> None:
@@ -336,68 +341,342 @@ class ScopeMounts(TypedDict, total=False):
     max_response_bytes: int | None
 
 
+class GrepOptions(TypedDict, total=False):
+    ignore_case: bool
+    cursor: int
+    max_scan_bytes: int
+    max_hits: int
+
+
+@dataclass(frozen=True, slots=True)
+class _GrepQuery:
+    selected_uris: list[str]
+    total_bytes: int
+    needle: bytes
+    ignore_case: bool
+    cursor: int
+    max_scan_bytes: int
+    max_hits: int
+
+
 def _serialized_response_bytes(payload: dict) -> int:
     """Upper bound on MCP JSON tool-output UTF-8 byte length (matches indent=2 wire format)."""
     return len(json.dumps(payload, indent=2, ensure_ascii=True).encode("utf-8"))
 
 
-def _read_result(uri: str, details: dict, offset: int, chunk: bytes) -> dict:
-    size = details["size"]
-    end = offset + len(chunk)
-    try:
-        text, encoding = chunk.decode("utf-8"), "utf-8"
-    except UnicodeDecodeError:
-        text, encoding = base64.b64encode(chunk).decode("ascii"), "base64"
-    return {"uri": uri, "sha256": details["sha256"], "size": size,
-            **{k: details[k] for k in ("commit", "overlay_sha256") if k in details},
-            "offset": offset, "encoding": encoding, "content": text,
-            "next_offset": end if end < size else None}
+def _nth_break_end(block: bytes, n: int) -> int:
+    for index, match in enumerate(_LINE_BREAK_RE.finditer(block), 1):
+        if index == n:
+            return match.end()
+    raise ValueError("Task MCP line index out of range")
+
+
+@dataclass(frozen=True, slots=True)
+class _LineIndex:
+    size: int
+    line_offsets: list[int]
+    total_lines: int
+
+    def line_start_offset(self, line_no: int, read_block: Callable[[int, int], bytes]) -> int:
+        if line_no == 1:
+            return 0
+        needed = line_no - 1
+        block_idx = bisect_left(self.line_offsets, needed) - 1
+        block_start = block_idx * _PAGE_BYTES
+        block = read_block(block_start, min(block_start + _PAGE_BYTES, self.size))
+        return block_start + _nth_break_end(block, needed - self.line_offsets[block_idx])
+
+    def line_at_offset(self, byte_offset: int, read_block: Callable[[int, int], bytes]) -> int:
+        block_idx = byte_offset // _PAGE_BYTES
+        block_start = block_idx * _PAGE_BYTES
+        local = byte_offset - block_start
+        block = read_block(block_start, min(block_start + _PAGE_BYTES, self.size))
+        return 1 + self.line_offsets[block_idx] + _line_break_count(block[:local], block[local:local + 1])
+
+
+class _LineIndexBuilder:
+    __slots__ = ("ends_with_break", "line_offsets", "prev_cr")
+
+    def __init__(self) -> None:
+        self.line_offsets: list[int] = [0]
+        self.prev_cr = False
+        self.ends_with_break = False
+
+    def feed(self, block: bytes) -> None:
+        if self.prev_cr and block.startswith(b"\n"):
+            self.line_offsets[-1] -= 1
+        self.line_offsets.append(self.line_offsets[-1] + _line_break_count(block))
+        self.prev_cr = block.endswith(b"\r")
+        self.ends_with_break = block.endswith((b"\n", b"\r"))
+
+    def finish(self, size: int) -> _LineIndex:
+        total_lines = 0 if size == 0 else self.line_offsets[-1] + (0 if self.ends_with_break else 1)
+        return _LineIndex(size, self.line_offsets, total_lines)
+
+
+def _build_line_index(size: int, read_block: Callable[[int, int], bytes], *, read_step: int = _PAGE_BYTES) -> _LineIndex:
+    builder = _LineIndexBuilder()
+    if read_step == _PAGE_BYTES:
+        for offset in range(0, size, _PAGE_BYTES):
+            builder.feed(read_block(offset, min(offset + _PAGE_BYTES, size)))
+        return builder.finish(size)
+    buf = bytearray()
+    for offset in range(0, size, read_step):
+        buf.extend(read_block(offset, min(offset + read_step, size)))
+        while len(buf) >= _PAGE_BYTES:
+            builder.feed(bytes(buf[:_PAGE_BYTES]))
+            del buf[:_PAGE_BYTES]
+    if buf:
+        builder.feed(bytes(buf))
+    return builder.finish(size)
+
+
+def _merge_byte_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not spans:
+        return []
+    merged = [min(spans)]
+    for start, finish in sorted(spans)[1:]:
+        prev_start, prev_finish = merged[-1]
+        if start <= prev_finish:
+            merged[-1] = (prev_start, max(prev_finish, finish))
+        else:
+            merged.append((start, finish))
+    return merged
+
+
+def _unread_line_ranges(
+    size: int,
+    spans: list[tuple[int, int]],
+    line_index: _LineIndex,
+    read_block: Callable[[int, int], bytes],
+) -> list[list[int]]:
+    missing: list[tuple[int, int]] = []
+    if not spans:
+        if size > 0:
+            missing.append((0, size))
+    else:
+        cursor = 0
+        for start, finish in sorted(spans):
+            if start > cursor:
+                missing.append((cursor, start))
+            cursor = max(cursor, finish)
+        if cursor < size:
+            missing.append((cursor, size))
+    if not missing:
+        return []
+    merged: list[list[int]] = []
+    for start, finish in missing:
+        first_line = line_index.line_at_offset(start, read_block)
+        last_line = line_index.line_at_offset(finish - 1, read_block)
+        if merged and first_line <= merged[-1][1] + 1:
+            merged[-1][1] = max(merged[-1][1], last_line)
+        else:
+            merged.append([first_line, last_line])
+    if len(merged) > _MAX_UNREAD_RANGES:
+        merged = [*merged[:_MAX_UNREAD_RANGES - 1], [merged[_MAX_UNREAD_RANGES - 1][0], merged[-1][1]]]
+    return merged
+
+
+def _chunk_ends_line(chunk: bytes, end: int, size: int, next_byte: bytes) -> bool:
+    return end == size or chunk.endswith(b"\n") or (chunk.endswith(b"\r") and next_byte != b"\n")
+
+
+def _complete_line_ends(valid_bytes: bytes, offset: int, size: int, next_byte: bytes) -> list[int]:
+    total = len(valid_bytes)
+    ends = [
+        match.end()
+        for match in _LINE_BREAK_RE.finditer(valid_bytes)
+        if not (match.end() == total and valid_bytes.endswith(b"\r") and offset + total < size and next_byte == b"\n")
+    ]
+    if offset + total == size and (not ends or ends[-1] != total):
+        ends.append(total)
+    return ends
+
+
+@dataclass(slots=True)
+class _ReadContext:
+    uri: str
+    details: dict
+    offset: int
+    size: int
+    window: bytes
+    window_truncated: bool
+    peek_byte: bytes
+    limit: int
+    enforce_limit: bool
+    snap_lines: bool
+    line_index: _LineIndex | None
+    start_line_at_offset: int | None
+    prior_spans: list[tuple[int, int]] | None
+    read_block: Callable[[int, int], bytes]
+
+
+def _read_payload(ctx: _ReadContext, chunk: bytes, *, binary: bool = False, line_truncated: bool = False) -> dict:
+    end = ctx.offset + len(chunk)
+    eof = end == ctx.size
+    payload: dict[str, Any] = {
+        "uri": ctx.uri,
+        "sha256": ctx.details["sha256"],
+        "size": ctx.size,
+        **{k: ctx.details[k] for k in ("commit", "overlay_sha256") if k in ctx.details},
+        "offset": ctx.offset,
+        "encoding": "base64" if binary else "utf-8",
+        "content": base64.b64encode(chunk).decode("ascii") if binary else chunk.decode("utf-8"),
+        "next_offset": end if end < ctx.size else None,
+        "start_line": None,
+        "end_line": None,
+        "total_lines": None,
+        "next_line": None,
+        "eof": eof,
+    }
+    if ctx.prior_spans is not None and ctx.line_index is not None:
+        spans = _merge_byte_spans([*ctx.prior_spans, (ctx.offset, end)])
+        payload["unread_ranges"] = _unread_line_ranges(ctx.size, spans, ctx.line_index, ctx.read_block)
+    if binary:
+        return payload
+    payload["total_lines"] = ctx.line_index.total_lines if ctx.line_index is not None else (0 if ctx.size == 0 else None)
+    if chunk:
+        start_line = ctx.start_line_at_offset
+        end_line = (start_line + _line_break_count(chunk[:-1], chunk[-1:])) if start_line is not None else None
+        next_byte = ctx.window[len(chunk):len(chunk) + 1] if len(chunk) < len(ctx.window) else ctx.peek_byte
+        ended_line = _chunk_ends_line(chunk, end, ctx.size, next_byte)
+        payload["start_line"] = start_line
+        payload["end_line"] = end_line
+        if not eof and not line_truncated and ended_line and end_line is not None and ctx.line_index is not None:
+            payload["next_line"] = end_line + 1
+    if line_truncated:
+        payload["line_truncated"] = True
+    return payload
 
 
 def _decode_utf8_prefix(window: bytes, *, allow_tail_trim: bool) -> str | None:
     try:
         return window.decode("utf-8")
-    except UnicodeDecodeError:
-        if not allow_tail_trim:
+    except UnicodeDecodeError as exc:
+        if not allow_tail_trim or exc.reason != "unexpected end of data" or exc.end != len(window) or exc.start == 0:
             return None
-        for trim in (1, 2, 3):
-            if len(window) <= trim:
-                break
-            try:
-                return window[:-trim].decode("utf-8")
-            except UnicodeDecodeError:
-                continue
-        return None
+        try:
+            return window[:exc.start].decode("utf-8")
+        except UnicodeDecodeError:
+            return None
 
 
-def _fit_read_payload(uri: str, details: dict, offset: int, window: bytes, limit: int) -> dict:
-    payload = _read_result(uri, details, offset, window)
-    if limit >= _PAGE_BYTES or _serialized_response_bytes(payload) <= limit:
-        return payload
-    text = _decode_utf8_prefix(window, allow_tail_trim=offset + len(window) < details["size"])
-    if text is not None:
-        lo, hi = 0, len(text)
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            candidate = _read_result(uri, details, offset, text[:mid].encode("utf-8"))
-            if _serialized_response_bytes(candidate) <= limit:
-                lo = mid
-            else:
-                hi = mid - 1
-        fitted = _read_result(uri, details, offset, text[:lo].encode("utf-8"))
-    else:
-        lo, hi = 0, len(window)
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            candidate = _read_result(uri, details, offset, window[:mid])
-            if _serialized_response_bytes(candidate) <= limit:
-                lo = mid
-            else:
-                hi = mid - 1
-        fitted = _read_result(uri, details, offset, window[:lo])
-    if (window and lo == 0) or _serialized_response_bytes(fitted) > limit:
+def _is_incomplete_utf8_start(window: bytes, lookahead: bytes = b"") -> bool:
+    try:
+        window.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        if exc.reason != "unexpected end of data" or exc.start != 0 or exc.end != len(window):
+            return False
+        if not lookahead:
+            return True
+        combined = window + lookahead
+        try:
+            combined.decode("utf-8")
+            return True
+        except UnicodeDecodeError as next_exc:
+            return next_exc.start > 0
+    return False
+
+
+def _promote_coverage_transition(ctx: _ReadContext, valid_bytes: bytes, line_ends: list[int], best_idx: int) -> int:
+    if not ctx.prior_spans:
+        return best_idx
+
+    def fits(k: int) -> bool:
+        return _serialized_response_bytes(_read_payload(ctx, valid_bytes[:line_ends[k - 1]])) <= ctx.limit
+
+    for prior_start, _ in ctx.prior_spans:
+        if prior_start <= ctx.offset:
+            continue
+        k = bisect_left(line_ends, prior_start - ctx.offset) + 1
+        if best_idx < k <= len(line_ends) and fits(k):
+            best_idx = k + _max_fitting(len(line_ends) - k, lambda delta, base=k: fits(base + delta))
+    return best_idx
+
+
+def _fit_utf8_chars(ctx: _ReadContext, text: str, *, line_truncated: bool) -> dict:
+    lo = _max_fitting(
+        len(text),
+        lambda mid: _serialized_response_bytes(
+            _read_payload(ctx, text[:mid].encode("utf-8"), line_truncated=line_truncated)
+        ) <= ctx.limit,
+    )
+    if lo > 1 and lo < len(text) and text[lo - 1] == "\r" and text[lo] == "\n":
+        lo -= 1
+    fitted = _read_payload(ctx, text[:lo].encode("utf-8"), line_truncated=line_truncated)
+    if (text and lo == 0) or _serialized_response_bytes(fitted) > ctx.limit:
         raise ValueError("Task MCP read response metadata exceeds response byte limit")
     return fitted
+
+
+def _fit_snapped_utf8(ctx: _ReadContext, text: str, *, bounded: bool) -> dict:
+    valid_bytes = text.encode("utf-8")
+    tail_next = ctx.window[len(valid_bytes):len(valid_bytes) + 1] if len(valid_bytes) < len(ctx.window) else ctx.peek_byte
+    line_ends = _complete_line_ends(valid_bytes, ctx.offset, ctx.size, tail_next)
+    if line_ends:
+        full_complete = _read_payload(ctx, valid_bytes[:line_ends[-1]])
+        if not bounded or _serialized_response_bytes(full_complete) <= ctx.limit:
+            return full_complete
+        best_idx = _max_fitting(
+            len(line_ends),
+            lambda k: _serialized_response_bytes(_read_payload(ctx, valid_bytes[:line_ends[k - 1]])) <= ctx.limit,
+        )
+        best_idx = _promote_coverage_transition(ctx, valid_bytes, line_ends, best_idx)
+        if best_idx > 0:
+            return _read_payload(ctx, valid_bytes[:line_ends[best_idx - 1]])
+    single_line = valid_bytes[:line_ends[0]] if line_ends else valid_bytes
+    if len(single_line) > 1 and single_line.endswith(b"\r") and ctx.offset + len(single_line) < ctx.size:
+        after = ctx.window[len(single_line):len(single_line) + 1] if len(single_line) < len(ctx.window) else ctx.peek_byte
+        if after == b"\n":
+            single_line = single_line[:-1]
+    if not bounded:
+        return _read_payload(ctx, single_line, line_truncated=True)
+    return _fit_utf8_chars(ctx, single_line.decode("utf-8"), line_truncated=True)
+
+
+def _fit_unsnapped_utf8(ctx: _ReadContext, *, bounded: bool, allow_trim: bool) -> dict | None:
+    exact_text = _decode_utf8_prefix(ctx.window, allow_tail_trim=False)
+    if exact_text is not None:
+        payload = _read_payload(ctx, ctx.window)
+        if not bounded or _serialized_response_bytes(payload) <= ctx.limit:
+            return payload
+        return _fit_utf8_chars(ctx, exact_text, line_truncated=False)
+    if bounded and _serialized_response_bytes(_read_payload(ctx, ctx.window, binary=True)) > ctx.limit:
+        trimmed_text = _decode_utf8_prefix(ctx.window, allow_tail_trim=allow_trim)
+        if trimmed_text is not None:
+            return _fit_utf8_chars(ctx, trimmed_text, line_truncated=False)
+    return None
+
+
+def _fit_binary_payload(ctx: _ReadContext, *, bounded: bool) -> dict:
+    binary = _read_payload(ctx, ctx.window, binary=True)
+    if not bounded or _serialized_response_bytes(binary) <= ctx.limit:
+        return binary
+    lo = _max_fitting(
+        len(ctx.window),
+        lambda mid: _serialized_response_bytes(_read_payload(ctx, ctx.window[:mid], binary=True)) <= ctx.limit,
+    )
+    fitted = _read_payload(ctx, ctx.window[:lo], binary=True)
+    if (ctx.window and lo == 0) or _serialized_response_bytes(fitted) > ctx.limit:
+        raise ValueError("Task MCP read response metadata exceeds response byte limit")
+    return fitted
+
+
+def _fit_read_payload(ctx: _ReadContext) -> dict:
+    bounded = ctx.enforce_limit
+    if not ctx.window:
+        payload = _read_payload(ctx, b"")
+        if bounded and _serialized_response_bytes(payload) > ctx.limit:
+            raise ValueError("Task MCP read response metadata exceeds response byte limit")
+        return payload
+    allow_trim = ctx.window_truncated and (ctx.offset + len(ctx.window) < ctx.size)
+    if ctx.snap_lines:
+        text = _decode_utf8_prefix(ctx.window, allow_tail_trim=allow_trim)
+        if text is not None:
+            return _fit_snapped_utf8(ctx, text, bounded=bounded)
+    elif (fitted := _fit_unsnapped_utf8(ctx, bounded=bounded, allow_trim=allow_trim)) is not None:
+        return fitted
+    return _fit_binary_payload(ctx, bounded=bounded)
 
 
 def freeze(prepared: dict, run_id: str, destination: Path, *, reference_input: bool = False,
@@ -474,19 +753,12 @@ class _SnapshotResource:
         self.file = VerifiedBlockFile(root, name, _PAGE_BYTES, sealed, "Task MCP")
         self.size = size
         self.blocks: list[bytes] = []
-        self.line_offsets: list[int] = [0]
-        prev_cr = False
-
-        def record_breaks(block: bytes) -> None:
-            nonlocal prev_cr
-            if prev_cr and block.startswith(b"\n"):
-                self.line_offsets[-1] -= 1
-            self.line_offsets.append(self.line_offsets[-1] + _line_break_count(block))
-            prev_cr = block.endswith(b"\r")
-
+        builder = _LineIndexBuilder()
         with self.file.open(size) as source:
-            if source.scan(self.blocks.append, on_block=record_breaks) != expected:
+            if source.scan(self.blocks.append, on_block=builder.feed) != expected:
                 raise ValueError("Task MCP snapshot resource differs from its scope identity")
+        self.line_index = builder.finish(size)
+        self.line_offsets = self.line_index.line_offsets
 
     def read(self, start: int, end: int) -> bytes:
         with self.file.open(self.size) as source:
@@ -727,6 +999,80 @@ def _external_resources(document: dict) -> dict[str, _ExternalArtifact]:
     return resources
 
 
+def _select_grep_uris(repo_files: dict[str, dict], path: str) -> list[str]:
+    if not isinstance(path, str) or len(path) > 1100:
+        raise ValueError("Expected a valid repository path")
+    if not path or path == "repo":
+        return sorted(repo_files)
+    definition_bundles.relative_path(path, "Task MCP")
+    display = path[:256] + ("..." if len(path) > 256 else "")
+    if path.startswith("repo/"):
+        selected = [uri for uri in sorted(repo_files) if uri == path or uri.startswith(path + "/")]
+        if not selected:
+            raise ValueError(f"Unknown repository path: {display!r}. Call list(path='repo') to inspect valid repository URIs.")
+        return selected
+    prefixed = "repo/" + path
+    if any(uri == prefixed or uri.startswith(prefixed + "/") for uri in repo_files):
+        prefixed_display = prefixed[:256] + ("..." if len(prefixed) > 256 else "")
+        raise ValueError(
+            f"Unknown repository path: {display!r}. Repository paths start with 'repo/' (did you mean {prefixed_display!r}?)."
+        )
+    raise ValueError(
+        f"Unknown repository path: {display!r}. Repository paths start with 'repo/'. "
+        "Call list(path='repo') to inspect valid repository URIs."
+    )
+
+
+def _resolve_line_range(
+    line_index: _LineIndex | None,
+    start_line: int | None,
+    end_line: int | None,
+    read_block: Callable[[int, int], bytes],
+) -> tuple[int, int, int | None]:
+    if line_index is None:
+        raise ValueError(
+            "Line-addressed read is limited to resources up to 10 MiB; "
+            "use offset/max_bytes or query() for larger external artifacts"
+        )
+    effective_start = 1 if start_line is None else start_line
+    if line_index.total_lines == 0:
+        if effective_start > 1:
+            raise ValueError(f"Read start_line {effective_start} exceeds file line count (0)")
+        return 0, 0, None
+    if effective_start > line_index.total_lines:
+        raise ValueError(f"Read start_line {effective_start} exceeds file line count ({line_index.total_lines})")
+    byte_start = line_index.line_start_offset(effective_start, read_block)
+    requested_end = (
+        line_index.size
+        if (end_line is None or end_line >= line_index.total_lines)
+        else line_index.line_start_offset(end_line + 1, read_block)
+    )
+    return byte_start, requested_end, effective_start if requested_end > byte_start else None
+
+
+def _validate_line_bounds(start_line: int | None, end_line: int | None) -> None:
+    if start_line is not None:
+        contracts.validate(start_line, {"type": "integer", "minimum": 1}, "Read start_line")
+    if end_line is not None:
+        contracts.validate(end_line, {"type": "integer", "minimum": 1}, "Read end_line")
+    effective_start = 1 if start_line is None else start_line
+    if end_line is not None and end_line < effective_start:
+        raise ValueError("Read end_line must be greater than or equal to start_line")
+
+
+def _start_line_for_byte_offset(
+    byte_start: int,
+    size: int,
+    line_index: _LineIndex | None,
+    read_block: Callable[[int, int], bytes],
+) -> int | None:
+    if byte_start == size:
+        return None
+    if line_index is not None:
+        return line_index.line_at_offset(byte_start, read_block)
+    return 1 if byte_start == 0 else None
+
+
 class ResourceView:
     """A bounded, verified URI table. Tool arguments never address host files."""
 
@@ -734,6 +1080,7 @@ class ResourceView:
         contracts.validate(document, SCOPE_SCHEMA, "Task MCP scope")
         check_scope_capacity(document)
         self.document = document
+        self._enforce_response_limit: bool = "max_response_bytes" in document
         self.max_response_bytes: int = document.get("max_response_bytes", _PAGE_BYTES)
         self.external = _external_resources(document)
         self.repo_files: dict[str, dict] = {}
@@ -742,6 +1089,11 @@ class ResourceView:
         self.contents: dict[str, bytes | _SnapshotResource] = {}
         self._evidence_selectors: dict[str, str] = {}
         self._uri_to_selector: dict[str, str] = {}
+        self._required_uris: frozenset[str] = frozenset(
+            uri for uri, details in document["files"].items() if not _is_inlined_in_prompt(uri, details)
+        )
+        self._read_spans: dict[str, list[tuple[int, int]]] = {}
+        self._line_indexes: dict[str, _LineIndex] = {}
         if "repo_view" in document:
             self._mount_repo(document["repo_view"])
         if document["schema_version"] == 2:
@@ -776,12 +1128,37 @@ class ResourceView:
                 raise ValueError("Task MCP scope content is oversized or differs from its identity")
             self.contents[uri] = content
 
+    def _min_read_envelope_bytes(self, name: str, entry: dict) -> int:
+        size = entry["size"]
+        content_obj = self.contents.get(name)
+        total_lines = content_obj.line_index.total_lines if isinstance(content_obj, _SnapshotResource) else size
+        probe = {
+            "uri": name,
+            "sha256": entry["sha256"],
+            "size": size,
+            **{k: entry[k] for k in ("commit", "overlay_sha256") if k in entry},
+            "offset": max(0, size - 1),
+            "encoding": "utf-8",
+            "content": "X" if size else "",
+            "next_offset": max(size, 1000) if size > 1 else None,
+            "start_line": total_lines if size else None,
+            "end_line": total_lines if size else None,
+            "total_lines": total_lines if size else 0,
+            "next_line": max(total_lines, 1000) if size > 1 else None,
+            "eof": size <= 1,
+            **({"unread_ranges": [[1, max(1, total_lines)]] if size > 1 else []} if name in self._required_uris else {}),
+        }
+        return _serialized_response_bytes(probe)
+
     def _validate_list_entry_limits(self) -> None:
         all_names = self.contents.keys() | self.external.keys()
         worst_next = max(len(all_names), 1000)
         for name in all_names:
-            if _serialized_response_bytes({"files": [self._list_entry(name)], "next_offset": worst_next}) > self.max_response_bytes:
+            entry = self._list_entry(name)
+            if _serialized_response_bytes({"files": [entry], "next_offset": worst_next}) > self.max_response_bytes:
                 raise ValueError("Task resource metadata exceeds the list page limit")
+            if self._enforce_response_limit and self._min_read_envelope_bytes(name, entry) > self.max_response_bytes:
+                raise ValueError("Task MCP read response metadata exceeds response byte limit")
 
     def _index_evidence_selectors(self) -> None:
         for uri, details in self.document["files"].items():
@@ -849,7 +1226,60 @@ class ResourceView:
         return {"files": selected,
                 "next_offset": offset + len(selected) if offset + len(selected) < len(names) else None}
 
-    def read(self, path: str, offset: int = 0, max_bytes: int = 65536) -> dict:
+    def _block_reader(
+        self,
+        content: bytes | _SnapshotResource | _ExternalArtifact,
+        size: int,
+        cache: dict[int, bytes],
+    ) -> Callable[[int, int], bytes]:
+        if isinstance(content, bytes):
+            return lambda start, end: content[start:end]
+        if isinstance(content, _SnapshotResource):
+            return lambda start, end: content.read_cached(start, end, cache)
+
+        def read_external(start: int, end: int) -> bytes:
+            if start == end:
+                return b""
+            idx = start // _PAGE_BYTES
+            block_start = idx * _PAGE_BYTES
+            block_end = min(block_start + _PAGE_BYTES, size)
+            if idx == (end - 1) // _PAGE_BYTES:
+                if idx in cache:
+                    return cache[idx][start - block_start:end - block_start]
+                if start == block_start and end == block_end:
+                    block = content.read(block_start, block_end)
+                    cache[idx] = block
+                    return block
+            return content.read(start, end)
+
+        return read_external
+
+    def _line_index_for(
+        self,
+        uri: str,
+        content: bytes | _SnapshotResource | _ExternalArtifact,
+        size: int,
+        read_block: Callable[[int, int], bytes],
+        *,
+        allow_external_scan: bool,
+    ) -> _LineIndex | None:
+        if isinstance(content, _SnapshotResource):
+            return content.line_index
+        if uri in self._line_indexes:
+            return self._line_indexes[uri]
+        if isinstance(content, bytes):
+            index = _build_line_index(size, read_block)
+            self._line_indexes[uri] = index
+            return index
+        if not allow_external_scan or size > _MAX_EXTERNAL_LINE_INDEX_BYTES:
+            return None
+        block_bytes = content.handle["block_bytes"]
+        read_step = block_bytes * max(1, _PAGE_BYTES // block_bytes)
+        index = _build_line_index(size, content.read, read_step=read_step)
+        self._line_indexes[uri] = index
+        return index
+
+    def _resolve_read_uri(self, path: str) -> str:
         canonical = self._evidence_selectors.get(path, path)
         if canonical not in self.contents and canonical not in self.external:
             hint = ""
@@ -864,50 +1294,133 @@ class ResourceView:
             display = path[:256] + ("..." if len(path) > 256 else "")
             raise ValueError(f"Unknown task resource: {display!r}. Call list() to inspect valid URIs.{hint}")
         definition_bundles.relative_path(canonical, "Task MCP")
+        return canonical
+
+    def read(
+        self,
+        path: str,
+        offset: int | None = None,
+        max_bytes: int | None = None,
+        *,
+        start_line: int | None = None,
+        end_line: int | None = None,
+    ) -> dict:
+        canonical = self._resolve_read_uri(path)
+        line_mode = start_line is not None or end_line is not None
+        if line_mode and offset is not None:
+            raise ValueError("Cannot combine start_line/end_line with offset")
+        if max_bytes is not None:
+            contracts.validate(max_bytes, {"type": "integer", "minimum": 1, "maximum": _PAGE_BYTES}, "Read page size")
+        effective_max_bytes = _PAGE_BYTES if max_bytes is None else max_bytes
         content = self.external[canonical] if canonical in self.external else self.contents[canonical]
         details = self._list_entry(canonical)
         size = details["size"]
-        contracts.validate(offset, {"type": "integer", "minimum": 0, "maximum": size}, "Read offset")
-        contracts.validate(max_bytes, {"type": "integer", "minimum": 1, "maximum": _PAGE_BYTES}, "Read page size")
-        end = min(offset + max_bytes, size)
-        chunk = content[offset:end] if isinstance(content, bytes) else content.read(offset, end)
-        return _fit_read_payload(canonical, details, offset, chunk, self.max_response_bytes)
+        if line_mode:
+            _validate_line_bounds(start_line, end_line)
+        else:
+            byte_start = 0 if offset is None else offset
+            contracts.validate(byte_start, {"type": "integer", "minimum": 0, "maximum": size}, "Read offset")
 
-    def grep(self, literal: str, *, ignore_case: bool = False, cursor: int = 0,
-             max_scan_bytes: int = _SCAN_BYTES, max_hits: int = 100) -> dict:
-        """Search UTF-8 literal bytes, optionally folding ASCII case. Cursor counts bytes in sorted files.
+        block_cache: dict[int, bytes] = {}
+        read_block = self._block_reader(content, size, block_cache)
+        line_index = self._line_index_for(
+            canonical, content, size, read_block, allow_external_scan=line_mode or (offset is None and max_bytes is None),
+        )
+        if line_mode:
+            byte_start, requested_end, start_line_at_offset = _resolve_line_range(line_index, start_line, end_line, read_block)
+            snap_lines = True
+        else:
+            byte_start = 0 if offset is None else offset
+            requested_end = size
+            snap_lines = max_bytes is None
+            start_line_at_offset = _start_line_for_byte_offset(byte_start, size, line_index, read_block)
 
-        Each hit includes ``uri``, byte ``offset``, 1-based ``line``, and a bounded single-line ``preview``.
+        window_end = min(requested_end, byte_start + effective_max_bytes)
+        if byte_start == window_end and not isinstance(content, bytes):
+            window = content.read(byte_start, window_end)
+        else:
+            window = read_block(byte_start, window_end)
+        peek_byte = read_block(window_end, window_end + 1) if (window.endswith(b"\r") and window_end < size) else b""
+        window_truncated = window_end < requested_end
+        if line_mode and window and window_truncated and (
+            (window == b"\r" and peek_byte == b"\n")
+            or _is_incomplete_utf8_start(window, read_block(window_end, min(window_end + 3, size)))
+        ):
+            raise ValueError("Read max_bytes is too small to fit a complete UTF-8 character or CRLF sequence in line mode")
+
+        prior_spans = self._read_spans.get(canonical, []) if canonical in self._required_uris else None
+        ctx = _ReadContext(
+            uri=canonical,
+            details=details,
+            offset=byte_start,
+            size=size,
+            window=window,
+            window_truncated=window_truncated,
+            peek_byte=peek_byte,
+            limit=self.max_response_bytes,
+            enforce_limit=self._enforce_response_limit,
+            snap_lines=snap_lines,
+            line_index=line_index,
+            start_line_at_offset=start_line_at_offset,
+            prior_spans=prior_spans,
+            read_block=read_block,
+        )
+        fitted = _fit_read_payload(ctx)
+        if canonical in self._required_uris:
+            actual_end = fitted["next_offset"] if fitted["next_offset"] is not None else size
+            self._read_spans[canonical] = _merge_byte_spans([*self._read_spans.get(canonical, []), (byte_start, actual_end)])
+        return fitted
+
+    def grep(self, literal: str, path: str = "", **options: Unpack[GrepOptions]) -> dict:
+        """Search UTF-8 literal bytes, optionally folding ASCII case and restricting to a repo path prefix.
+
+        Cursor counts bytes across the selected sorted repository files. Each hit includes ``uri``,
+        byte ``offset``, 1-based ``line``, and a bounded single-line ``preview``.
         """
+        if unknown := options.keys() - GrepOptions.__annotations__.keys():
+            raise TypeError(f"Unknown grep options: {sorted(unknown)}")
         if "repo_view" not in self.document:
             raise ValueError("Repository search requires a frozen repository view")
         if not isinstance(literal, str) or len(literal) > 1024:
             raise ValueError("Expected a literal of 1–1024 bytes")
+        ignore_case = options.get("ignore_case", False)
+        cursor = options.get("cursor", 0)
+        max_scan_bytes = options.get("max_scan_bytes", _SCAN_BYTES)
+        max_hits = options.get("max_hits", 100)
         needle = literal.encode("utf-8")
         if not 1 <= len(needle) <= 1024 or type(ignore_case) is not bool:
             raise ValueError("Expected a literal of 1–1024 bytes and a boolean case option")
+        selected_uris = _select_grep_uris(self.repo_files, path)
         contracts.validate(max_scan_bytes, {"type": "integer", "minimum": len(needle), "maximum": _SCAN_BYTES}, "Scan bytes")
         contracts.validate(max_hits, {"type": "integer", "minimum": 1, "maximum": 100}, "Hit count")
-        total = sum(item["size"] for item in self.repo_files.values())
+        total = sum(self.repo_files[uri]["size"] for uri in selected_uris)
         contracts.validate(cursor, {"type": "integer", "minimum": 0, "maximum": total}, "Search cursor")
-        needle = needle.lower() if ignore_case else needle
-        return self._search_page(needle, ignore_case, cursor, max_scan_bytes, max_hits)
+        query = _GrepQuery(
+            selected_uris=selected_uris,
+            total_bytes=total,
+            needle=needle.lower() if ignore_case else needle,
+            ignore_case=ignore_case,
+            cursor=cursor,
+            max_scan_bytes=max_scan_bytes,
+            max_hits=max_hits,
+        )
+        return self._search_page(query)
 
-    def _search_page(self, needle, ignore_case, cursor, max_scan_bytes, max_hits):
+    def _search_page(self, query: _GrepQuery):
         hits: list[dict] = []
         scanned = base = 0
-        cursor_bound = max(sum(item["size"] for item in self.repo_files.values()), 1000)
+        cursor_bound = max(query.total_bytes, 1000)
 
         def page(next_cursor):
             return {"hits": hits, "scanned_bytes": scanned, "next_cursor": next_cursor}
 
-        for uri in sorted(self.repo_files):
+        for uri in query.selected_uris:
             size = self.repo_files[uri]["size"]
-            pos = max(0, cursor - base)
+            pos = max(0, query.cursor - base)
             block_cache: dict[int, bytes] = {}
-            while pos + len(needle) <= size:
-                width = min(_PAGE_BYTES, size - pos, max_scan_bytes - scanned)
-                if width < len(needle):
+            while pos + len(query.needle) <= size:
+                width = min(_PAGE_BYTES, size - pos, query.max_scan_bytes - scanned)
+                if width < len(query.needle):
                     return page(base + pos)
                 resource = self.contents[uri]
                 assert isinstance(resource, _SnapshotResource)
@@ -915,12 +1428,12 @@ class ResourceView:
                 raw = resource.read_cached(pos, pos + width, block_cache)
                 scanned += width
                 ctx = _ChunkContext(resource, raw, pos, block_cache)
-                searchable = raw.lower() if ignore_case else raw
+                searchable = raw.lower() if query.ignore_case else raw
                 start, prev_line = 0, None
-                while (index := searchable.find(needle, start)) >= 0:
+                while (index := searchable.find(query.needle, start)) >= 0:
                     line_number = _next_line_number(ctx, index, prev_line)
                     prev_line = (index, line_number)
-                    parts = _grep_preview_parts(ctx, pos + index, len(needle))
+                    parts = _grep_preview_parts(ctx, pos + index, len(query.needle))
                     hit = {
                         "uri": uri,
                         "offset": pos + index,
@@ -928,17 +1441,17 @@ class ResourceView:
                         "preview": parts.render(),
                     }
                     # Reserve the worst-case digit width for scanned_bytes and next_cursor (or JSON null).
-                    candidate = {"hits": [*hits, hit], "scanned_bytes": max_scan_bytes, "next_cursor": cursor_bound}
+                    candidate = {"hits": [*hits, hit], "scanned_bytes": query.max_scan_bytes, "next_cursor": cursor_bound}
                     if _serialized_response_bytes(candidate) > self.max_response_bytes:
                         if hits:
                             return page(base + pos + index)
-                        hit = _require_fitted_hit(hit, parts, (max_scan_bytes, cursor_bound, self.max_response_bytes))
+                        hit = _require_fitted_hit(hit, parts, (query.max_scan_bytes, cursor_bound, self.max_response_bytes))
                     hits.append(hit)
                     start = index + 1
-                    if len(hits) == max_hits:
+                    if len(hits) == query.max_hits:
                         return page(base + pos + start)
                 # Start the next chunk at the first candidate not fully examined.
-                pos += width - len(needle) + 1
+                pos += width - len(query.needle) + 1
             base += size
         return page(None)
 
@@ -977,7 +1490,7 @@ class ResourceView:
             raise ValueError("timeout_seconds must be positive and at most 30")
         self._claim_query()
         resource = self.external[uri]
-        if self.max_response_bytes >= _PAGE_BYTES:
+        if not self._enforce_response_limit:
             response = query_artifact(resource.handle, grant_root=resource.root, block_table_dir=resource.tables,
                                       adapter=adapter, query=query, **options)
             response["receipt"]["uri"] = uri
@@ -1014,10 +1527,13 @@ _LIST_TOOL_DESCRIPTION = (
     "Paginate with next_offset."
 )
 _READ_TOOL_DESCRIPTION = (
-    "Read up to 64 KiB of a scoped resource by virtual URI or exact operator-evidence selector "
-    "(e.g. operator-evidence/0001). Use inlined_in_prompt=false entries to retrieve Skill attachments, "
-    "frozen operator evidence, and spilled upstream outputs. For large files, pass max_bytes=65536 "
-    "(the default) to minimize round-trips. Paginate with next_offset."
+    "Read a scoped resource by virtual URI or exact operator-evidence selector "
+    "(e.g. operator-evidence/0001). Use inlined_in_prompt=false entries for Skill attachments, "
+    "frozen operator evidence, and spilled upstream outputs. Prefer line-native reading with 1-based "
+    "start_line/end_line (mutually exclusive with offset); text pages snap to complete lines and return "
+    "start_line, end_line, total_lines, next_line, and eof (plus unread_ranges on required resources until []). "
+    "Paginate with start_line=next_line, or offset=next_offset whenever eof=false and next_line is null "
+    "(default max_bytes=65536)."
 )
 
 
@@ -1026,8 +1542,22 @@ def _read_tool_description(max_response_bytes: int) -> str:
         return _READ_TOOL_DESCRIPTION
     return (
         "Read a scoped resource by virtual URI or exact operator-evidence selector (e.g. operator-evidence/0001). "
-        f"Responses are paged to stay within {max_response_bytes} serialized bytes. Paginate with next_offset."
+        f"Responses are paged to stay within {max_response_bytes} serialized bytes and snap text to complete lines. "
+        "Use 1-based start_line/end_line and paginate with start_line=next_line, "
+        "or offset=next_offset whenever eof=false and next_line is null. "
+        "Required resources report unread_ranges until empty []."
     )
+
+
+@dataclass(kw_only=True)
+class _GrepArguments:
+    """Flat input schema advertised to MCP clients."""
+    literal: str
+    path: str = ""
+    ignore_case: bool = False
+    cursor: int = 0
+    max_scan_bytes: int = _SCAN_BYTES
+    max_hits: int = 100
 
 
 @dataclass(kw_only=True)
@@ -1061,15 +1591,30 @@ def _build_server(view: ResourceView, observe=None):
                 raise ToolError(str(exc)) from exc
         return call
 
+    def read_resource(
+        path: str,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        offset: int | None = None,
+        max_bytes: int | None = None,
+    ) -> dict:
+        return view.read(path, offset=offset, max_bytes=max_bytes, start_line=start_line, end_line=end_line)
+
     server.add_tool(client_errors(view.list), name="list", description=_LIST_TOOL_DESCRIPTION, annotations=annotations)
-    server.add_tool(client_errors(view.read), name="read", description=_read_tool_description(view.max_response_bytes),
+    server.add_tool(client_errors(read_resource), name="read", description=_read_tool_description(view.max_response_bytes),
                     annotations=annotations)
 
     if "repo_view" in view.document:
-        server.add_tool(client_errors(view.grep), name="grep", annotations=annotations, structured_output=False,
-                        description="Search a UTF-8 literal in pinned repository files. Optional ASCII case folding. "
-                                    "Resume the same search with next_cursor. Each hit returns uri, byte offset, "
-                                    "1-based line number, and a bounded single-line preview.")
+        @wraps(_GrepArguments)
+        def grep_resource(**arguments):
+            return view.grep(**arguments)
+
+        server.add_tool(client_errors(grep_resource), name="grep", annotations=annotations, structured_output=False,
+                        description="Search a UTF-8 literal in pinned repository files. Optional path restricts search to "
+                                    "a repo file or directory prefix (e.g. 'repo/src' or 'repo/src/app.py'); omit or pass '' "
+                                    "for all repo/ files. Optional ASCII case folding. Resume the same search with "
+                                    "next_cursor. Each hit returns uri, byte offset, 1-based line number, and a bounded "
+                                    "single-line preview.")
 
     if view.external:
         # The SDK inspects the wrapped signature to publish and validate each named wire argument.
@@ -1088,11 +1633,24 @@ def _build_server(view: ResourceView, observe=None):
 def _audit_call(view: ResourceView, name: str, success: bool, payload: dict, arguments: dict) -> dict:
     fields: dict = {"tool": name}
     result = json.loads(payload["content"][0]["text"]) if success else payload.get("content", [])
-    uri = (result["uri"] if success and name == "read"
-           else arguments.get("path", arguments.get("uri", "repo" if name == "grep" else "")))
+    if success and name == "read":
+        uri = result["uri"]
+    elif name == "grep":
+        raw_path = arguments.get("path", "")
+        uri = "repo" if raw_path == "" else raw_path
+    else:
+        uri = arguments.get("path", arguments.get("uri", ""))
+    if not success:
+        op_offset = None
+    elif name == "read":
+        op_offset = result["offset"]
+    elif name == "grep":
+        op_offset = arguments.get("cursor", 0)
+    else:
+        op_offset = arguments.get("offset", 0)
     operation = {"attempt": view.document["run_id"], "commit": view.document.get("repo_view", {}).get("commit"),
                  "tool": name, "success": success, "uri": uri if isinstance(uri, str) and len(uri) <= 1100 else None,
-                 "offset": arguments.get("cursor" if name == "grep" else "offset", 0) if success else None,
+                 "offset": op_offset,
                  "arguments_sha256": canonical_sha256(arguments), "output_sha256": canonical_sha256(result)}
     fields.update(operation=operation, operation_sha256=canonical_sha256(operation))
     if not success or name not in ("read", "query"):

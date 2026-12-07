@@ -3504,8 +3504,14 @@ def test_operator_evidence_selector_resolution_audit_and_fail_closed(
 ):
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
+    from mcp.types import TextContent
 
     from ergora.evidence.mcp_cleanup import parse_audit_events
+
+    def text_of(result) -> str:
+        block = result.content[0]
+        assert isinstance(block, TextContent)
+        return block.text
 
     state, direct, _ = scoped
     request = direct["request"]
@@ -4381,3 +4387,731 @@ def test_grep_reuses_verified_blocks_per_call_and_detects_preview_block_tamperin
     target.chmod(0o400)
     with pytest.raises(ValueError, match="block changed"):
         view.grep("x", cursor=65_536, max_scan_bytes=100)
+
+
+def test_read_line_native_paging_snapping_and_edge_cases(tmp_path: Path):
+    from ergora.storage.artifacts import LocalReadOnlyArtifactStore
+
+    limit = 9_216
+    split_crlf = b"a" * 65_535 + b"\r\nline2\n"
+    assert split_crlf[65_535:65_537] == b"\r\n"
+
+    long_single_utf8 = ("中文长行数据" * 2_500 + "\r\ntail line\n").encode("utf-8")
+    assert len(long_single_utf8) > 20_000
+    long_single_over_64k = b"z" * 70_000 + b"\nafter64k\n"
+    multiline_utf8 = "".join(f"line-{i:04d} 中文测试 \"escaped\" \\val\n" for i in range(1, 401)).encode("utf-8")
+    mixed_corrupt = b"good-1\ngood-2\n\xff\xfe-bad-line\ngood-4\n"
+
+    scope_doc = _seal_repo_view(
+        tmp_path,
+        "line-native",
+        {
+            "empty.txt": b"",
+            "lf_trailing.txt": b"alpha\nbeta\n",
+            "lf_no_trailing.txt": b"alpha\nbeta",
+            "crlf.txt": b"one\r\ntwo\r\nthree",
+            "cr_only.txt": b"first\rsecond\r",
+            "split_crlf.txt": split_crlf,
+            "multiline.txt": multiline_utf8,
+            "long_single.txt": long_single_utf8,
+            "long_over_64k.txt": long_single_over_64k,
+            "binary.bin": bytes(range(256)) * 60,
+            "mixed_corrupt.txt": mixed_corrupt,
+        },
+        max_response_bytes=limit,
+    )
+    view = task_mcp.ResourceView(scope_doc)
+
+    # 1. Empty file: total_lines=0, eof=True; start_line=1 allowed, start_line=2 rejected.
+    for call_kwargs in ({}, {"start_line": 1}, {"start_line": 1, "end_line": 5}, {"offset": 0}):
+        empty_page = view.read("repo/empty.txt", **call_kwargs)
+        assert empty_page["content"] == ""
+        assert empty_page["encoding"] == "utf-8"
+        assert (empty_page["start_line"], empty_page["end_line"], empty_page["total_lines"]) == (None, None, 0)
+        assert empty_page["next_line"] is None and empty_page["next_offset"] is None and empty_page["eof"] is True
+        assert "unread_ranges" not in empty_page
+    with pytest.raises(ValueError, match="exceeds file line count"):
+        view.read("repo/empty.txt", start_line=2)
+
+    # 2. Trailing newline vs no trailing newline, CRLF, bare CR, end_line clamping & default start_line=1.
+    for rel, expected_lines in (
+        ("lf_trailing.txt", ["alpha\n", "beta\n"]),
+        ("lf_no_trailing.txt", ["alpha\n", "beta"]),
+        ("crlf.txt", ["one\r\n", "two\r\n", "three"]),
+        ("cr_only.txt", ["first\r", "second\r"]),
+    ):
+        uri = "repo/" + rel
+        total = len(expected_lines)
+        p1 = view.read(uri, end_line=1)
+        assert (p1["content"], p1["start_line"], p1["end_line"], p1["total_lines"], p1["next_line"], p1["eof"]) == (
+            expected_lines[0], 1, 1, total, 2, False,
+        )
+        p_rest = view.read(uri, start_line=2, end_line=999)
+        assert p_rest["content"] == "".join(expected_lines[1:])
+        assert (p_rest["start_line"], p_rest["end_line"], p_rest["total_lines"], p_rest["next_line"], p_rest["eof"]) == (
+            2, total, total, None, True,
+        )
+        with pytest.raises(ValueError, match="exceeds file line count"):
+            view.read(uri, start_line=total + 1)
+
+    # 3. Validation errors: bool, <=0, end_line < start_line, combining start_line/end_line with offset.
+    for bad_kwargs in (
+        {"start_line": 0},
+        {"start_line": -3},
+        {"start_line": True},
+        {"end_line": 0},
+        {"end_line": False},
+        {"start_line": 2, "end_line": 1},
+        {"start_line": 1, "offset": 0},
+        {"end_line": 1, "offset": 0},
+    ):
+        with pytest.raises(ValueError):
+            view.read("repo/lf_trailing.txt", **bad_kwargs)
+
+    # 4. Split CRLF right across the 64 KiB block boundary: start_line=2 seeks cleanly to byte 65537.
+    split_l2 = view.read("repo/split_crlf.txt", start_line=2)
+    assert split_l2["offset"] == 65_537 and split_l2["content"] == "line2\n"
+    assert (split_l2["start_line"], split_l2["end_line"], split_l2["total_lines"], split_l2["eof"]) == (2, 2, 2, True)
+
+    # Unbounded view (omitted max_response_bytes) snaps UTF-8 and never splits the cross-block CRLF.
+    unbounded_doc = {k: v for k, v in scope_doc.items() if k != "max_response_bytes"}
+    unbounded_view = task_mcp.ResourceView(unbounded_doc)
+    unbounded_p1 = unbounded_view.read("repo/split_crlf.txt")
+    assert unbounded_p1["offset"] == 0 and unbounded_p1["next_offset"] == 65_535
+    assert unbounded_p1["line_truncated"] is True and unbounded_p1["next_line"] is None
+    unbounded_p2 = unbounded_view.read("repo/split_crlf.txt", offset=unbounded_p1["next_offset"])
+    assert unbounded_p2["content"] == "\r\nline2\n" and unbounded_p2["eof"] is True
+    assert unbounded_p1["content"].encode() + unbounded_p2["content"].encode() == split_crlf
+
+    # Explicit max_response_bytes=65536 strictly enforces the serialized ceiling even on a 65536-byte line.
+    explicit_64k = task_mcp.ResourceView({**scope_doc, "max_response_bytes": 65_536})
+    p64 = explicit_64k.read("repo/long_over_64k.txt")
+    assert task_mcp._serialized_response_bytes(p64) <= 65_536
+    assert p64["line_truncated"] is True and p64["next_offset"] < 65_536
+
+    # 5. Complete-line snapping under max_response_bytes=9216 (and 4096): zero mid-line splits, exact reassembly.
+    for page_limit in (9_216, 4_096):
+        paged_view = task_mcp.ResourceView({**scope_doc, "max_response_bytes": page_limit})
+        reassembled = bytearray()
+        next_line: int | None = 1
+        pages = 0
+        while next_line is not None:
+            page = paged_view.read("repo/multiline.txt") if pages == 0 else paged_view.read(
+                "repo/multiline.txt", start_line=next_line,
+            )
+            assert task_mcp._serialized_response_bytes(page) <= page_limit
+            assert page["encoding"] == "utf-8" and page["total_lines"] == 400
+            assert page["content"].endswith("\n") and "line_truncated" not in page
+            assert page["start_line"] == next_line
+            assert page["content"].count("\n") == page["end_line"] - page["start_line"] + 1
+            reassembled.extend(page["content"].encode("utf-8"))
+            if page["eof"]:
+                assert page["next_line"] is None and page["next_offset"] is None
+            else:
+                assert page["next_line"] == page["end_line"] + 1
+                assert page["next_offset"] == page["offset"] + len(page["content"].encode("utf-8"))
+            next_line = page["next_line"]
+            pages += 1
+        assert pages >= 3 and bytes(reassembled) == multiline_utf8
+
+    # Bounded end_line request truncates cleanly to complete lines before requested end_line.
+    sub_page = view.read("repo/multiline.txt", start_line=10, end_line=350)
+    assert task_mcp._serialized_response_bytes(sub_page) <= limit
+    assert sub_page["start_line"] == 10 and 10 <= sub_page["end_line"] < 350
+    assert sub_page["content"].endswith("\n") and sub_page["next_line"] == sub_page["end_line"] + 1
+    assert sub_page["eof"] is False
+
+    # 6. Pathological single long line (> 9216 B UTF-8 and > 64 KiB ASCII): guaranteed forward progress, no CRLF/UTF-8 split.
+    for rel, expected_raw in (("long_single.txt", long_single_utf8), ("long_over_64k.txt", long_single_over_64k)):
+        uri = "repo/" + rel
+        reassembled = bytearray()
+        page = view.read(uri)
+        saw_truncated = False
+        saw_line_resume = False
+        while True:
+            assert task_mcp._serialized_response_bytes(page) <= limit
+            assert page["encoding"] == "utf-8" and len(page["content"]) > 0
+            chunk = page["content"].encode("utf-8")
+            reassembled.extend(chunk)
+            if page.get("line_truncated"):
+                saw_truncated = True
+                assert page["next_line"] is None and page["eof"] is False
+                assert page["next_offset"] is not None and page["next_offset"] > page["offset"]
+                assert not (chunk.endswith(b"\r") and expected_raw[page["next_offset"]:page["next_offset"] + 1] == b"\n")
+                page = view.read(uri, offset=page["next_offset"])
+            elif page["next_line"] is not None:
+                saw_line_resume = True
+                page = view.read(uri, start_line=page["next_line"])
+            else:
+                assert page["eof"] is True and page["next_offset"] is None
+                break
+        assert saw_truncated and bytes(reassembled) == expected_raw
+        if rel == "long_over_64k.txt":
+            assert saw_line_resume or reassembled.endswith(b"after64k\n")
+
+    # 7. Binary & mixed-corrupt files: graceful base64 fallback on bad lines, clean UTF-8 on valid lines.
+    bin_page = view.read("repo/binary.bin")
+    assert task_mcp._serialized_response_bytes(bin_page) <= limit
+    assert bin_page["encoding"] == "base64" and bin_page["eof"] is False
+    assert (bin_page["start_line"], bin_page["end_line"], bin_page["total_lines"], bin_page["next_line"]) == (
+        None, None, None, None,
+    )
+    bin_line_fallback = view.read("repo/mixed_corrupt.txt", start_line=3, end_line=3)
+    assert bin_line_fallback["encoding"] == "base64"
+    assert base64.b64decode(bin_line_fallback["content"]) == b"\xff\xfe-bad-line\n"
+    good_before = view.read("repo/mixed_corrupt.txt", start_line=1, end_line=2)
+    assert good_before["encoding"] == "utf-8" and good_before["content"] == "good-1\ngood-2\n"
+    assert (good_before["start_line"], good_before["end_line"], good_before["total_lines"], good_before["next_line"]) == (
+        1, 2, 4, 3,
+    )
+    good_after = view.read("repo/mixed_corrupt.txt", start_line=4, end_line=4)
+    assert good_after["encoding"] == "utf-8" and good_after["content"] == "good-4\n" and good_after["eof"] is True
+
+    # 8. External artifacts: <= 10 MiB supports line-native read & tamper detection; > 10 MiB rejects start_line cleanly.
+    if sys.platform == "linux":
+        grant_root = tmp_path / "ext-grant"
+        grant_root.mkdir()
+        tables = tmp_path / "ext-tables"
+        spilled = grant_root / "spilled.txt"
+        spilled.write_bytes(b"ext-1\next-2\next-3\n")
+        huge = grant_root / "huge.log"
+        with huge.open("wb") as stream:
+            stream.truncate(11_000_000)
+            stream.seek(0)
+            stream.write(b"first-huge-line\nsecond-huge-line\n")
+        store = LocalReadOnlyArtifactStore()
+        ext_scope = {
+            "schema_version": 1,
+            "kind": "task-mcp-scope",
+            "run_id": "e" * 32,
+            "input_digest": "f" * 64,
+            "instance": "root/review",
+            "tools": ["list", "query", "read"],
+            "max_response_bytes": limit,
+            "external_artifacts": {
+                "external/spilled.txt": {
+                    "handle": store.register(grant_root, "spilled.txt", media_type="text/plain", block_table_dir=tables, provenance={}),
+                    "grant_root": str(grant_root),
+                    "block_table_dir": str(tables),
+                },
+                "external/huge.log": {
+                    "handle": store.register(grant_root, "huge.log", media_type="text/plain", block_table_dir=tables, provenance={}),
+                    "grant_root": str(grant_root),
+                    "block_table_dir": str(tables),
+                },
+            },
+            "files": {},
+        }
+        ext_view = task_mcp.ResourceView(ext_scope)
+        sp_p = ext_view.read("external/spilled.txt", start_line=2, end_line=2)
+        assert (sp_p["content"], sp_p["start_line"], sp_p["end_line"], sp_p["total_lines"], sp_p["next_line"]) == (
+            "ext-2\n", 2, 2, 3, 3,
+        )
+        # Tampering after line index creation is still caught on subsequent reads.
+        spilled.write_bytes(b"ext-1\nTAMPR\next-3\n")
+        with pytest.raises(ValueError, match="block|changed"):
+            ext_view.read("external/spilled.txt", start_line=2, end_line=2)
+        # > 10 MiB external artifact rejects explicit start_line cleanly but still supports default/offset reads.
+        with pytest.raises(ValueError, match="10 MiB"):
+            ext_view.read("external/huge.log", start_line=1)
+        huge_p = ext_view.read("external/huge.log")
+        assert huge_p["offset"] == 0 and huge_p["total_lines"] is None and huge_p["next_line"] is None
+        assert huge_p["start_line"] == 1 and huge_p["eof"] is False
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Audited native Task MCP requires Linux")
+def test_required_resource_line_paging_unread_ranges_and_full_coverage_over_stdio(
+    scoped, tmp_path: Path, source_task_mcp,
+):
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+    from mcp.types import TextContent
+
+    from ergora.evidence.mcp_cleanup import parse_audit_events
+
+    def text_of(result) -> str:
+        block = result.content[0]
+        assert isinstance(block, TextContent)
+        return block.text
+
+    state, direct, _ = scoped
+    request = direct["request"]
+    # 23+ KiB multi-line evidence (reproducing the >8.5 KiB multi-page incident), empty evidence, and 20+ KiB single line.
+    ev_multiline = "".join(f"metric_row_{i:04d} latency_ms={100 + i * 0.1:.1f} rank=0\n" for i in range(1, 601)).encode("utf-8")
+    assert len(ev_multiline) > 23_000
+    ev_empty = b""
+    ev_long_line = (b"single_long_token_" * 1_200)
+    assert len(ev_long_line) > 20_000 and b"\n" not in ev_long_line
+
+    source_dir = tmp_path / "line-cov-input"
+    workflows.prepare_input(
+        state.root, "outer", "1.0.0", request["instance"], request["grant"],
+        b"Inspect paged required evidence.", source_dir, 30_000,
+        operator_evidence=(
+            workflows.OperatorEvidence("metrics.txt", ev_multiline),
+            workflows.OperatorEvidence("empty.txt", ev_empty),
+            workflows.OperatorEvidence("wide.txt", ev_long_line),
+        ),
+    )
+    prepared = workflows.inspect_input(source_dir, material=True)
+    run_id = "f" * 32
+    scope_path = tmp_path / f"{run_id}.scope.json"
+    scope = task_mcp.freeze(prepared, run_id, scope_path, max_response_bytes=9_216)
+    scope_doc = json.loads(scope_path.read_bytes())
+
+    # Part 1: Direct ResourceView out-of-order reads, partial-line gap, and >16 gap coalescing.
+    direct_view = task_mcp.ResourceView.load(scope_path, scope["sha256"])
+    # Inlined resource does NOT report unread_ranges.
+    inlined_uri = next(item["uri"] for item in direct_view.list()["files"] if item["inlined_in_prompt"])
+    assert "unread_ranges" not in direct_view.read(inlined_uri)
+
+    # Read lines 1..100, skip 101..120, read 121..600 -> eof=True still reports exact unread_ranges=[[101, 120]].
+    r1 = direct_view.read("operator-evidence/0001", start_line=1, end_line=100)
+    assert r1["unread_ranges"] == [[101, 600]]
+    next_l: int | None = 121
+    last_tail = None
+    while next_l is not None:
+        last_tail = direct_view.read("operator-evidence/0001", start_line=next_l)
+        next_l = last_tail["next_line"]
+    assert last_tail is not None and last_tail["eof"] is True
+    assert last_tail["unread_ranges"] == [[101, 120]]
+
+    # Reading 101..119 leaves [120, 120]; reading half of line 120 STILL keeps [120, 120] until all bytes are covered.
+    r_mid = direct_view.read("operator-evidence/0001", start_line=101, end_line=119)
+    assert r_mid["unread_ranges"] == [[120, 120]]
+    line_120_offset = r_mid["next_offset"]
+    assert line_120_offset is not None
+    r_half = direct_view.read("operator-evidence/0001", offset=line_120_offset, max_bytes=10)
+    assert r_half["unread_ranges"] == [[120, 120]]
+    r_fill = direct_view.read("operator-evidence/0001", start_line=120, end_line=120)
+    assert r_fill["unread_ranges"] == []
+
+    # Adversarial 25 disjoint gaps coalesce cleanly to <= 16 entries and stay strictly within 4096 bytes.
+    tight_view = task_mcp.ResourceView({**scope_doc, "max_response_bytes": 4_096})
+    gap_page = None
+    for line_no in range(2, 60, 2):
+        gap_page = tight_view.read("operator-evidence/0001", start_line=line_no, end_line=line_no)
+        assert task_mcp._serialized_response_bytes(gap_page) <= 4_096
+    assert gap_page is not None
+    assert len(gap_page["unread_ranges"]) == task_mcp._MAX_UNREAD_RANGES
+    assert gap_page["unread_ranges"][0] == [1, 1] and gap_page["unread_ranges"][-1][1] == 600
+
+    # Part 2: Full end-to-end stdio MCP round-trip with line-native paging + verify_reads + Antigravity digest crosscheck.
+    audit_path = tmp_path / "line-cov.mcp-native.jsonl"
+
+    async def exercise(stderr):
+        read_texts: list[str] = []
+        async with (
+            stdio_client(StdioServerParameters(**task_mcp.launch(scope, audit_path)), errlog=stderr) as (reader, writer),
+            ClientSession(reader, writer) as session,
+        ):
+            await session.initialize()
+            tools = {t.name: t for t in (await session.list_tools()).tools}
+            read_props = list(tools["read"].input_schema["properties"])
+            assert read_props[:3] == ["path", "start_line", "end_line"]
+
+            # Page operator-evidence/0001 purely with start_line=next_line.
+            rebuilt_multi = bytearray()
+            page_count = 0
+            cur_line: int | None = None
+            while True:
+                args = {"path": "operator-evidence/0001"} if cur_line is None else {
+                    "path": "operator-evidence/0001", "start_line": cur_line,
+                }
+                res = await session.call_tool("read", args)
+                assert not res.is_error, res.content
+                raw_text = text_of(res)
+                read_texts.append(raw_text)
+                page = json.loads(raw_text)
+                assert task_mcp._serialized_response_bytes(page) <= 9_216
+                rebuilt_multi.extend(page["content"].encode("utf-8"))
+                page_count += 1
+                if page["eof"]:
+                    assert page["next_line"] is None and page["unread_ranges"] == []
+                    break
+                assert page["unread_ranges"] == [[page["next_line"], 600]]
+                cur_line = page["next_line"]
+            assert page_count >= 3 and bytes(rebuilt_multi) == ev_multiline
+
+            # Verify empty required evidence fails verify_reads BEFORE reading, then passes AFTER reading.
+            for entry in json.loads(text_of(await session.call_tool("list", {})))["files"]:
+                if entry["inlined_in_prompt"] or entry["uri"].startswith("operator-evidence/"):
+                    continue
+                offset: int | None = 0
+                while offset is not None:
+                    res = await session.call_tool("read", {"path": entry["uri"], "offset": offset})
+                    assert not res.is_error
+                    raw_text = text_of(res)
+                    read_texts.append(raw_text)
+                    offset = json.loads(raw_text)["next_offset"]
+
+            # Page wide single-line evidence via offset=next_offset when line_truncated=True.
+            rebuilt_wide = bytearray()
+            w_res = await session.call_tool("read", {"path": "operator-evidence/0003"})
+            assert not w_res.is_error
+            while True:
+                raw_text = text_of(w_res)
+                read_texts.append(raw_text)
+                w_page = json.loads(raw_text)
+                assert task_mcp._serialized_response_bytes(w_page) <= 9_216
+                rebuilt_wide.extend(w_page["content"].encode("utf-8"))
+                if w_page["eof"]:
+                    assert w_page["unread_ranges"] == []
+                    break
+                assert w_page["line_truncated"] is True and w_page["next_line"] is None
+                assert w_page["unread_ranges"] == [[1, 1]]
+                w_res = await session.call_tool("read", {"path": "operator-evidence/0003", "offset": w_page["next_offset"]})
+                assert not w_res.is_error
+            assert bytes(rebuilt_wide) == ev_long_line
+
+            # Still missing empty operator-evidence/0002 -> verify_reads fails closed!
+            with pytest.raises(ValueError, match="operator-evidence/0002"):
+                task_mcp.verify_reads(scope_doc, audit_path.read_bytes())
+
+            # Now read empty operator-evidence/0002 -> unread_ranges=[], total_lines=0, eof=True.
+            e_res = await session.call_tool("read", {"path": "operator-evidence/0002"})
+            assert not e_res.is_error
+            e_text = text_of(e_res)
+            read_texts.append(e_text)
+            e_page = json.loads(e_text)
+            assert (e_page["total_lines"], e_page["eof"], e_page["unread_ranges"]) == (0, True, [])
+
+        return read_texts
+
+    with (tmp_path / "line-cov.stderr").open("w", encoding="utf-8") as stderr:
+        read_texts = asyncio.run(exercise(stderr))
+
+    audit_raw = audit_path.read_bytes()
+    events = parse_audit_events(audit_raw, "Line-paged audit")
+    # Every start_line read recorded exact matching operation.offset == read.offset.
+    read_events = [e for e in events if e.get("tool") == "read" and e.get("success") is True]
+    assert any(e["read"]["offset"] > 0 for e in read_events)
+    assert all(e["operation"]["offset"] == e["read"]["offset"] for e in read_events)
+
+    assert task_mcp.verify_native(audit_path, scope["sha256"], expected_tools=scope_doc["tools"])["ready"]
+    assert task_mcp.verify_cleanup(audit_raw, scope["sha256"])["state"] == "closed"
+
+    # Cross-check intact native read digests (simulating Antigravity stdout.txt).
+    from ergora.identity import canonical_sha256
+
+    delivered = frozenset(canonical_sha256(json.loads(text)) for text in read_texts)
+    coverage = task_mcp.verify_reads(scope_doc, audit_raw, delivered_output_digests=delivered)["attachments"]
+    assert len(coverage) == 6
+    assert all(item["covered_bytes"] == item["size"] for item in coverage.values())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Audited native Task MCP requires Linux")
+def test_grep_scoped_path_filtering_pagination_and_security_over_stdio(
+    scoped, tmp_path: Path, source_task_mcp,
+):
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+    from mcp.types import TextContent
+
+    from ergora.evidence.mcp_cleanup import parse_audit_events
+
+    def text_of(result) -> str:
+        block = result.content[0]
+        assert isinstance(block, TextContent)
+        return block.text
+
+    limit = 4_096
+    payloads = {
+        "README.md": b"intro TOKEN top\n",
+        "src/a.py": "".join(f"a_line_{i:03d} TOKEN value\n" for i in range(1, 45)).encode("utf-8"),
+        "src/sub/b.py": b"sub-1\nsub-2 TOKEN nested\n",
+        "src_extra/c.py": b"sibling TOKEN must not match repo/src\n",
+        "tests/test_a.py": b"test TOKEN elsewhere\n",
+    }
+    scope_doc = _seal_repo_view(tmp_path, "scoped-grep", payloads, max_response_bytes=limit)
+    view = task_mcp.ResourceView(scope_doc)
+
+    def collect(path: str = "", **kwargs) -> tuple[list[dict], int, int]:
+        hits: list[dict] = []
+        cursor: int | None = 0
+        scanned = 0
+        pages = 0
+        while cursor is not None:
+            page = view.grep("TOKEN", path=path, cursor=cursor, **kwargs)
+            assert task_mcp._serialized_response_bytes(page) <= limit
+            hits.extend(page["hits"])
+            scanned += page["scanned_bytes"]
+            assert page["next_cursor"] is None or page["next_cursor"] > cursor
+            cursor = page["next_cursor"]
+            pages += 1
+        return hits, scanned, pages
+
+    all_hits, _, _ = collect()
+    repo_hits, _, _ = collect("repo")
+    assert all_hits == repo_hits and len(all_hits) == 48
+
+    # Directory prefix filtering excludes sibling prefix `repo/src_extra/c.py` and never reads outside files.
+    other_res = view.contents["repo/tests/test_a.py"]
+    assert isinstance(other_res, task_mcp._SnapshotResource)
+    orig_read = other_res.read
+    other_res.read = lambda s, e: pytest.fail("grep(path='repo/src') must not read outside files")  # type: ignore[method-assign]
+    src_hits, src_scanned, src_pages = collect("repo/src")
+    other_res.read = orig_read  # type: ignore[method-assign]
+
+    assert src_pages >= 2
+    assert src_hits == [h for h in all_hits if h["uri"].startswith("repo/src/")]
+    assert all(h["uri"] in ("repo/src/a.py", "repo/src/sub/b.py") for h in src_hits)
+    assert src_scanned > 0
+    full_src_page = task_mcp.ResourceView({**scope_doc, "max_response_bytes": 65_536}).grep("TOKEN", path="repo/src")
+    assert full_src_page["scanned_bytes"] == len(payloads["src/a.py"]) + len(payloads["src/sub/b.py"])
+
+    # Exact single-file scope + small max_hits pagination.
+    file_hits, _, file_pages = collect("repo/src/sub/b.py", max_hits=1)
+    assert file_pages == 2
+    assert file_hits == [{"uri": "repo/src/sub/b.py", "offset": 12, "line": 2, "preview": "sub-2 TOKEN nested"}]
+    with pytest.raises(ValueError):
+        view.grep("TOKEN", path="repo/src/sub/b.py", cursor=len(payloads["src/sub/b.py"]) + 1)
+
+    # Empty repo_view accepts path="" and path="repo".
+    empty_repo_view = task_mcp.ResourceView(_seal_repo_view(tmp_path, "empty-grep", {}, max_response_bytes=limit))
+    for p in ("", "repo"):
+        assert empty_repo_view.grep("TOKEN", path=p) == {"hits": [], "scanned_bytes": 0, "next_cursor": None}
+
+    # Path traversal, outside-scope namespaces, missing repo/ prefix, unknown paths, and bad types fail closed.
+    for bad_path in (
+        "../secret",
+        "/etc/passwd",
+        "C:/secret",
+        "repo/../src",
+        "repo//src",
+        "repo/src/",
+        "repo\x00src",
+        "repo/.git/config",
+        "definitions",
+        "definitions/agent/foo/1.0.0/instructions.md",
+        "operator-evidence",
+        "operator-evidence/0001",
+        "external/events",
+        "repo/nonexistent",
+        "a" * 1_200,
+    ):
+        with pytest.raises(ValueError):
+            view.grep("TOKEN", path=bad_path)
+    with pytest.raises(ValueError, match="did you mean 'repo/src/a.py'"):
+        view.grep("TOKEN", path="src/a.py")
+    with pytest.raises(ValueError):
+        view.grep("TOKEN", path=123)  # type: ignore[arg-type]
+
+    # End-to-end stdio MCP round-trip verifying tool schema, scoped grep, error handling, and audit receipts.
+    scope_path = tmp_path / "scoped-grep.scope.json"
+    scope_bytes = json.dumps(scope_doc, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    scope_path.write_bytes(scope_bytes)
+    scope_sha = hashlib.sha256(scope_bytes).hexdigest()
+    audit_path = tmp_path / "scoped-grep.mcp-native.jsonl"
+
+    async def exercise(stderr):
+        cfg = task_mcp.launch({"path": str(scope_path), "sha256": scope_sha}, audit_path)
+        async with (
+            stdio_client(StdioServerParameters(**cfg), errlog=stderr) as (reader, writer),
+            ClientSession(reader, writer) as session,
+        ):
+            await session.initialize()
+            tools = {t.name: t for t in (await session.list_tools()).tools}
+            assert "path" in tools["grep"].input_schema["properties"]
+
+            res_scoped = await session.call_tool("grep", {"literal": "TOKEN", "path": "repo/src/sub"})
+            assert not res_scoped.is_error
+            assert json.loads(text_of(res_scoped))["hits"] == file_hits
+
+            res_empty = await session.call_tool("grep", {"literal": "TOKEN", "path": ""})
+            assert not res_empty.is_error and json.loads(text_of(res_empty))["hits"]
+
+            res_bad = await session.call_tool("grep", {"literal": "TOKEN", "path": "../escape"})
+            assert res_bad.is_error
+
+    with (tmp_path / "scoped-grep.stderr").open("w", encoding="utf-8") as stderr:
+        asyncio.run(exercise(stderr))
+
+    audit_raw = audit_path.read_bytes()
+    events = parse_audit_events(audit_raw, "Scoped grep audit")
+    grep_ops = [e["operation"] for e in events if e.get("tool") == "grep"]
+    assert [(op["success"], op["uri"]) for op in grep_ops] == [
+        (True, "repo/src/sub"),
+        (True, "repo"),
+        (False, "../escape"),
+    ]
+    assert task_mcp.verify_native(audit_path, scope_sha, expected_tools=scope_doc["tools"])["ready"]
+    assert task_mcp.verify_cleanup(audit_raw, scope_sha)["state"] == "closed"
+
+
+def test_wave19a_audit_edge_cases_empty_reopen_utf8_bounds_and_external_blocks(scoped, tmp_path: Path):
+    from ergora.storage.artifacts import LocalReadOnlyArtifactStore
+
+    state, direct, _ = scoped
+    request = direct["request"]
+
+    # 1. File-backed empty required resource removed after load MUST fail closed (never earn coverage).
+    empty_input = tmp_path / "empty-reopen-input"
+    workflows.prepare_input(
+        state.root, "outer", "1.0.0", request["instance"], request["grant"],
+        b"Check empty file verification.", empty_input, 30_000,
+        operator_evidence=(workflows.OperatorEvidence("empty.txt", b""),),
+    )
+    run_id = "9" * 32
+    run_input = tmp_path / f"{run_id}.input"
+    shutil.copytree(empty_input, run_input)
+    empty_prepared = workflows.inspect_input(run_input, material=True)
+    empty_scope_path = tmp_path / f"{run_id}.scope.json"
+    empty_scope = task_mcp.freeze(empty_prepared, run_id, empty_scope_path, reference_input=True, max_response_bytes=9_216)
+    empty_view = task_mcp.ResourceView.load(empty_scope_path, empty_scope["sha256"])
+    empty_uri = empty_view._evidence_selectors["operator-evidence/0001"]
+    (run_input / "assets" / empty_uri).unlink()
+    with pytest.raises((ValueError, FileNotFoundError)):
+        empty_view.read("operator-evidence/0001")
+    assert empty_uri not in empty_view._read_spans
+
+    # 2. Malformed byte before newline is NOT trimmed as incomplete UTF-8; 1-byte line-mode refuses split CRLF/UTF-8.
+    edge_doc = _seal_repo_view(
+        tmp_path,
+        "edge-utf8",
+        {
+            "bad_tail.txt": b"ok\xff\nnext\n",
+            "crlf_start.txt": b"\r\nx",
+            "utf8_start.txt": "é\n".encode(),
+            "bad_lead.txt": b"\xc3A\n",
+            "byte_utf8.txt": "Aé".encode(),
+        },
+        max_response_bytes=4_096,
+    )
+    edge_view = task_mcp.ResourceView(edge_doc)
+    bad_line = edge_view.read("repo/bad_tail.txt", start_line=1, end_line=1)
+    assert bad_line["encoding"] == "base64" and base64.b64decode(bad_line["content"]) == b"ok\xff\n"
+    assert bad_line["next_offset"] == 4 and "line_truncated" not in bad_line
+    with pytest.raises(ValueError, match="too small"):
+        edge_view.read("repo/crlf_start.txt", start_line=1, max_bytes=1)
+    with pytest.raises(ValueError, match="too small"):
+        edge_view.read("repo/utf8_start.txt", start_line=1, max_bytes=1)
+    # Malformed lead byte (b"\xc3A\n") is not a valid split UTF-8 char and falls back cleanly to base64.
+    bad_lead = edge_view.read("repo/bad_lead.txt", start_line=1, max_bytes=1)
+    assert bad_lead["encoding"] == "base64" and base64.b64decode(bad_lead["content"]) == b"\xc3"
+    # Explicit byte-mode preserves exact requested 2-byte base64 window even under an explicit response limit.
+    raw_byte = edge_view.read("repo/byte_utf8.txt", offset=0, max_bytes=2)
+    assert raw_byte["encoding"] == "base64" and base64.b64decode(raw_byte["content"]) == "Aé".encode()[:2]
+    assert raw_byte["next_offset"] == 2
+
+    # 3. Non-monotone unread_ranges transition: closing a gap makes 2 complete lines fit even when 1 line exceeds limit.
+    non_mono_body = ("x" * 3_640 + "\n" + "\n" + "z" * 80 + "\n" + "d\n" + "e\n").encode("utf-8")
+    nm_input = tmp_path / "non-mono-input"
+    workflows.prepare_input(
+        state.root, "outer", "1.0.0", request["instance"], request["grant"],
+        b"Test non-monotone gap closure.", nm_input, 30_000,
+        operator_evidence=(workflows.OperatorEvidence("gap.txt", non_mono_body),),
+    )
+    nm_scope_path = tmp_path / "non-mono.scope.json"
+    task_mcp.freeze(workflows.inspect_input(nm_input, material=True), "8" * 32, nm_scope_path, max_response_bytes=4_096)
+    nm_doc = json.loads(nm_scope_path.read_bytes())
+    mixed_uri = "definitions/agent/architecture-reviewer/1.0.0/skills/architecture-evidence/references/mixed.bin"
+    mixed_raw = b"a\n\xff\n"
+    nm_doc["files"][mixed_uri] = {
+        "size": len(mixed_raw),
+        "sha256": hashlib.sha256(mixed_raw).hexdigest(),
+        "content_base64": base64.b64encode(mixed_raw).decode("ascii"),
+        "sources": deepcopy(
+            nm_doc["files"]["definitions/agent/architecture-reviewer/1.0.0/skills/architecture-evidence/references/leaf.bin"]["sources"]
+        ),
+    }
+    nm_view = task_mcp.ResourceView(nm_doc)
+    nm_view.read("operator-evidence/0001", start_line=3, end_line=4)
+    p12 = nm_view.read("operator-evidence/0001", start_line=1)
+    assert task_mcp._serialized_response_bytes(p12) <= 4_096
+    assert (p12["start_line"], p12["end_line"]) == (1, 2)
+    assert "line_truncated" not in p12 and p12["unread_ranges"] == [[5, 5]]
+
+    # 4. Base64 page on required mixed resource reports unread_ranges=[] once complete.
+    m1 = nm_view.read(mixed_uri, start_line=1, end_line=1)
+    assert m1["encoding"] == "utf-8" and m1["unread_ranges"] == [[2, 2]]
+    m2 = nm_view.read(mixed_uri, start_line=2, end_line=2)
+    assert m2["encoding"] == "base64" and m2["unread_ranges"] == []
+
+    # 5. Scope admission rejects a 65-CJK-tail unreadable URI but admits a 63-CJK-tail readable UTF-8 URI.
+    long_rel = "/".join(["界" * 80] * 7 + ["界" * 65])
+    unreadable_doc = _seal_repo_view(tmp_path, "unreadable-uri", {long_rel: b"X"}, max_response_bytes=4_096)
+    with pytest.raises(ValueError, match="Task MCP read response metadata exceeds response byte limit"):
+        task_mcp.ResourceView(unreadable_doc)
+    readable_rel = "/".join(["界" * 80] * 7 + ["界" * 63])
+    readable_view = task_mcp.ResourceView(
+        _seal_repo_view(tmp_path, "readable-uri", {readable_rel: b"X"}, max_response_bytes=4_096)
+    )
+    readable_page = readable_view.read("repo/" + readable_rel)
+    assert readable_page["content"] == "X" and task_mcp._serialized_response_bytes(readable_page) <= 4_096
+
+    # 6. Failed grep with falsy non-string path records uri=None, and long unknown path error is bounded.
+    bad_grep_audit = task_mcp._audit_call(edge_view, "grep", False, {"content": []}, {"literal": "x", "path": False})
+    assert bad_grep_audit["operation"]["uri"] is None
+    with pytest.raises(ValueError, match=r"\.\.\.") as long_grep_err:
+        edge_view.grep("x", path="repo/" + "😀" * 1_090)
+    assert len(str(long_grep_err.value).encode("utf-8")) < 2_048
+
+    # 7. External line indexing streams each storage block once (not 64 KiB at a time) and uses exact 10 MiB cutoff.
+    if sys.platform == "linux":
+        grant_root = tmp_path / "ext-block-grant"
+        grant_root.mkdir()
+        tables = tmp_path / "ext-block-tables"
+        big_block_file = grant_root / "oneblock.txt"
+        big_block_file.write_bytes(b"line1\n" + b"a" * 200_000 + b"\nline3\n")
+        exact_10m_plus = grant_root / "ten_million_one.txt"
+        with exact_10m_plus.open("wb") as stream:
+            stream.truncate(10_000_001)
+            stream.seek(0)
+            stream.write(b"row1\nrow2\n")
+        over_10mib = grant_root / "over_10mib.txt"
+        with over_10mib.open("wb") as stream:
+            stream.truncate((10 << 20) + 1)
+            stream.seek(0)
+            stream.write(b"row1\n")
+        store = LocalReadOnlyArtifactStore()
+        ext_doc = {
+            "schema_version": 1,
+            "kind": "task-mcp-scope",
+            "run_id": "7" * 32,
+            "input_digest": "6" * 64,
+            "instance": "root/review",
+            "tools": ["list", "query", "read"],
+            "max_response_bytes": 9_216,
+            "external_artifacts": {
+                "external/oneblock.txt": {
+                    "handle": store.register(
+                        grant_root, "oneblock.txt", media_type="text/plain",
+                        block_table_dir=tables, provenance={}, block_bytes=262_144,
+                    ),
+                    "grant_root": str(grant_root),
+                    "block_table_dir": str(tables),
+                },
+                "external/ten_million_one.txt": {
+                    "handle": store.register(grant_root, "ten_million_one.txt", media_type="text/plain", block_table_dir=tables, provenance={}),
+                    "grant_root": str(grant_root),
+                    "block_table_dir": str(tables),
+                },
+                "external/over_10mib.txt": {
+                    "handle": store.register(grant_root, "over_10mib.txt", media_type="text/plain", block_table_dir=tables, provenance={}),
+                    "grant_root": str(grant_root),
+                    "block_table_dir": str(tables),
+                },
+            },
+            "files": {},
+        }
+        ext_view = task_mcp.ResourceView(ext_doc)
+        ext_res = ext_view.external["external/oneblock.txt"]
+        calls: list[tuple[int, int]] = []
+        orig_ext_read = ext_res.read
+
+        def counting_ext_read(start: int, end: int) -> bytes:
+            calls.append((start, end))
+            return orig_ext_read(start, end)
+
+        ext_res.read = counting_ext_read  # type: ignore[method-assign]
+        p_l3 = ext_view.read("external/oneblock.txt", start_line=3, end_line=3)
+        assert p_l3["content"] == "line3\n"
+        # Indexing performed 1 single 262144-byte storage-block read (not 4 separate 64 KiB reads).
+        assert calls[0] == (0, big_block_file.stat().st_size)
+        assert len(calls) <= 3
+
+        # 10,000,001 bytes (< 10 MiB) succeeds with start_line=1; 10 MiB + 1 rejects with "10 MiB".
+        assert ext_view.read("external/ten_million_one.txt", start_line=1, end_line=2)["content"] == "row1\nrow2\n"
+        with pytest.raises(ValueError, match="10 MiB"):
+            ext_view.read("external/over_10mib.txt", start_line=1)
