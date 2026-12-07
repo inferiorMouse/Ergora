@@ -278,7 +278,7 @@ def test_resource_revision_cli_http_roundtrip_preserves_complete_tree(library_co
     source = tmp_path / 'base-package'
     module.export(state, reference['id'], reference['version'], source)
     document = json.loads((source / f'{kind}.json').read_bytes())
-    document['version'] = '1.0.10'
+    document['version'] = '9.0.10'
     (source / 'kept/empty').mkdir(parents=True)
     (source / 'kept.bin').write_bytes(b'\xff\x00 preserved attachment')
     (source / 'remove.bin').write_bytes(b'explicitly removed')
@@ -290,7 +290,7 @@ def test_resource_revision_cli_http_roundtrip_preserves_complete_tree(library_co
                                   'digest': digest_tree(skill)[0]})
     (source / f'{kind}.json').write_text(json.dumps(document))
     original = module.import_bundle(state, source)
-    base_url = f"/api/{kind}-definitions/{reference['id']}/1.0.10"
+    base_url = f"/api/{kind}-definitions/{reference['id']}/9.0.10"
     original_path = Path(original['path'])
     for directory in [original_path, *[path for path in original_path.rglob('*') if path.is_dir()]]:
         directory.chmod(0o555)
@@ -301,7 +301,7 @@ def test_resource_revision_cli_http_roundtrip_preserves_complete_tree(library_co
     index = state.root / f'{kind}-definitions/index.json'
     index_before = index.read_bytes()
     definition = deepcopy(before['definition'])
-    definition['version'] = '1.0.11'
+    definition['version'] = '9.0.11'
     definition['resources'].append({'id': 'new-context', 'kind': 'context', 'path': 'new/context.md', 'sha256': '0' * 64})
     instructions = next(item['path'] for item in definition['resources'] if item['kind'] == 'instructions')
     raw_writes = {instructions: 'New instructions 中文\n'.encode(), 'new/context.md': b'Complete additional context\n',
@@ -330,7 +330,7 @@ def test_resource_revision_cli_http_roundtrip_preserves_complete_tree(library_co
         {key: value for key, value in operation.items() if key != 'content_base64'} for operation in operations]}))
     body = tmp_path / 'definition.json'
     body.write_text(json.dumps(definition))
-    args = ['--home', str(state.root), *command, 'revise', reference['id'], '1.0.10', '--base-digest', before['digest'],
+    args = ['--home', str(state.root), *command, 'revise', reference['id'], '9.0.10', '--base-digest', before['digest'],
             '--document', str(body), '--resources', str(local)]
     assert cli.main([*args, '--preview-resources']) == 0
     assert json.loads(capsys.readouterr().out) == preview
@@ -349,24 +349,24 @@ def test_resource_revision_cli_http_roundtrip_preserves_complete_tree(library_co
     assert cli.main([*args, '--accept-candidate', str(accepted)]) == 0
     assert json.loads(capsys.readouterr().out) == published.json()
     assert client.get(base_url).json() == before
-    saved = module.get(state, reference['id'], '1.0.11')
+    saved = module.get(state, reference['id'], '9.0.11')
     assert saved['files']['kept.bin'] == before['files']['kept.bin']
     assert 'remove.bin' not in saved['files'] and 'ignored.txt' not in saved['files']
     for path, raw in raw_writes.items():
         assert (Path(saved['path']) / path).read_bytes() == raw
     assert saved['files']['skills/resource-sample/references/tool.bin']['executable_bits'] == operations[2]['executable_bits']
     exported = tmp_path / 'exported'
-    module.export(state, reference['id'], '1.0.11', exported)
+    module.export(state, reference['id'], '9.0.11', exported)
     assert inventory_tree(exported)[2] == preview['candidate']['directories']
     other = State(tmp_path / 'other')
     workflows.install_preset(other, 'engineering-review')
     assert module.import_bundle(other, exported)['digest'] == preview['digest']
-    assert inventory_tree(Path(module.get(other, reference['id'], '1.0.11')['path']))[2] == preview['candidate']['directories']
-    read_url = f"/api/{kind}-definitions/{reference['id']}/1.0.11/files/read"
+    assert inventory_tree(Path(module.get(other, reference['id'], '9.0.11')['path']))[2] == preview['candidate']['directories']
+    read_url = f"/api/{kind}-definitions/{reference['id']}/9.0.11/files/read"
     window = client.post(read_url, json={'base_digest': saved['digest'], 'path': 'extra.bin', 'limit': 3}).json()
     assert window['complete'] is False and window['next_offset'] == 3
     assert base64.b64decode(window['content_base64']) == raw_writes['extra.bin'][:3]
-    assert cli.main(['--home', str(state.root), *command, 'file', reference['id'], '1.0.11', 'extra.bin',
+    assert cli.main(['--home', str(state.root), *command, 'file', reference['id'], '9.0.11', 'extra.bin',
                      '--base-digest', saved['digest'], '--limit', '3']) == 0
     assert json.loads(capsys.readouterr().out) == window
     full = client.post(read_url, json={'base_digest': saved['digest'], 'path': 'extra.bin'}).json()
