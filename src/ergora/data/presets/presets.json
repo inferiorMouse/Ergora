@@ -1442,7 +1442,7 @@
       "workflows": [
         "ergora-orthogonal-review"
       ],
-      "bundle_sha256": "79acfad16102925d030b035ef214f7befc37961d773a5361678e0ffc2e287f10"
+      "bundle_sha256": "0682b1287388aae5099dcdd185c1744acdce1269cb4414d549305abe737687c1"
     },
     "template-forge": {
       "description": "Read-only template proposals with a required adversarial audit of the failure and clean control.",

@@ -285,7 +285,7 @@ ergora workflow run my-project ./conditional-review-manifest --manifest-digest M
 |预设|当前工作流根|用途|
 |---|---|---|
 | `training-optimization` | `ergora-training-specialist-proposal@1.0.8` | 运行时探针、四个并行领域专家、跨域综合与独立测量审查，覆盖十九个规范方向。[方向选择](../../training/specialists.md) |
-| `engineering-review` | `ergora-orthogonal-review@1.0.9` | 对同一候选执行架构、代码质量、行为正确性和测试质量四项必需审查。[调用与汇总](../../review/invoke-and-aggregate.md) |
+| `engineering-review` | `ergora-orthogonal-review@1.0.10` | 对同一候选执行架构、代码质量、行为正确性和测试质量四项必需审查。[调用与汇总](../../review/invoke-and-aggregate.md) |
 | `training-flow-map` | `ergora-training-flow-map@1.1.5` | 对完整训练源码与配置绘制流图。调用 `root/map`。[上手示例](../../getting-started.md) |
 | `evidence-report` | `ergora-evidence-report@1.0.6` | 从原工程、实验或研究材料撰写报告。调用 `root/author`。[证据报告](../../review/evidence-reports.md) |
 | `optimization-report` | `ergora-optimization-report@1.0.4` | 从原基线、候选、测量与决策撰写优化报告。调用 `root/author`。[优化报告](../../review/evidence-reports.md) |
@@ -294,8 +294,8 @@ ergora workflow run my-project ./conditional-review-manifest --manifest-digest M
 ```bash
 ergora workflow presets
 ergora workflow install-preset engineering-review
-ergora workflow show ergora-orthogonal-review 1.0.9 --material
-ergora workflow agents show ergora-architecture-reviewer 1.0.6 --material
+ergora workflow show ergora-orthogonal-review 1.0.10 --material
+ergora workflow agents show ergora-architecture-reviewer 1.0.7 --material
 ```
 
 导入后可按[完整清单流程](#保存和分享完整组合)预览并冻结选定工作流，或用 `workflow lock --preset` 锁定依赖，再用 `workflow sync` 在其他环境导入完整闭包。两个报告作者从共享库取得同一 Skill，冻结包各自保留完整资源及摘要。预训练和后训练领域 Skill 可按需加入[自定义审查定义](../../review/training.md)。

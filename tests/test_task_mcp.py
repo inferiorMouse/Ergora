@@ -2313,7 +2313,10 @@ def test_scoped_run_and_owner_readback_over_stdio(scoped, mounted_resources, tmp
             ClientSession(reader, writer) as session,
         ):
             await session.initialize()
-            assert sorted(t.name for t in (await session.list_tools()).tools) == ["grep", "list", "query", "read"]
+            listed_tools = {t.name: t for t in (await session.list_tools()).tools}
+            assert sorted(listed_tools) == ["grep", "list", "query", "read"]
+            grep_desc = (listed_tools["grep"].description or "").lower()
+            assert "line" in grep_desc and "preview" in grep_desc
 
             async def call(tool, args):
                 response = await session.call_tool(tool, args)
@@ -2325,7 +2328,9 @@ def test_scoped_run_and_owner_readback_over_stdio(scoped, mounted_resources, tmp
                 if item.get("sources") and not item["inlined_in_prompt"]:
                     await call("read", {"path": item["uri"]})
             assert (await call("read", {"path": "repo/app", "offset": 65535}))["content"] == "Match MATCH"
-            assert (await call("grep", {"literal": "MATCH"}))["hits"] == [{"uri": "repo/app", "offset": 65541}]
+            assert (await call("grep", {"literal": "MATCH"}))["hits"] == [
+                {"uri": "repo/app", "offset": 65541, "line": 1, "preview": "..." + "x" * 149 + "Match MATCH"},
+            ]
             assert (await call("query", {"uri": "external/events", "adapter": "structured_filter",
                                          "query": {"mode": "lines"}}))["result"]["matches"] == ["one", "two"]
 
@@ -3136,7 +3141,7 @@ def test_bounded_task_mcp_responses_stay_within_ceiling(scoped, tmp_path: Path):
         raw = payloads[rel]
         pos = 0
         while (idx := raw.find(b"hit", pos)) >= 0:
-            expected_hits.append({"uri": "repo/" + rel, "offset": idx})
+            expected_hits.append({"uri": "repo/" + rel, "offset": idx, "line": 1 + raw.count(b"\n", 0, idx)})
             pos = idx + 1
     collected_hits: list[dict] = []
     cursor: int | None = 0
@@ -3148,7 +3153,12 @@ def test_bounded_task_mcp_responses_stay_within_ceiling(scoped, tmp_path: Path):
         cursor = page["next_cursor"]
         grep_pages += 1
     assert grep_pages >= 2
-    assert collected_hits == expected_hits
+    assert [{"uri": h["uri"], "offset": h["offset"], "line": h["line"]} for h in collected_hits] == expected_hits
+    assert all(
+        isinstance(h["preview"], str) and "hit" in h["preview"]
+        and "\n" not in h["preview"] and "\r" not in h["preview"]
+        for h in collected_hits
+    )
 
     # 4. query() under max_response_bytes=9216 bounds both structured_filter and sqlite_ro outputs.
     sf = view.query("external/quotes.txt", "structured_filter", {"mode": "lines"})
@@ -4014,3 +4024,360 @@ def test_task_mcp_receipt_verification_rejects_malformed_run_binding(
             observer_input._verify_workspace_mcp(state, mutated, snapshot_prepared, leaf, run_id, inventory)
 
 
+def _seal_repo_view(tmp_path: Path, name: str, payloads: dict[str, bytes], *, max_response_bytes: int = 65_536):
+    from ergora.identity import canonical_json_bytes, canonical_sha256
+
+    repo_root = tmp_path / name
+    repo_root.mkdir()
+    repo_files: dict[str, dict] = {}
+    for rel, raw in payloads.items():
+        target = repo_root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw)
+        target.chmod(0o400)
+        repo_files[rel] = {"size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+    repo_record = {
+        "repository": str((tmp_path / f"{name}-origin").resolve()),
+        "root": str(repo_root.resolve()),
+        "commit": "a" * 40,
+        "paths": None,
+        "files": repo_files,
+    }
+    repo_view = {**repo_record, "materialization_sha256": canonical_sha256(repo_record)}
+    manifest = repo_root / task_mcp.repo_manifest_path(repo_view).name
+    manifest.write_bytes(canonical_json_bytes(repo_record))
+    manifest.chmod(0o400)
+    return {
+        "schema_version": 1,
+        "kind": "task-mcp-scope",
+        "run_id": "d" * 32,
+        "input_digest": "e" * 64,
+        "instance": "root/review",
+        "tools": ["grep", "list", "read"],
+        "max_response_bytes": max_response_bytes,
+        "repo_view": repo_view,
+        "files": {},
+    }
+
+
+def test_grep_line_numbers_previews_pagination_and_boundaries(tmp_path: Path):
+    exact_160 = b"a" * 77 + b"TOKEN" + b"b" * 78
+    assert len(exact_160) == 160
+    over_161_left = b"c" * 78 + b"TOKEN" + b"d" * 78
+    assert len(over_161_left) == 161
+    over_161_right = b"TOKEN" + b"e" * 156
+    assert len(over_161_right) == 161
+
+    multiline = (
+        b"first line\n"
+        b"second Token here and token again\n"
+        b"third crlf TOKEN line\r\n"
+        b"fourth\rTOKEN\rsegment\n"
+        + exact_160 + b"\n"
+        + over_161_left + b"\n"
+        + over_161_right + b"\n"
+        b"alpha\nbeta"
+    )
+    cr_only = b"first\rTOKEN\rsecond TOKEN"
+
+    # Multi-block file (> 2 * 64 KiB) with:
+    # - a CRLF split right across block 0/1 (byte 65535 == \r, byte 65536 == \n),
+    # - a mixed-case match straddling block 1/2 (byte 131070..131075),
+    # - enough hits to force multi-page response-ceiling pagination at 4,096 bytes.
+    block0_lines = [f"b0-row-{idx:04d} padding-value\n".encode() for idx in range(2_340)]
+    block0_prefix = b"".join(block0_lines)
+    assert len(block0_prefix) < 65_535
+    split_pad = b"p" * (65_535 - len(block0_prefix))
+    block0 = block0_prefix + split_pad + b"\r"
+    assert len(block0) == 65_536
+    # Line 2341 ends with split CRLF (bytes 65535..65536); line 2342 starts at byte 65537.
+    block1_start = b"\npost-split TOKEN\n"
+    block1_hits = b"".join(f"b1-hit-{idx:02d} TOKEN padding-line\n".encode() for idx in range(30))
+    pre_straddle_len = len(block1_start) + len(block1_hits)
+    straddle_pad = b"q" * (65_534 - pre_straddle_len)
+    # Mixed-case match starts at global byte 131070 (65536 + 65534), straddling 131072 (block 1 -> block 2).
+    straddle_tail = b"ToKeN after-boundary\nfinal TOKEN\n"
+    multi_block = block0 + block1_start + block1_hits + straddle_pad + straddle_tail
+    assert multi_block[65_535:65_537] == b"\r\n"
+    assert multi_block[131_070:131_075] == b"ToKeN"
+    assert len(multi_block) > 2 * task_mcp._PAGE_BYTES
+
+    # Separate file with a mixed-case match straddling the exact first 64 KiB block boundary (byte 65534..65539).
+    first_boundary_prefix = b"line1\nline2\r\nline3\r"
+    first_boundary_line = b"z" * (65_534 - len(first_boundary_prefix)) + b"ToKeN end\n"
+    first_boundary_file = first_boundary_prefix + first_boundary_line
+    assert first_boundary_file[65_534:65_539] == b"ToKeN"
+
+    scope_doc = _seal_repo_view(
+        tmp_path,
+        "grep-lines",
+        {
+            "01_multiline.txt": multiline,
+            "02_cr_only.txt": cr_only,
+            "03_multiblock.txt": multi_block,
+            "04_boundary.txt": first_boundary_file,
+        },
+    )
+    view = task_mcp.ResourceView(scope_doc)
+
+    # 1. Exact 1-based line numbers (consistent across LF, CRLF, and bare CR), original-case preview, and 160/161 clipping.
+    full_hits = view.grep("token", ignore_case=True)["hits"]
+    first_file_hits = [hit for hit in full_hits if hit["uri"] == "repo/01_multiline.txt"]
+    assert [(h["line"], h["preview"]) for h in first_file_hits] == [
+        (2, "second Token here and token again"),
+        (2, "second Token here and token again"),
+        (3, "third crlf TOKEN line"),
+        (5, "TOKEN"),
+        (7, exact_160.decode("utf-8")),
+        (8, "..." + over_161_left[1:].decode("utf-8")),
+        (9, over_161_right[:160].decode("utf-8") + "..."),
+    ]
+    for hit in first_file_hits:
+        assert "\n" not in hit["preview"] and "\r" not in hit["preview"]
+
+    cr_hits = [hit for hit in full_hits if hit["uri"] == "repo/02_cr_only.txt"]
+    assert [(h["offset"], h["line"], h["preview"]) for h in cr_hits] == [
+        (6, 2, "TOKEN"),
+        (19, 3, "second TOKEN"),
+    ]
+
+    # Exact fixed line numbers after split CRLF (2340 + 1 split CRLF -> line 2342) and straddling block boundary.
+    mb_hits = [hit for hit in full_hits if hit["uri"] == "repo/03_multiblock.txt"]
+    assert (mb_hits[0]["offset"], mb_hits[0]["line"], mb_hits[0]["preview"]) == (65_548, 2_342, "post-split TOKEN")
+    straddle_hit = mb_hits[-2]
+    assert straddle_hit["offset"] == 131_070
+    assert straddle_hit["line"] == 2_373
+    assert straddle_hit["preview"].startswith("...") and straddle_hit["preview"].endswith("ToKeN after-boundary")
+    assert (mb_hits[-1]["line"], mb_hits[-1]["preview"]) == (2_374, "final TOKEN")
+
+    boundary_hit, = [hit for hit in full_hits if hit["uri"] == "repo/04_boundary.txt"]
+    assert boundary_hit["offset"] == 65_534
+    assert boundary_hit["line"] == 4
+    assert boundary_hit["preview"] == "..." + "z" * 151 + "ToKeN end"
+
+    # Multi-line literal stays strictly single-line in preview, including when starting on the LF of CRLF (and split across blocks).
+    nl_hit, = view.grep("alpha\nbeta")["hits"]
+    assert nl_hit == {"uri": "repo/01_multiline.txt", "offset": multiline.index(b"alpha\nbeta"), "line": 10, "preview": "alpha"}
+
+    split_lf_expected = {
+        "uri": "repo/03_multiblock.txt",
+        "offset": 65_536,
+        "line": 2_341,
+        "preview": "..." + "p" * 160,
+    }
+    assert view.grep("\npost-split")["hits"] == [split_lf_expected]
+    # Resuming right at the split LF byte (65536) must yield the identical line and preview.
+    mb_base = len(multiline) + len(cr_only)
+    assert view.grep("\npost-split", cursor=mb_base + 65_536)["hits"] == [split_lf_expected]
+    crlf_lf_hit, = view.grep("\nfourth")["hits"]
+    assert crlf_lf_hit == {
+        "uri": "repo/01_multiline.txt",
+        "offset": multiline.index(b"\nfourth"),
+        "line": 3,
+        "preview": "third crlf TOKEN line",
+    }
+
+    # 2. Mid-file cursor pagination resume matches unpaginated scan identically across every boundary.
+    def collect_all(active_view: task_mcp.ResourceView, *, max_hits: int = 100, max_scan_bytes: int = task_mcp._SCAN_BYTES,
+                    reload_each_page: bool = False) -> tuple[list[dict], int]:
+        collected: list[dict] = []
+        cursor: int | None = 0
+        pages = 0
+        while cursor is not None:
+            current = task_mcp.ResourceView(scope_doc) if reload_each_page else active_view
+            page = current.grep("token", ignore_case=True, cursor=cursor, max_hits=max_hits, max_scan_bytes=max_scan_bytes)
+            assert page["scanned_bytes"] <= max_scan_bytes
+            assert task_mcp._serialized_response_bytes(page) <= current.max_response_bytes
+            collected.extend(page["hits"])
+            assert page["next_cursor"] is None or page["next_cursor"] > cursor
+            cursor = page["next_cursor"]
+            pages += 1
+        return collected, pages
+
+    assert collect_all(view, max_hits=1)[0] == full_hits
+    assert collect_all(view, max_hits=2, max_scan_bytes=1_024)[0] == full_hits
+    assert collect_all(view, max_hits=1, max_scan_bytes=32_770, reload_each_page=True)[0] == full_hits
+
+    tight_doc = {**scope_doc, "max_response_bytes": 4_096}
+    tight_view = task_mcp.ResourceView(tight_doc)
+    tight_hits, tight_pages = collect_all(tight_view, max_hits=100)
+    assert tight_pages >= 2
+    assert tight_hits == full_hits
+
+
+def test_grep_long_single_line_utf8_malformed_edges_and_binary_stay_within_ceiling(tmp_path: Path):
+    limit = 9_216
+    long_ascii = b"NEEDLE" + b"a" * 35_000 + b"NEEDLE" + b"b" * 35_000 + b"NEEDLE"
+    assert len(long_ascii) > 65_536 and b"\n" not in long_ascii
+
+    utf8_unit = "中文边界😀".encode()
+    long_utf8 = utf8_unit * 4_500 + b"NEEDLE" + utf8_unit * 4_500
+    assert len(long_utf8) > 65_536 and b"\n" not in long_utf8
+
+    # Malformed UTF-8 bytes directly at right clip boundary (0xC2 followed by ASCII 'Z')
+    # and left clip boundary (isolated continuation 0x80 preceded by ASCII 'Z').
+    malformed_right = b"NEEDLE" + b"a" * 153 + b"\xc2Z"
+    assert len(malformed_right) == 161
+    malformed_left = b"Z\x80" + b"a" * 153 + b"NEEDLE"
+    assert len(malformed_left) == 161
+
+    binary_multiline = (
+        b"ok line\n"
+        b"\xff\xfe\x80\x81 prefix NEEDLE \xc0\xc1\xff\x00\n"
+        + b"\xff\xfe" * 35_000 + b"NEEDLE" + b"\x80\x81" * 500
+    )
+    scope_doc = _seal_repo_view(
+        tmp_path,
+        "grep-ceiling",
+        {
+            "01_long_ascii.txt": long_ascii,
+            "02_long_utf8.txt": long_utf8,
+            "03_binary.bin": binary_multiline,
+            "04_malformed_edges.bin": malformed_right + b"\n" + malformed_left,
+        },
+        max_response_bytes=limit,
+    )
+    view = task_mcp.ResourceView(scope_doc)
+
+    hits: list[dict] = []
+    cursor: int | None = 0
+    while cursor is not None:
+        page = view.grep("NEEDLE", cursor=cursor)
+        assert task_mcp._serialized_response_bytes(page) <= limit
+        hits.extend(page["hits"])
+        cursor = page["next_cursor"]
+
+    by_uri: dict[str, list[dict]] = {}
+    for hit in hits:
+        by_uri.setdefault(hit["uri"], []).append(hit)
+        assert "\n" not in hit["preview"] and "\r" not in hit["preview"]
+
+    # Long single-line ASCII (> 65 KiB, zero newlines): start, middle, and end clipping.
+    ascii_hits = by_uri["repo/01_long_ascii.txt"]
+    assert [h["line"] for h in ascii_hits] == [1, 1, 1]
+    assert ascii_hits[0]["preview"].startswith("NEEDLE") and ascii_hits[0]["preview"].endswith("...")
+    assert not ascii_hits[0]["preview"].startswith("...")
+    assert ascii_hits[1]["preview"].startswith("...") and ascii_hits[1]["preview"].endswith("...")
+    assert "NEEDLE" in ascii_hits[1]["preview"]
+    assert ascii_hits[2]["preview"].startswith("...") and ascii_hits[2]["preview"].endswith("NEEDLE")
+    assert len(ascii_hits[1]["preview"]) <= task_mcp._GREP_PREVIEW_BYTES + 6
+
+    # Long single-line multi-byte UTF-8: clean UTF-8 boundary clipping with zero replacement chars.
+    utf8_hit, = by_uri["repo/02_long_utf8.txt"]
+    assert utf8_hit["line"] == 1
+    assert utf8_hit["preview"].startswith("...") and utf8_hit["preview"].endswith("...")
+    assert "NEEDLE" in utf8_hit["preview"] and "\ufffd" not in utf8_hit["preview"]
+
+    # Binary / non-UTF-8 surrounding bytes decode safely via errors="replace" without blowing page limit.
+    bin_hits = by_uri["repo/03_binary.bin"]
+    assert [h["line"] for h in bin_hits] == [2, 3]
+    assert "prefix NEEDLE" in bin_hits[0]["preview"] and "\ufffd" in bin_hits[0]["preview"]
+    assert bin_hits[1]["preview"].startswith("...") and "NEEDLE" in bin_hits[1]["preview"]
+    assert "\ufffd" in bin_hits[1]["preview"]
+
+    # Genuinely malformed bytes at exact clip boundaries emit replacement chars instead of being dropped.
+    edge_hits = by_uri["repo/04_malformed_edges.bin"]
+    assert [h["line"] for h in edge_hits] == [1, 2]
+    assert edge_hits[0]["preview"] == "NEEDLE" + "a" * 153 + "\ufffd..."
+    assert edge_hits[1]["preview"] == "...\ufffd" + "a" * 153 + "NEEDLE"
+
+
+@pytest.mark.parametrize(
+    ("limit", "rel_path"),
+    [
+        (4_096, "/".join(["界" * 60] * 10)),
+        (9_216, "/".join(["😀" * 60] * 12)),
+    ],
+)
+@pytest.mark.parametrize("match_at_end", [False, True])
+def test_grep_shrinks_single_hit_preview_when_long_escaped_uri_fits_list_admission(
+    tmp_path: Path, limit: int, rel_path: str, match_at_end: bool,
+):
+    payload = (b"\x00" * 70_000 + b"X") if match_at_end else (b"X" + b"\x00" * 70_000)
+    scope_doc = _seal_repo_view(
+        tmp_path,
+        f"grep-tight-{limit}-{'end' if match_at_end else 'start'}",
+        {rel_path: payload},
+        max_response_bytes=limit,
+    )
+    view = task_mcp.ResourceView(scope_doc)
+
+    page = view.grep("X")
+    assert task_mcp._serialized_response_bytes(page) <= limit
+    hit, = page["hits"]
+    expected_offset = 70_000 if match_at_end else 0
+    assert (hit["uri"], hit["offset"], hit["line"]) == ("repo/" + rel_path, expected_offset, 1)
+    assert "X" in hit["preview"] and len(hit["preview"]) < task_mcp._GREP_PREVIEW_BYTES
+    if match_at_end:
+        assert hit["preview"].startswith("...") and hit["preview"].endswith("X")
+    else:
+        assert hit["preview"].startswith("X") and hit["preview"].endswith("...")
+
+
+def test_grep_reuses_verified_blocks_per_call_and_detects_preview_block_tampering(tmp_path: Path):
+    payload = b"x" * 131_072
+    sparse = b"MATCH" + b"." * (6 * task_mcp._PAGE_BYTES - 10) + b"MATCH"
+    scope_doc = _seal_repo_view(tmp_path, "grep-cache", {"dense.txt": payload, "sparse.txt": sparse})
+    view = task_mcp.ResourceView(scope_doc)
+    resource = view.contents["repo/dense.txt"]
+    assert isinstance(resource, task_mcp._SnapshotResource)
+
+    read_calls: list[tuple[int, int]] = []
+    original_read = resource.read
+
+    def counting_read(start: int, end: int) -> bytes:
+        read_calls.append((start, end))
+        return original_read(start, end)
+
+    resource.read = counting_read  # type: ignore[method-assign]
+    page = view.grep("x", cursor=65_536, max_scan_bytes=100)
+    assert len(page["hits"]) == 100 and page["scanned_bytes"] == 100
+    # Block 1 for the scan chunk and block 0 once for previews crossing the 64 KiB boundary (never 201 reads).
+    assert len(read_calls) == 2
+
+    # Sparse 6-block scan in a single call must evict old blocks via _prune_block_cache (constant peak <= 3 blocks).
+    sparse_resource = view.contents["repo/sparse.txt"]
+    assert isinstance(sparse_resource, task_mcp._SnapshotResource)
+    peak_cached = 0
+    original_read_cached = sparse_resource.read_cached
+
+    def tracking_read_cached(start: int, end: int, cache: dict[int, bytes]) -> bytes:
+        nonlocal peak_cached
+        result = original_read_cached(start, end, cache)
+        peak_cached = max(peak_cached, len(cache))
+        return result
+
+    sparse_resource.read_cached = tracking_read_cached  # type: ignore[method-assign]
+    sparse_page = view.grep("MATCH", cursor=len(payload))
+    assert sparse_page["next_cursor"] is None and len(sparse_page["hits"]) == 2
+    assert 1 <= peak_cached <= 3
+
+    # Resumed scan at cursor=B-1 with a hit at 3*B-10 whose preview reaches block 3 must still peak at <= 3 blocks.
+    resumed_sparse = b"." * (3 * task_mcp._PAGE_BYTES - 10) + b"X" + b"." * (3 * task_mcp._PAGE_BYTES + 9)
+    resumed_doc = _seal_repo_view(tmp_path, "grep-cache-resumed", {"resumed.txt": resumed_sparse})
+    resumed_view = task_mcp.ResourceView(resumed_doc)
+    resumed_resource = resumed_view.contents["repo/resumed.txt"]
+    assert isinstance(resumed_resource, task_mcp._SnapshotResource)
+    resumed_peak = 0
+    orig_resumed_cached = resumed_resource.read_cached
+
+    def track_resumed(start: int, end: int, cache: dict[int, bytes]) -> bytes:
+        nonlocal resumed_peak
+        result = orig_resumed_cached(start, end, cache)
+        resumed_peak = max(resumed_peak, len(cache))
+        return result
+
+    resumed_resource.read_cached = track_resumed  # type: ignore[method-assign]
+    resumed_page = resumed_view.grep("X", cursor=task_mcp._PAGE_BYTES - 1)
+    assert resumed_page["next_cursor"] is None and len(resumed_page["hits"]) == 1
+    assert resumed_page["hits"][0]["offset"] == 3 * task_mcp._PAGE_BYTES - 10
+    assert 1 <= resumed_peak <= 3
+
+    # Mutate block 0 (reached ONLY by preview, not by the [65536, 65636) scan); next grep call must detect it.
+    target = Path(scope_doc["repo_view"]["root"]) / "dense.txt"
+    target.chmod(0o600)
+    with target.open("r+b") as stream:
+        stream.write(b"y")
+    target.chmod(0o400)
+    with pytest.raises(ValueError, match="block changed"):
+        view.grep("x", cursor=65_536, max_scan_bytes=100)

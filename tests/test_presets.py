@@ -26,7 +26,7 @@ _PRESETS_ROOT = workflows._PRESETS
 _SPECIALIST_PRESET = 'training-optimization'
 _PRESET_BUNDLE_DIGESTS = {
     _SPECIALIST_PRESET: '901ead909cd5cfe88a40e9e2d368b103fa2a8206894ee4d9ba0c08c19691f0fd',
-    'engineering-review': '79acfad16102925d030b035ef214f7befc37961d773a5361678e0ffc2e287f10',
+    'engineering-review': '0682b1287388aae5099dcdd185c1744acdce1269cb4414d549305abe737687c1',
     'training-flow-map': '4e41f04259b16ed0a797fc352cab17c853c199c53dd1620f374983923a3b9cb1',
     'evidence-report': '6eb8207c8a691147f95ed004db4fbc3b929928c83a474a422b27a0c86414f085',
     'optimization-report': '1bbf9a2b149b455acdb3d2c9ba4bd0e3f8f2cc62c38af3116db865932e416e9c',
@@ -744,7 +744,7 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
     installed = workflows.install_preset(state, 'engineering-review')
     assert workflows.install_preset(state, 'engineering-review') == installed
     assert installed['runtime'] == 'review-leaves' and installed['execution_authorized'] is False
-    assert installed['root']['id'] == 'ergora-orthogonal-review' and installed['root']['version'] == '1.0.9'
+    assert installed['root']['id'] == 'ergora-orthogonal-review' and installed['root']['version'] == '1.0.10'
 
     root = workflows.get(state, installed['root']['id'], installed['root']['version'])['definition']
     assert root['limits']['concurrency'] == 4
@@ -766,13 +766,15 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
     expected_leaves = {
         'root/architecture': (
             'ergora-architecture-reviewer',
-            '1.0.6',
-            ('1 -> 2 -> N', 'Single write-ownership', 'verified active caller'),
+            '1.0.7',
+            ('1 -> 2 -> N', 'Single write-ownership', 'verified active caller',
+             'use read-only `grep` over the frozen repository view when granted', 'coverage gap'),
         ),
         'root/code-quality': (
             'ergora-code-quality-reviewer',
-            '1.0.4',
-            ('Guard proportionality and stacked fallbacks', 'P0/P1-cleared subtraction'),
+            '1.0.5',
+            ('Guard proportionality and stacked fallbacks', 'P0/P1-cleared subtraction',
+             'When a frozen repository view is granted, use read-only `grep`', 'coverage gap'),
         ),
         'root/correctness': (
             'ergora-correctness-quality-reviewer',

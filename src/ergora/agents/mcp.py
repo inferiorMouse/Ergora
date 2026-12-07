@@ -58,6 +58,7 @@ _PAGE_BYTES = 65_536
 _REPO_BYTES = 128 << 20
 _SCAN_BYTES = 8 << 20
 _MAX_QUERIES = 256
+_GREP_PREVIEW_BYTES = 160
 
 
 def check_available() -> None:
@@ -459,6 +460,13 @@ def _check_resource_sources(uri: str, details: dict) -> None:
         raise ValueError("Task MCP operator evidence differs from its sealed source")
 
 
+def _line_break_count(chunk: bytes, next_byte: bytes = b"") -> int:
+    breaks = chunk.count(b"\n") + chunk.count(b"\r") - chunk.count(b"\r\n")
+    if next_byte == b"\n" and chunk.endswith(b"\r"):
+        breaks -= 1
+    return breaks
+
+
 class _SnapshotResource:
     """Keep the verified hash table of a bounded task snapshot in memory."""
 
@@ -466,13 +474,212 @@ class _SnapshotResource:
         self.file = VerifiedBlockFile(root, name, _PAGE_BYTES, sealed, "Task MCP")
         self.size = size
         self.blocks: list[bytes] = []
+        self.line_offsets: list[int] = [0]
+        prev_cr = False
+
+        def record_breaks(block: bytes) -> None:
+            nonlocal prev_cr
+            if prev_cr and block.startswith(b"\n"):
+                self.line_offsets[-1] -= 1
+            self.line_offsets.append(self.line_offsets[-1] + _line_break_count(block))
+            prev_cr = block.endswith(b"\r")
+
         with self.file.open(size) as source:
-            if source.scan(self.blocks.append) != expected:
+            if source.scan(self.blocks.append, on_block=record_breaks) != expected:
                 raise ValueError("Task MCP snapshot resource differs from its scope identity")
 
     def read(self, start: int, end: int) -> bytes:
         with self.file.open(self.size) as source:
             return source.read(start, end, self.blocks.__getitem__)
+
+    def read_cached(self, start: int, end: int, cache: dict[int, bytes]) -> bytes:
+        if start == end:
+            return b""
+        first, last = start // _PAGE_BYTES, (end - 1) // _PAGE_BYTES
+        chunks: list[bytes] = []
+        for idx in range(first, last + 1):
+            block = cache.get(idx)
+            if block is None:
+                offset = idx * _PAGE_BYTES
+                block = self.read(offset, min(offset + _PAGE_BYTES, self.size))
+                cache[idx] = block
+            offset = idx * _PAGE_BYTES
+            chunks.append(block[max(0, start - offset):end - offset])
+        return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+
+
+@dataclass(slots=True)
+class _ChunkContext:
+    resource: _SnapshotResource
+    raw: bytes
+    pos: int
+    block_cache: dict[int, bytes]
+
+
+def _prune_block_cache(cache: dict[int, bytes], pos: int) -> None:
+    keep_from = max(0, pos - _GREP_PREVIEW_BYTES - 5) // _PAGE_BYTES
+    for idx in [key for key in cache if key < keep_from]:
+        del cache[idx]
+
+
+def _utf8_seq_len(lead: int) -> int:
+    if 0xC2 <= lead <= 0xDF:
+        return 2
+    if 0xE0 <= lead <= 0xEF:
+        return 3
+    if 0xF0 <= lead <= 0xF4:
+        return 4
+    return 0
+
+
+def _valid_utf8(data: bytes) -> bool:
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def _trim_left_utf8(window: bytes, win_start: int, win_end: int, anchor: int) -> int:
+    for start in range(max(0, win_start - 3), win_start):
+        seq_len = _utf8_seq_len(window[start])
+        end = start + seq_len
+        if seq_len and win_start < end <= min(win_end, anchor) and _valid_utf8(window[start:end]):
+            return end
+    return win_start
+
+
+def _trim_right_utf8(window: bytes, win_start: int, win_end: int) -> int:
+    for start in range(max(win_start, win_end - 3), win_end):
+        seq_len = _utf8_seq_len(window[start])
+        end = start + seq_len
+        if seq_len and win_end < end <= len(window) and _valid_utf8(window[start:end]):
+            return start
+    return win_end
+
+
+def _find_line_bounds(window: bytes, anchor: int, read_start: int, size: int) -> tuple[int, int, bool, bool]:
+    left_nl = max(window.rfind(b"\n", 0, anchor), window.rfind(b"\r", 0, anchor))
+    if left_nl >= 0:
+        line_start, clipped_left = left_nl + 1, False
+    else:
+        line_start, clipped_left = 0, read_start > 0
+    right_breaks = [idx for sep in (b"\n", b"\r") if (idx := window.find(sep, anchor)) >= 0]
+    if right_breaks:
+        line_end, clipped_right = min(right_breaks), False
+    else:
+        line_end, clipped_right = len(window), read_start + len(window) < size
+    return line_start, line_end, clipped_left, clipped_right
+
+
+@dataclass(slots=True)
+class _PreviewParts:
+    before: str
+    match: str
+    after: str
+    left_clipped: bool
+    right_clipped: bool
+
+    def render(self) -> str:
+        return (
+            ("..." if self.left_clipped else "")
+            + self.before + self.match + self.after
+            + ("..." if self.right_clipped else "")
+        )
+
+
+def _grep_preview_parts(ctx: _ChunkContext, hit_offset: int, needle_len: int) -> _PreviewParts:
+    read_start = max(0, hit_offset - _GREP_PREVIEW_BYTES - 5)
+    read_end = min(ctx.resource.size, hit_offset + _GREP_PREVIEW_BYTES + 4)
+    if ctx.pos <= read_start and read_end <= ctx.pos + len(ctx.raw):
+        window = ctx.raw[read_start - ctx.pos:read_end - ctx.pos]
+    else:
+        window = ctx.resource.read_cached(read_start, read_end, ctx.block_cache)
+    anchor = hit_offset - read_start
+    if anchor > 0 and window[anchor:anchor + 1] == b"\n" and window[anchor - 1:anchor] == b"\r":
+        anchor -= 1
+    line_start, line_end, clipped_left, clipped_right = _find_line_bounds(window, anchor, read_start, ctx.resource.size)
+    match_visible = min(needle_len, line_end - anchor)
+    left_budget = max(0, (_GREP_PREVIEW_BYTES - match_visible) // 2)
+    win_start = max(line_start, anchor - left_budget)
+    win_end = min(line_end, win_start + _GREP_PREVIEW_BYTES)
+    win_start = max(line_start, win_end - _GREP_PREVIEW_BYTES)
+    left_clipped = clipped_left or win_start > line_start
+    right_clipped = clipped_right or win_end < line_end
+    if left_clipped:
+        win_start = _trim_left_utf8(window, win_start, win_end, anchor)
+    if right_clipped:
+        win_end = _trim_right_utf8(window, win_start, win_end)
+    match_end = min(win_end, anchor + match_visible)
+    return _PreviewParts(
+        before=window[win_start:anchor].decode("utf-8", errors="replace"),
+        match=window[anchor:match_end].decode("utf-8", errors="replace"),
+        after=window[match_end:win_end].decode("utf-8", errors="replace"),
+        left_clipped=left_clipped,
+        right_clipped=right_clipped,
+    )
+
+
+def _next_line_number(ctx: _ChunkContext, index: int, prev: tuple[int, int] | None) -> int:
+    next_byte = ctx.raw[index:index + 1]
+    if prev is not None:
+        prev_index, prev_line = prev
+        return prev_line + _line_break_count(ctx.raw[prev_index:index], next_byte)
+    hit_offset = ctx.pos + index
+    block = hit_offset // _PAGE_BYTES
+    block_start = block * _PAGE_BYTES
+    breaks = ctx.resource.line_offsets[block]
+    if block_start < ctx.pos:
+        prefix = ctx.resource.read_cached(block_start, ctx.pos, ctx.block_cache)
+        breaks += _line_break_count(prefix, ctx.raw[:1]) + _line_break_count(ctx.raw[:index], next_byte)
+    else:
+        breaks += _line_break_count(ctx.raw[block_start - ctx.pos:index], next_byte)
+    return 1 + breaks
+
+
+def _max_fitting(hi: int, pred) -> int:
+    lo = 0
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if pred(mid):
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def _render_context(parts: _PreviewParts, extra: int, left_ell: str, right_ell: str) -> str:
+    take_before = min(len(parts.before), extra // 2)
+    take_after = min(len(parts.after), extra - take_before)
+    take_before = min(len(parts.before), extra - take_after)
+    b_text = parts.before[len(parts.before) - take_before:] if take_before else ""
+    return left_ell + b_text + parts.match + parts.after[:take_after] + right_ell
+
+
+def _require_fitted_hit(hit: dict, parts: _PreviewParts, bounds: tuple[int, int, int]) -> dict:
+    max_scan_bytes, cursor_bound, limit = bounds
+
+    def fits(preview: str) -> bool:
+        candidate = {"hits": [{**hit, "preview": preview}], "scanned_bytes": max_scan_bytes, "next_cursor": cursor_bound}
+        return _serialized_response_bytes(candidate) <= limit
+
+    if not fits(""):
+        raise ValueError("Task search hit exceeds the grep page limit")
+    left_ell = "..." if (parts.left_clipped or parts.before) else ""
+    right_ell = "..." if (parts.right_clipped or parts.after) else ""
+    if fits(left_ell + parts.match + right_ell):
+        total = len(parts.before) + len(parts.after)
+        best = _max_fitting(total, lambda extra: fits(_render_context(parts, extra, left_ell, right_ell)))
+        take_before = min(len(parts.before), best // 2)
+        take_after = min(len(parts.after), best - take_before)
+        take_before = min(len(parts.before), best - take_after)
+        final_left = "..." if (parts.left_clipped or take_before < len(parts.before)) else ""
+        final_right = "..." if (parts.right_clipped or take_after < len(parts.after)) else ""
+        return {**hit, "preview": _render_context(parts, best, final_left, final_right)}
+    if parts.match and fits(left_ell + parts.match[:1] + "..."):
+        best = _max_fitting(len(parts.match), lambda count: fits(left_ell + parts.match[:count] + "..."))
+        return {**hit, "preview": left_ell + parts.match[:best] + "..."}
+    return {**hit, "preview": "..." if fits("...") else ""}
 
 
 def verify_input_inventory(prepared: dict, scope: dict, path: Path) -> None:
@@ -668,7 +875,10 @@ class ResourceView:
 
     def grep(self, literal: str, *, ignore_case: bool = False, cursor: int = 0,
              max_scan_bytes: int = _SCAN_BYTES, max_hits: int = 100) -> dict:
-        """Search UTF-8 literal bytes, optionally folding ASCII case. Cursor counts bytes in sorted files."""
+        """Search UTF-8 literal bytes, optionally folding ASCII case. Cursor counts bytes in sorted files.
+
+        Each hit includes ``uri``, byte ``offset``, 1-based ``line``, and a bounded single-line ``preview``.
+        """
         if "repo_view" not in self.document:
             raise ValueError("Repository search requires a frozen repository view")
         if not isinstance(literal, str) or len(literal) > 1024:
@@ -694,25 +904,35 @@ class ResourceView:
         for uri in sorted(self.repo_files):
             size = self.repo_files[uri]["size"]
             pos = max(0, cursor - base)
+            block_cache: dict[int, bytes] = {}
             while pos + len(needle) <= size:
                 width = min(_PAGE_BYTES, size - pos, max_scan_bytes - scanned)
                 if width < len(needle):
                     return page(base + pos)
                 resource = self.contents[uri]
                 assert isinstance(resource, _SnapshotResource)
-                data = resource.read(pos, pos + width)
+                _prune_block_cache(block_cache, pos)
+                raw = resource.read_cached(pos, pos + width, block_cache)
                 scanned += width
-                if ignore_case:
-                    data = data.lower()
-                start = 0
-                while (index := data.find(needle, start)) >= 0:
-                    hit = {"uri": uri, "offset": pos + index}
+                ctx = _ChunkContext(resource, raw, pos, block_cache)
+                searchable = raw.lower() if ignore_case else raw
+                start, prev_line = 0, None
+                while (index := searchable.find(needle, start)) >= 0:
+                    line_number = _next_line_number(ctx, index, prev_line)
+                    prev_line = (index, line_number)
+                    parts = _grep_preview_parts(ctx, pos + index, len(needle))
+                    hit = {
+                        "uri": uri,
+                        "offset": pos + index,
+                        "line": line_number,
+                        "preview": parts.render(),
+                    }
                     # Reserve the worst-case digit width for scanned_bytes and next_cursor (or JSON null).
                     candidate = {"hits": [*hits, hit], "scanned_bytes": max_scan_bytes, "next_cursor": cursor_bound}
                     if _serialized_response_bytes(candidate) > self.max_response_bytes:
-                        if not hits:
-                            raise ValueError("Task search hit exceeds the grep page limit")
-                        return page(base + pos + index)
+                        if hits:
+                            return page(base + pos + index)
+                        hit = _require_fitted_hit(hit, parts, (max_scan_bytes, cursor_bound, self.max_response_bytes))
                     hits.append(hit)
                     start = index + 1
                     if len(hits) == max_hits:
@@ -848,7 +1068,8 @@ def _build_server(view: ResourceView, observe=None):
     if "repo_view" in view.document:
         server.add_tool(client_errors(view.grep), name="grep", annotations=annotations, structured_output=False,
                         description="Search a UTF-8 literal in pinned repository files. Optional ASCII case folding. "
-                                    "Resume the same search with next_cursor. Hit offsets are bytes within the file.")
+                                    "Resume the same search with next_cursor. Each hit returns uri, byte offset, "
+                                    "1-based line number, and a bounded single-line preview.")
 
     if view.external:
         # The SDK inspects the wrapped signature to publish and validate each named wire argument.

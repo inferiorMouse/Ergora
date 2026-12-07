@@ -78,13 +78,21 @@ class _BlockStream:
             offset += len(chunk)
         return b"".join(chunks)
 
-    def scan(self, record_hash: Callable[[bytes], object], copy_to: BinaryIO | None = None) -> str:
+    def scan(
+        self,
+        record_hash: Callable[[bytes], object],
+        copy_to: BinaryIO | None = None,
+        *,
+        on_block: Callable[[bytes], object] | None = None,
+    ) -> str:
         """Hash each block and the whole file in the same pass."""
         whole = hashlib.sha256()
         for offset in range(0, self.size, self.block_bytes):
             block = self._block(offset)
             if copy_to is not None:
                 copy_to.write(block)
+            if on_block is not None:
+                on_block(block)
             whole.update(block)
             record_hash(hashlib.sha256(block).digest())
         return whole.hexdigest()
