@@ -1305,6 +1305,28 @@ def test_antigravity_checkpoint_step_allowed_in_task_mcp_only_without_tool_metad
     with pytest.raises(ValueError, match="executed disallowed step: checkpoint"):
         adapter.read_result(text_out, req_text_only)
 
+    # 4. Transient non-tool error_message steps (emitted on long task-mcp retries) follow the same boundary.
+    err_step = {
+        "conversation_id": cid,
+        "step_index": 231,
+        "state": "DONE",
+        "step_type": "error_message",
+        "duration_seconds": 0,
+    }
+    err_ev = {"event": "step_update", "step_update": err_step}
+    err_ok_out = write_stream("out-error-message-ok", [init_ev, read_ev, err_ev, result_ev])
+    assert antigravity.AntigravityBackend._terminal(err_ok_out, req_task_mcp)["status"] == "SUCCESS"
+    assert adapter.read_result(err_ok_out, req_task_mcp) == payload
+    err_bad_out = write_stream(
+        "out-error-message-tool",
+        [init_ev, {"event": "step_update", "step_update": {**err_step, "tool_name": "mcp_ergora_task_read"}}, result_ev],
+    )
+    with pytest.raises(ValueError, match="non-tool step carried unexpected tool metadata"):
+        adapter.read_result(err_bad_out, req_task_mcp)
+    err_text_out = write_stream("out-error-message-text-only", [text_init, err_ev, result_ev])
+    with pytest.raises(ValueError, match="executed disallowed step: error_message"):
+        adapter.read_result(err_text_out, req_text_only)
+
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity task-mcp requires Linux Landlock LSM")
 def test_antigravity_task_mcp_rejects_oversized_scope_response_limit(tmp_path, monkeypatch):

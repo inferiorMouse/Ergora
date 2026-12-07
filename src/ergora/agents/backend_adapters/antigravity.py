@@ -42,7 +42,7 @@ _AGY_MAX_RESTRICTED_PROMPT_BYTES = 190_000
 # isolated task-mcp leaves cannot read. Keep serialized responses safely below 10 KiB.
 _AGY_MAX_TASK_MCP_RESPONSE_BYTES = 9_216
 _AGY_MAX_TRANSCRIPT_BYTES = 64_000_000
-_AGY_TASK_MCP_STEP_TYPES = _AGY_TEXT_ONLY_STEP_TYPES | frozenset({"tool", "checkpoint"})
+_AGY_TASK_MCP_STEP_TYPES = _AGY_TEXT_ONLY_STEP_TYPES | frozenset({"tool", "checkpoint", "error_message"})
 _AGY_HOOK_DENY_REASON = "Tool is outside the Ergora {mode} allowlist"
 _AGY_MAX_PENDING_DENIALS = 1024
 
