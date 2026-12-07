@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from functools import partial
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 from ergora.agents import flow_map
@@ -14,6 +15,7 @@ from ergora.autopilot import (
     _events,
     _receipts,
     _store,
+    _workspace,
     profiles,
     specialist_selection,
     tool_nodes,
@@ -144,6 +146,10 @@ def _apply_observed_leaf_result(
         nstate["verdict"] = outcome.verdict
         nstate["output_sha256"] = outcome.output_sha256
         nstate["timeout_reason"] = None
+        if outcome.workspace_receipt is not None:
+            nstate["workspace_receipt"] = outcome.workspace_receipt
+        if outcome.workspace_artifact is not None:
+            nstate["workspace_artifact"] = outcome.workspace_artifact
     else:
         nstate["status"] = "cancelled" if outcome.status == "cancelled" else "failed"
         nstate["summary"] = outcome.summary
@@ -168,6 +174,8 @@ def _observe_single_stop_entry(
     run: dict[str, Any],
     entry: dict[str, Any],
     leaves_by_path: dict[str, dict[str, Any]],
+    *,
+    observed: dict[str, LeafOutcome] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     leaf = leaves_by_path.get(str(entry.get("node") or ""))
     agent_run_id = str(entry.get("agent_run_id") or "")
@@ -182,16 +190,21 @@ def _observe_single_stop_entry(
             "reason": f"Stopped after lost parent while attempt {agent_run_id} was unreconciled",
         }
         return rec, agent_run_id or None
-    outcome = tool_nodes.reconcile(state, run, leaf, entry) if "capability" in leaf else _dispatch.inspect_verified_leaf_outcome(
-        state,
-        _dispatch.LeafVerificationTarget(
-            project_id=run["project"],
-            agent_run_id=agent_run_id,
-            expected_input_digest=input_digest,
-            role=leaf["role"],
-            policy=_verification_policy_for_entry(run, leaf, entry),
-        ),
-    )
+    if observed and agent_run_id in observed:
+        outcome = observed[agent_run_id]
+    elif "capability" in leaf:
+        outcome = tool_nodes.reconcile(state, run, leaf, entry)
+    else:
+        outcome = _dispatch.inspect_verified_leaf_outcome(
+            state,
+            _dispatch.LeafVerificationTarget(
+                project_id=run["project"],
+                agent_run_id=agent_run_id,
+                expected_input_digest=input_digest,
+                role=leaf["role"],
+                policy=_verification_policy_for_entry(run, leaf, entry),
+            ),
+        )
     if outcome.needs_reconciliation:
         rec = {
             "recorded_at": now(),
@@ -206,15 +219,17 @@ def _observe_single_stop_entry(
     return None, None
 
 
-def observe_in_flight_for_stop(state: State, run: dict[str, Any]) -> dict[str, Any] | None:
+def observe_in_flight_for_stop(
+    state: State, run: dict[str, Any], *, observed: dict[str, LeafOutcome] | None = None,
+) -> dict[str, Any] | None:
     entries = _store.active_in_flight_list(run)
     if not entries:
         return None
-    leaves_by_path = {item["path"]: item for item in run["leaves"]}
+    leaves_by_path = {item["path"]: item for item in (run.get("leaves") or ())}
     unreconciled_ids: list[str] = []
     first_reconciliation: dict[str, Any] | None = None
     for entry in entries:
-        rec, missing_id = _observe_single_stop_entry(state, run, entry, leaves_by_path)
+        rec, missing_id = _observe_single_stop_entry(state, run, entry, leaves_by_path, observed=observed)
         if rec is not None and first_reconciliation is None:
             first_reconciliation = rec
         if missing_id is not None:
@@ -241,7 +256,12 @@ def finalize_stopping_if_idle(ctx: ExecContext, run_id: str) -> None:
             _, latest = _store.load_run_state(ctx.state, run_id)
             if latest["status"] == "stopping":
                 unresolved = {entry["node"] for entry in _store.active_in_flight_list(latest)}
-                if any(leaf["path"] in unresolved and "capability" in leaf for leaf in latest["leaves"]):
+                cfg = latest.get("config") or {}
+                if any(
+                    leaf["path"] in unresolved
+                    and ("capability" in leaf or _workspace.workspace_authorized(cfg, leaf))
+                    for leaf in (latest.get("leaves") or ())
+                ):
                     return
                 extra_event = observe_in_flight_for_stop(ctx.state, latest)
                 _checkpoints.finalize_stopped(
@@ -275,6 +295,47 @@ def _record_reconciliation_locked(
     _events.append_event(ctx.run_dir, "reconciliation_required", run["reconciliation"], on_event=ctx.on_event)
 
 
+def _require_workspace_capture(
+    ctx: ExecContext,
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    entry: dict[str, Any],
+    outcome: LeafOutcome,
+) -> LeafOutcome:
+    if not _workspace.workspace_authorized(run["config"], leaf) or outcome.needs_reconciliation:
+        return outcome
+    agent_run_id = str(entry.get("agent_run_id") or "")
+    if outcome.status != "succeeded":
+        if not entry.get("used_custom_runner"):
+            ws_dir = Path(entry["workspace_dir"]) if isinstance(entry.get("workspace_dir"), str) else None
+            protocol = ctx.state.root / "runs" / f"{agent_run_id}.protocol"
+            if not _workspace.cleanup_workspace_scratch_dir(protocol, cwd=ws_dir):
+                msg = f"{outcome.summary}; workspace scratch HOME cleanup is unconfirmed"
+                return replace(outcome, needs_reconciliation=True, summary=msg, error=msg)
+        return outcome
+    try:
+        receipt, artifact = _workspace.load_verified_round_capture(
+            ctx.run_dir,
+            instance=leaf["path"],
+            agent_run_id=agent_run_id,
+            expected_round=entry.get("round"),
+            expected_workspace_dir=entry.get("workspace_dir"),
+            expected_start_head=entry.get("round_start_head"),
+        )
+    except (OSError, ValueError) as error:
+        msg = f"Original workspace attempt {agent_run_id} lacks verified host capture: {error}"
+        return LeafOutcome(
+            status="needs_reconciliation",
+            summary=msg,
+            verdict=None,
+            output_sha256=None,
+            response_excerpt=None,
+            needs_reconciliation=True,
+            error=msg,
+        )
+    return replace(outcome, workspace_receipt=receipt, workspace_artifact=artifact)
+
+
 def _inspect_reconcile_entry(
     ctx: ExecContext,
     run: dict[str, Any],
@@ -304,6 +365,7 @@ def _inspect_reconcile_entry(
             policy=_verification_policy_for_entry(run, leaf, entry),
         ),
     )
+    outcome = _require_workspace_capture(ctx, run, leaf, entry, outcome)
     if outcome.status != "succeeded" and not outcome.needs_reconciliation and _store.read_stop_reason(ctx.run_dir, run) is None:
         return LeafOutcome(
             status=outcome.status,
@@ -426,6 +488,31 @@ def refresh_tool_attempts(state, run, *, cancel=False):
             for entry in _store.active_in_flight_list(run) if entry["node"] in tools}
 
 
+def refresh_workspace_attempts(state: State, run: dict[str, Any], *, cancel: bool = False) -> dict[str, LeafOutcome]:
+    """Verify termination and scratch cleanup for in-flight workspace writers outside .state.lock."""
+    if not cancel:
+        return {}
+    cfg = run.get("config") or {}
+    writers = {
+        leaf["path"]: leaf for leaf in (run.get("leaves") or ()) if _workspace.workspace_authorized(cfg, leaf)
+    }
+    observed: dict[str, LeafOutcome] = {}
+    for entry in _store.active_in_flight_list(run):
+        if entry.get("node") not in writers:
+            continue
+        ok, detail = _workspace.reconcile_stopped_writer(state, run, entry)
+        observed[str(entry["agent_run_id"])] = LeafOutcome(
+            status="cancelled" if ok else "lost_parent",
+            summary=detail,
+            verdict=None,
+            output_sha256=None,
+            response_excerpt=None,
+            needs_reconciliation=not ok,
+            error=None if ok else detail,
+        )
+    return observed
+
+
 def reconcile_in_flight_locked(ctx: ExecContext, run: dict[str, Any], observed=None) -> bool:
     """Reconcile pre-dispatched in-flight attempts after a lost parent without re-dispatching."""
     entries = _store.active_in_flight_list(run)
@@ -468,7 +555,7 @@ def commit_single_leaf_in_batch_locked(
     ticket: DispatchTicket,
     outcome: LeafOutcome,
     leaf_elapsed: float,
-) -> None:
+) -> LeafOutcome:
     """Atomically commit one finished leaf under .state.lock while siblings may still run."""
     leaf = ticket.leaf
     nstate = run["node_states"][leaf["path"]]
@@ -476,12 +563,16 @@ def commit_single_leaf_in_batch_locked(
         nstate["tool_attempt"] = {"round": ticket.round_num, "input_dir": str(ticket.input_dir), "input_digest": ticket.input_digest,
                                  "agent_run_id": ticket.agent_run_id}
     nstate["elapsed_seconds"] = round(max(0.0, leaf_elapsed), 4)
+    in_flight = _store.active_in_flight_list(run)
+    entry = next((item for item in in_flight if item.get("node") == leaf["path"]), None)
+    if entry is not None:
+        outcome = _require_workspace_capture(ctx, run, leaf, entry, outcome)
     if outcome.needs_reconciliation:
         nstate["timeout_reason"] = outcome.timeout_reason
         _store.save_run_state(ctx.run_dir, run)
-        return
+        return outcome
     remaining_in_flight = [
-        item for item in _store.active_in_flight_list(run) if item.get("node") != leaf["path"]
+        item for item in in_flight if item.get("node") != leaf["path"]
     ]
     _store.set_in_flight_leaves(run, remaining_in_flight)
     if outcome.status == "succeeded":
@@ -518,6 +609,7 @@ def commit_single_leaf_in_batch_locked(
             event_details["timeout_reason"] = outcome.timeout_reason
         _events.append_event(ctx.run_dir, "leaf_failed", event_details, on_event=ctx.on_event)
     _store.save_run_state(ctx.run_dir, run)
+    return outcome
 
 
 def _select_primary_failure(
@@ -749,14 +841,20 @@ def _pending_after(run):
                  and _checkpoints.needs_after_checkpoint(run, leaf, run["node_states"][leaf["path"]])), None)
 
 
-def _gated_batch(ctx, run, ready, *, publish_gate):
+def _gated_batch(ctx, run, ready, *, publish_gate, active_paths=()):
     batch = []
     originals = {leaf["path"]: leaf for leaf in run["leaves"]}
+    if any(
+        path in originals and _workspace.workspace_authorized(run["config"], originals[path])
+        for path in active_paths
+    ):
+        return []
     for node, _ in ready:
         # The historical serial edge is scheduling metadata. Dispatch uses the original receipt and prompt.
         leaf = originals[node["path"]]
         gate = None
-        if "capability" not in leaf and not leaf["readonly_safe"]:
+        is_ws = _workspace.workspace_authorized(run["config"], leaf)
+        if "capability" not in leaf and not leaf["readonly_safe"] and not is_ws:
             gate = "workspace_handoff_required"
         elif _checkpoints.external_action(run, leaf) and run["node_states"][leaf["path"]]["before_approved_round"] < run["round"]:
             gate = "external_action"
@@ -767,7 +865,11 @@ def _gated_batch(ctx, run, ready, *, publish_gate):
                 _checkpoints.pause_at_leaf(ctx, run, leaf, kind=gate, phase="before")
                 _store.save_run_state(ctx.run_dir, run)
             break
+        if is_ws and (batch or active_paths):
+            break
         batch.append(leaf)
+        if is_ws:
+            break
     return batch
 
 
@@ -827,28 +929,6 @@ def _isolated_review_failure(run: dict, outcome: LeafOutcome) -> bool:
     )
 
 
-def _settle_ticket(ctx, run_id, outcomes, ticket, result):
-    if result.draining:
-        # Publication or settlement failed. Reconcile the original in-flight identities on reopen.
-        return kernel.NodeEffects()
-    if result.sent:
-        outcome, elapsed = result.result()
-    else:
-        outcome = LeafOutcome(status="cancelled", summary="stopped before leaf dispatch", verdict=None,
-                              output_sha256=None, response_excerpt=None)
-        elapsed = 0.0
-    outcomes[ticket.path] = outcome
-    with _store.state_lock(ctx.run_dir):
-        _, latest = _store.load_run_state(ctx.state, run_id)
-        commit_single_leaf_in_batch_locked(ctx, latest, ticket.payload, outcome, elapsed)
-        if outcome.status != "succeeded" or outcome.needs_reconciliation:
-            if _isolated_review_failure(latest, outcome):
-                return kernel.NodeEffects(blocked=[ticket.path])
-            return kernel.NodeEffects(blocked=[ticket.path], control=kernel.RoundControl("failed", outcome.summary, ticket.path))
-    # Check after-gates under the next reservation lock. Already booked independent tickets keep their identities.
-    return kernel.NodeEffects({ticket.path: {}})
-
-
 class _RoundWindow:
     def __init__(self, ctx: ExecContext, opening: dict):
         self.ctx = ctx
@@ -858,6 +938,75 @@ class _RoundWindow:
         self.tickets: list[DispatchTicket] = []
         self.outcomes: dict[str, LeafOutcome] = {}
         self.rejection: _BackfillRejection | None = None
+        self._workspace_locks: dict[str, ExitStack] = {}
+
+    def _release_workspace_locks(self) -> None:
+        while self._workspace_locks:
+            _, stack = self._workspace_locks.popitem()
+            stack.close()
+
+    def _acquire_workspace_lock(
+        self, run: dict[str, Any], batch: list[dict[str, Any]],
+    ) -> tuple[dict[str, Any] | None, ExitStack | None, int | None, kernel.Reservation | None]:
+        ws_leaf = next((leaf for leaf in batch if _workspace.workspace_authorized(run["config"], leaf)), None)
+        if ws_leaf is None:
+            return None, None, None, None
+        ws_stack = ExitStack()
+        try:
+            lock_fd = ws_stack.enter_context(
+                _workspace.workspace_lock(Path(run["config"]["workspace_dir"])),
+            )
+        except (BlockingIOError, OSError, ValueError) as error:
+            ws_stack.close()
+            self.rejection = _BackfillRejection(ws_leaf, "failed", str(error))
+            return ws_leaf, None, None, kernel.Reservation(
+                effects=kernel.NodeEffects(control=kernel.RoundControl("failed", str(error), ws_leaf["path"])),
+            )
+        return ws_leaf, ws_stack, lock_fd, None
+
+    def settle(self, ticket, result):
+        if result.draining:
+            if stack := self._workspace_locks.pop(ticket.path, None):
+                stack.close()
+            return kernel.NodeEffects()
+        if result.sent:
+            outcome, elapsed = result.result()
+        else:
+            outcome = LeafOutcome(status="cancelled", summary="stopped before leaf dispatch", verdict=None,
+                                  output_sha256=None, response_excerpt=None)
+            elapsed = 0.0
+        try:
+            with _store.state_lock(self.ctx.run_dir):
+                _, latest = _store.load_run_state(self.ctx.state, self.run_id)
+                outcome = commit_single_leaf_in_batch_locked(self.ctx, latest, ticket.payload, outcome, elapsed)
+                self.outcomes[ticket.path] = outcome
+                if outcome.status != "succeeded" or outcome.needs_reconciliation:
+                    if _isolated_review_failure(latest, outcome):
+                        return kernel.NodeEffects(blocked=[ticket.path])
+                    return kernel.NodeEffects(blocked=[ticket.path], control=kernel.RoundControl("failed", outcome.summary, ticket.path))
+        finally:
+            if stack := self._workspace_locks.pop(ticket.path, None):
+                stack.close()
+        return kernel.NodeEffects({ticket.path: {}})
+
+    def _bind_workspace_lock(
+        self,
+        ws_leaf: dict[str, Any] | None,
+        ws_stack: ExitStack | None,
+        ws_lock_fd: int | None,
+        tickets: list[DispatchTicket],
+    ) -> list[DispatchTicket]:
+        if ws_leaf is None or ws_stack is None:
+            return tickets
+        self._workspace_locks[ws_leaf["path"]] = ws_stack
+        if ws_lock_fd is None:
+            return tickets
+        return [
+            replace(ticket, workspace_lock_fd=ws_lock_fd)
+            if ticket.leaf["path"] == ws_leaf["path"]
+            else ticket
+            for ticket in tickets
+        ]
 
     def reserve(self, ready):
         with _store.state_lock(self.ctx.run_dir):
@@ -867,16 +1016,28 @@ class _RoundWindow:
             _checkpoints.sync_cursor(run)
             if _pending_after(run) or _first_failed_or_cancelled_remaining_leaf(run):
                 return kernel.Reservation(effects=kernel.NodeEffects(control=kernel.RoundControl("paused")))
-            batch = _gated_batch(self.ctx, run, ready, publish_gate=not self.tickets)
+            active_paths = {t.path for t in self.frame.active.values()} | {
+                str(item.get("node") or "") for item in _store.active_in_flight_list(run)
+            }
+            batch = _gated_batch(
+                self.ctx, run, ready, publish_gate=not self.tickets and not active_paths, active_paths=active_paths,
+            )
+            if not batch and active_paths and run["status"] == "running":
+                return kernel.Reservation()
+            ws_leaf, ws_stack, ws_lock_fd, lock_failure = self._acquire_workspace_lock(run, batch)
+            if lock_failure is not None:
+                return lock_failure
             if batch and self.started is not None and not self.frame.active:
-                # Persist a finished span before another serial booking can survive driver loss.
                 run["execution_elapsed_seconds"] = round(run["execution_elapsed_seconds"] + self.elapsed(), 4)
                 _store.save_run_state(self.ctx.run_dir, run)
                 self.started = None
             tickets, self.rejection = _prepare_batch_locked(self.ctx, run, batch, self.started)
             if not tickets:
+                if ws_stack is not None:
+                    ws_stack.close()
                 signal = kernel.RoundControl("failed" if self.rejection else "paused")
                 return kernel.Reservation(effects=kernel.NodeEffects(control=signal))
+            tickets = self._bind_workspace_lock(ws_leaf, ws_stack, ws_lock_fd, tickets)
             if self.started is None:
                 self.started = measure_tick(self.ctx.clock)
             self.tickets.extend(tickets)
@@ -894,8 +1055,17 @@ class _RoundWindow:
         return kernel.RoundControl()
 
     def execute(self):
-        result = kernel.run_round(self.plan, self.frame, reserve=self.reserve, dispatch=self.dispatch,
-                                  settle=partial(_settle_ticket, self.ctx, self.run_id, self.outcomes), control=self.control)
+        try:
+            result = kernel.run_round(
+                self.plan,
+                self.frame,
+                reserve=self.reserve,
+                dispatch=self.dispatch,
+                settle=self.settle,
+                control=self.control,
+            )
+        finally:
+            self._release_workspace_locks()
         window = _WindowResult(self.tickets, self.outcomes, self.elapsed(), self.rejection)
         return _finish_round_execution(self.ctx, self.run_id, window, result)
 

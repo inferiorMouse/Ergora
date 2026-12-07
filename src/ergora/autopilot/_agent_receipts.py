@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from ergora.agents import runs as agent_runs
-from ergora.autopilot import _evidence, _store, benchmark, profiles
+from ergora.autopilot import _evidence, _store, _workspace, benchmark, profiles
 from ergora.autopilot._rounds import load_round_history_entry
 from ergora.autopilot._types import (
     APPROVE_TOKENS,
@@ -27,6 +27,7 @@ from ergora.storage.state import State
 _AGENT_RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _SHA256 = re.compile(r"[a-f0-9]{64}")
 _MAX_RESULT_BYTES = 8_388_608
+_MCP_MODES = frozenset({"task-mcp", "workspace-task-mcp"})
 
 
 class ReceiptVerificationError(ValueError):
@@ -114,7 +115,7 @@ def uses_scoped_rendering(run: dict) -> bool:
 
 
 def requires_mcp_receipt(run: dict, leaf: dict) -> bool:
-    if "capability" in leaf or effective_leaf_mode(run["config"], leaf["path"]) != "task-mcp":
+    if "capability" in leaf or effective_leaf_mode(run["config"], leaf["path"]) not in _MCP_MODES:
         return False
     context = run["initial_context"]
     return ("owner_clock" in run or bool(_store.spilled_context(context, leaf))
@@ -140,7 +141,7 @@ def mcp_identity(parent: str, path: str, number: int, grant: str | None) -> dict
 def scoped_evidence(run: dict[str, Any], leaf_path: str) -> tuple[workflow_definitions.OperatorEvidence, ...]:
     if (
         not uses_scoped_rendering(run)
-        or effective_leaf_mode(run["config"], leaf_path) != "task-mcp"
+        or effective_leaf_mode(run["config"], leaf_path) not in _MCP_MODES
     ):
         return ()
     return _evidence.task_mcp_parts(run["initial_context"].get("evidence_files", []))
@@ -185,10 +186,13 @@ def read_bound_leaf_task(supplied: dict, run: dict, leaf: dict, dispatch_round: 
         raise ReceiptVerificationError(path, "frozen task SHA-256 mismatch")
     envelope = supplied.get("leaf_envelope")
     spilled_upstream = envelope.get("spilled_upstream") if isinstance(envelope, dict) else None
+    workspace_artifacts = envelope.get("workspace_artifacts") if isinstance(envelope, dict) else None
     mode = effective_leaf_mode(run["config"], path)
-    if spilled_upstream and mode != "task-mcp":
-        raise ReceiptVerificationError(path, "spilled upstream artifacts require task-mcp mode")
-    expects_envelope = requires_leaf_envelope(run, leaf) or (mode == "task-mcp" and bool(spilled_upstream))
+    if (spilled_upstream or workspace_artifacts) and mode not in _MCP_MODES:
+        raise ReceiptVerificationError(path, "spilled upstream or workspace artifacts require task-mcp mode")
+    expects_envelope = requires_leaf_envelope(run, leaf) or (
+        mode in _MCP_MODES and bool(spilled_upstream or workspace_artifacts)
+    )
     if expects_envelope:
         if not isinstance(envelope, dict) or (envelope["parent_run_id"], envelope["instance"], envelope["dispatch_round"]) != (
             run["run_id"], path, dispatch_round,
@@ -300,6 +304,46 @@ def completed_node(run: dict, path: str) -> dict:
     return node
 
 
+def verify_workspace_artifact_reads(
+    verified_mcp: dict[str, Any],
+    workspace_artifacts: list[dict[str, Any]] | None,
+    *,
+    role: str,
+    verdict: str | None,
+) -> None:
+    """Require an intact native task-mcp read receipt bound to each workspace artifact before approving."""
+    if role != "reviewer" or verdict != "approve" or not workspace_artifacts:
+        return
+    reads = verified_mcp.get("external_reads")
+    if not isinstance(reads, dict):
+        reads = {}
+    for item in workspace_artifacts:
+        uri = item["uri"]
+        sha = item["sha256"]
+        rec = reads.get(uri)
+        if not isinstance(rec, dict) or rec.get("sha256") != sha or int(rec.get("bytes_read") or 0) <= 0:
+            raise ValueError(
+                f"Reviewer approved without a verified task-mcp read receipt for workspace artifact {uri}",
+            )
+
+
+def _verify_workspace_artifact_sources(
+    run_dir: Path, path: str, workspace_artifacts: list[dict[str, Any]] | None,
+) -> None:
+    for item in workspace_artifacts or ():
+        try:
+            _, captured = _workspace.load_verified_round_capture(
+                run_dir,
+                instance=item["instance"],
+                agent_run_id=item["run_id"],
+                expected_round=item["round"],
+            )
+        except (OSError, ValueError) as error:
+            raise ReceiptVerificationError(path, f"workspace artifact capture could not be verified: {error}") from error
+        if captured != item:
+            raise ReceiptVerificationError(path, f"workspace artifact {item['uri']} differs from sealed host capture")
+
+
 def _verify_spilled_upstream_sources(state: State, path: str, spilled_upstream: list[dict[str, Any]] | None) -> None:
     for item in spilled_upstream or ():
         try:
@@ -342,11 +386,17 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict, *, require_policy: bo
     dispatch_round, task = read_bound_leaf_task(supplied, run, leaf, node.get("completed_round"), run_dir)
     scope = {}
     spilled_upstream = (supplied.get("leaf_envelope") or {}).get("spilled_upstream")
-    if "grant_sha256" in node or requires_mcp_receipt(run, leaf) or spilled_upstream:
+    workspace_artifacts = (supplied.get("leaf_envelope") or {}).get("workspace_artifacts")
+    if "grant_sha256" in node or requires_mcp_receipt(run, leaf) or spilled_upstream or workspace_artifacts:
         _verify_spilled_upstream_sources(state, path, spilled_upstream)
+        _verify_workspace_artifact_sources(run_dir, path, workspace_artifacts)
         try:
             external, repo = _store.leaf_read_grants(
-                run_dir, run, leaf, spilled_upstream=spilled_upstream, verify=bool(spilled_upstream),
+                run_dir,
+                run,
+                leaf,
+                extra_grants=(spilled_upstream, workspace_artifacts),
+                verify=bool(spilled_upstream or workspace_artifacts),
             )
         except (OSError, ValueError) as error:
             raise ReceiptVerificationError(path, str(error)) from error
@@ -356,6 +406,7 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict, *, require_policy: bo
         try:
             verified = agent_runs.verify_task_mcp_receipt(state, run["project"], run_id, input_digest=supplied["digest"],
                 parent_run_id=run["run_id"], instance=path, dispatch_round=dispatch_round, grant_sha256=grant)
+            verify_workspace_artifact_reads(verified, workspace_artifacts, role=leaf["role"], verdict=verdict)
         except (OSError, ValueError) as error:
             raise ReceiptVerificationError(path, str(error)) from error
         scope = {key: verified[key] for key in ("grant_sha256", "scope_sha256")}

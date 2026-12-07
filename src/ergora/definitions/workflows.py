@@ -1729,6 +1729,7 @@ def _manifest_fields(composition: dict) -> dict:
 
 _ENVELOPE_FIELDS = frozenset({"parent_run_id", "instance", "dispatch_round", "inputs_extra", "upstream"})
 _SPILLED_UPSTREAM_FIELDS = frozenset({"instance", "run_id", "result_sha256", "uri", "sha256", "size", "handle"})
+_WORKSPACE_ARTIFACT_FIELDS = frozenset({"instance", "run_id", "round", "uri", "sha256", "size", "handle"})
 _MAX_SPILLED_UPSTREAM_FILES = 32
 _MAX_SPILLED_UPSTREAM_BYTES = 16 * 1024 * 1024
 
@@ -1776,6 +1777,73 @@ def _validate_spilled_upstream_envelope(spilled: Any, upstream_by_instance: dict
             raise ValueError("Spilled upstream entries exceed the maximum byte limit")
 
 
+def validate_workspace_artifact_entry(
+    item: Any,
+    *,
+    seen_uris: set[str] | None = None,
+    upstream_by_instance: dict[str, dict[str, str]] | None = None,
+    max_round: int | None = None,
+) -> tuple[str, int, dict[str, Any]]:
+    """Validate one host-captured workspace artifact descriptor against its handle and optional upstream binding."""
+    if not isinstance(item, dict) or set(item) != _WORKSPACE_ARTIFACT_FIELDS:
+        raise ValueError("Invalid workspace artifact entry")
+    instance_pattern = contracts.COMPOSITION_INPUT["properties"]["instance"]["pattern"]
+    instance, run_id, round_num = item["instance"], item["run_id"], item["round"]
+    size, sha, handle = item["size"], item["sha256"], item["handle"]
+    if (
+        not isinstance(instance, str) or re.fullmatch(instance_pattern, instance) is None
+        or not isinstance(run_id, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", run_id) is None
+        or type(round_num) is not int or round_num < 1
+        or (max_round is not None and round_num > max_round)
+    ):
+        raise ValueError("Workspace artifact entry has invalid producer identity or round")
+    if upstream_by_instance is not None:
+        if instance not in upstream_by_instance:
+            raise ValueError("Workspace artifact producer is absent from frozen upstream dependencies")
+        if upstream_by_instance[instance]["run_id"] != run_id:
+            raise ValueError("Workspace artifact run ID differs from its upstream reference")
+    locator = f"ws-{run_id}.md"
+    uri = f"workspace/{locator}"
+    if (
+        (seen_uris is not None and uri in seen_uris) or item["uri"] != uri
+        or not isinstance(sha, str) or re.fullmatch(r"[a-f0-9]{64}", sha) is None
+        or type(size) is not int or not 0 < size <= _MAX_SPILLED_UPSTREAM_BYTES
+        or not isinstance(handle, dict)
+    ):
+        raise ValueError("Workspace artifact metadata is invalid or duplicated")
+    if seen_uris is not None:
+        seen_uris.add(uri)
+    validated_handles(handle)
+    if (
+        handle.get("locator") != locator or handle.get("sha256") != sha
+        or handle.get("size_bytes") != size or handle.get("sealed_readonly") is not True
+        or handle.get("media_type") != "text/markdown; charset=utf-8"
+        or handle.get("format_hint") != "markdown"
+        or handle.get("provenance") != {"instance": instance, "run_id": run_id, "round": round_num}
+    ):
+        raise ValueError("Workspace artifact handle differs from its verified metadata")
+    return uri, size, handle
+
+
+def _validate_workspace_artifacts_envelope(
+    artifacts: Any, upstream_by_instance: dict[str, dict[str, str]], dispatch_round: int,
+) -> None:
+    if not isinstance(artifacts, list) or not 1 <= len(artifacts) <= _MAX_SPILLED_UPSTREAM_FILES:
+        raise ValueError("Invalid workspace artifacts list in frozen leaf envelope")
+    seen_uris: set[str] = set()
+    total_bytes = 0
+    for item in artifacts:
+        _, size, _ = validate_workspace_artifact_entry(
+            item,
+            seen_uris=seen_uris,
+            upstream_by_instance=upstream_by_instance,
+            max_round=dispatch_round,
+        )
+        total_bytes += size
+        if total_bytes > _MAX_SPILLED_UPSTREAM_BYTES:
+            raise ValueError("Workspace artifacts exceed the maximum byte limit")
+
+
 def _read_leaf_envelope(path: Path, resource: dict, request: dict) -> dict:
     if request["input_origin"] != "operator-supplied" or resource["executable_bits"]:
         raise ValueError("Leaf envelope requires a non-executable operator-supplied input file")
@@ -1790,7 +1858,7 @@ def _read_leaf_envelope(path: Path, resource: dict, request: dict) -> dict:
     keys = set(envelope) if isinstance(envelope, dict) else set()
     if (
         not isinstance(envelope, dict)
-        or keys not in (_ENVELOPE_FIELDS, _ENVELOPE_FIELDS | {"spilled_upstream"})
+        or not _ENVELOPE_FIELDS <= keys <= _ENVELOPE_FIELDS | {"spilled_upstream", "workspace_artifacts"}
         or not isinstance(envelope["parent_run_id"], str)
         or re.fullmatch(r"[a-f0-9]{12,64}", envelope["parent_run_id"]) is None
         or envelope["instance"] != request["instance"]
@@ -1820,6 +1888,10 @@ def _read_leaf_envelope(path: Path, resource: dict, request: dict) -> dict:
         upstream_by_instance[item["instance"]] = item
     if "spilled_upstream" in envelope:
         _validate_spilled_upstream_envelope(envelope["spilled_upstream"], upstream_by_instance)
+    if "workspace_artifacts" in envelope:
+        _validate_workspace_artifacts_envelope(
+            envelope["workspace_artifacts"], upstream_by_instance, envelope["dispatch_round"],
+        )
     return envelope
 
 

@@ -40,9 +40,9 @@ def supports_mode(tool: str, mode: str) -> bool:
 def scoped_mode(requested: str | None, *, external_artifacts: dict | None, repo_view: dict | None) -> str:
     """Resolve a frozen read request before selecting and checking the actual backend."""
     if external_artifacts or repo_view is not None:
-        if requested not in (None, "task-mcp"):
+        if requested not in (None, "task-mcp", "workspace-task-mcp"):
             raise ValueError(f"Frozen resources require task-mcp and cannot be delivered in {requested} mode")
-        return "task-mcp"
+        return "task-mcp" if requested is None else requested
     return "text-only" if requested is None else requested
 
 

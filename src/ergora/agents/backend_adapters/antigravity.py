@@ -27,7 +27,7 @@ from ergora.configuration import catalog as components
 from ergora.evidence.mcp_cleanup import launch_scope, read_scope, repo_manifest_path, shared_scope_root
 from ergora.identity import canonical_sha256
 from ergora.runtime import landlock
-from ergora.storage.assets import check_input_path, parse_json, read_regular_bytes, relative_input_path
+from ergora.storage.assets import check_input_path, is_link, parse_json, read_regular_bytes, relative_input_path
 
 _AGY_TEXT_ONLY_EVENTS = frozenset({"init", "result", "step_update"})
 _AGY_TEXT_ONLY_STEP_TYPES = frozenset({"user_input", "agent_response", "finish", "thinking", "reasoning"})
@@ -104,12 +104,44 @@ _AGY_ISOLATED_EXEC_CODE = (
     "        except Exception:\n"
     "            pass\n"
 )
+def _workspace_task_notice(tools: list[str]) -> str:
+    names = ", ".join(sorted("mcp_ergora_task_" + name for name in tools))
+    return (
+        f"Ergora workspace-task-mcp mode. You may inspect/edit files and run local shell, test, "
+        f"and benchmark commands in the granted workspace directory, and use {names} for scoped "
+        "read-only skills, instructions, and operator evidence (paginate bounded responses; never "
+        "call built-in list_resources or read_resource). Remote git push and PR/MR merge commands are blocked."
+    )
+
+
+_AGY_WORKSPACE_EXEC_CODE = (
+    "import os, shutil, subprocess, sys\n"
+    "home, tmp = sys.argv[1:3]\n"
+    "orig_home = os.environ.get('HOME')\n"
+    "if orig_home and 'GIT_CONFIG_GLOBAL' not in os.environ:\n"
+    "    gitconfig = os.path.join(orig_home, '.gitconfig')\n"
+    "    if os.path.isfile(gitconfig):\n"
+    "        os.environ['GIT_CONFIG_GLOBAL'] = gitconfig\n"
+    "os.environ['HOME'] = home\n"
+    "os.environ['XDG_CONFIG_HOME'] = os.path.join(home, '.config')\n"
+    "os.environ['XDG_DATA_HOME'] = os.path.join(home, '.local', 'share')\n"
+    "os.environ['XDG_STATE_HOME'] = os.path.join(home, '.local', 'state')\n"
+    "try:\n"
+    "    raise SystemExit(subprocess.run(sys.argv[3:], close_fds=False).returncode)\n"
+    "finally:\n"
+    "    for target in (home, tmp):\n"
+    "        try:\n"
+    "            shutil.rmtree(target, ignore_errors=True)\n"
+    "        except Exception:\n"
+    "            pass\n"
+)
 _AGY_AUTH_FILENAMES = ("antigravity-oauth-token", "installation_id")
 _AGY_AUTH_MAX_BYTES = 1024 * 1024
 # A policy lists up to 500 file-backed scope paths in both its read and required grants.
 _AGY_MAX_LANDLOCK_POLICY_BYTES = 16_000_000
 _AGY_SCRATCH_PREFIX = "ergora-agy-ro-"
 _AGY_EVIDENCE_SCRATCH_PREFIX = _AGY_SCRATCH_PREFIX + "evidence-"
+_AGY_WORKSPACE_SCRATCH_PREFIX = "ergora-agy-ws-"
 
 
 def _agy_session_settings(mode: str, task_tools: tuple[str, ...] | list[str] = ()) -> str:
@@ -138,6 +170,40 @@ def _agy_pre_tool_hook_script(allowed_tools: frozenset[str], deny_reason: str) -
         "    print(json.dumps({'decision': 'allow'}))\n"
         "else:\n"
         f"    print(json.dumps({{'decision': 'deny', 'reason': {deny_reason!r}}}))\n"
+    )
+
+
+def _agy_workspace_guard_hook_script(blocked_roots: tuple[Path, ...]) -> str:
+    roots = [str(path.resolve()) for path in blocked_roots]
+    return (
+        "import json, os, re, sys\n"
+        f"BLOCKED_ROOTS = {roots!r}\n"
+        "WRITE_TOOLS = {'write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content'}\n"
+        "PUSH_RE = re.compile(r'\\bgit\\b[^\\n;&|]*\\bpush\\b|\\b(?:gh|glab)\\b[^\\n;&|]*\\bmerge\\b')\n"
+        "def _deny(reason):\n"
+        "    print(json.dumps({'decision': 'deny', 'reason': reason}))\n"
+        "    raise SystemExit(0)\n"
+        "try:\n"
+        "    payload = json.load(sys.stdin)\n"
+        "except Exception:\n"
+        "    payload = None\n"
+        "tc = payload.get('toolCall') if isinstance(payload, dict) else None\n"
+        "name = tc.get('name') if isinstance(tc, dict) else None\n"
+        "args = (tc.get('args') or tc.get('parameters') or tc.get('input') or {}) if isinstance(tc, dict) else {}\n"
+        "if not isinstance(args, dict):\n"
+        "    args = {}\n"
+        "if name == 'run_command':\n"
+        "    cmd = str(args.get('CommandLine') or args.get('command') or '')\n"
+        "    if PUSH_RE.search(cmd):\n"
+        "        _deny('Irreversible remote git push or PR/MR merge is blocked by Ergora workspace guard')\n"
+        "elif name in WRITE_TOOLS:\n"
+        "    raw_path = args.get('Path') or args.get('TargetFile') or args.get('path')\n"
+        "    if isinstance(raw_path, str) and raw_path.strip():\n"
+        "        resolved = os.path.realpath(raw_path)\n"
+        "        for root in BLOCKED_ROOTS:\n"
+        "            if resolved == root or resolved.startswith(root + os.sep):\n"
+        "                _deny('Direct writes to Ergora protocol or isolated auth directory are blocked')\n"
+        "print(json.dumps({'decision': 'allow'}))\n"
     )
 
 
@@ -237,6 +303,23 @@ def _stage_isolated_agy_home(iso_home: Path, task_tools: list[str]) -> None:
     reason = _AGY_HOOK_DENY_REASON.format(mode="task-mcp")
     _write_exclusive_text(hook, _agy_pre_tool_hook_script(_allowed_tools("task-mcp", task_tools), reason))
     _write_exclusive_text(config / "hooks.json", _agy_hook_config_json(f"{name}-allowlist", hook))
+
+
+def _stage_workspace_agy_home(iso_home: Path, blocked_roots: tuple[Path, ...]) -> None:
+    gemini = iso_home / ".gemini"
+    cli = gemini / "antigravity-cli"
+    config = gemini / "config"
+    for directory in (iso_home, gemini, cli, config):
+        directory.mkdir(mode=0o700)
+    _write_exclusive_text(cli / "settings.json", json.dumps({"enableTerminalSandbox": False}) + "\n")
+    hook = config / "ergora-workspace-guard-hook.py"
+    _write_exclusive_text(hook, _agy_workspace_guard_hook_script((*blocked_roots, iso_home)))
+    _write_exclusive_text(config / "hooks.json", _agy_hook_config_json("ergora-workspace-guard", hook))
+
+
+def _workspace_scratch_prefix(protocol_root: Path) -> str:
+    owner = protocol_root.stat()
+    return f"{_AGY_WORKSPACE_SCRATCH_PREFIX}{owner.st_dev:x}-{owner.st_ino:x}-"
 
 
 def _evidence_scratch_prefix(protocol_root: Path) -> str:
@@ -396,7 +479,7 @@ def _remove_readonly_scratch_dir(
     *,
     require_tempdir_parent: bool = False,
 ) -> None:
-    if not scratch.is_absolute() or not scratch.name.startswith(_AGY_SCRATCH_PREFIX):
+    if not scratch.is_absolute() or not scratch.name.startswith((_AGY_SCRATCH_PREFIX, _AGY_WORKSPACE_SCRATCH_PREFIX)):
         return
     with suppress(OSError):
         if scratch.is_symlink() or not scratch.is_dir():
@@ -503,7 +586,51 @@ def _task_scope_files(scope: Path, document: dict) -> list[Path]:
     return files
 
 
-def _register_task_mcp(home: Path, server: dict | None, temporary: Path) -> tuple[list[Path], Path, list[Path]]:
+def _read_workspace_scratch_path(protocol_root: Path, marker: Path) -> Path | None:
+    if is_link(marker):
+        return None
+    try:
+        raw = read_regular_bytes(marker, max_bytes=4096, reject_symlink_ancestors=True)
+        saved = parse_json(raw.decode("utf-8"), "Antigravity workspace scratch", finite=True, bounded=True)
+    except (OSError, ValueError, RecursionError):
+        return None
+    scratch_raw = saved.get("scratch") if isinstance(saved, dict) else None
+    if not isinstance(scratch_raw, str):
+        return None
+    scratch = Path(scratch_raw)
+    if not scratch.is_absolute() or not scratch.name.startswith(_workspace_scratch_prefix(protocol_root)):
+        return None
+    return scratch
+
+
+def cleanup_workspace_scratch_dir(protocol: Path, cwd: Path | None = None) -> bool:
+    """Remove an Antigravity workspace scratch HOME referenced by ``workspace-scratch.json`` and confirm removal."""
+    if not protocol.exists() and not protocol.is_symlink():
+        return True
+    if is_link(protocol) or not protocol.is_dir():
+        return False
+    protocol_root = protocol.resolve()
+    marker = protocol_root / "workspace-scratch.json"
+    if not marker.exists() and not marker.is_symlink():
+        return True
+    scratch = _read_workspace_scratch_path(protocol_root, marker)
+    if scratch is None:
+        return False
+    _remove_readonly_scratch_dir(scratch, protocol_root, cwd, require_tempdir_parent=True)
+    if scratch.exists() or scratch.is_symlink():
+        return False
+    with suppress(OSError):
+        marker.unlink(missing_ok=True)
+    return not marker.exists() and not marker.is_symlink()
+
+
+def _cleanup_workspace_scratch(request: Invocation) -> None:
+    cleanup_workspace_scratch_dir(request.protocol, request.cwd)
+
+
+def _register_task_mcp(
+    home: Path, server: dict | None, temporary: Path, *, register_readonly_agent: bool = True,
+) -> tuple[list[Path], Path, list[Path]]:
     scope, digest, audit = launch_scope(server)
     document = read_scope(scope, digest)
     limit = document.get("max_response_bytes")
@@ -522,11 +649,12 @@ def _register_task_mcp(home: Path, server: dict | None, temporary: Path) -> tupl
         # Stdio clients sanitize inherited environment. SQLite staging needs this private writable directory.
         registration["env"] = {"TMPDIR": str(temporary)}
     _write_exclusive_text(config / "mcp_config.json", json.dumps({"mcpServers": {"ergora_task": registration}}) + "\n")
-    # agy discovers global agents in its config directory.
-    agents = config / "agents"
-    agents.mkdir(mode=0o700)
-    _write_exclusive_text(agents / f"{_AGY_TASK_AGENT}.md", _AGY_TASK_AGENT_DEFINITION.format(notice=_task_notice(task_tools)))
-    (config.parent / "agents").symlink_to("config/agents", target_is_directory=True)
+    if register_readonly_agent:
+        # agy discovers global agents in its config directory.
+        agents = config / "agents"
+        agents.mkdir(mode=0o700)
+        _write_exclusive_text(agents / f"{_AGY_TASK_AGENT}.md", _AGY_TASK_AGENT_DEFINITION.format(notice=_task_notice(task_tools)))
+        (config.parent / "agents").symlink_to("config/agents", target_is_directory=True)
     return files, audit, budgets
 
 
@@ -551,10 +679,12 @@ def _task_mcp_landlock(request: Invocation, runtime: Path, home: Path, readonly:
     )
 
 
-def _check_scratch_location(scratch: Path, protocol: Path) -> None:
+def _check_scratch_location(scratch: Path, protocol: Path, *, cwd: Path | None = None) -> None:
     same_storage = protocol.parent != Path("/tmp").resolve() and scratch.parent == protocol.parent
     if scratch.is_relative_to(protocol) or protocol.is_relative_to(scratch) or same_storage:
         raise ValueError("Antigravity scratch directory must not overlap with the protocol directory")
+    if cwd is not None and (scratch == cwd or scratch.is_relative_to(cwd) or cwd.is_relative_to(scratch)):
+        raise ValueError("Antigravity scratch directory must not overlap with the workspace directory")
 
 
 class ReadonlyToolAudit:
@@ -618,7 +748,7 @@ class ReadonlyToolAudit:
 
 class AntigravityBackend(HeadlessCliBackend):
     default_executable = "agy"
-    invocation_modes = ("native", "text-only", "task-mcp")
+    invocation_modes = ("native", "text-only", "task-mcp", "workspace-task-mcp")
     guidance = ("Sign in interactively with agy before a headless call.",
                 "The native sandbox is requested and requires host namespace support. Check actual edits and test results.")
 
@@ -662,9 +792,11 @@ class AntigravityBackend(HeadlessCliBackend):
             probe = landlock.probe_landlock()
             if not probe.supported:
                 raise ValueError(f"Antigravity CLI task-mcp mode requires Linux Landlock LSM: {probe.reason}")
+        elif mode == "workspace-task-mcp" and sys.platform != "linux":
+            raise ValueError("Antigravity CLI workspace-task-mcp mode requires Linux or WSL2")
 
     def max_prompt_bytes(self, mode: str) -> int | None:
-        if mode in ("text-only", "task-mcp"):
+        if mode in ("text-only", "task-mcp", "workspace-task-mcp"):
             return _AGY_MAX_RESTRICTED_PROMPT_BYTES
         return None
 
@@ -747,6 +879,8 @@ class AntigravityBackend(HeadlessCliBackend):
     def composition_policy(self, mode: str) -> dict:
         if mode == "task-mcp":
             return self._task_mcp_policy()
+        if mode == "workspace-task-mcp":
+            return self._workspace_task_mcp_policy()
         if mode != "text-only":
             raise ValueError(f"{self.binding['tool']} has no composition capability contract for {mode}")
         policy = restricted_policy(
@@ -772,6 +906,45 @@ class AntigravityBackend(HeadlessCliBackend):
                 "post-run stream audit; instructions in the native request tell the model to answer without tools"
             ),
             native_errors="Any non-SUCCESS status or disallowed/malformed stream event rejects this call; no implicit retry",
+        )
+        return policy
+
+    @staticmethod
+    def _workspace_task_mcp_policy() -> dict:
+        if sys.platform != "linux":
+            raise ValueError("Antigravity CLI workspace-task-mcp mode requires Linux or WSL2")
+        policy = restricted_policy(
+            "task-mcp",
+            ["read_file", "edit_file", "write_file", "run_command", "finish"],
+            "Native Antigravity CLI authentication staged into isolated per-call HOME; not checked",
+            {
+                "status": "advisory",
+                "requested": "trusted-workspace",
+                "effective": "trusted-workspace",
+                "scope": (
+                    "Explicit trusted current-user workspace execution; no inter-agent OS filesystem or egress isolation. "
+                    "Advisory PreToolUse guard denies obvious remote git push/merge and protocol/auth writes."
+                ),
+            },
+        )
+        policy.update(
+            mode="workspace-task-mcp",
+            ambient_configuration=(
+                "An isolated per-call HOME contains read-only auth copies, one eager ergora_task stdio server, "
+                "enableTerminalSandbox=false, and an advisory PreToolUse guard. Slash commands are disabled."
+            ),
+            model_tools="native workspace file/shell tools alongside scoped ergora_task MCP tools and advisory PreToolUse guard",
+            resources="complete inherited material and fixed Skill/evidence resources via ergora_task plus granted workspace directory",
+            native_errors="A non-SUCCESS status or invalid stream transcript rejects this call without an implicit retry.",
+        )
+        policy["capabilities"].update(
+            workspace_read={"status": "advisory", "effective": "granted workspace directory; current user can access local paths"},
+            write={"status": "advisory", "effective": "granted workspace directory; host captures verified post-run git diff and receipts"},
+            shell={"status": "enforced", "effective": True},
+            tool_network_origins={
+                "status": "advisory",
+                "effective": "no model network origins authorized; shell egress is not isolated (PreToolUse guard is advisory only)",
+            },
         )
         return policy
 
@@ -904,7 +1077,7 @@ class AntigravityBackend(HeadlessCliBackend):
         with ExitStack() as rollback:
             scratch = Path(tempfile.mkdtemp(prefix=prefix)).resolve()
             rollback.callback(_rmtree_readonly_scratch, scratch)
-            _check_scratch_location(scratch, protocol)
+            _check_scratch_location(scratch, protocol, cwd=cwd)
             runtime = scratch / "runtime"
             runtime.mkdir(mode=0o700, exist_ok=True)
             home = scratch / "home"
@@ -931,22 +1104,61 @@ class AntigravityBackend(HeadlessCliBackend):
             *argv[1:],
         ]
 
-    def command(self, request: Invocation) -> tuple[list[str], str]:
-        model, effort = self._model_and_effort()
-        self.check_prompt_size(request.mode, len(request.prompt.encode("utf-8")))
-        argv = [self.executable(), "--input-format", "stream-json", "--output-format", "stream-json"]
+    def _prepare_workspace_task_mcp(self, request: Invocation, argv: list[str]) -> list[str]:
+        self.check_mode(request.mode)
+        cwd = _require_real_directory(request.cwd, "workspace-task-mcp working directory")
+        protocol = _require_real_directory(request.protocol, "workspace-task-mcp protocol directory")
+        _check_isolated_path_boundaries(cwd, protocol, ())
+        executable = _resolve_isolated_executable(self.executable(), cwd, protocol)
+        marker = protocol / "workspace-scratch.json"
+        prefix = _workspace_scratch_prefix(protocol)
+        with ExitStack() as rollback:
+            scratch = Path(tempfile.mkdtemp(prefix=prefix)).resolve()
+            rollback.callback(_rmtree_readonly_scratch, scratch)
+            _check_scratch_location(scratch, protocol, cwd=cwd)
+            runtime = scratch / "runtime"
+            runtime.mkdir(mode=0o700, exist_ok=True)
+            tmp = runtime / "tmp"
+            tmp.mkdir(mode=0o700)
+            home = scratch / "home"
+            _stage_workspace_agy_home(home, (protocol, protocol.parent))
+            _register_task_mcp(home, request.task_mcp, tmp, register_readonly_agent=False)
+            _write_exclusive_text(marker, json.dumps({"scratch": str(scratch)}) + "\n")
+            rollback.callback(marker.unlink, missing_ok=True)
+            _stage_isolated_auth(home / ".gemini/antigravity-cli")
+            self._readonly_scratches[protocol] = scratch
+            rollback.pop_all()
+        argv.extend(("--log-file", str(tmp / "cli.log")))
+        return [
+            sys.executable, "-I", "-c", _AGY_WORKSPACE_EXEC_CODE, str(home), str(tmp),
+            str(executable), *argv[1:],
+        ]
+
+    def _mode_argv_and_prompt(self, request: Invocation, argv: list[str]) -> tuple[list[str], str]:
         prompt = request.prompt
-        if request.mode != "task-mcp":
-            argv.append("--sandbox")
-        if request.mode != "native":
-            argv.extend(("--disable-slash-commands", "--settings", _agy_session_settings(request.mode, request.task_tools)))
         if request.mode == "text-only":
             self._install_text_only_hook(request)
             notice = _AGY_TEXT_ONLY_NOTICE
             if request.schema is not None:
                 notice += " Return the final response as JSON matching the supplied schema."
-            prompt = f"{notice}\n\n{prompt}"
-        elif request.mode == "task-mcp":
+            return argv, f"{notice}\n\n{prompt}"
+        if request.mode == "task-mcp":
+            return self._prepare_task_mcp(request, argv), f"{_task_notice(request.task_tools)}\n\n{prompt}"
+        if request.mode == "workspace-task-mcp":
+            return self._prepare_workspace_task_mcp(request, argv), f"{_workspace_task_notice(request.task_tools)}\n\n{prompt}"
+        return argv, prompt
+
+    def command(self, request: Invocation) -> tuple[list[str], str]:
+        model, effort = self._model_and_effort()
+        self.check_prompt_size(request.mode, len(request.prompt.encode("utf-8")))
+        argv = [self.executable(), "--input-format", "stream-json", "--output-format", "stream-json"]
+        if request.mode not in ("task-mcp", "workspace-task-mcp"):
+            argv.append("--sandbox")
+        if request.mode == "workspace-task-mcp":
+            argv.extend(("--dangerously-skip-permissions", "--disable-slash-commands"))
+        elif request.mode != "native":
+            argv.extend(("--disable-slash-commands", "--settings", _agy_session_settings(request.mode, request.task_tools)))
+        if request.mode == "task-mcp":
             argv.extend(("--agent", _AGY_TASK_AGENT))
         if model is not None:
             argv.append(f"--model={model}")
@@ -954,9 +1166,7 @@ class AntigravityBackend(HeadlessCliBackend):
             argv.extend(("--effort", effort))
         if request.schema is not None:
             argv.extend(("--json-schema", json.dumps(request.schema)))
-        if request.mode == "task-mcp":
-            argv = self._prepare_task_mcp(request, argv)
-            prompt = f"{_task_notice(request.task_tools)}\n\n{prompt}"
+        argv, prompt = self._mode_argv_and_prompt(request, argv)
         message = {"event": "user", "message": {"content": prompt}}
         return argv, json.dumps(message, ensure_ascii=False) + "\n"
 
@@ -971,7 +1181,7 @@ class AntigravityBackend(HeadlessCliBackend):
         step_type = step.get("step_type")
         if not isinstance(step_type, str) or not step_type.strip():
             raise ValueError("Antigravity step_update is missing a valid step_type")
-        restricted = request.mode != "native"
+        restricted = request.mode in ("text-only", "task-mcp")
         if restricted and step_type not in allowed_steps:
             raise ValueError(f"Antigravity {request.mode} call executed disallowed step: {step_type}")
         if tool_audit is not None:
@@ -982,7 +1192,7 @@ class AntigravityBackend(HeadlessCliBackend):
 
     @classmethod
     def _audit_steps(cls, events: list[dict], identity: str, request: Invocation) -> list[str]:
-        restricted = request.mode != "native"
+        restricted = request.mode in ("text-only", "task-mcp")
         tool_audit = ReadonlyToolAudit(request.mode, request.task_tools) if request.mode == "task-mcp" else None
         allowed_steps = _AGY_TASK_MCP_STEP_TYPES if request.mode == "task-mcp" else _AGY_TEXT_ONLY_STEP_TYPES
         step_types: list[str] = []
@@ -1002,18 +1212,23 @@ class AntigravityBackend(HeadlessCliBackend):
         return step_types
 
     def cleanup_invocation(self, request: Invocation) -> None:
-        if request.mode != "task-mcp":
+        if request.mode not in ("task-mcp", "workspace-task-mcp"):
             return
         protocol_root = request.protocol.resolve()
         tracked = self._readonly_scratches.pop(protocol_root, None)
         if tracked is not None:
             _remove_readonly_scratch_dir(tracked, protocol_root, request.cwd)
-        _cleanup_readonly_scratch(request)
+        if request.mode == "task-mcp":
+            _cleanup_readonly_scratch(request)
+        else:
+            _cleanup_workspace_scratch(request)
 
     @classmethod
     def _terminal(cls, output: Path, request: Invocation) -> dict:
         if request.mode == "task-mcp":
             _cleanup_readonly_scratch(request)
+        elif request.mode == "workspace-task-mcp" and not cleanup_workspace_scratch_dir(request.protocol, request.cwd):
+            raise ValueError("Antigravity workspace scratch HOME cleanup is unconfirmed")
         events = list(read_events(output))
         opening, terminal = headless_turn(events, "event", "init", "result")
         init = opening.get("init")

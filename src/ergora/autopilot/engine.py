@@ -27,6 +27,7 @@ from ergora.autopilot import (
     _owner_receipts,
     _scheduler,
     _store,
+    _workspace,
     observer_input,
     profiles,
     specialist_selection,
@@ -84,6 +85,7 @@ __all__ = [
     "LeafRunner",
     "StartOptions",
     "advance_run",
+    "append_note",
     "bind_start_options",
     "decide_run",
     "distill_terminal_lessons",
@@ -155,10 +157,14 @@ def _apply_start_overrides(config: dict[str, Any], options: StartOptions) -> dic
     merged = _copy_config_for_overrides(config, options)
     if options.goal is not None:
         merged["goal"] = options.goal
+    if options.workspace_dir is not None:
+        merged["workspace_dir"] = str(options.workspace_dir)
     if options.mode is not None:
         merged.pop("mode_defaulted", None)
         merged["mode"] = options.mode
-    elif "mode" not in config and (options.review_packet is not None or options.evidence_files):
+    elif "mode" not in config and (
+        options.review_packet is not None or options.evidence_files or merged.get("workspace_dir") is not None
+    ):
         merged["mode_defaulted"] = True
     _apply_budget_start_overrides(merged, options)
     if options.auto_accept is True and profiles.FINAL_ACCEPT_GATE in options.human_gates:
@@ -623,42 +629,107 @@ def _round_options(previewed, config, leaves, opts, packet):
         max_concurrency=config["budget"]["max_concurrency"],
         report_effort=any(fields.keys() - profiles.TIMEOUT_FIELDS for fields in overrides.values()),
         leaf_routes={leaf["path"]: _dispatch.routing_for_leaf(config["routing"], leaf["role"], leaf_path=leaf["path"])
-                     for leaf in leaves if leaf["readonly_safe"] or leaf["path"] in mode_paths},
+                     for leaf in leaves
+                     if leaf["readonly_safe"] or _workspace.workspace_authorized(config, leaf) or leaf["path"] in mode_paths},
         resolved_timeouts=profiles.resolve_timeouts(config, leaves, previewed["instances"], workflow_definitions.presets_by_id()))
 
 
-def _resource_mode(config, leaf, *, spilled=False):
+def _resource_mode(config, leaf, *, spilled=False, has_workspace_peer=False):
     path = leaf["path"]
+    if _workspace.workspace_authorized(config, leaf):
+        explicit = config["routing"].get("node_overrides", {}).get(path, {}).get("mode")
+        if explicit is not None and explicit != "workspace-task-mcp":
+            raise ValueError(f"{path}: workspace-authorized leaf requires mode='workspace-task-mcp', got {explicit!r}")
+        return "workspace-task-mcp"
     has_view = "repo_view" in config["inputs"] and "workspace" in leaf["permissions"]["read"]
-    if ((spilled or has_view) and leaf["readonly_safe"] and config.get("mode_defaulted")
+    if ((spilled or has_view or has_workspace_peer) and leaf["readonly_safe"] and config.get("mode_defaulted")
             and "mode" not in config["routing"].get("node_overrides", {}).get(path, {})):
         return "task-mcp"
     return _dispatch.effective_leaf_mode(config, path)
 
 
+def _workspace_dependent_paths(leaves: list[dict[str, Any]], ws_paths: set[str]) -> set[str]:
+    if not ws_paths:
+        return set()
+    by_path = {leaf["path"]: leaf for leaf in leaves}
+    dependent: set[str] = set()
+
+    def _depends(path: str, seen: set[str]) -> bool:
+        if path in ws_paths or path in dependent:
+            return True
+        if path in seen or path not in by_path:
+            return False
+        seen.add(path)
+        if any(_depends(dep, seen) for dep in by_path[path].get("depends_on", ())):
+            dependent.add(path)
+            return True
+        return False
+
+    for leaf in leaves:
+        _depends(leaf["path"], set())
+    return dependent - ws_paths
+
+
+def _admit_readonly_resource_mode(
+    config: dict[str, Any],
+    leaf: dict[str, Any],
+    context: dict[str, Any],
+    opts: StartOptions,
+    workspace_flags: tuple[bool, bool],
+) -> tuple[set[str], bool]:
+    has_workspace_peer, depends_on_workspace = workspace_flags
+    path = leaf["path"]
+    overrides = config["routing"].setdefault("node_overrides", {})
+    selected = _store.spilled_context(context, leaf)
+    claimed = {item["source"] for item in selected}
+    spilled = selected[0]["source"] if selected else None
+    spilled_ev = _store.spilled_evidence(context)
+    mode = _resource_mode(
+        config,
+        leaf,
+        spilled=bool(spilled) or bool(spilled_ev),
+        has_workspace_peer=has_workspace_peer and opts.leaf_runner is None,
+    )
+    if mode != _dispatch.effective_leaf_mode(config, path):
+        overrides.setdefault(path, {})["mode"] = mode
+    if spilled and (mode != "task-mcp" or opts.leaf_runner is not None):
+        raise ValueError(f"{path}: context file {spilled} requires a native task-mcp backend (mode={mode})")
+    if spilled_ev and (mode != "task-mcp" or opts.leaf_runner is not None):
+        raise ValueError(
+            f"{path}: oversized evidence {spilled_ev[0]['name']} requires a native task-mcp backend (mode={mode})"
+        )
+    if depends_on_workspace and opts.leaf_runner is None and mode != "task-mcp":
+        raise ValueError(
+            f"{path}: depends on a workspace-authorized leaf and requires native task-mcp mode (mode={mode})"
+        )
+    return claimed, ("workspace" in leaf["permissions"]["read"] and mode == "task-mcp")
+
+
 def _resource_modes(config, leaves, context, opts):
     unclaimed = {item["source"] for item in _store.spilled_context(context)}
-    spilled_ev = _store.spilled_evidence(context)
     view = config["inputs"].get("repo_view")
     overrides = config["routing"].setdefault("node_overrides", {})
+    ws_paths = {item["path"] for item in leaves if _workspace.workspace_authorized(config, item)}
+    ws_dependents = _workspace_dependent_paths(leaves, ws_paths)
+    has_workspace_peer = bool(ws_paths)
     repo_paths = []
     for leaf in leaves:
         path = leaf["path"]
-        if "capability" not in leaf and leaf["readonly_safe"]:
-            selected = _store.spilled_context(context, leaf)
-            unclaimed.difference_update(item["source"] for item in selected)
-            spilled = selected[0]["source"] if selected else None
-            workspace = "workspace" in leaf["permissions"]["read"]
-            mode = _resource_mode(config, leaf, spilled=bool(spilled) or bool(spilled_ev))
+        if "capability" in leaf:
+            continue
+        if path in ws_paths:
+            mode = _resource_mode(config, leaf)
             if mode != _dispatch.effective_leaf_mode(config, path):
                 overrides.setdefault(path, {})["mode"] = mode
-            if spilled and (mode != "task-mcp" or opts.leaf_runner is not None):
-                raise ValueError(f"{path}: context file {spilled} requires a native task-mcp backend (mode={mode})")
-            if spilled_ev and (mode != "task-mcp" or opts.leaf_runner is not None):
-                raise ValueError(
-                    f"{path}: oversized evidence {spilled_ev[0]['name']} requires a native task-mcp backend (mode={mode})"
-                )
-            if workspace and mode == "task-mcp":
+            unclaimed.difference_update(item["source"] for item in _store.spilled_context(context, leaf))
+            if "workspace" in leaf["permissions"]["read"]:
+                repo_paths.append(path)
+        elif leaf["readonly_safe"]:
+            claimed, uses_repo = _admit_readonly_resource_mode(
+                config, leaf, context, opts, (has_workspace_peer, path in ws_dependents),
+            )
+            unclaimed.difference_update(claimed)
+            if uses_repo:
                 repo_paths.append(path)
     if unclaimed:
         raise ValueError(f"No Agent leaf has a read grant for spilled context: {sorted(unclaimed)}")
@@ -698,15 +769,40 @@ def _freeze_lessons(state, config, context, scope, routes):
         context["recalled_lessons"] = {**recalled, "handles": list(recalled["handles"])}
 
 
+def _admit_workspace_dir(state: State, config: dict[str, Any]) -> Path | None:
+    if not config.get("workspace_dir"):
+        return None
+    resolved = _workspace.validate_workspace_dir(config["workspace_dir"], state_root=state.root)
+    config["workspace_dir"] = str(resolved)
+    return resolved
+
+
+def _attach_workspace_admission(
+    state: State, config: dict[str, Any], initial_context: dict[str, Any], admission: dict[str, Any],
+) -> None:
+    resolved = _admit_workspace_dir(state, config)
+    if resolved is not None:
+        initial_context["workspace_baseline_head"] = _workspace.git_head(resolved)
+        initial_context["workspace_identity"] = _workspace.workspace_identity(resolved)
+        admission["workspace_dir"] = str(resolved)
+
+
 def _freeze_start_context(config, project, leaves, opts, artifacts):
     if config["inputs"].get("repo_view", {}).get("commit") == "packet-head" and opts.review_packet is None:
         raise ValueError("inputs.repo_view commit packet-head requires --review-packet")
     def paged_evidence(context):
         has_ev_spill = bool(_store.spilled_evidence(context))
-        return {
-            _resource_mode(config, leaf, spilled=bool(_store.spilled_context(context, leaf)) or has_ev_spill)
+        has_ws = any(_workspace.workspace_authorized(config, item) for item in leaves)
+        modes = {
+            _resource_mode(
+                config,
+                leaf,
+                spilled=bool(_store.spilled_context(context, leaf)) or has_ev_spill,
+                has_workspace_peer=has_ws and opts.leaf_runner is None,
+            )
             for leaf in leaves if "capability" not in leaf
-        } == {"task-mcp"}
+        }
+        return bool(modes) and modes <= {"task-mcp", "workspace-task-mcp"}
 
     initial_context = _store.snapshot_initial_context(
         config, project, options=opts, artifact_staging=artifacts, paged_evidence=paged_evidence,
@@ -790,6 +886,7 @@ def _prepare_start_admission(
     needs_staging = bool(config["inputs"]["context_files"] or opts.review_packet is not None or opts.evidence_files)
     scratch = Path(staging.enter_context(TemporaryDirectory(dir=state.root))) if needs_staging else None
     artifacts = scratch / "artifacts" if scratch else None
+    _admit_workspace_dir(state, config)
     initial_context, repo_paths = _freeze_start_context(config, project, effective_leaves, opts, artifacts)
     packet = ({"directory": str(opts.review_packet.absolute()), "packet_sha256": initial_context["review_packet"]["packet_sha256"]}
               if opts.review_packet else None)
@@ -837,6 +934,7 @@ def _prepare_start_admission(
     )
     _bind_revision_target(admission, config, bundled, effective_leaves)
     admission["resolved_timeouts"] = bound.resolved_timeouts
+    _attach_workspace_admission(state, config, initial_context, admission)
     if benchmark:
         admission["diagnostic_rounds"] = int("diagnostic" in config["loop"]["benchmark"])
     if bound.tool_bindings:
@@ -869,7 +967,10 @@ def _prepare_run_manifest(directory: Path, admitted: dict, config: dict, owner_r
         expected = admitted["previewed"]
         if selection := config.get("leaf_skills"):
             skills = Path(staging.enter_context(TemporaryDirectory(prefix="ergora-leaf-skills-"))) / "leaf-skills"
-            indexed = {path for path in selection if _dispatch.effective_leaf_mode(config, path) == "task-mcp"}
+            indexed = {
+                path for path in selection
+                if _dispatch.effective_leaf_mode(config, path) in ("task-mcp", "workspace-task-mcp")
+            }
             workflow_definitions.stage_leaf_skills(skills, selection, indexed_leaves=indexed)
             expected = workflow_definitions.preview(root, identity, version, grant, leaf_skill_root=skills)
         manifest = workflow_definitions.prepare_manifest(
@@ -904,7 +1005,10 @@ def _publish_read_grants(run_dir, admitted, config, project):
         context["repo_view"] = _store.freeze_repo_view(run_dir, Path(project["repo"]), request)
         for route in admitted["admission"]["routes"]:
             if route["path"] in admitted["repo_paths"]:
-                route.update(requested_mode="repo-ro", effective_mode="task-mcp", commit=request["commit"])
+                if route.get("mode") == "workspace-task-mcp":
+                    route.update(repo_view_mode="repo-ro", commit=request["commit"])
+                else:
+                    route.update(requested_mode="repo-ro", effective_mode="task-mcp", commit=request["commit"])
 
 
 def _save_opening(run_dir: Path, run: dict[str, Any]) -> dict[str, Any]:
@@ -1322,8 +1426,9 @@ def stop_run(
             completed = _record_stop_locked(state, run_dir, run, cleaned)
             if completed is not None:
                 return completed
-    # STOP is durable before a provider is contacted. Recovery addresses the saved UID only.
+    # STOP is durable before a provider or workspace writer is contacted. Recovery addresses saved IDs only.
     observed = _scheduler.refresh_tool_attempts(state, run, cancel=True)
+    observed.update(_scheduler.refresh_workspace_attempts(state, run, cancel=True))
     if archive_error is not None:
         raise archive_error
     with _store.state_lock(run_dir):
@@ -1331,10 +1436,10 @@ def stop_run(
         if run["status"] in TERMINAL_STATUSES:
             return run
         if any(outcome.needs_reconciliation for outcome in observed.values()):
-            run["reconciliation"] = {"reason": "Original job cleanup is unconfirmed",
+            run["reconciliation"] = {"reason": "Original job or workspace writer cleanup is unconfirmed",
                                      "attempts": {key: value.summary for key, value in observed.items()}}
             return _store.save_run_state(run_dir, run)
-        extra_event = _scheduler.observe_in_flight_for_stop(state, run)
+        extra_event = _scheduler.observe_in_flight_for_stop(state, run, observed=observed)
         return _checkpoints.finalize_stopped(run_dir, run, cleaned, extra_event=extra_event)
 
 
@@ -1344,7 +1449,14 @@ def _record_stop_locked(state: State, run_dir: Path, run: dict, reason: str) -> 
             run.update(status="stopping", stop_reason=reason)
             _events.append_event(run_dir, "stop_requested", {"run_id": run["run_id"], "round": run["round"], "reason": reason})
         return _store.save_run_state(run_dir, run)
-    if not (run.get("admission") or {}).get("tool_bindings") or not _store.active_in_flight_list(run):
+    in_flight = _store.active_in_flight_list(run)
+    active_nodes = {str(item.get("node") or "") for item in in_flight}
+    cfg = run.get("config") or {}
+    has_active_workspace = bool(in_flight) and any(
+        leaf["path"] in active_nodes and _workspace.workspace_authorized(cfg, leaf)
+        for leaf in (run.get("leaves") or ())
+    )
+    if (not (run.get("admission") or {}).get("tool_bindings") and not has_active_workspace) or not in_flight:
         extra_event = _scheduler.observe_in_flight_for_stop(state, run)
         return _checkpoints.finalize_stopped(run_dir, run, reason, extra_event=extra_event)
     run.update(status="stopping", stop_reason=reason)
@@ -1377,6 +1489,37 @@ def _require_pending_id(run: dict, action: str, expected_id: str | None) -> None
         raise AutopilotConflictError(f"No pending decision to {action}. Use status to inspect the current run.")
     if expected_id != pending["decision_id"]:
         raise AutopilotConflictError(f"Review the current decision card and send: {action} {pending['decision_id']}")
+
+
+def append_note(
+    state: State,
+    run_id: str,
+    note: str,
+    *,
+    source: str = "operator-guidance",
+    on_event: EventCallback | None = None,
+) -> dict[str, Any]:
+    """Append timestamped operator guidance durably to an active or paused Autopilot run."""
+    cleaned = note.strip() if isinstance(note, str) else ""
+    if not cleaned:
+        raise ValueError("Operator note must be non-empty")
+    if len(cleaned) > 16_384:
+        raise ValueError("Operator note exceeds 16384 characters")
+    directory, _ = _store.load_run_state(state, run_id)
+    with _store.state_lock(directory):
+        _, run = _store.load_run_state(state, run_id)
+        if run["status"] in TERMINAL_STATUSES:
+            raise AutopilotConflictError(f"Cannot add note to terminal Autopilot run {run_id} (status={run['status']})")
+        entry = {"round": run["round"], "source": source, "note": cleaned, "recorded_at": now()}
+        run["feedback_notes"].append(entry)
+        persisted = _store.save_run_state(directory, run)
+        _events.append_event(
+            directory,
+            "operator_note_added",
+            {"round": run["round"], "source": source, "note": cleaned[:512]},
+            on_event=on_event,
+        )
+        return persisted
 
 
 def decide_run(

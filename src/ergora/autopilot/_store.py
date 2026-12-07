@@ -989,23 +989,49 @@ def verify_spilled_upstream_grants(
     return resources
 
 
+def verify_workspace_artifact_grants(
+    directory: Path, entries: list[dict[str, Any]] | None, *, verify: bool = False,
+) -> dict[str, dict[str, Any]]:
+    if not entries:
+        return {}
+    if not isinstance(entries, list) or len(entries) > MAX_EXTERNAL_ARTIFACTS:
+        raise ValueError("Workspace artifact list is malformed or exceeds capacity")
+    ws_root, tables = directory / "artifacts/workspace", directory / "artifacts/blocks"
+    resources: dict[str, dict[str, Any]] = {}
+    seen_uris: set[str] = set()
+    total_bytes = 0
+    for item in entries:
+        uri, size, handle = workflow_definitions.validate_workspace_artifact_entry(item, seen_uris=seen_uris)
+        total_bytes += size
+        if total_bytes > MAX_SPILLED_UPSTREAM_BYTES:
+            raise ValueError("Workspace artifacts exceed maximum total byte limit")
+        if verify:
+            LocalReadOnlyArtifactStore().verify(handle, grant_root=ws_root, block_table_dir=tables, verify_all_blocks=True)
+        resources[uri] = {"handle": handle, "grant_root": str(ws_root), "block_table_dir": str(tables)}
+    return resources
+
+
 def leaf_read_grants(
     directory: Path,
     run: dict,
     leaf: dict,
     *,
-    spilled_upstream: list[dict[str, Any]] | None = None,
+    extra_grants: tuple[list[dict[str, Any]] | None, list[dict[str, Any]] | None] | None = None,
     verify: bool = False,
 ) -> tuple[dict | None, dict | None]:
     context = run["initial_context"]
     external = external_context(directory, context, verify=verify, leaf=leaf)
-    if spilled_upstream:
-        upstream = verify_spilled_upstream_grants(directory, spilled_upstream, verify=verify)
-        if external.keys() & upstream.keys():
-            raise ValueError("Spilled upstream artifact URI collides with existing external artifact")
-        if len(external) + len(upstream) > MAX_EXTERNAL_ARTIFACTS:
-            raise ValueError(f"Combined external artifacts exceed {MAX_EXTERNAL_ARTIFACTS} handle limit")
-        external.update(upstream)
+    spilled_upstream, workspace_artifacts = extra_grants if extra_grants is not None else (None, None)
+    for extra in (
+        verify_spilled_upstream_grants(directory, spilled_upstream, verify=verify) if spilled_upstream else {},
+        verify_workspace_artifact_grants(directory, workspace_artifacts, verify=verify) if workspace_artifacts else {},
+    ):
+        if extra:
+            if external.keys() & extra.keys():
+                raise ValueError("Spilled artifact URI collides with existing external artifact")
+            if len(external) + len(extra) > MAX_EXTERNAL_ARTIFACTS:
+                raise ValueError(f"Combined external artifacts exceed {MAX_EXTERNAL_ARTIFACTS} handle limit")
+            external.update(extra)
     view = None
     if "repo_view" in context and "workspace" in leaf["permissions"]["read"]:
         view = decode_record(read_regular_bytes(directory / "artifacts/repo-view.json",
@@ -1467,6 +1493,8 @@ def reset_node_outcome(nstate: dict[str, Any]) -> None:
     nstate.pop("last_task_sha256", None)
     nstate.pop("grant_sha256", None)
     nstate.pop("flow_map_block", None)
+    nstate.pop("workspace_receipt", None)
+    nstate.pop("workspace_artifact", None)
 
 
 def active_in_flight_list(run: dict[str, Any]) -> list[dict[str, Any]]:

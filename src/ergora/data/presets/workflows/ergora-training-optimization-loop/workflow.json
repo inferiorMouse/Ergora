@@ -1,0 +1,109 @@
+{
+  "schema_version": 1,
+  "id": "ergora-training-optimization-loop",
+  "version": "1.0.0",
+  "description": "Closed-loop training optimization pairing a single-writer workspace executor with an independent read-only measurement reviewer across bounded rounds.",
+  "resources": [
+    {
+      "id": "ergora-training-optimization-loop-instructions",
+      "kind": "instructions",
+      "path": "instructions.md",
+      "sha256": "d911aeb457e2027d65b0faf61cb4d20daeeb411918724619c80940b81b324a05"
+    }
+  ],
+  "permissions": {
+    "read": [
+      "workspace",
+      "definitions"
+    ],
+    "write": [
+      "workspace"
+    ],
+    "shell": true,
+    "network": []
+  },
+  "limits": {
+    "depth": 4,
+    "instances": 16,
+    "concurrency": 1,
+    "material_bytes": 262144
+  },
+  "inputs": [
+    "task"
+  ],
+  "outputs": {
+    "execute": {
+      "node": "execute",
+      "output": "result"
+    },
+    "result": {
+      "node": "review",
+      "output": "result"
+    }
+  },
+  "nodes": [
+    {
+      "id": "execute",
+      "ref": {
+        "kind": "agent",
+        "id": "ergora-optimization-executor",
+        "version": "1.0.0",
+        "digest": "1a78e8f14a285afefd13710b9a1d7c8f403fac12eded8e6280e27ad1b016d230"
+      },
+      "role": "implementer",
+      "depends_on": [],
+      "inputs": {
+        "task": {
+          "input": "task"
+        }
+      },
+      "permissions": {
+        "read": [
+          "workspace",
+          "definitions"
+        ],
+        "write": [
+          "workspace"
+        ],
+        "shell": true,
+        "network": []
+      }
+    },
+    {
+      "id": "review",
+      "ref": {
+        "kind": "agent",
+        "id": "ergora-measurement-reviewer",
+        "version": "2.0.10",
+        "digest": "5c9b86964be0ec53c053e70ba9c75e856f055ed051e6badf84752926723c6982"
+      },
+      "role": "reviewer",
+      "depends_on": [
+        "execute"
+      ],
+      "inputs": {
+        "task": {
+          "fields": {
+            "task": {
+              "input": "task"
+            },
+            "execute": {
+              "node": "execute",
+              "output": "result"
+            }
+          }
+        }
+      },
+      "permissions": {
+        "read": [
+          "workspace",
+          "definitions"
+        ],
+        "write": [],
+        "shell": false,
+        "network": []
+      },
+      "review_requirement": "required"
+    }
+  ]
+}

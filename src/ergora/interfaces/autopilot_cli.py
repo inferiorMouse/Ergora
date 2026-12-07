@@ -756,6 +756,12 @@ def _register_run_parsers(ops: Any) -> None:
     start_cmd.add_argument("--repo-view", nargs="?", const="packet-head", metavar="COMMIT",
                            help="Freeze a repository view at a full commit OID (defaults to the review packet head)")
     start_cmd.add_argument(
+        "--workspace-dir",
+        type=Path,
+        metavar="DIR",
+        help="Explicit isolated workspace directory authorizing controlled local write/shell leaves",
+    )
+    start_cmd.add_argument(
         "--mode",
         choices=sorted(profiles.VALID_MODES),
         help="Override leaf execution mode (text-only or task-mcp)",
@@ -841,6 +847,13 @@ def register_autopilot_parser(commands: Any) -> None:
     decide_cmd.add_argument("action", choices=("approve", "revise", "abort"))
     decide_cmd.add_argument("--note", help="Operator feedback or acceptance note (required for revise)")
     decide_cmd.add_argument("--decision-id", help="Expected pending decision_id to prevent duplicate approvals")
+
+    note_cmd = ops.add_parser("note", help="Append non-blocking operator guidance to an active or paused Autopilot run")
+    note_cmd.add_argument("run_id", help="Autopilot run ID")
+    note_cmd.add_argument("--note", help="Operator guidance text")
+    note_cmd.add_argument("--note-file", type=Path, metavar="PATH", help="Read UTF-8 operator guidance from a file")
+    note_cmd.add_argument("--source", default="operator-guidance", help="Guidance source label")
+    _add_run_output_arguments(note_cmd)
     decide_cmd.add_argument(
         "--carryover-blocker",
         action="append",
@@ -1038,7 +1051,8 @@ def _handle_start(state: State, args: Any) -> int:
     stream_format = str(getattr(args, "stream_format", "human"))
     on_event = _build_stream_callback(stream_enabled, stream_format)
     overrides = {key: getattr(args, key, None) for key in ("goal", "mode", "wall_seconds", "max_concurrency",
-                                                            "max_rounds", "review_packet", "repo_view", "owner_receipts")}
+                                                            "max_rounds", "review_packet", "repo_view", "owner_receipts",
+                                                            "workspace_dir")}
     overrides.update(human_gates=args.human_gate, auto_accept=True if args.auto_accept else None,
                      inactivity_timeout_seconds=getattr(args, "inactivity_timeout", None),
                      checkpoint_ttl_seconds=args.checkpoint_ttl, evidence_files=args.evidence_file,
@@ -1091,6 +1105,14 @@ def _handle_advance(state: State, args: Any) -> int:
     runner = engine.retry_failed_run if getattr(args, "retry_failed", False) else engine.advance_run
     run = runner(state, args.run_id, on_event=on_event)
     return _emit_run(args, run, _execution_exit_code(run))
+
+
+def _handle_note(state: State, args: Any) -> int:
+    if bool(args.note) == bool(args.note_file):
+        raise ValueError("Provide either --note TEXT or --note-file PATH (not both)")
+    text = args.note if args.note else read_raw(args.note_file, 16_384).decode("utf-8")
+    run = engine.append_note(state, args.run_id, text, source=args.source)
+    return _emit_run(args, run)
 
 
 def _handle_decide(state: State, args: Any) -> int:
@@ -1149,6 +1171,7 @@ def handle_autopilot(args: Any) -> int:
         "advance": _handle_advance,
         "runs": lambda st, a: _emit_json({"schema_version": 1, "runs": engine.list_runs(st, project_id=a.project)}),
         "decide": _handle_decide,
+        "note": _handle_note,
         "stop": lambda st, a: _emit_run(a, engine.stop_run(st, a.run_id, reason=a.reason)),
         "checkpoint": lambda st, a: _emit_json(
             engine.set_checkpoint(

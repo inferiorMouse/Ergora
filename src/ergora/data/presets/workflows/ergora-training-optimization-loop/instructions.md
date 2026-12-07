@@ -1,0 +1,4 @@
+Closed-loop optimization workflow: `execute` runs one bounded probe or single-lever change inside the granted workspace, and `review` independently verifies the host-captured git receipt, diff, and raw evidence logs in read-only mode.
+Both leaves must honor every constraint and guidance note in `Feedback & Revision Notes` (including live operator notes appended mid-run).
+In `review`, verify every claim directly against the host-captured `workspace/ws-*.md` artifact via `mcp_ergora_task_*` (git HEAD, clean tree, diff, parity, and raw logs); never accept unverified executor summaries.
+Return `decision: "approve"` from `review` ONLY when the optimization target, numerical/algorithmic parity, clean git state, and required tests are all independently verified; otherwise return `decision: "request-changes"` stating (1) verified progress vs regressions/reverts and (2) the exact highest-leverage bottleneck and next-round focus for `execute`.

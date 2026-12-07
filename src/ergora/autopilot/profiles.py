@@ -35,6 +35,7 @@ MAX_EXTRA_BYTES = 65_536
 MAX_CONTEXT_FILES = 32
 MAX_CARRYOVER_BLOCKERS = 32
 VALID_MODES = frozenset({"text-only", "task-mcp"})
+VALID_LEAF_MODES = frozenset({"text-only", "task-mcp", "workspace-task-mcp"})
 VALID_GATE_MODES = frozenset({"auto", "human"})
 VALID_CHECKPOINT_WHEN = frozenset({"before", "after", "both"})
 VALID_EFFORTS = frozenset({
@@ -112,6 +113,7 @@ _TOP_LEVEL_KEYS = frozenset({
     "checkpoints",
     "auto_accept",
     "inputs",
+    "workspace_dir",
 })
 TIMEOUT_FIELDS = frozenset({"leaf_timeout_seconds", "inactivity_timeout_seconds"})
 _WORKFLOW_BUDGET_FIELDS = TIMEOUT_FIELDS | {"wall_seconds", "max_rounds"}
@@ -283,6 +285,8 @@ def _normalize_optional_leaf_timeout(raw_value: Any, wall_seconds: int, maximum:
 def _preset_budget_kind(item: dict[str, Any]) -> str:
     if item.get("runtime") == "review-leaves":
         return "review-leaves"
+    if item.get("runtime") == "optimization-loop":
+        return "optimization-loop"
     coverage = item.get("coverage")
     if isinstance(coverage, dict) and coverage.get("kind") == "specialist-fanout":
         return "specialist-fanout"
@@ -300,6 +304,10 @@ def _workflow_defaults(kind: str) -> dict[str, int | None]:
     if kind == "review-leaves":
         return {"wall_seconds": REVIEW_DEFAULT_WALL_SECONDS, "max_rounds": REVIEW_DEFAULT_MAX_ROUNDS,
                 "leaf_timeout_seconds": REVIEW_DEFAULT_WALL_SECONDS,
+                "inactivity_timeout_seconds": DEFAULT_INACTIVITY_TIMEOUT_SECONDS}
+    if kind == "optimization-loop":
+        return {"wall_seconds": 14_400, "max_rounds": 12,
+                "leaf_timeout_seconds": 3600,
                 "inactivity_timeout_seconds": DEFAULT_INACTIVITY_TIMEOUT_SECONDS}
     if kind == "specialist-fanout":
         return {"wall_seconds": SPECIALIST_DEFAULT_WALL_SECONDS, "max_rounds": DEFAULT_MAX_ROUNDS,
@@ -463,7 +471,7 @@ def _normalize_single_node_override(override: Any, entry: str, maximum: int) -> 
             if text is None:
                 raise ValueError(f"{entry}.{key} must be a non-empty string")
             fields[key] = text
-    for key, allowed in (("effort", VALID_EFFORTS), ("mode", VALID_MODES)):
+    for key, allowed in (("effort", VALID_EFFORTS), ("mode", VALID_LEAF_MODES)):
         if key in override:
             value = override[key]
             if not isinstance(value, str) or value not in allowed:
@@ -926,9 +934,15 @@ def normalize_config(raw: dict[str, Any], *, require_goal: bool = False) -> dict
         "checkpoints": checkpoints,
         "inputs": inputs,
     }
+    workspace_dir = _optional_str(raw.get("workspace_dir"), "workspace_dir", max_len=4096)
+    if workspace_dir is not None:
+        if not Path(workspace_dir).is_absolute():
+            raise ValueError("workspace_dir must be an absolute path")
+        result["workspace_dir"] = workspace_dir
     if _require_bool(raw.get("distill_lessons", False), "distill_lessons"):
         result["distill_lessons"] = True
-    if ((validated_name or inputs["context_files"] or "repo_view" in inputs or raw.get("mode_defaulted") is True)
+    if ((validated_name or inputs["context_files"] or "repo_view" in inputs or workspace_dir is not None
+            or raw.get("mode_defaulted") is True)
             and mode == "text-only"
             and _require_bool(raw.get("mode_defaulted", "mode" not in raw), "mode_defaulted")):
         result["mode_defaulted"] = True
@@ -1126,7 +1140,7 @@ def export_profile_yaml(profile: dict[str, Any]) -> str:
         clean["specialist_groups"] = list(normalized["specialist_groups"])
     if normalized.get("leaf_skills"):
         clean["leaf_skills"] = normalized["leaf_skills"]
-    for key in ("name", "description", "goal", "distill_lessons"):
+    for key in ("name", "description", "goal", "workspace_dir", "distill_lessons"):
         if normalized.get(key):
             clean[key] = normalized[key]
     if not normalized.get("mode_defaulted"):

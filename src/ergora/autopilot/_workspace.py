@@ -1,0 +1,1006 @@
+"""Controlled single-writer workspace admission, locking, and host-verified post-run evidence capture."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import signal
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+from collections import deque
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from ergora.agents.backend_adapters.antigravity import cleanup_workspace_scratch_dir
+from ergora.definitions import workflows as workflow_definitions
+from ergora.evidence import agent_sources
+from ergora.runtime import processes
+from ergora.storage.artifacts import LocalReadOnlyArtifactStore
+from ergora.storage.assets import (
+    canonical_json_bytes,
+    fixed_file,
+    is_link,
+    parse_json,
+    pinned_directory,
+    write_atomic_bytes,
+)
+from ergora.storage.git import offline_git_command
+from ergora.storage.state import State, file_lock
+
+if os.name == "posix":
+    import fcntl
+
+MAX_WORKSPACE_ARTIFACT_BYTES = 8 * 1024 * 1024
+MAX_DIFF_BYTES = 1 * 1024 * 1024
+MAX_EVIDENCE_FILES = 12
+MAX_SINGLE_EVIDENCE_BYTES = 1 * 1024 * 1024
+_EVIDENCE_HEAD_BYTES = 256 * 1024
+_EVIDENCE_TAIL_BYTES = 512 * 1024
+_MAX_RECEIPT_SIDECAR_BYTES = 256 * 1024
+_MAX_WALK_ENTRIES = 256
+_GIT_TIMEOUT_SECONDS = 15.0
+_READER_JOIN_TIMEOUT = 2.0
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_HEX_HASH_RE = re.compile(r"^[a-f0-9]{40}(?:[a-f0-9]{24})?$")
+_RECEIPT_FENCE_START_BYTES = b"## Workspace Receipt (Host-Captured)\n```json\n"
+_RECEIPT_FENCE_END_BYTES = b"\n```"
+_SELF_REF_RECEIPT_KEYS = frozenset({"artifact_uri", "artifact_sha256", "artifact_size"})
+_TERMINAL_NATIVE_STATUSES = frozenset({"succeeded", "failed", "timed_out", "cancelled"})
+
+_ACTIVE_WORKSPACES_LOCK = threading.Lock()
+_ACTIVE_WORKSPACES: set[str] = set()
+
+
+class CaptureStoppedError(RuntimeError):
+    """Raised when operator STOP interrupts post-run workspace evidence capture."""
+
+
+class CaptureTimeoutError(RuntimeError):
+    """Raised when the original wall deadline expires during workspace evidence capture."""
+
+
+@dataclass(frozen=True)
+class CaptureRequest:
+    """Explicit parameters for one bounded, host-verified workspace capture."""
+
+    instance: str
+    agent_run_id: str
+    round_num: int
+    baseline_head: str | None
+    round_start_head: str | None
+    evidence_drop_dir: Path | None
+    expected_identity: dict[str, Any] | None = None
+    expected_drop_identity: dict[str, Any] | None = None
+    deadline: float | None = None
+    stop_requested: Callable[[], bool] | None = None
+
+
+def is_workspace_leaf(leaf: dict[str, Any]) -> bool:
+    """Return True when a leaf declares full workspace write ('workspace') and shell without network."""
+    if "capability" in leaf or leaf.get("readonly_safe"):
+        return False
+    perms = leaf.get("permissions")
+    if not isinstance(perms, dict):
+        return False
+    write_scopes = perms.get("write")
+    return bool(
+        isinstance(write_scopes, list)
+        and "workspace" in write_scopes
+        and perms.get("shell")
+        and not perms.get("network")
+    )
+
+
+def workspace_authorized(config: dict[str, Any], leaf: dict[str, Any]) -> bool:
+    """Return True when an explicit workspace_dir grant authorizes this local write+shell leaf."""
+    return bool(config.get("workspace_dir")) and is_workspace_leaf(leaf)
+
+
+def _check_capture_controls(
+    deadline: float | None, stop_requested: Callable[[], bool] | None,
+) -> float:
+    if stop_requested is not None and stop_requested():
+        raise CaptureStoppedError("Stopped during workspace evidence capture")
+    if deadline is None:
+        return _GIT_TIMEOUT_SECONDS
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise CaptureTimeoutError("Wall budget expired during workspace evidence capture")
+    return min(_GIT_TIMEOUT_SECONDS, remaining)
+
+
+def _kill_git_proc(process: subprocess.Popen[bytes]) -> None:
+    if os.name == "posix":
+        with suppress(OSError):
+            os.killpg(process.pid, signal.SIGKILL)
+    with suppress(OSError):
+        process.kill()
+
+
+def _drain_bounded(stream: Any, limit: int, process: subprocess.Popen[bytes], *, kill_on_limit: bool) -> tuple[bytes, bool]:
+    buf = bytearray()
+    truncated = False
+    while chunk := stream.read(65536):
+        if len(buf) + len(chunk) > limit:
+            remaining = max(0, limit - len(buf))
+            if remaining:
+                buf.extend(chunk[:remaining])
+            truncated = True
+            if kill_on_limit:
+                _kill_git_proc(process)
+                break
+        else:
+            buf.extend(chunk)
+    return bytes(buf), truncated
+
+
+def _wait_git_proc(
+    process: subprocess.Popen[bytes],
+    step_deadline: float,
+    deadline: float | None,
+    stop_requested: Callable[[], bool] | None,
+) -> str | None:
+    while process.poll() is None:
+        if stop_requested is not None and stop_requested():
+            _kill_git_proc(process)
+            with suppress(OSError, subprocess.TimeoutExpired):
+                process.wait(timeout=_READER_JOIN_TIMEOUT)
+            raise CaptureStoppedError("Stopped during git observation")
+        if time.monotonic() >= step_deadline:
+            _kill_git_proc(process)
+            with suppress(OSError, subprocess.TimeoutExpired):
+                process.wait(timeout=_READER_JOIN_TIMEOUT)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise CaptureTimeoutError("Wall budget expired during git observation")
+            return "git command timed out"
+        with suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=0.05)
+    return None
+
+
+def _run_git(
+    workspace: Path,
+    args: list[str],
+    *,
+    max_bytes: int = MAX_DIFF_BYTES,
+    deadline: float | None = None,
+    stop_requested: Callable[[], bool] | None = None,
+) -> tuple[bool, str, bool, str]:
+    timeout = _check_capture_controls(deadline, stop_requested)
+    command, env = offline_git_command(workspace, *args)
+    try:
+        process = subprocess.Popen(
+            command,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=(os.name == "posix"),
+        )
+    except OSError as error:
+        return False, "", False, str(error)
+    assert process.stdout is not None and process.stderr is not None
+    step_deadline = time.monotonic() + timeout
+    readers = ThreadPoolExecutor(max_workers=2)
+    out_fut = readers.submit(_drain_bounded, process.stdout, max_bytes, process, kill_on_limit=True)
+    err_fut = readers.submit(_drain_bounded, process.stderr, 2048, process, kill_on_limit=False)
+    timed_out_err: str | None = None
+    try:
+        timed_out_err = _wait_git_proc(process, step_deadline, deadline, stop_requested)
+        try:
+            raw_out, truncated = out_fut.result(timeout=_READER_JOIN_TIMEOUT)
+            raw_err, _ = err_fut.result(timeout=_READER_JOIN_TIMEOUT)
+        except FutureTimeoutError:
+            _kill_git_proc(process)
+            return False, "", False, f"git {args[0]} pipe readers timed out"
+    finally:
+        if process.poll() is None:
+            _kill_git_proc(process)
+            with suppress(OSError, subprocess.TimeoutExpired):
+                process.wait(timeout=_READER_JOIN_TIMEOUT)
+        both_done = out_fut.done() and err_fut.done()
+        readers.shutdown(wait=both_done, cancel_futures=True)
+        if out_fut.done():
+            with suppress(OSError):
+                process.stdout.close()
+        if err_fut.done():
+            with suppress(OSError):
+                process.stderr.close()
+    if timed_out_err is not None:
+        return False, "", False, f"git {args[0]}: {timed_out_err}"
+    text_out = raw_out.decode("utf-8", errors="replace")
+    text_err = raw_err.decode("utf-8", errors="replace").strip()
+    if truncated:
+        return True, text_out, True, ""
+    if process.returncode != 0:
+        return False, "", False, text_err or f"git exited with code {process.returncode}"
+    return True, text_out, False, ""
+
+
+def workspace_identity(workspace: Path) -> dict[str, Any]:
+    """Capture the canonical path and POSIX device/inode identity of a non-symlink directory."""
+    if not workspace.is_absolute() or is_link(workspace) or not workspace.is_dir():
+        raise ValueError(f"workspace directory must be an existing absolute non-symlink directory: {workspace}")
+    resolved = workspace.resolve()
+    st = resolved.lstat()
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"workspace directory is not an ordinary directory: {workspace}")
+    ident: dict[str, Any] = {"path": str(resolved)}
+    if os.name == "posix":
+        ident["st_dev"] = st.st_dev
+        ident["st_ino"] = st.st_ino
+    return ident
+
+
+def verify_workspace_identity(
+    workspace: Path,
+    expected: dict[str, Any] | None = None,
+    *,
+    check_git_root: bool = True,
+    deadline: float | None = None,
+    stop_requested: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """Verify directory identity and optionally confirm that ``workspace`` is the Git worktree root."""
+    actual = workspace_identity(workspace)
+    if expected is not None:
+        if expected.get("path") != actual["path"]:
+            raise ValueError(f"Workspace directory changed path: {actual['path']!r} != {expected.get('path')!r}")
+        if os.name == "posix" and (
+            expected.get("st_dev") != actual.get("st_dev") or expected.get("st_ino") != actual.get("st_ino")
+        ):
+            raise ValueError("Workspace directory identity changed since admission")
+    if check_git_root:
+        resolved = Path(actual["path"])
+        ok, out, _, err = _run_git(
+            resolved, ["rev-parse", "--show-toplevel"], max_bytes=4096, deadline=deadline, stop_requested=stop_requested,
+        )
+        if not ok or not out.strip():
+            raise ValueError(f"workspace_dir must be a Git worktree root: {err or 'not a git repository'}")
+        toplevel = Path(out.strip()).resolve()
+        if toplevel != resolved:
+            raise ValueError(f"workspace_dir must be the Git worktree root ({toplevel}), not a subdirectory")
+    return actual
+
+
+def validate_workspace_dir(raw: str | Path, *, state_root: Path | None = None) -> Path:
+    """Verify an explicit absolute non-symlink Git worktree root outside host HOME and Ergora state."""
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        raise ValueError("workspace_dir must be an absolute path")
+    if is_link(candidate) or not candidate.is_dir():
+        raise ValueError(f"workspace_dir must be an existing non-symlink directory: {raw}")
+    resolved = candidate.resolve()
+    home = Path.home().resolve()
+    if resolved == home or home.is_relative_to(resolved):
+        raise ValueError("workspace_dir must not be or contain the user home directory")
+    if state_root is not None:
+        resolved_state = state_root.resolve()
+        if resolved == resolved_state or resolved.is_relative_to(resolved_state) or resolved_state.is_relative_to(resolved):
+            raise ValueError("workspace_dir must not overlap with the Ergora state directory")
+    verify_workspace_identity(resolved, check_git_root=True)
+    return resolved
+
+
+def _ensure_safe_dir(path: Path) -> None:
+    if os.path.lexists(path) and is_link(path):
+        raise ValueError(f"Refusing symlink directory: {path}")
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with pinned_directory(path) as fd:
+        if os.name == "posix" and fd is not None:
+            st = os.fstat(fd)
+            if st.st_uid != os.getuid():
+                raise ValueError(f"Refusing directory not owned by current user: {path}")
+            os.fchmod(fd, 0o700)
+
+
+def _host_workspace_lock_path(canonical: str) -> Path:
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
+    if os.name == "posix":
+        # Anchor under fixed /tmp independent of TMPDIR so drivers with different TMPDIR share the exact lock.
+        lock_dir = Path("/tmp").resolve() / f"ergora-ws-locks-{os.getuid()}"
+    else:
+        lock_dir = Path(tempfile.gettempdir()).resolve() / "ergora-ws-locks"
+    _ensure_safe_dir(lock_dir)
+    return lock_dir / f"{digest}.lock"
+
+
+@contextmanager
+def workspace_lock(workspace: Path) -> Iterator[int | None]:
+    """Hold non-blocking single-writer ownership across threads, processes, and --home dirs; yields lock fd on POSIX."""
+    canonical = str(workspace.resolve())
+    lock_path = _host_workspace_lock_path(canonical)
+    with _ACTIVE_WORKSPACES_LOCK:
+        if canonical in _ACTIVE_WORKSPACES:
+            raise BlockingIOError(f"Workspace directory is already owned by an active writer: {canonical}")
+        _ACTIVE_WORKSPACES.add(canonical)
+    fd: int | None = None
+    try:
+        if os.name == "posix":
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(lock_path, flags, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                os.close(fd)
+                fd = None
+                raise BlockingIOError(f"Workspace directory is locked by another active writer: {canonical}") from None
+            yield fd
+        else:
+            with file_lock(lock_path, blocking=False):
+                yield None
+    finally:
+        if fd is not None:
+            with suppress(OSError):
+                os.close(fd)
+        with _ACTIVE_WORKSPACES_LOCK:
+            _ACTIVE_WORKSPACES.discard(canonical)
+
+
+def git_head(
+    workspace: Path, *, deadline: float | None = None, stop_requested: Callable[[], bool] | None = None,
+) -> str | None:
+    """Return the current git HEAD commit hash, or None for an unborn repository; fail closed on git errors."""
+    ok, out, _, err = _run_git(
+        workspace, ["rev-parse", "--verify", "HEAD^{commit}"], max_bytes=256, deadline=deadline, stop_requested=stop_requested,
+    )
+    head = out.strip()
+    if ok and _HEX_HASH_RE.fullmatch(head):
+        return head
+    if not ok:
+        sym_ok, sym_out, _, _ = _run_git(
+            workspace, ["symbolic-ref", "-q", "HEAD"], max_bytes=256, deadline=deadline, stop_requested=stop_requested,
+        )
+        if sym_ok and sym_out.strip() and ("Needed a single revision" in err or "unknown revision" in err):
+            return None
+        raise ValueError(f"Workspace git rev-parse HEAD failed: {err or 'invalid HEAD'}")
+    raise ValueError(f"Workspace git rev-parse HEAD returned invalid hash: {head!r}")
+
+
+def _empty_tree_hash(
+    workspace: Path, *, deadline: float | None = None, stop_requested: Callable[[], bool] | None = None,
+) -> str:
+    ok, out, _, err = _run_git(
+        workspace, ["hash-object", "-t", "tree", os.devnull], max_bytes=256, deadline=deadline, stop_requested=stop_requested,
+    )
+    tree = out.strip()
+    if not ok or not _HEX_HASH_RE.fullmatch(tree):
+        raise ValueError(f"Could not compute empty Git tree hash: {err or tree!r}")
+    return tree
+
+
+def create_round_evidence_dir(
+    run_dir: Path, round_num: int, agent_run_id: str, *, exclusive: bool = True,
+) -> tuple[Path, dict[str, Any]]:
+    """Create an attempt-exclusive drop directory and bind its identity from its pinned descriptor."""
+    if _RUN_ID_RE.fullmatch(agent_run_id) is None:
+        raise ValueError(f"Invalid agent run ID for evidence drop directory: {agent_run_id!r}")
+    root = run_dir / "workspace-evidence"
+    _ensure_safe_dir(root)
+    target = root / f"r{round_num:04d}-{agent_run_id}"
+    if os.path.lexists(target) and is_link(target):
+        raise ValueError(f"Refusing symlink evidence directory: {target}")
+    target.mkdir(mode=0o700, exist_ok=not exclusive)
+    resolved = target.resolve()
+    ident: dict[str, Any] = {"path": str(resolved)}
+    with pinned_directory(resolved) as fd:
+        if os.name == "posix" and fd is not None:
+            os.fchmod(fd, 0o700)
+            st = os.fstat(fd)
+            ident["st_dev"] = st.st_dev
+            ident["st_ino"] = st.st_ino
+    return resolved, ident
+
+
+def round_evidence_dir(run_dir: Path, round_num: int, agent_run_id: str, *, exclusive: bool = True) -> Path:
+    """Create and return an attempt-exclusive evidence drop directory outside the git workspace."""
+    path, _ = create_round_evidence_dir(run_dir, round_num, agent_run_id, exclusive=exclusive)
+    return path
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> tuple[str, bool]:
+    raw = text.encode("utf-8", errors="replace")
+    if len(raw) <= max_bytes:
+        return text, False
+    clipped = raw[: max(0, max_bytes - 96)].decode("utf-8", errors="ignore")
+    omitted = len(raw) - len(clipped.encode("utf-8"))
+    return f"{clipped}\n\n[... truncated {omitted} bytes ...]\n", True
+
+
+def _read_bounded_stream(stream: Any, size: int) -> tuple[str, int, bool]:
+    if size <= MAX_SINGLE_EVIDENCE_BYTES:
+        raw = stream.read(MAX_SINGLE_EVIDENCE_BYTES + 1)
+        if len(raw) <= MAX_SINGLE_EVIDENCE_BYTES:
+            return raw.decode("utf-8", errors="replace"), size, False
+        stream.seek(0)
+    head = stream.read(_EVIDENCE_HEAD_BYTES)
+    stream.seek(max(0, size - _EVIDENCE_TAIL_BYTES))
+    tail = stream.read(_EVIDENCE_TAIL_BYTES)
+    omitted = max(0, size - len(head) - len(tail))
+    body = (
+        f"{head.decode('utf-8', errors='replace')}\n\n"
+        f"[... truncated {omitted} bytes of {size} total ...]\n\n"
+        f"{tail.decode('utf-8', errors='replace')}"
+    )
+    return body, size, True
+
+
+def _read_drop_fd(dir_fd: int, name: str) -> tuple[str, int, bool]:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    try:
+        details = os.fstat(fd)
+        if not stat.S_ISREG(details.st_mode) or details.st_nlink != 1:
+            raise ValueError("Workspace evidence requires ordinary regular files without hard links")
+        stream = os.fdopen(fd, "rb", buffering=65_536)
+    except BaseException:
+        os.close(fd)
+        raise
+    with stream:
+        return _read_bounded_stream(stream, int(details.st_size))
+
+
+def _read_bounded_drop_file(drop_dir: Path, rel: str) -> tuple[str, int, bool]:
+    with fixed_file(drop_dir, rel, "Workspace evidence") as (stream, details):
+        return _read_bounded_stream(stream, int(details.st_size))
+
+
+def _scan_posix_fd(
+    cur_fd: int,
+    prefix: str,
+    *,
+    visited: int,
+    deadline: float | None,
+    stop_requested: Callable[[], bool] | None,
+) -> tuple[list[tuple[str, str]], list[str], int]:
+    subdirs: list[tuple[str, str]] = []
+    files: list[str] = []
+    try:
+        with os.scandir(cur_fd) as it:
+            for entry in it:
+                _check_capture_controls(deadline, stop_requested)
+                visited += 1
+                if visited > _MAX_WALK_ENTRIES:
+                    break
+                if entry.is_symlink():
+                    continue
+                rel = f"{prefix}/{entry.name}" if prefix else entry.name
+                if entry.is_dir(follow_symlinks=False):
+                    subdirs.append((entry.name, rel))
+                elif entry.is_file(follow_symlinks=False):
+                    files.append(entry.name)
+    except OSError:
+        return [], [], visited
+    subdirs.sort(key=lambda item: item[0])
+    files.sort()
+    return subdirs, files, visited
+
+
+def _collect_drop_files_posix(
+    root_fd: int,
+    *,
+    deadline: float | None,
+    stop_requested: Callable[[], bool] | None,
+) -> list[tuple[str, str, int, bool]]:
+    captured: list[tuple[str, str, int, bool]] = []
+    queue: deque[tuple[int, str, bool]] = deque([(root_fd, "", False)])
+    visited = 0
+    try:
+        while queue and visited < _MAX_WALK_ENTRIES and len(captured) < MAX_EVIDENCE_FILES:
+            _check_capture_controls(deadline, stop_requested)
+            cur_fd, prefix, owned = queue.popleft()
+            try:
+                subdirs, files, visited = _scan_posix_fd(
+                    cur_fd, prefix, visited=visited, deadline=deadline, stop_requested=stop_requested,
+                )
+                for name in files:
+                    if len(captured) >= MAX_EVIDENCE_FILES:
+                        break
+                    _check_capture_controls(deadline, stop_requested)
+                    rel = f"{prefix}/{name}" if prefix else name
+                    try:
+                        body, size, truncated = _read_drop_fd(cur_fd, name)
+                    except (OSError, ValueError):
+                        continue
+                    captured.append((rel, body, size, truncated))
+                if len(captured) < MAX_EVIDENCE_FILES:
+                    for name, rel in subdirs:
+                        with suppress(OSError):
+                            child_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                            queue.append((child_fd, rel, True))
+            finally:
+                if owned:
+                    with suppress(OSError):
+                        os.close(cur_fd)
+    finally:
+        for fd, _, owned in queue:
+            if owned:
+                with suppress(OSError):
+                    os.close(fd)
+    return captured
+
+
+def _scan_bounded_entries(
+    current: Path,
+    drop_dir: Path,
+    *,
+    visited: int,
+    deadline: float | None,
+    stop_requested: Callable[[], bool] | None,
+) -> tuple[list[Path], list[str], int]:
+    subdirs: list[Path] = []
+    files: list[str] = []
+    try:
+        with os.scandir(current) as it:
+            for entry in it:
+                _check_capture_controls(deadline, stop_requested)
+                visited += 1
+                if visited > _MAX_WALK_ENTRIES:
+                    break
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    subdirs.append(Path(entry.path))
+                elif entry.is_file(follow_symlinks=False):
+                    files.append(Path(entry.path).relative_to(drop_dir).as_posix())
+    except OSError:
+        return [], [], visited
+    subdirs.sort(key=lambda item: item.name)
+    files.sort()
+    return subdirs, files, visited
+
+
+def _collect_drop_files(
+    drop_dir: Path | None,
+    *,
+    expected_identity: dict[str, Any] | None = None,
+    deadline: float | None = None,
+    stop_requested: Callable[[], bool] | None = None,
+) -> list[tuple[str, str, int, bool]]:
+    if drop_dir is None:
+        return []
+    if not os.path.lexists(drop_dir) or is_link(drop_dir) or not drop_dir.is_dir():
+        if expected_identity is not None:
+            raise ValueError(f"Reserved evidence drop directory missing or invalid: {drop_dir}")
+        return []
+    resolved = drop_dir.resolve()
+    with pinned_directory(resolved) as root_fd:
+        if expected_identity is not None:
+            if expected_identity.get("path") != str(resolved):
+                raise ValueError("Evidence drop directory path differs from its reserved identity")
+            if os.name == "posix" and root_fd is not None:
+                st = os.fstat(root_fd)
+                if expected_identity.get("st_dev") != st.st_dev or expected_identity.get("st_ino") != st.st_ino:
+                    raise ValueError("Evidence drop directory identity changed before capture")
+        if os.name == "posix" and root_fd is not None:
+            return _collect_drop_files_posix(root_fd, deadline=deadline, stop_requested=stop_requested)
+        captured: list[tuple[str, str, int, bool]] = []
+        queue: deque[Path] = deque([resolved])
+        visited = 0
+        while queue and visited < _MAX_WALK_ENTRIES and len(captured) < MAX_EVIDENCE_FILES:
+            _check_capture_controls(deadline, stop_requested)
+            subdirs, files, visited = _scan_bounded_entries(
+                queue.popleft(), resolved, visited=visited, deadline=deadline, stop_requested=stop_requested,
+            )
+            for rel in files:
+                if len(captured) >= MAX_EVIDENCE_FILES:
+                    return captured
+                _check_capture_controls(deadline, stop_requested)
+                try:
+                    body, size, truncated = _read_bounded_drop_file(resolved, rel)
+                except (OSError, ValueError):
+                    continue
+                captured.append((rel, body, size, truncated))
+            queue.extend(subdirs)
+        return captured
+
+
+def _build_body_sections(
+    *,
+    body_budget: int,
+    round_start_head: str | None,
+    baseline_head: str | None,
+    round_diff: tuple[str, bool],
+    base_diff: tuple[str, bool],
+    dropped: list[tuple[str, str, int, bool]],
+) -> tuple[list[str], list[dict[str, Any]]]:
+    budget = max(0, body_budget)
+    body_sections: list[str] = []
+
+    def _append_section(header: str, fence: str, text: str, already_truncated: bool) -> tuple[bool, bool]:
+        nonlocal budget
+        if not text.strip():
+            return False, already_truncated
+        overhead = len(header.encode("utf-8")) + len(fence.encode("utf-8")) + 32
+        if budget <= overhead + 128:
+            return False, True
+        fitted, clipped = _truncate_utf8(text.rstrip(), budget - overhead)
+        truncated = already_truncated or clipped
+        suffix = " (truncated)" if truncated else ""
+        block = f"\n{header}{suffix}\n```{fence}\n{fitted.rstrip()}\n```"
+        budget -= len(block.encode("utf-8"))
+        body_sections.append(block)
+        return True, truncated
+
+    if round_diff[0].strip():
+        label = round_start_head or "empty-tree"
+        _append_section(f"## Round Diff vs {label}", "diff", round_diff[0], round_diff[1])
+    if baseline_head and baseline_head != round_start_head and base_diff[0].strip():
+        _append_section(f"## Cumulative Diff vs Baseline {baseline_head}", "diff", base_diff[0], base_diff[1])
+
+    inventory: list[dict[str, Any]] = []
+    for rel, body, orig_size, truncated in dropped:
+        included, final_trunc = _append_section(
+            f"## Captured Evidence File: {rel} ({orig_size} bytes)", "text", body, truncated,
+        )
+        inventory.append({
+            "path": rel,
+            "bytes": orig_size,
+            "included": included,
+            "truncated": final_trunc,
+        })
+    return body_sections, inventory
+
+
+def _verify_existing_sealed(root: Path, locator: str, expected: bytes, max_bytes: int) -> None:
+    with fixed_file(root, locator, "Workspace artifact") as (stream, details):
+        if os.name == "posix" and details.st_mode & 0o222:
+            raise ValueError(f"Workspace artifact {locator} is writable")
+        existing = stream.read(max_bytes + 1)
+    if existing != expected:
+        raise ValueError(f"Workspace artifact {locator} differs from verified host capture")
+
+
+def _register_workspace_capture(
+    run_dir: Path,
+    request: CaptureRequest,
+    markdown: str,
+    receipt: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    instance, run_id, round_num = request.instance, request.agent_run_id, request.round_num
+    if _RUN_ID_RE.fullmatch(run_id) is None:
+        raise ValueError(f"Invalid agent run ID for workspace artifact: {run_id!r}")
+    raw = markdown.encode("utf-8")
+    if len(raw) > MAX_WORKSPACE_ARTIFACT_BYTES:
+        raise ValueError("Assembled workspace artifact exceeds maximum byte limit")
+    staging = run_dir / "artifacts"
+    _ensure_safe_dir(staging)
+    root = staging / "workspace"
+    _ensure_safe_dir(root)
+    locator = f"ws-{run_id}.md"
+    sidecar = f"ws-{run_id}.receipt.json"
+    with pinned_directory(root):
+        target = root / locator
+        try:
+            write_atomic_bytes(target, raw, mode=0o400, exclusive=True)
+        except FileExistsError:
+            _verify_existing_sealed(root, locator, raw, MAX_WORKSPACE_ARTIFACT_BYTES)
+        provenance = {"instance": instance, "run_id": run_id, "round": round_num}
+        handle = LocalReadOnlyArtifactStore().register(
+            root,
+            locator,
+            block_table_dir=staging / "blocks",
+            media_type="text/markdown; charset=utf-8",
+            format_hint="markdown",
+            provenance=provenance,
+            sealed_readonly=True,
+        )
+        artifact_entry = {
+            **provenance,
+            "uri": f"workspace/{locator}",
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "size": len(raw),
+            "handle": handle,
+        }
+        receipt = {
+            **receipt,
+            "artifact_uri": artifact_entry["uri"],
+            "artifact_sha256": artifact_entry["sha256"],
+            "artifact_size": artifact_entry["size"],
+        }
+        sidecar_raw = canonical_json_bytes({"schema_version": 1, "receipt": receipt, "artifact": artifact_entry}) + b"\n"
+        try:
+            _check_capture_controls(request.deadline, request.stop_requested)
+        except (CaptureStoppedError, CaptureTimeoutError):
+            with suppress(OSError):
+                target.unlink(missing_ok=True)
+            raise
+        try:
+            write_atomic_bytes(root / sidecar, sidecar_raw, mode=0o400, exclusive=True)
+        except FileExistsError:
+            _verify_existing_sealed(root, sidecar, sidecar_raw, _MAX_RECEIPT_SIDECAR_BYTES)
+    return receipt, artifact_entry
+
+
+def _format_capture_header(request: CaptureRequest, receipt: dict[str, Any]) -> str:
+    return "\n".join([
+        f"# Host-Verified Workspace Evidence (Round {request.round_num}, {request.instance}, attempt {request.agent_run_id})",
+        "",
+        "## Workspace Receipt (Host-Captured)",
+        "```json",
+        json.dumps(receipt, indent=2, ensure_ascii=False, sort_keys=True),
+        "```",
+    ])
+
+
+def capture_round_evidence(
+    run_dir: Path,
+    workspace: Path,
+    request: CaptureRequest,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Capture host-verified git state, diffs, and dropped raw evidence as one sealed Task-MCP artifact."""
+    verified_identity = verify_workspace_identity(
+        workspace,
+        request.expected_identity,
+        check_git_root=True,
+        deadline=request.deadline,
+        stop_requested=request.stop_requested,
+    )
+    resolved_ws = Path(verified_identity["path"])
+    git_kw = {"deadline": request.deadline, "stop_requested": request.stop_requested}
+
+    end_head = git_head(resolved_ws, **git_kw)
+    if request.round_start_head is not None and end_head is None:
+        raise ValueError("Workspace git rev-parse HEAD failed after round execution")
+    status_ok, status_short, _, status_err = _run_git(
+        resolved_ws, ["status", "--short", "--untracked-files=all"], max_bytes=65536, **git_kw,
+    )
+    if not status_ok:
+        raise ValueError(f"Workspace git status observation failed: {status_err}")
+
+    git_errors: list[str] = []
+
+    def _git_text(args: list[str], *, limit: int = MAX_DIFF_BYTES, required: bool = False) -> tuple[str, bool]:
+        ok, out, trunc, err = _run_git(resolved_ws, args, max_bytes=limit, **git_kw)
+        if not ok:
+            if required:
+                raise ValueError(f"Workspace git {' '.join(args[:2])} failed: {err}")
+            git_errors.append(f"git {' '.join(args[:2])}: {err}")
+            return "", False
+        return out, trunc
+
+    if request.round_start_head is not None:
+        round_log = _git_text(["log", "--oneline", f"{request.round_start_head}..HEAD"], limit=32768)[0] if end_head else ""
+        round_stat = _git_text(["diff", "--stat", request.round_start_head], limit=32768)[0]
+        round_diff = _git_text(["diff", "-U12", request.round_start_head], limit=MAX_DIFF_BYTES, required=True)
+    elif end_head is not None:
+        empty_tree = _empty_tree_hash(resolved_ws, **git_kw)
+        round_log = _git_text(["log", "--oneline", "HEAD"], limit=32768)[0]
+        round_stat = _git_text(["diff", "--stat", empty_tree], limit=32768)[0]
+        round_diff = _git_text(["diff", "-U12", empty_tree], limit=MAX_DIFF_BYTES, required=True)
+    else:
+        round_log, round_stat, round_diff = "", "", ("", False)
+    base_log = _git_text(["log", "--oneline", f"{request.baseline_head}..HEAD"], limit=32768)[0] if request.baseline_head and end_head else ""
+    base_stat = _git_text(["diff", "--stat", request.baseline_head], limit=32768)[0] if request.baseline_head else ""
+    base_diff = (
+        _git_text(["diff", "-U6", request.baseline_head], limit=MAX_DIFF_BYTES)
+        if request.baseline_head and request.baseline_head != request.round_start_head
+        else ("", False)
+    )
+    dropped = _collect_drop_files(
+        request.evidence_drop_dir, expected_identity=request.expected_drop_identity, **git_kw,
+    )
+
+    receipt: dict[str, Any] = {
+        "round": request.round_num,
+        "instance": request.instance,
+        "agent_run_id": request.agent_run_id,
+        "workspace_dir": str(resolved_ws),
+        "workspace_identity": verified_identity,
+        "baseline_head": request.baseline_head,
+        "round_start_head": request.round_start_head,
+        "round_end_head": end_head,
+        "git_status_ok": True,
+        "git_observations_ok": not git_errors,
+        "git_errors": git_errors[:8],
+        "git_status_short": [line for line in status_short.splitlines() if line.strip()][:64],
+        "round_commits": [line for line in round_log.splitlines() if line.strip()][:32],
+        "commits_since_baseline": [line for line in base_log.splitlines() if line.strip()][:64],
+        "round_diff_stat": round_stat.strip()[:4096],
+        "baseline_diff_stat": base_stat.strip()[:4096],
+        "captured_evidence_files": [],
+    }
+    worst_inventory = [
+        {"path": rel, "bytes": orig_size, "included": False, "truncated": False}
+        for rel, _, orig_size, _ in dropped
+    ]
+    header_reserve = (
+        len(_format_capture_header(request, {**receipt, "captured_evidence_files": worst_inventory}).encode("utf-8"))
+        + 256
+    )
+    body_sections, inventory = _build_body_sections(
+        body_budget=MAX_WORKSPACE_ARTIFACT_BYTES - header_reserve,
+        round_start_head=request.round_start_head,
+        baseline_head=request.baseline_head,
+        round_diff=round_diff,
+        base_diff=base_diff,
+        dropped=dropped,
+    )
+    receipt["captured_evidence_files"] = inventory
+    markdown = _format_capture_header(request, receipt) + "".join(body_sections) + "\n"
+    _check_capture_controls(request.deadline, request.stop_requested)
+    return _register_workspace_capture(run_dir, request, markdown, receipt)
+
+
+def _read_capture_sidecar(root: Path, agent_run_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    sidecar = f"ws-{agent_run_id}.receipt.json"
+    with fixed_file(root, sidecar, "Workspace capture receipt") as (stream, details):
+        if os.name == "posix" and details.st_mode & 0o222:
+            raise ValueError(f"Workspace capture receipt {sidecar} must be read-only")
+        if details.st_size > _MAX_RECEIPT_SIDECAR_BYTES:
+            raise ValueError(f"Workspace capture receipt {sidecar} exceeds byte limit")
+        raw = stream.read(_MAX_RECEIPT_SIDECAR_BYTES + 1)
+    if len(raw) > _MAX_RECEIPT_SIDECAR_BYTES:
+        raise ValueError(f"Workspace capture receipt {sidecar} exceeds byte limit")
+    parsed = parse_json(raw.decode("utf-8"), "Workspace capture receipt", finite=True, bounded=True)
+    if not isinstance(parsed, dict) or parsed.get("schema_version") != 1:
+        raise ValueError("Workspace capture receipt has invalid schema version")
+    receipt, artifact = parsed.get("receipt"), parsed.get("artifact")
+    if not isinstance(receipt, dict) or not isinstance(artifact, dict):
+        raise ValueError("Workspace capture receipt is missing receipt or artifact entry")
+    return receipt, artifact
+
+
+def _verify_and_extract_embedded_receipt(root: Path, locator: str, expected_sha256: str, expected_size: int) -> dict[str, Any]:
+    """Hash the sealed Markdown and extract its embedded receipt from ONE fixed_file open."""
+    hasher = hashlib.sha256()
+    head = bytearray()
+    total = 0
+    with fixed_file(root, locator, "Workspace artifact") as (stream, details):
+        if os.name == "posix" and details.st_mode & 0o222:
+            raise ValueError(f"Sealed workspace artifact {locator} must be read-only")
+        while chunk := stream.read(65536):
+            total += len(chunk)
+            if total > MAX_WORKSPACE_ARTIFACT_BYTES:
+                raise ValueError("Sealed workspace artifact exceeds maximum byte limit")
+            hasher.update(chunk)
+            if len(head) < _MAX_RECEIPT_SIDECAR_BYTES:
+                head.extend(chunk[: _MAX_RECEIPT_SIDECAR_BYTES - len(head)])
+    if total != expected_size or hasher.hexdigest() != expected_sha256:
+        raise ValueError("Sealed workspace artifact digest or size differs from verified handle")
+    start = head.find(_RECEIPT_FENCE_START_BYTES)
+    if start < 0:
+        raise ValueError("Sealed workspace artifact is missing its embedded receipt block")
+    body_start = start + len(_RECEIPT_FENCE_START_BYTES)
+    end = head.find(_RECEIPT_FENCE_END_BYTES, body_start)
+    if end < 0:
+        raise ValueError("Sealed workspace artifact embedded receipt block is truncated")
+    parsed = parse_json(bytes(head[body_start:end]).decode("utf-8", errors="strict"), "Embedded workspace receipt", finite=True, bounded=True)
+    if not isinstance(parsed, dict):
+        raise ValueError("Embedded workspace receipt must decode to a JSON object")
+    return parsed
+
+
+def load_verified_round_capture(
+    run_dir: Path,
+    *,
+    instance: str,
+    agent_run_id: str,
+    expected_round: int | None = None,
+    expected_workspace_dir: str | None = None,
+    expected_start_head: str | None = None,
+    expected_artifact_sha256: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Read and cryptographically verify a host-sealed workspace capture sidecar and artifact."""
+    if _RUN_ID_RE.fullmatch(agent_run_id) is None:
+        raise ValueError(f"Invalid agent run ID for workspace capture: {agent_run_id!r}")
+    staging = run_dir / "artifacts"
+    root = staging / "workspace"
+    receipt, artifact = _read_capture_sidecar(root, agent_run_id)
+    uri, size, handle = workflow_definitions.validate_workspace_artifact_entry(artifact)
+    checks = (
+        artifact["instance"] == instance,
+        artifact["run_id"] == agent_run_id,
+        expected_round is None or artifact["round"] == expected_round,
+        expected_artifact_sha256 is None or artifact["sha256"] == expected_artifact_sha256,
+        receipt.get("instance") == instance,
+        receipt.get("agent_run_id") == agent_run_id,
+        receipt.get("round") == artifact["round"],
+        receipt.get("artifact_uri") == uri,
+        receipt.get("artifact_sha256") == artifact["sha256"],
+        receipt.get("artifact_size") == size,
+        receipt.get("git_status_ok") is True,
+        expected_workspace_dir is None or receipt.get("workspace_dir") == expected_workspace_dir,
+        expected_start_head is None or receipt.get("round_start_head") == expected_start_head,
+    )
+    if not all(checks):
+        raise ValueError("Workspace capture receipt differs from its reserved attempt or sealed artifact")
+    LocalReadOnlyArtifactStore().verify(handle, grant_root=root, block_table_dir=staging / "blocks", verify_all_blocks=True)
+    embedded = _verify_and_extract_embedded_receipt(root, handle["locator"], artifact["sha256"], size)
+    expected_embedded = {key: value for key, value in receipt.items() if key not in _SELF_REF_RECEIPT_KEYS}
+    if embedded != expected_embedded:
+        raise ValueError("Workspace capture sidecar disagrees with the sealed artifact receipt")
+    return receipt, artifact
+
+
+def _read_leader_record(run_output: Path, filename: str) -> dict[str, Any] | None:
+    if not os.path.lexists(run_output / filename):
+        return None
+    with fixed_file(run_output, filename, "Workspace process lifecycle") as (stream, details):
+        if details.st_size > 8192:
+            raise ValueError(f"Oversized process lifecycle record: {filename}")
+        data = parse_json(stream.read(8193).decode("utf-8"), "Workspace process lifecycle", finite=True, bounded=True)
+    return data if isinstance(data, dict) else None
+
+
+def _check_writer_process_terminated(state: State, project_id: str, agent_run_id: str) -> tuple[bool, str]:
+    run_output = state.root / "runs" / agent_run_id
+    try:
+        leader_rec = _read_leader_record(run_output, "process-leader.json") if run_output.is_dir() else None
+    except (OSError, ValueError) as error:
+        return False, f"Could not inspect workspace writer process identity: {error}"
+    if leader_rec is not None:
+        return processes.terminate_and_confirm_leader(
+            leader_rec.get("leader") or {},
+            pgid=leader_rec.get("pgid"),
+            env_marker=agent_run_id.encode("ascii"),
+        )
+    if not agent_sources.run_id_exists(state, agent_run_id):
+        return True, "No native workspace run record created"
+    try:
+        meta = agent_sources.record(state, project_id, agent_run_id)
+        status = meta.get("status") if isinstance(meta, dict) else None
+    except (OSError, ValueError) as error:
+        return False, f"Could not inspect native workspace run record for {agent_run_id}: {error}"
+    if status not in _TERMINAL_NATIVE_STATUSES:
+        return False, f"Workspace writer {agent_run_id} has non-terminal status={status!r} without durable process identity"
+    return True, f"Workspace writer {agent_run_id} ended in terminal status={status!r}"
+
+
+def reconcile_stopped_writer(state: State, run: dict[str, Any], entry: dict[str, Any]) -> tuple[bool, str]:
+    """Confirm that a lost or stopping workspace writer process has exited and its scratch HOME is gone."""
+    agent_run_id = str(entry.get("agent_run_id") or "")
+    if entry.get("used_custom_runner"):
+        return False, f"Custom workspace runner attempt {agent_run_id} termination is unconfirmed"
+    if _RUN_ID_RE.fullmatch(agent_run_id) is None:
+        return False, "Workspace attempt lacks a valid agent_run_id"
+    project_id = str(run.get("project") or "")
+    ok, detail = _check_writer_process_terminated(state, project_id, agent_run_id)
+    if not ok:
+        return False, detail
+    ws_dir = Path(entry["workspace_dir"]) if isinstance(entry.get("workspace_dir"), str) else (
+        Path(run["config"]["workspace_dir"]) if (run.get("config") or {}).get("workspace_dir") else None
+    )
+    if not cleanup_workspace_scratch_dir(state.root / "runs" / f"{agent_run_id}.protocol", cwd=ws_dir):
+        return False, f"Workspace writer {agent_run_id} scratch HOME cleanup is unconfirmed"
+    return True, f"Workspace writer {agent_run_id} confirmed terminated and scratch cleaned"
+
+
+def render_workspace_receipt_lines(receipt: dict[str, Any]) -> list[str]:
+    """Render concise host-verified workspace summary lines for downstream reviewer prompts."""
+    status_lines = receipt.get("git_status_short") or []
+    commits = receipt.get("round_commits") or []
+    files = receipt.get("captured_evidence_files") or []
+    if receipt.get("git_status_ok") is True:
+        dirty_summary = ", ".join(status_lines[:10]) if status_lines else "(clean)"
+    else:
+        errors = "; ".join(str(item) for item in (receipt.get("git_errors") or ())[:3]) or "git status failed"
+        dirty_summary = f"(UNVERIFIED — {errors})"
+    lines = [
+        f"  Host-Verified Workspace Receipt (round {receipt.get('round')}):",
+        f"    HEAD: {receipt.get('round_start_head') or 'none'} -> {receipt.get('round_end_head') or 'none'} "
+        f"(baseline={receipt.get('baseline_head') or 'none'})",
+        f"    Round Commits ({len(commits)}): {'; '.join(commits[:8]) if commits else '(none)'}",
+        f"    Dirty Tree ({len(status_lines)}): {dirty_summary}",
+    ]
+    if stat_text := receipt.get("round_diff_stat"):
+        lines.append("    Round Diff Stat: " + " | ".join(line.strip() for line in str(stat_text).splitlines()[-4:]))
+    if files:
+        file_summary = ", ".join(
+            f"{item['path']} ({item['bytes']}B{', omitted' if item.get('included') is False else ''})"
+            for item in files[:8]
+        )
+        lines.append(f"    Captured Raw Logs ({len(files)}): {file_summary}")
+    lines.append(
+        f"    Full Diff & Raw Evidence Artifact (read/grep via task-mcp): "
+        f"uri={receipt['artifact_uri']} bytes={receipt['artifact_size']} sha256={receipt['artifact_sha256']}"
+    )
+    return lines

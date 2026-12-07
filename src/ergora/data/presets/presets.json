@@ -1456,6 +1456,20 @@
         "ergora-template-forge"
       ],
       "bundle_sha256": "18fa48aa3ad8045119ac6e422c5df4a8638fa9f1400b208135415d518a9d889a"
+    },
+    "training-optimization-loop": {
+      "revise_from": "root/execute",
+      "description": "Closed-loop training optimization pairing a single-writer workspace executor with an independent read-only measurement reviewer across bounded rounds.",
+      "runtime": "optimization-loop",
+      "root": "ergora-training-optimization-loop",
+      "agents": [
+        "ergora-optimization-executor",
+        "ergora-measurement-reviewer"
+      ],
+      "workflows": [
+        "ergora-training-optimization-loop"
+      ],
+      "bundle_sha256": "a47d02f912965de81d4cb26693970bf35e13387885a02981f7e294f417af6487"
     }
   }
 }

@@ -31,6 +31,7 @@ _PRESET_BUNDLE_DIGESTS = {
     'evidence-report': '6eb8207c8a691147f95ed004db4fbc3b929928c83a474a422b27a0c86414f085',
     'optimization-report': '1bbf9a2b149b455acdb3d2c9ba4bd0e3f8f2cc62c38af3116db865932e416e9c',
     'template-forge': '18fa48aa3ad8045119ac6e422c5df4a8638fa9f1400b208135415d518a9d889a',
+    'training-optimization-loop': 'a47d02f912965de81d4cb26693970bf35e13387885a02981f7e294f417af6487',
 }
 _HISTORICAL_COVERAGE_SHA256 = '47d15f6f3c2f9b0d86700e2b202121bc00e907d556d2308cf2b5a5b14a73d502'
 _HISTORICAL_ROOTS = {
@@ -85,7 +86,7 @@ def test_catalog_contains_exact_release_bundles_and_installs_idempotently(tmp_pa
         refs = {kind: sorted(recipe[kind], key=lambda ref: ref['id']) for kind in ('agents', 'workflows')}
         assert canonical_sha256(refs) == _PRESET_BUNDLE_DIGESTS[name]
         assert workflows.install_preset(state, name) == recipe
-    for kind, count in (('agent', 16), ('workflow', 10)):
+    for kind, count in (('agent', 17), ('workflow', 11)):
         published = {ref['id'] for recipe in recipes for ref in recipe[f'{kind}s']}
         root = _PRESETS_ROOT / f'{kind}s'
         assert len(published) == count
@@ -123,8 +124,13 @@ def test_sync_shared_skill_advances_the_closure_and_preserves_released_installs(
     leaf.write_bytes(leaf.read_bytes() + b'\nReport the original evidence source.\n')
     dirty = _preset_bytes(tree)
     report = _sync_presets('--check', *args, expected=1)
-    affected = {Path(kind) / ref['id'] / filename for kind, filename in
-                [('agents', 'agent.json'), ('workflows', 'workflow.json')] for ref in original[kind]}
+    affected = {
+        Path(kind) / ref['id'] / filename
+        for preset_name in (_SPECIALIST_PRESET, 'training-optimization-loop')
+        for kind, filename in [('agents', 'agent.json'), ('workflows', 'workflow.json')]
+        for ref in old[preset_name][kind]
+        if ref['id'] != 'ergora-optimization-executor'
+    }
     affected.add(Path('presets.json'))
     assert all(path.as_posix() in report for path in affected)
     assert _preset_bytes(tree) == dirty
@@ -141,7 +147,7 @@ def test_sync_shared_skill_advances_the_closure_and_preserves_released_installs(
     for name, entry in listed.items():
         current = workflows.install_preset(state, name)
         assert current['root'] == entry['root']
-        if name != _SPECIALIST_PRESET:
+        if name not in (_SPECIALIST_PRESET, 'training-optimization-loop'):
             assert current == old[name]
     new = workflows.install_preset(state, _SPECIALIST_PRESET)
     for kind in ('agents', 'workflows'):

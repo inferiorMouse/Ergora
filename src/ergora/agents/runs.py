@@ -206,12 +206,19 @@ def run_agent(state: State, project_id: str, role: str, prompt: str, timeout: in
     return document
 
 
-_RESTRICTED_MODES = ("text-only", "task-mcp")
+_RESTRICTED_MODES = ("text-only", "task-mcp", "workspace-task-mcp")
 
 
 def check_restricted_permissions(permissions: dict, mode: str) -> None:
     """Require the same declared authority for preview and execution."""
     contracts.validate(mode, {"enum": list(_RESTRICTED_MODES)}, "Composition call mode")
+    if mode == "workspace-task-mcp":
+        if permissions["network"]:
+            raise ValueError("Workspace Task MCP calls cannot satisfy network requests")
+        write_scopes = permissions["write"]
+        if not (isinstance(write_scopes, list) and "workspace" in write_scopes and permissions["shell"]):
+            raise ValueError("Workspace Task MCP requires full workspace write ('workspace') and shell permissions")
+        return
     if any(permissions[name] for name in ("write", "shell", "network")):
         label = {"text-only": "Text-only", "task-mcp": "Task MCP"}[mode]
         raise ValueError(f"{label} calls cannot satisfy write, shell or network requests; use a read-only leaf")
@@ -244,7 +251,7 @@ def _admit_input(state: State, project_id: str, source: Path, *, backend: str | 
 def _admission(state, project_id, prepared, *, backend, model, reason, mode, codex_config, binding_override,
                effort=None, use_project_bindings=False, allow_provider_switch=False):
     """Share selection and evidence, while each caller owns its authority checks."""
-    if prepared["request"].get("operator_evidence") and mode != "task-mcp":
+    if prepared["request"].get("operator_evidence") and mode not in ("task-mcp", "workspace-task-mcp"):
         raise ValueError("This input delivers its sealed operator evidence through task-mcp")
     project = state.project(project_id)
     leaf = next(item for item in prepared['composition']['instances'] if item['path'] == prepared['request']['instance'])
@@ -397,7 +404,7 @@ def verify_task_mcp_receipt(state: State, project_id: str, run_id: str, *, input
     policy = run.get("policy")
     if (run.get("status") != "succeeded"
             or run.get("kind") != "composition-agent-run" or run.get("formal_execution_authorized") is not False
-            or not isinstance(policy, dict) or policy.get("mode") != "task-mcp" or prepared["request"]["instance"] != instance
+            or not isinstance(policy, dict) or policy.get("mode") not in ("task-mcp", "workspace-task-mcp") or prepared["request"]["instance"] != instance
             or run.get("input_request") != prepared["request"] or run.get("input_digest") != input_digest
             or envelope.get("parent_run_id") != parent_run_id or envelope.get("dispatch_round") != dispatch_round
             or (dispatch_round is not None and type(dispatch_round) is not int)):
@@ -458,7 +465,56 @@ def verify_task_mcp_receipt(state: State, project_id: str, run_id: str, *, input
             "input_digest": input_digest, "grant_sha256": grant, "scope_sha256": digest, "native": receipt,
             "preflight_cleanup": preflight_cleanup,
             "coverage": task_mcp.verify_reads(scope, raw, delivered_output_digests=delivered),
+            "external_reads": _external_read_receipts(scope, raw, delivered),
             "cleanup": task_mcp.verify_cleanup(raw, digest)}
+
+
+def _external_read_receipts(scope: dict, raw: bytes, delivered: frozenset[str] | None) -> dict[str, dict[str, Any]]:
+    external = scope.get("external_artifacts") or {}
+    if not external:
+        return {}
+    events = task_mcp.parse_audit_events(raw, "Native resource read audit")
+    reads: dict[str, dict[str, Any]] = {}
+    for event in events:
+        if event.get("method") != "tools/call" or event.get("success") is not True or event.get("tool") != "read":
+            continue
+        read_info = event.get("read")
+        if not isinstance(read_info, dict) or read_info.get("kind") != "external_artifact":
+            continue
+        uri = read_info.get("uri")
+        if not isinstance(uri, str) or uri not in external:
+            continue
+        op = event.get("operation")
+        out_sha = op.get("output_sha256") if isinstance(op, dict) else None
+        if delivered is not None and out_sha not in delivered:
+            continue
+        handle = external[uri]["handle"]
+        count = read_info.get("bytes")
+        if read_info.get("sha256") != handle["sha256"] or type(count) is not int or count <= 0:
+            continue
+        entry = reads.setdefault(uri, {"sha256": handle["sha256"], "size": handle["size_bytes"], "bytes_read": 0})
+        entry["bytes_read"] += count
+    return reads
+
+
+def _validate_run_workspace(workspace: Path, workspace_identity: dict[str, Any] | None) -> tuple[Path, dict[str, Any]]:
+    candidate = Path(workspace)
+    if not candidate.is_absolute() or is_link(candidate) or not candidate.is_dir():
+        raise ValueError("Workspace Task MCP requires an existing absolute non-symlink workspace directory")
+    resolved = candidate.resolve()
+    st = resolved.lstat()
+    actual: dict[str, Any] = {"path": str(resolved)}
+    if os.name == "posix":
+        actual.update(st_dev=st.st_dev, st_ino=st.st_ino)
+    if workspace_identity is not None:
+        if workspace_identity.get("path") != actual["path"]:
+            raise ValueError("Workspace directory differs from its admitted identity")
+        if os.name == "posix" and (
+            workspace_identity.get("st_dev") != actual["st_dev"]
+            or workspace_identity.get("st_ino") != actual["st_ino"]
+        ):
+            raise ValueError("Workspace directory identity changed before launch")
+    return resolved, actual
 
 
 def _bind_scope_grant(state, document, requested, external_artifacts, repo_view):
@@ -470,11 +526,15 @@ def _bind_scope_grant(state, document, requested, external_artifacts, repo_view)
                 or repo_view.get("repository") != state.project(document["project"])["repo"]):
             raise ValueError("Repository view requires a workspace read grant for its registered repository")
         task_mcp.verify_repo_materialization(repo_view, check_git=True)
-        policy["capabilities"]["workspace_read"] = {
+        view_cap = {
             "status": "enforced", "effective": "repo-ro", "commit": repo_view["commit"],
             "materialization_sha256": repo_view["materialization_sha256"],
             **({"overlay_sha256": repo_view["overlay_sha256"]} if "overlay" in repo_view else {})}
-    policy.update(requested_mode=requested, effective_mode="task-mcp")
+        if policy["mode"] == "workspace-task-mcp":
+            policy["capabilities"]["repo_view_read"] = view_cap
+        else:
+            policy["capabilities"]["workspace_read"] = view_cap
+    policy.update(requested_mode=requested, effective_mode=policy["mode"])
     policy["capabilities"]["task_mcp"]["tools"] = task_mcp.scope_tools(external_artifacts, repo_view)
     grant = task_mcp_grant_digest(external_artifacts=external_artifacts, repo_view=repo_view)
     document.update(scope_grant_sha256=grant, native_input_sha256=_native_input_digest(document["input_digest"], grant))
@@ -568,19 +628,32 @@ def run_input(state: State, project_id: str, source: Path, timeout: int | None =
               codex_bin: str = "codex", supervised: bool = False,
               input_digest: str | None = None, stop_requested=None, remaining=None,
               record_lifecycle: bool = False, deadline: float | None = None, run_id: str | None = None,
-              expected_revision: int | None = None,
+              expected_revision: int | None = None, workspace: Path | None = None,
+              workspace_identity: dict[str, Any] | None = None,
+              workspace_lock_fd: int | None = None,
               _fixed_check_proof: dict | None = None, _allow_omitted_response: bool = False) -> dict:
     """Run a restricted leaf through explicit admission and retain its original authority."""
     started = time.monotonic()
     requested = mode
     external_artifacts, repo_view = copy.deepcopy((external_artifacts, repo_view))
     mode = agent_backends.scoped_mode(mode, external_artifacts=external_artifacts, repo_view=repo_view)
+    resolved_workspace: Path | None = None
+    verified_ws_identity: dict[str, Any] | None = None
+    if mode == "workspace-task-mcp":
+        if workspace is None:
+            raise ValueError("Workspace Task MCP requires an explicit workspace directory")
+        resolved_workspace, verified_ws_identity = _validate_run_workspace(workspace, workspace_identity)
+    elif workspace is not None or workspace_identity is not None:
+        raise ValueError(f"Explicit workspace directory is not allowed in {mode} mode")
     prepared, document = _admit_input(state, project_id, source, backend=backend, model=model, effort=effort,
                                       reason=reason, mode=mode, codex_config=codex_config,
                                       use_project_bindings=use_project_bindings,
                                       allow_provider_switch=allow_provider_switch,
                                       binding_override=binding_override, input_digest=input_digest,
                                       _fixed_check_proof=_fixed_check_proof)
+    if resolved_workspace is not None:
+        document["workspace_dir"] = str(resolved_workspace)
+        document["workspace_identity"] = verified_ws_identity
     _bind_scope_grant(state, document, requested, external_artifacts, repo_view)
     document["id"] = agent_sources.session_id(run_id, "Agent run ID") if run_id is not None else uuid.uuid4().hex
     cancel_before_launch = deadline is not None
@@ -602,6 +675,7 @@ def run_input(state: State, project_id: str, source: Path, timeout: int | None =
                                   and prepared['request']['input_origin'] == 'workflow-port')
     return _run_prepared(state, prepared, document, timeout, mode=mode, codex_config=codex_config,
         result_schema=result_schema, env=env, codex_bin=codex_bin, supervised=supervised,
+        workspace=resolved_workspace, workspace_lock_fd=workspace_lock_fd,
         stop_requested=stop_requested, remaining=remaining, record_lifecycle=record_lifecycle, deadline=deadline,
         cancel_before_launch=cancel_before_launch,
         observe_direct_child_start=observe_direct_child_start, inactivity_timeout=inactivity_timeout,
@@ -640,7 +714,7 @@ def run_workspace(state: State, project_id: str, source: Path, cwd: Path, author
 
 
 def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, result_schema, env,
-                  codex_bin, supervised, workspace=None, stop_requested=None, remaining=None,
+                  codex_bin, supervised, workspace=None, workspace_lock_fd=None, stop_requested=None, remaining=None,
                   record_lifecycle=False, deadline=None, cancel_before_launch=False, observe_direct_child_start=False,
                   allow_omitted_response=False, inactivity_timeout=None, on_progress=None,
                   external_artifacts=None, repo_view=None):
@@ -735,6 +809,8 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
             invoke_kwargs['observe_direct_child_start'] = True
         if allow_omitted_response:
             invoke_kwargs['allow_omitted_response'] = True
+        if workspace_lock_fd is not None and mode == "workspace-task-mcp" and sys.platform == "linux":
+            invoke_kwargs['lock_fd'] = workspace_lock_fd
         if deadline is not None:
             left = wall_remaining()
             if left <= 0:

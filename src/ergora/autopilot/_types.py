@@ -86,6 +86,7 @@ class StartOptions:
     allowed_tools: tuple[str, ...] = ()
     owner_receipts: bool = False
     leaf_skills: dict[str, str | list[str]] | None = None
+    workspace_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -152,6 +153,13 @@ class DispatchTicket:
     max_timeout_seconds: int | None = None
     owner_manifest_digest: str | None = None
     leaf_skill_manifest_digest: str | None = None
+    workspace_dir: Path | None = None
+    workspace_identity: dict[str, Any] | None = None
+    round_evidence_dir: Path | None = None
+    round_evidence_identity: dict[str, Any] | None = None
+    workspace_lock_fd: int | None = None
+    workspace_baseline_head: str | None = None
+    round_start_head: str | None = None
 
     @property
     def timeout_sources(self) -> dict[str, str]:
@@ -183,6 +191,8 @@ class LeafOutcome:
     needs_reconciliation: bool = False
     error: str | None = None
     timeout_reason: str | None = None
+    workspace_receipt: dict[str, Any] | None = None
+    workspace_artifact: dict[str, Any] | None = None
 
 
 def _read_clock(clock: ClockFn) -> float:

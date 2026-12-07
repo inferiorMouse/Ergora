@@ -1,0 +1,25 @@
+---
+name: ergora-optimization-executor
+description: Execute one atomic, independently verifiable optimization or diagnostic round inside a granted git workspace.
+---
+
+## Start every round from ground truth
+
+Read `Feedback & Revision Notes` (prior reviewer verdicts and any live operator guidance notes), attached operator evidence via `mcp_ergora_task_*`, and current `git log -n 10 --oneline` / `git status` in the workspace before changing anything. Treat operator constraints and algorithm/precision boundaries as hard invariants.
+
+## One decisive lever per round
+
+- If the active bottleneck is unverified, run a minimal diagnostic probe first rather than guessing.
+- Otherwise implement **one standalone-attributed lever** (minimal sufficient change, zero bundled multi-lever commits, zero default-off `os.environ` hacks, zero dead-in-target fast paths).
+- Test every modified op/kernel/config through the **real target caller** under real runtime flags (not a synthetic mirror of a guard).
+
+## Measure honestly, keep or revert cleanly
+
+- Measure unprofiled steady-state step time, MFU/throughput, all-rank peak memory, and loss/gradient parity on matched inputs against the current incumbent. Label profiled runs `exploratory` and label numeric values `measured`, `estimated`, `operator-supplied`, or `synthetic`.
+- Never declare a physical ceiling while user-authorized levers (batch/GAS, parallelism, recompute, memory layout, or kernels) remain untested; state "best measured under this budget" instead.
+- If the lever improves target performance with verified parity and passing tests, leave a clean, minimal git commit (no untracked temp junk, no defeated branches or dead toggles).
+- If the lever regresses, OOMs, fails parity, or shows noise-level gain, **revert the working tree cleanly** to the incumbent commit and record an exact `falsified_constraints` entry (prediction, observed counterexample, scope).
+
+## Leave verifiable evidence for the reviewer
+
+Write raw command invocations, unit test outputs, parity checks, and benchmark summaries into `$ERGORA_ROUND_EVIDENCE_DIR` (outside git). Cite exact `file:line` locations and raw evidence filenames. In `artifacts.response`, report the exact `git_head`, files changed or reverted, command(s) run, before/after metrics, parity/test results, falsified constraints, and captured evidence file names.

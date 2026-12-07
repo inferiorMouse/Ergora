@@ -46,6 +46,7 @@ _RE_APPROVE = re.compile(r"^(?:approve|accept|ok|yes|同意|通过|验收通过)
 _RE_REVISE = re.compile(r"^(?:revise|changes|redo|修改|退回|重做)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 _RE_ABORT = re.compile(r"^(?:abort|cancel|取消|放弃)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 _RE_STOP = re.compile(r"^(?:stop|halt|停止)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+_RE_NOTE = re.compile(r"^(?:note|guide|指令|备注)\s+(.+)$", re.IGNORECASE | re.DOTALL)
 _RE_STATUS = re.compile(
     r"^(?:status|check|pending|decisions?|what\s+needs.*|状态|进度|需要我决策.*|待决策.*)$",
     re.IGNORECASE,
@@ -337,6 +338,7 @@ def _help_text() -> str:
         "  Append the displayed decision_id to a checkpoint edit that releases a pending card.\n"
         "  approve <decision_id> [note] / 同意 <decision_id> [备注]        - approve pending checkpoint or final acceptance\n"
         "  revise <note> / 修改 <意见>         - request targeted revision and resume automatically\n"
+        "  note <text> / 指令 <内容>           - append non-blocking operator guidance to the active run\n"
         "  stop [reason] / 停止 [原因]         - stop active run immediately\n"
         "  abort [reason] / 取消 [原因]        - abort pending decision"
     )
@@ -647,6 +649,14 @@ def _handle_decision_commands(
     turn_ctx: TurnContext,
 ) -> dict[str, Any] | None:
     run_id = session.get("active_run_id")
+    match_note = _RE_NOTE.match(text)
+    if match_note:
+        if not run_id:
+            raise ValueError("No active Autopilot run to attach operator guidance to")
+        run = engine.append_note(state, run_id, match_note.group(1), on_event=turn_ctx.on_event)
+        reply = f"Recorded operator guidance for run {run_id} (round {run['round']}, total notes={len(run['feedback_notes'])})."
+        return _turn_payload(session, "note", reply, run, suggested=["status"])
+
     match_stop = _RE_STOP.match(text)
     if match_stop:
         if not run_id:

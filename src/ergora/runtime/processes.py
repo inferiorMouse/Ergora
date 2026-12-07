@@ -471,10 +471,10 @@ def reap_children() -> list[dict]:
     return _reap_children()
 
 
-def _record_cleanup(output: Path, value: dict) -> None:
+def _write_lifecycle_record(output: Path, filename: str, value: dict) -> None:
     encoded = json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('utf-8')
-    target = output / 'process-cleanup.json'
-    descriptor, temporary = tempfile.mkstemp(dir=output, prefix='.pending-cleanup-')
+    target = output / filename
+    descriptor, temporary = tempfile.mkstemp(dir=output, prefix=f'.pending-{filename}-')
     try:
         with os.fdopen(descriptor, 'wb') as stream:
             if os.name != 'nt':
@@ -493,6 +493,119 @@ def _record_cleanup(output: Path, value: dict) -> None:
         Path(temporary).unlink(missing_ok=True)
 
 
+def _record_cleanup(output: Path, value: dict) -> None:
+    _write_lifecycle_record(output, 'process-cleanup.json', value)
+
+
+def _proc_has_env_marker(pid: int, marker: bytes) -> bool:
+    try:
+        raw = Path(f'/proc/{pid}/environ').read_bytes()
+    except OSError:
+        return False
+    return marker in raw
+
+
+def _pgrp_members(
+    pgid: int,
+    boot_id: str,
+    *,
+    min_start_ticks: int,
+    leader_alive: bool,
+    env_marker: bytes | None = None,
+) -> list[dict]:
+    """Return live non-zombie Linux processes belonging to process group ``pgid`` in the same boot."""
+    if sys.platform != 'linux' or type(pgid) is not int or pgid < 1:
+        return []
+    try:
+        current_boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    except OSError:
+        return []
+    if current_boot != boot_id:
+        return []
+    found: list[dict] = []
+    for entry in os.listdir('/proc'):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        try:
+            fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+            state = fields[0]
+            pgrp = int(fields[2])
+            sid = int(fields[3])
+            member_start = int(fields[19])
+            if state == 'Z' or pgid not in (pgrp, sid) or member_start < min_start_ticks:
+                continue
+            if not leader_alive and (env_marker is None or not _proc_has_env_marker(pid, env_marker)):
+                continue
+            found.append({'pid': pid, 'start_ticks': fields[19], 'boot_id': current_boot})
+        except (OSError, IndexError, ValueError):
+            continue
+    return found
+
+
+def terminate_and_confirm_leader(
+    leader: dict,
+    *,
+    pgid: int | None = None,
+    grace_seconds: float = 2.0,
+    env_marker: bytes | None = None,
+) -> tuple[bool, str]:
+    """Terminate an unsupervised Linux session leader and its process group, confirming exit."""
+    if sys.platform != 'linux':
+        return False, 'Process leader verification requires Linux'
+    if (not isinstance(leader, dict) or type(leader.get('pid')) is not int or leader['pid'] < 1
+            or not isinstance(leader.get('start_ticks'), str) or not leader['start_ticks'].isdigit()
+            or not isinstance(leader.get('boot_id'), str)):
+        return False, 'Invalid process leader identity'
+    if type(pgid) is not int or pgid != leader['pid']:
+        return False, 'Process group ID missing or disagrees with session leader PID'
+    try:
+        current_boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    except OSError as error:
+        return False, f'Could not read host boot_id: {error}'
+    if leader['boot_id'] != current_boot:
+        return True, 'Host rebooted since original writer started'
+    target_pgid = leader['pid']
+    min_ticks = int(leader['start_ticks'])
+
+    def _live_targets() -> list[dict]:
+        targets: dict[int, dict] = {}
+        leader_alive = False
+        try:
+            state, observed = observe_process(leader['pid'])
+            if state != 'Z' and observed == leader:
+                targets[leader['pid']] = observed
+                leader_alive = True
+        except (OSError, IndexError, ValueError):
+            pass
+        for member in _pgrp_members(
+            target_pgid, current_boot, min_start_ticks=min_ticks, leader_alive=leader_alive, env_marker=env_marker,
+        ):
+            if member['pid'] == leader['pid'] and member != leader:
+                continue
+            targets.setdefault(member['pid'], member)
+        return list(targets.values())
+
+    live = _live_targets()
+    if not live:
+        return True, 'Original writer process group already exited'
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for proc in live:
+            with suppress(OSError, ValueError):
+                notify_identity(proc, sig)
+        deadline = time.monotonic() + (grace_seconds if sig == signal.SIGTERM else 1.0)
+        while time.monotonic() < deadline:
+            live = _live_targets()
+            if not live:
+                return True, 'Original writer process group terminated and confirmed exited'
+            time.sleep(0.05)
+        live = _live_targets()
+        if not live:
+            return True, 'Original writer process group terminated and confirmed exited'
+    pids = ', '.join(str(proc['pid']) for proc in live[:8])
+    return False, f'Original writer process(es) still alive after SIGKILL: {pids}'
+
+
 def run(argv: list[str], cwd: Path, output: Path, timeout: float | None, stdin: str = "",
         env: dict | None = None, *, supervised: bool = False, lock_fd: int | None = None,
         command_record: Path | None = None, stop_requested: Callable[[], bool] | None = None,
@@ -501,7 +614,8 @@ def run(argv: list[str], cwd: Path, output: Path, timeout: float | None, stdin: 
         payload_executable: tuple[int, int] | None = None,
         on_supervised_stop: Callable[[int], None] | None = None,
         stdio_exchange: Callable | None = None, inactivity_timeout: float | None = None,
-        stream_observer: Any = None, poll_progress: Callable[[], float | None] | None = None) -> dict:
+        stream_observer: Any = None, poll_progress: Callable[[], float | None] | None = None,
+        record_leader: bool = False) -> dict:
     if inactivity_timeout is not None and (type(inactivity_timeout) not in (int, float)
             or not math.isfinite(inactivity_timeout) or inactivity_timeout <= 0):
         raise ValueError("Process inactivity timeout must be finite and positive")
@@ -599,6 +713,11 @@ def run(argv: list[str], cwd: Path, output: Path, timeout: float | None, stdin: 
                             leader_stamp = _process_stamp(process.pid)
                         except (OSError, IndexError, ValueError):
                             leader_stamp = None
+                    if record_leader and leader_stamp is not None:
+                        _write_lifecycle_record(output, 'process-leader.json', {
+                            'schema_version': 1, 'kind': 'unsupervised-process-leader',
+                            'leader': leader_stamp, 'pgid': process.pid,
+                        })
                 if tailer is not None:
                     _notify_observer(stream_observer, "on_launch")
                 if on_start is not None and payload_executable is None:
@@ -671,6 +790,12 @@ def run(argv: list[str], cwd: Path, output: Path, timeout: float | None, stdin: 
                                     if stream is not None:
                                         with suppress(OSError):
                                             stream.close()
+                        if record_leader and not supervised and sys.platform == 'linux' and leader_stamp is not None:
+                            with suppress(OSError):
+                                _write_lifecycle_record(output, 'process-exited.json', {
+                                    'schema_version': 1, 'kind': 'unsupervised-process-exited',
+                                    'leader': leader_stamp, 'pgid': process.pid, 'returncode': process.returncode,
+                                })
                 finally:
                     if supervised:
                         grace = (

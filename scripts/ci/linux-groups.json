@@ -83,6 +83,7 @@
       "tests/test_handoff.py",
       "tests/test_project_issues.py",
       "tests/test_presets.py",
+      "tests/test_stage2_workspace_loop.py",
       "tests/test_state_backups.py"
     ]
   ]

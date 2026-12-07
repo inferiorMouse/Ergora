@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import stat
+import sys
 import time
 from collections.abc import Callable
 from contextlib import suppress
@@ -1024,6 +1025,8 @@ def _invoke_body(
     run_kwargs.update((key, value) for key, value in optional.items() if value is not None)
     if observe_direct_child_start:
         run_kwargs["observe_direct_child_start"] = True
+    if mode == "workspace-task-mcp" and not supervised and sys.platform == "linux":
+        run_kwargs["record_leader"] = True
     policy_stop = False
 
     def stop_disallowed_tool_activity() -> bool:
