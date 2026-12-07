@@ -289,7 +289,7 @@ Run `ergora workflow presets` to retrieve the exact roots and versions in your i
 | `training-flow-map` | `ergora-training-flow-map@1.1.5` | Map complete training source and configuration through `root/map`. [Getting Started](../../getting-started.md) |
 | `evidence-report` | `ergora-evidence-report@1.0.6` | Author engineering, research, or experiment reports from original materials through `root/author`. [Evidence reports](../../review/evidence-reports.md) |
 | `optimization-report` | `ergora-optimization-report@1.0.4` | Report original baselines, candidates, measurements, and decisions through `root/author`. [Optimization reports](../../review/evidence-reports.md) |
-| `template-forge` | `ergora-template-forge@1.0.4` | Propose one template change and audit it against the original task. [Template authoring](../../delivery/bundled-presets.md) |
+| `template-forge` | `ergora-template-forge@2.0.0` | Closed-loop Stage-2 template authoring, validation, and empirical adversarial stress-testing. [Template authoring](../../delivery/bundled-presets.md) |
 
 ```bash
 ergora workflow presets

@@ -7846,13 +7846,30 @@ def test_repo_view_packet_head_config_and_cli(tmp_path, capsys):
         engine.start_run(state, raw_config={**selected, "project": "other"}, options=engine.StartOptions(review_packet=directory))
 
 
-@pytest.mark.parametrize("preset", ["training-flow-map", "template-forge", "evidence-report", "optimization-report"])
+@pytest.mark.parametrize("preset", ["training-flow-map", "evidence-report", "optimization-report"])
 def test_bundled_proposal_coverage(tmp_path, preset):
     state, _ = _make_project(tmp_path)
     run = engine.start_run(state, raw_config={"project": "demo-proj", "workflow": preset, "goal": "Classify leaves"},
                            options=engine.StartOptions(auto_advance=False))
     admission = run["admission"]
     assert admission["coverage"]["coverage_status"] == "proposal-leaves"
+    assert admission["coverage"]["declared_leaves"] == [leaf["path"] for leaf in run["leaves"]]
+    assert not any(row["code"] == "workflow_coverage_unclassified" for row in admission["diagnostics"])
+
+
+@pytest.mark.parametrize(
+    ("preset", "expected_status"),
+    [("template-forge", "workspace-loop"), ("training-optimization-loop", "optimization-loop")],
+)
+def test_bundled_workspace_loop_coverage(tmp_path, preset, expected_status):
+    state, repo = _make_project(tmp_path)
+    run = engine.start_run(
+        state,
+        raw_config={"project": "demo-proj", "workflow": preset, "goal": "Classify workspace leaves", "workspace_dir": str(repo)},
+        options=engine.StartOptions(auto_advance=False),
+    )
+    admission = run["admission"]
+    assert admission["coverage"]["coverage_status"] == expected_status
     assert admission["coverage"]["declared_leaves"] == [leaf["path"] for leaf in run["leaves"]]
     assert not any(row["code"] == "workflow_coverage_unclassified" for row in admission["diagnostics"])
 
@@ -7898,7 +7915,7 @@ def test_selective_revision_requires_fresh_feedback(tmp_path):
 
 
 def test_review_only_workflow_does_not_auto_loop_even_with_higher_max_rounds(tmp_path):
-    state, _ = _make_project(tmp_path)
+    state, repo = _make_project(tmp_path)
     calls: list[tuple[int, str]] = []
 
     def review(attempt):
@@ -7937,6 +7954,7 @@ def test_review_only_workflow_does_not_auto_loop_even_with_higher_max_rounds(tmp
         raw_config={
             "project": "demo-proj",
             "workflow": "template-forge",
+            "workspace_dir": str(repo),
             "goal": "Revise_from pointing only at reviewer should not auto-loop",
             "auto_accept": True,
             "loop": {"revise_from": "root/adversarial-stress-auditor"},
@@ -7953,7 +7971,7 @@ def test_review_only_workflow_does_not_auto_loop_even_with_higher_max_rounds(tmp
 def test_independent_reviewer_revision_guards_for_author_and_reviewer(tmp_path):
     from ergora.autopilot import _dispatch
 
-    state, _ = _make_project(tmp_path)
+    state, repo = _make_project(tmp_path)
     seen_tasks: dict[tuple[int, str], str] = {}
 
     def runner(attempt):
@@ -7966,8 +7984,8 @@ def test_independent_reviewer_revision_guards_for_author_and_reviewer(tmp_path):
 
     run = engine.start_run(
         state,
-        raw_config={"project": "demo-proj", "workflow": "template-forge", "goal": "Harden loop",
-                    "auto_accept": True, "budget": {"max_rounds": 2}},
+        raw_config={"project": "demo-proj", "workflow": "template-forge", "workspace_dir": str(repo),
+                    "goal": "Harden loop", "auto_accept": True, "budget": {"max_rounds": 2}},
         options=engine.StartOptions(leaf_runner=runner),
     )
     assert run["status"] == "completed" and run["round"] == 2
@@ -8096,9 +8114,9 @@ def test_auto_accept_matrix_for_reviewerless_and_reviewed_workflows(tmp_path):
 def test_reviewer_rejection_feedback_includes_bounded_excerpt_and_receipt_ref(tmp_path):
     from ergora.autopilot import _checkpoints, _dispatch
 
-    state, _ = _make_project(tmp_path)
+    state, repo = _make_project(tmp_path)
     seen_tasks: dict[tuple[int, str], str] = {}
-    detailed_finding = "BLOCKER: src/core.py:42 leaks state across rounds.\n" + ("evidence-line\n" * 400)
+    detailed_finding = "BLOCKER: src/core.py:42 leaks state across rounds.\n" + ("evidence-line\n" * 1000)
 
     def runner(attempt):
         seen_tasks[(attempt["round"], attempt["leaf"]["path"])] = attempt["task_text"]
@@ -8120,6 +8138,7 @@ def test_reviewer_rejection_feedback_includes_bounded_excerpt_and_receipt_ref(tm
         raw_config={
             "project": "demo-proj",
             "workflow": "template-forge",
+            "workspace_dir": str(repo),
             "goal": "Carry concrete findings into revision round",
             "auto_accept": True,
             "budget": {"max_rounds": 2},

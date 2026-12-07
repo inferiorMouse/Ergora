@@ -517,8 +517,8 @@ def _end_failed_round(ctx, run, reason):
     return _store.save_run_state(ctx.run_dir, run)
 
 
-_MAX_REVIEWER_FEEDBACK_EXCERPT_CHARS = 4_096
-_MAX_TOTAL_REVIEWER_FEEDBACK_CHARS = 8_192
+_MAX_REVIEWER_FEEDBACK_EXCERPT_CHARS = 8_000
+_MAX_TOTAL_REVIEWER_FEEDBACK_CHARS = 16_384
 
 
 def _verified_reviewer_excerpt(ctx: ExecContext, run: dict[str, Any], leaf: dict[str, Any]) -> str | None:

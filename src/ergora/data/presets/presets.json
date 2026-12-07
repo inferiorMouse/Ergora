@@ -1445,8 +1445,9 @@
       "bundle_sha256": "0682b1287388aae5099dcdd185c1744acdce1269cb4414d549305abe737687c1"
     },
     "template-forge": {
-      "description": "Read-only template proposals with a required adversarial audit of the failure and clean control.",
-      "runtime": "proposal-leaves",
+      "revise_from": "root/author-and-pack",
+      "description": "Closed-loop Stage-2 template authoring, validation, and empirical adversarial stress-testing with an independent read-only auditor.",
+      "runtime": "workspace-loop",
       "root": "ergora-template-forge",
       "agents": [
         "ergora-template-author",
@@ -1455,7 +1456,7 @@
       "workflows": [
         "ergora-template-forge"
       ],
-      "bundle_sha256": "18fa48aa3ad8045119ac6e422c5df4a8638fa9f1400b208135415d518a9d889a"
+      "bundle_sha256": "15e5f1a55dee0c68070c2743fd5b89dca5188e26991d6447f63353a295daad8a"
     },
     "training-optimization-loop": {
       "revise_from": "root/execute",

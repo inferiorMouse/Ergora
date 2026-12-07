@@ -1,20 +1,20 @@
 {
   "schema_version": 1,
   "id": "ergora-template-forge",
-  "version": "1.0.4",
-  "description": "Read-only template authoring with a required adversarial review.",
+  "version": "2.0.0",
+  "description": "Closed-loop Stage-2 template authoring, validation, and empirical adversarial stress-testing with an independent read-only auditor.",
   "resources": [
     {
       "id": "ergora-template-forge-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "05faed12861326e0a92902c8533ccdfbdf188f9e84b5a07f4375ea42e996c42e"
+      "sha256": "569619ca4e684aeea10be52646fab8b74de6e4778e50ed5a537ac809d55a5810"
     },
     {
       "id": "ergora-template-forge-skill",
       "kind": "skill",
       "path": "skills/ergora-template-forge",
-      "digest": "d91e0d8eff2dba1dd736e4ddadabc80e28caf82b98771b2673389e8c839d506d"
+      "digest": "a18d18a7514b4abdbd088f121fabbee81227288b61d6eabf70c9f1b156a983e6"
     }
   ],
   "permissions": {
@@ -22,15 +22,17 @@
       "workspace",
       "definitions"
     ],
-    "write": [],
-    "shell": false,
+    "write": [
+      "workspace"
+    ],
+    "shell": true,
     "network": []
   },
   "limits": {
-    "depth": 2,
-    "instances": 3,
+    "depth": 4,
+    "instances": 16,
     "concurrency": 1,
-    "material_bytes": 24000
+    "material_bytes": 262144
   },
   "inputs": [
     "task"
@@ -51,8 +53,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-template-author",
-        "version": "1.0.2",
-        "digest": "61c427dc3320428cb36adb43c12c1ebdd15e60e0ba1020402dfa2e4e9e62ae96"
+        "version": "2.0.0",
+        "digest": "9326d6d9b9ebb130577a90464004cd809f993f699b71da4060f00f9d7b1bffcc"
       },
       "role": "implementer",
       "depends_on": [],
@@ -66,8 +68,10 @@
           "workspace",
           "definitions"
         ],
-        "write": [],
-        "shell": false,
+        "write": [
+          "workspace"
+        ],
+        "shell": true,
         "network": []
       }
     },
@@ -76,8 +80,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-template-stress-auditor",
-        "version": "1.0.4",
-        "digest": "1ff132e1f9c66d73f9b5401f0c4d327b83f23929a6d82b1ec742285b288b7067"
+        "version": "2.0.0",
+        "digest": "632645ab5c5b00cd9ec357001e1b40f636cae337ae072bbd5fd9284748c7ae7d"
       },
       "role": "reviewer",
       "review_requirement": "required",

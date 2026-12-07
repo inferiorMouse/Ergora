@@ -848,3 +848,70 @@ def test_unborn_repo_first_commit_diff_and_multibyte_utf8_boundary_receipt(tmp_p
         expected_artifact_sha256=artifact["sha256"],
     )
     assert loaded_receipt == receipt and loaded_artifact == artifact
+
+
+def test_workspace_capture_freezes_readonly_repo_view_for_downstream_reviewer(tmp_path: Path) -> None:
+    """Downstream read-only reviewers automatically get repo_view at round_end_head for untouched-file grep."""
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    (repo / "untouched_owner.py").write_text("def canonical_resolver(x):\n    return x * 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "untouched_owner.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "add canonical resolver"], cwd=repo, check=True)
+    _register_project(state, repo)
+
+    def runner(req: dict[str, Any]) -> dict[str, Any]:
+        if req["leaf"]["path"] == "root/author-and-pack":
+            ws = req["workspace_dir"]
+            (ws / "forked_caller.py").write_text("def duplicate_resolver(x):\n    return x * 2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "forked_caller.py"], cwd=ws, check=True)
+            subprocess.run(["git", "commit", "-qm", "add caller"], cwd=ws, check=True)
+            return {"status": "succeeded", "summary": "Committed caller", "response": "done"}
+        return {"status": "succeeded", "summary": "Audited", "verdict": "approve", "response": "ok"}
+
+    run = engine.start_run(
+        state,
+        raw_config={
+            "schema_version": 1,
+            "project": "demo",
+            "workflow": "template-forge",
+            "goal": "Author template",
+            "workspace_dir": str(repo),
+            "auto_accept": True,
+        },
+        options=engine.StartOptions(leaf_runner=runner),
+    )
+    assert run["status"] == "completed"
+    run_dir = _store.run_dir(state, run["run_id"])
+    artifact = run["node_states"]["root/author-and-pack"]["workspace_artifact"]
+    auditor_leaf = next(item for item in run["leaves"] if item["path"] == "root/adversarial-stress-auditor")
+    external, repo_view = _store.leaf_read_grants(
+        run_dir, run, auditor_leaf, extra_grants=(None, [artifact]), verify=True,
+    )
+    assert external is not None and artifact["uri"] in external
+    assert repo_view is not None
+    assert repo_view["commit"] == _workspace.git_head(repo)
+    assert "untouched_owner.py" in repo_view["files"]
+    assert "forked_caller.py" in repo_view["files"]
+    auditor_input_dir = tmp_path / "auditor.input"
+    workflow_definitions.prepare_input_from_manifest(
+        run_dir / "manifest",
+        auditor_leaf["path"],
+        b"Audit committed change",
+        auditor_input_dir,
+        65_536,
+    )
+    auditor_input = workflow_definitions.inspect_input(auditor_input_dir, material=True)
+    scope_path = tmp_path / "auditor.scope.json"
+    frozen = mcp.freeze(
+        auditor_input,
+        "1" * 32,
+        scope_path,
+        external_artifacts=external,
+        repo_view=repo_view,
+    )
+    view = mcp.ResourceView.load(scope_path, frozen["sha256"])
+    hits = view.grep("canonical_resolver")["hits"]
+    assert any(hit["uri"] == "repo/untouched_owner.py" for hit in hits)
+    assert any(hit["uri"] == "repo/forked_caller.py" for hit in view.grep("duplicate_resolver")["hits"])
+

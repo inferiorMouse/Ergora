@@ -656,7 +656,7 @@ def test_composition_input_project_bindings_and_provider_switch_audit(tmp_path, 
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity headless invocation requires Linux")
-@pytest.mark.parametrize("preset", ["engineering-review", "template-forge"])
+@pytest.mark.parametrize("preset", ["engineering-review", "training-optimization"])
 def test_standalone_graph_supports_leaf_overrides(tmp_path, monkeypatch, preset):
     state, _ = _init_project(tmp_path)
     installed = workflows.install_preset(state, preset)
@@ -672,7 +672,10 @@ def test_standalone_graph_supports_leaf_overrides(tmp_path, monkeypatch, preset)
     def fake_run(argv, cwd, output, *_args, **_kwargs):
         dispatched.append((argv[0], list(argv)))
         output.mkdir()
-        payload = {"summary": "Review ok", "artifacts": {"response": "Verified"}, "decision": "approve"}
+        is_reviewer = any("gemini-2.5-pro" in str(tok) for tok in argv) or preset == "engineering-review"
+        payload: dict = {"summary": "Review ok", "artifacts": {"response": "Verified"}}
+        if is_reviewer:
+            payload["decision"] = "approve"
         if argv[0] == "agy":
             lines = [
                 {"event": "init", "conversation_id": "g-1", "init": {"cwd": str(cwd.resolve())}},
@@ -727,13 +730,12 @@ def test_standalone_graph_supports_leaf_overrides(tmp_path, monkeypatch, preset)
     assert programs == {"agy", "claude"}
     inspected = graphs.inspect_graph(state, "demo", tmp_path / "graph-run", manifest["digest"])
     assert inspected["graph_receipt"]["status"] == "succeeded"
-    if preset == "template-forge":
-        assert (claude_leaf, gemini_leaf) == ("root/author-and-pack", "root/adversarial-stress-auditor")
-        outputs = receipt["outputs"]
-        assert json.loads(outputs["proposal"]["artifacts"]["response"]) == {"action": "reuse"}
-        assert outputs["result"]["decision"] == "approve"
-        audit_task = json.loads((tmp_path / "graph-run" / "input-2" / "task.txt").read_bytes())
-        assert audit_task == {"task": {"summary": "Audit change"}, "proposal": outputs["proposal"]}
+    if preset == "training-optimization":
+        assert claude_leaf == "root/probe/inventory"
+        assert any(
+            item["instance"] == "root/measurement/review" and item["status"] == "succeeded"
+            for item in receipt["leaves"]
+        )
 
     # TA-B3: invalid override container & unknown tool raise ValueError cleanly (never KeyError)
     with pytest.raises(ValueError, match="JSON object"):

@@ -1271,7 +1271,11 @@ export function definitionsView(render) {
     panel("内置领域组合", "导入版本化定义以供后续选择；执行时另行确认项目授权与后端能力。后端工具的安装和认证在工具绑定中处理。",
       table(["组合", "支持范围", "操作"], library.presets.map((item) => [
         node("div", {}, node("strong", {}, item.id), node("p", {}, item.description)),
-        item.runtime === "review-leaves" ? "静态组合与只读审查叶" : "静态组合与只读提案叶",
+        item.runtime === "review-leaves"
+          ? "静态组合与只读审查叶"
+          : (item.runtime === "optimization-loop" || item.runtime === "workspace-loop")
+            ? "受控工作区闭环与只读审查叶"
+            : "静态组合与只读提案叶",
         button(library.installing === item.id ? "正在导入…" : `导入 ${item.id}`, () => installPreset(item.id, render),
           "secondary", { disabled: Boolean(library.installing) }),
       ])),

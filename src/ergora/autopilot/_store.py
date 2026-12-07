@@ -1011,6 +1011,42 @@ def verify_workspace_artifact_grants(
     return resources
 
 
+def _workspace_artifact_repo_view(
+    directory: Path,
+    workspace_artifacts: list[dict[str, Any]] | None,
+    *,
+    verify: bool = False,
+) -> dict[str, Any] | None:
+    if not workspace_artifacts:
+        return None
+    for item in reversed(workspace_artifacts):
+        run_id = item.get("run_id")
+        if not isinstance(run_id, str) or RUN_ID_RE.fullmatch(run_id) is None:
+            continue
+        sidecar = directory / "artifacts" / "workspace" / f"ws-{run_id}.receipt.json"
+        if not sidecar.is_file():
+            continue
+        doc = decode_record(read_regular_bytes(sidecar, max_bytes=256 * 1024, reject_symlink_ancestors=True))
+        ref = doc.get("receipt", {}).get("workspace_repo_view") if isinstance(doc, dict) else None
+        if not isinstance(ref, dict):
+            continue
+        commit = ref.get("commit")
+        sha = ref.get("sha256")
+        if not isinstance(commit, str) or re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", commit) is None:
+            raise ValueError("Workspace repository view commit is malformed")
+        if not isinstance(sha, str) or re.fullmatch(r"[a-f0-9]{64}", sha) is None:
+            raise ValueError("Workspace repository view digest is malformed")
+        meta = directory / "artifacts" / "workspace-repo" / f"{commit}.json"
+        view = decode_record(read_regular_bytes(meta, max_bytes=2 << 20, reject_symlink_ancestors=True))
+        expected_root = str(directory / "artifacts" / "workspace-repo" / commit)
+        if view["root"] != expected_root or {"commit": view["commit"], "sha256": canonical_sha256(view)} != ref:
+            raise ValueError("Workspace repository view differs from its original capture")
+        if verify:
+            task_mcp.verify_repo_materialization(view)
+        return view
+    return None
+
+
 def leaf_read_grants(
     directory: Path,
     run: dict,
@@ -1039,6 +1075,8 @@ def leaf_read_grants(
         if (view["root"] != str(directory / "artifacts/repo")
                 or context["repo_view"] != {"commit": view["commit"], "sha256": canonical_sha256(view)}):
             raise ValueError("Repository view differs from its original grant")
+    elif "workspace" in leaf["permissions"]["read"] and workspace_artifacts and leaf.get("readonly_safe"):
+        view = _workspace_artifact_repo_view(directory, workspace_artifacts, verify=verify)
     return external or None, view
 
 

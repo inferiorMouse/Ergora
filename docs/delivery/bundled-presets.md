@@ -2,13 +2,13 @@
 
 English · [简体中文](../zh-CN/delivery/bundled-presets.md) · [Current plan](../PLAN.md)
 
-The six presets cover specialist training optimization, orthogonal engineering review, training flow mapping, evidence reporting, optimization reporting and template authoring.
+The bundled presets cover specialist training optimization, closed-loop Stage-2 training optimization, orthogonal engineering review, training flow mapping, evidence reporting, optimization reporting and Stage-2 template authoring.
 
 ## Current source
 
-Install `template-forge` with `ergora workflow install-preset template-forge`. Supply the caller's task, the exact incumbent or catalog identity, and examples of a defect and its clean control. The read-only author returns a bounded JSON string in `proposal.artifacts.response`. The required auditor receives the original task and complete proposal. Its native decision is available in `result.decision`. The external evaluator owns grading and promotion.
+Install `template-forge` with `ergora workflow install-preset template-forge`. Grant a clean git workspace (`--workspace-dir`), supply the caller's task and SOTA/domain references, and run the closed loop (`revise_from: root/author-and-pack`). The workspace author (`ergora-template-author@2.0.0`, `workspace-task-mcp`) researches, writes files directly, runs `sync_presets.py` and tests, and executes real adversarial defect + clean-control pair checks in isolated scratch outside git. The required read-only auditor (`ergora-template-stress-auditor@2.0.0`, `task-mcp`) verifies the host-captured `workspace/ws-*.md` receipt, git diff, sync/test outputs, and empirical stress-test results before returning `result.decision`. The external evaluator owns final grading and promotion.
 
-The current root `ergora-template-forge@1.0.4` carries the shared method at `skills/ergora-template-forge/SKILL.md`. On version 1.0.0, offline checks patched this file and `instructions.md` separately in scratch, preserving both agent digests, the review requirement and the read-only grants. The static prompts measured 3,459 bytes for the author and 3,980 bytes for the auditor. Live model quality and promotion require separate evaluation on the frozen suite.
+The current root `ergora-template-forge@2.0.0` carries the shared method at `skills/ergora-template-forge/SKILL.md` with a 262,144-byte material budget and `workspace-loop` runtime defaults. Live model quality and promotion require separate evaluation on the frozen suite.
 
 All 144 source tests in the preset, model switching, architecture boundary and repository governance suites passed. Two consecutive preset installs from a locally built wheel reproduced the source closure digest.
 

@@ -287,6 +287,8 @@ def _preset_budget_kind(item: dict[str, Any]) -> str:
         return "review-leaves"
     if item.get("runtime") == "optimization-loop":
         return "optimization-loop"
+    if item.get("runtime") == "workspace-loop":
+        return "workspace-loop"
     coverage = item.get("coverage")
     if isinstance(coverage, dict) and coverage.get("kind") == "specialist-fanout":
         return "specialist-fanout"
@@ -308,6 +310,10 @@ def _workflow_defaults(kind: str) -> dict[str, int | None]:
     if kind == "optimization-loop":
         return {"wall_seconds": 14_400, "max_rounds": 12,
                 "leaf_timeout_seconds": 3600,
+                "inactivity_timeout_seconds": DEFAULT_INACTIVITY_TIMEOUT_SECONDS}
+    if kind == "workspace-loop":
+        return {"wall_seconds": 7_200, "max_rounds": 6,
+                "leaf_timeout_seconds": 1800,
                 "inactivity_timeout_seconds": DEFAULT_INACTIVITY_TIMEOUT_SECONDS}
     if kind == "specialist-fanout":
         return {"wall_seconds": SPECIALIST_DEFAULT_WALL_SECONDS, "max_rounds": DEFAULT_MAX_ROUNDS,

@@ -30,7 +30,7 @@ _PRESET_BUNDLE_DIGESTS = {
     'training-flow-map': '4e41f04259b16ed0a797fc352cab17c853c199c53dd1620f374983923a3b9cb1',
     'evidence-report': '6eb8207c8a691147f95ed004db4fbc3b929928c83a474a422b27a0c86414f085',
     'optimization-report': '1bbf9a2b149b455acdb3d2c9ba4bd0e3f8f2cc62c38af3116db865932e416e9c',
-    'template-forge': '18fa48aa3ad8045119ac6e422c5df4a8638fa9f1400b208135415d518a9d889a',
+    'template-forge': '15e5f1a55dee0c68070c2743fd5b89dca5188e26991d6447f63353a295daad8a',
     'training-optimization-loop': 'a47d02f912965de81d4cb26693970bf35e13387885a02981f7e294f417af6487',
 }
 _HISTORICAL_COVERAGE_SHA256 = '47d15f6f3c2f9b0d86700e2b202121bc00e907d556d2308cf2b5a5b14a73d502'
@@ -430,22 +430,23 @@ def template_forge(tmp_path):
     return state, recipe, manifest
 
 
-def test_template_forge_freezes_one_root_method_and_two_readonly_leaves(template_forge):
+def test_template_forge_freezes_one_root_method_and_stage2_workspace_loop(template_forge):
     state, recipe, manifest = template_forge
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('proposal-leaves', _FORGE_ROOT, '1.0.4')
+    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', _FORGE_ROOT, '2.0.0')
+    assert workflows.presets_by_id()['template-forge']['revise_from'] == 'root/author-and-pack'
     assert recipe['workflows'] == [root]
     shared = _PRESETS_ROOT / 'skills' / _FORGE_ROOT
     raw = (shared / 'SKILL.md').read_bytes()
     assert skills.metadata(shared)['name'] == _FORGE_ROOT
-    assert len(raw) <= 2048 and raw.startswith(b'---\n') and raw.endswith(b'\n') and b'\r' not in raw
+    assert len(raw) <= 4500 and raw.startswith(b'---\n') and raw.endswith(b'\n') and b'\r' not in raw
     sections = raw.decode('utf-8').split('\n## ')[1:]
     assert 3 <= len(sections) <= 4
     assert len({section.splitlines()[0] for section in sections}) == len(sections)
     assert all(section.partition('\n')[2].strip() for section in sections)
     method_text = raw.decode('utf-8')
-    assert 'compare one producer at matched budget' in method_text
-    assert 'applicable real-repo protocol' in method_text
+    assert 'workspace-task-mcp' in method_text
+    assert 'adversarial pair experiment' in method_text
     assert 'scoped task evidence or versioned case notes' in method_text
 
     bundle = workflows.get(state, root['id'], root['version'])
@@ -468,13 +469,17 @@ def test_template_forge_freezes_one_root_method_and_two_readonly_leaves(template
     assert audit['inputs'] == {'task': {'fields': {'task': task, 'proposal': proposal}}}
     assert recipe['agents'] == [author['ref'], audit['ref']]
     assert author['ref']['digest'] != audit['ref']['digest']
-    assert workflow['permissions'] == {'read': ['workspace', 'definitions'], 'write': [], 'shell': False, 'network': []}
+    ws_perms = {'read': ['workspace', 'definitions'], 'write': ['workspace'], 'shell': True, 'network': []}
+    ro_perms = {'read': ['workspace', 'definitions'], 'write': [], 'shell': False, 'network': []}
+    assert workflow['permissions'] == ws_perms
+    assert author['permissions'] == ws_perms
+    assert audit['permissions'] == ro_perms
+    assert bundle['definition']['limits']['material_bytes'] == 262144
     for leaf, agent_id, expected_ver in (
-        (author, 'ergora-template-author', '1.0.2'),
-        (audit, 'ergora-template-stress-auditor', '1.0.4'),
+        (author, 'ergora-template-author', '2.0.0'),
+        (audit, 'ergora-template-stress-auditor', '2.0.0'),
     ):
         assert (leaf['ref']['id'], leaf['ref']['version']) == (agent_id, expected_ver)
-        assert leaf['permissions'] == workflow['permissions']
         method, = (r for r in leaf['resources'] if r['kind'] == 'skill')
         origin, = method['sources']
         assert origin['instance'] == 'root' and origin['definition'] == root
@@ -486,15 +491,13 @@ def test_template_forge_compiles_scoped_ports_and_delivers_the_method(template_f
     _, _, manifest = template_forge
     checked = workflows.inspect_manifest(manifest, material=True)
     path = 'root/' + node
-    task = {'caller': 'Review a definition with an attachment-only rule.'}
-    # Fill the complete author response allowance, including JSON escaping at fan-in.
-    response = json.dumps({'change': '"' * 2041})
-    assert len(response.encode()) == 4096
-    author_result = {'summary': 'Inline the decisive rule.', 'artifacts': {'response': response}}
+    task = {'caller': 'Author and empirically stress-test a Stage-2 workflow preset.'}
+    response = json.dumps({'git_head': 'a' * 40, 'summary': 'Synced and stress-tested.'})
+    author_result = {'summary': 'Materialized and verified template.', 'artifacts': {'response': response}}
     port = task if node == _AUTHOR else {'task': task, 'proposal': author_result}
     payload = json.dumps(port, separators=(',', ':')).encode()
     graph = checked['composition']
-    _, prompt = workflows.compile_input(graph, path, payload, 16_384, input_origin='workflow-port', leaf_scope_note=True)
+    _, prompt = workflows.compile_input(graph, path, payload, 32_768, input_origin='workflow-port', leaf_scope_note=True)
     assert workflows.LEAF_SCOPE_NOTE.encode() in prompt and prompt.endswith(payload)
     with pytest.raises(workflows.PromptCapacityError, match='exceeds the input byte limit'):
         workflows.compile_input(graph, path, payload, len(prompt) - 1, input_origin='workflow-port', leaf_scope_note=True)
@@ -502,7 +505,7 @@ def test_template_forge_compiles_scoped_ports_and_delivers_the_method(template_f
     # A single selected leaf can consume the same supplied prerequisites without running a sibling.
     run_id = '1' * 32
     source = tmp_path / f'{run_id}.input'
-    workflows.prepare_input_from_manifest(manifest, path, payload, source, 16_384,
+    workflows.prepare_input_from_manifest(manifest, path, payload, source, 32_768,
                                           inventory_root=tmp_path, manifest_digest=checked['digest'])
     selected = workflows.inspect_input(source, material=True)
     raw = (_PRESETS_ROOT / _FORGE_METHOD).read_bytes()
@@ -511,7 +514,7 @@ def test_template_forge_compiles_scoped_ports_and_delivers_the_method(template_f
     scope = tmp_path / f'{run_id}.scope.json'
     frozen = mcp.freeze(selected, run_id, scope)
     view = mcp.ResourceView.load(scope, frozen['sha256'])
-    uri = f'definitions/workflow/{_FORGE_ROOT}/1.0.4/{_FORGE_METHOD}'
+    uri = f'definitions/workflow/{_FORGE_ROOT}/2.0.0/{_FORGE_METHOD}'
     assert view.read(uri)['content'].encode() == raw
     assert all(entry['inlined_in_prompt'] for entry in view.list()['files'])
 
@@ -548,7 +551,7 @@ def test_template_forge_rejects_auditor_bound_to_author_digest(tmp_path, preset_
     catalog_file.write_bytes(json.dumps(catalog).encode())
     with pytest.raises(ValueError, match='Definition reference digest mismatch: ergora-template-stress-auditor'):
         workflows.install_preset(state, 'template-forge')
-    assert workflows.library(state.root).lookup(_FORGE_ROOT, '1.0.4') is None
+    assert workflows.library(state.root).lookup(_FORGE_ROOT, '2.0.0') is None
 
 
 @pytest.mark.parametrize('target', ['instructions.md', _FORGE_METHOD])
@@ -566,7 +569,7 @@ def test_template_forge_observer_changes_only_selected_root_text(template_forge,
     )
     checked = workflows.inspect_manifest(Path(candidate['path']), material=True)
     ref = checked['manifest']['root']
-    assert ref['version'] == '1.0.5' and ref['digest'] != root['digest']
+    assert ref['version'] == '2.0.1' and ref['digest'] != root['digest']
     revised = workflows.library(scratch).get(ref['id'], ref['version'])
     assert revised['files'].keys() == original['files'].keys()
     assert {f for f in revised['files'] if revised['files'][f] != original['files'][f]} == {target, 'workflow.json'}

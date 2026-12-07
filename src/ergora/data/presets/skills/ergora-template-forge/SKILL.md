@@ -1,28 +1,32 @@
 ---
 name: ergora-template-forge
-description: Design or revise a workflow template when a caller needs a change to its outputs, method or wiring.
+description: Research, author, validate, and empirically stress-test a workflow template or Skill change in a granted workspace.
 ---
 
-## Scope and subtraction
+## Research, subtraction, and single-source wiring
 
-Trace the caller's input to its decision. Try deletion or a Skill edit first. Compose installed workflows and share resolvers. Each extra leaf must change a named decision for a named consumer.
+Read `Feedback & Revision Notes`, the caller's request, existing presets (`src/ergora/data/presets/presets.json`), shared Skills, and Stage-2 workspace/autopilot resolvers directly in the workspace before writing anything.
+Trace the caller's input to the decision that changes. Try deletion, a Skill edit, or composing installed workflows and shared resolvers first; never fork an existing execution core or config resolver.
+Compare candidate topologies at matched budget (`1-leaf` vs `2-leaf` vs `3-leaf`): every extra leaf must change a named downstream decision for a named consumer, and coupled workspace edits belong to one single-writer owner.
+Guard explicitly against known multi-agent failure modes: rigid static plans that cannot adapt to runtime probes, context asymmetry across leaves (e.g., an upstream read-only leaf blind to `workspace_dir`), and reviewer prose rubber-stamping.
 
-## Atomic proposal
+## Autonomy in execution, rigor in verification
 
-The author returns one unfenced JSON object encoded as a string in `artifacts.response`, at most 4,096 UTF-8 bytes.
+Grant execution leaves full workspace autonomy (`workspace-task-mcp`: `write: ["workspace"]`, `shell: true`, `network: []`) to read code, run probes/tests/bisect, iterate, and commit cleanly without mid-run approval cages or forced `text-only` fallbacks.
+Keep static leaf prompts compact (`<= 12,000` UTF-8 bytes) and high-density: put reusable principles in shared Skills and keep repo- or hardware-specific tactics out of generic Skills (attach them as scoped task evidence or versioned case notes).
+Pair mutable workspace leaves with a required read-only reviewer (`task-mcp`: `write: []`, `shell: false`, `review_requirement: "required"`) bound to host-captured `workspace/ws-*.md` receipts (`git_head`, clean status, full diff, raw test/probe outputs), and wire `revise_from` to the earliest mutable leaf.
+Enforce locking and scratch cleanup silently; reserve hard gates for irreversible effects (push/merge/publish), explicit `--workspace-dir`, digest-bound review receipts, and clean final acceptance.
 
-- Set `action` to `reuse`, `edit`, `new` or `no-change`.
-- Bind `base` to the incumbent ID, version and digest, or the exact catalog snapshot identity for a new definition.
-- In `change`, give one exact before/after patch or complete files for one atomic change (or the reused ID, or `no-change` reason). If the base is missing or the patch exceeds capacity, return `no-change` and name the gap.
-- In `alternative`, compare one producer at matched budget. Name the decision each extra leaf changes. Give coupled writes one owner.
-- In `pairs`, give at least one defective input and its clean sibling (trigger, failure, expected result), and name the applicable real-repo protocol.
+## Materialize, validate, and stress-test on real pairs
 
-## Delivery and ablation
+Implement the complete, atomic change directly inside the granted git workspace (presets, Skills, tests, and docs as needed) — never return truncated inline stubs or invented SHA-256 digests.
+Run `PYTHONPATH=src python3 scripts/dev/sync_presets.py --write` then `--check`, plus the affected test suites (`tests/test_presets.py`, `tests/test_autopilot.py`, `tests/test_stage2_workspace_loop.py`), lint/type checks, and public-repo hygiene checks.
+Before claiming done, run an empirical **adversarial pair experiment** in an isolated scratch directory outside git (never leaving scratch files in the repo):
+- **Defect case**: a realistic planted failure (e.g., forked helper, skipped real-caller test, anchoring decoy patched without RED repro, or dirty/failing tree) proving the template rejects and catches the defect.
+- **Clean control**: a minimal, well-verified clean sibling proving the template approves without false-blocking on style nits.
+State a concrete ablation prediction (how removing one leaf or Skill changes defect catch rate vs clean latency) and commit cleanly on the workspace branch with zero untracked junk.
 
-Give each rule one owner. Keep reusable method here; keep repo- or hardware-specific tactics out of generic Skills (attach them as scoped task evidence or versioned case notes). Grant leaves the read, query and probe tools their work needs. Enforce queuing and cleanup silently; reserve other hard gates for irreversible effects and clean final acceptance.
-Inline the minimum method for `text-only` and `task-mcp`. Keep static leaf prompts within 12,000 UTF-8 bytes and size successor inputs with predecessor results.
-Specify how to remove one section or leaf, reconnect its consumer, replay both siblings at matched budget, and predict what changes.
+## Evidence drop and independent stress audit
 
-## Independent grading
-
-Never grade or promote your own proposal. An independent owner freezes the external suite, runs ablate and verify, and decides promotion.
+Write concise, verbatim receipts into `$ERGORA_ROUND_EVIDENCE_DIR` (total `< 40 KB` so host capture stays untruncated): topology comparison, `sync_presets.py --check` output, `pytest` output, and raw defect-case + clean-control execution verdicts. Keep verbose logs outside git (e.g., `/tmp/...`).
+The independent auditor reads `workspace/ws-*.md` via `mcp_ergora_task_read` (plus `repo/`), never rubber-stamping author prose, and verifies: clean git commit, passing sync/test receipts, subtraction & anti-fork discipline, autonomy-vs-rigor boundaries, and actual defect-vs-clean experimental proof. Never grade or promote your own work.

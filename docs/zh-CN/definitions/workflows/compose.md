@@ -289,7 +289,7 @@ ergora workflow run my-project ./conditional-review-manifest --manifest-digest M
 | `training-flow-map` | `ergora-training-flow-map@1.1.5` | 对完整训练源码与配置绘制流图。调用 `root/map`。[上手示例](../../getting-started.md) |
 | `evidence-report` | `ergora-evidence-report@1.0.6` | 从原工程、实验或研究材料撰写报告。调用 `root/author`。[证据报告](../../review/evidence-reports.md) |
 | `optimization-report` | `ergora-optimization-report@1.0.4` | 从原基线、候选、测量与决策撰写优化报告。调用 `root/author`。[优化报告](../../review/evidence-reports.md) |
-| `template-forge` | `ergora-template-forge@1.0.4` | 提出一项模板变更，并根据原始任务审查提案。[模板编写](../../delivery/bundled-presets.md) |
+| `template-forge` | `ergora-template-forge@2.0.0` | Stage-2 闭环模板编写、同步验证与真实对抗压力测试。[模板编写](../../delivery/bundled-presets.md) |
 
 ```bash
 ergora workflow presets

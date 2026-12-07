@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ergora.agents import mcp as task_mcp
 from ergora.agents.backend_adapters.antigravity import cleanup_workspace_scratch_dir
 from ergora.definitions import workflows as workflow_definitions
 from ergora.evidence import agent_sources
@@ -28,11 +29,14 @@ from ergora.runtime import processes
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore
 from ergora.storage.assets import (
     canonical_json_bytes,
+    canonical_sha256,
     fixed_file,
     is_link,
     parse_json,
     pinned_directory,
+    read_regular_bytes,
     write_atomic_bytes,
+    write_immutable_record,
 )
 from ergora.storage.git import offline_git_command
 from ergora.storage.state import State, file_lock
@@ -731,6 +735,39 @@ def _format_capture_header(request: CaptureRequest, receipt: dict[str, Any]) -> 
     ])
 
 
+def _freeze_workspace_repo_view(
+    run_dir: Path,
+    workspace_dir: Path,
+    commit: str | None,
+) -> tuple[dict[str, str] | None, str | None]:
+    """Materialize a deduplicated read-only Git repo view at commit for downstream reviewers."""
+    if not isinstance(commit, str) or _HEX_HASH_RE.fullmatch(commit) is None:
+        return None, None
+    artifacts = run_dir / "artifacts"
+    _ensure_safe_dir(artifacts)
+    repo_root = artifacts / "workspace-repo"
+    _ensure_safe_dir(repo_root)
+    meta_path = repo_root / f"{commit}.json"
+    dest = repo_root / commit
+    if meta_path.exists():
+        try:
+            existing = parse_json(
+                read_regular_bytes(meta_path, max_bytes=2 << 20, reject_symlink_ancestors=True).decode("utf-8"),
+                "Workspace repository view",
+            )
+            if isinstance(existing, dict) and existing.get("commit") == commit and existing.get("root") == str(dest):
+                task_mcp.verify_repo_materialization(existing)
+                return {"commit": commit, "sha256": canonical_sha256(existing)}, None
+        except (OSError, ValueError):
+            pass
+    try:
+        view = task_mcp.materialize_repo_view(workspace_dir, commit, dest)
+        write_immutable_record(meta_path, view)
+    except (OSError, ValueError) as error:
+        return None, str(error)[:256]
+    return {"commit": view["commit"], "sha256": canonical_sha256(view)}, None
+
+
 def capture_round_evidence(
     run_dir: Path,
     workspace: Path,
@@ -825,6 +862,12 @@ def capture_round_evidence(
         dropped=dropped,
     )
     receipt["captured_evidence_files"] = inventory
+    _check_capture_controls(request.deadline, request.stop_requested)
+    ws_repo_view, ws_repo_skipped = _freeze_workspace_repo_view(run_dir, resolved_ws, end_head)
+    if ws_repo_view is not None:
+        receipt["workspace_repo_view"] = ws_repo_view
+    elif ws_repo_skipped is not None:
+        receipt["workspace_repo_view_skipped"] = ws_repo_skipped
     markdown = _format_capture_header(request, receipt) + "".join(body_sections) + "\n"
     _check_capture_controls(request.deadline, request.stop_requested)
     return _register_workspace_capture(run_dir, request, markdown, receipt)

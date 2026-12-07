@@ -1,13 +1,15 @@
 {
   "schema_version": 1,
   "id": "ergora-template-author",
-  "version": "1.0.2",
-  "description": "Propose one bounded template change for a caller.",
+  "version": "2.0.0",
+  "description": "Research, author, sync, test, and empirically stress-test one atomic workflow template or Skill change in a granted workspace.",
   "roles": [
     "implementer"
   ],
   "specialties": [
-    "template-authoring"
+    "template-authoring",
+    "workflow-architecture",
+    "agent-harness-design"
   ],
   "backend": {
     "tool": "antigravity-cli",
@@ -19,7 +21,7 @@
       "id": "ergora-template-author-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "e8c11237fa839f7a39ea85ed61655e90e4dd3edb4cdcef45dd1f2cf91129aba8"
+      "sha256": "1ea58885b7e9f0fff092b86d12ebb074f3118116f1827ceb8c5497ca215a82ec"
     }
   ],
   "invocation_minimum": {

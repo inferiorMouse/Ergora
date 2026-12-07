@@ -2,13 +2,13 @@
 
 [English](../../delivery/bundled-presets.md) · 简体中文 · [当前计划](../PLAN.md)
 
-六项预设涵盖训练优化专家组、正交工程审查、训练流程梳理、证据报告、优化报告和模板编写。
+内置预设涵盖训练优化专家组、Stage-2 闭环训练优化、正交工程审查、训练流程梳理、证据报告、优化报告以及 Stage-2 模板编写。
 
 ## 当前源码
 
-运行 `ergora workflow install-preset template-forge` 安装模板编写预设。提供调用方的任务、现有定义或目录快照的准确标识，以及一对缺陷样例和正常对照。只读编写节点将有大小上限的 JSON 字符串写入 `proposal.artifacts.response`。必需的审查节点接收原始任务与完整提案，通过 `result.decision` 返回审查决定。外部评估方负责评分与晋升。
+运行 `ergora workflow install-preset template-forge` 安装模板编写预设。授予干净的 Git 工作区（`--workspace-dir`），提供调用方任务与参考资料，即可启动闭环（`revise_from: root/author-and-pack`）。工作区编写节点（`ergora-template-author@2.0.0`，`workspace-task-mcp`）直接在工作区内调研、落盘、运行 `sync_presets.py` 与测试，并在 git 外的隔离目录执行缺陷用例与干净对照的真实对抗实验；必需的只读审查节点（`ergora-template-stress-auditor@2.0.0`，`task-mcp`）核验宿主捕获的 `workspace/ws-*.md` 回执、代码差异、同步/测试输出与对抗实测证据后返回 `result.decision`。外部评估方负责最终评分与晋升。
 
-当前根定义 `ergora-template-forge@1.0.4` 在 `skills/ergora-template-forge/SKILL.md` 中保存共享方法。1.0.0 版的离线检查在临时副本中分别修改了此文件和 `instructions.md`，两个智能体的摘要、必需审查和只读授权均保持一致。编写和审查节点的静态提示词分别为 3,459 和 3,980 字节。实际模型效果与晋升需使用冻结的评估集另行验证。
+当前根定义 `ergora-template-forge@2.0.0` 在 `skills/ergora-template-forge/SKILL.md` 中保存共享方法，采用 262,144 字节材料上限与 `workspace-loop` 运行时默认预算。实际模型效果与晋升需使用冻结的评估集另行验证。
 
 预设、模型切换、架构边界与仓库治理四组源码测试共 144 项，全部通过。从本地构建的 wheel 连续安装两次预设，所得依赖闭包摘要均与源码一致。
 

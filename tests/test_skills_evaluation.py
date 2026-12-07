@@ -1247,12 +1247,77 @@ def observer_run(tmp_path, monkeypatch, request, supported_headless_preflight):
             body["artifacts"] = {"response": json.dumps(response)}
         raw = json.dumps(body).encode()
         (output / "result.json").write_bytes(raw)
+        tool_steps: list[dict] = []
+        if isinstance(kwargs.get("task_mcp"), dict):
+            scope_path = output.with_name(output.name + ".scope.json")
+            preflight_path = output.with_name(output.name + ".mcp-preflight.jsonl")
+            audit_path = output.with_name(output.name + ".mcp-native.jsonl")
+            scope_raw = scope_path.read_bytes()
+            scope_sha = hashlib.sha256(scope_raw).hexdigest()
+            scope_doc = json.loads(scope_raw.decode("utf-8"))
+            audit_events = [json.loads(line) for line in preflight_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            pid = audit_events[0]["pid"]
+            closed_event = audit_events.pop()
+            if role == "reviewer":
+                from ergora.identity import canonical_sha256
+
+                repo_commit = (scope_doc.get("repo_view") or {}).get("commit")
+                out_text = '{"content":"ok"}'
+                out_sha = hashlib.sha256(out_text.encode("utf-8")).hexdigest()
+                for idx, (uri, meta) in enumerate((scope_doc.get("external_artifacts") or {}).items(), start=1):
+                    if uri.startswith("workspace/"):
+                        handle = meta["handle"]
+                        op = {
+                            "attempt": scope_doc["run_id"],
+                            "commit": repo_commit,
+                            "tool": "read",
+                            "success": True,
+                            "uri": uri,
+                            "offset": 0,
+                            "arguments_sha256": "0" * 64,
+                            "output_sha256": out_sha,
+                        }
+                        read_rec = {
+                            "kind": "external_artifact",
+                            "uri": uri,
+                            "sha256": handle["sha256"],
+                            "size": handle["size_bytes"],
+                            "offset": 0,
+                            "bytes": min(handle["size_bytes"], 4096),
+                            "slice_sha256": "2" * 64,
+                        }
+                        audit_events.append({
+                            "pid": pid,
+                            "method": "tools/call",
+                            "tool": "read",
+                            "success": True,
+                            "scope_sha256": scope_sha,
+                            "operation": op,
+                            "operation_sha256": canonical_sha256(op),
+                            "read": read_rec,
+                            "receipt_sha256": canonical_sha256(read_rec),
+                        })
+                        tool_steps.append({
+                            "event": "step_update",
+                            "step_update": {
+                                "conversation_id": "conv-observer",
+                                "step_index": idx,
+                                "state": "DONE",
+                                "step_type": "tool",
+                                "tool_name": "mcp_ergora_task_read",
+                                "tool_info": {"name": "mcp_ergora_task_read", "parameters": {"uri": uri}, "output": out_text},
+                            },
+                        })
+            audit_events.append(closed_event)
+            audit_path.write_bytes(b"".join(json.dumps(e).encode() + b"\n" for e in audit_events))
         if binding.get("tool") == "antigravity-cli":
             cid = "conv-observer"
             events = [
                 {"event": "init", "conversation_id": cid, "init": {"model": binding.get("model", "gemini-4-neon-xhigh")}},
+                *tool_steps,
                 {"event": "result", "conversation_id": cid, "result": {
-                    "conversation_id": cid, "model": binding.get("model", "gemini-4-neon-xhigh"),
+                    "conversation_id": cid, "status": "SUCCESS", "num_turns": 1,
+                    "model": binding.get("model", "gemini-4-neon-xhigh"),
                     "usage": {"input_tokens": 9000, "cache_read_tokens": 0, "output_tokens": 1000, "total_tokens": 10000},
                 }},
             ]
@@ -1291,6 +1356,8 @@ def observer_run(tmp_path, monkeypatch, request, supported_headless_preflight):
                       loop={"benchmark": grant, "metric": "rate", "comparison": "at_least", "target": 42,
                             "feedback_node": "root/measurement/review"})
         options = engine.StartOptions(allowed_tools=("job.local",), clock=itertools.count(1_000_000.0, 20.0).__next__)
+    if variant == "template-forge":
+        config["workspace_dir"] = str(repo)
     run = engine.start_run(state, raw_config=config, options=options)
     if run["status"] == "awaiting_acceptance":
         run = engine.decide_run(state, run["run_id"], "approve",
@@ -1744,8 +1811,42 @@ def _pair_replay_cases(spec, port, response):
 
 
 @pytest.mark.parametrize("observer_run", ["template-forge"], indirect=True)
-@pytest.mark.parametrize("port", ["proposal", "result"])
-def test_stock_template_forge_paired_replay(observer_run, port, monkeypatch, capsys):
+def test_workspace_template_forge_rejects_data_only_replay(observer_run, monkeypatch, capsys):
+    """Stage-2 workspace template-forge must refuse fake data-only replay outside a real workspace."""
+    state, run, digest, suite, cli = observer_run
+    spec = json.loads(suite.read_bytes())
+    response = json.dumps({"git_head": "a" * 40, "summary": "Materialized preset"})
+    cases, _ = _pair_replay_cases(spec, "proposal", response)
+    suite.write_text(json.dumps(spec))
+
+    def send(_endpoint, data):
+        if data["operation"] == "observe":
+            patch = {"path": "instructions.md", "before": "Closed-loop template engineering workflow:",
+                     "after": "Stage-2 closed-loop template engineering workflow:"}
+            return {"response": {"run": run["run_id"], "snapshot": digest, "patch": patch}, "tokens": 10}
+        return {"response": cases[0]["required"]["result"], "tokens": 10, "model_revision": data["model_revision"]}
+
+    monkeypatch.setattr(cli, "_observer_request", send)
+    assert cli.main(["--home", str(state.root), "run", "retrospective", "observe", "demo",
+                     "--run", run["run_id"], "--snapshot", digest, "--suite", str(suite),
+                     "--endpoint", "https://observer.invalid/test", "--wall-share", "1", "--cost-share", "1"]) == 0
+    observed = json.loads(capsys.readouterr().out)
+    assert observed["proposal"]
+    assert cli.main(["--home", str(state.root), "run", "retrospective", "verify", "demo",
+                     "--proposal", observed["proposal"], "--suite", str(suite)]) == 0
+    verified = json.loads(capsys.readouterr().out)
+    ledger, = state.root.rglob("observer-results.jsonl")
+    archive = verified["ablation"]
+    assert cli.main(["--home", str(state.root), "run", "retrospective", "ablate", "--suite", str(suite),
+                     "--archive", str(ledger.parent / archive["path"]),
+                     "--archive-sha256", archive["sha256"]]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert "capabilities outside data-only replay" in report["arms"]["baseline"]["error"]
+
+
+@pytest.mark.parametrize("observer_run", [None], indirect=True)
+@pytest.mark.parametrize("port", ["answer", "result"])
+def test_readonly_paired_replay_requires_producer_port(observer_run, port, monkeypatch, capsys):
     state, run, digest, suite, cli = observer_run
     spec = json.loads(suite.read_bytes())
     response = json.dumps({"action": "reuse", "base": digest, "change": "Use the installed template.",
@@ -1754,16 +1855,15 @@ def test_stock_template_forge_paired_replay(observer_run, port, monkeypatch, cap
     suite.write_text(json.dumps(spec))
 
     def send(_endpoint, data):
-        assert port == "proposal", "Reviewer-sourced quality reached inference"
+        assert port == "answer", "Reviewer-sourced quality reached inference"
         if data["operation"] == "observe":
-            patch = {"path": "instructions.md", "before": "Use the supplied task and frozen definitions.",
-                     "after": "Use the frozen definitions."}
+            patch = {"path": "instructions.md", "before": "Redundant rule.", "after": "Clear rule."}
             return {"response": {"run": run["run_id"], "snapshot": digest, "patch": patch}, "tokens": 10}
-        if data["instance"] == "root/author-and-pack":
+        if data["instance"] == "root/produce":
             result = {"summary": "intervene" if "-intervene" in data["prompt"] else "preserve",
                       "artifacts": {"response": response}}
         else:
-            assert data["instance"] == "root/adversarial-stress-auditor"
+            assert data["instance"] == "root/review"
             result = cases[0]["required"]["result"]
         return {"response": result, "tokens": 10, "model_revision": data["model_revision"]}
 
