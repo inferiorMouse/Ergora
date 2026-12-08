@@ -161,6 +161,8 @@ def _apply_start_overrides(config: dict[str, Any], options: StartOptions) -> dic
         merged["goal"] = options.goal
     if options.workspace_dir is not None:
         merged["workspace_dir"] = str(options.workspace_dir)
+    if options.acceptance_command is not None:
+        merged["acceptance_command"] = options.acceptance_command
     if options.mode is not None:
         merged.pop("mode_defaulted", None)
         merged["mode"] = options.mode
@@ -783,6 +785,11 @@ def _attach_workspace_admission(
     state: State, config: dict[str, Any], initial_context: dict[str, Any], admission: dict[str, Any],
 ) -> None:
     resolved = _admit_workspace_dir(state, config)
+    if config.get("acceptance_command") is not None:
+        if resolved is None:
+            raise ValueError("acceptance_command requires workspace_dir")
+        admission["acceptance_command"] = dict(config["acceptance_command"])
+        admission["acceptance_command_sha256"] = canonical_sha256(config["acceptance_command"])
     if resolved is not None:
         initial_context["workspace_baseline_head"] = _workspace.git_head(resolved)
         initial_context["workspace_identity"] = _workspace.workspace_identity(resolved)
@@ -1061,6 +1068,16 @@ def start_run(
             }
             write_immutable_record(run_dir / "timeout-policies.json", timeout_record)
             admission["resolved_timeouts_sha256"] = canonical_sha256(timeout_record)
+            if admission.get("workspace_dir") is not None or admission.get("acceptance_command") is not None:
+                acc_record = {
+                    "schema_version": 1,
+                    "run_id": run_id,
+                    "manifest_digest": checked["digest"],
+                    "workspace_dir": admission.get("workspace_dir"),
+                    "acceptance_command": admission.get("acceptance_command"),
+                }
+                write_immutable_record(run_dir / "acceptance-command.json", acc_record)
+                admission["acceptance_command_record_sha256"] = canonical_sha256(acc_record)
             workflow_meta = {"id": root_id, "version": root_version, "preset": preset_id}
             run = _build_initial_run_doc(
                 run_id,
@@ -1476,7 +1493,12 @@ def _record_stop_locked(state: State, run_dir: Path, run: dict, reason: str) -> 
 
 
 def _commit_pending_decision(
-    ctx: ExecContext, run: dict, request: _checkpoints.DecisionRequest, expected_id: str | None,
+    ctx: ExecContext,
+    run: dict,
+    request: _checkpoints.DecisionRequest,
+    expected_id: str | None,
+    *,
+    preverified_captures: dict[str, Any] | None = None,
 ) -> tuple[dict, dict]:
     if _checkpoints.expire_if_past_deadline(ctx.run_dir, run, ctx.clock, on_event=ctx.on_event):
         _store.save_run_state(ctx.run_dir, run)
@@ -1490,7 +1512,11 @@ def _commit_pending_decision(
         raise ValueError("Owner-backed Autopilot decisions require the original decision ID")
     if expected_id is not None and pending["decision_id"] != expected_id:
         raise AutopilotConflictError(f"Stale or duplicate decision_id {expected_id!r}; current pending is {pending['decision_id']!r}")
-    entry = _checkpoints.apply_decision(ctx, run, request)
+    entry = (
+        _checkpoints.apply_decision(ctx, run, request, preverified_captures=preverified_captures)
+        if preverified_captures is not None
+        else _checkpoints.apply_decision(ctx, run, request)
+    )
     return _store.save_run_state(ctx.run_dir, run), entry
 
 
@@ -1543,9 +1569,23 @@ def decide_run(
 ) -> dict[str, Any]:
     """Commit a human decision or finish publishing a matching committed request."""
     opts = options or DecisionOptions()
-    request = _checkpoints.DecisionRequest.normalized(action, opts.note, carryover_blockers)
-    directory, _ = _store.load_run_state(state, run_id)
+    request = _checkpoints.DecisionRequest.normalized(
+        action,
+        opts.note,
+        carryover_blockers,
+        wall_seconds=opts.wall_seconds,
+        max_rounds=opts.max_rounds,
+    )
+    directory, snapshot = _store.load_run_state(state, run_id)
     ctx = ExecContext(state, directory, opts.leaf_runner, opts.clock, opts.on_event, opts.heartbeat_interval_seconds)
+    preverified_captures: dict[str, Any] | None = None
+    if (
+        action in ("approve", "extend")
+        and isinstance(snapshot.get("pending_decision"), dict)
+        and snapshot["pending_decision"].get("kind") == "final_acceptance"
+        and snapshot.get("config", {}).get("acceptance_command") is not None
+    ):
+        preverified_captures = _checkpoints.preverify_round_workspace_evidence(ctx, snapshot, snapshot.get("leaves", ()))
     with _store.state_lock(directory):
         _, run = _store.load_run_state(state, run_id)
         if "owner_clock" in run and opts.leaf_runner is not None:
@@ -1559,7 +1599,9 @@ def decide_run(
             _require_pending_id(run, action, expected_id)
         entry = next((item for item in run["decision_history"] if item["decision_id"] == expected_id), None)
         if entry is None:
-            run, entry = _commit_pending_decision(ctx, run, request, expected_id)
+            run, entry = _commit_pending_decision(
+                ctx, run, request, expected_id, preverified_captures=preverified_captures,
+            )
         else:
             try:
                 request.require_match(entry)

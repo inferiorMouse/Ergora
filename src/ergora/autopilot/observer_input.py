@@ -1,12 +1,14 @@
 """Read complete original Autopilot telemetry without acquiring a run lock."""
 
+from __future__ import annotations
+
 import hashlib
 import math
 import re
 from collections import Counter
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
+from typing import Any
 
-from ergora.agents import backends as agent_backends
 from ergora.agents import job_tool, mcp, runs
 from ergora.agents.backend_adapters.codex import historical_usage
 from ergora.autopilot import (
@@ -18,10 +20,12 @@ from ergora.autopilot import (
     _receipts,
     _scheduler,
     _store,
+    _workspace,
     benchmark,
 )
 from ergora.autopilot.specialist_selection import verify_frozen_selection
 from ergora.definitions import workflows
+from ergora.evidence import agent_sources
 from ergora.improvement import lessons, memory
 from ergora.storage.assets import canonical_sha256, decode_record, read_regular_bytes
 from ergora.storage.git import GitMaterials
@@ -99,10 +103,8 @@ def _resources(state, observed, leaf, attempt, mode, *, receipt=None):
     if mode == "text-only":
         if any(not mcp._is_inlined_in_prompt(uri, r) for uri, r in inventory.items()):
             raise ValueError("Text-only receipt lacks complete attachment delivery")
-    elif mode == "task-mcp":
+    elif mode in ("task-mcp", "workspace-task-mcp"):
         _verify_restricted_mcp(state, observed, leaf["path"], attempt, receipt)
-    elif mode == "workspace-task-mcp":
-        _verify_workspace_mcp(state, observed["run"], prepared, leaf, attempt, inventory)
     else:
         raise ValueError("Original workspace tool telemetry is incomplete")
     return inventory
@@ -121,35 +123,9 @@ def _verify_restricted_mcp(state, observed, path, attempt, receipt):
 
 
 def _verify_workspace_mcp(state, run, prepared, leaf, attempt, inventory):
-    native = run["task_mcp"]
-    directory = state.root / "runs"
-    scope_file = directory / (attempt + ".scope.json")
-    digest = native["scope"]["sha256"]
-    scope = mcp.ResourceView.load(scope_file, digest).document
-    if (scope["input_digest"] != prepared["digest"]
-            or scope["run_id"] != attempt or scope["instance"] != leaf["path"]
-            or {uri: {k: entry[k] for k in ("size", "sha256", "sources")} for uri, entry in scope["files"].items()} != inventory):
-        raise ValueError("Resource scope differs from the original leaf input")
-    binding = run.get("binding")
-    if not isinstance(binding, dict):
-        raise ValueError("Invalid run binding")
-    adapter = agent_backends.for_binding(binding)
-    response_limit = adapter.max_task_mcp_response_bytes()
-    if response_limit is not None and "max_response_bytes" in scope and scope["max_response_bytes"] > response_limit:
-        raise ValueError("Resource scope response limit exceeds backend ceiling")
-    audit_file = directory / (attempt + ".mcp-native.jsonl")
-    audit = read_regular_bytes(audit_file, max_bytes=mcp.MAX_AUDIT_BYTES, reject_symlink_ancestors=True)
-    verified = mcp.verify_native(audit_file, digest, expected_tools=scope["tools"])
-    # Compare the recorded path in its original namespace after verifying the local bytes.
-    recorded_scope = native["scope"]["path"]
-    if PureWindowsPath(recorded_scope).parts[-2:] != ("runs", scope_file.name):
-        raise ValueError("Recorded resource scope path differs from the original attempt")
-    verified["receipt"] = recorded_scope.removesuffix(".scope.json") + ".mcp-native.jsonl"
-    if (verified != native["native"]
-            or hashlib.sha256(audit).hexdigest() != native["native"]["receipt_sha256"]):
-        raise ValueError("Changed resource delivery receipt")
-    delivered = adapter.delivered_task_mcp_read_digests(directory / attempt, scope)
-    mcp.verify_reads(scope, audit, delivered_output_digests=delivered)
+    """Single-source compatibility wrapper delegating workspace-task-mcp checks to runs.verify_task_mcp_receipt."""
+    del inventory
+    _verify_restricted_mcp(state, {"run": run, "input": prepared}, leaf["path"], attempt, None)
 
 
 def _usage(state, observed, attempt):
@@ -217,9 +193,9 @@ def _completed(state, directory, run, project, snapshot, *, verified_excerpts=Fa
     _store.external_context(directory, run["initial_context"], verify=True)
     events = _events_for(directory, run)
     attempts = {}
-    retried = _retry_costs(state, directory, run, leaves, events)
-    tokens = sum(retried.values())
-    metered_agents = True
+    retried, metered_retried = _retry_costs(state, directory, run, leaves, events)
+    tokens = sum(count for count in retried.values() if type(count) is int)
+    metered_agents = metered_retried
     has_jobs = False
     for history in (*run.get("round_history", []), run):
         view = {**run, **history}
@@ -227,12 +203,21 @@ def _completed(state, directory, run, project, snapshot, *, verified_excerpts=Fa
             path = leaf["path"]
             node = view["node_states"][path]
             attempt = node["last_run_id"]
+            has_ws = (
+                _workspace.workspace_authorized(view["config"], leaf)
+                or node.get("workspace_receipt") is not None
+                or node.get("workspace_artifact") is not None
+            )
             if attempt in attempts:
                 if (attempts[attempt]["node"] != path or attempts[attempt]["output_sha256"] != node["output_sha256"]
                         or attempts[attempt]["input_digest"] != node["last_input_digest"]):
                     raise ValueError("Retained attempt differs from its original round")
+                if has_ws:
+                    _store.verify_completed_workspace_leaf(directory, view, leaf)
                 continue
             verified = _receipts.verify_leaf(state, view, leaf)
+            if has_ws:
+                _store.verify_completed_workspace_leaf(directory, view, leaf)
             elapsed = _seconds(node.get("elapsed_seconds"))
             prompt = ""
             usage, count = None, None
@@ -451,7 +436,7 @@ def _timeout_signal_details(orig: dict, timing: dict, end: dict, observed: dict,
             ceiling = (
                 math.ceil(float(raw_hard))
                 if isinstance(raw_hard, int | float) and not isinstance(raw_hard, bool) and raw_hard > 0
-                else int(run["config"]["budget"]["wall_seconds"])
+                else int((dispatch.get("dispatch_budget") or run["config"]["budget"])["wall_seconds"])
             )
             valid = match is not None and 1 <= int(match.group(1)) <= ceiling
     else:
@@ -509,7 +494,9 @@ def _failed_signal(directory, run, leaf, observed, dispatch, end):
     ):
         raise ValueError("Terminal failure differs from the original failed reservation or diagnostic")
     _agent_receipts._verify_provenance(orig, run, leaf["path"], True)
-    _agent_receipts.read_bound_leaf_task(supplied, run, leaf, dispatch["round"], directory)
+    _agent_receipts.read_bound_leaf_task(
+        supplied, run, leaf, dispatch["round"], directory, dispatch_budget=dispatch.get("dispatch_budget"),
+    )
     if timing["backend"] != orig["binding"]["tool"] or timing["mode"] != dispatch["mode"]:
         raise ValueError("Unbound failure signature")
     if is_timeout:
@@ -542,6 +529,10 @@ def _failed_attempt(state, directory, view, leaf, node, events):
         if (closing != "leaf_completed" or end["output_sha256"] != node["output_sha256"]
                 or dispatch["round"] != original.dispatch_round):
             raise ValueError("Completed sibling differs from original receipt")
+        if (_workspace.workspace_authorized(view["config"], leaf)
+                or node.get("workspace_receipt") is not None
+                or node.get("workspace_artifact") is not None):
+            _store.verify_completed_workspace_leaf(directory, view, leaf)
         receipt = original.receipt
         if "capability" in leaf:
             if leaf["capability"] in {"job.local", "job.k8s"}:
@@ -552,7 +543,7 @@ def _failed_attempt(state, directory, view, leaf, node, events):
     if type(tokens) is not int or tokens < 0:
         raise ValueError("Missing provider metering")
     if receipt is not None:
-        if _agent_receipts.effective_leaf_mode(view["config"], path) == "task-mcp":
+        if _agent_receipts.effective_leaf_mode(view["config"], path) in ("task-mcp", "workspace-task-mcp"):
             _verify_restricted_mcp(state, observed, path, attempt, receipt)
         return tokens, None
     if node["status"] != "failed" or closing != "leaf_failed" or dispatch["round"] != view["round"]:
@@ -563,43 +554,114 @@ def _failed_attempt(state, directory, view, leaf, node, events):
     return tokens, signal
 
 
-def _retry_costs(state, directory, run, leaves, events):
-    """Bind each overwritten failure to its native receipt and the same-round replacement dispatch."""
-    paths = {leaf["path"]: leaf for leaf in leaves}
-    history = {}
+def _collect_retry_history(events: list[dict[str, Any]]) -> dict[tuple[int, str], list[tuple[str, dict[str, Any]]]]:
+    history: dict[tuple[int, str], list[tuple[str, dict[str, Any]]]] = {}
     for event in events:
         name, details = event["event"], event["details"]
         if name == "failed_leaves_retried":
             for path in details["retried_leaves"]:
                 history.setdefault((details["round"], path), []).append((name, details))
+        elif name == "budget_extended":
+            round_num = details["round"]
+            for (rnum, _path), steps in history.items():
+                if rnum == round_num and steps and steps[-1][0] == "leaf_failed":
+                    steps.append((name, details))
         elif name in {"leaf_dispatched", "leaf_completed", "leaf_failed"}:
             history.setdefault((details["round"], details["node"]), []).append((name, details))
+    return history
+
+
+def _verify_dispatched_reopened_attempt(
+    state, directory, run, leaf, dispatch, end, reopen_name: str,
+) -> tuple[int | None, bool]:
+    attempt = dispatch["agent_run_id"]
+    if "capability" in leaf or end.get("agent_run_id") != attempt:
+        raise ValueError("Retry differs from the original read-only Agent attempt")
+    if reopen_name == "failed_leaves_retried" and not _scheduler.is_leaf_retry_eligible(run, leaf):
+        raise ValueError("Retry differs from the original read-only Agent attempt")
+    if reopen_name == "budget_extended" and not (
+        end.get("status") == "cancelled" or end.get("timeout_reason") == "wall_timeout"
+    ):
+        raise ValueError("Budget extension reopened a leaf that was not wall-timed-out or cancelled")
+    if end.get("status") == "cancelled" and agent_sources.find_run(state, run["project"], attempt) is None:
+        if agent_sources.run_id_exists(state, attempt) or (state.root / "runs" / attempt).exists():
+            raise ValueError("Cancelled retry attempt lacks a readable native run record")
+        _seconds(end["elapsed_seconds"])
+        return 0, True
+    observed = runs.inspect_run(state, run["project"], attempt)
+    if end.get("status") == "cancelled" and observed["run"].get("status") == "cancelled":
+        orig, supplied = observed["run"], observed["input"]
+        if (orig["id"] != attempt or orig["project"] != run["project"] or orig["role"] != leaf["role"]
+                or not supplied["available"] or orig["input_digest"] != supplied["digest"]
+                or supplied["digest"] != dispatch["input_digest"]
+                or supplied["request"]["instance"] != leaf["path"]
+                or supplied["request"]["preview_sha256"] != run["preview_sha256"]):
+            raise ValueError("Cancelled retry attempt differs from the original dispatch")
+        _agent_receipts.read_bound_leaf_task(
+            supplied, run, leaf, dispatch["round"], directory, dispatch_budget=dispatch.get("dispatch_budget"),
+        )
+        _seconds(end["elapsed_seconds"])
+        count = _attempt_tokens(state, observed, attempt)
+        if type(count) is int and count >= 0:
+            return count, True
+        return None, False
+    _failed_signal(directory, run, leaf, observed, dispatch, end)
+    _seconds(end["elapsed_seconds"])
+    count = _attempt_tokens(state, observed, attempt)
+    if type(count) is not int or count < 0:
+        raise ValueError("Missing provider metering for retried attempt")
+    return count, True
+
+
+def _retry_costs(state, directory, run, leaves, events) -> tuple[dict[str, int | None], bool]:
+    """Bind each overwritten failure to its native receipt and the same-round replacement dispatch."""
+    paths = {leaf["path"]: leaf for leaf in leaves}
+    history = _collect_retry_history(events)
     counts = Counter(e["details"]["node"] for e in events if e["event"] == "leaf_dispatched")
     if any(counts[path] != node["attempts"] for path, node in run["node_states"].items()):
         raise ValueError("Dispatch history differs from the original attempt counts")
-    costs = {}
+    costs: dict[str, int | None] = {}
+    metered = True
     for (_, path), steps in history.items():
         leaf = paths[path]
-        # Each replaced attempt is dispatched, fails, and is explicitly reopened before its successor.
         if [name for name, _ in steps[-2:]] not in (["leaf_dispatched", "leaf_completed"], ["leaf_dispatched", "leaf_failed"]):
             raise ValueError("Missing terminal dispatch after retry")
-        for offset in range(0, len(steps) - 2, 3):
-            triple = steps[offset:offset + 3]
-            if [name for name, _ in triple] != ["leaf_dispatched", "leaf_failed", "failed_leaves_retried"]:
-                raise ValueError("Missing original dispatch, failure or retry event")
-            dispatch, end = triple[0][1], triple[1][1]
-            attempt = dispatch["agent_run_id"]
-            if (not leaf.get("readonly_safe") or "capability" in leaf or attempt in costs
-                    or end["agent_run_id"] != attempt or steps[offset + 3][1]["agent_run_id"] == attempt):
-                raise ValueError("Retry differs from the original read-only Agent attempt")
-            observed = runs.inspect_run(state, run["project"], attempt)
-            _failed_signal(directory, run, leaf, observed, dispatch, end)
-            _seconds(end["elapsed_seconds"])
-            count = _attempt_tokens(state, observed, attempt)
-            if type(count) is not int or count < 0:
-                raise ValueError("Missing provider metering for retried attempt")
-            costs[attempt] = count
-    return costs
+        prefix_end = len(steps) - 2
+        offset = 0
+        while offset < prefix_end:
+            name = steps[offset][0]
+            if (
+                name == "leaf_failed"
+                and offset + 1 < prefix_end
+                and steps[offset + 1][0] in ("failed_leaves_retried", "budget_extended")
+            ):
+                end = steps[offset][1]
+                if end.get("agent_run_id") is not None:
+                    raise ValueError("Missing original dispatch before leaf failure")
+                if end.get("elapsed_seconds") is not None:
+                    _seconds(end["elapsed_seconds"])
+                offset += 2
+                continue
+            if (
+                name == "leaf_dispatched"
+                and offset + 2 < prefix_end
+                and steps[offset + 1][0] == "leaf_failed"
+                and steps[offset + 2][0] in ("failed_leaves_retried", "budget_extended")
+            ):
+                dispatch, end, reopen_name = steps[offset][1], steps[offset + 1][1], steps[offset + 2][0]
+                attempt = dispatch["agent_run_id"]
+                next_event = steps[offset + 3][1]
+                if attempt in costs or next_event.get("agent_run_id") == attempt:
+                    raise ValueError("Retry differs from the original read-only Agent attempt")
+                count, ok_meter = _verify_dispatched_reopened_attempt(
+                    state, directory, run, leaf, dispatch, end, reopen_name,
+                )
+                costs[attempt] = count
+                metered = metered and ok_meter
+                offset += 3
+                continue
+            raise ValueError("Missing original dispatch, failure or retry event")
+    return costs, metered
 
 
 def _verify_failure_reservations(directory, run, events):
@@ -632,11 +694,13 @@ def _failed_lesson(state, directory, run):
     _verify_failure_reservations(directory, run, events)
     _store.external_context(directory, run["initial_context"], verify=True)
     signals, seen = [], {}
-    retried = _retry_costs(state, directory, run, leaves, raw)
+    retried, metered_retried = _retry_costs(state, directory, run, leaves, raw)
+    if not metered_retried:
+        raise ValueError("Missing provider metering for retried attempt")
     for attempt in retried:
         if [name for name, _ in events.pop(attempt)] != ["leaf_dispatched", "leaf_failed"]:
             raise ValueError("Duplicate or unresolved retried attempt")
-    tokens = sum(retried.values())
+    tokens = sum(count for count in retried.values() if type(count) is int)
     for history in (*run["round_history"], run):
         view = {**run, **history}
         for leaf in leaves:

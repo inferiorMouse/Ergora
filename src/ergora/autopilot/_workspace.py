@@ -20,8 +20,8 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
-from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +30,7 @@ from ergora.agents.backend_adapters.antigravity import cleanup_workspace_scratch
 from ergora.configuration import validation as contracts
 from ergora.definitions import workflows as workflow_definitions
 from ergora.evidence import agent_sources
-from ergora.runtime import processes
+from ergora.runtime import landlock, processes, windows_job
 from ergora.storage.artifacts import DEFAULT_ARTIFACT_BLOCK_BYTES, LocalReadOnlyArtifactStore
 from ergora.storage.assets import (
     canonical_json_bytes,
@@ -40,6 +40,7 @@ from ergora.storage.assets import (
     is_link,
     parse_json,
     pinned_directory,
+    publish_exclusive_at,
     read_regular_bytes,
     write_atomic_bytes,
 )
@@ -56,6 +57,8 @@ MAX_SINGLE_EVIDENCE_BYTES = 1 * 1024 * 1024
 _EVIDENCE_HEAD_BYTES = 256 * 1024
 _EVIDENCE_TAIL_BYTES = 512 * 1024
 _MAX_RECEIPT_SIDECAR_BYTES = 256 * 1024
+_MAX_ACCEPTANCE_OUTPUT_BYTES = 65_536
+_MAX_ACCEPTANCE_STATUS_LINES = 20
 _MAX_WALK_ENTRIES = 256
 _GIT_TIMEOUT_SECONDS = 15.0
 _READER_JOIN_TIMEOUT = 2.0
@@ -118,6 +121,7 @@ class CaptureRequest:
     expected_drop_identity: dict[str, Any] | None = None
     deadline: float | None = None
     stop_requested: Callable[[], bool] | None = None
+    acceptance_command: dict[str, Any] | None = None
 
 
 def is_workspace_leaf(leaf: dict[str, Any]) -> bool:
@@ -652,6 +656,527 @@ def _collect_drop_files(
         return captured
 
 
+_ACCEPTANCE_POSIX_ENV_ALLOWLIST = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "LD_LIBRARY_PATH")
+_ACCEPTANCE_WIN_ENV_ALLOWLIST = (
+    "PATH", "SYSTEMROOT", "COMSPEC", "PATHEXT", "WINDIR", "OS",
+    "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+)
+_ACCEPTANCE_POST_GRACE_SECONDS = 5.0
+
+
+def _sanitized_acceptance_env(scratch_dir: Path, marker: str) -> dict[str, str]:
+    """Build a minimal allowlisted subprocess environment free of driver credentials and state paths."""
+    keys = _ACCEPTANCE_WIN_ENV_ALLOWLIST if os.name == "nt" else _ACCEPTANCE_POSIX_ENV_ALLOWLIST
+    env = {k: os.environ[k] for k in keys if k in os.environ}
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["ERGORA_ACCEPTANCE_MARKER"] = marker
+    scratch = str(scratch_dir)
+    env["TMPDIR"] = scratch
+    env["TEMP"] = scratch
+    env["TMP"] = scratch
+    if os.name == "nt":
+        env["USERPROFILE"] = scratch
+        env["LOCALAPPDATA"] = scratch
+    else:
+        env["HOME"] = scratch
+        env["XDG_CACHE_HOME"] = str(scratch_dir / ".cache")
+        env["XDG_CONFIG_HOME"] = str(scratch_dir / ".config")
+        env["XDG_DATA_HOME"] = str(scratch_dir / ".local")
+    return env
+
+
+def _acceptance_launch_argv(
+    argv: list[str], exec_cwd: Path, scratch_dir: Path, resolved_ws: Path,
+) -> tuple[list[str], bool]:
+    """Wrap acceptance argv with Linux Landlock (read-only checkout, writable scratch) when supported."""
+    if sys.platform != "linux":
+        return list(argv), False
+    probe = landlock.probe_landlock()
+    if not probe.supported:
+        return list(argv), False
+    extra_ro: list[Path] = [exec_cwd, *landlock.executable_readonly_roots(argv[0])]
+    git_dir = resolved_ws / ".git"
+    if git_dir.exists():
+        extra_ro.append(git_dir.resolve())
+    policy = landlock.build_policy(
+        "landlock-workspace",
+        workspace=scratch_dir,
+        extra_readonly_paths=tuple(extra_ro),
+        include_system_defaults=True,
+    )
+    policy_path = scratch_dir / ".landlock-policy.json"
+    policy_path.write_text(json.dumps(policy.to_dict()), encoding="utf-8")
+    return landlock.wrap_command(argv, policy, policy_file=policy_path), True
+
+
+def _terminate_and_confirm_pgid(pgid: int, *, timeout: float = 5.0) -> bool:
+    """Terminate an entire POSIX process group and confirm zero surviving processes."""
+    if os.name != "posix" or pgid <= 0:
+        return True
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    grace = time.monotonic() + min(0.5, timeout)
+    while time.monotonic() < grace:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        time.sleep(0.02)
+    with suppress(ProcessLookupError, OSError):
+        os.killpg(pgid, signal.SIGKILL)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        time.sleep(0.02)
+    return False
+
+
+def _acceptance_leader_path(run_dir: Path, agent_run_id: str) -> Path:
+    return run_dir / "artifacts" / "workspace" / f"accept-{agent_run_id}.leader.json"
+
+
+def _record_acceptance_leader(run_dir: Path, agent_run_id: str, pid: int, marker: str) -> Path:
+    path = _acceptance_leader_path(run_dir, agent_run_id)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    payload = {
+        "schema_version": 1,
+        "agent_run_id": agent_run_id,
+        "leader": processes.identity(pid),
+        "pgid": pid if os.name == "posix" else None,
+        "marker": marker,
+    }
+    write_atomic_bytes(path, canonical_json_bytes(payload), mode=0o600, exclusive=False)
+    return path
+
+
+def _wait_acceptance_process(
+    process: subprocess.Popen[bytes],
+    step_deadline: float,
+    wall_deadline: float | None,
+    stop_requested: Callable[[], bool] | None,
+) -> tuple[bool, bool]:
+    """Wait for acceptance subprocess; return (timed_out, wall_timed_out) without raising on wall expiry."""
+    while True:
+        if stop_requested is not None and stop_requested():
+            raise CaptureStoppedError("Stopped during host acceptance_command execution")
+        if process.poll() is not None:
+            return False, False
+        now = time.monotonic()
+        if wall_deadline is not None and now >= wall_deadline:
+            return True, True
+        if now >= step_deadline:
+            return True, False
+        time.sleep(min(0.05, max(0.005, step_deadline - now)))
+
+
+@dataclass(frozen=True)
+class _AcceptanceExecResult:
+    exit_code: int | None
+    timed_out: bool
+    wall_timed_out: bool
+    elapsed: float
+    out_bytes: bytes
+    out_trunc: bool
+    err_bytes: bytes
+    err_trunc: bool
+    spawn_err: str | None
+    tree_clean: bool
+    sandboxed: bool
+
+
+def _execute_acceptance_subprocess(
+    argv: list[str],
+    exec_cwd: Path,
+    *,
+    run_dir: Path,
+    agent_run_id: str,
+    resolved_ws: Path,
+    timeout_seconds: int,
+    deadline: float | None,
+    stop_requested: Callable[[], bool] | None,
+) -> _AcceptanceExecResult:
+    """Run an immutable host acceptance argv list with sanitized env, Landlock/Job isolation, and full tree cleanup."""
+    if stop_requested is not None and stop_requested():
+        raise CaptureStoppedError("Stopped before host acceptance_command execution")
+    remaining = float(timeout_seconds)
+    if deadline is not None:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return _AcceptanceExecResult(None, True, True, 0.0, b"", False, b"", False, None, True, False)
+        remaining = min(remaining, left)
+    marker = f"ergora-accept-{agent_run_id}-{uuid.uuid4().hex[:12]}"
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="ergora-accept-scratch-") as scratch_raw:
+        scratch_dir = Path(scratch_raw).resolve()
+        env = _sanitized_acceptance_env(scratch_dir, marker)
+        launch_argv, sandboxed = _acceptance_launch_argv(argv, exec_cwd, scratch_dir, resolved_ws)
+        return _run_isolated_acceptance_proc(
+            launch_argv, exec_cwd, env,
+            run_dir=run_dir, agent_run_id=agent_run_id, marker=marker,
+            remaining=remaining, deadline=deadline, stop_requested=stop_requested,
+            started=started, sandboxed=sandboxed,
+        )
+
+
+def _run_isolated_acceptance_proc(
+    launch_argv: list[str],
+    exec_cwd: Path,
+    env: dict[str, str],
+    *,
+    run_dir: Path,
+    agent_run_id: str,
+    marker: str,
+    remaining: float,
+    deadline: float | None,
+    stop_requested: Callable[[], bool] | None,
+    started: float,
+    sandboxed: bool,
+) -> _AcceptanceExecResult:
+    win_job = windows_job.Job() if sys.platform == "win32" else None
+    leader_path: Path | None = None
+    process: subprocess.Popen[bytes] | None = None
+    tree_clean = True
+    try:
+        try:
+            process = subprocess.Popen(
+                launch_argv,
+                cwd=str(exec_cwd),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=(os.name == "posix"),
+            )
+        except OSError as error:
+            return _AcceptanceExecResult(
+                None, False, False, round(max(0.0, time.monotonic() - started), 4),
+                b"", False, b"", False, str(error)[:256], True, sandboxed,
+            )
+        if win_job is not None:
+            win_job.assign(process.pid)
+        leader_path = _record_acceptance_leader(run_dir, agent_run_id, process.pid, marker)
+        if process.stdout is None or process.stderr is None:
+            raise RuntimeError("Subprocess pipes unavailable for acceptance_command")
+        step_deadline = started + remaining
+        out_bytes = err_bytes = b""
+        out_trunc = err_trunc = False
+        timed_out = wall_timed_out = False
+        readers = ThreadPoolExecutor(max_workers=2)
+        try:
+            out_future = readers.submit(
+                _drain_bounded, process.stdout, _MAX_ACCEPTANCE_OUTPUT_BYTES, process, kill_on_limit=False,
+            )
+            err_future = readers.submit(
+                _drain_bounded, process.stderr, _MAX_ACCEPTANCE_OUTPUT_BYTES, process, kill_on_limit=False,
+            )
+            timed_out, wall_timed_out = _wait_acceptance_process(process, step_deadline, deadline, stop_requested)
+            if timed_out:
+                _kill_git_proc(process)
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    process.wait(timeout=_READER_JOIN_TIMEOUT)
+            # Terminate any surviving descendants in the owned process group BEFORE joining pipe readers,
+            # so children inheriting stdout/stderr cannot stall pipe EOF or outlive a passing leader.
+            if os.name == "posix":
+                tree_clean = _terminate_and_confirm_pgid(process.pid)
+            try:
+                out_bytes, out_trunc = out_future.result(timeout=_READER_JOIN_TIMEOUT)
+                err_bytes, err_trunc = err_future.result(timeout=_READER_JOIN_TIMEOUT)
+            except FutureTimeoutError:
+                timed_out = True
+        finally:
+            readers.shutdown(wait=False, cancel_futures=True)
+        exit_code = process.returncode if not timed_out else None
+    finally:
+        if process is not None:
+            if process.poll() is None:
+                _kill_git_proc(process)
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    process.wait(timeout=_READER_JOIN_TIMEOUT)
+            if os.name == "posix":
+                tree_clean = _terminate_and_confirm_pgid(process.pid)
+        if win_job is not None:
+            try:
+                win_job.__exit__(None, None, None)
+            except (OSError, TimeoutError):
+                tree_clean = False
+        if leader_path is not None and tree_clean:
+            with suppress(OSError):
+                leader_path.unlink(missing_ok=True)
+    elapsed = round(max(0.0, time.monotonic() - started), 4)
+    return _AcceptanceExecResult(
+        exit_code, timed_out, wall_timed_out, elapsed,
+        out_bytes, out_trunc, err_bytes, err_trunc, None, tree_clean, sandboxed,
+    )
+
+
+def _porcelain_status_lines(
+    workspace: Path,
+    *,
+    include_ignored: bool = False,
+    deadline: float | None,
+    stop_requested: Callable[[], bool] | None,
+) -> tuple[bool, list[str], str]:
+    ignored_flag = "--ignored=matching" if include_ignored else "--ignored=no"
+    ok, out, _, err = _run_git(
+        workspace,
+        ["status", "--porcelain", "--untracked-files=all", ignored_flag],
+        max_bytes=65536,
+        deadline=deadline,
+        stop_requested=stop_requested,
+    )
+    if not ok:
+        return False, [], err
+    return True, [line[:256] for line in out.splitlines() if line.strip()], ""
+
+
+def _worktree_registered(repo: Path, target: Path) -> bool:
+    ok, out, _, _ = _run_git(repo, ["worktree", "list", "--porcelain"], max_bytes=65536)
+    if not ok:
+        return True
+    target_norm = str(target.resolve()) if target.exists() else str(target.absolute())
+    for line in out.splitlines():
+        if line.startswith("worktree "):
+            listed = line[len("worktree ") :].strip()
+            if listed == target_norm or Path(listed).absolute() == target.absolute():
+                return True
+    return False
+
+
+def _remove_specific_worktree(repo: Path, target: Path) -> bool:
+    """Remove only this specific detached worktree without repo-wide pruning; return True iff confirmed gone."""
+    _run_git(repo, ["worktree", "remove", "--force", str(target)], max_bytes=4096)
+    if target.exists():
+        import shutil
+
+        with suppress(OSError):
+            shutil.rmtree(target, ignore_errors=False)
+    if not _worktree_registered(repo, target) and not target.exists():
+        return True
+    # Targeted cleanup of our exact registration directory under .git/worktrees/<name> if interrupted mid-add.
+    meta_dir = repo / ".git" / "worktrees" / target.name
+    if meta_dir.is_dir() and not is_link(meta_dir):
+        gitdir_file = meta_dir / "gitdir"
+        with suppress(OSError):
+            recorded = gitdir_file.read_text(encoding="utf-8", errors="replace").strip()
+            if recorded and Path(recorded).parent.absolute() == target.absolute():
+                import shutil
+
+                shutil.rmtree(meta_dir, ignore_errors=False)
+    return not _worktree_registered(repo, target) and not target.exists()
+
+
+def _observe_post_tree(
+    exec_cwd: Path,
+    resolved_ws: Path,
+    end_head: str,
+    isolation: str,
+    pre_ignored: list[str],
+    stop_requested: Callable[[], bool] | None,
+) -> tuple[bool, str | None, list[str], str]:
+    """Verify executed checkout AND primary workspace remained at end_head with no mutations."""
+    grace = time.monotonic() + _ACCEPTANCE_POST_GRACE_SECONDS
+    exec_head = git_head(exec_cwd, deadline=grace, stop_requested=stop_requested)
+    exec_ok, exec_dirty, exec_err = _porcelain_status_lines(
+        exec_cwd,
+        include_ignored=(isolation == "detached-worktree"),
+        deadline=grace,
+        stop_requested=stop_requested,
+    )
+    if exec_cwd == resolved_ws:
+        post_head, post_ok, post_dirty, post_err = exec_head, exec_ok, exec_dirty, exec_err
+        post_ig_ok, post_ignored, post_ig_err = _porcelain_status_lines(
+            resolved_ws, include_ignored=True, deadline=grace, stop_requested=stop_requested,
+        )
+        ignored_changed = (not post_ig_ok) or bool(post_ignored) or post_ignored != pre_ignored
+        if not post_ig_ok and not post_err:
+            post_err = post_ig_err
+    else:
+        post_head = git_head(resolved_ws, deadline=grace, stop_requested=stop_requested)
+        post_ok, post_dirty, post_err = _porcelain_status_lines(
+            resolved_ws, deadline=grace, stop_requested=stop_requested,
+        )
+        post_ig_ok, post_ws_ignored, post_ig_err = _porcelain_status_lines(
+            resolved_ws, include_ignored=True, deadline=grace, stop_requested=stop_requested,
+        )
+        ignored_changed = (not post_ig_ok) or (post_ws_ignored != pre_ignored)
+        if not post_ig_ok and not post_err:
+            post_err = post_ig_err
+    mutated = (
+        exec_head != end_head
+        or not exec_ok
+        or bool(exec_dirty)
+        or post_head != end_head
+        or not post_ok
+        or bool(post_dirty)
+        or ignored_changed
+    )
+    dirty_lines = exec_dirty or post_dirty
+    err_msg = exec_err or post_err
+    return mutated, post_head, dirty_lines, err_msg
+
+
+def _run_acceptance_command(
+    run_dir: Path,
+    agent_run_id: str,
+    resolved_ws: Path,
+    end_head: str | None,
+    spec: dict[str, Any],
+    *,
+    deadline: float | None,
+    stop_requested: Callable[[], bool] | None,
+) -> tuple[dict[str, Any], str, str]:
+    """Execute host-owned acceptance_command at round_end_head with clean-tree guard and isolated execution."""
+    argv = list(spec["argv"])
+    isolation = str(spec.get("isolation") or "detached-worktree")
+    timeout_seconds = int(spec["timeout_seconds"])
+    expose_output = bool(spec.get("expose_output", False))
+    base: dict[str, Any] = {
+        "argv": argv,
+        "isolation": isolation,
+        "timeout_seconds": timeout_seconds,
+        "expose_output": expose_output,
+        "head": end_head,
+        "executed": False,
+        "passed": False,
+        "reason": "",
+        "exit_code": None,
+        "timed_out": False,
+        "mutated_workspace": False,
+        "elapsed_seconds": 0.0,
+        "stdout_sha256": hashlib.sha256(b"").hexdigest(),
+        "stderr_sha256": hashlib.sha256(b"").hexdigest(),
+        "stdout_bytes": 0,
+        "stderr_bytes": 0,
+        "stdout_truncated": False,
+        "stderr_truncated": False,
+    }
+    if end_head is None:
+        return {**base, "reason": "no_commit_head"}, "", ""
+    try:
+        pre_ok, pre_dirty, pre_err = _porcelain_status_lines(
+            resolved_ws, deadline=deadline, stop_requested=stop_requested,
+        )
+        if not pre_ok:
+            return {**base, "reason": f"pre_status_failed: {pre_err[:160]}"}, "", ""
+        if pre_dirty:
+            return {**base, "reason": "dirty_workspace", "pre_status_lines": pre_dirty[:_MAX_ACCEPTANCE_STATUS_LINES]}, "", ""
+        pre_ig_ok, pre_ignored, pre_ig_err = _porcelain_status_lines(
+            resolved_ws, include_ignored=True, deadline=deadline, stop_requested=stop_requested,
+        )
+        if not pre_ig_ok:
+            return {**base, "reason": f"pre_status_failed: {pre_ig_err[:160]}"}, "", ""
+        if isolation == "workspace" and pre_ignored:
+            return {
+                **base,
+                "reason": "ignored_files_in_workspace",
+                "pre_status_lines": pre_ignored[:_MAX_ACCEPTANCE_STATUS_LINES],
+            }, "", ""
+    except CaptureTimeoutError:
+        return {**base, "timed_out": True, "reason": "wall_timeout"}, "", ""
+    cleanup_ok = True
+    mutated = False
+    post_head: str | None = end_head
+    post_dirty: list[str] = []
+    post_err = ""
+    with ExitStack() as stack:
+        exec_cwd = resolved_ws
+        if isolation == "detached-worktree":
+            tmp_root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="ergora-accept-wt-")))
+            wt_dir = tmp_root / f"wt-{agent_run_id[:12]}-{uuid.uuid4().hex[:8]}"
+
+            def _cleanup_worktree(repo: Path = resolved_ws, target: Path = wt_dir) -> None:
+                nonlocal cleanup_ok
+                if not _remove_specific_worktree(repo, target):
+                    cleanup_ok = False
+
+            # Register cleanup BEFORE worktree add so interrupted setup still removes its registration.
+            stack.callback(_cleanup_worktree)
+            try:
+                add_ok, _, _, add_err = _run_git(
+                    resolved_ws,
+                    ["worktree", "add", "--detach", str(wt_dir), end_head],
+                    max_bytes=16384,
+                    deadline=deadline,
+                    stop_requested=stop_requested,
+                )
+            except CaptureTimeoutError:
+                return {**base, "timed_out": True, "reason": "wall_timeout"}, "", ""
+            if not add_ok:
+                return {**base, "reason": f"worktree_setup_failed: {add_err[:160]}"}, "", ""
+            exec_cwd = wt_dir
+        res = _execute_acceptance_subprocess(
+            argv,
+            exec_cwd,
+            run_dir=run_dir,
+            agent_run_id=agent_run_id,
+            resolved_ws=resolved_ws,
+            timeout_seconds=timeout_seconds,
+            deadline=deadline,
+            stop_requested=stop_requested,
+        )
+        # Verify executed checkout BEFORE detached worktree is removed.
+        mutated, post_head, post_dirty, post_err = _observe_post_tree(
+            exec_cwd, resolved_ws, end_head, isolation, pre_ignored, stop_requested,
+        )
+    executed = res.spawn_err is None
+    reason = _acceptance_result_reason(res, mutated=mutated, post_err=post_err, cleanup_ok=cleanup_ok)
+    passed = executed and res.tree_clean and cleanup_ok and not mutated and not res.timed_out and res.exit_code == 0
+    receipt = {
+        **base,
+        "executed": executed,
+        "passed": passed,
+        "reason": reason,
+        "exit_code": res.exit_code,
+        "timed_out": res.timed_out,
+        "mutated_workspace": mutated,
+        "post_head": post_head,
+        "elapsed_seconds": res.elapsed,
+        "sandboxed": res.sandboxed,
+        "stdout_sha256": hashlib.sha256(res.out_bytes).hexdigest(),
+        "stderr_sha256": hashlib.sha256(res.err_bytes).hexdigest(),
+        "stdout_bytes": len(res.out_bytes),
+        "stderr_bytes": len(res.err_bytes),
+        "stdout_truncated": res.out_trunc,
+        "stderr_truncated": res.err_trunc,
+    }
+    if post_dirty:
+        receipt["post_status_lines"] = post_dirty[:_MAX_ACCEPTANCE_STATUS_LINES]
+    out_text = res.out_bytes.decode("utf-8", errors="replace") if expose_output else ""
+    err_text = res.err_bytes.decode("utf-8", errors="replace") if expose_output else ""
+    return receipt, out_text, err_text
+
+
+def _acceptance_result_reason(
+    res: _AcceptanceExecResult, *, mutated: bool, post_err: str, cleanup_ok: bool,
+) -> str:
+    if res.spawn_err is not None:
+        return f"spawn_error: {res.spawn_err}"
+    if not res.tree_clean:
+        return "process_tree_cleanup_failed"
+    if not cleanup_ok:
+        return "worktree_cleanup_failed"
+    if mutated:
+        return f"post_status_failed: {post_err[:160]}" if post_err else "workspace_mutated"
+    if res.wall_timed_out:
+        return "wall_timeout"
+    if res.timed_out:
+        return "timed_out"
+    if res.exit_code != 0:
+        return f"nonzero_exit:{res.exit_code}"
+    return "passed"
+
+
 def _build_body_sections(
     *,
     body_budget: int,
@@ -661,6 +1186,7 @@ def _build_body_sections(
     base_diff: tuple[str, bool],
     dropped: list[tuple[str, str, int, bool]],
     inventory_paths: list[str] | None = None,
+    acceptance_output: tuple[dict[str, Any], str, str] | None = None,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     budget = max(0, body_budget)
     body_sections: list[str] = []
@@ -685,6 +1211,26 @@ def _build_body_sections(
         _append_section(f"## Round Diff vs {label}", "diff", round_diff[0], round_diff[1])
     if baseline_head and baseline_head != round_start_head and base_diff[0].strip():
         _append_section(f"## Cumulative Diff vs Baseline {baseline_head}", "diff", base_diff[0], base_diff[1])
+
+    if acceptance_output is not None:
+        acc_receipt, acc_stdout, acc_stderr = acceptance_output
+        summary_lines = [
+            f"argv: {json.dumps(acc_receipt['argv'], ensure_ascii=False)}",
+            f"isolation: {acc_receipt['isolation']}",
+            f"head: {acc_receipt['head']}",
+            f"executed: {acc_receipt['executed']}",
+            f"passed: {acc_receipt['passed']} (reason={acc_receipt['reason']})",
+            f"exit_code: {acc_receipt['exit_code']} timed_out={acc_receipt['timed_out']} mutated_workspace={acc_receipt['mutated_workspace']}",
+        ]
+        _append_section("## Host Acceptance Command Summary", "text", "\n".join(summary_lines), False)
+        if acc_stdout.strip():
+            _append_section(
+                "## Host Acceptance Command Stdout", "text", acc_stdout, bool(acc_receipt.get("stdout_truncated")),
+            )
+        if acc_stderr.strip():
+            _append_section(
+                "## Host Acceptance Command Stderr", "text", acc_stderr, bool(acc_receipt.get("stderr_truncated")),
+            )
 
     inventory: list[dict[str, Any]] = []
     for idx, (rel, body, orig_size, truncated) in enumerate(dropped):
@@ -970,7 +1516,7 @@ def _supports_dir_fd_publish() -> bool:
 def _link_exclusive_sealed_dir_fd(
     dir_fd: int, root: Path, name: str, data: bytes, created_names: list[str], *, mode: int = 0o400,
 ) -> None:
-    temp_name = f".pending-{uuid.uuid4().hex}"
+    temp_name = f".{name}.pending-{uuid.uuid4().hex}"
     temp_created = False
     try:
         descriptor = os.open(
@@ -982,12 +1528,9 @@ def _link_exclusive_sealed_dir_fd(
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        os.link(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        publish_exclusive_at(dir_fd, temp_name, name)
+        temp_created = False
         created_names.append(name)
-        with suppress(OSError):
-            os.unlink(temp_name, dir_fd=dir_fd)
-            temp_created = False
-        os.fsync(dir_fd)
         fsync_directory(root)
     finally:
         if temp_created:
@@ -1284,12 +1827,14 @@ def _write_exclusive_meta_fd(repo_fd: int, meta_name: str, data: bytes) -> None:
             os.unlink(tmp_name, dir_fd=repo_fd)
         raise
     os.close(fd)
+    published = False
     try:
-        os.link(tmp_name, meta_name, src_dir_fd=repo_fd, dst_dir_fd=repo_fd, follow_symlinks=False)
-        os.fsync(repo_fd)
+        publish_exclusive_at(repo_fd, tmp_name, meta_name)
+        published = True
     finally:
-        with suppress(OSError):
-            os.unlink(tmp_name, dir_fd=repo_fd)
+        if not published:
+            with suppress(OSError):
+                os.unlink(tmp_name, dir_fd=repo_fd)
 
 
 def _verify_meta_view(raw: bytes, commit: str, expected_root: str) -> str:
@@ -2063,9 +2608,44 @@ def capture_round_evidence(
         "baseline_diff_stat": "",
         "captured_evidence_files": [],
     }
-    _check_capture_controls(request.deadline, request.stop_requested)
+    acceptance_output: tuple[dict[str, Any], str, str] | None = None
+    if request.acceptance_command is not None:
+        if request.stop_requested is not None and request.stop_requested():
+            raise CaptureStoppedError("Stopped before host acceptance_command execution")
+        acceptance_output = _run_acceptance_command(
+            run_dir,
+            request.agent_run_id,
+            resolved_ws,
+            end_head,
+            request.acceptance_command,
+            deadline=request.deadline,
+            stop_requested=request.stop_requested,
+        )
+        base_receipt["acceptance_check"] = acceptance_output[0]
+        # Refresh post-command status so reviewer summaries never contradict a mutation check.
+        post_grace = time.monotonic() + _ACCEPTANCE_POST_GRACE_SECONDS
+        post_ok, post_short, _, _ = _run_git(
+            resolved_ws,
+            ["status", "--short", "--untracked-files=all"],
+            max_bytes=65536,
+            deadline=post_grace,
+            stop_requested=request.stop_requested,
+        )
+        if post_ok:
+            status_short = post_short
+        if acceptance_output[0].get("reason") != "wall_timeout":
+            _check_capture_controls(request.deadline, request.stop_requested)
+        elif request.stop_requested is not None and request.stop_requested():
+            raise CaptureStoppedError("Stopped after acceptance_command wall timeout")
+    else:
+        _check_capture_controls(request.deadline, request.stop_requested)
+    freeze_deadline = (
+        time.monotonic() + _ACCEPTANCE_POST_GRACE_SECONDS
+        if acceptance_output is not None and acceptance_output[0].get("reason") == "wall_timeout"
+        else request.deadline
+    )
     ws_repo_view, ws_repo_skipped = _freeze_workspace_repo_view(
-        run_dir, resolved_ws, end_head, deadline=request.deadline, stop_requested=request.stop_requested,
+        run_dir, resolved_ws, end_head, deadline=freeze_deadline, stop_requested=request.stop_requested,
     )
     if ws_repo_view is not None:
         base_receipt["workspace_repo_view"] = ws_repo_view
@@ -2094,11 +2674,18 @@ def capture_round_evidence(
         base_diff=base_diff,
         dropped=dropped,
         inventory_paths=inventory_paths,
+        acceptance_output=acceptance_output,
     )
     receipt["captured_evidence_files"] = inventory
     markdown = _format_capture_header(request, receipt) + "".join(body_sections) + "\n"
-    _check_capture_controls(request.deadline, request.stop_requested)
-    return _register_workspace_capture(run_dir, request, markdown, receipt)
+    seal_request = request
+    if acceptance_output is not None and acceptance_output[0].get("reason") == "wall_timeout":
+        if request.stop_requested is not None and request.stop_requested():
+            raise CaptureStoppedError("Stopped before sealing workspace capture")
+        seal_request = replace(request, deadline=time.monotonic() + _ACCEPTANCE_POST_GRACE_SECONDS)
+    else:
+        _check_capture_controls(request.deadline, request.stop_requested)
+    return _register_workspace_capture(run_dir, seal_request, markdown, receipt)
 
 
 def _read_capture_sidecar(root: Path, agent_run_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -2180,6 +2767,8 @@ def load_verified_round_capture(
     )
     if not all(checks):
         raise ValueError("Workspace capture receipt differs from its reserved attempt or sealed artifact")
+    if size > MAX_WORKSPACE_ARTIFACT_BYTES or handle.get("size_bytes", 0) > MAX_WORKSPACE_ARTIFACT_BYTES:
+        raise ValueError("Sealed workspace artifact exceeds maximum byte limit")
     LocalReadOnlyArtifactStore().verify(handle, grant_root=root, block_table_dir=staging / "blocks", verify_all_blocks=True)
     embedded = _verify_and_extract_embedded_receipt(root, handle["locator"], artifact["sha256"], size)
     expected_embedded = {key: value for key, value in receipt.items() if key not in _SELF_REF_RECEIPT_KEYS}
@@ -2222,8 +2811,28 @@ def _check_writer_process_terminated(state: State, project_id: str, agent_run_id
     return True, f"Workspace writer {agent_run_id} ended in terminal status={status!r}"
 
 
+def _reconcile_acceptance_leader(run_dir: Path, agent_run_id: str) -> tuple[bool, str]:
+    path = _acceptance_leader_path(run_dir, agent_run_id)
+    if not os.path.lexists(path):
+        return True, ""
+    try:
+        leader_rec = _read_leader_record(path.parent, path.name)
+    except (OSError, ValueError) as error:
+        return False, f"Could not inspect acceptance_command process identity: {error}"
+    if leader_rec is None:
+        return True, ""
+    marker = str(leader_rec.get("marker") or "").encode("ascii", errors="ignore") or None
+    ok, detail = processes.terminate_and_confirm_leader(
+        leader_rec.get("leader") or {}, pgid=leader_rec.get("pgid"), env_marker=marker,
+    )
+    if ok:
+        with suppress(OSError):
+            path.unlink(missing_ok=True)
+    return ok, detail
+
+
 def reconcile_stopped_writer(state: State, run: dict[str, Any], entry: dict[str, Any]) -> tuple[bool, str]:
-    """Confirm that a lost or stopping workspace writer process has exited and its scratch HOME is gone."""
+    """Confirm that a lost or stopping workspace writer and any acceptance subprocess have exited."""
     agent_run_id = str(entry.get("agent_run_id") or "")
     if entry.get("used_custom_runner"):
         return False, f"Custom workspace runner attempt {agent_run_id} termination is unconfirmed"
@@ -2233,6 +2842,11 @@ def reconcile_stopped_writer(state: State, run: dict[str, Any], entry: dict[str,
     ok, detail = _check_writer_process_terminated(state, project_id, agent_run_id)
     if not ok:
         return False, detail
+    run_id = str(run.get("run_id") or "")
+    if run_id:
+        acc_ok, acc_detail = _reconcile_acceptance_leader(state.root / "autopilot" / "runs" / run_id, agent_run_id)
+        if not acc_ok:
+            return False, acc_detail
     ws_dir = Path(entry["workspace_dir"]) if isinstance(entry.get("workspace_dir"), str) else (
         Path(run["config"]["workspace_dir"]) if (run.get("config") or {}).get("workspace_dir") else None
     )
@@ -2258,6 +2872,12 @@ def render_workspace_receipt_lines(receipt: dict[str, Any]) -> list[str]:
         f"    Round Commits ({len(commits)}): {'; '.join(commits[:8]) if commits else '(none)'}",
         f"    Dirty Tree ({len(status_lines)}): {dirty_summary}",
     ]
+    if isinstance(receipt.get("acceptance_check"), dict):
+        acc = receipt["acceptance_check"]
+        lines.append(
+            f"    Host Acceptance Command: passed={acc.get('passed')} reason={acc.get('reason')} "
+            f"exit_code={acc.get('exit_code')} mutated={acc.get('mutated_workspace')}"
+        )
     if stat_text := receipt.get("round_diff_stat"):
         lines.append("    Round Diff Stat: " + " | ".join(line.strip() for line in str(stat_text).splitlines()[-4:]))
     if files:

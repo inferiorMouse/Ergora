@@ -14,6 +14,7 @@ from ergora.autopilot import (
     _events,
     _receipts,
     _store,
+    _workspace,
     benchmark,
     experiment_cards,
     profiles,
@@ -180,7 +181,13 @@ def _acceptance_leaf_row(ctx: ExecContext, run: dict, leaf: dict) -> dict[str, A
 
 
 def _receipt_failure(report: dict) -> str | None:
-    return next((row["summary"] for row in report["leaf_results"] if row["status"] != "completed"), None)
+    leaf_failure = next((row["summary"] for row in report["leaf_results"] if row["status"] != "completed"), None)
+    if leaf_failure is not None:
+        return leaf_failure
+    acc = report.get("acceptance_command")
+    if isinstance(acc, dict) and acc.get("integrity_errors"):
+        return f"Host acceptance_command evidence could not be verified: {'; '.join(acc['integrity_errors'])}"
+    return None
 
 
 def _retained_rejections(run: dict, leaves: Sequence[dict], verdicts: list[dict]) -> list[str]:
@@ -205,8 +212,144 @@ def _has_revision_producer(run: dict[str, Any], leaves: Sequence[dict[str, Any]]
     )
 
 
+def _workspace_capture_state_key(run: dict[str, Any], leaf: dict[str, Any]) -> str:
+    node = run["node_states"].get(leaf["path"], {})
+    return canonical_sha256({
+        "last_run_id": node.get("last_run_id"),
+        "completed_round": node.get("completed_round"),
+        "workspace_receipt": node.get("workspace_receipt"),
+        "workspace_artifact": node.get("workspace_artifact"),
+        "workspace_dir": run["config"].get("workspace_dir"),
+    })
+
+
+def preverify_round_workspace_evidence(
+    ctx: ExecContext, run: dict[str, Any], leaves: Sequence[dict[str, Any]],
+) -> dict[str, tuple[str, tuple[dict[str, Any], dict[str, Any]] | None, str | None]]:
+    """Verify immutable sealed workspace captures and repo views OUTSIDE .state.lock."""
+    results: dict[str, tuple[str, tuple[dict[str, Any], dict[str, Any]] | None, str | None]] = {}
+    for leaf in leaves:
+        if not _workspace.workspace_authorized(run["config"], leaf):
+            continue
+        path = leaf["path"]
+        key = _workspace_capture_state_key(run, leaf)
+        try:
+            verified = _store.verify_completed_workspace_leaf(ctx.run_dir, run, leaf)
+            results[path] = (key, verified, None)
+        except (OSError, ValueError) as error:
+            results[path] = (key, None, str(error))
+    return results
+
+
+def _resolve_verified_workspace_capture(
+    ctx: ExecContext,
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    preverified: dict[str, tuple[str, tuple[dict[str, Any], dict[str, Any]] | None, str | None]] | None,
+) -> tuple[tuple[dict[str, Any], dict[str, Any]] | None, str | None]:
+    path = leaf["path"]
+    if preverified is not None and path in preverified:
+        key, verified, err = preverified[path]
+        if key == _workspace_capture_state_key(run, leaf):
+            return verified, err
+    try:
+        return _store.verify_completed_workspace_leaf(ctx.run_dir, run, leaf), None
+    except (OSError, ValueError) as error:
+        return None, str(error)
+
+
+def _evaluate_acceptance_leaf_check(
+    ctx: ExecContext,
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    expected: dict[str, Any],
+    preverified: dict[str, tuple[str, tuple[dict[str, Any], dict[str, Any]] | None, str | None]] | None,
+) -> tuple[dict[str, Any], str | None]:
+    path = leaf["path"]
+    verified, err = _resolve_verified_workspace_capture(ctx, run, leaf, preverified)
+    if err is not None:
+        detail = f"capture_verification_failed: {err}"
+        return {"node": path, "passed": False, "integrity_error": True, "reason": detail}, f"{path}: {detail}"
+    receipt = verified[0] if verified is not None else None
+    acc = receipt.get("acceptance_check") if isinstance(receipt, dict) else None
+    if (
+        not isinstance(acc, dict)
+        or acc.get("argv") != expected["argv"]
+        or acc.get("isolation") != expected["isolation"]
+        or acc.get("timeout_seconds") != expected["timeout_seconds"]
+        or bool(acc.get("expose_output", False)) != bool(expected.get("expose_output", False))
+    ):
+        detail = "missing_or_mismatched_acceptance_receipt"
+        return {"node": path, "passed": False, "integrity_error": True, "reason": detail}, f"{path}: {detail}"
+    passed = (
+        acc.get("executed") is True
+        and acc.get("passed") is True
+        and acc.get("exit_code") == 0
+        and acc.get("timed_out") is False
+        and acc.get("mutated_workspace") is False
+    )
+    row = {
+        "node": path,
+        "passed": passed,
+        "executed": bool(acc.get("executed")),
+        "exit_code": acc.get("exit_code"),
+        "timed_out": bool(acc.get("timed_out")),
+        "mutated_workspace": bool(acc.get("mutated_workspace")),
+        "reason": str(acc.get("reason") or ("passed" if passed else "failed")),
+        "head": acc.get("head"),
+        "isolation": acc.get("isolation"),
+    }
+    return row, None
+
+
+def _verify_acceptance_command_report(
+    ctx: ExecContext,
+    run: dict[str, Any],
+    leaves: Sequence[dict[str, Any]],
+    *,
+    preverified_captures: dict[str, tuple[str, tuple[dict[str, Any], dict[str, Any]] | None, str | None]] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        expected = _store.load_admitted_acceptance_command(ctx.run_dir, run)
+    except (OSError, ValueError) as error:
+        return {
+            "argv": [],
+            "isolation": "",
+            "timeout_seconds": 0,
+            "passed": False,
+            "integrity_errors": [f"acceptance_command_admission_invalid: {error}"],
+            "checks": [],
+        }
+    if expected is None:
+        return None
+    ws_leaves = [leaf for leaf in leaves if _workspace.workspace_authorized(run["config"], leaf)]
+    checks: list[dict[str, Any]] = []
+    integrity_errors: list[str] = []
+    if not ws_leaves:
+        integrity_errors.append("no_workspace_authorized_leaves")
+    for leaf in ws_leaves:
+        row, integrity_err = _evaluate_acceptance_leaf_check(ctx, run, leaf, expected, preverified_captures)
+        checks.append(row)
+        if integrity_err is not None:
+            integrity_errors.append(integrity_err)
+    passed_all = not integrity_errors and bool(checks) and all(item["passed"] for item in checks)
+    return {
+        "argv": list(expected["argv"]),
+        "isolation": expected["isolation"],
+        "timeout_seconds": expected["timeout_seconds"],
+        "passed": passed_all,
+        "integrity_errors": integrity_errors,
+        "checks": checks,
+    }
+
+
 def build_acceptance_report(
-    ctx: ExecContext, run: dict[str, Any], leaves: Sequence[dict], *, evidence_trust: dict[str, Any] | None = None,
+    ctx: ExecContext,
+    run: dict[str, Any],
+    leaves: Sequence[dict],
+    *,
+    evidence_trust: dict[str, Any] | None = None,
+    preverified_captures: dict[str, tuple[str, tuple[dict[str, Any], dict[str, Any]] | None, str | None]] | None = None,
 ) -> dict[str, Any]:
     leaf_rows = [_acceptance_leaf_row(ctx, run, leaf) for leaf in leaves]
     review_verdicts = [
@@ -229,6 +372,8 @@ def build_acceptance_report(
     }
     if retained := _retained_rejections(run, leaves, review_verdicts):
         report["retained_rejections"] = retained
+    if (acc_report := _verify_acceptance_command_report(ctx, run, leaves, preverified_captures=preverified_captures)) is not None:
+        report["acceptance_command"] = acc_report
     if evidence_trust is not None:
         report["review_stage"] = evidence_trust["review_stage"]
         report["evidence_trust_level"] = evidence_trust["evidence_trust_level"]
@@ -589,6 +734,9 @@ def _can_auto_accept(
     report: dict[str, Any],
     evidence_trust: dict[str, Any] | None,
 ) -> bool:
+    acc = report.get("acceptance_command")
+    if isinstance(acc, dict) and not acc.get("passed"):
+        return False
     if report["all_reviews_approved"]:
         return True
     if not leaves or report["review_verdicts"] or evidence_trust is not None or "benchmark" in run["config"].get("loop", {}):
@@ -599,11 +747,18 @@ def _can_auto_accept(
     )
 
 
-def finish_round_or_loop(ctx: ExecContext, run: dict[str, Any]) -> dict[str, Any]:
+def finish_round_or_loop(
+    ctx: ExecContext,
+    run: dict[str, Any],
+    *,
+    preverified_captures: dict[str, tuple[str, tuple[dict[str, Any], dict[str, Any]] | None, str | None]] | None = None,
+) -> dict[str, Any]:
     """Persist a new auto-revision round or the final acceptance state."""
     leaves = _store.bind_frozen_review_requirements(ctx.run_dir, run, complete=True)
     evidence_trust = _store.evaluate_run_evidence_trust(run)
-    report = build_acceptance_report(ctx, run, leaves, evidence_trust=evidence_trust)
+    report = build_acceptance_report(
+        ctx, run, leaves, evidence_trust=evidence_trust, preverified_captures=preverified_captures,
+    )
     rejected = {row["node"] for row in report["review_verdicts"]
                 if row["review_requirement"] == "required" and row["verdict"] == "request-changes"}
     stop = _store.read_stop_reason(ctx.run_dir, run)
@@ -652,6 +807,47 @@ def _rejected_acceptance_reason(run: dict[str, Any], at_max: bool) -> str:
     return f"Independent review requested changes{limit}. Operator decision required."
 
 
+def _can_extend_budget(run: dict[str, Any], *, kind: str | None = None) -> bool:
+    if "owner_clock" in run or "benchmark" in run["config"].get("loop", {}):
+        return False
+    budget = run["config"]["budget"]
+    if kind == "budget_exhausted":
+        if "tool_clock" in (run.get("admission") or {}):
+            return False
+        elapsed_ceil = math.ceil(float(run.get("execution_elapsed_seconds") or 0.0))
+        return int(budget["wall_seconds"]) < profiles.MAX_WALL_SECONDS and elapsed_ceil < profiles.MAX_WALL_SECONDS
+    if kind == "final_acceptance":
+        return int(budget["max_rounds"]) < profiles.MAX_ROUNDS
+    return True
+
+
+def _with_extend_option(options: list[str], run: dict[str, Any], *, at_max: bool) -> list[str]:
+    if not at_max or not _can_extend_budget(run, kind="final_acceptance") or "extend" in options:
+        return options
+    if "abort" in options:
+        idx = options.index("abort")
+        return [*options[:idx], "extend", *options[idx:]]
+    return [*options, "extend"]
+
+
+def _acceptance_gate_reason(
+    run: dict[str, Any], report: dict[str, Any], *, rejected: bool, at_max: bool,
+) -> str:
+    acc = report.get("acceptance_command")
+    if retained := report.get("retained_rejections"):
+        return f"Required review requested changes outside the revision scope: {', '.join(retained)}. Operator decision required."
+    if rejected:
+        return _rejected_acceptance_reason(run, at_max)
+    if isinstance(acc, dict) and not acc.get("passed"):
+        details = "; ".join(f"{item['node']}={item['reason']}" for item in acc.get("checks", ()) if not item.get("passed"))
+        return f"Host acceptance_command did not pass ({details or 'failed'}). Operator decision required."
+    if not report["all_reviews_approved"]:
+        if not report["review_verdicts"]:
+            return "All workflow nodes completed (no reviewer leaf declared); ready for operator acceptance."
+        return "Required reviewer approval is missing. Operator acceptance required."
+    return "All workflow nodes completed; ready for final human acceptance."
+
+
 def _final_acceptance_reason_and_options(
     run: dict[str, Any],
     report: dict[str, Any],
@@ -666,29 +862,24 @@ def _final_acceptance_reason_and_options(
             f"Measured-adoption review retained evidence_trust_level={evidence_trust['evidence_trust_level']} "
             f"(measured_adoption_eligible=false); {evidence_trust['reason']}"
         )
-        return (f"{failure}. {reason}" if failure else reason), (["abort"] if at_max else ["revise", "abort"])
+        base = ["abort"] if at_max else ["revise", "abort"]
+        return (f"{failure}. {reason}" if failure else reason), _with_extend_option(base, run, at_max=at_max)
     if failure is not None:
-        return failure, (["abort"] if at_max else ["revise", "abort"])
+        base = ["abort"] if at_max else ["revise", "abort"]
+        return failure, _with_extend_option(base, run, at_max=at_max)
     if evidence_trust is not None and not report["all_reviews_approved"]:
-        reason = "Measured-adoption acceptance requires independent reviewer approval."
-        return reason, (["abort"] if at_max else ["revise", "abort"])
+        base = ["abort"] if at_max else ["revise", "abort"]
+        return "Measured-adoption acceptance requires independent reviewer approval.", _with_extend_option(base, run, at_max=at_max)
     if run.get("loop_stop_reason") == "recurring_stall":
         return "Verified stall. Diagnostic authorization or time is exhausted. Further work needs a fresh grant.", ["approve", "abort"]
     if run.get("loop_stop_reason") == "max_rounds" and not rejected:
-        return "Round budget exhausted. Review the completed evidence. Further work needs a fresh grant.", ["approve", "abort"]
-    if retained := report.get("retained_rejections"):
-        reason = f"Required review requested changes outside the revision scope: {', '.join(retained)}. Operator decision required."
-    elif rejected:
-        reason = _rejected_acceptance_reason(run, at_max)
-    elif not report["all_reviews_approved"]:
-        if not report["review_verdicts"]:
-            reason = "All workflow nodes completed (no reviewer leaf declared); ready for operator acceptance."
-        else:
-            reason = "Required reviewer approval is missing. Operator acceptance required."
-    else:
-        reason = "All workflow nodes completed; ready for final human acceptance."
+        return (
+            "Round budget exhausted. Review the completed evidence. Extend max_rounds or approve/abort.",
+            _with_extend_option(["approve", "abort"], run, at_max=at_max),
+        )
+    reason = _acceptance_gate_reason(run, report, rejected=rejected, at_max=at_max)
     options = ["approve", "abort"] if at_max else ["approve", "revise", "abort"]
-    return reason, options
+    return reason, _with_extend_option(options, run, at_max=at_max)
 
 
 def _pause_final_acceptance(
@@ -761,8 +952,12 @@ def pause_at_leaf(
         )
         options = ["abort"]
     elif kind == "budget_exhausted":
-        summary = f"{run['stop_reason']}. Further work requires a fresh wall grant."
-        options = ["abort"]
+        if _can_extend_budget(run, kind="budget_exhausted"):
+            summary = f"{run['stop_reason']}. Use 'decide <run_id> extend --wall-seconds N' to continue or abort."
+            options = ["extend", "abort"]
+        else:
+            summary = f"{run['stop_reason']}. Further work requires a fresh wall grant."
+            options = ["abort"]
     elif kind == "external_action":
         summary = f"Approve the external action by {leaf['path']} for round {run['round']}."
         options = ["approve", "abort"]
@@ -922,34 +1117,68 @@ class DecisionRequest:
     action: str
     note: str | None
     carryover_blockers: tuple[str, ...]
+    wall_seconds: int | None = None
+    max_rounds: int | None = None
 
     @classmethod
-    def normalized(cls, action: str, note: str | None, blockers: Sequence[str] | None) -> DecisionRequest:
-        if action not in ("approve", "revise", "abort"):
-            raise ValueError("Decision action must be 'approve', 'revise', or 'abort'")
+    def normalized(
+        cls,
+        action: str,
+        note: str | None,
+        blockers: Sequence[str] | None,
+        *,
+        wall_seconds: int | None = None,
+        max_rounds: int | None = None,
+    ) -> DecisionRequest:
+        if action not in ("approve", "revise", "abort", "extend"):
+            raise ValueError("Decision action must be 'approve', 'revise', 'abort', or 'extend'")
+        if action != "extend" and (wall_seconds is not None or max_rounds is not None):
+            raise ValueError("wall_seconds and max_rounds overrides are only supported with action='extend'")
+        norm_wall: int | None = None
+        norm_rounds: int | None = None
+        if action == "extend":
+            if wall_seconds is None and max_rounds is None:
+                raise ValueError("Action 'extend' requires at least one of --wall-seconds or --max-rounds")
+            if wall_seconds is not None:
+                norm_wall = profiles._require_int_range(wall_seconds, "budget.wall_seconds", 10, profiles.MAX_WALL_SECONDS)
+            if max_rounds is not None:
+                norm_rounds = profiles._require_int_range(max_rounds, "budget.max_rounds", 1, profiles.MAX_ROUNDS)
         cleaned = (note.strip() or None) if isinstance(note, str) else None
         if cleaned and len(cleaned) > 16_384:
             raise ValueError("Decision note exceeds 16384 characters")
         ids = tuple(sorted({item.strip() for item in blockers or () if isinstance(item, str) and item.strip()}))
         if len(ids) > profiles.MAX_CARRYOVER_BLOCKERS or any(len(item) > 256 for item in ids):
             raise ValueError("Decision carryover blocker IDs exceed their count or length limit")
-        return cls(action, cleaned, ids)
+        return cls(action, cleaned, ids, norm_wall, norm_rounds)
 
     def require_match(self, entry: dict) -> None:
         conflict = f"Conflicting request for committed decision_id {entry['decision_id']!r}"
         if entry["action"] == "revise" and "carryover_blockers" not in entry:
             raise ValueError(f"{conflict}. The original revision has no recorded carryover selection")
-        if (self.action, self.note, list(self.carryover_blockers)) != (
-            entry["action"], entry.get("note"), entry.get("carryover_blockers", []),
+        if (self.action, self.note, list(self.carryover_blockers), self.wall_seconds, self.max_rounds) != (
+            entry["action"],
+            entry.get("note"),
+            entry.get("carryover_blockers", []),
+            entry.get("wall_seconds"),
+            entry.get("max_rounds"),
         ):
             raise ValueError(conflict)
 
 
-def apply_final_decision(ctx: ExecContext, run: dict, request: DecisionRequest, leaves: Sequence[dict]) -> tuple[str, dict]:
+def apply_final_decision(
+    ctx: ExecContext,
+    run: dict,
+    request: DecisionRequest,
+    leaves: Sequence[dict],
+    *,
+    preverified_captures: dict[str, tuple[str, tuple[dict[str, Any], dict[str, Any]] | None, str | None]] | None = None,
+) -> tuple[str, dict]:
     action, note = request.action, request.note
     if action == "approve":
         evidence_trust = _store.evaluate_run_evidence_trust(run)
-        report = build_acceptance_report(ctx, run, leaves, evidence_trust=evidence_trust)
+        report = build_acceptance_report(
+            ctx, run, leaves, evidence_trust=evidence_trust, preverified_captures=preverified_captures,
+        )
         failure = _receipt_failure(report)
         if evidence_trust is not None and not evidence_trust["measured_adoption_eligible"]:
             reason = (
@@ -1026,7 +1255,147 @@ def apply_node_decision(ctx: ExecContext, run: dict, request: DecisionRequest) -
     return event
 
 
-def _apply_transition(ctx: ExecContext, run: dict, request: DecisionRequest) -> tuple[str, dict] | None:
+def _validated_budget_extension(
+    run: dict[str, Any], request: DecisionRequest, kind: str,
+) -> tuple[dict[str, int], dict[str, int]]:
+    budget = run["config"]["budget"]
+    elapsed_ceil = math.ceil(float(run.get("execution_elapsed_seconds") or 0.0))
+    if request.wall_seconds is not None and "tool_clock" in (run.get("admission") or {}):
+        raise ValueError("Cannot extend wall_seconds on a run with a frozen tool grant; start a fresh run")
+    if request.wall_seconds is not None and request.wall_seconds <= max(int(budget["wall_seconds"]), elapsed_ceil):
+        raise ValueError(
+            f"wall_seconds ({request.wall_seconds}) must exceed current budget ({budget['wall_seconds']}) and elapsed ({elapsed_ceil})"
+        )
+    if request.max_rounds is not None and request.max_rounds <= max(int(budget["max_rounds"]), int(run["round"])):
+        raise ValueError(
+            f"max_rounds ({request.max_rounds}) must exceed current budget ({budget['max_rounds']}) and round ({run['round']})"
+        )
+    if kind == "budget_exhausted" and request.wall_seconds is None:
+        raise ValueError("Extending a budget_exhausted checkpoint requires --wall-seconds")
+    if kind == "final_acceptance" and request.max_rounds is None:
+        raise ValueError("Extending a final_acceptance checkpoint requires --max-rounds")
+    previous_budget = {"wall_seconds": int(budget["wall_seconds"]), "max_rounds": int(budget["max_rounds"])}
+    updated_budget = {
+        "wall_seconds": request.wall_seconds if request.wall_seconds is not None else int(budget["wall_seconds"]),
+        "max_rounds": request.max_rounds if request.max_rounds is not None else int(budget["max_rounds"]),
+    }
+    return previous_budget, updated_budget
+
+
+def _commit_budget_fields(run: dict[str, Any], request: DecisionRequest) -> None:
+    budget = run["config"]["budget"]
+    defaulted = list(budget["defaulted_fields"]) if isinstance(budget.get("defaulted_fields"), list) else None
+    for key, new_val in (("wall_seconds", request.wall_seconds), ("max_rounds", request.max_rounds)):
+        if new_val is not None:
+            budget[key] = new_val
+            if defaulted is not None and key in defaulted:
+                defaulted.remove(key)
+    if defaulted is not None:
+        budget["defaulted_fields"] = defaulted
+
+
+def _apply_wall_budget_extension(
+    run: dict[str, Any],
+    request: DecisionRequest,
+    leaves: Sequence[dict[str, Any]],
+    budgets: tuple[dict[str, int], dict[str, int]],
+) -> tuple[str, dict[str, Any]]:
+    previous_budget, updated_budget = budgets
+    if request.carryover_blockers:
+        raise ValueError("carryover_blockers is not supported when extending a mid-round budget_exhausted pause")
+    _commit_budget_fields(run, request)
+    for leaf in leaves:
+        nstate = run["node_states"][leaf["path"]]
+        if nstate["status"] == "cancelled" or (
+            nstate["status"] == "failed" and nstate.get("timeout_reason") == "wall_timeout"
+        ):
+            _store.reset_node_outcome(nstate)
+            nstate.pop("timeout_grant", None)
+    if request.note is not None:
+        run["feedback_notes"].append({"round": run["round"], "source": "operator-extend", "note": request.note})
+    run["pending_decision"] = None
+    run["stop_reason"] = None
+    run["finished_at"] = None
+    run["status"] = "running"
+    sync_cursor(run)
+    return "budget_extended", {
+        "round": run["round"],
+        "previous_budget": previous_budget,
+        "updated_budget": updated_budget,
+        "note": request.note,
+    }
+
+
+def _apply_round_budget_extension(
+    ctx: ExecContext,
+    run: dict[str, Any],
+    request: DecisionRequest,
+    leaves: Sequence[dict[str, Any]],
+    *,
+    preverified_captures: dict[str, tuple[str, tuple[dict[str, Any], dict[str, Any]] | None, str | None]] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    previous_budget, updated_budget = _validated_budget_extension(run, request, "final_acceptance")
+    effective_note = request.note
+    if effective_note is None:
+        # Build acceptance report and read reviewer rejections BEFORE mutating budget.
+        evidence_trust = _store.evaluate_run_evidence_trust(run)
+        report = build_acceptance_report(
+            ctx, run, leaves, evidence_trust=evidence_trust, preverified_captures=preverified_captures,
+        )
+        rejected = {
+            row["node"] for row in report["review_verdicts"]
+            if row["review_requirement"] == "required" and row["verdict"] == "request-changes"
+        }
+        if not rejected:
+            raise ValueError("Action 'extend' at final_acceptance requires --note when no reviewer requested changes")
+        effective_note = _reviewer_rejection_notes(ctx, run, leaves, report, rejected)
+    _commit_budget_fields(run, request)
+    run["pending_decision"] = None
+    run["stop_reason"] = None
+    run.pop("loop_stop_reason", None)
+    run["status"] = "running"
+    details = begin_next_round(
+        run,
+        source="operator-extend",
+        note=effective_note,
+        carryover_blockers=request.carryover_blockers,
+    )
+    return "round_started", {**details, "previous_budget": previous_budget, "updated_budget": updated_budget}
+
+
+def _apply_budget_extension(
+    ctx: ExecContext,
+    run: dict[str, Any],
+    request: DecisionRequest,
+    leaves: Sequence[dict[str, Any]],
+    *,
+    preverified_captures: dict[str, tuple[str, tuple[dict[str, Any], dict[str, Any]] | None, str | None]] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    pending = run["pending_decision"]
+    kind = pending["kind"]
+    if kind not in ("budget_exhausted", "final_acceptance"):
+        raise ValueError("Action 'extend' is only supported on budget_exhausted or final_acceptance checkpoints")
+    if "extend" not in (pending.get("options") or ()):
+        raise ValueError("Action 'extend' is not offered for this checkpoint")
+    if not _can_extend_budget(run, kind=kind):
+        raise ValueError("Cannot extend this Autopilot run's budget; start a fresh run with a new grant")
+    if kind == "final_acceptance" and int(run["round"]) < int(run["config"]["budget"]["max_rounds"]):
+        raise ValueError("Action 'extend' at final_acceptance is only available once budget.max_rounds is reached")
+    if kind == "budget_exhausted":
+        budgets = _validated_budget_extension(run, request, kind)
+        return _apply_wall_budget_extension(run, request, leaves, budgets)
+    return _apply_round_budget_extension(
+        ctx, run, request, leaves, preverified_captures=preverified_captures,
+    )
+
+
+def _apply_transition(
+    ctx: ExecContext,
+    run: dict,
+    request: DecisionRequest,
+    *,
+    preverified_captures: dict[str, tuple[str, tuple[dict[str, Any], dict[str, Any]] | None, str | None]] | None = None,
+) -> tuple[str, dict] | None:
     final = run["pending_decision"]["kind"] == "final_acceptance"
     leaves = _store.bind_frozen_review_requirements(ctx.run_dir, run, complete=final and request.action == "approve")
     if request.action == "revise" and "benchmark" in run["config"].get("loop", {}) and (
@@ -1039,29 +1408,41 @@ def _apply_transition(ctx: ExecContext, run: dict, request: DecisionRequest) -> 
         run["pending_decision"] = None
         run["finished_at"] = now()
         return "run_aborted", {"reason": run["stop_reason"], "round": run["round"]}
+    if request.action == "extend":
+        return _apply_budget_extension(ctx, run, request, leaves, preverified_captures=preverified_captures)
     if run["pending_decision"]["kind"] == "budget_exhausted":
-        raise ValueError("Further execution requires a fresh wall grant")
+        raise ValueError("Further execution requires extending budget.wall_seconds or starting a fresh wall grant")
     if run["pending_decision"]["kind"] == "external_action" and request.action != "approve":
         raise ValueError("The external action requires approval of the displayed decision ID")
     if run["pending_decision"]["kind"] == "workspace_handoff_required":
         raise ValueError("Abort this Autopilot run. The leaf requires formal workspace authorization through the project's development workflow.")
     if final:
-        return apply_final_decision(ctx, run, request, leaves)
+        return apply_final_decision(ctx, run, request, leaves, preverified_captures=preverified_captures)
     return apply_node_decision(ctx, run, request)
 
 
-def apply_decision(ctx: ExecContext, run: dict, request: DecisionRequest) -> dict[str, Any]:
-    if request.carryover_blockers and request.action != "revise":
-        raise ValueError("carryover_blockers is only supported with action='revise'")
+def apply_decision(
+    ctx: ExecContext,
+    run: dict,
+    request: DecisionRequest,
+    *,
+    preverified_captures: dict[str, tuple[str, tuple[dict[str, Any], dict[str, Any]] | None, str | None]] | None = None,
+) -> dict[str, Any]:
+    if request.carryover_blockers and request.action not in ("revise", "extend"):
+        raise ValueError("carryover_blockers is only supported with action='revise' or 'extend'")
     pending = run["pending_decision"]
-    entry = {
+    entry: dict[str, Any] = {
         "decision_id": pending["decision_id"], "recorded_at": now(), "action": request.action,
         "node": pending["node"], "short_node": pending["short_node"], "phase": pending["phase"],
         "round": run["round"], "note": request.note, "carryover_blockers": list(request.carryover_blockers),
     }
+    if request.wall_seconds is not None:
+        entry["wall_seconds"] = request.wall_seconds
+    if request.max_rounds is not None:
+        entry["max_rounds"] = request.max_rounds
     if "action_sha256" in pending:
         entry["action_sha256"] = pending["action_sha256"]
-    event = _apply_transition(ctx, run, request)
+    event = _apply_transition(ctx, run, request, preverified_captures=preverified_captures)
     planned: list[dict[str, Any]] = [{"event": "decision_recorded"}]
     if event is not None:
         name, details = event

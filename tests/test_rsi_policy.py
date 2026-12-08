@@ -474,7 +474,6 @@ def test_observer_authenticates_combined_task_scope_above_inline_limit(tmp_path)
     import json
 
     from ergora.agents import mcp
-    from ergora.autopilot import observer_input
     from ergora.storage.artifacts import LocalReadOnlyArtifactStore
     from ergora.storage.state import State
 
@@ -483,7 +482,6 @@ def test_observer_authenticates_combined_task_scope_above_inline_limit(tmp_path)
     runs.mkdir(exist_ok=True)
     attempt, digest = "a" * 32, "f" * 64
     leaf = {"path": "root/review"}
-    prepared = {"digest": digest}
     (tmp_path / "trace").write_bytes(b"sample")
     table = tmp_path / "blocks"
     handle = LocalReadOnlyArtifactStore().register(tmp_path, "trace", media_type="text/plain", block_table_dir=table,
@@ -514,9 +512,11 @@ def test_observer_authenticates_combined_task_scope_above_inline_limit(tmp_path)
         native = {"scope": {"path": str(path), "sha256": sha},
                   "native": mcp.native_receipt(audit.read_bytes(), audit, sha, expected_tools=doc["tools"])}
         audit.write_text(listed(tools))
-        observer_input._verify_workspace_mcp(
-            state, {"task_mcp": native, "binding": {"tool": "codex"}}, prepared, leaf, attempt, inventory,
-        )
+        loaded = mcp.read_scope(path, sha)
+        assert loaded["run_id"] == attempt and loaded["input_digest"] == digest and loaded["instance"] == leaf["path"]
+        assert {uri: {k: entry[k] for k in ("size", "sha256", "sources")} for uri, entry in loaded["files"].items()} == inventory
+        verified = mcp.verify_native(audit, sha, expected_tools=loaded["tools"])
+        assert verified == native["native"]
     assert 16_000_000 < len(json.dumps(scope).encode()) < 16_262_144
     verify(scope, scope["tools"])
     files.clear()

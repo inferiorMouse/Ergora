@@ -1816,13 +1816,18 @@ def test_write_exclusive_meta_fd_fsyncs_parent_before_unlink(
             real_unlink(*args, **kwargs)
 
         with monkeypatch.context() as mp:
+            # Verify portable link->fsync->unlink->fsync fallback when renameat2 is unavailable.
+            from ergora.storage import assets
+
+            mp.setattr(assets, "_linux_renameat2_noreplace", lambda *a, **kw: False)
             mp.setattr(os, "link", tracked_link)
             mp.setattr(os, "fsync", tracked_fsync)
             mp.setattr(os, "unlink", tracked_unlink)
             _workspace._write_exclusive_meta_fd(repo_fd, "commit.json", b'{"ok":true}\n')
     finally:
         os.close(repo_fd)
-    assert events == ["link", "fsync_dir", "unlink"]
+    assert events == ["link", "fsync_dir", "unlink", "fsync_dir"]
+    assert (tmp_path / "commit.json").stat().st_nlink == 1
     assert (tmp_path / "commit.json").read_bytes() == b'{"ok":true}\n'
 
 

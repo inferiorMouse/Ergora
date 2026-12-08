@@ -488,25 +488,28 @@ def _format_single_leaf_row(leaf: dict[str, Any], nstate: dict[str, Any]) -> tup
 
 
 def _node_has_retry_hint_attempt(run: dict[str, Any], node: dict[str, Any], state: State | None) -> bool:
-    if node.get("status") != "failed":
+    status = node.get("status")
+    if status not in ("failed", "cancelled"):
         return False
     attempt, digest = node.get("last_run_id"), node.get("last_input_digest")
     if attempt is None and digest is None:
         origin = node.get("retry_origin")
         if isinstance(origin, dict) and origin.get("round") == run.get("round"):
             attempt, digest = origin.get("last_run_id"), origin.get("last_input_digest")
+        elif node.get("output_sha256") is None:
+            return True
     if not (isinstance(attempt, str) and attempt and isinstance(digest, str) and digest):
         return False
     if state is None:
         return True
-    try:
-        rec = agent_sources.record(state, str(run.get("project") or ""), attempt)
-    except (OSError, ValueError):
-        return False
+    rec = agent_sources.find_run(state, str(run.get("project") or ""), attempt)
+    if rec is None:
+        return status == "cancelled" and node.get("output_sha256") is None and not agent_sources.run_id_exists(state, attempt)
+    allowed = ("cancelled", "failed", "timed_out") if status == "cancelled" else ("failed", "timed_out")
     return (
         rec.get("kind") == "composition-agent-run"
         and rec.get("input_digest") == digest
-        and rec.get("status") in ("failed", "timed_out")
+        and rec.get("status") in allowed
     )
 
 
@@ -807,6 +810,23 @@ def _register_run_parsers(ops: Any) -> None:
         help="Explicit isolated workspace directory authorizing controlled local write/shell leaves",
     )
     start_cmd.add_argument(
+        "--acceptance-arg",
+        action="append",
+        default=None,
+        metavar="ARG",
+        help="Immutable host acceptance command argv token (repeatable, requires --workspace-dir)",
+    )
+    start_cmd.add_argument(
+        "--acceptance-isolation",
+        choices=sorted(profiles.VALID_ACCEPTANCE_ISOLATIONS),
+        help="Isolation mode for host acceptance_command (workspace or detached-worktree)",
+    )
+    start_cmd.add_argument(
+        "--acceptance-timeout",
+        type=int,
+        help="Timeout in seconds for host acceptance_command (1-3600)",
+    )
+    start_cmd.add_argument(
         "--mode",
         choices=sorted(profiles.VALID_MODES),
         help="Override leaf execution mode (text-only or task-mcp)",
@@ -887,11 +907,13 @@ def register_autopilot_parser(commands: Any) -> None:
     init_cmd.add_argument("--workflow", default="training-optimization", help="Bundled workflow preset")
     init_cmd.add_argument("--out", type=Path, help="Create a new file instead of writing to stdout")
 
-    decide_cmd = ops.add_parser("decide", help="Approve, revise, or abort a paused Autopilot checkpoint")
+    decide_cmd = ops.add_parser("decide", help="Approve, revise, extend, or abort a paused Autopilot checkpoint")
     decide_cmd.add_argument("run_id", help="Autopilot run ID")
-    decide_cmd.add_argument("action", choices=("approve", "revise", "abort"))
+    decide_cmd.add_argument("action", choices=("approve", "revise", "extend", "abort"))
     decide_cmd.add_argument("--note", help="Operator feedback or acceptance note (required for revise)")
     decide_cmd.add_argument("--decision-id", help="Expected pending decision_id to prevent duplicate approvals")
+    decide_cmd.add_argument("--wall-seconds", type=int, help="New total budget.wall_seconds ceiling for action=extend")
+    decide_cmd.add_argument("--max-rounds", type=int, help="New total budget.max_rounds ceiling for action=extend")
 
     note_cmd = ops.add_parser("note", help="Append non-blocking operator guidance to an active or paused Autopilot run")
     note_cmd.add_argument("run_id", help="Autopilot run ID")
@@ -1098,11 +1120,24 @@ def _handle_start(state: State, args: Any) -> int:
     overrides = {key: getattr(args, key, None) for key in ("goal", "mode", "wall_seconds", "max_concurrency",
                                                             "max_rounds", "review_packet", "repo_view", "owner_receipts",
                                                             "workspace_dir")}
+    acceptance_args = getattr(args, "acceptance_arg", None)
+    acceptance_iso = getattr(args, "acceptance_isolation", None)
+    acceptance_timeout = getattr(args, "acceptance_timeout", None)
+    acceptance_command: dict[str, Any] | None = None
+    if acceptance_args is not None:
+        acceptance_command = {"argv": list(acceptance_args)}
+        if acceptance_iso is not None:
+            acceptance_command["isolation"] = acceptance_iso
+        if acceptance_timeout is not None:
+            acceptance_command["timeout_seconds"] = acceptance_timeout
+    elif acceptance_iso is not None or acceptance_timeout is not None:
+        raise ValueError("--acceptance-isolation and --acceptance-timeout require --acceptance-arg")
     overrides.update(human_gates=args.human_gate, auto_accept=True if args.auto_accept else None,
                      inactivity_timeout_seconds=getattr(args, "inactivity_timeout", None),
                      checkpoint_ttl_seconds=args.checkpoint_ttl, evidence_files=args.evidence_file,
                      leaf_skills=_parse_leaf_skills(getattr(args, "leaf_skill", None) or []) or None,
-                     allowed_tools=getattr(args, "allow_tool", None))
+                     allowed_tools=getattr(args, "allow_tool", None),
+                     acceptance_command=acceptance_command)
     options = engine.bind_start_options(overrides, auto_advance=not args.no_advance, on_event=on_event)
     run = engine.start_run(state, profile_name=args.profile, config_path=args.config, options=options)
     code = _execution_exit_code(run)
@@ -1172,6 +1207,8 @@ def _handle_decide(state: State, args: Any) -> int:
             expected_decision_id=args.decision_id,
             auto_advance=not bool(args.no_advance),
             on_event=on_event,
+            wall_seconds=getattr(args, "wall_seconds", None),
+            max_rounds=getattr(args, "max_rounds", None),
         ),
         carryover_blockers=list(raw_carryover) if raw_carryover else None,
     )

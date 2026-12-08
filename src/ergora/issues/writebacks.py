@@ -389,9 +389,14 @@ def send(state: State, project_id: str, digest: str, expected_revision: int, *, 
     with state.connect() as db:
         db.execute('BEGIN IMMEDIATE')
         current = _load(db, project_id, digest)
-        _revision(json.loads(db.execute('SELECT document FROM projects WHERE id=?', (project_id,)).fetchone()[0]), expected_revision)
         if current['attempt'] != attempt:
             raise ValueError('Original issue writeback attempt changed before its result could be saved')
+        # The external write already succeeded for this committed attempt; never drop its verified receipt
+        # if the project revision incremented while the request was in flight.
+        if current['result'] is not None:
+            if current['result'] == result:
+                return status(state, project_id, digest)
+            raise ValueError('Original issue writeback result was already recorded with different content')
         db.execute('UPDATE issue_writebacks SET result=? WHERE project=? AND sha=?',
                    (json.dumps(result, ensure_ascii=False), project_id, digest))
     return status(state, project_id, digest)

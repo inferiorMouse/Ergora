@@ -51,10 +51,12 @@ class AdvanceRunPayload(AutopilotPayload):
 
 
 class DecideRunPayload(AutopilotPayload):
-    action: Literal["approve", "revise", "abort"]
+    action: Literal["approve", "revise", "extend", "abort"]
     decision_id: str = Field(min_length=1, max_length=64)
     note: str | None = Field(default=None, max_length=16_384)
     carryover_blockers: list[str] | None = None
+    wall_seconds: int | None = Field(default=None, ge=10, le=86_400)
+    max_rounds: int | None = Field(default=None, ge=1, le=20)
     advance: bool = False
 
 
@@ -221,6 +223,8 @@ def _register_run_routes(router: APIRouter, state: State) -> None:
                         note=body.note,
                         expected_decision_id=body.decision_id,
                         auto_advance=body.advance,
+                        wall_seconds=body.wall_seconds,
+                        max_rounds=body.max_rounds,
                     ),
                     carryover_blockers=body.carryover_blockers,
                 ),

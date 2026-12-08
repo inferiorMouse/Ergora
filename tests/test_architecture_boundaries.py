@@ -92,7 +92,7 @@ def test_control_plane_import_graph_is_acyclic(local_dependencies):
     ("ergora.runtime.budget_clock", set()),
     ("ergora.evidence.handoff", {
         "ergora._paths", "ergora.configuration", "ergora.configuration.validation",
-        "ergora.storage.candidate_exports", "ergora.issues.identity",
+        "ergora.storage.assets", "ergora.storage.candidate_exports", "ergora.issues.identity",
     }),
     ("ergora.runtime.windows_job", set()),
     ("ergora.runtime.processes", {"ergora.runtime.windows_job"}),

@@ -6,6 +6,7 @@ material and never publishes a record, starts a process or constructs State.
 """
 from __future__ import annotations
 
+import errno
 import os
 import stat
 from pathlib import Path
@@ -131,8 +132,19 @@ def sync_directory_chain(directory):
     directory_flag = getattr(os, 'O_DIRECTORY', None)
     if directory_flag is None:
         raise ValueError('Durable native sources require platform directory descriptors')
-    for parent in (directory, *directory.parents):
-        descriptor = os.open(parent, os.O_RDONLY | directory_flag | os.O_NOFOLLOW)
+    target = Path(directory)
+    descriptor = os.open(target, os.O_RDONLY | directory_flag | os.O_NOFOLLOW)
+    try:
+        sync_descriptor(descriptor)
+    finally:
+        os.close(descriptor)
+    for parent in target.parents:
+        try:
+            descriptor = os.open(parent, os.O_RDONLY | directory_flag | os.O_NOFOLLOW)
+        except OSError as error:
+            if error.errno in (errno.EACCES, errno.EPERM, errno.ELOOP, errno.EROFS):
+                continue
+            raise
         try:
             sync_descriptor(descriptor)
         finally:

@@ -176,18 +176,77 @@ def _write_synced_bytes(descriptor: int, data: bytes, mode: int) -> None:
         os.fsync(stream.fileno())
 
 
+_AT_FDCWD = -100
+_RENAME_NOREPLACE = 1
+
+
+def _linux_renameat2_noreplace(
+    src_name: str, dst_name: str, *, dir_fd: int | None = None,
+) -> bool:
+    """Attempt atomic single-link RENAME_NOREPLACE on Linux; return False if unsupported."""
+    if sys.platform != 'linux':
+        return False
+    libc = ctypes.CDLL(None, use_errno=True)
+    renameat2 = getattr(libc, 'renameat2', None)
+    if renameat2 is None:
+        return False
+    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    renameat2.restype = ctypes.c_int
+    fd = _AT_FDCWD if dir_fd is None else dir_fd
+    ctypes.set_errno(0)
+    rc = renameat2(fd, os.fsencode(src_name), fd, os.fsencode(dst_name), _RENAME_NOREPLACE)
+    if rc == 0:
+        return True
+    err = ctypes.get_errno()
+    if err == errno.EEXIST:
+        raise FileExistsError(err, os.strerror(err), dst_name)
+    if err in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+        return False
+    raise OSError(err, os.strerror(err), dst_name)
+
+
+def publish_exclusive_at(directory_fd: int, temporary_name: str, destination_name: str) -> None:
+    """Atomically publish a synced sibling temporary file inside a pinned POSIX directory without replacing."""
+    if _linux_renameat2_noreplace(temporary_name, destination_name, dir_fd=directory_fd):
+        os.fsync(directory_fd)
+        return
+    os.link(temporary_name, destination_name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd, follow_symlinks=False)
+    os.fsync(directory_fd)
+    os.unlink(temporary_name, dir_fd=directory_fd)
+    os.fsync(directory_fd)
+
+
 def write_exclusive_bytes_at(directory_fd: int, name: str, data: bytes) -> None:
     """Publish private bytes without replacing a name or reopening a pinned POSIX directory."""
     if not name or Path(name).name != name or name in ('.', '..'):
         raise ValueError('Expected a single filename')
-    temporary = '.pending-' + uuid.uuid4().hex
+    temporary = f'.{name}.pending-' + uuid.uuid4().hex
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory_fd)
+    published = False
     try:
         _write_synced_bytes(descriptor, data, 0o600)
-        os.link(temporary, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd, follow_symlinks=False)
-        os.fsync(directory_fd)
+        publish_exclusive_at(directory_fd, temporary, name)
+        published = True
     finally:
-        os.unlink(temporary, dir_fd=directory_fd)
+        if not published:
+            with suppress(FileNotFoundError):
+                os.unlink(temporary, dir_fd=directory_fd)
+
+
+def publish_exclusive_file(temporary: Path, destination: Path) -> None:
+    """Durably publish an already-synced sibling temporary file without replacing destination."""
+    if os.name == 'nt':
+        # Windows MoveFileW fails with FileExistsError if destination exists and leaves no hardlink to unlink.
+        _retry_windows_sharing(lambda: os.rename(temporary, destination))
+        fsync_directory(destination.parent)
+        return
+    if _linux_renameat2_noreplace(str(temporary), str(destination)):
+        fsync_directory(destination.parent)
+        return
+    os.link(temporary, destination)
+    fsync_directory(destination.parent)
+    temporary.unlink()
+    fsync_directory(destination.parent)
 
 
 def _retry_windows_sharing(operation, *, codes: tuple[int, ...] = (5, 32)):
@@ -206,20 +265,17 @@ def _retry_windows_sharing(operation, *, codes: tuple[int, ...] = (5, 32)):
 def write_atomic_bytes(path: Path, data: bytes, *, mode: int = 0o600, exclusive: bool = False) -> None:
     """Durably write bytes via a sibling temp file, fsync, atomic link/replace, and parent fsync."""
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix='.pending-')
+    temp_path = Path(temporary)
     try:
         _write_synced_bytes(descriptor, data, mode)
         if exclusive:
-            if os.name == 'nt':
-                # Windows MoveFileW fails with FileExistsError if destination exists and leaves no hardlink to unlink.
-                _retry_windows_sharing(lambda: os.rename(temporary, path))
-            else:
-                os.link(temporary, path)
+            publish_exclusive_file(temp_path, path)
         else:
             _retry_windows_sharing(lambda: os.replace(temporary, path))
-        fsync_directory(path.parent)
+            fsync_directory(path.parent)
     finally:
-        if Path(temporary).exists():
-            _retry_windows_sharing(lambda: Path(temporary).unlink(missing_ok=True))
+        if temp_path.exists():
+            _retry_windows_sharing(lambda: temp_path.unlink(missing_ok=True))
 
 
 def write_immutable_record(path: Path, value: object) -> None:

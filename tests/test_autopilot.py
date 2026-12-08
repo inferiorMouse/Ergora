@@ -1220,7 +1220,7 @@ def test_fail_closed_verdict_revise_flows_paused_auto_release_budget_and_list_re
         options=engine.StartOptions(leaf_runner=slow_runner, clock=lambda: tick[0]),
     )
     assert budget_run["status"] == "awaiting_decision"
-    assert budget_run["pending_decision"]["options"] == ["abort"]
+    assert budget_run["pending_decision"]["options"] == ["extend", "abort"]
     assert "budget_exhausted" in (budget_run["stop_reason"] or "")
 
     # list_runs / list_profiles / list_sessions survive corrupted sibling entries
@@ -4673,7 +4673,7 @@ def test_sliding_window_wall_budget_exhaustion_during_backfill(tmp_path: Path):
         ),
     )
     assert budget_run["status"] == "awaiting_decision"
-    assert budget_run["pending_decision"]["options"] == ["abort"]
+    assert budget_run["pending_decision"]["options"] == ["extend", "abort"]
     assert budget_run["round"] == 1
     assert "budget_exhausted" in (budget_run["stop_reason"] or "")
     assert budget_run["in_flight_leaves"] == []
@@ -4868,7 +4868,7 @@ def _check_backfill_launch_budget(result, expected_timeout, observed_timeouts):
     assert result["node_states"]["root/fast-b"]["attempts"] == 1
     if expected_timeout is None:
         assert result["status"] == "awaiting_decision"
-        assert result["pending_decision"]["options"] == ["abort"]
+        assert result["pending_decision"]["options"] == ["extend", "abort"]
         assert result["node_states"]["root/fast-b"]["timeout_reason"] == "wall_timeout"
         assert "exhausted before leaf launch" in result["stop_reason"]
         assert observed_timeouts == []

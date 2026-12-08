@@ -1697,6 +1697,7 @@ def reset_node_outcome(nstate: dict[str, Any]) -> None:
     nstate.pop("last_round_start_head", None)
     nstate.pop("retry_context", None)
     nstate.pop("retry_origin", None)
+    nstate.pop("dispatch_budget", None)
 
 
 def active_in_flight_list(run: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1713,3 +1714,82 @@ def set_in_flight_leaves(run: dict[str, Any], entries: list[dict[str, Any]]) -> 
     clean = [dict(item) for item in entries]
     run["in_flight_leaves"] = clean
     run["in_flight"] = clean[0] if clean else None
+
+
+def verify_completed_workspace_leaf(
+    run_dir: Path, run: dict[str, Any], leaf: dict[str, Any], *, require_if_authorized: bool = True,
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Verify sealed workspace capture and receipt on disk match run state."""
+    node = run["node_states"][leaf["path"]]
+    receipt = node.get("workspace_receipt")
+    artifact = node.get("workspace_artifact")
+    authorized = _workspace.workspace_authorized(run["config"], leaf)
+    if not authorized and receipt is None and artifact is None:
+        return None
+    if not require_if_authorized and receipt is None and artifact is None:
+        return None
+    if not isinstance(receipt, dict) or not isinstance(artifact, dict) or not isinstance(artifact.get("sha256"), str):
+        raise ValueError(f"Cannot verify completed workspace leaf {leaf['path']}: missing verified workspace capture")
+    loaded_receipt, loaded_artifact = _workspace.load_verified_round_capture(
+        run_dir,
+        instance=leaf["path"],
+        agent_run_id=str(node.get("last_run_id") or ""),
+        expected_round=node.get("completed_round"),
+        expected_workspace_dir=run["config"].get("workspace_dir"),
+        expected_start_head=receipt.get("round_start_head", _workspace._UNSET),
+        expected_artifact_sha256=artifact["sha256"],
+    )
+    if (
+        canonical_json_bytes(loaded_receipt) != canonical_json_bytes(receipt)
+        or canonical_json_bytes(loaded_artifact) != canonical_json_bytes(artifact)
+    ):
+        raise ValueError(f"Cannot verify completed workspace leaf {leaf['path']}: sealed capture differs from run state")
+    if loaded_receipt.get("workspace_repo_view") is not None:
+        verify_workspace_repo_ref(
+            run_dir, loaded_receipt, loaded_receipt.get("round_end_head"), verify=True,
+        )
+    return loaded_receipt, loaded_artifact
+
+
+def load_admitted_acceptance_command(run_dir: Path, run: dict[str, Any]) -> dict[str, Any] | None:
+    """Read and enforce the immutable acceptance-command admission record."""
+    admission = run.get("admission")
+    admission_map = admission if isinstance(admission, dict) else {}
+    configured = run.get("config", {}).get("acceptance_command")
+    ws_dir = run.get("config", {}).get("workspace_dir")
+    path = run_dir / "acceptance-command.json"
+    if not os.path.lexists(path):
+        requires_record = (
+            configured is not None
+            or admission_map.get("acceptance_command") is not None
+            or "acceptance_command_sha256" in admission_map
+            or "acceptance_command_record_sha256" in admission_map
+            or ws_dir is not None
+        )
+        if requires_record:
+            raise ValueError("Frozen acceptance-command admission record is missing")
+        return None
+    record = decode_record(read_regular_bytes(path, max_bytes=65_536, reject_symlink_ancestors=True))
+    if (
+        not isinstance(record, dict)
+        or record.get("schema_version") != 1
+        or record.get("run_id") != run.get("run_id")
+        or record.get("manifest_digest") != run.get("manifest_digest")
+        or record.get("workspace_dir") != ws_dir
+    ):
+        raise ValueError("Frozen acceptance-command admission record does not match run identity")
+    record_sha = canonical_sha256(record)
+    if admission_map.get("acceptance_command_record_sha256") != record_sha:
+        raise ValueError("Frozen acceptance-command admission digest mismatch")
+    admitted = record.get("acceptance_command")
+    if admitted is not None and not isinstance(admitted, dict):
+        raise ValueError("Frozen acceptance-command admission record is malformed")
+    if configured != admitted or admission_map.get("acceptance_command") != admitted:
+        raise ValueError("Configured acceptance_command differs from frozen admission")
+    if admitted is not None:
+        if admission_map.get("acceptance_command_sha256") != canonical_sha256(admitted):
+            raise ValueError("acceptance_command digest differs from frozen admission")
+        return dict(admitted)
+    if "acceptance_command_sha256" in admission_map:
+        raise ValueError("Unexpected acceptance_command_sha256 when no acceptance_command was admitted")
+    return None

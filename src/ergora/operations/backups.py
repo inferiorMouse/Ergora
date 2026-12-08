@@ -48,17 +48,30 @@ def _relative(value: str) -> Path:
 
 @contextmanager
 def _open_regular(path: Path, label: str):
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        descriptor = os.open(path, flags)
-    except OSError as error:
-        if error.errno == errno.ELOOP:
+    expected = path.lstat()
+    if _is_link(path):
+        raise ValueError(f"State backup does not follow symbolic links or reparse points: {label}")
+    if sys.platform == "win32":
+        from ergora.storage.assets import WindowsReparsePointError, open_windows_nofollow_fd
+
+        try:
+            descriptor = open_windows_nofollow_fd(path, share_write=True)
+        except WindowsReparsePointError as error:
             raise ValueError(f"State backup does not follow symbolic links or reparse points: {label}") from error
-        raise
+    else:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        try:
+            descriptor = os.open(path, flags)
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise ValueError(f"State backup does not follow symbolic links or reparse points: {label}") from error
+            raise
     with os.fdopen(descriptor, "rb") as stream:
         details = os.fstat(stream.fileno())
         if not stat.S_ISREG(details.st_mode):
             raise ValueError(f"State backup does not copy special files: {label}")
+        if expected.st_ino and not os.path.samestat(expected, details):
+            raise ValueError(f"State backup target changed during open: {label}")
         yield stream, details
 
 
@@ -79,7 +92,7 @@ def _sync_tree(root: Path) -> None:
             if stat.S_ISDIR(details.st_mode):
                 pending.append(entry)
             elif stat.S_ISREG(details.st_mode):
-                fd = os.open(entry, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+                fd = os.open(entry, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
                 try:
                     os.fsync(fd)
                 finally:
@@ -145,7 +158,10 @@ def info(root: Path) -> dict:
 
 @contextmanager
 def _recovery_file(path: Path):
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    descriptor = os.open(
+        path,
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0),
+    )
     with os.fdopen(descriptor, "rb") as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise ValueError(f"Recovery scope requires an ordinary file: {path}")

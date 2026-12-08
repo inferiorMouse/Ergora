@@ -43,6 +43,7 @@ VALID_EFFORTS = frozenset({
 })
 
 DEFAULT_WALL_SECONDS = 1800
+MAX_WALL_SECONDS = 86_400
 DEFAULT_INACTIVITY_TIMEOUT_SECONDS = 1200
 REVIEW_DEFAULT_WALL_SECONDS = 3600
 SPECIALIST_DEFAULT_WALL_SECONDS = 3600
@@ -50,6 +51,7 @@ DEFAULT_MAX_CONCURRENCY = 2
 MIN_MAX_CONCURRENCY = 1
 MAX_MAX_CONCURRENCY = 8
 DEFAULT_MAX_ROUNDS = 3
+MAX_ROUNDS = 20
 REVIEW_DEFAULT_MAX_ROUNDS = 1
 DEFAULT_MAX_PROMPT_BYTES = 131_072
 GEMINI_REVIEW_DEFAULT_EFFORT = "xhigh"
@@ -92,7 +94,13 @@ _DISALLOWED_KEY_SEGMENT_RE = re.compile(
     r"_(?:" + "|".join(re.escape(marker) + r"s?" for marker in _DISALLOWED_KEY_SEGMENTS) + r")_"
 )
 
+VALID_ACCEPTANCE_ISOLATIONS = frozenset({"workspace", "detached-worktree"})
+DEFAULT_ACCEPTANCE_TIMEOUT_SECONDS = 600
+MAX_ACCEPTANCE_TIMEOUT_SECONDS = 3600
+MAX_ACCEPTANCE_ARGV = 64
+
 _TOP_LEVEL_KEYS = frozenset({
+    "acceptance_command",
     "loop",
     "distill_lessons",
     "mode_defaulted",
@@ -951,6 +959,59 @@ def _normalize_loop(rule, max_rounds):
     return dict(rule)
 
 
+def _normalize_acceptance_command(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("acceptance_command must be a mapping")
+    _check_allowed_keys(raw, frozenset({"argv", "timeout_seconds", "isolation", "expose_output"}), "acceptance_command")
+    raw_argv = raw.get("argv")
+    if not isinstance(raw_argv, list) or not raw_argv or len(raw_argv) > MAX_ACCEPTANCE_ARGV:
+        raise ValueError(f"acceptance_command.argv must be a non-empty list of 1..{MAX_ACCEPTANCE_ARGV} strings")
+    argv: list[str] = []
+    for idx, item in enumerate(raw_argv):
+        if not isinstance(item, str) or not item or "\0" in item or len(item) > 4096:
+            raise ValueError(f"acceptance_command.argv[{idx}] must be a non-empty NUL-free string (<= 4096 chars)")
+        argv.append(item)
+    timeout = _require_int_range(
+        raw.get("timeout_seconds", DEFAULT_ACCEPTANCE_TIMEOUT_SECONDS),
+        "acceptance_command.timeout_seconds",
+        1,
+        MAX_ACCEPTANCE_TIMEOUT_SECONDS,
+    )
+    isolation = _optional_str(raw.get("isolation"), "acceptance_command.isolation", max_len=32) or "detached-worktree"
+    if isolation not in VALID_ACCEPTANCE_ISOLATIONS:
+        raise ValueError(
+            f"acceptance_command.isolation must be one of {sorted(VALID_ACCEPTANCE_ISOLATIONS)}"
+        )
+    expose_output = _require_bool(raw.get("expose_output", False), "acceptance_command.expose_output")
+    return {"argv": argv, "timeout_seconds": timeout, "isolation": isolation, "expose_output": expose_output}
+
+
+def _apply_optional_config_fields(
+    raw: dict[str, Any], result: dict[str, Any], specialist_groups: list[str] | None,
+) -> None:
+    workspace_dir = _optional_str(raw.get("workspace_dir"), "workspace_dir", max_len=4096)
+    if workspace_dir is not None:
+        if not Path(workspace_dir).is_absolute():
+            raise ValueError("workspace_dir must be an absolute path")
+        result["workspace_dir"] = workspace_dir
+    if raw.get("acceptance_command") is not None:
+        result["acceptance_command"] = _normalize_acceptance_command(raw["acceptance_command"])
+    if _require_bool(raw.get("distill_lessons", False), "distill_lessons"):
+        result["distill_lessons"] = True
+    inputs = result["inputs"]
+    if ((result["name"] or inputs["context_files"] or "repo_view" in inputs or workspace_dir is not None
+            or raw.get("mode_defaulted") is True)
+            and result["mode"] == "text-only"
+            and _require_bool(raw.get("mode_defaulted", "mode" not in raw), "mode_defaulted")):
+        result["mode_defaulted"] = True
+    if "loop" in raw:
+        result["loop"] = _normalize_loop(raw["loop"], result["budget"]["max_rounds"])
+    if "leaf_skills" in raw:
+        result["leaf_skills"] = normalize_leaf_skills(raw["leaf_skills"])
+    if specialist_groups is not None:
+        result["specialist_groups"] = specialist_groups
+
+
 def normalize_config(raw: dict[str, Any], *, require_goal: bool = False) -> dict[str, Any]:
     """Validate and canonicalize an Autopilot configuration mapping."""
     if not isinstance(raw, dict):
@@ -990,24 +1051,7 @@ def normalize_config(raw: dict[str, Any], *, require_goal: bool = False) -> dict
         "checkpoints": checkpoints,
         "inputs": inputs,
     }
-    workspace_dir = _optional_str(raw.get("workspace_dir"), "workspace_dir", max_len=4096)
-    if workspace_dir is not None:
-        if not Path(workspace_dir).is_absolute():
-            raise ValueError("workspace_dir must be an absolute path")
-        result["workspace_dir"] = workspace_dir
-    if _require_bool(raw.get("distill_lessons", False), "distill_lessons"):
-        result["distill_lessons"] = True
-    if ((validated_name or inputs["context_files"] or "repo_view" in inputs or workspace_dir is not None
-            or raw.get("mode_defaulted") is True)
-            and mode == "text-only"
-            and _require_bool(raw.get("mode_defaulted", "mode" not in raw), "mode_defaulted")):
-        result["mode_defaulted"] = True
-    if "loop" in raw:
-        result["loop"] = _normalize_loop(raw["loop"], result["budget"]["max_rounds"])
-    if "leaf_skills" in raw:
-        result["leaf_skills"] = normalize_leaf_skills(raw["leaf_skills"])
-    if specialist_groups is not None:
-        result["specialist_groups"] = specialist_groups
+    _apply_optional_config_fields(raw, result, specialist_groups)
     return result
 
 
@@ -1196,7 +1240,7 @@ def export_profile_yaml(profile: dict[str, Any]) -> str:
         clean["specialist_groups"] = list(normalized["specialist_groups"])
     if normalized.get("leaf_skills"):
         clean["leaf_skills"] = normalized["leaf_skills"]
-    for key in ("name", "description", "goal", "workspace_dir", "distill_lessons"):
+    for key in ("name", "description", "goal", "workspace_dir", "acceptance_command", "distill_lessons"):
         if normalized.get(key):
             clean[key] = normalized[key]
     if not normalized.get("mode_defaulted"):

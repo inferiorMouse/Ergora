@@ -475,7 +475,27 @@ def _verify_evidence_trust_for_handoff(
     return recomputed_trust
 
 
-def _verify_run_acceptance(run: dict[str, Any], safe_run_id: str) -> _VerifiedRunAcceptance:
+def _verify_acceptance_command_for_handoff(
+    run_dir: Path, run: dict[str, Any], report: dict[str, Any], safe_run_id: str,
+) -> bool:
+    expected_acc = _store.load_admitted_acceptance_command(run_dir, run)
+    if expected_acc is None:
+        return True
+    acc_report = report.get("acceptance_command")
+    if (
+        not isinstance(acc_report, dict)
+        or acc_report.get("argv") != expected_acc["argv"]
+        or acc_report.get("isolation") != expected_acc["isolation"]
+        or acc_report.get("timeout_seconds") != expected_acc["timeout_seconds"]
+        or bool(acc_report.get("integrity_errors"))
+    ):
+        raise ValueError(
+            f"Autopilot run {safe_run_id} lacks verified host acceptance_command evidence matching frozen admission"
+        )
+    return acc_report.get("passed") is True
+
+
+def _verify_run_acceptance(run_dir: Path, run: dict[str, Any], safe_run_id: str) -> _VerifiedRunAcceptance:
     if not _is_exact_int(run.get("schema_version")) or run["schema_version"] != 1:
         raise ValueError(f"Autopilot run {safe_run_id} has unsupported schema_version")
     run_round = run.get("round")
@@ -521,10 +541,11 @@ def _verify_run_acceptance(run: dict[str, Any], safe_run_id: str) -> _VerifiedRu
         and item["round"] == run_round
         for item in decisions
     )
+    acc_passed = _verify_acceptance_command_for_handoff(run_dir, run, report, safe_run_id)
     checkpoints = run.get("checkpoints")
     final_gate = checkpoints.get(profiles.FINAL_ACCEPT_GATE) if isinstance(checkpoints, dict) else None
     final_mode = final_gate.get("mode") if isinstance(final_gate, dict) else None
-    auto_accepted = report.get("all_reviews_approved") is True and final_mode == "auto"
+    auto_accepted = report.get("all_reviews_approved") is True and final_mode == "auto" and acc_passed
     if not (human_accepted or auto_accepted):
         raise ValueError(
             f"Autopilot run {safe_run_id} lacks verified final acceptance approval or auto-acceptance eligibility"
@@ -994,7 +1015,7 @@ def _verify_live_run_for_handoff(
 ) -> tuple[_VerifiedRunAcceptance, list[dict[str, Any]], str]:
     run_dir = _run_dir(state, safe_run_id)
     _store.external_context(run_dir, run["initial_context"], verify=True)
-    acceptance = _verify_run_acceptance(run, safe_run_id)
+    acceptance = _verify_run_acceptance(run_dir, run, safe_run_id)
     owner_head = _owner_receipts.confirm_acceptance(run_dir, run)
     if owner_head is not None and acceptance.acceptance_source != "human_final_accept":
         raise ValueError("An owner-backed handoff requires human final acceptance")

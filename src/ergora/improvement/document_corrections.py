@@ -5,6 +5,7 @@ owner adds the local document lifecycle; a preview never grants file authority.
 """
 
 import difflib
+import errno
 import hashlib
 import json
 import os
@@ -75,9 +76,27 @@ def availability() -> dict:
 
 
 def _sync_directory(path: Path) -> None:
-    if os.name != 'nt':
-        for directory in (path, *path.parents):
-            fsync_directory(directory)
+    if os.name == 'nt':
+        return
+    fsync_directory(path)
+    directory_flag = getattr(os, 'O_DIRECTORY', None)
+    if directory_flag is None:
+        return
+    flags = os.O_RDONLY | directory_flag | getattr(os, 'O_NOFOLLOW', 0)
+    for directory in path.parents:
+        try:
+            descriptor = os.open(directory, flags)
+        except OSError as error:
+            if error.errno in (errno.EACCES, errno.EPERM, errno.ELOOP, errno.EROFS):
+                continue
+            raise
+        try:
+            try:
+                os.fsync(descriptor)
+            except InterruptedError:
+                os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
 
 
 def _publish(destination: Path, value: dict) -> None:
