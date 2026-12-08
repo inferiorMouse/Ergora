@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-training-optimization-loop",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Closed-loop training optimization pairing a single-writer workspace executor with an independent read-only measurement reviewer across bounded rounds.",
   "resources": [
     {
@@ -47,8 +47,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-optimization-executor",
-        "version": "1.0.0",
-        "digest": "1a78e8f14a285afefd13710b9a1d7c8f403fac12eded8e6280e27ad1b016d230"
+        "version": "1.0.1",
+        "digest": "5b9b5b76bc4545d4ca7927e71e5b1ff3ec76c00814c5f6664da6834ce4cbb4c3"
       },
       "role": "implementer",
       "depends_on": [],
@@ -74,8 +74,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-measurement-reviewer",
-        "version": "2.0.10",
-        "digest": "5c9b86964be0ec53c053e70ba9c75e856f055ed051e6badf84752926723c6982"
+        "version": "2.0.11",
+        "digest": "72c52306ab0addb256ecc8121193e3bf01c15807312e462486989c3d864f786a"
       },
       "role": "reviewer",
       "depends_on": [

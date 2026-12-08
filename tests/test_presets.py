@@ -25,14 +25,14 @@ from ergora.storage.state import State
 _PRESETS_ROOT = workflows._PRESETS
 _SPECIALIST_PRESET = 'training-optimization'
 _PRESET_BUNDLE_DIGESTS = {
-    _SPECIALIST_PRESET: '901ead909cd5cfe88a40e9e2d368b103fa2a8206894ee4d9ba0c08c19691f0fd',
-    'engineering-review': '0682b1287388aae5099dcdd185c1744acdce1269cb4414d549305abe737687c1',
-    'training-flow-map': '4e41f04259b16ed0a797fc352cab17c853c199c53dd1620f374983923a3b9cb1',
+    _SPECIALIST_PRESET: '92ba057babb497f72560dba2b6c2e3a76868e2dfa80a81e314db50c45333fa05',
+    'engineering-review': 'd118db0b6a336fef9be1a9bab28a413110c7ea2a58b83e5c24003f16570d546b',
+    'training-flow-map': 'd8130c6b9a87f8cb783d83c85e63f1179c0dd0eb32d28cfab9a214b825ea5b02',
     'evidence-report': '6eb8207c8a691147f95ed004db4fbc3b929928c83a474a422b27a0c86414f085',
-    'optimization-report': '1bbf9a2b149b455acdb3d2c9ba4bd0e3f8f2cc62c38af3116db865932e416e9c',
-    'template-forge': '7b8c4f99566aaf3c3f0c453d3cd39adf0b149be4d518b4ab2e88f237ca37897c',
-    'training-optimization-loop': 'a47d02f912965de81d4cb26693970bf35e13387885a02981f7e294f417af6487',
-    'dev-loop': 'e1574b50aab81e1ad4c989e5c46b7f037e08b063a423797988c5679c62bae107',
+    'optimization-report': '4b0cfbcc960326f812f7784717efcc0fea6b83a1ed69564cebbb828566d9767c',
+    'template-forge': '69ecd6a72b375e6590e92bca78322cd0f1a8e476c75d299fedec3fa7d2dcb0b4',
+    'training-optimization-loop': '2540576f909919aeaae44193629f8bae3b18617bb6ef7e63d66187831a362c4c',
+    'dev-loop': '4a749613114a085a523c7f2e6ca78a83f04e1c99c6ff6f97204b312102668346',
 }
 _HISTORICAL_COVERAGE_SHA256 = '47d15f6f3c2f9b0d86700e2b202121bc00e907d556d2308cf2b5a5b14a73d502'
 _HISTORICAL_ROOTS = {
@@ -50,6 +50,8 @@ _HISTORICAL_ROOTS = {
               '7ed25326d37bd7321e744059e44a40c134e7d477470d2de4c40a7a7d232f3d00'),
     '1.0.7': ('ac6786ab0203a0173bffc84282f7ef9575f2fceb44e2c9535a95b193c303e739',
               '1d66958900a0113608f4ea6bcd4fc6a325e737f74cf480fd1c179292af131bf8'),
+    '1.0.8': ('acf2bcc44f5f7eadc33b209d2a0d09a0d666d8741ba751ba916158fec339214e',
+              'b5c2ae7d2df07f85235d802c49e92e5f4dfa2fb424bce6c84e1d36be7f1c6751'),
 }
 _REPORT_SKILL = 'ergora-evidence-report'
 _REPORT_SKILL_DIGEST = 'be26f7002a57717fbb6159af0256f00d643847fee5323158a2e7708c7024fb3d'
@@ -402,8 +404,8 @@ def test_shared_skill_materializes_attachments_empty_directories_and_context(tmp
 
 
 @pytest.mark.parametrize(('name', 'expected_sha256'), [
-    ('ergora-pretraining-reviewer', 'a3259b271cb78678c33d0d6dfa258258f01b38110996249eabb00dcd9d5c7ffc'),
-    ('ergora-posttraining-reviewer', 'fd8b6ed6a87de0110e7537921b458d6c64f060cc28b0552fe07caf78544806b8'),
+    ('ergora-pretraining-reviewer', 'b4d7438e52e3c7e97ba98681bb442b5cba04e57fb87a74462e087fe6fb2ab818'),
+    ('ergora-posttraining-reviewer', '59b03692516e395aab5c617df27b461c225b95ee9e5b5b83f69b615d8e1e0a4b'),
 ])
 def test_extracted_domain_review_skills_are_valid_and_preserve_the_original_method(name, expected_sha256):
     skill = _PRESETS_ROOT / 'skills' / name
@@ -434,7 +436,7 @@ def template_forge(tmp_path):
 def test_template_forge_freezes_one_root_method_and_stage2_workspace_loop(template_forge):
     state, recipe, manifest = template_forge
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', _FORGE_ROOT, '2.0.0')
+    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', _FORGE_ROOT, '2.0.1')
     assert workflows.presets_by_id()['template-forge']['revise_from'] == 'root/author-and-pack'
     assert recipe['workflows'] == [root]
     shared = _PRESETS_ROOT / 'skills' / _FORGE_ROOT
@@ -478,7 +480,7 @@ def test_template_forge_freezes_one_root_method_and_stage2_workspace_loop(templa
     assert bundle['definition']['limits']['material_bytes'] == 262144
     for leaf, agent_id, expected_ver in (
         (author, 'ergora-template-author', '2.0.0'),
-        (audit, 'ergora-template-stress-auditor', '2.0.0'),
+        (audit, 'ergora-template-stress-auditor', '2.0.1'),
     ):
         assert (leaf['ref']['id'], leaf['ref']['version']) == (agent_id, expected_ver)
         method, = (r for r in leaf['resources'] if r['kind'] == 'skill')
@@ -515,7 +517,7 @@ def test_template_forge_compiles_scoped_ports_and_delivers_the_method(template_f
     scope = tmp_path / f'{run_id}.scope.json'
     frozen = mcp.freeze(selected, run_id, scope)
     view = mcp.ResourceView.load(scope, frozen['sha256'])
-    uri = f'definitions/workflow/{_FORGE_ROOT}/2.0.0/{_FORGE_METHOD}'
+    uri = f'definitions/workflow/{_FORGE_ROOT}/2.0.1/{_FORGE_METHOD}'
     assert view.read(uri)['content'].encode() == raw
     assert all(entry['inlined_in_prompt'] for entry in view.list()['files'])
 
@@ -552,7 +554,7 @@ def test_template_forge_rejects_auditor_bound_to_author_digest(tmp_path, preset_
     catalog_file.write_bytes(json.dumps(catalog).encode())
     with pytest.raises(ValueError, match='Definition reference digest mismatch: ergora-template-stress-auditor'):
         workflows.install_preset(state, 'template-forge')
-    assert workflows.library(state.root).lookup(_FORGE_ROOT, '2.0.0') is None
+    assert workflows.library(state.root).lookup(_FORGE_ROOT, '2.0.1') is None
 
 
 @pytest.mark.parametrize('target', ['instructions.md', _FORGE_METHOD])
@@ -570,7 +572,7 @@ def test_template_forge_observer_changes_only_selected_root_text(template_forge,
     )
     checked = workflows.inspect_manifest(Path(candidate['path']), material=True)
     ref = checked['manifest']['root']
-    assert ref['version'] == '2.0.1' and ref['digest'] != root['digest']
+    assert ref['version'] == '2.0.2' and ref['digest'] != root['digest']
     revised = workflows.library(scratch).get(ref['id'], ref['version'])
     assert revised['files'].keys() == original['files'].keys()
     assert {f for f in revised['files'] if revised['files'][f] != original['files'][f]} == {target, 'workflow.json'}
@@ -602,10 +604,10 @@ def test_training_optimization_specialists_compiles_seven_leaf_four_stage_dag_an
     extracted = _scheduler.extract_leaves(graph)
     expected_leaves = [
         ('root/probe/inventory', 'ergora-runtime-probe-analyst', '1.0.4', 'performance-analyst', []),
-        ('root/specialists/kernels-compile', 'ergora-domain-kernels-compile-analyst', '1.0.4', 'kernel-tuner', ['root/probe/inventory']),
-        ('root/specialists/moe-comm', 'ergora-domain-moe-comm-analyst', '1.0.4', 'performance-analyst', ['root/probe/inventory']),
-        ('root/specialists/parallel-memory', 'ergora-domain-parallel-memory-analyst', '1.0.3', 'performance-analyst', ['root/probe/inventory']),
-        ('root/specialists/pipeline-schedule', 'ergora-domain-pipeline-schedule-analyst', '1.0.3', 'performance-analyst', ['root/probe/inventory']),
+        ('root/specialists/kernels-compile', 'ergora-domain-kernels-compile-analyst', '1.0.5', 'kernel-tuner', ['root/probe/inventory']),
+        ('root/specialists/moe-comm', 'ergora-domain-moe-comm-analyst', '1.0.5', 'performance-analyst', ['root/probe/inventory']),
+        ('root/specialists/parallel-memory', 'ergora-domain-parallel-memory-analyst', '1.0.4', 'performance-analyst', ['root/probe/inventory']),
+        ('root/specialists/pipeline-schedule', 'ergora-domain-pipeline-schedule-analyst', '1.0.4', 'performance-analyst', ['root/probe/inventory']),
         (
             'root/design/synthesize',
             'ergora-experiment-designer',
@@ -622,7 +624,7 @@ def test_training_optimization_specialists_compiles_seven_leaf_four_stage_dag_an
         (
             'root/measurement/review',
             'ergora-measurement-reviewer',
-            '2.0.10',
+            '2.0.11',
             'reviewer',
             [
                 'root/probe/inventory',
@@ -641,7 +643,7 @@ def test_training_optimization_specialists_compiles_seven_leaf_four_stage_dag_an
 
     coverage = workflows.preset_coverage(_SPECIALIST_PRESET)
     assert coverage is not None and len(coverage['canonical_directions']) == 19
-    assert canonical_sha256(coverage) == 'b5c2ae7d2df07f85235d802c49e92e5f4dfa2fb424bce6c84e1d36be7f1c6751'
+    assert canonical_sha256(coverage) == 'fae2619d0a0b178007fbc1dd673202d7d94ee72efe5d88f4a27434ac03029729'
     declared = {
         leaf['path']: (leaf['agent_id'], leaf['agent_version'], leaf['role'], leaf['depends_on'])
         for leaf in coverage['required_leaves']
@@ -754,7 +756,7 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
     installed = workflows.install_preset(state, 'engineering-review')
     assert workflows.install_preset(state, 'engineering-review') == installed
     assert installed['runtime'] == 'review-leaves' and installed['execution_authorized'] is False
-    assert installed['root']['id'] == 'ergora-orthogonal-review' and installed['root']['version'] == '1.0.10'
+    assert installed['root']['id'] == 'ergora-orthogonal-review' and installed['root']['version'] == '1.0.11'
 
     root = workflows.get(state, installed['root']['id'], installed['root']['version'])['definition']
     assert root['limits']['concurrency'] == 4
@@ -782,14 +784,16 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
         ),
         'root/code-quality': (
             'ergora-code-quality-reviewer',
-            '1.0.5',
+            '1.0.6',
             ('Guard proportionality and stacked fallbacks', 'P0/P1-cleared subtraction',
-             'When a frozen repository view is granted, use read-only `grep`', 'coverage gap'),
+             'Deduplicate formatting or lint findings against a successful, in-scope tool receipt',
+             'Delegate cross-repo peer/canonical-owner `grep` only when an `architecture` reviewer is covering the run'),
         ),
         'root/correctness': (
             'ergora-correctness-quality-reviewer',
-            '1.0.5',
-            ('Spec compliance and target reachability', 'recompute verdicts from frozen artifacts', 'Numerical, GPU, and distributed invariants'),
+            '1.0.6',
+            ('Spec compliance and target reachability', 'recompute verdicts from frozen artifacts',
+             'Numerical, GPU, and distributed invariants', 'terminal-state/exit receipts'),
         ),
         'root/test-quality': (
             'ergora-test-quality-reviewer',
@@ -1013,7 +1017,7 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
     state = State(tmp_path / 'state')
     recipe = workflows.install_preset(state, 'dev-loop')
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-dev-loop', '1.0.4')
+    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-dev-loop', '1.0.5')
     assert workflows.presets_by_id()['dev-loop']['revise_from'] == 'root/develop'
     assert recipe['workflows'] == [root]
 
@@ -1043,8 +1047,8 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
 
     expected_gemini = {'tool': 'antigravity-cli', 'model': 'gemini-4-neon-xhigh', 'effort': 'xhigh'}
     for leaf, agent_id, expected_ver in (
-        (develop, 'ergora-dev-implementer', '1.0.1'),
-        (review, 'ergora-dev-reviewer', '1.0.4'),
+        (develop, 'ergora-dev-implementer', '1.0.2'),
+        (review, 'ergora-dev-reviewer', '1.0.5'),
     ):
         assert (leaf['ref']['id'], leaf['ref']['version']) == (agent_id, expected_ver)
         assert leaf['backend_request'] == leaf['invocation_minimum'] == expected_gemini
@@ -1148,3 +1152,91 @@ def test_loop_reviewers_reserve_request_changes_for_blocking_defects():
         text = (_PRESETS_ROOT / 'agents' / agent_id / 'instructions.md').read_text(encoding='utf-8')
         assert 'blocking defects' in text
         assert 'non-blocking notes under `approve`' in text
+
+
+
+def test_preset_skill_audit_contracts_and_rubric_clauses():
+    """Verify every audited preset Skill contract fix, sharpened rubric, and exit-code preservation clause."""
+    # P0-1: missing baseline/source identity admits a legal non-JSON/null output without inventing digests.
+    flow_map_skill = (
+        _PRESETS_ROOT / 'agents' / 'ergora-training-flow-analyst' / 'skills' / 'ergora-training-flow-map' / 'SKILL.md'
+    ).read_text(encoding='utf-8')
+    assert 'When both `baseline.raw_sha256` and `source.source_sha256` are supplied' in flow_map_skill
+    assert 'do not emit the JSON object or invent a digest' in flow_map_skill
+    assert 'artifacts.response = null' in flow_map_skill
+
+    # P0-2: template-forge distinguishes no-change, no-prior-incumbent, and known-incumbent missing digest.
+    forge_skill = (_PRESETS_ROOT / 'skills' / 'ergora-template-forge' / 'SKILL.md').read_text(encoding='utf-8')
+    forge_auditor = (_PRESETS_ROOT / 'agents' / 'ergora-template-stress-auditor' / 'instructions.md').read_text(encoding='utf-8')
+    assert 'emit `no-change`' in forge_skill
+    assert 'if no prior incumbent exists, record `incumbent: none`' in forge_skill
+    assert 'keep its identity and record `incumbent_digest: missing`' in forge_skill
+    assert '/tmp/' not in forge_skill
+    assert 'inspecting every authored `workflow.json`' in forge_auditor
+    assert 'require no newly authored `agent.json`' in forge_auditor
+    assert '`incumbent: none` only when no prior incumbent exists' in forge_auditor
+    assert '`incumbent_digest: missing`' in forge_auditor
+    assert 'explicit `CLEAN` / no-finding `approve`' in forge_auditor
+
+    # P1-1: dev-refactor proportional review avoids mandating engineering-review on every change.
+    dev_refactor = (_PRESETS_ROOT / 'skills' / 'ergora-dev-refactor' / 'SKILL.md').read_text(encoding='utf-8')
+    assert 'integration or merge boundary' in dev_refactor
+    assert 'per integrable change' not in dev_refactor
+
+    # P1-2 & sharpened rubric: code-quality deduplicates against successful in-scope tool receipts and retains standalone peer lookup.
+    code_quality = (
+        _PRESETS_ROOT / 'agents' / 'ergora-code-quality-reviewer' / 'skills' / 'ergora-code-quality-reviewer' / 'SKILL.md'
+    ).read_text(encoding='utf-8')
+    assert 'Deduplicate formatting or lint findings against a successful, in-scope tool receipt' in code_quality
+    assert 'a missing or failed tool run covers nothing' in code_quality
+    assert 'Skip formatting or lint already enforced' not in code_quality
+    assert 'in standalone code-quality review, retain the frozen-repository peer lookup' in code_quality
+
+    # P1-3: pretraining and posttraining reviewer Skills give missing required evidence precedence over approve.
+    for skill_name in ('ergora-pretraining-reviewer', 'ergora-posttraining-reviewer'):
+        text = (_PRESETS_ROOT / 'skills' / skill_name / 'SKILL.md').read_text(encoding='utf-8')
+        assert 'missing required evidence always blocks approval' in text
+        assert 'approve with non-blocking notes' in text
+        assert 'explicit `CLEAN` / no-finding `approve` when the finding set is empty' in text
+
+    # P1-4: all 4 domain analyst Skills preserve statically provable source/config defects when runtime traces are absent.
+    for agent_name in (
+        'ergora-domain-kernels-compile-analyst',
+        'ergora-domain-moe-comm-analyst',
+        'ergora-domain-parallel-memory-analyst',
+        'ergora-domain-pipeline-schedule-analyst',
+    ):
+        text = (_PRESETS_ROOT / 'agents' / agent_name / 'skills' / agent_name / 'SKILL.md').read_text(encoding='utf-8')
+        assert 'still report statically provable source or config defects' in text
+        assert 'source, or config, return only' in text
+
+    # P1-5: measurement-reviewer cleanly partitions proposal-readiness vs measured-adoption and requires a terminal receipt.
+    measurement = (
+        _PRESETS_ROOT / 'agents' / 'ergora-measurement-reviewer' / 'skills' / 'ergora-measurement-reviewer' / 'SKILL.md'
+    ).read_text(encoding='utf-8')
+    assert 'In `proposal-readiness`, do not reject solely for absent post-execution measurements.' in measurement
+    assert 'plan (in `proposal-readiness`) or require executed (in `measured-adoption`)' in measurement
+    assert 'candidate-matched successful terminal receipt' in measurement
+
+    # P2-1 & exit-code preservation: optimization-report keeps response contract and preserves command exit status; evidence-report untouched.
+    opt_report = (
+        _PRESETS_ROOT / 'agents' / 'ergora-optimization-report-author' / 'skills' / 'ergora-optimization-report' / 'SKILL.md'
+    ).read_text(encoding='utf-8')
+    assert 'Return `markdown`, `html`, `sources` and `limitations` in the existing response string.' in opt_report
+    assert 'preserve exit status in any quoted diagnostic command' in opt_report
+    assert workflows._preset_catalog()['evidence-report']['bundle_sha256'] == _PRESET_BUNDLE_DIGESTS['evidence-report']
+
+    # Exit-code-preserving full-run verification commands (no SIGPIPE truncators) and M7 terminal-state checks.
+    for rel in (
+        'agents/ergora-dev-implementer/skills/ergora-dev-implementer/SKILL.md',
+        'agents/ergora-optimization-executor/skills/ergora-optimization-executor/SKILL.md',
+        'skills/ergora-template-forge/SKILL.md',
+    ):
+        text = (_PRESETS_ROOT / rel).read_text(encoding='utf-8')
+        assert 'SIGPIPE' in text and 'capture' in text and '/tmp/' not in text
+    ortho = (_PRESETS_ROOT / 'workflows' / 'ergora-orthogonal-review' / 'instructions.md').read_text(encoding='utf-8')
+    assert 'explicit `CLEAN` / no-finding `approve`' in ortho
+    assert 'Verify terminal state, exit/cleanup receipts' in ortho
+    dev_rev = (_PRESETS_ROOT / 'agents' / 'ergora-dev-reviewer' / 'skills' / 'ergora-dev-reviewer' / 'SKILL.md').read_text(encoding='utf-8')
+    assert 'explicit `CLEAN` / no-finding verdict' in dev_rev
+    assert 'terminal-state safety' in dev_rev

@@ -24,7 +24,7 @@ Map prompt/data -> rollout/generation -> reward/filter/group assembly -> trainer
 
 ## Findings and evidence
 
-For each suspected issue, inspect the full consumer and a valid configuration variant, then try to falsify it. Report source path/commit, concrete configured scenario, consequence and minimum repair. Separate confirmed defects from assumptions, unverified claims and uncovered material. Use the caller's existing reviewer result contract; the response artifact must state coverage, findings and missing evidence. Request changes for demonstrated defects or missing evidence required by this task. The result does not itself publish a review, grant execution, approve a platform MR or adopt an optimization.
+For each suspected issue, inspect the full consumer and a valid configuration variant, then try to falsify it. Report source path/commit, concrete configured scenario, consequence and minimum repair. Separate confirmed defects from assumptions, unverified claims and uncovered material. Use the caller's existing reviewer result contract; the response artifact must state coverage, findings with concrete triggering evidence, and missing evidence. Return `request-changes` whenever verified blocking defects (P0/P1) or missing required verification evidence exist (missing required evidence always blocks approval). When all required verification evidence is present and no blocking defect exists, approve with non-blocking notes for P2/polish items or unexecuted dynamic hypotheses, and return an explicit `CLEAN` / no-finding `approve` when the finding set is empty. The result does not itself publish a review, grant execution, approve a platform MR or adopt an optimization.
 
 ## Method sources
 

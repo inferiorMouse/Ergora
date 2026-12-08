@@ -22,4 +22,4 @@ Read `Feedback & Revision Notes` (prior reviewer verdicts and any live operator 
 
 ## Leave verifiable evidence for the reviewer
 
-Write raw command invocations, unit test outputs, parity checks, and benchmark summaries into `$ERGORA_ROUND_EVIDENCE_DIR` (outside git). Cite exact `file:line` locations and raw evidence filenames. In `artifacts.response`, report the exact `git_head`, files changed or reverted, command(s) run, before/after metrics, parity/test results, falsified constraints, and captured evidence file names.
+Run authoritative commands to completion into a log file outside the repository, capture exit status immediately (never mask failures via `|| true` or piped truncators like `cmd | head` that can abort via `SIGPIPE` even under `pipefail`), and write concise verbatim receipts (unit test outputs, parity checks, and benchmark summaries) into `$ERGORA_ROUND_EVIDENCE_DIR` (outside git). Cite exact `file:line` locations and raw evidence filenames. In `artifacts.response`, report the exact `git_head`, files changed or reverted, command(s) run, before/after metrics, parity/test results, falsified constraints, and captured evidence file names.

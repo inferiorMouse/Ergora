@@ -11,4 +11,4 @@ description: Co-account parallelism meshes, Megatron FSDP, hierarchical CP, acti
    - **Allocator and lifetime hazards**: Detect `expandable_segments` thrash, non-reusable `awaiting-free` blocks, cross-layer tensor lifetimes, and redundant copies.
    - **Recompute, FSDP, and checkpoint boundaries**: Audit non-reentrant AC hooks with FSDP/DDP/reshard flags, shared-storage or aliased parameter hazards on checkpoint save/load parity, mesh divisibility/rank order, and host/pinned/NUMA offload costs.
 
-Prioritize critical-path memory and parallelism bottlenecks anchored to supplied probe evidence and source. Without snapshots or hottest-rank peaks, return only the decisive verification questions and cheapest next probe.
+Prioritize critical-path memory and parallelism bottlenecks anchored to supplied probe evidence and source. When snapshots or hottest-rank peaks are absent, still report statically provable source or config defects (labelled as static source evidence) alongside the decisive verification questions and cheapest next probe; without runtime evidence, source, or config, return only the decisive verification questions and cheapest next probe.

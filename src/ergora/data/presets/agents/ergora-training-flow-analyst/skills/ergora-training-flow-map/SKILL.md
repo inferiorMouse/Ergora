@@ -3,13 +3,13 @@ name: ergora-training-flow-map
 description: Trace a supplied training or rollout algorithm, execution dependencies and state lifetimes to test redundancy hypotheses.
 ---
 
-Inventory the request, ancestors, source/callers, resolved config and original reports against commit tables and full blobs. Mark missing/external code. Separate supplied files from repo coverage, declared from effective config, facts from inference and runtime evidence. Use the existing readonly proposal envelope. When baseline and source identities are supplied or a machine-readable map is requested, `artifacts.response` must contain a JSON string encoding exactly this object:
+Inventory the request, ancestors, source/callers, resolved config and original reports against commit tables and full blobs. Mark missing/external code. Separate supplied files from repo coverage, declared from effective config, facts from inference and runtime evidence. Use the existing readonly proposal envelope. When both `baseline.raw_sha256` and `source.source_sha256` are supplied, `artifacts.response` must contain a JSON string encoding exactly this object:
 
 ```json
 {"schema_version":1,"kind":"training-flow-map","map":"<Markdown map>","baseline_sha256":"<baseline.raw_sha256>","source_sha256":"<source.source_sha256>"}
 ```
 
-Put the complete Markdown analysis in `map` and copy both 64-character lowercase hex digests from the original task. Omit code fences and surrounding prose from the response string. If a required identity is missing, report the missing input without inventing a digest.
+Put the complete Markdown analysis in `map` and copy both 64-character lowercase hex digests from the original task. Omit code fences and surrounding prose from the JSON response string. When either required identity is missing (even if a machine-readable map was requested), do not emit the JSON object or invent a digest: return a plain Markdown analysis naming the missing identity (or `artifacts.response = null` when the caller enforces a strict JSON-or-null schema).
 
 **Algorithm diagram.** Trace entry/restore, data selection/transforms, forward, loss, accumulation/sync, clipping, optimizer/scheduler update, validation/save and next update. Record objective numerator/denominator, masks, effective samples/tokens, accumulation/update clocks, precision and permitted changes. For posttraining identify the actual SFT, preference or RL method. Trace rollout, feedback/filtering, groups, policy/reference/value roles, weight versions and asynchronous queues if present.
 

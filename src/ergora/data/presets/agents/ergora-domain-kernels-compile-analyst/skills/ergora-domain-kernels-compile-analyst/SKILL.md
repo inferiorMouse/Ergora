@@ -12,4 +12,4 @@ description: Screen kernel/attention operators, CUDA graphs, compilation dispatc
    - **CUDA graphs**: Check host-launch critical-path share, capture/replay scope, static-address/RNG/stream invariants, and private-pool memory retention against headroom.
    - **Policy-gated low precision**: Expand only when authorized; separate formats, scaling granularity, exclusions, and parity gates.
 
-Anchor findings to supplied probe evidence and concrete source locations. Without kernel traces or source, return only the decisive verification questions and cheapest next probe.
+Anchor findings to supplied probe evidence and concrete source locations. When kernel traces are absent, still report statically provable source or config defects (labelled as static source evidence) alongside the decisive verification questions and cheapest next probe; without kernel traces, source, or config, return only the decisive verification questions and cheapest next probe.
