@@ -1865,7 +1865,11 @@ def _verify_extended_default_grant(
     if not isinstance(composition, dict):
         return
     expected = profiles.resolve_timeouts(
-        run["config"], [{"path": path}], composition["instances"], workflow_definitions.presets_by_id(),
+        run["config"],
+        [{"path": path}],
+        composition["instances"],
+        workflow_definitions.presets_by_id(),
+        include_historical=True,
     )[path]["leaf_timeout_seconds"]
     if expected.get("value") != value or expected.get("source") != source:
         raise ValueError(f"Autopilot leaf {path} extended timeout grant differs from frozen admission policy")
@@ -1945,15 +1949,7 @@ def _frozen_timeout_policy(
 
 
 def _read_binding_pins(run, directory):
-    pins = directory / "leaf-bindings.json"
-    digest = run.get("admission", {}).get("leaf_bindings_sha256")
-    if digest is None and not pins.exists():
-        return None  # Historical admissions only recorded the requested selectors.
-    record = decode_record(read_raw(pins))
-    if (canonical_sha256(record) != digest or record["run_id"] != run["run_id"]
-            or record["manifest_digest"] != run["manifest_digest"]):
-        raise ValueError("Autopilot leaf bindings differ from the original admission")
-    return record["leaves"]
+    return _store.read_admitted_leaf_bindings(directory, run)
 
 
 def _ticket_routing(run, leaf, pins):

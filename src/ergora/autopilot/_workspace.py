@@ -750,6 +750,25 @@ def _truncate_json_str(text: str, max_json_bytes: int) -> str:
     return text[:lo] + suffix
 
 
+def _truncate_inventory_path(rel: str, max_json_bytes: int) -> str:
+    """Truncate a receipt inventory path while preserving a distinguishing hash suffix."""
+    if _json_str_bytes(rel) <= max_json_bytes:
+        return rel
+    tag = f"...#{hashlib.sha256(rel.encode('utf-8')).hexdigest()[:12]}"
+    tag_bytes = len(tag.encode("utf-8"))
+    if max_json_bytes - 2 <= tag_bytes:
+        return _truncate_json_str(rel, max_json_bytes)
+    limit = max_json_bytes - tag_bytes
+    lo, hi = 0, len(rel)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _json_str_bytes(rel[:mid]) <= limit:
+            lo = mid
+        else:
+            hi = mid - 1
+    return rel[:lo] + tag
+
+
 def _bound_json_lines(
     lines: list[str],
     *,
@@ -906,7 +925,7 @@ def _fit_receipt_to_budget(
         )
         candidate["round_diff_stat"] = _truncate_json_str(raw_round_stat, stat_b)
         candidate["baseline_diff_stat"] = _truncate_json_str(raw_base_stat, stat_b)
-        inventory_paths = [_truncate_json_str(rel, path_b) for rel, _, _, _ in dropped]
+        inventory_paths = [_truncate_inventory_path(rel, path_b) for rel, _, _, _ in dropped]
         worst_inventory = [
             {"path": path, "bytes": orig_size, "included": False, "truncated": False}
             for path, (_, _, orig_size, _) in zip(inventory_paths, dropped, strict=True)
@@ -925,7 +944,7 @@ def _verify_existing_sealed(root: Path, locator: str, expected: bytes, max_bytes
         raise ValueError(f"Workspace artifact {locator} differs from verified host capture")
 
 
-def _link_exclusive_sealed(path: Path, data: bytes, created_paths: list[Path], *, mode: int = 0o400) -> None:
+def _link_exclusive_sealed(path: Path, data: bytes, created_names: list[str], *, mode: int = 0o400) -> None:
     """Atomically link a read-only file, track ownership immediately on link, then fsync parent directory."""
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=".pending-")
     try:
@@ -937,10 +956,10 @@ def _link_exclusive_sealed(path: Path, data: bytes, created_paths: list[Path], *
             os.fsync(stream.fileno())
         if os.name == "nt":
             os.rename(temporary, path)
-            created_paths.append(path)
+            created_names.append(path.name)
         else:
             os.link(temporary, path)
-            created_paths.append(path)
+            created_names.append(path.name)
             with suppress(OSError):
                 Path(temporary).unlink(missing_ok=True)
         fsync_directory(path.parent)
@@ -948,6 +967,16 @@ def _link_exclusive_sealed(path: Path, data: bytes, created_paths: list[Path], *
         if Path(temporary).exists():
             with suppress(OSError):
                 Path(temporary).unlink(missing_ok=True)
+
+
+def _rollback_created_names(root: Path, rollback_fd: int | None, created_names: list[str]) -> None:
+    use_dir_fd = rollback_fd is not None and os.unlink in os.supports_dir_fd
+    for name in reversed(created_names):
+        with suppress(OSError):
+            if use_dir_fd:
+                os.unlink(name, dir_fd=rollback_fd)
+            else:
+                (root / name).unlink(missing_ok=True)
 
 
 def _register_workspace_capture(
@@ -985,13 +1014,16 @@ def _register_workspace_capture(
     _ensure_safe_dir(root)
     locator = f"ws-{run_id}.md"
     sidecar = f"ws-{run_id}.receipt.json"
-    with pinned_directory(root):
-        target = root / locator
-        sidecar_path = root / sidecar
-        created_paths: list[Path] = []
-        try:
+    created_names: list[str] = []
+    rollback_fd: int | None = None
+    try:
+        with pinned_directory(root) as dir_fd:
+            if dir_fd is not None:
+                rollback_fd = os.dup(dir_fd)
+            target = root / locator
+            sidecar_path = root / sidecar
             try:
-                _link_exclusive_sealed(target, raw, created_paths, mode=0o400)
+                _link_exclusive_sealed(target, raw, created_names, mode=0o400)
             except FileExistsError:
                 _verify_existing_sealed(root, locator, raw, MAX_WORKSPACE_ARTIFACT_BYTES)
             provenance = {"instance": instance, "run_id": run_id, "round": round_num}
@@ -1022,14 +1054,17 @@ def _register_workspace_capture(
                 raise ValueError("Workspace capture receipt sidecar exceeds maximum byte limit")
             _check_capture_controls(request.deadline, request.stop_requested)
             try:
-                _link_exclusive_sealed(sidecar_path, sidecar_raw, created_paths, mode=0o400)
+                _link_exclusive_sealed(sidecar_path, sidecar_raw, created_names, mode=0o400)
             except FileExistsError:
                 _verify_existing_sealed(root, sidecar, sidecar_raw, _MAX_RECEIPT_SIDECAR_BYTES)
-        except BaseException:
-            for created in reversed(created_paths):
-                with suppress(OSError):
-                    created.unlink(missing_ok=True)
-            raise
+        created_names.clear()
+    except BaseException:
+        _rollback_created_names(root, rollback_fd, created_names)
+        raise
+    finally:
+        if rollback_fd is not None:
+            with suppress(OSError):
+                os.close(rollback_fd)
     return receipt, artifact_entry
 
 
@@ -2082,6 +2117,8 @@ def load_verified_round_capture(
         type(receipt.get("artifact_size")) is int and receipt.get("artifact_size") == size,
         receipt.get("git_status_ok") is True,
         expected_workspace_dir is None or receipt.get("workspace_dir") == expected_workspace_dir,
+        "round_start_head" in receipt,
+        receipt.get("round_start_head") is None or isinstance(receipt.get("round_start_head"), str),
         expected_start_head is _UNSET or (
             "round_start_head" in receipt
             and type(receipt["round_start_head"]) is type(expected_start_head)

@@ -45,6 +45,7 @@ from ergora.storage.assets import (
     fsync_directory,
     is_link,
     parse_json,
+    read_raw,
     read_regular_bytes,
     relative_input_path,
     write_atomic_bytes,
@@ -1591,6 +1592,40 @@ def _bind_manifest_leaf(leaf: dict[str, Any], agents: dict[str, dict[str, Any]],
     return leaf
 
 
+def read_admitted_leaf_bindings(run_dir: Path, run: dict[str, Any]) -> dict[str, Any] | None:
+    """Read and cryptographically verify immutable admitted leaf bindings if recorded at admission."""
+    pins = run_dir / "leaf-bindings.json"
+    admission = run.get("admission")
+    digest = admission.get("leaf_bindings_sha256") if isinstance(admission, dict) else None
+    if digest is None and not pins.exists():
+        return None  # Historical admissions created before immutable leaf-bindings.json.
+    record = decode_record(read_raw(pins))
+    if (
+        not isinstance(record, dict)
+        or canonical_sha256(record) != digest
+        or record.get("run_id") != run["run_id"]
+        or record.get("manifest_digest") != run["manifest_digest"]
+        or not isinstance(record.get("leaves"), dict)
+    ):
+        raise ValueError("Autopilot leaf bindings differ from the original admission")
+    return record["leaves"]
+
+
+def verify_admitted_agent_membership(
+    run_dir: Path, run: dict[str, Any], leaves: list[dict[str, Any]], *, complete: bool = True,
+) -> None:
+    """Verify active agent leaves against the immutable admitted leaf-bindings set when recorded."""
+    pins = read_admitted_leaf_bindings(run_dir, run)
+    if pins is None:
+        return
+    agent_paths = {leaf["path"] for leaf in leaves if "capability" not in leaf}
+    expected = set(pins)
+    if (complete and agent_paths != expected) or (not complete and not agent_paths <= expected):
+        raise ValueError(
+            f"Autopilot run {run['run_id']} leaves do not match the frozen manifest selection (admitted leaf bindings)"
+        )
+
+
 def bind_frozen_review_requirements(
     run_dir: Path, run: dict[str, Any], *, complete: bool = False,
 ) -> list[dict[str, Any]]:
@@ -1616,6 +1651,7 @@ def bind_frozen_review_requirements(
                        if run["config"].get("specialist_groups") else set())
             if missing != allowed:
                 raise ValueError(f"Autopilot run {run['run_id']} completed leaves do not match the frozen manifest selection")
+        verify_admitted_agent_membership(run_dir, run, bound_leaves, complete=True)
     return bound_leaves
 
 

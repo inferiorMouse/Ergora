@@ -2855,4 +2855,216 @@ def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_d
         )
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Sealed read-only artifacts, block tables, and workspace-task-mcp require Linux")
+def test_codex_r3_admitted_membership_start_head_derived_index_exit_rollback_and_historical_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression coverage for Codex R3 P0 #1-#3, P1 #1-#2, and P2 #1."""
+    import errno
+    import hashlib
+
+    from ergora.autopilot import _dispatch, _scheduler, _store
+    from ergora.definitions import workflows as workflow_definitions
+    from ergora.storage.assets import canonical_json_bytes
+
+    # --- R3 P0 #1: Full 7-leaf specialist run cannot be narrowed to 5 leaves via state.json tampering ---
+    state_spec = State(tmp_path / "home-r3-spec")
+    repo_spec = tmp_path / "repo-r3-spec"
+    _init_git_repo(repo_spec)
+    projects.create(state_spec, "spec-demo", repo_spec)
+    full_run = engine.start_run(
+        state_spec,
+        raw_config={
+            "project": "spec-demo",
+            "workflow": "training-optimization",
+            "goal": "Reject narrowed specialist selection on a full 7-leaf run",
+            "auto_accept": True,
+            "budget": {"wall_seconds": 60, "max_concurrency": 2, "max_rounds": 1},
+        },
+        options=engine.StartOptions(auto_advance=False),
+    )
+    assert len(full_run["leaves"]) == 7
+    spec_dir = _store.run_dir(state_spec, full_run["run_id"])
+    _, spec_doc = _store.load_run_state(state_spec, full_run["run_id"])
+    omitted_paths = {"root/specialists/parallel-memory", "root/specialists/pipeline-schedule"}
+    spec_doc["config"]["specialist_groups"] = ["kernels-compile", "moe-comm"]
+    spec_doc["leaves"] = [
+        {**leaf, "depends_on": [dep for dep in leaf.get("depends_on", ()) if dep not in omitted_paths]}
+        for leaf in spec_doc["leaves"]
+        if leaf["path"] not in omitted_paths
+    ]
+    assert len(spec_doc["leaves"]) == 5
+    with _store.state_lock(spec_dir):
+        _store.save_run_state(spec_dir, spec_doc)
+    with pytest.raises(ValueError, match="admitted leaf bindings"):
+        _store.bind_frozen_review_requirements(spec_dir, spec_doc, complete=True)
+    manifest_spec = workflow_definitions.inspect_manifest(
+        spec_dir / "manifest", material=True, include_inventory=True,
+    )
+    with pytest.raises(ValueError, match="admitted leaf bindings"):
+        _scheduler._verify_frozen_leaf_dependencies(manifest_spec, spec_doc, complete=True, check_edges=True)
+    with pytest.raises(ValueError, match="admitted leaf bindings"):
+        engine.advance_run(
+            state_spec,
+            full_run["run_id"],
+            leaf_runner=lambda _: {"status": "succeeded", "result": {"summary": "ok", "verdict": "approve"}},
+        )
+
+    # --- R3 P0 #2 & P0 #3: Readback without expected_start_head rejects missing round_start_head; validator rejects derived_index ---
+    repo = tmp_path / "repo-r3-ws"
+    _init_git_repo(repo)
+    head = _workspace.git_head(repo)
+    assert head is not None
+    run_dir = tmp_path / "run-r3-ws"
+    (run_dir / "artifacts").mkdir(parents=True)
+    ws_root = run_dir / "artifacts" / "workspace"
+    ws_root.mkdir(parents=True)
+
+    missing_id = "e" * 32
+    missing_receipt = {
+        "round": 1,
+        "instance": "root/develop",
+        "agent_run_id": missing_id,
+        "git_status_ok": True,
+    }
+    missing_md = "\n".join([
+        f"# Host-Verified Workspace Evidence (Round 1, root/develop, attempt {missing_id})",
+        "",
+        "## Workspace Receipt (Host-Captured)",
+        "```json",
+        json.dumps(missing_receipt, indent=2, ensure_ascii=False, sort_keys=True, allow_nan=False),
+        "```",
+        "",
+    ])
+    missing_raw = missing_md.encode("utf-8")
+    md_path = ws_root / f"ws-{missing_id}.md"
+    md_path.write_bytes(missing_raw)
+    md_path.chmod(0o400)
+    provenance = {"instance": "root/develop", "run_id": missing_id, "round": 1}
+    handle = _workspace.LocalReadOnlyArtifactStore().register(
+        ws_root,
+        md_path.name,
+        block_table_dir=run_dir / "artifacts" / "blocks",
+        media_type="text/markdown; charset=utf-8",
+        format_hint="markdown",
+        provenance=provenance,
+        sealed_readonly=True,
+    )
+    artifact_entry = {
+        **provenance,
+        "uri": f"workspace/{md_path.name}",
+        "sha256": hashlib.sha256(missing_raw).hexdigest(),
+        "size": len(missing_raw),
+        "handle": handle,
+    }
+    full_missing_receipt = {
+        **missing_receipt,
+        "artifact_uri": artifact_entry["uri"],
+        "artifact_sha256": artifact_entry["sha256"],
+        "artifact_size": artifact_entry["size"],
+    }
+    sidecar_path = ws_root / f"ws-{missing_id}.receipt.json"
+    sidecar_path.write_bytes(
+        canonical_json_bytes({"schema_version": 1, "receipt": full_missing_receipt, "artifact": artifact_entry}) + b"\n"
+    )
+    sidecar_path.chmod(0o400)
+    with pytest.raises(ValueError, match="differs from its reserved attempt"):
+        _workspace.load_verified_round_capture(run_dir, instance="root/develop", agent_run_id=missing_id, expected_round=1)
+
+    # R3 P0 #3: Schema-valid non-null derived_index in workspace handle must be rejected by validate_workspace_artifact_entry.
+    derived_handle = {
+        **handle,
+        "derived_index": {
+            "source_sha256": artifact_entry["sha256"],
+            "indexer_id": "synthetic",
+            "indexer_version": "1",
+            "index_handle": dict(handle),
+        },
+    }
+    with pytest.raises(ValueError, match="handle differs from its verified metadata"):
+        workflow_definitions.validate_workspace_artifact_entry({**artifact_entry, "handle": derived_handle})
+
+    # --- R3 P1 #1: Pre-timeout-policies.json 4200s grant survives preset digest update; forged root rejected ---
+    state_opt = State(tmp_path / "home-r3-opt")
+    repo_opt = tmp_path / "repo-r3-opt"
+    _init_git_repo(repo_opt)
+    projects.create(state_opt, "opt-r3", repo_opt)
+    opt_run = engine.start_run(
+        state_opt,
+        raw_config={
+            "project": "opt-r3",
+            "workflow": "training-optimization-loop",
+            "workspace_dir": str(repo_opt),
+            "goal": "Verify historical pre-timeout-policies 4200s grant",
+            "auto_accept": True,
+        },
+        options=engine.StartOptions(auto_advance=False),
+    )
+    opt_dir = _store.run_dir(state_opt, opt_run["run_id"])
+    (opt_dir / "timeout-policies.json").unlink()
+    hist_opt = json.loads(json.dumps(opt_run))
+    hist_opt["admission"].pop("resolved_timeouts_sha256", None)
+    manifest_opt = workflow_definitions.inspect_manifest(opt_dir / "manifest", material=True)
+    updated_presets = json.loads(json.dumps(workflow_definitions.presets_by_id()))
+    updated_presets["training-optimization-loop"]["root"]["digest"] = "f" * 64
+    with monkeypatch.context() as mp:
+        mp.setattr(workflow_definitions, "presets_by_id", lambda: updated_presets)
+        preserved = _dispatch._frozen_timeout_policy(
+            hist_opt, "root/review", run_dir=opt_dir, manifest=manifest_opt,
+        )
+    assert preserved["leaf_timeout_seconds"]["value"] == 4200
+    forged_manifest = json.loads(json.dumps(manifest_opt))
+    for item in forged_manifest["composition"]["instances"]:
+        if item["kind"] == "workflow" and item["path"] == "root":
+            item["ref"]["digest"] = "a" * 64
+    with monkeypatch.context() as mp:
+        mp.setattr(workflow_definitions, "presets_by_id", lambda: updated_presets)
+        with pytest.raises(ValueError, match="extended timeout grant differs"):
+            _dispatch._frozen_timeout_policy(
+                hist_opt, "root/review", run_dir=opt_dir, manifest=forged_manifest,
+            )
+
+    # --- R3 P1 #2: pinned_directory.__exit__ lstat EIO after both links succeed rolls back both new files ---
+    eio_id = "f" * 32
+    eio_req = _workspace.CaptureRequest(
+        round_num=1,
+        instance="root/develop",
+        agent_run_id=eio_id,
+        baseline_head=head,
+        round_start_head=head,
+        evidence_drop_dir=None,
+    )
+    eio_receipt = {
+        "round": 1,
+        "instance": "root/develop",
+        "agent_run_id": eio_id,
+        "round_start_head": head,
+        "git_status_ok": True,
+    }
+    eio_md = _workspace._format_capture_header(eio_req, eio_receipt) + "\n"
+    orig_lstat = Path.lstat
+
+    def _fail_exit_lstat(self: Path):
+        if self == ws_root and (ws_root / f"ws-{eio_id}.receipt.json").exists():
+            raise OSError(errno.EIO, "simulated exit lstat EIO")
+        return orig_lstat(self)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "lstat", _fail_exit_lstat)
+        with pytest.raises(OSError, match="simulated exit lstat EIO"):
+            _workspace._register_workspace_capture(run_dir, eio_req, eio_md, eio_receipt)
+    assert not (ws_root / f"ws-{eio_id}.md").exists()
+    assert not (ws_root / f"ws-{eio_id}.receipt.json").exists()
+
+    # --- R3 P2 #1: Distinct >1024-byte paths retain distinct hash-tagged inventory labels ---
+    long_dir = "/".join(["d" * 400, "e" * 400, "f" * 400])
+    lbl_ff = _workspace._truncate_inventory_path(f"{long_dir}/raw-bytes:ff", 1024)
+    lbl_fe = _workspace._truncate_inventory_path(f"{long_dir}/raw-bytes:fe", 1024)
+    assert lbl_ff != lbl_fe
+    assert "...#" in lbl_ff and "...#" in lbl_fe
+    assert _workspace._json_str_bytes(lbl_ff) <= 1024
+    assert _workspace._json_str_bytes(lbl_fe) <= 1024
+
+
+
 

@@ -547,7 +547,24 @@ def _resolve_leaf_timeouts(config: dict, path: str, template_kinds: dict[str, st
     return {**defaults, **explicit}
 
 
-def resolve_timeouts(config: dict, leaves: list[dict], instances: list[dict], presets: dict) -> dict:
+# Immutable shipped workflow roots that granted extended defaults prior to timeout-policies.json.
+_HISTORICAL_TIMEOUT_ROOT_KINDS: dict[tuple[str, str, str], str] = {
+    (
+        "ergora-training-optimization-loop",
+        "1.0.0",
+        "8292ef1db7bb4a3272276b7950a92a6fcbde851a759d4bf61e32bb845300d23a",
+    ): "optimization-loop",
+}
+
+
+def resolve_timeouts(
+    config: dict,
+    leaves: list[dict],
+    instances: list[dict],
+    presets: dict,
+    *,
+    include_historical: bool = False,
+) -> dict:
     root_kinds: list[tuple[dict[str, Any], str]] = [
         (item["root"], kind)
         for item in presets.values()
@@ -557,10 +574,14 @@ def resolve_timeouts(config: dict, leaves: list[dict], instances: list[dict], pr
     for item in instances:
         if item["kind"] != "workflow":
             continue
-        for root_ref, kind in root_kinds:
-            if item["ref"] == root_ref:
-                template_kinds[item["path"]] = kind
-                break
+        ref = item["ref"]
+        matched_kind = next((kind for root_ref, kind in root_kinds if ref == root_ref), None)
+        if matched_kind is None and include_historical and isinstance(ref, dict) and ref.get("kind") == "workflow":
+            matched_kind = _HISTORICAL_TIMEOUT_ROOT_KINDS.get(
+                (str(ref.get("id") or ""), str(ref.get("version") or ""), str(ref.get("digest") or ""))
+            )
+        if matched_kind is not None:
+            template_kinds[item["path"]] = matched_kind
     policies = {}
     for leaf in leaves:
         path = leaf["path"]

@@ -1821,6 +1821,7 @@ def validate_workspace_artifact_entry(
         or handle.get("size_bytes") != size or handle.get("sealed_readonly") is not True
         or handle.get("media_type") != "text/markdown; charset=utf-8"
         or handle.get("format_hint") != "markdown"
+        or handle.get("derived_index") is not None
         or not isinstance(handle.get("provenance"), dict)
         or canonical_json_bytes(handle.get("provenance"))
         != canonical_json_bytes({"instance": instance, "run_id": run_id, "round": round_num})
