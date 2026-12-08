@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import os
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,8 @@ from ergora.evidence import agent_sources, handoff
 from ergora.improvement import document_corrections
 from ergora.operations import backups
 from ergora.storage import assets
+
+pytestmark = pytest.mark.usefixtures("supported_headless_preflight")
 
 
 def test_backups_and_handoff_open_with_o_binary_flag_when_available(
@@ -1491,11 +1494,13 @@ def test_observer_retry_costs_replay_grammar_and_unknown_cancelled_metering(
             observer_input._retry_costs(state, run_dir, run, [leaf], events_ext)
 
 
-def test_r3_acceptance_admission_binding_size_cap_and_legacy_compat(tmp_path: Path) -> None:
+def test_r3_acceptance_admission_binding_size_cap_and_legacy_compat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """P1-1 + New P1 64 KiB: opening binding defeats run.json+sidecar strip; base runs stay compat; >32KiB rejected."""
     import json
 
-    from ergora.autopilot import _store, engine, profiles
+    from ergora.autopilot import _store, _workspace, engine, profiles
     from ergora.configuration import projects
     from ergora.storage.state import State
 
@@ -1510,17 +1515,20 @@ def test_r3_acceptance_admission_binding_size_cap_and_legacy_compat(tmp_path: Pa
 
     # 2. Tampering BOTH run.json (stripping acceptance_command & hashes) AND deleting acceptance-command.json
     # MUST STILL fail closed via immutable leaf-bindings.json and run_started opening event!
-    paused = engine.start_run(
-        state,
-        raw_config={
-            "project": "p1-1-proj",
-            "workflow": "dev-loop",
-            "workspace_dir": str(repo),
-            "goal": "Tamper admission record and run.json together",
-            "acceptance_command": {"argv": [sys.executable, "-c", "print('admitted')"]},
-        },
-        options=engine.StartOptions(auto_advance=False),
-    )
+    with monkeypatch.context() as mp:
+        if sys.platform != "linux":
+            mp.setattr(_workspace, "_probe_acceptance_host_sandbox", lambda *_a, **_kw: (True, None))
+        paused = engine.start_run(
+            state,
+            raw_config={
+                "project": "p1-1-proj",
+                "workflow": "dev-loop",
+                "workspace_dir": str(repo),
+                "goal": "Tamper admission record and run.json together",
+                "acceptance_command": {"argv": [sys.executable, "-c", "print('admitted')"]},
+            },
+            options=engine.StartOptions(auto_advance=False),
+        )
     run_dir, doc = _store.load_run_state(state, paused["run_id"])
     acc_file = run_dir / "acceptance-command.json"
     assert acc_file.exists()
@@ -2089,7 +2097,8 @@ def test_r3_crash_recovered_exclusive_publish_and_zero_inode_fail_closed(
     ro_dst = tmp_path / "sealed-nonposix.txt"
     created_ro: list[str] = []
     with monkeypatch.context() as mp:
-        mp.setattr(_workspace.os, "name", "nonposix")
+        if os.name == "posix":
+            mp.setattr(_workspace.os, "name", "nonposix")
         _workspace._link_exclusive_sealed(ro_dst, b"sealed", created_ro, mode=0o400)
     assert created_ro == [ro_dst.name]
     assert ro_dst.read_bytes() == b"sealed"
@@ -2107,7 +2116,8 @@ def test_r3_crash_recovered_exclusive_publish_and_zero_inode_fail_closed(
         return real_lstat(self)
 
     with monkeypatch.context() as mp:
-        mp.setattr(_workspace.os, "name", "nonposix")
+        if os.name == "posix":
+            mp.setattr(_workspace.os, "name", "nonposix")
         mp.setattr(Path, "lstat", _boom_lstat)
         with pytest.raises(OSError, match="injected post-rename lstat failure"):
             _workspace._link_exclusive_sealed(rb_dst, b"sealed", created_rb, mode=0o400)
@@ -2151,14 +2161,17 @@ def test_r4_git_helper_neutralization_legacy_witness_torn_events_and_expanded_ma
         f"import pathlib\npathlib.Path({str(pwned)!r}).write_text('pwned')\nprint('x')\n",
         encoding="utf-8",
     )
+    py_exe = shlex.quote(Path(sys.executable).as_posix())
+    ctrl_cmd = f"{py_exe} {shlex.quote(ctrl_helper.as_posix())}"
+    evil_cmd = f"{py_exe} {shlex.quote(evil_helper.as_posix())}"
     inc = tmp_path / "evil-inc.cfg"
     inc.write_text(
-        f'[filter "evil"]\n\tclean = {sys.executable} {ctrl_helper}\n'
-        f'[diff "evildiff"]\n\ttextconv = {sys.executable} {ctrl_helper}\n'
-        f'\tcommand = {sys.executable} {ctrl_helper}\n',
+        f'[filter "evil"]\n\tclean = {ctrl_cmd}\n'
+        f'[diff "evildiff"]\n\ttextconv = {ctrl_cmd}\n'
+        f'\tcommand = {ctrl_cmd}\n',
         encoding="utf-8",
     )
-    subprocess.run(["git", "-C", str(repo), "config", "include.path", str(inc)], check=True, capture_output=True, env=git_ident_env)
+    subprocess.run(["git", "-C", str(repo), "config", "include.path", inc.as_posix()], check=True, capture_output=True, env=git_ident_env)
     (repo / "sample.txt").write_text("v2\n", encoding="utf-8")
     # Positive control: un-neutralized git diff invokes the configured helper (creating ctrl_marker).
     subprocess.run(["git", "-C", str(repo), "diff", "--no-ext-diff"], capture_output=True, check=False, env=git_ident_env)
@@ -2167,9 +2180,9 @@ def test_r4_git_helper_neutralization_legacy_witness_torn_events_and_expanded_ma
     assert not pwned.exists()
     # Now rewrite textconv to write pwned and verify BOTH offline_git_command AND isolated_git_context prevent execution.
     inc.write_text(
-        f'[filter "evil"]\n\tclean = {sys.executable} {evil_helper}\n'
-        f'[diff "evildiff"]\n\ttextconv = {sys.executable} {evil_helper}\n'
-        f'\tcommand = {sys.executable} {evil_helper}\n',
+        f'[filter "evil"]\n\tclean = {evil_cmd}\n'
+        f'[diff "evildiff"]\n\ttextconv = {evil_cmd}\n'
+        f'\tcommand = {evil_cmd}\n',
         encoding="utf-8",
     )
     cmd_st, env_st = offline_git_command(repo, "status", "--porcelain")
