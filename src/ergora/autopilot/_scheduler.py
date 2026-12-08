@@ -31,6 +31,7 @@ from ergora.autopilot._types import (
     RunVerificationPolicy,
     measure_tick,
 )
+from ergora.definitions import workflows as workflow_definitions
 from ergora.definitions.graph_contracts import fixed_check_review
 from ergora.definitions.workflows import PromptCapacityError
 from ergora.evidence import agent_sources
@@ -146,6 +147,9 @@ def _apply_observed_leaf_result(
         nstate["verdict"] = outcome.verdict
         nstate["output_sha256"] = outcome.output_sha256
         nstate["timeout_reason"] = None
+        nstate.pop("retry_context", None)
+        nstate.pop("retry_origin", None)
+        nstate.pop("last_round_start_head", None)
         if outcome.workspace_receipt is not None:
             nstate["workspace_receipt"] = outcome.workspace_receipt
         if outcome.workspace_artifact is not None:
@@ -596,6 +600,8 @@ def commit_single_leaf_in_batch_locked(
             on_event=ctx.on_event,
         )
     else:
+        if entry is not None and entry.get("round_start_head") is not None:
+            nstate["last_round_start_head"] = entry["round_start_head"]
         _apply_observed_leaf_result(run, leaf["path"], outcome)
         event_details: dict[str, Any] = {
             "node": leaf["path"],
@@ -1096,16 +1102,24 @@ def is_leaf_retry_eligible(run: dict[str, Any], leaf: dict[str, Any]) -> bool:
     )
 
 
+def _verify_retryable_workspace_access(run: dict[str, Any], retryable: list[dict[str, Any]]) -> None:
+    if not any(_workspace.workspace_authorized(run["config"], leaf) for leaf in retryable):
+        return
+    ws_dir = Path(run["config"]["workspace_dir"])
+    expected_ident = (run.get("initial_context") or {}).get("workspace_identity")
+    _workspace.verify_workspace_identity(ws_dir, expected_ident, check_git_root=True)
+    with _workspace.workspace_lock(ws_dir):
+        pass
+
+
 def _validate_retryable_run_locked(ctx: ExecContext, run: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     run_id = str(run["run_id"])
     if run["status"] != "failed":
         raise ValueError(f"Cannot retry failed leaves for run {run_id}: status is {run['status']!r}, expected 'failed'")
     if _store.active_in_flight_list(run) or run.get("reconciliation") is not None:
         raise ValueError("Cannot retry failed leaves while unreconciled or in-flight attempts exist")
-    if "owner_clock" in run:
-        raise ValueError("Cannot retry failed leaves on an owner-receipts run")
-    if _store.read_stop_reason(ctx.run_dir, run) is not None:
-        raise ValueError("Cannot retry failed leaves on a stopped run")
+    if "owner_clock" in run or _store.read_stop_reason(ctx.run_dir, run) is not None:
+        raise ValueError("Cannot retry failed leaves on an owner-receipts or stopped run")
     _store.bind_frozen_review_requirements(ctx.run_dir, run)
     retryable: list[dict[str, Any]] = []
     completed: list[dict[str, Any]] = []
@@ -1119,15 +1133,26 @@ def _validate_retryable_run_locked(ctx: ExecContext, run: dict[str, Any]) -> tup
             completed.append(leaf)
     if not retryable:
         raise ValueError(f"Run {run_id} has no failed leaves eligible for retry")
-    if any(_workspace.workspace_authorized(run["config"], leaf) for leaf in retryable):
-        expected_ident = (run.get("initial_context") or {}).get("workspace_identity")
-        _workspace.verify_workspace_identity(Path(run["config"]["workspace_dir"]), expected_ident, check_git_root=True)
+    _verify_retryable_workspace_access(run, retryable)
     return retryable, completed
+
+
+def _retry_attempt_binding(run: dict[str, Any], node: dict[str, Any]) -> tuple[Any, Any, Any, Any]:
+    attempt, digest = node.get("last_run_id"), node.get("last_input_digest")
+    input_dir, start_head = node.get("last_input_dir"), node.get("last_round_start_head")
+    if attempt is None and digest is None:
+        origin = node.get("retry_origin")
+        if isinstance(origin, dict) and origin.get("round") == run.get("round"):
+            attempt = origin.get("last_run_id")
+            digest = origin.get("last_input_digest")
+            input_dir = origin.get("last_input_dir")
+            start_head = origin.get("last_round_start_head")
+    return attempt, digest, input_dir, start_head
 
 
 def _verify_retry_target(ctx: ExecContext, run: dict, path: str) -> None:
     node = run["node_states"][path]
-    attempt, digest = node.get("last_run_id"), node.get("last_input_digest")
+    attempt, digest, input_dir, _ = _retry_attempt_binding(run, node)
     try:
         record = agent_sources.record(ctx.state, run["project"], attempt)
     except (OSError, ValueError) as error:
@@ -1136,41 +1161,73 @@ def _verify_retry_target(ctx: ExecContext, run: dict, path: str) -> None:
     if (not digest or record.get("input_digest") != digest or record.get("kind") != "composition-agent-run"
             or status not in ("failed", "timed_out")):
         raise ValueError(f"Cannot retry {path}: native attempt {attempt} lacks a matching terminal failure (status={status})")
+    if isinstance(input_dir, str) and input_dir:
+        try:
+            prepared = workflow_definitions.inspect_input(Path(input_dir), material=True, expected_digest=digest)
+        except (OSError, ValueError) as error:
+            raise ValueError(f"Cannot retry {path}: prepared input for {attempt} could not be verified: {error}") from error
+        leaf_obj = next((item for item in run["leaves"] if item["path"] == path), None)
+        envelope = prepared.get("leaf_envelope")
+        need_envelope = leaf_obj is not None and _agent_receipts.requires_leaf_envelope(run, leaf_obj)
+        if prepared.get("request", {}).get("instance") != path or (need_envelope and not isinstance(envelope, dict)):
+            raise ValueError(f"Cannot retry {path}: prepared input for {attempt} belongs to another run, leaf, or round")
+        if isinstance(envelope, dict) and (
+            envelope.get("parent_run_id") != run["run_id"]
+            or envelope.get("dispatch_round") != run["round"]
+        ):
+            raise ValueError(f"Cannot retry {path}: prepared input for {attempt} belongs to another run, leaf, or round")
 
 
 def _verify_completed_workspace_leaf(ctx: ExecContext, run: dict[str, Any], leaf: dict[str, Any]) -> None:
     if not _workspace.workspace_authorized(run["config"], leaf):
         return
     node = run["node_states"][leaf["path"]]
+    receipt = node.get("workspace_receipt")
     artifact = node.get("workspace_artifact")
-    if not isinstance(artifact, dict) or not isinstance(artifact.get("sha256"), str):
-        raise ValueError(f"Cannot preserve completed workspace leaf {leaf['path']}: missing verified workspace_artifact")
-    _workspace.load_verified_round_capture(
+    if not isinstance(receipt, dict) or not isinstance(artifact, dict) or not isinstance(artifact.get("sha256"), str):
+        raise ValueError(f"Cannot preserve completed workspace leaf {leaf['path']}: missing verified workspace capture")
+    loaded_receipt, loaded_artifact = _workspace.load_verified_round_capture(
         ctx.run_dir,
         instance=leaf["path"],
         agent_run_id=str(node.get("last_run_id") or ""),
         expected_round=node.get("completed_round"),
         expected_workspace_dir=run["config"].get("workspace_dir"),
+        expected_start_head=receipt.get("round_start_head"),
         expected_artifact_sha256=artifact["sha256"],
     )
+    if loaded_receipt != receipt or loaded_artifact != artifact:
+        raise ValueError(f"Cannot preserve completed workspace leaf {leaf['path']}: sealed capture differs from run state")
+    if loaded_receipt.get("workspace_repo_view") is not None:
+        _store.verify_workspace_repo_ref(
+            ctx.run_dir, loaded_receipt, loaded_receipt.get("round_end_head"), verify=True,
+        )
 
 
-def _append_workspace_retry_note(run: dict[str, Any], leaf: dict[str, Any], node: dict[str, Any]) -> None:
+def _build_workspace_retry_state(run: dict[str, Any], leaf: dict[str, Any], node: dict[str, Any]) -> dict[str, Any] | None:
     if not _workspace.workspace_authorized(run["config"], leaf):
-        return
-    prev_run_id = str(node.get("last_run_id") or "unknown")
+        return None
+    prev_run_id, prev_digest, prev_input_dir, prev_start_head = _retry_attempt_binding(run, node)
+    baseline_head = (run.get("initial_context") or {}).get("workspace_baseline_head")
+    ref_head = prev_start_head or baseline_head
+    curr_head = _workspace.git_head(Path(run["config"]["workspace_dir"]))
     reason = str(node.get("timeout_reason") or node.get("summary") or "failed").strip()[:200]
-    note = (
-        f"[Retry Context] Retrying round {run['round']} {leaf['short_path']} after attempt {prev_run_id} "
-        f"failed ({reason}). Inspect git status, git diff, and existing workspace WIP before editing so you "
-        "resume cleanly instead of discarding valid progress."
-    )
-    run["feedback_notes"].append({
-        "round": run["round"],
-        "source": "retry-context",
-        "note": note,
-        "recorded_at": now(),
-    })
+    return {
+        "retry_origin": {
+            "round": run["round"],
+            "last_run_id": prev_run_id,
+            "last_input_digest": prev_digest,
+            "last_input_dir": prev_input_dir,
+            "last_round_start_head": prev_start_head,
+        },
+        "retry_context": {
+            "round": run["round"],
+            "previous_run_id": str(prev_run_id or "unknown"),
+            "reason": reason,
+            "previous_start_head": ref_head,
+            "current_head": curr_head,
+            "head_changed": ref_head is not None and curr_head != ref_head,
+        },
+    }
 
 
 def _prepare_retry_failed_locked(ctx: ExecContext, run_id: str) -> None:
@@ -1185,9 +1242,11 @@ def _prepare_retry_failed_locked(ctx: ExecContext, run_id: str) -> None:
             _verify_completed_workspace_leaf(ctx, run, leaf)
         for leaf in retryable:
             node = run["node_states"][leaf["path"]]
-            _append_workspace_retry_note(run, leaf, node)
+            retry_state = _build_workspace_retry_state(run, leaf, node)
             _store.reset_node_outcome(node)
             node.pop("timeout_grant", None)
+            if retry_state is not None:
+                node.update(retry_state)
         run["status"] = "running"
         run["stop_reason"] = None
         run["finished_at"] = None

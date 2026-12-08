@@ -130,7 +130,12 @@ def extended_wall_grant(run: dict[str, Any]) -> int | None:
 
 
 def requires_leaf_envelope(run: dict[str, Any], leaf: dict[str, Any]) -> bool:
-    return "owner_clock" in run or requires_mcp_receipt(run, leaf) or extended_wall_grant(run) is not None
+    return (
+        "owner_clock" in run
+        or requires_mcp_receipt(run, leaf)
+        or extended_wall_grant(run) is not None
+        or _workspace.workspace_authorized(run["config"], leaf)
+    )
 
 
 def mcp_identity(parent: str, path: str, number: int, grant: str | None) -> dict | None:

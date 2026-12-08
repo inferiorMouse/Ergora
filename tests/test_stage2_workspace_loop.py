@@ -1339,38 +1339,6 @@ def test_codex_r3_stale_fallback_missing_proof_and_repo_helper_hardening(tmp_pat
         mp.setattr(_workspace, "_run_bounded_repo_helper", lambda *a, **k: (True, f"HIT:{ref['sha256']}".encode(), False, ""))
         ref_tight, err_tight = _workspace._freeze_workspace_repo_view(run_dir, repo, dev_head, deadline=1001.0)
     assert err_tight is None and ref_tight == ref
-    # R7 #3 + R8 #3/#4/#5 + R9 #1/#3: Windows -S stdin-gated PIPE helper supports future imports and enforces hard stderr cap.
-    with monkeypatch.context() as mp:
-        mp.setattr(_workspace, "_MAX_HELPER_ERR_BYTES", 1024)
-        ok_err, _, _, msg_err = _workspace._run_bounded_repo_helper_windows(
-            "from __future__ import annotations\nimport sys\nsys.stderr.write('x' * 4096); sys.stderr.flush()",
-            [],
-            dict(os.environ),
-            max_out_bytes=1024,
-            step_deadline=_time.monotonic() + 30.0,
-            deadline=None,
-            stop_requested=None,
-        )
-    assert ok_err is False and "stderr exceeds limit" in msg_err
-    # R6 P2 #5: Non-ASCII bytes in helper response are rejected instead of ignored.
-    assert _workspace._parse_freeze_helper_output(b"MI\xffSS") == (None, False)
-    # R6 P2 #3: Unrelated .meta.*.tmp names are untouched by stale publisher sweep.
-    unrelated_meta = run_dir / "artifacts" / "workspace-repo" / ".meta.notes.tmp"
-    unrelated_meta.write_text("keep", encoding="utf-8")
-    assert _workspace._META_TMP_RE.fullmatch(unrelated_meta.name) is None
-    assert _workspace._META_TMP_RE.fullmatch(".meta.1234.56789.tmp") is not None
-    # R6 P1 #4: Reparse-point directory junction stat is classified as link (never traversed).
-    fake_reparse_flag = getattr(os.stat_result, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-    with monkeypatch.context() as mp:
-        import stat as _stat
-
-        mp.setattr(_stat, "FILE_ATTRIBUTE_REPARSE_POINT", fake_reparse_flag, raising=False)
-
-        class _FakeJunctionStat:
-            st_mode = _stat.S_IFDIR | 0o700
-            st_file_attributes = fake_reparse_flag
-
-        assert _workspace._is_reparse_or_link_stat(_FakeJunctionStat()) is True  # type: ignore[arg-type]
     # R6 P1 #5: STOP arriving during timeout cleanup launch raises CaptureStoppedError.
     stop_cleanup = {"stopped": False}
     helper_calls = {"n": 0}
@@ -1391,7 +1359,6 @@ def test_codex_r3_stale_fallback_missing_proof_and_repo_helper_hardening(tmp_pat
             _workspace._freeze_workspace_repo_view(
                 run_dir, repo, "a" * 40, stop_requested=lambda: stop_cleanup["stopped"],
             )
-    unrelated_meta.unlink(missing_ok=True)
     # R5 #4: STOP wins even when commit is None.
     with pytest.raises(_workspace.CaptureStoppedError):
         _workspace._freeze_workspace_repo_view(run_dir, repo, None, stop_requested=lambda: True)
@@ -1616,6 +1583,13 @@ def test_stage2_workspace_retry_failed_preserves_wip_and_completed_writer(tmp_pa
     assert f"advance {failed_a['run_id']} --retry-failed" in autopilot_cli.format_run_human(failed_a)
     _record_native_failure(state_a, failed_a, "root/develop", "timed_out")
 
+    # P1 #1: Contended workspace lock during retry fails closed without destroying retryability.
+    with _workspace.workspace_lock(repo_a), pytest.raises(BlockingIOError):
+        engine.retry_failed_run(state_a, failed_a["run_id"], leaf_runner=writer_timeout_once)
+    still_failed_a = engine.inspect_run(state_a, failed_a["run_id"])
+    assert still_failed_a["status"] == "failed"
+    assert still_failed_a["node_states"]["root/develop"]["last_run_id"] == failed_a["node_states"]["root/develop"]["last_run_id"]
+
     # Swapping workspace directory before retry must fail closed without mutating run state.
     backup_a = tmp_path / "repo-a-moved"
     repo_a.rename(backup_a)
@@ -1628,10 +1602,11 @@ def test_stage2_workspace_retry_failed_preserves_wip_and_completed_writer(tmp_pa
     resumed_a = engine.retry_failed_run(state_a, failed_a["run_id"], leaf_runner=writer_timeout_once)
     assert resumed_a["status"] == "completed" and resumed_a["round"] == 1
     assert calls_a == {"root/develop": 2, "root/review": 1}
-    assert seen_retry_task and "[Retry Context]" in seen_retry_task[0] and "leaf_timeout" in seen_retry_task[0]
+    assert seen_retry_task and "- Retry Context:" in seen_retry_task[0] and "leaf_timeout" in seen_retry_task[0]
+    assert resumed_a["feedback_notes"] == []
     assert (repo_a / "wip_feature.py").exists()
 
-    # Case B: Writer succeeds cleanly; reviewer times out; retry skips writer and verifies sealed workspace artifact.
+    # Case B: Writer succeeds cleanly; reviewer times out; retry skips writer and verifies sealed capture & repo/ view.
     state_b = State(tmp_path / "home-b")
     repo_b = tmp_path / "repo-b"
     _init_git_repo(repo_b)
@@ -1668,7 +1643,7 @@ def test_stage2_workspace_retry_failed_preserves_wip_and_completed_writer(tmp_pa
     assert failed_b["node_states"]["root/review"]["status"] == "failed"
     _record_native_failure(state_b, failed_b, "root/review", "timed_out")
 
-    # Tampering with completed writer's sealed workspace sidecar must block retry of downstream reviewer.
+    # Tampering with completed writer's sealed workspace sidecar OR repo_view metadata must block reviewer retry before mutating state.
     run_dir_b = _store.run_dir(state_b, failed_b["run_id"])
     dev_run_id = failed_b["node_states"]["root/develop"]["last_run_id"]
     sidecar_b = run_dir_b / "artifacts" / "workspace" / f"ws-{dev_run_id}.receipt.json"
@@ -1682,9 +1657,56 @@ def test_stage2_workspace_retry_failed_preserves_wip_and_completed_writer(tmp_pa
     sidecar_b.write_bytes(orig_sidecar)
     sidecar_b.chmod(0o400)
 
+    repo_ref = failed_b["node_states"]["root/develop"]["workspace_receipt"]["workspace_repo_view"]
+    repo_meta_b = run_dir_b / "artifacts" / "workspace-repo" / f"{repo_ref['commit']}.json"
+    orig_repo_meta = repo_meta_b.read_bytes()
+    repo_meta_b.chmod(0o600)
+    repo_meta_b.write_bytes(b"{}")
+    repo_meta_b.chmod(0o400)
+    with pytest.raises(ValueError):
+        engine.retry_failed_run(state_b, failed_b["run_id"], leaf_runner=reviewer_timeout_once)
+    assert engine.inspect_run(state_b, failed_b["run_id"])["node_states"]["root/review"]["last_run_id"] == failed_b["node_states"]["root/review"]["last_run_id"]
+    repo_meta_b.chmod(0o600)
+    repo_meta_b.write_bytes(orig_repo_meta)
+    repo_meta_b.chmod(0o400)
+
     resumed_b = engine.retry_failed_run(state_b, failed_b["run_id"], leaf_runner=reviewer_timeout_once)
     assert resumed_b["status"] == "completed" and resumed_b["round"] == 1
     assert calls_b == {"root/develop": 1, "root/review": 2}
+
+
+def test_portable_windows_repo_helper_guards_and_reparse_classification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Portable helper guards and Win32 reparse-point checks run on both Linux and Windows CI."""
+    import stat as _stat
+    import time as _time
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_workspace, "_MAX_HELPER_ERR_BYTES", 1024)
+        ok_err, _, _, msg_err = _workspace._run_bounded_repo_helper_windows(
+            "from __future__ import annotations\nimport sys\nsys.stderr.write('x' * 4096); sys.stderr.flush()",
+            [],
+            dict(os.environ),
+            max_out_bytes=1024,
+            step_deadline=_time.monotonic() + 30.0,
+            deadline=None,
+            stop_requested=None,
+        )
+    assert ok_err is False and "stderr exceeds limit" in msg_err
+    assert _workspace._parse_freeze_helper_output(b"MI\xffSS") == (None, False)
+    assert _workspace._META_TMP_RE.fullmatch(".meta.notes.tmp") is None
+    assert _workspace._META_TMP_RE.fullmatch(".meta.1234.56789.tmp") is not None
+
+    fake_reparse_flag = getattr(os.stat_result, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    with monkeypatch.context() as mp:
+        mp.setattr(_stat, "FILE_ATTRIBUTE_REPARSE_POINT", fake_reparse_flag, raising=False)
+
+        class _FakeJunctionStat:
+            st_mode = _stat.S_IFDIR | 0o700
+            st_file_attributes = fake_reparse_flag
+
+        assert _workspace._is_reparse_or_link_stat(_FakeJunctionStat()) is True  # type: ignore[arg-type]
 
 
 

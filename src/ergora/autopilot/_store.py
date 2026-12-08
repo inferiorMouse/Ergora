@@ -1075,11 +1075,14 @@ def _verify_workspace_repo_ref(
     meta = directory / "artifacts" / "workspace-repo" / f"{commit}.json"
     view = decode_record(read_regular_bytes(meta, max_bytes=2 << 20, reject_symlink_ancestors=True))
     expected_root = str(directory / "artifacts" / "workspace-repo" / commit)
-    if view["root"] != expected_root or {"commit": view["commit"], "sha256": canonical_sha256(view)} != ref:
+    if view.get("root") != expected_root or {"commit": view.get("commit"), "sha256": canonical_sha256(view)} != ref:
         raise ValueError("Workspace repository view differs from its original capture")
     if verify:
         task_mcp.verify_repo_materialization(view)
     return view
+
+
+verify_workspace_repo_ref = _verify_workspace_repo_ref
 
 
 def _workspace_artifact_repo_view(
@@ -1620,6 +1623,10 @@ def reset_node_outcome(nstate: dict[str, Any]) -> None:
     nstate.pop("flow_map_block", None)
     nstate.pop("workspace_receipt", None)
     nstate.pop("workspace_artifact", None)
+    nstate.pop("last_input_dir", None)
+    nstate.pop("last_round_start_head", None)
+    nstate.pop("retry_context", None)
+    nstate.pop("retry_origin", None)
 
 
 def active_in_flight_list(run: dict[str, Any]) -> list[dict[str, Any]]:

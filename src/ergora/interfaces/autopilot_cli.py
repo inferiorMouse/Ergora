@@ -508,17 +508,28 @@ def _format_leaf_summary_lines(run: dict[str, Any]) -> list[str]:
     if run.get("status") == "failed":
         if 0 < completed < len(leaves):
             lines.append(f"  Review   : incomplete ({completed}/{len(leaves)} leaves completed; never approved)")
-        failed_leaves = [
-            leaf for leaf in leaves
+        failed_pairs = [
+            (leaf, node_states[str(leaf["path"])])
+            for leaf in leaves
             if isinstance(leaf, dict)
             and isinstance(node_states.get(str(leaf.get("path") or "")), dict)
             and node_states[str(leaf["path"])].get("status") in ("failed", "cancelled")
         ]
+        ws_dir = (run.get("config") or {}).get("workspace_dir") if isinstance(run.get("config"), dict) else None
         if (
-            failed_leaves
-            and all(engine.is_leaf_retry_eligible(run, leaf) for leaf in failed_leaves)
+            failed_pairs
             and not run.get("reconciliation")
+            and not run.get("stop_request")
             and "owner_clock" not in run
+            and all(
+                engine.is_leaf_retry_eligible(run, leaf)
+                and (
+                    (bool(node.get("last_run_id")) and bool(node.get("last_input_digest")))
+                    or (isinstance(node.get("retry_origin"), dict) and node["retry_origin"].get("round") == run.get("round"))
+                )
+                and (leaf.get("readonly_safe") or (isinstance(ws_dir, str) and Path(ws_dir).is_dir()))
+                for leaf, node in failed_pairs
+            )
             and (rid := _clean_inline(run.get("run_id")))
         ):
             lines.append(f"  Retry    : ergora workflow autopilot advance {rid} --retry-failed")

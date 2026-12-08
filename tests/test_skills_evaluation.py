@@ -1816,6 +1816,7 @@ def _pair_replay_cases(spec, port, response):
     return cases, pairs
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Stage-2 workspace-task-mcp requires Linux")
 @pytest.mark.parametrize("observer_run", ["template-forge"], indirect=True)
 def test_workspace_template_forge_rejects_data_only_replay(observer_run, monkeypatch, capsys):
     """Stage-2 workspace template-forge must refuse fake data-only replay outside a real workspace."""

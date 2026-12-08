@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-dev-reviewer",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Independently audit a Stage-2 development commit against host-captured diffs, HEAD-stamped verification logs, untouched-file peer grep, and failure-path invariants.",
   "roles": [
     "reviewer"

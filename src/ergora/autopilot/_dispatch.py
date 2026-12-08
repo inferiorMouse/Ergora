@@ -913,6 +913,37 @@ def _workspace_env_prefix_lines(run: dict[str, Any], leaf: dict[str, Any], dispa
     ]
 
 
+def _workspace_retry_context_line(run: dict[str, Any], leaf: dict[str, Any]) -> str | None:
+    node = (run.get("node_states") or {}).get(leaf["path"])
+    retry_ctx = node.get("retry_context") if isinstance(node, dict) else None
+    if not isinstance(retry_ctx, dict) or retry_ctx.get("round") != run.get("round"):
+        return None
+    prev_id = str(retry_ctx.get("previous_run_id") or "unknown")
+    reason = str(retry_ctx.get("reason") or "failed").replace("\n", " ").strip()[:200]
+    prev_head = retry_ctx.get("previous_start_head") or "(unborn)"
+    curr_head = retry_ctx.get("current_head") or "(unborn)"
+    changed = " [HEAD CHANGED since failed attempt started]" if retry_ctx.get("head_changed") else ""
+    return (
+        f"- Retry Context: resuming round {run['round']} after failed attempt {prev_id} "
+        f"({reason}; previous_start_head={prev_head}, current_head={curr_head}{changed}); "
+        "inspect git status, git diff, and existing workspace WIP before editing to preserve valid progress."
+    )
+
+
+def _workspace_task_lines(run: dict[str, Any], leaf: dict[str, Any], round_evidence_dir: Path | None) -> list[str]:
+    ws_lines = _workspace_env_prefix_lines(run, leaf, run["round"])
+    if not ws_lines:
+        return []
+    if round_evidence_dir is not None:
+        ws_lines.append(
+            f"- Round Evidence Drop Directory (write raw benchmark/test/profile logs & JSON metrics here so the "
+            f"independent reviewer can verify them without dirtying git): {round_evidence_dir}"
+        )
+    if retry_line := _workspace_retry_context_line(run, leaf):
+        ws_lines.append(retry_line)
+    return ws_lines
+
+
 def build_leaf_task(
     run: dict[str, Any],
     leaf: dict[str, Any],
@@ -923,14 +954,7 @@ def build_leaf_task(
 ) -> LeafTask:
     opening = _opening_task(run, leaf, run["round"])
     lines = list(upstream or ())
-    ws_lines = _workspace_env_prefix_lines(run, leaf, run["round"])
-    if ws_lines:
-        lines.extend(ws_lines)
-        if round_evidence_dir is not None:
-            lines.append(
-                f"- Round Evidence Drop Directory (write raw benchmark/test/profile logs & JSON metrics here so the "
-                f"independent reviewer can verify them without dirtying git): {round_evidence_dir}"
-            )
+    lines.extend(_workspace_task_lines(run, leaf, round_evidence_dir))
     lines.extend(_render_advisory_blocker_lines(list(run.get("advisory_blocker_handoffs") or ())))
     notes = run["feedback_notes"]
     receipt_backed = "benchmark" in run.get("config", {}).get("loop", {})
@@ -1033,6 +1057,8 @@ def verify_leaf_task_prefix(
         raise ValueError(f"Leaf {leaf['path']} frozen task differs from its generated parameters or upstream evidence")
     tail = task[len(expected):]
     if ws_lines and tail.startswith(b"- Round Evidence Drop Directory ("):
+        _, _, tail = tail.partition(b"\n")
+    if ws_lines and tail.startswith(b"- Retry Context: "):
         _, _, tail = tail.partition(b"\n")
     if tail and not tail.startswith((_task_bytes(["", _ADVISORY_HEADING]), _task_bytes(["", _FEEDBACK_HEADING]))):
         raise ValueError(f"Leaf {leaf['path']} frozen task differs from its generated parameters or upstream evidence")
@@ -1916,7 +1942,9 @@ def _mark_reserved_leaf(run: dict[str, Any], leaf: dict[str, Any], entry: dict[s
     node["attempts"] = int(node["attempts"]) + 1
     node["last_run_id"] = entry["agent_run_id"]
     node["last_input_digest"] = entry["input_digest"]
+    node["last_input_dir"] = str(entry["input_dir"])
     node["last_task_sha256"] = task_sha
+    node.pop("retry_origin", None)
     if "grant_sha256" in entry:
         node["grant_sha256"] = entry["grant_sha256"]
     if "prompt_bytes" in entry:

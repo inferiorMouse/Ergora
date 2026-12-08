@@ -8072,9 +8072,8 @@ def test_selective_revision_requires_fresh_feedback(tmp_path):
     assert "revise" in run["pending_decision"]["options"]
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Stage-2 workspace-task-mcp requires Linux")
 def test_review_only_workflow_does_not_auto_loop_even_with_higher_max_rounds(tmp_path):
-    state, repo = _make_project(tmp_path)
+    state, _ = _make_project(tmp_path)
     calls: list[tuple[int, str]] = []
 
     def review(attempt):
@@ -8099,7 +8098,10 @@ def test_review_only_workflow_does_not_auto_loop_even_with_higher_max_rounds(tmp
     assert "review-only workflow" in run["pending_decision"]["summary"]
     assert run["acceptance_report"]["all_reviews_approved"] is False
 
-    # Targeting revise_from strictly at a downstream reviewer in a mixed workflow also stops at round 1.
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Stage-2 workspace-task-mcp requires Linux")
+def test_mixed_workspace_workflow_revise_from_reviewer_only_does_not_auto_loop(tmp_path):
+    state, repo = _make_project(tmp_path)
     mixed_calls: list[tuple[int, str]] = []
 
     def mixed_review(attempt):
