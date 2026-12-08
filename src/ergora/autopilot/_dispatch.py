@@ -1683,7 +1683,7 @@ def _compile_leaf_tasks(
         seed = benchmark.read_round(ctx.run_dir, run, 1)
         run["loop_feedback"].update(benchmark.seed_reference(rule, seed))
     for leaf in leaves:
-        _frozen_timeout_policy(run, leaf["path"])
+        _frozen_timeout_policy(run, leaf["path"], composition=composition)
         attempt_id = uuid.uuid4().hex
         if "capability" in leaf:
             for path in leaf["depends_on"]:
@@ -1803,10 +1803,42 @@ def _seal_completed_dependencies(run: dict[str, Any], leaf: dict[str, Any]) -> N
             )
 
 
-def _validate_frozen_timeout_entry(path: str, field: str, entry: Any, *, declared_wall: int | None) -> None:
+def _verify_extended_default_grant(
+    run: dict[str, Any],
+    path: str,
+    entry: dict[str, Any],
+    *,
+    composition: dict[str, Any] | None,
+) -> None:
+    value, source = entry["value"], entry["source"]
+    if "leaf_timeout_seconds" in profiles.explicit_leaf_timeouts(run["config"], path):
+        raise ValueError(f"Autopilot leaf {path} frozen leaf_timeout_seconds differs from declared timeout override")
+    valid_sources = {
+        f"workflow_defaults[{ancestor!r}].leaf_timeout_seconds"
+        for ancestor in profiles.leaf_lineage(path)
+    }
+    if source not in valid_sources:
+        raise ValueError(f"Autopilot leaf {path} frozen leaf_timeout_seconds has invalid workflow_defaults source")
+    if composition is None:
+        return
+    expected = profiles.resolve_timeouts(
+        run["config"], [{"path": path}], composition["instances"], workflow_definitions.presets_by_id(),
+    )[path]["leaf_timeout_seconds"]
+    if expected.get("value") != value or expected.get("source") != source:
+        raise ValueError(f"Autopilot leaf {path} extended timeout grant differs from frozen admission policy")
+
+
+def _validate_frozen_timeout_entry(
+    run: dict[str, Any],
+    path: str,
+    field: str,
+    entry: Any,
+    *,
+    composition: dict[str, Any] | None = None,
+) -> None:
     if not isinstance(entry, dict) or "value" not in entry or not isinstance(entry.get("source"), str):
         raise ValueError(f"Autopilot leaf {path} frozen timeout policy is incomplete ({field})")
-    value, source = entry["value"], entry["source"]
+    value = entry["value"]
     if field == "leaf_timeout_seconds":
         if value is None:
             return
@@ -1814,29 +1846,41 @@ def _validate_frozen_timeout_entry(path: str, field: str, entry: Any, *, declare
             raise ValueError(f"Autopilot leaf {path} frozen {field} is invalid")
     elif type(value) is not int or value < 1:
         raise ValueError(f"Autopilot leaf {path} frozen {field} is invalid")
+    declared_wall = profiles.declared_budget(run["config"]["budget"]).get("wall_seconds")
+    declared_limit = declared_wall if type(declared_wall) is int else 0
+    extended_default = field == "leaf_timeout_seconds" and value > max(3600, declared_limit)
+    if extended_default:
+        _verify_extended_default_grant(run, path, entry, composition=composition)
     ceiling = max(
         3600,
-        declared_wall if type(declared_wall) is int else 0,
-        _agent_receipts._MAX_WORKFLOW_DEFAULT_LEAF_TIMEOUT
-        if field == "leaf_timeout_seconds" and source.startswith("workflow_defaults[")
-        else 0,
+        declared_limit,
+        _agent_receipts._MAX_WORKFLOW_DEFAULT_LEAF_TIMEOUT if extended_default else 0,
     )
     if value > ceiling:
         raise ValueError(f"Autopilot leaf {path} frozen {field} exceeds authorized ceiling ({ceiling})")
 
 
-def _frozen_timeout_policy(run: dict, path: str) -> dict:
-    resolved = run.get("admission", {}).get("resolved_timeouts")
-    if resolved is not None:
+def _frozen_timeout_policy(
+    run: dict, path: str, *, composition: dict[str, Any] | None = None,
+) -> dict:
+    admission = run.get("admission")
+    declared_wall = profiles.declared_budget(run["config"]["budget"]).get("wall_seconds")
+    if isinstance(admission, dict) and "resolved_timeouts" in admission:
+        resolved = admission["resolved_timeouts"]
         if not isinstance(resolved, dict) or path not in resolved or not isinstance(resolved[path], dict):
             raise ValueError(f"Autopilot leaf {path} is missing its frozen timeout policy")
         policy = resolved[path]
-        declared_wall = profiles.declared_budget(run["config"]["budget"]).get("wall_seconds")
         for field in profiles.TIMEOUT_FIELDS:
-            _validate_frozen_timeout_entry(path, field, policy.get(field), declared_wall=declared_wall)
+            _validate_frozen_timeout_entry(run, path, field, policy.get(field), composition=composition)
         return policy
+    explicit = profiles.explicit_leaf_timeouts(run["config"], path)
+    if any(item["source"].startswith("routing.node_overrides[") for item in explicit.values()):
+        raise ValueError(f"Autopilot leaf {path} is missing its frozen timeout policy")
     # Existing runs retain their recorded run-wide policy.
     budget = run["config"]["budget"]
+    leaf_val = budget.get("leaf_timeout_seconds")
+    if type(leaf_val) is int and leaf_val > max(3600, declared_wall if type(declared_wall) is int else 0):
+        raise ValueError(f"Autopilot leaf {path} is missing its frozen timeout policy for extended leaf timeout")
     return {k: {"value": budget.get(k), "source": f"budget.{k}"} for k in profiles.TIMEOUT_FIELDS}
 
 
@@ -1880,6 +1924,24 @@ def _ticket_routing(run, leaf, pins):
             "effort": binding.get(spec[0]) if spec else None, "backend_reason": routing["backend_reason"] or row["source"]}
 
 
+def _manifest_composition_if_needed(run: dict[str, Any], path: str, run_dir: Path) -> dict[str, Any] | None:
+    admission = run.get("admission")
+    resolved = admission.get("resolved_timeouts") if isinstance(admission, dict) else None
+    entry = resolved.get(path, {}).get("leaf_timeout_seconds") if isinstance(resolved, dict) and isinstance(resolved.get(path), dict) else None
+    declared_wall = profiles.declared_budget(run["config"]["budget"]).get("wall_seconds")
+    declared_limit = declared_wall if type(declared_wall) is int else 0
+    if not isinstance(entry, dict) or type(entry.get("value")) is not int or entry["value"] <= max(3600, declared_limit):
+        return None
+    manifest_dir = run_dir / "manifest"
+    digest = run.get("manifest_digest")
+    if not manifest_dir.is_dir() or not isinstance(digest, str):
+        return None
+    checked = workflow_definitions.inspect_manifest(manifest_dir, material=True)
+    if checked["digest"] != digest:
+        raise ValueError(f"Autopilot run {run['run_id']} frozen manifest digest mismatch on disk")
+    return checked["composition"]
+
+
 def _dispatch_ticket(
     run: dict[str, Any],
     leaf: dict[str, Any],
@@ -1888,7 +1950,10 @@ def _dispatch_ticket(
     routing: dict,
 ) -> DispatchTicket:
     task, spilled_upstream, workspace_artifacts = payload
-    policy = _frozen_timeout_policy(run, leaf["path"])
+    run_dir = Path(entry["input_dir"]).parent.parent
+    policy = _frozen_timeout_policy(
+        run, leaf["path"], composition=_manifest_composition_if_needed(run, leaf["path"], run_dir),
+    )
     budget = {k: v["value"] for k, v in policy.items()}
     mode = effective_leaf_mode(run["config"], leaf["path"])
     remaining = entry["remaining_seconds"]
@@ -1896,7 +1961,6 @@ def _dispatch_ticket(
     leaf_cap = leaf_cap_is_binding(budget, remaining)
     revision = run.get("project_revision")
     external, repo, grant = None, None, None
-    run_dir = Path(entry["input_dir"]).parent.parent
     if _agent_receipts.requires_mcp_receipt(run, leaf) or spilled_upstream or workspace_artifacts:
         external, repo = _store.leaf_read_grants(
             run_dir,

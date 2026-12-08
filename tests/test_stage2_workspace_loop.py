@@ -1730,6 +1730,7 @@ def test_stage2_workspace_retry_failed_preserves_wip_and_completed_writer(tmp_pa
     assert calls_b == {"root/develop": 1, "root/review": 2}
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Sealed read-only artifact verification requires Linux")
 def test_capture_round_evidence_full_8mib_budget_with_max_repo_skip_reason(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2030,6 +2031,7 @@ def test_r14_default_optimization_loop_native_dispatch_and_r13_envelope_and_inte
     assert seen_resumed_task and f"current_head={new_head} [HEAD CHANGED since failed attempt started]" in seen_resumed_task[0]
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Sealed read-only artifact verification requires Linux")
 def test_capture_round_evidence_256kib_high_escape_git_log_and_status_roundtrip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2194,6 +2196,7 @@ def test_capture_round_evidence_256kib_high_escape_git_log_and_status_roundtrip(
         "round": 1,
         "instance": "root/develop",
         "agent_run_id": run_id_sidecar,
+        "git_status_ok": True,
         "pad": "",
     }
     base_header_len = len(_workspace._format_capture_header(req_sidecar, base_sidecar_receipt).encode("utf-8"))
@@ -2243,6 +2246,7 @@ def test_capture_request_rejects_multiline_and_control_char_instance(tmp_path: P
         assert not (ws_root / f"ws-{run_id}.receipt.json").exists()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Sealed read-only artifact verification requires Linux")
 def test_capture_round_evidence_8mib_multibyte_utf8_two_sided_boundary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2366,5 +2370,356 @@ def test_capture_round_evidence_8mib_multibyte_utf8_two_sided_boundary(
         _workspace._register_workspace_capture(run_dir, over_req, over_md, over_receipt)
     assert not (ws_root / f"ws-{over_id}.md").exists()
     assert not (ws_root / f"ws-{over_id}.receipt.json").exists()
+
+
+def test_portable_workspace_receipt_sizing_and_prewrite_guards(tmp_path: Path) -> None:
+    """Pure receipt sizing, omission markers, reversible drop labels, and pre-write guards run on Linux and Windows."""
+    run_dir = tmp_path / "run"
+    (run_dir / "artifacts").mkdir(parents=True)
+    ws_root = run_dir / "artifacts" / "workspace"
+
+    # P2 #2: List slicing past max_items appends an explicit omission marker; oversized ASCII diff stat marks truncation.
+    status_lines = [f"?? file_{idx:03d}.py" for idx in range(65)]
+    bounded_status = _workspace._bound_json_lines(
+        status_lines,
+        max_items=64,
+        max_item_json_bytes=_workspace._MAX_RECEIPT_LINE_JSON_BYTES,
+        max_total_json_bytes=_workspace._MAX_RECEIPT_LIST_JSON_BYTES,
+    )
+    assert len(bounded_status) == 65 and "1 more entries omitted" in bounded_status[-1]
+    clipped_stat = _workspace._truncate_json_str("x" * 10_000, _workspace._MAX_RECEIPT_STAT_JSON_BYTES)
+    assert "...[truncated]" in clipped_stat
+    assert _workspace._json_str_bytes(clipped_stat) <= _workspace._MAX_RECEIPT_STAT_JSON_BYTES
+
+    # P2 #1: Reversible non-UTF-8 POSIX byte escaping produces distinct labels for distinct byte sequences vs valid UTF-8.
+    lbl_ff = _workspace._sanitize_drop_rel("raw-\udcff.log")
+    lbl_fe = _workspace._sanitize_drop_rel("raw-\udcfe.log")
+    lbl_q = _workspace._sanitize_drop_rel("raw-?.log")
+    assert len({lbl_ff, lbl_fe, lbl_q}) == 3 and lbl_q == "raw-?.log"
+    for lbl in (lbl_ff, lbl_fe, lbl_q):
+        lbl.encode("utf-8", errors="strict")
+
+    # P1 #2 & P0 #1: _register_workspace_capture rejects mismatched identity, missing git_status_ok, bool/int mismatch, and > 8 MiB.
+    req_b = _workspace.CaptureRequest(
+        round_num=1,
+        instance="root/develop",
+        agent_run_id="b" * 32,
+        baseline_head=None,
+        round_start_head=None,
+        evidence_drop_dir=None,
+    )
+    mismatched_receipt = {
+        "round": 1,
+        "instance": "root/develop",
+        "agent_run_id": "a" * 32,
+        "git_status_ok": True,
+    }
+    mismatched_md = _workspace._format_capture_header(req_b, mismatched_receipt) + "\n"
+    with pytest.raises(ValueError, match="identity or git_status_ok"):
+        _workspace._register_workspace_capture(run_dir, req_b, mismatched_md, mismatched_receipt)
+    assert not (ws_root / f"ws-{'b' * 32}.md").exists()
+
+    no_status_ok = {"round": 1, "instance": "root/develop", "agent_run_id": "b" * 32, "git_status_ok": False}
+    with pytest.raises(ValueError, match="identity or git_status_ok"):
+        _workspace._register_workspace_capture(
+            run_dir, req_b, _workspace._format_capture_header(req_b, no_status_ok) + "\n", no_status_ok,
+        )
+
+    false_receipt = {
+        "round": 1,
+        "instance": "root/develop",
+        "agent_run_id": "b" * 32,
+        "git_status_ok": True,
+        "captured_evidence_files": [{"path": "empty.log", "bytes": 0, "included": False, "truncated": False}],
+    }
+    zero_receipt = {
+        **false_receipt,
+        "captured_evidence_files": [{"path": "empty.log", "bytes": 0, "included": 0, "truncated": False}],
+    }
+    false_md = _workspace._format_capture_header(req_b, false_receipt) + "\n"
+    with pytest.raises(ValueError, match="embedded receipt differs"):
+        _workspace._register_workspace_capture(run_dir, req_b, false_md, zero_receipt)
+    assert not (ws_root / f"ws-{'b' * 32}.md").exists()
+
+    header = _workspace._format_capture_header(req_b, false_receipt) + "\n"
+    over_rem = _workspace.MAX_WORKSPACE_ARTIFACT_BYTES - len(header.encode("utf-8")) + 1
+    over_md = header + ("🚀" * (over_rem // 4)) + ("x" * (over_rem % 4))
+    with pytest.raises(ValueError, match="exceeds maximum byte limit"):
+        _workspace._register_workspace_capture(run_dir, req_b, over_md, false_receipt)
+    assert not (ws_root / f"ws-{'b' * 32}.md").exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Sealed read-only artifacts, block tables, and workspace-task-mcp require Linux")
+def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_deps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression coverage for P0 #1-#2 and P1 #1, #4-#6 (type-sensitive sidecar, unborn start HEAD, rollback, timeout & retry graph)."""
+    import hashlib
+
+    from ergora.autopilot import _dispatch, _scheduler, _store
+
+    # --- P0 #1: Sidecar bool/int tampering (included: 0 vs embedded included: false) must fail verification ---
+    repo = tmp_path / "repo-p0"
+    _init_git_repo(repo)
+    head = _workspace.git_head(repo)
+    assert head is not None
+    run_dir = tmp_path / "run-p0"
+    (run_dir / "artifacts").mkdir(parents=True)
+    run_id = "d" * 32
+    drop_dir, drop_ident = _workspace.create_round_evidence_dir(run_dir, 1, run_id)
+    (drop_dir / "empty.log").write_bytes(b"")
+    if os.name == "posix":
+        with open(os.fsencode(drop_dir) + b"/raw-\xff.log", "wb") as f:
+            f.write(b"a\n")
+        with open(os.fsencode(drop_dir) + b"/raw-?.log", "wb") as f:
+            f.write(b"b\n")
+    req = _workspace.CaptureRequest(
+        round_num=1,
+        instance="root/develop",
+        agent_run_id=run_id,
+        baseline_head=head,
+        round_start_head=head,
+        evidence_drop_dir=drop_dir,
+        expected_identity=_workspace.workspace_identity(repo),
+        expected_drop_identity=drop_ident,
+    )
+    receipt, _ = _workspace.capture_round_evidence(run_dir, repo, req)
+    paths = [item["path"] for item in receipt["captured_evidence_files"]]
+    assert len(paths) == len(set(paths))  # P2 #1: distinct labels for raw-\xff.log vs raw-?.log
+
+    sidecar_path = run_dir / "artifacts" / "workspace" / f"ws-{run_id}.receipt.json"
+    tampered = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    for entry in tampered["receipt"]["captured_evidence_files"]:
+        if entry["path"] == "empty.log":
+            assert entry["included"] is False
+            entry["included"] = 0
+    sidecar_path.chmod(0o600)
+    sidecar_path.write_text(json.dumps(tampered), encoding="utf-8")
+    sidecar_path.chmod(0o400)
+    with pytest.raises(ValueError, match="disagrees with the sealed artifact receipt"):
+        _workspace.load_verified_round_capture(
+            run_dir, instance="root/develop", agent_run_id=run_id, expected_round=1,
+        )
+
+    # --- P0 #2: Unborn reservation expected_start_head=None must reject non-null round_start_head ---
+    # Restore valid sidecar first, then verify expected_start_head=None rejects a capture whose round_start_head == head.
+    sidecar_path.chmod(0o600)
+    for entry in tampered["receipt"]["captured_evidence_files"]:
+        if entry["path"] == "empty.log":
+            entry["included"] = False
+    sidecar_path.write_text(json.dumps(tampered), encoding="utf-8")
+    sidecar_path.chmod(0o400)
+    with pytest.raises(ValueError, match="differs from its reserved attempt"):
+        _workspace.load_verified_round_capture(
+            run_dir,
+            instance="root/develop",
+            agent_run_id=run_id,
+            expected_round=1,
+            expected_start_head=None,
+        )
+    # Also verify unborn attempt failure settlement + retry preserves None instead of falling back to baseline commit A.
+    state_unborn = State(tmp_path / "home-unborn")
+    repo_unborn = tmp_path / "repo-unborn"
+    _init_git_repo(repo_unborn)
+    head_a = _workspace.git_head(repo_unborn)
+    assert head_a is not None
+    projects.create(state_unborn, "unborn-demo", repo_unborn)
+    run_unborn = engine.start_run(
+        state_unborn,
+        raw_config={
+            "project": "unborn-demo",
+            "workflow": "dev-loop",
+            "workspace_dir": str(repo_unborn),
+            "goal": "Preserve explicit None round_start_head across failure and retry",
+            "auto_accept": True,
+        },
+        options=engine.StartOptions(auto_advance=False),
+    )
+    dev_leaf = run_unborn["leaves"][0]
+    dev_node = run_unborn["node_states"][dev_leaf["path"]]
+    dev_node["last_round_start_head"] = None
+    dev_node["last_run_id"] = "u" * 32
+    dev_node["last_input_digest"] = "0" * 64
+    retry_state = _scheduler._build_workspace_retry_state(run_unborn, dev_leaf, dev_node)
+    assert retry_state is not None
+    assert retry_state["retry_context"]["previous_start_head"] is None
+    assert retry_state["retry_context"]["current_head"] == head_a
+    assert retry_state["retry_context"]["head_changed"] is True
+    assert "last_round_start_head" in retry_state["retry_origin"]
+    assert retry_state["retry_origin"]["last_round_start_head"] is None
+
+    # --- P1 #1: Block-table collision rolls back newly created .md without deleting pre-existing verified .md ---
+    rb_id = "c" * 32
+    rb_req = _workspace.CaptureRequest(
+        round_num=1,
+        instance="root/develop",
+        agent_run_id=rb_id,
+        baseline_head=head,
+        round_start_head=head,
+        evidence_drop_dir=None,
+    )
+    rb_receipt = {
+        "round": 1,
+        "instance": "root/develop",
+        "agent_run_id": rb_id,
+        "git_status_ok": True,
+    }
+    rb_md = _workspace._format_capture_header(rb_req, rb_receipt) + "\n"
+    rb_sha = hashlib.sha256(rb_md.encode("utf-8")).hexdigest()
+    blocks_dir = run_dir / "artifacts" / "blocks"
+    blocks_dir.mkdir(parents=True, exist_ok=True)
+    bad_table = blocks_dir / f"{rb_sha}.blocks"
+    bad_table.write_bytes(b"")  # Corrupted empty block table collides with register().
+    ws_root = run_dir / "artifacts" / "workspace"
+    with pytest.raises(ValueError, match="wrong block count"):
+        _workspace._register_workspace_capture(run_dir, rb_req, rb_md, rb_receipt)
+    assert not (ws_root / f"ws-{rb_id}.md").exists()
+    assert not (ws_root / f"ws-{rb_id}.receipt.json").exists()
+    bad_table.unlink()
+
+    # --- P1 #4: Present-null resolved_timeouts & forged workflow_defaults fail closed ---
+    state_opt = State(tmp_path / "home-p1-4")
+    repo_opt = tmp_path / "repo-p1-4"
+    _init_git_repo(repo_opt)
+    projects.create(state_opt, "opt-p1-4", repo_opt)
+    admitted = engine.start_run(
+        state_opt,
+        raw_config={
+            "project": "opt-p1-4",
+            "workflow": "training-optimization-loop",
+            "workspace_dir": str(repo_opt),
+            "goal": "Reject null/forged resolved_timeouts",
+            "auto_accept": True,
+            "routing": {"node_overrides": {"root/execute": {"leaf_timeout_seconds": 2400}}},
+        },
+        options=engine.StartOptions(auto_advance=False),
+    )
+    exec_leaf = admitted["leaves"][0]
+    run_dir_opt = _store.run_dir(state_opt, admitted["run_id"])
+    comp_opt = workflow_definitions.inspect_manifest(run_dir_opt / "manifest", material=True)["composition"]
+
+    null_table = json.loads(json.dumps(admitted))
+    null_table["admission"]["resolved_timeouts"] = None
+    assert _agent_receipts.extended_wall_grant(null_table, exec_leaf) is None
+    with pytest.raises(ValueError, match="missing its frozen timeout policy"):
+        _dispatch._frozen_timeout_policy(null_table, "root/execute", composition=comp_opt)
+
+    deleted_table = json.loads(json.dumps(admitted))
+    deleted_table["admission"].pop("resolved_timeouts")
+    assert _agent_receipts.extended_wall_grant(deleted_table, exec_leaf) is None
+    with pytest.raises(ValueError, match="missing its frozen timeout policy"):
+        _dispatch._frozen_timeout_policy(deleted_table, "root/execute", composition=comp_opt)
+
+    forged_overridden = json.loads(json.dumps(admitted))
+    forged_overridden["admission"]["resolved_timeouts"]["root/execute"]["leaf_timeout_seconds"] = {
+        "value": 4200,
+        "source": "workflow_defaults['root'].leaf_timeout_seconds",
+    }
+    assert _agent_receipts.extended_wall_grant(forged_overridden, exec_leaf) is None
+    with pytest.raises(ValueError, match="differs from declared timeout override"):
+        _dispatch._frozen_timeout_policy(forged_overridden, "root/execute", composition=comp_opt)
+
+    forged_bad_source = json.loads(json.dumps(admitted))
+    forged_bad_source["admission"]["resolved_timeouts"]["root/review"]["leaf_timeout_seconds"] = {
+        "value": 4200,
+        "source": "workflow_defaults['other/branch'].leaf_timeout_seconds",
+    }
+    assert _agent_receipts.extended_wall_grant(forged_bad_source, admitted["leaves"][1]) is None
+    with pytest.raises(ValueError, match="invalid workflow_defaults source"):
+        _dispatch._frozen_timeout_policy(forged_bad_source, "root/review", composition=comp_opt)
+
+    # Non-optimization workflow (dev-loop, 2400s default) cannot forge a 4200s workflow_defaults['root'] grant.
+    run_dir_dev = _store.run_dir(state_unborn, run_unborn["run_id"])
+    comp_dev = workflow_definitions.inspect_manifest(run_dir_dev / "manifest", material=True)["composition"]
+    forged_dev = json.loads(json.dumps(run_unborn))
+    forged_dev["config"]["budget"]["wall_seconds"] = 14400
+    forged_dev["admission"]["resolved_timeouts"]["root/develop"]["leaf_timeout_seconds"] = {
+        "value": 4200,
+        "source": "workflow_defaults['root'].leaf_timeout_seconds",
+    }
+    with pytest.raises(ValueError, match="differs from frozen admission policy"):
+        _dispatch._frozen_timeout_policy(forged_dev, "root/develop", composition=comp_dev)
+
+    # --- P1 #5 & P1 #6: Retry validates timeout policies AND frozen depends_on BEFORE mutating status="running" ---
+    state_r = State(tmp_path / "home-p1-56")
+    repo_r = tmp_path / "repo-p1-56"
+    _init_git_repo(repo_r)
+    projects.create(state_r, "retry-p1-56", repo_r)
+
+    review_attempts = 0
+
+    def fail_review_once(attempt: dict[str, Any]) -> dict[str, Any]:
+        nonlocal review_attempts
+        if attempt["leaf"]["path"] == "root/develop":
+            (repo_r / "fix.py").write_text("X = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "fix.py"], cwd=repo_r, check=True)
+            subprocess.run(["git", "commit", "-qm", "commit fix"], cwd=repo_r, check=True)
+            return {"status": "succeeded", "result": {"summary": "Committed"}}
+        review_attempts += 1
+        if review_attempts == 1:
+            return {"status": "failed", "error": "transient review crash"}
+        return {"status": "succeeded", "result": {"summary": "Approved", "decision": "approve"}}
+
+    failed_r = engine.start_run(
+        state_r,
+        raw_config={
+            "project": "retry-p1-56",
+            "workflow": "dev-loop",
+            "workspace_dir": str(repo_r),
+            "goal": "Validate timeout policies and depends_on before committing retry",
+            "auto_accept": True,
+        },
+        options=engine.StartOptions(leaf_runner=fail_review_once),
+    )
+    assert failed_r["status"] == "failed"
+    rdir = _store.run_dir(state_r, failed_r["run_id"])
+    rev_node = failed_r["node_states"]["root/review"]
+    with state_r.connect() as db:
+        db.execute(
+            "INSERT OR REPLACE INTO agent_runs VALUES (?, ?, ?)",
+            (
+                rev_node["last_run_id"],
+                "retry-p1-56",
+                json.dumps({
+                    "kind": "composition-agent-run",
+                    "project": "retry-p1-56",
+                    "id": rev_node["last_run_id"],
+                    "input_digest": rev_node["last_input_digest"],
+                    "status": "failed",
+                }),
+            ),
+        )
+
+    # P1 #5: Incomplete timeout policy rejects retry while leaving status == "failed" intact.
+    _, doc_p5 = _store.load_run_state(state_r, failed_r["run_id"])
+    orig_idle = doc_p5["admission"]["resolved_timeouts"]["root/review"].pop("inactivity_timeout_seconds")
+    with _store.state_lock(rdir):
+        _store.save_run_state(rdir, doc_p5)
+    with pytest.raises(ValueError, match="incomplete"):
+        engine.retry_failed_run(state_r, failed_r["run_id"], leaf_runner=fail_review_once)
+    _, after_p5 = _store.load_run_state(state_r, failed_r["run_id"])
+    assert after_p5["status"] == "failed" and after_p5["node_states"]["root/review"]["status"] == "failed"
+    after_p5["admission"]["resolved_timeouts"]["root/review"]["inactivity_timeout_seconds"] = orig_idle
+    with _store.state_lock(rdir):
+        _store.save_run_state(rdir, after_p5)
+
+    # P1 #6: Tampered depends_on=[] on reviewer rejects retry BEFORE mutating status == "failed".
+    _, doc_p6 = _store.load_run_state(state_r, failed_r["run_id"])
+    orig_deps = list(doc_p6["leaves"][1]["depends_on"])
+    doc_p6["leaves"][1]["depends_on"] = []
+    with _store.state_lock(rdir):
+        _store.save_run_state(rdir, doc_p6)
+    with pytest.raises(ValueError, match="dependencies differ from its frozen graph"):
+        engine.retry_failed_run(state_r, failed_r["run_id"], leaf_runner=fail_review_once)
+    _, after_p6 = _store.load_run_state(state_r, failed_r["run_id"])
+    assert after_p6["status"] == "failed" and after_p6["node_states"]["root/review"]["status"] == "failed"
+    after_p6["leaves"][1]["depends_on"] = orig_deps
+    with _store.state_lock(rdir):
+        _store.save_run_state(rdir, after_p6)
+
+    # Restored state retries cleanly to completion.
+    completed_r = engine.retry_failed_run(state_r, failed_r["run_id"], leaf_runner=fail_review_once)
+    assert completed_r["status"] == "completed"
+
 
 

@@ -36,7 +36,7 @@ from ergora.definitions.graph_contracts import fixed_check_review
 from ergora.definitions.workflows import PromptCapacityError
 from ergora.evidence import agent_sources
 from ergora.graph import kernel
-from ergora.storage.assets import is_link
+from ergora.storage.assets import canonical_json_bytes, is_link
 from ergora.storage.state import State, now
 
 
@@ -114,22 +114,46 @@ def filter_specialist_leaves(
     return kept
 
 
+def _verify_frozen_leaf_dependencies(
+    manifest: dict[str, Any], run: dict[str, Any], *, complete: bool = True,
+) -> list[dict[str, Any]]:
+    specialist_selection.verify_frozen_selection(manifest, run, extract_leaves)
+    graph = extract_leaves(manifest["composition"])
+    active = {leaf["path"] for leaf in run["leaves"]}
+    skipped = [leaf["path"] for leaf in graph if leaf["path"] not in active]
+    if complete and skipped:
+        agents = {
+            item["path"]: item
+            for item in manifest["composition"]["instances"]
+            if item["kind"] in {"agent", "tool"}
+        }
+        allowed = (
+            specialist_selection.historical_selection(run, agents, manifest["manifest"]["root"]).skipped_paths
+            if run["config"].get("specialist_groups")
+            else set()
+        )
+        if set(skipped) != allowed:
+            raise ValueError(f"Autopilot run {run['run_id']} leaves do not match the frozen manifest selection")
+    resolved = filter_specialist_leaves(graph, skipped)
+    resolved_by_path = {leaf["path"]: leaf for leaf in resolved}
+    if active != resolved_by_path.keys():
+        raise ValueError(f"Autopilot run {run['run_id']} leaves differ from its frozen graph")
+    for saved in run["leaves"]:
+        if saved.get("depends_on") != resolved_by_path[saved["path"]]["depends_on"]:
+            raise ValueError(f"Autopilot leaf {saved['path']} dependencies differ from its frozen graph")
+    return resolved
+
+
 def verify_dispatch_leaves(
     manifest: dict[str, Any], run: dict[str, Any], selected: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Verify frozen specialist selection and resolve owner-backed dispatch leaves."""
-    specialist_selection.verify_frozen_selection(manifest, run, extract_leaves)
+    """Verify frozen specialist selection and leaf dependencies against the frozen manifest."""
+    resolved = _verify_frozen_leaf_dependencies(manifest, run, complete="owner_clock" in run)
     if "owner_clock" not in run:
         return selected
-    graph = extract_leaves(manifest["composition"])
     paths = [leaf["path"] for leaf in run["leaves"]]
-    active = set(paths)
-    resolved = filter_specialist_leaves(graph, [leaf["path"] for leaf in graph if leaf["path"] not in active])
     if paths != [leaf["path"] for leaf in resolved]:
         raise ValueError("Owner-backed Autopilot leaf order differs from its frozen graph")
-    for saved, frozen in zip(run["leaves"], resolved, strict=True):
-        if saved["depends_on"] != frozen["depends_on"]:
-            raise ValueError(f"Autopilot leaf {saved['path']} dependencies differ from its frozen graph")
     by_path = {leaf["path"]: leaf for leaf in resolved}
     return [by_path[leaf["path"]] for leaf in selected]
 
@@ -326,7 +350,7 @@ def _require_workspace_capture(
             agent_run_id=agent_run_id,
             expected_round=entry.get("round"),
             expected_workspace_dir=entry.get("workspace_dir"),
-            expected_start_head=entry.get("round_start_head"),
+            expected_start_head=entry.get("round_start_head", _workspace._UNSET),
         )
     except (OSError, ValueError) as error:
         msg = f"Original workspace attempt {agent_run_id} lacks verified host capture: {error}"
@@ -601,7 +625,7 @@ def commit_single_leaf_in_batch_locked(
             on_event=ctx.on_event,
         )
     else:
-        if entry is not None and entry.get("round_start_head") is not None:
+        if entry is not None and "round_start_head" in entry:
             nstate["last_round_start_head"] = entry["round_start_head"]
         _apply_observed_leaf_result(run, leaf["path"], outcome)
         event_details: dict[str, Any] = {
@@ -1160,6 +1184,8 @@ def _validate_retryable_run_locked(
     if "owner_clock" in run or _store.read_stop_reason(ctx.run_dir, run) is not None:
         raise ValueError("Cannot retry failed leaves on an owner-receipts or stopped run")
     bound_leaves = _store.bind_frozen_review_requirements(ctx.run_dir, run, complete=True)
+    manifest = workflow_definitions.inspect_manifest(ctx.run_dir / "manifest", material=True, include_inventory=True)
+    _verify_frozen_leaf_dependencies(manifest, run, complete=True)
     retryable: list[dict[str, Any]] = []
     completed: list[dict[str, Any]] = []
     for leaf in bound_leaves:
@@ -1170,23 +1196,28 @@ def _validate_retryable_run_locked(
             retryable.append(leaf)
         elif status == "completed":
             completed.append(leaf)
+        if status != "completed":
+            _dispatch._frozen_timeout_policy(run, leaf["path"], composition=manifest["composition"])
     if not retryable:
         raise ValueError(f"Run {run_id} has no failed leaves eligible for retry")
     preheld_ws = _verify_retryable_workspace_access(run, retryable)
     return retryable, completed, preheld_ws
 
 
-def _retry_attempt_binding(run: dict[str, Any], node: dict[str, Any]) -> tuple[Any, Any, Any, Any]:
+def _retry_attempt_binding(run: dict[str, Any], node: dict[str, Any]) -> tuple[Any, Any, Any, Any, bool]:
     attempt, digest = node.get("last_run_id"), node.get("last_input_digest")
-    input_dir, start_head = node.get("last_input_dir"), node.get("last_round_start_head")
+    input_dir = node.get("last_input_dir")
+    has_start_head = "last_round_start_head" in node
+    start_head = node.get("last_round_start_head")
     if attempt is None and digest is None:
         origin = node.get("retry_origin")
         if isinstance(origin, dict) and origin.get("round") == run.get("round"):
             attempt = origin.get("last_run_id")
             digest = origin.get("last_input_digest")
             input_dir = origin.get("last_input_dir")
+            has_start_head = "last_round_start_head" in origin
             start_head = origin.get("last_round_start_head")
-    return attempt, digest, input_dir, start_head
+    return attempt, digest, input_dir, start_head, has_start_head
 
 
 def _is_link_or_reparse(path: Path) -> bool:
@@ -1236,7 +1267,7 @@ def _locate_retry_input(ctx: ExecContext, attempt: Any, digest: str, input_dir: 
 
 def _verify_retry_target(ctx: ExecContext, run: dict, path: str) -> None:
     node = run["node_states"][path]
-    attempt, digest, input_dir, _ = _retry_attempt_binding(run, node)
+    attempt, digest, input_dir, _, _ = _retry_attempt_binding(run, node)
     try:
         record = agent_sources.record(ctx.state, run["project"], attempt)
     except (OSError, ValueError) as error:
@@ -1272,10 +1303,13 @@ def _verify_completed_workspace_leaf(ctx: ExecContext, run: dict[str, Any], leaf
         agent_run_id=str(node.get("last_run_id") or ""),
         expected_round=node.get("completed_round"),
         expected_workspace_dir=run["config"].get("workspace_dir"),
-        expected_start_head=receipt.get("round_start_head"),
+        expected_start_head=receipt.get("round_start_head", _workspace._UNSET),
         expected_artifact_sha256=artifact["sha256"],
     )
-    if loaded_receipt != receipt or loaded_artifact != artifact:
+    if (
+        canonical_json_bytes(loaded_receipt) != canonical_json_bytes(receipt)
+        or canonical_json_bytes(loaded_artifact) != canonical_json_bytes(artifact)
+    ):
         raise ValueError(f"Cannot preserve completed workspace leaf {leaf['path']}: sealed capture differs from run state")
     if loaded_receipt.get("workspace_repo_view") is not None:
         _store.verify_workspace_repo_ref(
@@ -1286,19 +1320,21 @@ def _verify_completed_workspace_leaf(ctx: ExecContext, run: dict[str, Any], leaf
 def _build_workspace_retry_state(run: dict[str, Any], leaf: dict[str, Any], node: dict[str, Any]) -> dict[str, Any] | None:
     if not _workspace.workspace_authorized(run["config"], leaf):
         return None
-    prev_run_id, prev_digest, prev_input_dir, prev_start_head = _retry_attempt_binding(run, node)
+    prev_run_id, prev_digest, prev_input_dir, prev_start_head, has_start_head = _retry_attempt_binding(run, node)
     baseline_head = (run.get("initial_context") or {}).get("workspace_baseline_head")
-    ref_head = prev_start_head or baseline_head
+    ref_head = prev_start_head if has_start_head else baseline_head
     curr_head = _workspace.git_head(Path(run["config"]["workspace_dir"]))
     reason = str(node.get("timeout_reason") or node.get("summary") or "failed").strip()[:200]
+    retry_origin: dict[str, Any] = {
+        "round": run["round"],
+        "last_run_id": prev_run_id,
+        "last_input_digest": prev_digest,
+        "last_input_dir": prev_input_dir,
+    }
+    if has_start_head:
+        retry_origin["last_round_start_head"] = prev_start_head
     return {
-        "retry_origin": {
-            "round": run["round"],
-            "last_run_id": prev_run_id,
-            "last_input_digest": prev_digest,
-            "last_input_dir": prev_input_dir,
-            "last_round_start_head": prev_start_head,
-        },
+        "retry_origin": retry_origin,
         "retry_context": {
             "round": run["round"],
             "previous_run_id": str(prev_run_id or "unknown"),

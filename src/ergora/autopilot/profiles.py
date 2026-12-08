@@ -509,10 +509,27 @@ def _timeout_selections(values: dict, source: str) -> dict:
             for field in TIMEOUT_FIELDS.intersection(values)}
 
 
-def _resolve_leaf_timeouts(config: dict, path: str, template_kinds: dict[str, str]) -> dict:
+def leaf_lineage(path: str) -> list[str]:
+    """Return ``[path, parent, ..., 'root']`` for a composition instance path."""
     lineage = [path]
     while "/" in lineage[-1]:
         lineage.append(lineage[-1].rsplit("/", 1)[0])
+    return lineage
+
+
+def explicit_leaf_timeouts(config: dict[str, Any], path: str) -> dict[str, dict[str, Any]]:
+    """Return the exact timeout selections fixed by declared budget and routing.node_overrides."""
+    lineage = leaf_lineage(path)
+    explicit = _timeout_selections(declared_budget(config["budget"]), "budget")
+    overrides = config["routing"].get("node_overrides", {})
+    for node in reversed(lineage):
+        if node in overrides:
+            explicit.update(_timeout_selections(overrides[node], f"routing.node_overrides[{node!r}]"))
+    return explicit
+
+
+def _resolve_leaf_timeouts(config: dict, path: str, template_kinds: dict[str, str]) -> dict:
+    lineage = leaf_lineage(path)
     template = next((ancestor for ancestor in lineage if ancestor in template_kinds), None)
     source = f"workflow_defaults[{template!r}]" if template else "global_defaults"
     kind = template_kinds[template] if template is not None else "default"

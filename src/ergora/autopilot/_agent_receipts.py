@@ -132,21 +132,28 @@ def _leaf_extended_default_timeout(run: dict[str, Any], leaf: dict[str, Any]) ->
     effective_wall = budget.get("wall_seconds")
     if type(effective_wall) is not int or effective_wall <= 3600:
         return None
-    resolved = (run.get("admission") or {}).get("resolved_timeouts")
-    cap = min(effective_wall, _MAX_WORKFLOW_DEFAULT_LEAF_TIMEOUT)
-    if resolved is not None:
-        if not isinstance(resolved, dict):
-            return None
-        policy = resolved.get(leaf["path"])
-        entry = policy.get("leaf_timeout_seconds") if isinstance(policy, dict) else None
-        if not isinstance(entry, dict):
-            return None
-        value, source = entry.get("value"), entry.get("source")
-        if type(value) is int and 3600 < value <= cap and isinstance(source, str) and source.startswith("workflow_defaults["):
-            return value
+    path = leaf.get("path")
+    if not isinstance(path, str) or not path:
         return None
-    value = budget.get("leaf_timeout_seconds")
-    return value if type(value) is int and 3600 < value <= cap else None
+    if "leaf_timeout_seconds" in profiles.explicit_leaf_timeouts(run["config"], path):
+        return None
+    admission = run.get("admission")
+    resolved = admission.get("resolved_timeouts") if isinstance(admission, dict) else None
+    if not isinstance(resolved, dict):
+        return None
+    policy = resolved.get(path)
+    entry = policy.get("leaf_timeout_seconds") if isinstance(policy, dict) else None
+    if not isinstance(entry, dict):
+        return None
+    value, source = entry.get("value"), entry.get("source")
+    cap = min(effective_wall, _MAX_WORKFLOW_DEFAULT_LEAF_TIMEOUT)
+    valid_sources = {
+        f"workflow_defaults[{ancestor!r}].leaf_timeout_seconds"
+        for ancestor in profiles.leaf_lineage(path)
+    }
+    if type(value) is int and 3600 < value <= cap and isinstance(source, str) and source in valid_sources:
+        return value
+    return None
 
 
 def extended_wall_grant(run: dict[str, Any], leaf: dict[str, Any] | None = None) -> int | None:
