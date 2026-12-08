@@ -1225,8 +1225,14 @@ def observer_run(tmp_path, monkeypatch, request, supported_headless_preflight):
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    projects.create(state, "demo", repo)
     variant = getattr(request, "param", None)
+    if variant == "template-forge":
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=repo, check=True)
+        (repo / "README.md").write_text("demo\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
+    projects.create(state, "demo", repo)
     installed, optional_nodes = _install_observer_workflow(state, tmp_path, variant)
     selected_benchmark = variant == "specialist"
     has_job = variant == "job"

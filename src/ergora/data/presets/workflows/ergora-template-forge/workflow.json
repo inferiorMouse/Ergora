@@ -14,7 +14,7 @@
       "id": "ergora-template-forge-skill",
       "kind": "skill",
       "path": "skills/ergora-template-forge",
-      "digest": "a18d18a7514b4abdbd088f121fabbee81227288b61d6eabf70c9f1b156a983e6"
+      "digest": "a9633ff0c3734c96a9357f074c3e7e45c8e910ca9003ff9e1cf50ab7e2bd5046"
     }
   ],
   "permissions": {
@@ -81,7 +81,7 @@
         "kind": "agent",
         "id": "ergora-template-stress-auditor",
         "version": "2.0.0",
-        "digest": "632645ab5c5b00cd9ec357001e1b40f636cae337ae072bbd5fd9284748c7ae7d"
+        "digest": "ac7999eb2c732e5b39022ecb00d8acb044aa2032d810cb452599e53b6813b260"
       },
       "role": "reviewer",
       "review_requirement": "required",

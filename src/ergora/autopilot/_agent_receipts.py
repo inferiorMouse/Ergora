@@ -120,7 +120,8 @@ def requires_mcp_receipt(run: dict, leaf: dict) -> bool:
     context = run["initial_context"]
     return ("owner_clock" in run or bool(_store.spilled_context(context, leaf))
             or bool(_store.spilled_evidence(context))
-            or ("repo_view" in context and "workspace" in leaf["permissions"]["read"]))
+            or ("repo_view" in context and "workspace" in leaf["permissions"]["read"])
+            or requires_candidate_repo_view(run, leaf))
 
 
 def extended_wall_grant(run: dict[str, Any]) -> int | None:
@@ -304,20 +305,35 @@ def completed_node(run: dict, path: str) -> dict:
     return node
 
 
+def requires_candidate_repo_view(run: dict[str, Any], leaf: dict[str, Any]) -> bool:
+    """Return True when a required workspace-loop reviewer needs an intact read-only candidate repo/ snapshot."""
+    coverage_kind = (run.get("admission") or {}).get("coverage", {}).get("kind")
+    return (
+        coverage_kind == "workspace-loop"
+        and leaf.get("role") == "reviewer"
+        and leaf.get("review_requirement") == "required"
+        and "workspace" in (leaf.get("permissions") or {}).get("read", ())
+    )
+
+
 def verify_workspace_artifact_reads(
-    verified_mcp: dict[str, Any],
+    verified_mcp: dict[str, Any] | None,
     workspace_artifacts: list[dict[str, Any]] | None,
     *,
     role: str,
     verdict: str | None,
+    require_repo_view: bool = False,
+    repo_view_granted: bool | None = None,
 ) -> None:
     """Require an intact native task-mcp read receipt bound to each workspace artifact before approving."""
-    if role != "reviewer" or verdict != "approve" or not workspace_artifacts:
+    if role != "reviewer" or verdict != "approve":
         return
-    reads = verified_mcp.get("external_reads")
+    if (workspace_artifacts or require_repo_view) and verified_mcp is None:
+        raise ValueError("Reviewer approved without a verified task-mcp receipt")
+    reads = verified_mcp.get("external_reads") if isinstance(verified_mcp, dict) else None
     if not isinstance(reads, dict):
         reads = {}
-    for item in workspace_artifacts:
+    for item in workspace_artifacts or ():
         uri = item["uri"]
         sha = item["sha256"]
         rec = reads.get(uri)
@@ -325,6 +341,10 @@ def verify_workspace_artifact_reads(
             raise ValueError(
                 f"Reviewer approved without a verified task-mcp read receipt for workspace artifact {uri}",
             )
+    if require_repo_view and repo_view_granted is not True:
+        raise ValueError(
+            "Workspace-loop reviewer approved without an available read-only candidate repo/ snapshot",
+        )
 
 
 def _verify_workspace_artifact_sources(
@@ -406,7 +426,14 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict, *, require_policy: bo
         try:
             verified = agent_runs.verify_task_mcp_receipt(state, run["project"], run_id, input_digest=supplied["digest"],
                 parent_run_id=run["run_id"], instance=path, dispatch_round=dispatch_round, grant_sha256=grant)
-            verify_workspace_artifact_reads(verified, workspace_artifacts, role=leaf["role"], verdict=verdict)
+            verify_workspace_artifact_reads(
+                verified,
+                workspace_artifacts,
+                role=leaf["role"],
+                verdict=verdict,
+                require_repo_view=requires_candidate_repo_view(run, leaf),
+                repo_view_granted=repo is not None,
+            )
         except (OSError, ValueError) as error:
             raise ReceiptVerificationError(path, str(error)) from error
         scope = {key: verified[key] for key in ("grant_sha256", "scope_sha256")}

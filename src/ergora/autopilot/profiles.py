@@ -509,13 +509,14 @@ def _timeout_selections(values: dict, source: str) -> dict:
             for field in TIMEOUT_FIELDS.intersection(values)}
 
 
-def _resolve_leaf_timeouts(config: dict, path: str, review_templates: set[str]) -> dict:
+def _resolve_leaf_timeouts(config: dict, path: str, template_kinds: dict[str, str]) -> dict:
     lineage = [path]
     while "/" in lineage[-1]:
         lineage.append(lineage[-1].rsplit("/", 1)[0])
-    template = next((ancestor for ancestor in lineage if ancestor in review_templates), None)
+    template = next((ancestor for ancestor in lineage if ancestor in template_kinds), None)
     source = f"workflow_defaults[{template!r}]" if template else "global_defaults"
-    defaults = _timeout_selections(_workflow_defaults("review-leaves" if template is not None else "default"), source)
+    kind = template_kinds[template] if template is not None else "default"
+    defaults = _timeout_selections(_workflow_defaults(kind), source)
     explicit = _timeout_selections(declared_budget(config["budget"]), "budget")
     overrides = config["routing"].get("node_overrides", {})
     node_fields = {}
@@ -530,12 +531,23 @@ def _resolve_leaf_timeouts(config: dict, path: str, review_templates: set[str]) 
 
 
 def resolve_timeouts(config: dict, leaves: list[dict], instances: list[dict], presets: dict) -> dict:
-    review_roots = [item["root"] for item in presets.values() if item["runtime"] == "review-leaves"]
-    review_templates = {item["path"] for item in instances if item["kind"] == "workflow" and item["ref"] in review_roots}
+    root_kinds: list[tuple[dict[str, Any], str]] = [
+        (item["root"], kind)
+        for item in presets.values()
+        if (kind := _preset_budget_kind(item)) in ("review-leaves", "workspace-loop", "optimization-loop")
+    ]
+    template_kinds: dict[str, str] = {}
+    for item in instances:
+        if item["kind"] != "workflow":
+            continue
+        for root_ref, kind in root_kinds:
+            if item["ref"] == root_ref:
+                template_kinds[item["path"]] = kind
+                break
     policies = {}
     for leaf in leaves:
         path = leaf["path"]
-        policy = _resolve_leaf_timeouts(config, path, review_templates)
+        policy = _resolve_leaf_timeouts(config, path, template_kinds)
         if "capability" in leaf:
             idle = policy["inactivity_timeout_seconds"]
             if idle["source"].startswith("routing.node_overrides"):

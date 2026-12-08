@@ -27,7 +27,7 @@
       "id": "ergora-dev-reviewer-skill",
       "kind": "skill",
       "path": "skills/ergora-dev-reviewer",
-      "digest": "45883ea0bc3819372c24fc6f400670dbbee96b30608aeb1c504f782ff857d253"
+      "digest": "e1eb8eb0e59fc6c9937e101f750a454a6811cd9e747087f74e25d2feff862e82"
     }
   ],
   "invocation_minimum": {

@@ -30,10 +30,10 @@ _PRESET_BUNDLE_DIGESTS = {
     'training-flow-map': '4e41f04259b16ed0a797fc352cab17c853c199c53dd1620f374983923a3b9cb1',
     'evidence-report': '6eb8207c8a691147f95ed004db4fbc3b929928c83a474a422b27a0c86414f085',
     'optimization-report': '1bbf9a2b149b455acdb3d2c9ba4bd0e3f8f2cc62c38af3116db865932e416e9c',
-    'template-forge': '15e5f1a55dee0c68070c2743fd5b89dca5188e26991d6447f63353a295daad8a',
+    'template-forge': '7b8c4f99566aaf3c3f0c453d3cd39adf0b149be4d518b4ab2e88f237ca37897c',
     'training-optimization-loop': 'a47d02f912965de81d4cb26693970bf35e13387885a02981f7e294f417af6487',
-    'dev-loop': '3f00a7614aaad1aba506950405b80b50a4853937d242a6cb0379ddc66be0b0d1',
-    'debug-loop': 'b713632c16a4fc278744ff4d0ae3d23b3afb5325f372f8634f1491aeb4cbf1c3',
+    'dev-loop': '623fa29544d1d477c29b9d6d0f1be83c98fbc735a7a5fe219764a7a65d4d6c5b',
+    'debug-loop': '67a51d518d673d0c8f7fe891a7ccbafc377729c529f4171b162bc8958834ec59',
 }
 _HISTORICAL_COVERAGE_SHA256 = '47d15f6f3c2f9b0d86700e2b202121bc00e907d556d2308cf2b5a5b14a73d502'
 _HISTORICAL_ROOTS = {

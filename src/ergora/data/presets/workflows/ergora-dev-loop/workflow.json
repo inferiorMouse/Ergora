@@ -75,7 +75,7 @@
         "kind": "agent",
         "id": "ergora-dev-reviewer",
         "version": "1.0.0",
-        "digest": "ef7ad43aac18d8f2ccaff4211d9441384959376a53e8ec4658c4cfdd359941dc"
+        "digest": "53cf34e272d75bd3cb64fd1305bc2b00d961a6e5362fdfca875a6b234be5dd37"
       },
       "role": "reviewer",
       "review_requirement": "required",

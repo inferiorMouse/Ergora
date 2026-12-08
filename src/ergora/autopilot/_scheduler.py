@@ -166,6 +166,7 @@ def _verification_policy_for_entry(run: dict[str, Any], leaf: dict, entry: dict[
         mode=mode,
         has_leaf_timeout_cap=bool(entry.get("has_leaf_timeout_cap", False)),
         mcp_identity=_agent_receipts.mcp_identity(run["run_id"], entry["node"], entry["round"], grant),
+        require_repo_view=_agent_receipts.requires_candidate_repo_view(run, leaf),
     )
 
 

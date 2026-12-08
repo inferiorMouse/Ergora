@@ -1456,7 +1456,7 @@
       "workflows": [
         "ergora-template-forge"
       ],
-      "bundle_sha256": "15e5f1a55dee0c68070c2743fd5b89dca5188e26991d6447f63353a295daad8a"
+      "bundle_sha256": "7b8c4f99566aaf3c3f0c453d3cd39adf0b149be4d518b4ab2e88f237ca37897c"
     },
     "training-optimization-loop": {
       "revise_from": "root/execute",
@@ -1484,7 +1484,7 @@
       "workflows": [
         "ergora-dev-loop"
       ],
-      "bundle_sha256": "3f00a7614aaad1aba506950405b80b50a4853937d242a6cb0379ddc66be0b0d1"
+      "bundle_sha256": "623fa29544d1d477c29b9d6d0f1be83c98fbc735a7a5fe219764a7a65d4d6c5b"
     },
     "debug-loop": {
       "revise_from": "root/investigate-and-fix",
@@ -1498,7 +1498,7 @@
       "workflows": [
         "ergora-debug-loop"
       ],
-      "bundle_sha256": "b713632c16a4fc278744ff4d0ae3d23b3afb5325f372f8634f1491aeb4cbf1c3"
+      "bundle_sha256": "67a51d518d673d0c8f7fe891a7ccbafc377729c529f4171b162bc8958834ec59"
     }
   }
 }

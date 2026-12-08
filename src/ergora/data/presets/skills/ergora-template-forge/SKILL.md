@@ -24,9 +24,9 @@ Run `PYTHONPATH=src python3 scripts/dev/sync_presets.py --write` then `--check`,
 Before claiming done, run an empirical **adversarial pair experiment** in an isolated scratch directory outside git (never leaving scratch files in the repo):
 - **Defect case**: a realistic planted failure (e.g., forked helper, skipped real-caller test, anchoring decoy patched without RED repro, or dirty/failing tree) proving the template rejects and catches the defect.
 - **Clean control**: a minimal, well-verified clean sibling proving the template approves without false-blocking on style nits.
-State a concrete ablation prediction (how removing one leaf or Skill changes defect catch rate vs clean latency) and commit cleanly on the workspace branch with zero untracked junk.
+State a concrete ablation prediction (how removing one leaf or Skill changes defect catch rate vs clean latency) and commit cleanly on the workspace branch with zero untracked junk (`git status --short` empty).
 
 ## Evidence drop and independent stress audit
 
-Write concise, verbatim receipts into `$ERGORA_ROUND_EVIDENCE_DIR` (total `< 40 KB` so host capture stays untruncated): topology comparison, `sync_presets.py --check` output, `pytest` output, and raw defect-case + clean-control execution verdicts. Keep verbose logs outside git (e.g., `/tmp/...`).
-The independent auditor reads `workspace/ws-*.md` via `mcp_ergora_task_read` (plus `repo/`), never rubber-stamping author prose, and verifies: clean git commit, passing sync/test receipts, subtraction & anti-fork discipline, autonomy-vs-rigor boundaries, and actual defect-vs-clean experimental proof. Never grade or promote your own work.
+**After the final commit**, re-run `PYTHONPATH=src python3 scripts/dev/sync_presets.py --check`, affected `pytest` suites, and lint/hygiene checks on the committed tree, and write verbatim receipts into `$ERGORA_ROUND_EVIDENCE_DIR` (`< 40 KB` total): stamp each with `HEAD: <git rev-parse HEAD>`, `STATUS: <git status --short or (clean)>`, `CMD`, and `EXIT_CODE`, plus topology comparison and raw defect-vs-clean verdicts. Keep verbose logs outside git (`/tmp/...`).
+The independent auditor reads `workspace/ws-*.md` via `mcp_ergora_task_read` and frozen `repo/` at `round_end_head` (blocking approval if `workspace_repo_view_skipped`), never rubber-stamping prose, and verifies: clean git commit, `HEAD == round_end_head` sync/test receipts, anti-fork discipline, autonomy-vs-rigor boundaries, and live defect-vs-clean proof. Never grade or promote your own work.

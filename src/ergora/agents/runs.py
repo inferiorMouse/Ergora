@@ -47,6 +47,7 @@ from ergora.graph.receipts import CampaignFiles
 from ergora.identity import canonical_sha256
 from ergora.runtime import budget_clock, processes
 from ergora.storage.assets import fixed_file, inventory_tree, is_link, publish_directory, write_immutable_record
+from ergora.storage.git import offline_git_command
 from ergora.storage.state import State, file_lock, now
 
 _MAX_SESSION_TURNS = 10_000
@@ -517,13 +518,37 @@ def _validate_run_workspace(workspace: Path, workspace_identity: dict[str, Any] 
     return resolved, actual
 
 
+def _git_common_dir(repo_path: str) -> Path | None:
+    try:
+        resolved = Path(repo_path).resolve(strict=True)
+        if not resolved.is_dir():
+            return None
+        cmd, env = offline_git_command(resolved, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=10, check=False)
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        return Path(proc.stdout.strip()).resolve(strict=True)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _same_git_repository(candidate: Any, registered: Any) -> bool:
+    if not isinstance(candidate, str) or not isinstance(registered, str):
+        return False
+    if candidate == registered:
+        return True
+    common_a = _git_common_dir(candidate)
+    common_b = _git_common_dir(registered)
+    return common_a is not None and common_a == common_b
+
+
 def _bind_scope_grant(state, document, requested, external_artifacts, repo_view):
     if not external_artifacts and repo_view is None:
         return
     policy = document["policy"]
     if repo_view is not None:
         if ("workspace" not in policy["requested_permissions"]["read"]
-                or repo_view.get("repository") != state.project(document["project"])["repo"]):
+                or not _same_git_repository(repo_view.get("repository"), state.project(document["project"])["repo"])):
             raise ValueError("Repository view requires a workspace read grant for its registered repository")
         task_mcp.verify_repo_materialization(repo_view, check_git=True)
         view_cap = {

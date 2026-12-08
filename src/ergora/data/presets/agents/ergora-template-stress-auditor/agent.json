@@ -20,7 +20,7 @@
       "id": "ergora-template-stress-auditor-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "83e6b1e6d3dcb8f85e128a2a03012ff6268e25d0a2d502e5ca2345b605565e6f"
+      "sha256": "631e6047f074dd41bd831e028805df650135dbf697eab3c6a404efa31b386fdf"
     }
   ],
   "invocation_minimum": {

@@ -22,7 +22,7 @@
       "id": "ergora-debug-investigator-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "eae6488d05dc21fad8d1852ffd41ad0dccdff16117f26746e191ad65041658cd"
+      "sha256": "64540d67f771637d2e185d699bbe4df7b79c7d53fc6d9c71e1d68d3c3c85f57c"
     }
   ],
   "invocation_minimum": {

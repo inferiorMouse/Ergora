@@ -17,7 +17,7 @@ from typing import Any
 from weakref import WeakKeyDictionary, WeakMethod, ref
 
 from ergora.agents import mcp as task_mcp
-from ergora.autopilot import _events, _evidence, _owner_receipts, profiles, specialist_selection
+from ergora.autopilot import _events, _evidence, _owner_receipts, _workspace, profiles, specialist_selection
 from ergora.autopilot._rounds import compact_round_history, resolve_round_history
 from ergora.autopilot._types import (
     MAX_CONTEXT_FILE_BYTES,
@@ -1011,39 +1011,115 @@ def verify_workspace_artifact_grants(
     return resources
 
 
-def _workspace_artifact_repo_view(
+def _direct_workspace_producers(run: dict[str, Any], leaf: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    node_states = run.get("node_states") or {}
+    leaves_by_path = {
+        item["path"]: item for item in run.get("leaves", ()) if isinstance(item, dict) and isinstance(item.get("path"), str)
+    }
+    config = run.get("config") or {}
+    producers: dict[str, dict[str, Any]] = {}
+    for dep in leaf.get("depends_on", ()):
+        raw_state = node_states.get(dep)
+        nstate = raw_state if isinstance(raw_state, dict) else {}
+        dep_leaf = leaves_by_path.get(dep)
+        is_writer = isinstance(dep_leaf, dict) and _workspace.workspace_authorized(config, dep_leaf)
+        if is_writer or isinstance(nstate.get("workspace_artifact"), dict) or isinstance(nstate.get("workspace_receipt"), dict):
+            producers[dep] = nstate
+    return producers
+
+
+def _matches_recorded_producer_state(item: dict[str, Any], nstate: dict[str, Any]) -> bool:
+    raw_art = nstate.get("workspace_artifact")
+    rec_art = raw_art if isinstance(raw_art, dict) else None
+    has_art_id = bool(rec_art and any(isinstance(rec_art.get(k), str) and rec_art.get(k) for k in ("sha256", "run_id", "uri")))
+    rec_run = nstate.get("last_run_id")
+    has_run_id = isinstance(rec_run, str) and bool(rec_run)
+    rec_round = nstate.get("completed_round")
+    raw_ws = nstate.get("workspace_receipt")
+    rec_ws = raw_ws if isinstance(raw_ws, dict) else None
+    ws_run = rec_ws.get("agent_run_id") if rec_ws else None
+    ws_round = rec_ws.get("round") if rec_ws else None
+    has_ws_id = isinstance(ws_run, str) and bool(ws_run)
+    if not (has_art_id or has_run_id or has_ws_id):
+        return False
+    checks = [
+        rec_art is None or (has_art_id and all(item.get(k) == v for k, v in rec_art.items())),
+        not has_run_id or item.get("run_id") == rec_run,
+        type(rec_round) is not int or rec_round <= 0 or item.get("round") == rec_round,
+        not (isinstance(ws_run, str) and ws_run) or item.get("run_id") == ws_run,
+        type(ws_round) is not int or item.get("round") == ws_round,
+    ]
+    return all(checks)
+
+
+def _verify_workspace_repo_ref(
     directory: Path,
-    workspace_artifacts: list[dict[str, Any]] | None,
+    ws_receipt: dict[str, Any],
+    recorded_head: Any,
     *,
     verify: bool = False,
 ) -> dict[str, Any] | None:
-    if not workspace_artifacts:
+    ref = ws_receipt.get("workspace_repo_view")
+    if not isinstance(ref, dict):
         return None
-    for item in reversed(workspace_artifacts):
+    commit = ref.get("commit")
+    sha = ref.get("sha256")
+    if not isinstance(commit, str) or re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", commit) is None:
+        raise ValueError("Workspace repository view commit is malformed")
+    if ws_receipt.get("round_end_head") != commit:
+        raise ValueError("Workspace repository view commit differs from producer round_end_head")
+    if isinstance(recorded_head, str) and recorded_head != commit:
+        raise ValueError("Workspace repository view commit differs from recorded direct producer head")
+    if not isinstance(sha, str) or re.fullmatch(r"[a-f0-9]{64}", sha) is None:
+        raise ValueError("Workspace repository view digest is malformed")
+    meta = directory / "artifacts" / "workspace-repo" / f"{commit}.json"
+    view = decode_record(read_regular_bytes(meta, max_bytes=2 << 20, reject_symlink_ancestors=True))
+    expected_root = str(directory / "artifacts" / "workspace-repo" / commit)
+    if view["root"] != expected_root or {"commit": view["commit"], "sha256": canonical_sha256(view)} != ref:
+        raise ValueError("Workspace repository view differs from its original capture")
+    if verify:
+        task_mcp.verify_repo_materialization(view)
+    return view
+
+
+def _workspace_artifact_repo_view(
+    directory: Path,
+    leaf: dict[str, Any],
+    workspace_artifacts: list[dict[str, Any]] | None,
+    direct_map: dict[str, dict[str, Any]],
+    *,
+    verify: bool = False,
+) -> dict[str, Any] | None:
+    if direct_map:
+        # Bind strictly to current direct workspace producers; never fall back to an older round,
+        # transitive ancestor, or initial repo_view if direct producer artifacts are missing or skipped.
+        candidates = [
+            item
+            for item in reversed(workspace_artifacts or ())
+            if isinstance(item.get("instance"), str)
+            and item["instance"] in direct_map
+            and _matches_recorded_producer_state(item, direct_map[item["instance"]])
+        ]
+    elif workspace_artifacts:
+        direct_deps = set(leaf.get("depends_on", ()))
+        direct_items = [item for item in reversed(workspace_artifacts) if item.get("instance") in direct_deps]
+        candidates = direct_items or list(reversed(workspace_artifacts))
+    else:
+        return None
+    for item in candidates:
         run_id = item.get("run_id")
-        if not isinstance(run_id, str) or RUN_ID_RE.fullmatch(run_id) is None:
+        instance = item.get("instance")
+        if not isinstance(run_id, str) or RUN_ID_RE.fullmatch(run_id) is None or not isinstance(instance, str):
             continue
-        sidecar = directory / "artifacts" / "workspace" / f"ws-{run_id}.receipt.json"
-        if not sidecar.is_file():
-            continue
-        doc = decode_record(read_regular_bytes(sidecar, max_bytes=256 * 1024, reject_symlink_ancestors=True))
-        ref = doc.get("receipt", {}).get("workspace_repo_view") if isinstance(doc, dict) else None
-        if not isinstance(ref, dict):
-            continue
-        commit = ref.get("commit")
-        sha = ref.get("sha256")
-        if not isinstance(commit, str) or re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", commit) is None:
-            raise ValueError("Workspace repository view commit is malformed")
-        if not isinstance(sha, str) or re.fullmatch(r"[a-f0-9]{64}", sha) is None:
-            raise ValueError("Workspace repository view digest is malformed")
-        meta = directory / "artifacts" / "workspace-repo" / f"{commit}.json"
-        view = decode_record(read_regular_bytes(meta, max_bytes=2 << 20, reject_symlink_ancestors=True))
-        expected_root = str(directory / "artifacts" / "workspace-repo" / commit)
-        if view["root"] != expected_root or {"commit": view["commit"], "sha256": canonical_sha256(view)} != ref:
-            raise ValueError("Workspace repository view differs from its original capture")
-        if verify:
-            task_mcp.verify_repo_materialization(view)
-        return view
+        ws_receipt, _ = _workspace.load_verified_round_capture(
+            directory,
+            instance=instance,
+            agent_run_id=run_id,
+            expected_round=item.get("round"),
+            expected_artifact_sha256=item.get("sha256") if isinstance(item.get("sha256"), str) else None,
+        )
+        recorded_head = ((direct_map.get(instance) or {}).get("workspace_receipt") or {}).get("round_end_head")
+        return _verify_workspace_repo_ref(directory, ws_receipt, recorded_head, verify=verify)
     return None
 
 
@@ -1069,14 +1145,25 @@ def leaf_read_grants(
                 raise ValueError(f"Combined external artifacts exceed {MAX_EXTERNAL_ARTIFACTS} handle limit")
             external.update(extra)
     view = None
-    if "repo_view" in context and "workspace" in leaf["permissions"]["read"]:
+    direct_ws_producers = _direct_workspace_producers(run, leaf)
+    is_workspace_loop = (run.get("admission") or {}).get("coverage", {}).get("kind") == "workspace-loop"
+    must_use_candidate_view = bool(direct_ws_producers) or (is_workspace_loop and leaf.get("role") == "reviewer")
+    if "workspace" in leaf["permissions"]["read"] and (
+        must_use_candidate_view or (workspace_artifacts and leaf.get("readonly_safe"))
+    ):
+        # Never fall back to pre-edit initial repo_view once a workspace writer exists or for
+        # workspace-loop reviewers, even if readonly_safe is unset.
+        view = (
+            _workspace_artifact_repo_view(directory, leaf, workspace_artifacts, direct_ws_producers, verify=verify)
+            if leaf.get("readonly_safe")
+            else None
+        )
+    elif "repo_view" in context and "workspace" in leaf["permissions"]["read"]:
         view = decode_record(read_regular_bytes(directory / "artifacts/repo-view.json",
                              max_bytes=2 << 20, reject_symlink_ancestors=True))
         if (view["root"] != str(directory / "artifacts/repo")
                 or context["repo_view"] != {"commit": view["commit"], "sha256": canonical_sha256(view)}):
             raise ValueError("Repository view differs from its original grant")
-    elif "workspace" in leaf["permissions"]["read"] and workspace_artifacts and leaf.get("readonly_safe"):
-        view = _workspace_artifact_repo_view(directory, workspace_artifacts, verify=verify)
     return external or None, view
 
 

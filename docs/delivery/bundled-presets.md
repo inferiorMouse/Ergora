@@ -14,7 +14,7 @@ Install `dev-loop` with `ergora workflow install-preset dev-loop`. Grant a clean
 
 Install `debug-loop` with `ergora workflow install-preset debug-loop`. Grant a clean git workspace (`--workspace-dir`) and run the closed loop (`revise_from: root/investigate-and-fix`) under `workspace-loop` runtime defaults. The autonomous investigator (`ergora-debug-investigator@1.0.0`, `workspace-task-mcp`) constructs a deterministic RED reproduction first, falsifies 3-5 competing hypotheses against a matched control, and executes either diagnosis-only (unchanged `git_head`, clean tree, verbatim receipt in `$ERGORA_ROUND_EVIDENCE_DIR`) or fix-and-verify (real-seam RED regression test, minimal root-cause fix, GREEN + un-minimized repro confirmation, `[DEBUG-...]` cleanup, clean commit, and post-commit HEAD-stamped verification). The required read-only reviewer (`ergora-debug-reviewer@1.0.0`, `task-mcp`) inherits both the shared `ergora-root-cause-diagnosis` Skill and the root `ergora-debug-loop` Skill, inspects host-captured `workspace/ws-*.md` plus the automatic frozen `repo/` snapshot at `round_end_head` (including `mcp_ergora_task_grep`), and returns `result.decision` without granting merge or release authority.
 
-All 144 source tests in the preset, model switching, architecture boundary and repository governance suites passed. Two consecutive preset installs from a locally built wheel reproduced the source closure digest.
+Prior baseline qualification (`template-forge@1.0.4`): all 144 source tests in the preset, model switching, architecture boundary and repository governance suites passed, and two consecutive preset installs from a locally built wheel reproduced the source closure digest.
 
 ### Per-leaf timeout grants
 

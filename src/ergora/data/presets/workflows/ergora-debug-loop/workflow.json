@@ -20,7 +20,7 @@
       "id": "ergora-debug-loop-skill",
       "kind": "skill",
       "path": "skills/ergora-debug-loop",
-      "digest": "554f92ef56fa44fa242b6d71d6735e11171c7a2e35822aef7811a983ff91f58d"
+      "digest": "e94885ee09b30cae03526a4b3e4b1d59c15ad2a9690938d79dd80a1842b550ef"
     }
   ],
   "permissions": {
@@ -60,7 +60,7 @@
         "kind": "agent",
         "id": "ergora-debug-investigator",
         "version": "1.0.0",
-        "digest": "c399d1fc56650411ec2dc9c8b867d61a2d978e2eea43835184f7dffe5bce8748"
+        "digest": "baaf29a0e94cc7bcc4f2c2b24d4cd8835d6822040702bb43c83f6e92e71c8a9a"
       },
       "role": "implementer",
       "depends_on": [],

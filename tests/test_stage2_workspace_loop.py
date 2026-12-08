@@ -953,3 +953,594 @@ def test_workspace_leaf_task_includes_execution_budget_and_verifies_historical_r
     _dispatch.verify_leaf_task_prefix(built.content, advanced, develop_leaf, 1, [])
 
 
+def test_workspace_loop_default_leaf_timeout_is_resolved_and_rendered(tmp_path: Path) -> None:
+    from ergora.autopilot import _dispatch
+
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    _register_project(state, repo)
+    run = engine.start_run(
+        state,
+        raw_config={
+            "schema_version": 1,
+            "project": "demo",
+            "workflow": "dev-loop",
+            "goal": "Check default workspace-loop timeout enforcement",
+            "workspace_dir": str(repo),
+        },
+        options=engine.StartOptions(auto_advance=False),
+    )
+    resolved = run["admission"]["resolved_timeouts"]["root/develop"]
+    assert resolved["leaf_timeout_seconds"]["value"] == 1800
+    assert resolved["leaf_timeout_seconds"]["source"] == "workflow_defaults['root'].leaf_timeout_seconds"
+    develop_leaf = next(item for item in run["leaves"] if item["path"] == "root/develop")
+    built = _dispatch.build_leaf_task(run, develop_leaf)
+    assert "- Execution Budget: round=1/6, leaf_timeout_seconds=1800, inactivity_timeout_seconds=1200" in built.content.decode("utf-8")
+
+
+def test_linked_git_worktree_repo_view_binds_and_recovers_orphan_cache(tmp_path: Path) -> None:
+    from ergora.agents import runs as agent_runs
+    from ergora.autopilot import _agent_receipts, _store
+
+    state = State(tmp_path / "state")
+    main_repo = tmp_path / "main-repo"
+    _init_git_repo(main_repo)
+    _register_project(state, main_repo)
+    worktree = tmp_path / "linked-wt"
+    subprocess.run(["git", "worktree", "add", "-b", "feat/wt", str(worktree)], cwd=main_repo, check=True)
+    (worktree / "added.py").write_text("VALUE = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "added.py"], cwd=worktree, check=True)
+    subprocess.run(["git", "commit", "-qm", "wt commit"], cwd=worktree, check=True)
+    wt_head = _workspace.git_head(worktree)
+    assert wt_head is not None
+
+    # Plant an orphaned uncommitted repo-view directory without its <commit>.json metadata.
+    run_dir = tmp_path / "run"
+    orphan = run_dir / "artifacts" / "workspace-repo" / wt_head
+    orphan.mkdir(parents=True)
+    (orphan / "stale.txt").write_text("partial", encoding="utf-8")
+
+    ref, skipped = _workspace._freeze_workspace_repo_view(run_dir, worktree, wt_head)
+    assert skipped is None and ref is not None and ref["commit"] == wt_head
+    meta = json.loads((run_dir / "artifacts" / "workspace-repo" / f"{wt_head}.json").read_text(encoding="utf-8"))
+    assert meta["repository"] == str(worktree)
+
+    # _bind_scope_grant accepts linked worktree sharing the registered repo's git common dir.
+    doc: dict[str, Any] = {
+        "project": "demo",
+        "input_digest": "a" * 64,
+        "policy": {
+            "mode": "task-mcp",
+            "requested_permissions": {"read": ["workspace", "definitions"]},
+            "capabilities": {"task_mcp": {}},
+        },
+    }
+    agent_runs._bind_scope_grant(state, doc, "task-mcp", None, meta)
+    assert doc["policy"]["capabilities"]["workspace_read"]["effective"] == "repo-ro"
+    assert doc["policy"]["capabilities"]["workspace_read"]["commit"] == wt_head
+
+    # Workspace-loop approval gate blocks approve when candidate repo/ is unavailable (even if workspace_artifacts is empty).
+    with pytest.raises(ValueError, match="without an available read-only candidate repo/ snapshot"):
+        _agent_receipts.verify_workspace_artifact_reads(
+            {},
+            None,
+            role="reviewer",
+            verdict="approve",
+            require_repo_view=True,
+            repo_view_granted=False,
+        )
+    with pytest.raises(ValueError, match="without an available read-only candidate repo/ snapshot"):
+        _agent_receipts.verify_workspace_artifact_reads(
+            {"external_reads": {"workspace/ws-1.md": {"sha256": "b" * 64, "bytes_read": 42}}},
+            [{"uri": "workspace/ws-1.md", "sha256": "b" * 64}],
+            role="reviewer",
+            verdict="approve",
+            require_repo_view=True,
+            repo_view_granted=False,
+        )
+    # request-changes remains allowed even when repo/ is unavailable.
+    _agent_receipts.verify_workspace_artifact_reads(
+        {},
+        [{"uri": "workspace/ws-1.md", "sha256": "b" * 64}],
+        role="reviewer",
+        verdict="request-changes",
+        require_repo_view=True,
+        repo_view_granted=False,
+    )
+    assert _store is not None
+
+
+def test_direct_producer_repo_view_beats_stale_initial_and_transitive_and_feedback_trims(tmp_path: Path) -> None:
+    from ergora.autopilot import _dispatch, _store
+    from ergora.definitions import workflows as workflow_definitions
+
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    base_head = _init_git_repo(repo)
+    _register_project(state, repo)
+    run = engine.start_run(
+        state,
+        raw_config={
+            "schema_version": 1,
+            "project": "demo",
+            "workflow": "dev-loop",
+            "goal": "Test direct producer selection and feedback trimming",
+            "workspace_dir": str(repo),
+            "inputs": {"repo_view": {"commit": base_head}},
+        },
+        options=engine.StartOptions(auto_advance=False),
+    )
+    run_dir = _store.run_dir(state, run["run_id"])
+    # Create commit A (transitive ancestor) and commit B (direct producer).
+    (repo / "a.py").write_text("A = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "a.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "commit A"], cwd=repo, check=True)
+    head_a = _workspace.git_head(repo)
+    assert head_a is not None
+    ws_id = _workspace.verify_workspace_identity(repo, None, check_git_root=True)
+    _, art_a = _workspace.capture_round_evidence(
+        run_dir,
+        repo,
+        _workspace.CaptureRequest(
+            round_num=1, instance="root/ancestor", agent_run_id="a" * 32,
+            expected_identity=ws_id, baseline_head=base_head, round_start_head=base_head,
+            evidence_drop_dir=None,
+        ),
+    )
+    (repo / "b.py").write_text("B = 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "b.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "commit B"], cwd=repo, check=True)
+    head_b = _workspace.git_head(repo)
+    assert head_b is not None
+    _, art_b = _workspace.capture_round_evidence(
+        run_dir,
+        repo,
+        _workspace.CaptureRequest(
+            round_num=1, instance="root/develop", agent_run_id="b" * 32,
+            expected_identity=ws_id, baseline_head=base_head, round_start_head=head_a,
+            evidence_drop_dir=None,
+        ),
+    )
+    review_leaf = next(item for item in run["leaves"] if item["path"] == "root/review")
+    run["node_states"]["root/develop"]["workspace_artifact"] = art_b
+    # Pass direct producer first and transitive ancestor second (matching _dispatch.py order).
+    _, selected_view = _store.leaf_read_grants(
+        run_dir, run, review_leaf, extra_grants=(None, [art_b, art_a]), verify=True,
+    )
+    assert selected_view is not None and selected_view["commit"] == head_b
+
+    # When direct producer's repo_view was skipped, never fall back to transitive ancestor or stale initial repo_view.
+    (repo / "c.py").write_text("C = 3\n", encoding="utf-8")
+    subprocess.run(["git", "add", "c.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "commit C"], cwd=repo, check=True)
+    orig_precheck = _workspace._precheck_repo_tree
+    try:
+        _workspace._precheck_repo_tree = lambda *a, **k: "oversized"  # type: ignore[assignment]
+        _, art_c_skipped = _workspace.capture_round_evidence(
+            run_dir,
+            repo,
+            _workspace.CaptureRequest(
+                round_num=2, instance="root/develop", agent_run_id="e" * 32,
+                expected_identity=ws_id, baseline_head=base_head, round_start_head=head_b,
+                evidence_drop_dir=None,
+            ),
+        )
+    finally:
+        _workspace._precheck_repo_tree = orig_precheck  # type: ignore[assignment]
+    run["node_states"]["root/develop"]["workspace_artifact"] = art_c_skipped
+    _, no_stale_view = _store.leaf_read_grants(
+        run_dir, run, review_leaf, extra_grants=(None, [art_c_skipped, art_a]), verify=True,
+    )
+    assert no_stale_view is None
+
+    # STOP aborts orphan cleanup immediately without walking the directory tree.
+    orphan_stop = run_dir / "artifacts" / "workspace-repo" / ("f" * 40)
+    orphan_stop.mkdir(parents=True)
+    with pytest.raises(_workspace.CaptureStoppedError):
+        _workspace._remove_uncommitted_repo_dir(
+            orphan_stop.parent, orphan_stop, stop_requested=lambda: True,
+        )
+
+    # Oversized historical feedback notes trim oldest notes so latest feedback still dispatches cleanly.
+    develop_leaf = next(item for item in run["leaves"] if item["path"] == "root/develop")
+    composition = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True)["composition"]
+    tight_run = {
+        **run,
+        "config": {**run["config"], "budget": {**run["config"]["budget"], "max_prompt_bytes": 16_000}},
+        "feedback_notes": [
+            {"round": 1, "source": "independent-reviewer", "note": "OLD_" + ("旧" * 3000)},
+            {"round": 2, "source": "independent-reviewer", "note": "LATEST_KEEP_ME"},
+        ],
+    }
+    fitted = _dispatch._fit_leaf_task(tight_run, composition, develop_leaf, ([], {}, None))
+    fitted_text = fitted.content.decode("utf-8")
+    assert "LATEST_KEEP_ME" in fitted_text
+    assert "OLD_" not in fitted_text
+
+
+def test_codex_r3_stale_fallback_missing_proof_and_repo_helper_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ergora.autopilot import _agent_receipts, _dispatch, _store
+    from ergora.autopilot._types import RunVerificationPolicy
+
+    LeafVerificationTarget = _dispatch.LeafVerificationTarget
+
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    base_head = _init_git_repo(repo)
+    _register_project(state, repo)
+    run = engine.start_run(
+        state,
+        raw_config={
+            "schema_version": 1,
+            "project": "demo",
+            "workflow": "dev-loop",
+            "goal": "Verify R3 invariants",
+            "workspace_dir": str(repo),
+            "inputs": {"repo_view": {"commit": base_head}},
+        },
+        options=engine.StartOptions(auto_advance=False),
+    )
+    run_dir = _store.run_dir(state, run["run_id"])
+    ws_id = _workspace.verify_workspace_identity(repo, None, check_git_root=True)
+    (repo / "anc.py").write_text("ANC = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "anc.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "ancestor commit"], cwd=repo, check=True)
+    anc_head = _workspace.git_head(repo)
+    assert anc_head is not None
+    _, art_anc = _workspace.capture_round_evidence(
+        run_dir,
+        repo,
+        _workspace.CaptureRequest(
+            round_num=1, instance="root/ancestor", agent_run_id="1" * 32,
+            expected_identity=ws_id, baseline_head=base_head, round_start_head=base_head,
+            evidence_drop_dir=None,
+        ),
+    )
+    (repo / "dev.py").write_text("DEV = 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "dev.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "direct dev commit"], cwd=repo, check=True)
+    dev_head = _workspace.git_head(repo)
+    assert dev_head is not None
+    run["node_states"]["root/develop"]["workspace_receipt"] = {"round_end_head": dev_head}
+    review_leaf = next(item for item in run["leaves"] if item["path"] == "root/review")
+
+    # R3 #1: Neither empty workspace_artifacts nor ancestor-only artifacts may fall back to commit A / initial repo_view.
+    _, empty_view = _store.leaf_read_grants(run_dir, run, review_leaf, extra_grants=(None, []), verify=True)
+    assert empty_view is None
+    _, ancestor_only_view = _store.leaf_read_grants(run_dir, run, review_leaf, extra_grants=(None, [art_anc]), verify=True)
+    assert ancestor_only_view is None
+
+    # R3 #2: Missing verified_mcp or default repo_view_granted=None must block approval in both direct and dispatch paths.
+    assert _agent_receipts.requires_mcp_receipt(
+        {**run, "initial_context": {k: v for k, v in run["initial_context"].items() if k != "repo_view"}},
+        review_leaf,
+    ) is True
+    with pytest.raises(ValueError, match="without a verified task-mcp receipt"):
+        _agent_receipts.verify_workspace_artifact_reads(
+            None, None, role="reviewer", verdict="approve", require_repo_view=True, repo_view_granted=True,
+        )
+    with pytest.raises(ValueError, match="without an available read-only candidate repo/ snapshot"):
+        _agent_receipts.verify_workspace_artifact_reads(
+            {}, None, role="reviewer", verdict="approve", require_repo_view=True,
+        )
+    fake_result = {"summary": "Looks good", "verdict": "approve", "artifacts": {"response": "ok"}}
+    fake_observed = {
+        "run": {
+            "status": "succeeded",
+            "input_digest": "a" * 64,
+            "result_sha256": "b" * 64,
+            "policy": {"mode": "task-mcp", "capabilities": {"workspace_read": {"effective": "repo-ro"}}},
+        },
+        "input": {"available": True, "digest": "a" * 64, "leaf_envelope": {"workspace_artifacts": []}},
+        "prompt": {"available": True},
+        "result": {"available": True, "sha256": "b" * 64, "document": fake_result},
+    }
+    target = LeafVerificationTarget(
+        project_id="demo",
+        agent_run_id="2" * 32,
+        role="reviewer",
+        expected_input_digest="a" * 64,
+        policy=RunVerificationPolicy(mode="task-mcp", has_leaf_timeout_cap=False, mcp_identity=None, require_repo_view=True),
+    )
+    checked = _dispatch._verify_succeeded_with_mcp_reads(fake_observed, target, verified_mcp=None)
+    assert checked.needs_reconciliation is True
+    assert "without a verified task-mcp receipt" in checked.summary
+
+    # R4 #1: Older sealed capture from the same direct producer (when workspace_artifact points to B and
+    # workspace_receipt is absent) must not satisfy candidate repo_view; missing state dicts also block transitive fallback.
+    _, art_dev_r1 = _workspace.capture_round_evidence(
+        run_dir,
+        repo,
+        _workspace.CaptureRequest(
+            round_num=1, instance="root/develop", agent_run_id="3" * 32,
+            expected_identity=ws_id, baseline_head=base_head, round_start_head=anc_head,
+            evidence_drop_dir=None,
+        ),
+    )
+    (repo / "dev2.py").write_text("DEV2 = 3\n", encoding="utf-8")
+    subprocess.run(["git", "add", "dev2.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "direct dev commit r2"], cwd=repo, check=True)
+    dev2_head = _workspace.git_head(repo)
+    assert dev2_head is not None
+    _, art_dev_r2 = _workspace.capture_round_evidence(
+        run_dir,
+        repo,
+        _workspace.CaptureRequest(
+            round_num=2, instance="root/develop", agent_run_id="4" * 32,
+            expected_identity=ws_id, baseline_head=base_head, round_start_head=dev_head,
+            evidence_drop_dir=None,
+        ),
+    )
+    run_art_only = {
+        **run,
+        "node_states": {
+            **run["node_states"],
+            "root/develop": {"status": "completed", "workspace_artifact": art_dev_r2},
+        },
+    }
+    _, stale_same_producer = _store.leaf_read_grants(
+        run_dir, run_art_only, review_leaf, extra_grants=(None, [art_dev_r1]), verify=True,
+    )
+    assert stale_same_producer is None
+    run_empty_dev_state = {**run, "node_states": {**run["node_states"], "root/develop": {"status": "pending"}}}
+    _, no_transitive_fallback = _store.leaf_read_grants(
+        run_dir, run_empty_dev_state, review_leaf, extra_grants=(None, [art_anc]), verify=True,
+    )
+    assert no_transitive_fallback is None
+    # R5 #1 + R6 #1 + R7 #1: Missing, empty, or head-only producer identity (without run/artifact ID) rejects older captures.
+    _, no_missing_identity_match = _store.leaf_read_grants(
+        run_dir, run_empty_dev_state, review_leaf, extra_grants=(None, [art_dev_r1]), verify=True,
+    )
+    assert no_missing_identity_match is None
+    for weak_field in (
+        {"workspace_receipt": {}},
+        {"workspace_artifact": {}},
+        {"workspace_receipt": {"round_end_head": dev_head}},
+    ):
+        run_weak = {**run, "node_states": {**run["node_states"], "root/develop": {"status": "pending", **weak_field}}}
+        _, no_weak_match = _store.leaf_read_grants(
+            run_dir, run_weak, review_leaf, extra_grants=(None, [art_dev_r1]), verify=True,
+        )
+        assert no_weak_match is None
+
+    # R4 #2: Required workspace-loop reviewer without readonly_safe must NOT fall back to initial repo_view A.
+    non_readonly_reviewer = {k: v for k, v in review_leaf.items() if k != "readonly_safe"}
+    _, non_ro_view = _store.leaf_read_grants(
+        run_dir, run, non_readonly_reviewer, extra_grants=(None, [art_dev_r2]), verify=True,
+    )
+    assert non_ro_view is None
+
+    # R3 #4 + #5 + R4 #4 + #8 + R5 #6: Published snapshot verification runs in child helper, survives transient failure & EIO,
+    # succeeds on cache hit even if live _precheck_repo_tree fails or <2s remain, refuses cleanup of published tree,
+    # rejects bookkeeping filenames, and stays immune to PYTHONOPTIMIZE=1 stripping asserts.
+    ref, err = _workspace._freeze_workspace_repo_view(run_dir, repo, dev_head)
+    assert err is None and ref is not None
+    dest = run_dir / "artifacts" / "workspace-repo" / dev_head
+    meta_path = run_dir / "artifacts" / "workspace-repo" / f"{dev_head}.json"
+    assert dest.is_dir() and meta_path.is_file()
+    import time as _time
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_workspace, "_precheck_repo_tree", lambda *a, **k: "git ls-tree failed: broken")
+        ref_cached, err_cached = _workspace._freeze_workspace_repo_view(run_dir, repo, dev_head)
+    assert err_cached is None and ref_cached == ref
+    # Deterministic <2s cache-hit test using fixed monotonic clock (immune to scheduling pauses).
+    with monkeypatch.context() as mp:
+        mp.setattr(_workspace.time, "monotonic", lambda: 1000.0)
+        mp.setattr(_workspace, "_run_bounded_repo_helper", lambda *a, **k: (True, f"HIT:{ref['sha256']}".encode(), False, ""))
+        ref_tight, err_tight = _workspace._freeze_workspace_repo_view(run_dir, repo, dev_head, deadline=1001.0)
+    assert err_tight is None and ref_tight == ref
+    # R7 #3 + R8 #3/#4/#5 + R9 #1/#3: Windows -S stdin-gated PIPE helper supports future imports and enforces hard stderr cap.
+    with monkeypatch.context() as mp:
+        mp.setattr(_workspace, "_MAX_HELPER_ERR_BYTES", 1024)
+        ok_err, _, _, msg_err = _workspace._run_bounded_repo_helper_windows(
+            "from __future__ import annotations\nimport sys\nsys.stderr.write('x' * 4096); sys.stderr.flush()",
+            [],
+            dict(os.environ),
+            max_out_bytes=1024,
+            step_deadline=_time.monotonic() + 30.0,
+            deadline=None,
+            stop_requested=None,
+        )
+    assert ok_err is False and "stderr exceeds limit" in msg_err
+    # R6 P2 #5: Non-ASCII bytes in helper response are rejected instead of ignored.
+    assert _workspace._parse_freeze_helper_output(b"MI\xffSS") == (None, False)
+    # R6 P2 #3: Unrelated .meta.*.tmp names are untouched by stale publisher sweep.
+    unrelated_meta = run_dir / "artifacts" / "workspace-repo" / ".meta.notes.tmp"
+    unrelated_meta.write_text("keep", encoding="utf-8")
+    assert _workspace._META_TMP_RE.fullmatch(unrelated_meta.name) is None
+    assert _workspace._META_TMP_RE.fullmatch(".meta.1234.56789.tmp") is not None
+    # R6 P1 #4: Reparse-point directory junction stat is classified as link (never traversed).
+    fake_reparse_flag = getattr(os.stat_result, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    with monkeypatch.context() as mp:
+        import stat as _stat
+
+        mp.setattr(_stat, "FILE_ATTRIBUTE_REPARSE_POINT", fake_reparse_flag, raising=False)
+
+        class _FakeJunctionStat:
+            st_mode = _stat.S_IFDIR | 0o700
+            st_file_attributes = fake_reparse_flag
+
+        assert _workspace._is_reparse_or_link_stat(_FakeJunctionStat()) is True  # type: ignore[arg-type]
+    # R6 P1 #5: STOP arriving during timeout cleanup launch raises CaptureStoppedError.
+    stop_cleanup = {"stopped": False}
+    helper_calls = {"n": 0}
+
+    def _timeout_then_stop(*_a: Any, **_k: Any) -> tuple[bool, bytes, bool, str]:
+        helper_calls["n"] += 1
+        if helper_calls["n"] == 1:
+            return True, b"MISS", False, ""
+        if helper_calls["n"] == 2:
+            return False, b"", False, "repository snapshot timed out"
+        stop_cleanup["stopped"] = True
+        raise OSError("cleanup spawn failed")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_workspace, "_precheck_repo_tree", lambda *a, **k: None)
+        mp.setattr(_workspace, "_run_bounded_repo_helper", _timeout_then_stop)
+        with pytest.raises(_workspace.CaptureStoppedError):
+            _workspace._freeze_workspace_repo_view(
+                run_dir, repo, "a" * 40, stop_requested=lambda: stop_cleanup["stopped"],
+            )
+    unrelated_meta.unlink(missing_ok=True)
+    # R5 #4: STOP wins even when commit is None.
+    with pytest.raises(_workspace.CaptureStoppedError):
+        _workspace._freeze_workspace_repo_view(run_dir, repo, None, stop_requested=lambda: True)
+    # R5 P2 #4: Cleanup rejects non-commit bookkeeping files (.lock, <commit>.json).
+    with pytest.raises(ValueError, match="non-commit"):
+        _workspace._remove_uncommitted_repo_dir(dest.parent, dest.parent / ".lock")
+    with pytest.raises(ValueError, match="non-commit"):
+        _workspace._remove_uncommitted_repo_dir(dest.parent, meta_path)
+    with pytest.raises(OSError, match="Refusing to delete published repository snapshot"):
+        _workspace._remove_uncommitted_repo_dir(dest.parent, dest)
+    assert dest.is_dir() and meta_path.is_file()
+    # R5 P2 #2: POSIX FIFO at metadata path fails immediately via O_NONBLOCK without hanging.
+    if os.name == "posix":
+        fifo_commit = "b" * 40
+        fifo_meta = run_dir / "artifacts" / "workspace-repo" / f"{fifo_commit}.json"
+        os.mkfifo(fifo_meta)
+        try:
+            ref_fifo, err_fifo = _workspace._freeze_workspace_repo_view(run_dir, repo, fifo_commit)
+            assert ref_fifo is None and err_fifo is not None and "non-regular" in err_fifo.lower()
+        finally:
+            fifo_meta.unlink(missing_ok=True)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            _workspace,
+            "_run_bounded_repo_helper",
+            lambda *a, **k: (False, b"", False, "repository snapshot timed out"),
+        )
+        ref_fail, err_fail = _workspace._freeze_workspace_repo_view(run_dir, repo, dev_head)
+    assert ref_fail is None and err_fail == "repository snapshot timed out"
+    assert dest.is_dir() and meta_path.is_file()
+    # P2 #2: Cache-hit helper launch OSError returns snapshot skip instead of raising.
+    with monkeypatch.context() as mp:
+        mp.setattr(_workspace, "_run_bounded_repo_helper", lambda *a, **k: (_ for _ in ()).throw(OSError("spawn fail")))
+        ref_err, err_msg = _workspace._freeze_workspace_repo_view(run_dir, repo, dev_head)
+    assert ref_err is None and err_msg == "spawn fail"
+    # R4 #8: PYTHONOPTIMIZE=1 must not disable commit/root identity check on cached metadata.
+    bogus_commit = "c" * 40
+    bogus_meta = run_dir / "artifacts" / "workspace-repo" / f"{bogus_commit}.json"
+    bogus_meta.write_bytes(meta_path.read_bytes())
+    with monkeypatch.context() as mp:
+        mp.setenv("PYTHONOPTIMIZE", "1")
+        mp.setattr(_workspace, "_precheck_repo_tree", lambda *a, **k: None)
+        ref_opt, err_opt = _workspace._freeze_workspace_repo_view(run_dir, repo, bogus_commit)
+    assert ref_opt is None and err_opt is not None and "mismatch" in err_opt.lower()
+    # R4 #4 (EIO lstat): non-ENOENT lstat error on published metadata raises without deleting tree.
+    if os.name == "posix":
+        import errno as _errno
+
+        real_lstat = os.lstat
+
+        def _eio_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if path == f"{dev_head}.json":
+                raise OSError(_errno.EIO, "simulated I/O error")
+            return real_lstat(path, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "lstat", _eio_lstat)
+            with pytest.raises(OSError) as exc_info:
+                _workspace._freeze_repo_view_posix(run_dir, repo, dev_head)
+            assert exc_info.value.errno == _errno.EIO
+        assert dest.is_dir() and meta_path.is_file()
+
+    # R3 #8 + R4 #7: Fd-pinned subprocess orphan cleanup removes symlinks without escaping cache AND rejects symlinked artifacts.
+    outside = tmp_path / "outside_target"
+    outside.mkdir()
+    victim = outside / "keep.txt"
+    victim.write_text("DO_NOT_DELETE", encoding="utf-8")
+    orphan = run_dir / "artifacts" / "workspace-repo" / ("d" * 40)
+    orphan.mkdir(parents=True)
+    (orphan / "link_to_outside").symlink_to(outside)
+    (orphan / "inner.txt").write_text("delete me", encoding="utf-8")
+    _workspace._remove_uncommitted_repo_dir(orphan.parent, orphan)
+    assert not orphan.exists()
+    assert victim.read_text(encoding="utf-8") == "DO_NOT_DELETE"
+    fake_run = tmp_path / "fake_run"
+    fake_run.mkdir()
+    fake_outside = tmp_path / "fake_outside"
+    (fake_outside / "workspace-repo" / ("1" * 40)).mkdir(parents=True)
+    (fake_outside / "workspace-repo" / ("1" * 40) / "safe.txt").write_text("KEEP", encoding="utf-8")
+    (fake_run / "artifacts").symlink_to(fake_outside)
+    with pytest.raises(OSError):
+        _workspace._remove_uncommitted_repo_dir(
+            fake_run / "artifacts" / "workspace-repo",
+            fake_run / "artifacts" / "workspace-repo" / ("1" * 40),
+        )
+    assert (fake_outside / "workspace-repo" / ("1" * 40) / "safe.txt").read_text(encoding="utf-8") == "KEEP"
+    # R5 #5: Symlinked run_dir also fails closed via pinned_directory.
+    sym_run = tmp_path / "sym_run"
+    real_other = tmp_path / "real_other"
+    (real_other / "artifacts" / "workspace-repo" / ("2" * 40)).mkdir(parents=True)
+    (real_other / "artifacts" / "workspace-repo" / ("2" * 40) / "safe2.txt").write_text("KEEP2", encoding="utf-8")
+    sym_run.symlink_to(real_other)
+    with pytest.raises(OSError):
+        _workspace._remove_uncommitted_repo_dir(
+            sym_run / "artifacts" / "workspace-repo",
+            sym_run / "artifacts" / "workspace-repo" / ("2" * 40),
+        )
+    assert (real_other / "artifacts" / "workspace-repo" / ("2" * 40) / "safe2.txt").read_text(encoding="utf-8") == "KEEP2"
+
+    # R3 #7 + R4 #6: STOP during OSError (even before dest exists) and STOP during helper success both raise CaptureStoppedError.
+    unpub_commit = "e" * 40
+    stop_flag = {"stopped": False}
+
+    def _boom_helper(*_a: Any, **_k: Any) -> tuple[bool, bytes, bool, str]:
+        stop_flag["stopped"] = True
+        raise OSError("disk full")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_workspace, "_precheck_repo_tree", lambda *a, **k: None)
+        mp.setattr(_workspace, "_run_bounded_repo_helper", _boom_helper)
+        with pytest.raises(_workspace.CaptureStoppedError):
+            _workspace._freeze_workspace_repo_view(
+                run_dir, repo, unpub_commit, stop_requested=lambda: stop_flag["stopped"],
+            )
+    stop_after_poll = {"calls": 0}
+
+    def _stop_late() -> bool:
+        stop_after_poll["calls"] += 1
+        return stop_after_poll["calls"] >= 4
+
+    with pytest.raises(_workspace.CaptureStoppedError):
+        _workspace._run_bounded_repo_helper(
+            "import sys, time; time.sleep(0.08); sys.stdout.write('ok')",
+            [],
+            max_out_bytes=128,
+            deadline=None,
+            stop_requested=_stop_late,
+        )
+
+    # R3 #6 + R4 #5: Inherited stdout pipe held open returns promptly with ZERO lingering threads.
+    import threading as _threading
+
+    pid_file = tmp_path / "holder.pid"
+    holder_snippet = (
+        "import os, subprocess, sys; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'], "
+        "stdout=sys.stdout, stderr=subprocess.DEVNULL, start_new_session=True); "
+        f"open({str(pid_file)!r}, 'w').write(str(p.pid))"
+    )
+    threads_before = _threading.active_count()
+    t0 = _time.monotonic()
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(_workspace, "_READER_JOIN_TIMEOUT", 0.2)
+            ok, _, _, msg = _workspace._run_bounded_repo_helper(
+                holder_snippet, [], max_out_bytes=1024, deadline=None, stop_requested=None,
+            )
+        elapsed = _time.monotonic() - t0
+        assert ok is False and "reader timed out" in msg
+        assert elapsed < 3.0
+        assert _threading.active_count() <= threads_before
+    finally:
+        if pid_file.exists():
+            from contextlib import suppress
+
+            with suppress(OSError):
+                os.kill(int(pid_file.read_text().strip()), 9)
+
+
+

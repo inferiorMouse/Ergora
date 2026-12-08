@@ -12,7 +12,7 @@ If the environment genuinely blocks reproduction (missing service, hardware, or 
 
 ## Falsify competing hypotheses before patching
 
-Defeat anchoring bias on downstream validators or errors: formulate **3-5 competing falsifiable hypotheses** across distinct causal layers (upstream state, mutation/aliasing, cache/keying, ordering/boundary, config/caller), each predicting a different observable outcome.
+Defeat anchoring bias on downstream validators or errors: follow `ergora-root-cause-diagnosis` to formulate competing falsifiable hypotheses across distinct causal layers (upstream state, mutation/aliasing, cache/keying, ordering/boundary, config/caller) when ambiguity exists, each predicting a different observable outcome.
 Run the cheapest discriminating probe—inspection, debugger trace, `git bisect`, or temporary `[DEBUG-<tag>]` logs—with a matched passing control. Discard contradicted causes with raw probe output until the survivor explains both failure and control. Never treat confirming a cause as proof of an untested fix.
 
 ## Dual-mode execution contract
@@ -30,5 +30,5 @@ Follow the requested mode (default `fix-and-verify` unless the task requests dia
 ## Strict read-only falsification review
 
 The independent reviewer (`task-mcp`, `write: []`, `shell: false`) reads `workspace/ws-*.md` via `mcp_ergora_task_read` and inspects frozen `repo/` at `round_end_head` via `mcp_ergora_task_read` and `mcp_ergora_task_grep` (checking untouched callers and cumulative diff vs `baseline_head`).
-Reject (`request-changes`) for: (1) missing pre-fix RED repro or environment-block proof, (2) unfalsified competing hypotheses or patching a downstream decoy instead of the upstream root cause, (3) shallow mock tests missing the real bug seam, missing un-minimized repro, or missing/mismatched post-commit HEAD-stamped GREEN verification (`HEAD != round_end_head`), or (4) leftover `[DEBUG-...]` instrumentation, stray files, dirty `git_status_short`, or production edits during diagnosis-only mode.
+Reject (`request-changes`) for: (1) missing pre-fix RED repro or environment-block proof, (2) unfalsified competing hypotheses or patching a downstream decoy instead of the upstream root cause, (3) shallow mock tests missing the real bug seam, missing un-minimized repro, missing/mismatched post-commit HEAD-stamped GREEN verification (`HEAD != round_end_head`), or unavailable candidate `repo/` snapshot (`workspace_repo_view_skipped`), or (4) leftover `[DEBUG-...]` instrumentation, stray files, dirty `git_status_short`, or production edits during diagnosis-only mode.
 Approve verified diagnoses and RED->GREEN root-cause fixes without false-blocking on style or polish nits.

@@ -160,6 +160,7 @@ class DispatchTicket:
     workspace_lock_fd: int | None = None
     workspace_baseline_head: str | None = None
     round_start_head: str | None = None
+    require_repo_view: bool = False
 
     @property
     def timeout_sources(self) -> dict[str, str]:
@@ -177,6 +178,7 @@ class RunVerificationPolicy:
     mode: str | None = None
     has_leaf_timeout_cap: bool = False
     mcp_identity: dict | None = None
+    require_repo_view: bool = False
 
 
 @dataclass(frozen=True)

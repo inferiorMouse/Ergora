@@ -896,8 +896,8 @@ def _workspace_env_prefix_lines(run: dict[str, Any], leaf: dict[str, Any], dispa
     base_head = run["initial_context"].get("workspace_baseline_head")
     budget = run["config"].get("budget") or {}
     resolved = (run.get("admission", {}).get("resolved_timeouts") or {}).get(leaf["path"]) or {}
-    leaf_cap = (resolved.get("leaf_timeout_seconds") or {}).get("value") or budget.get("leaf_timeout_seconds")
-    idle_cap = (resolved.get("inactivity_timeout_seconds") or {}).get("value") or budget.get("inactivity_timeout_seconds")
+    leaf_cap = (resolved.get("leaf_timeout_seconds") or {}).get("value")
+    idle_cap = (resolved.get("inactivity_timeout_seconds") or {}).get("value")
     max_rounds = budget.get("max_rounds")
     parts = [f"round={dispatch_round}/{max_rounds}" if max_rounds else f"round={dispatch_round}"]
     if leaf_cap:
@@ -1479,12 +1479,23 @@ def _verify_succeeded_with_mcp_reads(
     observed: dict[str, Any], target: LeafVerificationTarget, verified_mcp: dict[str, Any] | None,
 ) -> LeafOutcome:
     outcome = _verified_succeeded_outcome(observed, target)
-    if outcome.status == "succeeded" and verified_mcp is not None:
+    if outcome.status == "succeeded":
         ws_artifacts = ((observed.get("input") or {}).get("leaf_envelope") or {}).get("workspace_artifacts")
-        if ws_artifacts:
+        require_repo_view = bool(target.policy and target.policy.require_repo_view)
+        if ws_artifacts or require_repo_view:
+            caps = ((observed.get("run") or {}).get("policy") or {}).get("capabilities") or {}
+            repo_granted = (
+                (caps.get("workspace_read") or {}).get("effective") == "repo-ro"
+                or (caps.get("repo_view_read") or {}).get("effective") == "repo-ro"
+            )
             try:
                 _agent_receipts.verify_workspace_artifact_reads(
-                    verified_mcp, ws_artifacts, role=target.role, verdict=outcome.verdict,
+                    verified_mcp,
+                    ws_artifacts,
+                    role=target.role,
+                    verdict=outcome.verdict,
+                    require_repo_view=require_repo_view,
+                    repo_view_granted=repo_granted,
                 )
             except ValueError as error:
                 return _reconciliation_outcome("needs_reconciliation", str(error))
@@ -1588,23 +1599,40 @@ def _fit_leaf_task(
     upstream, diagnostic, round_evidence_dir = context
     limit = run["config"]["budget"]["max_prompt_bytes"]
     path = leaf["path"]
+    candidate_run = run
     task = build_leaf_task(
-        run, leaf, upstream=upstream, diagnostic=diagnostic, round_evidence_dir=round_evidence_dir,
+        candidate_run, leaf, upstream=upstream, diagnostic=diagnostic, round_evidence_dir=round_evidence_dir,
     )
-    if run["initial_context"].get("recalled_lessons"):
+    if candidate_run["initial_context"].get("recalled_lessons"):
         try:
-            _check_compiled_prompt_capacity(run, composition, path, task, limit)
+            _check_compiled_prompt_capacity(candidate_run, composition, path, task, limit)
             return task
         except workflow_definitions.PromptCapacityError:
+            candidate_run = _without_lessons(candidate_run)
             task = build_leaf_task(
-                _without_lessons(run),
+                candidate_run,
+                leaf,
+                upstream=upstream,
+                diagnostic=diagnostic,
+                round_evidence_dir=round_evidence_dir,
+            )
+    notes = list(candidate_run.get("feedback_notes") or ())
+    while len(notes) > 1:
+        try:
+            _check_compiled_prompt_capacity(candidate_run, composition, path, task, limit)
+            return task
+        except workflow_definitions.PromptCapacityError:
+            notes = notes[1:]
+            candidate_run = {**candidate_run, "feedback_notes": notes}
+            task = build_leaf_task(
+                candidate_run,
                 leaf,
                 upstream=upstream,
                 diagnostic=diagnostic,
                 round_evidence_dir=round_evidence_dir,
             )
     try:
-        _check_compiled_prompt_capacity(run, composition, path, task, limit)
+        _check_compiled_prompt_capacity(candidate_run, composition, path, task, limit)
     except workflow_definitions.PromptCapacityError as error:
         actual_bytes = _compiled_prompt_bytes(composition, path, task)
         eff_limit = _effective_compiled_limit(run, path)
@@ -1877,6 +1905,7 @@ def _dispatch_ticket(
         round_evidence_identity=drop_identity,
         workspace_baseline_head=baseline_head,
         round_start_head=round_start_head,
+        require_repo_view=_agent_receipts.requires_candidate_repo_view(run, leaf),
     )
 
 
@@ -2434,6 +2463,7 @@ def _invoke_agent_backend(
                 mode=ticket.mode,
                 mcp_identity=_agent_receipts.mcp_identity(ticket.run_id, ticket.leaf["path"], ticket.round_num, ticket.grant_sha256),
                 has_leaf_timeout_cap=ticket.leaf_cap_enforced,
+                require_repo_view=ticket.require_repo_view,
             ),
         ),
     )

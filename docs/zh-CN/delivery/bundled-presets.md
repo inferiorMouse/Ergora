@@ -14,7 +14,7 @@
 
 运行 `ergora workflow install-preset debug-loop` 安装故障排查与根因调试预设。授予干净的 Git 工作区（`--workspace-dir`）后即可在 `workspace-loop` 运行时默认预算下启动闭环（`revise_from: root/investigate-and-fix`）。自治排查节点（`ergora-debug-investigator@1.0.0`，`workspace-task-mcp`）先构建确定性 RED 复现，再通过 3-5 个竞争假设与对照探针证伪锚定假象，并按任务需求执行只诊断模式（保持 `git_head` 不变、工作区干净并将原始回执写入 `$ERGORA_ROUND_EVIDENCE_DIR`）或修复验证模式（在真实缺陷接缝编写 RED 回归测试、实施最小根因修复、确认 GREEN 与未精简复现、清除 `[DEBUG-...]` 临时埋点、干净提交并在最终提交后写入带 `HEAD` 戳记的验证回执）。必需的只读审查节点（`ergora-debug-reviewer@1.0.0`，`task-mcp`）同时继承共享 `ergora-root-cause-diagnosis` 技能与根工作流 `ergora-debug-loop` 技能，直接核验宿主捕获的 `workspace/ws-*.md` 与 `round_end_head` 对应的只读 `repo/` 快照（含 `mcp_ergora_task_grep`），再返回 `result.decision`，且不授予合并或发布权限。
 
-预设、模型切换、架构边界与仓库治理四组源码测试共 144 项，全部通过。从本地构建的 wheel 连续安装两次预设，所得依赖闭包摘要均与源码一致。
+此前基线验证记录（`template-forge@1.0.4`）：预设、模型切换、架构边界与仓库治理四组源码测试共 144 项全部通过；从本地构建的 wheel 连续安装两次预设，所得依赖闭包摘要均与源码一致。
 
 ### 逐叶超时授权
 

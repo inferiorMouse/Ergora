@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import re
+import selectors
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -21,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ergora.agents import mcp as task_mcp
+from ergora._paths import IMPORT_ROOT
 from ergora.agents.backend_adapters.antigravity import cleanup_workspace_scratch_dir
 from ergora.definitions import workflows as workflow_definitions
 from ergora.evidence import agent_sources
@@ -36,7 +39,6 @@ from ergora.storage.assets import (
     pinned_directory,
     read_regular_bytes,
     write_atomic_bytes,
-    write_immutable_record,
 )
 from ergora.storage.git import offline_git_command
 from ergora.storage.state import State, file_lock
@@ -56,6 +58,7 @@ _GIT_TIMEOUT_SECONDS = 15.0
 _READER_JOIN_TIMEOUT = 2.0
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _HEX_HASH_RE = re.compile(r"^[a-f0-9]{40}(?:[a-f0-9]{24})?$")
+_SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
 _RECEIPT_FENCE_START_BYTES = b"## Workspace Receipt (Host-Captured)\n```json\n"
 _RECEIPT_FENCE_END_BYTES = b"\n```"
 _SELF_REF_RECEIPT_KEYS = frozenset({"artifact_uri", "artifact_sha256", "artifact_size"})
@@ -735,37 +738,852 @@ def _format_capture_header(request: CaptureRequest, receipt: dict[str, Any]) -> 
     ])
 
 
+_MAX_REPO_VIEW_META_BYTES = 2 << 20
+_MAX_HELPER_ERR_BYTES = 65536
+_MAX_REPO_VIEW_FILES = 4096
+_MAX_REPO_VIEW_BYTES = 128 << 20
+_REPO_VIEW_TIMEOUT_SECONDS = 90.0
+_FREEZE_REPO_CLI_SNIPPET = (
+    "from ergora.autopilot._workspace import _freeze_repo_view_cli; _freeze_repo_view_cli()"
+)
+_CLEANUP_REPO_CLI_SNIPPET = (
+    "from ergora.autopilot._workspace import _cleanup_repo_entry_cli; _cleanup_repo_entry_cli()"
+)
+
+
+def _open_dir_nofollow(parent_fd: int | None, name: str, *, create: bool = False) -> int:
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(name, flags, dir_fd=parent_fd) if parent_fd is not None else os.open(name, flags)
+    except FileNotFoundError:
+        if not create:
+            raise
+        if parent_fd is not None:
+            with suppress(FileExistsError):
+                os.mkdir(name, 0o700, dir_fd=parent_fd)
+            fd = os.open(name, flags, dir_fd=parent_fd)
+        else:
+            with suppress(FileExistsError):
+                os.mkdir(name, 0o700)
+            fd = os.open(name, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"Refusing non-directory: {name}")
+        if st.st_uid != os.getuid():
+            raise ValueError(f"Refusing directory not owned by current user: {name}")
+        os.fchmod(fd, 0o700)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _open_repo_root_fd(run_dir: Path, *, create: bool = False) -> int:
+    with pinned_directory(run_dir) as run_fd:
+        if run_fd is None:
+            raise OSError("pinned directory descriptor unavailable")
+        art_fd = _open_dir_nofollow(run_fd, "artifacts", create=create)
+    try:
+        return _open_dir_nofollow(art_fd, "workspace-repo", create=create)
+    finally:
+        os.close(art_fd)
+
+
+_META_TMP_RE = re.compile(r"^\.meta\.[0-9]+\.[0-9]+\.tmp$")
+
+
+def _sweep_stale_meta_temps_fd(repo_fd: int) -> None:
+    with os.scandir(repo_fd) as entries:
+        stale = [entry.name for entry in entries if _META_TMP_RE.fullmatch(entry.name) is not None]
+    for name in stale:
+        with suppress(OSError):
+            os.unlink(name, dir_fd=repo_fd)
+
+
+@contextmanager
+def _lock_repo_fd(repo_fd: int) -> Iterator[None]:
+    lock_fd = os.open(".lock", os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=repo_fd)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(lock_fd)
+
+
+def _rm_entry_fd(parent_fd: int, entry_name: str) -> None:
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        st = os.lstat(entry_name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(st.st_mode):
+        with suppress(FileNotFoundError):
+            os.unlink(entry_name, dir_fd=parent_fd)
+        return
+    try:
+        child_fd = os.open(entry_name, flags, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            with suppress(FileNotFoundError):
+                os.unlink(entry_name, dir_fd=parent_fd)
+            return
+        raise
+    try:
+        os.fchmod(child_fd, 0o700)
+        with os.scandir(child_fd) as entries_iter:
+            entries = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries_iter]
+        for child_name, is_dir in entries:
+            if is_dir:
+                _rm_entry_fd(child_fd, child_name)
+            else:
+                with suppress(FileNotFoundError):
+                    os.unlink(child_name, dir_fd=child_fd)
+    finally:
+        os.close(child_fd)
+    with suppress(FileNotFoundError):
+        os.rmdir(entry_name, dir_fd=parent_fd)
+
+
+def _read_regular_fd(repo_fd: int, name: str, max_bytes: int) -> bytes:
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(name, open_flags, dir_fd=repo_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular file: {name}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"Repository metadata exceeds {max_bytes} bytes")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"Repository metadata exceeds {max_bytes} bytes")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _write_exclusive_meta_fd(repo_fd: int, meta_name: str, data: bytes) -> None:
+    tmp_name = f".meta.{os.getpid()}.{time.monotonic_ns()}.tmp"
+    fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o400, dir_fd=repo_fd)
+    try:
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        with suppress(OSError):
+            os.unlink(tmp_name, dir_fd=repo_fd)
+        raise
+    os.close(fd)
+    try:
+        os.link(tmp_name, meta_name, src_dir_fd=repo_fd, dst_dir_fd=repo_fd)
+    finally:
+        with suppress(OSError):
+            os.unlink(tmp_name, dir_fd=repo_fd)
+
+
+def _verify_meta_view(raw: bytes, commit: str, expected_root: str) -> str:
+    from ergora.agents import mcp
+
+    view = parse_json(raw.decode("utf-8"), "Workspace repository view", finite=True, bounded=True)
+    if not isinstance(view, dict) or view.get("commit") != commit or view.get("root") != expected_root:
+        raise ValueError("Workspace repository view metadata mismatch")
+    mcp.verify_repo_materialization(view)
+    return canonical_sha256(view)
+
+
+def _is_reparse_or_link_stat(st: os.stat_result) -> bool:
+    return stat.S_ISLNK(st.st_mode) or bool(
+        getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0),
+    )
+
+
+def _unlink_reparse_or_file(target: Path, st: os.stat_result) -> None:
+    # Windows directory junctions are reparse points that must be removed with rmdir, never traversed.
+    if stat.S_ISDIR(st.st_mode):
+        target.rmdir()
+    else:
+        target.unlink()
+
+
+def _delete_entry_verified_nonposix(target: Path, expected_stat: os.stat_result) -> None:
+    if sys.platform == "win32":
+        import ctypes
+        import msvcrt
+
+        api = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = ctypes.c_void_p
+        api.CreateFileW.argtypes = [
+            ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, handle, ctypes.c_uint32, ctypes.c_uint32, handle,
+        ]
+        api.CreateFileW.restype = handle
+        api.SetFileInformationByHandle.argtypes = [handle, ctypes.c_int, handle, ctypes.c_uint32]
+        api.SetFileInformationByHandle.restype = ctypes.c_int32
+        api.CloseHandle.argtypes = [handle]
+        api.CloseHandle.restype = ctypes.c_int32
+        # DELETE | FILE_READ_ATTRIBUTES, share=0, OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
+        # Opens files, symlinks, directory junctions, and empty directories without traversing reparse points.
+        native = api.CreateFileW(str(target), 0x00010080, 0, None, 3, 0x02200000, None)
+        if native == handle(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            crt_fd = msvcrt.open_osfhandle(native, os.O_RDONLY)
+        except BaseException:
+            api.CloseHandle(native)
+            raise
+        try:
+            if not os.path.samestat(os.fstat(crt_fd), expected_stat):
+                raise ValueError(f"Entry identity changed before removal: {target.name}")
+            delete_flag = ctypes.c_byte(1)
+            if not api.SetFileInformationByHandle(native, 4, ctypes.byref(delete_flag), 1):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            os.close(crt_fd)
+        return
+    if not os.path.samestat(target.lstat(), expected_stat):
+        raise ValueError(f"Entry identity changed before removal: {target.name}")
+    _unlink_reparse_or_file(target, expected_stat)
+
+
+def _rm_entry_nonposix(target: Path) -> None:
+    try:
+        st = target.lstat()
+    except FileNotFoundError:
+        return
+    if _is_reparse_or_link_stat(st) or not stat.S_ISDIR(st.st_mode):
+        _delete_entry_verified_nonposix(target, st)
+        return
+    # Pin each real directory via NTFS no-delete handle and verify identity before scanning children.
+    with pinned_directory(target):
+        if not os.path.samestat(st, target.lstat()):
+            raise ValueError(f"Directory identity changed during cleanup: {target.name}")
+        with os.scandir(target) as entries_iter:
+            child_names = [entry.name for entry in entries_iter]
+        for child_name in child_names:
+            _rm_entry_nonposix(target / child_name)
+    _delete_entry_verified_nonposix(target, st)
+
+
+def _freeze_repo_view_posix(run_dir: Path, workspace_dir: Path, commit: str, *, check_only: bool = False) -> str | None:
+    from ergora.agents import mcp
+
+    dest = run_dir / "artifacts" / "workspace-repo" / commit
+    meta_name = f"{commit}.json"
+    try:
+        repo_fd = _open_repo_root_fd(run_dir, create=not check_only)
+    except FileNotFoundError:
+        if check_only:
+            return None
+        raise
+    try:
+        with _lock_repo_fd(repo_fd):
+            try:
+                os.lstat(meta_name, dir_fd=repo_fd)
+                meta_exists = True
+            except FileNotFoundError:
+                meta_exists = False
+            if meta_exists:
+                raw = _read_regular_fd(repo_fd, meta_name, _MAX_REPO_VIEW_META_BYTES)
+                return _verify_meta_view(raw, commit, str(dest))
+            if check_only:
+                return None
+            # Only sweep stale publisher temps on cache miss (never scan cache dir on hits).
+            _sweep_stale_meta_temps_fd(repo_fd)
+            # Confirmed unpublished under lock: remove any orphaned tree before materializing.
+            try:
+                os.lstat(commit, dir_fd=repo_fd)
+                has_orphan = True
+            except FileNotFoundError:
+                has_orphan = False
+            if has_orphan:
+                _rm_entry_fd(repo_fd, commit)
+            if not os.path.samestat(os.fstat(repo_fd), dest.parent.lstat()):
+                raise ValueError("Workspace repository cache directory changed before snapshot")
+            try:
+                view = mcp.materialize_repo_view(workspace_dir, commit, dest)
+                if not isinstance(view, dict) or view.get("commit") != commit or view.get("root") != str(dest):
+                    raise ValueError("Workspace repository snapshot metadata mismatch")
+                st_pinned = os.lstat(commit, dir_fd=repo_fd)
+                st_path = dest.lstat()
+                if not stat.S_ISDIR(st_pinned.st_mode) or (st_pinned.st_dev, st_pinned.st_ino) != (st_path.st_dev, st_path.st_ino):
+                    raise ValueError("Workspace repository directory changed during snapshot")
+                meta_raw = canonical_json_bytes(view) + b"\n"
+                if len(meta_raw) > _MAX_REPO_VIEW_META_BYTES:
+                    raise ValueError("repository view metadata exceeds 2 MiB limit")
+                sha = canonical_sha256(view)
+                _write_exclusive_meta_fd(repo_fd, meta_name, meta_raw)
+                return sha
+            except BaseException:
+                # Never delete a tree whose metadata was already published.
+                try:
+                    os.lstat(meta_name, dir_fd=repo_fd)
+                except FileNotFoundError:
+                    with suppress(OSError):
+                        _rm_entry_fd(repo_fd, commit)
+                except OSError:
+                    pass
+                raise
+    finally:
+        os.close(repo_fd)
+
+
+def _freeze_repo_view_nonposix(run_dir: Path, workspace_dir: Path, commit: str, *, check_only: bool = False) -> str | None:
+    from ergora.agents import mcp
+
+    artifacts = run_dir / "artifacts"
+    repo_root = artifacts / "workspace-repo"
+    if check_only:
+        try:
+            repo_root.lstat()
+        except FileNotFoundError:
+            return None
+    else:
+        _ensure_safe_dir(artifacts)
+        _ensure_safe_dir(repo_root)
+    dest = repo_root / commit
+    meta_path = repo_root / f"{commit}.json"
+    with pinned_directory(repo_root), file_lock(repo_root / ".lock"):
+        try:
+            meta_path.lstat()
+            meta_exists = True
+        except FileNotFoundError:
+            meta_exists = False
+        if meta_exists:
+            raw = read_regular_bytes(meta_path, max_bytes=_MAX_REPO_VIEW_META_BYTES, reject_symlink_ancestors=True)
+            return _verify_meta_view(raw, commit, str(dest))
+        if check_only:
+            return None
+        _rm_entry_nonposix(dest)
+        try:
+            view = mcp.materialize_repo_view(workspace_dir, commit, dest)
+            if not isinstance(view, dict) or view.get("commit") != commit or view.get("root") != str(dest):
+                raise ValueError("Workspace repository snapshot metadata mismatch")
+            meta_raw = canonical_json_bytes(view) + b"\n"
+            if len(meta_raw) > _MAX_REPO_VIEW_META_BYTES:
+                raise ValueError("repository view metadata exceeds 2 MiB limit")
+            sha = canonical_sha256(view)
+            write_atomic_bytes(meta_path, meta_raw, mode=0o400, exclusive=True)
+            return sha
+        except BaseException:
+            try:
+                meta_path.lstat()
+            except FileNotFoundError:
+                with suppress(OSError):
+                    _rm_entry_nonposix(dest)
+            except OSError:
+                pass
+            raise
+
+
+def _freeze_repo_view_cli() -> None:
+    mode, run_dir, workspace_dir, commit = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]
+    if mode not in ("--check-only", "--materialize"):
+        raise ValueError("Invalid freeze helper mode")
+    if _HEX_HASH_RE.fullmatch(commit) is None:
+        raise ValueError("Invalid commit hash for workspace repository snapshot")
+    check_only = mode == "--check-only"
+    worker = _freeze_repo_view_posix if os.name == "posix" else _freeze_repo_view_nonposix
+    sha = worker(run_dir, workspace_dir, commit, check_only=check_only)
+    if sha is None:
+        sys.stdout.write("MISS")
+    else:
+        sys.stdout.write(f"HIT:{sha}")
+
+
+def _cleanup_repo_entry_cli() -> None:
+    repo_root, entry_name = Path(sys.argv[1]), sys.argv[2]
+    if _HEX_HASH_RE.fullmatch(entry_name) is None:
+        raise ValueError("Invalid cleanup commit entry name")
+    if os.name != "posix":
+        try:
+            repo_root.lstat()
+        except FileNotFoundError:
+            return
+        with pinned_directory(repo_root), file_lock(repo_root / ".lock"):
+            meta = repo_root / f"{entry_name}.json"
+            try:
+                meta.lstat()
+            except FileNotFoundError:
+                _rm_entry_nonposix(repo_root / entry_name)
+            else:
+                raise ValueError("Refusing to delete published repository snapshot")
+        return
+    try:
+        if repo_root.name == "workspace-repo" and repo_root.parent.name == "artifacts":
+            repo_fd = _open_repo_root_fd(repo_root.parent.parent, create=False)
+        else:
+            with pinned_directory(repo_root) as pinned_fd:
+                if pinned_fd is None:
+                    raise OSError("pinned directory descriptor unavailable")
+                repo_fd = os.dup(pinned_fd)
+    except FileNotFoundError:
+        return
+    try:
+        with _lock_repo_fd(repo_fd):
+            try:
+                os.lstat(f"{entry_name}.json", dir_fd=repo_fd)
+            except FileNotFoundError:
+                _rm_entry_fd(repo_fd, entry_name)
+            else:
+                raise ValueError("Refusing to delete published repository snapshot")
+    finally:
+        os.close(repo_fd)
+
+
+def _remove_uncommitted_repo_dir(
+    repo_root: Path,
+    dest: Path,
+    *,
+    deadline: float | None = None,
+    stop_requested: Callable[[], bool] | None = None,
+) -> None:
+    _check_capture_controls(deadline, stop_requested)
+    if dest.parent != repo_root:
+        return
+    if _HEX_HASH_RE.fullmatch(dest.name) is None:
+        raise ValueError("Refusing to clean up non-commit repository cache entry")
+    # Perform all lstat/lock/unlink checks inside the bounded fd-pinned subprocess so STOP/deadline
+    # cancels promptly, ancestor symlink swaps fail closed, and helper errors propagate.
+    ok, _, _, err = _run_bounded_repo_helper(
+        _CLEANUP_REPO_CLI_SNIPPET,
+        [str(repo_root), dest.name],
+        max_out_bytes=1024,
+        deadline=deadline,
+        stop_requested=stop_requested,
+    )
+    if not ok:
+        raise OSError(err or "failed to remove uncommitted repository snapshot directory")
+
+
+def _precheck_repo_tree(
+    workspace_dir: Path,
+    commit: str,
+    *,
+    deadline: float | None,
+    stop_requested: Callable[[], bool] | None,
+) -> str | None:
+    ok, tree_out, truncated, err = _run_git(
+        workspace_dir,
+        ["ls-tree", "-rlz", commit],
+        max_bytes=4 << 20,
+        deadline=deadline,
+        stop_requested=stop_requested,
+    )
+    if not ok:
+        return f"git ls-tree failed: {err}"[:256]
+    if truncated:
+        return "repository tree inventory exceeds bounded snapshot limit"
+    count = 0
+    total_bytes = 0
+    for entry in tree_out.split("\0"):
+        if not entry or "\t" not in entry:
+            continue
+        header, raw_name = entry.split("\t", 1)
+        parts = header.split()
+        if len(parts) < 4:
+            continue
+        mode, kind, _, raw_size = parts[0], parts[1], parts[2], parts[3]
+        if mode in ("100644", "100755") and kind == "blob" and ".git" not in raw_name.lower().split("/"):
+            count += 1
+            try:
+                total_bytes += int(raw_size)
+            except ValueError:
+                continue
+            if count > _MAX_REPO_VIEW_FILES or total_bytes > _MAX_REPO_VIEW_BYTES:
+                return f"repository exceeds read-only snapshot limit ({count} files, {total_bytes} bytes)"
+    return None
+
+
+def _drain_process_posix(
+    process: subprocess.Popen[bytes],
+    max_out_bytes: int,
+    step_deadline: float,
+    deadline: float | None,
+    stop_requested: Callable[[], bool] | None,
+) -> tuple[bytes, bytes, bool, str | None]:
+    assert process.stdout is not None and process.stderr is not None
+    out_fd, err_fd = process.stdout.fileno(), process.stderr.fileno()
+    os.set_blocking(out_fd, False)
+    os.set_blocking(err_fd, False)
+    sel = selectors.DefaultSelector()
+    sel.register(out_fd, selectors.EVENT_READ, "out")
+    sel.register(err_fd, selectors.EVENT_READ, "err")
+    out_buf, err_buf = bytearray(), bytearray()
+    truncated = False
+    io_err: str | None = None
+    drain_deadline: float | None = None
+    try:
+        while True:
+            _check_capture_controls(deadline, stop_requested)
+            now = time.monotonic()
+            exited = process.poll() is not None
+            if exited and drain_deadline is None:
+                drain_deadline = min(now + _READER_JOIN_TIMEOUT, step_deadline)
+            if not exited and now >= step_deadline:
+                _kill_git_proc(process)
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    process.wait(timeout=_READER_JOIN_TIMEOUT)
+                _check_capture_controls(deadline, stop_requested)
+                msg = f"repository snapshot timed out ({io_err})" if io_err else "repository snapshot timed out"
+                return bytes(out_buf), bytes(err_buf), truncated, msg
+            if exited and not sel.get_map():
+                break
+            if exited and drain_deadline is not None and now >= drain_deadline:
+                _kill_git_proc(process)
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    process.wait(timeout=_READER_JOIN_TIMEOUT)
+                _check_capture_controls(deadline, stop_requested)
+                msg = f"repository snapshot reader timed out ({io_err})" if io_err else "repository snapshot reader timed out"
+                return bytes(out_buf), bytes(err_buf), truncated, msg
+            wait_cap = min(step_deadline, drain_deadline) if drain_deadline is not None else step_deadline
+            timeout = max(0.0, min(0.05, wait_cap - now))
+            if not sel.get_map():
+                with suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=timeout)
+                continue
+            for key, _ in sel.select(timeout=timeout):
+                try:
+                    chunk = os.read(key.fd, 65536)
+                except (BlockingIOError, InterruptedError):
+                    continue
+                except OSError as exc:
+                    sel.unregister(key.fd)
+                    if io_err is None:
+                        io_err = f"repository snapshot pipe read error: {exc}"[:256]
+                    continue
+                if not chunk:
+                    sel.unregister(key.fd)
+                    continue
+                if key.data == "out":
+                    if len(out_buf) + len(chunk) > max_out_bytes:
+                        out_buf.extend(chunk[: max(0, max_out_bytes - len(out_buf))])
+                        truncated = True
+                        _kill_git_proc(process)
+                        return bytes(out_buf), bytes(err_buf), True, io_err
+                    out_buf.extend(chunk)
+                elif len(err_buf) < 8192:
+                    err_buf.extend(chunk[: 8192 - len(err_buf)])
+    finally:
+        sel.close()
+        with suppress(OSError):
+            process.stdout.close()
+        with suppress(OSError):
+            process.stderr.close()
+    return bytes(out_buf), bytes(err_buf), truncated, io_err
+
+
+_WINDOWS_GATE_BOOTSTRAP = (
+    "import sys\n"
+    "if sys.stdin.read(1) != '1':\n"
+    "    raise SystemExit(1)\n"
+    "import_root = sys.argv.pop(1)\n"
+    "import site\n"
+    "site.main()\n"
+    "sys.path.insert(0, import_root)\n"
+    "code = sys.argv.pop(1)\n"
+    "exec(compile(code, '<ergora-repo-helper>', 'exec'), {'__name__': '__main__'})\n"
+)
+
+
+def _capture_drain(
+    stream: Any,
+    limit: int,
+    process: subprocess.Popen[bytes],
+    out_slot: list[tuple[bytes, bool]],
+    err_slot: list[str],
+    *,
+    kill_on_limit: bool,
+) -> None:
+    try:
+        out_slot.append(_drain_bounded(stream, limit, process, kill_on_limit=kill_on_limit))
+    except BaseException as exc:
+        err_slot.append(f"{type(exc).__name__}: {exc}"[:256])
+
+
+def _run_bounded_repo_helper_windows(
+    snippet: str,
+    args: list[str],
+    env: dict[str, str],
+    *,
+    max_out_bytes: int,
+    step_deadline: float,
+    deadline: float | None,
+    stop_requested: Callable[[], bool] | None,
+) -> tuple[bool, bytes, bool, str]:
+    """Windows Job-owned, -I -S stdin-gated bounded PIPE helper runner (zero pre-Job imports)."""
+    from contextlib import nullcontext
+
+    if sys.platform == "win32":
+        from ergora.runtime import windows_job
+
+        job_ctx: Any = windows_job.Job()
+    else:
+        job_ctx = nullcontext(None)
+    # -I ignores all PYTHON* env vars (PYTHONWARNINGS/PYTHONPATH/etc.) and -S suppresses site hooks
+    # until the parent assigns the Windows Job and releases the stdin gate.
+    cmd = [sys.executable, "-I", "-S", "-c", _WINDOWS_GATE_BOOTSTRAP, str(IMPORT_ROOT), snippet, *args]
+    out_res: list[tuple[bytes, bool]] = []
+    err_res: list[tuple[bytes, bool]] = []
+    drain_errors: list[str] = []
+    timed_out = False
+    reader_timed_out = False
+    returncode: int | None = None
+    process: subprocess.Popen[bytes] | None = None
+    t_out: threading.Thread | None = None
+    t_err: threading.Thread | None = None
+    started_threads: list[threading.Thread] = []
+    try:
+        with job_ctx as job:
+            process = subprocess.Popen(
+                cmd,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            assert process.stdin is not None and process.stdout is not None and process.stderr is not None
+            try:
+                # Assign to Windows Job BEFORE releasing the stdin gate so zero descendants escape.
+                if job is not None:
+                    job.assign(process.pid)
+                t_out = threading.Thread(
+                    target=_capture_drain,
+                    args=(process.stdout, max_out_bytes, process, out_res, drain_errors),
+                    kwargs={"kill_on_limit": True},
+                    daemon=True,
+                )
+                t_err = threading.Thread(
+                    target=_capture_drain,
+                    args=(process.stderr, _MAX_HELPER_ERR_BYTES, process, err_res, drain_errors),
+                    kwargs={"kill_on_limit": True},
+                    daemon=True,
+                )
+                t_out.start()
+                started_threads.append(t_out)
+                t_err.start()
+                started_threads.append(t_err)
+                with suppress(OSError):
+                    process.stdin.write(b"1")
+                    process.stdin.close()
+                while process.poll() is None:
+                    _check_capture_controls(deadline, stop_requested)
+                    remaining_step = step_deadline - time.monotonic()
+                    if remaining_step <= 0.0:
+                        timed_out = True
+                        _kill_git_proc(process)
+                        break
+                    with suppress(subprocess.TimeoutExpired):
+                        process.wait(timeout=min(0.05, remaining_step))
+                if not timed_out and time.monotonic() >= step_deadline:
+                    timed_out = True
+                join_deadline = min(time.monotonic() + _READER_JOIN_TIMEOUT, step_deadline)
+                while (t_out.is_alive() or t_err.is_alive()) and time.monotonic() < join_deadline:
+                    _check_capture_controls(deadline, stop_requested)
+                    t_out.join(timeout=0.05)
+                    t_err.join(timeout=0.05)
+                if t_out.is_alive() or t_err.is_alive():
+                    reader_timed_out = True
+                elif not timed_out and time.monotonic() >= step_deadline:
+                    timed_out = True
+            except BaseException:
+                _kill_git_proc(process)
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    process.wait(timeout=_READER_JOIN_TIMEOUT)
+                raise
+            finally:
+                with suppress(OSError):
+                    process.stdin.close()
+                if process.poll() is None:
+                    _kill_git_proc(process)
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    process.wait(timeout=_READER_JOIN_TIMEOUT)
+                returncode = process.returncode
+    finally:
+        # Job.__exit__ terminates the entire tree and closes inherited pipe writers, unblocking readers cleanly.
+        for thread in started_threads:
+            thread.join(timeout=_READER_JOIN_TIMEOUT)
+        if process is not None:
+            if process.stdout is not None and (t_out is None or not t_out.is_alive()):
+                with suppress(OSError):
+                    process.stdout.close()
+            if process.stderr is not None and (t_err is None or not t_err.is_alive()):
+                with suppress(OSError):
+                    process.stderr.close()
+    _check_capture_controls(deadline, stop_requested)
+    raw_out, truncated = out_res[0] if out_res else (b"", False)
+    raw_err, err_truncated = err_res[0] if err_res else (b"", False)
+    if timed_out:
+        return False, b"", truncated, "repository snapshot timed out"
+    if reader_timed_out:
+        return False, b"", truncated, "repository snapshot reader timed out"
+    if drain_errors or len(out_res) != 1 or len(err_res) != 1:
+        detail_err = drain_errors[0] if drain_errors else "incomplete pipe drain"
+        return False, b"", truncated, f"repository snapshot pipe reader failed: {detail_err}"[:256]
+    if err_truncated:
+        return False, b"", truncated, "repository snapshot stderr exceeds limit"
+    if truncated:
+        return False, b"", True, "repository view metadata exceeds 2 MiB limit"
+    if returncode != 0:
+        detail = raw_err.decode("utf-8", errors="replace").strip().splitlines()
+        return False, b"", False, (detail[-1] if detail else f"snapshot exited {returncode}")[:256]
+    return True, raw_out, False, ""
+
+
+def _run_bounded_repo_helper(
+    snippet: str,
+    args: list[str],
+    *,
+    max_out_bytes: int,
+    deadline: float | None,
+    stop_requested: Callable[[], bool] | None,
+) -> tuple[bool, bytes, bool, str]:
+    _check_capture_controls(deadline, stop_requested)
+    env = dict(os.environ)
+    existing_pp = env.get("PYTHONPATH", "")
+    root_str = str(IMPORT_ROOT)
+    env["PYTHONPATH"] = f"{root_str}{os.pathsep}{existing_pp}" if existing_pp else root_str
+    step_deadline = time.monotonic() + _REPO_VIEW_TIMEOUT_SECONDS
+    if deadline is not None:
+        step_deadline = min(step_deadline, deadline)
+    if os.name != "posix":
+        return _run_bounded_repo_helper_windows(
+            snippet, args, env, max_out_bytes=max_out_bytes, step_deadline=step_deadline,
+            deadline=deadline, stop_requested=stop_requested,
+        )
+    cmd = [sys.executable, "-c", snippet, *args]
+    process: subprocess.Popen[bytes] = subprocess.Popen(
+        cmd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    assert process.stdout is not None and process.stderr is not None
+    try:
+        raw_out, raw_err, truncated, drain_err = _drain_process_posix(
+            process, max_out_bytes, step_deadline, deadline, stop_requested,
+        )
+    except BaseException:
+        _kill_git_proc(process)
+        with suppress(OSError, subprocess.TimeoutExpired):
+            process.wait(timeout=_READER_JOIN_TIMEOUT)
+        raise
+    finally:
+        if process.poll() is None:
+            _kill_git_proc(process)
+        with suppress(OSError, subprocess.TimeoutExpired):
+            process.wait(timeout=_READER_JOIN_TIMEOUT)
+    _check_capture_controls(deadline, stop_requested)
+    if drain_err is not None:
+        return False, b"", truncated, drain_err
+    if truncated:
+        return False, b"", True, "repository view metadata exceeds 2 MiB limit"
+    if process.returncode != 0:
+        detail = raw_err.decode("utf-8", errors="replace").strip().splitlines()
+        return False, b"", False, (detail[-1] if detail else f"snapshot exited {process.returncode}")[:256]
+    return True, raw_out, False, ""
+
+
+def _parse_freeze_helper_output(raw_out: bytes) -> tuple[str | None, bool]:
+    try:
+        text = raw_out.decode("ascii").strip()
+    except UnicodeDecodeError:
+        return None, False
+    if text == "MISS":
+        return None, True
+    if text.startswith("HIT:"):
+        sha = text[4:]
+        if _SHA256_RE.fullmatch(sha) is not None:
+            return sha, False
+    return None, False
+
+
 def _freeze_workspace_repo_view(
     run_dir: Path,
     workspace_dir: Path,
     commit: str | None,
+    *,
+    deadline: float | None = None,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> tuple[dict[str, str] | None, str | None]:
-    """Materialize a deduplicated read-only Git repo view at commit for downstream reviewers."""
+    """Materialize or verify a locked, deduplicated read-only Git repo view at commit."""
+    _check_capture_controls(deadline, stop_requested)
     if not isinstance(commit, str) or _HEX_HASH_RE.fullmatch(commit) is None:
         return None, None
-    artifacts = run_dir / "artifacts"
-    _ensure_safe_dir(artifacts)
-    repo_root = artifacts / "workspace-repo"
-    _ensure_safe_dir(repo_root)
-    meta_path = repo_root / f"{commit}.json"
-    dest = repo_root / commit
-    if meta_path.exists():
-        try:
-            existing = parse_json(
-                read_regular_bytes(meta_path, max_bytes=2 << 20, reject_symlink_ancestors=True).decode("utf-8"),
-                "Workspace repository view",
-            )
-            if isinstance(existing, dict) and existing.get("commit") == commit and existing.get("root") == str(dest):
-                task_mcp.verify_repo_materialization(existing)
-                return {"commit": commit, "sha256": canonical_sha256(existing)}, None
-        except (OSError, ValueError):
-            pass
     try:
-        view = task_mcp.materialize_repo_view(workspace_dir, commit, dest)
-        write_immutable_record(meta_path, view)
+        # Step 1: Verify any already-published snapshot independently of live workspace health or
+        # materialization margin so sealed cache hits remain available under tight deadlines.
+        ok, raw_out, _, err = _run_bounded_repo_helper(
+            _FREEZE_REPO_CLI_SNIPPET,
+            ["--check-only", str(run_dir), str(workspace_dir), commit],
+            max_out_bytes=128,
+            deadline=deadline,
+            stop_requested=stop_requested,
+        )
+        if not ok:
+            return None, err or "existing repository snapshot failed verification"
+        sha, is_miss = _parse_freeze_helper_output(raw_out)
+        if sha is not None:
+            return {"commit": commit, "sha256": sha}, None
+        if not is_miss:
+            return None, "repository snapshot verification returned malformed output"
+
+        # Step 2 (cache miss only): precheck live tree size, verify remaining wall margin, materialize.
+        precheck_err = _precheck_repo_tree(workspace_dir, commit, deadline=deadline, stop_requested=stop_requested)
+        if precheck_err is not None:
+            _check_capture_controls(deadline, stop_requested)
+            return None, precheck_err
+        _check_capture_controls(deadline, stop_requested)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise CaptureTimeoutError("Wall budget expired before read-only repository snapshot")
+            if remaining <= 2.0:
+                return None, "insufficient remaining wall deadline for read-only repository snapshot"
+        ok, raw_out, _, err = _run_bounded_repo_helper(
+            _FREEZE_REPO_CLI_SNIPPET,
+            ["--materialize", str(run_dir), str(workspace_dir), commit],
+            max_out_bytes=128,
+            deadline=deadline,
+            stop_requested=stop_requested,
+        )
+        if not ok:
+            cleanup_err: str | None = None
+            if err and "timed out" in err:
+                repo_root = run_dir / "artifacts" / "workspace-repo"
+                try:
+                    _remove_uncommitted_repo_dir(
+                        repo_root, repo_root / commit, deadline=deadline, stop_requested=stop_requested,
+                    )
+                except (OSError, ValueError) as exc:
+                    cleanup_err = str(exc)[:128]
+            _check_capture_controls(deadline, stop_requested)
+            base_err = err or "repository snapshot failed"
+            return None, f"{base_err[:160]}; cleanup: {cleanup_err[:80]}"[:256] if cleanup_err else base_err
+        sha, _ = _parse_freeze_helper_output(raw_out)
+        if sha is not None:
+            return {"commit": commit, "sha256": sha}, None
+        return None, "repository snapshot returned malformed output"
+    except (CaptureStoppedError, CaptureTimeoutError):
+        raise
     except (OSError, ValueError) as error:
+        _check_capture_controls(deadline, stop_requested)
         return None, str(error)[:256]
-    return {"commit": view["commit"], "sha256": canonical_sha256(view)}, None
 
 
 def capture_round_evidence(
@@ -863,7 +1681,9 @@ def capture_round_evidence(
     )
     receipt["captured_evidence_files"] = inventory
     _check_capture_controls(request.deadline, request.stop_requested)
-    ws_repo_view, ws_repo_skipped = _freeze_workspace_repo_view(run_dir, resolved_ws, end_head)
+    ws_repo_view, ws_repo_skipped = _freeze_workspace_repo_view(
+        run_dir, resolved_ws, end_head, deadline=request.deadline, stop_requested=request.stop_requested,
+    )
     if ws_repo_view is not None:
         receipt["workspace_repo_view"] = ws_repo_view
     elif ws_repo_skipped is not None:
@@ -1046,4 +1866,12 @@ def render_workspace_receipt_lines(receipt: dict[str, Any]) -> list[str]:
         f"    Full Diff & Raw Evidence Artifact (read/grep via task-mcp): "
         f"uri={receipt['artifact_uri']} bytes={receipt['artifact_size']} sha256={receipt['artifact_sha256']}"
     )
+    if isinstance(receipt.get("workspace_repo_view"), dict):
+        rv = receipt["workspace_repo_view"]
+        lines.append(
+            f"    Frozen Candidate Repo View (read/grep via task-mcp repo/): "
+            f"commit={rv.get('commit')} sha256={rv.get('sha256')}"
+        )
+    elif receipt.get("workspace_repo_view_skipped"):
+        lines.append(f"    Frozen Candidate Repo View: UNAVAILABLE ({receipt['workspace_repo_view_skipped']})")
     return lines
