@@ -2019,11 +2019,27 @@ print(json.dumps({"structured_output": {"summary": "Approved", "decision": "appr
     finally:
         proc.kill()
         proc.wait(timeout=30)
-        release_file.touch()
-    deadline = time.monotonic() + 30.0
-    while not finishes_file.exists() and time.monotonic() < deadline:
-        time.sleep(0.025)
-    assert finishes_file.exists()
+        if sys.platform != "linux":
+            release_file.touch()
+    if sys.platform == "linux":
+        # Per-attempt Linux subreaper installs PR_SET_PDEATHSIG(SIGTERM) so
+        # SIGKILLing the parent CLI cleans up the orphaned leaf instead of leaking it.
+        orphan_pid = int(starts_file.read_text(encoding="utf-8").splitlines()[0])
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(orphan_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.025)
+        with pytest.raises(ProcessLookupError):
+            os.kill(orphan_pid, 0)
+        assert not finishes_file.exists()
+    else:
+        deadline = time.monotonic() + 30.0
+        while not finishes_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.025)
+        assert finishes_file.exists()
     pre_rec = engine.inspect_run(state, run_rec["run_id"])
     assert pre_rec["node_states"]["root/flow/map"]["status"] == "dispatched"
     orig_agent_run_id = pre_rec["node_states"]["root/flow/map"]["last_run_id"]
@@ -7804,6 +7820,7 @@ def test_autopilot_rejects_continue_after_failure_before_publication(tmp_path):
 def test_repo_view_packet_head_config_and_cli(tmp_path, capsys):
     from fixtures.review_support import make_packet_source, packet_git
 
+    from ergora.agents import mcp as task_mcp
     from ergora.development.review import packets
 
     repo, anchor, options = make_packet_source(tmp_path)
@@ -7825,15 +7842,34 @@ def test_repo_view_packet_head_config_and_cli(tmp_path, capsys):
     assert "requires --review-packet" in capsys.readouterr().err
     assert cli.main([*args, "--review-packet", str(directory)]) == 0
     cli_run = json.loads(capsys.readouterr().out)
-    for admitted, paths in ((run, ["caller.py"]), (cli_run, None)):
+    for idx, (admitted, paths) in enumerate(((run, ["caller.py"]), (cli_run, None))):
         frozen = admitted["initial_context"]["repo_view"]
         assert frozen["commit"] == admitted["config"]["inputs"]["repo_view"]["commit"] == options["head"]
         root = _store.run_dir(state, admitted["run_id"])
         descriptor = json.loads((root / "artifacts/repo-view.json").read_bytes())
         assert descriptor["paths"] == paths
-        assert (root / "artifacts/repo/caller.py").read_bytes() == packet_git(repo, "show", f"{options['head']}:caller.py")
-    cli_view = _store.run_dir(state, cli_run["run_id"]) / "artifacts/repo/src/train.py"
-    assert cli_view.read_bytes() == packet_git(repo, "show", f"{options['head']}:src/train.py") != (repo / "src/train.py").read_bytes()
+        assert descriptor["mode"] == "git-objects"
+        assert not (root / "artifacts/repo/caller.py").exists()
+        task_mcp.verify_repo_materialization(descriptor, check_git=True)
+        leaf_in = tmp_path / f"rv-{idx}.input"
+        workflow_definitions.prepare_input_from_manifest(
+            root / "manifest", admitted["leaves"][0]["path"], b"Review", leaf_in, 65_536,
+        )
+        scope_file = tmp_path / f"rv-{idx}.scope.json"
+        frozen_scope = task_mcp.freeze(
+            workflow_definitions.inspect_input(leaf_in, material=True),
+            f"{idx + 1}" * 32,
+            scope_file,
+            repo_view=descriptor,
+        )
+        with task_mcp.ResourceView.load(scope_file, frozen_scope["sha256"]) as mounted:
+            assert mounted.read("repo/caller.py")["content"].encode() == packet_git(repo, "show", f"{options['head']}:caller.py")
+            if paths is None:
+                assert (
+                    mounted.read("repo/src/train.py")["content"].encode()
+                    == packet_git(repo, "show", f"{options['head']}:src/train.py")
+                    != (repo / "src/train.py").read_bytes()
+                )
     profiles.save_profile(state, "review", config)
     assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", "--profile", "review",
                      "--repo-view", anchor, "--no-advance"]) == 0
@@ -7984,7 +8020,7 @@ def test_dev_loop_with_rca_leaf_skills_budget_revision_and_diagnosis_only(tmp_pa
     )
     assert external is not None and artifact["uri"] in external
     assert repo_view is not None and repo_view["commit"] == _workspace.git_head(repo)
-    assert {"untouched.py", "buggy.py"}.issubset(repo_view["files"])
+    assert repo_view["mode"] == "git-objects"
     review_in = tmp_path / "debug-review.input"
     workflow_definitions.prepare_input_from_manifest(
         run_dir / "manifest", reviewer_leaf["path"], b"Audit debug fix", review_in, 65_536,
@@ -7998,6 +8034,7 @@ def test_dev_loop_with_rca_leaf_skills_budget_revision_and_diagnosis_only(tmp_pa
         repo_view=repo_view,
     )
     view = task_mcp.ResourceView.load(scope_path, frozen["sha256"])
+    assert {"repo/untouched.py", "repo/buggy.py"}.issubset(view.repo_files)
     assert any(hit["uri"] == "repo/untouched.py" for hit in view.grep("CANONICAL_OWNER")["hits"])
     assert view.grep("[DEBUG-")["hits"] == []
 
@@ -8550,7 +8587,7 @@ def test_dev_loop_workspace_cycle_auto_revises_and_freezes_untouched_repo_view(t
     external, repo_view = _store.leaf_read_grants(run_dir, run, review_leaf, extra_grants=(None, [artifact]), verify=True)
     assert external is not None and artifact["uri"] in external
     assert repo_view is not None and repo_view["commit"] == _workspace.git_head(repo)
-    assert {"pricing.py", "checkout.py"}.issubset(repo_view["files"])
+    assert repo_view["mode"] == "git-objects"
     review_input_dir = tmp_path / "review.input"
     workflow_definitions.prepare_input_from_manifest(
         run_dir / "manifest", review_leaf["path"], b"Audit dev-loop commit", review_input_dir, 65_536,
@@ -8559,4 +8596,5 @@ def test_dev_loop_workspace_cycle_auto_revises_and_freezes_untouched_repo_view(t
     scope_path = tmp_path / "review.scope.json"
     frozen = task_mcp.freeze(review_input, "4" * 32, scope_path, external_artifacts=external, repo_view=repo_view)
     view = task_mcp.ResourceView.load(scope_path, frozen["sha256"])
+    assert {"repo/pricing.py", "repo/checkout.py"}.issubset(view.repo_files)
     assert any(hit["uri"] == "repo/pricing.py" for hit in view.grep("normalize_currency")["hits"])

@@ -434,7 +434,7 @@ def test_antigravity_task_mcp_leaf_reads_frozen_attachments_under_landlock(
     monkeypatch.setattr(landlock, "build_policy", with_interpreter)
     fake = tmp_path / "agy"
     fake.write_text(f"""#!{sys.executable}
-import asyncio, base64, hashlib, json, sys
+import asyncio, base64, hashlib, json, os, sys
 from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -451,14 +451,23 @@ async def run():
     cfg = Path.home() / ".gemini/config"
     server = json.loads((cfg / "mcp_config.json").read_bytes())["mcpServers"]["ergora_task"]
     scope, _, audit = server["args"][-3:]
-    for path, mode in [(Path({str(decoy)!r}), "rb"), (Path(scope), "ab"),
-                       (Path(audit).with_suffix(".other"), "xb"), (cfg / "hooks.json", "ab")]:
+    scope_doc = json.loads(Path(scope).read_bytes())
+    blocked = [(Path({str(decoy)!r}), "rb"), (Path(scope), "ab"),
+               (Path(audit).with_suffix(".other"), "xb"), (cfg / "hooks.json", "ab")]
+    if {shared!r}:
+        # Raw .git/config must be denied by Landlock while host-proxy reads succeed.
+        blocked.append((Path(scope_doc["repo_view"]["git_dir"]) / "config", "rb"))
+    for path, mode in blocked:
         try:
             with path.open(mode):
                 raise AssertionError(f"Unexpected filesystem grant: {{path}}")
         except PermissionError:
             pass
-    params = StdioServerParameters(command=server["command"], args=server["args"])
+    params = StdioServerParameters(
+        command=server["command"],
+        args=server["args"],
+        env={{**os.environ, **(server.get("env") or {{}})}},
+    )
     async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
         await session.initialize()
         assert sorted(item.name for item in (await session.list_tools()).tools) == {expected_tools!r}
@@ -2030,7 +2039,9 @@ def test_frozen_repository_pages_search_limits_and_tampering(scoped, mounted_res
     assert [row["uri"] for row in view.list("repo", listing["next_offset"])["files"]] == ["repo/notes"]
     assert view.read("repo/app", 65535)["content"] == "Match MATCH"
     assert view.read("repo/notes")["content"] == "match" * 150
-    assert set(repo["files"]) == {"app", "notes"}
+    assert set(view.repo_files) == {"repo/app", "repo/notes"}
+    assert repo["mode"] == "git-objects"
+    assert [p.name for p in Path(repo["root"]).iterdir()] == [task_mcp.repo_manifest_path(repo).name]
     for bad in ("repo/link", "repo/nested", "repo/.git/config", "repo/../notes", repo["root"] + "/app"):
         with pytest.raises(ValueError):
             view.read(bad)
@@ -2047,18 +2058,24 @@ def test_frozen_repository_pages_search_limits_and_tampering(scoped, mounted_res
     for invalid in ({"max_hits": 101}, {"max_scan_bytes": (8 << 20) + 1}, {"cursor": -1}):
         with pytest.raises(ValueError):
             view.grep("match", **invalid)
+    view.close()
+    # Legacy sealed-files descriptors remain readable and still detect on-disk blob tampering.
+    sealed = task_mcp.materialize_sealed_repo_view(Path(repo["repository"]), repo["commit"], tmp_path / "sealed-snap")
+    assert set(sealed["files"]) == {"app", "notes"}
     with pytest.raises(ValueError):
         task_mcp.freeze(prepared, "c" * 32, tmp_path / "bad.scope.json", repo_view={
-            **repo, "files": {".Git/config": repo["files"]["app"]}})
-    source = Path(repo["root"]) / "app"
+            **sealed, "files": {".Git/config": sealed["files"]["app"]}})
+    sealed_scope = task_mcp.freeze(prepared, "d" * 32, tmp_path / "sealed.scope.json", repo_view=sealed)
+    sealed_view = task_mcp.ResourceView.load(Path(sealed_scope["path"]), sealed_scope["sha256"])
+    source = Path(sealed["root"]) / "app"
     source.chmod(0o600)
     with source.open("r+b") as stream:
         stream.write(b"y")
     source.chmod(0o400)
     with pytest.raises(ValueError, match="block changed"):
-        view.grep("y")
+        sealed_view.grep("y")
     with pytest.raises(ValueError, match="identity"):
-        task_mcp.ResourceView.load(Path(scope["path"]), scope["sha256"])
+        task_mcp.ResourceView.load(Path(sealed_scope["path"]), sealed_scope["sha256"])
 
 
 def test_materialized_repo_selection_and_origin(scoped, mounted_resources, tmp_path):
@@ -2069,20 +2086,25 @@ def test_materialized_repo_selection_and_origin(scoped, mounted_resources, tmp_p
     repository = Path(original["repository"])
     historical = subprocess.check_output(["git", "-C", str(repository), "rev-parse", "HEAD^"]).decode().strip()
     view = task_mcp.materialize_repo_view(repository, historical, tmp_path / "selected", paths=["notes"])
-    assert view["files"].keys() == {"notes"} and view["commit"] == historical
+    assert view["mode"] == "git-objects" and view["paths"] == ["notes"] and view["commit"] == historical
+    selected_scope = task_mcp.freeze(prepared, "e" * 32, tmp_path / "selected.scope.json", repo_view=view)
+    with task_mcp.ResourceView.load(Path(selected_scope["path"]), selected_scope["sha256"]) as mounted:
+        assert set(mounted.repo_files) == {"repo/notes"}
     agent_runs.check_input(state, "demo", Path(prepared["path"]), repo_view=view)
-    for changed in ({"commit": original["commit"]}, {"files": {}}, {"overlay_sha256": "e" * 64}, {"paths": []}):
+    for changed in ({"commit": original["commit"]}, {"tree_sha": "0" * 40}, {"overlay_sha256": "e" * 64}, {"paths": []}):
         with pytest.raises(ValueError):
             agent_runs.check_input(state, "demo", Path(prepared["path"]), repo_view={**view, **changed})
     with pytest.raises(ValueError, match="no ordinary files"):
         task_mcp.materialize_repo_view(repository, historical, tmp_path / "absent", paths=["notes", "absent"])
     empty = task_mcp.materialize_repo_view(repository, historical, tmp_path / "empty", paths=[])
-    assert empty["files"] == {}
+    empty_scope = task_mcp.freeze(prepared, "f" * 32, tmp_path / "empty.scope.json", repo_view=empty)
+    with task_mcp.ResourceView.load(Path(empty_scope["path"]), empty_scope["sha256"]) as empty_view:
+        assert empty_view.repo_files == {}
     # Even a self-consistent local manifest must match the registered Git objects on admission.
     root = tmp_path / "unverified"
     root.mkdir()
     record = {k: v for k, v in view.items() if k != "materialization_sha256"}
-    record.update(root=str(root), files=original["files"])
+    record.update(root=str(root), tree_sha=original["tree_sha"])
     fabricated = {**record, "materialization_sha256": canonical_sha256(record)}
     marker = task_mcp.repo_manifest_path(fabricated)
     marker.write_bytes(canonical_json_bytes(record))
@@ -2105,7 +2127,9 @@ def test_repository_publication_stays_in_pinned_parent(mounted_resources, tmp_pa
     with pytest.raises(ValueError, match="changed during publication"):
         task_mcp.materialize_repo_view(Path(view["repository"]), view["commit"], parent / "snapshot", paths=["app"])
     assert not (parent / "snapshot").exists()
-    assert (renamed / "snapshot/app").is_file()
+    published_files = list((renamed / "snapshot").iterdir())
+    assert len(published_files) == 1 and published_files[0].name.startswith(".ergora-view-")
+    assert not (renamed / "snapshot/app").exists()
 
 
 def test_audit_limit_retains_capacity_and_close(tmp_path):
@@ -2259,9 +2283,21 @@ def test_native_adapters_select_exact_frozen_operations(scoped, mounted_resource
             for tool in ("query", "grep"):
                 assert ("mcp_ergora_task_" + tool in hook) == (tool in expected)
             if repository:
-                assert str(Path(repo["root"]) / "app") in policy["readonly_paths"]
+                assert str(task_mcp.repo_manifest_path(repo)) in policy["readonly_paths"]
+                assert repo["git_dir"] not in policy["readonly_paths"]
+                assert repo["repository"] not in policy["readonly_paths"]
+                sock_path = Path(registry["env"][task_mcp.GIT_STORE_SOCKET_ENV])
+                assert sock_path.parent == Path(policy["workspace"]) / "git-proxy"
+                assert (sock_path.parent.stat().st_mode & 0o777) == 0o700
+                assert (sock_path.stat().st_mode & 0o777) == 0o600
             if external:
-                assert registry["env"] == {"TMPDIR": str(Path(policy["workspace"]) / "tmp")}
+                expected_env = {"TMPDIR": str(Path(policy["workspace"]) / "tmp")}
+                if repository:
+                    expected_env[task_mcp.GIT_STORE_SOCKET_ENV] = str(Path(policy["workspace"]) / "git-proxy" / "git-repo.sock")
+                    assert task_mcp.GIT_STORE_AUTH_ENV in registry["env"]
+                    assert len(registry["env"][task_mcp.GIT_STORE_AUTH_ENV]) == 64
+                    expected_env[task_mcp.GIT_STORE_AUTH_ENV] = registry["env"][task_mcp.GIT_STORE_AUTH_ENV]
+                assert registry["env"] == expected_env
                 assert str(tmp_path / "resources/events") in policy["readonly_paths"]
                 assert str(tmp_path / ("b" * 32 + ".queries")) in policy["writable_paths"]
                 assert str(tmp_path) not in policy["writable_paths"]
@@ -5115,3 +5151,1905 @@ def test_wave19a_audit_edge_cases_empty_reopen_utf8_bounds_and_external_blocks(s
         assert ext_view.read("external/ten_million_one.txt", start_line=1, end_line=2)["content"] == "row1\nrow2\n"
         with pytest.raises(ValueError, match="10 MiB"):
             ext_view.read("external/over_10mib.txt", start_line=1)
+
+
+
+def test_git_objects_repo_view_lifts_4096_file_limit_with_compact_scope_and_fast_grep(scoped, tmp_path):
+    _, prepared, _ = scoped
+    repo = tmp_path / "monorepo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    stream_lines = [
+        "commit refs/heads/main",
+        "committer Tester <test@example.org> 1700000000 +0000",
+        "data 4",
+        "init",
+    ]
+    total_files = 5000
+    for idx in range(total_files):
+        body = f"line1_{idx}\nNEEDLE_AT_END\n" if idx == total_files - 1 else f"filler line {idx}\n"
+        encoded = body.encode("utf-8")
+        rel = f"dir_{idx // 100:02d}/file_{idx:04d}.txt"
+        stream_lines.append(f"M 100644 inline {rel}")
+        stream_lines.append(f"data {len(encoded)}")
+        stream_lines.append(body.rstrip("\n"))
+    stream_lines.append("")
+    payload = ("\n".join(stream_lines) + "\n").encode("utf-8")
+    subprocess.run(["git", "-C", str(repo), "fast-import", "--quiet"], input=payload, check=True)
+    commit = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "refs/heads/main"]).decode().strip()
+
+    snap = tmp_path / "mono-snap"
+    descriptor = task_mcp.materialize_repo_view(repo, commit, snap)
+    assert descriptor["mode"] == "git-objects"
+    assert len(json.dumps(descriptor).encode("utf-8")) < 1024
+    assert [p.name for p in snap.iterdir()] == [task_mcp.repo_manifest_path(descriptor).name]
+
+    scope = task_mcp.freeze(prepared, "1" * 32, tmp_path / "mono.scope.json", repo_view=descriptor)
+    with task_mcp.ResourceView.load(Path(scope["path"]), scope["sha256"]) as view:
+        assert len(view.repo_files) == total_files
+        first_page = view.list("repo", max_entries=10)
+        assert len(first_page["files"]) == 10 and first_page["next_offset"] == 10
+        target_uri = "repo/dir_49/file_4999.txt"
+        read_page = view.read(target_uri, start_line=1, end_line=2)
+        assert read_page["content"] == "line1_4999\nNEEDLE_AT_END\n"
+        assert read_page["sha256"] == hashlib.sha256(b"line1_4999\nNEEDLE_AT_END\n").hexdigest()
+        hits = []
+        cursor: int | None = 0
+        pages = 0
+        while cursor is not None:
+            grep_page = view.grep("NEEDLE_AT_END", cursor=cursor)
+            pages += 1
+            hits.extend(grep_page["hits"])
+            assert grep_page["next_cursor"] is None or grep_page["next_cursor"] > cursor
+            cursor = grep_page["next_cursor"]
+        assert pages > 1
+        assert len(hits) == 1
+        assert hits[0]["uri"] == target_uri
+        assert hits[0]["line"] == 2
+        assert "NEEDLE_AT_END" in hits[0]["preview"]
+        assert view._git_store is not None
+        store = view._git_store
+    assert store._proc_box[0] is None
+
+
+def test_git_objects_overlay_aware_grep_and_multiline_fallback(scoped, tmp_path):
+    _, prepared, _ = scoped
+    repo = tmp_path / "overlay-repo"
+    repo.mkdir()
+    git = ["git", "-C", str(repo), "-c", "user.email=t@e", "-c", "user.name=T", "-c", "commit.gpgsign=false"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    (repo / "keep.py").write_text("STALE_TOKEN\nline1\nline2\n", encoding="utf-8")
+    (repo / "override.py").write_text("STALE_TOKEN\nold\n", encoding="utf-8")
+    subprocess.run([*git, "add", "keep.py", "override.py"], check=True)
+    subprocess.run([*git, "commit", "-qm", "base"], check=True)
+    commit = subprocess.check_output([*git, "rev-parse", "HEAD"]).decode().strip()
+
+    override_blob = subprocess.check_output(
+        [*git, "hash-object", "-w", "--stdin"], input=b"FRESH_OVERLAY_TOKEN\nupdated\n",
+    ).decode().strip()
+    added_blob = subprocess.check_output(
+        [*git, "hash-object", "-w", "--stdin"], input=b"FRESH_OVERLAY_TOKEN\nadded\n",
+    ).decode().strip()
+
+    descriptor = task_mcp.materialize_repo_view(
+        repo, commit, tmp_path / "ov-snap",
+        overlay={"override.py": override_blob, "added.py": added_blob},
+    )
+    scope = task_mcp.freeze(prepared, "2" * 32, tmp_path / "ov.scope.json", repo_view=descriptor)
+    with task_mcp.ResourceView.load(Path(scope["path"]), scope["sha256"]) as view:
+        stale_hits = view.grep("STALE_TOKEN")["hits"]
+        assert [h["uri"] for h in stale_hits] == ["repo/keep.py"]
+        fresh_hits = view.grep("FRESH_OVERLAY_TOKEN")["hits"]
+        assert [h["uri"] for h in fresh_hits] == ["repo/added.py", "repo/override.py"]
+        multiline_hits = view.grep("line1\nline2")["hits"]
+        assert [h["uri"] for h in multiline_hits] == ["repo/keep.py"]
+        overridden = view.read("repo/override.py")
+        assert overridden["content"] == "FRESH_OVERLAY_TOKEN\nupdated\n"
+        assert overridden["sha256"] == hashlib.sha256(b"FRESH_OVERLAY_TOKEN\nupdated\n").hexdigest()
+
+
+def test_git_objects_linked_worktree_landlock_and_fail_closed_missing_commit(scoped, tmp_path, monkeypatch):
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+    from ergora.agents.backend_adapters.base import Invocation
+    from ergora.runtime import landlock
+
+    _, prepared, _ = scoped
+    main_repo = tmp_path / "main-repo"
+    main_repo.mkdir()
+    git = ["-c", "user.email=t@e", "-c", "user.name=T", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", "-C", str(main_repo), *git, "init", "-q"], check=True)
+    (main_repo / "base.py").write_text("BASE_LINE\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(main_repo), *git, "add", "base.py"], check=True)
+    subprocess.run(["git", "-C", str(main_repo), *git, "commit", "-qm", "base"], check=True)
+
+    wt = tmp_path / "linked-wt"
+    subprocess.run(["git", "-C", str(main_repo), "worktree", "add", "-q", str(wt)], check=True)
+    (wt / "wt_only.py").write_text("WORKTREE_TOKEN\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(wt), *git, "add", "wt_only.py"], check=True)
+    subprocess.run(["git", "-C", str(wt), *git, "commit", "-qm", "wt commit"], check=True)
+    wt_commit = subprocess.check_output(["git", "-C", str(wt), "rev-parse", "HEAD"]).decode().strip()
+
+    descriptor = task_mcp.materialize_repo_view(wt, wt_commit, tmp_path / "wt-snap")
+    assert descriptor["mode"] == "git-objects"
+    assert "common_dir" in descriptor and descriptor["common_dir"] != descriptor["git_dir"]
+    scope = task_mcp.freeze(prepared, "3" * 32, tmp_path / "wt.scope.json", repo_view=descriptor)
+    with task_mcp.ResourceView.load(Path(scope["path"]), scope["sha256"]) as view:
+        assert view.read("repo/wt_only.py")["content"] == "WORKTREE_TOKEN\n"
+        assert [h["uri"] for h in view.grep("WORKTREE_TOKEN")["hits"]] == ["repo/wt_only.py"]
+
+    if landlock.probe_landlock().supported:
+        monkeypatch.setenv("HOME", str(tmp_path / "account"))
+        adapter = AntigravityBackend({"tool": "antigravity-cli", "executable": sys.executable})
+        cwd, protocol = tmp_path / "empty-cwd", tmp_path / "proto"
+        cwd.mkdir()
+        protocol.mkdir()
+        agy_scope = task_mcp.freeze(
+            prepared, "4" * 32, tmp_path / "wt-agy.scope.json",
+            repo_view=descriptor, max_response_bytes=adapter.max_task_mcp_response_bytes(),
+        )
+        agy_launch = task_mcp.launch(agy_scope, protocol / "agy.jsonl")
+        inv = Invocation("reviewer", "inspect", cwd, protocol, 10, None, "task-mcp", agy_launch)
+        try:
+            argv, _ = adapter.command(inv)
+            policy = json.loads(Path(argv[argv.index("--policy-json") + 1]).read_bytes())
+            assert descriptor["git_dir"] not in policy["readonly_paths"]
+            assert descriptor["common_dir"] not in policy["readonly_paths"]
+            assert str(wt.resolve()) not in policy["readonly_paths"]
+            cfg = Path(policy["workspace"]).parent / "home/.gemini/config"
+            registry = json.loads((cfg / "mcp_config.json").read_bytes())["mcpServers"]["ergora_task"]
+            sock_path = Path(registry["env"][task_mcp.GIT_STORE_SOCKET_ENV])
+            assert sock_path.parent == Path(policy["workspace"]) / "git-proxy"
+            assert (sock_path.parent.stat().st_mode & 0o777) == 0o700
+            assert (sock_path.stat().st_mode & 0o777) == 0o600
+        finally:
+            adapter.cleanup_invocation(inv)
+
+    # Prune an unreachable commit and verify fail-closed detection.
+    (wt / "ephemeral.py").write_text("EPHEMERAL\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(wt), *git, "add", "ephemeral.py"], check=True)
+    subprocess.run(["git", "-C", str(wt), *git, "commit", "-qm", "ephemeral"], check=True)
+    eph_commit = subprocess.check_output(["git", "-C", str(wt), "rev-parse", "HEAD"]).decode().strip()
+    eph_desc = task_mcp.materialize_repo_view(wt, eph_commit, tmp_path / "eph-snap")
+    eph_scope = task_mcp.freeze(prepared, "5" * 32, tmp_path / "eph.scope.json", repo_view=eph_desc)
+    subprocess.run(["git", "-C", str(wt), "reset", "--hard", "-q", wt_commit], check=True)
+    subprocess.run(["git", "-C", str(main_repo), "reflog", "expire", "--expire=now", "--all"], check=True)
+    subprocess.run(["git", "-C", str(main_repo), "gc", "--prune=now", "-q"], check=True)
+    with pytest.raises(ValueError):
+        task_mcp.verify_repo_materialization(eph_desc, check_git=True)
+    with pytest.raises(ValueError):
+        task_mcp.ResourceView.load(Path(eph_scope["path"]), eph_scope["sha256"])
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Audited native Task MCP requires Linux")
+def test_git_objects_stdio_audit_receipts_pass_verify_native_and_verify_reads(scoped, mounted_resources, source_task_mcp, tmp_path):
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    _, prepared, _ = scoped
+    repo, _ = mounted_resources
+    assert repo["mode"] == "git-objects"
+    run_id = "6" * 32
+    scope_path = tmp_path / f"{run_id}.scope.json"
+    audit_path = tmp_path / f"{run_id}.mcp-native.jsonl"
+    scope = task_mcp.freeze(prepared, run_id, scope_path, repo_view=repo)
+    launch_cfg = task_mcp.launch(scope, audit_path)
+
+    async def exercise():
+        with (tmp_path / "stderr.txt").open("w", encoding="utf-8") as stderr:
+            async with (
+                stdio_client(StdioServerParameters(**launch_cfg), errlog=stderr) as (reader, writer),
+                ClientSession(reader, writer) as session,
+            ):
+                await session.initialize()
+                await session.list_tools()
+                listed = await session.call_tool("list", {"path": "repo"})
+                assert not listed.is_error
+                read_res = await session.call_tool("read", {"path": "repo/notes", "start_line": 1, "end_line": 1})
+                assert not read_res.is_error
+                grep_res = await session.call_tool("grep", {"literal": "match"})
+                assert not grep_res.is_error
+                for entry in json.loads((await session.call_tool("list", {})).content[0].text)["files"]:
+                    if not entry.get("inlined_in_prompt") and entry.get("sources"):
+                        offset = 0
+                        while offset is not None:
+                            r = await session.call_tool("read", {"path": entry["uri"], "offset": offset})
+                            assert not r.is_error
+                            offset = json.loads(r.content[0].text)["next_offset"]
+
+    asyncio.run(exercise())
+    raw = task_mcp.read_audit(audit_path)
+    receipt = task_mcp.verify_native(audit_path, scope["sha256"])
+    assert receipt["ready"] is True
+    assert task_mcp.verify_cleanup(raw, scope["sha256"])["state"] == "closed"
+    coverage = task_mcp.verify_reads(task_mcp.read_scope(scope_path, scope["sha256"]), raw)
+    assert coverage["kind"] == "complete-resource-coverage"
+
+
+def test_git_objects_rejects_worktree_overlap_corrupt_blob_pruned_member_and_forged_audit(scoped, tmp_path):
+    from ergora.evidence import mcp_cleanup
+
+    _, prepared, _ = scoped
+    git = ["-c", "user.email=t@e", "-c", "user.name=T", "-c", "commit.gpgsign=false"]
+
+    # 1. Separate-git-dir layout where live worktree sits INSIDE git_dir must be rejected before Landlock grant.
+    sep_git = tmp_path / "sep-git"
+    nested_wt = sep_git / "checkout"
+    nested_wt.mkdir(parents=True)
+    subprocess.run(["git", "--git-dir", str(sep_git), "init", "--bare", "-q"], check=True)
+    subprocess.run(["git", "--git-dir", str(sep_git), "config", "core.bare", "false"], check=True)
+    subprocess.run(["git", "--git-dir", str(sep_git), "config", "core.worktree", str(nested_wt)], check=True)
+    (nested_wt / ".git").write_text(f"gitdir: {sep_git}\n", encoding="utf-8")
+    (nested_wt / "secret.txt").write_text("LIVE_SECRET\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(nested_wt), *git, "add", "secret.txt"], check=True)
+    subprocess.run(["git", "-C", str(nested_wt), *git, "commit", "-qm", "init"], check=True)
+    nested_commit = subprocess.check_output(["git", "-C", str(nested_wt), "rev-parse", "HEAD"]).decode().strip()
+    with pytest.raises(ValueError, match="live working tree"):
+        task_mcp.materialize_repo_view(nested_wt, nested_commit, tmp_path / "nested-snap")
+    with pytest.raises(ValueError, match="live working tree"):
+        mcp_cleanup.verify_git_store_isolation(sep_git.resolve(), None, worktree=nested_wt)
+
+    # Relative linked-worktree gitdir pointer overlapping git_dir and corrupt git config both fail closed.
+    rel_git = tmp_path / "rel-git"
+    subprocess.run(["git", "--git-dir", str(rel_git), "init", "--bare", "-q"], check=True)
+    wt_admin = rel_git / "worktrees" / "nested"
+    wt_admin.mkdir(parents=True)
+    (wt_admin / "gitdir").write_text("../../nested-checkout/.git\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="live working tree"):
+        mcp_cleanup.verify_git_store_isolation(rel_git.resolve(), None)
+    bad_cfg_git = tmp_path / "bad-cfg-git"
+    subprocess.run(["git", "--git-dir", str(bad_cfg_git), "init", "--bare", "-q"], check=True)
+    (bad_cfg_git / "config").write_text("[broken\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="core.worktree"):
+        mcp_cleanup.verify_git_store_isolation(bad_cfg_git.resolve(), None)
+
+    # 2. Normal repo: restricted literal pathspec grep (with '[' chars), packed array('I') line index,
+    # host proxy allowlist, Merkle tree tampering, physical scan budget, stalled Git timeout, and forged slice digest.
+    repo = tmp_path / "hardened-repo"
+    (repo / "sub[1]").mkdir(parents=True)
+    subprocess.run(["git", "-C", str(repo), *git, "init", "-q"], check=True)
+    (repo / "sub[1]" / "target.py").write_text("LITERAL_DIR_HIT\n", encoding="utf-8")
+    (repo / "secret_other.py").write_text("EXCLUDED_SECRET\n", encoding="utf-8")
+    (repo / "big_base.py").write_text("BASE_FILLER_DATA\n" * 4000, encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), *git, "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), *git, "commit", "-qm", "init"], check=True)
+    commit = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"]).decode().strip()
+    target_oid = subprocess.check_output(["git", "-C", str(repo), "rev-parse", f"{commit}:sub[1]/target.py"]).decode().strip()
+    excluded_oid = subprocess.check_output(["git", "-C", str(repo), "rev-parse", f"{commit}:secret_other.py"]).decode().strip()
+    sub_tree_oid = subprocess.check_output(["git", "-C", str(repo), "rev-parse", f"{commit}:sub[1]"]).decode().strip()
+    big_oid = subprocess.check_output(["git", "-C", str(repo), "rev-parse", f"{commit}:big_base.py"]).decode().strip()
+
+    # Overlay small replacement over huge big_base.py to verify physical I/O budget.
+    small_overlay_oid = subprocess.check_output(
+        ["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=b"TINY_OVERLAY_HIT\n",
+    ).decode().strip()
+    desc = task_mcp.materialize_repo_view(
+        repo, commit, tmp_path / "hard-snap",
+        paths=["sub[1]", "big_base.py"],
+        overlay={"big_base.py": small_overlay_oid},
+    )
+    assert mcp_cleanup.verify_git_repo_store_grant(desc) == (Path(desc["git_dir"]), None)
+    scope = task_mcp.freeze(prepared, "8" * 32, tmp_path / "hard.scope.json", repo_view=desc)
+    scope_doc = task_mcp.read_scope(Path(scope["path"]), scope["sha256"])
+
+    with task_mcp.ResourceView.load(Path(scope["path"]), scope["sha256"]) as view:
+        # Restricted directory containing '[' matches cleanly; excluded path absent;
+        # physical bytes read during grep over small overlay never pulls the 68 KiB base blob.
+        sub_hits = view.grep("LITERAL_DIR_HIT", path="repo/sub[1]")["hits"]
+        assert [h["uri"] for h in sub_hits] == ["repo/sub[1]/target.py"]
+        overlay_hits = view.grep("TINY_OVERLAY_HIT")["hits"]
+        assert [h["uri"] for h in overlay_hits] == ["repo/big_base.py"]
+        assert view._git_store is not None and view._git_store.bytes_read < 1024
+        assert "repo/secret_other.py" not in view.repo_files
+        # Packed array('I') line index enforces construction-time max_entries bound.
+        res_obj = view.contents["repo/sub[1]/target.py"]
+        assert isinstance(res_obj, task_mcp._GitBlobResource)
+        assert res_obj.line_index.line_offsets.typecode == "I"
+        with pytest.raises(ValueError, match="memory bound"):
+            task_mcp._build_line_index(task_mcp._PAGE_BYTES * 4, lambda s, e: b"a\n" * ((e - s) // 2), max_entries=2)
+
+    # Host proxy binds mutual HMAC auth + descriptor, paginates inventory, refuses ungranted OIDs,
+    # preserves pre-existing socket paths, rejects group-writable socket dirs, and drains active handlers on close.
+    if sys.platform == "linux":
+        import socket as _socket
+
+        proxy_dir = tmp_path / "priv-proxy"
+        proxy_dir.mkdir(mode=0o700)
+        proxy_dir.chmod(0o700)
+        existing_file = proxy_dir / "do-not-unlink.sock"
+        existing_file.write_text("keep-me", encoding="utf-8")
+        with pytest.raises(ValueError, match="already exists"):
+            task_mcp.GitObjectProxyServer(desc, existing_file)
+        assert existing_file.read_text(encoding="utf-8") == "keep-me"
+
+        shared_dir = tmp_path / "group-writable-proxy"
+        shared_dir.mkdir(mode=0o770)
+        shared_dir.chmod(0o770)
+        with pytest.raises(ValueError, match="private and owned"):
+            task_mcp.GitObjectProxyServer(desc, shared_dir / "bad.sock")
+
+        proxy_sock = proxy_dir / "proxy-check.sock"
+        proxy = task_mcp.GitObjectProxyServer(desc, proxy_sock)
+        try:
+            remote = task_mcp._RemoteGitObjectStore(
+                proxy_sock, token=proxy.token, materialization_sha256=desc["materialization_sha256"],
+            )
+            inv_objs = remote.index_objects(desc["commit"], desc["paths"], desc.get("overlay", {}), desc["tree_sha"])
+            assert "sub[1]/target.py" in inv_objs and "secret_other.py" not in inv_objs
+            assert remote.read_blob_bytes(target_oid, len(b"LITERAL_DIR_HIT\n")) == b"LITERAL_DIR_HIT\n"
+            with pytest.raises(ValueError, match="ungranted blob"):
+                remote.read_blob_bytes(excluded_oid, len(b"EXCLUDED_SECRET\n"))
+            with pytest.raises(ValueError, match="ungranted blob"):
+                remote.read_blob_bytes(big_oid, len(b"BASE_FILLER_DATA\n" * 4000))
+            # Wrong token or mismatched materialization_sha256 fails mutual authentication.
+            bad_tok = task_mcp._RemoteGitObjectStore(
+                proxy_sock, token="0" * 64, materialization_sha256=desc["materialization_sha256"],
+            )
+            with pytest.raises(ValueError, match="mutual authentication"):
+                bad_tok.index_objects(desc["commit"], desc["paths"], desc.get("overlay", {}), desc["tree_sha"])
+            bad_mat = task_mcp._RemoteGitObjectStore(
+                proxy_sock, token=proxy.token, materialization_sha256="f" * 64,
+            )
+            with pytest.raises(ValueError, match="mutual authentication"):
+                bad_mat.index_objects(desc["commit"], desc["paths"], desc.get("overlay", {}), desc["tree_sha"])
+            # Mismatched overlay descriptor on inventory RPC fails closed.
+            with pytest.raises(ValueError, match="descriptor mismatch"):
+                remote.index_objects(desc["commit"], None, {}, desc["tree_sha"])
+            # Non-ASCII MAC input returns a clean unauthorized JSON frame without server error.
+            with _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM) as raw_sock:
+                task_mcp._connect_unix_socket(raw_sock, proxy_sock)
+                raw_req = json.dumps({
+                    "op": "inventory",
+                    "materialization_sha256": desc["materialization_sha256"],
+                    "nonce": "a" * 32,
+                    "mac": "é" * 64,
+                }, ensure_ascii=False).encode("utf-8") + b"\n"
+                raw_sock.sendall(raw_req)
+                raw_reply = json.loads(raw_sock.recv(4096).decode("utf-8"))
+                assert raw_reply == {"ok": False, "error": "unauthorized"}
+            # Remote store closure is terminal.
+            remote.close()
+            with pytest.raises(ValueError, match="closed"):
+                remote.read_blob_bytes(target_oid, len(b"LITERAL_DIR_HIT\n"))
+
+            # Wait for the handler-accepted readiness barrier before verifying bounded close().
+            import time as _time
+
+            idle = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+            task_mcp._connect_unix_socket(idle, proxy_sock)
+            idle.sendall(b'{"op":')
+            wait_until = _time.monotonic() + 3.0
+            while _time.monotonic() < wait_until:
+                with proxy._clients_lock:
+                    if proxy._active_conns:
+                        break
+                _time.sleep(0.01)
+            with proxy._clients_lock:
+                assert len(proxy._active_conns) >= 1
+        finally:
+            t_close = _time.monotonic()
+            proxy.close()
+            close_elapsed = _time.monotonic() - t_close
+        assert close_elapsed < 1.5
+        with pytest.raises(ValueError, match="closed"):
+            proxy._store.read_blob_bytes(target_oid, len(b"LITERAL_DIR_HIT\n"))
+        idle.close()
+
+    # Stalled Git command in _run_git_bounded terminates promptly at wall deadline.
+    import time
+
+    t0 = time.monotonic()
+    with pytest.raises(ValueError, match="timed out"):
+        task_mcp._run_git_bounded([sys.executable, "-c", "import time; time.sleep(30)"], dict(os.environ), timeout=0.25)
+    assert time.monotonic() - t0 < 3.0
+
+    # Forged slice_sha256, mismatched operation uri/offset, nonexistent path, or wrong whole-file sha256 fail closed.
+    from ergora.identity import canonical_sha256
+    target_bytes = b"LITERAL_DIR_HIT\n"
+    target_sha = hashlib.sha256(target_bytes).hexdigest()
+    good_read = {
+        "uri": "repo/sub[1]/target.py",
+        "kind": "repo_file",
+        "sha256": target_sha,
+        "size": len(target_bytes),
+        "offset": 0,
+        "bytes": 7,
+        "slice_sha256": hashlib.sha256(target_bytes[:7]).hexdigest(),
+    }
+    good_event = {
+        "method": "tools/call",
+        "tool": "read",
+        "success": True,
+        "scope_sha256": scope["sha256"],
+        "operation": {
+            "attempt": "8" * 32, "commit": commit, "tool": "read", "success": True,
+            "uri": "repo/sub[1]/target.py", "offset": 0, "arguments_sha256": "0" * 64, "output_sha256": "0" * 64,
+        },
+        "read": good_read,
+        "receipt_sha256": canonical_sha256(good_read),
+    }
+    assert list(task_mcp._scoped_reads(scope_doc, [good_event])) == []
+    bad_slice_read = {**good_read, "slice_sha256": "f" * 64}
+    with pytest.raises(ValueError, match="fixed scope"):
+        list(task_mcp._scoped_reads(scope_doc, [{**good_event, "read": bad_slice_read, "receipt_sha256": canonical_sha256(bad_slice_read)}]))
+    with pytest.raises(ValueError, match="fixed scope"):
+        list(task_mcp._scoped_reads(scope_doc, [{**good_event, "operation": {**good_event["operation"], "offset": 1}}]))
+    forged_missing_read = {**good_read, "uri": "repo/does_not_exist.py"}
+    with pytest.raises(ValueError, match="fixed scope"):
+        list(task_mcp._scoped_reads(scope_doc, [{**good_event, "operation": {**good_event["operation"], "uri": "repo/does_not_exist.py"}, "read": forged_missing_read, "receipt_sha256": canonical_sha256(forged_missing_read)}]))
+    forged_hash_read = {**good_read, "sha256": "a" * 64}
+    with pytest.raises(ValueError, match="fixed scope"):
+        list(task_mcp._scoped_reads(scope_doc, [{**good_event, "read": forged_hash_read, "receipt_sha256": canonical_sha256(forged_hash_read)}]))
+
+    # Tampering with a loose subtree object (swapping blob OID inside tree) is caught by Merkle tree verification.
+    import zlib
+    tree_path = Path(desc["git_dir"]) / "objects" / sub_tree_oid[:2] / sub_tree_oid[2:]
+    orig_tree_compressed = tree_path.read_bytes()
+    orig_tree_raw = zlib.decompress(orig_tree_compressed)
+    tampered_tree_raw = orig_tree_raw.replace(bytes.fromhex(target_oid), bytes.fromhex(excluded_oid))
+    assert tampered_tree_raw != orig_tree_raw
+    tree_path.chmod(0o644)
+    tree_path.write_bytes(zlib.compress(tampered_tree_raw))
+    try:
+        with pytest.raises(ValueError, match="object ID"):
+            task_mcp.ResourceView.load(Path(scope["path"]), scope["sha256"])
+    finally:
+        tree_path.write_bytes(orig_tree_compressed)
+        tree_path.chmod(0o444)
+
+    # Corrupted loose Git blob with identical byte length is rejected by both read() and grep().
+    obj_path = Path(desc["git_dir"]) / "objects" / target_oid[:2] / target_oid[2:]
+    original_compressed = obj_path.read_bytes()
+    tampered_body = b"XXXXXXX_DIR_HIT\n"
+    assert len(tampered_body) == len(target_bytes)
+    obj_path.chmod(0o644)
+    obj_path.write_bytes(zlib.compress(f"blob {len(tampered_body)}\0".encode("ascii") + tampered_body))
+    try:
+        with (
+            task_mcp.ResourceView.load(Path(scope["path"]), scope["sha256"]) as view,
+            pytest.raises(ValueError, match="object ID"),
+        ):
+            view.read("repo/sub[1]/target.py")
+        with (
+            task_mcp.ResourceView.load(Path(scope["path"]), scope["sha256"]) as view,
+            pytest.raises(ValueError, match="object ID"),
+        ):
+            view.grep("LITERAL_DIR_HIT", path="repo/sub[1]")
+    finally:
+        obj_path.write_bytes(original_compressed)
+        obj_path.chmod(0o444)
+
+    # Deleting a single ordinary blob fails verify_repo_materialization(check_git=True).
+    target_obj = Path(desc["git_dir"]) / "objects" / target_oid[:2] / target_oid[2:]
+    target_obj.chmod(0o644)
+    target_obj.unlink()
+    with pytest.raises(ValueError):
+        task_mcp.verify_repo_materialization(desc, check_git=True)
+
+
+def test_git_objects_budget_isolation_and_proxy_invariants(scoped, tmp_path, monkeypatch):
+    import socket as _socket
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
+
+    from ergora.agents.backend_adapters import antigravity as agy_mod
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+    from ergora.agents.backend_adapters.base import Invocation
+    from ergora.evidence import mcp_cleanup
+    from ergora.runtime import landlock
+
+    _, prepared, _ = scoped
+    git = ["-c", "user.email=t@e", "-c", "user.name=T", "-c", "commit.gpgsign=false"]
+
+    # 1. Cold oversized first blob (> max_scan_bytes) is skipped without loading, while later files match.
+    repo = tmp_path / "budget-repo"
+    (repo / "src").mkdir(parents=True)
+    subprocess.run(["git", "-C", str(repo), *git, "init", "-q"], check=True)
+    (repo / "01_cold_big.txt").write_text("FILLER_BIG_DATA\n" * 16_000, encoding="utf-8")  # ~256 KiB
+    (repo / "02_small_target.txt").write_text("LATER_FILE_HIT\n", encoding="utf-8")
+    (repo / "src" / "keep.py").write_text("SELECTED_KEEP\n", encoding="utf-8")
+    # Unselected sibling containing backslash must not break selecting paths=["src"].
+    if sys.platform != "win32":
+        (repo / "weird\\sibling.txt").write_text("UNSELECTED\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), *git, "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), *git, "commit", "-qm", "init"], check=True)
+    commit = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"]).decode().strip()
+
+    sel_desc = task_mcp.materialize_repo_view(repo, commit, tmp_path / "sel-snap", paths=["src"])
+    sel_scope = task_mcp.freeze(prepared, "9" * 32, tmp_path / "sel.scope.json", repo_view=sel_desc)
+    with task_mcp.ResourceView.load(Path(sel_scope["path"]), sel_scope["sha256"]) as sel_view:
+        assert list(sel_view.repo_files) == ["repo/src/keep.py"]
+
+    # An invalid component INSIDE a selected directory must fail admission rather than silently losing files.
+    if sys.platform != "win32":
+        keep_oid = subprocess.check_output(["git", "-C", str(repo), "rev-parse", f"{commit}:src/keep.py"]).decode().strip()
+        bad_src_tree = subprocess.check_output(
+            ["git", "-C", str(repo), "mktree"],
+            input=f"100644 blob {keep_oid}\tkeep.py\n100644 blob {keep_oid}\tbad\\inside.py\n".encode(),
+        ).decode().strip()
+        bad_root_tree = subprocess.check_output(
+            ["git", "-C", str(repo), "mktree"],
+            input=f"040000 tree {bad_src_tree}\tsrc\n".encode(),
+        ).decode().strip()
+        bad_sel_commit = subprocess.check_output(
+            ["git", "-C", str(repo), *git, "commit-tree", bad_root_tree, "-m", "bad inside selected dir"],
+        ).decode().strip()
+        with pytest.raises(ValueError, match="Invalid Git tree entry path component"):
+            task_mcp.materialize_repo_view(repo, bad_sel_commit, tmp_path / "bad-sel-snap", paths=["src"])
+
+    budget_desc = task_mcp.materialize_repo_view(
+        repo, commit, tmp_path / "budget-snap", paths=["01_cold_big.txt", "02_small_target.txt"],
+    )
+    budget_scope = task_mcp.freeze(prepared, "a" * 32, tmp_path / "budget.scope.json", repo_view=budget_desc)
+    with task_mcp.ResourceView.load(Path(budget_scope["path"]), budget_scope["sha256"]) as view:
+        page = view.grep("LATER_FILE_HIT", max_scan_bytes=65_536)
+        assert page["next_cursor"] is None
+        assert [h["uri"] for h in page["hits"]] == ["repo/02_small_target.txt"]
+        assert page["skipped_files"] == [
+            {"uri": "repo/01_cold_big.txt", "size": view.repo_files["repo/01_cold_big.txt"]["size"], "reason": "exceeds_max_scan_bytes"}
+        ]
+        assert view._git_store is not None and view._git_store.bytes_read < 4096
+
+    # Concurrent cold line-index construction uses an explicit barrier and checks aggregate _cache_bytes.
+    with task_mcp.ResourceView.load(Path(budget_scope["path"]), budget_scope["sha256"]) as conc_view:
+        assert conc_view._git_store is not None
+        small_oid = conc_view.repo_files["repo/02_small_target.txt"]["git_object"]
+        small_size = conc_view.repo_files["repo/02_small_target.txt"]["size"]
+        barrier = threading.Barrier(2)
+        real_build_idx = task_mcp._build_line_index
+        build_calls = [0]
+
+        def synchronized_build_index(*args, **kwargs):
+            build_calls[0] += 1
+            barrier.wait(timeout=5.0)
+            return real_build_idx(*args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(task_mcp, "_build_line_index", synchronized_build_index)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futs = [pool.submit(conc_view._git_store.read_blob_line_index, small_oid, small_size) for _ in range(2)]
+                indexes = [f.result(timeout=5) for f in futs]
+        assert build_calls[0] == 2
+        assert all(idx.total_lines == 1 for idx in indexes)
+        cached = conc_view._git_store._cache[small_oid]
+        assert cached.line_index is not None
+        assert cached.weight == small_size + 256 + cached.line_index.memory_bytes()
+        assert conc_view._git_store._cache_bytes == sum(entry.weight for entry in conc_view._git_store._cache.values())
+
+    # 2. Resumed cursor near EOF of a cold blob still charges full physical cold_bytes_read against max_scan_bytes,
+    # AND skipped_files + first hit never exceed max_response_bytes (delivering the hit exactly once on next page).
+    tail_repo = tmp_path / "tail-repo"
+    tail_repo.mkdir()
+    subprocess.run(["git", "-C", str(tail_repo), *git, "init", "-q"], check=True)
+    tail_a = "A" * 99_980 + "\nTAIL_MARKER_A\n"
+    tail_b = "B" * 99_980 + "\nTAIL_MARKER_B\n"
+    (tail_repo / "01_a.txt").write_text(tail_a, encoding="utf-8")
+    (tail_repo / "02_b.txt").write_text(tail_b, encoding="utf-8")
+    for idx in range(23):
+        (tail_repo / (f"03_skip_{idx:02d}_" + "x" * 58 + ".txt")).write_text("S" * 70_000, encoding="utf-8")
+    (tail_repo / "04_hit.txt").write_text("EXACT_ONCE_HIT " + "Z" * 500 + "\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(tail_repo), *git, "add", "."], check=True)
+    subprocess.run(["git", "-C", str(tail_repo), *git, "commit", "-qm", "init"], check=True)
+    tail_commit = subprocess.check_output(["git", "-C", str(tail_repo), "rev-parse", "HEAD"]).decode().strip()
+
+    tail_desc = task_mcp.materialize_repo_view(tail_repo, tail_commit, tmp_path / "tail-snap", paths=["01_a.txt", "02_b.txt"])
+    tail_scope = task_mcp.freeze(prepared, "c" * 32, tmp_path / "tail.scope.json", repo_view=tail_desc)
+    with task_mcp.ResourceView.load(Path(tail_scope["path"]), tail_scope["sha256"]) as tail_view:
+        # Resume near EOF of cold 01_a.txt with max_scan_bytes=120_000: physical load of 01_a.txt (~100 KiB)
+        # must leave < 100 KiB physical budget so cold 02_b.txt is deferred to next_cursor instead of exceeding budget!
+        near_eof_cursor = len(tail_a) - 30
+        p1 = tail_view.grep("TAIL_MARKER", cursor=near_eof_cursor, max_scan_bytes=120_000)
+        assert [h["uri"] for h in p1["hits"]] == ["repo/01_a.txt"]
+        assert p1["next_cursor"] is not None
+        assert tail_view._git_store is not None and tail_view._git_store.bytes_read <= 120_000
+        p2 = tail_view.grep("TAIL_MARKER", cursor=p1["next_cursor"], max_scan_bytes=120_000)
+        assert [h["uri"] for h in p2["hits"]] == ["repo/02_b.txt"]
+        assert p2["next_cursor"] is None
+
+    skip_paths = [f"03_skip_{idx:02d}_" + "x" * 58 + ".txt" for idx in range(23)] + ["04_hit.txt"]
+    skip_desc = task_mcp.materialize_repo_view(tail_repo, tail_commit, tmp_path / "skip-snap", paths=skip_paths)
+    skip_scope = task_mcp.freeze(prepared, "d" * 32, tmp_path / "skip.scope.json", repo_view=skip_desc, max_response_bytes=4096)
+    with task_mcp.ResourceView.load(Path(skip_scope["path"]), skip_scope["sha256"]) as skip_view:
+        # All 23 skip records fit on page 1 (< 4096 B), and adding the first hit in 04_hit.txt crosses 4096 B,
+        # so page 1 stops right at the start of 04_hit.txt and page 2 delivers the hit once.
+        expected_hit_cursor = 23 * 70_000
+        pg1 = skip_view.grep("EXACT_ONCE_HIT", cursor=0, max_scan_bytes=65_536)
+        assert task_mcp._serialized_response_bytes(pg1) <= 4096
+        assert pg1["hits"] == []
+        assert len(pg1["skipped_files"]) == 23
+        assert pg1["next_cursor"] == expected_hit_cursor
+        pg2 = skip_view.grep("EXACT_ONCE_HIT", cursor=pg1["next_cursor"], max_scan_bytes=65_536)
+        assert task_mcp._serialized_response_bytes(pg2) <= 4096
+        assert [h["uri"] for h in pg2["hits"]] == ["repo/04_hit.txt"]
+        assert pg2.get("skipped_files") is None
+        assert pg2["next_cursor"] is None
+
+    # 3. Oversized blob (> _GIT_LRU_SINGLE_MAX) falls back automatically to sealed streaming in materialize_repo_view
+    # while zero-copy _build_git_object_record still rejects it directly.
+    with monkeypatch.context() as mp:
+        mp.setattr(task_mcp, "_GIT_LRU_SINGLE_MAX", 4096)
+        with pytest.raises(task_mcp._OversizedGitBlobError):
+            task_mcp._build_git_object_record(repo.resolve(), commit, tmp_path / "direct-big", ["01_cold_big.txt"], {})
+        fallback_desc = task_mcp.materialize_repo_view(repo, commit, tmp_path / "fallback-sealed-snap", paths=["01_cold_big.txt"])
+        assert fallback_desc.get("mode") != "git-objects" and "01_cold_big.txt" in fallback_desc["files"]
+
+    # 4. Pending directory/prefix stack bounds fire before popping, and worktree count cap rejects unbounded dirs.
+    wide_repo = tmp_path / "wide-repo"
+    wide_repo.mkdir()
+    subprocess.run(["git", "-C", str(wide_repo), *git, "init", "-q"], check=True)
+    for idx in range(6):
+        d = wide_repo / ("p" * 40 + f"_{idx}")
+        d.mkdir()
+        (d / "f.txt").write_text("ok\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(wide_repo), *git, "add", "."], check=True)
+    subprocess.run(["git", "-C", str(wide_repo), *git, "commit", "-qm", "wide"], check=True)
+    wide_commit = subprocess.check_output(["git", "-C", str(wide_repo), "rev-parse", "HEAD"]).decode().strip()
+    with monkeypatch.context() as mp:
+        mp.setattr(task_mcp, "_GIT_MAX_PATH_BYTES", 100)
+        with pytest.raises(ValueError, match="bounded inventory"):
+            task_mcp.materialize_repo_view(wide_repo, wide_commit, tmp_path / "wide-cap-snap")
+    with monkeypatch.context() as mp:
+        mp.setattr(mcp_cleanup, "_MAX_WORKTREES", 2)
+        many_wt_git = tmp_path / "many-wt-git"
+        subprocess.run(["git", "--git-dir", str(many_wt_git), "init", "--bare", "-q"], check=True)
+        for idx in range(3):
+            wt_dir = many_wt_git / "worktrees" / f"w{idx}"
+            wt_dir.mkdir(parents=True)
+            (wt_dir / "gitdir").write_text(f"{tmp_path / f'ext-wt-{idx}' / '.git'}\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="bounded"):
+            mcp_cleanup.verify_git_store_isolation(many_wt_git.resolve(), None)
+
+    # 5. Proxy: server-bound large paths (> 16 KiB), ASCII-escaped wire-byte pagination, rogue server rejection,
+    # empty-advancing-cursor rejection, slow-loris absolute deadline, and exact over-limit line rejection.
+    if sys.platform == "linux":
+        large_repo = tmp_path / "large-sel-repo"
+        large_repo.mkdir()
+        subprocess.run(["git", "-C", str(large_repo), *git, "init", "-q"], check=True)
+        many_paths = []
+        for idx in range(260):
+            rel = f"dir_{idx:03d}_" + "a" * 52 + f"/文件_{idx:03d}_αβγ.txt"
+            p = large_repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(f"row-{idx}\n", encoding="utf-8")
+            many_paths.append(rel)
+        assert len(json.dumps(many_paths).encode("utf-8")) > 16_384
+        subprocess.run(["git", "-C", str(large_repo), *git, "add", "."], check=True)
+        subprocess.run(["git", "-C", str(large_repo), *git, "commit", "-qm", "many"], check=True)
+        large_commit = subprocess.check_output(["git", "-C", str(large_repo), "rev-parse", "HEAD"]).decode().strip()
+        large_desc = task_mcp.materialize_repo_view(large_repo, large_commit, tmp_path / "large-sel-snap", paths=many_paths)
+
+        priv_pdir = tmp_path / "priv-paged"
+        priv_pdir.mkdir(mode=0o700)
+        priv_pdir.chmod(0o700)
+        with monkeypatch.context() as mp:
+            mp.setattr(task_mcp, "_PROXY_FRAME_LIMIT", 4096)
+            sock_path = priv_pdir / "paged-proxy.sock"
+            proxy = task_mcp.GitObjectProxyServer(large_desc, sock_path)
+            try:
+                remote = task_mcp._RemoteGitObjectStore(
+                    sock_path, token=proxy.token, materialization_sha256=large_desc["materialization_sha256"],
+                )
+                objs = remote.index_objects(large_desc["commit"], large_desc["paths"], {}, large_desc["tree_sha"])
+                assert len(objs) == 260
+                remote.close()
+            finally:
+                proxy.close()
+
+        # Rogue listener echoing public fields without valid HMAC is rejected by client mutual authentication.
+        rogue_sock = priv_pdir / "rogue.sock"
+        rogue_srv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        task_mcp._bind_unix_socket(rogue_srv, rogue_sock)
+        rogue_srv.listen(1)
+
+        def _serve_rogue() -> None:
+            conn, _ = rogue_srv.accept()
+            try:
+                req = json.loads(conn.recv(8192).decode("utf-8"))
+                fake = {
+                    "ok": True,
+                    "nonce": req["nonce"],
+                    "materialization_sha256": budget_desc["materialization_sha256"],
+                    "commit": budget_desc["commit"],
+                    "tree_sha": budget_desc["tree_sha"],
+                    "offset": 0,
+                    "objects": [],
+                    "next_offset": None,
+                    "mac": "0" * 64,
+                }
+                conn.sendall((json.dumps(fake) + "\n").encode("ascii"))
+            finally:
+                conn.close()
+                rogue_srv.close()
+
+        rogue_t = threading.Thread(target=_serve_rogue, daemon=True)
+        rogue_t.start()
+        try:
+            rogue_client = task_mcp._RemoteGitObjectStore(
+                rogue_sock, token="1" * 64, materialization_sha256=budget_desc["materialization_sha256"],
+            )
+            with pytest.raises(ValueError, match="mutual authentication"):
+                rogue_client.index_objects(budget_desc["commit"], budget_desc["paths"], {}, budget_desc["tree_sha"])
+        finally:
+            rogue_t.join(timeout=3.0)
+
+        # Client rejects an authenticated empty page that advances next_offset without consuming rows.
+        empty_adv_client = task_mcp._RemoteGitObjectStore(
+            priv_pdir / "unused.sock", token="2" * 64, materialization_sha256=budget_desc["materialization_sha256"],
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                empty_adv_client,
+                "_rpc",
+                lambda *_a, **_kw: ({
+                    "ok": True,
+                    "materialization_sha256": budget_desc["materialization_sha256"],
+                    "commit": budget_desc["commit"],
+                    "tree_sha": budget_desc["tree_sha"],
+                    "offset": 0,
+                    "objects": [],
+                    "next_offset": 1,
+                }, b""),
+            )
+            with pytest.raises(ValueError, match="invalid inventory cursor"):
+                empty_adv_client.index_objects(budget_desc["commit"], budget_desc["paths"], {}, budget_desc["tree_sha"])
+
+        # Slow-loris partial byte drip expires at the absolute request deadline rather than resetting per recv.
+        with monkeypatch.context() as mp:
+            mp.setattr(task_mcp, "_PROXY_REQUEST_TIMEOUT", 0.25)
+            sl_sock = priv_pdir / "slowloris.sock"
+            sl_proxy = task_mcp.GitObjectProxyServer(budget_desc, sl_sock)
+            try:
+                t_sl = time.monotonic()
+                with _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM) as drip:
+                    task_mcp._connect_unix_socket(drip, sl_sock)
+                    drip.settimeout(2.0)
+                    closed_or_err = False
+                    while time.monotonic() - t_sl < 1.5:
+                        try:
+                            drip.sendall(b" ")
+                            time.sleep(0.05)
+                        except OSError:
+                            closed_or_err = True
+                            break
+                        drip.setblocking(False)
+                        try:
+                            resp = drip.recv(1024)
+                            if resp or resp == b"":
+                                closed_or_err = True
+                                break
+                        except BlockingIOError:
+                            pass
+                        finally:
+                            drip.setblocking(True)
+                    assert closed_or_err and (time.monotonic() - t_sl) < 1.2
+            finally:
+                sl_proxy.close()
+
+        # Over-limit line with trailing newline in final chunk is rejected by _sock_read_line.
+        s1, s2 = _socket.socketpair()
+        try:
+            s1.sendall(b"0123456789abcdef\n")
+            with pytest.raises(ValueError, match="exceeded limit"):
+                task_mcp._sock_read_line(s2, bytearray(), max_bytes=16, deadline=time.monotonic() + 2.0)
+        finally:
+            s1.close()
+            s2.close()
+
+    # 6. Landlock fails closed if a recursive grant overlaps raw Git metadata, symlinked objects, or alternates.
+    if landlock.probe_landlock().supported:
+        monkeypatch.setenv("HOME", str(tmp_path / "account-overlap"))
+        adapter = AntigravityBackend({"tool": "antigravity-cli", "executable": sys.executable})
+
+        def _assert_landlock_overlap(desc_obj: dict, grant_dir: Path, tag: str) -> None:
+            cwd, protocol = tmp_path / f"empty-{tag}", tmp_path / f"proto-{tag}"
+            cwd.mkdir()
+            protocol.mkdir()
+            ov_scope = task_mcp.freeze(
+                prepared,
+                hashlib.sha256(tag.encode()).hexdigest()[:32],
+                tmp_path / f"{tag}.scope.json",
+                repo_view=desc_obj,
+                max_response_bytes=adapter.max_task_mcp_response_bytes(),
+            )
+            ov_launch = task_mcp.launch(ov_scope, protocol / f"{tag}.jsonl")
+            inv = Invocation("reviewer", "inspect", cwd, protocol, 10, None, "task-mcp", ov_launch)
+            runtime = tmp_path / f"rt-{tag}"
+            runtime.mkdir()
+            (runtime / "tmp").mkdir()
+            iso_home = tmp_path / f"home-{tag}"
+            (iso_home / ".gemini" / "config").mkdir(parents=True)
+            (iso_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+            with ExitStack() as rollback, pytest.raises(ValueError, match="overlaps raw Git metadata"):
+                agy_mod._task_mcp_landlock(inv, runtime, iso_home, [grant_dir], rollback)
+
+        _assert_landlock_overlap(sel_desc, repo.parent, "direct-git")
+
+        # Symlinked .git/objects directory outside the repository root.
+        sym_repo = tmp_path / "sym-obj-repo"
+        sym_repo.mkdir()
+        subprocess.run(["git", "-C", str(sym_repo), *git, "init", "-q"], check=True)
+        (sym_repo / "a.txt").write_text("SYM_OBJ\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(sym_repo), *git, "add", "a.txt"], check=True)
+        subprocess.run(["git", "-C", str(sym_repo), *git, "commit", "-qm", "init"], check=True)
+        sym_commit = subprocess.check_output(["git", "-C", str(sym_repo), "rev-parse", "HEAD"]).decode().strip()
+        ext_obj_parent = tmp_path / "ext-objects-holder"
+        ext_obj_parent.mkdir()
+        ext_obj_dir = ext_obj_parent / "objects"
+        (sym_repo / ".git" / "objects").rename(ext_obj_dir)
+        (sym_repo / ".git" / "objects").symlink_to(ext_obj_dir)
+        sym_desc = task_mcp.materialize_repo_view(sym_repo, sym_commit, tmp_path / "sym-obj-snap")
+        assert ext_obj_dir.resolve() in mcp_cleanup.resolve_git_physical_store_dirs(Path(sym_desc["git_dir"]), None)
+        _assert_landlock_overlap(sym_desc, ext_obj_parent, "sym-obj")
+
+        # Alternate object directory via objects/info/alternates.
+        alt_base = tmp_path / "alt-base-repo"
+        alt_base.mkdir()
+        subprocess.run(["git", "-C", str(alt_base), *git, "init", "-q"], check=True)
+        (alt_base / "base.txt").write_text("ALT_BASE\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(alt_base), *git, "add", "base.txt"], check=True)
+        subprocess.run(["git", "-C", str(alt_base), *git, "commit", "-qm", "base"], check=True)
+        alt_holder = tmp_path / "alt-clone-holder"
+        alt_holder.mkdir()
+        alt_clone = alt_holder / "clone"
+        subprocess.run(["git", "clone", "-q", "--shared", str(alt_base), str(alt_clone)], check=True)
+        alt_commit = subprocess.check_output(["git", "-C", str(alt_clone), "rev-parse", "HEAD"]).decode().strip()
+        alt_desc = task_mcp.materialize_repo_view(alt_clone, alt_commit, tmp_path / "alt-snap")
+        assert (alt_base / ".git" / "objects").resolve() in mcp_cleanup.resolve_git_physical_store_dirs(Path(alt_desc["git_dir"]), None)
+        _assert_landlock_overlap(alt_desc, alt_base / ".git", "alt-obj")
+
+    # 7. Non-POSIX _GitPipeChannel uses unbuffered read1, enforces deadline watchdog, and rejects over-limit lines.
+    short_worker = task_mcp._ManagedGitWorker(subprocess.Popen(
+        [sys.executable, "-u", "-c", "import sys, time; sys.stdout.buffer.write(b'short-reply\\n'); sys.stdout.buffer.flush(); time.sleep(10)"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ))
+    try:
+        ch = task_mcp._GitPipeChannel(short_worker)
+        ch._posix = False
+        assert short_worker.proc.stdout is not None
+        os.set_blocking(short_worker.proc.stdout.fileno(), True)
+        assert ch.readline(time.monotonic() + 2.0) == b"short-reply\n"
+    finally:
+        short_worker.close(force=True)
+
+    over_worker = task_mcp._ManagedGitWorker(subprocess.Popen(
+        [sys.executable, "-u", "-c", "import sys, time; sys.stdout.buffer.write(b'0123456789abcdef\\n'); sys.stdout.buffer.flush(); time.sleep(10)"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ))
+    try:
+        ch_over = task_mcp._GitPipeChannel(over_worker)
+        with pytest.raises(ValueError, match="header exceeded limit"):
+            ch_over.readline(time.monotonic() + 2.0, max_bytes=16)
+    finally:
+        over_worker.close(force=True)
+
+    stall_worker = task_mcp._ManagedGitWorker(subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ))
+    try:
+        ch_stall = task_mcp._GitPipeChannel(stall_worker)
+        ch_stall._posix = False
+        assert stall_worker.proc.stdout is not None
+        os.set_blocking(stall_worker.proc.stdout.fileno(), True)
+        t0 = time.monotonic()
+        with pytest.raises(ValueError, match="timed out"):
+            ch_stall.readline(time.monotonic() + 0.2)
+        assert time.monotonic() - t0 < 2.0
+    finally:
+        stall_worker.close(force=True)
+
+    # 8. Missing gitdir pointer inside worktrees/<name> admin dir fails closed.
+    incomplete_git = tmp_path / "incomplete-wt-git"
+    subprocess.run(["git", "--git-dir", str(incomplete_git), "init", "--bare", "-q"], check=True)
+    (incomplete_git / "worktrees" / "broken").mkdir(parents=True)
+    with pytest.raises(ValueError, match="missing its gitdir pointer"):
+        mcp_cleanup.verify_git_store_isolation(incomplete_git.resolve(), None)
+
+
+def test_git_objects_inventory_integrity_and_edge_hardening(scoped, tmp_path, monkeypatch):
+    import socket as _socket
+    import threading
+    import time
+    from contextlib import ExitStack
+
+    from ergora.agents.backend_adapters import antigravity as agy_mod
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+    from ergora.agents.backend_adapters.base import Invocation
+    from ergora.evidence import mcp_cleanup
+    from ergora.runtime import landlock
+
+    _, prepared, _ = scoped
+    git = ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"]
+    repo = tmp_path / "hard-repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), *git, "init", "-q"], check=True)
+    (repo / "a.txt").write_text("ALPHA_CONTENT\n", encoding="utf-8")
+    (repo / "b.txt").write_text("BETA_CONTENT_LONGER\n", encoding="utf-8")
+    (repo / "sub").mkdir()
+    (repo / "sub" / "nested.txt").write_text("NESTED_HIT\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), *git, "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), *git, "commit", "-qm", "init"], check=True)
+    commit = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"]).decode().strip()
+    a_oid = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD:a.txt"]).decode().strip()
+    b_oid = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD:b.txt"]).decode().strip()
+
+    desc = task_mcp.materialize_repo_view(repo, commit, tmp_path / "hard-snap")
+    assert "inventory_sha256" in desc
+
+    # 1. Redirected objects/pack and loose-object fanout symlinks are tracked in physical store dirs and Landlock check.
+    redir_repo = tmp_path / "redir-repo"
+    redir_repo.mkdir()
+    subprocess.run(["git", "-C", str(redir_repo), *git, "init", "-q"], check=True)
+    (redir_repo / "x.txt").write_text("LOOSE_FANOUT_DATA\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(redir_repo), *git, "add", "x.txt"], check=True)
+    subprocess.run(["git", "-C", str(redir_repo), *git, "commit", "-qm", "init"], check=True)
+    redir_commit = subprocess.check_output(["git", "-C", str(redir_repo), "rev-parse", "HEAD"]).decode().strip()
+    ext_pack_holder = tmp_path / "ext-pack-holder"
+    ext_pack_holder.mkdir()
+    ext_pack_dir = ext_pack_holder / "pack"
+    (redir_repo / ".git" / "objects" / "pack").rename(ext_pack_dir)
+    (redir_repo / ".git" / "objects" / "pack").symlink_to(ext_pack_dir)
+    fanout_dirs = [p for p in (redir_repo / ".git" / "objects").iterdir() if len(p.name) == 2 and p.is_dir()]
+    assert fanout_dirs
+    ext_fanout_holder = tmp_path / "ext-fanout-holder"
+    ext_fanout_holder.mkdir()
+    ext_fanout_dir = ext_fanout_holder / fanout_dirs[0].name
+    fanout_dirs[0].rename(ext_fanout_dir)
+    (redir_repo / ".git" / "objects" / fanout_dirs[0].name).symlink_to(ext_fanout_dir)
+    redir_desc = task_mcp.materialize_repo_view(redir_repo, redir_commit, tmp_path / "redir-snap")
+    store_dirs = mcp_cleanup.resolve_git_physical_store_dirs(Path(redir_desc["git_dir"]), None)
+    assert ext_pack_dir.resolve() in store_dirs
+    assert ext_fanout_dir.resolve() in store_dirs
+    if landlock.probe_landlock().supported:
+        monkeypatch.setenv("HOME", str(tmp_path / "acct-redir"))
+        adapter = AntigravityBackend({"tool": "antigravity-cli", "executable": sys.executable})
+        for tag, grant_dir in (("pack-sym", ext_pack_holder), ("fanout-sym", ext_fanout_holder)):
+            cwd, proto, rt = tmp_path / f"cwd-{tag}", tmp_path / f"proto-{tag}", tmp_path / f"rt-{tag}"
+            cwd.mkdir()
+            proto.mkdir()
+            (rt / "tmp").mkdir(parents=True)
+            iso_home = tmp_path / f"home-{tag}"
+            (iso_home / ".gemini" / "config").mkdir(parents=True)
+            (iso_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+            sc = task_mcp.freeze(
+                prepared, hashlib.sha256(tag.encode()).hexdigest()[:32], tmp_path / f"{tag}.scope.json",
+                repo_view=redir_desc, max_response_bytes=adapter.max_task_mcp_response_bytes(),
+            )
+            inv = Invocation("reviewer", "inspect", cwd, proto, 10, None, "task-mcp", task_mcp.launch(sc, proto / "a.jsonl"))
+            with ExitStack() as rb, pytest.raises(ValueError, match="overlaps raw Git metadata"):
+                agy_mod._task_mcp_landlock(inv, rt, iso_home, [grant_dir], rb)
+
+    # Alternates deduplicates identical git_dir/common_dir and rejects quoted alternates syntax.
+    alt_reads = [0]
+    real_read_alts = mcp_cleanup._read_alternates_entries
+
+    def counting_read_alts(obj_dir: Path):
+        alt_reads[0] += 1
+        return real_read_alts(obj_dir)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(mcp_cleanup, "_read_alternates_entries", counting_read_alts)
+        mcp_cleanup.resolve_git_physical_store_dirs((repo / ".git").resolve(), (repo / ".git").resolve())
+    assert alt_reads[0] == 1
+    quoted_git = tmp_path / "quoted-alt-git"
+    subprocess.run(["git", "--git-dir", str(quoted_git), "init", "--bare", "-q"], check=True)
+    (quoted_git / "objects" / "info" / "alternates").write_text('"/tmp/quoted"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported quoted"):
+        mcp_cleanup.resolve_git_physical_store_dirs(quoted_git.resolve(), None)
+
+    # 2. Rogue listener holding the EXACT valid attempt token forging path-to-OID mapping is caught by inventory_sha256.
+    if sys.platform == "linux":
+        priv_dir = tmp_path / "priv-rogue-tok"
+        priv_dir.mkdir(mode=0o700)
+        priv_dir.chmod(0o700)
+        rogue_tok = "a" * 64
+        rogue_key = rogue_tok.encode("ascii")
+        rogue_sock = priv_dir / "same-token-rogue.sock"
+        srv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        task_mcp._bind_unix_socket(srv, rogue_sock)
+        srv.listen(1)
+
+        def _serve_swapped() -> None:
+            conn, _ = srv.accept()
+            try:
+                req = json.loads(conn.recv(8192).decode("utf-8"))
+                # Swap a.txt -> b_oid and b.txt -> a_oid with a VALID HMAC using the shared attempt token.
+                payload = {
+                    "ok": True,
+                    "nonce": req["nonce"],
+                    "materialization_sha256": desc["materialization_sha256"],
+                    "commit": desc["commit"],
+                    "tree_sha": desc["tree_sha"],
+                    "offset": 0,
+                    "objects": [
+                        ["a.txt", b_oid, len(b"BETA_CONTENT_LONGER\n")],
+                        ["b.txt", a_oid, len(b"ALPHA_CONTENT\n")],
+                        ["sub/nested.txt", a_oid, len(b"ALPHA_CONTENT\n")],
+                    ],
+                    "next_offset": None,
+                }
+                payload["mac"] = task_mcp._proxy_hmac(rogue_key, "resp", payload)
+                conn.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode("ascii"))
+            finally:
+                conn.close()
+                srv.close()
+
+        t = threading.Thread(target=_serve_swapped, daemon=True)
+        t.start()
+        try:
+            rogue_scope = task_mcp.freeze(prepared, "e" * 32, tmp_path / "rogue-tok.scope.json", repo_view=desc)
+            with monkeypatch.context() as mp:
+                mp.setenv(task_mcp.GIT_STORE_SOCKET_ENV, str(rogue_sock))
+                mp.setenv(task_mcp.GIT_STORE_AUTH_ENV, rogue_tok)
+                with pytest.raises(ValueError, match="sealed descriptor"):
+                    task_mcp.ResourceView.load(Path(rogue_scope["path"]), rogue_scope["sha256"])
+        finally:
+            t.join(timeout=3.0)
+
+        # 3. _run_git_bounded never deadlocks when a grandchild inherits stderr (normal exit) or stdout (timeout).
+        if os.name == "posix":
+            t0 = time.monotonic()
+            rc, out, _err = task_mcp._run_git_bounded(
+                [
+                    sys.executable, "-c",
+                    "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+                    "stdout=subprocess.DEVNULL); sys.stdout.buffer.write(b'ok\\n')",
+                ],
+                dict(os.environ),
+                timeout=5.0,
+            )
+            assert rc == 0 and out == b"ok\n" and (time.monotonic() - t0) < 3.0
+
+            t1 = time.monotonic()
+            with pytest.raises(ValueError, match="timed out"):
+                task_mcp._run_git_bounded(
+                    [
+                        sys.executable, "-c",
+                        "import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); p.wait()",
+                    ],
+                    dict(os.environ),
+                    timeout=0.35,
+                )
+            assert (time.monotonic() - t1) < 3.0
+
+        # 4. Proxy deadline covers contended _store._lock wait, close() is bounded under held lock,
+        # and deeply nested JSON triggers RecursionError cleanly without killing the server.
+        with monkeypatch.context() as mp:
+            mp.setattr(task_mcp, "_PROXY_REQUEST_TIMEOUT", 0.3)
+            mp.setattr(task_mcp, "_PROXY_CLOSE_TIMEOUT", 0.3)
+            dl_sock = priv_dir / "deadline-lock.sock"
+            dl_proxy = task_mcp.GitObjectProxyServer(desc, dl_sock)
+            try:
+                # Deeply nested JSON (within 16 KiB) handled cleanly.
+                with _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM) as c_nest:
+                    task_mcp._connect_unix_socket(c_nest, dl_sock)
+                    c_nest.settimeout(2.0)
+                    c_nest.sendall(b"[" * 2000 + b"]" * 2000 + b"\n")
+                    reply = json.loads(c_nest.recv(4096).decode("utf-8"))
+                    assert reply["ok"] is False
+
+                # Hold _store._lock and prove read_blob times out at request deadline (not 30s) and close() is bounded.
+                dl_proxy._store._lock.acquire()
+                try:
+                    t_req = time.monotonic()
+                    remote_dl = task_mcp._RemoteGitObjectStore(
+                        dl_sock, token=dl_proxy.token, materialization_sha256=desc["materialization_sha256"],
+                    )
+                    with pytest.raises(ValueError, match="proxy error|timed out|rejected|mutual authentication"):
+                        remote_dl.read_blob_bytes(a_oid, len(b"ALPHA_CONTENT\n"))
+                    assert (time.monotonic() - t_req) < 2.0
+                    t_cls = time.monotonic()
+                    with pytest.raises(ValueError, match="worker I/O remained active"):
+                        dl_proxy.close()
+                    assert (time.monotonic() - t_cls) < 2.0
+                finally:
+                    dl_proxy._store._lock.release()
+            finally:
+                dl_proxy.close()
+
+    # 5. verify_blobs_content streams intact inventories exceeding legacy 128 MiB aggregate cap consistently with capture.
+    with monkeypatch.context() as mp:
+        mp.setattr(task_mcp, "_REPO_BYTES", 10)
+        task_mcp.verify_repo_materialization(desc, check_git=True, verify_blobs=True)
+
+    # 6. Concurrent LRU eviction during grep preview/line-index never causes an extra physical fetch.
+    grep_scope = task_mcp.freeze(prepared, "f" * 32, tmp_path / "evict-grep.scope.json", repo_view=desc)
+    with task_mcp.ResourceView.load(Path(grep_scope["path"]), grep_scope["sha256"]) as evict_view:
+        assert evict_view._git_store is not None
+        real_preview = task_mcp._grep_preview_parts
+
+        def evicting_preview(ctx, hit_offset, needle_len):
+            with evict_view._git_store._lock:
+                evict_view._git_store._cache.clear()
+                evict_view._git_store._cache_bytes = 0
+            return real_preview(ctx, hit_offset, needle_len)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(task_mcp, "_grep_preview_parts", evicting_preview)
+            page = evict_view.grep("ALPHA_CONTENT", path="repo/a.txt", max_scan_bytes=65_536)
+        assert [h["uri"] for h in page["hits"]] == ["repo/a.txt"]
+        assert evict_view._git_store.bytes_read == len(b"ALPHA_CONTENT\n")
+
+    # 7. _git_recorded_worktrees enforces bounded config stdout limit.
+    wt_repo = tmp_path / "wt-cap-repo"
+    wt_repo.mkdir()
+    subprocess.run(["git", "-C", str(wt_repo), *git, "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(wt_repo), "config", "core.worktree", str(wt_repo)], check=True)
+    with monkeypatch.context() as mp:
+        mp.setattr(mcp_cleanup, "_MAX_GIT_CONFIG_STDOUT_BYTES", 8)
+        with pytest.raises(ValueError, match="bounded limit"):
+            mcp_cleanup._git_recorded_worktrees((wt_repo / ".git").resolve(), (wt_repo / ".git").resolve())
+
+    # 8. Duplicate tree entry names and file/directory collisions (tree or overlay) are rejected.
+    dup_tree = subprocess.check_output(
+        ["git", "-C", str(repo), "mktree"],
+        input=f"100644 blob {a_oid}\tdup.txt\n100644 blob {b_oid}\tdup.txt\n".encode(),
+    ).decode().strip()
+    dup_commit = subprocess.check_output(
+        ["git", "-C", str(repo), *git, "commit-tree", dup_tree, "-m", "dup"],
+    ).decode().strip()
+    with pytest.raises(ValueError, match="Duplicate or conflicting Git tree entry"):
+        task_mcp.materialize_repo_view(repo, dup_commit, tmp_path / "dup-snap")
+
+    sub_tree = subprocess.check_output(
+        ["git", "-C", str(repo), "mktree"],
+        input=f"100644 blob {a_oid}\tchild.txt\n".encode(),
+    ).decode().strip()
+    clash_tree = subprocess.check_output(
+        ["git", "-C", str(repo), "mktree"],
+        input=f"100644 blob {a_oid}\tclash\n040000 tree {sub_tree}\tclash\n".encode(),
+    ).decode().strip()
+    clash_commit = subprocess.check_output(
+        ["git", "-C", str(repo), *git, "commit-tree", clash_tree, "-m", "clash"],
+    ).decode().strip()
+    with pytest.raises(ValueError, match="Duplicate or conflicting Git tree entry"):
+        task_mcp.materialize_repo_view(repo, clash_commit, tmp_path / "clash-snap", paths=["clash/child.txt"])
+
+    with pytest.raises(ValueError, match="collision between file and directory"):
+        task_mcp.materialize_repo_view(repo, commit, tmp_path / "ov-clash-1", overlay={"sub": a_oid})
+    with pytest.raises(ValueError, match="collision between file and directory"):
+        task_mcp.materialize_repo_view(repo, commit, tmp_path / "ov-clash-2", overlay={"a.txt/child.txt": b_oid})
+
+    # 9. Duplicate selected name between ordinary file and symlink in the same tree is rejected.
+    sym_clash_tree = subprocess.check_output(
+        ["git", "-C", str(repo), "mktree"],
+        input=f"100644 blob {a_oid}\tlink_clash\n120000 blob {b_oid}\tlink_clash\n".encode(),
+    ).decode().strip()
+    sym_clash_commit = subprocess.check_output(
+        ["git", "-C", str(repo), *git, "commit-tree", sym_clash_tree, "-m", "sym-clash"],
+    ).decode().strip()
+    with pytest.raises(ValueError, match="Duplicate or conflicting Git tree entry"):
+        task_mcp.materialize_repo_view(repo, sym_clash_commit, tmp_path / "sym-clash-snap")
+
+    # 10. Loose-object symlinks and symlink-discovered alternates are resolved recursively.
+    loose_ext = tmp_path / "loose-external"
+    loose_ext.mkdir()
+    loose_target = loose_ext / "obj"
+    loose_target.write_bytes(b"x")
+    alt_a = tmp_path / "alt-a"
+    alt_b = tmp_path / "alt-b"
+    (alt_a / "info").mkdir(parents=True)
+    alt_b.mkdir()
+    (alt_a / "info" / "alternates").write_text(str(alt_b) + "\n", encoding="utf-8")
+    obj_repo = tmp_path / "loose-alt-repo"
+    obj_repo.mkdir()
+    subprocess.run(["git", "-C", str(obj_repo), *git, "init", "-q"], check=True)
+    obj_root = obj_repo / ".git" / "objects"
+    (obj_root / "ab").mkdir(exist_ok=True)
+    (obj_root / "ab" / ("c" * 38)).symlink_to(loose_target)
+    # Symlink objects/cd -> alt_a puts alt_a into seen before info/alternates references alt_a;
+    # alt_a's own info/alternates -> alt_b must still be traversed!
+    (obj_root / "cd").symlink_to(alt_a)
+    (obj_root / "info").mkdir(exist_ok=True)
+    (obj_root / "info" / "alternates").write_text(str(alt_a) + "\n", encoding="utf-8")
+    phys_dirs = mcp_cleanup.resolve_git_physical_store_dirs((obj_repo / ".git").resolve(), (obj_repo / ".git").resolve())
+    assert loose_ext.resolve() in phys_dirs
+    assert alt_a.resolve() in phys_dirs
+    assert alt_b.resolve() in phys_dirs
+
+    # 11. _ManagedGitWorker keeps an exited worker unreaped across abort() -> close() and never signals a reaped PGID.
+    if os.name == "posix":
+        exiting = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+        worker = task_mcp._ManagedGitWorker(exiting)
+        deadline_exit = time.monotonic() + 5.0
+        while worker.is_alive() and time.monotonic() < deadline_exit:
+            time.sleep(0.01)
+        assert not worker.is_alive()
+        assert worker._reaped is False
+        killpg_calls: list[tuple[int, bool]] = []
+        real_killpg = os.killpg
+
+        def spy_killpg(pgid: int, sig: int) -> None:
+            killpg_calls.append((pgid, worker._reaped))
+            real_killpg(pgid, sig)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "killpg", spy_killpg)
+            # Exercise the actual _GitObjectStore.close() sequence: kill_tree()/abort() FIRST while zombie is unreaped,
+            # then close(force=True) reaps once, then repeated abort/close emit zero post-reap killpg calls.
+            worker.kill_tree()
+            assert worker._reaped is False
+            worker.close(force=True)
+            assert worker._reaped is True
+            worker.kill_tree()
+            worker.close(force=True)
+        assert killpg_calls and all(not was_reaped for _, was_reaped in killpg_calls)
+        assert len(killpg_calls) == 2
+
+        # 12. _run_bounded_git_config kills descendants retaining stderr even when stdout limit raises after leader exit.
+        cfg_gc_pid = tmp_path / "cfg_gc.pid"
+        cfg_script = (
+            "import json, subprocess, sys; "
+            f"gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], stdout=subprocess.DEVNULL); "
+            f"open({str(cfg_gc_pid)!r}, 'w').write(str(gc.pid)); "
+            "sys.stdout.buffer.write(b'X' * 128); sys.stdout.buffer.flush()"
+        )
+        t_cfg = time.monotonic()
+        with monkeypatch.context() as mp:
+            mp.setattr(mcp_cleanup, "_MAX_GIT_CONFIG_STDOUT_BYTES", 16)
+            with pytest.raises(ValueError, match="bounded limit"):
+                mcp_cleanup._run_bounded_git_config([sys.executable, "-c", cfg_script], dict(os.environ))
+        assert (time.monotonic() - t_cfg) < 5.0
+        if cfg_gc_pid.exists():
+            gc_pid = int(cfg_gc_pid.read_text(encoding="utf-8"))
+            alive_non_zombie = False
+            try:
+                stat_text = Path(f"/proc/{gc_pid}/stat").read_text(encoding="utf-8")
+                state_char = stat_text.rsplit(")", 1)[1].split()[0]
+                alive_non_zombie = state_char != "Z"
+            except OSError:
+                alive_non_zombie = False
+            assert not alive_non_zombie
+
+    # 13. Native proxy grep bounds cold RPC count per page and advances next_cursor deterministically.
+    if os.name == "posix":
+        cold_repo = tmp_path / "cold-rpc-repo"
+        cold_repo.mkdir()
+        subprocess.run(["git", "-C", str(cold_repo), *git, "init", "-q"], check=True)
+        for i in range(25):
+            content = f"file {i:02d} filler payload line\n" + ("PROXY_TARGET_HIT\n" if i == 24 else "")
+            (cold_repo / f"f_{i:02d}.txt").write_text(content, encoding="utf-8")
+        subprocess.run(["git", "-C", str(cold_repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(cold_repo), *git, "commit", "-q", "-m", "25 cold files"], check=True)
+        cold_commit = subprocess.check_output(["git", "-C", str(cold_repo), "rev-parse", "HEAD"]).decode().strip()
+        cold_desc = task_mcp.materialize_repo_view(cold_repo, cold_commit, tmp_path / "cold-rpc-snap")
+        cold_scope = task_mcp.freeze(prepared, "e" * 32, tmp_path / "cold-rpc.scope.json", repo_view=cold_desc)
+        cold_sock = tmp_path / "cold-rpc.sock"
+        cold_proxy = task_mcp.GitObjectProxyServer(cold_desc, cold_sock)
+        try:
+            with monkeypatch.context() as mp:
+                mp.setenv(task_mcp.GIT_STORE_SOCKET_ENV, str(cold_sock))
+                mp.setenv(task_mcp.GIT_STORE_AUTH_ENV, cold_proxy.token)
+                mp.setattr(task_mcp, "_GIT_GREP_MAX_COLD_READS", 8)
+                with task_mcp.ResourceView.load(Path(cold_scope["path"]), cold_scope["sha256"]) as remote_view:
+                    assert isinstance(remote_view._git_store, task_mcp._RemoteGitObjectStore)
+                    rpc_count = [0]
+                    real_fetch = remote_view._git_store._fetch_verified_blob
+
+                    def counting_fetch(*args, **kwargs):
+                        rpc_count[0] += 1
+                        return real_fetch(*args, **kwargs)
+
+                    mp.setattr(remote_view._git_store, "_fetch_verified_blob", counting_fetch)
+                    all_hits = []
+                    cursor: int | None = 0
+                    page_rpcs: list[int] = []
+                    while cursor is not None:
+                        before = rpc_count[0]
+                        pg = remote_view.grep("PROXY_TARGET_HIT", cursor=cursor)
+                        page_rpcs.append(rpc_count[0] - before)
+                        all_hits.extend(pg["hits"])
+                        assert pg["next_cursor"] is None or pg["next_cursor"] > cursor
+                        cursor = pg["next_cursor"]
+                    assert all(1 <= count <= 8 for count in page_rpcs), page_rpcs
+                    assert len(page_rpcs) == 4
+                    assert [h["uri"] for h in all_hits] == ["repo/f_24.txt"]
+        finally:
+            cold_proxy.close()
+
+    # 14. Streaming verify_blobs_content verifies blobs larger than one 64 KiB pipe chunk cleanly.
+    big_repo = tmp_path / "stream-verify-repo"
+    big_repo.mkdir()
+    subprocess.run(["git", "-C", str(big_repo), *git, "init", "-q"], check=True)
+    (big_repo / "large.bin").write_bytes(b"ABCD1234" * 20_000)  # 160 KiB (> 2x 64 KiB chunks)
+    subprocess.run(["git", "-C", str(big_repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(big_repo), *git, "commit", "-q", "-m", "large"], check=True)
+    big_commit = subprocess.check_output(["git", "-C", str(big_repo), "rev-parse", "HEAD"]).decode().strip()
+    big_desc = task_mcp.materialize_repo_view(big_repo, big_commit, tmp_path / "stream-verify-snap")
+    task_mcp.verify_repo_materialization(big_desc, check_git=True, verify_blobs=True)
+
+    # 15. Symlinked Git metadata outside objects/ (e.g. .git/config) is tracked for isolation and Landlock checks.
+    meta_ext_holder = tmp_path / "meta-ext-holder"
+    meta_ext_holder.mkdir()
+    meta_repo = tmp_path / "meta-sym-repo"
+    meta_repo.mkdir()
+    subprocess.run(["git", "-C", str(meta_repo), *git, "init", "-q"], check=True)
+    (meta_repo / "m.txt").write_text("META_OK\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(meta_repo), "add", "m.txt"], check=True)
+    subprocess.run(["git", "-C", str(meta_repo), *git, "commit", "-q", "-m", "m"], check=True)
+    meta_commit = subprocess.check_output(["git", "-C", str(meta_repo), "rev-parse", "HEAD"]).decode().strip()
+    ext_cfg = meta_ext_holder / "config"
+    (meta_repo / ".git" / "config").rename(ext_cfg)
+    (meta_repo / ".git" / "config").symlink_to(ext_cfg)
+    meta_desc = task_mcp.materialize_repo_view(meta_repo, meta_commit, tmp_path / "meta-sym-snap")
+    meta_dirs = mcp_cleanup.resolve_git_physical_store_dirs(Path(meta_desc["git_dir"]), None)
+    assert meta_ext_holder.resolve() in meta_dirs
+    if landlock.probe_landlock().supported:
+        monkeypatch.setenv("HOME", str(tmp_path / "acct-meta"))
+        adapter = AntigravityBackend({"tool": "antigravity-cli", "executable": sys.executable})
+        cwd, proto, rt = tmp_path / "cwd-meta", tmp_path / "proto-meta", tmp_path / "rt-meta"
+        cwd.mkdir()
+        proto.mkdir()
+        (rt / "tmp").mkdir(parents=True)
+        iso_home = tmp_path / "home-meta"
+        (iso_home / ".gemini" / "config").mkdir(parents=True)
+        (iso_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        meta_scope = task_mcp.freeze(
+            prepared,
+            hashlib.sha256(b"meta-sym").hexdigest()[:32],
+            tmp_path / "meta-sym.scope.json",
+            repo_view=meta_desc,
+            max_response_bytes=adapter.max_task_mcp_response_bytes(),
+        )
+        meta_launch = task_mcp.launch(meta_scope, proto / "meta-sym.jsonl")
+        inv = Invocation("reviewer", "inspect", cwd, proto, 10, None, "task-mcp", meta_launch)
+        with ExitStack() as rollback, pytest.raises(ValueError, match="overlaps raw Git metadata"):
+            agy_mod._task_mcp_landlock(inv, rt, iso_home, [meta_ext_holder], rollback)
+
+    # 16. Cold grep enforces wall-clock page deadline through the native proxy (returns cursor before timeout).
+    if os.name == "posix":
+        slow_sock = tmp_path / "slow-cold-rpc.sock"
+        slow_proxy = task_mcp.GitObjectProxyServer(cold_desc, slow_sock)
+        try:
+            with monkeypatch.context() as mp:
+                mp.setenv(task_mcp.GIT_STORE_SOCKET_ENV, str(slow_sock))
+                mp.setenv(task_mcp.GIT_STORE_AUTH_ENV, slow_proxy.token)
+                mp.setattr(task_mcp, "_GIT_GREP_MAX_COLD_READS", 512)
+                mp.setattr(task_mcp, "_GIT_GREP_PAGE_BUDGET_SECONDS", 0.12)
+                with task_mcp.ResourceView.load(Path(cold_scope["path"]), cold_scope["sha256"]) as slow_view:
+                    assert isinstance(slow_view._git_store, task_mcp._RemoteGitObjectStore)
+                    real_slow_fetch = slow_view._git_store._fetch_verified_blob
+
+                    def delayed_fetch(*args, **kwargs):
+                        time.sleep(0.05)
+                        return real_slow_fetch(*args, **kwargs)
+
+                    mp.setattr(slow_view._git_store, "_fetch_verified_blob", delayed_fetch)
+                    t_pg = time.monotonic()
+                    pg1 = slow_view.grep("PROXY_TARGET_HIT", cursor=0)
+                    elapsed_pg1 = time.monotonic() - t_pg
+                    assert elapsed_pg1 < 1.0
+                    assert pg1["next_cursor"] is not None and pg1["next_cursor"] > 0
+                    found_hits = list(pg1["hits"])
+                    cur = pg1["next_cursor"]
+                    while cur is not None:
+                        pgn = slow_view.grep("PROXY_TARGET_HIT", cursor=cur)
+                        found_hits.extend(pgn["hits"])
+                        assert pgn["next_cursor"] is None or pgn["next_cursor"] > cur
+                        cur = pgn["next_cursor"]
+                    assert [h["uri"] for h in found_hits] == ["repo/f_24.txt"]
+        finally:
+            slow_proxy.close()
+
+    # 17. Bare repository (repository == git_dir) materializes and verifies without false worktree rejection.
+    bare_repo = tmp_path / "bare-repo.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(repo), str(bare_repo)], check=True)
+    bare_desc = task_mcp.materialize_repo_view(bare_repo, commit, tmp_path / "bare-snap")
+    task_mcp.verify_repo_materialization(bare_desc, check_git=True, verify_blobs=True)
+
+    # 18. Nested redirected metadata (symlinked refs dir -> nested symlink), linked worktree metadata, and
+    # objects/info symlinks are all discovered by resolve_git_physical_store_dirs.
+    nested_repo = tmp_path / "nested-meta-repo"
+    nested_repo.mkdir()
+    subprocess.run(["git", "-C", str(nested_repo), *git, "init", "-q"], check=True)
+    (nested_repo / "n.txt").write_text("NESTED_OK\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(nested_repo), "add", "n.txt"], check=True)
+    subprocess.run(["git", "-C", str(nested_repo), *git, "commit", "-q", "-m", "n"], check=True)
+    nested_wt = tmp_path / "nested-meta-wt"
+    subprocess.run(["git", "-C", str(nested_repo), "worktree", "add", "-q", "--detach", str(nested_wt)], check=True)
+    ext_refs_dir = tmp_path / "ext-refs-dir"
+    ext_refs_leaf_holder = tmp_path / "ext-refs-leaf"
+    ext_refs_leaf_holder.mkdir()
+    (nested_repo / ".git" / "refs").rename(ext_refs_dir)
+    (nested_repo / ".git" / "refs").symlink_to(ext_refs_dir)
+    ext_ref_leaf = ext_refs_leaf_holder / "marker"
+    ext_ref_leaf.write_text("leaf\n", encoding="utf-8")
+    (ext_refs_dir / "nested-link").symlink_to(ext_ref_leaf)
+    ext_info_holder = tmp_path / "ext-obj-info"
+    ext_info_holder.mkdir()
+    ext_graph = ext_info_holder / "commit-graph"
+    ext_graph.write_bytes(b"CGPH")
+    (nested_repo / ".git" / "objects" / "info" / "commit-graph").symlink_to(ext_graph)
+    ext_wt_idx_holder = tmp_path / "ext-wt-idx"
+    ext_wt_idx_holder.mkdir()
+    wt_meta_dir = next((nested_repo / ".git" / "worktrees").iterdir())
+    ext_wt_idx = ext_wt_idx_holder / "index"
+    (wt_meta_dir / "index").rename(ext_wt_idx)
+    (wt_meta_dir / "index").symlink_to(ext_wt_idx)
+    nested_dirs = mcp_cleanup.resolve_git_physical_store_dirs(nested_repo / ".git", None)
+    assert ext_refs_dir.resolve() in nested_dirs
+    assert ext_refs_leaf_holder.resolve() in nested_dirs
+    assert ext_info_holder.resolve() in nested_dirs
+    assert ext_wt_idx_holder.resolve() in nested_dirs
+
+    # 19. Landlock checks apply to BOTH sealed-files fallback (>8 MiB) AND live checkout with separate git_dir.
+    if landlock.probe_landlock().supported:
+        monkeypatch.setenv("HOME", str(tmp_path / "acct-iso2"))
+        adapter2 = AntigravityBackend({"tool": "antigravity-cli", "executable": sys.executable})
+
+        def _assert_landlock_blocked(repo_desc: dict, overlap_dir: Path, tag: str) -> None:
+            cwd_i, proto_i, rt_i = tmp_path / f"cwd-{tag}", tmp_path / f"proto-{tag}", tmp_path / f"rt-{tag}"
+            cwd_i.mkdir()
+            proto_i.mkdir()
+            (rt_i / "tmp").mkdir(parents=True)
+            iso_h = tmp_path / f"home-{tag}"
+            (iso_h / ".gemini" / "config").mkdir(parents=True)
+            (iso_h / ".gemini" / "antigravity-cli").mkdir(parents=True)
+            sc = task_mcp.freeze(
+                prepared,
+                hashlib.sha256(tag.encode()).hexdigest()[:32],
+                tmp_path / f"{tag}.scope.json",
+                repo_view=repo_desc,
+                max_response_bytes=adapter2.max_task_mcp_response_bytes(),
+            )
+            ln = task_mcp.launch(sc, proto_i / f"{tag}.jsonl")
+            iv = Invocation("reviewer", "inspect", cwd_i, proto_i, 10, None, "task-mcp", ln)
+            with ExitStack() as rb, pytest.raises(ValueError, match="overlaps raw Git metadata"):
+                agy_mod._task_mcp_landlock(iv, rt_i, iso_h, [overlap_dir], rb)
+
+        # Oversized-blob sealed fallback still blocks overlapping .git / repo grants.
+        big_fb_repo = tmp_path / "oversized-fb-repo"
+        big_fb_repo.mkdir()
+        subprocess.run(["git", "-C", str(big_fb_repo), *git, "init", "-q"], check=True)
+        (big_fb_repo / "small.txt").write_text("hi\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(big_fb_repo), "add", "small.txt"], check=True)
+        subprocess.run(["git", "-C", str(big_fb_repo), *git, "commit", "-q", "-m", "fb"], check=True)
+        fb_commit = subprocess.check_output(["git", "-C", str(big_fb_repo), "rev-parse", "HEAD"]).decode().strip()
+        sealed_fb_desc = task_mcp.materialize_sealed_repo_view(big_fb_repo, fb_commit, tmp_path / "sealed-fb-snap")
+        _assert_landlock_blocked(sealed_fb_desc, big_fb_repo / ".git", "sealed-fallback-git")
+
+        # Separate git_dir outside grant still blocks overlapping live checkout directory.
+        sep_git_dir = tmp_path / "sep-git-store"
+        sep_checkout = tmp_path / "sep-checkout-holder" / "work"
+        sep_checkout.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", "--separate-git-dir", str(sep_git_dir), str(sep_checkout)], check=True)
+        (sep_checkout / "ok.txt").write_text("OK\n", encoding="utf-8")
+        (sep_checkout / "uncommitted.txt").write_text("SECRET\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(sep_checkout), "add", "ok.txt"], check=True)
+        subprocess.run(["git", "-C", str(sep_checkout), *git, "commit", "-q", "-m", "sep"], check=True)
+        sep_commit = subprocess.check_output(["git", "-C", str(sep_checkout), "rev-parse", "HEAD"]).decode().strip()
+        sep_desc = task_mcp.materialize_repo_view(sep_checkout, sep_commit, tmp_path / "sep-snap")
+        _assert_landlock_blocked(sep_desc, sep_checkout.parent, "sep-live-checkout")
+
+    # 20. Linux Git runners preserve exact exit codes under SIGCHLD=SIG_IGN via the subreaper receipt,
+    # while non-Linux POSIX fails closed on auto-reaped children without signaling recycled PIDs/PGIDs.
+    if sys.platform == "linux":
+        git_ign_script = (
+            "import os, signal, sys; "
+            "from ergora.agents import mcp as task_mcp; "
+            "from ergora.evidence import mcp_cleanup; "
+            "signal.signal(signal.SIGCHLD, signal.SIG_IGN); "
+            "rc0, out0, _ = task_mcp._run_git_bounded([sys.executable, '-c', 'import sys; sys.stdout.buffer.write(b\"ok\")'], dict(os.environ), timeout=10.0); "
+            "assert rc0 == 0 and out0 == b'ok', (rc0, out0); "
+            "rc7, _, _ = task_mcp._run_git_bounded([sys.executable, '-c', 'raise SystemExit(7)'], dict(os.environ), timeout=10.0); "
+            "assert rc7 == 7, rc7; "
+            "rc9, _, _ = mcp_cleanup._run_bounded_git_config([sys.executable, '-c', 'raise SystemExit(9)'], dict(os.environ)); "
+            "assert rc9 == 9, rc9"
+        )
+        ign_res = subprocess.run([sys.executable, "-c", git_ign_script], capture_output=True, text=True, timeout=20, check=False)
+        assert ign_res.returncode == 0, ign_res.stderr
+    if os.name == "posix" and hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+        signaled: list[tuple[str, int]] = []
+        with monkeypatch.context() as mp:
+            mp.setattr(sys, "platform", "darwin")
+            mp.setattr(os, "waitid", lambda *_a, **_kw: (_ for _ in ()).throw(ChildProcessError("auto-reaped")))
+            mp.setattr(os, "killpg", lambda pid, sig: signaled.append(("killpg", pid)))
+            mp.setattr(os, "kill", lambda pid, sig: signaled.append(("kill", pid)))
+            with pytest.raises(ValueError, match="exit status unavailable"):
+                task_mcp._run_git_bounded(
+                    [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'ign-ok\\n')"],
+                    dict(os.environ),
+                    timeout=5.0,
+                )
+            assert signaled == []
+
+    # 21. In-flight TimeoutError during cold grep preserves accumulated hits and returns next_cursor.
+    if os.name == "posix":
+        to_sock = tmp_path / "inflight-timeout.sock"
+        to_proxy = task_mcp.GitObjectProxyServer(desc, to_sock)
+        try:
+            to_scope = task_mcp.freeze(prepared, "f" * 32, tmp_path / "to.scope.json", repo_view=desc)
+            with monkeypatch.context() as mp:
+                mp.setenv(task_mcp.GIT_STORE_SOCKET_ENV, str(to_sock))
+                mp.setenv(task_mcp.GIT_STORE_AUTH_ENV, to_proxy.token)
+                with task_mcp.ResourceView.load(Path(to_scope["path"]), to_scope["sha256"]) as to_view:
+                    assert isinstance(to_view._git_store, task_mcp._RemoteGitObjectStore)
+                    real_to_fetch = to_view._git_store._fetch_verified_blob
+                    calls = [0]
+
+                    def timeout_on_second(*args, **kwargs):
+                        calls[0] += 1
+                        if calls[0] == 2:
+                            raise TimeoutError("timed out in recv")
+                        return real_to_fetch(*args, **kwargs)
+
+                    mp.setattr(to_view._git_store, "_fetch_verified_blob", timeout_on_second)
+                    pg_to = to_view.grep("ALPHA_CONTENT", cursor=0)
+                    assert [h["uri"] for h in pg_to["hits"]] == ["repo/a.txt"]
+                    assert pg_to["next_cursor"] is not None and pg_to["next_cursor"] > 0
+        finally:
+            to_proxy.close()
+
+    # 22. Linked-worktree view protects main checkout, pack subdirs (multi-pack-index.d) scan symlinks,
+    # missing sealed source fails closed, and trailing-space Landlock grant cannot bypass overlap check.
+    ext_midx_holder = tmp_path / "ext-midx-holder"
+    ext_midx_holder.mkdir()
+    ext_midx = ext_midx_holder / "midx.idx"
+    ext_midx.write_bytes(b"MIDX")
+    midx_dir = nested_repo / ".git" / "objects" / "pack" / "multi-pack-index.d"
+    midx_dir.mkdir(parents=True, exist_ok=True)
+    (midx_dir / "redir.idx").symlink_to(ext_midx)
+    assert ext_midx_holder.resolve() in mcp_cleanup.resolve_git_physical_store_dirs(nested_repo / ".git", None)
+    wt_commit = subprocess.check_output(["git", "-C", str(nested_wt), "rev-parse", "HEAD"]).decode().strip()
+    wt_desc = task_mcp.materialize_repo_view(nested_wt, wt_commit, tmp_path / "wt-main-prot-snap")
+    wt_iso_dirs = mcp_cleanup.resolve_repo_isolation_dirs(wt_desc)
+    assert nested_repo.resolve() in wt_iso_dirs
+    assert nested_wt.resolve() in wt_iso_dirs
+    with pytest.raises(ValueError, match="unavailable for Landlock isolation"):
+        mcp_cleanup.resolve_repo_isolation_dirs({"repository": str(tmp_path / "deleted-source-repo"), "files": {}})
+    if landlock.probe_landlock().supported:
+        sp_parent = tmp_path / "sp-test"
+        sp_parent.mkdir()
+        sp_repo = sp_parent / "src"
+        sp_repo.mkdir()
+        sp_decoy = sp_parent / "src "
+        sp_decoy.mkdir()
+        subprocess.run(["git", "-C", str(sp_repo), *git, "init", "-q"], check=True)
+        (sp_repo / "ok.txt").write_text("SPACE_OK\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(sp_repo), "add", "ok.txt"], check=True)
+        subprocess.run(["git", "-C", str(sp_repo), *git, "commit", "-q", "-m", "sp"], check=True)
+        sp_commit = subprocess.check_output(["git", "-C", str(sp_repo), "rev-parse", "HEAD"]).decode().strip()
+        sp_desc = task_mcp.materialize_repo_view(sp_repo, sp_commit, tmp_path / "sp-snap")
+        monkeypatch.setenv("HOME", str(tmp_path / "acct-sp"))
+        adapter_sp = AntigravityBackend({"tool": "antigravity-cli", "executable": sys.executable})
+        cwd_s, proto_s, rt_s = tmp_path / "cwd-sp", tmp_path / "proto-sp", tmp_path / "rt-sp"
+        cwd_s.mkdir()
+        proto_s.mkdir()
+        (rt_s / "tmp").mkdir(parents=True)
+        iso_sp = tmp_path / "home-sp"
+        (iso_sp / ".gemini" / "config").mkdir(parents=True)
+        (iso_sp / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        sc_sp = task_mcp.freeze(
+            prepared,
+            hashlib.sha256(b"sp-grant").hexdigest()[:32],
+            tmp_path / "sp-grant.scope.json",
+            repo_view=sp_desc,
+            max_response_bytes=adapter_sp.max_task_mcp_response_bytes(),
+        )
+        ln_sp = task_mcp.launch(sc_sp, proto_s / "sp.jsonl")
+        iv_sp = Invocation("reviewer", "inspect", cwd_s, proto_s, 10, None, "task-mcp", ln_sp)
+        with ExitStack() as rb_sp, pytest.raises(ValueError, match="overlaps raw Git metadata"):
+            agy_mod._task_mcp_landlock(iv_sp, rt_s, iso_sp, [sp_decoy], rb_sp)
+
+    # 23. Mountinfo detects bind-mount aliases of protected subdirectories (both direct, nested under a grant,
+    # nested beneath a protected directory, and U+2028 mount names), hard-linked files in grants are rejected,
+    # separate .git metadata directories and direct non-bare separate git dirs fail closed, trailing-space
+    # core.worktree works, empty selection authenticates root tree, worker/Job cleanup failures propagate,
+    # signed server timeout preserves partial grep pages, and detached subreaper workers outlive spawning threads.
+    alias_repo = tmp_path / "alias-repo"
+    (alias_repo / "src").mkdir(parents=True)
+    (alias_repo / "src" / "secret.txt").write_text("HARDLINK_SECRET\n", encoding="utf-8")
+    alias_grant = tmp_path / "alias-src-mount"
+    alias_grant.mkdir()
+    nested_grant = tmp_path / "grant-containing-bind"
+    (nested_grant / "peek").mkdir(parents=True)
+    u2028_grant = tmp_path / "grant\u2028alias"
+    u2028_grant.mkdir()
+    cr_grant = tmp_path / "grant\ralias"
+    cr_grant.mkdir()
+    submount_grant = tmp_path / "submount-alias"
+    submount_grant.mkdir()
+    raw_mountinfo = b"\n".join([
+        b"1 0 0:99 / / rw - ext4 /dev/vda1 rw",
+        b"2 1 0:99 " + os.fsencode((alias_repo / "src").resolve().as_posix()) + b" " + os.fsencode(alias_grant.resolve().as_posix()) + b" rw - ext4 /dev/vda1 rw",
+        b"3 1 0:99 " + os.fsencode((alias_repo / "src").resolve().as_posix()) + b" " + os.fsencode((nested_grant / "peek").resolve().as_posix()) + b" rw - ext4 /dev/vda1 rw",
+        b"4 1 0:99 " + os.fsencode((alias_repo / "src").resolve().as_posix()) + b" " + os.fsencode(u2028_grant.resolve().as_posix()) + b" rw - ext4 /dev/vda1 rw",
+        b"5 1 0:99 " + os.fsencode((alias_repo / "src").resolve().as_posix()) + b" " + os.fsencode(cr_grant.resolve().as_posix()) + b" rw - ext4 /dev/vda1 rw",
+        b"6 1 0:88 /sub " + os.fsencode((alias_repo / "src").resolve().as_posix()) + b" rw - ext4 /dev/vdb1 rw",
+        b"7 1 0:88 /sub " + os.fsencode(submount_grant.resolve().as_posix()) + b" rw - ext4 /dev/vdb1 rw",
+    ])
+    parsed_mounts = agy_mod._parse_mountinfo_entries(raw_mountinfo)
+    with monkeypatch.context() as mp:
+        mp.setattr(agy_mod, "_read_mountinfo", lambda: parsed_mounts)
+        with pytest.raises(ValueError, match="overlaps raw Git metadata"):
+            agy_mod._check_landlock_excludes_git_store((alias_repo.resolve(),), [alias_grant])
+        with pytest.raises(ValueError, match="overlaps raw Git metadata"):
+            agy_mod._check_landlock_excludes_git_store((alias_repo.resolve(),), [nested_grant])
+        with pytest.raises(ValueError, match="overlaps raw Git metadata"):
+            agy_mod._check_landlock_excludes_git_store((alias_repo.resolve(),), [u2028_grant])
+        with pytest.raises(ValueError, match="overlaps raw Git metadata"):
+            agy_mod._check_landlock_excludes_git_store((alias_repo.resolve(),), [cr_grant])
+        with pytest.raises(ValueError, match="overlaps raw Git metadata"):
+            agy_mod._check_landlock_excludes_git_store((alias_repo.resolve(),), [submount_grant])
+
+    # Hard-linked file inside a grant directory pointing to a protected checkout file is rejected,
+    # and user-owned sys.prefix is never in _root_owned_os_roots().
+    hl_grant = tmp_path / "hardlink-grant"
+    hl_grant.mkdir()
+    os.link(alias_repo / "src" / "secret.txt", hl_grant / "linked_secret.txt")
+    with pytest.raises(ValueError, match="hard link"):
+        agy_mod._check_landlock_excludes_git_store((alias_repo.resolve(),), [hl_grant])
+    if os.geteuid() != 0 and os.access(sys.prefix, os.W_OK):
+        assert Path(sys.prefix).resolve() not in agy_mod._root_owned_os_roots()
+
+    # Subdirectory checkout discovery resolves full top-level checkout so sibling dirs are protected.
+    sub_iso = mcp_cleanup.resolve_repo_isolation_dirs({"mode": "sealed-files", "repository": str(repo / "sub")})
+    assert repo.resolve() in sub_iso
+
+    # Separate Git directory named ".git" fails closed even when a tracked file is hard-linked into its parent,
+    # and a FIFO at .git/index does not block admission.
+    sep_dotgit_parent = tmp_path / "sep-meta-holder"
+    sep_dotgit_parent.mkdir()
+    sep_dotgit = sep_dotgit_parent / ".git"
+    sep_dotgit_main = tmp_path / "sep-dotgit-real-main"
+    sep_dotgit_wt = tmp_path / "sep-dotgit-linked"
+    subprocess.run(["git", "init", "-q", "--separate-git-dir", str(sep_dotgit), str(sep_dotgit_main)], check=True)
+    (sep_dotgit_main / "f.txt").write_text("REAL_MAIN\n", encoding="utf-8")
+    (sep_dotgit_main / "sub").mkdir()
+    (sep_dotgit_main / "sub" / "nested.txt").write_text("REAL_NESTED\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(sep_dotgit_main), "add", "f.txt", "sub/nested.txt"], check=True)
+    subprocess.run(["git", "-C", str(sep_dotgit_main), *git, "commit", "-q", "-m", "init"], check=True)
+    subprocess.run(["git", "-C", str(sep_dotgit_main), "worktree", "add", "-q", str(sep_dotgit_wt), "-b", "lk"], check=True)
+    os.link(sep_dotgit_main / "f.txt", sep_dotgit_parent / "f.txt")
+    (sep_dotgit_parent / "sub").symlink_to(sep_dotgit_main / "sub")
+    dotgit_commit = subprocess.check_output(["git", "-C", str(sep_dotgit_wt), "rev-parse", "HEAD"]).decode().strip()
+    with pytest.raises(ValueError, match="Cannot locate main checkout"):
+        task_mcp.materialize_repo_view(sep_dotgit_wt, dotgit_commit, tmp_path / "sep-dotgit-fail")
+    assert mcp_cleanup._safe_index_rel_parts(b"../escape/f.txt") is None
+    assert mcp_cleanup._safe_index_rel_parts(b"/abs/f.txt") is None
+    if hasattr(os, "mkfifo"):
+        fifo_dir = tmp_path / "fifo-idx"
+        fifo_dir.mkdir()
+        fifo_idx = fifo_dir / "index"
+        os.mkfifo(fifo_idx)
+        assert mcp_cleanup._iter_index_stat_entries(fifo_idx, 20) == []
+
+    # Separate non-bare Git dir with trailing space on BOTH git dir and main checkout (core.worktree).
+    sep_nb_git = tmp_path / "sep-nonbare-store "
+    sep_nb_main = tmp_path / "sep-nonbare-main "
+    sep_nb_wt = tmp_path / "sep-nonbare-linked"
+    subprocess.run(["git", "init", "-q", "--separate-git-dir", str(sep_nb_git), str(sep_nb_main)], check=True)
+    (sep_nb_main / "f.txt").write_text("SEP_MAIN\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(sep_nb_main), "add", "f.txt"], check=True)
+    subprocess.run(["git", "-C", str(sep_nb_main), *git, "commit", "-q", "-m", "init"], check=True)
+    subprocess.run(["git", "-C", str(sep_nb_main), "worktree", "add", "-q", str(sep_nb_wt), "-b", "linked"], check=True)
+    nb_commit = subprocess.check_output(["git", "-C", str(sep_nb_wt), "rev-parse", "HEAD"]).decode().strip()
+    # Without core.worktree on a non-bare separate git dir, both linked worktree and direct git_dir fail closed.
+    with pytest.raises(ValueError, match="Cannot locate main checkout"):
+        task_mcp.materialize_repo_view(sep_nb_wt, nb_commit, tmp_path / "sep-nb-fail-snap")
+    with pytest.raises(ValueError, match="Cannot locate main checkout"):
+        mcp_cleanup.resolve_repo_isolation_dirs({"mode": "sealed-files", "repository": str(sep_nb_git)})
+    # Setting authoritative core.worktree with trailing space succeeds and protects main checkout.
+    subprocess.run(["git", "--git-dir", str(sep_nb_git), "config", "core.worktree", str(sep_nb_main)], check=True)
+    nb_desc = task_mcp.materialize_repo_view(sep_nb_wt, nb_commit, tmp_path / "sep-nb-snap")
+    nb_iso = mcp_cleanup.resolve_repo_isolation_dirs(nb_desc)
+    assert sep_nb_main.resolve() in nb_iso and sep_nb_git.resolve() in nb_iso
+    subprocess.run(["git", "--git-dir", str(sep_nb_git), "config", "--unset", "core.worktree"], check=True)
+    with pytest.raises(ValueError, match="Cannot locate main checkout"):
+        mcp_cleanup.resolve_repo_isolation_dirs(nb_desc)
+
+    # Empty selection paths=[] still authenticates the pinned root tree object.
+    empty_desc = task_mcp.materialize_repo_view(nested_repo, wt_commit, tmp_path / "empty-sel-snap", paths=[])
+    tampered_empty = {**empty_desc}
+    corrupt_tree = "0" * len(empty_desc["tree_sha"])
+    tampered_rec = {k: v for k, v in tampered_empty.items() if k != "materialization_sha256"}
+    tampered_rec["tree_sha"] = corrupt_tree
+    with pytest.raises(ValueError, match="differs from its reserved Git objects"):
+        store_chk = task_mcp._GitObjectStore(Path(empty_desc["git_dir"]))
+        try:
+            store_chk.index_objects(empty_desc["commit"], [], {}, corrupt_tree)
+        finally:
+            store_chk.close()
+    # Direct root-tree check on corrupt tree OID fails even when paths=[].
+    store_tree_chk = task_mcp._GitObjectStore(Path(empty_desc["git_dir"]))
+    try:
+        with store_tree_chk._lock, pytest.raises(ValueError):
+            store_tree_chk._walk_verified_tree(corrupt_tree, None, [])
+    finally:
+        store_tree_chk.close()
+
+    # Windows/Job close failure on success path is not suppressed by bounded Git runners or _ManagedGitWorker.
+    class FailingCloseJob:
+        def terminate(self) -> None:
+            pass
+
+        def close(self) -> None:
+            raise TimeoutError("job still active")
+
+    def fake_job_spawn(factory):
+        return factory(0), FailingCloseJob()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "platform", "darwin")
+        mp.setattr(task_mcp, "spawn_in_process_job", fake_job_spawn)
+        with pytest.raises(ValueError, match="Job cleanup failed"):
+            task_mcp._run_git_bounded([sys.executable, "-c", "pass"], dict(os.environ), timeout=5.0)
+        mp.setattr(mcp_cleanup, "spawn_in_process_job", fake_job_spawn)
+        with pytest.raises(ValueError, match="Job cleanup failed"):
+            mcp_cleanup._run_bounded_git_config([sys.executable, "-c", "pass"], dict(os.environ))
+        dummy_proc = subprocess.Popen([sys.executable, "-c", "pass"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        worker_job = task_mcp._ManagedGitWorker(dummy_proc, job=FailingCloseJob())
+        with pytest.raises(ValueError, match="Managed Git worker Job cleanup failed"):
+            worker_job.close(force=True)
+
+    if sys.platform == "linux":
+        from ergora.runtime import processes as rt_proc
+
+        real_stop_w = rt_proc.stop_linux_subreaper_process
+
+        def fake_unconfirmed_worker(proc, cw, **kw):
+            real_stop_w(proc, cw, **kw)
+            return False
+
+        unconf_store = task_mcp._GitObjectStore(Path(desc["git_dir"]))
+        with unconf_store._lock:
+            unconf_store._ensure_channel()
+        with monkeypatch.context() as mp:
+            mp.setattr(rt_proc, "stop_linux_subreaper_process", fake_unconfirmed_worker)
+            with pytest.raises(ValueError, match="cleanup could not be confirmed"):
+                unconf_store.close()
+
+        # Detached worker spawned from a short-lived thread survives (same exact live PID!) after that thread exits.
+        det_store = task_mcp._GitObjectStore(Path(desc["git_dir"]))
+        try:
+            warm_errors: list[BaseException] = []
+            orig_worker_pid: list[int] = []
+
+            def _warm_in_short_thread() -> None:
+                try:
+                    det_store.read_blob_bytes(a_oid, len(b"ALPHA_CONTENT\n"))
+                    w = det_store._proc_box[0]
+                    assert w is not None
+                    orig_worker_pid.append(w.proc.pid)
+                except BaseException as err:
+                    warm_errors.append(err)
+
+            t_warm = threading.Thread(target=_warm_in_short_thread)
+            t_warm.start()
+            t_warm.join(timeout=10.0)
+            assert not t_warm.is_alive() and not warm_errors and len(orig_worker_pid) == 1
+            assert det_store.read_blob_bytes(b_oid, len(b"BETA_CONTENT_LONGER\n")) == b"BETA_CONTENT_LONGER\n"
+            assert det_store._proc_box[0] is not None and det_store._proc_box[0].proc.pid == orig_worker_pid[0]
+        finally:
+            det_store.close()
+
+        # Timed-out close with active worker does not close worker FDs underneath the lock owner and fails closed;
+        # terminal cleanup error recorded during an in-flight drain is surfaced by subsequent close().
+        busy_store = task_mcp._GitObjectStore(Path(desc["git_dir"]))
+        busy_store.read_blob_bytes(a_oid, len(b"ALPHA_CONTENT\n"))
+        busy_worker = busy_store._proc_box[0]
+        assert busy_worker is not None and busy_worker.proc.stdout is not None
+        busy_store._lock.acquire()
+        try:
+            with pytest.raises(ValueError, match="worker I/O remained active"):
+                busy_store.close(timeout=0.05)
+            assert not busy_worker.proc.stdout.closed
+        finally:
+            busy_store._lock.release()
+        busy_store.close()
+
+        err_store = task_mcp._GitObjectStore(Path(desc["git_dir"]))
+        err_store.read_blob_bytes(a_oid, len(b"ALPHA_CONTENT\n"))
+        entered_close = threading.Event()
+        release_close = threading.Event()
+        drain_errors: list[BaseException] = []
+
+        def slow_unconfirmed_worker(*args, **kwargs):
+            entered_close.set()
+            release_close.wait(timeout=5.0)
+            return fake_unconfirmed_worker(*args, **kwargs)
+
+        def run_drain_holder() -> None:
+            with err_store._lock:
+                try:
+                    err_store._on_lock_release_locked()
+                except BaseException as exc:
+                    drain_errors.append(exc)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(rt_proc, "stop_linux_subreaper_process", slow_unconfirmed_worker)
+            err_store.abort()
+            holder = threading.Thread(target=run_drain_holder)
+            holder.start()
+            assert entered_close.wait(timeout=5.0)
+            assert err_store._proc_box[0] is None
+            # Even after the handler popped _proc_box[0] and before it records _terminal_cleanup_error,
+            # timed-out close() fails closed promptly (never deadlocking on worker._lock during drain).
+            t_close = time.monotonic()
+            with pytest.raises(ValueError, match="worker I/O remained active"):
+                err_store.close(timeout=0.05)
+            assert (time.monotonic() - t_close) < 1.0
+            release_close.set()
+            holder.join(timeout=5.0)
+            assert not holder.is_alive()
+        assert len(drain_errors) == 1 and "cleanup could not be confirmed" in str(drain_errors[0])
+        with pytest.raises(ValueError, match="cleanup could not be confirmed"):
+            err_store.close()
+
+        # cleanup_invocation still removes staged scratch credentials when _close_git_proxy raises.
+        fake_cwd = tmp_path / "cleanup-cwd"
+        fake_cwd.mkdir()
+        fake_proto = tmp_path / "cleanup-proto"
+        fake_proto.mkdir()
+        fake_scratch = (tmp_path / f"{agy_mod._AGY_SCRATCH_PREFIX}cleanup-test").resolve()
+        fake_scratch.mkdir()
+        (fake_scratch / "creds.json").write_text("secret", encoding="utf-8")
+        backend = agy_mod.AntigravityBackend({"tool": "antigravity-cli", "executable": sys.executable})
+        backend._readonly_scratches[fake_proto.resolve()] = fake_scratch
+
+        class _FailingProxy:
+            def close(self) -> None:
+                raise ValueError("simulated proxy close failure")
+
+        agy_mod._ACTIVE_GIT_PROXIES[fake_proto.resolve()] = _FailingProxy()  # type: ignore[assignment]
+        fake_req = Invocation("reviewer", "Inspect.", fake_cwd, fake_proto, 10, None, "task-mcp", None)
+        with pytest.raises(ValueError, match="simulated proxy close failure"):
+            backend.cleanup_invocation(fake_req)
+        assert not fake_scratch.exists()
+        assert fake_proto.resolve() not in backend._readonly_scratches
+
+    # Proxy constructor closes bound listener socket when accept-loop thread start fails,
+    # and server-side read timeout sends a signed timeout error so partial grep pages are preserved.
+    if os.name == "posix":
+        import socket as _sock
+        import threading as _thr
+
+        closed_socks: list[_sock.socket] = []
+        real_bind = task_mcp.GitObjectProxyServer._bind_pinned_socket
+
+        def track_bind(self_srv, af, path):
+            s = real_bind(self_srv, af, path)
+            closed_socks.append(s)
+            return s
+
+        real_start = _thr.Thread.start
+
+        def fail_proxy_thread_start(self_thr):
+            if closed_socks:
+                raise RuntimeError("thread cap")
+            return real_start(self_thr)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(task_mcp.GitObjectProxyServer, "_bind_pinned_socket", track_bind)
+            mp.setattr(_thr.Thread, "start", fail_proxy_thread_start)
+            with pytest.raises(RuntimeError, match="thread cap"):
+                task_mcp.GitObjectProxyServer(desc, tmp_path / "fail-start.sock")
+        assert len(closed_socks) == 1 and closed_socks[0].fileno() == -1
+
+        to_sock = tmp_path / "signed-timeout.sock"
+        to_proxy = task_mcp.GitObjectProxyServer(desc, to_sock)
+        try:
+            real_read = to_proxy._store.read_blob_bytes
+
+            def timeout_on_second(oid, size, *, deadline=None):
+                if oid != a_oid:
+                    if deadline is not None:
+                        rem = deadline - time.monotonic()
+                        if rem > 0:
+                            time.sleep(min(rem + 0.05, 0.35))
+                    raise TimeoutError("simulated elapsed host store deadline")
+                return real_read(oid, size, deadline=deadline)
+
+            to_scope = task_mcp.freeze(prepared, "e" * 32, tmp_path / "to-grep.scope.json", repo_view=desc)
+            with monkeypatch.context() as mp:
+                mp.setattr(task_mcp, "_PROXY_REQUEST_TIMEOUT", 0.2)
+                mp.setattr(to_proxy._store, "read_blob_bytes", timeout_on_second)
+                mp.setenv(task_mcp.GIT_STORE_SOCKET_ENV, str(to_sock))
+                mp.setenv(task_mcp.GIT_STORE_AUTH_ENV, to_proxy.token)
+                with task_mcp.ResourceView.load(Path(to_scope["path"]), to_scope["sha256"]) as remote_view:
+                    page = remote_view.grep("CONTENT", "repo")
+            assert [h["uri"] for h in page["hits"]] == ["repo/a.txt"]
+            assert page["next_cursor"] is not None and page["scanned_bytes"] == len(b"ALPHA_CONTENT\n")
+        finally:
+            to_proxy.close()
