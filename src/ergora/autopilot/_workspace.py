@@ -35,6 +35,7 @@ from ergora.storage.assets import (
     canonical_json_bytes,
     canonical_sha256,
     fixed_file,
+    fsync_directory,
     is_link,
     parse_json,
     pinned_directory,
@@ -519,14 +520,16 @@ def _scan_posix_fd(
 
 
 def _sanitize_drop_rel(rel: str) -> str:
-    """Preserve valid UTF-8 filenames and format raw non-UTF-8 POSIX bytes reversibly and distinctly."""
+    """Encode drop-file relative paths injectively as valid UTF-8."""
     try:
         rel.encode("utf-8", errors="strict")
-        return rel
     except UnicodeEncodeError:
         raw = rel.encode("utf-8", errors="surrogateescape")
         escaped = raw.decode("ascii", errors="backslashreplace")
-        return f"{escaped} [raw-bytes:{raw.hex()}]"
+        return f"raw-bytes:{raw.hex()}:{escaped}"
+    if rel.startswith(("raw-bytes:", "utf8-literal:")):
+        return f"utf8-literal:{rel}"
+    return rel
 
 
 def _collect_drop_files_posix(
@@ -711,6 +714,8 @@ def _validate_capture_request_identity(request: CaptureRequest) -> None:
         raise ValueError(f"Invalid agent run ID for workspace artifact: {run_id!r}")
     if type(round_num) is not int or round_num < 1:
         raise ValueError(f"Invalid round number for workspace capture: {round_num!r}")
+    if request.round_start_head is not None and not isinstance(request.round_start_head, str):
+        raise ValueError(f"Invalid round_start_head for workspace capture: {request.round_start_head!r}")
 
 
 def _json_str_bytes(text: str) -> int:
@@ -920,6 +925,31 @@ def _verify_existing_sealed(root: Path, locator: str, expected: bytes, max_bytes
         raise ValueError(f"Workspace artifact {locator} differs from verified host capture")
 
 
+def _link_exclusive_sealed(path: Path, data: bytes, created_paths: list[Path], *, mode: int = 0o400) -> None:
+    """Atomically link a read-only file, track ownership immediately on link, then fsync parent directory."""
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=".pending-")
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            if os.name != "nt":
+                os.fchmod(stream.fileno(), mode)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.name == "nt":
+            os.rename(temporary, path)
+            created_paths.append(path)
+        else:
+            os.link(temporary, path)
+            created_paths.append(path)
+            with suppress(OSError):
+                Path(temporary).unlink(missing_ok=True)
+        fsync_directory(path.parent)
+    finally:
+        if Path(temporary).exists():
+            with suppress(OSError):
+                Path(temporary).unlink(missing_ok=True)
+
+
 def _register_workspace_capture(
     run_dir: Path,
     request: CaptureRequest,
@@ -935,6 +965,9 @@ def _register_workspace_capture(
         or type(receipt.get("round")) is not int
         or receipt.get("round") != round_num
         or receipt.get("git_status_ok") is not True
+        or "round_start_head" not in receipt
+        or type(receipt["round_start_head"]) is not type(request.round_start_head)
+        or receipt["round_start_head"] != request.round_start_head
     ):
         raise ValueError("Workspace capture receipt identity or git_status_ok differs from capture request")
     raw = markdown.encode("utf-8")
@@ -954,13 +987,13 @@ def _register_workspace_capture(
     sidecar = f"ws-{run_id}.receipt.json"
     with pinned_directory(root):
         target = root / locator
-        created_target = False
+        sidecar_path = root / sidecar
+        created_paths: list[Path] = []
         try:
-            write_atomic_bytes(target, raw, mode=0o400, exclusive=True)
-            created_target = True
-        except FileExistsError:
-            _verify_existing_sealed(root, locator, raw, MAX_WORKSPACE_ARTIFACT_BYTES)
-        try:
+            try:
+                _link_exclusive_sealed(target, raw, created_paths, mode=0o400)
+            except FileExistsError:
+                _verify_existing_sealed(root, locator, raw, MAX_WORKSPACE_ARTIFACT_BYTES)
             provenance = {"instance": instance, "run_id": run_id, "round": round_num}
             handle = LocalReadOnlyArtifactStore().register(
                 root,
@@ -989,13 +1022,13 @@ def _register_workspace_capture(
                 raise ValueError("Workspace capture receipt sidecar exceeds maximum byte limit")
             _check_capture_controls(request.deadline, request.stop_requested)
             try:
-                write_atomic_bytes(root / sidecar, sidecar_raw, mode=0o400, exclusive=True)
+                _link_exclusive_sealed(sidecar_path, sidecar_raw, created_paths, mode=0o400)
             except FileExistsError:
                 _verify_existing_sealed(root, sidecar, sidecar_raw, _MAX_RECEIPT_SIDECAR_BYTES)
         except BaseException:
-            if created_target:
+            for created in reversed(created_paths):
                 with suppress(OSError):
-                    target.unlink(missing_ok=True)
+                    created.unlink(missing_ok=True)
             raise
     return receipt, artifact_entry
 
@@ -2049,7 +2082,11 @@ def load_verified_round_capture(
         type(receipt.get("artifact_size")) is int and receipt.get("artifact_size") == size,
         receipt.get("git_status_ok") is True,
         expected_workspace_dir is None or receipt.get("workspace_dir") == expected_workspace_dir,
-        expected_start_head is _UNSET or receipt.get("round_start_head") == expected_start_head,
+        expected_start_head is _UNSET or (
+            "round_start_head" in receipt
+            and type(receipt["round_start_head"]) is type(expected_start_head)
+            and receipt["round_start_head"] == expected_start_head
+        ),
     )
     if not all(checks):
         raise ValueError("Workspace capture receipt differs from its reserved attempt or sealed artifact")

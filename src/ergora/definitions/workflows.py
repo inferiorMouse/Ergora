@@ -1769,7 +1769,9 @@ def _validate_spilled_upstream_envelope(spilled: Any, upstream_by_instance: dict
             or handle.get("size_bytes") != size or handle.get("sealed_readonly") is not True
             or handle.get("media_type") != "text/markdown; charset=utf-8"
             or handle.get("format_hint") != "markdown"
-            or handle.get("provenance") != {"instance": instance, "run_id": run_id, "result_sha256": result_sha}
+            or not isinstance(handle.get("provenance"), dict)
+            or canonical_json_bytes(handle.get("provenance"))
+            != canonical_json_bytes({"instance": instance, "run_id": run_id, "result_sha256": result_sha})
         ):
             raise ValueError("Spilled upstream handle differs from its verified producer")
         total_bytes += size
@@ -1819,7 +1821,9 @@ def validate_workspace_artifact_entry(
         or handle.get("size_bytes") != size or handle.get("sealed_readonly") is not True
         or handle.get("media_type") != "text/markdown; charset=utf-8"
         or handle.get("format_hint") != "markdown"
-        or handle.get("provenance") != {"instance": instance, "run_id": run_id, "round": round_num}
+        or not isinstance(handle.get("provenance"), dict)
+        or canonical_json_bytes(handle.get("provenance"))
+        != canonical_json_bytes({"instance": instance, "run_id": run_id, "round": round_num})
     ):
         raise ValueError("Workspace artifact handle differs from its verified metadata")
     return uri, size, handle

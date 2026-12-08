@@ -47,7 +47,7 @@ from ergora.autopilot._types import (
 from ergora.configuration import catalog
 from ergora.configuration import validation as contracts
 from ergora.improvement import lessons
-from ergora.storage.assets import canonical_sha256, decode_record, parse_json, read_raw
+from ergora.storage.assets import canonical_json_bytes, canonical_sha256, decode_record, parse_json, read_raw
 from ergora.storage.state import State, now
 
 _SHA256_HEX_RE = re.compile(r"^[a-f0-9]{64}$")
@@ -1675,15 +1675,16 @@ def _compile_leaf_tasks(
     ctx: ExecContext,
     run: dict[str, Any],
     leaves: list[dict[str, Any]],
-    composition: dict[str, Any],
+    manifest: dict[str, Any],
 ) -> list[tuple[dict[str, Any], LeafTask, dict[str, Any] | None, str, tuple[Path, dict[str, Any]] | None]]:
     tasks: list[tuple[dict[str, Any], LeafTask, dict[str, Any] | None, str, tuple[Path, dict[str, Any]] | None]] = []
+    composition = manifest["composition"]
     rule = run["config"].get("loop", {})
     if "benchmark" in rule and run["round"] > 1:
         seed = benchmark.read_round(ctx.run_dir, run, 1)
         run["loop_feedback"].update(benchmark.seed_reference(rule, seed))
     for leaf in leaves:
-        _frozen_timeout_policy(run, leaf["path"], composition=composition)
+        _frozen_timeout_policy(run, leaf["path"], run_dir=ctx.run_dir, manifest=manifest)
         attempt_id = uuid.uuid4().hex
         if "capability" in leaf:
             for path in leaf["depends_on"]:
@@ -1803,23 +1804,65 @@ def _seal_completed_dependencies(run: dict[str, Any], leaf: dict[str, Any]) -> N
             )
 
 
+def _read_frozen_timeout_record(run: dict[str, Any], directory: Path) -> dict[str, Any] | None:
+    record_path = directory / "timeout-policies.json"
+    admission = run.get("admission")
+    digest = admission.get("resolved_timeouts_sha256") if isinstance(admission, dict) else None
+    if digest is None and not record_path.exists():
+        return None  # Historical admissions created before immutable timeout-policies.json.
+    record = decode_record(read_raw(record_path))
+    if (
+        not isinstance(record, dict)
+        or canonical_sha256(record) != digest
+        or type(record.get("schema_version")) is not int
+        or record.get("schema_version") != 1
+        or record.get("run_id") != run["run_id"]
+        or record.get("manifest_digest") != run["manifest_digest"]
+        or not isinstance(record.get("resolved_timeouts"), dict)
+    ):
+        raise ValueError("Autopilot timeout policies differ from the original admission")
+    stored = admission.get("resolved_timeouts") if isinstance(admission, dict) else None
+    if not isinstance(stored, dict) or canonical_json_bytes(record["resolved_timeouts"]) != canonical_json_bytes(stored):
+        raise ValueError("Autopilot timeout policies differ from the original admission")
+    return record
+
+
+def _workflow_default_ancestor(path: str, source: str) -> str | None:
+    for ancestor in profiles.leaf_lineage(path):
+        if source == f"workflow_defaults[{ancestor!r}].leaf_timeout_seconds":
+            return ancestor
+    return None
+
+
 def _verify_extended_default_grant(
     run: dict[str, Any],
     path: str,
     entry: dict[str, Any],
     *,
-    composition: dict[str, Any] | None,
+    manifest: dict[str, Any] | None,
+    timeout_record: dict[str, Any] | None,
 ) -> None:
     value, source = entry["value"], entry["source"]
     if "leaf_timeout_seconds" in profiles.explicit_leaf_timeouts(run["config"], path):
         raise ValueError(f"Autopilot leaf {path} frozen leaf_timeout_seconds differs from declared timeout override")
-    valid_sources = {
-        f"workflow_defaults[{ancestor!r}].leaf_timeout_seconds"
-        for ancestor in profiles.leaf_lineage(path)
-    }
-    if source not in valid_sources:
+    ancestor = _workflow_default_ancestor(path, source)
+    if ancestor is None:
         raise ValueError(f"Autopilot leaf {path} frozen leaf_timeout_seconds has invalid workflow_defaults source")
-    if composition is None:
+    composition = manifest.get("composition") if isinstance(manifest, dict) else None
+    if timeout_record is not None:
+        manifest_meta = manifest.get("manifest") if isinstance(manifest, dict) else None
+        if isinstance(manifest_meta, dict) and timeout_record.get("root") != manifest_meta.get("root"):
+            raise ValueError(f"Autopilot leaf {path} timeout policy root differs from frozen manifest")
+        if isinstance(composition, dict) and not any(
+            item.get("kind") == "workflow" and item.get("path") == ancestor
+            for item in composition.get("instances", ())
+        ):
+            raise ValueError(f"Autopilot leaf {path} workflow_defaults ancestor is absent from frozen manifest")
+        recorded_entry = (timeout_record["resolved_timeouts"].get(path) or {}).get("leaf_timeout_seconds")
+        if canonical_json_bytes(recorded_entry) != canonical_json_bytes(entry):
+            raise ValueError(f"Autopilot leaf {path} extended timeout grant differs from frozen admission policy")
+        return
+    if not isinstance(composition, dict):
         return
     expected = profiles.resolve_timeouts(
         run["config"], [{"path": path}], composition["instances"], workflow_definitions.presets_by_id(),
@@ -1834,11 +1877,18 @@ def _validate_frozen_timeout_entry(
     field: str,
     entry: Any,
     *,
-    composition: dict[str, Any] | None = None,
+    binding: tuple[dict[str, Any] | None, dict[str, Any] | None] = (None, None),
 ) -> None:
     if not isinstance(entry, dict) or "value" not in entry or not isinstance(entry.get("source"), str):
         raise ValueError(f"Autopilot leaf {path} frozen timeout policy is incomplete ({field})")
     value = entry["value"]
+    explicit = profiles.explicit_leaf_timeouts(run["config"], path)
+    if field in explicit and (
+        type(value) is not type(explicit[field]["value"])
+        or value != explicit[field]["value"]
+        or entry["source"] != explicit[field]["source"]
+    ):
+        raise ValueError(f"Autopilot leaf {path} frozen {field} differs from declared timeout override")
     if field == "leaf_timeout_seconds":
         if value is None:
             return
@@ -1850,7 +1900,8 @@ def _validate_frozen_timeout_entry(
     declared_limit = declared_wall if type(declared_wall) is int else 0
     extended_default = field == "leaf_timeout_seconds" and value > max(3600, declared_limit)
     if extended_default:
-        _verify_extended_default_grant(run, path, entry, composition=composition)
+        manifest, timeout_record = binding
+        _verify_extended_default_grant(run, path, entry, manifest=manifest, timeout_record=timeout_record)
     ceiling = max(
         3600,
         declared_limit,
@@ -1861,8 +1912,15 @@ def _validate_frozen_timeout_entry(
 
 
 def _frozen_timeout_policy(
-    run: dict, path: str, *, composition: dict[str, Any] | None = None,
+    run: dict,
+    path: str,
+    *,
+    run_dir: Path | None = None,
+    manifest: dict[str, Any] | None = None,
+    composition: dict[str, Any] | None = None,
 ) -> dict:
+    timeout_record = _read_frozen_timeout_record(run, run_dir) if run_dir is not None else None
+    effective_manifest = manifest if manifest is not None else ({"composition": composition} if composition is not None else None)
     admission = run.get("admission")
     declared_wall = profiles.declared_budget(run["config"]["budget"]).get("wall_seconds")
     if isinstance(admission, dict) and "resolved_timeouts" in admission:
@@ -1871,7 +1929,9 @@ def _frozen_timeout_policy(
             raise ValueError(f"Autopilot leaf {path} is missing its frozen timeout policy")
         policy = resolved[path]
         for field in profiles.TIMEOUT_FIELDS:
-            _validate_frozen_timeout_entry(run, path, field, policy.get(field), composition=composition)
+            _validate_frozen_timeout_entry(
+                run, path, field, policy.get(field), binding=(effective_manifest, timeout_record),
+            )
         return policy
     explicit = profiles.explicit_leaf_timeouts(run["config"], path)
     if any(item["source"].startswith("routing.node_overrides[") for item in explicit.values()):
@@ -1924,7 +1984,7 @@ def _ticket_routing(run, leaf, pins):
             "effort": binding.get(spec[0]) if spec else None, "backend_reason": routing["backend_reason"] or row["source"]}
 
 
-def _manifest_composition_if_needed(run: dict[str, Any], path: str, run_dir: Path) -> dict[str, Any] | None:
+def _manifest_if_needed(run: dict[str, Any], path: str, run_dir: Path) -> dict[str, Any] | None:
     admission = run.get("admission")
     resolved = admission.get("resolved_timeouts") if isinstance(admission, dict) else None
     entry = resolved.get(path, {}).get("leaf_timeout_seconds") if isinstance(resolved, dict) and isinstance(resolved.get(path), dict) else None
@@ -1939,7 +1999,7 @@ def _manifest_composition_if_needed(run: dict[str, Any], path: str, run_dir: Pat
     checked = workflow_definitions.inspect_manifest(manifest_dir, material=True)
     if checked["digest"] != digest:
         raise ValueError(f"Autopilot run {run['run_id']} frozen manifest digest mismatch on disk")
-    return checked["composition"]
+    return checked
 
 
 def _dispatch_ticket(
@@ -1952,7 +2012,7 @@ def _dispatch_ticket(
     task, spilled_upstream, workspace_artifacts = payload
     run_dir = Path(entry["input_dir"]).parent.parent
     policy = _frozen_timeout_policy(
-        run, leaf["path"], composition=_manifest_composition_if_needed(run, leaf["path"], run_dir),
+        run, leaf["path"], run_dir=run_dir, manifest=_manifest_if_needed(run, leaf["path"], run_dir),
     )
     budget = {k: v["value"] for k, v in policy.items()}
     mode = effective_leaf_mode(run["config"], leaf["path"])
@@ -2370,7 +2430,7 @@ def prepare_tickets_locked(
         return _recover_reservation_locked(ctx, run, leaves, pending)
     pins = _read_binding_pins(run, ctx.run_dir)
     routes = {leaf["path"]: _ticket_routing(run, leaf, pins) for leaf in leaves}
-    tasks = _compile_leaf_tasks(ctx, run, leaves, composition)
+    tasks = _compile_leaf_tasks(ctx, run, leaves, manifest)
     staged = _stage_prepared_inputs(ctx, run, tasks, manifest, window_started)
     if staged is None:
         return None

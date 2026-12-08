@@ -2196,6 +2196,7 @@ def test_capture_round_evidence_256kib_high_escape_git_log_and_status_roundtrip(
         "round": 1,
         "instance": "root/develop",
         "agent_run_id": run_id_sidecar,
+        "round_start_head": baseline_head,
         "git_status_ok": True,
         "pad": "",
     }
@@ -2391,15 +2392,20 @@ def test_portable_workspace_receipt_sizing_and_prewrite_guards(tmp_path: Path) -
     assert "...[truncated]" in clipped_stat
     assert _workspace._json_str_bytes(clipped_stat) <= _workspace._MAX_RECEIPT_STAT_JSON_BYTES
 
-    # P2 #1: Reversible non-UTF-8 POSIX byte escaping produces distinct labels for distinct byte sequences vs valid UTF-8.
+    # P2 #1: Injective non-UTF-8 POSIX byte escaping produces distinct labels even against literal ASCII collisions.
     lbl_ff = _workspace._sanitize_drop_rel("raw-\udcff.log")
     lbl_fe = _workspace._sanitize_drop_rel("raw-\udcfe.log")
     lbl_q = _workspace._sanitize_drop_rel("raw-?.log")
-    assert len({lbl_ff, lbl_fe, lbl_q}) == 3 and lbl_q == "raw-?.log"
-    for lbl in (lbl_ff, lbl_fe, lbl_q):
+    lbl_raw_one = _workspace._sanitize_drop_rel("\udcff")
+    lbl_literal_collision = _workspace._sanitize_drop_rel(lbl_raw_one)
+    lbl_double_literal = _workspace._sanitize_drop_rel(lbl_literal_collision)
+    assert len({lbl_ff, lbl_fe, lbl_q, lbl_raw_one, lbl_literal_collision, lbl_double_literal}) == 6
+    assert lbl_q == "raw-?.log"
+    for lbl in (lbl_ff, lbl_fe, lbl_q, lbl_raw_one, lbl_literal_collision, lbl_double_literal):
         lbl.encode("utf-8", errors="strict")
 
-    # P1 #2 & P0 #1: _register_workspace_capture rejects mismatched identity, missing git_status_ok, bool/int mismatch, and > 8 MiB.
+    # P1 #2, P0 #1 & R2 P0 #1: _register_workspace_capture rejects mismatched identity, missing round_start_head,
+    # missing git_status_ok, bool/int mismatch, and > 8 MiB without sealing files.
     req_b = _workspace.CaptureRequest(
         round_num=1,
         instance="root/develop",
@@ -2412,6 +2418,7 @@ def test_portable_workspace_receipt_sizing_and_prewrite_guards(tmp_path: Path) -
         "round": 1,
         "instance": "root/develop",
         "agent_run_id": "a" * 32,
+        "round_start_head": None,
         "git_status_ok": True,
     }
     mismatched_md = _workspace._format_capture_header(req_b, mismatched_receipt) + "\n"
@@ -2419,7 +2426,20 @@ def test_portable_workspace_receipt_sizing_and_prewrite_guards(tmp_path: Path) -
         _workspace._register_workspace_capture(run_dir, req_b, mismatched_md, mismatched_receipt)
     assert not (ws_root / f"ws-{'b' * 32}.md").exists()
 
-    no_status_ok = {"round": 1, "instance": "root/develop", "agent_run_id": "b" * 32, "git_status_ok": False}
+    missing_start_head = {"round": 1, "instance": "root/develop", "agent_run_id": "b" * 32, "git_status_ok": True}
+    with pytest.raises(ValueError, match="identity or git_status_ok"):
+        _workspace._register_workspace_capture(
+            run_dir, req_b, _workspace._format_capture_header(req_b, missing_start_head) + "\n", missing_start_head,
+        )
+    assert not (ws_root / f"ws-{'b' * 32}.md").exists()
+
+    no_status_ok = {
+        "round": 1,
+        "instance": "root/develop",
+        "agent_run_id": "b" * 32,
+        "round_start_head": None,
+        "git_status_ok": False,
+    }
     with pytest.raises(ValueError, match="identity or git_status_ok"):
         _workspace._register_workspace_capture(
             run_dir, req_b, _workspace._format_capture_header(req_b, no_status_ok) + "\n", no_status_ok,
@@ -2429,6 +2449,7 @@ def test_portable_workspace_receipt_sizing_and_prewrite_guards(tmp_path: Path) -
         "round": 1,
         "instance": "root/develop",
         "agent_run_id": "b" * 32,
+        "round_start_head": None,
         "git_status_ok": True,
         "captured_evidence_files": [{"path": "empty.log", "bytes": 0, "included": False, "truncated": False}],
     }
@@ -2562,6 +2583,7 @@ def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_d
         "round": 1,
         "instance": "root/develop",
         "agent_run_id": rb_id,
+        "round_start_head": head,
         "git_status_ok": True,
     }
     rb_md = _workspace._format_capture_header(rb_req, rb_receipt) + "\n"
@@ -2690,12 +2712,12 @@ def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_d
             ),
         )
 
-    # P1 #5: Incomplete timeout policy rejects retry while leaving status == "failed" intact.
+    # P1 #5: Incomplete timeout policy rejects retry while leaving status == "failed" intact (both pinned and unpinned).
     _, doc_p5 = _store.load_run_state(state_r, failed_r["run_id"])
     orig_idle = doc_p5["admission"]["resolved_timeouts"]["root/review"].pop("inactivity_timeout_seconds")
     with _store.state_lock(rdir):
         _store.save_run_state(rdir, doc_p5)
-    with pytest.raises(ValueError, match="incomplete"):
+    with pytest.raises(ValueError, match="timeout policies differ from the original admission"):
         engine.retry_failed_run(state_r, failed_r["run_id"], leaf_runner=fail_review_once)
     _, after_p5 = _store.load_run_state(state_r, failed_r["run_id"])
     assert after_p5["status"] == "failed" and after_p5["node_states"]["root/review"]["status"] == "failed"
@@ -2720,6 +2742,117 @@ def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_d
     # Restored state retries cleanly to completion.
     completed_r = engine.retry_failed_run(state_r, failed_r["run_id"], leaf_runner=fail_review_once)
     assert completed_r["status"] == "completed"
+
+    # --- R2 P0 #2: Sidecar artifact.handle.provenance.round=True (vs 1) fails sealed-capture verification ---
+    sidecar_bool = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    sidecar_bool["artifact"]["handle"]["provenance"]["round"] = True
+    sidecar_path.chmod(0o600)
+    sidecar_path.write_text(json.dumps(sidecar_bool), encoding="utf-8")
+    sidecar_path.chmod(0o400)
+    with pytest.raises(ValueError, match="handle differs from its verified metadata"):
+        _workspace.load_verified_round_capture(
+            run_dir, instance="root/develop", agent_run_id=run_id, expected_round=1,
+        )
+    # Restore sidecar, then test R2 P0 #1: missing round_start_head key must NOT match expected_start_head=None.
+    sidecar_bool["artifact"]["handle"]["provenance"]["round"] = 1
+    sidecar_bool["receipt"].pop("round_start_head", None)
+    sidecar_path.chmod(0o600)
+    sidecar_path.write_text(json.dumps(sidecar_bool), encoding="utf-8")
+    sidecar_path.chmod(0o400)
+    with pytest.raises(ValueError, match="differs from its reserved attempt"):
+        _workspace.load_verified_round_capture(
+            run_dir, instance="root/develop", agent_run_id=run_id, expected_round=1, expected_start_head=None,
+        )
+
+    # --- R2 P1 #4: fsync_directory failure rolls back BOTH newly linked .md and .receipt.json ---
+    sync_calls = 0
+
+    def fail_on_call(target_call: int):
+        def _boom(_directory: Path, **_kw: Any) -> None:
+            nonlocal sync_calls
+            sync_calls += 1
+            if sync_calls == target_call:
+                raise OSError("simulated dir fsync failure")
+
+        return _boom
+
+    md_sync_id = "5" * 32
+    md_sync_req = _workspace.CaptureRequest(
+        round_num=1,
+        instance="root/develop",
+        agent_run_id=md_sync_id,
+        baseline_head=head,
+        round_start_head=head,
+        evidence_drop_dir=None,
+    )
+    md_sync_receipt = {
+        "round": 1,
+        "instance": "root/develop",
+        "agent_run_id": md_sync_id,
+        "round_start_head": head,
+        "git_status_ok": True,
+    }
+    md_sync_md = _workspace._format_capture_header(md_sync_req, md_sync_receipt) + "\n"
+    sync_calls = 0
+    with monkeypatch.context() as mp:
+        mp.setattr(_workspace, "fsync_directory", fail_on_call(1))
+        with pytest.raises(OSError, match="simulated dir fsync failure"):
+            _workspace._register_workspace_capture(run_dir, md_sync_req, md_sync_md, md_sync_receipt)
+    assert not (ws_root / f"ws-{md_sync_id}.md").exists()
+    assert not (ws_root / f"ws-{md_sync_id}.receipt.json").exists()
+
+    sync_calls = 0
+    with monkeypatch.context() as mp:
+        mp.setattr(_workspace, "fsync_directory", fail_on_call(2))
+        with pytest.raises(OSError, match="simulated dir fsync failure"):
+            _workspace._register_workspace_capture(run_dir, md_sync_req, md_sync_md, md_sync_receipt)
+    assert not (ws_root / f"ws-{md_sync_id}.md").exists()
+    assert not (ws_root / f"ws-{md_sync_id}.receipt.json").exists()
+
+    # --- R2 P1 #1 & P1 #5: Explicit override tampering (2400 -> 3600) rejected; preset update preserves frozen 4200s grant ---
+    bumped_override = json.loads(json.dumps(admitted))
+    bumped_override["admission"]["resolved_timeouts"]["root/execute"]["leaf_timeout_seconds"]["value"] = 3600
+    with pytest.raises(ValueError, match="differs from declared timeout override"):
+        _dispatch._frozen_timeout_policy(bumped_override, "root/execute", composition=comp_opt)
+
+    manifest_opt = workflow_definitions.inspect_manifest(run_dir_opt / "manifest", material=True)
+    real_presets_by_id = workflow_definitions.presets_by_id()
+    updated_presets = json.loads(json.dumps(real_presets_by_id))
+    updated_presets["training-optimization-loop"]["root"]["digest"] = "f" * 64
+    with monkeypatch.context() as mp:
+        mp.setattr(workflow_definitions, "presets_by_id", lambda: updated_presets)
+        preserved = _dispatch._frozen_timeout_policy(
+            admitted, "root/review", run_dir=run_dir_opt, manifest=manifest_opt,
+        )
+    assert preserved["leaf_timeout_seconds"]["value"] == 4200
+
+    # --- R2 P1 #3: Ordinary V2 non-owner dispatch rejects omitted required producer ---
+    state_v2 = State(tmp_path / "home-r2-p1-3")
+    repo_v2 = tmp_path / "repo-r2-p1-3"
+    _init_git_repo(repo_v2)
+    projects.create(state_v2, "v2-dispatch", repo_v2)
+    v2_run = engine.start_run(
+        state_v2,
+        raw_config={
+            "project": "v2-dispatch",
+            "workflow": "dev-loop",
+            "workspace_dir": str(repo_v2),
+            "goal": "Reject omitted writer on ordinary advance",
+            "auto_accept": True,
+        },
+        options=engine.StartOptions(auto_advance=False),
+    )
+    v2_dir = _store.run_dir(state_v2, v2_run["run_id"])
+    _, v2_doc = _store.load_run_state(state_v2, v2_run["run_id"])
+    v2_doc["leaves"] = [{**v2_doc["leaves"][1], "depends_on": []}]
+    with _store.state_lock(v2_dir):
+        _store.save_run_state(v2_dir, v2_doc)
+    with pytest.raises(ValueError, match="frozen manifest selection"):
+        engine.advance_run(
+            state_v2,
+            v2_run["run_id"],
+            leaf_runner=lambda _: {"status": "succeeded", "result": {"summary": "ok", "decision": "approve"}},
+        )
 
 
 

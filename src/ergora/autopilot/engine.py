@@ -1052,6 +1052,15 @@ def start_run(
             bindings = {"run_id": run_id, "manifest_digest": checked["digest"], "leaves": admitted["leaf_bindings"]}
             write_immutable_record(run_dir / "leaf-bindings.json", bindings)
             admission["leaf_bindings_sha256"] = canonical_sha256(bindings)
+            timeout_record = {
+                "schema_version": 1,
+                "run_id": run_id,
+                "manifest_digest": checked["digest"],
+                "root": checked["manifest"]["root"],
+                "resolved_timeouts": admission["resolved_timeouts"],
+            }
+            write_immutable_record(run_dir / "timeout-policies.json", timeout_record)
+            admission["resolved_timeouts_sha256"] = canonical_sha256(timeout_record)
             workflow_meta = {"id": root_id, "version": root_version, "preset": preset_id}
             run = _build_initial_run_doc(
                 run_id,

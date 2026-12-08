@@ -114,8 +114,16 @@ def filter_specialist_leaves(
     return kept
 
 
+def _is_legacy_serial_run(run: dict[str, Any]) -> bool:
+    return (
+        run.get("dependency_graph_version") != 2
+        and "owner_clock" not in run
+        and not run["config"].get("workspace_dir")
+    )
+
+
 def _verify_frozen_leaf_dependencies(
-    manifest: dict[str, Any], run: dict[str, Any], *, complete: bool = True,
+    manifest: dict[str, Any], run: dict[str, Any], *, complete: bool = True, check_edges: bool = True,
 ) -> list[dict[str, Any]]:
     specialist_selection.verify_frozen_selection(manifest, run, extract_leaves)
     graph = extract_leaves(manifest["composition"])
@@ -138,17 +146,21 @@ def _verify_frozen_leaf_dependencies(
     resolved_by_path = {leaf["path"]: leaf for leaf in resolved}
     if active != resolved_by_path.keys():
         raise ValueError(f"Autopilot run {run['run_id']} leaves differ from its frozen graph")
-    for saved in run["leaves"]:
-        if saved.get("depends_on") != resolved_by_path[saved["path"]]["depends_on"]:
-            raise ValueError(f"Autopilot leaf {saved['path']} dependencies differ from its frozen graph")
+    if check_edges:
+        for saved in run["leaves"]:
+            if saved.get("depends_on") != resolved_by_path[saved["path"]]["depends_on"]:
+                raise ValueError(f"Autopilot leaf {saved['path']} dependencies differ from its frozen graph")
+    elif [leaf["path"] for leaf in run["leaves"]] != [leaf["path"] for leaf in resolved]:
+        raise ValueError(f"Historical Autopilot run {run['run_id']} leaf order differs from its frozen manifest")
     return resolved
 
 
 def verify_dispatch_leaves(
     manifest: dict[str, Any], run: dict[str, Any], selected: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Verify frozen specialist selection and leaf dependencies against the frozen manifest."""
-    resolved = _verify_frozen_leaf_dependencies(manifest, run, complete="owner_clock" in run)
+    """Verify frozen specialist selection, membership, and leaf dependencies against the frozen manifest."""
+    legacy_serial = _is_legacy_serial_run(run)
+    resolved = _verify_frozen_leaf_dependencies(manifest, run, complete=True, check_edges=not legacy_serial)
     if "owner_clock" not in run:
         return selected
     paths = [leaf["path"] for leaf in run["leaves"]]
@@ -1185,7 +1197,7 @@ def _validate_retryable_run_locked(
         raise ValueError("Cannot retry failed leaves on an owner-receipts or stopped run")
     bound_leaves = _store.bind_frozen_review_requirements(ctx.run_dir, run, complete=True)
     manifest = workflow_definitions.inspect_manifest(ctx.run_dir / "manifest", material=True, include_inventory=True)
-    _verify_frozen_leaf_dependencies(manifest, run, complete=True)
+    _verify_frozen_leaf_dependencies(manifest, run, complete=True, check_edges=not _is_legacy_serial_run(run))
     retryable: list[dict[str, Any]] = []
     completed: list[dict[str, Any]] = []
     for leaf in bound_leaves:
@@ -1197,7 +1209,7 @@ def _validate_retryable_run_locked(
         elif status == "completed":
             completed.append(leaf)
         if status != "completed":
-            _dispatch._frozen_timeout_policy(run, leaf["path"], composition=manifest["composition"])
+            _dispatch._frozen_timeout_policy(run, leaf["path"], run_dir=ctx.run_dir, manifest=manifest)
     if not retryable:
         raise ValueError(f"Run {run_id} has no failed leaves eligible for retry")
     preheld_ws = _verify_retryable_workspace_access(run, retryable)
