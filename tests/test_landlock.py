@@ -388,7 +388,7 @@ def test_acceptance_policy_minimal_roots_isolated_python_and_abi4_tcp_restrictio
         isolated_python=True,
         start_gate_stdin=True,
     )
-    assert wrapped[1:4] == ["-I", "-m", "ergora.runtime.landlock"]
+    assert wrapped[1:4] == ["-I", "-S", str(Path(landlock.__file__).resolve())]
     assert "--chdir" in wrapped and "--start-gate-stdin" in wrapped
 
     if sys.platform != "linux":
@@ -668,3 +668,178 @@ def test_acceptance_seccomp_subreaper_and_exec_ack_enforced(tmp_path: Path) -> N
     assert proc5.returncode == 0, err5.decode("utf-8", errors="replace")
     assert b"UNSHARE_DENIED" in out5
     assert ack5.splitlines() == [b"E", b"R"]
+
+
+@pytest.mark.skipif(not landlock.probe_landlock().supported, reason="Requires Linux kernel with Landlock LSM")
+def test_r6_fcntl_filter_launcher_overlap_aggregate_limits_and_subreaper_loss(tmp_path):
+    """R6 regressions: P0-2 fcntl BPF filter, Add-P0-1 launcher overlap, P1-1 RO overlap, P1-23 limits, P2-1 PF_FORKNOEXEC, P1-6/P2-7 SIGKILL subreaper."""
+    import signal
+    import time
+
+    from ergora.autopilot import _workspace
+
+    probe = landlock.probe_landlock()
+    abi = int(probe.abi_version or 1)
+    scratch = tmp_path / "scratch"
+    checkout = tmp_path / "checkout"
+    scratch.mkdir()
+    checkout.mkdir()
+
+    # 1. Add-P0-1: Launcher runtime overlapping workspace is rejected fail-closed!
+    ok_rt, err_rt = landlock.validate_acceptance_launcher_runtime([Path(sys.prefix)])
+    assert not ok_rt and err_rt is not None and err_rt.startswith("sandbox_unavailable:")
+
+    # 2. P1-1: Effective Landlock RO grant set overlapping excluded workspace (e.g. /usr/src/repo) fails closed!
+    with pytest.raises(ValueError, match="overlaps excluded root"):
+        landlock.build_acceptance_policy(
+            scratch,
+            excluded_roots=(Path("/usr/src/example-repo"),),
+            min_abi=abi,
+            restrict_tcp_network=False,
+        )
+
+    policy = landlock.build_acceptance_policy(
+        scratch,
+        extra_readonly_paths=(checkout, *landlock.executable_readonly_roots(sys.executable)),
+        min_abi=abi,
+        restrict_tcp_network=False,
+    )
+    pfile = tmp_path / "r6-policy.json"
+    pfile.write_text(json.dumps(policy.to_dict()), encoding="utf-8")
+
+    # 3. P0-2: fcntl allows F_GETFL / F_SETFL(O_NONBLOCK), denies F_SETOWN / F_SETSIG / F_SETFL(O_ASYNC) with EPERM!
+    fcntl_script = (
+        "import errno, fcntl, os\n"
+        "r, w = os.pipe()\n"
+        "flags = fcntl.fcntl(r, fcntl.F_GETFL)\n"
+        "fcntl.fcntl(r, fcntl.F_SETFL, flags | os.O_NONBLOCK)\n"
+        "for op, arg in ((fcntl.F_SETOWN, os.getpid()), (10, 10), (fcntl.F_SETFL, flags | 0x2000)):\n"
+        "    try:\n"
+        "        fcntl.fcntl(r, op, arg)\n"
+        "        raise AssertionError(f'op {op} unexpectedly succeeded')\n"
+        "    except OSError as exc:\n"
+        "        assert exc.errno == errno.EPERM, (op, exc.errno)\n"
+        "print('FCNTL_OK')\n"
+    )
+    ack_r, ack_w = os.pipe()
+    reap_rcpt = tmp_path / "accept-r6ok.reaped.json"
+    cmd_fcntl = landlock.wrap_command(
+        [sys.executable, "-c", fcntl_script],
+        policy,
+        policy_file=pfile,
+        chdir=checkout,
+        isolated_python=True,
+        start_gate_stdin=True,
+        seccomp_profile="acceptance",
+        subreaper=True,
+        ack_fd=ack_w,
+        limits=landlock.SubreaperLimits(reap_receipt=reap_rcpt),
+    )
+    proc = subprocess.Popen(
+        cmd_fcntl, cwd=str(scratch), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(ack_w,),
+    )
+    os.close(ack_w)
+    out, err = proc.communicate(input=b"G", timeout=15)
+    ack = os.read(ack_r, 64)
+    os.close(ack_r)
+    assert proc.returncode == 0, err.decode("utf-8", errors="replace")
+    assert b"FCNTL_OK" in out
+    assert ack.splitlines() == [b"E", b"R"]
+    assert reap_rcpt.is_file() and json.loads(reap_rcpt.read_text(encoding="utf-8"))["reaped"] is True
+
+    # 4. P1-23: Aggregate scratch byte limit kills multi-file output exceeding cap while each file stays under RLIMIT_FSIZE!
+    scratch_fill = (
+        "import os, time\n"
+        "root = os.environ['TMPDIR']\n"
+        "for i in range(6):\n"
+        "    open(os.path.join(root, f'chunk-{i}.bin'), 'wb').write(b'x' * 24576)\n"
+        "time.sleep(5)\n"
+    )
+    ack_r2, ack_w2 = os.pipe()
+    cmd_lim = landlock.wrap_command(
+        [sys.executable, "-c", scratch_fill],
+        policy,
+        policy_file=pfile,
+        chdir=checkout,
+        isolated_python=True,
+        start_gate_stdin=True,
+        seccomp_profile="acceptance",
+        subreaper=True,
+        ack_fd=ack_w2,
+        limits=landlock.SubreaperLimits(max_scratch_bytes=65_536),
+    )
+    proc2 = subprocess.Popen(
+        cmd_lim,
+        cwd=str(scratch),
+        env={**os.environ, "TMPDIR": str(scratch)},
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        pass_fds=(ack_w2,),
+    )
+    os.close(ack_w2)
+    proc2.communicate(input=b"G", timeout=15)
+    ack2 = os.read(ack_r2, 64).splitlines()
+    os.close(ack_r2)
+    assert b"Lmax_scratch" in ack2 and b"R" in ack2
+
+    # 5. P2-1: _child_executed_execve distinguishes pre-exec zombie (PF_FORKNOEXEC set) from exec'd process!
+    pid_pre = os.fork()
+    if pid_pre == 0:
+        os._exit(0)
+    os.waitid(os.P_PID, pid_pre, os.WEXITED | os.WNOWAIT)
+    assert landlock._child_executed_execve(pid_pre) is False
+    os.waitpid(pid_pre, 0)
+
+    # 6. P1-6 + P2-7: Abrupt SIGKILL of subreaper while env-scrubbed grandchild survives -> cold recovery MUST refuse cleanup!
+    run_dir = tmp_path / "run-sigkill"
+    pid_file = scratch / "orphan.pid"
+    spawn_orphan = (
+        "import os, subprocess, sys, time\n"
+        f"pid_file = {str(pid_file)!r}\n"
+        "c = subprocess.Popen([sys.executable, '-c', 'import os, time; os.environ.clear(); time.sleep(60)'], env={})\n"
+        "open(pid_file, 'w').write(str(c.pid))\n"
+        "time.sleep(60)\n"
+    )
+    reap_kill = _workspace._acceptance_reap_receipt_path(run_dir, "aidkill1")
+    reap_kill.parent.mkdir(parents=True, exist_ok=True)
+    ack_r3, ack_w3 = os.pipe()
+    cmd_kill = landlock.wrap_command(
+        [sys.executable, "-c", spawn_orphan],
+        policy,
+        policy_file=pfile,
+        chdir=checkout,
+        isolated_python=True,
+        start_gate_stdin=True,
+        seccomp_profile="acceptance",
+        subreaper=True,
+        ack_fd=ack_w3,
+        limits=landlock.SubreaperLimits(reap_receipt=reap_kill),
+    )
+    proc3 = subprocess.Popen(
+        cmd_kill, cwd=str(scratch), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(ack_w3,),
+    )
+    os.close(ack_w3)
+    leader_path, _ = _workspace._record_acceptance_leader(
+        run_dir, "aidkill1", proc3.pid, "ergora-accept-sigkill-marker", reap_receipt=reap_kill,
+    )
+    assert proc3.stdin is not None
+    proc3.stdin.write(b"G")
+    proc3.stdin.flush()
+    proc3.stdin.close()
+    deadline = time.monotonic() + 10.0
+    while not pid_file.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert pid_file.exists()
+    orphan_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    try:
+        proc3.send_signal(signal.SIGKILL)
+        proc3.wait(timeout=10)
+        os.close(ack_r3)
+        assert not reap_kill.exists()
+        ok_rec, detail_rec = _workspace._reconcile_acceptance_leader_file(leader_path)
+        assert ok_rec is False and "durable whole-tree ECHILD receipt" in detail_rec
+        assert leader_path.exists()
+    finally:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            os.kill(orphan_pid, signal.SIGKILL)

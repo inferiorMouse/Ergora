@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import time
 from collections.abc import Callable
+from contextlib import suppress
+from datetime import datetime
 from pathlib import Path
 
 from ergora.agents import job_tool, workflow_tools
@@ -224,9 +227,65 @@ def document(record, result):
         "response": json.dumps(result, allow_nan=False, ensure_ascii=False, sort_keys=True)}}
 
 
-def _outcome(record, result):
+def _parse_iso_timestamp(value: object) -> float | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        return None
+
+
+def _recover_tool_elapsed_seconds(state, record: dict, result: dict, entry: dict) -> float | None:
+    """Recover non-negative elapsed_seconds from durable tool/job observation or dispatch/terminal timestamps."""
+    containers = [result]
+    obs = result.get("observation") if isinstance(result, dict) else None
+    if isinstance(obs, dict):
+        containers.append(obs)
+    for box in containers:
+        if not isinstance(box, dict):
+            continue
+        for key in ("elapsed_seconds", "duration_seconds"):
+            val = box.get(key)
+            if isinstance(val, int | float) and not isinstance(val, bool) and val >= 0.0:
+                return round(float(val), 4)
+        start_ts = _parse_iso_timestamp(box.get("started_at")) or _parse_iso_timestamp(box.get("created_at"))
+        end_ts = _parse_iso_timestamp(box.get("finished_at")) or _parse_iso_timestamp(box.get("completed_at"))
+        if start_ts is not None and end_ts is not None and end_ts >= start_ts:
+            return round(end_ts - start_ts, 4)
+    start_ts = _parse_iso_timestamp(entry.get("dispatched_at"))
+    input_dir_raw = entry.get("input_dir")
+    input_dir = Path(input_dir_raw) if isinstance(input_dir_raw, str) and input_dir_raw else None
+    if start_ts is None and input_dir is not None:
+        with suppress(OSError):
+            start_ts = os.stat(input_dir / "dispatch.json").st_mtime
+    if start_ts is None:
+        return None
+    end_ts: float | None = None
+    op_id = record.get("operation_id") if isinstance(record, dict) else None
+    candidates: list[Path] = []
+    if isinstance(op_id, str) and op_id:
+        candidates.append(state.root / "graph-jobs" / op_id / "terminal.json")
+    if input_dir is not None:
+        candidates.append(input_dir / "terminal.json")
+    for cand in candidates:
+        with suppress(OSError):
+            end_ts = os.stat(cand).st_mtime
+            break
+    if end_ts is None:
+        end_ts = time.time()
+    return round(max(0.0, end_ts - start_ts), 4)
+
+
+def _outcome(record, result, *, elapsed_seconds: float | None = None):
     doc = document(record, result)
-    return LeafOutcome("succeeded", doc["summary"], None, canonical_sha256(doc), doc["artifacts"]["response"][:8192])
+    return LeafOutcome(
+        "succeeded", doc["summary"], None, canonical_sha256(doc), doc["artifacts"]["response"][:8192],
+        elapsed_seconds=elapsed_seconds,
+    )
 
 
 def inspect(state, run, leaf, entry, *, recover=False, cancel=False):
@@ -320,7 +379,9 @@ def _ended_outcome(error: ToolEnded, sources: dict, path: str) -> LeafOutcome:
 
 def reconcile(state, run, leaf, entry, *, refresh=False, cancel=False):
     try:
-        return _outcome(*inspect(state, run, leaf, entry, recover=refresh, cancel=cancel))
+        record, result = inspect(state, run, leaf, entry, recover=refresh, cancel=cancel)
+        elapsed = _recover_tool_elapsed_seconds(state, record, result, entry)
+        return _outcome(record, result, elapsed_seconds=elapsed)
     except ToolEnded as error:
         return _ended_outcome(error, entry.get("timeout_sources", {}), leaf["path"])
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:

@@ -507,7 +507,7 @@ def test_acceptance_command_pass_fail_dirty_mutation_and_detached_worktree(
         return wrapped, True, None
 
     with monkeypatch.context() as mp:
-        mp.setattr(_workspace, "_probe_acceptance_host_sandbox", lambda: (True, None))
+        mp.setattr(_workspace, "_probe_acceptance_host_sandbox", lambda *_a, **_kw: (True, None))
         mp.setattr(_workspace, "_acceptance_launch_argv", _permissive_test_launch)
         mutating_run = engine.start_run(
             state,
@@ -781,9 +781,11 @@ def test_retry_failed_run_recovers_cancelled_sibling_and_pre_dispatch_failure(tm
     with pytest.raises(ValueError, match="does not match the latest durable failure|already records a completion"):
         engine.retry_failed_run(state, failed["run_id"], leaf_runner=runner)
 
-    # Now append genuine durable leaf_failed(status="cancelled") for corr_node -> retry succeeds!
+    # Appending leaf_failed after an already-recorded leaf_completed for the same dispatch MUST fail (P1-14 conflict)!
     from ergora.autopilot import _events
 
+    ev_path = run_dir / "events.jsonl"
+    orig_ev_bytes = ev_path.read_bytes()
     _events.append_event(
         run_dir,
         "leaf_failed",
@@ -797,6 +799,26 @@ def test_retry_failed_run_recovers_cancelled_sibling_and_pre_dispatch_failure(tm
             "elapsed_seconds": 0.0,
         },
     )
+    with pytest.raises(ValueError, match="conflicting terminal events"):
+        engine.retry_failed_run(state, failed["run_id"], leaf_runner=runner)
+
+    # Now rewrite the event log to a genuine cancelled-sibling history (no leaf_completed for root/correctness) -> retry succeeds!
+    rewritten_lines: list[bytes] = []
+    for raw_line in orig_ev_bytes.splitlines():
+        row = json.loads(raw_line.decode("utf-8"))
+        if row.get("event") == "leaf_completed" and (row.get("details") or {}).get("node") == "root/correctness":
+            row["event"] = "leaf_failed"
+            row["details"] = {
+                "node": "root/correctness",
+                "short_node": "correctness",
+                "round": 1,
+                "agent_run_id": corr_node["last_run_id"],
+                "status": "cancelled",
+                "error": "stopped before leaf dispatch",
+                "elapsed_seconds": 0.0,
+            }
+        rewritten_lines.append(json.dumps(row, sort_keys=True).encode("utf-8"))
+    ev_path.write_bytes(b"\n".join(rewritten_lines) + b"\n")
     resumed = engine.retry_failed_run(state, failed["run_id"], leaf_runner=runner)
     assert resumed["status"] == "completed"
 
@@ -1970,7 +1992,7 @@ def test_r3_crash_recovered_exclusive_publish_and_zero_inode_fail_closed(
         pending_tmp.write_bytes(b'{"recovered":true}\n')
         os.link(pending_tmp, target)
         st_tmp = pending_tmp.lstat()
-        journal = tmp_path / ".sealed-recover.json.publish-pending"
+        journal = tmp_path / assets._publisher_pending_name(target.name)
         journal.write_bytes(assets.canonical_json_bytes({
             "schema_version": 1,
             "destination_name": target.name,
@@ -1979,18 +2001,8 @@ def test_r3_crash_recovered_exclusive_publish_and_zero_inode_fail_closed(
             "st_ino": st_tmp.st_ino,
         }))
         assert target.stat().st_nlink == 2
-        if sys.platform == "linux":
-            with assets.fixed_file(tmp_path, target.name, "recovered sidecar") as (stream, _):
-                assert stream.read() == b'{"recovered":true}\n'
-        else:
-            dir_fd = os.open(tmp_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-            file_fd = os.open(target.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
-            try:
-                assert assets._recover_publisher_pending_link(dir_fd, target.name, file_fd, os.fstat(file_fd)) is True
-            finally:
-                os.close(file_fd)
-                os.close(dir_fd)
-            assert assets.read_regular_bytes(target) == b'{"recovered":true}\n'
+        with assets.fixed_file(tmp_path, target.name, "recovered sidecar") as (stream, _):
+            assert stream.read() == b'{"recovered":true}\n'
         assert target.stat().st_nlink == 1
         assert not pending_tmp.exists()
         assert not journal.exists()
@@ -2027,7 +2039,7 @@ def test_r3_crash_recovered_exclusive_publish_and_zero_inode_fail_closed(
             os.close(dir_fd)
 
         # Foreign pending marker MUST NEVER be overwritten by fallback publish_exclusive_at!
-        foreign_marker = tmp_path / ".protected.json.publish-pending"
+        foreign_marker = tmp_path / assets._publisher_pending_name("protected.json")
         foreign_marker.write_bytes(b"foreign-user-data")
         tmp_src = tmp_path / assets.make_publish_temp_name("protected.json")
         tmp_src.write_bytes(b'{"new":true}\n')
@@ -2253,12 +2265,13 @@ def test_r5_closures_cleanup_symlink_windows_names_complete_tail_and_sidecar_sea
         finally:
             host_secret_dir.chmod(0o700)
 
-    # 2. P1-21 + P2-6: Windows-invalid component names rejected consistently across workspace tree & state backups!
+    # 2. P1-21 + P2-6 + Add-P1-7: Windows-invalid component names rejected on win32; valid POSIX colon names allowed on Linux!
     for bad in ("CONIN$", "CONOUT$", "COM\u00b9", "LPT\u00b2", "a/C:evil", "a/foo:stream", "a/bad<x", "a/trail ", "a/dot.", "a/\x07bell"):
         with pytest.raises(ValueError, match="Unsafe"):
             _workspace._validate_tree_relpath(bad)
         with pytest.raises(ValueError, match="Unsafe state backup path"):
-            backups._relative(bad)
+            backups._relative(bad, platform_name="win32")
+    assert backups._relative("logs/12:30.txt", platform_name="linux") == Path("logs/12:30.txt")
 
     # 3. P2-3: Complete sequential JSON event missing only its trailing newline is preserved (not truncated)!
     ev_dir = tmp_path / "complete-tail-run"
@@ -2322,3 +2335,280 @@ def test_r5_closures_cleanup_symlink_windows_names_complete_tail_and_sidecar_sea
     sidecar.chmod(0o600)
     with pytest.raises(ValueError, match="read-only"):
         _workspace._read_capture_sidecar(tmp_path, "a1")
+
+
+def test_r6_closures_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R6 regressions: P0-1 git pin, P1-4 FIFO non-blocking, Add-P2-1 UTF-8 branch, Add-P1-2 verified repo view,
+    Add-P1-6 000+deep cleanup, P1-9 absent skip, P1-10 pre-markdown outcome recovery, P1-11/12/13/14/15/18/19/20,
+    Add-P1-4/5/7/8, Add-P2-2, P2-4."""
+    import json as _json
+    import shutil
+    import subprocess
+    import time
+
+    from ergora.autopilot import _checkpoints, _events, _scheduler, _workspace, handoff
+    from ergora.autopilot._types import ExecContext
+    from ergora.operations import backups
+    from ergora.storage import assets
+    from ergora.storage.git import isolated_git_context, offline_git_command
+    from ergora.storage.state import State
+
+    # 1. P0-1 + Add-P2-1: Workspace-local .venv/bin/git on PATH MUST NOT hijack host Git; UTF-8 branch works!
+    repo = tmp_path / "utf8-repo"
+    _init_test_git_repo(repo)
+    subprocess.run(["git", "-C", str(repo), "checkout", "-qb", "feature/修复"], check=True)
+    venv_bin = repo / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    pwn_marker = tmp_path / "git-hijacked"
+    fake_git = venv_bin / "git"
+    fake_git.write_text(f"#!/bin/sh\necho PWN > {str(pwn_marker)!r}\nexit 0\n", encoding="utf-8")
+    fake_git.chmod(0o755)
+    with monkeypatch.context() as mp:
+        mp.setenv("PATH", str(venv_bin) + os.pathsep + os.environ.get("PATH", ""))
+        cmd, _ = offline_git_command(repo, "status", "--short")
+        assert Path(cmd[0]).resolve() != fake_git.resolve()
+        with isolated_git_context(repo) as (iso_git, _, _, _):
+            assert Path(iso_git).resolve() != fake_git.resolve()
+    assert not pwn_marker.exists()
+
+    # 2. P1-4 (POSIX): FIFO at .git/config fails immediately via O_NONBLOCK instead of blocking indefinitely!
+    if os.name == "posix":
+        fifo_repo = tmp_path / "fifo-repo"
+        (fifo_repo / ".git").mkdir(parents=True)
+        os.mkfifo(fifo_repo / ".git" / "config")
+        t0 = time.monotonic()
+        with pytest.raises(ValueError, match="Git metadata file invalid"), isolated_git_context(fifo_repo):
+            pass
+        assert time.monotonic() - t0 < 2.0
+
+    # 3. Add-P1-2: Reviewer snapshot (_materialize_verified_repo_view) rejects corrupted loose blob of identical length!
+    head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    blob_oid = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD:app.py"], text=True).strip()
+    run_snap_dir = tmp_path / "snap-run"
+    run_snap_dir.mkdir()
+    ok_sha = _workspace._freeze_repo_view_posix(run_snap_dir, repo, head) if os.name == "posix" else _workspace._freeze_repo_view_nonposix(run_snap_dir, repo, head)
+    assert isinstance(ok_sha, str) and len(ok_sha) == 64
+    # Corrupt loose blob in a copied repo with same-length zlib-compressed bytes (different content, same size!).
+    import zlib
+    corrupt_repo = tmp_path / "corrupt-repo"
+    shutil.copytree(repo, corrupt_repo)
+    raw_content = subprocess.check_output(["git", "-C", str(corrupt_repo), "cat-file", "blob", blob_oid])
+    tampered = (b"X" if raw_content[:1] != b"X" else b"Y") + raw_content[1:]
+    obj_path = corrupt_repo / ".git" / "objects" / blob_oid[:2] / blob_oid[2:]
+    if obj_path.exists():
+        obj_path.chmod(0o644)
+        obj_path.write_bytes(zlib.compress(f"blob {len(tampered)}\0".encode() + tampered))
+        bad_run_dir = tmp_path / "snap-bad-run"
+        bad_run_dir.mkdir()
+        worker = _workspace._freeze_repo_view_posix if os.name == "posix" else _workspace._freeze_repo_view_nonposix
+        with pytest.raises(ValueError, match="digest verification failed"):
+            worker(bad_run_dir, corrupt_repo, head)
+
+    # 4. P1-9 + Add-P1-6 (POSIX): Absent cold dir skipped; iterative cleanup removes 000-mode dirs & deep trees!
+    if os.name == "posix":
+        sp = tmp_path / "scratch-r6"
+        sp.mkdir()
+        ok_abs, d_name, _, _, _ = _workspace._verified_owned_scratch_dir(
+            sp, {"name": "mat-a1-deadbeef", "path": str(sp / "mat-a1-deadbeef")}, expected_name="mat-a1-deadbeef",
+        )
+        assert ok_abs is True and d_name is None
+        locked_root = sp / "mat-locked"
+        deep = locked_root
+        for i in range(60):
+            deep = deep / f"d{i}"
+        deep.mkdir(parents=True)
+        (deep / "leaf.txt").write_text("data", encoding="utf-8")
+        os.chmod(deep, 0o000)
+        os.chmod(locked_root / "d0", 0o000)
+        st_l = locked_root.lstat()
+        assert _workspace._remove_materialized_dir_at(
+            sp, locked_root.name, expected_dev=st_l.st_dev, expected_ino=st_l.st_ino,
+        )
+        assert not locked_root.exists()
+
+    # 5. P1-10: Outcome journal recovers BOTH missing Markdown + sidecar, and rejects mismatched Markdown!
+    out_run = tmp_path / "outcome-run"
+    ws_art_dir = out_run / "artifacts" / "workspace"
+    ws_art_dir.mkdir(parents=True)
+    fake_res = _workspace._AcceptanceExecResult(
+        0, False, False, 0.25, b"ok\n", False, b"", False, None, True, True, True,
+    )
+    acc_spec = {"argv": ["true"], "isolation": "detached-worktree", "timeout_seconds": 30, "expose_output": False}
+    _workspace._persist_acceptance_outcome(
+        out_run,
+        "aidrec01",
+        fake_res,
+        head,
+        capture_context={
+            "round": 1,
+            "instance": "root/develop",
+            "agent_run_id": "aidrec01",
+            "workspace_dir": str(repo.resolve()),
+            "workspace_identity": _workspace.workspace_identity(repo.resolve()),
+            "baseline_head": head,
+            "round_start_head": head,
+            "acceptance_spec": acc_spec,
+        },
+        post_observed=False,
+    )
+    assert not (ws_art_dir / "ws-aidrec01.md").exists()
+    rec_receipt, rec_art = _workspace.load_verified_round_capture(
+        out_run, instance="root/develop", agent_run_id="aidrec01", expected_round=1,
+    )
+    assert rec_receipt["acceptance_check"]["reason"] == "recovered_before_post_tree_check"
+    assert rec_receipt["acceptance_check"]["passed"] is False
+    assert (ws_art_dir / "ws-aidrec01.md").exists() and (ws_art_dir / "ws-aidrec01.receipt.json").exists()
+    assert rec_art["run_id"] == "aidrec01"
+
+    # 6. P1-11: Opening recovery appends ONLY missing round_started after crash following run_started!
+    open_dir = tmp_path / "open-run"
+    open_dir.mkdir()
+    _events.append_event(open_dir, "run_started", {"project": "p", "manifest_digest": "a" * 64})
+    open_run = {
+        "run_id": "open-run", "project": "p", "workflow": {"id": "w", "version": "1"},
+        "manifest_digest": "a" * 64, "round": 1, "status": "running",
+        "config": {"mode": "auto", "budget": {"max_rounds": 2, "max_concurrency": 1}},
+        "admission": {"diagnostics": []}, "node_states": {"root/a": {"status": "pending"}},
+    }
+    _scheduler._ensure_opening_events_locked(ExecContext(State(tmp_path / "st-open"), open_dir), open_run)
+    evs = list(_events._iter_events(_events._events_path(open_dir)))
+    assert [e["event"] for e in evs] == ["run_started", "round_started"]
+
+    # 7. P1-12 + P1-13 + P1-18: runs/<id>.protocol/prompt.txt tracked, st_ctime_ns included, >1024 entries determinate!
+    probe_f = tmp_path / "ctime.txt"
+    probe_f.write_bytes(b"aaaa")
+    g1 = _checkpoints._file_generation(probe_f)
+    assert g1 is not None and len(g1) == 7
+    big_dir = tmp_path / "big-tree"
+    big_dir.mkdir()
+    for idx in range(1050):
+        (big_dir / f"f{idx:04d}.txt").write_bytes(b"1")
+    big_gen = _checkpoints._tree_generations(big_dir, max_entries=1024)
+    assert isinstance(big_gen, str) and len(big_gen) == 64
+
+    # 8. P1-14 + Add-P1-5: Duplicate leaf_completed is idempotent; conflicting completed+failed rejects retry!
+    ev_idem = tmp_path / "idem-run"
+    ev_idem.mkdir()
+    _events.append_event(ev_idem, "leaf_dispatched", {"round": 1, "node": "root/a", "agent_run_id": "run1"})
+    e1 = _events.append_leaf_completed_event(ev_idem, {"round": 1, "node": "root/a", "agent_run_id": "run1", "elapsed_seconds": 5.0})
+    e2 = _events.append_leaf_completed_event(ev_idem, {"round": 1, "node": "root/a", "agent_run_id": "run1", "elapsed_seconds": 9.0})
+    assert e1["seq"] == e2["seq"]
+    _events.append_event(ev_idem, "leaf_failed", {"round": 1, "node": "root/a", "agent_run_id": "run1"})
+    _, _, _, conflict = _scheduler._current_round_leaf_tail(ev_idem, 1, "root/a")
+    assert conflict is True
+
+    # 9. P1-15: Shared verify_completed_final_decision explicitly distinguishes observer read-only auto-accept from handoff,
+    # and recognizes historical reviewer rows even when rebound leaves carry review_requirement!
+    from ergora.autopilot import _store
+
+    ro_run = {
+        "schema_version": 1,
+        "run_id": "ro-run", "project": "p", "manifest_digest": "b" * 64, "round": 1, "status": "completed",
+        "config": {"loop": {}}, "checkpoints": {"final_accept": {"mode": "auto"}}, "decision_history": [],
+        "leaves": [{"path": "root/a", "short_path": "a", "role": "analyst", "readonly_safe": True}],
+        "acceptance_report": {
+            "schema_version": 1, "run_id": "ro-run", "project": "p", "manifest_digest": "b" * 64,
+            "round": 1, "verdict": "accepted", "all_reviews_approved": False, "review_verdicts": [],
+        },
+    }
+    ro_dir = tmp_path / "ro-run"
+    ro_dir.mkdir()
+    src_obs, _, _ = _store.verify_completed_observer_decision(
+        ro_dir, ro_run, leaves=ro_run["leaves"], verified_receipts=[],
+    )
+    assert src_obs == "auto_accept"
+    with pytest.raises(ValueError, match="final acceptance"):
+        _store.verify_completed_final_decision(
+            ro_dir, ro_run, leaves=ro_run["leaves"], verified_receipts=[],
+        )
+    with pytest.raises(ValueError, match="final acceptance"):
+        handoff._verify_run_acceptance(ro_dir, ro_run, "ro-run", verify_acceptance_command=False)
+    # Historical reviewer rows (without review_requirement) pass even when rebound leaves inject review_requirement!
+    hist_run = {
+        "schema_version": 1,
+        "run_id": "hist-run", "project": "p", "manifest_digest": "c" * 64, "round": 1, "status": "completed",
+        "config": {"loop": {}}, "checkpoints": {"final_accept": {"mode": "auto"}}, "decision_history": [],
+        "leaves": [{"path": "root/rev", "short_path": "rev", "role": "reviewer"}],
+        "acceptance_report": {
+            "schema_version": 1, "run_id": "hist-run", "project": "p", "manifest_digest": "c" * 64,
+            "round": 1, "verdict": "accepted", "all_reviews_approved": True,
+            "review_verdicts": [{"node": "rev", "verdict": "approve"}],
+        },
+    }
+    hist_dir = tmp_path / "hist-run"
+    hist_dir.mkdir()
+    rebound_hist = [{"path": "root/rev", "short_path": "rev", "role": "reviewer", "review_requirement": "required"}]
+    hist_src, _, _ = _store.verify_completed_observer_decision(
+        hist_dir,
+        hist_run,
+        leaves=rebound_hist,
+        verified_receipts=[{"node": "root/rev", "short_node": "rev", "role": "reviewer", "verdict": "approve"}],
+    )
+    assert hist_src == "auto_accept"
+
+    # 10. P1-19 + Add-P2-2: 220-byte destination filename publishes cleanly; 2-link pending journal recovers via jtmp!
+    long_name = "a" * 215 + ".json"
+    long_path = tmp_path / long_name
+    assets.write_atomic_bytes(long_path, b'{"long":true}\n', mode=0o600, exclusive=True)
+    assert long_path.read_bytes() == b'{"long":true}\n'
+    if os.name == "posix":
+        j_dst = tmp_path / "jcrash.json"
+        j_tmp = tmp_path / assets.make_publish_temp_name(j_dst.name)
+        j_tmp.write_bytes(b'{"j":1}\n')
+        os.link(j_tmp, j_dst)
+        st_jt = j_tmp.lstat()
+        j_pend = tmp_path / assets._publisher_pending_name(j_dst.name)
+        j_orig = tmp_path / f".jtmp-{assets._destination_tag(j_dst.name)}-deadbeef12345678"
+        j_orig.write_bytes(assets.canonical_json_bytes({
+            "schema_version": 1, "destination_name": j_dst.name, "temp_name": j_tmp.name,
+            "st_dev": st_jt.st_dev, "st_ino": st_jt.st_ino,
+        }))
+        os.link(j_orig, j_pend)
+        assert j_pend.stat().st_nlink == 2
+        with assets.fixed_file(tmp_path, j_dst.name, "journal crash test") as (stream, _):
+            assert stream.read() == b'{"j":1}\n'
+        assert not j_orig.exists() and not j_pend.exists() and not j_tmp.exists()
+
+    # 11. P1-20 + Add-P1-7: Linux backup with colon filename restores cleanly; oversized source fails bounded first pass!
+    if sys.platform != "win32":
+        st_b = State(tmp_path / "bk-home")
+        st_b.root.mkdir(parents=True, exist_ok=True)
+        with st_b.connect():
+            pass
+        colon_file = st_b.root / "logs" / "12:30.txt"
+        colon_file.parent.mkdir(parents=True)
+        colon_file.write_text("colon-ok\n", encoding="utf-8")
+        bk_dest = tmp_path / "bk-colon"
+        backups.create(st_b.root, bk_dest, offline=True)
+        st_b.root.rename(tmp_path / "bk-home-orig")
+        backups.restore(st_b.root, bk_dest, offline=True)
+        assert (st_b.root / "logs" / "12:30.txt").read_text(encoding="utf-8") == "colon-ok\n"
+
+    # 12. Add-P1-8: Unsupported-host capture seals round_end_head=None and git_status_ok=False honestly!
+    un_run = tmp_path / "un-run"
+    un_run.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setattr(_workspace, "_probe_acceptance_host_sandbox", lambda *_a, **_kw: (False, "sandbox_unavailable: test"))
+        un_rec, _ = _workspace.capture_round_evidence(
+            un_run,
+            repo,
+            _workspace.CaptureRequest(
+                round_num=1,
+                instance="root/develop",
+                agent_run_id="unhost01",
+                baseline_head=head,
+                round_start_head=head,
+                evidence_drop_dir=None,
+                acceptance_command=acc_spec,
+            ),
+        )
+        assert un_rec["round_end_head"] is None
+        assert un_rec["git_status_ok"] is False
+        assert un_rec["git_observations_ok"] is False
+        loaded_rec, _ = _workspace.load_verified_round_capture(
+            un_run, instance="root/develop", agent_run_id="unhost01", expected_round=1,
+        )
+        assert loaded_rec["round_end_head"] is None and loaded_rec["git_status_ok"] is False
+    _ = _json

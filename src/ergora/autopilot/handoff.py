@@ -542,6 +542,7 @@ def _verify_run_acceptance(
     checkpoints = run.get("checkpoints")
     final_gate = checkpoints.get(profiles.FINAL_ACCEPT_GATE) if isinstance(checkpoints, dict) else None
     final_mode = final_gate.get("mode") if isinstance(final_gate, dict) else None
+    # Execution handoff requires human final acceptance or independent reviewer approval (blocks 0-reviewer auto runs).
     auto_accepted = report.get("all_reviews_approved") is True and final_mode == "auto" and acc_passed
     if not (human_accepted or auto_accepted):
         raise ValueError(

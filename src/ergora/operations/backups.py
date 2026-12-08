@@ -57,21 +57,24 @@ _WIN_RESERVED_NAMES = frozenset({
 })
 
 
-def _relative(value: str) -> Path:
+def _relative(value: str, *, platform_name: str | None = None) -> Path:
     if not isinstance(value, str) or not value or "\\" in value or "\0" in value:
         raise ValueError(f"Unsafe state backup path: {value!r}")
     path = PurePosixPath(value)
-    if path.is_absolute() or PureWindowsPath(value).drive or path.as_posix() != value or not path.parts:
+    target_platform = platform_name or sys.platform
+    is_win = target_platform == "win32"
+    if path.is_absolute() or path.as_posix() != value or not path.parts:
+        raise ValueError(f"Unsafe state backup path: {value!r}")
+    if is_win and PureWindowsPath(value).drive:
         raise ValueError(f"Unsafe state backup path: {value!r}")
     for part in path.parts:
-        if (
-            not part
-            or part in (".", "..")
-            or part.endswith((" ", "."))
-            or any(ord(ch) < 32 or ord(ch) == 127 or ch in _WIN_FORBIDDEN_CHARS for ch in part)
-        ):
+        if not part or part in (".", "..") or any(ord(ch) < 32 or ord(ch) == 127 for ch in part):
             raise ValueError(f"Unsafe state backup path: {value!r}")
-        if part.split(".", 1)[0].rstrip(" ").upper() in _WIN_RESERVED_NAMES:
+        if is_win and (
+            part.endswith((" ", "."))
+            or any(ch in _WIN_FORBIDDEN_CHARS for ch in part)
+            or part.split(".", 1)[0].rstrip(" ").upper() in _WIN_RESERVED_NAMES
+        ):
             raise ValueError(f"Unsafe state backup path: {value!r}")
     return Path(*path.parts)
 
@@ -319,6 +322,26 @@ def _sync_tree(root: Path) -> None:
         fsync_directory(directory)
 
 
+def _digest_stream_bounded(stream: Any, details: os.stat_result, relative: str, expected_size: int) -> str:
+    if details.st_size != expected_size:
+        raise ValueError(f"State backup file changed (size differs from manifest): {relative}")
+    hasher = hashlib.sha256()
+    read_size = 0
+    while True:
+        remaining = expected_size - read_size
+        chunk = stream.read(min(65536, remaining + 1))
+        if not chunk:
+            break
+        read_size += len(chunk)
+        if read_size > expected_size:
+            raise ValueError(f"State backup file grew past manifest size: {relative}")
+        hasher.update(chunk)
+    after = os.fstat(stream.fileno())
+    if not os.path.samestat(details, after) or read_size != expected_size or after.st_size != expected_size:
+        raise ValueError(f"State backup file changed during inventory: {relative}")
+    return hasher.hexdigest()
+
+
 def _inventory_pinned(
     root: Path,
     rel_dir: Path,
@@ -327,6 +350,7 @@ def _inventory_pinned(
     directories: list[str],
     *,
     dir_fd: int | None = None,
+    expected_files: dict[str, dict] | None = None,
 ) -> None:
     current = root / rel_dir if rel_dir.parts else root
     names = _listdir_pinned(current, dir_fd)
@@ -348,22 +372,34 @@ def _inventory_pinned(
         if stat.S_ISDIR(linfo.st_mode):
             directories.append(relative)
             with _open_child_dir_pinned(dir_fd, child, name, f"State backup {relative}") as child_fd:
-                _inventory_pinned(root, rel, exclusions, files, directories, dir_fd=child_fd)
+                _inventory_pinned(
+                    root, rel, exclusions, files, directories, dir_fd=child_fd, expected_files=expected_files,
+                )
         elif stat.S_ISREG(linfo.st_mode):
+            if expected_files is not None and relative not in expected_files:
+                raise ValueError("State backup file inventory changed (missing or unexpected files)")
             open_kw = {"dir_fd": dir_fd, "entry_name": name} if dir_fd is not None else {}
             with _open_regular(child, relative, **open_kw) as (stream, details):
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                if expected_files is not None:
+                    expected_size = int(expected_files[relative]["size"])
+                    digest = _digest_stream_bounded(stream, details, relative, expected_size)
+                else:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
             files[relative] = {"sha256": digest, "size": details.st_size, "mode": stat.S_IMODE(details.st_mode)}
         else:
             raise ValueError(f"State backup does not copy special files: {relative}")
 
 
-def _inventory(root: Path, exclusions=frozenset()) -> tuple[dict, list[str]]:
+def _inventory(
+    root: Path, exclusions=frozenset(), *, expected_files: dict[str, dict] | None = None,
+) -> tuple[dict, list[str]]:
     if not root.is_dir() or _is_link(root):
         raise ValueError(f"State backup requires a real directory: {root}")
     files, directories = {}, []
     with _pin_backup_directory(root, "State backup root") as root_fd:
-        _inventory_pinned(root, Path(), exclusions, files, directories, dir_fd=root_fd)
+        _inventory_pinned(
+            root, Path(), exclusions, files, directories, dir_fd=root_fd, expected_files=expected_files,
+        )
     return dict(sorted(files.items())), sorted(directories)
 
 
@@ -611,14 +647,14 @@ def _validate_manifest_document(encoded: bytes) -> tuple[dict, Path]:
     if not original_home.is_absolute():
         raise ValueError("State backup source_home must be absolute")
     for value in [*manifest["directories"], *manifest["files"]]:
-        _relative(value)
+        _relative(value, platform_name=manifest["platform"])
     return manifest, original_home
 
 
 def _verify_staged_bundle(bundle: Path, encoded: bytes, manifest: dict, original_home: Path) -> dict:
     """Verify inventory, SQLite integrity, and assets inside a private staged backup bundle."""
     data = bundle / "data"
-    files, directories = _inventory(data)
+    files, directories = _inventory(data, expected_files=manifest["files"])
     if files.keys() != manifest["files"].keys():
         raise ValueError("State backup file inventory changed (missing or unexpected files)")
     for name, details in files.items():
@@ -683,7 +719,7 @@ def verify(backup: Path) -> dict:
             raise ValueError("State backup and manifest must not be symbolic links") from error
         raise
     data = backup / "data"
-    files, directories = _inventory(data)
+    files, directories = _inventory(data, expected_files=manifest["files"])
     if files.keys() != manifest["files"].keys():
         raise ValueError("State backup file inventory changed (missing or unexpected files)")
     for name, details in files.items():
@@ -782,7 +818,7 @@ def restore(root: Path, backup: Path, *, offline: bool = False) -> dict:
     if root.exists() or root.is_symlink():
         raise ValueError("Restore requires a nonexistent home; keep the existing home aside before restoring")
     # Authenticate source backup inventory against the single verified manifest before staging.
-    src_files, src_directories = _inventory(backup / "data")
+    src_files, src_directories = _inventory(backup / "data", expected_files=manifest["files"])
     if src_files.keys() != manifest["files"].keys():
         raise ValueError("State backup file inventory changed (missing or unexpected files)")
     for name, details in src_files.items():

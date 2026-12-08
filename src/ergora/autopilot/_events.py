@@ -364,6 +364,48 @@ def _existing_keyed_event(
     return None
 
 
+def _existing_leaf_completed_event(
+    path: Path, run_id: str, agent_run_id: str,
+) -> dict[str, Any] | None:
+    if not path.exists() and not path.is_symlink():
+        return None
+    with _open_event_stream(path, writable=True) as stream:
+        for row in _stream_events(stream):
+            details = row.get("details")
+            if (
+                row.get("run_id", run_id) == run_id
+                and row.get("event") == "leaf_completed"
+                and isinstance(details, dict)
+                and details.get("agent_run_id") == agent_run_id
+            ):
+                os.fsync(stream.fileno())
+                return row
+    return None
+
+
+def append_leaf_completed_event(
+    run_dir: Path,
+    details: dict[str, Any],
+    *,
+    on_event: EventCallback | None = None,
+) -> dict[str, Any]:
+    """Append a leaf_completed event idempotently keyed by agent_run_id across live/cold crashes."""
+    agent_run_id = details.get("agent_run_id")
+    if not isinstance(agent_run_id, str) or not agent_run_id:
+        return append_event(run_dir, "leaf_completed", details, on_event=on_event)
+    path = _events_path(run_dir)
+    with file_lock(_events_lock_path(run_dir)):
+        _recover_torn_event_tail(path)
+        existing = _existing_leaf_completed_event(path, run_dir.name, agent_run_id)
+        if existing is not None:
+            return existing
+        entry = _write_sequenced_event(run_dir, "leaf_completed", details, durable=True)
+    if on_event is not None:
+        with suppress(Exception):
+            on_event(entry)
+    return entry
+
+
 def _write_sequenced_event(
     run_dir: Path,
     event_type: str,

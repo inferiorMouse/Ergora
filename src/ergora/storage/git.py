@@ -21,8 +21,15 @@ _SANITIZED_GIT_ENV_KEYS = (
 _MAX_LOCAL_CONFIG_BYTES = 256 * 1024
 _MAX_LOCAL_CONFIG_STDERR_BYTES = 16 * 1024
 _COMMIT_OID_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
-_REF_NAME_RE = re.compile(r"^refs/[A-Za-z0-9._/@+-]+$")
-_DEFAULT_TRUSTED_POSIX_PATHS = ("/usr/bin", "/bin", "/usr/local/bin")
+_REF_FORBIDDEN_CHARS = frozenset(" ~^:?*[\\")
+_DEFAULT_TRUSTED_POSIX_PATHS = (
+    "/usr/bin",
+    "/bin",
+    "/usr/local/bin",
+    "/opt/homebrew/bin",
+    "/opt/local/bin",
+    "/run/current-system/sw/bin",
+)
 _HELPER_FALSE_KEYS = frozenset({
     "core.fsmonitor",
     "core.untrackedcache",
@@ -43,46 +50,186 @@ _HELPER_CORE_OVERRIDES: dict[str, str] = {
 }
 
 
-def _sanitize_path_var(raw_path: str) -> str:
-    """Drop empty or relative PATH entries and never produce empty PATH (cwd lookup on POSIX)."""
-    parts = [entry for entry in raw_path.split(os.pathsep) if entry and os.path.isabs(entry)]
-    if not parts:
-        if os.name == "nt":
-            sys_root = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR") or ""
-            if sys_root and os.path.isabs(sys_root):
-                candidate = os.path.join(sys_root, "System32")
-                if os.path.isdir(candidate):
-                    parts.append(candidate)
-        else:
-            parts.extend(entry for entry in _DEFAULT_TRUSTED_POSIX_PATHS if os.path.isdir(entry))
+def _is_valid_git_ref_name(ref_name: str) -> bool:
+    """Validate Git symbolic ref syntax (git check-ref-format rules) while allowing UTF-8 ref names."""
+    if not ref_name.startswith("refs/") or len(ref_name) <= len("refs/"):
+        return False
+    if ref_name.endswith(("/", ".")) or ".." in ref_name or "@{" in ref_name or "//" in ref_name:
+        return False
+    for ch in ref_name:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or ch in _REF_FORBIDDEN_CHARS:
+            return False
+    components = ref_name.split("/")
+    for comp in components[1:]:
+        if not comp or comp.startswith(".") or comp.endswith(".lock") or comp == "@":
+            return False
+    return True
+
+
+def _trusted_system_git_dirs() -> tuple[str, ...]:
+    if os.name == "nt":
+        candidates: list[str] = []
+        for env_key, rel in (
+            ("ProgramFiles", ("Git", "cmd")),
+            ("ProgramFiles", ("Git", "bin")),
+            ("ProgramFiles(x86)", ("Git", "cmd")),
+            ("ProgramFiles(x86)", ("Git", "bin")),
+            ("LocalAppData", ("Programs", "Git", "cmd")),
+            ("LocalAppData", ("Programs", "Git", "bin")),
+            ("SYSTEMROOT", ("System32",)),
+            ("WINDIR", ("System32",)),
+        ):
+            root = os.environ.get(env_key, "")
+            if root and os.path.isabs(root):
+                candidate = os.path.join(root, *rel)
+                if candidate not in candidates and os.path.isdir(candidate):
+                    candidates.append(candidate)
+        return tuple(candidates)
+    return tuple(entry for entry in _DEFAULT_TRUSTED_POSIX_PATHS if os.path.isdir(entry))
+
+
+def _normalize_excluded_roots(excluded_roots: tuple[Path, ...]) -> tuple[Path, ...]:
+    resolved: list[Path] = []
+    for root in excluded_roots:
+        try:
+            item = root.resolve()
+        except OSError:
+            item = root.absolute()
+        if item not in resolved:
+            resolved.append(item)
+    return tuple(resolved)
+
+
+def _path_overlaps_excluded(candidate: Path, excluded_roots: tuple[Path, ...]) -> bool:
+    if not excluded_roots:
+        return False
+    forms = [candidate.absolute()]
+    with suppress(OSError):
+        resolved = candidate.resolve()
+        if resolved not in forms:
+            forms.append(resolved)
+    for form in forms:
+        for ex in excluded_roots:
+            if form.is_relative_to(ex) or ex.is_relative_to(form):
+                return True
+    return False
+
+
+def _dir_is_safe_executable_parent(directory: str, excluded_roots: tuple[Path, ...]) -> bool:
+    if not directory or not os.path.isabs(directory) or not os.path.isdir(directory):
+        return False
+    dir_path = Path(directory)
+    if _path_overlaps_excluded(dir_path, excluded_roots):
+        return False
+    if os.name != "nt":
+        try:
+            st = os.stat(directory)
+        except OSError:
+            return False
+        if st.st_mode & stat.S_IWOTH:
+            return False
+    return True
+
+
+def _discover_trusted_git(
+    *,
+    excluded_roots: tuple[Path, ...] = (),
+    fallback_path: str | None = None,
+    name: str = "git",
+) -> str | None:
+    """Resolve git from independently trusted system directories before considering sanitized PATH."""
+    excluded = _normalize_excluded_roots(excluded_roots)
+    trusted_dirs = [d for d in _trusted_system_git_dirs() if _dir_is_safe_executable_parent(d, excluded)]
+    search_groups: list[list[str]] = [trusted_dirs]
+    if fallback_path:
+        extra_dirs = [
+            entry
+            for entry in fallback_path.split(os.pathsep)
+            if entry not in trusted_dirs and _dir_is_safe_executable_parent(entry, excluded)
+        ]
+        if extra_dirs:
+            search_groups.append(extra_dirs)
+    for group in search_groups:
+        if not group:
+            continue
+        located = shutil.which(name, path=os.pathsep.join(group))
+        if not located or not os.path.isabs(located):
+            continue
+        loc_path = Path(located)
+        if _path_overlaps_excluded(loc_path, excluded):
+            continue
+        if os.name != "nt":
+            try:
+                st = os.stat(loc_path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or (st.st_mode & stat.S_IWOTH):
+                continue
+        return located
+    return None
+
+
+# Pin the trusted system Git installation once at module import, before any workspace writer runs.
+_PINNED_SYSTEM_GIT: str | None = _discover_trusted_git(fallback_path=os.environ.get("PATH", ""))
+
+
+def _sanitize_path_var(
+    raw_path: str,
+    *,
+    excluded_roots: tuple[Path, ...] = (),
+    system_only: bool = False,
+) -> str:
+    """Drop empty, relative, or workspace-overlapping PATH entries; never emit empty PATH."""
+    excluded = _normalize_excluded_roots(excluded_roots)
+    trusted_sys = [d for d in _trusted_system_git_dirs() if _dir_is_safe_executable_parent(d, excluded)]
+    parts: list[str] = list(trusted_sys)
+    if not system_only or not parts:
+        for entry in raw_path.split(os.pathsep):
+            if entry and entry not in parts and _dir_is_safe_executable_parent(entry, excluded):
+                parts.append(entry)
     if not parts:
         raise ValueError("No trusted absolute PATH directories available for git execution")
     return os.pathsep.join(parts)
 
 
-def _sanitized_git_env(*, sanitized_env: bool) -> dict[str, str]:
+def _sanitized_git_env(*, sanitized_env: bool, excluded_roots: tuple[Path, ...] = ()) -> dict[str, str]:
     if sanitized_env:
         env = {key: value for key in _SANITIZED_GIT_ENV_KEYS if (value := os.environ.get(key))}
-        env["PATH"] = _sanitize_path_var(env.get("PATH", ""))
+        env["PATH"] = _sanitize_path_var(env.get("PATH", ""), excluded_roots=excluded_roots, system_only=True)
         env["HOME"] = os.devnull
         return env
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
     if "PATH" in env:
-        env["PATH"] = _sanitize_path_var(env["PATH"])
+        env["PATH"] = _sanitize_path_var(env["PATH"], excluded_roots=excluded_roots, system_only=False)
     return env
 
 
-def _resolve_git_executable(git: str, env: dict[str, str]) -> str:
-    """Pin git to an absolute executable resolved solely through trusted PATH entries."""
+def _resolve_git_executable(
+    git: str,
+    env: dict[str, str],
+    *,
+    excluded_roots: tuple[Path, ...] = (),
+) -> str:
+    """Pin git to an independently trusted absolute executable outside candidate-writable roots."""
     if not isinstance(git, str) or not git.strip():
         raise ValueError("Git executable must be a non-empty string")
+    excluded = _normalize_excluded_roots(excluded_roots)
     if os.path.isabs(git):
+        if _path_overlaps_excluded(Path(git), excluded):
+            raise ValueError(f"Refusing git executable overlapping excluded repository root: {git!r}")
         return git
     if Path(git).name != git:
         raise ValueError(f"Refusing relative git executable path: {git!r}")
-    resolved = shutil.which(git, path=env.get("PATH") or "")
+    if git.lower() in ("git", "git.exe") and _PINNED_SYSTEM_GIT:
+        pinned_path = Path(_PINNED_SYSTEM_GIT)
+        if _path_overlaps_excluded(pinned_path, excluded):
+            raise ValueError(f"Pinned git executable overlaps excluded repository root: {_PINNED_SYSTEM_GIT!r}")
+        if pinned_path.is_file():
+            return _PINNED_SYSTEM_GIT
+    resolved = _discover_trusted_git(excluded_roots=excluded, fallback_path=env.get("PATH") or "", name=git)
     if not resolved or not os.path.isabs(resolved):
-        raise ValueError(f"Unable to locate trusted git executable {git!r} on sanitized PATH")
+        raise ValueError(f"Unable to locate trusted git executable {git!r} outside excluded roots")
     return resolved
 
 
@@ -227,7 +374,13 @@ def _local_helper_overrides(
 def _read_bounded_regular(path: Path, max_bytes: int) -> bytes:
     if path.is_symlink():
         raise ValueError(f"Refusing symlink inside git metadata: {path.name}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     fd = os.open(path, flags)
     try:
         st = os.fstat(fd)
@@ -264,9 +417,10 @@ def _locate_git_dirs_pure_python(repository: Path) -> tuple[Path, Path, Path] | 
             return None
         current = current.parent
     dot_git = worktree_root / ".git"
-    if dot_git.is_dir():
+    dot_git_st = os.lstat(dot_git)
+    if stat.S_ISDIR(dot_git_st.st_mode):
         real_git_dir = dot_git.resolve()
-    elif dot_git.is_file():
+    elif stat.S_ISREG(dot_git_st.st_mode):
         raw = _read_bounded_regular(dot_git, 4096).decode("utf-8", errors="strict").strip()
         if not raw.startswith("gitdir:"):
             raise ValueError("Malformed .git file pointer")
@@ -316,12 +470,20 @@ def _resolve_head_pure_python(real_git_dir: Path, common_git_dir: Path) -> str:
     if not raw_head.startswith("ref:"):
         raise ValueError("Malformed HEAD in repository")
     ref_name = raw_head[4:].strip()
-    if not _REF_NAME_RE.fullmatch(ref_name) or ".." in ref_name.split("/"):
+    if not _is_valid_git_ref_name(ref_name):
         raise ValueError(f"Unsupported HEAD symbolic ref: {ref_name!r}")
     for base in (real_git_dir, common_git_dir):
-        candidate = base / Path(*ref_name.split("/"))
-        if os.path.lexists(candidate):
-            val = _read_bounded_regular(candidate, 256).decode("utf-8", errors="strict").strip()
+        cur = base
+        symlink_hit = False
+        for part in ref_name.split("/"):
+            cur = cur / part
+            if os.path.lexists(cur) and cur.is_symlink():
+                symlink_hit = True
+                break
+        if symlink_hit:
+            raise ValueError(f"Refusing symlink inside git ref path: {ref_name!r}")
+        if os.path.lexists(cur):
+            val = _read_bounded_regular(cur, 256).decode("utf-8", errors="strict").strip()
             if _COMMIT_OID_RE.fullmatch(val):
                 return val
     packed = common_git_dir / "packed-refs"
@@ -350,8 +512,9 @@ def isolated_git_context(
     worktree_root, real_git_dir, common_git_dir = located
     sha256_fmt = _detect_sha256_object_format(common_git_dir)
     head_content = _resolve_head_pure_python(real_git_dir, common_git_dir)
-    env = _sanitized_git_env(sanitized_env=sanitized_env)
-    resolved_git = _resolve_git_executable(git, env)
+    excluded = (repository.resolve(), worktree_root, real_git_dir, common_git_dir)
+    env = _sanitized_git_env(sanitized_env=sanitized_env, excluded_roots=excluded)
+    resolved_git = _resolve_git_executable(git, env, excluded_roots=excluded)
     with tempfile.TemporaryDirectory(prefix="ergora-hgit-", dir=str(scratch_root) if scratch_root else None) as tmp:
         hgit = Path(tmp)
         (hgit / "refs").mkdir(mode=0o700)
@@ -406,8 +569,15 @@ def offline_git_command(
     stop_check: Callable[[], bool] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Prepare a hardened local Git command with credential stripping and local helper neutralization."""
-    env = _sanitized_git_env(sanitized_env=sanitized_env)
-    resolved_git = _resolve_git_executable(git, env)
+    repo_path = Path(repository)
+    excluded_list: list[Path] = [repo_path]
+    with suppress(OSError, ValueError):
+        located = _locate_git_dirs_pure_python(repo_path)
+        if located is not None:
+            excluded_list.extend(located)
+    excluded = tuple(excluded_list)
+    env = _sanitized_git_env(sanitized_env=sanitized_env, excluded_roots=excluded)
+    resolved_git = _resolve_git_executable(git, env, excluded_roots=excluded)
     env.update(
         GIT_CONFIG_NOSYSTEM="1",
         GIT_CONFIG_GLOBAL=os.devnull,

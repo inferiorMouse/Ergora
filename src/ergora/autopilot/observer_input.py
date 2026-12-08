@@ -252,7 +252,7 @@ def _completed(state, directory, run, project, snapshot, *, verified_excerpts=Fa
                                  "ws_receipt_sha": canonical_sha256(node.get("workspace_receipt")),
                                  "ws_artifact_sha": canonical_sha256(node.get("workspace_artifact"))}
     final_receipts = [attempts[run["node_states"][leaf["path"]]["last_run_id"]]["receipt"] for leaf in leaves]
-    _store.verify_completed_final_decision(directory, run, leaves=leaves, verified_receipts=final_receipts)
+    _store.verify_completed_observer_decision(directory, run, leaves=leaves, verified_receipts=final_receipts)
     dispatch_seq = {e["details"].get("agent_run_id"): e["seq"] for e in events if e["event"] == "leaf_dispatched"}
     if any(e["seq"] <= dispatch_seq.get(e["details"].get("agent_run_id"), e["seq"])
            for e in events if e["event"] == "leaf_completed"):

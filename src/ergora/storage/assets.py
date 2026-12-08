@@ -232,8 +232,12 @@ def _darwin_renameatx_noreplace(
     raise OSError(err, os.strerror(err), dst_name)
 
 
+def _destination_tag(destination_name: str) -> str:
+    return hashlib.sha256(destination_name.encode('utf-8')).hexdigest()[:16]
+
+
 def _publisher_pending_name(destination_name: str) -> str:
-    return f'.{destination_name}.publish-pending'
+    return f'.pending-j-{_destination_tag(destination_name)}'
 
 
 @contextmanager
@@ -267,14 +271,14 @@ def _fsync_dir_fd(directory_fd: int) -> None:
 
 
 def make_publish_temp_name(destination_name: str) -> str:
-    """Return a publisher-owned sibling temporary filename bound to destination_name."""
+    """Return a bounded publisher-owned sibling temporary filename bound to destination_name."""
     if not destination_name or Path(destination_name).name != destination_name or destination_name in ('.', '..'):
         raise ValueError('Expected a single filename for exclusive publication')
-    return f'.pending-{destination_name}-{uuid.uuid4().hex}'
+    return f'.pending-{_destination_tag(destination_name)}-{uuid.uuid4().hex[:16]}'
 
 
 def _is_valid_publish_temp_name(destination_name: str, temp_name: Any) -> bool:
-    prefix = f'.pending-{destination_name}-'
+    prefix = f'.pending-{_destination_tag(destination_name)}-'
     return (
         isinstance(temp_name, str)
         and Path(temp_name).name == temp_name
@@ -283,7 +287,40 @@ def _is_valid_publish_temp_name(destination_name: str, temp_name: Any) -> bool:
     )
 
 
-def _read_publish_journal_at(directory_fd: int, pending_name: str, destination_name: str) -> dict | None:
+def _find_matching_journal_jtmp(
+    directory_fd: int, destination_name: str, expected_dev: int, expected_ino: int,
+) -> str | None:
+    prefix = f'.jtmp-{_destination_tag(destination_name)}-'
+    try:
+        names = os.listdir(directory_fd)
+    except OSError as error:
+        if error.errno != errno.EBADF:
+            return None
+        try:
+            list_fd = os.open('.', os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_CLOEXEC', 0), dir_fd=directory_fd)
+        except OSError:
+            return None
+        try:
+            names = os.listdir(list_fd)
+        except OSError:
+            return None
+        finally:
+            os.close(list_fd)
+    for name in names:
+        if not name.startswith(prefix):
+            continue
+        try:
+            st = os.lstat(name, dir_fd=directory_fd)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino) == (expected_dev, expected_ino):
+            return name
+    return None
+
+
+def _read_publish_journal_at(
+    directory_fd: int, pending_name: str, destination_name: str,
+) -> tuple[dict, str | None] | None:
     flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
     try:
         fd = os.open(pending_name, flags, dir_fd=directory_fd)
@@ -291,7 +328,14 @@ def _read_publish_journal_at(directory_fd: int, pending_name: str, destination_n
         return None
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > 1024:
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 1024:
+            return None
+        orphan_jtmp: str | None = None
+        if st.st_nlink == 2:
+            orphan_jtmp = _find_matching_journal_jtmp(directory_fd, destination_name, st.st_dev, st.st_ino)
+            if orphan_jtmp is None:
+                return None
+        elif st.st_nlink != 1:
             return None
         raw = os.read(fd, 1025)
     finally:
@@ -311,7 +355,7 @@ def _read_publish_journal_at(directory_fd: int, pending_name: str, destination_n
         or type(doc.get('st_ino')) is not int
     ):
         return None
-    return doc
+    return doc, orphan_jtmp
 
 
 def _write_publish_journal_exclusive_at(
@@ -329,9 +373,10 @@ def _write_publish_journal_exclusive_at(
         'st_dev': tmp_info.st_dev,
         'st_ino': tmp_info.st_ino,
     })
-    jtmp = f'.{destination_name}.jtmp-{uuid.uuid4().hex}'
+    jtmp = f'.jtmp-{_destination_tag(destination_name)}-{uuid.uuid4().hex[:16]}'
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
     jfd = os.open(jtmp, flags, 0o600, dir_fd=directory_fd)
+    moved = False
     try:
         try:
             with os.fdopen(jfd, 'wb') as stream:
@@ -342,11 +387,19 @@ def _write_publish_journal_exclusive_at(
         finally:
             if jfd >= 0:
                 os.close(jfd)
+        if (
+            _linux_renameat2_noreplace(jtmp, pending_name, dir_fd=directory_fd)
+            or _darwin_renameatx_noreplace(jtmp, pending_name, dir_fd=directory_fd)
+        ):
+            moved = True
+            _fsync_dir_fd(directory_fd)
+            return
         os.link(jtmp, pending_name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd, follow_symlinks=False)
         _fsync_dir_fd(directory_fd)
     finally:
-        with suppress(FileNotFoundError, OSError):
-            os.unlink(jtmp, dir_fd=directory_fd)
+        if not moved:
+            with suppress(FileNotFoundError, OSError):
+                os.unlink(jtmp, dir_fd=directory_fd)
     _fsync_dir_fd(directory_fd)
 
 
@@ -366,9 +419,10 @@ def _recover_publisher_pending_link(
                 return True
             if fresh.st_nlink != 2:
                 return False
-            journal = _read_publish_journal_at(directory_fd, pending_name, destination_name)
-            if journal is None:
+            loaded = _read_publish_journal_at(directory_fd, pending_name, destination_name)
+            if loaded is None:
                 return False
+            journal, orphan_jtmp = loaded
             temp_name = journal['temp_name']
             if (journal['st_dev'], journal['st_ino']) != (fresh.st_dev, fresh.st_ino):
                 return False
@@ -376,6 +430,9 @@ def _recover_publisher_pending_link(
             if not stat.S_ISREG(temp_info.st_mode) or not os.path.samestat(temp_info, fresh):
                 return False
             os.unlink(temp_name, dir_fd=directory_fd)
+            if orphan_jtmp is not None:
+                with suppress(FileNotFoundError, OSError):
+                    os.unlink(orphan_jtmp, dir_fd=directory_fd)
             with suppress(FileNotFoundError, OSError):
                 os.unlink(pending_name, dir_fd=directory_fd)
             _fsync_dir_fd(directory_fd)
@@ -389,9 +446,10 @@ def _cleanup_prior_journal_locked(directory_fd: int, pending_name: str, destinat
         os.lstat(pending_name, dir_fd=directory_fd)
     except FileNotFoundError:
         return
-    journal = _read_publish_journal_at(directory_fd, pending_name, destination_name)
-    if journal is None:
+    loaded = _read_publish_journal_at(directory_fd, pending_name, destination_name)
+    if loaded is None:
         raise FileExistsError(errno.EEXIST, 'Refusing to overwrite existing foreign publish marker', pending_name)
+    journal, orphan_jtmp = loaded
     temp_name = journal['temp_name']
     dst_info = None
     with suppress(FileNotFoundError):
@@ -400,6 +458,9 @@ def _cleanup_prior_journal_locked(directory_fd: int, pending_name: str, destinat
         tmp_info = os.lstat(temp_name, dir_fd=directory_fd)
         if stat.S_ISREG(tmp_info.st_mode) and (tmp_info.st_dev, tmp_info.st_ino) == (journal['st_dev'], journal['st_ino']):
             os.unlink(temp_name, dir_fd=directory_fd)
+    if orphan_jtmp is not None:
+        with suppress(FileNotFoundError, OSError):
+            os.unlink(orphan_jtmp, dir_fd=directory_fd)
     with suppress(FileNotFoundError):
         os.unlink(pending_name, dir_fd=directory_fd)
     _fsync_dir_fd(directory_fd)
@@ -605,7 +666,10 @@ def fixed_directory(root: Path, label: str, *, create: bool = False):
                 pins.callback(os.close, pin)
             yield None
         return
-    if sys.platform != "linux" or not all(hasattr(os, flag) for flag in ("O_PATH", "O_DIRECTORY", "O_NOFOLLOW")):
+    if sys.platform == "darwin":
+        if not all(hasattr(os, flag) for flag in ("O_DIRECTORY", "O_NOFOLLOW")):
+            raise ValueError(f"{label} snapshot reads require POSIX no-follow directory descriptors")
+    elif sys.platform != "linux" or not all(hasattr(os, flag) for flag in ("O_PATH", "O_DIRECTORY", "O_NOFOLLOW")):
         raise ValueError(f"{label} snapshot reads require Linux no-follow directory descriptors")
     if PureWindowsPath(root.as_posix()).drive:
         raise ValueError(f"{label} requires a complete directory path without traversal segments")
@@ -617,7 +681,8 @@ def fixed_directory(root: Path, label: str, *, create: bool = False):
 
 
 def _directory_fd(absolute: Path, *, create: bool = False) -> int:
-    flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
+    base_flag = getattr(os, "O_PATH", os.O_RDONLY) if sys.platform == "linux" else os.O_RDONLY
+    flags = base_flag | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
     descriptor = os.open(absolute.anchor, flags)
     try:
         for part in absolute.parts[1:]:

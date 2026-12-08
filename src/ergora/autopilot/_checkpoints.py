@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import stat
@@ -241,11 +242,11 @@ def _file_generation(path: Path) -> list[int] | None:
         st = os.lstat(path)
     except OSError:
         return None
-    return [st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_nlink]
+    return [st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_nlink]
 
 
-def _collect_dir_children(
-    root: Path, cur: Path, rows: list[tuple[str, list[int] | None]], stack: list[Path], max_entries: int,
+def _hash_dir_children(
+    root: Path, cur: Path, hasher: Any, stack: list[Path],
 ) -> bool:
     try:
         with os.scandir(cur) as entries:
@@ -257,34 +258,35 @@ def _collect_dir_children(
         gen = _file_generation(child)
         if gen is None:
             return False
-        rows.append((child.relative_to(root).as_posix(), gen))
-        if len(rows) > max_entries:
-            return False
+        rel = child.relative_to(root).as_posix()
+        hasher.update(f"{rel}:{gen}\n".encode("utf-8", errors="surrogateescape"))
         if stat.S_ISDIR(gen[2]):
             stack.append(child)
     return True
 
 
-def _tree_generations(root: Path, *, max_entries: int = 4096) -> list[tuple[str, list[int] | None]] | str | None:
-    """Fast metadata-only lstat generations beneath a frozen directory.
+def _tree_generations(root: Path, *, max_entries: int = 4096) -> str | None:
+    """Streaming metadata-only lstat digest beneath a frozen directory (O(depth) memory, no entry-count fallback).
 
-    Returns ``"absent"`` when ``root`` does not exist, a complete list of relative entries
-    with lstat tuples (including ``st_mode``) when bounded and readable, or ``None`` when
-    unreadable, symlinked, or over ``max_entries`` (indeterminate; ineligible for cache reuse).
+    Returns ``"absent"`` when ``root`` does not exist, a deterministic SHA-256 hex digest over
+    sorted relative entries and full lstat tuples (including ``st_mode`` and ``st_ctime_ns``),
+    or ``None`` only when ``root`` is a symlink or genuinely unreadable.
     """
+    _ = max_entries
     if not os.path.lexists(root):
         return "absent"
     root_gen = _file_generation(root)
     if root_gen is None or stat.S_ISLNK(root_gen[2]):
         return None
-    rows: list[tuple[str, list[int] | None]] = [(".", root_gen)]
+    hasher = hashlib.sha256()
+    hasher.update(f".:{root_gen}\n".encode())
     if not stat.S_ISDIR(root_gen[2]):
-        return rows
+        return hasher.hexdigest()
     stack = [root]
     while stack:
-        if not _collect_dir_children(root, stack.pop(), rows, stack, max_entries):
+        if not _hash_dir_children(root, stack.pop(), hasher, stack):
             return None
-    return rows
+    return hasher.hexdigest()
 
 
 def _repo_view_generation(run_dir: Path, rv: Any) -> tuple[bool, dict[str, Any] | None]:
@@ -368,8 +370,12 @@ def _leaf_receipt_state_key(ctx: ExecContext, run: dict[str, Any], leaf: dict[st
     runs_dir = ctx.state.root / "runs"
     has_id = isinstance(agent_run_id, str) and bool(agent_run_id)
     run_root = runs_dir / agent_run_id if has_id else None
+    protocol_dir = runs_dir / f"{agent_run_id}.protocol" if has_id else None
     input_gens = _prepared_input_generations(runs_dir, str(agent_run_id), node.get("last_input_dir")) if has_id else None
     if has_id and input_gens is None:
+        return None
+    protocol_tree = _tree_generations(protocol_dir) if protocol_dir is not None else None
+    if has_id and protocol_tree is None:
         return None
     dep_ws: dict[str, str] = {}
     for dep in leaf.get("depends_on", ()):
@@ -388,7 +394,8 @@ def _leaf_receipt_state_key(ctx: ExecContext, run: dict[str, Any], leaf: dict[st
         "meta_gen": _file_generation(run_root / "meta.json") if run_root is not None else None,
         "result_gen": _file_generation(run_root / "result.json") if run_root is not None else None,
         "out_gen": _file_generation(run_root / "output.md") if run_root is not None else None,
-        "prompt_gen": _file_generation(run_root / "prompt.txt") if run_root is not None else None,
+        "prompt_gen": _file_generation(protocol_dir / "prompt.txt") if protocol_dir is not None else None,
+        "protocol_tree": protocol_tree,
         "input_gens": input_gens,
         "scope_gen": _file_generation(runs_dir / f"{agent_run_id}.scope.json") if has_id else None,
         "mcp_native_gen": _file_generation(runs_dir / f"{agent_run_id}.mcp-native.jsonl") if has_id else None,

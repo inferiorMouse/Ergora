@@ -2011,15 +2011,31 @@ def _has_human_final_approval(run: dict[str, Any]) -> bool:
     )
 
 
-def verify_completed_final_decision(
-    run_dir: Path,
+def is_readonly_reviewless_auto_eligible(
     run: dict[str, Any],
+    report: dict[str, Any],
     *,
     leaves: list[dict[str, Any]],
+) -> bool:
+    """Shared predicate for reviewless read-only auto-acceptance (observer, handoff, checkpoint parity)."""
+    has_reviewers = any(leaf.get("role") == "reviewer" for leaf in leaves)
+    return (
+        not has_reviewers
+        and bool(leaves)
+        and report.get("evidence_trust") is None
+        and "benchmark" not in (run.get("config") or {}).get("loop", {})
+        and all("capability" not in leaf and bool(leaf.get("readonly_safe")) for leaf in leaves)
+    )
+
+
+def _verify_completed_final_decision_core(
+    run_dir: Path,
+    run: dict[str, Any],
+    leaves: list[dict[str, Any]],
     verified_receipts: list[dict[str, Any]],
-    leaf_specs: dict[str, dict[str, Any]] | None = None,
+    options: tuple[dict[str, dict[str, Any]] | None, bool],
 ) -> tuple[str, tuple[dict[str, Any], ...], bool]:
-    """Single final-decision validator shared by handoff and observer (commandless and command-bearing)."""
+    leaf_specs, allow_reviewless_readonly_auto = options
     label_id = str(run.get("run_id") or run_dir.name)
     run_round = run.get("round")
     report = run.get("acceptance_report")
@@ -2038,8 +2054,10 @@ def verify_completed_final_decision(
             f"Autopilot run {label_id} acceptance_report verdict is {report['verdict']!r}; expected 'accepted'"
         )
     specs = leaf_specs if leaf_specs is not None else {str(leaf["path"]): leaf for leaf in leaves}
+    raw_run_leaves = run.get("leaves")
+    historical_leaves = raw_run_leaves if isinstance(raw_run_leaves, list) else leaves
     expected_reviews, expected_all_approved = verify_report_reviewer_verdicts(
-        label_id, report, specs, verified_receipts, leaves=leaves,
+        label_id, report, specs, verified_receipts, leaves=historical_leaves,
     )
     acc_passed = verify_completed_acceptance_command(run_dir, run, leaves=leaves, safe_run_id=label_id)
     human_accepted = _has_human_final_approval(run)
@@ -2047,11 +2065,9 @@ def verify_completed_final_decision(
     final_gate = checkpoints.get(profiles.FINAL_ACCEPT_GATE) if isinstance(checkpoints, dict) else None
     final_mode = final_gate.get("mode") if isinstance(final_gate, dict) else None
     readonly_reviewless_auto = (
-        not expected_reviews
-        and bool(leaves)
-        and report.get("evidence_trust") is None
-        and "benchmark" not in (run.get("config") or {}).get("loop", {})
-        and all("capability" not in leaf and bool(leaf.get("readonly_safe")) for leaf in leaves)
+        allow_reviewless_readonly_auto
+        and not expected_reviews
+        and is_readonly_reviewless_auto_eligible(run, report, leaves=leaves)
     )
     auto_accepted = (
         final_mode == "auto"
@@ -2063,6 +2079,29 @@ def verify_completed_final_decision(
     )
     if not (human_accepted or auto_accepted):
         raise ValueError(
-            f"Autopilot run {label_id} lacks verified final acceptance approval or auto-acceptance eligibility"
+            f"Autopilot run {label_id} lacks verified final acceptance approval or independent reviewer approval"
         )
     return ("human_final_accept" if human_accepted else "auto_accept"), expected_reviews, acc_passed
+
+
+def verify_completed_final_decision(
+    run_dir: Path,
+    run: dict[str, Any],
+    *,
+    leaves: list[dict[str, Any]],
+    verified_receipts: list[dict[str, Any]],
+    leaf_specs: dict[str, dict[str, Any]] | None = None,
+) -> tuple[str, tuple[dict[str, Any], ...], bool]:
+    """Final-decision validator for execution handoff (requires human final acceptance or independent review)."""
+    return _verify_completed_final_decision_core(run_dir, run, leaves, verified_receipts, (leaf_specs, False))
+
+
+def verify_completed_observer_decision(
+    run_dir: Path,
+    run: dict[str, Any],
+    *,
+    leaves: list[dict[str, Any]],
+    verified_receipts: list[dict[str, Any]],
+) -> tuple[str, tuple[dict[str, Any], ...], bool]:
+    """Final-decision validator for read-only observation (also accepts validly auto-completed 0-reviewer read-only runs)."""
+    return _verify_completed_final_decision_core(run_dir, run, leaves, verified_receipts, (None, True))

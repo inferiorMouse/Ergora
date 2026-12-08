@@ -1724,6 +1724,9 @@ def _refresh_workspace_retry_context(
         ws_ident, curr_head = workspace_snapshot
         _workspace.verify_workspace_identity(ws_dir, expected_ident, check_git_root=False)
         _workspace.verify_workspace_identity(ws_dir, ws_ident, check_git_root=False)
+    elif _workspace.should_skip_candidate_git_for_acceptance(ws_dir, run["config"].get("acceptance_command")):
+        _workspace.verify_workspace_identity(ws_dir, expected_ident, check_git_root=False)
+        curr_head = None
     else:
         _workspace.verify_workspace_identity(ws_dir, expected_ident, check_git_root=True)
         curr_head = _workspace.git_head(ws_dir)
@@ -2104,6 +2107,9 @@ def _dispatch_ticket(
                 snap_ident, round_start_head = workspace_snapshot
                 ws_identity = _workspace.verify_workspace_identity(ws_dir, expected_ident, check_git_root=False)
                 _workspace.verify_workspace_identity(ws_dir, snap_ident, check_git_root=False)
+            elif _workspace.should_skip_candidate_git_for_acceptance(ws_dir, run["config"].get("acceptance_command")):
+                ws_identity = _workspace.verify_workspace_identity(ws_dir, expected_ident, check_git_root=False)
+                round_start_head = None
             else:
                 ws_identity = _workspace.verify_workspace_identity(ws_dir, expected_ident, check_git_root=True)
                 round_start_head = _workspace.git_head(ws_dir)
@@ -2816,9 +2822,12 @@ def _dispatch_leaf_body(
     stop_fn: Callable[[], bool],
 ) -> LeafOutcome:
     if current_ticket.workspace_dir is not None:
+        check_git = not _workspace.should_skip_candidate_git_for_acceptance(
+            current_ticket.workspace_dir, current_ticket.acceptance_command,
+        )
         try:
             _workspace.verify_workspace_identity(
-                current_ticket.workspace_dir, current_ticket.workspace_identity, check_git_root=True,
+                current_ticket.workspace_dir, current_ticket.workspace_identity, check_git_root=check_git,
             )
         except (OSError, ValueError) as error:
             return LeafOutcome(

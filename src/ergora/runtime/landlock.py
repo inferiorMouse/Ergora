@@ -13,6 +13,7 @@ import errno
 import json
 import os
 import platform
+import select
 import shutil
 import signal
 import stat
@@ -81,7 +82,25 @@ _BPF_RET_K = 0x06
 
 # Forbidden clone(2) flags: all namespaces (NEWNS/NEWCGROUP/NEWUTS/NEWIPC/NEWUSER/NEWPID/NEWNET/NEWTIME) + PTRACE/UNTRACED.
 _CLONE_FORBIDDEN_FLAGS = 0x7E822080
+_O_ASYNC_FLAG = 0x2000  # Linux x86_64 and aarch64 FASYNC / O_ASYNC bit
+_PF_FORKNOEXEC = 0x00000040  # Linux kernel task->flags bit cleared atomically on execve()
 _SECCOMP_ALLOWED_PRCTL_OPS: tuple[int, ...] = (1, 3, 15, 16, 21, 23, 30, 39)
+_SECCOMP_ALLOWED_FCNTL_CMDS: tuple[int, ...] = (
+    0,     # F_DUPFD
+    1,     # F_GETFD
+    2,     # F_SETFD
+    3,     # F_GETFL
+    5,     # F_GETLK
+    6,     # F_SETLK
+    7,     # F_SETLKW
+    36,    # F_OFD_GETLK
+    37,    # F_OFD_SETLK
+    38,    # F_OFD_SETLKW
+    1030,  # F_DUPFD_CLOEXEC
+    1031,  # F_SETPIPE_SZ
+    1032,  # F_GETPIPE_SZ
+)
+_FCNTL_F_SETFL = 4
 _SECCOMP_ALLOWED_IOCTL_CMDS: tuple[int, ...] = (
     0x5401,  # TCGETS
     0x5413,  # TIOCGWINSZ
@@ -96,12 +115,13 @@ _SECCOMP_ALLOWED_IOCTL_CMDS: tuple[int, ...] = (
 # Verified against uapi/asm/unistd_64.h and uapi/asm-generic/unistd.h (including __NR3264_* on aarch64).
 # Excludes all networking, cross-process signaling/tracing, metadata mutation (*chmod/*chown/*xattr*/*utime*),
 # namespaces, mounts, SysV IPC, POSIX MQ, keyrings, io_uring, bpf, perf, and watchers.
+# fcntl(2) is filtered explicitly by command (denying F_SETOWN/F_SETSIG/F_SETLEASE/F_NOTIFY and O_ASYNC).
 _SECCOMP_ALLOW_X86_64: tuple[int, ...] = (
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
     17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
     32, 33, 35, 36, 37, 38, 39, 40,
     57, 58, 59, 60, 61, 63,
-    72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
+    73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
     95, 96, 97, 98, 99, 100, 102, 104, 107, 108, 110, 111, 115, 118, 120, 121,
     124, 125, 127, 128, 130, 131, 137, 138, 140, 143, 145, 146, 147, 158, 186,
     201, 202, 204, 213, 217, 218, 219, 221, 228, 229, 230, 231, 232, 233, 247,
@@ -110,7 +130,7 @@ _SECCOMP_ALLOW_X86_64: tuple[int, ...] = (
     322, 326, 327, 328, 332, 334, 436, 437, 439, 441, 449,
 )
 _SECCOMP_ALLOW_AARCH64: tuple[int, ...] = (
-    17, 19, 20, 21, 22, 23, 24, 25, 32, 34, 35, 36, 37, 38,
+    17, 19, 20, 21, 22, 23, 24, 32, 34, 35, 36, 37, 38,
     43, 44, 45, 46, 47, 48, 49, 50, 56, 57, 59, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73,
     76, 77, 78, 79, 80, 82, 83, 84, 85, 86, 87, 90, 93, 94, 95, 96, 98, 99, 100, 101, 102, 103,
     113, 114, 115, 120, 121, 123, 124, 125, 126, 128, 132, 133, 134, 135, 136, 137, 139, 141,
@@ -119,10 +139,10 @@ _SECCOMP_ALLOW_AARCH64: tuple[int, ...] = (
     291, 293, 436, 437, 439, 441, 449,
 )
 _SECCOMP_SPECIAL_X86_64: dict[str, int] = {
-    "clone": 56, "clone3": 435, "prlimit64": 302, "prctl": 157, "ioctl": 16,
+    "clone": 56, "clone3": 435, "prlimit64": 302, "prctl": 157, "ioctl": 16, "fcntl": 72,
 }
 _SECCOMP_SPECIAL_AARCH64: dict[str, int] = {
-    "clone": 220, "clone3": 435, "prlimit64": 261, "prctl": 167, "ioctl": 29,
+    "clone": 220, "clone3": 435, "prlimit64": 261, "prctl": 167, "ioctl": 29, "fcntl": 25,
 }
 _SECCOMP_ARCH_SPEC: dict[str, tuple[int, tuple[int, ...], dict[str, int], bool]] = {
     "x86_64": (_AUDIT_ARCH_X86_64, _SECCOMP_ALLOW_X86_64, _SECCOMP_SPECIAL_X86_64, True),
@@ -133,6 +153,25 @@ _SECCOMP_ARCH_SPEC: dict[str, tuple[int, tuple[int, ...], dict[str, int], bool]]
 _ACCEPTANCE_RLIMIT_FSIZE_BYTES = 64 * 1024 * 1024
 _ACCEPTANCE_RLIMIT_NOFILE = 256
 _ACCEPTANCE_RLIMIT_AS_BYTES = 4 * 1024 * 1024 * 1024
+_ACCEPTANCE_DEFAULT_MAX_SCRATCH_BYTES = 128 * 1024 * 1024
+_ACCEPTANCE_DEFAULT_MAX_SCRATCH_ENTRIES = 8192
+_ACCEPTANCE_DEFAULT_MAX_PIDS = 64
+_ACCEPTANCE_DEFAULT_MAX_TREE_RSS_BYTES = 4 * 1024 * 1024 * 1024
+_TRUSTED_LANDLOCK_FILE = Path(__file__).resolve()
+
+
+def _discover_trusted_launcher_python() -> str:
+    base_exe = getattr(sys, "_base_executable", None) or sys.executable
+    for raw in (base_exe, sys.executable):
+        if raw:
+            with suppress(OSError):
+                resolved = Path(raw).resolve()
+                if resolved.is_file():
+                    return str(resolved)
+    return sys.executable
+
+
+_TRUSTED_LAUNCHER_PYTHON = _discover_trusted_launcher_python()
 
 # Landlock filesystem access rights (uapi/linux/landlock.h).
 FS_EXECUTE = 1 << 0
@@ -587,16 +626,58 @@ def _populate_rules(
     return added_rw, added_ro
 
 
+def _paths_overlap(a: Path, b: Path) -> bool:
+    return a.is_relative_to(b) or b.is_relative_to(a)
+
+
+def validate_acceptance_launcher_runtime(
+    excluded_roots: Sequence[str | Path] = (),
+) -> tuple[bool, str | None]:
+    """Verify the unconfined acceptance launcher Python, stdlib, and module reside outside excluded roots."""
+    try:
+        excluded = _dedupe_paths(excluded_roots, label="excluded_roots")
+    except ValueError as error:
+        return False, f"sandbox_unavailable: invalid excluded root ({error})"
+    if not _TRUSTED_LANDLOCK_FILE.is_file():
+        return False, "sandbox_unavailable: landlock launcher module file missing"
+    launcher_path = Path(_TRUSTED_LAUNCHER_PYTHON)
+    if not launcher_path.is_file():
+        return False, "sandbox_unavailable: acceptance launcher Python executable missing"
+    if not excluded:
+        return True, None
+    runtime_paths: list[Path] = [
+        Path(sys.executable).expanduser().absolute(),
+        Path(sys.executable).expanduser().resolve(),
+        launcher_path.resolve(),
+        _TRUSTED_LANDLOCK_FILE,
+        Path(os.__file__).resolve().parent,
+    ]
+    for prefix in (sys.prefix, sys.base_prefix):
+        if prefix:
+            with suppress(OSError):
+                runtime_paths.append(Path(prefix).resolve())
+    for item in runtime_paths:
+        for ex in excluded:
+            if _paths_overlap(item, ex):
+                return (
+                    False,
+                    f"sandbox_unavailable: acceptance launcher runtime {item} overlaps writable workspace {ex}",
+                )
+    return True, None
+
+
 def build_acceptance_policy(
     scratch_dir: str | Path,
     *,
     extra_readonly_paths: Sequence[str | Path] = (),
+    excluded_roots: Sequence[str | Path] = (),
     min_abi: int = 4,
     restrict_tcp_network: bool = True,
 ) -> LandlockPolicy:
     """Build a strict acceptance-command Landlock policy (minimal runtime RO, writable scratch, TCP blocked)."""
     resolved_scratch = _validate_path(scratch_dir, label="scratch_dir")
     extra_ro = _dedupe_paths(extra_readonly_paths, label="extra_readonly_paths")
+    excluded = _dedupe_paths(excluded_roots, label="excluded_roots")
     writable_items: list[str | Path] = [resolved_scratch]
     writable_items.extend(Path(item) for item in _ACCEPTANCE_DEVICE_WRITABLE_PATHS if Path(item).exists())
     unsafe = _unsafe_broad_roots()
@@ -615,6 +696,10 @@ def build_acceptance_policy(
     writable = _dedupe_paths(writable_items, label="writable_paths")
     writable_set = set(writable)
     readonly = tuple(path for path in _dedupe_paths(readonly_items, label="readonly_paths") if path not in writable_set)
+    for grant in (*writable, *readonly):
+        for ex in excluded:
+            if _paths_overlap(grant, ex):
+                raise ValueError(f"Landlock acceptance grant {grant} overlaps excluded root {ex}")
     required = tuple(dict.fromkeys([resolved_scratch, *extra_ro]))
     return LandlockPolicy(
         mode="landlock-workspace",
@@ -689,15 +774,15 @@ def _enforce_ruleset(policy: LandlockPolicy, probe: LandlockProbe) -> dict[str, 
 
 @lru_cache(maxsize=4)
 def _probe_acceptance_child(min_abi: int) -> tuple[bool, str | None]:
-    """Verify in a disposable isolated child that Landlock ABI >= min_abi and seccomp-BPF actually install."""
+    """Verify in a disposable -I -S isolated child that Landlock ABI >= min_abi and seccomp-BPF install."""
     try:
         with tempfile.TemporaryDirectory(prefix="ergora-ll-probe-") as tmp:
             proc = subprocess.run(
                 [
-                    sys.executable,
+                    _TRUSTED_LAUNCHER_PYTHON,
                     "-I",
-                    "-m",
-                    "ergora.runtime.landlock",
+                    "-S",
+                    str(_TRUSTED_LANDLOCK_FILE),
                     "--probe-acceptance",
                     "--min-abi",
                     str(min_abi),
@@ -719,10 +804,17 @@ def _probe_acceptance_child(min_abi: int) -> tuple[bool, str | None]:
     return True, None
 
 
-def probe_acceptance_sandbox(min_abi: int = 4) -> tuple[bool, str | None]:
-    """Probe whether this host supports and can actually install Landlock ABI >= min_abi + default-deny seccomp-BPF."""
+def probe_acceptance_sandbox(
+    min_abi: int = 4,
+    *,
+    excluded_roots: Sequence[str | Path] = (),
+) -> tuple[bool, str | None]:
+    """Probe whether this host supports and can install Landlock ABI >= min_abi + default-deny seccomp-BPF."""
     if sys.platform != "linux":
         return False, f"sandbox_unavailable: acceptance_command requires Linux Landlock ABI >= {min_abi} and seccomp-BPF"
+    runtime_ok, runtime_err = validate_acceptance_launcher_runtime(excluded_roots)
+    if not runtime_ok:
+        return False, runtime_err
     probe = probe_landlock()
     if not probe.supported or (probe.abi_version or 0) < min_abi:
         abi = probe.abi_version if probe.supported else None
@@ -730,6 +822,17 @@ def probe_acceptance_sandbox(min_abi: int = 4) -> tuple[bool, str | None]:
     machine = platform.machine().lower()
     if machine not in _SECCOMP_ARCH_SPEC:
         return False, f"sandbox_unavailable: acceptance seccomp-BPF unsupported on architecture {machine!r}"
+    if excluded_roots:
+        try:
+            probe_scratch = Path(tempfile.gettempdir()).resolve() / "ergora-probe-overlap-check"
+            build_acceptance_policy(
+                probe_scratch,
+                excluded_roots=excluded_roots,
+                min_abi=min_abi,
+                restrict_tcp_network=min_abi >= 4,
+            )
+        except ValueError as error:
+            return False, f"sandbox_unavailable: {error}"
     try:
         libc = _load_libc()
     except OSError as error:
@@ -770,6 +873,34 @@ def _append_arg_allowlist_rule(
         insns.append(_bpf_stmt(_BPF_RET_K, _SECCOMP_RET_ALLOW))
     insns.append(_bpf_stmt(_BPF_RET_K, deny_ret))
     insns.append(_bpf_stmt(_BPF_LD_W_ABS, 0))
+
+
+def _append_fcntl_rule(
+    insns: list[bytes],
+    *,
+    syscall_nr: int,
+    deny_ret: int,
+) -> None:
+    """Allow safe FD/locking fcntl commands and F_SETFL without O_ASYNC; deny F_SETOWN/F_SETSIG/etc."""
+    count = len(_SECCOMP_ALLOWED_FCNTL_CMDS)
+    insns.extend((
+        _bpf_jump(_BPF_JMP_JEQ_K, syscall_nr, 0, 10 + 2 * count),
+        _bpf_stmt(_BPF_LD_W_ABS, 28),  # args[1] high 32 bits
+        _bpf_jump(_BPF_JMP_JEQ_K, 0, 0, 7 + 2 * count),
+        _bpf_stmt(_BPF_LD_W_ABS, 24),  # args[1] low 32 bits (cmd)
+    ))
+    for cmd in _SECCOMP_ALLOWED_FCNTL_CMDS:
+        insns.append(_bpf_jump(_BPF_JMP_JEQ_K, cmd, 0, 1))
+        insns.append(_bpf_stmt(_BPF_RET_K, _SECCOMP_RET_ALLOW))
+    insns.extend((
+        _bpf_jump(_BPF_JMP_JEQ_K, _FCNTL_F_SETFL, 0, 5),
+        _bpf_stmt(_BPF_LD_W_ABS, 36),  # args[2] high 32 bits
+        _bpf_jump(_BPF_JMP_JEQ_K, 0, 0, 3),
+        _bpf_stmt(_BPF_LD_W_ABS, 32),  # args[2] low 32 bits (flags)
+        _bpf_jump(_BPF_JMP_JSET_K, _O_ASYNC_FLAG, 1, 0),
+        _bpf_stmt(_BPF_RET_K, _SECCOMP_RET_ALLOW),
+        _bpf_stmt(_BPF_RET_K, deny_ret),
+    ))
 
 
 def _build_acceptance_seccomp_bpf(machine: str) -> tuple[int, bytes]:
@@ -831,6 +962,7 @@ def _build_acceptance_seccomp_bpf(machine: str) -> tuple[int, bytes]:
         allowed_values=_SECCOMP_ALLOWED_IOCTL_CMDS,
         deny_ret=enotty,
     )
+    _append_fcntl_rule(insns, syscall_nr=specials["fcntl"], deny_ret=eperm)
     for nr in allow_nrs:
         insns.append(_bpf_jump(_BPF_JMP_JEQ_K, nr, 0, 1))
         insns.append(_bpf_stmt(_BPF_RET_K, _SECCOMP_RET_ALLOW))
@@ -848,14 +980,50 @@ def _apply_rlimit_cap(limit_name: str, cap: int) -> None:
     _resource.setrlimit(res_id, (new_soft, new_hard))
 
 
-def apply_acceptance_rlimits(*, timeout_seconds: int | None = None) -> None:
-    """Bound payload file size, open descriptors, core dumps, virtual memory, and CPU time."""
+def _current_uid_task_count() -> int:
+    uid = os.getuid()
+    total = 0
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return 0
+    for name in entries:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/status", encoding="ascii", errors="ignore") as handle:
+                owner_uid: int | None = None
+                threads = 1
+                for line in handle:
+                    if line.startswith("Uid:"):
+                        parts = line.split()
+                        if len(parts) >= 2 and parts[1].isdigit():
+                            owner_uid = int(parts[1])
+                    elif line.startswith("Threads:"):
+                        parts = line.split()
+                        if len(parts) >= 2 and parts[1].isdigit():
+                            threads = int(parts[1])
+                    if owner_uid is not None and line.startswith("Threads:"):
+                        break
+                if owner_uid == uid:
+                    total += max(1, threads)
+        except OSError:
+            continue
+    return total
+
+
+def apply_acceptance_rlimits(*, timeout_seconds: int | None = None, max_pids: int | None = None) -> None:
+    """Bound payload file size, open descriptors, core dumps, virtual memory, tasks, and CPU time."""
     if _resource is None or sys.platform != "linux":
         return
     _apply_rlimit_cap("RLIMIT_CORE", 0)
     _apply_rlimit_cap("RLIMIT_FSIZE", _ACCEPTANCE_RLIMIT_FSIZE_BYTES)
     _apply_rlimit_cap("RLIMIT_NOFILE", _ACCEPTANCE_RLIMIT_NOFILE)
     _apply_rlimit_cap("RLIMIT_AS", _ACCEPTANCE_RLIMIT_AS_BYTES)
+    pid_budget = max(16, int(max_pids)) if max_pids is not None and max_pids > 0 else _ACCEPTANCE_DEFAULT_MAX_PIDS
+    cur_tasks = _current_uid_task_count()
+    if cur_tasks > 0:
+        _apply_rlimit_cap("RLIMIT_NPROC", cur_tasks + max(pid_budget, 32))
     if timeout_seconds is not None and timeout_seconds > 0:
         _apply_rlimit_cap("RLIMIT_CPU", max(10, int(timeout_seconds) + 5))
 
@@ -910,6 +1078,14 @@ def make_preexec_fn(policy: LandlockPolicy) -> Callable[[], None] | None:
     return _apply
 
 
+@dataclass(frozen=True)
+class SubreaperLimits:
+    max_scratch_bytes: int = _ACCEPTANCE_DEFAULT_MAX_SCRATCH_BYTES
+    max_pids: int = _ACCEPTANCE_DEFAULT_MAX_PIDS
+    max_tree_rss_bytes: int = _ACCEPTANCE_DEFAULT_MAX_TREE_RSS_BYTES
+    reap_receipt: Path | None = None
+
+
 def wrap_command(
     argv: Sequence[str],
     policy: LandlockPolicy,
@@ -923,6 +1099,7 @@ def wrap_command(
     subreaper: bool = False,
     ack_fd: int | None = None,
     timeout_seconds: int | None = None,
+    limits: SubreaperLimits | None = None,
 ) -> list[str]:
     """Wrap an argv list with the thread-safe execvp Landlock launcher when enforcing."""
     command = list(argv)
@@ -930,10 +1107,10 @@ def wrap_command(
         raise ValueError("Cannot wrap an empty command")
     if policy.mode in ("off", "advisory"):
         return command
-    launcher = [python_executable or sys.executable]
     if isolated_python:
-        launcher.append("-I")
-    launcher.extend(["-m", "ergora.runtime.landlock"])
+        launcher = [python_executable or _TRUSTED_LAUNCHER_PYTHON, "-I", "-S", str(_TRUSTED_LANDLOCK_FILE)]
+    else:
+        launcher = [python_executable or sys.executable, "-m", "ergora.runtime.landlock"]
     if policy_file is not None:
         launcher.extend(["--policy-json", str(policy_file)])
     else:
@@ -956,6 +1133,14 @@ def wrap_command(
         launcher.extend(["--ack-fd", str(ack_fd)])
     if timeout_seconds is not None:
         launcher.extend(["--timeout-seconds", str(int(timeout_seconds))])
+    if limits is not None:
+        launcher.extend([
+            "--max-scratch-bytes", str(int(limits.max_scratch_bytes)),
+            "--max-pids", str(int(limits.max_pids)),
+            "--max-tree-rss-bytes", str(int(limits.max_tree_rss_bytes)),
+        ])
+        if limits.reap_receipt is not None:
+            launcher.extend(["--reap-receipt", str(limits.reap_receipt)])
     launcher.append("--")
     launcher.extend(command)
     return launcher
@@ -978,6 +1163,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--subreaper", action="store_true", help="Supervise payload as Linux PR_SET_CHILD_SUBREAPER until ECHILD.")
     parser.add_argument("--ack-fd", type=int, default=None, help="Optional inheritable pipe fd for post-enforcement exec ACK.")
     parser.add_argument("--timeout-seconds", type=int, default=None, help="Optional wall timeout hint for payload RLIMIT_CPU.")
+    parser.add_argument("--max-scratch-bytes", type=int, default=_ACCEPTANCE_DEFAULT_MAX_SCRATCH_BYTES, help="Aggregate scratch byte limit.")
+    parser.add_argument("--max-pids", type=int, default=_ACCEPTANCE_DEFAULT_MAX_PIDS, help="Aggregate descendant PID limit.")
+    parser.add_argument("--max-tree-rss-bytes", type=int, default=_ACCEPTANCE_DEFAULT_MAX_TREE_RSS_BYTES, help="Aggregate tree RSS byte limit.")
+    parser.add_argument("--reap-receipt", default=None, help="Optional path for durable whole-tree ECHILD completion receipt.")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="Command to exec (precede with --).")
     return parser
 
@@ -995,9 +1184,9 @@ def _policy_from_args(args: argparse.Namespace) -> LandlockPolicy:
     )
 
 
-def _subreaper_direct_children() -> list[int]:
+def _proc_direct_children(pid: int) -> list[int]:
     pids: set[int] = set()
-    task_root = Path("/proc/self/task")
+    task_root = Path(f"/proc/{pid}/task")
     try:
         tasks = list(task_root.iterdir())
     except OSError:
@@ -1013,13 +1202,144 @@ def _subreaper_direct_children() -> list[int]:
     return sorted(pids)
 
 
+def _subreaper_descendant_pids(max_visit: int = 2048) -> list[int]:
+    root = os.getpid()
+    seen: set[int] = set()
+    queue: list[int] = _proc_direct_children(root)
+    idx = 0
+    while idx < len(queue) and len(seen) < max_visit:
+        cur = queue[idx]
+        idx += 1
+        if cur in seen or cur == root:
+            continue
+        seen.add(cur)
+        for child in _proc_direct_children(cur):
+            if child not in seen and child != root:
+                queue.append(child)
+    return sorted(seen)
+
+
+def _child_executed_execve(pid: int) -> bool:
+    """Check Linux /proc/<pid>/stat task->flags for PF_FORKNOEXEC cleared atomically by execve()."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="ignore")
+        rparen = raw.rindex(")")
+        parts = raw[rparen + 2 :].split()
+        flags = int(parts[6])
+    except (OSError, ValueError, IndexError):
+        return False
+    return (flags & _PF_FORKNOEXEC) == 0
+
+
+def _tree_rss_bytes(pids: Sequence[int]) -> int:
+    try:
+        page_size = os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError):
+        page_size = 4096
+    total = 0
+    for pid in pids:
+        try:
+            parts = Path(f"/proc/{pid}/statm").read_text(encoding="ascii", errors="ignore").split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                total += int(parts[1]) * page_size
+        except OSError:
+            continue
+    return total
+
+
+def _scratch_tree_exceeded(scratch_dir: Path, max_bytes: int, max_entries: int) -> bool:
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC
+    try:
+        root_fd = os.open(scratch_dir, dir_flags)
+    except OSError:
+        return False
+    seen_inodes: set[tuple[int, int]] = set()
+    total_bytes = 0
+    entries = 0
+    stack: list[int] = [root_fd]
+    try:
+        while stack:
+            cur_fd = stack.pop()
+            try:
+                with os.scandir(cur_fd) as it:
+                    for entry in it:
+                        entries += 1
+                        if entries > max_entries:
+                            return True
+                        try:
+                            st = os.lstat(entry.name, dir_fd=cur_fd)
+                        except OSError:
+                            continue
+                        if stat.S_ISDIR(st.st_mode):
+                            with suppress(OSError):
+                                stack.append(os.open(entry.name, dir_flags, dir_fd=cur_fd))
+                            continue
+                        if stat.S_ISREG(st.st_mode):
+                            key = (st.st_dev, st.st_ino)
+                            if key not in seen_inodes:
+                                seen_inodes.add(key)
+                                total_bytes += max(st.st_size, getattr(st, "st_blocks", 0) * 512)
+                                if total_bytes > max_bytes:
+                                    return True
+            finally:
+                with suppress(OSError):
+                    os.close(cur_fd)
+        return False
+    finally:
+        for leftover in stack:
+            with suppress(OSError):
+                os.close(leftover)
+
+
+def _check_tree_resource_limits(scratch_dir: Path | None, limits: SubreaperLimits) -> str | None:
+    descendants = _subreaper_descendant_pids(max_visit=max(limits.max_pids + 8, 128))
+    if limits.max_pids > 0 and len(descendants) > limits.max_pids:
+        return "max_pids"
+    if limits.max_tree_rss_bytes > 0 and descendants and _tree_rss_bytes(descendants) > limits.max_tree_rss_bytes:
+        return "max_rss"
+    if (
+        scratch_dir is not None
+        and limits.max_scratch_bytes > 0
+        and _scratch_tree_exceeded(scratch_dir, limits.max_scratch_bytes, _ACCEPTANCE_DEFAULT_MAX_SCRATCH_ENTRIES)
+    ):
+        return "max_scratch"
+    return None
+
+
 def _signal_subreaper_tree(child_pgid: int, sig: int) -> None:
     if child_pgid > 0:
         with suppress(ProcessLookupError, OSError):
             os.killpg(child_pgid, sig)
-    for cpid in _subreaper_direct_children():
+    for cpid in _subreaper_descendant_pids():
         with suppress(ProcessLookupError, OSError):
             os.kill(cpid, sig)
+
+
+def _write_reap_receipt(receipt_path: Path, exit_code: int, limit_reason: str | None) -> None:
+    payload = json.dumps(
+        {
+            "schema_version": 1,
+            "reaped": True,
+            "supervisor_pid": os.getpid(),
+            "exit_code": int(exit_code),
+            "limit_reason": limit_reason,
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+    parent = receipt_path.parent
+    tmp_path = parent / f".reap-{os.getpid()}-{time.monotonic_ns()}.tmp"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+    try:
+        os.write(fd, payload)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp_path, receipt_path)
+    dir_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_CLOEXEC)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def _status_to_exit_code(status: int) -> int:
@@ -1038,6 +1358,7 @@ def _exec_confined_payload(
     seccomp_profile: str | None,
     ack_fd: int | None,
     timeout_seconds: int | None = None,
+    max_pids: int | None = None,
 ) -> int:
     if ack_fd is not None:
         os.set_inheritable(ack_fd, False)
@@ -1045,7 +1366,7 @@ def _exec_confined_payload(
     if chdir:
         os.chdir(chdir)
     if seccomp_profile == "acceptance":
-        apply_acceptance_rlimits(timeout_seconds=timeout_seconds)
+        apply_acceptance_rlimits(timeout_seconds=timeout_seconds, max_pids=max_pids)
         apply_acceptance_seccomp()
     if ack_fd is not None:
         os.write(ack_fd, b"E")
@@ -1062,15 +1383,31 @@ def _exec_confined_payload(
     return 127
 
 
-def _reap_subreaper_children(child_pid: int, terminated_flag: list[bool]) -> int:
+def _reap_subreaper_children(
+    child_pid: int,
+    terminated_flag: list[bool],
+    *,
+    scratch_dir: Path | None = None,
+    limits: SubreaperLimits | None = None,
+) -> tuple[int, str | None]:
     primary_exit: int | None = None
+    active_pgid = child_pid
     cleanup_sent = False
     kill_deadline: float | None = None
+    limit_reason: str | None = None
+    next_limit_check = time.monotonic()
     while True:
         if (primary_exit is not None or terminated_flag[0]) and not cleanup_sent:
-            _signal_subreaper_tree(child_pid, signal.SIGTERM)
+            _signal_subreaper_tree(active_pgid, signal.SIGTERM)
             cleanup_sent = True
             kill_deadline = time.monotonic() + 0.3
+        if limits is not None and limit_reason is None and time.monotonic() >= next_limit_check:
+            next_limit_check = time.monotonic() + 0.03
+            limit_reason = _check_tree_resource_limits(scratch_dir, limits)
+            if limit_reason is not None:
+                _signal_subreaper_tree(active_pgid, signal.SIGKILL)
+                cleanup_sent = True
+                kill_deadline = time.monotonic() + 0.1
         try:
             reaped_pid, status = os.waitpid(-1, os.WNOHANG)
         except InterruptedError:
@@ -1079,21 +1416,42 @@ def _reap_subreaper_children(child_pid: int, terminated_flag: list[bool]) -> int
             break
         if reaped_pid == 0:
             if kill_deadline is not None and time.monotonic() >= kill_deadline:
-                _signal_subreaper_tree(child_pid, signal.SIGKILL)
+                _signal_subreaper_tree(active_pgid, signal.SIGKILL)
                 kill_deadline = time.monotonic() + 0.2
             time.sleep(0.01)
             continue
         if reaped_pid == child_pid:
+            active_pgid = 0  # Primary child reaped; never call killpg(child_pid) again (PID reuse safety).
             primary_exit = _status_to_exit_code(status)
+    if limit_reason is not None:
+        return 137, limit_reason
     if primary_exit is not None:
-        return primary_exit
-    return 143 if terminated_flag[0] else 126
+        return primary_exit, None
+    return (143 if terminated_flag[0] else 126), None
 
 
-def _read_pipe_bounded(fd: int, limit: int = 64) -> bytes:
+def _read_pipe_bounded(
+    fd: int,
+    limit: int = 64,
+    *,
+    terminated_flag: list[bool] | None = None,
+    child_pgid: int = 0,
+) -> bytes:
     chunks: list[bytes] = []
     total = 0
+    sent_term = False
     while total < limit:
+        if terminated_flag is not None and terminated_flag[0] and not sent_term and child_pgid > 0:
+            _signal_subreaper_tree(child_pgid, signal.SIGTERM)
+            sent_term = True
+        try:
+            ready, _, _ = select.select([fd], [], [], 0.05)
+        except InterruptedError:
+            continue
+        except OSError:
+            break
+        if not ready:
+            continue
         try:
             piece = os.read(fd, limit - total)
         except InterruptedError:
@@ -1115,6 +1473,7 @@ def _run_subreaper(
     seccomp_profile: str | None,
     ack_fd: int | None,
     timeout_seconds: int | None = None,
+    limits: SubreaperLimits | None = None,
 ) -> int:
     if sys.platform != "linux":
         raise RuntimeError("--subreaper requires Linux PR_SET_CHILD_SUBREAPER")
@@ -1125,12 +1484,9 @@ def _run_subreaper(
         raise OSError(err, f"prctl(PR_SET_CHILD_SUBREAPER) failed: {os.strerror(err)}")
     parent_pid = os.getpid()
     terminated_flag = [False]
-    child_holder: list[int] = [0]
 
     def _on_term(_signum: int, _frame: Any) -> None:
         terminated_flag[0] = True
-        if child_holder[0] > 0:
-            _signal_subreaper_tree(child_holder[0], signal.SIGTERM)
 
     signal.signal(signal.SIGTERM, _on_term)
     signal.signal(signal.SIGINT, _on_term)
@@ -1153,6 +1509,7 @@ def _run_subreaper(
                 seccomp_profile=seccomp_profile,
                 ack_fd=inner_w,
                 timeout_seconds=timeout_seconds,
+                max_pids=limits.max_pids if limits is not None else None,
             )
             os._exit(rc)
         except BaseException as error:
@@ -1161,25 +1518,38 @@ def _run_subreaper(
             with suppress(Exception):
                 sys.stderr.write(f"landlock sandbox setup failed: {error}\n")
             os._exit(126)
-    child_holder[0] = pid
     with suppress(OSError):
         os.close(inner_w)
     try:
-        inner_ack = _read_pipe_bounded(inner_r, 64)
+        inner_ack = _read_pipe_bounded(inner_r, 64, terminated_flag=terminated_flag, child_pgid=pid)
     finally:
         with suppress(OSError):
             os.close(inner_r)
+    exec_confirmed = inner_ack == b"E" and _child_executed_execve(pid)
     if ack_fd is not None:
         with suppress(OSError):
-            if inner_ack == b"E":
+            if exec_confirmed:
                 os.write(ack_fd, b"E\n")
+            elif inner_ack == b"E":
+                os.write(ack_fd, b"P\n")
             elif inner_ack.startswith(b"EX"):
                 os.write(ack_fd, inner_ack.strip() + b"\n")
             else:
                 os.write(ack_fd, b"F\n")
-    rc = _reap_subreaper_children(pid, terminated_flag)
+    effective_limits = limits if limits is not None else SubreaperLimits()
+    rc, limit_reason = _reap_subreaper_children(
+        pid,
+        terminated_flag,
+        scratch_dir=policy.workspace,
+        limits=effective_limits,
+    )
+    if effective_limits.reap_receipt is not None:
+        with suppress(OSError):
+            _write_reap_receipt(effective_limits.reap_receipt, rc, limit_reason)
     if ack_fd is not None:
         with suppress(OSError):
+            if limit_reason:
+                os.write(ack_fd, f"L{limit_reason}\n".encode("ascii"))
             os.write(ack_fd, b"R\n")
         with suppress(OSError):
             os.close(ack_fd)
@@ -1218,6 +1588,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         finally:
             os.close(devnull)
     policy = _policy_from_args(args)
+    limits = SubreaperLimits(
+        max_scratch_bytes=int(args.max_scratch_bytes),
+        max_pids=int(args.max_pids),
+        max_tree_rss_bytes=int(args.max_tree_rss_bytes),
+        reap_receipt=Path(args.reap_receipt) if args.reap_receipt else None,
+    )
     if args.subreaper:
         return _run_subreaper(
             command,
@@ -1226,6 +1602,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             seccomp_profile=args.seccomp_profile,
             ack_fd=args.ack_fd,
             timeout_seconds=args.timeout_seconds,
+            limits=limits,
         )
     return _exec_confined_payload(
         command,
@@ -1234,6 +1611,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         seccomp_profile=args.seccomp_profile,
         ack_fd=args.ack_fd,
         timeout_seconds=args.timeout_seconds,
+        max_pids=limits.max_pids,
     )
 
 

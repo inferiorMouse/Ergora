@@ -773,10 +773,12 @@ def _freeze_lessons(state, config, context, scope, routes):
         context["recalled_lessons"] = {**recalled, "handles": list(recalled["handles"])}
 
 
-def _admit_workspace_dir(state: State, config: dict[str, Any]) -> Path | None:
+def _admit_workspace_dir(state: State, config: dict[str, Any], *, check_git_root: bool = True) -> Path | None:
     if not config.get("workspace_dir"):
         return None
-    resolved = _workspace.validate_workspace_dir(config["workspace_dir"], state_root=state.root)
+    resolved = _workspace.validate_workspace_dir(
+        config["workspace_dir"], state_root=state.root, check_git_root=check_git_root,
+    )
     config["workspace_dir"] = str(resolved)
     return resolved
 
@@ -784,14 +786,21 @@ def _admit_workspace_dir(state: State, config: dict[str, Any]) -> Path | None:
 def _attach_workspace_admission(
     state: State, config: dict[str, Any], initial_context: dict[str, Any], admission: dict[str, Any],
 ) -> None:
-    resolved = _admit_workspace_dir(state, config)
-    if config.get("acceptance_command") is not None:
+    has_acc = config.get("acceptance_command") is not None
+    if has_acc:
+        resolved = _admit_workspace_dir(state, config, check_git_root=False)
         if resolved is None:
             raise ValueError("acceptance_command requires workspace_dir")
         admission["acceptance_command"] = dict(config["acceptance_command"])
         admission["acceptance_command_sha256"] = canonical_sha256(config["acceptance_command"])
+        skip_git = _workspace.should_skip_candidate_git_for_acceptance(resolved, config["acceptance_command"])
+        if not skip_git:
+            _workspace.verify_workspace_identity(resolved, check_git_root=True)
+    else:
+        resolved = _admit_workspace_dir(state, config, check_git_root=True)
+        skip_git = False
     if resolved is not None:
-        initial_context["workspace_baseline_head"] = _workspace.git_head(resolved)
+        initial_context["workspace_baseline_head"] = None if skip_git else _workspace.git_head(resolved)
         initial_context["workspace_identity"] = _workspace.workspace_identity(resolved)
         admission["workspace_dir"] = str(resolved)
 

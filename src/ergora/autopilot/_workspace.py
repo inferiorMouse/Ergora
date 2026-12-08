@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import ExitStack, contextmanager, suppress
@@ -29,6 +29,7 @@ from typing import Any
 from ergora._paths import IMPORT_ROOT
 from ergora.agents.backend_adapters.antigravity import cleanup_workspace_scratch_dir
 from ergora.configuration import validation as contracts
+from ergora.definitions import bundles as definition_bundles
 from ergora.definitions import workflows as workflow_definitions
 from ergora.evidence import agent_sources
 from ergora.runtime import landlock, processes, windows_job
@@ -44,6 +45,7 @@ from ergora.storage.assets import (
     pinned_directory,
     publish_exclusive_at,
     read_regular_bytes,
+    rename_exclusive,
     write_atomic_bytes,
 )
 from ergora.storage.git import isolated_git_context
@@ -323,7 +325,12 @@ def verify_workspace_identity(
     return actual
 
 
-def validate_workspace_dir(raw: str | Path, *, state_root: Path | None = None) -> Path:
+def validate_workspace_dir(
+    raw: str | Path,
+    *,
+    state_root: Path | None = None,
+    check_git_root: bool = True,
+) -> Path:
     """Verify an explicit absolute non-symlink Git worktree root outside host HOME and Ergora state."""
     candidate = Path(raw)
     if not candidate.is_absolute():
@@ -338,7 +345,7 @@ def validate_workspace_dir(raw: str | Path, *, state_root: Path | None = None) -
         resolved_state = state_root.resolve()
         if resolved == resolved_state or resolved.is_relative_to(resolved_state) or resolved_state.is_relative_to(resolved):
             raise ValueError("workspace_dir must not overlap with the Ergora state directory")
-    verify_workspace_identity(resolved, check_git_root=True)
+    verify_workspace_identity(resolved, check_git_root=check_git_root)
     return resolved
 
 
@@ -745,9 +752,11 @@ def _acceptance_launch_argv(
     policy_dir: Path | None = None,
     timeout_seconds: int | None = None,
     safe_path: str = "",
+    reap_receipt: Path | None = None,
 ) -> tuple[list[str] | None, bool, str | None]:
     """Build a fail-closed isolated Landlock ABI v4+ + default-deny seccomp-BPF + subreaper launcher."""
-    supported, sandbox_err = landlock.probe_acceptance_sandbox(min_abi=_ACCEPTANCE_MIN_LANDLOCK_ABI)
+    excluded = (workspace_dir.resolve(),) if workspace_dir is not None else ()
+    supported, sandbox_err = _probe_acceptance_host_sandbox(excluded_roots=excluded)
     if not supported:
         return None, False, sandbox_err or "sandbox_unavailable"
     try:
@@ -755,12 +764,16 @@ def _acceptance_launch_argv(
     except ValueError as error:
         return None, False, f"unsafe_acceptance_executable: {error}"
     extra_ro: list[Path] = [exec_cwd, *exe_roots]
-    policy = landlock.build_acceptance_policy(
-        scratch_dir,
-        extra_readonly_paths=tuple(extra_ro),
-        min_abi=_ACCEPTANCE_MIN_LANDLOCK_ABI,
-        restrict_tcp_network=True,
-    )
+    try:
+        policy = landlock.build_acceptance_policy(
+            scratch_dir,
+            extra_readonly_paths=tuple(extra_ro),
+            excluded_roots=excluded,
+            min_abi=_ACCEPTANCE_MIN_LANDLOCK_ABI,
+            restrict_tcp_network=True,
+        )
+    except ValueError as error:
+        return None, False, f"sandbox_unavailable: {error}"
     p_parent = policy_dir if policy_dir is not None else scratch_dir
     policy_path = p_parent / f".landlock-policy-{uuid.uuid4().hex[:12]}.json"
     policy_path.write_text(json.dumps(policy.to_dict()), encoding="utf-8")
@@ -777,6 +790,7 @@ def _acceptance_launch_argv(
         subreaper=True,
         ack_fd=ack_fd,
         timeout_seconds=timeout_seconds,
+        limits=landlock.SubreaperLimits(reap_receipt=reap_receipt),
     )
     return wrapped, True, None
 
@@ -972,6 +986,10 @@ def _acceptance_materialization_path(run_dir: Path, agent_run_id: str) -> Path:
     return run_dir / "artifacts" / "workspace" / f"accept-{agent_run_id}.materialization.json"
 
 
+def _acceptance_reap_receipt_path(run_dir: Path, agent_run_id: str) -> Path:
+    return run_dir / "artifacts" / "workspace" / f"accept-{agent_run_id}.reaped.json"
+
+
 def _acceptance_scratch_root(run_dir: Path) -> Path:
     staging = run_dir / "artifacts"
     _ensure_safe_dir(staging)
@@ -980,17 +998,26 @@ def _acceptance_scratch_root(run_dir: Path) -> Path:
     return root.resolve()
 
 
-def _record_acceptance_leader(run_dir: Path, agent_run_id: str, pid: int, marker: str) -> tuple[Path, dict[str, Any]]:
+def _record_acceptance_leader(
+    run_dir: Path,
+    agent_run_id: str,
+    pid: int,
+    marker: str,
+    *,
+    reap_receipt: Path | None = None,
+) -> tuple[Path, dict[str, Any]]:
     path = _acceptance_leader_path(run_dir, agent_run_id)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     leader = processes.identity(pid) if sys.platform == "linux" else {"pid": pid}
-    payload = {
+    payload: dict[str, Any] = {
         "schema_version": 1,
         "agent_run_id": agent_run_id,
         "leader": leader,
         "pgid": pid if os.name == "posix" else None,
         "marker": marker,
     }
+    if reap_receipt is not None:
+        payload["reap_receipt"] = reap_receipt.name
     write_atomic_bytes(path, canonical_json_bytes(payload), mode=0o600, exclusive=False)
     return path, leader
 
@@ -1068,22 +1095,29 @@ def _read_ack_fd_bounded(fd: int, limit: int = 64) -> bytes:
 
 def _interpret_launcher_ack(
     ack_bytes: bytes | None, *, expect_ack: bool, err_bytes: bytes,
-) -> tuple[bool, bool, bool, str | None, str | None]:
-    """Return (sandbox_verified, exec_ok, reaped_to_echild, sandbox_err, spawn_err) from trusted ACK pipe."""
+) -> tuple[bool, bool, bool, str | None, str | None, str | None]:
+    """Return (sandbox_verified, exec_ok, reaped_to_echild, sandbox_err, spawn_err, limit_reason) from ACK pipe."""
     if not expect_ack:
-        return False, False, False, "sandbox_enforcement_failed: missing trusted launcher ACK channel", None
+        return False, False, False, "sandbox_enforcement_failed: missing trusted launcher ACK channel", None, None
     lines = [line.strip() for line in (ack_bytes or b"").splitlines() if line.strip()]
     reaped = b"R" in lines
+    limit_reason: str | None = None
+    for line in lines:
+        if line.startswith(b"L") and len(line) > 1:
+            limit_reason = line[1:].decode("ascii", errors="ignore").strip()
+            break
     if b"E" in lines and not any(line.startswith(b"EX") for line in lines):
-        return True, True, reaped, None, None
+        return True, True, reaped, None, None, limit_reason
+    if b"P" in lines:
+        return True, False, reaped, "sandbox_pre_exec_termination: child exited after confinement before execve", None, limit_reason
     for line in lines:
         if line.startswith(b"EX"):
             code_text = line[2:].decode("ascii", errors="ignore").strip()
             detail = os.strerror(int(code_text)) if code_text.isdigit() and int(code_text) > 0 else "exec failed"
-            return True, False, reaped, None, f"execvp failed: {detail}"
+            return True, False, reaped, None, f"execvp failed: {detail}", limit_reason
     detail_err = err_bytes.decode("utf-8", errors="replace").strip().splitlines()
     hint = detail_err[-1][:160] if detail_err else "launcher exited before sandbox ACK"
-    return False, False, reaped, f"sandbox_enforcement_failed: {hint}", None
+    return False, False, reaped, f"sandbox_enforcement_failed: {hint}", None, limit_reason
 
 
 @dataclass(frozen=True)
@@ -1101,10 +1135,28 @@ class _AcceptanceExecResult:
     sandboxed: bool
     executed: bool = False
     sandbox_err: str | None = None
+    limit_reason: str | None = None
 
 
-def _probe_acceptance_host_sandbox() -> tuple[bool, str | None]:
-    return landlock.probe_acceptance_sandbox(min_abi=_ACCEPTANCE_MIN_LANDLOCK_ABI)
+def _probe_acceptance_host_sandbox(
+    *,
+    excluded_roots: Sequence[str | Path] = (),
+) -> tuple[bool, str | None]:
+    return landlock.probe_acceptance_sandbox(
+        min_abi=_ACCEPTANCE_MIN_LANDLOCK_ABI,
+        excluded_roots=excluded_roots,
+    )
+
+
+def should_skip_candidate_git_for_acceptance(workspace: Path, acceptance_command: Any) -> bool:
+    """Return True when acceptance_command is configured on a host unable to enforce the acceptance sandbox."""
+    if acceptance_command is None:
+        return False
+    try:
+        ok, _ = _probe_acceptance_host_sandbox(excluded_roots=(workspace.resolve(),))
+    except TypeError:
+        ok, _ = _probe_acceptance_host_sandbox()
+    return not ok
 
 
 def _execute_acceptance_subprocess(
@@ -1132,6 +1184,10 @@ def _execute_acceptance_subprocess(
     marker = f"ergora-accept-{agent_run_id}-{uuid.uuid4().hex[:12]}"
     started = time.monotonic()
     env = _sanitized_acceptance_env(scratch_dir, marker)
+    reap_receipt_path = _acceptance_reap_receipt_path(run_dir, agent_run_id)
+    reap_receipt_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with suppress(OSError):
+        reap_receipt_path.unlink(missing_ok=True)
     ack_pair: list[int | None] = [None, None]
     if os.name == "posix":
         r_fd, w_fd = os.pipe()
@@ -1147,6 +1203,7 @@ def _execute_acceptance_subprocess(
                 policy_dir=policy_dir,
                 timeout_seconds=timeout_seconds,
                 safe_path=env.get("PATH", ""),
+                reap_receipt=reap_receipt_path,
             )
         except TypeError:
             # Support test doubles using the legacy 3-arg signature without extra kwargs.
@@ -1177,6 +1234,7 @@ def _execute_acceptance_subprocess(
             remaining=remaining, deadline=deadline, stop_requested=stop_requested,
             started=started, sandboxed=sandboxed, use_start_gate=use_gate,
             ack_pipe=transferred_pipe,
+            reap_receipt=reap_receipt_path,
         )
     finally:
         for idx in (0, 1):
@@ -1202,6 +1260,7 @@ def _run_isolated_acceptance_proc(
     sandboxed: bool,
     use_start_gate: bool,
     ack_pipe: tuple[int | None, int | None] | None = None,
+    reap_receipt: Path | None = None,
 ) -> _AcceptanceExecResult:
     win_job = windows_job.Job() if sys.platform == "win32" else None
     leader_path: Path | None = None
@@ -1238,7 +1297,9 @@ def _run_isolated_acceptance_proc(
                     os.close(fd_w)
         if win_job is not None:
             win_job.assign(process.pid)
-        leader_path, leader_ident = _record_acceptance_leader(run_dir, agent_run_id, process.pid, marker)
+        leader_path, leader_ident = _record_acceptance_leader(
+            run_dir, agent_run_id, process.pid, marker, reap_receipt=reap_receipt,
+        )
         raw_start = leader_ident.get("start_ticks")
         if isinstance(raw_start, int) or (isinstance(raw_start, str) and raw_start.isdigit()):
             leader_start = int(raw_start)
@@ -1266,9 +1327,9 @@ def _run_isolated_acceptance_proc(
                 _drain_bounded, process.stderr, _MAX_ACCEPTANCE_OUTPUT_BYTES, process, kill_on_limit=False,
             )
             if expect_ack and ack_r is not None:
-                fd_r = ack_r
+                # Retain descriptor ownership until readers.submit succeeds.
+                ack_future = readers.submit(_read_ack_fd_bounded, ack_r)
                 ack_r = None
-                ack_future = readers.submit(_read_ack_fd_bounded, fd_r)
             timed_out, wall_timed_out = _wait_acceptance_process(process, step_deadline, deadline, stop_requested)
             if timed_out:
                 if use_subreaper and os.name == "posix" and process.poll() is None:
@@ -1338,8 +1399,11 @@ def _run_isolated_acceptance_proc(
         if leader_path is not None and tree_clean:
             with suppress(OSError):
                 leader_path.unlink(missing_ok=True)
+            if reap_receipt is not None:
+                with suppress(OSError):
+                    reap_receipt.unlink(missing_ok=True)
     elapsed = round(max(0.0, time.monotonic() - started), 4)
-    sandbox_ok, exec_ok, reaped_ok, ack_sandbox_err, ack_spawn_err = _interpret_launcher_ack(
+    sandbox_ok, exec_ok, reaped_ok, ack_sandbox_err, ack_spawn_err, limit_reason = _interpret_launcher_ack(
         ack_bytes, expect_ack=(expect_ack or use_subreaper), err_bytes=err_bytes,
     )
     if use_subreaper and not reaped_ok:
@@ -1351,6 +1415,7 @@ def _run_isolated_acceptance_proc(
         out_bytes, out_trunc, err_bytes, err_trunc,
         ack_spawn_err, tree_clean, final_sandboxed, final_executed,
         sandbox_err=ack_sandbox_err,
+        limit_reason=limit_reason,
     )
 
 
@@ -1576,14 +1641,11 @@ def _list_commit_tree_entries(
     entries: list[tuple[str, str, str]] = []
     seen_paths: set[str] = set()
     frontier: list[tuple[str, str]] = [("", root_tree_oid)]
-    visited_trees = 0
+    expanded_dirs = 1
     max_trees = _MAX_MATERIALIZED_FILES
     while frontier:
         _check_capture_controls(deadline, stop_requested)
         batch_oids = list(dict.fromkeys(oid for _, oid in frontier))
-        visited_trees += len(batch_oids)
-        if visited_trees > max_trees:
-            return False, [], "Commit tree exceeds materialized directory limit"
         ok, trees, err = _fetch_verified_git_objects(
             repo,
             batch_oids,
@@ -1595,12 +1657,17 @@ def _list_commit_tree_entries(
         if not ok:
             return False, [], err
         next_frontier: list[tuple[str, str]] = []
+        seen_iters = 0
         for prefix, tree_oid in frontier:
+            _check_capture_controls(deadline, stop_requested)
             try:
                 parsed_entries = _parse_git_tree_object(trees[tree_oid], hash_bytes=hash_bytes)
             except (UnicodeDecodeError, ValueError) as error:
                 return False, [], str(error)
             for mode, child_oid, name_b in parsed_entries:
+                seen_iters += 1
+                if seen_iters & 0xFF == 0:
+                    _check_capture_controls(deadline, stop_requested)
                 try:
                     name_str = name_b.decode("utf-8", errors="strict")
                 except UnicodeDecodeError:
@@ -1611,6 +1678,9 @@ def _list_commit_tree_entries(
                 except ValueError as error:
                     return False, [], str(error)
                 if mode in ("40000", "040000"):
+                    expanded_dirs += 1
+                    if expanded_dirs > max_trees:
+                        return False, [], "Commit tree exceeds materialized directory limit"
                     next_frontier.append((rel_str, child_oid))
                     continue
                 if mode not in ("100644", "100755", "120000"):
@@ -1701,55 +1771,73 @@ def _safe_symlink_target(target_dir: Path, link_path: Path, raw_target: bytes) -
     return text
 
 
-def _safe_rmtree_at(
+def _open_cleanup_dir_verified(
     parent_fd: int,
     name: str,
-    *,
-    expected_dev: int | None = None,
-    expected_ino: int | None = None,
-) -> bool:
-    """Recursively remove a verified directory relative to parent_fd using fchmod only; never follows symlinks."""
+    expected_dev: int | None,
+    expected_ino: int | None,
+) -> tuple[str, int, int, int]:
+    """Open a directory relative to parent_fd without following symlinks, restoring 000 owner mode via verified identity."""
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
         dir_fd = os.open(name, dir_flags, dir_fd=parent_fd)
     except FileNotFoundError:
-        return True
+        return "missing", -1, 0, 0
+    except PermissionError:
+        o_path = getattr(os, "O_PATH", 0)
+        if not o_path or sys.platform != "linux":
+            return "error", -1, 0, 0
+        try:
+            path_fd = os.open(name, o_path | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+        except FileNotFoundError:
+            return "missing", -1, 0, 0
+        except OSError:
+            return "error", -1, 0, 0
+        try:
+            pst = os.fstat(path_fd)
+            if not stat.S_ISDIR(pst.st_mode) or pst.st_uid != os.geteuid():
+                return "error", -1, 0, 0
+            if expected_dev is not None and expected_ino is not None and (pst.st_dev, pst.st_ino) != (expected_dev, expected_ino):
+                return "error", -1, 0, 0
+            os.chmod(f"/proc/self/fd/{path_fd}", 0o700)
+        except OSError:
+            return "error", -1, 0, 0
+        finally:
+            with suppress(OSError):
+                os.close(path_fd)
+        try:
+            dir_fd = os.open(name, dir_flags, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return "missing", -1, 0, 0
+        except OSError:
+            return "error", -1, 0, 0
     except OSError:
-        return False
-    ok = True
+        return "error", -1, 0, 0
     try:
         st = os.fstat(dir_fd)
         if not stat.S_ISDIR(st.st_mode):
-            return False
+            os.close(dir_fd)
+            return "error", -1, 0, 0
         if expected_dev is not None and expected_ino is not None and (st.st_dev, st.st_ino) != (expected_dev, expected_ino):
-            return False
+            os.close(dir_fd)
+            return "error", -1, 0, 0
         with suppress(OSError):
             os.fchmod(dir_fd, 0o700)
-        for entry_name in os.listdir(dir_fd):
-            try:
-                child_st = os.lstat(entry_name, dir_fd=dir_fd)
-            except FileNotFoundError:
-                continue
-            except OSError:
-                ok = False
-                continue
-            if stat.S_ISDIR(child_st.st_mode):
-                if not _safe_rmtree_at(
-                    dir_fd, entry_name, expected_dev=child_st.st_dev, expected_ino=child_st.st_ino,
-                ):
-                    ok = False
-            else:
-                # Never chmod symlinks or regular files before unlink; unlink removes the directory entry directly.
-                try:
-                    os.unlink(entry_name, dir_fd=dir_fd)
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    ok = False
-    finally:
+        return "ok", dir_fd, st.st_dev, st.st_ino
+    except OSError:
         with suppress(OSError):
             os.close(dir_fd)
-    if not ok:
+        return "error", -1, 0, 0
+
+
+def _verified_rmdir_at(parent_fd: int, name: str, expected_dev: int, expected_ino: int) -> bool:
+    try:
+        cur_st = os.lstat(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if not stat.S_ISDIR(cur_st.st_mode) or (cur_st.st_dev, cur_st.st_ino) != (expected_dev, expected_ino):
         return False
     try:
         os.rmdir(name, dir_fd=parent_fd)
@@ -1758,6 +1846,72 @@ def _safe_rmtree_at(
         return True
     except OSError:
         return False
+
+
+def _safe_rmtree_at(
+    parent_fd: int,
+    name: str,
+    *,
+    expected_dev: int | None = None,
+    expected_ino: int | None = None,
+) -> bool:
+    """Iteratively remove a verified directory relative to parent_fd; handles 000 dirs and deep trees without symlinks."""
+    status, root_fd, r_dev, r_ino = _open_cleanup_dir_verified(parent_fd, name, expected_dev, expected_ino)
+    if status == "missing":
+        return True
+    if status != "ok":
+        return False
+    # Stack entries: [holder_parent_fd, entry_name, opened_dir_fd, dev, ino, child_dirs_pending]
+    stack: list[list[Any]] = [[parent_fd, name, root_fd, r_dev, r_ino, None]]
+    ok = True
+    try:
+        while stack:
+            frame = stack[-1]
+            p_fd, d_name, d_fd, d_dev, d_ino, pending = frame
+            if pending is None:
+                subdirs: list[tuple[str, int, int]] = []
+                try:
+                    entry_names = os.listdir(d_fd)
+                except OSError:
+                    ok = False
+                    entry_names = []
+                for entry_name in entry_names:
+                    try:
+                        child_st = os.lstat(entry_name, dir_fd=d_fd)
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        ok = False
+                        continue
+                    if stat.S_ISDIR(child_st.st_mode):
+                        subdirs.append((entry_name, child_st.st_dev, child_st.st_ino))
+                    else:
+                        try:
+                            os.unlink(entry_name, dir_fd=d_fd)
+                        except FileNotFoundError:
+                            pass
+                        except OSError:
+                            ok = False
+                frame[5] = subdirs
+                pending = subdirs
+            if pending:
+                c_name, c_dev, c_ino = pending.pop()
+                c_status, c_fd, vc_dev, vc_ino = _open_cleanup_dir_verified(d_fd, c_name, c_dev, c_ino)
+                if c_status == "ok":
+                    stack.append([d_fd, c_name, c_fd, vc_dev, vc_ino, None])
+                elif c_status == "error":
+                    ok = False
+                continue
+            stack.pop()
+            with suppress(OSError):
+                os.close(d_fd)
+            if not _verified_rmdir_at(p_fd, d_name, d_dev, d_ino):
+                ok = False
+        return ok
+    finally:
+        for frame in stack:
+            with suppress(OSError):
+                os.close(frame[2])
 
 
 def _remove_materialized_dir_at(
@@ -1857,13 +2011,18 @@ def _stream_hash_regular_fd(
     remaining_bytes: int,
     deadline: float | None,
     stop_requested: Callable[[], bool] | None,
-) -> tuple[str, int]:
+    expected_stat: os.stat_result | None = None,
+) -> tuple[str, str, int]:
+    """Hash a regular file and derive its git mode from ONE opened FD, rejecting identity/content mutations."""
     hasher = hashlib.sha256()
     read_bytes = 0
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
+        st_before = os.fstat(fd)
+        if not stat.S_ISREG(st_before.st_mode):
             raise ValueError(f"Unexpected special file in verified tree: {label}")
+        if expected_stat is not None and not os.path.samestat(st_before, expected_stat):
+            raise ValueError(f"File identity changed before hashing in verified tree: {label}")
+        mode_str = "100755" if (st_before.st_mode & 0o111) else "100644"
         with os.fdopen(fd, "rb", buffering=65_536) as stream:
             fd = -1
             while chunk := stream.read(65_536):
@@ -1872,11 +2031,21 @@ def _stream_hash_regular_fd(
                 if read_bytes > remaining_bytes:
                     raise ValueError("Verified tree exceeds materialized byte limit")
                 hasher.update(chunk)
+            st_after = os.fstat(stream.fileno())
+            if (
+                not os.path.samestat(st_before, st_after)
+                or st_after.st_mode != st_before.st_mode
+                or st_after.st_size != st_before.st_size
+                or st_after.st_size != read_bytes
+                or st_after.st_mtime_ns != st_before.st_mtime_ns
+                or st_after.st_ctime_ns != st_before.st_ctime_ns
+            ):
+                raise ValueError(f"File changed during verified tree read: {label}")
     finally:
         if fd >= 0:
             with suppress(OSError):
                 os.close(fd)
-    return hasher.hexdigest(), read_bytes
+    return mode_str, hasher.hexdigest(), read_bytes
 
 
 def _walk_tree_manifest_posix(
@@ -1930,15 +2099,15 @@ def _walk_tree_manifest_posix(
                             return err
                         continue
                     elif stat.S_ISREG(info.st_mode):
-                        mode = "100755" if (info.st_mode & 0o111) else "100644"
                         try:
                             ffd = os.open(name, file_flags, dir_fd=dir_fd)
-                            digest, fsize = _stream_hash_regular_fd(
+                            mode, digest, fsize = _stream_hash_regular_fd(
                                 ffd,
                                 rel,
                                 remaining_bytes=_MAX_MATERIALIZED_BYTES - state_counts[0],
                                 deadline=deadline,
                                 stop_requested=stop_requested,
+                                expected_stat=info,
                             )
                         except (OSError, ValueError) as error:
                             return str(error)
@@ -2014,12 +2183,13 @@ def _walk_tree_manifest(
                     elif stat.S_ISREG(info.st_mode):
                         try:
                             ffd = os.open(child, file_flags)
-                            digest, fsize = _stream_hash_regular_fd(
+                            _mode, digest, fsize = _stream_hash_regular_fd(
                                 ffd,
                                 rel,
                                 remaining_bytes=_MAX_MATERIALIZED_BYTES - total_bytes,
                                 deadline=deadline,
                                 stop_requested=stop_requested,
+                                expected_stat=info,
                             )
                         except (OSError, ValueError) as error:
                             return False, {}, str(error)
@@ -2114,11 +2284,24 @@ def _acceptance_outcome_path(run_dir: Path, agent_run_id: str) -> Path:
     return run_dir / "artifacts" / "workspace" / f"accept-{agent_run_id}.outcome.json"
 
 
-def _persist_acceptance_outcome(run_dir: Path, agent_run_id: str, res: _AcceptanceExecResult, head: str) -> Path:
+def _persist_acceptance_outcome(
+    run_dir: Path,
+    agent_run_id: str,
+    res: _AcceptanceExecResult,
+    head: str,
+    *,
+    capture_context: dict[str, Any] | None = None,
+    acceptance_receipt: dict[str, Any] | None = None,
+    post_observed: bool = False,
+) -> Path:
     path = _acceptance_outcome_path(run_dir, agent_run_id)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    payload = {
-        "schema_version": 1,
+    expose = bool(
+        (acceptance_receipt or {}).get("expose_output")
+        or ((capture_context or {}).get("acceptance_spec") or {}).get("expose_output")
+    )
+    payload: dict[str, Any] = {
+        "schema_version": 2,
         "agent_run_id": agent_run_id,
         "head": head,
         "exit_code": res.exit_code,
@@ -2130,11 +2313,22 @@ def _persist_acceptance_outcome(run_dir: Path, agent_run_id: str, res: _Acceptan
         "tree_clean": res.tree_clean,
         "spawn_err": res.spawn_err,
         "sandbox_err": res.sandbox_err,
+        "limit_reason": res.limit_reason,
         "stdout_sha256": hashlib.sha256(res.out_bytes).hexdigest(),
         "stderr_sha256": hashlib.sha256(res.err_bytes).hexdigest(),
         "stdout_bytes": len(res.out_bytes),
         "stderr_bytes": len(res.err_bytes),
+        "stdout_truncated": res.out_trunc,
+        "stderr_truncated": res.err_trunc,
+        "post_observed": post_observed,
     }
+    if capture_context is not None:
+        payload["capture_context"] = capture_context
+    if acceptance_receipt is not None:
+        payload["acceptance_receipt"] = acceptance_receipt
+    if expose:
+        payload["stdout_text"] = res.out_bytes.decode("utf-8", errors="replace")
+        payload["stderr_text"] = res.err_bytes.decode("utf-8", errors="replace")
     write_atomic_bytes(path, canonical_json_bytes(payload), mode=0o600, exclusive=False)
     return path
 
@@ -2172,6 +2366,7 @@ def _run_acceptance_command(
     *,
     deadline: float | None,
     stop_requested: Callable[[], bool] | None,
+    capture_context: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], str, str]:
     """Execute host-owned acceptance_command at round_end_head against verified read-only materialization under Landlock."""
     argv = list(spec["argv"])
@@ -2179,7 +2374,7 @@ def _run_acceptance_command(
     timeout_seconds = int(spec["timeout_seconds"])
     base = _acceptance_base_receipt(spec, end_head)
     # Gate unsupported hosts BEFORE inspecting candidate HEAD, status, tree paths, or materializing files.
-    host_sandbox_ok, host_sandbox_err = _probe_acceptance_host_sandbox()
+    host_sandbox_ok, host_sandbox_err = _probe_acceptance_host_sandbox(excluded_roots=(resolved_ws,))
     if not host_sandbox_ok:
         return {**base, "reason": host_sandbox_err or "sandbox_unavailable"}, "", ""
     if end_head is None:
@@ -2278,9 +2473,11 @@ def _run_acceptance_command(
             workspace_dir=resolved_ws,
             policy_dir=policy_dir,
         )
-        # Persist terminal outcome immediately before optional post-tree observation.
-        with suppress(OSError):
-            _persist_acceptance_outcome(run_dir, agent_run_id, res, end_head)
+        # Persist terminal outcome durably (never silently suppressed) before post-tree observation.
+        _persist_acceptance_outcome(
+            run_dir, agent_run_id, res, end_head,
+            capture_context=capture_context, post_observed=False,
+        )
         try:
             mutated, post_head, post_dirty, post_err = _observe_post_tree(
                 mat_dir, resolved_ws, end_head, isolation, pre_ignored, mat_manifest, stop_requested,
@@ -2296,6 +2493,7 @@ def _run_acceptance_command(
         and cleanup_ok
         and not mutated
         and not res.timed_out
+        and res.limit_reason is None
         and res.exit_code == 0
     )
     receipt: dict[str, Any] = {
@@ -2320,6 +2518,10 @@ def _run_acceptance_command(
         receipt["needs_reconciliation"] = True
     if post_dirty:
         receipt["post_status_lines"] = post_dirty[:_MAX_ACCEPTANCE_STATUS_LINES]
+    _persist_acceptance_outcome(
+        run_dir, agent_run_id, res, end_head,
+        capture_context=capture_context, acceptance_receipt=receipt, post_observed=True,
+    )
     expose = bool(base.get("expose_output"))
     out_text = res.out_bytes.decode("utf-8", errors="replace") if expose else ""
     err_text = res.err_bytes.decode("utf-8", errors="replace") if expose else ""
@@ -2335,6 +2537,8 @@ def _acceptance_result_reason(
         return res.sandbox_err
     if res.spawn_err is not None:
         return f"spawn_error: {res.spawn_err}"
+    if res.limit_reason is not None:
+        return f"resource_limit_exceeded:{res.limit_reason}"
     if not res.tree_clean:
         return "process_tree_cleanup_failed"
     if not cleanup_ok:
@@ -2761,6 +2965,17 @@ def _rollback_created_names(root: Path, rollback_fd: int | None, created_names: 
                 target.unlink(missing_ok=True)
 
 
+def _is_unobserved_sandbox_unavailable_receipt(receipt: dict[str, Any]) -> bool:
+    acc = receipt.get("acceptance_check")
+    return (
+        receipt.get("git_status_ok") is False
+        and receipt.get("git_observations_ok") is False
+        and receipt.get("round_end_head") is None
+        and isinstance(acc, dict)
+        and str(acc.get("reason", "")).startswith("sandbox_unavailable")
+    )
+
+
 def _register_workspace_capture(
     run_dir: Path,
     request: CaptureRequest,
@@ -2771,13 +2986,14 @@ def _register_workspace_capture(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     _validate_capture_request_identity(request)
     instance, run_id, round_num = request.instance, request.agent_run_id, request.round_num
+    git_status_valid = receipt.get("git_status_ok") is True or _is_unobserved_sandbox_unavailable_receipt(receipt)
     if (
         not isinstance(receipt, dict)
         or receipt.get("instance") != instance
         or receipt.get("agent_run_id") != run_id
         or type(receipt.get("round")) is not int
         or receipt.get("round") != round_num
-        or receipt.get("git_status_ok") is not True
+        or not git_status_valid
         or "round_start_head" not in receipt
         or type(receipt["round_start_head"]) is not type(request.round_start_head)
         or receipt["round_start_head"] != request.round_start_head
@@ -2923,7 +3139,7 @@ def _open_repo_root_fd(run_dir: Path, *, create: bool = False) -> int:
         os.close(art_fd)
 
 
-_META_TMP_RE = re.compile(r"^\.meta\.[0-9]+\.[0-9]+\.tmp$")
+_META_TMP_RE = re.compile(r"^(?:\.meta\.[0-9]+\.[0-9]+\.tmp|\.pending-[A-Za-z0-9._-]+)$")
 
 
 def _sweep_stale_meta_temps_fd(repo_fd: int) -> None:
@@ -3114,9 +3330,88 @@ def _rm_entry_nonposix(target: Path) -> None:
     _delete_entry_verified_nonposix(target, st)
 
 
-def _freeze_repo_view_posix(run_dir: Path, workspace_dir: Path, commit: str, *, check_only: bool = False) -> str | None:
+def _materialize_verified_repo_view(
+    workspace_dir: Path,
+    commit: str,
+    dest: Path,
+    *,
+    parent_fd: int | None = None,
+) -> dict[str, Any]:
+    """Materialize a reviewer repository snapshot from the cryptographically verified Git object chain."""
     from ergora.agents import mcp
 
+    if _HEX_HASH_RE.fullmatch(commit) is None:
+        raise ValueError("Repository view requires a full commit OID")
+    repository = workspace_dir.resolve(strict=True)
+    destination = dest.absolute()
+    if destination.resolve().is_relative_to(repository):
+        raise ValueError("Repository view storage must be outside the source repository")
+    ok, entries, err = _list_commit_tree_entries(repository, commit, deadline=None, stop_requested=None)
+    if not ok:
+        raise ValueError(f"Repository snapshot tree verification failed: {err}")
+    ordinary = [
+        (mode, oid, rel)
+        for mode, oid, rel in entries
+        if mode in ("100644", "100755") and ".git" not in rel.lower().split("/")
+    ]
+    if len(ordinary) > 4096:
+        raise ValueError("Repository view exceeds its bounded inventory")
+    ok, blobs, err = _read_commit_blobs(repository, ordinary, deadline=None, stop_requested=None)
+    if not ok:
+        raise ValueError(f"Repository snapshot blob verification failed: {err}")
+    max_repo_bytes = int(getattr(mcp, "_REPO_BYTES", 8 << 20))
+    if sum(len(blobs[oid]) for _, oid, _ in ordinary) > max_repo_bytes:
+        raise ValueError("Repository view exceeds its bounded inventory")
+    if parent_fd is not None:
+        owner = os.fstat(parent_fd)
+        if owner.st_uid != os.geteuid() or owner.st_mode & 0o022:
+            raise ValueError("Repository view publication requires a private host-owned parent")
+        base = Path(f"/proc/self/fd/{parent_fd}")
+    else:
+        base = destination.parent
+    if base.resolve(strict=True).is_relative_to(repository):
+        raise ValueError("Repository view storage must be outside the source repository")
+    with tempfile.TemporaryDirectory(dir=base) as scratch:
+        staging = Path(scratch)
+        files: dict[str, dict[str, Any]] = {}
+        for _, oid, rel in ordinary:
+            relative = definition_bundles.relative_path(rel, "Repository view")
+            content = blobs[oid]
+            files[rel] = {"size": len(content), "sha256": hashlib.sha256(content).hexdigest()}
+            target = staging / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            write_atomic_bytes(target, content, mode=0o400, exclusive=True)
+        record: dict[str, Any] = {
+            "repository": str(repository),
+            "root": str(destination),
+            "commit": commit,
+            "paths": None,
+            "files": files,
+        }
+        descriptor = {**record, "materialization_sha256": canonical_sha256(record)}
+        contracts.validate(
+            descriptor,
+            {**mcp.SCOPE_SCHEMA["properties"]["repo_view"], "$defs": mcp.SCOPE_SCHEMA["$defs"]},
+            "Repository view",
+        )
+        mcp.check_scope_capacity({"repo_view": descriptor})
+        write_atomic_bytes(
+            staging / mcp.repo_manifest_path(descriptor).name,
+            canonical_json_bytes(record),
+            mode=0o400,
+            exclusive=True,
+        )
+        for directory, _, _ in os.walk(staging, topdown=False):
+            os.chmod(directory, 0o500)
+        if parent_fd is None:
+            rename_exclusive(staging, destination)
+        else:
+            rename_exclusive(Path(staging.name), Path(destination.name), dir_fd=parent_fd)
+            os.fsync(parent_fd)
+    return descriptor
+
+
+def _freeze_repo_view_posix(run_dir: Path, workspace_dir: Path, commit: str, *, check_only: bool = False) -> str | None:
     dest = run_dir / "artifacts" / "workspace-repo" / commit
     meta_name = f"{commit}.json"
     try:
@@ -3150,7 +3445,7 @@ def _freeze_repo_view_posix(run_dir: Path, workspace_dir: Path, commit: str, *, 
             if not os.path.samestat(os.fstat(repo_fd), dest.parent.lstat()):
                 raise ValueError("Workspace repository cache directory changed before snapshot")
             try:
-                view = mcp.materialize_repo_view(workspace_dir, commit, dest)
+                view = _materialize_verified_repo_view(workspace_dir, commit, dest, parent_fd=repo_fd)
                 if not isinstance(view, dict) or view.get("commit") != commit or view.get("root") != str(dest):
                     raise ValueError("Workspace repository snapshot metadata mismatch")
                 st_pinned = os.lstat(commit, dir_fd=repo_fd)
@@ -3178,8 +3473,6 @@ def _freeze_repo_view_posix(run_dir: Path, workspace_dir: Path, commit: str, *, 
 
 
 def _freeze_repo_view_nonposix(run_dir: Path, workspace_dir: Path, commit: str, *, check_only: bool = False) -> str | None:
-    from ergora.agents import mcp
-
     artifacts = run_dir / "artifacts"
     repo_root = artifacts / "workspace-repo"
     if check_only:
@@ -3205,7 +3498,7 @@ def _freeze_repo_view_nonposix(run_dir: Path, workspace_dir: Path, commit: str, 
             return None
         _rm_entry_nonposix(dest)
         try:
-            view = mcp.materialize_repo_view(workspace_dir, commit, dest)
+            view = _materialize_verified_repo_view(workspace_dir, commit, dest)
             if not isinstance(view, dict) or view.get("commit") != commit or view.get("root") != str(dest):
                 raise ValueError("Workspace repository snapshot metadata mismatch")
             meta_raw = canonical_json_bytes(view) + b"\n"
@@ -3762,11 +4055,11 @@ def capture_round_evidence(
     _validate_capture_request_identity(request)
     # P1-3: Gate unsupported hosts BEFORE inspecting candidate identity, HEAD, status, diffs, or dropped files.
     if request.acceptance_command is not None:
-        host_sandbox_ok, host_sandbox_err = _probe_acceptance_host_sandbox()
+        resolved_ws_fallback = workspace.resolve()
+        host_sandbox_ok, host_sandbox_err = _probe_acceptance_host_sandbox(excluded_roots=(resolved_ws_fallback,))
         if not host_sandbox_ok:
             reason = host_sandbox_err or "sandbox_unavailable"
-            acc_receipt = {**_acceptance_base_receipt(request.acceptance_command, request.round_start_head), "reason": reason}
-            resolved_ws_fallback = workspace.resolve()
+            acc_receipt = {**_acceptance_base_receipt(request.acceptance_command, None), "reason": reason}
             fallback_receipt: dict[str, Any] = {
                 "round": request.round_num,
                 "instance": request.instance,
@@ -3775,8 +4068,8 @@ def capture_round_evidence(
                 "workspace_identity": request.expected_identity or {"path": str(resolved_ws_fallback)},
                 "baseline_head": request.baseline_head,
                 "round_start_head": request.round_start_head,
-                "round_end_head": request.round_start_head,
-                "git_status_ok": True,
+                "round_end_head": None,
+                "git_status_ok": False,
                 "git_observations_ok": False,
                 "git_errors": [reason],
                 "git_status_short": [],
@@ -3866,6 +4159,16 @@ def capture_round_evidence(
     if request.acceptance_command is not None:
         if request.stop_requested is not None and request.stop_requested():
             raise CaptureStoppedError("Stopped before host acceptance_command execution")
+        capture_context = {
+            "round": request.round_num,
+            "instance": request.instance,
+            "agent_run_id": request.agent_run_id,
+            "workspace_dir": str(resolved_ws),
+            "workspace_identity": verified_identity,
+            "baseline_head": request.baseline_head,
+            "round_start_head": request.round_start_head,
+            "acceptance_spec": dict(request.acceptance_command),
+        }
         acceptance_output = _run_acceptance_command(
             run_dir,
             request.agent_run_id,
@@ -3874,6 +4177,7 @@ def capture_round_evidence(
             request.acceptance_command,
             deadline=request.deadline,
             stop_requested=request.stop_requested,
+            capture_context=capture_context,
         )
         base_receipt["acceptance_check"] = acceptance_output[0]
         # Refresh post-command status with bounded grace; record failure so reviewers never see stale clean text.
@@ -3964,17 +4268,166 @@ def capture_round_evidence(
     return sealed
 
 
+def _load_validated_outcome_journal(root: Path, agent_run_id: str) -> dict[str, Any] | None:
+    name = f"accept-{agent_run_id}.outcome.json"
+    if not os.path.lexists(root / name):
+        return None
+    try:
+        with fixed_file(root, name, "Acceptance outcome journal") as (stream, details):
+            if details.st_size > _MAX_RECEIPT_SIDECAR_BYTES:
+                return None
+            raw = stream.read(_MAX_RECEIPT_SIDECAR_BYTES + 1)
+        if len(raw) > _MAX_RECEIPT_SIDECAR_BYTES:
+            return None
+        parsed = parse_json(raw.decode("utf-8"), "Acceptance outcome journal", finite=True, bounded=True)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(parsed, dict) or parsed.get("agent_run_id") != agent_run_id:
+        return None
+    if parsed.get("schema_version") not in (1, 2):
+        return None
+    if not isinstance(parsed.get("head"), str) or not isinstance(parsed.get("stdout_sha256"), str) or not isinstance(parsed.get("stderr_sha256"), str):
+        return None
+    return parsed
+
+
+def _outcome_matches_embedded(outcome: dict[str, Any], embedded: dict[str, Any]) -> bool:
+    acc = embedded.get("acceptance_check")
+    if not isinstance(acc, dict):
+        return False
+    return (
+        acc.get("head") == outcome.get("head")
+        and acc.get("exit_code") == outcome.get("exit_code")
+        and acc.get("timed_out") == outcome.get("timed_out")
+        and acc.get("sandboxed") == outcome.get("sandboxed")
+        and acc.get("executed") == outcome.get("executed")
+        and acc.get("stdout_sha256") == outcome.get("stdout_sha256")
+        and acc.get("stderr_sha256") == outcome.get("stderr_sha256")
+        and acc.get("stdout_bytes") == outcome.get("stdout_bytes")
+        and acc.get("stderr_bytes") == outcome.get("stderr_bytes")
+    )
+
+
+def _seal_capture_from_outcome_journal(run_dir: Path, agent_run_id: str, outcome: dict[str, Any]) -> bool:
+    ctx = outcome.get("capture_context")
+    if not isinstance(ctx, dict):
+        return False
+    instance = ctx.get("instance")
+    round_num = ctx.get("round")
+    ws_dir = ctx.get("workspace_dir")
+    ws_ident = ctx.get("workspace_identity")
+    spec = ctx.get("acceptance_spec")
+    if (
+        not isinstance(instance, str)
+        or type(round_num) is not int
+        or round_num < 1
+        or not isinstance(ws_dir, str)
+        or not isinstance(ws_ident, dict)
+        or not isinstance(spec, dict)
+    ):
+        return False
+    acc = outcome.get("acceptance_receipt")
+    if not isinstance(acc, dict):
+        base = _acceptance_base_receipt(spec, outcome["head"])
+        sandboxed = bool(outcome.get("sandboxed"))
+        executed = bool(outcome.get("executed")) and outcome.get("spawn_err") is None and outcome.get("sandbox_err") is None and sandboxed
+        reason = (
+            str(outcome["sandbox_err"]) if outcome.get("sandbox_err")
+            else f"spawn_error: {outcome['spawn_err']}" if outcome.get("spawn_err")
+            else f"resource_limit_exceeded:{outcome['limit_reason']}" if outcome.get("limit_reason")
+            else "process_tree_cleanup_failed" if not outcome.get("tree_clean")
+            else "wall_timeout" if outcome.get("wall_timed_out")
+            else "timed_out" if outcome.get("timed_out")
+            else "recovered_before_post_tree_check"
+        )
+        acc = {
+            **base,
+            "executed": executed,
+            "passed": False,
+            "reason": reason,
+            "exit_code": outcome.get("exit_code"),
+            "timed_out": bool(outcome.get("timed_out")),
+            "mutated_workspace": True,
+            "post_head": None,
+            "elapsed_seconds": float(outcome.get("elapsed", 0.0)),
+            "sandboxed": sandboxed,
+            "stdout_sha256": outcome["stdout_sha256"],
+            "stderr_sha256": outcome["stderr_sha256"],
+            "stdout_bytes": int(outcome.get("stdout_bytes", 0)),
+            "stderr_bytes": int(outcome.get("stderr_bytes", 0)),
+            "stdout_truncated": bool(outcome.get("stdout_truncated", False)),
+            "stderr_truncated": bool(outcome.get("stderr_truncated", False)),
+            "needs_reconciliation": not bool(outcome.get("tree_clean")),
+        }
+    req = CaptureRequest(
+        round_num=round_num,
+        instance=instance,
+        agent_run_id=agent_run_id,
+        baseline_head=ctx.get("baseline_head"),
+        round_start_head=ctx.get("round_start_head"),
+        evidence_drop_dir=None,
+        expected_identity=ws_ident,
+        acceptance_command=spec,
+    )
+    recovered_receipt: dict[str, Any] = {
+        "round": round_num,
+        "instance": instance,
+        "agent_run_id": agent_run_id,
+        "workspace_dir": ws_dir,
+        "workspace_identity": ws_ident,
+        "baseline_head": ctx.get("baseline_head"),
+        "round_start_head": ctx.get("round_start_head"),
+        "round_end_head": outcome["head"],
+        "git_status_ok": True,
+        "git_observations_ok": False,
+        "post_acceptance_status_ok": False,
+        "git_errors": ["recovered_from_outcome_journal"],
+        "git_status_short": [],
+        "round_commits": [],
+        "commits_since_baseline": [],
+        "round_diff_stat": "",
+        "baseline_diff_stat": "",
+        "captured_evidence_files": [],
+        "acceptance_check": acc,
+        "workspace_repo_view_skipped": "recovered_from_outcome",
+    }
+    out_text = outcome.get("stdout_text", "") if isinstance(outcome.get("stdout_text"), str) else ""
+    err_text = outcome.get("stderr_text", "") if isinstance(outcome.get("stderr_text"), str) else ""
+    header_reserve = len(_format_capture_header(req, recovered_receipt).encode("utf-8")) + 1
+    body_sections, _ = _build_body_sections(
+        body_budget=MAX_WORKSPACE_ARTIFACT_BYTES - header_reserve,
+        round_start_head=req.round_start_head,
+        baseline_head=req.baseline_head,
+        round_diff=("", False),
+        base_diff=("", False),
+        dropped=[],
+        inventory_paths=[],
+        acceptance_output=(acc, out_text, err_text),
+    )
+    markdown = _format_capture_header(req, recovered_receipt) + "".join(body_sections) + "\n"
+    _register_workspace_capture(run_dir, req, markdown, recovered_receipt, allow_finish_on_deadline=True)
+    with suppress(OSError):
+        _acceptance_outcome_path(run_dir, agent_run_id).unlink(missing_ok=True)
+    return True
+
+
 def _resume_missing_capture_sidecar(run_dir: Path, agent_run_id: str) -> bool:
-    """Finish sidecar sealing if a crash occurred after sealed Markdown publication and outcome persistence."""
+    """Finish capture sealing if a crash occurred after durable outcome publication (before or after Markdown)."""
     staging = run_dir / "artifacts"
     root = staging / "workspace"
     locator = f"ws-{agent_run_id}.md"
     sidecar = f"ws-{agent_run_id}.receipt.json"
-    if os.path.lexists(root / sidecar) or not os.path.lexists(root / locator):
+    if os.path.lexists(root / sidecar):
+        return False
+    outcome = _load_validated_outcome_journal(root, agent_run_id)
+    if outcome is None:
         return False
     outcome_path = _acceptance_outcome_path(run_dir, agent_run_id)
-    if not os.path.lexists(outcome_path):
-        return False
+    if not os.path.lexists(root / locator):
+        try:
+            return _seal_capture_from_outcome_journal(run_dir, agent_run_id, outcome)
+        except (OSError, ValueError):
+            return False
     try:
         with fixed_file(root, locator, "Workspace artifact") as (stream, details):
             if details.st_mode & 0o222:
@@ -3984,6 +4437,8 @@ def _resume_missing_capture_sidecar(run_dir: Path, agent_run_id: str) -> bool:
             return False
         embedded = _extract_embedded_receipt_from_head(raw[:_MAX_RECEIPT_SIDECAR_BYTES])
         if embedded.get("agent_run_id") != agent_run_id or not isinstance(embedded.get("instance"), str):
+            return False
+        if not _outcome_matches_embedded(outcome, embedded):
             return False
         round_num = embedded.get("round")
         if type(round_num) is not int or round_num < 1:
@@ -4081,7 +4536,7 @@ def load_verified_round_capture(
         receipt.get("artifact_uri") == uri,
         receipt.get("artifact_sha256") == artifact["sha256"],
         type(receipt.get("artifact_size")) is int and receipt.get("artifact_size") == size,
-        receipt.get("git_status_ok") is True,
+        receipt.get("git_status_ok") is True or _is_unobserved_sandbox_unavailable_receipt(receipt),
         expected_workspace_dir is None or receipt.get("workspace_dir") == expected_workspace_dir,
         "round_start_head" in receipt,
         receipt.get("round_start_head") is None or isinstance(receipt.get("round_start_head"), str),
@@ -4137,6 +4592,26 @@ def _check_writer_process_terminated(state: State, project_id: str, agent_run_id
     return True, f"Workspace writer {agent_run_id} ended in terminal status={status!r}"
 
 
+def _verify_durable_reap_receipt(parent: Path, receipt_name: Any, expected_supervisor_pid: Any) -> bool:
+    if not isinstance(receipt_name, str) or not receipt_name.startswith("accept-") or not receipt_name.endswith(".reaped.json"):
+        return False
+    if "/" in receipt_name or "\\" in receipt_name:
+        return False
+    if not os.path.lexists(parent / receipt_name):
+        return False
+    try:
+        data = _read_leader_record(parent, receipt_name)
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(data, dict)
+        and data.get("schema_version") == 1
+        and data.get("reaped") is True
+        and type(expected_supervisor_pid) is int
+        and data.get("supervisor_pid") == expected_supervisor_pid
+    )
+
+
 def _reconcile_acceptance_leader_file(path: Path) -> tuple[bool, str]:
     if not os.path.lexists(path):
         return True, ""
@@ -4159,8 +4634,9 @@ def _reconcile_acceptance_leader_file(path: Path) -> tuple[bool, str]:
     )
     if not ok:
         return False, detail
+    reap_name = leader_rec.get("reap_receipt")
     if sys.platform == "linux":
-        # Never signal raw saved PGID after generation-aware confirmation (protects against PGID reuse/reboot).
+        # Never certify same-boot cleanup after losing the subreaper without a durable ECHILD receipt.
         recorded_boot = leader.get("boot_id")
         try:
             current_boot: str | None = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
@@ -4170,8 +4646,16 @@ def _reconcile_acceptance_leader_file(path: Path) -> tuple[bool, str]:
         if not rebooted:
             raw_start = leader.get("start_ticks")
             min_start = int(raw_start) if (isinstance(raw_start, int) or (isinstance(raw_start, str) and raw_start.isdigit())) else None
-            if not _terminate_and_confirm_marker_descendants(marker, min_starttime=min_start):
-                return False, f"Acceptance subprocess descendants unconfirmed for {path.name}"
+            # Best-effort terminate any visible marker-bearing descendants even when ECHILD proof is missing.
+            _terminate_and_confirm_marker_descendants(marker, min_starttime=min_start)
+            if not _verify_durable_reap_receipt(path.parent, reap_name, leader.get("pid")):
+                return (
+                    False,
+                    f"Acceptance supervisor exited without durable whole-tree ECHILD receipt on current boot ({path.name})",
+                )
+    if isinstance(reap_name, str) and "/" not in reap_name and "\\" not in reap_name:
+        with suppress(OSError):
+            (path.parent / reap_name).unlink(missing_ok=True)
     with suppress(OSError):
         path.unlink(missing_ok=True)
     return True, detail
@@ -4192,7 +4676,8 @@ def _verified_owned_scratch_dir(
     if Path(raw_path) != candidate:
         return False, None, None, None, f"path {raw_path!r} outside run-owned scratch parent {scratch_parent}"
     if not os.path.lexists(candidate):
-        return True, name, None, None, ""
+        # Absent directory: skip deletion entirely rather than enqueueing an unverified name.
+        return True, None, None, None, ""
     if is_link(candidate):
         return False, None, None, None, f"refusing symlink cleanup target: {candidate}"
     if os.name == "posix":
@@ -4239,9 +4724,10 @@ def _reconcile_acceptance_materialization_file(run_dir: Path, path: Path) -> tup
         ok_entry, d_name, d_dev, d_ino, err = _verified_owned_scratch_dir(
             scratch_parent, rec.get(key), expected_name=exact_name,
         )
-        if not ok_entry or d_name is None:
+        if not ok_entry:
             return False, f"Refusing unsafe acceptance cleanup target ({path.name}, {key}): {err}"
-        targets.append((d_name, d_dev, d_ino))
+        if d_name is not None:
+            targets.append((d_name, d_dev, d_ino))
     for d_name, d_dev, d_ino in targets:
         if not _remove_materialized_dir_at(scratch_parent, d_name, expected_dev=d_dev, expected_ino=d_ino):
             return False, f"Could not confirm removal of acceptance directory: {scratch_parent / d_name}"

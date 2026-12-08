@@ -1817,7 +1817,7 @@ def test_write_exclusive_meta_fd_fsyncs_parent_before_unlink(
             real_fsync(fd)
 
         def tracked_unlink(*args: Any, **kwargs: Any) -> None:
-            if args and linked_target and not str(args[0]).endswith(".publish-pending"):
+            if args and linked_target and not str(args[0]).startswith(".pending-j-"):
                 events.append("unlink")
             real_unlink(*args, **kwargs)
 
