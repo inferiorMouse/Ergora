@@ -26,10 +26,11 @@ from typing import Any
 
 from ergora._paths import IMPORT_ROOT
 from ergora.agents.backend_adapters.antigravity import cleanup_workspace_scratch_dir
+from ergora.configuration import validation as contracts
 from ergora.definitions import workflows as workflow_definitions
 from ergora.evidence import agent_sources
 from ergora.runtime import processes
-from ergora.storage.artifacts import LocalReadOnlyArtifactStore
+from ergora.storage.artifacts import DEFAULT_ARTIFACT_BLOCK_BYTES, LocalReadOnlyArtifactStore
 from ergora.storage.assets import (
     canonical_json_bytes,
     canonical_sha256,
@@ -57,12 +58,36 @@ _MAX_WALK_ENTRIES = 256
 _GIT_TIMEOUT_SECONDS = 15.0
 _READER_JOIN_TIMEOUT = 2.0
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_INSTANCE_SCHEMA = contracts.COMPOSITION_INPUT["properties"]["instance"]
+_INSTANCE_PATH_RE = re.compile(_INSTANCE_SCHEMA["pattern"])
+_INSTANCE_MAX_LEN = int(_INSTANCE_SCHEMA["maxLength"])
 _HEX_HASH_RE = re.compile(r"^[a-f0-9]{40}(?:[a-f0-9]{24})?$")
 _SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
 _RECEIPT_FENCE_START_BYTES = b"## Workspace Receipt (Host-Captured)\n```json\n"
 _RECEIPT_FENCE_END_BYTES = b"\n```"
 _SELF_REF_RECEIPT_KEYS = frozenset({"artifact_uri", "artifact_sha256", "artifact_size"})
 _TERMINAL_NATIVE_STATUSES = frozenset({"succeeded", "failed", "timed_out", "cancelled"})
+_MAX_RECEIPT_LINE_JSON_BYTES = 2048
+_MAX_RECEIPT_LIST_JSON_BYTES = 32 * 1024
+_MAX_RECEIPT_ERRORS_JSON_BYTES = 8 * 1024
+_MAX_RECEIPT_STAT_JSON_BYTES = 8 * 1024
+_MAX_RECEIPT_EVIDENCE_PATH_JSON_BYTES = 1024
+# Progressive per-field JSON-byte tiers: (status, log, line, errors, stat, evidence_path).
+_RECEIPT_BUDGET_TIERS: tuple[tuple[int, int, int, int, int, int], ...] = (
+    (
+        _MAX_RECEIPT_LIST_JSON_BYTES,
+        _MAX_RECEIPT_LIST_JSON_BYTES,
+        _MAX_RECEIPT_LINE_JSON_BYTES,
+        _MAX_RECEIPT_ERRORS_JSON_BYTES,
+        _MAX_RECEIPT_STAT_JSON_BYTES,
+        _MAX_RECEIPT_EVIDENCE_PATH_JSON_BYTES,
+    ),
+    (16 * 1024, 16 * 1024, 1024, 4096, 4096, 512),
+    (4096, 4096, 512, 1024, 1024, 256),
+    (1024, 1024, 256, 256, 256, 128),
+    (256, 256, 128, 128, 128, 64),
+    (64, 0, 64, 64, 0, 32),
+)
 
 _ACTIVE_WORKSPACES_LOCK = threading.Lock()
 _ACTIVE_WORKSPACES: set[str] = set()
@@ -518,7 +543,8 @@ def _collect_drop_files_posix(
                         body, size, truncated = _read_drop_fd(cur_fd, name)
                     except (OSError, ValueError):
                         continue
-                    captured.append((rel, body, size, truncated))
+                    safe_rel = rel.encode("utf-8", errors="replace").decode("utf-8")
+                    captured.append((safe_rel, body, size, truncated))
                 if len(captured) < MAX_EVIDENCE_FILES:
                     for name, rel in subdirs:
                         with suppress(OSError):
@@ -606,7 +632,8 @@ def _collect_drop_files(
                     body, size, truncated = _read_bounded_drop_file(resolved, rel)
                 except (OSError, ValueError):
                     continue
-                captured.append((rel, body, size, truncated))
+                safe_rel = rel.encode("utf-8", errors="replace").decode("utf-8")
+                captured.append((safe_rel, body, size, truncated))
             queue.extend(subdirs)
         return captured
 
@@ -619,6 +646,7 @@ def _build_body_sections(
     round_diff: tuple[str, bool],
     base_diff: tuple[str, bool],
     dropped: list[tuple[str, str, int, bool]],
+    inventory_paths: list[str] | None = None,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     budget = max(0, body_budget)
     body_sections: list[str] = []
@@ -645,17 +673,225 @@ def _build_body_sections(
         _append_section(f"## Cumulative Diff vs Baseline {baseline_head}", "diff", base_diff[0], base_diff[1])
 
     inventory: list[dict[str, Any]] = []
-    for rel, body, orig_size, truncated in dropped:
+    for idx, (rel, body, orig_size, truncated) in enumerate(dropped):
+        receipt_path = inventory_paths[idx] if inventory_paths is not None else rel
         included, final_trunc = _append_section(
             f"## Captured Evidence File: {rel} ({orig_size} bytes)", "text", body, truncated,
         )
         inventory.append({
-            "path": rel,
+            "path": receipt_path,
             "bytes": orig_size,
             "included": included,
             "truncated": final_trunc,
         })
     return body_sections, inventory
+
+
+def _validate_capture_request_identity(request: CaptureRequest) -> None:
+    instance, run_id, round_num = request.instance, request.agent_run_id, request.round_num
+    if (
+        not isinstance(instance, str)
+        or not instance
+        or len(instance) > _INSTANCE_MAX_LEN
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in instance)
+        or _INSTANCE_PATH_RE.fullmatch(instance) is None
+    ):
+        raise ValueError(f"Invalid instance for workspace capture: {instance!r}")
+    if not isinstance(run_id, str) or _RUN_ID_RE.fullmatch(run_id) is None:
+        raise ValueError(f"Invalid agent run ID for workspace artifact: {run_id!r}")
+    if type(round_num) is not int or round_num < 1:
+        raise ValueError(f"Invalid round number for workspace capture: {round_num!r}")
+
+
+def _json_str_bytes(text: str) -> int:
+    return len(json.dumps(text, ensure_ascii=False).encode("utf-8"))
+
+
+def _truncate_json_str(text: str, max_json_bytes: int) -> str:
+    """Truncate text so its UTF-8 JSON encoding fits within max_json_bytes."""
+    if max_json_bytes < 2:
+        return ""
+    if _json_str_bytes(text) <= max_json_bytes:
+        return text
+    suffix = " ...[truncated]"
+    suffix_bytes = len(suffix.encode("utf-8"))
+    if max_json_bytes - 2 <= suffix_bytes:
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if _json_str_bytes(text[:mid]) <= max_json_bytes:
+                lo = mid
+            else:
+                hi = mid - 1
+        return text[:lo]
+    limit_without_suffix = max_json_bytes - suffix_bytes
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _json_str_bytes(text[:mid]) <= limit_without_suffix:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo] + suffix
+
+
+def _bound_json_lines(
+    lines: list[str],
+    *,
+    max_items: int,
+    max_item_json_bytes: int,
+    max_total_json_bytes: int,
+    preserve_nonempty_marker: str | None = None,
+) -> list[str]:
+    """Bound list entries by item count and serialized UTF-8 JSON bytes."""
+    if not lines:
+        return []
+    if max_items <= 0 or max_total_json_bytes <= 16:
+        if preserve_nonempty_marker is not None:
+            return [_truncate_json_str(preserve_nonempty_marker, max(2, max_total_json_bytes))]
+        return []
+    candidates = lines[:max_items]
+    dropped_after_slice = max(0, len(lines) - len(candidates))
+    result: list[str] = []
+    # Account for JSON array brackets plus ~6 bytes/item for indent=2 formatting.
+    used = 8
+    marker_reserve = 64
+    for idx, line in enumerate(candidates):
+        remaining_after = (len(candidates) - idx - 1) + dropped_after_slice
+        reserve = marker_reserve if remaining_after > 0 else 0
+        avail = max_total_json_bytes - used - reserve - 6
+        if avail < 24:
+            omitted = (len(candidates) - idx) + dropped_after_slice
+            if not result:
+                if preserve_nonempty_marker is not None and max_total_json_bytes < 48:
+                    return [_truncate_json_str(preserve_nonempty_marker, max(2, max_total_json_bytes - 14))]
+                result.append(_truncate_json_str(line, max(2, max_total_json_bytes - 14)))
+            elif omitted > 0 and max_total_json_bytes - used - 6 >= 24:
+                result.append(
+                    _truncate_json_str(
+                        f"... ({omitted} more entries omitted)",
+                        max_total_json_bytes - used - 6,
+                    )
+                )
+            return result
+        bounded = _truncate_json_str(line, min(max_item_json_bytes, avail))
+        result.append(bounded)
+        used += _json_str_bytes(bounded) + 6
+    return result
+
+
+def _sidecar_size_upper_bound(
+    request: CaptureRequest,
+    receipt: dict[str, Any],
+    *,
+    raw_size: int = MAX_WORKSPACE_ARTIFACT_BYTES,
+) -> int:
+    """Compute an exact upper bound on canonical sidecar_raw bytes before sealing ws-<run_id>.md."""
+    locator = f"ws-{request.agent_run_id}.md"
+    provenance = {"instance": request.instance, "run_id": request.agent_run_id, "round": request.round_num}
+    zero_sha = "0" * 64
+    fake_handle = {
+        "schema_version": 1,
+        "kind": "ergora.artifact_handle",
+        "store": LocalReadOnlyArtifactStore.scheme,
+        "locator": locator,
+        "media_type": "text/markdown; charset=utf-8",
+        "format_hint": "markdown",
+        "provenance": provenance,
+        "derived_index": None,
+        "block_bytes": DEFAULT_ARTIFACT_BLOCK_BYTES,
+        "sealed_readonly": True,
+        "size_bytes": raw_size,
+        "sha256": zero_sha,
+        "block_table_sha256": zero_sha,
+    }
+    fake_artifact = {
+        **provenance,
+        "uri": f"workspace/{locator}",
+        "sha256": zero_sha,
+        "size": raw_size,
+        "handle": fake_handle,
+    }
+    full_receipt = {
+        **receipt,
+        "artifact_uri": fake_artifact["uri"],
+        "artifact_sha256": zero_sha,
+        "artifact_size": raw_size,
+    }
+    return len(canonical_json_bytes({"schema_version": 1, "receipt": full_receipt, "artifact": fake_artifact}) + b"\n")
+
+
+def _extract_embedded_receipt_from_head(head: bytes) -> dict[str, Any]:
+    start = head.find(_RECEIPT_FENCE_START_BYTES)
+    if start < 0:
+        raise ValueError("Sealed workspace artifact is missing its embedded receipt block")
+    body_start = start + len(_RECEIPT_FENCE_START_BYTES)
+    end = head.find(_RECEIPT_FENCE_END_BYTES, body_start)
+    if end < 0:
+        raise ValueError("Sealed workspace artifact embedded receipt block is truncated")
+    parsed = parse_json(
+        bytes(head[body_start:end]).decode("utf-8", errors="strict"),
+        "Embedded workspace receipt",
+        finite=True,
+        bounded=True,
+    )
+    if not isinstance(parsed, dict):
+        raise ValueError("Embedded workspace receipt must decode to a JSON object")
+    return parsed
+
+
+def _receipt_fits_budget(
+    request: CaptureRequest,
+    receipt: dict[str, Any],
+    *,
+    raw_size: int = MAX_WORKSPACE_ARTIFACT_BYTES,
+) -> bool:
+    if len(_format_capture_header(request, receipt).encode("utf-8")) > _MAX_RECEIPT_SIDECAR_BYTES:
+        return False
+    return _sidecar_size_upper_bound(request, receipt, raw_size=raw_size) <= _MAX_RECEIPT_SIDECAR_BYTES
+
+
+def _fit_receipt_to_budget(
+    request: CaptureRequest,
+    base_receipt: dict[str, Any],
+    *,
+    raw_git_errors: list[str],
+    raw_status_lines: list[str],
+    raw_round_commits: list[str],
+    raw_base_commits: list[str],
+    raw_round_stat: str,
+    raw_base_stat: str,
+    dropped: list[tuple[str, str, int, bool]],
+) -> tuple[dict[str, Any], list[str], list[dict[str, Any]]]:
+    """Bound receipt fields so both embedded Markdown header and sidecar stay <= _MAX_RECEIPT_SIDECAR_BYTES."""
+    for status_b, log_b, line_b, err_b, stat_b, path_b in _RECEIPT_BUDGET_TIERS:
+        candidate = dict(base_receipt)
+        candidate["git_errors"] = _bound_json_lines(
+            raw_git_errors, max_items=8, max_item_json_bytes=min(1024, line_b), max_total_json_bytes=err_b,
+        )
+        candidate["git_status_short"] = _bound_json_lines(
+            raw_status_lines,
+            max_items=64,
+            max_item_json_bytes=line_b,
+            max_total_json_bytes=status_b,
+            preserve_nonempty_marker="(dirty tree omitted: receipt budget)",
+        )
+        candidate["round_commits"] = _bound_json_lines(
+            raw_round_commits, max_items=32, max_item_json_bytes=line_b, max_total_json_bytes=log_b,
+        )
+        candidate["commits_since_baseline"] = _bound_json_lines(
+            raw_base_commits, max_items=64, max_item_json_bytes=line_b, max_total_json_bytes=log_b,
+        )
+        candidate["round_diff_stat"] = _truncate_json_str(raw_round_stat, stat_b)
+        candidate["baseline_diff_stat"] = _truncate_json_str(raw_base_stat, stat_b)
+        inventory_paths = [_truncate_json_str(rel, path_b) for rel, _, _, _ in dropped]
+        worst_inventory = [
+            {"path": path, "bytes": orig_size, "included": False, "truncated": False}
+            for path, (_, _, orig_size, _) in zip(inventory_paths, dropped, strict=True)
+        ]
+        if _receipt_fits_budget(request, {**candidate, "captured_evidence_files": worst_inventory}):
+            return candidate, inventory_paths, worst_inventory
+    raise ValueError("Workspace capture receipt exceeds maximum byte limit")
 
 
 def _verify_existing_sealed(root: Path, locator: str, expected: bytes, max_bytes: int) -> None:
@@ -673,12 +909,17 @@ def _register_workspace_capture(
     markdown: str,
     receipt: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    _validate_capture_request_identity(request)
     instance, run_id, round_num = request.instance, request.agent_run_id, request.round_num
-    if _RUN_ID_RE.fullmatch(run_id) is None:
-        raise ValueError(f"Invalid agent run ID for workspace artifact: {run_id!r}")
     raw = markdown.encode("utf-8")
     if len(raw) > MAX_WORKSPACE_ARTIFACT_BYTES:
         raise ValueError("Assembled workspace artifact exceeds maximum byte limit")
+    expected_embedded = {key: value for key, value in receipt.items() if key not in _SELF_REF_RECEIPT_KEYS}
+    embedded = _extract_embedded_receipt_from_head(raw[:_MAX_RECEIPT_SIDECAR_BYTES])
+    if embedded != expected_embedded:
+        raise ValueError("Assembled workspace artifact embedded receipt differs from capture receipt")
+    if _sidecar_size_upper_bound(request, expected_embedded, raw_size=len(raw)) > _MAX_RECEIPT_SIDECAR_BYTES:
+        raise ValueError("Workspace capture receipt sidecar exceeds maximum byte limit")
     staging = run_dir / "artifacts"
     _ensure_safe_dir(staging)
     root = staging / "workspace"
@@ -687,8 +928,10 @@ def _register_workspace_capture(
     sidecar = f"ws-{run_id}.receipt.json"
     with pinned_directory(root):
         target = root / locator
+        created_target = False
         try:
             write_atomic_bytes(target, raw, mode=0o400, exclusive=True)
+            created_target = True
         except FileExistsError:
             _verify_existing_sealed(root, locator, raw, MAX_WORKSPACE_ARTIFACT_BYTES)
         provenance = {"instance": instance, "run_id": run_id, "round": round_num}
@@ -715,11 +958,17 @@ def _register_workspace_capture(
             "artifact_size": artifact_entry["size"],
         }
         sidecar_raw = canonical_json_bytes({"schema_version": 1, "receipt": receipt, "artifact": artifact_entry}) + b"\n"
+        if len(sidecar_raw) > _MAX_RECEIPT_SIDECAR_BYTES:
+            if created_target:
+                with suppress(OSError):
+                    target.unlink(missing_ok=True)
+            raise ValueError("Workspace capture receipt sidecar exceeds maximum byte limit")
         try:
             _check_capture_controls(request.deadline, request.stop_requested)
         except (CaptureStoppedError, CaptureTimeoutError):
-            with suppress(OSError):
-                target.unlink(missing_ok=True)
+            if created_target:
+                with suppress(OSError):
+                    target.unlink(missing_ok=True)
             raise
         try:
             write_atomic_bytes(root / sidecar, sidecar_raw, mode=0o400, exclusive=True)
@@ -729,12 +978,13 @@ def _register_workspace_capture(
 
 
 def _format_capture_header(request: CaptureRequest, receipt: dict[str, Any]) -> str:
+    _validate_capture_request_identity(request)
     return "\n".join([
         f"# Host-Verified Workspace Evidence (Round {request.round_num}, {request.instance}, attempt {request.agent_run_id})",
         "",
         "## Workspace Receipt (Host-Captured)",
         "```json",
-        json.dumps(receipt, indent=2, ensure_ascii=False, sort_keys=True),
+        json.dumps(receipt, indent=2, ensure_ascii=False, sort_keys=True, allow_nan=False),
         "```",
     ])
 
@@ -1597,6 +1847,7 @@ def capture_round_evidence(
     request: CaptureRequest,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Capture host-verified git state, diffs, and dropped raw evidence as one sealed Task-MCP artifact."""
+    _validate_capture_request_identity(request)
     verified_identity = verify_workspace_identity(
         workspace,
         request.expected_identity,
@@ -1649,7 +1900,7 @@ def capture_round_evidence(
         request.evidence_drop_dir, expected_identity=request.expected_drop_identity, **git_kw,
     )
 
-    receipt: dict[str, Any] = {
+    base_receipt: dict[str, Any] = {
         "round": request.round_num,
         "instance": request.instance,
         "agent_run_id": request.agent_run_id,
@@ -1660,12 +1911,12 @@ def capture_round_evidence(
         "round_end_head": end_head,
         "git_status_ok": True,
         "git_observations_ok": not git_errors,
-        "git_errors": git_errors[:8],
-        "git_status_short": [line for line in status_short.splitlines() if line.strip()][:64],
-        "round_commits": [line for line in round_log.splitlines() if line.strip()][:32],
-        "commits_since_baseline": [line for line in base_log.splitlines() if line.strip()][:64],
-        "round_diff_stat": round_stat.strip()[:4096],
-        "baseline_diff_stat": base_stat.strip()[:4096],
+        "git_errors": [],
+        "git_status_short": [],
+        "round_commits": [],
+        "commits_since_baseline": [],
+        "round_diff_stat": "",
+        "baseline_diff_stat": "",
         "captured_evidence_files": [],
     }
     _check_capture_controls(request.deadline, request.stop_requested)
@@ -1673,13 +1924,20 @@ def capture_round_evidence(
         run_dir, resolved_ws, end_head, deadline=request.deadline, stop_requested=request.stop_requested,
     )
     if ws_repo_view is not None:
-        receipt["workspace_repo_view"] = ws_repo_view
+        base_receipt["workspace_repo_view"] = ws_repo_view
     elif ws_repo_skipped is not None:
-        receipt["workspace_repo_view_skipped"] = ws_repo_skipped
-    worst_inventory = [
-        {"path": rel, "bytes": orig_size, "included": False, "truncated": False}
-        for rel, _, orig_size, _ in dropped
-    ]
+        base_receipt["workspace_repo_view_skipped"] = ws_repo_skipped
+    receipt, inventory_paths, worst_inventory = _fit_receipt_to_budget(
+        request,
+        base_receipt,
+        raw_git_errors=git_errors,
+        raw_status_lines=[line for line in status_short.splitlines() if line.strip()],
+        raw_round_commits=[line for line in round_log.splitlines() if line.strip()],
+        raw_base_commits=[line for line in base_log.splitlines() if line.strip()],
+        raw_round_stat=round_stat.strip()[:4096],
+        raw_base_stat=base_stat.strip()[:4096],
+        dropped=dropped,
+    )
     header_reserve = (
         len(_format_capture_header(request, {**receipt, "captured_evidence_files": worst_inventory}).encode("utf-8"))
         + 1
@@ -1691,6 +1949,7 @@ def capture_round_evidence(
         round_diff=round_diff,
         base_diff=base_diff,
         dropped=dropped,
+        inventory_paths=inventory_paths,
     )
     receipt["captured_evidence_files"] = inventory
     markdown = _format_capture_header(request, receipt) + "".join(body_sections) + "\n"
@@ -1734,17 +1993,7 @@ def _verify_and_extract_embedded_receipt(root: Path, locator: str, expected_sha2
                 head.extend(chunk[: _MAX_RECEIPT_SIDECAR_BYTES - len(head)])
     if total != expected_size or hasher.hexdigest() != expected_sha256:
         raise ValueError("Sealed workspace artifact digest or size differs from verified handle")
-    start = head.find(_RECEIPT_FENCE_START_BYTES)
-    if start < 0:
-        raise ValueError("Sealed workspace artifact is missing its embedded receipt block")
-    body_start = start + len(_RECEIPT_FENCE_START_BYTES)
-    end = head.find(_RECEIPT_FENCE_END_BYTES, body_start)
-    if end < 0:
-        raise ValueError("Sealed workspace artifact embedded receipt block is truncated")
-    parsed = parse_json(bytes(head[body_start:end]).decode("utf-8", errors="strict"), "Embedded workspace receipt", finite=True, bounded=True)
-    if not isinstance(parsed, dict):
-        raise ValueError("Embedded workspace receipt must decode to a JSON object")
-    return parsed
+    return _extract_embedded_receipt_from_head(bytes(head))
 
 
 def load_verified_round_capture(

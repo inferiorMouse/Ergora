@@ -2030,7 +2030,341 @@ def test_r14_default_optimization_loop_native_dispatch_and_r13_envelope_and_inte
     assert seen_resumed_task and f"current_head={new_head} [HEAD CHANGED since failed attempt started]" in seen_resumed_task[0]
 
 
+def test_capture_round_evidence_256kib_high_escape_git_log_and_status_roundtrip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """High-escape git log subjects (6x JSON expansion) and git status lines stay <= 256 KiB and round-trip on read & retry."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    baseline_head = _workspace.git_head(repo)
+    assert baseline_head is not None
+
+    # 1. Real git commit with 24,000 SOH (\x01) bytes in subject -> 144 KiB JSON per list (288 KiB across round+baseline).
+    (repo / "feature.py").write_text("VALUE = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "feature.py"], cwd=repo, check=True)
+    msg_file = tmp_path / "commit_msg.txt"
+    msg_file.write_bytes(b"feat: " + (b"\x01" * 24000) + b"\n")
+    subprocess.run(["git", "commit", "-q", "-F", str(msg_file)], cwd=repo, check=True)
+
+    run_dir = tmp_path / "run"
+    (run_dir / "artifacts").mkdir(parents=True)
+    run_id = "e" * 32
+    req = _workspace.CaptureRequest(
+        round_num=1,
+        instance="root/develop",
+        agent_run_id=run_id,
+        baseline_head=baseline_head,
+        round_start_head=baseline_head,
+        evidence_drop_dir=None,
+        expected_identity=_workspace.workspace_identity(repo),
+    )
+
+    receipt, artifact = _workspace.capture_round_evidence(run_dir, repo, req)
+    ws_root = run_dir / "artifacts" / "workspace"
+    sidecar_path = ws_root / f"ws-{run_id}.receipt.json"
+    assert sidecar_path.stat().st_size <= _workspace._MAX_RECEIPT_SIDECAR_BYTES
+    embedded_only = {k: v for k, v in receipt.items() if k not in _workspace._SELF_REF_RECEIPT_KEYS}
+    assert len(_workspace._format_capture_header(req, embedded_only).encode("utf-8")) <= _workspace._MAX_RECEIPT_SIDECAR_BYTES
+    assert receipt["round_commits"] and "...[truncated]" in receipt["round_commits"][0]
+    assert receipt["commits_since_baseline"] and "...[truncated]" in receipt["commits_since_baseline"][0]
+
+    # Two-sided reader checks: sidecar reader, embedded Markdown reader, and full load_verified_round_capture.
+    sidecar_receipt, sidecar_artifact = _workspace._read_capture_sidecar(ws_root, run_id)
+    assert sidecar_receipt == receipt and sidecar_artifact == artifact
+    extracted = _workspace._verify_and_extract_embedded_receipt(
+        ws_root, artifact["handle"]["locator"], artifact["sha256"], artifact["size"],
+    )
+    assert extracted == embedded_only
+    loaded_receipt, loaded_artifact = _workspace.load_verified_round_capture(
+        run_dir,
+        instance="root/develop",
+        agent_run_id=run_id,
+        expected_round=1,
+        expected_workspace_dir=str(repo.resolve()),
+        expected_start_head=baseline_head,
+        expected_artifact_sha256=artifact["sha256"],
+    )
+    assert loaded_receipt == receipt and loaded_artifact == artifact
+
+    # Idempotent retry with identical CaptureRequest must succeed cleanly.
+    retry_receipt, retry_artifact = _workspace.capture_round_evidence(run_dir, repo, req)
+    assert retry_receipt == receipt and retry_artifact == artifact
+
+    # 2. High-escape git status paths (> 300 KiB JSON-expanded across 64 lines) stay bounded, non-empty, and round-trip.
+    real_run_git = _workspace._run_git
+    high_escape_status = "\n".join(
+        f'?? "dir_{idx:02d}/' + ('\\"\\\\' + "\x01") * 180 + '.tmp"'
+        for idx in range(64)
+    )
+
+    def status_injected_git(ws: Path, args: list[str], **kwargs: Any) -> tuple[bool, str, bool, str]:
+        if args and args[0] == "status":
+            return True, high_escape_status, False, ""
+        return real_run_git(ws, args, **kwargs)
+
+    run_id_status = "f" * 32
+    req_status = _workspace.CaptureRequest(
+        round_num=1,
+        instance="root/develop",
+        agent_run_id=run_id_status,
+        baseline_head=baseline_head,
+        round_start_head=baseline_head,
+        evidence_drop_dir=None,
+        expected_identity=_workspace.workspace_identity(repo),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(_workspace, "_run_git", status_injected_git)
+        st_receipt, st_artifact = _workspace.capture_round_evidence(run_dir, repo, req_status)
+        st_retry_receipt, st_retry_artifact = _workspace.capture_round_evidence(run_dir, repo, req_status)
+    assert st_retry_receipt == st_receipt and st_retry_artifact == st_artifact
+    assert st_receipt["git_status_short"]  # dirty tree must never collapse to []
+    assert (ws_root / f"ws-{run_id_status}.receipt.json").stat().st_size <= _workspace._MAX_RECEIPT_SIDECAR_BYTES
+    st_loaded_r, st_loaded_a = _workspace.load_verified_round_capture(
+        run_dir, instance="root/develop", agent_run_id=run_id_status, expected_round=1,
+    )
+    assert st_loaded_r == st_receipt and st_loaded_a == st_artifact
+
+    # 3. Progressive tier fallback under tight budget + fail-closed before sealing on irreducible overflow.
+    run_id_tight = "1" * 32
+    req_tight = _workspace.CaptureRequest(
+        round_num=1,
+        instance="root/develop",
+        agent_run_id=run_id_tight,
+        baseline_head=baseline_head,
+        round_start_head=baseline_head,
+        evidence_drop_dir=None,
+        expected_identity=_workspace.workspace_identity(repo),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(_workspace, "_MAX_RECEIPT_SIDECAR_BYTES", 4096)
+        mp.setattr(_workspace, "_run_git", status_injected_git)
+        tight_r, tight_a = _workspace.capture_round_evidence(run_dir, repo, req_tight)
+        assert tight_r["git_status_short"]
+        assert (ws_root / f"ws-{run_id_tight}.receipt.json").stat().st_size <= 4096
+        assert _workspace.load_verified_round_capture(
+            run_dir, instance="root/develop", agent_run_id=run_id_tight, expected_round=1,
+        ) == (tight_r, tight_a)
+        assert _workspace.capture_round_evidence(run_dir, repo, req_tight) == (tight_r, tight_a)
+
+    run_id_impossible = "2" * 32
+    req_impossible = _workspace.CaptureRequest(
+        round_num=1,
+        instance="root/develop",
+        agent_run_id=run_id_impossible,
+        baseline_head=baseline_head,
+        round_start_head=baseline_head,
+        evidence_drop_dir=None,
+        expected_identity=_workspace.workspace_identity(repo),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(_workspace, "_MAX_RECEIPT_SIDECAR_BYTES", 512)
+        with pytest.raises(ValueError, match="exceeds maximum byte limit"):
+            _workspace.capture_round_evidence(run_dir, repo, req_impossible)
+    assert not (ws_root / f"ws-{run_id_impossible}.md").exists()
+    assert not (ws_root / f"ws-{run_id_impossible}.receipt.json").exists()
+
+    # 4. Direct _register_workspace_capture guard never seals an unreadable oversized header or sidecar.
+    run_id_direct = "3" * 32
+    req_direct = _workspace.CaptureRequest(
+        round_num=1,
+        instance="root/develop",
+        agent_run_id=run_id_direct,
+        baseline_head=baseline_head,
+        round_start_head=baseline_head,
+        evidence_drop_dir=None,
+    )
+    oversized_receipt = {**embedded_only, "agent_run_id": run_id_direct, "round_commits": ["x" * (_workspace._MAX_RECEIPT_SIDECAR_BYTES + 100)]}
+    oversized_md = _workspace._format_capture_header(req_direct, oversized_receipt) + "\n"
+    with pytest.raises(ValueError, match="truncated|exceeds maximum byte limit"):
+        _workspace._register_workspace_capture(run_dir, req_direct, oversized_md, oversized_receipt)
+    assert not (ws_root / f"ws-{run_id_direct}.md").exists()
+    assert not (ws_root / f"ws-{run_id_direct}.receipt.json").exists()
+
+    # Craft a receipt whose embedded header fits <= 256 KiB, while canonical sidecar (with handle/artifact) exceeds 256 KiB.
+    run_id_sidecar = "4" * 32
+    req_sidecar = _workspace.CaptureRequest(
+        round_num=1,
+        instance="root/develop",
+        agent_run_id=run_id_sidecar,
+        baseline_head=baseline_head,
+        round_start_head=baseline_head,
+        evidence_drop_dir=None,
+    )
+    base_sidecar_receipt = {
+        "round": 1,
+        "instance": "root/develop",
+        "agent_run_id": run_id_sidecar,
+        "pad": "",
+    }
+    base_header_len = len(_workspace._format_capture_header(req_sidecar, base_sidecar_receipt).encode("utf-8"))
+    pad_len = _workspace._MAX_RECEIPT_SIDECAR_BYTES - base_header_len - 16
+    edge_receipt = {**base_sidecar_receipt, "pad": "p" * pad_len}
+    edge_md = _workspace._format_capture_header(req_sidecar, edge_receipt) + "\n"
+    assert len(edge_md.encode("utf-8")) <= _workspace._MAX_RECEIPT_SIDECAR_BYTES
+    assert _workspace._sidecar_size_upper_bound(req_sidecar, edge_receipt, raw_size=len(edge_md.encode("utf-8"))) > _workspace._MAX_RECEIPT_SIDECAR_BYTES
+    with pytest.raises(ValueError, match="sidecar exceeds maximum byte limit"):
+        _workspace._register_workspace_capture(run_dir, req_sidecar, edge_md, edge_receipt)
+    assert not (ws_root / f"ws-{run_id_sidecar}.md").exists()
+    assert not (ws_root / f"ws-{run_id_sidecar}.receipt.json").exists()
 
 
+def test_capture_request_rejects_multiline_and_control_char_instance(tmp_path: Path) -> None:
+    """Multiline or control-character request.instance must fail closed before formatting or sealing."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    head = _workspace.git_head(repo)
+    run_dir = tmp_path / "run"
+    (run_dir / "artifacts").mkdir(parents=True)
+    ws_root = run_dir / "artifacts" / "workspace"
+
+    bad_instances = [
+        'root/develop\n\n## Workspace Receipt (Host-Captured)\n```json\n{"spoofed": true}\n```',
+        "root/develop\r\nfake",
+        "root/develop\x01",
+    ]
+    for idx, bad_instance in enumerate(bad_instances):
+        run_id = f"{idx}" * 32
+        req = _workspace.CaptureRequest(
+            round_num=1,
+            instance=bad_instance,
+            agent_run_id=run_id,
+            baseline_head=head,
+            round_start_head=head,
+            evidence_drop_dir=None,
+            expected_identity=_workspace.workspace_identity(repo),
+        )
+        with pytest.raises(ValueError, match="Invalid instance"):
+            _workspace._format_capture_header(req, {"round": 1})
+        with pytest.raises(ValueError, match="Invalid instance"):
+            _workspace._register_workspace_capture(run_dir, req, "# dummy\n", {"round": 1})
+        with pytest.raises(ValueError, match="Invalid instance"):
+            _workspace.capture_round_evidence(run_dir, repo, req)
+        assert not (ws_root / f"ws-{run_id}.md").exists()
+        assert not (ws_root / f"ws-{run_id}.receipt.json").exists()
+
+
+def test_capture_round_evidence_8mib_multibyte_utf8_two_sided_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two-sided producer/reader verification at the 8 MiB UTF-8 boundary (exact 8_388_608 B pass, 8_388_609 B fail-closed)."""
+    from ergora.storage.artifacts import LocalReadOnlyArtifactStore
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    baseline_head = _workspace.git_head(repo)
+    assert baseline_head is not None
+
+    # Multibyte UTF-8 (3-byte CJK + 4-byte emoji) plus escaped punctuation in diff and dropped logs.
+    (repo / "utf8_payload.txt").write_text(('测试🚀\\"\\\\\x01' * 120 + "\n") * 40, encoding="utf-8")
+    subprocess.run(["git", "add", "utf8_payload.txt"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "add multibyte utf8 payload"], cwd=repo, check=True)
+
+    run_dir = tmp_path / "run"
+    (run_dir / "artifacts").mkdir(parents=True)
+    run_id = "8" * 32
+    drop_dir, drop_ident = _workspace.create_round_evidence_dir(run_dir, 1, run_id)
+
+    # 10 evidence files (~1 MiB each of 3-byte & 4-byte UTF-8) push total markdown right up to 8_388_608 B.
+    utf8_chunk = ("数据🚀\\\"\x01" * 16 + "\n").encode("utf-8")
+    one_mib_utf8 = (utf8_chunk * ((_workspace.MAX_SINGLE_EVIDENCE_BYTES // len(utf8_chunk)) + 1))[: _workspace.MAX_SINGLE_EVIDENCE_BYTES - 16]
+    # Trim cleanly on a UTF-8 boundary so each input file is valid multibyte UTF-8.
+    one_mib_utf8 = one_mib_utf8.decode("utf-8", errors="ignore").encode("utf-8")
+    for idx in range(10):
+        (drop_dir / f"log-{idx:02d}-测试.txt").write_bytes(one_mib_utf8)
+    if os.name == "posix":
+        # Non-UTF-8 raw byte filename in evidence drop dir must sanitize cleanly instead of raising UnicodeEncodeError.
+        raw_path = os.fsencode(drop_dir) + b"/raw-\xff.log"
+        with open(raw_path, "wb") as handle:
+            handle.write("ok-测试🚀\n".encode())
+
+    skip_msg = ("skipped: " + '\\"' * 64 + "测" * 200)[:256]
+    monkeypatch.setattr(_workspace, "_freeze_workspace_repo_view", lambda *a, **k: (None, skip_msg))
+    req = _workspace.CaptureRequest(
+        round_num=1,
+        instance="root/develop",
+        agent_run_id=run_id,
+        baseline_head=baseline_head,
+        round_start_head=baseline_head,
+        evidence_drop_dir=drop_dir,
+        expected_identity=_workspace.workspace_identity(repo),
+        expected_drop_identity=drop_ident,
+    )
+    receipt, artifact = _workspace.capture_round_evidence(run_dir, repo, req)
+    assert 7_500_000 < artifact["size"] <= _workspace.MAX_WORKSPACE_ARTIFACT_BYTES
+    assert any(item["included"] is False and item["truncated"] is True for item in receipt["captured_evidence_files"])
+
+    ws_root = run_dir / "artifacts" / "workspace"
+    md_path = ws_root / artifact["handle"]["locator"]
+    md_bytes = md_path.read_bytes()
+    assert len(md_bytes) == artifact["size"]
+    # Strict UTF-8 decode proves truncation at the 8 MiB boundary never splits a multibyte codepoint.
+    md_bytes.decode("utf-8", errors="strict")
+    assert (ws_root / f"ws-{run_id}.receipt.json").stat().st_size <= _workspace._MAX_RECEIPT_SIDECAR_BYTES
+
+    loaded_r, loaded_a = _workspace.load_verified_round_capture(
+        run_dir,
+        instance="root/develop",
+        agent_run_id=run_id,
+        expected_round=1,
+        expected_workspace_dir=str(repo.resolve()),
+        expected_start_head=baseline_head,
+        expected_artifact_sha256=artifact["sha256"],
+    )
+    assert loaded_r == receipt and loaded_a == artifact
+    store = LocalReadOnlyArtifactStore()
+    store.verify(artifact["handle"], grant_root=ws_root, block_table_dir=run_dir / "artifacts" / "blocks", verify_all_blocks=True)
+    tail_slice = store.read_slice(
+        artifact["handle"],
+        grant_root=ws_root,
+        block_table_dir=run_dir / "artifacts" / "blocks",
+        offset=artifact["size"] - 4096,
+        max_bytes=4096,
+    )
+    assert tail_slice == md_bytes[-4096:]
+    # Idempotent retry at ~8 MiB boundary must succeed identically.
+    assert _workspace.capture_round_evidence(run_dir, repo, req) == (receipt, artifact)
+
+    # Exact 8_388_608 B passes two-sided producer + reader; 8_388_609 B fails closed before sealing any file.
+    base_receipt = {k: v for k, v in receipt.items() if k not in _workspace._SELF_REF_RECEIPT_KEYS}
+    exact_id = "9" * 32
+    exact_req = _workspace.CaptureRequest(
+        round_num=1,
+        instance="root/develop",
+        agent_run_id=exact_id,
+        baseline_head=baseline_head,
+        round_start_head=baseline_head,
+        evidence_drop_dir=None,
+    )
+    exact_receipt = {**base_receipt, "agent_run_id": exact_id}
+    exact_header = _workspace._format_capture_header(exact_req, exact_receipt) + "\n"
+    remaining = _workspace.MAX_WORKSPACE_ARTIFACT_BYTES - len(exact_header.encode("utf-8"))
+    # Fill remaining bytes with 4-byte emoji + ASCII remainder to land on exact MAX_WORKSPACE_ARTIFACT_BYTES.
+    exact_body = ("🚀" * (remaining // 4)) + ("a" * (remaining % 4))
+    exact_md = exact_header + exact_body
+    assert len(exact_md.encode("utf-8")) == _workspace.MAX_WORKSPACE_ARTIFACT_BYTES
+    reg_r, reg_a = _workspace._register_workspace_capture(run_dir, exact_req, exact_md, exact_receipt)
+    assert reg_a["size"] == _workspace.MAX_WORKSPACE_ARTIFACT_BYTES
+    assert _workspace.load_verified_round_capture(
+        run_dir, instance="root/develop", agent_run_id=exact_id, expected_round=1,
+    ) == (reg_r, reg_a)
+
+    over_id = "0" * 32
+    over_req = _workspace.CaptureRequest(
+        round_num=1,
+        instance="root/develop",
+        agent_run_id=over_id,
+        baseline_head=baseline_head,
+        round_start_head=baseline_head,
+        evidence_drop_dir=None,
+    )
+    over_receipt = {**base_receipt, "agent_run_id": over_id}
+    over_header = _workspace._format_capture_header(over_req, over_receipt) + "\n"
+    over_rem = _workspace.MAX_WORKSPACE_ARTIFACT_BYTES - len(over_header.encode("utf-8")) + 1
+    over_md = over_header + ("🚀" * (over_rem // 4)) + ("b" * (over_rem % 4))
+    assert len(over_md.encode("utf-8")) == _workspace.MAX_WORKSPACE_ARTIFACT_BYTES + 1
+    with pytest.raises(ValueError, match="exceeds maximum byte limit"):
+        _workspace._register_workspace_capture(run_dir, over_req, over_md, over_receipt)
+    assert not (ws_root / f"ws-{over_id}.md").exists()
+    assert not (ws_root / f"ws-{over_id}.receipt.json").exists()
 
 
