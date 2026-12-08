@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-dev-reviewer",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Independently audit a Stage-2 development commit against host-captured diffs, HEAD-stamped verification logs, untouched-file peer grep, and failure-path invariants.",
   "roles": [
     "reviewer"
@@ -27,7 +27,7 @@
       "id": "ergora-dev-reviewer-skill",
       "kind": "skill",
       "path": "skills/ergora-dev-reviewer",
-      "digest": "00ac7728332cd6f21de2383c8ab1d06e2e24d5ab9110d83c6245e7a16e325452"
+      "digest": "64e3289b224bdeee0e915ebd739f10aacdad041a3e39fa7a045f4d9f530cd5f8"
     }
   ],
   "invocation_minimum": {

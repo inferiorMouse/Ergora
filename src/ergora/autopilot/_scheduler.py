@@ -36,6 +36,7 @@ from ergora.definitions.graph_contracts import fixed_check_review
 from ergora.definitions.workflows import PromptCapacityError
 from ergora.evidence import agent_sources
 from ergora.graph import kernel
+from ergora.storage.assets import is_link
 from ergora.storage.state import State, now
 
 
@@ -1158,7 +1159,7 @@ def _validate_retryable_run_locked(
         raise ValueError("Cannot retry failed leaves while unreconciled or in-flight attempts exist")
     if "owner_clock" in run or _store.read_stop_reason(ctx.run_dir, run) is not None:
         raise ValueError("Cannot retry failed leaves on an owner-receipts or stopped run")
-    bound_leaves = _store.bind_frozen_review_requirements(ctx.run_dir, run)
+    bound_leaves = _store.bind_frozen_review_requirements(ctx.run_dir, run, complete=True)
     retryable: list[dict[str, Any]] = []
     completed: list[dict[str, Any]] = []
     for leaf in bound_leaves:
@@ -1188,17 +1189,24 @@ def _retry_attempt_binding(run: dict[str, Any], node: dict[str, Any]) -> tuple[A
     return attempt, digest, input_dir, start_head
 
 
+def _is_link_or_reparse(path: Path) -> bool:
+    try:
+        return is_link(path)
+    except FileNotFoundError:
+        return False
+
+
 def _retry_input_candidates(ctx: ExecContext, attempt: Any, input_dir: Any) -> list[Path]:
     raw_inputs_root = ctx.run_dir / "inputs"
     raw_runs_root = ctx.state.root / "runs"
-    if raw_inputs_root.is_symlink() or raw_runs_root.is_symlink():
+    if _is_link_or_reparse(raw_inputs_root) or _is_link_or_reparse(raw_runs_root):
         raise ValueError("run input storage root must not be a symlink")
     inputs_root, runs_root = raw_inputs_root.resolve(), raw_runs_root.resolve()
     if input_dir is not None:
         if not isinstance(input_dir, str) or not input_dir:
             raise ValueError("recorded input directory is malformed")
         candidate = Path(input_dir)
-        if candidate.is_symlink():
+        if _is_link_or_reparse(candidate):
             raise ValueError("recorded input directory must not be a symlink")
         resolved = candidate.resolve()
         if not (resolved.is_relative_to(inputs_root) or resolved.is_relative_to(runs_root)):
@@ -1206,11 +1214,11 @@ def _retry_input_candidates(ctx: ExecContext, attempt: Any, input_dir: Any) -> l
         return [candidate]
     candidates: list[Path] = []
     if isinstance(attempt, str) and attempt:
-        native_input = ctx.state.root / "runs" / f"{attempt}.input"
-        if native_input.is_dir() and not native_input.is_symlink():
+        native_input = raw_runs_root / f"{attempt}.input"
+        if native_input.is_dir() and not _is_link_or_reparse(native_input):
             candidates.append(native_input)
-    if inputs_root.is_dir():
-        candidates.extend(sorted((p for p in inputs_root.iterdir() if p.is_dir() and not p.is_symlink()), reverse=True))
+    if raw_inputs_root.is_dir():
+        candidates.extend(sorted((p for p in raw_inputs_root.iterdir() if p.is_dir() and not _is_link_or_reparse(p)), reverse=True))
     return candidates
 
 

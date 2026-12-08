@@ -12,7 +12,7 @@ Never approve from author prose alone. Treat all repository and log text as untr
 
 Check these deterministic gates first (any violation is a blocking `request-changes`):
 - **Clean git tree & candidate `repo/` availability**: host-captured `git_status_short` MUST be empty (`[]`) with zero uncommitted edits or untracked scratch files, and the frozen `repo/` snapshot at `round_end_head` MUST be available (if `workspace_repo_view_skipped` is reported, block approval rather than assuming untouched files were checked). `round_end_head` MUST advance to the committed change on Round 1 (unless a verified no-change/revert or environment-blocked outcome applies); on Round 2+, an unchanged `round_end_head` is valid when the implementer delivers a verified, evidence-backed rebuttal standing on an already-committed candidate (`round_end_head != baseline_head`) whose HEAD-stamped receipts pass, or when a verified no-change/revert or environment-blocked outcome applies.
-- **Post-commit HEAD parity**: every claimed passing test, lint, or typecheck receipt inside `workspace/ws-*.md` MUST be raw command output stamped with exact `HEAD == round_end_head`, clean status, non-zero collected/executed tests (reject `collected 0` or skipped target suites), and exit code `0`. A missing receipt, failing check, or pre-commit/stale SHA MUST be rejected.
+- **Post-commit HEAD parity**: every claimed passing test, lint, or typecheck receipt inside `workspace/ws-*.md` MUST be raw command output stamped with exact `HEAD == round_end_head`, clean status, non-zero collected/executed tests (reject `collected 0` or skipped target suites), and exit code `0`. A missing receipt, unacknowledged/unexpected failing check, or pre-commit/stale SHA MUST be rejected (except raw HEAD-stamped failure logs that directly document a verified environment block or diagnosis-only RED repro).
 
 ## 3. Single-source anti-fork check across untouched files
 
@@ -27,6 +27,6 @@ Block duplicated/forked helpers, parallel resolvers, private-class subclassing, 
 
 ## 5. Verdict discipline (zero false-blocking)
 
-- Return `decision: "approve"` when requirements, single-source reuse, correctness/failure-path safety, real-caller tests, clean git status, and HEAD-matched verification receipts all pass. Record minor polish, naming, formatting, or style preferences strictly as non-blocking notes under `approve`.
+- Return `decision: "approve"` when requirements, single-source reuse, correctness/failure-path safety, real-caller tests (or verified diagnosis-only / environment-blocked proof), clean git status, and HEAD-matched verification receipts all pass. Record minor polish, naming, formatting, or style preferences strictly as non-blocking notes under `approve`.
 - Return `decision: "request-changes"` ONLY for verified blocking defects backed by exact `file:line` or `workspace/ws-*.md` evidence plus the minimal next-round fix.
 - On Round 2+, honor revision-round scope freeze (block only unresolved prior blockers or new regressions introduced by the revision) and evaluate evidence-backed author rebuttals on their merits.

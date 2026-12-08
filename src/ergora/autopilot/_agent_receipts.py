@@ -124,30 +124,51 @@ def requires_mcp_receipt(run: dict, leaf: dict) -> bool:
             or requires_candidate_repo_view(run, leaf))
 
 
-def extended_wall_grant(run: dict[str, Any]) -> int | None:
+_MAX_WORKFLOW_DEFAULT_LEAF_TIMEOUT = 4200
+
+
+def _leaf_extended_default_timeout(run: dict[str, Any], leaf: dict[str, Any]) -> int | None:
+    budget = run["config"]["budget"]
+    effective_wall = budget.get("wall_seconds")
+    if type(effective_wall) is not int or effective_wall <= 3600:
+        return None
+    resolved = (run.get("admission") or {}).get("resolved_timeouts")
+    cap = min(effective_wall, _MAX_WORKFLOW_DEFAULT_LEAF_TIMEOUT)
+    if resolved is not None:
+        if not isinstance(resolved, dict):
+            return None
+        policy = resolved.get(leaf["path"])
+        entry = policy.get("leaf_timeout_seconds") if isinstance(policy, dict) else None
+        if not isinstance(entry, dict):
+            return None
+        value, source = entry.get("value"), entry.get("source")
+        if type(value) is int and 3600 < value <= cap and isinstance(source, str) and source.startswith("workflow_defaults["):
+            return value
+        return None
+    value = budget.get("leaf_timeout_seconds")
+    return value if type(value) is int and 3600 < value <= cap else None
+
+
+def extended_wall_grant(run: dict[str, Any], leaf: dict[str, Any] | None = None) -> int | None:
     budget = run["config"]["budget"]
     wall = profiles.declared_budget(budget).get("wall_seconds")
     if wall is not None and wall > 3600:
         return wall
-    resolved = (run.get("admission") or {}).get("resolved_timeouts") or {}
-    if any(
-        isinstance(policy, dict)
-        and isinstance((entry := policy.get("leaf_timeout_seconds")), dict)
-        and type(entry.get("value")) is int
-        and entry["value"] > 3600
-        for policy in resolved.values()
-    ):
-        effective_wall = budget.get("wall_seconds")
-        if type(effective_wall) is int and effective_wall > 3600:
-            return effective_wall
-    return None
+    if leaf is not None:
+        return _leaf_extended_default_timeout(run, leaf)
+    grants = [
+        grant
+        for item in run.get("leaves", ())
+        if isinstance(item, dict) and (grant := _leaf_extended_default_timeout(run, item)) is not None
+    ]
+    return max(grants) if grants else None
 
 
 def requires_leaf_envelope(run: dict[str, Any], leaf: dict[str, Any]) -> bool:
     return (
         "owner_clock" in run
         or requires_mcp_receipt(run, leaf)
-        or extended_wall_grant(run) is not None
+        or extended_wall_grant(run, leaf) is not None
     )
 
 

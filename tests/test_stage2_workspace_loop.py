@@ -1713,6 +1713,18 @@ def test_stage2_workspace_retry_failed_preserves_wip_and_completed_writer(tmp_pa
     with pytest.raises(ValueError, match="permissions"):
         _store.bind_frozen_review_requirements(run_dir_b, omitted_perms_run)
 
+    # Codex R15 P1 #3: Omitting a completed writer row from cached run["leaves"] must fail retry preflight before mutating state.
+    _, state_doc_b = _store.load_run_state(state_b, failed_b["run_id"])
+    orig_leaves_b = list(state_doc_b["leaves"])
+    state_doc_b["leaves"] = [leaf for leaf in orig_leaves_b if leaf["path"] != "root/develop"]
+    with _store.state_lock(run_dir_b):
+        _store.save_run_state(run_dir_b, state_doc_b)
+    with pytest.raises(ValueError, match="frozen manifest selection"):
+        engine.retry_failed_run(state_b, failed_b["run_id"], leaf_runner=reviewer_timeout_once)
+    state_doc_b["leaves"] = orig_leaves_b
+    with _store.state_lock(run_dir_b):
+        _store.save_run_state(run_dir_b, state_doc_b)
+
     resumed_b = engine.retry_failed_run(state_b, failed_b["run_id"], leaf_runner=reviewer_timeout_once)
     assert resumed_b["status"] == "completed" and resumed_b["round"] == 1
     assert calls_b == {"root/develop": 1, "root/review": 2}
@@ -1876,14 +1888,43 @@ def test_r14_default_optimization_loop_native_dispatch_and_r13_envelope_and_inte
     assert admitted["config"]["budget"]["leaf_timeout_seconds"] == 4200
     assert "wall_seconds" in admitted["config"]["budget"]["defaulted_fields"]
     assert "leaf_timeout_seconds" in admitted["config"]["budget"]["defaulted_fields"]
-    assert _agent_receipts.extended_wall_grant(admitted) == 14_400
+    assert _agent_receipts.extended_wall_grant(admitted, admitted["leaves"][0]) == 4200
     completed = engine.advance_run(State(state_opt.root), admitted["run_id"])
     assert completed["node_states"]["root/execute"]["status"] == "completed", completed.get("stop_reason")
     assert completed["node_states"]["root/review"]["status"] == "completed", completed.get("stop_reason")
     exec_native = runs.inspect_run(State(state_opt.root), "opt-demo", completed["node_states"]["root/execute"]["last_run_id"])["run"]
-    assert exec_native["status"] == "succeeded" and exec_native["max_timeout_seconds"] == 14_400
+    assert exec_native["status"] == "succeeded" and exec_native["max_timeout_seconds"] == 4200
 
-    # 2. Codex R14 P1 #2: Both envelope-free (pre-R13) and envelope-present (R13) workspace writers pass read_bound_leaf_task.
+    # Codex R15 P1 #1 & #2: Per-leaf extended wall grants never leak from siblings, and incomplete timeout policies fail closed.
+    from ergora.autopilot import _dispatch
+
+    admitted_split = engine.start_run(
+        state_opt,
+        raw_config={
+            "project": "opt-demo",
+            "workflow": "training-optimization-loop",
+            "workspace_dir": str(repo_opt),
+            "goal": "Per-leaf grant isolation when execute is overridden below 3600s",
+            "auto_accept": True,
+            "routing": {"node_overrides": {"root/execute": {"leaf_timeout_seconds": 2400}}},
+        },
+        options=engine.StartOptions(auto_advance=False),
+    )
+    exec_leaf, rev_leaf = admitted_split["leaves"][0], admitted_split["leaves"][1]
+    assert _agent_receipts.extended_wall_grant(admitted_split, exec_leaf) is None
+    assert _agent_receipts.requires_leaf_envelope(admitted_split, exec_leaf) is False
+    assert _agent_receipts.extended_wall_grant(admitted_split, rev_leaf) == 4200
+    incomplete_policy = json.loads(json.dumps(admitted_split))
+    incomplete_policy["admission"]["resolved_timeouts"]["root/execute"].pop("leaf_timeout_seconds")
+    with pytest.raises(ValueError, match="incomplete"):
+        _dispatch._frozen_timeout_policy(incomplete_policy, "root/execute")
+    assert _agent_receipts.extended_wall_grant(incomplete_policy, exec_leaf) is None
+    missing_row = json.loads(json.dumps(admitted_split))
+    missing_row["admission"]["resolved_timeouts"].pop("root/execute")
+    with pytest.raises(ValueError, match="missing its frozen timeout policy"):
+        _dispatch._frozen_timeout_policy(missing_row, "root/execute")
+
+    # 2. Codex R14 P1 #2 + R15 P2 #3: Authentic on-disk envelope-free (pre-R13) and envelope-present (R13) writers pass replay.
     state_env = State(tmp_path / "home-env")
     repo_env = tmp_path / "repo-env"
     _init_git_repo(repo_env)
@@ -1911,14 +1952,32 @@ def test_r14_default_optimization_loop_native_dispatch_and_r13_envelope_and_inte
     prepared = workflow_definitions.inspect_input(seen_input_dirs[0], material=True)
     assert prepared.get("leaf_envelope") is None
     _agent_receipts.read_bound_leaf_task(prepared, failed_env, dev_leaf, 1, run_dir_env)
-    with_r13_env = {
-        **prepared,
-        "leaf_envelope": {"parent_run_id": failed_env["run_id"], "instance": dev_leaf["path"], "dispatch_round": 1},
-    }
-    _agent_receipts.read_bound_leaf_task(with_r13_env, failed_env, dev_leaf, 1, run_dir_env)
+    checked_manifest = workflow_definitions.inspect_manifest(run_dir_env / "manifest", material=True)
+    raw_task_bytes = (Path(prepared["path"]) / "task.txt").read_bytes()
+    r13_input_dir = tmp_path / "r13-serialized-input"
+    workflow_definitions._stage_manifest_input(
+        checked_manifest,
+        dev_leaf["path"],
+        raw_task_bytes,
+        r13_input_dir,
+        prepared["request"]["max_prompt_bytes"],
+        manifest_digest=failed_env["manifest_digest"],
+        inventory_root=None,
+        leaf_envelope={
+            "parent_run_id": failed_env["run_id"],
+            "instance": dev_leaf["path"],
+            "dispatch_round": 1,
+            "inputs_extra": failed_env["initial_context"]["extra"],
+            "upstream": [],
+        },
+        shared_task_bytes=prepared["request"].get("shared_task_bytes"),
+    )
+    inspected_r13 = workflow_definitions.inspect_input(r13_input_dir, material=True)
+    assert isinstance(inspected_r13.get("leaf_envelope"), dict)
+    _agent_receipts.read_bound_leaf_task(inspected_r13, failed_env, dev_leaf, 1, run_dir_env)
     with pytest.raises(_agent_receipts.ReceiptVerificationError):
         _agent_receipts.read_bound_leaf_task(
-            {**prepared, "leaf_envelope": {"parent_run_id": "other-run", "instance": dev_leaf["path"], "dispatch_round": 1}},
+            {**inspected_r13, "leaf_envelope": {**inspected_r13["leaf_envelope"], "parent_run_id": "other-run"}},
             failed_env, dev_leaf, 1, run_dir_env,
         )
 

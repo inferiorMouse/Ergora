@@ -1683,6 +1683,7 @@ def _compile_leaf_tasks(
         seed = benchmark.read_round(ctx.run_dir, run, 1)
         run["loop_feedback"].update(benchmark.seed_reference(rule, seed))
     for leaf in leaves:
+        _frozen_timeout_policy(run, leaf["path"])
         attempt_id = uuid.uuid4().hex
         if "capability" in leaf:
             for path in leaf["depends_on"]:
@@ -1802,10 +1803,38 @@ def _seal_completed_dependencies(run: dict[str, Any], leaf: dict[str, Any]) -> N
             )
 
 
+def _validate_frozen_timeout_entry(path: str, field: str, entry: Any, *, declared_wall: int | None) -> None:
+    if not isinstance(entry, dict) or "value" not in entry or not isinstance(entry.get("source"), str):
+        raise ValueError(f"Autopilot leaf {path} frozen timeout policy is incomplete ({field})")
+    value, source = entry["value"], entry["source"]
+    if field == "leaf_timeout_seconds":
+        if value is None:
+            return
+        if type(value) is not int or value < 1:
+            raise ValueError(f"Autopilot leaf {path} frozen {field} is invalid")
+    elif type(value) is not int or value < 1:
+        raise ValueError(f"Autopilot leaf {path} frozen {field} is invalid")
+    ceiling = max(
+        3600,
+        declared_wall if type(declared_wall) is int else 0,
+        _agent_receipts._MAX_WORKFLOW_DEFAULT_LEAF_TIMEOUT
+        if field == "leaf_timeout_seconds" and source.startswith("workflow_defaults[")
+        else 0,
+    )
+    if value > ceiling:
+        raise ValueError(f"Autopilot leaf {path} frozen {field} exceeds authorized ceiling ({ceiling})")
+
+
 def _frozen_timeout_policy(run: dict, path: str) -> dict:
     resolved = run.get("admission", {}).get("resolved_timeouts")
     if resolved is not None:
-        return resolved[path]
+        if not isinstance(resolved, dict) or path not in resolved or not isinstance(resolved[path], dict):
+            raise ValueError(f"Autopilot leaf {path} is missing its frozen timeout policy")
+        policy = resolved[path]
+        declared_wall = profiles.declared_budget(run["config"]["budget"]).get("wall_seconds")
+        for field in profiles.TIMEOUT_FIELDS:
+            _validate_frozen_timeout_entry(path, field, policy.get(field), declared_wall=declared_wall)
+        return policy
     # Existing runs retain their recorded run-wide policy.
     budget = run["config"]["budget"]
     return {k: {"value": budget.get(k), "source": f"budget.{k}"} for k in profiles.TIMEOUT_FIELDS}
@@ -1914,7 +1943,7 @@ def _dispatch_ticket(
         external_artifacts=external, repo_view=repo, grant_sha256=grant,
         max_timeout_seconds=(
             profiles.declared_budget(run["config"]["budget"]).get("wall_seconds")
-            or _agent_receipts.extended_wall_grant(run)
+            or _agent_receipts.extended_wall_grant(run, leaf)
         ),
         leaf=leaf,
         agent_run_id=entry["agent_run_id"],
