@@ -20,6 +20,7 @@ from ergora.autopilot import (
     _receipts,
     _scheduler,
     _store,
+    _workspace,
     engine,
     profiles,
     specialist_selection,
@@ -475,6 +476,49 @@ def _verify_evidence_trust_for_handoff(
     return recomputed_trust
 
 
+def _recompute_handoff_acceptance_verdict(
+    run_dir: Path, run: dict[str, Any], expected_acc: dict[str, Any], safe_run_id: str,
+) -> bool:
+    """Independently reopen every workspace producer capture to recompute acceptance_command verdict."""
+    cfg = run.get("config") or {}
+    producers = [
+        leaf for leaf in (run.get("leaves") or ())
+        if isinstance(leaf, dict) and _workspace.workspace_authorized(cfg, leaf)
+    ]
+    if not producers:
+        raise ValueError(f"Autopilot run {safe_run_id} has acceptance_command without any workspace producer leaf")
+    all_passed = True
+    for leaf in producers:
+        verified = _store.verify_completed_workspace_leaf(run_dir, run, leaf)
+        receipt = verified[0] if verified is not None else None
+        acc = receipt.get("acceptance_check") if isinstance(receipt, dict) else None
+        end_head = receipt.get("round_end_head") if isinstance(receipt, dict) else None
+        if (
+            not isinstance(acc, dict)
+            or acc.get("argv") != expected_acc["argv"]
+            or acc.get("isolation") != expected_acc["isolation"]
+            or acc.get("timeout_seconds") != expected_acc["timeout_seconds"]
+            or bool(acc.get("expose_output", False)) != bool(expected_acc.get("expose_output", False))
+            or acc.get("head") != end_head
+        ):
+            raise ValueError(
+                f"Autopilot run {safe_run_id} producer {leaf['path']} lacks matching sealed acceptance_command receipt"
+            )
+        leaf_passed = (
+            acc.get("executed") is True
+            and acc.get("sandboxed") is True
+            and acc.get("passed") is True
+            and acc.get("exit_code") == 0
+            and acc.get("timed_out") is False
+            and acc.get("mutated_workspace") is False
+            and isinstance(end_head, str)
+            and bool(end_head)
+            and acc.get("post_head") == end_head
+        )
+        all_passed = all_passed and leaf_passed
+    return all_passed
+
+
 def _verify_acceptance_command_for_handoff(
     run_dir: Path, run: dict[str, Any], report: dict[str, Any], safe_run_id: str,
 ) -> bool:
@@ -492,7 +536,12 @@ def _verify_acceptance_command_for_handoff(
         raise ValueError(
             f"Autopilot run {safe_run_id} lacks verified host acceptance_command evidence matching frozen admission"
         )
-    return acc_report.get("passed") is True
+    recomputed_passed = _recompute_handoff_acceptance_verdict(run_dir, run, expected_acc, safe_run_id)
+    if acc_report.get("passed") is not recomputed_passed:
+        raise ValueError(
+            f"Autopilot run {safe_run_id} acceptance_command report verdict disagrees with sealed producer captures"
+        )
+    return recomputed_passed
 
 
 def _verify_run_acceptance(run_dir: Path, run: dict[str, Any], safe_run_id: str) -> _VerifiedRunAcceptance:

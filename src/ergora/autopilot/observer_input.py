@@ -210,7 +210,9 @@ def _completed(state, directory, run, project, snapshot, *, verified_excerpts=Fa
             )
             if attempt in attempts:
                 if (attempts[attempt]["node"] != path or attempts[attempt]["output_sha256"] != node["output_sha256"]
-                        or attempts[attempt]["input_digest"] != node["last_input_digest"]):
+                        or attempts[attempt]["input_digest"] != node["last_input_digest"]
+                        or attempts[attempt]["ws_receipt_sha"] != canonical_sha256(node.get("workspace_receipt"))
+                        or attempts[attempt]["ws_artifact_sha"] != canonical_sha256(node.get("workspace_artifact"))):
                     raise ValueError("Retained attempt differs from its original round")
                 if has_ws:
                     _store.verify_completed_workspace_leaf(directory, view, leaf)
@@ -244,7 +246,9 @@ def _completed(state, directory, run, project, snapshot, *, verified_excerpts=Fa
             attempts[attempt] = {"node": path, "round": verified.dispatch_round, "input_digest": node["last_input_digest"],
                                  "output_sha256": node["output_sha256"], "receipt": verified.receipt,
                                  "result": verified.document, "prompt": prompt, "prompt_bytes": size,
-                                 "elapsed_seconds": elapsed, "resources": inventory, "usage": usage}
+                                 "elapsed_seconds": elapsed, "resources": inventory, "usage": usage,
+                                 "ws_receipt_sha": canonical_sha256(node.get("workspace_receipt")),
+                                 "ws_artifact_sha": canonical_sha256(node.get("workspace_artifact"))}
     dispatch_seq = {e["details"].get("agent_run_id"): e["seq"] for e in events if e["event"] == "leaf_dispatched"}
     if any(e["seq"] <= dispatch_seq.get(e["details"].get("agent_run_id"), e["seq"])
            for e in events if e["event"] == "leaf_completed"):
@@ -360,7 +364,10 @@ def _failure_events(events, run):
     for event in events:
         name = event["event"]
         if name in {"leaf_dispatched", "leaf_completed", "leaf_failed"}:
-            attempts.setdefault(event["details"]["agent_run_id"], []).append((name, event["details"]))
+            aid = event["details"].get("agent_run_id")
+            if name == "leaf_failed" and aid is None:
+                continue
+            attempts.setdefault(aid, []).append((name, event["details"]))
     return attempts
 
 
@@ -462,8 +469,10 @@ def _attempt_tokens(state, observed, attempt):
     )
     if orig.get("status") == "timed_out":
         expected_term = "timeout_inactivity" if orig.get("timeout_reason") == "inactivity" else "timeout_wall"
-        if sealed.get("termination_reason") == expected_term and (
-            evidence_state == "observed" or (evidence_state == "invalid" and empty_stdout)
+        if (
+            sealed.get("termination_reason") == expected_term
+            and evidence_state in {"observed", "invalid"}
+            and empty_stdout
         ):
             return 0
     elif (
@@ -563,12 +572,38 @@ def _collect_retry_history(events: list[dict[str, Any]]) -> dict[tuple[int, str]
                 history.setdefault((details["round"], path), []).append((name, details))
         elif name == "budget_extended":
             round_num = details["round"]
-            for (rnum, _path), steps in history.items():
-                if rnum == round_num and steps and steps[-1][0] == "leaf_failed":
-                    steps.append((name, details))
+            explicit = details.get("reopened_leaves")
+            if isinstance(explicit, list):
+                for path in explicit:
+                    history.setdefault((round_num, path), []).append((name, details))
+            else:
+                for (rnum, _path), steps in history.items():
+                    if rnum == round_num and steps and steps[-1][0] == "leaf_failed":
+                        end = steps[-1][1]
+                        if end.get("status") == "cancelled" or end.get("timeout_reason") == "wall_timeout":
+                            steps.append((name, details))
         elif name in {"leaf_dispatched", "leaf_completed", "leaf_failed"}:
             history.setdefault((details["round"], details["node"]), []).append((name, details))
     return history
+
+
+def _is_pre_launch_nonlaunch_failure(state, attempt: str, end: dict[str, Any]) -> bool:
+    status = end.get("status")
+    is_cancelled = status == "cancelled"
+    is_pre_launch_timeout = (
+        status == "timed_out"
+        and end.get("timeout_reason") in ("wall_timeout", "leaf_timeout")
+        and (
+            end.get("launched") is False
+            or "exhausted before leaf launch" in str(end.get("error") or "")
+        )
+    )
+    if not (is_cancelled or is_pre_launch_timeout):
+        return False
+    if agent_sources.find_run(state, "", attempt) is not None or agent_sources.run_id_exists(state, attempt):
+        return False
+    _dispatch._require_unsent_attempt(state, {"agent_run_id": attempt})
+    return True
 
 
 def _verify_dispatched_reopened_attempt(
@@ -583,11 +618,11 @@ def _verify_dispatched_reopened_attempt(
         end.get("status") == "cancelled" or end.get("timeout_reason") == "wall_timeout"
     ):
         raise ValueError("Budget extension reopened a leaf that was not wall-timed-out or cancelled")
-    if end.get("status") == "cancelled" and agent_sources.find_run(state, run["project"], attempt) is None:
-        if agent_sources.run_id_exists(state, attempt) or (state.root / "runs" / attempt).exists():
-            raise ValueError("Cancelled retry attempt lacks a readable native run record")
-        _seconds(end["elapsed_seconds"])
-        return 0, True
+    if agent_sources.find_run(state, run["project"], attempt) is None:
+        if _is_pre_launch_nonlaunch_failure(state, attempt, end):
+            _seconds(end["elapsed_seconds"])
+            return 0, True
+        raise ValueError("Reopened retry attempt lacks a readable native run record")
     observed = runs.inspect_run(state, run["project"], attempt)
     if end.get("status") == "cancelled" and observed["run"].get("status") == "cancelled":
         orig, supplied = observed["run"], observed["input"]
@@ -608,9 +643,9 @@ def _verify_dispatched_reopened_attempt(
     _failed_signal(directory, run, leaf, observed, dispatch, end)
     _seconds(end["elapsed_seconds"])
     count = _attempt_tokens(state, observed, attempt)
-    if type(count) is not int or count < 0:
-        raise ValueError("Missing provider metering for retried attempt")
-    return count, True
+    if type(count) is int and count >= 0:
+        return count, True
+    return None, False
 
 
 def _retry_costs(state, directory, run, leaves, events) -> tuple[dict[str, int | None], bool]:
@@ -708,8 +743,24 @@ def _failed_lesson(state, directory, run):
             attempt = node["last_run_id"]
             if not attempt and node["status"] == "pending":
                 continue
-            identity = (leaf["path"], node["last_input_digest"], node["status"], node["output_sha256"])
+            identity = (
+                leaf["path"],
+                node["last_input_digest"],
+                node["status"],
+                node["output_sha256"],
+                canonical_sha256(node.get("workspace_receipt")),
+                canonical_sha256(node.get("workspace_artifact")),
+            )
             if attempt in seen and identity == seen[attempt]:
+                if (
+                    node["status"] == "completed"
+                    and (
+                        _workspace.workspace_authorized(view["config"], leaf)
+                        or node.get("workspace_receipt") is not None
+                        or node.get("workspace_artifact") is not None
+                    )
+                ):
+                    _store.verify_completed_workspace_leaf(directory, view, leaf)
                 continue
             count, signal = _failed_attempt(state, directory, view, leaf, node, events.pop(attempt))
             seen[attempt] = identity

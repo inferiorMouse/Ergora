@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -161,7 +162,13 @@ def reviews_approved(review_verdicts: Sequence[dict[str, Any]]) -> bool:
     return bool(required_reviews) and all(item["verdict"] == "approve" for item in required_reviews)
 
 
-def _acceptance_leaf_row(ctx: ExecContext, run: dict, leaf: dict) -> dict[str, Any]:
+def _acceptance_leaf_row(
+    ctx: ExecContext,
+    run: dict,
+    leaf: dict,
+    *,
+    preverified: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     path = leaf["path"]
     saved = run["node_states"].get(path)
     node = saved if isinstance(saved, dict) else {}
@@ -173,6 +180,13 @@ def _acceptance_leaf_row(ctx: ExecContext, run: dict, leaf: dict) -> dict[str, A
     synthetic = _store.live_runner_outcome(ctx, run, path) if node.get("status") == "completed" else None
     if synthetic is not None:
         return {**row, "summary": synthetic.summary, "verdict": synthetic.verdict}
+    leaf_cache = preverified.get("leaf_receipts") if isinstance(preverified, dict) else None
+    if isinstance(leaf_cache, dict) and path in leaf_cache:
+        key, cached_receipt, cached_err = leaf_cache[path]
+        if key == _leaf_receipt_state_key(ctx, run, leaf):
+            if cached_err is not None:
+                return {**row, "status": "unverified", "verdict": None, "summary": f"Original receipt verification failed for {path}: {cached_err}"}
+            return {**row, "summary": cached_receipt["summary"], "verdict": cached_receipt["verdict"]}
     try:
         receipt = _receipts.verify_leaf(ctx.state, run, leaf).receipt
     except (ValueError, OSError) as error:
@@ -212,45 +226,98 @@ def _has_revision_producer(run: dict[str, Any], leaves: Sequence[dict[str, Any]]
     )
 
 
-def _workspace_capture_state_key(run: dict[str, Any], leaf: dict[str, Any]) -> str:
+def _file_generation(path: Path) -> list[int] | None:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_nlink]
+
+
+def _workspace_capture_state_key(run_dir: Path, run: dict[str, Any], leaf: dict[str, Any]) -> str:
     node = run["node_states"].get(leaf["path"], {})
+    agent_run_id = node.get("last_run_id")
+    ws_root = run_dir / "artifacts" / "workspace"
+    receipt_gen = _file_generation(ws_root / f"ws-{agent_run_id}.receipt.json") if isinstance(agent_run_id, str) and agent_run_id else None
+    artifact_gen = _file_generation(ws_root / f"ws-{agent_run_id}.md") if isinstance(agent_run_id, str) and agent_run_id else None
+    ws_receipt = node.get("workspace_receipt")
+    rv = ws_receipt.get("workspace_repo_view") if isinstance(ws_receipt, dict) else None
+    rv_gen = _file_generation(Path(rv["root"]) / "manifest.json") if isinstance(rv, dict) and isinstance(rv.get("root"), str) else None
     return canonical_sha256({
-        "last_run_id": node.get("last_run_id"),
+        "last_run_id": agent_run_id,
         "completed_round": node.get("completed_round"),
-        "workspace_receipt": node.get("workspace_receipt"),
+        "workspace_receipt": ws_receipt,
         "workspace_artifact": node.get("workspace_artifact"),
         "workspace_dir": run["config"].get("workspace_dir"),
+        "receipt_gen": receipt_gen,
+        "artifact_gen": artifact_gen,
+        "repo_view_gen": rv_gen,
+    })
+
+
+def _leaf_receipt_state_key(ctx: ExecContext, run: dict[str, Any], leaf: dict[str, Any]) -> str:
+    node = run["node_states"].get(leaf["path"], {})
+    agent_run_id = node.get("last_run_id")
+    run_root = ctx.state.root / "runs" / str(agent_run_id) if isinstance(agent_run_id, str) and agent_run_id else None
+    meta_gen = _file_generation(run_root / "meta.json") if run_root is not None else None
+    out_gen = _file_generation(run_root / "output.md") if run_root is not None else None
+    scope_gen = _file_generation(ctx.state.root / "runs" / f"{agent_run_id}.scope.json") if isinstance(agent_run_id, str) and agent_run_id else None
+    dep_ws = {
+        dep: _workspace_capture_state_key(ctx.run_dir, run, {"path": dep})
+        for dep in leaf.get("depends_on", ())
+        if isinstance(run["node_states"].get(dep), dict) and run["node_states"][dep].get("workspace_artifact") is not None
+    }
+    return canonical_sha256({
+        "last_run_id": agent_run_id,
+        "last_input_digest": node.get("last_input_digest"),
+        "output_sha256": node.get("output_sha256"),
+        "completed_round": node.get("completed_round"),
+        "dispatch_budget": node.get("dispatch_budget"),
+        "budget": run["config"].get("budget"),
+        "meta_gen": meta_gen,
+        "out_gen": out_gen,
+        "scope_gen": scope_gen,
+        "dep_ws": dep_ws,
     })
 
 
 def preverify_round_workspace_evidence(
     ctx: ExecContext, run: dict[str, Any], leaves: Sequence[dict[str, Any]],
-) -> dict[str, tuple[str, tuple[dict[str, Any], dict[str, Any]] | None, str | None]]:
-    """Verify immutable sealed workspace captures and repo views OUTSIDE .state.lock."""
-    results: dict[str, tuple[str, tuple[dict[str, Any], dict[str, Any]] | None, str | None]] = {}
+) -> dict[str, Any]:
+    """Verify immutable sealed workspace captures, repo views, and native leaf receipts OUTSIDE .state.lock."""
+    captures: dict[str, tuple[str, tuple[dict[str, Any], dict[str, Any]] | None, str | None]] = {}
+    leaf_receipts: dict[str, tuple[str, dict[str, Any] | None, str | None]] = {}
     for leaf in leaves:
-        if not _workspace.workspace_authorized(run["config"], leaf):
-            continue
         path = leaf["path"]
-        key = _workspace_capture_state_key(run, leaf)
-        try:
-            verified = _store.verify_completed_workspace_leaf(ctx.run_dir, run, leaf)
-            results[path] = (key, verified, None)
-        except (OSError, ValueError) as error:
-            results[path] = (key, None, str(error))
-    return results
+        node = run.get("node_states", {}).get(path)
+        if _workspace.workspace_authorized(run["config"], leaf):
+            key = _workspace_capture_state_key(ctx.run_dir, run, leaf)
+            try:
+                verified = _store.verify_completed_workspace_leaf(ctx.run_dir, run, leaf)
+                captures[path] = (key, verified, None)
+            except (OSError, ValueError) as error:
+                captures[path] = (key, None, str(error))
+        if isinstance(node, dict) and node.get("status") == "completed" and _store.live_runner_outcome(ctx, run, path) is None:
+            lkey = _leaf_receipt_state_key(ctx, run, leaf)
+            try:
+                receipt = _receipts.verify_leaf(ctx.state, run, leaf).receipt
+                leaf_receipts[path] = (lkey, receipt, None)
+            except (OSError, ValueError) as error:
+                leaf_receipts[path] = (lkey, None, str(error))
+    return {"captures": captures, "leaf_receipts": leaf_receipts}
 
 
 def _resolve_verified_workspace_capture(
     ctx: ExecContext,
     run: dict[str, Any],
     leaf: dict[str, Any],
-    preverified: dict[str, tuple[str, tuple[dict[str, Any], dict[str, Any]] | None, str | None]] | None,
+    preverified: dict[str, Any] | None,
 ) -> tuple[tuple[dict[str, Any], dict[str, Any]] | None, str | None]:
     path = leaf["path"]
-    if preverified is not None and path in preverified:
-        key, verified, err = preverified[path]
-        if key == _workspace_capture_state_key(run, leaf):
+    captures = preverified.get("captures", preverified) if isinstance(preverified, dict) else None
+    if isinstance(captures, dict) and path in captures:
+        key, verified, err = captures[path]
+        if key == _workspace_capture_state_key(ctx.run_dir, run, leaf):
             return verified, err
     try:
         return _store.verify_completed_workspace_leaf(ctx.run_dir, run, leaf), None
@@ -263,7 +330,7 @@ def _evaluate_acceptance_leaf_check(
     run: dict[str, Any],
     leaf: dict[str, Any],
     expected: dict[str, Any],
-    preverified: dict[str, tuple[str, tuple[dict[str, Any], dict[str, Any]] | None, str | None]] | None,
+    preverified: dict[str, Any] | None,
 ) -> tuple[dict[str, Any], str | None]:
     path = leaf["path"]
     verified, err = _resolve_verified_workspace_capture(ctx, run, leaf, preverified)
@@ -272,21 +339,27 @@ def _evaluate_acceptance_leaf_check(
         return {"node": path, "passed": False, "integrity_error": True, "reason": detail}, f"{path}: {detail}"
     receipt = verified[0] if verified is not None else None
     acc = receipt.get("acceptance_check") if isinstance(receipt, dict) else None
+    end_head = receipt.get("round_end_head") if isinstance(receipt, dict) else None
     if (
         not isinstance(acc, dict)
         or acc.get("argv") != expected["argv"]
         or acc.get("isolation") != expected["isolation"]
         or acc.get("timeout_seconds") != expected["timeout_seconds"]
         or bool(acc.get("expose_output", False)) != bool(expected.get("expose_output", False))
+        or acc.get("head") != end_head
     ):
         detail = "missing_or_mismatched_acceptance_receipt"
         return {"node": path, "passed": False, "integrity_error": True, "reason": detail}, f"{path}: {detail}"
     passed = (
         acc.get("executed") is True
+        and acc.get("sandboxed") is True
         and acc.get("passed") is True
         and acc.get("exit_code") == 0
         and acc.get("timed_out") is False
         and acc.get("mutated_workspace") is False
+        and isinstance(end_head, str)
+        and bool(end_head)
+        and acc.get("post_head") == end_head
     )
     row = {
         "node": path,
@@ -349,9 +422,9 @@ def build_acceptance_report(
     leaves: Sequence[dict],
     *,
     evidence_trust: dict[str, Any] | None = None,
-    preverified_captures: dict[str, tuple[str, tuple[dict[str, Any], dict[str, Any]] | None, str | None]] | None = None,
+    preverified_captures: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    leaf_rows = [_acceptance_leaf_row(ctx, run, leaf) for leaf in leaves]
+    leaf_rows = [_acceptance_leaf_row(ctx, run, leaf, preverified=preverified_captures) for leaf in leaves]
     review_verdicts = [
         _receipts.review_row(row, leaf) for row, leaf in zip(leaf_rows, leaves, strict=True) if leaf["role"] == "reviewer"
     ]
@@ -873,10 +946,12 @@ def _final_acceptance_reason_and_options(
     if run.get("loop_stop_reason") == "recurring_stall":
         return "Verified stall. Diagnostic authorization or time is exhausted. Further work needs a fresh grant.", ["approve", "abort"]
     if run.get("loop_stop_reason") == "max_rounds" and not rejected:
-        return (
-            "Round budget exhausted. Review the completed evidence. Extend max_rounds or approve/abort.",
-            _with_extend_option(["approve", "abort"], run, at_max=at_max),
-        )
+        options = _with_extend_option(["approve", "abort"], run, at_max=at_max)
+        if "extend" in options:
+            text = "Round budget exhausted. Review the completed evidence. Extend max_rounds or approve/abort."
+        else:
+            text = "Round budget exhausted. Review the completed evidence and approve or abort."
+        return text, options
     reason = _acceptance_gate_reason(run, report, rejected=rejected, at_max=at_max)
     options = ["approve", "abort"] if at_max else ["approve", "revise", "abort"]
     return reason, _with_extend_option(options, run, at_max=at_max)
@@ -1070,7 +1145,11 @@ def _approve_node_checkpoint(ctx: ExecContext, run: dict) -> None:
 
 
 def release_pending_checkpoint_if_unblocked(
-    ctx: ExecContext, run: dict[str, Any], canonical: str, spec: dict[str, str], edit: CheckpointOptions,
+    ctx: ExecContext,
+    run: dict[str, Any],
+    canonical: str,
+    spec: dict[str, str],
+    edit: CheckpointOptions,
 ) -> bool:
     leaves = _store.bind_frozen_review_requirements(ctx.run_dir, run, complete=canonical == profiles.FINAL_ACCEPT_GATE)
     pending = run.get("pending_decision")
@@ -1092,7 +1171,9 @@ def release_pending_checkpoint_if_unblocked(
         _approve_node_checkpoint(ctx, run)
         return True
     evidence_trust = _store.evaluate_run_evidence_trust(run)
-    report = build_acceptance_report(ctx, run, leaves, evidence_trust=evidence_trust)
+    report = build_acceptance_report(
+        ctx, run, leaves, evidence_trust=evidence_trust, preverified_captures=ctx.preverified_captures,
+    )
     run["acceptance_report"] = report
     adoption_blocked = evidence_trust is not None and not evidence_trust["measured_adoption_eligible"]
     exhausted = run.get("loop_stop_reason") in ("max_rounds", "recurring_stall")
@@ -1284,6 +1365,18 @@ def _validated_budget_extension(
 
 def _commit_budget_fields(run: dict[str, Any], request: DecisionRequest) -> None:
     budget = run["config"]["budget"]
+    # Snapshot pre-extension budget for any legacy historical nodes/events lacking dispatch_budget.
+    pre_snapshot = {
+        "wall_seconds": int(budget["wall_seconds"]),
+        "max_rounds": int(budget["max_rounds"]),
+        **({"defaulted_fields": list(budget["defaulted_fields"])} if isinstance(budget.get("defaulted_fields"), list) else {}),
+    }
+    admission = run.setdefault("admission", {})
+    if isinstance(admission, dict) and "initial_budget" not in admission:
+        admission["initial_budget"] = dict(pre_snapshot)
+    for node in (run.get("node_states") or {}).values():
+        if isinstance(node, dict) and node.get("attempts") and "dispatch_budget" not in node:
+            node["dispatch_budget"] = dict(pre_snapshot)
     defaulted = list(budget["defaulted_fields"]) if isinstance(budget.get("defaulted_fields"), list) else None
     for key, new_val in (("wall_seconds", request.wall_seconds), ("max_rounds", request.max_rounds)):
         if new_val is not None:
@@ -1304,6 +1397,7 @@ def _apply_wall_budget_extension(
     if request.carryover_blockers:
         raise ValueError("carryover_blockers is not supported when extending a mid-round budget_exhausted pause")
     _commit_budget_fields(run, request)
+    reopened_leaves: list[str] = []
     for leaf in leaves:
         nstate = run["node_states"][leaf["path"]]
         if nstate["status"] == "cancelled" or (
@@ -1311,6 +1405,7 @@ def _apply_wall_budget_extension(
         ):
             _store.reset_node_outcome(nstate)
             nstate.pop("timeout_grant", None)
+            reopened_leaves.append(leaf["path"])
     if request.note is not None:
         run["feedback_notes"].append({"round": run["round"], "source": "operator-extend", "note": request.note})
     run["pending_decision"] = None
@@ -1322,6 +1417,7 @@ def _apply_wall_budget_extension(
         "round": run["round"],
         "previous_budget": previous_budget,
         "updated_budget": updated_budget,
+        "reopened_leaves": reopened_leaves,
         "note": request.note,
     }
 
@@ -1332,12 +1428,13 @@ def _apply_round_budget_extension(
     request: DecisionRequest,
     leaves: Sequence[dict[str, Any]],
     *,
-    preverified_captures: dict[str, tuple[str, tuple[dict[str, Any], dict[str, Any]] | None, str | None]] | None = None,
+    preverified_captures: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     previous_budget, updated_budget = _validated_budget_extension(run, request, "final_acceptance")
+    # Validate carryover blocker IDs BEFORE mutating budget or decision state.
+    _select_carryover_blockers(run, request.carryover_blockers)
     effective_note = request.note
     if effective_note is None:
-        # Build acceptance report and read reviewer rejections BEFORE mutating budget.
         evidence_trust = _store.evaluate_run_evidence_trust(run)
         report = build_acceptance_report(
             ctx, run, leaves, evidence_trust=evidence_trust, preverified_captures=preverified_captures,
@@ -1442,7 +1539,10 @@ def apply_decision(
         entry["max_rounds"] = request.max_rounds
     if "action_sha256" in pending:
         entry["action_sha256"] = pending["action_sha256"]
-    event = _apply_transition(ctx, run, request, preverified_captures=preverified_captures)
+    effective_preverified = (
+        preverified_captures if preverified_captures is not None else ctx.preverified_captures
+    )
+    event = _apply_transition(ctx, run, request, preverified_captures=effective_preverified)
     planned: list[dict[str, Any]] = [{"event": "decision_recorded"}]
     if event is not None:
         name, details = event

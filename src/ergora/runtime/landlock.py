@@ -66,6 +66,11 @@ FS_MAKE_SYM = 1 << 12
 FS_REFER = 1 << 13  # ABI v2+
 FS_TRUNCATE = 1 << 14  # ABI v3+
 
+# Landlock ABI v4+ network access rights (uapi/linux/landlock.h).
+NET_BIND_TCP = 1 << 0
+NET_CONNECT_TCP = 1 << 1
+_ABI_V4_NET_MASK = NET_BIND_TCP | NET_CONNECT_TCP
+
 _ABI_V1_FS_MASK = (1 << 13) - 1  # 0x1FFF
 _ABI_V2_FS_MASK = (1 << 14) - 1  # 0x3FFF
 _ABI_V3_FS_MASK = (1 << 15) - 1  # 0x7FFF
@@ -88,11 +93,37 @@ _DEFAULT_SYSTEM_READONLY_PATHS: tuple[str, ...] = (
     "/dev",
 )
 
+# Minimal runtime-only roots for isolated acceptance commands (excludes /etc secrets, /run, /sys, $HOME).
+_ACCEPTANCE_MINIMAL_READONLY_PATHS: tuple[str, ...] = (
+    "/usr",
+    "/lib",
+    "/lib64",
+    "/bin",
+    "/sbin",
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/alternatives",
+    "/etc/localtime",
+    "/proc/self",
+    "/dev/null",
+    "/dev/zero",
+    "/dev/urandom",
+    "/dev/random",
+)
+
 _DEFAULT_DEVICE_WRITABLE_PATHS: tuple[str, ...] = (
     "/dev/null",
     "/dev/zero",
     "/dev/full",
     "/dev/tty",
+    "/dev/urandom",
+)
+
+_ACCEPTANCE_DEVICE_WRITABLE_PATHS: tuple[str, ...] = (
+    "/dev/null",
+    "/dev/zero",
+    "/dev/full",
     "/dev/urandom",
 )
 
@@ -105,6 +136,13 @@ _DEFAULT_RELAXED_TEMP_PATHS: tuple[str, ...] = (
 
 class _RulesetAttr(ctypes.Structure):
     _fields_: ClassVar[Sequence[tuple[str, Any]]] = [("handled_access_fs", ctypes.c_uint64)]
+
+
+class _RulesetAttrV4(ctypes.Structure):
+    _fields_: ClassVar[Sequence[tuple[str, Any]]] = [
+        ("handled_access_fs", ctypes.c_uint64),
+        ("handled_access_net", ctypes.c_uint64),
+    ]
 
 
 class _PathBeneathAttr(ctypes.Structure):
@@ -143,6 +181,8 @@ class LandlockPolicy:
     readonly_paths: tuple[Path, ...] = ()
     required_paths: tuple[Path, ...] = ()
     network_isolated: bool = False
+    restrict_tcp_network: bool = False
+    min_abi: int = 1
 
     def __post_init__(self) -> None:
         if self.mode not in ISOLATION_MODES:
@@ -151,9 +191,13 @@ class LandlockPolicy:
             raise ValueError("Ergora Landlock isolation does not restrict network access; network_isolated must be False")
         if self.mode == "landlock-workspace" and self.workspace is None:
             raise ValueError("landlock-workspace isolation mode requires an explicit workspace path")
+        if type(self.min_abi) is not int or self.min_abi < 1:
+            raise ValueError("LandlockPolicy min_abi must be a positive integer")
+        if self.restrict_tcp_network and self.min_abi < 4:
+            raise ValueError("Landlock TCP network restriction requires min_abi >= 4")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": 1,
             "mode": self.mode,
             "workspace": str(self.workspace) if self.workspace is not None else None,
@@ -162,6 +206,10 @@ class LandlockPolicy:
             "required_paths": [str(path) for path in self.required_paths],
             "network_isolated": False,
         }
+        if self.restrict_tcp_network or self.min_abi > 1:
+            payload["restrict_tcp_network"] = self.restrict_tcp_network
+            payload["min_abi"] = self.min_abi
+        return payload
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> LandlockPolicy:
@@ -172,6 +220,12 @@ class LandlockPolicy:
             raise ValueError("Unsupported Landlock policy schema_version")
         if payload.get("network_isolated", False) is not False:
             raise ValueError("Landlock policy network_isolated must be False")
+        restrict_tcp = payload.get("restrict_tcp_network", False)
+        if type(restrict_tcp) is not bool:
+            raise ValueError("Landlock policy restrict_tcp_network must be a bool")
+        min_abi = payload.get("min_abi", 1)
+        if type(min_abi) is not int or min_abi < 1:
+            raise ValueError("Landlock policy min_abi must be a positive integer")
         workspace_raw = payload.get("workspace")
         workspace = _validate_path(workspace_raw, label="workspace") if workspace_raw is not None else None
         writable = _dedupe_paths(payload.get("writable_paths", ()), label="writable_paths")
@@ -184,6 +238,8 @@ class LandlockPolicy:
             readonly_paths=readonly,
             required_paths=required,
             network_isolated=False,
+            restrict_tcp_network=restrict_tcp,
+            min_abi=min_abi,
         )
 
 
@@ -422,7 +478,53 @@ def _populate_rules(
     return added_rw, added_ro
 
 
+def build_acceptance_policy(
+    scratch_dir: str | Path,
+    *,
+    extra_readonly_paths: Sequence[str | Path] = (),
+    min_abi: int = 4,
+    restrict_tcp_network: bool = True,
+) -> LandlockPolicy:
+    """Build a strict acceptance-command Landlock policy (minimal runtime RO, writable scratch, TCP blocked)."""
+    resolved_scratch = _validate_path(scratch_dir, label="scratch_dir")
+    extra_ro = _dedupe_paths(extra_readonly_paths, label="extra_readonly_paths")
+    writable_items: list[str | Path] = [resolved_scratch]
+    writable_items.extend(Path(item) for item in _ACCEPTANCE_DEVICE_WRITABLE_PATHS if Path(item).exists())
+    unsafe = _unsafe_broad_roots()
+    readonly_items: list[str | Path] = [
+        Path(item) for item in _ACCEPTANCE_MINIMAL_READONLY_PATHS if Path(item).exists()
+    ]
+    for prefix in (sys.base_prefix, sys.prefix):
+        if prefix:
+            resolved = Path(prefix).resolve()
+            if resolved not in unsafe and resolved.exists():
+                readonly_items.append(resolved)
+    exe_root = _safe_toolchain_root(Path(sys.executable).resolve())
+    if exe_root not in unsafe and exe_root.exists():
+        readonly_items.append(exe_root)
+    readonly_items.extend(extra_ro)
+    writable = _dedupe_paths(writable_items, label="writable_paths")
+    writable_set = set(writable)
+    readonly = tuple(path for path in _dedupe_paths(readonly_items, label="readonly_paths") if path not in writable_set)
+    required = tuple(dict.fromkeys([resolved_scratch, *extra_ro]))
+    return LandlockPolicy(
+        mode="landlock-workspace",
+        workspace=resolved_scratch,
+        writable_paths=writable,
+        readonly_paths=readonly,
+        required_paths=required,
+        network_isolated=False,
+        restrict_tcp_network=restrict_tcp_network,
+        min_abi=min_abi,
+    )
+
+
 def _enforce_ruleset(policy: LandlockPolicy, probe: LandlockProbe) -> dict[str, Any]:
+    if (probe.abi_version or 0) < policy.min_abi:
+        raise RuntimeError(
+            f"Requested Landlock policy requires ABI >= {policy.min_abi}, "
+            f"but kernel provides ABI v{probe.abi_version}"
+        )
     required_set = set(policy.required_paths)
     if policy.workspace is not None:
         required_set.add(policy.workspace)
@@ -433,7 +535,12 @@ def _enforce_ruleset(policy: LandlockPolicy, probe: LandlockProbe) -> dict[str, 
             raise FileNotFoundError(errno.ENOENT, f"Required Landlock allowlist path does not exist: {req_path}")
     libc = _load_libc()
     handled_fs = probe.handled_access_fs
-    attr = _RulesetAttr(handled_access_fs=handled_fs)
+    handled_net = _ABI_V4_NET_MASK if policy.restrict_tcp_network else 0
+    attr: ctypes.Structure = (
+        _RulesetAttrV4(handled_access_fs=handled_fs, handled_access_net=handled_net)
+        if handled_net
+        else _RulesetAttr(handled_access_fs=handled_fs)
+    )
     ctypes.set_errno(0)
     ruleset_fd = int(
         libc.syscall(
@@ -463,9 +570,11 @@ def _enforce_ruleset(policy: LandlockPolicy, probe: LandlockProbe) -> dict[str, 
         "enforced": True,
         "abi_version": probe.abi_version,
         "handled_access_fs": handled_fs,
+        "handled_access_net": handled_net,
         "writable_paths": added_rw,
         "readonly_paths": added_ro,
         "network_isolated": False,
+        "tcp_network_restricted": bool(handled_net),
     }
 
 
@@ -505,6 +614,9 @@ def wrap_command(
     *,
     python_executable: str | None = None,
     policy_file: Path | None = None,
+    chdir: Path | None = None,
+    isolated_python: bool = False,
+    start_gate_stdin: bool = False,
 ) -> list[str]:
     """Wrap an argv list with the thread-safe execvp Landlock launcher when enforcing."""
     command = list(argv)
@@ -512,7 +624,10 @@ def wrap_command(
         raise ValueError("Cannot wrap an empty command")
     if policy.mode in ("off", "advisory"):
         return command
-    launcher = [python_executable or sys.executable, "-m", "ergora.runtime.landlock"]
+    launcher = [python_executable or sys.executable]
+    if isolated_python:
+        launcher.append("-I")
+    launcher.extend(["-m", "ergora.runtime.landlock"])
     if policy_file is not None:
         launcher.extend(["--policy-json", str(policy_file)])
     else:
@@ -523,6 +638,10 @@ def wrap_command(
             launcher.extend(["--allow-write", str(path)])
         for path in policy.readonly_paths:
             launcher.extend(["--allow-read", str(path)])
+    if chdir is not None:
+        launcher.extend(["--chdir", str(chdir)])
+    if start_gate_stdin:
+        launcher.append("--start-gate-stdin")
     launcher.append("--")
     launcher.extend(command)
     return launcher
@@ -537,6 +656,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--allow-write", action="append", default=[], help="Additional writable path (repeatable).")
     parser.add_argument("--allow-read", action="append", default=[], help="Additional read-only path (repeatable).")
     parser.add_argument("--no-system-defaults", action="store_true", help="Do not append default system/device paths.")
+    parser.add_argument("--chdir", help="Directory to chdir into AFTER Landlock enforcement and before exec.")
+    parser.add_argument("--start-gate-stdin", action="store_true", help="Wait for 1-byte parent go-ahead on stdin before exec.")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="Command to exec (precede with --).")
     return parser
 
@@ -565,8 +686,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         command = command[1:]
     if not command:
         parser.error("Provide a command to execute after -- (or pass --probe)")
+    if args.start_gate_stdin:
+        gate = sys.stdin.buffer.read(1)
+        if gate != b"G":
+            return 126
+        devnull = os.open(os.devnull, os.O_RDONLY)
+        try:
+            os.dup2(devnull, 0)
+        finally:
+            os.close(devnull)
     policy = _policy_from_args(args)
     apply_landlock(policy)
+    if args.chdir:
+        os.chdir(args.chdir)
     os.execvp(command[0], command)
     return 127  # unreachable after successful execvp
 

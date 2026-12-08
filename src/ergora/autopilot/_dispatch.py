@@ -2370,8 +2370,11 @@ def _verify_pending_projection(
             raise ValueError("Uncommitted Autopilot reservation differs from its original input order")
         input_seq = int(sequence[1])
         _mark_reserved_leaf(expected, leaf, attempt, attempt["task_sha256"])
-        if "last_input_dir" not in pending.snapshot.get("node_states", {}).get(leaf["path"], {}):
+        snap_node = pending.snapshot.get("node_states", {}).get(leaf["path"], {})
+        if "last_input_dir" not in snap_node:
             expected["node_states"][leaf["path"]].pop("last_input_dir", None)
+        if "dispatch_budget" not in snap_node:
+            expected["node_states"][leaf["path"]].pop("dispatch_budget", None)
     expected["input_seq"] = input_seq
     _store.set_in_flight_leaves(expected, _merge_in_flight_entries(run, pending.attempts))
     if any(
@@ -2742,6 +2745,14 @@ def _capture_workspace_outcome(
                 acceptance_command=ticket.acceptance_command,
             ),
         )
+        acc_check = receipt.get("acceptance_check")
+        if isinstance(acc_check, dict) and acc_check.get("needs_reconciliation") is True:
+            msg = f"Host acceptance_command cleanup is unconfirmed: {acc_check.get('reason')}"
+            return LeafOutcome(
+                status="failed", summary=msg, verdict=None, output_sha256=None,
+                response_excerpt=None, needs_reconciliation=True, error=msg,
+                workspace_receipt=receipt, workspace_artifact=artifact,
+            )
         return replace(outcome, workspace_receipt=receipt, workspace_artifact=artifact)
     except _workspace.CaptureStoppedError as error:
         return LeafOutcome(
@@ -2812,6 +2823,7 @@ def execute_dispatch_unlocked(
                 output_sha256=None,
                 response_excerpt=None,
                 error="stopped before leaf dispatch",
+                launched=False,
             ),
             0.0,
         )
@@ -2821,7 +2833,7 @@ def execute_dispatch_unlocked(
         reason = "leaf_timeout" if ticket.leaf_cap_enforced else "wall_timeout"
         error = f"Autopilot {ticket.hard_timeout_source} exhausted before leaf launch"
         return LeafOutcome(status="timed_out", summary=error, verdict=None, output_sha256=None,
-                           response_excerpt=None, error=error, timeout_reason=reason), 0.0
+                           response_excerpt=None, error=error, timeout_reason=reason, launched=False), 0.0
     hb_done, hb_worker = _start_heartbeat_worker(ctx, current_ticket, started, stop_fn)
     try:
         outcome = _dispatch_leaf_body(ctx, current_ticket, started, stop_fn)

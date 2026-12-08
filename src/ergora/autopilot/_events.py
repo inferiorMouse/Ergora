@@ -259,6 +259,76 @@ def leaf_resource_meter(run: dict, path: str) -> dict[str, int | None]:
     return kernel.resource_meter(elapsed, size, limit, node["completed_round"])
 
 
+def _existing_keyed_event(
+    path: Path, run_id: str, event_type: str, field: str, value: str,
+) -> dict[str, Any] | None:
+    if not path.exists() and not path.is_symlink():
+        return None
+    with _open_event_stream(path, writable=True) as stream:
+        for row in _stream_events(stream):
+            if (
+                row.get("run_id", run_id) == run_id
+                and row.get("event") == event_type
+                and row.get(field) == value
+            ):
+                os.fsync(stream.fileno())
+                return row
+    return None
+
+
+def _write_sequenced_event(
+    run_dir: Path,
+    event_type: str,
+    details: dict[str, Any],
+    *,
+    extra_fields: dict[str, Any] | None = None,
+    durable: bool = False,
+) -> dict[str, Any]:
+    path = _events_path(run_dir)
+    next_seq = _peek_last_seq(path) + 1
+    entry: dict[str, Any] = {
+        "seq": next_seq,
+        "timestamp": now(),
+        "event": event_type,
+        "details": details,
+    }
+    if RUN_ID_RE.fullmatch(run_dir.name) is not None:
+        entry["run_id"] = run_dir.name
+    if extra_fields:
+        entry.update(extra_fields)
+    bounded_entry, line = _encode_bounded_event(entry)
+    _write_event_line(path, line)
+    if durable:
+        fsync_directory(run_dir)
+    return bounded_entry
+
+
+def append_retry_event(
+    run_dir: Path,
+    details: dict[str, Any],
+    *,
+    retry_id: str,
+    on_event: EventCallback | None = None,
+) -> dict[str, Any]:
+    """Append a failed_leaves_retried event idempotently by retry_id without touching decision_id."""
+    path = _events_path(run_dir)
+    with file_lock(_events_lock_path(run_dir)):
+        existing = _existing_keyed_event(path, run_dir.name, "failed_leaves_retried", "retry_id", retry_id)
+        if existing is not None:
+            return existing
+        bounded_entry = _write_sequenced_event(
+            run_dir,
+            "failed_leaves_retried",
+            details,
+            extra_fields={"retry_id": retry_id},
+            durable=True,
+        )
+    if on_event is not None:
+        with suppress(Exception):
+            on_event(bounded_entry)
+    return bounded_entry
+
+
 def append_event(
     run_dir: Path,
     event_type: str,
@@ -274,21 +344,14 @@ def append_event(
             existing = _existing_decision_event(path, run_dir.name, decision_slot)
             if existing is not None:
                 return existing
-        next_seq = _peek_last_seq(path) + 1
-        entry: dict[str, Any] = {
-            "seq": next_seq,
-            "timestamp": now(),
-            "event": event_type,
-            "details": details,
-        }
-        if RUN_ID_RE.fullmatch(run_dir.name) is not None:
-            entry["run_id"] = run_dir.name
-        if decision_slot is not None:
-            entry["decision_id"], entry["event_slot"] = decision_slot
-        bounded_entry, line = _encode_bounded_event(entry)
-        _write_event_line(path, line)
-        if decision_slot is not None:
-            fsync_directory(run_dir)
+        extra = (
+            {"decision_id": decision_slot[0], "event_slot": decision_slot[1]}
+            if decision_slot is not None
+            else None
+        )
+        bounded_entry = _write_sequenced_event(
+            run_dir, event_type, details, extra_fields=extra, durable=decision_slot is not None,
+        )
     if on_event is not None:
         with suppress(Exception):
             on_event(bounded_entry)

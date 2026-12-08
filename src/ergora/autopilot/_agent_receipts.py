@@ -167,6 +167,9 @@ def _effective_budget_for_leaf(
         node = (run.get("node_states") or {}).get(leaf["path"])
         if isinstance(node, dict) and isinstance(node.get("dispatch_budget"), dict):
             return node["dispatch_budget"]
+    admission = run.get("admission")
+    if isinstance(admission, dict) and isinstance(admission.get("initial_budget"), dict):
+        return admission["initial_budget"]
     return run["config"]["budget"]
 
 

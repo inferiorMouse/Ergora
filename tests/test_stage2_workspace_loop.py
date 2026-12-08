@@ -2004,15 +2004,11 @@ def test_r14_default_optimization_loop_native_dispatch_and_r13_envelope_and_inte
                 }),
             ),
         )
-    real_append = _events.append_event
-
-    def fail_retry_event(rdir, event, details, **kw):
-        if event == "failed_leaves_retried":
-            raise OSError("Simulated event write crash after save_run_state")
-        return real_append(rdir, event, details, **kw)
+    def fail_retry_event(rdir, details, **kw):
+        raise OSError("Simulated event write crash after save_run_state")
 
     with monkeypatch.context() as mp:
-        mp.setattr(_events, "append_event", fail_retry_event)
+        mp.setattr(_events, "append_retry_event", fail_retry_event)
         with pytest.raises(OSError, match="Simulated event write crash"):
             engine.retry_failed_run(state_env, failed_env["run_id"], leaf_runner=fail_dev_once)
 

@@ -358,3 +358,98 @@ def test_enforce_rejects_symlinks_and_missing_directly_constructed_workspace(tmp
     )
     with pytest.raises(ValueError, match="must be present in writable_paths"):
         landlock.apply_landlock(unlisted)
+
+
+def test_acceptance_policy_minimal_roots_isolated_python_and_abi4_tcp_restriction(tmp_path):
+    """Acceptance Landlock policy uses minimal RO roots, isolated -I launcher, --chdir, and ABI v4 TCP deny."""
+    scratch = tmp_path / "scratch"
+    checkout = tmp_path / "checkout"
+    scratch.mkdir()
+    checkout.mkdir()
+
+    policy = landlock.build_acceptance_policy(scratch, extra_readonly_paths=(checkout,))
+    assert policy.min_abi == 4
+    assert policy.restrict_tcp_network is True
+    assert policy.network_isolated is False
+    assert scratch.resolve() in policy.writable_paths
+    assert checkout.resolve() in policy.readonly_paths
+    for sensitive in (Path("/etc"), Path("/run"), Path("/sys"), Path.home()):
+        assert sensitive not in policy.readonly_paths
+        assert sensitive not in policy.writable_paths
+    assert landlock.LandlockPolicy.from_dict(policy.to_dict()) == policy
+
+    policy_file = scratch / ".policy.json"
+    policy_file.write_text(json.dumps(policy.to_dict()), encoding="utf-8")
+    wrapped = landlock.wrap_command(
+        [sys.executable, "-c", "print('ok')"],
+        policy,
+        policy_file=policy_file,
+        chdir=checkout,
+        isolated_python=True,
+        start_gate_stdin=True,
+    )
+    assert wrapped[1:4] == ["-I", "-m", "ergora.runtime.landlock"]
+    assert "--chdir" in wrapped and "--start-gate-stdin" in wrapped
+
+    if sys.platform != "linux":
+        return
+    probe = landlock.probe_landlock()
+    if not probe.supported:
+        return
+    if (probe.abi_version or 0) < 4:
+        with pytest.raises(RuntimeError, match="ABI >= 4"):
+            landlock.apply_landlock(policy)
+        # Plant malicious ergora.py inside checkout: python -I + cwd=scratch + --chdir checkout MUST NOT import it!
+        (checkout / "ergora.py").write_text("raise RuntimeError('SHADOWED_BY_CANDIDATE')\n", encoding="utf-8")
+        abi_policy = landlock.build_acceptance_policy(
+            scratch,
+            extra_readonly_paths=(checkout, *landlock.executable_readonly_roots(sys.executable)),
+            min_abi=int(probe.abi_version or 1),
+            restrict_tcp_network=False,
+        )
+        abi_file = scratch / ".abi-policy.json"
+        abi_file.write_text(json.dumps(abi_policy.to_dict()), encoding="utf-8")
+        cmd = landlock.wrap_command(
+            [sys.executable, "-c", "import os; print(os.getcwd())"],
+            abi_policy,
+            policy_file=abi_file,
+            chdir=checkout,
+            isolated_python=True,
+            start_gate_stdin=True,
+        )
+        proc = subprocess.run(cmd, cwd=str(scratch), input="G", capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, proc.stderr
+        assert Path(proc.stdout.strip()).resolve() == checkout.resolve()
+        return
+
+    # On Linux ABI >= 4 (e.g. Hosted Linux CI), verify real kernel Landlock TCP bind/connect restriction!
+    (checkout / "ergora.py").write_text("raise RuntimeError('SHADOWED_BY_CANDIDATE')\n", encoding="utf-8")
+    abi4_policy = landlock.build_acceptance_policy(
+        scratch,
+        extra_readonly_paths=(checkout, *landlock.executable_readonly_roots(sys.executable)),
+        min_abi=4,
+        restrict_tcp_network=True,
+    )
+    abi4_file = scratch / ".abi4-policy.json"
+    abi4_file.write_text(json.dumps(abi4_policy.to_dict()), encoding="utf-8")
+    tcp_check = (
+        "import os, socket; "
+        "assert os.getcwd() != ''; "
+        "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM); "
+        "try:\n"
+        "    s.bind(('127.0.0.1', 0))\n"
+        "    raise SystemExit(2)\n"
+        "except PermissionError:\n"
+        "    print('TCP_DENIED')\n"
+    )
+    cmd = landlock.wrap_command(
+        [sys.executable, "-c", tcp_check],
+        abi4_policy,
+        policy_file=abi4_file,
+        chdir=checkout,
+        isolated_python=True,
+        start_gate_stdin=True,
+    )
+    proc = subprocess.run(cmd, cwd=str(scratch), input="G", capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert "TCP_DENIED" in proc.stdout

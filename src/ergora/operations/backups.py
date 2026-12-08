@@ -20,7 +20,15 @@ import ergora.issues.application as issues
 import ergora.issues.writebacks as issue_writebacks
 from ergora.configuration import validation as contracts
 from ergora.definitions.bundles import parse_json
-from ergora.storage.assets import fsync_directory, publish_directory, read_regular_bytes, write_atomic_text
+from ergora.storage.assets import (
+    WindowsReparsePointError,
+    fixed_directory,
+    fsync_directory,
+    open_windows_nofollow_fd,
+    publish_directory,
+    read_regular_bytes,
+    write_atomic_text,
+)
 from ergora.storage.assets import is_link as _is_link
 from ergora.storage.state import (
     APPLICATION_ID,
@@ -47,32 +55,99 @@ def _relative(value: str) -> Path:
 
 
 @contextmanager
-def _open_regular(path: Path, label: str):
-    expected = path.lstat()
-    if _is_link(path):
-        raise ValueError(f"State backup does not follow symbolic links or reparse points: {label}")
-    if sys.platform == "win32":
-        from ergora.storage.assets import WindowsReparsePointError, open_windows_nofollow_fd
-
-        try:
-            descriptor = open_windows_nofollow_fd(path, share_write=True)
-        except WindowsReparsePointError as error:
-            raise ValueError(f"State backup does not follow symbolic links or reparse points: {label}") from error
-    else:
+def _open_regular(path: Path, label: str, *, dir_fd: int | None = None, entry_name: str | None = None):
+    if dir_fd is not None and entry_name is not None:
+        expected = os.lstat(entry_name, dir_fd=dir_fd)
+        if stat.S_ISLNK(expected.st_mode):
+            raise ValueError(f"State backup does not follow symbolic links or reparse points: {label}")
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
         try:
-            descriptor = os.open(path, flags)
+            descriptor = os.open(entry_name, flags, dir_fd=dir_fd)
         except OSError as error:
             if error.errno == errno.ELOOP:
                 raise ValueError(f"State backup does not follow symbolic links or reparse points: {label}") from error
             raise
+    else:
+        expected = path.lstat()
+        if _is_link(path):
+            raise ValueError(f"State backup does not follow symbolic links or reparse points: {label}")
+        if sys.platform == "win32":
+            try:
+                descriptor = open_windows_nofollow_fd(path, share_write=True)
+            except WindowsReparsePointError as error:
+                raise ValueError(f"State backup does not follow symbolic links or reparse points: {label}") from error
+        else:
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+            try:
+                descriptor = os.open(path, flags)
+            except OSError as error:
+                if error.errno == errno.ELOOP:
+                    raise ValueError(f"State backup does not follow symbolic links or reparse points: {label}") from error
+                raise
     with os.fdopen(descriptor, "rb") as stream:
         details = os.fstat(stream.fileno())
         if not stat.S_ISREG(details.st_mode):
             raise ValueError(f"State backup does not copy special files: {label}")
-        if expected.st_ino and not os.path.samestat(expected, details):
+        if not expected.st_ino or not details.st_ino or not os.path.samestat(expected, details):
             raise ValueError(f"State backup target changed during open: {label}")
         yield stream, details
+
+
+@contextmanager
+def _pin_backup_directory(directory: Path, label: str):
+    """Pin directory components against concurrent replacement across Linux, Windows, and macOS."""
+    if sys.platform in ("linux", "win32"):
+        with fixed_directory(directory, label) as dir_fd:
+            yield dir_fd
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(directory, flags)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _listdir_pinned(current: Path, dir_fd: int | None) -> list[str]:
+    if dir_fd is None:
+        return sorted(entry.name for entry in current.iterdir())
+    # Linux fixed_directory yields an O_PATH fd; open "." with O_RDONLY relative to it for listdir.
+    read_fd = os.open(".", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0), dir_fd=dir_fd)
+    try:
+        return sorted(os.listdir(read_fd))
+    finally:
+        os.close(read_fd)
+
+
+def _copy_regular_verified(root: Path, relative_name: str, target: Path, expected_details: dict) -> None:
+    """Stream regular file bytes from a pinned no-follow handle without path-based reopen."""
+    rel = _relative(relative_name)
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with _pin_backup_directory(root / rel.parent, f"State backup {relative_name}") as dir_fd:
+        open_kw = {"dir_fd": dir_fd, "entry_name": rel.name} if dir_fd is not None else {}
+        with _open_regular(root / rel, relative_name, **open_kw) as (stream, details):
+            hasher = hashlib.sha256()
+            size = 0
+            with open(target, "wb") as out:
+                while chunk := stream.read(65536):
+                    hasher.update(chunk)
+                    size += len(chunk)
+                    out.write(chunk)
+                out.flush()
+                if os.name != "nt":
+                    os.fsync(out.fileno())
+            after = os.fstat(stream.fileno())
+            if not os.path.samestat(details, after) or size != details.st_size:
+                raise ValueError(f"State file changed while copying: {relative_name}")
+            if (
+                hasher.hexdigest() != expected_details["sha256"]
+                or size != expected_details["size"]
+                or stat.S_IMODE(details.st_mode) != expected_details["mode"]
+            ):
+                raise ValueError(f"State file changed while copying: {relative_name}")
+            if os.name != "nt":
+                os.chmod(target, stat.S_IMODE(details.st_mode))
+            os.utime(target, ns=(details.st_atime_ns, details.st_mtime_ns))
 
 
 def _sync_tree(root: Path) -> None:
@@ -101,31 +176,44 @@ def _sync_tree(root: Path) -> None:
         fsync_directory(directory)
 
 
-def _inventory(root: Path, exclusions=frozenset()) -> tuple[dict, list[str]]:
-    if not root.is_dir() or _is_link(root):
-        raise ValueError(f"State backup requires a real directory: {root}")
-    files, directories = {}, []
-    pending = [root]
-    while pending:
-        # Inspect links / Windows junctions before descending; recursive globbing
-        # may traverse a reparse point before its results can be checked.
-        for path in pending.pop().iterdir():
-            relative = path.relative_to(root).as_posix()
+def _inventory_pinned(
+    root: Path, rel_dir: Path, exclusions: frozenset[str], files: dict, directories: list[str],
+) -> None:
+    current = root / rel_dir if rel_dir.parts else root
+    with _pin_backup_directory(current, f"State backup {rel_dir.as_posix() or '.'}") as dir_fd:
+        names = _listdir_pinned(current, dir_fd)
+        for name in names:
+            rel = rel_dir / name if rel_dir.parts else Path(name)
+            relative = rel.as_posix()
             if relative in exclusions:
                 continue
             _relative(relative)
-            if _is_link(path):
-                raise ValueError(f"State backup does not follow symbolic links or reparse points: {relative}")
-            linfo = path.lstat()
+            child = current / name
+            if dir_fd is not None:
+                linfo = os.lstat(name, dir_fd=dir_fd)
+                if stat.S_ISLNK(linfo.st_mode):
+                    raise ValueError(f"State backup does not follow symbolic links or reparse points: {relative}")
+            else:
+                if _is_link(child):
+                    raise ValueError(f"State backup does not follow symbolic links or reparse points: {relative}")
+                linfo = child.lstat()
             if stat.S_ISDIR(linfo.st_mode):
                 directories.append(relative)
-                pending.append(path)
+                _inventory_pinned(root, rel, exclusions, files, directories)
             elif stat.S_ISREG(linfo.st_mode):
-                with _open_regular(path, relative) as (stream, details):
+                open_kw = {"dir_fd": dir_fd, "entry_name": name} if dir_fd is not None else {}
+                with _open_regular(child, relative, **open_kw) as (stream, details):
                     digest = hashlib.file_digest(stream, "sha256").hexdigest()
                 files[relative] = {"sha256": digest, "size": details.st_size, "mode": stat.S_IMODE(details.st_mode)}
             else:
                 raise ValueError(f"State backup does not copy special files: {relative}")
+
+
+def _inventory(root: Path, exclusions=frozenset()) -> tuple[dict, list[str]]:
+    if not root.is_dir() or _is_link(root):
+        raise ValueError(f"State backup requires a real directory: {root}")
+    files, directories = {}, []
+    _inventory_pinned(root, Path(), exclusions, files, directories)
     return dict(sorted(files.items())), sorted(directories)
 
 
@@ -433,10 +521,9 @@ def create(root: Path, destination: Path, *, offline: bool = False) -> dict:
             (data / "ergora.sqlite3").chmod(0o600)
             for directory in directories:
                 (data / _relative(directory)).mkdir(parents=True, exist_ok=True, mode=0o700)
-            for name in files:
+            for name, details in files.items():
                 target = data / _relative(name)
-                target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                shutil.copy2(root / _relative(name), target)
+                _copy_regular_verified(root, name, target, details)
             if _inventory(root, _SOURCE_EXCLUSIONS) != (files, directories):
                 raise ValueError("State files changed during offline backup; stop writers before retrying")
             copied, copied_directories = _inventory(data)

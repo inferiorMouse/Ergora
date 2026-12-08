@@ -1003,6 +1003,8 @@ def verify_workspace_artifact_grants(
     total_bytes = 0
     for item in entries:
         uri, size, handle = workflow_definitions.validate_workspace_artifact_entry(item, seen_uris=seen_uris)
+        if size > _workspace.MAX_WORKSPACE_ARTIFACT_BYTES or handle.get("size_bytes", 0) > _workspace.MAX_WORKSPACE_ARTIFACT_BYTES:
+            raise ValueError("Workspace artifact exceeds maximum individual byte limit")
         total_bytes += size
         if total_bytes > MAX_SPILLED_UPSTREAM_BYTES:
             raise ValueError("Workspace artifacts exceed maximum total byte limit")
@@ -1751,25 +1753,44 @@ def verify_completed_workspace_leaf(
     return loaded_receipt, loaded_artifact
 
 
-def load_admitted_acceptance_command(run_dir: Path, run: dict[str, Any]) -> dict[str, Any] | None:
-    """Read and enforce the immutable acceptance-command admission record."""
-    admission = run.get("admission")
-    admission_map = admission if isinstance(admission, dict) else {}
-    configured = run.get("config", {}).get("acceptance_command")
-    ws_dir = run.get("config", {}).get("workspace_dir")
-    path = run_dir / "acceptance-command.json"
-    if not os.path.lexists(path):
-        requires_record = (
-            configured is not None
-            or admission_map.get("acceptance_command") is not None
-            or "acceptance_command_sha256" in admission_map
-            or "acceptance_command_record_sha256" in admission_map
-            or ws_dir is not None
-        )
-        if requires_record:
-            raise ValueError("Frozen acceptance-command admission record is missing")
-        return None
-    record = decode_record(read_regular_bytes(path, max_bytes=65_536, reject_symlink_ancestors=True))
+def _opening_acceptance_record_digest(run_dir: Path, run: dict[str, Any]) -> tuple[bool, str | None]:
+    """Read independent immutable opening evidence (leaf-bindings.json / run_started) for acceptance-command binding."""
+    pins = run_dir / "leaf-bindings.json"
+    if os.path.lexists(pins):
+        record = decode_record(read_raw(pins))
+        if (
+            isinstance(record, dict)
+            and record.get("run_id") == run.get("run_id")
+            and record.get("manifest_digest") == run.get("manifest_digest")
+            and "acceptance_command_record_sha256" in record
+        ):
+            digest = record.get("acceptance_command_record_sha256")
+            if not isinstance(digest, str) or not digest:
+                raise ValueError("Immutable leaf-bindings.json has malformed acceptance_command_record_sha256")
+            return True, digest
+    for event in _events._iter_events(_events._events_path(run_dir)):
+        if event.get("run_id", run_dir.name) != run_dir.name:
+            continue
+        if event.get("event") == "run_started":
+            details = event.get("details")
+            if isinstance(details, dict) and "acceptance_command_record_sha256" in details:
+                digest = details.get("acceptance_command_record_sha256")
+                if not isinstance(digest, str) or not digest:
+                    raise ValueError("run_started event has malformed acceptance_command_record_sha256")
+                return True, digest
+            break
+    return False, None
+
+
+def _verify_acceptance_command_record(
+    record: Any,
+    run: dict[str, Any],
+    admission_map: dict[str, Any],
+    opening: tuple[bool, str | None],
+) -> dict[str, Any] | None:
+    cfg = run.get("config", {})
+    ws_dir, configured = cfg.get("workspace_dir"), cfg.get("acceptance_command")
+    opening_bound, opening_digest = opening
     if (
         not isinstance(record, dict)
         or record.get("schema_version") != 1
@@ -1781,6 +1802,8 @@ def load_admitted_acceptance_command(run_dir: Path, run: dict[str, Any]) -> dict
     record_sha = canonical_sha256(record)
     if admission_map.get("acceptance_command_record_sha256") != record_sha:
         raise ValueError("Frozen acceptance-command admission digest mismatch")
+    if opening_bound and opening_digest != record_sha:
+        raise ValueError("Frozen acceptance-command record differs from immutable opening binding")
     admitted = record.get("acceptance_command")
     if admitted is not None and not isinstance(admitted, dict):
         raise ValueError("Frozen acceptance-command admission record is malformed")
@@ -1793,3 +1816,25 @@ def load_admitted_acceptance_command(run_dir: Path, run: dict[str, Any]) -> dict
     if "acceptance_command_sha256" in admission_map:
         raise ValueError("Unexpected acceptance_command_sha256 when no acceptance_command was admitted")
     return None
+
+
+def load_admitted_acceptance_command(run_dir: Path, run: dict[str, Any]) -> dict[str, Any] | None:
+    """Read and enforce the immutable acceptance-command admission record against independent opening evidence."""
+    admission = run.get("admission")
+    admission_map = admission if isinstance(admission, dict) else {}
+    configured = run.get("config", {}).get("acceptance_command")
+    opening = _opening_acceptance_record_digest(run_dir, run)
+    path = run_dir / "acceptance-command.json"
+    if not os.path.lexists(path):
+        requires_record = (
+            opening[0]
+            or configured is not None
+            or admission_map.get("acceptance_command") is not None
+            or "acceptance_command_sha256" in admission_map
+            or "acceptance_command_record_sha256" in admission_map
+        )
+        if requires_record:
+            raise ValueError("Frozen acceptance-command admission record is missing")
+        return None
+    record = decode_record(read_regular_bytes(path, max_bytes=65_536, reject_symlink_ancestors=True))
+    return _verify_acceptance_command_record(record, run, admission_map, opening)

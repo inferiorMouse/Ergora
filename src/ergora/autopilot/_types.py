@@ -127,6 +127,7 @@ class ExecContext:
     on_event: EventCallback | None = None
     heartbeat_interval_seconds: float | None = None
     workspace_snapshot: tuple[dict[str, Any], str | None] | None = None
+    preverified_captures: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -200,6 +201,7 @@ class LeafOutcome:
     timeout_reason: str | None = None
     workspace_receipt: dict[str, Any] | None = None
     workspace_artifact: dict[str, Any] | None = None
+    launched: bool = True
 
 
 def _read_clock(clock: ClockFn) -> float:

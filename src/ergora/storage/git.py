@@ -9,16 +9,33 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+_SANITIZED_GIT_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "TZ", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT")
+
 
 def offline_git_command(
-    repository: Path | str, *arguments: str, git: str = "git", allow_file_transport: bool = False,
+    repository: Path | str,
+    *arguments: str,
+    git: str = "git",
+    allow_file_transport: bool = False,
+    sanitized_env: bool = False,
 ) -> tuple[list[str], dict[str, str]]:
-    """Prepare a hardened local Git command with optional file transport."""
-    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    """Prepare a hardened local Git command with optional file transport and credential stripping."""
+    if sanitized_env:
+        env = {key: value for key in _SANITIZED_GIT_ENV_KEYS if (value := os.environ.get(key))}
+        env["HOME"] = os.devnull
+    else:
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0",
                GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0", GIT_ALLOW_PROTOCOL="file" if allow_file_transport else "")
-    command = [git, "--no-replace-objects", "--literal-pathspecs", "-c", "core.fsmonitor=false",
-               "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.allow=never"]
+    command = [
+        git, "--no-replace-objects", "--literal-pathspecs",
+        "-c", "core.fsmonitor=false",
+        "-c", f"core.hooksPath={os.devnull}",
+        "-c", "protocol.allow=never",
+        "-c", "core.autocrlf=false",
+        "-c", "filter.lfs.smudge=",
+        "-c", "filter.lfs.process=",
+    ]
     if allow_file_transport:
         command.extend(("-c", "protocol.file.allow=always"))
     command.extend(("-C", str(repository), *arguments))

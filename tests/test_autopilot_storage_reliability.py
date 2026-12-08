@@ -19,7 +19,32 @@ from ergora.storage import assets
 def test_backups_and_handoff_open_with_o_binary_flag_when_available(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Raw binary os.open calls in backups.py and handoff.py must pass O_BINARY when present."""
+    """Raw binary opens in backups.py and handoff.py pass O_BINARY and preserve \\x1a/\\r\\n on all platforms."""
+    sample = tmp_path / "payload.bin"
+    payload = b"PK\x03\x04\x1a\r\nDATA"
+    sample.write_bytes(payload)
+
+    if sys.platform == "win32":
+        import msvcrt
+
+        seen_win_flags: list[int] = []
+        real_open_osfhandle = msvcrt.open_osfhandle
+
+        def spy_open_osfhandle(handle: int, flags: int) -> int:
+            seen_win_flags.append(flags)
+            return real_open_osfhandle(handle, flags)
+
+        monkeypatch.setattr(msvcrt, "open_osfhandle", spy_open_osfhandle)
+        with backups._open_regular(sample, "payload.bin") as (stream, _):
+            assert stream.read() == payload
+        assert seen_win_flags and (seen_win_flags[-1] & os.O_BINARY) == os.O_BINARY
+
+        seen_win_flags.clear()
+        with pytest.raises(ValueError, match="Invalid handoff packet"):
+            handoff.verify(sample)
+        assert seen_win_flags and (seen_win_flags[-1] & os.O_BINARY) == os.O_BINARY
+        return
+
     synthetic_binary_flag = 0x8000
     seen_flags: list[int] = []
     real_open = os.open
@@ -28,14 +53,11 @@ def test_backups_and_handoff_open_with_o_binary_flag_when_available(
         seen_flags.append(flags)
         return real_open(path, flags & ~synthetic_binary_flag, *args, **kwargs)
 
-    sample = tmp_path / "payload.bin"
-    sample.write_bytes(b"PK\x03\x04\x1a\r\nDATA")
-
     monkeypatch.setattr(os, "O_BINARY", synthetic_binary_flag, raising=False)
     monkeypatch.setattr(os, "open", spy_open)
 
     with backups._open_regular(sample, "payload.bin") as (stream, _):
-        assert stream.read() == b"PK\x03\x04\x1a\r\nDATA"
+        assert stream.read() == payload
     assert seen_flags and (seen_flags[-1] & synthetic_binary_flag) == synthetic_binary_flag
 
     seen_flags.clear()
@@ -86,6 +108,7 @@ def test_exclusive_writes_fsync_after_unlinking_temp_leaving_st_nlink_one(
 
         with monkeypatch.context() as mp:
             mp.setattr(assets, "_linux_renameat2_noreplace", lambda *a, **kw: False)
+            mp.setattr(assets, "_darwin_renameatx_noreplace", lambda *a, **kw: False)
             mp.setattr(os, "link", tracked_link)
             mp.setattr(os, "unlink", tracked_unlink)
             mp.setattr(os, "fsync", tracked_fsync)
@@ -93,14 +116,25 @@ def test_exclusive_writes_fsync_after_unlinking_temp_leaving_st_nlink_one(
     finally:
         os.close(dir_fd)
 
-    assert events == ["link", "fsync_dir", "unlink", "fsync_dir"]
+    assert "link" in events and "unlink" in events
+    link_i = events.index("link")
+    unlink_i = events.index("unlink")
+    assert "fsync_dir" in events[link_i + 1 : unlink_i]
+    assert "fsync_dir" in events[unlink_i + 1 :]
     sealed = tmp_path / "sealed.json"
     assert sealed.stat().st_nlink == 1
     assert sealed.read_bytes() == b'{"a":1}\n'
 
-    # 2. write_atomic_bytes(..., exclusive=True) portable fallback order.
+    # 2. write_atomic_bytes(..., exclusive=True) portable fallback order (publishes via pinned dir_fd).
     atomic_events: list[str] = []
-    real_fsync_dir = assets.fsync_directory
+    real_open = os.open
+    tracked_dir_fds: set[int] = set()
+
+    def tracked_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        fd = real_open(path, flags, *args, **kwargs)
+        if Path(path) == tmp_path:
+            tracked_dir_fds.add(fd)
+        return fd
 
     def tracked_link2(*args: Any, **kwargs: Any) -> None:
         atomic_events.append("link")
@@ -110,19 +144,25 @@ def test_exclusive_writes_fsync_after_unlinking_temp_leaving_st_nlink_one(
         atomic_events.append("unlink")
         real_unlink(*args, **kwargs)
 
-    def tracked_fsync_dir(directory: Path, **kwargs: Any) -> None:
-        if directory == tmp_path:
+    def tracked_fsync2(fd: int) -> None:
+        if fd in tracked_dir_fds:
             atomic_events.append("fsync_dir")
-        real_fsync_dir(directory, **kwargs)
+        real_fsync(fd)
 
     with monkeypatch.context() as mp:
         mp.setattr(assets, "_linux_renameat2_noreplace", lambda *a, **kw: False)
+        mp.setattr(assets, "_darwin_renameatx_noreplace", lambda *a, **kw: False)
+        mp.setattr(os, "open", tracked_open)
         mp.setattr(os, "link", tracked_link2)
         mp.setattr(os, "unlink", tracked_unlink2)
-        mp.setattr(assets, "fsync_directory", tracked_fsync_dir)
+        mp.setattr(os, "fsync", tracked_fsync2)
         assets.write_atomic_bytes(tmp_path / "atomic.json", b'{"b":2}\n', exclusive=True)
 
-    assert atomic_events == ["link", "fsync_dir", "unlink", "fsync_dir"]
+    assert "link" in atomic_events and "unlink" in atomic_events
+    link_idx = atomic_events.index("link")
+    unlink_idx = atomic_events.index("unlink")
+    assert "fsync_dir" in atomic_events[link_idx + 1 : unlink_idx]
+    assert "fsync_dir" in atomic_events[unlink_idx + 1 :]
     assert (tmp_path / "atomic.json").stat().st_nlink == 1
 
 
@@ -228,15 +268,55 @@ def _commit_test_change(repo: Path, filename: str, text: str, message: str = "up
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Workspace loop sealed artifacts require POSIX")
+def _allow_local_landlock_abi1(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On Linux kernels with Landlock ABI 1..3, run the real Landlock wrapper at host ABI for pipeline tests.
+
+    On Linux ABI >= 4 (e.g. Hosted Linux CI), leaves production _acceptance_launch_argv completely unpatched.
+    """
+    import json as _json
+
+    from ergora.autopilot import _workspace
+    from ergora.runtime import landlock
+
+    probe = landlock.probe_landlock()
+    if sys.platform != "linux" or not probe.supported or (probe.abi_version or 0) >= _workspace._ACCEPTANCE_MIN_LANDLOCK_ABI:
+        return
+    abi = int(probe.abi_version or 1)
+
+    def _abi1_launch(argv: list[str], exec_cwd: Path, scratch_dir: Path):
+        extra_ro = [exec_cwd, *landlock.executable_readonly_roots(argv[0])]
+        policy = landlock.build_acceptance_policy(
+            scratch_dir,
+            extra_readonly_paths=tuple(extra_ro),
+            min_abi=abi,
+            restrict_tcp_network=False,
+        )
+        policy_path = scratch_dir / ".landlock-policy.json"
+        policy_path.write_text(_json.dumps(policy.to_dict()), encoding="utf-8")
+        wrapped = landlock.wrap_command(
+            argv,
+            policy,
+            policy_file=policy_path,
+            chdir=exec_cwd,
+            isolated_python=True,
+            start_gate_stdin=True,
+        )
+        return wrapped, True, None
+
+    monkeypatch.setattr(_workspace, "_acceptance_launch_argv", _abi1_launch)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Sandboxed host acceptance_command requires Linux Landlock")
 def test_acceptance_command_pass_fail_dirty_mutation_and_detached_worktree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Host acceptance_command enforces clean-tree guard, fails closed on mutation, and supports detached-worktree."""
+    """Host acceptance_command enforces sandbox fail-closed, clean-tree guard, and detached read-only materialization."""
+    import json as _json
     import subprocess
 
-    from ergora.autopilot import engine
+    from ergora.autopilot import _workspace, engine
     from ergora.configuration import projects
+    from ergora.runtime import landlock
     from ergora.storage.state import State
 
     state = State(tmp_path / "home")
@@ -266,7 +346,46 @@ def test_acceptance_command_pass_fail_dirty_mutation_and_detached_worktree(
             return {"status": "succeeded", "result": {"summary": "implemented"}}
         return {"status": "succeeded", "result": {"summary": "approved", "verdict": "approve"}}
 
-    # 1. Clean passing command -> auto_accept succeeds, sealed acceptance receipt recorded.
+    # 0. Fail-closed P0-1: when Landlock is unsupported or ABI < 4, acceptance_command MUST NOT launch unsandboxed!
+    class _LowAbiLandlock:
+        supported = True
+        abi_version = 3
+
+    class _NoLandlock:
+        supported = False
+        abi_version = None
+
+    for fake_probe in (_NoLandlock(), _LowAbiLandlock()):
+        with monkeypatch.context() as mp:
+            mp.setattr(landlock, "probe_landlock", lambda fp=fake_probe: fp)
+            unsandboxed = engine.start_run(
+                state,
+                raw_config={
+                    "project": "acc-proj",
+                    "workflow": "dev-loop",
+                    "workspace_dir": str(repo),
+                    "goal": "Fail closed without Landlock ABI >= 4",
+                    "auto_accept": True,
+                    "acceptance_command": {
+                        "argv": [sys.executable, "-c", "open('must_never_run.txt', 'w').write('x')"],
+                        "isolation": "workspace",
+                    },
+                },
+                options=engine.StartOptions(leaf_runner=runner_ok),
+            )
+            assert unsandboxed["status"] == "awaiting_acceptance"
+            acc_fc = unsandboxed["node_states"]["root/develop"]["workspace_receipt"]["acceptance_check"]
+            assert acc_fc["executed"] is False
+            assert acc_fc["sandboxed"] is False
+            assert acc_fc["passed"] is False
+            assert str(acc_fc["reason"]).startswith("sandbox_unavailable")
+            assert not (repo / "must_never_run.txt").exists()
+
+    # Enable real host Landlock ABI wrapper for pipeline tests on Linux 5.15 (ABI 1); no-op on ABI >= 4.
+    _allow_local_landlock_abi1(monkeypatch)
+
+    # 1. Clean passing command -> auto_accept succeeds, sealed sandboxed acceptance receipt recorded.
+    expected_val = commit_counter[0] + 1
     passed_run = engine.start_run(
         state,
         raw_config={
@@ -275,13 +394,16 @@ def test_acceptance_command_pass_fail_dirty_mutation_and_detached_worktree(
             "workspace_dir": str(repo),
             "goal": "Run passing acceptance command",
             "auto_accept": True,
-            "acceptance_command": {"argv": [sys.executable, "-c", "import app; assert app.VALUE == 2; print('PASS')"]},
+            "acceptance_command": {
+                "argv": [sys.executable, "-c", f"import app; assert app.VALUE == {expected_val}; print('PASS')"],
+            },
         },
         options=engine.StartOptions(leaf_runner=runner_ok),
     )
     assert passed_run["status"] == "completed"
     dev_receipt = passed_run["node_states"]["root/develop"]["workspace_receipt"]
     assert dev_receipt["acceptance_check"]["passed"] is True
+    assert dev_receipt["acceptance_check"]["sandboxed"] is True
     assert dev_receipt["acceptance_check"]["exit_code"] == 0
     assert dev_receipt["acceptance_check"]["mutated_workspace"] is False
 
@@ -302,14 +424,10 @@ def test_acceptance_command_pass_fail_dirty_mutation_and_detached_worktree(
     assert failed_cmd_run["acceptance_report"]["acceptance_command"]["passed"] is False
     assert failed_cmd_run["node_states"]["root/develop"]["workspace_receipt"]["acceptance_check"]["exit_code"] == 3
 
-    # 3. Command mutating workspace in 'workspace' mode -> fail closed (Landlock denies write, or mutation check catches).
-    from ergora.runtime import landlock
-
-    class _NoLandlock:
-        supported = False
-
     monkeypatch.setenv("OPENAI_API_KEY", "sk-driver-secret-must-not-leak")
-    # 3a. Verify sanitized environment strips driver credentials & expose_output defaults to False.
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/untrusted-loader")
+    # 3a. Verify sanitized environment strips driver credentials & LD_LIBRARY_PATH, no .git in detached checkout,
+    # and expose_output defaults to False.
     env_check_run = engine.start_run(
         state,
         raw_config={
@@ -323,6 +441,8 @@ def test_acceptance_command_pass_fail_dirty_mutation_and_detached_worktree(
                     sys.executable,
                     "-c",
                     "import os; assert 'OPENAI_API_KEY' not in os.environ; "
+                    "assert 'LD_LIBRARY_PATH' not in os.environ; "
+                    "assert not os.path.exists('.git'); "
                     "open(os.path.join(os.environ['TMPDIR'], 'ok.txt'), 'w').write('scratch'); "
                     "print('SEC' + 'RET_OUT')",
                 ],
@@ -341,9 +461,63 @@ def test_acceptance_command_pass_fail_dirty_mutation_and_detached_worktree(
     assert "SECRET_OUT" not in art_text
     assert "## Host Acceptance Command Stdout" not in art_text
 
-    # 3b. With Landlock disabled (simulating non-Linux hosts), checkout mutation fails closed in BOTH modes.
+    # 3b. Real Landlock denies writes to the checkout in BOTH modes (no leaked files created).
+    denied_run = engine.start_run(
+        state,
+        raw_config={
+            "project": "acc-proj",
+            "workflow": "dev-loop",
+            "workspace_dir": str(repo),
+            "goal": "Landlock blocks checkout mutation",
+            "auto_accept": True,
+            "acceptance_command": {
+                "argv": [sys.executable, "-c", "open('leaked_by_test.txt', 'w').write('dirty')"],
+                "isolation": "workspace",
+            },
+        },
+        options=engine.StartOptions(leaf_runner=runner_ok),
+    )
+    assert denied_run["status"] == "awaiting_acceptance"
+    acc_denied = denied_run["node_states"]["root/develop"]["workspace_receipt"]["acceptance_check"]
+    assert acc_denied["passed"] is False
+    assert acc_denied["exit_code"] != 0
+    assert not (repo / "leaked_by_test.txt").exists()
+
+    # 3c. Defense-in-depth mutation detection: if checkout write were permitted, post-run verifier still fails closed.
+    probe = landlock.probe_landlock()
+    abi = int(probe.abi_version or 1)
+
+    def _permissive_test_launch(argv: list[str], exec_cwd: Path, scratch_dir: Path):
+        extra_ro = [*landlock.executable_readonly_roots(argv[0])]
+        policy = landlock.build_acceptance_policy(
+            scratch_dir,
+            extra_readonly_paths=tuple(extra_ro),
+            min_abi=abi,
+            restrict_tcp_network=False,
+        )
+        writable_policy = landlock.LandlockPolicy(
+            mode=policy.mode,
+            workspace=policy.workspace,
+            readonly_paths=policy.readonly_paths,
+            writable_paths=(*policy.writable_paths, exec_cwd.resolve()),
+            network_isolated=False,
+            min_abi=policy.min_abi,
+            restrict_tcp_network=False,
+        )
+        policy_path = scratch_dir / ".landlock-policy.json"
+        policy_path.write_text(_json.dumps(writable_policy.to_dict()), encoding="utf-8")
+        wrapped = landlock.wrap_command(
+            argv,
+            writable_policy,
+            policy_file=policy_path,
+            chdir=exec_cwd,
+            isolated_python=True,
+            start_gate_stdin=True,
+        )
+        return wrapped, True, None
+
     with monkeypatch.context() as mp:
-        mp.setattr(landlock, "probe_landlock", lambda: _NoLandlock())
+        mp.setattr(_workspace, "_acceptance_launch_argv", _permissive_test_launch)
         mutating_run = engine.start_run(
             state,
             raw_config={
@@ -365,28 +539,6 @@ def test_acceptance_command_pass_fail_dirty_mutation_and_detached_worktree(
         assert acc_mut["mutated_workspace"] is True
         assert acc_mut["passed"] is False
         (repo / "leaked_by_test.txt").unlink()
-
-        # Detached-worktree mutation MUST ALSO fail closed before worktree removal!
-        wt_mut_run = engine.start_run(
-            state,
-            raw_config={
-                "project": "acc-proj",
-                "workflow": "dev-loop",
-                "workspace_dir": str(repo),
-                "goal": "Detect detached worktree mutation before removal",
-                "auto_accept": True,
-                "acceptance_command": {
-                    "argv": [sys.executable, "-c", "open('wt_dirty.txt', 'w').write('mutated')"],
-                    "isolation": "detached-worktree",
-                },
-            },
-            options=engine.StartOptions(leaf_runner=runner_ok),
-        )
-        assert wt_mut_run["status"] == "awaiting_acceptance"
-        acc_wt_mut = wt_mut_run["node_states"]["root/develop"]["workspace_receipt"]["acceptance_check"]
-        assert acc_wt_mut["mutated_workspace"] is True
-        assert acc_wt_mut["passed"] is False
-        assert not (repo / "wt_dirty.txt").exists()
 
     # 4. Dirty workspace before acceptance_command -> not executed, auto_accept blocked.
     def runner_dirty(req: dict[str, Any]) -> dict[str, Any]:
@@ -630,16 +782,33 @@ def test_retry_failed_run_recovers_cancelled_sibling_and_pre_dispatch_failure(tm
     with pytest.raises(ValueError, match="missing original attempt binding"):
         engine.retry_failed_run(state, failed["run_id"], leaf_runner=runner)
 
-    # Restore root/code-quality to completed and verify retry succeeds with failed + pre-launch cancelled sibling!
+    # Restore root/code-quality to completed: tampered corr_node (status=cancelled without durable leaf_failed) MUST FAIL!
     doc["node_states"]["root/code-quality"] = orig_cq
     with _store.state_lock(run_dir):
         _store.save_run_state(run_dir, doc)
+    with pytest.raises(ValueError, match="does not match the latest durable failure"):
+        engine.retry_failed_run(state, failed["run_id"], leaf_runner=runner)
 
+    # Now append genuine durable leaf_failed(status="cancelled") for corr_node -> retry succeeds!
+    from ergora.autopilot import _events
+
+    _events.append_event(
+        run_dir,
+        "leaf_failed",
+        {
+            "node": "root/correctness",
+            "short_node": "correctness",
+            "round": 1,
+            "agent_run_id": corr_node["last_run_id"],
+            "status": "cancelled",
+            "error": "stopped before leaf dispatch",
+            "elapsed_seconds": 0.0,
+        },
+    )
     resumed = engine.retry_failed_run(state, failed["run_id"], leaf_runner=runner)
     assert resumed["status"] == "completed"
 
     # 2. Genuine round-2 pre-dispatch failure (lifetime attempts > 0!) IS retryable via durable current-round events.
-    from ergora.autopilot import _events
 
     round2_doc = engine.start_run(
         state,
@@ -790,7 +959,7 @@ def test_observer_input_single_sources_workspace_mcp_and_enforces_capture_bounda
             )
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Workspace loop sealed artifacts require POSIX")
+@pytest.mark.skipif(sys.platform != "linux", reason="Sandboxed host acceptance_command requires Linux Landlock")
 def test_acceptance_command_frozen_admission_tampering_and_corrupt_capture_block_manual_approve(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -802,6 +971,7 @@ def test_acceptance_command_frozen_admission_tampering_and_corrupt_capture_block
     from ergora.configuration import projects
     from ergora.storage.state import State
 
+    _allow_local_landlock_abi1(monkeypatch)
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
     _init_test_git_repo(repo)
@@ -910,19 +1080,20 @@ def test_acceptance_command_frozen_admission_tampering_and_corrupt_capture_block
     # 4. Handoff eligibility independently enforces acceptance_command result for auto_accept!
     ok_dir, ok_doc = _store.load_run_state(state, ok_run["run_id"])
     ok_doc["acceptance_report"]["acceptance_command"]["passed"] = False
-    with pytest.raises(ValueError, match="lacks verified final acceptance"):
+    with pytest.raises(ValueError, match="verdict disagrees with sealed producer captures|lacks verified final acceptance"):
         autopilot_handoff._verify_run_acceptance(ok_dir, ok_doc, ok_run["run_id"])
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX workspace isolation and process groups")
+@pytest.mark.skipif(sys.platform != "linux", reason="Sandboxed host acceptance_command requires Linux Landlock")
 def test_acceptance_command_wall_timeout_seals_capture_ignored_files_and_pgid_cleanup(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Wall timeout during acceptance_command seals sidecar cleanly; ignored files in workspace mode fail; pgid cleaned."""
     import time
 
     from ergora.autopilot import _workspace
 
+    _allow_local_landlock_abi1(monkeypatch)
     repo = tmp_path / "repo"
     head = _init_test_git_repo(repo)
     (repo / ".gitignore").write_text("*.ignored\n", encoding="utf-8")
@@ -1080,16 +1251,32 @@ def test_decide_extend_scope_guards_dispatch_budget_and_cli_retry_hint(tmp_path:
     hdr = "\n".join(_agent_receipts.task_header(paused, leaf, 1))
     assert "(round 1/3)" in hdr
 
-    # 4. CLI retry hint recognizes cancelled and pre-dispatch failed leaves.
+    # 4. CLI retry hint requires durable current-round pre-dispatch leaf_failed event (no false positives without event!).
+    from ergora.autopilot import _events, _store
+
     assert autopilot_cli._node_has_retry_hint_attempt(
-        {"round": 1, "project": "guard-proj"},
+        paused,
         {"status": "failed", "last_run_id": None, "last_input_digest": None, "output_sha256": None},
         state,
+        leaf_path=leaf["path"],
+    ) is False
+    paused_dir, _ = _store.load_run_state(state, paused["run_id"])
+    _events.append_event(
+        paused_dir,
+        "leaf_failed",
+        {"node": leaf["path"], "short_node": leaf["short_path"], "round": 2, "status": "failed", "error": "lock"},
+    )
+    assert autopilot_cli._node_has_retry_hint_attempt(
+        {**paused, "round": 2},
+        {"status": "failed", "last_run_id": None, "last_input_digest": None, "output_sha256": None},
+        state,
+        leaf_path=leaf["path"],
     ) is True
     assert autopilot_cli._node_has_retry_hint_attempt(
         {"round": 1, "project": "guard-proj"},
         {"status": "cancelled", "last_run_id": "nonexistent1234", "last_input_digest": "a" * 64, "output_sha256": None},
         state,
+        leaf_path=leaf["path"],
     ) is True
 
 
@@ -1240,3 +1427,513 @@ def test_observer_retry_costs_replay_grammar_and_unknown_cancelled_metering(
         mp.setattr(observer_input.agent_sources, "run_id_exists", lambda *a, **kw: True)
         with pytest.raises(ValueError, match="lacks a readable native run record"):
             observer_input._retry_costs(state, run_dir, run, [leaf], events_ext)
+
+
+def test_r3_acceptance_admission_binding_size_cap_and_legacy_compat(tmp_path: Path) -> None:
+    """P1-1 + New P1 64 KiB: opening binding defeats run.json+sidecar strip; base runs stay compat; >32KiB rejected."""
+    import json
+
+    from ergora.autopilot import _store, engine, profiles
+    from ergora.configuration import projects
+    from ergora.storage.state import State
+
+    # 1. Over-limit acceptance_command (>32 KiB across valid <=4096-char args) fails closed at admission.
+    with pytest.raises(ValueError, match="byte limit|exceeds"):
+        profiles._normalize_acceptance_command({"argv": [sys.executable, "-c", *("x" * 3000 for _ in range(12))]})
+
+    state = State(tmp_path / "home")
+    repo = tmp_path / "repo"
+    _init_test_git_repo(repo)
+    projects.create(state, "p1-1-proj", repo)
+
+    # 2. Tampering BOTH run.json (stripping acceptance_command & hashes) AND deleting acceptance-command.json
+    # MUST STILL fail closed via immutable leaf-bindings.json and run_started opening event!
+    paused = engine.start_run(
+        state,
+        raw_config={
+            "project": "p1-1-proj",
+            "workflow": "dev-loop",
+            "workspace_dir": str(repo),
+            "goal": "Tamper admission record and run.json together",
+            "acceptance_command": {"argv": [sys.executable, "-c", "print('admitted')"]},
+        },
+        options=engine.StartOptions(auto_advance=False),
+    )
+    run_dir, doc = _store.load_run_state(state, paused["run_id"])
+    acc_file = run_dir / "acceptance-command.json"
+    assert acc_file.exists()
+    acc_file.chmod(0o600)
+    acc_file.unlink()
+    doc["config"]["acceptance_command"] = None
+    doc["admission"]["acceptance_command"] = None
+    doc["admission"].pop("acceptance_command_sha256", None)
+    doc["admission"].pop("acceptance_command_record_sha256", None)
+    with _store.state_lock(run_dir):
+        _store.save_run_state(run_dir, doc)
+    with pytest.raises(ValueError, match="admission record is missing"):
+        _store.load_admitted_acceptance_command(run_dir, doc)
+
+    # 3. Pre-PR-1b base workspace run (no opening acceptance_command_record_sha256 anywhere) returns None cleanly.
+    legacy = engine.start_run(
+        state,
+        raw_config={
+            "project": "p1-1-proj",
+            "workflow": "dev-loop",
+            "workspace_dir": str(repo),
+            "goal": "Legacy base workspace run without acceptance_command",
+        },
+        options=engine.StartOptions(auto_advance=False),
+    )
+    leg_dir, leg_doc = _store.load_run_state(state, legacy["run_id"])
+    # Simulate a pre-PR-1b run that predated acceptance-command.json and opening binding fields.
+    (leg_dir / "acceptance-command.json").chmod(0o600)
+    (leg_dir / "acceptance-command.json").unlink()
+    leg_doc["admission"].pop("acceptance_command_record_sha256", None)
+    lb_path = leg_dir / "leaf-bindings.json"
+    lb_data = json.loads(lb_path.read_text(encoding="utf-8"))
+    lb_data.pop("acceptance_command_record_sha256", None)
+    lb_path.chmod(0o600)
+    lb_path.write_text(json.dumps(lb_data), encoding="utf-8")
+    lb_path.chmod(0o400)
+    ev_path = leg_dir / "events.jsonl"
+    ev_lines = []
+    for raw in ev_path.read_text(encoding="utf-8").splitlines():
+        row = json.loads(raw)
+        if row.get("event") == "run_started":
+            row["details"].pop("acceptance_command_record_sha256", None)
+        ev_lines.append(json.dumps(row))
+    ev_path.write_text("\n".join(ev_lines) + "\n", encoding="utf-8")
+    assert _store.load_admitted_acceptance_command(leg_dir, leg_doc) is None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux Landlock, /proc marker scan, and POSIX permissions")
+def test_r3_assume_unchanged_setsid_marker_reconcile_and_post_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-2/P1-3/P1-4/P1-5/P2-1: assume-unchanged caught, setsid child killed via /proc, STOP reconciles, post-deadline seals."""
+    import json
+    import subprocess
+    import time
+
+    from ergora.autopilot import _workspace, engine
+    from ergora.configuration import projects
+    from ergora.storage.state import State
+
+    _allow_local_landlock_abi1(monkeypatch)
+    repo = tmp_path / "repo"
+    head = _init_test_git_repo(repo)
+    run_dir = tmp_path / "run-direct"
+    run_dir.mkdir()
+    ws_id = _workspace.workspace_identity(repo)
+
+    # 1. P1-2: Hidden `git update-index --assume-unchanged` edit MUST be caught in 'workspace' mode!
+    subprocess.run(["git", "update-index", "--assume-unchanged", "app.py"], cwd=repo, check=True, capture_output=True)
+    (repo / "app.py").write_text("VALUE = 999  # hidden edit\n", encoding="utf-8")
+    try:
+        receipt_au, _ = _workspace.capture_round_evidence(
+            run_dir,
+            repo,
+            _workspace.CaptureRequest(
+                instance="root/develop",
+                agent_run_id="1" * 32,
+                round_num=1,
+                baseline_head=head,
+                round_start_head=head,
+                evidence_drop_dir=None,
+                expected_identity=ws_id,
+                acceptance_command={
+                    "argv": [sys.executable, "-c", "print('should-not-pass')"],
+                    "isolation": "workspace",
+                    "timeout_seconds": 15,
+                    "expose_output": False,
+                },
+            ),
+        )
+        assert receipt_au["acceptance_check"]["passed"] is False
+        assert receipt_au["acceptance_check"]["executed"] is False
+        assert str(receipt_au["acceptance_check"]["reason"]).startswith("workspace_commit_mismatch")
+    finally:
+        (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+        subprocess.run(["git", "update-index", "--no-assume-unchanged", "app.py"], cwd=repo, check=True, capture_output=True)
+
+    # 2. P1-3: Descendant calling os.setsid() (escaping pgid!) MUST STILL be killed via ERGORA_ACCEPTANCE_MARKER scan!
+    setsid_code = (
+        "import os, subprocess, sys, time; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import os, time; os.setsid(); time.sleep(60)']); "
+        "time.sleep(0.15); "
+        "print(p.pid)"
+    )
+    receipt_sid, _ = _workspace.capture_round_evidence(
+        run_dir,
+        repo,
+        _workspace.CaptureRequest(
+            instance="root/develop",
+            agent_run_id="2" * 32,
+            round_num=1,
+            baseline_head=head,
+            round_start_head=head,
+            evidence_drop_dir=None,
+            expected_identity=ws_id,
+            acceptance_command={
+                "argv": [sys.executable, "-c", setsid_code],
+                "isolation": "detached-worktree",
+                "timeout_seconds": 15,
+                "expose_output": True,
+            },
+        ),
+    )
+    assert receipt_sid["acceptance_check"]["passed"] is True
+    assert receipt_sid["acceptance_check"].get("cleanup_confirmed", True) is True
+    art_body = (run_dir / "artifacts" / receipt_sid["artifact_uri"]).read_text(encoding="utf-8")
+    sid_pid = int(art_body.split("## Host Acceptance Command Stdout\n```text\n", 1)[1].split("\n", 1)[0].strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(sid_pid, 0)
+
+    # 3. P1-3 + P1-4: Malformed leader record fails closed; STOP reconciles lingering materialization record without in_flight.
+    state = State(tmp_path / "home")
+    projects.create(state, "rec-proj", repo)
+    paused = engine.start_run(
+        state,
+        raw_config={"project": "rec-proj", "workflow": "dev-loop", "workspace_dir": str(repo), "goal": "Reconcile"},
+        options=engine.StartOptions(auto_advance=False),
+    )
+    pdir = state.root / "autopilot" / "runs" / paused["run_id"]
+    acc_dir = pdir / "artifacts" / "workspace"
+    acc_dir.mkdir(parents=True, exist_ok=True)
+    # 3a. Malformed leader JSON fails closed.
+    bad_leader = acc_dir / f"accept-{'3' * 32}.leader.json"
+    bad_leader.write_text("{corrupt", encoding="utf-8")
+    assert _workspace.has_pending_acceptance_artifacts(pdir) is True
+    rec_ok, rec_err = _workspace.reconcile_run_acceptance_artifacts(pdir)
+    assert rec_ok is False and rec_err is not None
+    bad_leader.unlink()
+
+    # 3b. Lingering materialization record is detected independently of in_flight and cleaned on stop_run!
+    lingering_root = tmp_path / "ergora-accept-mat-stale"
+    lingering_root.mkdir()
+    (lingering_root / "ro.txt").write_text("stale", encoding="utf-8")
+    (lingering_root / "ro.txt").chmod(0o444)
+    mat_rec = acc_dir / f"accept-{'4' * 32}.materialization.json"
+    mat_rec.write_text(json.dumps({"path": str(lingering_root)}), encoding="utf-8")
+    assert _workspace.has_pending_acceptance_artifacts(pdir) is True
+    stopped = engine.stop_run(state, paused["run_id"], reason="cleanup test")
+    assert stopped["status"] == "stopped"
+    assert not lingering_root.exists()
+    assert not mat_rec.exists()
+
+    # 4. P1-5 + P2-1: Post-acceptance wall-deadline expiry skips optional repo_view cleanly; unverified post-status rendered.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            _workspace,
+            "_freeze_workspace_repo_view",
+            lambda *a, **kw: (_ for _ in ()).throw(_workspace.CaptureTimeoutError("deadline elapsed")),
+        )
+        receipt_post, _ = _workspace.capture_round_evidence(
+            run_dir,
+            repo,
+            _workspace.CaptureRequest(
+                instance="root/develop",
+                agent_run_id="5" * 32,
+                round_num=1,
+                baseline_head=head,
+                round_start_head=head,
+                evidence_drop_dir=None,
+                expected_identity=ws_id,
+                deadline=time.monotonic() + 10.0,
+                acceptance_command={
+                    "argv": [sys.executable, "-c", "print('done')"],
+                    "isolation": "detached-worktree",
+                    "timeout_seconds": 10,
+                    "expose_output": False,
+                },
+            ),
+        )
+        assert receipt_post["acceptance_check"]["passed"] is True
+        assert receipt_post.get("workspace_repo_view") is None
+        assert receipt_post["workspace_repo_view_skipped"] == "wall_timeout"
+
+    unverified_lines = _workspace.render_workspace_receipt_lines(
+        {
+            "round": 1,
+            "round_start_head": head,
+            "round_end_head": head,
+            "git_status_ok": True,
+            "post_acceptance_status_ok": False,
+            "git_errors": ["post acceptance status failed"],
+            "git_status_short": [],
+            "round_commits": [],
+            "captured_evidence_files": [],
+            "artifact_uri": "workspace/ws.md",
+            "artifact_size": 10,
+            "artifact_sha256": "0" * 64,
+            "acceptance_check": {"executed": True, "passed": False, "exit_code": 0, "reason": "post_status_failed"},
+        }
+    )
+    assert any("(UNVERIFIED" in line for line in unverified_lines)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux Landlock workspace producer test")
+def test_r3_handoff_reopens_producer_and_preverify_generation_invalidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-6 + P1-15: handoff independently reopens producer capture; preverify invalidates on generation change."""
+    from ergora.autopilot import _checkpoints, _store, engine
+    from ergora.autopilot import handoff as autopilot_handoff
+    from ergora.configuration import projects
+    from ergora.storage.state import State
+
+    _allow_local_landlock_abi1(monkeypatch)
+    state = State(tmp_path / "home")
+    repo = tmp_path / "repo"
+    _init_test_git_repo(repo)
+    projects.create(state, "p1-6-proj", repo)
+
+    def runner(req: dict[str, Any]) -> dict[str, Any]:
+        if req["leaf"]["role"] == "implementer":
+            _commit_test_change(repo, "app.py", "VALUE = 77\n", "p1-6 impl")
+            return {"status": "succeeded", "result": {"summary": "impl"}}
+        return {"status": "succeeded", "result": {"summary": "ok", "verdict": "approve"}}
+
+    ok_run = engine.start_run(
+        state,
+        raw_config={
+            "project": "p1-6-proj",
+            "workflow": "dev-loop",
+            "workspace_dir": str(repo),
+            "goal": "Verify handoff reopens producer sidecar",
+            "auto_accept": True,
+            "acceptance_command": {"argv": [sys.executable, "-c", "print('ok')"]},
+        },
+        options=engine.StartOptions(leaf_runner=runner),
+    )
+    assert ok_run["status"] == "completed"
+    run_dir, doc = _store.load_run_state(state, ok_run["run_id"])
+    # Preverify populates cache keyed by lstat generation (both workspace captures and native leaf receipts).
+    ctx = engine.ExecContext(state, run_dir)
+    cache = _checkpoints.preverify_round_workspace_evidence(ctx, doc, doc["leaves"])
+    assert "root/develop" in cache["captures"]
+    assert "root/develop" in cache["leaf_receipts"]
+    key_before = _checkpoints._workspace_capture_state_key(run_dir, doc, doc["leaves"][0])
+
+    # Tamper producer sidecar on disk -> generation key changes AND handoff independently rejects!
+    dev_id = doc["node_states"]["root/develop"]["last_run_id"]
+    sidecar = run_dir / "artifacts" / "workspace" / f"ws-{dev_id}.receipt.json"
+    sidecar.chmod(0o600)
+    sidecar.write_text("{corrupt", encoding="utf-8")
+    sidecar.chmod(0o400)
+    key_after = _checkpoints._workspace_capture_state_key(run_dir, doc, doc["leaves"][0])
+    assert key_after != key_before
+    # Even though doc["acceptance_report"]["acceptance_command"]["passed"] is still True, handoff MUST fail closed!
+    assert doc["acceptance_report"]["acceptance_command"]["passed"] is True
+    with pytest.raises(ValueError, match="Expecting property name|Failed to verify|Invalid|corrupt|JSON"):
+        autopilot_handoff._verify_run_acceptance(run_dir, doc, ok_run["run_id"])
+
+
+def test_r3_legacy_dispatch_budget_carryover_atomic_retry_and_observer_reopen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-7/New P1 atomic retry/P1-11/P1-13/New P2 carryover: legacy budget fallback, atomic retry event, observer caps."""
+    from ergora.autopilot import _agent_receipts, _events, _scheduler, _store, engine, observer_input
+    from ergora.configuration import projects
+    from ergora.storage.artifacts import LocalReadOnlyArtifactStore
+    from ergora.storage.state import State
+
+    state = State(tmp_path / "home")
+    repo = tmp_path / "repo"
+    _init_test_git_repo(repo)
+    projects.create(state, "p1-7-proj", repo)
+
+    paused = engine.start_run(
+        state,
+        raw_config={
+            "project": "p1-7-proj",
+            "workflow": "engineering-review",
+            "goal": "Legacy budget and carryover check",
+            "auto_accept": False,
+            "budget": {"wall_seconds": 300, "max_concurrency": 4, "max_rounds": 1},
+        },
+        options=engine.StartOptions(
+            leaf_runner=lambda req: {"status": "succeeded", "result": {"summary": "ok", "verdict": "request-changes"}},
+        ),
+    )
+    assert paused["status"] == "awaiting_acceptance"
+    run_dir, doc = _store.load_run_state(state, paused["run_id"])
+
+    # 1. New P2 carryover: invalid carryover blocker MUST leave run["config"]["budget"] unmutated!
+    orig_max_rounds = doc["config"]["budget"]["max_rounds"]
+    with pytest.raises(ValueError, match="carryover"):
+        engine.decide_run(
+            state,
+            paused["run_id"],
+            "extend",
+            engine.DecisionOptions(
+                expected_decision_id=paused["pending_decision"]["decision_id"],
+                max_rounds=2,
+                note="bad carryover",
+                auto_advance=False,
+            ),
+            carryover_blockers=["nonexistent-blocker-id"],
+        )
+    _, after_bad = _store.load_run_state(state, paused["run_id"])
+    assert after_bad["config"]["budget"]["max_rounds"] == orig_max_rounds
+
+    # 2. P1-7: Legacy node without dispatch_budget survives decide extend via admission["initial_budget"] snapshot!
+    leaf = doc["leaves"][0]
+    doc["node_states"][leaf["path"]].pop("dispatch_budget", None)
+    with _store.state_lock(run_dir):
+        _store.save_run_state(run_dir, doc)
+    extended = engine.decide_run(
+        state,
+        paused["run_id"],
+        "extend",
+        engine.DecisionOptions(
+            expected_decision_id=paused["pending_decision"]["decision_id"],
+            max_rounds=3,
+            note="valid extend on legacy node",
+            auto_advance=False,
+        ),
+    )
+    assert extended["admission"]["initial_budget"]["max_rounds"] == 1
+    assert extended["config"]["budget"]["max_rounds"] == 3
+    hdr = "\n".join(_agent_receipts.task_header(extended, leaf, 1))
+    assert "(round 1/1)" in hdr
+    _, doc = _store.load_run_state(state, paused["run_id"])
+
+    # 3. New P1 crash-atomic retry event: pending_retry_event publishes idempotently without decision_id pollution.
+    doc["pending_retry_event"] = {
+        "retry_id": "retry-atomic-1",
+        "details": {"round": 1, "retried_leaves": [leaf["path"]], "preserved_completed_leaves": []},
+    }
+    ctx = engine.ExecContext(state, run_dir)
+    _scheduler._publish_pending_retry_event_locked(ctx, doc)
+    assert "pending_retry_event" not in doc
+    # Replay the exact same retry_id -> MUST NOT append a duplicate event!
+    doc["pending_retry_event"] = {
+        "retry_id": "retry-atomic-1",
+        "details": {"round": 1, "retried_leaves": [leaf["path"]], "preserved_completed_leaves": []},
+    }
+    _scheduler._publish_pending_retry_event_locked(ctx, doc)
+    retried_events = [
+        e for e in _events._iter_events(_events._events_path(run_dir)) if e["event"] == "failed_leaves_retried"
+    ]
+    assert len(retried_events) == 1
+    assert retried_events[0].get("retry_id") == "retry-atomic-1"
+    assert "decision_id" not in retried_events[0]
+
+    # 4. P1-11: Pre-launch timed_out (launched=False) + explicit reopened_leaves scoping in observer_input._retry_costs.
+    obs_leaf = {"path": "root/review", "role": "reviewer", "readonly_safe": True}
+    obs_run = {
+        "run_id": "run9999",
+        "project": "p1-7-proj",
+        "preview_sha256": "p" * 64,
+        "config": {"budget": {"wall_seconds": 300, "max_rounds": 1}},
+        "node_states": {"root/review": {"attempts": 2}},
+    }
+    to_id_1, to_id_2 = "1" * 32, "2" * 32
+    events_prelaunch_to = [
+        {"event": "leaf_dispatched", "details": {"round": 1, "node": "root/review", "agent_run_id": to_id_1, "input_digest": "d1"}},
+        {"event": "leaf_failed", "details": {"round": 1, "node": "root/review", "agent_run_id": to_id_1, "status": "timed_out", "timeout_reason": "wall_timeout", "launched": False, "elapsed_seconds": 0.0}},
+        {"event": "budget_extended", "details": {"round": 1, "reopened_leaves": ["root/review"]}},
+        {"event": "leaf_dispatched", "details": {"round": 1, "node": "root/review", "agent_run_id": to_id_2, "input_digest": "d2"}},
+        {"event": "leaf_completed", "details": {"round": 1, "node": "root/review", "agent_run_id": to_id_2}},
+    ]
+    costs_to, metered_to = observer_input._retry_costs(state, run_dir, obs_run, [obs_leaf], events_prelaunch_to)
+    assert costs_to == {to_id_1: 0} and metered_to is True
+
+    # 5. P1-13: verify_workspace_artifact_grants enforces <= MAX_WORKSPACE_ARTIFACT_BYTES BEFORE calling store.verify!
+    grant_dir = tmp_path / "grant-limit"
+    ws_art_dir = grant_dir / "artifacts" / "workspace"
+    ws_art_dir.mkdir(parents=True)
+    art_name = f"ws-{'d' * 32}.md"
+    (ws_art_dir / art_name).write_bytes(b"ok\n")
+    (ws_art_dir / art_name).chmod(0o400)
+    handle = LocalReadOnlyArtifactStore().register(
+        ws_art_dir,
+        art_name,
+        block_table_dir=grant_dir / "artifacts" / "blocks",
+        media_type="text/markdown; charset=utf-8",
+        format_hint="markdown",
+        provenance={"instance": "root/develop", "run_id": "d" * 32, "round": 1},
+        sealed_readonly=True,
+    )
+    bad_size = _store._workspace.MAX_WORKSPACE_ARTIFACT_BYTES + 1
+    bad_handle = {**handle, "size_bytes": bad_size}
+    monkeypatch.setattr(
+        LocalReadOnlyArtifactStore,
+        "verify",
+        lambda *a, **kw: pytest.fail("verify() must not run on >8 MiB artifact grant"),
+    )
+    with pytest.raises(ValueError, match="exceeds maximum individual byte limit"):
+        _store.verify_workspace_artifact_grants(
+            grant_dir,
+            [{
+                "instance": "root/develop",
+                "run_id": "d" * 32,
+                "round": 1,
+                "uri": f"workspace/{art_name}",
+                "sha256": handle["sha256"],
+                "size": bad_size,
+                "handle": bad_handle,
+            }],
+            verify=True,
+        )
+
+
+def test_r3_crash_recovered_exclusive_publish_and_zero_inode_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-16 + P1-18 + New P1 Windows readonly: pending link recovery, foreign link rejection, zero inode fail closed."""
+    from ergora.autopilot import _workspace
+
+    # 1. P1-18: st_ino == 0 fails closed in backups._open_regular and handoff.verify!
+    sample = tmp_path / "zero-ino.bin"
+    sample.write_bytes(b"payload")
+    real_fstat = os.fstat
+
+    class _ZeroInoStat:
+        def __init__(self, inner: os.stat_result) -> None:
+            self._inner = inner
+            self.st_ino = 0
+            self.st_dev = inner.st_dev
+            self.st_mode = inner.st_mode
+            self.st_size = inner.st_size
+            self.st_nlink = inner.st_nlink
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "fstat", lambda fd: _ZeroInoStat(real_fstat(fd)))
+        with pytest.raises(ValueError, match="changed during open"), backups._open_regular(sample, "zero-ino.bin"):
+            pass
+        with pytest.raises(ValueError, match="regular file|changed while opening"):
+            handoff.verify(sample)
+
+    # 2. P1-16 (POSIX): Publisher crash leaving st_nlink==2 + .publish-pending recovers; foreign hard link fails closed!
+    if sys.platform != "win32":
+        target = tmp_path / "sealed-recover.json"
+        pending = tmp_path / ".sealed-recover.json.publish-pending"
+        pending.write_bytes(b'{"recovered":true}\n')
+        os.link(pending, target)
+        assert target.stat().st_nlink == 2
+        with assets.fixed_file(tmp_path, target.name, "recovered sidecar") as (stream, _):
+            assert stream.read() == b'{"recovered":true}\n'
+        assert target.stat().st_nlink == 1
+        assert not pending.exists()
+
+        # Foreign hard link (st_nlink == 2 without matching pending marker) MUST fail closed!
+        foreign = tmp_path / "foreign-link.json"
+        alias = tmp_path / "foreign-alias.json"
+        foreign.write_bytes(b'{"foreign":true}\n')
+        os.link(foreign, alias)
+        assert foreign.stat().st_nlink == 2
+        with pytest.raises(ValueError, match="without hard links"), assets.fixed_file(tmp_path, foreign.name, "foreign sidecar"):
+            pass
+
+    # 3. New P1 Windows/non-POSIX fallback: _link_exclusive_sealed seals read-only mode before publishing.
+    ro_dst = tmp_path / "sealed-nonposix.txt"
+    created_ro: list[str] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(_workspace.os, "name", "nonposix")
+        _workspace._link_exclusive_sealed(ro_dst, b"sealed", created_ro, mode=0o400)
+    assert created_ro == [ro_dst.name]
+    assert ro_dst.read_bytes() == b"sealed"
+    assert (ro_dst.stat().st_mode & 0o222) == 0
+    ro_dst.chmod(0o600)

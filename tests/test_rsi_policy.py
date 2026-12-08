@@ -1021,12 +1021,18 @@ def test_zero_token_telemetry_eligibility_and_distill_budget_cross_platform(tmp_
             "total_tokens": None,
         },
     }
+    # Timed-out sealed empty-stdout yields 0; non-empty stdout without total_tokens fails closed (unknown metering).
     assert observer_input._attempt_tokens(state, base_timeout, attempt_id) == 0
+    assert observer_input._attempt_tokens(
+        state,
+        {**base_timeout, "telemetry": {**base_timeout["telemetry"], "available": True, "evidence_state": "observed", "source_sha256": "a" * 64, "total_tokens": 0}},
+        attempt_id,
+    ) == 0
     assert observer_input._attempt_tokens(
         state,
         {**base_timeout, "telemetry": {**base_timeout["telemetry"], "evidence_state": "observed", "source_sha256": "a" * 64}},
         attempt_id,
-    ) == 0
+    ) is None
     for bad_fields in (
         {"evidence_state": "invalid", "source_sha256": "a" * 64},
         {"evidence_state": "over_capacity", "source_sha256": None},

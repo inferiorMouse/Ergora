@@ -487,17 +487,27 @@ def _format_single_leaf_row(leaf: dict[str, Any], nstate: dict[str, Any]) -> tup
     return status, f"  - {label}: {' | '.join(parts)}"
 
 
-def _node_has_retry_hint_attempt(run: dict[str, Any], node: dict[str, Any], state: State | None) -> bool:
-    status = node.get("status")
-    if status not in ("failed", "cancelled"):
-        return False
+def _resolve_retry_hint_attempt(
+    run: dict[str, Any], node: dict[str, Any],
+) -> tuple[Any, Any, bool]:
     attempt, digest = node.get("last_run_id"), node.get("last_input_digest")
     if attempt is None and digest is None:
         origin = node.get("retry_origin")
         if isinstance(origin, dict) and origin.get("round") == run.get("round"):
-            attempt, digest = origin.get("last_run_id"), origin.get("last_input_digest")
-        elif node.get("output_sha256") is None:
-            return True
+            return origin.get("last_run_id"), origin.get("last_input_digest"), False
+        return None, None, node.get("output_sha256") is None
+    return attempt, digest, False
+
+
+def _node_has_retry_hint_attempt(
+    run: dict[str, Any], node: dict[str, Any], state: State | None, *, leaf_path: str = "",
+) -> bool:
+    status = node.get("status")
+    if status not in ("failed", "cancelled"):
+        return False
+    attempt, digest, check_pre_dispatch = _resolve_retry_hint_attempt(run, node)
+    if check_pre_dispatch:
+        return bool(state is not None and leaf_path and engine.has_current_round_pre_dispatch_failure(state, run, leaf_path))
     if not (isinstance(attempt, str) and attempt and isinstance(digest, str) and digest):
         return False
     if state is None:
@@ -550,7 +560,7 @@ def _format_leaf_summary_lines(run: dict[str, Any], state: State | None = None) 
             and "owner_clock" not in run
             and all(
                 engine.is_leaf_retry_eligible(run, leaf)
-                and _node_has_retry_hint_attempt(run, node, state)
+                and _node_has_retry_hint_attempt(run, node, state, leaf_path=str(leaf.get("path") or ""))
                 and (leaf.get("readonly_safe") or (isinstance(ws_dir, str) and Path(ws_dir).is_dir()))
                 for leaf, node in failed_pairs
             )

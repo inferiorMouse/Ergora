@@ -959,6 +959,9 @@ def _normalize_loop(rule, max_rounds):
     return dict(rule)
 
 
+MAX_ACCEPTANCE_COMMAND_BYTES = 32_768
+
+
 def _normalize_acceptance_command(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("acceptance_command must be a mapping")
@@ -983,7 +986,10 @@ def _normalize_acceptance_command(raw: Any) -> dict[str, Any]:
             f"acceptance_command.isolation must be one of {sorted(VALID_ACCEPTANCE_ISOLATIONS)}"
         )
     expose_output = _require_bool(raw.get("expose_output", False), "acceptance_command.expose_output")
-    return {"argv": argv, "timeout_seconds": timeout, "isolation": isolation, "expose_output": expose_output}
+    normalized = {"argv": argv, "timeout_seconds": timeout, "isolation": isolation, "expose_output": expose_output}
+    if len(canonical_json_bytes(normalized)) > MAX_ACCEPTANCE_COMMAND_BYTES:
+        raise ValueError(f"acceptance_command exceeds maximum serialized size ({MAX_ACCEPTANCE_COMMAND_BYTES} bytes)")
+    return normalized
 
 
 def _apply_optional_config_fields(

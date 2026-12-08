@@ -201,7 +201,12 @@ def _verified_packet(path: Path, sha256: str | None) -> tuple[bytes, dict, dict]
         )
     with os.fdopen(descriptor, 'rb') as stream:
         opened = os.fstat(stream.fileno())
-        if not stat.S_ISREG(opened.st_mode) or (details.st_ino and not os.path.samestat(details, opened)):
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or not details.st_ino
+            or not opened.st_ino
+            or not os.path.samestat(details, opened)
+        ):
             raise ValueError('Handoff packet must be a regular file')
         raw = stream.read(PACKET_LIMIT + 1)
     if len(raw) > PACKET_LIMIT:
