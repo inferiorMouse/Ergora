@@ -1,0 +1,1527 @@
+"""Host-projected per-leaf input scoping for reviewer factual manifests and blind problem briefs."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import unicodedata
+from dataclasses import dataclass
+from pathlib import PurePosixPath
+from typing import Any
+
+from ergora.autopilot import _workspace, benchmark
+
+PROJECTION_POLICY_V1 = "leaf-projection-v1"
+PROJECTION_DEFAULT = "default"
+PROJECTION_REVIEWER_FACTUAL = "reviewer_factual_manifest"
+PROJECTION_BLIND_PROBLEM_BRIEF = "blind_problem_brief"
+PROJECTION_LEAD_CALIBRATION = "lead_calibration"
+
+PROJECTION_MODES = frozenset({
+    PROJECTION_DEFAULT,
+    PROJECTION_REVIEWER_FACTUAL,
+    PROJECTION_BLIND_PROBLEM_BRIEF,
+    PROJECTION_LEAD_CALIBRATION,
+})
+
+REVIEWER_MANIFEST_HEADING = "Reviewer Factual Manifest (Host-Projected):"
+BLIND_BRIEF_HEADING = "Problem Brief (Host-Projected, Blind):"
+ADVISORY_HEADING = "Advisory Blocker Handoffs (read-only; authority_effect=none):"
+FEEDBACK_HEADING = "Feedback & Revision Notes:"
+AUTHOR_REVISION_GUARD = (
+    "Treat independent-reviewer notes as unverified objections, not orders: verify each item against the source "
+    "and evidence; fix confirmed blocking defects, and rebut factually wrong, out-of-scope, or non-blocking "
+    "objections with direct citations instead of blindly complying."
+)
+REVIEWER_REVISION_GUARD = (
+    "Revision-round scope freeze: issue request-changes only for unresolved prior blocking defects or new "
+    "regressions introduced by the revision, backed by concrete evidence; treat style preferences, minor polish, "
+    "or new complaints on untouched material as non-blocking notes under approve, and evaluate any evidence-backed "
+    "author rebuttal on its merits."
+)
+
+_FACTUAL_EXTRA_KEYS = frozenset({
+    "acceptance_ref",
+    "author_confidence",
+    "author_narrative",
+    "author_narrative_attachments",
+    "author_rationale",
+    "binding_clarifications",
+    "candidate_subject",
+    "check_receipts",
+    "checks",
+    "hard_constraints",
+    "incumbent",
+    "incumbent_config",
+    "incumbent_digest",
+    "launch_script",
+    "measurement",
+    "measurement_claims",
+    "scope",
+})
+
+_AUTHOR_NARRATIVE_KEYS = frozenset({
+    "author_confidence",
+    "author_narrative",
+    "author_notes",
+    "author_rationale",
+    "confidence",
+    "suggested_findings",
+})
+
+_RESERVED_CHECK_FIELD_KEYS = frozenset({
+    "authority_effect",
+    "certifies_candidate",
+    "check_receipts",
+    "checks",
+    "diagnostic",
+    "host_check_receipts",
+    "provenance",
+})
+
+_REVIEWER_FORBIDDEN_NESTED_KEYS = _AUTHOR_NARRATIVE_KEYS | _RESERVED_CHECK_FIELD_KEYS
+
+_BLIND_FORBIDDEN_KEYS = frozenset({
+    "incumbent",
+    "incumbent_config",
+    "incumbent_digest",
+    "incumbent_flags",
+    "launch_args",
+    "launch_command",
+    "launch_script",
+})
+
+_POLICY_EXTRA_KEYS = frozenset({
+    "attachment_scopes",
+    "author_narrative_attachments",
+    "leaf_projections",
+})
+
+_PROJECTION_INTERNAL_EXTRA_KEYS = _POLICY_EXTRA_KEYS | frozenset({"problem_brief"})
+
+_ALLOWED_CLARIFICATION_SOURCES = ("user", "spec")
+_CLARIFICATION_DELIMITERS = ("#", ":", "/", "-", ".", "_")
+
+REVIEWER_ALLOWED_FEEDBACK_SOURCES = frozenset({
+    "checkpoint",
+    "host",
+    "independent-reviewer",
+    "operator",
+    "operator-acceptance",
+    "operator-checkpoint",
+    "operator-guidance",
+    "spec",
+    "user",
+})
+
+
+def _loop_feedback_allowed_for_reviewer(run: dict[str, Any] | None) -> bool:
+    if not isinstance(run, dict):
+        return False
+    loop_cfg = (run.get("config") or {}).get("loop")
+    if not isinstance(loop_cfg, dict):
+        return False
+    if "benchmark" in loop_cfg:
+        return True
+    feedback_node = loop_cfg.get("feedback_node")
+    if not isinstance(feedback_node, str) or not feedback_node:
+        return False
+    leaf = next(
+        (item for item in run.get("leaves", ()) if isinstance(item, dict) and item.get("path") == feedback_node),
+        None,
+    )
+    return isinstance(leaf, dict) and leaf.get("role") in ("reviewer", "supervisor")
+
+
+def feedback_note_visible_for_reviewer(note: Any, *, run: dict[str, Any] | None = None) -> bool:
+    """Allow only explicitly attributed operator/user/spec/host/reviewer notes on projected reviewers."""
+    if not isinstance(note, dict):
+        return False
+    source = note.get("source")
+    if not isinstance(source, str) or not source:
+        return False
+    if source == "loop-feedback":
+        return _loop_feedback_allowed_for_reviewer(run)
+    return source in REVIEWER_ALLOWED_FEEDBACK_SOURCES or source.startswith("operator-revise:")
+
+
+def advisory_visible_for_reviewer(item: Any, *, run: dict[str, Any] | None = None) -> bool:
+    """Apply the reviewer source allowlist to advisory blocker handoffs before rendering."""
+    return feedback_note_visible_for_reviewer(item, run=run)
+
+
+def render_advisory_blocker_lines(blockers: list[dict[str, Any]]) -> list[str]:
+    if not blockers:
+        return []
+    lines = ["", ADVISORY_HEADING]
+    for item in blockers:
+        needed = f" | needed={item['needed_result']}" if item.get("needed_result") else ""
+        lines.append(
+            f"- [{item.get('source', 'current_round')} r{item['round']} a{item['attempt']}] "
+            f"{item['producer_leaf']} -> {item['suggested_direction']}: {item['blocker']}"
+            f"{needed} (evidence_ref={item['evidence_ref']}, authority_effect=none)"
+        )
+    return lines
+
+
+def reviewer_feedback_guard(
+    leaf: dict[str, Any], notes: list[dict[str, Any]], current_round: int, receipt_backed: bool,
+) -> str | None:
+    if receipt_backed:
+        return None
+    if leaf.get("role") == "reviewer":
+        current_sources = {note.get("source") for note in notes if note.get("round") == current_round}
+        return REVIEWER_REVISION_GUARD if current_sources == {"independent-reviewer"} else None
+    return AUTHOR_REVISION_GUARD if any(note.get("source") == "independent-reviewer" for note in notes) else None
+
+
+def render_factual_tail_lines(run: dict[str, Any], leaf: dict[str, Any]) -> list[str]:
+    """Render the host-filtered advisory and feedback tail for a factual reviewer leaf."""
+    advisories = [
+        item for item in (run.get("advisory_blocker_handoffs") or ())
+        if isinstance(item, dict) and advisory_visible_for_reviewer(item, run=run)
+    ]
+    lines = render_advisory_blocker_lines(advisories)
+    notes = [
+        note for note in (run.get("feedback_notes") or ())
+        if isinstance(note, dict) and feedback_note_visible_for_reviewer(note, run=run)
+    ]
+    if notes:
+        lines.extend(["", FEEDBACK_HEADING])
+        if guard := reviewer_feedback_guard(leaf, notes, int(run.get("round") or 1), receipt_backed=False):
+            lines.append(guard)
+        lines.extend(f"- [round {note['round']} / {note['source']}] {note['note']}" for note in notes)
+    return lines
+
+
+def render_factual_tail_bytes(run: dict[str, Any], leaf: dict[str, Any]) -> bytes:
+    lines = render_factual_tail_lines(run, leaf)
+    return ("\n".join(lines) + "\n").encode("utf-8") if lines else b""
+
+
+def factual_tail_sha256(run: dict[str, Any], leaf: dict[str, Any]) -> str:
+    return hashlib.sha256(render_factual_tail_bytes(run, leaf)).hexdigest()
+
+
+def allowed_factual_tail_digests(run: dict[str, Any], leaf: dict[str, Any]) -> set[str]:
+    """Return valid factual tail digests for full or front-trimmed feedback_notes suffixes."""
+    notes = list(run.get("feedback_notes") or ())
+    digests = {factual_tail_sha256(run, leaf)}
+    for start in range(1, len(notes)):
+        digests.add(factual_tail_sha256({**run, "feedback_notes": notes[start:]}, leaf))
+    return digests
+
+
+_MAX_EVIDENCE_REF_LEN = 256
+_MAX_DIAGNOSTIC_LEN = 4096
+_CHECK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$")
+_SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
+_FULL_COMMIT_RE = re.compile(r"^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$")
+_SUBJECT_DIGEST_RE = re.compile(
+    r"^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64}|(?:sha256|workspace-capture):[a-fA-F0-9]{64})$"
+)
+_ALLOWED_CHECK_STATUSES = frozenset({"passed", "failed", "blocked", "skipped", "error", "unknown"})
+_ALLOWED_CHECK_SOURCES = frozenset({"host", "ci", "author", "reviewer", "operator", "external", "unknown"})
+_UNSET: Any = object()
+
+
+@dataclass(frozen=True)
+class LeafProjection:
+    """Host-enforced input visibility policy for a single Autopilot leaf."""
+
+    mode: str
+    force_text_only: bool = False
+    strip_upstream_narrative: bool = False
+    strip_context_files: bool = False
+    strip_operator_evidence: bool = False
+    strip_repo_view: bool = False
+    strip_source_excerpts: bool = False
+    strip_benchmark_incumbent: bool = False
+
+
+_DEFAULT_PROJECTION = LeafProjection(mode=PROJECTION_DEFAULT)
+_REVIEWER_PROJECTION = LeafProjection(
+    mode=PROJECTION_REVIEWER_FACTUAL,
+    strip_upstream_narrative=True,
+)
+_BLIND_BRIEF_PROJECTION = LeafProjection(
+    mode=PROJECTION_BLIND_PROBLEM_BRIEF,
+    force_text_only=True,
+    strip_upstream_narrative=True,
+    strip_context_files=True,
+    strip_operator_evidence=True,
+    strip_repo_view=True,
+    strip_source_excerpts=True,
+    strip_benchmark_incumbent=True,
+)
+_LEAD_CALIBRATION_PROJECTION = LeafProjection(mode=PROJECTION_LEAD_CALIBRATION)
+
+_PROJECTION_BY_MODE: dict[str, LeafProjection] = {
+    PROJECTION_DEFAULT: _DEFAULT_PROJECTION,
+    PROJECTION_REVIEWER_FACTUAL: _REVIEWER_PROJECTION,
+    PROJECTION_BLIND_PROBLEM_BRIEF: _BLIND_BRIEF_PROJECTION,
+    PROJECTION_LEAD_CALIBRATION: _LEAD_CALIBRATION_PROJECTION,
+}
+
+
+def has_projection_policy(run: dict[str, Any]) -> bool:
+    """Return True for V1-stamped runs, False for legacy pre-PR runs, and raise on unknown versions."""
+    if "projection_policy" not in run:
+        return False
+    policy = run.get("projection_policy")
+    if policy != PROJECTION_POLICY_V1:
+        raise ValueError(f"Unsupported projection_policy: {policy!r}")
+    return True
+
+
+def _config_extra(config_or_run: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+    has_config = isinstance(config_or_run.get("config"), dict) or isinstance(config_or_run.get("inputs"), dict)
+    config = config_or_run.get("config") if isinstance(config_or_run.get("config"), dict) else config_or_run
+    inputs = config.get("inputs") if isinstance(config, dict) else None
+    extra = inputs.get("extra") if isinstance(inputs, dict) else None
+    return has_config, (extra if isinstance(extra, dict) else {})
+
+
+def _context_extra(config_or_run: dict[str, Any]) -> dict[str, Any]:
+    initial = config_or_run.get("initial_context")
+    return initial["extra"] if isinstance(initial, dict) and isinstance(initial.get("extra"), dict) else {}
+
+
+def _extract_policy_extra(config_or_run: dict[str, Any]) -> dict[str, Any]:
+    """Resolve the single authoritative policy mapping, failing closed on config/context divergence."""
+    has_config, cfg_extra = _config_extra(config_or_run)
+    ctx_extra = _context_extra(config_or_run)
+    if has_config:
+        for key in sorted(_POLICY_EXTRA_KEYS):
+            if key in ctx_extra:
+                if key not in cfg_extra:
+                    raise ValueError(f"{key} declared in initial_context.extra without matching config.inputs.extra")
+                if cfg_extra[key] != ctx_extra[key]:
+                    raise ValueError(f"Conflicting {key} between config.inputs.extra and initial_context.extra")
+        return cfg_extra
+    return ctx_extra
+
+
+def _extract_extra(config_or_run: dict[str, Any]) -> dict[str, Any]:
+    """Resolve factual inputs extra while keeping config.inputs.extra authoritative for all policy keys."""
+    has_config, cfg_extra = _config_extra(config_or_run)
+    ctx_extra = _context_extra(config_or_run)
+    if not has_config:
+        return ctx_extra
+    if not ctx_extra:
+        return cfg_extra
+    policy_extra = _extract_policy_extra(config_or_run)
+    merged = {**cfg_extra, **ctx_extra}
+    for key in _POLICY_EXTRA_KEYS:
+        if key in policy_extra:
+            merged[key] = policy_extra[key]
+        else:
+            merged.pop(key, None)
+    return merged
+
+
+def canonical_attachment_path(raw: str, *, reject_parent: bool = False) -> str:
+    """Canonicalize a relative POSIX attachment path while preserving dotfiles and handling '..' safely."""
+    cleaned = raw.strip().replace("\\", "/")
+    if cleaned.startswith("/") or re.match(r"^[A-Za-z]:", cleaned):
+        raise ValueError(f"Absolute path is forbidden in attachment policy path: {raw!r}")
+    if not cleaned:
+        return ""
+    stack: list[str] = []
+    for part in cleaned.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if reject_parent:
+                raise ValueError(f"Parent path segment '..' is forbidden in attachment policy path: {raw!r}")
+            if not stack:
+                raise ValueError(f"Attachment path escapes root via '..': {raw!r}")
+            stack.pop()
+            continue
+        stack.append(part)
+    return "/".join(stack)
+
+
+_ALLOWED_SCOPE_RULE_KEYS = frozenset({"exclude_projections", "audience"})
+
+
+def _validate_scope_rule(raw_key: Any, rule: Any) -> str:
+    if not isinstance(raw_key, str) or not (canon_key := canonical_attachment_path(raw_key, reject_parent=True)):
+        raise ValueError(f"Invalid attachment_scopes path key: {raw_key!r}")
+    if not isinstance(rule, dict):
+        raise ValueError(f"attachment_scopes rule for {raw_key!r} must be a mapping")
+    if unknown := set(rule) - _ALLOWED_SCOPE_RULE_KEYS:
+        raise ValueError(f"Unknown attachment_scopes rule field(s) for {raw_key!r}: {sorted(unknown)}")
+    if not rule or (rule.get("exclude_projections") is None and rule.get("audience") is None):
+        raise ValueError(f"attachment_scopes rule for {raw_key!r} must declare exclude_projections or audience")
+    if "exclude_projections" in rule and rule["exclude_projections"] is not None:
+        excluded = rule["exclude_projections"]
+        if not isinstance(excluded, list) or not all(isinstance(m, str) and m in PROJECTION_MODES for m in excluded):
+            raise ValueError(f"attachment_scopes[{raw_key!r}].exclude_projections must be a list of valid projection modes")
+    if "audience" in rule and rule["audience"] is not None:
+        audience = rule["audience"]
+        valid_str = isinstance(audience, str) and bool(audience.strip())
+        valid_list = isinstance(audience, list) and all(isinstance(a, str) and bool(a.strip()) for a in audience)
+        if not (valid_str or valid_list):
+            raise ValueError(f"attachment_scopes[{raw_key!r}].audience must be a non-empty string or list of strings")
+    return canon_key
+
+
+def _validate_attachment_policy(extra: dict[str, Any]) -> None:
+    if "author_narrative_attachments" in extra and extra["author_narrative_attachments"] is not None:
+        raw_narr = extra["author_narrative_attachments"]
+        if not isinstance(raw_narr, list):
+            raise ValueError("inputs.extra.author_narrative_attachments must be a list of relative paths")
+        for item in raw_narr:
+            if not isinstance(item, str) or not canonical_attachment_path(item, reject_parent=True):
+                raise ValueError(f"Invalid author_narrative_attachments entry: {item!r}")
+    if "attachment_scopes" in extra and extra["attachment_scopes"] is not None:
+        raw_scopes = extra["attachment_scopes"]
+        if not isinstance(raw_scopes, dict):
+            raise ValueError("inputs.extra.attachment_scopes must be a mapping")
+        seen_canonical: dict[str, str] = {}
+        for raw_key, rule in raw_scopes.items():
+            canon_key = _validate_scope_rule(raw_key, rule)
+            if canon_key in seen_canonical:
+                raise ValueError(
+                    f"Duplicate attachment_scopes rules for canonical path {canon_key!r}: "
+                    f"{seen_canonical[canon_key]!r} and {raw_key!r}"
+                )
+            seen_canonical[canon_key] = raw_key
+
+
+def _extract_projection_mode_value(raw: Any, label: str) -> str:
+    mode = raw.get("mode") if isinstance(raw, dict) else raw
+    if not isinstance(mode, str) or mode not in PROJECTION_MODES:
+        raise ValueError(f"Unsupported leaf input projection for {label}: {mode!r}")
+    return mode
+
+
+def declared_projection_mode(
+    config_or_run: dict[str, Any],
+    leaf_path: str,
+    leaf: dict[str, Any] | None = None,
+) -> str | None:
+    """Resolve an explicitly declared leaf projection mode from run/config inputs.extra.leaf_projections."""
+    extra = _extract_policy_extra(config_or_run)
+    if "leaf_projections" not in extra or extra["leaf_projections"] is None:
+        return None
+    raw_map = extra["leaf_projections"]
+    if not isinstance(raw_map, dict):
+        raise ValueError("inputs.extra.leaf_projections must be a mapping")
+    raw_short = leaf.get("short_path") if isinstance(leaf, dict) else None
+    short = raw_short if isinstance(raw_short, str) else leaf_path.removeprefix("root/")
+    full_mode = _extract_projection_mode_value(raw_map[leaf_path], leaf_path) if leaf_path in raw_map else None
+    short_mode = (
+        _extract_projection_mode_value(raw_map[short], short)
+        if short != leaf_path and short in raw_map
+        else None
+    )
+    if full_mode is not None and short_mode is not None and full_mode != short_mode:
+        raise ValueError(
+            f"Conflicting leaf input projections for {leaf_path} ({full_mode!r}) and {short} ({short_mode!r})"
+        )
+    return full_mode if full_mode is not None else short_mode
+
+
+def _leaf_identity_keys(leaves: list[dict[str, Any]]) -> tuple[set[str], set[str]]:
+    eligible: set[str] = set()
+    capabilities: set[str] = set()
+    for leaf in leaves:
+        path = leaf.get("path")
+        if not isinstance(path, str) or not path:
+            continue
+        raw_short = leaf.get("short_path")
+        short = raw_short if isinstance(raw_short, str) and raw_short else path.removeprefix("root/")
+        bucket = capabilities if "capability" in leaf else eligible
+        bucket.add(path)
+        bucket.add(short)
+    return eligible, capabilities
+
+
+_LIVE_WORKSPACE_MODES = frozenset({"workspace", "workspace-ro", "workspace-task-mcp"})
+
+
+def _leaf_has_live_workspace_access(
+    config: dict[str, Any],
+    leaf: dict[str, Any],
+    projection: LeafProjection,
+) -> bool:
+    if "capability" in leaf or projection.mode == PROJECTION_BLIND_PROBLEM_BRIEF:
+        return False
+    override = (config.get("routing") or {}).get("node_overrides", {}).get(leaf["path"])
+    mode = override["mode"] if isinstance(override, dict) and isinstance(override.get("mode"), str) else str(config.get("mode") or "")
+    return mode in _LIVE_WORKSPACE_MODES or _workspace.workspace_authorized(config, leaf)
+
+
+def _attachment_allowed_by_policy(
+    extra: dict[str, Any],
+    leaf: dict[str, Any],
+    projection: LeafProjection,
+    name: str,
+    match_spec: tuple[bool, tuple[bool, bool, tuple[str, ...]]] = (False, (False, False, ())),
+) -> bool:
+    ambiguous_dir, match_opts = match_spec
+    canon_name = canonical_attachment_path(name)
+    canon_base = PurePosixPath(canon_name).name if canon_name else ""
+    if projection.mode == PROJECTION_REVIEWER_FACTUAL:
+        narrative_names = extra.get("author_narrative_attachments")
+        if isinstance(narrative_names, list) and any(
+            _attachment_pattern_matches(
+                canonical_attachment_path(entry, reject_parent=True),
+                canon_name,
+                canon_base,
+                ambiguous_dir=ambiguous_dir,
+                match_opts=match_opts,
+            )
+            for entry in narrative_names
+        ):
+            return False
+    scopes = extra.get("attachment_scopes")
+    if isinstance(scopes, dict):
+        for rule in _matching_scope_rules(
+            scopes, canon_name, canon_base, ambiguous_dir=ambiguous_dir, match_opts=match_opts,
+        ):
+            excluded = rule.get("exclude_projections")
+            if isinstance(excluded, list) and projection.mode in excluded:
+                return False
+            if not _matches_audience(rule.get("audience"), leaf, projection):
+                return False
+    return True
+
+
+def _validate_live_workspace_exclusions(
+    run: dict[str, Any],
+    leaves: list[dict[str, Any]],
+    extra: dict[str, Any],
+    projections: dict[str, LeafProjection],
+) -> None:
+    raw_cfg = run.get("config")
+    config: dict[str, Any] = raw_cfg if isinstance(raw_cfg, dict) else {}
+    raw_scopes = extra.get("attachment_scopes")
+    scopes: dict[str, Any] = raw_scopes if isinstance(raw_scopes, dict) else {}
+    raw_narr = extra.get("author_narrative_attachments")
+    narr: list[Any] = raw_narr if isinstance(raw_narr, list) else []
+    if not scopes and not narr:
+        return
+    for leaf in leaves:
+        proj = projections[leaf["path"]]
+        if not _leaf_has_live_workspace_access(config, leaf, proj):
+            continue
+        if proj.mode == PROJECTION_REVIEWER_FACTUAL and narr:
+            raise ValueError(
+                f"Leaf {leaf['path']} has live workspace access and cannot enforce author_narrative_attachments exclusion"
+            )
+        for raw_key in scopes:
+            if not _attachment_allowed_by_policy(extra, leaf, proj, raw_key):
+                raise ValueError(
+                    f"Leaf {leaf['path']} has live workspace access and cannot enforce attachment exclusion for {raw_key!r}"
+                )
+
+
+def validate_run_projections(run: dict[str, Any]) -> dict[str, str]:
+    """Eagerly validate declared leaf_projections, attachment policies, and per-leaf floors at run admission."""
+    extra = _extract_policy_extra(run)
+    _validate_attachment_policy(extra)
+    leaves = [leaf for leaf in run.get("leaves", ()) if isinstance(leaf, dict) and isinstance(leaf.get("path"), str)]
+    if "leaf_projections" in extra and extra["leaf_projections"] is not None:
+        raw_map = extra["leaf_projections"]
+        if not isinstance(raw_map, dict):
+            raise ValueError("inputs.extra.leaf_projections must be a mapping")
+        eligible_keys, capability_keys = _leaf_identity_keys(leaves)
+        for key, value in raw_map.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError(f"Invalid leaf_projections key: {key!r}")
+            _extract_projection_mode_value(value, key)
+            if key in capability_keys:
+                raise ValueError(f"leaf_projections cannot target capability leaf: {key!r}")
+            if key not in eligible_keys:
+                raise ValueError(f"leaf_projections targets unknown leaf: {key!r}")
+    resolved = {leaf["path"]: resolve_leaf_projection(run, leaf) for leaf in leaves}
+    loop_cfg = (run.get("config") or {}).get("loop", {})
+    if isinstance(loop_cfg, dict) and "benchmark" in loop_cfg:
+        for path, proj in resolved.items():
+            if proj.mode in (PROJECTION_BLIND_PROBLEM_BRIEF, PROJECTION_REVIEWER_FACTUAL):
+                raise ValueError(f"Projection mode {proj.mode!r} is incompatible with benchmark loop leaf {path}")
+    _validate_live_workspace_exclusions(run, leaves, extra, resolved)
+    return {path: proj.mode for path, proj in resolved.items()}
+
+
+def _workflow_context_resource_candidates(resource: dict[str, Any]) -> list[str]:
+    candidates: list[str] = []
+    for key in ("path", "id"):
+        val = resource.get(key)
+        if isinstance(val, str) and val:
+            candidates.append(val)
+    raw_ids = resource.get("ids")
+    if isinstance(raw_ids, list):
+        candidates.extend(item for item in raw_ids if isinstance(item, str) and item)
+    for src in resource.get("sources") or ():
+        if not isinstance(src, dict):
+            continue
+        for key in ("path", "uri", "resource_id"):
+            val = src.get(key)
+            if isinstance(val, str) and val:
+                candidates.append(val)
+    return list(dict.fromkeys(candidates))
+
+
+def _check_leaf_context_resources(
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    inst: dict[str, Any],
+    projection: LeafProjection,
+) -> None:
+    for resource in inst.get("resources") or ():
+        if not isinstance(resource, dict) or resource.get("kind") != "context":
+            continue
+        if projection.mode == PROJECTION_BLIND_PROBLEM_BRIEF:
+            res_id = resource.get("ids") or resource.get("id") or "context"
+            raise ValueError(
+                f"Blind projection leaf {leaf['path']} cannot inherit workflow context resource {res_id!r}"
+            )
+        for candidate in _workflow_context_resource_candidates(resource):
+            if not attachment_visible_for_leaf(run, leaf, candidate, projection=projection):
+                raise ValueError(
+                    f"Workflow context resource {candidate!r} is excluded for leaf {leaf['path']}"
+                )
+
+
+def validate_workflow_context_resources(
+    run: dict[str, Any],
+    composition: dict[str, Any] | None,
+) -> None:
+    """Reject workflow kind='context' resources that violate blind mode or explicit attachment exclusions."""
+    if composition is None or not has_projection_policy(run):
+        return
+    instances = {
+        item["path"]: item
+        for item in composition.get("instances", ())
+        if isinstance(item, dict) and isinstance(item.get("path"), str)
+    }
+    for leaf in run.get("leaves", ()):
+        if not isinstance(leaf, dict) or not isinstance(leaf.get("path"), str):
+            continue
+        projection = effective_run_projection(run, leaf)
+        if projection.mode != PROJECTION_BLIND_PROBLEM_BRIEF and not has_attachment_exclusions(run, projection):
+            continue
+        inst = instances.get(leaf["path"])
+        if isinstance(inst, dict):
+            _check_leaf_context_resources(run, leaf, inst, projection)
+
+
+validate_blind_workflow_resources = validate_workflow_context_resources
+
+
+def effective_run_projection(run: dict[str, Any], leaf: dict[str, Any]) -> LeafProjection:
+    """Resolve projection honoring recorded projection_policy so pre-PR historical runs replay cleanly."""
+    if not has_projection_policy(run):
+        return _DEFAULT_PROJECTION
+    return resolve_leaf_projection(run, leaf)
+
+
+def is_blind_proposer_leaf(
+    config_or_run: dict[str, Any],
+    leaf_path: str,
+    *,
+    run: dict[str, Any] | None = None,
+) -> bool:
+    """Return True when the host locks this leaf to the tool-less blind Problem Brief projection."""
+    if run is not None and not has_projection_policy(run):
+        return False
+    source = run if run is not None else config_or_run
+    return declared_projection_mode(source, leaf_path) == PROJECTION_BLIND_PROBLEM_BRIEF
+
+
+def _is_workspace_mode_leaf(run: dict[str, Any], path: str) -> bool:
+    raw_config = run.get("config")
+    config = raw_config if isinstance(raw_config, dict) else {}
+    routing = config.get("routing")
+    overrides = routing.get("node_overrides") if isinstance(routing, dict) else None
+    override = overrides.get(path) if isinstance(overrides, dict) else None
+    if isinstance(override, dict) and isinstance(override.get("mode"), str):
+        return override["mode"] == "workspace-task-mcp"
+    if config.get("mode") == "workspace-task-mcp":
+        return True
+    admission = run.get("admission")
+    routes = admission.get("routes") if isinstance(admission, dict) else None
+    return isinstance(routes, list) and any(
+        isinstance(row, dict) and row.get("path") == path and row.get("mode") == "workspace-task-mcp"
+        for row in routes
+    )
+
+
+def is_workspace_producer_leaf(
+    run: dict[str, Any],
+    leaf: dict[str, Any] | None,
+    nstate: dict[str, Any] | None = None,
+) -> bool:
+    """Return True when a leaf is workspace-authorized, ran in workspace-task-mcp mode, or saved workspace capture."""
+    raw_config = run.get("config")
+    config: dict[str, Any] = raw_config if isinstance(raw_config, dict) else {}
+    if isinstance(leaf, dict):
+        if _workspace.workspace_authorized(config, leaf):
+            return True
+        path = leaf.get("path")
+        if isinstance(path, str) and _workspace.is_workspace_leaf(leaf) and _is_workspace_mode_leaf(run, path):
+            return True
+    return isinstance(nstate, dict) and (
+        isinstance(nstate.get("workspace_artifact"), dict) or isinstance(nstate.get("workspace_receipt"), dict)
+    )
+
+
+def _has_workspace_upstream(run: dict[str, Any], leaf: dict[str, Any]) -> bool:
+    by_path = {item["path"]: item for item in run.get("leaves", ()) if isinstance(item, dict) and "path" in item}
+    raw_states = run.get("node_states")
+    node_states: dict[str, Any] = raw_states if isinstance(raw_states, dict) else {}
+    pending = list(leaf.get("leaf_depends_on", leaf.get("depends_on", ())))
+    seen: set[str] = set()
+    while pending:
+        dep = pending.pop()
+        if dep in seen:
+            continue
+        seen.add(dep)
+        producer = by_path.get(dep)
+        nstate = node_states.get(dep)
+        if is_workspace_producer_leaf(run, producer, nstate if isinstance(nstate, dict) else None):
+            return True
+        if producer is not None:
+            pending.extend(producer.get("leaf_depends_on", producer.get("depends_on", ())))
+    return False
+
+
+def _is_reviewer_only_workflow(run: dict[str, Any]) -> bool:
+    agent_leaves = [
+        item for item in run.get("leaves", ())
+        if isinstance(item, dict) and "capability" not in item
+    ]
+    return bool(agent_leaves) and all(item.get("role") == "reviewer" for item in agent_leaves)
+
+
+def _is_locked_reviewer_leaf(run: dict[str, Any], leaf: dict[str, Any]) -> bool:
+    if "capability" in leaf or leaf.get("role") != "reviewer":
+        return False
+    loop_cfg = (run.get("config") or {}).get("loop", {})
+    if isinstance(loop_cfg, dict) and "benchmark" in loop_cfg and leaf["path"] == benchmark.REVIEW:
+        return False
+    coverage_kind = ((run.get("admission") or {}).get("coverage") or {}).get("kind")
+    extra = _extract_extra(run)
+    return (
+        coverage_kind in ("workspace-loop", "review-leaves", "optimization-loop")
+        or _has_workspace_upstream(run, leaf)
+        or (_is_reviewer_only_workflow(run) and not leaf.get("depends_on"))
+        or bool(_FACTUAL_EXTRA_KEYS.intersection(extra))
+    )
+
+
+def resolve_leaf_projection(run: dict[str, Any], leaf: dict[str, Any]) -> LeafProjection:
+    """Determine the host-enforced input projection policy for one leaf."""
+    if "capability" in leaf:
+        return _DEFAULT_PROJECTION
+    explicit = declared_projection_mode(run, leaf["path"], leaf)
+    coverage_kind = ((run.get("admission") or {}).get("coverage") or {}).get("kind")
+    loop_cfg = (run.get("config") or {}).get("loop", {})
+    if _is_locked_reviewer_leaf(run, leaf):
+        if explicit is not None:
+            if explicit not in (PROJECTION_REVIEWER_FACTUAL, PROJECTION_BLIND_PROBLEM_BRIEF):
+                raise ValueError(
+                    f"Cannot downgrade locked reviewer leaf {leaf['path']} to projection {explicit!r}"
+                )
+            projection = _PROJECTION_BY_MODE[explicit]
+        else:
+            projection = _REVIEWER_PROJECTION
+    elif explicit is not None:
+        projection = _PROJECTION_BY_MODE[explicit]
+    else:
+        projection = _DEFAULT_PROJECTION
+    if projection.mode == PROJECTION_BLIND_PROBLEM_BRIEF and (
+        coverage_kind == "workspace-loop" or _has_workspace_upstream(run, leaf)
+    ):
+        raise ValueError(
+            f"Projection mode 'blind_problem_brief' is incompatible with workspace-loop leaf {leaf['path']}"
+        )
+    if isinstance(loop_cfg, dict) and "benchmark" in loop_cfg and projection.mode in (
+        PROJECTION_BLIND_PROBLEM_BRIEF,
+        PROJECTION_REVIEWER_FACTUAL,
+    ):
+        raise ValueError(
+            f"Projection mode {projection.mode!r} is incompatible with benchmark loop leaf {leaf['path']}"
+        )
+    return projection
+
+
+def has_factual_reviewer_downstream(run: dict[str, Any], producer_leaf: dict[str, Any]) -> bool:
+    """Return True when any downstream leaf of producer_leaf runs under reviewer_factual_manifest."""
+    if not has_projection_policy(run):
+        return False
+    producer_path = producer_leaf.get("path")
+    if not isinstance(producer_path, str) or not producer_path:
+        return False
+    leaves = [item for item in run.get("leaves", ()) if isinstance(item, dict) and isinstance(item.get("path"), str)]
+    dependents: dict[str, list[dict[str, Any]]] = {}
+    for item in leaves:
+        for dep in item.get("depends_on", ()):
+            if isinstance(dep, str):
+                dependents.setdefault(dep, []).append(item)
+    seen: set[str] = set()
+    pending = list(dependents.get(producer_path, ()))
+    while pending:
+        current = pending.pop()
+        path = current["path"]
+        if path in seen:
+            continue
+        seen.add(path)
+        if resolve_leaf_projection(run, current).mode == PROJECTION_REVIEWER_FACTUAL:
+            return True
+        pending.extend(dependents.get(path, ()))
+    return False
+
+
+def _matches_audience(entry: Any, leaf: dict[str, Any], projection: LeafProjection) -> bool:
+    if entry is None:
+        return True
+    allowed = {entry} if isinstance(entry, str) else set(entry) if isinstance(entry, list) else set()
+    identities = {leaf.get("path"), leaf.get("short_path"), leaf.get("role"), projection.mode}
+    return bool(allowed & {item for item in identities if isinstance(item, str)})
+
+
+def has_attachment_exclusions(run: dict[str, Any], projection: LeafProjection) -> bool:
+    """Return True when the run declares attachment narrative or audience exclusions for this leaf."""
+    if not has_projection_policy(run):
+        return False
+    if projection.strip_operator_evidence or projection.strip_context_files:
+        return True
+    extra = _extract_policy_extra(run)
+    _validate_attachment_policy(extra)
+    if projection.mode == PROJECTION_REVIEWER_FACTUAL and extra.get("author_narrative_attachments"):
+        return True
+    return bool(extra.get("attachment_scopes"))
+
+
+def _normalize_match_path(path: str, match_opts: tuple[bool, bool, tuple[str, ...]]) -> str:
+    case_insensitive, unicode_norm, ci_dirs = match_opts
+    norm = unicodedata.normalize("NFC", path) if (unicode_norm or case_insensitive) else path
+    if case_insensitive:
+        return norm.casefold()
+    for ci_dir in ci_dirs:
+        if path == ci_dir:
+            return unicodedata.normalize("NFC", path) if unicode_norm else path
+        prefix = ci_dir + "/"
+        if path.startswith(prefix):
+            suffix = unicodedata.normalize("NFC", path[len(prefix):]).casefold()
+            return prefix + suffix
+    return norm
+
+
+def _path_under_ci_dir(path: str, ci_dirs: tuple[str, ...]) -> bool:
+    return any(path == ci_dir or path.startswith(ci_dir + "/") for ci_dir in ci_dirs)
+
+
+def _attachment_pattern_matches(
+    canon_pattern: str,
+    canon_name: str,
+    canon_base: str,
+    *,
+    ambiguous_dir: bool = False,
+    match_opts: tuple[bool, bool, tuple[str, ...]] = (False, False, ()),
+) -> bool:
+    if not canon_pattern:
+        return False
+    case_insensitive, unicode_norm, ci_dirs = match_opts
+    pat = _normalize_match_path(canon_pattern, match_opts)
+    name = _normalize_match_path(canon_name, match_opts)
+    base_ci = case_insensitive or _path_under_ci_dir(canon_name, ci_dirs) or _path_under_ci_dir(canon_pattern, ci_dirs)
+    base_opts = (base_ci, unicode_norm or base_ci, ())
+    base = _normalize_match_path(canon_base, base_opts)
+    pat_base = _normalize_match_path(PurePosixPath(canon_pattern).name, base_opts)
+    if pat == name or ("/" not in canon_pattern and pat_base == base):
+        return True
+    return ambiguous_dir and "/" in canon_pattern and pat_base == base
+
+
+def _matching_scope_rules(
+    scopes: dict[Any, Any],
+    canon_name: str,
+    canon_base: str,
+    *,
+    ambiguous_dir: bool = False,
+    match_opts: tuple[bool, bool, tuple[str, ...]] = (False, False, ()),
+) -> list[dict[str, Any]]:
+    case_insensitive, unicode_norm, ci_dirs = match_opts
+    name = _normalize_match_path(canon_name, match_opts)
+    name_in_ci = case_insensitive or _path_under_ci_dir(canon_name, ci_dirs)
+    exact: list[dict[str, Any]] = []
+    base_matches: list[dict[str, Any]] = []
+    ambiguous_matches: list[dict[str, Any]] = []
+    for raw_key, rule in scopes.items():
+        canon_key = canonical_attachment_path(raw_key, reject_parent=True)
+        cmp_key = _normalize_match_path(canon_key, match_opts)
+        base_ci = name_in_ci or _path_under_ci_dir(canon_key, ci_dirs)
+        base_opts = (base_ci, unicode_norm or base_ci, ())
+        cmp_base = _normalize_match_path(canon_base, base_opts)
+        key_base = _normalize_match_path(PurePosixPath(canon_key).name, base_opts)
+        if cmp_key == name:
+            exact.append(rule)
+        elif "/" not in canon_key and key_base == cmp_base:
+            base_matches.append(rule)
+        elif ambiguous_dir and "/" in canon_key and key_base == cmp_base:
+            ambiguous_matches.append(rule)
+    if exact:
+        return [*exact, *ambiguous_matches]
+    if base_matches:
+        return [*base_matches, *ambiguous_matches]
+    return ambiguous_matches
+
+
+def attachment_visible_for_leaf(
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    name: str,
+    *,
+    projection: LeafProjection | None = None,
+    ambiguous_dir: bool = False,
+) -> bool:
+    """Return whether a context, repository, or operator-evidence path may be exposed to this leaf."""
+    if not has_projection_policy(run):
+        return True
+    active = effective_run_projection(run, leaf) if projection is None else projection
+    if active.strip_operator_evidence or active.strip_context_files:
+        return False
+    if not has_attachment_exclusions(run, active):
+        return True
+    extra = _extract_policy_extra(run)
+    _validate_attachment_policy(extra)
+    ctx = run.get("initial_context") or {}
+    case_insensitive = bool(ctx.get("case_insensitive_fs"))
+    unicode_norm = bool(ctx.get("unicode_normalization_insensitive")) or case_insensitive
+    raw_ci_dirs = ctx.get("case_insensitive_dirs")
+    ci_dirs = tuple(
+        d.strip("/") for d in raw_ci_dirs if isinstance(d, str) and d.strip("/")
+    ) if isinstance(raw_ci_dirs, list) else ()
+    return _attachment_allowed_by_policy(
+        extra,
+        leaf,
+        active,
+        name,
+        (ambiguous_dir, (case_insensitive, unicode_norm, ci_dirs)),
+    )
+
+
+def attachment_entry_visible_for_leaf(
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    item: dict[str, Any],
+    *,
+    projection: LeafProjection | None = None,
+) -> bool:
+    """Check visibility against transport name, original source paths, and any ambiguous basename-only sources."""
+    candidates: list[str] = []
+    for key in ("name", "source"):
+        raw = item.get(key)
+        if isinstance(raw, str) and raw:
+            candidates.append(raw)
+    raw_sources = item.get("source_paths")
+    if isinstance(raw_sources, list):
+        candidates.extend(src for src in raw_sources if isinstance(src, str) and src)
+    ambiguous: list[str] = []
+    raw_amb = item.get("ambiguous_sources")
+    if isinstance(raw_amb, list):
+        ambiguous.extend(src for src in raw_amb if isinstance(src, str) and src)
+    if not candidates and not ambiguous:
+        return attachment_visible_for_leaf(run, leaf, "", projection=projection)
+    if not all(attachment_visible_for_leaf(run, leaf, cand, projection=projection) for cand in candidates):
+        return False
+    return all(
+        attachment_visible_for_leaf(run, leaf, cand, projection=projection, ambiguous_dir=True)
+        for cand in ambiguous
+    )
+
+
+def check_exposed_paths_for_leaf(
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    paths: Any,
+    *,
+    projection: LeafProjection,
+    label: str,
+) -> None:
+    """Fail closed when a sealed repository view or capture exposes an explicitly excluded path."""
+    if not has_attachment_exclusions(run, projection):
+        return
+    for item in paths:
+        if isinstance(item, str) and item and not attachment_visible_for_leaf(run, leaf, item, projection=projection):
+            raise ValueError(f"{label} exposes excluded attachment {item!r} for leaf {leaf['path']}")
+
+
+def _authoritative_clarifications(extra: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = extra.get("binding_clarifications")
+    if not isinstance(raw, list):
+        return []
+    accepted: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        source = item.get("source")
+        text = item.get("text")
+        if not isinstance(source, str) or not isinstance(text, str) or not text.strip():
+            continue
+        lowered = source.strip().lower()
+        if any(
+            lowered == prefix or lowered.startswith(tuple(prefix + delim for delim in _CLARIFICATION_DELIMITERS))
+            for prefix in _ALLOWED_CLARIFICATION_SOURCES
+        ):
+            accepted.append({"source": source.strip(), "text": text})
+    return accepted
+
+
+def _workspace_receipt_is_clean(selected: dict[str, Any]) -> bool:
+    if "git_status_ok" in selected:
+        return (
+            selected.get("git_status_ok") is True
+            and isinstance(selected.get("git_status_short"), list)
+            and not selected["git_status_short"]
+            and selected.get("working_tree_dirty") is not True
+        )
+    if "working_tree_dirty" in selected:
+        return selected.get("working_tree_dirty") is False and not selected.get("git_status_short")
+    return False
+
+
+def _workspace_candidate_digest(selected: dict[str, Any]) -> str | None:
+    raw_art = selected.get("artifact_sha256")
+    art_sha = raw_art.strip().lower() if isinstance(raw_art, str) and _SHA256_RE.fullmatch(raw_art.strip().lower()) else None
+    if not _workspace_receipt_is_clean(selected):
+        return f"workspace-capture:{art_sha}" if art_sha else None
+    head = selected.get("round_end_head")
+    if isinstance(head, str) and (cleaned := head.strip()) and _FULL_COMMIT_RE.fullmatch(cleaned):
+        return cleaned.lower()
+    return f"workspace-capture:{art_sha}" if art_sha else None
+
+
+def _normalize_hex_identity(value: Any) -> Any:
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if _FULL_COMMIT_RE.fullmatch(cleaned) or _SHA256_RE.fullmatch(cleaned.lower()):
+            return cleaned.lower()
+    return value
+
+
+def _repo_view_summary(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    summary = {
+        key: _normalize_hex_identity(raw[key])
+        for key in ("commit", "sha256")
+        if isinstance(raw.get(key), str) and raw[key]
+    }
+    return summary or None
+
+
+def _resolve_candidate_digest(
+    run: dict[str, Any],
+    workspace_receipts: list[dict[str, Any]],
+) -> tuple[str | None, bool]:
+    """Resolve ``(candidate_digest, attested)``; only host-attested identities may certify checks."""
+    if workspace_receipts:
+        digest = _workspace_candidate_digest(workspace_receipts[-1])
+        return digest, digest is not None
+    ctx = run.get("initial_context") or {}
+    repo_view = ctx.get("repo_view")
+    if isinstance(repo_view, dict) and isinstance(repo_view.get("commit"), str) and _FULL_COMMIT_RE.fullmatch(repo_view["commit"].strip()):
+        return repo_view["commit"].strip().lower(), True
+    packet = ctx.get("review_packet")
+    if isinstance(packet, dict) and isinstance(packet.get("packet_sha256"), str) and _SHA256_RE.fullmatch(packet["packet_sha256"].strip().lower()):
+        return packet["packet_sha256"].strip().lower(), True
+    extra = _extract_extra(run)
+    subject = extra.get("candidate_subject")
+    if isinstance(subject, dict) and isinstance(subject.get("digest"), str):
+        cleaned = subject["digest"].strip()
+        if _SUBJECT_DIGEST_RE.fullmatch(cleaned):
+            return cleaned.lower(), False
+    return None, False
+
+
+def _sanitize_check_id_checked(receipt: dict[str, Any], *, host_verified: bool = False) -> tuple[str, bool]:
+    raw = receipt.get("check_id") if (host_verified or "check_id" in receipt) else receipt.get("name")
+    if isinstance(raw, str) and (cleaned := raw.strip()) and _CHECK_ID_RE.fullmatch(cleaned):
+        return cleaned, False
+    return "invalid_check_id", True
+
+
+def _sanitize_check_status(raw: Any) -> str:
+    if isinstance(raw, str) and (cleaned := raw.strip().lower()) in _ALLOWED_CHECK_STATUSES:
+        return cleaned
+    return "unknown"
+
+
+def _sanitize_check_source(raw: Any, *, host_verified: bool) -> str:
+    if host_verified:
+        return "host"
+    if isinstance(raw, str) and (cleaned := raw.strip().lower()) in _ALLOWED_CHECK_SOURCES:
+        return cleaned
+    return "unknown"
+
+
+def _sanitize_subject_digest(raw: Any) -> tuple[str | None, bool]:
+    if not isinstance(raw, str) or not (cleaned := raw.strip()):
+        return None, False
+    if not _SUBJECT_DIGEST_RE.fullmatch(cleaned):
+        return None, True
+    return cleaned.lower(), False
+
+
+def _normalize_host_check_evidence_ref(raw: Any) -> str:
+    if not isinstance(raw, str) or not (cleaned := raw.strip()) or len(cleaned) > _MAX_EVIDENCE_REF_LEN or any(
+        ch.isspace() for ch in cleaned
+    ):
+        raise ValueError(f"Invalid host check evidence_ref: {raw!r}")
+    canonical = canonical_attachment_path(cleaned, reject_parent=True)
+    if not canonical:
+        raise ValueError(f"Invalid host check evidence_ref: {raw!r}")
+    return canonical
+
+
+def _normalize_optional_host_check_fields(receipt: dict[str, Any], normalized: dict[str, Any]) -> None:
+    if "round" in receipt:
+        rec_round = receipt["round"]
+        if type(rec_round) is not int or rec_round < 1:
+            raise ValueError(f"Host check round must be a positive integer, got {rec_round!r}")
+        normalized["round"] = rec_round
+    if "exit_code" in receipt:
+        exit_code = receipt["exit_code"]
+        if type(exit_code) is not int:
+            raise ValueError(f"Host check exit_code must be an integer, got {exit_code!r}")
+        normalized["exit_code"] = exit_code
+    if (ev := receipt.get("evidence_ref")) is not None:
+        normalized["evidence_ref"] = _normalize_host_check_evidence_ref(ev)
+    if (diag := receipt.get("diagnostic")) is not None:
+        if not isinstance(diag, str):
+            raise ValueError("Host check diagnostic must be a string")
+        if diag.strip():
+            normalized["diagnostic"] = diag[:_MAX_DIAGNOSTIC_LEN]
+
+
+def normalize_host_check_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize a host-recorded fixed-check receipt before durable persistence."""
+    if not isinstance(receipt, dict):
+        raise ValueError("Host check receipt must be a mapping")
+    raw_id = receipt.get("check_id")
+    if not isinstance(raw_id, str) or not (check_id := raw_id.strip()) or not _CHECK_ID_RE.fullmatch(check_id):
+        raise ValueError(f"Invalid host check_id: {raw_id!r}")
+    raw_status = receipt.get("status")
+    if not isinstance(raw_status, str) or (status := raw_status.strip().lower()) not in _ALLOWED_CHECK_STATUSES:
+        raise ValueError(f"Invalid host check status: {raw_status!r}")
+    observed_digest, invalid_digest = _sanitize_subject_digest(receipt.get("subject_digest"))
+    if observed_digest is None or invalid_digest:
+        raise ValueError(f"Host check receipt requires a valid subject_digest, got {receipt.get('subject_digest')!r}")
+    normalized: dict[str, Any] = {
+        "check_id": check_id,
+        "status": status,
+        "subject_digest": observed_digest,
+    }
+    _normalize_optional_host_check_fields(receipt, normalized)
+    if normalized["status"] == "passed" and "exit_code" in normalized and normalized["exit_code"] != 0:
+        raise ValueError(
+            f"Host check receipt cannot record status='passed' with nonzero exit_code={normalized['exit_code']}"
+        )
+    return normalized
+
+
+def _safe_evidence_ref(
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    projection: LeafProjection,
+    raw: Any,
+) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > _MAX_EVIDENCE_REF_LEN or any(ch.isspace() for ch in cleaned):
+        return None
+    try:
+        canonical = canonical_attachment_path(cleaned, reject_parent=True)
+        if not canonical or not attachment_visible_for_leaf(run, leaf, canonical, projection=projection):
+            return None
+    except ValueError:
+        return None
+    return canonical
+
+
+def _stale_check_entry(
+    check_id: str,
+    reason: str,
+    expected_digest: str | None,
+    observed_digest: str | None,
+    rec_round: int | None,
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "check_id": check_id,
+        "status": "stale_rejected",
+        "authority_effect": "none",
+        "certifies_candidate": False,
+        "reason": reason,
+        "expected_subject_digest": expected_digest,
+        "observed_subject_digest": observed_digest,
+    }
+    if rec_round is not None:
+        entry["round"] = rec_round
+    return entry
+
+
+def _host_check_invalid_reason(
+    invalid_check_id: bool,
+    status: str,
+    raw_exit: Any,
+    rec_round: int | None,
+    dispatch_round: int | None,
+) -> str | None:
+    if invalid_check_id:
+        return "invalid_check_id"
+    if dispatch_round is not None:
+        if rec_round is None:
+            return "missing_round_binding"
+        if rec_round != dispatch_round:
+            return "prior_round_receipt"
+    if raw_exit is not _UNSET and type(raw_exit) is not int:
+        return "invalid_exit_code"
+    if status == "passed" and type(raw_exit) is int and raw_exit != 0:
+        return "contradictory_exit_code"
+    return None
+
+
+def _stale_check_reason(
+    host_info: tuple[bool, bool, str, Any, int | None, int | None],
+    digests: tuple[str | None, str | None, bool],
+) -> str | None:
+    host_verified, invalid_check_id, status, raw_exit, rec_round, dispatch_round = host_info
+    candidate_digest, observed_digest, invalid_digest = digests
+    if host_verified and (
+        host_reason := _host_check_invalid_reason(invalid_check_id, status, raw_exit, rec_round, dispatch_round)
+    ) is not None:
+        return host_reason
+    if candidate_digest is None or observed_digest is None or observed_digest != candidate_digest:
+        return (
+            "missing_candidate_digest"
+            if candidate_digest is None
+            else "invalid_subject_digest"
+            if invalid_digest
+            else "missing_subject_digest"
+            if observed_digest is None
+            else "subject_digest_mismatch"
+        )
+    return None
+
+
+def _project_check_receipt(
+    receipt: dict[str, Any],
+    candidate: tuple[str | None, bool],
+    *,
+    flags: tuple[bool, bool, int | None],
+    visibility: tuple[dict[str, Any], dict[str, Any], LeafProjection],
+) -> dict[str, Any]:
+    run, leaf, projection = visibility
+    candidate_digest, candidate_attested = candidate
+    host_verified, superseded, dispatch_round = flags
+    check_id, invalid_check_id = _sanitize_check_id_checked(receipt, host_verified=host_verified)
+    status = _sanitize_check_status(receipt.get("status"))
+    observed_digest, invalid_digest = _sanitize_subject_digest(receipt.get("subject_digest"))
+    raw_round = receipt.get("round")
+    rec_round = raw_round if type(raw_round) is int else None
+    raw_exit = receipt.get("exit_code", _UNSET)
+    if (
+        reason := _stale_check_reason(
+            (host_verified, invalid_check_id, status, raw_exit, rec_round, dispatch_round),
+            (candidate_digest, observed_digest, invalid_digest),
+        )
+    ) is not None:
+        return _stale_check_entry(check_id, reason, candidate_digest, observed_digest, rec_round)
+    source = _sanitize_check_source(receipt.get("source"), host_verified=host_verified)
+    certifies = host_verified and candidate_attested and not superseded and status == "passed"
+    projected: dict[str, Any] = {
+        "check_id": check_id,
+        "status": status,
+        "source": source,
+        "provenance": "host_verified" if host_verified else "unverified_input",
+        "subject_digest": observed_digest,
+        "authority_effect": "verified_host_check" if certifies else "none",
+        "certifies_candidate": certifies,
+    }
+    if rec_round is not None:
+        projected["round"] = rec_round
+    if superseded:
+        projected["superseded"] = True
+    elif host_verified and status == "passed" and not candidate_attested:
+        projected["reason"] = "unattested_candidate_digest"
+    if type(raw_exit) is int:
+        projected["exit_code"] = raw_exit
+    if (ev_ref := _safe_evidence_ref(run, leaf, projection, receipt.get("evidence_ref"))) is not None:
+        projected["evidence_ref"] = ev_ref
+    if host_verified and isinstance(receipt.get("diagnostic"), str) and receipt["diagnostic"].strip():
+        projected["diagnostic"] = receipt["diagnostic"]
+    return projected
+
+
+def _project_checks(
+    visibility: tuple[dict[str, Any], dict[str, Any], LeafProjection],
+    extra: dict[str, Any],
+    candidate: tuple[str | None, bool],
+    *,
+    host_check_receipts: list[dict[str, Any]],
+    dispatch_round: int,
+) -> list[dict[str, Any]]:
+    projected: list[dict[str, Any]] = []
+    if isinstance(host_check_receipts, list):
+        host_dicts = [item for item in host_check_receipts if isinstance(item, dict)]
+        latest_idx: dict[tuple[str, str], int] = {}
+        for idx, item in enumerate(host_dicts):
+            item_round = item.get("round")
+            if type(item_round) is not int or item_round != dispatch_round:
+                continue
+            cid, invalid_id = _sanitize_check_id_checked(item, host_verified=True)
+            if invalid_id:
+                continue
+            obs_digest, invalid_digest = _sanitize_subject_digest(item.get("subject_digest"))
+            if obs_digest is None or invalid_digest:
+                continue
+            latest_idx[(cid, obs_digest)] = idx
+        for idx, item in enumerate(host_dicts):
+            cid, invalid_id = _sanitize_check_id_checked(item, host_verified=True)
+            item_round = item.get("round")
+            same_round = type(item_round) is int and item_round == dispatch_round
+            obs_digest, invalid_digest = _sanitize_subject_digest(item.get("subject_digest"))
+            key = (cid, obs_digest) if (not invalid_id and obs_digest is not None and not invalid_digest) else None
+            superseded = same_round and key is not None and key in latest_idx and idx < latest_idx[key]
+            projected.append(
+                _project_check_receipt(
+                    item,
+                    candidate,
+                    flags=(True, superseded, dispatch_round),
+                    visibility=visibility,
+                )
+            )
+    raw_extra = extra.get("check_receipts") if isinstance(extra.get("check_receipts"), list) else extra.get("checks")
+    if isinstance(raw_extra, list):
+        projected.extend(
+            _project_check_receipt(
+                item,
+                candidate,
+                flags=(False, False, dispatch_round),
+                visibility=visibility,
+            )
+            for item in raw_extra
+            if isinstance(item, dict)
+        )
+    return projected
+
+
+def _strip_keys(value: Any, forbidden: frozenset[str]) -> Any:
+    if isinstance(value, dict):
+        return {k: _strip_keys(v, forbidden) for k, v in value.items() if k not in forbidden}
+    if isinstance(value, list):
+        return [_strip_keys(item, forbidden) for item in value]
+    return value
+
+
+def _strip_reviewer_nested_keys(value: Any) -> Any:
+    return _strip_keys(value, _REVIEWER_FORBIDDEN_NESTED_KEYS)
+
+
+def _build_contract_section(
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    extra: dict[str, Any],
+    projection: LeafProjection,
+) -> dict[str, Any]:
+    ctx = run.get("initial_context") or {}
+    contract: dict[str, Any] = {}
+    if ctx.get("goal"):
+        contract["goal"] = ctx["goal"]
+    task_file = ctx.get("task_file")
+    if (
+        isinstance(task_file, dict)
+        and isinstance(task_file.get("source"), str)
+        and attachment_entry_visible_for_leaf(run, leaf, task_file, projection=projection)
+    ):
+        contract["task_ref"] = task_file["source"]
+    for key in ("acceptance_ref", "scope", "hard_constraints"):
+        if key in extra and extra[key] is not None:
+            contract[key] = _strip_reviewer_nested_keys(extra[key])
+    if "hard_constraints" not in contract and isinstance(extra.get("problem_brief"), dict):
+        pb_constraints = extra["problem_brief"].get("hard_constraints")
+        if pb_constraints is not None:
+            contract["hard_constraints"] = _strip_reviewer_nested_keys(pb_constraints)
+    clarifications = _authoritative_clarifications(extra)
+    if clarifications:
+        contract["binding_clarifications"] = clarifications
+    return contract
+
+
+def _build_subject_section(
+    run: dict[str, Any],
+    extra: dict[str, Any],
+    workspace_receipts: list[dict[str, Any]],
+) -> tuple[dict[str, Any], tuple[str | None, bool]]:
+    ctx = run.get("initial_context") or {}
+    candidate = _resolve_candidate_digest(run, workspace_receipts)
+    candidate_digest = candidate[0]
+    subject: dict[str, Any] = {}
+    if candidate_digest is not None:
+        subject["candidate_digest"] = candidate_digest
+    baseline_rv = _repo_view_summary(ctx.get("repo_view"))
+    candidate_rv = (
+        _repo_view_summary(workspace_receipts[-1].get("workspace_repo_view"))
+        if workspace_receipts
+        else baseline_rv
+    )
+    if candidate_rv is not None:
+        subject["repo_view"] = candidate_rv
+    if baseline_rv is not None and baseline_rv != candidate_rv:
+        subject["baseline_repo_view"] = baseline_rv
+    if workspace_receipts:
+        hex_keys = frozenset({"round_end_head", "round_start_head", "artifact_sha256"})
+        subject["workspace_captures"] = [
+            {
+                key: (_normalize_hex_identity(rec[key]) if key in hex_keys else rec[key])
+                for key in (
+                    "instance",
+                    "round_end_head",
+                    "round_start_head",
+                    "working_tree_dirty",
+                    "artifact_uri",
+                    "artifact_sha256",
+                )
+                if key in rec
+            }
+            for rec in workspace_receipts
+        ]
+    if isinstance(extra.get("candidate_subject"), dict):
+        cand_ref = _strip_reviewer_nested_keys(extra["candidate_subject"])
+        if isinstance(cand_ref, dict) and "digest" in cand_ref:
+            raw_cand = cand_ref.get("digest")
+            cleaned_cand = raw_cand.strip() if isinstance(raw_cand, str) else ""
+            if _SUBJECT_DIGEST_RE.fullmatch(cleaned_cand):
+                cand_ref["digest"] = cleaned_cand.lower()
+            else:
+                cand_ref.pop("digest", None)
+        subject["candidate_ref"] = cand_ref
+    if "incumbent" in extra and extra["incumbent"] is not None:
+        subject["incumbent"] = _strip_reviewer_nested_keys(extra["incumbent"])
+    if (
+        isinstance(extra.get("incumbent_digest"), str)
+        and (cleaned_inc := extra["incumbent_digest"].strip())
+        and _SUBJECT_DIGEST_RE.fullmatch(cleaned_inc)
+    ):
+        subject["incumbent_digest"] = cleaned_inc.lower()
+    return subject, candidate
+
+
+def project_reviewer_factual_manifest(
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    *,
+    workspace_receipts: list[dict[str, Any]],
+    dispatch_round: int,
+    host_check_receipts: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Build the 4-field host-projected Reviewer Factual Manifest (contract, subject, checks, measurement)."""
+    if type(dispatch_round) is not int or dispatch_round < 1:
+        raise ValueError(f"Reviewer factual manifest requires a positive integer dispatch_round, got {dispatch_round!r}")
+    projection = _REVIEWER_PROJECTION
+    extra = _extract_extra(run)
+    ws_list = list(workspace_receipts)
+    contract = _build_contract_section(run, leaf, extra, projection)
+    subject, candidate = _build_subject_section(run, extra, ws_list)
+    checks = _project_checks(
+        (run, leaf, projection),
+        extra,
+        candidate,
+        host_check_receipts=host_check_receipts,
+        dispatch_round=dispatch_round,
+    )
+    measurement = extra.get("measurement") if extra.get("measurement") is not None else extra.get("measurement_claims")
+    return {
+        "contract": contract,
+        "subject": subject,
+        "checks": checks,
+        "measurement": _strip_reviewer_nested_keys(measurement) if measurement is not None else {},
+    }
+
+
+def should_render_reviewer_manifest(
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    projection: LeafProjection,
+    *,
+    workspace_receipts: list[dict[str, Any]] | None = None,
+) -> bool:
+    """Emit the 4-field factual manifest for every reviewer projected under reviewer_factual_manifest."""
+    del run, leaf, workspace_receipts
+    return projection.mode == PROJECTION_REVIEWER_FACTUAL
+
+
+def render_reviewer_factual_manifest_lines(
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    *,
+    workspace_receipts: list[dict[str, Any]],
+    dispatch_round: int,
+    host_check_receipts: list[dict[str, Any]],
+) -> list[str]:
+    manifest = project_reviewer_factual_manifest(
+        run,
+        leaf,
+        workspace_receipts=workspace_receipts,
+        dispatch_round=dispatch_round,
+        host_check_receipts=host_check_receipts,
+    )
+    return ["", REVIEWER_MANIFEST_HEADING, json.dumps(manifest, sort_keys=True, ensure_ascii=False)]
+
+
+def sanitized_structured_extra(
+    extra: dict[str, Any],
+    projection: LeafProjection,
+    *,
+    legacy: bool = False,
+) -> dict[str, Any]:
+    """Filter raw Structured Parameters according to the leaf projection policy (verbatim for legacy runs)."""
+    if legacy:
+        return dict(extra)
+    if projection.mode == PROJECTION_BLIND_PROBLEM_BRIEF:
+        return {}
+    if projection.mode == PROJECTION_REVIEWER_FACTUAL:
+        # Factual-manifest fields, internal routing metadata, and author/check narratives are projected or stripped.
+        excluded = _FACTUAL_EXTRA_KEYS | _REVIEWER_FORBIDDEN_NESTED_KEYS | _PROJECTION_INTERNAL_EXTRA_KEYS
+        return {k: _strip_reviewer_nested_keys(v) for k, v in extra.items() if k not in excluded}
+    return {k: v for k, v in extra.items() if k not in _POLICY_EXTRA_KEYS}
+
+
+def render_blind_problem_brief_lines(run: dict[str, Any]) -> list[str]:
+    """Render the stripped host-projected Problem Brief for a tool-less Blind Optimization Proposer."""
+    ctx = run.get("initial_context") or {}
+    extra = _extract_extra(run)
+    raw_brief_obj = extra.get("problem_brief")
+    raw_brief: dict[str, Any] = raw_brief_obj if isinstance(raw_brief_obj, dict) else {}
+    forbidden = _REVIEWER_FORBIDDEN_NESTED_KEYS | _BLIND_FORBIDDEN_KEYS
+    brief: dict[str, Any] = {}
+    if ctx.get("goal"):
+        brief["objective"] = ctx["goal"]
+    for key in ("hard_constraints", "measured_target", "relevant_physics_summary"):
+        value = raw_brief.get(key) if key in raw_brief else extra.get(key)
+        if value is not None:
+            brief[key] = _strip_keys(value, forbidden)
+    return ["", BLIND_BRIEF_HEADING, json.dumps(brief, sort_keys=True, ensure_ascii=False)]
+
+
+def render_factual_upstream_entry(
+    reference: dict[str, str] | None,
+    producer_path: str,
+    run_id: Any,
+) -> list[str]:
+    """Render an upstream author identity line without persuasive narrative or artifacts.response prose."""
+    if reference is not None:
+        return [
+            f"- {reference['instance']} [run={reference['run_id']} input_sha256={reference['input_digest']} "
+            f"result_sha256={reference['result_sha256']} narrative_stripped=true]"
+        ]
+    return [f"- {producer_path} [attempt={run_id} narrative_stripped=true]"]

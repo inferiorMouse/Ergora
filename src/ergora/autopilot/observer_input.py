@@ -246,7 +246,7 @@ def _completed(state, directory, run, project, snapshot, *, verified_excerpts=Fa
                 prompt = observed["input"]["prompt"]
                 instance = next(i for i in observed["input"]["composition"]["instances"] if i["path"] == path)
                 inventory = _resources(state, observed, instance, attempt,
-                                       _agent_receipts.effective_leaf_mode(run["config"], path), receipt=verified.receipt)
+                                       _agent_receipts.effective_leaf_mode(run["config"], path, run=view), receipt=verified.receipt)
                 usage, count = _usage(state, observed, attempt)
             size = len(prompt.encode())
             if (type(node.get("prompt_bytes")) is not int or size != node["prompt_bytes"]
@@ -552,7 +552,7 @@ def _failed_attempt(state, directory, view, leaf, node, events):
     if type(tokens) is not int or tokens < 0:
         raise ValueError("Missing provider metering")
     if receipt is not None:
-        if _agent_receipts.effective_leaf_mode(view["config"], path) == "task-mcp":
+        if _agent_receipts.effective_leaf_mode(view["config"], path, run=view) == "task-mcp":
             _verify_restricted_mcp(state, observed, path, attempt, receipt)
         return tokens, None
     if node["status"] != "failed" or closing != "leaf_failed" or dispatch["round"] != view["round"]:

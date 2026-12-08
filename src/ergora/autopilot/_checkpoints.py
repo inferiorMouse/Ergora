@@ -310,6 +310,8 @@ def _archive_round(run: dict, *, revised_node: str | None = None) -> None:
             entry[field] = run.pop(field)
     if run.get("advisory_blocker_handoffs"):
         entry["advisory_blocker_handoffs"] = [dict(item) for item in run["advisory_blocker_handoffs"]]
+    if run.get("host_check_receipts"):
+        entry["host_check_receipts"] = [dict(item) for item in run["host_check_receipts"]]
     run["round_history"].append(entry)
 
 
@@ -334,6 +336,8 @@ def begin_next_round(
     run["cursor"] = next(index for index, path in enumerate(leaves) if path in reset)
     run["acceptance_report"] = None
     run["advisory_blocker_handoffs"] = carried
+    if "host_check_receipts" in run:
+        run["host_check_receipts"] = []
     run["feedback_notes"].append({"round": run["round"], "source": source, "note": note})
     for path in reset:
         node = run["node_states"][path]
@@ -1014,6 +1018,7 @@ def apply_node_decision(ctx: ExecContext, run: dict, request: DecisionRequest) -
         _archive_round(run, revised_node=pending["short_node"])
         run["round"] += 1
         run["acceptance_report"] = None
+        run["host_check_receipts"] = []
         run["advisory_blocker_handoffs"] = carried
         run["feedback_notes"].append({"round": run["round"], "source": source, "note": note})
         _store.reset_node_outcome(nstate)

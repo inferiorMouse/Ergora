@@ -17,9 +17,11 @@ from ergora.autopilot import (
     _checkpoints,
     _dispatch,
     _owner_receipts,
+    _projections,
     _receipts,
     _scheduler,
     _store,
+    _workspace,
     engine,
     profiles,
     specialist_selection,
@@ -65,6 +67,11 @@ _UPSTREAM_PRODUCER_LINE_RE = re.compile(
     r"^- (?P<path>root(?:/[a-z0-9]+(?:-[a-z0-9]+)*)+) "
     r"\[(?:run=[A-Za-z0-9][A-Za-z0-9_-]{0,63} input_sha256=[a-f0-9]{64} result_sha256=[a-f0-9]{64}"
     r"(?: verdict=[a-z_-]+)?|custom runner attempt=[^\]]+)\]$"
+)
+_FACTUAL_UPSTREAM_PRODUCER_LINE_RE = re.compile(
+    r"^- (?P<path>root(?:/[a-z0-9]+(?:-[a-z0-9]+)*)+) "
+    r"\[(?:run=[A-Za-z0-9][A-Za-z0-9_-]{0,63} input_sha256=[a-f0-9]{64} result_sha256=[a-f0-9]{64}"
+    r"|attempt=[^\]]+) narrative_stripped=true\]$"
 )
 _UPSTREAM_SUMMARY_PREFIXES = ("  Verified Summary: ", "  Unverified Custom Runner Summary: ")
 
@@ -575,19 +582,38 @@ def _verify_manifest_on_disk(
     if checked.get("owner_run_id") != (run["run_id"] if "owner_clock" in run else None):
         raise ValueError(f"Autopilot run {run['run_id']} differs from its original owner manifest")
     omitted = specialist_selection.verify_frozen_selection(checked, run, _scheduler.extract_leaves)
+    extracted_leaves = _scheduler.extract_leaves(checked["composition"])
+    active_paths = {
+        item["path"]
+        for item in run.get("leaves", ())
+        if isinstance(item, dict) and isinstance(item.get("path"), str)
+    }
+    manifest_active_leaves = (
+        [
+            {**leaf, "depends_on": [dep for dep in leaf.get("depends_on", ()) if dep in active_paths]}
+            for leaf in extracted_leaves
+            if leaf["path"] in active_paths
+        ]
+        if active_paths
+        else extracted_leaves
+    )
+    _projections.validate_workflow_context_resources({**run, "leaves": manifest_active_leaves}, checked.get("composition"))
     if "owner_clock" in run:
-        leaves = _scheduler.extract_leaves(checked["composition"])
-        return {leaf["path"]: leaf for leaf in leaves}, manifest_root, omitted
+        return {leaf["path"]: leaf for leaf in extracted_leaves}, manifest_root, omitted
     instances = (checked.get("composition") or {}).get("instances")
     if not isinstance(instances, list):
         raise ValueError(f"Autopilot run {run['run_id']} frozen manifest has malformed composition")
+    flat_deps = {leaf["path"]: list(leaf["depends_on"]) for leaf in extracted_leaves}
     manifest_agents: dict[str, dict[str, Any]] = {}
     for inst in instances:
         if isinstance(inst, dict) and inst.get("kind") in {"agent", "tool"}:
             inst_path = str(inst["path"])
             if inst_path in manifest_agents:
                 raise ValueError(f"Duplicate agent leaf in frozen manifest: {inst_path}")
-            manifest_agents[inst_path] = {**inst, "role": "tool"} if inst.get("kind") == "tool" else inst
+            entry = {**inst, "role": "tool"} if inst.get("kind") == "tool" else dict(inst)
+            if inst_path in flat_deps:
+                entry["leaf_depends_on"] = flat_deps[inst_path]
+            manifest_agents[inst_path] = entry
     if not manifest_agents:
         raise ValueError(f"Autopilot run {run['run_id']} frozen manifest contains no agent leaves")
     return manifest_agents, manifest_root, omitted
@@ -618,30 +644,65 @@ def _extract_frozen_structured_parameters(task_text: str) -> list[dict[str, Any]
     return blocks
 
 
+def _match_upstream_producer_line(lines: list[str], idx: int, *, allow_factual: bool = True) -> str | None:
+    line = lines[idx]
+    if allow_factual and (factual := _FACTUAL_UPSTREAM_PRODUCER_LINE_RE.fullmatch(line)) is not None:
+        return factual.group("path")
+    match = _UPSTREAM_PRODUCER_LINE_RE.fullmatch(line)
+    if match is not None and idx + 1 < len(lines) and lines[idx + 1].startswith(_UPSTREAM_SUMMARY_PREFIXES):
+        return match.group("path")
+    return None
+
+
+def _is_post_upstream_section_boundary(lines: list[str], idx: int) -> bool:
+    if idx == 0 or lines[idx - 1] != "" or idx + 1 >= len(lines):
+        return False
+    line = lines[idx]
+    nxt = lines[idx + 1]
+    if line == _dispatch._WORKSPACE_ENV_HEADING:
+        return nxt.startswith("- Workspace Directory: ")
+    if line == _projections.ADVISORY_HEADING:
+        return nxt.startswith("- [")
+    if line == _projections.FEEDBACK_HEADING:
+        return (
+            nxt.startswith("- [round ")
+            or nxt in (_projections.REVIEWER_REVISION_GUARD, _projections.AUTHOR_REVISION_GUARD)
+        )
+    return False
+
+
 def _extract_upstream_evidence_producers(task_text: str) -> set[str]:
     """Extract producer leaf paths from Completed Upstream Evidence headers in a verified frozen task.txt."""
     lines = _task_lines(task_text)
     producers: set[str] = set()
     in_upstream = False
+    in_response = False
+    allow_factual = True
     for idx, line in enumerate(lines):
         if not in_upstream:
             if (
-                line == "Completed Upstream Evidence:"
+                line == _dispatch.UPSTREAM_HEADING
                 and idx > 0
                 and lines[idx - 1] == ""
-                and idx + 2 < len(lines)
-                and _UPSTREAM_PRODUCER_LINE_RE.fullmatch(lines[idx + 1]) is not None
-                and lines[idx + 2].startswith(_UPSTREAM_SUMMARY_PREFIXES)
+                and idx + 1 < len(lines)
+                and _match_upstream_producer_line(lines, idx + 1) is not None
             ):
                 in_upstream = True
             continue
-        match = _UPSTREAM_PRODUCER_LINE_RE.fullmatch(line)
-        if (
-            match is not None
-            and idx + 1 < len(lines)
-            and lines[idx + 1].startswith(_UPSTREAM_SUMMARY_PREFIXES)
-        ):
-            producers.add(match.group("path"))
+        if in_response:
+            if line == "  End Verified Response":
+                in_response = False
+            elif (producer := _match_upstream_producer_line(lines, idx, allow_factual=False)) is not None:
+                producers.add(producer)
+            continue
+        if line == "  Verified Response (artifacts.response):":
+            in_response = True
+            continue
+        if _is_post_upstream_section_boundary(lines, idx):
+            allow_factual = False
+            continue
+        if (producer := _match_upstream_producer_line(lines, idx, allow_factual=allow_factual)) is not None:
+            producers.add(producer)
     return producers
 
 
@@ -649,6 +710,8 @@ def _verify_frozen_leaf_task(
     task_text: str,
     leaf_path: str,
     verify_ctx: _LeafVerificationContext,
+    *,
+    upstream_scan_text: str | None = None,
 ) -> None:
     run_id = str(verify_ctx.run["run_id"])
     has_measured_stage = any(
@@ -665,7 +728,8 @@ def _verify_frozen_leaf_task(
             f"review_stage={REVIEW_STAGE_MEASURED_ADOPTION!r} without verified eligible evidence trust"
         )
     if verify_ctx.skipped_paths:
-        referenced_skipped = sorted(_extract_upstream_evidence_producers(task_text) & verify_ctx.skipped_paths)
+        scan_target = task_text if upstream_scan_text is None else upstream_scan_text
+        referenced_skipped = sorted(_extract_upstream_evidence_producers(scan_target) & verify_ctx.skipped_paths)
         if referenced_skipped:
             raise ValueError(
                 f"Autopilot run {run_id} frozen leaf {leaf_path} input references upstream evidence "
@@ -693,9 +757,27 @@ def _verify_single_leaf_receipt(
     if verify_ctx.owner_backed and node.get("used_custom_runner") is True:
         raise ValueError(f"Leaf {leaf['path']} is missing original Agent evidence from its custom runner")
     if not verify_ctx.owner_backed and "capability" not in leaf:
-        _verify_frozen_leaf_task(original.task.decode("utf-8-sig"), leaf["path"], verify_ctx)
+        scan_slice: str | None = None
+        if verify_ctx.skipped_paths:
+            try:
+                opening = _dispatch._dispatched_opening(
+                    original.task, run, leaf, original.dispatch_round, attempt_run_id=receipt["agent_run_id"],
+                ).content
+                if original.task.startswith(opening):
+                    scan_slice = original.task[len(opening):].decode("utf-8", errors="replace")
+            except ValueError:
+                scan_slice = None
+        _verify_frozen_leaf_task(
+            original.task.decode("utf-8-sig"), leaf["path"], verify_ctx, upstream_scan_text=scan_slice,
+        )
     if "capability" not in leaf:
-        _dispatch.verify_opening_rendering(original.task, run, leaf, original.dispatch_round, original.supplied_input["request"])
+        _dispatch.verify_opening_rendering(
+            original.task,
+            run,
+            leaf,
+            _dispatch.OpeningAttempt(original.dispatch_round, receipt["agent_run_id"]),
+            original.supplied_input["request"],
+        )
     rendered = (
         _dispatch.render_original_upstream(_upstream_reference(receipt), original.document, leaf["role"])
         if verify_ctx.owner_backed and used_as_producer else []
@@ -797,6 +879,23 @@ def _declared_skipped_leaf_paths(
     return set(selection.skipped_paths)
 
 
+def _verify_leaf_manifest_permissions(
+    leaf: dict[str, Any], inst: dict[str, Any], run_id: str, leaf_path: str,
+) -> None:
+    if inst.get("kind") == "tool" or "capability" in inst:
+        return
+    if "readonly_safe" in leaf and type(leaf["readonly_safe"]) is not bool:
+        raise ValueError(f"Autopilot run {run_id} leaf {leaf_path} readonly_safe must be a boolean")
+    if not isinstance(inst.get("permissions"), dict):
+        return
+    perms = inst["permissions"]
+    if leaf.get("permissions") != perms:
+        raise ValueError(f"Autopilot run {run_id} leaf {leaf_path} permissions differ from frozen manifest")
+    frozen_readonly = not (perms.get("write") or perms.get("shell") or perms.get("network"))
+    if not frozen_readonly and leaf.get("readonly_safe"):
+        raise ValueError(f"Autopilot run {run_id} leaf {leaf_path} readonly_safe differs from frozen manifest")
+
+
 def _verify_manifest_leaf_binding(
     leaves: list[dict[str, Any]],
     manifest_agents: dict[str, dict[str, Any]],
@@ -805,6 +904,7 @@ def _verify_manifest_leaf_binding(
     skipped_paths: set[str] | None = None,
 ) -> list[str]:
     expected_nodes: list[str] = []
+    skipped = skipped_paths or set()
     for leaf in leaves:
         if not isinstance(leaf, dict) or not isinstance(leaf.get("path"), str):
             raise ValueError(f"Autopilot run {run_id} has malformed leaf descriptor")
@@ -819,12 +919,12 @@ def _verify_manifest_leaf_binding(
             or leaf.get("short_path") != leaf_path.removeprefix("root/")
         ):
             raise ValueError(f"Autopilot run {run_id} leaf {leaf_path} differs from frozen manifest instance")
+        _verify_leaf_manifest_permissions(leaf, inst, run_id, leaf_path)
         if inst.get("role") == "reviewer":
             _store.frozen_review_requirement(leaf, inst, run_id)
     node_set = set(expected_nodes)
     if len(expected_nodes) != len(node_set):
         raise ValueError(f"Autopilot run {run_id} contains duplicate leaf paths")
-    skipped = skipped_paths or set()
     if expected_nodes != [path for path in manifest_agents if path not in skipped]:
         raise ValueError(f"Autopilot run {run_id} leaves do not match frozen manifest agent instance order")
     return expected_nodes
@@ -930,10 +1030,153 @@ def _verified_leaf_results(
         )
         for leaf in leaves
     }
+    if _projections.has_projection_policy(verify_ctx.run) or not _scheduler._is_legacy_serial_run(verify_ctx.run):
+        for leaf in leaves:
+            inst = manifest_agents[leaf["path"]]
+            expected_deps = [
+                dep for dep in inst.get("leaf_depends_on", inst.get("depends_on", ()))
+                if dep not in verify_ctx.skipped_paths
+            ]
+            if leaf.get("depends_on") != expected_deps:
+                raise ValueError(
+                    f"Autopilot run {verify_ctx.run['run_id']} leaf {leaf['path']} dependencies differ from frozen manifest"
+                )
     if verify_ctx.owner_backed:
         for leaf in leaves:
             _verify_owner_dependencies(verify_ctx, leaf, manifest_agents[leaf["path"]], originals)
+    else:
+        for leaf in leaves:
+            if "capability" in leaf:
+                continue
+            manifest_leaf = manifest_agents[leaf["path"]]
+            resolved_leaf = (
+                {**manifest_leaf, "depends_on": manifest_leaf["leaf_depends_on"]}
+                if "leaf_depends_on" in manifest_leaf
+                else manifest_leaf
+            )
+            projection = _dispatch.effective_run_projection(verify_ctx.run, resolved_leaf)
+            if projection.mode == _dispatch.PROJECTION_REVIEWER_FACTUAL:
+                _verify_projected_upstream_prefix(verify_ctx, leaf, resolved_leaf, originals)
     return [item.receipt for item in originals.values()]
+
+
+def _render_projected_upstream_lines(
+    verify_ctx: _LeafVerificationContext,
+    manifest_leaf: dict[str, Any],
+    producers: list[_VerifiedLeaf],
+    *,
+    spilled_by_instance: dict[str, Any],
+    ws_by_instance: dict[str, Any],
+) -> list[str]:
+    run = verify_ctx.run
+    projection = _dispatch.effective_run_projection(run, manifest_leaf)
+    if projection.mode == _dispatch.PROJECTION_BLIND_PROBLEM_BRIEF:
+        return []
+    run_dir = _run_dir(verify_ctx.state, str(run["run_id"]))
+    leaf_by_path = {
+        item["path"]: item
+        for item in run.get("leaves", ())
+        if isinstance(item, dict) and isinstance(item.get("path"), str)
+    }
+    rendered = ["", _dispatch.UPSTREAM_HEADING] if producers else []
+    for producer in producers:
+        node_path = producer.receipt["node"]
+        spilled = spilled_by_instance.get(node_path)
+        rendered.extend(
+            _dispatch.render_upstream_for_leaf(
+                projection,
+                _upstream_reference(producer.receipt),
+                producer.document,
+                producer.receipt["role"],
+                spilled=spilled,
+            )
+        )
+        ws_art = ws_by_instance.get(node_path)
+        producer_leaf = leaf_by_path.get(node_path)
+        node_state = (run.get("node_states") or {}).get(node_path) or {}
+        same_settled_attempt = (
+            node_state.get("completed_round") == producer.dispatch_round
+            and node_state.get("last_run_id") == producer.receipt["agent_run_id"]
+        )
+        has_ws_capture = (
+            ws_art is not None
+            or (producer_leaf is not None and _workspace.workspace_authorized(run["config"], producer_leaf))
+            or (
+                same_settled_attempt
+                and (
+                    isinstance(node_state.get("workspace_artifact"), dict)
+                    or isinstance(node_state.get("workspace_receipt"), dict)
+                )
+            )
+        )
+        if spilled is None and has_ws_capture:
+            expected_sha = (
+                ws_art.get("sha256")
+                if isinstance(ws_art, dict) and isinstance(ws_art.get("sha256"), str)
+                else (node_state.get("workspace_artifact") or {}).get("sha256")
+                if same_settled_attempt and isinstance(node_state.get("workspace_artifact"), dict)
+                else None
+            )
+            ws_receipt, loaded_art = _workspace.load_verified_round_capture(
+                run_dir,
+                instance=node_path,
+                agent_run_id=producer.receipt["agent_run_id"],
+                expected_round=producer.dispatch_round,
+                expected_artifact_sha256=expected_sha if isinstance(expected_sha, str) else None,
+            )
+            if same_settled_attempt:
+                _workspace.verify_saved_workspace_capture_matches(
+                    f"Handoff upstream workspace capture for {node_path}",
+                    node_state.get("workspace_receipt"),
+                    node_state.get("workspace_artifact"),
+                    ws_receipt,
+                    loaded_art,
+                )
+            rendered.extend(
+                _workspace.render_workspace_receipt_lines(
+                    ws_receipt, strip_commit_subjects=projection.strip_upstream_narrative,
+                )
+            )
+    return rendered
+
+
+def _verify_projected_upstream_prefix(
+    verify_ctx: _LeafVerificationContext,
+    leaf: dict[str, Any],
+    manifest_leaf: dict[str, Any],
+    originals: dict[str, _VerifiedLeaf],
+) -> None:
+    run = verify_ctx.run
+    original = originals[leaf["path"]]
+    raw_deps = manifest_leaf.get("leaf_depends_on", manifest_leaf["depends_on"])
+    paths = [path for path in raw_deps if path not in verify_ctx.skipped_paths]
+    if leaf.get("depends_on") != paths:
+        raise ValueError(f"Leaf {leaf['path']} dependencies differ from the ordered frozen graph")
+    producers = [originals[path] for path in paths]
+    if any(producer.dispatch_round > original.dispatch_round for producer in producers):
+        raise ValueError(f"Leaf {leaf['path']} cites a producer dispatched in a future round")
+    envelope = original.envelope or {}
+    ws_by_instance = {item["instance"]: item for item in envelope.get("workspace_artifacts", ())}
+    _dispatch.verify_settled_workspace_captures_for_leaf(
+        _run_dir(verify_ctx.state, str(run["run_id"])),
+        run,
+        manifest_leaf,
+        dispatch_round=original.dispatch_round,
+    )
+    rendered = _render_projected_upstream_lines(
+        verify_ctx,
+        manifest_leaf,
+        producers,
+        spilled_by_instance={},
+        ws_by_instance=ws_by_instance,
+    )
+    _dispatch.verify_leaf_task_prefix(
+        original.task,
+        run,
+        manifest_leaf,
+        _dispatch.OpeningAttempt(original.dispatch_round, original.receipt["agent_run_id"]),
+        rendered,
+    )
 
 
 def _verify_owner_dependencies(
@@ -955,22 +1198,32 @@ def _verify_owner_dependencies(
     if "capability" in leaf:
         return  # Tool input and original grant were verified with the provider receipt.
     _verify_owner_parameters(verify_ctx, leaf["path"], envelope["inputs_extra"])
+    if (
+        _projections.has_projection_policy(run)
+        and _dispatch.effective_run_projection(run, manifest_leaf).mode == _dispatch.PROJECTION_REVIEWER_FACTUAL
+    ):
+        _dispatch.verify_settled_workspace_captures_for_leaf(
+            _run_dir(verify_ctx.state, str(run["run_id"])),
+            run,
+            manifest_leaf,
+            dispatch_round=original.dispatch_round,
+        )
     spilled_by_instance = {item["instance"]: item for item in envelope.get("spilled_upstream", ())}
-    rendered = ["", _dispatch.UPSTREAM_HEADING] if producers else []
-    for producer in producers:
-        spilled = spilled_by_instance.get(producer.receipt["node"])
-        if spilled is not None:
-            rendered.extend(
-                _dispatch.render_spilled_upstream(
-                    _upstream_reference(producer.receipt),
-                    producer.document,
-                    producer.receipt["role"],
-                    spilled,
-                )
-            )
-        else:
-            rendered.extend(producer.rendered_evidence)
-    _dispatch.verify_leaf_task_prefix(original.task, run, manifest_leaf, original.dispatch_round, rendered)
+    ws_by_instance = {item["instance"]: item for item in envelope.get("workspace_artifacts", ())}
+    rendered = _render_projected_upstream_lines(
+        verify_ctx,
+        manifest_leaf,
+        producers,
+        spilled_by_instance=spilled_by_instance,
+        ws_by_instance=ws_by_instance,
+    )
+    _dispatch.verify_leaf_task_prefix(
+        original.task,
+        run,
+        manifest_leaf,
+        _dispatch.OpeningAttempt(original.dispatch_round, original.receipt["agent_run_id"]),
+        rendered,
+    )
 
 
 def _verify_owner_parameters(verify_ctx: _LeafVerificationContext, leaf_path: str, extra: dict[str, Any]) -> None:

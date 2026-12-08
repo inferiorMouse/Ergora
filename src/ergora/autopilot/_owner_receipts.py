@@ -13,7 +13,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any
 
-from ergora.autopilot import _evidence
+from ergora.autopilot import _evidence, _projections
 from ergora.autopilot._rounds import resolve_round_history, revision_leaves
 from ergora.autopilot._types import MAX_RUN_STATE_BYTES, StartOptions
 from ergora.autopilot.profiles import FINAL_ACCEPT_GATE
@@ -39,7 +39,18 @@ _MAX_HISTORY_STEPS = 4096
 _MAX_HISTORY_BYTES = 16 * 1024 * 1024
 _STOP_STEPS = 2  # One stopping transition and one stopped transition.
 _HEAD = "head.json"
-_RESERVATION_FIELDS = frozenset({"updated_at", "state_sha256", "input_seq", "cursor", "node_states", "in_flight", "in_flight_leaves"})
+_RESERVATION_FIELDS = frozenset({
+    "updated_at",
+    "state_sha256",
+    "input_seq",
+    "cursor",
+    "node_states",
+    "in_flight",
+    "in_flight_leaves",
+    "host_check_snapshots",
+    "dispatched_host_checks_by_attempt",
+    "dispatched_factual_tails_by_attempt",
+})
 
 
 @dataclass(frozen=True)
@@ -318,6 +329,8 @@ def _opening_scope(run: dict[str, Any]) -> dict[str, Any]:
     }
     if "render_policy" in run:
         scope["render_policy"] = run["render_policy"]
+    if "projection_policy" in run:
+        scope["projection_policy"] = run["projection_policy"]
     if "revise_from" in run.get("admission", {}):
         scope["revise_from"] = run["admission"]["revise_from"]
     return scope
@@ -520,6 +533,96 @@ def _require_dispatched_nodes(snapshot: dict[str, Any], attempts: list[dict[str,
             raise ValueError("Uncommitted Autopilot leaf differs from its original reserved attempt")
 
 
+_FACTUAL_RESERVATION_MAP_FIELDS = (
+    "host_check_snapshots",
+    "dispatched_host_checks_by_attempt",
+    "dispatched_factual_tails_by_attempt",
+)
+
+
+def _require_optional_map_field(snapshot: dict[str, Any], key: str) -> dict[str, Any] | None:
+    if key not in snapshot:
+        return None
+    val = snapshot[key]
+    if not isinstance(val, dict):
+        raise ValueError(f"Uncommitted Autopilot reservation has malformed {key} field")
+    return val
+
+
+def _require_map_field_matches(pending: dict[str, Any], key: str, expected: dict[str, Any] | None) -> None:
+    actual = _require_optional_map_field(pending, key)
+    if expected is None:
+        if actual is not None:
+            raise ValueError(f"Uncommitted Autopilot reservation unexpectedly added {key}")
+        return
+    if actual is None or canonical_json_bytes(actual) != canonical_json_bytes(expected):
+        raise ValueError(f"Uncommitted Autopilot reservation {key} differs from the original round state")
+
+
+def _require_dispatched_host_checks(
+    before: dict[str, Any], pending: dict[str, Any], attempts: list[dict[str, Any]],
+) -> None:
+    if not _projections.has_projection_policy(before):
+        for key in _FACTUAL_RESERVATION_MAP_FIELDS:
+            if (key in pending) != (key in before) or (
+                key in before and canonical_json_bytes(pending[key]) != canonical_json_bytes(before[key])
+            ):
+                raise ValueError(f"Uncommitted Autopilot reservation modified {key} without projection policy")
+        return
+    before_maps = {key: _require_optional_map_field(before, key) for key in _FACTUAL_RESERVATION_MAP_FIELDS}
+    target_round = before.get("round")
+    raw_live = before.get("host_check_receipts")
+    expected_live = [
+        dict(item)
+        for item in (raw_live or ())
+        if isinstance(item, dict) and type(item.get("round")) is int and item.get("round") == target_round
+    ] if isinstance(raw_live, list) else []
+    leaves = {
+        item["path"]: item
+        for item in before.get("leaves") or ()
+        if isinstance(item, dict) and isinstance(item.get("path"), str)
+    }
+    factual_attempts = [
+        (attempt, leaves[attempt["node"]])
+        for attempt in attempts
+        if attempt["node"] in leaves
+        and _projections.effective_run_projection(before, leaves[attempt["node"]]).mode
+        == _projections.PROJECTION_REVIEWER_FACTUAL
+    ]
+    if not factual_attempts:
+        for key, expected in before_maps.items():
+            _require_map_field_matches(pending, key, expected)
+        return
+    expected_snaps = dict(before_maps["host_check_snapshots"] or {})
+    expected_checks = dict(before_maps["dispatched_host_checks_by_attempt"] or {})
+    before_tails = dict(before_maps["dispatched_factual_tails_by_attempt"] or {})
+    check_digest = canonical_sha256(expected_live)
+    expected_snaps[check_digest] = expected_live
+    new_tail_digests: dict[str, set[str]] = {}
+    for attempt, leaf in factual_attempts:
+        attempt_id = attempt["agent_run_id"]
+        expected_checks[attempt_id] = check_digest
+        new_tail_digests[attempt_id] = _projections.allowed_factual_tail_digests(before, leaf)
+    _require_map_field_matches(pending, "host_check_snapshots", expected_snaps)
+    _require_map_field_matches(pending, "dispatched_host_checks_by_attempt", expected_checks)
+    pending_tails = pending.get("dispatched_factual_tails_by_attempt")
+    expected_tail_keys = set(before_tails) | set(new_tail_digests)
+    if (
+        not isinstance(pending_tails, dict)
+        or set(pending_tails) != expected_tail_keys
+        or any(
+            canonical_json_bytes(pending_tails[k]) != canonical_json_bytes(v)
+            for k, v in before_tails.items()
+            if k not in new_tail_digests
+        )
+        or any(
+            not isinstance(pending_tails.get(aid), str) or pending_tails[aid] not in allowed
+            for aid, allowed in new_tail_digests.items()
+        )
+    ):
+        raise ValueError("Uncommitted Autopilot reservation dispatched_factual_tails_by_attempt differs from host state")
+
+
 def pending_reservation(run_dir: Path, run: dict[str, Any]) -> PendingReservation | None:
     """Read the exact next reservation under the coordinator's state lock."""
     control = directory(run_dir)
@@ -551,6 +654,7 @@ def pending_reservation(run_dir: Path, run: dict[str, Any]) -> PendingReservatio
     if history_bytes is None:
         raise ValueError("Cannot prove that the uncommitted Autopilot reservations were never committed for sending")
     _require_dispatched_nodes(snapshot, attempts)
+    _require_dispatched_host_checks(before, snapshot, attempts)
     return PendingReservation(control, (sequence, head), step_sha, projection_name, snapshot, attempts, history_bytes)
 
 

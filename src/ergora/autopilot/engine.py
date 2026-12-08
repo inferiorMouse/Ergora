@@ -25,6 +25,7 @@ from ergora.autopilot import (
     _events,
     _evidence,
     _owner_receipts,
+    _projections,
     _scheduler,
     _store,
     _workspace,
@@ -580,6 +581,7 @@ def _build_initial_run_doc(
         "schema_version": 1,
         "dependency_graph_version": 2,
         "render_policy": workflow_definitions.RENDER_POLICY_V3,
+        "projection_policy": _projections.PROJECTION_POLICY_V1,
         "resource_meter": {},
         "kind": "autopilot-run",
         "run_id": run_id,
@@ -673,24 +675,46 @@ def _workspace_dependent_paths(leaves: list[dict[str, Any]], ws_paths: set[str])
 
 
 def _admit_readonly_resource_mode(
-    config: dict[str, Any],
+    stub_run: dict[str, Any],
     leaf: dict[str, Any],
-    context: dict[str, Any],
     opts: StartOptions,
     workspace_flags: tuple[bool, bool],
 ) -> tuple[set[str], bool]:
+    config = stub_run["config"]
+    context = stub_run["initial_context"]
     has_workspace_peer, depends_on_workspace = workspace_flags
     path = leaf["path"]
     overrides = config["routing"].setdefault("node_overrides", {})
-    selected = _store.spilled_context(context, leaf)
+    is_blind = _projections.is_blind_proposer_leaf(config, path)
+    selected = (
+        []
+        if is_blind
+        else [
+            item
+            for item in _store.spilled_context(context, leaf)
+            if _projections.attachment_entry_visible_for_leaf(stub_run, leaf, item)
+        ]
+    )
     claimed = {item["source"] for item in selected}
     spilled = selected[0]["source"] if selected else None
-    spilled_ev = _store.spilled_evidence(context)
-    mode = _resource_mode(
-        config,
-        leaf,
-        spilled=bool(spilled) or bool(spilled_ev),
-        has_workspace_peer=has_workspace_peer and opts.leaf_runner is None,
+    spilled_ev = (
+        []
+        if is_blind
+        else [
+            item
+            for item in _store.spilled_evidence(context)
+            if _projections.attachment_entry_visible_for_leaf(stub_run, leaf, item)
+        ]
+    )
+    mode = (
+        "text-only"
+        if is_blind
+        else _resource_mode(
+            config,
+            leaf,
+            spilled=bool(spilled) or bool(spilled_ev),
+            has_workspace_peer=has_workspace_peer and opts.leaf_runner is None,
+        )
     )
     if mode != _dispatch.effective_leaf_mode(config, path):
         overrides.setdefault(path, {})["mode"] = mode
@@ -700,20 +724,27 @@ def _admit_readonly_resource_mode(
         raise ValueError(
             f"{path}: oversized evidence {spilled_ev[0]['name']} requires a native task-mcp backend (mode={mode})"
         )
-    if depends_on_workspace and opts.leaf_runner is None and mode != "task-mcp":
+    if not is_blind and depends_on_workspace and opts.leaf_runner is None and mode != "task-mcp":
         raise ValueError(
             f"{path}: depends on a workspace-authorized leaf and requires native task-mcp mode (mode={mode})"
         )
-    return claimed, ("workspace" in leaf["permissions"]["read"] and mode == "task-mcp")
+    return claimed, (not is_blind and "workspace" in leaf["permissions"]["read"] and mode == "task-mcp")
 
 
-def _resource_modes(config, leaves, context, opts):
+def _resource_modes(config, leaves, context, opts, *, coverage: dict[str, Any] | None = None):
     unclaimed = {item["source"] for item in _store.spilled_context(context)}
     view = config["inputs"].get("repo_view")
     overrides = config["routing"].setdefault("node_overrides", {})
     ws_paths = {item["path"] for item in leaves if _workspace.workspace_authorized(config, item)}
     ws_dependents = _workspace_dependent_paths(leaves, ws_paths)
     has_workspace_peer = bool(ws_paths)
+    stub_run = {
+        "projection_policy": _projections.PROJECTION_POLICY_V1,
+        "config": config,
+        "initial_context": context,
+        "leaves": leaves,
+        **({"admission": {"coverage": coverage}} if coverage is not None else {}),
+    }
     repo_paths = []
     for leaf in leaves:
         path = leaf["path"]
@@ -723,12 +754,16 @@ def _resource_modes(config, leaves, context, opts):
             mode = _resource_mode(config, leaf)
             if mode != _dispatch.effective_leaf_mode(config, path):
                 overrides.setdefault(path, {})["mode"] = mode
-            unclaimed.difference_update(item["source"] for item in _store.spilled_context(context, leaf))
+            unclaimed.difference_update(
+                item["source"]
+                for item in _store.spilled_context(context, leaf)
+                if _projections.attachment_entry_visible_for_leaf(stub_run, leaf, item)
+            )
             if "workspace" in leaf["permissions"]["read"]:
                 repo_paths.append(path)
         elif leaf["readonly_safe"]:
             claimed, uses_repo = _admit_readonly_resource_mode(
-                config, leaf, context, opts, (has_workspace_peer, path in ws_dependents),
+                stub_run, leaf, opts, (has_workspace_peer, path in ws_dependents),
             )
             unclaimed.difference_update(claimed)
             if uses_repo:
@@ -789,30 +824,83 @@ def _attach_workspace_admission(
         admission["workspace_dir"] = str(resolved)
 
 
-def _freeze_start_context(config, project, leaves, opts, artifacts):
+def _leaf_paged_evidence_mode(
+    stub_run: dict[str, Any],
+    leaf: dict[str, Any],
+    evidence: tuple[list[dict[str, Any]], list[dict[str, Any]], bool, bool],
+    has_workspace_peer: bool,
+) -> str | None:
+    spilled_ev_items, inline_ev_items, named_spill, named_inline = evidence
+    context = stub_run["initial_context"]
+    leaf_spilled_ctx = any(
+        _projections.attachment_entry_visible_for_leaf(stub_run, leaf, item)
+        for item in _store.spilled_context(context, leaf)
+    )
+    leaf_spilled_ev = (
+        any(_projections.attachment_entry_visible_for_leaf(stub_run, leaf, item) for item in spilled_ev_items)
+        if named_spill
+        else bool(spilled_ev_items)
+    )
+    if named_inline:
+        if not any(_projections.attachment_entry_visible_for_leaf(stub_run, leaf, item) for item in inline_ev_items):
+            return None
+    elif named_spill and not leaf_spilled_ev and not leaf_spilled_ctx:
+        return None
+    return _resource_mode(
+        stub_run["config"],
+        leaf,
+        spilled=leaf_spilled_ctx or leaf_spilled_ev,
+        has_workspace_peer=has_workspace_peer,
+    )
+
+
+def _paged_evidence_admitted(
+    config: dict[str, Any],
+    leaf_spec: tuple[list[dict[str, Any]], dict[str, Any] | None],
+    context: dict[str, Any],
+    opts: StartOptions,
+) -> bool:
+    leaves, coverage = leaf_spec
+    spilled_ev_items = _store.spilled_evidence(context)
+    inline_ev_items = [item for item in (context.get("evidence_files") or ()) if isinstance(item, dict)]
+    named_spill = bool(spilled_ev_items) and all(isinstance(item.get("name"), str) for item in spilled_ev_items)
+    named_inline = bool(inline_ev_items) and all(isinstance(item.get("name"), str) for item in inline_ev_items)
+    has_workspace_peer = any(_workspace.workspace_authorized(config, item) for item in leaves) and opts.leaf_runner is None
+    stub_run = {
+        "projection_policy": _projections.PROJECTION_POLICY_V1,
+        "config": config,
+        "initial_context": context,
+        "leaves": leaves,
+        **({"admission": {"coverage": coverage}} if coverage is not None else {}),
+    }
+    evidence = (spilled_ev_items, inline_ev_items, named_spill, named_inline)
+    modes = {
+        mode
+        for leaf in leaves
+        if "capability" not in leaf
+        and not _projections.is_blind_proposer_leaf(config, leaf["path"])
+        and (mode := _leaf_paged_evidence_mode(stub_run, leaf, evidence, has_workspace_peer)) is not None
+    }
+    if (named_inline or named_spill) and not modes:
+        return True
+    return bool(modes) and modes <= {"task-mcp", "workspace-task-mcp"}
+
+
+def _freeze_start_context(config, project, leaf_spec, opts, artifacts):
+    leaves, coverage = leaf_spec if isinstance(leaf_spec, tuple) else (leaf_spec, None)
     if config["inputs"].get("repo_view", {}).get("commit") == "packet-head" and opts.review_packet is None:
         raise ValueError("inputs.repo_view commit packet-head requires --review-packet")
-    def paged_evidence(context):
-        has_ev_spill = bool(_store.spilled_evidence(context))
-        has_ws = any(_workspace.workspace_authorized(config, item) for item in leaves)
-        modes = {
-            _resource_mode(
-                config,
-                leaf,
-                spilled=bool(_store.spilled_context(context, leaf)) or has_ev_spill,
-                has_workspace_peer=has_ws and opts.leaf_runner is None,
-            )
-            for leaf in leaves if "capability" not in leaf
-        }
-        return bool(modes) and modes <= {"task-mcp", "workspace-task-mcp"}
-
     initial_context = _store.snapshot_initial_context(
-        config, project, options=opts, artifact_staging=artifacts, paged_evidence=paged_evidence,
+        config,
+        project,
+        options=opts,
+        artifact_staging=artifacts,
+        paged_evidence=lambda context: _paged_evidence_admitted(config, (leaves, coverage), context, opts),
     )
     view = config["inputs"].get("repo_view")
     if view and view["commit"] == "packet-head":
         view["commit"] = initial_context["review_packet"]["repository"]["head"]
-    return initial_context, _resource_modes(config, leaves, initial_context, opts)
+    return initial_context, _resource_modes(config, leaves, initial_context, opts, coverage=coverage)
 
 
 def _bind_revision_target(admission, config, bundled, leaves):
@@ -889,7 +977,9 @@ def _prepare_start_admission(
     scratch = Path(staging.enter_context(TemporaryDirectory(dir=state.root))) if needs_staging else None
     artifacts = scratch / "artifacts" if scratch else None
     _admit_workspace_dir(state, config)
-    initial_context, repo_paths = _freeze_start_context(config, project, effective_leaves, opts, artifacts)
+    initial_context, repo_paths = _freeze_start_context(
+        config, project, (effective_leaves, coverage_doc), opts, artifacts,
+    )
     packet = ({"directory": str(opts.review_packet.absolute()), "packet_sha256": initial_context["review_packet"]["packet_sha256"]}
               if opts.review_packet else None)
     options = _round_options(previewed, config, effective_leaves, opts, packet)
@@ -1005,6 +1095,7 @@ def _publish_read_grants(run_dir, admitted, config, project):
     _evidence.publish(run_dir, context)
     if request := config["inputs"].get("repo_view"):
         context["repo_view"] = _store.freeze_repo_view(run_dir, Path(project["repo"]), request)
+        _store.record_repo_view_ci_dirs(context, Path(project["repo"]), run_dir / "artifacts/repo-view.json")
         for route in admitted["admission"]["routes"]:
             if route["path"] in admitted["repo_paths"]:
                 if route.get("mode") == "workspace-task-mcp":
@@ -1079,6 +1170,8 @@ def start_run(
                 },
             )
             specialist_selection.verify_frozen_selection(checked, run, _scheduler.extract_leaves)
+            _projections.validate_run_projections(run)
+            _projections.validate_blind_workflow_resources(run, checked["composition"])
             prompt_budgets = _dispatch.compute_initial_prompt_budgets(run, checked["composition"])
             if run["initial_context"].get("recalled_lessons") and any(b["base_headroom_bytes"] < 0 for b in prompt_budgets.values()):
                 del run["initial_context"]["recalled_lessons"]
@@ -1528,6 +1621,56 @@ def append_note(
             directory,
             "operator_note_added",
             {"round": run["round"], "source": source, "note": cleaned[:512]},
+            on_event=on_event,
+        )
+        return persisted
+
+
+def record_host_check_receipt(
+    state: State,
+    run_id: str,
+    receipt: dict[str, Any],
+    *,
+    expected_round: int | None = None,
+    on_event: EventCallback | None = None,
+) -> dict[str, Any]:
+    """Durably record a host-verified fixed-check receipt onto an active or paused Autopilot run."""
+    normalized = _projections.normalize_host_check_receipt(receipt)
+    if expected_round is not None and (type(expected_round) is not int or expected_round < 1):
+        raise ValueError(f"Host check expected_round must be a positive integer, got {expected_round!r}")
+    if expected_round is not None and "round" in normalized and normalized["round"] != expected_round:
+        raise ValueError(
+            f"Host check receipt round {normalized['round']} disagrees with expected_round {expected_round}"
+        )
+    bound_round = expected_round if expected_round is not None else normalized.get("round")
+    if bound_round is None:
+        raise ValueError("Host check receipt requires an explicit round or expected_round binding")
+    directory, _ = _store.load_run_state(state, run_id)
+    with _store.state_lock(directory):
+        _, run = _store.load_run_state(state, run_id)
+        if run["status"] in TERMINAL_STATUSES:
+            raise AutopilotConflictError(
+                f"Cannot record host check on terminal Autopilot run {run_id} (status={run['status']})"
+            )
+        if bound_round != run["round"]:
+            raise AutopilotConflictError(
+                f"Host check receipt round {bound_round} differs from active Autopilot round {run['round']}"
+            )
+        entry = {**normalized, "round": run["round"], "recorded_at": now()}
+        receipts = run.setdefault("host_check_receipts", [])
+        if not isinstance(receipts, list):
+            raise ValueError("Corrupted host_check_receipts list in Autopilot run state")
+        receipts.append(entry)
+        persisted = _store.save_run_state(directory, run)
+        _events.append_event(
+            directory,
+            "host_check_recorded",
+            {
+                "round": run["round"],
+                "check_id": entry["check_id"],
+                "status": entry["status"],
+                "subject_digest": entry["subject_digest"],
+            },
             on_event=on_event,
         )
         return persisted

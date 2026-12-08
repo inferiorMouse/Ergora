@@ -64,6 +64,7 @@ _INSTANCE_SCHEMA = contracts.COMPOSITION_INPUT["properties"]["instance"]
 _INSTANCE_PATH_RE = re.compile(_INSTANCE_SCHEMA["pattern"])
 _INSTANCE_MAX_LEN = int(_INSTANCE_SCHEMA["maxLength"])
 _HEX_HASH_RE = re.compile(r"^[a-f0-9]{40}(?:[a-f0-9]{24})?$")
+_COMMIT_ID_TOKEN_RE = re.compile(r"^[a-fA-F0-9]{7,64}$")
 _SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
 _RECEIPT_FENCE_START_BYTES = b"## Workspace Receipt (Host-Captured)\n```json\n"
 _RECEIPT_FENCE_END_BYTES = b"\n```"
@@ -118,6 +119,7 @@ class CaptureRequest:
     expected_drop_identity: dict[str, Any] | None = None
     deadline: float | None = None
     stop_requested: Callable[[], bool] | None = None
+    strip_commit_subjects: bool = False
 
 
 def is_workspace_leaf(leaf: dict[str, Any]) -> bool:
@@ -2022,18 +2024,25 @@ def capture_round_evidence(
             return "", False
         return out, trunc
 
+    log_fmt = ["--format=%H", "-n", "500"] if request.strip_commit_subjects else ["--oneline"]
     if request.round_start_head is not None:
-        round_log = _git_text(["log", "--oneline", f"{request.round_start_head}..HEAD"], limit=32768)[0] if end_head else ""
+        round_log, round_log_trunc = (
+            _git_text(["log", *log_fmt, f"{request.round_start_head}..HEAD"], limit=32768) if end_head else ("", False)
+        )
         round_stat = _git_text(["diff", "--stat", request.round_start_head], limit=32768)[0]
         round_diff = _git_text(["diff", "-U12", request.round_start_head], limit=MAX_DIFF_BYTES, required=True)
     elif end_head is not None:
         empty_tree = _empty_tree_hash(resolved_ws, **git_kw)
-        round_log = _git_text(["log", "--oneline", "HEAD"], limit=32768)[0]
+        round_log, round_log_trunc = _git_text(["log", *log_fmt, "HEAD"], limit=32768)
         round_stat = _git_text(["diff", "--stat", empty_tree], limit=32768)[0]
         round_diff = _git_text(["diff", "-U12", empty_tree], limit=MAX_DIFF_BYTES, required=True)
     else:
-        round_log, round_stat, round_diff = "", "", ("", False)
-    base_log = _git_text(["log", "--oneline", f"{request.baseline_head}..HEAD"], limit=32768)[0] if request.baseline_head and end_head else ""
+        round_log, round_log_trunc, round_stat, round_diff = "", False, "", ("", False)
+    base_log, base_log_trunc = (
+        _git_text(["log", *log_fmt, f"{request.baseline_head}..HEAD"], limit=32768)
+        if request.baseline_head and end_head
+        else ("", False)
+    )
     base_stat = _git_text(["diff", "--stat", request.baseline_head], limit=32768)[0] if request.baseline_head else ""
     base_diff = (
         _git_text(["diff", "-U6", request.baseline_head], limit=MAX_DIFF_BYTES)
@@ -2071,13 +2080,19 @@ def capture_round_evidence(
         base_receipt["workspace_repo_view"] = ws_repo_view
     elif ws_repo_skipped is not None:
         base_receipt["workspace_repo_view_skipped"] = ws_repo_skipped
+    if request.strip_commit_subjects:
+        raw_round_commits = _parse_commit_id_lines(round_log, truncated=round_log_trunc)
+        raw_base_commits = _parse_commit_id_lines(base_log, truncated=base_log_trunc)
+    else:
+        raw_round_commits = [line for line in round_log.split("\n") if line.strip()]
+        raw_base_commits = [line for line in base_log.split("\n") if line.strip()]
     receipt, inventory_paths, worst_inventory = _fit_receipt_to_budget(
         request,
         base_receipt,
         raw_git_errors=git_errors,
         raw_status_lines=[line for line in status_short.splitlines() if line.strip()],
-        raw_round_commits=[line for line in round_log.splitlines() if line.strip()],
-        raw_base_commits=[line for line in base_log.splitlines() if line.strip()],
+        raw_round_commits=raw_round_commits,
+        raw_base_commits=raw_base_commits,
         raw_round_stat=round_stat.strip(),
         raw_base_stat=base_stat.strip(),
         dropped=dropped,
@@ -2241,7 +2256,57 @@ def reconcile_stopped_writer(state: State, run: dict[str, Any], entry: dict[str,
     return True, f"Workspace writer {agent_run_id} confirmed terminated and scratch cleaned"
 
 
-def render_workspace_receipt_lines(receipt: dict[str, Any]) -> list[str]:
+def _parse_commit_id_lines(log_text: str, *, truncated: bool = False) -> list[str]:
+    lines = log_text.split("\n")
+    if truncated and lines and not log_text.endswith("\n"):
+        lines = lines[:-1]
+    result: list[str] = []
+    for raw in lines:
+        cleaned = raw.rstrip("\r").strip()
+        if not cleaned:
+            continue
+        if not _HEX_HASH_RE.fullmatch(cleaned):
+            raise ValueError(f"Workspace git log returned invalid commit hash: {cleaned!r}")
+        result.append(cleaned)
+    return result
+
+
+def verify_saved_workspace_capture_matches(
+    label: str,
+    saved_receipt: Any,
+    saved_artifact: Any,
+    loaded_receipt: dict[str, Any],
+    loaded_artifact: dict[str, Any],
+) -> None:
+    """Require complete canonical-JSON agreement between saved node state and verified capture sidecar."""
+    if (
+        not isinstance(saved_receipt, dict)
+        or not isinstance(saved_artifact, dict)
+        or not isinstance(saved_artifact.get("sha256"), str)
+        or saved_receipt.get("git_status_ok") is not True
+    ):
+        raise ValueError(f"{label}: saved workspace capture receipt or artifact is missing or malformed")
+    if (
+        canonical_json_bytes(saved_receipt) != canonical_json_bytes(loaded_receipt)
+        or canonical_json_bytes(saved_artifact) != canonical_json_bytes(loaded_artifact)
+    ):
+        raise ValueError(f"{label}: saved workspace capture differs from verified capture sidecar")
+
+
+def _strip_commit_subject_lines(entries: list[str]) -> list[str]:
+    result: list[str] = []
+    for entry in entries:
+        parts = str(entry).split(None, 1)
+        if parts and _COMMIT_ID_TOKEN_RE.fullmatch(parts[0]):
+            result.append(parts[0])
+    return result
+
+
+def render_workspace_receipt_lines(
+    receipt: dict[str, Any],
+    *,
+    strip_commit_subjects: bool = False,
+) -> list[str]:
     """Render concise host-verified workspace summary lines for downstream reviewer prompts."""
     status_lines = receipt.get("git_status_short") or []
     commits = receipt.get("round_commits") or []
@@ -2251,11 +2316,16 @@ def render_workspace_receipt_lines(receipt: dict[str, Any]) -> list[str]:
     else:
         errors = "; ".join(str(item) for item in (receipt.get("git_errors") or ())[:3]) or "git status failed"
         dirty_summary = f"(UNVERIFIED — {errors})"
+    rendered_commits = (
+        _strip_commit_subject_lines(commits[:8])
+        if strip_commit_subjects
+        else [str(entry) for entry in commits[:8]]
+    )
     lines = [
         f"  Host-Verified Workspace Receipt (round {receipt.get('round')}):",
         f"    HEAD: {receipt.get('round_start_head') or 'none'} -> {receipt.get('round_end_head') or 'none'} "
         f"(baseline={receipt.get('baseline_head') or 'none'})",
-        f"    Round Commits ({len(commits)}): {'; '.join(commits[:8]) if commits else '(none)'}",
+        f"    Round Commits ({len(commits)}): {'; '.join(rendered_commits) if rendered_commits else '(none)'}",
         f"    Dirty Tree ({len(status_lines)}): {dirty_summary}",
     ]
     if stat_text := receipt.get("round_diff_stat"):

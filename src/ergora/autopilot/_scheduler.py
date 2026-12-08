@@ -200,7 +200,7 @@ def _apply_observed_leaf_result(
 
 
 def _verification_policy_for_entry(run: dict[str, Any], leaf: dict, entry: dict[str, Any]) -> RunVerificationPolicy:
-    mode = _dispatch.effective_leaf_mode(run["config"], str(entry.get("node") or ""))
+    mode = _dispatch.effective_leaf_mode(run["config"], str(entry.get("node") or ""), run=run)
     grant = entry.get("grant_sha256")
     if (_agent_receipts.requires_mcp_receipt(run, leaf) or "grant_sha256" in run["node_states"][leaf["path"]]) and (
             not grant or grant != run["node_states"][leaf["path"]].get("grant_sha256")):
