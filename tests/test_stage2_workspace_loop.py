@@ -1812,14 +1812,16 @@ def test_write_exclusive_meta_fd_fsyncs_parent_before_unlink(
             real_fsync(fd)
 
         def tracked_unlink(*args: Any, **kwargs: Any) -> None:
-            events.append("unlink")
+            if args and not str(args[0]).endswith(".publish-pending"):
+                events.append("unlink")
             real_unlink(*args, **kwargs)
 
         with monkeypatch.context() as mp:
-            # Verify portable link->fsync->unlink->fsync fallback when renameat2 is unavailable.
+            # Verify portable link->fsync->unlink->fsync fallback when native atomic rename is unavailable.
             from ergora.storage import assets
 
             mp.setattr(assets, "_linux_renameat2_noreplace", lambda *a, **kw: False)
+            mp.setattr(assets, "_darwin_renameatx_noreplace", lambda *a, **kw: False)
             mp.setattr(os, "link", tracked_link)
             mp.setattr(os, "fsync", tracked_fsync)
             mp.setattr(os, "unlink", tracked_unlink)

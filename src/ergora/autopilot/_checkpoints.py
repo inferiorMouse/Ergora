@@ -157,6 +157,10 @@ def _select_carryover_blockers(
     return selected
 
 
+class PreverifyStaleError(RuntimeError):
+    """Raised under .state.lock when unlocked preverification no longer matches current artifact generations."""
+
+
 def reviews_approved(review_verdicts: Sequence[dict[str, Any]]) -> bool:
     required_reviews = [item for item in review_verdicts if item.get("review_requirement", "required") == "required"]
     return bool(required_reviews) and all(item["verdict"] == "approve" for item in required_reviews)
@@ -180,13 +184,16 @@ def _acceptance_leaf_row(
     synthetic = _store.live_runner_outcome(ctx, run, path) if node.get("status") == "completed" else None
     if synthetic is not None:
         return {**row, "summary": synthetic.summary, "verdict": synthetic.verdict}
-    leaf_cache = preverified.get("leaf_receipts") if isinstance(preverified, dict) else None
-    if isinstance(leaf_cache, dict) and path in leaf_cache:
+    if isinstance(preverified, dict):
+        leaf_cache = preverified.get("leaf_receipts")
+        if not isinstance(leaf_cache, dict) or path not in leaf_cache:
+            raise PreverifyStaleError(f"Preverified leaf receipt missing for {path}")
         key, cached_receipt, cached_err = leaf_cache[path]
-        if key == _leaf_receipt_state_key(ctx, run, leaf):
-            if cached_err is not None:
-                return {**row, "status": "unverified", "verdict": None, "summary": f"Original receipt verification failed for {path}: {cached_err}"}
-            return {**row, "summary": cached_receipt["summary"], "verdict": cached_receipt["verdict"]}
+        if key != _leaf_receipt_state_key(ctx, run, leaf):
+            raise PreverifyStaleError(f"Preverified leaf receipt generation changed for {path}")
+        if cached_err is not None:
+            return {**row, "status": "unverified", "verdict": None, "summary": f"Original receipt verification failed for {path}: {cached_err}"}
+        return {**row, "summary": cached_receipt["summary"], "verdict": cached_receipt["verdict"]}
     try:
         receipt = _receipts.verify_leaf(ctx.state, run, leaf).receipt
     except (ValueError, OSError) as error:
@@ -234,6 +241,59 @@ def _file_generation(path: Path) -> list[int] | None:
     return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_nlink]
 
 
+def _tree_generations(root: Path, *, max_entries: int = 4096) -> list[tuple[str, list[int] | None]] | None:
+    """Fast metadata-only lstat generations for every member beneath a frozen directory."""
+    root_gen = _file_generation(root)
+    if root_gen is None:
+        return None
+    rows: list[tuple[str, list[int] | None]] = [(".", root_gen)]
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            children = sorted(cur.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return None
+        for child in children:
+            rel = child.relative_to(root).as_posix()
+            gen = _file_generation(child)
+            rows.append((rel, gen))
+            if len(rows) > max_entries:
+                return None
+            if child.is_dir() and not child.is_symlink():
+                stack.append(child)
+    return rows
+
+
+def _repo_view_generation(run_dir: Path, rv: Any) -> dict[str, Any] | None:
+    if not isinstance(rv, dict):
+        return None
+    commit = rv.get("commit")
+    if not isinstance(commit, str) or not commit:
+        return None
+    repo_root = run_dir / "artifacts" / "workspace-repo"
+    return {
+        "commit": commit,
+        "sha256": rv.get("sha256"),
+        "meta_gen": _file_generation(repo_root / f"{commit}.json"),
+        "tree_gens": _tree_generations(repo_root / commit),
+    }
+
+
+def _block_table_generation(run_dir: Path, ws_artifact: Any) -> list[int] | None:
+    if not isinstance(ws_artifact, dict):
+        return None
+    handle = ws_artifact.get("handle")
+    table_ref = handle.get("block_table") if isinstance(handle, dict) else None
+    blocks_dir = run_dir / "artifacts" / "blocks"
+    if isinstance(table_ref, str) and table_ref:
+        return _file_generation(blocks_dir / Path(table_ref).name)
+    sha = ws_artifact.get("sha256")
+    if isinstance(sha, str) and sha:
+        return _file_generation(blocks_dir / f"{sha}.blocks.json")
+    return None
+
+
 def _workspace_capture_state_key(run_dir: Path, run: dict[str, Any], leaf: dict[str, Any]) -> str:
     node = run["node_states"].get(leaf["path"], {})
     agent_run_id = node.get("last_run_id")
@@ -241,27 +301,37 @@ def _workspace_capture_state_key(run_dir: Path, run: dict[str, Any], leaf: dict[
     receipt_gen = _file_generation(ws_root / f"ws-{agent_run_id}.receipt.json") if isinstance(agent_run_id, str) and agent_run_id else None
     artifact_gen = _file_generation(ws_root / f"ws-{agent_run_id}.md") if isinstance(agent_run_id, str) and agent_run_id else None
     ws_receipt = node.get("workspace_receipt")
+    ws_artifact = node.get("workspace_artifact")
     rv = ws_receipt.get("workspace_repo_view") if isinstance(ws_receipt, dict) else None
-    rv_gen = _file_generation(Path(rv["root"]) / "manifest.json") if isinstance(rv, dict) and isinstance(rv.get("root"), str) else None
     return canonical_sha256({
         "last_run_id": agent_run_id,
         "completed_round": node.get("completed_round"),
         "workspace_receipt": ws_receipt,
-        "workspace_artifact": node.get("workspace_artifact"),
+        "workspace_artifact": ws_artifact,
         "workspace_dir": run["config"].get("workspace_dir"),
         "receipt_gen": receipt_gen,
         "artifact_gen": artifact_gen,
-        "repo_view_gen": rv_gen,
+        "block_table_gen": _block_table_generation(run_dir, ws_artifact),
+        "repo_view_gen": _repo_view_generation(run_dir, rv),
+        "acceptance_record_gen": _file_generation(run_dir / "acceptance-command.json"),
     })
+
+
+def _prepared_input_generations(runs_dir: Path, agent_run_id: str, input_dir_raw: Any) -> dict[str, Any]:
+    gens: dict[str, Any] = {
+        "dot_input": _tree_generations(runs_dir / f"{agent_run_id}.input", max_entries=128),
+    }
+    if isinstance(input_dir_raw, str) and input_dir_raw:
+        gens["recorded_input"] = _tree_generations(Path(input_dir_raw), max_entries=128)
+    return gens
 
 
 def _leaf_receipt_state_key(ctx: ExecContext, run: dict[str, Any], leaf: dict[str, Any]) -> str:
     node = run["node_states"].get(leaf["path"], {})
     agent_run_id = node.get("last_run_id")
-    run_root = ctx.state.root / "runs" / str(agent_run_id) if isinstance(agent_run_id, str) and agent_run_id else None
-    meta_gen = _file_generation(run_root / "meta.json") if run_root is not None else None
-    out_gen = _file_generation(run_root / "output.md") if run_root is not None else None
-    scope_gen = _file_generation(ctx.state.root / "runs" / f"{agent_run_id}.scope.json") if isinstance(agent_run_id, str) and agent_run_id else None
+    runs_dir = ctx.state.root / "runs"
+    has_id = isinstance(agent_run_id, str) and bool(agent_run_id)
+    run_root = runs_dir / agent_run_id if has_id else None
     dep_ws = {
         dep: _workspace_capture_state_key(ctx.run_dir, run, {"path": dep})
         for dep in leaf.get("depends_on", ())
@@ -274,9 +344,15 @@ def _leaf_receipt_state_key(ctx: ExecContext, run: dict[str, Any], leaf: dict[st
         "completed_round": node.get("completed_round"),
         "dispatch_budget": node.get("dispatch_budget"),
         "budget": run["config"].get("budget"),
-        "meta_gen": meta_gen,
-        "out_gen": out_gen,
-        "scope_gen": scope_gen,
+        "meta_gen": _file_generation(run_root / "meta.json") if run_root is not None else None,
+        "result_gen": _file_generation(run_root / "result.json") if run_root is not None else None,
+        "out_gen": _file_generation(run_root / "output.md") if run_root is not None else None,
+        "prompt_gen": _file_generation(run_root / "prompt.txt") if run_root is not None else None,
+        "input_gens": _prepared_input_generations(runs_dir, str(agent_run_id), node.get("last_input_dir")) if has_id else None,
+        "scope_gen": _file_generation(runs_dir / f"{agent_run_id}.scope.json") if has_id else None,
+        "mcp_native_gen": _file_generation(runs_dir / f"{agent_run_id}.mcp-native.jsonl") if has_id else None,
+        "mcp_preflight_gen": _file_generation(runs_dir / f"{agent_run_id}.mcp-preflight.jsonl") if has_id else None,
+        "inventory_gen": _file_generation(runs_dir / f"{agent_run_id}.inventory.json") if has_id else None,
         "dep_ws": dep_ws,
     })
 
@@ -314,11 +390,14 @@ def _resolve_verified_workspace_capture(
     preverified: dict[str, Any] | None,
 ) -> tuple[tuple[dict[str, Any], dict[str, Any]] | None, str | None]:
     path = leaf["path"]
-    captures = preverified.get("captures", preverified) if isinstance(preverified, dict) else None
-    if isinstance(captures, dict) and path in captures:
+    if isinstance(preverified, dict):
+        captures = preverified.get("captures", preverified)
+        if not isinstance(captures, dict) or path not in captures:
+            raise PreverifyStaleError(f"Preverified workspace capture missing for {path}")
         key, verified, err = captures[path]
-        if key == _workspace_capture_state_key(ctx.run_dir, run, leaf):
-            return verified, err
+        if key != _workspace_capture_state_key(ctx.run_dir, run, leaf):
+            raise PreverifyStaleError(f"Preverified workspace capture generation changed for {path}")
+        return verified, err
     try:
         return _store.verify_completed_workspace_leaf(ctx.run_dir, run, leaf), None
     except (OSError, ValueError) as error:

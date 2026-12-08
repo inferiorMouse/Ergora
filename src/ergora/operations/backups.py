@@ -1,5 +1,6 @@
 """Offline state snapshots; canonical records and their absolute paths stay intact."""
 
+import contextlib
 import errno
 import hashlib
 import json
@@ -11,7 +12,9 @@ import sys
 import tempfile
 from ast import literal_eval
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any
 
 import ergora.definitions.agents as agent_definitions
 import ergora.definitions.skills as skill_assets
@@ -42,6 +45,7 @@ from ergora.storage.state import (
     tracked_connection,
 )
 
+_ACTIVE_COPY_ROOT_FD: ContextVar[int | None] = ContextVar("_ACTIVE_COPY_ROOT_FD", default=None)
 _SOURCE_EXCLUSIONS = frozenset({".schema.lock", "ergora.sqlite3", "ergora.sqlite3-wal", "ergora.sqlite3-shm", "ergora.sqlite3-journal"})
 _MAX_MANIFEST_BYTES = 16 * 1_048_576
 
@@ -93,6 +97,22 @@ def _open_regular(path: Path, label: str, *, dir_fd: int | None = None, entry_na
         yield stream, details
 
 
+def _open_posix_dir_pinned_from_root(directory: Path) -> int:
+    """Open an absolute POSIX directory by walking component-by-component with O_NOFOLLOW | O_DIRECTORY."""
+    absolute = directory.absolute()
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    descriptor = os.open(absolute.anchor, flags)
+    try:
+        for part in absolute.parts[1:]:
+            child = os.open(part, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
 @contextmanager
 def _pin_backup_directory(directory: Path, label: str):
     """Pin directory components against concurrent replacement across Linux, Windows, and macOS."""
@@ -100,12 +120,47 @@ def _pin_backup_directory(directory: Path, label: str):
         with fixed_directory(directory, label) as dir_fd:
             yield dir_fd
         return
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(directory, flags)
+    fd = _open_posix_dir_pinned_from_root(directory)
     try:
         yield fd
     finally:
         os.close(fd)
+
+
+@contextmanager
+def _open_child_dir_pinned(parent_fd: int | None, child_path: Path, entry_name: str, label: str):
+    """Descend into one child directory relative to its pinned parent fd on POSIX (never reopening full paths)."""
+    if parent_fd is not None and os.name == "posix":
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            fd = os.open(entry_name, flags, dir_fd=parent_fd)
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise ValueError(f"State backup does not follow symbolic links or reparse points: {label}") from error
+            raise
+        try:
+            yield fd
+        finally:
+            os.close(fd)
+        return
+    with _pin_backup_directory(child_path, label) as dir_fd:
+        yield dir_fd
+
+
+def _open_rel_parent_fd(root_fd: int, rel_parent: Path) -> int:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    cur = os.dup(root_fd)
+    try:
+        for part in rel_parent.parts:
+            if part in ("", "."):
+                continue
+            nxt = os.open(part, flags, dir_fd=cur)
+            os.close(cur)
+            cur = nxt
+        return cur
+    except BaseException:
+        os.close(cur)
+        raise
 
 
 def _listdir_pinned(current: Path, dir_fd: int | None) -> list[str]:
@@ -119,35 +174,69 @@ def _listdir_pinned(current: Path, dir_fd: int | None) -> list[str]:
         os.close(read_fd)
 
 
-def _copy_regular_verified(root: Path, relative_name: str, target: Path, expected_details: dict) -> None:
+def _copy_regular_verified(
+    root: Path,
+    relative_name: str,
+    target: Path,
+    expected_details: dict,
+) -> None:
     """Stream regular file bytes from a pinned no-follow handle without path-based reopen."""
     rel = _relative(relative_name)
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with _pin_backup_directory(root / rel.parent, f"State backup {relative_name}") as dir_fd:
-        open_kw = {"dir_fd": dir_fd, "entry_name": rel.name} if dir_fd is not None else {}
-        with _open_regular(root / rel, relative_name, **open_kw) as (stream, details):
-            hasher = hashlib.sha256()
-            size = 0
-            with open(target, "wb") as out:
-                while chunk := stream.read(65536):
-                    hasher.update(chunk)
-                    size += len(chunk)
-                    out.write(chunk)
-                out.flush()
-                if os.name != "nt":
+    root_fd = _ACTIVE_COPY_ROOT_FD.get()
+    owned_fd: int | None = None
+    try:
+        if root_fd is not None and os.name == "posix":
+            owned_fd = _open_rel_parent_fd(root_fd, rel.parent)
+            dir_cm: Any = contextlib.nullcontext(owned_fd)
+        else:
+            dir_cm = _pin_backup_directory(root / rel.parent, f"State backup {relative_name}")
+        with dir_cm as dir_fd:
+            open_kw = {"dir_fd": dir_fd, "entry_name": rel.name} if dir_fd is not None else {}
+            with _open_regular(root / rel, relative_name, **open_kw) as (stream, details):
+                hasher = hashlib.sha256()
+                size = 0
+                with open(target, "wb") as out:
+                    while chunk := stream.read(65536):
+                        hasher.update(chunk)
+                        size += len(chunk)
+                        out.write(chunk)
+                    out.flush()
                     os.fsync(out.fileno())
-            after = os.fstat(stream.fileno())
-            if not os.path.samestat(details, after) or size != details.st_size:
-                raise ValueError(f"State file changed while copying: {relative_name}")
-            if (
-                hasher.hexdigest() != expected_details["sha256"]
-                or size != expected_details["size"]
-                or stat.S_IMODE(details.st_mode) != expected_details["mode"]
-            ):
-                raise ValueError(f"State file changed while copying: {relative_name}")
-            if os.name != "nt":
+                after = os.fstat(stream.fileno())
+                if not os.path.samestat(details, after) or size != details.st_size:
+                    raise ValueError(f"State file changed while copying: {relative_name}")
+                if (
+                    hasher.hexdigest() != expected_details["sha256"]
+                    or size != expected_details["size"]
+                    or stat.S_IMODE(details.st_mode) != expected_details["mode"]
+                ):
+                    raise ValueError(f"State file changed while copying: {relative_name}")
                 os.chmod(target, stat.S_IMODE(details.st_mode))
-            os.utime(target, ns=(details.st_atime_ns, details.st_mtime_ns))
+                os.utime(target, ns=(details.st_atime_ns, details.st_mtime_ns))
+    finally:
+        if owned_fd is not None:
+            os.close(owned_fd)
+
+
+def _chmod_tree_writable_for_cleanup(root: Path) -> None:
+    for dirpath, _, filenames in os.walk(root):
+        for fname in filenames:
+            with contextlib.suppress(OSError):
+                os.chmod(Path(dirpath) / fname, 0o600)
+
+
+@contextmanager
+def _temp_staging_dir(*, prefix: str, parent: Path):
+    """Temporary staging directory that safely clears read-only bits before cleanup (e.g. Windows sealed files)."""
+    raw = tempfile.mkdtemp(prefix=prefix, dir=parent)
+    stage = Path(raw)
+    try:
+        yield stage
+    finally:
+        if stage.exists():
+            _chmod_tree_writable_for_cleanup(stage)
+            shutil.rmtree(stage, ignore_errors=True)
 
 
 def _sync_tree(root: Path) -> None:
@@ -177,43 +266,50 @@ def _sync_tree(root: Path) -> None:
 
 
 def _inventory_pinned(
-    root: Path, rel_dir: Path, exclusions: frozenset[str], files: dict, directories: list[str],
+    root: Path,
+    rel_dir: Path,
+    exclusions: frozenset[str],
+    files: dict,
+    directories: list[str],
+    *,
+    dir_fd: int | None = None,
 ) -> None:
     current = root / rel_dir if rel_dir.parts else root
-    with _pin_backup_directory(current, f"State backup {rel_dir.as_posix() or '.'}") as dir_fd:
-        names = _listdir_pinned(current, dir_fd)
-        for name in names:
-            rel = rel_dir / name if rel_dir.parts else Path(name)
-            relative = rel.as_posix()
-            if relative in exclusions:
-                continue
-            _relative(relative)
-            child = current / name
-            if dir_fd is not None:
-                linfo = os.lstat(name, dir_fd=dir_fd)
-                if stat.S_ISLNK(linfo.st_mode):
-                    raise ValueError(f"State backup does not follow symbolic links or reparse points: {relative}")
-            else:
-                if _is_link(child):
-                    raise ValueError(f"State backup does not follow symbolic links or reparse points: {relative}")
-                linfo = child.lstat()
-            if stat.S_ISDIR(linfo.st_mode):
-                directories.append(relative)
-                _inventory_pinned(root, rel, exclusions, files, directories)
-            elif stat.S_ISREG(linfo.st_mode):
-                open_kw = {"dir_fd": dir_fd, "entry_name": name} if dir_fd is not None else {}
-                with _open_regular(child, relative, **open_kw) as (stream, details):
-                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                files[relative] = {"sha256": digest, "size": details.st_size, "mode": stat.S_IMODE(details.st_mode)}
-            else:
-                raise ValueError(f"State backup does not copy special files: {relative}")
+    names = _listdir_pinned(current, dir_fd)
+    for name in names:
+        rel = rel_dir / name if rel_dir.parts else Path(name)
+        relative = rel.as_posix()
+        if relative in exclusions:
+            continue
+        _relative(relative)
+        child = current / name
+        if dir_fd is not None:
+            linfo = os.lstat(name, dir_fd=dir_fd)
+            if stat.S_ISLNK(linfo.st_mode):
+                raise ValueError(f"State backup does not follow symbolic links or reparse points: {relative}")
+        else:
+            if _is_link(child):
+                raise ValueError(f"State backup does not follow symbolic links or reparse points: {relative}")
+            linfo = child.lstat()
+        if stat.S_ISDIR(linfo.st_mode):
+            directories.append(relative)
+            with _open_child_dir_pinned(dir_fd, child, name, f"State backup {relative}") as child_fd:
+                _inventory_pinned(root, rel, exclusions, files, directories, dir_fd=child_fd)
+        elif stat.S_ISREG(linfo.st_mode):
+            open_kw = {"dir_fd": dir_fd, "entry_name": name} if dir_fd is not None else {}
+            with _open_regular(child, relative, **open_kw) as (stream, details):
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            files[relative] = {"sha256": digest, "size": details.st_size, "mode": stat.S_IMODE(details.st_mode)}
+        else:
+            raise ValueError(f"State backup does not copy special files: {relative}")
 
 
 def _inventory(root: Path, exclusions=frozenset()) -> tuple[dict, list[str]]:
     if not root.is_dir() or _is_link(root):
         raise ValueError(f"State backup requires a real directory: {root}")
     files, directories = {}, []
-    _inventory_pinned(root, Path(), exclusions, files, directories)
+    with _pin_backup_directory(root, "State backup root") as root_fd:
+        _inventory_pinned(root, Path(), exclusions, files, directories, dir_fd=root_fd)
     return dict(sorted(files.items())), sorted(directories)
 
 
@@ -503,8 +599,8 @@ def create(root: Path, destination: Path, *, offline: bool = False) -> dict:
     if header is not None and header[:2] not in ((0, 0), (SCHEMA_VERSION, APPLICATION_ID)):
         raise ValueError(f"Unsupported state database schema {header[0]}")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".ergora-backup-", dir=destination.parent) as temporary:
-        bundle = Path(temporary) / "bundle"
+    with _temp_staging_dir(prefix=".ergora-backup-", parent=destination.parent) as temporary:
+        bundle = temporary / "bundle"
         data = bundle / "data"
         data.mkdir(parents=True, mode=0o700)
         bundle.chmod(0o700)
@@ -521,9 +617,14 @@ def create(root: Path, destination: Path, *, offline: bool = False) -> dict:
             (data / "ergora.sqlite3").chmod(0o600)
             for directory in directories:
                 (data / _relative(directory)).mkdir(parents=True, exist_ok=True, mode=0o700)
-            for name, details in files.items():
-                target = data / _relative(name)
-                _copy_regular_verified(root, name, target, details)
+            with _pin_backup_directory(root, "State backup root") as root_fd:
+                token = _ACTIVE_COPY_ROOT_FD.set(root_fd)
+                try:
+                    for name, details in files.items():
+                        target = data / _relative(name)
+                        _copy_regular_verified(root, name, target, details)
+                finally:
+                    _ACTIVE_COPY_ROOT_FD.reset(token)
             if _inventory(root, _SOURCE_EXCLUSIONS) != (files, directories):
                 raise ValueError("State files changed during offline backup; stop writers before retrying")
             copied, copied_directories = _inventory(data)
@@ -545,20 +646,51 @@ def create(root: Path, destination: Path, *, offline: bool = False) -> dict:
     return {**result, "status": "backed_up", "backup": str(destination)}
 
 
+def _read_verified_backup_manifest(backup: Path) -> tuple[bytes, dict]:
+    with _pin_backup_directory(backup, "State backup root") as bfd:
+        open_kw = {"dir_fd": bfd, "entry_name": "manifest.json"} if bfd is not None else {}
+        with _open_regular(backup / "manifest.json", "manifest.json", **open_kw) as (stream, _):
+            encoded = stream.read(_MAX_MANIFEST_BYTES + 1)
+    if len(encoded) > _MAX_MANIFEST_BYTES:
+        raise ValueError("State backup manifest exceeds size limit")
+    manifest = json.loads(encoded.decode("utf-8"))
+    contracts.validate(manifest, contracts.STATE_BACKUP, "State backup manifest")
+    return encoded, manifest
+
+
 def restore(root: Path, backup: Path, *, offline: bool = False) -> dict:
     if not offline:
         raise ValueError("Stop state writers and external work, then explicitly select --offline")
     result = verify(backup)
+    manifest_bytes, manifest = _read_verified_backup_manifest(backup)
     if Path(result["source_home"]) != root:
         raise ValueError("Restore requires the original state home; absolute record paths are not rewritten")
     if root.exists() or root.is_symlink():
         raise ValueError("Restore requires a nonexistent home; keep the existing home aside before restoring")
     root.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".ergora-restore-", dir=root.parent) as temporary:
-        bundle = Path(temporary) / "bundle"
-        bundle.mkdir(mode=0o700)
-        shutil.copy2(backup / "manifest.json", bundle / "manifest.json")
-        shutil.copytree(backup / "data", bundle / "data", symlinks=True)
+    with _temp_staging_dir(prefix=".ergora-restore-", parent=root.parent) as temporary:
+        bundle = temporary / "bundle"
+        bundle_data = bundle / "data"
+        bundle_data.mkdir(parents=True, mode=0o700)
+        bundle.chmod(0o700)
+        manifest_dst = bundle / "manifest.json"
+        with open(manifest_dst, "wb") as out:
+            out.write(manifest_bytes)
+            out.flush()
+            os.fsync(out.fileno())
+        os.chmod(manifest_dst, 0o600)
+        for directory in manifest["directories"]:
+            (bundle_data / _relative(directory)).mkdir(parents=True, exist_ok=True, mode=0o700)
+        src_data = backup / "data"
+        with _pin_backup_directory(src_data, "State backup data") as src_data_fd:
+            token = _ACTIVE_COPY_ROOT_FD.set(src_data_fd)
+            try:
+                for name, details in manifest["files"].items():
+                    _copy_regular_verified(
+                        src_data, name, bundle_data / _relative(name), details,
+                    )
+            finally:
+                _ACTIVE_COPY_ROOT_FD.reset(token)
         _sync_tree(bundle)
         staged = verify(bundle)
         if staged != {**result, "backup": str(bundle.resolve())}:
@@ -566,7 +698,7 @@ def restore(root: Path, backup: Path, *, offline: bool = False) -> dict:
         if root.exists() or root.is_symlink():
             raise ValueError("Restore target appeared during staging; it was not replaced")
         try:
-            publish_directory(bundle / "data", root)
+            publish_directory(bundle_data, root)
         except FileExistsError as error:
             raise ValueError("Restore target appeared during staging; it was not replaced") from error
     return {**result, "status": "restored", "home": str(root)}

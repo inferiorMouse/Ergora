@@ -215,13 +215,13 @@ def test_failed_restore_staging_keeps_the_archive_and_does_not_create_home(archi
     target = tmp_path / "backup"
     created = backups.create(state.root, target, offline=True)
     state.root.rename(tmp_path / "original-kept")
-    original = backups.shutil.copytree
+    original = backups._copy_regular_verified
 
-    def fail_copy(source, destination, *args, **kwargs):
-        original(source, destination, *args, **kwargs)
+    def fail_copy(root, relative_name, target_path, expected_details):
+        original(root, relative_name, target_path, expected_details)
         raise OSError("injected restore copy failure")
 
-    monkeypatch.setattr(backups.shutil, "copytree", fail_copy)
+    monkeypatch.setattr(backups, "_copy_regular_verified", fail_copy)
     with pytest.raises(OSError, match="injected restore copy failure"):
         backups.restore(state.root, target, offline=True)
     assert not state.root.exists()

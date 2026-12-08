@@ -147,16 +147,25 @@ def _extract_seq_from_tail(tail: bytes, *, offset: int) -> int:
     return len(lines) if offset == 0 else 0
 
 
-def _peek_last_seq(path: Path) -> int:
+def _peek_last_seq(path: Path, *, recover_torn_tail: bool = False) -> int:
     if not path.exists() and not path.is_symlink():
         return 0
-    fd = _open_event_file(path)
+    fd = _open_event_file(path, writable=recover_torn_tail)
     try:
         size = os.fstat(fd).st_size
         if size <= 0:
             return 0
         offset = max(0, size - _TAIL_SCAN_BYTES)
         tail = _read_fd_tail(fd, offset)
+        if recover_torn_tail and tail and not tail.endswith(b"\n"):
+            valid_end = _find_valid_event_prefix_end(fd)
+            if valid_end is not None:
+                os.ftruncate(fd, valid_end)
+                os.fsync(fd)
+                if valid_end <= 0:
+                    return 0
+                offset = max(0, valid_end - _TAIL_SCAN_BYTES)
+                tail = _read_fd_tail(fd, offset)
         seq = _extract_seq_from_tail(tail, offset=offset)
         if seq > 0:
             return seq
@@ -170,6 +179,55 @@ def _read_last_event_byte(fd: int, size: int) -> bytes:
         return os.pread(fd, 1, size - 1)
     os.lseek(fd, -1, os.SEEK_END)
     return os.read(fd, 1)
+
+
+def _find_valid_event_prefix_end(fd: int) -> int | None:
+    """Return byte offset after the last valid newline-terminated JSON line, or None if not a simple torn tail."""
+    os.lseek(fd, 0, os.SEEK_SET)
+    valid_end = 0
+    offset = 0
+    with os.fdopen(os.dup(fd), "rb", buffering=65_536) as stream:
+        for raw_line in _iter_bounded_lines(stream):
+            if raw_line is None:
+                return None
+            if raw_line.endswith(b"\n") and _parse_event_line(raw_line) is not None:
+                offset += len(raw_line)
+                valid_end = offset
+                continue
+            return None if b"\n" in raw_line else valid_end
+    return valid_end
+
+
+def _recover_torn_event_tail(path: Path) -> None:
+    """Truncate an unterminated torn trailing fragment back to the last verified JSON line boundary."""
+    if not path.exists() and not path.is_symlink():
+        return
+    if is_link(path):
+        raise ValueError("Refusing symlink Autopilot event log")
+    flags = (
+        os.O_RDWR
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise ValueError("Refusing symlink Autopilot event log") from error
+        raise
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
+            raise ValueError("Autopilot event log must be a regular file")
+        if opened.st_size <= 0 or _read_last_event_byte(fd, opened.st_size) == b"\n":
+            return
+        valid_end = _find_valid_event_prefix_end(fd)
+        if valid_end is not None:
+            os.ftruncate(fd, valid_end)
+            os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _write_event_line(path: Path, line: bytes) -> None:
@@ -285,7 +343,7 @@ def _write_sequenced_event(
     durable: bool = False,
 ) -> dict[str, Any]:
     path = _events_path(run_dir)
-    next_seq = _peek_last_seq(path) + 1
+    next_seq = _peek_last_seq(path, recover_torn_tail=not durable) + 1
     entry: dict[str, Any] = {
         "seq": next_seq,
         "timestamp": now(),
@@ -313,6 +371,7 @@ def append_retry_event(
     """Append a failed_leaves_retried event idempotently by retry_id without touching decision_id."""
     path = _events_path(run_dir)
     with file_lock(_events_lock_path(run_dir)):
+        _recover_torn_event_tail(path)
         existing = _existing_keyed_event(path, run_dir.name, "failed_leaves_retried", "retry_id", retry_id)
         if existing is not None:
             return existing
@@ -341,6 +400,7 @@ def append_event(
     path = _events_path(run_dir)
     with file_lock(_events_lock_path(run_dir)):
         if decision_slot is not None:
+            _recover_torn_event_tail(path)
             existing = _existing_decision_event(path, run_dir.name, decision_slot)
             if existing is not None:
                 return existing
@@ -350,7 +410,11 @@ def append_event(
             else None
         )
         bounded_entry = _write_sequenced_event(
-            run_dir, event_type, details, extra_fields=extra, durable=decision_slot is not None,
+            run_dir,
+            event_type,
+            details,
+            extra_fields=extra,
+            durable=decision_slot is not None,
         )
     if on_event is not None:
         with suppress(Exception):

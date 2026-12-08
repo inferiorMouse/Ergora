@@ -12,7 +12,6 @@ from typing import Any
 
 from ergora.autopilot import engine, handoff, profiles, supervisor
 from ergora.definitions.workflows import presets_by_id
-from ergora.evidence import agent_sources
 from ergora.storage.assets import parse_json, read_raw, write_atomic_text
 from ergora.storage.state import State, resolve_home
 
@@ -505,22 +504,14 @@ def _node_has_retry_hint_attempt(
     status = node.get("status")
     if status not in ("failed", "cancelled"):
         return False
+    if state is not None and leaf_path:
+        raw_nodes = run.get("node_states")
+        merged_nodes = {**(raw_nodes if isinstance(raw_nodes, dict) else {}), leaf_path: node}
+        return engine.is_retry_target_eligible(state, {**run, "node_states": merged_nodes}, leaf_path)
     attempt, digest, check_pre_dispatch = _resolve_retry_hint_attempt(run, node)
     if check_pre_dispatch:
-        return bool(state is not None and leaf_path and engine.has_current_round_pre_dispatch_failure(state, run, leaf_path))
-    if not (isinstance(attempt, str) and attempt and isinstance(digest, str) and digest):
         return False
-    if state is None:
-        return True
-    rec = agent_sources.find_run(state, str(run.get("project") or ""), attempt)
-    if rec is None:
-        return status == "cancelled" and node.get("output_sha256") is None and not agent_sources.run_id_exists(state, attempt)
-    allowed = ("cancelled", "failed", "timed_out") if status == "cancelled" else ("failed", "timed_out")
-    return (
-        rec.get("kind") == "composition-agent-run"
-        and rec.get("input_digest") == digest
-        and rec.get("status") in allowed
-    )
+    return isinstance(attempt, str) and bool(attempt) and isinstance(digest, str) and bool(digest)
 
 
 def _format_leaf_summary_lines(run: dict[str, Any], state: State | None = None) -> list[str]:

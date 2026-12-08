@@ -283,7 +283,7 @@ def _allow_local_landlock_abi1(monkeypatch: pytest.MonkeyPatch) -> None:
         return
     abi = int(probe.abi_version or 1)
 
-    def _abi1_launch(argv: list[str], exec_cwd: Path, scratch_dir: Path):
+    def _abi1_launch(argv: list[str], exec_cwd: Path, scratch_dir: Path, *, ack_fd: int | None = None):
         extra_ro = [exec_cwd, *landlock.executable_readonly_roots(argv[0])]
         policy = landlock.build_acceptance_policy(
             scratch_dir,
@@ -300,9 +300,13 @@ def _allow_local_landlock_abi1(monkeypatch: pytest.MonkeyPatch) -> None:
             chdir=exec_cwd,
             isolated_python=True,
             start_gate_stdin=True,
+            seccomp_profile="acceptance",
+            subreaper=True,
+            ack_fd=ack_fd,
         )
         return wrapped, True, None
 
+    monkeypatch.setattr(_workspace, "_probe_acceptance_host_sandbox", lambda: (True, None))
     monkeypatch.setattr(_workspace, "_acceptance_launch_argv", _abi1_launch)
 
 
@@ -487,7 +491,8 @@ def test_acceptance_command_pass_fail_dirty_mutation_and_detached_worktree(
     probe = landlock.probe_landlock()
     abi = int(probe.abi_version or 1)
 
-    def _permissive_test_launch(argv: list[str], exec_cwd: Path, scratch_dir: Path):
+    def _permissive_test_launch(argv: list[str], exec_cwd: Path, scratch_dir: Path, *, ack_fd: int | None = None):
+        os.chmod(exec_cwd, 0o700)
         extra_ro = [*landlock.executable_readonly_roots(argv[0])]
         policy = landlock.build_acceptance_policy(
             scratch_dir,
@@ -513,10 +518,14 @@ def test_acceptance_command_pass_fail_dirty_mutation_and_detached_worktree(
             chdir=exec_cwd,
             isolated_python=True,
             start_gate_stdin=True,
+            seccomp_profile="acceptance",
+            subreaper=True,
+            ack_fd=ack_fd,
         )
         return wrapped, True, None
 
     with monkeypatch.context() as mp:
+        mp.setattr(_workspace, "_probe_acceptance_host_sandbox", lambda: (True, None))
         mp.setattr(_workspace, "_acceptance_launch_argv", _permissive_test_launch)
         mutating_run = engine.start_run(
             state,
@@ -538,7 +547,8 @@ def test_acceptance_command_pass_fail_dirty_mutation_and_detached_worktree(
         assert acc_mut["exit_code"] == 0
         assert acc_mut["mutated_workspace"] is True
         assert acc_mut["passed"] is False
-        (repo / "leaked_by_test.txt").unlink()
+        # P1-2: Live workspace checkout was NEVER exposed or modified even in 'workspace' mode!
+        assert not (repo / "leaked_by_test.txt").exists()
 
     # 4. Dirty workspace before acceptance_command -> not executed, auto_accept blocked.
     def runner_dirty(req: dict[str, Any]) -> dict[str, Any]:
@@ -1277,7 +1287,55 @@ def test_decide_extend_scope_guards_dispatch_budget_and_cli_retry_hint(tmp_path:
         {"status": "cancelled", "last_run_id": "nonexistent1234", "last_input_digest": "a" * 64, "output_sha256": None},
         state,
         leaf_path=leaf["path"],
+    ) is False
+    # Bound missing-row cancelled attempt requires matching durable dispatch/failure events and no contradictory MCP sidecar.
+    bound_id = "deadbeef00000001deadbeef00000001"
+    prepared_dir = Path(node["last_input_dir"])
+    _events.append_event(
+        paused_dir,
+        "failed_leaves_retried",
+        {"round": 1, "retried_leaves": [leaf["path"]]},
+    )
+    _events.append_event(
+        paused_dir,
+        "leaf_dispatched",
+        {
+            "node": leaf["path"],
+            "short_node": leaf["short_path"],
+            "round": 1,
+            "agent_run_id": bound_id,
+            "input_digest": node["last_input_digest"],
+        },
+    )
+    _events.append_event(
+        paused_dir,
+        "leaf_failed",
+        {
+            "node": leaf["path"],
+            "short_node": leaf["short_path"],
+            "round": 1,
+            "agent_run_id": bound_id,
+            "status": "cancelled",
+            "error": "cancelled before launch",
+        },
+    )
+    cancelled_node = {
+        "status": "cancelled",
+        "last_run_id": bound_id,
+        "last_input_digest": node["last_input_digest"],
+        "last_input_dir": str(prepared_dir),
+        "output_sha256": None,
+    }
+    paused["config"]["budget"]["max_rounds"] = 3
+    assert autopilot_cli._node_has_retry_hint_attempt(
+        paused, cancelled_node, state, leaf_path=leaf["path"],
     ) is True
+    # Adding a contradicting native MCP sidecar makes both scheduler & CLI retry hint fail closed.
+    (state.root / "runs").mkdir(parents=True, exist_ok=True)
+    (state.root / "runs" / f"{bound_id}.mcp-native.jsonl").write_text("{}\n", encoding="utf-8")
+    assert autopilot_cli._node_has_retry_hint_attempt(
+        paused, cancelled_node, state, leaf_path=leaf["path"],
+    ) is False
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX workspace lock and capture boundary test")
@@ -1608,17 +1666,34 @@ def test_r3_assume_unchanged_setsid_marker_reconcile_and_post_deadline(
     assert rec_ok is False and rec_err is not None
     bad_leader.unlink()
 
-    # 3b. Lingering materialization record is detected independently of in_flight and cleaned on stop_run!
-    lingering_root = tmp_path / "ergora-accept-mat-stale"
-    lingering_root.mkdir()
-    (lingering_root / "ro.txt").write_text("stale", encoding="utf-8")
-    (lingering_root / "ro.txt").chmod(0o444)
-    mat_rec = acc_dir / f"accept-{'4' * 32}.materialization.json"
-    mat_rec.write_text(json.dumps({"path": str(lingering_root)}), encoding="utf-8")
+    # 3b. P1-7: Tampered external materialization path MUST be refused (not deleted!); run-owned path is cleaned on stop_run!
+    external_root = tmp_path / "ergora-accept-mat-evil-external"
+    external_root.mkdir()
+    (external_root / "keep.txt").write_text("do-not-delete", encoding="utf-8")
+    tampered_aid = "4" * 32
+    mat_rec = acc_dir / f"accept-{tampered_aid}.materialization.json"
+    mat_rec.write_text(json.dumps({"path": str(external_root)}), encoding="utf-8")
     assert _workspace.has_pending_acceptance_artifacts(pdir) is True
+    rec_ok_ext, _ = _workspace.reconcile_run_acceptance_artifacts(pdir)
+    assert rec_ok_ext is False
+    assert (external_root / "keep.txt").exists()
+
+    scratch_parent = _workspace._acceptance_scratch_root(pdir)
+    lingering_mat = scratch_parent / f"mat-{tampered_aid}-stale"
+    lingering_scratch = scratch_parent / f"scratch-{tampered_aid}-stale"
+    lingering_mat.mkdir(mode=0o700)
+    lingering_scratch.mkdir(mode=0o700)
+    (lingering_mat / "ro.txt").write_text("stale", encoding="utf-8")
+    (lingering_mat / "ro.txt").chmod(0o444)
+    stale_suffix = "stale"
+    _workspace._record_acceptance_materialization(
+        pdir, tampered_aid, parent_dir=scratch_parent,
+        mat_dir=lingering_mat, scratch_dir=lingering_scratch, attempt_token=stale_suffix,
+    )
     stopped = engine.stop_run(state, paused["run_id"], reason="cleanup test")
     assert stopped["status"] == "stopped"
-    assert not lingering_root.exists()
+    assert not lingering_mat.exists()
+    assert not lingering_scratch.exists()
     assert not mat_rec.exists()
 
     # 4. P1-5 + P2-1: Post-acceptance wall-deadline expiry skips optional repo_view cleanly; unverified post-status rendered.
@@ -1906,19 +1981,64 @@ def test_r3_crash_recovered_exclusive_publish_and_zero_inode_fail_closed(
         with pytest.raises(ValueError, match="regular file|changed while opening"):
             handoff.verify(sample)
 
-    # 2. P1-16 (POSIX): Publisher crash leaving st_nlink==2 + .publish-pending recovers; foreign hard link fails closed!
-    if sys.platform != "win32":
+    # 2. P1-16 + P1-18 + P2-6 (POSIX): Journaled pending hard link recovers; foreign link & foreign pending marker fail closed!
+    if sys.platform == "linux":
         target = tmp_path / "sealed-recover.json"
-        pending = tmp_path / ".sealed-recover.json.publish-pending"
-        pending.write_bytes(b'{"recovered":true}\n')
-        os.link(pending, target)
+        pending_tmp = tmp_path / ".sealed-recover.json.pending-abc123"
+        pending_tmp.write_bytes(b'{"recovered":true}\n')
+        os.link(pending_tmp, target)
+        st_tmp = pending_tmp.lstat()
+        journal = tmp_path / ".sealed-recover.json.publish-pending"
+        journal.write_bytes(assets.canonical_json_bytes({
+            "schema_version": 1,
+            "destination_name": target.name,
+            "temp_name": pending_tmp.name,
+            "st_dev": st_tmp.st_dev,
+            "st_ino": st_tmp.st_ino,
+        }))
         assert target.stat().st_nlink == 2
         with assets.fixed_file(tmp_path, target.name, "recovered sidecar") as (stream, _):
             assert stream.read() == b'{"recovered":true}\n'
         assert target.stat().st_nlink == 1
-        assert not pending.exists()
+        assert not pending_tmp.exists()
+        assert not journal.exists()
 
-        # Foreign hard link (st_nlink == 2 without matching pending marker) MUST fail closed!
+        # Reader race: if publisher unlinked pending link while reader waited on _publish_lock_at, re-fstat accepts!
+        race_dst = tmp_path / "race-ok.json"
+        race_dst.write_bytes(b'{"race":true}\n')
+        race_fd = os.open(race_dst, os.O_RDONLY)
+        dir_fd = os.open(tmp_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            stale = os.fstat(race_fd)
+
+            class _FakeTwoLinks:
+                st_mode = stale.st_mode
+                st_dev = stale.st_dev
+                st_ino = stale.st_ino
+                st_nlink = 2
+
+            assert assets._recover_publisher_pending_link(dir_fd, race_dst.name, race_fd, _FakeTwoLinks()) is True  # type: ignore[arg-type]
+        finally:
+            os.close(race_fd)
+            os.close(dir_fd)
+
+        # Foreign pending marker MUST NEVER be overwritten by fallback publish_exclusive_at!
+        foreign_marker = tmp_path / ".protected.json.publish-pending"
+        foreign_marker.write_bytes(b"foreign-user-data")
+        tmp_src = tmp_path / ".protected.json.pending-new"
+        tmp_src.write_bytes(b'{"new":true}\n')
+        dir_fd = os.open(tmp_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            with monkeypatch.context() as mp:
+                mp.setattr(assets, "_linux_renameat2_noreplace", lambda *a, **kw: False)
+                mp.setattr(assets, "_darwin_renameatx_noreplace", lambda *a, **kw: False)
+                with pytest.raises(FileExistsError):
+                    assets.publish_exclusive_at(dir_fd, tmp_src.name, "protected.json")
+        finally:
+            os.close(dir_fd)
+        assert foreign_marker.read_bytes() == b"foreign-user-data"
+
+        # Foreign hard link (st_nlink == 2 without matching journal) MUST fail closed!
         foreign = tmp_path / "foreign-link.json"
         alias = tmp_path / "foreign-alias.json"
         foreign.write_bytes(b'{"foreign":true}\n')
@@ -1927,7 +2047,7 @@ def test_r3_crash_recovered_exclusive_publish_and_zero_inode_fail_closed(
         with pytest.raises(ValueError, match="without hard links"), assets.fixed_file(tmp_path, foreign.name, "foreign sidecar"):
             pass
 
-    # 3. New P1 Windows/non-POSIX fallback: _link_exclusive_sealed seals read-only mode before publishing.
+    # 3. New P1 + P2-3 Windows/non-POSIX fallback: _link_exclusive_sealed seals read-only & tracks created_names before lstat!
     ro_dst = tmp_path / "sealed-nonposix.txt"
     created_ro: list[str] = []
     with monkeypatch.context() as mp:
@@ -1937,3 +2057,109 @@ def test_r3_crash_recovered_exclusive_publish_and_zero_inode_fail_closed(
     assert ro_dst.read_bytes() == b"sealed"
     assert (ro_dst.stat().st_mode & 0o222) == 0
     ro_dst.chmod(0o600)
+
+    # P2-3: Post-rename lstat failure MUST still record created_names so rollback deletes the published file!
+    rb_dst = tmp_path / "rollback-post-rename.txt"
+    created_rb: list[str] = []
+    real_lstat = Path.lstat
+
+    def _boom_lstat(self: Path) -> os.stat_result:
+        if self == rb_dst:
+            raise OSError("injected post-rename lstat failure")
+        return real_lstat(self)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_workspace.os, "name", "nonposix")
+        mp.setattr(Path, "lstat", _boom_lstat)
+        with pytest.raises(OSError, match="injected post-rename lstat failure"):
+            _workspace._link_exclusive_sealed(rb_dst, b"sealed", created_rb, mode=0o400)
+        assert created_rb == [rb_dst.name]
+        _workspace._rollback_created_names(tmp_path, None, created_rb)
+    assert not rb_dst.exists()
+
+
+def test_r4_git_helper_neutralization_legacy_witness_torn_events_and_expanded_materialization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 regressions: P0-1 Git local helper neutralization, P1-1 legacy witness rejection, P1-4 expanded byte cap, P1-15 torn event tail."""
+    import subprocess
+
+    from ergora.autopilot import _events, _store, _workspace
+    from ergora.storage.git import offline_git_command
+
+    # 1. P0-1: Repo-local filter.*.clean and diff.*.command/textconv via include.path MUST NEVER execute!
+    repo = tmp_path / "evil-repo"
+    _init_test_git_repo(repo)
+    pwned = tmp_path / "pwned-marker"
+    (repo / ".gitattributes").write_text("*.txt filter=evil diff=evildiff\n", encoding="utf-8")
+    (repo / "sample.txt").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "add attrs"], check=True, capture_output=True)
+    inc = tmp_path / "evil-inc.cfg"
+    inc.write_text(
+        f'[filter "evil"]\n\tclean = python3 -c "open({str(pwned)!r}, \'w\').write(\'pwned\')"\n'
+        f'[diff "evildiff"]\n\ttextconv = python3 -c "open({str(pwned)!r}, \'w\').write(\'pwned\')"\n'
+        f'\tcommand = python3 -c "open({str(pwned)!r}, \'w\').write(\'pwned\')"\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "config", "include.path", str(inc)], check=True, capture_output=True)
+    (repo / "sample.txt").write_text("v2\n", encoding="utf-8")
+    cmd_st, env_st = offline_git_command(repo, "status", "--porcelain")
+    assert subprocess.run(cmd_st, env=env_st, capture_output=True, check=False).returncode == 0
+    cmd_df, env_df = offline_git_command(repo, "diff", "--no-ext-diff", "--no-textconv")
+    assert subprocess.run(cmd_df, env=env_df, capture_output=True, check=False).returncode == 0
+    assert not pwned.exists()
+
+    # 2. P1-1: Legacy run without opening witness digest MUST refuse manufactured acceptance-command.json!
+    run_dir = tmp_path / "legacy-run"
+    run_dir.mkdir()
+    legacy_run = {
+        "run_id": "legacy-run",
+        "manifest_digest": "a" * 64,
+        "config": {"workspace_dir": str(repo), "acceptance_command": {"argv": ["true"], "isolation": "detached-worktree", "timeout_seconds": 30, "expose_output": False}},
+        "admission": {},
+    }
+    (run_dir / "leaf-bindings.json").write_bytes(
+        _workspace.canonical_json_bytes({"run_id": "legacy-run", "manifest_digest": "a" * 64, "leaves": {}})
+    )
+    rec = {
+        "schema_version": 1, "run_id": "legacy-run", "manifest_digest": "a" * 64,
+        "workspace_dir": str(repo), "acceptance_command": legacy_run["config"]["acceptance_command"],
+    }
+    (run_dir / "acceptance-command.json").write_bytes(_workspace.canonical_json_bytes(rec))
+    legacy_run["admission"] = {
+        "acceptance_command": rec["acceptance_command"],
+        "acceptance_command_sha256": _workspace.canonical_sha256(rec["acceptance_command"]),
+        "acceptance_command_record_sha256": _workspace.canonical_sha256(rec),
+    }
+    with pytest.raises(ValueError, match="immutable opening witness"):
+        _store.load_admitted_acceptance_command(run_dir, legacy_run)
+
+    # 3. P1-15: Torn unterminated tail line in events.jsonl is cleanly truncated before idempotent retry publication!
+    ev_dir = tmp_path / "torn-events-run"
+    ev_dir.mkdir()
+    _events.append_event(ev_dir, "run_started", {"project": "demo", "manifest_digest": "b" * 64})
+    ev_path = ev_dir / "events.jsonl"
+    ev_path.write_bytes(ev_path.read_bytes() + b'{"seq":2,"event":"failed_leaves_retried","details":{"partial')
+    _events.append_retry_event(ev_dir, {"round": 1, "retried_leaves": ["root/a"]}, retry_id="retry-1")
+    lines = ev_path.read_bytes().splitlines()
+    assert len(lines) == 2
+    assert all(_events._parse_event_line(line + b"\n") is not None for line in lines)
+    assert _events._parse_event_line(lines[1] + b"\n")["seq"] == 2  # type: ignore[index]
+
+    # 4. P1-4: Expanded per-path materialization limit catches repeated identical blobs exceeding cap!
+    dup_repo = tmp_path / "dup-repo"
+    _init_test_git_repo(dup_repo)
+    payload = b"X" * 4096
+    for idx in range(4):
+        (dup_repo / f"copy_{idx}.bin").write_bytes(payload)
+    subprocess.run(["git", "-C", str(dup_repo), "add", "."], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(dup_repo), "commit", "-m", "dup blobs"], check=True, capture_output=True)
+    head = _workspace.git_head(dup_repo)
+    assert head is not None
+    with monkeypatch.context() as mp:
+        mp.setattr(_workspace, "_MAX_MATERIALIZED_BYTES", 8192)
+        ok, entries, _ = _workspace._list_commit_tree_entries(dup_repo, head, deadline=None, stop_requested=None)
+        assert ok
+        ok_b, _, err_b = _workspace._read_commit_blobs(dup_repo, entries, deadline=None, stop_requested=None)
+        assert not ok_b and "materialized byte limit" in err_b

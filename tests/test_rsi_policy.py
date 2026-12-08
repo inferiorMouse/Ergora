@@ -942,7 +942,7 @@ def test_timed_out_run_distills_deterministic_lesson_and_recalls_next_run(base, 
 
     evidence = observer_input.lesson_evidence(state, "demo", run["run_id"], snapshot)
     assert evidence["verified"] is True, evidence
-    assert evidence["metered_tokens"] == 0
+    assert evidence["metered_tokens"] is None
     signal, = evidence["signals"]
     assert signal["category"] == "failure_signature"
     assert signal["ambiguous"] is False
@@ -992,7 +992,7 @@ def test_timed_out_run_distills_deterministic_lesson_and_recalls_next_run(base, 
     )
     assert crash_run["status"] == "failed"
     crash_ev = observer_input.lesson_evidence(state, "demo", crash_run["run_id"], snapshot)
-    assert crash_ev["verified"] is True and crash_ev["metered_tokens"] == 0, crash_ev
+    assert crash_ev["verified"] is True and crash_ev["metered_tokens"] is None, crash_ev
     assert crash_ev["signals"][0]["ambiguous"] is True
     assert crash_ev["signals"][0]["signature"].endswith("/process_exit")
     assert engine.distill_terminal_lessons(state, crash_run["run_id"]) == {"status": "no-new-lesson"}
@@ -1021,8 +1021,8 @@ def test_zero_token_telemetry_eligibility_and_distill_budget_cross_platform(tmp_
             "total_tokens": None,
         },
     }
-    # Timed-out sealed empty-stdout yields 0; non-empty stdout without total_tokens fails closed (unknown metering).
-    assert observer_input._attempt_tokens(state, base_timeout, attempt_id) == 0
+    # Launched providers without authoritative metering MUST return unknown (None), never fabricated 0.
+    assert observer_input._attempt_tokens(state, base_timeout, attempt_id) is None
     assert observer_input._attempt_tokens(
         state,
         {**base_timeout, "telemetry": {**base_timeout["telemetry"], "available": True, "evidence_state": "observed", "source_sha256": "a" * 64, "total_tokens": 0}},
@@ -1044,7 +1044,7 @@ def test_zero_token_telemetry_eligibility_and_distill_budget_cross_platform(tmp_
         bad_tel = bad_fields if "error" in bad_fields else {**base_timeout["telemetry"], **bad_fields}
         assert observer_input._attempt_tokens(state, {**base_timeout, "telemetry": bad_tel}, attempt_id) is None
 
-    # Failed empty stdout.txt yields 0; non-empty stdout or sidecar artifact fails closed.
+    # Failed empty stdout.txt without authoritative metering yields None (unknown), never fabricated 0.
     base_failed = {
         "run": {"status": "failed", "binding": {"tool": "antigravity-cli"}},
         "telemetry": {
@@ -1058,7 +1058,7 @@ def test_zero_token_telemetry_eligibility_and_distill_budget_cross_platform(tmp_
             "total_tokens": None,
         },
     }
-    assert observer_input._attempt_tokens(state, base_failed, attempt_id) == 0
+    assert observer_input._attempt_tokens(state, base_failed, attempt_id) is None
     for bad_fields in (
         {"source_sha256": "a" * 64},
         {"source_artifact": "native-result.json"},

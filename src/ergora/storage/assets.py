@@ -176,7 +176,8 @@ def _write_synced_bytes(descriptor: int, data: bytes, mode: int) -> None:
         os.fsync(stream.fileno())
 
 
-_AT_FDCWD = -100
+_AT_FDCWD_LINUX = -100
+_AT_FDCWD_DARWIN = -2
 _RENAME_NOREPLACE = 1
 _DARWIN_RENAME_EXCL = 0x00000004
 
@@ -193,7 +194,7 @@ def _linux_renameat2_noreplace(
         return False
     renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
     renameat2.restype = ctypes.c_int
-    fd = _AT_FDCWD if dir_fd is None else dir_fd
+    fd = _AT_FDCWD_LINUX if dir_fd is None else dir_fd
     ctypes.set_errno(0)
     rc = renameat2(fd, os.fsencode(src_name), fd, os.fsencode(dst_name), _RENAME_NOREPLACE)
     if rc == 0:
@@ -218,7 +219,7 @@ def _darwin_renameatx_noreplace(
         return False
     renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
     renameatx_np.restype = ctypes.c_int
-    fd = _AT_FDCWD if dir_fd is None else dir_fd
+    fd = _AT_FDCWD_DARWIN if dir_fd is None else dir_fd
     ctypes.set_errno(0)
     rc = renameatx_np(fd, os.fsencode(src_name), fd, os.fsencode(dst_name), _DARWIN_RENAME_EXCL)
     if rc == 0:
@@ -265,49 +266,150 @@ def _fsync_dir_fd(directory_fd: int) -> None:
             os.close(sync_fd)
 
 
-def _recover_publisher_pending_link(directory_fd: int, destination_name: str, details: os.stat_result) -> bool:
+def _read_publish_journal_at(directory_fd: int, pending_name: str, destination_name: str) -> dict | None:
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    try:
+        fd = os.open(pending_name, flags, dir_fd=directory_fd)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > 1024:
+            return None
+        raw = os.read(fd, 1025)
+    finally:
+        os.close(fd)
+    if len(raw) > 1024:
+        return None
+    try:
+        doc = json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if (
+        not isinstance(doc, dict)
+        or doc.get('schema_version') != 1
+        or doc.get('destination_name') != destination_name
+        or not isinstance(doc.get('temp_name'), str)
+        or Path(doc['temp_name']).name != doc['temp_name']
+        or not doc['temp_name'].startswith((f'.{destination_name}.pending-', '.pending-'))
+        or type(doc.get('st_dev')) is not int
+        or type(doc.get('st_ino')) is not int
+    ):
+        return None
+    return doc
+
+
+def _write_publish_journal_exclusive_at(
+    directory_fd: int, pending_name: str, destination_name: str, temporary_name: str,
+) -> None:
+    tmp_info = os.lstat(temporary_name, dir_fd=directory_fd)
+    if not stat.S_ISREG(tmp_info.st_mode):
+        raise ValueError(f'Expected regular temporary file for exclusive publication: {temporary_name}')
+    payload = canonical_json_bytes({
+        'schema_version': 1,
+        'destination_name': destination_name,
+        'temp_name': temporary_name,
+        'st_dev': tmp_info.st_dev,
+        'st_ino': tmp_info.st_ino,
+    })
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+    jfd = os.open(pending_name, flags, 0o600, dir_fd=directory_fd)
+    try:
+        with os.fdopen(jfd, 'wb') as stream:
+            jfd = -1
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+    finally:
+        if jfd >= 0:
+            os.close(jfd)
+
+
+def _recover_publisher_pending_link(
+    directory_fd: int, destination_name: str, file_fd: int, details: os.stat_result,
+) -> bool:
     """Recover a publisher-owned pending hard link left by a crash during portable POSIX link/unlink."""
     if os.name != 'posix' or details.st_nlink != 2:
         return False
     pending_name = _publisher_pending_name(destination_name)
     try:
         with _publish_lock_at(directory_fd):
-            pending_info = os.lstat(pending_name, dir_fd=directory_fd)
-            if not stat.S_ISREG(pending_info.st_mode) or not os.path.samestat(pending_info, details):
+            fresh = os.fstat(file_fd)
+            if not stat.S_ISREG(fresh.st_mode):
                 return False
-            os.unlink(pending_name, dir_fd=directory_fd)
+            if fresh.st_nlink == 1:
+                return True
+            if fresh.st_nlink != 2:
+                return False
+            journal = _read_publish_journal_at(directory_fd, pending_name, destination_name)
+            if journal is None:
+                return False
+            temp_name = journal['temp_name']
+            if (journal['st_dev'], journal['st_ino']) != (fresh.st_dev, fresh.st_ino):
+                return False
+            temp_info = os.lstat(temp_name, dir_fd=directory_fd)
+            if not stat.S_ISREG(temp_info.st_mode) or not os.path.samestat(temp_info, fresh):
+                return False
+            os.unlink(temp_name, dir_fd=directory_fd)
+            with suppress(FileNotFoundError, OSError):
+                os.unlink(pending_name, dir_fd=directory_fd)
             _fsync_dir_fd(directory_fd)
             return True
     except OSError:
         return False
 
 
-def publish_exclusive_at(directory_fd: int, temporary_name: str, destination_name: str) -> None:
+def _cleanup_prior_journal_locked(directory_fd: int, pending_name: str, destination_name: str) -> None:
+    try:
+        os.lstat(pending_name, dir_fd=directory_fd)
+    except FileNotFoundError:
+        return
+    journal = _read_publish_journal_at(directory_fd, pending_name, destination_name)
+    if journal is None:
+        raise FileExistsError(errno.EEXIST, 'Refusing to overwrite existing foreign publish marker', pending_name)
+    temp_name = journal['temp_name']
+    dst_info = None
+    with suppress(FileNotFoundError):
+        dst_info = os.lstat(destination_name, dir_fd=directory_fd)
+    with suppress(FileNotFoundError):
+        tmp_info = os.lstat(temp_name, dir_fd=directory_fd)
+        if stat.S_ISREG(tmp_info.st_mode) and (tmp_info.st_dev, tmp_info.st_ino) == (journal['st_dev'], journal['st_ino']):
+            os.unlink(temp_name, dir_fd=directory_fd)
+    with suppress(FileNotFoundError):
+        os.unlink(pending_name, dir_fd=directory_fd)
+    _fsync_dir_fd(directory_fd)
+    if dst_info is not None:
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), destination_name)
+
+
+def publish_exclusive_at(
+    directory_fd: int, temporary_name: str, destination_name: str, *, sync_dir=None,
+) -> None:
     """Atomically publish a synced sibling temporary file inside a pinned POSIX directory without replacing."""
+    sync = sync_dir or (lambda: os.fsync(directory_fd))
     if (
         _linux_renameat2_noreplace(temporary_name, destination_name, dir_fd=directory_fd)
         or _darwin_renameatx_noreplace(temporary_name, destination_name, dir_fd=directory_fd)
     ):
-        os.fsync(directory_fd)
+        sync()
         return
     pending_name = _publisher_pending_name(destination_name)
     with _publish_lock_at(directory_fd):
-        with suppress(FileNotFoundError):
-            dst_info = os.lstat(destination_name, dir_fd=directory_fd)
-            with suppress(FileNotFoundError):
-                pend_info = os.lstat(pending_name, dir_fd=directory_fd)
-                if stat.S_ISREG(pend_info.st_mode) and os.path.samestat(pend_info, dst_info):
-                    os.unlink(pending_name, dir_fd=directory_fd)
-                    os.fsync(directory_fd)
-        os.replace(temporary_name, pending_name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+        _cleanup_prior_journal_locked(directory_fd, pending_name, destination_name)
+        _write_publish_journal_exclusive_at(directory_fd, pending_name, destination_name, temporary_name)
+        linked = False
         try:
-            os.link(pending_name, destination_name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd, follow_symlinks=False)
-            os.fsync(directory_fd)
-            os.unlink(pending_name, dir_fd=directory_fd)
-            os.fsync(directory_fd)
-        except BaseException:
+            os.link(temporary_name, destination_name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd, follow_symlinks=False)
+            linked = True
+            sync()
+            os.unlink(temporary_name, dir_fd=directory_fd)
+            sync()
             with suppress(FileNotFoundError, OSError):
                 os.unlink(pending_name, dir_fd=directory_fd)
+        except BaseException:
+            if not linked:
+                with suppress(FileNotFoundError, OSError):
+                    os.unlink(pending_name, dir_fd=directory_fd)
             raise
 
 
@@ -335,16 +437,15 @@ def publish_exclusive_file(temporary: Path, destination: Path) -> None:
         _retry_windows_sharing(lambda: os.rename(temporary, destination))
         fsync_directory(destination.parent)
         return
-    if (
-        _linux_renameat2_noreplace(str(temporary), str(destination))
-        or _darwin_renameatx_noreplace(str(temporary), str(destination))
-    ):
-        fsync_directory(destination.parent)
-        return
     flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
     dir_fd = os.open(destination.parent, flags)
     try:
-        publish_exclusive_at(dir_fd, temporary.name, destination.name)
+        publish_exclusive_at(
+            dir_fd,
+            temporary.name,
+            destination.name,
+            sync_dir=lambda: fsync_directory(destination.parent),
+        )
     finally:
         os.close(dir_fd)
 
@@ -510,7 +611,7 @@ def fixed_file(root: Path, name: str, label: str):
                     stat.S_ISREG(details.st_mode)
                     and details.st_nlink == 2
                     and directory is not None
-                    and _recover_publisher_pending_link(directory, relative.name, details)
+                    and _recover_publisher_pending_link(directory, relative.name, fd, details)
                 ):
                     details = os.fstat(fd)
                 if not stat.S_ISREG(details.st_mode) or details.st_nlink != 1:

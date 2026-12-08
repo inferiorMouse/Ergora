@@ -830,9 +830,12 @@ def shared_task_prefix(run: dict, path: str) -> bytes:
     return ("\n".join([f"Project: {run['project']}", *_context_lines(run, path)]) + "\n\n").encode("utf-8")
 
 
-def _opening_task(run: dict, leaf: dict, dispatch_round: int) -> LeafTask:
+def _opening_task(
+    run: dict, leaf: dict, dispatch_round: int, *, dispatch_budget: dict[str, Any] | None = None,
+) -> LeafTask:
+    budget = dispatch_budget if isinstance(dispatch_budget, dict) else run["config"]["budget"]
     header = _agent_receipts.task_header(
-        run, leaf, dispatch_round, max_rounds=int(run["config"]["budget"]["max_rounds"]),
+        run, leaf, dispatch_round, max_rounds=int(budget["max_rounds"]),
     )
     shared = shared_task_prefix(run, leaf["path"])
     if not shared:
@@ -1020,15 +1023,23 @@ def _without_lessons(run):
     return {**run, "initial_context": {**run["initial_context"], "recalled_lessons": None}}
 
 
-def _dispatched_opening(task, run, leaf, dispatch_round):
-    opening = _opening_task(run, leaf, dispatch_round)
+def _dispatched_opening(
+    task, run, leaf, dispatch_round, *, dispatch_budget: dict[str, Any] | None = None,
+):
+    opening = _opening_task(run, leaf, dispatch_round, dispatch_budget=dispatch_budget)
     if run["initial_context"].get("recalled_lessons") and not task.startswith(opening.content):
         # Optional advice can be omitted when the original upstream receipts fill the prompt.
-        return _opening_task(_without_lessons(run), leaf, dispatch_round)
+        return _opening_task(_without_lessons(run), leaf, dispatch_round, dispatch_budget=dispatch_budget)
     return opening
 
 
-def verify_opening_rendering(task: bytes, run: dict, leaf: dict, dispatch_round: int, request: dict) -> None:
+def verify_opening_rendering(
+    task: bytes,
+    run: dict,
+    leaf: dict,
+    dispatch_round: int,
+    request: dict,
+) -> None:
     """Check the frozen task and its sealed layout against the original opening."""
     if not _agent_receipts.uses_scoped_rendering(run):
         return
@@ -1040,7 +1051,8 @@ def verify_opening_rendering(task: bytes, run: dict, leaf: dict, dispatch_round:
         and "owner_clock" not in run
     ):
         return
-    opening = _dispatched_opening(task, run, leaf, dispatch_round)
+    eff_budget = _agent_receipts._effective_budget_for_leaf(run, leaf)
+    opening = _dispatched_opening(task, run, leaf, dispatch_round, dispatch_budget=eff_budget)
     if request.get("shared_task_bytes") != opening.shared_size or (
         task != opening.content and not task.startswith(opening.content + b"\n")
     ):
@@ -2283,7 +2295,11 @@ def _require_unsent_attempt(state: State, attempt: dict[str, Any]) -> None:
     if not isinstance(ident, str) or re.fullmatch(r"[a-f0-9]{32}", ident) is None:
         raise ValueError("Uncommitted Autopilot reservation lacks an original Agent ID")
     storage = state.root / "runs"
-    native_paths = [storage / (ident + suffix) for suffix in ("", ".input", ".inventory.json", ".protocol", ".scope.json")]
+    suffixes = (
+        "", ".input", ".inventory.json", ".protocol", ".scope.json",
+        ".mcp-native.jsonl", ".mcp-preflight.jsonl",
+    )
+    native_paths = [storage / (ident + suffix) for suffix in suffixes]
     if agent_sources.run_id_exists(state, ident) or any(path.exists() or path.is_symlink() for path in native_paths):
         raise ValueError(f"Uncommitted Autopilot reservation {ident} already has native Agent evidence")
 

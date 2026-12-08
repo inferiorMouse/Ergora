@@ -20,7 +20,6 @@ from ergora.autopilot import (
     _receipts,
     _scheduler,
     _store,
-    _workspace,
     engine,
     profiles,
     specialist_selection,
@@ -476,75 +475,20 @@ def _verify_evidence_trust_for_handoff(
     return recomputed_trust
 
 
-def _recompute_handoff_acceptance_verdict(
-    run_dir: Path, run: dict[str, Any], expected_acc: dict[str, Any], safe_run_id: str,
-) -> bool:
-    """Independently reopen every workspace producer capture to recompute acceptance_command verdict."""
-    cfg = run.get("config") or {}
-    producers = [
-        leaf for leaf in (run.get("leaves") or ())
-        if isinstance(leaf, dict) and _workspace.workspace_authorized(cfg, leaf)
-    ]
-    if not producers:
-        raise ValueError(f"Autopilot run {safe_run_id} has acceptance_command without any workspace producer leaf")
-    all_passed = True
-    for leaf in producers:
-        verified = _store.verify_completed_workspace_leaf(run_dir, run, leaf)
-        receipt = verified[0] if verified is not None else None
-        acc = receipt.get("acceptance_check") if isinstance(receipt, dict) else None
-        end_head = receipt.get("round_end_head") if isinstance(receipt, dict) else None
-        if (
-            not isinstance(acc, dict)
-            or acc.get("argv") != expected_acc["argv"]
-            or acc.get("isolation") != expected_acc["isolation"]
-            or acc.get("timeout_seconds") != expected_acc["timeout_seconds"]
-            or bool(acc.get("expose_output", False)) != bool(expected_acc.get("expose_output", False))
-            or acc.get("head") != end_head
-        ):
-            raise ValueError(
-                f"Autopilot run {safe_run_id} producer {leaf['path']} lacks matching sealed acceptance_command receipt"
-            )
-        leaf_passed = (
-            acc.get("executed") is True
-            and acc.get("sandboxed") is True
-            and acc.get("passed") is True
-            and acc.get("exit_code") == 0
-            and acc.get("timed_out") is False
-            and acc.get("mutated_workspace") is False
-            and isinstance(end_head, str)
-            and bool(end_head)
-            and acc.get("post_head") == end_head
-        )
-        all_passed = all_passed and leaf_passed
-    return all_passed
-
-
 def _verify_acceptance_command_for_handoff(
     run_dir: Path, run: dict[str, Any], report: dict[str, Any], safe_run_id: str,
 ) -> bool:
-    expected_acc = _store.load_admitted_acceptance_command(run_dir, run)
-    if expected_acc is None:
-        return True
-    acc_report = report.get("acceptance_command")
-    if (
-        not isinstance(acc_report, dict)
-        or acc_report.get("argv") != expected_acc["argv"]
-        or acc_report.get("isolation") != expected_acc["isolation"]
-        or acc_report.get("timeout_seconds") != expected_acc["timeout_seconds"]
-        or bool(acc_report.get("integrity_errors"))
-    ):
-        raise ValueError(
-            f"Autopilot run {safe_run_id} lacks verified host acceptance_command evidence matching frozen admission"
-        )
-    recomputed_passed = _recompute_handoff_acceptance_verdict(run_dir, run, expected_acc, safe_run_id)
-    if acc_report.get("passed") is not recomputed_passed:
-        raise ValueError(
-            f"Autopilot run {safe_run_id} acceptance_command report verdict disagrees with sealed producer captures"
-        )
-    return recomputed_passed
+    del report
+    return _store.verify_completed_acceptance_command(run_dir, run, safe_run_id=safe_run_id)
 
 
-def _verify_run_acceptance(run_dir: Path, run: dict[str, Any], safe_run_id: str) -> _VerifiedRunAcceptance:
+def _verify_run_acceptance(
+    run_dir: Path,
+    run: dict[str, Any],
+    safe_run_id: str,
+    *,
+    verify_acceptance_command: bool = True,
+) -> _VerifiedRunAcceptance:
     if not _is_exact_int(run.get("schema_version")) or run["schema_version"] != 1:
         raise ValueError(f"Autopilot run {safe_run_id} has unsupported schema_version")
     run_round = run.get("round")
@@ -590,7 +534,11 @@ def _verify_run_acceptance(run_dir: Path, run: dict[str, Any], safe_run_id: str)
         and item["round"] == run_round
         for item in decisions
     )
-    acc_passed = _verify_acceptance_command_for_handoff(run_dir, run, report, safe_run_id)
+    acc_passed = (
+        _verify_acceptance_command_for_handoff(run_dir, run, report, safe_run_id)
+        if verify_acceptance_command
+        else True
+    )
     checkpoints = run.get("checkpoints")
     final_gate = checkpoints.get(profiles.FINAL_ACCEPT_GATE) if isinstance(checkpoints, dict) else None
     final_mode = final_gate.get("mode") if isinstance(final_gate, dict) else None
@@ -889,6 +837,8 @@ def _verify_manifest_leaf_binding(
             or leaf.get("short_path") != leaf_path.removeprefix("root/")
         ):
             raise ValueError(f"Autopilot run {run_id} leaf {leaf_path} differs from frozen manifest instance")
+        if inst.get("kind") == "agent":
+            _store.validate_manifest_leaf_permissions(leaf, inst, run_id)
         if inst.get("role") == "reviewer":
             _store.frozen_review_requirement(leaf, inst, run_id)
     node_set = set(expected_nodes)
@@ -1064,7 +1014,7 @@ def _verify_live_run_for_handoff(
 ) -> tuple[_VerifiedRunAcceptance, list[dict[str, Any]], str]:
     run_dir = _run_dir(state, safe_run_id)
     _store.external_context(run_dir, run["initial_context"], verify=True)
-    acceptance = _verify_run_acceptance(run_dir, run, safe_run_id)
+    acceptance = _verify_run_acceptance(run_dir, run, safe_run_id, verify_acceptance_command=False)
     owner_head = _owner_receipts.confirm_acceptance(run_dir, run)
     if owner_head is not None and acceptance.acceptance_source != "human_final_accept":
         raise ValueError("An owner-backed handoff requires human final acceptance")
@@ -1074,6 +1024,11 @@ def _verify_live_run_for_handoff(
     _checkpoints.verify_benchmark_history(state, run_dir, run)
     verified_receipts = _verify_all_leaf_receipts(state, run, acceptance, manifest_agents, skipped)
     _store.verify_admitted_agent_membership(run_dir, run, run["leaves"], complete=True)
+    acc_passed = _verify_acceptance_command_for_handoff(run_dir, run, acceptance.report, safe_run_id)
+    if acceptance.acceptance_source == "auto_accept" and not acc_passed:
+        raise ValueError(
+            f"Autopilot run {safe_run_id} lacks verified final acceptance approval or auto-acceptance eligibility"
+        )
     return acceptance, verified_receipts, canonical_sha256(verified_receipts)
 
 

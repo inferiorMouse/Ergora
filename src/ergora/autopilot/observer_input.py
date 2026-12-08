@@ -178,6 +178,7 @@ def _completed(state, directory, run, project, snapshot, *, verified_excerpts=Fa
         raise ValueError("Observation requires a settled completed run of the selected project")
     _owner_receipts.confirm_acceptance(directory, run)
     leaves = _store.bind_frozen_review_requirements(directory, run, complete=True)
+    _store.verify_completed_acceptance_basis(directory, run, leaves=leaves)
     selected_benchmark = "benchmark" in run["config"].get("loop", {})
     checked = workflows.inspect_manifest(directory / "manifest", material=selected_benchmark, include_inventory=selected_benchmark)
     if selected_benchmark:
@@ -234,6 +235,7 @@ def _completed(state, directory, run, project, snapshot, *, verified_excerpts=Fa
                 instance = next(i for i in observed["input"]["composition"]["instances"] if i["path"] == path)
                 inventory = _resources(state, observed, instance, attempt,
                                        _agent_receipts.effective_leaf_mode(run["config"], path), receipt=verified.receipt)
+                _require_intact_telemetry(observed, attempt)
                 usage, count = _usage(state, observed, attempt)
             size = len(prompt.encode())
             if (type(node.get("prompt_bytes")) is not int or size != node["prompt_bytes"]
@@ -383,6 +385,18 @@ def _sealed_telemetry(observed: dict, attempt: str) -> dict | None:
     return None
 
 
+def _require_intact_telemetry(observed: dict, attempt: str) -> dict | None:
+    native = observed.get("native_usage")
+    if isinstance(native, dict) and "error" in native:
+        raise ValueError("Native usage differs from original receipt")
+    if "telemetry" not in observed:
+        return None
+    sealed = _sealed_telemetry(observed, attempt)
+    if sealed is None:
+        raise ValueError("Sealed adapter telemetry is corrupt or mismatched")
+    return sealed
+
+
 def _timeout_signal_details(orig: dict, timing: dict, end: dict, observed: dict, dispatch: dict, run: dict) -> tuple[str, str, str]:
     stage = timing.get("terminal_stage")
     if not isinstance(stage, str) or not re.fullmatch(r"timed_out_[a-zA-Z0-9_.-]{1,54}", stage):
@@ -399,7 +413,7 @@ def _timeout_signal_details(orig: dict, timing: dict, end: dict, observed: dict,
         raise ValueError("Timeout reason differs from the original timed-out reservation")
     if orig_reason is None and reason not in {"leaf_timeout", "wall_timeout"}:
         raise ValueError("Timeout reason differs from the original timed-out reservation")
-    telemetry = _sealed_telemetry(observed, dispatch["agent_run_id"])
+    telemetry = _require_intact_telemetry(observed, dispatch["agent_run_id"])
     if telemetry is not None:
         term = telemetry.get("termination_reason")
         if reason == "inactivity" and term != "timeout_inactivity":
@@ -454,34 +468,22 @@ def _timeout_signal_details(orig: dict, timing: dict, end: dict, observed: dict,
     return stage, reason, error_text
 
 
+def _historical_dispatch_budget(run: dict[str, Any], dispatch: dict[str, Any]) -> dict[str, Any]:
+    """Resolve the budget active for a historical dispatch without inheriting a replacement attempt's grant."""
+    recorded = dispatch.get("dispatch_budget")
+    if isinstance(recorded, dict):
+        return recorded
+    admission = run.get("admission")
+    if isinstance(admission, dict) and isinstance(admission.get("initial_budget"), dict):
+        return admission["initial_budget"]
+    return run["config"]["budget"]
+
+
 def _attempt_tokens(state, observed, attempt):
+    """Return authoritative provider token count or None (unknown); never infer 0 from empty stdout or invalid telemetry."""
     _, tokens = _usage(state, observed, attempt)
-    if tokens is not None:
+    if type(tokens) is int and tokens >= 0:
         return tokens
-    orig = observed["run"]
-    sealed = _sealed_telemetry(observed, attempt)
-    if sealed is None:
-        return None
-    evidence_state = sealed.get("evidence_state")
-    empty_stdout = (
-        sealed.get("source_artifact") == "stdout.txt"
-        and sealed.get("source_sha256") == _EMPTY_SHA256
-    )
-    if orig.get("status") == "timed_out":
-        expected_term = "timeout_inactivity" if orig.get("timeout_reason") == "inactivity" else "timeout_wall"
-        if (
-            sealed.get("termination_reason") == expected_term
-            and evidence_state in {"observed", "invalid"}
-            and empty_stdout
-        ):
-            return 0
-    elif (
-        orig.get("status") == "failed"
-        and sealed.get("termination_reason") == "failed"
-        and evidence_state in {"observed", "invalid"}
-        and empty_stdout
-    ):
-        return 0
     return None
 
 
@@ -504,14 +506,17 @@ def _failed_signal(directory, run, leaf, observed, dispatch, end):
         raise ValueError("Terminal failure differs from the original failed reservation or diagnostic")
     _agent_receipts._verify_provenance(orig, run, leaf["path"], True)
     _agent_receipts.read_bound_leaf_task(
-        supplied, run, leaf, dispatch["round"], directory, dispatch_budget=dispatch.get("dispatch_budget"),
+        supplied, run, leaf, dispatch["round"], directory, dispatch_budget=_historical_dispatch_budget(run, dispatch),
     )
     if timing["backend"] != orig["binding"]["tool"] or timing["mode"] != dispatch["mode"]:
         raise ValueError("Unbound failure signature")
+    sealed = _require_intact_telemetry(observed, attempt)
     if is_timeout:
         stage, event, error_text = _timeout_signal_details(orig, timing, end, observed, dispatch, run)
         ambiguous = False
     else:
+        if sealed is not None and sealed.get("termination_reason") != "failed":
+            raise ValueError("Failure status differs from sealed adapter telemetry")
         reference = timing["error_reference"]
         stage, event = timing["terminal_stage"], reference["event_type"]
         if (reference["stage"] != stage
@@ -549,9 +554,9 @@ def _failed_attempt(state, directory, view, leaf, node, events):
             return 0, None
     observed = runs.inspect_run(state, view["project"], attempt)
     tokens = _attempt_tokens(state, observed, attempt)
-    if type(tokens) is not int or tokens < 0:
-        raise ValueError("Missing provider metering")
     if receipt is not None:
+        if type(tokens) is not int or tokens < 0:
+            raise ValueError("Missing provider metering")
         if _agent_receipts.effective_leaf_mode(view["config"], path) in ("task-mcp", "workspace-task-mcp"):
             _verify_restricted_mcp(state, observed, path, attempt, receipt)
         return tokens, None
@@ -560,6 +565,10 @@ def _failed_attempt(state, directory, view, leaf, node, events):
     if observed["input"]["request"]["task_sha256"] != node["last_task_sha256"] or end["error"] != node["summary"]:
         raise ValueError("Failed node differs from its original input or diagnostic")
     signal = _failed_signal(directory, view, leaf, observed, dispatch, end)
+    if type(tokens) is not int or tokens < 0:
+        if not lessons.allows_zero_token_failure("failed", [signal]):
+            raise ValueError("Missing provider metering")
+        return None, signal
     return tokens, signal
 
 
@@ -633,9 +642,10 @@ def _verify_dispatched_reopened_attempt(
                 or supplied["request"]["preview_sha256"] != run["preview_sha256"]):
             raise ValueError("Cancelled retry attempt differs from the original dispatch")
         _agent_receipts.read_bound_leaf_task(
-            supplied, run, leaf, dispatch["round"], directory, dispatch_budget=dispatch.get("dispatch_budget"),
+            supplied, run, leaf, dispatch["round"], directory, dispatch_budget=_historical_dispatch_budget(run, dispatch),
         )
         _seconds(end["elapsed_seconds"])
+        _require_intact_telemetry(observed, attempt)
         count = _attempt_tokens(state, observed, attempt)
         if type(count) is int and count >= 0:
             return count, True
@@ -735,7 +745,7 @@ def _failed_lesson(state, directory, run):
     for attempt in retried:
         if [name for name, _ in events.pop(attempt)] != ["leaf_dispatched", "leaf_failed"]:
             raise ValueError("Duplicate or unresolved retried attempt")
-    tokens = sum(count for count in retried.values() if type(count) is int)
+    tokens: int | None = sum(count for count in retried.values() if type(count) is int)
     for history in (*run["round_history"], run):
         view = {**run, **history}
         for leaf in leaves:
@@ -764,7 +774,10 @@ def _failed_lesson(state, directory, run):
                 continue
             count, signal = _failed_attempt(state, directory, view, leaf, node, events.pop(attempt))
             seen[attempt] = identity
-            tokens += count
+            if count is None:
+                tokens = None
+            elif tokens is not None:
+                tokens += count
             if signal and view["round"] == run["round"]:
                 signals.append(signal)
     if events or not signals or _raw_events(directory, run) != raw:
@@ -806,7 +819,12 @@ def lesson_evidence(state: State, project: str, run_id: str, snapshot: str) -> d
         if _store.load_run_state(local, run_id)[1]["state_sha256"] != run["state_sha256"]:
             return {**result, "reason": "snapshot-drift"}
         zero_token_failure = lessons.allows_zero_token_failure(run["status"], signals)
-        if type(tokens) is not int or (tokens < 0 if zero_token_failure else tokens <= 0) or seconds <= 0:
+        valid_tokens = (
+            (tokens is None or (type(tokens) is int and tokens >= 0))
+            if zero_token_failure
+            else (type(tokens) is int and tokens > 0)
+        )
+        if not valid_tokens or seconds <= 0:
             return {**result, "reason": "insufficient-evidence"}
         result.update(verified=True, repo_scope=scope, metered_tokens=tokens, wall_seconds=seconds, signals=signals,
                       state_sha256=run["state_sha256"], terminal_at=run["finished_at"],

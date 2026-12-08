@@ -72,13 +72,21 @@ def _allows_zero_tokens(evidence: dict) -> bool:
 
 
 def _eligible(evidence: dict) -> bool:
-    min_tokens = 0 if _allows_zero_tokens(evidence) else 1
-    return (isinstance(evidence, dict) and evidence.get("verified") is True and not evidence.get("already_distilled")
+    if not isinstance(evidence, dict):
+        return False
+    allow_unmetered = _allows_zero_tokens(evidence)
+    raw_tokens = evidence.get("metered_tokens")
+    tokens_ok = (
+        (raw_tokens is None or (type(raw_tokens) is int and raw_tokens >= 0))
+        if allow_unmetered
+        else (type(raw_tokens) is int and raw_tokens >= 1)
+    )
+    return (evidence.get("verified") is True and not evidence.get("already_distilled")
             and evidence.get("terminal_status") in ("completed", "failed")
             and _digest(evidence.get("snapshot")) and _digest(evidence.get("state_sha256"))
             and _text(evidence.get("run_id"), 128) and memory.valid_lesson_scope(evidence.get("repo_scope"))
             and evidence["repo_scope"]["project"] == evidence.get("project")
-            and type(evidence.get("metered_tokens")) is int and evidence["metered_tokens"] >= min_tokens
+            and tokens_ok
             and _finite(evidence.get("wall_seconds")) and evidence["wall_seconds"] > 0
             and evidence.get("projection_sha256") == canonical_sha256({k: v for k, v in evidence.items() if k != "projection_sha256"})
             and _expiry(evidence) > datetime.now(UTC))

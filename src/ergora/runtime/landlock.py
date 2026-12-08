@@ -14,9 +14,13 @@ import json
 import os
 import platform
 import shutil
+import signal
 import stat
+import struct
 import sys
+import time
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
@@ -44,10 +48,77 @@ _SUPPORTED_LINUX_ARCHES = frozenset({
     "s390x",
 })
 
+_PR_SET_PDEATHSIG = 1
+_PR_GET_SECCOMP = 21
+_PR_SET_SECCOMP = 22
+_PR_SET_CHILD_SUBREAPER = 36
 _PR_SET_NO_NEW_PRIVS = 38
+_SECCOMP_MODE_FILTER = 2
 _LANDLOCK_CREATE_RULESET_VERSION = 1 << 0
 _LANDLOCK_RULE_PATH_BENEATH = 1
 _O_PATH = getattr(os, "O_PATH", 0x200000)
+
+# Linux seccomp-BPF constants (uapi/linux/audit.h, uapi/linux/filter.h, uapi/linux/seccomp.h).
+_AUDIT_ARCH_X86_64 = 0xC000003E
+_AUDIT_ARCH_AARCH64 = 0xC00000B7
+_X32_SYSCALL_BIT = 0x40000000
+_SECCOMP_RET_KILL_PROCESS = 0x80000000
+_SECCOMP_RET_ERRNO = 0x00050000
+_SECCOMP_RET_ALLOW = 0x7FFF0000
+_BPF_LD_W_ABS = 0x20
+_BPF_JMP_JEQ_K = 0x15
+_BPF_JMP_JGE_K = 0x35
+_BPF_RET_K = 0x06
+
+# Exact Linux uapi syscall numbers denied under acceptance confinement (x86_64 and aarch64).
+# Blocks same-UID host interference outside Landlock FS/TCP: cross-process signaling/tracing/rlimits,
+# session/pgid escape, file metadata mutation (chmod/fchmod/chown/utimensat/*xattr), non-TCP sockets,
+# SysV IPC, POSIX MQ, kernel keyrings, io_uring, userfaultfd, bpf, namespaces, mounts, and watchers.
+_SECCOMP_DENY_X86_64: tuple[int, ...] = (
+    41, 42, 49, 50, 43, 288,  # socket, connect, bind, listen, accept, accept4
+    62, 200, 234, 434, 424, 129, 297,  # kill, tkill, tgkill, pidfd_open/send_signal, rt_sigqueue*
+    101, 310, 311, 440, 448, 312,  # ptrace, process_vm_*, process_madvise/mrelease, kcmp
+    112, 109, 141, 251, 203, 142, 144, 314,  # setsid, setpgid, priority/ioprio/sched setters
+    256, 279,  # migrate_pages, move_pages
+    90, 91, 268, 452, 92, 93, 94, 260,  # chmod/fchmod/fchmodat/fchmodat2, chown/fchown/lchown/fchownat
+    132, 235, 261, 280,  # utime, utimes, futimesat, utimensat
+    188, 189, 190, 191, 192, 194, 195, 197, 198, 199,  # *xattr (set/get/list/remove)
+    253, 294, 254, 300, 301, 303, 304,  # inotify/fanotify, name_to_handle_at/open_by_handle_at
+    29, 30, 31, 68, 69, 70, 71, 64, 65, 220, 66,  # SysV shm/msg/sem
+    240, 241, 242, 243, 244, 245,  # POSIX mq_*
+    248, 249, 250,  # add_key, request_key, keyctl
+    425, 426, 427, 323, 321, 298,  # io_uring_*, userfaultfd, bpf, perf_event_open
+    272, 308, 165, 166, 155, 161, 430, 431, 432, 433, 428, 429,  # namespaces & mount APIs
+    163, 167, 168, 169, 246, 320, 175, 313, 176, 103, 212,  # privileged admin syscalls
+)
+_SECCOMP_DENY_AARCH64: tuple[int, ...] = (
+    198, 203, 200, 201, 202, 242,  # socket, connect, bind, listen, accept, accept4
+    129, 130, 131, 434, 424, 138, 240,  # kill, tkill, tgkill, pidfd_*, rt_sigqueue*
+    117, 270, 271, 440, 448, 272,  # ptrace, process_vm_*, process_madvise/mrelease, kcmp
+    157, 154, 140, 30, 122, 118, 119, 274,  # setsid, setpgid, priority/ioprio/sched setters
+    238, 239,  # migrate_pages, move_pages
+    52, 53, 452, 55, 54, 88,  # fchmod/fchmodat/fchmodat2, fchown/fchownat, utimensat
+    5, 6, 7, 8, 9, 11, 12, 14, 15, 16,  # *xattr
+    26, 27, 262, 263, 264, 265,  # inotify/fanotify, *_handle_at
+    194, 196, 195, 186, 189, 188, 187, 190, 193, 192, 191,  # SysV shm/msg/sem
+    180, 181, 182, 183, 184, 185,  # POSIX mq_*
+    217, 218, 219,  # add_key, request_key, keyctl
+    425, 426, 427, 282, 280, 241,  # io_uring_*, userfaultfd, bpf, perf_event_open
+    97, 268, 40, 39, 41, 51, 430, 431, 432, 433, 428, 429,  # namespaces & mount APIs
+    89, 224, 225, 142, 104, 294, 105, 273, 106, 116, 18,  # privileged admin syscalls
+)
+_SECCOMP_PRLIMIT64_NR: dict[str, int] = {
+    "x86_64": 302,
+    "amd64": 302,
+    "aarch64": 261,
+    "arm64": 261,
+}
+_SECCOMP_ARCH_SPEC: dict[str, tuple[int, tuple[int, ...], bool]] = {
+    "x86_64": (_AUDIT_ARCH_X86_64, _SECCOMP_DENY_X86_64, True),
+    "amd64": (_AUDIT_ARCH_X86_64, _SECCOMP_DENY_X86_64, True),
+    "aarch64": (_AUDIT_ARCH_AARCH64, _SECCOMP_DENY_AARCH64, False),
+    "arm64": (_AUDIT_ARCH_AARCH64, _SECCOMP_DENY_AARCH64, False),
+}
 
 # Landlock filesystem access rights (uapi/linux/landlock.h).
 FS_EXECUTE = 1 << 0
@@ -93,7 +164,7 @@ _DEFAULT_SYSTEM_READONLY_PATHS: tuple[str, ...] = (
     "/dev",
 )
 
-# Minimal runtime-only roots for isolated acceptance commands (excludes /etc secrets, /run, /sys, $HOME).
+# Minimal runtime-only roots for isolated acceptance commands (excludes /etc secrets, /proc, /run, /sys, $HOME).
 _ACCEPTANCE_MINIMAL_READONLY_PATHS: tuple[str, ...] = (
     "/usr",
     "/lib",
@@ -105,7 +176,6 @@ _ACCEPTANCE_MINIMAL_READONLY_PATHS: tuple[str, ...] = (
     "/etc/ld.so.conf.d",
     "/etc/alternatives",
     "/etc/localtime",
-    "/proc/self",
     "/dev/null",
     "/dev/zero",
     "/dev/urandom",
@@ -150,6 +220,13 @@ class _PathBeneathAttr(ctypes.Structure):
     _fields_: ClassVar[Sequence[tuple[str, Any]]] = [
         ("allowed_access", ctypes.c_uint64),
         ("parent_fd", ctypes.c_int32),
+    ]
+
+
+class _SockFprog(ctypes.Structure):
+    _fields_: ClassVar[Sequence[tuple[str, Any]]] = [
+        ("len", ctypes.c_ushort),
+        ("filter", ctypes.c_void_p),
     ]
 
 
@@ -578,6 +655,88 @@ def _enforce_ruleset(policy: LandlockPolicy, probe: LandlockProbe) -> dict[str, 
     }
 
 
+def probe_acceptance_sandbox(min_abi: int = 4) -> tuple[bool, str | None]:
+    """Probe whether this host supports full acceptance confinement (Landlock ABI >= min_abi + seccomp-BPF)."""
+    if sys.platform != "linux":
+        return False, f"sandbox_unavailable: acceptance_command requires Linux Landlock ABI >= {min_abi} and seccomp-BPF"
+    probe = probe_landlock()
+    if not probe.supported or (probe.abi_version or 0) < min_abi:
+        abi = probe.abi_version if probe.supported else None
+        return False, f"sandbox_unavailable: requires Linux Landlock ABI >= {min_abi} (detected={abi})"
+    machine = platform.machine().lower()
+    if machine not in _SECCOMP_ARCH_SPEC:
+        return False, f"sandbox_unavailable: acceptance seccomp-BPF unsupported on architecture {machine!r}"
+    try:
+        libc = _load_libc()
+    except OSError as error:
+        return False, f"sandbox_unavailable: unable to load libc ({error})"
+    ctypes.set_errno(0)
+    if libc.prctl(_PR_GET_SECCOMP, 0, 0, 0, 0) < 0:
+        err = ctypes.get_errno()
+        return False, f"sandbox_unavailable: kernel seccomp unavailable ({os.strerror(err) if err else 'unsupported'})"
+    return True, None
+
+
+def _bpf_stmt(code: int, k: int) -> bytes:
+    return struct.pack("HBBI", code, 0, 0, k)
+
+
+def _bpf_jump(code: int, k: int, jt: int, jf: int) -> bytes:
+    return struct.pack("HBBI", code, jt, jf, k)
+
+
+def _build_acceptance_seccomp_bpf(machine: str) -> tuple[int, bytes]:
+    spec = _SECCOMP_ARCH_SPEC.get(machine)
+    if spec is None:
+        raise RuntimeError(f"Unsupported architecture for acceptance seccomp-BPF: {machine!r}")
+    audit_arch, deny_nrs, reject_x32 = spec
+    prlimit_nr = _SECCOMP_PRLIMIT64_NR[machine]
+    eperm = _SECCOMP_RET_ERRNO | errno.EPERM
+    insns: list[bytes] = [
+        _bpf_stmt(_BPF_LD_W_ABS, 4),  # seccomp_data.arch
+        _bpf_jump(_BPF_JMP_JEQ_K, audit_arch, 1, 0),
+        _bpf_stmt(_BPF_RET_K, _SECCOMP_RET_KILL_PROCESS),
+        _bpf_stmt(_BPF_LD_W_ABS, 0),  # seccomp_data.nr
+    ]
+    if reject_x32:
+        insns.append(_bpf_jump(_BPF_JMP_JGE_K, _X32_SYSCALL_BIT, 0, 1))
+        insns.append(_bpf_stmt(_BPF_RET_K, eperm))
+    for nr in deny_nrs:
+        insns.append(_bpf_jump(_BPF_JMP_JEQ_K, nr, 0, 1))
+        insns.append(_bpf_stmt(_BPF_RET_K, eperm))
+    # Deny prlimit64 when targeting another process (arg0 != 0); allow self (arg0 == 0).
+    insns.extend((
+        _bpf_jump(_BPF_JMP_JEQ_K, prlimit_nr, 0, 5),
+        _bpf_stmt(_BPF_LD_W_ABS, 16),  # args[0] low 32 bits
+        _bpf_jump(_BPF_JMP_JEQ_K, 0, 0, 2),
+        _bpf_stmt(_BPF_LD_W_ABS, 20),  # args[0] high 32 bits
+        _bpf_jump(_BPF_JMP_JEQ_K, 0, 1, 0),
+        _bpf_stmt(_BPF_RET_K, eperm),
+    ))
+    insns.append(_bpf_stmt(_BPF_RET_K, _SECCOMP_RET_ALLOW))
+    return len(insns), b"".join(insns)
+
+
+def apply_acceptance_seccomp() -> dict[str, Any]:
+    """Install irreversible Linux seccomp-BPF acceptance restrictions blocking same-UID host interference."""
+    if sys.platform != "linux":
+        raise RuntimeError("Linux seccomp-BPF is only available on Linux")
+    machine = platform.machine().lower()
+    count, prog_bytes = _build_acceptance_seccomp_bpf(machine)
+    libc = _load_libc()
+    ctypes.set_errno(0)
+    if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f"prctl(PR_SET_NO_NEW_PRIVS) failed: {os.strerror(err)}")
+    buf = ctypes.create_string_buffer(prog_bytes, len(prog_bytes))
+    fprog = _SockFprog(len=count, filter=ctypes.addressof(buf))
+    ctypes.set_errno(0)
+    if libc.prctl(_PR_SET_SECCOMP, _SECCOMP_MODE_FILTER, ctypes.addressof(fprog), 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f"prctl(PR_SET_SECCOMP) failed: {os.strerror(err)}")
+    return {"enforced": True, "profile": "acceptance", "machine": machine, "instructions": count}
+
+
 def apply_landlock(policy: LandlockPolicy) -> dict[str, Any]:
     """Apply a LandlockPolicy to the current process (irreversible once enforced)."""
     if policy.mode == "off":
@@ -617,6 +776,9 @@ def wrap_command(
     chdir: Path | None = None,
     isolated_python: bool = False,
     start_gate_stdin: bool = False,
+    seccomp_profile: str | None = None,
+    subreaper: bool = False,
+    ack_fd: int | None = None,
 ) -> list[str]:
     """Wrap an argv list with the thread-safe execvp Landlock launcher when enforcing."""
     command = list(argv)
@@ -642,6 +804,12 @@ def wrap_command(
         launcher.extend(["--chdir", str(chdir)])
     if start_gate_stdin:
         launcher.append("--start-gate-stdin")
+    if seccomp_profile is not None:
+        launcher.extend(["--seccomp-profile", seccomp_profile])
+    if subreaper:
+        launcher.append("--subreaper")
+    if ack_fd is not None:
+        launcher.extend(["--ack-fd", str(ack_fd)])
     launcher.append("--")
     launcher.extend(command)
     return launcher
@@ -658,6 +826,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-system-defaults", action="store_true", help="Do not append default system/device paths.")
     parser.add_argument("--chdir", help="Directory to chdir into AFTER Landlock enforcement and before exec.")
     parser.add_argument("--start-gate-stdin", action="store_true", help="Wait for 1-byte parent go-ahead on stdin before exec.")
+    parser.add_argument("--seccomp-profile", choices=("acceptance",), default=None, help="Optional Linux seccomp-BPF profile.")
+    parser.add_argument("--subreaper", action="store_true", help="Supervise payload as Linux PR_SET_CHILD_SUBREAPER until ECHILD.")
+    parser.add_argument("--ack-fd", type=int, default=None, help="Optional inheritable pipe fd for post-enforcement exec ACK.")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="Command to exec (precede with --).")
     return parser
 
@@ -673,6 +844,150 @@ def _policy_from_args(args: argparse.Namespace) -> LandlockPolicy:
         extra_readonly_paths=args.allow_read,
         include_system_defaults=not args.no_system_defaults,
     )
+
+
+def _subreaper_direct_children() -> list[int]:
+    pids: set[int] = set()
+    task_root = Path("/proc/self/task")
+    try:
+        tasks = list(task_root.iterdir())
+    except OSError:
+        return []
+    for entry in tasks:
+        try:
+            raw = (entry / "children").read_text(encoding="ascii", errors="ignore")
+        except OSError:
+            continue
+        for token in raw.split():
+            if token.isdigit():
+                pids.add(int(token))
+    return sorted(pids)
+
+
+def _signal_subreaper_tree(child_pgid: int, sig: int) -> None:
+    if child_pgid > 0:
+        with suppress(ProcessLookupError, OSError):
+            os.killpg(child_pgid, sig)
+    for cpid in _subreaper_direct_children():
+        with suppress(ProcessLookupError, OSError):
+            os.kill(cpid, sig)
+
+
+def _status_to_exit_code(status: int) -> int:
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    if os.WIFSIGNALED(status):
+        return 128 + os.WTERMSIG(status)
+    return 1
+
+
+def _exec_confined_payload(
+    command: list[str],
+    policy: LandlockPolicy,
+    *,
+    chdir: str | None,
+    seccomp_profile: str | None,
+    ack_fd: int | None,
+) -> int:
+    if ack_fd is not None:
+        os.set_inheritable(ack_fd, False)
+    apply_landlock(policy)
+    if chdir:
+        os.chdir(chdir)
+    if seccomp_profile == "acceptance":
+        apply_acceptance_seccomp()
+    if ack_fd is not None:
+        os.write(ack_fd, b"E")
+    try:
+        os.execvp(command[0], command)
+    except OSError as error:
+        if ack_fd is not None:
+            with suppress(OSError):
+                os.write(ack_fd, f"X{error.errno or 0}\n".encode("ascii"))
+            with suppress(OSError):
+                os.close(ack_fd)
+        sys.stderr.write(f"execvp failed: {error}\n")
+        return 127
+    return 127
+
+
+def _reap_subreaper_children(child_pid: int, terminated_flag: list[bool]) -> int:
+    primary_exit: int | None = None
+    cleanup_sent = False
+    kill_deadline: float | None = None
+    while True:
+        if (primary_exit is not None or terminated_flag[0]) and not cleanup_sent:
+            _signal_subreaper_tree(child_pid, signal.SIGTERM)
+            cleanup_sent = True
+            kill_deadline = time.monotonic() + 0.3
+        try:
+            reaped_pid, status = os.waitpid(-1, os.WNOHANG)
+        except InterruptedError:
+            continue
+        except ChildProcessError:
+            break
+        if reaped_pid == 0:
+            if kill_deadline is not None and time.monotonic() >= kill_deadline:
+                _signal_subreaper_tree(child_pid, signal.SIGKILL)
+                kill_deadline = time.monotonic() + 0.2
+            time.sleep(0.01)
+            continue
+        if reaped_pid == child_pid:
+            primary_exit = _status_to_exit_code(status)
+    if primary_exit is not None:
+        return primary_exit
+    return 143 if terminated_flag[0] else 126
+
+
+def _run_subreaper(
+    command: list[str],
+    policy: LandlockPolicy,
+    *,
+    chdir: str | None,
+    seccomp_profile: str | None,
+    ack_fd: int | None,
+) -> int:
+    if sys.platform != "linux":
+        raise RuntimeError("--subreaper requires Linux PR_SET_CHILD_SUBREAPER")
+    libc = _load_libc()
+    ctypes.set_errno(0)
+    if libc.prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f"prctl(PR_SET_CHILD_SUBREAPER) failed: {os.strerror(err)}")
+    parent_pid = os.getpid()
+    terminated_flag = [False]
+    child_holder: list[int] = [0]
+
+    def _on_term(_signum: int, _frame: Any) -> None:
+        terminated_flag[0] = True
+        if child_holder[0] > 0:
+            _signal_subreaper_tree(child_holder[0], signal.SIGTERM)
+
+    signal.signal(signal.SIGTERM, _on_term)
+    signal.signal(signal.SIGINT, _on_term)
+    pid = os.fork()
+    if pid == 0:
+        try:
+            libc.prctl(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+            if os.getppid() != parent_pid:
+                os._exit(126)
+            os.setpgid(0, 0)
+            rc = _exec_confined_payload(
+                command, policy, chdir=chdir, seccomp_profile=seccomp_profile, ack_fd=ack_fd,
+            )
+            os._exit(rc)
+        except BaseException as error:
+            if ack_fd is not None:
+                with suppress(OSError):
+                    os.close(ack_fd)
+            with suppress(Exception):
+                sys.stderr.write(f"landlock sandbox setup failed: {error}\n")
+            os._exit(126)
+    child_holder[0] = pid
+    if ack_fd is not None:
+        with suppress(OSError):
+            os.close(ack_fd)
+    return _reap_subreaper_children(pid, terminated_flag)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -696,11 +1011,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         finally:
             os.close(devnull)
     policy = _policy_from_args(args)
-    apply_landlock(policy)
-    if args.chdir:
-        os.chdir(args.chdir)
-    os.execvp(command[0], command)
-    return 127  # unreachable after successful execvp
+    if args.subreaper:
+        return _run_subreaper(
+            command,
+            policy,
+            chdir=args.chdir,
+            seccomp_profile=args.seccomp_profile,
+            ack_fd=args.ack_fd,
+        )
+    return _exec_confined_payload(
+        command,
+        policy,
+        chdir=args.chdir,
+        seccomp_profile=args.seccomp_profile,
+        ack_fd=args.ack_fd,
+    )
 
 
 if __name__ == "__main__":

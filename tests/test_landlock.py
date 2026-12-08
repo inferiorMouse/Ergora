@@ -422,7 +422,9 @@ def test_acceptance_policy_minimal_roots_isolated_python_and_abi4_tcp_restrictio
         assert Path(proc.stdout.strip()).resolve() == checkout.resolve()
         return
 
-    # On Linux ABI >= 4 (e.g. Hosted Linux CI), verify real kernel Landlock TCP bind/connect restriction!
+    # On Linux ABI >= 4 (e.g. Hosted Linux CI), verify real kernel Landlock TCP bind AND connect restriction!
+    import socket as _socket
+
     (checkout / "ergora.py").write_text("raise RuntimeError('SHADOWED_BY_CANDIDATE')\n", encoding="utf-8")
     abi4_policy = landlock.build_acceptance_policy(
         scratch,
@@ -432,24 +434,130 @@ def test_acceptance_policy_minimal_roots_isolated_python_and_abi4_tcp_restrictio
     )
     abi4_file = scratch / ".abi4-policy.json"
     abi4_file.write_text(json.dumps(abi4_policy.to_dict()), encoding="utf-8")
-    tcp_check = (
-        "import os, socket; "
-        "assert os.getcwd() != ''; "
-        "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM); "
-        "try:\n"
-        "    s.bind(('127.0.0.1', 0))\n"
-        "    raise SystemExit(2)\n"
-        "except PermissionError:\n"
-        "    print('TCP_DENIED')\n"
+    with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        srv_port = srv.getsockname()[1]
+        tcp_check = (
+            "import os, socket\n"
+            "assert os.getcwd() != ''\n"
+            "s1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+            "try:\n"
+            "    s1.bind(('127.0.0.1', 0))\n"
+            "    raise SystemExit(2)\n"
+            "except PermissionError:\n"
+            "    print('TCP_BIND_DENIED')\n"
+            "finally:\n"
+            "    s1.close()\n"
+            "s2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+            "try:\n"
+            f"    s2.connect(('127.0.0.1', {srv_port}))\n"
+            "    raise SystemExit(3)\n"
+            "except PermissionError:\n"
+            "    print('TCP_CONNECT_DENIED')\n"
+            "finally:\n"
+            "    s2.close()\n"
+        )
+        cmd = landlock.wrap_command(
+            [sys.executable, "-c", tcp_check],
+            abi4_policy,
+            policy_file=abi4_file,
+            chdir=checkout,
+            isolated_python=True,
+            start_gate_stdin=True,
+        )
+        proc = subprocess.run(cmd, cwd=str(scratch), input="G", capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert "TCP_BIND_DENIED" in proc.stdout
+    assert "TCP_CONNECT_DENIED" in proc.stdout
+
+
+@pytest.mark.skipif(sys.platform != "linux" or not landlock.probe_landlock().supported, reason="Linux Landlock + seccomp test")
+def test_acceptance_seccomp_subreaper_and_exec_ack_enforced(tmp_path: Path) -> None:
+    """Verify seccomp-BPF blocks same-UID host authority, subreaper reaps env-scrubbed descendants, and ACK is kernel-atomic."""
+    probe = landlock.probe_landlock()
+    assert probe.abi_version is not None
+    scratch = tmp_path / "scratch"
+    checkout = tmp_path / "checkout"
+    host_file = tmp_path / "host-owned.txt"
+    scratch.mkdir()
+    checkout.mkdir()
+    host_file.write_text("do-not-chmod\n", encoding="utf-8")
+    host_file.chmod(0o600)
+
+    policy = landlock.build_acceptance_policy(
+        scratch,
+        extra_readonly_paths=(checkout, *landlock.executable_readonly_roots(sys.executable)),
+        min_abi=probe.abi_version,
+        restrict_tcp_network=(probe.abi_version >= 4),
+    )
+    # P1-2: Policy must NOT expose parent-resolved /proc/self.
+    assert not any(str(p).startswith("/proc") for p in policy.readonly_paths)
+    pfile = scratch / ".seccomp-policy.json"
+    pfile.write_text(json.dumps(policy.to_dict()), encoding="utf-8")
+
+    # 1. Seccomp-BPF blocks chmod on host file, kill on driver PID, setsid, and sockets (TCP/UDP/AF_UNIX), while ACK == b"E".
+    ack_r, ack_w = os.pipe()
+    check_script = (
+        "import errno, os, socket\n"
+        f"host_path = {str(host_file)!r}\n"
+        f"driver_pid = {os.getpid()}\n"
+        "for label, fn in [\n"
+        "    ('chmod', lambda: os.chmod(host_path, 0o777)),\n"
+        "    ('kill', lambda: os.kill(driver_pid, 0)),\n"
+        "    ('setsid', lambda: os.setsid()),\n"
+        "    ('unix_sock', lambda: socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)),\n"
+        "    ('udp_sock', lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM)),\n"
+        "]:\n"
+        "    try:\n"
+        "        fn()\n"
+        "        raise SystemExit(f'{label}_ALLOWED')\n"
+        "    except PermissionError:\n"
+        "        print(f'{label}_DENIED')\n"
     )
     cmd = landlock.wrap_command(
-        [sys.executable, "-c", tcp_check],
-        abi4_policy,
-        policy_file=abi4_file,
+        [sys.executable, "-c", check_script],
+        policy,
+        policy_file=pfile,
         chdir=checkout,
         isolated_python=True,
         start_gate_stdin=True,
+        seccomp_profile="acceptance",
+        subreaper=True,
+        ack_fd=ack_w,
     )
-    proc = subprocess.run(cmd, cwd=str(scratch), input="G", capture_output=True, text=True, check=False)
-    assert proc.returncode == 0, proc.stderr
-    assert "TCP_DENIED" in proc.stdout
+    proc = subprocess.Popen(
+        cmd, cwd=str(scratch), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(ack_w,),
+    )
+    os.close(ack_w)
+    out, err = proc.communicate(input=b"G", timeout=15)
+    ack = os.read(ack_r, 64)
+    os.close(ack_r)
+    assert proc.returncode == 0, err.decode("utf-8", errors="replace")
+    assert ack == b"E"
+    text = out.decode("utf-8", errors="replace")
+    for label in ("chmod", "kill", "setsid", "unix_sock", "udp_sock"):
+        assert f"{label}_DENIED" in text
+    assert (host_file.stat().st_mode & 0o777) == 0o600
+
+    # 2. Failed execvp reports b"EX..." on ack_fd (distinguished from sandbox enforcement failure and payload exit).
+    ack_r2, ack_w2 = os.pipe()
+    cmd_bad = landlock.wrap_command(
+        ["/nonexistent-ergora-binary-xyz"],
+        policy,
+        policy_file=pfile,
+        chdir=checkout,
+        isolated_python=True,
+        start_gate_stdin=True,
+        seccomp_profile="acceptance",
+        subreaper=True,
+        ack_fd=ack_w2,
+    )
+    proc2 = subprocess.Popen(
+        cmd_bad, cwd=str(scratch), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(ack_w2,),
+    )
+    os.close(ack_w2)
+    proc2.communicate(input=b"G", timeout=15)
+    ack2 = os.read(ack_r2, 64)
+    os.close(ack_r2)
+    assert ack2.startswith(b"EX")

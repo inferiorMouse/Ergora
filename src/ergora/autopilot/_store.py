@@ -1569,6 +1569,20 @@ def verify_leaf_skill_bindings(checked: dict, run: dict) -> None:
         raise ValueError("Autopilot leaf_skills differ from the frozen manifest")
 
 
+def validate_manifest_leaf_permissions(
+    leaf: dict[str, Any], instance: dict[str, Any], run_id: str,
+) -> tuple[dict[str, Any], bool]:
+    """Validate leaf permissions and readonly_safe against the frozen manifest agent instance."""
+    perms = instance.get("permissions") or {}
+    if ("permissions" in leaf or "permissions" in instance) and leaf.get("permissions") != perms:
+        raise ValueError(f"Autopilot run {run_id} leaf {leaf['path']} permissions differ from frozen manifest")
+    frozen_readonly = not (perms.get("write") or perms.get("shell") or perms.get("network"))
+    if not frozen_readonly and leaf.get("readonly_safe") is True:
+        raise ValueError(f"Autopilot run {run_id} leaf {leaf['path']} readonly_safe differs from frozen manifest")
+    effective_readonly = frozen_readonly and bool(leaf.get("readonly_safe", frozen_readonly))
+    return perms, effective_readonly
+
+
 def _bind_manifest_leaf(leaf: dict[str, Any], agents: dict[str, dict[str, Any]], run_id: str) -> dict[str, Any]:
     instance = agents.get(leaf["path"])
     if (
@@ -1580,13 +1594,7 @@ def _bind_manifest_leaf(leaf: dict[str, Any], agents: dict[str, dict[str, Any]],
     ):
         raise ValueError(f"Autopilot run {run_id} leaf {leaf['path']} differs from frozen manifest instance")
     if instance["kind"] == "agent":
-        perms = instance.get("permissions") or {}
-        if ("permissions" in leaf or "permissions" in instance) and leaf.get("permissions") != perms:
-            raise ValueError(f"Autopilot run {run_id} leaf {leaf['path']} permissions differ from frozen manifest")
-        frozen_readonly = not (perms.get("write") or perms.get("shell") or perms.get("network"))
-        if not frozen_readonly and leaf.get("readonly_safe") is True:
-            raise ValueError(f"Autopilot run {run_id} leaf {leaf['path']} readonly_safe differs from frozen manifest")
-        effective_readonly = frozen_readonly and bool(leaf.get("readonly_safe", frozen_readonly))
+        perms, effective_readonly = validate_manifest_leaf_permissions(leaf, instance, run_id)
         leaf = {**leaf, "readonly_safe": effective_readonly, "permissions": perms}
     if instance.get("role") == "reviewer":
         requirement = frozen_review_requirement(leaf, instance, run_id)
@@ -1753,21 +1761,28 @@ def verify_completed_workspace_leaf(
     return loaded_receipt, loaded_artifact
 
 
-def _opening_acceptance_record_digest(run_dir: Path, run: dict[str, Any]) -> tuple[bool, str | None]:
-    """Read independent immutable opening evidence (leaf-bindings.json / run_started) for acceptance-command binding."""
+def _pins_acceptance_witness(run_dir: Path, run: dict[str, Any]) -> tuple[bool, bool, str | None]:
+    """Return (present, has_digest, digest) from leaf-bindings.json."""
     pins = run_dir / "leaf-bindings.json"
-    if os.path.lexists(pins):
-        record = decode_record(read_raw(pins))
-        if (
-            isinstance(record, dict)
-            and record.get("run_id") == run.get("run_id")
-            and record.get("manifest_digest") == run.get("manifest_digest")
-            and "acceptance_command_record_sha256" in record
-        ):
-            digest = record.get("acceptance_command_record_sha256")
-            if not isinstance(digest, str) or not digest:
-                raise ValueError("Immutable leaf-bindings.json has malformed acceptance_command_record_sha256")
-            return True, digest
+    if not os.path.lexists(pins):
+        return False, False, None
+    record = decode_record(read_raw(pins))
+    if (
+        not isinstance(record, dict)
+        or record.get("run_id") != run.get("run_id")
+        or record.get("manifest_digest") != run.get("manifest_digest")
+    ):
+        raise ValueError("Immutable leaf-bindings.json does not match run identity")
+    if "acceptance_command_record_sha256" not in record:
+        return True, False, None
+    digest = record.get("acceptance_command_record_sha256")
+    if not isinstance(digest, str) or not digest:
+        raise ValueError("Immutable leaf-bindings.json has malformed acceptance_command_record_sha256")
+    return True, True, digest
+
+
+def _event_acceptance_witness(run_dir: Path) -> tuple[bool, bool, str | None]:
+    """Return (present, has_digest, digest) from run_started in events.jsonl."""
     for event in _events._iter_events(_events._events_path(run_dir)):
         if event.get("run_id", run_dir.name) != run_dir.name:
             continue
@@ -1777,8 +1792,21 @@ def _opening_acceptance_record_digest(run_dir: Path, run: dict[str, Any]) -> tup
                 digest = details.get("acceptance_command_record_sha256")
                 if not isinstance(digest, str) or not digest:
                     raise ValueError("run_started event has malformed acceptance_command_record_sha256")
-                return True, digest
-            break
+                return True, True, digest
+            return True, False, None
+    return False, False, None
+
+
+def _opening_acceptance_record_digest(run_dir: Path, run: dict[str, Any]) -> tuple[bool, str | None]:
+    """Read and cross-check all present immutable opening witnesses (leaf-bindings.json and run_started)."""
+    pins_present, pins_has, pins_digest = _pins_acceptance_witness(run_dir, run)
+    ev_present, ev_has, ev_digest = _event_acceptance_witness(run_dir)
+    if pins_present and ev_present and (pins_has != ev_has or (pins_has and pins_digest != ev_digest)):
+        raise ValueError("Immutable opening witnesses disagree on acceptance_command_record_sha256")
+    if pins_has:
+        return True, pins_digest
+    if ev_has:
+        return True, ev_digest
     return False, None
 
 
@@ -1791,6 +1819,8 @@ def _verify_acceptance_command_record(
     cfg = run.get("config", {})
     ws_dir, configured = cfg.get("workspace_dir"), cfg.get("acceptance_command")
     opening_bound, opening_digest = opening
+    if not opening_bound or not opening_digest:
+        raise ValueError("acceptance_command record lacks immutable opening witness binding")
     if (
         not isinstance(record, dict)
         or record.get("schema_version") != 1
@@ -1802,7 +1832,7 @@ def _verify_acceptance_command_record(
     record_sha = canonical_sha256(record)
     if admission_map.get("acceptance_command_record_sha256") != record_sha:
         raise ValueError("Frozen acceptance-command admission digest mismatch")
-    if opening_bound and opening_digest != record_sha:
+    if opening_digest != record_sha:
         raise ValueError("Frozen acceptance-command record differs from immutable opening binding")
     admitted = record.get("acceptance_command")
     if admitted is not None and not isinstance(admitted, dict):
@@ -1825,16 +1855,121 @@ def load_admitted_acceptance_command(run_dir: Path, run: dict[str, Any]) -> dict
     configured = run.get("config", {}).get("acceptance_command")
     opening = _opening_acceptance_record_digest(run_dir, run)
     path = run_dir / "acceptance-command.json"
-    if not os.path.lexists(path):
-        requires_record = (
-            opening[0]
-            or configured is not None
-            or admission_map.get("acceptance_command") is not None
-            or "acceptance_command_sha256" in admission_map
-            or "acceptance_command_record_sha256" in admission_map
-        )
-        if requires_record:
-            raise ValueError("Frozen acceptance-command admission record is missing")
+    has_any_claim = (
+        configured is not None
+        or admission_map.get("acceptance_command") is not None
+        or "acceptance_command_sha256" in admission_map
+        or "acceptance_command_record_sha256" in admission_map
+    )
+    if not opening[0]:
+        if os.path.lexists(path) or has_any_claim:
+            raise ValueError("acceptance_command requires immutable opening witness binding")
         return None
+    if not os.path.lexists(path):
+        raise ValueError("Frozen acceptance-command admission record is missing")
     record = decode_record(read_regular_bytes(path, max_bytes=65_536, reject_symlink_ancestors=True))
     return _verify_acceptance_command_record(record, run, admission_map, opening)
+
+
+def _producer_acceptance_passed(
+    receipt: dict[str, Any], expected_acc: dict[str, Any], label: str,
+) -> bool:
+    acc = receipt.get("acceptance_check")
+    end_head = receipt.get("round_end_head")
+    if (
+        not isinstance(acc, dict)
+        or acc.get("argv") != expected_acc["argv"]
+        or acc.get("isolation") != expected_acc["isolation"]
+        or acc.get("timeout_seconds") != expected_acc["timeout_seconds"]
+        or bool(acc.get("expose_output", False)) != bool(expected_acc.get("expose_output", False))
+        or acc.get("head") != end_head
+    ):
+        raise ValueError(f"{label} lacks matching sealed acceptance_command receipt")
+    if acc.get("needs_reconciliation"):
+        raise ValueError(f"{label} has unresolved acceptance_command cleanup reconciliation")
+    return (
+        acc.get("executed") is True
+        and acc.get("sandboxed") is True
+        and acc.get("passed") is True
+        and acc.get("exit_code") == 0
+        and acc.get("timed_out") is False
+        and acc.get("mutated_workspace") is False
+        and isinstance(end_head, str)
+        and bool(end_head)
+        and acc.get("post_head") == end_head
+    )
+
+
+def verify_completed_acceptance_command(
+    run_dir: Path,
+    run: dict[str, Any],
+    *,
+    leaves: list[dict[str, Any]] | None = None,
+    safe_run_id: str | None = None,
+) -> bool:
+    """Verify admitted acceptance_command and recompute verdict from manifest-bound workspace producers."""
+    label_id = safe_run_id or str(run.get("run_id") or run_dir.name)
+    if _workspace.has_pending_acceptance_artifacts(run_dir):
+        raise ValueError(f"Autopilot run {label_id} has unreconciled acceptance_command artifacts")
+    expected_acc = load_admitted_acceptance_command(run_dir, run)
+    if expected_acc is None:
+        return True
+    report = run.get("acceptance_report")
+    acc_report = report.get("acceptance_command") if isinstance(report, dict) else None
+    if (
+        not isinstance(acc_report, dict)
+        or acc_report.get("argv") != expected_acc["argv"]
+        or acc_report.get("isolation") != expected_acc["isolation"]
+        or acc_report.get("timeout_seconds") != expected_acc["timeout_seconds"]
+        or bool(acc_report.get("integrity_errors"))
+    ):
+        raise ValueError(
+            f"Autopilot run {label_id} lacks verified host acceptance_command evidence matching frozen admission"
+        )
+    bound_leaves = leaves if leaves is not None else bind_frozen_review_requirements(run_dir, run, complete=True)
+    cfg = run.get("config") or {}
+    producers = [leaf for leaf in bound_leaves if _workspace.workspace_authorized(cfg, leaf)]
+    if not producers:
+        raise ValueError(f"Autopilot run {label_id} has acceptance_command without any workspace producer leaf")
+    all_passed = True
+    for leaf in producers:
+        verified = verify_completed_workspace_leaf(run_dir, run, leaf)
+        receipt = verified[0] if verified is not None else None
+        if not isinstance(receipt, dict):
+            raise ValueError(f"Autopilot run {label_id} producer {leaf['path']} lacks sealed capture")
+        all_passed = all_passed and _producer_acceptance_passed(
+            receipt, expected_acc, f"Autopilot run {label_id} producer {leaf['path']}",
+        )
+    if acc_report.get("passed") is not all_passed:
+        raise ValueError(
+            f"Autopilot run {label_id} acceptance_command report verdict disagrees with sealed producer captures"
+        )
+    return all_passed
+
+
+def verify_completed_acceptance_basis(
+    run_dir: Path, run: dict[str, Any], *, leaves: list[dict[str, Any]] | None = None,
+) -> bool:
+    """Enforce acceptance_command admission and human-vs-auto final acceptance basis for completed runs."""
+    acc_passed = verify_completed_acceptance_command(run_dir, run, leaves=leaves)
+    if load_admitted_acceptance_command(run_dir, run) is None:
+        return True
+    run_round = run.get("round")
+    decisions = run.get("decision_history")
+    human_accepted = isinstance(decisions, list) and any(
+        isinstance(item, dict)
+        and item.get("action") == "approve"
+        and item.get("node") == profiles.FINAL_ACCEPT_GATE
+        and item.get("phase") == "after"
+        and type(item.get("round")) is int
+        and item["round"] == run_round
+        for item in decisions
+    )
+    report = run.get("acceptance_report")
+    checkpoints = run.get("checkpoints")
+    final_gate = checkpoints.get(profiles.FINAL_ACCEPT_GATE) if isinstance(checkpoints, dict) else None
+    final_mode = final_gate.get("mode") if isinstance(final_gate, dict) else None
+    auto_accepted = isinstance(report, dict) and report.get("all_reviews_approved") is True and final_mode == "auto" and acc_passed
+    if not (human_accepted or auto_accepted):
+        raise ValueError("Completed run lacks verified final acceptance approval or passing host acceptance_command")
+    return acc_passed
