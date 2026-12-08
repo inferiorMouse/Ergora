@@ -1,0 +1,109 @@
+{
+  "schema_version": 1,
+  "id": "ergora-dev-loop",
+  "version": "1.0.0",
+  "description": "Closed-loop Stage-2 planning and development pairing an autonomous workspace implementer with an independent host-evidence-bound read-only reviewer.",
+  "resources": [
+    {
+      "id": "ergora-dev-loop-instructions",
+      "kind": "instructions",
+      "path": "instructions.md",
+      "sha256": "55d947e0bb3637d5c35ed31cd2771ec5cbcefc69e17de235f162f8a036664486"
+    }
+  ],
+  "permissions": {
+    "read": [
+      "workspace",
+      "definitions"
+    ],
+    "write": [
+      "workspace"
+    ],
+    "shell": true,
+    "network": []
+  },
+  "limits": {
+    "depth": 4,
+    "instances": 16,
+    "concurrency": 1,
+    "material_bytes": 262144
+  },
+  "inputs": [
+    "task"
+  ],
+  "outputs": {
+    "develop": {
+      "node": "develop",
+      "output": "result"
+    },
+    "result": {
+      "node": "review",
+      "output": "result"
+    }
+  },
+  "nodes": [
+    {
+      "id": "develop",
+      "ref": {
+        "kind": "agent",
+        "id": "ergora-dev-implementer",
+        "version": "1.0.0",
+        "digest": "53fa801be771719bedd33d8d6ab511a9003489062824caf9da79c7500820b67e"
+      },
+      "role": "implementer",
+      "depends_on": [],
+      "inputs": {
+        "task": {
+          "input": "task"
+        }
+      },
+      "permissions": {
+        "read": [
+          "workspace",
+          "definitions"
+        ],
+        "write": [
+          "workspace"
+        ],
+        "shell": true,
+        "network": []
+      }
+    },
+    {
+      "id": "review",
+      "ref": {
+        "kind": "agent",
+        "id": "ergora-dev-reviewer",
+        "version": "1.0.0",
+        "digest": "ef7ad43aac18d8f2ccaff4211d9441384959376a53e8ec4658c4cfdd359941dc"
+      },
+      "role": "reviewer",
+      "review_requirement": "required",
+      "depends_on": [
+        "develop"
+      ],
+      "inputs": {
+        "task": {
+          "fields": {
+            "task": {
+              "input": "task"
+            },
+            "develop": {
+              "node": "develop",
+              "output": "result"
+            }
+          }
+        }
+      },
+      "permissions": {
+        "read": [
+          "workspace",
+          "definitions"
+        ],
+        "write": [],
+        "shell": false,
+        "network": []
+      }
+    }
+  ]
+}

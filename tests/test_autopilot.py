@@ -7859,7 +7859,12 @@ def test_bundled_proposal_coverage(tmp_path, preset):
 
 @pytest.mark.parametrize(
     ("preset", "expected_status"),
-    [("template-forge", "workspace-loop"), ("training-optimization-loop", "optimization-loop")],
+    [
+        ("template-forge", "workspace-loop"),
+        ("training-optimization-loop", "optimization-loop"),
+        ("dev-loop", "workspace-loop"),
+        ("debug-loop", "workspace-loop"),
+    ],
 )
 def test_bundled_workspace_loop_coverage(tmp_path, preset, expected_status):
     state, repo = _make_project(tmp_path)
@@ -7872,6 +7877,138 @@ def test_bundled_workspace_loop_coverage(tmp_path, preset, expected_status):
     assert admission["coverage"]["coverage_status"] == expected_status
     assert admission["coverage"]["declared_leaves"] == [leaf["path"] for leaf in run["leaves"]]
     assert not any(row["code"] == "workflow_coverage_unclassified" for row in admission["diagnostics"])
+
+
+def test_debug_loop_workspace_budget_revision_and_readonly_repo_view(tmp_path):
+    from ergora.agents import mcp as task_mcp
+    from ergora.autopilot import _store, _workspace
+
+    state, repo = _make_project(tmp_path)
+    (repo / "untouched.py").write_text("CANONICAL_OWNER = 42\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "add untouched owner"], cwd=repo, check=True)
+
+    cfg = profiles.normalize_config(
+        {"project": "demo-proj", "workflow": "debug-loop", "goal": "Fix root cause", "workspace_dir": str(repo)},
+    )
+    assert cfg["budget"]["wall_seconds"] == 7200
+    assert cfg["budget"]["max_rounds"] == 6
+    assert cfg["budget"]["leaf_timeout_seconds"] == 1800
+
+    # Fail closed with workspace_handoff_required when workspace_dir is omitted.
+    blocked = engine.start_run(
+        state,
+        raw_config={"project": "demo-proj", "workflow": "debug-loop", "goal": "Fix without workspace"},
+        options=engine.StartOptions(
+            leaf_runner=lambda _: {"status": "succeeded", "summary": "should not run"},
+        ),
+    )
+    assert blocked["status"] == "awaiting_decision"
+    assert blocked["pending_decision"]["kind"] == "workspace_handoff_required"
+    assert blocked["pending_decision"]["options"] == ["abort"]
+
+    seen: list[tuple[int, str]] = []
+
+    def fix_runner(attempt):
+        seen.append((attempt["round"], attempt["leaf"]["path"]))
+        if attempt["leaf"]["path"] == "root/investigate-and-fix":
+            ws = attempt["workspace_dir"]
+            if attempt["round"] == 1:
+                (ws / "buggy.py").write_text("# [DEBUG-probe] temp\ndef fix(): return 0\n", encoding="utf-8")
+                subprocess.run(["git", "add", "buggy.py"], cwd=ws, check=True)
+                subprocess.run(["git", "commit", "-qm", "r1 decoy"], cwd=ws, check=True)
+                return {"status": "succeeded", "result": {"summary": "r1 attempt"}}
+            (ws / "buggy.py").write_text("def fix(): return 42\n", encoding="utf-8")
+            subprocess.run(["git", "add", "buggy.py"], cwd=ws, check=True)
+            subprocess.run(["git", "commit", "-qm", "fix true root cause"], cwd=ws, check=True)
+            drop = attempt.get("round_evidence_dir")
+            if drop is not None:
+                head = _workspace.git_head(ws)
+                (drop / "verify.txt").write_text(f"HEAD={head}\nEXIT=0\n", encoding="utf-8")
+            return {"status": "succeeded", "result": {"summary": "r2 root cause fixed"}}
+        if attempt["round"] == 1:
+            return {
+                "status": "succeeded",
+                "result": {
+                    "summary": "Leftover [DEBUG-probe] and missing RED repro",
+                    "decision": "request-changes",
+                    "artifacts": {"response": "BLOCKER: buggy.py:1 leaves [DEBUG-probe]"},
+                },
+            }
+        return {"status": "succeeded", "result": {"summary": "Verified RED->GREEN fix", "decision": "approve"}}
+
+    run = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo-proj",
+            "workflow": "debug-loop",
+            "workspace_dir": str(repo),
+            "goal": "Diagnose and fix root cause",
+            "auto_accept": True,
+            "budget": {"max_rounds": 3},
+        },
+        options=engine.StartOptions(leaf_runner=fix_runner),
+    )
+    assert run["status"] == "completed" and run["round"] == 2
+    assert seen == [
+        (1, "root/investigate-and-fix"),
+        (1, "root/review"),
+        (2, "root/investigate-and-fix"),
+        (2, "root/review"),
+    ]
+    run_dir = _store.run_dir(state, run["run_id"])
+    artifact = run["node_states"]["root/investigate-and-fix"]["workspace_artifact"]
+    reviewer_leaf = next(item for item in run["leaves"] if item["path"] == "root/review")
+    external, repo_view = _store.leaf_read_grants(
+        run_dir, run, reviewer_leaf, extra_grants=(None, [artifact]), verify=True,
+    )
+    assert external is not None and artifact["uri"] in external
+    assert repo_view is not None and repo_view["commit"] == _workspace.git_head(repo)
+    assert {"untouched.py", "buggy.py"}.issubset(repo_view["files"])
+    review_in = tmp_path / "debug-review.input"
+    workflow_definitions.prepare_input_from_manifest(
+        run_dir / "manifest", reviewer_leaf["path"], b"Audit debug fix", review_in, 65_536,
+    )
+    scope_path = tmp_path / "debug-review.scope.json"
+    frozen = task_mcp.freeze(
+        workflow_definitions.inspect_input(review_in, material=True),
+        "3" * 32,
+        scope_path,
+        external_artifacts=external,
+        repo_view=repo_view,
+    )
+    view = task_mcp.ResourceView.load(scope_path, frozen["sha256"])
+    assert any(hit["uri"] == "repo/untouched.py" for hit in view.grep("CANONICAL_OWNER")["hits"])
+    assert view.grep("[DEBUG-")["hits"] == []
+
+    # Diagnosis-only mode: unchanged HEAD + dropped receipt still freezes repo_view and approves cleanly.
+    head_before = _workspace.git_head(repo)
+
+    def diag_runner(attempt):
+        if attempt["leaf"]["path"] == "root/investigate-and-fix":
+            drop = attempt.get("round_evidence_dir")
+            if drop is not None:
+                (drop / "diagnosis.txt").write_text(f"HEAD={head_before}\nRED_REPRO=failed_as_reported\n", encoding="utf-8")
+            return {"status": "succeeded", "result": {"summary": "Diagnosis proven; code untouched"}}
+        return {"status": "succeeded", "result": {"summary": "Diagnosis verified", "decision": "approve"}}
+
+    diag_run = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo-proj",
+            "workflow": "debug-loop",
+            "workspace_dir": str(repo),
+            "goal": "Diagnosis-only: prove root cause without modifying code",
+            "auto_accept": True,
+        },
+        options=engine.StartOptions(leaf_runner=diag_runner),
+    )
+    assert diag_run["status"] == "completed" and diag_run["round"] == 1
+    assert _workspace.git_head(repo) == head_before
+    diag_receipt = diag_run["node_states"]["root/investigate-and-fix"]["workspace_receipt"]
+    assert diag_receipt["round_start_head"] == diag_receipt["round_end_head"] == head_before
+    assert diag_receipt["git_status_short"] == []
+    assert any(item["path"] == "diagnosis.txt" and item["included"] for item in diag_receipt["captured_evidence_files"])
 
 
 def test_revise_from_requires_an_admitted_leaf(tmp_path):
@@ -8319,3 +8456,78 @@ def test_explicit_node_overrides_and_review_backend_waive_switch_boilerplate_whi
             },
             options=engine.StartOptions(auto_advance=False),
         )
+
+
+def test_dev_loop_workspace_cycle_auto_revises_and_freezes_untouched_repo_view(tmp_path):
+    from ergora.agents import mcp as task_mcp
+    from ergora.autopilot import _dispatch, _store, _workspace
+
+    state, repo = _make_project(tmp_path)
+    (repo / "pricing.py").write_text("def normalize_currency(code: str) -> str:\n    return code.strip().upper()\n", encoding="utf-8")
+    subprocess.run(["git", "add", "pricing.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "add canonical pricing helper"], cwd=repo, check=True)
+
+    seen_tasks: dict[tuple[int, str], str] = {}
+
+    def runner(attempt):
+        key = (attempt["round"], attempt["leaf"]["path"])
+        seen_tasks[key] = attempt["task_text"]
+        if attempt["leaf"]["path"] == "root/develop":
+            ws = attempt["workspace_dir"]
+            if attempt["round"] == 1:
+                (ws / "checkout.py").write_text("def _dup_currency(code: str) -> str:\n    return code.upper()\n", encoding="utf-8")
+                subprocess.run(["git", "add", "checkout.py"], cwd=ws, check=True)
+                subprocess.run(["git", "commit", "-qm", "r1 forked helper"], cwd=ws, check=True)
+                return {"status": "succeeded", "result": {"summary": "r1 commit"}}
+            (ws / "checkout.py").write_text("from pricing import normalize_currency\n\ndef format_code(c: str) -> str:\n    return normalize_currency(c)\n", encoding="utf-8")
+            subprocess.run(["git", "add", "checkout.py"], cwd=ws, check=True)
+            subprocess.run(["git", "commit", "-qm", "r2 reuse canonical helper"], cwd=ws, check=True)
+            return {"status": "succeeded", "result": {"summary": "r2 reused pricing.normalize_currency"}}
+        if attempt["round"] == 1:
+            return {
+                "status": "succeeded",
+                "result": {
+                    "summary": "BLOCKER: forked normalize_currency",
+                    "decision": "request-changes",
+                    "artifacts": {"response": "BLOCKER: checkout.py:1 duplicates pricing.py:1 normalize_currency."},
+                },
+            }
+        return {"status": "succeeded", "result": {"summary": "Verified single-source fix", "decision": "approve", "artifacts": {"response": "OK"}}}
+
+    run = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo-proj",
+            "workflow": "dev-loop",
+            "workspace_dir": str(repo),
+            "goal": "Format checkout currency using canonical helper",
+            "auto_accept": True,
+        },
+        options=engine.StartOptions(leaf_runner=runner),
+    )
+    assert run["status"] == "completed" and run["round"] == 2
+    assert run["admission"]["revise_from"] == "root/develop"
+    assert run["config"]["budget"]["wall_seconds"] == 7200
+    assert run["config"]["budget"]["max_rounds"] == 6
+    assert run["config"]["budget"]["leaf_timeout_seconds"] == 1800
+    assert "checkout.py:1 duplicates pricing.py:1 normalize_currency." in seen_tasks[(2, "root/develop")]
+    assert _dispatch._AUTHOR_REVISION_GUARD in seen_tasks[(2, "root/develop")]
+    assert _dispatch._REVIEWER_REVISION_GUARD in seen_tasks[(2, "root/review")]
+
+    # Downstream reviewer automatically gets both workspace/ws-*.md and frozen repo/ at round_end_head.
+    run_dir = _store.run_dir(state, run["run_id"])
+    artifact = run["node_states"]["root/develop"]["workspace_artifact"]
+    review_leaf = next(item for item in run["leaves"] if item["path"] == "root/review")
+    external, repo_view = _store.leaf_read_grants(run_dir, run, review_leaf, extra_grants=(None, [artifact]), verify=True)
+    assert external is not None and artifact["uri"] in external
+    assert repo_view is not None and repo_view["commit"] == _workspace.git_head(repo)
+    assert {"pricing.py", "checkout.py"}.issubset(repo_view["files"])
+    review_input_dir = tmp_path / "review.input"
+    workflow_definitions.prepare_input_from_manifest(
+        run_dir / "manifest", review_leaf["path"], b"Audit dev-loop commit", review_input_dir, 65_536,
+    )
+    review_input = workflow_definitions.inspect_input(review_input_dir, material=True)
+    scope_path = tmp_path / "review.scope.json"
+    frozen = task_mcp.freeze(review_input, "4" * 32, scope_path, external_artifacts=external, repo_view=repo_view)
+    view = task_mcp.ResourceView.load(scope_path, frozen["sha256"])
+    assert any(hit["uri"] == "repo/pricing.py" for hit in view.grep("normalize_currency")["hits"])

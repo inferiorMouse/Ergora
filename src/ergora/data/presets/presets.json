@@ -1471,6 +1471,34 @@
         "ergora-training-optimization-loop"
       ],
       "bundle_sha256": "a47d02f912965de81d4cb26693970bf35e13387885a02981f7e294f417af6487"
+    },
+    "dev-loop": {
+      "revise_from": "root/develop",
+      "description": "Closed-loop Stage-2 planning and development pairing an autonomous workspace implementer with an independent host-evidence-bound read-only reviewer.",
+      "runtime": "workspace-loop",
+      "root": "ergora-dev-loop",
+      "agents": [
+        "ergora-dev-implementer",
+        "ergora-dev-reviewer"
+      ],
+      "workflows": [
+        "ergora-dev-loop"
+      ],
+      "bundle_sha256": "3f00a7614aaad1aba506950405b80b50a4853937d242a6cb0379ddc66be0b0d1"
+    },
+    "debug-loop": {
+      "revise_from": "root/investigate-and-fix",
+      "description": "Closed-loop Stage-2 troubleshooting and root-cause debugging pairing an autonomous workspace investigator/fixer with an independent read-only falsification and RED->GREEN reviewer.",
+      "runtime": "workspace-loop",
+      "root": "ergora-debug-loop",
+      "agents": [
+        "ergora-debug-investigator",
+        "ergora-debug-reviewer"
+      ],
+      "workflows": [
+        "ergora-debug-loop"
+      ],
+      "bundle_sha256": "b713632c16a4fc278744ff4d0ae3d23b3afb5325f372f8634f1491aeb4cbf1c3"
     }
   }
 }

@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "id": "ergora-dev-reviewer",
+  "version": "1.0.0",
+  "description": "Independently audit a Stage-2 development commit against host-captured diffs, HEAD-stamped verification logs, untouched-file peer grep, and failure-path invariants.",
+  "roles": [
+    "reviewer"
+  ],
+  "specialties": [
+    "code-review",
+    "verification-auditing",
+    "architecture-correctness"
+  ],
+  "backend": {
+    "tool": "antigravity-cli",
+    "model": "gemini-4-neon-xhigh",
+    "effort": "xhigh"
+  },
+  "resources": [
+    {
+      "id": "ergora-dev-reviewer-instructions",
+      "kind": "instructions",
+      "path": "instructions.md",
+      "sha256": "e785ba213d46253cd8ec2f64d6085b98ebf8b0fbb73311e12b8819742a7ac41b"
+    },
+    {
+      "id": "ergora-dev-reviewer-skill",
+      "kind": "skill",
+      "path": "skills/ergora-dev-reviewer",
+      "digest": "45883ea0bc3819372c24fc6f400670dbbee96b30608aeb1c504f782ff857d253"
+    }
+  ],
+  "invocation_minimum": {
+    "tool": "antigravity-cli",
+    "model": "gemini-4-neon-xhigh",
+    "effort": "xhigh"
+  }
+}

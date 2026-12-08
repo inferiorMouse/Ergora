@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "id": "ergora-dev-implementer",
+  "version": "1.0.0",
+  "description": "Dynamically plan, implement, test at real callers, and cleanly commit one atomic development slice in a granted workspace with post-commit HEAD-stamped receipts.",
+  "roles": [
+    "implementer"
+  ],
+  "specialties": [
+    "software-engineering",
+    "planning-and-implementation",
+    "refactoring",
+    "verification"
+  ],
+  "backend": {
+    "tool": "antigravity-cli",
+    "model": "gemini-4-neon-xhigh",
+    "effort": "xhigh"
+  },
+  "resources": [
+    {
+      "id": "ergora-dev-implementer-instructions",
+      "kind": "instructions",
+      "path": "instructions.md",
+      "sha256": "4bd40640f83e1aa2901a644a5010f5933cc475d44f3bdec132fc52c4adc85173"
+    },
+    {
+      "id": "ergora-dev-refactor-skill",
+      "kind": "skill",
+      "path": "skills/ergora-dev-refactor",
+      "digest": "216139156522636697b047c35a00ae935c861ef788a896b256618e0f6561745d"
+    },
+    {
+      "id": "ergora-dev-implementer-skill",
+      "kind": "skill",
+      "path": "skills/ergora-dev-implementer",
+      "digest": "5e2ebf12eb6b0a9f5da8b89869e57458418be8fc846d57fc531d42e12414dc99"
+    }
+  ],
+  "invocation_minimum": {
+    "tool": "antigravity-cli",
+    "model": "gemini-4-neon-xhigh",
+    "effort": "xhigh"
+  }
+}

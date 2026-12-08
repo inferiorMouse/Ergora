@@ -2,13 +2,17 @@
 
 [English](../../delivery/bundled-presets.md) · 简体中文 · [当前计划](../PLAN.md)
 
-内置预设涵盖训练优化专家组、Stage-2 闭环训练优化、正交工程审查、训练流程梳理、证据报告、优化报告以及 Stage-2 模板编写。
+内置预设涵盖训练优化专家组、Stage-2 闭环训练优化、Stage-2 闭环规划与开发、Stage-2 故障排查与根因调试、正交工程审查、训练流程梳理、证据报告、优化报告以及 Stage-2 模板编写。
 
 ## 当前源码
 
 运行 `ergora workflow install-preset template-forge` 安装模板编写预设。授予干净的 Git 工作区（`--workspace-dir`），提供调用方任务与参考资料，即可启动闭环（`revise_from: root/author-and-pack`）。工作区编写节点（`ergora-template-author@2.0.0`，`workspace-task-mcp`）直接在工作区内调研、落盘、运行 `sync_presets.py` 与测试，并在 git 外的隔离目录执行缺陷用例与干净对照的真实对抗实验；必需的只读审查节点（`ergora-template-stress-auditor@2.0.0`，`task-mcp`）核验宿主捕获的 `workspace/ws-*.md` 回执、代码差异、同步/测试输出与对抗实测证据后返回 `result.decision`。外部评估方负责最终评分与晋升。
 
 当前根定义 `ergora-template-forge@2.0.0` 在 `skills/ergora-template-forge/SKILL.md` 中保存共享方法，采用 262,144 字节材料上限与 `workspace-loop` 运行时默认预算。实际模型效果与晋升需使用冻结的评估集另行验证。
+
+运行 `ergora workflow install-preset dev-loop` 安装规划与开发预设。授予干净的 Git 工作区（`--workspace-dir`）并提供开发任务，即可启动闭环（`revise_from: root/develop`，采用 `workspace-loop` 运行时默认预算与 262,144 字节材料上限）。工作区开发节点（`ergora-dev-implementer@1.0.0`，`workspace-task-mcp`，挂载共享技能 `ergora-dev-refactor` 及内置技能 `ergora-dev-implementer`）从真实调用链动态规划，完成单源最小切片与真实调用方 RED->GREEN 测试、干净提交，并将提交后带 HEAD 戳的验证回执写入 `$ERGORA_ROUND_EVIDENCE_DIR`；必需的只读审查节点（`ergora-dev-reviewer@1.0.0`，`task-mcp`）核验宿主捕获的 `workspace/ws-*.md` 与 `round_end_head` 自动冻结的 `repo/` 视图（含未改动文件跨仓查重、HEAD 戳一致、失败路径与回滚安全以及干净工作区）后返回 `result.decision`（`approve` 或 `request-changes`）。
+
+运行 `ergora workflow install-preset debug-loop` 安装故障排查与根因调试预设。授予干净的 Git 工作区（`--workspace-dir`）后即可在 `workspace-loop` 运行时默认预算下启动闭环（`revise_from: root/investigate-and-fix`）。自治排查节点（`ergora-debug-investigator@1.0.0`，`workspace-task-mcp`）先构建确定性 RED 复现，再通过 3-5 个竞争假设与对照探针证伪锚定假象，并按任务需求执行只诊断模式（保持 `git_head` 不变、工作区干净并将原始回执写入 `$ERGORA_ROUND_EVIDENCE_DIR`）或修复验证模式（在真实缺陷接缝编写 RED 回归测试、实施最小根因修复、确认 GREEN 与未精简复现、清除 `[DEBUG-...]` 临时埋点、干净提交并在最终提交后写入带 `HEAD` 戳记的验证回执）。必需的只读审查节点（`ergora-debug-reviewer@1.0.0`，`task-mcp`）同时继承共享 `ergora-root-cause-diagnosis` 技能与根工作流 `ergora-debug-loop` 技能，直接核验宿主捕获的 `workspace/ws-*.md` 与 `round_end_head` 对应的只读 `repo/` 快照（含 `mcp_ergora_task_grep`），再返回 `result.decision`，且不授予合并或发布权限。
 
 预设、模型切换、架构边界与仓库治理四组源码测试共 144 项，全部通过。从本地构建的 wheel 连续安装两次预设，所得依赖闭包摘要均与源码一致。
 
