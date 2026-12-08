@@ -1703,11 +1703,15 @@ def test_stage2_workspace_retry_failed_preserves_wip_and_completed_writer(tmp_pa
     member_b.chmod(0o400)
     repo_root_b.chmod(0o500)
 
-    # Self-Audit P1-4: Tampering cached leaf["permissions"] in run state must be rejected by bind_frozen_review_requirements.
+    # Self-Audit P1-4 + Codex R14 P1 #4: Tampering OR deleting cached leaf["permissions"] must be rejected.
     tampered_run = json.loads(json.dumps(failed_b))
     tampered_run["leaves"][1]["permissions"] = {"read": ["workspace"], "write": ["workspace"], "shell": True, "network": []}
     with pytest.raises(ValueError, match="permissions"):
         _store.bind_frozen_review_requirements(run_dir_b, tampered_run)
+    omitted_perms_run = json.loads(json.dumps(failed_b))
+    omitted_perms_run["leaves"][0].pop("permissions", None)
+    with pytest.raises(ValueError, match="permissions"):
+        _store.bind_frozen_review_requirements(run_dir_b, omitted_perms_run)
 
     resumed_b = engine.retry_failed_run(state_b, failed_b["run_id"], leaf_runner=reviewer_timeout_once)
     assert resumed_b["status"] == "completed" and resumed_b["round"] == 1
@@ -1807,6 +1811,165 @@ def test_write_exclusive_meta_fd_fsyncs_parent_before_unlink(
         os.close(repo_fd)
     assert events == ["link", "fsync_dir", "unlink"]
     assert (tmp_path / "commit.json").read_bytes() == b'{"ok":true}\n'
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native extended wall grants and workspace-task-mcp require Linux")
+def test_r14_default_optimization_loop_native_dispatch_and_r13_envelope_and_interrupted_retry_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ergora.autopilot import _events
+
+    # 1. Codex R14 P1 #1: Default training-optimization-loop (wall=14400, leaf=4200 defaulted) dispatches natively.
+    state_opt = State(tmp_path / "home-opt")
+    repo_opt = tmp_path / "repo-opt"
+    _init_git_repo(repo_opt)
+    projects.create(state_opt, "opt-demo", repo_opt)
+
+    def stub_agy_cmd(self, request):
+        reply = (
+            {"summary": "Reviewed", "decision": "request-changes", "artifacts": {"response": "Need more speedup"}}
+            if request.role == "reviewer"
+            else {"summary": "Optimized", "artifacts": {"response": "ok"}}
+        )
+        cid = "conv-opt-r14"
+        init_ev: dict[str, Any] = {"event": "init", "conversation_id": cid, "init": {"cwd": str(request.cwd)}}
+        if request.mode == "task-mcp":
+            init_ev["init"]["agent"] = "ergora-task-mcp"
+        lines = [
+            json.dumps(init_ev),
+            json.dumps({"event": "step_update", "conversation_id": cid, "step_update": {"conversation_id": cid, "step_type": "user_input"}}),
+            json.dumps({
+                "event": "result",
+                "conversation_id": cid,
+                "result": {"conversation_id": cid, "status": "SUCCESS", "num_turns": 1, "structured_output": reply},
+            }),
+        ]
+        mcp_argv = [request.task_mcp["command"], *request.task_mcp["args"]] if request.task_mcp else []
+        mcp_calls = [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
+            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        ]
+        program = (
+            "import json, subprocess, sys; "
+            "mcp_argv, calls = json.loads(sys.argv[1]), json.loads(sys.argv[2]); "
+            "p = subprocess.Popen(mcp_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) if mcp_argv else None; "
+            "[((p.stdin.write(c + '\\n'), p.stdin.flush()), ('id' in json.loads(c) and p.stdout.readline())) for c in calls] if p else None; "
+            "(p.stdin.close(), p.wait()) if p else None; "
+            "sys.stdout.write(sys.stdin.read())"
+        )
+        return [sys.executable, "-c", program, json.dumps(mcp_argv), json.dumps(mcp_calls)], "\n".join(lines) + "\n"
+
+    monkeypatch.setattr(AntigravityBackend, "command", stub_agy_cmd)
+    admitted = engine.start_run(
+        state_opt,
+        raw_config={
+            "project": "opt-demo",
+            "workflow": "training-optimization-loop",
+            "workspace_dir": str(repo_opt),
+            "goal": "Verify default 4200s optimization-loop native dispatch",
+            "auto_accept": True,
+            "budget": {"max_rounds": 1},
+        },
+        options=engine.StartOptions(auto_advance=False),
+    )
+    assert admitted["config"]["budget"]["leaf_timeout_seconds"] == 4200
+    assert "wall_seconds" in admitted["config"]["budget"]["defaulted_fields"]
+    assert "leaf_timeout_seconds" in admitted["config"]["budget"]["defaulted_fields"]
+    assert _agent_receipts.extended_wall_grant(admitted) == 14_400
+    completed = engine.advance_run(State(state_opt.root), admitted["run_id"])
+    assert completed["node_states"]["root/execute"]["status"] == "completed", completed.get("stop_reason")
+    assert completed["node_states"]["root/review"]["status"] == "completed", completed.get("stop_reason")
+    exec_native = runs.inspect_run(State(state_opt.root), "opt-demo", completed["node_states"]["root/execute"]["last_run_id"])["run"]
+    assert exec_native["status"] == "succeeded" and exec_native["max_timeout_seconds"] == 14_400
+
+    # 2. Codex R14 P1 #2: Both envelope-free (pre-R13) and envelope-present (R13) workspace writers pass read_bound_leaf_task.
+    state_env = State(tmp_path / "home-env")
+    repo_env = tmp_path / "repo-env"
+    _init_git_repo(repo_env)
+    projects.create(state_env, "env-demo", repo_env)
+    seen_input_dirs: list[Path] = []
+
+    def fail_dev_once(attempt: dict[str, Any]) -> dict[str, Any]:
+        seen_input_dirs.append(Path(attempt["input_dir"]))
+        return {"status": "timed_out", "error": "timeout", "timeout_reason": "leaf_timeout"}
+
+    failed_env = engine.start_run(
+        state_env,
+        raw_config={
+            "project": "env-demo",
+            "workflow": "dev-loop",
+            "workspace_dir": str(repo_env),
+            "goal": "Verify R13 envelope replay compatibility",
+            "auto_accept": True,
+            "budget": {"max_rounds": 2},
+        },
+        options=engine.StartOptions(leaf_runner=fail_dev_once),
+    )
+    run_dir_env = _store.run_dir(state_env, failed_env["run_id"])
+    dev_leaf = failed_env["leaves"][0]
+    prepared = workflow_definitions.inspect_input(seen_input_dirs[0], material=True)
+    assert prepared.get("leaf_envelope") is None
+    _agent_receipts.read_bound_leaf_task(prepared, failed_env, dev_leaf, 1, run_dir_env)
+    with_r13_env = {
+        **prepared,
+        "leaf_envelope": {"parent_run_id": failed_env["run_id"], "instance": dev_leaf["path"], "dispatch_round": 1},
+    }
+    _agent_receipts.read_bound_leaf_task(with_r13_env, failed_env, dev_leaf, 1, run_dir_env)
+    with pytest.raises(_agent_receipts.ReceiptVerificationError):
+        _agent_receipts.read_bound_leaf_task(
+            {**prepared, "leaf_envelope": {"parent_run_id": "other-run", "instance": dev_leaf["path"], "dispatch_round": 1}},
+            failed_env, dev_leaf, 1, run_dir_env,
+        )
+
+    # 3. Codex R14 P1 #3: Interrupted retry followed by external commit refreshes retry_context.current_head on ordinary advance.
+    dev_node = failed_env["node_states"]["root/develop"]
+    with state_env.connect() as db:
+        db.execute(
+            "INSERT OR REPLACE INTO agent_runs VALUES (?, ?, ?)",
+            (
+                dev_node["last_run_id"],
+                "env-demo",
+                json.dumps({
+                    "kind": "composition-agent-run",
+                    "project": "env-demo",
+                    "id": dev_node["last_run_id"],
+                    "input_digest": dev_node["last_input_digest"],
+                    "status": "timed_out",
+                }),
+            ),
+        )
+    real_append = _events.append_event
+
+    def fail_retry_event(rdir, event, details, **kw):
+        if event == "failed_leaves_retried":
+            raise OSError("Simulated event write crash after save_run_state")
+        return real_append(rdir, event, details, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_events, "append_event", fail_retry_event)
+        with pytest.raises(OSError, match="Simulated event write crash"):
+            engine.retry_failed_run(state_env, failed_env["run_id"], leaf_runner=fail_dev_once)
+
+    # Another writer commits while lock is released before ordinary advance resumes the pending writer.
+    (repo_env / "external_commit.txt").write_text("changed\n", encoding="utf-8")
+    subprocess.run(["git", "add", "external_commit.txt"], cwd=repo_env, check=True)
+    subprocess.run(["git", "commit", "-qm", "external commit after interrupted retry"], cwd=repo_env, check=True)
+    new_head = _workspace.git_head(repo_env)
+    assert new_head is not None
+
+    seen_resumed_task: list[str] = []
+
+    def resume_runner(attempt: dict[str, Any]) -> dict[str, Any]:
+        if attempt["leaf"]["path"] == "root/develop":
+            seen_resumed_task.append(attempt["task_text"])
+            return {"status": "succeeded", "result": {"summary": "Resumed"}}
+        return {"status": "succeeded", "result": {"summary": "Approved", "decision": "approve"}}
+
+    advanced = engine.advance_run(state_env, failed_env["run_id"], leaf_runner=resume_runner)
+    assert advanced["status"] == "completed"
+    assert seen_resumed_task and f"current_head={new_head} [HEAD CHANGED since failed attempt started]" in seen_resumed_task[0]
+
 
 
 

@@ -1054,16 +1054,24 @@ def _matches_recorded_producer_state(item: dict[str, Any], nstate: dict[str, Any
 
 def _verify_materialized_repo_members(view: dict[str, Any]) -> None:
     root = Path(view["root"])
+    if ".git" in (part.lower() for part in root.parts):
+        raise ValueError("Workspace repository view root contains forbidden .git path")
     files = view.get("files")
     if not isinstance(files, dict):
         raise ValueError("Workspace repository view file inventory is malformed")
+    total_bytes = 0
     for rel_path, entry in files.items():
         if not isinstance(rel_path, str) or not isinstance(entry, dict):
             raise ValueError("Workspace repository view member entry is malformed")
+        if ".git" in (part.lower() for part in PurePosixPath(rel_path).parts):
+            raise ValueError("Workspace repository view member references forbidden .git path")
         size = entry.get("size")
         digest = entry.get("sha256")
         if type(size) is not int or size < 0 or not isinstance(digest, str):
             raise ValueError("Workspace repository view member metadata is malformed")
+        total_bytes += size
+        if total_bytes > task_mcp._REPO_BYTES:
+            raise ValueError("Workspace repository view inventory exceeds size limit")
         try:
             with VerifiedBlockFile(
                 root, rel_path, sealed_readonly=True, owner="Workspace repository view member",
@@ -1570,13 +1578,13 @@ def _bind_manifest_leaf(leaf: dict[str, Any], agents: dict[str, dict[str, Any]],
         raise ValueError(f"Autopilot run {run_id} leaf {leaf['path']} differs from frozen manifest instance")
     if instance["kind"] == "agent":
         perms = instance.get("permissions") or {}
-        if "permissions" in leaf and leaf.get("permissions") != perms:
+        if ("permissions" in leaf or "permissions" in instance) and leaf.get("permissions") != perms:
             raise ValueError(f"Autopilot run {run_id} leaf {leaf['path']} permissions differ from frozen manifest")
         frozen_readonly = not (perms.get("write") or perms.get("shell") or perms.get("network"))
         if not frozen_readonly and leaf.get("readonly_safe") is True:
             raise ValueError(f"Autopilot run {run_id} leaf {leaf['path']} readonly_safe differs from frozen manifest")
         effective_readonly = frozen_readonly and bool(leaf.get("readonly_safe", frozen_readonly))
-        leaf = {**leaf, "readonly_safe": effective_readonly}
+        leaf = {**leaf, "readonly_safe": effective_readonly, "permissions": perms}
     if instance.get("role") == "reviewer":
         requirement = frozen_review_requirement(leaf, instance, run_id)
         leaf = {**leaf, "review_requirement": requirement}

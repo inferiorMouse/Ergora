@@ -32,7 +32,7 @@ _PRESET_BUNDLE_DIGESTS = {
     'optimization-report': '1bbf9a2b149b455acdb3d2c9ba4bd0e3f8f2cc62c38af3116db865932e416e9c',
     'template-forge': '7b8c4f99566aaf3c3f0c453d3cd39adf0b149be4d518b4ab2e88f237ca37897c',
     'training-optimization-loop': 'a47d02f912965de81d4cb26693970bf35e13387885a02981f7e294f417af6487',
-    'dev-loop': 'ebefd09eef82ead939be543a4cb7de8558e8d169174d3cca333b1fc2213669f4',
+    'dev-loop': 'cc9d4bb90bba5c244b544f3d44087679e1a38a31d8632a28fa911d92c31627ed',
 }
 _HISTORICAL_COVERAGE_SHA256 = '47d15f6f3c2f9b0d86700e2b202121bc00e907d556d2308cf2b5a5b14a73d502'
 _HISTORICAL_ROOTS = {
@@ -1013,7 +1013,7 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
     state = State(tmp_path / 'state')
     recipe = workflows.install_preset(state, 'dev-loop')
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-dev-loop', '1.0.2')
+    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-dev-loop', '1.0.3')
     assert workflows.presets_by_id()['dev-loop']['revise_from'] == 'root/develop'
     assert recipe['workflows'] == [root]
 
@@ -1044,7 +1044,7 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
     expected_gemini = {'tool': 'antigravity-cli', 'model': 'gemini-4-neon-xhigh', 'effort': 'xhigh'}
     for leaf, agent_id, expected_ver in (
         (develop, 'ergora-dev-implementer', '1.0.1'),
-        (review, 'ergora-dev-reviewer', '1.0.2'),
+        (review, 'ergora-dev-reviewer', '1.0.3'),
     ):
         assert (leaf['ref']['id'], leaf['ref']['version']) == (agent_id, expected_ver)
         assert leaf['backend_request'] == leaf['invocation_minimum'] == expected_gemini

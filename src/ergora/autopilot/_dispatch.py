@@ -1694,11 +1694,19 @@ def _compile_leaf_tasks(
         upstream, references, diagnostic, spilled_upstream, workspace_artifacts = format_upstream_evidence(
             ctx, run, leaf, composition=composition,
         )
-        drop_binding = (
-            _workspace.create_round_evidence_dir(ctx.run_dir, run["round"], attempt_id, exclusive=True)
-            if _workspace.workspace_authorized(run["config"], leaf)
-            else None
-        )
+        drop_binding = None
+        if _workspace.workspace_authorized(run["config"], leaf):
+            retry_ctx = run["node_states"][leaf["path"]].get("retry_context")
+            if isinstance(retry_ctx, dict) and retry_ctx.get("round") == run["round"]:
+                ws_dir = Path(run["config"]["workspace_dir"])
+                expected_ident = (run.get("initial_context") or {}).get("workspace_identity")
+                _workspace.verify_workspace_identity(ws_dir, expected_ident, check_git_root=True)
+                curr_head = _workspace.git_head(ws_dir)
+                retry_ctx["current_head"] = curr_head
+                retry_ctx["head_changed"] = curr_head != retry_ctx.get("previous_start_head")
+            drop_binding = _workspace.create_round_evidence_dir(
+                ctx.run_dir, run["round"], attempt_id, exclusive=True,
+            )
         drop_dir = drop_binding[0] if drop_binding is not None else None
         task = _fit_leaf_task(run, composition, leaf, (upstream, diagnostic, drop_dir))
         envelope = None
@@ -1904,7 +1912,10 @@ def _dispatch_ticket(
             )
     return DispatchTicket(
         external_artifacts=external, repo_view=repo, grant_sha256=grant,
-        max_timeout_seconds=profiles.declared_budget(run["config"]["budget"]).get("wall_seconds"),
+        max_timeout_seconds=(
+            profiles.declared_budget(run["config"]["budget"]).get("wall_seconds")
+            or _agent_receipts.extended_wall_grant(run)
+        ),
         leaf=leaf,
         agent_run_id=entry["agent_run_id"],
         input_dir=Path(entry["input_dir"]),

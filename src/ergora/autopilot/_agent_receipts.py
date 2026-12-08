@@ -125,8 +125,22 @@ def requires_mcp_receipt(run: dict, leaf: dict) -> bool:
 
 
 def extended_wall_grant(run: dict[str, Any]) -> int | None:
-    wall = profiles.declared_budget(run["config"]["budget"]).get("wall_seconds")
-    return wall if wall is not None and wall > 3600 else None
+    budget = run["config"]["budget"]
+    wall = profiles.declared_budget(budget).get("wall_seconds")
+    if wall is not None and wall > 3600:
+        return wall
+    resolved = (run.get("admission") or {}).get("resolved_timeouts") or {}
+    if any(
+        isinstance(policy, dict)
+        and isinstance((entry := policy.get("leaf_timeout_seconds")), dict)
+        and type(entry.get("value")) is int
+        and entry["value"] > 3600
+        for policy in resolved.values()
+    ):
+        effective_wall = budget.get("wall_seconds")
+        if type(effective_wall) is int and effective_wall > 3600:
+            return effective_wall
+    return None
 
 
 def requires_leaf_envelope(run: dict[str, Any], leaf: dict[str, Any]) -> bool:
@@ -198,10 +212,10 @@ def read_bound_leaf_task(supplied: dict, run: dict, leaf: dict, dispatch_round: 
     expects_envelope = requires_leaf_envelope(run, leaf) or (
         mode in _MCP_MODES and bool(spilled_upstream or workspace_artifacts)
     )
-    if expects_envelope:
-        if not isinstance(envelope, dict) or (envelope["parent_run_id"], envelope["instance"], envelope["dispatch_round"]) != (
-            run["run_id"], path, dispatch_round,
-        ):
+    if expects_envelope or (envelope is not None and _workspace.workspace_authorized(run["config"], leaf)):
+        if not isinstance(envelope, dict) or (
+            envelope.get("parent_run_id"), envelope.get("instance"), envelope.get("dispatch_round"),
+        ) != (run["run_id"], path, dispatch_round):
             raise ReceiptVerificationError(path, "frozen input differs from its original owner, instance or dispatch round")
     elif envelope is not None:
         raise ReceiptVerificationError(path, "owner-bound input requires its original owner receipts")

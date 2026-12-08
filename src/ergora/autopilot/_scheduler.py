@@ -1158,10 +1158,10 @@ def _validate_retryable_run_locked(
         raise ValueError("Cannot retry failed leaves while unreconciled or in-flight attempts exist")
     if "owner_clock" in run or _store.read_stop_reason(ctx.run_dir, run) is not None:
         raise ValueError("Cannot retry failed leaves on an owner-receipts or stopped run")
-    _store.bind_frozen_review_requirements(ctx.run_dir, run)
+    bound_leaves = _store.bind_frozen_review_requirements(ctx.run_dir, run)
     retryable: list[dict[str, Any]] = []
     completed: list[dict[str, Any]] = []
-    for leaf in run["leaves"]:
+    for leaf in bound_leaves:
         status = run["node_states"][leaf["path"]]["status"]
         if status in ("failed", "cancelled"):
             if not is_leaf_retry_eligible(run, leaf):
@@ -1188,29 +1188,35 @@ def _retry_attempt_binding(run: dict[str, Any], node: dict[str, Any]) -> tuple[A
     return attempt, digest, input_dir, start_head
 
 
-def _locate_retry_input(ctx: ExecContext, attempt: Any, digest: str, input_dir: Any) -> dict[str, Any]:
-    candidates: list[Path] = []
-    inputs_root = (ctx.run_dir / "inputs").resolve()
-    runs_root = (ctx.state.root / "runs").resolve()
+def _retry_input_candidates(ctx: ExecContext, attempt: Any, input_dir: Any) -> list[Path]:
+    raw_inputs_root = ctx.run_dir / "inputs"
+    raw_runs_root = ctx.state.root / "runs"
+    if raw_inputs_root.is_symlink() or raw_runs_root.is_symlink():
+        raise ValueError("run input storage root must not be a symlink")
+    inputs_root, runs_root = raw_inputs_root.resolve(), raw_runs_root.resolve()
     if input_dir is not None:
         if not isinstance(input_dir, str) or not input_dir:
             raise ValueError("recorded input directory is malformed")
         candidate = Path(input_dir)
+        if candidate.is_symlink():
+            raise ValueError("recorded input directory must not be a symlink")
         resolved = candidate.resolve()
         if not (resolved.is_relative_to(inputs_root) or resolved.is_relative_to(runs_root)):
             raise ValueError("recorded input directory escapes run storage")
-        candidates.append(candidate)
-    else:
-        if isinstance(attempt, str) and attempt:
-            native_input = ctx.state.root / "runs" / f"{attempt}.input"
-            if native_input.is_dir() and not native_input.is_symlink():
-                candidates.append(native_input)
-        if inputs_root.is_dir():
-            candidates.extend(
-                sorted((p for p in inputs_root.iterdir() if p.is_dir() and not p.is_symlink()), reverse=True),
-            )
+        return [candidate]
+    candidates: list[Path] = []
+    if isinstance(attempt, str) and attempt:
+        native_input = ctx.state.root / "runs" / f"{attempt}.input"
+        if native_input.is_dir() and not native_input.is_symlink():
+            candidates.append(native_input)
+    if inputs_root.is_dir():
+        candidates.extend(sorted((p for p in inputs_root.iterdir() if p.is_dir() and not p.is_symlink()), reverse=True))
+    return candidates
+
+
+def _locate_retry_input(ctx: ExecContext, attempt: Any, digest: str, input_dir: Any) -> dict[str, Any]:
     last_error: Exception | None = None
-    for candidate in candidates:
+    for candidate in _retry_input_candidates(ctx, attempt, input_dir):
         try:
             return workflow_definitions.inspect_input(candidate, material=True, expected_digest=digest)
         except (OSError, ValueError) as error:

@@ -1484,7 +1484,7 @@
       "workflows": [
         "ergora-dev-loop"
       ],
-      "bundle_sha256": "ebefd09eef82ead939be543a4cb7de8558e8d169174d3cca333b1fc2213669f4"
+      "bundle_sha256": "cc9d4bb90bba5c244b544f3d44087679e1a38a31d8632a28fa911d92c31627ed"
     }
   }
 }
