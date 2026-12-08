@@ -1863,12 +1863,12 @@ def _verify_extended_default_grant(
             raise ValueError(f"Autopilot leaf {path} extended timeout grant differs from frozen admission policy")
         return
     if not isinstance(composition, dict):
-        return
+        raise ValueError(f"Autopilot leaf {path} historical extended timeout grant requires frozen manifest")
     expected = profiles.resolve_timeouts(
         run["config"],
         [{"path": path}],
         composition["instances"],
-        workflow_definitions.presets_by_id(),
+        {},
         include_historical=True,
     )[path]["leaf_timeout_seconds"]
     if expected.get("value") != value or expected.get("source") != source:

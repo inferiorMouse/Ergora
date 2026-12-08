@@ -3013,18 +3013,22 @@ def test_codex_r3_admitted_membership_start_head_derived_index_exit_rollback_and
             hist_opt, "root/review", run_dir=opt_dir, manifest=manifest_opt,
         )
     assert preserved["leaf_timeout_seconds"]["value"] == 4200
+    # R4 P1 #2: Later preset catalog digest ("f"*64) cannot retroactively authorize a pre-timeout-policies run;
+    # and missing frozen composition fails closed instead of skipping verification.
     forged_manifest = json.loads(json.dumps(manifest_opt))
     for item in forged_manifest["composition"]["instances"]:
         if item["kind"] == "workflow" and item["path"] == "root":
-            item["ref"]["digest"] = "a" * 64
+            item["ref"]["digest"] = "f" * 64
     with monkeypatch.context() as mp:
         mp.setattr(workflow_definitions, "presets_by_id", lambda: updated_presets)
         with pytest.raises(ValueError, match="extended timeout grant differs"):
             _dispatch._frozen_timeout_policy(
                 hist_opt, "root/review", run_dir=opt_dir, manifest=forged_manifest,
             )
+    with pytest.raises(ValueError, match="requires frozen manifest"):
+        _dispatch._frozen_timeout_policy(hist_opt, "root/review", run_dir=opt_dir)
 
-    # --- R3 P1 #2: pinned_directory.__exit__ lstat EIO after both links succeed rolls back both new files ---
+    # --- R3 P1 #2 & R4 P1 #1: Exit lstat EIO rolls back new files; directory swap before sidecar preserves dir A and leaves dir B empty ---
     eio_id = "f" * 32
     eio_req = _workspace.CaptureRequest(
         round_num=1,
@@ -3055,6 +3059,31 @@ def test_codex_r3_admitted_membership_start_head_derived_index_exit_rollback_and
             _workspace._register_workspace_capture(run_dir, eio_req, eio_md, eio_receipt)
     assert not (ws_root / f"ws-{eio_id}.md").exists()
     assert not (ws_root / f"ws-{eio_id}.receipt.json").exists()
+
+    # R4 P1 #1: Repeat registration with directory A swapped to directory B right before sidecar link preserves A's sidecar and writes nothing to B.
+    swap_dir = tmp_path / "run-r4-swap"
+    (swap_dir / "artifacts").mkdir(parents=True)
+    _workspace._register_workspace_capture(swap_dir, eio_req, eio_md, eio_receipt)
+    dir_a = swap_dir / "artifacts" / "workspace"
+    dir_a_archived = swap_dir / "artifacts" / "workspace-a-archived"
+    dir_b_replacement = swap_dir / "artifacts" / "workspace-b-empty"
+    dir_b_replacement.mkdir(mode=0o700)
+    orig_check_controls = _workspace._check_capture_controls
+
+    def _swap_before_sidecar(deadline, stop_requested):
+        orig_check_controls(deadline, stop_requested)
+        if not dir_a_archived.exists():
+            dir_a.rename(dir_a_archived)
+            dir_b_replacement.rename(dir_a)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_workspace, "_check_capture_controls", _swap_before_sidecar)
+        with pytest.raises(ValueError, match="Directory changed during publication"):
+            _workspace._register_workspace_capture(swap_dir, eio_req, eio_md, eio_receipt)
+    assert (dir_a_archived / f"ws-{eio_id}.md").exists()
+    assert (dir_a_archived / f"ws-{eio_id}.receipt.json").exists()
+    assert not (dir_a / f"ws-{eio_id}.md").exists()
+    assert not (dir_a / f"ws-{eio_id}.receipt.json").exists()
 
     # --- R3 P2 #1: Distinct >1024-byte paths retain distinct hash-tagged inventory labels ---
     long_dir = "/".join(["d" * 400, "e" * 400, "f" * 400])

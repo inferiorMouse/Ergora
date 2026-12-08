@@ -1001,10 +1001,9 @@ def _verify_live_run_for_handoff(
     acceptance = replace(acceptance, owner_head_sha256=owner_head)
     manifest_agents, manifest_root, omitted = _verify_manifest_on_disk(run_dir, run)
     skipped = omitted if omitted is not None else _declared_skipped_leaf_paths(run, manifest_agents, manifest_root)
-    if isinstance(run.get("leaves"), list):
-        _store.verify_admitted_agent_membership(run_dir, run, run["leaves"], complete=True)
     _checkpoints.verify_benchmark_history(state, run_dir, run)
     verified_receipts = _verify_all_leaf_receipts(state, run, acceptance, manifest_agents, skipped)
+    _store.verify_admitted_agent_membership(run_dir, run, run["leaves"], complete=True)
     return acceptance, verified_receipts, canonical_sha256(verified_receipts)
 
 

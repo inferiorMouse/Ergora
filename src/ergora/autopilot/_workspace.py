@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from collections import deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -935,17 +936,72 @@ def _fit_receipt_to_budget(
     raise ValueError("Workspace capture receipt exceeds maximum byte limit")
 
 
-def _verify_existing_sealed(root: Path, locator: str, expected: bytes, max_bytes: int) -> None:
-    with fixed_file(root, locator, "Workspace artifact") as (stream, details):
-        if os.name == "posix" and details.st_mode & 0o222:
-            raise ValueError(f"Workspace artifact {locator} is writable")
-        existing = stream.read(max_bytes + 1)
+def _verify_existing_sealed(
+    root: Path, locator: str, expected: bytes, max_bytes: int, *, dir_fd: int | None = None,
+) -> None:
+    if dir_fd is not None and os.open in os.supports_dir_fd and os.name == "posix":
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        descriptor = os.open(locator, flags, dir_fd=dir_fd)
+        with os.fdopen(descriptor, "rb") as stream:
+            details = os.fstat(stream.fileno())
+            if not stat.S_ISREG(details.st_mode):
+                raise ValueError(f"Workspace artifact {locator} must be a regular file")
+            if details.st_mode & 0o222:
+                raise ValueError(f"Workspace artifact {locator} is writable")
+            existing = stream.read(max_bytes + 1)
+    else:
+        with fixed_file(root, locator, "Workspace artifact") as (stream, details):
+            if os.name == "posix" and details.st_mode & 0o222:
+                raise ValueError(f"Workspace artifact {locator} is writable")
+            existing = stream.read(max_bytes + 1)
     if existing != expected:
         raise ValueError(f"Workspace artifact {locator} differs from verified host capture")
 
 
-def _link_exclusive_sealed(path: Path, data: bytes, created_names: list[str], *, mode: int = 0o400) -> None:
-    """Atomically link a read-only file, track ownership immediately on link, then fsync parent directory."""
+def _supports_dir_fd_publish() -> bool:
+    return (
+        os.name == "posix"
+        and os.open in os.supports_dir_fd
+        and os.link in os.supports_dir_fd
+        and os.unlink in os.supports_dir_fd
+    )
+
+
+def _link_exclusive_sealed_dir_fd(
+    dir_fd: int, root: Path, name: str, data: bytes, created_names: list[str], *, mode: int = 0o400,
+) -> None:
+    temp_name = f".pending-{uuid.uuid4().hex}"
+    temp_created = False
+    try:
+        descriptor = os.open(
+            temp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=dir_fd,
+        )
+        temp_created = True
+        with os.fdopen(descriptor, "wb") as stream:
+            os.fchmod(stream.fileno(), mode)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        created_names.append(name)
+        with suppress(OSError):
+            os.unlink(temp_name, dir_fd=dir_fd)
+            temp_created = False
+        os.fsync(dir_fd)
+        fsync_directory(root)
+    finally:
+        if temp_created:
+            with suppress(OSError):
+                os.unlink(temp_name, dir_fd=dir_fd)
+
+
+def _link_exclusive_sealed(
+    path: Path, data: bytes, created_names: list[str], *, dir_fd: int | None = None, mode: int = 0o400,
+) -> None:
+    """Atomically link a read-only file into the pinned directory, track ownership immediately, then fsync."""
+    if dir_fd is not None and _supports_dir_fd_publish():
+        _link_exclusive_sealed_dir_fd(dir_fd, path.parent, path.name, data, created_names, mode=mode)
+        return
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=".pending-")
     try:
         with os.fdopen(descriptor, "wb") as stream:
@@ -970,7 +1026,7 @@ def _link_exclusive_sealed(path: Path, data: bytes, created_names: list[str], *,
 
 
 def _rollback_created_names(root: Path, rollback_fd: int | None, created_names: list[str]) -> None:
-    use_dir_fd = rollback_fd is not None and os.unlink in os.supports_dir_fd
+    use_dir_fd = rollback_fd is not None and _supports_dir_fd_publish()
     for name in reversed(created_names):
         with suppress(OSError):
             if use_dir_fd:
@@ -1023,9 +1079,9 @@ def _register_workspace_capture(
             target = root / locator
             sidecar_path = root / sidecar
             try:
-                _link_exclusive_sealed(target, raw, created_names, mode=0o400)
+                _link_exclusive_sealed(target, raw, created_names, dir_fd=dir_fd, mode=0o400)
             except FileExistsError:
-                _verify_existing_sealed(root, locator, raw, MAX_WORKSPACE_ARTIFACT_BYTES)
+                _verify_existing_sealed(root, locator, raw, MAX_WORKSPACE_ARTIFACT_BYTES, dir_fd=dir_fd)
             provenance = {"instance": instance, "run_id": run_id, "round": round_num}
             handle = LocalReadOnlyArtifactStore().register(
                 root,
@@ -1054,9 +1110,9 @@ def _register_workspace_capture(
                 raise ValueError("Workspace capture receipt sidecar exceeds maximum byte limit")
             _check_capture_controls(request.deadline, request.stop_requested)
             try:
-                _link_exclusive_sealed(sidecar_path, sidecar_raw, created_names, mode=0o400)
+                _link_exclusive_sealed(sidecar_path, sidecar_raw, created_names, dir_fd=dir_fd, mode=0o400)
             except FileExistsError:
-                _verify_existing_sealed(root, sidecar, sidecar_raw, _MAX_RECEIPT_SIDECAR_BYTES)
+                _verify_existing_sealed(root, sidecar, sidecar_raw, _MAX_RECEIPT_SIDECAR_BYTES, dir_fd=dir_fd)
         created_names.clear()
     except BaseException:
         _rollback_created_names(root, rollback_fd, created_names)

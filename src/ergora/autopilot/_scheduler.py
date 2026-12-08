@@ -142,8 +142,6 @@ def _verify_frozen_leaf_dependencies(
         )
         if set(skipped) != allowed:
             raise ValueError(f"Autopilot run {run['run_id']} leaves do not match the frozen manifest selection")
-    if complete and isinstance(manifest.get("path"), str):
-        _store.verify_admitted_agent_membership(Path(manifest["path"]).parent, run, run["leaves"], complete=True)
     resolved = filter_specialist_leaves(graph, skipped)
     resolved_by_path = {leaf["path"]: leaf for leaf in resolved}
     if active != resolved_by_path.keys():
@@ -154,6 +152,8 @@ def _verify_frozen_leaf_dependencies(
                 raise ValueError(f"Autopilot leaf {saved['path']} dependencies differ from its frozen graph")
     elif [leaf["path"] for leaf in run["leaves"]] != [leaf["path"] for leaf in resolved]:
         raise ValueError(f"Historical Autopilot run {run['run_id']} leaf order differs from its frozen manifest")
+    if complete and isinstance(manifest.get("path"), str):
+        _store.verify_admitted_agent_membership(Path(manifest["path"]).parent, run, run["leaves"], complete=True)
     return resolved
 
 
