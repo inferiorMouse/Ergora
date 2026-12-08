@@ -17,7 +17,7 @@ Form a concise living contract before mutating code: acceptance criteria & non-g
 ## 3. Clean commit (or diagnosis-only) and HEAD-stamped verification
 
 1. Honor any attached domain Skill (e.g., `ergora-root-cause-diagnosis`). When the task explicitly requests diagnosis-only / no-change output (or is environment-blocked), keep tracked code and `HEAD` unchanged (`git status --short` empty) and skip committing. Otherwise remove all temporary probes/scratch files and create one clean atomic commit (`git status --short` empty; never push or merge).
-2. **After the final commit** (or cleanup in diagnosis-only mode), re-run authoritative verification/repro commands and drop concise verbatim receipts (`< 35 KB` total; keep verbose logs in `/tmp/...`) into `$ERGORA_ROUND_EVIDENCE_DIR`.
+2. **After the final commit** (or cleanup in diagnosis-only mode), run authoritative verification/repro commands to completion into a log file outside the repository, capture each command's exit status immediately (never mask failures with `|| true` or pipe verifiers into truncators like `cmd | head`, which can abort verbose runs with `SIGPIPE` even under `pipefail`), truncate only when displaying excerpts, and drop concise verbatim receipts (`< 35 KB` total) into `$ERGORA_ROUND_EVIDENCE_DIR`.
 3. Stamp the top of each verification receipt with:
    - `HEAD: <exact output of git rev-parse HEAD>`
    - `STATUS: <exact output of git status --short, or "(clean)">`

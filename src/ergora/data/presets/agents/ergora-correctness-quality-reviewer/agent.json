@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-correctness-quality-reviewer",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "Review behavioral correctness, spec compliance, concurrency, atomic durability, and fail-closed security boundaries.",
   "roles": [
     "reviewer"
@@ -26,7 +26,7 @@
       "id": "ergora-correctness-quality-reviewer-skill",
       "kind": "skill",
       "path": "skills/ergora-correctness-quality-reviewer",
-      "digest": "5754f7ca053dff7d467f0f21057050c6ed3c8ff797fed84f77dd367972f1f55c"
+      "digest": "9bdd4cbd2458de47d436d77b090375bee2dee9cd0169131d70a7d2c9396af20b"
     }
   ],
   "invocation_minimum": {

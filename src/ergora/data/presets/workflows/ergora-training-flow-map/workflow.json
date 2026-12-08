@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-training-flow-map",
-  "version": "1.1.5",
+  "version": "1.1.6",
   "description": "Source-anchored algorithm/execution maps, lifetimes and falsifiable redundancy analysis.",
   "resources": [
     {
@@ -41,8 +41,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-training-flow-analyst",
-        "version": "1.1.4",
-        "digest": "8e4381441dd26790c037ebc702a3744ad4e83642a8702dcc7790ff1d8dbd1956"
+        "version": "1.1.5",
+        "digest": "ae4033e3cf896feb6620519693f68e5b07510e38da94fffb46096eec0741cb06"
       },
       "role": "performance-analyst",
       "depends_on": [],

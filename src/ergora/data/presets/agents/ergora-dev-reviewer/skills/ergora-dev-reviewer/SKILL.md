@@ -27,6 +27,6 @@ Block duplicated/forked helpers, parallel resolvers, private-class subclassing, 
 
 ## 5. Verdict discipline (zero false-blocking)
 
-- Return `decision: "approve"` when requirements, single-source reuse, correctness/failure-path safety, real-caller tests (or verified diagnosis-only / environment-blocked proof), clean git status, and HEAD-matched verification receipts all pass. Record minor polish, naming, formatting, or style preferences strictly as non-blocking notes under `approve`.
-- Return `decision: "request-changes"` ONLY for verified blocking defects backed by exact `file:line` or `workspace/ws-*.md` evidence plus the minimal next-round fix.
+- Return `decision: "approve"` (with an explicit `CLEAN` / no-finding verdict when no defect exists) when requirements, single-source reuse, correctness/failure-path/terminal-state safety, real-caller tests (or verified diagnosis-only / environment-blocked proof), clean git status, and HEAD-matched exit-code-preserving verification receipts all pass. Deduplicate lint/type findings only against a successful, in-scope tool receipt (a missing or failed tool run covers nothing). Record minor polish, naming, formatting, or style preferences strictly as non-blocking notes under `approve`.
+- Return `decision: "request-changes"` ONLY for verified blocking defects backed by concrete triggering evidence (`file:line` or `workspace/ws-*.md` plus concrete failure path) and the minimal next-round fix.
 - On Round 2+, honor revision-round scope freeze (block only unresolved prior blockers or new regressions introduced by the revision) and evaluate evidence-backed author rebuttals on their merits.

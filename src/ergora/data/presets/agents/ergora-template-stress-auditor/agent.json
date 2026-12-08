@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-template-stress-auditor",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Independently audit a workspace-authored template against host-captured diffs, sync/test receipts, subtraction/anti-fork invariants, and real defect-vs-clean stress evidence.",
   "roles": [
     "reviewer"
@@ -20,7 +20,7 @@
       "id": "ergora-template-stress-auditor-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "631e6047f074dd41bd831e028805df650135dbf697eab3c6a404efa31b386fdf"
+      "sha256": "a7252b41290e1e151919895b696053166dc838d6dd80ad4e58e6ffc6d70d23a3"
     }
   ],
   "invocation_minimum": {
