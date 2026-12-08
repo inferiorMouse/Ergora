@@ -1088,6 +1088,14 @@ class AdvanceInProgress(ValueError):
     """Another driver holds the original run advance lock."""
 
 
+def is_leaf_retry_eligible(run: dict[str, Any], leaf: dict[str, Any]) -> bool:
+    cfg = run.get("config")
+    return "capability" not in leaf and (
+        bool(leaf.get("readonly_safe", False))
+        or (isinstance(cfg, dict) and _workspace.workspace_authorized(cfg, leaf))
+    )
+
+
 def _validate_retryable_run_locked(ctx: ExecContext, run: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     run_id = str(run["run_id"])
     if run["status"] != "failed":
@@ -1104,13 +1112,16 @@ def _validate_retryable_run_locked(ctx: ExecContext, run: dict[str, Any]) -> tup
     for leaf in run["leaves"]:
         status = run["node_states"][leaf["path"]]["status"]
         if status in ("failed", "cancelled"):
-            if "capability" in leaf or not leaf.get("readonly_safe", False):
+            if not is_leaf_retry_eligible(run, leaf):
                 raise ValueError(f"Cannot retry non-readonly or tool leaf {leaf['path']}")
             retryable.append(leaf)
         elif status == "completed":
             completed.append(leaf)
     if not retryable:
         raise ValueError(f"Run {run_id} has no failed leaves eligible for retry")
+    if any(_workspace.workspace_authorized(run["config"], leaf) for leaf in retryable):
+        expected_ident = (run.get("initial_context") or {}).get("workspace_identity")
+        _workspace.verify_workspace_identity(Path(run["config"]["workspace_dir"]), expected_ident, check_git_root=True)
     return retryable, completed
 
 
@@ -1127,6 +1138,41 @@ def _verify_retry_target(ctx: ExecContext, run: dict, path: str) -> None:
         raise ValueError(f"Cannot retry {path}: native attempt {attempt} lacks a matching terminal failure (status={status})")
 
 
+def _verify_completed_workspace_leaf(ctx: ExecContext, run: dict[str, Any], leaf: dict[str, Any]) -> None:
+    if not _workspace.workspace_authorized(run["config"], leaf):
+        return
+    node = run["node_states"][leaf["path"]]
+    artifact = node.get("workspace_artifact")
+    if not isinstance(artifact, dict) or not isinstance(artifact.get("sha256"), str):
+        raise ValueError(f"Cannot preserve completed workspace leaf {leaf['path']}: missing verified workspace_artifact")
+    _workspace.load_verified_round_capture(
+        ctx.run_dir,
+        instance=leaf["path"],
+        agent_run_id=str(node.get("last_run_id") or ""),
+        expected_round=node.get("completed_round"),
+        expected_workspace_dir=run["config"].get("workspace_dir"),
+        expected_artifact_sha256=artifact["sha256"],
+    )
+
+
+def _append_workspace_retry_note(run: dict[str, Any], leaf: dict[str, Any], node: dict[str, Any]) -> None:
+    if not _workspace.workspace_authorized(run["config"], leaf):
+        return
+    prev_run_id = str(node.get("last_run_id") or "unknown")
+    reason = str(node.get("timeout_reason") or node.get("summary") or "failed").strip()[:200]
+    note = (
+        f"[Retry Context] Retrying round {run['round']} {leaf['short_path']} after attempt {prev_run_id} "
+        f"failed ({reason}). Inspect git status, git diff, and existing workspace WIP before editing so you "
+        "resume cleanly instead of discarding valid progress."
+    )
+    run["feedback_notes"].append({
+        "round": run["round"],
+        "source": "retry-context",
+        "note": note,
+        "recorded_at": now(),
+    })
+
+
 def _prepare_retry_failed_locked(ctx: ExecContext, run_id: str) -> None:
     with _store.state_lock(ctx.run_dir):
         _, run = _store.load_run_state(ctx.state, run_id)
@@ -1136,8 +1182,10 @@ def _prepare_retry_failed_locked(ctx: ExecContext, run_id: str) -> None:
         for leaf in completed:
             if _store.live_runner_outcome(ctx, run, leaf["path"]) is None:
                 _receipts.verify_leaf(ctx.state, run, leaf, require_policy=True)
+            _verify_completed_workspace_leaf(ctx, run, leaf)
         for leaf in retryable:
             node = run["node_states"][leaf["path"]]
+            _append_workspace_retry_note(run, leaf, node)
             _store.reset_node_outcome(node)
             node.pop("timeout_grant", None)
         run["status"] = "running"

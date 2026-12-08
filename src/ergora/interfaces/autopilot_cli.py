@@ -505,9 +505,22 @@ def _format_leaf_summary_lines(run: dict[str, Any]) -> list[str]:
         return []
     completed = sum(1 for status in statuses if status == "completed")
     lines: list[str] = []
-    if run.get("status") == "failed" and 0 < completed < len(leaves):
-        lines.append(f"  Review   : incomplete ({completed}/{len(leaves)} leaves completed; never approved)")
-        if rid := _clean_inline(run.get("run_id")):
+    if run.get("status") == "failed":
+        if 0 < completed < len(leaves):
+            lines.append(f"  Review   : incomplete ({completed}/{len(leaves)} leaves completed; never approved)")
+        failed_leaves = [
+            leaf for leaf in leaves
+            if isinstance(leaf, dict)
+            and isinstance(node_states.get(str(leaf.get("path") or "")), dict)
+            and node_states[str(leaf["path"])].get("status") in ("failed", "cancelled")
+        ]
+        if (
+            failed_leaves
+            and all(engine.is_leaf_retry_eligible(run, leaf) for leaf in failed_leaves)
+            and not run.get("reconciliation")
+            and "owner_clock" not in run
+            and (rid := _clean_inline(run.get("run_id")))
+        ):
             lines.append(f"  Retry    : ergora workflow autopilot advance {rid} --retry-failed")
     return [*lines, "Leaves:", *rows]
 

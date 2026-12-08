@@ -66,6 +66,7 @@ from ergora.storage.assets import (
 from ergora.storage.state import State, now
 
 AdvanceInProgress = _scheduler.AdvanceInProgress
+is_leaf_retry_eligible = _scheduler.is_leaf_retry_eligible
 resolve_checkpoint_target = _checkpoints.resolve_checkpoint_target
 format_event_line = _events.format_event_line
 
@@ -91,6 +92,7 @@ __all__ = [
     "distill_terminal_lessons",
     "format_event_line",
     "inspect_run",
+    "is_leaf_retry_eligible",
     "list_runs",
     "read_recent_run_events",
     "read_run_events",
@@ -1343,7 +1345,7 @@ def retry_failed_run(
     clock: ClockFn | None = None,
     on_event: EventCallback | None = None,
 ) -> dict[str, Any]:
-    """Retry failed read-only Agent leaves in a failed Autopilot run while preserving verified siblings."""
+    """Retry failed read-only or authorized workspace Agent leaves in a failed Autopilot run while preserving verified siblings."""
     ctx = _prepare_advance_context(state, run_id, leaf_runner=leaf_runner, clock=clock, on_event=on_event)
     return _after_transition(state, _scheduler.drive_run(ctx, run_id, retry_failed=True))
 

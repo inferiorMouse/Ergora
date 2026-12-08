@@ -1551,4 +1551,141 @@ def test_codex_r3_stale_fallback_missing_proof_and_repo_helper_hardening(tmp_pat
                 os.kill(int(pid_file.read_text().strip()), 9)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Antigravity workspace-task-mcp and sealed artifacts require Linux")
+def test_stage2_workspace_retry_failed_preserves_wip_and_completed_writer(tmp_path: Path) -> None:
+    import shutil
+
+    from ergora.interfaces import autopilot_cli
+
+    def _record_native_failure(state: State, run: dict[str, Any], path: str, status: str) -> None:
+        node = run["node_states"][path]
+        record = {
+            "kind": "composition-agent-run",
+            "project": run["project"],
+            "id": node["last_run_id"],
+            "input_digest": node["last_input_digest"],
+            "status": status,
+        }
+        with state.connect() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO agent_runs VALUES (?, ?, ?)",
+                (record["id"], record["project"], json.dumps(record)),
+            )
+
+    # Case A: Stage-2 workspace writer times out leaving uncommitted WIP; retry preserves WIP & injects [Retry Context].
+    state_a = State(tmp_path / "home-a")
+    repo_a = tmp_path / "repo-a"
+    _init_git_repo(repo_a)
+    projects.create(state_a, "retry-a", repo_a)
+    calls_a: dict[str, int] = {}
+    seen_retry_task: list[str] = []
+
+    def writer_timeout_once(attempt: dict[str, Any]) -> dict[str, Any]:
+        path = attempt["leaf"]["path"]
+        calls_a[path] = calls_a.get(path, 0) + 1
+        if path == "root/develop":
+            ws = attempt["workspace_dir"]
+            if calls_a[path] == 1:
+                (ws / "wip_feature.py").write_text("VALUE = 42\n", encoding="utf-8")
+                return {
+                    "status": "timed_out",
+                    "error": "Leaf timed out after 1800s",
+                    "timeout_reason": "leaf_timeout",
+                }
+            seen_retry_task.append(attempt["task_text"])
+            assert (ws / "wip_feature.py").read_text(encoding="utf-8") == "VALUE = 42\n"
+            subprocess.run(["git", "add", "wip_feature.py"], cwd=ws, check=True)
+            subprocess.run(["git", "commit", "-qm", "resume wip cleanly"], cwd=ws, check=True)
+            return {"status": "succeeded", "result": {"summary": "Resumed WIP and committed"}}
+        return {"status": "succeeded", "result": {"summary": "Verified resumed WIP", "decision": "approve"}}
+
+    failed_a = engine.start_run(
+        state_a,
+        raw_config={
+            "project": "retry-a",
+            "workflow": "dev-loop",
+            "workspace_dir": str(repo_a),
+            "goal": "Implement feature and survive leaf timeout",
+            "auto_accept": True,
+            "budget": {"max_rounds": 2},
+        },
+        options=engine.StartOptions(leaf_runner=writer_timeout_once),
+    )
+    assert failed_a["status"] == "failed"
+    assert failed_a["node_states"]["root/develop"]["timeout_reason"] == "leaf_timeout"
+    assert f"advance {failed_a['run_id']} --retry-failed" in autopilot_cli.format_run_human(failed_a)
+    _record_native_failure(state_a, failed_a, "root/develop", "timed_out")
+
+    # Swapping workspace directory before retry must fail closed without mutating run state.
+    backup_a = tmp_path / "repo-a-moved"
+    repo_a.rename(backup_a)
+    _init_git_repo(repo_a)
+    with pytest.raises(ValueError, match="identity"):
+        engine.retry_failed_run(state_a, failed_a["run_id"], leaf_runner=writer_timeout_once)
+    shutil.rmtree(repo_a)
+    backup_a.rename(repo_a)
+
+    resumed_a = engine.retry_failed_run(state_a, failed_a["run_id"], leaf_runner=writer_timeout_once)
+    assert resumed_a["status"] == "completed" and resumed_a["round"] == 1
+    assert calls_a == {"root/develop": 2, "root/review": 1}
+    assert seen_retry_task and "[Retry Context]" in seen_retry_task[0] and "leaf_timeout" in seen_retry_task[0]
+    assert (repo_a / "wip_feature.py").exists()
+
+    # Case B: Writer succeeds cleanly; reviewer times out; retry skips writer and verifies sealed workspace artifact.
+    state_b = State(tmp_path / "home-b")
+    repo_b = tmp_path / "repo-b"
+    _init_git_repo(repo_b)
+    projects.create(state_b, "retry-b", repo_b)
+    calls_b: dict[str, int] = {}
+
+    def reviewer_timeout_once(attempt: dict[str, Any]) -> dict[str, Any]:
+        path = attempt["leaf"]["path"]
+        calls_b[path] = calls_b.get(path, 0) + 1
+        if path == "root/develop":
+            ws = attempt["workspace_dir"]
+            (ws / "clean_fix.py").write_text("OK = True\n", encoding="utf-8")
+            subprocess.run(["git", "add", "clean_fix.py"], cwd=ws, check=True)
+            subprocess.run(["git", "commit", "-qm", "clean fix"], cwd=ws, check=True)
+            return {"status": "succeeded", "result": {"summary": "Committed clean fix"}}
+        if calls_b[path] == 1:
+            return {"status": "timed_out", "error": "Reviewer idle timeout", "timeout_reason": "inactivity"}
+        return {"status": "succeeded", "result": {"summary": "Approved on retry", "decision": "approve"}}
+
+    failed_b = engine.start_run(
+        state_b,
+        raw_config={
+            "project": "retry-b",
+            "workflow": "dev-loop",
+            "workspace_dir": str(repo_b),
+            "goal": "Retry reviewer without rerunning completed writer",
+            "auto_accept": True,
+            "budget": {"max_rounds": 2},
+        },
+        options=engine.StartOptions(leaf_runner=reviewer_timeout_once),
+    )
+    assert failed_b["status"] == "failed"
+    assert failed_b["node_states"]["root/develop"]["status"] == "completed"
+    assert failed_b["node_states"]["root/review"]["status"] == "failed"
+    _record_native_failure(state_b, failed_b, "root/review", "timed_out")
+
+    # Tampering with completed writer's sealed workspace sidecar must block retry of downstream reviewer.
+    run_dir_b = _store.run_dir(state_b, failed_b["run_id"])
+    dev_run_id = failed_b["node_states"]["root/develop"]["last_run_id"]
+    sidecar_b = run_dir_b / "artifacts" / "workspace" / f"ws-{dev_run_id}.receipt.json"
+    orig_sidecar = sidecar_b.read_bytes()
+    sidecar_b.chmod(0o600)
+    sidecar_b.write_bytes(b"{}")
+    sidecar_b.chmod(0o400)
+    with pytest.raises(ValueError):
+        engine.retry_failed_run(state_b, failed_b["run_id"], leaf_runner=reviewer_timeout_once)
+    sidecar_b.chmod(0o600)
+    sidecar_b.write_bytes(orig_sidecar)
+    sidecar_b.chmod(0o400)
+
+    resumed_b = engine.retry_failed_run(state_b, failed_b["run_id"], leaf_runner=reviewer_timeout_once)
+    assert resumed_b["status"] == "completed" and resumed_b["round"] == 1
+    assert calls_b == {"root/develop": 1, "root/review": 2}
+
+
+
 
