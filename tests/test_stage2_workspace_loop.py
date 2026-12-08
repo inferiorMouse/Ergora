@@ -521,6 +521,7 @@ def test_workspace_dir_requires_git_root_and_profile_export_round_trip(tmp_path:
     assert reparsed.get("mode_defaulted") is True
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Sealed read-only artifact verification requires Linux")
 def test_workspace_lock_blocks_cross_run_overlap_and_capture_hardening(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     head = _init_git_repo(repo)
@@ -804,6 +805,7 @@ def test_reconcile_requires_capture_and_stop_terminates_lost_writer(
     assert ok2 is False and "without durable process identity" in detail2
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Sealed read-only artifact verification requires Linux")
 def test_unborn_repo_first_commit_diff_and_multibyte_utf8_boundary_receipt(tmp_path: Path) -> None:
     # Item 6: Unborn repo (0 commits) creating its first commit captures diff & commit log via empty-tree.
     repo = tmp_path / "unborn"
@@ -850,6 +852,7 @@ def test_unborn_repo_first_commit_diff_and_multibyte_utf8_boundary_receipt(tmp_p
     assert loaded_receipt == receipt and loaded_artifact == artifact
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Antigravity workspace-task-mcp and frozen repo_view require Linux")
 def test_workspace_capture_freezes_readonly_repo_view_for_downstream_reviewer(tmp_path: Path) -> None:
     """Downstream read-only reviewers automatically get repo_view at round_end_head for untouched-file grep."""
     state = State(tmp_path / "state")
@@ -916,6 +919,7 @@ def test_workspace_capture_freezes_readonly_repo_view_for_downstream_reviewer(tm
     assert any(hit["uri"] == "repo/forked_caller.py" for hit in view.grep("duplicate_resolver")["hits"])
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Antigravity workspace-task-mcp requires Linux")
 def test_workspace_leaf_task_includes_execution_budget_and_verifies_historical_round(tmp_path: Path) -> None:
     from ergora.autopilot import _dispatch
 
@@ -953,6 +957,7 @@ def test_workspace_leaf_task_includes_execution_budget_and_verifies_historical_r
     _dispatch.verify_leaf_task_prefix(built.content, advanced, develop_leaf, 1, [])
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Antigravity workspace-task-mcp requires Linux")
 def test_workspace_loop_default_leaf_timeout_is_resolved_and_rendered(tmp_path: Path) -> None:
     from ergora.autopilot import _dispatch
 
@@ -979,6 +984,7 @@ def test_workspace_loop_default_leaf_timeout_is_resolved_and_rendered(tmp_path: 
     assert "- Execution Budget: round=1/6, leaf_timeout_seconds=1800, inactivity_timeout_seconds=1200" in built.content.decode("utf-8")
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Frozen repository views require Linux")
 def test_linked_git_worktree_repo_view_binds_and_recovers_orphan_cache(tmp_path: Path) -> None:
     from ergora.agents import runs as agent_runs
     from ergora.autopilot import _agent_receipts, _store
@@ -1051,6 +1057,7 @@ def test_linked_git_worktree_repo_view_binds_and_recovers_orphan_cache(tmp_path:
     assert _store is not None
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Antigravity workspace-task-mcp and frozen repo_view require Linux")
 def test_direct_producer_repo_view_beats_stale_initial_and_transitive_and_feedback_trims(tmp_path: Path) -> None:
     from ergora.autopilot import _dispatch, _store
     from ergora.definitions import workflows as workflow_definitions
@@ -1159,6 +1166,7 @@ def test_direct_producer_repo_view_beats_stale_initial_and_transitive_and_feedba
     assert "OLD_" not in fitted_text
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Antigravity workspace-task-mcp and frozen repo_view require Linux")
 def test_codex_r3_stale_fallback_missing_proof_and_repo_helper_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from ergora.autopilot import _agent_receipts, _dispatch, _store
     from ergora.autopilot._types import RunVerificationPolicy

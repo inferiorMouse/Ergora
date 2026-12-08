@@ -7857,6 +7857,7 @@ def test_bundled_proposal_coverage(tmp_path, preset):
     assert not any(row["code"] == "workflow_coverage_unclassified" for row in admission["diagnostics"])
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Stage-2 workspace-task-mcp requires Linux")
 @pytest.mark.parametrize(
     ("preset", "expected_status"),
     [
@@ -7878,6 +7879,7 @@ def test_bundled_workspace_loop_coverage(tmp_path, preset, expected_status):
     assert not any(row["code"] == "workflow_coverage_unclassified" for row in admission["diagnostics"])
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Stage-2 workspace-task-mcp and frozen repo_view require Linux")
 def test_dev_loop_with_rca_leaf_skills_budget_revision_and_diagnosis_only(tmp_path):
     from ergora.agents import mcp as task_mcp
     from ergora.autopilot import _store, _workspace
@@ -8070,6 +8072,7 @@ def test_selective_revision_requires_fresh_feedback(tmp_path):
     assert "revise" in run["pending_decision"]["options"]
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Stage-2 workspace-task-mcp requires Linux")
 def test_review_only_workflow_does_not_auto_loop_even_with_higher_max_rounds(tmp_path):
     state, repo = _make_project(tmp_path)
     calls: list[tuple[int, str]] = []
@@ -8124,6 +8127,7 @@ def test_review_only_workflow_does_not_auto_loop_even_with_higher_max_rounds(tmp
     assert "review-only workflow" in mixed_run["pending_decision"]["summary"]
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Stage-2 workspace-task-mcp requires Linux")
 def test_independent_reviewer_revision_guards_for_author_and_reviewer(tmp_path):
     from ergora.autopilot import _dispatch
 
@@ -8267,6 +8271,7 @@ def test_auto_accept_matrix_for_reviewerless_and_reviewed_workflows(tmp_path):
     assert _checkpoints._can_auto_accept(base_run, [ro_leaf], unverified_report, None) is False
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Stage-2 workspace-task-mcp requires Linux")
 def test_reviewer_rejection_feedback_includes_bounded_excerpt_and_receipt_ref(tmp_path):
     from ergora.autopilot import _checkpoints, _dispatch
 
@@ -8477,6 +8482,7 @@ def test_explicit_node_overrides_and_review_backend_waive_switch_boilerplate_whi
         )
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Stage-2 workspace-task-mcp and frozen repo_view require Linux")
 def test_dev_loop_workspace_cycle_auto_revises_and_freezes_untouched_repo_view(tmp_path):
     from ergora.agents import mcp as task_mcp
     from ergora.autopilot import _dispatch, _store, _workspace
