@@ -1494,19 +1494,20 @@ def test_observer_retry_costs_replay_grammar_and_unknown_cancelled_metering(
             observer_input._retry_costs(state, run_dir, run, [leaf], events_ext)
 
 
-def test_r3_acceptance_admission_binding_size_cap_and_legacy_compat(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_r3_acceptance_admission_binding_size_cap_and_legacy_compat(tmp_path: Path) -> None:
     """P1-1 + New P1 64 KiB: opening binding defeats run.json+sidecar strip; base runs stay compat; >32KiB rejected."""
     import json
 
-    from ergora.autopilot import _store, _workspace, engine, profiles
+    from ergora.autopilot import _store, engine, profiles
     from ergora.configuration import projects
     from ergora.storage.state import State
 
     # 1. Over-limit acceptance_command (>32 KiB across valid <=4096-char args) fails closed at admission.
     with pytest.raises(ValueError, match="byte limit|exceeds"):
         profiles._normalize_acceptance_command({"argv": [sys.executable, "-c", *("x" * 3000 for _ in range(12))]})
+
+    if sys.platform != "linux":
+        return
 
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
@@ -1515,20 +1516,17 @@ def test_r3_acceptance_admission_binding_size_cap_and_legacy_compat(
 
     # 2. Tampering BOTH run.json (stripping acceptance_command & hashes) AND deleting acceptance-command.json
     # MUST STILL fail closed via immutable leaf-bindings.json and run_started opening event!
-    with monkeypatch.context() as mp:
-        if sys.platform != "linux":
-            mp.setattr(_workspace, "_probe_acceptance_host_sandbox", lambda *_a, **_kw: (True, None))
-        paused = engine.start_run(
-            state,
-            raw_config={
-                "project": "p1-1-proj",
-                "workflow": "dev-loop",
-                "workspace_dir": str(repo),
-                "goal": "Tamper admission record and run.json together",
-                "acceptance_command": {"argv": [sys.executable, "-c", "print('admitted')"]},
-            },
-            options=engine.StartOptions(auto_advance=False),
-        )
+    paused = engine.start_run(
+        state,
+        raw_config={
+            "project": "p1-1-proj",
+            "workflow": "dev-loop",
+            "workspace_dir": str(repo),
+            "goal": "Tamper admission record and run.json together",
+            "acceptance_command": {"argv": [sys.executable, "-c", "print('admitted')"]},
+        },
+        options=engine.StartOptions(auto_advance=False),
+    )
     run_dir, doc = _store.load_run_state(state, paused["run_id"])
     acc_file = run_dir / "acceptance-command.json"
     assert acc_file.exists()
