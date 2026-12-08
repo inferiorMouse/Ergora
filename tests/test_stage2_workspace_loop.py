@@ -3085,6 +3085,45 @@ def test_codex_r3_admitted_membership_start_head_derived_index_exit_rollback_and
     assert not (dir_a / f"ws-{eio_id}.md").exists()
     assert not (dir_a / f"ws-{eio_id}.receipt.json").exists()
 
+    # R5 P1 #1: Temporary directory swap around LocalReadOnlyArtifactStore.register() returning mismatched handle digest fails closed.
+    mismatch_id = "1" * 32
+    mismatch_req = _workspace.CaptureRequest(
+        round_num=1,
+        instance="root/develop",
+        agent_run_id=mismatch_id,
+        baseline_head=head,
+        round_start_head=head,
+        evidence_drop_dir=None,
+    )
+    mismatch_receipt = {
+        "round": 1,
+        "instance": "root/develop",
+        "agent_run_id": mismatch_id,
+        "round_start_head": head,
+        "git_status_ok": True,
+    }
+    mismatch_md = _workspace._format_capture_header(mismatch_req, mismatch_receipt) + "\n"
+    orig_register = _workspace.LocalReadOnlyArtifactStore.register
+
+    def _register_wrong_digest(self, *args, **kwargs):
+        res = orig_register(self, *args, **kwargs)
+        return {**res, "sha256": "0" * 64}
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_workspace.LocalReadOnlyArtifactStore, "register", _register_wrong_digest)
+        with pytest.raises(ValueError, match="handle differs from verified host capture"):
+            _workspace._register_workspace_capture(run_dir, mismatch_req, mismatch_md, mismatch_receipt)
+    assert not (ws_root / f"ws-{mismatch_id}.md").exists()
+    assert not (ws_root / f"ws-{mismatch_id}.receipt.json").exists()
+
+    # R5 P1 #2: POSIX without dir_fd-capable publication fails closed before publishing instead of falling back to pathname unlink.
+    with monkeypatch.context() as mp:
+        mp.setattr(_workspace, "_supports_dir_fd_publish", lambda: False)
+        with pytest.raises(OSError, match="dir_fd-capable publication"):
+            _workspace._register_workspace_capture(run_dir, mismatch_req, mismatch_md, mismatch_receipt)
+    assert not (ws_root / f"ws-{mismatch_id}.md").exists()
+    assert not (ws_root / f"ws-{mismatch_id}.receipt.json").exists()
+
     # --- R3 P2 #1: Distinct >1024-byte paths retain distinct hash-tagged inventory labels ---
     long_dir = "/".join(["d" * 400, "e" * 400, "f" * 400])
     lbl_ff = _workspace._truncate_inventory_path(f"{long_dir}/raw-bytes:ff", 1024)

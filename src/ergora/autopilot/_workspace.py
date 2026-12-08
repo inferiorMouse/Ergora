@@ -999,25 +999,19 @@ def _link_exclusive_sealed(
     path: Path, data: bytes, created_names: list[str], *, dir_fd: int | None = None, mode: int = 0o400,
 ) -> None:
     """Atomically link a read-only file into the pinned directory, track ownership immediately, then fsync."""
-    if dir_fd is not None and _supports_dir_fd_publish():
+    if os.name == "posix":
+        if dir_fd is None or not _supports_dir_fd_publish():
+            raise OSError(errno.ENOSYS, "POSIX workspace capture requires dir_fd-capable publication")
         _link_exclusive_sealed_dir_fd(dir_fd, path.parent, path.name, data, created_names, mode=mode)
         return
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=".pending-")
     try:
         with os.fdopen(descriptor, "wb") as stream:
-            if os.name != "nt":
-                os.fchmod(stream.fileno(), mode)
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        if os.name == "nt":
-            os.rename(temporary, path)
-            created_names.append(path.name)
-        else:
-            os.link(temporary, path)
-            created_names.append(path.name)
-            with suppress(OSError):
-                Path(temporary).unlink(missing_ok=True)
+        os.rename(temporary, path)
+        created_names.append(path.name)
         fsync_directory(path.parent)
     finally:
         if Path(temporary).exists():
@@ -1026,11 +1020,11 @@ def _link_exclusive_sealed(
 
 
 def _rollback_created_names(root: Path, rollback_fd: int | None, created_names: list[str]) -> None:
-    use_dir_fd = rollback_fd is not None and _supports_dir_fd_publish()
     for name in reversed(created_names):
         with suppress(OSError):
-            if use_dir_fd:
-                os.unlink(name, dir_fd=rollback_fd)
+            if os.name == "posix":
+                if rollback_fd is not None and _supports_dir_fd_publish():
+                    os.unlink(name, dir_fd=rollback_fd)
             else:
                 (root / name).unlink(missing_ok=True)
 
@@ -1092,10 +1086,13 @@ def _register_workspace_capture(
                 provenance=provenance,
                 sealed_readonly=True,
             )
+            expected_sha = hashlib.sha256(raw).hexdigest()
+            if handle.get("sha256") != expected_sha or handle.get("size_bytes") != len(raw):
+                raise ValueError("Registered workspace artifact handle differs from verified host capture")
             artifact_entry = {
                 **provenance,
                 "uri": f"workspace/{locator}",
-                "sha256": hashlib.sha256(raw).hexdigest(),
+                "sha256": expected_sha,
                 "size": len(raw),
                 "handle": handle,
             }
