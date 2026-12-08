@@ -58,7 +58,7 @@ from ergora.storage.git import GitMaterials
 _MAX_RESOURCE_BYTES = 10_000_000
 _MAX_EXTERNAL_LINE_INDEX_BYTES = 10 << 20
 _PAGE_BYTES = 65_536
-_REPO_BYTES = 128 << 20
+MAX_REPO_BYTES = 128 << 20
 _SCAN_BYTES = 8 << 20
 _MAX_QUERIES = 256
 _GREP_PREVIEW_BYTES = 160
@@ -98,7 +98,7 @@ def uninlined_skill_attachments(
     uninlined: list[tuple[str, str]] = [
         (uri, str(item["name"]))
         for uri, item in projected.items()
-        if not _is_inlined_in_prompt(uri, item)
+        if not is_inlined_in_prompt(uri, item)
     ]
     return _attachment_labels(uninlined)
 
@@ -182,7 +182,7 @@ def text_only_skill_attachment_diagnostic(
     }
 
 
-def _scope_resources(assets: Path, leaf: dict, request: dict) -> dict:
+def scope_resources(assets: Path, leaf: dict, request: dict) -> dict:
     projected = workflows.projected_resources(assets, leaf, {}, "Task MCP", for_scope=True)
     for ordinal, evidence in enumerate(request.get("operator_evidence", ()), 1):
         uri = evidence["uri"]
@@ -202,7 +202,7 @@ def _local_scope_entries(prepared: dict, leaf: dict, run_id: str, destination: P
             raise ValueError("Task MCP file-backed scope requires the original run input snapshot")
         with fixed_directory(assets, "Task MCP"):
             pass  # Check the entire input path even when the leaf has no resources.
-    projected = _scope_resources(assets, leaf, prepared["request"])
+    projected = scope_resources(assets, leaf, prepared["request"])
     entries = {}
     for uri, item in projected.items():
         if reference_input:
@@ -244,7 +244,7 @@ def _repo_objects(git, commit, paths, overlay):
 def _repo_files(git: GitMaterials, commit: str, paths: list[str] | None, overlay: dict[str, str],
                 staging: Path | None) -> dict:
     objects = _repo_objects(git, commit, paths, overlay)
-    if len(objects) > 4096 or sum(size for _, size in objects.values()) > _REPO_BYTES:
+    if len(objects) > 4096 or sum(size for _, size in objects.values()) > MAX_REPO_BYTES:
         raise ValueError("Repository view exceeds its bounded inventory")
     files = {}
     for name, (blob, size) in objects.items():
@@ -719,7 +719,7 @@ def freeze(prepared: dict, run_id: str, destination: Path, *, reference_input: b
             "input_digest": prepared["digest"], "instance": leaf["path"]}
 
 
-def _is_inlined_in_prompt(uri: str, details: dict) -> bool:
+def is_inlined_in_prompt(uri: str, details: dict) -> bool:
     """Return True when a scope URI is already delivered verbatim in the sealed prompt."""
     return any("definition" in source and uri in (source["uri"], source["uri"] + "/SKILL.md")
                for source in details["sources"])
@@ -1090,7 +1090,7 @@ class ResourceView:
         self._evidence_selectors: dict[str, str] = {}
         self._uri_to_selector: dict[str, str] = {}
         self._required_uris: frozenset[str] = frozenset(
-            uri for uri, details in document["files"].items() if not _is_inlined_in_prompt(uri, details)
+            uri for uri, details in document["files"].items() if not is_inlined_in_prompt(uri, details)
         )
         self._read_spans: dict[str, list[tuple[int, int]]] = {}
         self._line_indexes: dict[str, _LineIndex] = {}
@@ -1174,7 +1174,7 @@ class ResourceView:
         root = Path(repo["root"])
         if (not root.is_absolute() or not Path(repo["repository"]).is_absolute()
                 or ".git" in (part.lower() for part in root.parts)
-                or sum(item["size"] for item in repo["files"].values()) > _REPO_BYTES):
+                or sum(item["size"] for item in repo["files"].values()) > MAX_REPO_BYTES):
             raise ValueError("Invalid repository root or inventory size")
         verify_repo_materialization(repo)
         if any(uri == "repo" or uri.startswith("repo/") for uri in self.external.keys() | self.document["files"].keys()):
@@ -1199,7 +1199,7 @@ class ResourceView:
             return {"uri": name, **self.external[name].metadata()}
         raw = self.document["files"][name]
         details = {key: raw[key] for key in ("sha256", "size", "sources")}
-        entry = {"uri": name, **details, "inlined_in_prompt": _is_inlined_in_prompt(name, raw)}
+        entry = {"uri": name, **details, "inlined_in_prompt": is_inlined_in_prompt(name, raw)}
         if selector := self._uri_to_selector.get(name):
             entry["selector"] = selector
         return entry
@@ -1423,7 +1423,8 @@ class ResourceView:
                 if width < len(query.needle):
                     return page(base + pos)
                 resource = self.contents[uri]
-                assert isinstance(resource, _SnapshotResource)
+                if not isinstance(resource, _SnapshotResource):
+                    raise TypeError(f"Expected snapshot resource for {uri!r}")
                 _prune_block_cache(block_cache, pos)
                 raw = resource.read_cached(pos, pos + width, block_cache)
                 scanned += width
@@ -1885,6 +1886,7 @@ async def probe(configuration: dict, stderr: Path, *, stop_requested=None, remai
                 async with anyio.create_task_group() as group:
                     if stop_requested is not None:
                         group.start_soon(_cancel_probe_on_stop, group.cancel_scope, stopped, remaining)
+                    names: list[str] = []
                     async with (
                         stdio_client(StdioServerParameters(**configuration), errlog=errors) as (reader, writer),
                         ClientSession(reader, writer, read_timeout_seconds=5) as session,
@@ -2077,7 +2079,7 @@ def verify_reads(scope: dict, audit: bytes, *, delivered_output_digests: frozens
     Inline instructions, context and SKILL.md are already in the sealed prompt.
     """
     files = scope['files']
-    required = {uri: details for uri, details in files.items() if not _is_inlined_in_prompt(uri, details)}
+    required = {uri: details for uri, details in files.items() if not is_inlined_in_prompt(uri, details)}
     ranges = {uri: [] for uri in required}
     scope_digest = None
     if "run_id" in scope:

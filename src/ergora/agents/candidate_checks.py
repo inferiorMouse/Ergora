@@ -52,7 +52,8 @@ async def _status(adapter: FileAdapter, envelope: dict, admission: dict) -> dict
                 require(receipt is None, 'Candidate check receipt cannot coexist with unknown fixed process outcomes')
                 result.update(status='unknown', cleanup_confirmed=None, outer_cleanup_confirmed=True)
     if receipt is not None:
-        assert owner is not None
+        if owner is None:
+            raise RuntimeError("Candidate check receipt requires an owning run")
         require(owner.read_published_terminal() == receipt, 'Candidate check original terminal changed during readback')
         report = fixed_checks.validate_receipt(adapter, envelope, receipt)
         result.update(status=receipt['state'].lower(), cleanup_confirmed=None if not_started else True,
@@ -168,8 +169,8 @@ async def _observe(adapter: FileAdapter, payload: dict, task_id: str, admission:
         owner = CandidateCheckJob(request, Path(admission['control_home']), envelope) if envelope is not None else None
         with candidate_check_gate(fence):
             if terminal.exists():
-                require(owner is not None, 'Candidate check terminal is missing its original request')
-                assert owner is not None
+                if owner is None:
+                    raise ValueError('Candidate check terminal is missing its original request')
                 owner.read_published_terminal()
             else:
                 # The scope gate covers only the last publication check and fence.

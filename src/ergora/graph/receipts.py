@@ -286,7 +286,8 @@ class CampaignFiles:
                 run_id = intent.get('run_id') if isinstance(intent, dict) else None
                 if not uuid_text(run_id):
                     raise ValueError('Saved original acceptance attempt has no valid Run ID')
-            assert isinstance(run_id, str)
+            if not isinstance(run_id, str):
+                raise ValueError('Saved original acceptance attempt has no valid Run ID')
             validate_acceptance_command(opening, identity(start_attempt), run_id, command)
             if command['attempt']['update_id'] != ACCEPTANCE_UPDATE_PREFIX + command_id:
                 raise ValueError('Saved original acceptance attempt names another command_id')
@@ -322,7 +323,8 @@ class CampaignFiles:
                 run_id = intent.get('run_id') if isinstance(intent, dict) else None
                 if not uuid_text(run_id):
                     raise ValueError('Saved original claim attempt has no valid Run ID')
-            assert isinstance(run_id, str)
+            if not isinstance(run_id, str):
+                raise ValueError('Saved original claim attempt has no valid Run ID')
             validate_claim_command(opening, identity(start_attempt), run_id, command)
             if command['attempt']['update_id'] != CLAIM_UPDATE_PREFIX + command_id:
                 raise ValueError('Saved original claim attempt names another command_id')

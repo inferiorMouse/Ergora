@@ -318,7 +318,8 @@ def _observe_validation(state: State, project_id: str, document: dict, packet: d
         try:
             selector = selection.get("finding")
             _finding_selector(selector)
-            assert isinstance(selector, dict)
+            if not isinstance(selector, dict):
+                raise RuntimeError("Validated finding selector must be a mapping")
             observation["finding"] = selector
             branch = next((branch for branch in document["branches"] if branch["instance"] == selector["instance"]), None)
             if branch is None or branch["run_id"] != selector["run_id"] or not branch["completed"]:
@@ -351,7 +352,8 @@ def _observe_validation(state: State, project_id: str, document: dict, packet: d
             errors.append(str(error))
         if errors:
             raise ValueError("\n".join(errors))
-        assert isinstance(selector, dict) and target is not None and observed is not None
+        if not isinstance(selector, dict) or target is None or observed is None:
+            raise RuntimeError("Validated finding selection requires selector, target, and observation")
         if run_id == selector["run_id"]:
             raise ValueError("Finding validation requires a distinct original run")
         reviewer = _review_leaf(document["manifest"]["composition"], selector["instance"], packet)

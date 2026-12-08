@@ -862,7 +862,8 @@ class TuiSession:
             return CommandResult(output=error, status="error", data={"goal": self.goal_state.to_dict()})
         self.goal_state = candidate
         self.mode = "goal_lock"
-        assert self.goal_state.active is not None
+        if self.goal_state.active is None:
+            raise RuntimeError("Resumed goal state is missing an active contract")
         return CommandResult(
             output=f"Goal Lock resumed (rev.{self.goal_state.active.contract_revision}, supervisor={self.supervisor_session_id}).",
             data={"goal": self.goal_state.to_dict()},

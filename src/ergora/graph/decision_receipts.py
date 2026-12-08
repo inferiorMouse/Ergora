@@ -339,7 +339,8 @@ def validate_acceptance_command(
         observed_receipts=observed_receipts,
         authenticated_actor=authenticated_actor,
     )
-    assert isinstance(decision, dict)
+    if not isinstance(decision, dict):
+        raise RuntimeError("Validated acceptance decision must be a mapping")
     if identity(intent) != identity(acceptance_intent(opening, start_attempt_sha256, run_id, decision)):
         raise ValueError('Campaign acceptance intent does not bind the original opening, Run and decision')
     update_id = attempt.get('update_id')

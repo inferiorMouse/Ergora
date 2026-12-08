@@ -465,7 +465,8 @@ class CodexPeerRuntime:
             if hasattr(os, "getpgid"):
                 with contextlib.suppress(OSError):
                     pgid = os.getpgid(proc.pid)
-            assert proc.stdin is not None
+            if proc.stdin is None:
+                raise RuntimeError("Worker subprocess stdin pipe unavailable")
             try:
                 proc.stdin.write(prompt_bytes)
                 proc.stdin.close()
@@ -505,7 +506,8 @@ class CodexPeerRuntime:
         timed_out = False
         eof = False
         last_activity = time.monotonic()
-        assert proc.stdout is not None
+        if proc.stdout is None:
+            raise RuntimeError("Worker subprocess stdout pipe unavailable")
         selector = selectors.DefaultSelector()
         selector.register(proc.stdout, selectors.EVENT_READ)
         try:
@@ -543,7 +545,8 @@ class CodexPeerRuntime:
         scratch_info: tuple[Path, int, str],
     ) -> None:
         scratch_dir, scratch_dir_fd, result_name = scratch_info
-        assert proc.stdout is not None
+        if proc.stdout is None:
+            raise RuntimeError("Worker subprocess stdout pipe unavailable")
         try:
             output_buf, truncated, timed_out = self._drain_worker(record, proc)
             stop_ok = True

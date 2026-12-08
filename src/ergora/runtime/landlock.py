@@ -19,7 +19,7 @@ import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any
 
 ISOLATION_MODES: tuple[str, ...] = (
     "off",
@@ -104,15 +104,15 @@ _DEFAULT_RELAXED_TEMP_PATHS: tuple[str, ...] = (
 
 
 class _RulesetAttr(ctypes.Structure):
-    _fields_: ClassVar[Sequence[tuple[str, Any]]] = [("handled_access_fs", ctypes.c_uint64)]
+    _fields_ = (("handled_access_fs", ctypes.c_uint64),)
 
 
 class _PathBeneathAttr(ctypes.Structure):
     _pack_ = 1
-    _fields_: ClassVar[Sequence[tuple[str, Any]]] = [
+    _fields_ = (
         ("allowed_access", ctypes.c_uint64),
         ("parent_fd", ctypes.c_int32),
-    ]
+    )
 
 
 @dataclass(frozen=True)

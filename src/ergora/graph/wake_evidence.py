@@ -85,7 +85,8 @@ def assignment_intent(opening, run_id, waiting=None):
     assignment = opening['plan']['assignment']
     if training_assignment_task(opening) is not None:
         waiting = require_training_assignment_wait(opening, opening.get('training_wait'))
-    assert waiting is not None
+    if waiting is None:
+        raise RuntimeError("Wake evidence requires a resolved waiting receipt")
     source = {'waiting_task_id': assignment['waiting_task_id'], 'waiting_receipt_sha256': identity(waiting)}
     scope = {'opening_sha256': identity(opening), 'workflow_id': opening['workflow_id'], 'run_id': run_id,
              'task_id': assignment['next_task']['task_id'], 'source': source,

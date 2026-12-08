@@ -283,7 +283,8 @@ class A2AClient:
     def _ensure_endpoint(self) -> str:
         if self._endpoint_url is None:
             self.discover_agent_card()
-        assert self._endpoint_url is not None
+        if self._endpoint_url is None:
+            raise RuntimeError("A2A endpoint URL unavailable after agent card discovery")
         return self._endpoint_url
 
     def _rpc(self, method: str, params: dict[str, Any]) -> Any:

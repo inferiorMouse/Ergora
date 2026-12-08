@@ -263,7 +263,8 @@ def run_owned_guard(pool, origin, argv, cwd, env, *, device_uuids, source_refs, 
         deadline = _deadline(origin)
         _wire(parent, deadline, value=_message(binding, 'BIND', 0, value))
         response = _wire(parent, deadline)
-        assert response is not None
+        if response is None:
+            raise EOFError("GPU guard channel closed before BIND response")
         if response.get('type') == 'LAUNCHER_REFUSED':
             refusal = _verify_message(response, binding, 'LAUNCHER_REFUSED', 0)
             _exact(refusal, {'reason'}, 'guard launcher refusal')
@@ -344,7 +345,8 @@ def run_owned_guard(pool, origin, argv, cwd, env, *, device_uuids, source_refs, 
                 result = resources._decode(resources._read(proof))['process_result']
         except (OSError, ValueError, EOFError) as error:
             channel_error = channel_error or type(error).__name__
-    assert process is not None
+    if process is None:
+        raise RuntimeError("GPU guard subprocess was not initialized")
     return {'guard_identity': guardian, 'guard_returncode': process.returncode, 'request_id': request['request_id'] if request else None,
             'process_result': result, 'resource': resource, 'owner_channel_error': channel_error}
 
@@ -362,7 +364,8 @@ def _guard(connection, pool):
     signal.signal(signal.SIGTERM, cancel)
     guardian = processes.identity(os.getpid())
     message = _wire(connection, time.monotonic() + 1.0)
-    assert message is not None
+    if message is None:
+        raise EOFError("GPU guard channel closed before initial BIND message")
     value = _verify_input(message.get('body'))
     binding = _bindings(value, guardian)
     _verify_message(message, binding, 'BIND', 0)
@@ -429,7 +432,8 @@ def _guard(connection, pool):
 
         def read_submission(kinds, *, cleanup=False):
             message = _wire(connection, _deadline(origin, cleanup=cleanup))
-            assert message is not None
+            if message is None:
+                raise EOFError("GPU guard channel closed while awaiting submission message")
             kind = message.get('type')
             if kind not in kinds:
                 raise ValueError('Unexpected original resource submission progress')

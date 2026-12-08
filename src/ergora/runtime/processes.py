@@ -680,7 +680,8 @@ def run(argv: list[str], cwd: Path, output: Path, timeout: float | None, stdin: 
         payload_exec_at = time.monotonic_ns()
         with suppress(AttributeError, OSError):
             payload_exec_boottime = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
-        assert on_start is not None
+        if on_start is None:
+            raise RuntimeError("Payload start callback is required")
         on_start(model)
 
     with ((output / "stdout.txt").open("w", encoding="utf-8") as stdout,
@@ -721,7 +722,8 @@ def run(argv: list[str], cwd: Path, output: Path, timeout: float | None, stdin: 
                 if tailer is not None:
                     _notify_observer(stream_observer, "on_launch")
                 if on_start is not None and payload_executable is None:
-                    assert model is not None
+                    if model is None:
+                        raise RuntimeError("Process start model is required")
                     on_start(model)
                 try:
                     if stdio_exchange is not None:

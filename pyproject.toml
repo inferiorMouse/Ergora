@@ -65,10 +65,13 @@ extend-exclude = ["src/ergora/data", ".ergora", "build", "dist"]
 # (10 / 6 / 12 / 5) except max-statements = 100 to prevent micro-function over-splitting.
 select = [
   "E", "F", "B", "I", "UP", "SIM", "RUF",
-  "S102", "S105", "S106", "S107", "S110", "S301", "S324", "S501", "S506", "S602",
+  "S101", "S102", "S105", "S106", "S107", "S110", "S301", "S324", "S501", "S506", "S602",
   "PLR0124", "PLR0133", "PLR0206", "PLR1711", "PLR1714", "PLR1733", "PLR1736", "PLR5501",
 ]
 ignore = ["E501", "RUF001", "RUF002", "RUF003"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S101"]
 
 [tool.ruff.lint.pylint]
 max-statements = 100

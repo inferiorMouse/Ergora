@@ -42,7 +42,8 @@ class CodexRecipient:
 
     def _first_slot(self, state, gate, held):
         selected = recipient_task(self.opening)
-        assert selected is not None
+        if selected is None:
+            raise RuntimeError("Campaign opening has no recipient task")
         first = selected['recipient']
         while True:
             gate.require_open()
@@ -110,7 +111,8 @@ class CodexRecipient:
         current, current_start, result = files.load()
         if current != opening or current_start != start:
             raise ValueError('Original Campaign and start attempt changed before recipient delivery')
-        assert task is not None
+        if task is None:
+            raise RuntimeError("Recipient delivery requires a resolved task")
         recipient = task['recipient']
         state = State(files.home)
         selection = (state, files.project, recipient['session_id'], recipient['parent_run_id'], recipient['intent_id'])
@@ -216,7 +218,8 @@ class CodexRecipient:
         if original['dispatch'] != 'unrecorded':
             return await asyncio.to_thread(self._deliver, intent)
         selected = assignment_claim(opening, intent, original['run_id'])
-        assert selected is not None
+        if selected is None:
+            raise RuntimeError("Campaign opening lacks matching assignment claim")
         command_id, claim = selected
         if self.claim_assignment is None:
             raise ValueError('Campaign assignment requires its trusted claim entry')

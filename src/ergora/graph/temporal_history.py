@@ -297,7 +297,8 @@ async def read_task_history(client, handle, opening, commands, *, start_attempt=
     acted_on_notice = None
     screen_notice_selected = screen_owner_notice_task(task)
     if screen_notice_selected and activity_events:
-        assert grant is not None
+        if grant is None:
+            raise RuntimeError("Screen owner notice activity requires a workflow grant")
         schedule = activity_events[0]
         schedule_ns = _history_timestamp_ns(schedule)
         if schedule_ns is None or schedule_ns >= grant['deadline_at'] * 1_000_000_000:
@@ -342,7 +343,8 @@ async def read_task_history(client, handle, opening, commands, *, start_attempt=
                 if readback_terminal is not None:
                     raise FollowupHistoryConflict(error, readback_terminal) from error
                 raise error
-            assert screen_signal is not None
+            if screen_signal is None:
+                raise RuntimeError("Verified screen owner notice requires a screen signal event")
             completion['original_trigger'] = {'kind': 'screen_owner_notice', 'signal_event_id': screen_signal[0].event_id,
                                               'check_completed_event_id': screen_checks[-1].event_id}
     for update_id, entry in entries.items():
@@ -423,9 +425,11 @@ async def read_task_history(client, handle, opening, commands, *, start_attempt=
             wake = await _read_recipient_history(converter, wake_events, opening, intent, ready,
                                                  check_pending=check_pending_wake)
             if not update_wake:
-                assert completion is not None
+                if completion is None:
+                    raise RuntimeError("Non-update wake evidence requires a completion record")
                 if fixed_receipt and 'recovery_history' in completion:
-                    assert wait_entry is not None
+                    if wait_entry is None:
+                        raise RuntimeError("Recovery history fixed receipt requires a wait entry")
                     wake.update(waiting_accepted_event_id=wait_entry['accepted_event_id'],
                                 waiting_completed_event_id=wait_entry['completed_event_id'])
                 completion['recipient'] = wake

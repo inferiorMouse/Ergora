@@ -757,7 +757,8 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
     escaping = None
 
     def wall_remaining():
-        assert deadline is not None
+        if deadline is None:
+            raise RuntimeError("Run wall-clock deadline is not initialized")
         seconds = deadline - time.monotonic()
         return seconds if remaining is None else min(seconds, _parent_remaining(remaining))
 
@@ -857,7 +858,8 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
             receipt = {'binding': _process_start_binding(document, saved['request']), 'observation': start}
             document.update(process_start_receipt=receipt, process_start_sha256=agent_sources.sha(receipt))
         if mode in ("task-mcp", "workspace-task-mcp") and document["status"] == "succeeded":
-            assert native_audit is not None and scope is not None
+            if native_audit is None or scope is None:
+                raise RuntimeError("Succeeded task-mcp run requires native audit and frozen scope")
             document["task_mcp"]["native"] = task_mcp.verify_native(
                 native_audit, scope["sha256"], expected_tools=document["policy"]["capabilities"]["task_mcp"]["tools"])
         if document['status'] not in ('timed_out', 'cancelled') or (deadline is None and document['returncode'] is None):
@@ -1117,7 +1119,8 @@ def inspect_run(state: State, project_id: str, run_id: str, *, max_result_bytes:
         observed["input"] = {"available": False, **agent_sources.observation_failure(error)}
     try:
         contracts.validate(request, contracts.COMPOSITION_INPUT, "Original input request")
-        assert isinstance(request, dict)
+        if not isinstance(request, dict):
+            raise RuntimeError("Validated original input request must be a mapping")
         raw = agent_sources.artifact(storage / (run_id + ".protocol"), "prompt.txt", request["prompt_bytes"])
         digest = hashlib.sha256(raw).hexdigest()
         if (len(raw) != request["prompt_bytes"] or digest != request["prompt_sha256"]
@@ -1859,7 +1862,8 @@ def _continuation_parent(state, project_id, session_id, parent_run_id, ident, su
         if revocation_project is None:
             _validate_session_authority(state, context)
         else:
-            assert gate is not None
+            if gate is None:
+                raise RuntimeError("Campaign authority check requires a recipient gate")
             generation = context.get('authority_revision', context['project_revision'])
             if generation != gate.opening['plan']['assignment']['assignee']['generation']:
                 raise ValueError('Frozen Campaign expert generation differs from its native context')

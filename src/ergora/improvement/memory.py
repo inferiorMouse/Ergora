@@ -260,7 +260,8 @@ def record_lesson_card(state: State, project: str, card: dict, source: dict, *, 
     if card["repo_scope"]["project"] != project:
         raise ValueError("Lesson belongs to another project")
     terminal = parse_expiry(card["terminal_at"])
-    assert terminal is not None
+    if terminal is None:
+        raise RuntimeError("Lesson card terminal_at must parse to a timestamp")
     maximum = terminal + timedelta(days=30)
     expiry = min(maximum, parse_expiry(expires_at) or maximum)
     key = lesson_id(project, card)

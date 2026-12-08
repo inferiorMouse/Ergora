@@ -189,8 +189,8 @@ def _fixed_follow_up_binding(composition, selector, selection, max_prompt_bytes,
     branch = nodes[selection.branch]
     if any(leaf[name] != branch[name] for name in ('ref', 'role', 'backend_request')):
         raise ValueError('Fixed review follow-up reviewer differs from the original branch')
-    workflows._within(leaf['permissions'], branch['permissions'], selection.branch)
-    workflows._within(child['grant']['permissions'], composition['grant']['permissions'], selection.branch)
+    workflows.within(leaf['permissions'], branch['permissions'], selection.branch)
+    workflows.within(child['grant']['permissions'], composition['grant']['permissions'], selection.branch)
     if any(value > composition['grant']['limits'][name]
            for name, value in child['grant']['limits'].items()):
         raise ValueError('Fixed review follow-up exceeds an original graph grant limit')
@@ -641,7 +641,8 @@ class _GraphRun:
             raise ValueError('Workflow has no remaining result bytes')
         path = node['path']
         if self.packaging_selection is not None and path == self.packaging_selection['recipient']:
-            assert self.packaging_request is not None
+            if self.packaging_request is None:
+                raise RuntimeError("Packaging selection requires an original packaging request")
             source = self.packaging_request['authority']['original_requester']
             requester = next(attempt for attempt in self.receipt['leaves'] if attempt['run_id'] == source['run_id'])
             observed = runs.inspect_run(self.state, self.project['id'], requester['run_id'],
@@ -788,7 +789,8 @@ class _GraphRun:
                     or saved != {**self.reservation_witness(sequence, attempt), 'result': block}):
                 raise ValueError(f'Profile result block differs from its original attempt: {path}')
         else:
-            assert identity is not None
+            if identity is None:
+                raise RuntimeError(f"Profile attempt identity is required for {path}")
             block = {'state': result['state'], **identity}
             if self.recovery is not None:
                 sequence = next(index for index, leaf in enumerate(self.receipt['leaves'], 1) if leaf is attempt)
@@ -972,7 +974,8 @@ class _GraphRun:
     def check_route_checkpoint(self, recommendation):
         self.checkpoint_sha = _checked_checkpoint_sha(self.receipt, recommendation)
         if self.operator_decision is not None:
-            assert self.recovery is not None
+            if self.recovery is None:
+                raise RuntimeError("Operator decision requires recovery state")
             _check_operator_decision(self.operator_decision, self.checkpoint_sha, self.recovery['deadline_monotonic_ns'],
                                      self.receipt['timeout'], now_ns=time.monotonic_ns())
             selector = self.nodes[self.pause_before_route]
@@ -1018,7 +1021,8 @@ class _GraphRun:
             decision['branch'] = branch
             _decided_route(self.nodes[self.pause_before_route], self.receipt['route_checkpoint']['recommendation'],
                            decision, fixed_follow_up=self.receipt.get('fixed_follow_up'))
-        assert self.recovery is not None
+        if self.recovery is None:
+            raise RuntimeError("Route checkpoint decision requires recovery state")
         _check_operator_decision(decision, checkpoint_sha, self.recovery['deadline_monotonic_ns'], self.receipt['timeout'])
         self.publish_route_decision(decision)
         self.operator_decision = decision
@@ -2480,7 +2484,8 @@ def _read_fixed_follow_up(state, project, parent_receipt, parent_recovery, child
                                  for key in ('instance', 'run_id', 'input_digest', 'result_sha256', 'status')}
     if status != 'succeeded':
         return observation, None
-    assert isinstance(outputs, dict)
+    if not isinstance(outputs, dict):
+        raise RuntimeError("Succeeded fixed-check attempt requires mapping outputs")
     if (attempt is None or attempt['status'] != 'succeeded' or authority['fixed_check']['state'] != 'recorded_complete'
             or len(reads) != 1 or agent_sources.encode(outputs['proof']) != agent_sources.encode(reads[0].get('evidence'))):
         raise agent_sources.ArtifactIdentityError('Original follow-up Agent and fixed-check receipts are not corroborated')

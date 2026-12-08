@@ -4749,7 +4749,7 @@ def test_backfill_prepare_crossing_wall_budget_rejects_and_cleans_up(
     tick = [1000.0]
     slow_started = threading.Event()
     observed_fast_b: list[dict[str, Any]] = []
-    original_prepare = _dispatch.workflow_definitions._stage_manifest_input
+    original_prepare = _dispatch.workflow_definitions.stage_manifest_input
 
     def slow_prepare(manifest: dict[str, Any], path: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
         result = original_prepare(manifest, path, *args, **kwargs)
@@ -4772,7 +4772,7 @@ def test_backfill_prepare_crossing_wall_budget_rejects_and_cleans_up(
             observed_fast_b.append({"hard_timeout_seconds": req["hard_timeout_seconds"]})
         raise AssertionError(f"Unexpected leaf launch after wall deadline crossed: {short}")
 
-    monkeypatch.setattr(_dispatch.workflow_definitions, "_stage_manifest_input", slow_prepare)
+    monkeypatch.setattr(_dispatch.workflow_definitions, "stage_manifest_input", slow_prepare)
     result = engine.start_run(
         state,
         raw_config={
@@ -4817,7 +4817,7 @@ def test_backfill_prepare_clamps_hard_timeout_to_live_remaining(
     slow_started = threading.Event()
     fast_b_launched = threading.Event()
     observed_timeouts: list[tuple[float, int | None]] = []
-    original_prepare = _dispatch.workflow_definitions._stage_manifest_input
+    original_prepare = _dispatch.workflow_definitions.stage_manifest_input
 
     def prepare_consuming_4s(manifest: dict[str, Any], path: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
         result = original_prepare(manifest, path, *args, **kwargs)
@@ -4843,7 +4843,7 @@ def test_backfill_prepare_clamps_hard_timeout_to_live_remaining(
                 return {"status": "cancelled", "error": "stopped after the original sibling timed out"}
         return {"status": "succeeded", "result": {"summary": f"{short} ok", "verdict": "approve"}}
 
-    monkeypatch.setattr(_dispatch.workflow_definitions, "_stage_manifest_input", prepare_consuming_4s)
+    monkeypatch.setattr(_dispatch.workflow_definitions, "stage_manifest_input", prepare_consuming_4s)
     result = engine.start_run(
         state,
         raw_config={
@@ -5023,7 +5023,7 @@ def test_prepare_phase2_exception_cleans_up_staged_input_dirs(
     run_dir, run = _store.load_run_state(state, init_run["run_id"])
     ctx = _types.ExecContext(state, run_dir)
     initial_leaves = [leaf for leaf in run["leaves"] if leaf["short_path"] in ("fast-a", "slow-c")]
-    original_prepare = _dispatch.workflow_definitions._stage_manifest_input
+    original_prepare = _dispatch.workflow_definitions.stage_manifest_input
     call_count = [0]
 
     def fail_on_second(manifest: dict[str, Any], path: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -5032,7 +5032,7 @@ def test_prepare_phase2_exception_cleans_up_staged_input_dirs(
             return original_prepare(manifest, path, *args, **kwargs)
         raise OSError("Simulated Phase-2 disk error")
 
-    monkeypatch.setattr(_dispatch.workflow_definitions, "_stage_manifest_input", fail_on_second)
+    monkeypatch.setattr(_dispatch.workflow_definitions, "stage_manifest_input", fail_on_second)
     with pytest.raises(OSError, match="Simulated Phase-2 disk error"):
         _dispatch.prepare_tickets_locked(ctx, run, initial_leaves, verify_leaves=_scheduler.verify_dispatch_leaves)
 

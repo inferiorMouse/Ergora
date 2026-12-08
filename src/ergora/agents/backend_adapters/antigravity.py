@@ -642,7 +642,8 @@ def _register_task_mcp(
     for budget in budgets:
         _require_real_directory(check_input_path(budget, scope.parent), "query budget")
     config = home / ".gemini/config"
-    assert server is not None
+    if server is None:
+        raise RuntimeError("Task MCP server configuration is required")
     registration = {**server, "enabledTools": task_tools,
                     "tools": {tool: {"eager": True} for tool in task_tools}, "timeoutSeconds": 10}
     if budgets:

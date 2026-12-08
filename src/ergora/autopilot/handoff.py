@@ -943,7 +943,8 @@ def _verify_owner_dependencies(
     run = verify_ctx.run
     original = originals[leaf["path"]]
     envelope = original.envelope
-    assert envelope is not None
+    if envelope is None:
+        raise RuntimeError("Verified handoff leaf requires an original envelope")
     paths = [path for path in manifest_leaf["depends_on"] if path not in verify_ctx.skipped_paths]
     if leaf.get("depends_on") != paths:
         raise ValueError(f"Leaf {leaf['path']} dependencies differ from the ordered frozen graph")
