@@ -1052,6 +1052,29 @@ def _matches_recorded_producer_state(item: dict[str, Any], nstate: dict[str, Any
     return all(checks)
 
 
+def _verify_materialized_repo_members(view: dict[str, Any]) -> None:
+    root = Path(view["root"])
+    files = view.get("files")
+    if not isinstance(files, dict):
+        raise ValueError("Workspace repository view file inventory is malformed")
+    for rel_path, entry in files.items():
+        if not isinstance(rel_path, str) or not isinstance(entry, dict):
+            raise ValueError("Workspace repository view member entry is malformed")
+        size = entry.get("size")
+        digest = entry.get("sha256")
+        if type(size) is not int or size < 0 or not isinstance(digest, str):
+            raise ValueError("Workspace repository view member metadata is malformed")
+        try:
+            with VerifiedBlockFile(
+                root, rel_path, sealed_readonly=True, owner="Workspace repository view member",
+            ).open(size) as stream:
+                actual = stream.scan(lambda _digest: None)
+        except FileNotFoundError as error:
+            raise ValueError(f"Workspace repository view member {rel_path} is missing") from error
+        if actual != digest:
+            raise ValueError(f"Workspace repository view member {rel_path} differs from its original capture")
+
+
 def _verify_workspace_repo_ref(
     directory: Path,
     ws_receipt: dict[str, Any],
@@ -1079,6 +1102,7 @@ def _verify_workspace_repo_ref(
         raise ValueError("Workspace repository view differs from its original capture")
     if verify:
         task_mcp.verify_repo_materialization(view)
+        _verify_materialized_repo_members(view)
     return view
 
 
@@ -1546,6 +1570,8 @@ def _bind_manifest_leaf(leaf: dict[str, Any], agents: dict[str, dict[str, Any]],
         raise ValueError(f"Autopilot run {run_id} leaf {leaf['path']} differs from frozen manifest instance")
     if instance["kind"] == "agent":
         perms = instance.get("permissions") or {}
+        if "permissions" in leaf and leaf.get("permissions") != perms:
+            raise ValueError(f"Autopilot run {run_id} leaf {leaf['path']} permissions differ from frozen manifest")
         frozen_readonly = not (perms.get("write") or perms.get("shell") or perms.get("network"))
         if not frozen_readonly and leaf.get("readonly_safe") is True:
             raise ValueError(f"Autopilot run {run_id} leaf {leaf['path']} readonly_safe differs from frozen manifest")

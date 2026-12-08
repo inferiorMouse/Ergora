@@ -2176,6 +2176,8 @@ def _verify_pending_projection(
             raise ValueError("Uncommitted Autopilot reservation differs from its original input order")
         input_seq = int(sequence[1])
         _mark_reserved_leaf(expected, leaf, attempt, attempt["task_sha256"])
+        if "last_input_dir" not in pending.snapshot.get("node_states", {}).get(leaf["path"], {}):
+            expected["node_states"][leaf["path"]].pop("last_input_dir", None)
     expected["input_seq"] = input_seq
     _store.set_in_flight_leaves(expected, _merge_in_flight_entries(run, pending.attempts))
     if any(

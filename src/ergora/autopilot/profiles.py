@@ -309,11 +309,11 @@ def _workflow_defaults(kind: str) -> dict[str, int | None]:
                 "inactivity_timeout_seconds": DEFAULT_INACTIVITY_TIMEOUT_SECONDS}
     if kind == "optimization-loop":
         return {"wall_seconds": 14_400, "max_rounds": 12,
-                "leaf_timeout_seconds": 3600,
+                "leaf_timeout_seconds": 4200,
                 "inactivity_timeout_seconds": DEFAULT_INACTIVITY_TIMEOUT_SECONDS}
     if kind == "workspace-loop":
         return {"wall_seconds": 7_200, "max_rounds": 6,
-                "leaf_timeout_seconds": 1800,
+                "leaf_timeout_seconds": 2400,
                 "inactivity_timeout_seconds": DEFAULT_INACTIVITY_TIMEOUT_SECONDS}
     if kind == "specialist-fanout":
         return {"wall_seconds": SPECIALIST_DEFAULT_WALL_SECONDS, "max_rounds": DEFAULT_MAX_ROUNDS,

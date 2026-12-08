@@ -977,11 +977,11 @@ def test_workspace_loop_default_leaf_timeout_is_resolved_and_rendered(tmp_path: 
         options=engine.StartOptions(auto_advance=False),
     )
     resolved = run["admission"]["resolved_timeouts"]["root/develop"]
-    assert resolved["leaf_timeout_seconds"]["value"] == 1800
+    assert resolved["leaf_timeout_seconds"]["value"] == 2400
     assert resolved["leaf_timeout_seconds"]["source"] == "workflow_defaults['root'].leaf_timeout_seconds"
     develop_leaf = next(item for item in run["leaves"] if item["path"] == "root/develop")
     built = _dispatch.build_leaf_task(run, develop_leaf)
-    assert "- Execution Budget: round=1/6, leaf_timeout_seconds=1800, inactivity_timeout_seconds=1200" in built.content.decode("utf-8")
+    assert "- Execution Budget: round=1/6, leaf_timeout_seconds=2400, inactivity_timeout_seconds=1200" in built.content.decode("utf-8")
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Frozen repository views require Linux")
@@ -1580,8 +1580,9 @@ def test_stage2_workspace_retry_failed_preserves_wip_and_completed_writer(tmp_pa
     )
     assert failed_a["status"] == "failed"
     assert failed_a["node_states"]["root/develop"]["timeout_reason"] == "leaf_timeout"
-    assert f"advance {failed_a['run_id']} --retry-failed" in autopilot_cli.format_run_human(failed_a)
+    assert f"advance {failed_a['run_id']} --retry-failed" not in autopilot_cli.format_run_human(failed_a, state=state_a)
     _record_native_failure(state_a, failed_a, "root/develop", "timed_out")
+    assert f"advance {failed_a['run_id']} --retry-failed" in autopilot_cli.format_run_human(failed_a, state=state_a)
 
     # P1 #1: Contended workspace lock during retry fails closed without destroying retryability.
     with _workspace.workspace_lock(repo_a), pytest.raises(BlockingIOError):
@@ -1599,8 +1600,22 @@ def test_stage2_workspace_retry_failed_preserves_wip_and_completed_writer(tmp_pa
     shutil.rmtree(repo_a)
     backup_a.rename(repo_a)
 
+    # Malformed last_input_dir must fail closed rather than falling back to directory scan.
+    run_dir_a = _store.run_dir(state_a, failed_a["run_id"])
+    _, state_doc_a = _store.load_run_state(state_a, failed_a["run_id"])
+    orig_input_dir_a = state_doc_a["node_states"]["root/develop"]["last_input_dir"]
+    state_doc_a["node_states"]["root/develop"]["last_input_dir"] = ""
+    with _store.state_lock(run_dir_a):
+        _store.save_run_state(run_dir_a, state_doc_a)
+    with pytest.raises(ValueError, match="malformed"):
+        engine.retry_failed_run(state_a, failed_a["run_id"], leaf_runner=writer_timeout_once)
+    # Pre-R13 node missing last_input_dir still verifies original bound input and retries cleanly.
+    state_doc_a["node_states"]["root/develop"].pop("last_input_dir", None)
+    with _store.state_lock(run_dir_a):
+        _store.save_run_state(run_dir_a, state_doc_a)
+
     resumed_a = engine.retry_failed_run(state_a, failed_a["run_id"], leaf_runner=writer_timeout_once)
-    assert resumed_a["status"] == "completed" and resumed_a["round"] == 1
+    assert orig_input_dir_a and resumed_a["status"] == "completed" and resumed_a["round"] == 1
     assert calls_a == {"root/develop": 2, "root/review": 1}
     assert seen_retry_task and "- Retry Context:" in seen_retry_task[0] and "leaf_timeout" in seen_retry_task[0]
     assert resumed_a["feedback_notes"] == []
@@ -1670,9 +1685,62 @@ def test_stage2_workspace_retry_failed_preserves_wip_and_completed_writer(tmp_pa
     repo_meta_b.write_bytes(orig_repo_meta)
     repo_meta_b.chmod(0o400)
 
+    # Codex R13 P1 #2: Damaging a materialized repo/ member file must also block retry preflight before mutating state.
+    repo_root_b = run_dir_b / "artifacts" / "workspace-repo" / repo_ref["commit"]
+    member_b = repo_root_b / "clean_fix.py"
+    orig_member = member_b.read_bytes()
+    repo_root_b.chmod(0o700)
+    member_b.chmod(0o600)
+    member_b.write_bytes(b"TAMPERED = True\n")
+    member_b.chmod(0o400)
+    repo_root_b.chmod(0o500)
+    with pytest.raises(ValueError, match="member"):
+        engine.retry_failed_run(state_b, failed_b["run_id"], leaf_runner=reviewer_timeout_once)
+    assert engine.inspect_run(state_b, failed_b["run_id"])["node_states"]["root/review"]["last_run_id"] == failed_b["node_states"]["root/review"]["last_run_id"]
+    repo_root_b.chmod(0o700)
+    member_b.chmod(0o600)
+    member_b.write_bytes(orig_member)
+    member_b.chmod(0o400)
+    repo_root_b.chmod(0o500)
+
+    # Self-Audit P1-4: Tampering cached leaf["permissions"] in run state must be rejected by bind_frozen_review_requirements.
+    tampered_run = json.loads(json.dumps(failed_b))
+    tampered_run["leaves"][1]["permissions"] = {"read": ["workspace"], "write": ["workspace"], "shell": True, "network": []}
+    with pytest.raises(ValueError, match="permissions"):
+        _store.bind_frozen_review_requirements(run_dir_b, tampered_run)
+
     resumed_b = engine.retry_failed_run(state_b, failed_b["run_id"], leaf_runner=reviewer_timeout_once)
     assert resumed_b["status"] == "completed" and resumed_b["round"] == 1
     assert calls_b == {"root/develop": 1, "root/review": 2}
+
+
+def test_capture_round_evidence_full_8mib_budget_with_max_repo_skip_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Self-Audit P1-3: Freezing repo_view before reserving header bytes prevents 8 MiB overflow when skipped reason is near 256 chars.
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    run_dir = tmp_path / "run"
+    (run_dir / "artifacts").mkdir(parents=True)
+    drop_dir, drop_ident = _workspace.create_round_evidence_dir(run_dir, 1, "a" * 32)
+    payload = b"x" * _workspace.MAX_SINGLE_EVIDENCE_BYTES
+    for idx in range(9):
+        (drop_dir / f"ev-{idx:02d}.log").write_bytes(payload)
+    skip_msg = ("skipped: " + '\\"' * 64 + "z" * 200)[:256]
+    monkeypatch.setattr(_workspace, "_freeze_workspace_repo_view", lambda *a, **k: (None, skip_msg))
+    req = _workspace.CaptureRequest(
+        round_num=1,
+        instance="root/develop",
+        agent_run_id="a" * 32,
+        baseline_head=_workspace.git_head(repo),
+        round_start_head=_workspace.git_head(repo),
+        evidence_drop_dir=drop_dir,
+        expected_identity=_workspace.workspace_identity(repo),
+        expected_drop_identity=drop_ident,
+    )
+    receipt, artifact = _workspace.capture_round_evidence(run_dir, repo, req)
+    assert receipt["workspace_repo_view_skipped"] == skip_msg
+    assert artifact["size"] <= _workspace.MAX_WORKSPACE_ARTIFACT_BYTES
 
 
 def test_portable_windows_repo_helper_guards_and_reparse_classification(
@@ -1707,6 +1775,39 @@ def test_portable_windows_repo_helper_guards_and_reparse_classification(
             st_file_attributes = fake_reparse_flag
 
         assert _workspace._is_reparse_or_link_stat(_FakeJunctionStat()) is True  # type: ignore[arg-type]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX dir_fd metadata publication requires POSIX")
+def test_write_exclusive_meta_fd_fsyncs_parent_before_unlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    real_link, real_fsync, real_unlink = os.link, os.fsync, os.unlink
+    repo_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        def tracked_link(*args: Any, **kwargs: Any) -> None:
+            events.append("link")
+            real_link(*args, **kwargs)
+
+        def tracked_fsync(fd: int) -> None:
+            if fd == repo_fd:
+                events.append("fsync_dir")
+            real_fsync(fd)
+
+        def tracked_unlink(*args: Any, **kwargs: Any) -> None:
+            events.append("unlink")
+            real_unlink(*args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "link", tracked_link)
+            mp.setattr(os, "fsync", tracked_fsync)
+            mp.setattr(os, "unlink", tracked_unlink)
+            _workspace._write_exclusive_meta_fd(repo_fd, "commit.json", b'{"ok":true}\n')
+    finally:
+        os.close(repo_fd)
+    assert events == ["link", "fsync_dir", "unlink"]
+    assert (tmp_path / "commit.json").read_bytes() == b'{"ok":true}\n'
+
 
 
 

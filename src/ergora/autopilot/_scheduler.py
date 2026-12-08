@@ -937,7 +937,13 @@ def _isolated_review_failure(run: dict, outcome: LeafOutcome) -> bool:
 
 
 class _RoundWindow:
-    def __init__(self, ctx: ExecContext, opening: dict):
+    def __init__(
+        self,
+        ctx: ExecContext,
+        opening: dict,
+        *,
+        preheld_ws: tuple[ExitStack, int | None] | None = None,
+    ):
         self.ctx = ctx
         self.run_id = opening["run_id"]
         self.plan, self.frame = _round_projection(opening)
@@ -946,8 +952,13 @@ class _RoundWindow:
         self.outcomes: dict[str, LeafOutcome] = {}
         self.rejection: _BackfillRejection | None = None
         self._workspace_locks: dict[str, ExitStack] = {}
+        self._preheld_ws: tuple[ExitStack, int | None] | None = preheld_ws
 
     def _release_workspace_locks(self) -> None:
+        if self._preheld_ws is not None:
+            stack, _ = self._preheld_ws
+            self._preheld_ws = None
+            stack.close()
         while self._workspace_locks:
             _, stack = self._workspace_locks.popitem()
             stack.close()
@@ -958,6 +969,10 @@ class _RoundWindow:
         ws_leaf = next((leaf for leaf in batch if _workspace.workspace_authorized(run["config"], leaf)), None)
         if ws_leaf is None:
             return None, None, None, None
+        if self._preheld_ws is not None:
+            ws_stack, lock_fd = self._preheld_ws
+            self._preheld_ws = None
+            return ws_leaf, ws_stack, lock_fd, None
         ws_stack = ExitStack()
         try:
             lock_fd = ws_stack.enter_context(
@@ -1015,6 +1030,26 @@ class _RoundWindow:
             for ticket in tickets
         ]
 
+    def _prepare_reserved_batch(
+        self,
+        run: dict[str, Any],
+        batch: list[dict[str, Any]],
+        ws_stack: ExitStack | None,
+    ) -> list[DispatchTicket]:
+        try:
+            if batch and self.started is not None and not self.frame.active:
+                run["execution_elapsed_seconds"] = round(run["execution_elapsed_seconds"] + self.elapsed(), 4)
+                _store.save_run_state(self.ctx.run_dir, run)
+                self.started = None
+            tickets, self.rejection = _prepare_batch_locked(self.ctx, run, batch, self.started)
+        except BaseException:
+            if ws_stack is not None:
+                ws_stack.close()
+            raise
+        if not tickets and ws_stack is not None:
+            ws_stack.close()
+        return tickets
+
     def reserve(self, ready):
         with _store.state_lock(self.ctx.run_dir):
             _, run = _store.load_run_state(self.ctx.state, self.run_id)
@@ -1034,14 +1069,8 @@ class _RoundWindow:
             ws_leaf, ws_stack, ws_lock_fd, lock_failure = self._acquire_workspace_lock(run, batch)
             if lock_failure is not None:
                 return lock_failure
-            if batch and self.started is not None and not self.frame.active:
-                run["execution_elapsed_seconds"] = round(run["execution_elapsed_seconds"] + self.elapsed(), 4)
-                _store.save_run_state(self.ctx.run_dir, run)
-                self.started = None
-            tickets, self.rejection = _prepare_batch_locked(self.ctx, run, batch, self.started)
+            tickets = self._prepare_reserved_batch(run, batch, ws_stack)
             if not tickets:
-                if ws_stack is not None:
-                    ws_stack.close()
                 signal = kernel.RoundControl("failed" if self.rejection else "paused")
                 return kernel.Reservation(effects=kernel.NodeEffects(control=signal))
             tickets = self._bind_workspace_lock(ws_leaf, ws_stack, ws_lock_fd, tickets)
@@ -1102,17 +1131,26 @@ def is_leaf_retry_eligible(run: dict[str, Any], leaf: dict[str, Any]) -> bool:
     )
 
 
-def _verify_retryable_workspace_access(run: dict[str, Any], retryable: list[dict[str, Any]]) -> None:
+def _verify_retryable_workspace_access(
+    run: dict[str, Any], retryable: list[dict[str, Any]],
+) -> tuple[ExitStack, int | None] | None:
     if not any(_workspace.workspace_authorized(run["config"], leaf) for leaf in retryable):
-        return
+        return None
     ws_dir = Path(run["config"]["workspace_dir"])
     expected_ident = (run.get("initial_context") or {}).get("workspace_identity")
     _workspace.verify_workspace_identity(ws_dir, expected_ident, check_git_root=True)
-    with _workspace.workspace_lock(ws_dir):
-        pass
+    ws_stack = ExitStack()
+    try:
+        lock_fd = ws_stack.enter_context(_workspace.workspace_lock(ws_dir))
+    except BaseException:
+        ws_stack.close()
+        raise
+    return ws_stack, lock_fd
 
 
-def _validate_retryable_run_locked(ctx: ExecContext, run: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def _validate_retryable_run_locked(
+    ctx: ExecContext, run: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], tuple[ExitStack, int | None] | None]:
     run_id = str(run["run_id"])
     if run["status"] != "failed":
         raise ValueError(f"Cannot retry failed leaves for run {run_id}: status is {run['status']!r}, expected 'failed'")
@@ -1133,8 +1171,8 @@ def _validate_retryable_run_locked(ctx: ExecContext, run: dict[str, Any]) -> tup
             completed.append(leaf)
     if not retryable:
         raise ValueError(f"Run {run_id} has no failed leaves eligible for retry")
-    _verify_retryable_workspace_access(run, retryable)
-    return retryable, completed
+    preheld_ws = _verify_retryable_workspace_access(run, retryable)
+    return retryable, completed, preheld_ws
 
 
 def _retry_attempt_binding(run: dict[str, Any], node: dict[str, Any]) -> tuple[Any, Any, Any, Any]:
@@ -1150,6 +1188,38 @@ def _retry_attempt_binding(run: dict[str, Any], node: dict[str, Any]) -> tuple[A
     return attempt, digest, input_dir, start_head
 
 
+def _locate_retry_input(ctx: ExecContext, attempt: Any, digest: str, input_dir: Any) -> dict[str, Any]:
+    candidates: list[Path] = []
+    inputs_root = (ctx.run_dir / "inputs").resolve()
+    runs_root = (ctx.state.root / "runs").resolve()
+    if input_dir is not None:
+        if not isinstance(input_dir, str) or not input_dir:
+            raise ValueError("recorded input directory is malformed")
+        candidate = Path(input_dir)
+        resolved = candidate.resolve()
+        if not (resolved.is_relative_to(inputs_root) or resolved.is_relative_to(runs_root)):
+            raise ValueError("recorded input directory escapes run storage")
+        candidates.append(candidate)
+    else:
+        if isinstance(attempt, str) and attempt:
+            native_input = ctx.state.root / "runs" / f"{attempt}.input"
+            if native_input.is_dir() and not native_input.is_symlink():
+                candidates.append(native_input)
+        if inputs_root.is_dir():
+            candidates.extend(
+                sorted((p for p in inputs_root.iterdir() if p.is_dir() and not p.is_symlink()), reverse=True),
+            )
+    last_error: Exception | None = None
+    for candidate in candidates:
+        try:
+            return workflow_definitions.inspect_input(candidate, material=True, expected_digest=digest)
+        except (OSError, ValueError) as error:
+            last_error = error
+    if last_error is not None:
+        raise ValueError(f"prepared input for {attempt} could not be verified: {last_error}") from last_error
+    raise ValueError(f"prepared input directory for {attempt} is missing")
+
+
 def _verify_retry_target(ctx: ExecContext, run: dict, path: str) -> None:
     node = run["node_states"][path]
     attempt, digest, input_dir, _ = _retry_attempt_binding(run, node)
@@ -1161,21 +1231,17 @@ def _verify_retry_target(ctx: ExecContext, run: dict, path: str) -> None:
     if (not digest or record.get("input_digest") != digest or record.get("kind") != "composition-agent-run"
             or status not in ("failed", "timed_out")):
         raise ValueError(f"Cannot retry {path}: native attempt {attempt} lacks a matching terminal failure (status={status})")
-    if isinstance(input_dir, str) and input_dir:
-        try:
-            prepared = workflow_definitions.inspect_input(Path(input_dir), material=True, expected_digest=digest)
-        except (OSError, ValueError) as error:
-            raise ValueError(f"Cannot retry {path}: prepared input for {attempt} could not be verified: {error}") from error
-        leaf_obj = next((item for item in run["leaves"] if item["path"] == path), None)
-        envelope = prepared.get("leaf_envelope")
-        need_envelope = leaf_obj is not None and _agent_receipts.requires_leaf_envelope(run, leaf_obj)
-        if prepared.get("request", {}).get("instance") != path or (need_envelope and not isinstance(envelope, dict)):
-            raise ValueError(f"Cannot retry {path}: prepared input for {attempt} belongs to another run, leaf, or round")
-        if isinstance(envelope, dict) and (
-            envelope.get("parent_run_id") != run["run_id"]
-            or envelope.get("dispatch_round") != run["round"]
-        ):
-            raise ValueError(f"Cannot retry {path}: prepared input for {attempt} belongs to another run, leaf, or round")
+    leaf_obj = next((item for item in run["leaves"] if item["path"] == path), None)
+    if leaf_obj is None:
+        raise ValueError(f"Cannot retry {path}: leaf is not present in run")
+    try:
+        prepared = _locate_retry_input(ctx, attempt, digest, input_dir)
+        req = prepared.get("request", {})
+        if req.get("instance") != path or req.get("preview_sha256") != run["preview_sha256"]:
+            raise ValueError("prepared input belongs to another run or leaf")
+        _agent_receipts.read_bound_leaf_task(prepared, run, leaf_obj, run["round"], ctx.run_dir)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"Cannot retry {path}: {error}") from error
 
 
 def _verify_completed_workspace_leaf(ctx: ExecContext, run: dict[str, Any], leaf: dict[str, Any]) -> None:
@@ -1225,46 +1291,53 @@ def _build_workspace_retry_state(run: dict[str, Any], leaf: dict[str, Any], node
             "reason": reason,
             "previous_start_head": ref_head,
             "current_head": curr_head,
-            "head_changed": ref_head is not None and curr_head != ref_head,
+            "head_changed": curr_head != ref_head,
         },
     }
 
 
-def _prepare_retry_failed_locked(ctx: ExecContext, run_id: str) -> None:
-    with _store.state_lock(ctx.run_dir):
-        _, run = _store.load_run_state(ctx.state, run_id)
-        retryable, completed = _validate_retryable_run_locked(ctx, run)
-        for leaf in retryable:
-            _verify_retry_target(ctx, run, leaf["path"])
-        for leaf in completed:
-            if _store.live_runner_outcome(ctx, run, leaf["path"]) is None:
-                _receipts.verify_leaf(ctx.state, run, leaf, require_policy=True)
-            _verify_completed_workspace_leaf(ctx, run, leaf)
-        for leaf in retryable:
-            node = run["node_states"][leaf["path"]]
-            retry_state = _build_workspace_retry_state(run, leaf, node)
-            _store.reset_node_outcome(node)
-            node.pop("timeout_grant", None)
-            if retry_state is not None:
-                node.update(retry_state)
-        run["status"] = "running"
-        run["stop_reason"] = None
-        run["finished_at"] = None
-        _checkpoints.sync_cursor(run)
-        _store.save_run_state(ctx.run_dir, run)
-        _events.append_event(
-            ctx.run_dir,
-            "failed_leaves_retried",
-            {
-                "round": run["round"],
-                "retried_leaves": [leaf["path"] for leaf in retryable],
-                "preserved_completed_leaves": [
-                    {"node": leaf["path"], "agent_run_id": run["node_states"][leaf["path"]].get("last_run_id")}
-                    for leaf in completed
-                ],
-            },
-            on_event=ctx.on_event,
-        )
+def _prepare_retry_failed_locked(ctx: ExecContext, run_id: str) -> tuple[ExitStack, int | None] | None:
+    preheld_ws: tuple[ExitStack, int | None] | None = None
+    try:
+        with _store.state_lock(ctx.run_dir):
+            _, run = _store.load_run_state(ctx.state, run_id)
+            retryable, completed, preheld_ws = _validate_retryable_run_locked(ctx, run)
+            for leaf in retryable:
+                _verify_retry_target(ctx, run, leaf["path"])
+            for leaf in completed:
+                if _store.live_runner_outcome(ctx, run, leaf["path"]) is None:
+                    _receipts.verify_leaf(ctx.state, run, leaf, require_policy=True)
+                _verify_completed_workspace_leaf(ctx, run, leaf)
+            for leaf in retryable:
+                node = run["node_states"][leaf["path"]]
+                retry_state = _build_workspace_retry_state(run, leaf, node)
+                _store.reset_node_outcome(node)
+                node.pop("timeout_grant", None)
+                if retry_state is not None:
+                    node.update(retry_state)
+            run["status"] = "running"
+            run["stop_reason"] = None
+            run["finished_at"] = None
+            _checkpoints.sync_cursor(run)
+            _store.save_run_state(ctx.run_dir, run)
+            _events.append_event(
+                ctx.run_dir,
+                "failed_leaves_retried",
+                {
+                    "round": run["round"],
+                    "retried_leaves": [leaf["path"] for leaf in retryable],
+                    "preserved_completed_leaves": [
+                        {"node": leaf["path"], "agent_run_id": run["node_states"][leaf["path"]].get("last_run_id")}
+                        for leaf in completed
+                    ],
+                },
+                on_event=ctx.on_event,
+            )
+    except BaseException:
+        if preheld_ws is not None:
+            preheld_ws[0].close()
+        raise
+    return preheld_ws
 
 
 def drive_run(ctx: ExecContext, run_id: str, *, retry_failed: bool = False) -> dict[str, Any]:
@@ -1274,10 +1347,11 @@ def drive_run(ctx: ExecContext, run_id: str, *, retry_failed: bool = False) -> d
         advance_ctx.__enter__()
     except BlockingIOError as error:
         raise AdvanceInProgress(f"Autopilot run {run_id} is currently advancing in another process") from error
+    preheld_ws: tuple[ExitStack, int | None] | None = None
     try:
         try:
             if retry_failed:
-                _prepare_retry_failed_locked(ctx, run_id)
+                preheld_ws = _prepare_retry_failed_locked(ctx, run_id)
             observed = {}
             if (ctx.run_dir / "tool-grant.json").exists():
                 _, opening = _store.load_run_state(ctx.state, run_id)
@@ -1287,10 +1361,15 @@ def drive_run(ctx: ExecContext, run_id: str, *, retry_failed: bool = False) -> d
                 observed = {}
                 if opening["status"] != "running":
                     return opening
-                keep_going, latest = _RoundWindow(ctx, opening).execute()
+                window = _RoundWindow(ctx, opening, preheld_ws=preheld_ws)
+                preheld_ws = None
+                keep_going, latest = window.execute()
                 if not keep_going:
                     return latest
         finally:
+            if preheld_ws is not None:
+                preheld_ws[0].close()
+                preheld_ws = None
             advance_ctx.__exit__(None, None, None)
     finally:
         finalize_stopping_if_idle(ctx, run_id)

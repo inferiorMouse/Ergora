@@ -12,6 +12,7 @@ from typing import Any
 
 from ergora.autopilot import engine, handoff, profiles, supervisor
 from ergora.definitions.workflows import presets_by_id
+from ergora.evidence import agent_sources
 from ergora.storage.assets import parse_json, read_raw, write_atomic_text
 from ergora.storage.state import State, resolve_home
 
@@ -486,7 +487,30 @@ def _format_single_leaf_row(leaf: dict[str, Any], nstate: dict[str, Any]) -> tup
     return status, f"  - {label}: {' | '.join(parts)}"
 
 
-def _format_leaf_summary_lines(run: dict[str, Any]) -> list[str]:
+def _node_has_retry_hint_attempt(run: dict[str, Any], node: dict[str, Any], state: State | None) -> bool:
+    if node.get("status") != "failed":
+        return False
+    attempt, digest = node.get("last_run_id"), node.get("last_input_digest")
+    if attempt is None and digest is None:
+        origin = node.get("retry_origin")
+        if isinstance(origin, dict) and origin.get("round") == run.get("round"):
+            attempt, digest = origin.get("last_run_id"), origin.get("last_input_digest")
+    if not (isinstance(attempt, str) and attempt and isinstance(digest, str) and digest):
+        return False
+    if state is None:
+        return True
+    try:
+        rec = agent_sources.record(state, str(run.get("project") or ""), attempt)
+    except (OSError, ValueError):
+        return False
+    return (
+        rec.get("kind") == "composition-agent-run"
+        and rec.get("input_digest") == digest
+        and rec.get("status") in ("failed", "timed_out")
+    )
+
+
+def _format_leaf_summary_lines(run: dict[str, Any], state: State | None = None) -> list[str]:
     leaves = run.get("leaves")
     node_states = run.get("node_states")
     if not isinstance(leaves, list) or not isinstance(node_states, dict) or not leaves:
@@ -523,10 +547,7 @@ def _format_leaf_summary_lines(run: dict[str, Any]) -> list[str]:
             and "owner_clock" not in run
             and all(
                 engine.is_leaf_retry_eligible(run, leaf)
-                and (
-                    (bool(node.get("last_run_id")) and bool(node.get("last_input_digest")))
-                    or (isinstance(node.get("retry_origin"), dict) and node["retry_origin"].get("round") == run.get("round"))
-                )
+                and _node_has_retry_hint_attempt(run, node, state)
                 and (leaf.get("readonly_safe") or (isinstance(ws_dir, str) and Path(ws_dir).is_dir()))
                 for leaf, node in failed_pairs
             )
@@ -565,7 +586,7 @@ def format_run_human(
         elig = report.get("measured_adoption_eligible")
         elig_text = "yes" if elig is True else "no" if elig is False else "unknown"
         lines.append(f"  Trust    : stage={stage} | level={level} | measured_adoption_eligible={elig_text}")
-    lines.extend(_format_leaf_summary_lines(run))
+    lines.extend(_format_leaf_summary_lines(run, state))
     lines.extend(_format_review_findings(run, state))
     lines.extend(format_admission_lines(run.get("admission"), indent=""))
     lines.extend(format_advisory_blocker_lines(run.get("advisory_blocker_handoffs"), indent=""))

@@ -196,7 +196,8 @@ def _run_git(
         )
     except OSError as error:
         return False, "", False, str(error)
-    assert process.stdout is not None and process.stderr is not None
+    if process.stdout is None or process.stderr is None:
+        raise RuntimeError("Subprocess pipes unavailable for git command")
     step_deadline = time.monotonic() + timeout
     readers = ThreadPoolExecutor(max_workers=2)
     out_fut = readers.submit(_drain_bounded, process.stdout, max_bytes, process, kill_on_limit=True)
@@ -890,7 +891,8 @@ def _write_exclusive_meta_fd(repo_fd: int, meta_name: str, data: bytes) -> None:
         raise
     os.close(fd)
     try:
-        os.link(tmp_name, meta_name, src_dir_fd=repo_fd, dst_dir_fd=repo_fd)
+        os.link(tmp_name, meta_name, src_dir_fd=repo_fd, dst_dir_fd=repo_fd, follow_symlinks=False)
+        os.fsync(repo_fd)
     finally:
         with suppress(OSError):
             os.unlink(tmp_name, dir_fd=repo_fd)
@@ -1215,7 +1217,8 @@ def _drain_process_posix(
     deadline: float | None,
     stop_requested: Callable[[], bool] | None,
 ) -> tuple[bytes, bytes, bool, str | None]:
-    assert process.stdout is not None and process.stderr is not None
+    if process.stdout is None or process.stderr is None:
+        raise RuntimeError("Subprocess pipes unavailable for POSIX repo helper drain")
     out_fd, err_fd = process.stdout.fileno(), process.stderr.fileno()
     os.set_blocking(out_fd, False)
     os.set_blocking(err_fd, False)
@@ -1355,7 +1358,8 @@ def _run_bounded_repo_helper_windows(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
-            assert process.stdin is not None and process.stdout is not None and process.stderr is not None
+            if process.stdin is None or process.stdout is None or process.stderr is None:
+                raise RuntimeError("Subprocess pipes unavailable for Windows repo helper")
             try:
                 # Assign to Windows Job BEFORE releasing the stdin gate so zero descendants escape.
                 if job is not None:
@@ -1473,7 +1477,8 @@ def _run_bounded_repo_helper(
         stderr=subprocess.PIPE,
         start_new_session=True,
     )
-    assert process.stdout is not None and process.stderr is not None
+    if process.stdout is None or process.stderr is None:
+        raise RuntimeError("Subprocess pipes unavailable for POSIX repo helper")
     try:
         raw_out, raw_err, truncated, drain_err = _drain_process_posix(
             process, max_out_bytes, step_deadline, deadline, stop_requested,
@@ -1663,13 +1668,21 @@ def capture_round_evidence(
         "baseline_diff_stat": base_stat.strip()[:4096],
         "captured_evidence_files": [],
     }
+    _check_capture_controls(request.deadline, request.stop_requested)
+    ws_repo_view, ws_repo_skipped = _freeze_workspace_repo_view(
+        run_dir, resolved_ws, end_head, deadline=request.deadline, stop_requested=request.stop_requested,
+    )
+    if ws_repo_view is not None:
+        receipt["workspace_repo_view"] = ws_repo_view
+    elif ws_repo_skipped is not None:
+        receipt["workspace_repo_view_skipped"] = ws_repo_skipped
     worst_inventory = [
         {"path": rel, "bytes": orig_size, "included": False, "truncated": False}
         for rel, _, orig_size, _ in dropped
     ]
     header_reserve = (
         len(_format_capture_header(request, {**receipt, "captured_evidence_files": worst_inventory}).encode("utf-8"))
-        + 256
+        + 1
     )
     body_sections, inventory = _build_body_sections(
         body_budget=MAX_WORKSPACE_ARTIFACT_BYTES - header_reserve,
@@ -1680,14 +1693,6 @@ def capture_round_evidence(
         dropped=dropped,
     )
     receipt["captured_evidence_files"] = inventory
-    _check_capture_controls(request.deadline, request.stop_requested)
-    ws_repo_view, ws_repo_skipped = _freeze_workspace_repo_view(
-        run_dir, resolved_ws, end_head, deadline=request.deadline, stop_requested=request.stop_requested,
-    )
-    if ws_repo_view is not None:
-        receipt["workspace_repo_view"] = ws_repo_view
-    elif ws_repo_skipped is not None:
-        receipt["workspace_repo_view_skipped"] = ws_repo_skipped
     markdown = _format_capture_header(request, receipt) + "".join(body_sections) + "\n"
     _check_capture_controls(request.deadline, request.stop_requested)
     return _register_workspace_capture(run_dir, request, markdown, receipt)

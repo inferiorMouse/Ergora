@@ -7906,7 +7906,7 @@ def test_dev_loop_with_rca_leaf_skills_budget_revision_and_diagnosis_only(tmp_pa
     )
     assert cfg["budget"]["wall_seconds"] == 7200
     assert cfg["budget"]["max_rounds"] == 6
-    assert cfg["budget"]["leaf_timeout_seconds"] == 1800
+    assert cfg["budget"]["leaf_timeout_seconds"] == 2400
 
     # Fail closed with workspace_handoff_required when workspace_dir is omitted.
     blocked = engine.start_run(
@@ -8538,7 +8538,7 @@ def test_dev_loop_workspace_cycle_auto_revises_and_freezes_untouched_repo_view(t
     assert run["admission"]["revise_from"] == "root/develop"
     assert run["config"]["budget"]["wall_seconds"] == 7200
     assert run["config"]["budget"]["max_rounds"] == 6
-    assert run["config"]["budget"]["leaf_timeout_seconds"] == 1800
+    assert run["config"]["budget"]["leaf_timeout_seconds"] == 2400
     assert "checkout.py:1 duplicates pricing.py:1 normalize_currency." in seen_tasks[(2, "root/develop")]
     assert _dispatch._AUTHOR_REVISION_GUARD in seen_tasks[(2, "root/develop")]
     assert _dispatch._REVIEWER_REVISION_GUARD in seen_tasks[(2, "root/review")]
