@@ -202,6 +202,7 @@ class LeafOutcome:
     workspace_receipt: dict[str, Any] | None = None
     workspace_artifact: dict[str, Any] | None = None
     launched: bool = True
+    elapsed_seconds: float | None = None
 
 
 def _read_clock(clock: ClockFn) -> float:

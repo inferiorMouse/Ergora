@@ -1416,6 +1416,16 @@ def is_retry_target_eligible(state: State, run: dict[str, Any], path: str) -> bo
     )
 
 
+def is_run_retry_eligible(state: State, run: dict[str, Any]) -> bool:
+    """Shared read-only batch retry eligibility predicate matching retry_failed_run."""
+    run_id = run.get("run_id")
+    if not isinstance(run_id, str) or not run_id:
+        return False
+    return _scheduler.is_run_retry_eligible_readonly(
+        state, state.root / "autopilot" / "runs" / run_id, run,
+    )
+
+
 def set_checkpoint(
     state: State,
     run_id: str,

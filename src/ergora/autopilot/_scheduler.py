@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from ergora.agents import flow_map
+from ergora.agents import runs as agent_runs
 from ergora.autopilot import (
     _agent_receipts,
     _checkpoints,
@@ -505,27 +506,47 @@ def _merge_advisory_blockers(ctx: ExecContext, run: dict[str, Any], leaf: dict[s
             existing.append(item)
 
 
+def _build_leaf_completed_event_details(
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    nstate: dict[str, Any],
+    outcome: LeafOutcome,
+    *,
+    reconciled: bool = False,
+) -> dict[str, Any]:
+    details: dict[str, Any] = {
+        "node": leaf["path"],
+        "short_node": leaf["short_path"],
+        "round": run["round"],
+        "agent_run_id": nstate["last_run_id"],
+        "verdict": outcome.verdict,
+        "input_digest": nstate["last_input_digest"],
+        "output_sha256": outcome.output_sha256,
+        "elapsed_seconds": nstate["elapsed_seconds"],
+        "resource_meter": _events.leaf_resource_meter(run, leaf["path"]),
+    }
+    if reconciled:
+        details["reconciled"] = True
+    return details
+
+
 def _commit_promoted_leaf(ctx: ExecContext, run: dict[str, Any], leaf: dict[str, Any], outcome: LeafOutcome) -> None:
     if "capability" in leaf:
         attempt = next(entry for entry in _store.active_in_flight_list(run) if entry["node"] == leaf["path"])
         run["node_states"][leaf["path"]]["tool_attempt"] = attempt.copy()
+    nstate = run["node_states"][leaf["path"]]
+    if outcome.elapsed_seconds is not None:
+        recovered = round(max(0.0, float(outcome.elapsed_seconds)), 4)
+        nstate["elapsed_seconds"] = recovered
+        run["execution_elapsed_seconds"] = round(float(run.get("execution_elapsed_seconds", 0.0)) + recovered, 4)
+    elif type(nstate.get("elapsed_seconds")) not in (int, float) or float(nstate["elapsed_seconds"]) < 0:
+        nstate["elapsed_seconds"] = 0.0
     _apply_observed_leaf_result(run, leaf["path"], outcome)
     _merge_advisory_blockers(ctx, run, leaf)
-    nstate = run["node_states"][leaf["path"]]
     _events.append_event(
         ctx.run_dir,
         "leaf_completed",
-        {
-            "node": leaf["path"],
-            "short_node": leaf["short_path"],
-            "round": run["round"],
-            "agent_run_id": nstate["last_run_id"],
-            "verdict": outcome.verdict,
-            "input_digest": nstate["last_input_digest"],
-            "output_sha256": outcome.output_sha256,
-            "reconciled": True,
-            "resource_meter": _events.leaf_resource_meter(run, leaf["path"]),
-        },
+        _build_leaf_completed_event_details(run, leaf, nstate, outcome, reconciled=True),
         on_event=ctx.on_event,
     )
 
@@ -703,17 +724,7 @@ def commit_single_leaf_in_batch_locked(
         _events.append_event(
             ctx.run_dir,
             "leaf_completed",
-            {
-                "node": leaf["path"],
-                "short_node": leaf["short_path"],
-                "round": run["round"],
-                "agent_run_id": nstate["last_run_id"],
-                "verdict": outcome.verdict,
-                "input_digest": nstate["last_input_digest"],
-                "output_sha256": outcome.output_sha256,
-                "elapsed_seconds": nstate["elapsed_seconds"],
-                "resource_meter": _events.leaf_resource_meter(run, leaf["path"]),
-            },
+            _build_leaf_completed_event_details(run, leaf, nstate, outcome),
             on_event=ctx.on_event,
         )
     else:
@@ -1066,34 +1077,198 @@ def _publish_pending_retry_event_locked(ctx: ExecContext, run: dict[str, Any]) -
     _store.save_run_state(ctx.run_dir, run)
 
 
+def _ensure_opening_events_locked(ctx: ExecContext, run: dict[str, Any]) -> None:
+    """Recover an interrupted opening (crash between _save_opening and run_started) before dispatch."""
+    if (
+        run.get("status") != "running"
+        or run.get("round") != 1
+        or _store.active_in_flight_list(run)
+        or any(
+            isinstance(ns, dict) and ns.get("status") != "pending"
+            for ns in (run.get("node_states") or {}).values()
+        )
+    ):
+        return
+    if _events._peek_last_seq(_events._events_path(ctx.run_dir)) != 0:
+        return
+    pins_present, pins_has, pins_digest = _store._pins_acceptance_witness(ctx.run_dir, run)
+    raw_admission = run.get("admission")
+    admission: dict[str, Any] = raw_admission if isinstance(raw_admission, dict) else {}
+    raw_cfg = run.get("config")
+    cfg: dict[str, Any] = raw_cfg if isinstance(raw_cfg, dict) else {}
+    run_started_details: dict[str, Any] = {
+        "project": run["project"],
+        "workflow": run["workflow"],
+        "manifest_digest": run["manifest_digest"],
+        "mode": cfg.get("mode"),
+        "max_concurrency": (cfg.get("budget") or {}).get("max_concurrency"),
+        "diagnostics": admission.get("diagnostics", []),
+    }
+    if pins_present and pins_has:
+        if admission.get("acceptance_command_record_sha256") != pins_digest:
+            raise ValueError("Interrupted opening admission disagrees with leaf-bindings.json acceptance digest")
+        run_started_details["acceptance_command_record_sha256"] = pins_digest
+    _events.append_event(ctx.run_dir, "run_started", run_started_details, on_event=ctx.on_event)
+    _events.append_event(
+        ctx.run_dir,
+        "round_started",
+        {
+            "round": 1,
+            "max_rounds": (cfg.get("budget") or {}).get("max_rounds"),
+            "source": "initial",
+        },
+        on_event=ctx.on_event,
+    )
+
+
+def _native_row_snapshot(state: State, project: str, agent_run_id: str) -> dict[str, Any] | None:
+    row = agent_sources.find_run(state, project, agent_run_id)
+    if row is None:
+        return None
+    return {
+        "id": row.get("id"),
+        "kind": row.get("kind"),
+        "status": row.get("status"),
+        "input_digest": row.get("input_digest"),
+        "result_sha256": row.get("result_sha256"),
+        "stage_timing_sha256": row.get("stage_timing_sha256"),
+        "finished": row.get("finished"),
+        "error": row.get("error"),
+    }
+
+
+def _reconcile_entry_state_key(
+    ctx: ExecContext, run: dict[str, Any], leaf: dict[str, Any], entry: dict[str, Any],
+) -> str | None:
+    agent_run_id = str(entry.get("agent_run_id") or "")
+    if not agent_run_id:
+        return None
+    native_paths = agent_runs.attempt_artifact_paths(ctx.state, agent_run_id)
+    run_tree = _checkpoints._tree_generations(ctx.state.root / "runs" / agent_run_id, max_entries=1024)
+    if run_tree is None:
+        return None
+    ws_part: dict[str, Any] | None = None
+    if _workspace.workspace_authorized(run["config"], leaf):
+        repo_gens = _checkpoints._tree_generations(ctx.run_dir / "artifacts" / "workspace-repo", max_entries=4096)
+        if repo_gens is None:
+            return None
+        ws_part = {
+            "capture_key": _entry_capture_key(ctx.run_dir, entry),
+            "repo_gens": repo_gens,
+        }
+    return canonical_sha256({
+        "agent_run_id": agent_run_id,
+        "input_digest": entry.get("input_digest"),
+        "round": entry.get("round"),
+        "used_custom_runner": entry.get("used_custom_runner"),
+        "stop_reason": _store.read_stop_reason(ctx.run_dir, run),
+        "native_exists": agent_sources.run_id_exists(ctx.state, agent_run_id),
+        "native_row": _native_row_snapshot(ctx.state, run["project"], agent_run_id),
+        "native_artifacts": {p.name: _checkpoints._file_generation(p) for p in native_paths},
+        "native_run_tree": run_tree,
+        "workspace": ws_part,
+    })
+
+
+def _preverify_reconcile_entries_unlocked(
+    ctx: ExecContext,
+    run: dict[str, Any],
+    existing_observed: dict[str, LeafOutcome] | None,
+) -> dict[str, tuple[str | None, LeafOutcome]]:
+    """Inspect in-flight native/workspace reconciliation evidence OUTSIDE .state.lock."""
+    leaves_by_path = {item["path"]: item for item in run["leaves"]}
+    pre: dict[str, tuple[str | None, LeafOutcome]] = {}
+    for entry in _store.active_in_flight_list(run):
+        aid = str(entry.get("agent_run_id") or "")
+        if not aid or (existing_observed and aid in existing_observed):
+            continue
+        leaf = leaves_by_path.get(str(entry.get("node") or ""))
+        if leaf is None:
+            continue
+        key = _reconcile_entry_state_key(ctx, run, leaf, entry)
+        outcome = _inspect_reconcile_entry(ctx, run, entry, leaf)
+        pre[aid] = (key, outcome)
+    return pre
+
+
+def _match_preverified_reconcile_locked(
+    ctx: ExecContext,
+    run: dict[str, Any],
+    existing_observed: dict[str, LeafOutcome] | None,
+    pre_reconciled: dict[str, tuple[str | None, LeafOutcome]] | None,
+) -> dict[str, LeafOutcome] | None:
+    """Validate preverified reconcile outcomes under .state.lock; return None when unlocked re-inspection is needed."""
+    merged: dict[str, LeafOutcome] = dict(existing_observed or {})
+    leaves_by_path = {item["path"]: item for item in run["leaves"]}
+    for entry in _store.active_in_flight_list(run):
+        aid = str(entry.get("agent_run_id") or "")
+        if not aid or aid in merged:
+            continue
+        leaf = leaves_by_path.get(str(entry.get("node") or ""))
+        if leaf is None:
+            continue
+        if pre_reconciled is None or aid not in pre_reconciled:
+            return None
+        key, outcome = pre_reconciled[aid]
+        cur_key = _reconcile_entry_state_key(ctx, run, leaf, entry)
+        if key is not None and cur_key is not None:
+            if key != cur_key:
+                return None
+            merged[aid] = outcome
+    return merged
+
+
+def _reconcile_step_locked(
+    ctx: ExecContext,
+    run: dict[str, Any],
+    observed: dict[str, LeafOutcome] | None,
+    pre_reconciled: dict[str, tuple[str | None, LeafOutcome]] | None,
+) -> tuple[str, dict[str, Any] | None]:
+    """Handle active in-flight reconciliation under .state.lock; return ('done'|'reconcile_unlocked'|'return_latest', snapshot)."""
+    if run["status"] in TERMINAL_STATUSES or not _store.active_in_flight_list(run):
+        return "done", None
+    merged_observed = _match_preverified_reconcile_locked(ctx, run, observed, pre_reconciled)
+    if merged_observed is None:
+        return "reconcile_unlocked", dict(run)
+    if not reconcile_in_flight_locked(ctx, run, merged_observed):
+        return "return_latest", None
+    return "done", None
+
+
 def _open_round(ctx: ExecContext, run_id: str, observed=None) -> dict[str, Any]:
     """Reconcile original attempts and handle committed boundaries before opening a frame."""
     preverified: dict[str, Any] | None = None
+    pre_reconciled: dict[str, tuple[str | None, LeafOutcome]] | None = None
     while True:
         snapshot: tuple[dict[str, Any], list[dict[str, Any]]] | None = None
+        reconcile_snapshot: dict[str, Any] | None = None
         with _store.state_lock(ctx.run_dir):
             _, run = _store.load_run_state(ctx.state, run_id)
             _publish_pending_retry_event_locked(ctx, run)
+            _ensure_opening_events_locked(ctx, run)
             if _checkpoints.expire_if_past_deadline(ctx.run_dir, run, ctx.clock, on_event=ctx.on_event):
                 return _store.save_run_state(ctx.run_dir, run)
-            if (
-                run["status"] not in TERMINAL_STATUSES
-                and _store.active_in_flight_list(run)
-                and not reconcile_in_flight_locked(ctx, run, observed)
-            ):
+            rec_state, reconcile_snapshot = _reconcile_step_locked(ctx, run, observed, pre_reconciled)
+            if rec_state == "return_latest":
                 _, latest = _store.load_run_state(ctx.state, run_id)
                 return latest
-            observed = None
-            stop_reason = _store.read_stop_reason(ctx.run_dir, run)
-            if stop_reason is not None and run["status"] not in TERMINAL_STATUSES:
-                return _checkpoints.finalize_stopped(ctx.run_dir, run, stop_reason, on_event=ctx.on_event)
-            if preverified is None and _needs_unlocked_capture_preverify(run):
-                snapshot = (dict(run), list(run["leaves"]))
-            else:
-                try:
-                    return _advance_round_boundary(ctx, run, preverified_captures=preverified)
-                except _checkpoints.PreverifyStaleError:
+            if rec_state == "done":
+                observed = None
+                pre_reconciled = None
+                stop_reason = _store.read_stop_reason(ctx.run_dir, run)
+                if stop_reason is not None and run["status"] not in TERMINAL_STATUSES:
+                    return _checkpoints.finalize_stopped(ctx.run_dir, run, stop_reason, on_event=ctx.on_event)
+                if preverified is None and _needs_unlocked_capture_preverify(run):
                     snapshot = (dict(run), list(run["leaves"]))
+                else:
+                    try:
+                        return _advance_round_boundary(ctx, run, preverified_captures=preverified)
+                    except _checkpoints.PreverifyStaleError:
+                        snapshot = (dict(run), list(run["leaves"]))
+        if reconcile_snapshot is not None:
+            pre_reconciled = _preverify_reconcile_entries_unlocked(ctx, reconcile_snapshot, observed)
+            continue
+        assert snapshot is not None
         # Verify immutable sealed workspace captures & materialized repo views OUTSIDE .state.lock.
         preverified = _checkpoints.preverify_round_workspace_evidence(ctx, snapshot[0], snapshot[1])
 
@@ -1419,9 +1594,10 @@ def _verify_retryable_workspace_access_unlocked(
     return ws_stack, lock_fd, (ws_ident, curr_head)
 
 
-def _validate_retryable_run_locked(
+def _validate_retryable_run_fast_locked(
     ctx: ExecContext, run: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Fast under-lock retry eligibility checks without bulk manifest or receipt hashing."""
     run_id = str(run["run_id"])
     if run["status"] != "failed":
         raise ValueError(f"Cannot retry failed leaves for run {run_id}: status is {run['status']!r}, expected 'failed'")
@@ -1429,12 +1605,9 @@ def _validate_retryable_run_locked(
         raise ValueError("Cannot retry failed leaves while unreconciled or in-flight attempts exist")
     if "owner_clock" in run or _store.read_stop_reason(ctx.run_dir, run) is not None:
         raise ValueError("Cannot retry failed leaves on an owner-receipts or stopped run")
-    bound_leaves = _store.bind_frozen_review_requirements(ctx.run_dir, run, complete=True)
-    manifest = workflow_definitions.inspect_manifest(ctx.run_dir / "manifest", material=True, include_inventory=True)
-    _verify_frozen_leaf_dependencies(manifest, run, complete=True, check_edges=not _is_legacy_serial_run(run))
     retryable: list[dict[str, Any]] = []
     completed: list[dict[str, Any]] = []
-    for leaf in bound_leaves:
+    for leaf in run["leaves"]:
         status = run["node_states"][leaf["path"]]["status"]
         if status in ("failed", "cancelled"):
             if not is_leaf_retry_eligible(run, leaf):
@@ -1442,11 +1615,19 @@ def _validate_retryable_run_locked(
             retryable.append(leaf)
         elif status == "completed":
             completed.append(leaf)
-        if status != "completed":
-            _dispatch._frozen_timeout_policy(run, leaf["path"], run_dir=ctx.run_dir, manifest=manifest)
     if not retryable:
         raise ValueError(f"Run {run_id} has no failed leaves eligible for retry")
     return retryable, completed
+
+
+def _verify_retry_manifest_unlocked(ctx: ExecContext, run: dict[str, Any]) -> None:
+    """Verify frozen manifest, review bindings, dependencies, and timeout policies OUTSIDE .state.lock."""
+    bound_leaves = _store.bind_frozen_review_requirements(ctx.run_dir, run, complete=True)
+    manifest = workflow_definitions.inspect_manifest(ctx.run_dir / "manifest", material=True, include_inventory=True)
+    _verify_frozen_leaf_dependencies(manifest, run, complete=True, check_edges=not _is_legacy_serial_run(run))
+    for leaf in bound_leaves:
+        if run["node_states"][leaf["path"]]["status"] != "completed":
+            _dispatch._frozen_timeout_policy(run, leaf["path"], run_dir=ctx.run_dir, manifest=manifest)
 
 
 def _retry_attempt_binding(run: dict[str, Any], node: dict[str, Any]) -> tuple[Any, Any, Any, Any, bool]:
@@ -1512,10 +1693,11 @@ def _locate_retry_input(ctx: ExecContext, attempt: Any, digest: str, input_dir: 
 
 def _current_round_leaf_tail(
     run_dir: Path, round_num: int, path: str,
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """Return the latest durable (dispatch_details, terminal_failed_details) for path after its last reopen in round_num."""
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+    """Return latest durable (dispatch, failed, completed) for path after its last reopen in round_num."""
     last_dispatch: dict[str, Any] | None = None
     last_failed: dict[str, Any] | None = None
+    last_completed: dict[str, Any] | None = None
     for event in _events._iter_events(_events._events_path(run_dir)):
         if event.get("run_id", run_dir.name) != run_dir.name:
             continue
@@ -1526,23 +1708,35 @@ def _current_round_leaf_tail(
         if name == "failed_leaves_retried" and path in (details.get("retried_leaves") or ()):
             last_dispatch = None
             last_failed = None
+            last_completed = None
         elif name == "budget_extended":
             explicit = details.get("reopened_leaves")
             if not isinstance(explicit, list) or path in explicit:
                 last_dispatch = None
                 last_failed = None
+                last_completed = None
         elif name == "leaf_dispatched" and details.get("node") == path:
             last_dispatch = details
             last_failed = None
+            last_completed = None
         elif name == "leaf_failed" and details.get("node") == path:
             last_failed = details
-    return last_dispatch, last_failed
+            last_completed = None
+        elif name == "leaf_completed" and details.get("node") == path:
+            last_completed = details
+            last_failed = None
+    return last_dispatch, last_failed, last_completed
 
 
 def _current_round_pre_dispatch_failure(run_dir: Path, round_num: int, path: str) -> bool:
     """Prove from durable current-round events that the leaf failed before dispatch with no unretried launch."""
-    last_dispatch, last_failed = _current_round_leaf_tail(run_dir, round_num, path)
-    return last_dispatch is None and last_failed is not None and last_failed.get("agent_run_id") is None
+    last_dispatch, last_failed, last_completed = _current_round_leaf_tail(run_dir, round_num, path)
+    return (
+        last_dispatch is None
+        and last_completed is None
+        and last_failed is not None
+        and last_failed.get("agent_run_id") is None
+    )
 
 
 def _verify_retry_native_record(
@@ -1592,7 +1786,9 @@ def _verify_retry_prepared_input(
 def _verify_retry_target(ctx: ExecContext, run: dict, path: str) -> None:
     node = run["node_states"][path]
     attempt, digest, input_dir, _, _ = _retry_attempt_binding(run, node)
-    last_dispatch, last_failed = _current_round_leaf_tail(ctx.run_dir, int(run["round"]), path)
+    last_dispatch, last_failed, last_completed = _current_round_leaf_tail(ctx.run_dir, int(run["round"]), path)
+    if last_completed is not None:
+        raise ValueError(f"Cannot retry {path}: durable event log already records a completion")
     if attempt is None:
         pre_dispatch_ok = (
             node.get("status") in ("failed", "cancelled")
@@ -1621,6 +1817,22 @@ def is_retry_target_eligible_readonly(state: State, run_dir: Path, run: dict[str
     """Shared read-only eligibility predicate matching _verify_retry_target for CLI recovery hints."""
     try:
         _verify_retry_target(ExecContext(state, run_dir), run, path)
+    except (OSError, ValueError, KeyError):
+        return False
+    return True
+
+
+def is_run_retry_eligible_readonly(state: State, run_dir: Path, run: dict[str, Any]) -> bool:
+    """Shared read-only batch retry eligibility predicate matching retry_failed_run."""
+    ctx = ExecContext(state, run_dir)
+    try:
+        retryable, completed = _validate_retryable_run_fast_locked(ctx, run)
+        _verify_retry_manifest_unlocked(ctx, run)
+        _verify_retry_batch_inputs(ctx, run, retryable, completed)
+        if any(_workspace.workspace_authorized(run["config"], leaf) for leaf in retryable):
+            ws_dir = Path(run["config"]["workspace_dir"])
+            expected_ident = (run.get("initial_context") or {}).get("workspace_identity")
+            _workspace.verify_workspace_identity(ws_dir, expected_ident, check_git_root=True)
     except (OSError, ValueError, KeyError):
         return False
     return True
@@ -1687,21 +1899,73 @@ def _verify_preheld_workspace_locked(
     return preheld_ws, curr_head
 
 
-def _retry_preverify_key(ctx: ExecContext, run: dict[str, Any], retryable: list[dict[str, Any]], completed: list[dict[str, Any]]) -> str:
+def _retry_target_evidence_key(
+    ctx: ExecContext, run: dict[str, Any], leaf: dict[str, Any],
+) -> dict[str, Any] | None:
+    path = leaf["path"]
+    node = run["node_states"][path]
+    attempt, _, input_dir, _, _ = _retry_attempt_binding(run, node)
+    entry: dict[str, Any] = {"node": node}
+    if isinstance(attempt, str) and attempt:
+        runs_dir = ctx.state.root / "runs"
+        input_gens = _checkpoints._prepared_input_generations(runs_dir, attempt, input_dir)
+        if input_gens is None:
+            return None
+        run_tree = _checkpoints._tree_generations(runs_dir / attempt, max_entries=1024)
+        if run_tree is None:
+            return None
+        fallback_inputs: Any = None
+        if input_dir is None:
+            fallback_inputs = _checkpoints._tree_generations(ctx.run_dir / "inputs", max_entries=1024)
+            if fallback_inputs is None:
+                return None
+        native_paths = agent_runs.attempt_artifact_paths(ctx.state, attempt)
+        entry.update({
+            "native_exists": agent_sources.run_id_exists(ctx.state, attempt),
+            "native_row": _native_row_snapshot(ctx.state, run["project"], attempt),
+            "native_artifacts": {p.name: _checkpoints._file_generation(p) for p in native_paths},
+            "native_run_tree": run_tree,
+            "input_gens": input_gens,
+            "fallback_inputs": fallback_inputs,
+        })
+    return entry
+
+
+def _retry_preverify_key(
+    ctx: ExecContext, run: dict[str, Any], retryable: list[dict[str, Any]], completed: list[dict[str, Any]],
+) -> str | None:
+    manifest_gens = _checkpoints._tree_generations(ctx.run_dir / "manifest", max_entries=4096)
+    if manifest_gens is None:
+        return None
+    retry_keys: dict[str, Any] = {}
+    for leaf in retryable:
+        tkey = _retry_target_evidence_key(ctx, run, leaf)
+        if tkey is None:
+            return None
+        retry_keys[leaf["path"]] = tkey
+    completed_receipts: dict[str, str] = {}
+    for leaf in completed:
+        lkey = _checkpoints._leaf_receipt_state_key(ctx, run, leaf)
+        if lkey is None:
+            return None
+        completed_receipts[leaf["path"]] = lkey
+    completed_ws: dict[str, str] = {}
+    for leaf in completed:
+        if _workspace.workspace_authorized(run["config"], leaf):
+            wkey = _checkpoints._workspace_capture_state_key(ctx.run_dir, run, leaf)
+            if wkey is None:
+                return None
+            completed_ws[leaf["path"]] = wkey
     return canonical_sha256({
+        "state_sha256": run.get("state_sha256"),
         "round": run["round"],
         "events_gen": _checkpoints._file_generation(_events._events_path(ctx.run_dir)),
-        "retryable": {
-            leaf["path"]: run["node_states"][leaf["path"]] for leaf in retryable
-        },
-        "completed_receipts": {
-            leaf["path"]: _checkpoints._leaf_receipt_state_key(ctx, run, leaf) for leaf in completed
-        },
-        "completed_ws": {
-            leaf["path"]: _checkpoints._workspace_capture_state_key(ctx.run_dir, run, leaf)
-            for leaf in completed
-            if _workspace.workspace_authorized(run["config"], leaf)
-        },
+        "manifest_gens": manifest_gens,
+        "leaf_bindings_gen": _checkpoints._file_generation(ctx.run_dir / "leaf-bindings.json"),
+        "timeout_policies_gen": _checkpoints._file_generation(ctx.run_dir / "timeout-policies.json"),
+        "retryable": retry_keys,
+        "completed_receipts": completed_receipts,
+        "completed_ws": completed_ws,
     })
 
 
@@ -1751,21 +2015,28 @@ def _prepare_retry_failed_locked(
     ctx: ExecContext, run_id: str,
 ) -> tuple[ExitStack, int | None, tuple[dict[str, Any], str | None]] | None:
     for _attempt in range(3):
-        # Phase 1: fast validation under .state.lock (zero git/disk-hash stalls).
+        # Phase 1: fast validation under .state.lock (zero git/manifest/receipt hashing stalls).
         with _store.state_lock(ctx.run_dir):
             _, pre_run = _store.load_run_state(ctx.state, run_id)
-            pre_retryable, pre_completed = _validate_retryable_run_locked(ctx, pre_run)
-        # Phase 2: acquire workspace lock, run git probe, and verify all sibling/retry receipts OUTSIDE .state.lock.
+            pre_retryable, pre_completed = _validate_retryable_run_fast_locked(ctx, pre_run)
+        # Phase 2: acquire workspace lock, verify manifest & all sibling/retry receipts OUTSIDE .state.lock.
         preheld_ws = _verify_retryable_workspace_access_unlocked(pre_run, pre_retryable)
         try:
             pre_key = _retry_preverify_key(ctx, pre_run, pre_retryable, pre_completed)
+            _verify_retry_manifest_unlocked(ctx, pre_run)
             _verify_retry_batch_inputs(ctx, pre_run, pre_retryable, pre_completed)
-            # Phase 3: re-verify fast invariants + lstat generation under .state.lock; NEVER bulk-hash under lock.
+            # Phase 3: re-verify fast invariants + lstat/DB generation under .state.lock.
             with _store.state_lock(ctx.run_dir):
                 _, run = _store.load_run_state(ctx.state, run_id)
-                retryable, completed = _validate_retryable_run_locked(ctx, run)
+                retryable, completed = _validate_retryable_run_fast_locked(ctx, run)
                 preheld_ws, curr_head = _verify_preheld_workspace_locked(run, retryable, preheld_ws)
-                if _retry_preverify_key(ctx, run, retryable, completed) == pre_key:
+                cur_key = _retry_preverify_key(ctx, run, retryable, completed)
+                if pre_key is None or cur_key is None:
+                    _verify_retry_manifest_unlocked(ctx, run)
+                    _verify_retry_batch_inputs(ctx, run, retryable, completed)
+                    _apply_retry_reset_locked(ctx, run, retryable, completed, curr_head)
+                    return preheld_ws
+                if cur_key == pre_key:
                     _apply_retry_reset_locked(ctx, run, retryable, completed, curr_head)
                     return preheld_ws
             if preheld_ws is not None:

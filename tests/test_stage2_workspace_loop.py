@@ -1802,17 +1802,22 @@ def test_write_exclusive_meta_fd_fsyncs_parent_before_unlink(
     real_link, real_fsync, real_unlink = os.link, os.fsync, os.unlink
     repo_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:
+        linked_target = False
+
         def tracked_link(*args: Any, **kwargs: Any) -> None:
-            events.append("link")
+            nonlocal linked_target
+            if len(args) >= 2 and str(args[1]) == "commit.json":
+                linked_target = True
+                events.append("link")
             real_link(*args, **kwargs)
 
         def tracked_fsync(fd: int) -> None:
-            if fd == repo_fd:
+            if fd == repo_fd and linked_target:
                 events.append("fsync_dir")
             real_fsync(fd)
 
         def tracked_unlink(*args: Any, **kwargs: Any) -> None:
-            if args and not str(args[0]).endswith(".publish-pending"):
+            if args and linked_target and not str(args[0]).endswith(".publish-pending"):
                 events.append("unlink")
             real_unlink(*args, **kwargs)
 

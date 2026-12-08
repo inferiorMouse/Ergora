@@ -13,6 +13,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -1470,6 +1471,29 @@ def _verified_result_document(observed: dict[str, Any], target: LeafVerification
     return result_document
 
 
+def _extract_observed_elapsed_seconds(observed: dict[str, Any]) -> float | None:
+    """Recover non-negative elapsed_seconds from verified stage_timing or native run timestamps."""
+    timing = observed.get("stage_timing")
+    if isinstance(timing, dict) and timing.get("available") is True:
+        dur = timing.get("duration_seconds")
+        if isinstance(dur, int | float) and not isinstance(dur, bool) and math.isfinite(float(dur)) and float(dur) >= 0:
+            return round(float(dur), 4)
+    run_meta = observed.get("run")
+    if isinstance(run_meta, dict):
+        started_raw = run_meta.get("started")
+        finished_raw = run_meta.get("finished")
+        if isinstance(started_raw, str) and isinstance(finished_raw, str):
+            try:
+                started_dt = datetime.fromisoformat(started_raw.replace("Z", "+00:00"))
+                finished_dt = datetime.fromisoformat(finished_raw.replace("Z", "+00:00"))
+                delta = (finished_dt - started_dt).total_seconds()
+                if math.isfinite(delta) and delta >= 0:
+                    return round(delta, 4)
+            except ValueError:
+                pass
+    return None
+
+
 def _verified_succeeded_outcome(observed: dict[str, Any], target: LeafVerificationTarget) -> LeafOutcome:
     result_document = _verified_result_document(observed, target)
     if result_document is None:
@@ -1485,6 +1509,7 @@ def _verified_succeeded_outcome(observed: dict[str, Any], target: LeafVerificati
         verdict=verdict,
         output_sha256=str(observed["result"]["sha256"]),
         response_excerpt=excerpt,
+        elapsed_seconds=_extract_observed_elapsed_seconds(observed),
     )
 
 
@@ -2294,13 +2319,8 @@ def _require_unsent_attempt(state: State, attempt: dict[str, Any]) -> None:
     ident = attempt.get("agent_run_id")
     if not isinstance(ident, str) or re.fullmatch(r"[a-f0-9]{32}", ident) is None:
         raise ValueError("Uncommitted Autopilot reservation lacks an original Agent ID")
-    storage = state.root / "runs"
-    suffixes = (
-        "", ".input", ".inventory.json", ".protocol", ".scope.json",
-        ".mcp-native.jsonl", ".mcp-preflight.jsonl",
-    )
-    native_paths = [storage / (ident + suffix) for suffix in suffixes]
-    if agent_sources.run_id_exists(state, ident) or any(path.exists() or path.is_symlink() for path in native_paths):
+    native_paths = agent_runs.attempt_artifact_paths(state, ident)
+    if agent_sources.run_id_exists(state, ident) or any(os.path.lexists(path) for path in native_paths):
         raise ValueError(f"Uncommitted Autopilot reservation {ident} already has native Agent evidence")
 
 

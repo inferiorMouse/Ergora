@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import stat
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -189,11 +190,13 @@ def _acceptance_leaf_row(
         if not isinstance(leaf_cache, dict) or path not in leaf_cache:
             raise PreverifyStaleError(f"Preverified leaf receipt missing for {path}")
         key, cached_receipt, cached_err = leaf_cache[path]
-        if key != _leaf_receipt_state_key(ctx, run, leaf):
-            raise PreverifyStaleError(f"Preverified leaf receipt generation changed for {path}")
-        if cached_err is not None:
-            return {**row, "status": "unverified", "verdict": None, "summary": f"Original receipt verification failed for {path}: {cached_err}"}
-        return {**row, "summary": cached_receipt["summary"], "verdict": cached_receipt["verdict"]}
+        cur_key = _leaf_receipt_state_key(ctx, run, leaf)
+        if key is not None and cur_key is not None:
+            if key != cur_key:
+                raise PreverifyStaleError(f"Preverified leaf receipt generation changed for {path}")
+            if cached_err is not None:
+                return {**row, "status": "unverified", "verdict": None, "summary": f"Original receipt verification failed for {path}: {cached_err}"}
+            return {**row, "summary": cached_receipt["summary"], "verdict": cached_receipt["verdict"]}
     try:
         receipt = _receipts.verify_leaf(ctx.state, run, leaf).receipt
     except (ValueError, OSError) as error:
@@ -238,45 +241,67 @@ def _file_generation(path: Path) -> list[int] | None:
         st = os.lstat(path)
     except OSError:
         return None
-    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_nlink]
+    return [st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_nlink]
 
 
-def _tree_generations(root: Path, *, max_entries: int = 4096) -> list[tuple[str, list[int] | None]] | None:
-    """Fast metadata-only lstat generations for every member beneath a frozen directory."""
+def _collect_dir_children(
+    root: Path, cur: Path, rows: list[tuple[str, list[int] | None]], stack: list[Path], max_entries: int,
+) -> bool:
+    try:
+        with os.scandir(cur) as entries:
+            children = sorted(entries, key=lambda item: item.name)
+    except OSError:
+        return False
+    for entry in children:
+        child = Path(entry.path)
+        gen = _file_generation(child)
+        if gen is None:
+            return False
+        rows.append((child.relative_to(root).as_posix(), gen))
+        if len(rows) > max_entries:
+            return False
+        if stat.S_ISDIR(gen[2]):
+            stack.append(child)
+    return True
+
+
+def _tree_generations(root: Path, *, max_entries: int = 4096) -> list[tuple[str, list[int] | None]] | str | None:
+    """Fast metadata-only lstat generations beneath a frozen directory.
+
+    Returns ``"absent"`` when ``root`` does not exist, a complete list of relative entries
+    with lstat tuples (including ``st_mode``) when bounded and readable, or ``None`` when
+    unreadable, symlinked, or over ``max_entries`` (indeterminate; ineligible for cache reuse).
+    """
+    if not os.path.lexists(root):
+        return "absent"
     root_gen = _file_generation(root)
-    if root_gen is None:
+    if root_gen is None or stat.S_ISLNK(root_gen[2]):
         return None
     rows: list[tuple[str, list[int] | None]] = [(".", root_gen)]
+    if not stat.S_ISDIR(root_gen[2]):
+        return rows
     stack = [root]
     while stack:
-        cur = stack.pop()
-        try:
-            children = sorted(cur.iterdir(), key=lambda p: p.name)
-        except OSError:
+        if not _collect_dir_children(root, stack.pop(), rows, stack, max_entries):
             return None
-        for child in children:
-            rel = child.relative_to(root).as_posix()
-            gen = _file_generation(child)
-            rows.append((rel, gen))
-            if len(rows) > max_entries:
-                return None
-            if child.is_dir() and not child.is_symlink():
-                stack.append(child)
     return rows
 
 
-def _repo_view_generation(run_dir: Path, rv: Any) -> dict[str, Any] | None:
+def _repo_view_generation(run_dir: Path, rv: Any) -> tuple[bool, dict[str, Any] | None]:
     if not isinstance(rv, dict):
-        return None
+        return True, None
     commit = rv.get("commit")
     if not isinstance(commit, str) or not commit:
-        return None
+        return True, None
     repo_root = run_dir / "artifacts" / "workspace-repo"
-    return {
+    tree_gens = _tree_generations(repo_root / commit)
+    if tree_gens is None:
+        return False, None
+    return True, {
         "commit": commit,
         "sha256": rv.get("sha256"),
         "meta_gen": _file_generation(repo_root / f"{commit}.json"),
-        "tree_gens": _tree_generations(repo_root / commit),
+        "tree_gens": tree_gens,
     }
 
 
@@ -284,17 +309,21 @@ def _block_table_generation(run_dir: Path, ws_artifact: Any) -> list[int] | None
     if not isinstance(ws_artifact, dict):
         return None
     handle = ws_artifact.get("handle")
-    table_ref = handle.get("block_table") if isinstance(handle, dict) else None
     blocks_dir = run_dir / "artifacts" / "blocks"
-    if isinstance(table_ref, str) and table_ref:
-        return _file_generation(blocks_dir / Path(table_ref).name)
+    if isinstance(handle, dict):
+        handle_sha = handle.get("sha256")
+        if isinstance(handle_sha, str) and handle_sha:
+            return _file_generation(blocks_dir / f"{handle_sha}.blocks")
+        table_ref = handle.get("block_table")
+        if isinstance(table_ref, str) and table_ref:
+            return _file_generation(blocks_dir / Path(table_ref).name)
     sha = ws_artifact.get("sha256")
     if isinstance(sha, str) and sha:
-        return _file_generation(blocks_dir / f"{sha}.blocks.json")
+        return _file_generation(blocks_dir / f"{sha}.blocks")
     return None
 
 
-def _workspace_capture_state_key(run_dir: Path, run: dict[str, Any], leaf: dict[str, Any]) -> str:
+def _workspace_capture_state_key(run_dir: Path, run: dict[str, Any], leaf: dict[str, Any]) -> str | None:
     node = run["node_states"].get(leaf["path"], {})
     agent_run_id = node.get("last_run_id")
     ws_root = run_dir / "artifacts" / "workspace"
@@ -303,6 +332,9 @@ def _workspace_capture_state_key(run_dir: Path, run: dict[str, Any], leaf: dict[
     ws_receipt = node.get("workspace_receipt")
     ws_artifact = node.get("workspace_artifact")
     rv = ws_receipt.get("workspace_repo_view") if isinstance(ws_receipt, dict) else None
+    rv_ok, rv_gen = _repo_view_generation(run_dir, rv)
+    if not rv_ok:
+        return None
     return canonical_sha256({
         "last_run_id": agent_run_id,
         "completed_round": node.get("completed_round"),
@@ -312,31 +344,40 @@ def _workspace_capture_state_key(run_dir: Path, run: dict[str, Any], leaf: dict[
         "receipt_gen": receipt_gen,
         "artifact_gen": artifact_gen,
         "block_table_gen": _block_table_generation(run_dir, ws_artifact),
-        "repo_view_gen": _repo_view_generation(run_dir, rv),
+        "repo_view_gen": rv_gen,
         "acceptance_record_gen": _file_generation(run_dir / "acceptance-command.json"),
     })
 
 
-def _prepared_input_generations(runs_dir: Path, agent_run_id: str, input_dir_raw: Any) -> dict[str, Any]:
-    gens: dict[str, Any] = {
-        "dot_input": _tree_generations(runs_dir / f"{agent_run_id}.input", max_entries=128),
-    }
+def _prepared_input_generations(runs_dir: Path, agent_run_id: str, input_dir_raw: Any) -> dict[str, Any] | None:
+    dot_input = _tree_generations(runs_dir / f"{agent_run_id}.input", max_entries=1024)
+    if dot_input is None:
+        return None
+    gens: dict[str, Any] = {"dot_input": dot_input}
     if isinstance(input_dir_raw, str) and input_dir_raw:
-        gens["recorded_input"] = _tree_generations(Path(input_dir_raw), max_entries=128)
+        rec = _tree_generations(Path(input_dir_raw), max_entries=1024)
+        if rec is None:
+            return None
+        gens["recorded_input"] = rec
     return gens
 
 
-def _leaf_receipt_state_key(ctx: ExecContext, run: dict[str, Any], leaf: dict[str, Any]) -> str:
+def _leaf_receipt_state_key(ctx: ExecContext, run: dict[str, Any], leaf: dict[str, Any]) -> str | None:
     node = run["node_states"].get(leaf["path"], {})
     agent_run_id = node.get("last_run_id")
     runs_dir = ctx.state.root / "runs"
     has_id = isinstance(agent_run_id, str) and bool(agent_run_id)
     run_root = runs_dir / agent_run_id if has_id else None
-    dep_ws = {
-        dep: _workspace_capture_state_key(ctx.run_dir, run, {"path": dep})
-        for dep in leaf.get("depends_on", ())
-        if isinstance(run["node_states"].get(dep), dict) and run["node_states"][dep].get("workspace_artifact") is not None
-    }
+    input_gens = _prepared_input_generations(runs_dir, str(agent_run_id), node.get("last_input_dir")) if has_id else None
+    if has_id and input_gens is None:
+        return None
+    dep_ws: dict[str, str] = {}
+    for dep in leaf.get("depends_on", ()):
+        if isinstance(run["node_states"].get(dep), dict) and run["node_states"][dep].get("workspace_artifact") is not None:
+            dep_key = _workspace_capture_state_key(ctx.run_dir, run, {"path": dep})
+            if dep_key is None:
+                return None
+            dep_ws[dep] = dep_key
     return canonical_sha256({
         "last_run_id": agent_run_id,
         "last_input_digest": node.get("last_input_digest"),
@@ -348,7 +389,7 @@ def _leaf_receipt_state_key(ctx: ExecContext, run: dict[str, Any], leaf: dict[st
         "result_gen": _file_generation(run_root / "result.json") if run_root is not None else None,
         "out_gen": _file_generation(run_root / "output.md") if run_root is not None else None,
         "prompt_gen": _file_generation(run_root / "prompt.txt") if run_root is not None else None,
-        "input_gens": _prepared_input_generations(runs_dir, str(agent_run_id), node.get("last_input_dir")) if has_id else None,
+        "input_gens": input_gens,
         "scope_gen": _file_generation(runs_dir / f"{agent_run_id}.scope.json") if has_id else None,
         "mcp_native_gen": _file_generation(runs_dir / f"{agent_run_id}.mcp-native.jsonl") if has_id else None,
         "mcp_preflight_gen": _file_generation(runs_dir / f"{agent_run_id}.mcp-preflight.jsonl") if has_id else None,
@@ -361,25 +402,31 @@ def preverify_round_workspace_evidence(
     ctx: ExecContext, run: dict[str, Any], leaves: Sequence[dict[str, Any]],
 ) -> dict[str, Any]:
     """Verify immutable sealed workspace captures, repo views, and native leaf receipts OUTSIDE .state.lock."""
-    captures: dict[str, tuple[str, tuple[dict[str, Any], dict[str, Any]] | None, str | None]] = {}
-    leaf_receipts: dict[str, tuple[str, dict[str, Any] | None, str | None]] = {}
+    captures: dict[str, tuple[str | None, tuple[dict[str, Any], dict[str, Any]] | None, str | None]] = {}
+    leaf_receipts: dict[str, tuple[str | None, dict[str, Any] | None, str | None]] = {}
     for leaf in leaves:
         path = leaf["path"]
         node = run.get("node_states", {}).get(path)
         if _workspace.workspace_authorized(run["config"], leaf):
             key = _workspace_capture_state_key(ctx.run_dir, run, leaf)
-            try:
-                verified = _store.verify_completed_workspace_leaf(ctx.run_dir, run, leaf)
-                captures[path] = (key, verified, None)
-            except (OSError, ValueError) as error:
-                captures[path] = (key, None, str(error))
+            if key is None:
+                captures[path] = (None, None, None)
+            else:
+                try:
+                    verified = _store.verify_completed_workspace_leaf(ctx.run_dir, run, leaf)
+                    captures[path] = (key, verified, None)
+                except (OSError, ValueError) as error:
+                    captures[path] = (key, None, str(error))
         if isinstance(node, dict) and node.get("status") == "completed" and _store.live_runner_outcome(ctx, run, path) is None:
             lkey = _leaf_receipt_state_key(ctx, run, leaf)
-            try:
-                receipt = _receipts.verify_leaf(ctx.state, run, leaf).receipt
-                leaf_receipts[path] = (lkey, receipt, None)
-            except (OSError, ValueError) as error:
-                leaf_receipts[path] = (lkey, None, str(error))
+            if lkey is None:
+                leaf_receipts[path] = (None, None, None)
+            else:
+                try:
+                    receipt = _receipts.verify_leaf(ctx.state, run, leaf).receipt
+                    leaf_receipts[path] = (lkey, receipt, None)
+                except (OSError, ValueError) as error:
+                    leaf_receipts[path] = (lkey, None, str(error))
     return {"captures": captures, "leaf_receipts": leaf_receipts}
 
 
@@ -395,9 +442,11 @@ def _resolve_verified_workspace_capture(
         if not isinstance(captures, dict) or path not in captures:
             raise PreverifyStaleError(f"Preverified workspace capture missing for {path}")
         key, verified, err = captures[path]
-        if key != _workspace_capture_state_key(ctx.run_dir, run, leaf):
-            raise PreverifyStaleError(f"Preverified workspace capture generation changed for {path}")
-        return verified, err
+        cur_key = _workspace_capture_state_key(ctx.run_dir, run, leaf)
+        if key is not None and cur_key is not None:
+            if key != cur_key:
+                raise PreverifyStaleError(f"Preverified workspace capture generation changed for {path}")
+            return verified, err
     try:
         return _store.verify_completed_workspace_leaf(ctx.run_dir, run, leaf), None
     except (OSError, ValueError) as error:

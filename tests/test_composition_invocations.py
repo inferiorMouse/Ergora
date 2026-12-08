@@ -2773,7 +2773,7 @@ def test_workflow_tool_binds_one_original_campaign(prepared, tmp_path, monkeypat
         return {'status': terminal}
 
     def native_dispatch(argv, _cwd, output, _timeout, **options):
-        if argv[0] == 'git':
+        if Path(argv[0]).name in ('git', 'git.exe'):
             assert phase == 'source'
             return source_dispatch(argv, output, options['deadline'], options['stop_requested'])
         request = json.loads(Path(argv[-1]).read_text())

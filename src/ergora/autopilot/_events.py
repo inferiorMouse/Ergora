@@ -147,6 +147,23 @@ def _extract_seq_from_tail(tail: bytes, *, offset: int) -> int:
     return len(lines) if offset == 0 else 0
 
 
+def _repair_torn_event_tail_fd(fd: int) -> int | None:
+    """Repair an unterminated trailing line: preserve a complete sequential event or truncate a torn fragment."""
+    action, pos = _inspect_torn_event_tail(fd)
+    if action == "complete_missing_newline":
+        os.lseek(fd, pos, os.SEEK_SET)
+        written = os.write(fd, b"\n")
+        if written != 1:
+            raise OSError("Short write terminating Autopilot event log")
+        os.fsync(fd)
+        return pos + 1
+    if action == "truncate":
+        os.ftruncate(fd, pos)
+        os.fsync(fd)
+        return pos
+    return None
+
+
 def _peek_last_seq(path: Path, *, recover_torn_tail: bool = False) -> int:
     if not path.exists() and not path.is_symlink():
         return 0
@@ -158,13 +175,11 @@ def _peek_last_seq(path: Path, *, recover_torn_tail: bool = False) -> int:
         offset = max(0, size - _TAIL_SCAN_BYTES)
         tail = _read_fd_tail(fd, offset)
         if recover_torn_tail and tail and not tail.endswith(b"\n"):
-            valid_end = _find_valid_event_prefix_end(fd)
-            if valid_end is not None:
-                os.ftruncate(fd, valid_end)
-                os.fsync(fd)
-                if valid_end <= 0:
+            repaired_size = _repair_torn_event_tail_fd(fd)
+            if repaired_size is not None:
+                if repaired_size <= 0:
                     return 0
-                offset = max(0, valid_end - _TAIL_SCAN_BYTES)
+                offset = max(0, repaired_size - _TAIL_SCAN_BYTES)
                 tail = _read_fd_tail(fd, offset)
         seq = _extract_seq_from_tail(tail, offset=offset)
         if seq > 0:
@@ -181,25 +196,43 @@ def _read_last_event_byte(fd: int, size: int) -> bytes:
     return os.read(fd, 1)
 
 
-def _find_valid_event_prefix_end(fd: int) -> int | None:
-    """Return byte offset after the last valid newline-terminated JSON line, or None if not a simple torn tail."""
+def _inspect_torn_event_tail(fd: int) -> tuple[str, int]:
+    """Classify an unterminated trailing line without discarding a complete sequential event."""
     os.lseek(fd, 0, os.SEEK_SET)
     valid_end = 0
     offset = 0
+    last_seq = 0
     with os.fdopen(os.dup(fd), "rb", buffering=65_536) as stream:
         for raw_line in _iter_bounded_lines(stream):
             if raw_line is None:
-                return None
-            if raw_line.endswith(b"\n") and _parse_event_line(raw_line) is not None:
+                return "none", 0
+            if raw_line.endswith(b"\n"):
+                parsed = _parse_event_line(raw_line)
+                if parsed is None:
+                    return "none", 0
+                seq = parsed.get("seq")
+                if type(seq) is int and seq > last_seq:
+                    last_seq = seq
                 offset += len(raw_line)
                 valid_end = offset
                 continue
-            return None if b"\n" in raw_line else valid_end
-    return valid_end
+            if b"\n" in raw_line:
+                return "none", 0
+            # Unterminated final line: preserve it if it parses cleanly as the exact next sequential event.
+            trailing = _parse_event_line(raw_line + b"\n")
+            if (
+                trailing is not None
+                and type(trailing.get("seq")) is int
+                and trailing["seq"] == last_seq + 1
+                and isinstance(trailing.get("details"), dict)
+            ):
+                return "complete_missing_newline", offset + len(raw_line)
+            return "truncate", valid_end
+    return "truncate", valid_end
 
 
 def _recover_torn_event_tail(path: Path) -> None:
-    """Truncate an unterminated torn trailing fragment back to the last verified JSON line boundary."""
+    """Repair an unterminated trailing line by completing a valid event or truncating a torn fragment."""
     if not path.exists() and not path.is_symlink():
         return
     if is_link(path):
@@ -222,10 +255,7 @@ def _recover_torn_event_tail(path: Path) -> None:
             raise ValueError("Autopilot event log must be a regular file")
         if opened.st_size <= 0 or _read_last_event_byte(fd, opened.st_size) == b"\n":
             return
-        valid_end = _find_valid_event_prefix_end(fd)
-        if valid_end is not None:
-            os.ftruncate(fd, valid_end)
-            os.fsync(fd)
+        _repair_torn_event_tail_fd(fd)
     finally:
         os.close(fd)
 

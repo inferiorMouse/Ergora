@@ -850,14 +850,6 @@ def _verify_manifest_leaf_binding(
     return expected_nodes
 
 
-def _historical_review_report(leaves: list[dict[str, Any]], rows: Any) -> bool:
-    return (
-        isinstance(rows, list)
-        and all(isinstance(row, dict) and "review_requirement" not in row for row in rows)
-        and all("review_requirement" not in leaf for leaf in leaves if leaf["role"] == "reviewer")
-    )
-
-
 def _verify_reviewer_verdicts(
     run_id: str,
     report: dict[str, Any],
@@ -866,29 +858,9 @@ def _verify_reviewer_verdicts(
     *,
     leaves: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], ...]:
-    manifest_reviewers = {path for path, inst in manifest_agents.items() if inst.get("role") == "reviewer"}
-    reviewer_receipts = [receipt for receipt in receipts if receipt["role"] == "reviewer"]
-    if manifest_reviewers and not reviewer_receipts:
-        raise ValueError(f"Autopilot run {run_id} has zero verified reviewer receipts for frozen manifest")
-    if {receipt["node"] for receipt in reviewer_receipts} != manifest_reviewers:
-        raise ValueError(f"Autopilot run {run_id} verified reviewer receipts do not match frozen manifest reviewers")
-    expected_reviews = tuple(_receipts.review_row(item, manifest_agents[item["node"]]) for item in reviewer_receipts)
-    recorded_reviews = report.get("review_verdicts")
-    expected_report_rows = list(expected_reviews)
-    if _historical_review_report(leaves or [], recorded_reviews):
-        # The original report counted all reviewers. Verify that claim separately from current eligibility.
-        expected_report_rows = [{"node": row["node"], "verdict": row["verdict"]} for row in expected_reviews]
-    expected_all_approved = _checkpoints.reviews_approved(expected_report_rows)
-    recorded_all_approved = report.get("all_reviews_approved")
-    # Historical reports could claim approval even for an empty verified reviewer set.
-    if type(recorded_all_approved) is not bool or (expected_reviews and recorded_all_approved is not expected_all_approved):
-        raise ValueError(
-            f"Autopilot run {run_id} acceptance_report.all_reviews_approved contradicts verified leaf verdicts"
-        )
-    if recorded_reviews != expected_report_rows:
-        raise ValueError(
-            f"Autopilot run {run_id} acceptance_report.review_verdicts contradicts verified leaf verdicts"
-        )
+    expected_reviews, _ = _store.verify_report_reviewer_verdicts(
+        run_id, report, manifest_agents, receipts, leaves=leaves,
+    )
     return expected_reviews
 
 
@@ -1024,11 +996,13 @@ def _verify_live_run_for_handoff(
     _checkpoints.verify_benchmark_history(state, run_dir, run)
     verified_receipts = _verify_all_leaf_receipts(state, run, acceptance, manifest_agents, skipped)
     _store.verify_admitted_agent_membership(run_dir, run, run["leaves"], complete=True)
-    acc_passed = _verify_acceptance_command_for_handoff(run_dir, run, acceptance.report, safe_run_id)
-    if acceptance.acceptance_source == "auto_accept" and not acc_passed:
-        raise ValueError(
-            f"Autopilot run {safe_run_id} lacks verified final acceptance approval or auto-acceptance eligibility"
-        )
+    _store.verify_completed_final_decision(
+        run_dir,
+        run,
+        leaves=run["leaves"],
+        verified_receipts=verified_receipts,
+        leaf_specs=manifest_agents,
+    )
     return acceptance, verified_receipts, canonical_sha256(verified_receipts)
 
 

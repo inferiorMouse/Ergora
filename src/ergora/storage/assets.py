@@ -8,9 +8,9 @@ import math
 import os
 import stat
 import sys
-import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import ExitStack, closing, contextmanager, suppress
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
@@ -266,6 +266,23 @@ def _fsync_dir_fd(directory_fd: int) -> None:
             os.close(sync_fd)
 
 
+def make_publish_temp_name(destination_name: str) -> str:
+    """Return a publisher-owned sibling temporary filename bound to destination_name."""
+    if not destination_name or Path(destination_name).name != destination_name or destination_name in ('.', '..'):
+        raise ValueError('Expected a single filename for exclusive publication')
+    return f'.pending-{destination_name}-{uuid.uuid4().hex}'
+
+
+def _is_valid_publish_temp_name(destination_name: str, temp_name: Any) -> bool:
+    prefix = f'.pending-{destination_name}-'
+    return (
+        isinstance(temp_name, str)
+        and Path(temp_name).name == temp_name
+        and temp_name.startswith(prefix)
+        and len(temp_name) > len(prefix)
+    )
+
+
 def _read_publish_journal_at(directory_fd: int, pending_name: str, destination_name: str) -> dict | None:
     flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
     try:
@@ -289,9 +306,7 @@ def _read_publish_journal_at(directory_fd: int, pending_name: str, destination_n
         not isinstance(doc, dict)
         or doc.get('schema_version') != 1
         or doc.get('destination_name') != destination_name
-        or not isinstance(doc.get('temp_name'), str)
-        or Path(doc['temp_name']).name != doc['temp_name']
-        or not doc['temp_name'].startswith((f'.{destination_name}.pending-', '.pending-'))
+        or not _is_valid_publish_temp_name(destination_name, doc.get('temp_name'))
         or type(doc.get('st_dev')) is not int
         or type(doc.get('st_ino')) is not int
     ):
@@ -302,6 +317,8 @@ def _read_publish_journal_at(directory_fd: int, pending_name: str, destination_n
 def _write_publish_journal_exclusive_at(
     directory_fd: int, pending_name: str, destination_name: str, temporary_name: str,
 ) -> None:
+    if not _is_valid_publish_temp_name(destination_name, temporary_name):
+        raise ValueError(f'Exclusive publication requires a publisher-owned temporary name: {temporary_name}')
     tmp_info = os.lstat(temporary_name, dir_fd=directory_fd)
     if not stat.S_ISREG(tmp_info.st_mode):
         raise ValueError(f'Expected regular temporary file for exclusive publication: {temporary_name}')
@@ -312,17 +329,25 @@ def _write_publish_journal_exclusive_at(
         'st_dev': tmp_info.st_dev,
         'st_ino': tmp_info.st_ino,
     })
+    jtmp = f'.{destination_name}.jtmp-{uuid.uuid4().hex}'
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
-    jfd = os.open(pending_name, flags, 0o600, dir_fd=directory_fd)
+    jfd = os.open(jtmp, flags, 0o600, dir_fd=directory_fd)
     try:
-        with os.fdopen(jfd, 'wb') as stream:
-            jfd = -1
-            stream.write(payload)
-            stream.flush()
-            os.fsync(stream.fileno())
+        try:
+            with os.fdopen(jfd, 'wb') as stream:
+                jfd = -1
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+        finally:
+            if jfd >= 0:
+                os.close(jfd)
+        os.link(jtmp, pending_name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd, follow_symlinks=False)
+        _fsync_dir_fd(directory_fd)
     finally:
-        if jfd >= 0:
-            os.close(jfd)
+        with suppress(FileNotFoundError, OSError):
+            os.unlink(jtmp, dir_fd=directory_fd)
+    _fsync_dir_fd(directory_fd)
 
 
 def _recover_publisher_pending_link(
@@ -383,7 +408,12 @@ def _cleanup_prior_journal_locked(directory_fd: int, pending_name: str, destinat
 
 
 def publish_exclusive_at(
-    directory_fd: int, temporary_name: str, destination_name: str, *, sync_dir=None,
+    directory_fd: int,
+    temporary_name: str,
+    destination_name: str,
+    *,
+    sync_dir=None,
+    on_linked: Callable[[], None] | None = None,
 ) -> None:
     """Atomically publish a synced sibling temporary file inside a pinned POSIX directory without replacing."""
     sync = sync_dir or (lambda: os.fsync(directory_fd))
@@ -391,6 +421,8 @@ def publish_exclusive_at(
         _linux_renameat2_noreplace(temporary_name, destination_name, dir_fd=directory_fd)
         or _darwin_renameatx_noreplace(temporary_name, destination_name, dir_fd=directory_fd)
     ):
+        if on_linked is not None:
+            on_linked()
         sync()
         return
     pending_name = _publisher_pending_name(destination_name)
@@ -401,6 +433,8 @@ def publish_exclusive_at(
         try:
             os.link(temporary_name, destination_name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd, follow_symlinks=False)
             linked = True
+            if on_linked is not None:
+                on_linked()
             sync()
             os.unlink(temporary_name, dir_fd=directory_fd)
             sync()
@@ -415,9 +449,7 @@ def publish_exclusive_at(
 
 def write_exclusive_bytes_at(directory_fd: int, name: str, data: bytes) -> None:
     """Publish private bytes without replacing a name or reopening a pinned POSIX directory."""
-    if not name or Path(name).name != name or name in ('.', '..'):
-        raise ValueError('Expected a single filename')
-    temporary = f'.{name}.pending-' + uuid.uuid4().hex
+    temporary = make_publish_temp_name(name)
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory_fd)
     published = False
     try:
@@ -430,11 +462,18 @@ def write_exclusive_bytes_at(directory_fd: int, name: str, data: bytes) -> None:
                 os.unlink(temporary, dir_fd=directory_fd)
 
 
-def publish_exclusive_file(temporary: Path, destination: Path) -> None:
+def publish_exclusive_file(
+    temporary: Path,
+    destination: Path,
+    *,
+    on_linked: Callable[[], None] | None = None,
+) -> None:
     """Durably publish an already-synced sibling temporary file without replacing destination."""
     if os.name == 'nt':
         # Windows MoveFileW fails with FileExistsError if destination exists and leaves no hardlink to unlink.
         _retry_windows_sharing(lambda: os.rename(temporary, destination))
+        if on_linked is not None:
+            on_linked()
         fsync_directory(destination.parent)
         return
     flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
@@ -445,6 +484,7 @@ def publish_exclusive_file(temporary: Path, destination: Path) -> None:
             temporary.name,
             destination.name,
             sync_dir=lambda: fsync_directory(destination.parent),
+            on_linked=on_linked,
         )
     finally:
         os.close(dir_fd)
@@ -465,14 +505,21 @@ def _retry_windows_sharing(operation, *, codes: tuple[int, ...] = (5, 32)):
 
 def write_atomic_bytes(path: Path, data: bytes, *, mode: int = 0o600, exclusive: bool = False) -> None:
     """Durably write bytes via a sibling temp file, fsync, atomic link/replace, and parent fsync."""
-    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix='.pending-')
-    temp_path = Path(temporary)
+    temp_path = path.parent / make_publish_temp_name(path.name)
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, 'O_NOFOLLOW', 0)
+        | getattr(os, 'O_BINARY', 0)
+    )
+    descriptor = os.open(temp_path, flags, 0o600)
     try:
         _write_synced_bytes(descriptor, data, mode)
         if exclusive:
             publish_exclusive_file(temp_path, path)
         else:
-            _retry_windows_sharing(lambda: os.replace(temporary, path))
+            _retry_windows_sharing(lambda: os.replace(temp_path, path))
             fsync_directory(path.parent)
     finally:
         if temp_path.exists():
@@ -1003,12 +1050,15 @@ def rename_exclusive(staged: Path, destination: Path, *, dir_fd: int | None = No
     elif sys.platform == "linux":
         rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
         if rename is None:
-            raise ValueError("Atomic publication requires Linux renameat2 or Windows")
+            raise ValueError("Atomic publication requires Linux renameat2, macOS renameatx_np, or Windows")
         rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
         rename.restype = ctypes.c_int
         base = -100 if dir_fd is None else dir_fd  # AT_FDCWD
         if rename(base, os.fsencode(staged), base, os.fsencode(destination), 1) != 0:  # RENAME_NOREPLACE
             code = ctypes.get_errno()
             raise OSError(code, os.strerror(code), str(destination))
+    elif sys.platform == "darwin":
+        if not _darwin_renameatx_noreplace(str(staged), str(destination), dir_fd=dir_fd):
+            raise ValueError("Atomic publication requires Linux renameat2, macOS renameatx_np, or Windows")
     else:
-        raise ValueError("Atomic publication is supported on Linux and Windows")
+        raise ValueError("Atomic publication is supported on Linux, macOS, and Windows")

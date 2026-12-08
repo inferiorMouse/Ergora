@@ -1798,15 +1798,13 @@ def _event_acceptance_witness(run_dir: Path) -> tuple[bool, bool, str | None]:
 
 
 def _opening_acceptance_record_digest(run_dir: Path, run: dict[str, Any]) -> tuple[bool, str | None]:
-    """Read and cross-check all present immutable opening witnesses (leaf-bindings.json and run_started)."""
+    """Read and cross-check both independent opening witnesses (leaf-bindings.json and run_started)."""
     pins_present, pins_has, pins_digest = _pins_acceptance_witness(run_dir, run)
     ev_present, ev_has, ev_digest = _event_acceptance_witness(run_dir)
-    if pins_present and ev_present and (pins_has != ev_has or (pins_has and pins_digest != ev_digest)):
-        raise ValueError("Immutable opening witnesses disagree on acceptance_command_record_sha256")
-    if pins_has:
+    if pins_has or ev_has:
+        if not (pins_present and ev_present and pins_has and ev_has and pins_digest == ev_digest):
+            raise ValueError("Immutable opening witnesses are incomplete or disagree on acceptance_command_record_sha256")
         return True, pins_digest
-    if ev_has:
-        return True, ev_digest
     return False, None
 
 
@@ -1937,9 +1935,10 @@ def verify_completed_acceptance_command(
         receipt = verified[0] if verified is not None else None
         if not isinstance(receipt, dict):
             raise ValueError(f"Autopilot run {label_id} producer {leaf['path']} lacks sealed capture")
-        all_passed = all_passed and _producer_acceptance_passed(
+        producer_passed = _producer_acceptance_passed(
             receipt, expected_acc, f"Autopilot run {label_id} producer {leaf['path']}",
         )
+        all_passed = all_passed and producer_passed
     if acc_report.get("passed") is not all_passed:
         raise ValueError(
             f"Autopilot run {label_id} acceptance_command report verdict disagrees with sealed producer captures"
@@ -1947,16 +1946,61 @@ def verify_completed_acceptance_command(
     return all_passed
 
 
-def verify_completed_acceptance_basis(
-    run_dir: Path, run: dict[str, Any], *, leaves: list[dict[str, Any]] | None = None,
-) -> bool:
-    """Enforce acceptance_command admission and human-vs-auto final acceptance basis for completed runs."""
-    acc_passed = verify_completed_acceptance_command(run_dir, run, leaves=leaves)
-    if load_admitted_acceptance_command(run_dir, run) is None:
-        return True
+def _historical_review_report_rows(leaves: list[dict[str, Any]], rows: Any) -> bool:
+    return (
+        isinstance(rows, list)
+        and all(isinstance(row, dict) and "review_requirement" not in row for row in rows)
+        and all("review_requirement" not in leaf for leaf in leaves if leaf.get("role") == "reviewer")
+    )
+
+
+def verify_report_reviewer_verdicts(
+    label_id: str,
+    report: dict[str, Any],
+    leaf_specs: dict[str, dict[str, Any]],
+    verified_receipts: list[dict[str, Any]],
+    *,
+    leaves: list[dict[str, Any]] | None = None,
+) -> tuple[tuple[dict[str, Any], ...], bool]:
+    """Recompute and verify reviewer verdicts and all_reviews_approved against reopened leaf receipts."""
+    manifest_reviewers = {path for path, inst in leaf_specs.items() if inst.get("role") == "reviewer"}
+    reviewer_receipts = [receipt for receipt in verified_receipts if receipt.get("role") == "reviewer"]
+    if manifest_reviewers and not reviewer_receipts:
+        raise ValueError(f"Autopilot run {label_id} has zero verified reviewer receipts for frozen manifest")
+    if {receipt["node"] for receipt in reviewer_receipts} != manifest_reviewers:
+        raise ValueError(f"Autopilot run {label_id} verified reviewer receipts do not match frozen manifest reviewers")
+    expected_reviews = tuple(
+        {
+            "node": item["short_node"],
+            "verdict": item["verdict"],
+            "review_requirement": leaf_specs[item["node"]].get("review_requirement", "required"),
+        }
+        for item in reviewer_receipts
+    )
+    recorded_reviews = report.get("review_verdicts")
+    expected_report_rows = list(expected_reviews)
+    if _historical_review_report_rows(leaves or [], recorded_reviews):
+        expected_report_rows = [{"node": row["node"], "verdict": row["verdict"]} for row in expected_reviews]
+    required_reviews = [row for row in expected_report_rows if row.get("review_requirement", "required") == "required"]
+    expected_all_approved = bool(required_reviews) and all(row["verdict"] == "approve" for row in required_reviews)
+    recorded_all_approved = report.get("all_reviews_approved")
+    if type(recorded_all_approved) is not bool or (expected_reviews and recorded_all_approved is not expected_all_approved):
+        raise ValueError(
+            f"Autopilot run {label_id} acceptance_report.all_reviews_approved contradicts verified leaf verdicts"
+        )
+    if recorded_reviews != expected_report_rows:
+        raise ValueError(
+            f"Autopilot run {label_id} acceptance_report.review_verdicts contradicts verified leaf verdicts"
+        )
+    return expected_reviews, expected_all_approved
+
+
+def _has_human_final_approval(run: dict[str, Any]) -> bool:
     run_round = run.get("round")
+    if type(run_round) is not int or run_round < 1:
+        return False
     decisions = run.get("decision_history")
-    human_accepted = isinstance(decisions, list) and any(
+    return isinstance(decisions, list) and any(
         isinstance(item, dict)
         and item.get("action") == "approve"
         and item.get("node") == profiles.FINAL_ACCEPT_GATE
@@ -1965,11 +2009,60 @@ def verify_completed_acceptance_basis(
         and item["round"] == run_round
         for item in decisions
     )
+
+
+def verify_completed_final_decision(
+    run_dir: Path,
+    run: dict[str, Any],
+    *,
+    leaves: list[dict[str, Any]],
+    verified_receipts: list[dict[str, Any]],
+    leaf_specs: dict[str, dict[str, Any]] | None = None,
+) -> tuple[str, tuple[dict[str, Any], ...], bool]:
+    """Single final-decision validator shared by handoff and observer (commandless and command-bearing)."""
+    label_id = str(run.get("run_id") or run_dir.name)
+    run_round = run.get("round")
     report = run.get("acceptance_report")
+    if not isinstance(report, dict) or type(report.get("schema_version")) is not int or report["schema_version"] != 1:
+        raise ValueError(f"Autopilot run {label_id} has missing or invalid acceptance_report")
+    if (
+        report.get("run_id") != label_id
+        or report.get("project") != run.get("project")
+        or report.get("manifest_digest") != run.get("manifest_digest")
+        or type(report.get("round")) is not int
+        or report["round"] != run_round
+    ):
+        raise ValueError(f"Autopilot run {label_id} acceptance_report does not match run identity")
+    if "verdict" in report and report["verdict"] != "accepted":
+        raise ValueError(
+            f"Autopilot run {label_id} acceptance_report verdict is {report['verdict']!r}; expected 'accepted'"
+        )
+    specs = leaf_specs if leaf_specs is not None else {str(leaf["path"]): leaf for leaf in leaves}
+    expected_reviews, expected_all_approved = verify_report_reviewer_verdicts(
+        label_id, report, specs, verified_receipts, leaves=leaves,
+    )
+    acc_passed = verify_completed_acceptance_command(run_dir, run, leaves=leaves, safe_run_id=label_id)
+    human_accepted = _has_human_final_approval(run)
     checkpoints = run.get("checkpoints")
     final_gate = checkpoints.get(profiles.FINAL_ACCEPT_GATE) if isinstance(checkpoints, dict) else None
     final_mode = final_gate.get("mode") if isinstance(final_gate, dict) else None
-    auto_accepted = isinstance(report, dict) and report.get("all_reviews_approved") is True and final_mode == "auto" and acc_passed
+    readonly_reviewless_auto = (
+        not expected_reviews
+        and bool(leaves)
+        and report.get("evidence_trust") is None
+        and "benchmark" not in (run.get("config") or {}).get("loop", {})
+        and all("capability" not in leaf and bool(leaf.get("readonly_safe")) for leaf in leaves)
+    )
+    auto_accepted = (
+        final_mode == "auto"
+        and acc_passed
+        and (
+            (report.get("all_reviews_approved") is True and expected_all_approved)
+            or readonly_reviewless_auto
+        )
+    )
     if not (human_accepted or auto_accepted):
-        raise ValueError("Completed run lacks verified final acceptance approval or passing host acceptance_command")
-    return acc_passed
+        raise ValueError(
+            f"Autopilot run {label_id} lacks verified final acceptance approval or auto-acceptance eligibility"
+        )
+    return ("human_final_accept" if human_accepted else "auto_accept"), expected_reviews, acc_passed

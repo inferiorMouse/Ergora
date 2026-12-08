@@ -534,7 +534,7 @@ def test_acceptance_seccomp_subreaper_and_exec_ack_enforced(tmp_path: Path) -> N
     ack = os.read(ack_r, 64)
     os.close(ack_r)
     assert proc.returncode == 0, err.decode("utf-8", errors="replace")
-    assert ack == b"E"
+    assert ack.splitlines() == [b"E", b"R"]
     text = out.decode("utf-8", errors="replace")
     for label in ("chmod", "kill", "setsid", "unix_sock", "udp_sock"):
         assert f"{label}_DENIED" in text
@@ -560,4 +560,111 @@ def test_acceptance_seccomp_subreaper_and_exec_ack_enforced(tmp_path: Path) -> N
     proc2.communicate(input=b"G", timeout=15)
     ack2 = os.read(ack_r2, 64)
     os.close(ack_r2)
-    assert ack2.startswith(b"EX")
+    assert any(line.startswith(b"EX") for line in ack2.splitlines())
+
+    # 3. P2-7: Real surviving, environment-scrubbed descendant is reaped by subreaper on normal exit AND on SIGTERM!
+    import signal
+    import time
+
+    pid_file = scratch / "descendant.pid"
+    spawn_script = (
+        "import os, subprocess, sys, time\n"
+        f"pid_file = {str(pid_file)!r}\n"
+        "child = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import os, time; os.environ.clear(); time.sleep(60)'],\n"
+        "    env={},\n"
+        ")\n"
+        "open(pid_file, 'w').write(str(child.pid))\n"
+        "if len(sys.argv) > 1 and sys.argv[1] == 'stay':\n"
+        "    time.sleep(60)\n"
+    )
+    # 3a. Parent exits immediately while env-scrubbed descendant tries to survive: subreaper kills & reaps before R!
+    ack_r3, ack_w3 = os.pipe()
+    cmd_desc = landlock.wrap_command(
+        [sys.executable, "-c", spawn_script],
+        policy,
+        policy_file=pfile,
+        chdir=checkout,
+        isolated_python=True,
+        start_gate_stdin=True,
+        seccomp_profile="acceptance",
+        subreaper=True,
+        ack_fd=ack_w3,
+    )
+    proc3 = subprocess.Popen(
+        cmd_desc, cwd=str(scratch), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(ack_w3,),
+    )
+    os.close(ack_w3)
+    proc3.communicate(input=b"G", timeout=15)
+    ack3 = os.read(ack_r3, 64)
+    os.close(ack_r3)
+    assert ack3.splitlines() == [b"E", b"R"]
+    desc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(desc_pid, 0)
+
+    # 3b. STOP / SIGTERM sent to subreaper while parent + env-scrubbed descendant are running kills whole tree and emits R!
+    pid_file.unlink()
+    ack_r4, ack_w4 = os.pipe()
+    cmd_stop = landlock.wrap_command(
+        [sys.executable, "-c", spawn_script, "stay"],
+        policy,
+        policy_file=pfile,
+        chdir=checkout,
+        isolated_python=True,
+        start_gate_stdin=True,
+        seccomp_profile="acceptance",
+        subreaper=True,
+        ack_fd=ack_w4,
+    )
+    proc4 = subprocess.Popen(
+        cmd_stop, cwd=str(scratch), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(ack_w4,),
+    )
+    os.close(ack_w4)
+    assert proc4.stdin is not None
+    proc4.stdin.write(b"G")
+    proc4.stdin.flush()
+    proc4.stdin.close()
+    deadline = time.monotonic() + 10.0
+    while not pid_file.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert pid_file.exists()
+    desc_pid2 = int(pid_file.read_text(encoding="utf-8").strip())
+    proc4.send_signal(signal.SIGTERM)
+    proc4.wait(timeout=15)
+    ack4 = os.read(ack_r4, 64)
+    os.close(ack_r4)
+    assert ack4.splitlines() == [b"E", b"R"]
+    with pytest.raises(ProcessLookupError):
+        os.kill(desc_pid2, 0)
+
+    # 4. P0-2: Default-deny seccomp-BPF blocks unshare(CLONE_NEWUSER) with EPERM!
+    unshare_script = (
+        "import ctypes, errno\n"
+        "libc = ctypes.CDLL(None, use_errno=True)\n"
+        "rc = libc.unshare(0x10000000)\n"
+        "assert rc == -1 and ctypes.get_errno() == errno.EPERM, (rc, ctypes.get_errno())\n"
+        "print('UNSHARE_DENIED')\n"
+    )
+    ack_r5, ack_w5 = os.pipe()
+    cmd_un = landlock.wrap_command(
+        [sys.executable, "-c", unshare_script],
+        policy,
+        policy_file=pfile,
+        chdir=checkout,
+        isolated_python=True,
+        start_gate_stdin=True,
+        seccomp_profile="acceptance",
+        subreaper=True,
+        ack_fd=ack_w5,
+    )
+    proc5 = subprocess.Popen(
+        cmd_un, cwd=str(scratch), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(ack_w5,),
+    )
+    os.close(ack_w5)
+    out5, err5 = proc5.communicate(input=b"G", timeout=15)
+    ack5 = os.read(ack_r5, 64)
+    os.close(ack_r5)
+    assert proc5.returncode == 0, err5.decode("utf-8", errors="replace")
+    assert b"UNSHARE_DENIED" in out5
+    assert ack5.splitlines() == [b"E", b"R"]

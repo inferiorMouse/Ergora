@@ -29,7 +29,6 @@ from ergora.storage.assets import (
     fsync_directory,
     open_windows_nofollow_fd,
     publish_directory,
-    read_regular_bytes,
     write_atomic_text,
 )
 from ergora.storage.assets import is_link as _is_link
@@ -48,14 +47,48 @@ from ergora.storage.state import (
 _ACTIVE_COPY_ROOT_FD: ContextVar[int | None] = ContextVar("_ACTIVE_COPY_ROOT_FD", default=None)
 _SOURCE_EXCLUSIONS = frozenset({".schema.lock", "ergora.sqlite3", "ergora.sqlite3-wal", "ergora.sqlite3-shm", "ergora.sqlite3-journal"})
 _MAX_MANIFEST_BYTES = 16 * 1_048_576
+_WIN_FORBIDDEN_CHARS = frozenset('<>:"/\\|?*')
+_WIN_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+    *(f"COM{i}" for i in range(10)),
+    *(f"LPT{i}" for i in range(10)),
+    *(f"COM{s}" for s in ("\u00b9", "\u00b2", "\u00b3")),
+    *(f"LPT{s}" for s in ("\u00b9", "\u00b2", "\u00b3")),
+})
 
 
 def _relative(value: str) -> Path:
-    path = PurePosixPath(value)
-    if (path.is_absolute() or PureWindowsPath(value).drive or path.as_posix() != value or
-            not path.parts or any(part in (".", "..") for part in path.parts) or "\\" in value or "\0" in value):
+    if not isinstance(value, str) or not value or "\\" in value or "\0" in value:
         raise ValueError(f"Unsafe state backup path: {value!r}")
+    path = PurePosixPath(value)
+    if path.is_absolute() or PureWindowsPath(value).drive or path.as_posix() != value or not path.parts:
+        raise ValueError(f"Unsafe state backup path: {value!r}")
+    for part in path.parts:
+        if (
+            not part
+            or part in (".", "..")
+            or part.endswith((" ", "."))
+            or any(ord(ch) < 32 or ord(ch) == 127 or ch in _WIN_FORBIDDEN_CHARS for ch in part)
+        ):
+            raise ValueError(f"Unsafe state backup path: {value!r}")
+        if part.split(".", 1)[0].rstrip(" ").upper() in _WIN_RESERVED_NAMES:
+            raise ValueError(f"Unsafe state backup path: {value!r}")
     return Path(*path.parts)
+
+
+def _staging_target(base: Path, relative_name: str) -> Path:
+    """Resolve relative_name inside base after strict component validation and containment proof."""
+    rel = _relative(relative_name)
+    base_resolved = base.resolve()
+    candidate = base / rel
+    if not candidate.resolve().is_relative_to(base_resolved):
+        raise ValueError(f"State backup path escapes staging root: {relative_name!r}")
+    cur = base
+    for part in rel.parts:
+        cur = cur / part
+        if os.path.lexists(cur) and _is_link(cur):
+            raise ValueError(f"State backup staging refuses symlink component: {relative_name!r}")
+    return candidate
 
 
 @contextmanager
@@ -174,14 +207,17 @@ def _listdir_pinned(current: Path, dir_fd: int | None) -> list[str]:
         os.close(read_fd)
 
 
-def _copy_regular_verified(
+def _stream_regular_verified(
     root: Path,
     relative_name: str,
     target: Path,
     expected_details: dict,
 ) -> None:
-    """Stream regular file bytes from a pinned no-follow handle without path-based reopen."""
+    """Stream regular file bytes from a pinned no-follow handle with strict expected-size enforcement."""
     rel = _relative(relative_name)
+    expected_size = expected_details["size"]
+    if type(expected_size) is not int or expected_size < 0:
+        raise ValueError(f"Invalid manifest size for state file: {relative_name}")
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     root_fd = _ACTIVE_COPY_ROOT_FD.get()
     owned_fd: int | None = None
@@ -194,12 +230,20 @@ def _copy_regular_verified(
         with dir_cm as dir_fd:
             open_kw = {"dir_fd": dir_fd, "entry_name": rel.name} if dir_fd is not None else {}
             with _open_regular(root / rel, relative_name, **open_kw) as (stream, details):
+                if details.st_size != expected_size or stat.S_IMODE(details.st_mode) != expected_details["mode"]:
+                    raise ValueError(f"State file changed while copying: {relative_name}")
                 hasher = hashlib.sha256()
                 size = 0
                 with open(target, "wb") as out:
-                    while chunk := stream.read(65536):
-                        hasher.update(chunk)
+                    while True:
+                        remaining = expected_size - size
+                        chunk = stream.read(min(65536, remaining + 1))
+                        if not chunk:
+                            break
                         size += len(chunk)
+                        if size > expected_size:
+                            raise ValueError(f"State file grew past manifest size while copying: {relative_name}")
+                        hasher.update(chunk)
                         out.write(chunk)
                     out.flush()
                     os.fsync(out.fileno())
@@ -208,7 +252,7 @@ def _copy_regular_verified(
                     raise ValueError(f"State file changed while copying: {relative_name}")
                 if (
                     hasher.hexdigest() != expected_details["sha256"]
-                    or size != expected_details["size"]
+                    or size != expected_size
                     or stat.S_IMODE(details.st_mode) != expected_details["mode"]
                 ):
                     raise ValueError(f"State file changed while copying: {relative_name}")
@@ -217,6 +261,16 @@ def _copy_regular_verified(
     finally:
         if owned_fd is not None:
             os.close(owned_fd)
+
+
+def _copy_regular_verified(
+    root: Path,
+    relative_name: str,
+    target: Path,
+    expected_details: dict,
+) -> None:
+    """Copy a verified regular file into a backup or restore staging tree."""
+    _stream_regular_verified(root, relative_name, target, expected_details)
 
 
 def _chmod_tree_writable_for_cleanup(root: Path) -> None:
@@ -548,13 +602,7 @@ def _check_assets(db: sqlite3.Connection, data: Path, original_home: Path) -> di
     return {**checked, **issues.validate_storage(db), **issue_writebacks.validate_storage(db)}
 
 
-def verify(backup: Path) -> dict:
-    if not backup.is_dir() or _is_link(backup) or _is_link(backup / "manifest.json"):
-        raise ValueError("State backup and manifest must not be symbolic links")
-    try:
-        encoded = read_regular_bytes(backup / "manifest.json", max_bytes=_MAX_MANIFEST_BYTES)
-    except ValueError as error:
-        raise ValueError("State backup and manifest must not be symbolic links") from error
+def _validate_manifest_document(encoded: bytes) -> tuple[dict, Path]:
     manifest = json.loads(encoded.decode("utf-8"))
     contracts.validate(manifest, contracts.STATE_BACKUP, "State backup manifest")
     if manifest["platform"] != sys.platform:
@@ -564,7 +612,12 @@ def verify(backup: Path) -> dict:
         raise ValueError("State backup source_home must be absolute")
     for value in [*manifest["directories"], *manifest["files"]]:
         _relative(value)
-    data = backup / "data"
+    return manifest, original_home
+
+
+def _verify_staged_bundle(bundle: Path, encoded: bytes, manifest: dict, original_home: Path) -> dict:
+    """Verify inventory, SQLite integrity, and assets inside a private staged backup bundle."""
+    data = bundle / "data"
     files, directories = _inventory(data)
     if files.keys() != manifest["files"].keys():
         raise ValueError("State backup file inventory changed (missing or unexpected files)")
@@ -580,9 +633,70 @@ def verify(backup: Path) -> dict:
         if [row[0] for row in db.execute("PRAGMA integrity_check")] != ["ok"]:
             raise ValueError("State backup database integrity check failed")
         assets = _check_assets(db, data, original_home)
-    return {"status": "verified", "backup": str(backup.resolve()), "source_home": str(original_home),
-            "platform": manifest["platform"], "database_schema_version": version, "files": len(files),
-            "manifest_sha256": hashlib.sha256(encoded).hexdigest(), **assets}
+    return {
+        "status": "verified",
+        "backup": str(bundle.resolve()),
+        "source_home": str(original_home),
+        "platform": manifest["platform"],
+        "database_schema_version": version,
+        "files": len(files),
+        "manifest_sha256": hashlib.sha256(encoded).hexdigest(),
+        **assets,
+    }
+
+
+def _stage_backup_from_manifest(
+    backup: Path, encoded: bytes, manifest: dict, bundle: Path, *, copy_fn: Any = None,
+) -> None:
+    """Copy a backup into a private staging bundle strictly from one authenticated manifest."""
+    copier = copy_fn or _copy_regular_verified
+    bundle_data = bundle / "data"
+    bundle_data.mkdir(parents=True, mode=0o700)
+    bundle.chmod(0o700)
+    manifest_dst = bundle / "manifest.json"
+    with open(manifest_dst, "wb") as out:
+        out.write(encoded)
+        out.flush()
+        os.fsync(out.fileno())
+    os.chmod(manifest_dst, 0o600)
+    for directory in manifest["directories"]:
+        _staging_target(bundle_data, directory).mkdir(parents=True, exist_ok=True, mode=0o700)
+    src_data = backup / "data"
+    with _pin_backup_directory(src_data, "State backup data") as src_data_fd:
+        token = _ACTIVE_COPY_ROOT_FD.set(src_data_fd)
+        try:
+            for name, details in manifest["files"].items():
+                copier(
+                    src_data, name, _staging_target(bundle_data, name), details,
+                )
+        finally:
+            _ACTIVE_COPY_ROOT_FD.reset(token)
+
+
+def verify(backup: Path) -> dict:
+    if not backup.is_dir() or _is_link(backup) or _is_link(backup / "manifest.json"):
+        raise ValueError("State backup and manifest must not be symbolic links")
+    try:
+        encoded, manifest, original_home = _read_verified_backup_manifest(backup)
+    except ValueError as error:
+        if "symbolic links" in str(error) or "reparse" in str(error):
+            raise ValueError("State backup and manifest must not be symbolic links") from error
+        raise
+    data = backup / "data"
+    files, directories = _inventory(data)
+    if files.keys() != manifest["files"].keys():
+        raise ValueError("State backup file inventory changed (missing or unexpected files)")
+    for name, details in files.items():
+        if details != manifest["files"][name]:
+            raise ValueError(f"State backup file changed: {name}")
+    if directories != manifest["directories"]:
+        raise ValueError("State backup directory inventory changed")
+    # Run SQLite and asset inspection against a private staged copy rather than reopening mutable paths.
+    with _temp_staging_dir(prefix=".ergora-verify-", parent=Path(tempfile.gettempdir())) as temporary:
+        bundle = temporary / "bundle"
+        _stage_backup_from_manifest(backup, encoded, manifest, bundle, copy_fn=_stream_regular_verified)
+        staged = _verify_staged_bundle(bundle, encoded, manifest, original_home)
+    return {**staged, "backup": str(backup.resolve())}
 
 
 def create(root: Path, destination: Path, *, offline: bool = False) -> dict:
@@ -646,55 +760,44 @@ def create(root: Path, destination: Path, *, offline: bool = False) -> dict:
     return {**result, "status": "backed_up", "backup": str(destination)}
 
 
-def _read_verified_backup_manifest(backup: Path) -> tuple[bytes, dict]:
+def _read_verified_backup_manifest(backup: Path) -> tuple[bytes, dict, Path]:
     with _pin_backup_directory(backup, "State backup root") as bfd:
         open_kw = {"dir_fd": bfd, "entry_name": "manifest.json"} if bfd is not None else {}
         with _open_regular(backup / "manifest.json", "manifest.json", **open_kw) as (stream, _):
             encoded = stream.read(_MAX_MANIFEST_BYTES + 1)
     if len(encoded) > _MAX_MANIFEST_BYTES:
         raise ValueError("State backup manifest exceeds size limit")
-    manifest = json.loads(encoded.decode("utf-8"))
-    contracts.validate(manifest, contracts.STATE_BACKUP, "State backup manifest")
-    return encoded, manifest
+    manifest, original_home = _validate_manifest_document(encoded)
+    return encoded, manifest, original_home
 
 
 def restore(root: Path, backup: Path, *, offline: bool = False) -> dict:
     if not offline:
         raise ValueError("Stop state writers and external work, then explicitly select --offline")
-    result = verify(backup)
-    manifest_bytes, manifest = _read_verified_backup_manifest(backup)
-    if Path(result["source_home"]) != root:
+    if not backup.is_dir() or _is_link(backup) or _is_link(backup / "manifest.json"):
+        raise ValueError("State backup and manifest must not be symbolic links")
+    manifest_bytes, manifest, original_home = _read_verified_backup_manifest(backup)
+    if original_home != root:
         raise ValueError("Restore requires the original state home; absolute record paths are not rewritten")
     if root.exists() or root.is_symlink():
         raise ValueError("Restore requires a nonexistent home; keep the existing home aside before restoring")
+    # Authenticate source backup inventory against the single verified manifest before staging.
+    src_files, src_directories = _inventory(backup / "data")
+    if src_files.keys() != manifest["files"].keys():
+        raise ValueError("State backup file inventory changed (missing or unexpected files)")
+    for name, details in src_files.items():
+        if details != manifest["files"][name]:
+            raise ValueError(f"State backup file changed: {name}")
+    if src_directories != manifest["directories"]:
+        raise ValueError("State backup directory inventory changed")
     root.parent.mkdir(parents=True, exist_ok=True)
     with _temp_staging_dir(prefix=".ergora-restore-", parent=root.parent) as temporary:
         bundle = temporary / "bundle"
         bundle_data = bundle / "data"
-        bundle_data.mkdir(parents=True, mode=0o700)
-        bundle.chmod(0o700)
-        manifest_dst = bundle / "manifest.json"
-        with open(manifest_dst, "wb") as out:
-            out.write(manifest_bytes)
-            out.flush()
-            os.fsync(out.fileno())
-        os.chmod(manifest_dst, 0o600)
-        for directory in manifest["directories"]:
-            (bundle_data / _relative(directory)).mkdir(parents=True, exist_ok=True, mode=0o700)
-        src_data = backup / "data"
-        with _pin_backup_directory(src_data, "State backup data") as src_data_fd:
-            token = _ACTIVE_COPY_ROOT_FD.set(src_data_fd)
-            try:
-                for name, details in manifest["files"].items():
-                    _copy_regular_verified(
-                        src_data, name, bundle_data / _relative(name), details,
-                    )
-            finally:
-                _ACTIVE_COPY_ROOT_FD.reset(token)
+        _stage_backup_from_manifest(backup, manifest_bytes, manifest, bundle)
         _sync_tree(bundle)
-        staged = verify(bundle)
-        if staged != {**result, "backup": str(bundle.resolve())}:
-            raise ValueError("State backup changed while staging restore")
+        staged = _verify_staged_bundle(bundle, manifest_bytes, manifest, original_home)
+        result = {**staged, "backup": str(backup.resolve())}
         if root.exists() or root.is_symlink():
             raise ValueError("Restore target appeared during staging; it was not replaced")
         try:

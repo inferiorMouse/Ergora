@@ -50,6 +50,37 @@ from ergora.storage.assets import fixed_file, inventory_tree, is_link, publish_d
 from ergora.storage.git import offline_git_command
 from ergora.storage.state import State, file_lock, now
 
+_ATTEMPT_ARTIFACT_SUFFIXES = (
+    "",
+    ".input",
+    ".inventory.json",
+    ".protocol",
+    ".scope.json",
+    ".mcp-native.jsonl",
+    ".mcp-preflight.jsonl",
+    ".mcp-preflight.stderr",
+    ".cwd",
+    ".wall.json",
+    ".preparation-cleanup",
+)
+
+
+def attempt_artifact_paths(state: Any, run_id: str) -> list[Path]:
+    """Enumerate every native run directory, working directory, or sidecar path owned by run_id."""
+    if not isinstance(run_id, str) or not run_id or Path(run_id).name != run_id or run_id in (".", ".."):
+        raise ValueError(f"Invalid native attempt identifier: {run_id!r}")
+    storage = Path(state.root) / "runs"
+    paths = [storage / f"{run_id}{suffix}" for suffix in _ATTEMPT_ARTIFACT_SUFFIXES]
+    seen = {item.name for item in paths}
+    prefix = f"{run_id}."
+    if storage.is_dir():
+        with suppress(OSError), os.scandir(storage) as entries:
+            for entry in entries:
+                if entry.name.startswith(prefix) and entry.name not in seen:
+                    seen.add(entry.name)
+                    paths.append(storage / entry.name)
+    return paths
+
 _MAX_SESSION_TURNS = 10_000
 _PROCESS_START_FIELDS = frozenset({'process_start_receipt', 'process_start_sha256'})
 _RECALL_HEADING = '\n\nProject observations with provenance (verify their applicability):\n'

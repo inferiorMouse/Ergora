@@ -39,13 +39,14 @@ from ergora.storage.assets import (
     fixed_file,
     fsync_directory,
     is_link,
+    make_publish_temp_name,
     parse_json,
     pinned_directory,
     publish_exclusive_at,
     read_regular_bytes,
     write_atomic_bytes,
 )
-from ergora.storage.git import offline_git_command
+from ergora.storage.git import isolated_git_context
 from ergora.storage.state import State, file_lock
 
 if os.name == "posix":
@@ -218,46 +219,54 @@ def _run_git(
     sanitized_env: bool = True,
 ) -> tuple[bool, str, bool, str]:
     timeout = _check_capture_controls(deadline, stop_requested)
-    command, env = offline_git_command(workspace, *args, sanitized_env=sanitized_env)
     try:
-        process = subprocess.Popen(
-            command,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=(os.name == "posix"),
-        )
-    except OSError as error:
+        iso_ctx = isolated_git_context(workspace, sanitized_env=sanitized_env)
+    except (OSError, ValueError) as error:
         return False, "", False, str(error)
-    if process.stdout is None or process.stderr is None:
-        raise RuntimeError("Subprocess pipes unavailable for git command")
-    step_deadline = time.monotonic() + timeout
-    readers = ThreadPoolExecutor(max_workers=2)
-    out_fut = readers.submit(_drain_bounded, process.stdout, max_bytes, process, kill_on_limit=True)
-    err_fut = readers.submit(_drain_bounded, process.stderr, 2048, process, kill_on_limit=False)
-    timed_out_err: str | None = None
     try:
-        timed_out_err = _wait_git_proc(process, step_deadline, deadline, stop_requested)
-        try:
-            raw_out, truncated = out_fut.result(timeout=_READER_JOIN_TIMEOUT)
-            raw_err, _ = err_fut.result(timeout=_READER_JOIN_TIMEOUT)
-        except FutureTimeoutError:
-            _kill_git_proc(process)
-            return False, "", False, f"git {args[0]} pipe readers timed out"
-    finally:
-        if process.poll() is None:
-            _kill_git_proc(process)
-            with suppress(OSError, subprocess.TimeoutExpired):
-                process.wait(timeout=_READER_JOIN_TIMEOUT)
-        both_done = out_fut.done() and err_fut.done()
-        readers.shutdown(wait=both_done, cancel_futures=True)
-        if out_fut.done():
-            with suppress(OSError):
-                process.stdout.close()
-        if err_fut.done():
-            with suppress(OSError):
-                process.stderr.close()
+        with iso_ctx as (_, env, base_cmd, _):
+            command = [*base_cmd, *args]
+            try:
+                process = subprocess.Popen(
+                    command,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=(os.name == "posix"),
+                )
+            except OSError as error:
+                return False, "", False, str(error)
+            if process.stdout is None or process.stderr is None:
+                raise RuntimeError("Subprocess pipes unavailable for git command")
+            step_deadline = time.monotonic() + timeout
+            readers = ThreadPoolExecutor(max_workers=2)
+            out_fut = readers.submit(_drain_bounded, process.stdout, max_bytes, process, kill_on_limit=True)
+            err_fut = readers.submit(_drain_bounded, process.stderr, 2048, process, kill_on_limit=False)
+            timed_out_err: str | None = None
+            try:
+                timed_out_err = _wait_git_proc(process, step_deadline, deadline, stop_requested)
+                try:
+                    raw_out, truncated = out_fut.result(timeout=_READER_JOIN_TIMEOUT)
+                    raw_err, _ = err_fut.result(timeout=_READER_JOIN_TIMEOUT)
+                except FutureTimeoutError:
+                    _kill_git_proc(process)
+                    return False, "", False, f"git {args[0]} pipe readers timed out"
+            finally:
+                if process.poll() is None:
+                    _kill_git_proc(process)
+                    with suppress(OSError, subprocess.TimeoutExpired):
+                        process.wait(timeout=_READER_JOIN_TIMEOUT)
+                both_done = out_fut.done() and err_fut.done()
+                readers.shutdown(wait=both_done, cancel_futures=True)
+                if out_fut.done():
+                    with suppress(OSError):
+                        process.stdout.close()
+                if err_fut.done():
+                    with suppress(OSError):
+                        process.stderr.close()
+    except (OSError, ValueError) as error:
+        return False, "", False, str(error)
     if timed_out_err is not None:
         return False, "", False, f"git {args[0]}: {timed_out_err}"
     text_out = raw_out.decode("utf-8", errors="replace")
@@ -696,24 +705,69 @@ def _sanitized_acceptance_env(scratch_dir: Path, marker: str) -> dict[str, str]:
     return env
 
 
+def _resolve_acceptance_command_argv(
+    argv: list[str],
+    exec_cwd: Path,
+    workspace_dir: Path | None,
+    safe_path: str,
+) -> tuple[list[str], tuple[Path, ...]]:
+    """Resolve argv[0] without granting live workspace checkout or ambient driver CWD under Landlock."""
+    prog = argv[0]
+    excluded = (workspace_dir.resolve(),) if workspace_dir is not None else ()
+    has_sep = (os.sep in prog) or (os.altsep is not None and os.altsep in prog)
+    if has_sep:
+        if os.path.isabs(prog):
+            resolved_prog = Path(prog).resolve()
+            if any(resolved_prog == ex or resolved_prog.is_relative_to(ex) for ex in excluded):
+                raise ValueError(f"Acceptance command executable must not target live workspace checkout: {prog!r}")
+            roots = landlock.executable_readonly_roots(
+                resolved_prog, excluded_roots=excluded, allow_relative=False,
+            )
+            return list(argv), roots
+        mat_root = exec_cwd.resolve()
+        candidate = (mat_root / prog).resolve()
+        if candidate != mat_root and not candidate.is_relative_to(mat_root):
+            raise ValueError(f"Relative acceptance executable escapes materialized tree: {prog!r}")
+        return [str(candidate), *argv[1:]], ()
+    roots = landlock.executable_readonly_roots(
+        prog, excluded_roots=excluded, search_path=safe_path, allow_relative=False,
+    )
+    return list(argv), roots
+
+
 def _acceptance_launch_argv(
-    argv: list[str], exec_cwd: Path, scratch_dir: Path, *, ack_fd: int | None = None,
+    argv: list[str],
+    exec_cwd: Path,
+    scratch_dir: Path,
+    *,
+    ack_fd: int | None = None,
+    workspace_dir: Path | None = None,
+    policy_dir: Path | None = None,
+    timeout_seconds: int | None = None,
+    safe_path: str = "",
 ) -> tuple[list[str] | None, bool, str | None]:
-    """Build a fail-closed isolated Landlock ABI v4+ + seccomp-BPF + subreaper launcher."""
+    """Build a fail-closed isolated Landlock ABI v4+ + default-deny seccomp-BPF + subreaper launcher."""
     supported, sandbox_err = landlock.probe_acceptance_sandbox(min_abi=_ACCEPTANCE_MIN_LANDLOCK_ABI)
     if not supported:
         return None, False, sandbox_err or "sandbox_unavailable"
-    extra_ro: list[Path] = [exec_cwd, *landlock.executable_readonly_roots(argv[0])]
+    try:
+        exec_argv, exe_roots = _resolve_acceptance_command_argv(argv, exec_cwd, workspace_dir, safe_path)
+    except ValueError as error:
+        return None, False, f"unsafe_acceptance_executable: {error}"
+    extra_ro: list[Path] = [exec_cwd, *exe_roots]
     policy = landlock.build_acceptance_policy(
         scratch_dir,
         extra_readonly_paths=tuple(extra_ro),
         min_abi=_ACCEPTANCE_MIN_LANDLOCK_ABI,
         restrict_tcp_network=True,
     )
-    policy_path = scratch_dir / ".landlock-policy.json"
+    p_parent = policy_dir if policy_dir is not None else scratch_dir
+    policy_path = p_parent / f".landlock-policy-{uuid.uuid4().hex[:12]}.json"
     policy_path.write_text(json.dumps(policy.to_dict()), encoding="utf-8")
+    with suppress(OSError):
+        os.chmod(policy_path, 0o400)
     wrapped = landlock.wrap_command(
-        argv,
+        exec_argv,
         policy,
         policy_file=policy_path,
         chdir=exec_cwd,
@@ -722,6 +776,7 @@ def _acceptance_launch_argv(
         seccomp_profile="acceptance",
         subreaper=True,
         ack_fd=ack_fd,
+        timeout_seconds=timeout_seconds,
     )
     return wrapped, True, None
 
@@ -778,14 +833,46 @@ def _proc_stat_starttime(entry: Path) -> int | None:
         return -1
 
 
+def _read_proc_file_at(dir_fd: int, name: str, max_bytes: int = 262_144) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(name, flags, dir_fd=dir_fd)
+    try:
+        chunks: list[bytes] = []
+        total = 0
+        while total < max_bytes:
+            piece = os.read(fd, min(16_384, max_bytes - total))
+            if not piece:
+                break
+            chunks.append(piece)
+            total += len(piece)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _parse_proc_stat_starttime(raw_stat: bytes) -> int | None:
+    text = raw_stat.decode("ascii", errors="ignore")
+    rparen = text.rfind(")")
+    if rparen < 0:
+        return None
+    fields = text[rparen + 2 :].split()
+    if len(fields) <= 19 or not fields[19].isdigit():
+        return None
+    return int(fields[19])
+
+
 def _linux_marker_processes(marker: str, *, min_starttime: int | None = None) -> tuple[bool, list[dict[str, Any]]]:
-    """Find any live Linux process carrying ERGORA_ACCEPTANCE_MARKER=<marker>; return (scan_ok, found)."""
+    """Find live Linux processes carrying ERGORA_ACCEPTANCE_MARKER pinned to one /proc/<pid> dir_fd generation."""
     if sys.platform != "linux":
         return True, []
     if not marker or not marker.strip():
         return False, []
     needle = f"ERGORA_ACCEPTANCE_MARKER={marker}".encode("ascii", errors="ignore")
     if not needle:
+        return False, []
+    try:
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    except OSError:
         return False, []
     me = os.getpid()
     uid = os.getuid()
@@ -794,42 +881,39 @@ def _linux_marker_processes(marker: str, *, min_starttime: int | None = None) ->
         entries = list(Path("/proc").iterdir())
     except OSError:
         return False, []
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     for entry in entries:
         if not entry.name.isdigit():
             continue
         pid = int(entry.name)
         if pid == me:
             continue
+        pfd = -1
         try:
-            st = entry.stat()
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-        except OSError:
-            return False, []
-        if st.st_uid != uid:
-            continue
-        if min_starttime is not None:
-            proc_start = _proc_stat_starttime(entry)
-            if proc_start is None:
+            pfd = os.open(str(entry), dir_flags)
+            st = os.fstat(pfd)
+            if st.st_uid != uid:
                 continue
-            if proc_start < 0:
+            start_before = _parse_proc_stat_starttime(_read_proc_file_at(pfd, "stat", 4096))
+            if start_before is None:
                 return False, []
-            if proc_start < min_starttime:
+            if min_starttime is not None and start_before < min_starttime:
                 continue
-        try:
-            raw_env = (entry / "environ").read_bytes()
+            raw_env = _read_proc_file_at(pfd, "environ", 262_144)
+            if needle not in raw_env.split(b"\0"):
+                continue
+            start_after = _parse_proc_stat_starttime(_read_proc_file_at(pfd, "stat", 4096))
+            if start_after != start_before:
+                continue
+            found.append({"pid": pid, "start_ticks": str(start_before), "boot_id": boot_id})
         except (FileNotFoundError, ProcessLookupError):
             continue
         except OSError:
             return False, []
-        if needle not in raw_env.split(b"\0"):
-            continue
-        try:
-            found.append(processes.identity(pid))
-        except (FileNotFoundError, ProcessLookupError, ValueError):
-            continue
-        except OSError:
-            return False, []
+        finally:
+            if pfd >= 0:
+                with suppress(OSError):
+                    os.close(pfd)
     return True, found
 
 
@@ -928,6 +1012,7 @@ def _record_acceptance_materialization(
     mat_dir: Path,
     scratch_dir: Path,
     attempt_token: str,
+    policy_dir: Path | None = None,
 ) -> Path:
     path = _acceptance_materialization_path(run_dir, agent_run_id)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -939,6 +1024,8 @@ def _record_acceptance_materialization(
         "materialization": _dir_identity_entry(mat_dir),
         "scratch": _dir_identity_entry(scratch_dir),
     }
+    if policy_dir is not None:
+        payload["policy"] = _dir_identity_entry(policy_dir)
     write_atomic_bytes(path, canonical_json_bytes(payload), mode=0o600, exclusive=False)
     return path
 
@@ -979,19 +1066,24 @@ def _read_ack_fd_bounded(fd: int, limit: int = 64) -> bytes:
     return bytes(buf)
 
 
-def _interpret_launcher_ack(ack_bytes: bytes | None, *, expect_ack: bool, err_bytes: bytes) -> tuple[bool, bool, str | None, str | None]:
-    """Return (sandbox_verified, exec_ok, sandbox_err, spawn_err) from kernel-atomic FD_CLOEXEC ACK."""
+def _interpret_launcher_ack(
+    ack_bytes: bytes | None, *, expect_ack: bool, err_bytes: bytes,
+) -> tuple[bool, bool, bool, str | None, str | None]:
+    """Return (sandbox_verified, exec_ok, reaped_to_echild, sandbox_err, spawn_err) from trusted ACK pipe."""
     if not expect_ack:
-        return True, True, None, None
-    if ack_bytes == b"E":
-        return True, True, None, None
-    if ack_bytes is not None and ack_bytes.startswith(b"EX"):
-        code_text = ack_bytes[2:].decode("ascii", errors="ignore").strip()
-        detail = os.strerror(int(code_text)) if code_text.isdigit() and int(code_text) > 0 else "exec failed"
-        return True, False, None, f"execvp failed: {detail}"
+        return False, False, False, "sandbox_enforcement_failed: missing trusted launcher ACK channel", None
+    lines = [line.strip() for line in (ack_bytes or b"").splitlines() if line.strip()]
+    reaped = b"R" in lines
+    if b"E" in lines and not any(line.startswith(b"EX") for line in lines):
+        return True, True, reaped, None, None
+    for line in lines:
+        if line.startswith(b"EX"):
+            code_text = line[2:].decode("ascii", errors="ignore").strip()
+            detail = os.strerror(int(code_text)) if code_text.isdigit() and int(code_text) > 0 else "exec failed"
+            return True, False, reaped, None, f"execvp failed: {detail}"
     detail_err = err_bytes.decode("utf-8", errors="replace").strip().splitlines()
     hint = detail_err[-1][:160] if detail_err else "launcher exited before sandbox ACK"
-    return False, False, f"sandbox_enforcement_failed: {hint}", None
+    return False, False, reaped, f"sandbox_enforcement_failed: {hint}", None
 
 
 @dataclass(frozen=True)
@@ -1025,6 +1117,8 @@ def _execute_acceptance_subprocess(
     timeout_seconds: int,
     deadline: float | None,
     stop_requested: Callable[[], bool] | None,
+    workspace_dir: Path | None = None,
+    policy_dir: Path | None = None,
 ) -> _AcceptanceExecResult:
     """Run an immutable host acceptance argv list with sanitized env, Landlock+seccomp, subreaper, and ACK pipe."""
     if stop_requested is not None and stop_requested():
@@ -1038,15 +1132,24 @@ def _execute_acceptance_subprocess(
     marker = f"ergora-accept-{agent_run_id}-{uuid.uuid4().hex[:12]}"
     started = time.monotonic()
     env = _sanitized_acceptance_env(scratch_dir, marker)
-    ack_r: int | None = None
-    ack_w: int | None = None
+    ack_pair: list[int | None] = [None, None]
     if os.name == "posix":
-        ack_r, ack_w = os.pipe()
+        r_fd, w_fd = os.pipe()
+        ack_pair[0], ack_pair[1] = r_fd, w_fd
     try:
         try:
-            launch_argv, sandboxed, sandbox_err = _acceptance_launch_argv(argv, exec_cwd, scratch_dir, ack_fd=ack_w)
+            launch_argv, sandboxed, sandbox_err = _acceptance_launch_argv(
+                argv,
+                exec_cwd,
+                scratch_dir,
+                ack_fd=ack_pair[1],
+                workspace_dir=workspace_dir,
+                policy_dir=policy_dir,
+                timeout_seconds=timeout_seconds,
+                safe_path=env.get("PATH", ""),
+            )
         except TypeError:
-            # Support test doubles using the legacy 3-arg signature without ack_fd.
+            # Support test doubles using the legacy 3-arg signature without extra kwargs.
             launch_argv, sandboxed, sandbox_err = _acceptance_launch_argv(argv, exec_cwd, scratch_dir)
         if launch_argv is None or not sandboxed:
             return _AcceptanceExecResult(
@@ -1054,34 +1157,34 @@ def _execute_acceptance_subprocess(
                 b"", False, b"", False, None, True, False, False,
                 sandbox_err=sandbox_err or "sandbox_unavailable",
             )
-        use_ack = ack_w is not None and "--ack-fd" in launch_argv
+        use_ack = ack_pair[1] is not None and "--ack-fd" in launch_argv
         if not use_ack:
-            if ack_r is not None:
-                with suppress(OSError):
-                    os.close(ack_r)
-                ack_r = None
-            if ack_w is not None:
-                with suppress(OSError):
-                    os.close(ack_w)
-                ack_w = None
+            for idx in (0, 1):
+                fd = ack_pair[idx]
+                if fd is not None:
+                    ack_pair[idx] = None
+                    with suppress(OSError):
+                        os.close(fd)
         use_gate = "--start-gate-stdin" in launch_argv
         spawn_cwd = scratch_dir if "--chdir" in launch_argv else exec_cwd
-        result = _run_isolated_acceptance_proc(
+        # Transfer single-owner ACK descriptor numbers BEFORE entering _run_isolated_acceptance_proc.
+        transferred_pipe: tuple[int | None, int | None] | None = (ack_pair[0], ack_pair[1]) if use_ack else None
+        ack_pair[0] = None
+        ack_pair[1] = None
+        return _run_isolated_acceptance_proc(
             launch_argv, spawn_cwd, env,
             run_dir=run_dir, agent_run_id=agent_run_id, marker=marker,
             remaining=remaining, deadline=deadline, stop_requested=stop_requested,
             started=started, sandboxed=sandboxed, use_start_gate=use_gate,
-            ack_pipe=(ack_r, ack_w) if use_ack else None,
+            ack_pipe=transferred_pipe,
         )
-        ack_r = ack_w = None
-        return result
     finally:
-        if ack_r is not None:
-            with suppress(OSError):
-                os.close(ack_r)
-        if ack_w is not None:
-            with suppress(OSError):
-                os.close(ack_w)
+        for idx in (0, 1):
+            fd = ack_pair[idx]
+            if fd is not None:
+                ack_pair[idx] = None
+                with suppress(OSError):
+                    os.close(fd)
 
 
 def _run_isolated_acceptance_proc(
@@ -1104,11 +1207,12 @@ def _run_isolated_acceptance_proc(
     leader_path: Path | None = None
     leader_start: int | None = None
     process: subprocess.Popen[bytes] | None = None
-    tree_clean = True
+    tree_clean = False
     ack_r, ack_w = ack_pipe if ack_pipe is not None else (None, None)
     use_subreaper = "--subreaper" in launch_argv
     expect_ack = ack_r is not None and ack_w is not None
     ack_bytes: bytes | None = None
+    ack_future: Any = None
     try:
         try:
             process = subprocess.Popen(
@@ -1128,9 +1232,10 @@ def _run_isolated_acceptance_proc(
             )
         finally:
             if ack_w is not None:
-                with suppress(OSError):
-                    os.close(ack_w)
+                fd_w = ack_w
                 ack_w = None
+                with suppress(OSError):
+                    os.close(fd_w)
         if win_job is not None:
             win_job.assign(process.pid)
         leader_path, leader_ident = _record_acceptance_leader(run_dir, agent_run_id, process.pid, marker)
@@ -1160,11 +1265,13 @@ def _run_isolated_acceptance_proc(
             err_future = readers.submit(
                 _drain_bounded, process.stderr, _MAX_ACCEPTANCE_OUTPUT_BYTES, process, kill_on_limit=False,
             )
-            ack_future = readers.submit(_read_ack_fd_bounded, ack_r) if expect_ack and ack_r is not None else None
-            ack_r = None
+            if expect_ack and ack_r is not None:
+                fd_r = ack_r
+                ack_r = None
+                ack_future = readers.submit(_read_ack_fd_bounded, fd_r)
             timed_out, wall_timed_out = _wait_acceptance_process(process, step_deadline, deadline, stop_requested)
             if timed_out:
-                if use_subreaper and os.name == "posix":
+                if use_subreaper and os.name == "posix" and process.poll() is None:
                     with suppress(OSError):
                         process.terminate()
                     with suppress(OSError, subprocess.TimeoutExpired):
@@ -1173,13 +1280,6 @@ def _run_isolated_acceptance_proc(
                     _kill_git_proc(process)
                     with suppress(OSError, subprocess.TimeoutExpired):
                         process.wait(timeout=_READER_JOIN_TIMEOUT)
-            if os.name == "posix":
-                # In subreaper mode, a clean natural exit already reaped every descendant to ECHILD;
-                # still confirm pgid + marker scan cleanly on timeout or non-subreaper execution.
-                if timed_out or not use_subreaper or process.poll() is None:
-                    tree_clean = _terminate_and_confirm_marker_tree(process.pid, marker, min_starttime=leader_start)
-                else:
-                    tree_clean = _terminate_and_confirm_pgid(process.pid, timeout=1.0)
             try:
                 out_bytes, out_trunc = out_future.result(timeout=_READER_JOIN_TIMEOUT)
                 err_bytes, err_trunc = err_future.result(timeout=_READER_JOIN_TIMEOUT)
@@ -1192,21 +1292,44 @@ def _run_isolated_acceptance_proc(
         exit_code = process.returncode if not timed_out else None
     finally:
         if ack_r is not None:
+            fd_r = ack_r
+            ack_r = None
             with suppress(OSError):
-                os.close(ack_r)
+                os.close(fd_r)
         if ack_w is not None:
+            fd_w = ack_w
+            ack_w = None
             with suppress(OSError):
-                os.close(ack_w)
+                os.close(fd_w)
         if process is not None:
             if process.stdin is not None:
                 with suppress(OSError):
                     process.stdin.close()
             if process.poll() is None:
-                _kill_git_proc(process)
-                with suppress(OSError, subprocess.TimeoutExpired):
-                    process.wait(timeout=_READER_JOIN_TIMEOUT)
-            if os.name == "posix" and (not tree_clean or not use_subreaper or process.poll() is None):
-                tree_clean = _terminate_and_confirm_marker_tree(process.pid, marker, min_starttime=leader_start)
+                if use_subreaper and os.name == "posix":
+                    with suppress(OSError):
+                        process.terminate()
+                    with suppress(OSError, subprocess.TimeoutExpired):
+                        process.wait(timeout=1.5)
+                if process.poll() is None:
+                    _kill_git_proc(process)
+                    with suppress(OSError, subprocess.TimeoutExpired):
+                        process.wait(timeout=_READER_JOIN_TIMEOUT)
+            if ack_bytes is None and ack_future is not None:
+                with suppress(Exception):
+                    ack_bytes = ack_future.result(timeout=1.0)
+            if os.name == "posix":
+                lines = [line.strip() for line in (ack_bytes or b"").splitlines() if line.strip()]
+                if use_subreaper and expect_ack:
+                    # Only certify whole-tree cleanup when the trusted subreaper actually reaped to ECHILD ('R').
+                    tree_clean = (b"R" in lines) and (process.poll() is not None)
+                else:
+                    # Never signal a reaped PGID; confirm zero marker-bearing descendants remain.
+                    tree_clean = (process.poll() is not None) and _terminate_and_confirm_marker_descendants(
+                        marker, min_starttime=leader_start,
+                    )
+            else:
+                tree_clean = process.poll() is not None
         if win_job is not None:
             try:
                 win_job.__exit__(None, None, None)
@@ -1216,9 +1339,11 @@ def _run_isolated_acceptance_proc(
             with suppress(OSError):
                 leader_path.unlink(missing_ok=True)
     elapsed = round(max(0.0, time.monotonic() - started), 4)
-    sandbox_ok, exec_ok, ack_sandbox_err, ack_spawn_err = _interpret_launcher_ack(
-        ack_bytes, expect_ack=expect_ack, err_bytes=err_bytes,
+    sandbox_ok, exec_ok, reaped_ok, ack_sandbox_err, ack_spawn_err = _interpret_launcher_ack(
+        ack_bytes, expect_ack=(expect_ack or use_subreaper), err_bytes=err_bytes,
     )
+    if use_subreaper and not reaped_ok:
+        tree_clean = False
     final_sandboxed = bool(sandboxed and sandbox_ok)
     final_executed = bool(final_sandboxed and exec_ok and ack_spawn_err is None)
     return _AcceptanceExecResult(
@@ -1260,41 +1385,48 @@ def _run_git_bytes(
     stop_requested: Callable[[], bool] | None = None,
 ) -> tuple[bool, bytes, str]:
     timeout = _check_capture_controls(deadline, stop_requested)
-    command, env = offline_git_command(workspace, *args, sanitized_env=True)
-    with tempfile.TemporaryFile() as stdin_tmp:
-        if input_bytes:
-            stdin_tmp.write(input_bytes)
-            stdin_tmp.seek(0)
-        try:
-            process = subprocess.Popen(
-                command,
-                env=env,
-                stdin=stdin_tmp if input_bytes is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=(os.name == "posix"),
-            )
-        except OSError as error:
-            return False, b"", str(error)
-        if process.stdout is None or process.stderr is None:
-            raise RuntimeError("Subprocess pipes unavailable for git object read")
-        step_deadline = time.monotonic() + timeout
-        readers = ThreadPoolExecutor(max_workers=2)
-        out_fut = readers.submit(_drain_bounded, process.stdout, max_bytes, process, kill_on_limit=True)
-        err_fut = readers.submit(_drain_bounded, process.stderr, 2048, process, kill_on_limit=False)
-        try:
-            timed_err = _wait_git_proc(process, step_deadline, deadline, stop_requested)
-            raw_out, truncated = out_fut.result(timeout=_READER_JOIN_TIMEOUT)
-            raw_err, _ = err_fut.result(timeout=_READER_JOIN_TIMEOUT)
-        except FutureTimeoutError:
-            _kill_git_proc(process)
-            return False, b"", f"git {args[0]} pipe readers timed out"
-        finally:
-            if process.poll() is None:
+    try:
+        iso_ctx = isolated_git_context(workspace, sanitized_env=True)
+    except (OSError, ValueError) as error:
+        return False, b"", str(error)
+    try:
+        with iso_ctx as (_, env, base_cmd, _), tempfile.TemporaryFile() as stdin_tmp:
+            command = [*base_cmd, *args]
+            if input_bytes:
+                stdin_tmp.write(input_bytes)
+                stdin_tmp.seek(0)
+            try:
+                process = subprocess.Popen(
+                    command,
+                    env=env,
+                    stdin=stdin_tmp if input_bytes is not None else subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=(os.name == "posix"),
+                )
+            except OSError as error:
+                return False, b"", str(error)
+            if process.stdout is None or process.stderr is None:
+                raise RuntimeError("Subprocess pipes unavailable for git object read")
+            step_deadline = time.monotonic() + timeout
+            readers = ThreadPoolExecutor(max_workers=2)
+            out_fut = readers.submit(_drain_bounded, process.stdout, max_bytes, process, kill_on_limit=True)
+            err_fut = readers.submit(_drain_bounded, process.stderr, 2048, process, kill_on_limit=False)
+            try:
+                timed_err = _wait_git_proc(process, step_deadline, deadline, stop_requested)
+                raw_out, truncated = out_fut.result(timeout=_READER_JOIN_TIMEOUT)
+                raw_err, _ = err_fut.result(timeout=_READER_JOIN_TIMEOUT)
+            except FutureTimeoutError:
                 _kill_git_proc(process)
-                with suppress(OSError, subprocess.TimeoutExpired):
-                    process.wait(timeout=_READER_JOIN_TIMEOUT)
-            readers.shutdown(wait=False, cancel_futures=True)
+                return False, b"", f"git {args[0]} pipe readers timed out"
+            finally:
+                if process.poll() is None:
+                    _kill_git_proc(process)
+                    with suppress(OSError, subprocess.TimeoutExpired):
+                        process.wait(timeout=_READER_JOIN_TIMEOUT)
+                readers.shutdown(wait=False, cancel_futures=True)
+    except (OSError, ValueError) as error:
+        return False, b"", str(error)
     if timed_err is not None:
         return False, b"", timed_err
     if truncated:
@@ -1305,10 +1437,13 @@ def _run_git_bytes(
 
 
 _WIN_RESERVED_NAMES = frozenset({
-    "con", "prn", "aux", "nul",
-    *(f"com{i}" for i in range(1, 10)),
-    *(f"lpt{i}" for i in range(1, 10)),
+    "con", "prn", "aux", "nul", "conin$", "conout$",
+    *(f"com{i}" for i in range(0, 10)),
+    *(f"lpt{i}" for i in range(0, 10)),
+    *(f"com{sup}" for sup in ("\u00b9", "\u00b2", "\u00b3")),
+    *(f"lpt{sup}" for sup in ("\u00b9", "\u00b2", "\u00b3")),
 })
+_WIN_FORBIDDEN_CHARS = frozenset('<>:"/\\|?*')
 
 
 def _validate_tree_relpath(raw: str) -> PurePosixPath:
@@ -1319,55 +1454,17 @@ def _validate_tree_relpath(raw: str) -> PurePosixPath:
     ):
         raise ValueError(f"Unsafe commit tree path: {raw!r}")
     for part in rel.parts:
-        if part.endswith((" ", ".")) or part.split(".", 1)[0].lower() in _WIN_RESERVED_NAMES:
+        if (
+            part.endswith((" ", "."))
+            or any((ord(ch) < 32 or ord(ch) == 127 or ch in _WIN_FORBIDDEN_CHARS) for ch in part)
+            or part.split(".", 1)[0].rstrip(" ").lower() in _WIN_RESERVED_NAMES
+        ):
             raise ValueError(f"Unsafe cross-platform commit tree path component: {raw!r}")
     return rel
 
 
-def _list_commit_tree_entries(
-    repo: Path, commit: str, *, deadline: float | None, stop_requested: Callable[[], bool] | None,
-) -> tuple[bool, list[tuple[str, str, str]], str]:
-    ok, raw, err = _run_git_bytes(
-        repo, ["ls-tree", "-r", "-z", commit], max_bytes=4 * 1024 * 1024,
-        deadline=deadline, stop_requested=stop_requested,
-    )
-    if not ok:
-        return False, [], err
-    entries: list[tuple[str, str, str]] = []
-    seen: set[str] = set()
-    for item in raw.split(b"\0"):
-        if not item:
-            continue
-        meta_b, sep, path_b = item.partition(b"\t")
-        if not sep:
-            return False, [], "Malformed git ls-tree record"
-        parts = meta_b.decode("ascii", errors="replace").split(" ")
-        if (
-            len(parts) != 3
-            or parts[1] != "blob"
-            or parts[0] not in ("100644", "100755", "120000")
-            or _HEX_HASH_RE.fullmatch(parts[2]) is None
-        ):
-            return False, [], f"Unsupported git tree entry {meta_b!r}"
-        try:
-            rel_str = path_b.decode("utf-8", errors="strict")
-        except UnicodeDecodeError:
-            return False, [], "Commit tree contains non-UTF-8 filename"
-        try:
-            _validate_tree_relpath(rel_str)
-        except ValueError as error:
-            return False, [], str(error)
-        if rel_str in seen:
-            return False, [], f"Duplicate commit tree path: {rel_str}"
-        seen.add(rel_str)
-        entries.append((parts[0], parts[2], rel_str))
-        if len(entries) > _MAX_MATERIALIZED_FILES:
-            return False, [], "Commit tree exceeds materialized file limit"
-    return True, entries, ""
-
-
-def _git_blob_digest(expected_oid: str, size: int, payload: bytes) -> str | None:
-    header = f"blob {size}\0".encode("ascii")
+def _git_object_digest(kind: str, expected_oid: str, payload: bytes) -> str | None:
+    header = f"{kind} {len(payload)}\0".encode("ascii")
     if len(expected_oid) == 40:
         h = hashlib.sha1(usedforsecurity=False)
         h.update(header)
@@ -1379,6 +1476,154 @@ def _git_blob_digest(expected_oid: str, size: int, payload: bytes) -> str | None
         h.update(payload)
         return h.hexdigest()
     return None
+
+
+def _git_blob_digest(expected_oid: str, size: int, payload: bytes) -> str | None:
+    if len(payload) != size:
+        return None
+    return _git_object_digest("blob", expected_oid, payload)
+
+
+def _fetch_verified_git_objects(
+    repo: Path,
+    oids: list[str],
+    expected_kind: str,
+    *,
+    max_bytes: int,
+    deadline: float | None,
+    stop_requested: Callable[[], bool] | None,
+) -> tuple[bool, dict[str, bytes], str]:
+    """Fetch Git objects via cat-file --batch and cryptographically verify each raw object against its OID."""
+    if not oids:
+        return True, {}, ""
+    requests = ("\n".join(oids) + "\n").encode("ascii")
+    ok, raw, err = _run_git_bytes(
+        repo,
+        ["cat-file", "--batch"],
+        input_bytes=requests,
+        max_bytes=max_bytes,
+        deadline=deadline,
+        stop_requested=stop_requested,
+    )
+    if not ok:
+        return False, {}, err
+    result: dict[str, bytes] = {}
+    cursor = 0
+    for expected_oid in oids:
+        nl = raw.find(b"\n", cursor)
+        if nl < 0:
+            return False, {}, f"Truncated git cat-file header for {expected_oid}"
+        hdr = raw[cursor:nl].decode("ascii", errors="replace").split(" ")
+        if len(hdr) != 3 or hdr[0] != expected_oid or hdr[1] != expected_kind or not hdr[2].isdigit():
+            return False, {}, f"Unexpected git {expected_kind} object for {expected_oid}"
+        size = int(hdr[2])
+        start = nl + 1
+        end = start + size
+        if end >= len(raw) or raw[end : end + 1] != b"\n":
+            return False, {}, f"Truncated git {expected_kind} payload for {expected_oid}"
+        payload = raw[start:end]
+        if _git_object_digest(expected_kind, expected_oid, payload) != expected_oid:
+            return False, {}, f"Git {expected_kind} object digest verification failed for {expected_oid}"
+        result[expected_oid] = payload
+        cursor = end + 1
+    return True, result, ""
+
+
+def _parse_git_tree_object(raw_tree: bytes, *, hash_bytes: int) -> list[tuple[str, str, bytes]]:
+    """Parse raw binary Git tree object bytes into [(mode, oid_hex, name_bytes), ...]."""
+    out: list[tuple[str, str, bytes]] = []
+    pos = 0
+    total = len(raw_tree)
+    while pos < total:
+        sp = raw_tree.find(b" ", pos)
+        if sp <= pos:
+            raise ValueError("Malformed git tree entry mode")
+        mode = raw_tree[pos:sp].decode("ascii", errors="strict")
+        nul = raw_tree.find(b"\0", sp + 1)
+        if nul <= sp + 1:
+            raise ValueError("Malformed git tree entry name")
+        name_b = raw_tree[sp + 1 : nul]
+        oid_end = nul + 1 + hash_bytes
+        if oid_end > total:
+            raise ValueError("Truncated git tree entry OID")
+        oid_hex = raw_tree[nul + 1 : oid_end].hex()
+        out.append((mode, oid_hex, name_b))
+        pos = oid_end
+    return out
+
+
+def _list_commit_tree_entries(
+    repo: Path, commit: str, *, deadline: float | None, stop_requested: Callable[[], bool] | None,
+) -> tuple[bool, list[tuple[str, str, str]], str]:
+    """Authenticate commit -> root tree -> every intermediate tree cryptographically back to commit OID."""
+    if _HEX_HASH_RE.fullmatch(commit) is None:
+        return False, [], f"Invalid commit OID: {commit!r}"
+    hash_bytes = len(commit) // 2
+    ok, commits, err = _fetch_verified_git_objects(
+        repo, [commit], "commit", max_bytes=262_144, deadline=deadline, stop_requested=stop_requested,
+    )
+    if not ok:
+        return False, [], err
+    root_tree_oid: str | None = None
+    for line in commits[commit].split(b"\n\n", 1)[0].splitlines():
+        if line.startswith(b"tree "):
+            cand = line[5:].decode("ascii", errors="replace").strip()
+            if len(cand) == len(commit) and _HEX_HASH_RE.fullmatch(cand):
+                root_tree_oid = cand
+            break
+    if root_tree_oid is None:
+        return False, [], "Verified commit object is missing a valid tree reference"
+    entries: list[tuple[str, str, str]] = []
+    seen_paths: set[str] = set()
+    frontier: list[tuple[str, str]] = [("", root_tree_oid)]
+    visited_trees = 0
+    max_trees = _MAX_MATERIALIZED_FILES
+    while frontier:
+        _check_capture_controls(deadline, stop_requested)
+        batch_oids = list(dict.fromkeys(oid for _, oid in frontier))
+        visited_trees += len(batch_oids)
+        if visited_trees > max_trees:
+            return False, [], "Commit tree exceeds materialized directory limit"
+        ok, trees, err = _fetch_verified_git_objects(
+            repo,
+            batch_oids,
+            "tree",
+            max_bytes=16 * 1024 * 1024,
+            deadline=deadline,
+            stop_requested=stop_requested,
+        )
+        if not ok:
+            return False, [], err
+        next_frontier: list[tuple[str, str]] = []
+        for prefix, tree_oid in frontier:
+            try:
+                parsed_entries = _parse_git_tree_object(trees[tree_oid], hash_bytes=hash_bytes)
+            except (UnicodeDecodeError, ValueError) as error:
+                return False, [], str(error)
+            for mode, child_oid, name_b in parsed_entries:
+                try:
+                    name_str = name_b.decode("utf-8", errors="strict")
+                except UnicodeDecodeError:
+                    return False, [], "Commit tree contains non-UTF-8 filename"
+                rel_str = f"{prefix}/{name_str}" if prefix else name_str
+                try:
+                    _validate_tree_relpath(rel_str)
+                except ValueError as error:
+                    return False, [], str(error)
+                if mode in ("40000", "040000"):
+                    next_frontier.append((rel_str, child_oid))
+                    continue
+                if mode not in ("100644", "100755", "120000"):
+                    return False, [], f"Unsupported git tree entry mode {mode!r} at {rel_str!r}"
+                if rel_str in seen_paths:
+                    return False, [], f"Duplicate commit tree path: {rel_str}"
+                seen_paths.add(rel_str)
+                entries.append((mode, child_oid, rel_str))
+                if len(entries) > _MAX_MATERIALIZED_FILES:
+                    return False, [], "Commit tree exceeds materialized file limit"
+        frontier = next_frontier
+    entries.sort(key=lambda row: row[2])
+    return True, entries, ""
 
 
 def _read_commit_blobs(
@@ -1456,36 +1701,107 @@ def _safe_symlink_target(target_dir: Path, link_path: Path, raw_target: bytes) -
     return text
 
 
-def _chmod_tree_writable(root: Path) -> None:
-    if os.name == "nt":
-        for dirpath, _, filenames in os.walk(root):
-            for fname in filenames:
-                with suppress(OSError):
-                    os.chmod(Path(dirpath) / fname, 0o600)
-        return
-    for dirpath, dirnames, filenames in os.walk(root):
+def _safe_rmtree_at(
+    parent_fd: int,
+    name: str,
+    *,
+    expected_dev: int | None = None,
+    expected_ino: int | None = None,
+) -> bool:
+    """Recursively remove a verified directory relative to parent_fd using fchmod only; never follows symlinks."""
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dir_fd = os.open(name, dir_flags, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    ok = True
+    try:
+        st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+        if expected_dev is not None and expected_ino is not None and (st.st_dev, st.st_ino) != (expected_dev, expected_ino):
+            return False
         with suppress(OSError):
-            os.chmod(dirpath, 0o700)
-        for dname in dirnames:
+            os.fchmod(dir_fd, 0o700)
+        for entry_name in os.listdir(dir_fd):
+            try:
+                child_st = os.lstat(entry_name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                ok = False
+                continue
+            if stat.S_ISDIR(child_st.st_mode):
+                if not _safe_rmtree_at(
+                    dir_fd, entry_name, expected_dev=child_st.st_dev, expected_ino=child_st.st_ino,
+                ):
+                    ok = False
+            else:
+                # Never chmod symlinks or regular files before unlink; unlink removes the directory entry directly.
+                try:
+                    os.unlink(entry_name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    ok = False
+    finally:
+        with suppress(OSError):
+            os.close(dir_fd)
+    if not ok:
+        return False
+    try:
+        os.rmdir(name, dir_fd=parent_fd)
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+def _remove_materialized_dir_at(
+    parent: Path,
+    name: str,
+    *,
+    expected_dev: int | None = None,
+    expected_ino: int | None = None,
+) -> bool:
+    """Remove a host-owned scratch/materialization directory pinned under parent with exact inode verification."""
+    if not name or "/" in name or "\\" in name or name in (".", ".."):
+        return False
+    target = parent / name
+    if os.name == "posix":
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            parent_fd = os.open(parent, dir_flags)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        try:
+            return _safe_rmtree_at(parent_fd, name, expected_dev=expected_dev, expected_ino=expected_ino)
+        finally:
             with suppress(OSError):
-                os.chmod(Path(dirpath) / dname, 0o700)
+                os.close(parent_fd)
+    if not os.path.lexists(target):
+        return True
+    if is_link(target):
+        return False
+    for dirpath, _, filenames in os.walk(target):
         for fname in filenames:
             p = Path(dirpath) / fname
             if not is_link(p):
                 with suppress(OSError):
                     os.chmod(p, 0o600)
-
-
-def _remove_materialized_dir(target: Path) -> bool:
-    """Remove a host-owned read-only materialized directory and confirm it is completely gone."""
-    if not os.path.lexists(target):
-        return True
-    if is_link(target):
-        return False
-    _chmod_tree_writable(target)
     with suppress(OSError):
         shutil.rmtree(target, ignore_errors=False)
     return not os.path.lexists(target)
+
+
+def _remove_materialized_dir(target: Path) -> bool:
+    """Remove a host-owned directory via its pinned parent without following symlinks."""
+    return _remove_materialized_dir_at(target.parent, target.name)
 
 
 def _materialize_commit_readonly(
@@ -1534,21 +1850,20 @@ def _materialize_commit_readonly(
     return True, manifest, ""
 
 
-def _stream_hash_regular_file(
-    child: Path,
+def _stream_hash_regular_fd(
+    fd: int,
+    label: str,
     *,
     remaining_bytes: int,
     deadline: float | None,
     stop_requested: Callable[[], bool] | None,
 ) -> tuple[str, int]:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-    fd = os.open(child, flags)
     hasher = hashlib.sha256()
     read_bytes = 0
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"Unexpected special file in verified tree: {child.name}")
+            raise ValueError(f"Unexpected special file in verified tree: {label}")
         with os.fdopen(fd, "rb", buffering=65_536) as stream:
             fd = -1
             while chunk := stream.read(65_536):
@@ -1564,6 +1879,93 @@ def _stream_hash_regular_file(
     return hasher.hexdigest(), read_bytes
 
 
+def _walk_tree_manifest_posix(
+    root: Path,
+    *,
+    skip_git_dir: bool,
+    deadline: float | None,
+    stop_requested: Callable[[], bool] | None,
+) -> tuple[bool, dict[str, tuple[str, str]], str]:
+    """Pinned dir_fd streaming tree walk; never reopens ancestor pathnames and bounds every visited entry."""
+    observed: dict[str, tuple[str, str]] = {}
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    max_entries = _MAX_MATERIALIZED_FILES * 2
+    state_counts = [0, 0]  # [total_bytes, visited_entries]
+
+    def _descend(dir_fd: int, prefix: str) -> str | None:
+        _check_capture_controls(deadline, stop_requested)
+        try:
+            with os.scandir(dir_fd) as it:
+                for entry in it:
+                    _check_capture_controls(deadline, stop_requested)
+                    name = entry.name
+                    if skip_git_dir and not prefix and name == ".git":
+                        continue
+                    state_counts[1] += 1
+                    if state_counts[1] > max_entries:
+                        return "Verified tree exceeds materialized entry limit"
+                    rel = f"{prefix}/{name}" if prefix else name
+                    try:
+                        info = os.lstat(name, dir_fd=dir_fd)
+                    except OSError as error:
+                        return str(error)
+                    if stat.S_ISLNK(info.st_mode):
+                        try:
+                            raw_target = os.readlink(name, dir_fd=dir_fd).encode("utf-8", errors="strict")
+                        except (OSError, UnicodeEncodeError) as error:
+                            return f"Verified tree symlink error at {rel}: {error}"
+                        observed[rel] = ("120000", hashlib.sha256(raw_target).hexdigest())
+                    elif stat.S_ISDIR(info.st_mode):
+                        try:
+                            sub_fd = os.open(name, dir_flags, dir_fd=dir_fd)
+                        except OSError as error:
+                            return str(error)
+                        try:
+                            err = _descend(sub_fd, rel)
+                        finally:
+                            with suppress(OSError):
+                                os.close(sub_fd)
+                        if err is not None:
+                            return err
+                        continue
+                    elif stat.S_ISREG(info.st_mode):
+                        mode = "100755" if (info.st_mode & 0o111) else "100644"
+                        try:
+                            ffd = os.open(name, file_flags, dir_fd=dir_fd)
+                            digest, fsize = _stream_hash_regular_fd(
+                                ffd,
+                                rel,
+                                remaining_bytes=_MAX_MATERIALIZED_BYTES - state_counts[0],
+                                deadline=deadline,
+                                stop_requested=stop_requested,
+                            )
+                        except (OSError, ValueError) as error:
+                            return str(error)
+                        state_counts[0] += fsize
+                        observed[rel] = (mode, digest)
+                    else:
+                        return f"Unexpected special file in verified tree: {rel}"
+                    if len(observed) > _MAX_MATERIALIZED_FILES:
+                        return "Verified tree exceeds materialized file limit"
+        except OSError as error:
+            return str(error)
+        return None
+
+    try:
+        root_fd = os.open(root, dir_flags)
+    except OSError as error:
+        return False, {}, str(error)
+    try:
+        err = _descend(root_fd, "")
+    finally:
+        with suppress(OSError):
+            os.close(root_fd)
+    if err is not None:
+        return False, {}, err
+    return True, dict(sorted(observed.items())), ""
+
+
 def _walk_tree_manifest(
     root: Path,
     *,
@@ -1571,53 +1973,65 @@ def _walk_tree_manifest(
     deadline: float | None = None,
     stop_requested: Callable[[], bool] | None = None,
 ) -> tuple[bool, dict[str, tuple[str, str]], str]:
-    """Stream-hash every file and symlink under root without following symlinks, enforcing byte/file/control bounds."""
+    """Stream-hash every file and symlink under root without following symlinks, enforcing byte/entry/control bounds."""
+    if os.name == "posix" and os.open in os.supports_dir_fd:
+        return _walk_tree_manifest_posix(
+            root, skip_git_dir=skip_git_dir, deadline=deadline, stop_requested=stop_requested,
+        )
     observed: dict[str, tuple[str, str]] = {}
-    queue: deque[Path] = deque([root])
+    stack: list[Path] = [root]
     total_bytes = 0
-    while queue:
+    visited_entries = 0
+    max_entries = _MAX_MATERIALIZED_FILES * 2
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    while stack:
         _check_capture_controls(deadline, stop_requested)
-        current = queue.popleft()
+        current = stack.pop()
         try:
-            children = sorted(current.iterdir(), key=lambda p: p.name)
+            with os.scandir(current) as it:
+                for entry in it:
+                    _check_capture_controls(deadline, stop_requested)
+                    if skip_git_dir and current == root and entry.name == ".git":
+                        continue
+                    visited_entries += 1
+                    if visited_entries > max_entries:
+                        return False, {}, "Verified tree exceeds materialized entry limit"
+                    child = Path(entry.path)
+                    rel = child.relative_to(root).as_posix()
+                    try:
+                        info = child.lstat()
+                    except OSError as error:
+                        return False, {}, str(error)
+                    if stat.S_ISLNK(info.st_mode):
+                        try:
+                            raw_target = os.readlink(child).encode("utf-8", errors="strict")
+                        except (OSError, UnicodeEncodeError):
+                            return False, {}, f"Verified tree contains non-UTF-8 symlink target: {rel}"
+                        observed[rel] = ("120000", hashlib.sha256(raw_target).hexdigest())
+                    elif stat.S_ISDIR(info.st_mode):
+                        stack.append(child)
+                        continue
+                    elif stat.S_ISREG(info.st_mode):
+                        try:
+                            ffd = os.open(child, file_flags)
+                            digest, fsize = _stream_hash_regular_fd(
+                                ffd,
+                                rel,
+                                remaining_bytes=_MAX_MATERIALIZED_BYTES - total_bytes,
+                                deadline=deadline,
+                                stop_requested=stop_requested,
+                            )
+                        except (OSError, ValueError) as error:
+                            return False, {}, str(error)
+                        total_bytes += fsize
+                        observed[rel] = ("100644", digest)
+                    else:
+                        return False, {}, f"Unexpected special file in verified tree: {rel}"
+                    if len(observed) > _MAX_MATERIALIZED_FILES:
+                        return False, {}, "Verified tree exceeds materialized file limit"
         except OSError as error:
             return False, {}, str(error)
-        for child in children:
-            _check_capture_controls(deadline, stop_requested)
-            if skip_git_dir and current == root and child.name == ".git":
-                continue
-            rel = child.relative_to(root).as_posix()
-            try:
-                info = child.lstat()
-            except OSError as error:
-                return False, {}, str(error)
-            if stat.S_ISLNK(info.st_mode):
-                try:
-                    raw_target = os.readlink(child).encode("utf-8", errors="strict")
-                except UnicodeEncodeError:
-                    return False, {}, f"Verified tree contains non-UTF-8 symlink target: {rel}"
-                observed[rel] = ("120000", hashlib.sha256(raw_target).hexdigest())
-            elif stat.S_ISDIR(info.st_mode):
-                queue.append(child)
-                continue
-            elif stat.S_ISREG(info.st_mode):
-                mode = "100755" if (os.name == "posix" and info.st_mode & 0o111) else "100644"
-                try:
-                    digest, fsize = _stream_hash_regular_file(
-                        child,
-                        remaining_bytes=_MAX_MATERIALIZED_BYTES - total_bytes,
-                        deadline=deadline,
-                        stop_requested=stop_requested,
-                    )
-                except (OSError, ValueError) as error:
-                    return False, {}, str(error)
-                total_bytes += fsize
-                observed[rel] = (mode, digest)
-            else:
-                return False, {}, f"Unexpected special file in verified tree: {rel}"
-            if len(observed) > _MAX_MATERIALIZED_FILES:
-                return False, {}, "Verified tree exceeds materialized file limit"
-    return True, observed, ""
+    return True, dict(sorted(observed.items())), ""
 
 
 def _verify_workspace_matches_commit(
@@ -1696,26 +2110,41 @@ def _observe_post_tree(
     return mutated, post_head, post_dirty, err_msg
 
 
-def _run_acceptance_command(
-    run_dir: Path,
-    agent_run_id: str,
-    resolved_ws: Path,
-    end_head: str | None,
-    spec: dict[str, Any],
-    *,
-    deadline: float | None,
-    stop_requested: Callable[[], bool] | None,
-) -> tuple[dict[str, Any], str, str]:
-    """Execute host-owned acceptance_command at round_end_head against verified read-only materialization under Landlock."""
-    argv = list(spec["argv"])
-    isolation = str(spec.get("isolation") or "detached-worktree")
-    timeout_seconds = int(spec["timeout_seconds"])
-    expose_output = bool(spec.get("expose_output", False))
-    base: dict[str, Any] = {
-        "argv": argv,
-        "isolation": isolation,
-        "timeout_seconds": timeout_seconds,
-        "expose_output": expose_output,
+def _acceptance_outcome_path(run_dir: Path, agent_run_id: str) -> Path:
+    return run_dir / "artifacts" / "workspace" / f"accept-{agent_run_id}.outcome.json"
+
+
+def _persist_acceptance_outcome(run_dir: Path, agent_run_id: str, res: _AcceptanceExecResult, head: str) -> Path:
+    path = _acceptance_outcome_path(run_dir, agent_run_id)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    payload = {
+        "schema_version": 1,
+        "agent_run_id": agent_run_id,
+        "head": head,
+        "exit_code": res.exit_code,
+        "timed_out": res.timed_out,
+        "wall_timed_out": res.wall_timed_out,
+        "elapsed": res.elapsed,
+        "sandboxed": res.sandboxed,
+        "executed": res.executed,
+        "tree_clean": res.tree_clean,
+        "spawn_err": res.spawn_err,
+        "sandbox_err": res.sandbox_err,
+        "stdout_sha256": hashlib.sha256(res.out_bytes).hexdigest(),
+        "stderr_sha256": hashlib.sha256(res.err_bytes).hexdigest(),
+        "stdout_bytes": len(res.out_bytes),
+        "stderr_bytes": len(res.err_bytes),
+    }
+    write_atomic_bytes(path, canonical_json_bytes(payload), mode=0o600, exclusive=False)
+    return path
+
+
+def _acceptance_base_receipt(spec: dict[str, Any], end_head: str | None) -> dict[str, Any]:
+    return {
+        "argv": list(spec["argv"]),
+        "isolation": str(spec.get("isolation") or "detached-worktree"),
+        "timeout_seconds": int(spec["timeout_seconds"]),
+        "expose_output": bool(spec.get("expose_output", False)),
         "head": end_head,
         "executed": False,
         "passed": False,
@@ -1732,6 +2161,27 @@ def _run_acceptance_command(
         "stdout_truncated": False,
         "stderr_truncated": False,
     }
+
+
+def _run_acceptance_command(
+    run_dir: Path,
+    agent_run_id: str,
+    resolved_ws: Path,
+    end_head: str | None,
+    spec: dict[str, Any],
+    *,
+    deadline: float | None,
+    stop_requested: Callable[[], bool] | None,
+) -> tuple[dict[str, Any], str, str]:
+    """Execute host-owned acceptance_command at round_end_head against verified read-only materialization under Landlock."""
+    argv = list(spec["argv"])
+    isolation = str(spec.get("isolation") or "detached-worktree")
+    timeout_seconds = int(spec["timeout_seconds"])
+    base = _acceptance_base_receipt(spec, end_head)
+    # Gate unsupported hosts BEFORE inspecting candidate HEAD, status, tree paths, or materializing files.
+    host_sandbox_ok, host_sandbox_err = _probe_acceptance_host_sandbox()
+    if not host_sandbox_ok:
+        return {**base, "reason": host_sandbox_err or "sandbox_unavailable"}, "", ""
     if end_head is None:
         return {**base, "reason": "no_commit_head"}, "", ""
     try:
@@ -1756,11 +2206,6 @@ def _run_acceptance_command(
     except CaptureTimeoutError:
         return {**base, "timed_out": True, "reason": "wall_timeout"}, "", ""
 
-    # Gate unsupported hosts BEFORE inspecting candidate tree paths or materializing any files.
-    host_sandbox_ok, host_sandbox_err = _probe_acceptance_host_sandbox()
-    if not host_sandbox_ok:
-        return {**base, "reason": host_sandbox_err or "sandbox_unavailable"}, "", ""
-
     if isolation == "workspace":
         try:
             ws_exact, ws_exact_err = _verify_workspace_matches_commit(
@@ -1780,30 +2225,36 @@ def _run_acceptance_command(
     attempt_token = uuid.uuid4().hex[:12]
     mat_dir = scratch_parent / f"mat-{agent_run_id}-{attempt_token}"
     scratch_dir = scratch_parent / f"scratch-{agent_run_id}-{attempt_token}"
-    # Journal reservation BEFORE creating either directory so crash recovery always knows ownership.
+    policy_dir = scratch_parent / f"policy-{agent_run_id}-{attempt_token}"
+    created_dirs: list[tuple[Path, int | None, int | None]] = []
+    # Journal reservation BEFORE creating directories so crash recovery always knows ownership.
     mat_rec_path = _record_acceptance_materialization(
         run_dir, agent_run_id, parent_dir=scratch_parent,
-        mat_dir=mat_dir, scratch_dir=scratch_dir, attempt_token=attempt_token,
+        mat_dir=mat_dir, scratch_dir=scratch_dir, policy_dir=policy_dir, attempt_token=attempt_token,
     )
     with ExitStack() as stack:
         def _cleanup_mat(
-            m_dir: Path = mat_dir, s_dir: Path = scratch_dir, rec_path: Path = mat_rec_path,
+            parent: Path = scratch_parent, rec_path: Path = mat_rec_path,
         ) -> None:
             nonlocal cleanup_ok
-            m_ok = _remove_materialized_dir(m_dir)
-            s_ok = _remove_materialized_dir(s_dir)
-            if m_ok and s_ok:
+            all_ok = True
+            for d_path, d_dev, d_ino in reversed(created_dirs):
+                if not _remove_materialized_dir_at(parent, d_path.name, expected_dev=d_dev, expected_ino=d_ino):
+                    all_ok = False
+            if all_ok:
                 with suppress(OSError):
                     rec_path.unlink(missing_ok=True)
             else:
                 cleanup_ok = False
 
         stack.callback(_cleanup_mat)
-        scratch_dir.mkdir(mode=0o700, exist_ok=False)
-        mat_dir.mkdir(mode=0o700, exist_ok=False)
+        for d_path in (scratch_dir, mat_dir, policy_dir):
+            d_path.mkdir(mode=0o700, exist_ok=False)
+            d_st = d_path.lstat() if os.name == "posix" else None
+            created_dirs.append((d_path, d_st.st_dev if d_st else None, d_st.st_ino if d_st else None))
         _record_acceptance_materialization(
             run_dir, agent_run_id, parent_dir=scratch_parent,
-            mat_dir=mat_dir, scratch_dir=scratch_dir, attempt_token=attempt_token,
+            mat_dir=mat_dir, scratch_dir=scratch_dir, policy_dir=policy_dir, attempt_token=attempt_token,
         )
         # Execute BOTH detached-worktree and workspace modes from the immutable verified materialization
         # (zero .git exposure, zero live-workspace TOCTOU mutation window during execution).
@@ -1824,13 +2275,18 @@ def _run_acceptance_command(
             timeout_seconds=timeout_seconds,
             deadline=deadline,
             stop_requested=stop_requested,
+            workspace_dir=resolved_ws,
+            policy_dir=policy_dir,
         )
+        # Persist terminal outcome immediately before optional post-tree observation.
+        with suppress(OSError):
+            _persist_acceptance_outcome(run_dir, agent_run_id, res, end_head)
         try:
             mutated, post_head, post_dirty, post_err = _observe_post_tree(
                 mat_dir, resolved_ws, end_head, isolation, pre_ignored, mat_manifest, stop_requested,
             )
-        except CaptureTimeoutError:
-            mutated, post_head, post_dirty, post_err = True, None, [], "post_tree_check_timed_out"
+        except (CaptureTimeoutError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+            mutated, post_head, post_dirty, post_err = True, None, [], f"post_tree_check_failed: {str(error)[:120]}"
     executed = res.executed and res.spawn_err is None and res.sandbox_err is None and res.sandboxed
     reason = _acceptance_result_reason(res, mutated=mutated, post_err=post_err, cleanup_ok=cleanup_ok)
     passed = (
@@ -1864,15 +2320,18 @@ def _run_acceptance_command(
         receipt["needs_reconciliation"] = True
     if post_dirty:
         receipt["post_status_lines"] = post_dirty[:_MAX_ACCEPTANCE_STATUS_LINES]
-    out_text = res.out_bytes.decode("utf-8", errors="replace") if expose_output else ""
-    err_text = res.err_bytes.decode("utf-8", errors="replace") if expose_output else ""
+    expose = bool(base.get("expose_output"))
+    out_text = res.out_bytes.decode("utf-8", errors="replace") if expose else ""
+    err_text = res.err_bytes.decode("utf-8", errors="replace") if expose else ""
     return receipt, out_text, err_text
 
 
 def _acceptance_result_reason(
     res: _AcceptanceExecResult, *, mutated: bool, post_err: str, cleanup_ok: bool,
 ) -> str:
-    if res.sandbox_err is not None:
+    if res.sandbox_err is not None and not (
+        res.timed_out and res.sandbox_err == "sandbox_enforcement_failed: launcher exited before sandbox ACK"
+    ):
         return res.sandbox_err
     if res.spawn_err is not None:
         return f"spawn_error: {res.spawn_err}"
@@ -2230,8 +2689,16 @@ def _supports_dir_fd_publish() -> bool:
 def _link_exclusive_sealed_dir_fd(
     dir_fd: int, root: Path, name: str, data: bytes, created_names: list[str], *, mode: int = 0o400,
 ) -> None:
-    temp_name = f".{name}.pending-{uuid.uuid4().hex}"
+    temp_name = make_publish_temp_name(name)
     temp_created = False
+    recorded = False
+
+    def _mark_linked() -> None:
+        nonlocal recorded
+        if not recorded:
+            created_names.append(name)
+            recorded = True
+
     try:
         descriptor = os.open(
             temp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=dir_fd,
@@ -2242,9 +2709,9 @@ def _link_exclusive_sealed_dir_fd(
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        publish_exclusive_at(dir_fd, temp_name, name)
+        publish_exclusive_at(dir_fd, temp_name, name, on_linked=_mark_linked)
         temp_created = False
-        created_names.append(name)
+        _mark_linked()
         fsync_directory(root)
     finally:
         if temp_created:
@@ -2541,7 +3008,7 @@ def _read_regular_fd(repo_fd: int, name: str, max_bytes: int) -> bytes:
 
 
 def _write_exclusive_meta_fd(repo_fd: int, meta_name: str, data: bytes) -> None:
-    tmp_name = f".meta.{os.getpid()}.{time.monotonic_ns()}.tmp"
+    tmp_name = make_publish_temp_name(meta_name)
     fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o400, dir_fd=repo_fd)
     try:
         view = memoryview(data)
@@ -3293,6 +3760,37 @@ def capture_round_evidence(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Capture host-verified git state, diffs, and dropped raw evidence as one sealed Task-MCP artifact."""
     _validate_capture_request_identity(request)
+    # P1-3: Gate unsupported hosts BEFORE inspecting candidate identity, HEAD, status, diffs, or dropped files.
+    if request.acceptance_command is not None:
+        host_sandbox_ok, host_sandbox_err = _probe_acceptance_host_sandbox()
+        if not host_sandbox_ok:
+            reason = host_sandbox_err or "sandbox_unavailable"
+            acc_receipt = {**_acceptance_base_receipt(request.acceptance_command, request.round_start_head), "reason": reason}
+            resolved_ws_fallback = workspace.resolve()
+            fallback_receipt: dict[str, Any] = {
+                "round": request.round_num,
+                "instance": request.instance,
+                "agent_run_id": request.agent_run_id,
+                "workspace_dir": str(resolved_ws_fallback),
+                "workspace_identity": request.expected_identity or {"path": str(resolved_ws_fallback)},
+                "baseline_head": request.baseline_head,
+                "round_start_head": request.round_start_head,
+                "round_end_head": request.round_start_head,
+                "git_status_ok": True,
+                "git_observations_ok": False,
+                "git_errors": [reason],
+                "git_status_short": [],
+                "round_commits": [],
+                "commits_since_baseline": [],
+                "round_diff_stat": "",
+                "baseline_diff_stat": "",
+                "captured_evidence_files": [],
+                "acceptance_check": acc_receipt,
+            }
+            markdown = _format_capture_header(request, fallback_receipt) + "\n"
+            return _register_workspace_capture(
+                run_dir, replace(request, deadline=None), markdown, fallback_receipt, allow_finish_on_deadline=True,
+            )
     verified_identity = verify_workspace_identity(
         workspace,
         request.expected_identity,
@@ -3389,8 +3887,8 @@ def capture_round_evidence(
                 stop_requested=request.stop_requested,
                 sanitized_env=True,
             )
-        except CaptureTimeoutError:
-            post_ok, post_short, post_err = False, "", "post-acceptance git status timed out"
+        except (CaptureTimeoutError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+            post_ok, post_short, post_err = False, "", f"post-acceptance git status failed: {str(error)[:120]}"
         base_receipt["post_acceptance_status_ok"] = post_ok
         if post_ok:
             status_short = post_short
@@ -3414,9 +3912,9 @@ def capture_round_evidence(
             ws_repo_view, ws_repo_skipped = _freeze_workspace_repo_view(
                 run_dir, resolved_ws, end_head, deadline=request.deadline, stop_requested=request.stop_requested,
             )
-        except CaptureTimeoutError:
+        except (CaptureTimeoutError, OSError, ValueError, subprocess.TimeoutExpired) as error:
             if acceptance_output is not None:
-                ws_repo_skipped = "wall_timeout"
+                ws_repo_skipped = "wall_timeout" if isinstance(error, CaptureTimeoutError) else "post_enrichment_failed"
             else:
                 raise
     if ws_repo_view is not None:
@@ -3457,15 +3955,67 @@ def capture_round_evidence(
         seal_request = replace(request, deadline=None)
     else:
         _check_capture_controls(request.deadline, request.stop_requested)
-    return _register_workspace_capture(
+    sealed = _register_workspace_capture(
         run_dir, seal_request, markdown, receipt, allow_finish_on_deadline=(acceptance_output is not None),
     )
+    if acceptance_output is not None:
+        with suppress(OSError):
+            _acceptance_outcome_path(run_dir, request.agent_run_id).unlink(missing_ok=True)
+    return sealed
+
+
+def _resume_missing_capture_sidecar(run_dir: Path, agent_run_id: str) -> bool:
+    """Finish sidecar sealing if a crash occurred after sealed Markdown publication and outcome persistence."""
+    staging = run_dir / "artifacts"
+    root = staging / "workspace"
+    locator = f"ws-{agent_run_id}.md"
+    sidecar = f"ws-{agent_run_id}.receipt.json"
+    if os.path.lexists(root / sidecar) or not os.path.lexists(root / locator):
+        return False
+    outcome_path = _acceptance_outcome_path(run_dir, agent_run_id)
+    if not os.path.lexists(outcome_path):
+        return False
+    try:
+        with fixed_file(root, locator, "Workspace artifact") as (stream, details):
+            if details.st_mode & 0o222:
+                return False
+            raw = stream.read(MAX_WORKSPACE_ARTIFACT_BYTES + 1)
+        if len(raw) > MAX_WORKSPACE_ARTIFACT_BYTES:
+            return False
+        embedded = _extract_embedded_receipt_from_head(raw[:_MAX_RECEIPT_SIDECAR_BYTES])
+        if embedded.get("agent_run_id") != agent_run_id or not isinstance(embedded.get("instance"), str):
+            return False
+        round_num = embedded.get("round")
+        if type(round_num) is not int or round_num < 1:
+            return False
+        provenance = {"instance": embedded["instance"], "run_id": agent_run_id, "round": round_num}
+        handle = LocalReadOnlyArtifactStore().register(
+            root, locator, block_table_dir=staging / "blocks",
+            media_type="text/markdown; charset=utf-8", format_hint="markdown",
+            provenance=provenance, sealed_readonly=True,
+        )
+        expected_sha = hashlib.sha256(raw).hexdigest()
+        if handle.get("sha256") != expected_sha or handle.get("size_bytes") != len(raw):
+            return False
+        artifact_entry = {**provenance, "uri": f"workspace/{locator}", "sha256": expected_sha, "size": len(raw), "handle": handle}
+        receipt = {**embedded, "artifact_uri": artifact_entry["uri"], "artifact_sha256": expected_sha, "artifact_size": len(raw)}
+        sidecar_raw = canonical_json_bytes({"schema_version": 1, "receipt": receipt, "artifact": artifact_entry}) + b"\n"
+        if len(sidecar_raw) > _MAX_RECEIPT_SIDECAR_BYTES:
+            return False
+        created: list[str] = []
+        with pinned_directory(root) as dir_fd, suppress(FileExistsError):
+            _link_exclusive_sealed(root / sidecar, sidecar_raw, created, dir_fd=dir_fd, mode=0o400)
+        with suppress(OSError):
+            outcome_path.unlink(missing_ok=True)
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 def _read_capture_sidecar(root: Path, agent_run_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
     sidecar = f"ws-{agent_run_id}.receipt.json"
     with fixed_file(root, sidecar, "Workspace capture receipt") as (stream, details):
-        if os.name == "posix" and details.st_mode & 0o222:
+        if details.st_mode & 0o222:
             raise ValueError(f"Workspace capture receipt {sidecar} must be read-only")
         if details.st_size > _MAX_RECEIPT_SIDECAR_BYTES:
             raise ValueError(f"Workspace capture receipt {sidecar} exceeds byte limit")
@@ -3487,7 +4037,7 @@ def _verify_and_extract_embedded_receipt(root: Path, locator: str, expected_sha2
     head = bytearray()
     total = 0
     with fixed_file(root, locator, "Workspace artifact") as (stream, details):
-        if os.name == "posix" and details.st_mode & 0o222:
+        if details.st_mode & 0o222:
             raise ValueError(f"Sealed workspace artifact {locator} must be read-only")
         while chunk := stream.read(65536):
             total += len(chunk)
@@ -3516,6 +4066,8 @@ def load_verified_round_capture(
         raise ValueError(f"Invalid agent run ID for workspace capture: {agent_run_id!r}")
     staging = run_dir / "artifacts"
     root = staging / "workspace"
+    if not os.path.lexists(root / f"ws-{agent_run_id}.receipt.json"):
+        _resume_missing_capture_sidecar(run_dir, agent_run_id)
     receipt, artifact = _read_capture_sidecar(root, agent_run_id)
     uri, size, handle = workflow_definitions.validate_workspace_artifact_entry(artifact)
     checks = (
@@ -3626,33 +4178,32 @@ def _reconcile_acceptance_leader_file(path: Path) -> tuple[bool, str]:
 
 
 def _verified_owned_scratch_dir(
-    scratch_parent: Path, entry: Any, *, expected_prefix: str,
-) -> tuple[bool, Path | None, str]:
+    scratch_parent: Path, entry: Any, *, expected_name: str,
+) -> tuple[bool, str | None, int | None, int | None, str]:
     if not isinstance(entry, dict):
-        return False, None, "missing directory identity entry"
+        return False, None, None, None, "missing directory identity entry"
     raw_path = entry.get("path")
     name = entry.get("name")
-    if not isinstance(raw_path, str) or not raw_path or not isinstance(name, str) or not name.startswith(expected_prefix):
-        return False, None, f"unexpected directory name {name!r}"
+    if not isinstance(raw_path, str) or not raw_path or not isinstance(name, str) or name != expected_name:
+        return False, None, None, None, f"unexpected directory name {name!r}"
     if "/" in name or "\\" in name or name in (".", ".."):
-        return False, None, f"unsafe directory name {name!r}"
+        return False, None, None, None, f"unsafe directory name {name!r}"
     candidate = scratch_parent / name
     if Path(raw_path) != candidate:
-        return False, None, f"path {raw_path!r} outside run-owned scratch parent {scratch_parent}"
+        return False, None, None, None, f"path {raw_path!r} outside run-owned scratch parent {scratch_parent}"
     if not os.path.lexists(candidate):
-        return True, candidate, ""
+        return True, name, None, None, ""
     if is_link(candidate):
-        return False, None, f"refusing symlink cleanup target: {candidate}"
+        return False, None, None, None, f"refusing symlink cleanup target: {candidate}"
     if os.name == "posix":
         st = candidate.lstat()
         if not stat.S_ISDIR(st.st_mode):
-            return False, None, f"refusing non-directory cleanup target: {candidate}"
+            return False, None, None, None, f"refusing non-directory cleanup target: {candidate}"
         rec_dev, rec_ino = entry.get("st_dev"), entry.get("st_ino")
-        if (rec_dev is not None or rec_ino is not None) and (
-            type(rec_dev) is not int or type(rec_ino) is not int or (st.st_dev, st.st_ino) != (rec_dev, rec_ino)
-        ):
-            return False, None, f"directory identity changed before cleanup: {candidate}"
-    return True, candidate, ""
+        if type(rec_dev) is not int or type(rec_ino) is not int or (st.st_dev, st.st_ino) != (rec_dev, rec_ino):
+            return False, None, None, None, f"missing or mismatched directory identity before cleanup: {candidate}"
+        return True, name, rec_dev, rec_ino, ""
+    return True, name, None, None, ""
 
 
 def _reconcile_acceptance_materialization_file(run_dir: Path, path: Path) -> tuple[bool, str]:
@@ -3666,22 +4217,34 @@ def _reconcile_acceptance_materialization_file(run_dir: Path, path: Path) -> tup
         rec = _read_leader_record(path.parent, path.name)
     except (OSError, ValueError) as error:
         return False, f"Could not inspect acceptance_command materialization record ({path.name}): {error}"
-    if not isinstance(rec, dict) or rec.get("agent_run_id") != expected_aid:
+    token = rec.get("attempt_token") if isinstance(rec, dict) else None
+    if (
+        not isinstance(rec, dict)
+        or rec.get("agent_run_id") != expected_aid
+        or not isinstance(token, str)
+        or not re.fullmatch(r"[0-9a-f]{8,32}", token)
+    ):
         return False, f"Malformed or mismatched acceptance_command materialization record: {path.name}"
     scratch_parent = (run_dir / "artifacts" / "workspace-scratch").resolve()
     if rec.get("parent_dir") != str(scratch_parent):
         return False, f"Refusing acceptance materialization outside run-owned scratch root: {rec.get('parent_dir')!r}"
-    targets: list[Path] = []
-    for key, dir_prefix in (("materialization", f"mat-{expected_aid}-"), ("scratch", f"scratch-{expected_aid}-")):
-        ok_entry, candidate, err = _verified_owned_scratch_dir(
-            scratch_parent, rec.get(key), expected_prefix=dir_prefix,
+    entries_to_check: list[tuple[str, str]] = [
+        ("materialization", f"mat-{expected_aid}-{token}"),
+        ("scratch", f"scratch-{expected_aid}-{token}"),
+    ]
+    if "policy" in rec:
+        entries_to_check.append(("policy", f"policy-{expected_aid}-{token}"))
+    targets: list[tuple[str, int | None, int | None]] = []
+    for key, exact_name in entries_to_check:
+        ok_entry, d_name, d_dev, d_ino, err = _verified_owned_scratch_dir(
+            scratch_parent, rec.get(key), expected_name=exact_name,
         )
-        if not ok_entry or candidate is None:
+        if not ok_entry or d_name is None:
             return False, f"Refusing unsafe acceptance cleanup target ({path.name}, {key}): {err}"
-        targets.append(candidate)
-    for target in targets:
-        if not _remove_materialized_dir(target):
-            return False, f"Could not confirm removal of acceptance directory: {target}"
+        targets.append((d_name, d_dev, d_ino))
+    for d_name, d_dev, d_ino in targets:
+        if not _remove_materialized_dir_at(scratch_parent, d_name, expected_dev=d_dev, expected_ino=d_ino):
+            return False, f"Could not confirm removal of acceptance directory: {scratch_parent / d_name}"
     with suppress(OSError):
         path.unlink(missing_ok=True)
     return True, ""

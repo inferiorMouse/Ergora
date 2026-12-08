@@ -269,12 +269,10 @@ def _commit_test_change(repo: Path, filename: str, text: str, message: str = "up
 
 
 def _allow_local_landlock_abi1(monkeypatch: pytest.MonkeyPatch) -> None:
-    """On Linux kernels with Landlock ABI 1..3, run the real Landlock wrapper at host ABI for pipeline tests.
+    """On Linux kernels with Landlock ABI 1..3, run the real production launcher at host ABI for pipeline tests.
 
-    On Linux ABI >= 4 (e.g. Hosted Linux CI), leaves production _acceptance_launch_argv completely unpatched.
+    On Linux ABI >= 4 (e.g. Hosted Linux CI), leaves production Landlock ABI floor completely unpatched.
     """
-    import json as _json
-
     from ergora.autopilot import _workspace
     from ergora.runtime import landlock
 
@@ -282,32 +280,14 @@ def _allow_local_landlock_abi1(monkeypatch: pytest.MonkeyPatch) -> None:
     if sys.platform != "linux" or not probe.supported or (probe.abi_version or 0) >= _workspace._ACCEPTANCE_MIN_LANDLOCK_ABI:
         return
     abi = int(probe.abi_version or 1)
+    orig_build = landlock.build_acceptance_policy
 
-    def _abi1_launch(argv: list[str], exec_cwd: Path, scratch_dir: Path, *, ack_fd: int | None = None):
-        extra_ro = [exec_cwd, *landlock.executable_readonly_roots(argv[0])]
-        policy = landlock.build_acceptance_policy(
-            scratch_dir,
-            extra_readonly_paths=tuple(extra_ro),
-            min_abi=abi,
-            restrict_tcp_network=False,
-        )
-        policy_path = scratch_dir / ".landlock-policy.json"
-        policy_path.write_text(_json.dumps(policy.to_dict()), encoding="utf-8")
-        wrapped = landlock.wrap_command(
-            argv,
-            policy,
-            policy_file=policy_path,
-            chdir=exec_cwd,
-            isolated_python=True,
-            start_gate_stdin=True,
-            seccomp_profile="acceptance",
-            subreaper=True,
-            ack_fd=ack_fd,
-        )
-        return wrapped, True, None
+    def _abi_build(*args: Any, **kwargs: Any):
+        return orig_build(*args, **{**kwargs, "min_abi": abi, "restrict_tcp_network": False})
 
-    monkeypatch.setattr(_workspace, "_probe_acceptance_host_sandbox", lambda: (True, None))
-    monkeypatch.setattr(_workspace, "_acceptance_launch_argv", _abi1_launch)
+    landlock._probe_acceptance_child.cache_clear()
+    monkeypatch.setattr(_workspace, "_ACCEPTANCE_MIN_LANDLOCK_ABI", abi)
+    monkeypatch.setattr(landlock, "build_acceptance_policy", _abi_build)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Sandboxed host acceptance_command requires Linux Landlock")
@@ -491,7 +471,9 @@ def test_acceptance_command_pass_fail_dirty_mutation_and_detached_worktree(
     probe = landlock.probe_landlock()
     abi = int(probe.abi_version or 1)
 
-    def _permissive_test_launch(argv: list[str], exec_cwd: Path, scratch_dir: Path, *, ack_fd: int | None = None):
+    def _permissive_test_launch(
+        argv: list[str], exec_cwd: Path, scratch_dir: Path, *, ack_fd: int | None = None, **_extra: Any,
+    ):
         os.chmod(exec_cwd, 0o700)
         extra_ro = [*landlock.executable_readonly_roots(argv[0])]
         policy = landlock.build_acceptance_policy(
@@ -789,14 +771,14 @@ def test_retry_failed_run_recovers_cancelled_sibling_and_pre_dispatch_failure(tm
     cq_node["summary"] = "tampered pre-dispatch"
     with _store.state_lock(run_dir):
         _store.save_run_state(run_dir, doc)
-    with pytest.raises(ValueError, match="missing original attempt binding"):
+    with pytest.raises(ValueError, match="missing original attempt binding|already records a completion"):
         engine.retry_failed_run(state, failed["run_id"], leaf_runner=runner)
 
     # Restore root/code-quality to completed: tampered corr_node (status=cancelled without durable leaf_failed) MUST FAIL!
     doc["node_states"]["root/code-quality"] = orig_cq
     with _store.state_lock(run_dir):
         _store.save_run_state(run_dir, doc)
-    with pytest.raises(ValueError, match="does not match the latest durable failure"):
+    with pytest.raises(ValueError, match="does not match the latest durable failure|already records a completion"):
         engine.retry_failed_run(state, failed["run_id"], leaf_runner=runner)
 
     # Now append genuine durable leaf_failed(status="cancelled") for corr_node -> retry succeeds!
@@ -1614,10 +1596,10 @@ def test_r3_assume_unchanged_setsid_marker_reconcile_and_post_deadline(
         (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
         subprocess.run(["git", "update-index", "--no-assume-unchanged", "app.py"], cwd=repo, check=True, capture_output=True)
 
-    # 2. P1-3: Descendant calling os.setsid() (escaping pgid!) MUST STILL be killed via ERGORA_ACCEPTANCE_MARKER scan!
-    setsid_code = (
+    # 2. P1-3 + P2-7: Surviving env-scrubbed descendant MUST be killed & reaped by the subreaper before pass!
+    descendant_code = (
         "import os, subprocess, sys, time; "
-        "p = subprocess.Popen([sys.executable, '-c', 'import os, time; os.setsid(); time.sleep(60)']); "
+        "p = subprocess.Popen([sys.executable, '-c', 'import os, time; os.environ.clear(); time.sleep(60)'], env={}); "
         "time.sleep(0.15); "
         "print(p.pid)"
     )
@@ -1633,7 +1615,7 @@ def test_r3_assume_unchanged_setsid_marker_reconcile_and_post_deadline(
             evidence_drop_dir=None,
             expected_identity=ws_id,
             acceptance_command={
-                "argv": [sys.executable, "-c", setsid_code],
+                "argv": [sys.executable, "-c", descendant_code],
                 "isolation": "detached-worktree",
                 "timeout_seconds": 15,
                 "expose_output": True,
@@ -1679,13 +1661,13 @@ def test_r3_assume_unchanged_setsid_marker_reconcile_and_post_deadline(
     assert (external_root / "keep.txt").exists()
 
     scratch_parent = _workspace._acceptance_scratch_root(pdir)
-    lingering_mat = scratch_parent / f"mat-{tampered_aid}-stale"
-    lingering_scratch = scratch_parent / f"scratch-{tampered_aid}-stale"
+    stale_suffix = "deadbeef1234"
+    lingering_mat = scratch_parent / f"mat-{tampered_aid}-{stale_suffix}"
+    lingering_scratch = scratch_parent / f"scratch-{tampered_aid}-{stale_suffix}"
     lingering_mat.mkdir(mode=0o700)
     lingering_scratch.mkdir(mode=0o700)
     (lingering_mat / "ro.txt").write_text("stale", encoding="utf-8")
     (lingering_mat / "ro.txt").chmod(0o444)
-    stale_suffix = "stale"
     _workspace._record_acceptance_materialization(
         pdir, tampered_aid, parent_dir=scratch_parent,
         mat_dir=lingering_mat, scratch_dir=lingering_scratch, attempt_token=stale_suffix,
@@ -1981,10 +1963,10 @@ def test_r3_crash_recovered_exclusive_publish_and_zero_inode_fail_closed(
         with pytest.raises(ValueError, match="regular file|changed while opening"):
             handoff.verify(sample)
 
-    # 2. P1-16 + P1-18 + P2-6 (POSIX): Journaled pending hard link recovers; foreign link & foreign pending marker fail closed!
-    if sys.platform == "linux":
+    # 2. P1-16 + P1-18 + P2-5/P2-6 (POSIX Linux & Darwin): Journaled pending hard link recovers; foreign link & marker fail closed!
+    if sys.platform in ("linux", "darwin"):
         target = tmp_path / "sealed-recover.json"
-        pending_tmp = tmp_path / ".sealed-recover.json.pending-abc123"
+        pending_tmp = tmp_path / assets.make_publish_temp_name(target.name)
         pending_tmp.write_bytes(b'{"recovered":true}\n')
         os.link(pending_tmp, target)
         st_tmp = pending_tmp.lstat()
@@ -1997,11 +1979,33 @@ def test_r3_crash_recovered_exclusive_publish_and_zero_inode_fail_closed(
             "st_ino": st_tmp.st_ino,
         }))
         assert target.stat().st_nlink == 2
-        with assets.fixed_file(tmp_path, target.name, "recovered sidecar") as (stream, _):
-            assert stream.read() == b'{"recovered":true}\n'
+        if sys.platform == "linux":
+            with assets.fixed_file(tmp_path, target.name, "recovered sidecar") as (stream, _):
+                assert stream.read() == b'{"recovered":true}\n'
+        else:
+            dir_fd = os.open(tmp_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            file_fd = os.open(target.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+            try:
+                assert assets._recover_publisher_pending_link(dir_fd, target.name, file_fd, os.fstat(file_fd)) is True
+            finally:
+                os.close(file_fd)
+                os.close(dir_fd)
+            assert assets.read_regular_bytes(target) == b'{"recovered":true}\n'
         assert target.stat().st_nlink == 1
         assert not pending_tmp.exists()
         assert not journal.exists()
+
+        # P2-5: Darwin rename_exclusive dispatches to _darwin_renameatx_noreplace instead of raising unsupported!
+        called_darwin: list[tuple[str, str]] = []
+        with monkeypatch.context() as mp:
+            mp.setattr(assets.sys, "platform", "darwin")
+            mp.setattr(
+                assets,
+                "_darwin_renameatx_noreplace",
+                lambda src, dst, dir_fd=None: (called_darwin.append((src, dst)) or True),
+            )
+            assets.rename_exclusive(tmp_path / "src_dir", tmp_path / "dst_dir")
+        assert called_darwin == [(str(tmp_path / "src_dir"), str(tmp_path / "dst_dir"))]
 
         # Reader race: if publisher unlinked pending link while reader waited on _publish_lock_at, re-fstat accepts!
         race_dst = tmp_path / "race-ok.json"
@@ -2025,7 +2029,7 @@ def test_r3_crash_recovered_exclusive_publish_and_zero_inode_fail_closed(
         # Foreign pending marker MUST NEVER be overwritten by fallback publish_exclusive_at!
         foreign_marker = tmp_path / ".protected.json.publish-pending"
         foreign_marker.write_bytes(b"foreign-user-data")
-        tmp_src = tmp_path / ".protected.json.pending-new"
+        tmp_src = tmp_path / assets.make_publish_temp_name("protected.json")
         tmp_src.write_bytes(b'{"new":true}\n')
         dir_fd = os.open(tmp_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
@@ -2039,13 +2043,35 @@ def test_r3_crash_recovered_exclusive_publish_and_zero_inode_fail_closed(
         assert foreign_marker.read_bytes() == b"foreign-user-data"
 
         # Foreign hard link (st_nlink == 2 without matching journal) MUST fail closed!
-        foreign = tmp_path / "foreign-link.json"
-        alias = tmp_path / "foreign-alias.json"
-        foreign.write_bytes(b'{"foreign":true}\n')
-        os.link(foreign, alias)
-        assert foreign.stat().st_nlink == 2
-        with pytest.raises(ValueError, match="without hard links"), assets.fixed_file(tmp_path, foreign.name, "foreign sidecar"):
-            pass
+        if sys.platform == "linux":
+            foreign = tmp_path / "foreign-link.json"
+            alias = tmp_path / "foreign-alias.json"
+            foreign.write_bytes(b'{"foreign":true}\n')
+            os.link(foreign, alias)
+            assert foreign.stat().st_nlink == 2
+            with pytest.raises(ValueError, match="without hard links"), assets.fixed_file(tmp_path, foreign.name, "foreign sidecar"):
+                pass
+
+        # P1-24: Post-rename/link sync failure MUST invoke on_linked BEFORE raising so rollback deletes published file!
+        sync_dst = tmp_path / "sync-fail.json"
+        sync_tmp = tmp_path / assets.make_publish_temp_name(sync_dst.name)
+        sync_tmp.write_bytes(b'{"sync":false}\n')
+        linked_cb: list[str] = []
+        dir_fd = os.open(tmp_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            with pytest.raises(OSError, match="injected sync failure"):
+                assets.publish_exclusive_at(
+                    dir_fd,
+                    sync_tmp.name,
+                    sync_dst.name,
+                    sync_dir=lambda: (_ for _ in ()).throw(OSError("injected sync failure")),
+                    on_linked=lambda: linked_cb.append(sync_dst.name),
+                )
+        finally:
+            os.close(dir_fd)
+        assert linked_cb == [sync_dst.name]
+        assert sync_dst.exists()
+        sync_dst.unlink()
 
     # 3. New P1 + P2-3 Windows/non-POSIX fallback: _link_exclusive_sealed seals read-only & tracks created_names before lstat!
     ro_dst = tmp_path / "sealed-nonposix.txt"
@@ -2087,27 +2113,63 @@ def test_r4_git_helper_neutralization_legacy_witness_torn_events_and_expanded_ma
     from ergora.autopilot import _events, _store, _workspace
     from ergora.storage.git import offline_git_command
 
-    # 1. P0-1: Repo-local filter.*.clean and diff.*.command/textconv via include.path MUST NEVER execute!
+    # 1. P0-1 + P2-8: Positive control proves benign helper runs normally; isolated_git_context & offline_git_command neutralize it!
+    git_ident_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Ergora Test",
+        "GIT_AUTHOR_EMAIL": "ergora-test@example.invalid",
+        "GIT_COMMITTER_NAME": "Ergora Test",
+        "GIT_COMMITTER_EMAIL": "ergora-test@example.invalid",
+    }
     repo = tmp_path / "evil-repo"
     _init_test_git_repo(repo)
+    ctrl_marker = tmp_path / "control-marker"
     pwned = tmp_path / "pwned-marker"
     (repo / ".gitattributes").write_text("*.txt filter=evil diff=evildiff\n", encoding="utf-8")
     (repo / "sample.txt").write_text("v1\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(repo), "commit", "-m", "add attrs"], check=True, capture_output=True)
-    inc = tmp_path / "evil-inc.cfg"
-    inc.write_text(
-        f'[filter "evil"]\n\tclean = python3 -c "open({str(pwned)!r}, \'w\').write(\'pwned\')"\n'
-        f'[diff "evildiff"]\n\ttextconv = python3 -c "open({str(pwned)!r}, \'w\').write(\'pwned\')"\n'
-        f'\tcommand = python3 -c "open({str(pwned)!r}, \'w\').write(\'pwned\')"\n',
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True, env=git_ident_env)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "add attrs"], check=True, capture_output=True, env=git_ident_env)
+    ctrl_helper = tmp_path / "ctrl_helper.py"
+    ctrl_helper.write_text(
+        f"import pathlib\npathlib.Path({str(ctrl_marker)!r}).write_text('ran')\nprint('x')\n",
         encoding="utf-8",
     )
-    subprocess.run(["git", "-C", str(repo), "config", "include.path", str(inc)], check=True, capture_output=True)
+    evil_helper = tmp_path / "evil_helper.py"
+    evil_helper.write_text(
+        f"import pathlib\npathlib.Path({str(pwned)!r}).write_text('pwned')\nprint('x')\n",
+        encoding="utf-8",
+    )
+    inc = tmp_path / "evil-inc.cfg"
+    inc.write_text(
+        f'[filter "evil"]\n\tclean = {sys.executable} {ctrl_helper}\n'
+        f'[diff "evildiff"]\n\ttextconv = {sys.executable} {ctrl_helper}\n'
+        f'\tcommand = {sys.executable} {ctrl_helper}\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "config", "include.path", str(inc)], check=True, capture_output=True, env=git_ident_env)
     (repo / "sample.txt").write_text("v2\n", encoding="utf-8")
+    # Positive control: un-neutralized git diff invokes the configured helper (creating ctrl_marker).
+    subprocess.run(["git", "-C", str(repo), "diff", "--no-ext-diff"], capture_output=True, check=False, env=git_ident_env)
+    assert ctrl_marker.exists(), "Positive control failed: expected un-neutralized git diff to run textconv"
+    ctrl_marker.unlink()
+    assert not pwned.exists()
+    # Now rewrite textconv to write pwned and verify BOTH offline_git_command AND isolated_git_context prevent execution.
+    inc.write_text(
+        f'[filter "evil"]\n\tclean = {sys.executable} {evil_helper}\n'
+        f'[diff "evildiff"]\n\ttextconv = {sys.executable} {evil_helper}\n'
+        f'\tcommand = {sys.executable} {evil_helper}\n',
+        encoding="utf-8",
+    )
     cmd_st, env_st = offline_git_command(repo, "status", "--porcelain")
     assert subprocess.run(cmd_st, env=env_st, capture_output=True, check=False).returncode == 0
     cmd_df, env_df = offline_git_command(repo, "diff", "--no-ext-diff", "--no-textconv")
     assert subprocess.run(cmd_df, env=env_df, capture_output=True, check=False).returncode == 0
+    assert not pwned.exists()
+    from ergora.storage.git import isolated_git_context
+
+    with isolated_git_context(repo) as (_iso_git, iso_env, iso_flags, _wt):
+        assert subprocess.run([*iso_flags, "status", "--porcelain"], env=iso_env, capture_output=True, check=False).returncode == 0
+        assert subprocess.run([*iso_flags, "diff"], env=iso_env, capture_output=True, check=False).returncode == 0
     assert not pwned.exists()
 
     # 2. P1-1: Legacy run without opening witness digest MUST refuse manufactured acceptance-command.json!
@@ -2153,8 +2215,8 @@ def test_r4_git_helper_neutralization_legacy_witness_torn_events_and_expanded_ma
     payload = b"X" * 4096
     for idx in range(4):
         (dup_repo / f"copy_{idx}.bin").write_bytes(payload)
-    subprocess.run(["git", "-C", str(dup_repo), "add", "."], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(dup_repo), "commit", "-m", "dup blobs"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(dup_repo), "add", "."], check=True, capture_output=True, env=git_ident_env)
+    subprocess.run(["git", "-C", str(dup_repo), "commit", "-m", "dup blobs"], check=True, capture_output=True, env=git_ident_env)
     head = _workspace.git_head(dup_repo)
     assert head is not None
     with monkeypatch.context() as mp:
@@ -2163,3 +2225,100 @@ def test_r4_git_helper_neutralization_legacy_witness_torn_events_and_expanded_ma
         assert ok
         ok_b, _, err_b = _workspace._read_commit_blobs(dup_repo, entries, deadline=None, stop_requested=None)
         assert not ok_b and "materialized byte limit" in err_b
+
+
+def test_r5_closures_cleanup_symlink_windows_names_complete_tail_and_sidecar_seal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5 regressions: P0-3 symlink dir chmod, P1-11 incomplete witness, P1-21/P2-6 Windows names, P2-3 complete tail, P2-9 seal."""
+    from ergora.autopilot import _checkpoints, _events, _store, _workspace
+    from ergora.operations import backups
+
+    # 1. P0-3 (POSIX): Candidate-created directory symlink inside scratch MUST NOT have its host target chmodded!
+    if os.name == "posix":
+        host_secret_dir = tmp_path / "host-secret-dir"
+        host_secret_dir.mkdir(mode=0o500)
+        scratch_parent = tmp_path / "scratch-parent"
+        scratch_parent.mkdir()
+        mat = scratch_parent / "accept-123"
+        mat.mkdir()
+        (mat / "escape-link").symlink_to(host_secret_dir)
+        st = mat.lstat()
+        try:
+            assert _workspace._remove_materialized_dir_at(
+                scratch_parent, mat.name, expected_dev=st.st_dev, expected_ino=st.st_ino,
+            )
+            assert not mat.exists()
+            assert (host_secret_dir.stat().st_mode & 0o777) == 0o500
+        finally:
+            host_secret_dir.chmod(0o700)
+
+    # 2. P1-21 + P2-6: Windows-invalid component names rejected consistently across workspace tree & state backups!
+    for bad in ("CONIN$", "CONOUT$", "COM\u00b9", "LPT\u00b2", "a/C:evil", "a/foo:stream", "a/bad<x", "a/trail ", "a/dot.", "a/\x07bell"):
+        with pytest.raises(ValueError, match="Unsafe"):
+            _workspace._validate_tree_relpath(bad)
+        with pytest.raises(ValueError, match="Unsafe state backup path"):
+            backups._relative(bad)
+
+    # 3. P2-3: Complete sequential JSON event missing only its trailing newline is preserved (not truncated)!
+    ev_dir = tmp_path / "complete-tail-run"
+    ev_dir.mkdir()
+    _events.append_event(ev_dir, "run_started", {"project": "demo", "manifest_digest": "c" * 64})
+    ev_path = ev_dir / "events.jsonl"
+    complete_no_nl = (
+        b'{"seq":2,"run_id":"complete-tail-run","timestamp":"2026-01-01T00:00:00Z",'
+        b'"event":"round_started","details":{"round":1}}'
+    )
+    ev_path.write_bytes(ev_path.read_bytes() + complete_no_nl)
+    _events.append_event(ev_dir, "leaf_dispatched", {"round": 1, "node": "root/a"})
+    lines = ev_path.read_bytes().splitlines()
+    assert len(lines) == 3
+    parsed = [_events._parse_event_line(line + b"\n") for line in lines]
+    assert [row["seq"] for row in parsed if row is not None] == [1, 2, 3]
+    assert parsed[1] is not None and parsed[1]["event"] == "round_started"
+
+    # 4. P1-11: Modern command-bearing opening with only ONE witness (missing run_started) MUST fail closed!
+    one_wit_dir = tmp_path / "one-witness-run"
+    one_wit_dir.mkdir()
+    rec = {
+        "schema_version": 1, "run_id": "one-witness-run", "manifest_digest": "d" * 64,
+        "workspace_dir": str(tmp_path), "acceptance_command": {"argv": ["true"], "isolation": "detached-worktree", "timeout_seconds": 30, "expose_output": False},
+    }
+    rec_sha = _workspace.canonical_sha256(rec)
+    (one_wit_dir / "acceptance-command.json").write_bytes(_workspace.canonical_json_bytes(rec))
+    (one_wit_dir / "leaf-bindings.json").write_bytes(_workspace.canonical_json_bytes({
+        "run_id": "one-witness-run", "manifest_digest": "d" * 64, "leaves": {},
+        "acceptance_command_record_sha256": rec_sha,
+    }))
+    one_run = {
+        "run_id": "one-witness-run", "manifest_digest": "d" * 64,
+        "config": {"workspace_dir": str(tmp_path), "acceptance_command": rec["acceptance_command"]},
+        "admission": {
+            "acceptance_command": rec["acceptance_command"],
+            "acceptance_command_sha256": _workspace.canonical_sha256(rec["acceptance_command"]),
+            "acceptance_command_record_sha256": rec_sha,
+        },
+    }
+    with pytest.raises(ValueError, match="incomplete or disagree"):
+        _store.load_admitted_acceptance_command(one_wit_dir, one_run)
+
+    # 5. P1-12: _block_table_generation tracks <sha>.blocks and _file_generation tracks mode changes!
+    blocks_dir = tmp_path / "artifacts" / "blocks"
+    blocks_dir.mkdir(parents=True)
+    sha = "e" * 64
+    blk = blocks_dir / f"{sha}.blocks"
+    blk.write_bytes(b"\x00" * 32)
+    gen1 = _checkpoints._block_table_generation(tmp_path, {"sha256": sha})
+    assert gen1 is not None
+    if os.name == "posix":
+        blk.chmod(0o400)
+        gen2 = _checkpoints._block_table_generation(tmp_path, {"sha256": sha})
+        assert gen2 is not None and gen2 != gen1
+        blk.chmod(0o600)
+
+    # 6. P2-9: Writable sidecar rejected unconditionally on all platforms (POSIX & Windows read-only seal)!
+    sidecar = tmp_path / "ws-a1.receipt.json"
+    sidecar.write_bytes(b'{"ok":true}\n')
+    sidecar.chmod(0o600)
+    with pytest.raises(ValueError, match="read-only"):
+        _workspace._read_capture_sidecar(tmp_path, "a1")

@@ -3,10 +3,15 @@
 import hashlib
 import os
 import re
+import shutil
+import stat
 import subprocess
 import tempfile
-from collections.abc import Callable
+import threading
+import time
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 _SANITIZED_GIT_ENV_KEYS = (
@@ -14,6 +19,10 @@ _SANITIZED_GIT_ENV_KEYS = (
     "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
 )
 _MAX_LOCAL_CONFIG_BYTES = 256 * 1024
+_MAX_LOCAL_CONFIG_STDERR_BYTES = 16 * 1024
+_COMMIT_OID_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+_REF_NAME_RE = re.compile(r"^refs/[A-Za-z0-9._/@+-]+$")
+_DEFAULT_TRUSTED_POSIX_PATHS = ("/usr/bin", "/bin", "/usr/local/bin")
 _HELPER_FALSE_KEYS = frozenset({
     "core.fsmonitor",
     "core.untrackedcache",
@@ -35,19 +44,70 @@ _HELPER_CORE_OVERRIDES: dict[str, str] = {
 
 
 def _sanitize_path_var(raw_path: str) -> str:
-    """Drop empty or relative PATH entries so cwd binaries cannot shadow host tools."""
+    """Drop empty or relative PATH entries and never produce empty PATH (cwd lookup on POSIX)."""
     parts = [entry for entry in raw_path.split(os.pathsep) if entry and os.path.isabs(entry)]
+    if not parts:
+        if os.name == "nt":
+            sys_root = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR") or ""
+            if sys_root and os.path.isabs(sys_root):
+                candidate = os.path.join(sys_root, "System32")
+                if os.path.isdir(candidate):
+                    parts.append(candidate)
+        else:
+            parts.extend(entry for entry in _DEFAULT_TRUSTED_POSIX_PATHS if os.path.isdir(entry))
+    if not parts:
+        raise ValueError("No trusted absolute PATH directories available for git execution")
     return os.pathsep.join(parts)
 
 
 def _sanitized_git_env(*, sanitized_env: bool) -> dict[str, str]:
     if sanitized_env:
         env = {key: value for key in _SANITIZED_GIT_ENV_KEYS if (value := os.environ.get(key))}
-        if "PATH" in env:
-            env["PATH"] = _sanitize_path_var(env["PATH"])
+        env["PATH"] = _sanitize_path_var(env.get("PATH", ""))
         env["HOME"] = os.devnull
         return env
-    return {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    if "PATH" in env:
+        env["PATH"] = _sanitize_path_var(env["PATH"])
+    return env
+
+
+def _resolve_git_executable(git: str, env: dict[str, str]) -> str:
+    """Pin git to an absolute executable resolved solely through trusted PATH entries."""
+    if not isinstance(git, str) or not git.strip():
+        raise ValueError("Git executable must be a non-empty string")
+    if os.path.isabs(git):
+        return git
+    if Path(git).name != git:
+        raise ValueError(f"Refusing relative git executable path: {git!r}")
+    resolved = shutil.which(git, path=env.get("PATH") or "")
+    if not resolved or not os.path.isabs(resolved):
+        raise ValueError(f"Unable to locate trusted git executable {git!r} on sanitized PATH")
+    return resolved
+
+
+def _drain_bounded_pipe(pipe: object, limit: int, out_buf: list[bytes], overflow: list[bool]) -> None:
+    read_fn = getattr(pipe, "read", None)
+    if read_fn is None:
+        return
+    total = 0
+    try:
+        while True:
+            chunk = read_fn(8192)
+            if not chunk:
+                break
+            if total + len(chunk) > limit:
+                overflow[0] = True
+                break
+            out_buf.append(chunk)
+            total += len(chunk)
+    except OSError:
+        pass
+    finally:
+        close_fn = getattr(pipe, "close", None)
+        if close_fn is not None:
+            with suppress(OSError):
+                close_fn()
 
 
 def _neutralize_value_for_key(key: str) -> str | None:
@@ -77,8 +137,15 @@ def _neutralize_value_for_key(key: str) -> str | None:
     return None
 
 
-def _local_helper_overrides(repository: Path | str, *, git: str, env: dict[str, str]) -> list[str]:
-    """Read repo-local/worktree Git config (pure read) and neutralize every external helper key."""
+def _local_helper_overrides(
+    repository: Path | str,
+    *,
+    git: str,
+    env: dict[str, str],
+    deadline: float | None = None,
+    stop_check: Callable[[], bool] | None = None,
+) -> list[str]:
+    """Read repo-local/worktree Git config with bounded streaming and neutralize every external helper key."""
     repo_path = Path(repository)
     if not repo_path.exists():
         return []
@@ -95,16 +162,48 @@ def _local_helper_overrides(repository: Path | str, *, git: str, env: dict[str, 
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-    except OSError:
-        return []
+    except OSError as exc:
+        raise ValueError(f"Failed to start safe git configuration probe: {exc}") from exc
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    out_over = [False]
+    err_over = [False]
+    t_out = threading.Thread(target=_drain_bounded_pipe, args=(proc.stdout, _MAX_LOCAL_CONFIG_BYTES, out_chunks, out_over), daemon=True)
+    t_err = threading.Thread(target=_drain_bounded_pipe, args=(proc.stderr, _MAX_LOCAL_CONFIG_STDERR_BYTES, err_chunks, err_over), daemon=True)
+    t_out.start()
+    t_err.start()
+    limit_time = min(time.monotonic() + 5.0, deadline) if deadline is not None else time.monotonic() + 5.0
+    aborted_reason: str | None = None
+    while proc.poll() is None:
+        if out_over[0] or err_over[0]:
+            aborted_reason = "Local git configuration exceeds safe inspection limit"
+            break
+        if stop_check is not None and stop_check():
+            aborted_reason = "Git configuration probe stopped by operator"
+            break
+        if time.monotonic() >= limit_time:
+            aborted_reason = "Timed out inspecting local git configuration safely"
+            break
+        time.sleep(0.01)
+    if aborted_reason is not None:
+        with suppress(OSError):
+            proc.kill()
     try:
-        out, err = proc.communicate(timeout=5.0)
-    except subprocess.TimeoutExpired as exc:
-        proc.kill()
-        proc.communicate()
-        raise ValueError("Timed out inspecting local git configuration safely") from exc
-    if len(out) > _MAX_LOCAL_CONFIG_BYTES:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=1.0)
+        except OSError:
+            pass
+    t_out.join(timeout=2.0)
+    t_err.join(timeout=2.0)
+    if aborted_reason is not None:
+        raise ValueError(aborted_reason)
+    if out_over[0] or err_over[0]:
         raise ValueError("Local git configuration exceeds safe inspection limit")
+    out = b"".join(out_chunks)
+    err = b"".join(err_chunks)
     if proc.returncode != 0:
         err_text = err.decode("utf-8", errors="replace").lower()
         if proc.returncode == 128 and "not a git repository" in err_text and not os.path.lexists(repo_path / ".git"):
@@ -125,19 +224,201 @@ def _local_helper_overrides(repository: Path | str, *, git: str, env: dict[str, 
     return overrides
 
 
+def _read_bounded_regular(path: Path, max_bytes: int) -> bytes:
+    if path.is_symlink():
+        raise ValueError(f"Refusing symlink inside git metadata: {path.name}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            raise ValueError(f"Git metadata file invalid or exceeds limit: {path.name}")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            piece = os.read(fd, 8192)
+            if not piece:
+                break
+            total += len(piece)
+            if total > max_bytes:
+                raise ValueError(f"Git metadata file exceeds limit: {path.name}")
+            chunks.append(piece)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _locate_git_dirs_pure_python(repository: Path) -> tuple[Path, Path, Path] | None:
+    """Resolve (worktree_root, real_git_dir, common_git_dir) without spawning git on repo config."""
+    resolved = repository.resolve()
+    current = resolved
+    worktree_root: Path | None = None
+    while True:
+        dot_git = current / ".git"
+        if os.path.lexists(dot_git):
+            if dot_git.is_symlink():
+                raise ValueError("Refusing symlink .git metadata in candidate repository")
+            worktree_root = current
+            break
+        if current.parent == current:
+            return None
+        current = current.parent
+    dot_git = worktree_root / ".git"
+    if dot_git.is_dir():
+        real_git_dir = dot_git.resolve()
+    elif dot_git.is_file():
+        raw = _read_bounded_regular(dot_git, 4096).decode("utf-8", errors="strict").strip()
+        if not raw.startswith("gitdir:"):
+            raise ValueError("Malformed .git file pointer")
+        target = raw[len("gitdir:"):].strip()
+        if not target:
+            raise ValueError("Empty gitdir pointer")
+        git_path = Path(target)
+        real_git_dir = (git_path if git_path.is_absolute() else (worktree_root / git_path)).resolve()
+    else:
+        raise ValueError("Unsupported .git entry type")
+    commondir_file = real_git_dir / "commondir"
+    if os.path.lexists(commondir_file):
+        rel = _read_bounded_regular(commondir_file, 4096).decode("utf-8", errors="strict").strip()
+        common_path = Path(rel)
+        common_git_dir = (common_path if common_path.is_absolute() else (real_git_dir / common_path)).resolve()
+    else:
+        common_git_dir = real_git_dir
+    return worktree_root, real_git_dir, common_git_dir
+
+
+def _detect_sha256_object_format(common_git_dir: Path) -> bool:
+    """Detect extensions.objectformat=sha256 via bounded pure-Python text scan (no git execution)."""
+    cfg_path = common_git_dir / "config"
+    if not os.path.lexists(cfg_path):
+        return False
+    raw = _read_bounded_regular(cfg_path, 65_536).decode("utf-8", errors="replace")
+    in_extensions = False
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_extensions = stripped[1:-1].strip().lower() == "extensions"
+            continue
+        if in_extensions and "=" in stripped:
+            k, v = stripped.split("=", 1)
+            if k.strip().lower() == "objectformat" and v.strip().lower() == "sha256":
+                return True
+    return False
+
+
+def _resolve_head_pure_python(real_git_dir: Path, common_git_dir: Path) -> str:
+    """Resolve HEAD to either a validated commit OID or symbolic ref without running git."""
+    raw_head = _read_bounded_regular(real_git_dir / "HEAD", 4096).decode("utf-8", errors="strict").strip()
+    if _COMMIT_OID_RE.fullmatch(raw_head):
+        return raw_head
+    if not raw_head.startswith("ref:"):
+        raise ValueError("Malformed HEAD in repository")
+    ref_name = raw_head[4:].strip()
+    if not _REF_NAME_RE.fullmatch(ref_name) or ".." in ref_name.split("/"):
+        raise ValueError(f"Unsupported HEAD symbolic ref: {ref_name!r}")
+    for base in (real_git_dir, common_git_dir):
+        candidate = base / Path(*ref_name.split("/"))
+        if os.path.lexists(candidate):
+            val = _read_bounded_regular(candidate, 256).decode("utf-8", errors="strict").strip()
+            if _COMMIT_OID_RE.fullmatch(val):
+                return val
+    packed = common_git_dir / "packed-refs"
+    if os.path.lexists(packed):
+        for line in _read_bounded_regular(packed, 4 * 1024 * 1024).decode("utf-8", errors="replace").splitlines():
+            if not line or line.startswith(("#", "^")):
+                continue
+            parts = line.split(" ", 1)
+            if len(parts) == 2 and parts[1].strip() == ref_name and _COMMIT_OID_RE.fullmatch(parts[0].strip()):
+                return parts[0].strip()
+    return f"ref: {ref_name}"
+
+
+@contextmanager
+def isolated_git_context(
+    repository: Path,
+    *,
+    git: str = "git",
+    sanitized_env: bool = True,
+    scratch_root: Path | None = None,
+) -> Iterator[tuple[str, dict[str, str], list[str], Path]]:
+    """Provide a host-owned synthetic GIT_DIR so candidate git commands never read repo-local config."""
+    located = _locate_git_dirs_pure_python(repository)
+    if located is None:
+        raise ValueError(f"Not a git repository: {repository}")
+    worktree_root, real_git_dir, common_git_dir = located
+    sha256_fmt = _detect_sha256_object_format(common_git_dir)
+    head_content = _resolve_head_pure_python(real_git_dir, common_git_dir)
+    env = _sanitized_git_env(sanitized_env=sanitized_env)
+    resolved_git = _resolve_git_executable(git, env)
+    with tempfile.TemporaryDirectory(prefix="ergora-hgit-", dir=str(scratch_root) if scratch_root else None) as tmp:
+        hgit = Path(tmp)
+        (hgit / "refs").mkdir(mode=0o700)
+        (hgit / "objects").mkdir(mode=0o700)
+        if sha256_fmt:
+            cfg_text = (
+                "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = false\n"
+                "[extensions]\n\tobjectformat = sha256\n"
+            )
+        else:
+            cfg_text = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n"
+        (hgit / "config").write_text(cfg_text, encoding="utf-8")
+        (hgit / "HEAD").write_text(head_content + "\n", encoding="utf-8")
+        iso_env = {
+            **env,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_NO_LAZY_FETCH": "1",
+            "GIT_OPTIONAL_LOCKS": "0",
+            "GIT_ALLOW_PROTOCOL": "",
+            "GIT_DIR": str(hgit),
+            "GIT_OBJECT_DIRECTORY": str(common_git_dir / "objects"),
+            "GIT_INDEX_FILE": str(real_git_dir / "index"),
+            "GIT_WORK_TREE": str(worktree_root),
+        }
+        base_cmd = [
+            resolved_git, "--no-pager", "--no-replace-objects", "--literal-pathspecs",
+            "-c", "core.fsmonitor=false",
+            "-c", f"core.hooksPath={os.devnull}",
+            "-c", "core.pager=cat",
+            "-c", "core.editor=false",
+            "-c", f"core.attributesFile={os.devnull}",
+            "-c", f"core.excludesFile={os.devnull}",
+            "-c", "protocol.allow=never",
+            "-c", "core.autocrlf=false",
+            "-c", "diff.cachetextconv=false",
+            "-c", "status.submoduleSummary=false",
+            "-c", "submodule.recurse=false",
+        ]
+        yield resolved_git, iso_env, base_cmd, worktree_root
+
+
 def offline_git_command(
     repository: Path | str,
     *arguments: str,
     git: str = "git",
     allow_file_transport: bool = False,
     sanitized_env: bool = True,
+    deadline: float | None = None,
+    stop_check: Callable[[], bool] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Prepare a hardened local Git command with credential stripping and local helper neutralization."""
     env = _sanitized_git_env(sanitized_env=sanitized_env)
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0",
-               GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0", GIT_ALLOW_PROTOCOL="file" if allow_file_transport else "")
+    resolved_git = _resolve_git_executable(git, env)
+    env.update(
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_SYSTEM=os.devnull,
+        GIT_TERMINAL_PROMPT="0",
+        GIT_NO_LAZY_FETCH="1",
+        GIT_OPTIONAL_LOCKS="0",
+        GIT_ALLOW_PROTOCOL="file" if allow_file_transport else "",
+    )
     command = [
-        git, "--no-pager", "--no-replace-objects", "--literal-pathspecs",
+        resolved_git, "--no-pager", "--no-replace-objects", "--literal-pathspecs",
         "-c", "core.fsmonitor=false",
         "-c", f"core.hooksPath={os.devnull}",
         "-c", "core.pager=cat",
@@ -160,7 +441,9 @@ def offline_git_command(
         "-c", "submodule.recurse=false",
     ]
     if arguments[:1] != ("--version",):
-        command.extend(_local_helper_overrides(repository, git=git, env=env))
+        command.extend(_local_helper_overrides(
+            repository, git=resolved_git, env=env, deadline=deadline, stop_check=stop_check,
+        ))
     if allow_file_transport:
         command.extend(("-c", "protocol.file.allow=always"))
     command.extend(("-C", str(repository), *arguments))

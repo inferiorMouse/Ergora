@@ -178,7 +178,7 @@ def _completed(state, directory, run, project, snapshot, *, verified_excerpts=Fa
         raise ValueError("Observation requires a settled completed run of the selected project")
     _owner_receipts.confirm_acceptance(directory, run)
     leaves = _store.bind_frozen_review_requirements(directory, run, complete=True)
-    _store.verify_completed_acceptance_basis(directory, run, leaves=leaves)
+    _store.load_admitted_acceptance_command(directory, run)
     selected_benchmark = "benchmark" in run["config"].get("loop", {})
     checked = workflows.inspect_manifest(directory / "manifest", material=selected_benchmark, include_inventory=selected_benchmark)
     if selected_benchmark:
@@ -251,6 +251,8 @@ def _completed(state, directory, run, project, snapshot, *, verified_excerpts=Fa
                                  "elapsed_seconds": elapsed, "resources": inventory, "usage": usage,
                                  "ws_receipt_sha": canonical_sha256(node.get("workspace_receipt")),
                                  "ws_artifact_sha": canonical_sha256(node.get("workspace_artifact"))}
+    final_receipts = [attempts[run["node_states"][leaf["path"]]["last_run_id"]]["receipt"] for leaf in leaves]
+    _store.verify_completed_final_decision(directory, run, leaves=leaves, verified_receipts=final_receipts)
     dispatch_seq = {e["details"].get("agent_run_id"): e["seq"] for e in events if e["event"] == "leaf_dispatched"}
     if any(e["seq"] <= dispatch_seq.get(e["details"].get("agent_run_id"), e["seq"])
            for e in events if e["event"] == "leaf_completed"):
@@ -457,7 +459,7 @@ def _timeout_signal_details(orig: dict, timing: dict, end: dict, observed: dict,
             ceiling = (
                 math.ceil(float(raw_hard))
                 if isinstance(raw_hard, int | float) and not isinstance(raw_hard, bool) and raw_hard > 0
-                else int((dispatch.get("dispatch_budget") or run["config"]["budget"])["wall_seconds"])
+                else int(_historical_dispatch_budget(run, dispatch)["wall_seconds"])
             )
             valid = match is not None and 1 <= int(match.group(1)) <= ceiling
     else:
@@ -553,6 +555,7 @@ def _failed_attempt(state, directory, view, leaf, node, events):
                 _job_receipt(state, attempt, node)
             return 0, None
     observed = runs.inspect_run(state, view["project"], attempt)
+    _require_intact_telemetry(observed, attempt)
     tokens = _attempt_tokens(state, observed, attempt)
     if receipt is not None:
         if type(tokens) is not int or tokens < 0:

@@ -7,13 +7,17 @@ import os
 import re
 import stat
 import sys
-import tempfile
 import zipfile
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from ergora._paths import DATA_ROOT
-from ergora.storage.assets import WindowsReparsePointError, open_windows_nofollow_fd, publish_exclusive_file
+from ergora.storage.assets import (
+    WindowsReparsePointError,
+    make_publish_temp_name,
+    open_windows_nofollow_fd,
+    publish_exclusive_file,
+)
 
 WIRE_LIMIT = 4 * 1_048_576
 
@@ -143,8 +147,15 @@ def create(index: dict, read_artifact: Callable[[dict], bytes], destination: Pat
     destination = destination.expanduser().absolute()
     if destination.exists() or destination.is_symlink():
         raise ValueError('Choose a new handoff file; existing destinations are not replaced')
-    descriptor, name = tempfile.mkstemp(prefix='.ergora-handoff-', dir=destination.parent)
-    temporary = Path(name)
+    temporary = destination.parent / make_publish_temp_name(destination.name)
+    open_flags = (
+        os.O_RDWR
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, 'O_NOFOLLOW', 0)
+        | getattr(os, 'O_BINARY', 0)
+    )
+    descriptor = os.open(temporary, open_flags, 0o600)
     try:
         blobs, total = {}, 0
         with os.fdopen(descriptor, 'w+b') as stream:
