@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ergora.agents import runs as agent_runs
 from ergora.agents import workflow_tools
 from ergora.autopilot import (
     _agent_receipts,
@@ -33,6 +34,7 @@ from ergora.autopilot._types import (
     current_epoch,
     format_epoch,
 )
+from ergora.evidence import agent_sources
 from ergora.graph.loop import LoopNode
 from ergora.storage.assets import canonical_sha256, decode_record, read_raw, write_immutable_record
 from ergora.storage.state import now
@@ -364,11 +366,66 @@ def _prepared_input_generations(runs_dir: Path, agent_run_id: str, input_dir_raw
     return gens
 
 
+def _native_agent_row_generation(ctx: ExecContext, project: Any, agent_run_id: str) -> dict[str, Any] | None:
+    if not isinstance(project, str) or not project:
+        return None
+    row = agent_sources.find_run(ctx.state, project, agent_run_id)
+    if row is None:
+        return None
+    return {
+        "id": row.get("id"),
+        "kind": row.get("kind"),
+        "status": row.get("status"),
+        "input_digest": row.get("input_digest"),
+        "result_sha256": row.get("result_sha256"),
+        "stage_timing_sha256": row.get("stage_timing_sha256"),
+        "finished": row.get("finished"),
+        "error": row.get("error"),
+    }
+
+
+def _tool_leaf_evidence_generations(ctx: ExecContext, node: dict[str, Any], agent_run_id: str) -> dict[str, Any] | None:
+    tool_attempt = node.get("tool_attempt")
+    tool_input_dir = tool_attempt.get("input_dir") if isinstance(tool_attempt, dict) else None
+    tool_input_tree = _tree_generations(Path(tool_input_dir)) if isinstance(tool_input_dir, str) and tool_input_dir else None
+    if isinstance(tool_input_dir, str) and tool_input_dir and tool_input_tree is None:
+        return None
+    op_id = str(tool_attempt.get("agent_run_id") or agent_run_id) if isinstance(tool_attempt, dict) else agent_run_id
+    job_tree = _tree_generations(ctx.state.root / "graph-jobs" / op_id) if op_id else "absent"
+    if job_tree is None:
+        return None
+    return {
+        "tool_grant_gen": _file_generation(ctx.run_dir / "tool-grant.json"),
+        "tool_attempt": tool_attempt,
+        "tool_input_tree": tool_input_tree,
+        "graph_job_tree": job_tree,
+    }
+
+
 def _leaf_receipt_state_key(ctx: ExecContext, run: dict[str, Any], leaf: dict[str, Any]) -> str | None:
     node = run["node_states"].get(leaf["path"], {})
     agent_run_id = node.get("last_run_id")
     runs_dir = ctx.state.root / "runs"
     has_id = isinstance(agent_run_id, str) and bool(agent_run_id)
+    dep_ws: dict[str, str] = {}
+    for dep in leaf.get("depends_on", ()):
+        if isinstance(run["node_states"].get(dep), dict) and run["node_states"][dep].get("workspace_artifact") is not None:
+            dep_key = _workspace_capture_state_key(ctx.run_dir, run, {"path": dep})
+            if dep_key is None:
+                return None
+            dep_ws[dep] = dep_key
+    if "capability" in leaf:
+        tool_gens = _tool_leaf_evidence_generations(ctx, node, str(agent_run_id or ""))
+        if tool_gens is None:
+            return None
+        return canonical_sha256({
+            "last_run_id": agent_run_id,
+            "last_input_digest": node.get("last_input_digest"),
+            "output_sha256": node.get("output_sha256"),
+            "completed_round": node.get("completed_round"),
+            "tool_gens": tool_gens,
+            "dep_ws": dep_ws,
+        })
     run_root = runs_dir / agent_run_id if has_id else None
     protocol_dir = runs_dir / f"{agent_run_id}.protocol" if has_id else None
     input_gens = _prepared_input_generations(runs_dir, str(agent_run_id), node.get("last_input_dir")) if has_id else None
@@ -377,13 +434,11 @@ def _leaf_receipt_state_key(ctx: ExecContext, run: dict[str, Any], leaf: dict[st
     protocol_tree = _tree_generations(protocol_dir) if protocol_dir is not None else None
     if has_id and protocol_tree is None:
         return None
-    dep_ws: dict[str, str] = {}
-    for dep in leaf.get("depends_on", ()):
-        if isinstance(run["node_states"].get(dep), dict) and run["node_states"][dep].get("workspace_artifact") is not None:
-            dep_key = _workspace_capture_state_key(ctx.run_dir, run, {"path": dep})
-            if dep_key is None:
-                return None
-            dep_ws[dep] = dep_key
+    native_artifacts = (
+        {p.name: _file_generation(p) for p in agent_runs.attempt_artifact_paths(ctx.state, str(agent_run_id))}
+        if has_id
+        else None
+    )
     return canonical_sha256({
         "last_run_id": agent_run_id,
         "last_input_digest": node.get("last_input_digest"),
@@ -391,16 +446,14 @@ def _leaf_receipt_state_key(ctx: ExecContext, run: dict[str, Any], leaf: dict[st
         "completed_round": node.get("completed_round"),
         "dispatch_budget": node.get("dispatch_budget"),
         "budget": run["config"].get("budget"),
+        "native_row": _native_agent_row_generation(ctx, run.get("project"), str(agent_run_id)) if has_id else None,
+        "native_artifacts": native_artifacts,
         "meta_gen": _file_generation(run_root / "meta.json") if run_root is not None else None,
         "result_gen": _file_generation(run_root / "result.json") if run_root is not None else None,
         "out_gen": _file_generation(run_root / "output.md") if run_root is not None else None,
         "prompt_gen": _file_generation(protocol_dir / "prompt.txt") if protocol_dir is not None else None,
         "protocol_tree": protocol_tree,
         "input_gens": input_gens,
-        "scope_gen": _file_generation(runs_dir / f"{agent_run_id}.scope.json") if has_id else None,
-        "mcp_native_gen": _file_generation(runs_dir / f"{agent_run_id}.mcp-native.jsonl") if has_id else None,
-        "mcp_preflight_gen": _file_generation(runs_dir / f"{agent_run_id}.mcp-preflight.jsonl") if has_id else None,
-        "inventory_gen": _file_generation(runs_dir / f"{agent_run_id}.inventory.json") if has_id else None,
         "dep_ws": dep_ws,
     })
 

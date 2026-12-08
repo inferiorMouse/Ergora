@@ -1848,6 +1848,45 @@ def _verified_rmdir_at(parent_fd: int, name: str, expected_dev: int, expected_in
         return False
 
 
+_MAX_OPEN_CLEANUP_FDS = 64
+
+
+def _ensure_cleanup_frame_fd(parent_fd: int, stack: list[list[Any]], idx: int) -> int:
+    """Return an open verified dir_fd for stack[idx], reopening from the nearest open ancestor if evicted."""
+    if idx < 0:
+        return parent_fd
+    if stack[idx][1] >= 0:
+        return int(stack[idx][1])
+    anchor = idx - 1
+    while anchor >= 0 and stack[anchor][1] < 0:
+        anchor -= 1
+    cur_fd = parent_fd if anchor < 0 else int(stack[anchor][1])
+    owns_cur = False
+    keep_from = max(anchor + 1, idx - (_MAX_OPEN_CLEANUP_FDS // 2) + 1)
+    try:
+        for hop in range(anchor + 1, idx + 1):
+            h_name, _, h_dev, h_ino, _ = stack[hop]
+            status, next_fd, _, _ = _open_cleanup_dir_verified(cur_fd, h_name, h_dev, h_ino)
+            if owns_cur:
+                with suppress(OSError):
+                    os.close(cur_fd)
+                owns_cur = False
+            if status != "ok":
+                return -1
+            if hop >= keep_from:
+                stack[hop][1] = next_fd
+                cur_fd = next_fd
+                owns_cur = False
+            else:
+                cur_fd = next_fd
+                owns_cur = True
+        return int(stack[idx][1])
+    finally:
+        if owns_cur:
+            with suppress(OSError):
+                os.close(cur_fd)
+
+
 def _safe_rmtree_at(
     parent_fd: int,
     name: str,
@@ -1855,20 +1894,26 @@ def _safe_rmtree_at(
     expected_dev: int | None = None,
     expected_ino: int | None = None,
 ) -> bool:
-    """Iteratively remove a verified directory relative to parent_fd; handles 000 dirs and deep trees without symlinks."""
+    """Iteratively remove a verified directory with bounded open FDs (<=64); handles 000 dirs and 1,500+ deep trees."""
     status, root_fd, r_dev, r_ino = _open_cleanup_dir_verified(parent_fd, name, expected_dev, expected_ino)
     if status == "missing":
         return True
     if status != "ok":
         return False
-    # Stack entries: [holder_parent_fd, entry_name, opened_dir_fd, dev, ino, child_dirs_pending]
-    stack: list[list[Any]] = [[parent_fd, name, root_fd, r_dev, r_ino, None]]
+    # Stack frames: [entry_name, open_fd_or_-1, dev, ino, child_dirs_pending]
+    stack: list[list[Any]] = [[name, root_fd, r_dev, r_ino, None]]
     ok = True
     try:
         while stack:
-            frame = stack[-1]
-            p_fd, d_name, d_fd, d_dev, d_ino, pending = frame
+            idx = len(stack) - 1
+            frame = stack[idx]
+            d_name, _, d_dev, d_ino, pending = frame
             if pending is None:
+                d_fd = _ensure_cleanup_frame_fd(parent_fd, stack, idx)
+                if d_fd < 0:
+                    ok = False
+                    stack.pop()
+                    continue
                 subdirs: list[tuple[str, int, int]] = []
                 try:
                     entry_names = os.listdir(d_fd)
@@ -1892,26 +1937,43 @@ def _safe_rmtree_at(
                             pass
                         except OSError:
                             ok = False
-                frame[5] = subdirs
+                frame[4] = subdirs
                 pending = subdirs
             if pending:
+                d_fd = _ensure_cleanup_frame_fd(parent_fd, stack, idx)
+                if d_fd < 0:
+                    ok = False
+                    frame[4] = []
+                    continue
                 c_name, c_dev, c_ino = pending.pop()
                 c_status, c_fd, vc_dev, vc_ino = _open_cleanup_dir_verified(d_fd, c_name, c_dev, c_ino)
                 if c_status == "ok":
-                    stack.append([d_fd, c_name, c_fd, vc_dev, vc_ino, None])
+                    stack.append([c_name, c_fd, vc_dev, vc_ino, None])
+                    # Evict oldest open FD once window exceeds _MAX_OPEN_CLEANUP_FDS so deep trees never hit EMFILE.
+                    if len(stack) > _MAX_OPEN_CLEANUP_FDS:
+                        evict_idx = len(stack) - _MAX_OPEN_CLEANUP_FDS - 1
+                        evict_fd = stack[evict_idx][1]
+                        if evict_fd >= 0:
+                            stack[evict_idx][1] = -1
+                            with suppress(OSError):
+                                os.close(evict_fd)
                 elif c_status == "error":
                     ok = False
                 continue
             stack.pop()
-            with suppress(OSError):
-                os.close(d_fd)
-            if not _verified_rmdir_at(p_fd, d_name, d_dev, d_ino):
+            if frame[1] >= 0:
+                with suppress(OSError):
+                    os.close(frame[1])
+                frame[1] = -1
+            holder_fd = _ensure_cleanup_frame_fd(parent_fd, stack, len(stack) - 1)
+            if holder_fd < 0 or not _verified_rmdir_at(holder_fd, d_name, d_dev, d_ino):
                 ok = False
         return ok
     finally:
         for frame in stack:
-            with suppress(OSError):
-                os.close(frame[2])
+            if frame[1] >= 0:
+                with suppress(OSError):
+                    os.close(frame[1])
 
 
 def _remove_materialized_dir_at(
@@ -3366,7 +3428,12 @@ def _materialize_verified_repo_view(
         owner = os.fstat(parent_fd)
         if owner.st_uid != os.geteuid() or owner.st_mode & 0o022:
             raise ValueError("Repository view publication requires a private host-owned parent")
-        base = Path(f"/proc/self/fd/{parent_fd}")
+        if sys.platform == "linux":
+            base = Path(f"/proc/self/fd/{parent_fd}")
+        else:
+            if not os.path.samestat(owner, destination.parent.lstat()):
+                raise ValueError("Repository view cache parent changed before snapshot")
+            base = destination.parent
     else:
         base = destination.parent
     if base.resolve(strict=True).is_relative_to(repository):
@@ -4268,16 +4335,19 @@ def capture_round_evidence(
     return sealed
 
 
+_MAX_OUTCOME_JOURNAL_BYTES = 1024 * 1024
+
+
 def _load_validated_outcome_journal(root: Path, agent_run_id: str) -> dict[str, Any] | None:
     name = f"accept-{agent_run_id}.outcome.json"
     if not os.path.lexists(root / name):
         return None
     try:
         with fixed_file(root, name, "Acceptance outcome journal") as (stream, details):
-            if details.st_size > _MAX_RECEIPT_SIDECAR_BYTES:
+            if details.st_size > _MAX_OUTCOME_JOURNAL_BYTES:
                 return None
-            raw = stream.read(_MAX_RECEIPT_SIDECAR_BYTES + 1)
-        if len(raw) > _MAX_RECEIPT_SIDECAR_BYTES:
+            raw = stream.read(_MAX_OUTCOME_JOURNAL_BYTES + 1)
+        if len(raw) > _MAX_OUTCOME_JOURNAL_BYTES:
             return None
         parsed = parse_json(raw.decode("utf-8"), "Acceptance outcome journal", finite=True, bounded=True)
     except (OSError, ValueError):
@@ -4295,7 +4365,7 @@ def _outcome_matches_embedded(outcome: dict[str, Any], embedded: dict[str, Any])
     acc = embedded.get("acceptance_check")
     if not isinstance(acc, dict):
         return False
-    return (
+    base_ok = (
         acc.get("head") == outcome.get("head")
         and acc.get("exit_code") == outcome.get("exit_code")
         and acc.get("timed_out") == outcome.get("timed_out")
@@ -4306,6 +4376,16 @@ def _outcome_matches_embedded(outcome: dict[str, Any], embedded: dict[str, Any])
         and acc.get("stdout_bytes") == outcome.get("stdout_bytes")
         and acc.get("stderr_bytes") == outcome.get("stderr_bytes")
     )
+    if not base_ok:
+        return False
+    rec = outcome.get("acceptance_receipt")
+    if isinstance(rec, dict):
+        return (
+            acc.get("passed") == rec.get("passed")
+            and acc.get("mutated_workspace") == rec.get("mutated_workspace")
+            and acc.get("reason") == rec.get("reason")
+        )
+    return True
 
 
 def _seal_capture_from_outcome_journal(run_dir: Path, agent_run_id: str, outcome: dict[str, Any]) -> bool:

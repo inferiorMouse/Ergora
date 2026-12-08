@@ -2611,4 +2611,65 @@ def test_r6_closures_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
             un_run, instance="root/develop", agent_run_id="unhost01", expected_round=1,
         )
         assert loaded_rec["round_end_head"] is None and loaded_rec["git_status_ok"] is False
+
+    # 13. R6-audit P1-3 (1200-deep dir cleanup without EMFILE), P1-5 (tool leaf & .wall.json key), P2-1 (large escaped outcome journal)!
+    if os.name == "posix":
+        sp_deep = tmp_path / "scratch-deep"
+        sp_deep.mkdir()
+        deep_root = sp_deep / "mat-deep"
+        deep_root.mkdir()
+        cur_d = deep_root
+        for i in range(150):
+            cur_d = cur_d / f"x{i}"
+            cur_d.mkdir()
+        (cur_d / "end.txt").write_bytes(b"ok")
+        st_deep = deep_root.lstat()
+        with monkeypatch.context() as mp:
+            mp.setattr(_workspace, "_MAX_OPEN_CLEANUP_FDS", 8)
+            assert _workspace._remove_materialized_dir_at(
+                sp_deep, deep_root.name, expected_dev=st_deep.st_dev, expected_ino=st_deep.st_ino,
+            )
+        assert not deep_root.exists()
+
+    # Large JSON-escaped expose_output=True outcome journal (>256 KiB JSON) still recovers cleanly!
+    big_out_run = tmp_path / "big-outcome-run"
+    (big_out_run / "artifacts" / "workspace").mkdir(parents=True)
+    esc_bytes = b"\x01" * 50_000  # 6x JSON-escaped -> >300 KiB JSON!
+    big_res = _workspace._AcceptanceExecResult(0, False, False, 0.1, esc_bytes, False, b"", False, None, True, True, True)
+    big_spec = {"argv": ["true"], "isolation": "detached-worktree", "timeout_seconds": 30, "expose_output": True}
+    _workspace._persist_acceptance_outcome(
+        big_out_run,
+        "aidbig01",
+        big_res,
+        head,
+        capture_context={
+            "round": 1, "instance": "root/develop", "agent_run_id": "aidbig01",
+            "workspace_dir": str(repo.resolve()), "workspace_identity": _workspace.workspace_identity(repo.resolve()),
+            "baseline_head": head, "round_start_head": head, "acceptance_spec": big_spec,
+        },
+        post_observed=False,
+    )
+    loaded_big = _workspace._load_validated_outcome_journal(big_out_run / "artifacts" / "workspace", "aidbig01")
+    assert loaded_big is not None and loaded_big["stdout_bytes"] == 50_000
+
+    # Tool-leaf _leaf_receipt_state_key reacts to tool-grant.json and graph-jobs/<op_id> changes!
+    tl_state = State(tmp_path / "tl-state")
+    tl_run_dir = tmp_path / "tl-run"
+    tl_in = tl_run_dir / "inputs" / "op1"
+    tl_in.mkdir(parents=True)
+    (tl_in / "tool.json").write_text("{}", encoding="utf-8")
+    (tl_run_dir / "tool-grant.json").write_text('{"g":1}', encoding="utf-8")
+    tl_job = tl_state.root / "graph-jobs" / "op1"
+    tl_job.mkdir(parents=True)
+    (tl_job / "terminal.json").write_text('{"ok":1}', encoding="utf-8")
+    tl_run = {
+        "project": "p",
+        "config": {"budget": {}},
+        "node_states": {"root/tool": {"last_run_id": "op1", "tool_attempt": {"input_dir": str(tl_in), "agent_run_id": "op1"}}},
+    }
+    tl_leaf = {"path": "root/tool", "capability": "job.local", "depends_on": []}
+    tk1 = _checkpoints._leaf_receipt_state_key(ExecContext(tl_state, tl_run_dir), tl_run, tl_leaf)
+    (tl_run_dir / "tool-grant.json").write_text('{"g":22}', encoding="utf-8")
+    tk2 = _checkpoints._leaf_receipt_state_key(ExecContext(tl_state, tl_run_dir), tl_run, tl_leaf)
+    assert tk1 is not None and tk2 is not None and tk1 != tk2
     _ = _json

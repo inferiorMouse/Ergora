@@ -1240,11 +1240,20 @@ def _match_preverified_reconcile_locked(
         key, outcome = pre_reconciled[aid]
         cur_key = _reconcile_entry_state_key(ctx, run, leaf, entry)
         if key is None or cur_key is None:
-            # Never fall back to bulk inspection under .state.lock; preserve fail-closed unlocked result.
-            if key is None and cur_key is None and outcome.needs_reconciliation:
+            # Never fall back to bulk inspection under .state.lock or spin forever on unreadable/symlinked trees.
+            if outcome.needs_reconciliation:
                 merged[aid] = outcome
-                continue
-            return None
+            else:
+                merged[aid] = LeafOutcome(
+                    status="unknown",
+                    summary=f"Reconciliation artifacts for {aid} are unreadable or symlinked",
+                    verdict=None,
+                    output_sha256=None,
+                    response_excerpt=None,
+                    needs_reconciliation=True,
+                    error="indeterminate reconciliation artifact tree",
+                )
+            continue
         if key != cur_key:
             return None
         merged[aid] = outcome
@@ -1272,7 +1281,7 @@ def _open_round(ctx: ExecContext, run_id: str, observed=None) -> dict[str, Any]:
     """Reconcile original attempts and handle committed boundaries before opening a frame."""
     preverified: dict[str, Any] | None = None
     pre_reconciled: dict[str, tuple[str | None, LeafOutcome]] | None = None
-    while True:
+    for _attempt in range(8):
         snapshot: tuple[dict[str, Any], list[dict[str, Any]]] | None = None
         reconcile_snapshot: dict[str, Any] | None = None
         with _store.state_lock(ctx.run_dir):
@@ -1304,6 +1313,7 @@ def _open_round(ctx: ExecContext, run_id: str, observed=None) -> dict[str, Any]:
         assert snapshot is not None
         # Verify immutable sealed workspace captures & materialized repo views OUTSIDE .state.lock.
         preverified = _checkpoints.preverify_round_workspace_evidence(ctx, snapshot[0], snapshot[1])
+    raise AutopilotConflictError(f"Autopilot run {run_id} state changed repeatedly while opening round")
 
 
 def _isolated_review_failure(run: dict, outcome: LeafOutcome) -> bool:

@@ -904,7 +904,7 @@ def _prepare_start_admission(
     needs_staging = bool(config["inputs"]["context_files"] or opts.review_packet is not None or opts.evidence_files)
     scratch = Path(staging.enter_context(TemporaryDirectory(dir=state.root))) if needs_staging else None
     artifacts = scratch / "artifacts" if scratch else None
-    _admit_workspace_dir(state, config)
+    _admit_workspace_dir(state, config, check_git_root=(config.get("acceptance_command") is None))
     initial_context, repo_paths = _freeze_start_context(config, project, effective_leaves, opts, artifacts)
     packet = ({"directory": str(opts.review_packet.absolute()), "packet_sha256": initial_context["review_packet"]["packet_sha256"]}
               if opts.review_packet else None)

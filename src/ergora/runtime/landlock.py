@@ -126,7 +126,7 @@ _SECCOMP_ALLOW_X86_64: tuple[int, ...] = (
     124, 125, 127, 128, 130, 131, 137, 138, 140, 143, 145, 146, 147, 158, 186,
     201, 202, 204, 213, 217, 218, 219, 221, 228, 229, 230, 231, 232, 233, 247,
     257, 258, 262, 263, 264, 265, 266, 267, 269, 270, 271, 273, 274, 275, 276, 277,
-    281, 283, 284, 285, 286, 287, 290, 291, 292, 293, 295, 296, 309, 316, 318, 319,
+    281, 283, 284, 285, 286, 287, 290, 291, 292, 293, 295, 296, 309, 316, 318,
     322, 326, 327, 328, 332, 334, 436, 437, 439, 441, 449,
 )
 _SECCOMP_ALLOW_AARCH64: tuple[int, ...] = (
@@ -135,7 +135,7 @@ _SECCOMP_ALLOW_AARCH64: tuple[int, ...] = (
     76, 77, 78, 79, 80, 82, 83, 84, 85, 86, 87, 90, 93, 94, 95, 96, 98, 99, 100, 101, 102, 103,
     113, 114, 115, 120, 121, 123, 124, 125, 126, 128, 132, 133, 134, 135, 136, 137, 139, 141,
     148, 150, 153, 155, 156, 158, 160, 163, 165, 166, 168, 169, 172, 173, 174, 175, 176, 177, 178, 179,
-    214, 215, 216, 221, 222, 223, 226, 227, 232, 233, 260, 276, 278, 279, 281, 285, 286, 287,
+    214, 215, 216, 221, 222, 223, 226, 227, 232, 233, 260, 276, 278, 281, 285, 286, 287,
     291, 293, 436, 437, 439, 441, 449,
 )
 _SECCOMP_SPECIAL_X86_64: dict[str, int] = {
@@ -155,6 +155,7 @@ _ACCEPTANCE_RLIMIT_NOFILE = 256
 _ACCEPTANCE_RLIMIT_AS_BYTES = 4 * 1024 * 1024 * 1024
 _ACCEPTANCE_DEFAULT_MAX_SCRATCH_BYTES = 128 * 1024 * 1024
 _ACCEPTANCE_DEFAULT_MAX_SCRATCH_ENTRIES = 8192
+_ACCEPTANCE_DEFAULT_MAX_SCRATCH_DEPTH = 128
 _ACCEPTANCE_DEFAULT_MAX_PIDS = 64
 _ACCEPTANCE_DEFAULT_MAX_TREE_RSS_BYTES = 4 * 1024 * 1024 * 1024
 _TRUSTED_LANDLOCK_FILE = Path(__file__).resolve()
@@ -1247,32 +1248,47 @@ def _tree_rss_bytes(pids: Sequence[int]) -> int:
     return total
 
 
-def _scratch_tree_exceeded(scratch_dir: Path, max_bytes: int, max_entries: int) -> bool:
+def _scratch_tree_usage_bytes(
+    scratch_dir: Path, max_bytes: int, max_entries: int,
+) -> tuple[bool, int, set[tuple[int, int]]]:
+    """Measure scratch disk usage fail-closed (rejects unreadable owner dirs like 0300 and excessive nesting)."""
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC
     try:
         root_fd = os.open(scratch_dir, dir_flags)
+    except FileNotFoundError:
+        return False, 0, set()
     except OSError:
-        return False
+        return True, 0, set()
     seen_inodes: set[tuple[int, int]] = set()
     total_bytes = 0
     entries = 0
-    stack: list[int] = [root_fd]
+    stack: list[tuple[int, int]] = [(root_fd, 0)]
     try:
         while stack:
-            cur_fd = stack.pop()
+            cur_fd, depth = stack.pop()
             try:
                 with os.scandir(cur_fd) as it:
                     for entry in it:
                         entries += 1
                         if entries > max_entries:
-                            return True
+                            return True, total_bytes, seen_inodes
                         try:
                             st = os.lstat(entry.name, dir_fd=cur_fd)
-                        except OSError:
+                        except FileNotFoundError:
                             continue
+                        except OSError:
+                            return True, total_bytes, seen_inodes
                         if stat.S_ISDIR(st.st_mode):
-                            with suppress(OSError):
-                                stack.append(os.open(entry.name, dir_flags, dir_fd=cur_fd))
+                            if depth + 1 > _ACCEPTANCE_DEFAULT_MAX_SCRATCH_DEPTH:
+                                return True, total_bytes, seen_inodes
+                            try:
+                                sub_fd = os.open(entry.name, dir_flags, dir_fd=cur_fd)
+                            except FileNotFoundError:
+                                continue
+                            except OSError:
+                                # Fail closed on unreadable owner-created subdirs (e.g. mode 0300) hiding files.
+                                return True, total_bytes, seen_inodes
+                            stack.append((sub_fd, depth + 1))
                             continue
                         if stat.S_ISREG(st.st_mode):
                             key = (st.st_dev, st.st_ino)
@@ -1280,15 +1296,43 @@ def _scratch_tree_exceeded(scratch_dir: Path, max_bytes: int, max_entries: int) 
                                 seen_inodes.add(key)
                                 total_bytes += max(st.st_size, getattr(st, "st_blocks", 0) * 512)
                                 if total_bytes > max_bytes:
-                                    return True
+                                    return True, total_bytes, seen_inodes
             finally:
                 with suppress(OSError):
                     os.close(cur_fd)
-        return False
+        return False, total_bytes, seen_inodes
     finally:
-        for leftover in stack:
+        for leftover_fd, _ in stack:
             with suppress(OSError):
-                os.close(leftover)
+                os.close(leftover_fd)
+
+
+def _unlinked_open_files_exceeded(
+    pids: Sequence[int], *, base_bytes: int, seen_inodes: set[tuple[int, int]], max_bytes: int,
+) -> bool:
+    """Account for unlinked open regular files held by descendants so unlink-while-open cannot bypass scratch quota."""
+    total_bytes = base_bytes
+    for pid in pids:
+        fd_dir = Path(f"/proc/{pid}/fd")
+        try:
+            fd_entries = list(fd_dir.iterdir())
+        except OSError:
+            continue
+        for entry in fd_entries:
+            try:
+                st = os.stat(entry)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 0:
+                continue
+            key = (st.st_dev, st.st_ino)
+            if key in seen_inodes:
+                continue
+            seen_inodes.add(key)
+            total_bytes += max(st.st_size, getattr(st, "st_blocks", 0) * 512)
+            if total_bytes > max_bytes:
+                return True
+    return False
 
 
 def _check_tree_resource_limits(scratch_dir: Path | None, limits: SubreaperLimits) -> str | None:
@@ -1297,12 +1341,14 @@ def _check_tree_resource_limits(scratch_dir: Path | None, limits: SubreaperLimit
         return "max_pids"
     if limits.max_tree_rss_bytes > 0 and descendants and _tree_rss_bytes(descendants) > limits.max_tree_rss_bytes:
         return "max_rss"
-    if (
-        scratch_dir is not None
-        and limits.max_scratch_bytes > 0
-        and _scratch_tree_exceeded(scratch_dir, limits.max_scratch_bytes, _ACCEPTANCE_DEFAULT_MAX_SCRATCH_ENTRIES)
-    ):
-        return "max_scratch"
+    if scratch_dir is not None and limits.max_scratch_bytes > 0:
+        exceeded, used_bytes, seen_inodes = _scratch_tree_usage_bytes(
+            scratch_dir, limits.max_scratch_bytes, _ACCEPTANCE_DEFAULT_MAX_SCRATCH_ENTRIES,
+        )
+        if exceeded or _unlinked_open_files_exceeded(
+            descendants, base_bytes=used_bytes, seen_inodes=seen_inodes, max_bytes=limits.max_scratch_bytes,
+        ):
+            return "max_scratch"
     return None
 
 

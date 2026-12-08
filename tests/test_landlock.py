@@ -707,9 +707,9 @@ def test_r6_fcntl_filter_launcher_overlap_aggregate_limits_and_subreaper_loss(tm
     pfile = tmp_path / "r6-policy.json"
     pfile.write_text(json.dumps(policy.to_dict()), encoding="utf-8")
 
-    # 3. P0-2: fcntl allows F_GETFL / F_SETFL(O_NONBLOCK), denies F_SETOWN / F_SETSIG / F_SETFL(O_ASYNC) with EPERM!
+    # 3. P0-2 + P1-23: fcntl allows F_GETFL / F_SETFL(O_NONBLOCK), denies F_SETOWN / F_SETSIG / F_SETFL(O_ASYNC) & memfd_create with EPERM!
     fcntl_script = (
-        "import errno, fcntl, os\n"
+        "import ctypes, errno, fcntl, os, platform\n"
         "r, w = os.pipe()\n"
         "flags = fcntl.fcntl(r, fcntl.F_GETFL)\n"
         "fcntl.fcntl(r, fcntl.F_SETFL, flags | os.O_NONBLOCK)\n"
@@ -719,6 +719,9 @@ def test_r6_fcntl_filter_launcher_overlap_aggregate_limits_and_subreaper_loss(tm
         "        raise AssertionError(f'op {op} unexpectedly succeeded')\n"
         "    except OSError as exc:\n"
         "        assert exc.errno == errno.EPERM, (op, exc.errno)\n"
+        "libc = ctypes.CDLL(None, use_errno=True)\n"
+        "m_nr = 319 if platform.machine().lower() in ('x86_64', 'amd64') else 279\n"
+        "assert libc.syscall(ctypes.c_long(m_nr), b'x', ctypes.c_uint(0)) == -1 and ctypes.get_errno() == errno.EPERM\n"
         "print('FCNTL_OK')\n"
     )
     ack_r, ack_w = os.pipe()
