@@ -32,8 +32,7 @@ _PRESET_BUNDLE_DIGESTS = {
     'optimization-report': '1bbf9a2b149b455acdb3d2c9ba4bd0e3f8f2cc62c38af3116db865932e416e9c',
     'template-forge': '7b8c4f99566aaf3c3f0c453d3cd39adf0b149be4d518b4ab2e88f237ca37897c',
     'training-optimization-loop': 'a47d02f912965de81d4cb26693970bf35e13387885a02981f7e294f417af6487',
-    'dev-loop': '623fa29544d1d477c29b9d6d0f1be83c98fbc735a7a5fe219764a7a65d4d6c5b',
-    'debug-loop': '67a51d518d673d0c8f7fe891a7ccbafc377729c529f4171b162bc8958834ec59',
+    'dev-loop': '9d621d20412e432099e2418771c22c85a312398ea5b9a46cbf9154be9b261996',
 }
 _HISTORICAL_COVERAGE_SHA256 = '47d15f6f3c2f9b0d86700e2b202121bc00e907d556d2308cf2b5a5b14a73d502'
 _HISTORICAL_ROOTS = {
@@ -88,7 +87,7 @@ def test_catalog_contains_exact_release_bundles_and_installs_idempotently(tmp_pa
         refs = {kind: sorted(recipe[kind], key=lambda ref: ref['id']) for kind in ('agents', 'workflows')}
         assert canonical_sha256(refs) == _PRESET_BUNDLE_DIGESTS[name]
         assert workflows.install_preset(state, name) == recipe
-    for kind, count in (('agent', 21), ('workflow', 13)):
+    for kind, count in (('agent', 19), ('workflow', 12)):
         published = {ref['id'] for recipe in recipes for ref in recipe[f'{kind}s']}
         root = _PRESETS_ROOT / f'{kind}s'
         assert len(published) == count
@@ -1081,94 +1080,60 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
         assert all(entry['inlined_in_prompt'] for entry in view.list()['files'])
 
 
-def test_debug_loop_freezes_shared_rca_and_stage2_workspace_contract(tmp_path):
+def test_dev_loop_attaches_shared_rca_skill_for_troubleshooting_and_diagnosis_only(tmp_path):
     state = State(tmp_path / 'debug-state')
-    recipe = workflows.install_preset(state, 'debug-loop')
-    manifest = _manifest(state, recipe['root'], tmp_path / 'manifest')
+    recipe = workflows.install_preset(state, 'dev-loop')
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-debug-loop', '1.0.0')
-    assert workflows.presets_by_id()['debug-loop']['revise_from'] == 'root/investigate-and-fix'
-    assert recipe['workflows'] == [root]
+    assert 'debug-loop' not in workflows.presets_by_id()
 
     shared_rca = _PRESETS_ROOT / 'skills' / 'ergora-root-cause-diagnosis'
     rca_raw = (shared_rca / 'SKILL.md').read_bytes()
     assert skills.metadata(shared_rca)['name'] == 'ergora-root-cause-diagnosis'
-    assert len(rca_raw) <= 2048
+    assert len(rca_raw) <= 2048 and rca_raw.startswith(b'---\n') and rca_raw.endswith(b'\n') and b'\r' not in rca_raw
 
-    loop_skill_dir = _PRESETS_ROOT / 'workflows' / 'ergora-debug-loop' / 'skills' / 'ergora-debug-loop'
-    loop_raw = (loop_skill_dir / 'SKILL.md').read_bytes()
-    assert skills.metadata(loop_skill_dir)['name'] == 'ergora-debug-loop'
-    assert len(loop_raw) <= 4500 and loop_raw.startswith(b'---\n') and loop_raw.endswith(b'\n') and b'\r' not in loop_raw
-    sections = loop_raw.decode('utf-8').split('\n## ')[1:]
-    assert 3 <= len(sections) <= 4
-    assert all(section.partition('\n')[2].strip() for section in sections)
-
-    bundle = workflows.get(state, root['id'], root['version'])
-    skill_by_path = {item['path']: item for item in bundle['resources'] if item['kind'] == 'skill'}
-    assert set(skill_by_path) == {'skills/ergora-root-cause-diagnosis', 'skills/ergora-debug-loop'}
-    assert skill_by_path['skills/ergora-root-cause-diagnosis']['digest'] == digest_tree(shared_rca)[0]
-    assert skill_by_path['skills/ergora-debug-loop']['digest'] == digest_tree(loop_skill_dir)[0]
-    assert inventory_tree(Path(bundle['path']) / 'skills' / 'ergora-root-cause-diagnosis') == inventory_tree(shared_rca)
-    assert not (_PRESETS_ROOT / 'workflows' / 'ergora-debug-loop' / 'skills' / 'ergora-root-cause-diagnosis').exists()
+    leaf_skill_root = tmp_path / 'leaf-skills'
+    workflows.stage_leaf_skills(
+        leaf_skill_root,
+        {'root/develop': ['ergora-root-cause-diagnosis'], 'root/review': ['ergora-root-cause-diagnosis']},
+        indexed_leaves={'root/develop', 'root/review'},
+    )
+    definition = workflows.get(state, root['id'], root['version'])['definition']
+    grant = {'schema_version': 1, 'permissions': definition['permissions'], 'limits': definition['limits']}
+    manifest = tmp_path / 'manifest'
+    workflows.prepare_manifest(
+        state.root, root['id'], root['version'], grant, manifest, leaf_skill_root=leaf_skill_root,
+    )
     _remove_definition_libraries(state)
 
-    workflow, investigator, reviewer = workflows.inspect_manifest(manifest, material=True)['composition']['instances']
-    task = {'input': 'task'}
-    investigation = {'node': 'investigate-and-fix', 'output': 'result'}
-    assert workflow['ref'] == root and bundle['definition']['inputs'] == ['task']
-    assert workflow['outputs'] == {'investigation': investigation, 'result': {'node': 'review', 'output': 'result'}}
-    assert (investigator['path'], investigator['role'], investigator['depends_on']) == ('root/investigate-and-fix', 'implementer', [])
-    assert investigator['inputs'] == {'task': task}
-    assert (reviewer['path'], reviewer['role'], reviewer['review_requirement']) == ('root/review', 'reviewer', 'required')
-    assert reviewer['depends_on'] == ['root/investigate-and-fix']
-    assert reviewer['inputs'] == {'task': {'fields': {'task': task, 'investigation': investigation}}}
-    assert recipe['agents'] == [investigator['ref'], reviewer['ref']]
-    assert investigator['ref']['digest'] != reviewer['ref']['digest']
-
-    ws_perms = {'read': ['workspace', 'definitions'], 'write': ['workspace'], 'shell': True, 'network': []}
-    ro_perms = {'read': ['workspace', 'definitions'], 'write': [], 'shell': False, 'network': []}
-    expected_gemini = {'tool': 'antigravity-cli', 'model': 'gemini-4-neon-xhigh', 'effort': 'xhigh'}
-    assert workflow['permissions'] == ws_perms
-    assert investigator['permissions'] == ws_perms
-    assert reviewer['permissions'] == ro_perms
-    assert bundle['definition']['limits']['material_bytes'] == 262144
-
-    for leaf, agent_id in (
-        (investigator, 'ergora-debug-investigator'),
-        (reviewer, 'ergora-debug-reviewer'),
-    ):
-        assert (leaf['ref']['id'], leaf['ref']['version']) == (agent_id, '1.0.0')
-        assert leaf['backend_request'] == leaf['invocation_minimum'] == expected_gemini
+    checked = workflows.inspect_manifest(manifest, material=True)
+    _, develop, reviewer = checked['composition']['instances']
+    for leaf in (develop, reviewer):
         assert leaf['material_bytes'] == len(leaf['prompt'].encode()) <= 12_000
-        inherited_skills = {r['id']: r for r in leaf['resources'] if r['kind'] == 'skill'}
-        assert set(inherited_skills) == {'ergora-root-cause-diagnosis-skill', 'ergora-debug-loop-skill'}
-        for resource in inherited_skills.values():
-            origin, = resource['sources']
-            assert origin['instance'] == 'root' and origin['definition'] == root
+        attached_skills = {r['id']: r for r in leaf['resources'] if r['kind'] == 'skill'}
+        assert 'ergora-root-cause-diagnosis' in attached_skills
         for marker in (
             '3-5 competing',
-            'Diagnosis-only mode',
-            'Fix-and-verify mode',
-            'real bug seam',
+            'diagnosis-only',
+            'fix-and-verify',
+            'real-seam RED',
             '[DEBUG-',
-            'round_end_head',
+            'round_end_head' if leaf is reviewer else '$ERGORA_ROUND_EVIDENCE_DIR',
             'mcp_ergora_task_grep',
         ):
             assert marker in leaf['prompt'], (leaf['path'], marker)
 
-    checked = workflows.inspect_manifest(manifest, material=True)
     run_id = '2' * 32
     source = tmp_path / f'{run_id}.input'
     workflows.prepare_input_from_manifest(
-        manifest, 'root/review', b'{"task":"Audit fix","investigation":{"summary":"fixed"}}',
+        manifest, 'root/review', b'{"task":"Audit fix","develop":{"summary":"fixed"}}',
         source, 32_768, inventory_root=tmp_path, manifest_digest=checked['digest'],
     )
     selected = workflows.inspect_input(source, material=True)
     scope = tmp_path / f'{run_id}.scope.json'
     frozen = mcp.freeze(selected, run_id, scope)
     view = mcp.ResourceView.load(scope, frozen['sha256'])
-    assert view.read('definitions/workflow/ergora-debug-loop/1.0.0/skills/ergora-root-cause-diagnosis/SKILL.md')['content'].encode() == rca_raw
-    assert view.read('definitions/workflow/ergora-debug-loop/1.0.0/skills/ergora-debug-loop/SKILL.md')['content'].encode() == loop_raw
+    rca_digest = digest_tree(shared_rca)[0]
+    assert view.read(f'definitions/shared-skills/ergora-root-cause-diagnosis/{rca_digest}/SKILL.md')['content'].encode() == rca_raw
 
 
 def test_loop_reviewers_reserve_request_changes_for_blocking_defects():
@@ -1176,7 +1141,6 @@ def test_loop_reviewers_reserve_request_changes_for_blocking_defects():
         'ergora-template-stress-auditor',
         'ergora-measurement-reviewer',
         'ergora-dev-reviewer',
-        'ergora-debug-reviewer',
     ):
         text = (_PRESETS_ROOT / 'agents' / agent_id / 'instructions.md').read_text(encoding='utf-8')
         assert 'blocking defects' in text

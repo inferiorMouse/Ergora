@@ -7863,7 +7863,6 @@ def test_bundled_proposal_coverage(tmp_path, preset):
         ("template-forge", "workspace-loop"),
         ("training-optimization-loop", "optimization-loop"),
         ("dev-loop", "workspace-loop"),
-        ("debug-loop", "workspace-loop"),
     ],
 )
 def test_bundled_workspace_loop_coverage(tmp_path, preset, expected_status):
@@ -7879,17 +7878,29 @@ def test_bundled_workspace_loop_coverage(tmp_path, preset, expected_status):
     assert not any(row["code"] == "workflow_coverage_unclassified" for row in admission["diagnostics"])
 
 
-def test_debug_loop_workspace_budget_revision_and_readonly_repo_view(tmp_path):
+def test_dev_loop_with_rca_leaf_skills_budget_revision_and_diagnosis_only(tmp_path):
     from ergora.agents import mcp as task_mcp
     from ergora.autopilot import _store, _workspace
 
     state, repo = _make_project(tmp_path)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
     (repo / "untouched.py").write_text("CANONICAL_OWNER = 42\n", encoding="utf-8")
     subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-qm", "add untouched owner"], cwd=repo, check=True)
 
+    rca_skills = {
+        "root/develop": "ergora-root-cause-diagnosis",
+        "root/review": "ergora-root-cause-diagnosis",
+    }
     cfg = profiles.normalize_config(
-        {"project": "demo-proj", "workflow": "debug-loop", "goal": "Fix root cause", "workspace_dir": str(repo)},
+        {
+            "project": "demo-proj",
+            "workflow": "dev-loop",
+            "goal": "Fix root cause",
+            "workspace_dir": str(repo),
+            "leaf_skills": rca_skills,
+        },
     )
     assert cfg["budget"]["wall_seconds"] == 7200
     assert cfg["budget"]["max_rounds"] == 6
@@ -7898,7 +7909,12 @@ def test_debug_loop_workspace_budget_revision_and_readonly_repo_view(tmp_path):
     # Fail closed with workspace_handoff_required when workspace_dir is omitted.
     blocked = engine.start_run(
         state,
-        raw_config={"project": "demo-proj", "workflow": "debug-loop", "goal": "Fix without workspace"},
+        raw_config={
+            "project": "demo-proj",
+            "workflow": "dev-loop",
+            "goal": "Fix without workspace",
+            "leaf_skills": rca_skills,
+        },
         options=engine.StartOptions(
             leaf_runner=lambda _: {"status": "succeeded", "summary": "should not run"},
         ),
@@ -7911,7 +7927,7 @@ def test_debug_loop_workspace_budget_revision_and_readonly_repo_view(tmp_path):
 
     def fix_runner(attempt):
         seen.append((attempt["round"], attempt["leaf"]["path"]))
-        if attempt["leaf"]["path"] == "root/investigate-and-fix":
+        if attempt["leaf"]["path"] == "root/develop":
             ws = attempt["workspace_dir"]
             if attempt["round"] == 1:
                 (ws / "buggy.py").write_text("# [DEBUG-probe] temp\ndef fix(): return 0\n", encoding="utf-8")
@@ -7941,23 +7957,25 @@ def test_debug_loop_workspace_budget_revision_and_readonly_repo_view(tmp_path):
         state,
         raw_config={
             "project": "demo-proj",
-            "workflow": "debug-loop",
+            "workflow": "dev-loop",
             "workspace_dir": str(repo),
             "goal": "Diagnose and fix root cause",
+            "leaf_skills": rca_skills,
             "auto_accept": True,
             "budget": {"max_rounds": 3},
         },
         options=engine.StartOptions(leaf_runner=fix_runner),
     )
     assert run["status"] == "completed" and run["round"] == 2
+    assert set(run["admission"]["leaf_skills"]) == {"root/develop", "root/review"}
     assert seen == [
-        (1, "root/investigate-and-fix"),
+        (1, "root/develop"),
         (1, "root/review"),
-        (2, "root/investigate-and-fix"),
+        (2, "root/develop"),
         (2, "root/review"),
     ]
     run_dir = _store.run_dir(state, run["run_id"])
-    artifact = run["node_states"]["root/investigate-and-fix"]["workspace_artifact"]
+    artifact = run["node_states"]["root/develop"]["workspace_artifact"]
     reviewer_leaf = next(item for item in run["leaves"] if item["path"] == "root/review")
     external, repo_view = _store.leaf_read_grants(
         run_dir, run, reviewer_leaf, extra_grants=(None, [artifact]), verify=True,
@@ -7981,11 +7999,11 @@ def test_debug_loop_workspace_budget_revision_and_readonly_repo_view(tmp_path):
     assert any(hit["uri"] == "repo/untouched.py" for hit in view.grep("CANONICAL_OWNER")["hits"])
     assert view.grep("[DEBUG-")["hits"] == []
 
-    # Diagnosis-only mode: unchanged HEAD + dropped receipt still freezes repo_view and approves cleanly.
+    # Diagnosis-only mode via attached RCA Skill: unchanged HEAD + dropped receipt freezes repo_view and approves.
     head_before = _workspace.git_head(repo)
 
     def diag_runner(attempt):
-        if attempt["leaf"]["path"] == "root/investigate-and-fix":
+        if attempt["leaf"]["path"] == "root/develop":
             drop = attempt.get("round_evidence_dir")
             if drop is not None:
                 (drop / "diagnosis.txt").write_text(f"HEAD={head_before}\nRED_REPRO=failed_as_reported\n", encoding="utf-8")
@@ -7996,16 +8014,17 @@ def test_debug_loop_workspace_budget_revision_and_readonly_repo_view(tmp_path):
         state,
         raw_config={
             "project": "demo-proj",
-            "workflow": "debug-loop",
+            "workflow": "dev-loop",
             "workspace_dir": str(repo),
             "goal": "Diagnosis-only: prove root cause without modifying code",
+            "leaf_skills": rca_skills,
             "auto_accept": True,
         },
         options=engine.StartOptions(leaf_runner=diag_runner),
     )
     assert diag_run["status"] == "completed" and diag_run["round"] == 1
     assert _workspace.git_head(repo) == head_before
-    diag_receipt = diag_run["node_states"]["root/investigate-and-fix"]["workspace_receipt"]
+    diag_receipt = diag_run["node_states"]["root/develop"]["workspace_receipt"]
     assert diag_receipt["round_start_head"] == diag_receipt["round_end_head"] == head_before
     assert diag_receipt["git_status_short"] == []
     assert any(item["path"] == "diagnosis.txt" and item["included"] for item in diag_receipt["captured_evidence_files"])
@@ -8463,6 +8482,8 @@ def test_dev_loop_workspace_cycle_auto_revises_and_freezes_untouched_repo_view(t
     from ergora.autopilot import _dispatch, _store, _workspace
 
     state, repo = _make_project(tmp_path)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
     (repo / "pricing.py").write_text("def normalize_currency(code: str) -> str:\n    return code.strip().upper()\n", encoding="utf-8")
     subprocess.run(["git", "add", "pricing.py"], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-qm", "add canonical pricing helper"], cwd=repo, check=True)

@@ -291,8 +291,7 @@ ergora workflow run my-project ./conditional-review-manifest --manifest-digest M
 | `optimization-report` | `ergora-optimization-report@1.0.4` | 从原基线、候选、测量与决策撰写优化报告。调用 `root/author`。[优化报告](../../review/evidence-reports.md) |
 | `template-forge` | `ergora-template-forge@2.0.0` | Stage-2 闭环模板编写、同步验证与真实对抗压力测试。[模板编写](../../delivery/bundled-presets.md) |
 | `training-optimization-loop` | `ergora-training-optimization-loop@1.0.0` | Stage-2 闭环训练优化，将单写工作区执行节点与只读独立测量审查节点配对。[内置预设](../../delivery/bundled-presets.md) |
-| `dev-loop` | `ergora-dev-loop@1.0.0` | Stage-2 闭环规划、自主工作区开发与宿主证据绑定的独立只读审查。[规划与开发](../../delivery/bundled-presets.md) |
-| `debug-loop` | `ergora-debug-loop@1.0.0` | Stage-2 闭环故障排查与根因调试，将自治排查修复节点与独立只读证伪及 RED->GREEN 审查节点配对。[内置预设](../../delivery/bundled-presets.md) |
+| `dev-loop` | `ergora-dev-loop@1.0.0` | Stage-2 闭环规划、自主工作区开发与可组合技能排障（通过 `--leaf-skill` 挂载 `ergora-root-cause-diagnosis`），配对宿主证据绑定的独立只读审查。[内置预设](../../delivery/bundled-presets.md) |
 
 ```bash
 ergora workflow presets

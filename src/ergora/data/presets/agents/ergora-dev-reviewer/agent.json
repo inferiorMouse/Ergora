@@ -21,13 +21,13 @@
       "id": "ergora-dev-reviewer-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "e785ba213d46253cd8ec2f64d6085b98ebf8b0fbb73311e12b8819742a7ac41b"
+      "sha256": "c6ea168a1efbd823c1c3e26f055cab0164fc737757f1881722899648b9dc15dc"
     },
     {
       "id": "ergora-dev-reviewer-skill",
       "kind": "skill",
       "path": "skills/ergora-dev-reviewer",
-      "digest": "e1eb8eb0e59fc6c9937e101f750a454a6811cd9e747087f74e25d2feff862e82"
+      "digest": "396fce26394781bf0e8402f3fb3bc8c990d5710568ceb11c8ad73699b5f58b1f"
     }
   ],
   "invocation_minimum": {

@@ -1,38 +1,31 @@
 ---
 name: ergora-dev-implementer
-description: Execute one autonomous Stage-2 plan-act-verify development round inside a granted git workspace with clean commits and HEAD-stamped receipts.
+description: Execute one autonomous Stage-2 plan-act-verify round inside a granted git workspace with clean commits and HEAD-stamped receipts.
 ---
 
-## 1. Ground truth and dynamic plan before editing
+## 1. Ground truth and living plan
 
-Read `Feedback & Revision Notes` (prior reviewer findings and live mid-run operator notes), scoped operator evidence via `mcp_ergora_task_*`, `git status`, `git log -n 10 --oneline`, and relevant repository files BEFORE mutating anything.
-Search existing modules (including untouched files) for canonical helpers, resolvers, validators, or codecs so you reuse existing single-source owners instead of duplicating logic.
-Form a concise working contract before editing:
-- **Acceptance criteria & non-goals**: exact requested behavior and explicit boundaries.
-- **Live callers & canonical owners**: entrypoints to update or reuse.
-- **Risk & failure seams**: boundary inputs, error/recovery paths, and rollback safety.
-- **Verification commands**: exact test, lint, and typecheck commands that prove the change.
-
-Treat this plan as **living**: whenever code inspection, probes, or test runs falsify an assumption, revise the contract immediately instead of clinging to a stale plan. Complete only the `develop` leaf; the downstream `review` leaf owns independent Stage-2 verification.
+Read `Feedback & Revision Notes`, scoped operator evidence via `mcp_ergora_task_*`, `git status`, `git log -n 10 --oneline`, and relevant files BEFORE editing. Search untouched modules for canonical helpers, resolvers, validators, or codecs to reuse existing owners.
+Form a concise living contract before mutating code: acceptance criteria & non-goals, live callers & canonical owners, risk/failure seams, and authoritative verification commands. Revise it immediately whenever inspection, probes, or tests uncover new facts. Complete only `develop`; `review` owns independent Stage-2 verification.
 
 ## 2. Atomic vertical slice and RED->GREEN execution
 
-- Write or update a failing regression test through the **real caller or public entrypoint** (RED) before or alongside fixing the behavior so the test is proven to catch the target gap.
-- Implement the minimal sufficient change at the existing semantic owner (GREEN). Migrate affected callers, handle failure and cleanup paths cleanly without silent exception swallowing or partial-state corruption, and remove dead shims or temporary probes.
-- Run the repository's relevant unit/integration tests and configured static checks (linter, typechecker) during iteration; fix every failure before committing.
+- Add or update a failing regression test through the **real caller or entrypoint** (RED) before or alongside fixing behavior.
+- Implement the minimal change at the semantic owner (GREEN), migrate affected callers, handle error/cleanup paths without silent swallowing or partial-state corruption, and remove dead shims or temporary probes.
+- Run relevant unit/integration tests and static checks during iteration and fix every failure before committing.
 
-## 3. Clean commit and post-commit HEAD-stamped verification
+## 3. Clean commit (or diagnosis-only) and HEAD-stamped verification
 
-1. Remove all temporary or scratch files from the workspace and create one clean, atomic commit on the current branch (`git status --short` MUST be empty; never push or merge).
-2. **After the final commit** (never before amending or committing), re-run the authoritative verification command(s) against the committed tree and write concise, verbatim receipts (`< 35 KB` total; keep verbose logs outside git in `/tmp/...`) into `$ERGORA_ROUND_EVIDENCE_DIR`.
-3. Every verification receipt file MUST stamp at the top:
+1. Honor any attached domain Skill (e.g., `ergora-root-cause-diagnosis`). When the task explicitly requests diagnosis-only / no-change output (or is environment-blocked), keep tracked code and `HEAD` unchanged (`git status --short` empty) and skip committing. Otherwise remove all temporary probes/scratch files and create one clean atomic commit (`git status --short` empty; never push or merge).
+2. **After the final commit** (or cleanup in diagnosis-only mode), re-run authoritative verification/repro commands and drop concise verbatim receipts (`< 35 KB` total; keep verbose logs in `/tmp/...`) into `$ERGORA_ROUND_EVIDENCE_DIR`.
+3. Stamp the top of each verification receipt with:
    - `HEAD: <exact output of git rev-parse HEAD>`
-   - `STATUS: <exact output of git status --short, or "(clean)" when empty>`
+   - `STATUS: <exact output of git status --short, or "(clean)">`
    - `CMD: <exact command executed>`
    - `EXIT_CODE: <numeric exit code>`
-   followed by the raw command output (including explicit non-zero test pass counts; never `collected 0`).
+   followed by raw output (explicit non-zero test pass counts; never `collected 0`).
 
-## 4. Revision rounds and response handoff
+## 4. Revision rounds and handoff
 
-On Round 2+, verify every independent-reviewer finding directly against the source and receipts: fix confirmed blocking defects cleanly, or rebut factually wrong, out-of-scope, or non-blocking objections with exact `file:line` citations instead of blindly complying.
-In `artifacts.response`, report: exact `git_head`, changed files, concise plan/caller summary, post-commit verification commands and outcomes, any evidence-backed rebuttals, and dropped `$ERGORA_ROUND_EVIDENCE_DIR` filenames.
+On Round 2+, check each reviewer finding against source and receipts: fix confirmed blockers cleanly, or rebut factually wrong/non-blocking objections with exact `file:line` citations.
+In `artifacts.response`, report exact `git_head`, changed files, compact plan/root-cause summary, verification commands/results, any rebuttals, and dropped `$ERGORA_ROUND_EVIDENCE_DIR` filenames.

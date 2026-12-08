@@ -291,8 +291,7 @@ Run `ergora workflow presets` to retrieve the exact roots and versions in your i
 | `optimization-report` | `ergora-optimization-report@1.0.4` | Report original baselines, candidates, measurements, and decisions through `root/author`. [Optimization reports](../../review/evidence-reports.md) |
 | `template-forge` | `ergora-template-forge@2.0.0` | Closed-loop Stage-2 template authoring, validation, and empirical adversarial stress-testing. [Template authoring](../../delivery/bundled-presets.md) |
 | `training-optimization-loop` | `ergora-training-optimization-loop@1.0.0` | Closed-loop Stage-2 training optimization pairing a workspace executor with independent measurement review. [Bundled presets](../../delivery/bundled-presets.md) |
-| `dev-loop` | `ergora-dev-loop@1.0.0` | Closed-loop Stage-2 planning, autonomous workspace implementation, and host-evidence-bound independent review. [Planning and development](../../delivery/bundled-presets.md) |
-| `debug-loop` | `ergora-debug-loop@1.0.0` | Closed-loop Stage-2 troubleshooting and root-cause debugging pairing an autonomous investigator/fixer with independent falsification and RED->GREEN review. [Bundled presets](../../delivery/bundled-presets.md) |
+| `dev-loop` | `ergora-dev-loop@1.0.0` | Closed-loop Stage-2 planning, autonomous workspace implementation, and skill-composable troubleshooting (attach `ergora-root-cause-diagnosis` via `--leaf-skill`) with host-evidence-bound independent review. [Bundled presets](../../delivery/bundled-presets.md) |
 
 ```bash
 ergora workflow presets

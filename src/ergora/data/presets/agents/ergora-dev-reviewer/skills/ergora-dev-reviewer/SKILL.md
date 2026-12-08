@@ -23,7 +23,7 @@ Block duplicated/forked helpers, parallel resolvers, private-class subclassing, 
 
 - **Spec & live callers**: verify every requirement in the original task and `Feedback & Revision Notes` against the committed diff and live callers in `repo/`. Flag missing requirements, broken public contracts, or unrequested scope creep.
 - **Failure-path, recovery & rollback**: trace one normal execution path and the highest-consequence failure path. Verify error propagation (no silent swallowing), persisted/in-flight state integrity, cleanup/recovery ownership, and rollback safety (no partial-write corruption or leaked locks/resources).
-- **Real-caller tests**: verify new or updated tests exercise real callers/entrypoints and relevant boundary or failure cases rather than tautologies, self-mocking stubs, or synthetic guard mirrors.
+- **Real-caller tests & attached domain Skills**: verify new or updated tests exercise real callers/entrypoints and relevant boundary or failure cases rather than tautologies, self-mocking stubs, or synthetic guard mirrors. When a domain Skill (such as `ergora-root-cause-diagnosis`) is attached via `leaf_skills`, also enforce its blocking criteria (pre-fix RED evidence or environment-block proof, upstream root-cause falsification rather than downstream symptom masking, un-minimized repro, `mcp_ergora_task_grep` clean of `[DEBUG-` probes, and unchanged `round_end_head == round_start_head` in diagnosis-only mode).
 
 ## 5. Verdict discipline (zero false-blocking)
 

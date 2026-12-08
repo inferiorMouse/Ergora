@@ -1474,7 +1474,7 @@
     },
     "dev-loop": {
       "revise_from": "root/develop",
-      "description": "Closed-loop Stage-2 planning and development pairing an autonomous workspace implementer with an independent host-evidence-bound read-only reviewer.",
+      "description": "Closed-loop Stage-2 planning, development, and skill-composable troubleshooting pairing an autonomous workspace implementer with an independent host-evidence-bound read-only reviewer.",
       "runtime": "workspace-loop",
       "root": "ergora-dev-loop",
       "agents": [
@@ -1484,21 +1484,7 @@
       "workflows": [
         "ergora-dev-loop"
       ],
-      "bundle_sha256": "623fa29544d1d477c29b9d6d0f1be83c98fbc735a7a5fe219764a7a65d4d6c5b"
-    },
-    "debug-loop": {
-      "revise_from": "root/investigate-and-fix",
-      "description": "Closed-loop Stage-2 troubleshooting and root-cause debugging pairing an autonomous workspace investigator/fixer with an independent read-only falsification and RED->GREEN reviewer.",
-      "runtime": "workspace-loop",
-      "root": "ergora-debug-loop",
-      "agents": [
-        "ergora-debug-investigator",
-        "ergora-debug-reviewer"
-      ],
-      "workflows": [
-        "ergora-debug-loop"
-      ],
-      "bundle_sha256": "67a51d518d673d0c8f7fe891a7ccbafc377729c529f4171b162bc8958834ec59"
+      "bundle_sha256": "9d621d20412e432099e2418771c22c85a312398ea5b9a46cbf9154be9b261996"
     }
   }
 }
