@@ -3316,7 +3316,7 @@ def _verify_meta_view(raw: bytes, commit: str, expected_root: str) -> str:
     view = parse_json(raw.decode("utf-8"), "Workspace repository view", finite=True, bounded=True)
     if not isinstance(view, dict) or view.get("commit") != commit or view.get("root") != expected_root:
         raise ValueError("Workspace repository view metadata mismatch")
-    mcp.verify_repo_materialization(view)
+    mcp.verify_repo_materialization(view, check_git=view.get("mode") == "git-objects")
     return canonical_sha256(view)
 
 
@@ -3705,11 +3705,13 @@ def _precheck_repo_tree(
 
 
 def _drain_process_posix(
-    process: subprocess.Popen[bytes],
+    process: subprocess.Popen[Any],
     max_out_bytes: int,
     step_deadline: float,
     deadline: float | None,
     stop_requested: Callable[[], bool] | None,
+    *,
+    kill_proc: Callable[[subprocess.Popen[Any]], None] = _kill_git_proc,
 ) -> tuple[bytes, bytes, bool, str | None]:
     if process.stdout is None or process.stderr is None:
         raise RuntimeError("Subprocess pipes unavailable for POSIX repo helper drain")
@@ -3731,7 +3733,7 @@ def _drain_process_posix(
             if exited and drain_deadline is None:
                 drain_deadline = min(now + _READER_JOIN_TIMEOUT, step_deadline)
             if not exited and now >= step_deadline:
-                _kill_git_proc(process)
+                kill_proc(process)
                 with suppress(OSError, subprocess.TimeoutExpired):
                     process.wait(timeout=_READER_JOIN_TIMEOUT)
                 _check_capture_controls(deadline, stop_requested)
@@ -3740,7 +3742,7 @@ def _drain_process_posix(
             if exited and not sel.get_map():
                 break
             if exited and drain_deadline is not None and now >= drain_deadline:
-                _kill_git_proc(process)
+                kill_proc(process)
                 with suppress(OSError, subprocess.TimeoutExpired):
                     process.wait(timeout=_READER_JOIN_TIMEOUT)
                 _check_capture_controls(deadline, stop_requested)
@@ -3769,7 +3771,7 @@ def _drain_process_posix(
                     if len(out_buf) + len(chunk) > max_out_bytes:
                         out_buf.extend(chunk[: max(0, max_out_bytes - len(out_buf))])
                         truncated = True
-                        _kill_git_proc(process)
+                        kill_proc(process)
                         return bytes(out_buf), bytes(err_buf), True, io_err
                     out_buf.extend(chunk)
                 elif len(err_buf) < 8192:
@@ -3990,39 +3992,90 @@ def _run_bounded_repo_helper(
         )
     # -I -S prevents candidate-cwd module shadowing, user site hooks, and PYTHON* env injection.
     cmd = [sys.executable, "-I", "-S", "-c", _POSIX_ISOLATED_BOOTSTRAP, str(IMPORT_ROOT), snippet, *args]
-    process: subprocess.Popen[bytes] = subprocess.Popen(
-        cmd,
-        cwd=str(cwd_path),
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
+    subreaper_fds: list[int | None] = [None, None]
+    cleanup_confirmed: list[bool | None] = [None]
+    reported_rc: list[int | None] = [None]
+    use_subreaper = sys.platform == "linux"
+    if use_subreaper:
+        process, control_w, cleanup_r, startup_outcome, _, _, _ = processes.spawn_linux_subreaper_process(
+            cmd,
+            cwd_path,
+            env,
+            stdin_handle=subprocess.DEVNULL,
+            stdout_handle=subprocess.PIPE,
+            stderr_handle=subprocess.PIPE,
+            lock_fd=None,
+            deadline=step_deadline,
+            should_stop=stop_requested,
+            text=False,
+            detach_stderr=True,
+        )
+        subreaper_fds[0], subreaper_fds[1] = control_w, cleanup_r
+    else:
+        startup_outcome = "ok"
+        process = subprocess.Popen(
+            cmd,
+            cwd=str(cwd_path),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
     if process.stdout is None or process.stderr is None:
         raise RuntimeError("Subprocess pipes unavailable for POSIX repo helper")
+
+    def _stop_helper(proc: subprocess.Popen[Any]) -> None:
+        if use_subreaper:
+            cw, cr = subreaper_fds[0], subreaper_fds[1]
+            subreaper_fds[0] = subreaper_fds[1] = None
+            if cw is not None or cr is not None:
+                cleanup_confirmed[0] = processes.stop_linux_subreaper_process(proc, cw, cleanup_r=cr)
+                if (rc := processes.pop_linux_subreaper_returncode(proc)) is not None:
+                    reported_rc[0] = rc
+            return
+        _kill_git_proc(proc)
+
     try:
+        if startup_outcome != "ok":
+            _stop_helper(process)
+            with suppress(OSError, subprocess.TimeoutExpired):
+                process.wait(timeout=_READER_JOIN_TIMEOUT)
+            _check_capture_controls(deadline, stop_requested)
+            if startup_outcome == "aborted_unconfirmed":
+                return False, b"", False, "repository snapshot subreaper aborted with unconfirmed subtree cleanup"
+            if cleanup_confirmed[0] is False:
+                return False, b"", False, "repository snapshot failed with unconfirmed subtree cleanup"
+            return False, b"", False, "repository snapshot timed out"
         raw_out, raw_err, truncated, drain_err = _drain_process_posix(
-            process, max_out_bytes, step_deadline, deadline, stop_requested,
+            process, max_out_bytes, step_deadline, deadline, stop_requested, kill_proc=_stop_helper,
         )
     except BaseException:
-        _kill_git_proc(process)
+        _stop_helper(process)
         with suppress(OSError, subprocess.TimeoutExpired):
             process.wait(timeout=_READER_JOIN_TIMEOUT)
         raise
     finally:
-        if process.poll() is None:
+        if use_subreaper:
+            _stop_helper(process)
+        elif process.poll() is None:
             _kill_git_proc(process)
         with suppress(OSError, subprocess.TimeoutExpired):
             process.wait(timeout=_READER_JOIN_TIMEOUT)
+        for stream in (process.stdout, process.stderr):
+            with suppress(OSError):
+                stream.close()
     _check_capture_controls(deadline, stop_requested)
+    if use_subreaper and cleanup_confirmed[0] is not True:
+        return False, b"", truncated, "repository snapshot subtree cleanup was unconfirmed"
     if drain_err is not None:
         return False, b"", truncated, drain_err
     if truncated:
         return False, b"", True, "repository view metadata exceeds 2 MiB limit"
-    if process.returncode != 0:
+    effective_rc = reported_rc[0] if reported_rc[0] is not None else process.returncode
+    if effective_rc != 0:
         detail = raw_err.decode("utf-8", errors="replace").strip().splitlines()
-        return False, b"", False, (detail[-1] if detail else f"snapshot exited {process.returncode}")[:256]
+        return False, b"", False, (detail[-1] if detail else f"snapshot exited {effective_rc}")[:256]
     return True, raw_out, False, ""
 
 
@@ -4652,9 +4705,24 @@ def _check_writer_process_terminated(state: State, project_id: str, agent_run_id
     run_output = state.root / "runs" / agent_run_id
     try:
         leader_rec = _read_leader_record(run_output, "process-leader.json") if run_output.is_dir() else None
+        exited_rec = _read_leader_record(run_output, "process-exited.json") if run_output.is_dir() else None
     except (OSError, ValueError) as error:
         return False, f"Could not inspect workspace writer process identity: {error}"
+    if exited_rec is not None and exited_rec.get("subtree_cleanup_confirmed") is False:
+        return False, f"Workspace writer {agent_run_id} subtree cleanup was unconfirmed"
     if leader_rec is not None:
+        if leader_rec.get("subreaper") is True:
+            leader_matches_exit = (
+                exited_rec is not None
+                and exited_rec.get("subtree_cleanup_confirmed") is True
+                and exited_rec.get("leader") == leader_rec.get("leader")
+                and exited_rec.get("pgid") == leader_rec.get("pgid")
+            )
+            if not leader_matches_exit:
+                leader_info = leader_rec.get("leader")
+                if isinstance(leader_info, dict):
+                    processes.signal_verified_leader_pidfd(leader_info, int(signal.SIGTERM))
+                return False, f"Workspace writer {agent_run_id} subreaper subtree cleanup is unconfirmed"
         return processes.terminate_and_confirm_leader(
             leader_rec.get("leader") or {},
             pgid=leader_rec.get("pgid"),

@@ -1112,8 +1112,11 @@ def _verify_workspace_repo_ref(
     if view.get("root") != expected_root or {"commit": view.get("commit"), "sha256": canonical_sha256(view)} != ref:
         raise ValueError("Workspace repository view differs from its original capture")
     if verify:
-        task_mcp.verify_repo_materialization(view)
-        _verify_materialized_repo_members(view)
+        if view.get("mode") == "git-objects":
+            task_mcp.verify_repo_materialization(view, check_git=True, verify_blobs=True)
+        else:
+            task_mcp.verify_repo_materialization(view)
+            _verify_materialized_repo_members(view)
     return view
 
 

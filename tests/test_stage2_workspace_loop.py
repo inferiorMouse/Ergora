@@ -894,8 +894,7 @@ def test_workspace_capture_freezes_readonly_repo_view_for_downstream_reviewer(tm
     assert external is not None and artifact["uri"] in external
     assert repo_view is not None
     assert repo_view["commit"] == _workspace.git_head(repo)
-    assert "untouched_owner.py" in repo_view["files"]
-    assert "forked_caller.py" in repo_view["files"]
+    assert repo_view["mode"] == "git-objects"
     auditor_input_dir = tmp_path / "auditor.input"
     workflow_definitions.prepare_input_from_manifest(
         run_dir / "manifest",
@@ -914,6 +913,8 @@ def test_workspace_capture_freezes_readonly_repo_view_for_downstream_reviewer(tm
         repo_view=repo_view,
     )
     view = mcp.ResourceView.load(scope_path, frozen["sha256"])
+    assert "repo/untouched_owner.py" in view.repo_files
+    assert "repo/forked_caller.py" in view.repo_files
     hits = view.grep("canonical_resolver")["hits"]
     assert any(hit["uri"] == "repo/untouched_owner.py" for hit in hits)
     assert any(hit["uri"] == "repo/forked_caller.py" for hit in view.grep("duplicate_resolver")["hits"])
@@ -1507,9 +1508,58 @@ def test_codex_r3_stale_fallback_missing_proof_and_repo_helper_hardening(tmp_pat
                 holder_snippet, [], max_out_bytes=1024, deadline=None, stop_requested=None,
             )
         elapsed = _time.monotonic() - t0
-        assert ok is False and "reader timed out" in msg
+        if sys.platform == "linux":
+            # Linux subreaper deterministically reaps the setsid pipe holder so EOF arrives cleanly.
+            assert ok is True and msg == ""
+            assert pid_file.exists()
+            holder_pid = int(pid_file.read_text().strip())
+            with pytest.raises(ProcessLookupError):
+                os.kill(holder_pid, 0)
+        else:
+            assert ok is False and "reader timed out" in msg
         assert elapsed < 3.0
         assert _threading.active_count() <= threads_before
+        # Also verify the non-subreaper POSIX drain path times out cleanly with zero lingering threads,
+        # releasing the fixture child via a sentinel file rather than numeric SIGKILL on a staleable PID.
+        release_file = tmp_path / "holder_ns.release"
+        holder_ns_child = (
+            "import os, sys, time\n"
+            "dead = time.monotonic() + 15\n"
+            "while time.monotonic() < dead and not os.path.exists(sys.argv[1]):\n"
+            "    time.sleep(0.02)\n"
+        )
+        holder_ns_snippet = (
+            "import subprocess, sys; "
+            "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]], "
+            "stdout=sys.stdout, stderr=subprocess.DEVNULL, start_new_session=True)"
+        )
+        t1 = _time.monotonic()
+        try:
+            with monkeypatch.context() as mp:
+                mp.setattr(sys, "platform", "darwin")
+                mp.setattr(_workspace, "_READER_JOIN_TIMEOUT", 0.2)
+                ok_ns, _, _, msg_ns = _workspace._run_bounded_repo_helper(
+                    holder_ns_snippet,
+                    [holder_ns_child, str(release_file)],
+                    max_out_bytes=1024,
+                    deadline=None,
+                    stop_requested=None,
+                )
+            assert ok_ns is False and "reader timed out" in msg_ns
+            assert (_time.monotonic() - t1) < 3.0
+            assert _threading.active_count() <= threads_before
+        finally:
+            release_file.write_text("stop", encoding="utf-8")
+        # On Linux, stdout overflow stops a still-live subreaper cleanly via kill_proc (never raw SIGKILL on wrapper),
+        # reporting truncation/limit failure rather than unconfirmed subtree cleanup.
+        ok_ov, _, trunc_ov, msg_ov = _workspace._run_bounded_repo_helper(
+            "import sys, time; sys.stdout.write('X' * 4096); sys.stdout.flush(); time.sleep(5)",
+            [],
+            max_out_bytes=64,
+            deadline=None,
+            stop_requested=None,
+        )
+        assert ok_ov is False and trunc_ov is True and "exceeds 2 MiB limit" in msg_ov and "unconfirmed" not in msg_ov
     finally:
         if pid_file.exists():
             from contextlib import suppress
@@ -1685,16 +1735,16 @@ def test_stage2_workspace_retry_failed_preserves_wip_and_completed_writer(tmp_pa
     repo_meta_b.write_bytes(orig_repo_meta)
     repo_meta_b.chmod(0o400)
 
-    # Codex R13 P1 #2: Damaging a materialized repo/ member file must also block retry preflight before mutating state.
+    # Damaging the sealed repo_view manifest OR same-size Git blob bytes must block retry preflight before mutating state.
     repo_root_b = run_dir_b / "artifacts" / "workspace-repo" / repo_ref["commit"]
-    member_b = repo_root_b / "clean_fix.py"
+    member_b, = (p for p in repo_root_b.iterdir() if p.name.startswith(".ergora-view-"))
     orig_member = member_b.read_bytes()
     repo_root_b.chmod(0o700)
     member_b.chmod(0o600)
     member_b.write_bytes(b"TAMPERED = True\n")
     member_b.chmod(0o400)
     repo_root_b.chmod(0o500)
-    with pytest.raises(ValueError, match="member"):
+    with pytest.raises(ValueError, match="Repository materialization"):
         engine.retry_failed_run(state_b, failed_b["run_id"], leaf_runner=reviewer_timeout_once)
     assert engine.inspect_run(state_b, failed_b["run_id"])["node_states"]["root/review"]["last_run_id"] == failed_b["node_states"]["root/review"]["last_run_id"]
     repo_root_b.chmod(0o700)
@@ -1702,6 +1752,29 @@ def test_stage2_workspace_retry_failed_preserves_wip_and_completed_writer(tmp_pa
     member_b.write_bytes(orig_member)
     member_b.chmod(0o400)
     repo_root_b.chmod(0o500)
+
+    # Same-size loose Git blob corruption must fail retry preflight before mutating persisted run state.
+    import zlib
+
+    blob_oid = subprocess.check_output(
+        ["git", "-C", str(repo_b), "ls-tree", "-r", "--format=%(objectname)", repo_ref["commit"]],
+        text=True,
+    ).splitlines()[0].strip()
+    loose_blob = Path(json.loads(orig_repo_meta.decode("utf-8"))["git_dir"]) / "objects" / blob_oid[:2] / blob_oid[2:]
+    orig_loose = loose_blob.read_bytes()
+    header_bytes, body_bytes = zlib.decompress(orig_loose).split(b"\x00", 1)
+    assert body_bytes, "Expected non-empty committed blob for same-size tamper check"
+    flipped = bytes([body_bytes[0] ^ 0xFF]) + body_bytes[1:]
+    assert len(flipped) == len(body_bytes) and flipped != body_bytes
+    loose_blob.chmod(0o644)
+    loose_blob.write_bytes(zlib.compress(header_bytes + b"\x00" + flipped))
+    try:
+        with pytest.raises(ValueError, match="object ID"):
+            engine.retry_failed_run(state_b, failed_b["run_id"], leaf_runner=reviewer_timeout_once)
+        assert engine.inspect_run(state_b, failed_b["run_id"])["node_states"]["root/review"]["last_run_id"] == failed_b["node_states"]["root/review"]["last_run_id"]
+    finally:
+        loose_blob.write_bytes(orig_loose)
+        loose_blob.chmod(0o444)
 
     # Self-Audit P1-4 + Codex R14 P1 #4: Tampering OR deleting cached leaf["permissions"] must be rejected.
     tampered_run = json.loads(json.dumps(failed_b))

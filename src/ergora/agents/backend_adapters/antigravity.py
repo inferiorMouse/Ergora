@@ -2,14 +2,16 @@
 
 import json
 import os
+import re
 import shlex
 import shutil
 import stat
 import sys
 import tempfile
+import threading
 from collections.abc import Iterator
 from contextlib import ExitStack, suppress
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import cast
 
 from ergora.agents.backend_adapters.base import (
@@ -23,8 +25,16 @@ from ergora.agents.backend_adapters.base import (
     unique_model,
 )
 from ergora.agents.backend_adapters.headless import HeadlessCliBackend, check_headless_cwd, headless_turn, read_events
+from ergora.agents.mcp import GIT_STORE_AUTH_ENV, GIT_STORE_SOCKET_ENV, GitObjectProxyServer
 from ergora.configuration import catalog as components
-from ergora.evidence.mcp_cleanup import launch_scope, read_scope, repo_manifest_path, shared_scope_root
+from ergora.evidence.mcp_cleanup import (
+    launch_scope,
+    read_scope,
+    repo_manifest_path,
+    resolve_repo_isolation_dirs,
+    shared_scope_root,
+    verify_git_repo_store_grant,
+)
 from ergora.identity import canonical_sha256
 from ergora.runtime import landlock
 from ergora.storage.assets import check_input_path, is_link, parse_json, read_regular_bytes, relative_input_path
@@ -506,8 +516,26 @@ def _recover_task_scratch(workspace: Path, protocol_root: Path) -> Path | None:
     return None
 
 
-def _cleanup_readonly_scratch(request: Invocation) -> None:
-    protocol_root = request.protocol.resolve()
+_ACTIVE_GIT_PROXIES: dict[Path, GitObjectProxyServer] = {}
+_ACTIVE_GIT_PROXIES_LOCK = threading.Lock()
+
+
+def _register_git_proxy(protocol_root: Path, proxy: GitObjectProxyServer) -> None:
+    with _ACTIVE_GIT_PROXIES_LOCK:
+        previous = _ACTIVE_GIT_PROXIES.pop(protocol_root, None)
+        _ACTIVE_GIT_PROXIES[protocol_root] = proxy
+    if previous is not None:
+        previous.close()
+
+
+def _close_git_proxy(protocol_root: Path) -> None:
+    with _ACTIVE_GIT_PROXIES_LOCK:
+        proxy = _ACTIVE_GIT_PROXIES.pop(protocol_root, None)
+    if proxy is not None:
+        proxy.close()
+
+
+def _remove_persisted_readonly_scratch(protocol_root: Path, cwd: Path) -> None:
     policy_file = protocol_root / "landlock-readonly.json"
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     with suppress(OSError, ValueError, RecursionError):
@@ -529,7 +557,15 @@ def _cleanup_readonly_scratch(request: Invocation) -> None:
         if isinstance(workspace, str):
             scratch = _recover_task_scratch(Path(workspace), protocol_root)
             if scratch is not None:
-                _remove_readonly_scratch_dir(scratch, protocol_root, request.cwd, require_tempdir_parent=True)
+                _remove_readonly_scratch_dir(scratch, protocol_root, cwd, require_tempdir_parent=True)
+
+
+def _cleanup_readonly_scratch(request: Invocation) -> None:
+    protocol_root = request.protocol.resolve()
+    try:
+        _close_git_proxy(protocol_root)
+    finally:
+        _remove_persisted_readonly_scratch(protocol_root, request.cwd)
 
 
 def _check_isolated_path_boundaries(ws_root: Path, protocol_root: Path, writable_paths: tuple[Path, ...]) -> None:
@@ -564,11 +600,16 @@ def _task_input_files(scope: Path, document: dict) -> list[Path]:
 def _task_scope_files(scope: Path, document: dict) -> list[Path]:
     """Project file grants from the same sealed manifest the stdio server will verify."""
     files = [scope, *_task_input_files(scope, document)]
-    if "repo_view" in document:
-        files.append(repo_manifest_path(document["repo_view"]))
-    for name in document.get("repo_view", {}).get("files", {}):
-        root = Path(document["repo_view"]["root"])
-        files.append(check_input_path(root / relative_input_path(name), root))
+    repo_view = document.get("repo_view")
+    if repo_view is not None:
+        files.append(repo_manifest_path(repo_view))
+        if repo_view.get("mode") == "git-objects":
+            # Authenticate descriptor and verify zero worktree overlap; raw Git store dirs are
+            # never added to Landlock readonly_paths (reads go through the host-confined proxy).
+            verify_git_repo_store_grant(repo_view)
+        else:
+            root = Path(repo_view["root"])
+            files.extend(check_input_path(root / relative_input_path(name), root) for name in repo_view.get("files", {}))
     for resource in document.get("external_artifacts", {}).values():
         handle = resource["handle"]
         root, tables = Path(resource["grant_root"]), Path(resource["block_table_dir"])
@@ -629,8 +670,13 @@ def _cleanup_workspace_scratch(request: Invocation) -> None:
 
 
 def _register_task_mcp(
-    home: Path, server: dict | None, temporary: Path, *, register_readonly_agent: bool = True,
-) -> tuple[list[Path], Path, list[Path]]:
+    home: Path,
+    server: dict | None,
+    temporary: Path,
+    *,
+    register_readonly_agent: bool = True,
+    proxy_dir: Path | None = None,
+) -> tuple[list[Path], Path, list[Path], GitObjectProxyServer | None, tuple[Path, ...]]:
     scope, digest, audit = launch_scope(server)
     document = read_scope(scope, digest)
     limit = document.get("max_response_bytes")
@@ -645,22 +691,324 @@ def _register_task_mcp(
     assert server is not None
     registration = {**server, "enabledTools": task_tools,
                     "tools": {tool: {"eager": True} for tool in task_tools}, "timeoutSeconds": 10}
+    env: dict[str, str] = {}
     if budgets:
         # Stdio clients sanitize inherited environment. SQLite staging needs this private writable directory.
-        registration["env"] = {"TMPDIR": str(temporary)}
-    _write_exclusive_text(config / "mcp_config.json", json.dumps({"mcpServers": {"ergora_task": registration}}) + "\n")
-    if register_readonly_agent:
-        # agy discovers global agents in its config directory.
-        agents = config / "agents"
-        agents.mkdir(mode=0o700)
-        _write_exclusive_text(agents / f"{_AGY_TASK_AGENT}.md", _AGY_TASK_AGENT_DEFINITION.format(notice=_task_notice(task_tools)))
-        (config.parent / "agents").symlink_to("config/agents", target_is_directory=True)
-    return files, audit, budgets
+        env["TMPDIR"] = str(temporary)
+    proxy: GitObjectProxyServer | None = None
+    repo_view = document.get("repo_view")
+    protected_repo_dirs: tuple[Path, ...] = ()
+    if proxy_dir is not None and isinstance(repo_view, dict):
+        protected_repo_dirs = resolve_repo_isolation_dirs(repo_view)
+        if repo_view.get("mode") == "git-objects":
+            proxy_sock_dir = proxy_dir / "git-proxy"
+            proxy_sock_dir.mkdir(mode=0o700, exist_ok=False)
+            proxy = GitObjectProxyServer(repo_view, proxy_sock_dir / "git-repo.sock")
+            env[GIT_STORE_SOCKET_ENV] = str(proxy.socket_path)
+            env[GIT_STORE_AUTH_ENV] = proxy.token
+    if env:
+        registration["env"] = env
+    try:
+        _write_exclusive_text(config / "mcp_config.json", json.dumps({"mcpServers": {"ergora_task": registration}}) + "\n")
+        if register_readonly_agent:
+            # agy discovers global agents in its config directory.
+            agents = config / "agents"
+            agents.mkdir(mode=0o700)
+            _write_exclusive_text(agents / f"{_AGY_TASK_AGENT}.md", _AGY_TASK_AGENT_DEFINITION.format(notice=_task_notice(task_tools)))
+            (config.parent / "agents").symlink_to("config/agents", target_is_directory=True)
+    except BaseException:
+        if proxy is not None:
+            proxy.close()
+        raise
+    return files, audit, budgets, proxy, protected_repo_dirs
 
 
-def _task_mcp_landlock(request: Invocation, runtime: Path, home: Path, readonly: list[Path],
-                       rollback: ExitStack) -> landlock.LandlockPolicy:
-    files, audit, budgets = _register_task_mcp(home, request.task_mcp, runtime / "tmp")
+_MOUNTINFO_OCTAL_BYTES_RE = re.compile(rb"\\([0-7]{3})")
+
+
+def _unescape_mountinfo_bytes(raw: bytes) -> str:
+    unescaped = _MOUNTINFO_OCTAL_BYTES_RE.sub(lambda match: bytes([int(match.group(1), 8)]), raw)
+    return os.fsdecode(unescaped)
+
+
+def _parse_mountinfo_entries(raw: str | bytes) -> list[tuple[tuple[int, int], PurePosixPath, PurePosixPath]]:
+    raw_bytes = os.fsencode(raw) if isinstance(raw, str) else raw
+    entries: list[tuple[tuple[int, int], PurePosixPath, PurePosixPath]] = []
+    for line in raw_bytes.split(b"\n"):
+        left, sep, _right = line.partition(b" - ")
+        if not sep:
+            continue
+        fields = left.split(b" ")
+        if len(fields) < 5 or b":" not in fields[2]:
+            continue
+        maj_s, min_s = fields[2].split(b":", 1)
+        try:
+            dev = (int(maj_s), int(min_s))
+        except ValueError:
+            continue
+        sb_root = PurePosixPath(_unescape_mountinfo_bytes(fields[3]))
+        mount_point = PurePosixPath(_unescape_mountinfo_bytes(fields[4]))
+        entries.append((dev, sb_root, mount_point))
+    return entries
+
+
+def _read_mountinfo() -> list[tuple[tuple[int, int], PurePosixPath, PurePosixPath]]:
+    if sys.platform != "linux":
+        return []
+    try:
+        raw = Path("/proc/self/mountinfo").read_bytes()
+    except OSError as error:
+        raise ValueError("Unable to verify mount namespace isolation for Landlock grants") from error
+    return _parse_mountinfo_entries(raw)
+
+
+def _superblock_location(
+    resolved: Path,
+    mounts: list[tuple[tuple[int, int], PurePosixPath, PurePosixPath]],
+) -> tuple[tuple[int, int], PurePosixPath] | None:
+    target = PurePosixPath(resolved.as_posix())
+    best: tuple[int, tuple[int, int], PurePosixPath, PurePosixPath] | None = None
+    for dev, sb_root, mount_point in mounts:
+        if target == mount_point or target.is_relative_to(mount_point):
+            depth = len(mount_point.parts)
+            if best is None or depth >= best[0]:
+                best = (depth, dev, sb_root, mount_point)
+    if best is None:
+        return None
+    _, dev, sb_root, mount_point = best
+    rel = target.relative_to(mount_point)
+    return dev, (sb_root if rel == PurePosixPath(".") else sb_root / rel)
+
+
+def _sb_paths_overlap(
+    grant_dev: tuple[int, int],
+    grant_sb: PurePosixPath,
+    store_sbs: list[tuple[tuple[int, int], PurePosixPath]],
+    *,
+    is_dir: bool,
+) -> bool:
+    for store_dev, store_sb in store_sbs:
+        if grant_dev != store_dev:
+            continue
+        if grant_sb == store_sb or grant_sb.is_relative_to(store_sb) or (is_dir and store_sb.is_relative_to(grant_sb)):
+            return True
+    return False
+
+
+def _check_mountinfo_overlap(
+    resolved: Path,
+    *,
+    is_dir: bool,
+    mounts: list[tuple[tuple[int, int], PurePosixPath, PurePosixPath]],
+    store_sbs: list[tuple[tuple[int, int], PurePosixPath]],
+) -> None:
+    if not mounts or not store_sbs:
+        return
+    if (grant_loc := _superblock_location(resolved, mounts)) is not None and _sb_paths_overlap(
+        grant_loc[0], grant_loc[1], store_sbs, is_dir=is_dir,
+    ):
+        raise ValueError("Landlock grant overlaps raw Git metadata or source repository directory")
+    if is_dir:
+        grant_posix = PurePosixPath(resolved.as_posix())
+        for m_dev, m_root, m_point in mounts:
+            if m_point.is_relative_to(grant_posix) and _sb_paths_overlap(m_dev, m_root, store_sbs, is_dir=True):
+                raise ValueError("Landlock grant overlaps raw Git metadata or source repository directory")
+
+
+def _collect_store_isolation_sets(
+    store_dirs: tuple[Path, ...],
+    mounts: list[tuple[tuple[int, int], PurePosixPath, PurePosixPath]],
+) -> tuple[list[tuple[tuple[int, int], PurePosixPath]], set[tuple[int, int]], set[tuple[int, int]], set[int]]:
+    store_sbs: list[tuple[tuple[int, int], PurePosixPath]] = []
+    store_inodes: set[tuple[int, int]] = set()
+    store_ancestor_inodes: set[tuple[int, int]] = set()
+    store_devs: set[int] = set()
+    for store in store_dirs:
+        if (loc := _superblock_location(store, mounts)) is not None:
+            store_sbs.append(loc)
+        store_posix = PurePosixPath(store.as_posix())
+        for m_dev, m_root, m_point in mounts:
+            if m_point != store_posix and m_point.is_relative_to(store_posix):
+                store_sbs.append((m_dev, m_root))
+                with suppress(OSError):
+                    mst = Path(m_point.as_posix()).stat()
+                    store_inodes.add((mst.st_dev, mst.st_ino))
+                    store_devs.add(mst.st_dev)
+        with suppress(OSError):
+            st = store.stat()
+            store_inodes.add((st.st_dev, st.st_ino))
+            store_devs.add(st.st_dev)
+            for anc in (store, *store.parents):
+                with suppress(OSError):
+                    ast = anc.stat()
+                    store_ancestor_inodes.add((ast.st_dev, ast.st_ino))
+    return store_sbs, store_inodes, store_ancestor_inodes, store_devs
+
+
+def _scan_hardlink_entry(
+    entry: os.DirEntry[str],
+    sets: tuple[set[int], set[tuple[int, int]] | None, set[tuple[int, int]] | None],
+    walk: tuple[set[tuple[int, int]], list[Path], set[tuple[int, int]]],
+) -> None:
+    target_devs, match_inodes, store_dir_inodes = sets
+    visited, stack, found = walk
+    try:
+        st = entry.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise ValueError("Unable to verify hard-link isolation for Landlock grants") from error
+    key = (st.st_dev, st.st_ino)
+    if stat.S_ISDIR(st.st_mode):
+        if store_dir_inodes is not None and key in store_dir_inodes:
+            raise ValueError("Landlock grant overlaps raw Git metadata or source repository directory")
+        if key not in visited:
+            visited.add(key)
+            stack.append(Path(entry.path))
+        return
+    if stat.S_ISREG(st.st_mode) and st.st_nlink > 1 and st.st_dev in target_devs:
+        if match_inodes is not None and key in match_inodes:
+            raise ValueError(
+                "Landlock grant exposes a hard link to raw Git metadata or source repository directory"
+            )
+        found.add(key)
+
+
+def _walk_hardlink_inodes(
+    root: Path,
+    *,
+    target_devs: set[int],
+    match_inodes: set[tuple[int, int]] | None = None,
+    store_dir_inodes: set[tuple[int, int]] | None = None,
+) -> set[tuple[int, int]]:
+    found: set[tuple[int, int]] = set()
+    try:
+        root_st = root.lstat()
+    except OSError:
+        return found
+    if not stat.S_ISDIR(root_st.st_mode):
+        if stat.S_ISREG(root_st.st_mode) and root_st.st_nlink > 1 and root_st.st_dev in target_devs:
+            key = (root_st.st_dev, root_st.st_ino)
+            if match_inodes is not None and key in match_inodes:
+                raise ValueError("Landlock grant exposes a hard link to raw Git metadata or source repository directory")
+            found.add(key)
+        return found
+    visited: set[tuple[int, int]] = {(root_st.st_dev, root_st.st_ino)}
+    stack: list[Path] = [root]
+    sets = (target_devs, match_inodes, store_dir_inodes)
+    walk = (visited, stack, found)
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                entries = list(it)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise ValueError("Unable to verify hard-link isolation for Landlock grants") from error
+        for entry in entries:
+            _scan_hardlink_entry(entry, sets, walk)
+    return found
+
+
+def _check_hardlink_overlap(
+    store_dirs: tuple[Path, ...],
+    resolved_grants: list[tuple[Path, bool]],
+    *,
+    store_devs: set[int],
+    store_inodes: set[tuple[int, int]],
+    skip_hardlink_walk: frozenset[Path],
+) -> None:
+    if not store_devs:
+        return
+    grant_hardlinks: set[tuple[int, int]] = set()
+    for resolved, is_dir in resolved_grants:
+        if is_dir and resolved in skip_hardlink_walk:
+            continue
+        grant_hardlinks.update(
+            _walk_hardlink_inodes(resolved, target_devs=store_devs, store_dir_inodes=store_inodes),
+        )
+    if not grant_hardlinks:
+        return
+    for store in store_dirs:
+        _walk_hardlink_inodes(store, target_devs=store_devs, match_inodes=grant_hardlinks)
+
+
+def _check_grant_inode_overlap(
+    resolved: Path,
+    *,
+    is_dir: bool,
+    store_inodes: set[tuple[int, int]],
+    store_ancestor_inodes: set[tuple[int, int]],
+) -> None:
+    with suppress(OSError):
+        gst = resolved.stat()
+        if is_dir and (gst.st_dev, gst.st_ino) in store_ancestor_inodes:
+            raise ValueError("Landlock grant overlaps raw Git metadata or source repository directory")
+    for anc in (resolved, *resolved.parents):
+        with suppress(OSError):
+            ast = anc.stat()
+            if (ast.st_dev, ast.st_ino) in store_inodes:
+                raise ValueError("Landlock grant overlaps raw Git metadata or source repository directory")
+
+
+def _check_landlock_excludes_git_store(
+    store_dirs: tuple[Path, ...],
+    grants: list[Path | str],
+    *,
+    skip_hardlink_walk: frozenset[Path] = frozenset(),
+) -> None:
+    mounts = _read_mountinfo()
+    store_sbs, store_inodes, store_ancestor_inodes, store_devs = _collect_store_isolation_sets(store_dirs, mounts)
+    resolved_grants: list[tuple[Path, bool]] = []
+    for raw_grant in grants:
+        grant = Path(raw_grant)
+        if not grant.exists():
+            continue
+        resolved = grant.resolve()
+        is_dir = resolved.is_dir()
+        if any(
+            resolved == store or resolved.is_relative_to(store) or (is_dir and store.is_relative_to(resolved))
+            for store in store_dirs
+        ):
+            raise ValueError("Landlock grant overlaps raw Git metadata or source repository directory")
+        _check_mountinfo_overlap(resolved, is_dir=is_dir, mounts=mounts, store_sbs=store_sbs)
+        _check_grant_inode_overlap(
+            resolved, is_dir=is_dir, store_inodes=store_inodes, store_ancestor_inodes=store_ancestor_inodes,
+        )
+        resolved_grants.append((resolved, is_dir))
+    _check_hardlink_overlap(
+        store_dirs,
+        resolved_grants,
+        store_devs=store_devs,
+        store_inodes=store_inodes,
+        skip_hardlink_walk=skip_hardlink_walk,
+    )
+
+
+_IMMUTABLE_OS_ROOTS = ("/usr", "/bin", "/lib", "/lib64", "/etc", "/proc", "/dev")
+
+
+def _root_owned_os_roots() -> frozenset[Path]:
+    roots: set[Path] = set()
+    for raw in _IMMUTABLE_OS_ROOTS:
+        path = Path(raw)
+        with suppress(OSError):
+            resolved = path.resolve(strict=True)
+            st = resolved.stat()
+            if st.st_uid == 0 and (st.st_mode & 0o022) == 0:
+                roots.add(resolved)
+    return frozenset(roots)
+
+
+def _task_mcp_landlock(
+    request: Invocation, runtime: Path, home: Path, readonly: list[Path], rollback: ExitStack,
+) -> tuple[landlock.LandlockPolicy, GitObjectProxyServer | None]:
+    files, audit, budgets, proxy, protected_repo_dirs = _register_task_mcp(
+        home, request.task_mcp, runtime / "tmp", proxy_dir=runtime,
+    )
+    if proxy is not None:
+        rollback.callback(proxy.close)
     # The runs directory also holds other invocations. Grant only the new receipt inode.
     _write_exclusive_text(audit, "")
     rollback.callback(audit.unlink, missing_ok=True)
@@ -672,11 +1020,24 @@ def _task_mcp_landlock(request: Invocation, runtime: Path, home: Path, readonly:
         directory.mkdir(mode=0o700)
     system = ("/usr", "/bin", "/lib", "/lib64", "/etc", "/proc", "/dev/random", "/dev/urandom",
               "/dev/tty", "/dev/zero", "/dev/full", sys.prefix, sys.base_prefix)
-    return landlock.build_policy(
+    readonly_grants: list[Path] = [*readonly, home, *files, *(Path(path) for path in system if Path(path).exists())]
+    writable_grants: list[Path | str] = [*mutable, *budgets, audit, "/dev/null"]
+    policy = landlock.build_policy(
         "landlock-workspace", workspace=runtime, include_system_defaults=False,
-        extra_readonly_paths=[*readonly, home, *files, *(Path(path) for path in system if Path(path).exists())],
-        extra_writable_paths=[*mutable, *budgets, audit, "/dev/null"],
+        extra_readonly_paths=readonly_grants,
+        extra_writable_paths=writable_grants,
     )
+    if protected_repo_dirs:
+        effective_grants: list[Path | str] = [
+            *([policy.workspace] if policy.workspace is not None else ()),
+            *policy.readonly_paths,
+            *policy.writable_paths,
+        ]
+        # Never exempt user-owned environments (such as sys.prefix virtualenvs) from hard-link walks.
+        _check_landlock_excludes_git_store(
+            protected_repo_dirs, effective_grants, skip_hardlink_walk=_root_owned_os_roots(),
+        )
+    return policy, proxy
 
 
 def _check_scratch_location(scratch: Path, protocol: Path, *, cwd: Path | None = None) -> None:
@@ -1086,7 +1447,7 @@ class AntigravityBackend(HeadlessCliBackend):
             _stage_isolated_agy_home(home, request.task_tools)
             readonly = [cwd, executable]
             cli = home / ".gemini/antigravity-cli"
-            policy = _task_mcp_landlock(request, runtime, home, readonly, rollback)
+            policy, proxy = _task_mcp_landlock(request, runtime, home, readonly, rollback)
             argv.extend(("--log-file", str(tmp / "cli.log")))
             _check_isolated_path_boundaries(cwd, protocol, policy.writable_paths)
             policy_text = json.dumps(policy.to_dict(), indent=2, sort_keys=True) + "\n"
@@ -1097,6 +1458,8 @@ class AntigravityBackend(HeadlessCliBackend):
             # Publish the original cleanup locator before copying credentials.
             _stage_isolated_auth(cli)
             self._readonly_scratches[protocol] = scratch
+            if proxy is not None:
+                _register_git_proxy(protocol, proxy)
             rollback.pop_all()
         return [
             sys.executable, "-I", str(Path(landlock.__file__).resolve()), "--policy-json", str(policy_file), "--",
@@ -1215,13 +1578,16 @@ class AntigravityBackend(HeadlessCliBackend):
         if request.mode not in ("task-mcp", "workspace-task-mcp"):
             return
         protocol_root = request.protocol.resolve()
-        tracked = self._readonly_scratches.pop(protocol_root, None)
-        if tracked is not None:
-            _remove_readonly_scratch_dir(tracked, protocol_root, request.cwd)
-        if request.mode == "task-mcp":
-            _cleanup_readonly_scratch(request)
-        else:
-            _cleanup_workspace_scratch(request)
+        try:
+            _close_git_proxy(protocol_root)
+        finally:
+            tracked = self._readonly_scratches.pop(protocol_root, None)
+            if tracked is not None:
+                _remove_readonly_scratch_dir(tracked, protocol_root, request.cwd)
+            if request.mode == "task-mcp":
+                _cleanup_readonly_scratch(request)
+            else:
+                _cleanup_workspace_scratch(request)
 
     @classmethod
     def _terminal(cls, output: Path, request: Invocation) -> dict:
