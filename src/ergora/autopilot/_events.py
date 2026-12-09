@@ -147,16 +147,40 @@ def _extract_seq_from_tail(tail: bytes, *, offset: int) -> int:
     return len(lines) if offset == 0 else 0
 
 
-def _peek_last_seq(path: Path) -> int:
+def _repair_torn_event_tail_fd(fd: int) -> int | None:
+    """Repair an unterminated trailing line: preserve a complete sequential event or truncate a torn fragment."""
+    action, pos = _inspect_torn_event_tail(fd)
+    if action == "complete_missing_newline":
+        os.lseek(fd, pos, os.SEEK_SET)
+        written = os.write(fd, b"\n")
+        if written != 1:
+            raise OSError("Short write terminating Autopilot event log")
+        os.fsync(fd)
+        return pos + 1
+    if action == "truncate":
+        os.ftruncate(fd, pos)
+        os.fsync(fd)
+        return pos
+    return None
+
+
+def _peek_last_seq(path: Path, *, recover_torn_tail: bool = False) -> int:
     if not path.exists() and not path.is_symlink():
         return 0
-    fd = _open_event_file(path)
+    fd = _open_event_file(path, writable=recover_torn_tail)
     try:
         size = os.fstat(fd).st_size
         if size <= 0:
             return 0
         offset = max(0, size - _TAIL_SCAN_BYTES)
         tail = _read_fd_tail(fd, offset)
+        if recover_torn_tail and tail and not tail.endswith(b"\n"):
+            repaired_size = _repair_torn_event_tail_fd(fd)
+            if repaired_size is not None:
+                if repaired_size <= 0:
+                    return 0
+                offset = max(0, repaired_size - _TAIL_SCAN_BYTES)
+                tail = _read_fd_tail(fd, offset)
         seq = _extract_seq_from_tail(tail, offset=offset)
         if seq > 0:
             return seq
@@ -170,6 +194,70 @@ def _read_last_event_byte(fd: int, size: int) -> bytes:
         return os.pread(fd, 1, size - 1)
     os.lseek(fd, -1, os.SEEK_END)
     return os.read(fd, 1)
+
+
+def _inspect_torn_event_tail(fd: int) -> tuple[str, int]:
+    """Classify an unterminated trailing line without discarding a complete sequential event."""
+    os.lseek(fd, 0, os.SEEK_SET)
+    valid_end = 0
+    offset = 0
+    last_seq = 0
+    with os.fdopen(os.dup(fd), "rb", buffering=65_536) as stream:
+        for raw_line in _iter_bounded_lines(stream):
+            if raw_line is None:
+                return "none", 0
+            if raw_line.endswith(b"\n"):
+                parsed = _parse_event_line(raw_line)
+                if parsed is None:
+                    return "none", 0
+                seq = parsed.get("seq")
+                if type(seq) is int and seq > last_seq:
+                    last_seq = seq
+                offset += len(raw_line)
+                valid_end = offset
+                continue
+            if b"\n" in raw_line:
+                return "none", 0
+            # Unterminated final line: preserve it if it parses cleanly as the exact next sequential event.
+            trailing = _parse_event_line(raw_line + b"\n")
+            if (
+                trailing is not None
+                and type(trailing.get("seq")) is int
+                and trailing["seq"] == last_seq + 1
+                and isinstance(trailing.get("details"), dict)
+            ):
+                return "complete_missing_newline", offset + len(raw_line)
+            return "truncate", valid_end
+    return "truncate", valid_end
+
+
+def _recover_torn_event_tail(path: Path) -> None:
+    """Repair an unterminated trailing line by completing a valid event or truncating a torn fragment."""
+    if not path.exists() and not path.is_symlink():
+        return
+    if is_link(path):
+        raise ValueError("Refusing symlink Autopilot event log")
+    flags = (
+        os.O_RDWR
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise ValueError("Refusing symlink Autopilot event log") from error
+        raise
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
+            raise ValueError("Autopilot event log must be a regular file")
+        if opened.st_size <= 0 or _read_last_event_byte(fd, opened.st_size) == b"\n":
+            return
+        _repair_torn_event_tail_fd(fd)
+    finally:
+        os.close(fd)
 
 
 def _write_event_line(path: Path, line: bytes) -> None:
@@ -259,6 +347,119 @@ def leaf_resource_meter(run: dict, path: str) -> dict[str, int | None]:
     return kernel.resource_meter(elapsed, size, limit, node["completed_round"])
 
 
+def _existing_keyed_event(
+    path: Path, run_id: str, event_type: str, field: str, value: str,
+) -> dict[str, Any] | None:
+    if not path.exists() and not path.is_symlink():
+        return None
+    with _open_event_stream(path, writable=True) as stream:
+        for row in _stream_events(stream):
+            if (
+                row.get("run_id", run_id) == run_id
+                and row.get("event") == event_type
+                and row.get(field) == value
+            ):
+                os.fsync(stream.fileno())
+                return row
+    return None
+
+
+def _existing_leaf_completed_event(
+    path: Path, run_id: str, agent_run_id: str,
+) -> dict[str, Any] | None:
+    if not path.exists() and not path.is_symlink():
+        return None
+    with _open_event_stream(path, writable=True) as stream:
+        for row in _stream_events(stream):
+            details = row.get("details")
+            if (
+                row.get("run_id", run_id) == run_id
+                and row.get("event") == "leaf_completed"
+                and isinstance(details, dict)
+                and details.get("agent_run_id") == agent_run_id
+            ):
+                os.fsync(stream.fileno())
+                return row
+    return None
+
+
+def append_leaf_completed_event(
+    run_dir: Path,
+    details: dict[str, Any],
+    *,
+    on_event: EventCallback | None = None,
+) -> dict[str, Any]:
+    """Append a leaf_completed event idempotently keyed by agent_run_id across live/cold crashes."""
+    agent_run_id = details.get("agent_run_id")
+    if not isinstance(agent_run_id, str) or not agent_run_id:
+        return append_event(run_dir, "leaf_completed", details, on_event=on_event)
+    path = _events_path(run_dir)
+    with file_lock(_events_lock_path(run_dir)):
+        _recover_torn_event_tail(path)
+        existing = _existing_leaf_completed_event(path, run_dir.name, agent_run_id)
+        if existing is not None:
+            return existing
+        entry = _write_sequenced_event(run_dir, "leaf_completed", details, durable=True)
+    if on_event is not None:
+        with suppress(Exception):
+            on_event(entry)
+    return entry
+
+
+def _write_sequenced_event(
+    run_dir: Path,
+    event_type: str,
+    details: dict[str, Any],
+    *,
+    extra_fields: dict[str, Any] | None = None,
+    durable: bool = False,
+) -> dict[str, Any]:
+    path = _events_path(run_dir)
+    next_seq = _peek_last_seq(path, recover_torn_tail=not durable) + 1
+    entry: dict[str, Any] = {
+        "seq": next_seq,
+        "timestamp": now(),
+        "event": event_type,
+        "details": details,
+    }
+    if RUN_ID_RE.fullmatch(run_dir.name) is not None:
+        entry["run_id"] = run_dir.name
+    if extra_fields:
+        entry.update(extra_fields)
+    bounded_entry, line = _encode_bounded_event(entry)
+    _write_event_line(path, line)
+    if durable:
+        fsync_directory(run_dir)
+    return bounded_entry
+
+
+def append_retry_event(
+    run_dir: Path,
+    details: dict[str, Any],
+    *,
+    retry_id: str,
+    on_event: EventCallback | None = None,
+) -> dict[str, Any]:
+    """Append a failed_leaves_retried event idempotently by retry_id without touching decision_id."""
+    path = _events_path(run_dir)
+    with file_lock(_events_lock_path(run_dir)):
+        _recover_torn_event_tail(path)
+        existing = _existing_keyed_event(path, run_dir.name, "failed_leaves_retried", "retry_id", retry_id)
+        if existing is not None:
+            return existing
+        bounded_entry = _write_sequenced_event(
+            run_dir,
+            "failed_leaves_retried",
+            details,
+            extra_fields={"retry_id": retry_id},
+            durable=True,
+        )
+    if on_event is not None:
+        with suppress(Exception):
+            on_event(bounded_entry)
+    return bounded_entry
+
+
 def append_event(
     run_dir: Path,
     event_type: str,
@@ -271,24 +472,22 @@ def append_event(
     path = _events_path(run_dir)
     with file_lock(_events_lock_path(run_dir)):
         if decision_slot is not None:
+            _recover_torn_event_tail(path)
             existing = _existing_decision_event(path, run_dir.name, decision_slot)
             if existing is not None:
                 return existing
-        next_seq = _peek_last_seq(path) + 1
-        entry: dict[str, Any] = {
-            "seq": next_seq,
-            "timestamp": now(),
-            "event": event_type,
-            "details": details,
-        }
-        if RUN_ID_RE.fullmatch(run_dir.name) is not None:
-            entry["run_id"] = run_dir.name
-        if decision_slot is not None:
-            entry["decision_id"], entry["event_slot"] = decision_slot
-        bounded_entry, line = _encode_bounded_event(entry)
-        _write_event_line(path, line)
-        if decision_slot is not None:
-            fsync_directory(run_dir)
+        extra = (
+            {"decision_id": decision_slot[0], "event_slot": decision_slot[1]}
+            if decision_slot is not None
+            else None
+        )
+        bounded_entry = _write_sequenced_event(
+            run_dir,
+            event_type,
+            details,
+            extra_fields=extra,
+            durable=decision_slot is not None,
+        )
     if on_event is not None:
         with suppress(Exception):
             on_event(bounded_entry)

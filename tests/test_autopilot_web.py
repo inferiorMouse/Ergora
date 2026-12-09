@@ -1928,16 +1928,16 @@ def _assert_torn_event_log_recovery(tmp_path: Path) -> None:
     first = _events.append_event(run_dir, "first", {})
     assert first["seq"] == 1
     torn_line = b'{"seq": 2, "type": "torn'
+    clean_prefix = events_path.read_bytes()
     with events_path.open("ab") as stream:
         stream.write(torn_line)
-    original_bytes = events_path.read_bytes()
 
     second = _events.append_event(run_dir, "second", {})
     assert second["seq"] == 2
     assert _events.read_run_events(run_dir, after_seq=1)["events"] == [second]
     assert _events.read_run_events(run_dir)["events"] == [first, second]
     assert _events.read_recent_events(run_dir, limit=10) == [first, second]
-    assert events_path.read_bytes() == original_bytes + b"\n" + canonical_json_bytes(second) + b"\n"
+    assert events_path.read_bytes() == clean_prefix + canonical_json_bytes(second) + b"\n"
 
     third = _events.append_event(run_dir, "third", {})
     assert third["seq"] == 3

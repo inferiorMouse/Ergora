@@ -475,7 +475,20 @@ def _verify_evidence_trust_for_handoff(
     return recomputed_trust
 
 
-def _verify_run_acceptance(run: dict[str, Any], safe_run_id: str) -> _VerifiedRunAcceptance:
+def _verify_acceptance_command_for_handoff(
+    run_dir: Path, run: dict[str, Any], report: dict[str, Any], safe_run_id: str,
+) -> bool:
+    del report
+    return _store.verify_completed_acceptance_command(run_dir, run, safe_run_id=safe_run_id)
+
+
+def _verify_run_acceptance(
+    run_dir: Path,
+    run: dict[str, Any],
+    safe_run_id: str,
+    *,
+    verify_acceptance_command: bool = True,
+) -> _VerifiedRunAcceptance:
     if not _is_exact_int(run.get("schema_version")) or run["schema_version"] != 1:
         raise ValueError(f"Autopilot run {safe_run_id} has unsupported schema_version")
     run_round = run.get("round")
@@ -521,10 +534,16 @@ def _verify_run_acceptance(run: dict[str, Any], safe_run_id: str) -> _VerifiedRu
         and item["round"] == run_round
         for item in decisions
     )
+    acc_passed = (
+        _verify_acceptance_command_for_handoff(run_dir, run, report, safe_run_id)
+        if verify_acceptance_command
+        else True
+    )
     checkpoints = run.get("checkpoints")
     final_gate = checkpoints.get(profiles.FINAL_ACCEPT_GATE) if isinstance(checkpoints, dict) else None
     final_mode = final_gate.get("mode") if isinstance(final_gate, dict) else None
-    auto_accepted = report.get("all_reviews_approved") is True and final_mode == "auto"
+    # Execution handoff requires human final acceptance or independent reviewer approval (blocks 0-reviewer auto runs).
+    auto_accepted = report.get("all_reviews_approved") is True and final_mode == "auto" and acc_passed
     if not (human_accepted or auto_accepted):
         raise ValueError(
             f"Autopilot run {safe_run_id} lacks verified final acceptance approval or auto-acceptance eligibility"
@@ -819,6 +838,8 @@ def _verify_manifest_leaf_binding(
             or leaf.get("short_path") != leaf_path.removeprefix("root/")
         ):
             raise ValueError(f"Autopilot run {run_id} leaf {leaf_path} differs from frozen manifest instance")
+        if inst.get("kind") == "agent":
+            _store.validate_manifest_leaf_permissions(leaf, inst, run_id)
         if inst.get("role") == "reviewer":
             _store.frozen_review_requirement(leaf, inst, run_id)
     node_set = set(expected_nodes)
@@ -830,14 +851,6 @@ def _verify_manifest_leaf_binding(
     return expected_nodes
 
 
-def _historical_review_report(leaves: list[dict[str, Any]], rows: Any) -> bool:
-    return (
-        isinstance(rows, list)
-        and all(isinstance(row, dict) and "review_requirement" not in row for row in rows)
-        and all("review_requirement" not in leaf for leaf in leaves if leaf["role"] == "reviewer")
-    )
-
-
 def _verify_reviewer_verdicts(
     run_id: str,
     report: dict[str, Any],
@@ -846,29 +859,9 @@ def _verify_reviewer_verdicts(
     *,
     leaves: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], ...]:
-    manifest_reviewers = {path for path, inst in manifest_agents.items() if inst.get("role") == "reviewer"}
-    reviewer_receipts = [receipt for receipt in receipts if receipt["role"] == "reviewer"]
-    if manifest_reviewers and not reviewer_receipts:
-        raise ValueError(f"Autopilot run {run_id} has zero verified reviewer receipts for frozen manifest")
-    if {receipt["node"] for receipt in reviewer_receipts} != manifest_reviewers:
-        raise ValueError(f"Autopilot run {run_id} verified reviewer receipts do not match frozen manifest reviewers")
-    expected_reviews = tuple(_receipts.review_row(item, manifest_agents[item["node"]]) for item in reviewer_receipts)
-    recorded_reviews = report.get("review_verdicts")
-    expected_report_rows = list(expected_reviews)
-    if _historical_review_report(leaves or [], recorded_reviews):
-        # The original report counted all reviewers. Verify that claim separately from current eligibility.
-        expected_report_rows = [{"node": row["node"], "verdict": row["verdict"]} for row in expected_reviews]
-    expected_all_approved = _checkpoints.reviews_approved(expected_report_rows)
-    recorded_all_approved = report.get("all_reviews_approved")
-    # Historical reports could claim approval even for an empty verified reviewer set.
-    if type(recorded_all_approved) is not bool or (expected_reviews and recorded_all_approved is not expected_all_approved):
-        raise ValueError(
-            f"Autopilot run {run_id} acceptance_report.all_reviews_approved contradicts verified leaf verdicts"
-        )
-    if recorded_reviews != expected_report_rows:
-        raise ValueError(
-            f"Autopilot run {run_id} acceptance_report.review_verdicts contradicts verified leaf verdicts"
-        )
+    expected_reviews, _ = _store.verify_report_reviewer_verdicts(
+        run_id, report, manifest_agents, receipts, leaves=leaves,
+    )
     return expected_reviews
 
 
@@ -994,7 +987,7 @@ def _verify_live_run_for_handoff(
 ) -> tuple[_VerifiedRunAcceptance, list[dict[str, Any]], str]:
     run_dir = _run_dir(state, safe_run_id)
     _store.external_context(run_dir, run["initial_context"], verify=True)
-    acceptance = _verify_run_acceptance(run, safe_run_id)
+    acceptance = _verify_run_acceptance(run_dir, run, safe_run_id, verify_acceptance_command=False)
     owner_head = _owner_receipts.confirm_acceptance(run_dir, run)
     if owner_head is not None and acceptance.acceptance_source != "human_final_accept":
         raise ValueError("An owner-backed handoff requires human final acceptance")
@@ -1004,6 +997,13 @@ def _verify_live_run_for_handoff(
     _checkpoints.verify_benchmark_history(state, run_dir, run)
     verified_receipts = _verify_all_leaf_receipts(state, run, acceptance, manifest_agents, skipped)
     _store.verify_admitted_agent_membership(run_dir, run, run["leaves"], complete=True)
+    _store.verify_completed_final_decision(
+        run_dir,
+        run,
+        leaves=run["leaves"],
+        verified_receipts=verified_receipts,
+        leaf_specs=manifest_agents,
+    )
     return acceptance, verified_receipts, canonical_sha256(verified_receipts)
 
 

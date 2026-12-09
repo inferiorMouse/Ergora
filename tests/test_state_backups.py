@@ -196,15 +196,15 @@ def test_inconsistent_source_snapshot_is_not_published_as_a_valid_backup(archive
 
 def test_detected_source_file_mutation_aborts_the_offline_snapshot(archive_state, tmp_path, monkeypatch):
     state, _, raw = archive_state
-    original = backups.shutil.copy2
+    original = backups._copy_regular_verified
 
-    def change_source(source, target, *args, **kwargs):
-        result = original(source, target, *args, **kwargs)
-        if Path(source) == raw:
+    def change_source(root, relative_name, target, expected_details):
+        result = original(root, relative_name, target, expected_details)
+        if root / relative_name == raw:
             raw.write_bytes(b"source writer was still active")
         return result
 
-    monkeypatch.setattr(backups.shutil, "copy2", change_source)
+    monkeypatch.setattr(backups, "_copy_regular_verified", change_source)
     with pytest.raises(ValueError, match="State files changed"):
         backups.create(state.root, tmp_path / "backup", offline=True)
     assert not (tmp_path / "backup").exists()
@@ -215,13 +215,13 @@ def test_failed_restore_staging_keeps_the_archive_and_does_not_create_home(archi
     target = tmp_path / "backup"
     created = backups.create(state.root, target, offline=True)
     state.root.rename(tmp_path / "original-kept")
-    original = backups.shutil.copytree
+    original = backups._copy_regular_verified
 
-    def fail_copy(source, destination, *args, **kwargs):
-        original(source, destination, *args, **kwargs)
+    def fail_copy(root, relative_name, target_path, expected_details):
+        original(root, relative_name, target_path, expected_details)
         raise OSError("injected restore copy failure")
 
-    monkeypatch.setattr(backups.shutil, "copytree", fail_copy)
+    monkeypatch.setattr(backups, "_copy_regular_verified", fail_copy)
     with pytest.raises(OSError, match="injected restore copy failure"):
         backups.restore(state.root, target, offline=True)
     assert not state.root.exists()
@@ -250,13 +250,13 @@ def test_offline_original_home_and_non_overwrite_are_enforced(archive_state, tmp
 
 def test_copy_failure_preserves_source_and_does_not_publish_a_partial_backup(archive_state, tmp_path, monkeypatch):
     state, skill, _ = archive_state
-    original = backups.shutil.copy2
+    original = backups._copy_regular_verified
 
-    def fail_copy(source, target, *args, **kwargs):
-        original(source, target, *args, **kwargs)
+    def fail_copy(root, relative_name, target, expected_details):
+        original(root, relative_name, target, expected_details)
         raise OSError("injected copy failure")
 
-    monkeypatch.setattr(backups.shutil, "copy2", fail_copy)
+    monkeypatch.setattr(backups, "_copy_regular_verified", fail_copy)
     with pytest.raises(OSError, match="injected copy failure"):
         backups.create(state.root, tmp_path / "backup", offline=True)
     assert not (tmp_path / "backup").exists()

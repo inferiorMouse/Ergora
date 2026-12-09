@@ -120,7 +120,7 @@ def test_unrelated_agent_revision_does_not_retarget_or_block_the_same_candidate(
     assert sent['status'] == 'acknowledged' and sent['intent'] == candidate.prepared['intent']
 
 
-def test_revision_change_while_post_pending_preserves_unknown_and_never_resends(candidate):
+def test_revision_change_while_post_pending_records_verified_receipt_and_never_resends(candidate):
     original = candidate.on_write
 
     def revision_during_post():
@@ -129,13 +129,13 @@ def test_revision_change_while_post_pending_preserves_unknown_and_never_resends(
                       {'tool': 'codex', 'model': 'concurrent-revision', 'sandbox': 'read-only'}, candidate.revision)
 
     candidate.on_write = revision_during_post
-    with pytest.raises(ValueError, match='revision changed'):
-        issue_writebacks.send(candidate.state, 'demo', candidate.digest, candidate.revision, confirm=True)
-    unknown = issue_writebacks.status(candidate.state, 'demo', candidate.digest)
-    assert unknown['status'] == 'unknown' and unknown['result'] is None and len(candidate.notes) == 1
+    acknowledged = issue_writebacks.send(candidate.state, 'demo', candidate.digest, candidate.revision, confirm=True)
+    assert acknowledged['status'] == 'acknowledged'
+    assert acknowledged['result'] is not None and len(candidate.notes) == 1
+    assert issue_writebacks.status(candidate.state, 'demo', candidate.digest) == acknowledged
     calls = len(candidate.calls)
     assert issue_writebacks.send(State(candidate.state.root), 'demo', candidate.digest,
-                                candidate.revision + 1, confirm=True) == unknown
+                                candidate.revision + 1, confirm=True) == acknowledged
     assert len(candidate.calls) == calls
 
 

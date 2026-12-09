@@ -6,12 +6,18 @@ import json
 import os
 import re
 import stat
-import tempfile
+import sys
 import zipfile
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from ergora._paths import DATA_ROOT
+from ergora.storage.assets import (
+    WindowsReparsePointError,
+    make_publish_temp_name,
+    open_windows_nofollow_fd,
+    publish_exclusive_file,
+)
 
 WIRE_LIMIT = 4 * 1_048_576
 
@@ -141,8 +147,15 @@ def create(index: dict, read_artifact: Callable[[dict], bytes], destination: Pat
     destination = destination.expanduser().absolute()
     if destination.exists() or destination.is_symlink():
         raise ValueError('Choose a new handoff file; existing destinations are not replaced')
-    descriptor, name = tempfile.mkstemp(prefix='.ergora-handoff-', dir=destination.parent)
-    temporary = Path(name)
+    temporary = destination.parent / make_publish_temp_name(destination.name)
+    open_flags = (
+        os.O_RDWR
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, 'O_NOFOLLOW', 0)
+        | getattr(os, 'O_BINARY', 0)
+    )
+    descriptor = os.open(temporary, open_flags, 0o600)
     try:
         blobs, total = {}, 0
         with os.fdopen(descriptor, 'w+b') as stream:
@@ -168,7 +181,7 @@ def create(index: dict, read_artifact: Callable[[dict], bytes], destination: Pat
             os.fsync(stream.fileno())
             stream.seek(0)
             digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-        os.link(temporary, destination)
+        publish_exclusive_file(temporary, destination)
         return {'schema_version': 1, 'status': 'exported', 'path': str(destination), 'sha256': digest,
                 'manifest_sha256': hashlib.sha256(encoded).hexdigest(), 'artifacts': len(blobs),
                 'artifact_bytes': total, 'project': index['project'], 'task_id': index['task_id'],
@@ -187,9 +200,24 @@ def _verified_packet(path: Path, sha256: str | None) -> tuple[bytes, dict, dict]
     details = path.lstat()
     if (not stat.S_ISREG(details.st_mode) or getattr(details, 'st_file_attributes', 0) & 0x400):
         raise ValueError('Handoff packet must be a regular file, without links or reparse points')
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+    if sys.platform == 'win32':
+        try:
+            descriptor = open_windows_nofollow_fd(path, share_write=True)
+        except WindowsReparsePointError as error:
+            raise ValueError('Handoff packet must be a regular file, without links or reparse points') from error
+    else:
+        descriptor = os.open(
+            path,
+            os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0),
+        )
     with os.fdopen(descriptor, 'rb') as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        opened = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or not details.st_ino
+            or not opened.st_ino
+            or not os.path.samestat(details, opened)
+        ):
             raise ValueError('Handoff packet must be a regular file')
         raw = stream.read(PACKET_LIMIT + 1)
     if len(raw) > PACKET_LIMIT:

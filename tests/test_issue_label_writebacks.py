@@ -119,7 +119,7 @@ def test_parallel_confirmations_share_one_original_attempt(labelled):
     assert len(labelled.label_mutations) == 1
 
 
-def test_revision_change_after_mutation_leaves_unknown_and_keeps_both_action_records(labelled, tmp_path):
+def test_revision_change_after_mutation_records_verified_receipt_and_keeps_both_action_records(labelled, tmp_path):
     original = labelled.on_write
 
     def write():
@@ -128,10 +128,10 @@ def test_revision_change_after_mutation_leaves_unknown_and_keeps_both_action_rec
                       {'tool': 'codex', 'model': 'concurrent-revision', 'sandbox': 'read-only'}, labelled.revision)
 
     labelled.on_write = write
-    with pytest.raises(ValueError, match='revision changed'):
-        issue_writebacks.send(labelled.state, 'demo', labelled.digest, labelled.revision, confirm=True)
+    acknowledged = issue_writebacks.send(labelled.state, 'demo', labelled.digest, labelled.revision, confirm=True)
+    assert acknowledged['status'] == 'acknowledged' and acknowledged['result'] is not None
     before = issue_writebacks.status(labelled.state, 'demo', labelled.digest)
-    assert before['status'] == 'unknown'
+    assert before == acknowledged
     issue_writebacks.send(State(labelled.state.root), 'demo', labelled.digest, labelled.revision + 1, confirm=True)
     assert len(labelled.label_mutations) == 1
     comment = issue_writebacks.status(labelled.state, 'demo', labelled.comment_digest)

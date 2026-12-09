@@ -358,3 +358,491 @@ def test_enforce_rejects_symlinks_and_missing_directly_constructed_workspace(tmp
     )
     with pytest.raises(ValueError, match="must be present in writable_paths"):
         landlock.apply_landlock(unlisted)
+
+
+def test_acceptance_policy_minimal_roots_isolated_python_and_abi4_tcp_restriction(tmp_path):
+    """Acceptance Landlock policy uses minimal RO roots, isolated -I launcher, --chdir, and ABI v4 TCP deny."""
+    scratch = tmp_path / "scratch"
+    checkout = tmp_path / "checkout"
+    scratch.mkdir()
+    checkout.mkdir()
+
+    policy = landlock.build_acceptance_policy(scratch, extra_readonly_paths=(checkout,))
+    assert policy.min_abi == 4
+    assert policy.restrict_tcp_network is True
+    assert policy.network_isolated is False
+    assert scratch.resolve() in policy.writable_paths
+    assert checkout.resolve() in policy.readonly_paths
+    for sensitive in (Path("/etc"), Path("/run"), Path("/sys"), Path.home()):
+        assert sensitive not in policy.readonly_paths
+        assert sensitive not in policy.writable_paths
+    assert landlock.LandlockPolicy.from_dict(policy.to_dict()) == policy
+
+    policy_file = scratch / ".policy.json"
+    policy_file.write_text(json.dumps(policy.to_dict()), encoding="utf-8")
+    wrapped = landlock.wrap_command(
+        [sys.executable, "-c", "print('ok')"],
+        policy,
+        policy_file=policy_file,
+        chdir=checkout,
+        isolated_python=True,
+        start_gate_stdin=True,
+    )
+    assert wrapped[1:4] == ["-I", "-S", str(Path(landlock.__file__).resolve())]
+    assert "--chdir" in wrapped and "--start-gate-stdin" in wrapped
+
+    if sys.platform != "linux":
+        return
+    probe = landlock.probe_landlock()
+    if not probe.supported:
+        return
+    if (probe.abi_version or 0) < 4:
+        with pytest.raises(RuntimeError, match="ABI >= 4"):
+            landlock.apply_landlock(policy)
+        # Plant malicious ergora.py inside checkout: python -I + cwd=scratch + --chdir checkout MUST NOT import it!
+        (checkout / "ergora.py").write_text("raise RuntimeError('SHADOWED_BY_CANDIDATE')\n", encoding="utf-8")
+        abi_policy = landlock.build_acceptance_policy(
+            scratch,
+            extra_readonly_paths=(checkout, *landlock.executable_readonly_roots(sys.executable)),
+            min_abi=int(probe.abi_version or 1),
+            restrict_tcp_network=False,
+        )
+        abi_file = scratch / ".abi-policy.json"
+        abi_file.write_text(json.dumps(abi_policy.to_dict()), encoding="utf-8")
+        cmd = landlock.wrap_command(
+            [sys.executable, "-c", "import os; print(os.getcwd())"],
+            abi_policy,
+            policy_file=abi_file,
+            chdir=checkout,
+            isolated_python=True,
+            start_gate_stdin=True,
+        )
+        proc = subprocess.run(cmd, cwd=str(scratch), input="G", capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, proc.stderr
+        assert Path(proc.stdout.strip()).resolve() == checkout.resolve()
+        return
+
+    # On Linux ABI >= 4 (e.g. Hosted Linux CI), verify real kernel Landlock TCP bind AND connect restriction!
+    import socket as _socket
+
+    (checkout / "ergora.py").write_text("raise RuntimeError('SHADOWED_BY_CANDIDATE')\n", encoding="utf-8")
+    abi4_policy = landlock.build_acceptance_policy(
+        scratch,
+        extra_readonly_paths=(checkout, *landlock.executable_readonly_roots(sys.executable)),
+        min_abi=4,
+        restrict_tcp_network=True,
+    )
+    abi4_file = scratch / ".abi4-policy.json"
+    abi4_file.write_text(json.dumps(abi4_policy.to_dict()), encoding="utf-8")
+    with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        srv_port = srv.getsockname()[1]
+        tcp_check = (
+            "import os, socket\n"
+            "assert os.getcwd() != ''\n"
+            "s1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+            "try:\n"
+            "    s1.bind(('127.0.0.1', 0))\n"
+            "    raise SystemExit(2)\n"
+            "except PermissionError:\n"
+            "    print('TCP_BIND_DENIED')\n"
+            "finally:\n"
+            "    s1.close()\n"
+            "s2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+            "try:\n"
+            f"    s2.connect(('127.0.0.1', {srv_port}))\n"
+            "    raise SystemExit(3)\n"
+            "except PermissionError:\n"
+            "    print('TCP_CONNECT_DENIED')\n"
+            "finally:\n"
+            "    s2.close()\n"
+        )
+        cmd = landlock.wrap_command(
+            [sys.executable, "-c", tcp_check],
+            abi4_policy,
+            policy_file=abi4_file,
+            chdir=checkout,
+            isolated_python=True,
+            start_gate_stdin=True,
+        )
+        proc = subprocess.run(cmd, cwd=str(scratch), input="G", capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert "TCP_BIND_DENIED" in proc.stdout
+    assert "TCP_CONNECT_DENIED" in proc.stdout
+
+
+@pytest.mark.skipif(sys.platform != "linux" or not landlock.probe_landlock().supported, reason="Linux Landlock + seccomp test")
+def test_acceptance_seccomp_subreaper_and_exec_ack_enforced(tmp_path: Path) -> None:
+    """Verify seccomp-BPF blocks same-UID host authority, subreaper reaps env-scrubbed descendants, and ACK is kernel-atomic."""
+    probe = landlock.probe_landlock()
+    assert probe.abi_version is not None
+    scratch = tmp_path / "scratch"
+    checkout = tmp_path / "checkout"
+    host_file = tmp_path / "host-owned.txt"
+    scratch.mkdir()
+    checkout.mkdir()
+    host_file.write_text("do-not-chmod\n", encoding="utf-8")
+    host_file.chmod(0o600)
+
+    policy = landlock.build_acceptance_policy(
+        scratch,
+        extra_readonly_paths=(checkout, *landlock.executable_readonly_roots(sys.executable)),
+        min_abi=probe.abi_version,
+        restrict_tcp_network=(probe.abi_version >= 4),
+    )
+    # P1-2: Policy must NOT expose parent-resolved /proc/self.
+    assert not any(str(p).startswith("/proc") for p in policy.readonly_paths)
+    pfile = scratch / ".seccomp-policy.json"
+    pfile.write_text(json.dumps(policy.to_dict()), encoding="utf-8")
+
+    # 1. Seccomp-BPF blocks chmod on host file, kill on driver PID, setsid, and sockets (TCP/UDP/AF_UNIX), while ACK == b"E".
+    ack_r, ack_w = os.pipe()
+    check_script = (
+        "import errno, os, socket\n"
+        f"host_path = {str(host_file)!r}\n"
+        f"driver_pid = {os.getpid()}\n"
+        "for label, fn in [\n"
+        "    ('chmod', lambda: os.chmod(host_path, 0o777)),\n"
+        "    ('kill', lambda: os.kill(driver_pid, 0)),\n"
+        "    ('setsid', lambda: os.setsid()),\n"
+        "    ('unix_sock', lambda: socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)),\n"
+        "    ('udp_sock', lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM)),\n"
+        "]:\n"
+        "    try:\n"
+        "        fn()\n"
+        "        raise SystemExit(f'{label}_ALLOWED')\n"
+        "    except PermissionError:\n"
+        "        print(f'{label}_DENIED')\n"
+    )
+    cmd = landlock.wrap_command(
+        [sys.executable, "-c", check_script],
+        policy,
+        policy_file=pfile,
+        chdir=checkout,
+        isolated_python=True,
+        start_gate_stdin=True,
+        seccomp_profile="acceptance",
+        subreaper=True,
+        ack_fd=ack_w,
+    )
+    proc = subprocess.Popen(
+        cmd, cwd=str(scratch), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(ack_w,),
+    )
+    os.close(ack_w)
+    out, err = proc.communicate(input=b"G", timeout=15)
+    ack = os.read(ack_r, 64)
+    os.close(ack_r)
+    assert proc.returncode == 0, err.decode("utf-8", errors="replace")
+    assert ack.splitlines() == [b"E", b"R"]
+    text = out.decode("utf-8", errors="replace")
+    for label in ("chmod", "kill", "setsid", "unix_sock", "udp_sock"):
+        assert f"{label}_DENIED" in text
+    assert (host_file.stat().st_mode & 0o777) == 0o600
+
+    # 2. Failed execvp reports b"EX..." on ack_fd (distinguished from sandbox enforcement failure and payload exit).
+    ack_r2, ack_w2 = os.pipe()
+    cmd_bad = landlock.wrap_command(
+        ["/nonexistent-ergora-binary-xyz"],
+        policy,
+        policy_file=pfile,
+        chdir=checkout,
+        isolated_python=True,
+        start_gate_stdin=True,
+        seccomp_profile="acceptance",
+        subreaper=True,
+        ack_fd=ack_w2,
+    )
+    proc2 = subprocess.Popen(
+        cmd_bad, cwd=str(scratch), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(ack_w2,),
+    )
+    os.close(ack_w2)
+    proc2.communicate(input=b"G", timeout=15)
+    ack2 = os.read(ack_r2, 64)
+    os.close(ack_r2)
+    assert any(line.startswith(b"EX") for line in ack2.splitlines())
+
+    # 3. P2-7: Real surviving, environment-scrubbed descendant is reaped by subreaper on normal exit AND on SIGTERM!
+    import signal
+    import time
+
+    pid_file = scratch / "descendant.pid"
+    spawn_script = (
+        "import os, subprocess, sys, time\n"
+        f"pid_file = {str(pid_file)!r}\n"
+        "child = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import os, time; os.environ.clear(); time.sleep(60)'],\n"
+        "    env={},\n"
+        ")\n"
+        "open(pid_file, 'w').write(str(child.pid))\n"
+        "if len(sys.argv) > 1 and sys.argv[1] == 'stay':\n"
+        "    time.sleep(60)\n"
+    )
+    # 3a. Parent exits immediately while env-scrubbed descendant tries to survive: subreaper kills & reaps before R!
+    ack_r3, ack_w3 = os.pipe()
+    cmd_desc = landlock.wrap_command(
+        [sys.executable, "-c", spawn_script],
+        policy,
+        policy_file=pfile,
+        chdir=checkout,
+        isolated_python=True,
+        start_gate_stdin=True,
+        seccomp_profile="acceptance",
+        subreaper=True,
+        ack_fd=ack_w3,
+    )
+    proc3 = subprocess.Popen(
+        cmd_desc, cwd=str(scratch), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(ack_w3,),
+    )
+    os.close(ack_w3)
+    proc3.communicate(input=b"G", timeout=15)
+    ack3 = os.read(ack_r3, 64)
+    os.close(ack_r3)
+    assert ack3.splitlines() == [b"E", b"R"]
+    desc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(desc_pid, 0)
+
+    # 3b. STOP / SIGTERM sent to subreaper while parent + env-scrubbed descendant are running kills whole tree and emits R!
+    pid_file.unlink()
+    ack_r4, ack_w4 = os.pipe()
+    cmd_stop = landlock.wrap_command(
+        [sys.executable, "-c", spawn_script, "stay"],
+        policy,
+        policy_file=pfile,
+        chdir=checkout,
+        isolated_python=True,
+        start_gate_stdin=True,
+        seccomp_profile="acceptance",
+        subreaper=True,
+        ack_fd=ack_w4,
+    )
+    proc4 = subprocess.Popen(
+        cmd_stop, cwd=str(scratch), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(ack_w4,),
+    )
+    os.close(ack_w4)
+    assert proc4.stdin is not None
+    proc4.stdin.write(b"G")
+    proc4.stdin.flush()
+    proc4.stdin.close()
+    deadline = time.monotonic() + 10.0
+    while not pid_file.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert pid_file.exists()
+    desc_pid2 = int(pid_file.read_text(encoding="utf-8").strip())
+    proc4.send_signal(signal.SIGTERM)
+    proc4.wait(timeout=15)
+    ack4 = os.read(ack_r4, 64)
+    os.close(ack_r4)
+    assert ack4.splitlines() == [b"E", b"R"]
+    with pytest.raises(ProcessLookupError):
+        os.kill(desc_pid2, 0)
+
+    # 4. P0-2: Default-deny seccomp-BPF blocks unshare(CLONE_NEWUSER) with EPERM!
+    unshare_script = (
+        "import ctypes, errno\n"
+        "libc = ctypes.CDLL(None, use_errno=True)\n"
+        "rc = libc.unshare(0x10000000)\n"
+        "assert rc == -1 and ctypes.get_errno() == errno.EPERM, (rc, ctypes.get_errno())\n"
+        "print('UNSHARE_DENIED')\n"
+    )
+    ack_r5, ack_w5 = os.pipe()
+    cmd_un = landlock.wrap_command(
+        [sys.executable, "-c", unshare_script],
+        policy,
+        policy_file=pfile,
+        chdir=checkout,
+        isolated_python=True,
+        start_gate_stdin=True,
+        seccomp_profile="acceptance",
+        subreaper=True,
+        ack_fd=ack_w5,
+    )
+    proc5 = subprocess.Popen(
+        cmd_un, cwd=str(scratch), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(ack_w5,),
+    )
+    os.close(ack_w5)
+    out5, err5 = proc5.communicate(input=b"G", timeout=15)
+    ack5 = os.read(ack_r5, 64)
+    os.close(ack_r5)
+    assert proc5.returncode == 0, err5.decode("utf-8", errors="replace")
+    assert b"UNSHARE_DENIED" in out5
+    assert ack5.splitlines() == [b"E", b"R"]
+
+
+@pytest.mark.skipif(not landlock.probe_landlock().supported, reason="Requires Linux kernel with Landlock LSM")
+def test_r6_fcntl_filter_launcher_overlap_aggregate_limits_and_subreaper_loss(tmp_path):
+    """R6 regressions: P0-2 fcntl BPF filter, Add-P0-1 launcher overlap, P1-1 RO overlap, P1-23 limits, P2-1 PF_FORKNOEXEC, P1-6/P2-7 SIGKILL subreaper."""
+    import signal
+    import time
+
+    from ergora.autopilot import _workspace
+
+    probe = landlock.probe_landlock()
+    abi = int(probe.abi_version or 1)
+    scratch = tmp_path / "scratch"
+    checkout = tmp_path / "checkout"
+    scratch.mkdir()
+    checkout.mkdir()
+
+    # 1. Add-P0-1: Launcher runtime overlapping workspace is rejected fail-closed!
+    ok_rt, err_rt = landlock.validate_acceptance_launcher_runtime([Path(sys.prefix)])
+    assert not ok_rt and err_rt is not None and err_rt.startswith("sandbox_unavailable:")
+
+    # 2. P1-1: Effective Landlock RO grant set overlapping excluded workspace (e.g. /usr/src/repo) fails closed!
+    with pytest.raises(ValueError, match="overlaps excluded root"):
+        landlock.build_acceptance_policy(
+            scratch,
+            excluded_roots=(Path("/usr/src/example-repo"),),
+            min_abi=abi,
+            restrict_tcp_network=False,
+        )
+
+    policy = landlock.build_acceptance_policy(
+        scratch,
+        extra_readonly_paths=(checkout, *landlock.executable_readonly_roots(sys.executable)),
+        min_abi=abi,
+        restrict_tcp_network=False,
+    )
+    pfile = tmp_path / "r6-policy.json"
+    pfile.write_text(json.dumps(policy.to_dict()), encoding="utf-8")
+
+    # 3. P0-2 + P1-23: fcntl allows F_GETFL / F_SETFL(O_NONBLOCK), denies F_SETOWN / F_SETSIG / F_SETFL(O_ASYNC) & memfd_create with EPERM!
+    fcntl_script = (
+        "import ctypes, errno, fcntl, os, platform\n"
+        "r, w = os.pipe()\n"
+        "flags = fcntl.fcntl(r, fcntl.F_GETFL)\n"
+        "fcntl.fcntl(r, fcntl.F_SETFL, flags | os.O_NONBLOCK)\n"
+        "for op, arg in ((fcntl.F_SETOWN, os.getpid()), (10, 10), (fcntl.F_SETFL, flags | 0x2000)):\n"
+        "    try:\n"
+        "        fcntl.fcntl(r, op, arg)\n"
+        "        raise AssertionError(f'op {op} unexpectedly succeeded')\n"
+        "    except OSError as exc:\n"
+        "        assert exc.errno == errno.EPERM, (op, exc.errno)\n"
+        "libc = ctypes.CDLL(None, use_errno=True)\n"
+        "m_nr = 319 if platform.machine().lower() in ('x86_64', 'amd64') else 279\n"
+        "assert libc.syscall(ctypes.c_long(m_nr), b'x', ctypes.c_uint(0)) == -1 and ctypes.get_errno() == errno.EPERM\n"
+        "print('FCNTL_OK')\n"
+    )
+    ack_r, ack_w = os.pipe()
+    reap_rcpt = tmp_path / "accept-r6ok.reaped.json"
+    cmd_fcntl = landlock.wrap_command(
+        [sys.executable, "-c", fcntl_script],
+        policy,
+        policy_file=pfile,
+        chdir=checkout,
+        isolated_python=True,
+        start_gate_stdin=True,
+        seccomp_profile="acceptance",
+        subreaper=True,
+        ack_fd=ack_w,
+        limits=landlock.SubreaperLimits(reap_receipt=reap_rcpt),
+    )
+    proc = subprocess.Popen(
+        cmd_fcntl, cwd=str(scratch), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(ack_w,),
+    )
+    os.close(ack_w)
+    out, err = proc.communicate(input=b"G", timeout=15)
+    ack = os.read(ack_r, 64)
+    os.close(ack_r)
+    assert proc.returncode == 0, err.decode("utf-8", errors="replace")
+    assert b"FCNTL_OK" in out
+    assert ack.splitlines() == [b"E", b"R"]
+    assert reap_rcpt.is_file() and json.loads(reap_rcpt.read_text(encoding="utf-8"))["reaped"] is True
+
+    # 4. P1-23: Aggregate scratch byte limit kills multi-file output exceeding cap while each file stays under RLIMIT_FSIZE!
+    scratch_fill = (
+        "import os, time\n"
+        "root = os.environ['TMPDIR']\n"
+        "for i in range(6):\n"
+        "    open(os.path.join(root, f'chunk-{i}.bin'), 'wb').write(b'x' * 24576)\n"
+        "time.sleep(5)\n"
+    )
+    ack_r2, ack_w2 = os.pipe()
+    cmd_lim = landlock.wrap_command(
+        [sys.executable, "-c", scratch_fill],
+        policy,
+        policy_file=pfile,
+        chdir=checkout,
+        isolated_python=True,
+        start_gate_stdin=True,
+        seccomp_profile="acceptance",
+        subreaper=True,
+        ack_fd=ack_w2,
+        limits=landlock.SubreaperLimits(max_scratch_bytes=65_536),
+    )
+    proc2 = subprocess.Popen(
+        cmd_lim,
+        cwd=str(scratch),
+        env={**os.environ, "TMPDIR": str(scratch)},
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        pass_fds=(ack_w2,),
+    )
+    os.close(ack_w2)
+    proc2.communicate(input=b"G", timeout=15)
+    ack2 = os.read(ack_r2, 64).splitlines()
+    os.close(ack_r2)
+    assert b"Lmax_scratch" in ack2 and b"R" in ack2
+
+    # 5. P2-1: _child_executed_execve distinguishes pre-exec zombie (PF_FORKNOEXEC set) from exec'd process!
+    pid_pre = os.fork()
+    if pid_pre == 0:
+        os._exit(0)
+    os.waitid(os.P_PID, pid_pre, os.WEXITED | os.WNOWAIT)
+    assert landlock._child_executed_execve(pid_pre) is False
+    os.waitpid(pid_pre, 0)
+
+    # 6. P1-6 + P2-7: Abrupt SIGKILL of subreaper while env-scrubbed grandchild survives -> cold recovery MUST refuse cleanup!
+    run_dir = tmp_path / "run-sigkill"
+    pid_file = scratch / "orphan.pid"
+    spawn_orphan = (
+        "import os, subprocess, sys, time\n"
+        f"pid_file = {str(pid_file)!r}\n"
+        "c = subprocess.Popen([sys.executable, '-c', 'import os, time; os.environ.clear(); time.sleep(60)'], env={})\n"
+        "open(pid_file, 'w').write(str(c.pid))\n"
+        "time.sleep(60)\n"
+    )
+    reap_kill = _workspace._acceptance_reap_receipt_path(run_dir, "aidkill1")
+    reap_kill.parent.mkdir(parents=True, exist_ok=True)
+    ack_r3, ack_w3 = os.pipe()
+    cmd_kill = landlock.wrap_command(
+        [sys.executable, "-c", spawn_orphan],
+        policy,
+        policy_file=pfile,
+        chdir=checkout,
+        isolated_python=True,
+        start_gate_stdin=True,
+        seccomp_profile="acceptance",
+        subreaper=True,
+        ack_fd=ack_w3,
+        limits=landlock.SubreaperLimits(reap_receipt=reap_kill),
+    )
+    proc3 = subprocess.Popen(
+        cmd_kill, cwd=str(scratch), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(ack_w3,),
+    )
+    os.close(ack_w3)
+    leader_path, _ = _workspace._record_acceptance_leader(
+        run_dir, "aidkill1", proc3.pid, "ergora-accept-sigkill-marker", reap_receipt=reap_kill,
+    )
+    assert proc3.stdin is not None
+    proc3.stdin.write(b"G")
+    proc3.stdin.flush()
+    proc3.stdin.close()
+    deadline = time.monotonic() + 10.0
+    while not pid_file.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert pid_file.exists()
+    orphan_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    try:
+        proc3.send_signal(signal.SIGKILL)
+        proc3.wait(timeout=10)
+        os.close(ack_r3)
+        assert not reap_kill.exists()
+        ok_rec, detail_rec = _workspace._reconcile_acceptance_leader_file(leader_path)
+        assert ok_rec is False and "durable whole-tree ECHILD receipt" in detail_rec
+        assert leader_path.exists()
+    finally:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            os.kill(orphan_pid, signal.SIGKILL)

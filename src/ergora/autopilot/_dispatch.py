@@ -13,6 +13,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -830,8 +831,13 @@ def shared_task_prefix(run: dict, path: str) -> bytes:
     return ("\n".join([f"Project: {run['project']}", *_context_lines(run, path)]) + "\n\n").encode("utf-8")
 
 
-def _opening_task(run: dict, leaf: dict, dispatch_round: int) -> LeafTask:
-    header = _agent_receipts.task_header(run, leaf, dispatch_round)
+def _opening_task(
+    run: dict, leaf: dict, dispatch_round: int, *, dispatch_budget: dict[str, Any] | None = None,
+) -> LeafTask:
+    budget = dispatch_budget if isinstance(dispatch_budget, dict) else run["config"]["budget"]
+    header = _agent_receipts.task_header(
+        run, leaf, dispatch_round, max_rounds=int(budget["max_rounds"]),
+    )
     shared = shared_task_prefix(run, leaf["path"])
     if not shared:
         header.extend(_context_lines(run, leaf["path"]))
@@ -1018,15 +1024,23 @@ def _without_lessons(run):
     return {**run, "initial_context": {**run["initial_context"], "recalled_lessons": None}}
 
 
-def _dispatched_opening(task, run, leaf, dispatch_round):
-    opening = _opening_task(run, leaf, dispatch_round)
+def _dispatched_opening(
+    task, run, leaf, dispatch_round, *, dispatch_budget: dict[str, Any] | None = None,
+):
+    opening = _opening_task(run, leaf, dispatch_round, dispatch_budget=dispatch_budget)
     if run["initial_context"].get("recalled_lessons") and not task.startswith(opening.content):
         # Optional advice can be omitted when the original upstream receipts fill the prompt.
-        return _opening_task(_without_lessons(run), leaf, dispatch_round)
+        return _opening_task(_without_lessons(run), leaf, dispatch_round, dispatch_budget=dispatch_budget)
     return opening
 
 
-def verify_opening_rendering(task: bytes, run: dict, leaf: dict, dispatch_round: int, request: dict) -> None:
+def verify_opening_rendering(
+    task: bytes,
+    run: dict,
+    leaf: dict,
+    dispatch_round: int,
+    request: dict,
+) -> None:
     """Check the frozen task and its sealed layout against the original opening."""
     if not _agent_receipts.uses_scoped_rendering(run):
         return
@@ -1038,7 +1052,8 @@ def verify_opening_rendering(task: bytes, run: dict, leaf: dict, dispatch_round:
         and "owner_clock" not in run
     ):
         return
-    opening = _dispatched_opening(task, run, leaf, dispatch_round)
+    eff_budget = _agent_receipts._effective_budget_for_leaf(run, leaf)
+    opening = _dispatched_opening(task, run, leaf, dispatch_round, dispatch_budget=eff_budget)
     if request.get("shared_task_bytes") != opening.shared_size or (
         task != opening.content and not task.startswith(opening.content + b"\n")
     ):
@@ -1456,6 +1471,29 @@ def _verified_result_document(observed: dict[str, Any], target: LeafVerification
     return result_document
 
 
+def _extract_observed_elapsed_seconds(observed: dict[str, Any]) -> float | None:
+    """Recover non-negative elapsed_seconds from verified stage_timing or native run timestamps."""
+    timing = observed.get("stage_timing")
+    if isinstance(timing, dict) and timing.get("available") is True:
+        dur = timing.get("duration_seconds")
+        if isinstance(dur, int | float) and not isinstance(dur, bool) and math.isfinite(float(dur)) and float(dur) >= 0:
+            return round(float(dur), 4)
+    run_meta = observed.get("run")
+    if isinstance(run_meta, dict):
+        started_raw = run_meta.get("started")
+        finished_raw = run_meta.get("finished")
+        if isinstance(started_raw, str) and isinstance(finished_raw, str):
+            try:
+                started_dt = datetime.fromisoformat(started_raw.replace("Z", "+00:00"))
+                finished_dt = datetime.fromisoformat(finished_raw.replace("Z", "+00:00"))
+                delta = (finished_dt - started_dt).total_seconds()
+                if math.isfinite(delta) and delta >= 0:
+                    return round(delta, 4)
+            except ValueError:
+                pass
+    return None
+
+
 def _verified_succeeded_outcome(observed: dict[str, Any], target: LeafVerificationTarget) -> LeafOutcome:
     result_document = _verified_result_document(observed, target)
     if result_document is None:
@@ -1471,6 +1509,7 @@ def _verified_succeeded_outcome(observed: dict[str, Any], target: LeafVerificati
         verdict=verdict,
         output_sha256=str(observed["result"]["sha256"]),
         response_excerpt=excerpt,
+        elapsed_seconds=_extract_observed_elapsed_seconds(observed),
     )
 
 
@@ -1671,6 +1710,30 @@ def _fit_leaf_task(
     return task
 
 
+def _refresh_workspace_retry_context(
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    workspace_snapshot: tuple[dict[str, Any], str | None] | None,
+) -> None:
+    retry_ctx = run["node_states"][leaf["path"]].get("retry_context")
+    if not isinstance(retry_ctx, dict) or retry_ctx.get("round") != run["round"]:
+        return
+    ws_dir = Path(run["config"]["workspace_dir"])
+    expected_ident = (run.get("initial_context") or {}).get("workspace_identity")
+    if workspace_snapshot is not None:
+        ws_ident, curr_head = workspace_snapshot
+        _workspace.verify_workspace_identity(ws_dir, expected_ident, check_git_root=False)
+        _workspace.verify_workspace_identity(ws_dir, ws_ident, check_git_root=False)
+    elif _workspace.should_skip_candidate_git_for_acceptance(ws_dir, run["config"].get("acceptance_command")):
+        _workspace.verify_workspace_identity(ws_dir, expected_ident, check_git_root=False)
+        curr_head = None
+    else:
+        _workspace.verify_workspace_identity(ws_dir, expected_ident, check_git_root=True)
+        curr_head = _workspace.git_head(ws_dir)
+    retry_ctx["current_head"] = curr_head
+    retry_ctx["head_changed"] = curr_head != retry_ctx.get("previous_start_head")
+
+
 def _compile_leaf_tasks(
     ctx: ExecContext,
     run: dict[str, Any],
@@ -1698,21 +1761,18 @@ def _compile_leaf_tasks(
         )
         drop_binding = None
         if _workspace.workspace_authorized(run["config"], leaf):
-            retry_ctx = run["node_states"][leaf["path"]].get("retry_context")
-            if isinstance(retry_ctx, dict) and retry_ctx.get("round") == run["round"]:
-                ws_dir = Path(run["config"]["workspace_dir"])
-                expected_ident = (run.get("initial_context") or {}).get("workspace_identity")
-                _workspace.verify_workspace_identity(ws_dir, expected_ident, check_git_root=True)
-                curr_head = _workspace.git_head(ws_dir)
-                retry_ctx["current_head"] = curr_head
-                retry_ctx["head_changed"] = curr_head != retry_ctx.get("previous_start_head")
+            _refresh_workspace_retry_context(run, leaf, ctx.workspace_snapshot)
             drop_binding = _workspace.create_round_evidence_dir(
                 ctx.run_dir, run["round"], attempt_id, exclusive=True,
             )
         drop_dir = drop_binding[0] if drop_binding is not None else None
         task = _fit_leaf_task(run, composition, leaf, (upstream, diagnostic, drop_dir))
         envelope = None
-        if _agent_receipts.requires_leaf_envelope(run, leaf) or spilled_upstream or workspace_artifacts:
+        if (
+            _agent_receipts.requires_leaf_envelope(run, leaf, dispatch_budget=run["config"]["budget"])
+            or spilled_upstream
+            or workspace_artifacts
+        ):
             if "owner_clock" in run and len(references) != len(leaf.get("depends_on", ())):
                 raise LeafAdmissionRejectionError(leaf["path"], "requires verified original upstream evidence")
             envelope = {
@@ -2002,10 +2062,11 @@ def _dispatch_ticket(
     run: dict[str, Any],
     leaf: dict[str, Any],
     entry: dict[str, Any],
-    payload: tuple[bytes, list[dict[str, Any]] | None, list[dict[str, Any]] | None],
+    payload: tuple[Any, ...],
     routing: dict,
 ) -> DispatchTicket:
-    task, spilled_upstream, workspace_artifacts = payload
+    task, spilled_upstream, workspace_artifacts = payload[:3]
+    workspace_snapshot: tuple[dict[str, Any], str | None] | None = payload[3] if len(payload) > 3 else None
     run_dir = Path(entry["input_dir"]).parent.parent
     policy = _frozen_timeout_policy(
         run, leaf["path"], run_dir=run_dir, manifest=_manifest_if_needed(run, leaf["path"], run_dir),
@@ -2042,7 +2103,16 @@ def _dispatch_ticket(
         else:
             ws_dir = Path(run["config"]["workspace_dir"])
             expected_ident = (run.get("initial_context") or {}).get("workspace_identity")
-            ws_identity = _workspace.verify_workspace_identity(ws_dir, expected_ident, check_git_root=True)
+            if workspace_snapshot is not None:
+                snap_ident, round_start_head = workspace_snapshot
+                ws_identity = _workspace.verify_workspace_identity(ws_dir, expected_ident, check_git_root=False)
+                _workspace.verify_workspace_identity(ws_dir, snap_ident, check_git_root=False)
+            elif _workspace.should_skip_candidate_git_for_acceptance(ws_dir, run["config"].get("acceptance_command")):
+                ws_identity = _workspace.verify_workspace_identity(ws_dir, expected_ident, check_git_root=False)
+                round_start_head = None
+            else:
+                ws_identity = _workspace.verify_workspace_identity(ws_dir, expected_ident, check_git_root=True)
+                round_start_head = _workspace.git_head(ws_dir)
             if "round_evidence_dir" in entry and "round_evidence_identity" in entry:
                 drop_dir = Path(entry["round_evidence_dir"])
                 drop_identity = entry["round_evidence_identity"]
@@ -2050,7 +2120,6 @@ def _dispatch_ticket(
                 drop_dir, drop_identity = _workspace.create_round_evidence_dir(
                     run_dir, run["round"], entry["agent_run_id"], exclusive=True,
                 )
-            round_start_head = _workspace.git_head(ws_dir)
             entry.update(
                 workspace_dir=str(ws_dir),
                 workspace_identity=ws_identity,
@@ -2063,7 +2132,7 @@ def _dispatch_ticket(
         external_artifacts=external, repo_view=repo, grant_sha256=grant,
         max_timeout_seconds=(
             profiles.declared_budget(run["config"]["budget"]).get("wall_seconds")
-            or _agent_receipts.extended_wall_grant(run, leaf)
+            or _agent_receipts.extended_wall_grant(run, leaf, dispatch_budget=run["config"]["budget"])
         ),
         leaf=leaf,
         agent_run_id=entry["agent_run_id"],
@@ -2092,6 +2161,7 @@ def _dispatch_ticket(
         workspace_baseline_head=baseline_head,
         round_start_head=round_start_head,
         require_repo_view=_agent_receipts.requires_candidate_repo_view(run, leaf),
+        acceptance_command=_store.load_admitted_acceptance_command(run_dir, run),
     )
 
 
@@ -2104,6 +2174,12 @@ def _mark_reserved_leaf(run: dict[str, Any], leaf: dict[str, Any], entry: dict[s
     node["last_input_digest"] = entry["input_digest"]
     node["last_input_dir"] = str(entry["input_dir"])
     node["last_task_sha256"] = task_sha
+    budget = run["config"]["budget"]
+    node["dispatch_budget"] = {
+        "wall_seconds": int(budget["wall_seconds"]),
+        "max_rounds": int(budget["max_rounds"]),
+        "defaulted_fields": list(budget.get("defaulted_fields", ())),
+    }
     node.pop("retry_origin", None)
     if "grant_sha256" in entry:
         node["grant_sha256"] = entry["grant_sha256"]
@@ -2178,7 +2254,7 @@ def _book_prepared_tickets(
             entry["round_evidence_dir"] = str(drop_binding[0])
             entry["round_evidence_identity"] = drop_binding[1]
         ticket = _dispatch_ticket(
-            run, leaf, entry, (task_bytes, spilled_upstream, ws_artifacts), routes[leaf["path"]],
+            run, leaf, entry, (task_bytes, spilled_upstream, ws_artifacts, ctx.workspace_snapshot), routes[leaf["path"]],
         )
         if ticket.grant_sha256:
             entry["grant_sha256"] = ticket.grant_sha256
@@ -2213,6 +2289,7 @@ def _book_prepared_tickets(
                 "timeout_sources": ticket.timeout_sources,
                 "batch_size": len(tickets),
                 "active_leaves": active_short,
+                "dispatch_budget": dict(run["node_states"][ticket.leaf["path"]]["dispatch_budget"]),
             },
             on_event=ctx.on_event,
         )
@@ -2248,9 +2325,8 @@ def _require_unsent_attempt(state: State, attempt: dict[str, Any]) -> None:
     ident = attempt.get("agent_run_id")
     if not isinstance(ident, str) or re.fullmatch(r"[a-f0-9]{32}", ident) is None:
         raise ValueError("Uncommitted Autopilot reservation lacks an original Agent ID")
-    storage = state.root / "runs"
-    native_paths = [storage / (ident + suffix) for suffix in ("", ".input", ".inventory.json", ".protocol", ".scope.json")]
-    if agent_sources.run_id_exists(state, ident) or any(path.exists() or path.is_symlink() for path in native_paths):
+    native_paths = agent_runs.attempt_artifact_paths(state, ident)
+    if agent_sources.run_id_exists(state, ident) or any(os.path.lexists(path) for path in native_paths):
         raise ValueError(f"Uncommitted Autopilot reservation {ident} already has native Agent evidence")
 
 
@@ -2336,8 +2412,11 @@ def _verify_pending_projection(
             raise ValueError("Uncommitted Autopilot reservation differs from its original input order")
         input_seq = int(sequence[1])
         _mark_reserved_leaf(expected, leaf, attempt, attempt["task_sha256"])
-        if "last_input_dir" not in pending.snapshot.get("node_states", {}).get(leaf["path"], {}):
+        snap_node = pending.snapshot.get("node_states", {}).get(leaf["path"], {})
+        if "last_input_dir" not in snap_node:
             expected["node_states"][leaf["path"]].pop("last_input_dir", None)
+        if "dispatch_budget" not in snap_node:
+            expected["node_states"][leaf["path"]].pop("dispatch_budget", None)
     expected["input_seq"] = input_seq
     _store.set_in_flight_leaves(expected, _merge_in_flight_entries(run, pending.attempts))
     if any(
@@ -2705,8 +2784,17 @@ def _capture_workspace_outcome(
                 expected_drop_identity=ticket.round_evidence_identity,
                 deadline=capture_deadline,
                 stop_requested=stop_fn,
+                acceptance_command=ticket.acceptance_command,
             ),
         )
+        acc_check = receipt.get("acceptance_check")
+        if isinstance(acc_check, dict) and acc_check.get("needs_reconciliation") is True:
+            msg = f"Host acceptance_command cleanup is unconfirmed: {acc_check.get('reason')}"
+            return LeafOutcome(
+                status="failed", summary=msg, verdict=None, output_sha256=None,
+                response_excerpt=None, needs_reconciliation=True, error=msg,
+                workspace_receipt=receipt, workspace_artifact=artifact,
+            )
         return replace(outcome, workspace_receipt=receipt, workspace_artifact=artifact)
     except _workspace.CaptureStoppedError as error:
         return LeafOutcome(
@@ -2734,9 +2822,12 @@ def _dispatch_leaf_body(
     stop_fn: Callable[[], bool],
 ) -> LeafOutcome:
     if current_ticket.workspace_dir is not None:
+        check_git = not _workspace.should_skip_candidate_git_for_acceptance(
+            current_ticket.workspace_dir, current_ticket.acceptance_command,
+        )
         try:
             _workspace.verify_workspace_identity(
-                current_ticket.workspace_dir, current_ticket.workspace_identity, check_git_root=True,
+                current_ticket.workspace_dir, current_ticket.workspace_identity, check_git_root=check_git,
             )
         except (OSError, ValueError) as error:
             return LeafOutcome(
@@ -2777,6 +2868,7 @@ def execute_dispatch_unlocked(
                 output_sha256=None,
                 response_excerpt=None,
                 error="stopped before leaf dispatch",
+                launched=False,
             ),
             0.0,
         )
@@ -2786,7 +2878,7 @@ def execute_dispatch_unlocked(
         reason = "leaf_timeout" if ticket.leaf_cap_enforced else "wall_timeout"
         error = f"Autopilot {ticket.hard_timeout_source} exhausted before leaf launch"
         return LeafOutcome(status="timed_out", summary=error, verdict=None, output_sha256=None,
-                           response_excerpt=None, error=error, timeout_reason=reason), 0.0
+                           response_excerpt=None, error=error, timeout_reason=reason, launched=False), 0.0
     hb_done, hb_worker = _start_heartbeat_worker(ctx, current_ticket, started, stop_fn)
     try:
         outcome = _dispatch_leaf_body(ctx, current_ticket, started, stop_fn)

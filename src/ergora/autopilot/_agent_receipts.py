@@ -127,8 +127,10 @@ def requires_mcp_receipt(run: dict, leaf: dict) -> bool:
 _MAX_WORKFLOW_DEFAULT_LEAF_TIMEOUT = 4200
 
 
-def _leaf_extended_default_timeout(run: dict[str, Any], leaf: dict[str, Any]) -> int | None:
-    budget = run["config"]["budget"]
+def _leaf_extended_default_timeout(
+    run: dict[str, Any], leaf: dict[str, Any], *, dispatch_budget: dict[str, Any] | None = None,
+) -> int | None:
+    budget = _effective_budget_for_leaf(run, leaf, dispatch_budget=dispatch_budget)
     effective_wall = budget.get("wall_seconds")
     if type(effective_wall) is not int or effective_wall <= 3600:
         return None
@@ -156,26 +158,45 @@ def _leaf_extended_default_timeout(run: dict[str, Any], leaf: dict[str, Any]) ->
     return None
 
 
-def extended_wall_grant(run: dict[str, Any], leaf: dict[str, Any] | None = None) -> int | None:
-    budget = run["config"]["budget"]
+def _effective_budget_for_leaf(
+    run: dict[str, Any], leaf: dict[str, Any] | None = None, *, dispatch_budget: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if dispatch_budget is not None:
+        return dispatch_budget
+    if leaf is not None:
+        node = (run.get("node_states") or {}).get(leaf["path"])
+        if isinstance(node, dict) and isinstance(node.get("dispatch_budget"), dict):
+            return node["dispatch_budget"]
+    admission = run.get("admission")
+    if isinstance(admission, dict) and isinstance(admission.get("initial_budget"), dict):
+        return admission["initial_budget"]
+    return run["config"]["budget"]
+
+
+def extended_wall_grant(
+    run: dict[str, Any], leaf: dict[str, Any] | None = None, *, dispatch_budget: dict[str, Any] | None = None,
+) -> int | None:
+    budget = _effective_budget_for_leaf(run, leaf, dispatch_budget=dispatch_budget)
     wall = profiles.declared_budget(budget).get("wall_seconds")
     if wall is not None and wall > 3600:
         return wall
     if leaf is not None:
-        return _leaf_extended_default_timeout(run, leaf)
+        return _leaf_extended_default_timeout(run, leaf, dispatch_budget=budget)
     grants = [
         grant
         for item in run.get("leaves", ())
-        if isinstance(item, dict) and (grant := _leaf_extended_default_timeout(run, item)) is not None
+        if isinstance(item, dict) and (grant := _leaf_extended_default_timeout(run, item, dispatch_budget=dispatch_budget)) is not None
     ]
     return max(grants) if grants else None
 
 
-def requires_leaf_envelope(run: dict[str, Any], leaf: dict[str, Any]) -> bool:
+def requires_leaf_envelope(
+    run: dict[str, Any], leaf: dict[str, Any], *, dispatch_budget: dict[str, Any] | None = None,
+) -> bool:
     return (
         "owner_clock" in run
         or requires_mcp_receipt(run, leaf)
-        or extended_wall_grant(run, leaf) is not None
+        or extended_wall_grant(run, leaf, dispatch_budget=dispatch_budget) is not None
     )
 
 
@@ -201,8 +222,11 @@ def verify_operator_evidence(run: dict[str, Any], request: dict[str, Any], leaf_
         raise ReceiptVerificationError(target, "sealed operator evidence differs from the original Autopilot run")
 
 
-def task_header(run: dict[str, Any], leaf: dict[str, Any], dispatch_round: int) -> list[str]:
-    run_line = f"Autopilot Run: {run['run_id']} (round {dispatch_round}/{run['config']['budget']['max_rounds']})"
+def task_header(
+    run: dict[str, Any], leaf: dict[str, Any], dispatch_round: int, *, max_rounds: int | None = None,
+) -> list[str]:
+    effective_max = max_rounds if max_rounds is not None else int(_effective_budget_for_leaf(run, leaf)["max_rounds"])
+    run_line = f"Autopilot Run: {run['run_id']} (round {dispatch_round}/{effective_max})"
     lines = [f"Target Leaf: {leaf['path']} (role={leaf['role']})"]
     if uses_scoped_rendering(run) and len(run["leaves"]) > 1:
         lines.append(workflow_definitions.LEAF_SCOPE_NOTE.removesuffix("\n"))
@@ -213,10 +237,19 @@ def task_header(run: dict[str, Any], leaf: dict[str, Any], dispatch_round: int) 
     return lines
 
 
-def read_bound_leaf_task(supplied: dict, run: dict, leaf: dict, dispatch_round: Any, run_dir: Path) -> tuple[int, bytes]:
+def read_bound_leaf_task(
+    supplied: dict,
+    run: dict,
+    leaf: dict,
+    dispatch_round: Any,
+    run_dir: Path,
+    *,
+    dispatch_budget: dict[str, Any] | None = None,
+) -> tuple[int, bytes]:
     """Read the authenticated task and bind its original parent, instance and dispatch round."""
     path = leaf["path"]
     request = supplied["request"]
+    eff_budget = _effective_budget_for_leaf(run, leaf, dispatch_budget=dispatch_budget)
     inventory = request.get("attachment_inventory")
     if inventory is not None and (
         supplied.get("inventory_root") != str(run_dir) or inventory["manifest_sha256"] != run["manifest_digest"]
@@ -237,7 +270,7 @@ def read_bound_leaf_task(supplied: dict, run: dict, leaf: dict, dispatch_round: 
     mode = effective_leaf_mode(run["config"], path)
     if (spilled_upstream or workspace_artifacts) and mode not in _MCP_MODES:
         raise ReceiptVerificationError(path, "spilled upstream or workspace artifacts require task-mcp mode")
-    expects_envelope = requires_leaf_envelope(run, leaf) or (
+    expects_envelope = requires_leaf_envelope(run, leaf, dispatch_budget=eff_budget) or (
         mode in _MCP_MODES and bool(spilled_upstream or workspace_artifacts)
     )
     if expects_envelope or (envelope is not None and _workspace.workspace_authorized(run["config"], leaf)):
@@ -253,7 +286,7 @@ def read_bound_leaf_task(supplied: dict, run: dict, leaf: dict, dispatch_round: 
         dispatch_round = int(match[1]) if match else None
     if type(dispatch_round) is not int or not 1 <= dispatch_round <= run["round"]:
         raise ReceiptVerificationError(path, "has no valid original dispatch round")
-    header = ("\n".join(task_header(run, leaf, dispatch_round)) + "\n").encode("utf-8")
+    header = ("\n".join(task_header(run, leaf, dispatch_round, max_rounds=int(eff_budget["max_rounds"]))) + "\n").encode("utf-8")
     shared_size = request.get("shared_task_bytes")
     if (shared_size is not None) != (run.get("render_policy") == workflow_definitions.RENDER_POLICY_V3):
         raise ReceiptVerificationError(path, "frozen input differs from its original render policy")

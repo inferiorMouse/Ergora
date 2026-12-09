@@ -8,7 +8,7 @@ import time
 import uuid
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -161,6 +161,8 @@ def _apply_start_overrides(config: dict[str, Any], options: StartOptions) -> dic
         merged["goal"] = options.goal
     if options.workspace_dir is not None:
         merged["workspace_dir"] = str(options.workspace_dir)
+    if options.acceptance_command is not None:
+        merged["acceptance_command"] = options.acceptance_command
     if options.mode is not None:
         merged.pop("mode_defaulted", None)
         merged["mode"] = options.mode
@@ -771,10 +773,12 @@ def _freeze_lessons(state, config, context, scope, routes):
         context["recalled_lessons"] = {**recalled, "handles": list(recalled["handles"])}
 
 
-def _admit_workspace_dir(state: State, config: dict[str, Any]) -> Path | None:
+def _admit_workspace_dir(state: State, config: dict[str, Any], *, check_git_root: bool = True) -> Path | None:
     if not config.get("workspace_dir"):
         return None
-    resolved = _workspace.validate_workspace_dir(config["workspace_dir"], state_root=state.root)
+    resolved = _workspace.validate_workspace_dir(
+        config["workspace_dir"], state_root=state.root, check_git_root=check_git_root,
+    )
     config["workspace_dir"] = str(resolved)
     return resolved
 
@@ -782,9 +786,21 @@ def _admit_workspace_dir(state: State, config: dict[str, Any]) -> Path | None:
 def _attach_workspace_admission(
     state: State, config: dict[str, Any], initial_context: dict[str, Any], admission: dict[str, Any],
 ) -> None:
-    resolved = _admit_workspace_dir(state, config)
+    has_acc = config.get("acceptance_command") is not None
+    if has_acc:
+        resolved = _admit_workspace_dir(state, config, check_git_root=False)
+        if resolved is None:
+            raise ValueError("acceptance_command requires workspace_dir")
+        admission["acceptance_command"] = dict(config["acceptance_command"])
+        admission["acceptance_command_sha256"] = canonical_sha256(config["acceptance_command"])
+        skip_git = _workspace.should_skip_candidate_git_for_acceptance(resolved, config["acceptance_command"])
+        if not skip_git:
+            _workspace.verify_workspace_identity(resolved, check_git_root=True)
+    else:
+        resolved = _admit_workspace_dir(state, config, check_git_root=True)
+        skip_git = False
     if resolved is not None:
-        initial_context["workspace_baseline_head"] = _workspace.git_head(resolved)
+        initial_context["workspace_baseline_head"] = None if skip_git else _workspace.git_head(resolved)
         initial_context["workspace_identity"] = _workspace.workspace_identity(resolved)
         admission["workspace_dir"] = str(resolved)
 
@@ -888,7 +904,7 @@ def _prepare_start_admission(
     needs_staging = bool(config["inputs"]["context_files"] or opts.review_packet is not None or opts.evidence_files)
     scratch = Path(staging.enter_context(TemporaryDirectory(dir=state.root))) if needs_staging else None
     artifacts = scratch / "artifacts" if scratch else None
-    _admit_workspace_dir(state, config)
+    _admit_workspace_dir(state, config, check_git_root=(config.get("acceptance_command") is None))
     initial_context, repo_paths = _freeze_start_context(config, project, effective_leaves, opts, artifacts)
     packet = ({"directory": str(opts.review_packet.absolute()), "packet_sha256": initial_context["review_packet"]["packet_sha256"]}
               if opts.review_packet else None)
@@ -1020,6 +1036,26 @@ def _save_opening(run_dir: Path, run: dict[str, Any]) -> dict[str, Any]:
     return _store.save_run_state(run_dir, run, owner_opening=True)
 
 
+def _write_admitted_acceptance_record(
+    run_dir: Path, run_id: str, manifest_digest: str, admission: dict[str, Any],
+) -> str | None:
+    if admission.get("workspace_dir") is None and admission.get("acceptance_command") is None:
+        return None
+    acc_record = {
+        "schema_version": 1,
+        "run_id": run_id,
+        "manifest_digest": manifest_digest,
+        "workspace_dir": admission.get("workspace_dir"),
+        "acceptance_command": admission.get("acceptance_command"),
+    }
+    if len(canonical_json_bytes(acc_record)) > 65_536:
+        raise ValueError("Frozen acceptance-command admission record exceeds 65536-byte limit")
+    write_immutable_record(run_dir / "acceptance-command.json", acc_record)
+    acc_record_sha = canonical_sha256(acc_record)
+    admission["acceptance_command_record_sha256"] = acc_record_sha
+    return acc_record_sha
+
+
 def start_run(
     state: State,
     *,
@@ -1049,7 +1085,12 @@ def start_run(
             owner_run_id = run_id if owner_clock is not None else None
             _publish_read_grants(run_dir, admitted, config, project)
             checked = _prepare_run_manifest(run_dir / "manifest", admitted, config, owner_run_id)
-            bindings = {"run_id": run_id, "manifest_digest": checked["digest"], "leaves": admitted["leaf_bindings"]}
+            acc_record_sha = _write_admitted_acceptance_record(run_dir, run_id, checked["digest"], admission)
+            bindings: dict[str, Any] = {
+                "run_id": run_id, "manifest_digest": checked["digest"], "leaves": admitted["leaf_bindings"],
+            }
+            if acc_record_sha is not None:
+                bindings["acceptance_command_record_sha256"] = acc_record_sha
             write_immutable_record(run_dir / "leaf-bindings.json", bindings)
             admission["leaf_bindings_sha256"] = canonical_sha256(bindings)
             timeout_record = {
@@ -1099,17 +1140,20 @@ def start_run(
                 workflow_definitions.seal_attachment_manifest(checked)
             persisted = _save_opening(run_dir, run)
             state_persisted = True
+            run_started_details: dict[str, Any] = {
+                "project": config["project"],
+                "workflow": workflow_meta,
+                "manifest_digest": checked["digest"],
+                "mode": config["mode"],
+                "max_concurrency": config["budget"]["max_concurrency"],
+                "diagnostics": admission["diagnostics"],
+            }
+            if acc_record_sha is not None:
+                run_started_details["acceptance_command_record_sha256"] = acc_record_sha
             _events.append_event(
                 run_dir,
                 "run_started",
-                {
-                    "project": config["project"],
-                    "workflow": workflow_meta,
-                    "manifest_digest": checked["digest"],
-                    "mode": config["mode"],
-                    "max_concurrency": config["budget"]["max_concurrency"],
-                    "diagnostics": admission["diagnostics"],
-                },
+                run_started_details,
                 on_event=opts.on_event,
             )
             _events.append_event(
@@ -1359,6 +1403,38 @@ def retry_failed_run(
     return _after_transition(state, _scheduler.drive_run(ctx, run_id, retry_failed=True))
 
 
+def has_current_round_pre_dispatch_failure(state: State, run: dict[str, Any], path: str) -> bool:
+    """Return True iff durable current-round events prove a pre-dispatch failure for path."""
+    run_id = run.get("run_id")
+    round_num = run.get("round")
+    if not isinstance(run_id, str) or not run_id or type(round_num) is not int:
+        return False
+    run_dir = _store.runs_dir(state, create=False) / run_id
+    if not run_dir.is_dir():
+        return False
+    return _scheduler._current_round_pre_dispatch_failure(run_dir, round_num, path)
+
+
+def is_retry_target_eligible(state: State, run: dict[str, Any], path: str) -> bool:
+    """Shared read-only check matching scheduler retry verification for CLI recovery hints."""
+    run_id = run.get("run_id")
+    if not isinstance(run_id, str) or not run_id:
+        return False
+    return _scheduler.is_retry_target_eligible_readonly(
+        state, state.root / "autopilot" / "runs" / run_id, run, path,
+    )
+
+
+def is_run_retry_eligible(state: State, run: dict[str, Any]) -> bool:
+    """Shared read-only batch retry eligibility predicate matching retry_failed_run."""
+    run_id = run.get("run_id")
+    if not isinstance(run_id, str) or not run_id:
+        return False
+    return _scheduler.is_run_retry_eligible_readonly(
+        state, state.root / "autopilot" / "runs" / run_id, run,
+    )
+
+
 def set_checkpoint(
     state: State,
     run_id: str,
@@ -1369,40 +1445,51 @@ def set_checkpoint(
 ) -> dict[str, Any]:
     """Dynamically register a checkpoint change under the original run identity without blocking on live leaves."""
     opts = options or CheckpointOptions()
-    run_dir, _ = _store.load_run_state(state, run_id)
-    with _store.state_lock(run_dir):
-        _, run = _store.load_run_state(state, run_id)
-        if _checkpoints.expire_if_past_deadline(run_dir, run, opts.clock):
-            _store.save_run_state(run_dir, run)
-            raise AutopilotConflictError(f"Autopilot run {run_id} expired: {run['stop_reason']}")
-        if run["status"] in NON_EDITABLE_STATUSES:
-            raise AutopilotConflictError(f"Cannot modify checkpoints on run {run_id} (status={run['status']})")
-        canonical = _checkpoints.resolve_checkpoint_target(target, run["leaves"])
-        spec_input: Any = {"mode": mode, **({"when": opts.when} if opts.when is not None else {})}
-        spec = profiles.normalize_checkpoint_spec(canonical, spec_input)
-        if "owner_clock" in run and canonical == profiles.FINAL_ACCEPT_GATE:
-            _owner_receipts.require_manual_final(spec)
-        scope = _checkpoints.checkpoint_scope(run, canonical, spec)
-        released_pending = _checkpoints.release_pending_checkpoint_if_unblocked(
-            ExecContext(state, run_dir), run, canonical, spec, opts,
-        )
-        change_record = {
-            "recorded_at": now(),
-            "run_id": run["run_id"],
-            "manifest_digest": run["manifest_digest"],
-            "preview_sha256": run["preview_sha256"],
-            "round": run["round"],
-            "node": canonical,
-            "previous": run["checkpoints"].get(canonical),
-            "updated": spec,
-            "applies_to": scope,
-            "released_paused_checkpoint": released_pending,
-        }
-        run["checkpoints"][canonical] = spec
-        run["checkpoint_changes"].append(change_record)
-        persisted = _store.save_run_state(run_dir, run)
-        _events.append_event(run_dir, "checkpoint_updated", change_record)
-        return persisted
+    for _attempt in range(3):
+        run_dir, snapshot = _store.load_run_state(state, run_id)
+        preverified: dict[str, Any] | None = None
+        pending_snap = snapshot.get("pending_decision")
+        if isinstance(pending_snap, dict) and pending_snap.get("kind") == "final_acceptance":
+            preverified = _checkpoints.preverify_round_workspace_evidence(
+                ExecContext(state, run_dir), snapshot, snapshot.get("leaves", ()),
+            )
+        try:
+            with _store.state_lock(run_dir):
+                _, run = _store.load_run_state(state, run_id)
+                if _checkpoints.expire_if_past_deadline(run_dir, run, opts.clock):
+                    _store.save_run_state(run_dir, run)
+                    raise AutopilotConflictError(f"Autopilot run {run_id} expired: {run['stop_reason']}")
+                if run["status"] in NON_EDITABLE_STATUSES:
+                    raise AutopilotConflictError(f"Cannot modify checkpoints on run {run_id} (status={run['status']})")
+                canonical = _checkpoints.resolve_checkpoint_target(target, run["leaves"])
+                spec_input: Any = {"mode": mode, **({"when": opts.when} if opts.when is not None else {})}
+                spec = profiles.normalize_checkpoint_spec(canonical, spec_input)
+                if "owner_clock" in run and canonical == profiles.FINAL_ACCEPT_GATE:
+                    _owner_receipts.require_manual_final(spec)
+                scope = _checkpoints.checkpoint_scope(run, canonical, spec)
+                released_pending = _checkpoints.release_pending_checkpoint_if_unblocked(
+                    ExecContext(state, run_dir, preverified_captures=preverified), run, canonical, spec, opts,
+                )
+                change_record = {
+                    "recorded_at": now(),
+                    "run_id": run["run_id"],
+                    "manifest_digest": run["manifest_digest"],
+                    "preview_sha256": run["preview_sha256"],
+                    "round": run["round"],
+                    "node": canonical,
+                    "previous": run["checkpoints"].get(canonical),
+                    "updated": spec,
+                    "applies_to": scope,
+                    "released_paused_checkpoint": released_pending,
+                }
+                run["checkpoints"][canonical] = spec
+                run["checkpoint_changes"].append(change_record)
+                persisted = _store.save_run_state(run_dir, run)
+                _events.append_event(run_dir, "checkpoint_updated", change_record)
+                return persisted
+        except _checkpoints.PreverifyStaleError:
+            continue
+    raise AutopilotConflictError(f"Autopilot run {run_id} evidence changed concurrently during set_checkpoint")
 
 
 def stop_run(
@@ -1467,7 +1554,11 @@ def _record_stop_locked(state: State, run_dir: Path, run: dict, reason: str) -> 
         leaf["path"] in active_nodes and _workspace.workspace_authorized(cfg, leaf)
         for leaf in (run.get("leaves") or ())
     )
-    if (not (run.get("admission") or {}).get("tool_bindings") and not has_active_workspace) or not in_flight:
+    has_pending_acceptance = _workspace.has_pending_acceptance_artifacts(run_dir)
+    if (
+        not has_pending_acceptance
+        and ((not (run.get("admission") or {}).get("tool_bindings") and not has_active_workspace) or not in_flight)
+    ):
         extra_event = _scheduler.observe_in_flight_for_stop(state, run)
         return _checkpoints.finalize_stopped(run_dir, run, reason, extra_event=extra_event)
     run.update(status="stopping", stop_reason=reason)
@@ -1476,7 +1567,12 @@ def _record_stop_locked(state: State, run_dir: Path, run: dict, reason: str) -> 
 
 
 def _commit_pending_decision(
-    ctx: ExecContext, run: dict, request: _checkpoints.DecisionRequest, expected_id: str | None,
+    ctx: ExecContext,
+    run: dict,
+    request: _checkpoints.DecisionRequest,
+    expected_id: str | None,
+    *,
+    preverified_captures: dict[str, Any] | None = None,
 ) -> tuple[dict, dict]:
     if _checkpoints.expire_if_past_deadline(ctx.run_dir, run, ctx.clock, on_event=ctx.on_event):
         _store.save_run_state(ctx.run_dir, run)
@@ -1490,7 +1586,8 @@ def _commit_pending_decision(
         raise ValueError("Owner-backed Autopilot decisions require the original decision ID")
     if expected_id is not None and pending["decision_id"] != expected_id:
         raise AutopilotConflictError(f"Stale or duplicate decision_id {expected_id!r}; current pending is {pending['decision_id']!r}")
-    entry = _checkpoints.apply_decision(ctx, run, request)
+    decision_ctx = replace(ctx, preverified_captures=preverified_captures) if preverified_captures is not None else ctx
+    entry = _checkpoints.apply_decision(decision_ctx, run, request)
     return _store.save_run_state(ctx.run_dir, run), entry
 
 
@@ -1533,6 +1630,41 @@ def append_note(
         return persisted
 
 
+def _decide_run_locked_once(
+    ctx: ExecContext,
+    run_id: str,
+    request: _checkpoints.DecisionRequest,
+    opts: DecisionOptions,
+    preverified_captures: dict[str, Any] | None,
+) -> tuple[dict[str, Any], bool]:
+    action = request.action
+    with _store.state_lock(ctx.run_dir):
+        _, run = _store.load_run_state(ctx.state, run_id)
+        if "owner_clock" in run and opts.leaf_runner is not None:
+            raise ValueError("Owner-backed decisions require the native runner")
+        if action != "abort":
+            _store.external_context(ctx.run_dir, run["initial_context"], verify=True)
+            _checkpoints.verify_benchmark_history(ctx.state, ctx.run_dir, run)
+        _checkpoints.require_checkpoint_clock(run, opts.clock)
+        expected_id = opts.expected_decision_id
+        if opts.require_pending:
+            _require_pending_id(run, action, expected_id)
+        entry = next((item for item in run["decision_history"] if item["decision_id"] == expected_id), None)
+        if entry is None:
+            run, entry = _commit_pending_decision(
+                ctx, run, request, expected_id, preverified_captures=preverified_captures,
+            )
+        else:
+            try:
+                request.require_match(entry)
+            except ValueError as error:
+                raise AutopilotConflictError(str(error)) from error
+            _store.confirm_decision_view(ctx.run_dir, run)
+        _checkpoints.publish_decision_events(ctx, entry)
+        resumable = run["status"] == "running" and run["decision_history"][-1]["decision_id"] == entry["decision_id"]
+        return run, resumable
+
+
 def decide_run(
     state: State,
     run_id: str,
@@ -1543,36 +1675,38 @@ def decide_run(
 ) -> dict[str, Any]:
     """Commit a human decision or finish publishing a matching committed request."""
     opts = options or DecisionOptions()
-    request = _checkpoints.DecisionRequest.normalized(action, opts.note, carryover_blockers)
-    directory, _ = _store.load_run_state(state, run_id)
-    ctx = ExecContext(state, directory, opts.leaf_runner, opts.clock, opts.on_event, opts.heartbeat_interval_seconds)
-    with _store.state_lock(directory):
-        _, run = _store.load_run_state(state, run_id)
-        if "owner_clock" in run and opts.leaf_runner is not None:
-            raise ValueError("Owner-backed decisions require the native runner")
-        if action != "abort":
-            _store.external_context(directory, run["initial_context"], verify=True)
-            _checkpoints.verify_benchmark_history(state, directory, run)
-        _checkpoints.require_checkpoint_clock(run, opts.clock)
-        expected_id = opts.expected_decision_id
-        if opts.require_pending:
-            _require_pending_id(run, action, expected_id)
-        entry = next((item for item in run["decision_history"] if item["decision_id"] == expected_id), None)
-        if entry is None:
-            run, entry = _commit_pending_decision(ctx, run, request, expected_id)
-        else:
-            try:
-                request.require_match(entry)
-            except ValueError as error:
-                raise AutopilotConflictError(str(error)) from error
-            _store.confirm_decision_view(directory, run)
-        _checkpoints.publish_decision_events(ctx, entry)
-        resumable = run["status"] == "running" and run["decision_history"][-1]["decision_id"] == entry["decision_id"]
+    request = _checkpoints.DecisionRequest.normalized(
+        action,
+        opts.note,
+        carryover_blockers,
+        wall_seconds=opts.wall_seconds,
+        max_rounds=opts.max_rounds,
+    )
+    run: dict[str, Any] | None = None
+    resumable = False
+    ctx: ExecContext | None = None
+    for _attempt in range(3):
+        directory, snapshot = _store.load_run_state(state, run_id)
+        ctx = ExecContext(state, directory, opts.leaf_runner, opts.clock, opts.on_event, opts.heartbeat_interval_seconds)
+        preverified_captures: dict[str, Any] | None = None
+        if (
+            action in ("approve", "extend")
+            and isinstance(snapshot.get("pending_decision"), dict)
+            and snapshot["pending_decision"].get("kind") == "final_acceptance"
+        ):
+            preverified_captures = _checkpoints.preverify_round_workspace_evidence(ctx, snapshot, snapshot.get("leaves", ()))
+        try:
+            run, resumable = _decide_run_locked_once(ctx, run_id, request, opts, preverified_captures)
+            break
+        except _checkpoints.PreverifyStaleError:
+            continue
+    if run is None or ctx is None:
+        raise AutopilotConflictError(f"Autopilot run {run_id} evidence changed concurrently during decide_run")
     if resumable and opts.auto_advance:
         try:
             return _after_transition(state, _scheduler.drive_run(ctx, run_id))
         except _scheduler.AdvanceInProgress:
-            if expected_id is None:
+            if opts.expected_decision_id is None:
                 raise
             return _store.load_run_state(state, run_id)[1]
     return _after_transition(state, run)

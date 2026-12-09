@@ -87,6 +87,7 @@ class StartOptions:
     owner_receipts: bool = False
     leaf_skills: dict[str, str | list[str]] | None = None
     workspace_dir: Path | None = None
+    acceptance_command: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -101,6 +102,8 @@ class DecisionOptions:
     on_event: EventCallback | None = None
     heartbeat_interval_seconds: float | None = None
     require_pending: bool = False
+    wall_seconds: int | None = None
+    max_rounds: int | None = None
 
 
 @dataclass(frozen=True)
@@ -123,6 +126,8 @@ class ExecContext:
     clock: ClockFn | None = None
     on_event: EventCallback | None = None
     heartbeat_interval_seconds: float | None = None
+    workspace_snapshot: tuple[dict[str, Any], str | None] | None = None
+    preverified_captures: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -161,6 +166,7 @@ class DispatchTicket:
     workspace_baseline_head: str | None = None
     round_start_head: str | None = None
     require_repo_view: bool = False
+    acceptance_command: dict[str, Any] | None = None
 
     @property
     def timeout_sources(self) -> dict[str, str]:
@@ -195,6 +201,8 @@ class LeafOutcome:
     timeout_reason: str | None = None
     workspace_receipt: dict[str, Any] | None = None
     workspace_artifact: dict[str, Any] | None = None
+    launched: bool = True
+    elapsed_seconds: float | None = None
 
 
 def _read_clock(clock: ClockFn) -> float:

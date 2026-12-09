@@ -1802,27 +1802,39 @@ def test_write_exclusive_meta_fd_fsyncs_parent_before_unlink(
     real_link, real_fsync, real_unlink = os.link, os.fsync, os.unlink
     repo_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:
+        linked_target = False
+
         def tracked_link(*args: Any, **kwargs: Any) -> None:
-            events.append("link")
+            nonlocal linked_target
+            if len(args) >= 2 and str(args[1]) == "commit.json":
+                linked_target = True
+                events.append("link")
             real_link(*args, **kwargs)
 
         def tracked_fsync(fd: int) -> None:
-            if fd == repo_fd:
+            if fd == repo_fd and linked_target:
                 events.append("fsync_dir")
             real_fsync(fd)
 
         def tracked_unlink(*args: Any, **kwargs: Any) -> None:
-            events.append("unlink")
+            if args and linked_target and not str(args[0]).startswith(".pending-j-"):
+                events.append("unlink")
             real_unlink(*args, **kwargs)
 
         with monkeypatch.context() as mp:
+            # Verify portable link->fsync->unlink->fsync fallback when native atomic rename is unavailable.
+            from ergora.storage import assets
+
+            mp.setattr(assets, "_linux_renameat2_noreplace", lambda *a, **kw: False)
+            mp.setattr(assets, "_darwin_renameatx_noreplace", lambda *a, **kw: False)
             mp.setattr(os, "link", tracked_link)
             mp.setattr(os, "fsync", tracked_fsync)
             mp.setattr(os, "unlink", tracked_unlink)
             _workspace._write_exclusive_meta_fd(repo_fd, "commit.json", b'{"ok":true}\n')
     finally:
         os.close(repo_fd)
-    assert events == ["link", "fsync_dir", "unlink"]
+    assert events == ["link", "fsync_dir", "unlink", "fsync_dir"]
+    assert (tmp_path / "commit.json").stat().st_nlink == 1
     assert (tmp_path / "commit.json").read_bytes() == b'{"ok":true}\n'
 
 
@@ -1999,15 +2011,11 @@ def test_r14_default_optimization_loop_native_dispatch_and_r13_envelope_and_inte
                 }),
             ),
         )
-    real_append = _events.append_event
-
-    def fail_retry_event(rdir, event, details, **kw):
-        if event == "failed_leaves_retried":
-            raise OSError("Simulated event write crash after save_run_state")
-        return real_append(rdir, event, details, **kw)
+    def fail_retry_event(rdir, details, **kw):
+        raise OSError("Simulated event write crash after save_run_state")
 
     with monkeypatch.context() as mp:
-        mp.setattr(_events, "append_event", fail_retry_event)
+        mp.setattr(_events, "append_retry_event", fail_retry_event)
         with pytest.raises(OSError, match="Simulated event write crash"):
             engine.retry_failed_run(state_env, failed_env["run_id"], leaf_runner=fail_dev_once)
 
