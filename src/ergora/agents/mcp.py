@@ -446,6 +446,48 @@ def verify_repo_materialization(
         raise ValueError("Repository materialization differs from its reserved Git objects")
 
 
+def _git_object_view_inventory_paths(repo: dict[str, Any]) -> list[str]:
+    git_dir_raw = repo.get("git_dir")
+    commit = repo.get("commit")
+    tree_sha = repo.get("tree_sha")
+    inventory_sha = repo.get("inventory_sha256")
+    repo_raw = repo.get("repository")
+    if not all(isinstance(val, str) for val in (git_dir_raw, commit, tree_sha, inventory_sha, repo_raw)):
+        raise ValueError("Repository git-objects descriptor is malformed")
+    git_dir = Path(cast(str, git_dir_raw))
+    common_raw = repo.get("common_dir")
+    common_dir = Path(common_raw) if isinstance(common_raw, str) else None
+    repo_root = Path(cast(str, repo_raw))
+    worktree = None if (not repo_root.exists() or repo_root.resolve() == git_dir.resolve()) else repo_root
+    verify_git_store_isolation(git_dir, common_dir, worktree=worktree)
+    store = _GitObjectStore(git_dir)
+    try:
+        objects = store.index_objects(
+            cast(str, commit), repo.get("paths"), repo.get("overlay", {}), cast(str, tree_sha),
+        )
+        if _git_inventory_sha256(objects) != inventory_sha:
+            raise ValueError("Repository materialization inventory differs from its descriptor")
+        return sorted(objects)
+    finally:
+        store.close()
+
+
+def repo_view_inventory_paths(repo: dict[str, Any]) -> list[str]:
+    """Return verified repository-relative paths exposed by a sealed or git-objects repo view."""
+    if repo.get("mode") == "git-objects":
+        return _git_object_view_inventory_paths(repo)
+    files = repo.get("files")
+    if isinstance(files, dict):
+        return [key for key in files if isinstance(key, str)]
+    if isinstance(files, list):
+        return [
+            item if isinstance(item, str) else item["path"]
+            for item in files
+            if isinstance(item, str) or (isinstance(item, dict) and isinstance(item.get("path"), str))
+        ]
+    return []
+
+
 @dataclass(frozen=True, slots=True)
 class _RepoViewOptions:
     paths: list[str] | None = None

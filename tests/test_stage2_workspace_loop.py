@@ -250,9 +250,13 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
             )
             return {"status": "succeeded", "summary": f"committed round {round_num}", "response": f"round {round_num} done"}
         assert path == "root/review"
-        # Downstream reviewer must receive the host-verified workspace receipt and mid-run note.
+        # Downstream factual reviewer receives commit IDs without author commit subjects, plus the mid-run note.
+        round_short_head = subprocess.run(
+            ["git", "rev-parse", "--short=7", "HEAD"], cwd=repo, capture_output=True, text=True, check=True,
+        ).stdout.strip()
         assert "Host-Verified Workspace Receipt" in req["task_text"]
-        assert f"opt round {round_num}" in req["task_text"]
+        assert round_short_head in req["task_text"]
+        assert f"opt round {round_num}" not in req["task_text"]
         assert f"bench_r{round_num}.json" in req["task_text"]
         assert injected_note in req["task_text"]
         if round_num == 1:

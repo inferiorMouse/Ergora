@@ -6,8 +6,11 @@ import hashlib
 import json
 import os
 import re
+import sys
+import unicodedata
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from itertools import chain
 from pathlib import Path, PurePosixPath
@@ -17,7 +20,15 @@ from typing import Any
 from weakref import WeakKeyDictionary, WeakMethod, ref
 
 from ergora.agents import mcp as task_mcp
-from ergora.autopilot import _events, _evidence, _owner_receipts, _workspace, profiles, specialist_selection
+from ergora.autopilot import (
+    _events,
+    _evidence,
+    _owner_receipts,
+    _projections,
+    _workspace,
+    profiles,
+    specialist_selection,
+)
 from ergora.autopilot._rounds import compact_round_history, resolve_round_history
 from ergora.autopilot._types import (
     MAX_CONTEXT_FILE_BYTES,
@@ -42,6 +53,7 @@ from ergora.storage.assets import (
     canonical_sha256,
     check_input_path,
     decode_record,
+    fixed_file,
     fsync_directory,
     is_link,
     parse_json,
@@ -515,7 +527,214 @@ def read_repo_text(
     return rel, text, len(raw)
 
 
-def _snapshot_evidence_file(path: Path, *, max_bytes: int = MAX_EVIDENCE_FILE_BYTES) -> dict[str, Any]:
+def _is_case_insensitive_dir(directory: Path) -> bool:
+    if sys.platform == "win32":
+        return True
+    try:
+        resolved = directory.resolve(strict=True)
+        for entry in resolved.iterdir():
+            swapped = entry.name.swapcase()
+            if swapped == entry.name:
+                continue
+            try:
+                entry_stat = os.lstat(entry)
+            except OSError:
+                continue
+            alt = resolved / swapped
+            try:
+                alt_stat = os.lstat(alt)
+            except OSError:
+                return False
+            return os.path.samestat(entry_stat, alt_stat)
+    except OSError:
+        return False
+    return False
+
+
+def _dir_case_insensitive_for(parent: Path, name: str) -> bool:
+    if sys.platform == "win32":
+        return True
+    swapped = name.swapcase()
+    if swapped != name:
+        with suppress(OSError):
+            alt = parent / swapped
+            return alt.exists() and os.path.samefile(parent / name, alt)
+        return False
+    return _is_case_insensitive_dir(parent)
+
+
+def _actual_entry_name(parent: Path, part: str, *, case_insensitive: bool) -> str:
+    target = parent / part
+    part_nfc = unicodedata.normalize("NFC", part)
+    part_fold = part_nfc.casefold()
+    check_equiv = case_insensitive or sys.platform == "darwin"
+    try:
+        with os.scandir(parent) as it:
+            exact: str | None = None
+            same: str | None = None
+            for entry in it:
+                if entry.name == part:
+                    exact = entry.name
+                    if not check_equiv:
+                        break
+                elif check_equiv:
+                    ent_nfc = unicodedata.normalize("NFC", entry.name)
+                    if (case_insensitive and ent_nfc.casefold() == part_fold) or ent_nfc == part_nfc:
+                        with suppress(OSError):
+                            if os.path.samefile(entry.path, target):
+                                same = entry.name
+            return same or exact or part
+    except OSError:
+        return part
+
+
+def _repo_canonical_rel_and_ci_dirs(candidate: Path, project_repo: Path) -> tuple[str | None, bool, list[str]]:
+    try:
+        resolved_repo = project_repo.resolve(strict=True)
+        resolved_file = candidate.resolve(strict=True)
+        rel = resolved_file.relative_to(resolved_repo)
+    except (OSError, ValueError):
+        return None, False, []
+    root_ci = _is_case_insensitive_dir(resolved_repo)
+    if rel == Path("."):
+        return ".", root_ci, []
+    cur = resolved_repo
+    actual_parts: list[str] = []
+    ci_dirs: list[str] = []
+    for idx, part in enumerate(rel.parts):
+        part_ci = root_ci or _dir_case_insensitive_for(cur, part)
+        if not root_ci and part_ci and idx > 0:
+            ci_dirs.append(PurePosixPath(*actual_parts).as_posix())
+        actual = _actual_entry_name(cur, part, case_insensitive=part_ci)
+        actual_parts.append(actual)
+        cur = cur / actual
+    return PurePosixPath(*actual_parts).as_posix(), root_ci or bool(ci_dirs), ci_dirs
+
+
+def _repo_canonical_rel_and_ci(candidate: Path, project_repo: Path) -> tuple[str | None, bool]:
+    rel, saw_ci, _ = _repo_canonical_rel_and_ci_dirs(candidate, project_repo)
+    return rel, saw_ci
+
+
+def _repo_canonical_rel(candidate: Path, project_repo: Path) -> str | None:
+    rel, _, _ = _repo_canonical_rel_and_ci_dirs(candidate, project_repo)
+    return rel
+
+
+def _probe_policy_rule_ci_dirs(repo: Path, extra: Any) -> list[str]:
+    if not isinstance(extra, dict):
+        return []
+    raw_rules: list[str] = []
+    if isinstance(extra.get("author_narrative_attachments"), list):
+        raw_rules.extend(x for x in extra["author_narrative_attachments"] if isinstance(x, str))
+    if isinstance(extra.get("attachment_scopes"), dict):
+        raw_rules.extend(k for k in extra["attachment_scopes"] if isinstance(k, str))
+    found: list[str] = []
+    for raw in raw_rules:
+        with suppress(ValueError):
+            canon = _projections.canonical_attachment_path(raw)
+            parent = PurePosixPath(canon).parent
+            if parent != PurePosixPath("."):
+                cur = repo
+                built: list[str] = []
+                for part in parent.parts:
+                    cur = cur / part
+                    built.append(part)
+                    if cur.is_dir() and _is_case_insensitive_dir(cur):
+                        found.append(PurePosixPath(*built).as_posix())
+    return found
+
+
+def _detect_fs_sensitivity(
+    repo: Path,
+    inputs: dict[str, Any],
+    evidence_files: tuple[Path, ...],
+) -> tuple[bool, list[str], bool]:
+    root_ci = _is_case_insensitive_dir(repo)
+    unicode_norm = sys.platform == "darwin" or root_ci
+    if root_ci:
+        return True, [], True
+    candidates: list[Path] = []
+    if inputs.get("task_file"):
+        candidates.append(repo / str(inputs["task_file"]))
+    candidates.extend(repo / str(src) for src in inputs.get("context_files") or ())
+    for spec in inputs.get("source_excerpts") or ():
+        if isinstance(spec, dict) and isinstance(spec.get("path"), str):
+            candidates.append(repo / spec["path"])
+    candidates.extend(p.expanduser() for p in evidence_files)
+    ci_dirs: set[str] = set(_probe_policy_rule_ci_dirs(repo, inputs.get("extra")))
+    for cand in candidates:
+        _, _, dirs = _repo_canonical_rel_and_ci_dirs(cand, repo)
+        ci_dirs.update(dirs)
+    return False, sorted(ci_dirs), unicode_norm
+
+
+def _repo_view_rel_paths(repo_view: dict[str, Any] | Path) -> list[str]:
+    if isinstance(repo_view, Path):
+        if not repo_view.is_file():
+            return []
+        view = decode_record(read_regular_bytes(repo_view, max_bytes=2 << 20, reject_symlink_ancestors=True))
+    elif isinstance(repo_view, dict):
+        view = repo_view
+    else:
+        return []
+    return task_mcp.repo_view_inventory_paths(view) if isinstance(view, dict) else []
+
+
+def record_repo_view_ci_dirs(context: dict[str, Any], repo: Path, repo_view: dict[str, Any] | Path) -> None:
+    """Record any individually casefolded subdirectories exposed through a pinned repo_view."""
+    if context.get("case_insensitive_fs"):
+        return
+    resolved_repo = repo.resolve()
+    checked: set[str] = set()
+    found: set[str] = set(context.get("case_insensitive_dirs") or ())
+    for rel_str in _repo_view_rel_paths(repo_view):
+        if "/" not in rel_str:
+            continue
+        parent = PurePosixPath(rel_str).parent
+        built: list[str] = []
+        cur = resolved_repo
+        for part in parent.parts:
+            built.append(part)
+            key = "/".join(built)
+            cur = cur / part
+            if key in checked:
+                continue
+            checked.add(key)
+            if cur.is_dir() and _is_case_insensitive_dir(cur):
+                found.add(key)
+    if found:
+        context["case_insensitive_dirs"] = sorted(found)
+
+
+def _evidence_source_paths(
+    path: Path,
+    selected: Path,
+    name: str,
+    project_repo: Path | None,
+) -> tuple[list[str], list[str]]:
+    sources: list[str] = []
+    repo_rel = _repo_canonical_rel(selected, project_repo) if project_repo is not None else None
+    in_repo = bool(repo_rel and repo_rel != ".")
+    if in_repo and repo_rel is not None:
+        sources.append(repo_rel)
+    if not path.is_absolute():
+        with suppress(ValueError):
+            if rel := _projections.canonical_attachment_path(path.as_posix()):
+                sources.append(rel)
+    if selected.name != name:
+        sources.append(selected.name)
+    # Preserve basename ambiguity whenever repository-relative identity cannot be established.
+    ambiguous = [] if in_repo else list(dict.fromkeys([selected.name, name]))
+    return list(dict.fromkeys(sources)), ambiguous
+
+
+def _snapshot_evidence_file(
+    path: Path,
+    *,
+    max_bytes: int = MAX_EVIDENCE_FILE_BYTES,
+    project_repo: Path | None = None,
+) -> dict[str, Any]:
     selected = path.expanduser()
     name = SAFE_SLUG_RE.sub("_", selected.name).strip("._-")[:128] or "evidence"
     raw = read_regular_bytes(selected, max_bytes=max_bytes, reject_symlink_ancestors=True)
@@ -525,14 +744,32 @@ def _snapshot_evidence_file(path: Path, *, max_bytes: int = MAX_EVIDENCE_FILE_BY
         raise ValueError(f"Operator evidence must be UTF-8 text: {name}") from error
     if "\x00" in text:
         raise ValueError(f"Operator evidence cannot contain NUL bytes: {name}")
-    return {"name": name, "sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw), "text": text}
+    entry: dict[str, Any] = {"name": name, "sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw), "text": text}
+    source_paths, ambiguous_sources = _evidence_source_paths(path, selected, name, project_repo)
+    if source_paths:
+        entry["source_paths"] = source_paths
+    if ambiguous_sources:
+        entry["ambiguous_sources"] = ambiguous_sources
+    return entry
 
 
-def _make_frozen_evidence_entry(name: str, text: str, *, max_bytes: int = MAX_EVIDENCE_FILE_BYTES) -> dict[str, Any]:
+def _make_frozen_evidence_entry(
+    name: str,
+    text: str,
+    *,
+    max_bytes: int = MAX_EVIDENCE_FILE_BYTES,
+    source_paths: list[str] | None = None,
+    ambiguous_sources: list[str] | None = None,
+) -> dict[str, Any]:
     raw = text.encode("utf-8")
     if len(raw) > max_bytes or "\x00" in text:
         raise ValueError(f"Review packet attachment {name} exceeds {max_bytes} byte limit or is invalid")
-    return {"name": name, "sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw), "text": text}
+    entry: dict[str, Any] = {"name": name, "sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw), "text": text}
+    if source_paths:
+        entry["source_paths"] = list(dict.fromkeys(source_paths))
+    if ambiguous_sources:
+        entry["ambiguous_sources"] = list(dict.fromkeys(ambiguous_sources))
+    return entry
 
 
 def _packet_context_entries(packet: dict, prefix: str, *, max_entry_bytes: int = MAX_EVIDENCE_FILE_BYTES) -> tuple[list[dict], list[str]]:
@@ -545,7 +782,7 @@ def _packet_context_entries(packet: dict, prefix: str, *, max_entry_bytes: int =
         blob = source["blobs"][oid]
         slug = SAFE_SLUG_RE.sub("_", path)[:80]
         name = f"{prefix}-ctx{number:02d}-{slug}"
-        entries.append(_make_frozen_evidence_entry(name, blob["text"], max_bytes=max_entry_bytes))
+        entries.append(_make_frozen_evidence_entry(name, blob["text"], max_bytes=max_entry_bytes, source_paths=[path]))
         index.append(f"- {path} ({revision}, sha256={blob['sha256']}): {name}")
     return entries, index
 
@@ -594,14 +831,47 @@ def _snapshot_review_packet(
         f"## Requirements ({req['name']}, sha256={req['sha256']})",
         req["text"].rstrip("\n"),
     ]
-    entries = [_make_frozen_evidence_entry(f"{prefix}-summary.md", "\n".join(summary_lines) + "\n", max_bytes=max_entry_bytes)]
+    change_sources: list[str] = []
+    for item in changes:
+        for key in ("path", "previous_path", "old_path"):
+            raw_p = item.get(key)
+            if isinstance(raw_p, str) and raw_p:
+                change_sources.append(raw_p)
+    summary_ambiguous: list[str] = [
+        *([str(req["name"])] if isinstance(req.get("name"), str) and req["name"] else []),
+        *(str(doc["name"]) for doc in ev_docs if isinstance(doc.get("name"), str) and doc["name"]),
+    ]
+    summary_sources: list[str] = [*change_sources, *contexts, *summary_ambiguous]
+    entries = [
+        _make_frozen_evidence_entry(
+            f"{prefix}-summary.md",
+            "\n".join(summary_lines) + "\n",
+            max_bytes=max_entry_bytes,
+            source_paths=summary_sources or None,
+            ambiguous_sources=summary_ambiguous or None,
+        )
+    ]
     for idx, doc in enumerate(ev_docs, start=1):
         safe_doc = SAFE_SLUG_RE.sub("_", str(doc["name"])).strip("._-")[:80] or f"doc-{idx}"
-        entries.append(_make_frozen_evidence_entry(f"{prefix}-ev{idx:02d}-{safe_doc}", doc["text"], max_bytes=max_entry_bytes))
+        doc_name = str(doc["name"])
+        entries.append(
+            _make_frozen_evidence_entry(
+                f"{prefix}-ev{idx:02d}-{safe_doc}",
+                doc["text"],
+                max_bytes=max_entry_bytes,
+                source_paths=[doc_name],
+                ambiguous_sources=[doc_name],
+            )
+        )
     entries.extend(context_entries)
     diff_text = str(packet["source"].get("diff") or "")
     if diff_text:
-        entries.append(_make_frozen_evidence_entry(f"{prefix}-diff.patch", diff_text, max_bytes=max_entry_bytes))
+        diff_sources = [*change_sources, *_extract_unified_diff_paths(diff_text.split("\n"))]
+        entries.append(
+            _make_frozen_evidence_entry(
+                f"{prefix}-diff.patch", diff_text, max_bytes=max_entry_bytes, source_paths=diff_sources,
+            )
+        )
     metadata = {
         "packet_sha256": packet_sha,
         "repository": dict(repo),
@@ -624,7 +894,13 @@ def _expand_packet_diff_chunks(entries: list[dict[str, Any]], packet_meta: dict[
         if item["name"] == diff_name and item["size"] > MAX_CONTEXT_FILE_BYTES:
             chunks = _evidence.split_attachment(item["text"].encode("utf-8"))
             for idx, chunk in enumerate(chunks, start=1):
-                expanded.append(_make_frozen_evidence_entry(f"{prefix}-diff-part{idx:02d}.patch", chunk.decode("utf-8")))
+                expanded.append(
+                    _make_frozen_evidence_entry(
+                        f"{prefix}-diff-part{idx:02d}.patch",
+                        chunk.decode("utf-8"),
+                        source_paths=item.get("source_paths"),
+                    )
+                )
         else:
             expanded.append(item)
     return expanded
@@ -709,13 +985,18 @@ def _register_spilled_evidence(entry: dict[str, Any], staging: Path, index: int)
         provenance={"name": entry["name"]},
         sealed_readonly=True,
     )
-    return {
+    spilled_entry: dict[str, Any] = {
         "name": entry["name"],
         "uri": f"evidence/{locator}",
         "sha256": entry["sha256"],
         "size": entry["size"],
         "handle": handle,
     }
+    if isinstance(entry.get("source_paths"), list) and entry["source_paths"]:
+        spilled_entry["source_paths"] = list(entry["source_paths"])
+    if isinstance(entry.get("ambiguous_sources"), list) and entry["ambiguous_sources"]:
+        spilled_entry["ambiguous_sources"] = list(entry["ambiguous_sources"])
+    return spilled_entry
 
 
 def _collect_evidence_snapshots(
@@ -724,12 +1005,16 @@ def _collect_evidence_snapshots(
     *,
     max_file_bytes: int = MAX_EVIDENCE_FILE_BYTES,
     enforce_inline_total: bool = True,
+    project_repo: Path | None = None,
 ) -> list[dict[str, Any]]:
     snapshots = []
     used = 0
     total_limit = MAX_EVIDENCE_FILE_BYTES if enforce_inline_total else MAX_SPILLED_EVIDENCE_BYTES
     max_items = profiles.MAX_CONTEXT_FILES if enforce_inline_total else profiles.MAX_CONTEXT_FILES + MAX_SPILLED_EVIDENCE_FILES
-    for item in chain(packet_entries, (_snapshot_evidence_file(p, max_bytes=max_file_bytes) for p in evidence_files)):
+    for item in chain(
+        packet_entries,
+        (_snapshot_evidence_file(p, max_bytes=max_file_bytes, project_repo=project_repo) for p in evidence_files),
+    ):
         if len(snapshots) >= max_items:
             raise ValueError(f"Combined operator evidence exceeds {max_items} files")
         used += item["size"]
@@ -746,9 +1031,10 @@ def _validate_inline_evidence(files: list[dict], combined_bytes: int) -> None:
         raise ValueError(f"Combined operator evidence and context exceed {MAX_TOTAL_CONTEXT_BYTES} byte limit")
 
 
-def _context_file(repo: Path, source: str, remaining: int, staging: Path | None, index: int) -> tuple[dict, int]:
+def _context_file(repo: Path, source: str, remaining: int, staging: Path | None, index: int) -> tuple[dict[str, Any], int]:
     path = check_input_path(repo / source, repo)
     before = path.stat()
+    entry: dict[str, Any]
     if before.st_size <= min(remaining, MAX_CONTEXT_FILE_BYTES):
         raw = read_regular_bytes(path, max_bytes=min(remaining, MAX_CONTEXT_FILE_BYTES), reject_symlink_ancestors=True)
         text = raw.decode("utf-8")
@@ -774,6 +1060,8 @@ def _context_file(repo: Path, source: str, remaining: int, staging: Path | None,
         handle = LocalReadOnlyArtifactStore().register(root, locator, block_table_dir=staging / "blocks",
             media_type="application/octet-stream", provenance={"source": source}, sealed_readonly=True)
         entry, used = {"source": source, "uri": f"context/{locator}", "handle": handle}, 0
+    if (canon_rel := _repo_canonical_rel(path, repo)) is not None and canon_rel != source:
+        entry["source_paths"] = [canon_rel]
     after = path.stat()
     if not os.path.samestat(before, after) or (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
             after.st_size, after.st_mtime_ns, after.st_ctime_ns):
@@ -1166,6 +1454,452 @@ def _workspace_artifact_repo_view(
     return None
 
 
+def _filter_external_grants_for_projection(
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    external: dict[str, dict[str, Any]],
+    projection: _projections.LeafProjection,
+) -> dict[str, dict[str, Any]]:
+    if not external:
+        return {}
+    context = run.get("initial_context") or {}
+    ctx_items = {
+        item["uri"]: item
+        for item in context.get("context_files", ())
+        if isinstance(item, dict) and isinstance(item.get("uri"), str)
+    }
+    ev_items = {
+        item["uri"]: item
+        for item in spilled_evidence(context)
+        if isinstance(item, dict) and isinstance(item.get("uri"), str)
+    }
+    filtered: dict[str, dict[str, Any]] = {}
+    for uri, grant in external.items():
+        if uri in ctx_items:
+            if projection.strip_context_files or not _projections.attachment_entry_visible_for_leaf(
+                run, leaf, ctx_items[uri], projection=projection,
+            ):
+                continue
+        elif uri in ev_items and (
+            projection.strip_operator_evidence
+            or not _projections.attachment_entry_visible_for_leaf(run, leaf, ev_items[uri], projection=projection)
+        ):
+            continue
+        filtered[uri] = grant
+    return filtered
+
+
+def _resolve_leaf_repo_view(
+    directory: Path,
+    run: dict,
+    leaf: dict,
+    workspace_artifacts: list[dict[str, Any]] | None,
+    *,
+    verify: bool,
+) -> dict | None:
+    if "workspace" not in leaf["permissions"]["read"]:
+        return None
+    context = run["initial_context"]
+    direct_ws_producers = _direct_workspace_producers(run, leaf)
+    is_workspace_loop = (run.get("admission") or {}).get("coverage", {}).get("kind") == "workspace-loop"
+    must_use_candidate_view = bool(direct_ws_producers) or (is_workspace_loop and leaf.get("role") == "reviewer")
+    if must_use_candidate_view or (workspace_artifacts and leaf.get("readonly_safe")):
+        # Never fall back to pre-edit initial repo_view once a workspace writer exists or for
+        # workspace-loop reviewers, even if readonly_safe is unset.
+        return (
+            _workspace_artifact_repo_view(directory, leaf, workspace_artifacts, direct_ws_producers, verify=verify)
+            if leaf.get("readonly_safe")
+            else None
+        )
+    if "repo_view" in context:
+        view = decode_record(read_regular_bytes(directory / "artifacts/repo-view.json",
+                             max_bytes=2 << 20, reject_symlink_ancestors=True))
+        if (view["root"] != str(directory / "artifacts/repo")
+                or context["repo_view"] != {"commit": view["commit"], "sha256": canonical_sha256(view)}):
+            raise ValueError("Repository view differs from its original grant")
+        return view
+    return None
+
+
+_GIT_ESCAPE_MAP: dict[str, int] = {
+    "\\": ord("\\"),
+    '"': ord('"'),
+    "a": 0x07,
+    "b": 0x08,
+    "f": 0x0C,
+    "n": 0x0A,
+    "r": 0x0D,
+    "t": 0x09,
+    "v": 0x0B,
+}
+
+
+def _unquote_git_path(raw: str) -> str:
+    """Decode Git C-style quoted pathnames (including UTF-8 octal byte escapes)."""
+    text = raw.strip()
+    if len(text) < 2 or text[0] != '"' or text[-1] != '"':
+        return text
+    inner = text[1:-1]
+    out = bytearray()
+    idx = 0
+    while idx < len(inner):
+        ch = inner[idx]
+        if ch == "\\" and idx + 1 < len(inner):
+            nxt = inner[idx + 1]
+            if nxt in _GIT_ESCAPE_MAP:
+                out.append(_GIT_ESCAPE_MAP[nxt])
+                idx += 2
+                continue
+            if idx + 3 < len(inner) and all(c in "01234567" for c in inner[idx + 1 : idx + 4]):
+                out.append(int(inner[idx + 1 : idx + 4], 8) & 0xFF)
+                idx += 4
+                continue
+        out.extend(ch.encode("utf-8"))
+        idx += 1
+    return out.decode("utf-8", errors="surrogateescape")
+
+
+def _split_git_arrow(text: str) -> list[str]:
+    in_quote = False
+    escaped = False
+    for idx in range(len(text)):
+        ch = text[idx]
+        if escaped:
+            escaped = False
+        elif ch == "\\" and in_quote:
+            escaped = True
+        elif ch == '"':
+            in_quote = not in_quote
+        elif not in_quote and text.startswith(" -> ", idx):
+            return [text[:idx], text[idx + 4 :]]
+    return [text]
+
+
+def _git_status_paths(lines: Any) -> list[str]:
+    paths: list[str] = []
+    for raw in lines or ():
+        if isinstance(raw, str) and len(raw) >= 4:
+            for part in _split_git_arrow(raw[3:].strip()):
+                if cleaned := _unquote_git_path(part):
+                    paths.append(cleaned)
+    return paths
+
+
+def _diff_stat_paths(stat_text: Any) -> list[str]:
+    if not isinstance(stat_text, str):
+        return []
+    return [
+        candidate
+        for line in stat_text.splitlines()
+        if " | " in line and (candidate := _unquote_git_path(line.rsplit(" | ", 1)[0]))
+    ]
+
+
+def _strip_git_ab_prefix(raw: str, prefix: str) -> str:
+    cleaned = _unquote_git_path(raw)
+    return cleaned[len(prefix) :] if cleaned.startswith(prefix) else cleaned
+
+
+def _consume_git_diff_token(rest: str) -> tuple[str, str]:
+    text = rest.lstrip()
+    if not text:
+        return "", ""
+    if text[0] == '"':
+        escaped = False
+        for idx in range(1, len(text)):
+            if escaped:
+                escaped = False
+            elif text[idx] == "\\":
+                escaped = True
+            elif text[idx] == '"':
+                return text[: idx + 1], text[idx + 1 :].lstrip()
+        return text, ""
+    if (sep := text.find(' "b/')) != -1:
+        return text[:sep], text[sep + 1 :]
+    if (sep := text.find(" b/")) != -1:
+        return text[:sep], text[sep + 1 :]
+    parts = text.split(" ", 1)
+    return (parts[0], parts[1].lstrip()) if len(parts) == 2 else (parts[0], "")
+
+
+def _split_unquoted_diff_git_pair(text: str) -> tuple[str, str]:
+    first, second = "", ""
+    pos = text.find(" b/")
+    while pos != -1:
+        cand_a, cand_b = text[:pos], text[pos + 1 :]
+        if _strip_git_ab_prefix(cand_a, "a/") == _strip_git_ab_prefix(cand_b, "b/"):
+            return cand_a, cand_b
+        if not first:
+            first, second = cand_a, cand_b
+        pos = text.find(" b/", pos + 1)
+    if first:
+        return first, second
+    head, tail = _consume_git_diff_token(text)
+    return head, tail.strip()
+
+
+def _parse_diff_git_header(rest: str) -> list[str]:
+    text = rest.strip()
+    if not text:
+        return []
+    if text.startswith('"'):
+        first, tail = _consume_git_diff_token(text)
+        second = tail.strip()
+    elif (sep := text.find(' "b/')) != -1:
+        first, second = text[:sep], text[sep + 1 :].strip()
+    else:
+        first, second = _split_unquoted_diff_git_pair(text)
+    paths: list[str] = []
+    if first:
+        paths.append(_strip_git_ab_prefix(first, "a/"))
+    if second:
+        paths.append(_strip_git_ab_prefix(second, "b/"))
+    return paths
+
+
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _extract_diff_line_paths(line: str) -> list[str]:
+    if line.startswith("diff --git "):
+        return _parse_diff_git_header(line[11:])
+    for prefix in ("rename from ", "rename to ", "copy from ", "copy to "):
+        if line.startswith(prefix):
+            return [_unquote_git_path(line[len(prefix) :])]
+    if line.startswith(("--- ", "+++ ")):
+        raw_target = line[4:].strip()
+        if raw_target == "/dev/null":
+            return []
+        if not raw_target.startswith('"') and "\t" in raw_target:
+            raw_target = raw_target.split("\t", 1)[0]
+        return [_strip_git_ab_prefix(raw_target, "a/" if line.startswith("--- ") else "b/")]
+    if line.startswith("Binary files ") and line.endswith(" differ") and " and " in line:
+        left, right = line[13:-7].split(" and ", 1)
+        return [
+            *([] if left.strip() == "/dev/null" else [_strip_git_ab_prefix(left, "a/")]),
+            *([] if right.strip() == "/dev/null" else [_strip_git_ab_prefix(right, "b/")]),
+        ]
+    return []
+
+
+_CAPTURED_EVIDENCE_HEADER_RE = re.compile(
+    r"^## Captured Evidence File: (.+) \(\d+ bytes\)(?: \(truncated\))?$",
+    re.DOTALL,
+)
+_TRUNCATED_INVENTORY_PATH_RE = re.compile(r"\.\.\.#(?P<hash>[a-f0-9]{12})$")
+_TRUNCATED_JSON_SUFFIX = " ...[truncated]"
+
+
+def _advance_hunk_line(line: str, old_rem: int, new_rem: int) -> tuple[bool, int, int]:
+    if line.startswith("-"):
+        return True, max(0, old_rem - 1), new_rem
+    if line.startswith("+"):
+        return True, old_rem, max(0, new_rem - 1)
+    if line.startswith(" ") or line == "":
+        return True, max(0, old_rem - 1), max(0, new_rem - 1)
+    if line.startswith("\\ "):
+        return True, old_rem, new_rem
+    return False, 0, 0
+
+
+def _extract_unified_diff_paths(lines: Iterable[str]) -> list[str]:
+    paths: list[str] = []
+    old_rem = new_rem = 0
+    for line in lines:
+        if old_rem > 0 or new_rem > 0:
+            consumed, old_rem, new_rem = _advance_hunk_line(line, old_rem, new_rem)
+            if consumed:
+                continue
+        if (match := _HUNK_HEADER_RE.match(line)) is not None:
+            old_rem = 1 if match.group(2) is None else int(match.group(2))
+            new_rem = 1 if match.group(4) is None else int(match.group(4))
+            continue
+        paths.extend(_extract_diff_line_paths(line))
+    return paths
+
+
+def _extract_captured_header_candidates(header_lines: list[str]) -> list[str]:
+    found: list[str] = []
+    for idx in range(len(header_lines)):
+        if not header_lines[idx].startswith("## Captured Evidence File: "):
+            continue
+        if (match := _CAPTURED_EVIDENCE_HEADER_RE.match("\n".join(header_lines[idx:]))) is not None:
+            found.append(match.group(1))
+    return found
+
+
+def _scan_sealed_workspace_artifact(directory: Path, artifact: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Extract changed diff paths (strictly inside diff fences) and full captured-evidence paths."""
+    handle = artifact.get("handle")
+    locator = handle.get("locator") if isinstance(handle, dict) else None
+    if not isinstance(locator, str) or not locator:
+        return [], []
+    with fixed_file(directory / "artifacts" / "workspace", locator, "Workspace artifact") as (stream, _details):
+        raw = stream.read(_workspace.MAX_WORKSPACE_ARTIFACT_BYTES + 1)
+    if len(raw) > _workspace.MAX_WORKSPACE_ARTIFACT_BYTES:
+        raise ValueError("Sealed workspace artifact exceeds maximum byte limit")
+    lines = raw.decode("utf-8", errors="replace").split("\n")
+    diff_paths: list[str] = []
+    evidence_paths: list[str] = []
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        if line.startswith(("## Round Diff vs ", "## Cumulative Diff vs Baseline ")):
+            idx = _consume_diff_section(lines, idx + 1, diff_paths)
+        elif line.startswith("## Captured Evidence File: "):
+            idx = _consume_evidence_section(lines, idx, evidence_paths)
+        else:
+            idx += 1
+    return diff_paths, evidence_paths
+
+
+def _consume_diff_section(lines: list[str], start: int, diff_paths: list[str]) -> int:
+    idx = start
+    while idx < len(lines) and lines[idx] != "```diff":
+        if lines[idx].startswith("## "):
+            return idx
+        idx += 1
+    if idx >= len(lines):
+        return idx
+    idx += 1
+    block: list[str] = []
+    old_rem = new_rem = 0
+    while idx < len(lines):
+        line = lines[idx]
+        if old_rem > 0 or new_rem > 0:
+            consumed, old_rem, new_rem = _advance_hunk_line(line, old_rem, new_rem)
+            if consumed:
+                block.append(line)
+                idx += 1
+                continue
+        if line == "```":
+            idx += 1
+            break
+        if (match := _HUNK_HEADER_RE.match(line)) is not None:
+            old_rem = 1 if match.group(2) is None else int(match.group(2))
+            new_rem = 1 if match.group(4) is None else int(match.group(4))
+        block.append(line)
+        idx += 1
+    diff_paths.extend(_extract_unified_diff_paths(block))
+    return idx
+
+
+def _consume_evidence_section(lines: list[str], start: int, evidence_paths: list[str]) -> int:
+    header_lines: list[str] = [lines[start]]
+    idx = start + 1
+    while idx < len(lines):
+        line = lines[idx]
+        if line == "```text" and (recovered := _extract_captured_header_candidates(header_lines)):
+            evidence_paths.extend(recovered)
+            idx += 1
+            while idx < len(lines) and lines[idx] != "```":
+                idx += 1
+            return idx + 1 if idx < len(lines) else idx
+        header_lines.append(line)
+        idx += 1
+    return idx
+
+
+def _sealed_workspace_artifact_paths(directory: Path, artifact: dict[str, Any]) -> list[str]:
+    """Extract changed diff paths (strictly inside diff fences) and full captured-evidence paths."""
+    diff_paths, evidence_paths = _scan_sealed_workspace_artifact(directory, artifact)
+    return [*diff_paths, *evidence_paths]
+
+
+def _verify_truncated_inventory_entry(item: dict[str, Any], evidence_paths: list[str]) -> None:
+    raw_path = item["path"]
+    trunc_match = _TRUNCATED_INVENTORY_PATH_RE.search(raw_path)
+    is_json_trunc = raw_path.endswith(_TRUNCATED_JSON_SUFFIX)
+    if trunc_match is None and not is_json_trunc:
+        return
+    if item.get("included") is not True:
+        raise ValueError(
+            f"Workspace capture omitted evidence entry {raw_path!r} has a truncated path and cannot be verified"
+        )
+    if trunc_match is None:
+        raise ValueError(
+            f"Workspace capture evidence entry {raw_path!r} has an unverifiable truncated path"
+        )
+    prefix = raw_path[: trunc_match.start()]
+    digest12 = trunc_match.group("hash")
+    if not any(
+        full.startswith(prefix) and hashlib.sha256(full.encode("utf-8")).hexdigest()[:12] == digest12
+        for full in evidence_paths
+    ):
+        raise ValueError(
+            f"Workspace capture included evidence entry {raw_path!r} could not be matched to a full captured path"
+        )
+
+
+def _workspace_capture_paths(
+    ws_receipt: dict[str, Any],
+    *,
+    artifact_paths: list[str] | None = None,
+    evidence_paths: list[str] | None = None,
+) -> list[str]:
+    dropped: list[str] = []
+    recovered_evidence = list(artifact_paths or ()) if evidence_paths is None else evidence_paths
+    for item in ws_receipt.get("captured_evidence_files") or ():
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+            continue
+        _verify_truncated_inventory_entry(item, recovered_evidence)
+        dropped.append(item["path"])
+    return [
+        *dropped,
+        *_git_status_paths(ws_receipt.get("git_status_short")),
+        *_diff_stat_paths(ws_receipt.get("round_diff_stat")),
+        *_diff_stat_paths(ws_receipt.get("baseline_diff_stat")),
+        *(artifact_paths or ()),
+    ]
+
+
+def check_workspace_capture_exclusions_for_receipt(
+    directory: Path,
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    capture: tuple[dict[str, Any], dict[str, Any]],
+    projection: _projections.LeafProjection,
+) -> None:
+    if not _projections.has_attachment_exclusions(run, projection):
+        return
+    ws_receipt, ws_artifact = capture
+    diff_paths, evidence_paths = _scan_sealed_workspace_artifact(directory, ws_artifact)
+    _projections.check_exposed_paths_for_leaf(
+        run,
+        leaf,
+        _workspace_capture_paths(
+            ws_receipt,
+            artifact_paths=[*diff_paths, *evidence_paths],
+            evidence_paths=evidence_paths,
+        ),
+        projection=projection,
+        label="Workspace capture",
+    )
+
+
+def _check_workspace_capture_exclusions(
+    directory: Path,
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    workspace_artifacts: list[dict[str, Any]] | None,
+    projection: _projections.LeafProjection,
+) -> None:
+    if not workspace_artifacts or not _projections.has_attachment_exclusions(run, projection):
+        return
+    for item in workspace_artifacts:
+        instance, run_id = item.get("instance"), item.get("run_id")
+        if not isinstance(instance, str) or not isinstance(run_id, str) or RUN_ID_RE.fullmatch(run_id) is None:
+            continue
+        capture = _workspace.load_verified_round_capture(
+            directory,
+            instance=instance,
+            agent_run_id=run_id,
+            expected_round=item.get("round"),
+            expected_artifact_sha256=item.get("sha256") if isinstance(item.get("sha256"), str) else None,
+        )
+        check_workspace_capture_exclusions_for_receipt(directory, run, leaf, capture, projection)
+
+
 def leaf_read_grants(
     directory: Path,
     run: dict,
@@ -1174,9 +1908,17 @@ def leaf_read_grants(
     extra_grants: tuple[list[dict[str, Any]] | None, list[dict[str, Any]] | None] | None = None,
     verify: bool = False,
 ) -> tuple[dict | None, dict | None]:
+    projection = _projections.effective_run_projection(run, leaf)
+    if projection.mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF:
+        return None, None
     context = run["initial_context"]
-    external = external_context(directory, context, verify=verify, leaf=leaf)
+    external = _filter_external_grants_for_projection(
+        run, leaf, external_context(directory, context, verify=verify, leaf=leaf), projection,
+    )
     spilled_upstream, workspace_artifacts = extra_grants if extra_grants is not None else (None, None)
+    if projection.strip_upstream_narrative:
+        spilled_upstream = None
+    _check_workspace_capture_exclusions(directory, run, leaf, workspace_artifacts, projection)
     for extra in (
         verify_spilled_upstream_grants(directory, spilled_upstream, verify=verify) if spilled_upstream else {},
         verify_workspace_artifact_grants(directory, workspace_artifacts, verify=verify) if workspace_artifacts else {},
@@ -1187,26 +1929,15 @@ def leaf_read_grants(
             if len(external) + len(extra) > MAX_EXTERNAL_ARTIFACTS:
                 raise ValueError(f"Combined external artifacts exceed {MAX_EXTERNAL_ARTIFACTS} handle limit")
             external.update(extra)
-    view = None
-    direct_ws_producers = _direct_workspace_producers(run, leaf)
-    is_workspace_loop = (run.get("admission") or {}).get("coverage", {}).get("kind") == "workspace-loop"
-    must_use_candidate_view = bool(direct_ws_producers) or (is_workspace_loop and leaf.get("role") == "reviewer")
-    if "workspace" in leaf["permissions"]["read"] and (
-        must_use_candidate_view or (workspace_artifacts and leaf.get("readonly_safe"))
-    ):
-        # Never fall back to pre-edit initial repo_view once a workspace writer exists or for
-        # workspace-loop reviewers, even if readonly_safe is unset.
-        view = (
-            _workspace_artifact_repo_view(directory, leaf, workspace_artifacts, direct_ws_producers, verify=verify)
-            if leaf.get("readonly_safe")
-            else None
+    view = (
+        None
+        if projection.strip_repo_view
+        else _resolve_leaf_repo_view(directory, run, leaf, workspace_artifacts, verify=verify)
+    )
+    if isinstance(view, dict) and _projections.has_attachment_exclusions(run, projection):
+        _projections.check_exposed_paths_for_leaf(
+            run, leaf, _repo_view_rel_paths(view), projection=projection, label="Repository view",
         )
-    elif "repo_view" in context and "workspace" in leaf["permissions"]["read"]:
-        view = decode_record(read_regular_bytes(directory / "artifacts/repo-view.json",
-                             max_bytes=2 << 20, reject_symlink_ancestors=True))
-        if (view["root"] != str(directory / "artifacts/repo")
-                or context["repo_view"] != {"commit": view["commit"], "sha256": canonical_sha256(view)}):
-            raise ValueError("Repository view differs from its original grant")
     return external or None, view
 
 
@@ -1220,19 +1951,48 @@ class _EvidenceResolutionPlan:
     total_bytes: int
 
 
+def _preview_evidence_spill(
+    raw_entries: list[dict[str, Any]],
+    plan: _EvidenceResolutionPlan,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], ValueError | None, list[dict[str, Any]]]:
+    summary_name = f"review-packet-{plan.packet_meta['packet_sha256'][:12]}-summary.md" if plan.packet_meta else None
+    inline_raw: list[dict[str, Any]] = []
+    spill_raw: list[dict[str, Any]] = []
+    partition_error: ValueError | None = None
+    if plan.artifact_staging is not None:
+        try:
+            inline_raw, spill_raw = _partition_evidence_entries(
+                raw_entries, base_files=plan.base_files, summary_name=summary_name
+            )
+        except ValueError as error:
+            partition_error = error
+    probe_spilled = [
+        {
+            "name": item["name"],
+            "handle": {},
+            **({"source_paths": item["source_paths"]} if item.get("source_paths") else {}),
+            **({"ambiguous_sources": item["ambiguous_sources"]} if item.get("ambiguous_sources") else {}),
+        }
+        for item in spill_raw
+    ] or [{"handle": {}}]
+    return inline_raw, spill_raw, partition_error, probe_spilled
+
+
 def _resolve_evidence_snapshots(
     raw_entries: list[dict[str, Any]],
     context: dict[str, Any],
     plan: _EvidenceResolutionPlan,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     expanded = _expand_packet_diff_chunks(raw_entries, plan.packet_meta)
+    inline_ctx = {**context, "evidence_files": expanded}
     if not _needs_evidence_spill(expanded, base_files=plan.base_files):
-        if plan.paged(context):
+        if plan.paged(inline_ctx):
             _evidence.task_mcp_parts(expanded)
         else:
             _validate_inline_evidence(expanded, plan.total_bytes + sum(item["size"] for item in expanded))
         return expanded, []
-    can_spill = plan.artifact_staging is not None and plan.paged({**context, "spilled_evidence": [{"handle": {}}]})
+    inline_raw, spill_raw, partition_error, probe_spilled = _preview_evidence_spill(raw_entries, plan)
+    can_spill = plan.artifact_staging is not None and plan.paged({**context, "spilled_evidence": probe_spilled})
     if not can_spill:
         if plan.base_files + len(expanded) > profiles.MAX_CONTEXT_FILES:
             label = (
@@ -1243,18 +2003,18 @@ def _resolve_evidence_snapshots(
             raise ValueError(f"{label} exceed {profiles.MAX_CONTEXT_FILES} files")
         if sum(item["size"] for item in expanded) > MAX_EVIDENCE_FILE_BYTES:
             raise ValueError(f"Combined operator evidence exceeds {MAX_EVIDENCE_FILE_BYTES} byte limit")
-        if plan.paged(context):
+        if plan.paged(inline_ctx):
             _evidence.task_mcp_parts(expanded)
         else:
             _validate_inline_evidence(expanded, plan.total_bytes + sum(item["size"] for item in expanded))
         return expanded, []
+    if partition_error is not None:
+        raise partition_error
     if plan.artifact_staging is None:
         raise RuntimeError("Spilled evidence staging requires an artifact_staging directory")
-    summary_name = f"review-packet-{plan.packet_meta['packet_sha256'][:12]}-summary.md" if plan.packet_meta else None
-    inline_raw, spill_raw = _partition_evidence_entries(
-        raw_entries, base_files=plan.base_files, summary_name=summary_name
-    )
     if inline_raw:
+        if not plan.paged({**context, "spilled_evidence": probe_spilled, "evidence_files": inline_raw}):
+            _validate_inline_evidence(inline_raw, plan.total_bytes + sum(item["size"] for item in inline_raw))
         _evidence.task_mcp_parts(inline_raw)
     spilled = [_register_spilled_evidence(item, plan.artifact_staging, idx) for idx, item in enumerate(spill_raw)]
     return inline_raw, spilled
@@ -1271,6 +2031,26 @@ def _snapshot_context_files(
         remaining -= size
         used_total += size
     return snapshots, used_total
+
+
+def _snapshot_task_file(repo: Path, task_file: str | None) -> tuple[dict[str, Any] | None, int]:
+    if not task_file:
+        return None, 0
+    rel, text, size = read_repo_text(task_file, repo, "inputs.task_file")
+    snapshot: dict[str, Any] = {"source": rel, "text": text}
+    if (canon_task := _repo_canonical_rel(repo / rel, repo)) is not None and canon_task != rel:
+        snapshot["source_paths"] = [canon_task]
+    return snapshot, size
+
+
+def _apply_fs_sensitivity(context: dict[str, Any], repo: Path, inputs: dict[str, Any], evidence_files: tuple[Path, ...]) -> None:
+    root_ci, ci_dirs, unicode_norm = _detect_fs_sensitivity(repo, inputs, evidence_files)
+    if root_ci:
+        context["case_insensitive_fs"] = True
+    if ci_dirs:
+        context["case_insensitive_dirs"] = ci_dirs
+    if unicode_norm and not root_ci:
+        context["unicode_normalization_insensitive"] = True
 
 
 def snapshot_initial_context(
@@ -1301,11 +2081,8 @@ def snapshot_initial_context(
         )
         raise ValueError(f"{label} exceed {profiles.MAX_CONTEXT_FILES} files")
     total_bytes = len((inputs["task_text"] or "").encode("utf-8"))
-    task_file_snapshot: dict[str, str] | None = None
-    if inputs["task_file"]:
-        rel, text, size = read_repo_text(inputs["task_file"], repo, "inputs.task_file")
-        total_bytes += size
-        task_file_snapshot = {"source": rel, "text": text}
+    task_file_snapshot, task_file_size = _snapshot_task_file(repo, inputs["task_file"])
+    total_bytes += task_file_size
     excerpt_snapshots, total_bytes = _snapshot_source_excerpts(source_excerpt_specs, repo, total_bytes)
     if total_bytes > MAX_TOTAL_CONTEXT_BYTES:
         raise ValueError(f"Inline task and source context exceed {MAX_TOTAL_CONTEXT_BYTES} byte limit")
@@ -1314,6 +2091,7 @@ def snapshot_initial_context(
         options.evidence_files,
         max_file_bytes=max_entry_bytes,
         enforce_inline_total=artifact_staging is None,
+        project_repo=repo,
     )
     evidence_bytes = sum(item["size"] for item in raw_evidence)
     remaining = MAX_TOTAL_CONTEXT_BYTES - total_bytes
@@ -1332,6 +2110,7 @@ def snapshot_initial_context(
     }
     if excerpt_snapshots:
         context["source_excerpts"] = excerpt_snapshots
+    _apply_fs_sensitivity(context, repo, inputs, options.evidence_files)
     if raw_evidence:
         plan = _EvidenceResolutionPlan(
             packet_meta=packet_meta,
@@ -1579,11 +2358,13 @@ def validate_manifest_leaf_permissions(
     leaf: dict[str, Any], instance: dict[str, Any], run_id: str,
 ) -> tuple[dict[str, Any], bool]:
     """Validate leaf permissions and readonly_safe against the frozen manifest agent instance."""
+    if "readonly_safe" in leaf and type(leaf["readonly_safe"]) is not bool:
+        raise ValueError(f"Autopilot run {run_id} leaf {leaf['path']} readonly_safe must be a boolean")
     perms = instance.get("permissions") or {}
     if ("permissions" in leaf or "permissions" in instance) and leaf.get("permissions") != perms:
         raise ValueError(f"Autopilot run {run_id} leaf {leaf['path']} permissions differ from frozen manifest")
     frozen_readonly = not (perms.get("write") or perms.get("shell") or perms.get("network"))
-    if not frozen_readonly and leaf.get("readonly_safe") is True:
+    if not frozen_readonly and leaf.get("readonly_safe"):
         raise ValueError(f"Autopilot run {run_id} leaf {leaf['path']} readonly_safe differs from frozen manifest")
     effective_readonly = frozen_readonly and bool(leaf.get("readonly_safe", frozen_readonly))
     return perms, effective_readonly

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from ergora.agents import runs as agent_runs
-from ergora.autopilot import _evidence, _store, _workspace, benchmark, profiles
+from ergora.autopilot import _evidence, _projections, _store, _workspace, benchmark, profiles
 from ergora.autopilot._rounds import load_round_history_entry
 from ergora.autopilot._types import (
     APPROVE_TOKENS,
@@ -102,8 +102,10 @@ def extract_structured_fields(document: Any, role: str) -> tuple[str, str | None
     return summary, verdict, response_excerpt
 
 
-def effective_leaf_mode(config: dict[str, Any], leaf_path: str) -> str:
+def effective_leaf_mode(config: dict[str, Any], leaf_path: str, *, run: dict[str, Any] | None = None) -> str:
     """Return the explicit mode for this instance, inheriting the run mode when omitted."""
+    if _projections.is_blind_proposer_leaf(config, leaf_path, run=run):
+        return "text-only"
     override = config.get("routing", {}).get("node_overrides", {}).get(leaf_path)
     if isinstance(override, dict) and isinstance(override.get("mode"), str):
         return override["mode"]
@@ -115,7 +117,7 @@ def uses_scoped_rendering(run: dict) -> bool:
 
 
 def requires_mcp_receipt(run: dict, leaf: dict) -> bool:
-    if "capability" in leaf or effective_leaf_mode(run["config"], leaf["path"]) not in _MCP_MODES:
+    if "capability" in leaf or effective_leaf_mode(run["config"], leaf["path"], run=run) not in _MCP_MODES:
         return False
     context = run["initial_context"]
     return ("owner_clock" in run or bool(_store.spilled_context(context, leaf))
@@ -209,10 +211,18 @@ def mcp_identity(parent: str, path: str, number: int, grant: str | None) -> dict
 def scoped_evidence(run: dict[str, Any], leaf_path: str) -> tuple[workflow_definitions.OperatorEvidence, ...]:
     if (
         not uses_scoped_rendering(run)
-        or effective_leaf_mode(run["config"], leaf_path) not in _MCP_MODES
+        or effective_leaf_mode(run["config"], leaf_path, run=run) not in _MCP_MODES
     ):
         return ()
-    return _evidence.task_mcp_parts(run["initial_context"].get("evidence_files", []))
+    leaf = next((item for item in run.get("leaves", ()) if isinstance(item, dict) and item.get("path") == leaf_path), None)
+    raw_items = list(run["initial_context"].get("evidence_files", []))
+    if leaf is not None:
+        projection = _projections.effective_run_projection(run, leaf)
+        raw_items = [
+            item for item in raw_items
+            if _projections.attachment_entry_visible_for_leaf(run, leaf, item, projection=projection)
+        ]
+    return _evidence.task_mcp_parts(raw_items)
 
 
 def verify_operator_evidence(run: dict[str, Any], request: dict[str, Any], leaf_path: str | None = None) -> None:
@@ -232,6 +242,8 @@ def task_header(
         lines.append(workflow_definitions.LEAF_SCOPE_NOTE.removesuffix("\n"))
     if run.get("render_policy") == workflow_definitions.RENDER_POLICY_V3:
         lines.append(run_line)
+        if _projections.has_projection_policy(run):
+            lines.append(f"Projection Policy: {run['projection_policy']}")
     else:
         lines = [run_line, f"Project: {run['project']}", *lines]
     return lines
@@ -267,7 +279,7 @@ def read_bound_leaf_task(
     envelope = supplied.get("leaf_envelope")
     spilled_upstream = envelope.get("spilled_upstream") if isinstance(envelope, dict) else None
     workspace_artifacts = envelope.get("workspace_artifacts") if isinstance(envelope, dict) else None
-    mode = effective_leaf_mode(run["config"], path)
+    mode = effective_leaf_mode(run["config"], path, run=run)
     if (spilled_upstream or workspace_artifacts) and mode not in _MCP_MODES:
         raise ReceiptVerificationError(path, "spilled upstream or workspace artifacts require task-mcp mode")
     expects_envelope = requires_leaf_envelope(run, leaf, dispatch_budget=eff_budget) or (
@@ -293,6 +305,10 @@ def read_bound_leaf_task(
     project_matches = shared_size is None or task.startswith(f"Project: {run['project']}\n".encode())
     if not project_matches or not task.startswith(header, shared_size or 0):
         raise ReceiptVerificationError(path, "frozen task differs from its Autopilot parent, instance or dispatch round")
+    if not _projections.has_projection_policy(run) and task.startswith(
+        b"Projection Policy: ", (shared_size or 0) + len(header),
+    ):
+        raise ReceiptVerificationError(path, "frozen task declares a projection_policy missing from run state")
     return dispatch_round, task
 
 
@@ -347,7 +363,7 @@ def matches_policy(run_meta: dict[str, Any], policy: RunVerificationPolicy | Non
 
 def _verify_provenance(original: dict, run: dict, path: str, required: bool) -> None:
     required = required or "owner_clock" in run or uses_scoped_rendering(run)
-    mode = effective_leaf_mode(run["config"], path)
+    mode = effective_leaf_mode(run["config"], path, run=run)
     policy = RunVerificationPolicy(mode=mode)
     missing_policy = (required or "policy" in original) and not isinstance(original.get("policy"), dict)
     if missing_policy or not matches_policy(original, policy):

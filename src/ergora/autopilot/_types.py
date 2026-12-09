@@ -167,6 +167,7 @@ class DispatchTicket:
     round_start_head: str | None = None
     require_repo_view: bool = False
     acceptance_command: dict[str, Any] | None = None
+    strip_commit_subjects: bool = False
 
     @property
     def timeout_sources(self) -> dict[str, str]:
