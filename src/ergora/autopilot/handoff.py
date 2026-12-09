@@ -1080,16 +1080,10 @@ def _render_projected_upstream_lines(
             node_state.get("completed_round") == producer.dispatch_round
             and node_state.get("last_run_id") == producer.receipt["agent_run_id"]
         )
-        has_ws_capture = (
-            ws_art is not None
-            or (producer_leaf is not None and _workspace.workspace_authorized(run["config"], producer_leaf))
-            or (
-                same_settled_attempt
-                and (
-                    isinstance(node_state.get("workspace_artifact"), dict)
-                    or isinstance(node_state.get("workspace_receipt"), dict)
-                )
-            )
+        has_ws_capture = ws_art is not None or _projections.is_workspace_producer_leaf(
+            run,
+            producer_leaf,
+            node_state if same_settled_attempt else None,
         )
         if spilled is None and has_ws_capture:
             expected_sha = (

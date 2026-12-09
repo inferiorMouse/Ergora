@@ -1294,6 +1294,7 @@ class _GitObjectStore(_BlobLRUMixin):
                 stack.append((next_prefix, entry_oid))
             return
         if selector_index is None or selector_index.matches_file(rel):
+            definition_bundles.relative_path(rel, "Repository view")
             counters[0] += len(rel.encode("utf-8"))
             if len(blob_oids) >= _GIT_MAX_FILES or counters[0] > _GIT_MAX_PATH_BYTES:
                 raise ValueError("Repository view exceeds its bounded inventory")

@@ -244,7 +244,8 @@ def test_cli_observes_the_original_waited_graph_child(prepared, tmp_path, monkey
     source.write_text('''import json, os, signal, sqlite3, sys, time
 from pathlib import Path
 
-result, witnesses, database = map(Path, sys.argv[1:])
+result, witnesses, database = map(Path, sys.argv[1:4])
+stop_pid = int(sys.argv[4])
 task = json.JSONDecoder().raw_decode(sys.stdin.read().split('Workflow task port (JSON value):\\n')[-1])[0]
 run_id = result.parent.name.removesuffix('.protocol')
 with sqlite3.connect(database.as_uri() + '?mode=ro', uri=True) as connection:
@@ -258,7 +259,7 @@ stamp = {'pid': pid, 'start_ticks': fields[19],
          'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip()}
 (witnesses / (run_id + '.json')).write_text(json.dumps(stamp), encoding='utf-8')
 if task == 'stop':
-    os.kill(os.getppid(), signal.SIGTERM)
+    os.kill(stop_pid, signal.SIGTERM)
 if task in ('stop', 'timeout'):
     time.sleep(30)
 result.write_text(json.dumps({'summary': task, 'artifacts': {'response': 'reviewed'},
@@ -269,7 +270,9 @@ result.write_text(json.dumps({'summary': task, 'artifacts': {'response': 'review
     def command(backend, request):
         argv, prompt = original(backend, request)
         result = argv[argv.index('--output-last-message') + 1]
-        return [sys.executable, str(source), result, str(witnesses), str(state.root / 'ergora.sqlite3')], prompt
+        return [
+            sys.executable, str(source), result, str(witnesses), str(state.root / 'ergora.sqlite3'), str(os.getpid()),
+        ], prompt
 
     monkeypatch.setattr(agent_backends.CodexBackend, 'command', command)
     monkeypatch.setattr(agent_backends.CodexBackend, 'check_invocation', lambda self: None)
@@ -278,6 +281,16 @@ result.write_text(json.dumps({'summary': task, 'artifacts': {'response': 'review
             error = FileNotFoundError if case == 'missing-proc' else PermissionError
             raise error('Controlled procfs read failure')
         monkeypatch.setattr(processes, '_process_stamp', fail_sample)
+        real_spawn = processes._spawn_linux_subreaper
+
+        def spawn_with_local_start(*args, **kwargs):
+            proc, cw, cr, outcome, payload_pid, payload_stamp, payload_start = real_spawn(*args, **kwargs)
+            if outcome == 'ok' and payload_pid is not None:
+                payload_start = processes._observe_direct_child_start(payload_pid)
+                payload_stamp = payload_start.get('process')
+            return proc, cw, cr, outcome, payload_pid, payload_stamp, payload_start
+
+        monkeypatch.setattr(processes, '_spawn_linux_subreaper', spawn_with_local_start)
 
     cli = ['--home', str(state.root)]
 

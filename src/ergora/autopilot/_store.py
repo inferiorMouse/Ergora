@@ -645,15 +645,79 @@ def _probe_policy_rule_ci_dirs(repo: Path, extra: Any) -> list[str]:
     return found
 
 
+def _resolve_existing_dir(raw: str | Path | None) -> Path | None:
+    if raw is None or (isinstance(raw, str) and not raw):
+        return None
+    with suppress(OSError):
+        resolved = Path(raw).resolve()
+        if resolved.is_dir():
+            return resolved
+    return None
+
+
+def _probe_rel_paths_ci_dirs(base_dir: Path, rel_paths: Iterable[str]) -> set[str]:
+    resolved_base = base_dir.resolve()
+    checked: set[str] = set()
+    found: set[str] = set()
+    for rel_str in rel_paths:
+        if not isinstance(rel_str, str) or "/" not in rel_str or rel_str.startswith("/"):
+            continue
+        parent = PurePosixPath(rel_str).parent
+        built: list[str] = []
+        cur = resolved_base
+        for part in parent.parts:
+            if part in ("", ".", "..", "/"):
+                break
+            built.append(part)
+            key = "/".join(built)
+            cur = cur / part
+            if key in checked:
+                continue
+            checked.add(key)
+            if cur.is_dir() and _is_case_insensitive_dir(cur):
+                found.add(key)
+    return found
+
+
+def _run_with_probed_ci_dirs(
+    run: dict[str, Any],
+    roots: Iterable[str | Path | None],
+    rel_paths: Iterable[str],
+) -> dict[str, Any]:
+    context = run.get("initial_context") or {}
+    if context.get("case_insensitive_fs"):
+        return run
+    existing = set(context.get("case_insensitive_dirs") or ())
+    found: set[str] = set()
+    seen_roots: set[Path] = set()
+    path_list = [p for p in rel_paths if isinstance(p, str)]
+    for raw_root in roots:
+        resolved = _resolve_existing_dir(raw_root)
+        if resolved is None or resolved in seen_roots:
+            continue
+        seen_roots.add(resolved)
+        if _is_case_insensitive_dir(resolved):
+            return {**run, "initial_context": {**context, "case_insensitive_fs": True}}
+        found.update(_probe_rel_paths_ci_dirs(resolved, path_list))
+    if not (found - existing):
+        return run
+    return {**run, "initial_context": {**context, "case_insensitive_dirs": sorted(existing | found)}}
+
+
 def _detect_fs_sensitivity(
     repo: Path,
     inputs: dict[str, Any],
     evidence_files: tuple[Path, ...],
+    *,
+    workspace_dir: Path | None = None,
 ) -> tuple[bool, list[str], bool]:
     root_ci = _is_case_insensitive_dir(repo)
-    unicode_norm = sys.platform == "darwin" or root_ci
-    if root_ci:
+    ws_dir = _resolve_existing_dir(workspace_dir)
+    if ws_dir is not None and ws_dir == repo.resolve():
+        ws_dir = None
+    if root_ci or (ws_dir is not None and _is_case_insensitive_dir(ws_dir)):
         return True, [], True
+    unicode_norm = sys.platform == "darwin"
     candidates: list[Path] = []
     if inputs.get("task_file"):
         candidates.append(repo / str(inputs["task_file"]))
@@ -663,6 +727,8 @@ def _detect_fs_sensitivity(
             candidates.append(repo / spec["path"])
     candidates.extend(p.expanduser() for p in evidence_files)
     ci_dirs: set[str] = set(_probe_policy_rule_ci_dirs(repo, inputs.get("extra")))
+    if ws_dir is not None:
+        ci_dirs.update(_probe_policy_rule_ci_dirs(ws_dir, inputs.get("extra")))
     for cand in candidates:
         _, _, dirs = _repo_canonical_rel_and_ci_dirs(cand, repo)
         ci_dirs.update(dirs)
@@ -685,24 +751,8 @@ def record_repo_view_ci_dirs(context: dict[str, Any], repo: Path, repo_view: dic
     """Record any individually casefolded subdirectories exposed through a pinned repo_view."""
     if context.get("case_insensitive_fs"):
         return
-    resolved_repo = repo.resolve()
-    checked: set[str] = set()
     found: set[str] = set(context.get("case_insensitive_dirs") or ())
-    for rel_str in _repo_view_rel_paths(repo_view):
-        if "/" not in rel_str:
-            continue
-        parent = PurePosixPath(rel_str).parent
-        built: list[str] = []
-        cur = resolved_repo
-        for part in parent.parts:
-            built.append(part)
-            key = "/".join(built)
-            cur = cur / part
-            if key in checked:
-                continue
-            checked.add(key)
-            if cur.is_dir() and _is_case_insensitive_dir(cur):
-                found.add(key)
+    found.update(_probe_rel_paths_ci_dirs(repo, _repo_view_rel_paths(repo_view)))
     if found:
         context["case_insensitive_dirs"] = sorted(found)
 
@@ -1309,14 +1359,12 @@ def _direct_workspace_producers(run: dict[str, Any], leaf: dict[str, Any]) -> di
     leaves_by_path = {
         item["path"]: item for item in run.get("leaves", ()) if isinstance(item, dict) and isinstance(item.get("path"), str)
     }
-    config = run.get("config") or {}
     producers: dict[str, dict[str, Any]] = {}
     for dep in leaf.get("depends_on", ()):
         raw_state = node_states.get(dep)
         nstate = raw_state if isinstance(raw_state, dict) else {}
         dep_leaf = leaves_by_path.get(dep)
-        is_writer = isinstance(dep_leaf, dict) and _workspace.workspace_authorized(config, dep_leaf)
-        if is_writer or isinstance(nstate.get("workspace_artifact"), dict) or isinstance(nstate.get("workspace_receipt"), dict):
+        if _projections.is_workspace_producer_leaf(run, dep_leaf, nstate if isinstance(raw_state, dict) else None):
             producers[dep] = nstate
     return producers
 
@@ -1864,14 +1912,20 @@ def check_workspace_capture_exclusions_for_receipt(
         return
     ws_receipt, ws_artifact = capture
     diff_paths, evidence_paths = _scan_sealed_workspace_artifact(directory, ws_artifact)
-    _projections.check_exposed_paths_for_leaf(
+    capture_paths = _workspace_capture_paths(
+        ws_receipt,
+        artifact_paths=[*diff_paths, *evidence_paths],
+        evidence_paths=evidence_paths,
+    )
+    check_run = _run_with_probed_ci_dirs(
         run,
+        ((run.get("config") or {}).get("workspace_dir"), ws_receipt.get("workspace_dir")),
+        capture_paths,
+    )
+    _projections.check_exposed_paths_for_leaf(
+        check_run,
         leaf,
-        _workspace_capture_paths(
-            ws_receipt,
-            artifact_paths=[*diff_paths, *evidence_paths],
-            evidence_paths=evidence_paths,
-        ),
+        capture_paths,
         projection=projection,
         label="Workspace capture",
     )
@@ -1935,8 +1989,14 @@ def leaf_read_grants(
         else _resolve_leaf_repo_view(directory, run, leaf, workspace_artifacts, verify=verify)
     )
     if isinstance(view, dict) and _projections.has_attachment_exclusions(run, projection):
+        view_paths = _repo_view_rel_paths(view)
+        check_run = _run_with_probed_ci_dirs(
+            run,
+            (view.get("repository"), (run.get("config") or {}).get("workspace_dir")),
+            view_paths,
+        )
         _projections.check_exposed_paths_for_leaf(
-            run, leaf, _repo_view_rel_paths(view), projection=projection, label="Repository view",
+            check_run, leaf, view_paths, projection=projection, label="Repository view",
         )
     return external or None, view
 
@@ -2047,8 +2107,17 @@ def _snapshot_task_file(repo: Path, task_file: str | None) -> tuple[dict[str, An
     return snapshot, size
 
 
-def _apply_fs_sensitivity(context: dict[str, Any], repo: Path, inputs: dict[str, Any], evidence_files: tuple[Path, ...]) -> None:
-    root_ci, ci_dirs, unicode_norm = _detect_fs_sensitivity(repo, inputs, evidence_files)
+def _apply_fs_sensitivity(
+    context: dict[str, Any],
+    repo: Path,
+    inputs: dict[str, Any],
+    evidence_files: tuple[Path, ...],
+    *,
+    workspace_dir: Path | None = None,
+) -> None:
+    root_ci, ci_dirs, unicode_norm = _detect_fs_sensitivity(
+        repo, inputs, evidence_files, workspace_dir=workspace_dir,
+    )
     if root_ci:
         context["case_insensitive_fs"] = True
     if ci_dirs:
@@ -2114,7 +2183,9 @@ def snapshot_initial_context(
     }
     if excerpt_snapshots:
         context["source_excerpts"] = excerpt_snapshots
-    _apply_fs_sensitivity(context, repo, inputs, options.evidence_files)
+    raw_ws = config.get("workspace_dir")
+    ws_path = Path(raw_ws) if isinstance(raw_ws, str) and raw_ws else None
+    _apply_fs_sensitivity(context, repo, inputs, options.evidence_files, workspace_dir=ws_path)
     if raw_evidence:
         plan = _EvidenceResolutionPlan(
             packet_meta=packet_meta,

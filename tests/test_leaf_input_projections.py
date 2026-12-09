@@ -4631,8 +4631,7 @@ def test_git_objects_repo_view_enforces_attachment_exclusions_and_ci_dir_recordi
             "inputs": {
                 "extra": {
                     "leaf_projections": {
-                        "version": 1,
-                        "default_reviewer_mode": "reviewer_factual",
+                        "root/review": _projections.PROJECTION_REVIEWER_FACTUAL,
                     },
                     "author_narrative_attachments": ["docs/secret-notes.md"],
                 },
@@ -4689,3 +4688,131 @@ def test_git_objects_repo_view_enforces_attachment_exclusions_and_ci_dir_recordi
     assert _projections._normalize_match_path(nfd_path, (False, False, (nfc_dir,))) == (
         _projections._normalize_match_path(nfc_path, (False, False, ("cafe\u0301",)))
     )
+
+
+def test_holistic_integration_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Guard non-portable git-object tree rejection, fail-closed inventory parsing, producer unification, and ws ci_dirs."""
+    from ergora.agents import mcp as task_mcp
+
+    git_flags = ["-c", "user.email=t@e", "-c", "user.name=T", "-c", "commit.gpgsign=false"]
+
+    def _init_commit(repo_dir: Path, files: dict[str, str]) -> str:
+        repo_dir.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "-C", str(repo_dir), *git_flags, "init", "-q"], check=True)
+        for rel, body in files.items():
+            target = repo_dir / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(body, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo_dir), *git_flags, "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo_dir), *git_flags, "commit", "-qm", "init"], check=True)
+        return subprocess.check_output(["git", "-C", str(repo_dir), "rev-parse", "HEAD"], text=True).strip()
+
+    # 1. Non-portable committed tree paths fail closed during git-objects materialization (never sealed unmountable).
+    bad_repo = tmp_path / "nonportable-repo"
+    bad_commit = _init_commit(bad_repo, {"aux.py": "x = 1\n"})
+    with pytest.raises(ValueError, match="portable relative path"):
+        task_mcp.materialize_repo_view(bad_repo, bad_commit, tmp_path / "out-bad")
+    with pytest.raises(ValueError, match="portable relative path"):
+        task_mcp.materialize_verified_repo_view(bad_repo, bad_commit, tmp_path / "out-bad-verified")
+
+    # 2. repo_view_inventory_paths fails closed on unsupported mode, malformed files, and tampered git-objects fields.
+    with pytest.raises(ValueError, match="Unsupported repository view mode"):
+        task_mcp.repo_view_inventory_paths({"mode": "unknown-mode", "files": {}})
+    with pytest.raises(ValueError, match="missing or malformed"):
+        task_mcp.repo_view_inventory_paths({"mode": "sealed-files"})
+    with pytest.raises(ValueError, match="files map is malformed"):
+        task_mcp.repo_view_inventory_paths({"files": {123: {}}})  # type: ignore[dict-item]
+    with pytest.raises(ValueError, match="files list is malformed"):
+        task_mcp.repo_view_inventory_paths({"files": [{"not_path": "a.py"}]})
+
+    good_repo = tmp_path / "good-repo"
+    good_commit = _init_commit(good_repo, {"ci_sub/NOTES.MD": "secret\n", "src/app.py": "ok = True\n"})
+    run_dir = tmp_path / "run-route"
+    (run_dir / "artifacts").mkdir(parents=True)
+    (run_dir / "artifacts").chmod(0o700)
+    good_view = task_mcp.materialize_repo_view(good_repo, good_commit, run_dir / "artifacts" / "repo")
+    (run_dir / "artifacts" / "repo-view.json").write_text(json.dumps(good_view), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="common_dir"):
+        task_mcp.repo_view_inventory_paths({**good_view, "common_dir": 123})
+    with pytest.raises(ValueError, match="paths"):
+        task_mcp.repo_view_inventory_paths({**good_view, "paths": "src/app.py"})
+    with pytest.raises(ValueError, match="overlay"):
+        task_mcp.repo_view_inventory_paths({**good_view, "overlay": None})
+    with pytest.raises(ValueError, match="overlay differs"):
+        task_mcp.repo_view_inventory_paths({**good_view, "overlay_sha256": "0" * 64})
+    verifier = task_mcp._GitAuditVerifier({**good_view, "inventory_sha256": "0" * 64})
+    try:
+        with pytest.raises(ValueError, match="inventory differs"):
+            verifier.validate({"tool": "read_resource", "uri": "repo/src/app.py"})
+    finally:
+        verifier.close()
+
+    # 3. _direct_workspace_producers detects workspace-task-mcp producers via admission.routes even without workspace_dir.
+    writer_leaf = {
+        "path": "root/implement",
+        "short_path": "implement",
+        "role": "implementer",
+        "depends_on": [],
+        "readonly_safe": False,
+        "permissions": {"read": ["workspace"], "write": ["workspace"], "shell": True, "network": []},
+    }
+    reviewer_leaf = {
+        "path": "root/review",
+        "short_path": "review",
+        "role": "reviewer",
+        "depends_on": ["root/implement"],
+        "readonly_safe": True,
+        "permissions": {"read": ["workspace"], "write": [], "shell": False, "network": []},
+    }
+    route_run: dict[str, Any] = {
+        "schema_version": 2,
+        "projection_policy": _projections.PROJECTION_POLICY_V1,
+        "run_id": "route-producer-run",
+        "project": "demo",
+        "round": 1,
+        "leaves": [writer_leaf, reviewer_leaf],
+        "config": {
+            "mode": "task-mcp",
+            "inputs": {"extra": {"author_narrative_attachments": ["notes.md"]}},
+        },
+        "admission": {"routes": [{"path": "root/implement", "mode": "workspace-task-mcp"}]},
+        "initial_context": {
+            "repo_view": {"commit": good_commit, "sha256": canonical_sha256(good_view)},
+        },
+        "node_states": {"root/implement": {"status": "succeeded", "completed_round": 1}},
+    }
+    producers = _store._direct_workspace_producers(route_run, reviewer_leaf)
+    assert "root/implement" in producers
+    # Must NOT fall back to stale pre-edit initial_context repo_view when direct workspace-task-mcp producer exists.
+    assert _store._resolve_leaf_repo_view(run_dir, route_run, reviewer_leaf, None, verify=False) is None
+
+    # 4. Post-edit repo_view & distinct workspace_dir probe casefolded subdirs without mutating initial_context.
+    ci_sub = (good_repo / "ci_sub").resolve()
+    ws_dir = tmp_path / "distinct-ws"
+    ws_dir.mkdir()
+    ws_sub = ws_dir / "ci_sub"
+    ws_sub.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setattr(_store, "_is_case_insensitive_dir", lambda path: Path(path).resolve() in {ci_sub, ws_sub.resolve()})
+        root_ci, detected_dirs, _ = _store._detect_fs_sensitivity(
+            tmp_path / "nonportable-repo",
+            {"extra": {"author_narrative_attachments": ["ci_sub/notes.md"]}},
+            (),
+            workspace_dir=ws_dir,
+        )
+        assert root_ci is False and "ci_sub" in detected_dirs
+
+        leaf_no_deps = {**reviewer_leaf, "depends_on": []}
+        ws_view_run: dict[str, Any] = {
+            **route_run,
+            "leaves": [leaf_no_deps],
+            "admission": {},
+            "initial_context": {
+                "repo_view": {"commit": good_commit, "sha256": canonical_sha256(good_view)},
+            },
+        }
+        with pytest.raises(ValueError, match="Repository view exposes excluded attachment"):
+            _store.leaf_read_grants(run_dir, ws_view_run, leaf_no_deps)
+        assert "case_insensitive_dirs" not in ws_view_run["initial_context"]
+

@@ -446,6 +446,18 @@ def verify_repo_materialization(
         raise ValueError("Repository materialization differs from its reserved Git objects")
 
 
+def _validated_git_object_overlay_and_paths(repo: dict[str, Any]) -> tuple[list[str] | None, dict[str, str]]:
+    paths = repo.get("paths")
+    if paths is not None and not (isinstance(paths, list) and all(isinstance(item, str) for item in paths)):
+        raise ValueError("Repository git-objects descriptor paths must be a list of strings")
+    overlay = repo.get("overlay", {})
+    if not (isinstance(overlay, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in overlay.items())):
+        raise ValueError("Repository git-objects descriptor overlay must map string paths to OIDs")
+    if "overlay_sha256" in repo and repo.get("overlay_sha256") != (canonical_sha256(overlay) if overlay else None):
+        raise ValueError("Repository overlay differs from its frozen selection")
+    return paths, overlay
+
+
 def _git_object_view_inventory_paths(repo: dict[str, Any]) -> list[str]:
     git_dir_raw = repo.get("git_dir")
     commit = repo.get("commit")
@@ -454,17 +466,18 @@ def _git_object_view_inventory_paths(repo: dict[str, Any]) -> list[str]:
     repo_raw = repo.get("repository")
     if not all(isinstance(val, str) for val in (git_dir_raw, commit, tree_sha, inventory_sha, repo_raw)):
         raise ValueError("Repository git-objects descriptor is malformed")
-    git_dir = Path(cast(str, git_dir_raw))
     common_raw = repo.get("common_dir")
+    if common_raw is not None and not isinstance(common_raw, str):
+        raise ValueError("Repository git-objects descriptor common_dir must be a string or null")
+    paths, overlay = _validated_git_object_overlay_and_paths(repo)
+    git_dir = Path(cast(str, git_dir_raw))
     common_dir = Path(common_raw) if isinstance(common_raw, str) else None
     repo_root = Path(cast(str, repo_raw))
     worktree = None if (not repo_root.exists() or repo_root.resolve() == git_dir.resolve()) else repo_root
     verify_git_store_isolation(git_dir, common_dir, worktree=worktree)
     store = _GitObjectStore(git_dir)
     try:
-        objects = store.index_objects(
-            cast(str, commit), repo.get("paths"), repo.get("overlay", {}), cast(str, tree_sha),
-        )
+        objects = store.index_objects(cast(str, commit), paths, overlay, cast(str, tree_sha))
         if _git_inventory_sha256(objects) != inventory_sha:
             raise ValueError("Repository materialization inventory differs from its descriptor")
         return sorted(objects)
@@ -472,20 +485,32 @@ def _git_object_view_inventory_paths(repo: dict[str, Any]) -> list[str]:
         store.close()
 
 
+def _sealed_files_inventory_paths(files: Any) -> list[str]:
+    if isinstance(files, dict):
+        if not all(isinstance(key, str) for key in files):
+            raise ValueError("Repository view files map is malformed")
+        return list(files)
+    if isinstance(files, list):
+        result: list[str] = []
+        for item in files:
+            if isinstance(item, str):
+                result.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("path"), str):
+                result.append(item["path"])
+            else:
+                raise ValueError("Repository view files list is malformed")
+        return result
+    raise ValueError("Repository view files inventory is missing or malformed")
+
+
 def repo_view_inventory_paths(repo: dict[str, Any]) -> list[str]:
     """Return verified repository-relative paths exposed by a sealed or git-objects repo view."""
-    if repo.get("mode") == "git-objects":
+    mode = repo.get("mode")
+    if mode == "git-objects":
         return _git_object_view_inventory_paths(repo)
-    files = repo.get("files")
-    if isinstance(files, dict):
-        return [key for key in files if isinstance(key, str)]
-    if isinstance(files, list):
-        return [
-            item if isinstance(item, str) else item["path"]
-            for item in files
-            if isinstance(item, str) or (isinstance(item, dict) and isinstance(item.get("path"), str))
-        ]
-    return []
+    if mode not in (None, "sealed-files"):
+        raise ValueError(f"Unsupported repository view mode: {mode!r}")
+    return _sealed_files_inventory_paths(repo.get("files"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -2554,6 +2579,8 @@ class _GitAuditVerifier:
             self._objects = self._store.index_objects(
                 self.repo["commit"], self.repo["paths"], self.repo.get("overlay", {}), self.repo["tree_sha"],
             )
+            if _git_inventory_sha256(self._objects) != self.repo.get("inventory_sha256"):
+                raise ValueError("Repository materialization inventory differs from its descriptor")
         _validate_git_object_repo_read(self._store, self._objects, event)
 
     def close(self) -> None:
