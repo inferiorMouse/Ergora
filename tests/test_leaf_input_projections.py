@@ -4741,8 +4741,14 @@ def test_holistic_integration_regressions(tmp_path: Path, monkeypatch: pytest.Mo
         task_mcp.repo_view_inventory_paths({**good_view, "overlay": None})
     with pytest.raises(ValueError, match="overlay differs"):
         task_mcp.repo_view_inventory_paths({**good_view, "overlay_sha256": "0" * 64})
+    no_overlay_sha = {k: v for k, v in good_view.items() if k != "overlay_sha256"}
+    with pytest.raises(ValueError, match="overlay differs"):
+        task_mcp.repo_view_inventory_paths({**no_overlay_sha, "overlay": {"extra.py": "0" * 40}})
     verifier = task_mcp._GitAuditVerifier({**good_view, "inventory_sha256": "0" * 64})
     try:
+        with pytest.raises(ValueError, match="inventory differs"):
+            verifier.validate({"tool": "read_resource", "uri": "repo/src/app.py"})
+        # Retry on the same verifier instance must continue failing closed (no poisoned cached _objects).
         with pytest.raises(ValueError, match="inventory differs"):
             verifier.validate({"tool": "read_resource", "uri": "repo/src/app.py"})
     finally:
@@ -4815,4 +4821,31 @@ def test_holistic_integration_regressions(tmp_path: Path, monkeypatch: pytest.Mo
         with pytest.raises(ValueError, match="Repository view exposes excluded attachment"):
             _store.leaf_read_grants(run_dir, ws_view_run, leaf_no_deps)
         assert "case_insensitive_dirs" not in ws_view_run["initial_context"]
+
+    # 5. Symlinked subdirs and overlong path segments in workspace_dir never escape base or raise OSError.
+    outside_dir = tmp_path / "outside-ci"
+    (outside_dir / "nested").mkdir(parents=True)
+    escape_link = ws_dir / "escape"
+    escape_link.symlink_to(outside_dir)
+    probed_targets: list[Path] = []
+
+    def _record_ci_probe(path: Path) -> bool:
+        resolved = Path(path).resolve()
+        probed_targets.append(resolved)
+        return resolved == outside_dir.resolve() or resolved == (outside_dir / "nested").resolve()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_store, "_is_case_insensitive_dir", _record_ci_probe)
+        found = _store._probe_rel_paths_ci_dirs(
+            ws_dir,
+            ["escape/notes.md", "escape/nested/a.py", "escape/nested/b.py", ("a" * 300) + "/x.py"],
+        )
+        assert found == set()
+        assert outside_dir.resolve() not in probed_targets
+        assert (outside_dir / "nested").resolve() not in probed_targets
+        policy_found = _store._probe_policy_rule_ci_dirs(
+            ws_dir,
+            {"author_narrative_attachments": ["escape/nested/notes.md"]},
+        )
+        assert policy_found == []
 

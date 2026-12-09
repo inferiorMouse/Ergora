@@ -453,7 +453,7 @@ def _validated_git_object_overlay_and_paths(repo: dict[str, Any]) -> tuple[list[
     overlay = repo.get("overlay", {})
     if not (isinstance(overlay, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in overlay.items())):
         raise ValueError("Repository git-objects descriptor overlay must map string paths to OIDs")
-    if "overlay_sha256" in repo and repo.get("overlay_sha256") != (canonical_sha256(overlay) if overlay else None):
+    if repo.get("overlay_sha256") != (canonical_sha256(overlay) if overlay else None):
         raise ValueError("Repository overlay differs from its frozen selection")
     return paths, overlay
 
@@ -2574,13 +2574,18 @@ class _GitAuditVerifier:
         self._objects: dict[str, tuple[str, int]] | None = None
 
     def validate(self, event: dict) -> None:
-        if self._store is None or self._objects is None:
-            self._store = _GitObjectStore(Path(self.repo["git_dir"]))
-            self._objects = self._store.index_objects(
-                self.repo["commit"], self.repo["paths"], self.repo.get("overlay", {}), self.repo["tree_sha"],
+        if self._objects is None:
+            paths, overlay = _validated_git_object_overlay_and_paths(self.repo)
+            if self._store is None:
+                self._store = _GitObjectStore(Path(self.repo["git_dir"]))
+            objects = self._store.index_objects(
+                self.repo["commit"], paths, overlay, self.repo["tree_sha"],
             )
-            if _git_inventory_sha256(self._objects) != self.repo.get("inventory_sha256"):
+            if _git_inventory_sha256(objects) != self.repo.get("inventory_sha256"):
                 raise ValueError("Repository materialization inventory differs from its descriptor")
+            self._objects = objects
+        if self._store is None:
+            raise RuntimeError("Git audit store is not initialized")
         _validate_git_object_repo_read(self._store, self._objects, event)
 
     def close(self) -> None:

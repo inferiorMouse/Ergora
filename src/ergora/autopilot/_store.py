@@ -621,6 +621,55 @@ def _repo_canonical_rel(candidate: Path, project_repo: Path) -> str | None:
     return rel
 
 
+def _contained_real_dir(resolved_base: Path, cur: Path) -> Path | None:
+    try:
+        if is_link(cur) or not cur.is_dir():
+            return None
+        resolved_cur = cur.resolve(strict=True)
+    except (OSError, ValueError):
+        return None
+    return resolved_cur if resolved_cur.is_relative_to(resolved_base) else None
+
+
+def _probe_single_rel_path_ci_dirs(
+    resolved_base: Path,
+    rel_str: str,
+    checked: set[str],
+    blocked: set[str],
+    found: set[str],
+) -> None:
+    built: list[str] = []
+    cur = resolved_base
+    for part in PurePosixPath(rel_str).parent.parts:
+        if part in ("", ".", "..", "/"):
+            break
+        built.append(part)
+        key = "/".join(built)
+        if key in blocked:
+            break
+        cur = cur / part
+        if key in checked:
+            continue
+        checked.add(key)
+        resolved_cur = _contained_real_dir(resolved_base, cur)
+        if resolved_cur is None:
+            blocked.add(key)
+            break
+        if _is_case_insensitive_dir(resolved_cur):
+            found.add(key)
+
+
+def _probe_rel_paths_ci_dirs(base_dir: Path, rel_paths: Iterable[str]) -> set[str]:
+    resolved_base = base_dir.resolve()
+    checked: set[str] = set()
+    blocked: set[str] = set()
+    found: set[str] = set()
+    for rel_str in rel_paths:
+        if isinstance(rel_str, str) and "/" in rel_str and not rel_str.startswith("/"):
+            _probe_single_rel_path_ci_dirs(resolved_base, rel_str, checked, blocked, found)
+    return found
+
+
 def _probe_policy_rule_ci_dirs(repo: Path, extra: Any) -> list[str]:
     if not isinstance(extra, dict):
         return []
@@ -629,20 +678,11 @@ def _probe_policy_rule_ci_dirs(repo: Path, extra: Any) -> list[str]:
         raw_rules.extend(x for x in extra["author_narrative_attachments"] if isinstance(x, str))
     if isinstance(extra.get("attachment_scopes"), dict):
         raw_rules.extend(k for k in extra["attachment_scopes"] if isinstance(k, str))
-    found: list[str] = []
+    canon_rules: list[str] = []
     for raw in raw_rules:
         with suppress(ValueError):
-            canon = _projections.canonical_attachment_path(raw)
-            parent = PurePosixPath(canon).parent
-            if parent != PurePosixPath("."):
-                cur = repo
-                built: list[str] = []
-                for part in parent.parts:
-                    cur = cur / part
-                    built.append(part)
-                    if cur.is_dir() and _is_case_insensitive_dir(cur):
-                        found.append(PurePosixPath(*built).as_posix())
-    return found
+            canon_rules.append(_projections.canonical_attachment_path(raw))
+    return sorted(_probe_rel_paths_ci_dirs(repo, canon_rules))
 
 
 def _resolve_existing_dir(raw: str | Path | None) -> Path | None:
@@ -653,30 +693,6 @@ def _resolve_existing_dir(raw: str | Path | None) -> Path | None:
         if resolved.is_dir():
             return resolved
     return None
-
-
-def _probe_rel_paths_ci_dirs(base_dir: Path, rel_paths: Iterable[str]) -> set[str]:
-    resolved_base = base_dir.resolve()
-    checked: set[str] = set()
-    found: set[str] = set()
-    for rel_str in rel_paths:
-        if not isinstance(rel_str, str) or "/" not in rel_str or rel_str.startswith("/"):
-            continue
-        parent = PurePosixPath(rel_str).parent
-        built: list[str] = []
-        cur = resolved_base
-        for part in parent.parts:
-            if part in ("", ".", "..", "/"):
-                break
-            built.append(part)
-            key = "/".join(built)
-            cur = cur / part
-            if key in checked:
-                continue
-            checked.add(key)
-            if cur.is_dir() and _is_case_insensitive_dir(cur):
-                found.add(key)
-    return found
 
 
 def _run_with_probed_ci_dirs(
