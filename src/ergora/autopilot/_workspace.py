@@ -29,7 +29,6 @@ from typing import Any
 from ergora._paths import IMPORT_ROOT
 from ergora.agents.backend_adapters.antigravity import cleanup_workspace_scratch_dir
 from ergora.configuration import validation as contracts
-from ergora.definitions import bundles as definition_bundles
 from ergora.definitions import workflows as workflow_definitions
 from ergora.evidence import agent_sources
 from ergora.runtime import landlock, processes, windows_job
@@ -45,7 +44,6 @@ from ergora.storage.assets import (
     pinned_directory,
     publish_exclusive_at,
     read_regular_bytes,
-    rename_exclusive,
     write_atomic_bytes,
 )
 from ergora.storage.git import isolated_git_context
@@ -3402,80 +3400,7 @@ def _materialize_verified_repo_view(
     """Materialize a reviewer repository snapshot from the cryptographically verified Git object chain."""
     from ergora.agents import mcp
 
-    if _HEX_HASH_RE.fullmatch(commit) is None:
-        raise ValueError("Repository view requires a full commit OID")
-    repository = workspace_dir.resolve(strict=True)
-    destination = dest.absolute()
-    if destination.resolve().is_relative_to(repository):
-        raise ValueError("Repository view storage must be outside the source repository")
-    ok, entries, err = _list_commit_tree_entries(repository, commit, deadline=None, stop_requested=None)
-    if not ok:
-        raise ValueError(f"Repository snapshot tree verification failed: {err}")
-    ordinary = [
-        (mode, oid, rel)
-        for mode, oid, rel in entries
-        if mode in ("100644", "100755") and ".git" not in rel.lower().split("/")
-    ]
-    if len(ordinary) > 4096:
-        raise ValueError("Repository view exceeds its bounded inventory")
-    ok, blobs, err = _read_commit_blobs(repository, ordinary, deadline=None, stop_requested=None)
-    if not ok:
-        raise ValueError(f"Repository snapshot blob verification failed: {err}")
-    max_repo_bytes = int(getattr(mcp, "_REPO_BYTES", 8 << 20))
-    if sum(len(blobs[oid]) for _, oid, _ in ordinary) > max_repo_bytes:
-        raise ValueError("Repository view exceeds its bounded inventory")
-    if parent_fd is not None:
-        owner = os.fstat(parent_fd)
-        if owner.st_uid != os.geteuid() or owner.st_mode & 0o022:
-            raise ValueError("Repository view publication requires a private host-owned parent")
-        if sys.platform == "linux":
-            base = Path(f"/proc/self/fd/{parent_fd}")
-        else:
-            if not os.path.samestat(owner, destination.parent.lstat()):
-                raise ValueError("Repository view cache parent changed before snapshot")
-            base = destination.parent
-    else:
-        base = destination.parent
-    if base.resolve(strict=True).is_relative_to(repository):
-        raise ValueError("Repository view storage must be outside the source repository")
-    with tempfile.TemporaryDirectory(dir=base) as scratch:
-        staging = Path(scratch)
-        files: dict[str, dict[str, Any]] = {}
-        for _, oid, rel in ordinary:
-            relative = definition_bundles.relative_path(rel, "Repository view")
-            content = blobs[oid]
-            files[rel] = {"size": len(content), "sha256": hashlib.sha256(content).hexdigest()}
-            target = staging / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            write_atomic_bytes(target, content, mode=0o400, exclusive=True)
-        record: dict[str, Any] = {
-            "repository": str(repository),
-            "root": str(destination),
-            "commit": commit,
-            "paths": None,
-            "files": files,
-        }
-        descriptor = {**record, "materialization_sha256": canonical_sha256(record)}
-        contracts.validate(
-            descriptor,
-            {**mcp.SCOPE_SCHEMA["properties"]["repo_view"], "$defs": mcp.SCOPE_SCHEMA["$defs"]},
-            "Repository view",
-        )
-        mcp.check_scope_capacity({"repo_view": descriptor})
-        write_atomic_bytes(
-            staging / mcp.repo_manifest_path(descriptor).name,
-            canonical_json_bytes(record),
-            mode=0o400,
-            exclusive=True,
-        )
-        for directory, _, _ in os.walk(staging, topdown=False):
-            os.chmod(directory, 0o500)
-        if parent_fd is None:
-            rename_exclusive(staging, destination)
-        else:
-            rename_exclusive(Path(staging.name), Path(destination.name), dir_fd=parent_fd)
-            os.fsync(parent_fd)
-    return descriptor
+    return mcp.materialize_verified_repo_view(workspace_dir, commit, dest, parent_fd=parent_fd)
 
 
 def _freeze_repo_view_posix(run_dir: Path, workspace_dir: Path, commit: str, *, check_only: bool = False) -> str | None:

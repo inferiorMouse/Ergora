@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+import ergora.agents.git_object_store as git_object_store
 import ergora.agents.invocation as agents
 import ergora.agents.mcp as task_mcp
 import ergora.agents.runs as agent_runs
@@ -5706,7 +5707,7 @@ def test_git_objects_budget_isolation_and_proxy_invariants(scoped, tmp_path, mon
             return real_build_idx(*args, **kwargs)
 
         with monkeypatch.context() as mp:
-            mp.setattr(task_mcp, "_build_line_index", synchronized_build_index)
+            mp.setattr(git_object_store, "_build_line_index", synchronized_build_index)
             with ThreadPoolExecutor(max_workers=2) as pool:
                 futs = [pool.submit(conc_view._git_store.read_blob_line_index, small_oid, small_size) for _ in range(2)]
                 indexes = [f.result(timeout=5) for f in futs]
@@ -5768,7 +5769,7 @@ def test_git_objects_budget_isolation_and_proxy_invariants(scoped, tmp_path, mon
     # 3. Oversized blob (> _GIT_LRU_SINGLE_MAX) falls back automatically to sealed streaming in materialize_repo_view
     # while zero-copy _build_git_object_record still rejects it directly.
     with monkeypatch.context() as mp:
-        mp.setattr(task_mcp, "_GIT_LRU_SINGLE_MAX", 4096)
+        mp.setattr(git_object_store, "_GIT_LRU_SINGLE_MAX", 4096)
         with pytest.raises(task_mcp._OversizedGitBlobError):
             task_mcp._build_git_object_record(repo.resolve(), commit, tmp_path / "direct-big", ["01_cold_big.txt"], {})
         fallback_desc = task_mcp.materialize_repo_view(repo, commit, tmp_path / "fallback-sealed-snap", paths=["01_cold_big.txt"])
@@ -5786,7 +5787,7 @@ def test_git_objects_budget_isolation_and_proxy_invariants(scoped, tmp_path, mon
     subprocess.run(["git", "-C", str(wide_repo), *git, "commit", "-qm", "wide"], check=True)
     wide_commit = subprocess.check_output(["git", "-C", str(wide_repo), "rev-parse", "HEAD"]).decode().strip()
     with monkeypatch.context() as mp:
-        mp.setattr(task_mcp, "_GIT_MAX_PATH_BYTES", 100)
+        mp.setattr(git_object_store, "_GIT_MAX_PATH_BYTES", 100)
         with pytest.raises(ValueError, match="bounded inventory"):
             task_mcp.materialize_repo_view(wide_repo, wide_commit, tmp_path / "wide-cap-snap")
     with monkeypatch.context() as mp:
@@ -5823,7 +5824,7 @@ def test_git_objects_budget_isolation_and_proxy_invariants(scoped, tmp_path, mon
         priv_pdir.mkdir(mode=0o700)
         priv_pdir.chmod(0o700)
         with monkeypatch.context() as mp:
-            mp.setattr(task_mcp, "_PROXY_FRAME_LIMIT", 4096)
+            mp.setattr(git_object_store, "_PROXY_FRAME_LIMIT", 4096)
             sock_path = priv_pdir / "paged-proxy.sock"
             proxy = task_mcp.GitObjectProxyServer(large_desc, sock_path)
             try:
@@ -5896,7 +5897,7 @@ def test_git_objects_budget_isolation_and_proxy_invariants(scoped, tmp_path, mon
 
         # Slow-loris partial byte drip expires at the absolute request deadline rather than resetting per recv.
         with monkeypatch.context() as mp:
-            mp.setattr(task_mcp, "_PROXY_REQUEST_TIMEOUT", 0.25)
+            mp.setattr(git_object_store, "_PROXY_REQUEST_TIMEOUT", 0.25)
             sl_sock = priv_pdir / "slowloris.sock"
             sl_proxy = task_mcp.GitObjectProxyServer(budget_desc, sl_sock)
             try:
@@ -6216,8 +6217,8 @@ def test_git_objects_inventory_integrity_and_edge_hardening(scoped, tmp_path, mo
         # 4. Proxy deadline covers contended _store._lock wait, close() is bounded under held lock,
         # and deeply nested JSON triggers RecursionError cleanly without killing the server.
         with monkeypatch.context() as mp:
-            mp.setattr(task_mcp, "_PROXY_REQUEST_TIMEOUT", 0.3)
-            mp.setattr(task_mcp, "_PROXY_CLOSE_TIMEOUT", 0.3)
+            mp.setattr(git_object_store, "_PROXY_REQUEST_TIMEOUT", 0.3)
+            mp.setattr(git_object_store, "_PROXY_CLOSE_TIMEOUT", 0.3)
             dl_sock = priv_dir / "deadline-lock.sock"
             dl_proxy = task_mcp.GitObjectProxyServer(desc, dl_sock)
             try:
@@ -6872,7 +6873,7 @@ def test_git_objects_inventory_integrity_and_edge_hardening(scoped, tmp_path, mo
 
     with monkeypatch.context() as mp:
         mp.setattr(sys, "platform", "darwin")
-        mp.setattr(task_mcp, "spawn_in_process_job", fake_job_spawn)
+        mp.setattr(git_object_store, "spawn_in_process_job", fake_job_spawn)
         with pytest.raises(ValueError, match="Job cleanup failed"):
             task_mcp._run_git_bounded([sys.executable, "-c", "pass"], dict(os.environ), timeout=5.0)
         mp.setattr(mcp_cleanup, "spawn_in_process_job", fake_job_spawn)
@@ -7043,7 +7044,7 @@ def test_git_objects_inventory_integrity_and_edge_hardening(scoped, tmp_path, mo
 
             to_scope = task_mcp.freeze(prepared, "e" * 32, tmp_path / "to-grep.scope.json", repo_view=desc)
             with monkeypatch.context() as mp:
-                mp.setattr(task_mcp, "_PROXY_REQUEST_TIMEOUT", 0.2)
+                mp.setattr(git_object_store, "_PROXY_REQUEST_TIMEOUT", 0.2)
                 mp.setattr(to_proxy._store, "read_blob_bytes", timeout_on_second)
                 mp.setenv(task_mcp.GIT_STORE_SOCKET_ENV, str(to_sock))
                 mp.setenv(task_mcp.GIT_STORE_AUTH_ENV, to_proxy.token)

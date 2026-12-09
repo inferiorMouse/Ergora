@@ -879,7 +879,10 @@ def _git_config_get_bytes(git_dir: Path, key: str, *, bool_type: bool = False) -
     if bool_type:
         args.append("--type=bool")
     args.extend(["--get", "-z", key])
-    cmd, env = offline_git_command(git_dir, *args)
+    try:
+        cmd, env = offline_git_command(git_dir, *args)
+    except ValueError as error:
+        raise ValueError(f"Unable to inspect repository {key} configuration: {error}") from error
     rc, stdout, stderr = _run_bounded_git_config(cmd, env)
     if rc == 0:
         return stdout.removesuffix(b"\x00")
