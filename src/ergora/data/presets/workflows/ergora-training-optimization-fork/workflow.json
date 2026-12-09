@@ -8,13 +8,13 @@
       "id": "ergora-training-optimization-fork-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "2af832a4319ac559d286cda125d39c70c6428a806b606e355e65c9f2ce73e36d"
+      "sha256": "65dee1e0c05600d8940552fb5d71e291342e1637d6bb5f59e4cdf55fdb3c3a1a"
     },
     {
       "id": "ergora-optimization-fork-skill",
       "kind": "skill",
       "path": "skills/ergora-optimization-fork",
-      "digest": "996430a5fdfc8210252040a90aea85e6dad1f5253c2ac06b4ab020d8f676736d"
+      "digest": "0eeec491e9b493ae7384565f84658637440a5b76dd2e4556452ebe3d12d4732c"
     }
   ],
   "permissions": {

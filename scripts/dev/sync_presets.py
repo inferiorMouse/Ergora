@@ -165,6 +165,28 @@ def preserve_coverage(entry: dict, old: dict, root: dict, old_root: dict) -> Non
     history['bodies'].setdefault(digest, original)
 
 
+def preserve_leaf_projections(entry: dict, old: dict, root: dict, old_root: dict) -> None:
+    released_history = old.get('historical_leaf_projections', {})
+    history = entry.get('historical_leaf_projections', {})
+    if (any(binding not in history.get('bindings', []) for binding in released_history.get('bindings', []))
+            or any(history.get('bodies', {}).get(k) != v for k, v in released_history.get('bodies', {}).items())):
+        raise ValueError('Released historical leaf_projections bindings and bodies must be preserved')
+    if 'leaf_projections' not in old:
+        return
+    original = dict(sorted(old['leaf_projections'].items()))
+    if old_root == root:
+        current = entry.get('leaf_projections')
+        if not isinstance(current, dict) or dict(sorted(current.items())) != original:
+            raise ValueError('Changing leaf_projections for a released root requires a new workflow version')
+        return
+    digest = canonical_sha256(original)
+    history = entry.setdefault('historical_leaf_projections', {'bindings': [], 'bodies': {}})
+    binding = {'root': old_root, 'leaf_projections_sha256': digest}
+    if binding not in history['bindings']:
+        history['bindings'].append(binding)
+    history['bodies'].setdefault(digest, original)
+
+
 def sync_catalog(root: Path, refs: dict[Key, dict], baseline: Path, released: dict[Key, dict]) -> None:
     document = catalog_at(root)
     originals = catalog_at(baseline)['presets']
@@ -174,6 +196,8 @@ def sync_catalog(root: Path, refs: dict[Key, dict], baseline: Path, released: di
         old = originals[name]
         if {'coverage', 'historical_coverage'} & old.keys() and old['root'] not in by_root:
             raise ValueError(f'Preset {name} is required for released coverage lookup')
+        if {'leaf_projections', 'historical_leaf_projections'} & old.keys() and old['root'] not in by_root:
+            raise ValueError(f'Preset {name} is required for released leaf_projections lookup')
     for name, entry in document['presets'].items():
         if name in originals:
             old_name, old = name, originals[name]
@@ -187,6 +211,9 @@ def sync_catalog(root: Path, refs: dict[Key, dict], baseline: Path, released: di
             sync_coverage_leaves(entry['coverage'], refs)
         if {'coverage', 'historical_coverage'} & old.keys():
             preserve_coverage(entry, old, refs['workflow', entry['root']], released['workflow', old['root']])
+        if {'leaf_projections', 'historical_leaf_projections'} & old.keys():
+            preserve_leaf_projections(entry, old, refs['workflow', entry['root']], released['workflow', old['root']])
+        if {'coverage', 'historical_coverage', 'leaf_projections', 'historical_leaf_projections'} & old.keys():
             aliases = list(dict.fromkeys([
                 *old.get('historical_preset_ids', ()),
                 *entry.get('historical_preset_ids', ()),

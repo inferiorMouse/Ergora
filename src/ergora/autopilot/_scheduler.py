@@ -157,7 +157,7 @@ def _verify_frozen_leaf_dependencies(
     elif [leaf["path"] for leaf in run["leaves"]] != [leaf["path"] for leaf in resolved]:
         raise ValueError(f"Historical Autopilot run {run['run_id']} leaf order differs from its frozen manifest")
     if complete and isinstance(manifest.get("path"), str):
-        _store.verify_admitted_agent_membership(Path(manifest["path"]).parent, run, run["leaves"], complete=True)
+        _store.verify_admitted_agent_membership(Path(manifest["path"]).parent, run, resolved, complete=True)
     return resolved
 
 

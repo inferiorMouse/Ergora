@@ -32,7 +32,7 @@ _PRESET_BUNDLE_DIGESTS = {
     'optimization-report': '4b0cfbcc960326f812f7784717efcc0fea6b83a1ed69564cebbb828566d9767c',
     'template-forge': '69ecd6a72b375e6590e92bca78322cd0f1a8e476c75d299fedec3fa7d2dcb0b4',
     'training-optimization-loop': '2540576f909919aeaae44193629f8bae3b18617bb6ef7e63d66187831a362c4c',
-    'training-optimization-fork': '4677e5dde57ca70fa31fdac2d46403c5c18aa80b03476255141f91408205c676',
+    'training-optimization-fork': 'bddc79d58b8eb9ba57450b836d17136444eb1d722b511b559294303c719b4271',
     'dev-loop': '4a749613114a085a523c7f2e6ca78a83f04e1c99c6ff6f97204b312102668346',
 }
 _HISTORICAL_COVERAGE_SHA256 = '47d15f6f3c2f9b0d86700e2b202121bc00e907d556d2308cf2b5a5b14a73d502'
@@ -165,6 +165,29 @@ def test_sync_shared_skill_advances_the_closure_and_preserves_released_installs(
         original['root'], preset_id=_SPECIALIST_PRESET, include_historical=True,
     ) == old_coverage
     assert workflows.preset_coverage_for_root(new['root']) != old_coverage
+
+    old_fork = old['training-optimization-fork']
+    new_fork = workflows.install_preset(state, 'training-optimization-fork')
+    expected_fork_projections = {
+        'root/calibrate': 'lead_calibration',
+        'root/propose': 'blind_problem_brief',
+        'root/review': 'reviewer_factual_manifest',
+    }
+    assert old_fork['root']['version'] == '1.0.0'
+    assert new_fork['root']['version'] == '1.0.1'
+    assert workflows.preset_leaf_projections_for_root(old_fork['root']) is None
+    assert workflows.preset_leaf_projections_for_root(
+        old_fork['root'], include_historical=True,
+    ) == expected_fork_projections
+    assert workflows.preset_leaf_projections_for_root(new_fork['root']) == expected_fork_projections
+    fork_hist = json.loads((tree / 'presets.json').read_bytes())['presets']['training-optimization-fork'][
+        'historical_leaf_projections'
+    ]
+    assert fork_hist['bindings'] == [{
+        'root': old_fork['root'],
+        'leaf_projections_sha256': canonical_sha256(expected_fork_projections),
+    }]
+    assert fork_hist['bodies'] == {canonical_sha256(expected_fork_projections): expected_fork_projections}
 
 
 def test_sync_repairs_a_stale_catalog_and_recomputes_a_prompt_pin(tmp_path, monkeypatch):
@@ -1310,8 +1333,89 @@ def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(t
     }
     assert all(r['kind'] != 'context' for r in propose['resources'])
     assert workflows.preset_leaf_projections_for_root(root) == fork_meta['leaf_projections']
-    assert workflows.preset_leaf_projections_for_workflow('training-optimization-fork') == fork_meta['leaf_projections']
-    assert workflows.preset_leaf_projections_for_workflow('ergora-training-optimization-fork') == fork_meta['leaf_projections']
+    assert workflows.preset_leaf_projections_for_preset('training-optimization-fork') == fork_meta['leaf_projections']
+    assert workflows.preset_leaf_projections_for_preset('ergora-training-optimization-fork') is None
+
+    wf_instructions = (
+        _PRESETS_ROOT / 'workflows' / 'ergora-training-optimization-fork' / 'instructions.md'
+    ).read_text(encoding='utf-8')
+    assert 'inconclusive' in wf_instructions.splitlines()[3]
+    review_section = skill_text.split('## Independent audit (`review`)', 1)[1]
+    assert 'workspace/ws-*.md' in review_section
+    assert '$ERGORA_ROUND_EVIDENCE_DIR' not in review_section
+
+
+def test_sync_rejects_in_place_leaf_projections_change_and_deletion_without_version_bump(tmp_path):
+    tree = Path(shutil.copytree(_PRESETS_ROOT, tmp_path / 'presets'))
+    manifest = tree / 'presets.json'
+    catalog = json.loads(manifest.read_bytes())
+    catalog['presets']['training-optimization-fork']['leaf_projections']['root/propose'] = 'lead_calibration'
+    manifest.write_text(json.dumps(catalog, indent=2) + '\n', encoding='utf-8')
+    before = _preset_bytes(tree)
+    result = _sync_presets('--write', '--root', tree, '--baseline', _PRESETS_ROOT, expected=2)
+    assert 'Changing leaf_projections for a released root requires a new workflow version' in result
+    assert _preset_bytes(tree) == before
+
+    catalog = json.loads((_PRESETS_ROOT / 'presets.json').read_bytes())
+    del catalog['presets']['training-optimization-fork']
+    manifest.write_text(json.dumps(catalog, indent=2) + '\n', encoding='utf-8')
+    before_del = _preset_bytes(tree)
+    result_del = _sync_presets('--write', '--root', tree, '--baseline', _PRESETS_ROOT, expected=2)
+    assert 'required for released leaf_projections lookup' in result_del
+    assert _preset_bytes(tree) == before_del
+
+
+@pytest.mark.parametrize(('damage', 'error'), [
+    ('mismatched-body', 'leaf_projections differs from the historical binding'),
+    ('missing-body', 'refers to a missing leaf_projections body'),
+    ('unbound-body', 'declares an unbound historical leaf_projections body'),
+    ('empty-bindings', 'must be a nonempty list of bindings'),
+    ('duplicate-root', 'multiple leaf_projections bindings'),
+    ('current-root', 'declares a current workflow root as historical'),
+    ('other-preset-duplicate-root', 'Multiple presets declare leaf_projections for the same historical workflow root'),
+])
+def test_invalid_historical_leaf_projections_fail_listing_and_lookup(monkeypatch, damage, error):
+    catalog = workflows.presets_by_id()
+    shipped = workflows._preset_catalog()
+    body = {
+        'root/calibrate': 'lead_calibration',
+        'root/propose': 'blind_problem_brief',
+        'root/review': 'reviewer_factual_manifest',
+    }
+    body_sha = canonical_sha256(body)
+    hist_root = {
+        'kind': 'workflow',
+        'id': 'ergora-training-optimization-fork',
+        'version': '0.9.0',
+        'digest': '1' * 64,
+    }
+    historical = {
+        'bindings': [{'root': deepcopy(hist_root), 'leaf_projections_sha256': body_sha}],
+        'bodies': {body_sha: deepcopy(body)},
+    }
+    shipped['training-optimization-fork']['historical_leaf_projections'] = historical
+    other = 'training-flow-map'
+    if damage == 'mismatched-body':
+        historical['bodies'][body_sha]['root/calibrate'] = 'default'
+    elif damage == 'missing-body':
+        historical['bindings'][0]['leaf_projections_sha256'] = '0' * 64
+    elif damage == 'unbound-body':
+        spare = {**body, 'root/calibrate': 'default'}
+        historical['bodies'][canonical_sha256(spare)] = spare
+    elif damage == 'empty-bindings':
+        historical['bindings'].clear()
+    elif damage == 'duplicate-root':
+        historical['bindings'].append(deepcopy(historical['bindings'][0]))
+    elif damage == 'current-root':
+        historical['bindings'][0]['root'] = catalog[other]['root']
+    else:
+        shipped[other]['historical_leaf_projections'] = deepcopy(historical)
+    monkeypatch.setattr(workflows, '_preset_catalog', lambda: shipped)
+
+    with pytest.raises(ValueError, match=error):
+        workflows.presets()
+    with pytest.raises(ValueError, match=error):
+        workflows.preset_leaf_projections_for_root(hist_root, catalog={other: catalog[other]}, include_historical=True)
 
 
 @pytest.mark.parametrize(('mutation', 'error'), [
@@ -1319,7 +1423,10 @@ def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(t
     ('unknown-leaf', 'targets unknown leaf'),
     ('bad-mode', 'must be one of'),
     ('non-reviewer-factual', "must have role 'reviewer'"),
-    ('workspace-read-on-blind', 'cannot declare workspace, shell, or network permissions'),
+    ('workspace-read-on-blind', 'cannot declare workspace, write, shell, or network permissions'),
+    ('write-on-blind', 'cannot declare workspace, write, shell, or network permissions'),
+    ('workflow-context-resource-on-blind', 'cannot inherit context resources'),
+    ('agent-context-resource-on-blind', 'cannot inherit context resources'),
 ])
 def test_preset_leaf_projections_validation_fails_closed(tmp_path, preset_copy, mutation, error):
     catalog_path = preset_copy / 'presets.json'
@@ -1333,10 +1440,45 @@ def test_preset_leaf_projections_validation_fails_closed(tmp_path, preset_copy, 
         entry['leaf_projections']['root/propose'] = 'custom_untrusted'
     elif mutation == 'non-reviewer-factual':
         entry['leaf_projections']['root/calibrate'] = 'reviewer_factual_manifest'
+    elif mutation in ('workspace-read-on-blind', 'write-on-blind', 'workflow-context-resource-on-blind'):
+        wf_dir = preset_copy / 'workflows' / 'ergora-training-optimization-fork'
+        wf_path = wf_dir / 'workflow.json'
+        wf_doc = json.loads(wf_path.read_bytes())
+        if mutation == 'workspace-read-on-blind':
+            wf_doc['nodes'][0]['permissions']['read'] = ['workspace', 'definitions']
+        elif mutation == 'write-on-blind':
+            wf_doc['nodes'][0]['permissions']['write'] = ['workspace']
+        else:
+            ctx_file = wf_dir / 'leaked.md'
+            ctx_file.write_bytes(b'secret incumbent context\n')
+            wf_doc['resources'].append({
+                'id': 'leaked-context',
+                'kind': 'context',
+                'path': 'leaked.md',
+                'sha256': sha256(ctx_file.read_bytes()).hexdigest(),
+            })
+        wf_path.write_text(json.dumps(wf_doc, indent=2) + '\n', encoding='utf-8')
+        entry['bundle_sha256'] = workflows.preset_bundle_sha256({
+            kind + 's': [workflows.preset_reference(preset_copy, kind, name) for name in entry[kind + 's']]
+            for kind in ('agent', 'workflow')
+        })
     else:
+        agent_dir = preset_copy / 'agents' / 'ergora-blind-optimization-proposer'
+        agent_path = agent_dir / 'agent.json'
+        agent_doc = json.loads(agent_path.read_bytes())
+        ctx_file = agent_dir / 'leaked.md'
+        ctx_file.write_bytes(b'secret agent context\n')
+        agent_doc['resources'].append({
+            'id': 'agent-context',
+            'kind': 'context',
+            'path': 'leaked.md',
+            'sha256': sha256(ctx_file.read_bytes()).hexdigest(),
+        })
+        agent_path.write_text(json.dumps(agent_doc, indent=2) + '\n', encoding='utf-8')
+        agent_ref = workflows.preset_reference(preset_copy, 'agent', 'ergora-blind-optimization-proposer')
         wf_path = preset_copy / 'workflows' / 'ergora-training-optimization-fork' / 'workflow.json'
         wf_doc = json.loads(wf_path.read_bytes())
-        wf_doc['nodes'][0]['permissions']['read'] = ['workspace', 'definitions']
+        wf_doc['nodes'][0]['ref'] = agent_ref
         wf_path.write_text(json.dumps(wf_doc, indent=2) + '\n', encoding='utf-8')
         entry['bundle_sha256'] = workflows.preset_bundle_sha256({
             kind + 's': [workflows.preset_reference(preset_copy, kind, name) for name in entry[kind + 's']]

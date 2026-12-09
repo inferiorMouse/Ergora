@@ -2499,6 +2499,31 @@ def read_admitted_leaf_bindings(run_dir: Path, run: dict[str, Any]) -> dict[str,
     return record["leaves"]
 
 
+def _leaf_readonly_from_permissions(leaf: dict[str, Any]) -> bool:
+    perms = leaf.get("permissions")
+    if isinstance(perms, dict):
+        return not (perms.get("write") or perms.get("shell") or perms.get("network"))
+    return bool(leaf.get("readonly_safe", False))
+
+
+def _is_admitted_membership_leaf(
+    config: dict[str, Any],
+    leaf: dict[str, Any],
+    mode_paths: set[str],
+    node_states: dict[str, Any],
+) -> bool:
+    if "capability" in leaf:
+        return False
+    path = leaf["path"]
+    state = node_states.get(path)
+    return (
+        _leaf_readonly_from_permissions(leaf)
+        or _workspace.workspace_authorized(config, leaf)
+        or path in mode_paths
+        or (isinstance(state, dict) and state.get("status") == "completed")
+    )
+
+
 def verify_admitted_agent_membership(
     run_dir: Path, run: dict[str, Any], leaves: list[dict[str, Any]], *, complete: bool = True,
 ) -> None:
@@ -2514,15 +2539,12 @@ def verify_admitted_agent_membership(
         if isinstance(overrides, dict)
         else set()
     )
+    raw_states = run.get("node_states")
+    node_states: dict[str, Any] = raw_states if isinstance(raw_states, dict) else {}
     agent_paths = {
         leaf["path"]
         for leaf in leaves
-        if "capability" not in leaf
-        and (
-            leaf.get("readonly_safe", True)
-            or _workspace.workspace_authorized(config, leaf)
-            or leaf["path"] in mode_paths
-        )
+        if _is_admitted_membership_leaf(config, leaf, mode_paths, node_states)
     }
     expected = set(pins)
     if (complete and agent_paths != expected) or (not complete and not agent_paths <= expected):
@@ -2557,6 +2579,9 @@ def bind_frozen_review_requirements(
             if missing != allowed:
                 raise ValueError(f"Autopilot run {run['run_id']} completed leaves do not match the frozen manifest selection")
         verify_admitted_agent_membership(run_dir, run, bound_leaves, complete=True)
+    _projections.validate_manifest_projections(
+        {**run, "leaves": bound_leaves}, checked["composition"], checked["manifest"].get("root"),
+    )
     return bound_leaves
 
 

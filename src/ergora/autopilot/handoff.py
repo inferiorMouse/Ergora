@@ -1235,7 +1235,10 @@ def _verify_live_run_for_handoff(
     skipped = omitted if omitted is not None else _declared_skipped_leaf_paths(run, manifest_agents, manifest_root)
     _checkpoints.verify_benchmark_history(state, run_dir, run)
     verified_receipts = _verify_all_leaf_receipts(state, run, acceptance, manifest_agents, skipped)
-    _store.verify_admitted_agent_membership(run_dir, run, run["leaves"], complete=True)
+    manifest_leaves = [manifest_agents[leaf["path"]] for leaf in run["leaves"] if leaf["path"] in manifest_agents]
+    if len(manifest_leaves) != len(run["leaves"]):
+        raise ValueError(f"Autopilot run {run['run_id']} leaves differ from frozen manifest instances")
+    _store.verify_admitted_agent_membership(run_dir, run, manifest_leaves, complete=True)
     _store.verify_completed_final_decision(
         run_dir,
         run,

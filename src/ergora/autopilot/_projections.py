@@ -524,41 +524,47 @@ def _validate_live_workspace_exclusions(
 
 
 def _validate_preset_projection_mapping(raw: Any, label: str) -> dict[str, str]:
-    if not isinstance(raw, dict):
-        raise ValueError(f"{label} must be a mapping")
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError(f"{label} must be a non-empty mapping")
     validated: dict[str, str] = {}
     for key, value in raw.items():
         if not isinstance(key, str) or not key.strip():
             raise ValueError(f"Invalid {label} key: {key!r}")
-        validated[key] = _extract_projection_mode_value(value, f"{label}[{key!r}]")
+        if not isinstance(value, str) or value not in PROJECTION_MODES:
+            raise ValueError(
+                f"Invalid projection mode for {label}[{key!r}]: {value!r} (expected one of {sorted(PROJECTION_MODES)})"
+            )
+        validated[key] = value
     return validated
 
 
 def _catalog_preset_projections(config_or_run: dict[str, Any]) -> dict[str, str]:
     workflow_meta = config_or_run.get("workflow")
-    preset_id: str | None = None
-    workflow_name = ""
     if isinstance(workflow_meta, dict):
-        raw_id = workflow_meta.get("id")
+        if all(isinstance(workflow_meta.get(k), str) and workflow_meta.get(k) for k in ("id", "version", "digest")):
+            found = workflow_definitions.preset_leaf_projections_for_root(
+                workflow_meta, include_historical=True,
+            )
+            return dict(found) if found is not None else {}
         raw_preset = workflow_meta.get("preset")
-        workflow_name = raw_id if isinstance(raw_id, str) else ""
-        preset_id = raw_preset if isinstance(raw_preset, str) else None
-    elif isinstance(workflow_meta, str):
-        workflow_name = workflow_meta
-    elif isinstance(config_or_run.get("config"), dict):
-        cfg_wf = config_or_run["config"].get("workflow")
-        if isinstance(cfg_wf, str):
-            workflow_name = cfg_wf
-    if not workflow_name and not preset_id:
-        return {}
-    found = workflow_definitions.preset_leaf_projections_for_workflow(workflow_name, preset_id=preset_id)
-    return dict(found) if found is not None else {}
+        found = (
+            workflow_definitions.preset_leaf_projections_for_preset(raw_preset)
+            if isinstance(raw_preset, str)
+            else None
+        )
+        return dict(found) if found is not None else {}
+    if isinstance(workflow_meta, str):
+        found = workflow_definitions.preset_leaf_projections_for_preset(workflow_meta)
+        return dict(found) if found is not None else {}
+    return {}
 
 
 def preset_projection_map(config_or_run: dict[str, Any]) -> dict[str, str]:
-    """Return preset-locked leaf projections from frozen admission metadata or matching preset catalog."""
+    """Return preset-locked leaf projections from frozen admission metadata or exact preset catalog."""
     admission = config_or_run.get("admission")
-    if isinstance(admission, dict) and "preset_leaf_projections" in admission:
+    if isinstance(admission, dict):
+        if "preset_leaf_projections" not in admission:
+            return {}
         return _validate_preset_projection_mapping(
             admission["preset_leaf_projections"], "admission.preset_leaf_projections",
         )
@@ -603,14 +609,13 @@ def _leaf_has_blind_forbidden_permissions(leaf: dict[str, Any]) -> bool:
     perms = leaf["permissions"]
     if not isinstance(perms, dict):
         return True
-    for access in ("read", "write"):
-        scopes = perms.get(access)
-        if isinstance(scopes, list) and any(
-            isinstance(item, str) and (item == "workspace" or item.startswith("workspace/"))
-            for item in scopes
-        ):
-            return True
-    return bool(perms.get("shell")) or bool(perms.get("network"))
+    read_scopes = perms.get("read")
+    if isinstance(read_scopes, list) and any(
+        isinstance(item, str) and (item == "workspace" or item.startswith("workspace/"))
+        for item in read_scopes
+    ):
+        return True
+    return bool(perms.get("write")) or bool(perms.get("shell")) or bool(perms.get("network"))
 
 
 def _scope_targets_blind_leaf(rule: dict[str, Any], identities: set[str]) -> bool:
@@ -637,7 +642,7 @@ def _validate_preset_blind_leaf(
                 f"Cannot grant mode {override_mode!r} to preset-locked blind leaf {path}; only 'text-only' is permitted"
             )
     if _leaf_has_blind_forbidden_permissions(leaf):
-        raise ValueError(f"Preset-locked blind leaf {path} cannot declare workspace, shell, or network permissions")
+        raise ValueError(f"Preset-locked blind leaf {path} cannot declare workspace, write, shell, or network permissions")
     scopes = extra.get("attachment_scopes")
     if isinstance(scopes, dict):
         raw_short = leaf.get("short_path")
@@ -678,14 +683,27 @@ def verify_preset_projection_binding(
     run: dict[str, Any],
     manifest_root: dict[str, Any] | None,
 ) -> None:
-    """Fail closed if a run's admission.preset_leaf_projections diverges from its frozen preset root."""
-    if not has_projection_policy(run) or not isinstance(manifest_root, dict):
-        return
-    expected = workflow_definitions.preset_leaf_projections_for_root(manifest_root)
-    if expected is None:
-        return
+    """Fail closed if projection policy or admission.preset_leaf_projections diverges from the frozen root."""
     admission = run.get("admission")
-    recorded = admission.get("preset_leaf_projections") if isinstance(admission, dict) else None
+    has_recorded = isinstance(admission, dict) and "preset_leaf_projections" in admission
+    expected = (
+        workflow_definitions.preset_leaf_projections_for_root(manifest_root, include_historical=True)
+        if isinstance(manifest_root, dict)
+        else None
+    )
+    if (expected is not None or has_recorded) and not has_projection_policy(run):
+        raise ValueError("Preset-locked Autopilot run requires projection_policy")
+    if expected is None:
+        if has_recorded:
+            raise ValueError(
+                "Autopilot run admission.preset_leaf_projections is not permitted for a non-preset-locked workflow root"
+            )
+        return
+    if not has_recorded or not isinstance(admission, dict):
+        raise ValueError("Autopilot run admission.preset_leaf_projections differs from the frozen preset workflow root")
+    recorded = _validate_preset_projection_mapping(
+        admission["preset_leaf_projections"], "admission.preset_leaf_projections",
+    )
     if recorded != expected:
         raise ValueError("Autopilot run admission.preset_leaf_projections differs from the frozen preset workflow root")
 
@@ -796,9 +814,9 @@ def validate_manifest_projections(
     manifest_root: dict[str, Any] | None = None,
 ) -> None:
     """Validate preset projection binding, run-level projection rules, and workflow context resources together."""
+    verify_preset_projection_binding(run, manifest_root)
     if not has_projection_policy(run):
         return
-    verify_preset_projection_binding(run, manifest_root)
     validate_run_projections(run)
     validate_workflow_context_resources(run, composition)
 

@@ -643,10 +643,17 @@ def _admission_stub_run(
     return stub
 
 
-def _initial_admission_meta(coverage_doc: dict[str, Any], bundled: dict[str, Any]) -> dict[str, Any]:
+def _initial_admission_meta(
+    coverage_doc: dict[str, Any],
+    root: dict[str, Any],
+    preset_map: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
     meta: dict[str, Any] = {"coverage": coverage_doc}
-    if "leaf_projections" in bundled:
-        meta["preset_leaf_projections"] = dict(bundled["leaf_projections"])
+    locked = workflow_definitions.preset_leaf_projections_for_root(
+        root, catalog=preset_map, include_historical=True,
+    )
+    if locked is not None:
+        meta["preset_leaf_projections"] = locked
     return meta
 
 
@@ -748,7 +755,9 @@ def _admit_readonly_resource_mode(
             run=stub_run,
         )
     )
-    if mode != _dispatch.effective_leaf_mode(config, path, run=stub_run):
+    if mode != _dispatch.effective_leaf_mode(config, path, run=stub_run) or (
+        is_blind and _dispatch.effective_leaf_mode(config, path) != mode
+    ):
         overrides.setdefault(path, {})["mode"] = mode
     if spilled and (mode != "task-mcp" or opts.leaf_runner is not None):
         raise ValueError(f"{path}: context file {spilled} requires a native task-mcp backend (mode={mode})")
@@ -1024,7 +1033,7 @@ def _prepare_start_admission(
     scratch = Path(staging.enter_context(TemporaryDirectory(dir=state.root))) if needs_staging else None
     artifacts = scratch / "artifacts" if scratch else None
     _admit_workspace_dir(state, config, check_git_root=(config.get("acceptance_command") is None))
-    admission_meta = _initial_admission_meta(coverage_doc, bundled)
+    admission_meta = _initial_admission_meta(coverage_doc, previewed["root"], preset_map)
     _projections.validate_run_projections(_admission_stub_run(config, effective_leaves, admission=admission_meta))
     initial_context, repo_paths = _freeze_start_context(
         config, project, (effective_leaves, admission_meta), opts, artifacts,

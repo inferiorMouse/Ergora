@@ -4852,8 +4852,10 @@ def test_holistic_integration_regressions(tmp_path: Path, monkeypatch: pytest.Mo
 
 def test_training_optimization_fork_preset_three_layer_isolation_and_fail_closed_non_weakening(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Bundled training-optimization-fork enforces 3-layer blind isolation by default and fails closed on weakening."""
+    monkeypatch.setattr(task_mcp, "check_available", lambda: None)
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
     head = _init_git_repo(repo)
@@ -5017,8 +5019,9 @@ def test_training_optimization_fork_preset_three_layer_isolation_and_fail_closed
                 options=engine.StartOptions(auto_advance=False),
             )
 
-    # 5. Tampering admission.preset_leaf_projections fails verify_preset_projection_binding; legacy pre-policy replay stays compatible.
-    checked_manifest = workflow_definitions.inspect_manifest(run_dir / "manifest")
+    # 5. Tampering admission.preset_leaf_projections or stripping projection_policy fails closed;
+    # genuine pre-policy legacy runs on non-preset-locked roots remain replay-compatible.
+    checked_manifest = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True)
     manifest_root = checked_manifest["manifest"]["root"]
     tampered_removed = {**run, "admission": {k: v for k, v in run["admission"].items() if k != "preset_leaf_projections"}}
     with pytest.raises(ValueError, match="admission.preset_leaf_projections differs"):
@@ -5029,11 +5032,61 @@ def test_training_optimization_fork_preset_three_layer_isolation_and_fail_closed
     }
     with pytest.raises(ValueError, match="admission.preset_leaf_projections differs"):
         _projections.verify_preset_projection_binding(tampered_weakened, manifest_root)
+    tampered_empty = {**run, "admission": {**run["admission"], "preset_leaf_projections": {}}}
+    with pytest.raises(ValueError, match="non-empty mapping"):
+        _projections.verify_preset_projection_binding(tampered_empty, manifest_root)
+    tampered_dict_mode = {
+        **run,
+        "admission": {
+            **run["admission"],
+            "preset_leaf_projections": {**expected_preset_proj, "root/propose": {"mode": "blind_problem_brief"}},
+        },
+    }
+    with pytest.raises(ValueError, match="Invalid projection mode"):
+        _projections.verify_preset_projection_binding(tampered_dict_mode, manifest_root)
 
-    legacy_run = {k: v for k, v in run.items() if k != "projection_policy"}
-    assert _projections.effective_run_projection(legacy_run, propose_leaf).mode == _projections.PROJECTION_DEFAULT
-    assert _projections.is_blind_proposer_leaf(legacy_run["config"], "root/propose", run=legacy_run) is False
-    _projections.verify_preset_projection_binding(legacy_run, manifest_root)
+    stripped_policy_fork = {k: v for k, v in run.items() if k != "projection_policy"}
+    with pytest.raises(ValueError, match="Preset-locked Autopilot run requires projection_policy"):
+        _projections.verify_preset_projection_binding(stripped_policy_fork, manifest_root)
+    with pytest.raises(ValueError, match="Preset-locked Autopilot run requires projection_policy"):
+        _projections.validate_manifest_projections(stripped_policy_fork, checked_manifest["composition"], manifest_root)
+
+    # Arbitrary non-empty write permissions on a blind leaf fail closed.
+    assert _projections._leaf_has_blind_forbidden_permissions(
+        {"permissions": {"read": ["definitions"], "write": ["custom"], "shell": False, "network": []}},
+    ) is True
+
+    # Genuine pre-policy legacy run on non-preset-locked root (training-optimization-loop) still replays cleanly.
+    loop_run = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo",
+            "workflow": "training-optimization-loop",
+            "goal": "Legacy replay check",
+            "mode": "text-only",
+            "auto_accept": True,
+        },
+        options=engine.StartOptions(auto_advance=False),
+    )
+    loop_manifest = workflow_definitions.inspect_manifest(
+        state.root / "autopilot" / "runs" / loop_run["run_id"] / "manifest",
+        material=True,
+    )
+    loop_root = loop_manifest["manifest"]["root"]
+    legacy_loop = {k: v for k, v in loop_run.items() if k != "projection_policy"}
+    assert _projections.effective_run_projection(legacy_loop, loop_run["leaves"][0]).mode == _projections.PROJECTION_DEFAULT
+    _projections.verify_preset_projection_binding(legacy_loop, loop_root)
+    _projections.validate_manifest_projections(legacy_loop, loop_manifest["composition"], loop_root)
+
+    # Injecting admission.preset_leaf_projections onto a non-preset-locked root fails closed.
+    injected_loop = {
+        **loop_run,
+        "admission": {**loop_run["admission"], "preset_leaf_projections": {"root/review": "reviewer_factual_manifest"}},
+    }
+    with pytest.raises(ValueError, match="not permitted for a non-preset-locked workflow root"):
+        _projections.verify_preset_projection_binding(injected_loop, loop_root)
+    with pytest.raises(ValueError, match="not permitted for a non-preset-locked workflow root"):
+        _projections.validate_manifest_projections(injected_loop, loop_manifest["composition"], loop_root)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Workspace loop native task-mcp requires Linux")
@@ -5241,5 +5294,310 @@ def test_training_optimization_fork_native_e2e_three_layer_isolation_and_handoff
         State(state.root), completed["run_id"], kind="development-work", output_dir=packet_path,
     )
     assert exported["handoff_sha256"] and Path(exported["exported_path"]).is_file()
+
+
+def test_preset_projection_disk_tampering_fails_closed_across_decide_and_round_advance(
+    tmp_path: Path,
+) -> None:
+    """Disk tampering of projection_policy or admission.preset_leaf_projections fails closed on decide_run and round advance."""
+    state = State(tmp_path / "home")
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    projects.create(state, "demo", repo)
+
+    def _fork_runner(req: dict[str, Any]) -> dict[str, Any]:
+        path = req["leaf"]["path"]
+        if path == "root/propose":
+            return {"status": "succeeded", "summary": "Blind fork alternative", "artifacts": {"response": "ALT_V1"}}
+        if path == "root/calibrate":
+            return {"status": "succeeded", "summary": "Calibrated", "artifacts": {"response": "outcome=inconclusive"}}
+        return {
+            "status": "succeeded",
+            "summary": "Verified",
+            "verdict": "approve",
+            "artifacts": {"response": "CLEAN"},
+        }
+
+    waiting = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo",
+            "workflow": "training-optimization-fork",
+            "workspace_dir": str(repo),
+            "goal": "Verify fail-closed decide_run",
+            "auto_accept": False,
+            "budget": {"max_rounds": 2},
+            "inputs": {
+                "extra": {
+                    "problem_brief": {
+                        "hard_constraints": [SENTINEL_HARD_CONSTRAINT],
+                        "measured_target": "step_time_ms < 85.0",
+                        "relevant_physics_summary": "Memory-bandwidth bound.",
+                    },
+                },
+            },
+        },
+        options=engine.StartOptions(leaf_runner=_fork_runner),
+    )
+    assert waiting["status"] == "awaiting_acceptance", waiting.get("stop_reason")
+    run_id = waiting["run_id"]
+    run_dir = state.root / "autopilot" / "runs" / run_id
+    run_json = run_dir / "state.json"
+    original_bytes = run_json.read_bytes()
+
+    mutations: list[tuple[str, Any, str]] = [
+        ("strip_policy", lambda d: d.pop("projection_policy", None), "requires projection_policy"),
+        ("delete_preset_map", lambda d: d["admission"].pop("preset_leaf_projections", None), "differs from the frozen preset"),
+        (
+            "weaken_propose",
+            lambda d: d["admission"]["preset_leaf_projections"].__setitem__("root/propose", "default"),
+            "differs from the frozen preset",
+        ),
+        ("empty_preset_map", lambda d: d["admission"].__setitem__("preset_leaf_projections", {}), "non-empty mapping"),
+        (
+            "dict_syntax",
+            lambda d: d["admission"]["preset_leaf_projections"].__setitem__(
+                "root/propose", {"mode": "blind_problem_brief"},
+            ),
+            "Invalid projection mode",
+        ),
+    ]
+    for label, mutate, error_pattern in mutations:
+        doc = json.loads(original_bytes)
+        mutate(doc)
+        _store.save_run_state(run_dir, doc)
+        with pytest.raises(ValueError, match=error_pattern):
+            engine.decide_run(State(state.root), run_id, "approve")
+        with pytest.raises(ValueError, match=error_pattern):
+            engine.decide_run(
+                State(state.root),
+                run_id,
+                "revise",
+                options=engine.DecisionOptions(note=f"retry-{label}", auto_advance=False),
+            )
+        run_json.write_bytes(original_bytes)
+
+    # Also verify round-boundary advance_run (_advance_round_boundary -> finish_round_or_loop)
+    # and post-revise round-2 advance_run both fail closed when tampered on disk.
+    for _label, mutate, error_pattern in mutations:
+        doc = json.loads(original_bytes)
+        doc["status"] = "running"
+        doc["pending_decision"] = None
+        mutate(doc)
+        _store.save_run_state(run_dir, doc)
+        with pytest.raises(ValueError, match=error_pattern):
+            engine.advance_run(State(state.root), run_id, leaf_runner=_fork_runner)
+        run_json.write_bytes(original_bytes)
+
+    revising = engine.decide_run(
+        State(state.root),
+        run_id,
+        "revise",
+        options=engine.DecisionOptions(note="retry cleanly", auto_advance=False),
+    )
+    assert revising["status"] == "running" and revising["round"] == 2
+    r2_orig = run_json.read_bytes()
+    for _label, mutate, error_pattern in mutations:
+        doc = json.loads(r2_orig)
+        mutate(doc)
+        _store.save_run_state(run_dir, doc)
+        with pytest.raises(ValueError, match=error_pattern):
+            engine.advance_run(State(state.root), run_id, leaf_runner=_fork_runner)
+        run_json.write_bytes(r2_orig)
+
+    # Non-preset-locked root (training-optimization-loop): injected admission.preset_leaf_projections fails closed on decide_run.
+    loop_waiting = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo",
+            "workflow": "training-optimization-loop",
+            "workspace_dir": str(repo),
+            "goal": "Reject injected preset_leaf_projections",
+            "auto_accept": False,
+            "budget": {"max_rounds": 1},
+        },
+        options=engine.StartOptions(
+            leaf_runner=lambda req: {
+                "status": "succeeded",
+                "summary": "ok",
+                **({"verdict": "approve"} if req["leaf"]["path"] == "root/review" else {}),
+                "artifacts": {"response": "ok"},
+            },
+        ),
+    )
+    assert loop_waiting["status"] == "awaiting_acceptance"
+    loop_dir = state.root / "autopilot" / "runs" / loop_waiting["run_id"]
+    loop_doc = json.loads((loop_dir / "state.json").read_bytes())
+    loop_doc["admission"]["preset_leaf_projections"] = {"root/review": "reviewer_factual_manifest"}
+    _store.save_run_state(loop_dir, loop_doc)
+    with pytest.raises(ValueError, match="not permitted for a non-preset-locked workflow root"):
+        engine.decide_run(State(state.root), loop_waiting["run_id"], "approve")
+
+
+def test_custom_workflow_sharing_preset_root_id_does_not_collide_with_bundled_projections(
+    tmp_path: Path,
+) -> None:
+    """A custom workflow named ergora-training-optimization-fork@2.0.0 with custom leaves never collides with bundled 1.0.0."""
+    state = State(tmp_path / "home")
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    projects.create(state, "demo", repo)
+    workflow_definitions.install_preset(state, "training-optimization-fork")
+
+    bundles = tmp_path / "custom-bundles"
+    agent_dir = bundles / "custom-agent"
+    agent_dir.mkdir(parents=True)
+    instr = b"Custom agent instructions.\n"
+    (agent_dir / "instructions.md").write_bytes(instr)
+    (agent_dir / "agent.json").write_text(
+        json.dumps({
+            "schema_version": 1,
+            "id": "custom-fork-worker",
+            "version": "1.0.0",
+            "description": "Custom test agent",
+            "roles": ["planner", "reviewer"],
+            "specialties": ["optimization"],
+            "backend": {"tool": "codex", "model": "gpt-5.4", "reasoning_effort": "medium"},
+            "resources": [
+                {"id": "instr", "kind": "instructions", "path": "instructions.md", "sha256": hashlib.sha256(instr).hexdigest()},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    agent_rec = agent_definitions.import_bundle(state, agent_dir)
+    agent_ref = {
+        "kind": "agent",
+        "id": agent_rec["definition"]["id"],
+        "version": agent_rec["definition"]["version"],
+        "digest": agent_rec["digest"],
+    }
+
+    wf_dir = bundles / "custom-fork-v2"
+    wf_dir.mkdir(parents=True)
+    w_instr = b"Custom v2 workflow sharing the bundled root ID.\n"
+    (wf_dir / "instructions.md").write_bytes(w_instr)
+    (wf_dir / "workflow.json").write_text(
+        json.dumps({
+            "schema_version": 1,
+            "id": "ergora-training-optimization-fork",
+            "version": "2.0.0",
+            "description": "Custom user workflow with different leaves",
+            "resources": [
+                {"id": "wf-instr", "kind": "instructions", "path": "instructions.md", "sha256": hashlib.sha256(w_instr).hexdigest()},
+            ],
+            "permissions": {"read": ["workspace", "definitions"], "write": [], "shell": False, "network": []},
+            "limits": {"depth": 4, "instances": 16, "concurrency": 2, "material_bytes": 262144},
+            "inputs": ["task"],
+            "outputs": {"result": {"node": "check", "output": "result"}},
+            "nodes": [
+                {
+                    "id": "plan",
+                    "depends_on": [],
+                    "ref": agent_ref,
+                    "role": "planner",
+                    "permissions": {"read": ["definitions"], "write": [], "shell": False, "network": []},
+                    "inputs": {"task": {"input": "task"}},
+                },
+                {
+                    "id": "check",
+                    "depends_on": ["plan"],
+                    "ref": agent_ref,
+                    "role": "reviewer",
+                    "review_requirement": "required",
+                    "permissions": {"read": ["definitions"], "write": [], "shell": False, "network": []},
+                    "inputs": {"task": {"node": "plan", "output": "result"}},
+                },
+            ],
+        }),
+        encoding="utf-8",
+    )
+    workflow_definitions.import_bundle(state, wf_dir)
+
+    seen_paths: list[str] = []
+
+    def _runner(req: dict[str, Any]) -> dict[str, Any]:
+        leaf_path = req["leaf"]["path"]
+        seen_paths.append(leaf_path)
+        return {
+            "status": "succeeded",
+            "summary": "custom ok",
+            **({"verdict": "approve"} if leaf_path == "root/check" else {}),
+            "artifacts": {"response": "ok"},
+        }
+
+    run = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo",
+            "workflow": "ergora-training-optimization-fork",
+            "workflow_version": "2.0.0",
+            "goal": "Run custom v2 without colliding with bundled 1.0.0",
+            "mode": "text-only",
+            "auto_accept": True,
+        },
+        options=engine.StartOptions(leaf_runner=_runner),
+    )
+    assert run["status"] == "completed", run.get("stop_reason")
+    assert seen_paths == ["root/plan", "root/check"]
+    assert "preset_leaf_projections" not in run["admission"]
+    manifest = workflow_definitions.inspect_manifest(state.root / "autopilot" / "runs" / run["run_id"] / "manifest")
+    _projections.verify_preset_projection_binding(run, manifest["manifest"]["root"])
+
+
+def test_admitted_agent_membership_uses_manifest_permissions_and_completed_leaves(
+    tmp_path: Path,
+) -> None:
+    """verify_admitted_agent_membership derives readonly from permissions, includes completed leaves, and scheduler uses manifest leaves."""
+    state = State(tmp_path / "home")
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    projects.create(state, "demo", repo)
+
+    run = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo",
+            "workflow": "training-optimization-fork",
+            "goal": "Test membership verification without workspace_dir",
+            "mode": "text-only",
+            "auto_accept": True,
+        },
+        options=engine.StartOptions(auto_advance=False),
+    )
+    run_dir = state.root / "autopilot" / "runs" / run["run_id"]
+    manifest = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True, include_inventory=True)
+    # Without workspace_dir, root/calibrate is not workspace-authorized, so only root/propose and root/review are admitted.
+    pins = _store.read_admitted_leaf_bindings(run_dir, run)
+    assert pins is not None and set(pins) == {"root/propose", "root/review"}
+
+    # 1. Non-readonly leaf missing 'readonly_safe' is derived from permissions (NOT defaulted to True).
+    leaves_without_flag = [{k: v for k, v in leaf.items() if k != "readonly_safe"} for leaf in run["leaves"]]
+    _store.verify_admitted_agent_membership(run_dir, run, leaves_without_flag, complete=True)
+
+    # 2. If an unadmitted leaf is marked completed in node_states, membership verification catches it and fails closed.
+    tampered_completed = {
+        **run,
+        "node_states": {
+            **run["node_states"],
+            "root/calibrate": {**run["node_states"]["root/calibrate"], "status": "completed"},
+        },
+    }
+    with pytest.raises(ValueError, match="admitted leaf bindings"):
+        _store.verify_admitted_agent_membership(run_dir, tampered_completed, leaves_without_flag, complete=True)
+
+    # 3. _scheduler._verify_frozen_leaf_dependencies checks manifest-backed resolved leaves even if run['leaves'] omits/forges flags.
+    tampered_run_leaves = {
+        **run,
+        "leaves": [
+            {**leaf, "readonly_safe": False, "permissions": {"read": ["workspace"], "write": ["workspace"], "shell": True, "network": []}}
+            if leaf["path"] == "root/propose"
+            else leaf
+            for leaf in run["leaves"]
+        ],
+    }
+    manifest_with_path = {**manifest, "path": str(run_dir / "manifest")}
+    resolved = _scheduler._verify_frozen_leaf_dependencies(manifest_with_path, tampered_run_leaves, complete=True)
+    assert {leaf["path"] for leaf in resolved} == {"root/propose", "root/calibrate", "root/review"}
+
 
 

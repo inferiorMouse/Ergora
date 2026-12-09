@@ -494,26 +494,43 @@ def _historical_preset_aliases(catalog: dict) -> dict[str, str]:
     return aliases
 
 
+def _has_context_resource(doc: dict[str, Any] | None) -> bool:
+    if not isinstance(doc, dict):
+        return False
+    resources = doc.get("resources")
+    if not isinstance(resources, list):
+        defn = doc.get("definition")
+        resources = defn.get("resources") if isinstance(defn, dict) else None
+    return isinstance(resources, list) and any(
+        isinstance(item, dict) and item.get("kind") == "context"
+        for item in resources
+    )
+
+
 def _preset_workflow_leaf_nodes(
+    agents_by_id: dict[str, dict[str, Any]],
     workflows_by_id: dict[str, dict[str, Any]],
     root_doc: dict[str, Any],
-) -> dict[str, dict[str, Any]]:
-    leaves: dict[str, dict[str, Any]] = {}
+) -> dict[str, tuple[dict[str, Any], bool]]:
+    leaves: dict[str, tuple[dict[str, Any], bool]] = {}
 
-    def _walk(doc: dict[str, Any], prefix: str) -> None:
+    def _walk(doc: dict[str, Any], prefix: str, inherited_context: bool) -> None:
+        has_context = inherited_context or _has_context_resource(doc)
         for node in doc["definition"]["nodes"]:
             child_path = f"{prefix}/{node['id']}"
             ref = node.get("ref")
             if not isinstance(ref, dict):
                 continue
+            ref_id = str(ref.get("id") or "")
             if ref.get("kind") == "workflow":
-                child_doc = workflows_by_id.get(str(ref.get("id") or ""))
+                child_doc = workflows_by_id.get(ref_id)
                 if child_doc is not None:
-                    _walk(child_doc, child_path)
+                    _walk(child_doc, child_path, has_context)
             elif ref.get("kind") == "agent":
-                leaves[child_path] = node
+                agent_doc = agents_by_id.get(ref_id)
+                leaves[child_path] = (node, has_context or _has_context_resource(agent_doc))
 
-    _walk(root_doc, "root")
+    _walk(root_doc, "root", False)
     return leaves
 
 
@@ -529,6 +546,8 @@ def _validate_preset_projection_leaf(
     path: str,
     mode: str,
     node: dict[str, Any],
+    *,
+    has_context_resource: bool = False,
 ) -> None:
     perms = node.get("permissions")
     if not isinstance(perms, dict):
@@ -536,13 +555,15 @@ def _validate_preset_projection_leaf(
     if mode == "blind_problem_brief":
         if (
             _has_workspace_permission(perms.get("read"))
-            or _has_workspace_permission(perms.get("write"))
+            or bool(perms.get("write"))
             or bool(perms.get("shell"))
             or bool(perms.get("network"))
         ):
             raise ValueError(
-                f"{label} blind_problem_brief leaf {path} cannot declare workspace, shell, or network permissions"
+                f"{label} blind_problem_brief leaf {path} cannot declare workspace, write, shell, or network permissions"
             )
+        if has_context_resource:
+            raise ValueError(f"{label} blind_problem_brief leaf {path} cannot inherit context resources")
     elif mode == "reviewer_factual_manifest":
         if node.get("role") != "reviewer":
             raise ValueError(f"{label} reviewer_factual_manifest leaf {path} must have role 'reviewer'")
@@ -554,7 +575,7 @@ def _validate_preset_leaf_projections(
     identity: str,
     raw: object,
     *,
-    leaf_nodes: dict[str, dict[str, Any]] | None = None,
+    leaf_nodes: dict[str, tuple[dict[str, Any], bool]] | None = None,
 ) -> dict[str, str]:
     label = f"Preset {identity!r} leaf_projections"
     if not isinstance(raw, dict) or not raw:
@@ -565,12 +586,94 @@ def _validate_preset_leaf_projections(
         if not isinstance(raw_mode, str) or raw_mode not in LEAF_PROJECTION_MODES:
             raise ValueError(f"{label}[{path!r}] must be one of {sorted(LEAF_PROJECTION_MODES)}: {raw_mode!r}")
         if leaf_nodes is not None:
-            node = leaf_nodes.get(path)
-            if node is None:
+            leaf_info = leaf_nodes.get(path)
+            if leaf_info is None:
                 raise ValueError(f"{label} targets unknown leaf: {path!r}")
-            _validate_preset_projection_leaf(label, path, raw_mode, node)
+            node, has_context_resource = leaf_info
+            _validate_preset_projection_leaf(
+                label, path, raw_mode, node, has_context_resource=has_context_resource,
+            )
         validated[path] = raw_mode
     return dict(sorted(validated.items()))
+
+
+def _verified_historical_projection_bodies(name: str, bodies: object) -> dict[str, dict[str, str]]:
+    if not isinstance(bodies, dict) or not bodies:
+        raise ValueError("Historical preset leaf_projections bodies must be a nonempty digest mapping")
+    verified: dict[str, dict[str, str]] = {}
+    for digest, body in bodies.items():
+        projections = _validate_preset_leaf_projections(name, body)
+        if canonical_sha256(projections) != digest:
+            raise ValueError(f"Preset {name!r} leaf_projections differs from the historical binding")
+        verified[digest] = projections
+    return verified
+
+
+def _historical_leaf_projection_bindings(
+    name: str,
+    current_roots: set[tuple[str, str, str]],
+    historical: object,
+) -> dict[tuple[str, str, str], dict[str, str]]:
+    history = _cov_exact_mapping(historical, frozenset({"bindings", "bodies"}), "Historical preset leaf_projections")
+    entries = history["bindings"]
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("Historical preset leaf_projections must be a nonempty list of bindings")
+    verified = _verified_historical_projection_bodies(name, history["bodies"])
+    bindings: dict[tuple[str, str, str], dict[str, str]] = {}
+    used: set[str] = set()
+    for entry in entries:
+        binding = _cov_exact_mapping(
+            entry, frozenset({"root", "leaf_projections_sha256"}), "Historical preset leaf_projections",
+        )
+        root = _cov_exact_mapping(
+            binding["root"], frozenset({"kind", "id", "version", "digest"}), "Historical preset workflow root",
+        )
+        if root["kind"] != "workflow":
+            raise ValueError("Historical preset leaf_projections requires a workflow root reference")
+        identity = _coverage_root_identity(root)
+        if identity in current_roots:
+            raise ValueError(f"Preset {name!r} declares a current workflow root as historical")
+        if identity in bindings:
+            raise ValueError(f"Preset {name!r} has multiple leaf_projections bindings for the historical root")
+        digest = binding["leaf_projections_sha256"]
+        if not isinstance(digest, str) or digest not in verified:
+            raise ValueError(f"Preset {name!r} historical binding refers to a missing leaf_projections body")
+        used.add(digest)
+        bindings[identity] = dict(verified[digest])
+    if used != verified.keys():
+        raise ValueError(f"Preset {name!r} declares an unbound historical leaf_projections body")
+    return bindings
+
+
+def _catalog_leaf_projection_history(
+    catalog: dict[str, dict[str, Any]],
+    shipped: dict[str, Any],
+    *,
+    directory: Path | None = None,
+) -> dict[str, dict[tuple[str, str, str], dict[str, str]]]:
+    historical = {
+        name: entry["historical_leaf_projections"]
+        for name, entry in shipped.items()
+        if isinstance(entry, dict) and "historical_leaf_projections" in entry
+    }
+    if not historical:
+        return {}
+    current_roots = {_coverage_root_identity(item.get("root")) for item in catalog.values()}
+    if missing := [name for name in shipped if name not in catalog]:
+        with ExitStack() as operation:
+            bundles = _PresetBundles(operation, directory)
+            for name in missing:
+                root, = bundles.resolve("workflow", [shipped[name]["root"]])
+                current_roots.add(_coverage_root_identity(_reference(root, "workflow")))
+    bound_roots: set[tuple[str, str, str]] = set()
+    by_preset: dict[str, dict[tuple[str, str, str], dict[str, str]]] = {}
+    for name, entries in historical.items():
+        bindings = _historical_leaf_projection_bindings(name, current_roots, entries)
+        if bound_roots.intersection(bindings):
+            raise ValueError("Multiple presets declare leaf_projections for the same historical workflow root")
+        bound_roots.update(bindings)
+        by_preset[name] = bindings
+    return by_preset
 
 
 def inspect_preset_catalog(directory: Path, catalog: dict) -> list[dict]:
@@ -582,7 +685,7 @@ def inspect_preset_catalog(directory: Path, catalog: dict) -> list[dict]:
     with ExitStack() as operation:
         bundles = _PresetBundles(operation, directory)
         for identity, entry in catalog.items():
-            _, wf_docs, root = bundles.recipe(entry)
+            agent_docs, wf_docs, root = bundles.recipe(entry)
             item: dict[str, Any] = {
                 "id": identity,
                 "description": entry["description"],
@@ -593,40 +696,32 @@ def inspect_preset_catalog(directory: Path, catalog: dict) -> list[dict]:
             if "revise_from" in entry:
                 item["revise_from"] = entry["revise_from"]
             if "leaf_projections" in entry:
-                leaf_nodes = _preset_workflow_leaf_nodes({doc["definition"]["id"]: doc for doc in wf_docs}, root)
+                leaf_nodes = _preset_workflow_leaf_nodes(
+                    {doc["definition"]["id"]: doc for doc in agent_docs},
+                    {doc["definition"]["id"]: doc for doc in wf_docs},
+                    root,
+                )
                 item["leaf_projections"] = _validate_preset_leaf_projections(
                     identity, entry["leaf_projections"], leaf_nodes=leaf_nodes,
                 )
             if "coverage" in entry:
                 item["coverage"] = _validate_preset_coverage(identity, entry["coverage"], known_presets=known)
             items.append(item)
-        _catalog_coverage_history({item["id"]: item for item in items}, catalog)
+        indexed = {item["id"]: item for item in items}
+        _catalog_coverage_history(indexed, catalog)
+        _catalog_leaf_projection_history(indexed, catalog, directory=directory)
     return items
 
 
-def preset_leaf_projections_for_workflow(
-    workflow: str,
-    *,
-    preset_id: str | None = None,
-) -> dict[str, str] | None:
-    """Return validated preset-locked leaf_projections for a preset name or root workflow ID, if any."""
-    catalog = _preset_catalog()
-    matched_name: str | None = None
-    if isinstance(preset_id, str) and preset_id in catalog:
-        matched_name = preset_id
-    elif isinstance(workflow, str) and workflow in catalog:
-        matched_name = workflow
-    elif isinstance(workflow, str) and workflow:
-        matched_name = next(
-            (name for name, entry in catalog.items() if isinstance(entry, dict) and entry.get("root") == workflow),
-            None,
-        )
-    if matched_name is None:
+def preset_leaf_projections_for_preset(preset_id: str) -> dict[str, str] | None:
+    """Return validated preset-locked leaf_projections for an exact bundled preset ID, if any."""
+    if not isinstance(preset_id, str) or not preset_id:
         return None
-    entry = catalog[matched_name]
+    catalog = _preset_catalog()
+    entry = catalog.get(preset_id)
     if not isinstance(entry, dict) or "leaf_projections" not in entry:
         return None
-    return _validate_preset_leaf_projections(matched_name, entry["leaf_projections"])
+    return _validate_preset_leaf_projections(preset_id, entry["leaf_projections"])
 
 
 def _lookup_catalog_root_projections(
@@ -642,16 +737,10 @@ def _lookup_catalog_root_projections(
     return None
 
 
-def preset_leaf_projections_for_root(
-    root: dict[str, Any],
-    *,
-    catalog: dict[str, dict[str, Any]] | None = None,
+def _active_shipped_root_projections(
+    identity: tuple[str, str, str],
+    raw_catalog: dict[str, Any],
 ) -> dict[str, str] | None:
-    """Return preset-locked leaf_projections bound to an exact compiled workflow root, if any."""
-    identity = _coverage_root_identity(root)
-    if catalog is not None:
-        return _lookup_catalog_root_projections(identity, catalog)
-    raw_catalog = _preset_catalog()
     candidates = [
         (name, entry)
         for name, entry in raw_catalog.items()
@@ -662,10 +751,41 @@ def preset_leaf_projections_for_root(
     with ExitStack() as operation:
         bundles = _PresetBundles(operation)
         for name, entry in candidates:
-            _, wf_docs, root_doc = bundles.recipe(entry)
+            agent_docs, wf_docs, root_doc = bundles.recipe(entry)
             if _coverage_root_identity(_reference(root_doc, "workflow")) == identity:
-                leaf_nodes = _preset_workflow_leaf_nodes({doc["definition"]["id"]: doc for doc in wf_docs}, root_doc)
+                leaf_nodes = _preset_workflow_leaf_nodes(
+                    {doc["definition"]["id"]: doc for doc in agent_docs},
+                    {doc["definition"]["id"]: doc for doc in wf_docs},
+                    root_doc,
+                )
                 return _validate_preset_leaf_projections(name, entry["leaf_projections"], leaf_nodes=leaf_nodes)
+    return None
+
+
+def preset_leaf_projections_for_root(
+    root: dict[str, Any],
+    *,
+    catalog: dict[str, dict[str, Any]] | None = None,
+    include_historical: bool = False,
+) -> dict[str, str] | None:
+    """Return preset-locked leaf_projections bound to an exact compiled workflow root, if any."""
+    identity = _coverage_root_identity(root)
+    raw_catalog = _preset_catalog()
+    active = (
+        _lookup_catalog_root_projections(identity, catalog)
+        if catalog is not None
+        else _active_shipped_root_projections(identity, raw_catalog)
+    )
+    if active is not None:
+        if include_historical:
+            _catalog_leaf_projection_history(catalog if catalog is not None else {}, raw_catalog)
+        return active
+    if not include_historical:
+        return None
+    history = _catalog_leaf_projection_history(catalog if catalog is not None else {}, raw_catalog)
+    for bindings in history.values():
+        if identity in bindings:
+            return dict(bindings[identity])
     return None
 
 
@@ -834,7 +954,11 @@ def install_preset(state: State, identity: str) -> dict:
         bundles = _PresetBundles(operation)
         agents, workflows, root = bundles.recipe(entry)
         if "leaf_projections" in entry:
-            leaf_nodes = _preset_workflow_leaf_nodes({doc["definition"]["id"]: doc for doc in workflows}, root)
+            leaf_nodes = _preset_workflow_leaf_nodes(
+                {doc["definition"]["id"]: doc for doc in agents},
+                {doc["definition"]["id"]: doc for doc in workflows},
+                root,
+            )
             _validate_preset_leaf_projections(identity, entry["leaf_projections"], leaf_nodes=leaf_nodes)
         agent_library, workflow_library = agent_definitions.library(state.root), library(state.root)
         imported_agents = [agent_library.import_bundle(Path(doc["path"]), expected_digest=doc["digest"])
