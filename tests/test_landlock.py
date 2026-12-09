@@ -491,7 +491,7 @@ def test_acceptance_seccomp_subreaper_and_exec_ack_enforced(tmp_path: Path) -> N
         min_abi=probe.abi_version,
         restrict_tcp_network=(probe.abi_version >= 4),
     )
-    # P1-2: Policy must NOT expose parent-resolved /proc/self.
+    # Policy must NOT expose parent-resolved /proc/self.
     assert not any(str(p).startswith("/proc") for p in policy.readonly_paths)
     pfile = scratch / ".seccomp-policy.json"
     pfile.write_text(json.dumps(policy.to_dict()), encoding="utf-8")
@@ -562,7 +562,7 @@ def test_acceptance_seccomp_subreaper_and_exec_ack_enforced(tmp_path: Path) -> N
     os.close(ack_r2)
     assert any(line.startswith(b"EX") for line in ack2.splitlines())
 
-    # 3. P2-7: Real surviving, environment-scrubbed descendant is reaped by subreaper on normal exit AND on SIGTERM!
+    # 3. Real surviving, environment-scrubbed descendant is reaped by subreaper on normal exit AND on SIGTERM!
     import signal
     import time
 
@@ -638,7 +638,7 @@ def test_acceptance_seccomp_subreaper_and_exec_ack_enforced(tmp_path: Path) -> N
     with pytest.raises(ProcessLookupError):
         os.kill(desc_pid2, 0)
 
-    # 4. P0-2: Default-deny seccomp-BPF blocks unshare(CLONE_NEWUSER) with EPERM!
+    # 4. Default-deny seccomp-BPF blocks unshare(CLONE_NEWUSER) with EPERM!
     unshare_script = (
         "import ctypes, errno\n"
         "libc = ctypes.CDLL(None, use_errno=True)\n"
@@ -671,8 +671,8 @@ def test_acceptance_seccomp_subreaper_and_exec_ack_enforced(tmp_path: Path) -> N
 
 
 @pytest.mark.skipif(not landlock.probe_landlock().supported, reason="Requires Linux kernel with Landlock LSM")
-def test_r6_fcntl_filter_launcher_overlap_aggregate_limits_and_subreaper_loss(tmp_path):
-    """R6 regressions: P0-2 fcntl BPF filter, Add-P0-1 launcher overlap, P1-1 RO overlap, P1-23 limits, P2-1 PF_FORKNOEXEC, P1-6/P2-7 SIGKILL subreaper."""
+def test_fcntl_filter_launcher_overlap_aggregate_limits_and_subreaper_loss(tmp_path):
+    """Regressions: fcntl BPF filter, launcher overlap, RO overlap, aggregate limits, PF_FORKNOEXEC, and subreaper loss."""
     import signal
     import time
 
@@ -685,11 +685,11 @@ def test_r6_fcntl_filter_launcher_overlap_aggregate_limits_and_subreaper_loss(tm
     scratch.mkdir()
     checkout.mkdir()
 
-    # 1. Add-P0-1: Launcher runtime overlapping workspace is rejected fail-closed!
+    # 1. Launcher runtime overlapping workspace is rejected fail-closed!
     ok_rt, err_rt = landlock.validate_acceptance_launcher_runtime([Path(sys.prefix)])
     assert not ok_rt and err_rt is not None and err_rt.startswith("sandbox_unavailable:")
 
-    # 2. P1-1: Effective Landlock RO grant set overlapping excluded workspace (e.g. /usr/src/repo) fails closed!
+    # 2. Effective Landlock RO grant set overlapping excluded workspace (e.g. /usr/src/repo) fails closed!
     with pytest.raises(ValueError, match="overlaps excluded root"):
         landlock.build_acceptance_policy(
             scratch,
@@ -704,10 +704,10 @@ def test_r6_fcntl_filter_launcher_overlap_aggregate_limits_and_subreaper_loss(tm
         min_abi=abi,
         restrict_tcp_network=False,
     )
-    pfile = tmp_path / "r6-policy.json"
+    pfile = tmp_path / "seccomp-policy.json"
     pfile.write_text(json.dumps(policy.to_dict()), encoding="utf-8")
 
-    # 3. P0-2 + P1-23: fcntl allows F_GETFL / F_SETFL(O_NONBLOCK), denies F_SETOWN / F_SETSIG / F_SETFL(O_ASYNC) & memfd_create with EPERM!
+    # 3. fcntl allows F_GETFL / F_SETFL(O_NONBLOCK), denies F_SETOWN / F_SETSIG / F_SETFL(O_ASYNC) & memfd_create with EPERM!
     fcntl_script = (
         "import ctypes, errno, fcntl, os, platform\n"
         "r, w = os.pipe()\n"
@@ -750,7 +750,7 @@ def test_r6_fcntl_filter_launcher_overlap_aggregate_limits_and_subreaper_loss(tm
     assert ack.splitlines() == [b"E", b"R"]
     assert reap_rcpt.is_file() and json.loads(reap_rcpt.read_text(encoding="utf-8"))["reaped"] is True
 
-    # 4. P1-23: Aggregate scratch byte limit kills multi-file output exceeding cap while each file stays under RLIMIT_FSIZE!
+    # 4. Aggregate scratch byte limit kills multi-file output exceeding cap while each file stays under RLIMIT_FSIZE!
     scratch_fill = (
         "import os, time\n"
         "root = os.environ['TMPDIR']\n"
@@ -786,7 +786,7 @@ def test_r6_fcntl_filter_launcher_overlap_aggregate_limits_and_subreaper_loss(tm
     os.close(ack_r2)
     assert b"Lmax_scratch" in ack2 and b"R" in ack2
 
-    # 5. P2-1: _child_executed_execve distinguishes pre-exec zombie (PF_FORKNOEXEC set) from exec'd process!
+    # 5. _child_executed_execve distinguishes pre-exec zombie (PF_FORKNOEXEC set) from exec'd process!
     pid_pre = os.fork()
     if pid_pre == 0:
         os._exit(0)
@@ -794,7 +794,7 @@ def test_r6_fcntl_filter_launcher_overlap_aggregate_limits_and_subreaper_loss(tm
     assert landlock._child_executed_execve(pid_pre) is False
     os.waitpid(pid_pre, 0)
 
-    # 6. P1-6 + P2-7: Abrupt SIGKILL of subreaper while env-scrubbed grandchild survives -> cold recovery MUST refuse cleanup!
+    # 6. Abrupt SIGKILL of subreaper while env-scrubbed grandchild survives -> cold recovery MUST refuse cleanup!
     run_dir = tmp_path / "run-sigkill"
     pid_file = scratch / "orphan.pid"
     spawn_orphan = (

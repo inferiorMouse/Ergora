@@ -1157,7 +1157,7 @@ def test_loop_reviewers_reserve_request_changes_for_blocking_defects():
 
 def test_preset_skill_audit_contracts_and_rubric_clauses():
     """Verify every audited preset Skill contract fix, sharpened rubric, and exit-code preservation clause."""
-    # P0-1: missing baseline/source identity admits a legal non-JSON/null output without inventing digests.
+    # Missing baseline/source identity admits a legal non-JSON/null output without inventing digests.
     flow_map_skill = (
         _PRESETS_ROOT / 'agents' / 'ergora-training-flow-analyst' / 'skills' / 'ergora-training-flow-map' / 'SKILL.md'
     ).read_text(encoding='utf-8')
@@ -1165,7 +1165,7 @@ def test_preset_skill_audit_contracts_and_rubric_clauses():
     assert 'do not emit the JSON object or invent a digest' in flow_map_skill
     assert 'artifacts.response = null' in flow_map_skill
 
-    # P0-2: template-forge distinguishes no-change, no-prior-incumbent, and known-incumbent missing digest.
+    # Template-forge distinguishes no-change, no-prior-incumbent, and known-incumbent missing digest.
     forge_skill = (_PRESETS_ROOT / 'skills' / 'ergora-template-forge' / 'SKILL.md').read_text(encoding='utf-8')
     forge_auditor = (_PRESETS_ROOT / 'agents' / 'ergora-template-stress-auditor' / 'instructions.md').read_text(encoding='utf-8')
     assert 'emit `no-change`' in forge_skill
@@ -1178,12 +1178,12 @@ def test_preset_skill_audit_contracts_and_rubric_clauses():
     assert '`incumbent_digest: missing`' in forge_auditor
     assert 'explicit `CLEAN` / no-finding `approve`' in forge_auditor
 
-    # P1-1: dev-refactor proportional review avoids mandating engineering-review on every change.
+    # Dev-refactor proportional review avoids mandating engineering-review on every change.
     dev_refactor = (_PRESETS_ROOT / 'skills' / 'ergora-dev-refactor' / 'SKILL.md').read_text(encoding='utf-8')
     assert 'integration or merge boundary' in dev_refactor
     assert 'per integrable change' not in dev_refactor
 
-    # P1-2 & sharpened rubric: code-quality deduplicates against successful in-scope tool receipts and retains standalone peer lookup.
+    # Code-quality deduplicates against successful in-scope tool receipts and retains standalone peer lookup.
     code_quality = (
         _PRESETS_ROOT / 'agents' / 'ergora-code-quality-reviewer' / 'skills' / 'ergora-code-quality-reviewer' / 'SKILL.md'
     ).read_text(encoding='utf-8')
@@ -1192,14 +1192,14 @@ def test_preset_skill_audit_contracts_and_rubric_clauses():
     assert 'Skip formatting or lint already enforced' not in code_quality
     assert 'in standalone code-quality review, retain the frozen-repository peer lookup' in code_quality
 
-    # P1-3: pretraining and posttraining reviewer Skills give missing required evidence precedence over approve.
+    # Pretraining and posttraining reviewer Skills give missing required evidence precedence over approve.
     for skill_name in ('ergora-pretraining-reviewer', 'ergora-posttraining-reviewer'):
         text = (_PRESETS_ROOT / 'skills' / skill_name / 'SKILL.md').read_text(encoding='utf-8')
         assert 'missing required evidence always blocks approval' in text
         assert 'approve with non-blocking notes' in text
         assert 'explicit `CLEAN` / no-finding `approve` when the finding set is empty' in text
 
-    # P1-4: all 4 domain analyst Skills preserve statically provable source/config defects when runtime traces are absent.
+    # All 4 domain analyst Skills preserve statically provable source/config defects when runtime traces are absent.
     for agent_name in (
         'ergora-domain-kernels-compile-analyst',
         'ergora-domain-moe-comm-analyst',
@@ -1210,7 +1210,7 @@ def test_preset_skill_audit_contracts_and_rubric_clauses():
         assert 'still report statically provable source or config defects' in text
         assert 'source, or config, return only' in text
 
-    # P1-5: measurement-reviewer cleanly partitions proposal-readiness vs measured-adoption and requires a terminal receipt.
+    # Measurement-reviewer cleanly partitions proposal-readiness vs measured-adoption and requires a terminal receipt.
     measurement = (
         _PRESETS_ROOT / 'agents' / 'ergora-measurement-reviewer' / 'skills' / 'ergora-measurement-reviewer' / 'SKILL.md'
     ).read_text(encoding='utf-8')
@@ -1218,7 +1218,7 @@ def test_preset_skill_audit_contracts_and_rubric_clauses():
     assert 'plan (in `proposal-readiness`) or require executed (in `measured-adoption`)' in measurement
     assert 'candidate-matched successful terminal receipt' in measurement
 
-    # P2-1 & exit-code preservation: optimization-report keeps response contract and preserves command exit status; evidence-report untouched.
+    # Optimization-report keeps response contract and preserves command exit status; evidence-report untouched.
     opt_report = (
         _PRESETS_ROOT / 'agents' / 'ergora-optimization-report-author' / 'skills' / 'ergora-optimization-report' / 'SKILL.md'
     ).read_text(encoding='utf-8')
@@ -1226,7 +1226,7 @@ def test_preset_skill_audit_contracts_and_rubric_clauses():
     assert 'preserve exit status in any quoted diagnostic command' in opt_report
     assert workflows._preset_catalog()['evidence-report']['bundle_sha256'] == _PRESET_BUNDLE_DIGESTS['evidence-report']
 
-    # Exit-code-preserving full-run verification commands (no SIGPIPE truncators) and M7 terminal-state checks.
+    # Exit-code-preserving full-run verification commands (no SIGPIPE truncators) and terminal-state checks.
     for rel in (
         'agents/ergora-dev-implementer/skills/ergora-dev-implementer/SKILL.md',
         'agents/ergora-optimization-executor/skills/ergora-optimization-executor/SKILL.md',

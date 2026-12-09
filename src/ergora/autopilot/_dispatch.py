@@ -639,10 +639,8 @@ def _upstream_workspace_capture(
 ) -> tuple[list[str], dict[str, Any] | None]:
     path = producer_leaf["path"]
     nstate = run["node_states"][path]
-    if not (
-        _workspace.workspace_authorized(run["config"], producer_leaf)
-        or isinstance(nstate.get("workspace_artifact"), dict)
-        or isinstance(nstate.get("workspace_receipt"), dict)
+    if not _projections.is_workspace_producer_leaf(
+        run, producer_leaf, nstate if isinstance(nstate, dict) else None,
     ):
         return [], None
     producer_run_id = nstate.get("last_run_id")
@@ -1207,9 +1205,8 @@ def _opening_task(
     *,
     attempt_run_id: str | None = None,
     live_dispatch: bool = False,
-    dispatch_budget: dict[str, Any] | None = None,
 ) -> LeafTask:
-    budget = dispatch_budget if isinstance(dispatch_budget, dict) else run["config"]["budget"]
+    budget = run["config"]["budget"] if live_dispatch else _agent_receipts._effective_budget_for_leaf(run, leaf)
     header = _agent_receipts.task_header(
         run, leaf, dispatch_round, max_rounds=int(budget["max_rounds"]),
     )
@@ -1420,17 +1417,11 @@ def _dispatched_opening(
     dispatch_round,
     *,
     attempt_run_id: str | None = None,
-    dispatch_budget: dict[str, Any] | None = None,
 ):
-    eff_budget = _agent_receipts._effective_budget_for_leaf(run, leaf, dispatch_budget=dispatch_budget)
-    opening = _opening_task(
-        run, leaf, dispatch_round, attempt_run_id=attempt_run_id, dispatch_budget=eff_budget,
-    )
+    opening = _opening_task(run, leaf, dispatch_round, attempt_run_id=attempt_run_id)
     if run["initial_context"].get("recalled_lessons") and not task.startswith(opening.content):
         # Optional advice can be omitted when the original upstream receipts fill the prompt.
-        return _opening_task(
-            _without_lessons(run), leaf, dispatch_round, attempt_run_id=attempt_run_id, dispatch_budget=eff_budget,
-        )
+        return _opening_task(_without_lessons(run), leaf, dispatch_round, attempt_run_id=attempt_run_id)
     return opening
 
 
@@ -1477,10 +1468,7 @@ def verify_opening_rendering(
     ):
         return
     dispatch_round, attempt_run_id = _unpack_opening_attempt(attempt)
-    eff_budget = _agent_receipts._effective_budget_for_leaf(run, leaf)
-    opening = _dispatched_opening(
-        task, run, leaf, dispatch_round, attempt_run_id=attempt_run_id, dispatch_budget=eff_budget,
-    )
+    opening = _dispatched_opening(task, run, leaf, dispatch_round, attempt_run_id=attempt_run_id)
     if leaf_projection is not None and leaf_projection.mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF:
         if request.get("shared_task_bytes") != opening.shared_size or task != opening.content:
             raise ValueError(f"Leaf {leaf['path']} blind frozen task differs from its host-projected opening brief")

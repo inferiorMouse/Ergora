@@ -1978,6 +1978,18 @@ def _preview_evidence_spill(
     return inline_raw, spill_raw, partition_error, probe_spilled
 
 
+def _validate_expanded_inline_evidence(
+    expanded: list[dict[str, Any]],
+    inline_ctx: dict[str, Any],
+    plan: _EvidenceResolutionPlan,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    if plan.paged(inline_ctx):
+        _evidence.task_mcp_parts(expanded)
+    else:
+        _validate_inline_evidence(expanded, plan.total_bytes + sum(item["size"] for item in expanded))
+    return expanded, []
+
+
 def _resolve_evidence_snapshots(
     raw_entries: list[dict[str, Any]],
     context: dict[str, Any],
@@ -1986,11 +1998,7 @@ def _resolve_evidence_snapshots(
     expanded = _expand_packet_diff_chunks(raw_entries, plan.packet_meta)
     inline_ctx = {**context, "evidence_files": expanded}
     if not _needs_evidence_spill(expanded, base_files=plan.base_files):
-        if plan.paged(inline_ctx):
-            _evidence.task_mcp_parts(expanded)
-        else:
-            _validate_inline_evidence(expanded, plan.total_bytes + sum(item["size"] for item in expanded))
-        return expanded, []
+        return _validate_expanded_inline_evidence(expanded, inline_ctx, plan)
     inline_raw, spill_raw, partition_error, probe_spilled = _preview_evidence_spill(raw_entries, plan)
     can_spill = plan.artifact_staging is not None and plan.paged({**context, "spilled_evidence": probe_spilled})
     if not can_spill:
@@ -2003,11 +2011,7 @@ def _resolve_evidence_snapshots(
             raise ValueError(f"{label} exceed {profiles.MAX_CONTEXT_FILES} files")
         if sum(item["size"] for item in expanded) > MAX_EVIDENCE_FILE_BYTES:
             raise ValueError(f"Combined operator evidence exceeds {MAX_EVIDENCE_FILE_BYTES} byte limit")
-        if plan.paged(inline_ctx):
-            _evidence.task_mcp_parts(expanded)
-        else:
-            _validate_inline_evidence(expanded, plan.total_bytes + sum(item["size"] for item in expanded))
-        return expanded, []
+        return _validate_expanded_inline_evidence(expanded, inline_ctx, plan)
     if partition_error is not None:
         raise partition_error
     if plan.artifact_staging is None:

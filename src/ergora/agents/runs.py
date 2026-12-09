@@ -483,8 +483,8 @@ def verify_task_mcp_receipt(state: State, project_id: str, run_id: str, *, input
     response_limit = adapter.max_task_mcp_response_bytes()
     if response_limit is not None and "max_response_bytes" in scope and scope["max_response_bytes"] > response_limit:
         raise ValueError("Task MCP scope response limit exceeds backend ceiling")
-    view = task_mcp.ResourceView(scope, scope=path)
-    view.verify_external_contents()
+    with task_mcp.ResourceView(scope, scope=path) as view:
+        view.verify_external_contents()
     preflight_path = directory / (run_id + ".mcp-preflight.jsonl")
     preflight_cleanup = task_mcp.verify_preflight(preflight_path, digest, scope, native["preflight"])
     audit_path = directory / (run_id + ".mcp-native.jsonl")

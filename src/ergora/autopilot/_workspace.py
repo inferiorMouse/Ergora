@@ -4100,7 +4100,7 @@ def capture_round_evidence(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Capture host-verified git state, diffs, and dropped raw evidence as one sealed Task-MCP artifact."""
     _validate_capture_request_identity(request)
-    # P1-3: Gate unsupported hosts BEFORE inspecting candidate identity, HEAD, status, diffs, or dropped files.
+    # Gate unsupported hosts BEFORE inspecting candidate identity, HEAD, status, diffs, or dropped files.
     if request.acceptance_command is not None:
         resolved_ws_fallback = workspace.resolve()
         host_sandbox_ok, host_sandbox_err = _probe_acceptance_host_sandbox(excluded_roots=(resolved_ws_fallback,))
@@ -4914,7 +4914,10 @@ def verify_saved_workspace_capture_matches(
         not isinstance(saved_receipt, dict)
         or not isinstance(saved_artifact, dict)
         or not isinstance(saved_artifact.get("sha256"), str)
-        or saved_receipt.get("git_status_ok") is not True
+        or not (
+            saved_receipt.get("git_status_ok") is True
+            or _is_unobserved_sandbox_unavailable_receipt(saved_receipt)
+        )
     ):
         raise ValueError(f"{label}: saved workspace capture receipt or artifact is missing or malformed")
     if (

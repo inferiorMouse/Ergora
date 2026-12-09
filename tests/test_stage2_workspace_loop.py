@@ -3090,12 +3090,18 @@ def test_codex_r3_admitted_membership_start_head_derived_index_exit_rollback_and
     hist_opt = json.loads(json.dumps(opt_run))
     hist_opt["admission"].pop("resolved_timeouts_sha256", None)
     manifest_opt = workflow_definitions.inspect_manifest(opt_dir / "manifest", material=True)
+    hist_manifest = json.loads(json.dumps(manifest_opt))
+    for item in hist_manifest["composition"]["instances"]:
+        if item["kind"] == "workflow" and item["path"] == "root":
+            # Stamp the pre-timeout-policies.json shipped workflow root ref for historical replay.
+            item["ref"]["version"] = "1.0.0"
+            item["ref"]["digest"] = "8292ef1db7bb4a3272276b7950a92a6fcbde851a759d4bf61e32bb845300d23a"
     updated_presets = json.loads(json.dumps(workflow_definitions.presets_by_id()))
     updated_presets["training-optimization-loop"]["root"]["digest"] = "f" * 64
     with monkeypatch.context() as mp:
         mp.setattr(workflow_definitions, "presets_by_id", lambda: updated_presets)
         preserved = _dispatch._frozen_timeout_policy(
-            hist_opt, "root/review", run_dir=opt_dir, manifest=manifest_opt,
+            hist_opt, "root/review", run_dir=opt_dir, manifest=hist_manifest,
         )
     assert preserved["leaf_timeout_seconds"]["value"] == 4200
     # R4 P1 #2: Later preset catalog digest ("f"*64) cannot retroactively authorize a pre-timeout-policies run;

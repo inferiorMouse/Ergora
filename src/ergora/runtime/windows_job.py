@@ -234,6 +234,10 @@ def spawn_in_process_job(popen_factory: Any) -> tuple[Any, Job | None]:
                     proc.kill()
                 with suppress(OSError, subprocess.TimeoutExpired):
                     proc.wait(timeout=2.0)
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream is not None:
+                        with suppress(OSError):
+                            stream.close()
         finally:
             with suppress(OSError, TimeoutError):
                 job.close()

@@ -266,7 +266,7 @@ _PROJECTION_BY_MODE: dict[str, LeafProjection] = {
 
 
 def has_projection_policy(run: dict[str, Any]) -> bool:
-    """Return True for V1-stamped runs, False for legacy pre-PR runs, and raise on unknown versions."""
+    """Return True for V1-stamped runs, False for legacy pre-policy runs, and raise on unknown versions."""
     if "projection_policy" not in run:
         return False
     policy = run.get("projection_policy")
@@ -615,7 +615,7 @@ validate_blind_workflow_resources = validate_workflow_context_resources
 
 
 def effective_run_projection(run: dict[str, Any], leaf: dict[str, Any]) -> LeafProjection:
-    """Resolve projection honoring recorded projection_policy so pre-PR historical runs replay cleanly."""
+    """Resolve projection honoring recorded projection_policy so pre-policy historical runs replay cleanly."""
     if not has_projection_policy(run):
         return _DEFAULT_PROJECTION
     return resolve_leaf_projection(run, leaf)
@@ -804,18 +804,25 @@ def _normalize_match_path(path: str, match_opts: tuple[bool, bool, tuple[str, ..
     norm = unicodedata.normalize("NFC", path) if (unicode_norm or case_insensitive) else path
     if case_insensitive:
         return norm.casefold()
+    nfc_path = norm if unicode_norm else unicodedata.normalize("NFC", path)
     for ci_dir in ci_dirs:
-        if path == ci_dir:
-            return unicodedata.normalize("NFC", path) if unicode_norm else path
-        prefix = ci_dir + "/"
-        if path.startswith(prefix):
-            suffix = unicodedata.normalize("NFC", path[len(prefix):]).casefold()
-            return prefix + suffix
+        nfc_ci = unicodedata.normalize("NFC", ci_dir)
+        if nfc_path == nfc_ci:
+            return nfc_ci
+        prefix = nfc_ci + "/"
+        if nfc_path.startswith(prefix):
+            return prefix + nfc_path[len(prefix):].casefold()
     return norm
 
 
 def _path_under_ci_dir(path: str, ci_dirs: tuple[str, ...]) -> bool:
-    return any(path == ci_dir or path.startswith(ci_dir + "/") for ci_dir in ci_dirs)
+    if not ci_dirs:
+        return False
+    nfc_path = unicodedata.normalize("NFC", path)
+    return any(
+        nfc_path == (nfc_ci := unicodedata.normalize("NFC", ci_dir)) or nfc_path.startswith(nfc_ci + "/")
+        for ci_dir in ci_dirs
+    )
 
 
 def _attachment_pattern_matches(

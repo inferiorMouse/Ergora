@@ -1371,7 +1371,7 @@ def test_pre_projection_legacy_run_replays_original_bytes_without_manifest(tmp_p
     assert run["projection_policy"] == _projections.PROJECTION_POLICY_V1
     leaf = run["leaves"][0]
 
-    # Simulate a pre-PR persisted run lacking projection_policy.
+    # Simulate a pre-policy persisted run lacking projection_policy.
     legacy_run = {k: v for k, v in run.items() if k != "projection_policy"}
     assert _projections.effective_run_projection(legacy_run, leaf).mode == _projections.PROJECTION_DEFAULT
     legacy_opening = _dispatch._opening_task(legacy_run, leaf, 1)
@@ -4679,3 +4679,13 @@ def test_git_objects_repo_view_enforces_attachment_exclusions_and_ci_dir_recordi
         ctx_path: dict[str, Any] = {}
         _store.record_repo_view_ci_dirs(ctx_path, repo, meta_json)
         assert ctx_path.get("case_insensitive_dirs") == ["ci_sub"]
+
+    # NFC/NFD equivalence on case-insensitive subdirectory boundaries.
+    nfc_dir = "caf\u00e9"
+    nfd_path = "cafe\u0301/Notes.MD"
+    nfc_path = "caf\u00e9/notes.md"
+    assert _projections._path_under_ci_dir(nfd_path, (nfc_dir,)) is True
+    assert _projections._path_under_ci_dir(nfc_path, ("cafe\u0301",)) is True
+    assert _projections._normalize_match_path(nfd_path, (False, False, (nfc_dir,))) == (
+        _projections._normalize_match_path(nfc_path, (False, False, ("cafe\u0301",)))
+    )
