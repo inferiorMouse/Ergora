@@ -318,6 +318,25 @@ def _find_matching_journal_jtmp(
     return None
 
 
+def _parse_publish_journal_doc(raw: bytes, destination_name: str) -> dict | None:
+    if len(raw) > 1024:
+        return None
+    try:
+        doc = json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if (
+        not isinstance(doc, dict)
+        or doc.get('schema_version') != 1
+        or doc.get('destination_name') != destination_name
+        or not _is_valid_publish_temp_name(destination_name, doc.get('temp_name'))
+        or type(doc.get('st_dev')) is not int
+        or type(doc.get('st_ino')) is not int
+    ):
+        return None
+    return doc
+
+
 def _read_publish_journal_at(
     directory_fd: int, pending_name: str, destination_name: str,
 ) -> tuple[dict, str | None] | None:
@@ -340,22 +359,8 @@ def _read_publish_journal_at(
         raw = os.read(fd, 1025)
     finally:
         os.close(fd)
-    if len(raw) > 1024:
-        return None
-    try:
-        doc = json.loads(raw.decode('utf-8'))
-    except (UnicodeDecodeError, ValueError):
-        return None
-    if (
-        not isinstance(doc, dict)
-        or doc.get('schema_version') != 1
-        or doc.get('destination_name') != destination_name
-        or not _is_valid_publish_temp_name(destination_name, doc.get('temp_name'))
-        or type(doc.get('st_dev')) is not int
-        or type(doc.get('st_ino')) is not int
-    ):
-        return None
-    return doc, orphan_jtmp
+    doc = _parse_publish_journal_doc(raw, destination_name)
+    return None if doc is None else (doc, orphan_jtmp)
 
 
 def _write_publish_journal_exclusive_at(
@@ -403,6 +408,22 @@ def _write_publish_journal_exclusive_at(
     _fsync_dir_fd(directory_fd)
 
 
+def _matched_pending_temp(
+    directory_fd: int, pending_name: str, destination_name: str, fresh: os.stat_result,
+) -> tuple[str, str | None] | None:
+    loaded = _read_publish_journal_at(directory_fd, pending_name, destination_name)
+    if loaded is None:
+        return None
+    journal, orphan_jtmp = loaded
+    temp_name = journal['temp_name']
+    if (journal['st_dev'], journal['st_ino']) != (fresh.st_dev, fresh.st_ino):
+        return None
+    temp_info = os.lstat(temp_name, dir_fd=directory_fd)
+    if not stat.S_ISREG(temp_info.st_mode) or not os.path.samestat(temp_info, fresh):
+        return None
+    return temp_name, orphan_jtmp
+
+
 def _recover_publisher_pending_link(
     directory_fd: int, destination_name: str, file_fd: int, details: os.stat_result,
 ) -> bool:
@@ -417,18 +438,14 @@ def _recover_publisher_pending_link(
                 return False
             if fresh.st_nlink == 1:
                 return True
-            if fresh.st_nlink != 2:
+            matched = (
+                _matched_pending_temp(directory_fd, pending_name, destination_name, fresh)
+                if fresh.st_nlink == 2
+                else None
+            )
+            if matched is None:
                 return False
-            loaded = _read_publish_journal_at(directory_fd, pending_name, destination_name)
-            if loaded is None:
-                return False
-            journal, orphan_jtmp = loaded
-            temp_name = journal['temp_name']
-            if (journal['st_dev'], journal['st_ino']) != (fresh.st_dev, fresh.st_ino):
-                return False
-            temp_info = os.lstat(temp_name, dir_fd=directory_fd)
-            if not stat.S_ISREG(temp_info.st_mode) or not os.path.samestat(temp_info, fresh):
-                return False
+            temp_name, orphan_jtmp = matched
             os.unlink(temp_name, dir_fd=directory_fd)
             if orphan_jtmp is not None:
                 with suppress(FileNotFoundError, OSError):

@@ -153,7 +153,8 @@ class _Stdio:
         self.send(request)
         while True:
             message = self._receive(redacted_id=request['id'] if redact else None)
-            assert message is not None
+            if message is None:
+                raise RuntimeError("Active fixed-check peer returned no response message")
             if 'id' in message:
                 if message['id'] != request['id'] or 'result' not in message:
                     raise ValueError(f'Original App Server rejected or invalidated {method}')

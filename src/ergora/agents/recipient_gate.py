@@ -223,7 +223,8 @@ class RecipientGate:
         assigned = assignment_task(opening)
         self.independent = assigned is not None and attempt['intent'].get('task_id') == assigned['task_id']
         if self.independent:
-            assert assigned is not None
+            if assigned is None:
+                raise RuntimeError("Independent wake intent requires an assigned task")
             task = assigned
         self.intent = verify_wake_intent(files, opening, start, run_id, task, attempt['intent'])
         if attempt['intent'] != self.intent or attempt['wall_ns'] >= self.intent['expires_at'] * 10**9:
@@ -252,7 +253,8 @@ class RecipientGate:
         if isinstance(slot, dict):
             if self.independent:
                 first_task = recipient_task(opening)
-                assert first_task is not None
+                if first_task is None:
+                    raise RuntimeError("Independent wake gate requires an opening recipient task")
                 first = first_task['recipient']
                 self.require_slot(slot, first['session_id'], first['parent_run_id'], opening['recipient_binding'])
             else:
@@ -264,7 +266,8 @@ class RecipientGate:
                     if refused and assignment_refusal(files, original) is None:
                         raise ValueError('Campaign continuation lacks the original independent task refusal')
                     if not refused:
-                        assert assigned is not None
+                        if assigned is None:
+                            raise RuntimeError("Unrefused independent wake gate requires an assigned task")
                         self.require_slot(slot, assigned['recipient']['session_id'], original['native_run_id'],
                                           opening['assignment_binding'])
         self.reference = {'campaign': files.campaign, 'attempt_sha256': identity(attempt)}

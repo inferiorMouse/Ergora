@@ -32,7 +32,7 @@ def binding(composition, inputs, selector, *, admit: bool = True):
         raise ValueError('Packaging consultation requires two original reviewer leaves forwarding only the selected ports')
     if admit:
         # Saved calls already bind the exact grant and both leaves through their manifest digest.
-        workflows._within(specialist['permissions'], analyzer['permissions'], recipient)
+        workflows.within(specialist['permissions'], analyzer['permissions'], recipient)
     _evidence(inputs)
     return {'action': _ACTION, 'requester': requester, 'recipient': recipient, 'recipient_ref': specialist['ref']}
 

@@ -1310,7 +1310,8 @@ def _open_round(ctx: ExecContext, run_id: str, observed=None) -> dict[str, Any]:
         if reconcile_snapshot is not None:
             pre_reconciled = _preverify_reconcile_entries_unlocked(ctx, reconcile_snapshot, observed)
             continue
-        assert snapshot is not None
+        if snapshot is None:
+            raise RuntimeError("Round evidence verification snapshot is required")
         # Verify immutable sealed workspace captures & materialized repo views OUTSIDE .state.lock.
         preverified = _checkpoints.preverify_round_workspace_evidence(ctx, snapshot[0], snapshot[1])
     raise AutopilotConflictError(f"Autopilot run {run_id} state changed repeatedly while opening round")

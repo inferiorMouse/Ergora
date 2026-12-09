@@ -1125,7 +1125,8 @@ def _observer_request(endpoint: str, data: dict) -> dict:
     try:
         connection.connect()
         sock = connection.sock
-        assert sock is not None
+        if sock is None:
+            raise RuntimeError("HTTP connection socket unavailable after connect()")
         def expire():
             with suppress(OSError):
                 sock.shutdown(SHUT_RDWR)

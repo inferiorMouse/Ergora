@@ -213,7 +213,8 @@ def _guard(home, project, campaign):
         files.write('readback-cleanup', {'activity_id': activity_id, 'receipt': receipt,
                                          'reaped_at_monotonic': time.monotonic()})
 
-    assert task is not None
+    if task is None:
+        raise RuntimeError("Job readback requires an admitted task")
     source = task['source']
     check_operations.register_action_observers()
     action = action_observations.FixedCheckStatus(source['operation_id'], source['job_sha256'], verify_pending=True)

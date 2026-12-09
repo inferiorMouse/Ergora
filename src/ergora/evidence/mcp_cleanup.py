@@ -818,6 +818,35 @@ def _run_bounded_git_config_linux(cmd: list[str], env: dict[str, str]) -> tuple[
     return reported_rc if reported_rc is not None else 1, out, b"".join(err_chunks)
 
 
+def _cleanup_git_config_proc(
+    proc: subprocess.Popen[bytes],
+    job: Any,
+    err_thread: threading.Thread,
+    *,
+    reaped: bool,
+    err_started: bool,
+) -> BaseException | None:
+    job_close_error: BaseException | None = None
+    if not reaped:
+        _kill_proc_group(proc, job)
+        with suppress(OSError, subprocess.TimeoutExpired):
+            proc.wait(timeout=1.0)
+    if job is not None:
+        try:
+            job.close()
+        except (OSError, TimeoutError) as error:
+            job_close_error = error
+    if err_started:
+        err_thread.join(timeout=2.0)
+    if proc.stdout is not None:
+        with suppress(OSError):
+            proc.stdout.close()
+    if (not err_started or not err_thread.is_alive()) and proc.stderr is not None:
+        with suppress(OSError):
+            proc.stderr.close()
+    return job_close_error
+
+
 def _run_bounded_git_config(cmd: list[str], env: dict[str, str]) -> tuple[int, bytes, bytes]:
     if sys.platform == "linux":
         return _run_bounded_git_config_linux(cmd, env)
@@ -840,7 +869,6 @@ def _run_bounded_git_config(cmd: list[str], env: dict[str, str]) -> tuple[int, b
         target=_drain_bounded_stream, args=(proc.stderr, err_chunks, _MAX_GIT_CONFIG_STDERR_BYTES), daemon=True,
     )
     err_started = reaped = succeeded = False
-    job_close_error: BaseException | None = None
     try:
         err_thread.start()
         err_started = True
@@ -849,23 +877,7 @@ def _run_bounded_git_config(cmd: list[str], env: dict[str, str]) -> tuple[int, b
         reaped = True
         succeeded = True
     finally:
-        if not reaped:
-            _kill_proc_group(proc, job)
-            with suppress(OSError, subprocess.TimeoutExpired):
-                proc.wait(timeout=1.0)
-        if job is not None:
-            try:
-                job.close()
-            except (OSError, TimeoutError) as error:
-                job_close_error = error
-        if err_started:
-            err_thread.join(timeout=2.0)
-        if proc.stdout is not None:
-            with suppress(OSError):
-                proc.stdout.close()
-        if (not err_started or not err_thread.is_alive()) and proc.stderr is not None:
-            with suppress(OSError):
-                proc.stderr.close()
+        job_close_error = _cleanup_git_config_proc(proc, job, err_thread, reaped=reaped, err_started=err_started)
     if succeeded:
         if job_close_error is not None:
             raise ValueError(f"Git configuration subprocess Job cleanup failed: {job_close_error}") from job_close_error

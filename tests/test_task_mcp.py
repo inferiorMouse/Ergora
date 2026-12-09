@@ -6251,7 +6251,7 @@ def test_git_objects_inventory_integrity_and_edge_hardening(scoped, tmp_path, mo
 
     # 5. verify_blobs_content streams intact inventories exceeding legacy 128 MiB aggregate cap consistently with capture.
     with monkeypatch.context() as mp:
-        mp.setattr(task_mcp, "_REPO_BYTES", 10)
+        mp.setattr(task_mcp, "MAX_REPO_BYTES", 10)
         task_mcp.verify_repo_materialization(desc, check_git=True, verify_blobs=True)
 
     # 6. Concurrent LRU eviction during grep preview/line-index never causes an extra physical fetch.

@@ -669,6 +669,25 @@ def _cleanup_workspace_scratch(request: Invocation) -> None:
     cleanup_workspace_scratch_dir(request.protocol, request.cwd)
 
 
+def _start_git_object_proxy(
+    document: dict,
+    proxy_dir: Path | None,
+    env: dict[str, str],
+) -> tuple[GitObjectProxyServer | None, tuple[Path, ...]]:
+    repo_view = document.get("repo_view")
+    if proxy_dir is None or not isinstance(repo_view, dict):
+        return None, ()
+    protected_repo_dirs = resolve_repo_isolation_dirs(repo_view)
+    if repo_view.get("mode") != "git-objects":
+        return None, protected_repo_dirs
+    proxy_sock_dir = proxy_dir / "git-proxy"
+    proxy_sock_dir.mkdir(mode=0o700, exist_ok=False)
+    proxy = GitObjectProxyServer(repo_view, proxy_sock_dir / "git-repo.sock")
+    env[GIT_STORE_SOCKET_ENV] = str(proxy.socket_path)
+    env[GIT_STORE_AUTH_ENV] = proxy.token
+    return proxy, protected_repo_dirs
+
+
 def _register_task_mcp(
     home: Path,
     server: dict | None,
@@ -688,24 +707,15 @@ def _register_task_mcp(
     for budget in budgets:
         _require_real_directory(check_input_path(budget, scope.parent), "query budget")
     config = home / ".gemini/config"
-    assert server is not None
+    if server is None:
+        raise RuntimeError("Task MCP server configuration is required")
     registration = {**server, "enabledTools": task_tools,
                     "tools": {tool: {"eager": True} for tool in task_tools}, "timeoutSeconds": 10}
     env: dict[str, str] = {}
     if budgets:
         # Stdio clients sanitize inherited environment. SQLite staging needs this private writable directory.
         env["TMPDIR"] = str(temporary)
-    proxy: GitObjectProxyServer | None = None
-    repo_view = document.get("repo_view")
-    protected_repo_dirs: tuple[Path, ...] = ()
-    if proxy_dir is not None and isinstance(repo_view, dict):
-        protected_repo_dirs = resolve_repo_isolation_dirs(repo_view)
-        if repo_view.get("mode") == "git-objects":
-            proxy_sock_dir = proxy_dir / "git-proxy"
-            proxy_sock_dir.mkdir(mode=0o700, exist_ok=False)
-            proxy = GitObjectProxyServer(repo_view, proxy_sock_dir / "git-repo.sock")
-            env[GIT_STORE_SOCKET_ENV] = str(proxy.socket_path)
-            env[GIT_STORE_AUTH_ENV] = proxy.token
+    proxy, protected_repo_dirs = _start_git_object_proxy(document, proxy_dir, env)
     if env:
         registration["env"] = env
     try:

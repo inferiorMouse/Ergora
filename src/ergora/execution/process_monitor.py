@@ -140,7 +140,8 @@ def run(folder: Path) -> None:
                 'Only bound fixed-check process requests can be executed',
             )
             cutoff = process_deadline(request.get('deadline'), request['binding'])
-            assert cutoff is not None
+            if cutoff is None:
+                raise RuntimeError("Process monitor requires a valid deadline cutoff")
             fence = Path(request['fence']) if request['fence'] else None
             require(fence is None or not fence.exists(), 'Cancelled before process start')
             checkout = Path(request['checkout'])
@@ -160,7 +161,8 @@ def run(folder: Path) -> None:
                 with candidate_check_gate(fence) if scoped else contextlib.nullcontext():
                     require(fence is None or not fence.exists(), 'Cancelled at original last process admission')
                     cutoff = process_deadline(request['deadline'], request['binding'])
-                    assert cutoff is not None
+                    if cutoff is None:
+                        raise RuntimeError("Process monitor requires a valid deadline cutoff at admission")
                     remaining = min(request['timeout'], cutoff - time.monotonic())
                     require(remaining > 0, 'Original process deadline expired at last process admission')
                     process = subprocess.Popen(

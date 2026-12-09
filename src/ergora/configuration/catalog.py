@@ -157,7 +157,8 @@ def _parse_agent_minimum(minimum: object) -> tuple[str, str, str, tuple[str, ...
     else:
         min_tool = "codex"
         spec = _linear_effort_spec("codex")
-        assert spec is not None
+        if spec is None:
+            raise RuntimeError("Codex linear effort specification is required")
         effort_field, supported = spec
         expected_keys = {"model", effort_field}
     if set(minimum) != expected_keys:

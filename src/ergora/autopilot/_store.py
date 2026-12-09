@@ -95,7 +95,8 @@ def _same_runner(original: LeafRunner | None, current: LeafRunner) -> bool:
 
 
 def remember_runner_outcome(ctx: ExecContext, ticket: DispatchTicket, outcome: LeafOutcome) -> None:
-    assert ctx.leaf_runner is not None
+    if ctx.leaf_runner is None:
+        raise RuntimeError("Recording a runner outcome requires a leaf_runner callable")
     receipt = _RunnerReceipt(_runner_reference(ctx.leaf_runner), ticket.agent_run_id, ticket.input_digest, ticket.round_num, outcome)
     with _runner_lock:
         _runner_outcomes.setdefault(ctx.state, {})[ticket.run_id, ticket.leaf["path"]] = receipt
@@ -442,7 +443,8 @@ def _snapshot_source_excerpt(
     if explicit_commit is not None:
         pinned_commit = _resolve_git_commit(materials, str(explicit_commit), label=f"inputs.source_excerpts[{rel}]")
     else:
-        assert head_commit is not None
+        if head_commit is None:
+            raise RuntimeError("Source excerpt without explicit commit requires a repository head commit")
         pinned_commit = head_commit
     start_line = entry.get("start_line")
     end_line = entry.get("end_line")
@@ -1073,7 +1075,7 @@ def _verify_materialized_repo_members(view: dict[str, Any]) -> None:
         if type(size) is not int or size < 0 or not isinstance(digest, str):
             raise ValueError("Workspace repository view member metadata is malformed")
         total_bytes += size
-        if total_bytes > task_mcp._REPO_BYTES:
+        if total_bytes > task_mcp.MAX_REPO_BYTES:
             raise ValueError("Workspace repository view inventory exceeds size limit")
         try:
             with VerifiedBlockFile(
@@ -1246,7 +1248,8 @@ def _resolve_evidence_snapshots(
         else:
             _validate_inline_evidence(expanded, plan.total_bytes + sum(item["size"] for item in expanded))
         return expanded, []
-    assert plan.artifact_staging is not None
+    if plan.artifact_staging is None:
+        raise RuntimeError("Spilled evidence staging requires an artifact_staging directory")
     summary_name = f"review-packet-{plan.packet_meta['packet_sha256'][:12]}-summary.md" if plan.packet_meta else None
     inline_raw, spill_raw = _partition_evidence_entries(
         raw_entries, base_files=plan.base_files, summary_name=summary_name

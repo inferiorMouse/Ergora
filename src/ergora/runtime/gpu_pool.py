@@ -1630,7 +1630,8 @@ class _Session:
                     self._close()
                 for key, events in self.selector.select(.1):
                     if key.data is None:
-                        assert self.listener is not None
+                        if self.listener is None:
+                            raise RuntimeError("GPU pool listener socket is closed")
                         accepted, _ = self.listener.accept()
                         accepted.setblocking(False)
                         accepted.set_inheritable(False)

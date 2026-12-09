@@ -1404,7 +1404,7 @@ def test_shared_input_rechecks_manifest_before_publication(shared_leaf, sealed, 
     target = owner / "leaf"
     evidence = workflows.OperatorEvidence("new.txt", b"new operator evidence")
     with pytest.raises(ValueError, match="differs from its selected digest"):
-        workflows._stage_manifest_input(checked, "root/left", b"Review.", target, 30_000,
+        workflows.stage_manifest_input(checked, "root/left", b"Review.", target, 30_000,
                                         inventory_root=owner, manifest_digest=checked["digest"],
                                         operator_evidence=(evidence,) if new_evidence else ())
     assert not target.exists()

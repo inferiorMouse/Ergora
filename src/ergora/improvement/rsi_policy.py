@@ -218,7 +218,8 @@ def _record(state: State, owner: Path, row: dict, budget: ObserverBudget | None 
         write_immutable_record(owner / "pending.json", {"offset": offset, "row": row})
     if row["verdict"] == "promote":
         # Bind the durable selection to the incumbent under the ordinary immutable library writer lock.
-        assert budget is not None
+        if budget is None:
+            raise RuntimeError("Promoting a proposal requires an active budget clock")
         try:
             with file_lock(state.root / ".workflow-definitions.lock", timeout=budget.remaining()):
                 selected = _best(state, owner, row)
@@ -236,7 +237,8 @@ def _record(state: State, owner: Path, row: dict, budget: ObserverBudget | None 
     else:
         commit()
     result = _finish_append(state, owner)
-    assert result is not None
+    if result is None:
+        raise RuntimeError("Appended retrospective proposal record was not returned")
     return result
 
 

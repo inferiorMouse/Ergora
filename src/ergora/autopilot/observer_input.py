@@ -87,7 +87,7 @@ def _resource_inventory(prepared, leaf):
         # inspect_input has already verified each handle against the frozen leaf and its bytes.
         return {uri: {k: row[k] for k in ("size", "sha256", "sources")} for uri, row in shared["files"].items()}
     assets = Path(prepared["path"]) / "assets"
-    projected = mcp._scope_resources(assets, leaf, prepared["request"])
+    projected = mcp.scope_resources(assets, leaf, prepared["request"])
     inventory = {}
     for uri, item in projected.items():
         raw = read_regular_bytes(item["bundle"] / item["name"], max_bytes=_MAX_BYTES, reject_symlink_ancestors=True)
@@ -101,7 +101,7 @@ def _resources(state, observed, leaf, attempt, mode, *, receipt=None):
     prepared = observed["input"]
     inventory = _resource_inventory(prepared, leaf)
     if mode == "text-only":
-        if any(not mcp._is_inlined_in_prompt(uri, r) for uri, r in inventory.items()):
+        if any(not mcp.is_inlined_in_prompt(uri, r) for uri, r in inventory.items()):
             raise ValueError("Text-only receipt lacks complete attachment delivery")
     elif mode in ("task-mcp", "workspace-task-mcp"):
         _verify_restricted_mcp(state, observed, leaf["path"], attempt, receipt)

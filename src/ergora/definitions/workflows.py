@@ -726,7 +726,7 @@ def _covered(path: str, scopes: list[str]) -> bool:
     return any(PurePosixPath(path).is_relative_to(PurePosixPath(scope)) for scope in scopes)
 
 
-def _within(request: dict, ceiling: dict, path: str) -> None:
+def within(request: dict, ceiling: dict, path: str) -> None:
     for access in ("read", "write"):
         for name in request[access]:
             if not _covered(name, ceiling[access]):
@@ -1096,7 +1096,7 @@ class _Compilation:
         if identity in lineage:
             raise ValueError(f"Workflow reference cycle at {path}")
         permissions = definition["permissions"]
-        _within(permissions, ceiling, path)
+        within(permissions, ceiling, path)
         scope = {"path": path, "limits": definition["limits"], "depth": len(path.split("/")) - 1,
                  "instances": 0, "material_bytes": 0}
         if self.measure:
@@ -1146,7 +1146,7 @@ class _Compilation:
                     child = self._resolve(node["ref"], child_path)
                     if node["role"] not in child["definition"]["roles"]:
                         raise ValueError(f"Agent role not supported at {child_path}: {node['role']}")
-                    _within(node["permissions"], permissions, child_path)
+                    within(node["permissions"], permissions, child_path)
                     selected = _materials(materials, child, "agent", child_path, self.attached.get(child_path, ()))
                     _readable(selected, node["permissions"], child_path)
                     prompt = self._prompt(selected)
@@ -1235,7 +1235,8 @@ def _measure(root: Path, grant: dict, *, document=None, reference=None,
     result: dict[str, Any] = {"status": "checked"}
     try:
         if document is None:
-            assert reference is not None
+            if reference is None:
+                raise RuntimeError("Workflow compilation requires either document or reference")
             document = compilation._resolve(reference, "root", project=True)
         compilation.walk(document, project=replacement is not None and reference != replacement[0])
     except _MaterialLimitExceeded as error:
@@ -2505,10 +2506,10 @@ def prepare_input_from_manifest(source: Path, instance: str, task: bytes, destin
                                 **options: Unpack[_ManifestInputOptions]) -> dict:
     """Use a complete static package only after fresh admission of its original graph."""
     checked = inspect_manifest(source, material=True, include_inventory=options.get("inventory_root") is not None)
-    return _stage_manifest_input(checked, instance, task, destination, max_prompt_bytes, **options)
+    return stage_manifest_input(checked, instance, task, destination, max_prompt_bytes, **options)
 
 
-def _stage_manifest_input(checked: dict, instance: str, task: bytes, destination: Path, max_prompt_bytes: int, *,
+def stage_manifest_input(checked: dict, instance: str, task: bytes, destination: Path, max_prompt_bytes: int, *,
                          manifest_digest: str | None = None, leaf_envelope: dict | None = None,
                          inventory_root: Path | None = None, **options: Unpack[_InputOptions]) -> dict:
     """Stage from inspect_manifest's material and independently verify the prepared input before publication."""

@@ -226,7 +226,8 @@ def _apply_claim_commands(
                 raise ValueError('Campaign claim command conflicts with its original recorded claim')
             continue
         validate_claim_command(opening, start_attempt_sha256, run_id, command)
-        assert isinstance(update_id, str)
+        if not isinstance(update_id, str):
+            raise RuntimeError("Validated claim command requires a string update_id")
         claim = command['intent']['claim']
         parent_id = claim['parent_task_id']
         contract = contracts[parent_id]
@@ -345,7 +346,8 @@ def acceptance_projection(
             prior_work_units=prior_work_units,
             observed_receipts=observed_receipts,
         )
-        assert isinstance(update_id, str) and isinstance(parent_id, str)
+        if not isinstance(update_id, str) or not isinstance(parent_id, str):
+            raise RuntimeError("Validated acceptance command requires string update_id and parent_id")
         view = views[parent_id]
         if view['parent_outcome'] in ACCEPTANCE_TERMINAL_OUTCOMES:
             raise ValueError('Terminal parent task acceptance decision cannot be overwritten by another command')

@@ -161,7 +161,7 @@ from ergora.storage.assets import (
 
 _MAX_RESOURCE_BYTES = 10_000_000
 _MAX_EXTERNAL_LINE_INDEX_BYTES = 10 << 20
-_REPO_BYTES = 128 << 20
+MAX_REPO_BYTES = 128 << 20
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _MAX_QUERIES = 256
 _GREP_PREVIEW_BYTES = 160
@@ -200,7 +200,7 @@ def uninlined_skill_attachments(
     uninlined: list[tuple[str, str]] = [
         (uri, str(item["name"]))
         for uri, item in projected.items()
-        if not _is_inlined_in_prompt(uri, item)
+        if not is_inlined_in_prompt(uri, item)
     ]
     return _attachment_labels(uninlined)
 
@@ -284,7 +284,7 @@ def text_only_skill_attachment_diagnostic(
     }
 
 
-def _scope_resources(assets: Path, leaf: dict, request: dict) -> dict:
+def scope_resources(assets: Path, leaf: dict, request: dict) -> dict:
     projected = workflows.projected_resources(assets, leaf, {}, "Task MCP", for_scope=True)
     for ordinal, evidence in enumerate(request.get("operator_evidence", ()), 1):
         uri = evidence["uri"]
@@ -304,7 +304,7 @@ def _local_scope_entries(prepared: dict, leaf: dict, run_id: str, destination: P
             raise ValueError("Task MCP file-backed scope requires the original run input snapshot")
         with fixed_directory(assets, "Task MCP"):
             pass  # Check the entire input path even when the leaf has no resources.
-    projected = _scope_resources(assets, leaf, prepared["request"])
+    projected = scope_resources(assets, leaf, prepared["request"])
     entries = {}
     for uri, item in projected.items():
         if reference_input:
@@ -393,14 +393,14 @@ def _repo_files(
     git_dir, _common_dir = resolve_git_store_dirs(repository)
     store = _GitObjectStore(git_dir)
     try:
-        objects = store.index_objects(commit, paths, overlay, tree_sha, max_blob_size=_REPO_BYTES)
-        if len(objects) > 4096 or sum(size for _, size in objects.values()) > _REPO_BYTES:
+        objects = store.index_objects(commit, paths, overlay, tree_sha, max_blob_size=MAX_REPO_BYTES)
+        if len(objects) > 4096 or sum(size for _, size in objects.values()) > MAX_REPO_BYTES:
             raise ValueError("Repository view exceeds its bounded inventory")
         _verify_selected_objects_exist(store, objects, paths)
         files: dict[str, dict[str, Any]] = {}
         for name, (blob, size) in objects.items():
             relative = definition_bundles.relative_path(name, "Repository view")
-            content = store.read_blob_bytes_bounded(blob, size, max_bytes=_REPO_BYTES)
+            content = store.read_blob_bytes_bounded(blob, size, max_bytes=MAX_REPO_BYTES)
             files[name] = {"size": size, "sha256": hashlib.sha256(content).hexdigest()}
             if staging is not None:
                 target = staging / relative
@@ -995,7 +995,7 @@ def freeze(prepared: dict, run_id: str, destination: Path, *, reference_input: b
             "input_digest": prepared["digest"], "instance": leaf["path"]}
 
 
-def _is_inlined_in_prompt(uri: str, details: dict) -> bool:
+def is_inlined_in_prompt(uri: str, details: dict) -> bool:
     """Return True when a scope URI is already delivered verbatim in the sealed prompt."""
     return any("definition" in source and uri in (source["uri"], source["uri"] + "/SKILL.md")
                for source in details["sources"])
@@ -1374,7 +1374,7 @@ class ResourceView:
         self._evidence_selectors: dict[str, str] = {}
         self._uri_to_selector: dict[str, str] = {}
         self._required_uris: frozenset[str] = frozenset(
-            uri for uri, details in document["files"].items() if not _is_inlined_in_prompt(uri, details)
+            uri for uri, details in document["files"].items() if not is_inlined_in_prompt(uri, details)
         )
         self._read_spans: dict[str, list[tuple[int, int]]] = {}
         self._line_indexes: dict[str, _LineIndex] = {}
@@ -1480,7 +1480,7 @@ class ResourceView:
         if repo.get("mode") == "git-objects":
             self._mount_git_repo(repo, proxy_socket=Path(socket_env) if use_proxy else None)
             return
-        if sum(item["size"] for item in repo["files"].values()) > _REPO_BYTES:
+        if sum(item["size"] for item in repo["files"].values()) > MAX_REPO_BYTES:
             raise ValueError("Invalid repository root or inventory size")
         for name, item in repo["files"].items():
             relative = definition_bundles.relative_path(name, "Repository view")
@@ -1524,7 +1524,7 @@ class ResourceView:
             return {"uri": name, **self.external[name].metadata()}
         raw = self.document["files"][name]
         details = {key: raw[key] for key in ("sha256", "size", "sources")}
-        entry = {"uri": name, **details, "inlined_in_prompt": _is_inlined_in_prompt(name, raw)}
+        entry = {"uri": name, **details, "inlined_in_prompt": is_inlined_in_prompt(name, raw)}
         if selector := self._uri_to_selector.get(name):
             entry["selector"] = selector
         return entry
@@ -2305,6 +2305,7 @@ async def probe(configuration: dict, stderr: Path, *, stop_requested=None, remai
                 async with anyio.create_task_group() as group:
                     if stop_requested is not None:
                         group.start_soon(_cancel_probe_on_stop, group.cancel_scope, stopped, remaining)
+                    names: list[str] = []
                     async with (
                         stdio_client(StdioServerParameters(**configuration), errlog=errors) as (reader, writer),
                         ClientSession(reader, writer, read_timeout_seconds=5) as session,
@@ -2556,7 +2557,7 @@ def verify_reads(scope: dict, audit: bytes, *, delivered_output_digests: frozens
     Inline instructions, context and SKILL.md are already in the sealed prompt.
     """
     files = scope['files']
-    required = {uri: details for uri, details in files.items() if not _is_inlined_in_prompt(uri, details)}
+    required = {uri: details for uri, details in files.items() if not is_inlined_in_prompt(uri, details)}
     ranges = {uri: [] for uri in required}
     scope_digest = None
     if "run_id" in scope:

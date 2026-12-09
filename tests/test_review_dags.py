@@ -3,6 +3,7 @@
 import json
 import sys
 from copy import deepcopy
+from pathlib import Path
 
 import pytest
 from fixtures.workflow_support import child, definition, grant, imported, leaf, ref
@@ -98,7 +99,7 @@ def test_shared_join_dag_is_bounded_by_unique_port_addresses(base):
 
     def count(frame, event, argument):
         nonlocal calls
-        if event == 'call' and frame.f_code.co_filename.endswith('/development/dags.py'):
+        if event == 'call' and Path(frame.f_code.co_filename).parts[-2:] == ('development', 'dags.py'):
             calls += 1
 
     previous = sys.getprofile()
@@ -108,7 +109,7 @@ def test_shared_join_dag_is_bounded_by_unique_port_addresses(base):
     finally:
         sys.setprofile(previous)
     assert ports['sources'] == ['root/one', 'root/two'] and len(ports['values']) == 82
-    assert len(json.dumps(ports).encode()) < 20_000 and calls < 20 * len(nodes)
+    assert len(json.dumps(ports).encode()) < 20_000 and 0 < calls < 20 * len(nodes)
 
 
 def test_unknown_port_and_non_predecessor_data_are_rejected_at_projection(base):

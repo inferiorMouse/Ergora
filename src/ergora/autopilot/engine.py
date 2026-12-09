@@ -241,7 +241,8 @@ def _load_base_config(
         return profiles.load_profile(state, profile_name)["config"]
     if config_path is not None:
         return profiles.read_config_document(config_path)
-    assert raw_config is not None
+    if raw_config is None:
+        raise RuntimeError("Run admission requires either config_path or raw_config")
     return raw_config
 
 
@@ -854,6 +855,29 @@ def _format_spilled_admission_error(error: ValueError, initial_context: dict[str
     return ValueError(f"{error}. {'; '.join(details)}") if details else error
 
 
+def _stage_specialist_selection(
+    state: State,
+    staging: ExitStack,
+    config: dict[str, Any],
+    previewed: dict[str, Any],
+    coverage: tuple[dict[str, Any] | None, list[dict[str, Any]], dict[str, Any], bool],
+) -> tuple[Path, dict[str, Any], list[dict[str, Any]], dict[str, Any], str, str]:
+    raw_coverage, effective_leaves, coverage_doc, benchmark = coverage
+    if raw_coverage is None:
+        raise RuntimeError("Specialist staging requires raw coverage metadata")
+    definitions_root = Path(staging.enter_context(TemporaryDirectory(prefix="ergora-specialists-")))
+    staged, selection_sha = specialist_selection.stage_selected_workflow(
+        state.root, definitions_root, previewed, raw_coverage, config,
+    )
+    selected_leaves = _scheduler.extract_leaves(staged)
+    if benchmark:
+        coverage_doc["declared_leaves"] = [leaf["path"] for leaf in selected_leaves]
+    elif selected_leaves != effective_leaves:
+        raise ValueError("Frozen specialist selection differs from the admitted leaf schedule")
+    coverage_doc.update(root_digest=staged["root"]["digest"], skipped_leaf_paths=[], selection_sha256=selection_sha)
+    return definitions_root, staged, selected_leaves, staged["grant"], staged["root"]["id"], staged["root"]["version"]
+
+
 def _prepare_start_admission(
     state: State,
     config: dict[str, Any],
@@ -884,20 +908,9 @@ def _prepare_start_admission(
     if benchmark and coverage_doc["kind"] != "specialist-fanout":
         raise ValueError("Benchmark jobs require the specialist workflow")
     if coverage_doc["skipped_leaf_paths"] or benchmark:
-        assert raw_coverage is not None
-        definitions_root = Path(staging.enter_context(TemporaryDirectory(prefix="ergora-specialists-")))
-        previewed, selection_sha = specialist_selection.stage_selected_workflow(
-            state.root, definitions_root, previewed, raw_coverage, config,
+        definitions_root, previewed, effective_leaves, grant, root_id, root_version = _stage_specialist_selection(
+            state, staging, config, previewed, (raw_coverage, effective_leaves, coverage_doc, bool(benchmark)),
         )
-        selected_leaves = _scheduler.extract_leaves(previewed)
-        grant = previewed["grant"]
-        if benchmark:
-            coverage_doc["declared_leaves"] = [leaf["path"] for leaf in selected_leaves]
-        elif selected_leaves != effective_leaves:
-            raise ValueError("Frozen specialist selection differs from the admitted leaf schedule")
-        effective_leaves = selected_leaves
-        root_id, root_version = previewed["root"]["id"], previewed["root"]["version"]
-        coverage_doc.update(root_digest=previewed["root"]["digest"], skipped_leaf_paths=[], selection_sha256=selection_sha)
     _validate_override_paths(config, raw_leaves, effective_leaves, coverage_doc)
     base_resolved_checkpoints = _checkpoints.resolve_checkpoint_map(config["checkpoints"], effective_leaves)
     effective_checkpoints = _apply_runtime_checkpoint_overrides(base_resolved_checkpoints, config, effective_leaves, opts)

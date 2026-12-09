@@ -1501,7 +1501,8 @@ def spawn_linux_subreaper_detached(
         raise
     with handoff["lock"]:
         outcome = handoff["result"]
-    assert outcome is not None
+    if outcome is None:
+        raise RuntimeError("Linux subreaper spawn handoff completed without a result")
     ok, value = outcome
     if ok:
         return value

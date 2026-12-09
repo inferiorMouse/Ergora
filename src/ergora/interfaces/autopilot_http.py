@@ -120,7 +120,8 @@ def _save_profile_action(state: State, body: SaveProfilePayload) -> dict[str, An
         raise ValueError("Provide exactly one of 'content' or 'config'")
     safe_name = profiles.validate_profile_name(body.name)
     raw_config = _parse_inline_content(body.content, body.format) if body.content is not None else body.config
-    assert raw_config is not None
+    if raw_config is None:
+        raise ValueError("Profile request requires either inline content or config mapping")
     saved = profiles.save_profile(state, safe_name, raw_config, overwrite=body.overwrite)
     return _profile_payload(saved)
 

@@ -2041,7 +2041,7 @@ def test_r14_default_optimization_loop_native_dispatch_and_r13_envelope_and_inte
     checked_manifest = workflow_definitions.inspect_manifest(run_dir_env / "manifest", material=True)
     raw_task_bytes = (Path(prepared["path"]) / "task.txt").read_bytes()
     r13_input_dir = tmp_path / "r13-serialized-input"
-    workflow_definitions._stage_manifest_input(
+    workflow_definitions.stage_manifest_input(
         checked_manifest,
         dev_leaf["path"],
         raw_task_bytes,

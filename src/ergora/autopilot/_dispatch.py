@@ -460,7 +460,8 @@ def _raise_upstream_capacity_error(
 
 
 def _candidate_spilled_lines(entry: _UpstreamEntry) -> list[str]:
-    assert entry.reference is not None and entry.original is not None
+    if entry.reference is None or entry.original is None:
+        raise RuntimeError("Spilled upstream entry requires reference and original record")
     uri = f"upstream/run-{entry.reference['run_id']}.md"
     return _spilled_upstream_lines(
         entry.reference,
@@ -531,7 +532,8 @@ def _materialize_spilled_upstream(
     final_lines = ["", UPSTREAM_HEADING]
     for idx, entry in enumerate(entries):
         if idx in spilled_indices:
-            assert entry.reference is not None and entry.original is not None and entry.response_text is not None
+            if entry.reference is None or entry.original is None or entry.response_text is None:
+                raise RuntimeError("Spilled upstream entry requires reference, original record, and response text")
             spilled = _store.register_spilled_upstream(ctx.run_dir, entry.reference, entry.response_text)
             spilled_records.append(spilled)
             final_lines.extend(render_spilled_upstream(
@@ -1823,7 +1825,7 @@ def _stage_prepared_inputs(
             )
             # Shared inputs recheck the run manifest before publication. A standalone copy verifies its own tree.
             checked = workflow_definitions.inspect_manifest(ctx.run_dir / "manifest", material=True) if local_files else manifest
-            prepared = workflow_definitions._stage_manifest_input(
+            prepared = workflow_definitions.stage_manifest_input(
                 checked,
                 leaf["path"],
                 task.content,
@@ -2564,7 +2566,8 @@ def _invoke_custom_runner(
     ticket: DispatchTicket,
     stop_fn: Callable[[], bool],
 ) -> LeafOutcome:
-    assert ctx.leaf_runner is not None
+    if ctx.leaf_runner is None:
+        raise RuntimeError("Custom leaf execution requires a leaf_runner callable")
     try:
         result_doc = ctx.leaf_runner({
             "run_id": ticket.run_id,
@@ -2640,7 +2643,8 @@ def _invoke_agent_backend(
             else min(ticket.max_timeout_seconds, 3600)
         )
         if needs_extended_wall:
-            assert ticket.max_timeout_seconds is not None
+            if ticket.max_timeout_seconds is None:
+                raise RuntimeError("Extended wall reservation requires max_timeout_seconds")
             agent_runs.reserve_input_wall(
                 ctx.state,
                 ticket.project,
