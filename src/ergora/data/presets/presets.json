@@ -1642,6 +1642,26 @@
       ],
       "bundle_sha256": "2540576f909919aeaae44193629f8bae3b18617bb6ef7e63d66187831a362c4c"
     },
+    "training-optimization-fork": {
+      "revise_from": "root/calibrate",
+      "description": "Opt-in 1-round blind optimization fork pairing a tool-less blind proposer with a single-writer lead calibration executor and an independent read-only measurement reviewer.",
+      "runtime": "optimization-loop",
+      "root": "ergora-training-optimization-fork",
+      "leaf_projections": {
+        "root/propose": "blind_problem_brief",
+        "root/calibrate": "lead_calibration",
+        "root/review": "reviewer_factual_manifest"
+      },
+      "agents": [
+        "ergora-blind-optimization-proposer",
+        "ergora-optimization-executor",
+        "ergora-measurement-reviewer"
+      ],
+      "workflows": [
+        "ergora-training-optimization-fork"
+      ],
+      "bundle_sha256": "4677e5dde57ca70fa31fdac2d46403c5c18aa80b03476255141f91408205c676"
+    },
     "dev-loop": {
       "revise_from": "root/develop",
       "description": "Closed-loop Stage-2 planning, development, and skill-composable troubleshooting pairing an autonomous workspace implementer with an independent host-evidence-bound read-only reviewer.",

@@ -2,9 +2,11 @@
 
 [English](../../delivery/bundled-presets.md) · 简体中文 · [当前计划](../PLAN.md)
 
-内置预设涵盖训练优化专家组、Stage-2 闭环训练优化、Stage-2 闭环规划开发与可组合技能排障、正交工程审查、训练流程梳理、证据报告、优化报告以及 Stage-2 模板编写。
+内置预设涵盖训练优化专家组、Stage-2 闭环训练优化、可选单轮盲提案优化分叉、Stage-2 闭环规划开发与可组合技能排障、正交工程审查、训练流程梳理、证据报告、优化报告以及 Stage-2 模板编写。
 
 ## 当前源码
+
+运行 `ergora workflow install-preset training-optimization-fork` 安装可选单轮盲提案优化分叉预设（严格按需启用，`training-optimization-loop` 行为保持不变）。授予干净的 Git 工作区（`--workspace-dir`）后即可运行三节点闭环（`ergora-training-optimization-fork@1.0.0`，`runtime: optimization-loop`，`revise_from: root/calibrate`，并在目录中绑定默认闭合的 `leaf_projections`）。无工具盲提案节点（`root/propose`，`ergora-blind-optimization-proposer@1.0.0`，强制 `text-only`，`permissions: {read: ["definitions"], write: [], shell: false, network: []}`，锁定为 `blind_problem_brief`）仅接收宿主投影的 Problem Brief（`objective`、`hard_constraints`、`measured_target`、`relevant_physics_summary`），无法接触现任参数、工作区文件或历史回执。单写者校准执行节点（`root/calibrate`，`ergora-optimization-executor@1.0.1`，`workspace-task-mcp`，`lead_calibration`）结合完整仓库、现任配置/回执与盲提案结果，按 `skills/ergora-optimization-fork/SKILL.md` 执行（启动前声明最小预热后样本数与总墙钟上限；超时未达样本数时记录 `inconclusive` 并原样保留现任版本；止损判定仅在同有效负载实测可回收关键路径重算时间且提案未声明其他补偿收益时生效；同有效负载对比；以不可变本地 Git ref 保留现任与备选提交）。必需的只读测量审查节点（`root/review`，`ergora-measurement-reviewer@2.0.11`，`task-mcp`，锁定为 `reviewer_factual_manifest`）在剥离作者叙述后，对照宿主捕获的 `workspace/ws-*.md` 独立核验分叉契约与实测证据。
 
 运行 `ergora workflow install-preset template-forge` 安装模板编写预设。授予干净的 Git 工作区（`--workspace-dir`），提供调用方任务与参考资料，即可启动闭环（`revise_from: root/author-and-pack`）。工作区编写节点（`ergora-template-author@2.0.0`，`workspace-task-mcp`）直接在工作区内调研、落盘、运行 `sync_presets.py` 与测试，并在 git 外的隔离目录执行缺陷用例与干净对照的真实对抗实验；必需的只读审查节点（`ergora-template-stress-auditor@2.0.0`，`task-mcp`）核验宿主捕获的 `workspace/ws-*.md` 回执、代码差异、同步/测试输出与对抗实测证据后返回 `result.decision`。外部评估方负责最终评分与晋升。
 

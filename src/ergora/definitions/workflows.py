@@ -107,6 +107,12 @@ _LEAF_BASE_KEYS = frozenset({"path", "agent_id", "agent_version", "role"})
 _LEAF_DIRECTION_KEYS = _LEAF_BASE_KEYS | {"direction_ids"}
 _REQUIRED_LEAF_KEYS = _LEAF_DIRECTION_KEYS | {"depends_on"}
 _DOMAIN_GROUP_KEYS = frozenset({"leaf_path", "agent_id", "agent_version", "role", "depends_on", "direction_ids"})
+LEAF_PROJECTION_MODES = frozenset({
+    "default",
+    "reviewer_factual_manifest",
+    "blind_problem_brief",
+    "lead_calibration",
+})
 
 
 def _cov_id(value: object, label: str) -> str:
@@ -488,6 +494,85 @@ def _historical_preset_aliases(catalog: dict) -> dict[str, str]:
     return aliases
 
 
+def _preset_workflow_leaf_nodes(
+    workflows_by_id: dict[str, dict[str, Any]],
+    root_doc: dict[str, Any],
+) -> dict[str, dict[str, Any]]:
+    leaves: dict[str, dict[str, Any]] = {}
+
+    def _walk(doc: dict[str, Any], prefix: str) -> None:
+        for node in doc["definition"]["nodes"]:
+            child_path = f"{prefix}/{node['id']}"
+            ref = node.get("ref")
+            if not isinstance(ref, dict):
+                continue
+            if ref.get("kind") == "workflow":
+                child_doc = workflows_by_id.get(str(ref.get("id") or ""))
+                if child_doc is not None:
+                    _walk(child_doc, child_path)
+            elif ref.get("kind") == "agent":
+                leaves[child_path] = node
+
+    _walk(root_doc, "root")
+    return leaves
+
+
+def _has_workspace_permission(scopes: Any) -> bool:
+    return isinstance(scopes, list) and any(
+        isinstance(item, str) and (item == "workspace" or item.startswith("workspace/"))
+        for item in scopes
+    )
+
+
+def _validate_preset_projection_leaf(
+    label: str,
+    path: str,
+    mode: str,
+    node: dict[str, Any],
+) -> None:
+    perms = node.get("permissions")
+    if not isinstance(perms, dict):
+        raise ValueError(f"{label} leaf {path} has invalid permissions")
+    if mode == "blind_problem_brief":
+        if (
+            _has_workspace_permission(perms.get("read"))
+            or _has_workspace_permission(perms.get("write"))
+            or bool(perms.get("shell"))
+            or bool(perms.get("network"))
+        ):
+            raise ValueError(
+                f"{label} blind_problem_brief leaf {path} cannot declare workspace, shell, or network permissions"
+            )
+    elif mode == "reviewer_factual_manifest":
+        if node.get("role") != "reviewer":
+            raise ValueError(f"{label} reviewer_factual_manifest leaf {path} must have role 'reviewer'")
+        if bool(perms.get("write")) or bool(perms.get("shell")) or bool(perms.get("network")):
+            raise ValueError(f"{label} reviewer_factual_manifest leaf {path} must be read-only")
+
+
+def _validate_preset_leaf_projections(
+    identity: str,
+    raw: object,
+    *,
+    leaf_nodes: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, str]:
+    label = f"Preset {identity!r} leaf_projections"
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError(f"{label} must be a non-empty mapping")
+    validated: dict[str, str] = {}
+    for raw_key, raw_mode in raw.items():
+        path = _cov_leaf_path(raw_key, f"{label} key")
+        if not isinstance(raw_mode, str) or raw_mode not in LEAF_PROJECTION_MODES:
+            raise ValueError(f"{label}[{path!r}] must be one of {sorted(LEAF_PROJECTION_MODES)}: {raw_mode!r}")
+        if leaf_nodes is not None:
+            node = leaf_nodes.get(path)
+            if node is None:
+                raise ValueError(f"{label} targets unknown leaf: {path!r}")
+            _validate_preset_projection_leaf(label, path, raw_mode, node)
+        validated[path] = raw_mode
+    return dict(sorted(validated.items()))
+
+
 def inspect_preset_catalog(directory: Path, catalog: dict) -> list[dict]:
     """Verify the selected catalog, materialized bundles and historical coverage."""
     known = set(catalog)
@@ -497,7 +582,7 @@ def inspect_preset_catalog(directory: Path, catalog: dict) -> list[dict]:
     with ExitStack() as operation:
         bundles = _PresetBundles(operation, directory)
         for identity, entry in catalog.items():
-            _, _, root = bundles.recipe(entry)
+            _, wf_docs, root = bundles.recipe(entry)
             item: dict[str, Any] = {
                 "id": identity,
                 "description": entry["description"],
@@ -507,11 +592,81 @@ def inspect_preset_catalog(directory: Path, catalog: dict) -> list[dict]:
             }
             if "revise_from" in entry:
                 item["revise_from"] = entry["revise_from"]
+            if "leaf_projections" in entry:
+                leaf_nodes = _preset_workflow_leaf_nodes({doc["definition"]["id"]: doc for doc in wf_docs}, root)
+                item["leaf_projections"] = _validate_preset_leaf_projections(
+                    identity, entry["leaf_projections"], leaf_nodes=leaf_nodes,
+                )
             if "coverage" in entry:
                 item["coverage"] = _validate_preset_coverage(identity, entry["coverage"], known_presets=known)
             items.append(item)
         _catalog_coverage_history({item["id"]: item for item in items}, catalog)
     return items
+
+
+def preset_leaf_projections_for_workflow(
+    workflow: str,
+    *,
+    preset_id: str | None = None,
+) -> dict[str, str] | None:
+    """Return validated preset-locked leaf_projections for a preset name or root workflow ID, if any."""
+    catalog = _preset_catalog()
+    matched_name: str | None = None
+    if isinstance(preset_id, str) and preset_id in catalog:
+        matched_name = preset_id
+    elif isinstance(workflow, str) and workflow in catalog:
+        matched_name = workflow
+    elif isinstance(workflow, str) and workflow:
+        matched_name = next(
+            (name for name, entry in catalog.items() if isinstance(entry, dict) and entry.get("root") == workflow),
+            None,
+        )
+    if matched_name is None:
+        return None
+    entry = catalog[matched_name]
+    if not isinstance(entry, dict) or "leaf_projections" not in entry:
+        return None
+    return _validate_preset_leaf_projections(matched_name, entry["leaf_projections"])
+
+
+def _lookup_catalog_root_projections(
+    identity: tuple[str, str, str],
+    catalog: dict[str, dict[str, Any]],
+) -> dict[str, str] | None:
+    if not isinstance(catalog, dict) or any(not isinstance(item, dict) for item in catalog.values()):
+        raise ValueError("Invalid bundled workflow catalog snapshot")
+    for item in catalog.values():
+        if _coverage_root_identity(item.get("root")) == identity:
+            raw = item.get("leaf_projections")
+            return dict(raw) if isinstance(raw, dict) else None
+    return None
+
+
+def preset_leaf_projections_for_root(
+    root: dict[str, Any],
+    *,
+    catalog: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, str] | None:
+    """Return preset-locked leaf_projections bound to an exact compiled workflow root, if any."""
+    identity = _coverage_root_identity(root)
+    if catalog is not None:
+        return _lookup_catalog_root_projections(identity, catalog)
+    raw_catalog = _preset_catalog()
+    candidates = [
+        (name, entry)
+        for name, entry in raw_catalog.items()
+        if isinstance(entry, dict) and "leaf_projections" in entry and entry.get("root") == identity[0]
+    ]
+    if not candidates:
+        return None
+    with ExitStack() as operation:
+        bundles = _PresetBundles(operation)
+        for name, entry in candidates:
+            _, wf_docs, root_doc = bundles.recipe(entry)
+            if _coverage_root_identity(_reference(root_doc, "workflow")) == identity:
+                leaf_nodes = _preset_workflow_leaf_nodes({doc["definition"]["id"]: doc for doc in wf_docs}, root_doc)
+                return _validate_preset_leaf_projections(name, entry["leaf_projections"], leaf_nodes=leaf_nodes)
+    return None
 
 
 def presets() -> list[dict]:
@@ -678,6 +833,9 @@ def install_preset(state: State, identity: str) -> dict:
     with ExitStack() as operation:
         bundles = _PresetBundles(operation)
         agents, workflows, root = bundles.recipe(entry)
+        if "leaf_projections" in entry:
+            leaf_nodes = _preset_workflow_leaf_nodes({doc["definition"]["id"]: doc for doc in workflows}, root)
+            _validate_preset_leaf_projections(identity, entry["leaf_projections"], leaf_nodes=leaf_nodes)
         agent_library, workflow_library = agent_definitions.library(state.root), library(state.root)
         imported_agents = [agent_library.import_bundle(Path(doc["path"]), expected_digest=doc["digest"])
                            for doc in agents]

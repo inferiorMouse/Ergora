@@ -3050,7 +3050,7 @@ def prepare_tickets_locked(
     verified_leaves = verify_leaves(manifest, run, leaves)
     composition = manifest["composition"]
     _verify_frozen_flow_map_bindings(composition, leaves)
-    _projections.validate_blind_workflow_resources(run, composition)
+    _projections.validate_manifest_projections(run, composition, manifest["manifest"]["root"])
     leaves = verified_leaves
     for leaf in leaves:
         if ctx.leaf_runner is not None and _agent_receipts.requires_mcp_receipt(run, leaf):

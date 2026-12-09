@@ -616,7 +616,9 @@ def _verify_manifest_on_disk(
         if active_paths
         else extracted_leaves
     )
-    _projections.validate_workflow_context_resources({**run, "leaves": manifest_active_leaves}, checked.get("composition"))
+    _projections.validate_manifest_projections(
+        {**run, "leaves": manifest_active_leaves}, checked.get("composition"), manifest_root,
+    )
     if "owner_clock" in run:
         return {leaf["path"]: leaf for leaf in extracted_leaves}, manifest_root, omitted
     instances = (checked.get("composition") or {}).get("instances")

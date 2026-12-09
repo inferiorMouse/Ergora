@@ -333,6 +333,8 @@ def _opening_scope(run: dict[str, Any]) -> dict[str, Any]:
         scope["projection_policy"] = run["projection_policy"]
     if "revise_from" in run.get("admission", {}):
         scope["revise_from"] = run["admission"]["revise_from"]
+    if "preset_leaf_projections" in run.get("admission", {}):
+        scope["preset_leaf_projections"] = run["admission"]["preset_leaf_projections"]
     return scope
 
 

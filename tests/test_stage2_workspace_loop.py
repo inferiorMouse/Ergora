@@ -3225,5 +3225,192 @@ def test_codex_r3_admitted_membership_start_head_derived_index_exit_rollback_and
     assert _workspace._json_str_bytes(lbl_fe) <= 1024
 
 
+def test_training_optimization_fork_runs_blind_propose_then_pauses_without_workspace_dir(tmp_path: Path) -> None:
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    _register_project(state, repo)
+
+    seen: list[tuple[str, str, str]] = []
+
+    def runner(req: dict[str, Any]) -> dict[str, Any]:
+        seen.append((req["leaf"]["path"], req["mode"], req["task_text"]))
+        return {"status": "succeeded", "summary": "blind proposal", "response": "PROPOSAL_ONLY"}
+
+    run = engine.start_run(
+        state,
+        raw_config={
+            "schema_version": 1,
+            "project": "demo",
+            "workflow": "training-optimization-fork",
+            "goal": "Reduce step time under 80 GiB",
+            "inputs": {
+                "task_text": "Incumbent uses --incumbent-knob=42",
+                "extra": {
+                    "problem_brief": {
+                        "hard_constraints": ["max_mem_gb<=80"],
+                        "measured_target": "step_time_ms < 85",
+                    },
+                },
+            },
+        },
+        options=engine.StartOptions(leaf_runner=runner),
+    )
+    assert [(p, m) for p, m, _ in seen] == [("root/propose", "text-only")]
+    assert "--incumbent-knob=42" not in seen[0][2]
+    assert "max_mem_gb<=80" in seen[0][2]
+    assert run["status"] == "awaiting_decision"
+    assert run["pending_decision"]["kind"] == "workspace_handoff_required"
+    assert run["pending_decision"]["node"] == "root/calibrate"
+    assert run["pending_decision"]["options"] == ["abort"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Antigravity workspace-task-mcp requires Linux")
+def test_training_optimization_fork_multi_round_retains_blind_propose_via_revise_from_calibrate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(mcp, "check_available", lambda: None)
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    incumbent_head = _init_git_repo(repo)
+    _register_project(state, repo)
+
+    seen_tasks: list[tuple[int, str, str, str]] = []
+    incumbent_knob = "--incumbent-knob=99"
+
+    def runner(req: dict[str, Any]) -> dict[str, Any]:
+        path = req["leaf"]["path"]
+        round_num = req["round"]
+        seen_tasks.append((round_num, path, req["mode"], req["task_text"]))
+        if path == "root/propose":
+            assert round_num == 1
+            assert req["mode"] == "text-only"
+            assert req["workspace_dir"] is None
+            assert incumbent_knob not in req["task_text"]
+            assert "max_mem_gb<=80" in req["task_text"]
+            return {
+                "status": "succeeded",
+                "result": {
+                    "summary": "Blind paradigm alternative: fused schedule",
+                    "artifacts": {"response": "BLIND_FORK_PROPOSAL_V1"},
+                },
+            }
+        if path == "root/calibrate":
+            ws = req["workspace_dir"]
+            drop_dir = req["round_evidence_dir"]
+            assert ws == repo.resolve()
+            assert drop_dir is not None and drop_dir.is_dir()
+            assert incumbent_knob in req["task_text"]
+            assert "BLIND_FORK_PROPOSAL_V1" in req["task_text"]
+            if round_num == 1:
+                # Round 1 simulates cap-expiry -> inconclusive, retaining incumbent unchanged at HEAD.
+                (drop_dir / "prelaunch_r1.json").write_text(
+                    json.dumps({"min_post_warmup_samples": 10, "total_wall_cap_s": 120, "outcome": "inconclusive"}),
+                    encoding="utf-8",
+                )
+                return {
+                    "status": "succeeded",
+                    "summary": "Wall cap expired before 10 post-warmup samples; outcome=inconclusive, incumbent retained.",
+                    "response": f"outcome=inconclusive incumbent={incumbent_head}",
+                }
+            # Round 2 completes matched-payload calibration, commits alternative, and records immutable local git refs.
+            (ws / "model.py").write_text("VALUE = 42\n", encoding="utf-8")
+            subprocess.run(["git", "add", "model.py"], cwd=ws, check=True)
+            subprocess.run(["git", "commit", "-qm", "calibrated fork alternative"], cwd=ws, check=True)
+            alt_head = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=ws, capture_output=True, text=True, check=True,
+            ).stdout.strip()
+            subprocess.run(["git", "update-ref", f"refs/ergora/fork/{req['run_id']}/incumbent", incumbent_head], cwd=ws, check=True)
+            subprocess.run(["git", "update-ref", f"refs/ergora/fork/{req['run_id']}/alternative", alt_head], cwd=ws, check=True)
+            (drop_dir / "prelaunch_r2.json").write_text(
+                json.dumps({
+                    "min_post_warmup_samples": 10,
+                    "total_wall_cap_s": 300,
+                    "outcome": "improved",
+                    "incumbent_head": incumbent_head,
+                    "alternative_head": alt_head,
+                }),
+                encoding="utf-8",
+            )
+            return {
+                "status": "succeeded",
+                "summary": "Calibrated fork alternative verified with parity",
+                "response": f"incumbent={incumbent_head} alternative={alt_head}",
+            }
+        assert path == "root/review"
+        assert "Host-Verified Workspace Receipt" in req["task_text"]
+        if round_num == 1:
+            assert "prelaunch_r1.json" in req["task_text"]
+            return {
+                "status": "succeeded",
+                "summary": "Round 1 inconclusive preserved incumbent cleanly; retry with 300s wall cap.",
+                "verdict": "request-changes",
+                "response": "Re-run calibrate with 300s wall cap to collect 10 post-warmup samples.",
+            }
+        assert "prelaunch_r2.json" in req["task_text"]
+        assert "calibrated fork alternative" not in req["task_text"]
+        return {
+            "status": "succeeded",
+            "summary": "Matched-payload calibration, parity, and immutable git refs verified.",
+            "verdict": "approve",
+            "response": "CLEAN",
+        }
+
+    run = engine.start_run(
+        state,
+        raw_config={
+            "schema_version": 1,
+            "project": "demo",
+            "workflow": "training-optimization-fork",
+            "goal": "Reduce steady-state step time under 80 GiB",
+            "workspace_dir": str(repo),
+            "auto_accept": True,
+            "inputs": {
+                "task_text": f"Incumbent launch uses {incumbent_knob}",
+                "extra": {
+                    "problem_brief": {
+                        "hard_constraints": ["max_mem_gb<=80"],
+                        "measured_target": "step_time_ms < 85",
+                        "relevant_physics_summary": "Memory-bandwidth bound backward pass.",
+                    },
+                },
+            },
+        },
+        options=engine.StartOptions(leaf_runner=runner),
+    )
+
+    assert run["status"] == "completed", run.get("stop_reason")
+    assert run["round"] == 2
+    assert [(r, p) for r, p, _, _ in seen_tasks] == [
+        (1, "root/propose"),
+        (1, "root/calibrate"),
+        (1, "root/review"),
+        (2, "root/calibrate"),
+        (2, "root/review"),
+    ]
+    # Round 2 calibrate received BOTH Round 1 blind proposal AND Round 1 reviewer feedback.
+    r2_cal_task = seen_tasks[3][3]
+    assert "BLIND_FORK_PROPOSAL_V1" in r2_cal_task
+    assert "300s wall cap" in r2_cal_task
+
+    final_head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert final_head != incumbent_head
+    assert subprocess.run(
+        ["git", "rev-parse", f"refs/ergora/fork/{run['run_id']}/incumbent"],
+        cwd=repo, capture_output=True, text=True, check=True,
+    ).stdout.strip() == incumbent_head
+    assert subprocess.run(
+        ["git", "rev-parse", f"refs/ergora/fork/{run['run_id']}/alternative"],
+        cwd=repo, capture_output=True, text=True, check=True,
+    ).stdout.strip() == final_head
+    assert subprocess.run(
+        ["git", "status", "--short"], cwd=repo, capture_output=True, text=True, check=True,
+    ).stdout.strip() == ""
+
+
+
 
 

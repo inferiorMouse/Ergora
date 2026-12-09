@@ -624,11 +624,39 @@ def _build_initial_run_doc(
     }
 
 
-def _round_options(previewed, config, leaves, opts, packet):
+def _admission_stub_run(
+    config: dict[str, Any],
+    leaves: list[dict[str, Any]],
+    context: dict[str, Any] | None = None,
+    *,
+    admission: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    stub: dict[str, Any] = {
+        "projection_policy": _projections.PROJECTION_POLICY_V1,
+        "config": config,
+        "leaves": leaves,
+    }
+    if context is not None:
+        stub["initial_context"] = context
+    if admission:
+        stub["admission"] = admission
+    return stub
+
+
+def _initial_admission_meta(coverage_doc: dict[str, Any], bundled: dict[str, Any]) -> dict[str, Any]:
+    meta: dict[str, Any] = {"coverage": coverage_doc}
+    if "leaf_projections" in bundled:
+        meta["preset_leaf_projections"] = dict(bundled["leaf_projections"])
+    return meta
+
+
+def _round_options(previewed, config, leaf_spec, opts, packet):
+    leaves, admission_meta = leaf_spec if isinstance(leaf_spec, tuple) else (leaf_spec, None)
     if "feedback_node" in config.get("loop", {}) and not any(item["kind"] == "agent" and item["path"] == config["loop"]["feedback_node"]
                                     for item in previewed["instances"]):
         raise ValueError("Loop feedback_node must select an admitted Agent leaf")
-    modes = {leaf["path"]: _dispatch.effective_leaf_mode(config, leaf["path"]) for leaf in leaves}
+    stub_run = _admission_stub_run(config, leaves, admission=admission_meta)
+    modes = {leaf["path"]: _dispatch.effective_leaf_mode(config, leaf["path"], run=stub_run) for leaf in leaves}
     overrides = config["routing"].get("node_overrides", {})
     mode_paths = frozenset(path for path, fields in overrides.items() if "mode" in fields)
     return graphs.RoundOptions("autopilot", config["budget"]["max_prompt_bytes"], mode=config["mode"],
@@ -641,7 +669,7 @@ def _round_options(previewed, config, leaves, opts, packet):
         resolved_timeouts=profiles.resolve_timeouts(config, leaves, previewed["instances"], workflow_definitions.presets_by_id()))
 
 
-def _resource_mode(config, leaf, *, spilled=False, has_workspace_peer=False):
+def _resource_mode(config, leaf, *, spilled=False, has_workspace_peer=False, run=None):
     path = leaf["path"]
     if _workspace.workspace_authorized(config, leaf):
         explicit = config["routing"].get("node_overrides", {}).get(path, {}).get("mode")
@@ -652,7 +680,7 @@ def _resource_mode(config, leaf, *, spilled=False, has_workspace_peer=False):
     if ((spilled or has_view or has_workspace_peer) and leaf["readonly_safe"] and config.get("mode_defaulted")
             and "mode" not in config["routing"].get("node_overrides", {}).get(path, {})):
         return "task-mcp"
-    return _dispatch.effective_leaf_mode(config, path)
+    return _dispatch.effective_leaf_mode(config, path, run=run)
 
 
 def _workspace_dependent_paths(leaves: list[dict[str, Any]], ws_paths: set[str]) -> set[str]:
@@ -688,7 +716,7 @@ def _admit_readonly_resource_mode(
     has_workspace_peer, depends_on_workspace = workspace_flags
     path = leaf["path"]
     overrides = config["routing"].setdefault("node_overrides", {})
-    is_blind = _projections.is_blind_proposer_leaf(config, path)
+    is_blind = _projections.is_blind_proposer_leaf(config, path, run=stub_run)
     selected = (
         []
         if is_blind
@@ -717,9 +745,10 @@ def _admit_readonly_resource_mode(
             leaf,
             spilled=bool(spilled) or bool(spilled_ev),
             has_workspace_peer=has_workspace_peer and opts.leaf_runner is None,
+            run=stub_run,
         )
     )
-    if mode != _dispatch.effective_leaf_mode(config, path):
+    if mode != _dispatch.effective_leaf_mode(config, path, run=stub_run):
         overrides.setdefault(path, {})["mode"] = mode
     if spilled and (mode != "task-mcp" or opts.leaf_runner is not None):
         raise ValueError(f"{path}: context file {spilled} requires a native task-mcp backend (mode={mode})")
@@ -734,28 +763,22 @@ def _admit_readonly_resource_mode(
     return claimed, (not is_blind and "workspace" in leaf["permissions"]["read"] and mode == "task-mcp")
 
 
-def _resource_modes(config, leaves, context, opts, *, coverage: dict[str, Any] | None = None):
+def _resource_modes(config, leaves, context, opts, *, admission_meta: dict[str, Any] | None = None):
     unclaimed = {item["source"] for item in _store.spilled_context(context)}
     view = config["inputs"].get("repo_view")
     overrides = config["routing"].setdefault("node_overrides", {})
     ws_paths = {item["path"] for item in leaves if _workspace.workspace_authorized(config, item)}
     ws_dependents = _workspace_dependent_paths(leaves, ws_paths)
     has_workspace_peer = bool(ws_paths)
-    stub_run = {
-        "projection_policy": _projections.PROJECTION_POLICY_V1,
-        "config": config,
-        "initial_context": context,
-        "leaves": leaves,
-        **({"admission": {"coverage": coverage}} if coverage is not None else {}),
-    }
+    stub_run = _admission_stub_run(config, leaves, context, admission=admission_meta)
     repo_paths = []
     for leaf in leaves:
         path = leaf["path"]
         if "capability" in leaf:
             continue
         if path in ws_paths:
-            mode = _resource_mode(config, leaf)
-            if mode != _dispatch.effective_leaf_mode(config, path):
+            mode = _resource_mode(config, leaf, run=stub_run)
+            if mode != _dispatch.effective_leaf_mode(config, path, run=stub_run):
                 overrides.setdefault(path, {})["mode"] = mode
             unclaimed.difference_update(
                 item["source"]
@@ -868,6 +891,7 @@ def _leaf_paged_evidence_mode(
         leaf,
         spilled=leaf_spilled_ctx or leaf_spilled_ev,
         has_workspace_peer=has_workspace_peer,
+        run=stub_run,
     )
 
 
@@ -877,25 +901,19 @@ def _paged_evidence_admitted(
     context: dict[str, Any],
     opts: StartOptions,
 ) -> bool:
-    leaves, coverage = leaf_spec
+    leaves, admission_meta = leaf_spec
     spilled_ev_items = _store.spilled_evidence(context)
     inline_ev_items = [item for item in (context.get("evidence_files") or ()) if isinstance(item, dict)]
     named_spill = bool(spilled_ev_items) and all(isinstance(item.get("name"), str) for item in spilled_ev_items)
     named_inline = bool(inline_ev_items) and all(isinstance(item.get("name"), str) for item in inline_ev_items)
     has_workspace_peer = any(_workspace.workspace_authorized(config, item) for item in leaves) and opts.leaf_runner is None
-    stub_run = {
-        "projection_policy": _projections.PROJECTION_POLICY_V1,
-        "config": config,
-        "initial_context": context,
-        "leaves": leaves,
-        **({"admission": {"coverage": coverage}} if coverage is not None else {}),
-    }
+    stub_run = _admission_stub_run(config, leaves, context, admission=admission_meta)
     evidence = (spilled_ev_items, inline_ev_items, named_spill, named_inline)
     modes = {
         mode
         for leaf in leaves
         if "capability" not in leaf
-        and not _projections.is_blind_proposer_leaf(config, leaf["path"])
+        and not _projections.is_blind_proposer_leaf(config, leaf["path"], run=stub_run)
         and (mode := _leaf_paged_evidence_mode(stub_run, leaf, evidence, has_workspace_peer)) is not None
     }
     if (named_inline or named_spill) and not modes:
@@ -904,7 +922,7 @@ def _paged_evidence_admitted(
 
 
 def _freeze_start_context(config, project, leaf_spec, opts, artifacts):
-    leaves, coverage = leaf_spec if isinstance(leaf_spec, tuple) else (leaf_spec, None)
+    leaves, admission_meta = leaf_spec if isinstance(leaf_spec, tuple) else (leaf_spec, None)
     if config["inputs"].get("repo_view", {}).get("commit") == "packet-head" and opts.review_packet is None:
         raise ValueError("inputs.repo_view commit packet-head requires --review-packet")
     initial_context = _store.snapshot_initial_context(
@@ -912,12 +930,12 @@ def _freeze_start_context(config, project, leaf_spec, opts, artifacts):
         project,
         options=opts,
         artifact_staging=artifacts,
-        paged_evidence=lambda context: _paged_evidence_admitted(config, (leaves, coverage), context, opts),
+        paged_evidence=lambda context: _paged_evidence_admitted(config, (leaves, admission_meta), context, opts),
     )
     view = config["inputs"].get("repo_view")
     if view and view["commit"] == "packet-head":
         view["commit"] = initial_context["review_packet"]["repository"]["head"]
-    return initial_context, _resource_modes(config, leaves, initial_context, opts, coverage=coverage)
+    return initial_context, _resource_modes(config, leaves, initial_context, opts, admission_meta=admission_meta)
 
 
 def _bind_revision_target(admission, config, bundled, leaves):
@@ -1006,12 +1024,14 @@ def _prepare_start_admission(
     scratch = Path(staging.enter_context(TemporaryDirectory(dir=state.root))) if needs_staging else None
     artifacts = scratch / "artifacts" if scratch else None
     _admit_workspace_dir(state, config, check_git_root=(config.get("acceptance_command") is None))
+    admission_meta = _initial_admission_meta(coverage_doc, bundled)
+    _projections.validate_run_projections(_admission_stub_run(config, effective_leaves, admission=admission_meta))
     initial_context, repo_paths = _freeze_start_context(
-        config, project, (effective_leaves, coverage_doc), opts, artifacts,
+        config, project, (effective_leaves, admission_meta), opts, artifacts,
     )
     packet = ({"directory": str(opts.review_packet.absolute()), "packet_sha256": initial_context["review_packet"]["packet_sha256"]}
               if opts.review_packet else None)
-    options = _round_options(previewed, config, effective_leaves, opts, packet)
+    options = _round_options(previewed, config, (effective_leaves, admission_meta), opts, packet)
     leaf_modes = options.modes
     owner_clock = _owner_receipts.admit(state.root, config, effective_leaves, opts, leaf_modes)
     root_inputs = config["inputs"]["extra"]
@@ -1054,6 +1074,8 @@ def _prepare_start_admission(
         ),
     )
     _bind_revision_target(admission, config, bundled, effective_leaves)
+    if "preset_leaf_projections" in admission_meta:
+        admission["preset_leaf_projections"] = dict(admission_meta["preset_leaf_projections"])
     admission["resolved_timeouts"] = bound.resolved_timeouts
     _attach_workspace_admission(state, config, initial_context, admission)
     if benchmark:
@@ -1088,9 +1110,10 @@ def _prepare_run_manifest(directory: Path, admitted: dict, config: dict, owner_r
         expected = admitted["previewed"]
         if selection := config.get("leaf_skills"):
             skills = Path(staging.enter_context(TemporaryDirectory(prefix="ergora-leaf-skills-"))) / "leaf-skills"
+            stub_run = _admission_stub_run(config, admitted["leaves"], admission=admitted["admission"])
             indexed = {
                 path for path in selection
-                if _dispatch.effective_leaf_mode(config, path) in ("task-mcp", "workspace-task-mcp")
+                if _dispatch.effective_leaf_mode(config, path, run=stub_run) in ("task-mcp", "workspace-task-mcp")
             }
             workflow_definitions.stage_leaf_skills(skills, selection, indexed_leaves=indexed)
             expected = workflow_definitions.preview(root, identity, version, grant, leaf_skill_root=skills)
@@ -1224,8 +1247,7 @@ def start_run(
                 },
             )
             specialist_selection.verify_frozen_selection(checked, run, _scheduler.extract_leaves)
-            _projections.validate_run_projections(run)
-            _projections.validate_blind_workflow_resources(run, checked["composition"])
+            _projections.validate_manifest_projections(run, checked["composition"], checked["manifest"]["root"])
             prompt_budgets = _dispatch.compute_initial_prompt_budgets(run, checked["composition"])
             if run["initial_context"].get("recalled_lessons") and any(b["base_headroom_bytes"] < 0 for b in prompt_budgets.values()):
                 del run["initial_context"]["recalled_lessons"]

@@ -32,6 +32,7 @@ _PRESET_BUNDLE_DIGESTS = {
     'optimization-report': '4b0cfbcc960326f812f7784717efcc0fea6b83a1ed69564cebbb828566d9767c',
     'template-forge': '69ecd6a72b375e6590e92bca78322cd0f1a8e476c75d299fedec3fa7d2dcb0b4',
     'training-optimization-loop': '2540576f909919aeaae44193629f8bae3b18617bb6ef7e63d66187831a362c4c',
+    'training-optimization-fork': '4677e5dde57ca70fa31fdac2d46403c5c18aa80b03476255141f91408205c676',
     'dev-loop': '4a749613114a085a523c7f2e6ca78a83f04e1c99c6ff6f97204b312102668346',
 }
 _HISTORICAL_COVERAGE_SHA256 = '47d15f6f3c2f9b0d86700e2b202121bc00e907d556d2308cf2b5a5b14a73d502'
@@ -89,7 +90,7 @@ def test_catalog_contains_exact_release_bundles_and_installs_idempotently(tmp_pa
         refs = {kind: sorted(recipe[kind], key=lambda ref: ref['id']) for kind in ('agents', 'workflows')}
         assert canonical_sha256(refs) == _PRESET_BUNDLE_DIGESTS[name]
         assert workflows.install_preset(state, name) == recipe
-    for kind, count in (('agent', 19), ('workflow', 12)):
+    for kind, count in (('agent', 20), ('workflow', 13)):
         published = {ref['id'] for recipe in recipes for ref in recipe[f'{kind}s']}
         root = _PRESETS_ROOT / f'{kind}s'
         assert len(published) == count
@@ -129,10 +130,10 @@ def test_sync_shared_skill_advances_the_closure_and_preserves_released_installs(
     report = _sync_presets('--check', *args, expected=1)
     affected = {
         Path(kind) / ref['id'] / filename
-        for preset_name in (_SPECIALIST_PRESET, 'training-optimization-loop')
+        for preset_name in (_SPECIALIST_PRESET, 'training-optimization-loop', 'training-optimization-fork')
         for kind, filename in [('agents', 'agent.json'), ('workflows', 'workflow.json')]
         for ref in old[preset_name][kind]
-        if ref['id'] != 'ergora-optimization-executor'
+        if ref['id'] not in ('ergora-optimization-executor', 'ergora-blind-optimization-proposer')
     }
     affected.add(Path('presets.json'))
     assert all(path.as_posix() in report for path in affected)
@@ -150,7 +151,7 @@ def test_sync_shared_skill_advances_the_closure_and_preserves_released_installs(
     for name, entry in listed.items():
         current = workflows.install_preset(state, name)
         assert current['root'] == entry['root']
-        if name not in (_SPECIALIST_PRESET, 'training-optimization-loop'):
+        if name not in (_SPECIALIST_PRESET, 'training-optimization-loop', 'training-optimization-fork'):
             assert current == old[name]
     new = workflows.install_preset(state, _SPECIALIST_PRESET)
     for kind in ('agents', 'workflows'):
@@ -1240,3 +1241,112 @@ def test_preset_skill_audit_contracts_and_rubric_clauses():
     dev_rev = (_PRESETS_ROOT / 'agents' / 'ergora-dev-reviewer' / 'skills' / 'ergora-dev-reviewer' / 'SKILL.md').read_text(encoding='utf-8')
     assert 'explicit `CLEAN` / no-finding verdict' in dev_rev
     assert 'terminal-state safety' in dev_rev
+
+
+def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(tmp_path):
+    from ergora.autopilot import _projections
+
+    assert workflows.LEAF_PROJECTION_MODES == _projections.PROJECTION_MODES
+    listed = workflows.presets_by_id()
+    fork_meta = listed['training-optimization-fork']
+    assert fork_meta['runtime'] == 'optimization-loop'
+    assert fork_meta['revise_from'] == 'root/calibrate'
+    assert fork_meta['leaf_projections'] == {
+        'root/propose': 'blind_problem_brief',
+        'root/calibrate': 'lead_calibration',
+        'root/review': 'reviewer_factual_manifest',
+    }
+    # Strictly opt-in: training-optimization-loop remains untouched without preset leaf_projections.
+    assert 'leaf_projections' not in listed['training-optimization-loop']
+    assert workflows._preset_catalog()['training-optimization-loop']['bundle_sha256'] == _PRESET_BUNDLE_DIGESTS['training-optimization-loop']
+
+    state = State(tmp_path / 'fork-state')
+    recipe = workflows.install_preset(state, 'training-optimization-fork')
+    assert workflows.install_preset(state, 'training-optimization-fork') == recipe
+    root = recipe['root']
+    assert (recipe['runtime'], root['id'], root['version']) == (
+        'optimization-loop', 'ergora-training-optimization-fork', '1.0.0',
+    )
+    assert recipe['workflows'] == [root]
+
+    fork_skill_dir = _PRESETS_ROOT / 'workflows' / 'ergora-training-optimization-fork' / 'skills' / 'ergora-optimization-fork'
+    raw_skill = (fork_skill_dir / 'SKILL.md').read_bytes()
+    assert skills.metadata(fork_skill_dir)['name'] == 'ergora-optimization-fork'
+    assert len(raw_skill) <= 4000 and raw_skill.startswith(b'---\n') and raw_skill.endswith(b'\n') and b'\r' not in raw_skill
+    skill_text = raw_skill.decode('utf-8')
+    for marker in (
+        'minimum post-warmup sample count',
+        'total wall-clock cap',
+        'inconclusive',
+        'retain the incumbent unchanged',
+        'recoverable critical-path recompute time on the same effective workload',
+        'no other compensating gain',
+        'forward-time share or FLOP share alone is insufficient',
+        'matched effective payload',
+        'Never reuse unverified incumbent telemetry across rounds',
+        'refs/ergora/fork/',
+    ):
+        assert marker in skill_text, marker
+
+    manifest = _manifest(state, root, tmp_path / 'manifest')
+    _remove_definition_libraries(state)
+    checked = workflows.inspect_manifest(manifest, material=True)
+    workflow, propose, calibrate, review = checked['composition']['instances']
+    assert workflow['ref'] == root
+    assert (propose['path'], propose['role'], propose['depends_on']) == ('root/propose', 'experiment-planner', [])
+    assert (calibrate['path'], calibrate['role'], calibrate['depends_on']) == ('root/calibrate', 'implementer', ['root/propose'])
+    assert (review['path'], review['role'], review['review_requirement'], review['depends_on']) == (
+        'root/review', 'reviewer', 'required', ['root/calibrate'],
+    )
+    assert propose['ref']['id'] == 'ergora-blind-optimization-proposer'
+    assert calibrate['ref']['id'] == 'ergora-optimization-executor'
+    assert review['ref']['id'] == 'ergora-measurement-reviewer'
+    assert propose['permissions'] == {'read': ['definitions'], 'write': [], 'shell': False, 'network': []}
+    assert calibrate['permissions'] == {
+        'read': ['workspace', 'definitions'], 'write': ['workspace'], 'shell': True, 'network': [],
+    }
+    assert review['permissions'] == {
+        'read': ['workspace', 'definitions'], 'write': [], 'shell': False, 'network': [],
+    }
+    assert all(r['kind'] != 'context' for r in propose['resources'])
+    assert workflows.preset_leaf_projections_for_root(root) == fork_meta['leaf_projections']
+    assert workflows.preset_leaf_projections_for_workflow('training-optimization-fork') == fork_meta['leaf_projections']
+    assert workflows.preset_leaf_projections_for_workflow('ergora-training-optimization-fork') == fork_meta['leaf_projections']
+
+
+@pytest.mark.parametrize(('mutation', 'error'), [
+    ('empty', 'non-empty mapping'),
+    ('unknown-leaf', 'targets unknown leaf'),
+    ('bad-mode', 'must be one of'),
+    ('non-reviewer-factual', "must have role 'reviewer'"),
+    ('workspace-read-on-blind', 'cannot declare workspace, shell, or network permissions'),
+])
+def test_preset_leaf_projections_validation_fails_closed(tmp_path, preset_copy, mutation, error):
+    catalog_path = preset_copy / 'presets.json'
+    catalog = json.loads(catalog_path.read_bytes())
+    entry = catalog['presets']['training-optimization-fork']
+    if mutation == 'empty':
+        entry['leaf_projections'] = {}
+    elif mutation == 'unknown-leaf':
+        entry['leaf_projections']['root/nonexistent'] = 'blind_problem_brief'
+    elif mutation == 'bad-mode':
+        entry['leaf_projections']['root/propose'] = 'custom_untrusted'
+    elif mutation == 'non-reviewer-factual':
+        entry['leaf_projections']['root/calibrate'] = 'reviewer_factual_manifest'
+    else:
+        wf_path = preset_copy / 'workflows' / 'ergora-training-optimization-fork' / 'workflow.json'
+        wf_doc = json.loads(wf_path.read_bytes())
+        wf_doc['nodes'][0]['permissions']['read'] = ['workspace', 'definitions']
+        wf_path.write_text(json.dumps(wf_doc, indent=2) + '\n', encoding='utf-8')
+        entry['bundle_sha256'] = workflows.preset_bundle_sha256({
+            kind + 's': [workflows.preset_reference(preset_copy, kind, name) for name in entry[kind + 's']]
+            for kind in ('agent', 'workflow')
+        })
+    catalog_path.write_text(json.dumps(catalog, indent=2) + '\n', encoding='utf-8')
+
+    state = State(tmp_path / 'state')
+    with pytest.raises(ValueError, match=error):
+        workflows.presets()
+    with pytest.raises(ValueError, match=error):
+        workflows.install_preset(state, 'training-optimization-fork')
+    assert all(not library.exists() for library in _definition_libraries(state))

@@ -4849,3 +4849,397 @@ def test_holistic_integration_regressions(tmp_path: Path, monkeypatch: pytest.Mo
         )
         assert policy_found == []
 
+
+def test_training_optimization_fork_preset_three_layer_isolation_and_fail_closed_non_weakening(
+    tmp_path: Path,
+) -> None:
+    """Bundled training-optimization-fork enforces 3-layer blind isolation by default and fails closed on weakening."""
+    state = State(tmp_path / "home")
+    repo = tmp_path / "repo"
+    head = _init_git_repo(repo)
+    projects.create(state, "demo", repo)
+
+    incumbent_log = tmp_path / "incumbent_log.txt"
+    incumbent_log.write_text(f"launch: train.py {SENTINEL_OPT_KNOB}\n", encoding="utf-8")
+    author_notes = tmp_path / "author_notes.md"
+    author_notes.write_text(f"{SENTINEL_AUTHOR_RATIONALE} confidence={SENTINEL_AUTHOR_CONFIDENCE}\n", encoding="utf-8")
+
+    # 1. Start bundled preset WITHOUT inputs.extra.leaf_projections (operator omits leaf_projections completely!).
+    base_extra = {
+        **_factual_extras(head),
+        "problem_brief": {
+            "hard_constraints": [SENTINEL_HARD_CONSTRAINT],
+            "measured_target": "step_time_ms < 85.0",
+            "relevant_physics_summary": "Attention + MLP backward is memory-bandwidth bound at seq=4096.",
+            "author_rationale": SENTINEL_AUTHOR_RATIONALE,
+            "incumbent_config": {"flag": SENTINEL_OPT_KNOB},
+        },
+    }
+    # Verify both preset name ("training-optimization-fork") AND installed workflow root ID ("ergora-training-optimization-fork").
+    for workflow_selector in ("training-optimization-fork", "ergora-training-optimization-fork"):
+        run = engine.start_run(
+            state,
+            raw_config={
+                "project": "demo",
+                "workflow": workflow_selector,
+                "goal": "Reduce steady-state step time under 80 GiB peak memory",
+                "mode": "task-mcp",
+                "auto_accept": True,
+                "inputs": {
+                    "task_text": f"Current baseline command uses {SENTINEL_OPT_KNOB}",
+                    "repo_view": {"commit": head},
+                    "context_files": ["model.py"],
+                    "extra": base_extra,
+                },
+            },
+            options=engine.StartOptions(auto_advance=False, evidence_files=(incumbent_log, author_notes)),
+        )
+        run_dir = state.root / "autopilot" / "runs" / run["run_id"]
+        expected_preset_proj = {
+            "root/propose": _projections.PROJECTION_BLIND_PROBLEM_BRIEF,
+            "root/calibrate": _projections.PROJECTION_LEAD_CALIBRATION,
+            "root/review": _projections.PROJECTION_REVIEWER_FACTUAL,
+        }
+        assert run["admission"]["preset_leaf_projections"] == expected_preset_proj
+        assert run["admission"]["revise_from"] == "root/calibrate"
+
+        leaves = {leaf["path"]: leaf for leaf in run["leaves"]}
+        propose_leaf = leaves["root/propose"]
+        calibrate_leaf = leaves["root/calibrate"]
+        review_leaf = leaves["root/review"]
+
+        # Layer 1 (Inline Prompt Bytes): SENTINEL_OPT_KNOB and author narrative completely absent from root/propose.
+        assert _dispatch.resolve_leaf_projection(run, propose_leaf).mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF
+        propose_task = _dispatch.build_leaf_task(run, propose_leaf).content.decode("utf-8")
+        assert _projections.BLIND_BRIEF_HEADING in propose_task
+        brief = _extract_json_after_heading(propose_task, _projections.BLIND_BRIEF_HEADING)
+        assert brief["hard_constraints"] == [SENTINEL_HARD_CONSTRAINT]
+        assert brief["measured_target"] == "step_time_ms < 85.0"
+        assert "memory-bandwidth bound" in brief["relevant_physics_summary"]
+        assert SENTINEL_OPT_KNOB not in propose_task
+        assert SENTINEL_AUTHOR_RATIONALE not in propose_task
+        assert "incumbent_log.txt" not in propose_task
+        assert "author_notes.md" not in propose_task
+        assert "model.py" not in propose_task
+        assert "repo_view" not in propose_task
+
+        # Layer 2 (Zero task-mcp attachment catalog / forced text-only even under run-wide mode='task-mcp').
+        assert _dispatch.effective_leaf_mode(run["config"], "root/propose", run=run) == "text-only"
+        assert _dispatch.effective_leaf_mode(run["config"], "root/propose") == "text-only"
+        route_by_path = {row["path"]: row for row in run["admission"]["routes"]}
+        assert route_by_path["root/propose"]["mode"] == "text-only"
+        pins = _store.read_admitted_leaf_bindings(run_dir, run)
+        assert pins is not None and pins["root/propose"]["mode"] == "text-only"
+        assert _agent_receipts.scoped_evidence(run, "root/propose") == ()
+        assert _store.leaf_read_grants(run_dir, run, propose_leaf) == (None, None)
+        assert _agent_receipts.requires_mcp_receipt(run, propose_leaf) is False
+
+        # Layer 3 (Zero workspace/repo/shell tools granted to root/propose by manifest permissions + dispatch).
+        assert propose_leaf["permissions"] == {"read": ["definitions"], "write": [], "shell": False, "network": []}
+        assert _workspace.workspace_authorized(run["config"], propose_leaf) is False
+
+        # root/calibrate resolves to lead_calibration and retains full repo + incumbent context + evidence.
+        assert _dispatch.resolve_leaf_projection(run, calibrate_leaf).mode == _projections.PROJECTION_LEAD_CALIBRATION
+        cal_task = _dispatch.build_leaf_task(run, calibrate_leaf).content.decode("utf-8")
+        assert SENTINEL_OPT_KNOB in cal_task
+        assert SENTINEL_HARD_CONSTRAINT in cal_task
+        _, cal_repo = _store.leaf_read_grants(run_dir, run, calibrate_leaf)
+        assert cal_repo is not None and cal_repo["commit"] == head
+
+        # root/review resolves to reviewer_factual_manifest with author narrative stripped.
+        assert _dispatch.resolve_leaf_projection(run, review_leaf).mode == _projections.PROJECTION_REVIEWER_FACTUAL
+        assert route_by_path["root/review"]["mode"] == "task-mcp"
+        run["host_check_receipts"] = _host_verified_checks(head)
+        rev_task = _dispatch.build_leaf_task(run, review_leaf).content.decode("utf-8")
+        _assert_reviewer_manifest_invariants(rev_task, expected_head=head)
+
+    # 2. Fail-closed rejection on EVERY weakening attempt against preset-locked leaf_projections.
+    for weak_proj, match in (
+        ({"root/propose": "default"}, "Cannot weaken preset-locked leaf projection for root/propose"),
+        ({"propose": "default"}, "Cannot weaken preset-locked leaf projection for root/propose"),
+        ({"root/propose": "lead_calibration"}, "Cannot weaken preset-locked leaf projection for root/propose"),
+        ({"propose": "lead_calibration"}, "Cannot weaken preset-locked leaf projection for root/propose"),
+        ({"root/propose": "reviewer_factual_manifest"}, "Cannot weaken preset-locked leaf projection for root/propose"),
+        ({"root/calibrate": "default"}, "Cannot weaken preset-locked leaf projection for root/calibrate"),
+        ({"root/review": "default"}, "Cannot weaken preset-locked leaf projection for root/review"),
+        ({"root/review": "lead_calibration"}, "Cannot weaken preset-locked leaf projection for root/review"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            engine.start_run(
+                state,
+                raw_config={
+                    "project": "demo",
+                    "workflow": "training-optimization-fork",
+                    "goal": "Reject weakening",
+                    "mode": "task-mcp",
+                    "inputs": {"extra": {"leaf_projections": weak_proj}},
+                },
+                options=engine.StartOptions(auto_advance=False),
+            )
+
+    # 3. Fail-closed rejection if caller tries to grant task-mcp or workspace-task-mcp to root/propose via node_overrides.
+    for bad_mode in ("task-mcp", "workspace-task-mcp"):
+        with pytest.raises(ValueError, match="Cannot grant mode .* to preset-locked blind leaf root/propose"):
+            engine.start_run(
+                state,
+                raw_config={
+                    "project": "demo",
+                    "workflow": "training-optimization-fork",
+                    "goal": "Reject mode escalation on blind proposer",
+                    "mode": "task-mcp",
+                    "routing": {"node_overrides": {"root/propose": {"mode": bad_mode}}},
+                },
+                options=engine.StartOptions(auto_advance=False),
+            )
+
+    # 4. Fail-closed rejection if caller tries to target root/propose via attachment_scopes audience.
+    for audience in (
+        "root/propose",
+        "propose",
+        "blind_problem_brief",
+        "experiment-planner",
+        ["root/calibrate", "root/propose"],
+    ):
+        with pytest.raises(ValueError, match="Cannot grant attachment scope .* to preset-locked blind leaf root/propose"):
+            engine.start_run(
+                state,
+                raw_config={
+                    "project": "demo",
+                    "workflow": "training-optimization-fork",
+                    "goal": "Reject attachment scope grant to blind proposer",
+                    "mode": "task-mcp",
+                    "inputs": {
+                        "extra": {
+                            "attachment_scopes": {"incumbent_log.txt": {"audience": audience}},
+                        },
+                    },
+                },
+                options=engine.StartOptions(auto_advance=False),
+            )
+
+    # 5. Tampering admission.preset_leaf_projections fails verify_preset_projection_binding; legacy pre-policy replay stays compatible.
+    checked_manifest = workflow_definitions.inspect_manifest(run_dir / "manifest")
+    manifest_root = checked_manifest["manifest"]["root"]
+    tampered_removed = {**run, "admission": {k: v for k, v in run["admission"].items() if k != "preset_leaf_projections"}}
+    with pytest.raises(ValueError, match="admission.preset_leaf_projections differs"):
+        _projections.verify_preset_projection_binding(tampered_removed, manifest_root)
+    tampered_weakened = {
+        **run,
+        "admission": {**run["admission"], "preset_leaf_projections": {**expected_preset_proj, "root/propose": "default"}},
+    }
+    with pytest.raises(ValueError, match="admission.preset_leaf_projections differs"):
+        _projections.verify_preset_projection_binding(tampered_weakened, manifest_root)
+
+    legacy_run = {k: v for k, v in run.items() if k != "projection_policy"}
+    assert _projections.effective_run_projection(legacy_run, propose_leaf).mode == _projections.PROJECTION_DEFAULT
+    assert _projections.is_blind_proposer_leaf(legacy_run["config"], "root/propose", run=legacy_run) is False
+    _projections.verify_preset_projection_binding(legacy_run, manifest_root)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Workspace loop native task-mcp requires Linux")
+def test_training_optimization_fork_native_e2e_three_layer_isolation_and_handoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Native E2E on bundled training-optimization-fork verifies propose/calibrate/review isolation, git refs, and handoff."""
+    state = State(tmp_path / "home")
+    repo = tmp_path / "repo"
+    incumbent_head = _init_git_repo(repo)
+    projects.create(state, "demo", repo)
+
+    incumbent_log = tmp_path / "incumbent_metrics.txt"
+    incumbent_log.write_text(f"step_time_ms=100.0 flags={SENTINEL_OPT_KNOB}\n", encoding="utf-8")
+    author_notes = tmp_path / "author_notes.md"
+    author_notes.write_text(f"{SENTINEL_AUTHOR_RATIONALE} confidence={SENTINEL_AUTHOR_CONFIDENCE}\n", encoding="utf-8")
+
+    captured: dict[str, dict[str, Any]] = {}
+
+    def stub_agy_cmd(self, request):
+        scope_path = Path(request.task_mcp["args"][-3]) if request.task_mcp else None
+        scope_text = scope_path.read_text(encoding="utf-8") if scope_path and scope_path.is_file() else ""
+        if request.role == "experiment-planner":
+            captured["propose"] = {
+                "prompt": request.prompt,
+                "mode": request.mode,
+                "task_mcp": request.task_mcp,
+                "cwd": Path(request.cwd).resolve(),
+                "scope_text": scope_text,
+            }
+            reply = {
+                "summary": "Clean-slate alternative: fuse projection + flash ring attention",
+                "artifacts": {
+                    "response": "BLIND_PARADIGM_ALTERNATIVE_FUSED_RING_ATTN",
+                },
+            }
+        elif request.role == "implementer":
+            captured["calibrate"] = {
+                "prompt": request.prompt,
+                "mode": request.mode,
+                "task_mcp": request.task_mcp,
+                "cwd": Path(request.cwd).resolve(),
+                "scope_text": scope_text,
+            }
+            # Simulate Lead Calibration: pre-launch declaration, matched-payload probe, commit, and immutable local git refs.
+            (repo / "model.py").write_text(
+                f"CONFIG = '{SENTINEL_OPT_KNOB}'\nVALUE = 2  # BLIND_PARADIGM_ALTERNATIVE_FUSED_RING_ATTN\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "model.py"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", f"{SENTINEL_AUTHOR_RATIONALE} calibrated fork"], cwd=repo, check=True)
+            alt_head = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True,
+            ).stdout.strip()
+            subprocess.run(["git", "update-ref", "refs/ergora/fork/e2e/incumbent", incumbent_head], cwd=repo, check=True)
+            subprocess.run(["git", "update-ref", "refs/ergora/fork/e2e/alternative", alt_head], cwd=repo, check=True)
+            reply = {
+                "summary": f"{SENTINEL_AUTHOR_RATIONALE} confidence={SENTINEL_AUTHOR_CONFIDENCE}",
+                "artifacts": {
+                    "response": (
+                        f"Pre-launch: min_post_warmup_samples=10, total_wall_cap_s=300. "
+                        f"Author rationale: {SENTINEL_AUTHOR_RATIONALE}. "
+                        f"incumbent={incumbent_head} alternative={alt_head}"
+                    )
+                },
+            }
+        else:
+            captured["review"] = {
+                "prompt": request.prompt,
+                "mode": request.mode,
+                "task_mcp": request.task_mcp,
+                "cwd": Path(request.cwd).resolve(),
+                "scope_text": scope_text,
+            }
+            reply = {
+                "summary": "Verified matched-payload fork calibration and immutable git refs factually.",
+                "decision": "approve",
+                "artifacts": {"response": "CLEAN: verified workspace/ws-*.md, pre-launch bounds, parity, and git refs."},
+            }
+
+        cid = f"conv-{request.role}"
+        init_ev: dict[str, Any] = {"event": "init", "conversation_id": cid, "init": {"cwd": str(request.cwd)}}
+        if request.mode == "task-mcp":
+            init_ev["init"]["agent"] = "ergora-task-mcp"
+        mcp_argv = [request.task_mcp["command"], *request.task_mcp["args"]] if request.task_mcp else []
+        req_uris: list[str] = []
+        if request.role == "reviewer" and request.task_mcp and scope_path is not None:
+            scope_doc = json.loads(scope_path.read_text(encoding="utf-8"))
+            req_uris = [
+                *(uri for uri in scope_doc["files"] if uri.startswith("operator-evidence/")),
+                *scope_doc.get("external_artifacts", ()),
+            ]
+        program = (
+            "import json, subprocess, sys; "
+            "mcp_argv, req_uris, cid, init_ev, reply = "
+            "json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3], json.loads(sys.argv[4]), json.loads(sys.argv[5]); "
+            "sys.stdin.read(); "
+            "print(json.dumps(init_ev), flush=True); "
+            "print(json.dumps({'event': 'step_update', 'conversation_id': cid, 'step_update': {'conversation_id': cid, 'step_type': 'user_input'}}), flush=True); "
+            "p = subprocess.Popen(mcp_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) if mcp_argv else None; "
+            "calls = ["
+            "{'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2025-03-26', 'capabilities': {}, 'clientInfo': {'name': 't', 'version': '1'}}},"
+            "{'jsonrpc': '2.0', 'method': 'notifications/initialized'},"
+            "{'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'},"
+            "]; "
+            "[(p.stdin.write(json.dumps(c) + '\\n'), p.stdin.flush(), ('id' in c and p.stdout.readline())) for c in calls] if p else None; "
+            "[("
+            "p.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': i + 3, 'method': 'tools/call', 'params': {'name': 'read', 'arguments': {'path': u}}}) + '\\n'), "
+            "p.stdin.flush(), "
+            "out := json.loads(p.stdout.readline())['result']['content'][0]['text'], "
+            "print(json.dumps({'event': 'step_update', 'conversation_id': cid, 'step_update': {'conversation_id': cid, 'step_type': 'tool', 'state': 'DONE', 'tool_name': 'mcp_ergora_task_read', 'tool_info': {'name': 'mcp_ergora_task_read', 'output': out}}}), flush=True)"
+            ") for i, u in enumerate(req_uris)] if p else None; "
+            "(p.stdin.close(), p.wait()) if p else None; "
+            "print(json.dumps({'event': 'result', 'conversation_id': cid, 'result': {'conversation_id': cid, 'status': 'SUCCESS', 'num_turns': 1, 'structured_output': reply}}), flush=True)"
+        )
+        return [
+            sys.executable, "-c", program,
+            json.dumps(mcp_argv), json.dumps(req_uris), cid, json.dumps(init_ev), json.dumps(reply),
+        ], "\n"
+
+    monkeypatch.setattr(AntigravityBackend, "command", stub_agy_cmd)
+    admitted = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo",
+            "workflow": "training-optimization-fork",
+            "workspace_dir": str(repo),
+            "goal": "Reduce training step time with parity",
+            "auto_accept": True,
+            "budget": {"max_rounds": 1},
+            "inputs": {
+                "task_text": f"Legacy launch uses {SENTINEL_OPT_KNOB}",
+                "context_files": ["model.py"],
+                "extra": {
+                    **_factual_extras("1" * 40),
+                    "problem_brief": {
+                        "hard_constraints": [SENTINEL_HARD_CONSTRAINT],
+                        "measured_target": "step_time_ms < 85.0",
+                        "relevant_physics_summary": "Memory-bandwidth bound attention backward at seq=4096.",
+                        "author_rationale": SENTINEL_AUTHOR_RATIONALE,
+                    },
+                },
+            },
+        },
+        options=engine.StartOptions(auto_advance=False, evidence_files=(incumbent_log, author_notes)),
+    )
+    completed = engine.advance_run(State(state.root), admitted["run_id"])
+    assert completed["status"] == "completed", completed.get("stop_reason")
+
+    round_end_head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert round_end_head != incumbent_head
+    assert set(captured) == {"propose", "calibrate", "review"}
+
+    # 1. Blind proposer: all 3 non-leakage layers proven on real native dispatch.
+    prop = captured["propose"]
+    assert prop["mode"] == "text-only"
+    assert prop["task_mcp"] is None
+    assert prop["scope_text"] == ""
+    assert prop["cwd"] != repo.resolve()
+    assert SENTINEL_OPT_KNOB not in prop["prompt"]
+    assert SENTINEL_AUTHOR_RATIONALE not in prop["prompt"]
+    assert "incumbent_metrics.txt" not in prop["prompt"]
+    assert "author_notes.md" not in prop["prompt"]
+    assert SENTINEL_HARD_CONSTRAINT in prop["prompt"]
+
+    # 2. Lead calibration: workspace-task-mcp + repo cwd + incumbent knob + blind peer proposal reference.
+    cal = captured["calibrate"]
+    assert cal["mode"] == "workspace-task-mcp"
+    assert cal["task_mcp"] is not None
+    assert cal["cwd"] == repo.resolve()
+    assert SENTINEL_OPT_KNOB in cal["prompt"]
+    assert "BLIND_PARADIGM_ALTERNATIVE_FUSED_RING_ATTN" in cal["prompt"]
+
+    # 3. Reviewer: factual manifest, stripped author rationale/commit subject, host workspace/ws-*.md verified.
+    rev = captured["review"]
+    assert rev["mode"] == "task-mcp"
+    assert rev["task_mcp"] is not None
+    assert SENTINEL_AUTHOR_RATIONALE not in rev["prompt"]
+    assert SENTINEL_AUTHOR_RATIONALE not in rev["scope_text"]
+    assert SENTINEL_AUTHOR_CONFIDENCE not in rev["prompt"]
+    assert "author_notes.md" not in rev["prompt"]
+    assert "author_notes.md" not in rev["scope_text"]
+    assert "narrative_stripped=true" in rev["prompt"]
+    manifest = _extract_json_after_heading(rev["prompt"], _projections.REVIEWER_MANIFEST_HEADING)
+    assert manifest["subject"]["candidate_digest"] == round_end_head
+    assert manifest["subject"]["workspace_captures"][0]["round_end_head"] == round_end_head
+
+    # Immutable local git refs retained and working tree clean.
+    assert subprocess.run(
+        ["git", "rev-parse", "refs/ergora/fork/e2e/incumbent"], cwd=repo, capture_output=True, text=True, check=True,
+    ).stdout.strip() == incumbent_head
+    assert subprocess.run(
+        ["git", "rev-parse", "refs/ergora/fork/e2e/alternative"], cwd=repo, capture_output=True, text=True, check=True,
+    ).stdout.strip() == round_end_head
+    assert subprocess.run(
+        ["git", "status", "--short"], cwd=repo, capture_output=True, text=True, check=True,
+    ).stdout.strip() == ""
+
+    # 4. Offline handoff export verifies the complete 3-leaf fork cleanly.
+    packet_path = tmp_path / "opt-fork-handoff"
+    exported = handoff.export_execution_handoff(
+        State(state.root), completed["run_id"], kind="development-work", output_dir=packet_path,
+    )
+    assert exported["handoff_sha256"] and Path(exported["exported_path"]).is_file()
+
+

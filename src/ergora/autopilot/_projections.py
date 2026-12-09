@@ -11,6 +11,7 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from ergora.autopilot import _workspace, benchmark
+from ergora.definitions import workflows as workflow_definitions
 
 PROJECTION_POLICY_V1 = "leaf-projection-v1"
 PROJECTION_DEFAULT = "default"
@@ -18,12 +19,14 @@ PROJECTION_REVIEWER_FACTUAL = "reviewer_factual_manifest"
 PROJECTION_BLIND_PROBLEM_BRIEF = "blind_problem_brief"
 PROJECTION_LEAD_CALIBRATION = "lead_calibration"
 
-PROJECTION_MODES = frozenset({
-    PROJECTION_DEFAULT,
-    PROJECTION_REVIEWER_FACTUAL,
-    PROJECTION_BLIND_PROBLEM_BRIEF,
-    PROJECTION_LEAD_CALIBRATION,
-})
+PROJECTION_MODES = workflow_definitions.LEAF_PROJECTION_MODES
+
+_PRESET_ALLOWED_OVERRIDES: dict[str, frozenset[str]] = {
+    PROJECTION_BLIND_PROBLEM_BRIEF: frozenset({PROJECTION_BLIND_PROBLEM_BRIEF}),
+    PROJECTION_REVIEWER_FACTUAL: frozenset({PROJECTION_REVIEWER_FACTUAL, PROJECTION_BLIND_PROBLEM_BRIEF}),
+    PROJECTION_LEAD_CALIBRATION: frozenset({PROJECTION_LEAD_CALIBRATION}),
+    PROJECTION_DEFAULT: PROJECTION_MODES,
+}
 
 REVIEWER_MANIFEST_HEADING = "Reviewer Factual Manifest (Host-Projected):"
 BLIND_BRIEF_HEADING = "Problem Brief (Host-Projected, Blind):"
@@ -520,24 +523,200 @@ def _validate_live_workspace_exclusions(
                 )
 
 
+def _validate_preset_projection_mapping(raw: Any, label: str) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{label} must be a mapping")
+    validated: dict[str, str] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(f"Invalid {label} key: {key!r}")
+        validated[key] = _extract_projection_mode_value(value, f"{label}[{key!r}]")
+    return validated
+
+
+def _catalog_preset_projections(config_or_run: dict[str, Any]) -> dict[str, str]:
+    workflow_meta = config_or_run.get("workflow")
+    preset_id: str | None = None
+    workflow_name = ""
+    if isinstance(workflow_meta, dict):
+        raw_id = workflow_meta.get("id")
+        raw_preset = workflow_meta.get("preset")
+        workflow_name = raw_id if isinstance(raw_id, str) else ""
+        preset_id = raw_preset if isinstance(raw_preset, str) else None
+    elif isinstance(workflow_meta, str):
+        workflow_name = workflow_meta
+    elif isinstance(config_or_run.get("config"), dict):
+        cfg_wf = config_or_run["config"].get("workflow")
+        if isinstance(cfg_wf, str):
+            workflow_name = cfg_wf
+    if not workflow_name and not preset_id:
+        return {}
+    found = workflow_definitions.preset_leaf_projections_for_workflow(workflow_name, preset_id=preset_id)
+    return dict(found) if found is not None else {}
+
+
+def preset_projection_map(config_or_run: dict[str, Any]) -> dict[str, str]:
+    """Return preset-locked leaf projections from frozen admission metadata or matching preset catalog."""
+    admission = config_or_run.get("admission")
+    if isinstance(admission, dict) and "preset_leaf_projections" in admission:
+        return _validate_preset_projection_mapping(
+            admission["preset_leaf_projections"], "admission.preset_leaf_projections",
+        )
+    return _catalog_preset_projections(config_or_run)
+
+
+def preset_projection_mode(
+    config_or_run: dict[str, Any],
+    leaf_path: str,
+    leaf: dict[str, Any] | None = None,
+) -> str | None:
+    """Resolve a preset-locked projection mode for one leaf, if any."""
+    preset_map = preset_projection_map(config_or_run)
+    if not preset_map:
+        return None
+    if leaf_path in preset_map:
+        return preset_map[leaf_path]
+    raw_short = leaf.get("short_path") if isinstance(leaf, dict) else None
+    short = raw_short if isinstance(raw_short, str) else leaf_path.removeprefix("root/")
+    return preset_map.get(short) if short != leaf_path else None
+
+
+def _merge_preset_and_explicit_mode(
+    leaf_path: str,
+    preset_mode: str | None,
+    explicit_mode: str | None,
+) -> str | None:
+    if preset_mode is None:
+        return explicit_mode
+    if explicit_mode is None:
+        return preset_mode
+    if explicit_mode not in _PRESET_ALLOWED_OVERRIDES[preset_mode]:
+        raise ValueError(
+            f"Cannot weaken preset-locked leaf projection for {leaf_path} from {preset_mode!r} to {explicit_mode!r}"
+        )
+    return explicit_mode
+
+
+def _leaf_has_blind_forbidden_permissions(leaf: dict[str, Any]) -> bool:
+    if "permissions" not in leaf:
+        return False
+    perms = leaf["permissions"]
+    if not isinstance(perms, dict):
+        return True
+    for access in ("read", "write"):
+        scopes = perms.get(access)
+        if isinstance(scopes, list) and any(
+            isinstance(item, str) and (item == "workspace" or item.startswith("workspace/"))
+            for item in scopes
+        ):
+            return True
+    return bool(perms.get("shell")) or bool(perms.get("network"))
+
+
+def _scope_targets_blind_leaf(rule: dict[str, Any], identities: set[str]) -> bool:
+    audience = rule.get("audience")
+    if isinstance(audience, str):
+        return audience in identities
+    if isinstance(audience, list):
+        return any(isinstance(item, str) and item in identities for item in audience)
+    return False
+
+
+def _validate_preset_blind_leaf(
+    config: dict[str, Any],
+    extra: dict[str, Any],
+    leaf: dict[str, Any],
+    unique_role: bool = False,
+) -> None:
+    path = leaf["path"]
+    overrides = (config.get("routing") or {}).get("node_overrides")
+    if isinstance(overrides, dict) and isinstance(overrides.get(path), dict):
+        override_mode = overrides[path].get("mode")
+        if override_mode is not None and override_mode != "text-only":
+            raise ValueError(
+                f"Cannot grant mode {override_mode!r} to preset-locked blind leaf {path}; only 'text-only' is permitted"
+            )
+    if _leaf_has_blind_forbidden_permissions(leaf):
+        raise ValueError(f"Preset-locked blind leaf {path} cannot declare workspace, shell, or network permissions")
+    scopes = extra.get("attachment_scopes")
+    if isinstance(scopes, dict):
+        raw_short = leaf.get("short_path")
+        short = raw_short if isinstance(raw_short, str) and raw_short else path.removeprefix("root/")
+        identities = {path, short, PROJECTION_BLIND_PROBLEM_BRIEF}
+        if unique_role and isinstance(leaf.get("role"), str):
+            identities.add(leaf["role"])
+        for raw_key, rule in scopes.items():
+            if isinstance(rule, dict) and _scope_targets_blind_leaf(rule, identities):
+                raise ValueError(f"Cannot grant attachment scope {raw_key!r} to preset-locked blind leaf {path}")
+
+
+def _validate_preset_locked_projections(
+    run: dict[str, Any],
+    leaves: list[dict[str, Any]],
+    extra: dict[str, Any],
+) -> None:
+    preset_map = preset_projection_map(run)
+    if not preset_map:
+        return
+    by_path = {leaf["path"]: leaf for leaf in leaves}
+    raw_cfg = run.get("config")
+    config: dict[str, Any] = raw_cfg if isinstance(raw_cfg, dict) else {}
+    for path, locked_mode in preset_map.items():
+        leaf = by_path.get(path)
+        if leaf is None:
+            raise ValueError(f"Preset leaf_projections targets unknown leaf: {path!r}")
+        if locked_mode == PROJECTION_BLIND_PROBLEM_BRIEF:
+            role = leaf.get("role")
+            unique_role = isinstance(role, str) and not any(
+                other.get("role") == role and preset_map.get(other["path"]) != PROJECTION_BLIND_PROBLEM_BRIEF
+                for other in leaves
+            )
+            _validate_preset_blind_leaf(config, extra, leaf, unique_role=unique_role)
+
+
+def verify_preset_projection_binding(
+    run: dict[str, Any],
+    manifest_root: dict[str, Any] | None,
+) -> None:
+    """Fail closed if a run's admission.preset_leaf_projections diverges from its frozen preset root."""
+    if not has_projection_policy(run) or not isinstance(manifest_root, dict):
+        return
+    expected = workflow_definitions.preset_leaf_projections_for_root(manifest_root)
+    if expected is None:
+        return
+    admission = run.get("admission")
+    recorded = admission.get("preset_leaf_projections") if isinstance(admission, dict) else None
+    if recorded != expected:
+        raise ValueError("Autopilot run admission.preset_leaf_projections differs from the frozen preset workflow root")
+
+
+def _validate_declared_leaf_projection_keys(
+    extra: dict[str, Any],
+    leaves: list[dict[str, Any]],
+) -> None:
+    if "leaf_projections" not in extra or extra["leaf_projections"] is None:
+        return
+    raw_map = extra["leaf_projections"]
+    if not isinstance(raw_map, dict):
+        raise ValueError("inputs.extra.leaf_projections must be a mapping")
+    eligible_keys, capability_keys = _leaf_identity_keys(leaves)
+    for key, value in raw_map.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(f"Invalid leaf_projections key: {key!r}")
+        _extract_projection_mode_value(value, key)
+        if key in capability_keys:
+            raise ValueError(f"leaf_projections cannot target capability leaf: {key!r}")
+        if key not in eligible_keys:
+            raise ValueError(f"leaf_projections targets unknown leaf: {key!r}")
+
+
 def validate_run_projections(run: dict[str, Any]) -> dict[str, str]:
     """Eagerly validate declared leaf_projections, attachment policies, and per-leaf floors at run admission."""
     extra = _extract_policy_extra(run)
     _validate_attachment_policy(extra)
     leaves = [leaf for leaf in run.get("leaves", ()) if isinstance(leaf, dict) and isinstance(leaf.get("path"), str)]
-    if "leaf_projections" in extra and extra["leaf_projections"] is not None:
-        raw_map = extra["leaf_projections"]
-        if not isinstance(raw_map, dict):
-            raise ValueError("inputs.extra.leaf_projections must be a mapping")
-        eligible_keys, capability_keys = _leaf_identity_keys(leaves)
-        for key, value in raw_map.items():
-            if not isinstance(key, str) or not key.strip():
-                raise ValueError(f"Invalid leaf_projections key: {key!r}")
-            _extract_projection_mode_value(value, key)
-            if key in capability_keys:
-                raise ValueError(f"leaf_projections cannot target capability leaf: {key!r}")
-            if key not in eligible_keys:
-                raise ValueError(f"leaf_projections targets unknown leaf: {key!r}")
+    _validate_declared_leaf_projection_keys(extra, leaves)
+    _validate_preset_locked_projections(run, leaves, extra)
     resolved = {leaf["path"]: resolve_leaf_projection(run, leaf) for leaf in leaves}
     loop_cfg = (run.get("config") or {}).get("loop", {})
     if isinstance(loop_cfg, dict) and "benchmark" in loop_cfg:
@@ -611,6 +790,19 @@ def validate_workflow_context_resources(
             _check_leaf_context_resources(run, leaf, inst, projection)
 
 
+def validate_manifest_projections(
+    run: dict[str, Any],
+    composition: dict[str, Any] | None,
+    manifest_root: dict[str, Any] | None = None,
+) -> None:
+    """Validate preset projection binding, run-level projection rules, and workflow context resources together."""
+    if not has_projection_policy(run):
+        return
+    verify_preset_projection_binding(run, manifest_root)
+    validate_run_projections(run)
+    validate_workflow_context_resources(run, composition)
+
+
 validate_blind_workflow_resources = validate_workflow_context_resources
 
 
@@ -631,7 +823,9 @@ def is_blind_proposer_leaf(
     if run is not None and not has_projection_policy(run):
         return False
     source = run if run is not None else config_or_run
-    return declared_projection_mode(source, leaf_path) == PROJECTION_BLIND_PROBLEM_BRIEF
+    preset_mode = preset_projection_mode(source, leaf_path)
+    explicit_mode = declared_projection_mode(source, leaf_path)
+    return _merge_preset_and_explicit_mode(leaf_path, preset_mode, explicit_mode) == PROJECTION_BLIND_PROBLEM_BRIEF
 
 
 def _is_workspace_mode_leaf(run: dict[str, Any], path: str) -> bool:
@@ -715,28 +909,15 @@ def _is_locked_reviewer_leaf(run: dict[str, Any], leaf: dict[str, Any]) -> bool:
     )
 
 
-def resolve_leaf_projection(run: dict[str, Any], leaf: dict[str, Any]) -> LeafProjection:
-    """Determine the host-enforced input projection policy for one leaf."""
-    if "capability" in leaf:
-        return _DEFAULT_PROJECTION
-    explicit = declared_projection_mode(run, leaf["path"], leaf)
+def _check_projection_compatibility(
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    projection: LeafProjection,
+) -> None:
     coverage_kind = ((run.get("admission") or {}).get("coverage") or {}).get("kind")
     loop_cfg = (run.get("config") or {}).get("loop", {})
-    if _is_locked_reviewer_leaf(run, leaf):
-        if explicit is not None:
-            if explicit not in (PROJECTION_REVIEWER_FACTUAL, PROJECTION_BLIND_PROBLEM_BRIEF):
-                raise ValueError(
-                    f"Cannot downgrade locked reviewer leaf {leaf['path']} to projection {explicit!r}"
-                )
-            projection = _PROJECTION_BY_MODE[explicit]
-        else:
-            projection = _REVIEWER_PROJECTION
-    elif explicit is not None:
-        projection = _PROJECTION_BY_MODE[explicit]
-    else:
-        projection = _DEFAULT_PROJECTION
     if projection.mode == PROJECTION_BLIND_PROBLEM_BRIEF and (
-        coverage_kind == "workspace-loop" or _has_workspace_upstream(run, leaf)
+        coverage_kind == "workspace-loop" or _has_workspace_upstream(run, leaf) or is_workspace_producer_leaf(run, leaf)
     ):
         raise ValueError(
             f"Projection mode 'blind_problem_brief' is incompatible with workspace-loop leaf {leaf['path']}"
@@ -748,6 +929,29 @@ def resolve_leaf_projection(run: dict[str, Any], leaf: dict[str, Any]) -> LeafPr
         raise ValueError(
             f"Projection mode {projection.mode!r} is incompatible with benchmark loop leaf {leaf['path']}"
         )
+
+
+def resolve_leaf_projection(run: dict[str, Any], leaf: dict[str, Any]) -> LeafProjection:
+    """Determine the host-enforced input projection policy for one leaf."""
+    if "capability" in leaf:
+        return _DEFAULT_PROJECTION
+    preset_mode = preset_projection_mode(run, leaf["path"], leaf)
+    explicit = declared_projection_mode(run, leaf["path"], leaf)
+    effective_declared = _merge_preset_and_explicit_mode(leaf["path"], preset_mode, explicit)
+    if _is_locked_reviewer_leaf(run, leaf):
+        if effective_declared is not None:
+            if effective_declared not in (PROJECTION_REVIEWER_FACTUAL, PROJECTION_BLIND_PROBLEM_BRIEF):
+                raise ValueError(
+                    f"Cannot downgrade locked reviewer leaf {leaf['path']} to projection {effective_declared!r}"
+                )
+            projection = _PROJECTION_BY_MODE[effective_declared]
+        else:
+            projection = _REVIEWER_PROJECTION
+    elif effective_declared is not None:
+        projection = _PROJECTION_BY_MODE[effective_declared]
+    else:
+        projection = _DEFAULT_PROJECTION
+    _check_projection_compatibility(run, leaf, projection)
     return projection
 
 

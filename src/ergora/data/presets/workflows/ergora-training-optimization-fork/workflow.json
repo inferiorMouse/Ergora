@@ -1,0 +1,153 @@
+{
+  "schema_version": 1,
+  "id": "ergora-training-optimization-fork",
+  "version": "1.0.0",
+  "description": "Opt-in 1-round blind optimization fork pairing a tool-less blind proposer with a single-writer lead calibration executor and an independent read-only measurement reviewer.",
+  "resources": [
+    {
+      "id": "ergora-training-optimization-fork-instructions",
+      "kind": "instructions",
+      "path": "instructions.md",
+      "sha256": "2af832a4319ac559d286cda125d39c70c6428a806b606e355e65c9f2ce73e36d"
+    },
+    {
+      "id": "ergora-optimization-fork-skill",
+      "kind": "skill",
+      "path": "skills/ergora-optimization-fork",
+      "digest": "996430a5fdfc8210252040a90aea85e6dad1f5253c2ac06b4ab020d8f676736d"
+    }
+  ],
+  "permissions": {
+    "read": [
+      "workspace",
+      "definitions"
+    ],
+    "write": [
+      "workspace"
+    ],
+    "shell": true,
+    "network": []
+  },
+  "limits": {
+    "depth": 4,
+    "instances": 16,
+    "concurrency": 1,
+    "material_bytes": 262144
+  },
+  "inputs": [
+    "task"
+  ],
+  "outputs": {
+    "propose": {
+      "node": "propose",
+      "output": "result"
+    },
+    "calibrate": {
+      "node": "calibrate",
+      "output": "result"
+    },
+    "result": {
+      "node": "review",
+      "output": "result"
+    }
+  },
+  "nodes": [
+    {
+      "id": "propose",
+      "ref": {
+        "kind": "agent",
+        "id": "ergora-blind-optimization-proposer",
+        "version": "1.0.0",
+        "digest": "b10d4b2a0c9932bbd60e7acafdbd809ac62912fcd1086f4775883adc15d2b987"
+      },
+      "role": "experiment-planner",
+      "depends_on": [],
+      "inputs": {
+        "task": {
+          "input": "task"
+        }
+      },
+      "permissions": {
+        "read": [
+          "definitions"
+        ],
+        "write": [],
+        "shell": false,
+        "network": []
+      }
+    },
+    {
+      "id": "calibrate",
+      "ref": {
+        "kind": "agent",
+        "id": "ergora-optimization-executor",
+        "version": "1.0.1",
+        "digest": "5b9b5b76bc4545d4ca7927e71e5b1ff3ec76c00814c5f6664da6834ce4cbb4c3"
+      },
+      "role": "implementer",
+      "depends_on": [
+        "propose"
+      ],
+      "inputs": {
+        "task": {
+          "fields": {
+            "task": {
+              "input": "task"
+            },
+            "propose": {
+              "node": "propose",
+              "output": "result"
+            }
+          }
+        }
+      },
+      "permissions": {
+        "read": [
+          "workspace",
+          "definitions"
+        ],
+        "write": [
+          "workspace"
+        ],
+        "shell": true,
+        "network": []
+      }
+    },
+    {
+      "id": "review",
+      "ref": {
+        "kind": "agent",
+        "id": "ergora-measurement-reviewer",
+        "version": "2.0.11",
+        "digest": "72c52306ab0addb256ecc8121193e3bf01c15807312e462486989c3d864f786a"
+      },
+      "role": "reviewer",
+      "depends_on": [
+        "calibrate"
+      ],
+      "inputs": {
+        "task": {
+          "fields": {
+            "task": {
+              "input": "task"
+            },
+            "calibrate": {
+              "node": "calibrate",
+              "output": "result"
+            }
+          }
+        }
+      },
+      "permissions": {
+        "read": [
+          "workspace",
+          "definitions"
+        ],
+        "write": [],
+        "shell": false,
+        "network": []
+      },
+      "review_requirement": "required"
+    }
+  ]
+}

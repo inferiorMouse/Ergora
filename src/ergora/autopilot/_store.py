@@ -2506,7 +2506,24 @@ def verify_admitted_agent_membership(
     pins = read_admitted_leaf_bindings(run_dir, run)
     if pins is None:
         return
-    agent_paths = {leaf["path"] for leaf in leaves if "capability" not in leaf}
+    raw_cfg = run.get("config")
+    config: dict[str, Any] = raw_cfg if isinstance(raw_cfg, dict) else {}
+    overrides = (config.get("routing") or {}).get("node_overrides")
+    mode_paths = (
+        {path for path, fields in overrides.items() if isinstance(fields, dict) and "mode" in fields}
+        if isinstance(overrides, dict)
+        else set()
+    )
+    agent_paths = {
+        leaf["path"]
+        for leaf in leaves
+        if "capability" not in leaf
+        and (
+            leaf.get("readonly_safe", True)
+            or _workspace.workspace_authorized(config, leaf)
+            or leaf["path"] in mode_paths
+        )
+    }
     expected = set(pins)
     if (complete and agent_paths != expected) or (not complete and not agent_paths <= expected):
         raise ValueError(
