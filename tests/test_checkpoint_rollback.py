@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -24,6 +26,7 @@ from ergora.configuration import projects
 from ergora.definitions import workflows as workflow_definitions
 from ergora.interfaces.cli import main as cli_main
 from ergora.interfaces.cli import parser as build_parser
+from ergora.storage import git as storage_git
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256
 from ergora.storage.state import State
 
@@ -1102,7 +1105,7 @@ def test_rollback_blocks_core_worktree_bare_sparse_and_config_worktree(
     orig_config = git_config.read_text(encoding="utf-8")
 
     # 1. core.worktree in .git/config -> refused, victim untouched, no abandoned ref.
-    git_config.write_text(orig_config + f"\n[core]\n\tworktree = {victim}\n", encoding="utf-8")
+    git_config.write_text(orig_config + f"\n[core]\n\tworktree = {victim.as_posix()}\n", encoding="utf-8")
     with pytest.raises(ValueError, match="core\\.worktree"):
         engine.decide_run(
             state, run_id, "rollback",
@@ -1114,7 +1117,7 @@ def test_rollback_blocks_core_worktree_bare_sparse_and_config_worktree(
     # 2. core.worktree via extensions.worktreeConfig=true + .git/config.worktree -> refused, victim untouched.
     git_config.write_text(orig_config + "\n[extensions]\n\tworktreeConfig = true\n", encoding="utf-8")
     wt_cfg = repo / ".git" / "config.worktree"
-    wt_cfg.write_text(f"[core]\n\tworktree = {victim}\n", encoding="utf-8")
+    wt_cfg.write_text(f"[core]\n\tworktree = {victim.as_posix()}\n", encoding="utf-8")
     with pytest.raises(ValueError, match="core\\.worktree"):
         engine.decide_run(
             state, run_id, "rollback",
@@ -1165,7 +1168,7 @@ def test_rollback_blocks_forged_gitfile_and_allows_genuine_linked_worktree(
     victim_head = _init_git_repo(victim)
     forged_ws = tmp_path / "forged_ws"
     forged_ws.mkdir()
-    (forged_ws / ".git").write_text(f"gitdir: {victim / '.git'}\n", encoding="utf-8")
+    (forged_ws / ".git").write_text(f"gitdir: {(victim / '.git').as_posix()}\n", encoding="utf-8")
     with pytest.raises(ValueError, match="Missing required gitdir backlink|forged \\.git file"):
         _workspace.rollback_workspace_to_commit(
             forged_ws,
@@ -1182,7 +1185,7 @@ def test_rollback_blocks_forged_gitfile_and_allows_genuine_linked_worktree(
     # 2. Primary .git directory with unexpected commondir redirect -> refused.
     primary = tmp_path / "primary_repo"
     primary_head = _init_git_repo(primary)
-    (primary / ".git" / "commondir").write_text(str(victim / ".git") + "\n", encoding="utf-8")
+    (primary / ".git" / "commondir").write_text((victim / ".git").as_posix() + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="unexpected commondir redirect"):
         _workspace.rollback_workspace_to_commit(
             primary,
@@ -1657,18 +1660,36 @@ def test_rollback_mid_crash_ref_idempotency_and_options_git_status_ok_parity(
     run_id = run["run_id"]
     did = run["pending_decision"]["decision_id"]
 
-    # P2-3: _snapshot_has_rollback_head requires git_status_ok is True.
+    # P2-3: _snapshot_has_rollback_head requires git_status_ok is True on the latest round group.
     fake_snap = {
+        "round": 1,
         "node_states": {
             "root/execute": {
                 "status": "completed",
+                "completed_round": 1,
                 "workspace_receipt": {"git_status_ok": False, "round_end_head": heads["r1"]},
             }
-        }
+        },
     }
     assert _checkpoints._snapshot_has_rollback_head(fake_snap, ["root/execute"]) is False
     fake_snap["node_states"]["root/execute"]["workspace_receipt"]["git_status_ok"] = True
     assert _checkpoints._snapshot_has_rollback_head(fake_snap, ["root/execute"]) is True
+    multi_snap = {
+        "round": 1,
+        "node_states": {
+            "root/ws-a": {
+                "status": "completed",
+                "completed_round": 1,
+                "workspace_receipt": {"git_status_ok": True, "round_end_head": heads["r1"]},
+            },
+            "root/ws-b": {
+                "status": "completed",
+                "completed_round": 1,
+                "workspace_receipt": {"git_status_ok": False, "round_end_head": heads["r2"]},
+            },
+        },
+    }
+    assert _checkpoints._snapshot_has_rollback_head(multi_snap, ["root/ws-a", "root/ws-b"]) is False
 
     # P2-2: Simulate mid-rollback crash where primary abandoned ref already exists pointing to exact tip_sha (heads["r2"]).
     primary_ref = f"refs/ergora/abandoned/{run_id}/r2"
@@ -1723,6 +1744,437 @@ def test_rollback_mid_crash_ref_idempotency_and_options_git_status_ok_parity(
     assert "loop_feedback" not in rolled_p
     assert "committed_loop_round" not in rolled_p
     assert "loop_feedback" not in rolled_p["round_history"][-1]
+
+
+def test_rollback_blocks_filter_equals_rce_and_offline_git_neutralizes_via_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 P0-1: filter.<sub-with-=>.smudge is neutralized via GIT_CONFIG_COUNT and rejected fail-closed by rollback."""
+    state, repo, run, heads, _ = _run_two_rounds_to_acceptance(tmp_path / "rce_case", monkeypatch)
+    run_id = run["run_id"]
+    did = run["pending_decision"]["decision_id"]
+
+    marker = tmp_path / "smudge-rce-marker"
+    helper = tmp_path / "smudge_helper.py"
+    helper.write_text(
+        f"import pathlib, sys\npathlib.Path({str(marker)!r}).write_text('pwned')\nsys.stdout.write(sys.stdin.read())\n",
+        encoding="utf-8",
+    )
+    py_exe = shlex.quote(Path(sys.executable).as_posix())
+    cmd_str = f"{py_exe} {shlex.quote(helper.as_posix())}"
+
+    git_config = repo / ".git" / "config"
+    orig_config = git_config.read_text(encoding="utf-8")
+    git_config.write_text(
+        orig_config + f'\n[filter "a=b"]\n\tsmudge = {cmd_str}\n',
+        encoding="utf-8",
+    )
+    info_attrs = repo / ".git" / "info" / "attributes"
+    info_attrs.parent.mkdir(parents=True, exist_ok=True)
+    info_attrs.write_text("* filter=a=b\n", encoding="utf-8")
+
+    # 1. offline_git_command delivers filter.a=b.smudge via GIT_CONFIG_KEY_i / GIT_CONFIG_VALUE_i and does NOT execute it!
+    cmd, env = storage_git.offline_git_command(repo, "reset", "--hard", heads["r1"])
+    count = int(env.get("GIT_CONFIG_COUNT", "0"))
+    env_pairs = {env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"] for i in range(count)}
+    assert env_pairs.get("filter.a=b.smudge") == ""
+    assert "-c" in cmd and "core.protectNTFS=true" in cmd and "core.protectHFS=true" in cmd
+    res = subprocess.run(cmd, env=env, capture_output=True, check=False)
+    assert res.returncode == 0
+    assert not marker.exists()
+    # Restore HEAD to r2 cleanly for rollback gate check.
+    cmd2, env2 = storage_git.offline_git_command(repo, "reset", "--hard", heads["r2"])
+    assert subprocess.run(cmd2, env=env2, capture_output=True, check=False).returncode == 0
+    assert not marker.exists()
+
+    # 2. Rollback fails closed on repo-configured filter.*.(smudge|clean|process) without running the hook or creating refs.
+    with pytest.raises(ValueError, match="defines Git filter"):
+        engine.decide_run(
+            state, run_id, "rollback",
+            engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+        )
+    assert not marker.exists()
+    assert _git_output(repo, "rev-parse", "HEAD") == heads["r2"]
+    assert _git_output(repo, "for-each-ref", "refs/ergora/abandoned") == ""
+
+
+def test_rollback_blocks_self_crafted_evil_wt_and_symlinked_refs_under_detached_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 P0-2: Self-crafted .evil_wt inside workspace, intermediate link gitdir, and symlinked refs under detached HEAD all fail closed."""
+    _mock_supported_task_mcp_preflight(monkeypatch)
+    victim = tmp_path / "victim_repo"
+    victim_head = _init_git_repo(victim)
+    victim_branch = _git_output(victim, "symbolic-ref", "HEAD")
+
+    # 1. Forged .git -> .evil_wt with bidirectional gitdir backlink + commondir -> victim/.git!
+    attacker_ws = tmp_path / "attacker_ws"
+    attacker_ws.mkdir()
+    evil_wt = attacker_ws / ".evil_wt"
+    evil_wt.mkdir()
+    (attacker_ws / ".git").write_text("gitdir: .evil_wt\n", encoding="utf-8")
+    (evil_wt / "gitdir").write_text((attacker_ws / ".git").as_posix() + "\n", encoding="utf-8")
+    (evil_wt / "commondir").write_text((victim / ".git").as_posix() + "\n", encoding="utf-8")
+    (evil_wt / "HEAD").write_text(f"ref: {victim_branch}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="outside common git worktrees directory"):
+        _workspace.rollback_workspace_to_commit(
+            attacker_ws,
+            _workspace.WorkspaceRollbackRequest(
+                target_head=victim_head,
+                run_id="a" * 16,
+                from_round=2,
+                decision_id="b" * 16,
+            ),
+        )
+    assert _git_output(victim, "rev-parse", "HEAD") == victim_head
+    assert _git_output(victim, "for-each-ref", "refs/ergora/abandoned") == ""
+
+    # 2. POSIX: intermediate symlink in gitdir target AND symlinked .git/refs/ergora under detached HEAD both fail closed!
+    if os.name == "posix":
+        # 2a. Intermediate symlink directory along gitfile gitdir path
+        main_repo = tmp_path / "sym_main"
+        main_head = _init_git_repo(main_repo)
+        linked = tmp_path / "sym_linked"
+        subprocess.run(["git", "worktree", "add", "-q", "-b", "wt-sym", str(linked)], cwd=main_repo, check=True)
+        real_wt_admin = Path((linked / ".git").read_text(encoding="utf-8").split(":", 1)[1].strip())
+        # Verify linked worktree _resolve_head_pure_python ignores rogue real_git_dir/refs/heads/*
+        rogue_ref = real_wt_admin / "refs" / "heads" / "wt-sym"
+        rogue_ref.parent.mkdir(parents=True, exist_ok=True)
+        rogue_ref.write_text("0" * 40 + "\n", encoding="utf-8")
+        assert storage_git._resolve_head_pure_python(real_wt_admin, (main_repo / ".git").resolve()) == main_head
+        rogue_ref.unlink()
+
+        mid_link = tmp_path / "mid_link"
+        mid_link.symlink_to(real_wt_admin.parent)
+        (linked / ".git").write_text(f"gitdir: {(mid_link / real_wt_admin.name).as_posix()}\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="Refusing link component"):
+            storage_git.verify_worktree_git_dirs(linked)
+
+        # 2b. Detached HEAD + symlinked .git/refs/ergora escaping outside .git
+        state, repo, run, heads, _ = _run_two_rounds_to_acceptance(tmp_path / "det_case", monkeypatch)
+        subprocess.run(["git", "checkout", "-q", "--detach", heads["r2"]], cwd=repo, check=True)
+        outside = tmp_path / "outside_refs"
+        outside.mkdir()
+        (repo / ".git" / "refs" / "ergora").symlink_to(outside)
+        with pytest.raises(ValueError, match="Refusing link inside Git ref path"):
+            engine.decide_run(
+                state,
+                run["run_id"],
+                "rollback",
+                engine.DecisionOptions(
+                    to_round=1,
+                    expected_decision_id=run["pending_decision"]["decision_id"],
+                    auto_advance=False,
+                ),
+            )
+        assert list(outside.iterdir()) == []
+        assert _git_output(repo, "rev-parse", "HEAD") == heads["r2"]
+
+
+def test_rollback_fast_ignored_dir_scan_and_nested_git_repo_collision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 P1-1: Large non-colliding ignored dirs skip deep scan; colliding ignored dirs and nested git repos fail closed."""
+    _mock_supported_task_mcp_preflight(monkeypatch)
+    state = State(tmp_path / "ign_state")
+    repo = tmp_path / "ign_repo"
+    _init_git_repo(repo)
+    projects.create(state, "demo", repo)
+
+    def runner(req: dict[str, Any]) -> dict[str, Any]:
+        round_num = int(req["round"])
+        if req["leaf"]["path"] == "root/execute":
+            if round_num == 1:
+                (repo / "model.py").write_text("VALUE = 10\n", encoding="utf-8")
+                (repo / "sub").mkdir(exist_ok=True)
+                (repo / "sub" / "file.txt").write_text("tracked-in-r1\n", encoding="utf-8")
+                (repo / "build").mkdir(exist_ok=True)
+                (repo / "build" / "out.txt").write_text("build-r1\n", encoding="utf-8")
+                subprocess.run(["git", "add", "model.py", "sub/file.txt", "build/out.txt"], cwd=repo, check=True)
+                subprocess.run(["git", "commit", "-qm", "r1 tracked sub and build"], cwd=repo, check=True)
+            else:
+                (repo / "model.py").write_text("VALUE = 20\n", encoding="utf-8")
+                subprocess.run(["git", "rm", "-rq", "sub", "build"], cwd=repo, check=True)
+                (repo / ".gitignore").write_text(".venv-fake/\nsub/\nbuild/\n", encoding="utf-8")
+                subprocess.run(["git", "add", "model.py", ".gitignore"], cwd=repo, check=True)
+                subprocess.run(["git", "commit", "-qm", "r2 ignores sub build venv"], cwd=repo, check=True)
+            return {"status": "succeeded", "summary": f"r{round_num}", "response": f"r{round_num}"}
+        verdict = "request-changes" if round_num == 1 else "approve"
+        return {"status": "succeeded", "summary": verdict, "verdict": verdict, "response": verdict}
+
+    run = engine.start_run(
+        state,
+        raw_config={
+            "schema_version": 1,
+            "project": "demo",
+            "workflow": "training-optimization-loop",
+            "goal": "Fast ignored directory and nested repo collision check",
+            "workspace_dir": str(repo),
+            "auto_accept": False,
+            "budget": {"max_rounds": 4, "wall_seconds": 3600},
+        },
+        options=engine.StartOptions(leaf_runner=runner),
+    )
+    run_id = run["run_id"]
+    did = run["pending_decision"]["decision_id"]
+    r1_head = run["round_history"][0]["node_states"]["root/execute"]["workspace_receipt"]["round_end_head"]
+
+    # Populate large non-colliding ignored directory (.venv-fake/ with 2500 files).
+    venv_fake = repo / ".venv-fake"
+    for bucket in range(25):
+        bdir = venv_fake / f"pkg_{bucket}"
+        bdir.mkdir(parents=True)
+        for idx in range(100):
+            (bdir / f"mod_{idx}.py").write_text("x = 1\n", encoding="utf-8")
+
+    # 1. Ignored nested Git repository sub/ colliding with tracked sub/file.txt in target_head -> refused!
+    nested = repo / "sub"
+    _init_git_repo(nested)
+    with pytest.raises(ValueError, match="ignored untracked file.*would be overwritten"):
+        engine.decide_run(
+            state, run_id, "rollback",
+            engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+        )
+    assert (nested / ".git").exists()
+    shutil.rmtree(nested)
+
+    # 2. Ignored directory build/ containing a file colliding with build/out.txt in target_head -> refused!
+    (repo / "build").mkdir()
+    (repo / "build" / "out.txt").write_text("precious-build-artifact\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="ignored untracked file.*would be overwritten"):
+        engine.decide_run(
+            state, run_id, "rollback",
+            engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+        )
+    assert (repo / "build" / "out.txt").read_text(encoding="utf-8") == "precious-build-artifact\n"
+    shutil.rmtree(repo / "build")
+
+    # 3. With only the 2500-file non-colliding .venv-fake/ present, rollback succeeds quickly and preserves .venv-fake!
+    t0 = time.monotonic()
+    rolled = engine.decide_run(
+        state, run_id, "rollback",
+        engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 10.0
+    assert rolled["round"] == 3
+    assert _git_output(repo, "rev-parse", "HEAD") == r1_head
+    assert (venv_fake / "pkg_24" / "mod_99.py").exists()
+
+
+def test_rollback_crash_point_b_recovery_via_intent_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 P1-2: Crash after git reset --hard before state.json save recovers exact abandoned_ref/abandoned_head idempotently."""
+    state, repo, run, heads, _ = _run_two_rounds_to_acceptance(tmp_path / "crash_b_case", monkeypatch)
+    run_id = run["run_id"]
+    did = run["pending_decision"]["decision_id"]
+    run_dir = _store.run_dir(state, run_id)
+    primary_ref = f"refs/ergora/abandoned/{run_id}/r2"
+    intent_file = _workspace.rollback_intent_path(run_dir, did)
+
+    # 1. Inject crash right at save_run_state (AFTER update-ref and git reset --hard succeeded!).
+    with monkeypatch.context() as mp:
+        def _crash_save(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            raise RuntimeError("simulated crash after git reset --hard")
+
+        mp.setattr(_store, "save_run_state", _crash_save)
+        with pytest.raises(RuntimeError, match="simulated crash after git reset --hard"):
+            engine.decide_run(
+                state, run_id, "rollback",
+                engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+            )
+
+    # Verify Crash Point B on disk: workspace already at r1, primary_ref -> r2, intent persisted, state.json still at r2.
+    assert _git_output(repo, "rev-parse", "HEAD") == heads["r1"]
+    assert _git_output(repo, "rev-parse", "--verify", f"{primary_ref}^{{commit}}") == heads["r2"]
+    assert intent_file.exists()
+    _, still_pending = _store.load_run_state(state, run_id)
+    assert still_pending["round"] == 2
+    assert still_pending["pending_decision"]["decision_id"] == did
+
+    # 2. Retrying with a conflicting --to-round target MUST fail closed!
+    with pytest.raises(ValueError, match="conflicts with requested target"):
+        engine.decide_run(
+            state, run_id, "rollback",
+            engine.DecisionOptions(to_round=2, expected_decision_id=did, auto_advance=False),
+        )
+
+    # 3. Retrying with the exact same decision_id & --to-round=1 recovers cleanly WITHOUT fabricating any bogus ref!
+    recovered = engine.decide_run(
+        state, run_id, "rollback",
+        engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+    )
+    assert recovered["round"] == 3
+    rec = recovered["rollback_history"][-1]
+    assert rec["abandoned_ref"] == primary_ref
+    assert rec["abandoned_head"] == heads["r2"]
+    assert rec["target_head"] == heads["r1"]
+    assert f"{primary_ref}-{did[:8]}" not in _git_output(repo, "for-each-ref", "refs/ergora/abandoned")
+    assert not intent_file.exists()
+
+    # 4. Without an intent receipt, an already-occupied primary_ref when HEAD == target_head MUST fail closed!
+    state2, repo2, run2, heads2, _ = _run_two_rounds_to_acceptance(tmp_path / "crash_b_nointent", monkeypatch)
+    run2_id = run2["run_id"]
+    did2 = run2["pending_decision"]["decision_id"]
+    p_ref2 = f"refs/ergora/abandoned/{run2_id}/r2"
+    subprocess.run(["git", "update-ref", "--no-deref", p_ref2, heads2["r2"], "0" * 40], cwd=repo2, check=True)
+    subprocess.run(["git", "reset", "--hard", "-q", heads2["r1"]], cwd=repo2, check=True)
+    with pytest.raises(ValueError, match="without a matching rollback intent receipt"):
+        engine.decide_run(
+            state2, run2_id, "rollback",
+            engine.DecisionOptions(to_round=1, expected_decision_id=did2, auto_advance=False),
+        )
+    assert f"{p_ref2}-{did2[:8]}" not in _git_output(repo2, "for-each-ref", "refs/ergora/abandoned")
+
+
+def test_rollback_selective_revision_mid_round_rejects_stale_carried_over_leaf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 P1-3 & P2-3: Mid-round node_checkpoint rollback --to-round <current> rejects carried-over Round-1 leaf."""
+    _mock_supported_task_mcp_preflight(monkeypatch)
+    state = State(tmp_path / "sel_state")
+    repo = tmp_path / "sel_repo"
+    _init_git_repo(repo)
+    projects.create(state, "demo", repo)
+
+    loop_preset = workflow_definitions.install_preset(state, "training-optimization-loop")
+    preset_agents = {item["id"]: item for item in loop_preset["agents"]}
+    ro_agent = next(item for aid, item in preset_agents.items() if "review" in aid)
+    ws_agent = next(item for aid, item in preset_agents.items() if "review" not in aid)
+
+    wf_dir = tmp_path / "sel-multi-ws-wf"
+    wf_dir.mkdir()
+    (wf_dir / "instructions.md").write_text("Selective revision rollback test.\n", encoding="utf-8")
+    ws_perms = {"read": ["workspace", "definitions"], "write": ["workspace"], "shell": True, "network": []}
+    ro_perms = {"read": ["workspace", "definitions"], "write": [], "shell": False, "network": []}
+    ro_ref_doc = {"kind": "agent", "id": ro_agent["id"], "version": ro_agent["version"], "digest": ro_agent["digest"]}
+    ws_ref_doc = {"kind": "agent", "id": ws_agent["id"], "version": ws_agent["version"], "digest": ws_agent["digest"]}
+    (wf_dir / "workflow.json").write_text(
+        json.dumps({
+            "schema_version": 1,
+            "id": "test-selective-mid-rollback",
+            "version": "1.0.0",
+            "description": "Selective revision mid-round rollback guard test",
+            "resources": [{
+                "id": "wf-instr",
+                "kind": "instructions",
+                "path": "instructions.md",
+                "sha256": hashlib.sha256((wf_dir / "instructions.md").read_bytes()).hexdigest(),
+            }],
+            "permissions": ws_perms,
+            "limits": {"depth": 4, "instances": 16, "concurrency": 2, "material_bytes": 131072},
+            "inputs": ["task"],
+            "outputs": {
+                "ws-a": {"node": "ws-a", "output": "result"},
+                "ws-b": {"node": "ws-b", "output": "result"},
+                "review": {"node": "review", "output": "result"},
+            },
+            "nodes": [
+                {
+                    "id": "ws-a",
+                    "ref": ws_ref_doc,
+                    "role": "implementer",
+                    "depends_on": [],
+                    "inputs": {"task": {"input": "task"}},
+                    "permissions": ws_perms,
+                },
+                {
+                    "id": "ws-b",
+                    "ref": ws_ref_doc,
+                    "role": "implementer",
+                    "depends_on": [],
+                    "inputs": {"task": {"input": "task"}},
+                    "permissions": ws_perms,
+                },
+                {
+                    "id": "review",
+                    "ref": ro_ref_doc,
+                    "role": "reviewer",
+                    "depends_on": ["ws-a"],
+                    "inputs": {"task": {"input": "task"}},
+                    "permissions": ro_perms,
+                },
+            ],
+        }),
+        encoding="utf-8",
+    )
+    workflow_definitions.import_bundle(state, wf_dir)
+
+    heads: dict[str, str] = {}
+
+    def runner(req: dict[str, Any]) -> dict[str, Any]:
+        path = str(req["leaf"]["path"])
+        if path in ("root/ws-a", "root/ws-b"):
+            fname = "a.txt" if path == "root/ws-a" else "b.txt"
+            (repo / fname).write_text(f"{path}-r{req['round']}\n", encoding="utf-8")
+            subprocess.run(["git", "add", fname], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", f"{path} r{req['round']}"], cwd=repo, check=True)
+            heads[path] = _git_output(repo, "rev-parse", "HEAD")
+            return {"status": "succeeded", "summary": path, "response": path}
+        return {"status": "succeeded", "summary": "request-changes", "verdict": "request-changes", "response": "revise"}
+
+    # Round 1 runs ws-a -> ws-b -> review (request-changes) -> opens Round 2 with revise_from=root/ws-a (ws-b carried over!).
+    # Human checkpoint before ws-b? No: before ws-a, so Round 1 pauses before ws-a first; approve to run R1, then R2 pauses before ws-a!
+    paused_r1 = engine.start_run(
+        state,
+        raw_config={
+            "schema_version": 1,
+            "project": "demo",
+            "workflow": "test-selective-mid-rollback",
+            "goal": "Reject stale carried-over leaf on mid-round rollback",
+            "workspace_dir": str(repo),
+            "loop": {"revise_from": "root/ws-a"},
+            "checkpoints": {"ws-a": {"mode": "human", "when": "before"}},
+            "auto_accept": False,
+            "budget": {"max_rounds": 4, "wall_seconds": 3600},
+        },
+        options=engine.StartOptions(leaf_runner=runner),
+    )
+    assert paused_r1["round"] == 1 and paused_r1["status"] == "awaiting_decision"
+    paused_r2 = engine.decide_run(
+        state,
+        paused_r1["run_id"],
+        "approve",
+        engine.DecisionOptions(
+            expected_decision_id=paused_r1["pending_decision"]["decision_id"],
+            leaf_runner=runner,
+        ),
+    )
+    assert paused_r2["round"] == 2 and paused_r2["status"] == "awaiting_decision"
+    assert paused_r2["node_states"]["root/ws-a"]["status"] == "pending"
+    assert paused_r2["node_states"]["root/ws-b"]["status"] == "completed"
+    assert paused_r2["node_states"]["root/ws-b"]["completed_round"] == 1
+    assert _checkpoints._snapshot_has_rollback_head(paused_r2, ["root/ws-a", "root/ws-b"], is_live=True) is False
+    # Round 1 is archived and valid, so rollback option IS offered (for --to-round 1), NOT --to-round 2!
+    assert "rollback" in paused_r2["pending_decision"]["options"]
+
+    with pytest.raises(ValueError, match="no newly completed workspace-authorized leaf yet"):
+        engine.decide_run(
+            state,
+            paused_r1["run_id"],
+            "rollback",
+            engine.DecisionOptions(
+                to_round=2,
+                expected_decision_id=paused_r2["pending_decision"]["decision_id"],
+                auto_advance=False,
+            ),
+        )
+
+    # Rolling back --to-round 1 succeeds cleanly and restores Round 1's true final commit (root/ws-b).
+    rolled = engine.decide_run(
+        state,
+        paused_r1["run_id"],
+        "rollback",
+        engine.DecisionOptions(
+            to_round=1,
+            expected_decision_id=paused_r2["pending_decision"]["decision_id"],
+            auto_advance=False,
+        ),
+    )
+    assert rolled["round"] == 3
+    assert rolled["rollback_history"][-1]["target_head"] == heads["root/ws-b"]
+    assert _git_output(repo, "rev-parse", "HEAD") == heads["root/ws-b"]
 
 
 

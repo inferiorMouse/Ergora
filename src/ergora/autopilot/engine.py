@@ -1725,7 +1725,10 @@ def _commit_pending_decision(
         raise AutopilotConflictError(f"Stale or duplicate decision_id {expected_id!r}; current pending is {pending['decision_id']!r}")
     decision_ctx = replace(ctx, preverified_captures=preverified_captures) if preverified_captures is not None else ctx
     entry = _checkpoints.apply_decision(decision_ctx, run, request)
-    return _store.save_run_state(ctx.run_dir, run), entry
+    persisted = _store.save_run_state(ctx.run_dir, run)
+    if request.action == "rollback":
+        _workspace.clear_rollback_intent(ctx.run_dir, str(entry["decision_id"]))
+    return persisted, entry
 
 
 def _require_pending_id(run: dict, action: str, expected_id: str | None) -> None:
@@ -1798,6 +1801,8 @@ def _decide_run_locked_once(
             except ValueError as error:
                 raise AutopilotConflictError(str(error)) from error
             _store.confirm_decision_view(ctx.run_dir, run)
+            if entry.get("action") == "rollback":
+                _workspace.clear_rollback_intent(ctx.run_dir, str(entry["decision_id"]))
         _checkpoints.publish_decision_events(ctx, entry)
         resumable = run["status"] == "running" and run["decision_history"][-1]["decision_id"] == entry["decision_id"]
         return run, resumable

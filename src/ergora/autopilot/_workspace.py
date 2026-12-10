@@ -46,7 +46,12 @@ from ergora.storage.assets import (
     read_regular_bytes,
     write_atomic_bytes,
 )
-from ergora.storage.git import isolated_git_context, offline_git_command, verify_worktree_git_dirs
+from ergora.storage.git import (
+    isolated_git_context,
+    offline_git_command,
+    verify_ref_namespace_no_links,
+    verify_worktree_git_dirs,
+)
 from ergora.storage.state import State, file_lock
 
 if os.name == "posix":
@@ -5011,6 +5016,8 @@ class WorkspaceRollbackRequest:
     from_round: int
     decision_id: str
     expected_identity: dict[str, Any] | None = None
+    to_round: int | None = None
+    intent_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -5053,8 +5060,21 @@ def _finish_git_process(
                     pipe.close()
 
 
-_FORBIDDEN_INDEX_STATUS_CHARS = frozenset("hmrck?SMRCK")
 _FALSE_GIT_BOOLS = frozenset({"false", "0", "no", "off"})
+_ROLLBACK_CONFIG_REGEXP = r"^(core\.(worktree|bare|sparsecheckout)|filter\..*\.(clean|smudge|process))$"
+
+
+def rollback_intent_path(run_dir: Path, decision_id: str) -> Path:
+    """Return the host-owned pre-reset rollback intent file path for a decision."""
+    return run_dir / f"rollback-intent-{decision_id}.json"
+
+
+def clear_rollback_intent(run_dir: Path, decision_id: str) -> None:
+    """Best-effort cleanup of a committed or aborted rollback intent receipt."""
+    if not _RUN_ID_RE.fullmatch(decision_id):
+        return
+    with suppress(OSError):
+        rollback_intent_path(run_dir, decision_id).unlink(missing_ok=True)
 
 
 def _run_real_git_rc(
@@ -5070,7 +5090,14 @@ def _run_real_git_rc(
     try:
         command, env = offline_git_command(workspace, *args, sanitized_env=True)
         if pin_worktree_flags:
-            command = [command[0], "-c", "core.bare=false", "-c", "core.sparseCheckout=false", *command[1:]]
+            command = [
+                command[0],
+                "-c", "core.bare=false",
+                "-c", "core.sparseCheckout=false",
+                "-c", "core.protectNTFS=true",
+                "-c", "core.protectHFS=true",
+                *command[1:],
+            ]
         env["GIT_DIR"] = str(real_git_dir)
         env["GIT_WORK_TREE"] = str(worktree_root)
         process = subprocess.Popen(
@@ -5111,11 +5138,24 @@ def _run_real_git(
     return True, text_out, False, ""
 
 
+def _validate_rollback_config_entry(scope: str, entry: str) -> None:
+    if scope == "command":
+        return
+    key, sep, val = entry.partition("\n")
+    norm_key = key.strip().lower()
+    if norm_key == "core.worktree":
+        raise ValueError("Refusing rollback: repository/worktree config sets core.worktree")
+    if norm_key in ("core.bare", "core.sparsecheckout") and (not sep or val.strip().lower() not in _FALSE_GIT_BOOLS):
+        raise ValueError(f"Refusing rollback: repository/worktree config enables {norm_key}")
+    if norm_key.startswith("filter.") and norm_key.rsplit(".", 1)[-1] in ("clean", "smudge", "process"):
+        raise ValueError(f"Refusing rollback: repository/worktree config defines Git filter {key!r}")
+
+
 def _check_rollback_git_config(workspace: Path, git_dirs: tuple[Path, Path, Path]) -> None:
     rc, out, truncated, err = _run_real_git_rc(
         workspace,
         git_dirs,
-        ["config", "--includes", "--null", "--get-regexp", r"^core\.(worktree|bare|sparsecheckout)$"],
+        ["config", "--show-scope", "--includes", "--null", "--get-regexp", _ROLLBACK_CONFIG_REGEXP],
         max_bytes=65_536,
         pin_worktree_flags=False,
     )
@@ -5125,15 +5165,11 @@ def _check_rollback_git_config(workspace: Path, git_dirs: tuple[Path, Path, Path
         return
     if rc != 0:
         raise ValueError(f"Could not inspect workspace Git config: {err or f'git exited with code {rc}'}")
-    for entry in out.split("\0"):
-        if not entry:
-            continue
-        key, sep, val = entry.partition("\n")
-        norm_key = key.strip().lower()
-        if norm_key == "core.worktree":
-            raise ValueError("Refusing rollback: repository/worktree config sets core.worktree")
-        if norm_key in ("core.bare", "core.sparsecheckout") and (not sep or val.strip().lower() not in _FALSE_GIT_BOOLS):
-            raise ValueError(f"Refusing rollback: repository/worktree config enables {norm_key}")
+    tokens = out[:-1].split("\0") if out.endswith("\0") else out.split("\0")
+    if len(tokens) % 2 != 0:
+        raise ValueError("Malformed workspace Git config inspection output")
+    for idx in range(0, len(tokens), 2):
+        _validate_rollback_config_entry(tokens[idx], tokens[idx + 1])
 
 
 def _check_index_flags_clean(workspace: Path, git_dirs: tuple[Path, Path, Path]) -> None:
@@ -5148,7 +5184,7 @@ def _check_index_flags_clean(workspace: Path, git_dirs: tuple[Path, Path, Path])
     for entry in out.split("\0"):
         if not entry:
             continue
-        if len(entry) < 2 or entry[1] != " " or entry[0] != "H" or entry[0] in _FORBIDDEN_INDEX_STATUS_CHARS:
+        if len(entry) < 2 or entry[1] != " " or entry[0] != "H":
             raise ValueError(
                 "Refusing rollback: workspace Git index contains assume-unchanged, skip-worktree, or non-standard entries"
             )
@@ -5163,22 +5199,44 @@ def _path_parent_prefixes(paths: set[str]) -> set[str]:
     return prefixes
 
 
+def _scan_scoped_ignored_dir(
+    workspace: Path,
+    git_dirs: tuple[Path, Path, Path],
+    raw_dir: str,
+    tracked_sets: tuple[set[str], set[str]],
+    norm: Callable[[str], str],
+) -> set[str]:
+    norm_tracked, tracked_parents = tracked_sets
+    if os.path.lexists(workspace / raw_dir / ".git"):
+        return {norm(raw_dir)}
+    ok, out, truncated, err = _run_real_git(
+        workspace,
+        git_dirs,
+        ["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", raw_dir],
+        max_bytes=8 * 1024 * 1024,
+    )
+    if not ok or truncated:
+        raise ValueError(f"Could not inspect ignored files under {raw_dir!r}: {err or 'output exceeded safety limit'}")
+    hits: set[str] = set()
+    for item in out.split("\0"):
+        if not item:
+            continue
+        if item.endswith("/"):
+            sub = norm(item.rstrip("/"))
+            if sub in norm_tracked or sub in tracked_parents:
+                hits.add(sub)
+        else:
+            rel = norm(item)
+            if rel in norm_tracked or rel in tracked_parents or (_path_parent_prefixes({rel}) & norm_tracked):
+                hits.add(rel)
+    return hits
+
+
 def _check_ignored_target_collisions(
     workspace: Path,
     git_dirs: tuple[Path, Path, Path],
     target_head: str,
 ) -> None:
-    ok, ignored_out, ignored_trunc, err = _run_real_git(
-        workspace,
-        git_dirs,
-        ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
-        max_bytes=8 * 1024 * 1024,
-    )
-    if not ok or ignored_trunc:
-        raise ValueError(f"Could not inspect ignored workspace files: {err or 'output exceeded safety limit'}")
-    ignored = {item for item in ignored_out.split("\0") if item}
-    if not ignored:
-        return
     tree_ok, tree_out, tree_trunc, tree_err = _run_real_git(
         workspace,
         git_dirs,
@@ -5188,14 +5246,39 @@ def _check_ignored_target_collisions(
     if not tree_ok or tree_trunc:
         raise ValueError(f"Could not inspect target commit tree {target_head[:12]}: {tree_err or 'output exceeded limit'}")
     tracked = {item for item in tree_out.split("\0") if item}
-    norm = (lambda p: p.lower()) if sys.platform in ("win32", "darwin") else (lambda p: p)
-    norm_ignored = {norm(p) for p in ignored}
-    norm_tracked = {norm(p) for p in tracked}
-    collisions = (
-        (norm_ignored & norm_tracked)
-        | (norm_ignored & _path_parent_prefixes(norm_tracked))
-        | (_path_parent_prefixes(norm_ignored) & norm_tracked)
+    if not tracked:
+        return
+    ok, ignored_out, ignored_trunc, err = _run_real_git(
+        workspace,
+        git_dirs,
+        ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
+        max_bytes=8 * 1024 * 1024,
     )
+    if not ok or ignored_trunc:
+        raise ValueError(f"Could not inspect ignored workspace files: {err or 'output exceeded safety limit'}")
+    raw_ignored = [item for item in ignored_out.split("\0") if item]
+    if not raw_ignored:
+        return
+    norm = (lambda p: p.lower()) if sys.platform in ("win32", "darwin") else (lambda p: p)
+    norm_tracked = {norm(p) for p in tracked}
+    tracked_parents = _path_parent_prefixes(norm_tracked)
+    norm_files = {norm(item) for item in raw_ignored if not item.endswith("/")}
+    collisions = (
+        (norm_files & norm_tracked)
+        | (norm_files & tracked_parents)
+        | (_path_parent_prefixes(norm_files) & norm_tracked)
+    )
+    for item in raw_ignored:
+        if not item.endswith("/"):
+            continue
+        raw_dir = item.rstrip("/")
+        norm_dir = norm(raw_dir)
+        if norm_dir in norm_tracked:
+            collisions.add(norm_dir)
+        elif norm_dir in tracked_parents:
+            collisions.update(
+                _scan_scoped_ignored_dir(workspace, git_dirs, raw_dir, (norm_tracked, tracked_parents), norm)
+            )
     if collisions:
         sample = ", ".join(sorted(collisions)[:5])
         raise ValueError(
@@ -5208,15 +5291,17 @@ def _check_workspace_clean_for_rollback(
     git_dirs: tuple[Path, Path, Path],
     *,
     target_head: str | None = None,
+    check_untracked: bool = True,
 ) -> None:
     _, real_git_dir, _ = git_dirs
     for marker in _IN_PROGRESS_GIT_MARKERS:
         if os.path.lexists(real_git_dir / marker):
             raise ValueError(f"Refusing rollback while Git operation is in progress ({marker} present)")
     _check_rollback_git_config(workspace, git_dirs)
+    untracked_flag = "--untracked-files=all" if check_untracked else "--untracked-files=no"
     ok, out, truncated, err = _run_git(
         workspace,
-        ["status", "--porcelain", "--untracked-files=all"],
+        ["status", "--porcelain", untracked_flag],
         max_bytes=65_536,
         sanitized_env=True,
     )
@@ -5243,6 +5328,19 @@ def _verify_commit_exists(workspace: Path, oid: str | None, *, label: str) -> st
     if not ok or truncated or out.strip() != oid:
         raise ValueError(f"{label} commit {oid!r} does not exist in workspace repository: {err or 'not a commit'}")
     return oid
+
+
+def _verified_real_git_head(workspace: Path, git_dirs: tuple[Path, Path, Path], *, label: str) -> str:
+    ok, out, truncated, err = _run_real_git(
+        workspace, git_dirs, ["rev-parse", "--verify", "HEAD^{commit}"], max_bytes=256,
+    )
+    real_oid = out.strip()
+    if not ok or truncated or not _HEX_HASH_RE.fullmatch(real_oid):
+        raise ValueError(f"{label} could not be resolved by Git: {err or real_oid!r}")
+    pure_oid = git_head(workspace)
+    if pure_oid != real_oid:
+        raise ValueError(f"{label} mismatch between Git ({real_oid[:12]}) and pure-Python HEAD ({pure_oid!r})")
+    return real_oid
 
 
 def _inspect_existing_ref(
@@ -5286,28 +5384,129 @@ def _verify_abandoned_ref_commit(
         raise ValueError(f"Abandoned ref {abandoned_ref} failed verification: {ver_err or ver_out.strip()!r}")
 
 
-def _create_immutable_abandoned_ref(
+def _verify_abandoned_ref_no_links(git_dirs: tuple[Path, Path, Path], abandoned_ref: str) -> None:
+    _, real_git_dir, common_git_dir = git_dirs
+    verify_ref_namespace_no_links(common_git_dir, abandoned_ref)
+    if real_git_dir != common_git_dir:
+        verify_ref_namespace_no_links(real_git_dir, abandoned_ref)
+
+
+def _load_rollback_intent(request: WorkspaceRollbackRequest) -> dict[str, Any] | None:
+    if request.intent_dir is None:
+        return None
+    path = rollback_intent_path(request.intent_dir, request.decision_id)
+    if not os.path.lexists(path):
+        return None
+    raw = read_regular_bytes(path, max_bytes=8192)
+    doc = parse_json(raw.decode("utf-8"), f"rollback intent {request.decision_id}", finite=True, bounded=True)
+    if not isinstance(doc, dict):
+        raise ValueError("Corrupted rollback intent receipt")
+    ref = doc.get("abandoned_ref")
+    abandoned_head = doc.get("abandoned_head")
+    if (
+        doc.get("schema_version") != 1
+        or doc.get("run_id") != request.run_id
+        or doc.get("decision_id") != request.decision_id
+        or doc.get("from_round") != request.from_round
+        or doc.get("to_round") != request.to_round
+        or doc.get("target_head") != request.target_head
+        or not isinstance(ref, str)
+        or not ref.startswith(f"refs/ergora/abandoned/{request.run_id}/")
+        or not isinstance(abandoned_head, str)
+        or not _HEX_HASH_RE.fullmatch(abandoned_head)
+    ):
+        raise ValueError(f"Pending rollback intent for decision {request.decision_id!r} conflicts with requested target")
+    return doc
+
+
+def _write_rollback_intent(request: WorkspaceRollbackRequest, abandoned_ref: str, abandoned_head: str) -> None:
+    if request.intent_dir is None:
+        return
+    payload = {
+        "schema_version": 1,
+        "run_id": request.run_id,
+        "decision_id": request.decision_id,
+        "from_round": request.from_round,
+        "to_round": request.to_round,
+        "target_head": request.target_head,
+        "abandoned_ref": abandoned_ref,
+        "abandoned_head": abandoned_head,
+    }
+    write_atomic_bytes(
+        rollback_intent_path(request.intent_dir, request.decision_id),
+        canonical_json_bytes(payload) + b"\n",
+        mode=0o600,
+    )
+
+
+def _recover_from_rollback_intent(
+    workspace: Path,
+    git_dirs: tuple[Path, Path, Path],
+    intent: dict[str, Any],
+    tip_sha: str,
+    target_head: str,
+) -> RollbackGitResult | None:
+    ref = str(intent["abandoned_ref"])
+    abandoned_head = str(intent["abandoned_head"])
+    _verify_abandoned_ref_no_links(git_dirs, ref)
+    occupied, existing_oid = _inspect_existing_ref(workspace, git_dirs, ref)
+    if tip_sha == target_head:
+        if occupied and existing_oid == abandoned_head:
+            _verify_abandoned_ref_commit(workspace, git_dirs, ref, abandoned_head)
+            return RollbackGitResult(target_head=target_head, abandoned_ref=ref, abandoned_head=abandoned_head)
+        if not occupied and tip_sha == abandoned_head:
+            return None
+        raise ValueError(f"Pending rollback intent ref {ref} is missing or disagrees with recorded abandoned_head")
+    if tip_sha != abandoned_head:
+        raise ValueError("Workspace HEAD diverged from pending rollback intent")
+    return None
+
+
+def _select_abandoned_ref(
     workspace: Path,
     git_dirs: tuple[Path, Path, Path],
     request: WorkspaceRollbackRequest,
-    tip_sha: str,
-) -> str:
+    heads: tuple[str, str],
+    preferred_ref: str | None = None,
+) -> tuple[str, bool]:
+    tip_sha, target_head = heads
+    if preferred_ref is not None:
+        occupied, existing_oid = _inspect_existing_ref(workspace, git_dirs, preferred_ref)
+        if occupied and existing_oid == tip_sha:
+            _verify_abandoned_ref_commit(workspace, git_dirs, preferred_ref, tip_sha)
+            return preferred_ref, False
+        if occupied:
+            raise ValueError(f"Immutable abandoned ref already exists with different commit: {preferred_ref}")
+        return preferred_ref, True
     primary = f"refs/ergora/abandoned/{request.run_id}/r{request.from_round}"
     occupied, existing_oid = _inspect_existing_ref(workspace, git_dirs, primary)
     if occupied and existing_oid == tip_sha:
         _verify_abandoned_ref_commit(workspace, git_dirs, primary, tip_sha)
-        return primary
-    if occupied:
-        candidate = f"{primary}-{request.decision_id[:8]}"
-        cand_occupied, cand_oid = _inspect_existing_ref(workspace, git_dirs, candidate)
-        if cand_occupied and cand_oid == tip_sha:
-            _verify_abandoned_ref_commit(workspace, git_dirs, candidate, tip_sha)
-            return candidate
-        if cand_occupied:
-            raise ValueError(f"Immutable abandoned ref already exists: {candidate}")
-        abandoned_ref = candidate
-    else:
-        abandoned_ref = primary
+        return primary, False
+    if not occupied:
+        return primary, True
+    if tip_sha == target_head:
+        raise ValueError(
+            f"Refusing ambiguous rollback: {primary} already exists while workspace HEAD is already at target "
+            f"{target_head[:12]} without a matching rollback intent receipt"
+        )
+    candidate = f"{primary}-{request.decision_id[:8]}"
+    cand_occupied, cand_oid = _inspect_existing_ref(workspace, git_dirs, candidate)
+    if cand_occupied and cand_oid == tip_sha:
+        _verify_abandoned_ref_commit(workspace, git_dirs, candidate, tip_sha)
+        return candidate, False
+    if cand_occupied:
+        raise ValueError(f"Immutable abandoned ref already exists: {candidate}")
+    return candidate, True
+
+
+def _create_abandoned_ref_atomic(
+    workspace: Path,
+    git_dirs: tuple[Path, Path, Path],
+    abandoned_ref: str,
+    tip_sha: str,
+) -> None:
+    _verify_abandoned_ref_no_links(git_dirs, abandoned_ref)
     zero_oid = "0" * len(tip_sha)
     ok, _, _, err = _run_real_git(
         workspace,
@@ -5318,6 +5517,37 @@ def _create_immutable_abandoned_ref(
     if not ok:
         raise ValueError(f"Could not create immutable abandoned ref {abandoned_ref}: {err or 'update-ref failed'}")
     _verify_abandoned_ref_commit(workspace, git_dirs, abandoned_ref, tip_sha)
+
+
+def _ensure_abandoned_ref_with_intent(
+    workspace: Path,
+    git_dirs: tuple[Path, Path, Path],
+    request: WorkspaceRollbackRequest,
+    heads: tuple[str, str],
+) -> str | RollbackGitResult:
+    tip_sha, target_head = heads
+    intent = _load_rollback_intent(request)
+    preferred_ref: str | None = None
+    if intent is not None:
+        _check_workspace_clean_for_rollback(workspace, git_dirs, check_untracked=False)
+        recovered = _recover_from_rollback_intent(workspace, git_dirs, intent, tip_sha, target_head)
+        if recovered is not None:
+            return recovered
+        preferred_ref = str(intent["abandoned_ref"])
+    _check_workspace_clean_for_rollback(workspace, git_dirs, target_head=target_head, check_untracked=True)
+    abandoned_ref, needs_create = _select_abandoned_ref(
+        workspace, git_dirs, request, heads, preferred_ref=preferred_ref,
+    )
+    _verify_abandoned_ref_no_links(git_dirs, abandoned_ref)
+    if intent is None:
+        _write_rollback_intent(request, abandoned_ref, tip_sha)
+    if needs_create:
+        try:
+            _create_abandoned_ref_atomic(workspace, git_dirs, abandoned_ref, tip_sha)
+        except Exception:
+            if intent is None and request.intent_dir is not None:
+                clear_rollback_intent(request.intent_dir, request.decision_id)
+            raise
     return abandoned_ref
 
 
@@ -5333,15 +5563,17 @@ def rollback_workspace_to_commit(
     with workspace_lock(workspace):
         verify_workspace_identity(workspace, expected=request.expected_identity, check_git_root=True)
         git_dirs = verify_worktree_git_dirs(workspace)
-        tip_sha = _verify_commit_exists(workspace, git_head(workspace), label="Current workspace HEAD")
+        tip_sha = _verified_real_git_head(workspace, git_dirs, label="Current workspace HEAD")
         target_head = _verify_commit_exists(workspace, request.target_head, label="Verified rollback round_end_head")
-        _check_workspace_clean_for_rollback(workspace, git_dirs, target_head=target_head)
-        abandoned_ref = _create_immutable_abandoned_ref(workspace, git_dirs, request, tip_sha)
+        ref_or_result = _ensure_abandoned_ref_with_intent(workspace, git_dirs, request, (tip_sha, target_head))
+        if isinstance(ref_or_result, RollbackGitResult):
+            return ref_or_result
+        abandoned_ref = ref_or_result
         ok, _, _, err = _run_real_git(workspace, git_dirs, ["reset", "--hard", target_head], max_bytes=4096)
         if not ok:
             raise ValueError(f"Workspace git reset --hard {target_head} failed: {err or 'reset failed'}")
-        post_head = git_head(workspace)
+        post_head = _verified_real_git_head(workspace, git_dirs, label="Post-rollback workspace HEAD")
         if post_head != target_head:
             raise ValueError(f"Post-rollback workspace HEAD {post_head!r} differs from target {target_head!r}")
-        _check_workspace_clean_for_rollback(workspace, git_dirs)
+        _check_workspace_clean_for_rollback(workspace, git_dirs, check_untracked=False)
         return RollbackGitResult(target_head=target_head, abandoned_ref=abandoned_ref, abandoned_head=tip_sha)

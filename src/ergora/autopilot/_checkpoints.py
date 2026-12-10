@@ -1102,21 +1102,40 @@ def _with_extend_option(options: list[str], run: dict[str, Any], *, at_max: bool
     return [*options, "extend"]
 
 
-def _snapshot_has_rollback_head(snapshot: dict[str, Any], ws_paths: Sequence[str]) -> bool:
+def _snapshot_has_rollback_head(
+    snapshot: dict[str, Any],
+    ws_paths: Sequence[str],
+    *,
+    is_live: bool = False,
+) -> bool:
     node_states = snapshot.get("node_states")
     if not isinstance(node_states, dict):
         return False
+    completed: list[tuple[int, dict[str, Any] | None]] = []
     for path in ws_paths:
         node = node_states.get(path)
         if not isinstance(node, dict) or node.get("status") != "completed":
             continue
+        c_round = node.get("completed_round")
+        if type(c_round) is not int or c_round < 1:
+            return False
         receipt = node.get("workspace_receipt")
-        if not isinstance(receipt, dict) or receipt.get("git_status_ok") is not True:
-            continue
-        head = receipt.get("round_end_head")
-        if isinstance(head, str) and bool(_workspace._HEX_HASH_RE.fullmatch(head)):
-            return True
-    return False
+        completed.append((c_round, receipt if isinstance(receipt, dict) else None))
+    if not completed or (not is_live and len(completed) != len(ws_paths)):
+        return False
+    max_round = max(c_round for c_round, _ in completed)
+    if is_live and len(completed) < len(ws_paths):
+        snap_round = snapshot.get("round")
+        if type(snap_round) is not int or max_round != snap_round:
+            return False
+    latest = [receipt for c_round, receipt in completed if c_round == max_round]
+    return all(
+        receipt is not None
+        and receipt.get("git_status_ok") is True
+        and isinstance(receipt.get("round_end_head"), str)
+        and bool(_workspace._HEX_HASH_RE.fullmatch(receipt["round_end_head"]))
+        for receipt in latest
+    )
 
 
 def _can_rollback(run_dir: Path | None, run: dict[str, Any], *, kind: str) -> bool:
@@ -1130,7 +1149,7 @@ def _can_rollback(run_dir: Path | None, run: dict[str, Any], *, kind: str) -> bo
     ws_paths = [leaf["path"] for leaf in run.get("leaves", ()) if _workspace.workspace_authorized(run["config"], leaf)]
     if not ws_paths:
         return False
-    if _snapshot_has_rollback_head(run, ws_paths):
+    if _snapshot_has_rollback_head(run, ws_paths, is_live=True):
         return True
     try:
         resolved = _store.resolve_round_history(run_dir, run) if run_dir is not None else run
@@ -1139,7 +1158,7 @@ def _can_rollback(run_dir: Path | None, run: dict[str, Any], *, kind: str) -> bo
     return any(
         isinstance(entry, dict)
         and entry.get("partial") is not True
-        and _snapshot_has_rollback_head(entry, ws_paths)
+        and _snapshot_has_rollback_head(entry, ws_paths, is_live=False)
         for entry in resolved.get("round_history", ())
     )
 
@@ -1901,6 +1920,13 @@ def _collect_completed_ws_entries(
         raise ValueError(f"Archived round {to_round} is incomplete for workspace-authorized leaves")
     if not entries:
         raise ValueError(f"Round {to_round} has no completed workspace-authorized leaf capture to roll back to")
+    if snapshot is run and len(entries) < len(ws_leaves):
+        max_completed = max(c_round for _, c_round, _ in entries)
+        if max_completed != to_round:
+            raise ValueError(
+                f"Round {to_round} has no newly completed workspace-authorized leaf yet; "
+                f"roll back to an earlier completed round (e.g. --to-round {max_completed})"
+            )
     return entries
 
 
@@ -1989,6 +2015,8 @@ def _apply_rollback(
                 from_round=from_round,
                 decision_id=str(pending["decision_id"]),
                 expected_identity=verified_target.workspace_identity,
+                to_round=to_round,
+                intent_dir=ctx.run_dir,
             ),
         )
     except BlockingIOError as error:

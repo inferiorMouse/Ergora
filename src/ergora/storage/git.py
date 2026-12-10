@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -47,7 +47,10 @@ _HELPER_CORE_OVERRIDES: dict[str, str] = {
     "askpass": "false",
     "gitproxy": "",
     "alternaterefscommand": "",
+    "protectntfs": "true",
+    "protecthfs": "true",
 }
+_PER_WORKTREE_REF_PREFIXES = ("refs/bisect/", "refs/worktree/", "refs/rewritten/")
 
 
 def _is_valid_git_ref_name(ref_name: str) -> bool:
@@ -284,6 +287,18 @@ def _neutralize_value_for_key(key: str) -> str | None:
     return None
 
 
+def _apply_git_config_env(env: dict[str, str], entries: Sequence[tuple[str, str]]) -> None:
+    if not entries:
+        return
+    raw_count = env.get("GIT_CONFIG_COUNT")
+    idx = int(raw_count) if raw_count is not None and raw_count.isdigit() else 0
+    for key, value in entries:
+        env[f"GIT_CONFIG_KEY_{idx}"] = key
+        env[f"GIT_CONFIG_VALUE_{idx}"] = value
+        idx += 1
+    env["GIT_CONFIG_COUNT"] = str(idx)
+
+
 def _local_helper_overrides(
     repository: Path | str,
     *,
@@ -291,7 +306,7 @@ def _local_helper_overrides(
     env: dict[str, str],
     deadline: float | None = None,
     stop_check: Callable[[], bool] | None = None,
-) -> list[str]:
+) -> list[tuple[str, str]]:
     """Read repo-local/worktree Git config with bounded streaming and neutralize every external helper key."""
     repo_path = Path(repository)
     if not repo_path.exists():
@@ -356,7 +371,7 @@ def _local_helper_overrides(
         if proc.returncode == 128 and "not a git repository" in err_text and not os.path.lexists(repo_path / ".git"):
             return []
         raise ValueError(f"Failed to inspect local git configuration safely: {err_text.strip()[:160]}")
-    overrides: list[str] = []
+    overrides: list[tuple[str, str]] = []
     seen: set[str] = set()
     for entry in out.split(b"\0"):
         if not entry:
@@ -367,12 +382,20 @@ def _local_helper_overrides(
         replacement = _neutralize_value_for_key(key)
         if replacement is not None:
             seen.add(key)
-            overrides.extend(("-c", f"{key}={replacement}"))
+            overrides.append((key, replacement))
     return overrides
 
 
+def _is_link(path: Path) -> bool:
+    """Return True for POSIX symlinks and Windows NTFS reparse points / junctions."""
+    details = path.lstat()
+    return stat.S_ISLNK(details.st_mode) or bool(
+        getattr(details, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    )
+
+
 def _read_bounded_regular(path: Path, max_bytes: int) -> bytes:
-    if path.is_symlink():
+    if os.path.lexists(path) and _is_link(path):
         raise ValueError(f"Refusing symlink inside git metadata: {path.name}")
     flags = (
         os.O_RDONLY
@@ -409,7 +432,7 @@ def _locate_git_dirs_pure_python(repository: Path) -> tuple[Path, Path, Path] | 
     while True:
         dot_git = current / ".git"
         if os.path.lexists(dot_git):
-            if dot_git.is_symlink():
+            if _is_link(dot_git):
                 raise ValueError("Refusing symlink .git metadata in candidate repository")
             worktree_root = current
             break
@@ -441,19 +464,70 @@ def _locate_git_dirs_pure_python(repository: Path) -> tuple[Path, Path, Path] | 
     return worktree_root, real_git_dir, common_git_dir
 
 
-def locate_git_dirs(repository: Path) -> tuple[Path, Path, Path] | None:
-    """Resolve (worktree_root, real_git_dir, common_git_dir) safely without spawning git."""
-    return _locate_git_dirs_pure_python(repository)
+def _assert_path_has_no_links(
+    base_dir: Path,
+    raw_target: Path,
+    *,
+    label: str,
+    allowed_ancestors: frozenset[Path] = frozenset(),
+) -> Path:
+    if raw_target.is_absolute():
+        parts = raw_target.parts
+        cur = Path(parts[0])
+        rest = parts[1:]
+    else:
+        cur = base_dir
+        rest = raw_target.parts
+    for part in rest:
+        if part == ".":
+            continue
+        cur = cur.parent if part == ".." else (cur / part)
+        if cur not in allowed_ancestors and os.path.lexists(cur) and _is_link(cur):
+            raise ValueError(f"Refusing link component in {label}")
+    return cur.resolve()
 
 
-def _resolve_git_pointer_file(base_dir: Path, pointer_path: Path, label: str) -> Path:
+def _resolve_git_pointer_file(
+    base_dir: Path,
+    pointer_path: Path,
+    label: str,
+    *,
+    allowed_ancestors: frozenset[Path],
+) -> Path:
     if not os.path.lexists(pointer_path):
         raise ValueError(f"Missing required {label} in linked Git worktree")
     raw = _read_bounded_regular(pointer_path, 4096).decode("utf-8", errors="strict").strip()
     if not raw:
         raise ValueError(f"Empty {label} in linked Git worktree")
-    target = Path(raw)
-    return (target if target.is_absolute() else (base_dir / target)).resolve()
+    return _assert_path_has_no_links(base_dir, Path(raw), label=label, allowed_ancestors=allowed_ancestors)
+
+
+def verify_ref_namespace_no_links(git_dir: Path, ref_name: str) -> None:
+    """Reject any symlink or junction along existing path components of a Git ref."""
+    if not _is_valid_git_ref_name(ref_name):
+        raise ValueError(f"Invalid Git ref name: {ref_name!r}")
+    cur = git_dir
+    for part in ref_name.split("/"):
+        cur = cur / part
+        if os.path.lexists(cur) and _is_link(cur):
+            raise ValueError(f"Refusing link inside Git ref path: {ref_name!r}")
+
+
+def _verify_git_metadata_no_links(real_git_dir: Path, common_git_dir: Path) -> None:
+    if _is_link(real_git_dir) or _is_link(common_git_dir):
+        raise ValueError("Refusing link Git metadata directory")
+    refs_dir = common_git_dir / "refs"
+    if os.path.lexists(refs_dir) and (_is_link(refs_dir) or not refs_dir.is_dir()):
+        raise ValueError("Refusing link or non-directory common Git refs directory")
+    for candidate in (
+        real_git_dir / "HEAD",
+        real_git_dir / "refs",
+        real_git_dir / "config.worktree",
+        common_git_dir / "config",
+        common_git_dir / "objects",
+    ):
+        if os.path.lexists(candidate) and _is_link(candidate):
+            raise ValueError(f"Refusing link inside Git metadata: {candidate.name}")
 
 
 def _verify_linked_gitfile_backlinks(
@@ -461,28 +535,44 @@ def _verify_linked_gitfile_backlinks(
     worktree_root: Path,
     real_git_dir: Path,
     common_git_dir: Path,
+    *,
+    allowed_ancestors: frozenset[Path],
 ) -> None:
     raw_gitfile = _read_bounded_regular(dot_git, 4096).decode("utf-8", errors="strict").strip()
     target_text = raw_gitfile[len("gitdir:"):].strip()
-    raw_git_path = Path(target_text)
-    raw_resolved = raw_git_path if raw_git_path.is_absolute() else (worktree_root / raw_git_path)
-    if raw_resolved.is_symlink() or not real_git_dir.is_dir():
+    resolved_target = _assert_path_has_no_links(
+        worktree_root, Path(target_text), label="workspace .git gitdir pointer", allowed_ancestors=allowed_ancestors,
+    )
+    if resolved_target != real_git_dir or not real_git_dir.is_dir():
         raise ValueError("Refusing symlink or missing gitdir target in workspace .git file")
-    backlink = _resolve_git_pointer_file(real_git_dir, real_git_dir / "gitdir", "gitdir backlink")
+    backlink = _resolve_git_pointer_file(
+        real_git_dir, real_git_dir / "gitdir", "gitdir backlink", allowed_ancestors=allowed_ancestors,
+    )
     if backlink != dot_git.resolve():
         raise ValueError("Refusing forged .git file: linked worktree gitdir backlink does not point to workspace")
-    common_backlink = _resolve_git_pointer_file(real_git_dir, real_git_dir / "commondir", "commondir pointer")
+    common_backlink = _resolve_git_pointer_file(
+        real_git_dir, real_git_dir / "commondir", "commondir pointer", allowed_ancestors=allowed_ancestors,
+    )
     if common_backlink != common_git_dir or not common_git_dir.is_dir() or common_git_dir == real_git_dir:
         raise ValueError("Refusing forged .git file: linked worktree commondir pointer is invalid")
+    worktrees_dir = common_git_dir / "worktrees"
+    if (
+        not os.path.lexists(worktrees_dir)
+        or _is_link(worktrees_dir)
+        or not worktrees_dir.is_dir()
+        or real_git_dir.parent != worktrees_dir.resolve()
+    ):
+        raise ValueError("Refusing forged .git file: linked worktree admin dir is outside common git worktrees directory")
 
 
 def verify_worktree_git_dirs(workspace: Path) -> tuple[Path, Path, Path]:
     """Verify workspace is a genuine Git worktree root with intact bidirectional linked-worktree backlinks."""
+    allowed_ancestors = frozenset(anc for anc in workspace.absolute().parents if os.path.lexists(anc) and _is_link(anc))
     resolved_ws = workspace.resolve()
     dot_git = resolved_ws / ".git"
     if not os.path.lexists(dot_git):
         raise ValueError("workspace_dir must be a valid Git worktree root")
-    if dot_git.is_symlink():
+    if _is_link(dot_git):
         raise ValueError("Refusing symlink .git metadata in workspace repository")
     located = _locate_git_dirs_pure_python(resolved_ws)
     if located is None or located[0] != resolved_ws:
@@ -494,10 +584,13 @@ def verify_worktree_git_dirs(workspace: Path) -> tuple[Path, Path, Path]:
             raise ValueError("Refusing unexpected commondir redirect inside primary .git directory")
         if real_git_dir != dot_git.resolve() or common_git_dir != real_git_dir:
             raise ValueError("Primary .git directory identity mismatch")
-        return worktree_root, real_git_dir, common_git_dir
-    if not stat.S_ISREG(dot_git_st.st_mode):
+    elif stat.S_ISREG(dot_git_st.st_mode):
+        _verify_linked_gitfile_backlinks(
+            dot_git, worktree_root, real_git_dir, common_git_dir, allowed_ancestors=allowed_ancestors,
+        )
+    else:
         raise ValueError("Unsupported .git entry type in workspace repository")
-    _verify_linked_gitfile_backlinks(dot_git, worktree_root, real_git_dir, common_git_dir)
+    _verify_git_metadata_no_links(real_git_dir, common_git_dir)
     return worktree_root, real_git_dir, common_git_dir
 
 
@@ -532,12 +625,17 @@ def _resolve_head_pure_python(real_git_dir: Path, common_git_dir: Path) -> str:
     ref_name = raw_head[4:].strip()
     if not _is_valid_git_ref_name(ref_name):
         raise ValueError(f"Unsupported HEAD symbolic ref: {ref_name!r}")
-    for base in (real_git_dir, common_git_dir):
+    search_bases = (
+        (real_git_dir, common_git_dir)
+        if real_git_dir != common_git_dir and ref_name.startswith(_PER_WORKTREE_REF_PREFIXES)
+        else (common_git_dir,)
+    )
+    for base in search_bases:
         cur = base
         symlink_hit = False
         for part in ref_name.split("/"):
             cur = cur / part
-            if os.path.lexists(cur) and cur.is_symlink():
+            if os.path.lexists(cur) and _is_link(cur):
                 symlink_hit = True
                 break
         if symlink_hit:
@@ -612,6 +710,8 @@ def isolated_git_context(
             "-c", f"core.excludesFile={os.devnull}",
             "-c", "protocol.allow=never",
             "-c", "core.autocrlf=false",
+            "-c", "core.protectNTFS=true",
+            "-c", "core.protectHFS=true",
             "-c", "diff.cachetextconv=false",
             "-c", "status.submoduleSummary=false",
             "-c", "submodule.recurse=false",
@@ -661,6 +761,8 @@ def offline_git_command(
         "-c", f"core.excludesFile={os.devnull}",
         "-c", "protocol.allow=never",
         "-c", "core.autocrlf=false",
+        "-c", "core.protectNTFS=true",
+        "-c", "core.protectHFS=true",
         "-c", "diff.external=",
         "-c", "diff.cachetextconv=false",
         "-c", "credential.helper=",
@@ -671,9 +773,12 @@ def offline_git_command(
         "-c", "submodule.recurse=false",
     ]
     if arguments[:1] != ("--version",):
-        command.extend(_local_helper_overrides(
-            repository, git=resolved_git, env=env, deadline=deadline, stop_check=stop_check,
-        ))
+        _apply_git_config_env(
+            env,
+            _local_helper_overrides(
+                repository, git=resolved_git, env=env, deadline=deadline, stop_check=stop_check,
+            ),
+        )
     if allow_file_transport:
         command.extend(("-c", "protocol.file.allow=always"))
     command.extend(("-C", str(repository), *arguments))
