@@ -5082,14 +5082,14 @@ def clear_rollback_intent(run_dir: Path, decision_id: str) -> None:
         rollback_intent_path(run_dir, decision_id).unlink(missing_ok=True)
 
 
-def _run_real_git_rc(
+def _run_real_git(
     workspace: Path,
     git_dirs: tuple[Path, Path, Path],
     args: list[str],
     *,
     max_bytes: int = 4096,
     pin_worktree_flags: bool = True,
-) -> tuple[int, str, bool, str]:
+) -> tuple[bool, str, bool, str]:
     """Run a hardened offline Git command pinned to verified GIT_DIR and GIT_WORK_TREE."""
     worktree_root, real_git_dir, _ = git_dirs
     try:
@@ -5099,8 +5099,6 @@ def _run_real_git_rc(
                 command[0],
                 "-c", "core.bare=false",
                 "-c", "core.sparseCheckout=false",
-                "-c", "core.protectNTFS=true",
-                "-c", "core.protectHFS=true",
                 "-c", "core.logAllRefUpdates=false",
                 *command[1:],
             ]
@@ -5115,30 +5113,17 @@ def _run_real_git_rc(
             start_new_session=(os.name == "posix"),
         )
     except (OSError, ValueError) as error:
-        return -1, "", False, str(error)
+        return False, "", False, str(error)
     raw_out, raw_err, truncated, timed_out_err = _finish_git_process(
         process, time.monotonic() + _GIT_TIMEOUT_SECONDS, max_bytes,
     )
     if timed_out_err is not None:
-        return -1, "", False, f"git {args[0]}: {timed_out_err}"
+        return False, "", False, f"git {args[0]}: {timed_out_err}"
     text_out = raw_out.decode("utf-8", errors="surrogateescape")
     text_err = raw_err.decode("utf-8", errors="replace").strip()
-    return int(process.returncode or 0), text_out, truncated, text_err
-
-
-def _run_real_git(
-    workspace: Path,
-    git_dirs: tuple[Path, Path, Path],
-    args: list[str],
-    *,
-    max_bytes: int = 4096,
-    pin_worktree_flags: bool = True,
-) -> tuple[bool, str, bool, str]:
-    rc, text_out, truncated, text_err = _run_real_git_rc(
-        workspace, git_dirs, args, max_bytes=max_bytes, pin_worktree_flags=pin_worktree_flags,
-    )
     if truncated:
         return True, text_out, True, ""
+    rc = int(process.returncode or 0)
     if rc != 0:
         return False, "", False, text_err or f"git exited with code {rc}"
     return True, text_out, False, ""
@@ -5158,7 +5143,7 @@ def _validate_rollback_config_entry(scope: str, entry: str) -> None:
 
 
 def _check_rollback_git_config(workspace: Path, git_dirs: tuple[Path, Path, Path]) -> None:
-    rc, out, truncated, err = _run_real_git_rc(
+    ok, out, truncated, err = _run_real_git(
         workspace,
         git_dirs,
         ["config", "--show-scope", "--includes", "--null", "--list"],
@@ -5167,8 +5152,8 @@ def _check_rollback_git_config(workspace: Path, git_dirs: tuple[Path, Path, Path
     )
     if truncated:
         raise ValueError("Workspace Git config inspection exceeded safety bound")
-    if rc != 0:
-        raise ValueError(f"Could not inspect workspace Git config: {err or f'git exited with code {rc}'}")
+    if not ok:
+        raise ValueError(f"Could not inspect workspace Git config: {err or 'git config failed'}")
     tokens = out[:-1].split("\0") if out.endswith("\0") else (out.split("\0") if out else [])
     if len(tokens) % 2 != 0:
         raise ValueError("Malformed workspace Git config inspection output")
@@ -5225,14 +5210,9 @@ def _scan_scoped_ignored_dir(
     for item in out.split("\0"):
         if not item:
             continue
-        if item.endswith("/"):
-            sub = norm(item.rstrip("/"))
-            if sub in norm_tracked or sub in tracked_parents or (_path_parent_prefixes({sub}) & norm_tracked):
-                hits.add(sub)
-        else:
-            rel = norm(item)
-            if rel in norm_tracked or rel in tracked_parents or (_path_parent_prefixes({rel}) & norm_tracked):
-                hits.add(rel)
+        rel = norm(item.rstrip("/"))
+        if rel in norm_tracked or rel in tracked_parents or (_path_parent_prefixes({rel}) & norm_tracked):
+            hits.add(rel)
     return hits
 
 
@@ -5355,20 +5335,22 @@ def _inspect_existing_ref(
     ok, out, truncated, err = _run_real_git(
         workspace,
         git_dirs,
-        ["for-each-ref", "--format=%(objectname) %(refname)", "--", ref],
+        ["for-each-ref", "--format=%(objectname)\t%(objecttype)\t%(symref)\t%(refname)", "--", ref],
         max_bytes=8192,
     )
     if not ok:
         raise ValueError(f"Could not inspect existing Git ref {ref}: {err or 'for-each-ref failed'}")
     if truncated:
         return True, None
-    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    lines = [line for line in out.splitlines() if line]
     if not lines:
         return False, None
     if len(lines) == 1:
-        oid, _, name = lines[0].partition(" ")
-        if name == ref and _HEX_HASH_RE.fullmatch(oid):
-            return True, oid
+        parts = lines[0].split("\t")
+        if len(parts) == 4:
+            oid, obj_type, symref, name = parts
+            if not symref and obj_type == "commit" and name == ref and _HEX_HASH_RE.fullmatch(oid):
+                return True, oid
     return True, None
 
 
@@ -5378,6 +5360,9 @@ def _verify_abandoned_ref_commit(
     abandoned_ref: str,
     tip_sha: str,
 ) -> None:
+    occupied, direct_oid = _inspect_existing_ref(workspace, git_dirs, abandoned_ref)
+    if not occupied or direct_oid != tip_sha:
+        raise ValueError(f"Abandoned ref {abandoned_ref} is not a direct commit ref matching {tip_sha[:12]}")
     ver_ok, ver_out, ver_trunc, ver_err = _run_real_git(
         workspace,
         git_dirs,
@@ -5579,5 +5564,6 @@ def rollback_workspace_to_commit(
         post_head = _verified_real_git_head(workspace, git_dirs, label="Post-rollback workspace HEAD")
         if post_head != target_head:
             raise ValueError(f"Post-rollback workspace HEAD {post_head!r} differs from target {target_head!r}")
+        _verify_abandoned_ref_commit(workspace, git_dirs, abandoned_ref, tip_sha)
         _check_workspace_clean_for_rollback(workspace, git_dirs, check_untracked=False)
         return RollbackGitResult(target_head=target_head, abandoned_ref=abandoned_ref, abandoned_head=tip_sha)

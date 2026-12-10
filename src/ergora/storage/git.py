@@ -519,17 +519,29 @@ def verify_ref_namespace_no_links(git_dir: Path, ref_name: str) -> None:
     _verify_relpath_no_links(git_dir, ("logs", *parts), f"reflog path: {ref_name!r}")
 
 
+def _verify_loose_oid_file(path: Path, label: str) -> None:
+    if not os.path.lexists(path):
+        return
+    raw = _read_bounded_regular(path, 4096).decode("utf-8", errors="strict").strip()
+    if not _COMMIT_OID_RE.fullmatch(raw):
+        raise ValueError(f"Refusing symbolic or malformed Git {label}")
+
+
 def _verify_head_symref_no_links(real_git_dir: Path, common_git_dir: Path) -> None:
     head_path = real_git_dir / "HEAD"
     if not os.path.lexists(head_path):
         return
     raw_head = _read_bounded_regular(head_path, 4096).decode("utf-8", errors="strict").strip()
     if not raw_head.startswith("ref:"):
+        if not _COMMIT_OID_RE.fullmatch(raw_head):
+            raise ValueError("Malformed HEAD in repository")
         return
     ref_name = raw_head[4:].strip()
     verify_ref_namespace_no_links(common_git_dir, ref_name)
+    _verify_loose_oid_file(common_git_dir.joinpath(*ref_name.split("/")), f"HEAD target ref {ref_name!r}")
     if real_git_dir != common_git_dir:
         verify_ref_namespace_no_links(real_git_dir, ref_name)
+        _verify_loose_oid_file(real_git_dir.joinpath(*ref_name.split("/")), f"worktree HEAD target ref {ref_name!r}")
 
 
 def _verify_git_metadata_no_links(real_git_dir: Path, common_git_dir: Path) -> None:
@@ -540,15 +552,25 @@ def _verify_git_metadata_no_links(real_git_dir: Path, common_git_dir: Path) -> N
             raise ValueError(f"Refusing link or non-directory Git metadata directory: {req_dir.name}")
     for candidate in (
         real_git_dir / "HEAD",
+        real_git_dir / "ORIG_HEAD",
+        common_git_dir / "ORIG_HEAD",
         real_git_dir / "refs",
         real_git_dir / "logs" / "HEAD",
         common_git_dir / "logs" / "HEAD",
+        real_git_dir / "logs" / "ORIG_HEAD",
+        common_git_dir / "logs" / "ORIG_HEAD",
+        real_git_dir / "index",
+        real_git_dir / "packed-refs",
+        common_git_dir / "packed-refs",
         real_git_dir / "config.worktree",
         common_git_dir / "config",
         common_git_dir / "objects",
     ):
         if os.path.lexists(candidate) and _is_link(candidate):
             raise ValueError(f"Refusing link inside Git metadata: {candidate.name}")
+    _verify_loose_oid_file(real_git_dir / "ORIG_HEAD", "ORIG_HEAD")
+    if common_git_dir != real_git_dir:
+        _verify_loose_oid_file(common_git_dir / "ORIG_HEAD", "common ORIG_HEAD")
     _verify_head_symref_no_links(real_git_dir, common_git_dir)
 
 
@@ -664,8 +686,9 @@ def _resolve_head_pure_python(real_git_dir: Path, common_git_dir: Path) -> str:
             raise ValueError(f"Refusing symlink inside git ref path: {ref_name!r}")
         if os.path.lexists(cur):
             val = _read_bounded_regular(cur, 256).decode("utf-8", errors="strict").strip()
-            if _COMMIT_OID_RE.fullmatch(val):
-                return val
+            if not _COMMIT_OID_RE.fullmatch(val):
+                raise ValueError(f"Refusing symbolic or malformed loose HEAD target ref: {ref_name!r}")
+            return val
     packed = common_git_dir / "packed-refs"
     if os.path.lexists(packed):
         for line in _read_bounded_regular(packed, 4 * 1024 * 1024).decode("utf-8", errors="replace").splitlines():

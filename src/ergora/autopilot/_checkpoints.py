@@ -701,6 +701,7 @@ def expire_if_past_deadline(
         {"decision_id": pending["decision_id"], "node": pending["node"], "short_node": pending["short_node"]},
         on_event=on_event,
     )
+    _workspace.clear_rollback_intent(run_dir, str(pending["decision_id"]))
     return True
 
 
@@ -772,6 +773,8 @@ def finalize_stopped(
     extra_event: dict[str, Any] | None = None,
     on_event: EventCallback | None = None,
 ) -> dict[str, Any]:
+    pending = run.get("pending_decision")
+    pending_id = pending.get("decision_id") if isinstance(pending, dict) else None
     run["status"] = "stopped"
     run["stop_reason"] = reason
     run["pending_decision"] = None
@@ -781,7 +784,10 @@ def finalize_stopped(
     if extra_event:
         event_data.update(extra_event)
     _events.append_event(run_dir, "run_stopped", event_data, on_event=on_event)
-    return _store.save_run_state(run_dir, run)
+    persisted = _store.save_run_state(run_dir, run)
+    if isinstance(pending_id, str):
+        _workspace.clear_rollback_intent(run_dir, pending_id)
+    return persisted
 
 
 def _benchmark_verdict(state, run, leaves, previous):
