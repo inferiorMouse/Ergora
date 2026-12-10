@@ -890,9 +890,11 @@ def _pause_first_after_checkpoint_locked(
 
 def _expire_run_if_due_locked(ctx: ExecContext, run: dict[str, Any]) -> bool:
     if run["status"] == "expired":
+        _store.save_run_state(ctx.run_dir, run)
         return True
-    return run.get("pending_decision") is not None and _checkpoints.expire_if_past_deadline(
-        ctx.run_dir, run, ctx.clock, on_event=ctx.on_event
+    return (
+        run.get("pending_decision") is not None
+        and _checkpoints.expire_if_past_deadline(ctx.run_dir, run, ctx.clock, on_event=ctx.on_event) is not None
     )
 
 
@@ -946,7 +948,6 @@ def _finalize_window_locked(
     _store.set_in_flight_leaves(run, [])
     run["reconciliation"] = None
     if _expire_run_if_due_locked(ctx, run):
-        _store.save_run_state(ctx.run_dir, run)
         return False
     if _finalize_window_failure_locked(ctx, run, window):
         return False
@@ -1288,8 +1289,8 @@ def _open_round(ctx: ExecContext, run_id: str, observed=None) -> dict[str, Any]:
             _, run = _store.load_run_state(ctx.state, run_id)
             _publish_pending_retry_event_locked(ctx, run)
             _ensure_opening_events_locked(ctx, run)
-            if _checkpoints.expire_if_past_deadline(ctx.run_dir, run, ctx.clock, on_event=ctx.on_event):
-                return _store.save_run_state(ctx.run_dir, run)
+            if (expired := _checkpoints.expire_if_past_deadline(ctx.run_dir, run, ctx.clock, on_event=ctx.on_event)) is not None:
+                return expired
             rec_state, reconcile_snapshot = _reconcile_step_locked(ctx, run, observed, pre_reconciled)
             if rec_state == "return_latest":
                 _, latest = _store.load_run_state(ctx.state, run_id)

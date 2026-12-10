@@ -2614,6 +2614,21 @@ def test_rollback_crash_point_b_blocks_non_rollback_decisions_and_set_checkpoint
     intent_e = _workspace.rollback_intent_path(run_dir_e, did_e)
     intent_e.write_text('{"schema_version":1}\n', encoding="utf-8")
     now_ts[0] += 120.0
+    # If save_run_state fails during expiration, the pending rollback intent MUST remain intact on disk!
+    with monkeypatch.context() as mp:
+        def _fail_expire_save(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            raise RuntimeError("simulated disk error during expiry save")
+
+        mp.setattr(_store, "save_run_state", _fail_expire_save)
+        with pytest.raises(RuntimeError, match="simulated disk error during expiry save"):
+            engine.decide_run(
+                state_e,
+                run_e["run_id"],
+                "rollback",
+                engine.DecisionOptions(to_round=1, expected_decision_id=did_e, auto_advance=False, clock=test_clock),
+            )
+    assert intent_e.exists()
+    # Once save_run_state succeeds on retry, expiry commits and clears the rollback intent strictly afterward!
     with pytest.raises(engine.AutopilotConflictError, match="expired"):
         engine.decide_run(
             state_e,
@@ -2737,8 +2752,25 @@ def test_rollback_reflog_suppression_orig_head_chained_symref_and_abandoned_symr
     finally:
         loose_branch.unlink()
 
-    # 3. Pre-existing symbolic ref at refs/ergora/abandoned/<run_id>/r2 is treated as occupied/unusable -> fallback direct commit ref!
+    # 2e. Symbolic HEAD targeting refs/ergora/... (outside refs/heads/*) fails closed before intent write or git mutation!
     primary_ref2 = f"refs/ergora/abandoned/{run2_id}/r2"
+    intent2 = _workspace.rollback_intent_path(_store.run_dir(state2, run2_id), did2)
+    subprocess.run(["git", "update-ref", "--no-deref", primary_ref2, heads2["r2"]], cwd=repo2, check=True)
+    subprocess.run(["git", "symbolic-ref", "HEAD", primary_ref2], cwd=repo2, check=True)
+    try:
+        with pytest.raises(ValueError, match="symbolic HEAD must point to refs/heads/\\* or be detached"):
+            engine.decide_run(
+                state2, run2_id, "rollback",
+                engine.DecisionOptions(to_round=1, expected_decision_id=did2, auto_advance=False),
+            )
+        assert not intent2.exists()
+        assert _git_output(repo2, "rev-parse", "HEAD") == heads2["r2"]
+        assert _git_output(repo2, "rev-parse", "--verify", f"{primary_ref2}^{{commit}}") == heads2["r2"]
+    finally:
+        subprocess.run(["git", "symbolic-ref", "HEAD", f"refs/heads/{branch2}"], cwd=repo2, check=True)
+        subprocess.run(["git", "update-ref", "-d", primary_ref2], cwd=repo2, check=True)
+
+    # 3. Pre-existing symbolic ref at refs/ergora/abandoned/<run_id>/r2 is treated as occupied/unusable -> fallback direct commit ref!
     fallback_ref2 = f"{primary_ref2}-{did2[:8]}"
     subprocess.run(["git", "symbolic-ref", primary_ref2, f"refs/heads/{branch2}"], cwd=repo2, check=True)
     rolled2 = engine.decide_run(

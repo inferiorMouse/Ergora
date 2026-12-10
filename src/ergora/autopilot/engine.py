@@ -1593,8 +1593,7 @@ def set_checkpoint(
         try:
             with _store.state_lock(run_dir):
                 _, run = _store.load_run_state(state, run_id)
-                if _checkpoints.expire_if_past_deadline(run_dir, run, opts.clock):
-                    _store.save_run_state(run_dir, run)
+                if _checkpoints.expire_if_past_deadline(run_dir, run, opts.clock) is not None:
                     raise AutopilotConflictError(f"Autopilot run {run_id} expired: {run['stop_reason']}")
                 if run["status"] in NON_EDITABLE_STATUSES:
                     raise AutopilotConflictError(f"Cannot modify checkpoints on run {run_id} (status={run['status']})")
@@ -1643,8 +1642,7 @@ def stop_run(
         _, run = _store.load_run_projection(state, run_id)
         # An invalid saved expiry cannot prevent an explicit STOP.
         with suppress(_checkpoints.InvalidCheckpointExpiry):
-            if _checkpoints.expire_if_past_deadline(run_dir, run, clock):
-                _store.save_run_state(run_dir, run)
+            if _checkpoints.expire_if_past_deadline(run_dir, run, clock) is not None:
                 raise AutopilotConflictError(f"Autopilot run {run_id} already expired: {run['stop_reason']}")
         if run["status"] in TERMINAL_STATUSES:
             raise AutopilotConflictError(f"Autopilot run {run_id} is already terminal (status={run['status']})")
@@ -1711,8 +1709,7 @@ def _commit_pending_decision(
     *,
     preverified_captures: dict[str, Any] | None = None,
 ) -> tuple[dict, dict]:
-    if _checkpoints.expire_if_past_deadline(ctx.run_dir, run, ctx.clock, on_event=ctx.on_event):
-        _store.save_run_state(ctx.run_dir, run)
+    if _checkpoints.expire_if_past_deadline(ctx.run_dir, run, ctx.clock, on_event=ctx.on_event) is not None:
         raise AutopilotConflictError(f"Autopilot checkpoint expired for run {run['run_id']}: {run['stop_reason']}")
     pending = run.get("pending_decision")
     if run["status"] not in ("awaiting_decision", "awaiting_acceptance") or pending is None:

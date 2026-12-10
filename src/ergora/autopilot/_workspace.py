@@ -5314,6 +5314,19 @@ def _verify_commit_exists(workspace: Path, oid: str | None, *, label: str) -> st
     return oid
 
 
+def _verify_rollback_head_ref(git_dirs: tuple[Path, Path, Path]) -> None:
+    _, real_git_dir, _ = git_dirs
+    raw_head = read_regular_bytes(real_git_dir / "HEAD", max_bytes=4096).decode("utf-8", errors="strict").strip()
+    if raw_head.startswith("ref:"):
+        ref_name = raw_head[4:].strip()
+        if not ref_name.startswith("refs/heads/"):
+            raise ValueError(
+                f"Refusing rollback: symbolic HEAD must point to refs/heads/* or be detached, got {ref_name!r}"
+            )
+    elif not _HEX_HASH_RE.fullmatch(raw_head):
+        raise ValueError(f"Refusing rollback: malformed workspace HEAD {raw_head!r}")
+
+
 def _verified_real_git_head(workspace: Path, git_dirs: tuple[Path, Path, Path], *, label: str) -> str:
     ok, out, truncated, err = _run_real_git(
         workspace, git_dirs, ["rev-parse", "--verify", "HEAD^{commit}"], max_bytes=256,
@@ -5552,6 +5565,7 @@ def rollback_workspace_to_commit(
     with workspace_lock(workspace):
         verify_workspace_identity(workspace, expected=request.expected_identity, check_git_root=True)
         git_dirs = verify_worktree_git_dirs(workspace)
+        _verify_rollback_head_ref(git_dirs)
         tip_sha = _verified_real_git_head(workspace, git_dirs, label="Current workspace HEAD")
         target_head = _verify_commit_exists(workspace, request.target_head, label="Verified rollback round_end_head")
         ref_or_result = _ensure_abandoned_ref_with_intent(workspace, git_dirs, request, (tip_sha, target_head))

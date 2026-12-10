@@ -687,22 +687,23 @@ def expire_if_past_deadline(
     clock: ClockFn | None,
     *,
     on_event: EventCallback | None = None,
-) -> bool:
+) -> dict[str, Any] | None:
     if not checkpoint_is_due(run, clock):
-        return False
+        return None
     pending = run["pending_decision"]
     run["status"] = "expired"
     run["stop_reason"] = f"Checkpoint {pending['short_node']} ({pending['phase']}) expired at {pending['expires_at']}"
     run["pending_decision"] = None
     run["finished_at"] = now()
+    persisted = _store.save_run_state(run_dir, run)
+    _workspace.clear_rollback_intent(run_dir, str(pending["decision_id"]))
     _events.append_event(
         run_dir,
         "run_expired",
         {"decision_id": pending["decision_id"], "node": pending["node"], "short_node": pending["short_node"]},
         on_event=on_event,
     )
-    _workspace.clear_rollback_intent(run_dir, str(pending["decision_id"]))
-    return True
+    return persisted
 
 
 def _archive_round(run: dict, *, revised_node: str | None = None, partial: bool | None = None) -> None:
