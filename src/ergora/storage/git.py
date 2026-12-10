@@ -502,32 +502,54 @@ def _resolve_git_pointer_file(
     return _assert_path_has_no_links(base_dir, Path(raw), label=label, allowed_ancestors=allowed_ancestors)
 
 
-def verify_ref_namespace_no_links(git_dir: Path, ref_name: str) -> None:
-    """Reject any symlink or junction along existing path components of a Git ref."""
-    if not _is_valid_git_ref_name(ref_name):
-        raise ValueError(f"Invalid Git ref name: {ref_name!r}")
-    cur = git_dir
-    for part in ref_name.split("/"):
+def _verify_relpath_no_links(base_dir: Path, parts: Sequence[str], label: str) -> None:
+    cur = base_dir
+    for part in parts:
         cur = cur / part
         if os.path.lexists(cur) and _is_link(cur):
-            raise ValueError(f"Refusing link inside Git ref path: {ref_name!r}")
+            raise ValueError(f"Refusing link inside Git {label}")
+
+
+def verify_ref_namespace_no_links(git_dir: Path, ref_name: str) -> None:
+    """Reject any symlink or junction along existing path components of a Git ref and its reflog."""
+    if not _is_valid_git_ref_name(ref_name):
+        raise ValueError(f"Invalid Git ref name: {ref_name!r}")
+    parts = ref_name.split("/")
+    _verify_relpath_no_links(git_dir, parts, f"ref path: {ref_name!r}")
+    _verify_relpath_no_links(git_dir, ("logs", *parts), f"reflog path: {ref_name!r}")
+
+
+def _verify_head_symref_no_links(real_git_dir: Path, common_git_dir: Path) -> None:
+    head_path = real_git_dir / "HEAD"
+    if not os.path.lexists(head_path):
+        return
+    raw_head = _read_bounded_regular(head_path, 4096).decode("utf-8", errors="strict").strip()
+    if not raw_head.startswith("ref:"):
+        return
+    ref_name = raw_head[4:].strip()
+    verify_ref_namespace_no_links(common_git_dir, ref_name)
+    if real_git_dir != common_git_dir:
+        verify_ref_namespace_no_links(real_git_dir, ref_name)
 
 
 def _verify_git_metadata_no_links(real_git_dir: Path, common_git_dir: Path) -> None:
     if _is_link(real_git_dir) or _is_link(common_git_dir):
         raise ValueError("Refusing link Git metadata directory")
-    refs_dir = common_git_dir / "refs"
-    if os.path.lexists(refs_dir) and (_is_link(refs_dir) or not refs_dir.is_dir()):
-        raise ValueError("Refusing link or non-directory common Git refs directory")
+    for req_dir in (common_git_dir / "refs", common_git_dir / "logs", real_git_dir / "logs"):
+        if os.path.lexists(req_dir) and (_is_link(req_dir) or not req_dir.is_dir()):
+            raise ValueError(f"Refusing link or non-directory Git metadata directory: {req_dir.name}")
     for candidate in (
         real_git_dir / "HEAD",
         real_git_dir / "refs",
+        real_git_dir / "logs" / "HEAD",
+        common_git_dir / "logs" / "HEAD",
         real_git_dir / "config.worktree",
         common_git_dir / "config",
         common_git_dir / "objects",
     ):
         if os.path.lexists(candidate) and _is_link(candidate):
             raise ValueError(f"Refusing link inside Git metadata: {candidate.name}")
+    _verify_head_symref_no_links(real_git_dir, common_git_dir)
 
 
 def _verify_linked_gitfile_backlinks(

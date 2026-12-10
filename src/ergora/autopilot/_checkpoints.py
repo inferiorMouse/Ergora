@@ -1433,6 +1433,11 @@ def release_pending_checkpoint_if_unblocked(
         or checkpoint_still_gates_pending(pending, spec)
     ):
         return False
+    if _workspace.has_pending_rollback_intent(ctx.run_dir, str(pending["decision_id"])):
+        raise AutopilotConflictError(
+            f"Pending rollback intent exists for decision {pending['decision_id']!r}; "
+            "retry the interrupted 'rollback' decision or 'abort' the run"
+        )
     def require_release_id():
         if edit.require_release_id and edit.expected_decision_id != pending["decision_id"]:
             raise AutopilotConflictError(

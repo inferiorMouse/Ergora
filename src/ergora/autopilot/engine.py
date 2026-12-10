@@ -1723,10 +1723,17 @@ def _commit_pending_decision(
         raise ValueError("Owner-backed Autopilot decisions require the original decision ID")
     if expected_id is not None and pending["decision_id"] != expected_id:
         raise AutopilotConflictError(f"Stale or duplicate decision_id {expected_id!r}; current pending is {pending['decision_id']!r}")
+    if request.action not in ("rollback", "abort") and _workspace.has_pending_rollback_intent(
+        ctx.run_dir, str(pending["decision_id"]),
+    ):
+        raise AutopilotConflictError(
+            f"Pending rollback intent exists for decision {pending['decision_id']!r}; "
+            "retry the interrupted 'rollback' decision or 'abort' the run"
+        )
     decision_ctx = replace(ctx, preverified_captures=preverified_captures) if preverified_captures is not None else ctx
     entry = _checkpoints.apply_decision(decision_ctx, run, request)
     persisted = _store.save_run_state(ctx.run_dir, run)
-    if request.action == "rollback":
+    if request.action in ("rollback", "abort"):
         _workspace.clear_rollback_intent(ctx.run_dir, str(entry["decision_id"]))
     return persisted, entry
 
@@ -1801,7 +1808,7 @@ def _decide_run_locked_once(
             except ValueError as error:
                 raise AutopilotConflictError(str(error)) from error
             _store.confirm_decision_view(ctx.run_dir, run)
-            if entry.get("action") == "rollback":
+            if entry.get("action") in ("rollback", "abort"):
                 _workspace.clear_rollback_intent(ctx.run_dir, str(entry["decision_id"]))
         _checkpoints.publish_decision_events(ctx, entry)
         resumable = run["status"] == "running" and run["decision_history"][-1]["decision_id"] == entry["decision_id"]

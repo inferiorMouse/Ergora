@@ -5061,12 +5061,17 @@ def _finish_git_process(
 
 
 _FALSE_GIT_BOOLS = frozenset({"false", "0", "no", "off"})
-_ROLLBACK_CONFIG_REGEXP = r"^(core\.(worktree|bare|sparsecheckout)|filter\..*\.(clean|smudge|process))$"
+_MAX_ROLLBACK_CONFIG_BYTES = 256 * 1024
 
 
 def rollback_intent_path(run_dir: Path, decision_id: str) -> Path:
     """Return the host-owned pre-reset rollback intent file path for a decision."""
     return run_dir / f"rollback-intent-{decision_id}.json"
+
+
+def has_pending_rollback_intent(run_dir: Path, decision_id: str) -> bool:
+    """Return True if an uncommitted pre-reset rollback intent file exists for decision_id."""
+    return bool(_RUN_ID_RE.fullmatch(decision_id)) and os.path.lexists(rollback_intent_path(run_dir, decision_id))
 
 
 def clear_rollback_intent(run_dir: Path, decision_id: str) -> None:
@@ -5096,6 +5101,7 @@ def _run_real_git_rc(
                 "-c", "core.sparseCheckout=false",
                 "-c", "core.protectNTFS=true",
                 "-c", "core.protectHFS=true",
+                "-c", "core.logAllRefUpdates=false",
                 *command[1:],
             ]
         env["GIT_DIR"] = str(real_git_dir)
@@ -5115,7 +5121,7 @@ def _run_real_git_rc(
     )
     if timed_out_err is not None:
         return -1, "", False, f"git {args[0]}: {timed_out_err}"
-    text_out = raw_out.decode("utf-8", errors="replace")
+    text_out = raw_out.decode("utf-8", errors="surrogateescape")
     text_err = raw_err.decode("utf-8", errors="replace").strip()
     return int(process.returncode or 0), text_out, truncated, text_err
 
@@ -5155,17 +5161,15 @@ def _check_rollback_git_config(workspace: Path, git_dirs: tuple[Path, Path, Path
     rc, out, truncated, err = _run_real_git_rc(
         workspace,
         git_dirs,
-        ["config", "--show-scope", "--includes", "--null", "--get-regexp", _ROLLBACK_CONFIG_REGEXP],
-        max_bytes=65_536,
+        ["config", "--show-scope", "--includes", "--null", "--list"],
+        max_bytes=_MAX_ROLLBACK_CONFIG_BYTES,
         pin_worktree_flags=False,
     )
     if truncated:
         raise ValueError("Workspace Git config inspection exceeded safety bound")
-    if rc == 1 and not out and not err:
-        return
     if rc != 0:
         raise ValueError(f"Could not inspect workspace Git config: {err or f'git exited with code {rc}'}")
-    tokens = out[:-1].split("\0") if out.endswith("\0") else out.split("\0")
+    tokens = out[:-1].split("\0") if out.endswith("\0") else (out.split("\0") if out else [])
     if len(tokens) % 2 != 0:
         raise ValueError("Malformed workspace Git config inspection output")
     for idx in range(0, len(tokens), 2):
@@ -5223,7 +5227,7 @@ def _scan_scoped_ignored_dir(
             continue
         if item.endswith("/"):
             sub = norm(item.rstrip("/"))
-            if sub in norm_tracked or sub in tracked_parents:
+            if sub in norm_tracked or sub in tracked_parents or (_path_parent_prefixes({sub}) & norm_tracked):
                 hits.add(sub)
         else:
             rel = norm(item)
@@ -5273,7 +5277,7 @@ def _check_ignored_target_collisions(
             continue
         raw_dir = item.rstrip("/")
         norm_dir = norm(raw_dir)
-        if norm_dir in norm_tracked:
+        if norm_dir in norm_tracked or (_path_parent_prefixes({norm_dir}) & norm_tracked):
             collisions.add(norm_dir)
         elif norm_dir in tracked_parents:
             collisions.update(

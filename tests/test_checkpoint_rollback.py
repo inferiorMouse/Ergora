@@ -2177,5 +2177,279 @@ def test_rollback_selective_revision_mid_round_rejects_stale_carried_over_leaf(
     assert _git_output(repo, "rev-parse", "HEAD") == heads["root/ws-b"]
 
 
+def test_rollback_blocks_symlinked_reflogs_and_non_utf8_filter_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3 P0-1 & P2-1: Symlinked .git/logs/* reflog paths and non-UTF-8 filter subsections all fail closed."""
+    state, repo, run, heads, _ = _run_two_rounds_to_acceptance(tmp_path / "reflog_case", monkeypatch)
+    run_id = run["run_id"]
+    did = run["pending_decision"]["decision_id"]
+    branch = _git_output(repo, "symbolic-ref", "--short", "HEAD")
+
+    if os.name == "posix":
+        logs_dir = repo / ".git" / "logs"
+        outside_dir = tmp_path / "outside_host_target"
+        outside_dir.mkdir()
+        # 1a. Dangling symlink .git/logs/HEAD -> refused without creating outside target!
+        head_log = logs_dir / "HEAD"
+        orig_head_log = head_log.read_bytes() if head_log.exists() else None
+        outside_head = outside_dir / "outside_head_log.txt"
+        if head_log.exists():
+            head_log.unlink()
+        head_log.symlink_to(outside_head)
+        with pytest.raises(ValueError, match="Refusing link inside Git metadata: HEAD|symlink is unreachable"):
+            engine.decide_run(
+                state, run_id, "rollback",
+                engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+            )
+        assert not outside_head.exists()
+        # 1b. Pre-existing outside file via .git/logs/HEAD symlink -> refused by verify_worktree_git_dirs without appending!
+        outside_head.write_text("KEEP-HEAD\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="Refusing link inside Git metadata: HEAD"):
+            engine.decide_run(
+                state, run_id, "rollback",
+                engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+            )
+        assert outside_head.read_text(encoding="utf-8") == "KEEP-HEAD\n"
+        assert _git_output(repo, "rev-parse", "HEAD") == heads["r2"]
+        head_log.unlink()
+        if orig_head_log is not None:
+            head_log.write_bytes(orig_head_log)
+
+        # 2. Symlinked .git/logs/refs/heads/<branch> -> refused without modifying outside file!
+        branch_log = logs_dir / "refs" / "heads" / branch
+        orig_branch_log = branch_log.read_bytes() if branch_log.exists() else None
+        outside_branch = outside_dir / "outside_branch_log.txt"
+        outside_branch.write_text("KEEP\n", encoding="utf-8")
+        branch_log.parent.mkdir(parents=True, exist_ok=True)
+        if branch_log.exists():
+            branch_log.unlink()
+        branch_log.symlink_to(outside_branch)
+        with pytest.raises(ValueError, match="Refusing link inside Git reflog path"):
+            engine.decide_run(
+                state, run_id, "rollback",
+                engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+            )
+        assert outside_branch.read_text(encoding="utf-8") == "KEEP\n"
+        assert _git_output(repo, "rev-parse", "HEAD") == heads["r2"]
+        branch_log.unlink()
+        if orig_branch_log is not None:
+            branch_log.write_bytes(orig_branch_log)
+
+        # 3. Symlinked .git/logs/refs/ergora -> refused before update-ref!
+        outside_ergora_logs = tmp_path / "outside_ergora_logs"
+        outside_ergora_logs.mkdir()
+        ergora_log_link = logs_dir / "refs" / "ergora"
+        ergora_log_link.symlink_to(outside_ergora_logs)
+        with pytest.raises(ValueError, match="Refusing link inside Git reflog path"):
+            engine.decide_run(
+                state, run_id, "rollback",
+                engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+            )
+        assert list(outside_ergora_logs.iterdir()) == []
+        ergora_log_link.unlink()
+
+        # 4. Symlinked .git/logs directory itself -> refused!
+        saved_logs = tmp_path / "saved_logs"
+        shutil.move(str(logs_dir), str(saved_logs))
+        outside_logs_dir = tmp_path / "outside_logs_dir"
+        outside_logs_dir.mkdir()
+        logs_dir.symlink_to(outside_logs_dir)
+        with pytest.raises(ValueError, match="Refusing link or non-directory Git metadata directory: logs"):
+            engine.decide_run(
+                state, run_id, "rollback",
+                engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+            )
+        assert list(outside_logs_dir.iterdir()) == []
+        logs_dir.unlink()
+        shutil.move(str(saved_logs), str(logs_dir))
+
+    # 5. R3 P2-1: Non-UTF-8 bytes in filter subsection name MUST still be caught via --list + surrogateescape!
+    cfg_path = repo / ".git" / "config"
+    orig_cfg_bytes = cfg_path.read_bytes()
+    cfg_path.write_bytes(orig_cfg_bytes + b'\n[filter "bad\xffsub"]\n\tsmudge = false\n')
+    try:
+        with pytest.raises(ValueError, match="defines Git filter"):
+            engine.decide_run(
+                state, run_id, "rollback",
+                engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+            )
+    finally:
+        cfg_path.write_bytes(orig_cfg_bytes)
+    assert _git_output(repo, "rev-parse", "HEAD") == heads["r2"]
+    assert _git_output(repo, "for-each-ref", "refs/ergora/abandoned") == ""
+
+
+def test_rollback_blocks_ignored_subdir_under_tracked_file_in_target_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3 P1-1: Ignored subdir nested below a path that is a tracked file in target_head fails closed."""
+    _mock_supported_task_mcp_preflight(monkeypatch)
+    state = State(tmp_path / "nest_ign_state")
+    repo = tmp_path / "nest_ign_repo"
+    _init_git_repo(repo)
+    projects.create(state, "demo", repo)
+
+    def runner(req: dict[str, Any]) -> dict[str, Any]:
+        round_num = int(req["round"])
+        if req["leaf"]["path"] == "root/execute":
+            if round_num == 1:
+                (repo / "model.py").write_text("VALUE = 1\n", encoding="utf-8")
+                (repo / "foo").write_text("tracked-file-foo\n", encoding="utf-8")
+                (repo / "sub").mkdir(exist_ok=True)
+                (repo / "sub" / "a").write_text("tracked-file-sub-a\n", encoding="utf-8")
+                subprocess.run(["git", "add", "model.py", "foo", "sub/a"], cwd=repo, check=True)
+                subprocess.run(["git", "commit", "-qm", "r1 tracked foo and sub/a"], cwd=repo, check=True)
+            else:
+                (repo / "model.py").write_text("VALUE = 2\n", encoding="utf-8")
+                subprocess.run(["git", "rm", "-q", "foo", "sub/a"], cwd=repo, check=True)
+                (repo / ".gitignore").write_text("foo/cache/\nsub/a/nested/\n", encoding="utf-8")
+                subprocess.run(["git", "add", "model.py", ".gitignore"], cwd=repo, check=True)
+                subprocess.run(["git", "commit", "-qm", "r2 ignores nested subdirs"], cwd=repo, check=True)
+            return {"status": "succeeded", "summary": f"r{round_num}", "response": f"r{round_num}"}
+        verdict = "request-changes" if round_num == 1 else "approve"
+        return {"status": "succeeded", "summary": verdict, "verdict": verdict, "response": verdict}
+
+    run = engine.start_run(
+        state,
+        raw_config={
+            "schema_version": 1,
+            "project": "demo",
+            "workflow": "training-optimization-loop",
+            "goal": "Ignored subdir under tracked file collision check",
+            "workspace_dir": str(repo),
+            "auto_accept": False,
+            "budget": {"max_rounds": 4, "wall_seconds": 3600},
+        },
+        options=engine.StartOptions(leaf_runner=runner),
+    )
+    run_id = run["run_id"]
+    did = run["pending_decision"]["decision_id"]
+    r1_head = run["round_history"][0]["node_states"]["root/execute"]["workspace_receipt"]["round_end_head"]
+
+    # 1. Ignored directory foo/cache/ nested under tracked file `foo` in target_head -> refused!
+    cache_file = repo / "foo" / "cache" / "precious.bin"
+    cache_file.parent.mkdir(parents=True)
+    cache_file.write_text("precious\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="ignored untracked file.*would be overwritten"):
+        engine.decide_run(
+            state, run_id, "rollback",
+            engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+        )
+    assert cache_file.read_text(encoding="utf-8") == "precious\n"
+    shutil.rmtree(repo / "foo")
+
+    # 2. Ignored nested git repo sub/a/nested/ under tracked file `sub/a` in target_head -> refused!
+    nested_repo = repo / "sub" / "a" / "nested"
+    _init_git_repo(nested_repo)
+    with pytest.raises(ValueError, match="ignored untracked file.*would be overwritten"):
+        engine.decide_run(
+            state, run_id, "rollback",
+            engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+        )
+    assert (nested_repo / ".git").exists()
+    shutil.rmtree(repo / "sub")
+
+    # 3. Once colliding ignored dirs are removed, rollback cleanly restores tracked files `foo` and `sub/a`.
+    rolled = engine.decide_run(
+        state, run_id, "rollback",
+        engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+    )
+    assert rolled["round"] == 3
+    assert _git_output(repo, "rev-parse", "HEAD") == r1_head
+    assert (repo / "foo").read_text(encoding="utf-8") == "tracked-file-foo\n"
+    assert (repo / "sub" / "a").read_text(encoding="utf-8") == "tracked-file-sub-a\n"
+
+
+def test_rollback_crash_point_b_blocks_non_rollback_decisions_and_set_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3 P1-2: Pending rollback-intent blocks approve/revise/set_checkpoint; retry rollback or abort clears it."""
+    state, repo, run, heads, _ = _run_two_rounds_to_acceptance(tmp_path / "crash_b_guard", monkeypatch)
+    run_id = run["run_id"]
+    did = run["pending_decision"]["decision_id"]
+    run_dir = _store.run_dir(state, run_id)
+    intent_file = _workspace.rollback_intent_path(run_dir, did)
+
+    with monkeypatch.context() as mp:
+        def _crash_save(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            raise RuntimeError("simulated crash after reset")
+
+        mp.setattr(_store, "save_run_state", _crash_save)
+        with pytest.raises(RuntimeError, match="simulated crash after reset"):
+            engine.decide_run(
+                state, run_id, "rollback",
+                engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+            )
+    assert intent_file.exists()
+    assert _git_output(repo, "rev-parse", "HEAD") == heads["r1"]
+
+    # approve, revise, and set_checkpoint(final-acceptance -> auto) MUST all fail closed with AutopilotConflictError!
+    with pytest.raises(engine.AutopilotConflictError, match="Pending rollback intent exists"):
+        engine.decide_run(
+            state, run_id, "approve",
+            engine.DecisionOptions(expected_decision_id=did, auto_advance=False),
+        )
+    with pytest.raises(engine.AutopilotConflictError, match="Pending rollback intent exists"):
+        engine.decide_run(
+            state, run_id, "revise",
+            engine.DecisionOptions(note="cannot revise mid-rollback", expected_decision_id=did, auto_advance=False),
+        )
+    with pytest.raises(engine.AutopilotConflictError, match="Pending rollback intent exists"):
+        engine.set_checkpoint(state, run_id, "final_accept", mode="auto")
+    assert intent_file.exists()
+
+    # abort is allowed to escape an abandoned interrupted rollback and clears the intent file!
+    aborted = engine.decide_run(
+        state, run_id, "abort",
+        engine.DecisionOptions(note="operator abort after interrupted rollback", expected_decision_id=did, auto_advance=False),
+    )
+    assert aborted["status"] == "aborted"
+    assert not intent_file.exists()
+
+    # Also verify node_checkpoint set_checkpoint(--mode auto) is blocked while rollback intent exists, then rollback recovers cleanly!
+    state_n = State(tmp_path / "crash_b_node" / "state")
+    repo_n = tmp_path / "crash_b_node" / "repo"
+    _init_git_repo(repo_n)
+    projects.create(state_n, "demo", repo_n)
+    runner_n = _make_workspace_runner(repo_n, round_values={1: 11}, seen_start_heads=[])
+    paused_n = engine.start_run(
+        state_n,
+        raw_config={
+            "schema_version": 1,
+            "project": "demo",
+            "workflow": "training-optimization-loop",
+            "goal": "Node checkpoint crash-point-B guard",
+            "workspace_dir": str(repo_n),
+            "auto_accept": False,
+            "checkpoints": {"review": {"mode": "human", "when": "before"}},
+            "budget": {"max_rounds": 4, "wall_seconds": 3600},
+        },
+        options=engine.StartOptions(leaf_runner=runner_n),
+    )
+    did_n = paused_n["pending_decision"]["decision_id"]
+    run_dir_n = _store.run_dir(state_n, paused_n["run_id"])
+    intent_n = _workspace.rollback_intent_path(run_dir_n, did_n)
+    with monkeypatch.context() as mp:
+        def _crash_save_n(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            raise RuntimeError("simulated node crash")
+
+        mp.setattr(_store, "save_run_state", _crash_save_n)
+        with pytest.raises(RuntimeError, match="simulated node crash"):
+            engine.decide_run(
+                state_n, paused_n["run_id"], "rollback",
+                engine.DecisionOptions(to_round=1, expected_decision_id=did_n, auto_advance=False),
+            )
+    assert intent_n.exists()
+    with pytest.raises(engine.AutopilotConflictError, match="Pending rollback intent exists"):
+        engine.set_checkpoint(state_n, paused_n["run_id"], "review", mode="auto")
+    recovered_n = engine.decide_run(
+        state_n, paused_n["run_id"], "rollback",
+        engine.DecisionOptions(to_round=1, expected_decision_id=did_n, auto_advance=False),
+    )
+    assert recovered_n["round"] == 2
+    assert not intent_n.exists()
+
+
 
 
