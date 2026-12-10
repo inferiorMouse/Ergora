@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -255,7 +257,8 @@ def test_rollback_happy_path_round2_to_round1_then_round3(
     assert len(rolled["round_history"]) == 2
     assert [entry["round"] for entry in rolled["round_history"]] == [1, 2]
     assert rolled["round_history"][1]["loop_feedback"]["falsified_constraints"][0]["card_id"] == "c-r2"
-    assert rolled["loop_feedback"]["falsified_constraints"][0]["card_id"] == "c-r2"
+    assert "loop_feedback" not in rolled
+    assert "committed_loop_round" not in rolled
 
     for leaf in rolled["leaves"]:
         nstate = rolled["node_states"][leaf["path"]]
@@ -1082,6 +1085,645 @@ def test_rollback_native_run_passes_observer_input_and_handoff(
     assert ho["round"] == 3
     inspected_ho = handoff.inspect_handoff(state, run["run_id"], ho["handoff_id"])
     assert inspected_ho["handoff_id"] == ho["handoff_id"]
+
+
+def test_rollback_blocks_core_worktree_bare_sparse_and_config_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-1 & P0-3: core.worktree, config.worktree, core.bare=true, and core.sparseCheckout=true all fail closed before mutation."""
+    state, repo, run, heads, _ = _run_two_rounds_to_acceptance(tmp_path / "cfg_case", monkeypatch)
+    run_id = run["run_id"]
+    did = run["pending_decision"]["decision_id"]
+    victim = tmp_path / "victim_dir"
+    victim.mkdir()
+    victim_file = victim / "precious.txt"
+    victim_file.write_text("DO NOT OVERWRITE\n", encoding="utf-8")
+    git_config = repo / ".git" / "config"
+    orig_config = git_config.read_text(encoding="utf-8")
+
+    # 1. core.worktree in .git/config -> refused, victim untouched, no abandoned ref.
+    git_config.write_text(orig_config + f"\n[core]\n\tworktree = {victim}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="core\\.worktree"):
+        engine.decide_run(
+            state, run_id, "rollback",
+            engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+        )
+    assert victim_file.read_text(encoding="utf-8") == "DO NOT OVERWRITE\n"
+    assert _git_output(repo, "for-each-ref", "refs/ergora/abandoned") == ""
+
+    # 2. core.worktree via extensions.worktreeConfig=true + .git/config.worktree -> refused, victim untouched.
+    git_config.write_text(orig_config + "\n[extensions]\n\tworktreeConfig = true\n", encoding="utf-8")
+    wt_cfg = repo / ".git" / "config.worktree"
+    wt_cfg.write_text(f"[core]\n\tworktree = {victim}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="core\\.worktree"):
+        engine.decide_run(
+            state, run_id, "rollback",
+            engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+        )
+    assert victim_file.read_text(encoding="utf-8") == "DO NOT OVERWRITE\n"
+    assert _git_output(repo, "for-each-ref", "refs/ergora/abandoned") == ""
+
+    # 3. core.sparseCheckout=true and core.bare=true via config.worktree -> refused.
+    wt_cfg.write_text("[core]\n\tsparseCheckout = true\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="core\\.sparsecheckout"):
+        engine.decide_run(
+            state, run_id, "rollback",
+            engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+        )
+    wt_cfg.write_text("[core]\n\tbare = true\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="core\\.bare|must be run in a work tree"):
+        engine.decide_run(
+            state, run_id, "rollback",
+            engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+        )
+    wt_cfg.unlink()
+
+    # 4. core.bare=true and core.sparseCheckout=true in .git/config -> refused.
+    git_config.write_text(orig_config + "\n[core]\n\tbare = true\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="core\\.bare|must be run in a work tree"):
+        engine.decide_run(
+            state, run_id, "rollback",
+            engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+        )
+    git_config.write_text(orig_config + "\n[core]\n\tsparseCheckout = true\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="core\\.sparsecheckout"):
+        engine.decide_run(
+            state, run_id, "rollback",
+            engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+        )
+    git_config.write_text(orig_config, encoding="utf-8")
+    assert _git_output(repo, "rev-parse", "HEAD") == heads["r2"]
+
+
+def test_rollback_blocks_forged_gitfile_and_allows_genuine_linked_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-2: Forged .git gitdir pointers and primary commondir redirects fail closed; genuine linked worktrees succeed."""
+    _mock_supported_task_mcp_preflight(monkeypatch)
+    # 1. Forged .git file pointing at another repository's .git -> refused before touching victim repo.
+    victim = tmp_path / "victim_repo"
+    victim_head = _init_git_repo(victim)
+    forged_ws = tmp_path / "forged_ws"
+    forged_ws.mkdir()
+    (forged_ws / ".git").write_text(f"gitdir: {victim / '.git'}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Missing required gitdir backlink|forged \\.git file"):
+        _workspace.rollback_workspace_to_commit(
+            forged_ws,
+            _workspace.WorkspaceRollbackRequest(
+                target_head=victim_head,
+                run_id="a" * 16,
+                from_round=2,
+                decision_id="b" * 16,
+            ),
+        )
+    assert _git_output(victim, "rev-parse", "HEAD") == victim_head
+    assert _git_output(victim, "for-each-ref", "refs/ergora/abandoned") == ""
+
+    # 2. Primary .git directory with unexpected commondir redirect -> refused.
+    primary = tmp_path / "primary_repo"
+    primary_head = _init_git_repo(primary)
+    (primary / ".git" / "commondir").write_text(str(victim / ".git") + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="unexpected commondir redirect"):
+        _workspace.rollback_workspace_to_commit(
+            primary,
+            _workspace.WorkspaceRollbackRequest(
+                target_head=primary_head,
+                run_id="a" * 16,
+                from_round=2,
+                decision_id="b" * 16,
+            ),
+        )
+
+    # 3. Genuine git worktree add linked worktree -> rollback succeeds cleanly and preserves main repo.
+    main_repo = tmp_path / "main_repo"
+    main_head = _init_git_repo(main_repo)
+    linked_wt = tmp_path / "linked_wt"
+    subprocess.run(["git", "worktree", "add", "-q", "-b", "wt-exp", str(linked_wt)], cwd=main_repo, check=True)
+    state = State(tmp_path / "wt_state")
+    projects.create(state, "demo", linked_wt)
+    seen: list[tuple[int, str]] = []
+    runner = _make_workspace_runner(
+        linked_wt,
+        round_values={1: 42, 2: 999},
+        seen_start_heads=seen,
+        review_verdicts={1: "request-changes", 2: "approve"},
+    )
+    run = engine.start_run(
+        state,
+        raw_config={
+            "schema_version": 1,
+            "project": "demo",
+            "workflow": "training-optimization-loop",
+            "goal": "Linked worktree rollback",
+            "workspace_dir": str(linked_wt),
+            "auto_accept": False,
+            "budget": {"max_rounds": 4, "wall_seconds": 3600},
+        },
+        options=engine.StartOptions(leaf_runner=runner),
+    )
+    r1_head = run["round_history"][0]["node_states"]["root/execute"]["workspace_receipt"]["round_end_head"]
+    rolled = engine.decide_run(
+        state,
+        run["run_id"],
+        "rollback",
+        engine.DecisionOptions(
+            to_round=1,
+            expected_decision_id=run["pending_decision"]["decision_id"],
+            auto_advance=False,
+        ),
+    )
+    assert rolled["round"] == 3
+    assert _git_output(linked_wt, "rev-parse", "HEAD") == r1_head
+    assert _git_output(main_repo, "rev-parse", "HEAD") == main_head
+
+
+def test_rollback_blocks_assume_unchanged_skip_worktree_and_ignored_collision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-3 & P2-1: --assume-unchanged, --skip-worktree, and ignored files colliding with target_head all fail closed."""
+    _mock_supported_task_mcp_preflight(monkeypatch)
+    state = State(tmp_path / "idx_state")
+    repo = tmp_path / "idx_repo"
+    _init_git_repo(repo)
+    projects.create(state, "demo", repo)
+
+    def runner(req: dict[str, Any]) -> dict[str, Any]:
+        round_num = int(req["round"])
+        if req["leaf"]["path"] == "root/execute":
+            if round_num == 1:
+                (repo / "model.py").write_text("VALUE = 2\n", encoding="utf-8")
+                (repo / "cached.dat").write_text("tracked-in-r1\n", encoding="utf-8")
+                subprocess.run(["git", "add", "model.py", "cached.dat"], cwd=repo, check=True)
+                subprocess.run(["git", "commit", "-qm", "round 1 with cached.dat"], cwd=repo, check=True)
+            else:
+                (repo / "model.py").write_text("VALUE = 999\n", encoding="utf-8")
+                subprocess.run(["git", "rm", "-q", "cached.dat"], cwd=repo, check=True)
+                (repo / ".gitignore").write_text("cached.dat\n", encoding="utf-8")
+                subprocess.run(["git", "add", "model.py", ".gitignore"], cwd=repo, check=True)
+                subprocess.run(["git", "commit", "-qm", "round 2 ignores cached.dat"], cwd=repo, check=True)
+            return {"status": "succeeded", "summary": f"r{round_num}", "response": f"r{round_num}"}
+        verdict = "request-changes" if round_num == 1 else "approve"
+        return {"status": "succeeded", "summary": verdict, "verdict": verdict, "response": verdict}
+
+    run = engine.start_run(
+        state,
+        raw_config={
+            "schema_version": 1,
+            "project": "demo",
+            "workflow": "training-optimization-loop",
+            "goal": "Index flags and ignored collision",
+            "workspace_dir": str(repo),
+            "auto_accept": False,
+            "budget": {"max_rounds": 4, "wall_seconds": 3600},
+        },
+        options=engine.StartOptions(leaf_runner=runner),
+    )
+    run_id = run["run_id"]
+    did = run["pending_decision"]["decision_id"]
+    r1_head = run["round_history"][0]["node_states"]["root/execute"]["workspace_receipt"]["round_end_head"]
+
+    # 1. --assume-unchanged hides dirty tracked file from git status -> refused via ls-files -v.
+    subprocess.run(["git", "update-index", "--assume-unchanged", "model.py"], cwd=repo, check=True)
+    (repo / "model.py").write_text("LOCAL UNCOMMITTED EDIT\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="assume-unchanged|skip-worktree"):
+        engine.decide_run(
+            state, run_id, "rollback",
+            engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+        )
+    assert (repo / "model.py").read_text(encoding="utf-8") == "LOCAL UNCOMMITTED EDIT\n"
+    assert _git_output(repo, "for-each-ref", "refs/ergora/abandoned") == ""
+    (repo / "model.py").write_text("VALUE = 999\n", encoding="utf-8")
+    subprocess.run(["git", "update-index", "--no-assume-unchanged", "model.py"], cwd=repo, check=True)
+
+    # 2. --skip-worktree hides tracked file -> refused via ls-files -v.
+    subprocess.run(["git", "update-index", "--skip-worktree", "model.py"], cwd=repo, check=True)
+    with pytest.raises(ValueError, match="assume-unchanged|skip-worktree"):
+        engine.decide_run(
+            state, run_id, "rollback",
+            engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+        )
+    assert _git_output(repo, "for-each-ref", "refs/ergora/abandoned") == ""
+    subprocess.run(["git", "update-index", "--no-skip-worktree", "model.py"], cwd=repo, check=True)
+
+    # 3. Ignored untracked file colliding with path tracked in target_head -> refused before clobbering.
+    ignored_file = repo / "cached.dat"
+    ignored_file.write_text("precious-ignored-data\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="ignored untracked file.*would be overwritten"):
+        engine.decide_run(
+            state, run_id, "rollback",
+            engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+        )
+    assert ignored_file.read_text(encoding="utf-8") == "precious-ignored-data\n"
+    assert _git_output(repo, "for-each-ref", "refs/ergora/abandoned") == ""
+
+    # Removing the colliding ignored file allows rollback cleanly.
+    ignored_file.unlink()
+    rolled = engine.decide_run(
+        state, run_id, "rollback",
+        engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+    )
+    assert rolled["round"] == 3
+    assert _git_output(repo, "rev-parse", "HEAD") == r1_head
+    assert (repo / "cached.dat").read_text(encoding="utf-8") == "tracked-in-r1\n"
+
+
+def test_rollback_enforces_sealed_workspace_identity_against_tampered_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-4: Tampering or stripping initial_context.workspace_identity in state.json cannot bypass sealed capture identity."""
+    state, repo, run, heads, _ = _run_two_rounds_to_acceptance(tmp_path / "ident_case", monkeypatch)
+    run_id = run["run_id"]
+    did = run["pending_decision"]["decision_id"]
+    run_dir = _store.run_dir(state, run_id)
+
+    def _rewrite_state(mutator: Any) -> None:
+        doc = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+        mutator(doc)
+        body = {k: v for k, v in doc.items() if k != "state_sha256"}
+        doc["state_sha256"] = canonical_sha256(body)
+        (run_dir / "state.json").write_bytes(canonical_json_bytes(doc) + b"\n")
+
+    # 1. Rewriting initial_context.workspace_identity in state.json fails closed against sealed receipt.
+    _rewrite_state(lambda d: d["initial_context"].update({"workspace_identity": {"path": str(repo.resolve()), "st_dev": 0, "st_ino": 0}}))
+    with pytest.raises(ValueError, match="workspace_identity disagrees with sealed capture"):
+        engine.decide_run(
+            state, run_id, "rollback",
+            engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+        )
+    assert _git_output(repo, "rev-parse", "HEAD") == heads["r2"]
+
+    # 2. Stripping initial_context.workspace_identity completely still enforces sealed identity against live workspace!
+    _rewrite_state(lambda d: d["initial_context"].pop("workspace_identity", None))
+    if os.name == "posix":
+        # Swap workspace directory with a fresh clone at the same path (different st_ino); sealed identity MUST block rollback!
+        moved = tmp_path / "moved_orig_repo"
+        shutil.move(str(repo), str(moved))
+        shutil.copytree(moved, repo)
+        try:
+            with pytest.raises(ValueError, match="Workspace directory identity changed"):
+                engine.decide_run(
+                    state, run_id, "rollback",
+                    engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+                )
+        finally:
+            shutil.rmtree(repo)
+            shutil.move(str(moved), str(repo))
+
+    # With original directory restored, rollback succeeds using sealed identity from ws-*.receipt.json.
+    rolled = engine.decide_run(
+        state, run_id, "rollback",
+        engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+    )
+    assert rolled["round"] == 3
+    assert _git_output(repo, "rev-parse", "HEAD") == heads["r1"]
+
+
+def test_rollback_feedback_projection_visibility_on_training_optimization_fork(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-2: operator-rollback feedback reaches calibrate/execute/review while staying stripped from blind propose."""
+    _mock_supported_task_mcp_preflight(monkeypatch)
+    state = State(tmp_path / "fork_state")
+    repo = tmp_path / "fork_repo"
+    _init_git_repo(repo)
+    projects.create(state, "demo", repo)
+    seen_r3_tasks: dict[str, str] = {}
+
+    def runner(req: dict[str, Any]) -> dict[str, Any]:
+        round_num = int(req["round"])
+        path = str(req["leaf"]["path"])
+        if round_num == 3:
+            seen_r3_tasks[path] = str(req["task_text"])
+        if path == "root/propose":
+            return {"status": "succeeded", "summary": f"blind proposal r{round_num}", "response": "hypothesis A"}
+        if path == "root/calibrate":
+            (repo / "model.py").write_text(f"VALUE = {round_num + 10}\n", encoding="utf-8")
+            subprocess.run(["git", "add", "model.py"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", f"fork round {round_num}"], cwd=repo, check=True)
+            return {"status": "succeeded", "summary": f"calibrated r{round_num}", "response": f"plan r{round_num}"}
+        verdict = "request-changes" if round_num == 1 else "approve"
+        return {"status": "succeeded", "summary": f"review {verdict}", "verdict": verdict, "response": verdict}
+
+    run = engine.start_run(
+        state,
+        raw_config={
+            "schema_version": 1,
+            "project": "demo",
+            "workflow": "training-optimization-fork",
+            "goal": "Test rollback projection visibility",
+            "workspace_dir": str(repo),
+            "auto_accept": False,
+            "budget": {"max_rounds": 4, "wall_seconds": 3600},
+        },
+        options=engine.StartOptions(leaf_runner=runner),
+    )
+    assert run["status"] == "awaiting_acceptance" and run["round"] == 2
+    marker_note = "rollback-guidance-unique-token"
+    resumed = engine.decide_run(
+        state,
+        run["run_id"],
+        "rollback",
+        engine.DecisionOptions(
+            to_round=1,
+            note=marker_note,
+            expected_decision_id=run["pending_decision"]["decision_id"],
+            auto_advance=True,
+            leaf_runner=runner,
+        ),
+    )
+    assert resumed["round"] == 3 and resumed["status"] == "awaiting_acceptance"
+    assert marker_note not in seen_r3_tasks["root/propose"]
+    assert "Rolled back workspace" not in seen_r3_tasks["root/propose"]
+    assert marker_note in seen_r3_tasks["root/calibrate"]
+    assert marker_note in seen_r3_tasks["root/review"]
+
+
+def test_rollback_multi_workspace_leaf_orders_by_event_seq_and_head_chain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-3: Multi-workspace-leaf runs select final round_end_head by completed_round + event seq and reject unlinked chains."""
+    _mock_supported_task_mcp_preflight(monkeypatch)
+    state = State(tmp_path / "multi_state")
+    repo = tmp_path / "multi_repo"
+    _init_git_repo(repo)
+    projects.create(state, "demo", repo)
+
+    loop_preset = workflow_definitions.install_preset(state, "training-optimization-loop")
+    preset_agents = {item["id"]: item for item in loop_preset["agents"]}
+    ro_agent = next(item for aid, item in preset_agents.items() if "review" in aid)
+    ws_agent = next(item for aid, item in preset_agents.items() if "review" not in aid)
+
+    wf_dir = tmp_path / "multi-ws-wf"
+    wf_dir.mkdir()
+    (wf_dir / "instructions.md").write_text("Multi-workspace order test.\n", encoding="utf-8")
+    ws_perms = {"read": ["workspace", "definitions"], "write": ["workspace"], "shell": True, "network": []}
+    ro_perms = {"read": ["workspace", "definitions"], "write": [], "shell": False, "network": []}
+    ro_ref_doc = {"kind": "agent", "id": ro_agent["id"], "version": ro_agent["version"], "digest": ro_agent["digest"]}
+    ws_ref_doc = {"kind": "agent", "id": ws_agent["id"], "version": ws_agent["version"], "digest": ws_agent["digest"]}
+    (wf_dir / "workflow.json").write_text(
+        json.dumps({
+            "schema_version": 1,
+            "id": "test-multi-ws-order",
+            "version": "1.0.0",
+            "description": "Multi-workspace ordering test workflow",
+            "resources": [{
+                "id": "wf-instr",
+                "kind": "instructions",
+                "path": "instructions.md",
+                "sha256": hashlib.sha256((wf_dir / "instructions.md").read_bytes()).hexdigest(),
+            }],
+            "permissions": ws_perms,
+            "limits": {"depth": 4, "instances": 16, "concurrency": 2, "material_bytes": 131072},
+            "inputs": ["task"],
+            "outputs": {
+                "ws-a": {"node": "ws-a", "output": "result"},
+                "ws-b": {"node": "ws-b", "output": "result"},
+                "review": {"node": "review", "output": "result"},
+            },
+            "nodes": [
+                {
+                    "id": "ws-a",
+                    "ref": ws_ref_doc,
+                    "role": "implementer",
+                    "depends_on": [],
+                    "inputs": {"task": {"input": "task"}},
+                    "permissions": ws_perms,
+                },
+                {
+                    "id": "ws-b",
+                    "ref": ws_ref_doc,
+                    "role": "implementer",
+                    "depends_on": [],
+                    "inputs": {"task": {"input": "task"}},
+                    "permissions": ws_perms,
+                },
+                {
+                    "id": "review",
+                    "ref": ro_ref_doc,
+                    "role": "reviewer",
+                    "depends_on": ["ws-a"],
+                    "inputs": {"task": {"input": "task"}},
+                    "permissions": ro_perms,
+                },
+            ],
+        }),
+        encoding="utf-8",
+    )
+    workflow_definitions.import_bundle(state, wf_dir)
+
+    recorded_heads: dict[tuple[int, str], str] = {}
+
+    def runner(req: dict[str, Any]) -> dict[str, Any]:
+        round_num = int(req["round"])
+        path = str(req["leaf"]["path"])
+        if path == "root/ws-a":
+            (repo / "a.txt").write_text(f"a-r{round_num}\n", encoding="utf-8")
+            subprocess.run(["git", "add", "a.txt"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", f"ws-a r{round_num}"], cwd=repo, check=True)
+            recorded_heads[(round_num, "ws-a")] = _git_output(repo, "rev-parse", "HEAD")
+            return {"status": "succeeded", "summary": f"ws-a r{round_num}", "response": "ws-a"}
+        if path == "root/ws-b":
+            (repo / "b.txt").write_text(f"b-r{round_num}\n", encoding="utf-8")
+            subprocess.run(["git", "add", "b.txt"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", f"ws-b r{round_num}"], cwd=repo, check=True)
+            recorded_heads[(round_num, "ws-b")] = _git_output(repo, "rev-parse", "HEAD")
+            return {"status": "succeeded", "summary": f"ws-b r{round_num}", "response": "ws-b"}
+        verdict = "request-changes" if round_num < 3 else "approve"
+        return {"status": "succeeded", "summary": f"review r{round_num}", "verdict": verdict, "response": verdict}
+
+    # Part 1: revise_from="root/ws-a" re-runs ws-a in R2 & R3 while ws-b stays carried over from R1 (last in leaves!).
+    run = engine.start_run(
+        state,
+        raw_config={
+            "schema_version": 1,
+            "project": "demo",
+            "workflow": "test-multi-ws-order",
+            "goal": "Verify multi-workspace-leaf ordering",
+            "workspace_dir": str(repo),
+            "loop": {"revise_from": "root/ws-a"},
+            "auto_accept": False,
+            "budget": {"max_rounds": 5, "wall_seconds": 3600},
+        },
+        options=engine.StartOptions(leaf_runner=runner),
+    )
+    assert run["status"] == "awaiting_acceptance" and run["round"] == 3
+    leaf_paths = [leaf["path"] for leaf in run["leaves"]]
+    assert leaf_paths.index("root/ws-a") < leaf_paths.index("root/ws-b")
+    assert (2, "ws-a") in recorded_heads and (2, "ws-b") not in recorded_heads
+
+    # Rollback to R2 MUST pick ws-a's R2 head (completed_round=2), NOT ws-b's carried-over R1 head (last in leaves)!
+    rolled = engine.decide_run(
+        state,
+        run["run_id"],
+        "rollback",
+        engine.DecisionOptions(
+            to_round=2,
+            expected_decision_id=run["pending_decision"]["decision_id"],
+            auto_advance=False,
+        ),
+    )
+    assert rolled["rollback_history"][-1]["target_head"] == recorded_heads[(2, "ws-a")]
+    assert _git_output(repo, "rev-parse", "HEAD") == recorded_heads[(2, "ws-a")]
+    assert (repo / "a.txt").read_text(encoding="utf-8") == "a-r2\n"
+    assert (repo / "b.txt").read_text(encoding="utf-8") == "b-r1\n"
+
+    # Part 2: In R1 (both ws-a and ws-b ran, ws-a then ws-b), reversing leaves order STILL selects ws-b via event seq!
+    run_dir, live_doc = _store.load_run_state(state, run["run_id"])
+    ctx = _checkpoints.ExecContext(state, run_dir)
+    reversed_leaves = list(reversed(live_doc["leaves"]))
+    assert [lf["path"] for lf in reversed_leaves].index("root/ws-b") < [lf["path"] for lf in reversed_leaves].index("root/ws-a")
+    resolved_r1 = _checkpoints._resolve_verified_rollback_target(ctx, live_doc, reversed_leaves, 1, repo)
+    assert resolved_r1.target_head == recorded_heads[(1, "ws-b")]
+
+    # Part 3: Missing leaf_completed event in events.jsonl fails closed instead of guessing leaves order.
+    ev_path = run_dir / "events.jsonl"
+    orig_events = ev_path.read_text(encoding="utf-8")
+    filtered = "\n".join(
+        line for line in orig_events.splitlines()
+        if not ('"event":"leaf_completed"' in line.replace(" ", "") and '"root/ws-a"' in line and '"round":1' in line.replace(" ", ""))
+    ) + "\n"
+    ev_path.write_text(filtered, encoding="utf-8")
+    try:
+        with pytest.raises(ValueError, match="unambiguous execution order"):
+            _checkpoints._resolve_verified_rollback_target(ctx, live_doc, live_doc["leaves"], 1, repo)
+    finally:
+        ev_path.write_text(orig_events, encoding="utf-8")
+
+    # Part 4: Unlinked multi-leaf chain in the same round (external commit between ws-a and ws-b) fails closed!
+    repo_u = tmp_path / "unlinked_repo"
+    _init_git_repo(repo_u)
+    state_u = State(tmp_path / "unlinked_state")
+    projects.create(state_u, "demo", repo_u)
+    workflow_definitions.install_preset(state_u, "training-optimization-loop")
+    workflow_definitions.import_bundle(state_u, wf_dir)
+
+    def runner_u(req: dict[str, Any]) -> dict[str, Any]:
+        path = str(req["leaf"]["path"])
+        if path in ("root/ws-a", "root/ws-b"):
+            fname = "a.txt" if path == "root/ws-a" else "b.txt"
+            (repo_u / fname).write_text(f"{path}\n", encoding="utf-8")
+            subprocess.run(["git", "add", fname], cwd=repo_u, check=True)
+            subprocess.run(["git", "commit", "-qm", path], cwd=repo_u, check=True)
+            return {"status": "succeeded", "summary": path, "response": path}
+        return {"status": "succeeded", "summary": "approve", "verdict": "approve", "response": "approve"}
+
+    paused_u = engine.start_run(
+        state_u,
+        raw_config={
+            "schema_version": 1,
+            "project": "demo",
+            "workflow": "test-multi-ws-order",
+            "goal": "Verify unlinked multi-leaf head chain rejection",
+            "workspace_dir": str(repo_u),
+            "checkpoints": {"ws-a": {"mode": "human", "when": "after"}},
+            "auto_accept": False,
+            "budget": {"max_rounds": 4, "wall_seconds": 3600},
+        },
+        options=engine.StartOptions(leaf_runner=runner_u),
+    )
+    assert paused_u["status"] == "awaiting_decision"
+    # Inject out-of-band external commit while paused so ws-b's round_start_head != ws-a's round_end_head!
+    (repo_u / "external.txt").write_text("out-of-band\n", encoding="utf-8")
+    subprocess.run(["git", "add", "external.txt"], cwd=repo_u, check=True)
+    subprocess.run(["git", "commit", "-qm", "out of band commit"], cwd=repo_u, check=True)
+    done_u = engine.decide_run(
+        state_u,
+        paused_u["run_id"],
+        "approve",
+        engine.DecisionOptions(
+            expected_decision_id=paused_u["pending_decision"]["decision_id"],
+            leaf_runner=runner_u,
+        ),
+    )
+    assert done_u["status"] == "awaiting_acceptance"
+    with pytest.raises(ValueError, match="Unlinked multi-leaf workspace chain"):
+        engine.decide_run(
+            state_u,
+            paused_u["run_id"],
+            "rollback",
+            engine.DecisionOptions(
+                to_round=1,
+                expected_decision_id=done_u["pending_decision"]["decision_id"],
+                auto_advance=False,
+            ),
+        )
+
+
+def test_rollback_mid_crash_ref_idempotency_and_options_git_status_ok_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2-2 & P2-3: Pre-existing abandoned ref pointing to tip_sha is reused idempotently; git_status_ok=False omits rollback option."""
+    state, repo, run, heads, _ = _run_two_rounds_to_acceptance(tmp_path / "p2_case", monkeypatch)
+    run_id = run["run_id"]
+    did = run["pending_decision"]["decision_id"]
+
+    # P2-3: _snapshot_has_rollback_head requires git_status_ok is True.
+    fake_snap = {
+        "node_states": {
+            "root/execute": {
+                "status": "completed",
+                "workspace_receipt": {"git_status_ok": False, "round_end_head": heads["r1"]},
+            }
+        }
+    }
+    assert _checkpoints._snapshot_has_rollback_head(fake_snap, ["root/execute"]) is False
+    fake_snap["node_states"]["root/execute"]["workspace_receipt"]["git_status_ok"] = True
+    assert _checkpoints._snapshot_has_rollback_head(fake_snap, ["root/execute"]) is True
+
+    # P2-2: Simulate mid-rollback crash where primary abandoned ref already exists pointing to exact tip_sha (heads["r2"]).
+    primary_ref = f"refs/ergora/abandoned/{run_id}/r2"
+    subprocess.run(["git", "update-ref", "--no-deref", primary_ref, heads["r2"], "0" * 40], cwd=repo, check=True)
+    rolled = engine.decide_run(
+        state,
+        run_id,
+        "rollback",
+        engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
+    )
+    assert rolled["round"] == 3
+    assert rolled["rollback_history"][-1]["abandoned_ref"] == primary_ref
+    assert _git_output(repo, "rev-parse", "HEAD") == heads["r1"]
+    assert _git_output(repo, "rev-parse", "--verify", f"{primary_ref}^{{commit}}") == heads["r2"]
+    assert f"{primary_ref}-{did[:8]}" not in _git_output(repo, "for-each-ref", "refs/ergora/abandoned")
+
+    # P1-1: Stale loop_feedback on a partial node_checkpoint rollback is NOT copied into the partial archived entry.
+    state_p = State(tmp_path / "p1_partial_lf" / "state")
+    repo_p = tmp_path / "p1_partial_lf" / "repo"
+    _init_git_repo(repo_p)
+    projects.create(state_p, "demo", repo_p)
+    runner_p = _make_workspace_runner(repo_p, round_values={1: 7}, seen_start_heads=[])
+    run_p = engine.start_run(
+        state_p,
+        raw_config={
+            "schema_version": 1,
+            "project": "demo",
+            "workflow": "training-optimization-loop",
+            "goal": "Partial rollback loop_feedback hygiene",
+            "workspace_dir": str(repo_p),
+            "auto_accept": False,
+            "checkpoints": {"review": {"mode": "human", "when": "before"}},
+            "budget": {"max_rounds": 4, "wall_seconds": 3600},
+        },
+        options=engine.StartOptions(leaf_runner=runner_p),
+    )
+    run_dir_p, doc_p = _store.load_run_state(state_p, run_p["run_id"])
+    doc_p["loop_feedback"] = {"round": 1, "falsified_constraints": [{"card_id": "stale-r1"}]}
+    doc_p["committed_loop_round"] = 1
+    _store.save_run_state(run_dir_p, doc_p)
+    rolled_p = engine.decide_run(
+        state_p,
+        run_p["run_id"],
+        "rollback",
+        engine.DecisionOptions(
+            to_round=1,
+            expected_decision_id=doc_p["pending_decision"]["decision_id"],
+            auto_advance=False,
+        ),
+    )
+    assert rolled_p["round_history"][-1]["partial"] is True
+    assert "loop_feedback" not in rolled_p
+    assert "committed_loop_round" not in rolled_p
+    assert "loop_feedback" not in rolled_p["round_history"][-1]
+
 
 
 

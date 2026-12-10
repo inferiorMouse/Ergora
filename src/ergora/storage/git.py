@@ -446,6 +446,61 @@ def locate_git_dirs(repository: Path) -> tuple[Path, Path, Path] | None:
     return _locate_git_dirs_pure_python(repository)
 
 
+def _resolve_git_pointer_file(base_dir: Path, pointer_path: Path, label: str) -> Path:
+    if not os.path.lexists(pointer_path):
+        raise ValueError(f"Missing required {label} in linked Git worktree")
+    raw = _read_bounded_regular(pointer_path, 4096).decode("utf-8", errors="strict").strip()
+    if not raw:
+        raise ValueError(f"Empty {label} in linked Git worktree")
+    target = Path(raw)
+    return (target if target.is_absolute() else (base_dir / target)).resolve()
+
+
+def _verify_linked_gitfile_backlinks(
+    dot_git: Path,
+    worktree_root: Path,
+    real_git_dir: Path,
+    common_git_dir: Path,
+) -> None:
+    raw_gitfile = _read_bounded_regular(dot_git, 4096).decode("utf-8", errors="strict").strip()
+    target_text = raw_gitfile[len("gitdir:"):].strip()
+    raw_git_path = Path(target_text)
+    raw_resolved = raw_git_path if raw_git_path.is_absolute() else (worktree_root / raw_git_path)
+    if raw_resolved.is_symlink() or not real_git_dir.is_dir():
+        raise ValueError("Refusing symlink or missing gitdir target in workspace .git file")
+    backlink = _resolve_git_pointer_file(real_git_dir, real_git_dir / "gitdir", "gitdir backlink")
+    if backlink != dot_git.resolve():
+        raise ValueError("Refusing forged .git file: linked worktree gitdir backlink does not point to workspace")
+    common_backlink = _resolve_git_pointer_file(real_git_dir, real_git_dir / "commondir", "commondir pointer")
+    if common_backlink != common_git_dir or not common_git_dir.is_dir() or common_git_dir == real_git_dir:
+        raise ValueError("Refusing forged .git file: linked worktree commondir pointer is invalid")
+
+
+def verify_worktree_git_dirs(workspace: Path) -> tuple[Path, Path, Path]:
+    """Verify workspace is a genuine Git worktree root with intact bidirectional linked-worktree backlinks."""
+    resolved_ws = workspace.resolve()
+    dot_git = resolved_ws / ".git"
+    if not os.path.lexists(dot_git):
+        raise ValueError("workspace_dir must be a valid Git worktree root")
+    if dot_git.is_symlink():
+        raise ValueError("Refusing symlink .git metadata in workspace repository")
+    located = _locate_git_dirs_pure_python(resolved_ws)
+    if located is None or located[0] != resolved_ws:
+        raise ValueError("workspace_dir must be a valid Git worktree root")
+    worktree_root, real_git_dir, common_git_dir = located
+    dot_git_st = os.lstat(dot_git)
+    if stat.S_ISDIR(dot_git_st.st_mode):
+        if os.path.lexists(real_git_dir / "commondir"):
+            raise ValueError("Refusing unexpected commondir redirect inside primary .git directory")
+        if real_git_dir != dot_git.resolve() or common_git_dir != real_git_dir:
+            raise ValueError("Primary .git directory identity mismatch")
+        return worktree_root, real_git_dir, common_git_dir
+    if not stat.S_ISREG(dot_git_st.st_mode):
+        raise ValueError("Unsupported .git entry type in workspace repository")
+    _verify_linked_gitfile_backlinks(dot_git, worktree_root, real_git_dir, common_git_dir)
+    return worktree_root, real_git_dir, common_git_dir
+
+
 def _detect_sha256_object_format(common_git_dir: Path) -> bool:
     """Detect extensions.objectformat=sha256 via bounded pure-Python text scan (no git execution)."""
     cfg_path = common_git_dir / "config"

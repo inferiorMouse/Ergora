@@ -114,6 +114,7 @@ REVIEWER_ALLOWED_FEEDBACK_SOURCES = frozenset({
     "operator-acceptance",
     "operator-checkpoint",
     "operator-guidance",
+    "operator-rollback",
     "spec",
     "user",
 })
