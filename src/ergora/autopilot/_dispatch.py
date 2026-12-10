@@ -24,6 +24,7 @@ import ergora.agents.runs as agent_runs
 import ergora.definitions.workflows as workflow_definitions
 import ergora.evidence.agent_sources as agent_sources
 from ergora.agents import flow_map, graphs
+from ergora.agents.backend_adapters.quota import PROVIDER_QUOTA_EXHAUSTED
 from ergora.autopilot import (
     _agent_receipts,
     _checkpoints,
@@ -31,6 +32,7 @@ from ergora.autopilot import (
     _evidence,
     _owner_receipts,
     _projections,
+    _provenance,
     _receipts,
     _store,
     _workspace,
@@ -231,12 +233,22 @@ def _selected_route(run: dict[str, Any], path: str) -> dict[str, Any] | None:
     return next((route for route in routes if isinstance(route, dict) and route.get("path") == path), None)
 
 
-def _effective_compiled_limit(run: dict[str, Any], path: str) -> int:
-    config_limit = int(run["config"]["budget"]["max_prompt_bytes"])
+def _effective_leaf_tool(run: dict[str, Any], path: str, *, run_dir: Path | None = None) -> str | None:
+    override = _provenance.verified_leaf_fallback_decision(
+        run, path, target_round=run.get("round"), run_dir=run_dir,
+    )
+    if override is not None:
+        return str(override["backend"])
     selected = _selected_route(run, path)
-    if selected is None:
+    return str(selected["tool"]) if selected is not None else None
+
+
+def _effective_compiled_limit(run: dict[str, Any], path: str, *, run_dir: Path | None = None) -> int:
+    config_limit = int(run["config"]["budget"]["max_prompt_bytes"])
+    tool = _effective_leaf_tool(run, path, run_dir=run_dir)
+    if tool is None:
         return config_limit
-    adapter = agent_backends.for_binding({"tool": selected["tool"]})
+    adapter = agent_backends.for_binding({"tool": tool})
     transport_limit = adapter.max_prompt_bytes(effective_leaf_mode(run["config"], path, run=run))
     return config_limit if transport_limit is None else min(config_limit, transport_limit)
 
@@ -266,11 +278,13 @@ def _compiled_prompt_bytes(composition: dict[str, Any], path: str, task: LeafTas
     return request["prompt_bytes"]
 
 
-def _backend_overflow_detail(run: dict[str, Any], path: str, compiled_bytes: int) -> str:
-    selected = _selected_route(run, path)
-    if selected is None:
+def _backend_overflow_detail(
+    run: dict[str, Any], path: str, compiled_bytes: int, *, run_dir: Path | None = None,
+) -> str:
+    tool = _effective_leaf_tool(run, path, run_dir=run_dir)
+    if tool is None:
         return ""
-    adapter = agent_backends.for_binding({"tool": selected["tool"]})
+    adapter = agent_backends.for_binding({"tool": tool})
     try:
         adapter.check_prompt_size(effective_leaf_mode(run["config"], path, run=run), compiled_bytes)
     except ValueError as error:
@@ -469,11 +483,13 @@ def _raise_upstream_capacity_error(
     leaf: dict[str, Any],
     actual_bytes: int,
     producer_info: tuple[str, Any],
+    *,
+    run_dir: Path | None = None,
 ) -> None:
     producer_path, run_id = producer_info
-    effective_limit = _effective_compiled_limit(run, leaf["path"])
+    effective_limit = _effective_compiled_limit(run, leaf["path"], run_dir=run_dir)
     shortfall = actual_bytes - effective_limit
-    backend_detail = _backend_overflow_detail(run, leaf["path"], actual_bytes)
+    backend_detail = _backend_overflow_detail(run, leaf["path"], actual_bytes, run_dir=run_dir)
     raise workflow_definitions.PromptCapacityError(
         f"Autopilot leaf {leaf['path']} cannot fit its complete prompt and exceeds its {effective_limit} byte "
         f"prompt limit with upstream evidence from {producer_path} (Run {run_id}): "
@@ -576,7 +592,7 @@ def _fit_upstream_entries(
     if not entries:
         return [], []
     diagnostic, composition = sizing
-    effective_limit = _effective_compiled_limit(run, leaf["path"])
+    effective_limit = _effective_compiled_limit(run, leaf["path"], run_dir=ctx.run_dir)
     inline_lines = ["", UPSTREAM_HEADING, *(line for entry in entries for line in entry.inline_lines)]
     if _compiled_upstream_bytes(run, leaf, inline_lines, diagnostic, composition) <= effective_limit:
         return inline_lines, []
@@ -588,7 +604,7 @@ def _fit_upstream_entries(
     )
     if not can_spill:
         actual, producer = _first_overflow_producer(run, leaf, entries, sizing, effective_limit)
-        _raise_upstream_capacity_error(run, leaf, actual, producer)
+        _raise_upstream_capacity_error(run, leaf, actual, producer, run_dir=ctx.run_dir)
     existing_external, _ = _store.leaf_read_grants(ctx.run_dir, run, leaf)
     max_new = max(0, _store.MAX_EXTERNAL_ARTIFACTS - len(existing_external or {}))
     spilled_indices: set[int] = set()
@@ -608,7 +624,7 @@ def _fit_upstream_entries(
             break
     if actual > effective_limit:
         last = entries[-1]
-        _raise_upstream_capacity_error(run, leaf, actual, (last.producer_leaf["path"], last.run_id))
+        _raise_upstream_capacity_error(run, leaf, actual, (last.producer_leaf["path"], last.run_id), run_dir=ctx.run_dir)
     return _materialize_spilled_upstream(ctx, entries, spilled_indices)
 
 
@@ -1771,13 +1787,18 @@ def routing_for_leaf(routing: dict[str, Any], role: str, *, leaf_path: str | Non
 
 
 def _check_compiled_prompt_capacity(
-    run: dict[str, Any], composition: dict[str, Any], path: str, task: LeafTask, limit: int,
+    run: dict[str, Any],
+    composition: dict[str, Any],
+    path: str,
+    task_limit: tuple[LeafTask, int],
+    *,
+    run_dir: Path | None = None,
 ) -> None:
+    task, limit = task_limit
     request, _ = workflow_definitions.compile_input(composition, path, task.content, limit, shared_task_bytes=task.shared_size)
-    routes = (run.get("admission") or {}).get("routes", ())
-    selected = next((route for route in routes if route["path"] == path), None)
-    if selected is not None:
-        adapter = agent_backends.for_binding({"tool": selected["tool"]})
+    tool = _effective_leaf_tool(run, path, run_dir=run_dir)
+    if tool is not None:
+        adapter = agent_backends.for_binding({"tool": tool})
         try:
             adapter.check_prompt_size(effective_leaf_mode(run["config"], path, run=run), request["prompt_bytes"])
         except ValueError as error:
@@ -1794,7 +1815,7 @@ def check_initial_prompt_capacity(
         if budget is None or budget["base_headroom_bytes"] >= 0:
             continue
         try:
-            _check_compiled_prompt_capacity(run, composition, leaf["path"], build_leaf_task(run, leaf), limit)
+            _check_compiled_prompt_capacity(run, composition, leaf["path"], (build_leaf_task(run, leaf), limit))
         except workflow_definitions.PromptCapacityError as error:
             raise ValueError(
                 f"Autopilot leaf {leaf['path']}: {error} (base_headroom_bytes={budget['base_headroom_bytes']})"
@@ -1846,6 +1867,13 @@ def _timeout_outcome_details(
     return "wall_timeout", err_text or "wall_seconds budget timeout"
 
 
+def _quota_failure_fields(doc: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
+    if doc.get("failure_kind") != PROVIDER_QUOTA_EXHAUSTED:
+        return None, None
+    raw_diag = doc.get("failure_diagnostic")
+    return PROVIDER_QUOTA_EXHAUSTED, dict(raw_diag) if isinstance(raw_diag, dict) else None
+
+
 def outcome_from_custom_runner(
     result_doc: dict[str, Any],
     role: str,
@@ -1873,7 +1901,17 @@ def outcome_from_custom_runner(
         )
     if status != "succeeded":
         err = str(result_doc.get("error") or status)
-        return LeafOutcome(status=status, summary=err, verdict=None, output_sha256=None, response_excerpt=None, error=err)
+        failure_kind, failure_diag = _quota_failure_fields(result_doc) if status == "failed" else (None, None)
+        return LeafOutcome(
+            status=status,
+            summary=err,
+            verdict=None,
+            output_sha256=None,
+            response_excerpt=None,
+            error=err,
+            failure_kind=failure_kind,
+            failure_diagnostic=failure_diag,
+        )
     payload = result_doc.get("result")
     summary, verdict, excerpt = _agent_receipts.extract_structured_fields(payload, role)
     if not summary and isinstance(result_doc.get("summary"), str) and result_doc["summary"].strip():
@@ -1979,7 +2017,17 @@ def _verified_failed_outcome(observed: dict[str, Any], target: LeafVerificationT
     if "workspace routing discovery failed" in summary and routing.get("source") == "default-ignore-user-config":
         summary += f". {_CODEX_CONFIG_REMEDIATION}"
     summary = summary[:MAX_SUMMARY_CHARS]
-    return LeafOutcome(status="failed", summary=summary, verdict=None, output_sha256=None, response_excerpt=None, error=summary)
+    failure_kind, failure_diag = _quota_failure_fields(run_meta)
+    return LeafOutcome(
+        status="failed",
+        summary=summary,
+        verdict=None,
+        output_sha256=None,
+        response_excerpt=None,
+        error=summary,
+        failure_kind=failure_kind,
+        failure_diagnostic=failure_diag,
+    )
 
 
 def _inspected_timeout(run_meta: dict, target: LeafVerificationTarget) -> LeafOutcome:
@@ -2118,6 +2166,8 @@ def _fit_leaf_task(
     composition: dict[str, Any],
     leaf: dict[str, Any],
     context: tuple[list[str], dict[str, Any], Path | None],
+    *,
+    run_dir: Path | None = None,
 ) -> LeafTask:
     upstream, diagnostic, round_evidence_dir = context
     limit = run["config"]["budget"]["max_prompt_bytes"]
@@ -2128,7 +2178,7 @@ def _fit_leaf_task(
     )
     if candidate_run["initial_context"].get("recalled_lessons"):
         try:
-            _check_compiled_prompt_capacity(candidate_run, composition, path, task, limit)
+            _check_compiled_prompt_capacity(candidate_run, composition, path, (task, limit), run_dir=run_dir)
             return _with_factual_tail_digest(candidate_run, leaf, task)
         except workflow_definitions.PromptCapacityError:
             candidate_run = _without_lessons(candidate_run)
@@ -2142,7 +2192,7 @@ def _fit_leaf_task(
     notes = list(candidate_run.get("feedback_notes") or ())
     while len(notes) > 1:
         try:
-            _check_compiled_prompt_capacity(candidate_run, composition, path, task, limit)
+            _check_compiled_prompt_capacity(candidate_run, composition, path, (task, limit), run_dir=run_dir)
             return _with_factual_tail_digest(candidate_run, leaf, task)
         except workflow_definitions.PromptCapacityError:
             notes = notes[1:]
@@ -2155,10 +2205,10 @@ def _fit_leaf_task(
                 round_evidence_dir=round_evidence_dir,
             )
     try:
-        _check_compiled_prompt_capacity(candidate_run, composition, path, task, limit)
+        _check_compiled_prompt_capacity(candidate_run, composition, path, (task, limit), run_dir=run_dir)
     except workflow_definitions.PromptCapacityError as error:
         actual_bytes = _compiled_prompt_bytes(composition, path, task)
-        eff_limit = _effective_compiled_limit(run, path)
+        eff_limit = _effective_compiled_limit(run, path, run_dir=run_dir)
         sources = ", ".join(f"{dep} (Run {run['node_states'][dep]['last_run_id']})" for dep in leaf["depends_on"])
         detail = f" including upstream evidence from {sources}" if sources else ""
         raise workflow_definitions.PromptCapacityError(
@@ -2224,7 +2274,7 @@ def _compile_leaf_tasks(
                 ctx.run_dir, run["round"], attempt_id, exclusive=True,
             )
         drop_dir = drop_binding[0] if drop_binding is not None else None
-        task = _fit_leaf_task(run, composition, leaf, (upstream, diagnostic, drop_dir))
+        task = _fit_leaf_task(run, composition, leaf, (upstream, diagnostic, drop_dir), run_dir=ctx.run_dir)
         envelope = None
         if (
             _agent_receipts.requires_leaf_envelope(run, leaf, dispatch_budget=run["config"]["budget"])
@@ -2470,7 +2520,30 @@ def _read_binding_pins(run, directory):
     return _store.read_admitted_leaf_bindings(directory, run)
 
 
-def _ticket_routing(run, leaf, pins):
+def _apply_verified_fallback_routing(
+    run: dict[str, Any], path: str, mode: str, resolved: dict[str, Any], *, run_dir: Path | None = None,
+) -> dict[str, Any]:
+    override = _provenance.verified_leaf_fallback_decision(
+        run, path, target_round=run.get("round"), run_dir=run_dir,
+    )
+    if override is None:
+        return resolved
+    if override["mode"] != mode:
+        raise ValueError(f"Autopilot fallback override mode differs from admitted mode for {path}")
+    binding = dict(override["binding"])
+    spec = catalog.tool_effort_spec(binding["tool"])
+    return {
+        **resolved,
+        "binding_override": binding,
+        "backend": binding["tool"],
+        "model": binding.get("model"),
+        "effort": binding.get(spec[0]) if spec else None,
+        "allow_provider_switch": True,
+        "backend_reason": override["reason"],
+    }
+
+
+def _ticket_routing(run, leaf, pins, *, run_dir: Path | None = None):
     path = leaf["path"]
     routing = routing_for_leaf(run["config"]["routing"], leaf["role"], leaf_path=path)
     if "capability" in leaf:
@@ -2479,14 +2552,15 @@ def _ticket_routing(run, leaf, pins):
     row = _selected_route(run, path)
     if pins is None:
         if not row:
-            return routing
+            return _apply_verified_fallback_routing(run, path, mode, routing, run_dir=run_dir)
         if row["mode"] != mode:
             raise ValueError(f"Autopilot route differs from the admitted leaf binding: {path}")
         admitted_model = row.get("model")
         if admitted_model is None and graphs.effective_leaf_model({"tool": row["tool"]}, routing["codex_config"], mode) is not None:
             raise ValueError(f"Autopilot route differs from the admitted leaf binding: {path}")
-        return {**routing, "backend": row["tool"], "model": admitted_model,
+        base = {**routing, "backend": row["tool"], "model": admitted_model,
                 "backend_reason": routing["backend_reason"] or row["source"]}
+        return _apply_verified_fallback_routing(run, path, mode, base, run_dir=run_dir)
     pin = pins[path]
     binding = pin["binding"]
     model = binding.get("model")
@@ -2494,8 +2568,9 @@ def _ticket_routing(run, leaf, pins):
             or row.get("model") != model or graphs.effective_leaf_model(binding, routing["codex_config"], mode) != model):
         raise ValueError(f"Autopilot route differs from the admitted leaf binding: {path}")
     spec = catalog.tool_effort_spec(binding["tool"])
-    return {**routing, "binding_override": binding, "backend": binding["tool"], "model": binding.get("model"),
+    base = {**routing, "binding_override": binding, "backend": binding["tool"], "model": binding.get("model"),
             "effort": binding.get(spec[0]) if spec else None, "backend_reason": routing["backend_reason"] or row["source"]}
+    return _apply_verified_fallback_routing(run, path, mode, base, run_dir=run_dir)
 
 
 def _manifest_if_needed(run: dict[str, Any], path: str, run_dir: Path) -> dict[str, Any] | None:
@@ -2915,10 +2990,11 @@ def _pending_budget_ticket(
         or remaining > float(run["config"]["budget"]["wall_seconds"]) - run["execution_elapsed_seconds"]
     ):
         raise ValueError("Uncommitted Autopilot reservation lacks its original bounded deadline")
-    pins = _read_binding_pins(run, Path(attempt["input_dir"]).parent.parent)
+    run_dir = Path(attempt["input_dir"]).parent.parent
+    pins = _read_binding_pins(run, run_dir)
     normalized = (payload, None, None) if isinstance(payload, bytes) else payload
     ticket = _dispatch_ticket(
-        run, leaf, attempt, normalized, _ticket_routing(run, leaf, pins),
+        run, leaf, attempt, normalized, _ticket_routing(run, leaf, pins, run_dir=run_dir),
     )
     if (
         ticket.grant_sha256 != attempt.get("grant_sha256")
@@ -3063,7 +3139,7 @@ def prepare_tickets_locked(
             raise ValueError("Cannot recover an uncommitted Autopilot backfill inside an active window")
         return _recover_reservation_locked(ctx, run, leaves, pending)
     pins = _read_binding_pins(run, ctx.run_dir)
-    routes = {leaf["path"]: _ticket_routing(run, leaf, pins) for leaf in leaves}
+    routes = {leaf["path"]: _ticket_routing(run, leaf, pins, run_dir=ctx.run_dir) for leaf in leaves}
     tasks = _compile_leaf_tasks(ctx, run, leaves, manifest)
     staged = _stage_prepared_inputs(ctx, run, tasks, manifest, window_started)
     if staged is None:
@@ -3273,6 +3349,7 @@ def _invoke_agent_backend(
     has_failed_timing = status == "failed" and isinstance(result_doc.get("stage_timing_sha256"), str)
     if status != "succeeded" and not has_failed_timing:
         err = str(result_doc.get("error") or status)
+        failure_kind, failure_diag = _quota_failure_fields(result_doc) if status == "failed" else (None, None)
         return LeafOutcome(
             status=status,
             summary=err,
@@ -3281,6 +3358,8 @@ def _invoke_agent_backend(
             response_excerpt=None,
             needs_reconciliation=status in ("preparing", "running", "unknown"),
             error=err,
+            failure_kind=failure_kind,
+            failure_diagnostic=failure_diag,
         )
     return inspect_verified_leaf_outcome(
         ctx.state,

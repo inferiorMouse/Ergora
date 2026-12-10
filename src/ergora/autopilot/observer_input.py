@@ -17,6 +17,7 @@ from ergora.autopilot import (
     _dispatch,
     _events,
     _owner_receipts,
+    _provenance,
     _receipts,
     _scheduler,
     _store,
@@ -27,12 +28,55 @@ from ergora.autopilot.specialist_selection import verify_frozen_selection
 from ergora.definitions import workflows
 from ergora.evidence import agent_sources
 from ergora.improvement import lessons, memory
-from ergora.storage.assets import canonical_sha256, decode_record, read_regular_bytes
+from ergora.storage.assets import canonical_json_bytes, canonical_sha256, decode_record, read_regular_bytes
 from ergora.storage.git import GitMaterials
 from ergora.storage.state import State
 
 _MAX_BYTES = 8 * 1024 * 1024
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+
+
+def _is_valid_plan_entry(item: object) -> bool:
+    if not isinstance(item, dict):
+        return False
+    name = item.get("event")
+    if not isinstance(name, str) or not name.strip():
+        return False
+    return name == "decision_recorded" or isinstance(item.get("details"), dict)
+
+
+def _validate_decision_plan(decision: dict[str, Any]) -> list[dict[str, Any]]:
+    is_quota = (
+        decision.get("kind") == _provenance.QUOTA_DECISION_KIND
+        or decision.get("action") == "retry"
+        or "effective_binding" in decision
+    )
+    if "planned_events" not in decision and not is_quota:
+        return []
+    plan_list = decision.get("planned_events")
+    if not isinstance(plan_list, list) or not plan_list or any(not _is_valid_plan_entry(item) for item in plan_list):
+        raise ValueError("Committed decision is missing required planned_events")
+    names = [item["event"] for item in plan_list]
+    if "decision_recorded" not in names:
+        raise ValueError("Committed decision planned_events lacks decision_recorded")
+    if decision.get("action") == "retry" and decision.get("effective_binding") is not None:
+        if _provenance.FALLBACK_APPROVED_EVENT not in names:
+            raise ValueError("Fallback decision planned_events lacks provider_fallback_approved")
+    elif decision.get("action") == "retry" and _provenance.QUOTA_RETRY_EVENT not in names:
+        raise ValueError("Quota retry decision planned_events lacks quota_retry_approved")
+    return plan_list
+
+
+def _observed_decision_events(events: list[dict[str, Any]]) -> list[tuple[Any, int, Any, dict[str, Any]]]:
+    observed: list[tuple[Any, int, Any, dict[str, Any]]] = []
+    for event in events:
+        if "decision_id" not in event:
+            continue
+        slot = event.get("event_slot")
+        if type(slot) is not int:
+            raise ValueError("Raw checkpoint event has invalid non-integer event_slot")
+        observed.append((event["decision_id"], slot, event["event"], event["details"]))
+    return observed
 
 
 def _raw_events(directory: Path, run: dict) -> list[dict]:
@@ -52,11 +96,11 @@ def _raw_events(directory: Path, run: dict) -> list[dict]:
             events.append(event)
     planned = []
     for decision in run["decision_history"]:
-        for slot, plan in enumerate(decision.get("planned_events", [])):
+        for slot, plan in enumerate(_validate_decision_plan(decision)):
             details = (plan["details"] if plan["event"] != "decision_recorded" else
                        {k: v for k, v in decision.items() if k not in {"planned_events", "carryover_blockers"}})
             planned.append((decision["decision_id"], slot, plan["event"], details))
-    if [(e["decision_id"], e.get("event_slot"), e["event"], e["details"]) for e in events if "decision_id" in e] != planned:
+    if canonical_json_bytes(_observed_decision_events(events)) != canonical_json_bytes(planned):
         raise ValueError("Raw checkpoint events differ from committed decisions")
     return events
 
@@ -582,6 +626,23 @@ def _failed_attempt(state, directory, view, leaf, node, events):
     return tokens, signal
 
 
+def _record_budget_extension(
+    history: dict[tuple[int, str], list[tuple[str, dict[str, Any]]]],
+    details: dict[str, Any],
+) -> None:
+    round_num = details["round"]
+    explicit = details.get("reopened_leaves")
+    if isinstance(explicit, list):
+        for path in explicit:
+            history.setdefault((round_num, path), []).append(("budget_extended", details))
+        return
+    for (rnum, _path), steps in history.items():
+        if rnum == round_num and steps and steps[-1][0] == "leaf_failed":
+            end = steps[-1][1]
+            if end.get("status") == "cancelled" or end.get("timeout_reason") == "wall_timeout":
+                steps.append(("budget_extended", details))
+
+
 def _collect_retry_history(events: list[dict[str, Any]]) -> dict[tuple[int, str], list[tuple[str, dict[str, Any]]]]:
     history: dict[tuple[int, str], list[tuple[str, dict[str, Any]]]] = {}
     for event in events:
@@ -590,17 +651,10 @@ def _collect_retry_history(events: list[dict[str, Any]]) -> dict[tuple[int, str]
             for path in details["retried_leaves"]:
                 history.setdefault((details["round"], path), []).append((name, details))
         elif name == "budget_extended":
-            round_num = details["round"]
-            explicit = details.get("reopened_leaves")
-            if isinstance(explicit, list):
-                for path in explicit:
-                    history.setdefault((round_num, path), []).append((name, details))
-            else:
-                for (rnum, _path), steps in history.items():
-                    if rnum == round_num and steps and steps[-1][0] == "leaf_failed":
-                        end = steps[-1][1]
-                        if end.get("status") == "cancelled" or end.get("timeout_reason") == "wall_timeout":
-                            steps.append((name, details))
+            _record_budget_extension(history, details)
+        elif name in _provenance.QUOTA_REOPEN_EVENTS:
+            for path in details.get("reopened_leaves") or ():
+                history.setdefault((details["round"], path), []).append((name, details))
         elif name in {"leaf_dispatched", "leaf_completed", "leaf_failed"}:
             history.setdefault((details["round"], details["node"]), []).append((name, details))
     return history
@@ -625,18 +679,26 @@ def _is_pre_launch_nonlaunch_failure(state, attempt: str, end: dict[str, Any]) -
     return True
 
 
-def _verify_dispatched_reopened_attempt(
-    state, directory, run, leaf, dispatch, end, reopen_name: str,
-) -> tuple[int | None, bool]:
-    attempt = dispatch["agent_run_id"]
-    if "capability" in leaf or end.get("agent_run_id") != attempt:
-        raise ValueError("Retry differs from the original read-only Agent attempt")
+def _require_reopen_eligibility(run: dict[str, Any], leaf: dict[str, Any], end: dict[str, Any], reopen_name: str) -> None:
     if reopen_name == "failed_leaves_retried" and not _scheduler.is_leaf_retry_eligible(run, leaf):
         raise ValueError("Retry differs from the original read-only Agent attempt")
     if reopen_name == "budget_extended" and not (
         end.get("status") == "cancelled" or end.get("timeout_reason") == "wall_timeout"
     ):
         raise ValueError("Budget extension reopened a leaf that was not wall-timed-out or cancelled")
+    if reopen_name in _provenance.QUOTA_REOPEN_EVENTS and not (
+        end.get("status") == "cancelled" or end.get("failure_kind") == _provenance.QUOTA_DECISION_KIND
+    ):
+        raise ValueError("Quota retry reopened a leaf that was not quota-exhausted or cancelled")
+
+
+def _verify_dispatched_reopened_attempt(
+    state, directory, run, leaf, dispatch, end, reopen_name: str,
+) -> tuple[int | None, bool]:
+    attempt = dispatch["agent_run_id"]
+    if "capability" in leaf or end.get("agent_run_id") != attempt:
+        raise ValueError("Retry differs from the original read-only Agent attempt")
+    _require_reopen_eligibility(run, leaf, end, reopen_name)
     if agent_sources.find_run(state, run["project"], attempt) is None:
         if _is_pre_launch_nonlaunch_failure(state, attempt, end):
             _seconds(end["elapsed_seconds"])
@@ -677,6 +739,7 @@ def _retry_costs(state, directory, run, leaves, events) -> tuple[dict[str, int |
         raise ValueError("Dispatch history differs from the original attempt counts")
     costs: dict[str, int | None] = {}
     metered = True
+    reopen_events = frozenset({"failed_leaves_retried", "budget_extended"}) | _provenance.QUOTA_REOPEN_EVENTS
     for (_, path), steps in history.items():
         leaf = paths[path]
         if [name for name, _ in steps[-2:]] not in (["leaf_dispatched", "leaf_completed"], ["leaf_dispatched", "leaf_failed"]):
@@ -688,7 +751,7 @@ def _retry_costs(state, directory, run, leaves, events) -> tuple[dict[str, int |
             if (
                 name == "leaf_failed"
                 and offset + 1 < prefix_end
-                and steps[offset + 1][0] in ("failed_leaves_retried", "budget_extended")
+                and steps[offset + 1][0] in reopen_events
             ):
                 end = steps[offset][1]
                 if end.get("agent_run_id") is not None:
@@ -701,7 +764,7 @@ def _retry_costs(state, directory, run, leaves, events) -> tuple[dict[str, int |
                 name == "leaf_dispatched"
                 and offset + 2 < prefix_end
                 and steps[offset + 1][0] == "leaf_failed"
-                and steps[offset + 2][0] in ("failed_leaves_retried", "budget_extended")
+                and steps[offset + 2][0] in reopen_events
             ):
                 dispatch, end, reopen_name = steps[offset][1], steps[offset + 1][1], steps[offset + 2][0]
                 attempt = dispatch["agent_run_id"]

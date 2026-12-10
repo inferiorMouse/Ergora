@@ -16,6 +16,7 @@ from ergora.autopilot import (
     _checkpoints,
     _dispatch,
     _events,
+    _provenance,
     _receipts,
     _store,
     _workspace,
@@ -190,6 +191,8 @@ def _apply_observed_leaf_result(
         nstate["verdict"] = outcome.verdict
         nstate["output_sha256"] = outcome.output_sha256
         nstate["timeout_reason"] = None
+        nstate.pop("failure_kind", None)
+        nstate.pop("failure_diagnostic", None)
         nstate.pop("retry_context", None)
         nstate.pop("retry_origin", None)
         nstate.pop("last_round_start_head", None)
@@ -201,6 +204,14 @@ def _apply_observed_leaf_result(
         nstate["status"] = "cancelled" if outcome.status == "cancelled" else "failed"
         nstate["summary"] = outcome.summary
         nstate["timeout_reason"] = outcome.timeout_reason
+        if outcome.failure_kind is not None:
+            nstate["failure_kind"] = outcome.failure_kind
+        else:
+            nstate.pop("failure_kind", None)
+        if outcome.failure_diagnostic is not None:
+            nstate["failure_diagnostic"] = dict(outcome.failure_diagnostic)
+        else:
+            nstate.pop("failure_diagnostic", None)
 
 
 def _verification_policy_for_entry(run: dict[str, Any], leaf: dict, entry: dict[str, Any]) -> RunVerificationPolicy:
@@ -577,12 +588,22 @@ def _fail_from_remaining_terminal_leaf(ctx, run: dict[str, Any]) -> bool:
         return False
     leaf, nstate = prior_fail
     run["stop_reason"] = f"Leaf {leaf['short_path']} {nstate['status']}: {nstate.get('summary') or nstate['status']}"
-    _settle_failure(ctx, run, leaf, nstate.get("timeout_reason"), "after")
+    _settle_failure(ctx, run, leaf, (nstate.get("timeout_reason"), nstate.get("failure_kind")), "after")
     return True
 
 
-def _settle_failure(ctx, run, leaf, reason, phase):
-    if reason == "wall_timeout":
+def _settle_failure(
+    ctx: ExecContext,
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    failure: tuple[str | None, str | None],
+    phase: str,
+) -> None:
+    timeout_reason, failure_kind = failure
+    if failure_kind == _provenance.QUOTA_DECISION_KIND:
+        _checkpoints.pause_at_leaf(ctx, run, leaf, kind=_provenance.QUOTA_DECISION_KIND, phase=phase)
+        run["finished_at"] = None
+    elif timeout_reason == "wall_timeout":
         _checkpoints.pause_at_leaf(ctx, run, leaf, kind="budget_exhausted", phase=phase)
         run["finished_at"] = None
     else:
@@ -754,6 +775,8 @@ def commit_single_leaf_in_batch_locked(
         }
         if outcome.timeout_reason is not None:
             event_details["timeout_reason"] = outcome.timeout_reason
+        if outcome.failure_kind is not None:
+            event_details["failure_kind"] = outcome.failure_kind
         if outcome.launched is False:
             event_details["launched"] = False
         _events.append_event(ctx.run_dir, "leaf_failed", event_details, on_event=ctx.on_event)
@@ -866,7 +889,7 @@ def _record_pre_dispatch_failure_locked(
     if rejection.flow_map_block is not None:
         event_details["flow_map_block"] = dict(rejection.flow_map_block)
     _events.append_event(ctx.run_dir, "leaf_failed", event_details, on_event=ctx.on_event)
-    _settle_failure(ctx, run, leaf, rejection.timeout_reason, "before")
+    _settle_failure(ctx, run, leaf, (rejection.timeout_reason, None), "before")
     return _store.save_run_state(ctx.run_dir, run)
 
 
@@ -911,7 +934,7 @@ def _finalize_window_failure_locked(
         return False
     fail_ticket, fail_outcome = primary_failure
     run["stop_reason"] = f"Leaf {fail_ticket.leaf['short_path']} {fail_outcome.status}: {fail_outcome.summary}"
-    _settle_failure(ctx, run, fail_ticket.leaf, fail_outcome.timeout_reason, "after")
+    _settle_failure(ctx, run, fail_ticket.leaf, (fail_outcome.timeout_reason, fail_outcome.failure_kind), "after")
     _store.save_run_state(ctx.run_dir, run)
     return True
 
@@ -1322,6 +1345,7 @@ def _isolated_review_failure(run: dict, outcome: LeafOutcome) -> bool:
     return (
         outcome.status in ("failed", "timed_out") and not outcome.needs_reconciliation
         and outcome.timeout_reason != "wall_timeout"
+        and outcome.failure_kind != _provenance.QUOTA_DECISION_KIND
         and all(leaf["readonly_safe"] and leaf["role"] == "reviewer" and not leaf["depends_on"] for leaf in run["leaves"])
     )
 
@@ -1747,7 +1771,7 @@ def _locate_retry_input(ctx: ExecContext, attempt: Any, digest: str, input_dir: 
 def _is_leaf_reopen_event(name: Any, details: dict[str, Any], path: str) -> bool:
     if name == "failed_leaves_retried":
         return path in (details.get("retried_leaves") or ())
-    if name == "budget_extended":
+    if name in ("budget_extended", _provenance.QUOTA_RETRY_EVENT, _provenance.FALLBACK_APPROVED_EVENT):
         explicit = details.get("reopened_leaves")
         return not isinstance(explicit, list) or path in explicit
     return False

@@ -10,7 +10,7 @@ import uuid
 from copy import deepcopy
 from pathlib import Path
 from stat import S_ISREG
-from typing import NoReturn
+from typing import Any, NoReturn
 from urllib.parse import unquote, urlsplit
 
 from ergora.agents.backend_adapters.base import (
@@ -26,6 +26,7 @@ from ergora.agents.backend_adapters.base import (
     unique_model,
 )
 from ergora.agents.backend_adapters.headless import read_events
+from ergora.agents.backend_adapters.quota import iter_json_lines, read_bounded_tail
 from ergora.evidence import agent_sources
 from ergora.evidence.mcp_cleanup import launch_tools
 from ergora.runtime import processes
@@ -746,3 +747,43 @@ class CodexBackend(AgentBackend):
     def probe_commands(self, cwd: Path) -> list[tuple[str, list[str]]]:
         program = processes.resolve_program(self.executable(), cwd)
         return [("version", [program, "--version"]), ("authentication", [program, "login", "status"])]
+
+    def provider_terminal_error_records(self, output: Path, request: Invocation) -> list[dict[str, Any]]:
+        del request
+        raw = read_bounded_tail(output / "stdout.txt")
+        if not raw:
+            return []
+        terminal: list[dict[str, Any]] = []
+        for event in iter_json_lines(raw):
+            if event.get("type") == "turn.failed":
+                err = event.get("error")
+                terminal.append(err if isinstance(err, dict) else event)
+        return [terminal[-1]] if terminal else []
+
+    def provider_error_records(self, output: Path, request: Invocation) -> list[dict[str, Any]]:
+        del request
+        raw = read_bounded_tail(output / "stdout.txt")
+        if not raw:
+            return []
+        records: list[dict[str, Any]] = []
+        for event in iter_json_lines(raw):
+            kind = event.get("type")
+            if kind == "error":
+                records.append(event)
+            elif kind in ("item.started", "item.updated", "item.completed"):
+                item = event.get("item")
+                if isinstance(item, dict) and item.get("type") == "error":
+                    records.append(item)
+        return records
+
+    def provider_completed_turn(self, output: Path, request: Invocation) -> bool:
+        del request
+        raw = read_bounded_tail(output / "stdout.txt")
+        if not raw:
+            return False
+        terminal = [
+            event.get("type")
+            for event in iter_json_lines(raw)
+            if event.get("type") in ("turn.completed", "turn.failed")
+        ]
+        return bool(terminal) and terminal[-1] == "turn.completed"

@@ -3519,7 +3519,7 @@ def test_legacy_resume_reconciliation_and_crash_recovery(
         },
         options=engine.StartOptions(auto_advance=False),
     )
-    def record_result(_binding, role, prompt, _working, output, *args, **kwargs):
+    def record_result(binding, role, prompt, _working, output, *args, **kwargs):
         output.mkdir()
         protocol = output.with_suffix(".protocol")
         protocol.mkdir()
@@ -3529,7 +3529,10 @@ def test_legacy_resume_reconciliation_and_crash_recovery(
             result["decision"] = "approve"
         raw = json.dumps(result).encode()
         (output / "result.json").write_bytes(raw)
-        return {"status": "succeeded", "result_sha256": hashlib.sha256(raw).hexdigest()}
+        doc = {"status": "succeeded", "result_sha256": hashlib.sha256(raw).hexdigest()}
+        return agent_runs.agents.record_telemetry(
+            doc, output, agent_runs.agents.agent_backends.for_binding(binding),
+        )
 
     monkeypatch.setattr(agent_runs.agents, "invoke", record_result)
     original_run_input = agent_runs.run_input

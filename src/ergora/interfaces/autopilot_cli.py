@@ -912,14 +912,25 @@ def register_autopilot_parser(commands: Any) -> None:
     init_cmd.add_argument("--workflow", default="training-optimization", help="Bundled workflow preset")
     init_cmd.add_argument("--out", type=Path, help="Create a new file instead of writing to stdout")
 
-    decide_cmd = ops.add_parser("decide", help="Approve, revise, extend, rollback, or abort a paused Autopilot checkpoint")
+    decide_cmd = ops.add_parser(
+        "decide",
+        help="Approve, revise, extend, rollback, retry, or abort a paused Autopilot checkpoint",
+    )
     decide_cmd.add_argument("run_id", help="Autopilot run ID")
-    decide_cmd.add_argument("action", choices=("approve", "revise", "extend", "rollback", "abort"))
+    decide_cmd.add_argument("action", choices=("approve", "revise", "extend", "rollback", "retry", "abort"))
     decide_cmd.add_argument("--note", help="Operator feedback or acceptance note (required for revise)")
     decide_cmd.add_argument("--decision-id", help="Expected pending decision_id to prevent duplicate approvals")
     decide_cmd.add_argument("--wall-seconds", type=int, help="New total budget.wall_seconds ceiling for action=extend")
     decide_cmd.add_argument("--max-rounds", type=int, help="New total budget.max_rounds ceiling for action=extend")
     decide_cmd.add_argument("--to-round", type=int, help="Historical round number to roll back to for action=rollback")
+    decide_cmd.add_argument(
+        "--fallback-backend",
+        help="Explicit operator-approved fallback backend for action=retry on provider_quota_exhausted pauses",
+    )
+    decide_cmd.add_argument(
+        "--fallback-model",
+        help="Optional explicit model for --fallback-backend on provider_quota_exhausted pauses",
+    )
 
     note_cmd = ops.add_parser("note", help="Append non-blocking operator guidance to an active or paused Autopilot run")
     note_cmd.add_argument("run_id", help="Autopilot run ID")
@@ -1216,6 +1227,8 @@ def _handle_decide(state: State, args: Any) -> int:
             wall_seconds=getattr(args, "wall_seconds", None),
             max_rounds=getattr(args, "max_rounds", None),
             to_round=getattr(args, "to_round", None),
+            fallback_backend=getattr(args, "fallback_backend", None),
+            fallback_model=getattr(args, "fallback_model", None),
         ),
         carryover_blockers=list(raw_carryover) if raw_carryover else None,
     )

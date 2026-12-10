@@ -1872,7 +1872,7 @@ def decide_run(
 ) -> dict[str, Any]:
     """Commit a human decision or finish publishing a matching committed request."""
     opts = options or DecisionOptions()
-    request = _checkpoints.DecisionRequest.normalized(action, opts, carryover_blockers)
+    request = _checkpoints.DecisionRequest.from_options(action, opts, carryover_blockers)
     run: dict[str, Any] | None = None
     resumable = False
     ctx: ExecContext | None = None

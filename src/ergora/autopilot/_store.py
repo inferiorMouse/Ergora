@@ -25,6 +25,7 @@ from ergora.autopilot import (
     _evidence,
     _owner_receipts,
     _projections,
+    _provenance,
     _workspace,
     profiles,
     specialist_selection,
@@ -2485,7 +2486,7 @@ def read_admitted_leaf_bindings(run_dir: Path, run: dict[str, Any]) -> dict[str,
     pins = run_dir / "leaf-bindings.json"
     admission = run.get("admission")
     digest = admission.get("leaf_bindings_sha256") if isinstance(admission, dict) else None
-    if digest is None and not pins.exists():
+    if digest is None and not os.path.lexists(pins):
         return None  # Historical admissions created before immutable leaf-bindings.json.
     record = decode_record(read_raw(pins))
     if (
@@ -2628,6 +2629,8 @@ def reset_node_outcome(nstate: dict[str, Any]) -> None:
     nstate.pop("retry_context", None)
     nstate.pop("retry_origin", None)
     nstate.pop("dispatch_budget", None)
+    nstate.pop("failure_kind", None)
+    nstate.pop("failure_diagnostic", None)
 
 
 def active_in_flight_list(run: dict[str, Any]) -> list[dict[str, Any]]:
@@ -2979,6 +2982,7 @@ def _verify_completed_final_decision_core(
     expected_reviews, expected_all_approved = verify_report_reviewer_verdicts(
         label_id, report, specs, verified_receipts, leaves=historical_leaves,
     )
+    _provenance.verify_report_review_provenance(run_dir, run, report, verified_receipts)
     acc_passed = verify_completed_acceptance_command(run_dir, run, leaves=leaves, safe_run_id=label_id)
     human_accepted = _has_human_final_approval(run)
     checkpoints = run.get("checkpoints")

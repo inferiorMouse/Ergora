@@ -80,7 +80,7 @@ def _init_git_repo(path: Path) -> str:
 def test_rollback_decision_request_validation_and_cli_http_surface() -> None:
     """DecisionOptions, DecisionRequest, CLI parser, and HTTP payload validate action='rollback' and to_round."""
     opts = engine.DecisionOptions(to_round=1, note="revert regression")
-    req = _checkpoints.DecisionRequest.normalized("rollback", opts)
+    req = _checkpoints.DecisionRequest.from_options("rollback", opts)
     assert req.action == "rollback"
     assert req.to_round == 1
     assert req.note == "revert regression"
@@ -89,7 +89,7 @@ def test_rollback_decision_request_validation_and_cli_http_surface() -> None:
     # Missing, non-positive, or bool to_round must fail closed on action='rollback'.
     for bad_round in (None, 0, -1, True):
         with pytest.raises(ValueError, match="to_round|--to-round"):
-            _checkpoints.DecisionRequest.normalized(
+            _checkpoints.DecisionRequest.from_options(
                 "rollback", engine.DecisionOptions(to_round=bad_round),  # type: ignore[arg-type]
             )
 
@@ -97,21 +97,21 @@ def test_rollback_decision_request_validation_and_cli_http_surface() -> None:
     for other_action in ("approve", "revise", "abort", "extend"):
         extra: dict[str, Any] = {"max_rounds": 5} if other_action == "extend" else {}
         with pytest.raises(ValueError, match="to_round"):
-            _checkpoints.DecisionRequest.normalized(
+            _checkpoints.DecisionRequest.from_options(
                 other_action, engine.DecisionOptions(to_round=1, **extra),
             )
 
     # wall_seconds, max_rounds, and carryover_blockers are forbidden on action='rollback'.
     with pytest.raises(ValueError, match="wall_seconds|max_rounds"):
-        _checkpoints.DecisionRequest.normalized(
+        _checkpoints.DecisionRequest.from_options(
             "rollback", engine.DecisionOptions(to_round=1, max_rounds=5),
         )
     with pytest.raises(ValueError, match="wall_seconds|max_rounds"):
-        _checkpoints.DecisionRequest.normalized(
+        _checkpoints.DecisionRequest.from_options(
             "rollback", engine.DecisionOptions(to_round=1, wall_seconds=600),
         )
     with pytest.raises(ValueError, match="carryover_blockers"):
-        _checkpoints.DecisionRequest.normalized(
+        _checkpoints.DecisionRequest.from_options(
             "rollback", engine.DecisionOptions(to_round=1), ["blocker-1"],
         )
 
@@ -125,7 +125,7 @@ def test_rollback_decision_request_validation_and_cli_http_surface() -> None:
     }
     req.require_match(committed)
     with pytest.raises(ValueError, match="Conflicting request"):
-        _checkpoints.DecisionRequest.normalized(
+        _checkpoints.DecisionRequest.from_options(
             "rollback", engine.DecisionOptions(to_round=2, note="revert regression"),
         ).require_match(committed)
 
@@ -972,7 +972,7 @@ def test_rollback_current_round_unborn_head_and_workspace_lock_conflict(
         "owner_clock": {"domain": "stub"},
         "pending_decision": {"decision_id": "dec-owner-1", "kind": "final_acceptance"},
     }
-    owner_req = _checkpoints.DecisionRequest.normalized("rollback", engine.DecisionOptions(to_round=1))
+    owner_req = _checkpoints.DecisionRequest.from_options("rollback", engine.DecisionOptions(to_round=1))
     with pytest.raises(ValueError, match="original decision ID"):
         engine._commit_pending_decision(owner_ctx, owner_stub, owner_req, expected_id=None)
 

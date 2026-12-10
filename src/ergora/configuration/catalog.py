@@ -192,18 +192,40 @@ def _require_agent_effort(binding: dict, effort_field: str, supported: tuple[str
         )
 
 
-def _validate_switched_agent_minimum(binding: dict, min_tool: str, min_floor: str) -> None:
-    target_tool = binding["tool"]
+def _switched_effort_spec(
+    target_tool: str,
+    model: str | None,
+    min_tool: str,
+    min_floor: str,
+) -> tuple[str, tuple[str, ...], str] | None:
     spec = _linear_effort_spec(target_tool)
     if spec is None:
-        return
+        return None
     effort_field, supported = spec
     effective_floor = min_floor if min_floor in supported else supported[-1]
-    model = binding.get("model")
     if target_tool != min_tool:
         cap = _cross_provider_effort_cap(target_tool, model)
         if cap is not None and cap in supported and supported.index(effective_floor) > supported.index(cap):
             effective_floor = cap
+    return effort_field, supported, effective_floor
+
+
+def switched_minimum_effort(target_tool: str, model: str | None, minimum: dict | None) -> tuple[str, str] | None:
+    """Return ``(effort_field, effective_floor)`` required when switching from ``minimum`` onto ``target_tool``."""
+    if minimum is None:
+        return None
+    min_tool, _, _, _, min_floor = _parse_agent_minimum(minimum)
+    resolved = _switched_effort_spec(target_tool, model, min_tool, min_floor)
+    return (resolved[0], resolved[2]) if resolved is not None else None
+
+
+def _validate_switched_agent_minimum(binding: dict, min_tool: str, min_floor: str) -> None:
+    target_tool = binding["tool"]
+    model = binding.get("model")
+    resolved = _switched_effort_spec(target_tool, model if isinstance(model, str) else None, min_tool, min_floor)
+    if resolved is None:
+        return
+    effort_field, supported, effective_floor = resolved
     _require_agent_effort(binding, effort_field, supported, effective_floor)
     if target_tool == "antigravity-cli" and isinstance(model, str):
         info = antigravity_model_effort_info(model)

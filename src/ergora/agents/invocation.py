@@ -22,6 +22,7 @@ from ergora.agents.backend_adapters.base import (
     ProgressKind,
     TerminationReason,
 )
+from ergora.agents.backend_adapters.quota import PROVIDER_QUOTA_EXHAUSTED, classify_provider_quota_failure
 from ergora.configuration import bindings as layer_bindings
 from ergora.configuration import catalog as components
 from ergora.configuration.catalog import (
@@ -914,6 +915,24 @@ def _cleanup_invocation(backend: AgentBackend, request: Invocation) -> None:
         return
 
 
+def _apply_quota_classification(
+    document: dict[str, Any],
+    backend: AgentBackend,
+    output: Path,
+    request: Invocation,
+    *,
+    eligible: bool,
+) -> None:
+    diagnostic = classify_provider_quota_failure(backend, document, output, request, eligible=eligible)
+    if diagnostic is None:
+        return
+    document["failure_kind"] = PROVIDER_QUOTA_EXHAUSTED
+    document["failure_diagnostic"] = diagnostic
+    document["error"] = (
+        f"Provider quota exhausted ({diagnostic['backend']}, {diagnostic['signal']}): {diagnostic['excerpt']}"
+    )
+
+
 def invoke(binding: dict, role: str, prompt: str, cwd: Path, output: Path, timeout: float | None,
            schema: dict | None = None, *, env: dict | None = None,
            codex_options: list[str] | None = None, codex_bin: str = "codex", supervised: bool = False,
@@ -983,6 +1002,20 @@ def record_telemetry(document: dict, output: Path, backend: AgentBackend, *, pol
     return document
 
 
+def _validate_structured_result_flagged(
+    result: Any,
+    schema: dict[str, Any],
+    *,
+    allow_omitted_response: bool,
+    failed_flag: list[bool],
+) -> None:
+    try:
+        agent_definitions.validate_result(result, schema, allow_omitted_response=allow_omitted_response)
+    except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
+        failed_flag[0] = True
+        raise
+
+
 def _invoke_body(
     binding: dict,
     backend: AgentBackend,
@@ -1048,12 +1081,18 @@ def _invoke_body(
     if policy_stop and document["status"] != "timed_out":
         document.update(status="failed", error=f"{tracker.disallowed_tool_error}. See native stdout.txt.")
     process_succeeded = document["status"] == "succeeded"
+    schema_validation_failed = [False]
     if process_succeeded and schema:
         try:
             if stop_requested is not None and stop_requested():
                 raise ValueError('Parent stopped before structured result synchronization')
             result = backend.read_result(output, request)
-            agent_definitions.validate_result(result, schema, allow_omitted_response=allow_omitted_response)
+            _validate_structured_result_flagged(
+                result,
+                schema,
+                allow_omitted_response=allow_omitted_response,
+                failed_flag=schema_validation_failed,
+            )
             content = json.dumps(result, ensure_ascii=False, sort_keys=True).encode()
             write_atomic_bytes(output / "result.json", content)
             if stop_requested is not None and stop_requested():
@@ -1090,5 +1129,12 @@ def _invoke_body(
             usage = {"available": False, **agent_sources.observation_failure(error)}
         if usage is not None:
             document["native_usage"] = usage
+    _apply_quota_classification(
+        document,
+        backend,
+        output,
+        request,
+        eligible=not policy_stop and not schema_validation_failed[0],
+    )
     _publish_stage_timing(document, output, tracker)
     return record_telemetry(document, output, backend, policy_stop=policy_stop)

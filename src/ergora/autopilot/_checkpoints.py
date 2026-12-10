@@ -17,6 +17,7 @@ from ergora.agents import workflow_tools
 from ergora.autopilot import (
     _agent_receipts,
     _events,
+    _provenance,
     _receipts,
     _store,
     _workspace,
@@ -172,13 +173,13 @@ def reviews_approved(review_verdicts: Sequence[dict[str, Any]]) -> bool:
     return bool(required_reviews) and all(item["verdict"] == "approve" for item in required_reviews)
 
 
-def _acceptance_leaf_row(
+def _acceptance_leaf_entry(
     ctx: ExecContext,
     run: dict,
     leaf: dict,
     *,
     preverified: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], tuple[str | None, str | None] | None, bool]:
     path = leaf["path"]
     saved = run["node_states"].get(path)
     node = saved if isinstance(saved, dict) else {}
@@ -189,7 +190,7 @@ def _acceptance_leaf_row(
     }
     synthetic = _store.live_runner_outcome(ctx, run, path) if node.get("status") == "completed" else None
     if synthetic is not None:
-        return {**row, "summary": synthetic.summary, "verdict": synthetic.verdict}
+        return {**row, "summary": synthetic.summary, "verdict": synthetic.verdict}, None, True
     if isinstance(preverified, dict):
         leaf_cache = preverified.get("leaf_receipts")
         if not isinstance(leaf_cache, dict) or path not in leaf_cache:
@@ -200,13 +201,30 @@ def _acceptance_leaf_row(
             if key != cur_key:
                 raise PreverifyStaleError(f"Preverified leaf receipt generation changed for {path}")
             if cached_err is not None:
-                return {**row, "status": "unverified", "verdict": None, "summary": f"Original receipt verification failed for {path}: {cached_err}"}
-            return {**row, "summary": cached_receipt["summary"], "verdict": cached_receipt["verdict"]}
+                err_row = {**row, "status": "unverified", "verdict": None,
+                           "summary": f"Original receipt verification failed for {path}: {cached_err}"}
+                return err_row, None, False
+            eff = (cached_receipt.get("backend"), cached_receipt.get("model"))
+            return {**row, "summary": cached_receipt["summary"], "verdict": cached_receipt["verdict"]}, eff, False
     try:
         receipt = _receipts.verify_leaf(ctx.state, run, leaf).receipt
     except (ValueError, OSError) as error:
-        return {**row, "status": "unverified", "verdict": None, "summary": f"Original receipt verification failed for {path}: {error}"}
-    return {**row, "summary": receipt["summary"], "verdict": receipt["verdict"]}
+        err_row = {**row, "status": "unverified", "verdict": None,
+                   "summary": f"Original receipt verification failed for {path}: {error}"}
+        return err_row, None, False
+    eff = (receipt.get("backend"), receipt.get("model"))
+    return {**row, "summary": receipt["summary"], "verdict": receipt["verdict"]}, eff, False
+
+
+def _acceptance_leaf_row(
+    ctx: ExecContext,
+    run: dict,
+    leaf: dict,
+    *,
+    preverified: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    row, _, _ = _acceptance_leaf_entry(ctx, run, leaf, preverified=preverified)
+    return row
 
 
 def _receipt_failure(report: dict) -> str | None:
@@ -378,9 +396,11 @@ def _native_agent_row_generation(ctx: ExecContext, project: Any, agent_run_id: s
         "id": row.get("id"),
         "kind": row.get("kind"),
         "status": row.get("status"),
+        "binding": row.get("binding"),
         "input_digest": row.get("input_digest"),
         "result_sha256": row.get("result_sha256"),
         "stage_timing_sha256": row.get("stage_timing_sha256"),
+        "telemetry_sha256": row.get("telemetry_sha256"),
         "finished": row.get("finished"),
         "error": row.get("error"),
     }
@@ -431,16 +451,18 @@ def _leaf_receipt_state_key(ctx: ExecContext, run: dict[str, Any], leaf: dict[st
     run_root = runs_dir / agent_run_id if has_id else None
     protocol_dir = runs_dir / f"{agent_run_id}.protocol" if has_id else None
     input_gens = _prepared_input_generations(runs_dir, str(agent_run_id), node.get("last_input_dir")) if has_id else None
-    if has_id and input_gens is None:
-        return None
     protocol_tree = _tree_generations(protocol_dir) if protocol_dir is not None else None
-    if has_id and protocol_tree is None:
+    raw_overrides = run.get("leaf_backend_overrides")
+    if (has_id and (input_gens is None or protocol_tree is None)) or (
+        raw_overrides is not None and not isinstance(raw_overrides, dict)
+    ):
         return None
     native_artifacts = (
         {p.name: _file_generation(p) for p in agent_runs.attempt_artifact_paths(ctx.state, str(agent_run_id))}
         if has_id
         else None
     )
+    leaf_override = raw_overrides.get(leaf["path"]) if isinstance(raw_overrides, dict) else None
     return canonical_sha256({
         "last_run_id": agent_run_id,
         "last_input_digest": node.get("last_input_digest"),
@@ -453,10 +475,16 @@ def _leaf_receipt_state_key(ctx: ExecContext, run: dict[str, Any], leaf: dict[st
         "meta_gen": _file_generation(run_root / "meta.json") if run_root is not None else None,
         "result_gen": _file_generation(run_root / "result.json") if run_root is not None else None,
         "out_gen": _file_generation(run_root / "output.md") if run_root is not None else None,
+        "stage_timing_gen": _file_generation(run_root / "stage-timing.json") if run_root is not None else None,
+        "stdout_gen": _file_generation(run_root / "stdout.txt") if run_root is not None else None,
         "prompt_gen": _file_generation(protocol_dir / "prompt.txt") if protocol_dir is not None else None,
         "protocol_tree": protocol_tree,
         "input_gens": input_gens,
         "dep_ws": dep_ws,
+        "leaf_bindings_gen": _file_generation(ctx.run_dir / "leaf-bindings.json"),
+        "events_gen": _file_generation(_events._events_path(ctx.run_dir)),
+        "leaf_override": leaf_override,
+        "decision_history_sha256": canonical_sha256(run.get("decision_history") or ()),
     })
 
 
@@ -606,6 +634,64 @@ def _verify_acceptance_command_report(
     }
 
 
+def _provenance_for_reviewer_entry(
+    ctx: ExecContext,
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    entry: tuple[dict[str, Any], tuple[str | None, str | None] | None, bool],
+) -> dict[str, Any]:
+    row, effective, is_synthetic = entry
+    path = leaf["path"]
+    node = run["node_states"].get(path)
+    completed_round = (
+        node.get("completed_round")
+        if isinstance(node, dict) and type(node.get("completed_round")) is int and node["completed_round"] >= 1
+        else run.get("round")
+    )
+    target_round = completed_round if type(completed_round) is int else None
+    try:
+        if row["status"] != "completed":
+            declared_backend, declared_model = _provenance.declared_leaf_binding(ctx.run_dir, run, path)
+            return {
+                "node": path,
+                "declared_backend": declared_backend,
+                "declared_model": declared_model,
+                "effective_backend": None,
+                "effective_model": None,
+                "substituted": False,
+                "fallback_decision_id": None,
+                "fallback_reason": None,
+            }
+        if is_synthetic:
+            override = _provenance.verified_leaf_fallback_decision(
+                run, path, target_round=target_round, run_dir=ctx.run_dir,
+            )
+            eff = (
+                (override["backend"], override["model"])
+                if override is not None
+                else _provenance.declared_leaf_binding(ctx.run_dir, run, path)
+            )
+        else:
+            eff = effective if effective is not None else (None, None)
+        return _provenance.build_leaf_provenance_entry(
+            ctx.run_dir, run, path, eff, target_round=target_round,
+        )
+    except (OSError, ValueError) as error:
+        row["status"] = "unverified"
+        row["verdict"] = None
+        row["summary"] = f"Reviewer provenance verification failed for {path}: {error}"
+        return {
+            "node": path,
+            "declared_backend": None,
+            "declared_model": None,
+            "effective_backend": None,
+            "effective_model": None,
+            "substituted": False,
+            "fallback_decision_id": None,
+            "fallback_reason": None,
+        }
+
+
 def build_acceptance_report(
     ctx: ExecContext,
     run: dict[str, Any],
@@ -614,7 +700,13 @@ def build_acceptance_report(
     evidence_trust: dict[str, Any] | None = None,
     preverified_captures: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    leaf_rows = [_acceptance_leaf_row(ctx, run, leaf, preverified=preverified_captures) for leaf in leaves]
+    leaf_entries = [_acceptance_leaf_entry(ctx, run, leaf, preverified=preverified_captures) for leaf in leaves]
+    review_provenance = [
+        _provenance_for_reviewer_entry(ctx, run, leaf, entry)
+        for entry, leaf in zip(leaf_entries, leaves, strict=True)
+        if leaf["role"] == "reviewer"
+    ]
+    leaf_rows = [entry[0] for entry in leaf_entries]
     review_verdicts = [
         _receipts.review_row(row, leaf) for row, leaf in zip(leaf_rows, leaves, strict=True) if leaf["role"] == "reviewer"
     ]
@@ -631,6 +723,7 @@ def build_acceptance_report(
         "manifest_digest": run["manifest_digest"],
         "all_reviews_approved": all(row["status"] == "completed" for row in leaf_rows) and reviews_approved(review_verdicts),
         "review_verdicts": review_verdicts,
+        "review_provenance": review_provenance,
         "leaf_results": leaf_rows,
     }
     if retained := _retained_rejections(run, leaves, review_verdicts):
@@ -727,6 +820,8 @@ def _archive_round(run: dict, *, revised_node: str | None = None, partial: bool 
         entry["advisory_blocker_handoffs"] = [dict(item) for item in run["advisory_blocker_handoffs"]]
     if run.get("host_check_receipts"):
         entry["host_check_receipts"] = [dict(item) for item in run["host_check_receipts"]]
+    if isinstance(run.get("leaf_backend_overrides"), dict) and run["leaf_backend_overrides"]:
+        entry["leaf_backend_overrides"] = {path: dict(val) for path, val in run["leaf_backend_overrides"].items()}
     run["round_history"].append(entry)
 
 
@@ -754,10 +849,13 @@ def begin_next_round(
     if "host_check_receipts" in run:
         run["host_check_receipts"] = []
     run["feedback_notes"].append({"round": run["round"], "source": source, "note": note})
+    overrides = run.get("leaf_backend_overrides")
     for path in reset:
         node = run["node_states"][path]
         _store.reset_node_outcome(node)
         node.pop("timeout_grant", None)
+        if isinstance(overrides, dict):
+            overrides.pop(path, None)
     return {**_round_started_details(run, source, note), "preserved_leaves": preserved,
             "reset_leaves": [path for path in leaves if path in reset]}
 
@@ -1288,16 +1386,61 @@ def _pause_final_acceptance(
     )
 
 
-def pause_at_leaf(
+def _quota_pause_fields(
     ctx: ExecContext,
     run: dict[str, Any],
     leaf: dict[str, Any],
-    *,
+    nstate: dict[str, Any],
+) -> tuple[str, list[str], dict[str, Any]]:
+    path = leaf["path"]
+    raw_diag = nstate.get("failure_diagnostic")
+    diag: dict[str, Any] = raw_diag if isinstance(raw_diag, dict) else {}
+    override = _provenance.verified_leaf_fallback_decision(
+        run, path, target_round=run.get("round"), run_dir=ctx.run_dir,
+    )
+    if override is not None:
+        backend, model = override["backend"], override["model"]
+    else:
+        decl_backend, decl_model = _provenance.declared_leaf_binding(ctx.run_dir, run, path)
+        backend = decl_backend or (diag.get("backend") if isinstance(diag.get("backend"), str) else None)
+        model = decl_model if decl_backend is not None else (diag.get("model") if isinstance(diag.get("model"), str) else None)
+    raw_excerpt = diag.get("excerpt")
+    excerpt = raw_excerpt if isinstance(raw_excerpt, str) and raw_excerpt.strip() else nstate.get("summary")
+    raw_signal = diag.get("signal")
+    signal = raw_signal if isinstance(raw_signal, str) else None
+    backend_label = f"{backend}:{model}" if backend and model else (backend or "provider")
+    if "owner_clock" in run:
+        summary = (
+            f"Leaf {leaf['short_path']} paused due to provider quota exhaustion on {backend_label} "
+            f"({excerpt or 'provider quota exhausted'}). Abort this owner-backed run and start a fresh run."
+        )
+        options = ["abort"]
+    else:
+        summary = (
+            f"Leaf {leaf['short_path']} paused due to provider quota exhaustion on {backend_label} "
+            f"({excerpt or 'provider quota exhausted'}). Use 'decide <run_id> retry' (or pass --fallback-backend) or 'abort'."
+        )
+        options = ["retry", "abort"]
+    extra: dict[str, Any] = {
+        "failure_kind": _provenance.QUOTA_DECISION_KIND,
+        "exhausted_backend": backend,
+        "exhausted_model": model,
+        "diagnostic_excerpt": excerpt,
+        "failure_signal": signal,
+    }
+    return summary, options, extra
+
+
+def _pause_summary_and_options(
+    ctx: ExecContext,
+    run: dict[str, Any],
+    leaf: dict[str, Any],
     kind: str,
     phase: str,
-) -> None:
+) -> tuple[str, list[str], dict[str, Any]]:
     nstate = run["node_states"][leaf["path"]]
-    run["status"] = "awaiting_decision"
+    if kind == _provenance.QUOTA_DECISION_KIND:
+        return _quota_pause_fields(ctx, run, leaf, nstate)
     if kind == "workspace_handoff_required":
         summary = (
             f"Leaf {leaf['short_path']} (role={leaf['role']}) requests workspace write/shell/network permissions "
@@ -1321,6 +1464,20 @@ def pause_at_leaf(
     else:
         summary = f"Human checkpoint after node {leaf['short_path']}: {nstate.get('summary') or '(completed)'}"
         options = ["approve", "abort"] if run["round"] >= run["config"]["budget"]["max_rounds"] else ["approve", "revise", "abort"]
+    return summary, options, {}
+
+
+def pause_at_leaf(
+    ctx: ExecContext,
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    *,
+    kind: str,
+    phase: str,
+) -> None:
+    nstate = run["node_states"][leaf["path"]]
+    run["status"] = "awaiting_decision"
+    summary, options, extra_fields = _pause_summary_and_options(ctx, run, leaf, kind, phase)
     expires_epoch, expires_iso = checkpoint_expiry(run, ctx.clock)
     decision_id = new_decision_id(run, leaf["path"], phase)
     action_fields = {}
@@ -1342,12 +1499,30 @@ def pause_at_leaf(
         "summary": summary,
         "verdict": nstate.get("verdict"),
         **action_fields,
+        **extra_fields,
         "agent_run_id": nstate.get("last_run_id"),
         "input_digest": nstate.get("last_input_digest"),
         "expires_at": expires_iso,
         "expires_at_epoch": expires_epoch,
         "options": options,
     }
+    if kind == _provenance.QUOTA_DECISION_KIND:
+        _events.append_event(
+            ctx.run_dir,
+            _provenance.QUOTA_PAUSE_EVENT,
+            {
+                "node": leaf["path"],
+                "short_node": leaf["short_path"],
+                "round": run["round"],
+                "decision_id": decision_id,
+                "exhausted_backend": extra_fields.get("exhausted_backend"),
+                "exhausted_model": extra_fields.get("exhausted_model"),
+                "failure_signal": extra_fields.get("failure_signal"),
+                "diagnostic_excerpt": extra_fields.get("diagnostic_excerpt"),
+                "options": options,
+            },
+            on_event=ctx.on_event,
+        )
     _events.append_event(
         ctx.run_dir,
         "checkpoint_waiting",
@@ -1479,12 +1654,38 @@ def release_pending_checkpoint_if_unblocked(
     return False
 
 
+def _normalize_fallback_request(
+    action: str,
+    fallback_backend: str | None,
+    fallback_model: str | None,
+) -> tuple[str | None, str | None]:
+    if action != "retry" and (fallback_backend is not None or fallback_model is not None):
+        raise ValueError("fallback_backend and fallback_model overrides are only supported with action='retry'")
+    if fallback_backend is None:
+        if fallback_model is not None:
+            raise ValueError("--fallback-model requires --fallback-backend")
+        return None, None
+    if not isinstance(fallback_backend, str) or not fallback_backend.strip() or "\x00" in fallback_backend:
+        raise ValueError("fallback_backend must be a non-empty backend name")
+    norm_backend = fallback_backend.strip()
+    if len(norm_backend) > 64:
+        raise ValueError("fallback_backend exceeds 64 characters")
+    if fallback_model is None:
+        return norm_backend, None
+    if not isinstance(fallback_model, str) or not fallback_model.strip() or any(ch in fallback_model for ch in ("\r", "\n", "\x00")):
+        raise ValueError("fallback_model must be a non-empty single-line model identifier")
+    norm_model = fallback_model.strip()
+    if len(norm_model) > 256:
+        raise ValueError("fallback_model exceeds 256 characters")
+    return norm_backend, norm_model
+
+
 def _normalize_extend_overrides(
     action: str, wall_seconds: int | None, max_rounds: int | None,
 ) -> tuple[int | None, int | None]:
+    if action != "extend" and (wall_seconds is not None or max_rounds is not None):
+        raise ValueError("wall_seconds and max_rounds overrides are only supported with action='extend'")
     if action != "extend":
-        if wall_seconds is not None or max_rounds is not None:
-            raise ValueError("wall_seconds and max_rounds overrides are only supported with action='extend'")
         return None, None
     if wall_seconds is None and max_rounds is None:
         raise ValueError("Action 'extend' requires at least one of --wall-seconds or --max-rounds")
@@ -1523,32 +1724,44 @@ class DecisionRequest:
     wall_seconds: int | None = None
     max_rounds: int | None = None
     to_round: int | None = None
+    fallback_backend: str | None = None
+    fallback_model: str | None = None
 
     @classmethod
-    def normalized(
+    def from_options(
         cls,
         action: str,
         options: DecisionOptions,
         blockers: Sequence[str] | None = None,
     ) -> DecisionRequest:
-        if action not in ("approve", "revise", "abort", "extend", "rollback"):
-            raise ValueError("Decision action must be 'approve', 'revise', 'abort', 'extend', or 'rollback'")
+        if action not in ("approve", "revise", "abort", "extend", "rollback", "retry"):
+            raise ValueError("Decision action must be 'approve', 'revise', 'abort', 'extend', 'rollback', or 'retry'")
         norm_wall, norm_rounds = _normalize_extend_overrides(action, options.wall_seconds, options.max_rounds)
         norm_to_round = _normalize_rollback_target(action, options.to_round, blockers)
+        norm_backend, norm_model = _normalize_fallback_request(
+            action, options.fallback_backend, options.fallback_model,
+        )
         cleaned = (options.note.strip() or None) if isinstance(options.note, str) else None
         if cleaned and len(cleaned) > 16_384:
             raise ValueError("Decision note exceeds 16384 characters")
         ids = tuple(sorted({item.strip() for item in blockers or () if isinstance(item, str) and item.strip()}))
         if len(ids) > profiles.MAX_CARRYOVER_BLOCKERS or any(len(item) > 256 for item in ids):
             raise ValueError("Decision carryover blocker IDs exceed their count or length limit")
-        return cls(action, cleaned, ids, norm_wall, norm_rounds, norm_to_round)
+        return cls(action, cleaned, ids, norm_wall, norm_rounds, norm_to_round, norm_backend, norm_model)
 
     def require_match(self, entry: dict) -> None:
         conflict = f"Conflicting request for committed decision_id {entry['decision_id']!r}"
         if entry["action"] == "revise" and "carryover_blockers" not in entry:
             raise ValueError(f"{conflict}. The original revision has no recorded carryover selection")
         if (
-            self.action, self.note, list(self.carryover_blockers), self.wall_seconds, self.max_rounds, self.to_round,
+            self.action,
+            self.note,
+            list(self.carryover_blockers),
+            self.wall_seconds,
+            self.max_rounds,
+            self.to_round,
+            self.fallback_backend,
+            self.fallback_model,
         ) != (
             entry["action"],
             entry.get("note"),
@@ -1556,6 +1769,8 @@ class DecisionRequest:
             entry.get("wall_seconds"),
             entry.get("max_rounds"),
             entry.get("to_round"),
+            entry.get("fallback_backend"),
+            entry.get("fallback_model"),
         ):
             raise ValueError(conflict)
 
@@ -1642,6 +1857,8 @@ def apply_node_decision(ctx: ExecContext, run: dict, request: DecisionRequest) -
         run["advisory_blocker_handoffs"] = carried
         run["feedback_notes"].append({"round": run["round"], "source": source, "note": note})
         _store.reset_node_outcome(nstate)
+        if isinstance(run.get("leaf_backend_overrides"), dict):
+            run["leaf_backend_overrides"].pop(target_path, None)
         nstate["before_approved_round"] = run["round"]
         target_idx = next((idx for idx, item in enumerate(run["leaves"]) if item["path"] == target_path), 0)
         run["cursor"] = min(int(run.get("cursor", 0)), target_idx)
@@ -2043,6 +2260,7 @@ def _apply_rollback(
     run.pop("loop_stop_reason", None)
     run.pop("loop_feedback", None)
     run.pop("committed_loop_round", None)
+    run["leaf_backend_overrides"] = {}
     run["acceptance_report"] = None
     run["advisory_blocker_handoffs"] = []
     if "host_check_receipts" in run:
@@ -2088,14 +2306,105 @@ def _apply_rollback(
     return [("run_rolled_back", rollback_event), ("round_started", round_started_event)]
 
 
+def _reopen_quota_paused_leaves(
+    run: dict[str, Any], leaves: Sequence[dict[str, Any]], target_path: str,
+) -> list[str]:
+    reopened: list[str] = []
+    min_idx = len(leaves)
+    for idx, leaf in enumerate(leaves):
+        path = leaf["path"]
+        nstate = run["node_states"][path]
+        if path == target_path or nstate["status"] == "cancelled":
+            _store.reset_node_outcome(nstate)
+            nstate.pop("timeout_grant", None)
+            reopened.append(path)
+            min_idx = min(min_idx, idx)
+    run["cursor"] = min(int(run.get("cursor", 0)), min_idx)
+    run["pending_decision"] = None
+    run["stop_reason"] = None
+    run["finished_at"] = None
+    run["status"] = "running"
+    sync_cursor(run)
+    return reopened
+
+
+def _apply_quota_retry_decision(
+    ctx: ExecContext,
+    run: dict[str, Any],
+    request: DecisionRequest,
+    leaves: Sequence[dict[str, Any]],
+    entry: dict[str, Any],
+) -> tuple[str, dict[str, Any]]:
+    pending = run["pending_decision"]
+    if pending["kind"] != _provenance.QUOTA_DECISION_KIND:
+        raise ValueError("Action 'retry' is only supported on provider_quota_exhausted checkpoints")
+    if "retry" not in (pending.get("options") or ()) or "owner_clock" in run:
+        raise ValueError("Action 'retry' is not offered for this checkpoint")
+    target_path = str(pending["node"])
+    if not any(leaf["path"] == target_path for leaf in leaves):
+        raise ValueError(f"Paused leaf {target_path} is missing from the admitted run")
+    leaf_mode = _agent_receipts.effective_leaf_mode(run["config"], target_path, run=run)
+    details: dict[str, Any] = {
+        "node": target_path,
+        "short_node": pending["short_node"],
+        "round": run["round"],
+        "exhausted_backend": pending.get("exhausted_backend"),
+        "exhausted_model": pending.get("exhausted_model"),
+        "note": request.note,
+    }
+    _provenance.verified_leaf_fallback_decision(
+        run, target_path, target_round=run["round"], run_dir=ctx.run_dir,
+    )
+    if request.fallback_backend is not None:
+        binding = _provenance.validate_fallback_binding(
+            ctx.run_dir,
+            run,
+            target_path,
+            (request.fallback_backend, request.fallback_model),
+            leaf_mode=leaf_mode,
+        )
+        reason = f"{_provenance.QUOTA_DECISION_KIND}: {request.note}" if request.note else _provenance.QUOTA_DECISION_KIND
+        overrides = run.setdefault("leaf_backend_overrides", {})
+        if not isinstance(overrides, dict):
+            raise ValueError("Corrupted leaf_backend_overrides in Autopilot run state")
+        overrides[target_path] = {
+            "decision_id": pending["decision_id"],
+            "round": run["round"],
+            "binding": dict(binding),
+            "backend": str(binding["tool"]),
+            "model": binding.get("model"),
+            "mode": leaf_mode,
+            "reason": reason,
+            "exhausted_backend": pending.get("exhausted_backend"),
+            "exhausted_model": pending.get("exhausted_model"),
+        }
+        entry["effective_binding"] = dict(binding)
+        entry["effective_mode"] = leaf_mode
+        entry["fallback_reason"] = reason
+        details.update(
+            fallback_backend=request.fallback_backend,
+            fallback_model=request.fallback_model,
+            effective_backend=str(binding["tool"]),
+            effective_model=binding.get("model"),
+            reason=reason,
+        )
+        event_name = _provenance.FALLBACK_APPROVED_EVENT
+    else:
+        event_name = _provenance.QUOTA_RETRY_EVENT
+    details["reopened_leaves"] = _reopen_quota_paused_leaves(run, leaves, target_path)
+    return event_name, details
+
+
 def _apply_transition(
     ctx: ExecContext,
     run: dict,
     request: DecisionRequest,
+    entry: dict[str, Any],
     *,
     preverified_captures: dict[str, tuple[str, tuple[dict[str, Any], dict[str, Any]] | None, str | None]] | None = None,
 ) -> tuple[str, dict] | None:
-    final = run["pending_decision"]["kind"] == "final_acceptance"
+    kind = run["pending_decision"]["kind"]
+    final = kind == "final_acceptance"
     leaves = _store.bind_frozen_review_requirements(ctx.run_dir, run, complete=final and request.action == "approve")
     if request.action == "revise" and "benchmark" in run["config"].get("loop", {}) and (
         final or run["pending_decision"]["phase"] == "after"
@@ -2107,17 +2416,42 @@ def _apply_transition(
         run["pending_decision"] = None
         run["finished_at"] = now()
         return "run_aborted", {"reason": run["stop_reason"], "round": run["round"]}
+    if request.action == "retry":
+        return _apply_quota_retry_decision(ctx, run, request, leaves, entry)
+    if kind == _provenance.QUOTA_DECISION_KIND:
+        raise ValueError(
+            "Checkpoint provider_quota_exhausted only supports 'retry' (optionally with --fallback-backend) or 'abort'"
+        )
     if request.action == "extend":
         return _apply_budget_extension(ctx, run, request, leaves, preverified_captures=preverified_captures)
-    if run["pending_decision"]["kind"] == "budget_exhausted":
+    if kind == "budget_exhausted":
         raise ValueError("Further execution requires extending budget.wall_seconds or starting a fresh wall grant")
-    if run["pending_decision"]["kind"] == "external_action" and request.action != "approve":
+    if kind == "external_action" and request.action != "approve":
         raise ValueError("The external action requires approval of the displayed decision ID")
-    if run["pending_decision"]["kind"] == "workspace_handoff_required":
+    if kind == "workspace_handoff_required":
         raise ValueError("Abort this Autopilot run. The leaf requires formal workspace authorization through the project's development workflow.")
     if final:
         return apply_final_decision(ctx, run, request, leaves, preverified_captures=preverified_captures)
     return apply_node_decision(ctx, run, request)
+
+
+def _build_decision_entry(pending: dict[str, Any], run: dict[str, Any], request: DecisionRequest) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "decision_id": pending["decision_id"], "recorded_at": now(), "action": request.action,
+        "node": pending["node"], "short_node": pending["short_node"], "phase": pending["phase"],
+        "round": run["round"], "note": request.note, "carryover_blockers": list(request.carryover_blockers),
+    }
+    if pending["kind"] == _provenance.QUOTA_DECISION_KIND:
+        entry["kind"] = _provenance.QUOTA_DECISION_KIND
+        entry["exhausted_backend"] = pending.get("exhausted_backend")
+        entry["exhausted_model"] = pending.get("exhausted_model")
+    for field in ("wall_seconds", "max_rounds", "fallback_backend", "fallback_model"):
+        value = getattr(request, field)
+        if value is not None:
+            entry[field] = value
+    if "action_sha256" in pending:
+        entry["action_sha256"] = pending["action_sha256"]
+    return entry
 
 
 def apply_decision(
@@ -2129,18 +2463,7 @@ def apply_decision(
 ) -> dict[str, Any]:
     if request.carryover_blockers and request.action not in ("revise", "extend"):
         raise ValueError("carryover_blockers is only supported with action='revise' or 'extend'")
-    pending = run["pending_decision"]
-    entry: dict[str, Any] = {
-        "decision_id": pending["decision_id"], "recorded_at": now(), "action": request.action,
-        "node": pending["node"], "short_node": pending["short_node"], "phase": pending["phase"],
-        "round": run["round"], "note": request.note, "carryover_blockers": list(request.carryover_blockers),
-    }
-    if request.wall_seconds is not None:
-        entry["wall_seconds"] = request.wall_seconds
-    if request.max_rounds is not None:
-        entry["max_rounds"] = request.max_rounds
-    if "action_sha256" in pending:
-        entry["action_sha256"] = pending["action_sha256"]
+    entry = _build_decision_entry(run["pending_decision"], run, request)
     effective_preverified = (
         preverified_captures if preverified_captures is not None else ctx.preverified_captures
     )
@@ -2150,7 +2473,7 @@ def apply_decision(
         for index, (name, details) in enumerate(_apply_rollback(ctx, run, request, leaves, entry)):
             planned.insert(index, {"event": name, "details": details})
     else:
-        event = _apply_transition(ctx, run, request, preverified_captures=effective_preverified)
+        event = _apply_transition(ctx, run, request, entry, preverified_captures=effective_preverified)
         if event is not None:
             name, details = event
             planned.insert(1 if request.action == "abort" else 0, {"event": name, "details": details})

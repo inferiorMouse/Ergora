@@ -120,17 +120,19 @@ def test_antigravity_command_rejects_conflicting_native_model_effort(tmp_path, m
 
 
 @pytest.mark.parametrize(
-    "model, effort",
+    "model, effort, expect_effort_flag",
     [
-        ("gemini-4-neon-xhigh", "xhigh"),
-        ("gemini-4-neon-xhigh", None),
-        ("gemini-4-neon", "high"),
-        ("gemini-2.5-pro", "high"),
-        ("private-provider:gemini-4-neon-xhigh", "high"),
-        ("gemini-4-carbon-xhigh", "high"),
+        ("gemini-4-neon-xhigh", "xhigh", False),
+        ("gemini-4-neon-xhigh", None, False),
+        ("gemini-4-neon", "high", True),
+        ("gemini-2.5-pro", "high", True),
+        ("private-provider:gemini-4-neon-xhigh", "high", True),
+        ("gemini-4-carbon-xhigh", "high", True),
     ],
 )
-def test_antigravity_command_preserves_model_and_matching_or_omitted_effort(tmp_path, model, effort):
+def test_antigravity_command_preserves_model_and_matching_or_omitted_effort(
+    tmp_path, model, effort, expect_effort_flag,
+):
     binding = {"tool": "antigravity-cli", "model": model}
     if effort is not None:
         binding["effort"] = effort
@@ -140,7 +142,7 @@ def test_antigravity_command_preserves_model_and_matching_or_omitted_effort(tmp_
     argv, _ = adapter.command(Invocation("reviewer", "Inspect.", tmp_path, tmp_path / "protocol", 30, None))
 
     assert f"--model={model}" in argv
-    if effort is None:
+    if not expect_effort_flag:
         assert "--effort" not in argv
     else:
         assert argv[argv.index("--effort") + 1] == effort

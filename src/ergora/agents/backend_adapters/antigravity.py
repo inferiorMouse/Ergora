@@ -12,7 +12,7 @@ import threading
 from collections.abc import Iterator
 from contextlib import ExitStack, suppress
 from pathlib import Path, PurePosixPath
-from typing import cast
+from typing import Any, cast
 
 from ergora.agents.backend_adapters.base import (
     Invocation,
@@ -25,6 +25,7 @@ from ergora.agents.backend_adapters.base import (
     unique_model,
 )
 from ergora.agents.backend_adapters.headless import HeadlessCliBackend, check_headless_cwd, headless_turn, read_events
+from ergora.agents.backend_adapters.quota import has_diagnostic_payload, iter_json_lines, read_bounded_tail
 from ergora.agents.git_object_store import GIT_STORE_AUTH_ENV, GIT_STORE_SOCKET_ENV, GitObjectProxyServer
 from ergora.configuration import catalog as components
 from ergora.evidence.mcp_cleanup import (
@@ -1535,7 +1536,7 @@ class AntigravityBackend(HeadlessCliBackend):
             argv.extend(("--agent", _AGY_TASK_AGENT))
         if model is not None:
             argv.append(f"--model={model}")
-        if effort is not None:
+        if effort is not None and (model is None or components.antigravity_model_effort_info(model) is None):
             argv.extend(("--effort", effort))
         if request.schema is not None:
             argv.extend(("--json-schema", json.dumps(request.schema)))
@@ -1641,3 +1642,52 @@ class AntigravityBackend(HeadlessCliBackend):
         response = self._terminal(output, request).get("response")
         if not isinstance(response, str) or not response.strip():
             raise ValueError("Antigravity final response is empty")
+
+    @staticmethod
+    def _non_terminal_error_record(event: dict[str, Any]) -> dict[str, Any] | None:
+        kind = event.get("event")
+        if kind == "error":
+            return event
+        if kind == "step_update":
+            step = event.get("step_update")
+            if isinstance(step, dict) and step.get("step_type") == "error_message":
+                return step
+        return None
+
+    def provider_terminal_error_records(self, output: Path, request: Invocation) -> list[dict[str, Any]]:
+        del request
+        raw = read_bounded_tail(output / "stdout.txt")
+        if not raw:
+            return []
+        errors = [
+            event["result"]
+            for event in iter_json_lines(raw)
+            if event.get("event") == "result"
+            and isinstance(event.get("result"), dict)
+            and event["result"].get("status") != "SUCCESS"
+        ]
+        return [errors[-1]] if errors and has_diagnostic_payload(errors[-1]) else []
+
+    def provider_error_records(self, output: Path, request: Invocation) -> list[dict[str, Any]]:
+        del request
+        raw = read_bounded_tail(output / "stdout.txt")
+        if not raw:
+            return []
+        records: list[dict[str, Any]] = []
+        for event in iter_json_lines(raw):
+            record = self._non_terminal_error_record(event)
+            if record is not None:
+                records.append(record)
+        return records
+
+    def provider_completed_turn(self, output: Path, request: Invocation) -> bool:
+        del request
+        raw = read_bounded_tail(output / "stdout.txt")
+        if not raw:
+            return False
+        results = [
+            event["result"]
+            for event in iter_json_lines(raw)
+            if event.get("event") == "result" and isinstance(event.get("result"), dict)
+        ]
+        return bool(results) and results[-1].get("status") == "SUCCESS"

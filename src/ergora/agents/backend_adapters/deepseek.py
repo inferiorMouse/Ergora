@@ -8,6 +8,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 from ergora._paths import DATA_ROOT
 from ergora.agents.backend_adapters.base import (
@@ -24,6 +25,12 @@ from ergora.agents.backend_adapters.base import (
     unique_model,
 )
 from ergora.agents.backend_adapters.headless import HeadlessCliBackend, check_headless_cwd, headless_turn, read_events
+from ergora.agents.backend_adapters.quota import (
+    has_diagnostic_payload,
+    iter_json_lines,
+    read_bounded_file,
+    read_bounded_tail,
+)
 from ergora.data.drivers.deepseek import native_history_page
 from ergora.definitions.bundles import parse_json
 from ergora.evidence import agent_sources
@@ -286,6 +293,74 @@ class DeepSeekHarnessBackend(AgentBackend):
                          limit: int, revision: str | None) -> dict:
         return native_history_page(protocol, cwd=cwd, offset=offset, limit=limit, revision=revision)
 
+    def _bounded_native_result(self, protocol: Path) -> dict[str, Any] | None:
+        raw = read_bounded_file(protocol / "native-result.json")
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw.decode("utf-8", errors="replace"))
+        except (ValueError, RecursionError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    _ERROR_EVENT_TYPES = frozenset({
+        "api/error",
+        "error",
+        "llm/error",
+        "model/error",
+        "provider/error",
+        "run/error",
+        "session/error",
+        "turn/error",
+    })
+
+    _TOP_LEVEL_RESULT_KEYS = (
+        "finish_reason",
+        "error",
+        "reason",
+        "message",
+        "detail",
+        "details",
+        "errors",
+        "cause",
+        "description",
+        "type",
+        "status",
+        "status_code",
+        "http_status",
+        "statusCode",
+        "code",
+        "error_code",
+        "grpc_status",
+        "errorType",
+        "subtype",
+    )
+
+    def provider_terminal_error_records(self, output: Path, request: Invocation) -> list[dict[str, Any]]:
+        del output
+        native = self._bounded_native_result(request.protocol)
+        if native is None or native.get("finish_reason") == "completed":
+            return []
+        records: list[dict[str, Any]] = []
+        top_level = {key: native[key] for key in self._TOP_LEVEL_RESULT_KEYS if key in native}
+        if has_diagnostic_payload(top_level):
+            records.append(top_level)
+        events = native.get("events")
+        if isinstance(events, list):
+            error_events = [
+                event
+                for event in events
+                if isinstance(event, dict) and event.get("type") in self._ERROR_EVENT_TYPES
+            ]
+            if error_events:
+                records.append(error_events[-1])
+        return records
+
+    def provider_completed_turn(self, output: Path, request: Invocation) -> bool:
+        del output
+        native = self._bounded_native_result(request.protocol)
+        return native is not None and native.get("finish_reason") == "completed"
+
 
 class DeepSeekCliBackend(HeadlessCliBackend):
     default_executable = "dsh"
@@ -371,3 +446,35 @@ class DeepSeekCliBackend(HeadlessCliBackend):
 
     def validate_native_completion(self, output: Path, request: Invocation) -> None:
         self._answer(output, request)
+
+    def provider_terminal_error_records(self, output: Path, request: Invocation) -> list[dict[str, Any]]:
+        del request
+        raw = read_bounded_tail(output / "stdout.txt")
+        if not raw:
+            return []
+        errors = [
+            event["reason"]
+            for event in iter_json_lines(raw)
+            if event.get("type") == "final"
+            and isinstance(event.get("reason"), dict)
+            and event["reason"].get("kind") != "completed"
+        ]
+        return [errors[-1]] if errors and has_diagnostic_payload(errors[-1]) else []
+
+    def provider_error_records(self, output: Path, request: Invocation) -> list[dict[str, Any]]:
+        del request
+        raw = read_bounded_tail(output / "stdout.txt")
+        if not raw:
+            return []
+        return [event for event in iter_json_lines(raw) if event.get("type") == "error"]
+
+    def provider_completed_turn(self, output: Path, request: Invocation) -> bool:
+        del request
+        raw = read_bounded_tail(output / "stdout.txt")
+        if not raw:
+            return False
+        finals = [event for event in iter_json_lines(raw) if event.get("type") == "final"]
+        if not finals:
+            return False
+        reason = finals[-1].get("reason")
+        return isinstance(reason, dict) and reason.get("kind") == "completed"

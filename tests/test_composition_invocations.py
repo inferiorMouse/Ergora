@@ -4005,7 +4005,7 @@ else:
         argv, stdin_text = original_agy_command(adapter, request)
         assert '--sandbox' in argv and '--disable-slash-commands' in argv
         assert '--model=gemini-4-neon-xhigh' in argv
-        assert argv[argv.index('--effort') + 1] == 'xhigh'
+        assert '--effort' not in argv
         stage = {'experiment-planner': 'design', 'reviewer': 'measurement', 'kernel-tuner': 'kernel'}.get(request.role)
         if stage is None:
             stage = 'flow' if 'Map the exact supplied training source before' in request.prompt else 'profile'

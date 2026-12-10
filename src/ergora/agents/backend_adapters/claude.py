@@ -2,7 +2,7 @@
 
 import json
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 from ergora.agents.backend_adapters.base import (
     AgentBackend,
@@ -17,6 +17,7 @@ from ergora.agents.backend_adapters.base import (
     unique_model,
 )
 from ergora.agents.backend_adapters.headless import read_events
+from ergora.agents.backend_adapters.quota import iter_json_lines, read_bounded_file, read_bounded_tail
 from ergora.runtime import processes
 from ergora.storage.assets import parse_json
 
@@ -129,3 +130,36 @@ class ClaudeCodeBackend(AgentBackend):
 
     def probe_commands(self, cwd: Path) -> list[tuple[str, list[str]]]:
         return [("version", [processes.resolve_program(self.executable(), cwd), "--version"])]
+
+    @staticmethod
+    def _bounded_events(output: Path) -> list[dict[str, Any]]:
+        stdout = output / "stdout.txt"
+        raw = read_bounded_file(stdout)
+        if raw is not None:
+            if not raw:
+                return []
+            try:
+                parsed = json.loads(raw.decode("utf-8", errors="replace"))
+            except (ValueError, RecursionError):
+                return iter_json_lines(raw)
+            return [parsed] if isinstance(parsed, dict) else []
+        tail = read_bounded_tail(stdout)
+        return iter_json_lines(tail) if tail else []
+
+    def provider_terminal_error_records(self, output: Path, request: Invocation) -> list[dict[str, Any]]:
+        del request
+        errors = [
+            event
+            for event in self._bounded_events(output)
+            if event.get("type") == "result" and event.get("is_error")
+        ]
+        return [errors[-1]] if errors else []
+
+    def provider_error_records(self, output: Path, request: Invocation) -> list[dict[str, Any]]:
+        del request
+        return [event for event in self._bounded_events(output) if event.get("type") == "error"]
+
+    def provider_completed_turn(self, output: Path, request: Invocation) -> bool:
+        del request
+        results = [event for event in self._bounded_events(output) if event.get("type") == "result"]
+        return bool(results) and not results[-1].get("is_error")

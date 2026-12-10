@@ -105,6 +105,8 @@ class DecisionOptions:
     wall_seconds: int | None = None
     max_rounds: int | None = None
     to_round: int | None = None
+    fallback_backend: str | None = None
+    fallback_model: str | None = None
 
 
 @dataclass(frozen=True)
@@ -205,6 +207,8 @@ class LeafOutcome:
     workspace_artifact: dict[str, Any] | None = None
     launched: bool = True
     elapsed_seconds: float | None = None
+    failure_kind: str | None = None
+    failure_diagnostic: dict[str, Any] | None = None
 
 
 def _read_clock(clock: ClockFn) -> float:

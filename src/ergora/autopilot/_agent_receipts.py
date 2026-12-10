@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from ergora.agents import runs as agent_runs
-from ergora.autopilot import _evidence, _projections, _store, _workspace, benchmark, profiles
+from ergora.autopilot import _evidence, _projections, _provenance, _store, _workspace, benchmark, profiles
 from ergora.autopilot._rounds import load_round_history_entry
 from ergora.autopilot._types import (
     APPROVE_TOKENS,
@@ -475,6 +476,82 @@ def _verify_spilled_upstream_sources(state: State, path: str, spilled_upstream: 
             raise ReceiptVerificationError(path, f"spilled upstream {item['instance']} differs from its original response bytes")
 
 
+def _is_pinned_run(run_dir: Path, run: dict[str, Any]) -> bool:
+    admission = run.get("admission")
+    return os.path.lexists(run_dir / "leaf-bindings.json") or (
+        isinstance(admission, dict) and admission.get("leaf_bindings_sha256") is not None
+    )
+
+
+def _verify_telemetry_evidence(observed: dict[str, Any], run_id: str, path: str, tool: Any) -> bool:
+    if "telemetry" not in observed:
+        return False
+    telemetry = observed["telemetry"]
+    if (
+        not isinstance(telemetry, dict)
+        or telemetry.get("attempt_id") != run_id
+        or telemetry.get("source") != tool
+        or "error" in telemetry
+    ):
+        raise ReceiptVerificationError(path, "sealed adapter telemetry is corrupt or contradicts recorded backend")
+    return True
+
+
+def _verify_timing_evidence(state: State, observed: dict[str, Any], run_id: str, path: str, tool: Any) -> bool:
+    timing = observed.get("stage_timing")
+    if not isinstance(timing, dict):
+        return False
+    state_val = timing.get("state")
+    if timing.get("available") is True:
+        if timing.get("backend") != tool:
+            raise ReceiptVerificationError(path, "recorded stage timing backend contradicts recorded backend")
+        return True
+    if state_val not in ("not_recorded", "write_failed"):
+        raise ReceiptVerificationError(path, f"stage timing receipt is corrupt or mismatched ({state_val})")
+    if os.path.lexists(state.root / "runs" / run_id / "stage-timing.json"):
+        raise ReceiptVerificationError(
+            path, "stage-timing.json exists on disk but SQLite stage_timing evidence is unavailable",
+        )
+    return False
+
+
+def _verify_backend_evidence(
+    state: State,
+    run_dir: Path,
+    run: dict[str, Any],
+    observed: dict[str, Any],
+    leaf_identity: tuple[str, str],
+) -> None:
+    run_id, path = leaf_identity
+    binding = observed["run"].get("binding")
+    tool = binding.get("tool") if isinstance(binding, dict) else None
+    has_telemetry = _verify_telemetry_evidence(observed, run_id, path, tool)
+    has_timing = _verify_timing_evidence(state, observed, run_id, path, tool)
+    if _is_pinned_run(run_dir, run) and not (has_telemetry or has_timing):
+        raise ReceiptVerificationError(
+            path, "pinned run receipt lacks verified backend telemetry or stage_timing evidence",
+        )
+
+
+def _verify_leaf_provenance(
+    run_dir: Path,
+    run: dict[str, Any],
+    path: str,
+    binding: dict[str, Any],
+    dispatch_round: int,
+) -> None:
+    try:
+        _provenance.build_leaf_provenance_entry(
+            run_dir,
+            run,
+            path,
+            (binding.get("tool"), binding.get("model")),
+            target_round=dispatch_round,
+        )
+    except (OSError, ValueError) as error:
+        raise ReceiptVerificationError(path, str(error)) from error
+
+
 def verify_agent_leaf(state: State, run: dict, leaf: dict, *, require_policy: bool = False) -> VerifiedLeafReceipt:
     path = leaf["path"]
     if "capability" in leaf:
@@ -498,6 +575,7 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict, *, require_policy: bo
         # Absolute receipts bind to the control directory that issued them.
         control = Path(observed["run"].get("input_path") or supplied["path"]).parent.parent
     run_dir = control / "autopilot" / "runs" / run["run_id"]
+    _verify_backend_evidence(state, run_dir, run, observed, (run_id, path))
     dispatch_round, task = read_bound_leaf_task(supplied, run, leaf, node.get("completed_round"), run_dir)
     scope = {}
     spilled_upstream = (supplied.get("leaf_envelope") or {}).get("spilled_upstream")
@@ -533,6 +611,7 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict, *, require_policy: bo
             raise ReceiptVerificationError(path, str(error)) from error
         scope = {key: verified[key] for key in ("grant_sha256", "scope_sha256")}
     binding = observed["run"].get("binding") or {}
+    _verify_leaf_provenance(run_dir, run, path, binding, dispatch_round)
     receipt = {
         "node": path, "short_node": leaf["short_path"], "role": leaf["role"], "agent_ref": dict(leaf["ref"]),
         "agent_run_id": run_id, "input_digest": supplied["digest"], "prompt_sha256": observed["prompt"]["sha256"],

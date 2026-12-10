@@ -2510,8 +2510,13 @@ def test_autopilot_owner_retains_spilled_context_and_pinned_tree(scoped, mounted
         output.mkdir()
         raw = json.dumps({"summary": "Reviewed", "decision": "approve", "artifacts": {"response": "Approved"}}).encode()
         (output / "result.json").write_bytes(raw)
-        return {"status": "succeeded", "returncode": 0, "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
-                "result_sha256": hashlib.sha256(raw).hexdigest()}
+        doc = {
+            "status": "succeeded",
+            "returncode": 0,
+            "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+            "result_sha256": hashlib.sha256(raw).hexdigest(),
+        }
+        return agents.record_telemetry(doc, output, agents.agent_backends.for_binding(binding))
 
     monkeypatch.setattr(agents, "invoke", invoke)
     rid = run["run_id"]
@@ -2736,12 +2741,13 @@ def test_oversized_review_packet_spills_to_sealed_artifact_handle_readable_and_q
         output.mkdir()
         raw = json.dumps({"summary": "Found sentinel", "decision": "approve", "artifacts": {"response": "Approved"}}).encode()
         (output / "result.json").write_bytes(raw)
-        return {
+        doc = {
             "status": "succeeded",
             "returncode": 0,
             "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
             "result_sha256": hashlib.sha256(raw).hexdigest(),
         }
+        return agents.record_telemetry(doc, output, agents.agent_backends.for_binding(binding))
 
     monkeypatch.setattr(agents, "invoke", invoke)
     rid = run["run_id"]
@@ -2889,12 +2895,13 @@ def test_task_mcp_spills_oversized_upstream_leaf_responses_and_verifies_cold(
         output.mkdir()
         (output / "result.json").write_bytes(raw)
         (output / "stdout.txt").write_bytes(b"")
-        return {
+        doc = {
             "status": "succeeded",
             "returncode": 0,
             "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
             "result_sha256": hashlib.sha256(raw).hexdigest(),
         }
+        return agents.record_telemetry(doc, output, agents.agent_backends.for_binding(binding))
 
     monkeypatch.setattr(agents, "invoke", invoke)
     run = engine.start_run(
@@ -2972,12 +2979,13 @@ def test_text_only_and_manifest_overflow_fail_closed_without_spilling(scoped, tm
         output.mkdir()
         (output / "result.json").write_bytes(raw)
         (output / "stdout.txt").write_bytes(b"")
-        return {
+        doc = {
             "status": "succeeded",
             "returncode": 0,
             "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
             "result_sha256": hashlib.sha256(raw).hexdigest(),
         }
+        return agents.record_telemetry(doc, output, agents.agent_backends.for_binding(binding))
 
     monkeypatch.setattr(agents, "invoke", invoke)
     # 1. text-only never spills and fails closed on upstream prompt capacity overflow.

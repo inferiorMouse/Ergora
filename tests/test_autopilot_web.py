@@ -368,7 +368,7 @@ def test_autopilot_checkpoint_decision_card_cas_and_acceptance(autopilot_console
     assert aborted.json()["status"] == "aborted"
 
     # The HTTP reader verifies the original prompt and result from each leaf.
-    def record_result(_binding, role, prompt, _cwd, output, *_args, **_kwargs):
+    def record_result(binding, role, prompt, _cwd, output, *_args, **_kwargs):
         output.mkdir()
         protocol = output.with_suffix(".protocol")
         protocol.mkdir()
@@ -377,7 +377,8 @@ def test_autopilot_checkpoint_decision_card_cas_and_acceptance(autopilot_console
         if role == "reviewer":
             result["decision"] = "approve"
         (output / "result.json").write_bytes(canonical_json_bytes(result))
-        return {"status": "succeeded", "result_sha256": canonical_sha256(result)}
+        doc = {"status": "succeeded", "result_sha256": canonical_sha256(result)}
+        return invocation.record_telemetry(doc, output, invocation.agent_backends.for_binding(binding))
 
     monkeypatch.setattr(invocation, "invoke", record_result)
     accept_run = engine.start_run(

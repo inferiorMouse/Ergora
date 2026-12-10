@@ -18,6 +18,7 @@ from ergora.autopilot import (
     _dispatch,
     _owner_receipts,
     _projections,
+    _provenance,
     _receipts,
     _scheduler,
     _store,
@@ -365,6 +366,7 @@ class _VerifiedRunAcceptance:
     evidence_trust: dict[str, Any] | None
     owner_head_sha256: str | None = None
     verified_review_verdicts: tuple[dict[str, Any], ...] = ()
+    verified_review_provenance: tuple[dict[str, Any], ...] = ()
 
     @property
     def all_reviews_approved(self) -> bool:
@@ -1246,6 +1248,10 @@ def _verify_live_run_for_handoff(
         verified_receipts=verified_receipts,
         leaf_specs=manifest_agents,
     )
+    verified_provenance = tuple(
+        _provenance.verify_report_review_provenance(run_dir, run, acceptance.report, verified_receipts)
+    )
+    acceptance = replace(acceptance, verified_review_provenance=verified_provenance)
     return acceptance, verified_receipts, canonical_sha256(verified_receipts)
 
 
@@ -1531,6 +1537,7 @@ def export_execution_handoff(
             "source": acceptance.acceptance_source,
             "all_reviews_approved": bool(report.get("all_reviews_approved")),
             "review_verdicts": list(report.get("review_verdicts", [])),
+            "review_provenance": list(acceptance.verified_review_provenance),
             "acceptance_note": run.get("acceptance_note"),
             "finished_at": run.get("finished_at"),
             "report_sha256": canonical_sha256(acceptance.report),
@@ -1632,6 +1639,15 @@ def _verify_handoff_matches_run(
     _require_compatible_kind(record["handoff_kind"], owner_head_sha256, record["leaf_receipts"])
 
 
+def _recorded_provenance_matches(recorded: dict[str, Any], acceptance: _VerifiedRunAcceptance) -> bool:
+    if "review_provenance" not in acceptance.report and "review_provenance" not in recorded:
+        return True
+    value = recorded.get("review_provenance")
+    if not isinstance(value, list):
+        return False
+    return canonical_json_bytes(value) == canonical_json_bytes(list(acceptance.verified_review_provenance))
+
+
 def inspect_handoff(state: State, run_id: str, handoff_id: str) -> dict[str, Any]:
     """Load and verify a stored Autopilot execution handoff bundle against its live run."""
     safe_run_id = _validate_run_id(run_id)
@@ -1649,6 +1665,7 @@ def inspect_handoff(state: State, run_id: str, handoff_id: str) -> dict[str, Any
         or recorded.get("source") != acceptance.acceptance_source
         or recorded.get("all_reviews_approved") is not acceptance.all_reviews_approved
         or recorded.get("review_verdicts") != acceptance.report["review_verdicts"]
+        or not _recorded_provenance_matches(recorded, acceptance)
         or recorded.get("report_sha256") != canonical_sha256(acceptance.report)
     ):
         raise ValueError(f"Autopilot handoff {safe_hid} contradicts verified acceptance; export a fresh handoff")

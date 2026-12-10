@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Any, Literal, TypedDict
 
 from ergora.configuration import catalog as components
 from ergora.configuration import validation as contracts
@@ -205,6 +205,21 @@ class AgentBackend(ABC):
     def validate_native_completion(self, output: Path, request: Invocation) -> None:
         """Check any backend-specific completion evidence for a plain invocation."""
         return None
+
+    def provider_terminal_error_records(self, output: Path, request: Invocation) -> list[dict[str, Any]]:
+        """Extract bounded terminal provider failure envelopes (distinct from transient stream warnings)."""
+        del output, request
+        return []
+
+    def provider_error_records(self, output: Path, request: Invocation) -> list[dict[str, Any]]:
+        """Extract bounded non-terminal provider-channel error envelopes (never model prose or tool output)."""
+        del output, request
+        return []
+
+    def provider_completed_turn(self, output: Path, request: Invocation) -> bool:
+        """Return True when the native protocol explicitly reported a completed non-error turn."""
+        del output, request
+        return False
 
     telemetry_artifact: str | None = None
     telemetry_in_protocol = False
