@@ -104,6 +104,7 @@ class DecisionOptions:
     require_pending: bool = False
     wall_seconds: int | None = None
     max_rounds: int | None = None
+    to_round: int | None = None
 
 
 @dataclass(frozen=True)

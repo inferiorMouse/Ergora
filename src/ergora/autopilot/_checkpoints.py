@@ -29,6 +29,7 @@ from ergora.autopilot._types import (
     AutopilotConflictError,
     CheckpointOptions,
     ClockFn,
+    DecisionOptions,
     EventCallback,
     ExecContext,
     current_epoch,
@@ -702,9 +703,10 @@ def expire_if_past_deadline(
     return True
 
 
-def _archive_round(run: dict, *, revised_node: str | None = None) -> None:
+def _archive_round(run: dict, *, revised_node: str | None = None, partial: bool | None = None) -> None:
+    is_partial = (revised_node is not None) if partial is None else partial
     entry = {
-        "round": run["round"], "partial": revised_node is not None, "completed_at": now(),
+        "round": run["round"], "partial": is_partial, "completed_at": now(),
         "node_states": {path: dict(node) for path, node in run["node_states"].items()},
     }
     if revised_node is not None:
@@ -1095,6 +1097,57 @@ def _with_extend_option(options: list[str], run: dict[str, Any], *, at_max: bool
     return [*options, "extend"]
 
 
+def _snapshot_has_rollback_head(snapshot: dict[str, Any], ws_paths: Sequence[str]) -> bool:
+    node_states = snapshot.get("node_states")
+    if not isinstance(node_states, dict):
+        return False
+    for path in ws_paths:
+        node = node_states.get(path)
+        if not isinstance(node, dict) or node.get("status") != "completed":
+            continue
+        receipt = node.get("workspace_receipt")
+        head = receipt.get("round_end_head") if isinstance(receipt, dict) else None
+        if isinstance(head, str) and bool(_workspace._HEX_HASH_RE.fullmatch(head)):
+            return True
+    return False
+
+
+def _can_rollback(run_dir: Path | None, run: dict[str, Any], *, kind: str) -> bool:
+    if (
+        kind not in ("final_acceptance", "node_checkpoint")
+        or "benchmark" in run["config"].get("loop", {})
+        or not run["config"].get("workspace_dir")
+        or int(run["round"]) >= int(run["config"]["budget"]["max_rounds"])
+    ):
+        return False
+    ws_paths = [leaf["path"] for leaf in run.get("leaves", ()) if _workspace.workspace_authorized(run["config"], leaf)]
+    if not ws_paths:
+        return False
+    if _snapshot_has_rollback_head(run, ws_paths):
+        return True
+    try:
+        resolved = _store.resolve_round_history(run_dir, run) if run_dir is not None else run
+    except ValueError:
+        return False
+    return any(
+        isinstance(entry, dict)
+        and entry.get("partial") is not True
+        and _snapshot_has_rollback_head(entry, ws_paths)
+        for entry in resolved.get("round_history", ())
+    )
+
+
+def _with_rollback_option(
+    options: list[str], run_dir: Path | None, run: dict[str, Any], *, kind: str,
+) -> list[str]:
+    if "rollback" in options or not _can_rollback(run_dir, run, kind=kind):
+        return options
+    if "abort" in options:
+        idx = options.index("abort")
+        return [*options[:idx], "rollback", *options[idx:]]
+    return [*options, "rollback"]
+
+
 def _acceptance_gate_reason(
     run: dict[str, Any], report: dict[str, Any], *, rejected: bool, at_max: bool,
 ) -> str:
@@ -1161,6 +1214,7 @@ def _pause_final_acceptance(
     reason, options = _final_acceptance_reason_and_options(
         run, report, rejected=rejected, evidence_trust=evidence_trust
     )
+    options = _with_rollback_option(options, ctx.run_dir, run, kind="final_acceptance")
     expires_epoch, expires_iso = checkpoint_expiry(run, ctx.clock)
     decision_id = new_decision_id(run, profiles.FINAL_ACCEPT_GATE, "after")
     pending: dict[str, Any] = {
@@ -1243,6 +1297,7 @@ def pause_at_leaf(
         decision_id = canonical_sha256([decision_id, action_fields["action_sha256"]])[:16]
     if phase == "after" and "benchmark" in run["config"].get("loop", {}):
         options = [v for v in options if v != "revise"]
+    options = _with_rollback_option(options, ctx.run_dir, run, kind=kind)
     run["pending_decision"] = {
         "decision_id": decision_id,
         "kind": kind,
@@ -1381,8 +1436,45 @@ def release_pending_checkpoint_if_unblocked(
     reason, options = _final_acceptance_reason_and_options(
         run, report, rejected=rejected, evidence_trust=evidence_trust
     )
+    options = _with_rollback_option(options, ctx.run_dir, run, kind="final_acceptance")
     pending.update(summary=reason, options=options, all_reviews_approved=report["all_reviews_approved"])
     return False
+
+
+def _normalize_extend_overrides(
+    action: str, wall_seconds: int | None, max_rounds: int | None,
+) -> tuple[int | None, int | None]:
+    if action != "extend":
+        if wall_seconds is not None or max_rounds is not None:
+            raise ValueError("wall_seconds and max_rounds overrides are only supported with action='extend'")
+        return None, None
+    if wall_seconds is None and max_rounds is None:
+        raise ValueError("Action 'extend' requires at least one of --wall-seconds or --max-rounds")
+    norm_wall = (
+        profiles._require_int_range(wall_seconds, "budget.wall_seconds", 10, profiles.MAX_WALL_SECONDS)
+        if wall_seconds is not None
+        else None
+    )
+    norm_rounds = (
+        profiles._require_int_range(max_rounds, "budget.max_rounds", 1, profiles.MAX_ROUNDS)
+        if max_rounds is not None
+        else None
+    )
+    return norm_wall, norm_rounds
+
+
+def _normalize_rollback_target(
+    action: str, to_round: int | None, blockers: Sequence[str] | None,
+) -> int | None:
+    if action != "rollback":
+        if to_round is not None:
+            raise ValueError("to_round is only supported with action='rollback'")
+        return None
+    if type(to_round) is not int or to_round < 1:
+        raise ValueError("Action 'rollback' requires --to-round as an integer >= 1")
+    if blockers:
+        raise ValueError("carryover_blockers is not supported with action='rollback'")
+    return to_round
 
 
 @dataclass(frozen=True)
@@ -1392,48 +1484,40 @@ class DecisionRequest:
     carryover_blockers: tuple[str, ...]
     wall_seconds: int | None = None
     max_rounds: int | None = None
+    to_round: int | None = None
 
     @classmethod
     def normalized(
         cls,
         action: str,
-        note: str | None,
-        blockers: Sequence[str] | None,
-        *,
-        wall_seconds: int | None = None,
-        max_rounds: int | None = None,
+        options: DecisionOptions,
+        blockers: Sequence[str] | None = None,
     ) -> DecisionRequest:
-        if action not in ("approve", "revise", "abort", "extend"):
-            raise ValueError("Decision action must be 'approve', 'revise', 'abort', or 'extend'")
-        if action != "extend" and (wall_seconds is not None or max_rounds is not None):
-            raise ValueError("wall_seconds and max_rounds overrides are only supported with action='extend'")
-        norm_wall: int | None = None
-        norm_rounds: int | None = None
-        if action == "extend":
-            if wall_seconds is None and max_rounds is None:
-                raise ValueError("Action 'extend' requires at least one of --wall-seconds or --max-rounds")
-            if wall_seconds is not None:
-                norm_wall = profiles._require_int_range(wall_seconds, "budget.wall_seconds", 10, profiles.MAX_WALL_SECONDS)
-            if max_rounds is not None:
-                norm_rounds = profiles._require_int_range(max_rounds, "budget.max_rounds", 1, profiles.MAX_ROUNDS)
-        cleaned = (note.strip() or None) if isinstance(note, str) else None
+        if action not in ("approve", "revise", "abort", "extend", "rollback"):
+            raise ValueError("Decision action must be 'approve', 'revise', 'abort', 'extend', or 'rollback'")
+        norm_wall, norm_rounds = _normalize_extend_overrides(action, options.wall_seconds, options.max_rounds)
+        norm_to_round = _normalize_rollback_target(action, options.to_round, blockers)
+        cleaned = (options.note.strip() or None) if isinstance(options.note, str) else None
         if cleaned and len(cleaned) > 16_384:
             raise ValueError("Decision note exceeds 16384 characters")
         ids = tuple(sorted({item.strip() for item in blockers or () if isinstance(item, str) and item.strip()}))
         if len(ids) > profiles.MAX_CARRYOVER_BLOCKERS or any(len(item) > 256 for item in ids):
             raise ValueError("Decision carryover blocker IDs exceed their count or length limit")
-        return cls(action, cleaned, ids, norm_wall, norm_rounds)
+        return cls(action, cleaned, ids, norm_wall, norm_rounds, norm_to_round)
 
     def require_match(self, entry: dict) -> None:
         conflict = f"Conflicting request for committed decision_id {entry['decision_id']!r}"
         if entry["action"] == "revise" and "carryover_blockers" not in entry:
             raise ValueError(f"{conflict}. The original revision has no recorded carryover selection")
-        if (self.action, self.note, list(self.carryover_blockers), self.wall_seconds, self.max_rounds) != (
+        if (
+            self.action, self.note, list(self.carryover_blockers), self.wall_seconds, self.max_rounds, self.to_round,
+        ) != (
             entry["action"],
             entry.get("note"),
             entry.get("carryover_blockers", []),
             entry.get("wall_seconds"),
             entry.get("max_rounds"),
+            entry.get("to_round"),
         ):
             raise ValueError(conflict)
 
@@ -1679,6 +1763,190 @@ def _apply_budget_extension(
     )
 
 
+def _locate_rollback_snapshot(ctx: ExecContext, run: dict[str, Any], to_round: int) -> dict[str, Any]:
+    from_round = int(run["round"])
+    if to_round < 1 or to_round > from_round:
+        raise ValueError(f"Invalid --to-round {to_round}: must be between 1 and current round {from_round}")
+    if to_round == from_round:
+        return run
+    resolved = _store.resolve_round_history(ctx.run_dir, run)
+    matches = [
+        entry
+        for entry in resolved.get("round_history", ())
+        if isinstance(entry, dict) and entry.get("round") == to_round and entry.get("partial") is not True
+    ]
+    if not matches:
+        raise ValueError(f"No completed non-partial archived snapshot exists for round {to_round}")
+    return matches[-1]
+
+
+def _ordered_completed_ws_leaves(
+    snapshot: dict[str, Any],
+    run: dict[str, Any],
+    ws_leaves: Sequence[dict[str, Any]],
+    to_round: int,
+) -> list[dict[str, Any]]:
+    node_states = snapshot.get("node_states")
+    if not isinstance(node_states, dict):
+        raise ValueError(f"Round {to_round} snapshot is missing node_states")
+    completed_ws: list[tuple[int, int, dict[str, Any]]] = []
+    for idx, leaf in enumerate(ws_leaves):
+        node = node_states.get(leaf["path"])
+        if not isinstance(node, dict) or node.get("status") != "completed":
+            continue
+        c_round = node.get("completed_round")
+        if type(c_round) is not int or c_round < 1 or c_round > to_round:
+            raise ValueError(f"Round {to_round} workspace leaf {leaf['path']} has invalid completed_round {c_round!r}")
+        completed_ws.append((c_round, idx, leaf))
+    if snapshot is not run and len(completed_ws) != len(ws_leaves):
+        raise ValueError(f"Archived round {to_round} is incomplete for workspace-authorized leaves")
+    if not completed_ws:
+        raise ValueError(f"Round {to_round} has no completed workspace-authorized leaf capture to roll back to")
+    completed_ws.sort(key=lambda item: (item[0], item[1]))
+    return [leaf for _, _, leaf in completed_ws]
+
+
+def _resolve_verified_rollback_target(
+    ctx: ExecContext,
+    run: dict[str, Any],
+    leaves: Sequence[dict[str, Any]],
+    to_round: int,
+) -> str:
+    ws_leaves = [leaf for leaf in leaves if _workspace.workspace_authorized(run["config"], leaf)]
+    if not ws_leaves:
+        raise ValueError("Action 'rollback' requires at least one workspace-authorized leaf")
+    snapshot = _locate_rollback_snapshot(ctx, run, to_round)
+    ordered_leaves = _ordered_completed_ws_leaves(snapshot, run, ws_leaves, to_round)
+    target_view = run if snapshot is run else {**run, **snapshot}
+    verified_final_receipt: dict[str, Any] | None = None
+    for leaf in ordered_leaves:
+        verified = _store.verify_completed_workspace_leaf(ctx.run_dir, target_view, leaf)
+        if verified is None:
+            raise ValueError(f"Cannot verify completed workspace leaf {leaf['path']} for round {to_round}")
+        verified_final_receipt = verified[0]
+    if not isinstance(verified_final_receipt, dict) or verified_final_receipt.get("git_status_ok") is not True:
+        raise ValueError(f"Round {to_round} capture does not have a verified git status receipt")
+    target_head = verified_final_receipt.get("round_end_head")
+    if not isinstance(target_head, str) or not _workspace._HEX_HASH_RE.fullmatch(target_head):
+        raise ValueError(f"Round {to_round} capture has missing or invalid verified round_end_head: {target_head!r}")
+    return target_head
+
+
+def _format_rollback_feedback_note(record: dict[str, Any]) -> str:
+    base = (
+        f"Rolled back workspace from round {record['from_round']} ({str(record['abandoned_head'])[:12]}) "
+        f"to round {record['to_round']} ({str(record['target_head'])[:12]}); "
+        f"abandoned tip preserved at {record['abandoned_ref']}."
+    )
+    note = record.get("note")
+    return f"{base} Operator note: {note}" if isinstance(note, str) and note else base
+
+
+def _validate_rollback_preconditions(ctx: ExecContext, run: dict[str, Any]) -> tuple[Path, dict[str, Any] | None]:
+    pending = run["pending_decision"]
+    if pending["kind"] not in ("final_acceptance", "node_checkpoint"):
+        raise ValueError(
+            f"Action 'rollback' is only supported on final_acceptance or node_checkpoint checkpoints (got {pending['kind']!r})"
+        )
+    if "benchmark" in run["config"].get("loop", {}):
+        raise ValueError("Cannot roll back a benchmark-loop run: benchmark round history is immutable")
+    max_rounds = int(run["config"]["budget"]["max_rounds"])
+    if int(run["round"]) >= max_rounds:
+        raise ValueError(f"Cannot roll back: budget.max_rounds ({max_rounds}) reached")
+    raw_ws = run["config"].get("workspace_dir")
+    if not isinstance(raw_ws, str) or not raw_ws.strip():
+        raise ValueError("Action 'rollback' requires a workspace-enabled Autopilot run (workspace_dir configured)")
+    existing_rollbacks = run.get("rollback_history")
+    if existing_rollbacks is not None and not isinstance(existing_rollbacks, list):
+        raise ValueError("Corrupted rollback_history list in Autopilot run state")
+    workspace = _workspace.validate_workspace_dir(raw_ws, state_root=ctx.state.root, check_git_root=True)
+    raw_ident = (run.get("initial_context") or {}).get("workspace_identity")
+    expected_identity = raw_ident if isinstance(raw_ident, dict) else None
+    if expected_identity is not None:
+        _workspace.verify_workspace_identity(workspace, expected=expected_identity, check_git_root=True)
+    return workspace, expected_identity
+
+
+def _apply_rollback(
+    ctx: ExecContext,
+    run: dict[str, Any],
+    request: DecisionRequest,
+    leaves: Sequence[dict[str, Any]],
+    entry: dict[str, Any],
+) -> list[tuple[str, dict[str, Any]]]:
+    workspace, expected_identity = _validate_rollback_preconditions(ctx, run)
+    if type(request.to_round) is not int:
+        raise ValueError("Action 'rollback' requires --to-round as an integer >= 1")
+    to_round = request.to_round
+    from_round = int(run["round"])
+    pending = run["pending_decision"]
+    target_head = _resolve_verified_rollback_target(ctx, run, leaves, to_round)
+    try:
+        git_result = _workspace.rollback_workspace_to_commit(
+            workspace,
+            _workspace.WorkspaceRollbackRequest(
+                target_head=target_head,
+                run_id=str(run["run_id"]),
+                from_round=from_round,
+                decision_id=str(pending["decision_id"]),
+                expected_identity=expected_identity,
+            ),
+        )
+    except BlockingIOError as error:
+        raise AutopilotConflictError(str(error)) from error
+    _archive_round(run, partial=pending["kind"] != "final_acceptance")
+    new_round = from_round + 1
+    run["round"] = new_round
+    run["cursor"] = 0
+    run["pending_decision"] = None
+    run["status"] = "running"
+    run["stop_reason"] = None
+    run.pop("loop_stop_reason", None)
+    run["acceptance_report"] = None
+    run["advisory_blocker_handoffs"] = []
+    if "host_check_receipts" in run:
+        run["host_check_receipts"] = []
+    for leaf in leaves:
+        node = run["node_states"][leaf["path"]]
+        _store.reset_node_outcome(node)
+        node.pop("timeout_grant", None)
+    rollback_record = {
+        "decision_id": pending["decision_id"],
+        "from_round": from_round,
+        "to_round": to_round,
+        "new_round": new_round,
+        "target_head": git_result.target_head,
+        "abandoned_ref": git_result.abandoned_ref,
+        "abandoned_head": git_result.abandoned_head,
+        "note": request.note,
+        "recorded_at": entry["recorded_at"],
+    }
+    run.setdefault("rollback_history", []).append(rollback_record)
+    feedback_note = _format_rollback_feedback_note(rollback_record)
+    run["feedback_notes"].append({"round": new_round, "source": "operator-rollback", "note": feedback_note})
+    entry.update({
+        "to_round": to_round,
+        "target_head": git_result.target_head,
+        "abandoned_ref": git_result.abandoned_ref,
+        "abandoned_head": git_result.abandoned_head,
+    })
+    rollback_event = {
+        "from_round": from_round,
+        "to_round": to_round,
+        "new_round": new_round,
+        "target_head": git_result.target_head,
+        "abandoned_ref": git_result.abandoned_ref,
+        "abandoned_head": git_result.abandoned_head,
+        "note": request.note,
+    }
+    round_started_event = {
+        **_round_started_details(run, "operator-rollback", feedback_note),
+        "preserved_leaves": [],
+        "reset_leaves": [leaf["path"] for leaf in leaves],
+    }
+    return [("run_rolled_back", rollback_event), ("round_started", round_started_event)]
+
+
 def _apply_transition(
     ctx: ExecContext,
     run: dict,
@@ -1735,11 +2003,16 @@ def apply_decision(
     effective_preverified = (
         preverified_captures if preverified_captures is not None else ctx.preverified_captures
     )
-    event = _apply_transition(ctx, run, request, preverified_captures=effective_preverified)
     planned: list[dict[str, Any]] = [{"event": "decision_recorded"}]
-    if event is not None:
-        name, details = event
-        planned.insert(1 if request.action == "abort" else 0, {"event": name, "details": details})
+    if request.action == "rollback":
+        leaves = _store.bind_frozen_review_requirements(ctx.run_dir, run, complete=False)
+        for index, (name, details) in enumerate(_apply_rollback(ctx, run, request, leaves, entry)):
+            planned.insert(index, {"event": name, "details": details})
+    else:
+        event = _apply_transition(ctx, run, request, preverified_captures=effective_preverified)
+        if event is not None:
+            name, details = event
+            planned.insert(1 if request.action == "abort" else 0, {"event": name, "details": details})
     entry["planned_events"] = planned
     run["decision_history"].append(entry)
     return entry

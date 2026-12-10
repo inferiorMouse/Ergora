@@ -1719,7 +1719,7 @@ def _commit_pending_decision(
         raise AutopilotConflictError(f"Autopilot run {run['run_id']} has no pending human decision (status={run['status']})")
     if pending["kind"] == "external_action" and expected_id is None:
         raise ValueError(f"External action requires the displayed decision ID {pending['decision_id']}")
-    if "owner_clock" in run and request.action in ("approve", "revise") and expected_id is None:
+    if "owner_clock" in run and request.action in ("approve", "revise", "rollback") and expected_id is None:
         raise ValueError("Owner-backed Autopilot decisions require the original decision ID")
     if expected_id is not None and pending["decision_id"] != expected_id:
         raise AutopilotConflictError(f"Stale or duplicate decision_id {expected_id!r}; current pending is {pending['decision_id']!r}")
@@ -1863,13 +1863,7 @@ def decide_run(
 ) -> dict[str, Any]:
     """Commit a human decision or finish publishing a matching committed request."""
     opts = options or DecisionOptions()
-    request = _checkpoints.DecisionRequest.normalized(
-        action,
-        opts.note,
-        carryover_blockers,
-        wall_seconds=opts.wall_seconds,
-        max_rounds=opts.max_rounds,
-    )
+    request = _checkpoints.DecisionRequest.normalized(action, opts, carryover_blockers)
     run: dict[str, Any] | None = None
     resumable = False
     ctx: ExecContext | None = None

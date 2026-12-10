@@ -367,8 +367,15 @@ def _change(before: dict[str, Any] | None, run: dict[str, Any]) -> tuple[str, di
         raise ValueError("Autopilot owner receipt differs from its original admitted scope")
     checkpoint = before["pending_decision"]
     if run["round"] != before["round"]:
+        extra = (
+            {"action": "rollback"}
+            if run["decision_history"]
+            and len(run["decision_history"]) > len(before.get("decision_history") or ())
+            and run["decision_history"][-1].get("action") == "rollback"
+            else {}
+        )
         return "revision", {
-            "checkpoint": checkpoint, "from_round": before["round"], "retained": _completed(run),
+            "checkpoint": checkpoint, "from_round": before["round"], "retained": _completed(run), **extra,
         }
     if run["status"] == "completed" and before["status"] != "completed":
         return "acceptance", _acceptance_original(run, checkpoint)
@@ -737,6 +744,15 @@ def _retained_attempts(active: dict[str, dict], selected: Any) -> dict[str, dict
 def _revision_attempts(active: dict[str, dict], original: dict, leaves: dict[str, dict], revise_from: str | None) -> dict[str, dict]:
     retained = _retained_attempts(active, original.get("retained"))
     checkpoint = original.get("checkpoint")
+    if original.get("action") == "rollback":
+        if (
+            not isinstance(checkpoint, dict)
+            or checkpoint.get("kind") not in ("final_acceptance", "node_checkpoint")
+            or checkpoint.get("round") != original["from_round"]
+            or retained
+        ):
+            raise ValueError("Autopilot rollback revision differs from its original checkpoint or retains leaves")
+        return retained
     if checkpoint is None and revise_from is not None:
         if active.keys() != leaves.keys() or retained.keys() != leaves.keys() - revision_leaves(leaves, revise_from):
             raise ValueError("Selective revision differs from its admitted retained leaf selection")

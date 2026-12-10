@@ -171,6 +171,18 @@ def read(state: State, project: str, run_id: str, snapshot: str) -> dict:
     return _completed(local, directory, run, project, snapshot)
 
 
+def _iter_completed_round_leaves(run: dict[str, Any], leaves: list[dict[str, Any]]):
+    for history in (*run.get("round_history", []), run):
+        view = {**run, **history}
+        for leaf in leaves:
+            path = leaf["path"]
+            node = view["node_states"][path]
+            attempt = node["last_run_id"]
+            if history is not run and history.get("partial") and not attempt and node.get("status") == "pending":
+                continue
+            yield view, leaf, path, node, attempt
+
+
 def _completed(state, directory, run, project, snapshot, *, verified_excerpts=False):
     run_id = run["run_id"]
     if (run["project"] != project or run["status"] != "completed" or not run.get("finished_at")
@@ -198,59 +210,54 @@ def _completed(state, directory, run, project, snapshot, *, verified_excerpts=Fa
     tokens = sum(count for count in retried.values() if type(count) is int)
     metered_agents = metered_retried
     has_jobs = False
-    for history in (*run.get("round_history", []), run):
-        view = {**run, **history}
-        for leaf in leaves:
-            path = leaf["path"]
-            node = view["node_states"][path]
-            attempt = node["last_run_id"]
-            has_ws = (
-                _workspace.workspace_authorized(view["config"], leaf)
-                or node.get("workspace_receipt") is not None
-                or node.get("workspace_artifact") is not None
-            )
-            if attempt in attempts:
-                if (attempts[attempt]["node"] != path or attempts[attempt]["output_sha256"] != node["output_sha256"]
-                        or attempts[attempt]["input_digest"] != node["last_input_digest"]
-                        or attempts[attempt]["ws_receipt_sha"] != canonical_sha256(node.get("workspace_receipt"))
-                        or attempts[attempt]["ws_artifact_sha"] != canonical_sha256(node.get("workspace_artifact"))):
-                    raise ValueError("Retained attempt differs from its original round")
-                if has_ws:
-                    _store.verify_completed_workspace_leaf(directory, view, leaf)
-                continue
-            verified = _receipts.verify_leaf(state, view, leaf)
+    for view, leaf, path, node, attempt in _iter_completed_round_leaves(run, leaves):
+        has_ws = (
+            _workspace.workspace_authorized(view["config"], leaf)
+            or node.get("workspace_receipt") is not None
+            or node.get("workspace_artifact") is not None
+        )
+        if attempt in attempts:
+            if (attempts[attempt]["node"] != path or attempts[attempt]["output_sha256"] != node["output_sha256"]
+                    or attempts[attempt]["input_digest"] != node["last_input_digest"]
+                    or attempts[attempt]["ws_receipt_sha"] != canonical_sha256(node.get("workspace_receipt"))
+                    or attempts[attempt]["ws_artifact_sha"] != canonical_sha256(node.get("workspace_artifact"))):
+                raise ValueError("Retained attempt differs from its original round")
             if has_ws:
                 _store.verify_completed_workspace_leaf(directory, view, leaf)
-            elapsed = _seconds(node.get("elapsed_seconds"))
-            prompt = ""
-            usage, count = None, None
-            inventory = {}
-            if leaf.get("capability") in {"job.local", "job.k8s"}:
-                has_jobs = True
-                inventory = _job_receipt(state, attempt, node)
-                inventory["request_sha256"] = view["admission"]["tool_bindings"][path]["input_sha256"]
-            elif "capability" not in leaf:
-                observed = runs.inspect_run(state, project, attempt)
-                prompt = observed["input"]["prompt"]
-                instance = next(i for i in observed["input"]["composition"]["instances"] if i["path"] == path)
-                inventory = _resources(state, observed, instance, attempt,
-                                       _agent_receipts.effective_leaf_mode(run["config"], path, run=view), receipt=verified.receipt)
-                _require_intact_telemetry(observed, attempt)
-                usage, count = _usage(state, observed, attempt)
-            size = len(prompt.encode())
-            if (type(node.get("prompt_bytes")) is not int or size != node["prompt_bytes"]
-                    or size != verified.supplied_input["request"].get("prompt_bytes", 0)):
-                raise ValueError("Original effective prompt size differs from the receipt")
-            if type(count) is int and count >= 0:
-                tokens += count
-            elif "capability" not in leaf:
-                metered_agents = False
-            attempts[attempt] = {"node": path, "round": verified.dispatch_round, "input_digest": node["last_input_digest"],
-                                 "output_sha256": node["output_sha256"], "receipt": verified.receipt,
-                                 "result": verified.document, "prompt": prompt, "prompt_bytes": size,
-                                 "elapsed_seconds": elapsed, "resources": inventory, "usage": usage,
-                                 "ws_receipt_sha": canonical_sha256(node.get("workspace_receipt")),
-                                 "ws_artifact_sha": canonical_sha256(node.get("workspace_artifact"))}
+            continue
+        verified = _receipts.verify_leaf(state, view, leaf)
+        if has_ws:
+            _store.verify_completed_workspace_leaf(directory, view, leaf)
+        elapsed = _seconds(node.get("elapsed_seconds"))
+        prompt = ""
+        usage, count = None, None
+        inventory = {}
+        if leaf.get("capability") in {"job.local", "job.k8s"}:
+            has_jobs = True
+            inventory = _job_receipt(state, attempt, node)
+            inventory["request_sha256"] = view["admission"]["tool_bindings"][path]["input_sha256"]
+        elif "capability" not in leaf:
+            observed = runs.inspect_run(state, project, attempt)
+            prompt = observed["input"]["prompt"]
+            instance = next(i for i in observed["input"]["composition"]["instances"] if i["path"] == path)
+            inventory = _resources(state, observed, instance, attempt,
+                                   _agent_receipts.effective_leaf_mode(run["config"], path, run=view), receipt=verified.receipt)
+            _require_intact_telemetry(observed, attempt)
+            usage, count = _usage(state, observed, attempt)
+        size = len(prompt.encode())
+        if (type(node.get("prompt_bytes")) is not int or size != node["prompt_bytes"]
+                or size != verified.supplied_input["request"].get("prompt_bytes", 0)):
+            raise ValueError("Original effective prompt size differs from the receipt")
+        if type(count) is int and count >= 0:
+            tokens += count
+        elif "capability" not in leaf:
+            metered_agents = False
+        attempts[attempt] = {"node": path, "round": verified.dispatch_round, "input_digest": node["last_input_digest"],
+                             "output_sha256": node["output_sha256"], "receipt": verified.receipt,
+                             "result": verified.document, "prompt": prompt, "prompt_bytes": size,
+                             "elapsed_seconds": elapsed, "resources": inventory, "usage": usage,
+                             "ws_receipt_sha": canonical_sha256(node.get("workspace_receipt")),
+                             "ws_artifact_sha": canonical_sha256(node.get("workspace_artifact"))}
     final_receipts = [attempts[run["node_states"][leaf["path"]]["last_run_id"]]["receipt"] for leaf in leaves]
     _store.verify_completed_observer_decision(directory, run, leaves=leaves, verified_receipts=final_receipts)
     dispatch_seq = {e["details"].get("agent_run_id"): e["seq"] for e in events if e["event"] == "leaf_dispatched"}

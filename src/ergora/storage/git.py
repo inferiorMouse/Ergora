@@ -441,6 +441,11 @@ def _locate_git_dirs_pure_python(repository: Path) -> tuple[Path, Path, Path] | 
     return worktree_root, real_git_dir, common_git_dir
 
 
+def locate_git_dirs(repository: Path) -> tuple[Path, Path, Path] | None:
+    """Resolve (worktree_root, real_git_dir, common_git_dir) safely without spawning git."""
+    return _locate_git_dirs_pure_python(repository)
+
+
 def _detect_sha256_object_format(common_git_dir: Path) -> bool:
     """Detect extensions.objectformat=sha256 via bounded pure-Python text scan (no git execution)."""
     cfg_path = common_git_dir / "config"

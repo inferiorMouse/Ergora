@@ -46,7 +46,7 @@ from ergora.storage.assets import (
     read_regular_bytes,
     write_atomic_bytes,
 )
-from ergora.storage.git import isolated_git_context
+from ergora.storage.git import isolated_git_context, locate_git_dirs, offline_git_command
 from ergora.storage.state import State, file_lock
 
 if os.name == "posix":
@@ -4989,3 +4989,201 @@ def render_workspace_receipt_lines(
     elif receipt.get("workspace_repo_view_skipped"):
         lines.append(f"    Frozen Candidate Repo View: UNAVAILABLE ({receipt['workspace_repo_view_skipped']})")
     return lines
+
+
+_IN_PROGRESS_GIT_MARKERS: tuple[str, ...] = (
+    "MERGE_HEAD",
+    "REBASE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+    "rebase-merge",
+    "rebase-apply",
+)
+
+
+@dataclass(frozen=True)
+class WorkspaceRollbackRequest:
+    """Parameters for an atomic, non-destructive host Git workspace rollback."""
+
+    target_head: str
+    run_id: str
+    from_round: int
+    decision_id: str
+    expected_identity: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class RollbackGitResult:
+    """Verified outcome of resetting a workspace to a historical commit."""
+
+    target_head: str
+    abandoned_ref: str
+    abandoned_head: str
+
+
+def _finish_git_process(
+    process: subprocess.Popen[bytes],
+    step_deadline: float,
+    max_bytes: int,
+) -> tuple[bytes, bytes, bool, str | None]:
+    if process.stdout is None or process.stderr is None:
+        raise RuntimeError("Subprocess pipes unavailable for git command")
+    readers = ThreadPoolExecutor(max_workers=2)
+    out_fut = readers.submit(_drain_bounded, process.stdout, max_bytes, process, kill_on_limit=True)
+    err_fut = readers.submit(_drain_bounded, process.stderr, 2048, process, kill_on_limit=False)
+    try:
+        timed_out_err = _wait_git_proc(process, step_deadline, None, None)
+        try:
+            raw_out, truncated = out_fut.result(timeout=_READER_JOIN_TIMEOUT)
+            raw_err, _ = err_fut.result(timeout=_READER_JOIN_TIMEOUT)
+        except FutureTimeoutError:
+            _kill_git_proc(process)
+            return b"", b"", False, "git pipe readers timed out"
+        return raw_out, raw_err, truncated, timed_out_err
+    finally:
+        if process.poll() is None:
+            _kill_git_proc(process)
+            with suppress(OSError, subprocess.TimeoutExpired):
+                process.wait(timeout=_READER_JOIN_TIMEOUT)
+        readers.shutdown(wait=out_fut.done() and err_fut.done(), cancel_futures=True)
+        for fut, pipe in ((out_fut, process.stdout), (err_fut, process.stderr)):
+            if fut.done():
+                with suppress(OSError):
+                    pipe.close()
+
+
+def _run_real_git(
+    workspace: Path,
+    args: list[str],
+    *,
+    max_bytes: int = 4096,
+) -> tuple[bool, str, bool, str]:
+    """Run a hardened offline Git command against the real repository worktree and ref store."""
+    try:
+        command, env = offline_git_command(workspace, *args, sanitized_env=True)
+        process = subprocess.Popen(
+            command,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=(os.name == "posix"),
+        )
+    except (OSError, ValueError) as error:
+        return False, "", False, str(error)
+    raw_out, raw_err, truncated, timed_out_err = _finish_git_process(
+        process, time.monotonic() + _GIT_TIMEOUT_SECONDS, max_bytes,
+    )
+    if timed_out_err is not None:
+        return False, "", False, f"git {args[0]}: {timed_out_err}"
+    text_out = raw_out.decode("utf-8", errors="replace")
+    text_err = raw_err.decode("utf-8", errors="replace").strip()
+    if truncated:
+        return True, text_out, True, ""
+    if process.returncode != 0:
+        return False, "", False, text_err or f"git exited with code {process.returncode}"
+    return True, text_out, False, ""
+
+
+def _check_workspace_clean_for_rollback(workspace: Path) -> None:
+    located = locate_git_dirs(workspace)
+    if located is None or located[0] != workspace.resolve():
+        raise ValueError("workspace_dir must be a valid Git worktree root")
+    _, real_git_dir, _ = located
+    for marker in _IN_PROGRESS_GIT_MARKERS:
+        if os.path.lexists(real_git_dir / marker):
+            raise ValueError(f"Refusing rollback while Git operation is in progress ({marker} present)")
+    ok, out, truncated, err = _run_git(
+        workspace,
+        ["status", "--porcelain", "--untracked-files=all"],
+        max_bytes=65_536,
+        sanitized_env=True,
+    )
+    if not ok:
+        raise ValueError(f"Could not inspect workspace git status: {err or 'git status failed'}")
+    if truncated or out.strip():
+        raise ValueError(
+            "Refusing rollback on dirty workspace working tree; commit, stash, or remove uncommitted and untracked changes first"
+        )
+
+
+def _verify_commit_exists(workspace: Path, oid: str | None, *, label: str) -> str:
+    if not isinstance(oid, str) or not _HEX_HASH_RE.fullmatch(oid):
+        raise ValueError(f"{label} must be a valid lowercase hex commit OID, got {oid!r}")
+    ok, out, truncated, err = _run_git(
+        workspace,
+        ["rev-parse", "--verify", f"{oid}^{{commit}}"],
+        max_bytes=256,
+        sanitized_env=True,
+    )
+    if not ok or truncated or out.strip() != oid:
+        raise ValueError(f"{label} commit {oid!r} does not exist in workspace repository: {err or 'not a commit'}")
+    return oid
+
+
+def _ref_occupied(workspace: Path, ref: str) -> bool:
+    ok, out, truncated, err = _run_real_git(
+        workspace,
+        ["for-each-ref", "--format=%(objectname) %(refname)", "--", ref],
+        max_bytes=8192,
+    )
+    if not ok:
+        raise ValueError(f"Could not inspect existing Git ref {ref}: {err or 'for-each-ref failed'}")
+    return truncated or bool(out.strip())
+
+
+def _create_immutable_abandoned_ref(
+    workspace: Path,
+    request: WorkspaceRollbackRequest,
+    tip_sha: str,
+) -> str:
+    primary = f"refs/ergora/abandoned/{request.run_id}/r{request.from_round}"
+    if _ref_occupied(workspace, primary):
+        candidate = f"{primary}-{request.decision_id[:8]}"
+        if _ref_occupied(workspace, candidate):
+            raise ValueError(f"Immutable abandoned ref already exists: {candidate}")
+        abandoned_ref = candidate
+    else:
+        abandoned_ref = primary
+    zero_oid = "0" * len(tip_sha)
+    ok, _, _, err = _run_real_git(
+        workspace,
+        ["update-ref", "--no-deref", abandoned_ref, tip_sha, zero_oid],
+        max_bytes=512,
+    )
+    if not ok:
+        raise ValueError(f"Could not create immutable abandoned ref {abandoned_ref}: {err or 'update-ref failed'}")
+    ver_ok, ver_out, ver_trunc, ver_err = _run_real_git(
+        workspace,
+        ["rev-parse", "--verify", f"{abandoned_ref}^{{commit}}"],
+        max_bytes=256,
+    )
+    if not ver_ok or ver_trunc or ver_out.strip() != tip_sha:
+        raise ValueError(f"Abandoned ref {abandoned_ref} failed verification: {ver_err or ver_out.strip()!r}")
+    return abandoned_ref
+
+
+def rollback_workspace_to_commit(
+    workspace: Path,
+    request: WorkspaceRollbackRequest,
+) -> RollbackGitResult:
+    """Fail-closed host Git rollback: verify clean tree + commit, save immutable abandoned ref, then hard reset."""
+    if not _RUN_ID_RE.fullmatch(request.run_id) or not _RUN_ID_RE.fullmatch(request.decision_id) or len(request.decision_id) < 8:
+        raise ValueError("Invalid run_id or decision_id for rollback ref naming")
+    if type(request.from_round) is not int or request.from_round < 1:
+        raise ValueError(f"Invalid rollback source round: {request.from_round!r}")
+    with workspace_lock(workspace):
+        verify_workspace_identity(workspace, expected=request.expected_identity, check_git_root=True)
+        _check_workspace_clean_for_rollback(workspace)
+        tip_sha = _verify_commit_exists(workspace, git_head(workspace), label="Current workspace HEAD")
+        target_head = _verify_commit_exists(workspace, request.target_head, label="Verified rollback round_end_head")
+        abandoned_ref = _create_immutable_abandoned_ref(workspace, request, tip_sha)
+        ok, _, _, err = _run_real_git(workspace, ["reset", "--hard", target_head], max_bytes=4096)
+        if not ok:
+            raise ValueError(f"Workspace git reset --hard {target_head} failed: {err or 'reset failed'}")
+        post_head = git_head(workspace)
+        if post_head != target_head:
+            raise ValueError(f"Post-rollback workspace HEAD {post_head!r} differs from target {target_head!r}")
+        _check_workspace_clean_for_rollback(workspace)
+        return RollbackGitResult(target_head=target_head, abandoned_ref=abandoned_ref, abandoned_head=tip_sha)

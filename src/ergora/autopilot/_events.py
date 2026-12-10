@@ -626,8 +626,21 @@ _DETAIL_FIELD_SPECS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _event_extra_fields(event_type: str, details: dict[str, Any]) -> list[str]:
+def _rollback_event_fields(details: dict[str, Any]) -> list[str]:
     parts: list[str] = []
+    if details.get("from_round") is not None and details.get("to_round") is not None:
+        parts.append(f"rollback=r{details['from_round']}->r{details['to_round']}")
+    if details.get("new_round") is not None:
+        parts.append(f"new_round={details['new_round']}")
+    if isinstance(details.get("target_head"), str) and details["target_head"]:
+        parts.append(f"target={_sanitize_inline_text(details['target_head'], max_len=12)}")
+    if isinstance(details.get("abandoned_ref"), str) and details["abandoned_ref"]:
+        parts.append(f"abandoned_ref={_sanitize_inline_text(details['abandoned_ref'], max_len=128)}")
+    return parts
+
+
+def _event_extra_fields(event_type: str, details: dict[str, Any]) -> list[str]:
+    parts: list[str] = _rollback_event_fields(details) if event_type == "run_rolled_back" else []
     if details.get("round") is not None:
         max_r = details.get("max_rounds")
         parts.append(f"round={details['round']}/{max_r}" if max_r is not None else f"round={details['round']}")
