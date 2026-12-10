@@ -1792,6 +1792,7 @@ def _decide_run_locked_once(
                 ctx, run, request, expected_id, preverified_captures=preverified_captures,
             )
         else:
+            _store.bind_frozen_review_requirements(ctx.run_dir, run)
             try:
                 request.require_match(entry)
             except ValueError as error:

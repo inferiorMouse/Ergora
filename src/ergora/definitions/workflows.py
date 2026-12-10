@@ -730,11 +730,16 @@ def _lookup_catalog_root_projections(
 ) -> dict[str, str] | None:
     if not isinstance(catalog, dict) or any(not isinstance(item, dict) for item in catalog.values()):
         raise ValueError("Invalid bundled workflow catalog snapshot")
-    for item in catalog.values():
-        if _coverage_root_identity(item.get("root")) == identity:
-            raw = item.get("leaf_projections")
-            return dict(raw) if isinstance(raw, dict) else None
-    return None
+    matches: list[dict[str, str]] = []
+    for name, item in catalog.items():
+        if _coverage_root_identity(item.get("root")) != identity:
+            continue
+        if "leaf_projections" not in item or item["leaf_projections"] is None:
+            continue
+        matches.append(_validate_preset_leaf_projections(str(name), item["leaf_projections"]))
+    if len(matches) > 1:
+        raise ValueError("Multiple presets declare leaf_projections for the frozen workflow root")
+    return matches[0] if matches else None
 
 
 def _active_shipped_root_projections(

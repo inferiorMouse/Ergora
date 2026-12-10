@@ -7,11 +7,13 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from ergora.agents import mcp as task_mcp
+from ergora.agents.backend_adapters import antigravity as antigravity_adapter
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.autopilot import _agent_receipts, _dispatch, _projections, _scheduler, _store, _workspace, engine, handoff
 from ergora.configuration import projects
@@ -4850,12 +4852,23 @@ def test_holistic_integration_regressions(tmp_path: Path, monkeypatch: pytest.Mo
         assert policy_found == []
 
 
+def _mock_supported_task_mcp_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise task-mcp/workspace-task-mcp admission deterministically across platforms."""
+    monkeypatch.setattr(task_mcp, "check_available", lambda: None)
+    monkeypatch.setattr(antigravity_adapter, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(
+        antigravity_adapter.landlock,
+        "probe_landlock",
+        lambda: antigravity_adapter.landlock.LandlockProbe(True, 3, "linux", "fixture", 0, "fixture"),
+    )
+
+
 def test_training_optimization_fork_preset_three_layer_isolation_and_fail_closed_non_weakening(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Bundled training-optimization-fork enforces 3-layer blind isolation by default and fails closed on weakening."""
-    monkeypatch.setattr(task_mcp, "check_available", lambda: None)
+    _mock_supported_task_mcp_preflight(monkeypatch)
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
     head = _init_git_repo(repo)
@@ -5298,8 +5311,10 @@ def test_training_optimization_fork_native_e2e_three_layer_isolation_and_handoff
 
 def test_preset_projection_disk_tampering_fails_closed_across_decide_and_round_advance(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Disk tampering of projection_policy or admission.preset_leaf_projections fails closed on decide_run and round advance."""
+    _mock_supported_task_mcp_preflight(monkeypatch)
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
     _init_git_repo(repo)
@@ -5396,6 +5411,7 @@ def test_preset_projection_disk_tampering_fails_closed_across_decide_and_round_a
         options=engine.DecisionOptions(note="retry cleanly", auto_advance=False),
     )
     assert revising["status"] == "running" and revising["round"] == 2
+    revise_decision_id = revising["decision_history"][-1]["decision_id"]
     r2_orig = run_json.read_bytes()
     for _label, mutate, error_pattern in mutations:
         doc = json.loads(r2_orig)
@@ -5403,6 +5419,18 @@ def test_preset_projection_disk_tampering_fails_closed_across_decide_and_round_a
         _store.save_run_state(run_dir, doc)
         with pytest.raises(ValueError, match=error_pattern):
             engine.advance_run(State(state.root), run_id, leaf_runner=_fork_runner)
+        with pytest.raises(ValueError, match=error_pattern):
+            engine.decide_run(
+                State(state.root),
+                run_id,
+                "revise",
+                options=engine.DecisionOptions(
+                    note="retry cleanly",
+                    expected_decision_id=revise_decision_id,
+                    require_pending=False,
+                    auto_advance=False,
+                ),
+            )
         run_json.write_bytes(r2_orig)
 
     # Non-preset-locked root (training-optimization-loop): injected admission.preset_leaf_projections fails closed on decide_run.
@@ -5598,6 +5626,29 @@ def test_admitted_agent_membership_uses_manifest_permissions_and_completed_leave
     manifest_with_path = {**manifest, "path": str(run_dir / "manifest")}
     resolved = _scheduler._verify_frozen_leaf_dependencies(manifest_with_path, tampered_run_leaves, complete=True)
     assert {leaf["path"] for leaf in resolved} == {"root/propose", "root/calibrate", "root/review"}
+
+
+def test_preset_leaf_projections_catalog_lookup_rejects_ambiguity_and_malformed_entries() -> None:
+    """Catalog lookup rejects multiple presets declaring leaf_projections for the same root or non-dict values."""
+    root = {"id": "custom-fork", "version": "1.0.0", "digest": "a" * 64}
+    ambiguous = {
+        "preset-a": {"root": root, "leaf_projections": {"root/propose": "blind_problem_brief"}},
+        "preset-b": {"root": root, "leaf_projections": {"root/propose": "blind_problem_brief"}},
+    }
+    with pytest.raises(ValueError, match="Multiple presets declare leaf_projections"):
+        workflow_definitions.preset_leaf_projections_for_root(root, catalog=ambiguous, include_historical=False)
+
+    malformed = {"preset-bad": {"root": root, "leaf_projections": "blind_problem_brief"}}
+    with pytest.raises(ValueError, match="non-empty mapping"):
+        workflow_definitions.preset_leaf_projections_for_root(root, catalog=malformed, include_historical=False)
+
+    ordered = {
+        "preset-plain": {"root": root},
+        "preset-locked": {"root": root, "leaf_projections": {"root/propose": "blind_problem_brief"}},
+    }
+    assert workflow_definitions.preset_leaf_projections_for_root(
+        root, catalog=ordered, include_historical=False,
+    ) == {"root/propose": "blind_problem_brief"}
 
 
 
