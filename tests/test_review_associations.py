@@ -405,7 +405,7 @@ def test_external_review_input_keeps_full_observation_and_source_without_new_pla
         return {'status': 'succeeded', 'returncode': 0, 'output': str(output)}
 
     monkeypatch.setattr(processes, 'run', native)
-    run = agent_runs.run_input(state, 'demo', destination, backend='codex', reason='Explicit fixture review backend')
+    run = agent_runs.run_input(state, 'demo', destination, mode='text-only', backend='codex', reason='Explicit fixture review backend')
     observed = review_requests.report(state, 'demo', source, source_kind='external', source_sha256=receipt['source_sha256'],
         manifest=Path(manifest['path']), manifest_digest=manifest['digest'], runs={'root/domain/review': run['id']})
     assert observed['material'] == task['material'] and observed['decision'] == 'incomplete'

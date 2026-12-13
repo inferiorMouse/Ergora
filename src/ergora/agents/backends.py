@@ -1,5 +1,6 @@
 """Resolve registered Agent tools to their native backend implementations."""
 
+from collections.abc import Callable
 from pathlib import Path
 
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
@@ -37,13 +38,27 @@ def supports_mode(tool: str, mode: str) -> bool:
     return mode in supported_modes(tool)
 
 
-def scoped_mode(requested: str | None, *, external_artifacts: dict | None, repo_view: dict | None) -> str:
-    """Resolve a frozen read request before selecting and checking the actual backend."""
-    if external_artifacts or repo_view is not None:
-        if requested not in (None, "task-mcp", "workspace-task-mcp"):
-            raise ValueError(f"Frozen resources require task-mcp and cannot be delivered in {requested} mode")
-        return "task-mcp" if requested is None else requested
-    return "text-only" if requested is None else requested
+def scoped_mode(requested: str | None, *, adapter: AgentBackend, path: str,
+                required: bool, check_available: Callable[[], None]) -> tuple[str, dict | None]:
+    """Admit the selected adapter. Only an implicit, optional read can fall back."""
+    if required and requested not in (None, "task-mcp", "workspace-task-mcp"):
+        raise ValueError(f"Frozen resources require task-mcp and cannot be delivered in {requested} mode")
+    adapter.check_invocation()
+    mode = "task-mcp" if requested is None else requested
+    try:
+        adapter.check_mode(mode)
+        if mode in ("task-mcp", "workspace-task-mcp"):
+            check_available()
+    except (OSError, ValueError) as error:
+        if requested is not None or required:
+            raise
+        adapter.check_mode("text-only")
+        return "text-only", {
+            "code": "task_mcp_fallback",
+            "severity": "warning",
+            "message": f"Leaf {path} ({adapter.binding['tool']}) fell back from task-mcp to text-only: {error}",
+        }
+    return mode, None
 
 
 def for_binding(binding: dict, configurations: dict | None = None) -> AgentBackend:

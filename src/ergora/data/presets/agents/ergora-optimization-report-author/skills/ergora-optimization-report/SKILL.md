@@ -3,7 +3,7 @@ name: ergora-optimization-report
 description: Report source flow, comparable baseline and candidate configurations, measured progression, original evidence and decisions.
 ---
 
-Apply the companion evidence-report Skill's provenance, static HTML and response contract. The placeholder template is supplied in full as frozen context. Write in the requested language. Account for each requested component and retained trial using the supplied flow map, algorithm analysis, predecessor envelopes, attachments, baseline, configurations and original results. Record missing material and preserve the originals.
+Return concise Markdown only unless the operator or task explicitly requests HTML. Follow the evidence-report Skill's provenance and response contract, including an empty `html` string by default. The placeholder template is supplied in full as frozen context. Write in the requested language. Account for each requested component and retained trial using the supplied flow map, algorithm analysis, predecessor envelopes, attachments, baseline, configurations and original results. Record missing material and preserve the originals.
 
 ## Scope and system
 
@@ -27,6 +27,6 @@ Distinguish measured, estimated, hypothetical and unvalidated outcomes. Keep num
 
 ## Diagnosis and decision
 
-For each profile identify exact candidate/phase, requested and actual tool, availability, capture, readback, instrumented window, original artifact, source-bound finding, tool failure or permission limit. Bind each trace to its original candidate. Embed authorized original figures with source ID, scope, units/window and searchable values or an adjacent table. Use safe inline data images in HTML. If bytes are missing, give the reference and mark the image unembedded. Captions/screenshots cannot authenticate provenance or establish unseen values.
+For each profile identify exact candidate/phase, requested and actual tool, availability, capture, readback, instrumented window, original artifact, source-bound finding, tool failure or permission limit. Bind each trace to its original candidate. Embed authorized original figures with source ID, scope, units/window and searchable values or an adjacent table. For requested HTML, use safe inline data images. If bytes are missing, give the reference and mark the image unembedded. Captions/screenshots cannot authenticate provenance or establish unseen values.
 
-End with candidate decisions, supported reasons, owner/status, remaining bottlenecks, evidence gaps and next bounded check. Give one reproducible selected result per scope only for a supplied selection. Label recommendations and pending decisions. Reconcile row references, headline/table/figure values, sources and limits across Markdown and HTML; preserve exit status in any quoted diagnostic command. Return `markdown`, `html`, `sources` and `limitations` in the existing response string.
+End with candidate decisions, supported reasons, owner/status, remaining bottlenecks, evidence gaps and next bounded check. Give one reproducible selected result per scope only for a supplied selection. Label recommendations and pending decisions. Reconcile row references, headline/table/figure values, sources and limits across all requested views. Preserve exit status in any quoted diagnostic command. Return `markdown`, `html`, `sources` and `limitations` in the existing response string.

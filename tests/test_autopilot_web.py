@@ -198,6 +198,20 @@ def test_invalid_yaml_boolean_is_a_profile_validation_error(autopilot_console):
     assert response.status_code == 400 and response.json() == {"error": "Invalid Autopilot config YAML"}
 
 
+def test_http_omitted_mode_uses_capability_default(autopilot_console, monkeypatch):
+    from ergora.agents import mcp
+
+    client, _, _ = autopilot_console
+    monkeypatch.setattr(mcp, "check_available", lambda: None)
+    cfg = {"project": "demo", "workflow": "training-flow-map", "goal": "Inspect",
+           "routing": {"node_overrides": {"root/map": {
+               "backend": "codex", "model": "gpt-6.3-astra", "effort": "high"}}}}
+    for options, expected in (({}, "task-mcp"), ({"mode": "text-only"}, "text-only")):
+        response = client.post("/api/autopilot/runs", json={"config": cfg, **options})
+        assert response.status_code == 200, response.text
+        assert response.json()["admission"]["routes"][0]["mode"] == expected
+
+
 def test_autopilot_run_lifecycle_events_checkpoint_and_stop(autopilot_console):
     client, state, _repo = autopilot_console
 
@@ -383,7 +397,7 @@ def test_autopilot_checkpoint_decision_card_cas_and_acceptance(autopilot_console
     monkeypatch.setattr(invocation, "invoke", record_result)
     accept_run = engine.start_run(
         state,
-        raw_config={"project": "demo", "workflow": "engineering-review", "goal": "Final acceptance test"},
+        raw_config={"project": "demo", "workflow": "engineering-review", "mode": "text-only", "goal": "Final acceptance test"},
     )
     assert accept_run["status"] == "awaiting_acceptance"
 

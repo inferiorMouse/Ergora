@@ -318,7 +318,7 @@ def _register_composition_execution_parsers(operations) -> None:
         operation.add_argument("project")
         operation.add_argument("directory", type=Path)
         operation.add_argument("--input-digest", help="Require this complete input digest before admission")
-        operation.add_argument("--mode", choices=("text-only", "task-mcp"), default="text-only")
+        operation.add_argument("--mode", choices=("text-only", "task-mcp"))
         operation.add_argument("--backend", choices=sorted({tool for choices in agents.CHOICES.values() for tool in choices}),
                                help="Registered Agent backend; unsupported role/mode/configuration fails admission")
         operation.add_argument("--model")
@@ -1498,7 +1498,7 @@ def _composition_check_input(args) -> dict:
         codex_config=args.codex_config, input_digest=args.input_digest,
         use_project_bindings=args.use_project_bindings,
         allow_provider_switch=args.allow_provider_switch)
-    return agent_backends.attach_inference_routing(admission, mode=args.mode, codex_config=args.codex_config)
+    return agent_backends.attach_inference_routing(admission, mode=admission["policy"]["mode"], codex_config=args.codex_config)
 
 
 def _composition_lock(args) -> dict:

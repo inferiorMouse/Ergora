@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+Read-only leaves now choose Task MCP per backend at admission. Report authors generate HTML on request, and the troubleshooting workflow sends the diagnosis Skill only to the diagnostician. [Mode selection and preset checks](delivery/bundled-presets.md#read-only-admission)
+
 Autopilot checks restricted Codex routes before dispatching any leaf. Use `--codex-config` to choose the inference provider for a run. [Provider selection](delivery/graph-execution.md#codex-provider-selection)
 
 The training optimization loop replans from the verified incumbent and retains evidence from rejected trials. Round extensions retain the blind proposal or initial diagnosis where the preset calls for it. Choosing `revise` at final acceptance restarts the full workflow. [Planning and revision](delivery/graph-execution.md#planning-each-round)

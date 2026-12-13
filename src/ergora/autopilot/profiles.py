@@ -152,7 +152,7 @@ _ROUTING_KEYS = frozenset({
     "backend_reason",
 })
 _BACKEND_CONFIG_KEYS = frozenset({"codex"})
-_NODE_OVERRIDE_KEYS = TIMEOUT_FIELDS | {"backend", "model", "effort", "mode"}
+_NODE_OVERRIDE_KEYS = TIMEOUT_FIELDS | {"backend", "model", "effort", "mode", "mode_defaulted"}
 _INSTANCE_PATH_SCHEMA = contracts.COMPOSITION_INPUT["properties"]["instance"]
 _INSTANCE_PATH_RE = re.compile(_INSTANCE_PATH_SCHEMA["pattern"])
 _INPUT_KEYS = frozenset({"repo_view", "task_text", "task_file", "context_files", "source_excerpts", "carryover_blockers", "extra"})
@@ -511,7 +511,16 @@ def _normalize_node_overrides(raw: Any, maximum: int) -> dict[str, dict[str, Any
     for path, override in raw.items():
         if path != "root" and (len(path) > _INSTANCE_PATH_SCHEMA["maxLength"] or not _INSTANCE_PATH_RE.fullmatch(path)):
             raise ValueError(f"Malformed leaf path in {label}: {path!r}")
-        normalized[path] = _normalize_single_node_override(override, f"{label}[{path!r}]", maximum)
+        entry = f"{label}[{path!r}]"
+        fields = _normalize_single_node_override(override, entry, maximum)
+        # Run-local pins must be resolved again on another host or with a different binding.
+        if "mode_defaulted" in override:
+            if "mode" not in fields:
+                raise ValueError(f"{entry}.mode_defaulted requires a mode")
+            if _require_bool(override["mode_defaulted"], f"{entry}.mode_defaulted"):
+                del fields["mode"]
+        if fields:
+            normalized[path] = fields
     return normalized
 
 
@@ -1015,12 +1024,9 @@ def _apply_optional_config_fields(
         result["acceptance_command"] = _normalize_acceptance_command(raw["acceptance_command"])
     if _require_bool(raw.get("distill_lessons", False), "distill_lessons"):
         result["distill_lessons"] = True
-    inputs = result["inputs"]
-    if ((result["name"] or inputs["context_files"] or "repo_view" in inputs or workspace_dir is not None
-            or raw.get("mode_defaulted") is True)
-            and result["mode"] == "text-only"
-            and _require_bool(raw.get("mode_defaulted", "mode" not in raw), "mode_defaulted")):
+    if _require_bool(raw.get("mode_defaulted", raw.get("mode") is None), "mode_defaulted"):
         result["mode_defaulted"] = True
+        result["mode"] = "text-only"  # Portable placeholder until the selected routes are admitted.
     if "loop" in raw:
         result["loop"] = _normalize_loop(raw["loop"], result["budget"]["max_rounds"])
     if "leaf_skills" in raw:

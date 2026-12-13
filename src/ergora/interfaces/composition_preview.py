@@ -78,12 +78,14 @@ def _leaf(state, composition, selection, result):
     config = selection.get('codex_config')
     try:
         admitted = runs.check_input(state, selection['project'], directory, input_digest=selection['input_digest'],
-            mode=selection.get('mode', 'text-only'), backend=selection.get('backend'), model=selection.get('model'),
+            mode=selection.get('mode'), backend=selection.get('backend'), model=selection.get('model'),
             reason=selection.get('backend_reason'), codex_config=_path(config, 'codex_config') if config is not None else None)
     except (OSError, ValueError) as error:
         raise RouteBlocked(instance, str(error)) from error
     if admitted['project_revision'] != result['project_revision']:
         raise RouteBlocked(instance, 'Project revision changed during the selected leaf admission')
+    if 'diagnostics' in admitted:
+        result['diagnostics'] = admitted['diagnostics']
     result.update(capability={'route': 'single-leaf', 'status': 'admitted', 'instance': instance},
                   input_digest=admitted['input_digest'], policy=admitted['policy'],
                   bindings=[{'instance': instance, 'role': admitted['role'], 'mode': admitted['policy']['mode'],

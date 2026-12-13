@@ -144,7 +144,7 @@ print(json.dumps({{"type": "turn.completed"}}), flush=True)
     if entry == "cli":
         from ergora.interfaces.cli import main
 
-        command = ["--home", str(state.root), "workflow", "run-input", "demo", str(source)]
+        command = ["--home", str(state.root), "workflow", "run-input", "demo", str(source), "--mode", "text-only"]
         for name, seconds in limits.items():
             command.extend(["--" + name.replace("_", "-"), str(seconds)])
         assert main(command) == (0 if status == "succeeded" else 1)
@@ -156,7 +156,7 @@ print(json.dumps({{"type": "turn.completed"}}), flush=True)
         with client_module.TestClient(create_app(state.root), base_url="http://127.0.0.1",
                                       headers={"X-Ergora-Request": "1"}) as client:
             response = client.post("/api/projects/demo/composition-inputs/run", json={
-                "directory": str(source), "input_digest": workflow_definitions.inspect_input(source)["digest"],
+                "directory": str(source), "mode": "text-only", "input_digest": workflow_definitions.inspect_input(source)["digest"],
                 **limits,
             })
         assert response.status_code == 200
@@ -180,7 +180,7 @@ sys.stderr.flush()
 raise SystemExit(2)
 """,
     )
-    run = agent_runs.run_input(state, "demo", prepared, timeout=10, codex_bin=str(fake_codex))
+    run = agent_runs.run_input(state, "demo", prepared, mode="text-only", timeout=10, codex_bin=str(fake_codex))
     assert run["status"] == "failed"
     assert run["returncode"] == 2
     timing = run["stage_timing"]
@@ -230,7 +230,7 @@ emit({"type": "turn.failed", "error": {"message": "workspace routing discovery f
 raise SystemExit(1)
 """,
     )
-    run = agent_runs.run_input(state, "demo", prepared, timeout=10, codex_bin=str(fake_codex))
+    run = agent_runs.run_input(state, "demo", prepared, mode="text-only", timeout=10, codex_bin=str(fake_codex))
     assert run["status"] == "failed"
     assert run["returncode"] == 1
     timing = run["stage_timing"]
@@ -268,7 +268,7 @@ raise SystemExit(1)
 def test_missing_executable_records_pre_launch_startup_failure(tmp_path):
     state, _, prepared = _prepare_readonly_leaf(tmp_path, name="missing-bin")
     missing = tmp_path / "does-not-exist-codex"
-    run = agent_runs.run_input(state, "demo", prepared, timeout=5, codex_bin=str(missing))
+    run = agent_runs.run_input(state, "demo", prepared, mode="text-only", timeout=5, codex_bin=str(missing))
     assert run["status"] == "failed"
     timing = run["stage_timing"]
     assert timing["stage_durations_available"] is False
@@ -308,7 +308,7 @@ emit({"type": "item.completed", "item": {"id": "item_5", "type": "mcp_tool_call"
 time.sleep(10)
 """,
     )
-    run = agent_runs.run_input(state, "demo", prepared, timeout=2, codex_bin=str(fake_codex))
+    run = agent_runs.run_input(state, "demo", prepared, mode="text-only", timeout=2, codex_bin=str(fake_codex))
     assert run["status"] == "timed_out"
     assert run["returncode"] != 0
     timing = run["stage_timing"]
@@ -363,7 +363,7 @@ emit({"type": "item.completed", "item": {"id": "item_1", "type": "mcp_tool_call"
 time.sleep(10)
 """,
     )
-    run = agent_runs.run_input(state, "demo", prepared, timeout=1, codex_bin=str(fake_codex))
+    run = agent_runs.run_input(state, "demo", prepared, mode="text-only", timeout=1, codex_bin=str(fake_codex))
     assert run["status"] == "timed_out"
     timing = run["stage_timing"]
     assert timing["terminal_stage"] == "timed_out_after_model_event"
@@ -397,7 +397,7 @@ emit({"type": "item.completed", "item": {"id": "item_3", "type": "agent_message"
 emit({"type": "turn.completed", "usage": {"input_tokens": 100, "output_tokens": 20}})
 """,
     )
-    run = agent_runs.run_input(state, "demo", prepared, timeout=10, codex_bin=str(fake_codex))
+    run = agent_runs.run_input(state, "demo", prepared, mode="text-only", timeout=10, codex_bin=str(fake_codex))
     assert run["status"] == "succeeded"
     assert run["returncode"] == 0
     timing = run["stage_timing"]
@@ -446,7 +446,7 @@ sys.stdout.write(json.dumps({"type": "turn.completed"}) + "\\n")
 sys.stdout.flush()
 """,
     )
-    run = agent_runs.run_input(state, "demo", prepared, timeout=10, codex_bin=str(fake_codex))
+    run = agent_runs.run_input(state, "demo", prepared, mode="text-only", timeout=10, codex_bin=str(fake_codex))
     assert run["status"] == "failed"
     timing = run["stage_timing"]
     assert timing["terminal_stage"] == "invalid_structured_result"
@@ -474,7 +474,7 @@ time.sleep(20)
     cancelled = agent_runs.run_input(
         state,
         "demo",
-        prepared,
+        prepared, mode="text-only",
         timeout=15,
         deadline=time.monotonic() + 15,
         codex_bin=str(fake_codex),
@@ -486,7 +486,7 @@ time.sleep(20)
 
     marker.unlink()
     standalone = agent_runs.run_input(
-        state, "demo", prepared, codex_bin=str(fake_codex), stop_requested=marker.exists,
+        state, "demo", prepared, mode="text-only", codex_bin=str(fake_codex), stop_requested=marker.exists,
     )
     assert standalone["status"] == "cancelled"
     assert standalone["inactivity_timeout"] == 1200
@@ -495,7 +495,7 @@ time.sleep(20)
     pre_stopped = agent_runs.run_input(
         state,
         "demo",
-        prepared,
+        prepared, mode="text-only",
         timeout=15,
         deadline=time.monotonic() + 15,
         codex_bin=str(fake_codex),
@@ -512,7 +512,7 @@ time.sleep(20)
     pre_failed = agent_runs.run_input(
         state,
         "demo",
-        prepared,
+        prepared, mode="text-only",
         timeout=15,
         codex_bin=str(fake_codex),
         stop_requested=lambda: True,
@@ -526,7 +526,7 @@ time.sleep(20)
     timed = agent_runs.run_input(
         state,
         "demo",
-        prepared,
+        prepared, mode="text-only",
         timeout=15,
         deadline=time.monotonic() + 0.8,
         codex_bin=str(fake_codex),
@@ -707,7 +707,7 @@ sys.stdout.write(json.dumps({"type": "turn.completed"}) + "\\n")
 sys.stdout.flush()
 """,
     )
-    run = agent_runs.run_input(state, "demo", prepared, timeout=10, codex_bin=str(fake_codex))
+    run = agent_runs.run_input(state, "demo", prepared, mode="text-only", timeout=10, codex_bin=str(fake_codex))
     artifact = state.root / "runs" / run["id"] / "stage-timing.json"
     original_bytes = artifact.read_bytes()
 
@@ -808,7 +808,7 @@ sys.stdout.flush()
 def test_silent_timeout_before_first_event_and_in_progress_read_tracking(tmp_path):
     state, _, prepared = _prepare_readonly_leaf(tmp_path, name="pre-event-and-inflight")
     silent_codex = _make_fake_codex(tmp_path, "import time\ntime.sleep(10)", name="silent-codex")
-    run_silent = agent_runs.run_input(state, "demo", prepared, timeout=1, codex_bin=str(silent_codex))
+    run_silent = agent_runs.run_input(state, "demo", prepared, mode="text-only", timeout=1, codex_bin=str(silent_codex))
     assert run_silent["status"] == "timed_out"
     st = run_silent["stage_timing"]
     assert st["terminal_stage"] == "timed_out_before_first_event"
@@ -828,7 +828,7 @@ time.sleep(10)
 """,
         name="inflight-codex",
     )
-    run_inflight = agent_runs.run_input(state, "demo", prepared, timeout=1, codex_bin=str(inflight_codex))
+    run_inflight = agent_runs.run_input(state, "demo", prepared, mode="text-only", timeout=1, codex_bin=str(inflight_codex))
     assert run_inflight["status"] == "timed_out"
     inf = run_inflight["stage_timing"]
     assert inf["terminal_stage"] == "timed_out_after_model_event"
@@ -858,7 +858,7 @@ sys.stdout.flush()
         raise OSError("simulated disk full on diagnostic sidecar")
 
     monkeypatch.setattr(agents, "write_stage_timing", fail_sidecar)
-    run = agent_runs.run_input(state, "demo", prepared, timeout=10, codex_bin=str(fake_codex))
+    run = agent_runs.run_input(state, "demo", prepared, mode="text-only", timeout=10, codex_bin=str(fake_codex))
     assert run["status"] == "succeeded"
     assert run["returncode"] == 0
     assert run["result_sha256"]
@@ -899,7 +899,7 @@ while True:
     timed = agent_runs.run_input(
         state,
         "demo",
-        prepared,
+        prepared, mode="text-only",
         timeout=15,
         deadline=started + 0.6,
         codex_bin=str(flood_codex),
@@ -912,7 +912,7 @@ while True:
     cancelled = agent_runs.run_input(
         state,
         "demo",
-        prepared,
+        prepared, mode="text-only",
         timeout=15,
         deadline=time.monotonic() + 15,
         stop_requested=lambda: time.monotonic() >= stop_at,
@@ -939,7 +939,7 @@ def test_post_run_fallback_preserves_event_order_without_fabricating_durations(t
         return {"status": "succeeded", "returncode": 0, "output": str(output)}
 
     monkeypatch.setattr(processes, "run", mocked_run)
-    run = agent_runs.run_input(state, "demo", prepared, timeout=10)
+    run = agent_runs.run_input(state, "demo", prepared, mode="text-only", timeout=10)
     assert run["status"] == "succeeded"
     timing = run["stage_timing"]
     assert timing["timing_source"] == "post_run_fallback"
@@ -991,7 +991,7 @@ sys.stdout.flush()
 raise SystemExit(1)
 """,
     )
-    run = agent_runs.run_input(state, "demo", prepared, timeout=10, codex_bin=str(fake_codex))
+    run = agent_runs.run_input(state, "demo", prepared, mode="text-only", timeout=10, codex_bin=str(fake_codex))
     sidecar_text = (Path(run["output"]) / "stage-timing.json").read_text(encoding="utf-8")
     assert "CANARY_RAW_STDERR_SECRET_TOKEN" not in sidecar_text
     assert "CANARY_PROVIDER_TEXT_TOKEN" not in sidecar_text
@@ -1065,7 +1065,7 @@ def test_pre_launch_stage_timing_isolates_permission_error_and_dangling_symlink(
     pre_dir = runs_dir / fixed_id
     pre_dir.mkdir()
     (pre_dir / "stage-timing.json").symlink_to(tmp_path / "missing-target.json")
-    failed_dangling = agent_runs.run_input(state, "demo", prepared, timeout=10, run_id=fixed_id)
+    failed_dangling = agent_runs.run_input(state, "demo", prepared, mode="text-only", timeout=10, run_id=fixed_id)
     assert failed_dangling["status"] == "failed"
     stored = agent_runs.inspect_run(state, "demo", fixed_id)
     assert stored["run"]["status"] == "failed"
@@ -1077,7 +1077,7 @@ def test_pre_launch_stage_timing_isolates_permission_error_and_dangling_symlink(
     locked_id = "prelaunch-locked"
     runs_dir.chmod(0o000)
     try:
-        failed_locked = agent_runs.run_input(state, "demo", prepared, timeout=10, run_id=locked_id)
+        failed_locked = agent_runs.run_input(state, "demo", prepared, mode="text-only", timeout=10, run_id=locked_id)
     finally:
         runs_dir.chmod(0o700)
     assert failed_locked["status"] == "failed"
@@ -1159,7 +1159,7 @@ sys.stdout.flush()
 
     monkeypatch.setattr(agent_backends.CodexBackend, "command", python_command)
     monkeypatch.setattr(processes, "_OutputTailer", fail_tailer_open)
-    run = agent_runs.run_input(state, "demo", prepared, timeout=10, codex_bin=str(fake_codex))
+    run = agent_runs.run_input(state, "demo", prepared, mode="text-only", timeout=10, codex_bin=str(fake_codex))
     assert run["status"] == "succeeded", run.get("error")
     timing = run["stage_timing"]
     assert timing["timing_source"] == "post_run_fallback"

@@ -62,7 +62,7 @@ def test_recoverable_graph_save_retries_the_run_directory_sync_once(tmp_path, mo
 
 
 @pytest.mark.parametrize("preset,instance,effort", [
-    ("training-optimization", "root/probe/inventory", "medium"),
+    ("training-optimization", "root/probe/inventory", "low"),
     ("training-optimization", "root/specialists/kernels-compile", "high"),
     ("engineering-review", "root/architecture", "medium"),
     ("engineering-review", "root/correctness", "medium"),
@@ -3214,7 +3214,7 @@ def test_explicit_minimum_reaches_native_command_without_replacing_provider(prep
         return {"status": "succeeded", "returncode": 0, "output": str(output)}
 
     monkeypatch.setattr(processes, "run", native)
-    run = agent_runs.run_input(state, "demo", source, codex_config=config, binding_override=actual)
+    run = agent_runs.run_input(state, "demo", source, mode="text-only", codex_config=config, binding_override=actual)
     assert run["status"] == "succeeded" and run["binding"] == actual and run["requested_binding"] == requested
     assert len(calls) == 1
     inspection = agent_runs.inspect_run(state, "demo", run['id'])
@@ -3244,7 +3244,7 @@ def test_actual_binding_below_minimum_is_rejected_before_run(prepared, monkeypat
         minimum={"model": requested["model"], "reasoning_effort": requested["reasoning_effort"]})
     monkeypatch.setattr(processes, "run", lambda *args, **kwargs: pytest.fail("Rejected calls must not run"))
     with pytest.raises(ValueError, match="requires"):
-        agent_runs.run_input(state, "demo", source, binding_override=binding)
+        agent_runs.run_input(state, "demo", source, mode="text-only", binding_override=binding)
     assert agent_runs.runs(state, "demo") == []
 
 
@@ -3259,7 +3259,7 @@ def recorded_run(prepared, monkeypatch):
         return {"status": "succeeded", "returncode": 0, "output": str(output)}
 
     monkeypatch.setattr(processes, "run", native)
-    run = agent_runs.run_input(state, "demo", source)
+    run = agent_runs.run_input(state, "demo", source, mode="text-only")
     assert run["status"] == "succeeded"
     monkeypatch.setattr(agents, "invoke", lambda *args, **kwargs: pytest.fail("Inspection must never redispatch"))
     return state, repo, run, result
@@ -3314,7 +3314,7 @@ def test_original_deepseek_usage_is_bound_to_its_run_artifact(prepared, tmp_path
         return {"status": "succeeded", "returncode": 0, "output": str(output)}
 
     monkeypatch.setattr(processes, "run", finish)
-    run = agent_runs.run_input(state, "demo", source, binding_override=binding)
+    run = agent_runs.run_input(state, "demo", source, mode="text-only", binding_override=binding)
     assert run["status"] == "succeeded"
     monkeypatch.setattr(processes, "run", lambda *args, **kwargs: pytest.fail("Usage inspection must not invoke a backend"))
     moved = tmp_path / "relocated"
@@ -3402,7 +3402,7 @@ def test_original_custom_schema_results_obey_observation_tree_capacity(prepared,
         return {"status": "succeeded", "returncode": 0}
 
     monkeypatch.setattr(processes, "run", native)
-    run = agent_runs.run_input(state, "demo", source, result_schema={"type": "object"})
+    run = agent_runs.run_input(state, "demo", source, mode="text-only", result_schema={"type": "object"})
     assert run["status"] == "succeeded"
     original = Path(run["result"]).read_bytes()
     observed = agent_runs.inspect_run(state, "demo", run["id"])
@@ -3418,7 +3418,7 @@ def test_original_custom_schema_results_obey_observation_tree_capacity(prepared,
 def test_call_persists_complete_snapshot_and_explicit_backend_without_ambient_tools(prepared, tmp_path, monkeypatch, capsys, backend):
     state, repo, source = prepared()
     original = workflows.inspect_input(source, material=True)
-    admitted = agent_runs.check_input(state, "demo", source, backend=backend, model="fixture-model", reason="Explicit test selection",
+    admitted = agent_runs.check_input(state, "demo", source, mode="text-only", backend=backend, model="fixture-model", reason="Explicit test selection",
                                      input_digest=original["digest"])
     config = tmp_path / "native.toml"
     config.write_text('model_provider="fixture"\napproval_policy="never"\nsandbox_mode="danger-full-access"\n'
@@ -3448,7 +3448,7 @@ def test_call_persists_complete_snapshot_and_explicit_backend_without_ambient_to
         (output / "stdout.txt").write_text(payload, encoding="utf-8")
         return {"status": "succeeded", "returncode": 0, "output": str(output)}
     monkeypatch.setattr(processes, "run", native)
-    assert main(["--home", str(state.root), "workflow", "run-input", "demo", str(source), "--backend", backend,
+    assert main(["--home", str(state.root), "workflow", "run-input", "demo", str(source), "--mode", "text-only", "--backend", backend,
                  "--model", "fixture-model", "--backend-reason", "Explicit test selection", "--timeout", "15",
                  "--codex-config", str(config)]) == 0
     run = json.loads(capsys.readouterr().out)
@@ -3548,7 +3548,7 @@ def test_historical_input_does_not_bypass_current_admission_when_overriding_back
 
 def test_declared_sandbox_is_visible_but_cannot_expand_restricted_call_tools(prepared, tmp_path, monkeypatch):
     state, _, source = prepared(binding={"tool": "codex", "sandbox": "workspace-write"})
-    admitted = agent_runs.check_input(state, "demo", source)
+    admitted = agent_runs.check_input(state, "demo", source, mode="text-only")
     sandbox = admitted["policy"]["capabilities"]["backend_sandbox"]
     assert sandbox["requested"] == "workspace-write" and sandbox["effective"] == "read-only" and sandbox["status"] == "advisory"
     result = {"summary": "Reviewed", "artifacts": {"response": "Evidence"}, "decision": "approve"}
@@ -3562,7 +3562,7 @@ def test_declared_sandbox_is_visible_but_cannot_expand_restricted_call_tools(pre
         return {"status": "succeeded", "returncode": 0, "output": str(output)}
 
     monkeypatch.setattr(processes, "run", native)
-    run = agent_runs.run_input(state, "demo", source)
+    run = agent_runs.run_input(state, "demo", source, mode="text-only")
     assert run["status"] == "succeeded" and run["policy"] == admitted["policy"]
 
 
@@ -3615,7 +3615,7 @@ def test_changed_snapshot_fails_before_model_call_and_keeps_durable_failure(prep
         return result
     monkeypatch.setattr(shutil, "copytree", changed)
     monkeypatch.setattr(processes, "run", lambda *a, **k: pytest.fail("Snapshot mismatch must not call the model"))
-    run = agent_runs.run_input(state, "demo", source)
+    run = agent_runs.run_input(state, "demo", source, mode="text-only")
     assert run["status"] == "failed" and run["finished"] and "differs" in run["error"]
     assert agent_runs.runs(State(state.root), "demo")[0] == run
     assert not (state.root / "runs" / (run["id"] + ".protocol")).exists()
@@ -3642,7 +3642,7 @@ def test_independent_call_persists_unexpected_preparation_failure(prepared, monk
         monkeypatch.setattr(shutil, "copytree", fail)
     monkeypatch.setattr(processes, "run", lambda *a, **k: pytest.fail("Preparation failed before dispatch"))
     with pytest.raises(RecursionError, match="preparation could not finish"):
-        agent_runs.run_input(state, "demo", source, run_id=run_id,
+        agent_runs.run_input(state, "demo", source, mode="text-only", run_id=run_id,
                              remaining=None if stage == "snapshot" else allowance)
 
     saved, = agent_runs.runs(State(state.root), "demo")
@@ -3666,7 +3666,7 @@ def test_independent_call_persists_unresolved_executor_fault(prepared, monkeypat
 
     monkeypatch.setattr(processes, "run", fail)
     with pytest.raises(fault, match="executor outcome unavailable"):
-        agent_runs.run_input(state, "demo", source, run_id=run_id)
+        agent_runs.run_input(state, "demo", source, mode="text-only", run_id=run_id)
 
     reopened = State(state.root)
     saved, = agent_runs.runs(reopened, "demo")
@@ -3703,7 +3703,7 @@ def test_independent_call_records_unconfirmed_original_cleanup(prepared, monkeyp
     monkeypatch.setattr(processes, "run", execute)
     monkeypatch.setattr(processes, "reap_children", cleanup)
     with pytest.raises(RuntimeError, match="executor outcome" if executor_fault else "cleanup outcome") as caught:
-        agent_runs.run_input(state, "demo", source, run_id=run_id, supervised=True, record_lifecycle=True)
+        agent_runs.run_input(state, "demo", source, mode="text-only", run_id=run_id, supervised=True, record_lifecycle=True)
 
     reopened = State(state.root)
     saved, = agent_runs.runs(reopened, "demo")
@@ -3799,7 +3799,7 @@ def test_independent_call_fractional_allowance_reaches_original_process_lifecycl
         return {'status': 'succeeded', 'returncode': 0, 'output': str(output)}
 
     monkeypatch.setattr(processes, 'run', native)
-    run = agent_runs.run_input(state, 'demo', source, timeout=7, supervised=True, record_lifecycle=True,
+    run = agent_runs.run_input(state, 'demo', source, mode='text-only', timeout=7, supervised=True, record_lifecycle=True,
                               stop_requested=lambda: False, remaining=lambda: .125)
     assert run['status'] == 'succeeded' and calls == [.125]
     assert not (state.root / 'runs' / (run['id'] + '.preparation-cleanup')).exists()
@@ -3827,7 +3827,7 @@ def test_independent_call_original_stop_fences_final_spawn_and_result(prepared, 
 
     monkeypatch.setattr(agent_backends.CodexBackend, method, stop_boundary)
     monkeypatch.setattr(processes, 'run', native)
-    run = agent_runs.run_input(state, 'demo', source, stop_requested=lambda: stopped)
+    run = agent_runs.run_input(state, 'demo', source, mode='text-only', stop_requested=lambda: stopped)
     assert run['status'] == 'failed' and 'result' not in run
     assert len(calls) == (0 if boundary == 'command' else 1)
     assert agent_runs.runs(State(state.root), 'demo')[0] == run
@@ -3843,7 +3843,7 @@ def test_unsuccessful_calls_are_visible_in_cli_and_durable_record(prepared, monk
             Path(argv[argv.index("--output-last-message") + 1]).write_text(content, encoding="utf-8")
         return {"status": "timed_out" if failure == "timed_out" else "succeeded", "returncode": 0}
     monkeypatch.setattr(processes, "run", unsuccessful)
-    assert main(["--home", str(state.root), "workflow", "run-input", "demo", str(source)]) == 1
+    assert main(["--home", str(state.root), "workflow", "run-input", "demo", str(source), "--mode", "text-only"]) == 1
     run = json.loads(capsys.readouterr().out)
     assert run["status"] == ("timed_out" if failure == "timed_out" else "failed")
     assert run == agent_runs.runs(State(state.root), "demo")[0] and run["finished"]
@@ -4403,17 +4403,18 @@ def test_round_routes_share_nested_order_capacity_and_original_tool_evidence(bas
         (protocol / "prompt.txt").write_bytes(prompt.encode())
         output.mkdir()
         if fail_review and request["instance"] == "root/review":
-            return {"returncode": 1, "status": "failed"}
+            return agents.record_telemetry({"returncode": 1, "status": "failed"}, output, agent_backends.for_binding(binding))
         raw = canonical_json_bytes(result)
         (output / "result.json").write_bytes(raw)
-        return {"returncode": 0, "status": "succeeded", "result_sha256": hashlib.sha256(raw).hexdigest()}
+        document = {"returncode": 0, "status": "succeeded", "result_sha256": hashlib.sha256(raw).hexdigest()}
+        return agents.record_telemetry(document, output, agent_backends.for_binding(binding))
 
     monkeypatch.setattr(agents, "invoke", native)
     monkeypatch.setattr(agent_backends.CodexBackend, "check_invocation", lambda self: None)
     standalone = graphs.run_graph(state, "demo", manifest, frozen["digest"], inputs, directory / "graph", 65536, 60,
                                   allowed_tools=["job.local"])
     route = "autopilot"
-    autopilot = engine.start_run(state, raw_config={"project": "demo", "goal": inputs["task"], "workflow": root["id"],
+    autopilot = engine.start_run(state, raw_config={"project": "demo", "goal": inputs["task"], "workflow": root["id"], "mode": "text-only",
         "inputs": {"extra": inputs}, "budget": {"max_concurrency": 4, "wall_seconds": 60, "max_rounds": 1},
         "auto_accept": True, "routing": {"backend": "codex", "review_backend": "codex"}},
         options=engine.StartOptions(allowed_tools=("job.local",)))

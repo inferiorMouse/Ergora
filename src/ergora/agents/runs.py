@@ -257,7 +257,8 @@ def check_restricted_permissions(permissions: dict, mode: str) -> None:
 
 
 def _admit_input(state: State, project_id: str, source: Path, *, backend: str | None,
-                 model: str | None, reason: str | None, mode: str, codex_config: Path | None,
+                 model: str | None, reason: str | None, mode: str | None, codex_config: Path | None,
+                 requires_mcp: bool,
                  effort: str | None = None, use_project_bindings: bool = False,
                  allow_provider_switch: bool = False,
                  binding_override: dict | None = None, input_digest: str | None = None,
@@ -273,17 +274,24 @@ def _admit_input(state: State, project_id: str, source: Path, *, backend: str | 
                 or request['input_origin'] != 'workflow-port' or input_digest is None):
             raise ValueError('Fixed-check review input requires its gated graph coordinator')
     leaf = next(item for item in prepared["composition"]["instances"] if item["path"] == request["instance"])
-    check_restricted_permissions(leaf["permissions"], mode)
+    check_restricted_permissions(leaf["permissions"], mode if mode is not None else "text-only")
+    if mode in (None, "task-mcp"):
+        projections = workflow_definitions.preset_leaf_projections_for_root(
+            prepared["composition"]["root"], include_historical=True,
+        )
+        if projections and projections.get(leaf["path"]) == "blind_problem_brief":
+            mode = "text-only"
     return prepared, _admission(state, project_id, prepared, backend=backend, model=model, effort=effort,
         reason=reason, mode=mode, codex_config=codex_config, use_project_bindings=use_project_bindings,
         allow_provider_switch=allow_provider_switch,
-        binding_override=binding_override)
+        binding_override=binding_override, requires_mcp=requires_mcp)
 
 
 def _admission(state, project_id, prepared, *, backend, model, reason, mode, codex_config, binding_override,
-               effort=None, use_project_bindings=False, allow_provider_switch=False):
+               effort=None, use_project_bindings=False, allow_provider_switch=False, requires_mcp=False):
     """Share selection and evidence, while each caller owns its authority checks."""
-    if prepared["request"].get("operator_evidence") and mode not in ("task-mcp", "workspace-task-mcp"):
+    sealed = bool(prepared["request"].get("operator_evidence"))
+    if sealed and mode not in (None, "task-mcp", "workspace-task-mcp"):
         raise ValueError("This input delivers its sealed operator evidence through task-mcp")
     project = state.project(project_id)
     leaf = next(item for item in prepared['composition']['instances'] if item['path'] == prepared['request']['instance'])
@@ -304,10 +312,12 @@ def _admission(state, project_id, prepared, *, backend, model, reason, mode, cod
             binding_override=binding_override,
         ),
     )
-    policy = _composition_policy(
+    policy, diagnostic = _composition_policy(
         leaf, binding, mode,
         (codex_config, allow_provider_switch), prompt_bytes=prepared["request"]["prompt_bytes"],
+        required=requires_mcp or sealed,
     )
+    mode = policy["mode"]
     chain = []
     path = leaf["path"]
     instances = {item["path"]: item for item in prepared["composition"]["instances"]}
@@ -333,6 +343,8 @@ def _admission(state, project_id, prepared, *, backend, model, reason, mode, cod
         "context": {"resources": [{key: value for key, value in resource.items() if key != "text"}
                                   for resource in leaf["resources"]]},
         "policy": policy, "formal_execution_authorized": False}
+    if diagnostic:
+        document["diagnostics"] = [diagnostic]
     if allow_provider_switch:
         document["provider_switch_authorized"] = True
     return document
@@ -347,34 +359,33 @@ def _validate_leaf_minimum(leaf: dict, binding: object, allow_provider_switch: b
         raise ValueError(f"Leaf {leaf['path']} (role={leaf['role']}): {error}") from error
 
 
-def _composition_policy(leaf, binding, mode, policy_options, *, prompt_bytes: int | None = None):
+def _composition_policy(leaf, binding, mode, policy_options, *, required, prompt_bytes: int | None = None):
     codex_config, allow_provider_switch = (
         policy_options if isinstance(policy_options, tuple) else (policy_options, False)
     )
     agents.validate_binding(leaf['role'], binding, formal=True)
     _validate_leaf_minimum(leaf, binding, allow_provider_switch)
     adapter = agent_backends.for_binding(binding, {"codex": {"config": codex_config}})
-    adapter.check_invocation()
-    adapter.check_mode(mode)
+    mode, diagnostic = agent_backends.scoped_mode(
+        mode, adapter=adapter, path=leaf["path"], required=required,
+        check_available=task_mcp.check_available,
+    )
     if prompt_bytes is not None:
         adapter.check_prompt_size(mode, prompt_bytes)
-    policy = adapter.composition_policy(mode)
-    if mode in ("task-mcp", "workspace-task-mcp"):
-        task_mcp.check_available()
-    return policy
+    return adapter.composition_policy(mode), diagnostic
 
 
 def preflight_graph_leaf(leaf, codex_config, *, binding=None, allow_provider_switch=False,
                          mode=None, prompt_bytes: int | None = None, external_artifacts=None, repo_view=None):
     """Check the selected mode and any compiled prompt length before graph execution."""
-    mode = agent_backends.scoped_mode(mode, external_artifacts=external_artifacts, repo_view=repo_view)
-    check_restricted_permissions(leaf["permissions"], mode)
+    check_restricted_permissions(leaf["permissions"], mode if mode is not None else "text-only")
     if repo_view is not None and "workspace" not in leaf["permissions"]["read"]:
         raise ValueError("Repository view requires an explicit workspace read grant")
     selected = binding if binding is not None else leaf['backend_request']
     _composition_policy(
         leaf, selected, mode,
         (codex_config, allow_provider_switch), prompt_bytes=prompt_bytes,
+        required=bool(external_artifacts) or repo_view is not None,
     )
 
 
@@ -386,13 +397,13 @@ def check_input(state: State, project_id: str, source: Path, *, backend: str | N
                 external_artifacts: dict | None = None,
                 repo_view: dict | None = None) -> dict:
     """Current admission only: no model, server, run record or formal authorization."""
-    requested = mode
-    mode = agent_backends.scoped_mode(mode, external_artifacts=external_artifacts, repo_view=repo_view)
     prepared, document = _admit_input(state, project_id, source, backend=backend, model=model, effort=effort,
+                               requires_mcp=bool(external_artifacts) or repo_view is not None,
                                reason=reason, mode=mode, codex_config=codex_config, input_digest=input_digest,
                                use_project_bindings=use_project_bindings,
                                allow_provider_switch=allow_provider_switch)
-    _bind_scope_grant(state, document, requested, external_artifacts, repo_view)
+    _bind_scope_grant(state, document, mode, external_artifacts, repo_view)
+    mode = str(document["policy"]["mode"])
     if mode == "text-only":
         leaf = next(
             item for item in prepared["composition"]["instances"]
@@ -666,9 +677,7 @@ def run_input(state: State, project_id: str, source: Path, timeout: int | None =
               _fixed_check_proof: dict | None = None, _allow_omitted_response: bool = False) -> dict:
     """Run a restricted leaf through explicit admission and retain its original authority."""
     started = time.monotonic()
-    requested = mode
     external_artifacts, repo_view = copy.deepcopy((external_artifacts, repo_view))
-    mode = agent_backends.scoped_mode(mode, external_artifacts=external_artifacts, repo_view=repo_view)
     resolved_workspace: Path | None = None
     verified_ws_identity: dict[str, Any] | None = None
     if mode == "workspace-task-mcp":
@@ -678,6 +687,7 @@ def run_input(state: State, project_id: str, source: Path, timeout: int | None =
     elif workspace is not None or workspace_identity is not None:
         raise ValueError(f"Explicit workspace directory is not allowed in {mode} mode")
     prepared, document = _admit_input(state, project_id, source, backend=backend, model=model, effort=effort,
+                                      requires_mcp=bool(external_artifacts) or repo_view is not None,
                                       reason=reason, mode=mode, codex_config=codex_config,
                                       use_project_bindings=use_project_bindings,
                                       allow_provider_switch=allow_provider_switch,
@@ -686,7 +696,8 @@ def run_input(state: State, project_id: str, source: Path, timeout: int | None =
     if resolved_workspace is not None:
         document["workspace_dir"] = str(resolved_workspace)
         document["workspace_identity"] = verified_ws_identity
-    _bind_scope_grant(state, document, requested, external_artifacts, repo_view)
+    _bind_scope_grant(state, document, mode, external_artifacts, repo_view)
+    mode = str(document["policy"]["mode"])
     document["id"] = agent_sources.session_id(run_id, "Agent run ID") if run_id is not None else uuid.uuid4().hex
     cancel_before_launch = deadline is not None
     deadline = _input_wall(state, document, prepared, max_timeout_seconds, timeout, deadline, remaining, started)

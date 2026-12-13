@@ -16,7 +16,7 @@ budget:
   wall_seconds: 1800
 ```
 
-`training-optimization`（`ergora-training-specialist-proposal@1.0.12`）是默认预设，用于并行瓶颈筛选。通过 `ergora workflow presets` 离线查看准确根版本与经校验的 `coverage`。内置分析、规划与监管叶默认绑定 `antigravity-cli`（`gemini-4-neon-xhigh`、`effort: "xhigh"`），执行叶（`ergora-optimization-executor`、`ergora-dev-implementer`）默认绑定 `codex`（`gpt-6.3-astra`、`reasoning_effort: "high"`、`sandbox: "current-container"`），`engineering-review` 默认采用 2× `gemini-4-neon-xhigh`（`architecture`、`code-quality`）+ 2× `codex` `gpt-6.3-astra` `xhigh`（`correctness`、`test-quality`）；在原生 Windows 或切换后端时，请在 `routing` 中显式指定目标后端、模型、满足下限的推理强度以及 `allow_provider_switch: true` 与 `backend_reason`。
+`training-optimization`（`ergora-training-specialist-proposal@1.0.13`）是默认预设，用于并行瓶颈筛选。通过 `ergora workflow presets` 离线查看准确根版本与经校验的 `coverage`。内置分析、规划与监管叶默认绑定 `antigravity-cli`（`gemini-4-neon-xhigh`、`effort: "xhigh"`），执行叶（`ergora-optimization-executor`、`ergora-dev-implementer`）默认绑定 `codex`（`gpt-6.3-astra`、`reasoning_effort: "high"`、`sandbox: "current-container"`），`engineering-review` 默认采用 2× `gemini-4-neon-xhigh`（`architecture`、`code-quality`）+ 2× `codex` `gpt-6.3-astra` `xhigh`（`correctness`、`test-quality`）；在原生 Windows 或切换后端时，请在 `routing` 中显式指定目标后端、模型、满足下限的推理强度以及 `allow_provider_switch: true` 与 `backend_reason`。
 
 如需针对已知瓶颈显式筛选领域子集，可配置顶层可选字段 `specialist_groups`（省略时默认运行全部 4 组），并可按需配合 `inputs.source_excerpts` 与 `inputs.carryover_blockers` 使用：
 
@@ -104,7 +104,7 @@ ergora workflow autopilot start review.json --leaf-skill root/correctness=ergora
 
 - 所有只读 DAG 叶节点默认自动流转（`default_gate: auto`），底层通过冻结清单（`prepare-manifest`）与逐叶冻结输入包（`prepare-from-manifest`）执行，并通过 `agent_runs.inspect_run` 校验原结构化结果与 SHA-256 回执后，将上游正文证据传递给后继叶节点。
 - 彼此无依赖且已就绪的 DAG 分支可在 `budget.max_concurrency` 上限内并行推进（同时受冻结图依赖边与祖先并发配额约束）。
-- 执行模式支持 `text-only`（默认）和 `task-mcp`。在 `task-mcp` 模式下，超出提示词容量的上游叶输出会自动溢出到只读外部制品中，下游综合与审查叶可通过 `ergora_task` 分页读取或检索，避免触发 `PromptCapacityError`。
+- 省略模式时，若主机、SDK 与所选后端均支持 `task-mcp`，只读叶会优先使用该模式。否则准入报告会说明回退到 `text-only` 的原因。两种模式都不可用、显式模式不兼容或无法交付必需的冻结资料时，准入失败。盲提案固定使用 `text-only`，获授权的工作区写入叶使用 `workspace-task-mcp`。在 `task-mcp` 模式下，超出提示词容量的上游叶输出会自动溢出到只读外部制品中，下游综合与审查叶可通过 `ergora_task` 分页读取或检索，避免触发 `PromptCapacityError`。
 - 叶节点输出会重置空闲计时器。叶节点默认空闲超时为 1,200 秒；工程审查叶节点同时默认 3,600 秒硬时限。按已安装工作流标识启动或将其嵌为子模板时同样生效。
 - 可在 `routing.node_overrides` 中分别设置 `leaf_timeout_seconds` 与 `inactivity_timeout_seconds`。每个字段依次取叶节点、最近的祖先覆盖项、显式运行预算、所属工作流默认值及全局默认值。祖先条目只接受超时字段。例如，`root/review` 可设定子树的空闲时限，`root/review/correctness` 可另设硬时限。显式设置 10 至 86,400 秒的 `budget.wall_seconds` 后，显式叶节点与空闲时限可延长到该授权值。超过 3,600 秒的原生自动驾驶派发需要 Linux 同次启动时钟，将已预留的截止时间绑定到原尝试、轮次、叶节点和已准备的输入。省略运行时间授权时，显式字段的上限仍为 3,600 秒。节点的两个时限均来自显式设置时，空闲时限不得超过硬时限。
 - 查看 `admission.resolved_timeouts` 可得知每个叶节点的时限与来源。派发时还受整图剩余运行时间及作业原始授权时限的约束。恢复仍在执行的尝试时沿用原始截止时间。作业工具在提交时执行自身时限与剩余运行配额。它们没有流式输出活动接口，准入阶段会拒绝对这类工具指定节点级空闲时限。

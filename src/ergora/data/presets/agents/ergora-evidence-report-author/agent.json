@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "id": "ergora-evidence-report-author",
-  "version": "1.0.5",
-  "description": "Readonly source-linked evidence reports with Markdown and self-contained HTML views.",
+  "version": "1.0.6",
+  "description": "Readonly source-linked evidence reports with Markdown and optional self-contained HTML views.",
   "roles": [
     "implementer"
   ],
@@ -21,18 +21,18 @@
       "id": "ergora-evidence-report-author-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "cb14cdc4c93e40d9da2c2ff20f630b5bb59d6a19ee2c5a948df66f4e87373dca"
+      "sha256": "c6fd6ad44f22c58426b2989a471d63b3a2cfedd7768c1f43f810311b4947daea"
     },
     {
       "id": "ergora-evidence-report-skill",
       "kind": "skill",
       "path": "skills/ergora-evidence-report",
-      "digest": "be26f7002a57717fbb6159af0256f00d643847fee5323158a2e7708c7024fb3d"
+      "digest": "833bb2f2c9f410baeacd06569862f82dc47e41b0e5c035b87ca744ee6835e91f"
     }
   ],
   "invocation_minimum": {
     "tool": "antigravity-cli",
     "model": "gemini-4-neon-xhigh",
-    "effort": "xhigh"
+    "effort": "medium"
   }
 }

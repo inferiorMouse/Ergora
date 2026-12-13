@@ -173,11 +173,7 @@ def list_sessions(state: State) -> list[dict[str, Any]]:
 
 
 def _bind_config_file(session: dict[str, Any], path: Path) -> dict[str, Any]:
-    document = profiles.read_config_document(path)
-    config = profiles.normalize_config(document)
-    # An unnamed session config can become a named profile on a later turn.
-    if config["mode"] == "text-only" and document.get("mode_defaulted", "mode" not in document) is True:
-        config["mode_defaulted"] = True
+    config = profiles.load_config_file(path)
     session["inline_config"] = config
     session["profile_name"] = config["name"]
     session["project"] = config["project"]

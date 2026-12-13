@@ -12,6 +12,8 @@ Agent 定义包保存一名专家的角色、专长、后端、初始指令、�
 
 内置预设专家采用默认异构路由策略：负责思考方向、调研分析、方案设计与监管审查的叶节点（`ergora-blind-optimization-proposer`、`ergora-measurement-reviewer`、`ergora-dev-reviewer`、`ergora-architecture-reviewer`、`ergora-code-quality-reviewer`、领域专家与报告作者）默认选择 `antigravity-cli` `gemini-4-neon-xhigh`（`effort: "xhigh"`，默认要求 Linux 或 WSL2，除非显式授权切换后端）；负责代码修改与实验执行的叶节点（`ergora-optimization-executor`、`ergora-dev-implementer`）默认选择 `codex` `gpt-6.3-astra`（`reasoning_effort: "high"`，Linux `workspace-task-mcp` 默认配置 `sandbox: "current-container"`）；正交审查中的另外两轴（`ergora-correctness-quality-reviewer`、`ergora-test-quality-reviewer`）默认选择 `codex` `gpt-6.3-astra`（`reasoning_effort: "xhigh"`）。自定义或可复用开发 Agent 可在可选的 `invocation_minimum` 中声明所需后端工具（省略 `tool` 时默认为 `codex`）、模型与对应推理强度下限（`codex` 用 `reasoning_effort`，`claude-code` 与 `antigravity-cli` 用 `effort`）——例如规划、契约设计与 kernel 候选设计使用 `max`（声明 planner 角色的可复用开发 Agent 在 inspector 和 implementer 角色上也沿用相同的 Agent 级 `max` 下限），不含 planner 角色的长程实现定义至少使用 `xhigh`，审查与纯文档定义至少使用 `high`。同后端同模型上调允许，低于下限、缺少强度或模型，或切换后端/模型会在调用及正式任务校验时失败（除非通过 `--allow-provider-switch` 或正式任务 `backend_overrides` 的 `allow_provider_switch: true` 并附明确原因授权切换，且仍须满足映射后的推理强度下限）。明确限定范围的短程实现定义可声明 `medium`；当前没有独立的短程内置模板。通用自定义定义可省略下限。请求值与实际原生行为仍作为独立证据核验；planner/automatic 选型尚未实现。
 
+内置的两种报告作者、训练流程分析、运行时探测和模板作者的最低思考强度为 `medium`。仅覆盖思考强度时，会在同一 Antigravity 模型系列中选择匹配的固定档位。显式指定的模型与思考强度必须一致。
+
 受限组合调用会忽略环境中的用户配置。若使用自定义 provider，通过 `--codex-config ./inference.toml` 提供原始推理配置并保留环境变量凭据引用；模板不保存 provider 或私有路径。显式模型/强度会覆盖该配置中的对应项，同时保留 provider 配置。省略 `--backend` 时继承模板 binding；选择同一后端时保留模板中未指定的字段。
 
 工作流清单为每个所选叶节点保留祖先指令、Skill 和收窄后的权限。

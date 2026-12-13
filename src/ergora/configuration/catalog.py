@@ -98,6 +98,18 @@ def antigravity_model_effort_info(model: str) -> tuple[str, str] | None:
     return variant, tiers[-1]
 
 
+def minimum_effort_model(minimum: dict, effort: str | None) -> str:
+    """Select a fixed-tier sibling only when the declared floor allows a range."""
+    model = minimum["model"]
+    if minimum.get("tool") != "antigravity-cli":
+        return model
+    info = antigravity_model_effort_info(model)
+    if info is None or minimum["effort"] == info[0]:
+        return model
+    family = model.strip().rpartition("-")[0]
+    return f"{family}-{effort}" if effort in ANTIGRAVITY_FIXED_EFFORT_FAMILIES[family] else model
+
+
 def validate_antigravity_model_effort(model: str | None, effort: str | None) -> None:
     """Reject explicit Antigravity effort values that conflict with a fixed-effort model slug."""
     if not isinstance(model, str) or not isinstance(effort, str):
@@ -254,7 +266,8 @@ def validate_agent_minimum(
             )
         _validate_switched_agent_minimum(binding, min_tool, min_floor)
         return
-    if not isinstance(binding, dict) or binding.get("tool") != min_tool or binding.get("model") != min_model:
+    if (not isinstance(binding, dict) or binding.get("tool") != min_tool
+            or binding.get("model") != minimum_effort_model(minimum, binding.get(min_effort_field))):
         provider_label = "Codex" if min_tool == "codex" else min_tool
         raise ValueError(
             f"Agent invocation minimum got {_agent_route_label(binding)}, "

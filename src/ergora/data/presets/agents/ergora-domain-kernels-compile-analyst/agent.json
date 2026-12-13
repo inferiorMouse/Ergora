@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-domain-kernels-compile-analyst",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "Screen kernel/attention operators, CUDA graphs, compilation dispatch, and policy-gated low precision from probe evidence.",
   "roles": [
     "kernel-tuner",
@@ -29,7 +29,7 @@
       "id": "ergora-optimization-evidence-skill",
       "kind": "skill",
       "path": "skills/ergora-optimization-evidence",
-      "digest": "0b98dc2a21496a07282049e4c64930dbb59ef0a735b942f550e95ff8483bccc7"
+      "digest": "c782aeb1dee1e3851c411abd15167068868a04bf634b9ecf38c58a04907cad60"
     },
     {
       "id": "ergora-domain-kernels-compile-analyst-skill",

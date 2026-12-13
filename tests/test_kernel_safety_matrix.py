@@ -57,7 +57,7 @@ def test_original_evidence_invalidates_and_recovers(
         request["max_prompt_bytes"],
         manifest_digest=frozen["digest"],
     )
-    attempt = runs.run_input(state, "demo", leaf_input, input_digest=prepared["digest"])
+    attempt = runs.run_input(state, "demo", leaf_input, mode="text-only", input_digest=prepared["digest"])
     monkeypatch.setattr(processes, "run", _no_dispatch)
 
     run_id = attempt["id"]
@@ -379,7 +379,7 @@ def test_revision_keeps_the_original_wall_budget_under_clock_rollback(
     paused = engine.start_run(
         state,
         raw_config=_config(
-            budget={"wall_seconds": 10, "max_rounds": 2, "max_concurrency": 1},
+            mode="text-only", budget={"wall_seconds": 10, "max_rounds": 2, "max_concurrency": 1},
             checkpoints={
                 "review": {"mode": "human", "when": "after"},
                 "followup": {"mode": "human", "when": "after"},

@@ -6,6 +6,8 @@
 
 ## 当前交付
 
+只读叶在准入时按后端选择任务 MCP。报告作者仅在明确要求时生成 HTML，排障工作流仅向诊断叶提供根因诊断技能。[模式选择与预设验证](delivery/bundled-presets.md#只读准入)
+
 自动驾驶在派发任何叶节点前检查受限 Codex 路由。可通过 `--codex-config` 为本次运行选择推理服务。[服务选择](delivery/graph-execution.md#codex-推理服务选择)
 
 训练优化闭环从已核验的保留提交重新规划，并保留已拒绝试验的证据。扩展轮次时，盲提案和前置诊断按预设保留。最终验收时选择 `revise` 会重新执行整个工作流。[规划与修订](delivery/graph-execution.md#每轮重新规划)

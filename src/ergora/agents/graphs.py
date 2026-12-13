@@ -1526,7 +1526,8 @@ def _validate_graph_overrides(overrides, leaves):
     return overrides
 
 
-def _select_graph_leaf_binding(project, leaf, overrides, routing: RoundOptions):
+def select_graph_leaf_binding(project, leaf, overrides, routing: RoundOptions):
+    """Select the same binding for capability probes and round admission."""
     path = leaf['path']
     role_key = f"role:{leaf['role']}"
     if path in overrides:
@@ -1551,7 +1552,7 @@ def _resolve_graph_leaf_bindings(composition, project, routing: RoundOptions):
         raise ValueError('Provider switch requires an explicit non-empty backend reason')
     resolved = {}
     for path, leaf in leaves.items():
-        binding, source = _select_graph_leaf_binding(project, leaf, overrides, routing)
+        binding, source = select_graph_leaf_binding(project, leaf, overrides, routing)
         mode = binding.pop('mode', None)
         resolved[path] = {
             **({'mode': mode} if mode is not None else {}),
@@ -1696,7 +1697,7 @@ def _autopilot_bindings(project, leaves, options):
         route = options.leaf_routes.get(path, {"codex_config": options.codex_config,
                                                "allow_provider_switch": options.allow_provider_switch, "effort": None})
         try:
-            binding, source = _select_graph_leaf_binding(project, leaf, {}, options)
+            binding, source = select_graph_leaf_binding(project, leaf, {}, options)
             if not backends.supports_mode(binding["tool"], mode):
                 raise ValueError(f"{binding['tool']} does not support {mode} composition calls")
         except ValueError as error:

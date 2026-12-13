@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-evidence-report",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "description": "A readonly evidence-report author; original machine records and explicit review/release remain separate.",
   "resources": [
     {
@@ -40,8 +40,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-evidence-report-author",
-        "version": "1.0.5",
-        "digest": "ab52b7cec9fe9b6c02da692bd0481927db7ccb0c8dbec57a7ddeb5e99bea59d4"
+        "version": "1.0.6",
+        "digest": "15321ec25e0fecad052f84a04f841a9e39dfea9fadb42fcfc1004583611e1b4f"
       },
       "role": "implementer",
       "depends_on": [],

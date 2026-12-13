@@ -16,7 +16,7 @@ from ergora.storage.state import State
 class CompositionInputPayload(Payload):
     directory: str
     input_digest: str
-    mode: Literal["text-only", "task-mcp"] = "text-only"
+    mode: Literal["text-only", "task-mcp"] | None = None
     backend: str | None = None
     model: str | None = None
     reason: str | None = None
@@ -106,7 +106,7 @@ def build_sessions_router(state: State) -> APIRouter:
     def check_composition_input(project_id: str, body: CompositionInputPayload):
         arguments = body.arguments()
         admission = agent_runs.check_input(state, project_id, **arguments)
-        return agent_backends.attach_inference_routing(admission, mode=body.mode, codex_config=arguments["codex_config"])
+        return agent_backends.attach_inference_routing(admission, mode=admission["policy"]["mode"], codex_config=arguments["codex_config"])
 
     @router.post("/api/projects/{project_id}/composition-inputs/run")
     def run_composition_input(project_id: str, body: CompositionRunPayload):

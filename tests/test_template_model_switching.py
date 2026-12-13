@@ -544,6 +544,33 @@ def test_parse_role_spec_and_tool_overrides():
         model_routing.parse_role_spec("implementer=deepseek-cli:deepseek-chat:high")
 
 
+def test_independent_leaf_cli_capability_default_and_frozen_scope(tmp_path, monkeypatch, capsys):
+    from fixtures.review_support import make_restricted_composition_prepared
+
+    state, _, source = make_restricted_composition_prepared(tmp_path)()
+    command = ["--home", str(state.root), "workflow", "check-input", "demo", str(source)]
+    monkeypatch.setattr(agent_runs.task_mcp, "check_available", lambda: None)
+    assert cli.main(command) == 0
+    admitted = json.loads(capsys.readouterr().out)
+    assert admitted["policy"]["mode"] == "task-mcp"
+    assert cli.main([*command, "--mode", "text-only"]) == 0
+    assert json.loads(capsys.readouterr().out)["policy"]["mode"] == "text-only"
+
+    def unavailable():
+        raise ValueError("optional dependency missing")
+
+    monkeypatch.setattr(agent_runs.task_mcp, "check_available", unavailable)
+    fallback = agent_runs.check_input(state, "demo", source)
+    assert fallback["policy"]["mode"] == "text-only"
+    assert "optional dependency missing" in fallback["diagnostics"][0]["message"]
+    with pytest.raises(ValueError, match="optional dependency missing"):
+        agent_runs.check_input(state, "demo", source, mode="task-mcp")
+    with pytest.raises(ValueError, match="optional dependency missing"):
+        agent_runs.check_input(state, "demo", source, external_artifacts={"evidence": {}})
+    with pytest.raises(ValueError, match="Frozen resources require task-mcp"):
+        agent_runs.check_input(state, "demo", source, mode="text-only", external_artifacts={"evidence": {}})
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity headless invocation requires Linux")
 def test_composition_input_project_bindings_and_provider_switch_audit(tmp_path, monkeypatch):
     from fixtures.review_support import make_restricted_composition_prepared
@@ -574,7 +601,7 @@ def test_composition_input_project_bindings_and_provider_switch_audit(tmp_path, 
         source,
         use_project_bindings=True,
         allow_provider_switch=True,
-        reason="Switch reviewer to Gemini per project hybrid bindings",
+        mode="text-only", reason="Switch reviewer to Gemini per project hybrid bindings",
     )
     assert admitted["binding"] == {"tool": "antigravity-cli", "model": "gemini-2.5-pro", "effort": "high"}
     assert admitted["provider_switch_authorized"] is True
@@ -603,7 +630,7 @@ def test_composition_input_project_bindings_and_provider_switch_audit(tmp_path, 
         source,
         use_project_bindings=True,
         allow_provider_switch=True,
-        reason="Run switched reviewer with Gemini",
+        mode="text-only", reason="Run switched reviewer with Gemini",
     )
     assert run["status"] == "succeeded"
     assert run["provider_switch_authorized"] is True
@@ -721,7 +748,9 @@ def test_standalone_graph_supports_leaf_overrides(tmp_path, monkeypatch, preset)
     )
     assert receipt["status"] == "succeeded", receipt
     assert "leaf_bindings" in receipt
+    assert "mode" not in receipt
     for row in admission["bindings"]:
+        assert row["mode"] == "text-only"
         bound = receipt["leaf_bindings"][row["instance"]]["binding"]
         assert (row["tool"], row["model"]) == (bound["tool"], bound["model"])
     assert receipt["leaf_bindings"][claude_leaf]["binding"]["tool"] == "claude-code"

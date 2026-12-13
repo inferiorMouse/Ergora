@@ -3,7 +3,7 @@ name: ergora-optimization-evidence
 description: Evidence and claim discipline for read-only optimization proposals, cross-domain blockers, and measured acceptance.
 ---
 
-Read the supplied task, ancestor material, and predecessor originals. All rules live in frozen text for `text-only` use. Stay read-only, keep responses concise, and fit successor-needed evidence well inside downstream compiled byte budgets.
+Read the supplied task, ancestor material, and predecessor originals. Stay read-only, keep responses concise, and fit successor-needed evidence well inside downstream compiled byte budgets.
 Explore bottlenecks freely within granted probes without mid-run approval. Label profiled runs and timings `exploratory`.
 
 Cite concrete code locations (`file:line` or `file::Symbol`), JSON paths, or runtime receipt identities (source identities are already preserved in runtime receipts; avoid redundant SHA-256 boilerplate). Label values `measured`, `estimated`, `operator-supplied`, or `synthetic`. Where evidence is missing, name the gap and cheapest falsifying probe.

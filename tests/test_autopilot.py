@@ -250,7 +250,7 @@ def test_initial_leaf_prompt_capacity_refuses_run_before_backend(tmp_path: Path,
         engine.start_run(
             state,
             raw_config={
-                "project": "demo-proj", "workflow": workflow, "goal": "Map the supplied workload",
+                "project": "demo-proj", "workflow": workflow, "mode": "text-only", "goal": "Map the supplied workload",
                 "budget": {"max_prompt_bytes": budget},
                 "inputs": {"context_files": names},
             },
@@ -295,7 +295,7 @@ def test_mixed_autopilot_admits_text_only_with_frozen_route_order(tmp_path):
     state, _ = _make_project(tmp_path)
     install_training_dag(state, tmp_path / "workflows")
     run = engine.start_run(state, raw_config={"project": "demo-proj", "workflow": "test-training-dag",
-                                              "goal": "Verify the mixed proposal admission"},
+                                              "mode": "text-only", "goal": "Verify the mixed proposal admission"},
                            options=engine.StartOptions(auto_advance=False))
     assert run["status"] == "running"
     assert [(row["path"], row["tool"]) for row in run["admission"]["routes"]] == [
@@ -321,7 +321,7 @@ def test_autopilot_preflight_reports_effective_leaf_binding(tmp_path, source):
         routing["use_project_bindings"] = True
 
     run = engine.start_run(state, raw_config={"project": "demo-proj", "workflow": "training-flow-map",
-                                              "goal": "Check this authorized provider switch", "routing": routing},
+                                              "mode": "text-only", "goal": "Check this authorized provider switch", "routing": routing},
                            options=engine.StartOptions(auto_advance=False))
     assert run["admission"]["routes"] == [{"path": "root/map", "tool": binding["tool"], "model": binding["model"],
                                           "source": source, "mode": "text-only"}]
@@ -546,7 +546,7 @@ def test_cli_freezes_operator_evidence_for_later_leaf_dispatch(tmp_path: Path, c
     monkeypatch.chdir(tmp_path)
 
     assert cli.main([
-        "--home", str(state.root), "workflow", "autopilot", "start", "--profile", "opt", "--no-advance",
+        "--home", str(state.root), "workflow", "autopilot", "start", "--profile", "opt", "--no-advance", "--mode", "text-only",
         "--evidence-file", str(handoff_file), "--evidence-file", str(metrics_file.relative_to(tmp_path)),
     ]) == 0
     run = json.loads(capsys.readouterr().out)
@@ -592,7 +592,7 @@ def test_cli_freezes_operator_evidence_for_later_leaf_dispatch(tmp_path: Path, c
 
 def test_operator_evidence_rejects_unadmitted_paths_and_shared_context_overflows(tmp_path: Path):
     state, repo = _make_project(tmp_path)
-    config = {"project": "demo-proj", "workflow": "training-flow-map", "goal": "Review baseline"}
+    config = {"project": "demo-proj", "workflow": "training-flow-map", "goal": "Review baseline", "mode": "text-only"}
     external = tmp_path / "external"
     external.mkdir()
     report = external / "baseline.md"
@@ -635,7 +635,6 @@ def test_operator_evidence_rejects_unadmitted_paths_and_shared_context_overflows
     report.write_bytes(b"x" * 65_536)
     for number in range(3):
         (repo / f"repo-context-{number}.txt").write_bytes(b"x" * 65_536)
-    config["mode"] = "text-only"
     with pytest.raises(ValueError, match="root/map: context file repo-context-2.txt requires"):
         start((report,), {
             "task_file": "notes.md",
@@ -1590,7 +1589,7 @@ def _write_stub_cli(bin_dir: Path, name: str, body: str) -> Path:
 def codex_profile(tmp_path):
     state, _ = _make_project(tmp_path)
     profiles.save_profile(state, "trace", {
-        "project": "demo-proj", "workflow": "training-flow-map", "goal": "Trace the supplied workload",
+        "project": "demo-proj", "workflow": "training-flow-map", "mode": "text-only", "goal": "Trace the supplied workload",
         "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "xhigh",
                     "allow_provider_switch": True, "backend_reason": "test"},
     })
@@ -1823,7 +1822,7 @@ print(json.dumps({{"structured_output": result, "is_error": False}}))
     cfg = {
         "project": "demo-proj",
         "workflow": "test-training-dag",
-        "goal": "Verify real subprocess structured result inspection and evidence handoff",
+        "mode": "text-only", "goal": "Verify real subprocess structured result inspection and evidence handoff",
         "auto_accept": True,
         "budget": {"wall_seconds": 60, "leaf_timeout_seconds": 15, "max_rounds": 2},
         "inputs": {
@@ -1907,7 +1906,7 @@ print(json.dumps({{"type": "turn.completed"}}))
     monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "empty-codex-home"))
     run = engine.start_run(state, raw_config={
-        "project": "demo-proj", "workflow": "test-training-dag", "goal": "Verify original upstream evidence",
+        "project": "demo-proj", "workflow": "test-training-dag", "mode": "text-only", "goal": "Verify original upstream evidence",
         "human_gates": ["analysis/design"], "budget": {"max_prompt_bytes": capacity},
     })
     assert run["status"] == "awaiting_decision"
@@ -2031,7 +2030,7 @@ print(json.dumps({"structured_output": {"summary": "Approved", "decision": "appr
     base_cfg = {
         "project": "demo-proj",
         "workflow": "test-training-dag",
-        "goal": "Control plane live test",
+        "mode": "text-only", "goal": "Control plane live test",
         "budget": {"wall_seconds": 120, "leaf_timeout_seconds": 60, "max_rounds": 1},
         "routing": {
             "backend": "codex",
@@ -2381,7 +2380,7 @@ print(json.dumps({{"type": "turn.completed"}}))
         raw_config={
             "project": "demo-proj",
             "workflow": "test-training-dag",
-            "goal": "Lost parent verified promotion",
+            "mode": "text-only", "goal": "Lost parent verified promotion",
             "human_gates": ["analysis/design"],
             "budget": {"wall_seconds": 60, "leaf_timeout_seconds": 15, "max_rounds": 1},
         },
@@ -2564,7 +2563,7 @@ def _check_stop_after_result_recovery(state, promo_dir, monkeypatch):
         raw_config={
             "project": "demo-proj",
             "workflow": "test-training-dag",
-            "goal": "Resolved stop clears reconciliation",
+            "mode": "text-only", "goal": "Resolved stop clears reconciliation",
             "budget": {"wall_seconds": 60, "leaf_timeout_seconds": 15, "max_rounds": 1},
         },
         options=engine.StartOptions(auto_advance=False),
@@ -2664,7 +2663,7 @@ print(json.dumps({{"type": "turn.completed"}}), flush=True)
         raw_config={
             "project": "ap-proj",
             "workflow": "training-flow-map",
-            "goal": "Prove continuous output survives past inactivity_timeout_seconds",
+            "mode": "text-only", "goal": "Prove continuous output survives past inactivity_timeout_seconds",
             "auto_accept": True,
             "budget": {"wall_seconds": 30, "inactivity_timeout_seconds": 1, "max_rounds": 1},
             "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "xhigh",
@@ -2689,7 +2688,7 @@ print(json.dumps({{"type": "turn.completed"}}), flush=True)
         raw_config={
             "project": "ap-proj",
             "workflow": "training-flow-map",
-            "goal": "Prove silent leaf triggers inactivity timeout",
+            "mode": "text-only", "goal": "Prove silent leaf triggers inactivity timeout",
             "budget": {"wall_seconds": 30, "inactivity_timeout_seconds": 1, "max_rounds": 1},
             "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "xhigh",
                         "allow_provider_switch": True, "backend_reason": "test"},
@@ -2720,7 +2719,7 @@ print(json.dumps({{"type": "turn.completed"}}), flush=True)
         raw_config={
             "project": "ap-proj",
             "workflow": "training-flow-map",
-            "goal": "Prove live STOP cancels immediately",
+            "mode": "text-only", "goal": "Prove live STOP cancels immediately",
             "budget": {"wall_seconds": 60, "inactivity_timeout_seconds": 30, "max_rounds": 1},
             "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "xhigh",
                         "allow_provider_switch": True, "backend_reason": "test"},
@@ -2760,7 +2759,7 @@ print(json.dumps({{"type": "turn.completed"}}), flush=True)
         raw_config={
             "project": "ap-proj",
             "workflow": "training-flow-map",
-            "goal": "Honor explicit leaf_timeout_seconds hard cap",
+            "mode": "text-only", "goal": "Honor explicit leaf_timeout_seconds hard cap",
             "budget": {
                 "wall_seconds": 30,
                 "inactivity_timeout_seconds": 10,
@@ -2984,6 +2983,115 @@ def test_parallel_checkpoint_settling_and_live_stop(tmp_path: Path):
     assert final_par["in_flight"] is None
     assert final_par["node_states"]["root/flow/map"]["status"] == "completed"
     assert final_par["node_states"]["root/kernel/assess"]["status"] == "pending"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Antigravity invocation requires Linux")
+def test_implicit_mode_uses_resolved_backend_and_preserves_profile(tmp_path, monkeypatch):
+    state, _ = _make_project(tmp_path)
+    monkeypatch.setattr(agent_runs.task_mcp, "check_available", lambda: None)
+    monkeypatch.setattr(landlock, "probe_landlock", lambda: landlock.LandlockProbe(
+        False, 0, "linux", "fixture", 0, "fixture disallows Landlock",
+    ))
+    cfg = profiles.normalize_config({
+        "project": "demo-proj", "workflow": "training-flow-map", "goal": "Check the default route",
+    })
+    saved = profiles.save_profile(state, "implicit", cfg)
+    assert saved["config"]["mode_defaulted"] is True
+    opts = engine.StartOptions(auto_advance=False)
+    run = engine.start_run(state, profile_name="implicit", options=opts)
+    route, = run["admission"]["routes"]
+    assert (route["tool"], route["mode"]) == ("antigravity-cli", "text-only")
+    warning, = [item for item in run["admission"]["diagnostics"] if item["code"] == "task_mcp_fallback"]
+    assert all(term in warning["message"] for term in ("root/map", "fixture disallows Landlock", "task-mcp", "text-only"))
+    assert profiles.load_profile(state, "implicit")["config"] == saved["config"]
+    assert "\nmode:" not in profiles.export_profile_yaml(saved)
+
+    cfg["routing"]["node_overrides"] = {
+        "root/map": {"backend": "codex", "model": "gpt-6.3-astra", "effort": "high"},
+    }
+    run = engine.start_run(state, raw_config=cfg, options=opts)
+    route, = run["admission"]["routes"]
+    assert (route["tool"], route["mode"]) == ("codex", "task-mcp")
+    assert run["admission"]["context"]["access"] == "frozen-resources"
+    seen = []
+    engine.advance_run(state, run["run_id"], leaf_runner=lambda req: seen.append(req["mode"]) or {"status": "failed"})
+    assert seen == ["task-mcp"]
+    for options in (engine.StartOptions(auto_advance=False, mode="text-only"),
+                    engine.StartOptions(auto_advance=False, leaf_runner=lambda req: {})):
+        explicit = engine.start_run(state, raw_config=cfg, options=options)
+        assert explicit["admission"]["routes"][0]["mode"] == "text-only"
+    with pytest.raises(ValueError, match="Landlock"):
+        engine.start_run(state, profile_name="implicit", options=engine.StartOptions(mode="task-mcp"))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Antigravity invocation requires Linux")
+def test_mixed_implicit_modes_do_not_become_profile_overrides(tmp_path, monkeypatch):
+    state, _ = _make_project(tmp_path)
+    install_training_dag(state, tmp_path / "workflows")
+    overrides = {"root/analysis/profile": {"mode": "text-only"}}
+    cfg = {"project": "demo-proj", "workflow": "test-training-dag", "goal": "Check mixed defaults",
+           "routing": {"node_overrides": overrides}}
+    monkeypatch.setattr(agent_runs.task_mcp, "check_available", lambda: None)
+    monkeypatch.setattr(landlock, "probe_landlock", lambda: landlock.LandlockProbe(
+        False, 0, "linux", "fixture", 0, "Landlock unavailable",
+    ))
+    run = engine.start_run(state, raw_config=cfg, options=engine.StartOptions(auto_advance=False))
+    modes = {row["path"]: row["mode"] for row in run["admission"]["routes"]}
+    assert modes["root/flow/map"] == "task-mcp"
+    assert modes["root/analysis/design"] == modes["root/analysis/profile"] == "text-only"
+    saved = profiles.save_profile(state, "mixed", run["config"])["config"]
+    assert saved["mode_defaulted"] and saved["routing"]["node_overrides"] == overrides
+
+
+def test_unavailable_task_mcp_falls_back_only_for_optional_reads(tmp_path, monkeypatch):
+    state, repo = _make_project(tmp_path)
+    cfg = {"project": "demo-proj", "workflow": "training-flow-map", "goal": "Read the evidence",
+           "routing": {"node_overrides": {"root/map": {
+               "backend": "codex", "model": "gpt-6.3-astra", "effort": "medium"}}}}
+    opts = engine.StartOptions(auto_advance=False)
+
+    def missing_sdk():
+        raise ValueError("Task MCP SDK unavailable")
+
+    monkeypatch.setattr(agent_runs.task_mcp, "check_available", missing_sdk)
+    run = engine.start_run(state, raw_config=cfg, options=opts)
+    assert run["admission"]["routes"][0]["mode"] == "text-only"
+    assert any("Task MCP SDK unavailable" in item["message"] for item in run["admission"]["diagnostics"])
+    (repo / "large.txt").write_bytes(b"x" * (engine.MAX_CONTEXT_FILE_BYTES + 1))
+    with pytest.raises(ValueError, match="large.txt requires a native task-mcp"):
+        engine.start_run(state, raw_config={**cfg, "inputs": {"context_files": ["large.txt"]}}, options=opts)
+    with pytest.raises(ValueError, match="Task MCP SDK unavailable"):
+        engine.start_run(state, raw_config={**cfg, "mode": "task-mcp"}, options=opts)
+    assert len(engine.list_runs(state)) == 1
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Workspace admission requires Linux")
+def test_blind_and_workspace_modes_precede_capability_default(tmp_path, monkeypatch):
+    state, repo = _make_project(tmp_path)
+    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                    "commit", "--allow-empty", "-qm", "baseline"], cwd=repo, check=True)
+    monkeypatch.setattr(agent_runs.task_mcp, "check_available", lambda: None)
+    monkeypatch.setattr(landlock, "probe_landlock", lambda: landlock.LandlockProbe(True, 3, "linux", "fixture", 0, "ok"))
+    cfg = {"project": "demo-proj", "workflow": "training-optimization-fork", "workspace_dir": str(repo),
+           "goal": "Check the fork", "inputs": {"extra": {"problem_brief": {
+               "hard_constraints": ["preserve results"], "measured_target": "reduce latency"}}}}
+    opts = engine.StartOptions(auto_advance=False)
+    run = engine.start_run(state, raw_config=cfg, options=opts)
+    modes = {row["path"]: row["mode"] for row in run["admission"]["routes"]}
+    assert modes == {"root/propose": "text-only", "root/calibrate": "workspace-task-mcp", "root/review": "task-mcp"}
+    assert _dispatch.effective_leaf_mode(run["config"], "root/propose") == "text-only"
+    manifest = _store.run_dir(state, run["run_id"]) / "manifest"
+    source = tmp_path / "proposal"
+    workflow_definitions.prepare_input_from_manifest(manifest, "root/propose", b"Improve latency", source, 32_768)
+    for mode in (None, "task-mcp"):
+        admission = agent_runs.check_input(state, "demo-proj", source, mode=mode)
+        assert admission["policy"]["mode"] == "text-only"
+    with pytest.raises(ValueError, match="full workspace write"):
+        agent_runs.check_input(state, "demo-proj", source, mode="workspace-task-mcp")
+    for path, reason in (("root/calibrate", "workspace-task-mcp"), ("root/review", "requires native task-mcp")):
+        with pytest.raises(ValueError, match=reason):
+            engine.start_run(state, raw_config={**cfg, "routing": {"node_overrides": {path: {"mode": "text-only"}}}},
+                             options=opts)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity task-mcp runs on Linux")
@@ -3478,7 +3586,7 @@ print(json.dumps({{"type": "turn.completed"}}))
         raw_config={
             "project": "ap-proj",
             "workflow": "test-training-dag",
-            "goal": "Parallel lost-parent partial promotion",
+            "mode": "text-only", "goal": "Parallel lost-parent partial promotion",
             "human_gates": ["kernel/assess"],
             "budget": {"wall_seconds": 60, "max_concurrency": 2, "max_rounds": 1},
             "inputs": {
@@ -3623,7 +3731,7 @@ def test_legacy_resume_reconciliation_and_crash_recovery(
         raw_config={
             "project": "ap-proj",
             "workflow": wf,
-            "goal": "Recover after parallel needs_reconciliation",
+            "mode": "text-only", "goal": "Recover after parallel needs_reconciliation",
             "auto_accept": True,
             "budget": {"wall_seconds": 60, "max_concurrency": 2, "max_rounds": 1},
         },
@@ -3679,7 +3787,7 @@ def test_legacy_resume_reconciliation_and_crash_recovery(
         raw_config={
             "project": "ap-proj",
             "workflow": wf,
-            "goal": "Preserve root-cause failure across crash recovery",
+            "mode": "text-only", "goal": "Preserve root-cause failure across crash recovery",
             "budget": {"wall_seconds": 60, "max_concurrency": 2, "max_rounds": 1},
         },
         options=engine.StartOptions(auto_advance=False),
@@ -4515,7 +4623,7 @@ raise SystemExit(99)
         raw_config={
             "project": "scheduler-project",
             "workflow": workflow_id,
-            "goal": "Reject backfilled leaf at admission without leaking in-flight sibling",
+            "mode": "text-only", "goal": "Reject backfilled leaf at admission without leaking in-flight sibling",
             "auto_accept": True,
             "budget": {
                 "wall_seconds": 60,
@@ -5229,7 +5337,7 @@ def test_backfill_rejection_preserves_in_flight_needs_reconciliation(
         raw_config={
             "project": "scheduler-project",
             "workflow": workflow_id,
-            "goal": "Preserve needs_reconciliation precedence over backfill rejection",
+            "mode": "text-only", "goal": "Preserve needs_reconciliation precedence over backfill rejection",
             "auto_accept": True,
             "budget": {"wall_seconds": 60, "max_prompt_bytes": capacity, "max_concurrency": 2, "max_rounds": 1},
         },
@@ -5683,7 +5791,7 @@ print(json.dumps({{"type": "turn.completed"}}))
             raw_config={
                 "project": "demo-proj",
                 "workflow": wf,
-                "goal": "Check exact shortfall error",
+                "mode": "text-only", "goal": "Check exact shortfall error",
                 "human_gates": ["analysis/design"],
                 "budget": {"max_prompt_bytes": 240_000},
                 "routing": {
@@ -5701,7 +5809,7 @@ print(json.dumps({{"type": "turn.completed"}}))
             raw_config={
                 "project": "demo-proj",
                 "workflow": wf,
-                "goal": "Check exact shortfall error",
+                "mode": "text-only", "goal": "Check exact shortfall error",
                 "human_gates": ["analysis/design"],
                 "budget": {"max_prompt_bytes": 180_000},
                 "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "max", "allow_provider_switch": True, "backend_reason": "test"},
@@ -5772,7 +5880,7 @@ print(json.dumps({{"type": "turn.completed"}}))
         raw_config={
             "project": "demo-proj",
             "workflow": "test-training-dag",
-            "goal": "Missing original identities",
+            "mode": "text-only", "goal": "Missing original identities",
             "budget": {"wall_seconds": 60, "max_concurrency": 1, "max_rounds": 1},
             "routing": base_routing,
         },
@@ -5822,7 +5930,7 @@ print(json.dumps({{"type": "turn.completed"}}))
         raw_config={
             "project": "demo-proj",
             "workflow": "test-training-dag",
-            "goal": "Detect baseline mismatch",
+            "mode": "text-only", "goal": "Detect baseline mismatch",
             "budget": {"wall_seconds": 60, "max_concurrency": 1, "max_rounds": 1},
             "inputs": {"extra": valid_extra},
             "routing": base_routing,
@@ -5852,7 +5960,7 @@ print(json.dumps({{"type": "turn.completed"}}))
         json.dumps({
             "project": "demo-proj",
             "workflow": "test-training-dag",
-            "goal": "Detect source mismatch on max_concurrency=1",
+            "mode": "text-only", "goal": "Detect source mismatch on max_concurrency=1",
             "budget": {"wall_seconds": 60, "max_concurrency": 1, "max_rounds": 1},
             "inputs": {"extra": valid_extra},
             "routing": base_routing,
@@ -5882,7 +5990,7 @@ print(json.dumps({{"type": "turn.completed"}}))
             raw_config={
                 "project": "demo-proj",
                 "workflow": "test-training-dag",
-                "goal": f"Verify {expected_reason}",
+                "mode": "text-only", "goal": f"Verify {expected_reason}",
                 "budget": {"wall_seconds": 60, "max_concurrency": 1, "max_rounds": 1},
                 "inputs": {"extra": valid_extra},
                 "routing": base_routing,
@@ -5898,7 +6006,7 @@ print(json.dumps({{"type": "turn.completed"}}))
         raw_config={
             "project": "demo-proj",
             "workflow": "test-training-analysis",
-            "goal": "Standalone analysis without flow producer",
+            "mode": "text-only", "goal": "Standalone analysis without flow producer",
             "budget": {"wall_seconds": 60, "max_concurrency": 1, "max_rounds": 1},
             "inputs": {"extra": valid_extra},
             "routing": base_routing,
@@ -6885,7 +6993,7 @@ def test_node_effort_below_floor_identifies_leaf_and_role_before_dispatch(tmp_pa
     state, _ = _make_project(tmp_path)
     with pytest.raises(
         ValueError,
-        match=r"root/map.*role=performance-analyst.*conflicts with --effort=medium",
+        match=r"root/map.*role=performance-analyst.*requires effort at least medium",
     ):
         engine.start_run(
             state,
@@ -6893,7 +7001,7 @@ def test_node_effort_below_floor_identifies_leaf_and_role_before_dispatch(tmp_pa
                 "project": "demo-proj",
                 "workflow": "training-flow-map",
                 "goal": "Check the performance analyst floor",
-                "routing": {"node_overrides": {"root/map": {"effort": "medium"}}},
+                "routing": {"node_overrides": {"root/map": {"effort": "low"}}},
             },
         )
     assert not (state.root / "autopilot" / "runs").exists()
@@ -6936,6 +7044,34 @@ def test_admitted_fan_in_budget_matches_compiler_and_exposes_signed_shortfall(tm
     assert tight_budgets[path]["estimated_per_upstream_headroom_bytes"] == -1
     with pytest.raises(ValueError, match=r"base_headroom_bytes=-\d+"):
         _dispatch.check_initial_prompt_capacity(run, composition, tight_budgets)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native preset admission requires Linux")
+@pytest.mark.parametrize("effort", ["medium", "high"])
+@pytest.mark.parametrize(("workflow", "path"), [
+    ("evidence-report", "root/author"),
+    ("optimization-report", "root/author"),
+    ("training-flow-map", "root/map"),
+    ("training-optimization", "root/probe/inventory"),
+    ("template-forge", "root/author-and-pack"),
+])
+def test_mechanical_preset_accepts_effort_only_override(tmp_path, workflow, path, effort):
+    state, repo = _make_project(tmp_path)
+    cfg = {"project": "demo-proj", "workflow": workflow, "goal": "Check effort",
+           "routing": {"node_overrides": {path: {"effort": effort}}}}
+    if workflow == "template-forge":
+        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                        "commit", "--allow-empty", "-qm", "baseline"], cwd=repo, check=True)
+        cfg["workspace_dir"] = str(repo)
+    opts = engine.StartOptions(auto_advance=False)
+    run = engine.start_run(state, raw_config=cfg, options=opts)
+    route = next(item for item in run["admission"]["routes"] if item["path"] == path)
+    assert route["model"] == f"gemini-4-neon-{effort}"
+    assert route["requested_effort"] == route["effective_effort"] == effort
+    if workflow == "training-optimization" and effort == "medium":
+        cfg["routing"]["node_overrides"] = {"root/measurement/review": {"effort": "high"}}
+        with pytest.raises(ValueError, match="root/measurement/review.*xhigh"):
+            engine.start_run(state, raw_config=cfg, options=opts)
 
 
 def test_node_effort_precedes_fixed_model_validation(tmp_path):
@@ -7113,7 +7249,9 @@ def test_leaf_mode_profile_preserves_only_explicit_fields():
     empty = profiles.normalize_config({**base, "routing": {"node_overrides": {}}})
     assert "node_overrides" not in empty["routing"]
     assert canonical_sha256(empty) == canonical_sha256(legacy)
-    assert canonical_sha256(legacy) == "dbd68d70970f58967b3fd6739adcd45ded4eacd65f30c772d1785d0dc2efad69"
+    assert legacy["mode_defaulted"] is True
+    explicit = profiles.normalize_config({**base, "mode": "text-only"})
+    assert canonical_sha256(explicit) == "dbd68d70970f58967b3fd6739adcd45ded4eacd65f30c772d1785d0dc2efad69"
     assert profiles.export_profile_yaml(empty).encode() == profiles.export_profile_yaml(legacy).encode()
 
     overrides = {
@@ -8532,7 +8670,7 @@ def test_explicit_node_overrides_and_review_backend_waive_switch_boilerplate_whi
     assert leaf_route["backend_reason"] == "explicit routing.node_overrides['root/map']"
 
     # 2. invocation_minimum floor is STILL strictly enforced on explicit node_overrides.
-    with pytest.raises(ValueError, match=r"root/map.*got 'low'.*requires reasoning_effort at least xhigh"):
+    with pytest.raises(ValueError, match=r"root/map.*got 'low'.*requires reasoning_effort at least medium"):
         engine.start_run(
             state,
             raw_config={
@@ -8591,7 +8729,7 @@ def test_explicit_node_overrides_and_review_backend_waive_switch_boilerplate_whi
                 "goal": "No-op same-backend override must not bypass model pin",
                 "routing": {
                     "backend": "antigravity-cli",
-                    "model": "gemini-4-neon-high",
+                    "model": "gemini-4-hydrogen-high",
                     "effort": "high",
                     "node_overrides": {"root/map": {"backend": "antigravity-cli"}},
                 },

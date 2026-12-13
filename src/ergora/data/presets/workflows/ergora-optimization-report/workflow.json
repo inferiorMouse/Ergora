@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-optimization-report",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "Readonly optimization-report author with a bundled progressive template; source evidence, execution and adoption remain separately owned.",
   "resources": [
     {
@@ -40,8 +40,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-optimization-report-author",
-        "version": "1.0.4",
-        "digest": "f30945a309507d3d927c382bf0a421aab69eb485a829f7b31d7fb1e92c9c13b0"
+        "version": "1.0.5",
+        "digest": "0c4ffc9984e3a7c46cf7fc99baf570365b4a29160e1e409e9df53f0d2c61b9f3"
       },
       "role": "implementer",
       "depends_on": [],

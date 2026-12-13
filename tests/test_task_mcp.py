@@ -586,7 +586,8 @@ def test_attachment_delivery_requires_continuous_actual_read_ranges(scoped, tmp_
 
 
 @pytest.mark.parametrize("entry", ("cli", "http"))
-def test_successful_model_cannot_substitute_for_missing_native_mcp_connection(scoped, monkeypatch, capsys, entry):
+@pytest.mark.parametrize("explicit", [False, True])
+def test_successful_model_cannot_substitute_for_missing_native_mcp_connection(scoped, monkeypatch, capsys, entry, explicit):
     state, prepared, _ = scoped
     async def preflight(*args):
         return {"initialized": True, "tools": ["list", "read"], "read_only_probe": "succeeded"}
@@ -595,7 +596,8 @@ def test_successful_model_cannot_substitute_for_missing_native_mcp_connection(sc
     monkeypatch.setattr(task_mcp, "probe", preflight)
     monkeypatch.setattr(agents, "invoke", model)
     if entry == "cli":
-        assert main(["--home", str(state.root), "workflow", "run-input", "demo", prepared["path"], "--mode", "task-mcp"]) == 1
+        mode = ["--mode", "task-mcp"] if explicit else []
+        assert main(["--home", str(state.root), "workflow", "run-input", "demo", prepared["path"], *mode]) == 1
         run = json.loads(capsys.readouterr().out)
     else:
         client_module = pytest.importorskip("fastapi.testclient")
@@ -604,7 +606,8 @@ def test_successful_model_cannot_substitute_for_missing_native_mcp_connection(sc
         with client_module.TestClient(create_app(state.root), base_url="http://127.0.0.1",
                                       headers={"X-Ergora-Request": "1"}) as client:
             response = client.post("/api/projects/demo/composition-inputs/run", json={
-                "directory": prepared["path"], "input_digest": prepared["digest"], "mode": "task-mcp",
+                "directory": prepared["path"], "input_digest": prepared["digest"],
+                **({"mode": "task-mcp"} if explicit else {}),
             })
         assert response.status_code == 200, response.text
         run = response.json()

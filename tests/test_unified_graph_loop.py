@@ -272,7 +272,7 @@ def test_owner_backed_mixed_graph_handoff_requires_original_tool_output(base, mo
     state, _, _ = base
     doc = install(base, "local", agents=True)
     request = {"command": [sys.executable, "-c", "print('original measurement')"], "timeout_seconds": 10}
-    config = {"project": "demo", "workflow": doc["id"], "goal": "Verify original job output",
+    config = {"project": "demo", "workflow": doc["id"], "mode": "text-only", "goal": "Verify original job output",
               "inputs": {"extra": {"request": request}}, "budget": {"max_rounds": 1}}
 
     def respond(argv, _cwd, output, _timeout, stdin, *_args, **_kwargs):
@@ -540,7 +540,7 @@ print(json.dumps(row))
              "constraints": {"devices": "one"}, "unit": "samples/window",
              "diagnostic": {"model": "throughput_cap", "constraint": "devices", "source": canonical_sha256(provenance),
                  "timeout_seconds": 200}}
-    return {"workflow": "training-optimization", "project": "benchmark", "goal": "Improve sample rate",
+    return {"workflow": "training-optimization", "mode": "text-only", "project": "benchmark", "goal": "Improve sample rate",
             "auto_accept": True, "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "max",
             "allow_provider_switch": True, "backend_reason": "Offline result-file measurement"},
             "budget": {"max_rounds": rounds, "wall_seconds": 900, "max_prompt_bytes": 65_536},

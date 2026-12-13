@@ -1,15 +1,17 @@
 ---
 name: ergora-evidence-report
-description: Turn supplied evidence into source-linked Markdown and self-contained HTML with explicit coverage and limitations.
+description: Turn supplied evidence into source-linked Markdown and optional self-contained HTML with explicit coverage and limitations.
 ---
 
-Read request, ancestors and originals. State audience, question, source/config/run and time. Inventory what you actually read with stable source IDs, exact paths/URLs or record IDs and supplied Git OIDs/SHA256. Distinguish supplied identity from an original trusted reader's verification. Flag excerpts, unread pages, missing attachments and unverified sources. Use frozen inputs in `text-only`.
+Read request, ancestors and originals. State audience, question, source/config/run and time. Inventory what you actually read with stable source IDs, exact paths/URLs or record IDs and supplied Git OIDs/SHA256. Distinguish supplied identity from an original trusted reader's verification. Flag excerpts, unread pages, missing attachments and unverified sources. Use only the frozen inputs granted to this call.
 
 Lead with the answer and its evidence boundary. Cite the source ID and field, section, function or known line beside each substantive claim. Distinguish source observations, runtime records, interpretation, recommendations and unverified claims. Attribute earlier summaries to their authors. Retain failures, negative results, incomplete members, dissent and conflicts by source/time.
 
 For measurements give baseline/candidate, workload/config/environment, units, paired raw observations, sample count/window, uncertainty and correctness/quality coverage. Explain which conclusions missing evidence prevents. Timing alone cannot establish correctness, quality, causality or general speedup. Label hypothetical examples and schematic maps. Show supported findings, comparisons, unresolved questions and bounded next actions.
 
-## Two views from the same evidence
+Return concise Markdown only unless the operator or task explicitly requests HTML.
+
+## When HTML is requested
 
 Keep Markdown readable and HTML consistent with its findings, numbers, sources and limits. Use semantic headings, anchor navigation, readable tables, responsive layout and print styles. Keep the answer and coverage visible. Use native details/summary for long evidence. Label diagrams with a text/table equivalent and statuses in words. Bind each quantitative chart to supplied source IDs, comparison identities, values, axes, denominators, units and samples/windows. Add a table or exact field references. Leave missing values missing. A source graph shows dependencies only.
 
@@ -19,7 +21,7 @@ Return complete offline HTML with charset, viewport, title, inline CSS and syste
 
 Summarize answer and coverage in the existing `summary`. Set `artifacts.response` to an unfenced JSON object encoded as a string:
 
-- `markdown` and `html` are complete report strings. Use empty HTML only on an explicit Markdown-only request and explain in limitations.
+- `markdown` contains the complete report. Set `html` to an empty string by default. Include the full offline document only on request.
 - `sources` is an array of objects with string fields `id`, `reference`, `identity` and `coverage`. Use `not supplied` for absent identity. Record what was read and which identities were independently verified.
 - `limitations` is an array of strings naming unread, missing, unverified or inapplicable scope, or the exact supplied scope covered.
 

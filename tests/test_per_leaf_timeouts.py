@@ -157,7 +157,7 @@ print(json.dumps({"type": "turn.completed"}))
     routing = {"backend": "codex", "review_backend": "codex", "review_model": "gpt-6.2-sol", "review_effort": "xhigh",
                "allow_provider_switch": True, "backend_reason": "Use the local test executable",
                "node_overrides": {"root": {HARD: 30}, short: {HARD: 2}, idle: {IDLE: 1}}}
-    run = engine.start_run(state, raw_config=_config(REVIEW, routing=routing, budget={"max_concurrency": 4}),
+    run = engine.start_run(state, raw_config=_config(REVIEW, mode="text-only", routing=routing, budget={"max_concurrency": 4}),
                            options=engine.StartOptions(owner_receipts=True, auto_advance=False))
     if resume:
         _interrupt_reservation(state, run["run_id"], monkeypatch)

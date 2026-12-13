@@ -139,6 +139,7 @@ def _training_run_config(
     return {
         "project": "demo-proj",
         "workflow": workflow,
+        "mode": "text-only",
         "goal": "Reduce forward-pass latency with bounded paired A/B verification",
         "auto_accept": auto_accept,
         "budget": {"wall_seconds": 60, "leaf_timeout_seconds": 15, "max_rounds": 2},

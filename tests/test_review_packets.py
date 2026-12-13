@@ -550,7 +550,7 @@ def reviewed_source(source, review_manifest, tmp_path, monkeypatch):
                 manifest=Path(manifest["path"]), manifest_digest=manifest["digest"], instance=leaf["path"],
                 destination=directory, max_prompt_bytes=1_000_000)
             run = agent_runs.run_input(
-                state, "demo", directory, backend="codex", model="gpt-6.2-astra", effort="xhigh",
+                state, "demo", directory, mode="text-only", backend="codex", model="gpt-6.2-astra", effort="xhigh",
                 allow_provider_switch=True, reason="Explicit fixture backend",
             )
             assert run["status"] == "succeeded"
@@ -721,7 +721,7 @@ def test_finding_validation_binds_one_original_reply_to_a_cpu_case(expected, fau
     monkeypatch.setattr(processes, "run", native)
     original = call("run", "review", "prepare-input", source, *scope, "--instance", instance,
                     "--directory", tmp_path / "original", "--max-prompt-bytes", 1000000)
-    review_run = call("workflow", "run-input", "demo", original["path"], "--input-digest", original["input_digest"])
+    review_run = call("workflow", "run-input", "demo", original["path"], "--mode", "text-only", "--input-digest", original["input_digest"])
     selector = {"instance": instance, "run_id": review_run["id"], "result_sha256": review_run["result_sha256"],
                 "response_span": [len(prefix.encode()), len((prefix + quote).encode())]}
     finding = save(tmp_path / "finding.json", selector)
@@ -748,11 +748,11 @@ def test_finding_validation_binds_one_original_reply_to_a_cpu_case(expected, fau
         prepared = call(*prepare_args, "--finding", finding)
         assert prepared["finding"] == target
         assert prepared["execution_authorized"] is False and prepared["instance"] == "root/inspect"
-    validation_args = ["workflow", "run-input", "demo", prepared["path"], "--model", "fixture-selected", "--input-digest"]
+    validation_args = ["workflow", "run-input", "demo", prepared["path"], "--mode", "text-only", "--model", "fixture-selected", "--input-digest"]
     if exercise_r1_controls:
         assert "explicitly selected digest" in call(*validation_args, "0" * 64, exit_code=2)
         assert len(calls) == 1 and len(agent_runs.runs(state, "demo")) == 1
-    admission = call("workflow", "check-input", "demo", prepared["path"], "--input-digest", prepared["input_digest"])
+    admission = call("workflow", "check-input", "demo", prepared["path"], "--mode", "text-only", "--input-digest", prepared["input_digest"])
     assert admission["role"] == "inspector" and admission["policy"]["mode"] == "text-only"
     validation_run = call(*validation_args, prepared["input_digest"])
     assert validation_run["binding"] == {"tool": "codex", "model": "fixture-selected"}
@@ -768,7 +768,7 @@ def test_finding_validation_binds_one_original_reply_to_a_cpu_case(expected, fau
         another_scope[3] = another["packet_sha256"]
         another_input = call("run", "review", "prepare-input", another["directory"], *another_scope, "--instance", instance,
                              "--directory", tmp_path / "another-original", "--max-prompt-bytes", 1000000)
-        another_run = call("workflow", "run-input", "demo", another_input["path"])
+        another_run = call("workflow", "run-input", "demo", another_input["path"], "--mode", "text-only")
         assert another_run["result_sha256"] == review_run["result_sha256"]
     assert calls == ["source-bound-advisory-review", "source-bound-finding-validation"] + (
         ["source-bound-finding-validation", "source-bound-advisory-review"] if exercise_r1_controls else [])

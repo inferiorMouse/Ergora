@@ -163,7 +163,7 @@ def test_workflow_leaf_cli_accepts_supported_modes(operation: str, mode: str) ->
     assert parsed.mode == mode
 
     default_parsed = command_parser.parse_args(["workflow", operation, "demo", "input-dir"])
-    assert default_parsed.mode == "text-only"
+    assert default_parsed.mode is None
 
 
 @pytest.mark.parametrize("operation", ("check-input", "run-input"))

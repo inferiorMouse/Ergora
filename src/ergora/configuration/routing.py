@@ -398,4 +398,8 @@ def resolve_leaf_binding(
         base["model"] = request.model
     if request.effort is not None:
         base = apply_tool_effort(base, request.effort)
+        minimum = leaf.get("invocation_minimum")
+        if (minimum and request.model is None and not request.use_project_bindings
+                and base.get("tool") == minimum.get("tool") and base.get("model") == minimum["model"]):
+            base["model"] = components.minimum_effort_model(minimum, request.effort)
     return base, source

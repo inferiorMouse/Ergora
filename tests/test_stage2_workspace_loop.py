@@ -193,7 +193,9 @@ def test_check_restricted_permissions_boundaries() -> None:
     assert _workspace.is_workspace_leaf({"permissions": shell_only}) is False
     assert _workspace.is_workspace_leaf({"permissions": {"read": ["workspace"], "write": ["workspace/sub"], "shell": True, "network": []}}) is False
     assert _workspace.is_workspace_leaf({"permissions": ws}) is True
-    assert backends.scoped_mode("workspace-task-mcp", external_artifacts={"a": {}}, repo_view=None) == "workspace-task-mcp"
+    adapter = backends.for_binding({"tool": "codex"})
+    assert backends.scoped_mode("workspace-task-mcp", adapter=adapter, path="root/write",
+                                required=True, check_available=lambda: None) == ("workspace-task-mcp", None)
 
 
 def _workspace_checkouts(tmp_path: Path) -> tuple[State, Path, Path, Path, str]:
@@ -271,8 +273,8 @@ def test_automatic_baseline_view_admission_and_dispatch_recheck(tmp_path: Path) 
         engine.start_run(state, raw_config=config, options=options)
     # An explicit baseline comes from the registered repository, independent of the writer.
     engine.start_run(state, raw_config={**config, "inputs": {"repo_view": {"commit": head}}}, options=options)
-    text = engine.start_run(state, raw_config={**config, "mode": "text-only"}, options=options)
-    assert "repo_view" not in text["initial_context"]
+    with pytest.raises(ValueError, match="root/diagnose.*requires native task-mcp"):
+        engine.start_run(state, raw_config={**config, "mode": "text-only"}, options=options)
 
     run = engine.start_run(state, raw_config={**config, "workspace_dir": str(linked)}, options=options)
     directory = _store.run_dir(state, run["run_id"])

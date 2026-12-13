@@ -371,7 +371,7 @@ def _terminal_review(base, monkeypatch, *, failed, owner=False, distill=False, e
     )
     program.chmod(0o700)
     monkeypatch.setenv("PATH", str(workspace) + os.pathsep + os.environ["PATH"])
-    config = {"project": "demo", "workflow": doc["id"], "goal": "Review the input", "budget": {"max_rounds": 2},
+    config = {"project": "demo", "workflow": doc["id"], "mode": "text-only", "goal": "Review the input", "budget": {"max_rounds": 2},
               "inputs": {"source_excerpts": [{"path": "input", "start_line": 1, "end_line": 1}]},
               "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "high"}}
     if not excerpts:
@@ -580,7 +580,7 @@ def test_distill_completed_benchmark_from_original_job_and_review(base, monkeypa
         grant["min_relative_improvement"] = .01
         grant["request"].update(executable_sha256=hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest(),
                                 isolation="isolated_env", trusted_host_command=True)
-    config = {"project": "demo", "workflow": "training-optimization", "goal": "Compare paired samples",
+    config = {"project": "demo", "workflow": "training-optimization", "mode": "text-only", "goal": "Compare paired samples",
               "auto_accept": True, "specialist_groups": ["parallel-memory"], "budget": {"max_rounds": 2},
               "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "max",
                           "allow_provider_switch": True, "backend_reason": "Offline benchmark fixture"},
@@ -814,7 +814,7 @@ def test_observer_verifies_hotspot_sibling_with_native_leaf_receipt(base, monkey
     doc["inputs"].append("request")
     root = imported(base, doc)
     _provider_review(monkeypatch, failed=failed)
-    config = {"project": "demo", "workflow": doc["id"], "goal": "Review the packet",
+    config = {"project": "demo", "workflow": doc["id"], "mode": "text-only", "goal": "Review the packet",
               "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "high"}}
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(review_packet=packet))
     ident = run["run_id"]
@@ -846,7 +846,7 @@ def test_mixed_backend_rerun_delivers_failure_only_to_matching_leaf(base, monkey
     projects.create(state, "demo", repo)
     doc = definition("mixed-review", [leaf("first", reviewer), {**leaf("second", reviewer), "depends_on": ["first"]}])
     imported(base, doc)
-    config = {"project": "demo", "workflow": doc["id"], "goal": "Review the input",
+    config = {"project": "demo", "workflow": doc["id"], "mode": "text-only", "goal": "Review the input",
               "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "high",
                           "allow_provider_switch": True, "backend_reason": "Independent review",
                           "node_overrides": {"root/second": {"backend": "claude-code", "model": "claude-opus-4-6"}}}}
@@ -888,7 +888,7 @@ def test_advice_yields_to_exact_compiled_prompt_limit(base, monkeypatch, upstrea
     doc = definition("prompt-capacity", nodes)
     imported(base, doc)
     _provider_review(monkeypatch, failed=False, response="evidence " * 256)
-    config = {"project": "demo", "workflow": doc["id"], "goal": "Review source. " * 100,
+    config = {"project": "demo", "workflow": doc["id"], "mode": "text-only", "goal": "Review source. " * 100,
               "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "high"}}
     baseline = engine.start_run(state, raw_config=config)
     assert baseline["status"] == "awaiting_acceptance"

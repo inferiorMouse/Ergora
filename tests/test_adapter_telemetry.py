@@ -88,7 +88,7 @@ def test_original_run_rechecks_adapter_claims_before_observer_count(tmp_path, mo
         return {"status": "succeeded", "returncode": 0}
 
     monkeypatch.setattr(processes, "run", finish)
-    run = runs.run_input(state, "demo", prepared)
+    run = runs.run_input(state, "demo", prepared, mode="text-only")
     assert run["status"] == "succeeded"
     attempt = run["id"]
     observed = runs.inspect_run(state, "demo", attempt)
@@ -262,7 +262,7 @@ def test_idle_clock_rejects_replayed_and_future_progress(tmp_path, monkeypatch):
 
 def test_admitted_missing_executable_has_failed_envelope(tmp_path):
     state, _, prepared = make_restricted_composition_prepared(tmp_path)()
-    run = runs.run_input(state, "demo", prepared, codex_bin=str(tmp_path / "absent"))
+    run = runs.run_input(state, "demo", prepared, mode="text-only", codex_bin=str(tmp_path / "absent"))
     assert run["status"] == "failed"
     observed = runs.inspect_run(state, "demo", run["id"])
     telemetry = observed["telemetry"]
