@@ -2364,7 +2364,8 @@ async def probe(configuration: dict, stderr: Path, *, stop_requested=None, remai
         if stopped():
             raise ValueError('Parent stopped before task MCP preflight')
         expected_tools = launch_tools(configuration)
-        limit = min(15, remaining()) if remaining is not None else 15
+        limit = min(30, remaining()) if remaining is not None else 30
+        read_timeout = max(1.0, min(20.0, float(limit)))
         with stderr.open("w", encoding="utf-8") as errors:
             with anyio.fail_after(limit):
                 async with anyio.create_task_group() as group:
@@ -2373,7 +2374,7 @@ async def probe(configuration: dict, stderr: Path, *, stop_requested=None, remai
                     names: list[str] = []
                     async with (
                         stdio_client(StdioServerParameters(**configuration), errlog=errors) as (reader, writer),
-                        ClientSession(reader, writer, read_timeout_seconds=5) as session,
+                        ClientSession(reader, writer, read_timeout_seconds=read_timeout) as session,
                     ):
                         stage = "initialize"
                         await session.initialize()

@@ -6790,6 +6790,9 @@ def test_git_objects_inventory_integrity_and_edge_hardening(scoped, tmp_path, mo
     os.link(alias_repo / "src" / "secret.txt", hl_grant / "linked_secret.txt")
     with pytest.raises(ValueError, match="hard link"):
         agy_mod._check_landlock_excludes_git_store((alias_repo.resolve(),), [hl_grant])
+    assert agy_mod._minimal_non_overlapping_roots(
+        (alias_repo.resolve() / "src", alias_repo.resolve(), alias_repo.resolve() / ".git"),
+    ) == [alias_repo.resolve()]
     if os.geteuid() != 0 and os.access(sys.prefix, os.W_OK):
         assert Path(sys.prefix).resolve() not in agy_mod._root_owned_os_roots()
 

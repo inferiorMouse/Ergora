@@ -891,6 +891,7 @@ def _walk_hardlink_inodes(
     target_devs: set[int],
     match_inodes: set[tuple[int, int]] | None = None,
     store_dir_inodes: set[tuple[int, int]] | None = None,
+    visited: set[tuple[int, int]] | None = None,
 ) -> set[tuple[int, int]]:
     found: set[tuple[int, int]] = set()
     try:
@@ -904,10 +905,14 @@ def _walk_hardlink_inodes(
                 raise ValueError("Landlock grant exposes a hard link to raw Git metadata or source repository directory")
             found.add(key)
         return found
-    visited: set[tuple[int, int]] = {(root_st.st_dev, root_st.st_ino)}
+    root_key = (root_st.st_dev, root_st.st_ino)
+    seen = visited if visited is not None else set()
+    if root_key in seen:
+        return found
+    seen.add(root_key)
     stack: list[Path] = [root]
     sets = (target_devs, match_inodes, store_dir_inodes)
-    walk = (visited, stack, found)
+    walk = (seen, stack, found)
     while stack:
         current = stack.pop()
         try:
@@ -922,6 +927,16 @@ def _walk_hardlink_inodes(
     return found
 
 
+def _minimal_non_overlapping_roots(dirs: tuple[Path, ...]) -> list[Path]:
+    ordered = sorted(dict.fromkeys(dirs), key=lambda item: (len(item.parts), str(item)))
+    minimal: list[Path] = []
+    for candidate in ordered:
+        if any(candidate == parent or candidate.is_relative_to(parent) for parent in minimal):
+            continue
+        minimal.append(candidate)
+    return minimal
+
+
 def _check_hardlink_overlap(
     store_dirs: tuple[Path, ...],
     resolved_grants: list[tuple[Path, bool]],
@@ -933,16 +948,22 @@ def _check_hardlink_overlap(
     if not store_devs:
         return
     grant_hardlinks: set[tuple[int, int]] = set()
+    grant_visited: set[tuple[int, int]] = set()
     for resolved, is_dir in resolved_grants:
         if is_dir and resolved in skip_hardlink_walk:
             continue
         grant_hardlinks.update(
-            _walk_hardlink_inodes(resolved, target_devs=store_devs, store_dir_inodes=store_inodes),
+            _walk_hardlink_inodes(
+                resolved, target_devs=store_devs, store_dir_inodes=store_inodes, visited=grant_visited,
+            ),
         )
     if not grant_hardlinks:
         return
-    for store in store_dirs:
-        _walk_hardlink_inodes(store, target_devs=store_devs, match_inodes=grant_hardlinks)
+    store_visited: set[tuple[int, int]] = set()
+    for store in _minimal_non_overlapping_roots(store_dirs):
+        _walk_hardlink_inodes(
+            store, target_devs=store_devs, match_inodes=grant_hardlinks, visited=store_visited,
+        )
 
 
 def _check_grant_inode_overlap(
