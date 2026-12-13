@@ -1554,6 +1554,12 @@ def _filter_external_grants_for_projection(
     return filtered
 
 
+def is_candidate_reviewer(run: dict, leaf: dict) -> bool:
+    """Loop reviewers must never fall back to a pre-edit view of the workspace."""
+    kind = (run.get("admission") or {}).get("coverage", {}).get("kind")
+    return kind in {"workspace-loop", "optimization-loop"} and leaf.get("role") == "reviewer"
+
+
 def _resolve_leaf_repo_view(
     directory: Path,
     run: dict,
@@ -1566,11 +1572,7 @@ def _resolve_leaf_repo_view(
         return None
     context = run["initial_context"]
     direct_ws_producers = _direct_workspace_producers(run, leaf)
-    is_workspace_loop = (run.get("admission") or {}).get("coverage", {}).get("kind") == "workspace-loop"
-    must_use_candidate_view = bool(direct_ws_producers) or (is_workspace_loop and leaf.get("role") == "reviewer")
-    if must_use_candidate_view or (workspace_artifacts and leaf.get("readonly_safe")):
-        # Never fall back to pre-edit initial repo_view once a workspace writer exists or for
-        # workspace-loop reviewers, even if readonly_safe is unset.
+    if direct_ws_producers or is_candidate_reviewer(run, leaf) or (workspace_artifacts and leaf.get("readonly_safe")):
         return (
             _workspace_artifact_repo_view(directory, leaf, workspace_artifacts, direct_ws_producers, verify=verify)
             if leaf.get("readonly_safe")

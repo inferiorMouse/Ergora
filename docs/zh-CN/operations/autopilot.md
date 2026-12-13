@@ -16,7 +16,7 @@ budget:
   wall_seconds: 1800
 ```
 
-`training-optimization`（`ergora-training-specialist-proposal@1.0.9`）是默认预设，用于并行瓶颈筛选。通过 `ergora workflow presets` 离线查看准确根版本与经校验的 `coverage`。内置分析、规划与监管叶默认绑定 `antigravity-cli`（`gemini-4-neon-xhigh`、`effort: "xhigh"`），执行叶（`ergora-optimization-executor`、`ergora-dev-implementer`）默认绑定 `codex`（`gpt-6.3-astra`、`reasoning_effort: "high"`、`sandbox: "current-container"`），`engineering-review` 默认采用 2× `gemini-4-neon-xhigh`（`architecture`、`code-quality`）+ 2× `codex` `gpt-6.3-astra` `xhigh`（`correctness`、`test-quality`）；在原生 Windows 或切换后端时，请在 `routing` 中显式指定目标后端、模型、满足下限的推理强度以及 `allow_provider_switch: true` 与 `backend_reason`。
+`training-optimization`（`ergora-training-specialist-proposal@1.0.10`）是默认预设，用于并行瓶颈筛选。通过 `ergora workflow presets` 离线查看准确根版本与经校验的 `coverage`。内置分析、规划与监管叶默认绑定 `antigravity-cli`（`gemini-4-neon-xhigh`、`effort: "xhigh"`），执行叶（`ergora-optimization-executor`、`ergora-dev-implementer`）默认绑定 `codex`（`gpt-6.3-astra`、`reasoning_effort: "high"`、`sandbox: "current-container"`），`engineering-review` 默认采用 2× `gemini-4-neon-xhigh`（`architecture`、`code-quality`）+ 2× `codex` `gpt-6.3-astra` `xhigh`（`correctness`、`test-quality`）；在原生 Windows 或切换后端时，请在 `routing` 中显式指定目标后端、模型、满足下限的推理强度以及 `allow_provider_switch: true` 与 `backend_reason`。
 
 如需针对已知瓶颈显式筛选领域子集，可配置顶层可选字段 `specialist_groups`（省略时默认运行全部 4 组），并可按需配合 `inputs.source_excerpts` 与 `inputs.carryover_blockers` 使用：
 
@@ -85,6 +85,10 @@ ergora workflow autopilot start review.json --leaf-skill root/correctness=ergora
 连续两轮改善不足 1% 且距目标超过 10%，或连续两轮因同一资源限制发生内存不足，会触发停滞判定。若已显式授权诊断，可在剩余预算内使用下一个普通轮次运行微基准，超时为 180–300 秒。诊断证明的物理界限必须适用于冻结约束下的所有候选。当设计与独立评审均佐证该界限时，状态与已验收的交接包将 `loop_stop_reason` 记为 `ceiling_reached`，并在 `decision_card` 中记录当前最优候选、物理瓶颈及可能放宽的约束。
 
 ## 冻结文件与仓库检查
+
+若只读叶节点需要查看来自 `--workspace-dir` 的基线或候选，请使用已注册的检出目录或其关联工作树。独立克隆即使指向同一提交，也无法通过该准入检查。显式指定 `inputs.repo_view` 时，初始视图来自已注册的仓库，下游评审仍需查看工作区候选。
+
+评估结果前请先查看 `workspace/ws-*.md` 的开头。若差异或日志被截断、读取失败或采集达到上限，这里会给出提示。达到上限后，额外遗漏的文件数量未知。
 
 自动驾驶先为任务文本、任务文件、源码摘录和需要写入提示词的证据预留内联空间，再按声明顺序处理 `inputs.context_files`。文件原始大小不超过 65,536 字节且内联总量不超过 262,144 字节时，完整文件保留在提示中。内联内容必须是有效的 UTF-8 且不含 NUL 字符，否则准入失败。超过单文件或累计额度的文件以字节流原样存入本次运行的制品目录，可包含任意字节。继承的读取授权覆盖该工作区路径的叶节点收到虚拟 URI 和摘要，原文件删除后仍能分页读取或查询原始字节。未显式指定的模式可解析为 `task-mcp`。若显式模式或后端不兼容，准入会指出受影响的叶节点。
 

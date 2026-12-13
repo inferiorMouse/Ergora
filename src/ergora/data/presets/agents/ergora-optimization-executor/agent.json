@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-optimization-executor",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Execute bounded, single-lever training optimization probes and code/config changes in a granted workspace with verified parity, tests, and raw telemetry logs.",
   "roles": [
     "implementer"
@@ -29,7 +29,7 @@
       "id": "ergora-optimization-executor-skill",
       "kind": "skill",
       "path": "skills/ergora-optimization-executor",
-      "digest": "c9a564267d977549ed8185aeb1f3e8ffb2b15b142c16b2282d3c22fc08ae4be3"
+      "digest": "81702494314ad36ef343d24cc2913ece85004fc8320bda7c8249b12009d1332c"
     }
   ],
   "invocation_minimum": {

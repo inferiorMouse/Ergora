@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -191,6 +193,99 @@ def test_check_restricted_permissions_boundaries() -> None:
     assert _workspace.is_workspace_leaf({"permissions": {"read": ["workspace"], "write": ["workspace/sub"], "shell": True, "network": []}}) is False
     assert _workspace.is_workspace_leaf({"permissions": ws}) is True
     assert backends.scoped_mode("workspace-task-mcp", external_artifacts={"a": {}}, repo_view=None) == "workspace-task-mcp"
+
+
+def _workspace_checkouts(tmp_path: Path) -> tuple[State, Path, Path, Path, str]:
+    state = State(tmp_path / "state")
+    repo, clone, linked = (tmp_path / name for name in ("repo", "clone", "linked"))
+    head = _init_git_repo(repo)
+    _register_project(state, repo)
+    subprocess.run(["git", "clone", "-q", str(repo), str(clone)], check=True)
+    subprocess.run(["git", "worktree", "add", "-q", "--detach", str(linked)], cwd=repo, check=True)
+    assert _workspace.git_head(clone) == head
+    return state, repo, clone, linked, head
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
+@pytest.mark.parametrize("workflow", ["dev-loop", "training-optimization-loop", "training-optimization-fork"])
+def test_candidate_view_admission_checks_common_repository(tmp_path: Path, workflow: str) -> None:
+    state, repo, clone, linked, head = _workspace_checkouts(tmp_path)
+
+    config = {"project": "demo", "workflow": workflow, "goal": "Test admission", "workspace_dir": str(clone)}
+    options = engine.StartOptions(auto_advance=False)
+    with pytest.raises(ValueError, match="same Git repository.*registered checkout or linked worktree"):
+        engine.start_run(state, raw_config=config, options=options)
+    with pytest.raises(ValueError, match="same Git repository"):
+        engine.start_run(state, raw_config={**config, "inputs": {"repo_view": {"commit": head}}}, options=options)
+    for workspace in (repo, linked):
+        run = engine.start_run(state, raw_config={**config, "workspace_dir": str(workspace)}, options=options)
+        assert run["initial_context"]["workspace_baseline_head"] == head
+        reviewer = next(leaf for leaf in run["leaves"] if leaf["role"] == "reviewer")
+        assert _agent_receipts.requires_candidate_repo_view(run, reviewer)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
+def test_custom_downstream_view_depends_on_workspace_read_grant(tmp_path: Path) -> None:
+    state, _, clone, _, _ = _workspace_checkouts(tmp_path)
+    workflow_definitions.install_preset(state, "dev-loop")
+    bundle = tmp_path / "workflow"
+    shutil.copytree(workflow_definitions._PRESETS / "workflows" / "ergora-dev-loop", bundle)
+    manifest = bundle / "workflow.json"
+    doc = json.loads(manifest.read_bytes())
+    doc["id"] = "custom-review"
+    config = {"project": "demo", "workflow": doc["id"], "goal": "Review", "workspace_dir": str(clone)}
+    options = engine.StartOptions(auto_advance=False)
+    manifest.write_text(json.dumps(doc), encoding="utf-8")
+    workflow_definitions.import_bundle(state, bundle)
+    with pytest.raises(ValueError, match="same Git repository"):
+        engine.start_run(state, raw_config=config, options=options)
+
+    doc["id"] = "artifact-only-review"
+    doc["nodes"][1]["permissions"]["read"].remove("workspace")
+    manifest.write_text(json.dumps(doc), encoding="utf-8")
+    workflow_definitions.import_bundle(state, bundle)
+    admitted = engine.start_run(state, raw_config={**config, "workflow": doc["id"]}, options=options)
+    assert "repo_view" not in admitted["initial_context"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
+def test_automatic_baseline_view_admission_and_dispatch_recheck(tmp_path: Path) -> None:
+    state, _, clone, linked, head = _workspace_checkouts(tmp_path)
+
+    # Isolate the pre-edit grant from any mandatory downstream reviewer.
+    workflow_definitions.install_preset(state, "troubleshoot-loop")
+    bundle = tmp_path / "workflow"
+    shutil.copytree(workflow_definitions._PRESETS / "workflows" / "ergora-troubleshoot-loop", bundle)
+    manifest = bundle / "workflow.json"
+    doc = json.loads(manifest.read_bytes())
+    doc["id"] = "diagnose-and-develop"
+    doc["resources"] = [item for item in doc["resources"] if item["kind"] == "instructions"]
+    doc["nodes"].pop()
+    del doc["outputs"]["result"]
+    manifest.write_text(json.dumps(doc), encoding="utf-8")
+    workflow_definitions.import_bundle(state, bundle)
+    config = {"project": "demo", "workflow": doc["id"], "goal": "Diagnose", "workspace_dir": str(clone)}
+    options = engine.StartOptions(auto_advance=False)
+    with pytest.raises(ValueError, match="same Git repository"):
+        engine.start_run(state, raw_config=config, options=options)
+    # An explicit baseline comes from the registered repository, independent of the writer.
+    engine.start_run(state, raw_config={**config, "inputs": {"repo_view": {"commit": head}}}, options=options)
+    text = engine.start_run(state, raw_config={**config, "mode": "text-only"}, options=options)
+    assert "repo_view" not in text["initial_context"]
+
+    run = engine.start_run(state, raw_config={**config, "workspace_dir": str(linked)}, options=options)
+    directory = _store.run_dir(state, run["run_id"])
+    leaf = next(item for item in run["leaves"] if item["path"] == "root/diagnose")
+    _, view = _store.leaf_read_grants(directory, run, leaf, verify=True)
+    assert view and view["repository"] == str(linked)
+    source = tmp_path / "diagnose.input"
+    workflow_definitions.prepare_input_from_manifest(directory / "manifest", leaf["path"], b"Diagnose", source, 65_536)
+    # Keep the admitted directory inode and commit unchanged, replacing only the Git metadata.
+    (linked / ".git").rename(tmp_path / "worktree-pointer")
+    (clone / ".git").rename(linked / ".git")
+    assert _workspace.git_head(linked) == head
+    with pytest.raises(ValueError, match="registered repository"):
+        runs.run_input(state, "demo", source, mode="task-mcp", repo_view=view)
 
 
 def test_training_optimization_loop_blocks_without_workspace_dir(tmp_path: Path) -> None:
@@ -526,6 +621,61 @@ def test_workspace_dir_requires_git_root_and_profile_export_round_trip(tmp_path:
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Sealed read-only artifact verification requires Linux")
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("case", ["exact", "file-limit", "walk-limit", "read-failure", "clipped"])
+def test_bounded_capture_reports_only_actual_losses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, fallback: bool,
+) -> None:
+    repo, directory = tmp_path / "repo", tmp_path / "run"
+    head = _init_git_repo(repo)
+    directory.mkdir()
+    run_id = "a" * 32
+    drop = _workspace.round_evidence_dir(directory, 1, run_id)
+    if fallback:
+        pin = _workspace.pinned_directory
+        monkeypatch.setattr(_workspace, "pinned_directory", lambda path: nullcontext(None) if path == drop else pin(path))
+    count = _workspace.MAX_EVIDENCE_FILES
+    for index in range(count):
+        (drop / f"{index:02d}.log").write_text("ok", encoding="utf-8")
+    if case == "file-limit":
+        (drop / "more").mkdir()
+        (drop / "more" / "extra.log").write_text("extra", encoding="utf-8")
+    elif case in {"exact", "walk-limit"}:
+        (drop / "group").mkdir()
+        (drop / "00.log").rename(drop / "group" / "00.log")
+        monkeypatch.setattr(_workspace, "_MAX_WALK_ENTRIES", count + int(case == "exact"))
+    elif case == "read-failure":
+        os.link(drop / "00.log", tmp_path / "hardlink")
+    elif case == "clipped":
+        (repo / "model.py").write_bytes(b"x" * (_workspace.MAX_DIFF_BYTES + 1))
+        (drop / "00.log").write_bytes(b"y" * (_workspace.MAX_SINGLE_EVIDENCE_BYTES + 1))
+    receipt, artifact = _workspace.capture_round_evidence(
+        directory, repo, _workspace.CaptureRequest(
+            round_num=1, instance="root/develop", agent_run_id=run_id, baseline_head=head,
+            round_start_head=head, evidence_drop_dir=drop,
+        ),
+    )
+    assert _workspace.load_verified_round_capture(
+        directory, instance="root/develop", agent_run_id=run_id, expected_round=1,
+    ) == (receipt, artifact)
+    assert len(receipt["captured_evidence_files"]) == count - int(case in {"read-failure", "walk-limit"})
+    assert receipt["evidence_collection_limit_reached"] is (case in {"file-limit", "walk-limit"})
+    assert receipt["evidence_read_failures"] == int(case == "read-failure")
+    assert receipt["diff_truncated"] is (case == "clipped")
+    assert receipt["truncated_evidence_files"] == int(case == "clipped")
+    markdown = (directory / "artifacts" / artifact["uri"]).read_text(encoding="utf-8")
+    summary = "\n".join(_workspace.render_workspace_receipt_lines(receipt))
+    for header in (markdown.split("## Workspace Receipt")[0], summary):
+        assert "Bounded Workspace Diff and Evidence" in header
+        assert ("Bounded capture" in header) == (case != "exact")
+        if case in {"file-limit", "walk-limit"}:
+            assert "omitted count unknown" in header
+        if case == "read-failure":
+            assert "1 read failure" in header
+        if case == "clipped":
+            assert "diff truncated" in header and "1 evidence file" in header
+
+
 def test_workspace_lock_blocks_cross_run_overlap_and_capture_hardening(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     head = _init_git_repo(repo)
@@ -1835,6 +1985,7 @@ def test_capture_round_evidence_full_8mib_budget_with_max_repo_skip_reason(
     receipt, artifact = _workspace.capture_round_evidence(run_dir, repo, req)
     assert receipt["workspace_repo_view_skipped"] == skip_msg
     assert artifact["size"] <= _workspace.MAX_WORKSPACE_ARTIFACT_BYTES
+    assert receipt["truncated_evidence_files"] == 2
 
 
 def test_portable_windows_repo_helper_guards_and_reparse_classification(
@@ -1916,6 +2067,7 @@ def test_write_exclusive_meta_fd_fsyncs_parent_before_unlink(
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Native extended wall grants and workspace-task-mcp require Linux")
+@pytest.mark.usefixtures("source_task_mcp")
 def test_r14_default_optimization_loop_native_dispatch_and_r13_envelope_and_interrupted_retry_head(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3020,7 +3172,7 @@ def test_codex_r3_admitted_membership_start_head_derived_index_exit_rollback_and
         "git_status_ok": True,
     }
     missing_md = "\n".join([
-        f"# Host-Verified Workspace Evidence (Round 1, root/develop, attempt {missing_id})",
+        f"# Bounded Workspace Diff and Evidence (Round 1, root/develop, attempt {missing_id})",
         "",
         "## Workspace Receipt (Host-Captured)",
         "```json",

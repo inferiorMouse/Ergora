@@ -402,11 +402,9 @@ def completed_node(run: dict, path: str) -> dict:
 
 
 def requires_candidate_repo_view(run: dict[str, Any], leaf: dict[str, Any]) -> bool:
-    """Return True when a required workspace-loop reviewer needs an intact read-only candidate repo/ snapshot."""
-    coverage_kind = (run.get("admission") or {}).get("coverage", {}).get("kind")
+    """Require an intact read-only candidate snapshot for mandatory loop reviewers."""
     return (
-        coverage_kind == "workspace-loop"
-        and leaf.get("role") == "reviewer"
+        _store.is_candidate_reviewer(run, leaf)
         and leaf.get("review_requirement") == "required"
         and "workspace" in (leaf.get("permissions") or {}).get("read", ())
     )
@@ -439,7 +437,7 @@ def verify_workspace_artifact_reads(
             )
     if require_repo_view and repo_view_granted is not True:
         raise ValueError(
-            "Workspace-loop reviewer approved without an available read-only candidate repo/ snapshot",
+            "Reviewer approved without an available read-only candidate repo/ snapshot",
         )
 
 

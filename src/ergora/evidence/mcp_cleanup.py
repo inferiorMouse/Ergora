@@ -1163,14 +1163,38 @@ def _strip_git_line_terminator(raw: bytes) -> str:
     return os.fsdecode(raw)
 
 
+def _git_common_dir(repository: Path) -> Path:
+    raw = run_bounded_git_rev_parse(repository, "--path-format=absolute", "--git-common-dir")
+    common = Path(_strip_git_line_terminator(raw))
+    if not common.is_absolute() or not common.is_dir():
+        raise ValueError("Invalid Git common directory")
+    return common.resolve(strict=True)
+
+
+def require_same_git_repository(candidate: object, registered: object) -> None:
+    """Match a registered checkout or a linked worktree by Git common directory."""
+    message = (
+        "workspace_dir must belong to the same Git repository as the project's registered repository "
+        "(registered checkout or linked worktree)."
+    )
+    if not isinstance(candidate, str) or not isinstance(registered, str):
+        raise ValueError(message)
+    if candidate == registered:
+        return
+    try:
+        workspace = _git_common_dir(Path(candidate).resolve(strict=True))
+        project = _git_common_dir(Path(registered).resolve(strict=True))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise ValueError(message) from error
+    if workspace != project:
+        raise ValueError(message)
+
+
 def resolve_git_store_dirs(repository: Path) -> tuple[Path, Path]:
     git_dir = Path(
         _strip_git_line_terminator(run_bounded_git_rev_parse(repository, "--path-format=absolute", "--git-dir"))
     ).resolve(strict=True)
-    common_dir = Path(
-        _strip_git_line_terminator(run_bounded_git_rev_parse(repository, "--path-format=absolute", "--git-common-dir"))
-    ).resolve(strict=True)
-    return git_dir, common_dir
+    return git_dir, _git_common_dir(repository)
 
 
 def verify_git_repo_store_grant(repo: dict) -> tuple[Path, Path | None]:

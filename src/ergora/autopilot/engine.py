@@ -20,6 +20,7 @@ import ergora.definitions.agents as agent_definitions
 import ergora.definitions.workflows as workflow_definitions
 from ergora.agents import graphs
 from ergora.autopilot import (
+    _agent_receipts,
     _checkpoints,
     _dispatch,
     _events,
@@ -55,6 +56,7 @@ from ergora.autopilot._types import (
     LeafRunner,
     StartOptions,
 )
+from ergora.evidence.mcp_cleanup import require_same_git_repository
 from ergora.improvement import lessons, rsi_policy
 from ergora.storage.assets import (
     canonical_json_bytes,
@@ -1087,6 +1089,9 @@ def _prepare_start_admission(
         admission["preset_leaf_projections"] = dict(admission_meta["preset_leaf_projections"])
     admission["resolved_timeouts"] = bound.resolved_timeouts
     _attach_workspace_admission(state, config, initial_context, admission)
+    repo_paths = _admit_repo_view_paths(
+        _admission_stub_run(config, effective_leaves, initial_context, admission=admission), repo_paths, project,
+    )
     if benchmark:
         admission["diagnostic_rounds"] = int("diagnostic" in config["loop"]["benchmark"])
     if bound.tool_bindings:
@@ -1142,22 +1147,28 @@ def _prepare_run_manifest(directory: Path, admitted: dict, config: dict, owner_r
     return checked
 
 
-def _pre_workspace_readonly_repo_paths(config: dict[str, Any], admitted: dict[str, Any]) -> list[str]:
-    leaves = admitted["leaves"]
-    ws_paths = {leaf["path"] for leaf in leaves if _workspace.workspace_authorized(config, leaf)}
-    if not ws_paths:
-        return []
-    ws_dependents = _workspace_dependent_paths(leaves, ws_paths)
-    routes_by_path = {route["path"]: route for route in admitted["admission"]["routes"]}
-    return [
-        leaf["path"]
-        for leaf in leaves
-        if leaf.get("readonly_safe")
-        and leaf["path"] not in ws_paths
-        and leaf["path"] not in ws_dependents
-        and "workspace" in leaf.get("permissions", {}).get("read", ())
-        and routes_by_path.get(leaf["path"], {}).get("mode") == "task-mcp"
-    ]
+def _admit_repo_view_paths(run: dict, repo_paths: list[str], project: dict) -> list[str]:
+    """Check workspace-derived grants before dispatch and return the initial view recipients."""
+    config, admission, leaves = run["config"], run["admission"], run["leaves"]
+    explicit = config["inputs"].get("repo_view")
+    initial = repo_paths if explicit else []
+    writers = {leaf["path"] for leaf in leaves if _workspace.workspace_authorized(config, leaf)}
+    if not writers:
+        return initial
+    downstream = _workspace_dependent_paths(leaves, writers)
+    readers = {route["path"] for route in admission["routes"] if route["mode"] == "task-mcp"} & set(repo_paths)
+    candidate = False
+    for leaf in leaves:
+        path = leaf["path"]
+        if path not in readers or not leaf["readonly_safe"]:
+            continue
+        if path in downstream or _agent_receipts.requires_candidate_repo_view(run, leaf):
+            candidate = True
+        elif not explicit and run["initial_context"].get("workspace_baseline_head"):
+            initial.append(path)
+    if candidate or (initial and not explicit):
+        require_same_git_repository(admission["workspace_dir"], project["repo"])
+    return initial
 
 
 def _publish_repo_view_grant(run_dir: Path, admitted: dict[str, Any], config: dict[str, Any], project: dict[str, Any]) -> None:
@@ -1167,7 +1178,7 @@ def _publish_repo_view_grant(run_dir: Path, admitted: dict[str, Any], config: di
     elif (
         (ws_dir := admitted["admission"].get("workspace_dir"))
         and (commit := context.get("workspace_baseline_head"))
-        and (paths := _pre_workspace_readonly_repo_paths(config, admitted))
+        and (paths := admitted["repo_paths"])
     ):
         repo, request = Path(ws_dir), {"commit": commit}
     else:

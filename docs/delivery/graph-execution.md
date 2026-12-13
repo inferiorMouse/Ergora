@@ -16,6 +16,12 @@ Final module verification for source tree `c7e6982fcc52e38e18525f4990ec2e4dd5705
 
 [Original finite-controller decision](https://github.com/inferiorMouse/Ergora/blob/c973f70a50f32ee579242a8a2d60895df9aad2e1/docs/architecture/decisions/0011-finite-training-cycle-controller-and-flock-veto.md)
 
+## Workspace views and bounded evidence
+
+Admission previously accepted a standalone clone at the registered commit. Four regression cases reproduced the mismatch before the fix. The host now checks the Git common directory for automatic baselines and downstream candidate views, then checks it again when binding the view. The [operator guide](../operations/autopilot.md#frozen-files-and-repository-inspection) explains the checkout requirement and capture notices.
+
+The Linux source checks passed 160 preset, governance and workspace cases, 67 architecture and projection cases and three Task MCP cases. They covered replacement of linked worktree metadata, artifact-only review, both evidence collectors, exact limits, clipping and unreadable files. Isolated Task MCP tests used the checkout fixture after an older installed schema rejected the current scope. Preset synchronization, Ruff and production Pyright passed. The external execution contract was checked in compiled prompts. Live cluster execution and trusted adoption remain unverified.
+
 ## Operator evidence and selective revision
 
 Two Linux source cases used an isolated Task MCP reader and local model CLI fixtures. One supplied a review packet with a diff above 320 KiB. The other supplied a single UTF-8 evidence file above 320 KiB. Paged reads reproduced the original bytes and handoff inspection verified their receipts. Text-only and mixed routes rejected the same inputs. Replacing the stored evidence blob invalidated readback.

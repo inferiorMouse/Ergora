@@ -456,6 +456,7 @@ def test_measurement_review_leaf_projects_factual_manifest(tmp_path: Path) -> No
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Workspace loop native task-mcp requires Linux")
+@pytest.mark.usefixtures("source_task_mcp")
 def test_dev_loop_review_leaf_strips_author_narrative_and_verifies_handoff(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1216,6 +1217,7 @@ def test_blind_mode_preserves_flow_map_dependency_verification(tmp_path: Path) -
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Workspace loop native task-mcp requires Linux")
+@pytest.mark.usefixtures("source_task_mcp")
 def test_dev_loop_multi_round_compacted_history_and_oversized_upstream_no_spill(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1680,6 +1682,7 @@ def test_workspace_capture_committed_rename_and_quoted_paths_fail_closed(tmp_pat
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Native host-check replay and blind handoff require Linux")
+@pytest.mark.usefixtures("source_task_mcp")
 def test_host_check_record_persist_round_isolation_and_blind_dependency_handoff(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2084,7 +2087,7 @@ def test_projection_policy_strictness_attempt_checks_supersession_and_structured
 
 
 def test_projection_round_binding_workspace_scope_validation_and_text_only_handoff(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest,
 ) -> None:
     """Cover late-check round binding, explicit manifest args, strict scope rules, live-workspace exclusions,
     evidence_ref validation/resilience, and text-only handoff reconstruction with workspace + sibling producers.
@@ -2359,6 +2362,7 @@ def test_projection_round_binding_workspace_scope_validation_and_text_only_hando
         ], "\n"
 
     if sys.platform == "linux":
+        request.getfixturevalue("source_task_mcp")
         monkeypatch.setattr(AntigravityBackend, "command", stub_ws_sibling_cmd)
         done = engine.start_run(
             state,
@@ -5124,6 +5128,7 @@ def test_training_optimization_fork_preset_three_layer_isolation_and_fail_closed
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Workspace loop native task-mcp requires Linux")
+@pytest.mark.usefixtures("source_task_mcp")
 def test_training_optimization_fork_native_e2e_three_layer_isolation_and_handoff(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

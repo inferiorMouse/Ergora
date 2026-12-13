@@ -18,6 +18,12 @@ Be concise: report only blocking defects, unsupported claims, missing checks, an
 - **Host memory.** Beyond GPU VRAM, plan (in `proposal-readiness`) or require executed (in `measured-adoption`) process-set PSS/shared-page + cgroup accounting (summing rank RSS double-counts shared pages). Report `UNKNOWN` with reason if unavailable; never substitute zero or expose private host paths.
 - **Attribution.** Separate kernel, wrapper, bundle, and whole-step claims; require planned (in `proposal-readiness`) or executed (in `measured-adoption`) ablation at the granularity of each claimed gain and zero-legacy deletion of defeated paths or stacked guards. For `falsified_constraints`, verify card reference, original prediction, counterexample, and scope.
 
+## External cluster review
+
+Reject unpinned, dirty, mismatched or incomplete remote claims. Verify a clean local workspace and the immutable local Git commit or complete base-plus-patch artifact and SHA-256 from `$ERGORA_ROUND_EVIDENCE_DIR` against the executed candidate. Check the frozen workload, configuration, comparator and measurement window against the original job or operation ID, terminal status through teardown, matched measurements, numerical parity, independent telemetry and resource-release references.
+
+In V1, exploratory external evidence is supplementary. External qualification requires explicit `inputs.extra.review_stage: measured-adoption`. Return `request-changes` for adoption without trusted runner and quality readback or acceptance authority. Checksums and operator attestations cannot replace those gates.
+
 ## Return the verdict
 
 Zero supporting material fails closed. Operator-attested evidence stays `operator_attestation`. In `measured-adoption`, approval requires original candidate identity, a candidate-matched successful terminal receipt (never approve a run that fails during finalization or teardown after emitting samples), trusted Runner and quality receipts, matching provenance, and decision authority; return `request-changes` for missing or non-terminal candidate receipts at this stage, unmet gates, unverified provenance, incomplete matched-window/rank/variance checks, or a kernel-only whole-step claim. In `proposal-readiness`, do not reject solely for absent post-execution measurements.
