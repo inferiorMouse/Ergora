@@ -77,6 +77,7 @@
       "tests/test_rsi_policy.py",
       "tests/test_round_offload.py",
       "tests/test_checkpoint_rollback.py",
+      "tests/test_mode_b_hardening.py",
       "tests/test_autopilot_handoff.py"
     ],
     [

@@ -64,7 +64,7 @@ def _reject_path_collisions(rel_paths: Iterable[str]) -> None:
 
 
 
-def _line_break_count(chunk: bytes, next_byte: bytes = b"") -> int:
+def line_break_count(chunk: bytes, next_byte: bytes = b"") -> int:
     breaks = chunk.count(b"\n") + chunk.count(b"\r") - chunk.count(b"\r\n")
     if next_byte == b"\n" and chunk.endswith(b"\r"):
         breaks -= 1
@@ -102,7 +102,7 @@ class _LineIndex:
         block_start = block_idx * _PAGE_BYTES
         local = byte_offset - block_start
         block = read_block(block_start, min(block_start + _PAGE_BYTES, self.size))
-        return 1 + self.line_offsets[block_idx] + _line_break_count(block[:local], block[local:local + 1])
+        return 1 + self.line_offsets[block_idx] + line_break_count(block[:local], block[local:local + 1])
 
 
 class _LineIndexBuilder:
@@ -119,7 +119,7 @@ class _LineIndexBuilder:
             self.line_offsets[-1] -= 1
         if self._max_entries is not None and len(self.line_offsets) >= self._max_entries:
             raise ValueError("Task MCP line index exceeds memory bound")
-        self.line_offsets.append(self.line_offsets[-1] + _line_break_count(block))
+        self.line_offsets.append(self.line_offsets[-1] + line_break_count(block))
         self.prev_cr = block.endswith(b"\r")
         self.ends_with_break = block.endswith((b"\n", b"\r"))
 

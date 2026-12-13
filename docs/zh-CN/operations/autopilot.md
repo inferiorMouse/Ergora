@@ -16,7 +16,7 @@ budget:
   wall_seconds: 1800
 ```
 
-`training-optimization`（`ergora-training-specialist-proposal@1.0.11`）是默认预设，用于并行瓶颈筛选。通过 `ergora workflow presets` 离线查看准确根版本与经校验的 `coverage`。内置分析、规划与监管叶默认绑定 `antigravity-cli`（`gemini-4-neon-xhigh`、`effort: "xhigh"`），执行叶（`ergora-optimization-executor`、`ergora-dev-implementer`）默认绑定 `codex`（`gpt-6.3-astra`、`reasoning_effort: "high"`、`sandbox: "current-container"`），`engineering-review` 默认采用 2× `gemini-4-neon-xhigh`（`architecture`、`code-quality`）+ 2× `codex` `gpt-6.3-astra` `xhigh`（`correctness`、`test-quality`）；在原生 Windows 或切换后端时，请在 `routing` 中显式指定目标后端、模型、满足下限的推理强度以及 `allow_provider_switch: true` 与 `backend_reason`。
+`training-optimization`（`ergora-training-specialist-proposal@1.0.12`）是默认预设，用于并行瓶颈筛选。通过 `ergora workflow presets` 离线查看准确根版本与经校验的 `coverage`。内置分析、规划与监管叶默认绑定 `antigravity-cli`（`gemini-4-neon-xhigh`、`effort: "xhigh"`），执行叶（`ergora-optimization-executor`、`ergora-dev-implementer`）默认绑定 `codex`（`gpt-6.3-astra`、`reasoning_effort: "high"`、`sandbox: "current-container"`），`engineering-review` 默认采用 2× `gemini-4-neon-xhigh`（`architecture`、`code-quality`）+ 2× `codex` `gpt-6.3-astra` `xhigh`（`correctness`、`test-quality`）；在原生 Windows 或切换后端时，请在 `routing` 中显式指定目标后端、模型、满足下限的推理强度以及 `allow_provider_switch: true` 与 `backend_reason`。
 
 如需针对已知瓶颈显式筛选领域子集，可配置顶层可选字段 `specialist_groups`（省略时默认运行全部 4 组），并可按需配合 `inputs.source_excerpts` 与 `inputs.carryover_blockers` 使用：
 
@@ -88,7 +88,9 @@ ergora workflow autopilot start review.json --leaf-skill root/correctness=ergora
 
 若只读叶节点需要查看来自 `--workspace-dir` 的基线或候选，请使用已注册的检出目录或其关联工作树。独立克隆即使指向同一提交，也无法通过该准入检查。显式指定 `inputs.repo_view` 时，初始视图来自已注册的仓库，下游评审仍需查看工作区候选。
 
-评估结果前请先查看 `workspace/ws-*.md` 的开头。若差异或日志被截断、读取失败或采集达到上限，这里会给出提示。达到上限后，额外遗漏的文件数量未知。
+在 `training-optimization-loop` 中，显式指定的初始视图必须与工作区基线一致。后续规划节点通过 `repo/` 读取保留提交，另行读取上轮试验证据。若收益已核验但尚未达标，审查者可保留收益并请求继续迭代。已拒绝的提交保存在 `refs/ergora/abandoned/<run_id>/r<n>`。若工作树不干净、分支或提交意外变化，运行会暂停以便核对。结束运行前请检查 `working_incumbent_head`。
+
+评估结果前请先查看 `workspace/ws-*.md` 的开头。章节索引给出从 1 开始的行号范围，便于按需读取。若差异或日志被截断、读取失败或采集达到上限，这里会给出提示。达到上限后，额外遗漏的文件数量未知。
 
 自动驾驶先为任务文本、任务文件、源码摘录和需要写入提示词的证据预留内联空间，再按声明顺序处理 `inputs.context_files`。文件原始大小不超过 65,536 字节且内联总量不超过 262,144 字节时，完整文件保留在提示中。内联内容必须是有效的 UTF-8 且不含 NUL 字符，否则准入失败。超过单文件或累计额度的文件以字节流原样存入本次运行的制品目录，可包含任意字节。继承的读取授权覆盖该工作区路径的叶节点收到虚拟 URI 和摘要，原文件删除后仍能分页读取或查询原始字节。未显式指定的模式可解析为 `task-mcp`。若显式模式或后端不兼容，准入会指出受影响的叶节点。
 

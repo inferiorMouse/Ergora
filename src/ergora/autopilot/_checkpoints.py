@@ -190,6 +190,9 @@ def _acceptance_leaf_entry(
     }
     synthetic = _store.live_runner_outcome(ctx, run, path) if node.get("status") == "completed" else None
     if synthetic is not None:
+        if _store.is_optimization_loop(run):
+            payload = _agent_receipts.trial_payload({"artifacts": {"response": synthetic.response_excerpt}})
+            row.update(_agent_receipts.trial_fields(path, payload))
         return {**row, "summary": synthetic.summary, "verdict": synthetic.verdict}, None, True
     if isinstance(preverified, dict):
         leaf_cache = preverified.get("leaf_receipts")
@@ -204,6 +207,7 @@ def _acceptance_leaf_entry(
                 err_row = {**row, "status": "unverified", "verdict": None,
                            "summary": f"Original receipt verification failed for {path}: {cached_err}"}
                 return err_row, None, False
+            row.update({k: cached_receipt[k] for k in ("trial", "advisory_observations") if k in cached_receipt})
             eff = (cached_receipt.get("backend"), cached_receipt.get("model"))
             return {**row, "summary": cached_receipt["summary"], "verdict": cached_receipt["verdict"]}, eff, False
     try:
@@ -212,6 +216,7 @@ def _acceptance_leaf_entry(
         err_row = {**row, "status": "unverified", "verdict": None,
                    "summary": f"Original receipt verification failed for {path}: {error}"}
         return err_row, None, False
+    row.update({k: receipt[k] for k in ("trial", "advisory_observations") if k in receipt})
     eff = (receipt.get("backend"), receipt.get("model"))
     return {**row, "summary": receipt["summary"], "verdict": receipt["verdict"]}, eff, False
 
@@ -726,6 +731,7 @@ def build_acceptance_report(
         "review_provenance": review_provenance,
         "leaf_results": leaf_rows,
     }
+    report.update(incumbent_fields(run))
     if retained := _retained_rejections(run, leaves, review_verdicts):
         report["retained_rejections"] = retained
     if (acc_report := _verify_acceptance_command_report(ctx, run, leaves, preverified_captures=preverified_captures)) is not None:
@@ -813,7 +819,7 @@ def _archive_round(run: dict, *, revised_node: str | None = None, partial: bool 
         and run["loop_feedback"].get("round") == run["round"]
     ):
         entry["loop_feedback"] = run["loop_feedback"]
-    for field in ("benchmark_sha256", "artifact_handles"):
+    for field in ("benchmark_sha256", "artifact_handles", "settlement"):
         if field in run:
             entry[field] = run.pop(field)
     if run.get("advisory_blocker_handoffs"):
@@ -1105,12 +1111,119 @@ def _reviewer_rejection_notes(
     return _clip_feedback_text(separator.join(entries), _MAX_TOTAL_REVIEWER_FEEDBACK_CHARS)
 
 
+def record_reconciliation(ctx: ExecContext, run: dict, path: str, reason: str, status: str | None = None) -> None:
+    node = run["node_states"][path]
+    run["status"] = "needs_reconciliation"
+    run["stop_reason"] = reason
+    run["reconciliation"] = {
+        "recorded_at": now(), "node": path, "agent_run_id": node.get("last_run_id"),
+        "input_digest": node.get("last_input_digest"), "observed_status": status or node["status"], "reason": reason,
+    }
+    _events.append_event(ctx.run_dir, "reconciliation_required", run["reconciliation"], on_event=ctx.on_event)
+
+
+def _settle_trial(ctx: ExecContext, run: dict, report: dict, captures: dict | None) -> str | None:
+    """Bind a verified trial to its entering incumbent before advancing or closing the loop."""
+    writer = next(leaf for leaf in run["leaves"] if leaf["path"] == "root/execute")
+    verified, error = _resolve_verified_workspace_capture(ctx, run, writer, captures)
+    if not verified:
+        raise ValueError(error or "Missing verified experiment capture")
+    receipt, artifact = verified
+    incumbent = run.get("working_incumbent_head")
+    candidate = receipt.get("round_end_head")
+    entering, _ = _store.incumbent_at(run, run["round"])
+    if (not incumbent or incumbent != entering or not candidate or receipt["round_start_head"] != incumbent
+            or not _workspace.verified_clean(receipt)):
+        raise ValueError("Unverified, dirty or mismatched experiment workspace")
+    rows = {row["node"]: row for row in report["leaf_results"]}
+    review = rows["root/review"]
+    trial = review.get("trial", {})
+    requested = trial.get("candidate_disposition")
+    valid = (
+        requested in ("advance_incumbent", "discard_to_incumbent", "diagnostic_only")
+        and trial.get("measured_candidate") == candidate and trial.get("comparator_commit") == incumbent
+        and review["verdict"] in ("approve", "request-changes") and not _receipt_failure(report)
+        and (requested != "diagnostic_only" or candidate == incumbent)
+    )
+    acceptance = report.get("acceptance_command")
+    advance = (
+        valid and requested == "advance_incumbent" and receipt.get("workspace_repo_view")
+        and (acceptance is None or acceptance["passed"] is True)
+    )
+    disposition = "advance_incumbent" if advance else (
+        "diagnostic_only" if valid and requested == "diagnostic_only" else "discard_to_incumbent"
+    )
+    settlement = {
+        "round": run["round"], "candidate_disposition": disposition, "measured_candidate": candidate,
+        "comparator_commit": incumbent, "verdict": review["verdict"], "artifact_sha256": artifact["sha256"],
+        "review_sha256": review["output_sha256"], "review_summary": review["summary"][:512],
+        "measured_delta_summary": trial["measured_delta_summary"] if valid else "",
+        "falsified_constraints": trial["falsified_constraints"] if valid else [],
+        "advisory_observations": rows["root/execute"].get("advisory_observations", []),
+    }
+    context = run["initial_context"]
+    workspace = Path(run["config"]["workspace_dir"])
+    intent_id = None
+    if candidate != incumbent and not advance:
+        intent_id = canonical_sha256({"run": run["run_id"], "discard": run["round"]})[:16]
+        result = _workspace.rollback_workspace_to_commit(workspace, _workspace.WorkspaceRollbackRequest(
+            run_id=run["run_id"], from_round=run["round"], decision_id=intent_id, intent_dir=ctx.run_dir,
+            target_head=incumbent, expected_identity=context["workspace_identity"], expected_abandoned_head=candidate,
+            expected_branch=context["workspace_branch"],
+        ))
+        settlement["abandoned_ref"] = result.abandoned_ref
+    else:
+        with _workspace.workspace_lock(workspace):
+            _workspace.verify_trial_workspace(workspace, context, candidate)
+        if advance:
+            run["working_incumbent_head"] = candidate
+            run["working_incumbent_view"] = receipt["workspace_repo_view"]
+    settlement["working_incumbent_head"] = run["working_incumbent_head"]
+    settlement["working_incumbent_view"] = run["working_incumbent_view"]
+    run["settlement"] = settlement
+    report.update(incumbent_fields(run))
+    return intent_id
+
+
+def incumbent_fields(run: dict) -> dict:
+    if "settlement" not in run:
+        return {}
+    return {"working_incumbent_head": run["working_incumbent_head"],
+            "candidate_disposition": run["settlement"]["candidate_disposition"]}
+
+
+def verify_settled_incumbent(run: dict, report: dict) -> None:
+    if not _store.is_optimization_loop(run):
+        return
+    settlement = run.get("settlement") or {}
+    entering, _ = _store.incumbent_at(run, run["round"])
+    candidate = run["node_states"]["root/execute"]["workspace_receipt"]["round_end_head"]
+    advanced = settlement.get("candidate_disposition") == "advance_incumbent"
+    incumbent = candidate if advanced else entering
+    if (not incumbent or settlement.get("comparator_commit") != entering
+            or settlement.get("working_incumbent_view") != run.get("working_incumbent_view")
+            or (advanced and (run.get("working_incumbent_view") or {}).get("commit") != candidate)
+            or settlement.get("measured_candidate") != candidate
+            or run.get("working_incumbent_head") != incumbent or settlement.get("working_incumbent_head") != incumbent
+            or any(report.get(k) != v for k, v in incumbent_fields(run).items())):
+        raise ValueError("Acceptance differs from settled working incumbent")
+
+
+def _save_settled(ctx: ExecContext, run: dict, intent_id: str | None) -> dict:
+    persisted = _store.save_run_state(ctx.run_dir, run)
+    if intent_id is not None:
+        _workspace.clear_rollback_intent(ctx.run_dir, intent_id)
+    return persisted
+
+
 def _can_auto_accept(
     run: dict[str, Any],
     leaves: Sequence[dict[str, Any]],
     report: dict[str, Any],
     evidence_trust: dict[str, Any] | None,
 ) -> bool:
+    if _store.is_optimization_loop(run) and report.get("candidate_disposition") != "advance_incumbent":
+        return False
     acc = report.get("acceptance_command")
     if isinstance(acc, dict) and not acc.get("passed"):
         return False
@@ -1149,12 +1262,19 @@ def finish_round_or_loop(
             {"continue", "target", "max_rounds", "ceiling_reached", "recurring_stall"}):
         detail = run["loop_feedback"].get("review_error")
         return _end_failed_round(ctx, run, f"{decision}: {detail}" if detail else decision)
+    intent_id = None
+    if _store.is_optimization_loop(run):
+        try:
+            intent_id = _settle_trial(ctx, run, report, preverified_captures)
+        except (OSError, ValueError) as error:
+            record_reconciliation(ctx, run, "root/execute", str(error))
+            return _store.save_run_state(ctx.run_dir, run)
     metric_loop = "feedback_node" in run["config"].get("loop", {})
     review_only_no_producer = not metric_loop and bool(rejected) and not _has_revision_producer(run, leaves)
     if decision == "continue" and not report.get("retained_rejections") and not review_only_no_producer:
         notes = carried if metric_loop else _reviewer_rejection_notes(ctx, run, leaves, report, rejected)
         details = begin_next_round(run, source="loop-feedback" if metric_loop else "independent-reviewer", note=notes)
-        persisted = _store.save_run_state(ctx.run_dir, run)
+        persisted = _save_settled(ctx, run, intent_id)
         _events.append_event(ctx.run_dir, "round_started", details, on_event=ctx.on_event)
         return persisted
     final_gate = run["checkpoints"].get(profiles.FINAL_ACCEPT_GATE, {"mode": "human", "when": "after"})
@@ -1165,12 +1285,13 @@ def finish_round_or_loop(
     if (final_gate["mode"] == "human" or rejected or not _can_auto_accept(run, leaves, report, evidence_trust)
             or adoption_blocked or decision in ("max_rounds", "recurring_stall")):
         _pause_final_acceptance(ctx, run, report, rejected=bool(rejected), evidence_trust=evidence_trust)
-        return _store.save_run_state(ctx.run_dir, run)
-    run["status"] = "completed"
-    run["pending_decision"] = None
-    run["finished_at"] = now()
-    persisted = _store.save_run_state(ctx.run_dir, run)
-    _events.append_event(ctx.run_dir, "run_completed", {"round": run["round"], "auto_accepted": True}, on_event=ctx.on_event)
+    else:
+        run["status"] = "completed"
+        run["pending_decision"] = None
+        run["finished_at"] = now()
+    persisted = _save_settled(ctx, run, intent_id)
+    if run["status"] == "completed":
+        _events.append_event(ctx.run_dir, "run_completed", {"round": run["round"], "auto_accepted": True}, on_event=ctx.on_event)
     return persisted
 
 
@@ -1236,7 +1357,7 @@ def _snapshot_has_rollback_head(
     latest = [receipt for c_round, receipt in completed if c_round == max_round]
     return all(
         receipt is not None
-        and receipt.get("git_status_ok") is True
+        and _workspace.verified_clean(receipt)
         and isinstance(receipt.get("round_end_head"), str)
         and bool(_workspace._HEX_HASH_RE.fullmatch(receipt["round_end_head"]))
         for receipt in latest
@@ -1358,6 +1479,7 @@ def _pause_final_acceptance(
         "role": "operator",
         "summary": reason,
         "all_reviews_approved": report["all_reviews_approved"],
+        **incumbent_fields(run),
         "expires_at": expires_iso,
         "expires_at_epoch": expires_epoch,
         "options": options,
@@ -1379,6 +1501,7 @@ def _pause_final_acceptance(
             "round": run["round"],
             "decision_id": decision_id,
             "all_reviews_approved": report["all_reviews_approved"],
+            **incumbent_fields(run),
             "options": options,
             "summary": reason,
         },
@@ -1802,6 +1925,7 @@ def apply_final_decision(
             raise ValueError(failure)
         if evidence_trust is not None and not report["all_reviews_approved"]:
             raise ValueError("Cannot approve measured-adoption acceptance without independent reviewer approval")
+        verify_settled_incumbent(run, report)
         run["acceptance_report"] = report
         run["status"] = "completed"
         run["acceptance_note"] = note
@@ -2049,6 +2173,7 @@ class _VerifiedRollbackCapture:
 @dataclass(frozen=True)
 class _VerifiedRollbackTarget:
     target_head: str
+    view: dict | None
     workspace_identity: dict[str, Any]
 
 
@@ -2185,12 +2310,15 @@ def _resolve_verified_rollback_target(
     max_round = max(item.completed_round for item in verified_captures)
     final_group = [item for item in verified_captures if item.completed_round == max_round]
     final_capture = _select_final_same_round_capture(ctx, run, final_group, max_round)
-    if final_capture.receipt.get("git_status_ok") is not True:
+    if not _workspace.verified_clean(final_capture.receipt):
         raise ValueError(f"Round {to_round} capture does not have a verified git status receipt")
     target_head = final_capture.receipt.get("round_end_head")
     if not isinstance(target_head, str) or not _workspace._HEX_HASH_RE.fullmatch(target_head):
         raise ValueError(f"Round {to_round} capture has missing or invalid verified round_end_head: {target_head!r}")
-    return _VerifiedRollbackTarget(target_head=target_head, workspace_identity=final_capture.workspace_identity)
+    view = final_capture.receipt.get("workspace_repo_view")
+    if _store.is_optimization_loop(run) and not view:
+        raise ValueError("Missing verified rollback incumbent snapshot")
+    return _VerifiedRollbackTarget(target_head=target_head, view=view, workspace_identity=final_capture.workspace_identity)
 
 
 def _format_rollback_feedback_note(record: dict[str, Any]) -> str:
@@ -2246,6 +2374,7 @@ def _apply_rollback(
                 from_round=from_round,
                 decision_id=str(pending["decision_id"]),
                 expected_identity=verified_target.workspace_identity,
+                expected_branch=run["initial_context"].get("workspace_branch"),
                 to_round=to_round,
                 intent_dir=ctx.run_dir,
             ),
@@ -2253,6 +2382,9 @@ def _apply_rollback(
     except BlockingIOError as error:
         raise AutopilotConflictError(str(error)) from error
     _archive_round(run, partial=pending["kind"] != "final_acceptance")
+    if _store.is_optimization_loop(run):
+        run["working_incumbent_head"] = git_result.target_head
+        run["working_incumbent_view"] = verified_target.view
     new_round = from_round + 1
     run["round"] = new_round
     run["cursor"] = 0

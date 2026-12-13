@@ -45,6 +45,8 @@ VALID_EFFORTS = frozenset({
 DEFAULT_WALL_SECONDS = 1800
 MAX_WALL_SECONDS = 86_400
 DEFAULT_INACTIVITY_TIMEOUT_SECONDS = 1200
+OPTIMIZATION_LEAF_TIMEOUT_SECONDS = 7_200
+_OPTIMIZATION_READER_TIMEOUT_SECONDS = 4_200
 REVIEW_DEFAULT_WALL_SECONDS = 3600
 SPECIALIST_DEFAULT_WALL_SECONDS = 3600
 DEFAULT_MAX_CONCURRENCY = 2
@@ -316,9 +318,10 @@ def _workflow_defaults(kind: str) -> dict[str, int | None]:
                 "leaf_timeout_seconds": REVIEW_DEFAULT_WALL_SECONDS,
                 "inactivity_timeout_seconds": DEFAULT_INACTIVITY_TIMEOUT_SECONDS}
     if kind == "optimization-loop":
-        return {"wall_seconds": 14_400, "max_rounds": 12,
-                "leaf_timeout_seconds": 4200,
-                "inactivity_timeout_seconds": DEFAULT_INACTIVITY_TIMEOUT_SECONDS}
+        return {"wall_seconds": 28_800, "max_rounds": 12,
+                "leaf_timeout_seconds": OPTIMIZATION_LEAF_TIMEOUT_SECONDS, "inactivity_timeout_seconds": 1_800}
+    if kind == "historical-optimization-loop":
+        return {"leaf_timeout_seconds": 4_200, "inactivity_timeout_seconds": 1_200}
     if kind == "workspace-loop":
         return {"wall_seconds": 7_200, "max_rounds": 6,
                 "leaf_timeout_seconds": 2400,
@@ -542,6 +545,8 @@ def _resolve_leaf_timeouts(config: dict, path: str, template_kinds: dict[str, st
     source = f"workflow_defaults[{template!r}]" if template else "global_defaults"
     kind = template_kinds[template] if template is not None else "default"
     defaults = _timeout_selections(_workflow_defaults(kind), source)
+    if kind == "optimization-loop" and path.rsplit("/", 1)[-1] in {"review", "plan", "propose"}:
+        defaults["leaf_timeout_seconds"]["value"] = _OPTIMIZATION_READER_TIMEOUT_SECONDS
     explicit = _timeout_selections(declared_budget(config["budget"]), "budget")
     overrides = config["routing"].get("node_overrides", {})
     node_fields = {}
@@ -561,7 +566,7 @@ _HISTORICAL_TIMEOUT_ROOT_KINDS: dict[tuple[str, str, str], str] = {
         "ergora-training-optimization-loop",
         "1.0.0",
         "8292ef1db7bb4a3272276b7950a92a6fcbde851a759d4bf61e32bb845300d23a",
-    ): "optimization-loop",
+    ): "historical-optimization-loop",
 }
 
 

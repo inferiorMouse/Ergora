@@ -127,7 +127,7 @@ def requires_mcp_receipt(run: dict, leaf: dict) -> bool:
             or requires_candidate_repo_view(run, leaf))
 
 
-_MAX_WORKFLOW_DEFAULT_LEAF_TIMEOUT = 4200
+_MAX_WORKFLOW_DEFAULT_LEAF_TIMEOUT = profiles.OPTIMIZATION_LEAF_TIMEOUT_SECONDS
 
 
 def _leaf_extended_default_timeout(
@@ -410,6 +410,43 @@ def requires_candidate_repo_view(run: dict[str, Any], leaf: dict[str, Any]) -> b
     )
 
 
+def trial_payload(document: dict) -> dict:
+    """Only compact, unambiguous JSON can carry host-actionable experiment claims."""
+    text = response_text(document)
+    try:
+        if text and len(text.encode()) <= 32_768:
+            payload = parse_json(text, "Experiment response", bounded=True, finite=True)
+            if isinstance(payload, dict):
+                # Reject escaped lone surrogates before copying any strings into durable state.
+                json.dumps(payload, ensure_ascii=False).encode()
+                return payload
+    except (ValueError, RecursionError):
+        return {}
+    return {}
+
+
+def trial_fields(path: str, payload: dict) -> dict:
+    if path == "root/execute":
+        observations = payload.get("advisory_observations")
+        if isinstance(observations, list):
+            return {"advisory_observations": [v[:256] for v in observations[:2] if isinstance(v, str)]}
+        return {}
+    if path != "root/review" or not payload:
+        return {}
+    constraints = payload.get("falsified_constraints", [])
+    delta = payload.get("measured_delta_summary", "")
+    if not isinstance(constraints, list) or not isinstance(delta, str) or len(delta) > 512:
+        return {}
+    if any(not isinstance(c, str | dict) or len(json.dumps(c, ensure_ascii=False).encode()) > 1024 for c in constraints):
+        return {}
+    return {"trial": {
+        "candidate_disposition": payload.get("candidate_disposition"),
+        "measured_candidate": payload.get("measured_candidate"),
+        "comparator_commit": payload.get("comparator_commit"),
+        "measured_delta_summary": delta, "falsified_constraints": constraints,
+    }}
+
+
 def verify_workspace_artifact_reads(
     verified_mcp: dict[str, Any] | None,
     workspace_artifacts: list[dict[str, Any]] | None,
@@ -418,12 +455,20 @@ def verify_workspace_artifact_reads(
     verdict: str | None,
     require_repo_view: bool = False,
     repo_view_granted: bool | None = None,
+    trial: dict | None = None,
 ) -> None:
-    """Require an intact native task-mcp read receipt bound to each workspace artifact before approving."""
-    if role != "reviewer" or verdict != "approve":
+    """Bind approvals and actionable experiment findings to the original workspace reads."""
+    actionable = trial and (
+        trial.get("candidate_disposition") == "advance_incumbent"
+        or trial.get("falsified_constraints") or trial.get("measured_delta_summary")
+    )
+    if role != "reviewer" or (verdict != "approve" and not actionable):
         return
+    action = "approved" if verdict == "approve" else "reported experiment findings"
+    if actionable and not workspace_artifacts:
+        raise ValueError("Experiment claims require a verified workspace read receipt")
     if (workspace_artifacts or require_repo_view) and verified_mcp is None:
-        raise ValueError("Reviewer approved without a verified task-mcp receipt")
+        raise ValueError(f"Reviewer {action} without a verified task-mcp receipt")
     reads = verified_mcp.get("external_reads") if isinstance(verified_mcp, dict) else None
     if not isinstance(reads, dict):
         reads = {}
@@ -433,11 +478,11 @@ def verify_workspace_artifact_reads(
         rec = reads.get(uri)
         if not isinstance(rec, dict) or rec.get("sha256") != sha or int(rec.get("bytes_read") or 0) <= 0:
             raise ValueError(
-                f"Reviewer approved without a verified task-mcp read receipt for workspace artifact {uri}",
+                f"Reviewer {action} without a verified task-mcp read receipt for workspace artifact {uri}",
             )
     if require_repo_view and repo_view_granted is not True:
         raise ValueError(
-            "Reviewer approved without an available read-only candidate repo/ snapshot",
+            f"Reviewer {action} without an available read-only candidate repo/ snapshot",
         )
 
 
@@ -576,6 +621,7 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict, *, require_policy: bo
     _verify_backend_evidence(state, run_dir, run, observed, (run_id, path))
     dispatch_round, task = read_bound_leaf_task(supplied, run, leaf, node.get("completed_round"), run_dir)
     scope = {}
+    payload = trial_payload(document) if _store.is_optimization_loop(run) else {}
     spilled_upstream = (supplied.get("leaf_envelope") or {}).get("spilled_upstream")
     workspace_artifacts = (supplied.get("leaf_envelope") or {}).get("workspace_artifacts")
     if "grant_sha256" in node or requires_mcp_receipt(run, leaf) or spilled_upstream or workspace_artifacts:
@@ -604,6 +650,7 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict, *, require_policy: bo
                 verdict=verdict,
                 require_repo_view=requires_candidate_repo_view(run, leaf),
                 repo_view_granted=repo is not None,
+                trial=payload if path == "root/review" else None,
             )
         except (OSError, ValueError) as error:
             raise ReceiptVerificationError(path, str(error)) from error
@@ -617,6 +664,7 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict, *, require_policy: bo
         "backend": binding.get("tool"), "model": binding.get("model"), "verdict": verdict, "summary": summary or "(completed)",
         "verified": True, **scope,
     }
+    receipt.update(trial_fields(path, payload))
     return VerifiedLeafReceipt(receipt, document, supplied, task, dispatch_round)
 
 

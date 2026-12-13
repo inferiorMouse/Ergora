@@ -630,6 +630,17 @@ def _build_initial_run_doc(
     }
 
 
+def _initialize_incumbent(run: dict) -> None:
+    admission = run["admission"]
+    if _store.is_optimization_loop(run) and admission.get("workspace_dir"):
+        context = run["initial_context"]
+        context["workspace_branch"] = _workspace.workspace_branch(Path(admission["workspace_dir"]))
+        run["working_incumbent_head"] = context["workspace_baseline_head"]
+        run["working_incumbent_view"] = context.get("repo_view")
+        if run["working_incumbent_view"] and run["working_incumbent_view"]["commit"] != run["working_incumbent_head"]:
+            raise ValueError("Optimization planner repo_view must match the workspace baseline")
+
+
 def _admission_stub_run(
     config: dict[str, Any],
     leaves: list[dict[str, Any]],
@@ -801,8 +812,6 @@ def _resource_modes(config, leaves, context, opts, *, admission_meta: dict[str, 
                 for item in _store.spilled_context(context, leaf)
                 if _projections.attachment_entry_visible_for_leaf(stub_run, leaf, item)
             )
-            if "workspace" in leaf["permissions"]["read"]:
-                repo_paths.append(path)
         elif leaf["readonly_safe"]:
             claimed, uses_repo = _admit_readonly_resource_mode(
                 stub_run, leaf, opts, (has_workspace_peer, path in ws_dependents),
@@ -1197,10 +1206,7 @@ def _publish_repo_view_grant(run_dir: Path, admitted: dict[str, Any], config: di
     for route in admitted["admission"]["routes"]:
         if route["path"] not in paths:
             continue
-        if route.get("mode") == "workspace-task-mcp":
-            route.update(repo_view_mode="repo-ro", commit=commit)
-        else:
-            route.update(requested_mode="repo-ro", effective_mode="task-mcp", commit=commit)
+        route.update(requested_mode="repo-ro", effective_mode="task-mcp", commit=commit)
 
 
 def _publish_read_grants(run_dir, admitted, config, project):
@@ -1307,6 +1313,7 @@ def start_run(
                     "advisory_blocker_handoffs": admitted["advisory_blocker_handoffs"],
                 },
             )
+            _initialize_incumbent(run)
             specialist_selection.verify_frozen_selection(checked, run, _scheduler.extract_leaves)
             _projections.validate_manifest_projections(run, checked["composition"], checked["manifest"]["root"])
             prompt_budgets = _dispatch.compute_initial_prompt_budgets(run, checked["composition"])

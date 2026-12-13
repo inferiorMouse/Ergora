@@ -398,12 +398,6 @@ def _render_single_upstream_entry(
         if isinstance(excerpt, str) and excerpt.strip() not in ("", "null"):
             evidence.extend(["  Unverified Custom Runner Response Excerpt:", excerpt])
         return evidence, None, None
-    if (
-        path == "root/execute" and required_flow_producer != path and _store.is_round_planner(run, leaf)
-        and ctx.leaf_runner is not None and nstate.get("used_custom_runner")
-    ):
-        # After rollback a custom runner may only have the host capture, without an authenticated response.
-        return [], None, None
     original, reference = _original_upstream_evidence(
         ctx.state, run, producer_leaf, nstate, leaf["path"],
     )
@@ -806,22 +800,6 @@ def _collect_direct_upstream_entry(
     return entry, ws_grant
 
 
-def _upstream_sources(
-    run: dict[str, Any],
-    leaf: dict[str, Any],
-    dependencies: list[str],
-    projection: _projections.LeafProjection,
-) -> Iterator[tuple[str, dict[str, Any]]]:
-    for path in dependencies:
-        yield path, run
-    if projection.mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF:
-        return
-    prior = _store.planning_inputs(run, leaf).execution
-    if prior is not None:
-        # Archived evidence is separate from the current round's dependency graph.
-        yield "root/execute", {**run, "node_states": {**run["node_states"], "root/execute": prior}}
-
-
 def format_upstream_evidence(
     ctx: ExecContext,
     run: dict[str, Any],
@@ -844,16 +822,16 @@ def format_upstream_evidence(
     benchmark_receipts: dict[str, _agent_receipts.VerifiedLeafReceipt] = {}
     workspace_artifacts: list[dict[str, Any]] = []
     validated_flow_map = False
-    for path, source in _upstream_sources(run, leaf, dependencies, projection):
+    for path in dependencies:
         if path not in by_path:
             raise LeafAdmissionRejectionError(leaf["path"], f"has no completed upstream evidence from {path}")
         entry, ws_grant = _collect_direct_upstream_entry(
-            ctx, source, leaf, by_path[path], (projection, required_flow_producer),
+            ctx, run, leaf, by_path[path], (projection, required_flow_producer),
         )
         entries.append(entry)
         if ws_grant is not None:
             workspace_artifacts.append(ws_grant)
-        validated_flow_map = validated_flow_map or (source is run and required_flow_producer == path)
+        validated_flow_map = validated_flow_map or required_flow_producer == path
         if entry.reference is not None:
             references.append(entry.reference)
         if entry.original is not None and path in (benchmark.JOB, benchmark.DESIGN):
@@ -996,11 +974,7 @@ def _workspace_receipt_entry(dep: str, nstate: dict[str, Any]) -> dict[str, Any]
     entry.update({k: v for k, v in ws_rec.items() if k in ("round_end_head", "round_start_head")})
     if isinstance(ws_rec.get("workspace_repo_view"), dict):
         entry["workspace_repo_view"] = dict(ws_rec["workspace_repo_view"])
-    status_lines = ws_rec.get("git_status_short")
-    entry["working_tree_dirty"] = (
-        ws_rec.get("working_tree_dirty") is True
-        or not (ws_rec.get("git_status_ok") is True and isinstance(status_lines, list) and not status_lines)
-    )
+    entry["working_tree_dirty"] = not _workspace.verified_clean(ws_rec)
     return entry
 
 
@@ -1201,9 +1175,11 @@ def _context_lines(
     ):
         lines.extend(["", f"Task File ({ctx['task_file']['source']}):", ctx["task_file"]["text"]])
     lines.extend(_context_file_lines(run, path, projection=projection))
+    if _store.is_round_planner(run, leaf):
+        lines.extend(_projections.planner_ledger_lines(run, leaf, dispatch_round or run["round"]))
     refreshed = _store.planning_inputs(run, leaf, dispatch_round).view_ref
-    view = refreshed or ctx.get("repo_view")
-    if not projection.strip_repo_view and view and any(
+    view = refreshed or (None if _store.is_candidate_reviewer(run, leaf) else ctx.get("repo_view"))
+    if not projection.strip_repo_view and view and not _workspace.workspace_authorized(run["config"], leaf) and any(
         route.get("path") == path and (
             route.get("requested_mode") == "repo-ro" or route.get("repo_view_mode") == "repo-ro"
             or (refreshed and route.get("mode") == "task-mcp")
@@ -1252,6 +1228,8 @@ def _opening_task(
     attempt_run_id: str | None = None,
     live_dispatch: bool = False,
 ) -> LeafTask:
+    if not live_dispatch and _store.is_optimization_loop(run):
+        run = {**run, **_round_snapshot(run, dispatch_round)}
     budget = run["config"]["budget"] if live_dispatch else _agent_receipts._effective_budget_for_leaf(run, leaf)
     header = _agent_receipts.task_header(
         run, leaf, dispatch_round, max_rounds=int(budget["max_rounds"]),
@@ -1319,6 +1297,21 @@ def _benchmark_context(run, diagnostic):
 _WORKSPACE_ENV_HEADING = "Workspace Execution Environment:"
 
 
+def _sample_campaign_time(run: dict, ctx: ExecContext, leaf: dict, policy: dict, window_started: float | None) -> None:
+    if not _store.is_optimization_loop(run) or leaf["path"] != "root/execute":
+        return
+    remaining = _remaining_wall_seconds(run, ctx, window_started)
+    _, hard, _ = compute_leaf_timeouts({k: v["value"] for k, v in policy.items()}, remaining)
+    node = run["node_states"][leaf["path"]]
+    if (grant := node.get("timeout_grant")) and grant["round"] == run["round"]:
+        hard = max(0.0, min(hard, grant["deadline"] - measure_tick(ctx.clock), grant["deadline_epoch"] - current_epoch(ctx.clock)))
+    reserve = min(120.0, hard * 0.1)
+    node["campaign_time"] = {
+        "remaining_wall_seconds": round(remaining, 3), "effective_leaf_seconds": round(hard - reserve, 3),
+        "capture_teardown_reserve_seconds": round(reserve, 3),
+    }
+
+
 def _workspace_env_prefix_lines(run: dict[str, Any], leaf: dict[str, Any], dispatch_round: int) -> list[str]:
     if not _workspace.workspace_authorized(run["config"], leaf):
         return []
@@ -1334,12 +1327,23 @@ def _workspace_env_prefix_lines(run: dict[str, Any], leaf: dict[str, Any], dispa
         parts.append(f"leaf_timeout_seconds={leaf_cap}")
     if idle_cap:
         parts.append(f"inactivity_timeout_seconds={idle_cap}")
+    experiment = []
+    if _store.is_optimization_loop(run):
+        head, _ = _store.incumbent_at(run, dispatch_round)
+        experiment = [
+            f"- Working incumbent HEAD: {head}",
+            "- Optionally put up to two brief planner leads in the JSON response array advisory_observations.",
+        ]
+        node = _round_node_states(run, dispatch_round).get(leaf["path"], {})
+        if sample := node.get("campaign_time"):
+            parts.extend(f"{key}={sample[key]}" for key in sorted(sample))
     return [
         "",
         _WORKSPACE_ENV_HEADING,
         f"- Workspace Directory: {ws}",
         f"- Baseline Git HEAD: {base_head or '(not a git repository)'}",
         f"- Execution Budget: {', '.join(parts)}",
+        *experiment,
     ]
 
 
@@ -1433,7 +1437,7 @@ def build_leaf_task(
     if projection.strip_upstream_narrative:
         advisories = [item for item in advisories if _projections.advisory_visible_for_reviewer(item, run=run)]
     lines.extend(_render_advisory_blocker_lines(advisories))
-    notes = run["feedback_notes"]
+    notes = _projections.dispatch_notes(run, leaf)
     receipt_backed = "benchmark" in run.get("config", {}).get("loop", {})
     response_contract = receipt_backed and leaf["path"] in (benchmark.DESIGN, benchmark.REVIEW)
     if receipt_backed:
@@ -1441,7 +1445,7 @@ def build_leaf_task(
         notes = [note for note in notes if note["source"] != "loop-feedback"][-1:]
     if notes:
         lines.extend(["", _FEEDBACK_HEADING])
-        if guard := _reviewer_feedback_guard(leaf, notes, run["round"], receipt_backed):
+        if guard := _reviewer_feedback_guard(leaf, notes, run["round"], receipt_backed, run=run):
             lines.append(guard)
         lines.extend(f"- [round {note['round']} / {note['source']}] {note['note']}" for note in notes)
     if response_contract:
@@ -1511,6 +1515,7 @@ def verify_opening_rendering(
         and not _store.spilled_evidence(run["initial_context"])
         and "owner_clock" not in run
         and not needs_projection_opening
+        and not _store.is_round_planner(run, leaf)
     ):
         return
     dispatch_round, attempt_run_id = _unpack_opening_attempt(attempt)
@@ -2071,7 +2076,8 @@ def _verify_succeeded_with_mcp_reads(
     if outcome.status == "succeeded":
         ws_artifacts = ((observed.get("input") or {}).get("leaf_envelope") or {}).get("workspace_artifacts")
         require_repo_view = bool(target.policy and target.policy.require_repo_view)
-        if ws_artifacts or require_repo_view:
+        trial_review = bool(target.policy and target.policy.trial_review)
+        if ws_artifacts or require_repo_view or trial_review:
             caps = ((observed.get("run") or {}).get("policy") or {}).get("capabilities") or {}
             repo_granted = (
                 (caps.get("workspace_read") or {}).get("effective") == "repo-ro"
@@ -2085,6 +2091,7 @@ def _verify_succeeded_with_mcp_reads(
                     verdict=outcome.verdict,
                     require_repo_view=require_repo_view,
                     repo_view_granted=repo_granted,
+                    trial=_agent_receipts.trial_payload(observed["result"]["document"]) if trial_review else None,
                 )
             except ValueError as error:
                 return _reconciliation_outcome("needs_reconciliation", str(error))
@@ -2213,8 +2220,8 @@ def _fit_leaf_task(
                 diagnostic=diagnostic,
                 round_evidence_dir=round_evidence_dir,
             )
-    notes = list(candidate_run.get("feedback_notes") or ())
-    while len(notes) > 1:
+    notes = _projections.dispatch_notes(candidate_run, leaf)
+    while len(notes) > 1 and not _store.is_round_planner(run, leaf):
         try:
             _check_compiled_prompt_capacity(candidate_run, composition, path, (task, limit), run_dir=run_dir)
             return _with_factual_tail_digest(candidate_run, leaf, task)
@@ -2235,6 +2242,8 @@ def _fit_leaf_task(
         eff_limit = _effective_compiled_limit(run, path, run_dir=run_dir)
         sources = ", ".join(f"{dep} (Run {run['node_states'][dep]['last_run_id']})" for dep in leaf["depends_on"])
         detail = f" including upstream evidence from {sources}" if sources else ""
+        if _store.is_round_planner(run, leaf):
+            detail = " including the protected Experiment Ledger"
         raise workflow_definitions.PromptCapacityError(
             f"Autopilot leaf {path} cannot fit its complete prompt{detail} "
             f"(compiled {actual_bytes} UTF-8 bytes > {eff_limit} limit, shortfall {max(0, actual_bytes - eff_limit)} bytes): {error}"
@@ -2271,6 +2280,7 @@ def _compile_leaf_tasks(
     run: dict[str, Any],
     leaves: list[dict[str, Any]],
     manifest: dict[str, Any],
+    window_started: float | None = None,
 ) -> list[tuple[dict[str, Any], LeafTask, dict[str, Any] | None, str, tuple[Path, dict[str, Any]] | None]]:
     tasks: list[tuple[dict[str, Any], LeafTask, dict[str, Any] | None, str, tuple[Path, dict[str, Any]] | None]] = []
     composition = manifest["composition"]
@@ -2279,7 +2289,8 @@ def _compile_leaf_tasks(
         seed = benchmark.read_round(ctx.run_dir, run, 1)
         run["loop_feedback"].update(benchmark.seed_reference(rule, seed))
     for leaf in leaves:
-        _frozen_timeout_policy(run, leaf["path"], run_dir=ctx.run_dir, manifest=manifest)
+        policy = _frozen_timeout_policy(run, leaf["path"], run_dir=ctx.run_dir, manifest=manifest)
+        _sample_campaign_time(run, ctx, leaf, policy, window_started)
         attempt_id = uuid.uuid4().hex
         if "capability" in leaf:
             for path in leaf["depends_on"]:
@@ -2718,8 +2729,10 @@ def _dispatch_ticket(
         workspace_baseline_head=baseline_head,
         round_start_head=round_start_head,
         require_repo_view=_agent_receipts.requires_candidate_repo_view(run, leaf),
+        trial_review=_store.is_optimization_loop(run) and leaf["path"] == "root/review",
         acceptance_command=_store.load_admitted_acceptance_command(run_dir, run),
         strip_commit_subjects=_projections.has_factual_reviewer_downstream(run, leaf),
+        capture_reserve_seconds=entry.get("campaign_time", {}).get("capture_teardown_reserve_seconds", 0.0),
     )
 
 
@@ -2737,6 +2750,8 @@ def _mark_reserved_leaf(
     node["attempts"] = int(node["attempts"]) + 1
     node["last_run_id"] = entry["agent_run_id"]
     node["last_input_digest"] = entry["input_digest"]
+    if "campaign_time" in entry:
+        node["campaign_time"] = entry["campaign_time"]
     node["last_input_dir"] = str(entry["input_dir"])
     node["last_task_sha256"] = task_sha
     budget = run.get("config", {}).get("budget")
@@ -2832,6 +2847,8 @@ def _book_prepared_tickets(
             "remaining_seconds": remaining,
             "window_deadline": wall_deadline,
         }
+        if sample := run["node_states"][leaf["path"]].get("campaign_time"):
+            entry["campaign_time"] = sample
         if drop_binding is not None:
             entry["round_evidence_dir"] = str(drop_binding[0])
             entry["round_evidence_identity"] = drop_binding[1]
@@ -3104,7 +3121,7 @@ def _recover_reservation_locked(
 ) -> list[DispatchTicket]:
     if [item["node"] for item in pending.attempts] != [leaf["path"] for leaf in leaves]:
         raise ValueError("Uncommitted Autopilot reservations differ from the original ready leaf batch")
-    opening_run = _evidence.expand(ctx.run_dir, pending.snapshot)
+    opening_run = _evidence.expand(ctx.run_dir, _store.resolve_round_history(ctx.run_dir, pending.snapshot))
     tickets = [
         _pending_ticket(ctx, run, leaf, attempt, opening_run=opening_run)
         for leaf, attempt in zip(leaves, pending.attempts, strict=True)
@@ -3164,7 +3181,7 @@ def prepare_tickets_locked(
         return _recover_reservation_locked(ctx, run, leaves, pending)
     pins = _read_binding_pins(run, ctx.run_dir)
     routes = {leaf["path"]: _ticket_routing(run, leaf, pins, run_dir=ctx.run_dir) for leaf in leaves}
-    tasks = _compile_leaf_tasks(ctx, run, leaves, manifest)
+    tasks = _compile_leaf_tasks(ctx, run, leaves, manifest, window_started)
     staged = _stage_prepared_inputs(ctx, run, tasks, manifest, window_started)
     if staged is None:
         return None
@@ -3286,7 +3303,7 @@ def _invoke_agent_backend(
                     {key: ticket.routing[key] for key in selectors})
     deadline = time.monotonic() + ticket.hard_timeout_seconds
     if ctx.clock is None and ticket.window_deadline is not None:
-        deadline = min(deadline, ticket.window_deadline)
+        deadline = min(deadline, ticket.window_deadline - ticket.capture_reserve_seconds)
     try:
         _owner_receipts.require_ticket(ctx.run_dir, ticket)
         needs_extended_wall = (
@@ -3397,6 +3414,7 @@ def _invoke_agent_backend(
                 mcp_identity=_agent_receipts.mcp_identity(ticket.run_id, ticket.leaf["path"], ticket.round_num, ticket.grant_sha256),
                 has_leaf_timeout_cap=ticket.leaf_cap_enforced,
                 require_repo_view=ticket.require_repo_view,
+                trial_review=ticket.trial_review,
             ),
         ),
     )
@@ -3499,13 +3517,23 @@ def _dispatch_leaf_body(
                 status="failed", summary=str(error), verdict=None, output_sha256=None,
                 response_excerpt=None, error=str(error),
             )
+    capture_ticket = current_ticket
+    if current_ticket.capture_reserve_seconds:
+        allowance = current_ticket.hard_timeout_seconds - current_ticket.capture_reserve_seconds
+        if allowance <= 0:
+            return LeafOutcome(status="timed_out", summary="No time left before workspace capture", verdict=None,
+                               output_sha256=None, response_excerpt=None, timeout_reason="wall_timeout", launched=False)
+        current_ticket = replace(
+            current_ticket, hard_timeout_seconds=allowance, timeout=math.ceil(allowance),
+            inactivity_timeout=min(current_ticket.inactivity_timeout, math.ceil(allowance)),
+        )
     outcome = (
         tool_nodes.execute(ctx, current_ticket, stop_fn) if "capability" in current_ticket.leaf else
         _invoke_custom_runner(ctx, current_ticket, stop_fn)
         if ctx.leaf_runner is not None
         else _invoke_agent_backend(ctx, current_ticket, stop_fn)
     )
-    return _capture_workspace_outcome(ctx, current_ticket, outcome, started, stop_fn)
+    return _capture_workspace_outcome(ctx, capture_ticket, outcome, started, stop_fn)
 
 
 def execute_dispatch_unlocked(

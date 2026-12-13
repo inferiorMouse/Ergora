@@ -97,9 +97,6 @@ from ergora.agents.git_object_store import (
     _GitPipeChannel as _GitPipeChannel,
 )
 from ergora.agents.git_object_store import (
-    _line_break_count as _line_break_count,
-)
-from ergora.agents.git_object_store import (
     _LineIndex as _LineIndex,
 )
 from ergora.agents.git_object_store import (
@@ -126,6 +123,7 @@ from ergora.agents.git_object_store import (
 from ergora.agents.git_object_store import (
     _sock_read_line as _sock_read_line,
 )
+from ergora.agents.git_object_store import line_break_count
 from ergora.configuration import validation as contracts
 from ergora.definitions import workflows
 from ergora.definitions.workflows import operator_evidence_uri
@@ -879,7 +877,7 @@ def _read_payload(ctx: _ReadContext, chunk: bytes, *, binary: bool = False, line
     payload["total_lines"] = ctx.line_index.total_lines if ctx.line_index is not None else (0 if ctx.size == 0 else None)
     if chunk:
         start_line = ctx.start_line_at_offset
-        end_line = (start_line + _line_break_count(chunk[:-1], chunk[-1:])) if start_line is not None else None
+        end_line = (start_line + line_break_count(chunk[:-1], chunk[-1:])) if start_line is not None else None
         next_byte = ctx.window[len(chunk):len(chunk) + 1] if len(chunk) < len(ctx.window) else ctx.peek_byte
         ended_line = _chunk_ends_line(chunk, end, ctx.size, next_byte)
         payload["start_line"] = start_line
@@ -1239,7 +1237,7 @@ def _next_line_number(ctx: _ChunkContext, index: int, prev: tuple[int, int] | No
     next_byte = ctx.raw[index:index + 1]
     if prev is not None:
         prev_index, prev_line = prev
-        return prev_line + _line_break_count(ctx.raw[prev_index:index], next_byte)
+        return prev_line + line_break_count(ctx.raw[prev_index:index], next_byte)
     hit_offset = ctx.pos + index
     block = hit_offset // _PAGE_BYTES
     block_start = block * _PAGE_BYTES
@@ -1253,9 +1251,9 @@ def _next_line_number(ctx: _ChunkContext, index: int, prev: tuple[int, int] | No
             if ctx.full_blob is not None
             else ctx.resource.read_cached(block_start, ctx.pos, ctx.block_cache)
         )
-        breaks += _line_break_count(prefix, ctx.raw[:1]) + _line_break_count(ctx.raw[:index], next_byte)
+        breaks += line_break_count(prefix, ctx.raw[:1]) + line_break_count(ctx.raw[:index], next_byte)
     else:
-        breaks += _line_break_count(ctx.raw[block_start - ctx.pos:index], next_byte)
+        breaks += line_break_count(ctx.raw[block_start - ctx.pos:index], next_byte)
     return 1 + breaks
 
 

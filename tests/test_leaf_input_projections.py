@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from fixtures.autopilot_support import trial_review, workspace_reply
 
 from ergora.agents import mcp as task_mcp
 from ergora.agents.backend_adapters import antigravity as antigravity_adapter
@@ -5137,50 +5138,6 @@ def test_training_optimization_fork_preset_three_layer_isolation_and_fail_closed
         _projections.validate_manifest_projections(injected_loop, loop_manifest["composition"], loop_root)
 
 
-def _workspace_reply(request, reply):
-    scope_path = Path(request.task_mcp["args"][-3]) if request.task_mcp else None
-    cid = f"conv-{request.role}"
-    init_ev: dict[str, Any] = {"event": "init", "conversation_id": cid, "init": {"cwd": str(request.cwd)}}
-    if request.mode == "task-mcp":
-        init_ev["init"]["agent"] = "ergora-task-mcp"
-    mcp_argv = [request.task_mcp["command"], *request.task_mcp["args"]] if request.task_mcp else []
-    req_uris: list[str] = []
-    if request.mode == "task-mcp" and scope_path is not None:
-        scope_doc = json.loads(scope_path.read_text(encoding="utf-8"))
-        req_uris = [
-            *(uri for uri in scope_doc["files"] if uri.startswith("operator-evidence/")),
-            *scope_doc.get("external_artifacts", ()),
-            *(["repo/model.py"] if "repo_view" in scope_doc else []),
-        ]
-    program = (
-        "import json, subprocess, sys; "
-        "mcp_argv, req_uris, cid, init_ev, reply = "
-        "json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3], json.loads(sys.argv[4]), json.loads(sys.argv[5]); "
-        "sys.stdin.read(); "
-        "print(json.dumps(init_ev), flush=True); "
-        "print(json.dumps({'event': 'step_update', 'conversation_id': cid, 'step_update': {'conversation_id': cid, 'step_type': 'user_input'}}), flush=True); "
-        "p = subprocess.Popen(mcp_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) if mcp_argv else None; "
-        "calls = ["
-        "{'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2025-03-26', 'capabilities': {}, 'clientInfo': {'name': 't', 'version': '1'}}},"
-        "{'jsonrpc': '2.0', 'method': 'notifications/initialized'},"
-        "{'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'},"
-        "]; "
-        "[(p.stdin.write(json.dumps(c) + '\\n'), p.stdin.flush(), ('id' in c and p.stdout.readline())) for c in calls] if p else None; "
-        "[("
-        "p.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': i + 3, 'method': 'tools/call', 'params': {'name': 'read', 'arguments': {'path': u}}}) + '\\n'), "
-        "p.stdin.flush(), "
-        "out := json.loads(p.stdout.readline())['result']['content'][0]['text'], "
-        "print(json.dumps({'event': 'step_update', 'conversation_id': cid, 'step_update': {'conversation_id': cid, 'step_type': 'tool', 'state': 'DONE', 'tool_name': 'mcp_ergora_task_read', 'tool_info': {'name': 'mcp_ergora_task_read', 'output': out}}}), flush=True)"
-        ") for i, u in enumerate(req_uris)] if p else None; "
-        "(p.stdin.close(), p.wait()) if p else None; "
-        "print(json.dumps({'event': 'result', 'conversation_id': cid, 'result': {'conversation_id': cid, 'status': 'SUCCESS', 'num_turns': 1, 'structured_output': reply}}), flush=True)"
-    )
-    return [
-        sys.executable, "-c", program,
-        json.dumps(mcp_argv), json.dumps(req_uris), cid, json.dumps(init_ev), json.dumps(reply),
-    ], "\n"
-
-
 @pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
 @pytest.mark.usefixtures("source_task_mcp")
 @pytest.mark.parametrize(("workflow", "first", "action", "note", "source"), [
@@ -5206,7 +5163,7 @@ def test_final_acceptance_revision_scope_and_note_origin(
                 reply.update(summary="Missing rank evidence", decision="request-changes")
             else:
                 reply["decision"] = "approve"
-        return _workspace_reply(request, reply)
+        return workspace_reply(request, reply)
 
     monkeypatch.setattr(AntigravityBackend, "command", command)
     run = engine.start_run(state, raw_config={
@@ -5270,14 +5227,14 @@ def test_optimization_replans_from_verified_workspace_and_executor_leads(tmp_pat
             (repo / "model.py").write_text(f"VALUE = {len(heads) + 2}\n", encoding="utf-8")
             subprocess.run(["git", "commit", "-qam", "Experiment"], cwd=repo, check=True)
             heads.append(_workspace.git_head(repo))
-            reply = {"summary": "Measured batch latency", "artifacts": {"response": lead}}
+            reply = {"summary": "Measured batch latency", "artifacts": {"response": json.dumps({"advisory_observations": [lead]})}}
         else:
             reply = {
                 "summary": gap if len(heads) == 1 else "Verified",
                 "decision": "request-changes" if len(heads) == 1 else "approve",
-                "artifacts": {"response": "See paired samples"},
+                **trial_review(heads[-1], heads[-2] if len(heads) > 1 else baseline, delta=gap),
             }
-        return _workspace_reply(request, reply)
+        return workspace_reply(request, reply)
 
     monkeypatch.setattr(AntigravityBackend, "command", command)
     run = engine.start_run(state, raw_config={
@@ -5297,12 +5254,12 @@ def test_optimization_replans_from_verified_workspace_and_executor_leads(tmp_pat
     previous = run["round_history"][0]["node_states"]["root/execute"]
     assert previous["workspace_receipt"]["round_end_head"] == heads[0] != baseline
     _, task, scope = calls[3]
-    expected = baseline if explicit else heads[0]
+    expected = heads[0]
     assert scope["repo_view"]["commit"] == expected
     assert f"Frozen repository: repo/ at {expected}" in task
     assert set(scope["external_artifacts"]) == {previous["workspace_artifact"]["uri"]}
-    assert "Measured batch latency" in task and lead in task
-    assert gap in task and "independent-reviewer" in task
+    assert "Experiment Ledger" in task and lead in task
+    assert gap in task and "advance_incumbent" in task
     for i in range(2):
         assert f"EXPERIMENT_{i + 1}" in calls[3 * i + 1][1]
         _, review, review_scope = calls[3 * i + 2]
@@ -5394,7 +5351,7 @@ def test_training_optimization_fork_native_e2e_three_layer_isolation_and_handoff
                 "artifacts": {"response": "CLEAN: verified workspace/ws-*.md, pre-launch bounds, parity, and git refs."},
             }
 
-        return _workspace_reply(request, reply)
+        return workspace_reply(request, reply)
 
     monkeypatch.setattr(AntigravityBackend, "command", stub_agy_cmd)
     admitted = engine.start_run(

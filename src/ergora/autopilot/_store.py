@@ -30,7 +30,7 @@ from ergora.autopilot import (
     profiles,
     specialist_selection,
 )
-from ergora.autopilot._rounds import compact_round_history, resolve_round_history
+from ergora.autopilot._rounds import compact_round_history, incumbent_at, is_optimization_loop, resolve_round_history
 from ergora.autopilot._types import (
     MAX_CONTEXT_FILE_BYTES,
     MAX_EVIDENCE_FILE_BYTES,
@@ -1563,7 +1563,7 @@ def is_candidate_reviewer(run: dict, leaf: dict) -> bool:
 def is_round_planner(run: dict, leaf: dict) -> bool:
     return (
         leaf.get("path") == "root/plan"
-        and run.get("admission", {}).get("coverage", {}).get("kind") == "optimization-loop"
+        and is_optimization_loop(run)
         and "workspace" in leaf["permissions"]["read"]
     )
 
@@ -1579,25 +1579,19 @@ class PlanningInputs:
 
 
 def planning_inputs(run: dict, leaf: dict, dispatch_round: int | None = None) -> PlanningInputs:
-    """Bind prior evidence and the latest captured view to the planner's original round."""
+    """Select the last settled trial and the opening incumbent independently."""
     if not is_round_planner(run, leaf):
         return PlanningInputs()
     number = dispatch_round or run["node_states"][leaf["path"]].get("completed_round") or run["round"]
-    rollback = next((item for item in run.get("rollback_history", ()) if item["new_round"] == number), None)
-    limit = rollback["to_round"] if rollback else number - 1
-    latest = None
-    for entry in reversed(run.get("round_history", ())):
-        if entry["round"] > limit or (entry.get("partial") and not (rollback and entry["round"] == limit)):
-            continue
-        writer = entry["node_states"]["root/execute"]
-        if writer["status"] != "completed":
-            continue
-        latest = latest or writer
-        if run["config"]["inputs"].get("repo_view"):
-            break
-        if (writer.get("workspace_receipt") or {}).get("workspace_repo_view"):
-            return PlanningInputs(latest, writer)
-    return PlanningInputs(latest)
+    history = run.get("round_history", ())
+    latest = next((entry["node_states"]["root/execute"] for entry in reversed(history)
+                   if entry["round"] < number and entry.get("settlement")), None)
+    head, source = incumbent_at(run, number)
+    snapshot = history[source - 1]["node_states"]["root/execute"] if source else None
+    inputs = PlanningInputs(latest, snapshot)
+    if snapshot and (snapshot["workspace_receipt"].get("workspace_repo_view") or {}).get("commit") != head:
+        raise ValueError("Missing verified incumbent snapshot")
+    return inputs
 
 
 def _resolve_leaf_repo_view(
@@ -1608,22 +1602,19 @@ def _resolve_leaf_repo_view(
     *,
     verify: bool,
 ) -> dict | None:
-    if "workspace" not in leaf["permissions"]["read"]:
+    if "workspace" not in leaf["permissions"]["read"] or _workspace.workspace_authorized(run["config"], leaf):
         return None
     context = run["initial_context"]
     prior = planning_inputs(run, leaf)
-    if prior.execution is not None:
-        if workspace_artifacts and workspace_artifacts != [prior.execution["workspace_artifact"]]:
-            raise ValueError("Planner workspace evidence differs from the prior execution")
-        if prior.snapshot is not None:
-            view = _workspace_artifact_repo_view(
-                directory, leaf, [prior.snapshot["workspace_artifact"]], {"root/execute": prior.snapshot}, verify=verify,
-            )
-            if view is None or prior.view_ref != {"commit": view["commit"], "sha256": canonical_sha256(view)}:
-                raise ValueError("Planner repository view differs from the prior execution")
-            return view
-        # Prior evidence remains readable even when the operator pinned the initial repository.
-        workspace_artifacts = None
+    if is_round_planner(run, leaf) and workspace_artifacts:
+        raise ValueError("Planner cannot receive historical artifacts through upstream dependencies")
+    if prior.snapshot is not None:
+        view = _workspace_artifact_repo_view(
+            directory, leaf, [prior.snapshot["workspace_artifact"]], {"root/execute": prior.snapshot}, verify=True,
+        )
+        if view is None or prior.view_ref != {"commit": view["commit"], "sha256": canonical_sha256(view)}:
+            raise ValueError("Planner repository view differs from the settled incumbent")
+        return view
     direct_ws_producers = _direct_workspace_producers(run, leaf)
     if direct_ws_producers or is_candidate_reviewer(run, leaf) or (workspace_artifacts and leaf.get("readonly_safe")):
         return (
@@ -2044,10 +2035,13 @@ def leaf_read_grants(
     spilled_upstream, workspace_artifacts = extra_grants if extra_grants is not None else (None, None)
     if projection.strip_upstream_narrative:
         spilled_upstream = None
-    _check_workspace_capture_exclusions(directory, run, leaf, workspace_artifacts, projection)
+    prior = planning_inputs(run, leaf).execution
+    prior_artifacts = [prior["workspace_artifact"]] if prior else []
+    _check_workspace_capture_exclusions(directory, run, leaf, prior_artifacts or workspace_artifacts, projection)
     for extra in (
         verify_spilled_upstream_grants(directory, spilled_upstream, verify=verify) if spilled_upstream else {},
-        verify_workspace_artifact_grants(directory, workspace_artifacts, verify=verify) if workspace_artifacts else {},
+        verify_workspace_artifact_grants(directory, workspace_artifacts, verify=verify),
+        verify_workspace_artifact_grants(directory, prior_artifacts, verify=True),
     ):
         if extra:
             if external.keys() & extra.keys():
@@ -2684,6 +2678,7 @@ def reset_node_outcome(nstate: dict[str, Any]) -> None:
     nstate.pop("retry_context", None)
     nstate.pop("retry_origin", None)
     nstate.pop("dispatch_budget", None)
+    nstate.pop("campaign_time", None)
     nstate.pop("failure_kind", None)
     nstate.pop("failure_diagnostic", None)
 

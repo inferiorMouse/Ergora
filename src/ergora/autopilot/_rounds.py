@@ -23,6 +23,68 @@ from ergora.storage.assets import (
 )
 
 
+def is_optimization_loop(run: dict) -> bool:
+    """Only the admitted three-role loop settles a working incumbent."""
+    return (
+        run.get("admission", {}).get("coverage", {}).get("kind") == "optimization-loop"
+        and [leaf["path"] for leaf in run.get("leaves", ())] == ["root/plan", "root/execute", "root/review"]
+    )
+
+
+def incumbent_at(run: dict, number: int) -> tuple[str | None, int | None]:
+    """Reconstruct the opening commit and its capture round, including explicit rollbacks."""
+    head = run["initial_context"].get("workspace_baseline_head")
+    source = None
+    rollbacks = {item["new_round"]: item for item in run.get("rollback_history", ())}
+    for entry in run.get("round_history", ()):
+        if entry["round"] >= number:
+            break
+        if settlement := entry.get("settlement"):
+            writer = entry["node_states"]["root/execute"]
+            receipt = writer["workspace_receipt"]
+            if (settlement["comparator_commit"] != head or receipt["round_start_head"] != head
+                    or settlement["measured_candidate"] != receipt["round_end_head"]
+                    or settlement["artifact_sha256"] != writer["workspace_artifact"]["sha256"]
+                    or settlement["review_sha256"] != entry["node_states"]["root/review"]["output_sha256"]):
+                raise ValueError("Experiment history differs from the verified trial")
+            if settlement["candidate_disposition"] == "advance_incumbent":
+                head, source = settlement["measured_candidate"], entry["round"]
+            if settlement["working_incumbent_head"] != head:
+                raise ValueError("Experiment history differs from the settled incumbent")
+        if rollback := rollbacks.get(entry["round"] + 1):
+            head, source = rollback["target_head"], rollback["to_round"]
+    return head, source
+
+
+def experiment_ledger(run: dict, number: int, contract: dict) -> dict:
+    head, _ = incumbent_at(run, number)
+    ledger: dict[str, Any] = {
+        "contract": contract, "working_incumbent_head": head, "trajectory": [], "falsified_constraints": [],
+    }
+    for entry in run.get("round_history", ()):
+        if entry["round"] >= number:
+            break
+        trial = entry.get("settlement")
+        if not trial:
+            continue
+        ledger["trajectory"].append({k: trial[k] for k in (
+            "round", "candidate_disposition", "measured_candidate", "comparator_commit", "measured_delta_summary",
+        )})
+        if trial["falsified_constraints"]:
+            ledger["falsified_constraints"].append({k: trial[k] for k in (
+                "round", "review_sha256", "artifact_sha256", "falsified_constraints",
+            )})
+        writer = entry["node_states"]["root/execute"]
+        ledger["prior_trial"] = {
+            "uri": writer["workspace_artifact"]["uri"], "sha256": trial["artifact_sha256"],
+            "evidence_files": [f["path"] for f in writer["workspace_receipt"]["captured_evidence_files"]],
+            "verdict": trial["verdict"], "review_summary": trial["review_summary"],
+            "candidate_disposition": trial["candidate_disposition"],
+            "advisory_observations": trial["advisory_observations"],
+        }
+    return ledger
+
+
 class RoundHistoryError(ValueError):
     """The committed history cannot be recovered from its original archives."""
 

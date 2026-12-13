@@ -25,14 +25,14 @@ from ergora.storage.state import State
 _PRESETS_ROOT = workflows._PRESETS
 _SPECIALIST_PRESET = 'training-optimization'
 _PRESET_BUNDLE_DIGESTS = {
-    _SPECIALIST_PRESET: '673eb1570c6b8fd4bb71ae631518723de3f81dd505c113dcba1f111199687626',
+    _SPECIALIST_PRESET: 'fbfe0e2327f405eeb45b2b36ed872257b846c78e1a8a2e5c5e7b60b48ab6871e',
     'engineering-review': '9da287449cc236f89dd0b26f3ed99bc5add6ee32bd4573ae9dceeafb490a4c10',
     'training-flow-map': 'd8130c6b9a87f8cb783d83c85e63f1179c0dd0eb32d28cfab9a214b825ea5b02',
     'evidence-report': '6eb8207c8a691147f95ed004db4fbc3b929928c83a474a422b27a0c86414f085',
     'optimization-report': '4b0cfbcc960326f812f7784717efcc0fea6b83a1ed69564cebbb828566d9767c',
     'template-forge': '69ecd6a72b375e6590e92bca78322cd0f1a8e476c75d299fedec3fa7d2dcb0b4',
-    'training-optimization-loop': 'dcd8d8d72bea3e96d3f92c11c15183be9ea093f5ddef2773e14f4b6d12b214cc',
-    'training-optimization-fork': '412f5540e180fb2bc325fb7101d5f269dd375aeff88e004c4aa0c8845a740a7f',
+    'training-optimization-loop': 'efda1f57f0abe612a3212bf2adba58a3cbd08cf4294413b319bcf93806ea10a7',
+    'training-optimization-fork': 'cd114112dfc3fabe7c106ae6e51a9d4fd89ced1d66fe7dd7aa0009435282f550',
     'dev-loop': '0725ca263eef0bf0240ad5b28bd2b1abeeb8485bfb34b87b691c63a5ad4e558b',
     'troubleshoot-loop': 'd33290c686ae4d671428157d342b05a0a1d17d64f7c1eed3d80896a17314c613',
 }
@@ -58,6 +58,8 @@ _HISTORICAL_ROOTS = {
               'fae2619d0a0b178007fbc1dd673202d7d94ee72efe5d88f4a27434ac03029729'),
     '1.0.10': ('408a57c74c0244a8f56d7c0c964999e9c3493c9801ab330a789005c3d38b1de8',
                'c6dbea6993941a2bcf7feeee9d7807273ac60f08e399d46d4dc6c362b2bfd9b9'),
+    '1.0.11': ('2858ba1615c72fd93772ef86d645cf24f41a49cff8a5f4283d5ae759e9518405',
+               '2e85c2ce636bfd03baea630ff8afca3c429d9e06345017c3f3801d7df0f00bbd'),
 }
 _REPORT_SKILL = 'ergora-evidence-report'
 _REPORT_SKILL_DIGEST = 'be26f7002a57717fbb6159af0256f00d643847fee5323158a2e7708c7024fb3d'
@@ -178,8 +180,8 @@ def test_sync_shared_skill_advances_the_closure_and_preserves_released_installs(
         'root/propose': 'blind_problem_brief',
         'root/review': 'reviewer_factual_manifest',
     }
-    assert old_fork['root']['version'] == '1.0.3'
-    assert new_fork['root']['version'] == '1.0.4'
+    assert old_fork['root']['version'] == '1.0.4'
+    assert new_fork['root']['version'] == '1.0.5'
     assert workflows.preset_leaf_projections_for_root(old_fork['root']) is None
     assert workflows.preset_leaf_projections_for_root(
         old_fork['root'], include_historical=True,
@@ -192,7 +194,7 @@ def test_sync_shared_skill_advances_the_closure_and_preserves_released_installs(
         'root': old_fork['root'],
         'leaf_projections_sha256': canonical_sha256(expected_fork_projections),
     }
-    assert len(fork_hist['bindings']) == 4
+    assert len(fork_hist['bindings']) == 5
     assert fork_hist['bodies'] == {canonical_sha256(expected_fork_projections): expected_fork_projections}
 
 
@@ -654,7 +656,7 @@ def test_training_optimization_specialists_compiles_seven_leaf_four_stage_dag_an
         (
             'root/measurement/review',
             'ergora-measurement-reviewer',
-            '2.0.13',
+            '2.0.14',
             'reviewer',
             [
                 'root/probe/inventory',
@@ -673,7 +675,7 @@ def test_training_optimization_specialists_compiles_seven_leaf_four_stage_dag_an
 
     coverage = workflows.preset_coverage(_SPECIALIST_PRESET)
     assert coverage is not None and len(coverage['canonical_directions']) == 19
-    assert canonical_sha256(coverage) == '2e85c2ce636bfd03baea630ff8afca3c429d9e06345017c3f3801d7df0f00bbd'
+    assert canonical_sha256(coverage) == 'c72cbd2fea5702f875e1c205d3cd2869826947ef3fc386c33c6787a271ff1084'
     declared = {
         leaf['path']: (leaf['agent_id'], leaf['agent_version'], leaf['role'], leaf['depends_on'])
         for leaf in coverage['required_leaves']
@@ -1294,7 +1296,7 @@ def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(t
     assert workflows.install_preset(state, 'training-optimization-fork') == recipe
     root = recipe['root']
     assert (recipe['runtime'], root['id'], root['version']) == (
-        'optimization-loop', 'ergora-training-optimization-fork', '1.0.3',
+        'optimization-loop', 'ergora-training-optimization-fork', '1.0.4',
     )
     assert recipe['workflows'] == [root]
 

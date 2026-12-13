@@ -22,7 +22,11 @@ The earlier warning let `troubleshoot-loop` start diagnosis before a downstream 
 
 ## Planning each round
 
-Training optimization starts from the workspace baseline. Later plans use the verified execution commit and prior evidence. An explicit `inputs.repo_view` stays pinned for planning. Reviewers inspect the current candidate independently. Without workspace authorization the scheduler pauses before planning or diagnosis. Extending the round budget retains upstream attempts according to the preset and preserves reviewer attribution for automatically reused objections.
+The planner reads the retained commit and a separate capture of the last settled trial. The experiment ledger keeps operator constraints, prior results and verified falsifications in the prompt. The executor works on the live tree with a time allowance that reserves up to two minutes for capture and teardown. Final acceptance and handoff identify the retained commit even when the final trial was discarded.
+
+Linux source tests used a local command fixture and Task MCP to verify recovery after reset, evidence reads and handoff across four rounds. A ten-round test exercised prompt limits. Live training, model quality and hardware gains remain unverified.
+
+The earlier release kept an explicit `inputs.repo_view` pinned for planning. Reviewers inspect the current candidate independently. Without workspace authorization the scheduler pauses before planning or diagnosis. Extending the round budget retains upstream attempts according to the preset and preserves reviewer attribution for automatically reused objections.
 
 A local model command fixture and the real Task MCP reader reproduced four calls over two rounds before the change and six afterward. Linux source tests verified refresh, explicit pins, the planning view after rollback, observer replay and handoff export. Live model quality and hardware speedups remain untested.
 

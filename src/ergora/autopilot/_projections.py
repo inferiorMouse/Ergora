@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
 
-from ergora.autopilot import _workspace, benchmark
+from ergora.autopilot import _rounds, _workspace, benchmark
 from ergora.definitions import workflows as workflow_definitions
 
 PROJECTION_POLICY_V1 = "leaf-projection-v1"
@@ -65,6 +65,7 @@ _FACTUAL_EXTRA_KEYS = frozenset({
 })
 
 _AUTHOR_NARRATIVE_KEYS = frozenset({
+    "advisory_observations",
     "author_confidence",
     "author_narrative",
     "author_notes",
@@ -170,10 +171,19 @@ def render_advisory_blocker_lines(blockers: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
+def dispatch_notes(run: dict, leaf: dict) -> list[dict]:
+    """Replace accumulated experiment reviews with the ledger before both prompt sizing passes."""
+    notes: list[dict] = list(run.get("feedback_notes") or ())
+    if not _rounds.is_optimization_loop(run):
+        return notes
+    return [note for note in notes if note["source"] != "independent-reviewer"
+            or (leaf["path"] != "root/plan" and note["round"] == run["round"])]
+
+
 def reviewer_feedback_guard(
-    leaf: dict[str, Any], notes: list[dict[str, Any]], current_round: int, receipt_backed: bool,
+    leaf: dict[str, Any], notes: list[dict[str, Any]], current_round: int, receipt_backed: bool, *, run: dict | None = None,
 ) -> str | None:
-    if receipt_backed:
+    if receipt_backed or (run and _rounds.is_optimization_loop(run)):
         return None
     if leaf.get("role") == "reviewer":
         current_sources = {note.get("source") for note in notes if note.get("round") == current_round}
@@ -189,12 +199,12 @@ def render_factual_tail_lines(run: dict[str, Any], leaf: dict[str, Any]) -> list
     ]
     lines = render_advisory_blocker_lines(advisories)
     notes = [
-        note for note in (run.get("feedback_notes") or ())
+        note for note in dispatch_notes(run, leaf)
         if isinstance(note, dict) and feedback_note_visible_for_reviewer(note, run=run)
     ]
     if notes:
         lines.extend(["", FEEDBACK_HEADING])
-        if guard := reviewer_feedback_guard(leaf, notes, int(run.get("round") or 1), receipt_backed=False):
+        if guard := reviewer_feedback_guard(leaf, notes, int(run.get("round") or 1), receipt_backed=False, run=run):
             lines.append(guard)
         lines.extend(f"- [round {note['round']} / {note['source']}] {note['note']}" for note in notes)
     return lines
@@ -1207,13 +1217,8 @@ def _authoritative_clarifications(extra: dict[str, Any]) -> list[dict[str, Any]]
 
 
 def _workspace_receipt_is_clean(selected: dict[str, Any]) -> bool:
-    if "git_status_ok" in selected:
-        return (
-            selected.get("git_status_ok") is True
-            and isinstance(selected.get("git_status_short"), list)
-            and not selected["git_status_short"]
-            and selected.get("working_tree_dirty") is not True
-        )
+    if "git_status_ok" in selected or "post_acceptance_status_ok" in selected:
+        return _workspace.verified_clean(selected)
     if "working_tree_dirty" in selected:
         return selected.get("working_tree_dirty") is False and not selected.get("git_status_short")
     return False
@@ -1586,6 +1591,12 @@ def _build_contract_section(
     if clarifications:
         contract["binding_clarifications"] = clarifications
     return contract
+
+
+def planner_ledger_lines(run: dict, leaf: dict, number: int) -> list[str]:
+    contract = _build_contract_section(run, leaf, _extract_extra(run), effective_run_projection(run, leaf))
+    ledger = _rounds.experiment_ledger(run, number, contract)
+    return ["", "Experiment Ledger (host-settled):", json.dumps(ledger, sort_keys=True, ensure_ascii=False, separators=(",", ":"))]
 
 
 def _build_subject_section(

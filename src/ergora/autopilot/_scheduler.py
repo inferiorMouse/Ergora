@@ -226,6 +226,7 @@ def _verification_policy_for_entry(run: dict[str, Any], leaf: dict, entry: dict[
         has_leaf_timeout_cap=bool(entry.get("has_leaf_timeout_cap", False)),
         mcp_identity=_agent_receipts.mcp_identity(run["run_id"], entry["node"], entry["round"], grant),
         require_repo_view=_agent_receipts.requires_candidate_repo_view(run, leaf),
+        trial_review=_store.is_optimization_loop(run) and leaf["path"] == "root/review",
     )
 
 
@@ -335,26 +336,6 @@ def finalize_stopping_if_idle(ctx: ExecContext, run_id: str) -> None:
                 )
     except (OSError, ValueError):
         pass
-
-
-def _record_reconciliation_locked(
-    ctx: ExecContext,
-    run: dict[str, Any],
-    leaf_path: str,
-    outcome: LeafOutcome,
-) -> None:
-    nstate = run["node_states"][leaf_path]
-    run["status"] = "needs_reconciliation"
-    run["stop_reason"] = outcome.summary
-    run["reconciliation"] = {
-        "recorded_at": now(),
-        "node": leaf_path,
-        "agent_run_id": nstate.get("last_run_id"),
-        "input_digest": nstate.get("last_input_digest"),
-        "observed_status": outcome.status,
-        "reason": outcome.summary,
-    }
-    _events.append_event(ctx.run_dir, "reconciliation_required", run["reconciliation"], on_event=ctx.on_event)
 
 
 def _entry_capture_key(run_dir: Path, entry: dict[str, Any]) -> str | None:
@@ -721,7 +702,7 @@ def reconcile_in_flight_locked(ctx: ExecContext, run: dict[str, Any], observed=N
         )
     _store.set_in_flight_leaves(run, remaining_entries)
     if first_unreconciled is not None:
-        _record_reconciliation_locked(ctx, run, first_unreconciled[0], first_unreconciled[1])
+        _checkpoints.record_reconciliation(ctx, run, first_unreconciled[0], first_unreconciled[1].summary, first_unreconciled[1].status)
         _store.save_run_state(ctx.run_dir, run)
         return False
     return _finish_reconciled_entries(ctx, run, promoted_leaves)
@@ -871,6 +852,9 @@ def _record_pre_dispatch_failure_locked(
 ) -> dict[str, Any]:
     leaf = rejection.leaf
     err = rejection.error[:MAX_SUMMARY_CHARS]
+    if rejection.status == "needs_reconciliation":
+        _checkpoints.record_reconciliation(ctx, run, leaf["path"], err)
+        return _store.save_run_state(ctx.run_dir, run)
     nstate = run["node_states"][leaf["path"]]
     nstate["status"] = "failed"
     nstate["summary"] = err
@@ -962,7 +946,7 @@ def _finalize_window_locked(
     if first_reconcile is not None:
         if stop_reason is None:
             _reset_aborted_siblings_for_reconciliation(run, window.tickets, window.outcomes)
-        _record_reconciliation_locked(ctx, run, first_reconcile[0].leaf["path"], first_reconcile[1])
+        _checkpoints.record_reconciliation(ctx, run, first_reconcile[0].leaf["path"], first_reconcile[1].summary, first_reconcile[1].status)
         _store.save_run_state(ctx.run_dir, run)
         return False
     if stop_reason is not None:
@@ -1075,6 +1059,9 @@ def _prepare_batch_locked(
 ):
     if not batch:
         return [], None
+    if (_store.is_optimization_loop(run) and batch[0]["path"] == "root/execute"
+            and (workspace_snapshot is None or workspace_snapshot[1] != run.get("working_incumbent_head"))):
+        return [], _BackfillRejection(batch[0], "needs_reconciliation", "Workspace HEAD differs from the working incumbent")
     dispatch_ctx = replace(ctx, workspace_snapshot=workspace_snapshot) if workspace_snapshot is not None else ctx
     try:
         tickets = _dispatch.prepare_tickets_locked(
@@ -1380,8 +1367,10 @@ class _RoundWindow:
         self.ctx = ctx
         self.run_id = opening["run_id"]
         self._opening_config = opening["config"]
+        self._optimization_loop = _store.is_optimization_loop(opening)
         self._opening_leaves = {leaf["path"]: leaf for leaf in opening["leaves"]}
-        self._opening_ws_identity = (opening.get("initial_context") or {}).get("workspace_identity")
+        self._opening_context = opening["initial_context"]
+        self._incumbent = opening.get("working_incumbent_head")
         self.plan, self.frame = _round_projection(opening)
         self.started: float | None = None
         self.tickets: list[DispatchTicket] = []
@@ -1405,24 +1394,29 @@ class _RoundWindow:
         """Acquire workspace lock and run git identity/HEAD checks OUTSIDE .state.lock for an eligible workspace leaf."""
         if self._preheld_ws is not None:
             ws_stack, lock_fd, snapshot = self._preheld_ws
-            return ws_stack, lock_fd, snapshot, None, None, True
-        ws_stack = ExitStack()
+            if not self._optimization_loop:
+                return ws_stack, lock_fd, snapshot, None, None, True
+        else:
+            ws_stack = ExitStack()
+            try:
+                lock_fd = ws_stack.enter_context(_workspace.workspace_lock(ws_dir))
+            except (BlockingIOError, OSError, ValueError) as error:
+                ws_stack.close()
+                return None, None, None, error, None, False
         try:
-            lock_fd = ws_stack.enter_context(_workspace.workspace_lock(ws_dir))
-        except (BlockingIOError, OSError, ValueError) as error:
-            ws_stack.close()
-            return None, None, None, error, None, False
-        try:
-            if _workspace.should_skip_candidate_git_for_acceptance(ws_dir, self._opening_config.get("acceptance_command")):
-                ws_ident = _workspace.verify_workspace_identity(ws_dir, ws_identity, check_git_root=False)
-                curr_head = None
+            skip = _workspace.should_skip_candidate_git_for_acceptance(ws_dir, self._opening_config.get("acceptance_command"))
+            if self._optimization_loop:
+                if skip or not self._incumbent:
+                    raise ValueError("Cannot verify the admitted optimization workspace")
+                ws_ident = _workspace.verify_trial_workspace(ws_dir, self._opening_context, self._incumbent)
+                curr_head = self._incumbent
             else:
-                ws_ident = _workspace.verify_workspace_identity(ws_dir, ws_identity, check_git_root=True)
-                curr_head = _workspace.git_head(ws_dir)
+                ws_ident = _workspace.verify_workspace_identity(ws_dir, ws_identity, check_git_root=not skip)
+                curr_head = None if skip else _workspace.git_head(ws_dir)
         except (OSError, ValueError) as error:
             ws_stack.close()
             return None, None, None, None, error, False
-        return ws_stack, lock_fd, (ws_ident, curr_head), None, None, False
+        return ws_stack, lock_fd, (ws_ident, curr_head), None, None, self._preheld_ws is not None
 
     def _preverify_settlement_capture(
         self, leaf: dict[str, Any], outcome: LeafOutcome,
@@ -1530,13 +1524,14 @@ class _RoundWindow:
         ws_stack, ws_lock_fd, ws_snapshot, lock_err, verify_err, from_preheld = probed
         if ws_leaf is None:
             return None, None, None, False, None
-        if lock_err is not None:
-            self.rejection = _BackfillRejection(ws_leaf, "failed", str(lock_err))
-            return None, None, None, False, kernel.Reservation(
-                effects=kernel.NodeEffects(control=kernel.RoundControl("failed", str(lock_err), ws_leaf["path"])),
-            )
-        if verify_err is not None:
+        if verify_err is not None and not self._optimization_loop:
             raise verify_err
+        if error := lock_err or verify_err:
+            status = "needs_reconciliation" if verify_err else "failed"
+            self.rejection = _BackfillRejection(ws_leaf, status, str(error))
+            return None, None, None, False, kernel.Reservation(
+                effects=kernel.NodeEffects(control=kernel.RoundControl("failed", str(error), ws_leaf["path"])),
+            )
         if from_preheld:
             self._preheld_ws = None
         return ws_stack, ws_lock_fd, ws_snapshot, True, None
@@ -2117,6 +2112,17 @@ def _apply_retry_reset_locked(
     _publish_pending_retry_event_locked(ctx, run)
 
 
+def _pause_changed_retry_workspace(ctx: ExecContext, before: dict, error: Exception) -> None:
+    if not _store.is_optimization_loop(before) or isinstance(error, BlockingIOError):
+        raise error
+    with _store.state_lock(ctx.run_dir):
+        _, run = _store.load_run_state(ctx.state, before["run_id"])
+        if run["state_sha256"] != before["state_sha256"]:
+            raise AutopilotConflictError("Run changed during workspace retry verification") from error
+        _checkpoints.record_reconciliation(ctx, run, "root/execute", str(error))
+        _store.save_run_state(ctx.run_dir, run)
+
+
 def _prepare_retry_failed_locked(
     ctx: ExecContext, run_id: str,
 ) -> tuple[ExitStack, int | None, tuple[dict[str, Any], str | None]] | None:
@@ -2126,7 +2132,11 @@ def _prepare_retry_failed_locked(
             _, pre_run = _store.load_run_state(ctx.state, run_id)
             pre_retryable, pre_completed = _validate_retryable_run_fast_locked(ctx, pre_run)
         # Phase 2: acquire workspace lock, verify manifest & all sibling/retry receipts OUTSIDE .state.lock.
-        preheld_ws = _verify_retryable_workspace_access_unlocked(pre_run, pre_retryable)
+        try:
+            preheld_ws = _verify_retryable_workspace_access_unlocked(pre_run, pre_retryable)
+        except (OSError, ValueError) as error:
+            _pause_changed_retry_workspace(ctx, pre_run, error)
+            return None
         try:
             pre_key = _retry_preverify_key(ctx, pre_run, pre_retryable, pre_completed)
             _verify_retry_manifest_unlocked(ctx, pre_run)

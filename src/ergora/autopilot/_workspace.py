@@ -28,6 +28,7 @@ from typing import Any
 
 from ergora._paths import IMPORT_ROOT
 from ergora.agents.backend_adapters.antigravity import cleanup_workspace_scratch_dir
+from ergora.agents.git_object_store import line_break_count
 from ergora.configuration import validation as contracts
 from ergora.definitions import workflows as workflow_definitions
 from ergora.evidence import agent_sources
@@ -2588,6 +2589,25 @@ def _acceptance_result_reason(
     return "passed"
 
 
+def _index_reserve(request: CaptureRequest, evidence_count: int) -> int:
+    # Title, header, two diff entries, optional acceptance streams and bounded evidence labels.
+    return 384 + (288 if request.acceptance_command is not None else 0) + evidence_count * 224
+
+
+def _indexed_capture(request: CaptureRequest, receipt: dict, sections: list[str]) -> str:
+    header = _format_capture_header(request, receipt)
+    title, rest = header.split("\n", 1)
+    # The index itself occupies a blank line, heading, header entry and one line per block.
+    end = header.count("\n") + 1 + 3 + len(sections)
+    index = ["", "## Section Index", f"- L1-L{end} Header"]
+    for section in sections:
+        start = end + 1
+        end += line_break_count(section.encode())
+        label = section.split("\n", 2)[1].removeprefix("## ").replace("\r", " ")
+        index.append(f"- L{start}-L{end} {label.encode()[:192].decode(errors='ignore')}")
+    return "\n".join([title, *index, rest]) + "".join(sections) + "\n"
+
+
 def _build_body_sections(
     *,
     body_budget: int,
@@ -2619,7 +2639,7 @@ def _build_body_sections(
 
     label = round_start_head or "empty-tree"
     _, diff_truncated = _append_section(f"## Round Diff vs {label}", "diff", *round_diff)
-    if baseline_head and baseline_head != round_start_head:
+    if baseline_head and baseline_head != round_start_head and base_diff[0] != round_diff[0]:
         _, base_truncated = _append_section(f"## Cumulative Diff vs Baseline {baseline_head}", "diff", *base_diff)
         diff_truncated |= base_truncated
 
@@ -2880,7 +2900,7 @@ def _fit_receipt_to_budget(
         # The longest notice assumes all sections clipped. JSON false takes one more byte than true.
         worst = {**candidate, "captured_evidence_files": worst_inventory,
                  "diff_truncated": True, "truncated_evidence_files": len(dropped)}
-        header_bytes = len(_format_capture_header(request, worst).encode("utf-8"))
+        header_bytes = len(_format_capture_header(request, worst).encode("utf-8")) + _index_reserve(request, len(dropped))
         worst["diff_truncated"] = False
         if max(header_bytes, _sidecar_size_upper_bound(request, worst)) <= _MAX_RECEIPT_SIDECAR_BYTES:
             return candidate, inventory_paths, header_bytes + 1
@@ -4264,7 +4284,7 @@ def capture_round_evidence(
     receipt["captured_evidence_files"] = inventory
     receipt["diff_truncated"] = diff_truncated
     receipt["truncated_evidence_files"] = sum(item["truncated"] for item in inventory)
-    markdown = _format_capture_header(request, receipt) + "".join(body_sections) + "\n"
+    markdown = _indexed_capture(request, receipt, body_sections)
     seal_request = request
     if acceptance_output is not None:
         if request.stop_requested is not None and request.stop_requested():
@@ -4419,7 +4439,7 @@ def _seal_capture_from_outcome_journal(run_dir: Path, agent_run_id: str, outcome
     }
     out_text = outcome.get("stdout_text", "") if isinstance(outcome.get("stdout_text"), str) else ""
     err_text = outcome.get("stderr_text", "") if isinstance(outcome.get("stderr_text"), str) else ""
-    header_reserve = len(_format_capture_header(req, recovered_receipt).encode("utf-8")) + 1
+    header_reserve = len(_format_capture_header(req, recovered_receipt).encode("utf-8")) + 1 + _index_reserve(req, 0)
     body_sections, _, _ = _build_body_sections(
         body_budget=MAX_WORKSPACE_ARTIFACT_BYTES - header_reserve,
         round_start_head=req.round_start_head,
@@ -4430,7 +4450,7 @@ def _seal_capture_from_outcome_journal(run_dir: Path, agent_run_id: str, outcome
         inventory_paths=[],
         acceptance_output=(acc, out_text, err_text),
     )
-    markdown = _format_capture_header(req, recovered_receipt) + "".join(body_sections) + "\n"
+    markdown = _indexed_capture(req, recovered_receipt, body_sections)
     _register_workspace_capture(run_dir, req, markdown, recovered_receipt, allow_finish_on_deadline=True)
     with suppress(OSError):
         _acceptance_outcome_path(run_dir, agent_run_id).unlink(missing_ok=True)
@@ -4887,6 +4907,15 @@ def _strip_commit_subject_lines(entries: list[str]) -> list[str]:
     return result
 
 
+def verified_clean(receipt: dict[str, Any]) -> bool:
+    return (
+        receipt.get("git_status_ok") is True
+        and receipt.get("git_status_short") == []
+        and receipt.get("post_acceptance_status_ok") is not False
+        and receipt.get("working_tree_dirty") is not True
+    )
+
+
 def render_workspace_receipt_lines(
     receipt: dict[str, Any],
     *,
@@ -4896,8 +4925,10 @@ def render_workspace_receipt_lines(
     status_lines = receipt.get("git_status_short") or []
     commits = receipt.get("round_commits") or []
     files = receipt.get("captured_evidence_files") or []
-    if receipt.get("git_status_ok") is True and receipt.get("post_acceptance_status_ok", True) is True:
-        dirty_summary = ", ".join(status_lines[:10]) if status_lines else "(clean)"
+    if verified_clean(receipt):
+        dirty_summary = "(clean)"
+    elif status_lines and receipt.get("git_status_ok") is True and receipt.get("post_acceptance_status_ok") is not False:
+        dirty_summary = ", ".join(status_lines[:10])
     else:
         errors = "; ".join(str(item) for item in (receipt.get("git_errors") or ())[:3]) or "git status failed"
         dirty_summary = f"(UNVERIFIED — {errors})"
@@ -4965,6 +4996,8 @@ class WorkspaceRollbackRequest:
     expected_identity: dict[str, Any] | None = None
     to_round: int | None = None
     intent_dir: Path | None = None
+    expected_abandoned_head: str | None = None
+    expected_branch: str | None = None
 
 
 @dataclass(frozen=True)
@@ -5261,7 +5294,23 @@ def _verify_commit_exists(workspace: Path, oid: str | None, *, label: str) -> st
     return oid
 
 
-def _verify_rollback_head_ref(git_dirs: tuple[Path, Path, Path]) -> None:
+def workspace_branch(workspace: Path) -> str:
+    return _verify_rollback_head_ref(verify_worktree_git_dirs(workspace))
+
+
+def verify_trial_workspace(workspace: Path, context: dict, expected_head: str) -> dict:
+    """Check the admitted branch and clean commit while the caller holds workspace_lock."""
+    identity = verify_workspace_identity(workspace, context["workspace_identity"], check_git_root=True)
+    dirs = verify_worktree_git_dirs(workspace)
+    if _verify_rollback_head_ref(dirs) != context["workspace_branch"]:
+        raise ValueError("Workspace branch changed since admission")
+    if _verified_real_git_head(workspace, dirs, label="Workspace HEAD") != expected_head:
+        raise ValueError("Workspace HEAD differs from the expected trial commit")
+    _check_workspace_clean_for_rollback(workspace, dirs)
+    return identity
+
+
+def _verify_rollback_head_ref(git_dirs: tuple[Path, Path, Path]) -> str:
     _, real_git_dir, _ = git_dirs
     raw_head = read_regular_bytes(real_git_dir / "HEAD", max_bytes=4096).decode("utf-8", errors="strict").strip()
     if raw_head.startswith("ref:"):
@@ -5272,6 +5321,7 @@ def _verify_rollback_head_ref(git_dirs: tuple[Path, Path, Path]) -> None:
             )
     elif not _HEX_HASH_RE.fullmatch(raw_head):
         raise ValueError(f"Refusing rollback: malformed workspace HEAD {raw_head!r}")
+    return raw_head if raw_head.startswith("ref:") else "detached"
 
 
 def _verified_real_git_head(workspace: Path, git_dirs: tuple[Path, Path, Path], *, label: str) -> str:
@@ -5361,6 +5411,7 @@ def _load_rollback_intent(request: WorkspaceRollbackRequest) -> dict[str, Any] |
         or doc.get("target_head") != request.target_head
         or not isinstance(ref, str)
         or not ref.startswith(f"refs/ergora/abandoned/{request.run_id}/")
+        or (request.expected_abandoned_head is not None and request.expected_abandoned_head != abandoned_head)
         or not isinstance(abandoned_head, str)
         or not _HEX_HASH_RE.fullmatch(abandoned_head)
     ):
@@ -5478,11 +5529,13 @@ def _ensure_abandoned_ref_with_intent(
     intent = _load_rollback_intent(request)
     preferred_ref: str | None = None
     if intent is not None:
-        _check_workspace_clean_for_rollback(workspace, git_dirs, check_untracked=False)
+        _check_workspace_clean_for_rollback(workspace, git_dirs, check_untracked=request.expected_abandoned_head is not None)
         recovered = _recover_from_rollback_intent(workspace, git_dirs, intent, tip_sha, target_head)
         if recovered is not None:
             return recovered
         preferred_ref = str(intent["abandoned_ref"])
+    if request.expected_abandoned_head is not None and request.expected_abandoned_head != tip_sha:
+        raise ValueError("Workspace HEAD differs from the expected abandoned commit")
     _check_workspace_clean_for_rollback(workspace, git_dirs, target_head=target_head, check_untracked=True)
     abandoned_ref, needs_create = _select_abandoned_ref(
         workspace, git_dirs, request, heads, preferred_ref=preferred_ref,
@@ -5512,13 +5565,20 @@ def rollback_workspace_to_commit(
     with workspace_lock(workspace):
         verify_workspace_identity(workspace, expected=request.expected_identity, check_git_root=True)
         git_dirs = verify_worktree_git_dirs(workspace)
-        _verify_rollback_head_ref(git_dirs)
+        branch = _verify_rollback_head_ref(git_dirs)
+        if request.expected_branch is not None and request.expected_branch != branch:
+            raise ValueError("Workspace branch changed since admission")
         tip_sha = _verified_real_git_head(workspace, git_dirs, label="Current workspace HEAD")
         target_head = _verify_commit_exists(workspace, request.target_head, label="Verified rollback round_end_head")
         ref_or_result = _ensure_abandoned_ref_with_intent(workspace, git_dirs, request, (tip_sha, target_head))
         if isinstance(ref_or_result, RollbackGitResult):
             return ref_or_result
         abandoned_ref = ref_or_result
+        if request.expected_abandoned_head is not None:
+            if (_verify_rollback_head_ref(git_dirs) != branch
+                    or _verified_real_git_head(workspace, git_dirs, label="Pre-reset HEAD") != tip_sha):
+                raise ValueError("Workspace HEAD changed before restoration")
+            _check_workspace_clean_for_rollback(workspace, git_dirs, target_head=target_head)
         ok, _, _, err = _run_real_git(workspace, git_dirs, ["reset", "--hard", target_head], max_bytes=4096)
         if not ok:
             raise ValueError(f"Workspace git reset --hard {target_head} failed: {err or 'reset failed'}")
@@ -5526,5 +5586,5 @@ def rollback_workspace_to_commit(
         if post_head != target_head:
             raise ValueError(f"Post-rollback workspace HEAD {post_head!r} differs from target {target_head!r}")
         _verify_abandoned_ref_commit(workspace, git_dirs, abandoned_ref, tip_sha)
-        _check_workspace_clean_for_rollback(workspace, git_dirs, check_untracked=False)
+        _check_workspace_clean_for_rollback(workspace, git_dirs, check_untracked=request.expected_abandoned_head is not None)
         return RollbackGitResult(target_head=target_head, abandoned_ref=abandoned_ref, abandoned_head=tip_sha)

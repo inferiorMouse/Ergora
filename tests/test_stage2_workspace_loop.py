@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fixtures.autopilot_support import record_native_failure, trial_review
 
 from ergora.agents import backends, mcp, runs
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
@@ -378,9 +379,12 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
             )
             return {
                 "status": "succeeded",
-                "result": {"summary": f"committed round {round_num}", "artifacts": {"response": f"round {round_num} done"}},
+                "result": {"summary": f"committed round {round_num}", "artifacts": {"response": json.dumps({"advisory_observations": [f"round {round_num} done"]})}},
             }
         assert path == "root/review"
+        trial = trial_review(_workspace.git_head(repo), subprocess.check_output(
+            ["git", "rev-parse", "HEAD^"], cwd=repo, text=True,
+        ).strip())
         # Downstream factual reviewer receives commit IDs without author commit subjects, plus the mid-run note.
         round_short_head = subprocess.run(
             ["git", "rev-parse", "--short=7", "HEAD"], cwd=repo, capture_output=True, text=True, check=True,
@@ -393,15 +397,14 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
         if round_num == 1:
             return {
                 "status": "succeeded",
-                "summary": "MFU 35.0% below 40% target; optimize model_cost next",
                 "verdict": "request-changes",
-                "response": "Keep round 1 commit; next round reduce model_cost.",
+                "result": {**trial, "summary": "MFU 35.0% below 40% target; optimize model_cost next"},
             }
         return {
             "status": "succeeded",
             "summary": "MFU 41.2% verified with parity",
             "verdict": "approve",
-            "response": "Target exceeded and verified.",
+            "result": trial,
         }
 
     run = engine.start_run(
@@ -1778,21 +1781,6 @@ def test_stage2_workspace_retry_failed_preserves_wip_and_completed_writer(tmp_pa
 
     from ergora.interfaces import autopilot_cli
 
-    def _record_native_failure(state: State, run: dict[str, Any], path: str, status: str) -> None:
-        node = run["node_states"][path]
-        record = {
-            "kind": "composition-agent-run",
-            "project": run["project"],
-            "id": node["last_run_id"],
-            "input_digest": node["last_input_digest"],
-            "status": status,
-        }
-        with state.connect() as db:
-            db.execute(
-                "INSERT OR REPLACE INTO agent_runs VALUES (?, ?, ?)",
-                (record["id"], record["project"], json.dumps(record)),
-            )
-
     # Case A: Stage-2 workspace writer times out leaving uncommitted WIP; retry preserves WIP & injects [Retry Context].
     state_a = State(tmp_path / "home-a")
     repo_a = tmp_path / "repo-a"
@@ -1835,7 +1823,7 @@ def test_stage2_workspace_retry_failed_preserves_wip_and_completed_writer(tmp_pa
     assert failed_a["status"] == "failed"
     assert failed_a["node_states"]["root/develop"]["timeout_reason"] == "leaf_timeout"
     assert f"advance {failed_a['run_id']} --retry-failed" not in autopilot_cli.format_run_human(failed_a, state=state_a)
-    _record_native_failure(state_a, failed_a, "root/develop", "timed_out")
+    record_native_failure(state_a, failed_a, "root/develop", "timed_out")
     assert f"advance {failed_a['run_id']} --retry-failed" in autopilot_cli.format_run_human(failed_a, state=state_a)
 
     # P1 #1: Contended workspace lock during retry fails closed without destroying retryability.
@@ -1910,7 +1898,7 @@ def test_stage2_workspace_retry_failed_preserves_wip_and_completed_writer(tmp_pa
     assert failed_b["status"] == "failed"
     assert failed_b["node_states"]["root/develop"]["status"] == "completed"
     assert failed_b["node_states"]["root/review"]["status"] == "failed"
-    _record_native_failure(state_b, failed_b, "root/review", "timed_out")
+    record_native_failure(state_b, failed_b, "root/review", "timed_out")
 
     # Tampering with completed writer's sealed workspace sidecar OR repo_view metadata must block reviewer retry before mutating state.
     run_dir_b = _store.run_dir(state_b, failed_b["run_id"])
@@ -2123,7 +2111,7 @@ def test_r14_default_optimization_loop_native_dispatch_and_r13_envelope_and_inte
 ) -> None:
     from ergora.autopilot import _events
 
-    # 1. Codex R14 P1 #1: Default training-optimization-loop (wall=14400, leaf=4200 defaulted) dispatches natively.
+    # 1. Codex R14 P1 #1: Default training-optimization-loop (wall=28800, leaf=7200 defaulted) dispatches natively.
     state_opt = State(tmp_path / "home-opt")
     repo_opt = tmp_path / "repo-opt"
     _init_git_repo(repo_opt)
@@ -2171,7 +2159,7 @@ def test_r14_default_optimization_loop_native_dispatch_and_r13_envelope_and_inte
             "project": "opt-demo",
             "workflow": "training-optimization-loop",
             "workspace_dir": str(repo_opt),
-            "goal": "Verify default 4200s optimization-loop native dispatch",
+            "goal": "Verify default 7200s optimization-loop native dispatch",
             "auto_accept": True,
             "budget": {"max_rounds": 1},
             "routing": {
@@ -2184,7 +2172,7 @@ def test_r14_default_optimization_loop_native_dispatch_and_r13_envelope_and_inte
         },
         options=engine.StartOptions(auto_advance=False),
     )
-    assert admitted["config"]["budget"]["leaf_timeout_seconds"] == 4200
+    assert admitted["config"]["budget"]["leaf_timeout_seconds"] == 7200
     assert "wall_seconds" in admitted["config"]["budget"]["defaulted_fields"]
     assert "leaf_timeout_seconds" in admitted["config"]["budget"]["defaulted_fields"]
     assert _agent_receipts.extended_wall_grant(admitted, admitted["leaves"][0]) == 4200
@@ -2192,7 +2180,7 @@ def test_r14_default_optimization_loop_native_dispatch_and_r13_envelope_and_inte
     assert completed["node_states"]["root/execute"]["status"] == "completed", completed.get("stop_reason")
     assert completed["node_states"]["root/review"]["status"] == "completed", completed.get("stop_reason")
     exec_native = runs.inspect_run(State(state_opt.root), "opt-demo", completed["node_states"]["root/execute"]["last_run_id"])["run"]
-    assert exec_native["status"] == "succeeded" and exec_native["max_timeout_seconds"] == 4200
+    assert exec_native["status"] == "succeeded" and exec_native["max_timeout_seconds"] == 7200
 
     # Codex R15 P1 #1 & #2: Per-leaf extended wall grants never leak from siblings, and incomplete timeout policies fail closed.
     from ergora.autopilot import _dispatch

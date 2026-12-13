@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from fixtures.autopilot_support import install_training_dag
+from fixtures.autopilot_support import install_training_dag, trial_review
 
 from ergora.agents import mcp as task_mcp
 from ergora.agents.backend_adapters import antigravity as antigravity_adapter
@@ -184,7 +184,7 @@ def _make_workspace_runner(
             "status": "succeeded",
             "summary": f"reviewed round {round_num} ({verdict})",
             "verdict": verdict,
-            "response": f"round {round_num} verdict={verdict}",
+            "result": trial_review(_workspace.git_head(repo), seen_start_heads[-1][1]),
         }
 
     return runner
@@ -196,11 +196,14 @@ def _run_two_rounds_to_acceptance(
     *,
     max_rounds: int = 4,
     human_gates: tuple[str, ...] = (),
+    detached: bool = False,
 ) -> tuple[State, Path, dict[str, Any], dict[str, str], list[tuple[int, str]]]:
     _mock_supported_task_mcp_preflight(monkeypatch)
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
     baseline_head = _init_git_repo(repo)
+    if detached:
+        _git_output(repo, "checkout", "-q", "--detach")
     projects.create(state, "demo", repo)
     seen_start_heads: list[tuple[int, str]] = []
     runner = _make_workspace_runner(
@@ -273,6 +276,7 @@ def test_rollback_happy_path_round2_to_round1_then_round3(
     assert _git_output(repo, "rev-parse", "--verify", f"{expected_ref}^{{commit}}") == heads["r2"]
 
     # Monotonic round advance and full live-state reset while preserving immutable audit history.
+    assert rolled["working_incumbent_head"] == rolled["working_incumbent_view"]["commit"] == heads["r1"]
     assert rolled["round"] == 3
     assert rolled["cursor"] == 0
     assert rolled["status"] == "running"
@@ -953,19 +957,9 @@ def test_rollback_current_round_unborn_head_and_workspace_lock_conflict(
         },
         options=engine.StartOptions(leaf_runner=noop_runner),
     )
-    assert run_unborn["status"] == "awaiting_acceptance"
-    assert run_unborn["node_states"]["root/execute"]["workspace_receipt"]["round_end_head"] is None
-    with pytest.raises(ValueError, match="missing or invalid verified round_end_head"):
-        engine.decide_run(
-            state_unborn,
-            run_unborn["run_id"],
-            "rollback",
-            engine.DecisionOptions(
-                to_round=1,
-                expected_decision_id=run_unborn["pending_decision"]["decision_id"],
-                auto_advance=False,
-            ),
-        )
+    assert run_unborn["status"] == "needs_reconciliation"
+    assert run_unborn["pending_decision"] is None
+    assert run_unborn["node_states"]["root/execute"]["status"] == "pending"
 
     # Owner-backed rollback without expected_decision_id fails closed at _commit_pending_decision.
     owner_ctx = _checkpoints.ExecContext(state_unborn, _store.run_dir(state_unborn, run_unborn["run_id"]))
@@ -1005,7 +999,8 @@ def test_rollback_native_run_passes_observer_input_and_handoff(
             commit_val = None
         elif request.role == "reviewer":
             verdict = "request-changes" if exec_calls[0] == 1 else "approve"
-            reply = {"summary": f"Reviewed ({verdict})", "decision": verdict, "artifacts": {"response": f"verdict={verdict}"}}
+            reply = {"summary": f"Reviewed ({verdict})", "decision": verdict,
+                     **trial_review(_workspace.git_head(repo), _git_output(repo, "rev-parse", "HEAD^"))}
             commit_val = None
         else:
             exec_calls[0] += 1
@@ -1319,7 +1314,9 @@ def test_rollback_blocks_assume_unchanged_skip_worktree_and_ignored_collision(
                 subprocess.run(["git", "commit", "-qm", "round 2 ignores cached.dat"], cwd=repo, check=True)
             return {"status": "succeeded", "summary": f"r{round_num}", "response": f"r{round_num}"}
         verdict = "request-changes" if round_num == 1 else "approve"
-        return {"status": "succeeded", "summary": verdict, "verdict": verdict, "response": verdict}
+        return {"status": "succeeded", "summary": verdict, "verdict": verdict,
+                "result": trial_review(_workspace.git_head(repo), _git_output(repo, "rev-parse", "HEAD^"))
+                if req["leaf"]["path"] == "root/review" else {}}
 
     run = engine.start_run(
         state,
@@ -1720,7 +1717,7 @@ def test_rollback_mid_crash_ref_idempotency_and_options_git_status_ok_parity(
             "root/execute": {
                 "status": "completed",
                 "completed_round": 1,
-                "workspace_receipt": {"git_status_ok": False, "round_end_head": heads["r1"]},
+                "workspace_receipt": {"git_status_ok": False, "git_status_short": [], "round_end_head": heads["r1"]},
             }
         },
     }
@@ -1733,12 +1730,12 @@ def test_rollback_mid_crash_ref_idempotency_and_options_git_status_ok_parity(
             "root/ws-a": {
                 "status": "completed",
                 "completed_round": 1,
-                "workspace_receipt": {"git_status_ok": True, "round_end_head": heads["r1"]},
+                "workspace_receipt": {"git_status_ok": True, "git_status_short": [], "round_end_head": heads["r1"]},
             },
             "root/ws-b": {
                 "status": "completed",
                 "completed_round": 1,
-                "workspace_receipt": {"git_status_ok": False, "round_end_head": heads["r2"]},
+                "workspace_receipt": {"git_status_ok": False, "git_status_short": [], "round_end_head": heads["r2"]},
             },
         },
     }
@@ -1801,18 +1798,9 @@ def test_rollback_mid_crash_ref_idempotency_and_options_git_status_ok_parity(
             options=engine.StartOptions(leaf_runner=runner_g),
         )
     assert run_g["node_states"]["root/execute"]["workspace_receipt"]["git_status_ok"] is False
-    assert "rollback" not in run_g["pending_decision"]["options"]
-    with pytest.raises(ValueError, match="does not have a verified git status receipt"):
-        engine.decide_run(
-            state_g,
-            run_g["run_id"],
-            "rollback",
-            engine.DecisionOptions(
-                to_round=1,
-                expected_decision_id=run_g["pending_decision"]["decision_id"],
-                auto_advance=False,
-            ),
-        )
+    assert run_g["status"] == "needs_reconciliation"
+    assert run_g["pending_decision"] is None
+    assert not _checkpoints._snapshot_has_rollback_head(run_g, ["root/execute"])
 
     # Simulate mid-rollback crash where primary abandoned ref already exists pointing to exact tip_sha (heads["r2"]).
     primary_ref = f"refs/ergora/abandoned/{run_id}/r2"
@@ -1975,8 +1963,7 @@ def test_rollback_blocks_self_crafted_evil_wt_and_symlinked_refs_under_detached_
         _remove_dir_link(mid_link)
 
     # Detached HEAD + directory link at .git/refs/ergora escaping outside .git
-    state, repo, run, heads, _ = _run_two_rounds_to_acceptance(tmp_path / "det_case", monkeypatch)
-    subprocess.run(["git", "checkout", "-q", "--detach", heads["r2"]], cwd=repo, check=True)
+    state, repo, run, heads, _ = _run_two_rounds_to_acceptance(tmp_path / "det_case", monkeypatch, detached=True)
     outside = tmp_path / "outside_refs"
     outside.mkdir()
     ergora_refs_link = repo / ".git" / "refs" / "ergora"
@@ -2028,7 +2015,9 @@ def test_rollback_fast_ignored_dir_scan_and_nested_git_repo_collision(
                 subprocess.run(["git", "commit", "-qm", "r2 ignores sub build venv"], cwd=repo, check=True)
             return {"status": "succeeded", "summary": f"r{round_num}", "response": f"r{round_num}"}
         verdict = "request-changes" if round_num == 1 else "approve"
-        return {"status": "succeeded", "summary": verdict, "verdict": verdict, "response": verdict}
+        return {"status": "succeeded", "summary": verdict, "verdict": verdict,
+                "result": trial_review(_workspace.git_head(repo), _git_output(repo, "rev-parse", "HEAD^"))
+                if req["leaf"]["path"] == "root/review" else {}}
 
     run = engine.start_run(
         state,
@@ -2465,7 +2454,9 @@ def test_rollback_blocks_ignored_subdir_under_tracked_file_in_target_head(
                 subprocess.run(["git", "commit", "-qm", "r2 ignores nested subdirs"], cwd=repo, check=True)
             return {"status": "succeeded", "summary": f"r{round_num}", "response": f"r{round_num}"}
         verdict = "request-changes" if round_num == 1 else "approve"
-        return {"status": "succeeded", "summary": verdict, "verdict": verdict, "response": verdict}
+        return {"status": "succeeded", "summary": verdict, "verdict": verdict,
+                "result": trial_review(_workspace.git_head(repo), _git_output(repo, "rev-parse", "HEAD^"))
+                if req["leaf"]["path"] == "root/review" else {}}
 
     run = engine.start_run(
         state,

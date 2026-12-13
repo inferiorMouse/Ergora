@@ -533,6 +533,7 @@ def _verify_run_acceptance(
             f"Autopilot run {safe_run_id} acceptance_report verdict is {report['verdict']!r}; expected 'accepted'"
         )
 
+    _checkpoints.verify_settled_incumbent(run, report)
     decisions = run.get("decision_history")
     human_accepted = isinstance(decisions, list) and any(
         isinstance(item, dict)
@@ -1313,6 +1314,7 @@ def _build_training_experiment_payload(
         },
         "predecessor_receipts": predecessor_receipts,
         "proposed_candidate_summary": {
+            **_checkpoints.incumbent_fields(run),
             "goal": initial_ctx.get("goal"),
             "acceptance_note": run.get("acceptance_note"),
             "all_reviews_approved": bool(report.get("all_reviews_approved")),
@@ -1547,6 +1549,7 @@ def export_execution_handoff(
         "leaf_receipts": verified_receipts,
         "payload": kind_payload,
         **_benchmark_handoff_fields(run),
+        **_checkpoints.incumbent_fields(run),
     }
     if acceptance.owner_head_sha256 is not None:
         body["owner_head_sha256"] = acceptance.owner_head_sha256
@@ -1632,6 +1635,7 @@ def _verify_handoff_matches_run(
         or record.get("preview_sha256") != run.get("preview_sha256")
         or record.get("run_state_sha256") != run.get("state_sha256")
         or record.get("round") != run.get("round")
+        or any(record.get(k) != v for k, v in _checkpoints.incumbent_fields(run).items())
         or record.get("receipts_sha256") != verified_receipts_sha256
         or record.get("owner_head_sha256") != owner_head_sha256
     ):

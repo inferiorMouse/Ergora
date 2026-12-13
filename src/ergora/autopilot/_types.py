@@ -170,8 +170,10 @@ class DispatchTicket:
     workspace_baseline_head: str | None = None
     round_start_head: str | None = None
     require_repo_view: bool = False
+    trial_review: bool = False
     acceptance_command: dict[str, Any] | None = None
     strip_commit_subjects: bool = False
+    capture_reserve_seconds: float = 0.0
 
     @property
     def timeout_sources(self) -> dict[str, str]:
@@ -190,6 +192,7 @@ class RunVerificationPolicy:
     has_leaf_timeout_cap: bool = False
     mcp_identity: dict | None = None
     require_repo_view: bool = False
+    trial_review: bool = False
 
 
 @dataclass(frozen=True)
