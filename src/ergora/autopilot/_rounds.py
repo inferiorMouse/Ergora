@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ergora.autopilot._types import MAX_RUN_STATE_BYTES
+from ergora.autopilot.specialist_selection import admission_coverage
 from ergora.identity import canonical_json_bytes, canonical_sha256
 from ergora.storage.assets import (
     check_document_tree,
@@ -26,7 +27,7 @@ from ergora.storage.assets import (
 def is_optimization_loop(run: dict) -> bool:
     """Only the admitted three-role loop settles a working incumbent."""
     return (
-        run.get("admission", {}).get("coverage", {}).get("kind") == "optimization-loop"
+        admission_coverage(run).get("kind") == "optimization-loop"
         and [leaf["path"] for leaf in run.get("leaves", ())] == ["root/plan", "root/execute", "root/review"]
     )
 

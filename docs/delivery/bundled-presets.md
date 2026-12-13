@@ -4,6 +4,12 @@ English · [简体中文](../zh-CN/delivery/bundled-presets.md) · [Current plan
 
 The bundled presets cover specialist training optimization, closed-loop Stage-2 training optimization, optional blind optimization proposals with bounded calibration, closed-loop Stage-2 planning/development and skill-composable troubleshooting, orthogonal engineering review, training flow mapping, evidence reporting, optimization reporting and Stage-2 template authoring.
 
+## Project Skills and optimization presets
+
+[Autopilot](../operations/autopilot.md) resolves Skills by project and tree digest and reopens only frozen copies. Blind proposers reject extra Skills. The starter selects the training optimization loop. The seven-leaf specialist preset keeps nineteen directions and uses `fsdp-sharding` in the parallel memory group.
+
+Linux source tests covered CLI and profile selection, resume after moving the project head and removing the original copy, and attachment access by selected leaves. All thirteen prior root bindings and twelve historical coverage bodies matched the previous bytes. A specialist handoff test exposed missing leaves and malformed coverage reaching the scheduler and loop classifier before validation. After correction, 22 focused handoff, workspace, blind proposal and Skill checks passed. Live model behavior and training performance remain unmeasured.
+
 ## Read-only admission
 
 Autopilot and independent leaf calls prefer Task MCP when the selected backend and host support it. Admission explains any fallback to text-only. Required frozen evidence still needs a native Task MCP route. Standalone graphs and historical replay retain text-only execution.

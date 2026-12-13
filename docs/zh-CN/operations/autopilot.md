@@ -4,42 +4,46 @@
 
 `ergora workflow autopilot` 支持通过 3–5 行 YAML、TOML 或 JSON 配置（或保存后的可复用配置档）一键启动工作流：在冻结清单与预算上限内**默认自动提出并自动独立审查**，允许在运行前或运行中为编译后的 Agent 叶节点或 `final_accept` 设置 `human` 人工检查点，支持在 CLI、TUI 与 Web 控制台实时观测运行进度，支持将验收通过的提案安全交接给正式训练或开发准备链路，并提供中英双语持久化**模板监管者**对话入口。
 
-## 1. 快速上手：4 行配置
+## 1. 快速上手
 
-编写一份极简配置文件（支持 `.yaml`、`.yml`、`.toml` 或 `.json`）：
-
-```yaml
-project: demo-opt
-workflow: training-optimization
-goal: 分析前向计算瓶颈并提出配对 A/B 优化方案
-budget:
-  wall_seconds: 1800
-```
-
-`training-optimization`（`ergora-training-specialist-proposal@1.0.13`）是默认预设，用于并行瓶颈筛选。通过 `ergora workflow presets` 离线查看准确根版本与经校验的 `coverage`。内置分析、规划与监管叶默认绑定 `antigravity-cli`（`gemini-4-neon-xhigh`、`effort: "xhigh"`），执行叶（`ergora-optimization-executor`、`ergora-dev-implementer`）默认绑定 `codex`（`gpt-6.3-astra`、`reasoning_effort: "high"`、`sandbox: "current-container"`），`engineering-review` 默认采用 2× `gemini-4-neon-xhigh`（`architecture`、`code-quality`）+ 2× `codex` `gpt-6.3-astra` `xhigh`（`correctness`、`test-quality`）；在原生 Windows 或切换后端时，请在 `routing` 中显式指定目标后端、模型、满足下限的推理强度以及 `allow_provider_switch: true` 与 `backend_reason`。
-
-如需针对已知瓶颈显式筛选领域子集，可配置顶层可选字段 `specialist_groups`（省略时默认运行全部 4 组），并可按需配合 `inputs.source_excerpts` 与 `inputs.carryover_blockers` 使用：
+运行 `ergora workflow autopilot init --out autopilot.yaml` 生成配置，填写项目和目标。默认的 `training-optimization-loop` 每轮依次进行只读规划、工作区执行和独立测量审查。将 `WORKTREE` 设为干净的 Git 工作树绝对路径，启动时通过 `--workspace-dir` 传入，授权执行叶修改文件并运行命令。
 
 ```yaml
 project: demo-opt
-workflow: training-optimization
-specialist_groups: [kernels-compile, parallel-memory]
-goal: 消除重编译抖动并回收激活显存余量
-budget:
-  wall_seconds: 1800
+workflow: training-optimization-loop
+goal: 在保持数值一致的前提下降低训练单步耗时
 ```
-
-保存为 `$ERGORA_HOME/autopilot/profiles/` 下的可复用配置档，之后单命令即可启动任务：
 
 ```bash
-ergora workflow autopilot profile save opt-train ./autopilot.yaml
+ergora workflow autopilot start autopilot.yaml --workspace-dir "$WORKTREE"
+```
+
+如只需并行筛查瓶颈，可用 `init --workflow training-optimization` 选择七叶只读专家预设。通过 `ergora workflow presets` 查看当前根版本和 `coverage`。
+
+内置分析、规划与监管叶默认绑定 `antigravity-cli`（`gemini-4-neon-xhigh`、`effort: "xhigh"`），执行叶（`ergora-optimization-executor`、`ergora-dev-implementer`）默认绑定 `codex`（`gpt-6.3-astra`、`reasoning_effort: "high"`、`sandbox: "current-container"`），`engineering-review` 默认采用 2× `gemini-4-neon-xhigh`（`architecture`、`code-quality`）+ 2× `codex` `gpt-6.3-astra` `xhigh`（`correctness`、`test-quality`）；在原生 Windows 或切换后端时，请在 `routing` 中显式指定目标后端、模型、满足下限的推理强度以及 `allow_provider_switch: true` 与 `backend_reason`。
+
+通过顶层字段 `specialist_groups` 选择与已知瓶颈相关的专家组。省略时运行全部四组。还可提供 `inputs.source_excerpts` 和 `inputs.carryover_blockers`。
+
+```yaml
+project: demo-opt
+workflow: training-optimization
+specialist_groups: [parallel-memory]
+goal: 找出降低激活显存峰值的方法
+budget:
+  wall_seconds: 1800
+```
+
+将上述专家配置写入 `specialists.yaml`，再保存为可复用的配置档。
+
+```bash
+ergora workflow autopilot profile save opt-train ./specialists.yaml
 ergora workflow autopilot start --profile opt-train --goal "降低注意力层延迟"
 ```
 
-也可以直接从文件启动而无需预先保存配置档：
+也可以直接从文件启动。
 
 ```bash
-ergora workflow autopilot start ./autopilot.yaml
+ergora workflow autopilot start ./specialists.yaml
 ```
 
 在本地 Linux 运行专家提案时，`--owner-receipts` 会记录原预留、修订保留的尝试与最终批准。使用精确的 `training-optimization` 预设，只读叶节点采用 `text-only` 或经过审计的 `task-mcp` 模式，并保留人工终审。批准或修订时提供当前的 `--decision-id`。训练交接记录已提交的 owner head，正式执行仍需单独授权。
@@ -72,9 +76,32 @@ ergora workflow autopilot start review.json --leaf-skill root/correctness=ergora
 
 运行 `ergora workflow presets` 或 `ergora project skill list PROJECT` 可查看所有内置共享 Skill 的 ID。
 
-配置文件和已保存的配置档都支持 `"leaf_skills": {"root/correctness": "ergora-pretraining-reviewer"}`。键为 Agent 叶节点的完整路径，值为单个 ID 或 ID 列表。可重复使用该命令行选项，向配置追加 Skill。每个叶节点按 ID 排序并去重后加载。
+配置文件和已保存的配置档都支持 `"leaf_skills": {"root/correctness": "ergora-pretraining-reviewer"}`。键为 Agent 叶节点的完整路径，值为单个选择器或选择器列表。可重复使用该命令行选项，向配置追加 Skill。每个叶节点按选择器排序并去重后加载。
 
 每棵完整的 Skill 目录树在运行中只冻结一份。准入记录按叶节点列出 Skill ID、目录树摘要及相对于运行目录的路径。只有被选中的叶节点能在其读取授权内收到对应指令与附件句柄。文本模式将附属文件内联到提示中，任务 MCP 模式通过 URI 提供读取。准入时检查完整提示的字节上限，推进和重试都会在派发前复核冻结目录树。独立导出包包含整个工作流，供操作者独立核验。后端仅接收所选叶节点的提示，任务 MCP 模式还会提供该叶获准读取的 URI。
+
+### 将个人知识库绑定到叶节点
+
+将私有框架或基础设施说明放在仓库外的 Skill 目录中，无需提交。目录名须与 `SKILL.md` 中的 `name` 一致，限 1–64 个小写英文字母或数字，词间可用单个连字符。前缀 `ergora-` 由内置 Skill 保留。
+
+```bash
+ergora project skill import demo-opt ../local-guide
+```
+
+将导入结果中的完整 `digest`（64 位小写十六进制）赋给 `DIGEST`，在同一项目的 `engineering-review` 运行中使用。
+
+```bash
+ergora workflow autopilot start review.json --leaf-skill "root/correctness=project:local-guide@${DIGEST}"
+```
+
+也可以在配置文件或配置档中将 `<sha256>` 替换为该摘要。
+
+```yaml
+leaf_skills:
+  root/correctness: ["project:local-guide@<sha256>"]
+```
+
+同一运行中每个名称只能绑定一个版本，盲提案叶禁止追加 Skill。准入记录会保存选择器与来源。恢复时只读取冻结清单，切换当前版本或删除本地副本都不会影响已准入的运行。所选后端能读取这些内容，请妥善保护运行目录和导出包。
 
 ### 运行专家基准测试
 

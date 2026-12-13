@@ -1,11 +1,11 @@
 ---
 name: ergora-domain-parallel-memory-analyst
-description: Co-account parallelism meshes, Megatron FSDP, hierarchical CP, activation recompute, memory headroom, and CPU offloading with evidence-first pruning.
+description: Co-account parallelism meshes, FSDP sharding, hierarchical CP, activation recompute, memory headroom, and CPU offloading with evidence-first pruning.
 ---
 
 # Parallelism and unified memory ledger
 
-1. **Scope and brevity**: Cover `parallelism`, `megatron-fsdp`, `hierarchical-cp`, `activation-recompute`, `memory-tuning`, and `cpu-offloading`. Be concise: emit findings ONLY for directions where actual evidence changes a design decision; prune inapplicable directions in one compact line (for example skip `hierarchical-cp` on short context or `cpu-offloading` when headroom is ample) rather than writing empty checklist rows.
+1. **Scope and brevity**: Cover `parallelism`, `fsdp-sharding`, `hierarchical-cp`, `activation-recompute`, `memory-tuning`, and `cpu-offloading`. Be concise: emit findings ONLY for directions where actual evidence changes a design decision; prune inapplicable directions in one compact line (for example skip `hierarchical-cp` on short context or `cpu-offloading` when headroom is ample) rather than writing empty checklist rows.
 2. **Focus**:
    - **Co-accounted capacity and microbatch/GAS**: Jointly account for parameters/grads/optimizer states, saved activations, comm workspaces, CUDAGraph pools, and allocator reserve on the hottest rank/phase—evaluate interactions across microbatch/GAS, EP/FSDP sharding granularity, and activation recompute together rather than holding one fixed by assumption.
    - **Allocator and lifetime hazards**: Detect `expandable_segments` thrash, non-reusable `awaiting-free` blocks, cross-layer tensor lifetimes, and redundant copies.

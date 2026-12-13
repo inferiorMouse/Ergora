@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-specialist-fanout",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "description": "Parallel four-domain readonly screening fanout over kernels/compile, MoE/comm, parallel/memory, and pipeline/schedule.",
   "resources": [
     {
@@ -106,8 +106,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-domain-parallel-memory-analyst",
-        "version": "1.0.5",
-        "digest": "cd34bee9d634b8f895354626e2fe6802162e3982f28f0415fb72c7f5bcda7edb"
+        "version": "1.0.6",
+        "digest": "5828988ad3fcc9da43849a416f172e6f601efbdb3781a9e4a3366cf9cb70385c"
       },
       "role": "performance-analyst",
       "depends_on": [],

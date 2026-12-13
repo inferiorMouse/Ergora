@@ -1143,24 +1143,49 @@ def bundle_references(composition: dict) -> tuple[dict, ...]:
     return tuple({_ref_key(ref): ref for ref in ordered}.values())
 
 
-def stage_leaf_skills(directory: Path, selection: dict[str, list[str]], *, indexed_leaves: set[str]) -> None:
-    """Pin the selected bundled trees once, independently of the published Agent bundles."""
+def _leaf_skill_instructions(tree: Path, files: dict) -> tuple[str, dict]:
+    if "SKILL.md" not in files:
+        raise ValueError(f"Missing SKILL.md for {tree.name}")
+    text = _bundle_member(tree, "SKILL.md", files).decode("utf-8-sig")
+    meta = skill_assets.parse_metadata(text)
+    if meta["name"] != tree.name or "\0" in text:
+        raise ValueError(f"Invalid SKILL.md for Skill name {tree.name}")
+    return text, meta
+
+
+def stage_leaf_skills(directory: Path, selection: dict[str, list[str]], *, indexed_leaves: set[str],
+                      project_sources: dict[str, Path] | None = None) -> None:
+    """Freeze one tree per loading name, independent of the live Skill libraries."""
     catalog = definition_bundles.shared_skill_sources(_PRESETS / "skills")
-    ids = sorted({skill for skills in selection.values() for skill in skills})
+    selectors = sorted({skill for skills in selection.values() for skill in skills})
+    names = {}
     directory.mkdir()
     pins = {}
-    for identity in ids:
-        if identity not in catalog:
-            raise ValueError(f"Unknown bundled shared Skill ID: {identity}. Available IDs: {', '.join(sorted(catalog))}")
-        source = catalog[identity]
+    for selector in selectors:
+        identity, digest = skill_assets.parse_leaf_selector(selector)
+        if identity in pins:
+            raise ValueError(f"Conflicting Skill selectors for {identity}")
+        if digest is None:
+            if identity not in catalog:
+                raise ValueError(f"Unknown bundled shared Skill ID: {identity}. Available IDs: {', '.join(sorted(catalog))}")
+            source = catalog[identity]
+        else:
+            if not project_sources or selector not in project_sources:
+                raise ValueError(f"Unresolved project Skill: {selector}")
+            source = project_sources[selector]
         original = inventory_tree(source, reject_symlink_ancestors=True, max_directories=500, max_depth=32)
+        if digest is not None and original[0] != digest:
+            raise ValueError(f"Project Skill tree differs from selector: {selector}")
         target = directory / identity
         shutil.copytree(source, target, symlinks=True, copy_function=copy_input_member)
         if inventory_tree(target, reject_symlink_ancestors=True) != original:
             raise ValueError(f"Shared Skill changed during admission: {identity}")
-        pins[identity] = {"tree_digest": original[0], "directories": original[2]}
+        _leaf_skill_instructions(target, original[1])
+        names[selector] = identity
+        pins[identity] = {"tree_digest": original[0], "directories": original[2], "selector": selector}
     (directory / "bindings.json").write_bytes(_encoded({
-        "leaves": selection, "trees": pins, "indexed_leaves": sorted(indexed_leaves),
+        "leaves": {path: [names[item] for item in items] for path, items in selection.items()},
+        "trees": pins, "indexed_leaves": sorted(indexed_leaves),
     }))
 
 
@@ -1178,18 +1203,21 @@ def _shared_skill_resource(directory: Path, identity: str, pin: dict, *, inline:
     _cov_id(identity, "Shared Skill ID")
     tree = directory / identity
     digest, files, directories = inventory_tree(tree, reject_symlink_ancestors=True, max_directories=500, max_depth=32)
-    if pin != {"tree_digest": digest, "directories": directories} or "SKILL.md" not in files:
+    provenance = {}
+    if isinstance(pin, dict) and "selector" in pin:
+        name, expected = skill_assets.parse_leaf_selector(pin["selector"])
+        if name != identity or (expected is not None and expected != digest):
+            raise ValueError(f"Frozen shared Skill tree differs from selector: {identity}")
+        provenance = {"selector": pin["selector"]}
+    if pin != {"tree_digest": digest, "directories": directories, **provenance}:
         raise ValueError(f"Frozen shared Skill tree differs from admission: {identity}")
-    text = _bundle_member(tree, "SKILL.md", files).decode("utf-8-sig")
-    meta = skill_assets.parse_metadata(text)
-    if meta["name"] != identity or "\0" in text:
-        raise ValueError(f"Invalid frozen SKILL.md for {identity}")
+    text, meta = _leaf_skill_instructions(tree, files)
     definition_bundles.check_path_spellings([*directories, *files], "Shared Skill")
     parts = [text]
     for name in files:
         if name != "SKILL.md" and inline:
             parts.append(_skill_attachment_text(_bundle_member(tree, name, files), name))
-    return {"id": identity, "kind": "skill", "path": f"leaf-skills/{identity}",
+    return {"id": identity, "kind": "skill", "path": f"leaf-skills/{identity}", **provenance,
             "digest": digest, "skill": meta, "instruction_sha256": files["SKILL.md"]["sha256"], "text": "\n\n".join(parts),
             "shared_uri": f"definitions/shared-skills/{identity}/{digest}", "inline_attachments": inline}
 
@@ -1509,7 +1537,8 @@ class _Compilation:
             if unknown:
                 raise ValueError(f"leaf_skills requires an existing Agent leaf: {', '.join(sorted(unknown))}")
             result["leaf_skills"] = {
-                path: [{"skill_id": item["id"], "tree_digest": item["digest"], "relative_path": "assets/" + item["path"]}
+                path: [{"skill_id": item["id"], "tree_digest": item["digest"], "relative_path": "assets/" + item["path"],
+                        **({"selector": item["selector"]} if "selector" in item else {})}
                        for item in resources] for path, resources in self.attached.items()
             }
         fixed_check_review(result)

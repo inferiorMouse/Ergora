@@ -25,7 +25,7 @@ from ergora.storage.state import State
 _PRESETS_ROOT = workflows._PRESETS
 _SPECIALIST_PRESET = 'training-optimization'
 _PRESET_BUNDLE_DIGESTS = {
-    _SPECIALIST_PRESET: '0511add701ddc014e08e5bae04892fdc13b16c14d7d4c6b4adf65f223095d96a',
+    _SPECIALIST_PRESET: '6d726c45183bba0526b90fd5fa9acf3d48311c3a3d7ff5de8806e729d001c82f',
     'engineering-review': '9da287449cc236f89dd0b26f3ed99bc5add6ee32bd4573ae9dceeafb490a4c10',
     'training-flow-map': '4b369d476a1115f5b8907f49f397039e72537c434f250a3f2cfdf432e7e1ca67',
     'evidence-report': '1cf391dcfd0a22a56f1fadf9bcb924bb932c0952dc2d22272c6be3cb55ebf694',
@@ -62,6 +62,8 @@ _HISTORICAL_ROOTS = {
                '2e85c2ce636bfd03baea630ff8afca3c429d9e06345017c3f3801d7df0f00bbd'),
     '1.0.12': ('7c2345a54628830de310276042da0e3d0edf0eeda7fd976d9482a942f13e89b0',
                'c72cbd2fea5702f875e1c205d3cd2869826947ef3fc386c33c6787a271ff1084'),
+    '1.0.13': ('356219e7144ac5b3f4ff8a4ffd1919629b64454432588f1c3bdb90989e0601da',
+               '5e739be80e0b1828b8f358d0d4bcc0b01ba0c5c0e99590d8f58bc1b76b272f16'),
 }
 _REPORT_SKILL = 'ergora-evidence-report'
 _REPORT_SKILL_DIGEST = '833bb2f2c9f410baeacd06569862f82dc47e41b0e5c035b87ca744ee6835e91f'
@@ -643,7 +645,7 @@ def test_training_optimization_specialists_compiles_seven_leaf_four_stage_dag_an
         ('root/probe/inventory', 'ergora-runtime-probe-analyst', '1.0.5', 'performance-analyst', []),
         ('root/specialists/kernels-compile', 'ergora-domain-kernels-compile-analyst', '1.0.6', 'kernel-tuner', ['root/probe/inventory']),
         ('root/specialists/moe-comm', 'ergora-domain-moe-comm-analyst', '1.0.6', 'performance-analyst', ['root/probe/inventory']),
-        ('root/specialists/parallel-memory', 'ergora-domain-parallel-memory-analyst', '1.0.5', 'performance-analyst', ['root/probe/inventory']),
+        ('root/specialists/parallel-memory', 'ergora-domain-parallel-memory-analyst', '1.0.6', 'performance-analyst', ['root/probe/inventory']),
         ('root/specialists/pipeline-schedule', 'ergora-domain-pipeline-schedule-analyst', '1.0.5', 'performance-analyst', ['root/probe/inventory']),
         (
             'root/design/synthesize',
@@ -680,7 +682,11 @@ def test_training_optimization_specialists_compiles_seven_leaf_four_stage_dag_an
 
     coverage = workflows.preset_coverage(_SPECIALIST_PRESET)
     assert coverage is not None and len(coverage['canonical_directions']) == 19
-    assert canonical_sha256(coverage) == '5e739be80e0b1828b8f358d0d4bcc0b01ba0c5c0e99590d8f58bc1b76b272f16'
+    directions = coverage['canonical_directions']
+    assert directions == sorted(set(directions)) and 'fsdp-sharding' in directions
+    assert 'fsdp-sharding' in coverage['optional_domain_groups']['parallel-memory']['direction_ids']
+    assert 'megatron-fsdp' not in json.dumps(coverage)
+    assert canonical_sha256(coverage) == '87f891209e146e6a91c3b88dd0e1f56a0b7964e06f06f090dfa7ba8f10b58e55'
     declared = {
         leaf['path']: (leaf['agent_id'], leaf['agent_version'], leaf['role'], leaf['depends_on'])
         for leaf in coverage['required_leaves']

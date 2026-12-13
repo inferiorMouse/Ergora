@@ -8,7 +8,7 @@ Install `training-optimization`. Run `ergora workflow presets` to check the exac
 
 ```bash
 ergora workflow install-preset training-optimization
-ergora workflow show ergora-training-specialist-proposal 1.0.8 --material
+ergora workflow show ergora-training-specialist-proposal 1.0.14 --material
 ```
 
 The runtime probe reads actual configuration and original reports to identify the effective execution path and evidence gaps. Supply a reproducible symptom, entry point, fixed workload, hardware and the original sampling window. Keep gaps `unknown` and request bounded measurements from the original runner.
@@ -22,7 +22,7 @@ Four domain groups run in parallel after `root/probe/inventory`. `root/design/sy
 | `root/probe/inventory` | profiling, performance-diagnosis, memory-snapshot, sequence-packing |
 | `root/specialists/kernels-compile` | cuda-graphs, low-precision, kernel |
 | `root/specialists/moe-comm` | tp-dp-overlap, moe-dispatcher, moe-overlap |
-| `root/specialists/parallel-memory` | memory-tuning, activation-recompute, cpu-offloading, parallelism, megatron-fsdp, hierarchical-cp |
+| `root/specialists/parallel-memory` | memory-tuning, activation-recompute, cpu-offloading, parallelism, fsdp-sharding, hierarchical-cp |
 | `root/specialists/pipeline-schedule` | recipe-model |
 | `root/measurement/review` | model-verification, cluster-resiliency |
 

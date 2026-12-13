@@ -745,7 +745,7 @@ def test_autopilot_init_valid_yaml_exclusive_output_and_no_state(tmp_path, capsy
     assert cli.main(prefix) == 0
     stdout = capsys.readouterr().out
     config = profiles.parse_config_bytes(stdout.encode(), ".yaml", require_goal=True)
-    assert config["workflow"] == "training-optimization"
+    assert config["workflow"] == "training-optimization-loop"
 
     path = tmp_path / "starter.yaml"
     command = [*prefix, "--workflow", "engineering-review", "--out", str(path)]

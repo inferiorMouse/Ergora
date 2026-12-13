@@ -284,7 +284,7 @@ ergora workflow run my-project ./conditional-review-manifest --manifest-digest M
 
 |预设|当前工作流根|用途|
 |---|---|---|
-| `training-optimization` | `ergora-training-specialist-proposal@1.0.13` | 运行时探针、四个并行领域专家、跨域综合与独立测量审查，覆盖十九个规范方向。[方向选择](../../training/specialists.md) |
+| `training-optimization` | `ergora-training-specialist-proposal@1.0.14` | 运行时探针、四个并行领域专家、跨域综合与独立测量审查，覆盖十九个规范方向。[方向选择](../../training/specialists.md) |
 | `engineering-review` | `ergora-orthogonal-review@1.0.10` | 对同一候选执行架构、代码质量、行为正确性和测试质量四项必需审查。[调用与汇总](../../review/invoke-and-aggregate.md) |
 | `training-flow-map` | `ergora-training-flow-map@1.1.7` | 对完整训练源码与配置绘制流图。调用 `root/map`。[上手示例](../../getting-started.md) |
 | `evidence-report` | `ergora-evidence-report@1.0.7` | 从原工程、实验或研究材料撰写报告。调用 `root/author`。[证据报告](../../review/evidence-reports.md) |

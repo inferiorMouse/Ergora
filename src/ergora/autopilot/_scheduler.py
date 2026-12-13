@@ -1013,13 +1013,13 @@ def _before_gate(run, leaf, originals):
         return leaf, "node_checkpoint"
     # Preserve the tool-free blind proposal, but gate workspace readers on their downstream writer.
     if leaf["readonly_safe"] and "workspace" in leaf["permissions"]["read"]:
-        downstream = revision_leaves(originals, leaf["path"])
-        for path, writer in originals.items():
-            if (
-                path in downstream and run["node_states"][path]["status"] != "completed"
-                and _needs_workspace_handoff(run["config"], writer)
-            ):
-                return writer, "workspace_handoff_required"
+        writers = [path for path, writer in originals.items()
+                   if _needs_workspace_handoff(run["config"], writer) and run["node_states"][path]["status"] != "completed"]
+        if writers:
+            downstream = revision_leaves(originals, leaf["path"])
+            for path in writers:
+                if path in downstream:
+                    return originals[path], "workspace_handoff_required"
     return leaf, None
 
 

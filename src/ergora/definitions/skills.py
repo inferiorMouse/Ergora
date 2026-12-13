@@ -12,6 +12,28 @@ from ergora.storage.assets import digest_tree
 from ergora.storage.state import State, file_lock, now
 
 
+def _valid_name(name: object) -> bool:
+    return isinstance(name, str) and len(name) <= 64 and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name) is not None
+
+
+def _check_project_name(name: str) -> None:
+    if name.startswith("ergora-"):
+        raise ValueError("The ergora- prefix is reserved for bundled Skills")
+
+
+def parse_leaf_selector(selector: object) -> tuple[str, str | None]:
+    """Return the loading name and, for a project Skill, its required tree digest."""
+    if isinstance(selector, str):
+        if _valid_name(selector):
+            return selector, None
+        if selector.startswith("project:"):
+            name, _, digest = selector.removeprefix("project:").partition("@")
+            if _valid_name(name) and re.fullmatch(r"[0-9a-f]{64}", digest):
+                _check_project_name(name)
+                return name, digest
+    raise ValueError("Invalid Skill selector. Use a bundled Skill ID or project:<name>@<64 lowercase hex digits>")
+
+
 def metadata(directory: Path) -> dict:
     return parse_metadata((directory / "SKILL.md").read_text(encoding="utf-8-sig"))
 
@@ -26,8 +48,7 @@ def parse_metadata(text: str) -> dict:
         raise ValueError("Skill frontmatter must be a mapping")
     name = frontmatter.get("name")
     description = frontmatter.get("description")
-    if (not isinstance(name, str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name)
-            or len(name) > 64 or not isinstance(description, str) or not 1 <= len(description) <= 1024):
+    if not _valid_name(name) or not isinstance(description, str) or not 1 <= len(description) <= 1024:
         raise ValueError("Agent Skills requires a lowercase kebab name (1–64) and description (1–1024)")
     return {"name": name, "description": description}
 
@@ -81,6 +102,7 @@ def import_bundle(state: State, project_id: str, source: Path, hypothesis: str =
         if digest != original_digest:
             raise ValueError("Skill source changed while importing; retry a stable source")
         meta = metadata(copy)
+        _check_project_name(meta["name"])
         if source.name != meta["name"]:
             raise ValueError("Source directory name must match the skill name")
         if parent is not None and get(state, project_id, parent)["name"] != meta["name"]:

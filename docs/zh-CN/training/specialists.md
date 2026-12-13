@@ -8,7 +8,7 @@
 
 ```bash
 ergora workflow install-preset training-optimization
-ergora workflow show ergora-training-specialist-proposal 1.0.8 --material
+ergora workflow show ergora-training-specialist-proposal 1.0.14 --material
 ```
 
 运行时探针读取实际配置和原报告，定位有效运行路径并记录缺失证据。为诊断准备可复现症状的反馈命令、实际入口、固定工作负载、硬件和原采样窗口。缺少可比报告时保留 `unknown`，由原运行方补充有界测量。
@@ -22,7 +22,7 @@ ergora workflow show ergora-training-specialist-proposal 1.0.8 --material
 | `root/probe/inventory` | `profiling`、`performance-diagnosis`、`memory-snapshot`、`sequence-packing` |
 | `root/specialists/kernels-compile` | `cuda-graphs`、`low-precision`、`kernel` |
 | `root/specialists/moe-comm` | `tp-dp-overlap`、`moe-dispatcher`、`moe-overlap` |
-| `root/specialists/parallel-memory` | `memory-tuning`、`activation-recompute`、`cpu-offloading`、`parallelism`、`megatron-fsdp`、`hierarchical-cp` |
+| `root/specialists/parallel-memory` | `memory-tuning`、`activation-recompute`、`cpu-offloading`、`parallelism`、`fsdp-sharding`、`hierarchical-cp` |
 | `root/specialists/pipeline-schedule` | `recipe-model` |
 | `root/measurement/review` | `model-verification`、`cluster-resiliency` |
 

@@ -172,7 +172,7 @@ ergora run graph leaf demo-opt "$RUN_ID" > "$WORK_DIR/original-run.json"
 
 ### 3.2 运行角色与权限边界
 
-流图叶节点分析输入源码。如需运行时探查、四个并行领域专家、方案综合和独立测量审查，请使用[优化专家](training/specialists.md)。
+流图叶节点分析输入源码。要迭代优化训练，请用 `ergora workflow autopilot init` 生成默认的 [`training-optimization-loop` 配置](operations/autopilot.md)。如需只读筛查，可选择七叶[优化专家](training/specialists.md)预设 `training-optimization`，并用 `specialist_groups: [parallel-memory]` 聚焦并行与显存问题。
 
 ### 3.3 状态与可核验的证据回执
 
@@ -217,7 +217,7 @@ ergora ui web
 
 Ergora 将三类决定彼此隔离，因此任何 Agent 消息都不会自动授予批准。
 
-1. **提案**：`ergora-training-specialist-proposal@1.0.12` 在只读权限下给出优化建议（`training-flow-map`、实验方案与测量审查）。
+1. **提案**通过 `training-optimization` 在只读权限下给出优化建议。
 2. **执行**需要为选定的作业请求显式授权。
 3. **采用**需要项目负责人核对该候选的实测结果与正确性检查。
 

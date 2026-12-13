@@ -6,6 +6,8 @@
 
 ## 当前交付
 
+自动驾驶可按摘要为叶节点冻结项目技能。起始配置默认使用训练优化闭环，七叶只读专家预设仍可单独选择。[项目技能与优化预设](delivery/bundled-presets.md#项目技能与优化预设)
+
 只读叶在准入时按后端选择任务 MCP。报告作者仅在明确要求时生成 HTML，排障工作流仅向诊断叶提供根因诊断技能。[模式选择与预设验证](delivery/bundled-presets.md#只读准入)
 
 自动驾驶在派发任何叶节点前检查受限 Codex 路由。可通过 `--codex-config` 为本次运行选择推理服务。[服务选择](delivery/graph-execution.md#codex-推理服务选择)

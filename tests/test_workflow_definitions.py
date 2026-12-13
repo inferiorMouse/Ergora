@@ -1539,7 +1539,8 @@ def test_interrupted_object_publication_retries_the_single_original_file(shared_
     assert workflows.inspect_input(owner / "second")["digest"] == result["digest"]
 
 
-def test_bound_shared_skill_preserves_tree_and_scopes_handles_to_the_selected_instance(base, monkeypatch):
+@pytest.mark.parametrize("project", [False, True])
+def test_bound_shared_skill_preserves_tree_and_scopes_handles_to_the_selected_instance(base, monkeypatch, project):
     state, agent, directory = base
     nodes = [leaf(name, agent) for name in ("inline", "indexed", "sibling")]
     common = "Instructions for all three reviewers."
@@ -1556,12 +1557,13 @@ def test_bound_shared_skill_preserves_tree_and_scopes_handles_to_the_selected_in
     attachment.chmod(0o755)
     monkeypatch.setattr(workflows, "_PRESETS", presets)
     overlay = directory / "leaf-skills"
-    workflows.stage_leaf_skills(overlay, {"root/inline": ["guide"], "root/indexed": ["guide"]},
-                                indexed_leaves={"root/indexed"})
+    digest = digest_tree(source)[0]
+    selector = f"project:guide@{digest}" if project else "guide"
+    workflows.stage_leaf_skills(overlay, {"root/inline": [selector], "root/indexed": [selector]},
+                                indexed_leaves={"root/indexed"}, project_sources={selector: source} if project else None)
     owner = directory / "run"
     frozen = workflows.prepare_manifest(state.root, "review", "1.0.0", grant(), owner / "manifest", leaf_skill_root=overlay)
     tree = owner / "manifest/assets/leaf-skills/guide"
-    digest = digest_tree(source)[0]
     assert digest == digest_tree(tree)[0]
     assert (tree / "refs/empty").is_dir()
     shutil.rmtree(presets)
@@ -1588,6 +1590,18 @@ def test_bound_shared_skill_preserves_tree_and_scopes_handles_to_the_selected_in
             assert "attachment_inventory" not in exported["request"]
             assert (directory / "export/prompt.txt").read_bytes() == prompt
             assert digest_tree(directory / "export/assets/leaf-skills/guide")[0] == digest
+
+
+def test_project_skill_staging_checks_resolved_tree_against_selector(tmp_path):
+    source = tmp_path / "guide"
+    source.mkdir()
+    (source / "SKILL.md").write_bytes(b"---\nname: guide\ndescription: Local instructions\n---\nCheck the inputs.")
+    digest = digest_tree(source)[0]
+    for name, pin, reason in (("other", digest, "name"), ("guide", "0" * 64, "tree")):
+        selector = f"project:{name}@{pin}"
+        with pytest.raises(ValueError, match=reason):
+            workflows.stage_leaf_skills(tmp_path / f"stage-{name}", {"root/inline": [selector]},
+                                        indexed_leaves=set(), project_sources={selector: source})
 
 
 @pytest.mark.parametrize("target", ["root/job", "root/restricted"])

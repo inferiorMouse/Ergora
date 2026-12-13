@@ -183,19 +183,25 @@ def _selection_proof(path: Path, details: dict, expected_sha: str) -> dict:
     return proof
 
 
-def _admission_fields(run: dict) -> tuple[dict, dict, str | None]:
-    config, workflow, admission = run.get("config"), run.get("workflow"), run.get("admission")
-    if not isinstance(config, dict) or not isinstance(workflow, dict):
-        raise ValueError("Autopilot configuration and workflow metadata must be objects")
+def admission_coverage(run: dict) -> dict:
+    """Read the admitted coverage before classifying a frozen run."""
+    admission = run.get("admission")
     if admission is not None and not isinstance(admission, dict):
         raise ValueError("Autopilot admission must be an object")
     coverage = admission.get("coverage") if admission is not None else None
     if coverage is not None and not isinstance(coverage, dict):
         raise ValueError("Autopilot admission coverage must be an object")
+    return coverage or {}
+
+
+def _admission_fields(run: dict) -> tuple[dict, dict, str | None]:
+    config, workflow = run.get("config"), run.get("workflow")
+    if not isinstance(config, dict) or not isinstance(workflow, dict):
+        raise ValueError("Autopilot configuration and workflow metadata must be objects")
     preset = workflow.get("preset")
     if preset is not None and not isinstance(preset, str):
         raise ValueError("Invalid Autopilot workflow preset")
-    return config, coverage or {}, preset
+    return config, admission_coverage(run), preset
 
 
 def benchmark_binding(config: dict) -> dict | None:

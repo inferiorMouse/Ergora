@@ -800,8 +800,8 @@ def _register_run_parsers(ops: Any) -> None:
         help="Inference settings only. Restricted Codex leaves pass --ignore-user-config and require an explicit "
              "config for a custom provider. Native tool and permission settings are ignored.",
     )
-    start_cmd.add_argument("--leaf-skill", action="append", metavar="LEAF=SKILL_ID",
-                           help="Attach a bundled shared Skill to one full Agent leaf path (repeatable)")
+    start_cmd.add_argument("--leaf-skill", action="append", metavar="LEAF=SELECTOR",
+                           help="Attach a bundled <skill-id> or project:<name>@<sha256> to a full Agent leaf path (repeatable)")
     start_cmd.add_argument("--goal", help="Override or supply the run objective")
     start_cmd.add_argument(
         "--evidence-file", type=Path, action="append", metavar="PATH",
@@ -918,7 +918,9 @@ def register_autopilot_parser(commands: Any) -> None:
     _register_run_parsers(ops)
 
     init_cmd = ops.add_parser("init", help="Write a starter Autopilot YAML config")
-    init_cmd.add_argument("--workflow", default="training-optimization", help="Bundled workflow preset")
+    init_cmd.add_argument("--workflow", default="training-optimization-loop",
+                          help="Default %(default)s needs --workspace-dir at start. "
+                               "Choose training-optimization for read-only specialists")
     init_cmd.add_argument("--out", type=Path, help="Create a new file instead of writing to stdout")
 
     decide_cmd = ops.add_parser(
@@ -1132,7 +1134,7 @@ def _parse_leaf_skills(values: list[str]) -> dict[str, str | list[str]]:
     for value in values:
         path, separator, skill = value.partition("=")
         if not separator or not path or not skill or "=" in skill:
-            raise ValueError("--leaf-skill requires LEAF=SKILL_ID")
+            raise ValueError("--leaf-skill requires LEAF=SELECTOR")
         bindings.setdefault(path, []).append(skill)
     return dict(bindings)
 

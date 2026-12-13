@@ -17,6 +17,7 @@ import ergora.agents.invocation as agent_invocation
 import ergora.agents.mcp as task_mcp
 import ergora.configuration.routing as configuration_routing
 import ergora.definitions.agents as agent_definitions
+import ergora.definitions.skills as skill_assets
 import ergora.definitions.workflows as workflow_definitions
 from ergora.agents import backends, graphs
 from ergora.autopilot import (
@@ -1012,6 +1013,23 @@ def _stage_specialist_selection(
     return definitions_root, staged, selected_leaves, staged["grant"], staged["root"]["id"], staged["root"]["version"]
 
 
+def _resolve_project_skills(state: State, stub_run: dict) -> dict[str, Path]:
+    config = stub_run["config"]
+    selection = config.get("leaf_skills", {})
+    for path in selection:
+        if _projections.is_blind_proposer_leaf(config, path, run=stub_run):
+            raise ValueError(f"Cannot attach leaf_skills to a blind proposer: {path}")
+    sources = {}
+    for selector in sorted({item for items in selection.values() for item in items}):
+        name, digest = skill_assets.parse_leaf_selector(selector)
+        if digest is not None:
+            doc = skill_assets.get(state, config["project"], digest)
+            if doc["name"] != name:
+                raise ValueError(f"Project Skill name differs from selector: {selector}")
+            sources[selector] = Path(doc["path"])
+    return sources
+
+
 def _prepare_start_admission(
     state: State,
     config: dict[str, Any],
@@ -1055,6 +1073,7 @@ def _prepare_start_admission(
     admission_meta = _initial_admission_meta(coverage_doc, previewed["root"], preset_map)
     stub_run = _admission_stub_run(config, effective_leaves, admission=admission_meta)
     _projections.validate_run_projections(stub_run)
+    project_skills = _resolve_project_skills(state, stub_run)
     options = _round_options(previewed, config, effective_leaves, opts)
     mode_diags = _resolve_leaf_modes(project, previewed, options, stub_run, native=opts.leaf_runner is None)
     initial_context, repo_paths = _freeze_start_context(
@@ -1126,6 +1145,7 @@ def _prepare_start_admission(
         "owner_clock": owner_clock,
         "leaf_bindings": bound.leaf_bindings,
         "definitions_root": definitions_root,
+        "project_skills": project_skills,
         "root_id": root_id,
         "root_version": root_version,
         "preset_id": preset_id,
@@ -1153,7 +1173,9 @@ def _prepare_run_manifest(directory: Path, admitted: dict, config: dict, owner_r
                 path for path in selection
                 if _dispatch.effective_leaf_mode(config, path, run=stub_run) in ("task-mcp", "workspace-task-mcp")
             }
-            workflow_definitions.stage_leaf_skills(skills, selection, indexed_leaves=indexed)
+            workflow_definitions.stage_leaf_skills(
+                skills, selection, indexed_leaves=indexed, project_sources=admitted["project_skills"],
+            )
             expected = workflow_definitions.preview(root, identity, version, grant, leaf_skill_root=skills)
         manifest = workflow_definitions.prepare_manifest(
             root, identity, version, grant, directory, owner_run_id=owner_run_id, leaf_skill_root=skills,

@@ -4,42 +4,46 @@ English · [简体中文](../zh-CN/operations/autopilot.md) · [Documentation](.
 
 `ergora workflow autopilot` lets you start a workflow from a 3–5 line YAML, TOML, or JSON file (or a saved reusable profile), run proposal and independent review nodes automatically under frozen budgets and manifests, insert manual `human` checkpoints on compiled Agent leaves or at `final_accept` before or during a run, observe live execution progress across CLI, TUI, and Web Console, hand accepted proposals to explicit training or development preparation, and converse with a persistent Template Supervisor.
 
-## 1. Quick Start: 4-Line Config
+## 1. Quick start
 
-Write a minimal config file (YAML, TOML, or JSON):
-
-```yaml
-project: demo-opt
-workflow: training-optimization
-goal: Profile forward-pass bottlenecks and propose a paired A/B plan
-budget:
-  wall_seconds: 1800
-```
-
-`training-optimization` (`ergora-training-specialist-proposal@1.0.13`) is the default preset for parallel bottleneck screening. Use `ergora workflow presets` to inspect the exact root and validated `coverage` offline. Bundled analysis, planning, and supervision leaves default to `antigravity-cli` (`gemini-4-neon-xhigh`, `effort: "xhigh"`), execution leaves (`ergora-optimization-executor`, `ergora-dev-implementer`) default to `codex` (`gpt-6.3-astra`, `reasoning_effort: "high"`, `sandbox: "current-container"`), and `engineering-review` defaults to 2× `gemini-4-neon-xhigh` (`architecture`, `code-quality`) + 2× `codex` `gpt-6.3-astra` `xhigh` (`correctness`, `test-quality`); on native Windows or when switching providers, set explicit `routing` overrides with `allow_provider_switch: true` and `backend_reason`.
-
-To focus on a known bottleneck subset instead of running all four domain groups (the default when `specialist_groups` is omitted), set top-level `specialist_groups`, optionally paired with `inputs.source_excerpts` and `inputs.carryover_blockers`:
+Run `ergora workflow autopilot init --out autopilot.yaml` and edit the project and goal. The default `training-optimization-loop` runs a read-only planner, a workspace executor and an independent measurement reviewer each round. Set `WORKTREE` to the absolute path of a clean Git worktree. Passing `--workspace-dir` authorizes the executor to edit files and run commands there.
 
 ```yaml
 project: demo-opt
-workflow: training-optimization
-specialist_groups: [kernels-compile, parallel-memory]
-goal: Eliminate recompilation churn and reclaim activation memory headroom
-budget:
-  wall_seconds: 1800
+workflow: training-optimization-loop
+goal: Reduce training step time while preserving numerical results
 ```
-
-Save it once as a reusable profile under `$ERGORA_HOME/autopilot/profiles/` and launch any run with one command:
 
 ```bash
-ergora workflow autopilot profile save opt-train ./autopilot.yaml
+ergora workflow autopilot start autopilot.yaml --workspace-dir "$WORKTREE"
+```
+
+For read-only bottleneck screening, choose the seven-leaf specialist preset with `init --workflow training-optimization`. Run `ergora workflow presets` to inspect its current root and `coverage`.
+
+Bundled analysis, planning, and supervision leaves default to `antigravity-cli` (`gemini-4-neon-xhigh`, `effort: "xhigh"`), execution leaves (`ergora-optimization-executor`, `ergora-dev-implementer`) default to `codex` (`gpt-6.3-astra`, `reasoning_effort: "high"`, `sandbox: "current-container"`), and `engineering-review` defaults to 2× `gemini-4-neon-xhigh` (`architecture`, `code-quality`) + 2× `codex` `gpt-6.3-astra` `xhigh` (`correctness`, `test-quality`); on native Windows or when switching providers, set explicit `routing` overrides with `allow_provider_switch: true` and `backend_reason`.
+
+Set `specialist_groups` to focus on a known bottleneck. Omit it to run all four domain groups. You can also supply `inputs.source_excerpts` and `inputs.carryover_blockers`.
+
+```yaml
+project: demo-opt
+workflow: training-optimization
+specialist_groups: [parallel-memory]
+goal: Identify ways to reduce peak activation memory
+budget:
+  wall_seconds: 1800
+```
+
+Save this specialist config as `specialists.yaml`. You can reuse it through a saved profile.
+
+```bash
+ergora workflow autopilot profile save opt-train ./specialists.yaml
 ergora workflow autopilot start --profile opt-train --goal "Reduce attention latency"
 ```
 
-You can also launch directly from a file without saving a profile:
+You can also start directly from the file.
 
 ```bash
-ergora workflow autopilot start ./autopilot.yaml
+ergora workflow autopilot start ./specialists.yaml
 ```
 
 For a local Linux specialist run, `--owner-receipts` records original reservations, retained attempts and final acceptance. Use the exact `training-optimization` preset with read-only `text-only` or audited `task-mcp` leaves and manual final acceptance. Approve or revise with the current `--decision-id`. The training handoff records the committed owner head and still requires separate formal execution authorization.
@@ -72,9 +76,32 @@ ergora workflow autopilot start review.json --leaf-skill root/correctness=ergora
 
 Run `ergora workflow presets` or `ergora project skill list PROJECT` to see the available shared Skill IDs.
 
-In a config or saved profile, use `"leaf_skills": {"root/correctness": "ergora-pretraining-reviewer"}`. Each full Agent leaf path accepts one ID or a list. Repeating the flag adds to the configured selection. Each leaf loads its distinct IDs in sorted order.
+In a config or saved profile, use `"leaf_skills": {"root/correctness": "ergora-pretraining-reviewer"}`. Each full Agent leaf path accepts one selector or a list. Repeating the flag adds to the configured selection. Each leaf loads its distinct selectors in sorted order.
 
 The run freezes each complete tree once. Its admission record lists the Skill ID, tree digest and run-relative path for each selected leaf. Only that leaf receives the instructions and attachment handles under its read grant. Text-only prompts inline supporting files. Task MCP exposes them by URI. Admission checks the complete prompt against the leaf’s byte limit. Advance and retry verify the frozen trees before dispatch. Standalone exports include the complete workflow for independent verification. The backend receives the selected prompt and, in Task MCP mode, its permitted URIs.
+
+### Attach a personal knowledge base
+
+Keep private framework or infrastructure notes in a Skill directory outside the repository. No commit is needed. Match the directory name to the `name` in `SKILL.md`. Use 1–64 lowercase letters or digits with single hyphens between words. The `ergora-` prefix is reserved.
+
+```bash
+ergora project skill import demo-opt ../local-guide
+```
+
+Set `DIGEST` to the full `digest` from the import (64 lowercase hex digits) before starting `engineering-review` in the same project.
+
+```bash
+ergora workflow autopilot start review.json --leaf-skill "root/correctness=project:local-guide@${DIGEST}"
+```
+
+For a config or profile, replace `<sha256>` with that digest.
+
+```yaml
+leaf_skills:
+  root/correctness: ["project:local-guide@<sha256>"]
+```
+
+Use one version per name across the run. Blind proposers reject extra Skills. Admission records the selector and source. Resume reads only the frozen manifest, even after a head change or local deletion. The selected backend can read this material. Protect the run directory and exports accordingly.
 
 ### Run a specialist benchmark
 

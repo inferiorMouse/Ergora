@@ -24,7 +24,7 @@ Keep generator reports with the candidate. Verify its correctness and performanc
 
 ## Optional experiment-expert proposals
 
-Install `training-optimization` for the seven-leaf, four-stage read-only proposal graph. The runtime probe precedes parallel screening in four domains, cross-domain synthesis, and independent measurement review. See [domain ownership and leaf paths](specialists.md). The design and review leaves select the backends and effort declared by `ergora-experiment-designer@2.1.9` and `ergora-measurement-reviewer@2.0.14`.
+Install `training-optimization` for the seven-leaf, four-stage read-only proposal graph. The runtime probe precedes parallel screening in four domains, cross-domain synthesis, and independent measurement review. See [domain ownership and leaf paths](specialists.md). The design and review leaves select the backends and effort declared by `ergora-experiment-designer@2.1.10` and `ergora-measurement-reviewer@2.0.15`.
 
 For each intervention, record its source or measurement evidence, invariants, budget, stop conditions and rollback procedure. Mark missing measurements explicitly.
 
@@ -54,7 +54,7 @@ In `proposal-inputs.json`, put the complete request, original source, effective 
 
 ```bash
 ergora workflow install-preset training-optimization
-ergora workflow prepare-manifest ergora-training-specialist-proposal 1.0.8 \
+ergora workflow prepare-manifest ergora-training-specialist-proposal 1.0.14 \
   --grant ./proposal-grant.json --directory ./proposal-manifest
 ergora workflow run PROJECT ./proposal-manifest --manifest-digest MANIFEST_SHA256 \
   --inputs ./proposal-inputs.json --directory ./original-proposal-run \

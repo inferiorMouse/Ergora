@@ -34,6 +34,7 @@ from fixtures.workflow_support import (
 
 import ergora.agents.runs as agent_runs
 import ergora.definitions.agents as agent_definitions
+import ergora.definitions.skills as skills
 import ergora.definitions.workflows as workflow_definitions
 from ergora.agents.backend_adapters import headless
 from ergora.agents.flow_map import FlowMapBlocked
@@ -3088,6 +3089,10 @@ def test_blind_and_workspace_modes_precede_capability_default(tmp_path, monkeypa
         assert admission["policy"]["mode"] == "text-only"
     with pytest.raises(ValueError, match="full workspace write"):
         agent_runs.check_input(state, "demo-proj", source, mode="workspace-task-mcp")
+    doc = _import_project_skill(state, tmp_path)
+    for selector in (_REVIEW_SKILL, f"project:local-guide@{doc['digest']}"):
+        with pytest.raises(ValueError, match="blind proposer"):
+            engine.start_run(state, raw_config={**cfg, "leaf_skills": {"root/propose": selector}}, options=opts)
     for path, reason in (("root/calibrate", "workspace-task-mcp"), ("root/review", "requires native task-mcp")):
         with pytest.raises(ValueError, match=reason):
             engine.start_run(state, raw_config={**cfg, "routing": {"node_overrides": {path: {"mode": "text-only"}}}},
@@ -7768,6 +7773,96 @@ _REVIEW_CONFIG = {"project": "demo-proj", "workflow": "engineering-review",
 _CORRECTNESS = "root/correctness"
 
 
+def _import_project_skill(state, tmp_path, name="local-guide", note="Original reference"):
+    source = tmp_path / name
+    source.mkdir(exist_ok=True)
+    (source / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Local guidance\n---\nRead notes.md.", encoding="utf-8")
+    (source / "notes.md").write_text(note, encoding="utf-8")
+    return skills.import_bundle(state, "demo-proj", source)
+
+
+def test_project_leaf_skill_cli_freezes_selected_version_across_registry_changes(tmp_path, capsys):
+    state, _ = _make_project(tmp_path)
+    first = _import_project_skill(state, tmp_path)
+    selector = f"project:local-guide@{first['digest']}"
+    config_path = tmp_path / "review.json"
+    config_path.write_text(json.dumps({**_REVIEW_CONFIG, "mode": "text-only",
+                                       "leaf_skills": {_CORRECTNESS: _REVIEW_SKILL}}), encoding="utf-8")
+    binding = f"{_CORRECTNESS}={selector}"
+    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", str(config_path),
+                     "--leaf-skill", binding, "--leaf-skill", binding, "--no-advance"]) == 0
+    started = json.loads(capsys.readouterr().out)
+    assert started["config"]["leaf_skills"] == {_CORRECTNESS: [_REVIEW_SKILL, selector]}
+    bundled, local = started["admission"]["leaf_skills"][_CORRECTNESS]
+    assert bundled["source_kind"] == "bundled"
+    assert local == {"skill_id": "local-guide", "selector": selector, "source_kind": "project",
+                     "tree_digest": first["digest"], "relative_path": "manifest/assets/leaf-skills/local-guide"}
+    tree = _store.run_dir(state, started["run_id"]) / local["relative_path"]
+    assert skills.digest_tree(tree)[0] == first["digest"]
+    second = _import_project_skill(state, tmp_path, note="Replacement reference")
+    skills.move_head(state, "demo-proj", second["name"], second["digest"], 1, "adopt", "Update guidance")
+    Path(first["path"]).rename(tmp_path / "removed")
+    prompts = {}
+
+    def inspect_prompt(request):
+        prompts[request["leaf"]["path"]] = (request["input_dir"] / "prompt.txt").read_text(encoding="utf-8")
+        return {"status": "succeeded", "result": {"summary": "Checked", "verdict": "approve"}}
+
+    resumed = engine.advance_run(State(state.root), started["run_id"], leaf_runner=inspect_prompt)
+    assert resumed["status"] == "completed", resumed["stop_reason"]
+    assert {path for path, prompt in prompts.items() if "Original reference" in prompt} == {_CORRECTNESS}
+    assert all("Replacement reference" not in prompt for prompt in prompts.values())
+
+
+def test_project_leaf_skill_profile_pins_non_head_in_admitted_project(tmp_path):
+    state, repo = _make_project(tmp_path)
+    _import_project_skill(state, tmp_path)
+    candidate = _import_project_skill(state, tmp_path, note="Candidate reference")
+    selector = f"project:local-guide@{candidate['digest']}"
+    config = {**_REVIEW_CONFIG, "leaf_skills": {_CORRECTNESS: [selector]}}
+    profiles.save_profile(state, "candidate", config)
+    opts = engine.StartOptions(auto_advance=False)
+    run = engine.start_run(state, profile_name="candidate", options=opts)
+    record, = run["admission"]["leaf_skills"][_CORRECTNESS]
+    assert record["tree_digest"] == candidate["digest"]
+    projects.create(state, "another-project", repo)
+    with pytest.raises(ValueError, match="Unknown skill version"):
+        engine.start_run(state, raw_config={**config, "project": "another-project"}, options=opts)
+
+
+@pytest.mark.parametrize("selector", [
+    "project:local-guide", "project:local-guide@abc", "project:local-guide@" + "A" * 64,
+    "project:ergora-custom@" + "a" * 64, "project:local--guide@" + "a" * 64,
+    "project:" + "a" * 65 + "@" + "a" * 64, "project:Guide@" + "a" * 64,
+])
+def test_project_leaf_skill_rejects_malformed_selector(selector):
+    with pytest.raises(ValueError, match="Skill selector|reserved"):
+        profiles.normalize_config({**_REVIEW_CONFIG, "leaf_skills": {_CORRECTNESS: selector}})
+
+
+def test_project_leaf_skill_rejects_reserved_import_and_invalid_pins(tmp_path):
+    state, _ = _make_project(tmp_path)
+    with pytest.raises(ValueError, match="reserved"):
+        _import_project_skill(state, tmp_path, name="ergora-custom")
+    assert not skills.versions(state, "demo-proj")["versions"]
+    first = _import_project_skill(state, tmp_path)
+    second = _import_project_skill(state, tmp_path, note="Another version")
+    selector = f"project:local-guide@{first['digest']}"
+    for selection, reason in (
+        ({_CORRECTNESS: "project:local-guide@" + "0" * 64}, "Unknown skill version"),
+        ({_CORRECTNESS: f"project:other@{first['digest']}"}, "name"),
+        ({_CORRECTNESS: selector, "root/architecture": f"project:local-guide@{second['digest']}"}, "Conflicting"),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            engine.start_run(state, raw_config={**_REVIEW_CONFIG, "leaf_skills": selection},
+                             options=engine.StartOptions(leaf_runner=lambda _: pytest.fail("Unexpected dispatch")))
+    (Path(first["path"]) / "notes.md").write_text("Changed", encoding="utf-8")
+    with pytest.raises(ValueError, match="Stored skill content changed"):
+        engine.start_run(state, raw_config={**_REVIEW_CONFIG, "leaf_skills": {_CORRECTNESS: selector}},
+                         options=engine.StartOptions(auto_advance=False))
+    assert engine.list_runs(state) == []
+
+
 @pytest.mark.parametrize("source", ["profile", "cli", "python"])
 def test_leaf_skill_survives_reopen_only_in_selected_prompt(tmp_path, capsys, monkeypatch, source):
     from ergora.definitions.skills import digest_tree
@@ -7800,7 +7895,8 @@ def test_leaf_skill_survives_reopen_only_in_selected_prompt(tmp_path, capsys, mo
     assert [item["skill_id"] for item in records] == expected_ids
     record = next(item for item in records if item["skill_id"] == _REVIEW_SKILL)
     directory = _store.run_dir(state, started["run_id"])
-    assert record == {"skill_id": _REVIEW_SKILL, "tree_digest": digest, "relative_path": f"manifest/assets/leaf-skills/{_REVIEW_SKILL}"}
+    assert record == {"skill_id": _REVIEW_SKILL, "tree_digest": digest, "source_kind": "bundled",
+                      "selector": _REVIEW_SKILL, "relative_path": f"manifest/assets/leaf-skills/{_REVIEW_SKILL}"}
     tree = directory / record["relative_path"]
     assert digest_tree(tree)[0] == digest
     assert not (tree / "SKILL.md").stat().st_mode & 0o222
@@ -7820,7 +7916,7 @@ def test_leaf_skill_survives_reopen_only_in_selected_prompt(tmp_path, capsys, mo
 
 @pytest.mark.parametrize(("path", "skill", "error"), [
     (_CORRECTNESS, "missing-skill", "Unknown bundled shared Skill"),
-    (_CORRECTNESS, "../outside", "requires one or more shared Skill IDs"),
+    (_CORRECTNESS, "../outside", "Invalid Skill selector"),
     ("root/missing", _REVIEW_SKILL, "requires an existing Agent leaf"),
     ("root/gather", _REVIEW_SKILL, "requires an existing Agent leaf"),
 ])
@@ -7839,7 +7935,7 @@ def test_malformed_cli_leaf_skill_refuses_dispatch(tmp_path, capsys, value):
     config_path.write_text(json.dumps(_REVIEW_CONFIG), encoding="utf-8")
     assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", str(config_path),
                      "--leaf-skill", value]) != 0
-    assert "LEAF=SKILL_ID" in capsys.readouterr().err
+    assert "LEAF=SELECTOR" in capsys.readouterr().err
     assert engine.list_runs(state) == []
 
 

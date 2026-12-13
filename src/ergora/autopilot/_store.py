@@ -2482,15 +2482,21 @@ def require_unique_leaf_paths(leaves: list[dict[str, Any]], label: str) -> None:
 
 
 def leaf_skill_bindings(checked: dict) -> dict[str, list[dict]]:
+    def binding(item: dict) -> dict:
+        record = {**item, "relative_path": "manifest/" + item["relative_path"]}
+        if "selector" in item:
+            record["source_kind"] = "bundled" if item["selector"] == item["skill_id"] else "project"
+        return record
+
     return {
-        path: [{**item, "relative_path": "manifest/" + item["relative_path"]} for item in items]
+        path: [binding(item) for item in items]
         for path, items in checked["composition"].get("leaf_skills", {}).items()
     }
 
 
 def verify_leaf_skill_bindings(checked: dict, run: dict) -> None:
     bindings = leaf_skill_bindings(checked)
-    selection = {path: [item["skill_id"] for item in items] for path, items in bindings.items()}
+    selection = {path: [item.get("selector", item["skill_id"]) for item in items] for path, items in bindings.items()}
     if bindings != run.get("admission", {}).get("leaf_skills", {}) or selection != run.get("config", {}).get("leaf_skills", {}):
         raise ValueError("Autopilot leaf_skills differ from the frozen manifest")
 

@@ -16,6 +16,7 @@ from ergora.autopilot._types import AutopilotConflictError, AutopilotNotFoundErr
 from ergora.configuration import catalog
 from ergora.configuration import validation as contracts
 from ergora.configuration.document_yaml import load_document_yaml
+from ergora.definitions import skills
 from ergora.definitions import workflows as workflow_definitions
 from ergora.storage.assets import (
     canonical_json_bytes,
@@ -619,16 +620,16 @@ def resolve_timeouts(
 
 def normalize_leaf_skills(raw: object) -> dict[str, list[str]]:
     if not isinstance(raw, dict):
-        raise ValueError("leaf_skills must map full leaf paths to shared Skill IDs")
+        raise ValueError("leaf_skills must map full leaf paths to Skill selectors")
     bindings = {}
     for path, value in raw.items():
         if not isinstance(path, str) or len(path) > _INSTANCE_PATH_SCHEMA["maxLength"] or not _INSTANCE_PATH_RE.fullmatch(path):
             raise ValueError(f"Malformed leaf path in leaf_skills: {path!r}")
         ids = [value] if isinstance(value, str) else value
-        if not isinstance(ids, list) or not ids or not all(
-            isinstance(item, str) and len(item) <= 64 and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", item) for item in ids
-        ):
-            raise ValueError(f"leaf_skills[{path!r}] requires one or more shared Skill IDs")
+        if not isinstance(ids, list) or not ids:
+            raise ValueError(f"leaf_skills[{path!r}] requires one or more Skill selectors")
+        for item in ids:
+            skills.parse_leaf_selector(item)
         bindings[path] = sorted(set(ids))
     return dict(sorted(bindings.items()))
 

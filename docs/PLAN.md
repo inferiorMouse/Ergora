@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+Autopilot pins project Skills to individual leaves by digest. The starter selects the optimization loop, and the seven-leaf specialist preset remains available for read-only screening. [Project Skills and optimization presets](delivery/bundled-presets.md#project-skills-and-optimization-presets)
+
 Read-only leaves now choose Task MCP per backend at admission. Report authors generate HTML on request, and the troubleshooting workflow sends the diagnosis Skill only to the diagnostician. [Mode selection and preset checks](delivery/bundled-presets.md#read-only-admission)
 
 Autopilot checks restricted Codex routes before dispatching any leaf. Use `--codex-config` to choose the inference provider for a run. [Provider selection](delivery/graph-execution.md#codex-provider-selection)
