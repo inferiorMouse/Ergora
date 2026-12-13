@@ -288,27 +288,57 @@ def test_automatic_baseline_view_admission_and_dispatch_recheck(tmp_path: Path) 
         runs.run_input(state, "demo", source, mode="task-mcp", repo_view=view)
 
 
-def test_training_optimization_loop_blocks_without_workspace_dir(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("workflow", "writer"), [
+    ("training-optimization-loop", "root/execute"),
+    ("troubleshoot-loop", "root/develop"),
+])
+def test_workspace_reader_blocks_before_dispatch_without_workspace_dir(tmp_path: Path, workflow: str, writer: str) -> None:
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
     _init_git_repo(repo)
     _register_project(state, repo)
 
+    calls = []
     run = engine.start_run(
         state,
         raw_config={
             "schema_version": 1,
             "project": "demo",
-            "workflow": "training-optimization-loop",
+            "workflow": workflow,
             "goal": "Push MFU above 40%",
         },
         options=engine.StartOptions(
-            leaf_runner=lambda _: {"status": "succeeded", "summary": "should not run"},
+            leaf_runner=lambda req: calls.append(req["leaf"]["path"]) or {"status": "succeeded", "summary": "should not run"},
         ),
     )
+    assert not calls
+    assert run["pending_decision"]["node"] == writer
     assert run["status"] == "awaiting_decision"
     assert run["pending_decision"]["kind"] == "workspace_handoff_required"
     assert run["pending_decision"]["options"] == ["abort"]
+
+
+def test_workspace_grant_cannot_authorize_write_only_executor_before_planning(tmp_path: Path) -> None:
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    _register_project(state, repo)
+    workflow_definitions.install_preset(state, "training-optimization-loop")
+    bundle = tmp_path / "workflow"
+    shutil.copytree(workflow_definitions._PRESETS / "workflows" / "ergora-training-optimization-loop", bundle)
+    manifest = bundle / "workflow.json"
+    doc = json.loads(manifest.read_bytes())
+    doc["id"] = "write-only-executor"
+    doc["nodes"][1]["permissions"]["shell"] = False
+    manifest.write_text(json.dumps(doc), encoding="utf-8")
+    workflow_definitions.import_bundle(state, bundle)
+    run = engine.start_run(
+        state,
+        raw_config={"project": "demo", "workflow": doc["id"], "goal": "Plan", "workspace_dir": str(repo)},
+        options=engine.StartOptions(leaf_runner=lambda req: pytest.fail(f"Unexpected call to {req['leaf']['path']}")),
+    )
+    assert run["pending_decision"]["kind"] == "workspace_handoff_required"
+    assert run["pending_decision"]["node"] == "root/execute"
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity workspace-task-mcp requires Linux")
@@ -328,7 +358,10 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
         path = req["leaf"]["path"]
         round_num = req["round"]
         seen_tasks.append((round_num, path, req["task_text"]))
+        if path == "root/plan":
+            return {"status": "succeeded", "result": {"summary": "Strategy", "artifacts": {"response": f"PROBE_{round_num}"}}}
         if path == "root/execute":
+            assert f"PROBE_{round_num}" in req["task_text"]
             ws = req["workspace_dir"]
             drop_dir = req["round_evidence_dir"]
             assert ws == repo.resolve()
@@ -343,7 +376,10 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
                 json.dumps({"round": round_num, "mfu": 35.0 if round_num == 1 else 41.2}),
                 encoding="utf-8",
             )
-            return {"status": "succeeded", "summary": f"committed round {round_num}", "response": f"round {round_num} done"}
+            return {
+                "status": "succeeded",
+                "result": {"summary": f"committed round {round_num}", "artifacts": {"response": f"round {round_num} done"}},
+            }
         assert path == "root/review"
         # Downstream factual reviewer receives commit IDs without author commit subjects, plus the mid-run note.
         round_short_head = subprocess.run(
@@ -385,13 +421,17 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
     assert run["round"] == 2
     assert run["initial_context"]["workspace_baseline_head"] == baseline_head
     assert [(r, p) for r, p, _ in seen_tasks] == [
+        (1, "root/plan"),
         (1, "root/execute"),
         (1, "root/review"),
+        (2, "root/plan"),
         (2, "root/execute"),
         (2, "root/review"),
     ]
     # Round 2 execute received BOTH the round-1 reviewer feedback and the mid-run operator note.
-    r2_exec_task = seen_tasks[2][2]
+    assert "bench_r1.json" in seen_tasks[3][2]
+    assert "round 1 done" in seen_tasks[3][2]
+    r2_exec_task = seen_tasks[4][2]
     assert injected_note in r2_exec_task
     assert "optimize model_cost next" in r2_exec_task
 
@@ -805,6 +845,16 @@ def test_reviewer_text_only_rejected_and_missing_read_receipt_blocks_approve(
                 "goal": "Push MFU",
                 "workspace_dir": str(repo),
                 "mode": "text-only",
+            },
+            options=engine.StartOptions(auto_advance=False),
+        )
+
+    with pytest.raises(ValueError, match="root/plan.*requires native task-mcp mode"):
+        engine.start_run(
+            state,
+            raw_config={
+                "project": "demo", "workflow": "training-optimization-loop", "goal": "Replan",
+                "workspace_dir": str(repo), "routing": {"node_overrides": {"root/plan": {"mode": "text-only"}}},
             },
             options=engine.StartOptions(auto_advance=False),
         )
@@ -2159,9 +2209,11 @@ def test_r14_default_optimization_loop_native_dispatch_and_r13_envelope_and_inte
         },
         options=engine.StartOptions(auto_advance=False),
     )
-    exec_leaf, rev_leaf = admitted_split["leaves"][0], admitted_split["leaves"][1]
+    _, exec_leaf, rev_leaf = admitted_split["leaves"]
     assert _agent_receipts.extended_wall_grant(admitted_split, exec_leaf) is None
-    assert _agent_receipts.requires_leaf_envelope(admitted_split, exec_leaf) is False
+    # The frozen workspace baseline still requires an MCP grant, independently of the timeout.
+    assert _agent_receipts.requires_mcp_receipt(admitted_split, exec_leaf)
+    assert _agent_receipts.requires_leaf_envelope(admitted_split, exec_leaf)
     assert _agent_receipts.extended_wall_grant(admitted_split, rev_leaf) == 4200
     incomplete_policy = json.loads(json.dumps(admitted_split))
     incomplete_policy["admission"]["resolved_timeouts"]["root/execute"].pop("leaf_timeout_seconds")
@@ -2860,7 +2912,7 @@ def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_d
         },
         options=engine.StartOptions(auto_advance=False),
     )
-    exec_leaf = admitted["leaves"][0]
+    _, exec_leaf, rev_leaf = admitted["leaves"]
     run_dir_opt = _store.run_dir(state_opt, admitted["run_id"])
     comp_opt = workflow_definitions.inspect_manifest(run_dir_opt / "manifest", material=True)["composition"]
 
@@ -2890,7 +2942,7 @@ def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_d
         "value": 4200,
         "source": "workflow_defaults['other/branch'].leaf_timeout_seconds",
     }
-    assert _agent_receipts.extended_wall_grant(forged_bad_source, admitted["leaves"][1]) is None
+    assert _agent_receipts.extended_wall_grant(forged_bad_source, rev_leaf) is None
     with pytest.raises(ValueError, match="invalid workflow_defaults source"):
         _dispatch._frozen_timeout_policy(forged_bad_source, "root/review", composition=comp_opt)
 
@@ -3568,8 +3620,3 @@ def test_training_optimization_fork_multi_round_retains_blind_propose_via_revise
     assert subprocess.run(
         ["git", "status", "--short"], cwd=repo, capture_output=True, text=True, check=True,
     ).stdout.strip() == ""
-
-
-
-
-

@@ -25,6 +25,7 @@ from ergora.autopilot import (
     tool_nodes,
 )
 from ergora.autopilot._dispatch import FlowMapBlockError, LeafAdmissionRejectionError
+from ergora.autopilot._rounds import revision_leaves
 from ergora.autopilot._types import (
     MAX_SUMMARY_CHARS,
     SUPPORTED_INSTANCE_KINDS,
@@ -1014,6 +1015,30 @@ def _pending_after(run):
                  and _checkpoints.needs_after_checkpoint(run, leaf, run["node_states"][leaf["path"]])), None)
 
 
+def _needs_workspace_handoff(config, leaf):
+    return "capability" not in leaf and not leaf["readonly_safe"] and not _workspace.workspace_authorized(config, leaf)
+
+
+def _before_gate(run, leaf, originals):
+    node = run["node_states"][leaf["path"]]
+    if _needs_workspace_handoff(run["config"], leaf):
+        return leaf, "workspace_handoff_required"
+    if _checkpoints.external_action(run, leaf) and node["before_approved_round"] < run["round"]:
+        return leaf, "external_action"
+    if _checkpoints.needs_before_checkpoint(run, leaf, node):
+        return leaf, "node_checkpoint"
+    # Preserve the tool-free blind proposal, but gate workspace readers on their downstream writer.
+    if leaf["readonly_safe"] and "workspace" in leaf["permissions"]["read"]:
+        downstream = revision_leaves(originals, leaf["path"])
+        for path, writer in originals.items():
+            if (
+                path in downstream and run["node_states"][path]["status"] != "completed"
+                and _needs_workspace_handoff(run["config"], writer)
+            ):
+                return writer, "workspace_handoff_required"
+    return leaf, None
+
+
 def _gated_batch(ctx, run, ready, *, publish_gate, active_paths=()):
     batch = []
     originals = {leaf["path"]: leaf for leaf in run["leaves"]}
@@ -1025,19 +1050,13 @@ def _gated_batch(ctx, run, ready, *, publish_gate, active_paths=()):
     for node, _ in ready:
         # The historical serial edge is scheduling metadata. Dispatch uses the original receipt and prompt.
         leaf = originals[node["path"]]
-        gate = None
-        is_ws = _workspace.workspace_authorized(run["config"], leaf)
-        if "capability" not in leaf and not leaf["readonly_safe"] and not is_ws:
-            gate = "workspace_handoff_required"
-        elif _checkpoints.external_action(run, leaf) and run["node_states"][leaf["path"]]["before_approved_round"] < run["round"]:
-            gate = "external_action"
-        elif _checkpoints.needs_before_checkpoint(run, leaf, run["node_states"][leaf["path"]]):
-            gate = "node_checkpoint"
+        target, gate = _before_gate(run, leaf, originals)
         if gate:
             if not batch and publish_gate:
-                _checkpoints.pause_at_leaf(ctx, run, leaf, kind=gate, phase="before")
+                _checkpoints.pause_at_leaf(ctx, run, target, kind=gate, phase="before")
                 _store.save_run_state(ctx.run_dir, run)
             break
+        is_ws = _workspace.workspace_authorized(run["config"], leaf)
         if is_ws and (batch or active_paths):
             break
         batch.append(leaf)

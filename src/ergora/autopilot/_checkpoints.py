@@ -835,7 +835,7 @@ def begin_next_round(
     leaves = [leaf["path"] for leaf in run["leaves"]]
     reset = set(leaves)
     preserved = []
-    if (start := run.get("admission", {}).get("revise_from")) and source in ("loop-feedback", "independent-reviewer"):
+    if (start := run.get("admission", {}).get("revise_from")) and source in ("loop-feedback", "independent-reviewer", "operator-extend"):
         reset = revision_leaves({leaf["path"]: leaf for leaf in run["leaves"]}, start)
         preserved = [path for path in leaves if path not in reset]
         if any(run["node_states"][path]["status"] != "completed" for path in preserved):
@@ -1965,8 +1965,9 @@ def _apply_round_budget_extension(
     previous_budget, updated_budget = _validated_budget_extension(run, request, "final_acceptance")
     # Validate carryover blocker IDs BEFORE mutating budget or decision state.
     _select_carryover_blockers(run, request.carryover_blockers)
-    effective_note = request.note
-    if effective_note is None:
+    if request.note is not None:
+        source, effective_note = "operator-extend", request.note
+    else:
         evidence_trust = _store.evaluate_run_evidence_trust(run)
         report = build_acceptance_report(
             ctx, run, leaves, evidence_trust=evidence_trust, preverified_captures=preverified_captures,
@@ -1977,6 +1978,7 @@ def _apply_round_budget_extension(
         }
         if not rejected:
             raise ValueError("Action 'extend' at final_acceptance requires --note when no reviewer requested changes")
+        source = "independent-reviewer"
         effective_note = _reviewer_rejection_notes(ctx, run, leaves, report, rejected)
     _commit_budget_fields(run, request)
     run["pending_decision"] = None
@@ -1985,7 +1987,7 @@ def _apply_round_budget_extension(
     run["status"] = "running"
     details = begin_next_round(
         run,
-        source="operator-extend",
+        source=source,
         note=effective_note,
         carryover_blockers=request.carryover_blockers,
     )

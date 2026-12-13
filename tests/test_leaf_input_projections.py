@@ -15,7 +15,17 @@ import pytest
 from ergora.agents import mcp as task_mcp
 from ergora.agents.backend_adapters import antigravity as antigravity_adapter
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
-from ergora.autopilot import _agent_receipts, _dispatch, _projections, _scheduler, _store, _workspace, engine, handoff
+from ergora.autopilot import (
+    _agent_receipts,
+    _dispatch,
+    _projections,
+    _scheduler,
+    _store,
+    _workspace,
+    engine,
+    handoff,
+    observer_input,
+)
 from ergora.configuration import projects
 from ergora.definitions import agents as agent_definitions
 from ergora.definitions import workflows as workflow_definitions
@@ -5127,6 +5137,183 @@ def test_training_optimization_fork_preset_three_layer_isolation_and_fail_closed
         _projections.validate_manifest_projections(injected_loop, loop_manifest["composition"], loop_root)
 
 
+def _workspace_reply(request, reply):
+    scope_path = Path(request.task_mcp["args"][-3]) if request.task_mcp else None
+    cid = f"conv-{request.role}"
+    init_ev: dict[str, Any] = {"event": "init", "conversation_id": cid, "init": {"cwd": str(request.cwd)}}
+    if request.mode == "task-mcp":
+        init_ev["init"]["agent"] = "ergora-task-mcp"
+    mcp_argv = [request.task_mcp["command"], *request.task_mcp["args"]] if request.task_mcp else []
+    req_uris: list[str] = []
+    if request.mode == "task-mcp" and scope_path is not None:
+        scope_doc = json.loads(scope_path.read_text(encoding="utf-8"))
+        req_uris = [
+            *(uri for uri in scope_doc["files"] if uri.startswith("operator-evidence/")),
+            *scope_doc.get("external_artifacts", ()),
+            *(["repo/model.py"] if "repo_view" in scope_doc else []),
+        ]
+    program = (
+        "import json, subprocess, sys; "
+        "mcp_argv, req_uris, cid, init_ev, reply = "
+        "json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3], json.loads(sys.argv[4]), json.loads(sys.argv[5]); "
+        "sys.stdin.read(); "
+        "print(json.dumps(init_ev), flush=True); "
+        "print(json.dumps({'event': 'step_update', 'conversation_id': cid, 'step_update': {'conversation_id': cid, 'step_type': 'user_input'}}), flush=True); "
+        "p = subprocess.Popen(mcp_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) if mcp_argv else None; "
+        "calls = ["
+        "{'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2025-03-26', 'capabilities': {}, 'clientInfo': {'name': 't', 'version': '1'}}},"
+        "{'jsonrpc': '2.0', 'method': 'notifications/initialized'},"
+        "{'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'},"
+        "]; "
+        "[(p.stdin.write(json.dumps(c) + '\\n'), p.stdin.flush(), ('id' in c and p.stdout.readline())) for c in calls] if p else None; "
+        "[("
+        "p.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': i + 3, 'method': 'tools/call', 'params': {'name': 'read', 'arguments': {'path': u}}}) + '\\n'), "
+        "p.stdin.flush(), "
+        "out := json.loads(p.stdout.readline())['result']['content'][0]['text'], "
+        "print(json.dumps({'event': 'step_update', 'conversation_id': cid, 'step_update': {'conversation_id': cid, 'step_type': 'tool', 'state': 'DONE', 'tool_name': 'mcp_ergora_task_read', 'tool_info': {'name': 'mcp_ergora_task_read', 'output': out}}}), flush=True)"
+        ") for i, u in enumerate(req_uris)] if p else None; "
+        "(p.stdin.close(), p.wait()) if p else None; "
+        "print(json.dumps({'event': 'result', 'conversation_id': cid, 'result': {'conversation_id': cid, 'status': 'SUCCESS', 'num_turns': 1, 'structured_output': reply}}), flush=True)"
+    )
+    return [
+        sys.executable, "-c", program,
+        json.dumps(mcp_argv), json.dumps(req_uris), cid, json.dumps(init_ev), json.dumps(reply),
+    ], "\n"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
+@pytest.mark.usefixtures("source_task_mcp")
+@pytest.mark.parametrize(("workflow", "first", "action", "note", "source"), [
+    ("training-optimization-fork", "root/propose", "extend", "Check all ranks", "operator-extend"),
+    ("troubleshoot-loop", "root/diagnose", "extend", "Check all ranks", "operator-extend"),
+    ("training-optimization-fork", "root/propose", "extend", None, "independent-reviewer"),
+    ("troubleshoot-loop", "root/diagnose", "revise", "Check all ranks", "operator-acceptance"),
+])
+def test_final_acceptance_revision_scope_and_note_origin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workflow: str, first: str, action: str, note: str | None, source: str,
+) -> None:
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    projects.create(state, "demo", repo)
+    reviews = []
+
+    def command(self, request):
+        reply = {"summary": "Done", "artifacts": {"response": "Checked ranks"}}
+        if request.role == "reviewer":
+            reviews.append(request.prompt)
+            if len(reviews) == 1 and note is None:
+                reply.update(summary="Missing rank evidence", decision="request-changes")
+            else:
+                reply["decision"] = "approve"
+        return _workspace_reply(request, reply)
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    run = engine.start_run(state, raw_config={
+        "project": "demo", "workflow": workflow, "goal": "Check rank coverage",
+        "workspace_dir": str(repo), "auto_accept": False,
+        "budget": {"max_rounds": 1 if action == "extend" else 2},
+        "inputs": {"extra": {"problem_brief": {"hard_constraints": ["retain parity"], "measured_target": "85 ms"}}},
+        "routing": {
+            "backend": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh",
+            "allow_provider_switch": True, "backend_reason": "Local native CLI fixture",
+        },
+    })
+    assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
+    pending = run["pending_decision"]
+    assert pending["kind"] == "final_acceptance" and action in pending["options"]
+    revised = engine.decide_run(
+        State(state.root), run["run_id"], action,
+        engine.DecisionOptions(
+            expected_decision_id=pending["decision_id"], note=note,
+            max_rounds=2 if action == "extend" else None,
+        ),
+    )
+    assert revised["status"] == "awaiting_acceptance", revised.get("stop_reason")
+    assert revised["feedback_notes"][-1]["source"] == source
+    assert len(reviews) == 2 and f"[round 2 / {source}]" in reviews[1]
+    assert (note or "Missing rank evidence") in reviews[1]
+    retained = {path for path, node in revised["node_states"].items()
+                if node["last_run_id"] == run["node_states"][path]["last_run_id"]}
+    assert retained == ({first} if action == "extend" else set())
+    done = engine.decide_run(
+        State(state.root), run["run_id"], "approve",
+        engine.DecisionOptions(expected_decision_id=revised["pending_decision"]["decision_id"]),
+    )
+    assert done["status"] == "completed", done.get("stop_reason")
+    observed = observer_input.read(State(state.root), "demo", run["run_id"], run["admission"]["coverage"]["root_digest"])
+    assert len(observed["attempts"]) == 6 - len(retained)
+    exported = handoff.export_execution_handoff(State(state.root), run["run_id"], kind="development-work")
+    assert exported["round"] == 2
+    assert handoff.inspect_handoff(State(state.root), run["run_id"], exported["handoff_id"]) == exported
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
+@pytest.mark.usefixtures("source_task_mcp")
+@pytest.mark.parametrize("explicit", [False, True])
+def test_optimization_replans_from_verified_workspace_and_executor_leads(tmp_path, monkeypatch, explicit):
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    baseline = _init_git_repo(repo)
+    projects.create(state, "demo", repo)
+    calls = []
+    heads = []
+    lead = "Advisory profile lead: inspect collective overlap"
+    gap = "Measured delta 2 ms, gap 8 ms, launch overhead falsified"
+
+    def command(self, request):
+        scope = json.loads(Path(request.task_mcp["args"][-3]).read_bytes())
+        calls.append((scope["instance"], request.prompt, scope))
+        if request.role == "experiment-planner":
+            reply = {"summary": "Strategy", "artifacts": {"response": f"EXPERIMENT_{len(heads) + 1}"}}
+        elif request.role == "implementer":
+            (repo / "model.py").write_text(f"VALUE = {len(heads) + 2}\n", encoding="utf-8")
+            subprocess.run(["git", "commit", "-qam", "Experiment"], cwd=repo, check=True)
+            heads.append(_workspace.git_head(repo))
+            reply = {"summary": "Measured batch latency", "artifacts": {"response": lead}}
+        else:
+            reply = {
+                "summary": gap if len(heads) == 1 else "Verified",
+                "decision": "request-changes" if len(heads) == 1 else "approve",
+                "artifacts": {"response": "See paired samples"},
+            }
+        return _workspace_reply(request, reply)
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    run = engine.start_run(state, raw_config={
+        "project": "demo", "workflow": "training-optimization-loop", "goal": "Reduce step time",
+        "workspace_dir": str(repo), "auto_accept": True, "budget": {"max_rounds": 2},
+        "inputs": {"repo_view": {"commit": baseline}} if explicit else {},
+        "routing": {
+            "backend": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh",
+            "allow_provider_switch": True, "backend_reason": "Local native CLI fixture",
+        },
+    })
+    assert run["status"] == "completed", run.get("stop_reason")
+    assert [path for path, _, _ in calls] == ["root/plan", "root/execute", "root/review"] * 2
+    assert run["admission"]["revise_from"] == "root/plan"
+    assert calls[0][2]["repo_view"]["commit"] == run["initial_context"]["workspace_baseline_head"] == baseline
+    assert f"Frozen repository: repo/ at {baseline}" in calls[0][1]
+    previous = run["round_history"][0]["node_states"]["root/execute"]
+    assert previous["workspace_receipt"]["round_end_head"] == heads[0] != baseline
+    _, task, scope = calls[3]
+    expected = baseline if explicit else heads[0]
+    assert scope["repo_view"]["commit"] == expected
+    assert f"Frozen repository: repo/ at {expected}" in task
+    assert set(scope["external_artifacts"]) == {previous["workspace_artifact"]["uri"]}
+    assert "Measured batch latency" in task and lead in task
+    assert gap in task and "independent-reviewer" in task
+    for i in range(2):
+        assert f"EXPERIMENT_{i + 1}" in calls[3 * i + 1][1]
+        _, review, review_scope = calls[3 * i + 2]
+        assert lead not in review and "EXPERIMENT_" not in review
+        assert review_scope["repo_view"]["commit"] == heads[i]
+    packet = handoff.export_execution_handoff(
+        State(state.root), run["run_id"], kind="development-work", output_dir=tmp_path / "handoff",
+    )
+    assert packet["handoff_sha256"]
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Workspace loop native task-mcp requires Linux")
 @pytest.mark.usefixtures("source_task_mcp")
 def test_training_optimization_fork_native_e2e_three_layer_isolation_and_handoff(
@@ -5207,45 +5394,7 @@ def test_training_optimization_fork_native_e2e_three_layer_isolation_and_handoff
                 "artifacts": {"response": "CLEAN: verified workspace/ws-*.md, pre-launch bounds, parity, and git refs."},
             }
 
-        cid = f"conv-{request.role}"
-        init_ev: dict[str, Any] = {"event": "init", "conversation_id": cid, "init": {"cwd": str(request.cwd)}}
-        if request.mode == "task-mcp":
-            init_ev["init"]["agent"] = "ergora-task-mcp"
-        mcp_argv = [request.task_mcp["command"], *request.task_mcp["args"]] if request.task_mcp else []
-        req_uris: list[str] = []
-        if request.role == "reviewer" and request.task_mcp and scope_path is not None:
-            scope_doc = json.loads(scope_path.read_text(encoding="utf-8"))
-            req_uris = [
-                *(uri for uri in scope_doc["files"] if uri.startswith("operator-evidence/")),
-                *scope_doc.get("external_artifacts", ()),
-            ]
-        program = (
-            "import json, subprocess, sys; "
-            "mcp_argv, req_uris, cid, init_ev, reply = "
-            "json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3], json.loads(sys.argv[4]), json.loads(sys.argv[5]); "
-            "sys.stdin.read(); "
-            "print(json.dumps(init_ev), flush=True); "
-            "print(json.dumps({'event': 'step_update', 'conversation_id': cid, 'step_update': {'conversation_id': cid, 'step_type': 'user_input'}}), flush=True); "
-            "p = subprocess.Popen(mcp_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) if mcp_argv else None; "
-            "calls = ["
-            "{'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2025-03-26', 'capabilities': {}, 'clientInfo': {'name': 't', 'version': '1'}}},"
-            "{'jsonrpc': '2.0', 'method': 'notifications/initialized'},"
-            "{'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'},"
-            "]; "
-            "[(p.stdin.write(json.dumps(c) + '\\n'), p.stdin.flush(), ('id' in c and p.stdout.readline())) for c in calls] if p else None; "
-            "[("
-            "p.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': i + 3, 'method': 'tools/call', 'params': {'name': 'read', 'arguments': {'path': u}}}) + '\\n'), "
-            "p.stdin.flush(), "
-            "out := json.loads(p.stdout.readline())['result']['content'][0]['text'], "
-            "print(json.dumps({'event': 'step_update', 'conversation_id': cid, 'step_update': {'conversation_id': cid, 'step_type': 'tool', 'state': 'DONE', 'tool_name': 'mcp_ergora_task_read', 'tool_info': {'name': 'mcp_ergora_task_read', 'output': out}}}), flush=True)"
-            ") for i, u in enumerate(req_uris)] if p else None; "
-            "(p.stdin.close(), p.wait()) if p else None; "
-            "print(json.dumps({'event': 'result', 'conversation_id': cid, 'result': {'conversation_id': cid, 'status': 'SUCCESS', 'num_turns': 1, 'structured_output': reply}}), flush=True)"
-        )
-        return [
-            sys.executable, "-c", program,
-            json.dumps(mcp_argv), json.dumps(req_uris), cid, json.dumps(init_ev), json.dumps(reply),
-        ], "\n"
+        return _workspace_reply(request, reply)
 
     monkeypatch.setattr(AntigravityBackend, "command", stub_agy_cmd)
     admitted = engine.start_run(

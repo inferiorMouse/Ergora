@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+The training optimization loop replans each round. Round extensions retain the blind proposal or initial diagnosis where the preset calls for it. Choosing `revise` at final acceptance restarts the full workflow. [Planning and revision](delivery/graph-execution.md#planning-each-round)
+
 Autopilot checks repository identity before granting workspace-derived views and reports incomplete evidence in the capture header. The optimization presets now distinguish exploratory remote measurements from verified adoption. [Workspace checks](delivery/graph-execution.md#workspace-views-and-bounded-evidence)
 
 Autopilot admits paged operator evidence, freezes the review packet head on request and renews failed leaf timeouts within the remaining run budget. Automatic specialist revisions retain verified upstream attempts. Evidence readback now requires a digest-matched JSON list, and the Antigravity stream audit verifies indexed pre-execution denials. [Checks and receipt replay](delivery/graph-execution.md#operator-evidence-and-selective-revision)

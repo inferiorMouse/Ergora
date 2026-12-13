@@ -1560,6 +1560,46 @@ def is_candidate_reviewer(run: dict, leaf: dict) -> bool:
     return kind in {"workspace-loop", "optimization-loop"} and leaf.get("role") == "reviewer"
 
 
+def is_round_planner(run: dict, leaf: dict) -> bool:
+    return (
+        leaf.get("path") == "root/plan"
+        and run.get("admission", {}).get("coverage", {}).get("kind") == "optimization-loop"
+        and "workspace" in leaf["permissions"]["read"]
+    )
+
+
+@dataclass(frozen=True)
+class PlanningInputs:
+    execution: dict | None = None
+    snapshot: dict | None = None
+
+    @property
+    def view_ref(self) -> dict | None:
+        return self.snapshot["workspace_receipt"]["workspace_repo_view"] if self.snapshot else None
+
+
+def planning_inputs(run: dict, leaf: dict, dispatch_round: int | None = None) -> PlanningInputs:
+    """Bind prior evidence and the latest captured view to the planner's original round."""
+    if not is_round_planner(run, leaf):
+        return PlanningInputs()
+    number = dispatch_round or run["node_states"][leaf["path"]].get("completed_round") or run["round"]
+    rollback = next((item for item in run.get("rollback_history", ()) if item["new_round"] == number), None)
+    limit = rollback["to_round"] if rollback else number - 1
+    latest = None
+    for entry in reversed(run.get("round_history", ())):
+        if entry["round"] > limit or (entry.get("partial") and not (rollback and entry["round"] == limit)):
+            continue
+        writer = entry["node_states"]["root/execute"]
+        if writer["status"] != "completed":
+            continue
+        latest = latest or writer
+        if run["config"]["inputs"].get("repo_view"):
+            break
+        if (writer.get("workspace_receipt") or {}).get("workspace_repo_view"):
+            return PlanningInputs(latest, writer)
+    return PlanningInputs(latest)
+
+
 def _resolve_leaf_repo_view(
     directory: Path,
     run: dict,
@@ -1571,6 +1611,19 @@ def _resolve_leaf_repo_view(
     if "workspace" not in leaf["permissions"]["read"]:
         return None
     context = run["initial_context"]
+    prior = planning_inputs(run, leaf)
+    if prior.execution is not None:
+        if workspace_artifacts and workspace_artifacts != [prior.execution["workspace_artifact"]]:
+            raise ValueError("Planner workspace evidence differs from the prior execution")
+        if prior.snapshot is not None:
+            view = _workspace_artifact_repo_view(
+                directory, leaf, [prior.snapshot["workspace_artifact"]], {"root/execute": prior.snapshot}, verify=verify,
+            )
+            if view is None or prior.view_ref != {"commit": view["commit"], "sha256": canonical_sha256(view)}:
+                raise ValueError("Planner repository view differs from the prior execution")
+            return view
+        # Prior evidence remains readable even when the operator pinned the initial repository.
+        workspace_artifacts = None
     direct_ws_producers = _direct_workspace_producers(run, leaf)
     if direct_ws_producers or is_candidate_reviewer(run, leaf) or (workspace_artifacts and leaf.get("readonly_safe")):
         return (

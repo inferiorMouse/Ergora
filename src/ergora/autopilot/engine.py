@@ -767,7 +767,8 @@ def _admit_readonly_resource_mode(
         raise ValueError(
             f"{path}: oversized evidence {spilled_ev[0]['name']} requires a native task-mcp backend (mode={mode})"
         )
-    if not is_blind and depends_on_workspace and opts.leaf_runner is None and mode != "task-mcp":
+    needs_capture = depends_on_workspace or (has_workspace_peer and _store.is_round_planner(stub_run, leaf))
+    if not is_blind and needs_capture and opts.leaf_runner is None and mode != "task-mcp":
         raise ValueError(
             f"{path}: depends on a workspace-authorized leaf and requires native task-mcp mode (mode={mode})"
         )

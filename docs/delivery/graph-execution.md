@@ -16,6 +16,14 @@ Final module verification for source tree `c7e6982fcc52e38e18525f4990ec2e4dd5705
 
 [Original finite-controller decision](https://github.com/inferiorMouse/Ergora/blob/c973f70a50f32ee579242a8a2d60895df9aad2e1/docs/architecture/decisions/0011-finite-training-cycle-controller-and-flock-veto.md)
 
+## Planning each round
+
+Training optimization starts from the workspace baseline. Later plans use the verified execution commit and prior evidence. An explicit `inputs.repo_view` stays pinned for planning. Reviewers inspect the current candidate independently. Without workspace authorization the scheduler pauses before planning or diagnosis. Extending the round budget retains upstream attempts according to the preset and preserves reviewer attribution for automatically reused objections.
+
+A local model command fixture and the real Task MCP reader reproduced four calls over two rounds before the change and six afterward. Linux source tests verified refresh, explicit pins, the planning view after rollback, observer replay and handoff export. Live model quality and hardware speedups remain untested.
+
+A workflow with a workspace directory but no shell grant reproduced a premature planner call. The scheduler now checks the executor’s authorization before dispatching a workspace reader. After manual approval, observer readback and handoff inspection verified five distinct attempts for an extension and six for a full revision.
+
 ## Workspace views and bounded evidence
 
 Admission previously accepted a standalone clone at the registered commit. Four regression cases reproduced the mismatch before the fix. The host now checks the Git common directory for automatic baselines and downstream candidate views, then checks it again when binding the view. The [operator guide](../operations/autopilot.md#frozen-files-and-repository-inspection) explains the checkout requirement and capture notices.

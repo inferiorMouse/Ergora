@@ -395,6 +395,12 @@ def _render_single_upstream_entry(
         if isinstance(excerpt, str) and excerpt.strip() not in ("", "null"):
             evidence.extend(["  Unverified Custom Runner Response Excerpt:", excerpt])
         return evidence, None, None
+    if (
+        path == "root/execute" and required_flow_producer != path and _store.is_round_planner(run, leaf)
+        and ctx.leaf_runner is not None and nstate.get("used_custom_runner")
+    ):
+        # After rollback a custom runner may only have the host capture, without an authenticated response.
+        return [], None, None
     original, reference = _original_upstream_evidence(
         ctx.state, run, producer_leaf, nstate, leaf["path"],
     )
@@ -797,6 +803,22 @@ def _collect_direct_upstream_entry(
     return entry, ws_grant
 
 
+def _upstream_sources(
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    dependencies: list[str],
+    projection: _projections.LeafProjection,
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    for path in dependencies:
+        yield path, run
+    if projection.mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF:
+        return
+    prior = _store.planning_inputs(run, leaf).execution
+    if prior is not None:
+        # Archived evidence is separate from the current round's dependency graph.
+        yield "root/execute", {**run, "node_states": {**run["node_states"], "root/execute": prior}}
+
+
 def format_upstream_evidence(
     ctx: ExecContext,
     run: dict[str, Any],
@@ -807,7 +829,7 @@ def format_upstream_evidence(
     projection = _projections.effective_run_projection(run, leaf)
     by_path = {item["path"]: item for item in run["leaves"]}
     required_flow_producer = _check_required_flow_map_producer(run, leaf, by_path)
-    dependencies = list(leaf.get("depends_on", ()))
+    dependencies: list[str] = list(leaf.get("depends_on", ()))
     if required_flow_producer is not None and required_flow_producer not in dependencies:
         raise FlowMapBlockError(
             f"Autopilot leaf {leaf['path']} omits required FlowMap producer {required_flow_producer} from depends_on",
@@ -819,16 +841,16 @@ def format_upstream_evidence(
     benchmark_receipts: dict[str, _agent_receipts.VerifiedLeafReceipt] = {}
     workspace_artifacts: list[dict[str, Any]] = []
     validated_flow_map = False
-    for path in dependencies:
+    for path, source in _upstream_sources(run, leaf, dependencies, projection):
         if path not in by_path:
             raise LeafAdmissionRejectionError(leaf["path"], f"has no completed upstream evidence from {path}")
         entry, ws_grant = _collect_direct_upstream_entry(
-            ctx, run, leaf, by_path[path], (projection, required_flow_producer),
+            ctx, source, leaf, by_path[path], (projection, required_flow_producer),
         )
         entries.append(entry)
         if ws_grant is not None:
             workspace_artifacts.append(ws_grant)
-        validated_flow_map = validated_flow_map or (required_flow_producer == path)
+        validated_flow_map = validated_flow_map or (source is run and required_flow_producer == path)
         if entry.reference is not None:
             references.append(entry.reference)
         if entry.original is not None and path in (benchmark.JOB, benchmark.DESIGN):
@@ -1176,11 +1198,16 @@ def _context_lines(
     ):
         lines.extend(["", f"Task File ({ctx['task_file']['source']}):", ctx["task_file"]["text"]])
     lines.extend(_context_file_lines(run, path, projection=projection))
-    if not projection.strip_repo_view and "repo_view" in ctx and any(
-        route.get("path") == path and (route.get("requested_mode") == "repo-ro" or route.get("repo_view_mode") == "repo-ro")
+    refreshed = _store.planning_inputs(run, leaf, dispatch_round).view_ref
+    view = refreshed or ctx.get("repo_view")
+    if not projection.strip_repo_view and view and any(
+        route.get("path") == path and (
+            route.get("requested_mode") == "repo-ro" or route.get("repo_view_mode") == "repo-ro"
+            or (refreshed and route.get("mode") == "task-mcp")
+        )
         for route in run["admission"]["routes"]
     ):
-        lines.extend(["", f"Frozen repository: repo/ at {ctx['repo_view']['commit']} (view {ctx['repo_view']['sha256']})"])
+        lines.extend(["", f"Frozen repository: repo/ at {view['commit']} (view {view['sha256']})"])
     if recalled := ctx.get("recalled_lessons"):
         route = _selected_route(run, path)
         if advice := lessons.text_for_backend(recalled, route["tool"] if route else None):

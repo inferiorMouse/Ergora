@@ -1,20 +1,20 @@
 {
   "schema_version": 1,
   "id": "ergora-training-optimization-fork",
-  "version": "1.0.2",
-  "description": "Opt-in 1-round blind optimization fork pairing a tool-less blind proposer with a single-writer lead calibration executor and an independent read-only measurement reviewer.",
+  "version": "1.0.3",
+  "description": "Opt-in optimization fork with one blind proposal followed by bounded calibration rounds and independent measurement review.",
   "resources": [
     {
       "id": "ergora-training-optimization-fork-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "65dee1e0c05600d8940552fb5d71e291342e1637d6bb5f59e4cdf55fdb3c3a1a"
+      "sha256": "182eedca2326c46693af7769df335a7e6eab97dd50ce5aa4ca2413112b7111bf"
     },
     {
       "id": "ergora-optimization-fork-skill",
       "kind": "skill",
       "path": "skills/ergora-optimization-fork",
-      "digest": "0eeec491e9b493ae7384565f84658637440a5b76dd2e4556452ebe3d12d4732c"
+      "digest": "3c73d8d783b88ac47d227308447e3a8d4beea45707739f0622ae7351b88070d5"
     }
   ],
   "permissions": {
@@ -81,8 +81,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-optimization-executor",
-        "version": "1.0.3",
-        "digest": "2ac1cd95fe163f874195dbe99c5367f1aca90bcd7a122f70bf91351d6f652d90"
+        "version": "1.0.4",
+        "digest": "1d2c5ebb9524319259a7a2fb9b00ef6949f005552204dc10acff91447e72a0f5"
       },
       "role": "implementer",
       "depends_on": [
@@ -118,8 +118,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-measurement-reviewer",
-        "version": "2.0.12",
-        "digest": "b7d10f02683c055b93fe73a291e9a53d274c17fd9f1228d5ae6435c5810c2c25"
+        "version": "2.0.13",
+        "digest": "a24e84473a40beae468454584fbd0304f8e18e9db87f4dc8fe2d0a6a5d935669"
       },
       "role": "reviewer",
       "depends_on": [

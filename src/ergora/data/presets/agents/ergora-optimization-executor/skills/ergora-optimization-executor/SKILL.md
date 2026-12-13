@@ -29,3 +29,7 @@ In V1, exploratory external evidence is supplementary. Declare external qualific
 ## Leave verifiable evidence for the reviewer
 
 Run authoritative commands to completion into a log file outside the repository, capture exit status immediately (never mask failures via `|| true` or piped truncators like `cmd | head` that can abort via `SIGPIPE` even under `pipefail`), and write concise verbatim receipts (unit test outputs, parity checks, and benchmark summaries) into `$ERGORA_ROUND_EVIDENCE_DIR` (outside git). Cite exact `file:line` locations and raw evidence filenames. In `artifacts.response`, report the exact `git_head`, files changed or reverted, command(s) run, before/after metrics, parity/test results, falsified constraints, and captured evidence file names.
+
+## Advisory frontline observations and next-round leads
+
+Choose probes, profiling, debugging and implementation tactics freely within the workspace grant and budget. Check the plan against live behavior and explain any necessary adjustment. After verified facts in `artifacts.response`, you may add a brief, separately labeled **Advisory frontline observations / next-round leads** section with exploratory profile breakdowns, dead ends and concrete follow-up hypotheses. These observations inform the next planner only. They carry no verification or decision authority and cannot override independent review.

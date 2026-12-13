@@ -164,6 +164,8 @@ def _make_workspace_runner(
     def runner(req: dict[str, Any]) -> dict[str, Any]:
         round_num = int(req["round"])
         path = str(req["leaf"]["path"])
+        if path == "root/plan":
+            return {"status": "succeeded", "summary": "Check value"}
         if path == "root/execute":
             start_head = _git_output(repo, "rev-parse", "HEAD")
             seen_start_heads.append((round_num, start_head))
@@ -362,7 +364,7 @@ def test_rollback_happy_path_round2_to_round1_then_round3(
     assert completed["status"] == "completed"
     inspected = engine.inspect_run(state, run["run_id"])
     assert inspected["round"] == 3
-    assert inspected["resource_meter"]["completed_leaves"] == 6
+    assert inspected["resource_meter"]["completed_leaves"] == 9
 
 
 def test_rollback_cli_http_and_idempotent_conflicting_replay(
@@ -880,7 +882,7 @@ def test_rollback_current_round_unborn_head_and_workspace_lock_conflict(
             "checkpoints": {"execute": {"mode": "human", "when": "before"}},
             "budget": {"max_rounds": 3, "wall_seconds": 3600},
         },
-        options=engine.StartOptions(),
+        options=engine.StartOptions(leaf_runner=lambda _: {"status": "succeeded", "summary": "Planned"}),
     )
     assert run_pre["status"] == "awaiting_decision"
     assert "rollback" not in run_pre["pending_decision"]["options"]
@@ -991,10 +993,16 @@ def test_rollback_native_run_passes_observer_input_and_handoff(
     _init_git_repo(repo)
     projects.create(state, "demo", repo)
     exec_calls = [0]
+    planning_heads = []
 
     def stub_agy_cmd(_self: Any, request: Any) -> tuple[list[str], str]:
         cid = "conv-rollback-native"
-        if request.role == "reviewer":
+        if request.role == "experiment-planner":
+            scope = json.loads(Path(request.task_mcp["args"][-3]).read_bytes())
+            planning_heads.append(scope["repo_view"]["commit"])
+            reply = {"summary": "Plan", "artifacts": {"response": "Check value"}}
+            commit_val = None
+        elif request.role == "reviewer":
             verdict = "request-changes" if exec_calls[0] == 1 else "approve"
             reply = {"summary": f"Reviewed ({verdict})", "decision": verdict, "artifacts": {"response": f"verdict={verdict}"}}
             commit_val = None
@@ -1124,7 +1132,8 @@ def test_rollback_native_run_passes_observer_input_and_handoff(
     snapshot_digest = checked["manifest"]["root"]["digest"]
     observed = observer_input.read(state, "demo", run["run_id"], snapshot_digest)
     assert observed["run"] == run["run_id"]
-    assert len(observed["attempts"]) == 5  # r1(exec+rev) + r2(exec) + r3(exec+rev)
+    assert len(observed["attempts"]) == 8  # The second round stopped before review.
+    assert planning_heads == [run["initial_context"]["workspace_baseline_head"], r1_head, r1_head]
 
     ho = handoff.export_execution_handoff(state, run["run_id"], kind="training-experiment")
     assert ho["run_id"] == run["run_id"]
@@ -1496,8 +1505,8 @@ def test_rollback_multi_workspace_leaf_orders_by_event_seq_and_head_chain(
 
     loop_preset = workflow_definitions.install_preset(state, "training-optimization-loop")
     preset_agents = {item["id"]: item for item in loop_preset["agents"]}
-    ro_agent = next(item for aid, item in preset_agents.items() if "review" in aid)
-    ws_agent = next(item for aid, item in preset_agents.items() if "review" not in aid)
+    ro_agent = preset_agents["ergora-measurement-reviewer"]
+    ws_agent = preset_agents["ergora-optimization-executor"]
 
     wf_dir = tmp_path / "multi-ws-wf"
     wf_dir.mkdir()
@@ -2143,8 +2152,8 @@ def test_rollback_selective_revision_mid_round_rejects_stale_carried_over_leaf(
 
     loop_preset = workflow_definitions.install_preset(state, "training-optimization-loop")
     preset_agents = {item["id"]: item for item in loop_preset["agents"]}
-    ro_agent = next(item for aid, item in preset_agents.items() if "review" in aid)
-    ws_agent = next(item for aid, item in preset_agents.items() if "review" not in aid)
+    ro_agent = preset_agents["ergora-measurement-reviewer"]
+    ws_agent = preset_agents["ergora-optimization-executor"]
 
     wf_dir = tmp_path / "sel-multi-ws-wf"
     wf_dir.mkdir()

@@ -110,6 +110,8 @@ def source_task_mcp(tmp_path, monkeypatch):
     venv.EnvBuilder(with_pip=False, symlinks=True).create(interpreter)
     packages, = interpreter.glob("lib/python*/site-packages")
     shutil.copytree(IMPORT_ROOT / "ergora", packages / "ergora", ignore=shutil.ignore_patterns("__pycache__"))
-    (packages / "dependencies.pth").write_text("\n".join(site.getsitepackages()) + "\n", encoding="utf-8", newline="\n")
+    # A worktree venv can itself load the SDK from another site-packages via a .pth file.
+    dependencies = dict.fromkeys([*site.getsitepackages(), *(p for p in sys.path if Path(p).name == "site-packages")])
+    (packages / "dependencies.pth").write_text("\n".join(dependencies) + "\n", encoding="utf-8", newline="\n")
     monkeypatch.setattr(sys, "executable", str(interpreter / "bin/python"))
     return interpreter
