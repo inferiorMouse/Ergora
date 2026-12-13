@@ -659,7 +659,18 @@ def _catalog_leaf_projection_history(
     if not historical:
         return {}
     current_roots = {_coverage_root_identity(item.get("root")) for item in catalog.values()}
-    if missing := [name for name in shipped if name not in catalog]:
+    referenced_root_ids: set[str] = set()
+    for entries in historical.values():
+        if isinstance(entries, dict) and isinstance(entries.get("bindings"), list):
+            for binding in entries["bindings"]:
+                if isinstance(binding, dict) and isinstance(binding.get("root"), dict):
+                    root_id = binding["root"].get("id")
+                    if isinstance(root_id, str):
+                        referenced_root_ids.add(root_id)
+    if missing := [
+        name for name in shipped
+        if name not in catalog and isinstance(shipped[name], dict) and shipped[name].get("root") in referenced_root_ids
+    ]:
         with ExitStack() as operation:
             bundles = _PresetBundles(operation, directory)
             for name in missing:
@@ -767,6 +778,24 @@ def _active_shipped_root_projections(
     return None
 
 
+def _raw_history_may_match_root(raw_catalog: dict[str, Any], root_id: str) -> bool:
+    """Return True if any shipped historical_leaf_projections could match root_id or is malformed."""
+    for entry in raw_catalog.values():
+        if not isinstance(entry, dict) or "historical_leaf_projections" not in entry:
+            continue
+        if entry.get("root") == root_id:
+            return True
+        hist = entry["historical_leaf_projections"]
+        if not isinstance(hist, dict) or not isinstance(hist.get("bindings"), list) or not hist["bindings"]:
+            return True
+        for binding in hist["bindings"]:
+            if not isinstance(binding, dict) or not isinstance(binding.get("root"), dict):
+                return True
+            if binding["root"].get("id") == root_id:
+                return True
+    return False
+
+
 def preset_leaf_projections_for_root(
     root: dict[str, Any],
     *,
@@ -782,10 +811,12 @@ def preset_leaf_projections_for_root(
         else _active_shipped_root_projections(identity, raw_catalog)
     )
     if active is not None:
-        if include_historical:
+        if include_historical and (catalog is not None or _raw_history_may_match_root(raw_catalog, identity[0])):
             _catalog_leaf_projection_history(catalog if catalog is not None else {}, raw_catalog)
         return active
     if not include_historical:
+        return None
+    if catalog is None and not _raw_history_may_match_root(raw_catalog, identity[0]):
         return None
     history = _catalog_leaf_projection_history(catalog if catalog is not None else {}, raw_catalog)
     for bindings in history.values():

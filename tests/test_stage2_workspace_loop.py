@@ -1972,6 +1972,13 @@ def test_r14_default_optimization_loop_native_dispatch_and_r13_envelope_and_inte
             "goal": "Verify default 4200s optimization-loop native dispatch",
             "auto_accept": True,
             "budget": {"max_rounds": 1},
+            "routing": {
+                "backend": "antigravity-cli",
+                "model": "gemini-4-neon-xhigh",
+                "effort": "xhigh",
+                "allow_provider_switch": True,
+                "backend_reason": "native AntigravityBackend stub test",
+            },
         },
         options=engine.StartOptions(auto_advance=False),
     )

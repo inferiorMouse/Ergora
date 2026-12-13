@@ -1612,7 +1612,7 @@
       "workflows": [
         "ergora-orthogonal-review"
       ],
-      "bundle_sha256": "d118db0b6a336fef9be1a9bab28a413110c7ea2a58b83e5c24003f16570d546b"
+      "bundle_sha256": "9da287449cc236f89dd0b26f3ed99bc5add6ee32bd4573ae9dceeafb490a4c10"
     },
     "template-forge": {
       "revise_from": "root/author-and-pack",
@@ -1640,7 +1640,7 @@
       "workflows": [
         "ergora-training-optimization-loop"
       ],
-      "bundle_sha256": "2540576f909919aeaae44193629f8bae3b18617bb6ef7e63d66187831a362c4c"
+      "bundle_sha256": "49831328fd89056ff1e308b72ee671e44ce119192304eb71fd504d6561f41994"
     },
     "training-optimization-fork": {
       "revise_from": "root/calibrate",
@@ -1660,7 +1660,27 @@
       "workflows": [
         "ergora-training-optimization-fork"
       ],
-      "bundle_sha256": "bddc79d58b8eb9ba57450b836d17136444eb1d722b511b559294303c719b4271"
+      "bundle_sha256": "cf92dbc7702f13a1cd1d08b715210c579f77f7630abc24fb41e2da2c8e7f7ee4",
+      "historical_leaf_projections": {
+        "bindings": [
+          {
+            "root": {
+              "kind": "workflow",
+              "id": "ergora-training-optimization-fork",
+              "version": "1.0.0",
+              "digest": "3fc023945c430448579b089da7d17a3fe7cf96d1785f73f0540184b32eeac46f"
+            },
+            "leaf_projections_sha256": "aa3fabcd30e8d3d5b8662b8365a5cdcf5041f9db55cd26fbd1957288207a63b0"
+          }
+        ],
+        "bodies": {
+          "aa3fabcd30e8d3d5b8662b8365a5cdcf5041f9db55cd26fbd1957288207a63b0": {
+            "root/calibrate": "lead_calibration",
+            "root/propose": "blind_problem_brief",
+            "root/review": "reviewer_factual_manifest"
+          }
+        }
+      }
     },
     "dev-loop": {
       "revise_from": "root/develop",
@@ -1674,7 +1694,7 @@
       "workflows": [
         "ergora-dev-loop"
       ],
-      "bundle_sha256": "4a749613114a085a523c7f2e6ca78a83f04e1c99c6ff6f97204b312102668346"
+      "bundle_sha256": "0725ca263eef0bf0240ad5b28bd2b1abeeb8485bfb34b87b691c63a5ad4e558b"
     }
   }
 }

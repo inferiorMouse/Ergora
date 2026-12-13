@@ -16,7 +16,7 @@ budget:
   wall_seconds: 1800
 ```
 
-`training-optimization`（`ergora-training-specialist-proposal@1.0.8`）是默认预设，用于并行瓶颈筛选。通过 `ergora workflow presets` 离线查看准确根版本与经校验的 `coverage`。内置预设默认绑定 `antigravity-cli`（`gemini-4-neon-xhigh`、`effort: "xhigh"`），要求运行在 Linux 或 WSL2；在原生 Windows 或切换后端时，请在 `routing` 中显式指定目标后端、模型、满足下限的推理强度以及 `allow_provider_switch: true` 与 `backend_reason`。
+`training-optimization`（`ergora-training-specialist-proposal@1.0.9`）是默认预设，用于并行瓶颈筛选。通过 `ergora workflow presets` 离线查看准确根版本与经校验的 `coverage`。内置分析、规划与监管叶默认绑定 `antigravity-cli`（`gemini-4-neon-xhigh`、`effort: "xhigh"`），执行叶（`ergora-optimization-executor`、`ergora-dev-implementer`）默认绑定 `codex`（`gpt-6.3-astra`、`reasoning_effort: "high"`、`sandbox: "current-container"`），`engineering-review` 默认采用 2× `gemini-4-neon-xhigh`（`architecture`、`code-quality`）+ 2× `codex` `gpt-6.3-astra` `xhigh`（`correctness`、`test-quality`）；在原生 Windows 或切换后端时，请在 `routing` 中显式指定目标后端、模型、满足下限的推理强度以及 `allow_provider_switch: true` 与 `backend_reason`。
 
 如需针对已知瓶颈显式筛选领域子集，可配置顶层可选字段 `specialist_groups`（省略时默认运行全部 4 组），并可按需配合 `inputs.source_excerpts` 与 `inputs.carryover_blockers` 使用：
 

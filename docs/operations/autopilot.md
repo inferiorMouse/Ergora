@@ -16,7 +16,7 @@ budget:
   wall_seconds: 1800
 ```
 
-`training-optimization` (`ergora-training-specialist-proposal@1.0.8`) is the default preset for parallel bottleneck screening. Use `ergora workflow presets` to inspect the exact root and validated `coverage` offline. Bundled presets default to `antigravity-cli` (`gemini-4-neon-xhigh`, `effort: "xhigh"`), which requires Linux or WSL2; on native Windows or when switching providers, set explicit `routing` overrides with `allow_provider_switch: true` and `backend_reason`.
+`training-optimization` (`ergora-training-specialist-proposal@1.0.9`) is the default preset for parallel bottleneck screening. Use `ergora workflow presets` to inspect the exact root and validated `coverage` offline. Bundled analysis, planning, and supervision leaves default to `antigravity-cli` (`gemini-4-neon-xhigh`, `effort: "xhigh"`), execution leaves (`ergora-optimization-executor`, `ergora-dev-implementer`) default to `codex` (`gpt-6.3-astra`, `reasoning_effort: "high"`, `sandbox: "current-container"`), and `engineering-review` defaults to 2× `gemini-4-neon-xhigh` (`architecture`, `code-quality`) + 2× `codex` `gpt-6.3-astra` `xhigh` (`correctness`, `test-quality`); on native Windows or when switching providers, set explicit `routing` overrides with `allow_provider_switch: true` and `backend_reason`.
 
 To focus on a known bottleneck subset instead of running all four domain groups (the default when `specialist_groups` is omitted), set top-level `specialist_groups`, optionally paired with `inputs.source_excerpts` and `inputs.carryover_blockers`:
 

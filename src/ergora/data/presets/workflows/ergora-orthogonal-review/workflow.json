@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-orthogonal-review",
-  "version": "1.0.11",
+  "version": "1.0.12",
   "description": "Gather four orthogonal engineering reviews (macro architecture, micro code quality, behavioral correctness, and test quality) of the same exact candidate.",
   "resources": [
     {
@@ -93,8 +93,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-correctness-quality-reviewer",
-        "version": "1.0.6",
-        "digest": "50c99078b42a5e375a4e94326fedc14d5bab2924d7e7f80c824371d12f4bbdd6"
+        "version": "1.0.7",
+        "digest": "6e656566dfca45746f7781dc621074408af3c6c2cf25a7bdcc8faafe7f4b45fd"
       },
       "role": "reviewer",
       "depends_on": [],
@@ -119,8 +119,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-test-quality-reviewer",
-        "version": "1.0.4",
-        "digest": "c79d3bbb79da59ef5963e610f465b3354ed95af6457c454f3849e52f224a26a2"
+        "version": "1.0.5",
+        "digest": "001599bfdf8e93b5139a96dd827b06cc9c5aa45e59f1d1acdcc999df51b960b6"
       },
       "role": "reviewer",
       "depends_on": [],

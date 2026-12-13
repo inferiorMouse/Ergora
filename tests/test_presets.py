@@ -26,14 +26,14 @@ _PRESETS_ROOT = workflows._PRESETS
 _SPECIALIST_PRESET = 'training-optimization'
 _PRESET_BUNDLE_DIGESTS = {
     _SPECIALIST_PRESET: '92ba057babb497f72560dba2b6c2e3a76868e2dfa80a81e314db50c45333fa05',
-    'engineering-review': 'd118db0b6a336fef9be1a9bab28a413110c7ea2a58b83e5c24003f16570d546b',
+    'engineering-review': '9da287449cc236f89dd0b26f3ed99bc5add6ee32bd4573ae9dceeafb490a4c10',
     'training-flow-map': 'd8130c6b9a87f8cb783d83c85e63f1179c0dd0eb32d28cfab9a214b825ea5b02',
     'evidence-report': '6eb8207c8a691147f95ed004db4fbc3b929928c83a474a422b27a0c86414f085',
     'optimization-report': '4b0cfbcc960326f812f7784717efcc0fea6b83a1ed69564cebbb828566d9767c',
     'template-forge': '69ecd6a72b375e6590e92bca78322cd0f1a8e476c75d299fedec3fa7d2dcb0b4',
-    'training-optimization-loop': '2540576f909919aeaae44193629f8bae3b18617bb6ef7e63d66187831a362c4c',
-    'training-optimization-fork': 'bddc79d58b8eb9ba57450b836d17136444eb1d722b511b559294303c719b4271',
-    'dev-loop': '4a749613114a085a523c7f2e6ca78a83f04e1c99c6ff6f97204b312102668346',
+    'training-optimization-loop': '49831328fd89056ff1e308b72ee671e44ce119192304eb71fd504d6561f41994',
+    'training-optimization-fork': 'cf92dbc7702f13a1cd1d08b715210c579f77f7630abc24fb41e2da2c8e7f7ee4',
+    'dev-loop': '0725ca263eef0bf0240ad5b28bd2b1abeeb8485bfb34b87b691c63a5ad4e558b',
 }
 _HISTORICAL_COVERAGE_SHA256 = '47d15f6f3c2f9b0d86700e2b202121bc00e907d556d2308cf2b5a5b14a73d502'
 _HISTORICAL_ROOTS = {
@@ -173,8 +173,8 @@ def test_sync_shared_skill_advances_the_closure_and_preserves_released_installs(
         'root/propose': 'blind_problem_brief',
         'root/review': 'reviewer_factual_manifest',
     }
-    assert old_fork['root']['version'] == '1.0.0'
-    assert new_fork['root']['version'] == '1.0.1'
+    assert old_fork['root']['version'] == '1.0.1'
+    assert new_fork['root']['version'] == '1.0.2'
     assert workflows.preset_leaf_projections_for_root(old_fork['root']) is None
     assert workflows.preset_leaf_projections_for_root(
         old_fork['root'], include_historical=True,
@@ -183,10 +183,11 @@ def test_sync_shared_skill_advances_the_closure_and_preserves_released_installs(
     fork_hist = json.loads((tree / 'presets.json').read_bytes())['presets']['training-optimization-fork'][
         'historical_leaf_projections'
     ]
-    assert fork_hist['bindings'] == [{
+    assert fork_hist['bindings'][-1] == {
         'root': old_fork['root'],
         'leaf_projections_sha256': canonical_sha256(expected_fork_projections),
-    }]
+    }
+    assert len(fork_hist['bindings']) == 2
     assert fork_hist['bodies'] == {canonical_sha256(expected_fork_projections): expected_fork_projections}
 
 
@@ -780,7 +781,7 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
     installed = workflows.install_preset(state, 'engineering-review')
     assert workflows.install_preset(state, 'engineering-review') == installed
     assert installed['runtime'] == 'review-leaves' and installed['execution_authorized'] is False
-    assert installed['root']['id'] == 'ergora-orthogonal-review' and installed['root']['version'] == '1.0.11'
+    assert installed['root']['id'] == 'ergora-orthogonal-review' and installed['root']['version'] == '1.0.12'
 
     root = workflows.get(state, installed['root']['id'], installed['root']['version'])['definition']
     assert root['limits']['concurrency'] == 4
@@ -815,25 +816,32 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
         ),
         'root/correctness': (
             'ergora-correctness-quality-reviewer',
-            '1.0.6',
+            '1.0.7',
             ('Spec compliance and target reachability', 'recompute verdicts from frozen artifacts',
              'Numerical, GPU, and distributed invariants', 'terminal-state/exit receipts'),
         ),
         'root/test-quality': (
             'ergora-test-quality-reviewer',
-            '1.0.4',
+            '1.0.5',
             ('Real-entrypoint seams and contract-parity replay', 'CRLF/LF', 'collected 0', 'tampered display projections'),
         ),
     }
     assert set(dag.members) == set(expected_leaves) == set(dag.terminal_sources())
     assert all(not predecessors for predecessors in dag.predecessors.values())
+    expected_gemini = {'tool': 'antigravity-cli', 'model': 'gemini-4-neon-xhigh', 'effort': 'xhigh'}
+    expected_astra_xhigh = {'tool': 'codex', 'model': 'gpt-6.3-astra', 'reasoning_effort': 'xhigh'}
+    expected_backends = {
+        'root/architecture': expected_gemini,
+        'root/code-quality': expected_gemini,
+        'root/correctness': expected_astra_xhigh,
+        'root/test-quality': expected_astra_xhigh,
+    }
     for path, (agent_id, expected_version, markers) in expected_leaves.items():
         leaf = dag.members[path]
         assert leaf['ref']['id'] == agent_id and leaf['ref']['version'] == expected_version
         assert leaf['role'] == 'reviewer' and leaf['review_requirement'] == 'required'
-        expected_gemini = {'tool': 'antigravity-cli', 'model': 'gemini-4-neon-xhigh', 'effort': 'xhigh'}
-        assert leaf['backend_request'] == expected_gemini
-        assert leaf['invocation_minimum'] == expected_gemini
+        assert leaf['backend_request'] == expected_backends[path]
+        assert leaf['invocation_minimum'] == expected_backends[path]
         assert not leaf['permissions']['write'] and not leaf['permissions']['shell'] and not leaf['permissions']['network']
         prepared = workflows.prepare_input_from_manifest(
             manifest,
@@ -1041,7 +1049,7 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
     state = State(tmp_path / 'state')
     recipe = workflows.install_preset(state, 'dev-loop')
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-dev-loop', '1.0.5')
+    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-dev-loop', '1.0.6')
     assert workflows.presets_by_id()['dev-loop']['revise_from'] == 'root/develop'
     assert recipe['workflows'] == [root]
 
@@ -1070,12 +1078,15 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
     assert review['permissions'] == ro_perms
 
     expected_gemini = {'tool': 'antigravity-cli', 'model': 'gemini-4-neon-xhigh', 'effort': 'xhigh'}
-    for leaf, agent_id, expected_ver in (
-        (develop, 'ergora-dev-implementer', '1.0.2'),
-        (review, 'ergora-dev-reviewer', '1.0.5'),
+    expected_astra_exec_min = {'tool': 'codex', 'model': 'gpt-6.3-astra', 'reasoning_effort': 'high'}
+    expected_astra_exec = {**expected_astra_exec_min, 'sandbox': 'current-container'}
+    for leaf, agent_id, expected_ver, expected_req, expected_min in (
+        (develop, 'ergora-dev-implementer', '1.0.3', expected_astra_exec, expected_astra_exec_min),
+        (review, 'ergora-dev-reviewer', '1.0.5', expected_gemini, expected_gemini),
     ):
         assert (leaf['ref']['id'], leaf['ref']['version']) == (agent_id, expected_ver)
-        assert leaf['backend_request'] == leaf['invocation_minimum'] == expected_gemini
+        assert leaf['backend_request'] == expected_req
+        assert leaf['invocation_minimum'] == expected_min
         assert leaf['material_bytes'] == len(leaf['prompt'].encode()) <= 12_000
 
     # Single rule ownership: ergora-dev-refactor attaches ONLY to develop; review keeps one verdict schema.
@@ -1288,7 +1299,7 @@ def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(t
     assert workflows.install_preset(state, 'training-optimization-fork') == recipe
     root = recipe['root']
     assert (recipe['runtime'], root['id'], root['version']) == (
-        'optimization-loop', 'ergora-training-optimization-fork', '1.0.0',
+        'optimization-loop', 'ergora-training-optimization-fork', '1.0.1',
     )
     assert recipe['workflows'] == [root]
 
@@ -1324,6 +1335,13 @@ def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(t
     assert propose['ref']['id'] == 'ergora-blind-optimization-proposer'
     assert calibrate['ref']['id'] == 'ergora-optimization-executor'
     assert review['ref']['id'] == 'ergora-measurement-reviewer'
+    expected_gemini = {'tool': 'antigravity-cli', 'model': 'gemini-4-neon-xhigh', 'effort': 'xhigh'}
+    expected_astra_exec_min = {'tool': 'codex', 'model': 'gpt-6.3-astra', 'reasoning_effort': 'high'}
+    expected_astra_exec = {**expected_astra_exec_min, 'sandbox': 'current-container'}
+    assert propose['backend_request'] == propose['invocation_minimum'] == expected_gemini
+    assert calibrate['backend_request'] == expected_astra_exec
+    assert calibrate['invocation_minimum'] == expected_astra_exec_min
+    assert review['backend_request'] == review['invocation_minimum'] == expected_gemini
     assert propose['permissions'] == {'read': ['definitions'], 'write': [], 'shell': False, 'network': []}
     assert calibrate['permissions'] == {
         'read': ['workspace', 'definitions'], 'write': ['workspace'], 'shell': True, 'network': [],

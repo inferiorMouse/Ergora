@@ -1072,6 +1072,13 @@ def test_rollback_native_run_passes_observer_input_and_handoff(
             "auto_accept": False,
             "checkpoints": {"review": {"mode": "human", "when": "before"}},
             "budget": {"max_rounds": 4, "wall_seconds": 3600},
+            "routing": {
+                "backend": "antigravity-cli",
+                "model": "gemini-4-neon-xhigh",
+                "effort": "xhigh",
+                "allow_provider_switch": True,
+                "backend_reason": "native AntigravityBackend stub test",
+            },
         },
         options=engine.StartOptions(),
     )

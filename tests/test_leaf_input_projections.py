@@ -550,6 +550,13 @@ def test_dev_loop_review_leaf_strips_author_narrative_and_verifies_handoff(
             "goal": "Implement candidate change and review factually",
             "auto_accept": True,
             "budget": {"max_rounds": 1},
+            "routing": {
+                "backend": "antigravity-cli",
+                "model": "gemini-4-neon-xhigh",
+                "effort": "xhigh",
+                "allow_provider_switch": True,
+                "backend_reason": "native AntigravityBackend stub test",
+            },
             "inputs": {
                 "extra": {
                     **_factual_extras("1" * 40),
@@ -1313,6 +1320,13 @@ def test_dev_loop_multi_round_compacted_history_and_oversized_upstream_no_spill(
             "goal": "Two-round factual review with oversized upstream",
             "auto_accept": True,
             "budget": {"max_rounds": 2, "max_prompt_bytes": 32_768},
+            "routing": {
+                "backend": "antigravity-cli",
+                "model": "gemini-4-neon-xhigh",
+                "effort": "xhigh",
+                "allow_provider_switch": True,
+                "backend_reason": "native AntigravityBackend stub test",
+            },
         },
         options=engine.StartOptions(auto_advance=False, evidence_files=(factual_evidence,)),
     )
@@ -1686,6 +1700,13 @@ def test_host_check_record_persist_round_isolation_and_blind_dependency_handoff(
             "goal": "End-to-end durable host check receipt verification",
             "mode": "task-mcp",
             "auto_accept": True,
+            "routing": {
+                "backend": "antigravity-cli",
+                "model": "gemini-4-neon-xhigh",
+                "effort": "xhigh",
+                "allow_provider_switch": True,
+                "backend_reason": "native AntigravityBackend stub test",
+            },
             "inputs": {"repo_view": {"commit": head}},
         },
         options=engine.StartOptions(auto_advance=False),
@@ -5231,6 +5252,13 @@ def test_training_optimization_fork_native_e2e_three_layer_isolation_and_handoff
             "goal": "Reduce training step time with parity",
             "auto_accept": True,
             "budget": {"max_rounds": 1},
+            "routing": {
+                "backend": "antigravity-cli",
+                "model": "gemini-4-neon-xhigh",
+                "effort": "xhigh",
+                "allow_provider_switch": True,
+                "backend_reason": "native AntigravityBackend stub test",
+            },
             "inputs": {
                 "task_text": f"Legacy launch uses {SENTINEL_OPT_KNOB}",
                 "context_files": ["model.py"],
