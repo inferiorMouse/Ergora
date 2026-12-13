@@ -1,0 +1,159 @@
+{
+  "schema_version": 1,
+  "id": "ergora-troubleshoot-loop",
+  "version": "1.0.0",
+  "description": "Closed-loop Stage-2 troubleshooting pairing an upfront read-only diagnostician/planner with a workspace executor and an independent host-evidence-bound read-only reviewer.",
+  "resources": [
+    {
+      "id": "ergora-troubleshoot-loop-instructions",
+      "kind": "instructions",
+      "path": "instructions.md",
+      "sha256": "0c1942539ce17869d8178a1e35a03bf4c30b4b032efc4aa362bdadc51d442481"
+    },
+    {
+      "id": "ergora-root-cause-diagnosis-skill",
+      "kind": "skill",
+      "path": "skills/ergora-root-cause-diagnosis",
+      "digest": "c826c5821a095bbb0d27b273620067caf6dd066a99752828aff2c4d1ea34d46a"
+    }
+  ],
+  "permissions": {
+    "read": [
+      "workspace",
+      "definitions"
+    ],
+    "write": [
+      "workspace"
+    ],
+    "shell": true,
+    "network": []
+  },
+  "limits": {
+    "depth": 4,
+    "instances": 16,
+    "concurrency": 1,
+    "material_bytes": 262144
+  },
+  "inputs": [
+    "task"
+  ],
+  "outputs": {
+    "diagnose": {
+      "node": "diagnose",
+      "output": "result"
+    },
+    "develop": {
+      "node": "develop",
+      "output": "result"
+    },
+    "result": {
+      "node": "review",
+      "output": "result"
+    }
+  },
+  "nodes": [
+    {
+      "id": "diagnose",
+      "ref": {
+        "kind": "agent",
+        "id": "ergora-root-cause-diagnostician",
+        "version": "1.0.0",
+        "digest": "5def611e477683313dfa545e2a9cbcfdf53856e03b82080fb13e099471f9fb29"
+      },
+      "role": "inspector",
+      "depends_on": [],
+      "inputs": {
+        "task": {
+          "input": "task"
+        }
+      },
+      "permissions": {
+        "read": [
+          "workspace",
+          "definitions"
+        ],
+        "write": [],
+        "shell": false,
+        "network": []
+      }
+    },
+    {
+      "id": "develop",
+      "ref": {
+        "kind": "agent",
+        "id": "ergora-dev-implementer",
+        "version": "1.0.3",
+        "digest": "d060f6d1d6ac02806661c1bb99bdfabf7b335f5e54b4b5524179c108565f8aa2"
+      },
+      "role": "implementer",
+      "depends_on": [
+        "diagnose"
+      ],
+      "inputs": {
+        "task": {
+          "fields": {
+            "task": {
+              "input": "task"
+            },
+            "diagnose": {
+              "node": "diagnose",
+              "output": "result"
+            }
+          }
+        }
+      },
+      "permissions": {
+        "read": [
+          "workspace",
+          "definitions"
+        ],
+        "write": [
+          "workspace"
+        ],
+        "shell": true,
+        "network": []
+      }
+    },
+    {
+      "id": "review",
+      "ref": {
+        "kind": "agent",
+        "id": "ergora-dev-reviewer",
+        "version": "1.0.5",
+        "digest": "dd77023ed4530334e83e4247723a299f4de75ec75bd3ffff09f2b6e5dd786a51"
+      },
+      "role": "reviewer",
+      "review_requirement": "required",
+      "depends_on": [
+        "diagnose",
+        "develop"
+      ],
+      "inputs": {
+        "task": {
+          "fields": {
+            "task": {
+              "input": "task"
+            },
+            "diagnose": {
+              "node": "diagnose",
+              "output": "result"
+            },
+            "develop": {
+              "node": "develop",
+              "output": "result"
+            }
+          }
+        }
+      },
+      "permissions": {
+        "read": [
+          "workspace",
+          "definitions"
+        ],
+        "write": [],
+        "shell": false,
+        "network": []
+      }
+    }
+  ]
+}

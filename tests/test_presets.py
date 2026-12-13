@@ -34,6 +34,7 @@ _PRESET_BUNDLE_DIGESTS = {
     'training-optimization-loop': '49831328fd89056ff1e308b72ee671e44ce119192304eb71fd504d6561f41994',
     'training-optimization-fork': 'cf92dbc7702f13a1cd1d08b715210c579f77f7630abc24fb41e2da2c8e7f7ee4',
     'dev-loop': '0725ca263eef0bf0240ad5b28bd2b1abeeb8485bfb34b87b691c63a5ad4e558b',
+    'troubleshoot-loop': 'cd8c1bcb4ceed4a6462ff0ecdf84f8041a4636565d7e353d26ac3c3219a73108',
 }
 _HISTORICAL_COVERAGE_SHA256 = '47d15f6f3c2f9b0d86700e2b202121bc00e907d556d2308cf2b5a5b14a73d502'
 _HISTORICAL_ROOTS = {
@@ -90,7 +91,7 @@ def test_catalog_contains_exact_release_bundles_and_installs_idempotently(tmp_pa
         refs = {kind: sorted(recipe[kind], key=lambda ref: ref['id']) for kind in ('agents', 'workflows')}
         assert canonical_sha256(refs) == _PRESET_BUNDLE_DIGESTS[name]
         assert workflows.install_preset(state, name) == recipe
-    for kind, count in (('agent', 20), ('workflow', 13)):
+    for kind, count in (('agent', 21), ('workflow', 14)):
         published = {ref['id'] for recipe in recipes for ref in recipe[f'{kind}s']}
         root = _PRESETS_ROOT / f'{kind}s'
         assert len(published) == count
@@ -1510,3 +1511,105 @@ def test_preset_leaf_projections_validation_fails_closed(tmp_path, preset_copy, 
     with pytest.raises(ValueError, match=error):
         workflows.install_preset(state, 'training-optimization-fork')
     assert all(not library.exists() for library in _definition_libraries(state))
+
+
+def test_troubleshoot_loop_freezes_three_leaf_diagnose_develop_review_and_auto_repo_view(tmp_path):
+    from ergora.autopilot import _store, engine
+    from ergora.configuration import projects
+
+    state = State(tmp_path / 'troubleshoot-state')
+    recipe = workflows.install_preset(state, 'troubleshoot-loop')
+    assert workflows.install_preset(state, 'troubleshoot-loop') == recipe
+    root = recipe['root']
+    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-troubleshoot-loop', '1.0.0')
+    assert workflows.presets_by_id()['troubleshoot-loop']['revise_from'] == 'root/develop'
+    assert recipe['workflows'] == [root]
+
+    manifest = _manifest(state, root, tmp_path / 'manifest')
+    _remove_definition_libraries(state)
+    checked = workflows.inspect_manifest(manifest, material=True)
+    workflow, diagnose, develop, review = checked['composition']['instances']
+    assert workflow['ref'] == root
+    assert (diagnose['path'], diagnose['role'], diagnose['depends_on']) == ('root/diagnose', 'inspector', [])
+    assert (develop['path'], develop['role'], develop['depends_on']) == ('root/develop', 'implementer', ['root/diagnose'])
+    assert (review['path'], review['role'], review['review_requirement'], review['depends_on']) == (
+        'root/review', 'reviewer', 'required', ['root/diagnose', 'root/develop'],
+    )
+    ro_perms = {'read': ['workspace', 'definitions'], 'write': [], 'shell': False, 'network': []}
+    ws_perms = {'read': ['workspace', 'definitions'], 'write': ['workspace'], 'shell': True, 'network': []}
+    assert diagnose['permissions'] == ro_perms
+    assert develop['permissions'] == ws_perms
+    assert review['permissions'] == ro_perms
+
+    expected_gemini = {'tool': 'antigravity-cli', 'model': 'gemini-4-neon-xhigh', 'effort': 'xhigh'}
+    expected_astra_exec_min = {'tool': 'codex', 'model': 'gpt-6.3-astra', 'reasoning_effort': 'high'}
+    expected_astra_exec = {**expected_astra_exec_min, 'sandbox': 'current-container'}
+    for leaf, agent_id, expected_req, expected_min in (
+        (diagnose, 'ergora-root-cause-diagnostician', expected_gemini, expected_gemini),
+        (develop, 'ergora-dev-implementer', expected_astra_exec, expected_astra_exec_min),
+        (review, 'ergora-dev-reviewer', expected_gemini, expected_gemini),
+    ):
+        assert leaf['ref']['id'] == agent_id
+        assert leaf['backend_request'] == expected_req
+        assert leaf['invocation_minimum'] == expected_min
+        assert leaf['material_bytes'] == len(leaf['prompt'].encode()) <= 12_000
+        assert any(r['id'] == 'ergora-root-cause-diagnosis-skill' for r in leaf['resources'] if r['kind'] == 'skill')
+        assert '3-5 competing' in leaf['prompt']
+
+    # Real admission with workspace_dir (no explicit inputs.repo_view) auto-freezes baseline repo_view for root/diagnose.
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    subprocess.run(['git', 'init', '-q'], cwd=repo, check=True)
+    subprocess.run(['git', 'config', 'user.email', 'test@example.com'], cwd=repo, check=True)
+    subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=repo, check=True)
+    (repo / 'buggy.py').write_text('def f(x):\n    return x\n', encoding='utf-8')
+    subprocess.run(['git', 'add', 'buggy.py'], cwd=repo, check=True)
+    subprocess.run(['git', 'commit', '-qm', 'init'], cwd=repo, check=True)
+    head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repo, text=True).strip()
+
+    run_state = State(tmp_path / 'run-home')
+    projects.create(run_state, 'demo', repo)
+    admitted = engine.start_run(
+        run_state,
+        raw_config={
+            'project': 'demo',
+            'workflow': 'troubleshoot-loop',
+            'workspace_dir': str(repo),
+            'goal': 'Diagnose and fix buggy.py',
+        },
+        options=engine.StartOptions(auto_advance=False),
+    )
+    assert admitted['initial_context']['repo_view']['commit'] == head
+    routes = {r['path']: r for r in admitted['admission']['routes']}
+    assert routes['root/diagnose']['tool'] == 'antigravity-cli'
+    assert routes['root/diagnose']['model'] == 'gemini-4-neon-xhigh'
+    assert routes['root/diagnose']['mode'] == 'task-mcp'
+    assert routes['root/diagnose']['requested_mode'] == 'repo-ro'
+    assert routes['root/diagnose']['commit'] == head
+    assert routes['root/develop']['tool'] == 'codex'
+    assert routes['root/develop']['model'] == 'gpt-6.3-astra'
+    assert routes['root/develop']['effective_effort'] == 'high'
+    assert routes['root/develop']['mode'] == 'workspace-task-mcp'
+    assert routes['root/review']['tool'] == 'antigravity-cli'
+    assert routes['root/review']['model'] == 'gemini-4-neon-xhigh'
+    assert routes['root/review']['mode'] == 'task-mcp'
+
+    run_dir, loaded = _store.load_run_state(run_state, admitted['run_id'])
+    leaves_by_path = {leaf['path']: leaf for leaf in loaded['leaves']}
+    _, diag_view = _store.leaf_read_grants(run_dir, loaded, leaves_by_path['root/diagnose'], verify=True)
+    assert isinstance(diag_view, dict) and diag_view['commit'] == head
+    _, rev_view = _store.leaf_read_grants(run_dir, loaded, leaves_by_path['root/review'], verify=False)
+    assert rev_view is None  # review never falls back to pre-edit baseline repo_view
+
+    # 2-leaf dev-loop remains unaffected (no unused pre-edit repo_view frozen).
+    dev_admitted = engine.start_run(
+        run_state,
+        raw_config={
+            'project': 'demo',
+            'workflow': 'dev-loop',
+            'workspace_dir': str(repo),
+            'goal': 'Regular feature slice',
+        },
+        options=engine.StartOptions(auto_advance=False),
+    )
+    assert 'repo_view' not in dev_admitted['initial_context']

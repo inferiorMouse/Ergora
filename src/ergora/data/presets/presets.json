@@ -1695,6 +1695,21 @@
         "ergora-dev-loop"
       ],
       "bundle_sha256": "0725ca263eef0bf0240ad5b28bd2b1abeeb8485bfb34b87b691c63a5ad4e558b"
+    },
+    "troubleshoot-loop": {
+      "revise_from": "root/develop",
+      "description": "Closed-loop Stage-2 root-cause troubleshooting pairing an upfront read-only diagnostician/planner (Gemini Neon xhigh) with a workspace executor (GPT 6.3 Astra high) and an independent host-evidence-bound read-only reviewer (Gemini Neon xhigh).",
+      "runtime": "workspace-loop",
+      "root": "ergora-troubleshoot-loop",
+      "agents": [
+        "ergora-root-cause-diagnostician",
+        "ergora-dev-implementer",
+        "ergora-dev-reviewer"
+      ],
+      "workflows": [
+        "ergora-troubleshoot-loop"
+      ],
+      "bundle_sha256": "cd8c1bcb4ceed4a6462ff0ecdf84f8041a4636565d7e353d26ac3c3219a73108"
     }
   }
 }

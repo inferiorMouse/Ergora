@@ -1142,6 +1142,47 @@ def _prepare_run_manifest(directory: Path, admitted: dict, config: dict, owner_r
     return checked
 
 
+def _pre_workspace_readonly_repo_paths(config: dict[str, Any], admitted: dict[str, Any]) -> list[str]:
+    leaves = admitted["leaves"]
+    ws_paths = {leaf["path"] for leaf in leaves if _workspace.workspace_authorized(config, leaf)}
+    if not ws_paths:
+        return []
+    ws_dependents = _workspace_dependent_paths(leaves, ws_paths)
+    routes_by_path = {route["path"]: route for route in admitted["admission"]["routes"]}
+    return [
+        leaf["path"]
+        for leaf in leaves
+        if leaf.get("readonly_safe")
+        and leaf["path"] not in ws_paths
+        and leaf["path"] not in ws_dependents
+        and "workspace" in leaf.get("permissions", {}).get("read", ())
+        and routes_by_path.get(leaf["path"], {}).get("mode") == "task-mcp"
+    ]
+
+
+def _publish_repo_view_grant(run_dir: Path, admitted: dict[str, Any], config: dict[str, Any], project: dict[str, Any]) -> None:
+    context = admitted["initial_context"]
+    if request := config["inputs"].get("repo_view"):
+        repo, paths, commit = Path(project["repo"]), admitted["repo_paths"], request["commit"]
+    elif (
+        (ws_dir := admitted["admission"].get("workspace_dir"))
+        and (commit := context.get("workspace_baseline_head"))
+        and (paths := _pre_workspace_readonly_repo_paths(config, admitted))
+    ):
+        repo, request = Path(ws_dir), {"commit": commit}
+    else:
+        return
+    context["repo_view"] = _store.freeze_repo_view(run_dir, repo, request)
+    _store.record_repo_view_ci_dirs(context, repo, run_dir / "artifacts/repo-view.json")
+    for route in admitted["admission"]["routes"]:
+        if route["path"] not in paths:
+            continue
+        if route.get("mode") == "workspace-task-mcp":
+            route.update(repo_view_mode="repo-ro", commit=commit)
+        else:
+            route.update(requested_mode="repo-ro", effective_mode="task-mcp", commit=commit)
+
+
 def _publish_read_grants(run_dir, admitted, config, project):
     artifacts = admitted["artifacts"]
     if artifacts and artifacts.exists():
@@ -1152,17 +1193,8 @@ def _publish_read_grants(run_dir, admitted, config, project):
         fsync_directory(artifacts)
         artifacts.rename(run_dir / "artifacts")
         fsync_directory(run_dir)
-    context = admitted["initial_context"]
-    _evidence.publish(run_dir, context)
-    if request := config["inputs"].get("repo_view"):
-        context["repo_view"] = _store.freeze_repo_view(run_dir, Path(project["repo"]), request)
-        _store.record_repo_view_ci_dirs(context, Path(project["repo"]), run_dir / "artifacts/repo-view.json")
-        for route in admitted["admission"]["routes"]:
-            if route["path"] in admitted["repo_paths"]:
-                if route.get("mode") == "workspace-task-mcp":
-                    route.update(repo_view_mode="repo-ro", commit=request["commit"])
-                else:
-                    route.update(requested_mode="repo-ro", effective_mode="task-mcp", commit=request["commit"])
+    _evidence.publish(run_dir, admitted["initial_context"])
+    _publish_repo_view_grant(run_dir, admitted, config, project)
 
 
 def _save_opening(run_dir: Path, run: dict[str, Any]) -> dict[str, Any]:
