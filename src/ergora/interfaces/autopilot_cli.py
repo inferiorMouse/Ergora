@@ -824,7 +824,10 @@ def _register_run_parsers(ops: Any) -> None:
         action="append",
         default=None,
         metavar="ARG",
-        help="Immutable host acceptance command argv token (repeatable, requires --workspace-dir)",
+        help=(
+            "Immutable host acceptance command argv token (repeatable, requires --workspace-dir; "
+            "use --acceptance-arg=--flag for dash-prefixed tokens)"
+        ),
     )
     start_cmd.add_argument(
         "--acceptance-isolation",
@@ -898,6 +901,7 @@ def _register_run_parsers(ops: Any) -> None:
 
     runs_cmd = ops.add_parser("runs", help="List recorded Autopilot runs")
     runs_cmd.add_argument("--project", help="Filter runs by project ID")
+    _add_output_format_argument(runs_cmd)
 
 
 def register_autopilot_parser(commands: Any) -> None:
@@ -1260,6 +1264,23 @@ def _handle_distill(state: State, args: Any) -> int:
     return _emit_json(engine.distill_terminal_lessons(state, args.run_id, synthesis=synthesis))
 
 
+def _handle_runs(state: State, args: Any) -> int:
+    rows = engine.list_runs(state, project_id=args.project)
+    if getattr(args, "output_format", "json") == "human":
+        if not rows:
+            print("(no autopilot runs)")
+            return 0
+        for row in rows:
+            run_id = _clean_inline(row.get("run_id")) or "?"
+            status = _clean_inline(row.get("status")) or "?"
+            workflow = _clean_inline(row.get("workflow")) or "?"
+            rnd = row.get("round")
+            project = _clean_inline(row.get("project")) or "?"
+            print(f"{run_id}  {status}  workflow={workflow}  round={rnd}  project={project}")
+        return 0
+    return _emit_json({"schema_version": 1, "runs": rows})
+
+
 def handle_autopilot(args: Any) -> int:
     """Dispatch ``ergora workflow autopilot`` subcommands."""
     if args.operation == "handoff":
@@ -1276,7 +1297,7 @@ def handle_autopilot(args: Any) -> int:
         "status": _handle_status,
         "events": _handle_events,
         "advance": _handle_advance,
-        "runs": lambda st, a: _emit_json({"schema_version": 1, "runs": engine.list_runs(st, project_id=a.project)}),
+        "runs": _handle_runs,
         "decide": _handle_decide,
         "note": _handle_note,
         "stop": lambda st, a: _emit_run(a, engine.stop_run(st, a.run_id, reason=a.reason)),

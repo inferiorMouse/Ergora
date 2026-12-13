@@ -866,16 +866,20 @@ def _attach_workspace_admission(
         resolved = _admit_workspace_dir(state, config, check_git_root=False)
         if resolved is None:
             raise ValueError("acceptance_command requires workspace_dir")
+        sandbox_ok, sandbox_err = _workspace.probe_acceptance_host_sandbox(resolved)
+        if not sandbox_ok:
+            reason = sandbox_err or "sandbox_unavailable"
+            raise ValueError(
+                f"Host cannot enforce acceptance_command sandbox ({reason}). "
+                "Omit acceptance_command / --acceptance-arg or run on Linux with Landlock ABI >= 4."
+            )
+        _workspace.verify_workspace_identity(resolved, check_git_root=True)
         admission["acceptance_command"] = dict(config["acceptance_command"])
         admission["acceptance_command_sha256"] = canonical_sha256(config["acceptance_command"])
-        skip_git = _workspace.should_skip_candidate_git_for_acceptance(resolved, config["acceptance_command"])
-        if not skip_git:
-            _workspace.verify_workspace_identity(resolved, check_git_root=True)
     else:
         resolved = _admit_workspace_dir(state, config, check_git_root=True)
-        skip_git = False
     if resolved is not None:
-        initial_context["workspace_baseline_head"] = None if skip_git else _workspace.git_head(resolved)
+        initial_context["workspace_baseline_head"] = _workspace.git_head(resolved)
         initial_context["workspace_identity"] = _workspace.workspace_identity(resolved)
         admission["workspace_dir"] = str(resolved)
 

@@ -10,6 +10,7 @@ import os
 import shlex
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 from copy import deepcopy
@@ -6815,6 +6816,24 @@ def test_git_objects_inventory_integrity_and_edge_hardening(scoped, tmp_path, mo
     dotgit_commit = subprocess.check_output(["git", "-C", str(sep_dotgit_wt), "rev-parse", "HEAD"]).decode().strip()
     with pytest.raises(ValueError, match="Cannot locate main checkout"):
         task_mcp.materialize_repo_view(sep_dotgit_wt, dotgit_commit, tmp_path / "sep-dotgit-fail")
+    # Real embedded .git parent whose index st_dev drifted across container/mount restarts still verifies
+    # when non-zero ino32 and remaining index stat fields match a unique-link, symlink-free regular file.
+    if os.name == "posix":
+        drift_main = tmp_path / "drift-main"
+        drift_wt = tmp_path / "drift-linked"
+        subprocess.run(["git", "init", "-q", str(drift_main)], check=True)
+        (drift_main / "f.txt").write_text("DRIFT_OK\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(drift_main), "add", "f.txt"], check=True)
+        subprocess.run(["git", "-C", str(drift_main), *git, "commit", "-q", "-m", "init"], check=True)
+        subprocess.run(["git", "-C", str(drift_main), "worktree", "add", "-q", str(drift_wt), "-b", "lk"], check=True)
+        idx_path = drift_main / ".git" / "index"
+        idx_bytes = bytearray(idx_path.read_bytes())
+        orig_dev = struct.unpack_from(">I", idx_bytes, 12 + 16)[0]
+        struct.pack_into(">I", idx_bytes, 12 + 16, (orig_dev ^ 0x1F) & 0xFFFFFFFF)
+        idx_path.write_bytes(bytes(idx_bytes))
+        drift_commit = subprocess.check_output(["git", "-C", str(drift_wt), "rev-parse", "HEAD"]).decode().strip()
+        drift_desc = task_mcp.materialize_repo_view(drift_wt, drift_commit, tmp_path / "drift-snap")
+        assert drift_main.resolve() in mcp_cleanup.resolve_repo_isolation_dirs(drift_desc)
     assert mcp_cleanup._safe_index_rel_parts(b"../escape/f.txt") is None
     assert mcp_cleanup._safe_index_rel_parts(b"/abs/f.txt") is None
     if hasattr(os, "mkfifo"):

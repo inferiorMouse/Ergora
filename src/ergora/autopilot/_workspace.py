@@ -1115,14 +1115,19 @@ def _probe_acceptance_host_sandbox(
     )
 
 
+def probe_acceptance_host_sandbox(workspace: Path) -> tuple[bool, str | None]:
+    """Probe whether this host can enforce the Landlock sandbox required for acceptance_command."""
+    try:
+        return _probe_acceptance_host_sandbox(excluded_roots=(workspace.resolve(),))
+    except TypeError:
+        return _probe_acceptance_host_sandbox()
+
+
 def should_skip_candidate_git_for_acceptance(workspace: Path, acceptance_command: Any) -> bool:
     """Return True when acceptance_command is configured on a host unable to enforce the acceptance sandbox."""
     if acceptance_command is None:
         return False
-    try:
-        ok, _ = _probe_acceptance_host_sandbox(excluded_roots=(workspace.resolve(),))
-    except TypeError:
-        ok, _ = _probe_acceptance_host_sandbox()
+    ok, _ = probe_acceptance_host_sandbox(workspace)
     return not ok
 
 
@@ -4078,37 +4083,6 @@ def capture_round_evidence(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Capture host-verified git state, diffs, and dropped raw evidence as one sealed Task-MCP artifact."""
     _validate_capture_request_identity(request)
-    # Gate unsupported hosts BEFORE inspecting candidate identity, HEAD, status, diffs, or dropped files.
-    if request.acceptance_command is not None:
-        resolved_ws_fallback = workspace.resolve()
-        host_sandbox_ok, host_sandbox_err = _probe_acceptance_host_sandbox(excluded_roots=(resolved_ws_fallback,))
-        if not host_sandbox_ok:
-            reason = host_sandbox_err or "sandbox_unavailable"
-            acc_receipt = {**_acceptance_base_receipt(request.acceptance_command, None), "reason": reason}
-            fallback_receipt: dict[str, Any] = {
-                "round": request.round_num,
-                "instance": request.instance,
-                "agent_run_id": request.agent_run_id,
-                "workspace_dir": str(resolved_ws_fallback),
-                "workspace_identity": request.expected_identity or {"path": str(resolved_ws_fallback)},
-                "baseline_head": request.baseline_head,
-                "round_start_head": request.round_start_head,
-                "round_end_head": None,
-                "git_status_ok": False,
-                "git_observations_ok": False,
-                "git_errors": [reason],
-                "git_status_short": [],
-                "round_commits": [],
-                "commits_since_baseline": [],
-                "round_diff_stat": "",
-                "baseline_diff_stat": "",
-                "captured_evidence_files": [],
-                "acceptance_check": acc_receipt,
-            }
-            markdown = _format_capture_header(request, fallback_receipt) + "\n"
-            return _register_workspace_capture(
-                run_dir, replace(request, deadline=None), markdown, fallback_receipt, allow_finish_on_deadline=True,
-            )
     verified_identity = verify_workspace_identity(
         workspace,
         request.expected_identity,

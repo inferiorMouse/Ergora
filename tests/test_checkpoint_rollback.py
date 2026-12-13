@@ -10,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1743,14 +1744,49 @@ def test_rollback_mid_crash_ref_idempotency_and_options_git_status_ok_parity(
     }
     assert _checkpoints._snapshot_has_rollback_head(multi_snap, ["root/ws-a", "root/ws-b"]) is False
 
-    # Real run with git_status_ok=False (sandbox unavailable fallback) omits rollback from options and rejects rollback!
+    # Real run with git_status_ok=False receipt omits rollback from options and rejects rollback!
     state_g = State(tmp_path / "git_status_false" / "state")
     repo_g = tmp_path / "git_status_false" / "repo"
     _init_git_repo(repo_g)
     projects.create(state_g, "demo", repo_g)
     runner_g = _make_workspace_runner(repo_g, round_values={1: 9}, seen_start_heads=[], review_verdicts={1: "approve"})
+    def _capture_unverified_status(run_dir_arg, ws_arg, req_arg):
+        resolved_ws = ws_arg.resolve()
+        rec = {
+            "round": req_arg.round_num,
+            "instance": req_arg.instance,
+            "agent_run_id": req_arg.agent_run_id,
+            "workspace_dir": str(resolved_ws),
+            "workspace_identity": req_arg.expected_identity or _workspace.workspace_identity(resolved_ws),
+            "baseline_head": req_arg.baseline_head,
+            "round_start_head": req_arg.round_start_head,
+            "round_end_head": None,
+            "git_status_ok": False,
+            "git_observations_ok": False,
+            "git_errors": ["simulated unverified git status"],
+            "git_status_short": [],
+            "round_commits": [],
+            "commits_since_baseline": [],
+            "round_diff_stat": "",
+            "baseline_diff_stat": "",
+            "captured_evidence_files": [],
+            "acceptance_check": {
+                **_workspace._acceptance_base_receipt(
+                    {"argv": ["true"], "isolation": "detached-worktree", "timeout_seconds": 30}, None,
+                ),
+                "reason": "sandbox_unavailable",
+            },
+        }
+        return _workspace._register_workspace_capture(
+            run_dir_arg,
+            replace(req_arg, deadline=None),
+            _workspace._format_capture_header(req_arg, rec) + "\n",
+            rec,
+            allow_finish_on_deadline=True,
+        )
+
     with monkeypatch.context() as mp:
-        mp.setattr(_workspace, "_probe_acceptance_host_sandbox", lambda **_kw: (False, "sandbox_unavailable"))
+        mp.setattr(_workspace, "capture_round_evidence", _capture_unverified_status)
         run_g = engine.start_run(
             state_g,
             raw_config={
@@ -1759,7 +1795,6 @@ def test_rollback_mid_crash_ref_idempotency_and_options_git_status_ok_parity(
                 "workflow": "training-optimization-loop",
                 "goal": "Unverified git status receipt omits rollback",
                 "workspace_dir": str(repo_g),
-                "acceptance_command": {"argv": ["true"], "isolation": "detached-worktree", "timeout_seconds": 30},
                 "auto_accept": False,
                 "budget": {"max_rounds": 3, "wall_seconds": 3600},
             },

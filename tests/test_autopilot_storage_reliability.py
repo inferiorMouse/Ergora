@@ -345,27 +345,22 @@ def test_acceptance_command_pass_fail_dirty_mutation_and_detached_worktree(
     for fake_probe in (_NoLandlock(), _LowAbiLandlock()):
         with monkeypatch.context() as mp:
             mp.setattr(landlock, "probe_landlock", lambda fp=fake_probe: fp)
-            unsandboxed = engine.start_run(
-                state,
-                raw_config={
-                    "project": "acc-proj",
-                    "workflow": "dev-loop",
-                    "workspace_dir": str(repo),
-                    "goal": "Fail closed without Landlock ABI >= 4",
-                    "auto_accept": True,
-                    "acceptance_command": {
-                        "argv": [sys.executable, "-c", "open('must_never_run.txt', 'w').write('x')"],
-                        "isolation": "workspace",
+            with pytest.raises(ValueError, match="sandbox_unavailable"):
+                engine.start_run(
+                    state,
+                    raw_config={
+                        "project": "acc-proj",
+                        "workflow": "dev-loop",
+                        "workspace_dir": str(repo),
+                        "goal": "Fail closed without Landlock ABI >= 4",
+                        "auto_accept": True,
+                        "acceptance_command": {
+                            "argv": [sys.executable, "-c", "open('must_never_run.txt', 'w').write('x')"],
+                            "isolation": "workspace",
+                        },
                     },
-                },
-                options=engine.StartOptions(leaf_runner=runner_ok),
-            )
-            assert unsandboxed["status"] == "awaiting_acceptance"
-            acc_fc = unsandboxed["node_states"]["root/develop"]["workspace_receipt"]["acceptance_check"]
-            assert acc_fc["executed"] is False
-            assert acc_fc["sandboxed"] is False
-            assert acc_fc["passed"] is False
-            assert str(acc_fc["reason"]).startswith("sandbox_unavailable")
+                    options=engine.StartOptions(leaf_runner=runner_ok),
+                )
             assert not (repo / "must_never_run.txt").exists()
 
     # Enable real host Landlock ABI wrapper for pipeline tests on Linux 5.15 (ABI 1); no-op on ABI >= 4.
@@ -1494,7 +1489,9 @@ def test_observer_retry_costs_replay_grammar_and_unknown_cancelled_metering(
             observer_input._retry_costs(state, run_dir, run, [leaf], events_ext)
 
 
-def test_acceptance_admission_binding_size_cap_and_legacy_compat(tmp_path: Path) -> None:
+def test_acceptance_admission_binding_size_cap_and_legacy_compat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Opening binding defeats run.json+sidecar strip; base runs stay compat; oversized commands are rejected."""
     import json
 
@@ -1509,6 +1506,7 @@ def test_acceptance_admission_binding_size_cap_and_legacy_compat(tmp_path: Path)
     if sys.platform != "linux":
         return
 
+    _allow_local_landlock_abi1(monkeypatch)
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
     _init_test_git_repo(repo)
@@ -2595,9 +2593,12 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
         backups.restore(st_b.root, bk_dest, offline=True)
         assert (st_b.root / "logs" / "12:30.txt").read_text(encoding="utf-8") == "colon-ok\n"
 
-    # 12. Unsupported-host capture seals round_end_head=None and git_status_ok=False honestly!
+    # 12. Post-run acceptance sandbox failure records sandbox_unavailable WITHOUT wiping git/evidence capture!
     un_run = tmp_path / "un-run"
     un_run.mkdir()
+    un_drop = tmp_path / "un-drop"
+    un_drop.mkdir()
+    (un_drop / "proof.log").write_text("KEEP_ME\n", encoding="utf-8")
     with monkeypatch.context() as mp:
         mp.setattr(_workspace, "_probe_acceptance_host_sandbox", lambda *_a, **_kw: (False, "sandbox_unavailable: test"))
         un_rec, _ = _workspace.capture_round_evidence(
@@ -2609,17 +2610,21 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
                 agent_run_id="unhost01",
                 baseline_head=head,
                 round_start_head=head,
-                evidence_drop_dir=None,
+                evidence_drop_dir=un_drop,
                 acceptance_command=acc_spec,
             ),
         )
-        assert un_rec["round_end_head"] is None
-        assert un_rec["git_status_ok"] is False
-        assert un_rec["git_observations_ok"] is False
+        assert un_rec["round_end_head"] == head
+        assert un_rec["git_status_ok"] is True
+        assert un_rec["git_observations_ok"] is True
+        assert un_rec["acceptance_check"]["executed"] is False
+        assert un_rec["acceptance_check"]["passed"] is False
+        assert un_rec["acceptance_check"]["reason"] == "sandbox_unavailable: test"
+        assert [f["relpath"] for f in un_rec["captured_evidence_files"]] == ["proof.log"]
         loaded_rec, _ = _workspace.load_verified_round_capture(
             un_run, instance="root/develop", agent_run_id="unhost01", expected_round=1,
         )
-        assert loaded_rec["round_end_head"] is None and loaded_rec["git_status_ok"] is False
+        assert loaded_rec["round_end_head"] == head and loaded_rec["git_status_ok"] is True
 
     # 13. Deep 1200-dir cleanup without EMFILE, tool leaf & .wall.json key, and large escaped outcome journal!
     if os.name == "posix":

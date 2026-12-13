@@ -962,21 +962,23 @@ def _read_regular_prefix_nonblocking(path: Path, max_bytes: int) -> bytes:
             os.close(fd)
 
 
-def _iter_index_stat_entries(index_path: Path, hash_len: int) -> list[tuple[bytes, int, int]]:
+def _iter_index_stat_entries(
+    index_path: Path, hash_len: int,
+) -> list[tuple[bytes, int, int, int, int, int, int, int]]:
     data = _read_regular_prefix_nonblocking(index_path, 16_384)
     if len(data) < 12 or data[:4] != b"DIRC":
         return []
     version, count = struct.unpack_from(">2I", data, 4)
     if version not in (2, 3, 4) or count == 0:
         return []
-    entries: list[tuple[bytes, int, int]] = []
+    entries: list[tuple[bytes, int, int, int, int, int, int, int]] = []
     pos = 12
     prev_name = b""
     fixed_len = 40 + hash_len + 2
     for _ in range(min(count, 32)):
         if pos + fixed_len > len(data):
             break
-        _, _, _, _, dev32, ino32 = struct.unpack_from(">6I", data, pos)
+        _, _, mt_s, mt_ns, dev32, ino32, _, uid32, gid32, size32 = struct.unpack_from(">10I", data, pos)
         flags = struct.unpack_from(">H", data, pos + 40 + hash_len)[0]
         name_pos = pos + fixed_len + (2 if version >= 3 and (flags & 0x4000) else 0)
         if version == 4:
@@ -999,7 +1001,7 @@ def _iter_index_stat_entries(index_path: Path, hash_len: int) -> list[tuple[byte
             entry_len = (nul - pos) + 1
             pos = nul + 1 + ((8 - (entry_len % 8)) % 8)
         prev_name = rel
-        entries.append((rel, dev32, ino32))
+        entries.append((rel, dev32, ino32, mt_s, mt_ns, uid32, gid32, size32))
     return entries
 
 
@@ -1058,7 +1060,7 @@ def _verify_embedded_dot_git_parent(common_dir: Path) -> Path | None:
     entries = _iter_index_stat_entries(common_dir / "index", hash_len)
     if not entries:
         return None
-    for rel, dev32, ino32 in entries:
+    for rel, dev32, ino32, mt_s, mt_ns, uid32, gid32, size32 in entries:
         parts = _safe_index_rel_parts(rel)
         if parts is None:
             continue
@@ -1066,14 +1068,24 @@ def _verify_embedded_dot_git_parent(common_dir: Path) -> Path | None:
         if st is None or not stat.S_ISREG(st.st_mode):
             continue
         if os.name == "posix":
-            # Require a unique-link (st_nlink == 1) regular file matching non-zero index (dev32, ino32)
-            # with zero intermediate symlinks so neither zeroed entries, hard links, nor symlinked dirs
-            # can certify the wrong parent checkout.
-            if (
-                (dev32 != 0 or ino32 != 0)
-                and st.st_nlink == 1
-                and (st.st_dev & 0xFFFFFFFF, st.st_ino & 0xFFFFFFFF) == (dev32, ino32)
-            ):
+            # Require a unique-link (st_nlink == 1) regular file with zero intermediate symlinks.
+            # Match exact (dev32, ino32), or tolerate virtual st_dev drift across container/mount
+            # restarts when non-zero ino32 and all remaining index stat fields match identically.
+            if st.st_nlink != 1:
+                continue
+            exact_dev_ino = (dev32 != 0 or ino32 != 0) and (
+                st.st_dev & 0xFFFFFFFF, st.st_ino & 0xFFFFFFFF,
+            ) == (dev32, ino32)
+            drifted_dev_match = (
+                ino32 != 0
+                and (st.st_ino & 0xFFFFFFFF) == ino32
+                and (int(st.st_mtime) & 0xFFFFFFFF) == mt_s
+                and (st.st_mtime_ns % 1_000_000_000) == mt_ns
+                and (st.st_uid & 0xFFFFFFFF) == uid32
+                and (st.st_gid & 0xFFFFFFFF) == gid32
+                and (st.st_size & 0xFFFFFFFF) == size32
+            )
+            if exact_dev_ino or drifted_dev_match:
                 return main_parent
         else:
             return main_parent

@@ -8694,3 +8694,24 @@ def test_dev_loop_workspace_cycle_auto_revises_and_freezes_untouched_repo_view(t
     view = task_mcp.ResourceView.load(scope_path, frozen["sha256"])
     assert {"repo/pricing.py", "repo/checkout.py"}.issubset(view.repo_files)
     assert any(hit["uri"] == "repo/pricing.py" for hit in view.grep("normalize_currency")["hits"])
+
+
+def test_autopilot_runs_human_format_and_acceptance_arg_help(tmp_path, capsys):
+    parser = cli.parser()
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args(["workflow", "autopilot", "start", "--help"])
+    assert exc_info.value.code == 0
+    assert "--acceptance-arg=--flag" in capsys.readouterr().out
+
+    state, _ = _make_project(tmp_path)
+    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "runs", "--format", "human"]) == 0
+    assert "(no autopilot runs)" in capsys.readouterr().out
+
+    run = engine.start_run(
+        state,
+        raw_config={"project": "demo-proj", "workflow": "training-flow-map", "goal": "List human", "auto_accept": True},
+        options=engine.StartOptions(auto_advance=False),
+    )
+    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "runs", "--format", "human"]) == 0
+    out = capsys.readouterr().out
+    assert run["run_id"] in out and "workflow=training-flow-map" in out and "project=demo-proj" in out
