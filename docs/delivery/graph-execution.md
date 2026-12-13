@@ -16,6 +16,10 @@ Final module verification for source tree `c7e6982fcc52e38e18525f4990ec2e4dd5705
 
 [Original finite-controller decision](https://github.com/inferiorMouse/Ergora/blob/c973f70a50f32ee579242a8a2d60895df9aad2e1/docs/architecture/decisions/0011-finite-training-cycle-controller-and-flock-veto.md)
 
+## Codex provider selection
+
+The earlier warning let `troubleshoot-loop` start diagnosis before a downstream Codex leaf ignored a custom provider. Linux tests now verify zero dispatches with and without an API key. Local Codex command fixtures checked explicit custom and built-in routing, inference-only filtering and failure guidance when the user configuration changes after admission. The receipt retains the ignored-provider flag without the provider name or path. The Autopilot, model switching, preset and governance suites passed 369 tests. Another 41 adapter, graph and recovery tests and 35 architecture checks passed, along with preset synchronization, Ruff and production Pyright. Live provider access remains untested. [Operator guide](../operations/autopilot.md)
+
 ## Planning each round
 
 Training optimization starts from the workspace baseline. Later plans use the verified execution commit and prior evidence. An explicit `inputs.repo_view` stays pinned for planning. Reviewers inspect the current candidate independently. Without workspace authorization the scheduler pauses before planning or diagnosis. Extending the round budget retains upstream attempts according to the preset and preserves reviewer attribution for automatically reused objections.

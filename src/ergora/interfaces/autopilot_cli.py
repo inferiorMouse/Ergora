@@ -795,6 +795,11 @@ def _register_run_parsers(ops: Any) -> None:
     start_cmd = ops.add_parser("start", help="Launch an Autopilot run from a config file or saved profile")
     start_cmd.add_argument("config", nargs="?", type=Path, help="Optional YAML/TOML/JSON config file")
     start_cmd.add_argument("--profile", help="Saved Autopilot profile name")
+    start_cmd.add_argument(
+        "--codex-config", metavar="PATH",
+        help="Inference settings only. Restricted Codex leaves pass --ignore-user-config and require an explicit "
+             "config for a custom provider. Native tool and permission settings are ignored.",
+    )
     start_cmd.add_argument("--leaf-skill", action="append", metavar="LEAF=SKILL_ID",
                            help="Attach a bundled shared Skill to one full Agent leaf path (repeatable)")
     start_cmd.add_argument("--goal", help="Override or supply the run objective")
@@ -1136,7 +1141,7 @@ def _handle_start(state: State, args: Any) -> int:
     on_event = _build_stream_callback(stream_enabled, stream_format)
     overrides = {key: getattr(args, key, None) for key in ("goal", "mode", "wall_seconds", "max_concurrency",
                                                             "max_rounds", "review_packet", "repo_view", "owner_receipts",
-                                                            "workspace_dir")}
+                                                            "workspace_dir", "codex_config")}
     acceptance_args = getattr(args, "acceptance_arg", None)
     acceptance_iso = getattr(args, "acceptance_isolation", None)
     acceptance_timeout = getattr(args, "acceptance_timeout", None)

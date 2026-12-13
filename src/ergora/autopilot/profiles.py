@@ -619,7 +619,7 @@ def normalize_leaf_skills(raw: object) -> dict[str, list[str]]:
     return dict(sorted(bindings.items()))
 
 
-def _normalize_backend_configs(raw: Any, codex_alias: str | None) -> dict[str, str]:
+def _normalize_backend_configs(raw: Any) -> dict[str, str]:
     label = "routing.backend_configs"
     if not isinstance(raw, dict):
         raise ValueError(f"{label} must be a mapping")
@@ -630,9 +630,15 @@ def _normalize_backend_configs(raw: Any, codex_alias: str | None) -> dict[str, s
         if path is None:
             raise ValueError(f"{label}.{backend} must be a non-empty path string")
         normalized[backend] = path
-    if codex_alias is not None and "codex" in normalized and normalized["codex"] != codex_alias:
-        raise ValueError("routing.codex_config and routing.backend_configs.codex disagree")
     return normalized
+
+
+def normalize_codex_config(raw: Any, backend_configs: dict[str, str]) -> str | None:
+    """Check a profile or start override against the normalized backend paths."""
+    path = _optional_str(raw, "routing.codex_config", max_len=1024)
+    if path is not None and "codex" in backend_configs and backend_configs["codex"] != path:
+        raise ValueError("routing.codex_config and routing.backend_configs.codex disagree")
+    return path
 
 
 def _normalize_routing(raw: Any, maximum: int) -> dict[str, Any]:
@@ -662,8 +668,8 @@ def _normalize_routing(raw: Any, maximum: int) -> dict[str, Any]:
     backend_reason = _optional_str(raw.get("backend_reason"), "routing.backend_reason", max_len=512)
     if allow_switch and backend_reason is None:
         raise ValueError("routing.allow_provider_switch requires a non-empty routing.backend_reason")
-    codex_config = _optional_str(raw.get("codex_config"), "routing.codex_config", max_len=1024)
-    backend_configs = _normalize_backend_configs(raw.get("backend_configs", {}), codex_config)
+    backend_configs = _normalize_backend_configs(raw.get("backend_configs", {}))
+    codex_config = normalize_codex_config(raw.get("codex_config"), backend_configs)
     node_overrides = _normalize_node_overrides(raw.get("node_overrides", {}), maximum)
     normalized: dict[str, Any] = {
         "backend": backend,

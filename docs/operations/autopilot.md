@@ -139,7 +139,9 @@ inputs:
 
 At launch and during a run, specify a full Agent leaf path (`root/design/synthesize`), a unique suffix (`design/synthesize`), or `final_accept`. The final checkpoint occurs after the round. Structural joins such as `root/gather` cannot be checkpoint targets.
 
-This example uses each leaf's definition-selected backend, model, and effort. If Codex leaves need a custom inference provider, set `routing.codex_config` to the Codex TOML path. This supplies inference fields to Codex leaves while the workflow still determines backend selection and tool permissions. Create `docs/perf-notes.md` in the registered checkout or replace it with an existing repository-relative file. [Codex inference settings](../definitions/workflows/leaf-calls.md#call-a-prepared-leaf)
+This example uses each leaf's definition-selected backend, model, and effort. Create `docs/perf-notes.md` in the registered checkout or replace it with an existing repository-relative file.
+
+Restricted Codex leaves ignore user configuration. If it selects a custom provider, Autopilot stops before dispatching any leaf, even when `OPENAI_API_KEY` is set. Pass `--codex-config ./inference.toml` to `workflow autopilot start` or set `routing.codex_config` in the saved profile or config. The flag overrides `routing.codex_config` for this run only. The path must agree with `routing.backend_configs.codex` when present. To choose the built-in provider explicitly, use a file containing only `model_provider = "openai"`. Only inference settings apply. The workflow controls tool permissions. [Codex inference settings](../definitions/workflows/leaf-calls.md#call-a-prepared-leaf)
 
 ## 3. Inspect, Stream Progress, Decide, Adjust Checkpoints, and Stop
 

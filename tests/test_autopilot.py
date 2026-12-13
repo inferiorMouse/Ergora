@@ -1586,55 +1586,165 @@ def _write_stub_cli(bin_dir: Path, name: str, body: str) -> Path:
     return path
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends for real-subprocess verification")
-def test_native_codex_routing_diagnostic_uses_verified_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys):
+@pytest.fixture
+def codex_profile(tmp_path):
     state, _ = _make_project(tmp_path)
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
+    profiles.save_profile(state, "trace", {
+        "project": "demo-proj", "workflow": "training-flow-map", "goal": "Trace the supplied workload",
+        "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "xhigh",
+                    "allow_provider_switch": True, "backend_reason": "test"},
+    })
+    return state
+
+
+@pytest.fixture
+def ambient_provider(tmp_path, monkeypatch):
+    home = tmp_path / "private-location"
+    config = home / ".codex" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text('model_provider = "private-provider"\n', encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    return config
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Workspace task MCP requires Linux")
+@pytest.mark.parametrize("api_key", [None, "private-key"])
+def test_mixed_workflow_refuses_ignored_codex_provider_before_dispatch(tmp_path, monkeypatch, ambient_provider, api_key):
+    from fixtures.review_support import packet_commit, packet_git
+
+    state, repo = _make_project(tmp_path)
+    packet_git(repo, "add", ".")
+    packet_commit(repo, "Baseline")
+    monkeypatch.setenv("CODEX_HOME", str(ambient_provider.parent))
+    if api_key is None:
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("OPENAI_API_KEY", api_key)
+    launched = []
+
+    def runner(request):
+        launched.append(request["leaf"]["path"])
+        return {"status": "failed", "error": "Unexpected dispatch"}
+
+    with pytest.raises(ValueError, match="Restricted Codex") as caught:
+        engine.start_run(
+            state,
+            raw_config={"project": "demo-proj", "workflow": "troubleshoot-loop", "goal": "Trace the failure",
+                        "workspace_dir": str(repo)},
+            options=engine.StartOptions(leaf_runner=runner),
+        )
+    assert launched == []
+    assert not (state.root / "autopilot" / "runs").exists()
+    assert "$CODEX_HOME/config.toml" in str(caught.value)
+    assert "private-" not in str(caught.value)
+
+
+def test_start_refuses_ignored_codex_provider_with_sanitized_guidance(codex_profile, ambient_provider, capsys):
+    args = ["--home", str(codex_profile.root), "workflow", "autopilot", "start", "--profile", "trace", "--no-advance"]
+    assert cli.main(args) == 2
+    output = capsys.readouterr()
+    assert not output.out
+    assert "~/.codex/config.toml" in output.err and "private-" not in output.err
+    assert "--codex-config" in output.err and "routing.codex_config" in output.err
+    assert "routing.backend_configs.codex" in output.err and "built-in" in output.err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub for native dispatch")
+@pytest.mark.parametrize("provider", ["custom", "openai"])
+def test_start_codex_config_routes_restricted_calls(codex_profile, tmp_path, monkeypatch, ambient_provider, capsys, provider):
+    path = tmp_path / "explicit config.toml"
+    contents = f'model_provider = "{provider}"\n'
+    if provider == "custom":
+        contents += ('sandbox_mode = "workspace-write"\n[model_providers.custom]\nname = "Custom"\n'
+                     'base_url = "https://example.invalid/v1"\nwire_api = "responses"\n')
+    path.write_text(contents, encoding="utf-8")
+    argv = tmp_path / "argv.json"
     _write_stub_cli(
-        bin_dir, "codex",
-        "import json, sys\n"
-        "sys.stdin.read()\n"
-        "print(json.dumps({'type': 'turn.failed', 'error': {'message': 'workspace routing discovery failed'}}))\n"
+        tmp_path, "codex",
+        "import json, pathlib, sys\nsys.stdin.read()\n"
+        f"pathlib.Path({str(argv)!r}).write_text(json.dumps(sys.argv))\n"
+        "result = pathlib.Path(sys.argv[sys.argv.index('--output-last-message') + 1])\n"
+        "result.write_text(json.dumps({'summary': 'Done', 'artifacts': {'response': 'Results'}}))\n"
+        "print(json.dumps({'type': 'turn.completed'}))\n",
+    )
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    args = ["--home", str(codex_profile.root), "workflow", "autopilot", "start", "--profile", "trace",
+            "--codex-config", str(path), "--auto-accept"]
+    assert cli.main(args) == 0
+    run = json.loads(capsys.readouterr().out)
+    assert run["status"] == "completed"
+    assert run["config"]["routing"]["codex_config"] == str(path)
+    assert profiles.load_profile(codex_profile, "trace")["config"]["routing"]["codex_config"] is None
+    command = json.loads(argv.read_text(encoding="utf-8"))
+    assert "--ignore-user-config" in command and f'model_provider="{provider}"' in command
+    assert "private-provider" not in str(command) and "sandbox_mode" not in str(command)
+
+
+def test_start_codex_config_validates_path_and_conflicting_aliases(codex_profile, tmp_path):
+    config = profiles.load_profile(codex_profile, "trace")["config"]
+    path = str(tmp_path / "private-missing.toml")
+    options = engine.StartOptions(codex_config=path, auto_advance=False)
+    with pytest.raises(ValueError, match="Codex configuration") as caught:
+        engine.start_run(codex_profile, raw_config=config, options=options)
+    assert "private-" not in str(caught.value)
+    config["routing"]["backend_configs"] = {"codex": "other.toml"}
+    with pytest.raises(ValueError, match="disagree"):
+        engine.start_run(codex_profile, raw_config=config, options=options)
+    config["routing"]["codex_config"] = "conflict.toml"
+    with pytest.raises(ValueError, match="disagree"):
+        engine.start_run(codex_profile, raw_config=config, options=engine.StartOptions(codex_config="other.toml"))
+    assert not (codex_profile.root / "autopilot" / "runs").exists()
+
+
+def test_non_codex_workflow_ignores_ambient_provider(tmp_path, ambient_provider):
+    state, _ = _make_project(tmp_path)
+    run = engine.start_run(
+        state,
+        raw_config={"project": "demo-proj", "workflow": "training-flow-map", "goal": "Trace", "auto_accept": True},
+        options=engine.StartOptions(leaf_runner=lambda _: {"status": "succeeded", "result": {"summary": "Done"}}),
+    )
+    assert run["status"] == "completed"
+    assert {row["tool"] for row in run["admission"]["routes"]} == {"antigravity-cli"}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends for real-subprocess verification")
+@pytest.mark.parametrize("provider_changed", [False, True])
+def test_native_codex_routing_diagnostic_uses_verified_failure(codex_profile, tmp_path, monkeypatch, provider_changed):
+    state = codex_profile
+    message = "private failure" if provider_changed else "workspace routing discovery failed"
+    _write_stub_cli(
+        tmp_path, "codex",
+        "import json, sys\nsys.stdin.read()\n"
+        f"print(json.dumps({{'type': 'turn.failed', 'error': {{'message': {message!r}}}}}))\n"
         "print('private network debug example', file=sys.stderr)\n"
         "raise SystemExit(1)\n",
     )
-    codex_home = tmp_path / "codex-home"
-    codex_home.mkdir()
-    (codex_home / "config.toml").write_text('model_provider = "local-provider-name"\n', encoding="utf-8")
-    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
-    monkeypatch.setenv("CODEX_HOME", str(codex_home))
-
-    config_path = tmp_path / "routing.yaml"
-    config_path.write_text(
-        "project: demo-proj\nworkflow: training-flow-map\ngoal: Trace the supplied workload\n"
-        "routing:\n  backend: codex\n  model: gpt-6.2-sol\n  effort: xhigh\n"
-        "  allow_provider_switch: true\n  backend_reason: test\n",
-        encoding="utf-8",
-    )
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", str(config_path), "--stream"]) == 1
-    output = capsys.readouterr()
-    run = json.loads(output.out)
-    assert output.err.index("codex_ambient_provider_ignored") < output.err.index("leaf_dispatched")
-    assert output.err.count("codex_ambient_provider_ignored") == 1
-    assert "local-provider-name" not in output.err
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    started = engine.start_run(state, profile_name="trace", options=engine.StartOptions(auto_advance=False))
+    if provider_changed:
+        (tmp_path / "config.toml").write_text('model_provider = "private-provider"\n', encoding="utf-8")
+    run = engine.advance_run(state, started["run_id"])
     assert run["status"] == "failed"
-    warnings = [item for item in run["admission"]["diagnostics"] if item["severity"] == "warning"]
-    assert [item["code"] for item in warnings] == ["codex_ambient_provider_ignored"]
-    assert "routing.codex_config" in warnings[0]["remediation"]
-    assert "local-provider-name" not in json.dumps(run["admission"])
-    assert "workspace routing discovery failed" in run["stop_reason"]
-    assert "routing.codex_config" in run["stop_reason"]
-    assert "private network debug example" not in run["stop_reason"]
+    if not provider_changed:
+        assert message in run["stop_reason"]
+    assert "routing.codex_config" in run["stop_reason"] and "--codex-config" in run["stop_reason"]
+    assert "private" not in run["stop_reason"]
 
     node = run["node_states"]["root/map"]
     target = _dispatch.LeafVerificationTarget(
         "demo-proj", node["last_run_id"], node["last_input_digest"], "performance-analyst",
     )
     assert _dispatch.inspect_verified_leaf_outcome(state, target).summary == node["summary"]
-    timing = state.root / "runs" / node["last_run_id"] / "stage-timing.json"
-    timing.write_bytes(timing.read_bytes() + b"\n")
-    assert _dispatch.inspect_verified_leaf_outcome(state, target).summary == "failed"
+    routing = agent_runs.inspect_run(state, "demo-proj", node["last_run_id"])["run"]["inference_routing"]
+    assert bool(routing.get("ambient_custom_provider_ignored")) == provider_changed
+    assert "private" not in json.dumps(routing) and str(tmp_path) not in json.dumps(routing)
+    if not provider_changed:
+        timing = state.root / "runs" / node["last_run_id"] / "stage-timing.json"
+        timing.write_bytes(timing.read_bytes() + b"\n")
+        assert _dispatch.inspect_verified_leaf_outcome(state, target).summary == "failed"
 
 
 def test_verified_leaf_failure_keeps_the_specific_agent_error(tmp_path, monkeypatch):
@@ -6722,7 +6832,7 @@ def test_node_overrides_validate_original_workflow_before_selected_specialists(t
     assert not (state.root / "autopilot" / "runs").exists()
 
 
-def test_node_overrides_drive_mixed_admission_and_dispatch_after_reload(tmp_path):
+def test_node_overrides_drive_mixed_admission_and_dispatch_after_reload(tmp_path, ambient_provider):
     state, _ = _make_project(tmp_path)
     explicit = tmp_path / "explicit.toml"
     explicit.write_text('model = "gpt-6.2-sol"\n', encoding="utf-8")
@@ -6787,23 +6897,6 @@ def test_node_effort_below_floor_identifies_leaf_and_role_before_dispatch(tmp_pa
             },
         )
     assert not (state.root / "autopilot" / "runs").exists()
-
-
-def test_ambient_codex_config_guidance_uses_a_sanitized_path(tmp_path, monkeypatch):
-    ambient = tmp_path / "private-location"
-    ambient.mkdir()
-    (ambient / "config.toml").write_text('model_provider = "private-provider"\n', encoding="utf-8")
-    monkeypatch.setenv("CODEX_HOME", str(ambient))
-    config = profiles.normalize_config({"project": "demo-proj", "workflow": "training-flow-map", "mode": "task-mcp"})
-    routes = [{"tool": "antigravity-cli", "mode": "task-mcp"}, {"tool": "codex", "mode": "text-only"}]
-    warning, = _dispatch.route_admission_diagnostics(config, routes)
-    assert warning["ambient_config_path"] == "$CODEX_HOME/config.toml"
-    assert warning["ambient_config_path"] in warning["message"]
-    assert "routing.codex_config" in warning["remediation"]
-    assert "routing.backend_configs.codex" in warning["remediation"]
-    assert "private-" not in json.dumps(warning)
-    config["routing"]["backend_configs"] = {"codex": "explicit.toml"}
-    assert _dispatch.route_admission_diagnostics(config, routes) == []
 
 
 def test_admitted_fan_in_budget_matches_compiler_and_exposes_signed_shortfall(tmp_path):

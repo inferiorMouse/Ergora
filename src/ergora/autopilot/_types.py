@@ -88,6 +88,7 @@ class StartOptions:
     leaf_skills: dict[str, str | list[str]] | None = None
     workspace_dir: Path | None = None
     acceptance_command: dict[str, Any] | None = None
+    codex_config: str | None = None
 
 
 @dataclass(frozen=True)

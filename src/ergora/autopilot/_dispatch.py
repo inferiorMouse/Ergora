@@ -70,7 +70,10 @@ _MAX_EVIDENCE_REF_CHARS = 256
 _MAX_EVIDENCE_REF_PART_CHARS = 128
 _COMPOSITION_PROMPT_CEILING = contracts.COMPOSITION_INPUT["properties"]["max_prompt_bytes"]["maximum"]
 _COMPILED_OVERFLOW_RE = re.compile(r"Complete composition prompt exceeds the input byte limit: (\d+) > \d+")
-_CODEX_CONFIG_REMEDIATION = "Set routing.codex_config or routing.backend_configs.codex to the intended config.toml."
+_CODEX_CONFIG_REMEDIATION = (
+    "Pass --codex-config <path> or set routing.codex_config or routing.backend_configs.codex in the profile or config. "
+    'To use the built-in provider, pass a minimal TOML file containing model_provider = "openai".'
+)
 UPSTREAM_HEADING = "Completed Upstream Evidence:"
 _ADVISORY_HEADING = _projections.ADVISORY_HEADING
 _FEEDBACK_HEADING = _projections.FEEDBACK_HEADING
@@ -1849,27 +1852,18 @@ def check_initial_prompt_capacity(
             ) from error
 
 
-def route_admission_diagnostics(
-    config: dict[str, Any], routes: list[dict[str, Any]],
-) -> list[dict[str, str]]:
+def validate_codex_routing(config: dict[str, Any], routes: list[dict[str, Any]]) -> None:
     if _codex_config_path(config["routing"]):
-        return []
+        return
     codex_modes = dict.fromkeys(row["mode"] for row in routes if row["tool"] == "codex")
-    routings = [
-        agent_backends.attach_inference_routing({"binding": {"tool": "codex"}}, mode=mode)
-        for mode in codex_modes
-    ]
-    if not any(route.get("inference_routing", {}).get("ambient_custom_provider_ignored") for route in routings):
-        return []
-    # Keep user-specific paths and arbitrary environment values out of stored diagnostics.
-    ambient_path = "$CODEX_HOME/config.toml" if os.environ.get("CODEX_HOME", "").strip() else "~/.codex/config.toml"
-    return [{
-        "code": "codex_ambient_provider_ignored",
-        "severity": "warning",
-        "ambient_config_path": ambient_path,
-        "message": f"Restricted Codex leaves ignore the ambient custom provider configured in {ambient_path}.",
-        "remediation": _CODEX_CONFIG_REMEDIATION,
-    }]
+    for mode in codex_modes:
+        routing = agent_backends.for_binding({"tool": "codex"}).inference_routing(mode)
+        if routing and routing.get("ambient_custom_provider_ignored"):
+            ambient_path = "$CODEX_HOME/config.toml" if os.environ.get("CODEX_HOME", "").strip() else "~/.codex/config.toml"
+            raise ValueError(
+                f"Restricted Codex leaves ignore the ambient custom provider configured in {ambient_path}. "
+                f"{_CODEX_CONFIG_REMEDIATION}"
+            )
 
 
 def _timeout_outcome_details(
@@ -2041,9 +2035,12 @@ def _verified_failed_outcome(observed: dict[str, Any], target: LeafVerificationT
     terminal = timing.get("terminal_error") if timing.get("state") == "available" and timing.get("available") else None
     summary = str(run_meta.get("error") or terminal or "failed")
     routing = run_meta.get("inference_routing") or {}
-    if "workspace routing discovery failed" in summary and routing.get("source") == "default-ignore-user-config":
-        summary += f". {_CODEX_CONFIG_REMEDIATION}"
-    summary = summary[:MAX_SUMMARY_CHARS]
+    guidance = ""
+    if routing.get("source") == "default-ignore-user-config" and (
+        routing.get("ambient_custom_provider_ignored") or "workspace routing discovery failed" in summary
+    ):
+        guidance = f". {_CODEX_CONFIG_REMEDIATION}"
+    summary = summary[:MAX_SUMMARY_CHARS - len(guidance)] + guidance
     failure_kind, failure_diag = _quota_failure_fields(run_meta)
     return LeafOutcome(
         status="failed",

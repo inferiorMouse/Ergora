@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+Autopilot checks restricted Codex routes before dispatching any leaf. Use `--codex-config` to choose the inference provider for a run. [Provider selection](delivery/graph-execution.md#codex-provider-selection)
+
 The training optimization loop replans each round. Round extensions retain the blind proposal or initial diagnosis where the preset calls for it. Choosing `revise` at final acceptance restarts the full workflow. [Planning and revision](delivery/graph-execution.md#planning-each-round)
 
 Autopilot checks repository identity before granting workspace-derived views and reports incomplete evidence in the capture header. The optimization presets now distinguish exploratory remote measurements from verified adoption. [Workspace checks](delivery/graph-execution.md#workspace-views-and-bounded-evidence)

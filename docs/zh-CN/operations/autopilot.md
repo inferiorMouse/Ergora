@@ -139,7 +139,9 @@ inputs:
 
 启动时与运行中均可指定 Agent 叶节点的完整路径（`root/design/synthesize`）、唯一后缀（`design/synthesize`）或 `final_accept`。最终检查点在本轮结束后生效。`root/gather` 等结构性汇合节点不能作为检查点目标。
 
-示例沿用各叶定义中的后端、模型和推理强度。如果 Codex 叶需要自定义推理服务，请将 `routing.codex_config` 指向 Codex TOML 文件。该设置为 Codex 叶提供推理配置，后端选择和工具权限仍由工作流决定。在登记的工作区创建 `docs/perf-notes.md`，或将其替换为仓库内已有文件的相对路径。[Codex 推理设置](../definitions/workflows/leaf-calls.md#调用准备好的叶)
+示例沿用各叶定义中的后端、模型和推理强度。在登记的工作区创建 `docs/perf-notes.md`，或将其替换为仓库内已有文件的相对路径。
+
+受限 Codex 叶节点会忽略用户配置。如果用户配置选择了自定义推理服务，自动驾驶会在派发任何叶节点前停止，即使已设置 `OPENAI_API_KEY`。请为 `workflow autopilot start` 指定 `--codex-config ./inference.toml`，或在保存的配置档或配置文件中设置 `routing.codex_config`。命令行参数仅在本次运行中覆盖 `routing.codex_config`。如果已设置 `routing.backend_configs.codex`，两者的路径必须一致。如需显式选择内置服务，可传入仅含 `model_provider = "openai"` 的文件。只有推理配置生效，工具权限仍由工作流决定。[Codex 推理设置](../definitions/workflows/leaf-calls.md#调用准备好的叶)
 
 ## 3. 查看状态、实时流式进度、决策、调整检查点与停止
 

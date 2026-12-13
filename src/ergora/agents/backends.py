@@ -64,8 +64,10 @@ def attach_inference_routing(admission: dict, *, mode: str, codex_config: Path |
     if routing is not None:
         if for_receipt:
             # Keep paths, provider strings, and parent environment details out of persistent receipts.
-            routing = {field: routing[field] for field in
+            receipt = {field: routing[field] for field in
                        ("source", "user_config_ignored", "ambient_user_config_detected") if field in routing}
-            routing["basis"] = "composition-admission"
+            if routing.get("ambient_custom_provider_ignored"):
+                receipt["ambient_custom_provider_ignored"] = True
+            routing = {**receipt, "basis": "composition-admission"}
         admission["inference_routing"] = routing
     return admission

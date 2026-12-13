@@ -27,6 +27,14 @@ from fixtures.workflow_support import (
 )
 
 
+@pytest.fixture(scope="session", autouse=True)
+def isolated_codex_home(tmp_path_factory):
+    """Keep workflow admission independent of the developer's Codex provider."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("CODEX_HOME", str(tmp_path_factory.mktemp("codex-home")))
+        yield
+
+
 @pytest.fixture
 def supported_headless_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
     # Exercise orchestration with the supported headless platform while retaining native launch gates.

@@ -16,6 +16,10 @@
 
 [原有限控制器决策](https://github.com/inferiorMouse/Ergora/blob/c973f70a50f32ee579242a8a2d60895df9aad2e1/docs/zh-CN/architecture/decisions/0011-finite-training-cycle-controller-and-flock-veto.md)
 
+## Codex 推理服务选择
+
+此前仅提示警告，`troubleshoot-loop` 会先启动诊断，下游 Codex 叶节点却会忽略自定义推理服务。Linux 测试现已验证，无论是否设置 API 密钥，遇到这种情况都不会派发任何叶节点。本地 Codex 命令替身验证了显式选择自定义或内置服务、仅应用推理设置，以及准入后用户配置变化时的失败提示。回执仅记录是否忽略了自定义服务，不含服务名称或路径。自动驾驶、模型切换、预设和治理测试通过 369 项，另有 41 项适配器、图执行和恢复测试及 35 项架构检查通过。预设同步、Ruff 和生产代码 Pyright 检查均通过。尚未验证真实服务访问。[操作指南](../operations/autopilot.md)
+
 ## 每轮重新规划
 
 训练优化的首轮规划读取工作区基线，后续轮次读取已核验的执行提交及上轮证据。显式指定的 `inputs.repo_view` 始终优先用于规划。审查节点单独读取本轮候选。缺少工作区授权时，调度器在规划或诊断前暂停。扩展轮次时按预设保留上游结果，自动沿用的审查意见仍标为审查者提供。

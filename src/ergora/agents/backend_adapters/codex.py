@@ -376,7 +376,7 @@ class CodexBackend(AgentBackend):
         try:
             return Path(raw).expanduser()
         except (OSError, RuntimeError, ValueError) as error:
-            raise ValueError(f"Invalid Codex configuration path: {raw}") from error
+            raise ValueError("Invalid Codex configuration path") from error
 
     def _parsed_config(self) -> dict:
         config_path = self._config_path()
@@ -384,7 +384,12 @@ class CodexBackend(AgentBackend):
             return {}
         if "parsed_config" in self.options:
             return json.loads(json.dumps(self.options["parsed_config"]))
-        return tomllib.loads(config_path.read_text(encoding="utf-8"))
+        try:
+            return tomllib.loads(config_path.read_text(encoding="utf-8"))
+        except OSError:
+            raise ValueError("Cannot read Codex configuration file") from None
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+            raise ValueError("Invalid Codex configuration, expected UTF-8 TOML") from None
 
     def _inference_routing_summary(self, restricted_config: dict) -> dict:
         config_path = self._config_path()

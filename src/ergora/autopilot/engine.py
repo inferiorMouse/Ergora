@@ -176,7 +176,11 @@ def _apply_start_overrides(config: dict[str, Any], options: StartOptions) -> dic
     _apply_budget_start_overrides(merged, options)
     if options.auto_accept is True and profiles.FINAL_ACCEPT_GATE in options.human_gates:
         raise ValueError("Conflicting options: --auto-accept cannot be combined with --human-gate final_accept")
-    return profiles.normalize_config(merged, require_goal=True)
+    normalized = profiles.normalize_config(merged, require_goal=True)
+    if options.codex_config is not None:
+        routing = normalized["routing"]
+        routing["codex_config"] = profiles.normalize_codex_config(options.codex_config, routing.get("backend_configs", {}))
+    return normalized
 
 
 def _apply_runtime_checkpoint_overrides(
@@ -1057,6 +1061,7 @@ def _prepare_start_admission(
             raise detailed from error
         raise
     routes = bound.bindings
+    _dispatch.validate_codex_routing(config, routes)
     scope = _store.admission_repo_scope(project, config, initial_context, previewed["root"], routes)
     _freeze_lessons(state, config, initial_context, scope, routes)
     evidence_trust, trust_diags = _admit_evidence_trust(initial_context)
@@ -1067,7 +1072,6 @@ def _prepare_start_admission(
         for path in leaf["permissions"]["read"]
     )
     all_diagnostics: list[dict[str, Any]] = [
-        *_dispatch.route_admission_diagnostics(config, routes),
         *coverage_diags,
         *flow_map_diags,
         *trust_diags,
