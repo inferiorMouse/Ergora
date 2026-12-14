@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-training-optimization-loop",
-  "version": "1.0.11",
+  "version": "1.0.12",
   "description": "Each bounded training optimization round starts with read-only strategic planning, followed by one workspace executor and an independent measurement reviewer.",
   "resources": [
     {
@@ -76,8 +76,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-optimization-executor",
-        "version": "1.0.6",
-        "digest": "32a92fdd346f4256468ae43dca0e268ca10e54a5c928ef3493e04debb53f1709"
+        "version": "1.0.7",
+        "digest": "e13fda09440620cbb14d6822d4621f2f6e9190d6290cecae926294d79e7f8c0d"
       },
       "role": "implementer",
       "depends_on": [
@@ -113,8 +113,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-measurement-reviewer",
-        "version": "2.0.16",
-        "digest": "10ba44f331413889c5bae2b4b26bec309e85486d3b245972eafcd8f2b99e6f0c"
+        "version": "2.0.17",
+        "digest": "fae8d7f33f0eeea3c59cb677ac3cf13a1036b94a44991cf56650dd10f0e302c9"
       },
       "role": "reviewer",
       "depends_on": [

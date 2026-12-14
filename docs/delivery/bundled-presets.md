@@ -10,6 +10,14 @@ See [retired presets](retired-presets.md) for migration. Attach `--leaf-skill ro
 
 Source checks covered installation, per-leaf attachment, blind isolation, Job scoring, receipt recovery and handoff. Shared temporary directory cleanup hit busy filesystem entries. Separate scratch directories isolated the test groups. Checks covered the revised callers and simulated read delivery. Extended default deadlines now require their original frozen policy. An installed fork with an unbound blind proposer fails before dispatch.
 
+## Skill and review prompt limits
+
+The catalog shrank from 96,170 to 4,322 bytes. Removing history alone eliminated 2,302 of the original 2,620 lines. The 22 Skill entry points total 59,021 bytes. Shared Skills default to 2,500 bytes and embedded Skills to 4,000. Compaction allows 1,800 bytes, development implementation 3,200, development review and template authoring 4,500, measurement review 3,500 and optimization execution 3,800. Pretraining review, posttraining review, optimization reporting and training flow mapping each allow 3,000 bytes.
+
+With the same short task, the measurement reviewer compiled to 10,262 bytes on the loop and 13,443 on the blind fork. Both fit the 16,000-byte regression limit. Actual task inputs remain subject to the run grant.
+
+All 680 cases in the final seven source suites passed across isolated groups and focused reruns. They covered one-byte overruns, missing nested guides and scripts with arguments, unbound blind proposers and missing timeout policies. Another 20 Job benchmark, console and timeout checks passed. Preset sync, both code maps, Ruff and changed-file Pyright passed. Live model quality and training performance remain unmeasured.
+
 ## Opt-in compaction
 
 On a development or troubleshooting loop use `--leaf-skill root/develop=ergora-mr-compaction`. Add `--leaf-skill root/review=ergora-mr-compaction` for independent review. Freeze behavior and negative cases before deletion and rerun matched checks for each candidate. Line count alone cannot establish a defect.

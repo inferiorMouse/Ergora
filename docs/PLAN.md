@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+Both optimization workflows now enforce [Skill and compiled review prompt limits](delivery/bundled-presets.md) in source checks. All 680 selected cases passed.
+
 The [seven-preset catalog](delivery/bundled-presets.md) moves report layouts and flow mapping into optional Skills. [Migration guide](delivery/retired-presets.md)
 
 Development and troubleshooting loops support [opt-in compaction](delivery/bundled-presets.md) per leaf.

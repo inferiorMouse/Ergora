@@ -32,27 +32,35 @@ SKILL_LIMITS = {
     'ergora-template-forge': 4500,
     'ergora-optimization-report': 3000,
     'ergora-training-flow-map': 3000,
-    'ergora-measurement-reviewer': 6249,
-    'ergora-optimization-executor': 4102,
-    'ergora-pretraining-reviewer': 6044,
-    'ergora-posttraining-reviewer': 6533,
+    'ergora-measurement-reviewer': 3500,
+    'ergora-optimization-executor': 3800,
+    'ergora-pretraining-reviewer': 3000,
+    'ergora-posttraining-reviewer': 3000,
 }
 
 
 def check_skill_files(directory: Path, body: str) -> None:
     links = re.findall(r'\]\(\s*(<[^>]+>|[^\s)]+)|^\s*\[[^\]]+\]:\s*(\S+)', body, re.M)
     targets = {link or reference for link, reference in links}
-    targets.update(re.findall(r'(?<![\w/])((?:assets|references|scripts)/[\w./-]+\.[\w-]+)(?![\w-]| --)', body))
+    targets.update(re.findall(r'(?<![\w/])((?:assets|references|scripts)/[\w./-]+\.[\w-]+)', body))
+    for span in re.findall(r'`([^`\n]+)`', body):
+        targets.update(re.findall(r'(?:^|\s)((?:[\w.-]+/)+[\w.-]+\.[\w-]+)(?=\s|$)', span))
+        if re.fullmatch(r'[\w.-]+\.(?:md|txt|csv|json|yaml|yml|py|sh)', span):
+            targets.add(span)
+    # The template author also names the repository catalog and this maintenance command.
+    repo_files = {PRESETS / 'presets.json', Path(__file__).resolve().relative_to(REPO)}
     for target in sorted(targets):
         url = urlsplit(target.strip('<>'))
         if url.scheme or url.netloc or not url.path:
             continue
         relative = unquote(url.path).removeprefix('./')
-        if not (directory / bundles.relative_path(relative)).is_file():
+        path = bundles.relative_path(relative)
+        base = REPO if directory.name == 'ergora-template-forge' and path in repo_files else directory
+        if not (base / path).is_file():
             raise ValueError(f'{directory.name}: missing Skill file {relative}')
 
 
-def skill_paragraphs(path: Path, root: Path, baseline: Path) -> set[str]:
+def skill_paragraphs(path: Path, root: Path) -> set[str]:
     raw = path.read_bytes()
     name = path.parent.name
     if b'\r' in raw or not raw.endswith(b'\n'):
@@ -66,18 +74,15 @@ def skill_paragraphs(path: Path, root: Path, baseline: Path) -> set[str]:
         raise ValueError(f'{name}: missing Markdown heading')
     default = 2500 if path.parent.parent == root / 'skills' else 4000
     limit = SKILL_LIMITS.get(name, default)
-    previous = baseline / path.relative_to(root)
-    if previous.is_file() and name in {'ergora-pretraining-reviewer', 'ergora-posttraining-reviewer',
-                                        'ergora-measurement-reviewer', 'ergora-optimization-executor'}:
-        limit = min(limit, max(default, previous.stat().st_size))
     if len(raw) > limit:
         raise ValueError(f'{name}: {len(raw)} bytes exceeds {limit}')
     check_skill_files(path.parent, body)
-    return {p.strip() for p in re.split(r'\n[ \t]*\n', body) if p.strip() and not p.startswith('#')}
+    prose = re.sub(r'^#{1,6}[ \t]+.*$', '', body, flags=re.M)
+    return {p.strip() for p in re.split(r'\n[ \t]*\n', prose) if p.strip()}
 
 
-def check_skills(root: Path, baseline: Path) -> None:
-    paragraphs = {path.parent: skill_paragraphs(path, root, baseline) for path in sorted(root.rglob('SKILL.md'))}
+def check_skills(root: Path) -> None:
+    paragraphs = {path.parent: skill_paragraphs(path, root) for path in sorted(root.rglob('SKILL.md'))}
     for manifest in sorted(root.glob('agents/*/agent.json')):
         shared = [root / bundles.relative_path(item['path']) for item in bundles.read_json(manifest)['resources']
                   if item['kind'] == 'skill']
@@ -242,7 +247,7 @@ def sync(root: Path, baseline: Path | None, scratch: Path, *, write: bool) -> in
     if is_link(root) or any(is_link(path) for path in root.rglob('*')):
         raise ValueError('Preset sources must be ordinary directories and files')
     staged = Path(shutil.copytree(root, scratch / 'candidate', symlinks=True))
-    check_skills(staged, baseline)
+    check_skills(staged)
     originals = {path: path.read_bytes() for path in [*manifests(staged).values(), staged / 'presets.json']}
     refs = sync_definitions(staged, released)
     sync_catalog(staged, refs, baseline, released)

@@ -20,16 +20,16 @@ Read `Feedback & Revision Notes` (prior reviewer verdicts and any live operator 
 - If the lever improves target performance with verified parity and passing tests, leave a clean, minimal git commit (no untracked temp junk, no defeated branches or dead toggles).
 - If the lever regresses, OOMs, fails parity, or shows noise-level gain, **revert the working tree cleanly** to the incumbent commit and record an exact `falsified_constraints` entry (prediction, observed counterexample, scope).
 
-## External cluster execution
+## Remote execution
 
 For an authorized remote run, keep the local workspace clean. Before launch, pin the candidate to an immutable local Git commit or a complete base-plus-patch artifact. Save the commit ID or the base ID, patch and SHA-256 digest in `$ERGORA_ROUND_EVIDENCE_DIR`. Freeze the workload, configuration, comparator and measurement window. Bind the matched measurements, numerical parity results, independent telemetry and resource-release references to the candidate and original job or operation ID. Record terminal status through teardown.
 
-In V1, exploratory external evidence is supplementary. Declare external qualification with `inputs.extra.review_stage: measured-adoption` and supply frozen evidence. Without trusted runner and quality readback and acceptance authority, report adoption as unavailable. A digest alone cannot satisfy these gates.
+Exploratory external evidence is supplementary. Declare external qualification with `inputs.extra.review_stage: measured-adoption` and supply frozen evidence. Without trusted runner and quality readback and acceptance authority, report adoption as unavailable. A digest alone cannot satisfy these gates.
 
 ## Leave verifiable evidence for the reviewer
 
-Run authoritative commands to completion into a log file outside the repository, capture exit status immediately (never mask failures via `|| true` or piped truncators like `cmd | head` that can abort via `SIGPIPE` even under `pipefail`), and write concise verbatim receipts (unit test outputs, parity checks, and benchmark summaries) into `$ERGORA_ROUND_EVIDENCE_DIR` (outside git). Cite exact `file:line` locations and raw evidence filenames. In `artifacts.response`, report the exact `git_head`, files changed or reverted, command(s) run, before/after metrics, parity/test results, falsified constraints, and captured evidence file names.
+Run commands to completion outside git with full logs. Immediately capture exit status. Never mask failures with `|| true` or truncate pipelines with `head` (SIGPIPE). Drop concise verbatim test, parity and benchmark receipts in `$ERGORA_ROUND_EVIDENCE_DIR`. In `artifacts.response` cite `file:line`, exact `git_head`, files changed or reverted, commands, before/after metrics, parity, tests, falsified constraints and evidence filenames.
 
-## Advisory frontline observations and next-round leads
+## Advisory leads
 
-Choose probes, profiling, debugging and implementation tactics freely within the workspace grant and budget. Check the plan against live behavior and explain any necessary adjustment. After verified facts in `artifacts.response`, you may add a brief, separately labeled **Advisory frontline observations / next-round leads** section with exploratory profile breakdowns, dead ends and concrete follow-up hypotheses. These observations inform the next planner only. They carry no verification or decision authority and cannot override independent review.
+Choose tactics within the grant and budget. Check the plan against live behavior and explain adjustments. After verified facts optionally label exploratory profiles, dead ends and hypotheses **Advisory frontline observations / next-round leads**. These inform planning only and cannot override independent review.

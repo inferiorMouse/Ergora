@@ -6,6 +6,8 @@
 
 ## 当前交付
 
+内置技能已完成压缩。[审查提示词与字节上限](delivery/bundled-presets.md)覆盖两个优化工作流。选定的 680 项用例均通过。
+
 [七项预设](delivery/bundled-presets.md)将优化报告模板和流图分析改为按需挂载的技能。[迁移指南](delivery/retired-presets.md)
 
 开发与排障闭环可按叶节点选择[合并请求精简技能](delivery/bundled-presets.md)。

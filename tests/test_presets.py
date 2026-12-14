@@ -26,8 +26,8 @@ _PRESET_BUNDLE_DIGESTS = {
     'engineering-review': '745f27bb6dc73a08f1657901db91bd2bdf6da0bd58d0e666bc837d9e4bccdc83',
     'evidence-report': '50bb1ca2ff9266127e436d12521d581c06c9301112459ba7fcdbd0c41f9b49fa',
     'template-forge': 'b9b224cfc671549d167bc06fac18b5c5d8c7201d4fd4df3eedf944adb8b82433',
-    'training-optimization-loop': '5faa05ac22b726f29080c4becb8bf8cd1b232e2570cf9085c554aebda7c42128',
-    'training-optimization-fork': '74d79c588c275b4c10e602e2b4ae5461224dd3c646bcb209e95dc440b406b41d',
+    'training-optimization-loop': '4cda027546cee705fc4198a933107183d84b1f5c14873cc847c0c51d016379a0',
+    'training-optimization-fork': 'd3244c9b2fe5403ecbf6b98722746a76e1cd45a703f45ffcca63113c724f53c8',
     'dev-loop': '9fad0bc3aab1bb7491e5407d7128b1e03632e1ba6abfd7a444c74723046e596c',
     'troubleshoot-loop': 'abbe99a04088ffad328037ca9d8069ac9647868902ac9db39fc8bcabca4c402a',
 }
@@ -398,10 +398,10 @@ def test_shared_skill_materializes_attachments_empty_directories_and_context(tmp
 
 
 @pytest.mark.parametrize(('name', 'expected_sha256'), [
-    ('ergora-pretraining-reviewer', 'a6b96040a0eee3951462bc3bf97aa6509dcc8a87b27cd75ad4bcbe406bdd0e25'),
-    ('ergora-posttraining-reviewer', 'd253456d3d7c741e666ba7c0cead26a0983773adcf1bf1efade71b3914ff2508'),
+    ('ergora-pretraining-reviewer', 'd31b75ae1106b9349c0f392c27e534364b764057d2a4885ef077b2fc15ac162a'),
+    ('ergora-posttraining-reviewer', '9aa5e2f0b765c00b192c74385b36a45f21bce6030b224f53884e4b6f5fabea4b'),
 ])
-def test_extracted_domain_review_skills_are_valid_and_preserve_the_original_method(name, expected_sha256):
+def test_domain_review_skill_tree_matches_published_bytes(name, expected_sha256):
     skill = _PRESETS_ROOT / 'skills' / name
     assert skills.metadata(skill)['name'] == name
     _, files = digest_tree(skill)
@@ -964,7 +964,7 @@ def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(t
     assert workflows.install_preset(state, 'training-optimization-fork') == recipe
     root = recipe['root']
     assert (recipe['runtime'], root['id'], root['version']) == (
-        'optimization-loop', 'ergora-training-optimization-fork', '1.0.8',
+        'optimization-loop', 'ergora-training-optimization-fork', '1.0.9',
     )
     assert recipe['workflows'] == [root]
 
@@ -1232,7 +1232,8 @@ def test_troubleshoot_loop_freezes_three_leaf_diagnose_develop_review_and_auto_r
 @pytest.mark.parametrize(('damage', 'error'), [
     ('crlf', 'LF only'), ('newline', 'trailing newline'), ('frontmatter', 'description'),
     ('heading', 'Markdown heading'), ('bytes', 'exceeds 1800'), ('link', 'missing Skill file'),
-    ('asset', 'missing Skill file'), ('duplicate', 'duplicate paragraph'),
+    ('asset', 'missing Skill file'), ('nested', 'missing Skill file'), ('command', 'missing Skill file'),
+    ('duplicate', 'duplicate paragraph'),
 ])
 def test_skill_hygiene_rejects_invalid_updates(preset_copy, damage, error):
     skill = preset_copy / 'skills' / 'ergora-mr-compaction' / 'SKILL.md'
@@ -1247,6 +1248,33 @@ def test_skill_hygiene_rejects_invalid_updates(preset_copy, damage, error):
             'crlf': raw.replace(b'\n', b'\r\n'), 'newline': raw.rstrip(),
             'frontmatter': raw.replace(b'description:', b'other:'), 'heading': raw.replace(b'## ', b''),
             'bytes': raw + ('界' * 100).encode() + b'\n', 'link': raw + b'[missing](./guide.md)\n',
-            'asset': raw + b'`assets/template.md`\n',
+            'asset': raw + b'`assets/template.md`\n', 'nested': raw + b'`docs/guide.md`\n',
+            'command': raw + b'`scripts/missing.py --verify`\n',
         }[damage])
     assert error in _sync_presets('--check-changed-skills', '--base', 'HEAD', '--root', preset_copy, expected=2)
+
+
+@pytest.mark.parametrize('preset', ['training-optimization-loop', 'training-optimization-fork'])
+def test_measurement_review_prompt_budget(tmp_path, preset):
+    state = State(tmp_path / 'state')
+    root = workflows.install_preset(state, preset)['root']
+    frozen = _manifest(state, root, tmp_path / 'manifest')
+    graph = workflows.inspect_manifest(frozen, material=True)['composition']
+    _, prompt = workflows.compile_input(graph, 'root/review', b'Assess candidate evidence.', 16_000)
+    assert len(prompt) <= 16_000
+
+
+@pytest.mark.parametrize(('name', 'limit'), [
+    ('ergora-measurement-reviewer', 3500), ('ergora-optimization-executor', 3800),
+    ('ergora-pretraining-reviewer', 3000), ('ergora-posttraining-reviewer', 3000),
+    ('ergora-optimization-report', 3000), ('ergora-training-flow-map', 3000),
+    ('ergora-template-forge', 4500), ('ergora-dev-reviewer', 4500),
+    ('ergora-dev-implementer', 3200), ('ergora-experiment-designer', 4000),
+    ('ergora-design-rfc-review', 2500),
+])
+def test_skill_ceiling_refuses_one_extra_byte(preset_copy, name, limit):
+    skill, = preset_copy.glob(f'**/skills/{name}/SKILL.md')
+    raw = skill.read_bytes()
+    assert len(raw) <= limit
+    skill.write_bytes(raw.ljust(limit, b'x') + b'\n')
+    assert f'exceeds {limit}' in _sync_presets('--check', '--root', preset_copy, expected=2)
