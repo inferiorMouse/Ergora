@@ -47,7 +47,7 @@ from ergora.autopilot._types import (
     StartOptions,
 )
 from ergora.definitions import workflows as workflow_definitions
-from ergora.development.review import findings
+from ergora.development.review import findings, preflight
 from ergora.development.review import packets as review_packets
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore, VerifiedBlockFile
 from ergora.storage.assets import (
@@ -2438,6 +2438,15 @@ def evaluate_run_evidence_trust(run: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def _review_admission(report: dict, initial_context: dict) -> None:
+    if packet := initial_context.get("review_packet"):
+        report["security_surface_touched"] = preflight.security_surface_touched(packet["changed_paths"])
+    if bundle := initial_context.get("preflight"):
+        report["preflight_sha256"] = bundle["bundle_sha256"]
+    if "review_scope" in initial_context["extra"]:
+        report["review_scope"] = initial_context["extra"]["review_scope"]
+
+
 def admission_report(
     config: dict[str, Any],
     initial_context: dict[str, Any],
@@ -2494,8 +2503,7 @@ def admission_report(
         "routes": routes,
         "diagnostics": diagnostics,
     }
-    if "review_scope" in initial_context["extra"]:
-        report["review_scope"] = initial_context["extra"]["review_scope"]
+    _review_admission(report, initial_context)
     if sections.flow_map_requirements is not None:
         report["flow_map_requirements"] = sections.flow_map_requirements
     if sections.evidence_trust is not None:

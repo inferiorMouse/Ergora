@@ -12,6 +12,7 @@ from typing import Any
 
 from ergora.autopilot import _rounds, _workspace, benchmark
 from ergora.definitions import workflows as workflow_definitions
+from ergora.development.review import preflight
 from ergora.identity import canonical_sha256
 
 PROJECTION_POLICY_V1 = "leaf-projection-v1"
@@ -1660,6 +1661,23 @@ def _build_subject_section(
     return subject, candidate
 
 
+def reviewer_preflight(run: dict, leaf: dict, workspace_receipts: list[dict]) -> dict | None:
+    ctx = run.get("initial_context") or {}
+    bundle = ctx.get("preflight")
+    pin = run.get("admission", {}).get("preflight_sha256")
+    if bundle is None and pin is None:
+        return None
+    if not isinstance(bundle, dict) or not pin or bundle.get("bundle_sha256") != pin:
+        raise ValueError("Review preflight differs from admission")
+    packet = ctx["review_packet"]
+    subject, _ = _resolve_candidate_digest(run, workspace_receipts)
+    expected = preflight.binding(packet, subject or "", ctx["extra"].get("review_scope", "static-only"))
+    preflight.verify(bundle, expected)
+    if has_attachment_exclusions(run, effective_run_projection(run, leaf)):
+        return {"authority_effect": "none", "unavailable": "attachment exclusions"}
+    return bundle
+
+
 def project_reviewer_factual_manifest(
     run: dict[str, Any],
     leaf: dict[str, Any],
@@ -1678,6 +1696,8 @@ def project_reviewer_factual_manifest(
     if "review_scope" in extra:
         contract["review_scope"] = extra["review_scope"]
     subject, candidate = _build_subject_section(run, extra, ws_list)
+    if bundle := reviewer_preflight(run, leaf, ws_list):
+        subject["preflight"] = bundle
     checks = _project_checks(
         (run, leaf, projection),
         extra,

@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "check": {
+      "type": "object", "additionalProperties": false, "required": ["check_id", "status"],
+      "properties": {
+        "check_id": {"type": "string", "pattern": "\\S"},
+        "status": {"enum": ["passed", "failed", "blocked", "skipped", "error", "unknown"]},
+        "message": {"type": "string"}, "level": {"type": "string"}, "file": {"type": "string"},
+        "line": {"type": "integer", "minimum": 0}, "tool": {"type": "string"}, "tool_version": {"type": "string"},
+        "exit_code": {"type": "integer"}, "collected": {"type": "integer", "minimum": 0},
+        "executed": {"type": "integer", "minimum": 0},
+        "configuration_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "environment_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+      }
+    }
+  },
+  "type": "object", "additionalProperties": false,
+  "required": ["schema_version", "packet_sha256", "candidate_head", "subject_digest", "scope_sha256", "review_scope",
+               "provenance", "authority_effect", "evidence_sha256", "unavailable", "summary", "bundle_sha256"],
+  "properties": {
+    "schema_version": {"const": 1}, "provenance": {"const": "operator_attestation"}, "authority_effect": {"const": "none"},
+    "packet_sha256": {"$ref": "#/$defs/digest"}, "scope_sha256": {"$ref": "#/$defs/digest"},
+    "bundle_sha256": {"$ref": "#/$defs/digest"},
+    "subject_digest": {"type": "string", "pattern": "^[a-f0-9]{40}([a-f0-9]{24})?$"},
+    "candidate_head": {"type": "string", "pattern": "^[a-f0-9]{40}([a-f0-9]{24})?$"},
+    "review_scope": {"enum": ["static-only", "verified-ci"]},
+    "evidence_sha256": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/digest"}},
+    "unavailable": {"type": "integer", "minimum": 0, "maximum": 64},
+    "summary": {
+      "type": "object", "additionalProperties": false, "required": ["items", "omitted"],
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/check"}},
+        "omitted": {"type": "integer", "minimum": 0}
+      }
+    }
+  }
+}

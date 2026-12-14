@@ -9407,3 +9407,40 @@ def test_contradictory_engineering_approval_fails_acceptance_and_replay(tmp_path
     with pytest.raises(ValueError, match="contradicts verified leaf verdicts"):
         _store.verify_report_reviewer_verdicts(run["run_id"], {**report, "all_reviews_approved": True},
                                                specs, report["leaf_results"])
+
+
+def test_preflight_reopens_frozen_attestation_with_explicit_skill_and_four_leaves(tmp_path, capsys):
+    from fixtures.review_support import make_packet_source, packet_commit, packet_git
+
+    from ergora.development.review import packets, preflight
+
+    repo, _, options = make_packet_source(tmp_path)
+    (repo / "src/auth_api.py").write_text("enabled = True\n")
+    packet_git(repo, "add", ".")
+    options["head"] = packet_commit(repo, "Add policy")
+    packet, output = tmp_path / "packet", tmp_path / "checks.json"
+    packets.prepare(repo, destination=packet, **options)
+    checks = tmp_path / "input.json"
+    checks.write_text(json.dumps({"check_id": "example", "status": "failed", "message": "advisory finding"}))
+    bundle = preflight.import_preflight(packet, output, sarif=[], checks=[checks])
+    state = State(tmp_path / "state")
+    projects.create(state, "demo-proj", repo)
+    profiles.save_profile(state, "review", {**_REVIEW_CONFIG, "mode": "text-only"})
+    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", "--profile", "review",
+                     "--review-packet", str(packet), "--preflight", str(output), "--no-advance",
+                     "--leaf-skill", "root/correctness=ergora-security-review"]) == 0
+    run = json.loads(capsys.readouterr().out)
+    assert run["admission"]["security_surface_touched"] == [
+        {"path": "src/auth_api.py", "reasons": ["authorization", "external input"]}]
+    assert run["admission"]["preflight_sha256"] == bundle["bundle_sha256"]
+    assert set(run["admission"]["leaf_skills"]) == {_CORRECTNESS}
+    assert len(run["leaves"]) == 4 and all(leaf["review_requirement"] == "required" for leaf in run["leaves"])
+    output.unlink()
+    checks.unlink()
+    for ticket in _prepare_review_inputs(state, run):
+        prompt = (ticket.input_dir / "prompt.txt").read_text()
+        assert "advisory finding" in prompt and "operator_attestation" in prompt
+        assert ("Differential security review" in prompt) == (ticket.leaf["path"] == _CORRECTNESS)
+    run["initial_context"]["preflight"]["summary"]["items"].clear()
+    with pytest.raises(ValueError, match="digest"):
+        _dispatch._opening_task(run, run["leaves"][0], 1)

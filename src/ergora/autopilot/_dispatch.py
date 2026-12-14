@@ -1189,6 +1189,9 @@ def _projected_tail_context_lines(
             )
         ]
         lines.extend(_render_source_excerpt_lines(visible_excerpts))
+    if (leaf.get("role") == "reviewer" and projection.mode != _projections.PROJECTION_REVIEWER_FACTUAL
+            and (bundle := _projections.reviewer_preflight(run, leaf, []))):
+        lines.extend(["", "Unverified preflight:", json.dumps(bundle, ensure_ascii=False, sort_keys=True)])
     if _projections.should_render_reviewer_manifest(run, leaf, projection):
         effective_round = dispatch_round if type(dispatch_round) is int else int(run["round"])
         ws_receipts = _settled_workspace_receipts_for_leaf(run, leaf, dispatch_round=dispatch_round)

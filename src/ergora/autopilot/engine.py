@@ -58,6 +58,7 @@ from ergora.autopilot._types import (
     StartOptions,
 )
 from ergora.configuration import catalog
+from ergora.development.review import preflight
 from ergora.evidence.mcp_cleanup import require_same_git_repository
 from ergora.execution.capabilities import execution_capability_matrix
 from ergora.improvement import lessons, rsi_policy
@@ -1017,6 +1018,13 @@ def _freeze_start_context(config, project, leaf_spec, opts, artifacts):
         admission_meta["problem_brief_sha256"] = canonical_sha256(initial_context["problem_brief"])
     if view and view["commit"] == "packet-head":
         view["commit"] = initial_context["review_packet"]["repository"]["head"]
+    if opts.preflight is not None:
+        packet = initial_context.get("review_packet")
+        if not packet or not all(leaf["role"] == "reviewer" for leaf in leaves):
+            raise ValueError("--preflight requires --review-packet and a reviewer-only workflow")
+        subject = view["commit"] if view else packet["packet_sha256"]
+        expected = preflight.binding(packet, subject, initial_context["extra"].get("review_scope", "static-only"))
+        initial_context["preflight"] = preflight.read(opts.preflight, expected)
     return initial_context, _resource_modes(config, leaves, initial_context, opts, admission_meta=admission_meta)
 
 

@@ -133,6 +133,13 @@ def _register_review_parser(commands) -> None:
 
     review = commands.add_parser("review", help="Collect review material and report original runs")
     operations = review.add_subparsers(dest="operation", required=True)
+    importer = operations.add_parser("import-preflight", help="Bind existing offline reports as unverified review evidence")
+    importer.add_argument("--packet", type=Path, required=True)
+    importer.add_argument("--output", type=Path, required=True)
+    importer.add_argument("--sarif", type=Path, action="append", default=[])
+    importer.add_argument("--checks", type=Path, action="append", default=[])
+    importer.add_argument("--subject", choices=("packet", "head"), default="packet")
+    importer.add_argument("--review-scope", choices=("static-only", "verified-ci"), default="static-only")
     preparing = operations.add_parser("prepare", help="Read full local Git objects; never checkout, fetch or execute target code")
     preparing.add_argument("repository", type=Path)
     preparing.add_argument("--repository-id", required=True, help="Operator-asserted repository identity; not authenticated")
@@ -1022,6 +1029,11 @@ def _handle_review_request(args) -> int:
 def _handle_review(args) -> int:
     import ergora.development.review.packets as review_packets
 
+    if args.operation == "import-preflight":
+        from ergora.development.review import preflight
+
+        return _emit(preflight.import_preflight(args.packet, args.output, sarif=args.sarif, checks=args.checks,
+                                                selection=(args.subject, args.review_scope)))
     if args.operation == "hotspots":
         from ergora.development.review.hotspot_tool import render
 

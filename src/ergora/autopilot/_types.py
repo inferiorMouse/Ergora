@@ -83,6 +83,7 @@ class StartOptions:
     context_files: tuple[str, ...] = ()
     evidence_files: tuple[Path, ...] = ()
     review_packet: Path | None = None
+    preflight: Path | None = None
     swap_review_models: bool = False
     repo_view: str | None = None
     allowed_tools: tuple[str, ...] = ()

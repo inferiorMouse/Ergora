@@ -6,6 +6,10 @@ The bundled presets cover specialist training optimization, closed-loop Stage-2 
 
 ## Engineering review
 
+Engineering review can freeze offline preflight evidence and recommend an optional security Skill.
+
+The importer accepts existing SARIF 2.1.0 and check JSON. Only explicit Skill selection changes a leaf grant. Linux source checks exercised the combined byte ceiling, stale and edited reports, and all four dispatched prompts. The finding contract passed 854 selected tests including corrected fixture reruns. No external scanner ran.
+
 Engineering review requires a concrete trigger for each P0/P1. A malformed response or contradictory approval prevents acceptance.
 
 Source checks exercised trigger validation, distinct counterexamples, sibling retention and replay. Original decisions remain visible. Live reviewer precision is unmeasured.

@@ -1464,3 +1464,57 @@ def test_review_prepare_bounded_rename_aware_diff_preserves_canonical_inventory_
         assert "rename from old_dir/edited.py" in diff_text and "rename to new_dir/edited.py" in diff_text
         assert "-item_0010 = 20" in diff_text and "+item_0010 = 999" in diff_text
         assert len(diff_text.encode("utf-8")) < len(pure_body.encode("utf-8"))
+
+
+def test_review_preflight_offline_binding_and_provenance(source, tmp_path, capsys):
+    from ergora.development.review import preflight
+
+    repo, _, options = source
+    packet = tmp_path / "packet"
+    receipt = review_packets.prepare(repo, destination=packet, **options)
+    sarif, checks, output = (tmp_path / name for name in ("report.sarif", "checks.json", "bundle.json"))
+    location = {"physicalLocation": {"artifactLocation": {"uri": "src/train.py"}, "region": {"startLine": 5}}}
+    run = {"tool": {"driver": {"name": "analyzer", "version": "1"}},
+           "results": [{"ruleId": "rule", "message": {"text": "Check input"}, "locations": [location]}]}
+    sarif.write_text(json.dumps({"version": "2.1.0", "runs": [run]}))
+    check = {"check_id": "tests", "status": "passed", "collected": 0, "executed": 0,
+             "certifies_candidate": True, "authority_effect": "verified_host_check"}
+    checks.write_text(json.dumps({"checks": [check]}))
+    assert cli.main(["run", "review", "import-preflight", "--packet", str(packet), "--sarif", str(sarif),
+                     "--checks", str(checks), "--checks", str(tmp_path / "missing"), "--output", str(output)]) == 0
+    bundle = json.loads(capsys.readouterr().out)
+    assert bundle == json.loads(output.read_bytes())
+    assert bundle["subject_digest"] == receipt["packet_sha256"] == review_packets.read(packet)["packet_sha256"]
+    assert bundle["provenance"] == "operator_attestation" and bundle["authority_effect"] == "none"
+    assert bundle["unavailable"] == 1 and len(bundle["evidence_sha256"]) == 2
+    rule, tests = bundle["summary"]["items"]
+    assert (rule["file"], rule["line"], rule["tool_version"]) == ("src/train.py", 5, "1")
+    assert tests == {"check_id": "tests", "status": "passed", "collected": 0, "executed": 0}
+    with pytest.raises(ValueError, match="mismatch"):
+        preflight.read(output, {"candidate_head": "0" * 40})
+    with pytest.raises(ValueError, match="outside"):
+        preflight.import_preflight(packet, packet / "bad", sarif=[], checks=[])
+    empty = preflight.import_preflight(packet, tmp_path / "empty", sarif=[], checks=[])
+    assert empty["unavailable"] == 1 and not empty["evidence_sha256"]
+    with pytest.raises(ValueError):
+        preflight.verify({**bundle, "authority_effect": "verified_host_check"}, {})
+    tests["executed"] = 10
+    with pytest.raises(ValueError, match="digest"):
+        preflight.verify(bundle, {})
+    checks.write_text(json.dumps({**check, "candidate_head": "0" * 40}))
+    with pytest.raises(ValueError, match="candidate_head"):
+        preflight.import_preflight(packet, tmp_path / "stale", sarif=[], checks=[checks])
+
+
+def test_review_preflight_combined_utf8_limit_and_order():
+    from ergora.development.review import preflight
+    from ergora.identity import canonical_json_bytes
+
+    row = {"check_id": "a", "status": "blocked", "message": "界"}
+    available = 16_384 - len(canonical_json_bytes({"items": [row], "omitted": 0}))
+    row["message"] += "x" * available
+    assert len(canonical_json_bytes(preflight.summarize([row]))) == 16_384
+    larger = {**row, "message": row["message"] + "x"}
+    assert preflight.summarize([larger]) == {"items": [], "omitted": 1}
+    small = {"check_id": "b", "status": "failed"}
+    assert preflight.summarize([row, small]) == preflight.summarize([small, row]) == {"items": [row], "omitted": 1}
