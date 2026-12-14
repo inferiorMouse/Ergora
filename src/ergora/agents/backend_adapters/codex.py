@@ -307,22 +307,23 @@ def _codex_routing_guidance(
 
 
 def _turn_metrics(raw: bytes) -> tuple[ProviderMetrics, dict]:
-    models = []
+    models, primary = [], []
     terminal = []
     for event in provider_events(raw):
         kind = event.get("type")
         if kind in ("thread.started", "turn.started", "turn.completed"):
-            models.append(event.get("model") or event.get("model_id"))
+            models.extend((event.get("model"), event.get("model_id")))
+            primary.append(event.get("model") or event.get("model_id"))
         if kind in ("turn.completed", "turn.failed", "error"):
             terminal.append(event)
     model = unique_model(models)
     if len(terminal) != 1 or terminal[0]["type"] != "turn.completed":
-        return ProviderMetrics(model), {}
+        return ProviderMetrics(model, primary_model_id=unique_model(primary)), {}
     usage = fields(terminal[0].get("usage"))
     counters = TokenUsage(token(usage.get("input_tokens")), token(usage.get("cached_input_tokens")),
                           token(usage.get("output_tokens")), True if usage else None)
     return ProviderMetrics(model, counters, complete_sum((counters.input_tokens, counters.output_tokens)),
-                           reasoning_tokens=usage.get("reasoning_output_tokens")), usage
+                           reasoning_tokens=usage.get("reasoning_output_tokens"), primary_model_id=unique_model(primary)), usage
 
 
 def historical_usage(output: Path) -> tuple[dict | None, int | None]:

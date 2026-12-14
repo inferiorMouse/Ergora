@@ -37,6 +37,14 @@ READ = {"read": ["definitions", "workspace"], "write": [], "shell": False, "netw
 LIMITS = {"depth": 8, "instances": 128, "concurrency": 4, "material_bytes": 262144}
 
 
+def _tool_text(result) -> str:
+    from mcp.types import TextContent
+
+    block = result.content[0]
+    assert isinstance(block, TextContent)
+    return block.text
+
+
 @pytest.fixture
 def scoped(tmp_path, request):
     if sys.platform != "linux" or importlib.util.find_spec("mcp") is None:
@@ -428,7 +436,7 @@ def test_antigravity_task_mcp_leaf_reads_frozen_attachments_under_landlock(
             inventory_root=owner, manifest_digest=chosen["digest"])
         prepared = workflows.inspect_input(source, material=True)
         decoy = manifest / "manifest.json"
-    expected_tools = ["grep", "list", "query", "read"] if shared else ["list", "read"]
+    expected_tools = ["grep", "list", "outline", "query", "read"] if shared else ["list", "read"]
     # Include the source interpreter in the platform runtime grants for the child.
     build = landlock.build_policy
     def with_interpreter(mode, *, extra_readonly_paths, **options):
@@ -2060,7 +2068,8 @@ def test_frozen_repository_pages_search_limits_and_tampering(scoped, mounted_res
         cursor = page["next_cursor"]
     assert hits == [("repo/app", 65535), ("repo/app", 65541), *(("repo/notes", i * 5) for i in range(150))]
     assert len(view.grep("match")["hits"]) == 100
-    for invalid in ({"max_hits": 101}, {"max_scan_bytes": (8 << 20) + 1}, {"cursor": -1}):
+    cases: tuple[dict, ...] = ({"max_hits": 101}, {"max_scan_bytes": (8 << 20) + 1}, {"cursor": -1})
+    for invalid in cases:
         with pytest.raises(ValueError):
             view.grep("match", **invalid)
     view.close()
@@ -2144,7 +2153,7 @@ def test_audit_limit_retains_capacity_and_close(tmp_path):
     with path.open("ab", buffering=0) as stream:
         writer = task_mcp._AuditWriter(stream, "a" * 64)
         writer.record(event="started")
-        writer.record(method="tools/list", success=True, tools=["grep", "list", "read"])
+        writer.record(method="tools/list", success=True, tools=["grep", "list", "outline", "read"])
         with pytest.raises(ValueError, match="capacity"):
             while True:
                 writer.record(method="tools/call", tool="grep", success=True)
@@ -2155,16 +2164,16 @@ def test_audit_limit_retains_capacity_and_close(tmp_path):
     assert len(raw) <= MAX_AUDIT_BYTES
     events = parse_audit_events(raw, "Task calls")
     assert [event["event"] for event in events[-2:]] == ["audit_capacity", "closed"]
-    assert task_mcp.native_receipt(raw, path, "a" * 64, expected_tools=["grep", "list", "read"])["audit_capacity_reached"]
+    assert task_mcp.native_receipt(raw, path, "a" * 64, expected_tools=["grep", "list", "outline", "read"])["audit_capacity_reached"]
 
 
 def test_grep_audit_capacity_closes_stdio(scoped, mounted_resources, source_task_mcp, tmp_path):
-    from mcp.client.session import (
+    from mcp_types import (
         CLIENT_CAPABILITIES_META_KEY,
         CLIENT_INFO_META_KEY,
-        MODERN_PROTOCOL_VERSIONS,
         PROTOCOL_VERSION_META_KEY,
     )
+    from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 
     _, prepared, _ = scoped
     repo, _ = mounted_resources
@@ -2180,7 +2189,7 @@ def test_grep_audit_capacity_closes_stdio(scoped, mounted_resources, source_task
         assert child.stdin is not None and child.stdout is not None
         try:
             for ordinal in range(16):
-                params = {"_meta": {PROTOCOL_VERSION_META_KEY: MODERN_PROTOCOL_VERSIONS[-1],
+                params: dict = {"_meta": {PROTOCOL_VERSION_META_KEY: MODERN_PROTOCOL_VERSIONS[-1],
                           CLIENT_INFO_META_KEY: {"name": "reader", "version": "1"}, CLIENT_CAPABILITIES_META_KEY: {}}}
                 if ordinal:
                     params.update(name="grep", arguments={"literal": "MATCH", "max_hits": 1})
@@ -2242,7 +2251,7 @@ def test_native_adapters_select_exact_frozen_operations(scoped, mounted_resource
     repo, grants = mounted_resources
     scope = task_mcp.freeze(prepared, "b" * 32, tmp_path / "tools.json",
                             external_artifacts=grants if external else None, repo_view=repo if repository else None)
-    expected = sorted(["list", "read"] + (["grep"] if repository else []) + (["query"] if external else []))
+    expected = sorted(["list", "read"] + (["grep", "outline"] if repository else []) + (["query"] if external else []))
     cwd, protocol = tmp_path / "empty", tmp_path / "protocol"
     cwd.mkdir()
     protocol.mkdir()
@@ -2257,7 +2266,7 @@ def test_native_adapters_select_exact_frozen_operations(scoped, mounted_resource
     deepseek, _ = for_binding({"tool": "deepseek-harness", "python": sys.executable}).command(invocation)
     sdk = json.loads(Path(deepseek[-1]).read_bytes())
     assert sdk["task_tools"] == expected and sdk["task_mcp"] == launch
-    for tool in ("list", "read", "query", "grep"):
+    for tool in ("list", "read", "query", "grep", "outline"):
         events = [{"type": "tool/call", "data": {"name": "mcp__ergora_task__" + tool, "callId": "call-1"}},
                   {"type": "tool/result", "data": {"message": {"toolCallId": "call-1"}}}]
         if tool in expected:
@@ -2355,7 +2364,7 @@ def test_scoped_run_and_owner_readback_over_stdio(scoped, mounted_resources, tmp
         ):
             await session.initialize()
             listed_tools = {t.name: t for t in (await session.list_tools()).tools}
-            assert sorted(listed_tools) == ["grep", "list", "query", "read"]
+            assert sorted(listed_tools) == ["grep", "list", "outline", "query", "read"]
             grep_desc = (listed_tools["grep"].description or "").lower()
             assert "line" in grep_desc and "preview" in grep_desc
 
@@ -2398,7 +2407,7 @@ def test_scoped_run_and_owner_readback_over_stdio(scoped, mounted_resources, tmp
     leaf = next(item for item in original["composition"]["instances"] if item["path"] == instance)
     inventory = observer_input._resources(state, observed, leaf, run["id"], "task-mcp")
     assert verified["coverage"]["attachments"].keys() <= inventory.keys()
-    assert verified["native"]["tools"] == ["grep", "list", "query", "read"]
+    assert verified["native"]["tools"] == ["grep", "list", "outline", "query", "read"]
     assert verified["cleanup"]["audit_sha256"] == verified["native"]["receipt_sha256"]
     assert verified["coverage"]["attachments"] and verified["cleanup"]["state"] == "closed"
     audit = Path(verified["native"]["receipt"])
@@ -2494,14 +2503,14 @@ def test_autopilot_owner_retains_spilled_context_and_pinned_tree(scoped, mounted
             ClientSession(reader, writer) as session,
         ):
             await session.initialize()
-            assert sorted(item.name for item in (await session.list_tools()).tools) == ["grep", "list", "query", "read"]
+            assert sorted(item.name for item in (await session.list_tools()).tools) == ["grep", "list", "outline", "query", "read"]
             listing = await session.call_tool("list", {})
-            for entry in json.loads(listing.content[0].text)["files"]:
+            for entry in json.loads(_tool_text(listing))["files"]:
                 if entry.get("sources") and not entry["inlined_in_prompt"]:
                     assert not (await session.call_tool("read", {"path": entry["uri"]})).is_error
             for uri, offset, expected in ((spilled["uri"], 65536, "end"), ("repo/notes", 0, "match" * 150)):
                 result = await session.call_tool("read", {"path": uri, "offset": offset})
-                assert json.loads(result.content[0].text)["content"] == expected
+                assert json.loads(_tool_text(result))["content"] == expected
 
     def invoke(binding, role, prompt, cwd, output, timeout, schema, *, task_mcp, **kwargs):
         assert 5300 < timeout <= 5400 and str(state.root) not in prompt
@@ -2714,13 +2723,13 @@ def test_oversized_review_packet_spills_to_sealed_artifact_handle_readable_and_q
             await session.initialize()
             tool_names = sorted(item.name for item in (await session.list_tools()).tools)
             assert tool_names == ["list", "query", "read"]
-            listing = json.loads((await session.call_tool("list", {})).content[0].text)["files"]
+            listing = json.loads(_tool_text(await session.call_tool("list", {})))["files"]
             for entry in listing:
                 if entry.get("sources") and not entry["inlined_in_prompt"]:
                     assert not (await session.call_tool("read", {"path": entry["uri"]})).is_error
             ev_entry = next(entry for entry in listing if entry["uri"] == "evidence/0000")
             assert ev_entry["size"] == diff_item["size"]
-            head_page = json.loads((await session.call_tool("read", {"path": "evidence/0000", "offset": 0, "max_bytes": 512})).content[0].text)
+            head_page = json.loads(_tool_text(await session.call_tool("read", {"path": "evidence/0000", "offset": 0, "max_bytes": 512})))
             assert "large_module.py" in head_page["content"] and head_page["next_offset"] == 512
             q_res = await session.call_tool(
                 "query",
@@ -2731,7 +2740,7 @@ def test_oversized_review_packet_spills_to_sealed_artifact_handle_readable_and_q
                 },
             )
             assert not q_res.is_error, q_res.content
-            q_payload = json.loads(q_res.content[0].text)
+            q_payload = json.loads(_tool_text(q_res))
             assert q_payload["receipt"]["artifact_sha256"] == diff_item["handle"]["sha256"]
             assert any("DEEP_SENTINEL_BUG_MARKER_2026" in str(m) for m in q_payload["result"]["matches"])
 
@@ -2839,7 +2848,7 @@ def test_task_mcp_spills_oversized_upstream_leaf_responses_and_verifies_cold(
             await session.initialize()
             tool_names = sorted(item.name for item in (await session.list_tools()).tools)
             assert tool_names == ["list", "query", "read"]
-            listing = json.loads((await session.call_tool("list", {"path": "upstream"})).content[0].text)["files"]
+            listing = json.loads(_tool_text(await session.call_tool("list", {"path": "upstream"})))["files"]
             assert len(listing) >= 1
             uris = [entry["uri"] for entry in listing]
             observed_synth["uris"] = uris
@@ -2847,7 +2856,7 @@ def test_task_mcp_spills_oversized_upstream_leaf_responses_and_verifies_cold(
             for entry in listing:
                 uri = entry["uri"]
                 assert uri.startswith("upstream/run-") and uri.endswith(".md")
-                page = json.loads((await session.call_tool("read", {"path": uri, "offset": 0, "max_bytes": 512})).content[0].text)
+                page = json.loads(_tool_text(await session.call_tool("read", {"path": uri, "offset": 0, "max_bytes": 512})))
                 assert page["content"] and page["next_offset"] == 512
                 q_res = await session.call_tool(
                     "query",
@@ -2858,7 +2867,7 @@ def test_task_mcp_spills_oversized_upstream_leaf_responses_and_verifies_cold(
                     },
                 )
                 assert not q_res.is_error, q_res.content
-                q_payload = json.loads(q_res.content[0].text)
+                q_payload = json.loads(_tool_text(q_res))
                 assert q_payload["receipt"]["artifact_sha256"] == entry["sha256"]
                 if any("SENTINEL_ALPHA_KERNEL_OPT" in str(m) for m in q_payload["result"]["matches"]):
                     found_alpha = True
@@ -3036,7 +3045,7 @@ def test_text_only_and_manifest_overflow_fail_closed_without_spilling(scoped, tm
         ref = {"instance": path, "run_id": run_id, "input_digest": "a" * 64, "result_sha256": "b" * 64}
         doc = {"summary": "s", "artifacts": {"response": text}}
         leaf_doc: dict = {"path": path, "role": "planner", **({"capability": capability} if capability else {})}
-        orig = _agent_receipts.VerifiedLeafReceipt(run_id, "a" * 64, "b" * 64, doc, None)
+        orig = _agent_receipts.VerifiedLeafReceipt(ref, doc, {}, b"", 1)
         inline = _dispatch.render_original_upstream(ref, doc, "planner")
         return _dispatch._UpstreamEntry(leaf_doc, run_id, inline, ref, orig, text, len(text.encode("utf-8")))
 
@@ -3139,7 +3148,7 @@ def test_bounded_task_mcp_responses_stay_within_ceiling(scoped, tmp_path: Path):
         "run_id": "c" * 32,
         "input_digest": "d" * 64,
         "instance": "root/review",
-        "tools": ["grep", "list", "query", "read"],
+        "tools": ["grep", "list", "outline", "query", "read"],
         "max_response_bytes": limit,
         "repo_view": repo_view,
         "external_artifacts": external,
@@ -3443,7 +3452,7 @@ def test_antigravity_native_read_delivery_crosscheck_and_historical_receipt_pres
             ):
                 await session.initialize()
                 await session.list_tools()
-                listing = json.loads((await session.call_tool("list", {})).content[0].text)["files"]
+                listing = json.loads(_tool_text(await session.call_tool("list", {})))["files"]
                 for entry in listing:
                     if entry["inlined_in_prompt"]:
                         continue
@@ -3451,7 +3460,7 @@ def test_antigravity_native_read_delivery_crosscheck_and_historical_receipt_pres
                     while offset is not None:
                         res = await session.call_tool("read", {"path": entry["uri"], "offset": offset})
                         assert not res.is_error
-                        raw_text = res.content[0].text
+                        raw_text = _tool_text(res)
                         read_texts.append(raw_text)
                         offset = json.loads(raw_text)["next_offset"]
             return read_texts
@@ -3553,14 +3562,8 @@ def test_operator_evidence_selector_resolution_audit_and_fail_closed(
 ):
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
-    from mcp.types import TextContent
 
     from ergora.evidence.mcp_cleanup import parse_audit_events
-
-    def text_of(result) -> str:
-        block = result.content[0]
-        assert isinstance(block, TextContent)
-        return block.text
 
     state, direct, _ = scoped
     request = direct["request"]
@@ -3594,7 +3597,7 @@ def test_operator_evidence_selector_resolution_audit_and_fail_closed(
             await session.initialize()
             await session.list_tools()
 
-            ev_list = json.loads((await session.call_tool("list", {"path": "operator-evidence"})).content[0].text)["files"]
+            ev_list = json.loads(_tool_text(await session.call_tool("list", {"path": "operator-evidence"})))["files"]
             assert [entry["selector"] for entry in ev_list] == [
                 "operator-evidence/0001", "operator-evidence/0002", "operator-evidence/0003",
             ]
@@ -3605,31 +3608,31 @@ def test_operator_evidence_selector_resolution_audit_and_fail_closed(
                 selector, canonical_uri, digest, raw = expected_canonical[ordinal]
                 res = await session.call_tool("read", {"path": selector})
                 assert not res.is_error, res.content
-                text = res.content[0].text
+                text = _tool_text(res)
                 page = json.loads(text)
                 assert page["uri"] == canonical_uri and page["sha256"] == digest
                 assert page["content"].encode("utf-8") == raw
                 read_outputs.append(text)
 
             # Read remaining non-inlined skill attachments so verify_task_mcp_receipt checks complete coverage.
-            for entry in json.loads((await session.call_tool("list", {})).content[0].text)["files"]:
+            for entry in json.loads(_tool_text(await session.call_tool("list", {})))["files"]:
                 if entry["inlined_in_prompt"] or entry["uri"].startswith("operator-evidence/"):
                     continue
                 res = await session.call_tool("read", {"path": entry["uri"]})
                 assert not res.is_error
-                read_outputs.append(res.content[0].text)
+                read_outputs.append(_tool_text(res))
 
             # Unknown ordinal and mistyped 65-hex URI fail closed; fuzzy hint suggests canonical URI + selector only.
             bad_ordinal = await session.call_tool("read", {"path": "operator-evidence/0099"})
             assert bad_ordinal.is_error
-            assert "Unknown task resource" in bad_ordinal.content[0].text
-            assert "first notes" not in bad_ordinal.content[0].text and "second notes" not in bad_ordinal.content[0].text
+            assert "Unknown task resource" in _tool_text(bad_ordinal)
+            assert "first notes" not in _tool_text(bad_ordinal) and "second notes" not in _tool_text(bad_ordinal)
 
             _, canonical_2, _, _ = expected_canonical[2]
             mistyped_65_hex = canonical_2.replace(".txt", "a.txt")
             bad_hash = await session.call_tool("read", {"path": mistyped_65_hex})
             assert bad_hash.is_error
-            err_text = bad_hash.content[0].text
+            err_text = _tool_text(bad_hash)
             assert "Unknown task resource" in err_text
             assert f"Closest available URI: {canonical_2} (selector: operator-evidence/0002)" in err_text
             assert "second notes body" not in err_text
@@ -3638,7 +3641,7 @@ def test_operator_evidence_selector_resolution_audit_and_fail_closed(
             _, canonical_1, _, _ = expected_canonical[1]
             bad_short = await session.call_tool("read", {"path": "operator-evidence/001"})
             assert bad_short.is_error
-            short_err = bad_short.content[0].text
+            short_err = _tool_text(bad_short)
             assert "Unknown task resource" in short_err
             assert f"Closest available URI: {canonical_1} (selector: operator-evidence/0001)" in short_err
             assert "first notes body" not in short_err
@@ -4017,7 +4020,7 @@ def test_task_mcp_receipt_verification_rejects_malformed_run_binding(
         ):
             await session.initialize()
             await session.list_tools()
-            for entry in json.loads((await session.call_tool("list", {})).content[0].text)["files"]:
+            for entry in json.loads(_tool_text(await session.call_tool("list", {})))["files"]:
                 if not entry["inlined_in_prompt"]:
                     assert not (await session.call_tool("read", {"path": entry["uri"]})).is_error
 
@@ -4108,7 +4111,7 @@ def _seal_repo_view(tmp_path: Path, name: str, payloads: dict[str, bytes], *, ma
         "run_id": "d" * 32,
         "input_digest": "e" * 64,
         "instance": "root/review",
-        "tools": ["grep", "list", "read"],
+        "tools": ["grep", "list", "outline", "read"],
         "max_response_bytes": max_response_bytes,
         "repo_view": repo_view,
         "files": {},
@@ -4472,7 +4475,8 @@ def test_read_line_native_paging_snapping_and_edge_cases(tmp_path: Path):
     view = task_mcp.ResourceView(scope_doc)
 
     # 1. Empty file: total_lines=0, eof=True; start_line=1 allowed, start_line=2 rejected.
-    for call_kwargs in ({}, {"start_line": 1}, {"start_line": 1, "end_line": 5}, {"offset": 0}):
+    empty_cases: tuple[dict, ...] = ({}, {"start_line": 1}, {"start_line": 1, "end_line": 5}, {"offset": 0})
+    for call_kwargs in empty_cases:
         empty_page = view.read("repo/empty.txt", **call_kwargs)
         assert empty_page["content"] == ""
         assert empty_page["encoding"] == "utf-8"
@@ -4504,7 +4508,7 @@ def test_read_line_native_paging_snapping_and_edge_cases(tmp_path: Path):
             view.read(uri, start_line=total + 1)
 
     # 3. Validation errors: bool, <=0, end_line < start_line, combining start_line/end_line with offset.
-    for bad_kwargs in (
+    invalid_ranges: tuple[dict, ...] = (
         {"start_line": 0},
         {"start_line": -3},
         {"start_line": True},
@@ -4513,7 +4517,8 @@ def test_read_line_native_paging_snapping_and_edge_cases(tmp_path: Path):
         {"start_line": 2, "end_line": 1},
         {"start_line": 1, "offset": 0},
         {"end_line": 1, "offset": 0},
-    ):
+    )
+    for bad_kwargs in invalid_ranges:
         with pytest.raises(ValueError):
             view.read("repo/lf_trailing.txt", **bad_kwargs)
 
@@ -4674,14 +4679,8 @@ def test_required_resource_line_paging_unread_ranges_and_full_coverage_over_stdi
 ):
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
-    from mcp.types import TextContent
 
     from ergora.evidence.mcp_cleanup import parse_audit_events
-
-    def text_of(result) -> str:
-        block = result.content[0]
-        assert isinstance(block, TextContent)
-        return block.text
 
     state, direct, _ = scoped
     request = direct["request"]
@@ -4769,7 +4768,7 @@ def test_required_resource_line_paging_unread_ranges_and_full_coverage_over_stdi
                 }
                 res = await session.call_tool("read", args)
                 assert not res.is_error, res.content
-                raw_text = text_of(res)
+                raw_text = _tool_text(res)
                 read_texts.append(raw_text)
                 page = json.loads(raw_text)
                 assert task_mcp._serialized_response_bytes(page) <= 9_216
@@ -4783,14 +4782,14 @@ def test_required_resource_line_paging_unread_ranges_and_full_coverage_over_stdi
             assert page_count >= 3 and bytes(rebuilt_multi) == ev_multiline
 
             # Verify empty required evidence fails verify_reads BEFORE reading, then passes AFTER reading.
-            for entry in json.loads(text_of(await session.call_tool("list", {})))["files"]:
+            for entry in json.loads(_tool_text(await session.call_tool("list", {})))["files"]:
                 if entry["inlined_in_prompt"] or entry["uri"].startswith("operator-evidence/"):
                     continue
                 offset: int | None = 0
                 while offset is not None:
                     res = await session.call_tool("read", {"path": entry["uri"], "offset": offset})
                     assert not res.is_error
-                    raw_text = text_of(res)
+                    raw_text = _tool_text(res)
                     read_texts.append(raw_text)
                     offset = json.loads(raw_text)["next_offset"]
 
@@ -4799,7 +4798,7 @@ def test_required_resource_line_paging_unread_ranges_and_full_coverage_over_stdi
             w_res = await session.call_tool("read", {"path": "operator-evidence/0003"})
             assert not w_res.is_error
             while True:
-                raw_text = text_of(w_res)
+                raw_text = _tool_text(w_res)
                 read_texts.append(raw_text)
                 w_page = json.loads(raw_text)
                 assert task_mcp._serialized_response_bytes(w_page) <= 9_216
@@ -4820,7 +4819,7 @@ def test_required_resource_line_paging_unread_ranges_and_full_coverage_over_stdi
             # Now read empty operator-evidence/0002 -> unread_ranges=[], total_lines=0, eof=True.
             e_res = await session.call_tool("read", {"path": "operator-evidence/0002"})
             assert not e_res.is_error
-            e_text = text_of(e_res)
+            e_text = _tool_text(e_res)
             read_texts.append(e_text)
             e_page = json.loads(e_text)
             assert (e_page["total_lines"], e_page["eof"], e_page["unread_ranges"]) == (0, True, [])
@@ -4855,18 +4854,13 @@ def test_grep_scoped_path_filtering_pagination_and_security_over_stdio(
 ):
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
-    from mcp.types import TextContent
 
     from ergora.evidence.mcp_cleanup import parse_audit_events
-
-    def text_of(result) -> str:
-        block = result.content[0]
-        assert isinstance(block, TextContent)
-        return block.text
 
     limit = 4_096
     payloads = {
         "README.md": b"intro TOKEN top\n",
+        "nav.py": b"# header\ndef f():\n    return 1\npass\n",
         "src/a.py": "".join(f"a_line_{i:03d} TOKEN value\n" for i in range(1, 45)).encode("utf-8"),
         "src/sub/b.py": b"sub-1\nsub-2 TOKEN nested\n",
         "src_extra/c.py": b"sibling TOKEN must not match repo/src\n",
@@ -4928,7 +4922,7 @@ def test_grep_scoped_path_filtering_pagination_and_security_over_stdio(
         "C:/secret",
         "repo/../src",
         "repo//src",
-        "repo/src/",
+        "repo/src//",
         "repo\x00src",
         "repo/.git/config",
         "definitions",
@@ -4962,13 +4956,18 @@ def test_grep_scoped_path_filtering_pagination_and_security_over_stdio(
             await session.initialize()
             tools = {t.name: t for t in (await session.list_tools()).tools}
             assert "path" in tools["grep"].input_schema["properties"]
+            assert "symbol" in tools["read"].input_schema["properties"]
+            outline = await session.call_tool("outline", {"path": "repo/nav.py"})
+            assert not outline.is_error and json.loads(_tool_text(outline))["symbols"][0]["name"] == "f"
+            selected = await session.call_tool("read", {"path": "repo/nav.py", "symbol": "f"})
+            assert not selected.is_error and json.loads(_tool_text(selected))["content"] == "def f():\n    return 1\n"
 
             res_scoped = await session.call_tool("grep", {"literal": "TOKEN", "path": "repo/src/sub"})
             assert not res_scoped.is_error
-            assert json.loads(text_of(res_scoped))["hits"] == file_hits
+            assert json.loads(_tool_text(res_scoped))["hits"] == file_hits
 
             res_empty = await session.call_tool("grep", {"literal": "TOKEN", "path": ""})
-            assert not res_empty.is_error and json.loads(text_of(res_empty))["hits"]
+            assert not res_empty.is_error and json.loads(_tool_text(res_empty))["hits"]
 
             res_bad = await session.call_tool("grep", {"literal": "TOKEN", "path": "../escape"})
             assert res_bad.is_error
@@ -4978,6 +4977,11 @@ def test_grep_scoped_path_filtering_pagination_and_security_over_stdio(
 
     audit_raw = audit_path.read_bytes()
     events = parse_audit_events(audit_raw, "Scoped grep audit")
+    outline_event, = [e for e in events if e.get("tool") == "outline"]
+    assert "read" not in outline_event
+    symbol_event, = [e for e in events if e.get("tool") == "read"]
+    assert symbol_event["read"]["offset"] == 9 and symbol_event["read"]["bytes"] == len(b"def f():\n    return 1\n")
+    assert task_mcp.verify_reads(scope_doc, audit_raw)["attachments"] == {}
     grep_ops = [e["operation"] for e in events if e.get("tool") == "grep"]
     assert [(op["success"], op["uri"]) for op in grep_ops] == [
         (True, "repo/src/sub"),
@@ -5220,7 +5224,7 @@ def test_git_objects_repo_view_lifts_4096_file_limit_with_compact_scope_and_fast
         assert hits[0]["uri"] == target_uri
         assert hits[0]["line"] == 2
         assert "NEEDLE_AT_END" in hits[0]["preview"]
-        assert view._git_store is not None
+        assert isinstance(view._git_store, task_mcp._GitObjectStore)
         store = view._git_store
     assert store._proc_box[0] is None
 
@@ -5361,13 +5365,13 @@ def test_git_objects_stdio_audit_receipts_pass_verify_native_and_verify_reads(sc
                 assert not read_res.is_error
                 grep_res = await session.call_tool("grep", {"literal": "match"})
                 assert not grep_res.is_error
-                for entry in json.loads((await session.call_tool("list", {})).content[0].text)["files"]:
+                for entry in json.loads(_tool_text(await session.call_tool("list", {})))["files"]:
                     if not entry.get("inlined_in_prompt") and entry.get("sources"):
                         offset = 0
                         while offset is not None:
                             r = await session.call_tool("read", {"path": entry["uri"], "offset": offset})
                             assert not r.is_error
-                            offset = json.loads(r.content[0].text)["next_offset"]
+                            offset = json.loads(_tool_text(r))["next_offset"]
 
     asyncio.run(exercise())
     raw = task_mcp.read_audit(audit_path)
@@ -5635,7 +5639,7 @@ def test_git_objects_rejects_worktree_overlap_corrupt_blob_pruned_member_and_for
     target_obj = Path(desc["git_dir"]) / "objects" / target_oid[:2] / target_oid[2:]
     target_obj.chmod(0o644)
     target_obj.unlink()
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="authorized|authorization"):
         task_mcp.verify_repo_materialization(desc, check_git=True)
 
 
@@ -6269,20 +6273,21 @@ def test_git_objects_inventory_integrity_and_edge_hardening(scoped, tmp_path, mo
     # 6. Concurrent LRU eviction during grep preview/line-index never causes an extra physical fetch.
     grep_scope = task_mcp.freeze(prepared, "f" * 32, tmp_path / "evict-grep.scope.json", repo_view=desc)
     with task_mcp.ResourceView.load(Path(grep_scope["path"]), grep_scope["sha256"]) as evict_view:
-        assert evict_view._git_store is not None
+        evict_store = evict_view._git_store
+        assert evict_store is not None
         real_preview = task_mcp._grep_preview_parts
 
         def evicting_preview(ctx, hit_offset, needle_len):
-            with evict_view._git_store._lock:
-                evict_view._git_store._cache.clear()
-                evict_view._git_store._cache_bytes = 0
+            with evict_store._lock:
+                evict_store._cache.clear()
+                evict_store._cache_bytes = 0
             return real_preview(ctx, hit_offset, needle_len)
 
         with monkeypatch.context() as mp:
             mp.setattr(task_mcp, "_grep_preview_parts", evicting_preview)
             page = evict_view.grep("ALPHA_CONTENT", path="repo/a.txt", max_scan_bytes=65_536)
         assert [h["uri"] for h in page["hits"]] == ["repo/a.txt"]
-        assert evict_view._git_store.bytes_read == len(b"ALPHA_CONTENT\n")
+        assert evict_store.bytes_read == len(b"ALPHA_CONTENT\n")
 
     # 7. _git_recorded_worktrees enforces bounded config stdout limit.
     wt_repo = tmp_path / "wt-cap-repo"
@@ -6681,13 +6686,13 @@ def test_git_objects_inventory_integrity_and_edge_hardening(scoped, tmp_path, mo
                     real_to_fetch = to_view._git_store._fetch_verified_blob
                     calls = [0]
 
-                    def timeout_on_second(*args, **kwargs):
+                    def remote_timeout_on_second(*args, **kwargs):
                         calls[0] += 1
                         if calls[0] == 2:
                             raise TimeoutError("timed out in recv")
                         return real_to_fetch(*args, **kwargs)
 
-                    mp.setattr(to_view._git_store, "_fetch_verified_blob", timeout_on_second)
+                    mp.setattr(to_view._git_store, "_fetch_verified_blob", remote_timeout_on_second)
                     pg_to = to_view.grep("ALPHA_CONTENT", cursor=0)
                     assert [h["uri"] for h in pg_to["hits"]] == ["repo/a.txt"]
                     assert pg_to["next_cursor"] is not None and pg_to["next_cursor"] > 0
@@ -6894,7 +6899,12 @@ def test_git_objects_inventory_integrity_and_edge_hardening(scoped, tmp_path, mo
         store_tree_chk.close()
 
     # Windows/Job close failure on success path is not suppressed by bounded Git runners or _ManagedGitWorker.
-    class FailingCloseJob:
+    from ergora.runtime.windows_job import Job
+
+    class FailingCloseJob(Job):
+        def __init__(self):
+            pass
+
         def terminate(self) -> None:
             pass
 
@@ -7302,3 +7312,88 @@ def test_global_next_required_hints_bounded_9216_unread_final_byte_and_repo_dele
     with pytest.raises(task_mcp.IncompleteResourceCoverageError) as exc_trunc:
         task_mcp.verify_reads(scope_doc, audit_complete_server, delivered_output_digests=delivered_empty)
     assert len(exc_trunc.value.missing) == 3
+
+
+def test_structural_navigation_preserves_exact_bytes_scope_and_cache(tmp_path, monkeypatch):
+    source = (
+        "raise RuntimeError('must not execute')\r\n"
+        "class First:\r\n"
+        "    @decorator\r\n"
+        "    async def run(self):\r\n"
+        "        def nested():\r\n"
+        "            return 'π'\r\n"
+        "        return nested()\r\n"
+        "class Second:\r\n"
+        "    def run(self): pass\r\n"
+    ).encode()
+    files = {"src/a.py": source, "src/same.py": source, "bad.py": b"def incomplete(:\n",
+             "big.py": b"x" * (task_mcp._MAX_OUTLINE_BYTES + 1), "binary": b"\0def hidden(): pass",
+             "dup.py": b"def f(): pass\ndef f(): pass\n"}
+    document = _seal_repo_view(tmp_path, "nav", files, max_response_bytes=4096)
+    view = task_mcp.ResourceView(document)
+    path = "repo/src/a.py"
+    outline = view.outline(path)
+    assert outline["parser"] == "python" and outline["next_offset"] is None
+    assert [row["name"] for row in outline["symbols"]] == [
+        "First", "First.run", "First.run.nested", "Second", "Second.run",
+    ]
+    assert view._read_spans == {}
+    historical = {**document, "tools": ["grep", "list", "read"]}
+    with task_mcp.ResourceView(historical) as replay:
+        assert replay.read(path, start_line=3, end_line=7) == view.read(path, symbol="First.run")
+        with pytest.raises(ValueError, match="current grant"):
+            task_mcp._build_server(replay)
+    with monkeypatch.context() as patch:
+        patch.setattr(task_mcp, "_declarations", lambda *_: pytest.fail("same content parsed again"))
+        outline["symbols"][0]["name"] = "forged"
+        assert view.outline("repo/src/same.py")["symbols"][0]["name"] == "First"
+        assert view.read(path, symbol="First.run") == view.read(path, start_line=3, end_line=7)
+        assert view.read(path, symbol="nested") == view.read(path, start_line=5, end_line=6)
+        assert view.read(path, symbol="First.run.nested", max_bytes=12) == view.read(
+            path, start_line=5, end_line=6, max_bytes=12)
+    for expr in ({"offset": 0}, {"start_line": 1}, {"end_line": 7}):
+        with pytest.raises(ValueError, match="Cannot combine"):
+            view.read(path, symbol="First", **expr)
+    for uri, name in [(path, "run"), ("repo/dup.py", "f")]:
+        with pytest.raises(ValueError, match="Ambiguous"):
+            view.read(uri, symbol=name)
+    for name in ("", "First..run", "First.run()", "missing"):
+        with pytest.raises(ValueError):
+            view.read(path, symbol=name)
+    for uri in ("repo/excluded.py", "repo/../a.py", "src/a.py", "operator-evidence/0001", "repo/big.py", "repo/binary"):
+        with pytest.raises(ValueError):
+            view.outline(uri)
+        with pytest.raises(ValueError):
+            view.read(uri, symbol="run")
+    assert view.outline("repo/bad.py")["parser"] == "lexical"
+    assert view.read("repo/bad.py", symbol="incomplete")["content"] == "def incomplete(:\n"
+    assert view.list("repo/src/") == view.list("repo/src")
+    assert view.grep("run", path="repo/src/") == view.grep("run", path="repo/src")
+    with pytest.raises(ValueError, match=r"read\(path="):
+        view.list(path)
+    for bad in ("/", "//", "/repo/", "repo//", "repo//src/", "repo/../src/"):
+        with pytest.raises(ValueError):
+            view.list(bad)
+        with pytest.raises(ValueError):
+            view.grep("run", path=bad)
+
+
+def test_outline_pages_and_compact_list_are_bounded_and_lossless(tmp_path):
+    many = b"".join(f"def fn_{i}(): pass\n".encode() for i in range(task_mcp._MAX_SYMBOLS))
+    files = {f"src/code{i}.py": many for i in range(6)}
+    files["too_many.py"] = many + b"def fn_0(): pass\n"
+    view = task_mcp.ResourceView(_seal_repo_view(tmp_path, "pages", files, max_response_bytes=4096))
+    page = view.list("repo/src")
+    expanded = view.list("repo/src", compact=False)
+    assert task_mcp._serialized_response_bytes(page) < task_mcp._serialized_response_bytes(expanded)
+    assert [{**row, "kind": page["kind"], "commit": page["commit"]} for row in page["files"]] == expanded["files"]
+    names = []
+    cursor = 0
+    while cursor is not None:
+        result = view.outline("repo/src/code0.py", cursor)
+        assert task_mcp._serialized_response_bytes(result) <= 4096
+        names.extend(row["name"] for row in result["symbols"])
+        cursor = result["next_offset"]
+    assert names == [f"fn_{i}" for i in range(task_mcp._MAX_SYMBOLS)]
+    with pytest.raises(ValueError, match="count"):
+        view.read("repo/too_many.py", symbol="fn_0")

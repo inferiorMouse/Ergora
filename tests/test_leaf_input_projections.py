@@ -2804,7 +2804,7 @@ def test_projection_source_identity_commit_stripping_and_owner_recovery(
     _checkpoints.apply_node_decision(
         _dispatch.ExecContext(state=state, run_dir=state.root / "autopilot" / "runs" / rev_run["run_id"]),
         rev_run,
-        _checkpoints.DecisionRequest(action="revise", note="Re-run with new check", carryover_blockers=None),
+        _checkpoints.DecisionRequest(action="revise", note="Re-run with new check", carryover_blockers=()),
     )
     assert rev_run["round"] == 2 and rev_run["host_check_receipts"] == []
 
@@ -3858,7 +3858,7 @@ def test_owner_recovery_factual_boundary_and_quoted_feedback_heading(
     monkeypatch.setattr(_dispatch, "_pending_budget_ticket", lambda _r, _l, _a, payload: payload)
     # Valid reservation with no real feedback passes even though Task Instructions quotes Feedback & Revision Notes:.
     recovered = _dispatch._pending_input_ticket(ctx, run_state, rev_leaf, attempt, opening_run=opening_run)
-    assert recovered[0] == valid_task.content
+    assert isinstance(recovered, tuple) and recovered[0] == valid_task.content
 
     # Smuggled prose between opening and an otherwise valid permitted tail is rejected at the byte boundary.
     with_note_run = {

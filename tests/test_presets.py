@@ -27,14 +27,14 @@ _SPECIALIST_PRESET = 'training-optimization'
 _PRESET_BUNDLE_DIGESTS = {
     _SPECIALIST_PRESET: '6d726c45183bba0526b90fd5fa9acf3d48311c3a3d7ff5de8806e729d001c82f',
     'engineering-review': '9d54f920c8f7526b4a603f5f409e20804fc5bc576d2cba57d523e0ca3d885527',
-    'training-flow-map': '4b369d476a1115f5b8907f49f397039e72537c434f250a3f2cfdf432e7e1ca67',
+    'training-flow-map': 'c6afec989dc24759960bf4e9d31742c02665593c98b63642e1354d8cb4ef082f',
     'evidence-report': '1cf391dcfd0a22a56f1fadf9bcb924bb932c0952dc2d22272c6be3cb55ebf694',
     'optimization-report': 'a7a0c2dc172fbc74149ffc509a99da9f5090e0a3d2c37c8cb8bbd761f0b6424f',
-    'template-forge': '8057dce1429faf80542fc552834c3e7b1402eb4890abd07c375b07cb6be60699',
-    'training-optimization-loop': '9eb5f85d14980e1673cc4a765c387a9dd528f2fdf4f20bca5c00afc4468905c9',
-    'training-optimization-fork': 'f6d857d7961c5d495784ee94f407ab4b9952f8a9b172c0cd8e603bbb400e4578',
-    'dev-loop': '0725ca263eef0bf0240ad5b28bd2b1abeeb8485bfb34b87b691c63a5ad4e558b',
-    'troubleshoot-loop': '7f4f90dfe3644dfe6614bea7357a9da44d4b7332c4eaa2c68690d94dc7f6f8f2',
+    'template-forge': '555e8c53e18296a3ac5b8bc50b58e0451c15674ff0ddea288373fb6c60b86fe3',
+    'training-optimization-loop': 'ef547ce050b4dedfac0bf420298beae0aeca84e05680998f79613e6d301410b4',
+    'training-optimization-fork': 'eca17d8453e4eac8ec36bf042c9fdbaedd750ad6177be198082b0e5482ead4bd',
+    'dev-loop': 'da14fb4775a6e54b3cd27fbd9154a2325096675e9090ced601258fd1743a659f',
+    'troubleshoot-loop': '93887abde32f893aa330981e9647d0bb9b792bf731e4f4ecfc1f63046cb331f3',
 }
 _HISTORICAL_COVERAGE_SHA256 = '47d15f6f3c2f9b0d86700e2b202121bc00e907d556d2308cf2b5a5b14a73d502'
 _HISTORICAL_ROOTS = {
@@ -184,8 +184,8 @@ def test_sync_shared_skill_advances_the_closure_and_preserves_released_installs(
         'root/propose': 'blind_problem_brief',
         'root/review': 'reviewer_factual_manifest',
     }
-    assert old_fork['root']['version'] == '1.0.6'
-    assert new_fork['root']['version'] == '1.0.7'
+    assert old_fork['root']['version'] == '1.0.7'
+    assert new_fork['root']['version'] == '1.0.8'
     assert workflows.preset_leaf_projections_for_root(old_fork['root']) is None
     assert workflows.preset_leaf_projections_for_root(
         old_fork['root'], include_historical=True,
@@ -198,7 +198,7 @@ def test_sync_shared_skill_advances_the_closure_and_preserves_released_installs(
         'root': old_fork['root'],
         'leaf_projections_sha256': canonical_sha256(expected_fork_projections),
     }
-    assert len(fork_hist['bindings']) == 7
+    assert len(fork_hist['bindings']) == 8
     assert fork_hist['bodies'] == {canonical_sha256(expected_fork_projections): expected_fork_projections}
 
 
@@ -256,7 +256,7 @@ def test_preset_listing_and_installation_are_offline_cli_operations(tmp_path, ca
     listed = json.loads(capsys.readouterr().out)
     assert listed == workflows.presets()
     available = sorted(path.name for path in (_PRESETS_ROOT / "skills").iterdir() if (path / "SKILL.md").is_file())
-    assert len(available) == 8 and all(item["available_shared_skills"] == available for item in listed)
+    assert len(available) == 9 and all(item["available_shared_skills"] == available for item in listed)
     assert not home.exists()
     assert main([*command, 'install-preset', _SPECIALIST_PRESET]) == 0
     assert json.loads(capsys.readouterr().out)['runtime'] == 'proposal-leaves'
@@ -311,6 +311,11 @@ def test_installed_flow_map_response_example_validates_with_original_task_identi
     parsed = flow_map.validate_flow_map_payload(original, {"artifacts": {"response": response}},
                                                 expected_task_sha256=digest, producer_task_sha256=digest, producer=root)
     assert parsed["map"] == "<Markdown map>"
+    assert "standalone Markdown" in prompt and "commit SHA" in prompt and "omit missing-digest warnings" in prompt
+    for incomplete in ({"repo_view": {"commit": "c" * 40}}, {**original, "baseline": {}}, {**original, "source": {}}):
+        with pytest.raises(flow_map.FlowMapBlocked):
+            flow_map.validate_flow_map_payload(incomplete, {"artifacts": {"response": response}},
+                                                expected_task_sha256=digest, producer_task_sha256=digest, producer=root)
 
 
 def test_report_authors_materialize_the_same_shared_skill(tmp_path):
@@ -475,7 +480,7 @@ def template_forge(tmp_path):
 def test_template_forge_freezes_one_root_method_and_stage2_workspace_loop(template_forge):
     state, recipe, manifest = template_forge
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', _FORGE_ROOT, '2.0.3')
+    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', _FORGE_ROOT, '2.0.4')
     assert workflows.presets_by_id()['template-forge']['revise_from'] == 'root/author-and-pack'
     assert recipe['workflows'] == [root]
     shared = _PRESETS_ROOT / 'skills' / _FORGE_ROOT
@@ -524,11 +529,12 @@ def test_template_forge_freezes_one_root_method_and_stage2_workspace_loop(templa
     assert audit['permissions'] == ro_perms
     assert bundle['definition']['limits']['material_bytes'] == 262144
     for leaf, agent_id, expected_ver in (
-        (author, 'ergora-template-author', '2.0.2'),
+        (author, 'ergora-template-author', '2.0.3'),
         (audit, 'ergora-template-stress-auditor', '2.0.1'),
     ):
         assert (leaf['ref']['id'], leaf['ref']['version']) == (agent_id, expected_ver)
-        method, = (r for r in leaf['resources'] if r['kind'] == 'skill')
+        method, = (r for r in leaf['resources'] if r['id'] == 'ergora-template-forge-skill')
+        assert ('ergora-workspace-navigation' in leaf['prompt']) is (leaf is author)
         origin, = method['sources']
         assert origin['instance'] == 'root' and origin['definition'] == root
         assert leaf['material_bytes'] == len(leaf['prompt'].encode()) <= 12_000
@@ -599,7 +605,7 @@ def test_template_forge_rejects_auditor_bound_to_author_digest(tmp_path, preset_
     catalog_file.write_bytes(json.dumps(catalog).encode())
     with pytest.raises(ValueError, match='Definition reference digest mismatch: ergora-template-stress-auditor'):
         workflows.install_preset(state, 'template-forge')
-    assert workflows.library(state.root).lookup(_FORGE_ROOT, '2.0.3') is None
+    assert workflows.library(state.root).lookup(_FORGE_ROOT, '2.0.4') is None
 
 
 @pytest.mark.parametrize('target', ['instructions.md', _FORGE_METHOD])
@@ -617,7 +623,7 @@ def test_template_forge_observer_changes_only_selected_root_text(template_forge,
     )
     checked = workflows.inspect_manifest(Path(candidate['path']), material=True)
     ref = checked['manifest']['root']
-    assert ref['version'] == '2.0.4' and ref['digest'] != root['digest']
+    assert ref['version'] == '2.0.5' and ref['digest'] != root['digest']
     revised = workflows.library(scratch).get(ref['id'], ref['version'])
     assert revised['files'].keys() == original['files'].keys()
     assert {f for f in revised['files'] if revised['files'][f] != original['files'][f]} == {target, 'workflow.json'}
@@ -1096,7 +1102,7 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
     state = State(tmp_path / 'state')
     recipe = workflows.install_preset(state, 'dev-loop')
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-dev-loop', '1.0.6')
+    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-dev-loop', '1.0.7')
     assert workflows.presets_by_id()['dev-loop']['revise_from'] == 'root/develop'
     assert recipe['workflows'] == [root]
 
@@ -1128,7 +1134,7 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
     expected_astra_exec_min = {'tool': 'codex', 'model': 'gpt-6.3-astra', 'reasoning_effort': 'high'}
     expected_astra_exec = {**expected_astra_exec_min, 'sandbox': 'current-container'}
     for leaf, agent_id, expected_ver, expected_req, expected_min in (
-        (develop, 'ergora-dev-implementer', '1.0.3', expected_astra_exec, expected_astra_exec_min),
+        (develop, 'ergora-dev-implementer', '1.0.4', expected_astra_exec, expected_astra_exec_min),
         (review, 'ergora-dev-reviewer', '1.0.5', expected_gemini, expected_gemini),
     ):
         assert (leaf['ref']['id'], leaf['ref']['version']) == (agent_id, expected_ver)
@@ -1139,7 +1145,7 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
     # Single rule ownership: ergora-dev-refactor attaches ONLY to develop; review keeps one verdict schema.
     dev_skills = {r['id']: r for r in develop['resources'] if r['kind'] == 'skill'}
     rev_skills = {r['id']: r for r in review['resources'] if r['kind'] == 'skill'}
-    assert set(dev_skills) == {'ergora-dev-refactor-skill', 'ergora-dev-implementer-skill'}
+    assert set(dev_skills) == {'ergora-dev-refactor-skill', 'ergora-dev-implementer-skill', 'ergora-workspace-navigation-skill'}
     assert dev_skills['ergora-dev-refactor-skill']['text'] == (shared_refactor / 'SKILL.md').read_text(encoding='utf-8')
     assert set(rev_skills) == {'ergora-dev-reviewer-skill'}
     assert 'ergora-design-rfc-review' not in review['prompt']
@@ -1354,7 +1360,7 @@ def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(t
     assert workflows.install_preset(state, 'training-optimization-fork') == recipe
     root = recipe['root']
     assert (recipe['runtime'], root['id'], root['version']) == (
-        'optimization-loop', 'ergora-training-optimization-fork', '1.0.6',
+        'optimization-loop', 'ergora-training-optimization-fork', '1.0.7',
     )
     assert recipe['workflows'] == [root]
 
@@ -1400,6 +1406,8 @@ def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(t
     assert propose['backend_request'] == propose['invocation_minimum'] == expected_gemini
     assert calibrate['backend_request'] == expected_astra_exec
     assert calibrate['invocation_minimum'] == expected_astra_exec_min
+    for actor in (propose, calibrate, review):
+        assert ('ergora-workspace-navigation' in actor['prompt']) is (actor is calibrate)
     assert review['backend_request'] == review['invocation_minimum'] == expected_gemini
     assert propose['permissions'] == {'read': ['definitions'], 'write': [], 'shell': False, 'network': []}
     assert calibrate['permissions'] == {
@@ -1579,7 +1587,7 @@ def test_troubleshoot_loop_freezes_three_leaf_diagnose_develop_review_and_auto_r
     recipe = workflows.install_preset(state, 'troubleshoot-loop')
     assert workflows.install_preset(state, 'troubleshoot-loop') == recipe
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-troubleshoot-loop', '1.0.2')
+    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-troubleshoot-loop', '1.0.3')
     assert workflows.presets_by_id()['troubleshoot-loop']['revise_from'] == 'root/develop'
     assert recipe['workflows'] == [root]
 

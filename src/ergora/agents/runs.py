@@ -1236,9 +1236,15 @@ def _observe_telemetry(run: dict, storage: Path, run_id: str) -> dict | None:
         # Offline readback uses the registered decoder without constructing a live binding.
         adapter = agent_backends._BACKENDS[components.COMPONENTS[source]["implementation"]]
         current, metrics = adapter.decode_telemetry(storage / run_id, receipt["termination_reason"], stamp, source=source)
-        if agent_sources.encode(asdict(current)) != raw:
+        decoded = asdict(current)
+        if current.observed_model_id is None and receipt.get("observed_model_id") == metrics.primary_model_id:
+            # A sealed provider record may have reported just the primary field
+            # before conflicts were detected. Verify it against the same native bytes.
+            decoded["observed_model_id"] = metrics.primary_model_id
+        if agent_sources.encode(decoded) != raw:
             raise agent_sources.ArtifactIdentityError("Provider telemetry differs from the original attempt or source")
-        observation = {"available": current.evidence_state == "observed", **receipt}
+        observation = {"available": current.evidence_state == "observed", **receipt,
+                       "observed_model_id": current.observed_model_id}
         if observation["available"]:
             try:
                 observation["normalized_tokens"] = metrics.normalized_tokens()

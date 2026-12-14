@@ -1,5 +1,6 @@
 """Per-call MCP projection of fixed declared resources; no workspace or host-path tools."""
 
+import ast
 import asyncio
 import base64
 import hashlib
@@ -739,13 +740,19 @@ def materialize_sealed_repo_view(
 
 
 def scope_tools(external_artifacts: dict | None, repo_view: dict | None) -> list[str]:
-    return sorted([*TOOLS, *(["query"] if external_artifacts else []), *(["grep"] if repo_view is not None else [])])
+    return sorted([*TOOLS, *(["query"] if external_artifacts else []), *(["grep", "outline"] if repo_view is not None else [])])
 
 
 class ScopeMounts(TypedDict, total=False):
     external_artifacts: dict | None
     repo_view: dict | None
     max_response_bytes: int | None
+
+
+class ReadOptions(TypedDict, total=False):
+    start_line: int | None
+    end_line: int | None
+    symbol: str | None
 
 
 class GrepOptions(TypedDict, total=False):
@@ -1364,6 +1371,62 @@ def _external_resources(document: dict) -> dict[str, _ExternalArtifact]:
     return resources
 
 
+_MAX_OUTLINE_BYTES = 256 * 1024
+_MAX_SYMBOLS = 512
+_MAX_SYMBOL_LENGTH = 256
+_LEXICAL_DECLARATION = re.compile(
+    r"^[ \t]*(?:export[ \t]+)?(?:async[ \t]+)?(def|class|function|fn|struct|interface|func)[ \t]+([^\W\d]\w*)"
+)
+
+
+def _directory_path(path: str) -> str:
+    if isinstance(path, str) and path.endswith("/") and path != "/" and not path.endswith("//"):
+        return path[:-1]
+    return path
+
+
+def _python_declarations(tree: ast.Module):
+    pending: list[tuple[ast.AST, str]] = [(tree, "")]
+    while pending:
+        node, prefix = pending.pop()
+        if isinstance(node, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
+            name = prefix + node.name
+            if len(name) > _MAX_SYMBOL_LENGTH:
+                raise ValueError("Qualified symbol name exceeds outline limit")
+            start = min((item.lineno for item in node.decorator_list), default=node.lineno)
+            yield {"name": name, "kind": "class" if isinstance(node, ast.ClassDef) else "function",
+                   "start_line": start, "end_line": node.end_lineno}
+            prefix = name + "."
+        pending.extend((child, prefix) for child in ast.iter_child_nodes(node))
+
+
+def _lexical_declarations(text: str):
+    # Match the source reader's CR/LF semantics. A lexical match proves only one line.
+    for number, line in enumerate(re.split(r"\r\n?|\n", text), 1):
+        if match := _LEXICAL_DECLARATION.match(line):
+            if len(match[2]) > _MAX_SYMBOL_LENGTH:
+                raise ValueError("Symbol name exceeds outline limit")
+            yield {"name": match[2], "kind": match[1], "start_line": number, "end_line": number}
+
+
+def _declarations(raw: bytes, python: bool) -> tuple[str, list[dict]]:
+    if b"\0" in raw:
+        raise ValueError("Outline requires a text file")
+    text = raw.decode("utf-8-sig")
+    tree = None
+    if python:
+        with suppress(SyntaxError, ValueError, RecursionError):
+            tree = ast.parse(text)
+    nodes = _python_declarations(tree) if tree is not None else _lexical_declarations(text)
+    symbols = []
+    for row in nodes:
+        if len(symbols) >= _MAX_SYMBOLS:
+            raise ValueError("Symbol count exceeds outline limit. Use grep and line ranges.")
+        symbols.append(row)
+    symbols.sort(key=lambda row: row["start_line"])
+    return ("python" if tree is not None else "lexical"), symbols
+
+
 def _select_grep_uris(repo_files: dict[str, dict], path: str) -> list[str]:
     if not isinstance(path, str) or len(path) > 1100:
         raise ValueError("Expected a valid repository path")
@@ -1459,6 +1522,7 @@ class ResourceView:
             uri for uri, details in document["files"].items() if not is_inlined_in_prompt(uri, details)
         )
         self._read_spans: dict[str, list[tuple[int, int]]] = {}
+        self._symbol_indexes: dict[tuple[str, bool], tuple[str, list[dict]]] = {}
         self._line_indexes: dict[str, _LineIndex] = {}
         try:
             if "repo_view" in document:
@@ -1611,27 +1675,79 @@ class ResourceView:
             entry["selector"] = selector
         return entry
 
-    def list(self, path: str = "", offset: int = 0, max_entries: int = 100) -> dict:
+    def _symbols(self, path: str) -> tuple[str, list[dict]]:
+        if not isinstance(path, str) or path not in self.repo_files:
+            raise ValueError("Structural navigation requires an authorized frozen repo/ file")
+        resource = self._repo_resource(path)
+        if resource.size > _MAX_OUTLINE_BYTES:
+            raise ValueError("File exceeds outline limit. Use grep and line ranges.")
+        python = path.endswith((".py", ".pyi"))
+        identity = self.repo_files[path]
+        key = (identity.get("git_object") or identity["sha256"], python)
+        if key not in self._symbol_indexes:
+            index = _declarations(resource.read(0, resource.size), python)
+            if len(self._symbol_indexes) >= 32:
+                del self._symbol_indexes[next(iter(self._symbol_indexes))]
+            self._symbol_indexes[key] = index
+        return self._symbol_indexes[key]
+
+    def outline(self, path: str, offset: int = 0) -> dict:
+        """Page qualified declarations without delivering any source bytes."""
+        parser, rows = self._symbols(path)
+        contracts.validate(offset, {"type": "integer", "minimum": 0, "maximum": len(rows)}, "Outline offset")
+
+        def page(count: int) -> dict:
+            end = offset + count
+            return {"uri": path, "parser": parser, "symbols": [row.copy() for row in rows[offset:end]],
+                    "next_offset": end if end < len(rows) else None}
+
+        count = _max_fitting(len(rows) - offset, lambda n: _serialized_response_bytes(page(n)) <= self.max_response_bytes)
+        if (not count and offset < len(rows)) or _serialized_response_bytes(page(count)) > self.max_response_bytes:
+            raise ValueError("Outline metadata exceeds response limit")
+        return page(count)
+
+    def _symbol_range(self, path: str, symbol: str) -> tuple[int, int]:
+        if not isinstance(symbol, str) or not 0 < len(symbol) <= _MAX_SYMBOL_LENGTH or not all(
+            part.isidentifier() for part in symbol.split(".")
+        ):
+            raise ValueError("Expected a qualified symbol name")
+        _, rows = self._symbols(path)
+        matches = [row for row in rows if row["name"] == symbol or row["name"].rsplit(".", 1)[-1] == symbol]
+        if not matches:
+            raise ValueError("Unknown symbol. Call outline(path) to inspect declarations.")
+        if len(matches) != 1:
+            raise ValueError("Ambiguous symbol. Use a unique qualified name or explicit line range.")
+        return matches[0]["start_line"], matches[0]["end_line"]
+
+    def list(self, path: str = "", offset: int = 0, max_entries: int = 100, compact: bool = True) -> dict:
+        path = _directory_path(path)
         if path:
             definition_bundles.relative_path(path, "Task MCP")
         contracts.validate(offset, {"type": "integer", "minimum": 0}, "List offset")
         contracts.validate(max_entries, {"type": "integer", "minimum": 1, "maximum": 100}, "List page size")
         names = [name for name in sorted(self.contents.keys() | self.external.keys()) if not path or name.startswith(path + "/")]
         if path and not names and not (path == "repo" and "repo_view" in self.document):
+            if path in self.contents or path in self.external:
+                raise ValueError(f"File supplied to list. Call read(path={path!r}) instead.")
             raise ValueError("Unknown task resource directory")
         if offset > len(names):
             raise ValueError("List offset exceeds the selected directory")
+        def page(entries: list[dict], next_offset: int | None) -> dict:
+            if compact and len(entries) > 1 and all(row["uri"] in self.repo_files for row in entries):
+                rows = [{k: v for k, v in row.items() if k not in ("kind", "commit")} for row in entries]
+                return {"files": rows, "next_offset": next_offset, "kind": "repo_file", "commit": entries[0]["commit"]}
+            return {"files": entries, "next_offset": next_offset}
+
         selected: list[dict] = []
         for name in names[offset:offset + max_entries]:
             entry = self._list_entry(name)
             candidate_next = offset + len(selected) + 1 if offset + len(selected) + 1 < len(names) else None
-            if _serialized_response_bytes({"files": [*selected, entry], "next_offset": candidate_next}) > self.max_response_bytes:
+            if _serialized_response_bytes(page([*selected, entry], candidate_next)) > self.max_response_bytes:
                 if not selected:
                     raise ValueError("Task resource metadata exceeds the list page limit")
                 break
             selected.append(entry)
-        return {"files": selected,
-                "next_offset": offset + len(selected) if offset + len(selected) < len(names) else None}
+        return page(selected, offset + len(selected) if offset + len(selected) < len(names) else None)
 
     def _block_reader(
         self,
@@ -1721,15 +1837,18 @@ class ResourceView:
             "offset": next_off,
         }
 
-    def read(
-        self,
-        path: str,
-        offset: int | None = None,
-        max_bytes: int | None = None,
-        *,
-        start_line: int | None = None,
-        end_line: int | None = None,
-    ) -> dict:
+    def read(self, path: str, offset: int | None = None, max_bytes: int | None = None, **options: Unpack[ReadOptions]) -> dict:
+        if unknown := options.keys() - ReadOptions.__annotations__.keys():
+            raise TypeError(f"Unknown read options: {sorted(unknown)}")
+        start_line, end_line = options.get("start_line"), options.get("end_line")
+        if (symbol := options.get("symbol")) is not None:
+            if offset is not None or start_line is not None or end_line is not None:
+                raise ValueError("Cannot combine symbol with offset, start_line or end_line")
+            start_line, end_line = self._symbol_range(path, symbol)
+        return self._read_range(path, offset, max_bytes, start_line, end_line)
+
+    def _read_range(self, path: str, offset: int | None, max_bytes: int | None,
+                    start_line: int | None, end_line: int | None) -> dict:
         canonical = self._resolve_read_uri(path)
         line_mode = start_line is not None or end_line is not None
         if line_mode and offset is not None:
@@ -1823,7 +1942,7 @@ class ResourceView:
         needle = literal.encode("utf-8")
         if not 1 <= len(needle) <= 1024 or type(ignore_case) is not bool:
             raise ValueError("Expected a literal of 1–1024 bytes and a boolean case option")
-        selected_uris = _select_grep_uris(self.repo_files, path)
+        selected_uris = _select_grep_uris(self.repo_files, _directory_path(path))
         contracts.validate(max_scan_bytes, {"type": "integer", "minimum": len(needle), "maximum": _SCAN_BYTES}, "Scan bytes")
         contracts.validate(max_hits, {"type": "integer", "minimum": 1, "maximum": 100}, "Hit count")
         total = sum(self.repo_files[uri]["size"] for uri in selected_uris)
@@ -2049,7 +2168,7 @@ def launch(scope: dict, audit: Path) -> dict:
 _LIST_TOOL_DESCRIPTION = (
     "List this call's read-only resources. Entries with inlined_in_prompt=true are already in the prompt. "
     "Additional resources include Skill attachments, frozen operator evidence, and spilled upstream outputs. "
-    "Paginate with next_offset."
+    "Paginate with next_offset. Repo pages may share top-level kind and commit. Pass compact=false for per-file fields."
 )
 _READ_TOOL_DESCRIPTION = (
     "Read a scoped resource by virtual URI or exact operator-evidence selector "
@@ -2077,6 +2196,20 @@ def _read_tool_description(max_response_bytes: int) -> str:
 
 
 @dataclass(kw_only=True)
+class _ReadArguments:
+    path: str
+    start_line: int | None = None
+    end_line: int | None = None
+    offset: int | None = None
+    max_bytes: int | None = None
+
+
+@dataclass(kw_only=True)
+class _RepoReadArguments(_ReadArguments):
+    symbol: str | None = None
+
+
+@dataclass(kw_only=True)
 class _GrepArguments:
     """Flat input schema advertised to MCP clients."""
     literal: str
@@ -2100,43 +2233,49 @@ class _QueryArguments:
     timeout_seconds: float = 10
 
 
+def _client_errors(fn):
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    @wraps(fn)
+    def call(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+    return call
+
+
 def _build_server(view: ResourceView, observe=None):
     from mcp.server import MCPServer
-    from mcp.server.mcpserver.exceptions import ToolError
     from mcp.types import ToolAnnotations
 
     middleware = [observe] if observe is not None else []
     server = MCPServer("ergora-task", version="1", middleware=middleware, log_level="ERROR")
     annotations = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)  # pyright: ignore[reportCallIssue]
 
-    def client_errors(fn):
-        @wraps(fn)
-        def call(*args, **kwargs):
-            try:
-                return fn(*args, **kwargs)
-            except ValueError as exc:
-                raise ToolError(str(exc)) from exc
-        return call
+    has_repo = "repo_view" in view.document
+    if view.document["tools"] != scope_tools(view.external, view.document.get("repo_view")):
+        raise ValueError("Task MCP tool inventory differs from the current grant")
 
-    def read_resource(
-        path: str,
-        start_line: int | None = None,
-        end_line: int | None = None,
-        offset: int | None = None,
-        max_bytes: int | None = None,
-    ) -> dict:
-        return view.read(path, offset=offset, max_bytes=max_bytes, start_line=start_line, end_line=end_line)
+    @wraps(_RepoReadArguments if has_repo else _ReadArguments)
+    def read_resource(**arguments):
+        return view.read(**arguments)
 
-    server.add_tool(client_errors(view.list), name="list", description=_LIST_TOOL_DESCRIPTION, annotations=annotations)
-    server.add_tool(client_errors(read_resource), name="read", description=_read_tool_description(view.max_response_bytes),
-                    annotations=annotations)
+    description = _read_tool_description(view.max_response_bytes)
+    if has_repo:
+        description += " For repo/ files use symbol from outline instead of offset or line selectors."
+    server.add_tool(_client_errors(view.list), name="list", description=_LIST_TOOL_DESCRIPTION, annotations=annotations)
+    server.add_tool(_client_errors(read_resource), name="read", description=description, annotations=annotations, structured_output=False)
+    if has_repo:
+        server.add_tool(_client_errors(view.outline), name="outline", annotations=annotations,
+                        description="Page frozen repo/ declarations with qualified names and line spans. "
+                                    "Lexical results cover one line. Continue with offset=next_offset. No delivery credit.")
 
-    if "repo_view" in view.document:
         @wraps(_GrepArguments)
         def grep_resource(**arguments):
             return view.grep(**arguments)
 
-        server.add_tool(client_errors(grep_resource), name="grep", annotations=annotations, structured_output=False,
+        server.add_tool(_client_errors(grep_resource), name="grep", annotations=annotations, structured_output=False,
                         description="Search a UTF-8 literal in pinned repository files. Optional path restricts search to "
                                     "a repo file or directory prefix (e.g. 'repo/src' or 'repo/src/app.py'); omit or pass '' "
                                     "for all repo/ files. Optional ASCII case folding. Resume the same search with "
@@ -2151,7 +2290,7 @@ def _build_server(view: ResourceView, observe=None):
                 arguments.pop("max_rows", None)
             return view.query(**arguments)
 
-        server.add_tool(client_errors(query_resource), name="query", annotations=annotations, structured_output=False,
+        server.add_tool(_client_errors(query_resource), name="query", annotations=annotations, structured_output=False,
                         description="Run bounded read-only SQL or a structured line filter on a declared external artifact.")
 
     return server
@@ -2378,6 +2517,17 @@ def _probe_error_detail(error: BaseException) -> str:
     return detail
 
 
+def _verify_tool_inventory(tools, expected: list[str]) -> list[str]:
+    names = sorted(tool.name for tool in tools)
+    if names != expected:
+        raise ValueError("Invalid Task MCP tool inventory")
+    if "outline" in names:
+        schemas = {tool.name: tool.input_schema["properties"] for tool in tools}
+        if "symbol" not in schemas["read"] or "path" not in schemas["outline"]:
+            raise ValueError("Task MCP structural read schema is incomplete")
+    return names
+
+
 async def _probe_resources(session, names: list[str]) -> None:
     from mcp.types import TextContent
 
@@ -2423,9 +2573,7 @@ async def probe(configuration: dict, stderr: Path, *, stop_requested=None, remai
                         await session.initialize()
                         stage = "tools/list"
                         tools = await session.list_tools()
-                        names = sorted(tool.name for tool in tools.tools)
-                        if names != expected_tools:
-                            raise ValueError("Invalid Task MCP tool inventory")
+                        names = _verify_tool_inventory(tools.tools, expected_tools)
                         stage = "tools/call"
                         await _probe_resources(session, names)
                         stage = "close"
@@ -2628,11 +2776,30 @@ class _GitAuditVerifier:
             self._objects = objects
         if self._store is None:
             raise RuntimeError("Git audit store is not initialized")
+        if event["tool"] == "outline":
+            if event["operation"]["uri"].removeprefix("repo/") not in self._objects:
+                raise ValueError("Outline differs from its fixed scope")
+            return
         _validate_git_object_repo_read(self._store, self._objects, event)
 
     def close(self) -> None:
         if self._store is not None:
             self._store.close()
+
+
+def _verified_repo_operation(event: dict, verifier: _GitAuditVerifier | None, repo_files: dict) -> bool:
+    outline = event.get("tool") == "outline"
+    read = event.get("read")
+    if not outline and not (isinstance(read, dict) and read.get("kind") == "repo_file"):
+        return False
+    if verifier is not None:
+        verifier.validate(event)
+    elif outline:
+        if event["operation"]["uri"] not in repo_files:
+            raise ValueError("Outline differs from its fixed scope")
+    else:
+        _validated_read_range(repo_files, event)
+    return True
 
 
 def _scoped_reads(scope: dict, events: list[dict]):
@@ -2651,12 +2818,9 @@ def _scoped_reads(scope: dict, events: list[dict]):
                     raise ValueError("Operation audit differs from its fixed scope")
             if event.get("success") is not True or _external_delivery(event, scope.get("external_artifacts", {})):
                 continue
-            if isinstance(event.get("read"), dict) and event["read"].get("kind") == "repo_file":
-                if git_verifier is not None:
-                    git_verifier.validate(event)
-                else:
-                    _validated_read_range(repo_files, event)
-            elif (delivered := _validated_read_range(scope["files"], event)) is not None:
+            if _verified_repo_operation(event, git_verifier, repo_files):
+                continue
+            if (delivered := _validated_read_range(scope["files"], event)) is not None:
                 op = event.get("operation")
                 yield delivered[0], delivered[1], op.get("output_sha256") if isinstance(op, dict) else None
     finally:

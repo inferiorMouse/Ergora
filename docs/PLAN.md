@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+Frozen repository grants now support [outlines and symbol reads](delivery/bundled-presets.md#read-only-admission). Workspace writers receive a pinned navigation Skill.
+
 [Execution diagnostics](delivery/graph-execution.md#execution-diagnostics) distinguish host prerequisites from Job controls and report normalized provider tokens alongside original attempt evidence.
 
 Engineering review now freezes the verification scope, records unverified external PR-description test/CI prose in `limitations` under `static-only`, specifies canonical `findings[].file` paths, and reports exact duplicate findings once with every source. [Review evidence and dispatch order](delivery/bundled-presets.md#engineering-review)

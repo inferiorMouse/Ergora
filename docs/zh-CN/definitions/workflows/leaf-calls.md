@@ -81,7 +81,7 @@ ergora workflow check-input my-project ./prepared-review --mode task-mcp --backe
 
 该命令与 `run-input` 共用当前准入逻辑。结果中的 `policy.permission_ceilings` 列出从所供授权经根到叶的完整结构权限链，`requested_permissions` 为叶请求，`context.resources` 保留全部祖先与自身资源来源。读取路径表示权限上限，列出 workspace 不会自动提供项目文件工具。完整内联材料与固定附件的支持分别展示，`text-only` 不会宣称附件可读。
 
-`policy.capabilities` 将支持级别分为 `enforced`（可信 CLI 或任务 URI 服务实现的机制）、`advisory`（无强制保证的请求/提示）和 `unsupported`（无对应能力）。Codex 实际发送只读请求但不宣称宿主机隔离；Claude 禁用原生工具但不额外请求操作系统沙箱。任务 MCP 为冻结材料提供 `list` 和 `read`，挂载外部制品时增加 `query`，挂载仓库视图时增加 `grep`。原生回执核对实际挂载的完整工具清单。实时工作区访问、写入、shell、工具网络 origin 与外部 MCP 仍不支持。基础设施推理 HTTP、stdio 进程及日志/状态写入依然存在。
+`policy.capabilities` 将支持级别分为 `enforced`（可信 CLI 或任务 URI 服务实现的机制）、`advisory`（无强制保证的请求/提示）和 `unsupported`（无对应能力）。Codex 实际发送只读请求但不宣称宿主机隔离；Claude 禁用原生工具但不额外请求操作系统沙箱。任务 MCP 为冻结材料提供 `list` 和 `read`，挂载外部制品时增加 `query`，挂载仓库视图时增加 `grep` 和 `outline`。原生回执核对实际挂载的完整工具清单。实时工作区访问、写入、shell、工具网络 origin 与外部 MCP 仍不支持。基础设施推理 HTTP、stdio 进程及日志/状态写入依然存在。
 
 这是一份实现合同与当前准入报告，不启动服务或模型、不创建运行，也不检查 CLI 版本或认证。对 Codex 调用，`check-input` 准入报告附带 `inference_routing`，记录本次是否显式传入 `--codex-config` 或默认受 `--ignore-user-config` 约束，展示经脱敏的 provider/传输元数据（不含密钥值），并在省略 `--codex-config` 时仅做只读预检提示宿主 Codex 配置中的 `model_provider` 而绝不暗中加载。`run-input` 原回执记录配置来源、是否检测到宿主配置以及是否忽略该配置。本机配置路径、provider URL 和凭据状态不写入回执。使用 Codex 的 `--codex-config` 时，检查与运行共用推理字段解析与校验；不可读文件、无效 TOML、非法 provider 表、非法凭据环境变量名或无法编码字段会在创建运行前被拒绝。它不验证 provider 接受度、模型可用性或容量；Claude 忽略该 Codex 专用参数。`task-mcp` 仅检查 Linux 与顶层 SDK 存在性，实际 SDK 兼容性与连接在运行期预检。检查通过不构成正式批准，`formal_execution_authorized` 保持 false。实际执行会重新执行准入并保存同结构 `policy`，不会将先前检查当作授权令牌。
 
@@ -101,15 +101,17 @@ ergora workflow run-input my-project ./prepared-review --mode task-mcp --backend
 
 `list(path="",offset=0,max_entries=100)` 分页返回授权 URI（每页条目元数据最多约 64 KiB）及 `inlined_in_prompt` 布尔标记（`true` 表示已在 `prompt.txt` 原文内联的 instructions、context 与 `SKILL.md`，`false` 表示附加 Skill 附件）；`read(path,offset=0,max_bytes=65536)` 按字节分页读取。响应包含文件大小、SHA256 与 `next_offset`；可解码块使用 UTF-8，二进制块或跨编码边界切分显式使用 base64。须按 `next_offset` 读完全部内容，不能将单次工具响应当作整个目录或文件，并使单叶任务正文范围与 `reasoning_effort` 与 `--timeout` 预算相匹配。范围声明还可按后端固定序列化响应上限（`max_response_bytes`，例如 `antigravity-cli` 上为 9,216 字节并在回执核验时交叉校验原生读取输出摘要）；`read` 除规范 URI 外还接受精确的范围局部选择器（如 `operator-evidence/0001`）。
 
+若已授权冻结仓库，可用 `list(path="repo/src/")` 查看目录。同一仓库的多条文件记录共享顶层 `kind` 和 `commit`，可用 `compact=false` 逐条获取。先用 `outline(path="repo/src/app.py")` 查询声明及行号，再用 `read(path="repo/src/app.py", symbol="Worker.run")` 读取原文。名称不唯一时使用完整限定名或行范围。符号选择与显式偏移、行号互斥，可限制 `max_bytes`。大纲按 `next_offset` 翻页，词法回退只定位声明行。大纲不计入交付，读取只按实际返回字节计数。
+
 ### 核验附件完整读取
 
 当任务要求逐层完整检查时，在任务文件中显式要求：分页列出全部 URI，再将每个文件从偏移 0 读到 `next_offset:null`，涵盖所有祖先 instructions/context、每个 Skill 的 `SKILL.md` 及全部引用附件。若 UTF-8 窗口切开多字节字符而返回 base64，可在同一偏移处缩小 `max_bytes` 重读，再沿成功文本页继续推进。真正的二进制附件按完整 base64 字节处理而不执行。空目录留在完整包中但不会成为可读文件；未声明的普通附件不会自动进入任务 scope。
 
 执行成功和最终 `approve` 都不能证明附件已读全。应比对冻结输入、`task_mcp.scope` 的 URI/大小/SHA/来源，以及本次调用原生事件中的实际 `list`/`read` 回复；每个文件的成功页应连续覆盖原始字节，并保留失败或重复窗口。scope 记录的是可用材料，原生读取记录才表明模型本次实际请求了哪些字节。输入包在源库移动后仍可使用；应先核验并保留源库与完整输入包，避免误删唯一副本。
 
-MCP 配置仅为本次调用生成。Codex 仅选用该服务冻结的只读工具集（基础为 `list` 和 `read`，挂载外部制品时增加 `query`，挂载只读仓库视图时增加 `grep`），原生 MCP 资源发现/响应或交互入口可能保留；服务不注册额外 resources/templates/prompts。Claude 使用 `--bare --restricted`、空原生工具与严格显式 MCP；bare 模式仅使用受支持的 API 环境变量认证，不读取常规 OAuth 或系统钥匙串凭据。需要 OAuth 登录的用户可继续使用 `text-only`，或为此模式配置后端支持的 API 环境变量；凭据无需写入定义、scope 或对话。不同后端不会自动共享模型名或认证。
+MCP 配置仅为本次调用生成。Codex 仅选用该服务冻结的只读工具集（基础为 `list` 和 `read`，挂载外部制品时增加 `query`，挂载只读仓库视图时增加 `grep` 和 `outline`），原生 MCP 资源发现/响应或交互入口可能保留；服务不注册额外 resources/templates/prompts。Claude 使用 `--bare --restricted`、空原生工具与严格显式 MCP；bare 模式仅使用受支持的 API 环境变量认证，不读取常规 OAuth 或系统钥匙串凭据。需要 OAuth 登录的用户可继续使用 `text-only`，或为此模式配置后端支持的 API 环境变量；凭据无需写入定义、scope 或对话。不同后端不会自动共享模型名或认证。
 
-运行记录的 `task_mcp` 包含冻结 scope 身份、预检结果与本次原生连接回执。预检与原生回执分开记录；后者要求该 scope 发生实际 SDK 成功的 `tools/list` 且返回工具与冻结授权清单完全一致（基础为 `list`/`read`，仅在挂载对应授权时包含 `query` 和/或 `grep`）。旧握手与新版无握手请求分别记录实际协议与 `handshake_observed`。即使模型最终返回有效 JSON，缺少真实服务回执仍会使运行失败。scope 与回执随完整 State 备份保留，运行列表仅保留摘要；这不提供操作系统隔离，也不扩大模板或项目授权。
+运行记录的 `task_mcp` 包含冻结 scope 身份、预检结果与本次原生连接回执。预检与原生回执分开记录；后者要求该 scope 发生实际 SDK 成功的 `tools/list` 且返回工具与冻结授权清单完全一致（基础为 `list`/`read`，仅在挂载对应授权时包含 `query` 和/或 `grep` 和 `outline`）。旧握手与新版无握手请求分别记录实际协议与 `handshake_observed`。即使模型最终返回有效 JSON，缺少真实服务回执仍会使运行失败。scope 与回执随完整 State 备份保留，运行列表仅保留摘要；这不提供操作系统隔离，也不扩大模板或项目授权。
 
 执行过程还会检查本次原生后端已报告的任务 MCP 传输错误：即便模型随后重连并返回有效结果，本次运行仍记为 failed 并保留原始 stdout。未知资源或无效 URI 等服务端领域拒绝允许模型修正并继续，不等同于连接失效。此模式下 Claude 保存原始 stream-json 事件并提取最终结构化结果，普通原生/text-only 输出处理不变。该检查不提供持续心跳，无法检测无后续调用且无原生错误事件的静默断连。
 
@@ -121,7 +123,7 @@ MCP 配置仅为本次调用生成。Codex 仅选用该服务冻结的只读工�
 
 调用 `ergora.agents.mcp.freeze` 时，可通过 `external_artifacts` 将虚拟 URI 映射到 `handle`、`grant_root` 和 `block_table_dir`。已登记本地制品的两个目录均使用绝对路径。冻结范围可独立容纳 32 个外部条目及 256 KiB 的描述信息。存在外部条目时，服务会公布额外的 `query` 工具。工具调用使用返回的 URI。`list` 提供内容身份、媒体类型和索引可用状态。`read` 对每次读取的分页进行校验，每页最多 64 KiB。登记外部制品时，分块大小最多为 16 MiB。
 
-连接此显式挂载范围的 SDK 客户端可以向 `query` 提交以下参数对象。直接运行已准备叶节点的命令行授予 `list` 和 `read`。自动驾驶还可为准入的任务 MCP 叶节点挂载溢出上下文以使用 `query`，或挂载冻结的仓库视图以使用 `grep`。
+连接此显式挂载范围的 SDK 客户端可以向 `query` 提交以下参数对象。直接运行已准备叶节点的命令行授予 `list` 和 `read`。自动驾驶还可为准入的任务 MCP 叶节点挂载溢出上下文以使用 `query`，或挂载冻结的仓库视图以使用 `grep` 和 `outline`。
 
 ```json
 {"uri":"external/profile","adapter":"sqlite_ro","query":"SELECT name, duration FROM kernels WHERE duration > ? ORDER BY duration DESC","params":[10],"max_rows":5}

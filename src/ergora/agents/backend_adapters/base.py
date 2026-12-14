@@ -48,6 +48,7 @@ class ProviderMetrics(_ReportedMetrics):
     # Optional native observations are projections only. Never extend the sealed receipt.
     cache_write_tokens: object = None
     reasoning_tokens: object = None
+    primary_model_id: str | None = None
 
     def normalized_tokens(self) -> dict[str, int | None]:
         usage = self.usage

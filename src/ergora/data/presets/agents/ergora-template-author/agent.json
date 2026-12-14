@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-template-author",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "description": "Research, author, sync, test, and empirically stress-test one atomic workflow template or Skill change in a granted workspace.",
   "roles": [
     "implementer"
@@ -23,6 +23,12 @@
       "kind": "instructions",
       "path": "instructions.md",
       "sha256": "322a2ba8d223defbcf0cd3371dad6c5b4d19552280f6b8d0f286a54a74b56a23"
+    },
+    {
+      "id": "ergora-workspace-navigation-skill",
+      "kind": "skill",
+      "path": "skills/ergora-workspace-navigation",
+      "digest": "1b9643fd029de90dd803835017885e16a868fd8459f3e9e77cdd2934c6cd73e9"
     }
   ],
   "invocation_minimum": {

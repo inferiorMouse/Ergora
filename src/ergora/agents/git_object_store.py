@@ -35,6 +35,10 @@ from ergora.runtime import processes
 from ergora.runtime.windows_job import Job, SyncIoCanceller, spawn_in_process_job
 from ergora.storage.git import offline_git_command
 
+_MISSING_BLOB = (
+    "Repository materialization is missing pinned Git blobs. For a partial clone, obtain authorization to prefetch "
+    "the pinned objects or run `git archive <commit> >/dev/null` before retrying. Lazy fetch is disabled."
+)
 _PAGE_BYTES = 65_536
 _GIT_TREE_LIMIT = 64 << 20
 _GIT_LRU_MAX_BLOBS = 64
@@ -1222,6 +1226,8 @@ class _GitObjectStore(_BlobLRUMixin):
             channel.write_all((oid + "\n").encode("ascii"), effective_deadline)
             header = channel.readline(effective_deadline)
             parts = header.rstrip(b"\n").split()
+            if parts == [oid.encode("ascii"), b"missing"]:
+                raise ValueError(_MISSING_BLOB)
             if len(parts) != 3 or parts[0].decode("ascii", errors="replace") != oid or parts[1] != b"blob":
                 raise ValueError("Git blob differs from its pinned inventory")
             size = int(parts[2])
@@ -1261,6 +1267,8 @@ class _GitObjectStore(_BlobLRUMixin):
             channel.write_all((oid + "\n").encode("ascii"), effective_deadline)
             header = channel.readline(effective_deadline)
             parts = header.rstrip(b"\n").split()
+            if expected_kind == "blob" and parts == [oid.encode("ascii"), b"missing"]:
+                raise ValueError(_MISSING_BLOB)
             if len(parts) != 3 or parts[0].decode("ascii", errors="replace") != oid or parts[1].decode("ascii", errors="replace") != expected_kind:
                 raise ValueError(f"Git {expected_kind} differs from its pinned inventory")
             size = int(parts[2])
@@ -1355,8 +1363,8 @@ class _GitObjectStore(_BlobLRUMixin):
         batch_input = "".join(f"{oid}\n" for oid in unique_oids).encode("ascii")
         raw = self._run_git("cat-file", "--batch-check", input_data=batch_input, limit=max(65_536, len(unique_oids) * 128))
         lines = raw.splitlines()
-        if len(lines) != len(unique_oids):
-            raise ValueError("Repository materialization is missing pinned Git blobs")
+        if len(lines) != len(unique_oids) or any(line.endswith(b" missing") for line in lines):
+            raise ValueError(_MISSING_BLOB)
         sizes: dict[str, int] = {}
         for oid, line in zip(unique_oids, lines, strict=True):
             parts = line.split()
@@ -1417,8 +1425,8 @@ class _GitObjectStore(_BlobLRUMixin):
         limit = max(65_536, len(unique) * 128)
         raw = self._run_git("cat-file", "--batch-check", input_data=batch_input, limit=limit)
         lines = raw.splitlines()
-        if len(lines) != len(unique):
-            raise ValueError("Repository materialization is missing pinned Git blobs")
+        if len(lines) != len(unique) or any(line.endswith(b" missing") for line in lines):
+            raise ValueError(_MISSING_BLOB)
         for (oid, size), line in zip(unique, lines, strict=True):
             if line != f"{oid} blob {size}".encode("ascii"):
                 raise ValueError("Repository materialization differs from its pinned Git blobs")

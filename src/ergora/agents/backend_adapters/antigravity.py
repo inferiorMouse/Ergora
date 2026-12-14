@@ -66,7 +66,8 @@ def _allowed_tools(mode: str, task_tools: tuple[str, ...] | list[str]) -> frozen
 
 def _task_notice(tools: list[str]) -> str:
     names = ", ".join(sorted(_allowed_tools("task-mcp", tools) - {"finish"}))
-    return (f"Ergora task-mcp mode. Use only {names} for scoped read-only resources. "
+    navigation = "Use outline then read(symbol=...) for repo/ declarations. " if "outline" in tools else ""
+    return (f"Ergora task-mcp mode. Use only {names} for scoped read-only resources. {navigation}"
             "Never call the built-in list_resources or read_resource. "
             "Responses are bounded to fit CLI output limits; paginate with start_line=next_line "
             "(or next_offset / next_cursor), "

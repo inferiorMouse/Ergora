@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-template-forge",
-  "version": "2.0.3",
+  "version": "2.0.4",
   "description": "Closed-loop Stage-2 template authoring, validation, and empirical adversarial stress-testing with an independent read-only auditor.",
   "resources": [
     {
@@ -53,8 +53,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-template-author",
-        "version": "2.0.2",
-        "digest": "981d08424fa83fa9e3555fb593ad106963d2eb05094f5f13bb2da55751088628"
+        "version": "2.0.3",
+        "digest": "3143a47743624f7c4bf63a0b77017235df4142d6a96a02f4d1ec9c5f6aaccf2e"
       },
       "role": "implementer",
       "depends_on": [],

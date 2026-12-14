@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-troubleshoot-loop",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Closed-loop Stage-2 troubleshooting pairing an upfront read-only diagnostician/planner with a workspace executor and an independent host-evidence-bound read-only reviewer.",
   "resources": [
     {
@@ -76,8 +76,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-dev-implementer",
-        "version": "1.0.3",
-        "digest": "d060f6d1d6ac02806661c1bb99bdfabf7b335f5e54b4b5524179c108565f8aa2"
+        "version": "1.0.4",
+        "digest": "4a8e94ccd859ed7b2c25e7266bece09f236fc4e632b87fa052344bdbc7676290"
       },
       "role": "implementer",
       "depends_on": [

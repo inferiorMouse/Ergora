@@ -6,6 +6,8 @@
 
 ## 当前交付
 
+[执行诊断](delivery/graph-execution.md#执行诊断)按操作区分主机支持与实际控制，并按原始尝试推导令牌计数。冻结仓库支持[声明大纲与符号读取](delivery/bundled-presets.md#只读准入)。
+
 工程审查现在会冻结验证范围，在 `static-only` 下将上游 PR 说明中未附日志的外部测试/CI 描述记入 `limitations`，规范 `findings[].file` 路径，并将完全相同的问题只展示一次且列出所有来源。[审查证据与派发顺序](delivery/bundled-presets.md#工程审查)
 
 自动驾驶可按摘要为叶节点冻结项目技能。起始配置默认使用训练优化闭环，七叶只读专家预设仍可单独选择。[项目技能与优化预设](delivery/bundled-presets.md#项目技能与优化预设)

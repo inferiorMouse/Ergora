@@ -158,6 +158,10 @@ def _check_operation(event: dict) -> None:
     if op["success"]:
         if not isinstance(op["uri"], str) or type(op["offset"]) is not int or op["offset"] < 0:
             raise ValueError("Invalid task operation result location")
+        if op["tool"] == "outline":
+            if not op["commit"] or not op["uri"].startswith("repo/") or "read" in event or "receipt" in event:
+                raise ValueError("Invalid repository outline audit")
+            relative_path(op["uri"], "Repository outline")
         if op["tool"] in ("read", "query"):
             details = event.get("read" if op["tool"] == "read" else "receipt")
             if not isinstance(details, dict) or op["uri"] != details.get("uri") or op["offset"] != details.get("offset", 0):

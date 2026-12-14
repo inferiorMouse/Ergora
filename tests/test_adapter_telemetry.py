@@ -338,3 +338,32 @@ def test_inconsistent_provider_total_does_not_become_a_billed_count():
     metrics = backend.provider_metrics(raw)
     with pytest.raises(ValueError, match="exceed provider total"):
         metrics.normalized_tokens()
+
+
+@pytest.mark.parametrize(("metadata", "expected"), [
+    ({}, None), ({"model_id": "served"}, "served"), ({"model": "a", "model_id": "b"}, None),
+])
+def test_codex_observed_model_requires_unambiguous_native_metadata(metadata, expected):
+    backend = backends.for_binding({"tool": "codex", "model": "requested-only"})
+    assert backend.provider_metrics(_jsonl([{"type": "turn.completed", **metadata}])).observed_model_id == expected
+
+
+def test_historical_ambiguous_model_replays_without_claiming_an_observation(tmp_path):
+    attempt = "original"
+    output = tmp_path / attempt
+    output.mkdir()
+    protocol = tmp_path / (attempt + ".protocol")
+    protocol.mkdir()
+    raw = _jsonl([{"type": "turn.completed", "model": "first", "model_id": "other", "usage": _CODEX[1]["usage"]}])
+    (output / "stdout.txt").write_bytes(raw)
+    binding = {"tool": "codex"}
+    receipt = asdict(backends.for_binding(binding).telemetry(output, "completed", 1.0, source="codex"))
+    assert receipt["observed_model_id"] is None
+    receipt["observed_model_id"] = "first"
+    original = agent_sources.encode(receipt)
+    (protocol / "telemetry.json").write_bytes(original)
+    run = {"binding": binding, "telemetry": receipt, "telemetry_sha256": hashlib.sha256(original).hexdigest()}
+    observed = runs._observe_telemetry(run, tmp_path, attempt)
+    assert observed and observed["available"] and observed["observed_model_id"] is None
+    assert observed["normalized_tokens"]["uncached_input_tokens"] == 24
+    assert agent_sources.encode(receipt) == original
