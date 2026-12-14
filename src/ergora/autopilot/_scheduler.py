@@ -96,16 +96,8 @@ def extract_leaves(composition: dict[str, Any]) -> list[dict[str, Any]]:
     return leaves
 
 
-def _is_legacy_serial_run(run: dict[str, Any]) -> bool:
-    return (
-        run.get("dependency_graph_version") != 2
-        and "owner_clock" not in run
-        and not run["config"].get("workspace_dir")
-    )
-
-
 def _verify_frozen_leaf_dependencies(
-    manifest: dict[str, Any], run: dict[str, Any], *, complete: bool = True, check_edges: bool = True,
+    manifest: dict[str, Any], run: dict[str, Any], *, complete: bool = True,
 ) -> list[dict[str, Any]]:
     resolved = extract_leaves(manifest["composition"])
     active = {leaf["path"] for leaf in run["leaves"]}
@@ -114,12 +106,9 @@ def _verify_frozen_leaf_dependencies(
     resolved_by_path = {leaf["path"]: leaf for leaf in resolved}
     if active != resolved_by_path.keys():
         raise ValueError(f"Autopilot run {run['run_id']} leaves differ from its frozen graph")
-    if check_edges:
-        for saved in run["leaves"]:
-            if saved.get("depends_on") != resolved_by_path[saved["path"]]["depends_on"]:
-                raise ValueError(f"Autopilot leaf {saved['path']} dependencies differ from its frozen graph")
-    elif [leaf["path"] for leaf in run["leaves"]] != [leaf["path"] for leaf in resolved]:
-        raise ValueError(f"Historical Autopilot run {run['run_id']} leaf order differs from its frozen manifest")
+    for saved in run["leaves"]:
+        if saved.get("depends_on") != resolved_by_path[saved["path"]]["depends_on"]:
+            raise ValueError(f"Autopilot leaf {saved['path']} dependencies differ from its frozen graph")
     if complete and isinstance(manifest.get("path"), str):
         _store.verify_admitted_agent_membership(Path(manifest["path"]).parent, run, resolved, complete=True)
     return resolved
@@ -129,8 +118,7 @@ def verify_dispatch_leaves(
     manifest: dict[str, Any], run: dict[str, Any], selected: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """Verify frozen membership and leaf dependencies against the frozen manifest."""
-    legacy_serial = _is_legacy_serial_run(run)
-    resolved = _verify_frozen_leaf_dependencies(manifest, run, complete=True, check_edges=not legacy_serial)
+    resolved = _verify_frozen_leaf_dependencies(manifest, run, complete=True)
     if "owner_clock" not in run:
         return selected
     paths = [leaf["path"] for leaf in run["leaves"]]
@@ -1075,25 +1063,19 @@ def _finalize_window_locked(
 
 
 def _effective_max_concurrency(run: dict[str, Any]) -> int:
-    """Force serial execution on runs lacking transitive dependency closure."""
-    if run.get("dependency_graph_version") != 2:
-        return 1
     config = run.get("config")
     budget = config.get("budget") if isinstance(config, dict) else None
     if not isinstance(budget, dict):
         raise ValueError("Autopilot run config and budget must be objects")
     raw_conc = budget.get("max_concurrency")
     if type(raw_conc) is not int or raw_conc < 1:
-        return 1
+        raise ValueError("Invalid Autopilot concurrency budget")
     return raw_conc
 
 
 def _round_projection(run):
     leaves = run["leaves"]
     cursor = _checkpoints.sync_cursor(run)
-    if run.get("dependency_graph_version") != 2:
-        # Historical receipts authorized only the serial cursor, independent of any later DAG metadata.
-        leaves = [{**leaf, "depends_on": [leaves[i - 1]["path"]] if i else []} for i, leaf in enumerate(leaves)]
     completed = {leaf["path"]: {} for i, leaf in enumerate(leaves)
                  if i < cursor or run["node_states"][leaf["path"]]["status"] == "completed"}
     return kernel.RoundPlan(leaves), kernel.RoundFrame({}, _effective_max_concurrency(run), completed)
@@ -1137,9 +1119,7 @@ def _gated_batch(ctx, run, ready, *, publish_gate, active_paths=()):
         for path in active_paths
     ):
         return []
-    for node, _ in ready:
-        # The historical serial edge is scheduling metadata. Dispatch uses the original receipt and prompt.
-        leaf = originals[node["path"]]
+    for leaf, _ in ready:
         target, gate = _before_gate(run, leaf, originals)
         if gate:
             if not batch and publish_gate:
@@ -1838,7 +1818,7 @@ def _verify_retry_manifest_unlocked(ctx: ExecContext, run: dict[str, Any]) -> No
     """Verify frozen manifest, review bindings, dependencies, and timeout policies OUTSIDE .state.lock."""
     bound_leaves = _store.bind_frozen_review_requirements(ctx.run_dir, run, complete=True)
     manifest = workflow_definitions.inspect_manifest(ctx.run_dir / "manifest", material=True, include_inventory=True)
-    _verify_frozen_leaf_dependencies(manifest, run, complete=True, check_edges=not _is_legacy_serial_run(run))
+    _verify_frozen_leaf_dependencies(manifest, run, complete=True)
     for leaf in bound_leaves:
         if run["node_states"][leaf["path"]]["status"] != "completed":
             _dispatch._frozen_timeout_policy(run, leaf["path"], run_dir=ctx.run_dir, manifest=manifest)
@@ -2221,7 +2201,7 @@ def _verify_retry_batch_inputs(
         _verify_retry_target(ctx, run, leaf["path"])
     for leaf in completed:
         if _store.live_runner_outcome(ctx, run, leaf["path"]) is None:
-            _receipts.verify_leaf(ctx.state, run, leaf, require_policy=True)
+            _receipts.verify_leaf(ctx.state, run, leaf)
         _verify_completed_workspace_leaf(ctx, run, leaf)
 
 

@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+[Run receipts](delivery/graph-execution.md#run-receipts) now bind one prompt layout and structured workspace paths. Linux source checks passed 4,322 cases with 21 skips.
+
 [Review and recovery](delivery/bundled-presets.md#review-and-recovery) passed local source checks. Automatic acceptance requires verified resolution of earlier blockers. Read-only retries retain the original evidence and metering.
 
 The [integrated catalog](delivery/bundled-presets.md#catalog-integration) passed 1,248 local source tests across 14 suites, including Skill limits, review planning and workspace recovery.

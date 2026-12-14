@@ -20,6 +20,7 @@ from ergora.autopilot import (
     _agent_receipts,
     _dispatch,
     _projections,
+    _provenance,
     _scheduler,
     _store,
     _workspace,
@@ -1021,22 +1022,6 @@ def test_task_mcp_fails_closed_when_excluded_file_is_in_repo_view_or_workspace_c
     with pytest.raises(ValueError, match="Repository view exposes excluded attachment 'author_notes.md'"):
         _store.leaf_read_grants(run_dir, run, leaf)
 
-    # Also verify workspace capture path exclusion helper catches dropped/modified excluded files.
-    fake_receipt = {
-        "captured_evidence_files": [{"path": "author_notes.md"}],
-        "git_status_short": [],
-        "round_diff_stat": "",
-        "baseline_diff_stat": "",
-    }
-    with pytest.raises(ValueError, match="Workspace capture exposes excluded attachment 'author_notes.md'"):
-        _projections.check_exposed_paths_for_leaf(
-            run,
-            leaf,
-            _store._workspace_capture_paths(fake_receipt),
-            projection=_projections.resolve_leaf_projection(run, leaf),
-            label="Workspace capture",
-        )
-
 
 def test_transitive_workspace_capture_binds_reviewer_candidate_digest(tmp_path: Path) -> None:
     """In writer -> analyst -> reviewer, reviewer manifest candidate_digest matches the verified transitive capture grant."""
@@ -1382,8 +1367,13 @@ def test_dev_loop_multi_round_compacted_history_and_oversized_upstream_no_spill(
     assert inspected["handoff_sha256"] == exported["handoff_sha256"]
 
 
-def test_pre_projection_legacy_run_replays_original_bytes_without_manifest(tmp_path: Path) -> None:
-    """Historical runs recorded without projection_policy replay their original pre-manifest bytes."""
+@pytest.mark.parametrize(("field", "value", "reason"), [
+    ("projection_policy", None, "Unsupported projection_policy"),
+    ("render_policy", 1, "Unsupported leaf render policy"),
+    ("render_policy", None, "Unsupported leaf render policy"),
+    ("dependency_graph_version", 1, "Unsupported Autopilot dependency graph"),
+])
+def test_resume_requires_current_opening(tmp_path: Path, field: str, value, reason: str) -> None:
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
     head = _init_git_repo(repo)
@@ -1394,28 +1384,22 @@ def test_pre_projection_legacy_run_replays_original_bytes_without_manifest(tmp_p
         raw_config={
             "project": "demo",
             "workflow": "engineering-review",
-            "goal": "Legacy replay check",
+            "goal": "Verify opening policies",
             "mode": "task-mcp",
             "auto_accept": True,
             "inputs": {"repo_view": {"commit": head}},
         },
         options=engine.StartOptions(auto_advance=False),
     )
-    assert run["projection_policy"] == _projections.PROJECTION_POLICY_V1
-    leaf = run["leaves"][0]
-
-    # Simulate a pre-policy persisted run lacking projection_policy.
-    legacy_run = {k: v for k, v in run.items() if k != "projection_policy"}
-    assert _projections.effective_run_projection(legacy_run, leaf).mode == _projections.PROJECTION_DEFAULT
-    legacy_opening = _dispatch._opening_task(legacy_run, leaf, 1)
-    assert _projections.REVIEWER_MANIFEST_HEADING not in legacy_opening.content.decode("utf-8")
-    _dispatch.verify_leaf_task_prefix(legacy_opening.content, legacy_run, leaf, 1, [])
-
-    # New V1 run rejects legacy bytes lacking the factual manifest, and unknown policy fails closed.
-    with pytest.raises(ValueError, match="differs from its generated parameters"):
-        _dispatch.verify_leaf_task_prefix(legacy_opening.content, run, leaf, 1, [])
-    with pytest.raises(ValueError, match="Unsupported projection_policy"):
-        _projections.effective_run_projection({**run, "projection_policy": "leaf-projection-v99"}, leaf)
+    directory, stored = _store.load_run_state(state, run["run_id"])
+    if value is None:
+        del stored[field]
+    else:
+        stored[field] = value
+    _store.save_run_state(directory, stored)
+    with pytest.raises(ValueError, match=reason):
+        engine.advance_run(state, run["run_id"])
+    assert not (directory / "inputs").exists()
 
 
 def test_dirty_workspace_captures_require_content_bound_candidate_digest(tmp_path: Path) -> None:
@@ -1631,7 +1615,7 @@ def test_source_excerpts_canonical_dotfiles_policy_authority_and_receipt_sanitiz
 
 
 def test_workspace_capture_committed_rename_and_quoted_paths_fail_closed(tmp_path: Path) -> None:
-    """Committed git mv of an excluded file (clean status, old path absent from repo_view) fails closed via diff scan."""
+    """Committed git mv of an excluded file (clean status, old path absent from repo_view) fails closed via the sealed path inventory."""
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
     _init_git_repo(repo)
@@ -1679,6 +1663,7 @@ def test_workspace_capture_committed_rename_and_quoted_paths_fail_closed(tmp_pat
         ),
     )
     assert ws_rec["git_status_short"] == []
+    assert ws_rec["diff_paths"] == ["author_notes.md", "public_notes.md"]
     run["node_states"]["root/develop"]["workspace_receipt"] = ws_rec
     run["node_states"]["root/develop"]["workspace_artifact"] = ws_art
     rev_leaf = next(item for item in run["leaves"] if item["role"] == "reviewer")
@@ -1861,54 +1846,11 @@ def test_host_check_record_persist_round_isolation_and_blind_dependency_handoff(
         _dispatch.verify_leaf_task_prefix(blind_opening + b"\nextra suffix\n", finished_blind, blind_leaf, 1, [])
 
 
-def test_projection_policy_strictness_attempt_checks_supersession_and_structured_diff_scanner(tmp_path: Path) -> None:
-    """Verify legacy verbatim replay, admission leaf validation, policy strictness, attempt-keyed checks, supersession, nested stripping, and hunk-aware diff scanning."""
+def test_projection_policy_strictness_attempt_checks_and_supersession(tmp_path: Path) -> None:
     from ergora.autopilot import _checkpoints
 
     head = "a" * 40
     packet_sha = "b" * 64
-
-    # 1. Legacy unstamped run preserves problem_brief/attachment_scopes/leaf_projections verbatim AND keeps original mode.
-    legacy_run: dict[str, Any] = {
-        "run_id": "legacy1234567890",
-        "project": "demo",
-        "render_policy": workflow_definitions.RENDER_POLICY_V3,
-        "round": 1,
-        "config": {
-            "mode": "task-mcp",
-            "budget": {"max_rounds": 1},
-            "inputs": {
-                "extra": {
-                    "leaf_projections": {"root/review": "blind_problem_brief"},
-                    "problem_brief": {"hard_constraints": ["legacy-kept"]},
-                    "attachment_scopes": {"notes.md": {"exclude_projections": ["default"]}},
-                }
-            },
-        },
-        "admission": {"routes": []},
-        "initial_context": {
-            "goal": "Legacy replay",
-            "task_text": "",
-            "task_file": None,
-            "context_files": [{"source": "notes.md", "text": "LEGACY_NOTE"}],
-            "evidence_files": [],
-            "extra": {
-                "leaf_projections": {"root/review": "blind_problem_brief"},
-                "problem_brief": {"hard_constraints": ["legacy-kept"]},
-                "attachment_scopes": {"notes.md": {"exclude_projections": ["default"]}},
-            },
-        },
-        "leaves": [{"path": "root/review", "short_path": "review", "role": "reviewer", "depends_on": []}],
-        "node_states": {"root/review": {"status": "pending"}},
-        "feedback_notes": [],
-    }
-    legacy_leaf = legacy_run["leaves"][0]
-    assert _dispatch.effective_leaf_mode(legacy_run["config"], "root/review", run=legacy_run) == "task-mcp"
-    assert _projections.attachment_visible_for_leaf(legacy_run, legacy_leaf, "notes.md") is True
-    legacy_task = _dispatch.build_leaf_task(legacy_run, legacy_leaf).content.decode("utf-8")
-    assert "LEGACY_NOTE" in legacy_task
-    assert '"problem_brief": {"hard_constraints": ["legacy-kept"]}' in legacy_task
-    assert '"attachment_scopes"' in legacy_task
 
     # 2. Admission rejects unknown/typo leaf keys and capability leaf keys in leaf_projections.
     base_v1_run: dict[str, Any] = {
@@ -1963,7 +1905,7 @@ def test_projection_policy_strictness_attempt_checks_supersession_and_structured
         "run_id": "r3checks12345678",
         "project": "demo",
         "projection_policy": _projections.PROJECTION_POLICY_V1,
-        "render_policy": workflow_definitions.RENDER_POLICY_V3,
+        "render_policy": workflow_definitions.RENDER_POLICY,
         "round": 1,
         "config": {
             "mode": "text-only",
@@ -2073,29 +2015,32 @@ def test_projection_policy_strictness_attempt_checks_supersession_and_structured
         attempt1_task, direct_run, rev_leaf, _dispatch.OpeningAttempt(1, "attempt-1"), [],
     )
 
-    # 6. Structured hunk-aware diff scanner ignores real '--- ' / '+++ ' hunk body lines and preserves spaces in headers.
-    ws_dir = tmp_path / "ws-diff-test" / "artifacts" / "workspace"
-    ws_dir.mkdir(parents=True)
-    patch_md = (
-        "# Workspace Capture\n\n## Round Diff vs base\n```diff\n"
-        "diff --git a/review notes.md b/review notes.md\n"
-        "--- a/review notes.md\n"
-        "+++ b/review notes.md\n"
-        "@@ -1,3 +1,3 @@\n"
-        " existing\n"
-        "--- a/author_notes.md\n"
-        "-old line\n"
-        "+++ b/author_notes.md\n"
-        "+new line\n"
-        "```\n"
+
+def test_capture_paths_come_from_git_and_the_complete_evidence_directory(tmp_path: Path) -> None:
+    repo, drop, directory = tmp_path / "repo", tmp_path / "drop", tmp_path / "run"
+    base = _init_git_repo(repo)
+    drop.mkdir()
+    directory.mkdir()
+    name = "café notes.md"
+    (repo / name).write_text("--- a/forged.md\n", encoding="utf-8")
+    subprocess.run(["git", "add", name], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "notes"], cwd=repo, check=True)
+    start = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    (repo / "model.py").write_text("+++ b/forged.md\n", encoding="utf-8")
+    (drop / "summary.txt").write_text("```\n## Round Diff vs base\n```diff\ndiff --git a/forged.md b/forged.md\n```\n")
+    (drop / "empty.log").touch()
+    (drop / "large.log").write_bytes(b"x" * 40_000)
+    receipt, artifact = _workspace.capture_round_evidence(
+        directory, repo, _workspace.CaptureRequest(
+            instance="root/develop", agent_run_id="e" * 32, round_num=2, baseline_head=base,
+            round_start_head=start, evidence_drop_dir=drop,
+        ),
     )
-    (ws_dir / "ws-hunk.md").write_bytes(patch_md.encode("utf-8"))
-    extracted = _store._sealed_workspace_artifact_paths(
-        tmp_path / "ws-diff-test", {"handle": {"locator": "ws-hunk.md"}},
-    )
-    assert extracted == ["review notes.md", "review notes.md", "review notes.md", "review notes.md"]
-    assert "author_notes.md" not in extracted
-    assert "review" not in extracted
+    assert receipt["diff_paths"] == [name, "model.py"]
+    assert sorted(receipt["evidence_paths"]) == ["empty.log", "large.log", "summary.txt"]
+    assert _workspace.load_verified_round_capture(
+        directory, instance="root/develop", agent_run_id="e" * 32, expected_artifact_sha256=artifact["sha256"],
+    ) == (receipt, artifact)
 
 
 def test_projection_round_binding_workspace_scope_validation_and_text_only_handoff(
@@ -2557,55 +2502,14 @@ def test_projection_source_identity_commit_stripping_and_owner_recovery(
     }
     assert not _projections.attachment_entry_visible_for_leaf(run_dot, rev_leaf, composite_entry)
 
-    # 2. Truncated long-path dropped capture is still caught via sealed Markdown header, while quoted diff headers
-    # in ordinary dropped logs and pipes in filenames (report|v2.txt) do not trigger false exclusions.
-    long_dir = tmp_path / "cap-run"
-    ws_dir = long_dir / "artifacts" / "workspace"
-    ws_dir.mkdir(parents=True)
-    long_rel = "/".join(f"dir_{i:02d}" for i in range(18)) + "/.notes.md"
-    trunc_path = _workspace._truncate_inventory_path(long_rel, 80)
-    assert trunc_path != long_rel and "...#" in trunc_path
-    md_long = (
-        "# Workspace Capture\n\n"
-        f"## Captured Evidence File: {long_rel} (12 bytes)\n"
-        "```text\nSECRET_DROP\n```\n"
-    ).encode()
-    (ws_dir / "long.md").write_bytes(md_long)
-    (ws_dir / "long.md").chmod(0o444)
-    long_receipt = {"captured_evidence_files": [{"path": trunc_path, "bytes": 12, "included": True, "truncated": False}]}
-    long_art = {"handle": {"locator": "long.md"}}
+    # Full evidence paths are independent of shortened display labels.
+    long_rel = "/".join(f"dir_{i:02d}" for i in range(180)) + "/.notes.md"
+    projection = _projections.effective_run_projection(run_dot, rev_leaf)
+    receipt = {"diff_paths": ["report|v2.txt"], "evidence_paths": [long_rel], "git_status_short": []}
     with pytest.raises(ValueError, match="exposes excluded attachment"):
-        _store.check_workspace_capture_exclusions_for_receipt(
-            long_dir, run_dot, rev_leaf, (long_receipt, long_art), _projections.effective_run_projection(run_dot, rev_leaf),
-        )
-
-    md_log_quote = (
-        b"# Workspace Capture\n\n"
-        b"## Round Diff vs abc\n"
-        b"```diff\n"
-        b"diff --git a/model.py b/model.py\n"
-        b"--- a/model.py\n"
-        b"+++ b/model.py\n"
-        b"@@ -1 +1 @@\n"
-        b"-a\n"
-        b"+b\n"
-        b"```\n\n"
-        b"## Captured Evidence File: logs/test.log (64 bytes)\n"
-        b"```text\n"
-        b"diff --git a/.notes.md b/.notes.md\n"
-        b"```\n"
-    )
-    (ws_dir / "quote.md").write_bytes(md_log_quote)
-    (ws_dir / "quote.md").chmod(0o444)
-    quote_receipt = {
-        "captured_evidence_files": [{"path": "logs/test.log", "bytes": 64, "included": True, "truncated": False}],
-        "round_diff_stat": " report|v2.txt | 3 +++\n 1 file changed\n",
-    }
-    quote_art = {"handle": {"locator": "quote.md"}}
-    assert _store._diff_stat_paths(quote_receipt["round_diff_stat"]) == ["report|v2.txt"]
-    _store.check_workspace_capture_exclusions_for_receipt(
-        long_dir, run_dot, rev_leaf, (quote_receipt, quote_art), _projections.effective_run_projection(run_dot, rev_leaf),
-    )
+        _store.check_workspace_capture_exclusions_for_receipt(run_dot, rev_leaf, receipt, projection)
+    receipt["evidence_paths"] = ["logs/test.log"]
+    _store.check_workspace_capture_exclusions_for_receipt(run_dot, rev_leaf, receipt, projection)
 
     # 3. Commit subject prose and implementer advisory prose are stripped for reviewer_factual prompts.
     ws_lines = _workspace.render_workspace_receipt_lines(
@@ -3461,7 +3365,8 @@ def test_projection_artifact_subjects_packet_sources_sidecar_agreement_and_multi
         ],
         "node_states": {
             "root/develop": {"status": "completed", "completed_round": 1, "last_run_id": "d" * 32},
-            "root/review": {"status": "completed", "completed_round": 1, "last_run_id": "e" * 32},
+            "root/review": {"status": "completed", "completed_round": 1, "last_run_id": "e" * 32,
+                            "dispatch_budget": dict(dir_run["config"]["budget"])},
         },
         "host_check_snapshots": {empty_checks_sha: []},
         "dispatched_host_checks_by_attempt": {"e" * 32: empty_checks_sha},
@@ -3668,58 +3573,8 @@ def test_projection_artifact_subjects_packet_sources_sidecar_agreement_and_multi
         no_ev_tickets[0].input_dir, material=True, expected_owner=str(no_ev_dir),
     )
     stripped_policy_state = {k: v for k, v in no_ev_state.items() if k != "projection_policy"}
-    with pytest.raises(_agent_receipts.ReceiptVerificationError, match="projection_policy missing from run state"):
+    with pytest.raises(_agent_receipts.ReceiptVerificationError, match="Unsupported projection_policy"):
         _agent_receipts.read_bound_leaf_task(no_ev_input, stripped_policy_state, no_ev_leaf, 1, no_ev_dir)
-
-    # 10. Multiline captured evidence headers with truncated inventory entries (included, omitted, and unmatched)
-    #    are recovered and verified by hash using exact LF bytes matching production sealing.
-    ml_dir = tmp_path / "ml-run"
-    ml_ws = ml_dir / "artifacts" / "workspace"
-    ml_ws.mkdir(parents=True)
-    nl_path = ("a" * 120) + "\n/secret_notes.md"
-    nl_trunc = _workspace._truncate_inventory_path(nl_path, 64)
-    assert nl_trunc.endswith(f"...#{hashlib.sha256(nl_path.encode('utf-8')).hexdigest()[:12]}")
-    (ml_ws / "ml.md").write_bytes(
-        f"# Workspace Capture\n\n## Captured Evidence File: {nl_path} (12 bytes)\n```text\nsecret body\n```\n".encode(),
-    )
-    (ml_ws / "ml.md").chmod(0o444)
-    ml_receipt = {"captured_evidence_files": [{"path": nl_trunc, "bytes": 12, "included": True, "truncated": False}]}
-    ml_art = {"handle": {"locator": "ml.md"}}
-    ml_run = {
-        **dir_run,
-        "config": {
-            **dir_run["config"],
-            "inputs": {
-                **dir_run["config"]["inputs"],
-                "extra": {"author_narrative_attachments": ["secret_notes.md"]},
-            },
-        },
-        "initial_context": {
-            **dir_run["initial_context"],
-            "extra": {"author_narrative_attachments": ["secret_notes.md"]},
-        },
-    }
-    with pytest.raises(ValueError, match="exposes excluded attachment"):
-        _store.check_workspace_capture_exclusions_for_receipt(
-            ml_dir, ml_run, dir_leaf, (ml_receipt, ml_art), _projections.effective_run_projection(ml_run, dir_leaf),
-        )
-    # An omitted truncated inventory entry fails closed immediately.
-    omitted_receipt = {"captured_evidence_files": [{"path": nl_trunc, "bytes": 12, "included": False, "truncated": True}]}
-    with pytest.raises(ValueError, match="omitted evidence entry"):
-        _store.check_workspace_capture_exclusions_for_receipt(
-            ml_dir, ml_run, dir_leaf, (omitted_receipt, ml_art), _projections.effective_run_projection(ml_run, dir_leaf),
-        )
-    # An included truncated inventory entry that cannot be matched to any recovered header hash fails closed.
-    (ml_ws / "unmatched.md").write_bytes(b"# Workspace Capture\n")
-    (ml_ws / "unmatched.md").chmod(0o444)
-    with pytest.raises(ValueError, match="could not be matched to a full captured path"):
-        _store.check_workspace_capture_exclusions_for_receipt(
-            ml_dir,
-            ml_run,
-            dir_leaf,
-            (ml_receipt, {"handle": {"locator": "unmatched.md"}}),
-            _projections.effective_run_projection(ml_run, dir_leaf),
-        )
 
 
 def test_owner_recovery_factual_boundary_and_quoted_feedback_heading(
@@ -3964,7 +3819,7 @@ def test_join_handoff_transitive_workspace_sidecar_and_preserved_leaf(
         "run_id": "run-transitive-join",
         "project": "demo",
         "round": 1,
-        "render_policy": workflow_definitions.RENDER_POLICY_V3,
+        "render_policy": workflow_definitions.RENDER_POLICY,
         "projection_policy": _projections.PROJECTION_POLICY_V1,
         "config": {
             "mode": "task-mcp",
@@ -3991,7 +3846,8 @@ def test_join_handoff_transitive_workspace_sidecar_and_preserved_leaf(
                 "workspace_artifact": ws_art,
             },
             "root/analyst": {"status": "completed", "completed_round": 1, "last_run_id": "b" * 32},
-            "root/review": {"status": "completed", "completed_round": 1, "last_run_id": "c" * 32},
+            "root/review": {"status": "completed", "completed_round": 1, "last_run_id": "c" * 32,
+                            "dispatch_budget": {"wall_seconds": 300, "max_rounds": 3}},
         },
         "host_check_snapshots": {empty_checks_sha: []},
         "dispatched_host_checks_by_attempt": {"c" * 32: empty_checks_sha},
@@ -4335,7 +4191,9 @@ def test_per_dir_repo_view_casefold_unicode_nfc_admission_and_context_manifest(
     empty_q_checks = canonical_sha256([])
     q_state["host_check_snapshots"] = {empty_q_checks: []}
     q_state["dispatched_host_checks_by_attempt"] = {"9" * 32: empty_q_checks}
-    q_state["node_states"][q_leaf["path"]] = {"status": "completed", "used_custom_runner": False}
+    q_state["node_states"][q_leaf["path"]] = {
+        "status": "completed", "used_custom_runner": False, "dispatch_budget": dict(q_state["config"]["budget"]),
+    }
     fake_verified = type(
         "FakeOriginal",
         (),
@@ -4470,7 +4328,7 @@ def test_per_dir_repo_view_casefold_unicode_nfc_admission_and_context_manifest(
 
     # 9. Default-mode (mode_defaulted=True) run with spilled + >64 KiB inline evidence auto-promotes cleanly,
     #    spoofed Feedback heading inside Verified Summary does not hide a subsequent skipped standard producer,
-    #    legacy pre-v2 serial runs remain compatible with handoff._verified_leaf_results, and a broken symlink
+    #    and a broken symlink
     #    inside a case-insensitive directory does not short-circuit _is_case_insensitive_dir.
     with monkeypatch.context() as mp:
         mp.setattr(_store, "MAX_EVIDENCE_FILE_BYTES", 100_000)
@@ -4486,42 +4344,6 @@ def test_per_dir_repo_view_casefold_unicode_nfc_admission_and_context_manifest(
     assert default_mixed["initial_context"].get("spilled_evidence")
     assert default_mixed["initial_context"].get("evidence_files")
     assert all(r["mode"] == "task-mcp" for r in default_mixed["admission"]["routes"])
-
-    legacy_leaves = [
-        {"path": "root/a", "short_path": "a", "role": "planner", "depends_on": []},
-        {"path": "root/b", "short_path": "b", "role": "implementer", "depends_on": []},
-    ]
-    legacy_manifest = {
-        "root/a": {**legacy_leaves[0], "leaf_depends_on": []},
-        "root/b": {**legacy_leaves[1], "leaf_depends_on": ["root/a"]},
-    }
-    legacy_run = {
-        "schema_version": 1,
-        "run_id": "legacy-serial-run",
-        "config": {"mode": "text-only", "inputs": {"extra": {}}},
-        "leaves": legacy_leaves,
-    }
-    legacy_verified = {
-        "root/a": handoff._VerifiedLeaf(
-            receipt={"node": "root/a", "role": "planner", "agent_run_id": "1" * 32, "input_digest": "2" * 64, "result_sha256": "3" * 64},
-            rendered_evidence=[], task=b"a", dispatch_round=1, envelope=None, document={"summary": "ok"},
-        ),
-        "root/b": handoff._VerifiedLeaf(
-            receipt={"node": "root/b", "role": "implementer", "agent_run_id": "4" * 32, "input_digest": "5" * 64, "result_sha256": "6" * 64},
-            rendered_evidence=[], task=b"b", dispatch_round=1, envelope=None, document={"summary": "ok"},
-        ),
-    }
-    with monkeypatch.context() as mp:
-        mp.setattr(handoff, "_verify_single_leaf_receipt", lambda _c, lf, _r, *, used_as_producer: legacy_verified[lf["path"]])
-        legacy_out = handoff._verified_leaf_results(
-            handoff._LeafVerificationContext(
-                state=state, run=legacy_run, evidence_trust=None, owner_backed=False,
-            ),
-            legacy_leaves,
-            legacy_manifest,
-            {"root/a": {}, "root/b": {}},
-        )
-    assert [row["node"] for row in legacy_out] == ["root/a", "root/b"]
 
     broken_dir = tmp_path / "broken-sym-ci"
     broken_dir.mkdir()
@@ -4902,7 +4724,7 @@ def test_training_optimization_fork_preset_three_layer_isolation_and_fail_closed
         assert _dispatch.effective_leaf_mode(run["config"], "root/propose") == "text-only"
         route_by_path = {row["path"]: row for row in run["admission"]["routes"]}
         assert route_by_path["root/propose"]["mode"] == "text-only"
-        pins = _store.read_admitted_leaf_bindings(run_dir, run)
+        pins = _provenance.read_admitted_leaf_bindings(run_dir, run)
         assert pins is not None and pins["root/propose"]["mode"] == "text-only"
         assert _agent_receipts.scoped_evidence(run, "root/propose") == ()
         assert _store.leaf_read_grants(run_dir, run, propose_leaf) == (None, None)
@@ -4992,7 +4814,6 @@ def test_training_optimization_fork_preset_three_layer_isolation_and_fail_closed
             )
 
     # 5. Tampering admission.preset_leaf_projections or stripping projection_policy fails closed;
-    # genuine pre-policy legacy runs on non-preset-locked roots remain replay-compatible.
     checked_manifest = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True)
     manifest_root = checked_manifest["manifest"]["root"]
     tampered_removed = {**run, "admission": {k: v for k, v in run["admission"].items() if k != "preset_leaf_projections"}}
@@ -5018,9 +4839,9 @@ def test_training_optimization_fork_preset_three_layer_isolation_and_fail_closed
         _projections.verify_preset_projection_binding(tampered_dict_mode, manifest_root)
 
     stripped_policy_fork = {k: v for k, v in run.items() if k != "projection_policy"}
-    with pytest.raises(ValueError, match="Preset-locked Autopilot run requires projection_policy"):
+    with pytest.raises(ValueError, match="Unsupported projection_policy"):
         _projections.verify_preset_projection_binding(stripped_policy_fork, manifest_root)
-    with pytest.raises(ValueError, match="Preset-locked Autopilot run requires projection_policy"):
+    with pytest.raises(ValueError, match="Unsupported projection_policy"):
         _projections.validate_manifest_projections(stripped_policy_fork, checked_manifest["composition"], manifest_root)
 
     # Arbitrary non-empty write permissions on a blind leaf fail closed.
@@ -5028,13 +4849,12 @@ def test_training_optimization_fork_preset_three_layer_isolation_and_fail_closed
         {"permissions": {"read": ["definitions"], "write": ["custom"], "shell": False, "network": []}},
     ) is True
 
-    # Genuine pre-policy legacy run on non-preset-locked root (training-optimization-loop) still replays cleanly.
     loop_run = engine.start_run(
         state,
         raw_config={
             "project": "demo",
             "workflow": "training-optimization-loop",
-            "goal": "Legacy replay check",
+            "goal": "Verify opening policies",
             "mode": "text-only",
             "auto_accept": True,
         },
@@ -5045,10 +4865,9 @@ def test_training_optimization_fork_preset_three_layer_isolation_and_fail_closed
         material=True,
     )
     loop_root = loop_manifest["manifest"]["root"]
-    legacy_loop = {k: v for k, v in loop_run.items() if k != "projection_policy"}
-    assert _projections.effective_run_projection(legacy_loop, loop_run["leaves"][0]).mode == _projections.PROJECTION_DEFAULT
-    _projections.verify_preset_projection_binding(legacy_loop, loop_root)
-    _projections.validate_manifest_projections(legacy_loop, loop_manifest["composition"], loop_root)
+    stripped_loop = {k: v for k, v in loop_run.items() if k != "projection_policy"}
+    with pytest.raises(ValueError, match="Unsupported projection_policy"):
+        _projections.validate_manifest_projections(stripped_loop, loop_manifest["composition"], loop_root)
 
     # Injecting admission.preset_leaf_projections onto a non-preset-locked root fails closed.
     injected_loop = {
@@ -5423,7 +5242,7 @@ def test_preset_projection_disk_tampering_fails_closed_across_decide_and_round_a
     original_bytes = run_json.read_bytes()
 
     mutations: list[tuple[str, Any, str]] = [
-        ("strip_policy", lambda d: d.pop("projection_policy", None), "requires projection_policy"),
+        ("strip_policy", lambda d: d.pop("projection_policy", None), "Unsupported projection_policy"),
         ("delete_preset_map", lambda d: d["admission"].pop("preset_leaf_projections", None), "differs from the frozen preset"),
         (
             "weaken_propose",
@@ -5476,7 +5295,7 @@ def test_preset_projection_disk_tampering_fails_closed_across_decide_and_round_a
     revise_decision_id = revising["decision_history"][-1]["decision_id"]
     r2_orig = run_json.read_bytes()
     for _label, mutate, error_pattern in mutations:
-        doc = json.loads(r2_orig)
+        _, doc = _store.load_run_state(state, run_id)
         mutate(doc)
         _store.save_run_state(run_dir, doc)
         with pytest.raises(ValueError, match=error_pattern):
@@ -5674,7 +5493,7 @@ def test_admitted_agent_membership_uses_manifest_permissions_and_completed_leave
     run_dir = state.root / "autopilot" / "runs" / run["run_id"]
     manifest = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True, include_inventory=True)
     # Without workspace_dir, root/calibrate is not workspace-authorized, so only root/propose and root/review are admitted.
-    pins = _store.read_admitted_leaf_bindings(run_dir, run)
+    pins = _provenance.read_admitted_leaf_bindings(run_dir, run)
     assert pins is not None and set(pins) == {"root/propose", "root/review"}
 
     # 1. Non-readonly leaf missing 'readonly_safe' is derived from permissions (NOT defaulted to True).

@@ -207,6 +207,12 @@ def test_settled_verification_binds_proposal_suite_and_expected_best(tmp_path, m
     with pytest.raises(ValueError, match="conflict"):
         verify(proposal, stale)
     assert ledger.read_bytes() == original
+    suite.write_bytes(b"{}")
+    incomplete = {**settled, "baseline_replay": "baseline"}
+    del incomplete["verification"]
+    ledger.write_bytes(canonical_json_bytes(incomplete) + b"\n")
+    with pytest.raises(ValueError, match="conflict"):
+        verify(proposal, snapshot)
 
 
 def test_retrospective_budget_checks_the_same_clock_before_and_after_send(monkeypatch):
@@ -1008,9 +1014,7 @@ def test_zero_token_telemetry_eligibility_and_distill_budget_cross_platform(tmp_
     from ergora.agents.backend_adapters.antigravity import AntigravityBackend
     from ergora.autopilot import engine, observer_input
     from ergora.improvement import lessons
-    from ergora.storage.state import State
 
-    state = State(tmp_path)
     attempt_id = "attempt-zero-token-1"
 
     # Timed-out sealed empty-stdout or observed partial telemetry yields 0; unhashed/over_capacity/corrupt fail closed.
@@ -1028,17 +1032,11 @@ def test_zero_token_telemetry_eligibility_and_distill_budget_cross_platform(tmp_
         },
     }
     # Launched providers without authoritative metering MUST return unknown (None), never fabricated 0.
-    assert observer_input._attempt_tokens(state, base_timeout, attempt_id) is None
-    assert observer_input._attempt_tokens(
-        state,
-        {**base_timeout, "telemetry": {**base_timeout["telemetry"], "available": True, "evidence_state": "observed", "source_sha256": "a" * 64, "total_tokens": 0}},
-        attempt_id,
-    ) == 0
-    assert observer_input._attempt_tokens(
-        state,
-        {**base_timeout, "telemetry": {**base_timeout["telemetry"], "evidence_state": "observed", "source_sha256": "a" * 64}},
-        attempt_id,
-    ) is None
+    assert observer_input._attempt_tokens(base_timeout["telemetry"]) is None
+    metered = {**base_timeout["telemetry"], "available": True, "evidence_state": "observed",
+               "source_sha256": "a" * 64, "total_tokens": 0}
+    assert observer_input._attempt_tokens(metered) is None
+    assert observer_input._attempt_tokens({**metered, "normalized_tokens": {"normalized_total": 0}}) == 0
     for bad_fields in (
         {"evidence_state": "invalid", "source_sha256": "a" * 64},
         {"evidence_state": "over_capacity", "source_sha256": None},
@@ -1048,7 +1046,7 @@ def test_zero_token_telemetry_eligibility_and_distill_budget_cross_platform(tmp_
         {"available": False, "state": "mismatch", "error": "Adapter telemetry differs"},
     ):
         bad_tel = bad_fields if "error" in bad_fields else {**base_timeout["telemetry"], **bad_fields}
-        assert observer_input._attempt_tokens(state, {**base_timeout, "telemetry": bad_tel}, attempt_id) is None
+        assert observer_input._attempt_tokens(bad_tel) is None
 
     # Failed empty stdout.txt without authoritative metering yields None (unknown), never fabricated 0.
     base_failed = {
@@ -1064,15 +1062,13 @@ def test_zero_token_telemetry_eligibility_and_distill_budget_cross_platform(tmp_
             "total_tokens": None,
         },
     }
-    assert observer_input._attempt_tokens(state, base_failed, attempt_id) is None
+    assert observer_input._attempt_tokens(base_failed["telemetry"]) is None
     for bad_fields in (
         {"source_sha256": "a" * 64},
         {"source_artifact": "native-result.json"},
         {"evidence_state": "over_capacity", "source_sha256": None},
     ):
-        assert observer_input._attempt_tokens(
-            state, {**base_failed, "telemetry": {**base_failed["telemetry"], **bad_fields}}, attempt_id
-        ) is None
+        assert observer_input._attempt_tokens({**base_failed["telemetry"], **bad_fields}) is None
 
     # AntigravityBackend.provider_metrics observes empty/partial valid JSONL while rejecting corrupt JSON.
     assert AntigravityBackend.provider_metrics(b"").total_tokens is None

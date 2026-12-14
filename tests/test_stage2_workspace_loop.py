@@ -3218,7 +3218,7 @@ def test_codex_r3_admitted_membership_start_head_derived_index_exit_rollback_and
         spec_dir / "manifest", material=True, include_inventory=True,
     )
     with pytest.raises(ValueError, match="admitted leaf bindings|frozen (manifest|graph)"):
-        _scheduler._verify_frozen_leaf_dependencies(manifest_spec, spec_doc, complete=True, check_edges=True)
+        _scheduler._verify_frozen_leaf_dependencies(manifest_spec, spec_doc, complete=True)
     with pytest.raises(ValueError, match="admitted leaf bindings|frozen (manifest|graph)"):
         engine.advance_run(
             state_spec,

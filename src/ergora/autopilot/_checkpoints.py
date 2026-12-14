@@ -791,8 +791,11 @@ def expire_if_past_deadline(
     *,
     on_event: EventCallback | None = None,
 ) -> dict[str, Any] | None:
-    if not checkpoint_is_due(run, clock):
-        return None
+    return expire_checkpoint(run_dir, run, on_event=on_event) if checkpoint_is_due(run, clock) else None
+
+
+def expire_checkpoint(run_dir: Path, run: dict[str, Any], *, on_event: EventCallback | None = None) -> dict[str, Any]:
+    """Settle an overdue decision with its verified round history."""
     pending = run["pending_decision"]
     run["status"] = "expired"
     run["stop_reason"] = f"Checkpoint {pending['short_node']} ({pending['phase']}) expired at {pending['expires_at']}"
@@ -901,7 +904,7 @@ def finalize_stopped(
 
 def _benchmark_verdict(state, run, leaves, previous):
     rule = run["config"]["loop"]
-    receipts = {leaf["path"]: _receipts.verify_leaf(state, run, leaf, require_policy=True)
+    receipts = {leaf["path"]: _receipts.verify_leaf(state, run, leaf)
                 for leaf in leaves if leaf["path"] in (benchmark.JOB, benchmark.DESIGN, benchmark.REVIEW)}
     if any(original.dispatch_round != run["round"] for original in receipts.values()):
         raise ValueError("Benchmark verdict requires receipts from the current round")
@@ -944,7 +947,7 @@ def verify_benchmark_history(state, directory, run):
         raise ValueError("Benchmark history is incomplete")
     if run["status"] in ("completed", "awaiting_acceptance") and "benchmark_sha256" not in run:
         raise ValueError("Benchmark final status lacks a committed verdict")
-    previous = _replay_benchmark_rounds(state, directory, _store.resolve_round_history(directory, run))
+    previous = _replay_benchmark_rounds(state, directory, run)
     if previous and (canonical_sha256(run.get("current_best")) != canonical_sha256(previous["current_best"])
                      or run.get("decision_card") != previous["decision_card"]
                      or run.get("committed_loop_round", previous["round"]) != previous["round"]
@@ -1429,7 +1432,7 @@ def _snapshot_has_rollback_head(
     )
 
 
-def _can_rollback(run_dir: Path | None, run: dict[str, Any], *, kind: str) -> bool:
+def _can_rollback(run: dict[str, Any], *, kind: str) -> bool:
     if (
         kind not in ("final_acceptance", "node_checkpoint")
         or "benchmark" in run["config"].get("loop", {})
@@ -1442,22 +1445,18 @@ def _can_rollback(run_dir: Path | None, run: dict[str, Any], *, kind: str) -> bo
         return False
     if _snapshot_has_rollback_head(run, ws_paths, is_live=True):
         return True
-    try:
-        resolved = _store.resolve_round_history(run_dir, run) if run_dir is not None else run
-    except ValueError:
-        return False
     return any(
         isinstance(entry, dict)
         and entry.get("partial") is not True
         and _snapshot_has_rollback_head(entry, ws_paths, is_live=False)
-        for entry in resolved.get("round_history", ())
+        for entry in run.get("round_history", ())
     )
 
 
 def _with_rollback_option(
-    options: list[str], run_dir: Path | None, run: dict[str, Any], *, kind: str,
+    options: list[str], run: dict[str, Any], *, kind: str,
 ) -> list[str]:
-    if "rollback" in options or not _can_rollback(run_dir, run, kind=kind):
+    if "rollback" in options or not _can_rollback(run, kind=kind):
         return options
     if "abort" in options:
         idx = options.index("abort")
@@ -1533,7 +1532,7 @@ def _pause_final_acceptance(
     reason, options = _final_acceptance_reason_and_options(
         run, report, rejected=rejected, evidence_trust=evidence_trust
     )
-    options = _with_rollback_option(options, ctx.run_dir, run, kind="final_acceptance")
+    options = _with_rollback_option(options, run, kind="final_acceptance")
     expires_epoch, expires_iso = checkpoint_expiry(run, ctx.clock)
     decision_id = new_decision_id(run, profiles.FINAL_ACCEPT_GATE, "after")
     pending: dict[str, Any] = {
@@ -1677,7 +1676,7 @@ def pause_at_leaf(
         decision_id = canonical_sha256([decision_id, action_fields["action_sha256"]])[:16]
     if phase == "after" and "benchmark" in run["config"].get("loop", {}):
         options = [v for v in options if v != "revise"]
-    options = _with_rollback_option(options, ctx.run_dir, run, kind=kind)
+    options = _with_rollback_option(options, run, kind=kind)
     run["pending_decision"] = {
         "decision_id": decision_id,
         "kind": kind,
@@ -1839,7 +1838,7 @@ def release_pending_checkpoint_if_unblocked(
     reason, options = _final_acceptance_reason_and_options(
         run, report, rejected=rejected, evidence_trust=evidence_trust
     )
-    options = _with_rollback_option(options, ctx.run_dir, run, kind="final_acceptance")
+    options = _with_rollback_option(options, run, kind="final_acceptance")
     pending.update(summary=reason, options=options, all_reviews_approved=report["all_reviews_approved"])
     return False
 
@@ -1962,7 +1961,7 @@ class DecisionRequest:
         ) != (
             entry["action"],
             entry.get("note"),
-            entry.get("carryover_blockers", []),
+            entry.get("carryover_blockers"),
             entry.get("wall_seconds"),
             entry.get("max_rounds"),
             entry.get("to_round"),
@@ -2098,18 +2097,6 @@ def _validated_budget_extension(
 
 def _commit_budget_fields(run: dict[str, Any], request: DecisionRequest) -> None:
     budget = run["config"]["budget"]
-    # Snapshot pre-extension budget for any legacy historical nodes/events lacking dispatch_budget.
-    pre_snapshot = {
-        "wall_seconds": int(budget["wall_seconds"]),
-        "max_rounds": int(budget["max_rounds"]),
-        **({"defaulted_fields": list(budget["defaulted_fields"])} if isinstance(budget.get("defaulted_fields"), list) else {}),
-    }
-    admission = run.setdefault("admission", {})
-    if isinstance(admission, dict) and "initial_budget" not in admission:
-        admission["initial_budget"] = dict(pre_snapshot)
-    for node in (run.get("node_states") or {}).values():
-        if isinstance(node, dict) and node.get("attempts") and "dispatch_budget" not in node:
-            node["dispatch_budget"] = dict(pre_snapshot)
     defaulted = list(budget["defaulted_fields"]) if isinstance(budget.get("defaulted_fields"), list) else None
     for key, new_val in (("wall_seconds", request.wall_seconds), ("max_rounds", request.max_rounds)):
         if new_val is not None:
@@ -2221,16 +2208,15 @@ def _apply_budget_extension(
     )
 
 
-def _locate_rollback_snapshot(ctx: ExecContext, run: dict[str, Any], to_round: int) -> dict[str, Any]:
+def _locate_rollback_snapshot(run: dict[str, Any], to_round: int) -> dict[str, Any]:
     from_round = int(run["round"])
     if to_round < 1 or to_round > from_round:
         raise ValueError(f"Invalid --to-round {to_round}: must be between 1 and current round {from_round}")
     if to_round == from_round:
         return run
-    resolved = _store.resolve_round_history(ctx.run_dir, run)
     matches = [
         entry
-        for entry in resolved.get("round_history", ())
+        for entry in run.get("round_history", ())
         if isinstance(entry, dict) and entry.get("round") == to_round and entry.get("partial") is not True
     ]
     if not matches:
@@ -2373,7 +2359,7 @@ def _resolve_verified_rollback_target(
     ws_leaves = [leaf for leaf in leaves if _workspace.workspace_authorized(run["config"], leaf)]
     if not ws_leaves:
         raise ValueError("Action 'rollback' requires at least one workspace-authorized leaf")
-    snapshot = _locate_rollback_snapshot(ctx, run, to_round)
+    snapshot = _locate_rollback_snapshot(run, to_round)
     entries = _collect_completed_ws_entries(snapshot, run, ws_leaves, to_round)
     target_view = run if snapshot is run else {**run, **snapshot}
     verified_captures: list[_VerifiedRollbackCapture] = []
@@ -2697,7 +2683,9 @@ def apply_decision(
 
 
 def publish_decision_events(ctx: ExecContext, entry: dict[str, Any]) -> None:
-    for slot, plan in enumerate(entry.get("planned_events", ())):
+    if not entry.get("planned_events"):
+        raise ValueError("Committed decision is missing required planned_events")
+    for slot, plan in enumerate(entry["planned_events"]):
         if plan["event"] == "decision_recorded":
             details = {key: value for key, value in entry.items() if key not in ("planned_events", "carryover_blockers")}
         else:

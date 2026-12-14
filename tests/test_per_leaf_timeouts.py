@@ -173,8 +173,9 @@ print(json.dumps({"type": "turn.completed"}))
         if resume and path == short:
             assert "exhausted before leaf launch" in nodes[path]["summary"]
         else:
-            original = _dispatch.outcome_from_inspected_run(state, "demo", nodes[path]["last_run_id"],
-                                                            nodes[path]["last_input_digest"], "reviewer")
+            original = _dispatch.inspect_verified_leaf_outcome(
+                state, _dispatch.LeafVerificationTarget("demo", nodes[path]["last_run_id"], nodes[path]["last_input_digest"], "reviewer"),
+            )
             assert original.timeout_reason == reason and source in original.summary
     for path in ("root/code-quality", "root/test-quality"):
         assert nodes[path]["status"] == "completed", nodes[path]
@@ -226,15 +227,16 @@ def test_retry_failed_renews_leaf_window_within_remaining_run_budget(state, leaf
     assert retried["timeout_grant"]["deadline_epoch"] - retried["timeout_grant"]["booked_epoch"] == remaining
 
 
-def test_recovered_reservation_retains_original_deadline_and_source(tmp_path):
-    leaf = {"path": "root/review", "role": "reviewer"}
-    config = profiles.normalize_config(_config(REVIEW))
+def test_recovered_reservation_retains_original_deadline_and_source(state):
+    config = _config(REVIEW, mode="text-only", budget={IDLE: 5}, routing={"node_overrides": {"root": {HARD: 7}}})
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    leaf = run["leaves"][0]
     policy = _pair(7, "routing.node_overrides['root']", 5, "budget")
-    run = {"config": config, "admission": {"resolved_timeouts": {"root/review": policy}}, "round": 1, "project": "demo",
-           "run_id": "parent", "execution_elapsed_seconds": 0}
-    attempt = {"agent_run_id": "original", "input_digest": "input", "input_dir": str(tmp_path),
+    inputs = _store.run_dir(state, run["run_id"]) / "inputs" / "original"
+    attempt = {"agent_run_id": "original", "input_digest": "input", "input_dir": str(inputs),
                "remaining_seconds": 10, "booked_monotonic": 100, "window_deadline": 107,
-               "hard_timeout_seconds": 7, "has_leaf_timeout_cap": True}
+               "hard_timeout_seconds": 7, "has_leaf_timeout_cap": True,
+               "timeout_sources": {"leaf_timeout": policy[HARD]["source"], "inactivity": policy[IDLE]["source"]}}
     ticket = _dispatch._pending_budget_ticket(run, leaf, attempt, b"")
     resumed = _dispatch._ticket_at_launch(ticket, 105)
     assert resumed and resumed.agent_run_id == "original" and resumed.hard_timeout_seconds == 2

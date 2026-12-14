@@ -12,6 +12,8 @@ Set `distill_lessons: true` in the profile to inspect a committed completion or 
 
 Select a settled Autopilot run, its installed root workflow bundle digest and a pinned `workflow-replay` suite. Supply a metered HTTPS inference endpoint and explicit shares of the original wall time and provider tokens. Both shares must be greater than zero and at most one. Observation and all replay arms share that allowance. The observer reads original receipts, prompts, resources and usage. It may propose one contiguous edit to declared instruction or Skill text, or add or remove one declared optional node.
 
+The observer verifies the telemetry sealed for each provider attempt, including retries. Missing or inconsistent receipts block observation. Unavailable token counts remain unknown. Verification requires an exact match with the recorded telemetry digest.
+
 ```bash
 ergora run retrospective observe PROJECT --run RUN_ID --snapshot ROOT_DIGEST --suite suite.json --endpoint https://inference.example/observe --wall-share 0.1 --cost-share 0.1
 ergora run retrospective verify PROJECT --proposal PROPOSAL_DIGEST --suite suite.json --expected-best ROOT_DIGEST

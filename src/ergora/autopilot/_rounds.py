@@ -184,13 +184,11 @@ def _reference(entry: dict, digest: str) -> dict:
 
 
 def load_round_history_entry(directory: Path, entry: dict) -> dict:
-    """Read a canonical digest-bound archive, or return the original inline entry."""
+    """Read a canonical digest-bound archive."""
     if not isinstance(entry, dict):
         raise ValueError("Invalid Autopilot round history entry")
     if entry.get("storage") != "round_blob":
-        if "blob_relpath" in entry or "blob_sha256" in entry or not isinstance(entry.get("node_states"), dict):
-            raise ValueError("Invalid Autopilot round blob discriminator")
-        return entry
+        raise ValueError("Invalid Autopilot round blob discriminator")
     digest = entry.get("blob_sha256")
     relative = _blob_relpath(entry.get("round"), digest)
     if relative != entry.get("blob_relpath"):
@@ -220,7 +218,7 @@ def resolve_round_history(directory: Path, run: dict) -> dict:
     try:
         for number, entry in enumerate(entries, 1):
             snapshot = load_round_history_entry(directory, entry)
-            if snapshot is not entry and snapshot["round"] != number:
+            if snapshot["round"] != number:
                 raise ValueError("Autopilot round blob reference is out of order")
             history.append(snapshot)
     except (ValueError, RecursionError) as error:

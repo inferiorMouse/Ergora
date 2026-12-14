@@ -23,12 +23,12 @@ FALLBACK_APPROVED_EVENT = "provider_fallback_approved"
 QUOTA_REOPEN_EVENTS = frozenset({QUOTA_RETRY_EVENT, FALLBACK_APPROVED_EVENT})
 
 
-def _read_admitted_pins(run_dir: Path, run: dict[str, Any]) -> dict[str, Any] | None:
+def read_admitted_leaf_bindings(run_dir: Path, run: dict[str, Any]) -> dict[str, Any]:
     pins = run_dir / "leaf-bindings.json"
     admission = run.get("admission")
     digest = admission.get("leaf_bindings_sha256") if isinstance(admission, dict) else None
-    if digest is None and not os.path.lexists(pins):
-        return None
+    if not digest or not pins.exists():
+        raise ValueError("Autopilot leaf bindings missing from the original admission")
     record = decode_record(read_raw(pins))
     if (
         not isinstance(record, dict)
@@ -45,19 +45,13 @@ def _optional_str(value: object) -> str | None:
     return value if isinstance(value, str) and value.strip() else None
 
 
-def declared_leaf_binding(run_dir: Path, run: dict[str, Any], path: str) -> tuple[str | None, str | None]:
-    """Return ``(declared_backend, declared_model)`` from immutable admitted pins or routes."""
-    pins = _read_admitted_pins(run_dir, run)
-    if pins is not None and path in pins:
-        pin = pins[path]
-        binding = pin.get("binding") if isinstance(pin, dict) else None
-        if isinstance(binding, dict):
-            return _optional_str(binding.get("tool")), _optional_str(binding.get("model"))
-    routes = (run.get("admission") or {}).get("routes", ())
-    for route in routes:
-        if isinstance(route, dict) and route.get("path") == path:
-            return _optional_str(route.get("tool")), _optional_str(route.get("model"))
-    return None, None
+def declared_leaf_binding(run_dir: Path, run: dict[str, Any], path: str) -> tuple[str, str | None]:
+    """Read the declared backend and model from the original admission."""
+    pin = read_admitted_leaf_bindings(run_dir, run).get(path)
+    binding = pin.get("binding") if isinstance(pin, dict) else None
+    if not isinstance(binding, dict) or not _optional_str(binding.get("tool")):
+        raise ValueError(f"Leaf {path} lacks its admitted backend binding")
+    return binding["tool"], _optional_str(binding.get("model"))
 
 
 def _is_matching_fallback_plan_event(
@@ -360,14 +354,10 @@ def build_leaf_provenance_entry(
     declared_backend, declared_model = declared_leaf_binding(run_dir, run, path)
     effective_backend = _optional_str(effective[0])
     effective_model = _optional_str(effective[1])
-    if declared_backend is not None and effective_backend is None:
+    if effective_backend is None:
         raise ValueError(f"Leaf {path} completed receipt is missing effective backend identity")
     fallback = verified_leaf_fallback_decision(run, path, target_round=target_round, run_dir=run_dir)
-    substituted = (
-        declared_backend is not None
-        and effective_backend is not None
-        and (effective_backend != declared_backend or effective_model != declared_model)
-    )
+    substituted = effective_backend != declared_backend or effective_model != declared_model
     if fallback is not None and (fallback["backend"], fallback["model"]) != (effective_backend, effective_model):
         raise ValueError(
             f"Leaf {path} executed with ({effective_backend!r}, {effective_model!r}), which differs from "
@@ -388,27 +378,6 @@ def build_leaf_provenance_entry(
         "fallback_decision_id": fallback["decision_id"] if substituted and fallback is not None else None,
         "fallback_reason": fallback["reason"] if substituted and fallback is not None else None,
     }
-
-
-def _allow_historical_omitted_provenance(
-    run_dir: Path,
-    run: dict[str, Any],
-    expected_provenance: list[dict[str, Any]],
-) -> bool:
-    admission = run.get("admission")
-    has_pins = os.path.lexists(run_dir / "leaf-bindings.json") or (
-        isinstance(admission, dict) and admission.get("leaf_bindings_sha256") is not None
-    )
-    if has_pins or run.get("leaf_backend_overrides"):
-        return False
-    decisions = run.get("decision_history")
-    if isinstance(decisions, list) and any(
-        isinstance(item, dict)
-        and (item.get("kind") == QUOTA_DECISION_KIND or item.get("action") == "retry")
-        for item in decisions
-    ):
-        return False
-    return all(not item["substituted"] for item in expected_provenance)
 
 
 def verify_report_review_provenance(
@@ -444,8 +413,6 @@ def verify_report_review_provenance(
     if report.get("review_ledger") != review_ledger(run, verified_receipts, expected):
         raise ValueError("Review ledger differs from verified original receipts")
     if "review_provenance" not in report:
-        if _allow_historical_omitted_provenance(run_dir, run, expected):
-            return expected
         raise ValueError(f"Autopilot run {label_id} acceptance_report is missing mandatory review_provenance")
     recorded = report.get("review_provenance")
     if not isinstance(recorded, list) or canonical_json_bytes(recorded) != canonical_json_bytes(expected):
@@ -514,8 +481,8 @@ def validate_fallback_binding(
         resolved_model = graphs.effective_leaf_model(candidate, codex_config, leaf_mode)
         if resolved_model is not None:
             candidate["model"] = resolved_model
-    pins = _read_admitted_pins(run_dir, run)
-    if fallback_backend == "codex" and leaf_mode == "workspace-task-mcp" and pins is not None:
+    pins = read_admitted_leaf_bindings(run_dir, run)
+    if fallback_backend == "codex" and leaf_mode == "workspace-task-mcp":
         admitted_binding = (pins.get(target_path) or {}).get("binding") or {}
         if admitted_binding.get("tool") == "codex" and admitted_binding.get("sandbox") == "current-container":
             candidate["sandbox"] = "current-container"

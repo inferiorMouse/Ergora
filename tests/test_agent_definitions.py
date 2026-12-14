@@ -351,7 +351,7 @@ def test_definition_default_enforces_multi_backend_invocation_minimum(
         backend={"tool": tool, "model": model, "effort": lower},
         invocation_minimum={"tool": tool, "model": model, "effort": floor},
     ))
-    with pytest.raises(ValueError, match=f"requires effort at least {floor}"):
+    with pytest.raises(ValueError, match=f"effort at least {floor}"):
         definitions.inspect_bundle(bundle)
     revise(bundle, lambda item: item["backend"].update(effort=higher))
     assert definitions.inspect_bundle(bundle)["definition"]["backend"]["effort"] == higher

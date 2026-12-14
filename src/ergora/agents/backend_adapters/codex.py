@@ -27,7 +27,6 @@ from ergora.agents.backend_adapters.base import (
 )
 from ergora.agents.backend_adapters.headless import read_events
 from ergora.agents.backend_adapters.quota import iter_json_lines, read_bounded_tail
-from ergora.evidence import agent_sources
 from ergora.evidence.mcp_cleanup import launch_tools
 from ergora.runtime import processes
 
@@ -306,41 +305,6 @@ def _codex_routing_guidance(
     return None, None
 
 
-def _turn_metrics(raw: bytes) -> tuple[ProviderMetrics, dict]:
-    models, primary = [], []
-    terminal = []
-    for event in provider_events(raw):
-        kind = event.get("type")
-        if kind in ("thread.started", "turn.started", "turn.completed"):
-            models.extend((event.get("model"), event.get("model_id")))
-            primary.append(event.get("model") or event.get("model_id"))
-        if kind in ("turn.completed", "turn.failed", "error"):
-            terminal.append(event)
-    model = unique_model(models)
-    if len(terminal) != 1 or terminal[0]["type"] not in ("turn.completed", "turn.failed"):
-        return ProviderMetrics(model, primary_model_checked=True, primary_model_id=unique_model(primary)), {}
-    usage = fields(terminal[0].get("usage"))
-    counters = TokenUsage(token(usage.get("input_tokens")), token(usage.get("cached_input_tokens")),
-                          token(usage.get("output_tokens")), True if usage else None)
-    return ProviderMetrics(model, counters, complete_sum((counters.input_tokens, counters.output_tokens)),
-                           reasoning_tokens=usage.get("reasoning_output_tokens"), failed_turn=terminal[0]["type"] == "turn.failed",
-                           primary_model_checked=True, primary_model_id=unique_model(primary)), usage
-
-
-def historical_usage(output: Path) -> tuple[dict | None, int | None]:
-    """Project old Codex turns that predate a persisted telemetry envelope."""
-    raw = agent_sources.artifact(output, "stdout.txt", 8_388_608)
-    metrics, original = _turn_metrics(raw)
-    if metrics.total_tokens is None:
-        return None, None
-    evidence = {"tokens": original, "source_sha256": hashlib.sha256(raw).hexdigest()}
-    try:
-        count = metrics.normalized_tokens()["normalized_total"]
-    except ValueError as error:
-        return {**evidence, "normalization_error": str(error)}, None
-    return evidence, count
-
-
 class CodexBackend(AgentBackend):
     invocation_modes = ("native", "text-only", "task-mcp", "workspace-task-mcp")
     guidance = ("Use codex login, then ergora tools check PROJECT --probe; stored credentials do not verify account access or quota.",)
@@ -350,7 +314,22 @@ class CodexBackend(AgentBackend):
 
     @staticmethod
     def provider_metrics(raw: bytes) -> ProviderMetrics:
-        return _turn_metrics(raw)[0]
+        models = []
+        terminal = []
+        for event in provider_events(raw):
+            kind = event.get("type")
+            if kind in ("thread.started", "turn.started", "turn.completed"):
+                models.extend((event.get("model"), event.get("model_id")))
+            if kind in ("turn.completed", "turn.failed", "error"):
+                terminal.append(event)
+        model = unique_model(models)
+        if len(terminal) != 1 or terminal[0]["type"] not in ("turn.completed", "turn.failed"):
+            return ProviderMetrics(model)
+        usage = fields(terminal[0].get("usage"))
+        counters = TokenUsage(token(usage.get("input_tokens")), token(usage.get("cached_input_tokens")),
+                              token(usage.get("output_tokens")), True if usage else None)
+        return ProviderMetrics(model, counters, complete_sum((counters.input_tokens, counters.output_tokens)),
+                               reasoning_tokens=usage.get("reasoning_output_tokens"))
 
     def executable(self) -> str:
         return self.options.get("executable") or "codex"

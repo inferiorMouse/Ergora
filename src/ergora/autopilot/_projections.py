@@ -283,14 +283,10 @@ _PROJECTION_BY_MODE: dict[str, LeafProjection] = {
 }
 
 
-def has_projection_policy(run: dict[str, Any]) -> bool:
-    """Return True for V1-stamped runs, False for legacy pre-policy runs, and raise on unknown versions."""
-    if "projection_policy" not in run:
-        return False
+def require_projection_policy(run: dict[str, Any]) -> None:
     policy = run.get("projection_policy")
     if policy != PROJECTION_POLICY_V1:
         raise ValueError(f"Unsupported projection_policy: {policy!r}")
-    return True
 
 
 def _config_extra(config_or_run: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
@@ -706,8 +702,7 @@ def verify_preset_projection_binding(
         if isinstance(manifest_root, dict)
         else None
     )
-    if (expected is not None or has_recorded) and not has_projection_policy(run):
-        raise ValueError("Preset-locked Autopilot run requires projection_policy")
+    require_projection_policy(run)
     if expected is None:
         if has_recorded:
             raise ValueError(
@@ -805,7 +800,7 @@ def validate_workflow_context_resources(
     composition: dict[str, Any] | None,
 ) -> None:
     """Reject workflow kind='context' resources that violate blind mode or explicit attachment exclusions."""
-    if composition is None or not has_projection_policy(run):
+    if composition is None:
         return
     instances = {
         item["path"]: item
@@ -830,19 +825,12 @@ def validate_manifest_projections(
 ) -> None:
     """Validate preset projection binding, run-level projection rules, and workflow context resources together."""
     verify_preset_projection_binding(run, manifest_root)
-    if not has_projection_policy(run):
-        return
     validate_run_projections(run)
     validate_workflow_context_resources(run, composition)
 
 
-validate_blind_workflow_resources = validate_workflow_context_resources
-
-
 def effective_run_projection(run: dict[str, Any], leaf: dict[str, Any]) -> LeafProjection:
-    """Resolve projection honoring recorded projection_policy so pre-policy historical runs replay cleanly."""
-    if not has_projection_policy(run):
-        return _DEFAULT_PROJECTION
+    require_projection_policy(run)
     return resolve_leaf_projection(run, leaf)
 
 
@@ -853,8 +841,6 @@ def is_blind_proposer_leaf(
     run: dict[str, Any] | None = None,
 ) -> bool:
     """Return True when the host locks this leaf to the tool-less blind Problem Brief projection."""
-    if run is not None and not has_projection_policy(run):
-        return False
     source = run if run is not None else config_or_run
     preset_mode = preset_projection_mode(source, leaf_path)
     explicit_mode = declared_projection_mode(source, leaf_path)
@@ -990,8 +976,6 @@ def resolve_leaf_projection(run: dict[str, Any], leaf: dict[str, Any]) -> LeafPr
 
 def has_factual_reviewer_downstream(run: dict[str, Any], producer_leaf: dict[str, Any]) -> bool:
     """Return True when any downstream leaf of producer_leaf runs under reviewer_factual_manifest."""
-    if not has_projection_policy(run):
-        return False
     producer_path = producer_leaf.get("path")
     if not isinstance(producer_path, str) or not producer_path:
         return False
@@ -1025,8 +1009,6 @@ def _matches_audience(entry: Any, leaf: dict[str, Any], projection: LeafProjecti
 
 def has_attachment_exclusions(run: dict[str, Any], projection: LeafProjection) -> bool:
     """Return True when the run declares attachment narrative or audience exclusions for this leaf."""
-    if not has_projection_policy(run):
-        return False
     if projection.strip_operator_evidence or projection.strip_context_files:
         return True
     extra = _extract_policy_extra(run)
@@ -1127,8 +1109,6 @@ def attachment_visible_for_leaf(
     ambiguous_dir: bool = False,
 ) -> bool:
     """Return whether a context, repository, or operator-evidence path may be exposed to this leaf."""
-    if not has_projection_policy(run):
-        return True
     active = effective_run_projection(run, leaf) if projection is None else projection
     if active.strip_operator_evidence or active.strip_context_files:
         return False
@@ -1754,12 +1734,7 @@ def render_reviewer_factual_manifest_lines(
 def sanitized_structured_extra(
     extra: dict[str, Any],
     projection: LeafProjection,
-    *,
-    legacy: bool = False,
 ) -> dict[str, Any]:
-    """Filter raw Structured Parameters according to the leaf projection policy (verbatim for legacy runs)."""
-    if legacy:
-        return dict(extra)
     if projection.mode == PROJECTION_BLIND_PROBLEM_BRIEF:
         return {}
     if projection.mode == PROJECTION_REVIEWER_FACTUAL:

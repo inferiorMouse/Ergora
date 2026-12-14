@@ -55,7 +55,6 @@ from ergora.storage.assets import (
     canonical_sha256,
     check_input_path,
     decode_record,
-    fixed_file,
     fsync_directory,
     is_link,
     parse_json,
@@ -224,7 +223,6 @@ def _attempt_wall_ms(run: dict, directory: Path, timings: dict) -> int | None:
 def resource_summary(run: dict[str, Any], directory: Path) -> dict[str, int | None]:
     """Count original attempts once, including completions retained across partial revisions."""
     attempts, timings = {}, {}
-    run = resolve_round_history(directory, run)
     for snapshot in (*run.get("round_history", ()), run):
         for path, node in snapshot.get("node_states", {}).items():
             status = node.get("status")
@@ -245,10 +243,8 @@ def resource_summary(run: dict[str, Any], directory: Path) -> dict[str, int | No
 
 
 def save_run_state(directory: Path, run: dict[str, Any], *, owner_opening: bool = False) -> dict[str, Any]:
-    run = resolve_round_history(directory, run)
     body = {k: v for k, v in run.items() if k != "state_sha256"}
-    if "resource_meter" in run:
-        body["resource_meter"] = resource_summary(run, directory)
+    body["resource_meter"] = resource_summary(run, directory)
     body["updated_at"] = now()
     projection = _evidence.compact(compact_round_history(directory, body))
     digest = canonical_sha256(projection)
@@ -341,6 +337,10 @@ def load_run_projection(state: State, run_id: str) -> tuple[Path, dict[str, Any]
 
 def load_run_state(state: State, run_id: str) -> tuple[Path, dict[str, Any]]:
     directory, record = load_run_projection(state, run_id)
+    workflow_definitions.require_render_policy(record.get("render_policy"))
+    _projections.require_projection_policy(record)
+    if type(record.get("dependency_graph_version")) is not int or record["dependency_graph_version"] != 2:
+        raise ValueError("Unsupported Autopilot dependency graph")
     return directory, _evidence.expand(directory, resolve_round_history(directory, record))
 
 
@@ -1739,16 +1739,6 @@ def _git_status_paths(lines: Any) -> list[str]:
     return paths
 
 
-def _diff_stat_paths(stat_text: Any) -> list[str]:
-    if not isinstance(stat_text, str):
-        return []
-    return [
-        candidate
-        for line in stat_text.splitlines()
-        if " | " in line and (candidate := _unquote_git_path(line.rsplit(" | ", 1)[0]))
-    ]
-
-
 def _strip_git_ab_prefix(raw: str, prefix: str) -> str:
     cleaned = _unquote_git_path(raw)
     return cleaned[len(prefix) :] if cleaned.startswith(prefix) else cleaned
@@ -1834,14 +1824,6 @@ def _extract_diff_line_paths(line: str) -> list[str]:
             *([] if right.strip() == "/dev/null" else [_strip_git_ab_prefix(right, "b/")]),
         ]
     return []
-
-
-_CAPTURED_EVIDENCE_HEADER_RE = re.compile(
-    r"^## Captured Evidence File: (.+) \(\d+ bytes\)(?: \(truncated\))?$",
-    re.DOTALL,
-)
-_TRUNCATED_INVENTORY_PATH_RE = re.compile(r"\.\.\.#(?P<hash>[a-f0-9]{12})$")
-_TRUNCATED_JSON_SUFFIX = " ...[truncated]"
 
 
 def _advance_hunk_line(line: str, old_rem: int, new_rem: int) -> tuple[bool, int, int]:
@@ -1969,157 +1951,18 @@ def _packet_grants(directory: Path, run: dict, leaf: dict, projection: _projecti
     return grants
 
 
-def _extract_captured_header_candidates(header_lines: list[str]) -> list[str]:
-    found: list[str] = []
-    for idx in range(len(header_lines)):
-        if not header_lines[idx].startswith("## Captured Evidence File: "):
-            continue
-        if (match := _CAPTURED_EVIDENCE_HEADER_RE.match("\n".join(header_lines[idx:]))) is not None:
-            found.append(match.group(1))
-    return found
-
-
-def _scan_sealed_workspace_artifact(directory: Path, artifact: dict[str, Any]) -> tuple[list[str], list[str]]:
-    """Extract changed diff paths (strictly inside diff fences) and full captured-evidence paths."""
-    handle = artifact.get("handle")
-    locator = handle.get("locator") if isinstance(handle, dict) else None
-    if not isinstance(locator, str) or not locator:
-        return [], []
-    with fixed_file(directory / "artifacts" / "workspace", locator, "Workspace artifact") as (stream, _details):
-        raw = stream.read(_workspace.MAX_WORKSPACE_ARTIFACT_BYTES + 1)
-    if len(raw) > _workspace.MAX_WORKSPACE_ARTIFACT_BYTES:
-        raise ValueError("Sealed workspace artifact exceeds maximum byte limit")
-    lines = raw.decode("utf-8", errors="replace").split("\n")
-    diff_paths: list[str] = []
-    evidence_paths: list[str] = []
-    idx = 0
-    while idx < len(lines):
-        line = lines[idx]
-        if line.startswith(("## Round Diff vs ", "## Cumulative Diff vs Baseline ")):
-            idx = _consume_diff_section(lines, idx + 1, diff_paths)
-        elif line.startswith("## Captured Evidence File: "):
-            idx = _consume_evidence_section(lines, idx, evidence_paths)
-        else:
-            idx += 1
-    return diff_paths, evidence_paths
-
-
-def _consume_diff_section(lines: list[str], start: int, diff_paths: list[str]) -> int:
-    idx = start
-    while idx < len(lines) and lines[idx] != "```diff":
-        if lines[idx].startswith("## "):
-            return idx
-        idx += 1
-    if idx >= len(lines):
-        return idx
-    idx += 1
-    block: list[str] = []
-    old_rem = new_rem = 0
-    while idx < len(lines):
-        line = lines[idx]
-        if old_rem > 0 or new_rem > 0:
-            consumed, old_rem, new_rem = _advance_hunk_line(line, old_rem, new_rem)
-            if consumed:
-                block.append(line)
-                idx += 1
-                continue
-        if line == "```":
-            idx += 1
-            break
-        if (match := _HUNK_HEADER_RE.match(line)) is not None:
-            old_rem = 1 if match.group(2) is None else int(match.group(2))
-            new_rem = 1 if match.group(4) is None else int(match.group(4))
-        block.append(line)
-        idx += 1
-    diff_paths.extend(_extract_unified_diff_paths(block))
-    return idx
-
-
-def _consume_evidence_section(lines: list[str], start: int, evidence_paths: list[str]) -> int:
-    header_lines: list[str] = [lines[start]]
-    idx = start + 1
-    while idx < len(lines):
-        line = lines[idx]
-        if line == "```text" and (recovered := _extract_captured_header_candidates(header_lines)):
-            evidence_paths.extend(recovered)
-            idx += 1
-            while idx < len(lines) and lines[idx] != "```":
-                idx += 1
-            return idx + 1 if idx < len(lines) else idx
-        header_lines.append(line)
-        idx += 1
-    return idx
-
-
-def _sealed_workspace_artifact_paths(directory: Path, artifact: dict[str, Any]) -> list[str]:
-    """Extract changed diff paths (strictly inside diff fences) and full captured-evidence paths."""
-    diff_paths, evidence_paths = _scan_sealed_workspace_artifact(directory, artifact)
-    return [*diff_paths, *evidence_paths]
-
-
-def _verify_truncated_inventory_entry(item: dict[str, Any], evidence_paths: list[str]) -> None:
-    raw_path = item["path"]
-    trunc_match = _TRUNCATED_INVENTORY_PATH_RE.search(raw_path)
-    is_json_trunc = raw_path.endswith(_TRUNCATED_JSON_SUFFIX)
-    if trunc_match is None and not is_json_trunc:
-        return
-    if item.get("included") is not True:
-        raise ValueError(
-            f"Workspace capture omitted evidence entry {raw_path!r} has a truncated path and cannot be verified"
-        )
-    if trunc_match is None:
-        raise ValueError(
-            f"Workspace capture evidence entry {raw_path!r} has an unverifiable truncated path"
-        )
-    prefix = raw_path[: trunc_match.start()]
-    digest12 = trunc_match.group("hash")
-    if not any(
-        full.startswith(prefix) and hashlib.sha256(full.encode("utf-8")).hexdigest()[:12] == digest12
-        for full in evidence_paths
-    ):
-        raise ValueError(
-            f"Workspace capture included evidence entry {raw_path!r} could not be matched to a full captured path"
-        )
-
-
-def _workspace_capture_paths(
-    ws_receipt: dict[str, Any],
-    *,
-    artifact_paths: list[str] | None = None,
-    evidence_paths: list[str] | None = None,
-) -> list[str]:
-    dropped: list[str] = []
-    recovered_evidence = list(artifact_paths or ()) if evidence_paths is None else evidence_paths
-    for item in ws_receipt.get("captured_evidence_files") or ():
-        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
-            continue
-        _verify_truncated_inventory_entry(item, recovered_evidence)
-        dropped.append(item["path"])
-    return [
-        *dropped,
-        *_git_status_paths(ws_receipt.get("git_status_short")),
-        *_diff_stat_paths(ws_receipt.get("round_diff_stat")),
-        *_diff_stat_paths(ws_receipt.get("baseline_diff_stat")),
-        *(artifact_paths or ()),
-    ]
-
-
 def check_workspace_capture_exclusions_for_receipt(
-    directory: Path,
     run: dict[str, Any],
     leaf: dict[str, Any],
-    capture: tuple[dict[str, Any], dict[str, Any]],
+    ws_receipt: dict[str, Any],
     projection: _projections.LeafProjection,
 ) -> None:
     if not _projections.has_attachment_exclusions(run, projection):
         return
-    ws_receipt, ws_artifact = capture
-    diff_paths, evidence_paths = _scan_sealed_workspace_artifact(directory, ws_artifact)
-    capture_paths = _workspace_capture_paths(
-        ws_receipt,
-        artifact_paths=[*diff_paths, *evidence_paths],
-        evidence_paths=evidence_paths,
-    )
+    capture_paths = [
+        *ws_receipt["diff_paths"], *ws_receipt["evidence_paths"],
+        *_git_status_paths(ws_receipt["git_status_short"]),
+    ]
     check_run = _run_with_probed_ci_dirs(
         run,
         ((run.get("config") or {}).get("workspace_dir"), ws_receipt.get("workspace_dir")),
@@ -2147,14 +1990,14 @@ def _check_workspace_capture_exclusions(
         instance, run_id = item.get("instance"), item.get("run_id")
         if not isinstance(instance, str) or not isinstance(run_id, str) or RUN_ID_RE.fullmatch(run_id) is None:
             continue
-        capture = _workspace.load_verified_round_capture(
+        receipt, _ = _workspace.load_verified_round_capture(
             directory,
             instance=instance,
             agent_run_id=run_id,
             expected_round=item.get("round"),
             expected_artifact_sha256=item.get("sha256") if isinstance(item.get("sha256"), str) else None,
         )
-        check_workspace_capture_exclusions_for_receipt(directory, run, leaf, capture, projection)
+        check_workspace_capture_exclusions_for_receipt(run, leaf, receipt, projection)
 
 
 def leaf_read_grants(
@@ -2621,7 +2464,7 @@ def admission_report(
 
 def frozen_review_requirement(leaf: dict[str, Any], instance: dict[str, Any], run_id: str) -> str:
     requirement = instance.get("review_requirement", "required")
-    if leaf.get("review_requirement", requirement) != requirement:
+    if leaf.get("review_requirement") != requirement:
         raise ValueError(
             f"Autopilot run {run_id} leaf {leaf['path']} review_requirement differs from frozen manifest instance"
         )
@@ -2688,25 +2531,6 @@ def _bind_manifest_leaf(leaf: dict[str, Any], agents: dict[str, dict[str, Any]],
     return leaf
 
 
-def read_admitted_leaf_bindings(run_dir: Path, run: dict[str, Any]) -> dict[str, Any] | None:
-    """Read and cryptographically verify immutable admitted leaf bindings if recorded at admission."""
-    pins = run_dir / "leaf-bindings.json"
-    admission = run.get("admission")
-    digest = admission.get("leaf_bindings_sha256") if isinstance(admission, dict) else None
-    if digest is None and not os.path.lexists(pins):
-        return None  # Historical admissions created before immutable leaf-bindings.json.
-    record = decode_record(read_raw(pins))
-    if (
-        not isinstance(record, dict)
-        or canonical_sha256(record) != digest
-        or record.get("run_id") != run["run_id"]
-        or record.get("manifest_digest") != run["manifest_digest"]
-        or not isinstance(record.get("leaves"), dict)
-    ):
-        raise ValueError("Autopilot leaf bindings differ from the original admission")
-    return record["leaves"]
-
-
 def _leaf_readonly_from_permissions(leaf: dict[str, Any]) -> bool:
     perms = leaf.get("permissions")
     if isinstance(perms, dict):
@@ -2735,10 +2559,8 @@ def _is_admitted_membership_leaf(
 def verify_admitted_agent_membership(
     run_dir: Path, run: dict[str, Any], leaves: list[dict[str, Any]], *, complete: bool = True,
 ) -> None:
-    """Verify active agent leaves against the immutable admitted leaf-bindings set when recorded."""
-    pins = read_admitted_leaf_bindings(run_dir, run)
-    if pins is None:
-        return
+    """Verify active agent leaves against the immutable admitted leaf bindings."""
+    pins = _provenance.read_admitted_leaf_bindings(run_dir, run)
     raw_cfg = run.get("config")
     config: dict[str, Any] = raw_cfg if isinstance(raw_cfg, dict) else {}
     overrides = (config.get("routing") or {}).get("node_overrides")
@@ -2982,7 +2804,7 @@ def load_admitted_acceptance_command(run_dir: Path, run: dict[str, Any]) -> dict
     opening_bound, opening_digest = _opening_acceptance_record_digest(run_dir, run)
     path = run_dir / "acceptance-command.json"
     has_any_claim = (
-        configured is not None
+        configured is not None or run.get("config", {}).get("workspace_dir") is not None
         or admission_map.get("acceptance_command") is not None
         or "acceptance_command_sha256" in admission_map
         or "acceptance_command_record_sha256" in admission_map
@@ -3080,21 +2902,11 @@ def verify_completed_acceptance_command(
     return all_passed
 
 
-def _historical_review_report_rows(leaves: list[dict[str, Any]], rows: Any) -> bool:
-    return (
-        isinstance(rows, list)
-        and all(isinstance(row, dict) and "review_requirement" not in row for row in rows)
-        and all("review_requirement" not in leaf for leaf in leaves if leaf.get("role") == "reviewer")
-    )
-
-
 def verify_report_reviewer_verdicts(
     label_id: str,
     report: dict[str, Any],
     leaf_specs: dict[str, dict[str, Any]],
     verified_receipts: list[dict[str, Any]],
-    *,
-    leaves: list[dict[str, Any]] | None = None,
 ) -> tuple[tuple[dict[str, Any], ...], bool]:
     """Recompute and verify reviewer verdicts and all_reviews_approved against reopened leaf receipts."""
     manifest_reviewers = {path for path, inst in leaf_specs.items() if inst.get("role") == "reviewer"}
@@ -3106,11 +2918,9 @@ def verify_report_reviewer_verdicts(
     expected_reviews = tuple(findings.review_row(item, leaf_specs[item["node"]]) for item in reviewer_receipts)
     recorded_reviews = report.get("review_verdicts")
     expected_report_rows = list(expected_reviews)
-    if _historical_review_report_rows(leaves or [], recorded_reviews):
-        expected_report_rows = [{"node": row["node"], "verdict": row["verdict"]} for row in expected_reviews]
     expected_all_approved = findings.approved(expected_report_rows) and not any(item.get("review_contract_gap") for item in expected_reviews)
     recorded_all_approved = report.get("all_reviews_approved")
-    if type(recorded_all_approved) is not bool or (expected_reviews and recorded_all_approved is not expected_all_approved):
+    if type(recorded_all_approved) is not bool or recorded_all_approved is not expected_all_approved:
         raise ValueError(
             f"Autopilot run {label_id} acceptance_report.all_reviews_approved contradicts verified leaf verdicts"
         )
@@ -3183,11 +2993,7 @@ def _verify_completed_final_decision_core(
             f"Autopilot run {label_id} acceptance_report verdict is {report['verdict']!r}; expected 'accepted'"
         )
     specs = leaf_specs if leaf_specs is not None else {str(leaf["path"]): leaf for leaf in leaves}
-    raw_run_leaves = run.get("leaves")
-    historical_leaves = raw_run_leaves if isinstance(raw_run_leaves, list) else leaves
-    expected_reviews, expected_all_approved = verify_report_reviewer_verdicts(
-        label_id, report, specs, verified_receipts, leaves=historical_leaves,
-    )
+    expected_reviews, expected_all_approved = verify_report_reviewer_verdicts(label_id, report, specs, verified_receipts)
     _provenance.verify_report_review_provenance(run_dir, run, report, verified_receipts)
     acc_passed = verify_completed_acceptance_command(run_dir, run, leaves=leaves, safe_run_id=label_id)
     if slice_metrics.budget_exceeded(run) and not _has_human_final_approval(run, require_waiver=True):

@@ -281,10 +281,10 @@ def test_autopilot_run_lifecycle_events_checkpoint_and_stop(autopilot_console):
     assert without_events.json()["events"] == []
 
     # Corrupted lines in events.jsonl are skipped gracefully
-    events_file.write_text('{"event":"custom_ok","details":{"n":1}}\n{broken-json\n', encoding="utf-8")
+    events_file.write_text('{"seq":1,"event":"custom_ok","details":{"n":1}}\n{broken-json\n', encoding="utf-8")
     with_events = client.get(f"/api/autopilot/runs/{run_id}")
     assert with_events.status_code == 200
-    assert with_events.json()["events"] == [{"event": "custom_ok", "details": {"n": 1}}]
+    assert with_events.json()["events"] == [{"seq": 1, "event": "custom_ok", "details": {"n": 1}}]
 
     # Non-blocking live STOP
     stopped = client.post(f"/api/autopilot/runs/{run_id}/stop", json={"reason": "operator stopped via web"})
@@ -628,13 +628,13 @@ def test_autopilot_events_hardening_conflicts_and_whitespace_chat_no_orphan(auto
     deep_nested = '{"a":' * 200 + '1' + '}' * 200
     events_file.write_text(
         "\n".join([
-            '{"event":"valid_before","details":{"ok":true}}',
+            '{"seq":1,"event":"valid_before","details":{"ok":true}}',
             '{"event":"nan_val","details":{"x":NaN}}',
             '{"event":"inf_val","details":{"x":Infinity}}',
             '{"event":"neginf_val","details":{"x":-Infinity}}',
             deep_nested,
             '["not-a-dict"]',
-            '{"event":"valid_after","details":{"note":"line\\u2028kept"}}',
+            '{"seq":2,"event":"valid_after","details":{"note":"line\\u2028kept"}}',
         ]) + "\n",
         encoding="utf-8",
     )
@@ -644,12 +644,12 @@ def test_autopilot_events_hardening_conflicts_and_whitespace_chat_no_orphan(auto
     assert inspected.json()["events"][1]["details"]["note"] == "line\u2028kept"
 
     # Oversized events.jsonl (> 512 KB) returns only the recent valid tail cleanly
-    padding_line = json.dumps({"event": "pad", "details": {"blob": "x" * 1000}}) + "\n"
-    tail_line = json.dumps({"event": "tail_marker", "details": {"seq": 999}}) + "\n"
-    events_file.write_text(padding_line * 600 + tail_line, encoding="utf-8")
+    padding = "".join(json.dumps({"seq": n, "event": "pad", "details": {"blob": "x" * 1000}}) + "\n" for n in range(1, 601))
+    tail = {"seq": 601, "event": "tail_marker", "details": {"seq": 999}}
+    events_file.write_text(padding + json.dumps(tail) + "\n", encoding="utf-8")
     tail_resp = client.get(f"/api/autopilot/runs/{run_id}", params={"event_limit": 5})
     assert tail_resp.status_code == 200
-    assert tail_resp.json()["events"][-1] == {"event": "tail_marker", "details": {"seq": 999}}
+    assert tail_resp.json()["events"][-1] == tail
     assert len(tail_resp.json()["events"]) == 5
 
     # Symlinked events.jsonl is refused safely and returns []
@@ -716,14 +716,14 @@ def test_autopilot_run_detail_reads_only_the_bounded_event_tail(autopilot_consol
         {"seq": seq, "event": "progress", "run_id": run_id, "details": {"text": "x" * 200_000}}
         for seq in range(1, 4)
     ]
-    recent_legacy_event = {"event": "legacy_progress", "details": {"step": "wrap up"}}
+    recent_event = {"seq": 8, "event": "progress", "details": {"step": "wrap up"}}
     path.write_bytes(
         b"".join(canonical_json_bytes(event) + b"\n" for event in large_events)
         + b'{"seq":4,"details":{"missing":"event"}}\n'
         + b'{"seq":5,"event":"invalid_utf8","details":{"value":"\xff"}}\n'
         + b'{"seq":6,"event":"wrong_run","run_id":"000000000000"}\n'
         + b'{"seq":7,"event":"unpaired_surrogate","details":{"value":"\\ud800"}}\n'
-        + canonical_json_bytes(recent_legacy_event) + b"\n"
+        + canonical_json_bytes(recent_event) + b"\n"
     )
 
     def fail_full_read(*args, **kwargs):
@@ -734,9 +734,9 @@ def test_autopilot_run_detail_reads_only_the_bounded_event_tail(autopilot_consol
     response = client.get(f"/api/autopilot/runs/{run_id}", params={"event_limit": 5})
     assert response.status_code == 200, response.text
     events = response.json()["events"]
-    assert [event["event"] for event in events] == ["progress", "progress", "legacy_progress"]
+    assert [event["event"] for event in events] == ["progress", "progress", "progress"]
     assert [event["seq"] for event in events[:-1]] == [2, 3]
-    assert events[-1] == recent_legacy_event
+    assert events[-1] == recent_event
     window = _events._RECENT_EVENT_BYTES + 1
     assert event_tail_read_sizes == [(path.stat().st_size - window, window, window)]
 

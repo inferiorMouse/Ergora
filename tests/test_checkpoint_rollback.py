@@ -1767,6 +1767,8 @@ def test_rollback_mid_crash_ref_idempotency_and_options_git_status_ok_parity(
             "round_diff_stat": "",
             "baseline_diff_stat": "",
             "captured_evidence_files": [],
+            "diff_paths": [],
+            "evidence_paths": [],
             "acceptance_check": {
                 **_workspace._acceptance_base_receipt(
                     {"argv": ["true"], "isolation": "detached-worktree", "timeout_seconds": 30}, None,

@@ -32,7 +32,7 @@ import ergora.definitions.workflows as workflow_definitions
 import ergora.evidence.agent_sources as agent_sources
 import ergora.improvement.document_corrections as document_corrections
 from ergora._paths import IMPORT_ROOT
-from ergora.agents.backend_adapters.base import ProgressEvent, TerminationReason, TokenUsage
+from ergora.agents.backend_adapters.base import ProgressEvent, TerminationReason
 from ergora.agents.recipient_gate import (
     RecipientBlocked,
     RecipientGate,
@@ -1252,20 +1252,7 @@ def _observe_telemetry(run: dict, storage: Path, run_id: str) -> dict | None:
         # Offline readback uses the registered decoder without constructing a live binding.
         adapter = agent_backends._BACKENDS[components.COMPONENTS[source]["implementation"]]
         current, metrics = adapter.decode_telemetry(storage / run_id, receipt["termination_reason"], stamp, source=source)
-        decoded = asdict(current)
-        if (metrics.primary_model_checked and receipt.get("observed_model_id") == metrics.primary_model_id
-                and (current.observed_model_id is None or metrics.primary_model_id is None)):
-            # A sealed provider record may have reported just the primary field
-            # before conflicts were detected. Verify it against the same native bytes.
-            if metrics.primary_model_id is not None:
-                decoded["observed_model_id"] = metrics.primary_model_id
-            elif "observed_model_id" in receipt:
-                decoded["observed_model_id"] = None
-        if metrics.failed_turn and receipt.get("usage") == asdict(TokenUsage()) and receipt.get("total_tokens") is None:
-            # Earlier decoders sealed no counters for a failed turn. Preserve that exact
-            # envelope while deriving any usable counters from the authenticated bytes.
-            decoded.update(usage=asdict(TokenUsage()), total_tokens=None)
-        if agent_sources.encode(decoded) != raw:
+        if agent_sources.encode(asdict(current)) != raw:
             raise agent_sources.ArtifactIdentityError("Provider telemetry differs from the original attempt or source")
         observation = {"available": current.evidence_state == "observed", **receipt,
                        "observed_model_id": current.observed_model_id}

@@ -116,10 +116,6 @@ def effective_leaf_mode(config: dict[str, Any], leaf_path: str, *, run: dict[str
     return str(config["mode"])
 
 
-def uses_scoped_rendering(run: dict) -> bool:
-    return workflow_definitions.uses_scoped_rendering(run.get("render_policy"))
-
-
 def requires_mcp_receipt(run: dict, leaf: dict) -> bool:
     if "capability" in leaf or effective_leaf_mode(run["config"], leaf["path"], run=run) not in _MCP_MODES:
         return False
@@ -173,11 +169,11 @@ def _effective_budget_for_leaf(
         return dispatch_budget
     if leaf is not None:
         node = (run.get("node_states") or {}).get(leaf["path"])
-        if isinstance(node, dict) and isinstance(node.get("dispatch_budget"), dict):
-            return node["dispatch_budget"]
-    admission = run.get("admission")
-    if isinstance(admission, dict) and isinstance(admission.get("initial_budget"), dict):
-        return admission["initial_budget"]
+        if isinstance(node, dict) and (node.get("status") == "completed" or "dispatch_budget" in node):
+            budget = node.get("dispatch_budget")
+            if not isinstance(budget, dict) or any(type(budget.get(k)) is not int or budget[k] < 1 for k in ("wall_seconds", "max_rounds")):
+                raise ReceiptVerificationError(leaf["path"], "missing or invalid original dispatch budget")
+            return budget
     return run["config"]["budget"]
 
 
@@ -274,10 +270,7 @@ def inlined_packet_diff(run: dict[str, Any], leaf_path: str) -> tuple[workflow_d
     delivery = ((run.get("admission") or {}).get("packet_diff_delivery") or {}).get(leaf_path)
     if not isinstance(delivery, dict) or delivery.get("route") != "inline":
         return ()
-    if (
-        not uses_scoped_rendering(run)
-        or effective_leaf_mode(run["config"], leaf_path, run=run) not in _MCP_MODES
-    ):
+    if effective_leaf_mode(run["config"], leaf_path, run=run) not in _MCP_MODES:
         raise ReceiptVerificationError(leaf_path, "inlined packet diff requires scoped task-mcp delivery")
     found = packet_diff_entries(run)
     if found is None:
@@ -291,10 +284,7 @@ def inlined_packet_diff(run: dict[str, Any], leaf_path: str) -> tuple[workflow_d
 
 
 def scoped_evidence(run: dict[str, Any], leaf_path: str) -> tuple[workflow_definitions.OperatorEvidence, ...]:
-    if (
-        not uses_scoped_rendering(run)
-        or effective_leaf_mode(run["config"], leaf_path, run=run) not in _MCP_MODES
-    ):
+    if effective_leaf_mode(run["config"], leaf_path, run=run) not in _MCP_MODES:
         return ()
     inlined = inlined_packet_diff(run, leaf_path)
     inlined_names: set[str] = set()
@@ -339,14 +329,9 @@ def task_header(
     effective_max = max_rounds if max_rounds is not None else int(_effective_budget_for_leaf(run, leaf)["max_rounds"])
     run_line = f"Autopilot Run: {run['run_id']} (round {dispatch_round}/{effective_max})"
     lines = [f"Target Leaf: {leaf['path']} (role={leaf['role']})"]
-    if uses_scoped_rendering(run) and len(run["leaves"]) > 1:
+    if len(run["leaves"]) > 1:
         lines.append(workflow_definitions.LEAF_SCOPE_NOTE.removesuffix("\n"))
-    if run.get("render_policy") == workflow_definitions.RENDER_POLICY_V3:
-        lines.append(run_line)
-        if _projections.has_projection_policy(run):
-            lines.append(f"Projection Policy: {run['projection_policy']}")
-    else:
-        lines = [run_line, f"Project: {run['project']}", *lines]
+    lines.extend([run_line, f"Projection Policy: {run['projection_policy']}"])
     return lines
 
 
@@ -361,6 +346,11 @@ def read_bound_leaf_task(
 ) -> tuple[int, bytes]:
     """Read the authenticated task and bind its original parent, instance and dispatch round."""
     path = leaf["path"]
+    try:
+        _projections.require_projection_policy(run)
+        workflow_definitions.require_render_policy(run.get("render_policy"))
+    except ValueError as error:
+        raise ReceiptVerificationError(path, str(error)) from error
     request = supplied["request"]
     eff_budget = _effective_budget_for_leaf(run, leaf, dispatch_budget=dispatch_budget)
     inventory = request.get("attachment_inventory")
@@ -393,25 +383,16 @@ def read_bound_leaf_task(
             raise ReceiptVerificationError(path, "frozen input differs from its original owner, instance or dispatch round")
     elif envelope is not None:
         raise ReceiptVerificationError(path, "owner-bound input requires its original owner receipts")
-    elif dispatch_round is None:
-        # Early receipts can identify their round in the frozen task alone.
-        match = re.search(rb" \(round ([0-9]{1,9})/[0-9]+\)$", task.partition(b"\n")[0])
-        dispatch_round = int(match[1]) if match else None
     if type(dispatch_round) is not int or not 1 <= dispatch_round <= run["round"]:
         raise ReceiptVerificationError(path, "has no valid original dispatch round")
     header = ("\n".join(task_header(run, leaf, dispatch_round, max_rounds=int(eff_budget["max_rounds"]))) + "\n").encode("utf-8")
     if bool(request.get("compact_sources")) != bool((run.get("admission") or {}).get("ledger_window")):
         raise ReceiptVerificationError(path, "resource rendering differs from admission")
     shared_size = request.get("shared_task_bytes")
-    if (shared_size is not None) != (run.get("render_policy") == workflow_definitions.RENDER_POLICY_V3):
-        raise ReceiptVerificationError(path, "frozen input differs from its original render policy")
-    project_matches = shared_size is None or task.startswith(f"Project: {run['project']}\n".encode())
-    if not project_matches or not task.startswith(header, shared_size or 0):
+    if type(shared_size) is not int or shared_size <= 0:
+        raise ReceiptVerificationError(path, "frozen input lacks its shared task prefix")
+    if not task.startswith(f"Project: {run['project']}\n".encode()) or not task.startswith(header, shared_size):
         raise ReceiptVerificationError(path, "frozen task differs from its Autopilot parent, instance or dispatch round")
-    if not _projections.has_projection_policy(run) and task.startswith(
-        b"Projection Policy: ", (shared_size or 0) + len(header),
-    ):
-        raise ReceiptVerificationError(path, "frozen task declares a projection_policy missing from run state")
     return dispatch_round, task
 
 
@@ -464,18 +445,13 @@ def matches_policy(run_meta: dict[str, Any], policy: RunVerificationPolicy | Non
     return True
 
 
-def _verify_provenance(original: dict, run: dict, path: str, required: bool) -> None:
-    required = required or "owner_clock" in run or uses_scoped_rendering(run)
+def _verify_provenance(original: dict, run: dict, path: str) -> None:
     mode = effective_leaf_mode(run["config"], path, run=run)
-    policy = RunVerificationPolicy(mode=mode)
-    missing_policy = (required or "policy" in original) and not isinstance(original.get("policy"), dict)
-    if missing_policy or not matches_policy(original, policy):
+    if not isinstance(original.get("policy"), dict) or not matches_policy(original, RunVerificationPolicy(mode=mode)):
         raise ReceiptVerificationError(path, "original Agent policy differs from the admitted mode")
-    revision = run.get("project_revision")
-    if required or (revision is not None and "project_revision" in original):
-        observed = original.get("project_revision")
-        if observed != revision or (required and type(observed) is not int):
-            raise ReceiptVerificationError(path, "original Agent project revision differs from admission")
+    observed = original.get("project_revision")
+    if type(observed) is not int or observed != run.get("project_revision"):
+        raise ReceiptVerificationError(path, "original Agent project revision differs from admission")
 
 
 def _inspect_original(state: State, project: str, run_id: str, path: str) -> dict:
@@ -894,13 +870,6 @@ def _verify_spilled_upstream_sources(state: State, path: str, spilled_upstream: 
             raise ReceiptVerificationError(path, f"spilled upstream {item['instance']} differs from its original response bytes")
 
 
-def _is_pinned_run(run_dir: Path, run: dict[str, Any]) -> bool:
-    admission = run.get("admission")
-    return os.path.lexists(run_dir / "leaf-bindings.json") or (
-        isinstance(admission, dict) and admission.get("leaf_bindings_sha256") is not None
-    )
-
-
 def _verify_telemetry_evidence(observed: dict[str, Any], run_id: str, path: str, tool: Any) -> bool:
     if "telemetry" not in observed:
         return False
@@ -935,8 +904,6 @@ def _verify_timing_evidence(state: State, observed: dict[str, Any], run_id: str,
 
 def _verify_backend_evidence(
     state: State,
-    run_dir: Path,
-    run: dict[str, Any],
     observed: dict[str, Any],
     leaf_identity: tuple[str, str],
 ) -> None:
@@ -945,7 +912,7 @@ def _verify_backend_evidence(
     tool = binding.get("tool") if isinstance(binding, dict) else None
     has_telemetry = _verify_telemetry_evidence(observed, run_id, path, tool)
     has_timing = _verify_timing_evidence(state, observed, run_id, path, tool)
-    if _is_pinned_run(run_dir, run) and not (has_telemetry or has_timing):
+    if not (has_telemetry or has_timing):
         raise ReceiptVerificationError(
             path, "pinned run receipt lacks verified backend telemetry or stage_timing evidence",
         )
@@ -970,7 +937,7 @@ def _verify_leaf_provenance(
         raise ReceiptVerificationError(path, str(error)) from error
 
 
-def verify_agent_leaf(state: State, run: dict, leaf: dict, *, require_policy: bool = False) -> VerifiedLeafReceipt:
+def verify_agent_leaf(state: State, run: dict, leaf: dict) -> VerifiedLeafReceipt:
     path = leaf["path"]
     if "capability" in leaf:
         raise ReceiptVerificationError(path, "declares a tool capability where an Agent receipt is required")
@@ -984,7 +951,7 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict, *, require_policy: bo
         raise ReceiptVerificationError(path, f"original Agent receipt could not be verified: {error}") from error
     observed = _inspect_original(state, run["project"], run_id, path)
     supplied = _verified_input(observed, run, leaf, node)
-    _verify_provenance(observed["run"], run, path, require_policy)
+    _verify_provenance(observed["run"], run, path)
     summary, verdict, _ = extract_structured_fields(document, leaf["role"])
     if node.get("verdict") != verdict:
         raise ReceiptVerificationError(path, f"recorded verdict {node.get('verdict')!r} differs from on-disk result verdict {verdict!r}")
@@ -993,7 +960,7 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict, *, require_policy: bo
         # Absolute receipts bind to the control directory that issued them.
         control = Path(observed["run"].get("input_path") or supplied["path"]).parent.parent
     run_dir = control / "autopilot" / "runs" / run["run_id"]
-    _verify_backend_evidence(state, run_dir, run, observed, (run_id, path))
+    _verify_backend_evidence(state, observed, (run_id, path))
     dispatch_round, task = read_bound_leaf_task(supplied, run, leaf, node.get("completed_round"), run_dir)
     scope = {}
     payload = trial_payload(document) if _store.is_optimization_loop(run) else {}
@@ -1063,13 +1030,16 @@ def benchmark_response(original: VerifiedLeafReceipt) -> dict:
 def verify_benchmark_successor(state, run, previous):
     """Authenticate both selections again before preparing or reconciling their successor."""
     number = previous["round"]
-    directory = state.root / "autopilot" / "runs" / run["run_id"]
-    history = load_round_history_entry(directory, run["round_history"][number - 1])
+    history = run["round_history"][number - 1]
+    # STOP can carry a compact projection until the sent Job has been cancelled.
+    if "storage" in history:
+        directory = state.root / "autopilot" / "runs" / run["run_id"]
+        history = load_round_history_entry(directory, history)
     prior = {**run, "round": number, "node_states": history["node_states"]}
     for leaf in run["leaves"]:
         if leaf["path"] not in (benchmark.DESIGN, benchmark.REVIEW):
             continue
-        original = verify_agent_leaf(state, prior, leaf, require_policy=True)
+        original = verify_agent_leaf(state, prior, leaf)
         if (original.dispatch_round != number or original.receipt["result_sha256"] != previous["sources"][leaf["path"]]
                 or benchmark_response(original).get("candidate") != previous["next_candidate"]
                 or (leaf["path"] == benchmark.REVIEW and original.receipt["verdict"] != "approve")):

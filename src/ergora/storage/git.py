@@ -680,7 +680,7 @@ def _git_command(git: str, env: dict[str, str], *, allow_file_transport: bool = 
         "core.fsmonitor=false", f"core.hooksPath={os.devnull}", "core.pager=cat", "core.editor=false",
         "core.sshCommand=false", "core.askPass=false", "core.gitProxy=", "core.alternateRefsCommand=",
         f"core.attributesFile={os.devnull}", f"core.excludesFile={os.devnull}", "protocol.allow=never",
-        "core.autocrlf=false", "core.protectNTFS=true", "core.protectHFS=true", "diff.external=",
+        "core.autocrlf=false", "core.protectNTFS=true", "core.protectHFS=true",
         "diff.cachetextconv=false", "credential.helper=", "filter.lfs.clean=", "filter.lfs.smudge=",
         "filter.lfs.process=", "status.submoduleSummary=false", "submodule.recurse=false",
     )
@@ -708,6 +708,8 @@ def offline_git_command(
     env = _sanitized_git_env(sanitized_env=sanitized_env, excluded_roots=excluded)
     resolved_git = _resolve_git_executable(git, env, excluded_roots=excluded)
     command = _git_command(resolved_git, env, allow_file_transport=allow_file_transport)
+    # Only commands reading repository config need to override a local external diff.
+    command.extend(("-c", "diff.external="))
     if arguments[:1] != ("--version",):
         _apply_git_config_env(
             env,

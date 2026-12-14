@@ -1236,13 +1236,21 @@ class TestQuotaDecisionCliAndHttp:
         assert done["status"] == "completed"
         exported = handoff.export_execution_handoff(state, done["run_id"], kind="development-work")
         ho_path = Path(exported["path"])
-        doc = json.loads(ho_path.read_text(encoding="utf-8"))
-        doc["acceptance"]["review_provenance"][0]["substituted"] = True
-        body = {k: v for k, v in doc.items() if k != "handoff_sha256"}
-        doc["handoff_sha256"] = canonical_sha256(body)
-        ho_path.write_bytes(canonical_json_bytes(doc) + b"\n")
-        with pytest.raises(ValueError, match="contradicts verified acceptance"):
-            handoff.inspect_handoff(state, done["run_id"], exported["handoff_id"])
+        for damage in ("missing", "empty", "substituted"):
+            doc = json.loads(json.dumps(exported))
+            doc.pop("path")
+            acceptance = doc["acceptance"]
+            if damage == "missing":
+                del acceptance["review_provenance"]
+            elif damage == "empty":
+                acceptance["review_provenance"] = []
+            else:
+                acceptance["review_provenance"][0]["substituted"] = True
+            body = {k: v for k, v in doc.items() if k != "handoff_sha256"}
+            doc["handoff_sha256"] = canonical_sha256(body)
+            ho_path.write_bytes(canonical_json_bytes(doc) + b"\n")
+            with pytest.raises(ValueError, match="contradicts verified acceptance"):
+                handoff.inspect_handoff(state, done["run_id"], exported["handoff_id"])
 
     def test_sqlite_tampered_missing_or_swapped_binding_fails_closed(
         self,
@@ -1750,63 +1758,6 @@ class TestAdversarialReviewRegressions:
         assert not _provenance._is_matching_fallback_decision(
             bad_mode_entry, "root/review", target_round=1, decision_id=None,
         )
-
-    def test_p1_legacy_handoff_inspect_rejects_injected_review_provenance(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        state, _ = _make_git_project(tmp_path, "p1-legacy-ho")
-        workflow = _install_plan_review_workflow(state, tmp_path, workflow_id="p1-legacy-ho")
-        _install_native_mock_processes(monkeypatch, fail_codex_reviewer_with_quota=False)
-        done = engine.start_run(state, raw_config=_base_config("p1-legacy-ho", workflow, auto_accept=True))
-        assert done["status"] == "completed"
-
-        # Simulate a legacy pre-provenance run (no leaf-bindings.json, no acceptance_report.review_provenance).
-        run_dir = state.root / "autopilot" / "runs" / done["run_id"]
-        (run_dir / "leaf-bindings.json").unlink()
-
-        def make_legacy(doc: dict[str, Any]) -> None:
-            doc["admission"].pop("leaf_bindings_sha256", None)
-            doc["acceptance_report"].pop("review_provenance", None)
-
-        _resign_state(state, done["run_id"], make_legacy)
-        exported = handoff.export_execution_handoff(state, done["run_id"], kind="development-work")
-        expected_legacy_prov = [{
-            "node": "root/review",
-            "declared_backend": "codex",
-            "declared_model": "gpt-5.4",
-            "effective_backend": "codex",
-            "effective_model": "gpt-5.4",
-            "substituted": False,
-            "fallback_decision_id": None,
-            "fallback_reason": None,
-        }]
-        assert exported["acceptance"]["review_provenance"] == expected_legacy_prov
-        assert handoff.inspect_handoff(state, done["run_id"], exported["handoff_id"]) == exported
-
-        # Genuine legacy stored handoff bundle (omitting review_provenance key) still passes inspect_handoff.
-        ho_path = Path(exported["path"])
-        orig_ho = json.loads(ho_path.read_text(encoding="utf-8"))
-        legacy_stored = json.loads(json.dumps(orig_ho))
-        legacy_stored["acceptance"].pop("review_provenance")
-        legacy_body = {key: value for key, value in legacy_stored.items() if key != "handoff_sha256"}
-        legacy_stored["handoff_sha256"] = canonical_sha256(legacy_body)
-        ho_path.write_bytes(canonical_json_bytes(legacy_stored) + b"\n")
-        assert handoff.inspect_handoff(state, done["run_id"], exported["handoff_id"]) == {
-            **legacy_stored,
-            "path": str(ho_path),
-        }
-
-        # Injecting forged/mismatched review_provenance (e.g. substituted=True or empty []) fails closed!
-        for forged_prov in ([], [{**expected_legacy_prov[0], "substituted": True}]):
-            doc = json.loads(json.dumps(orig_ho))
-            doc["acceptance"]["review_provenance"] = forged_prov
-            body = {key: value for key, value in doc.items() if key != "handoff_sha256"}
-            doc["handoff_sha256"] = canonical_sha256(body)
-            ho_path.write_bytes(canonical_json_bytes(doc) + b"\n")
-            with pytest.raises(ValueError, match="contradicts verified acceptance"):
-                handoff.inspect_handoff(state, done["run_id"], exported["handoff_id"])
 
     def test_p2_quota_readers_use_is_link_and_binary_flag(
         self,

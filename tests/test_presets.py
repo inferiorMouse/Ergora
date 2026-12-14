@@ -501,10 +501,13 @@ def test_template_forge_compiles_scoped_ports_and_delivers_the_method(template_f
     port = task if node == _AUTHOR else {'task': task, 'proposal': author_result}
     payload = json.dumps(port, separators=(',', ':')).encode()
     graph = checked['composition']
-    _, prompt = workflows.compile_input(graph, path, payload, 32_768, input_origin='workflow-port', leaf_scope_note=True)
-    assert workflows.LEAF_SCOPE_NOTE.encode() in prompt and prompt.endswith(payload)
+    port_request, prompt = workflows.compile_input(graph, path, payload, 32_768, input_origin='workflow-port')
+    assert port_request["shared_task_bytes"] == len(payload)
+    assert workflows.LEAF_SCOPE_NOTE.encode() + b"Workflow task port (JSON value):\n" + payload in prompt
+    assert all(resource["text"].encode() in prompt for instance in graph["instances"]
+               if instance["path"] == path for resource in instance["resources"])
     with pytest.raises(workflows.PromptCapacityError, match='exceeds the input byte limit'):
-        workflows.compile_input(graph, path, payload, len(prompt) - 1, input_origin='workflow-port', leaf_scope_note=True)
+        workflows.compile_input(graph, path, payload, len(prompt) - 1, input_origin='workflow-port')
 
     # A single selected leaf can consume the same supplied prerequisites without running a sibling.
     run_id = '1' * 32

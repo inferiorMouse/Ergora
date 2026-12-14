@@ -54,6 +54,7 @@ from ergora.storage.assets import (
 from ergora.storage.git import (
     isolated_git_context,
     offline_git_command,
+    parse_diff,
     verify_ref_namespace_no_links,
     verify_worktree_git_dirs,
 )
@@ -308,7 +309,7 @@ def _run_git(
         return False, "", False, str(error)
     if timed_out_err is not None:
         return False, "", False, f"git {args[0]}: {timed_out_err}"
-    text_out = raw_out.decode("utf-8", errors="replace")
+    text_out = raw_out.decode("utf-8", errors="surrogateescape" if "-z" in args else "replace")
     text_err = raw_err.decode("utf-8", errors="replace").strip()
     if truncated:
         return True, text_out, True, ""
@@ -1411,21 +1412,17 @@ def _execute_acceptance_subprocess(
         r_fd, w_fd = os.pipe()
         ack_pair[0], ack_pair[1] = r_fd, w_fd
     try:
-        try:
-            launch_argv, sandboxed, sandbox_err = _acceptance_launch_argv(
-                argv,
-                exec_cwd,
-                scratch_dir,
-                ack_fd=ack_pair[1],
-                workspace_dir=workspace_dir,
-                policy_dir=policy_dir,
-                timeout_seconds=timeout_seconds,
-                safe_path=env.get("PATH", ""),
-                reap_receipt=reap_receipt_path,
-            )
-        except TypeError:
-            # Support test doubles using the legacy 3-arg signature without extra kwargs.
-            launch_argv, sandboxed, sandbox_err = _acceptance_launch_argv(argv, exec_cwd, scratch_dir)
+        launch_argv, sandboxed, sandbox_err = _acceptance_launch_argv(
+            argv,
+            exec_cwd,
+            scratch_dir,
+            ack_fd=ack_pair[1],
+            workspace_dir=workspace_dir,
+            policy_dir=policy_dir,
+            timeout_seconds=timeout_seconds,
+            safe_path=env.get("PATH", ""),
+            reap_receipt=reap_receipt_path,
+        )
         if launch_argv is None or not sandboxed:
             return _AcceptanceExecResult(
                 None, False, False, round(max(0.0, time.monotonic() - started), 4),
@@ -4484,45 +4481,45 @@ def capture_round_evidence(
 
     git_errors: list[str] = []
 
-    def _git_text(args: list[str], *, limit: int = MAX_DIFF_BYTES, required: bool = False) -> tuple[str, bool]:
-        ok, out, trunc, err = _run_git(resolved_ws, args, max_bytes=limit, **git_kw)
+    diff_paths: set[str] = set()
+
+    def _diff(base: str | None, context: int) -> tuple[str, tuple[str, bool]]:
+        if not base:
+            return "", ("", False)
+        args = ["diff", "--no-ext-diff", "--no-textconv"]
+        ok, out, truncated, err = _run_git(
+            resolved_ws, [*args, "--raw", "--numstat", "-z", "--no-abbrev", "--patch", f"-U{context}", base, "--"],
+            max_bytes=MAX_DIFF_BYTES + _MAX_RECEIPT_SIDECAR_BYTES, **git_kw,
+        )
         if not ok:
-            if required:
-                raise ValueError(f"Workspace git {' '.join(args[:2])} failed: {err}")
+            raise ValueError(f"Workspace git diff failed: {err}")
+        changes, _, patch = parse_diff(out.encode("utf-8", errors="surrogateescape"))
+        diff_paths.update(name.decode() for change in changes for name in (change.first, change.last))
+        text, clipped = _truncate_utf8(patch.decode(errors="replace"), MAX_DIFF_BYTES)
+        stat = _git_text([*args, "--stat", base, "--"])[0]
+        return stat, (text, truncated or clipped)
+
+    def _git_text(args: list[str]) -> tuple[str, bool]:
+        ok, out, trunc, err = _run_git(resolved_ws, args, max_bytes=32768, **git_kw)
+        if not ok:
             git_errors.append(f"git {' '.join(args[:2])}: {err}")
-            return "", False
         return out, trunc
 
     empty_tree = (
         _empty_tree_hash(resolved_ws, **git_kw)
         if end_head and (request.round_start_head is None or request.baseline_head is None) else None
     )
-    log_fmt = ["--format=%H", "-n", "500"] if request.strip_commit_subjects else ["--oneline"]
-    if request.round_start_head is not None:
-        round_log, round_log_trunc = (
-            _git_text(["log", "--no-textconv", *log_fmt, f"{request.round_start_head}..HEAD"], limit=32768)
-            if end_head
-            else ("", False)
-        )
-        round_stat = _git_text(["diff", "--no-ext-diff", "--no-textconv", "--stat", request.round_start_head], limit=32768)[0]
-        round_diff = _git_text(["diff", "--no-ext-diff", "--no-textconv", "-U12", request.round_start_head], limit=MAX_DIFF_BYTES, required=True)
-    elif empty_tree is not None:
-        round_log, round_log_trunc = _git_text(["log", "--no-textconv", *log_fmt, "HEAD"], limit=32768)
-        round_stat = _git_text(["diff", "--no-ext-diff", "--no-textconv", "--stat", empty_tree], limit=32768)[0]
-        round_diff = _git_text(["diff", "--no-ext-diff", "--no-textconv", "-U12", empty_tree], limit=MAX_DIFF_BYTES, required=True)
+    log = ["log", "--no-textconv", *(["--format=%H", "-n", "500"] if request.strip_commit_subjects else ["--oneline"])]
+    revision = f"{request.round_start_head}..HEAD" if request.round_start_head else "HEAD"
+    round_log, round_log_trunc = _git_text([*log, revision]) if end_head else ("", False)
+    round_stat, round_diff = _diff(request.round_start_head or empty_tree, 12)
+    if request.baseline_head and request.baseline_head == request.round_start_head:
+        base_log, base_log_trunc, base_stat, base_diff = round_log, round_log_trunc, round_stat, ("", False)
     else:
-        round_log, round_log_trunc, round_stat, round_diff = "", False, "", ("", False)
-    base_log, base_log_trunc = (
-        _git_text(["log", "--no-textconv", *log_fmt, f"{request.baseline_head}..HEAD"], limit=32768)
-        if request.baseline_head and end_head
-        else ("", False)
-    )
-    base_stat = _git_text(["diff", "--no-ext-diff", "--no-textconv", "--stat", request.baseline_head], limit=32768)[0] if request.baseline_head else ""
-    base_diff = (
-        _git_text(["diff", "--no-ext-diff", "--no-textconv", "-U6", request.baseline_head], limit=MAX_DIFF_BYTES)
-        if request.baseline_head and request.baseline_head != request.round_start_head
-        else ("", False)
-    )
+        base_log, base_log_trunc = (
+            _git_text([*log, f"{request.baseline_head}..HEAD"]) if request.baseline_head and end_head else ("", False)
+        )
+        base_stat, base_diff = _diff(request.baseline_head, 6)
     round_diff_bytes = (len(round_diff[0].encode("utf-8")) + 128) if round_diff[0].strip() else 0
     base_diff_bytes = (
         (len(base_diff[0].encode("utf-8")) + 128)
@@ -4562,12 +4559,8 @@ def capture_round_evidence(
         "round_end_head": end_head,
         "git_status_ok": True,
         "git_observations_ok": not git_errors,
-        "git_errors": [],
-        "git_status_short": [],
-        "round_commits": [],
-        "commits_since_baseline": [],
-        "round_diff_stat": "",
-        "baseline_diff_stat": "",
+        "diff_paths": sorted(diff_paths),
+        "evidence_paths": [rel for rel, *_ in collection.files],
         "evidence_entries_examined": collection.visited,
         "evidence_files_discovered": collection.discovered_files,
         "evidence_discovery_incomplete": collection.discovery_incomplete,
@@ -4733,8 +4726,8 @@ def _load_validated_outcome_journal(root: Path, agent_run_id: str) -> dict[str, 
         return None
     if not isinstance(parsed, dict) or parsed.get("agent_run_id") != agent_run_id:
         return None
-    if parsed.get("schema_version") not in (1, 2):
-        return None
+    if type(parsed.get("schema_version")) is not int or parsed["schema_version"] != 2:
+        raise ValueError("Unsupported acceptance outcome journal version")
     if not isinstance(parsed.get("head"), str) or not isinstance(parsed.get("stdout_sha256"), str) or not isinstance(parsed.get("stderr_sha256"), str):
         return None
     return parsed
@@ -4848,6 +4841,8 @@ def _seal_capture_from_outcome_journal(run_dir: Path, agent_run_id: str, outcome
         "round_diff_stat": "",
         "baseline_diff_stat": "",
         "captured_evidence_files": [],
+        "diff_paths": [],
+        "evidence_paths": [],
         "acceptance_check": acc,
         "workspace_repo_view_skipped": "recovered_from_outcome",
     }
@@ -4991,6 +4986,10 @@ def load_verified_round_capture(
         expected_round is None or artifact["round"] == expected_round,
         expected_artifact_sha256 is None or artifact["sha256"] == expected_artifact_sha256,
         receipt.get("instance") == instance,
+        all(isinstance(receipt.get(key), list) and all(isinstance(path, str) and path for path in receipt[key])
+            for key in ("diff_paths", "evidence_paths")),
+        isinstance(receipt.get("captured_evidence_files"), list)
+        and isinstance(receipt.get("evidence_paths"), list) and len(receipt["evidence_paths"]) == len(receipt["captured_evidence_files"]),
         receipt.get("agent_run_id") == agent_run_id,
         type(receipt.get("round")) is int and receipt.get("round") == artifact["round"],
         receipt.get("artifact_uri") == uri,

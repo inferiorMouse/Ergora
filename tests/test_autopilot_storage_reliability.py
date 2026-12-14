@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fixtures.autopilot_support import CLEAN_REVIEW
 
 from ergora.evidence import agent_sources, handoff
 from ergora.improvement import document_corrections
@@ -608,7 +609,7 @@ def test_decide_extend_recovers_budget_exhausted_and_max_rounds(tmp_path: Path) 
         calls[path] = calls.get(path, 0) + 1
         if calls[path] == 1 and path == "root/architecture":
             now_t[0] += 15.0  # Exhaust wall_seconds=10 after first leaf
-        return {"status": "succeeded", "result": {"summary": f"ok {path}", "verdict": "approve"}}
+        return {"status": "succeeded", "result": {"summary": f"ok {path}", "verdict": "approve", "artifacts": CLEAN_REVIEW}}
 
     paused = engine.start_run(
         state,
@@ -661,7 +662,7 @@ def test_decide_extend_recovers_budget_exhausted_and_max_rounds(tmp_path: Path) 
     def runner_reject_once(req: dict[str, Any]) -> dict[str, Any]:
         round_calls[0] += 1
         verdict = "request-changes" if req["round"] == 1 else "approve"
-        return {"status": "succeeded", "result": {"summary": f"r{req['round']}", "verdict": verdict}}
+        return {"status": "succeeded", "result": {"summary": f"r{req['round']}", "verdict": verdict, "artifacts": CLEAN_REVIEW if verdict == "approve" else {}}}
 
     at_max = engine.start_run(
         state,
@@ -716,7 +717,7 @@ def test_retry_failed_run_recovers_cancelled_sibling_and_pre_dispatch_failure(tm
         attempt_num[0] += 1
         if req["leaf"]["path"] == "root/architecture" and attempt_num[0] <= 4:
             return {"status": "failed", "error": "boom"}
-        return {"status": "succeeded", "result": {"summary": "ok", "verdict": "approve"}}
+        return {"status": "succeeded", "result": {"summary": "ok", "verdict": "approve", "artifacts": CLEAN_REVIEW}}
 
     failed = engine.start_run(
         state,
@@ -860,7 +861,7 @@ def test_retry_failed_run_recovers_cancelled_sibling_and_pre_dispatch_failure(tm
     retried_r2 = engine.retry_failed_run(
         state,
         round2_doc["run_id"],
-        leaf_runner=lambda req: {"status": "succeeded", "result": {"summary": "ok", "verdict": "approve"}},
+        leaf_runner=lambda req: {"status": "succeeded", "result": {"summary": "ok", "verdict": "approve", "artifacts": CLEAN_REVIEW}},
     )
     assert retried_r2["status"] == "completed" and retried_r2["round"] == 2
 
@@ -947,12 +948,6 @@ def test_observer_input_single_sources_workspace_mcp_and_enforces_capture_bounda
     }
     observer_input._resources(
         object(), observed, {"path": "root/develop"}, "run123456789", "workspace-task-mcp", receipt={},
-    )
-    assert called == [("demo", "run123456789")]
-
-    called.clear()
-    observer_input._verify_workspace_mcp(
-        object(), observed["run"], observed["input"], {"path": "root/develop"}, "run123456789", {},
     )
     assert called == [("demo", "run123456789")]
 
@@ -1403,6 +1398,7 @@ def test_gated_workspace_run_skips_workspace_lock_and_observer_capture_size_prec
         "artifact_uri": f"workspace/{locator}",
         "artifact_sha256": digest,
         "artifact_size": oversized,
+        "diff_paths": [], "evidence_paths": [], "captured_evidence_files": [],
     }
     artifact = {
         "instance": "root/develop",
@@ -1462,21 +1458,22 @@ def test_observer_retry_costs_replay_grammar_and_unknown_cancelled_metering(
 
     # 2. Dispatched cancelled attempt reopened by budget_extended with missing metering -> metered=False (NOT 0!).
     events_ext = [
-        {"event": "leaf_dispatched", "details": {"round": 1, "node": "root/review", "agent_run_id": "c1", "input_digest": "d1"}},
+        {"event": "leaf_dispatched", "details": {"round": 1, "node": "root/review", "agent_run_id": "c1", "input_digest": "d1",
+                                                 "dispatch_budget": {"wall_seconds": 10, "max_rounds": 1}}},
         {"event": "leaf_failed", "details": {"round": 1, "node": "root/review", "agent_run_id": "c1", "status": "cancelled", "elapsed_seconds": 1.2}},
         {"event": "budget_extended", "details": {"round": 1, "previous_budget": {"wall_seconds": 10}, "updated_budget": {"wall_seconds": 60}}},
         {"event": "leaf_dispatched", "details": {"round": 1, "node": "root/review", "agent_run_id": "c2", "input_digest": "d2"}},
         {"event": "leaf_completed", "details": {"round": 1, "node": "root/review", "agent_run_id": "c2"}},
     ]
     fake_observed = {
-        "run": {"id": "c1", "project": "obs-proj", "role": "reviewer", "status": "cancelled", "input_digest": "d1"},
+        "telemetry": {"attempt_id": "c1", "source": "codex", "available": False},
+        "run": {"id": "c1", "binding": {"tool": "codex"}, "project": "obs-proj", "role": "reviewer", "status": "cancelled", "input_digest": "d1"},
         "input": {"available": True, "digest": "d1", "request": {"instance": "root/review", "preview_sha256": "p" * 64}},
     }
     with monkeypatch.context() as mp:
         mp.setattr(observer_input.agent_sources, "find_run", lambda *a, **kw: fake_observed["run"])
         mp.setattr(observer_input.runs, "inspect_run", lambda *a, **kw: fake_observed)
         mp.setattr(_agent_receipts, "read_bound_leaf_task", lambda *a, **kw: (1, b"task"))
-        mp.setattr(observer_input, "_usage", lambda *a, **kw: (None, None))
         costs_ext, metered_ext, _ = observer_input._retry_costs(state, run_dir, run, [leaf], events_ext)
     assert costs_ext == {"c1": None}
     assert metered_ext is False
@@ -1489,7 +1486,7 @@ def test_observer_retry_costs_replay_grammar_and_unknown_cancelled_metering(
             observer_input._retry_costs(state, run_dir, run, [leaf], events_ext)
 
 
-def test_acceptance_admission_binding_size_cap_and_legacy_compat(
+def test_acceptance_admission_binding_size_cap_and_missing_record(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Opening binding defeats run.json+sidecar strip; base runs stay compat; oversized commands are rejected."""
@@ -1539,7 +1536,7 @@ def test_acceptance_admission_binding_size_cap_and_legacy_compat(
     with pytest.raises(ValueError, match="admission record is missing"):
         _store.load_admitted_acceptance_command(run_dir, doc)
 
-    # 3. Legacy base workspace run (no opening acceptance_command_record_sha256 anywhere) returns None cleanly.
+    # Even a workspace with no command needs its original admission record.
     legacy = engine.start_run(
         state,
         raw_config={
@@ -1569,7 +1566,8 @@ def test_acceptance_admission_binding_size_cap_and_legacy_compat(
             row["details"].pop("acceptance_command_record_sha256", None)
         ev_lines.append(json.dumps(row))
     ev_path.write_text("\n".join(ev_lines) + "\n", encoding="utf-8")
-    assert _store.load_admitted_acceptance_command(leg_dir, leg_doc) is None
+    with pytest.raises(ValueError, match="immutable opening witness"):
+        _store.load_admitted_acceptance_command(leg_dir, leg_doc)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux Landlock, /proc marker scan, and POSIX permissions")
@@ -1812,10 +1810,10 @@ def test_handoff_reopens_producer_and_preverify_generation_invalidates(
         autopilot_handoff._verify_run_acceptance(run_dir, doc, ok_run["run_id"])
 
 
-def test_legacy_dispatch_budget_carryover_atomic_retry_and_observer_reopen(
+def test_dispatch_budget_carryover_atomic_retry_and_observer_reopen(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Legacy budget fallback, carryover rollback, crash-atomic retry event, and observer cost/size caps."""
+    """Frozen dispatch budget, carryover rollback, crash-atomic retry event, and observer cost/size caps."""
     from ergora.autopilot import _agent_receipts, _events, _scheduler, _store, engine, observer_input
     from ergora.configuration import projects
     from ergora.storage.artifacts import LocalReadOnlyArtifactStore
@@ -1860,11 +1858,8 @@ def test_legacy_dispatch_budget_carryover_atomic_retry_and_observer_reopen(
     _, after_bad = _store.load_run_state(state, paused["run_id"])
     assert after_bad["config"]["budget"]["max_rounds"] == orig_max_rounds
 
-    # 2. Legacy node without dispatch_budget survives decide extend via admission["initial_budget"] snapshot!
+    # An extension preserves the original dispatch budget in the archived round.
     leaf = doc["leaves"][0]
-    doc["node_states"][leaf["path"]].pop("dispatch_budget", None)
-    with _store.state_lock(run_dir):
-        _store.save_run_state(run_dir, doc)
     extended = engine.decide_run(
         state,
         paused["run_id"],
@@ -1872,13 +1867,13 @@ def test_legacy_dispatch_budget_carryover_atomic_retry_and_observer_reopen(
         engine.DecisionOptions(
             expected_decision_id=paused["pending_decision"]["decision_id"],
             max_rounds=3,
-            note="valid extend on legacy node",
+            note="extend the round limit",
             auto_advance=False,
         ),
     )
-    assert extended["admission"]["initial_budget"]["max_rounds"] == 1
     assert extended["config"]["budget"]["max_rounds"] == 3
-    hdr = "\n".join(_agent_receipts.task_header(extended, leaf, 1))
+    original = {**extended, **extended["round_history"][0]}
+    hdr = "\n".join(_agent_receipts.task_header(original, leaf, 1))
     assert "(round 1/1)" in hdr
     _, doc = _store.load_run_state(state, paused["run_id"])
 
@@ -2443,7 +2438,7 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
         0, False, False, 0.25, b"ok\n", False, b"", False, None, True, True, True,
     )
     acc_spec = {"argv": ["true"], "isolation": "detached-worktree", "timeout_seconds": 30, "expose_output": False}
-    _workspace._persist_acceptance_outcome(
+    outcome_path = _workspace._persist_acceptance_outcome(
         out_run,
         "aidrec01",
         fake_res,
@@ -2460,7 +2455,12 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
         },
         post_observed=False,
     )
+    raw_journal = outcome_path.read_bytes()
+    outcome_path.write_bytes(assets.canonical_json_bytes({**assets.decode_record(raw_journal), "schema_version": 1}))
+    with pytest.raises(ValueError, match="Unsupported acceptance outcome journal"):
+        _workspace.load_verified_round_capture(out_run, instance="root/develop", agent_run_id="aidrec01")
     assert not (ws_art_dir / "ws-aidrec01.md").exists()
+    outcome_path.write_bytes(raw_journal)
     rec_receipt, rec_art = _workspace.load_verified_round_capture(
         out_run, instance="root/develop", agent_run_id="aidrec01", expected_round=1,
     )
@@ -2507,7 +2507,6 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
     assert conflict is True
 
     # 9. Shared verify_completed_final_decision explicitly distinguishes observer read-only auto-accept from handoff,
-    # and recognizes historical reviewer rows even when rebound leaves carry review_requirement!
     from ergora.autopilot import _store
 
     ro_run = {
@@ -2517,7 +2516,7 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
         "leaves": [{"path": "root/a", "short_path": "a", "role": "analyst", "readonly_safe": True}],
         "acceptance_report": {
             "schema_version": 1, "run_id": "ro-run", "project": "p", "manifest_digest": "b" * 64,
-            "round": 1, "verdict": "accepted", "all_reviews_approved": False, "review_verdicts": [],
+            "round": 1, "verdict": "accepted", "all_reviews_approved": False, "review_verdicts": [], "review_provenance": [],
         },
     }
     ro_dir = tmp_path / "ro-run"
@@ -2532,28 +2531,6 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
         )
     with pytest.raises(ValueError, match="final acceptance"):
         handoff._verify_run_acceptance(ro_dir, ro_run, "ro-run", verify_acceptance_command=False)
-    # Historical reviewer rows (without review_requirement) pass even when rebound leaves inject review_requirement!
-    hist_run = {
-        "schema_version": 1,
-        "run_id": "hist-run", "project": "p", "manifest_digest": "c" * 64, "round": 1, "status": "completed",
-        "config": {"loop": {}}, "checkpoints": {"final_accept": {"mode": "auto"}}, "decision_history": [],
-        "leaves": [{"path": "root/rev", "short_path": "rev", "role": "reviewer"}],
-        "acceptance_report": {
-            "schema_version": 1, "run_id": "hist-run", "project": "p", "manifest_digest": "c" * 64,
-            "round": 1, "verdict": "accepted", "all_reviews_approved": True,
-            "review_verdicts": [{"node": "rev", "verdict": "approve"}],
-        },
-    }
-    hist_dir = tmp_path / "hist-run"
-    hist_dir.mkdir()
-    rebound_hist = [{"path": "root/rev", "short_path": "rev", "role": "reviewer", "review_requirement": "required"}]
-    hist_src, _, _ = _store.verify_completed_observer_decision(
-        hist_dir,
-        hist_run,
-        leaves=rebound_hist,
-        verified_receipts=[{"node": "root/rev", "short_node": "rev", "role": "reviewer", "verdict": "approve"}],
-    )
-    assert hist_src == "auto_accept"
 
     # 10. 220-byte destination filename publishes cleanly; 2-link pending journal recovers via jtmp!
     long_name = "a" * 215 + ".json"
@@ -2620,7 +2597,7 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
         assert un_rec["acceptance_check"]["executed"] is False
         assert un_rec["acceptance_check"]["passed"] is False
         assert un_rec["acceptance_check"]["reason"] == "sandbox_unavailable: test"
-        assert [f["relpath"] for f in un_rec["captured_evidence_files"]] == ["proof.log"]
+        assert un_rec["evidence_paths"] == [f["path"] for f in un_rec["captured_evidence_files"]] == ["proof.log"]
         loaded_rec, _ = _workspace.load_verified_round_capture(
             un_run, instance="root/develop", agent_run_id="unhost01", expected_round=1,
         )

@@ -18,7 +18,7 @@ from typing import Any
 from weakref import WeakValueDictionary
 
 import pytest
-from fixtures.autopilot_support import install_reader, install_training_dag, install_workspace_workflow
+from fixtures.autopilot_support import CLEAN_REVIEW, install_reader, install_training_dag, install_workspace_workflow
 from fixtures.workflow_support import (
     EXAMPLES,
     write_bundle,
@@ -43,6 +43,7 @@ from ergora.autopilot import (
     _agent_receipts,
     _dispatch,
     _events,
+    _projections,
     _scheduler,
     _store,
     _types,
@@ -60,6 +61,10 @@ from ergora.storage.state import State
 pytestmark = pytest.mark.usefixtures("supported_headless_preflight")
 
 
+_RUN_FORMAT = {
+    "schema_version": 1, "kind": "autopilot-run", "dependency_graph_version": 2,
+    "render_policy": workflow_definitions.RENDER_POLICY, "projection_policy": _projections.PROJECTION_POLICY_V1,
+}
 _DEMO_BASELINE_SHA = "a" * 64
 _DEMO_SOURCE_SHA = "b" * 64
 _DEMO_FLOW_MAP_RESPONSE = json.dumps(
@@ -711,13 +716,10 @@ def test_manifest_agent_paths_must_be_unique_at_start_and_readback(tmp_path, fro
         _store.bind_frozen_review_requirements(tmp_path, run)
 
 
-def test_readback_keeps_historical_leaf_subset_and_order(tmp_path, frozen_leaf_selection):
+def test_readback_requires_frozen_reviewer_requirements(tmp_path, frozen_leaf_selection):
     _, run = frozen_leaf_selection
-    run["leaves"].pop()
-    bound = _store.bind_frozen_review_requirements(tmp_path, run)
-    assert [leaf["path"] for leaf in bound] == ["root/work", "root/review", "root/optional"]
-    assert [leaf.get("review_requirement") for leaf in bound] == [None, "required", "advisory"]
-    assert all("review_requirement" not in leaf for leaf in run["leaves"])
+    with pytest.raises(ValueError, match="review_requirement"):
+        _store.bind_frozen_review_requirements(tmp_path, run)
 
 
 class _ManualClock:
@@ -864,7 +866,7 @@ def test_saved_checkpoint_requires_a_numeric_expiry_without_blocking_stop(tmp_pa
     run_dir.mkdir(parents=True)
     pending = {"decision_id": "fixture-decision", "node": "root/check", "short_node": "check",
                "phase": "before", "expires_at": "1970-01-01T00:01:39.750000Z", **expiry}
-    saved = _store.save_run_state(run_dir, {"schema_version": 1, "kind": "autopilot-run", "run_id": run_id,
+    saved = _store.save_run_state(run_dir, {**_RUN_FORMAT, "run_id": run_id,
                                             "status": "awaiting_decision", "round": 1, "decision_history": [],
                                             "pending_decision": pending})
     state_path = run_dir / "state.json"
@@ -886,7 +888,7 @@ def test_saved_checkpoint_requires_a_numeric_expiry_without_blocking_stop(tmp_pa
         return
 
     observed = engine.inspect_run(state, run_id, clock=clock)
-    assert observed.pop("resource_meter") == {
+    assert observed["resource_meter"] == {
         "attempt_total_leaf_wall_ms": 0, "total_leaf_wall_ms": 0, "total_prompt_bytes": 0, "completed_leaves": 0, "round_index": 1,
     }
     assert observed == ({**saved, "checkpoint_overdue": True} if overdue else saved)
@@ -2854,7 +2856,7 @@ def test_bounded_parallel_dag_execution_and_concurrency_cap(tmp_path: Path):
     def review_runner(req: dict[str, Any]) -> dict[str, Any]:
         short = req["leaf"]["short_path"]
         rev_barrier.wait()
-        return {"status": "succeeded", "result": {"summary": f"reviewed {short}", "verdict": "approve", "artifacts": _CLEAN_REVIEW}}
+        return {"status": "succeeded", "result": {"summary": f"reviewed {short}", "verdict": "approve", "artifacts": CLEAN_REVIEW}}
 
     rev_run = engine.start_run(
         state,
@@ -3703,55 +3705,13 @@ print(json.dumps({{"type": "turn.completed"}}))
     assert len(appended) == 1
 
 
-def test_legacy_resume_reconciliation_and_crash_recovery(
+def test_resume_reconciliation_and_crash_recovery(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
     state, _ = _make_project(tmp_path, "ap-proj")
     install_training_dag(state, tmp_path / "workflows")
     wf = install_training_dag(state, tmp_path, require_flow_map=False)
-
-    # Historical schema_version=1 state (no dependency_graph_version, no max_concurrency, empty depends_on)
-    # must resume strictly serially in original leaf order.
-    legacy = engine.start_run(
-        state,
-        raw_config={
-            "project": "ap-proj",
-            "workflow": wf,
-            "goal": "Legacy serial resume",
-            "auto_accept": True,
-        },
-        options=engine.StartOptions(auto_advance=False),
-    )
-    legacy_dir = state.root / "autopilot" / "runs" / legacy["run_id"]
-    legacy_doc = engine.inspect_run(state, legacy["run_id"])
-    legacy_doc.pop("dependency_graph_version", None)
-    legacy_doc["config"]["budget"].pop("max_concurrency", None)
-    for leaf in legacy_doc["leaves"]:
-        leaf["depends_on"] = []
-    _store.save_run_state(legacy_dir, legacy_doc)
-
-    legacy_order: list[str] = []
-    legacy_active = [0]
-    legacy_max_active = [0]
-    legacy_lock = threading.Lock()
-
-    def serial_runner(req: dict[str, Any]) -> dict[str, Any]:
-        with legacy_lock:
-            legacy_active[0] += 1
-            legacy_max_active[0] = max(legacy_max_active[0], legacy_active[0])
-            legacy_order.append(req["leaf"]["short_path"])
-        try:
-            time.sleep(0.01)
-            return {"status": "succeeded", "result": {"summary": "ok", "verdict": "approve"}}
-        finally:
-            with legacy_lock:
-                legacy_active[0] -= 1
-
-    resumed_legacy = engine.advance_run(state, legacy["run_id"], leaf_runner=serial_runner)
-    assert resumed_legacy["status"] == "completed"
-    assert legacy_max_active[0] == 1
-    assert legacy_order == ["flow/map", "analysis/design", "analysis/profile", "kernel/assess", "measurement/review"]
 
     # Sibling cancelled by batch_abort during needs_reconciliation resets to pending so DAG completes on recovery.
     rec_run = engine.start_run(
@@ -3899,7 +3859,7 @@ def test_archived_status_counts_retained_attempts_without_measured_prompt_sizes(
     retained = {"status": "completed", "last_run_id": "first", "elapsed_seconds": 0.25}
     second = {**retained, "last_run_id": "second", "elapsed_seconds": None}
     _store.save_run_state(directory, {
-        "schema_version": 1, "kind": "autopilot-run", "run_id": run_id, "round": 2, "status": "completed",
+        **_RUN_FORMAT, "run_id": run_id, "round": 2, "status": "completed",
         "round_history": [{"round": 1, "node_states": {"root/a": retained}}],
         "node_states": {"root/a": retained, "root/b": second},
     })
@@ -3919,14 +3879,14 @@ def test_retry_meter_marks_missing_historical_measurements_unavailable(tmp_path)
     assert meter["attempt_total_leaf_wall_ms"] is None
 
 
-def test_event_page_preserves_legacy_sequences_and_journal_order(tmp_path: Path, capsys):
+def test_event_page_preserves_recorded_sequences_and_journal_order(tmp_path: Path, capsys):
     state = State(tmp_path)
     run_id = "0123456789abcdef"
     run_dir = state.root / "autopilot" / "runs" / run_id
     run_dir.mkdir(parents=True)
-    _store.save_run_state(run_dir, {"kind": "autopilot-run", "schema_version": 1, "run_id": run_id})
+    _store.save_run_state(run_dir, {**_RUN_FORMAT, "run_id": run_id})
     (run_dir / "events.jsonl").write_bytes(
-        b'{"seq":9,"event":"first"}\n\ninvalid journal record\n{"event":"legacy"}\n'
+        b'{"seq":9,"event":"first"}\n\ninvalid journal record\n{"seq":3,"event":"second"}\n'
         b'{"seq":8,"event":"third"}\n{"seq":2,"event":"last"}\n'
     )
 
@@ -3938,7 +3898,7 @@ def test_event_page_preserves_legacy_sequences_and_journal_order(tmp_path: Path,
     common = {"schema_version": 1, "run_id": run_id, "latest_seq": 2, "total_events": 4}
     assert read_page(0, 3) == {
         **common, "after_seq": 0, "limit": 3, "last_seq": 2, "truncated": True, "has_more": False,
-        "events": [{"seq": 3, "event": "legacy"}, {"seq": 8, "event": "third"}, {"seq": 2, "event": "last"}],
+        "events": [{"seq": 3, "event": "second"}, {"seq": 8, "event": "third"}, {"seq": 2, "event": "last"}],
     }
     assert read_page(3, 1) == {
         **common, "after_seq": 3, "limit": 1, "last_seq": 9, "truncated": False, "has_more": True,
@@ -3956,7 +3916,7 @@ def test_event_page_discards_unselected_records(tmp_path: Path, monkeypatch, aft
     run_id = "0123456789abcdef"
     run_dir = state.root / "autopilot" / "runs" / run_id
     run_dir.mkdir(parents=True)
-    _store.save_run_state(run_dir, {"kind": "autopilot-run", "schema_version": 1, "run_id": run_id})
+    _store.save_run_state(run_dir, {**_RUN_FORMAT, "run_id": run_id})
     count = 200
     with (run_dir / "events.jsonl").open("w", encoding="utf-8") as journal:
         for seq in range(1, count + 1):
@@ -3969,9 +3929,9 @@ def test_event_page_discards_unselected_records(tmp_path: Path, monkeypatch, aft
     retained: WeakValueDictionary[int, TrackedEvent] = WeakValueDictionary()
     peak = 0
 
-    def track(raw: bytes | None, fallback_seq: int | None = None) -> dict[str, Any] | None:
+    def track(raw: bytes | None) -> dict[str, Any] | None:
         nonlocal peak
-        parsed = parse(raw, fallback_seq)
+        parsed = parse(raw)
         if parsed is None:
             return None
         event = TrackedEvent(parsed)
@@ -4007,17 +3967,12 @@ def test_event_journal_bounds_sanitization_and_tui_cache(tmp_path: Path):
     raw_lines = (run_dir / "events.jsonl").read_bytes().splitlines()
     assert all(len(line) <= _events.MAX_EVENT_LINE_BYTES for line in raw_lines)
 
-    # Legacy >270 KiB events.jsonl without seq fields continues monotonically without resetting
-    legacy_dir = tmp_path / "legacy-events"
-    legacy_dir.mkdir()
-    with (legacy_dir / "events.jsonl").open("wb") as handle:
-        for idx in range(30):
-            handle.write(
-                json.dumps({"timestamp": "2026-01-01T00:00:00Z", "event": "note", "details": {"blob": f"{idx}-" + "x" * 10_000}}).encode("utf-8")
-                + b"\n"
-            )
-    next_legacy = _events.append_event(legacy_dir, "run_completed", {"round": 1})
-    assert next_legacy["seq"] == 31
+    # A journal without sequence numbers cannot establish an append position.
+    unsequenced = tmp_path / "unsequenced"
+    unsequenced.mkdir()
+    (unsequenced / "events.jsonl").write_bytes(b'{"event":"note"}\n')
+    with pytest.raises(ValueError, match="sequence number"):
+        _events.append_event(unsequenced, "run_completed", {"round": 1})
 
     # Oversized raw line injected externally into events.jsonl is skipped safely without OOM
     with (run_dir / "events.jsonl").open("ab") as handle:
@@ -5925,6 +5880,7 @@ def test_probe13_required_flow_map_missing_producer_dependency_blocked(tmp_path:
         },
     ):
         probe_run: dict[str, Any] = {
+            **_RUN_FORMAT,
             "project": "demo-proj",
             "config": {"mode": "text-only", "budget": {"max_prompt_bytes": 65_536}},
             "leaves": [producer_leaf, other_leaf, bad_consumer],
@@ -6970,7 +6926,7 @@ def test_opening_leaf_scope_and_exact_prompt_boundary(tmp_path, workflow, scoped
     config = {"project": "demo-proj", "workflow": workflow, "goal": "测量 UTF-8 边界" * 64}
     options = engine.StartOptions(auto_advance=False)
     run = engine.start_run(state, raw_config=config, options=options)
-    assert run["render_policy"] == workflow_definitions.RENDER_POLICY_V3
+    assert run["render_policy"] == workflow_definitions.RENDER_POLICY
     composition = workflow_definitions.inspect_manifest(
         _store.run_dir(state, run["run_id"]) / "manifest", material=True,
     )["composition"]
@@ -7638,7 +7594,6 @@ _REVIEW_CONFIG = {"project": "demo-proj", "workflow": "engineering-review",
                   "goal": "Review candidate changes", "auto_accept": True}
 _CORRECTNESS = "root/correctness"
 
-_CLEAN_REVIEW = {"response": json.dumps({"findings": [], "evidence": [], "limitations": []})}
 _FINDING = {"trigger": "Load a narrow input into a wide layer", "file": "shape.py", "line": 12, "severity": "P1", "summary": "Width mismatch", "fix": "Project width"}
 
 
@@ -7749,7 +7704,7 @@ def test_project_leaf_skill_cli_freezes_selected_version_across_registry_changes
 
     def inspect_prompt(request):
         prompts[request["leaf"]["path"]] = (request["input_dir"] / "prompt.txt").read_text(encoding="utf-8")
-        return {"status": "succeeded", "result": {"summary": "Checked", "verdict": "approve", "artifacts": _CLEAN_REVIEW}}
+        return {"status": "succeeded", "result": {"summary": "Checked", "verdict": "approve", "artifacts": CLEAN_REVIEW}}
 
     resumed = engine.advance_run(State(state.root), started["run_id"], leaf_runner=inspect_prompt)
     assert resumed["status"] == "completed", resumed["stop_reason"]
@@ -7848,7 +7803,7 @@ def test_leaf_skill_survives_reopen_only_in_selected_prompt(tmp_path, capsys, mo
     prompts = {}
     def inspect_prompt(request):
         prompts[request["leaf"]["path"]] = (request["input_dir"] / "prompt.txt").read_text(encoding="utf-8")
-        return {"status": "succeeded", "result": {"summary": "Checked", "verdict": "approve", "artifacts": _CLEAN_REVIEW}}
+        return {"status": "succeeded", "result": {"summary": "Checked", "verdict": "approve", "artifacts": CLEAN_REVIEW}}
     reopened = engine.advance_run(State(state.root), started["run_id"], leaf_runner=inspect_prompt)
     assert reopened["status"] == "completed", reopened["stop_reason"]
     assert set(prompts) == {_CORRECTNESS, "root/architecture", "root/code-quality", "root/test-quality"}
@@ -9063,7 +9018,7 @@ def test_native_packet_review_recovers_only_confirmed_delivery_failure(tmp_path,
     def command(self, request):
         scope = json.loads(Path(request.task_mcp["args"][-3]).read_bytes())
         calls.append(scope["instance"])
-        reply = {"summary": "Reviewed", "decision": "approve", "artifacts": _CLEAN_REVIEW}
+        reply = {"summary": "Reviewed", "decision": "approve", "artifacts": CLEAN_REVIEW}
         return workspace_reply(request, reply, read=len(calls) != 4)
 
     monkeypatch.setattr(AntigravityBackend, "command", command)
@@ -9238,7 +9193,7 @@ def test_contradictory_engineering_approval_fails_acceptance_and_replay(tmp_path
         if contract == "missing-trigger":
             del row["trigger"]
         response = json.dumps({"findings": [row], "evidence": [], "limitations": []})
-        artifacts = {"response": response} if request["leaf"]["path"] == _CORRECTNESS else _CLEAN_REVIEW
+        artifacts = {"response": response} if request["leaf"]["path"] == _CORRECTNESS else CLEAN_REVIEW
         decision = "request-changes" if contract == "missing-trigger" and request["leaf"]["path"] == _CORRECTNESS else "approve"
         return {"status": "succeeded", "result": {"decision": decision, "artifacts": artifacts}}
 

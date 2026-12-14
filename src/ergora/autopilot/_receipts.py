@@ -6,9 +6,9 @@ from ergora.evidence import agent_sources
 from ergora.storage.state import State
 
 
-def verify_leaf(state: State, run: dict, leaf: dict, *, require_policy: bool = False) -> VerifiedLeafReceipt:
+def verify_leaf(state: State, run: dict, leaf: dict) -> VerifiedLeafReceipt:
     if "capability" not in leaf:
-        return _agent_receipts.verify_agent_leaf(state, run, leaf, require_policy=require_policy)
+        return _agent_receipts.verify_agent_leaf(state, run, leaf)
     path = leaf["path"]
     node = _agent_receipts.completed_node(run, path)
     run_id = node["last_run_id"]

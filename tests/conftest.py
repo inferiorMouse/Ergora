@@ -123,3 +123,16 @@ def source_task_mcp(tmp_path, monkeypatch):
     (packages / "dependencies.pth").write_text("\n".join(dependencies) + "\n", encoding="utf-8", newline="\n")
     monkeypatch.setattr(sys, "executable", str(interpreter / "bin/python"))
     return interpreter
+
+
+@pytest.fixture
+def landlocked_task_mcp(source_task_mcp, monkeypatch):
+    """Grant the isolated child read access to the staged Python installation."""
+    from ergora.runtime import landlock
+
+    build = landlock.build_policy
+
+    def with_interpreter(mode, *, extra_readonly_paths, **options):
+        return build(mode, extra_readonly_paths=[*extra_readonly_paths, source_task_mcp], **options)
+
+    monkeypatch.setattr(landlock, "build_policy", with_interpreter)

@@ -877,15 +877,8 @@ def test_antigravity_result_attributes_unresolved_active_tool_to_step_update():
     sys.platform != "linux" or not landlock.probe_landlock().supported,
     reason="Requires Linux kernel with Landlock LSM",
 )
+@pytest.mark.usefixtures("landlocked_task_mcp")
 def test_antigravity_task_mcp_kernel_enforces_isolation_and_hook_allowlist(tmp_path, monkeypatch):
-    from ergora._paths import IMPORT_ROOT
-
-    build = landlock.build_policy
-
-    def with_source_root(mode, *, extra_readonly_paths, **options):
-        return build(mode, extra_readonly_paths=[*extra_readonly_paths, IMPORT_ROOT], **options)
-
-    monkeypatch.setattr(landlock, "build_policy", with_source_root)
     fake_home = tmp_path / "host-home"
     host_gemini = fake_home / ".gemini" / "antigravity-cli"
     host_gemini.mkdir(parents=True)
@@ -1014,18 +1007,11 @@ def test_antigravity_task_mcp_kernel_enforces_isolation_and_hook_allowlist(tmp_p
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity task-mcp requires Linux Landlock LSM")
+@pytest.mark.usefixtures("landlocked_task_mcp")
 def test_antigravity_task_mcp_host_cleanup_covers_failed_timeout_and_stop(tmp_path, monkeypatch):
     if not landlock.probe_landlock().supported:
         pytest.skip("Linux Landlock LSM is unavailable in this kernel")
 
-    from ergora._paths import IMPORT_ROOT
-
-    build = landlock.build_policy
-
-    def with_source_root(mode, *, extra_readonly_paths, **options):
-        return build(mode, extra_readonly_paths=[*extra_readonly_paths, IMPORT_ROOT], **options)
-
-    monkeypatch.setattr(landlock, "build_policy", with_source_root)
     fake_home = tmp_path / "host-home"
     host_cli = fake_home / ".gemini" / "antigravity-cli"
     host_cli.mkdir(parents=True)

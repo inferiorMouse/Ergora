@@ -1040,28 +1040,25 @@ def test_standalone_graph_charges_parallel_results_to_one_budget(parallel_graph,
     assert max(original_sizes) <= 180 < sum(original_sizes)
 
 
-def _assert_graph_port_bundle(directory, task, *, scoped):
+def _assert_graph_port_bundle(directory, task):
     prepared = workflows.inspect_input(directory, material=True)
     request = prepared['request']
     raw = json.dumps(task, ensure_ascii=False, separators=(',', ':')).encode()
     assert (directory / 'task.txt').read_bytes() == raw
     assert request['task_sha256'] == hashlib.sha256(raw).hexdigest()
-    assert request.get('leaf_scope_note', False) is scoped
+    assert request['leaf_scope_note'] is True
     leaf = next(node for node in prepared['composition']['instances'] if node['path'] == request['instance'])
-    note = workflows.LEAF_SCOPE_NOTE if scoped else ''
+    note = workflows.LEAF_SCOPE_NOTE
     prompt = (directory / 'prompt.txt').read_bytes()
     label = (note + 'Workflow task port (JSON value):\n').encode()
-    if 'shared_task_bytes' in request:
-        assert request['shared_task_bytes'] == len(raw)
-        assert label + raw in prompt
-        for resource in leaf['resources']:
-            assert resource['text'].encode() in prompt
-    else:
-        assert prompt == leaf['prompt'].encode() + b'\n\n' + label + raw
+    assert request['shared_task_bytes'] == len(raw)
+    assert label + raw in prompt
+    for resource in leaf['resources']:
+        assert resource['text'].encode() in prompt
 
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='Recoverable standalone graphs require Linux/WSL2')
-@pytest.mark.parametrize('case', ['resume', 'archived-rendering', 'lost-outcome', 'unknown', 'expired', 'clock', 'project', 'result-budget',
+@pytest.mark.parametrize('case', ['resume', 'lost-outcome', 'unknown', 'expired', 'clock', 'project', 'result-budget',
                                   'route-before', 'route-after', 'route-none'])
 def test_standalone_graph_resume_retains_the_original_work(prepared, tmp_path, case):
     import signal
@@ -1130,14 +1127,6 @@ def controlled(backend, request):
 
 backends.CodexBackend.command = controlled
 backends.CodexBackend.check_invocation = lambda self: None
-if case == 'archived-rendering' and checkpoint != 'none':
-    # Create a historical opening before its authority hash and first reservation are written.
-    preflight = graphs.preflight_graph
-    def historical_opening(*args, **kwargs):
-        encoded, fixed, options = preflight(*args, **kwargs)
-        del options['render_policy']
-        return encoded, fixed, options
-    graphs.preflight_graph = historical_opening
 if case == 'result-budget':
     graphs.RESULT_LIMIT = 1200
 if clock_jump == 'jump':
@@ -1371,9 +1360,9 @@ raise SystemExit(main(sys.argv[6:]))
         _assert_resumed_route(settled, saved, choice, original_run, repeated, observed, task, new_leaves, state)
         return
     next_leaf, = new_leaves
-    assert ('render_policy' in saved) == (case != 'archived-rendering')
-    _assert_graph_port_bundle(directory / 'input-1', task, scoped=case != 'archived-rendering')
-    _assert_graph_port_bundle(directory / 'input-2', first_result['document'], scoped=case != 'archived-rendering')
+    assert saved['render_policy'] == workflows.RENDER_POLICY
+    _assert_graph_port_bundle(directory / 'input-1', task)
+    _assert_graph_port_bundle(directory / 'input-2', first_result['document'])
     assert next_leaf['instance'] == 'root/second' and next_leaf['run_id'] != first['run_id']
     assert [row['task'] for row in observed] == [task, first_result['document']]
     if case == 'result-budget':
@@ -1475,6 +1464,9 @@ def test_inspect_graph_joins_original_attempts_after_a_lost_reply(parallel_graph
     # Observe one exact receipt if the coordinator replaces it between stat and open.
     before_publication = {name: value for name, value in receipt.items() if name != 'outputs'}
     before_publication.update(status='incomplete', leaves=[])
+    receipt_path.write_text(json.dumps({**before_publication, "render_policy": 1}), encoding="utf-8")
+    assert main(argv) == 2
+    assert "Unsupported leaf render policy" in capsys.readouterr().err
     receipt_path.write_text(json.dumps(before_publication), encoding='utf-8')
     staged_receipt = receipt_path.with_name('staged.json')
     staged_receipt.write_bytes(raw)
@@ -4230,8 +4222,8 @@ else:
         assert len(list(destination.glob('input-*'))) == len(leaves)
     elif reason is None:
         assert receipt['status']=='succeeded'
-        assert receipt['render_policy'] == workflows.RENDER_POLICY_V3
-        _assert_graph_port_bundle(destination / 'input-1', task, scoped=True)
+        assert receipt['render_policy'] == workflows.RENDER_POLICY
+        _assert_graph_port_bundle(destination / 'input-1', task)
         _assert_profile_consumed_map(calls, task, case, original_flow)
 
         def original_reply(path):

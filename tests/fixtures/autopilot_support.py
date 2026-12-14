@@ -12,6 +12,8 @@ from ergora.definitions import agents, workflows
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import State
 
+CLEAN_REVIEW = {"response": json.dumps({"findings": [], "evidence": [], "limitations": []})}
+
 
 def analysis_agent(state: State, stage: Path, role: str) -> dict:
     """Keep the mixed backend and role constraints independent of the bundled catalog."""

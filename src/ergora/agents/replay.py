@@ -3,7 +3,7 @@
 import time
 
 from ergora.agents import graphs
-from ergora.definitions import agents, workflows
+from ergora.definitions import agents
 from ergora.graph import kernel
 from ergora.storage.assets import canonical_sha256
 
@@ -14,7 +14,7 @@ def run_case(manifest, case, directory, budget, limits, *, send) -> dict:
     inputs = case["ports"] if "ports" in case else {"task": case["task"]}
     bound = graphs.bind_round_options(composition, inputs, graphs.RoundOptions(
         "replay", limit, max_concurrency=limits["max_concurrency"], fixtures=limits["tool_results"]))
-    compiler = graphs.GraphLeafInputs(composition, limit, workflows.RENDER_POLICY_V3, manifest["digest"])
+    compiler = graphs.GraphLeafInputs(composition, limit, manifest["digest"])
     plan = kernel.RoundPlan(composition["instances"])
     frame = kernel.RoundFrame(inputs, bound.concurrency)
     deps = plan.leaf_dependencies()

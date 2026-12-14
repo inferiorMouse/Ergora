@@ -49,6 +49,8 @@ All `ergora workflow autopilot` subcommands support unique prefix completion (fo
 
 ### Frozen resources for each leaf
 
+Autopilot freezes one rendering policy and one projection policy at admission. Each leaf receives the shared prefix and its own instructions. Resume requires the frozen dependency edges, backend bindings and timeout policies. A handoff requires the recorded reviewer requirements and provenance. If a run lacks these records, keep its original evidence and start a new run.
+
 A graph can share one digest-addressed copy of each frozen attachment across its leaves. A leaf's input identifies its permitted Skill attachments and operator evidence by URI, size, SHA-256 and provenance. Task MCP lists those URIs and serves bounded reads with `next_offset`. Keep the original inventory with the run for recovery. Standalone exports carry their own resources, as do the leaf-local inputs required by Antigravity's Landlock sandbox.
 
 For `engineering-review`, attach a bundled domain Skill to the correctness reviewer at admission.
@@ -103,6 +105,8 @@ If a read-only leaf will inspect a baseline or candidate from `--workspace-dir`,
 In `training-optimization-loop`, an explicit initial view must match the workspace baseline. Later planners read the retained commit in `repo/` and the previous trial separately. A reviewer can request another round while retaining a verified gain below target. A rejected commit remains available at `refs/ergora/abandoned/<run_id>/r<n>`. If the worktree is dirty or its branch or commit changed unexpectedly, the run pauses for reconciliation. Check `working_incumbent_head` before closing a run.
 
 Read the header of `workspace/ws-*.md` before evaluating a result. The section index gives one-based line ranges for focused reads. It flags clipped diffs and logs, read failures and collection limits. When collection stops at a limit, the number of additional omitted files is unknown.
+
+The sealed workspace receipt records both sides of each rename in `diff_paths` and the full names of captured files in `evidence_paths`. Scope checks use these paths even when a patch is clipped or a file is available only in the evidence directory. Text inside a patch or log cannot declare additional paths.
 
 Autopilot reserves inline space for task text, the task file, source excerpts and any prompt-inlined evidence. It then visits `inputs.context_files` in order. A file stays inline if its full raw size is at most 65,536 bytes and the inline total fits 262,144 bytes. Each context file must be NUL-free UTF-8 and at most 8 MiB. Files that exceed either inline limit are stored whole in the run’s artifact directory. Leaves whose inherited read grants cover the workspace path receive a virtual URI and digest and can page or query the original bytes after the source is removed. An implicit mode can resolve to `task-mcp`. An explicit incompatible mode or backend blocks admission for the affected leaf.
 

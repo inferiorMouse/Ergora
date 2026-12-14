@@ -199,7 +199,7 @@ def _fixed_follow_up_binding(composition, selector, selection, max_prompt_bytes,
     _verify_sources(child, inputs)
     _fixed_review_context(child, inputs, selection.manifest_digest)
     if preflight:
-        _preflight_leaves(GraphLeafInputs(child, max_prompt_bytes, workflows.RENDER_POLICY_V3), inputs, None)
+        _preflight_leaves(GraphLeafInputs(child, max_prompt_bytes), inputs, None)
     if 'wait_seconds' in inputs['check']:
         raise ValueError('Fixed review follow-up requires a completed original check')
     root = child['instances'][0]
@@ -238,27 +238,23 @@ def _check_reservation(directory, receipt, sequence, attempt):
 class GraphLeafInputs:
     """Compile, prepare and reconstruct workflow ports under the graph's opening policy."""
 
-    def __init__(self, composition: dict, limit: int, policy: object, manifest_digest: str | None = None):
+    def __init__(self, composition: dict, limit: int, manifest_digest: str | None = None):
         self.manifest_digest = manifest_digest
         self.composition = composition
         self.limit = limit
         count = sum(node['kind'] == 'agent' for node in composition['instances'])
-        self.scoped = workflows.uses_scoped_rendering(policy) and count > 1
-        self.prefix = policy == workflows.RENDER_POLICY_V3
+        self.scoped = count > 1
 
     @classmethod
     def from_receipt(cls, composition: dict, receipt: dict):
-        return cls(composition, receipt['max_prompt_bytes'], receipt.get('render_policy'), receipt['manifest_digest'])
+        return cls(composition, receipt['max_prompt_bytes'], receipt['manifest_digest'])
 
     def compile(self, path: str, task: bytes) -> tuple[dict, bytes]:
-        return workflows.compile_input(self.composition, path, task, self.limit,
-                                             input_origin='workflow-port', leaf_scope_note=self.scoped,
-                                             shared_task_bytes=len(task) if self.prefix else None)
+        return workflows.compile_input(self.composition, path, task, self.limit, input_origin='workflow-port')
 
     def prepare(self, manifest, path, task, destination, digest):
         return workflows.prepare_input_from_manifest(manifest, path, task, destination, self.limit,
-            manifest_digest=digest, inventory_root=manifest.parent, input_origin='workflow-port', leaf_scope_note=self.scoped,
-            shared_task_bytes=len(task) if self.prefix else None)
+            manifest_digest=digest, inventory_root=manifest.parent, input_origin='workflow-port')
 
     def reconstruct(self, source, path, task):
         prepared = workflows.inspect_input(source)
@@ -274,7 +270,7 @@ class GraphLeafInputs:
         return prepared
 
     def matches(self, request, instance):
-        if not isinstance(request, dict) or self.prefix != ("shared_task_bytes" in request):
+        if not isinstance(request, dict) or type(request.get("shared_task_bytes")) is not int:
             return False
         expected = {key: self.composition[key] for key in ('root', 'grant', 'preview_sha256')}
         expected.update(instance=instance, input_origin='workflow-port', max_prompt_bytes=self.limit,
@@ -1653,8 +1649,8 @@ def preflight_graph(composition, inputs, max_prompt_bytes, *, manifest_digest=No
     fixed = None
     if any(node['kind'] == 'verify-fixed-check' for node in composition['instances']):
         fixed = _fixed_review_context(composition, json.loads(encoded), manifest_digest)
-    options: dict = {'render_policy': workflows.RENDER_POLICY_V3}
-    leaf_inputs = GraphLeafInputs(composition, max_prompt_bytes, options['render_policy'])
+    options: dict = {'render_policy': workflows.RENDER_POLICY}
+    leaf_inputs = GraphLeafInputs(composition, max_prompt_bytes)
     _preflight_leaves(leaf_inputs, inputs, codex_config, (selected_packaging, leaf_bindings), mode=mode)
     if leaf_bindings is not None:
         options['leaf_bindings'] = leaf_bindings
@@ -2294,6 +2290,7 @@ def _read_graph_receipt(project, directory, manifest_digest):
         raise ValueError('Select an original standalone graph run receipt')
     if receipt.get('project') != project or receipt.get('manifest_digest') != manifest_digest:
         raise ValueError('Graph receipt differs from the selected project or manifest digest')
+    workflows.require_render_policy(receipt.get('render_policy'))
     mode = receipt.get('mode', 'text-only')
     contracts.validate(mode, _GRAPH_MODES, 'Receipt standalone graph mode')
     if 'workspace' in receipt:

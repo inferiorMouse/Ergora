@@ -393,9 +393,8 @@ def _build_initial_run_doc(
     return {
         "schema_version": 1,
         "dependency_graph_version": 2,
-        "render_policy": workflow_definitions.RENDER_POLICY_V3,
+        "render_policy": workflow_definitions.RENDER_POLICY,
         "projection_policy": _projections.PROJECTION_POLICY_V1,
-        "resource_meter": {},
         "kind": "autopilot-run",
         "run_id": run_id,
         "project": config["project"],
@@ -1628,15 +1627,16 @@ def stop_run(
     archive_error = None
     with _store.state_lock(run_dir):
         _, run = _store.load_run_projection(state, run_id)
-        # An invalid saved expiry cannot prevent an explicit STOP.
-        with suppress(_checkpoints.InvalidCheckpointExpiry):
-            if _checkpoints.expire_if_past_deadline(run_dir, run, clock) is not None:
-                raise AutopilotConflictError(f"Autopilot run {run_id} already expired: {run['stop_reason']}")
         if run["status"] in TERMINAL_STATUSES:
             raise AutopilotConflictError(f"Autopilot run {run_id} is already terminal (status={run['status']})")
+        # Invalid expiry or damaged history cannot prevent an explicit STOP.
+        with suppress(_checkpoints.InvalidCheckpointExpiry, RoundHistoryError):
+            if _checkpoints.checkpoint_is_due(run, clock):
+                expanded = _store.resolve_round_history(run_dir, run)
+                expired = _checkpoints.expire_checkpoint(run_dir, expanded)
+                raise AutopilotConflictError(f"Autopilot run {run_id} already expired: {expired['stop_reason']}")
         cleaned = reason.strip() if isinstance(reason, str) and reason.strip() else "stopped by operator"
-        stop_record = _store.write_stop_flag(run_dir, run_id, cleaned)
-        run["stop_request"] = stop_record
+        run["stop_request"] = _store.write_stop_flag(run_dir, run_id, cleaned)
         try:
             run = _store.resolve_round_history(run_dir, run)
         except RoundHistoryError as error:
@@ -1897,8 +1897,6 @@ def inspect_run(state: State, run_id: str, *, clock: ClockFn | None = None) -> d
     committed = _checkpoints.verify_benchmark_history(state, directory, run)
     if committed is not None:
         run["committed_loop_round"] = committed
-    if "attempt_total_leaf_wall_ms" not in run.get("resource_meter", {}):
-        run["resource_meter"] = _store.resource_summary(run, directory)
     if advisory := slice_metrics.status_advisory(run):
         run["compaction_advisory"] = advisory
     if _checkpoints.checkpoint_is_due(run, clock):

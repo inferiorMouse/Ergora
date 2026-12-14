@@ -513,7 +513,7 @@ def test_graph_gpu_probe_queue_stop_release_and_cold_reconciliation(tmp_path):
         assert terminal_result["authority"] == "exploratory"
         folder = state.root / "graph-jobs" / op
         identity = json.loads((folder / "intent.json").read_bytes())
-        req = {k: v for k, v in identity["intent"].items() if k not in ("working_directory", "provider")}
+        req = {**probe, "command": [*probe["command"], "-c", args]}
         output = job_tool.observe(state, identity, req)["result"]
         assert json.loads((folder / "submit-attempt.json").read_bytes())["authority"] == output["authority"] == "exploratory"
         trace = output["artifact_handles"]["trace"]

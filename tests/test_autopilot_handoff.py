@@ -230,7 +230,7 @@ def _omit_review_requirements(doc: dict[str, Any]) -> None:
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends for real on-disk leaf receipts")
 @pytest.mark.parametrize(("requirement", "approved"), [("advisory", False), ("required", True)])
-def test_resume_historical_final_checkpoint(
+def test_resume_final_checkpoint_respects_review_requirement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requirement: str, approved: bool,
 ) -> None:
     state, _ = _make_project(tmp_path)
@@ -239,9 +239,6 @@ def test_resume_historical_final_checkpoint(
     run = engine.start_run(state, raw_config=_training_run_config(workflow=workflow))
     assert run["status"] == "awaiting_acceptance"
     run_id = run["run_id"]
-    historical = _resign_run_state(state, run_id, _omit_review_requirements)
-    assert "review_requirement" not in historical["leaves"][0]
-
     updated = engine.set_checkpoint(state, run_id, "final_accept", mode="auto")
     resumed = engine.advance_run(state, run_id)
     assert updated["checkpoint_changes"][-1]["released_paused_checkpoint"] is approved
@@ -371,32 +368,16 @@ def test_handoff_binds_advisory_review_to_frozen_manifest(tmp_path: Path, monkey
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends for real on-disk leaf receipts")
 @pytest.mark.parametrize(("requirement", "auto_accept"), [("advisory", False), ("required", True)])
-def test_handoff_accepts_historical_review(
+def test_handoff_rejects_missing_review_requirements(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requirement: str, auto_accept: bool,
 ) -> None:
     state, _ = _make_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
     workflow = _install_single_reviewer_workflow(state, tmp_path, requirement)
     run_id = _run_accepted_proposal(state, auto_accept=auto_accept, workflow=workflow)["run_id"]
-    historical = _resign_run_state(state, run_id, _omit_review_requirements)
-    state_path = state.root / "autopilot" / "runs" / run_id / "state.json"
-    historical_bytes = state_path.read_bytes()
-    report = historical["acceptance_report"]
-    exported = handoff.export_execution_handoff(state, run_id, kind="development-work")
-    assert exported["acceptance"]["source"] == ("auto_accept" if auto_accept else "human_final_accept")
-    assert exported["acceptance"]["all_reviews_approved"] is auto_accept
-    assert exported["acceptance"]["report_sha256"] == canonical_sha256(report)
-    assert exported["acceptance"]["review_verdicts"] == [{"node": "review", "verdict": "approve"}]
-    assert handoff.inspect_handoff(state, run_id, exported["handoff_id"]) == exported
-    assert state_path.read_bytes() == historical_bytes
-    if requirement == "advisory":
-        def use_historical_auto_accept(doc: dict[str, Any]) -> None:
-            doc["decision_history"].clear()
-            doc["checkpoints"]["final_accept"]["mode"] = "auto"
-
-        _resign_run_state(state, run_id, use_historical_auto_accept)
-        with pytest.raises(ValueError, match="requires independent reviewer approval"):
-            handoff.export_execution_handoff(state, run_id, kind="development-work")
+    _resign_run_state(state, run_id, _omit_review_requirements)
+    with pytest.raises(ValueError, match="review_requirement|review_verdicts|all_reviews_approved"):
+        handoff.export_execution_handoff(state, run_id, kind="development-work")
 
 
 def _build_nested_dict(levels: int) -> dict[str, Any]:
@@ -447,19 +428,16 @@ def test_zero_review_specialist_requires_human_acceptance(tmp_path: Path, monkey
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends for real on-disk leaf receipts")
-def test_historical_zero_review_acceptance_keeps_original_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_zero_review_handoff_cannot_claim_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     state, _ = _make_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
     run = _run_accepted_proposal(state, workflow=install_reader(state, tmp_path, "plan"))
     run_id = run["run_id"]
     state_path = state.root / "autopilot" / "runs" / run_id / "state.json"
-    old_human = _resign_run_state(
-        state, run_id, lambda doc: doc["acceptance_report"].update(all_reviews_approved=True),
-    )
-    old_human_bytes = state_path.read_bytes()
+    original_bytes = state_path.read_bytes()
     exported = handoff.export_execution_handoff(state, run_id, kind="training-experiment")
-    assert exported["run_state_sha256"] == old_human["state_sha256"]
-    assert exported["acceptance"]["report_sha256"] == canonical_sha256(old_human["acceptance_report"])
+    assert exported["run_state_sha256"] == run["state_sha256"]
+    assert exported["acceptance"]["report_sha256"] == canonical_sha256(run["acceptance_report"])
     assert exported["acceptance"]["source"] == "human_final_accept"
     assert exported["acceptance"]["all_reviews_approved"] is False
     assert exported["payload"]["proposed_candidate_summary"]["all_reviews_approved"] is False
@@ -482,15 +460,16 @@ def test_historical_zero_review_acceptance_keeps_original_report(tmp_path: Path,
         with pytest.raises(ValueError, match="verified acceptance"):
             handoff.inspect_handoff(state, run_id, exported["handoff_id"])
         assert handoff_path.read_bytes() == old_handoff_bytes
-    assert state_path.read_bytes() == old_human_bytes
+    assert state_path.read_bytes() == original_bytes
 
     def old_auto_review(doc: dict[str, Any]) -> None:
         doc["decision_history"] = []
+        doc["acceptance_report"]["all_reviews_approved"] = True
         doc["checkpoints"]["final_accept"] = {"mode": "auto", "when": "after"}
 
     _resign_run_state(state, run_id, old_auto_review)
     old_auto_bytes = state_path.read_bytes()
-    with pytest.raises(ValueError, match="independent reviewer approval"):
+    with pytest.raises(ValueError, match="all_reviews_approved"):
         handoff.export_execution_handoff(state, run_id, kind="training-experiment")
     assert state_path.read_bytes() == old_auto_bytes
 
@@ -2307,53 +2286,6 @@ def _approve_owner(state: State, pending: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Owner receipts require a verifiable Linux clock domain")
-def test_historical_owner_run_preserves_admitted_reviewer_leaves(tmp_path, monkeypatch, capsys):
-    state, _ = _make_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
-    extract_leaves = _scheduler.extract_leaves
-    initial_run = engine._build_initial_run_doc
-
-    def historical_opening(*args):
-        run = initial_run(*args)
-        del run["render_policy"], run["resource_meter"]
-        return run
-
-    def historical_leaves(composition):
-        leaves = extract_leaves(composition)
-        for leaf in leaves:
-            leaf.pop("review_requirement", None)
-        return leaves
-
-    with monkeypatch.context() as historical:
-        historical.setattr(_scheduler, "extract_leaves", historical_leaves)
-        historical.setattr(engine, "_build_initial_run_doc", historical_opening)
-        run = _start_owner_run(state, tmp_path, capsys, auto_advance=False)
-
-    assert "render_policy" not in run
-    assert any(leaf["role"] == "reviewer" for leaf in run["leaves"])
-    assert all("review_requirement" not in leaf for leaf in run["leaves"])
-    updated = engine.set_checkpoint(
-        state, run["run_id"], "analysis/design", mode="human",
-        options=engine.CheckpointOptions(when="after"),
-    )
-    assert updated["leaves"] == run["leaves"]
-    paused = engine.advance_run(state, run["run_id"])
-    pending = _approve_owner(state, paused)
-    assert pending["status"] == "awaiting_acceptance"
-    accepted = _approve_owner(state, pending)
-    assert accepted["status"] == "completed"
-    assert accepted["leaves"] == run["leaves"]
-    assert accepted["acceptance_report"]["all_reviews_approved"]
-    artifact = handoff.export_execution_handoff(state, run["run_id"], kind="training-experiment")
-    assert artifact["acceptance"]["all_reviews_approved"]
-    assert artifact["owner_head_sha256"]
-    assert "resource_meter" not in accepted
-    assert engine.inspect_run(state, run["run_id"])["resource_meter"]["completed_leaves"] == len(run["leaves"])
-    assert handoff.inspect_handoff(state, run["run_id"], artifact["handoff_id"]) == artifact
-    assert [entry["handoff_id"] for entry in handoff.list_handoffs(state, run["run_id"])] == [artifact["handoff_id"]]
-
-
 @pytest.mark.parametrize("invalid", ["node", "phase", "decision_id", "gate"])
 def test_owner_writer_requires_canonical_final_acceptance(owner_at_final_gate, invalid):
     state, run = owner_at_final_gate
@@ -2599,7 +2531,7 @@ def test_owner_opening_binds_render_policy_before_dispatch(tmp_path, monkeypatch
     run_dir = _store.run_dir(state, run["run_id"])
     _, steps = _owner_receipts.history(run_dir / "owner-receipts")
     opening, = steps
-    assert opening["original"]["render_policy"] == run["render_policy"] == workflow_definitions.RENDER_POLICY_V3
+    assert opening["original"]["render_policy"] == run["render_policy"] == workflow_definitions.RENDER_POLICY
     del run["render_policy"]
     with pytest.raises(ValueError, match="original admitted scope"):
         _store.save_run_state(run_dir, run)
@@ -2930,30 +2862,7 @@ def test_committed_revision_repairs_before_auto_advance(owner_at_final_gate, mon
     assert engine.decide_run(state, run_id, "revise", options) == advanced
 
 
-def test_historical_decision_without_event_plan_reopens(owner_at_final_gate, monkeypatch):
-    state, pending = owner_at_final_gate
-    apply = _checkpoints.apply_decision
-
-    def historical(*args):
-        entry = apply(*args)
-        entry.pop("planned_events")
-        entry.pop("carryover_blockers")
-        return entry
-
-    with monkeypatch.context() as original:
-        original.setattr(_checkpoints, "apply_decision", historical)
-        accepted = _approve_owner(state, pending)
-    directory, _ = _store.load_run_state(state, accepted["run_id"])
-    entry = accepted["decision_history"][-1]
-    _events.append_event(directory, "decision_recorded", entry)
-    before = (directory / "events.jsonl").read_bytes()
-    reopened = State(state.root)
-    assert _approve_owner(reopened, pending) == accepted
-    assert handoff.export_execution_handoff(reopened, accepted["run_id"], kind="training-experiment")["owner_head_sha256"]
-    assert (directory / "events.jsonl").read_bytes() == before
-
-
-def test_historical_revision_cannot_replay_an_unknown_carryover_selection(tmp_path):
+def test_revision_cannot_replay_an_unknown_carryover_selection(tmp_path):
     state, _ = _make_project(tmp_path)
     workflow = _install_single_reviewer_workflow(state, tmp_path, "required")
     config = _training_run_config(workflow=workflow)
@@ -2973,11 +2882,11 @@ def test_historical_revision_cannot_replay_an_unknown_carryover_selection(tmp_pa
     assert engine.decide_run(state, run_id, "revise", options, carryover_blockers=selected) == revised
 
     def omit_request(doc):
-        doc["round_history"] = revised["round_history"]  # This historical writer stored inline snapshots.
         entry = doc["decision_history"][-1]
-        del entry["carryover_blockers"], entry["planned_events"]
+        del entry["carryover_blockers"]
 
-    historical = _resign_run_state(state, run_id, omit_request)
+    _resign_run_state(state, run_id, omit_request)
+    historical = engine.inspect_run(state, run_id)
     reopened = State(state.root)
     for retry in (None, selected):
         with pytest.raises(ValueError, match="carryover"):
@@ -3221,22 +3130,12 @@ def test_owner_acceptance_and_export_verify_native_provenance(owner_at_final_gat
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable stubs produce original Agent receipts")
 @pytest.mark.parametrize(("field", "reason"), [("policy", "Agent policy"), ("project_revision", "project revision")])
-@pytest.mark.parametrize("scoped", [True, False], ids=["scoped", "archived"])
-def test_native_provenance_at_acceptance_and_handoff(tmp_path, monkeypatch, field, reason, scoped):
+def test_native_provenance_at_acceptance_and_handoff(tmp_path, monkeypatch, field, reason):
     state, _ = _make_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
     workflow = _install_single_reviewer_workflow(state, tmp_path, "required")
-    build = engine._build_initial_run_doc
-
-    def archived_opening(*args):
-        run = build(*args)
-        del run["render_policy"]
-        return run
-
-    if not scoped:
-        monkeypatch.setattr(engine, "_build_initial_run_doc", archived_opening)
     paused = engine.start_run(state, raw_config=_training_run_config(workflow=workflow))
-    assert paused.get("render_policy") == (workflow_definitions.RENDER_POLICY_V3 if scoped else None) and "owner_clock" not in paused
+    assert paused.get("render_policy") == workflow_definitions.RENDER_POLICY and "owner_clock" not in paused
     run_id = paused["run_id"]
     agent_id = paused["node_states"]["root/review"]["last_run_id"]
     original = agent_sources.record(state, paused["project"], agent_id)
@@ -3249,10 +3148,6 @@ def test_native_provenance_at_acceptance_and_handoff(tmp_path, monkeypatch, fiel
                        (json.dumps(record), paused["project"], agent_id))
 
     write(stripped)
-    if not scoped:
-        assert engine.decide_run(state, run_id, "approve")["status"] == "completed"
-        assert handoff.export_execution_handoff(state, run_id, kind="development-work")["run_id"] == run_id
-        return
     with pytest.raises(ValueError, match=reason):
         engine.decide_run(state, run_id, "approve")
     assert engine.inspect_run(state, run_id) == paused
@@ -3361,43 +3256,16 @@ def test_native_reviewer_uses_binding_admitted_before_upgrade(tmp_path, monkeypa
     native = runs.inspect_run(cold, final["project"], final["node_states"][route["path"]]["last_run_id"])["run"]
     assert (native["binding"]["tool"], native["binding"]["model"], native["policy"]["mode"]) == (
         route["tool"], "gpt-5.4", route["mode"])
-    # Historical completed runs have only their reporting rows and original native receipts.
-    (state.root / "autopilot" / "runs" / final["run_id"] / "leaf-bindings.json").unlink()
+    directory = _store.run_dir(cold, final["run_id"])
+    original_state = (directory / "state.json").read_bytes()
+    _resign_run_state(state, final["run_id"], lambda doc: doc["node_states"][route["path"]].pop("dispatch_budget"))
+    with pytest.raises(ValueError, match="dispatch budget"):
+        handoff.export_execution_handoff(cold, final["run_id"], kind="development-work")
+    (directory / "state.json").write_bytes(original_state)
+    (directory / "leaf-bindings.json").unlink()
     _resign_run_state(state, final["run_id"], lambda doc: doc["admission"].pop("leaf_bindings_sha256"))
-    assert engine.inspect_run(cold, final["run_id"])["admission"]["routes"] == [route]
-
-
-def test_pre_pin_historical_run_keeps_admitted_model_after_config_upgrade(tmp_path, monkeypatch):
-    from ergora.agents import runs
-    from ergora.agents.backend_adapters.codex import CodexBackend
-
-    state, _ = _make_project(tmp_path)
-    native_command = CodexBackend.command
-
-    def command(self, request):
-        argv, _ = native_command(self, request)
-        assert argv[argv.index("--model") + 1] == "gpt-5.4"
-        program = "import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())"
-        reply = {"summary": "Reviewed", "decision": "approve", "artifacts": {"response": "ok"}}
-        return [sys.executable, "-c", program, str(request.protocol / "result.json")], json.dumps(reply)
-
-    monkeypatch.setattr(CodexBackend, "command", command)
-    workflow = _install_single_reviewer_workflow(state, tmp_path, "required")
-    explicit = tmp_path / "inference.toml"
-    explicit.write_text('model="gpt-5.4"\n', encoding="utf-8")
-    config = _training_run_config(workflow=workflow, auto_accept=True)
-    config["routing"] = {"codex_config": str(explicit)}
-    admitted = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
-    route, = admitted["admission"]["routes"]
-    # Simulate an unpinned run admitted before leaf-bindings.json existed, then mutate the codex config.
-    (state.root / "autopilot" / "runs" / admitted["run_id"] / "leaf-bindings.json").unlink()
-    _resign_run_state(state, admitted["run_id"], lambda doc: doc["admission"].pop("leaf_bindings_sha256"))
-    explicit.write_text('model="gpt-6.2-sol"\n', encoding="utf-8")
-    cold = State(state.root)
-    final = engine.advance_run(cold, admitted["run_id"])
-    assert final["status"] == "completed", final.get("stop_reason")
-    native = runs.inspect_run(cold, final["project"], final["node_states"][route["path"]]["last_run_id"])["run"]
-    assert (native["binding"]["tool"], native["binding"]["model"]) == (route["tool"], "gpt-5.4")
+    with pytest.raises(ValueError, match="leaf bindings"):
+        handoff.export_execution_handoff(cold, final["run_id"], kind="development-work")
 
 
 def test_ordinary_extended_wall_producer_receipt_verifies_for_dependent(tmp_path, monkeypatch):

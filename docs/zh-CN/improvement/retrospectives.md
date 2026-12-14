@@ -12,6 +12,8 @@
 
 选择已结算的自动驾驶运行、已安装的根工作流包摘要以及固定的 `workflow-replay` 套件。指定能计量用量的 HTTPS 推理端点，以及可使用的原运行耗时和提供方词元份额。两项份额均须大于零且不超过一。观察与所有回放共用这份额度。观察器只读原始回执、提示词、资源与用量，可以对允许编辑的指令或 Skill 文本提出一处连续修改，也可以增删一个已声明的可选节点。
 
+观察器核验每次提供方调用的密封遥测回执，包括重试。回执缺失或不一致时无法观察。无法获取的令牌数保持未知。验证时遥测摘要必须与原始记录完全一致。
+
 ```bash
 ergora run retrospective observe PROJECT --run RUN_ID --snapshot ROOT_DIGEST --suite suite.json --endpoint https://inference.example/observe --wall-share 0.1 --cost-share 0.1
 ergora run retrospective verify PROJECT --proposal PROPOSAL_DIGEST --suite suite.json --expected-best ROOT_DIGEST

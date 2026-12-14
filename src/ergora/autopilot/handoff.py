@@ -743,20 +743,6 @@ def _verify_manifest_leaf_binding(
     return expected_nodes
 
 
-def _verify_reviewer_verdicts(
-    run_id: str,
-    report: dict[str, Any],
-    manifest_agents: dict[str, dict[str, Any]],
-    receipts: list[dict[str, Any]],
-    *,
-    leaves: list[dict[str, Any]] | None = None,
-) -> tuple[dict[str, Any], ...]:
-    expected_reviews, _ = _store.verify_report_reviewer_verdicts(
-        run_id, report, manifest_agents, receipts, leaves=leaves,
-    )
-    return expected_reviews
-
-
 def _verify_all_leaf_receipts(
     state: State,
     run: dict[str, Any],
@@ -786,8 +772,8 @@ def _verify_all_leaf_receipts(
         owner_backed=acceptance.owner_head_sha256 is not None,
     )
     receipts = _verified_leaf_results(verify_ctx, leaves, manifest_agents, row_by_node)
-    acceptance.verified_review_verdicts = _verify_reviewer_verdicts(
-        str(run["run_id"]), report, manifest_agents, receipts, leaves=leaves
+    acceptance.verified_review_verdicts, _ = _store.verify_report_reviewer_verdicts(
+        str(run["run_id"]), report, manifest_agents, receipts,
     )
     requires_review = acceptance.acceptance_source == "auto_accept" or acceptance.evidence_trust is not None
     if requires_review and not acceptance.all_reviews_approved:
@@ -806,16 +792,12 @@ def _verified_leaf_results(
         )
         for leaf in leaves
     }
-    if _projections.has_projection_policy(verify_ctx.run) or not _scheduler._is_legacy_serial_run(verify_ctx.run):
-        for leaf in leaves:
-            inst = manifest_agents[leaf["path"]]
-            expected_deps = [
-                dep for dep in inst.get("leaf_depends_on", inst.get("depends_on", ()))
-            ]
-            if leaf.get("depends_on") != expected_deps:
-                raise ValueError(
-                    f"Autopilot run {verify_ctx.run['run_id']} leaf {leaf['path']} dependencies differ from frozen manifest"
-                )
+    for leaf in leaves:
+        inst = manifest_agents[leaf["path"]]
+        if leaf.get("depends_on") != inst.get("leaf_depends_on", inst.get("depends_on")):
+            raise ValueError(
+                f"Autopilot run {verify_ctx.run['run_id']} leaf {leaf['path']} dependencies differ from frozen manifest"
+            )
     if verify_ctx.owner_backed:
         for leaf in leaves:
             _verify_owner_dependencies(verify_ctx, leaf, manifest_agents[leaf["path"]], originals)
@@ -901,6 +883,7 @@ def _render_projected_upstream_lines(
                     ws_receipt,
                     loaded_art,
                 )
+            _store.check_workspace_capture_exclusions_for_receipt(run, manifest_leaf, ws_receipt, projection)
             rendered.extend(
                 _workspace.render_workspace_receipt_lines(
                     ws_receipt, strip_commit_subjects=projection.strip_upstream_narrative,
@@ -969,8 +952,7 @@ def _verify_owner_dependencies(
         return  # Tool input and original grant were verified with the provider receipt.
     _verify_owner_parameters(verify_ctx, leaf["path"], envelope["inputs_extra"])
     if (
-        _projections.has_projection_policy(run)
-        and _dispatch.effective_run_projection(run, manifest_leaf).mode == _dispatch.PROJECTION_REVIEWER_FACTUAL
+        _dispatch.effective_run_projection(run, manifest_leaf).mode == _dispatch.PROJECTION_REVIEWER_FACTUAL
     ):
         _dispatch.verify_settled_workspace_captures_for_leaf(
             _run_dir(verify_ctx.state, str(run["run_id"])),
@@ -1431,8 +1413,6 @@ def _verify_handoff_matches_run(
 
 
 def _recorded_provenance_matches(recorded: dict[str, Any], acceptance: _VerifiedRunAcceptance) -> bool:
-    if "review_provenance" not in acceptance.report and "review_provenance" not in recorded:
-        return True
     value = recorded.get("review_provenance")
     if not isinstance(value, list):
         return False

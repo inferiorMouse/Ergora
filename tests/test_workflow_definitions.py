@@ -1339,12 +1339,16 @@ def test_empty_operator_evidence_preserves_direct_input_identity(base):
     imported(base, definition("review", [leaf("review", agent)]))
     args = (state.root, "review", "1.0.0", "root/review", grant(), b"Inspect.")
     plain = workflows.prepare_input(*args, directory / "plain", 30_000)
-    empty = workflows.prepare_input(*args, directory / "empty", 30_000, operator_evidence=(), leaf_scope_note=False)
+    empty = workflows.prepare_input(*args, directory / "empty", 30_000, operator_evidence=())
     assert plain["digest"] == empty["digest"]
     assert "operator_evidence" not in empty["request"] and "leaf_scope_note" not in empty["request"]
     assert workflows.LEAF_SCOPE_NOTE.encode() not in (directory / "plain" / "prompt.txt").read_bytes()
-    with pytest.raises(ValueError, match="workflow port"):
-        workflows.prepare_input(*args, directory / "direct", 30_000, leaf_scope_note=True)
+    request = directory / "plain" / "request.json"
+    forged = json.loads(request.read_bytes())
+    forged["leaf_scope_note"] = True
+    request.write_text(json.dumps(forged), encoding="utf-8")
+    with pytest.raises(ValueError):
+        workflows.inspect_input(directory / "plain")
 
 
 @pytest.fixture

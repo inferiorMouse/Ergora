@@ -416,8 +416,9 @@ def test_antigravity_task_mcp_private_registration_and_hook(scoped, tmp_path, mo
 
 @pytest.mark.skipif(not landlock.probe_landlock().supported, reason="Requires Linux Landlock")
 @pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.usefixtures("landlocked_task_mcp")
 def test_antigravity_task_mcp_leaf_reads_frozen_attachments_under_landlock(
-        scoped, mounted_resources, source_task_mcp, tmp_path, monkeypatch, shared):
+        scoped, mounted_resources, tmp_path, monkeypatch, shared):
     state, prepared, _ = scoped
     host = tmp_path / "account"
     host.mkdir()
@@ -437,11 +438,6 @@ def test_antigravity_task_mcp_leaf_reads_frozen_attachments_under_landlock(
         prepared = workflows.inspect_input(source, material=True)
         decoy = manifest / "manifest.json"
     expected_tools = ["grep", "list", "outline", "query", "read"] if shared else ["list", "read"]
-    # Include the source interpreter in the platform runtime grants for the child.
-    build = landlock.build_policy
-    def with_interpreter(mode, *, extra_readonly_paths, **options):
-        return build(mode, extra_readonly_paths=[*extra_readonly_paths, source_task_mcp], **options)
-    monkeypatch.setattr(landlock, "build_policy", with_interpreter)
     fake = tmp_path / "agy"
     fake.write_text(f"""#!{sys.executable}
 import asyncio, base64, hashlib, json, os, sys
@@ -4054,7 +4050,6 @@ def test_task_mcp_receipt_verification_rejects_malformed_run_binding(
 
     leaf = next(i for i in prepared["composition"]["instances"] if i["path"] == request["instance"])
     snapshot_prepared = workflows.inspect_input(state.root / "runs" / (run_id + ".input"), material=True)
-    inventory = observer_input._resource_inventory(snapshot_prepared, leaf)
 
     missing_binding = object()
     malformed_bindings = (
@@ -4080,7 +4075,7 @@ def test_task_mcp_receipt_verification_rejects_malformed_run_binding(
                 state, "demo", run_id, input_digest=prepared["digest"], instance=request["instance"],
             )
         with pytest.raises(ValueError, match="Invalid run binding"):
-            observer_input._verify_workspace_mcp(state, mutated, snapshot_prepared, leaf, run_id, inventory)
+            observer_input._resources(state, {"run": mutated, "input": snapshot_prepared}, leaf, run_id, "workspace-task-mcp")
 
 
 def _seal_repo_view(tmp_path: Path, name: str, payloads: dict[str, bytes], *, max_response_bytes: int = 65_536):
@@ -7504,7 +7499,7 @@ def test_optional_packet_sides_bind_divergent_commits_and_never_cover_required_b
     _, meta = _store._snapshot_review_packet(packet, staging=tmp_path / "artifacts")
     shutil.rmtree(packet)
     shutil.rmtree(repo)
-    run = {"initial_context": {"review_packet": meta}}
+    run = {"projection_policy": _projections.PROJECTION_POLICY_V1, "initial_context": {"review_packet": meta}}
     leaf = {"path": "root/inner/review", "permissions": {"read": ["workspace"]}}
     projection = _projections.effective_run_projection(run, leaf)
     grants = _store._packet_grants(tmp_path, run, leaf, projection)

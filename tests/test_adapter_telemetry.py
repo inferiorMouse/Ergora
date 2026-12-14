@@ -92,7 +92,7 @@ def test_original_run_rechecks_adapter_claims_before_observer_count(tmp_path, mo
     assert run["status"] == "succeeded"
     attempt = run["id"]
     observed = runs.inspect_run(state, "demo", attempt)
-    assert observer_input._usage(state, observed, attempt) == (observed["telemetry"], 40)
+    assert observer_input._attempt_tokens(observed["telemetry"]) == 40
     assert observed["run"]["telemetry"] == run["telemetry"]
     storage = state.root / "runs"
     receipt = storage / (attempt + ".protocol") / "telemetry.json"
@@ -112,26 +112,11 @@ def test_original_run_rechecks_adapter_claims_before_observer_count(tmp_path, mo
         receipt.unlink()
     changed = runs.inspect_run(state, "demo", attempt)
     assert changed["telemetry"]["available"] is False and "telemetry" not in changed["run"]
-    assert observer_input._usage(state, changed, attempt) == (changed["telemetry"], None)
-
-
-def test_historical_usage_without_a_telemetry_record(tmp_path):
-    from ergora.storage.state import State
-
-    state = State(tmp_path)
-    output = tmp_path / "runs" / "historical"
-    output.mkdir(parents=True)
-    raw = _jsonl(_CODEX)
-    (output / "stdout.txt").write_bytes(raw)
-    observed = {"run": {"binding": {"tool": "codex"}}}
-    assert observer_input._usage(state, observed, output.name) == (
-        {"tokens": _CODEX[-1]["usage"], "source_sha256": hashlib.sha256(raw).hexdigest()}, 40)
-    bad = {**_CODEX[-1]["usage"], "cached_input_tokens": 40}
-    (output / "stdout.txt").write_bytes(_jsonl([{"type": "turn.completed", "usage": bad}]))
-    evidence, count = observer_input._usage(state, observed, output.name)
-    assert evidence is not None and count is None and evidence["tokens"] == bad and "normalization_error" in evidence
-    native = {"available": True, "sdk_tokens": {"totalTokens": 22}}
-    assert observer_input._usage(state, {"native_usage": native}, output.name) == (native, 22)
+    with pytest.raises(ValueError, match="telemetry"):
+        observer_input._require_intact_telemetry(changed, attempt)
+    del changed["telemetry"]
+    with pytest.raises(ValueError, match="telemetry"):
+        observer_input._require_intact_telemetry(changed, attempt)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="SDK adapter and process tree observation require Linux")
@@ -332,7 +317,7 @@ def test_codex_observed_model_requires_unambiguous_native_metadata(metadata, exp
     assert backend.provider_metrics(_jsonl([{"type": "turn.completed", **metadata}])).observed_model_id == expected
 
 
-def test_historical_ambiguous_model_replays_without_claiming_an_observation(tmp_path):
+def test_ambiguous_model_cannot_be_resealed_as_an_observation(tmp_path):
     attempt = "original"
     output = tmp_path / attempt
     output.mkdir()
@@ -348,8 +333,7 @@ def test_historical_ambiguous_model_replays_without_claiming_an_observation(tmp_
     (protocol / "telemetry.json").write_bytes(original)
     run = {"binding": binding, "telemetry": receipt, "telemetry_sha256": hashlib.sha256(original).hexdigest()}
     observed = runs._observe_telemetry(run, tmp_path, attempt)
-    assert observed and observed["available"] and observed["observed_model_id"] is None
-    assert observed["normalized_tokens"]["uncached_input_tokens"] == 24
+    assert observed and not observed["available"] and "error" in observed
     assert agent_sources.encode(receipt) == original
 
 
@@ -364,14 +348,14 @@ def test_original_unknown_model_and_invalid_usage_readback(tmp_path, cached):
     (output / "stdout.txt").write_bytes(_jsonl([event]))
     binding = {"tool": "codex"}
     receipt = asdict(backends.for_binding(binding).telemetry(output, "completed", 1.0, source="codex"))
-    receipt["observed_model_id"] = None
+    assert receipt["observed_model_id"] == "served"
     original = agent_sources.encode(receipt)
     (protocol / "telemetry.json").write_bytes(original)
     run = {"binding": binding, "telemetry": receipt, "telemetry_sha256": hashlib.sha256(original).hexdigest()}
     observed = runs._observe_telemetry(run, tmp_path, output.name)
     assert observed and observed["observed_model_id"] == "served"
     assert observed["usage"]["cached_input_tokens"] == cached
-    assert observer_input._usage(None, {"telemetry": observed}, output.name)[1] == (40 if cached == 7 else None)
+    assert observer_input._attempt_tokens(observed) == (40 if cached == 7 else None)
     assert agent_sources.encode(receipt) == original
 
 
@@ -383,24 +367,7 @@ def test_cache_exclusive_provider_normalizes_native_total():
     assert metrics.total_tokens == 282 and metrics.normalized_tokens()["normalized_total"] == 30496
 
 
-@pytest.mark.parametrize("key", ["tokens", "agent_tokens"])
-def test_historical_observer_digest_reprojects_verified_attempt_totals(key):
-    from ergora.identity import canonical_sha256
-    from ergora.improvement import rsi_policy
-
-    native = {"total_tokens": 282, "source_sha256": "a" * 64, "normalized_tokens": {"cache_read_tokens": 30214}}
-    old = {key: 564, "attempts": {"final": {"usage": native}},
-           "failed_attempts": {"first": {"tokens": 282, "usage": native}}}
-    current = {**native, "normalized_tokens": {"cache_read_tokens": 30214, "normalized_total": 30496}}
-    observed = {key: 60992, "attempts": {"final": {"usage": current}},
-                "failed_attempts": {"first": {"tokens": 30496, "usage": current}}}
-    assert rsi_policy._matches_telemetry(observed, canonical_sha256(old))
-    assert observed[key] == 60992 and "normalized_total" in current["normalized_tokens"]
-    current["source_sha256"] = "b" * 64
-    assert not rsi_policy._matches_telemetry(observed, canonical_sha256(old))
-
-
-def test_sealed_failed_turn_without_historical_counters_replays_native_usage(tmp_path):
+def test_sealed_failed_turn_preserves_usage(tmp_path):
     output = tmp_path / "attempt"
     output.mkdir()
     protocol = tmp_path / "attempt.protocol"
@@ -409,11 +376,10 @@ def test_sealed_failed_turn_without_historical_counters_replays_native_usage(tmp
     (output / "stdout.txt").write_bytes(raw)
     binding = {"tool": "codex"}
     receipt = asdict(backends.for_binding(binding).telemetry(output, "failed", 1.0, source="codex"))
-    receipt.update(usage=asdict(TokenUsage()), total_tokens=None)
     sealed = agent_sources.encode(receipt)
     (protocol / "telemetry.json").write_bytes(sealed)
     run = {"binding": binding, "telemetry": receipt, "telemetry_sha256": hashlib.sha256(sealed).hexdigest()}
     observed = runs._observe_telemetry(run, tmp_path, output.name)
-    assert observed and observed["available"] and observed["total_tokens"] is None
+    assert observed and observed["available"] and observed["total_tokens"] == 40
     assert observed["normalized_tokens"]["normalized_total"] == 40
     assert agent_sources.encode(receipt) == sealed

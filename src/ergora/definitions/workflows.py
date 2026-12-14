@@ -1280,19 +1280,16 @@ class PromptCapacityError(ValueError):
     """A complete composition task or prompt exceeds the original size limit."""
 
 
-RENDER_POLICY_V3 = 3
+RENDER_POLICY = 3
 LEAF_SCOPE_NOTE = (
     "Leaf scope: Perform only this selected leaf's assigned role and return only its result. "
     "Sibling roles and joins describe the workflow. Use supplied upstream results as evidence.\n"
 )
 
 
-def uses_scoped_rendering(policy: object) -> bool:
-    if policy is None:
-        return False
-    if type(policy) is not int or policy != RENDER_POLICY_V3:
+def require_render_policy(policy: object) -> None:
+    if type(policy) is not int or policy != RENDER_POLICY:
         raise ValueError("Unsupported leaf render policy")
-    return True
 
 
 def _verified_bundle_files(
@@ -1499,7 +1496,6 @@ def verify_inlined_evidence_proofs(prompt: bytes, entries: list[dict]) -> tuple[
 
 
 class _MaterialOptions(TypedDict, total=False):
-    leaf_scope_note: bool
     operator_evidence: tuple[OperatorEvidence, ...]
     inlined_evidence: tuple[OperatorEvidence, ...]
 
@@ -1513,31 +1509,22 @@ class _InputOptions(_RenderOptions, total=False):
     input_origin: str
 
 
-def _render_request(composition: dict, document: dict, *, leaf_scope_note: bool = False,
-                    operator_evidence: tuple[OperatorEvidence, ...] = ()) -> str:
-    if type(leaf_scope_note) is not bool:
-        raise ValueError("Leaf scope note selection must be a boolean")
-    if operator_evidence:
-        if document["input_origin"] != "operator-supplied":
-            raise ValueError("Operator evidence requires an operator-supplied task")
-        document["operator_evidence"] = operator_evidence_index(operator_evidence)
-    if not leaf_scope_note:
-        return ""
-    if document["input_origin"] != "workflow-port" or sum(node["kind"] == "agent" for node in composition["instances"]) <= 1:
-        raise ValueError("A leaf scope note requires a workflow port in a multi-Agent graph")
-    document["leaf_scope_note"] = True
-    return LEAF_SCOPE_NOTE
-
-
 _HOST_PORT_SCOPE = "Host invocation metadata: this invocation has not executed workflow ports."
 
 
-def _task_label(document: dict) -> str:
-    origin = document["input_origin"]
-    operator_label = (document["host_port_scope"] + "\nOperator supplied task:" if "host_port_scope" in document
-                      else "Operator supplied task (workflow ports have not been executed):")
-    return {"operator-supplied": operator_label,
-            "workflow-port": "Workflow task port (JSON value):"}[origin]
+def _task_label(composition: dict, document: dict, evidence: tuple[OperatorEvidence, ...]) -> str:
+    if document["input_origin"] == "operator-supplied":
+        document["host_port_scope"] = _HOST_PORT_SCOPE
+        if evidence:
+            document["operator_evidence"] = operator_evidence_index(evidence)
+        return _HOST_PORT_SCOPE + "\nOperator supplied task:"
+    if evidence:
+        raise ValueError("Operator evidence requires an operator-supplied task")
+    label = "Workflow task port (JSON value):"
+    if sum(node["kind"] == "agent" for node in composition["instances"]) > 1:
+        document["leaf_scope_note"] = True
+        return LEAF_SCOPE_NOTE + label
+    return label
 
 
 def _prefix_ordered_prompt(selected: dict, label: str, task: bytes, shared_size: int, *, port=False, compact=False) -> bytes:
@@ -1570,11 +1557,6 @@ def _prefix_ordered_prompt(selected: dict, label: str, task: bytes, shared_size:
 def compile_input(composition: dict, instance: str, task: bytes, max_prompt_bytes: int,
                   **options: Unpack[_InputOptions]) -> tuple[dict, bytes]:
     """Compile complete leaf prompt bytes without writing or authorizing a call."""
-    return _compile_input(composition, instance, task, max_prompt_bytes, host_port_scope=_HOST_PORT_SCOPE, **options)
-
-
-def _compile_input(composition: dict, instance: str, task: bytes, max_prompt_bytes: int, *, host_port_scope: str | None,
-                   **options: Unpack[_InputOptions]) -> tuple[dict, bytes]:
     input_origin = options.get("input_origin", "operator-supplied")
     shared_task_bytes = options.get("shared_task_bytes")
     contracts.validate(max_prompt_bytes, contracts.COMPOSITION_INPUT["properties"]["max_prompt_bytes"], "Input byte limit")
@@ -1593,16 +1575,14 @@ def _compile_input(composition: dict, instance: str, task: bytes, max_prompt_byt
                 "root": composition["root"], "instance": instance, "grant": composition["grant"],
                 "input_origin": input_origin, "task_sha256": hashlib.sha256(task).hexdigest(),
                 "preview_sha256": composition["preview_sha256"], "max_prompt_bytes": max_prompt_bytes}
-    if input_origin == "operator-supplied" and host_port_scope is not None:
-        document["host_port_scope"] = host_port_scope
-    scope = _render_request(composition, document, leaf_scope_note=options.get("leaf_scope_note", False),
-                            operator_evidence=options.get("operator_evidence", ()))
-    label = scope + _task_label(document)
+    label = _task_label(composition, document, options.get("operator_evidence", ()))
+    if input_origin == "workflow-port":
+        if shared_task_bytes is not None and shared_task_bytes != len(task):
+            raise ValueError("A workflow-port prefix must bind its complete projected value")
+        shared_task_bytes = len(task)
     if shared_task_bytes is None:
         prompt = (selected["prompt"] + "\n\n" + label + "\n" + text).encode("utf-8")
     else:
-        if input_origin == "workflow-port" and shared_task_bytes != len(task):
-            raise ValueError("A workflow-port prefix must bind its complete projected value")
         document["shared_task_bytes"] = shared_task_bytes
         if options.get("compact_sources"):
             document["compact_sources"] = True
@@ -2107,12 +2087,10 @@ def _recompile_input(source: Path, request: dict, composition: dict, files: dict
         if inlined_entries
         else ()
     )
-    return _compile_input(composition, request["instance"], _bundle_member(source, "task.txt", files),
-                         request["max_prompt_bytes"], host_port_scope=request.get("host_port_scope"),
-                         input_origin=request["input_origin"],
+    return compile_input(composition, request["instance"], _bundle_member(source, "task.txt", files),
+                         request["max_prompt_bytes"], input_origin=request["input_origin"],
                          shared_task_bytes=request.get("shared_task_bytes"), compact_sources=request.get("compact_sources", False),
-                         leaf_scope_note=request.get("leaf_scope_note", False), operator_evidence=evidence,
-                         inlined_evidence=inlined)
+                         operator_evidence=evidence, inlined_evidence=inlined)
 
 
 def _verify_snapshot_assets(source: Path, composition: dict, files: dict, required: set[str]) -> None:

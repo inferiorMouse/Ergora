@@ -89,7 +89,7 @@ def _iter_bounded_lines(stream: Any) -> Iterator[bytes | None]:
         yield None
 
 
-def _parse_event_line(raw_line: bytes | None, fallback_seq: int | None = None) -> dict[str, Any] | None:
+def _parse_event_line(raw_line: bytes | None) -> dict[str, Any] | None:
     if raw_line is None:
         return None
     stripped = raw_line.strip()
@@ -102,8 +102,8 @@ def _parse_event_line(raw_line: bytes | None, fallback_seq: int | None = None) -
     if not isinstance(parsed, dict) or not isinstance(parsed.get("event"), str):
         return None
     seq_val = parsed.get("seq")
-    if fallback_seq is not None and (type(seq_val) is not int or seq_val < 1):
-        parsed = {**parsed, "seq": fallback_seq}
+    if type(seq_val) is not int or seq_val < 1:
+        raise ValueError("Autopilot event requires a positive sequence number")
     return parsed
 
 
@@ -120,17 +120,15 @@ def _read_fd_tail(fd: int, offset: int) -> bytes:
 
 def _scan_last_seq_from_start(fd: int) -> int:
     os.lseek(fd, 0, os.SEEK_SET)
-    max_seq = 0
-    line_count = 0
     with os.fdopen(fd, "rb", closefd=False) as stream:
-        for raw_line in _iter_bounded_lines(stream):
-            if raw_line is not None and not raw_line.strip():
-                continue
-            line_count += 1
-            parsed = _parse_event_line(raw_line, line_count)
-            if parsed is not None and type(parsed.get("seq")) is int and parsed["seq"] > max_seq:
-                max_seq = int(parsed["seq"])
-    return max(max_seq, line_count)
+        # A skipped oversized record still occupies its sequence slot.
+        latest = 0
+        for line in _iter_bounded_lines(stream):
+            if line is None:
+                latest += 1
+            elif event := _parse_event_line(line):
+                latest = max(latest, event["seq"])
+        return latest
 
 
 def _extract_seq_from_tail(tail: bytes, *, offset: int) -> int:
@@ -141,10 +139,10 @@ def _extract_seq_from_tail(tail: bytes, *, offset: int) -> int:
         tail = tail[newline + 1 :]
     lines = [line for line in tail.splitlines() if line.strip()]
     for raw_line in reversed(lines):
-        parsed = _parse_event_line(raw_line, 0)
-        if parsed is not None and type(parsed.get("seq")) is int and parsed["seq"] > 0:
-            return int(parsed["seq"])
-    return len(lines) if offset == 0 else 0
+        parsed = _parse_event_line(raw_line)
+        if parsed is not None:
+            return parsed["seq"]
+    return 0
 
 
 def _repair_torn_event_tail_fd(fd: int) -> int | None:
@@ -520,12 +518,8 @@ def settled_leaf_times(directory: Path) -> dict[tuple[str, str], int]:
 
 
 def _stream_events(stream: BinaryIO) -> Iterator[dict[str, Any]]:
-    line_num = 0
     for raw_line in _iter_bounded_lines(stream):
-        if raw_line is not None and not raw_line.strip():
-            continue
-        line_num += 1
-        parsed = _parse_event_line(raw_line, line_num)
+        parsed = _parse_event_line(raw_line)
         if parsed is not None:
             yield parsed
 

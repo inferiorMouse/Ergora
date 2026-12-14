@@ -126,7 +126,7 @@ def _original_upstream_evidence(
     run_id = nstate.get("last_run_id")
     detail = f"cannot verify upstream evidence from {leaf['path']} (Run {run_id})"
     try:
-        original = _receipts.verify_leaf(state, run, leaf, require_policy=True)
+        original = _receipts.verify_leaf(state, run, leaf)
     except _agent_receipts.ReceiptVerificationError as error:
         raise LeafAdmissionRejectionError(consumer, f"{detail}: {error}") from error
     ref = original.receipt
@@ -345,7 +345,7 @@ def _packet_prompt_tools(run: dict, leaf: dict) -> list[str]:
 def freeze_packet_diff_delivery_plan(run: dict[str, Any], composition: dict[str, Any]) -> None:
     """Freeze a per-leaf complete-patch inline vs paged delivery plan at admission under the effective prompt limit."""
     admission = run.get("admission")
-    if not isinstance(admission, dict) or not _agent_receipts.uses_scoped_rendering(run):
+    if not isinstance(admission, dict):
         return
     found = _agent_receipts.packet_diff_entries(run)
     if found is None:
@@ -737,9 +737,7 @@ def _upstream_workspace_capture(
     _verify_node_workspace_receipt_matches(leaf["path"], path, nstate, ws_receipt, ws_artifact)
     projection = _projections.effective_run_projection(run, leaf)
     try:
-        _store.check_workspace_capture_exclusions_for_receipt(
-            ctx.run_dir, run, leaf, (ws_receipt, ws_artifact), projection,
-        )
+        _store.check_workspace_capture_exclusions_for_receipt(run, leaf, ws_receipt, projection)
     except ValueError as error:
         raise LeafAdmissionRejectionError(leaf["path"], str(error)) from error
     grant = (
@@ -960,8 +958,6 @@ def _resolve_frozen_host_checks(run: dict[str, Any], attempt_id: str) -> list[di
         if canonical_sha256(snap) != raw_frozen:
             raise ValueError(f"Corrupted host_check_snapshots digest for attempt {attempt_id}")
         return list(snap)
-    if isinstance(raw_frozen, list) and not _projections.has_projection_policy(run):
-        return [item for item in raw_frozen if isinstance(item, dict)]
     raise ValueError(f"Corrupted frozen host_check_receipts snapshot for attempt {attempt_id}")
 
 
@@ -991,8 +987,7 @@ def _round_host_check_receipts(
         if (resolved := _resolve_frozen_host_checks(run, resolved_attempt)) is not None:
             return resolved
         if (
-            _projections.has_projection_policy(run)
-            and _projections.effective_run_projection(run, leaf).mode == _projections.PROJECTION_REVIEWER_FACTUAL
+            _projections.effective_run_projection(run, leaf).mode == _projections.PROJECTION_REVIEWER_FACTUAL
         ):
             raise ValueError(f"Missing frozen host_check_receipts snapshot for attempt {resolved_attempt}")
     raw_host = snapshot.get("host_check_receipts")
@@ -1208,7 +1203,7 @@ def _projected_tail_context_lines(
             )
         )
     extra = _projections.sanitized_structured_extra(
-        ctx["extra"], projection, legacy=not _projections.has_projection_policy(run),
+        ctx["extra"], projection,
     )
     if extra:
         lines.extend(["", "Structured Parameters:", json.dumps(extra, sort_keys=True, ensure_ascii=False)])
@@ -1227,7 +1222,7 @@ def _context_lines(
     leaf = _leaf_by_path(run, path)
     projection = _projections.effective_run_projection(run, leaf)
     lines: list[str] = []
-    if (leaf.get("role") == "reviewer" and _projections.has_projection_policy(run)
+    if (leaf.get("role") == "reviewer"
             and projection.mode != _projections.PROJECTION_REVIEWER_FACTUAL and "review_scope" in ctx["extra"]):
         lines.extend(["", f"review_scope: {ctx['extra']['review_scope']}"])
     if projection.mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF:
@@ -1278,8 +1273,6 @@ def shared_task_prefix(
     attempt_run_id: str | None = None,
     live_dispatch: bool = False,
 ) -> bytes:
-    if run.get("render_policy") != workflow_definitions.RENDER_POLICY_V3:
-        return b""
     context = _context_lines(
         run, path, dispatch_round=dispatch_round, attempt_run_id=attempt_run_id, live_dispatch=live_dispatch,
     )
@@ -1303,13 +1296,7 @@ def _opening_task(
     shared = shared_task_prefix(
         run, leaf["path"], dispatch_round=dispatch_round, attempt_run_id=attempt_run_id, live_dispatch=live_dispatch,
     )
-    if not shared:
-        header.extend(
-            _context_lines(
-                run, leaf["path"], dispatch_round=dispatch_round, attempt_run_id=attempt_run_id, live_dispatch=live_dispatch,
-            )
-        )
-    return LeafTask(shared + _task_bytes(header), len(shared) or None, compact_sources=bool((run.get("admission") or {}).get("ledger_window")))
+    return LeafTask(shared + _task_bytes(header), len(shared), compact_sources=bool((run.get("admission") or {}).get("ledger_window")))
 
 
 def _task_bytes(lines: list[str]) -> bytes:
@@ -1565,13 +1552,8 @@ def verify_opening_rendering(
     request: dict,
 ) -> None:
     """Check the frozen task and its sealed layout against the original opening."""
-    if not _agent_receipts.uses_scoped_rendering(run):
-        return
-    # The receipt reader has already bound the header at the sealed byte offset.
-    # Rebuild the opening when corroborating operator evidence, an owner reservation, or an active leaf projection.
-    has_projection = _projections.has_projection_policy(run)
-    leaf_projection = _projections.effective_run_projection(run, leaf) if has_projection else None
-    needs_projection_opening = leaf_projection is not None and (
+    leaf_projection = _projections.effective_run_projection(run, leaf)
+    needs_projection_opening = (
         leaf_projection.mode in (
             _projections.PROJECTION_REVIEWER_FACTUAL,
             _projections.PROJECTION_BLIND_PROBLEM_BRIEF,
@@ -1588,7 +1570,7 @@ def verify_opening_rendering(
         return
     dispatch_round, attempt_run_id = _unpack_opening_attempt(attempt)
     opening = _dispatched_opening(task, run, leaf, dispatch_round, attempt_run_id=attempt_run_id)
-    if leaf_projection is not None and leaf_projection.mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF:
+    if leaf_projection.mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF:
         if request.get("shared_task_bytes") != opening.shared_size or task != opening.content:
             raise ValueError(f"Leaf {leaf['path']} blind frozen task differs from its host-projected opening brief")
         return
@@ -1626,7 +1608,7 @@ def verify_leaf_task_prefix(
         _, _, tail = tail.partition(b"\n")
     if tail and not tail.startswith((_task_bytes(["", _ADVISORY_HEADING]), _task_bytes(["", _FEEDBACK_HEADING]))):
         raise ValueError(f"Leaf {leaf['path']} frozen task differs from its generated parameters or upstream evidence")
-    if projection.mode == _projections.PROJECTION_REVIEWER_FACTUAL and _projections.has_projection_policy(run):
+    if projection.mode == _projections.PROJECTION_REVIEWER_FACTUAL:
         _verify_factual_task_tail(tail, run, leaf, attempt_run_id)
 
 
@@ -2262,20 +2244,6 @@ def inspect_verified_leaf_outcome(state: State, target: LeafVerificationTarget) 
     return _verify_succeeded_with_mcp_reads(observed, target, verified_mcp)
 
 
-def outcome_from_inspected_run(
-    state: State,
-    project_id: str,
-    agent_run_id: str,
-    expected_input_digest: str,
-    role: str,
-) -> LeafOutcome:
-    """Backward-compatible wrapper around ``inspect_verified_leaf_outcome``."""
-    return inspect_verified_leaf_outcome(
-        state,
-        LeafVerificationTarget(project_id, agent_run_id, expected_input_digest, role),
-    )
-
-
 def leaf_cap_is_binding(budget: dict[str, Any], remaining: float) -> bool:
     """Return True when an explicit per-leaf hard cap is at least as tight as remaining wall budget."""
     leaf_cap = budget.get("leaf_timeout_seconds")
@@ -2429,7 +2397,7 @@ def _compile_leaf_tasks(
             for path in leaf["depends_on"]:
                 if _store.live_runner_outcome(ctx, run, path) is None:
                     producer = next(item for item in run["leaves"] if item["path"] == path)
-                    _receipts.verify_leaf(ctx.state, run, producer, require_policy=True)
+                    _receipts.verify_leaf(ctx.state, run, producer)
             tasks.append((leaf, LeafTask(b"", None), None, attempt_id, None))
             continue
         upstream, references, diagnostic, spilled_upstream, workspace_artifacts = format_upstream_evidence(
@@ -2541,12 +2509,12 @@ def _seal_completed_dependencies(run: dict[str, Any], leaf: dict[str, Any]) -> N
             )
 
 
-def _read_frozen_timeout_record(run: dict[str, Any], directory: Path) -> dict[str, Any] | None:
+def _read_frozen_timeout_record(run: dict[str, Any], directory: Path) -> dict[str, Any]:
     record_path = directory / "timeout-policies.json"
     admission = run.get("admission")
     digest = admission.get("resolved_timeouts_sha256") if isinstance(admission, dict) else None
-    if digest is None and not record_path.exists():
-        return None  # Historical admissions created before immutable timeout-policies.json.
+    if not digest or not record_path.exists():
+        raise ValueError("Autopilot requires a frozen timeout policy")
     record = decode_record(read_raw(record_path))
     if (
         not isinstance(record, dict)
@@ -2652,30 +2620,17 @@ def _frozen_timeout_policy(
     timeout_record = _read_frozen_timeout_record(run, run_dir) if run_dir is not None else None
     effective_manifest = manifest if manifest is not None else ({"composition": composition} if composition is not None else None)
     admission = run.get("admission")
-    declared_wall = profiles.declared_budget(run["config"]["budget"]).get("wall_seconds")
-    if isinstance(admission, dict) and "resolved_timeouts" in admission:
-        resolved = admission["resolved_timeouts"]
-        if not isinstance(resolved, dict) or path not in resolved or not isinstance(resolved[path], dict):
-            raise ValueError(f"Autopilot leaf {path} is missing its frozen timeout policy")
-        policy = resolved[path]
-        for field in profiles.TIMEOUT_FIELDS:
-            _validate_frozen_timeout_entry(
-                run, path, field, policy.get(field), binding=(effective_manifest, timeout_record),
-            )
-        return policy
-    explicit = profiles.explicit_leaf_timeouts(run["config"], path)
-    if any(item["source"].startswith("routing.node_overrides[") for item in explicit.values()):
+    if not isinstance(admission, dict) or "resolved_timeouts" not in admission:
         raise ValueError(f"Autopilot leaf {path} is missing its frozen timeout policy")
-    # Existing runs retain their recorded run-wide policy.
-    budget = run["config"]["budget"]
-    leaf_val = budget.get("leaf_timeout_seconds")
-    if type(leaf_val) is int and leaf_val > max(3600, declared_wall if type(declared_wall) is int else 0):
-        raise ValueError(f"Autopilot leaf {path} is missing its frozen timeout policy for extended leaf timeout")
-    return {k: {"value": budget.get(k), "source": f"budget.{k}"} for k in profiles.TIMEOUT_FIELDS}
-
-
-def _read_binding_pins(run, directory):
-    return _store.read_admitted_leaf_bindings(directory, run)
+    resolved = admission["resolved_timeouts"]
+    if not isinstance(resolved, dict) or path not in resolved or not isinstance(resolved[path], dict):
+        raise ValueError(f"Autopilot leaf {path} is missing its frozen timeout policy")
+    policy = resolved[path]
+    for field in profiles.TIMEOUT_FIELDS:
+        _validate_frozen_timeout_entry(
+            run, path, field, policy.get(field), binding=(effective_manifest, timeout_record),
+        )
+    return policy
 
 
 def _apply_verified_fallback_routing(
@@ -2708,17 +2663,6 @@ def _ticket_routing(run, leaf, pins, *, run_dir: Path | None = None):
         return routing
     mode = effective_leaf_mode(run["config"], path, run=run)
     row = _selected_route(run, path)
-    if pins is None:
-        if not row:
-            return _apply_verified_fallback_routing(run, path, mode, routing, run_dir=run_dir)
-        if row["mode"] != mode:
-            raise ValueError(f"Autopilot route differs from the admitted leaf binding: {path}")
-        admitted_model = row.get("model")
-        if admitted_model is None and graphs.effective_leaf_model({"tool": row["tool"]}, routing["codex_config"], mode) is not None:
-            raise ValueError(f"Autopilot route differs from the admitted leaf binding: {path}")
-        base = {**routing, "backend": row["tool"], "model": admitted_model,
-                "backend_reason": routing["backend_reason"] or row["source"]}
-        return _apply_verified_fallback_routing(run, path, mode, base, run_dir=run_dir)
     pin = pins[path]
     binding = pin["binding"]
     model = binding.get("model")
@@ -3129,8 +3073,7 @@ def _pending_input_ticket(
     verify_opening_rendering(task, effective_opening_run, leaf, opening_attempt, request)
     envelope = prepared.get("leaf_envelope") or {}
     if (
-        _projections.has_projection_policy(effective_opening_run)
-        and _projections.effective_run_projection(effective_opening_run, leaf).mode
+        _projections.effective_run_projection(effective_opening_run, leaf).mode
         == _projections.PROJECTION_REVIEWER_FACTUAL
     ):
         if envelope.get("spilled_upstream"):
@@ -3162,7 +3105,7 @@ def _pending_budget_ticket(
     ):
         raise ValueError("Uncommitted Autopilot reservation lacks its original bounded deadline")
     run_dir = Path(attempt["input_dir"]).parent.parent
-    pins = _read_binding_pins(run, run_dir)
+    pins = _provenance.read_admitted_leaf_bindings(run_dir, run)
     normalized = (payload, None, None) if isinstance(payload, bytes) else payload
     ticket = _dispatch_ticket(
         run, leaf, attempt, normalized, _ticket_routing(run, leaf, pins, run_dir=run_dir),
@@ -3171,7 +3114,7 @@ def _pending_budget_ticket(
         ticket.grant_sha256 != attempt.get("grant_sha256")
         or deadline > booked + ticket.hard_timeout_seconds or ticket.hard_timeout_seconds != attempt["hard_timeout_seconds"]
         or ticket.leaf_cap_enforced is not attempt["has_leaf_timeout_cap"]
-        or attempt.get("timeout_sources", ticket.timeout_sources) != ticket.timeout_sources
+        or attempt.get("timeout_sources") != ticket.timeout_sources
     ):
         raise ValueError("Uncommitted Autopilot reservation differs from its original budget policy")
     return ticket
@@ -3207,11 +3150,6 @@ def _verify_pending_projection(
             else None
         )
         _mark_reserved_leaf(expected, leaf, attempt, attempt["task_sha256"], factual_tail_sha=allowed_tail)
-        snap_node = pending.snapshot.get("node_states", {}).get(leaf["path"], {})
-        if "last_input_dir" not in snap_node:
-            expected["node_states"][leaf["path"]].pop("last_input_dir", None)
-        if "dispatch_budget" not in snap_node:
-            expected["node_states"][leaf["path"]].pop("dispatch_budget", None)
     expected["input_seq"] = input_seq
     _store.set_in_flight_leaves(expected, _merge_in_flight_entries(run, pending.attempts))
     if any(
@@ -3309,7 +3247,7 @@ def prepare_tickets_locked(
         if window_started is not None:
             raise ValueError("Cannot recover an uncommitted Autopilot backfill inside an active window")
         return _recover_reservation_locked(ctx, run, leaves, pending)
-    pins = _read_binding_pins(run, ctx.run_dir)
+    pins = _provenance.read_admitted_leaf_bindings(ctx.run_dir, run)
     routes = {leaf["path"]: _ticket_routing(run, leaf, pins, run_dir=ctx.run_dir) for leaf in leaves}
     tasks = _compile_leaf_tasks(ctx, run, leaves, manifest, window_started)
     staged = _stage_prepared_inputs(ctx, run, tasks, manifest, window_started)

@@ -4,6 +4,16 @@ English · [简体中文](../zh-CN/delivery/graph-execution.md) · [Current plan
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Run receipts
+
+Graph execution and replay use the same task prefix. Autopilot requires its frozen dependency edges, projection policy, backend and timeout bindings, archived round references and review provenance. Workspace capture seals the Git path inventory and evidence names before rendering the report. The observer verifies the original attempt telemetry and the replay digest.
+
+Linux source validation covered all 4,343 cases in 82 suites. After correcting three test fixtures that omitted the original dispatch budget, all 45 projection cases passed. The other suites used the same production source. In total, 4,322 passed and 21 required native Windows or additional tools. Preset synchronization, both code maps, Ruff, Pyright, architecture and governance checks passed. Twelve module limits decreased and two modules fell below the general limit.
+
+Initial checks exposed an oversized event consuming a sequence number, a completion racing STOP during archive recovery and incomplete test receipts. Independent checks compared captured paths with Git for renames, binary changes, permissions and clipped patches. Recovery tests rejected an unsupported outcome journal, missing budget and unbound verification retry. Live providers and hosted CI remain unverified.
+
+## Earlier source checks
+
 Development admission freezes slice budgets. The host measures committed endpoints and checks complete workspace delivery for approvals, compaction and actionable trial claims. The initial source checks exposed abbreviated Git index lines and incomplete synthetic audit and runner inputs in the tests. After correcting those fixtures, all 32 focused cases passed, including frozen-cap mismatch and waiver replay.
 
 Interrupted writers retain the original attempt identity and remain failed. Retry, wall extension and quota fallback retain the round start. The first combined run exposed a missing-state lookup and unintended custom-runner retry on changed trial HEAD. All 50 targeted checks passed after correction. The final six Linux source suites passed 750 cases with one dependency deprecation warning. A local provider substitute exercised stream failure, reviewer retry, audited waiver and handoff rejection after waiver removal. Ruff and Pyright passed. Live provider behavior remains unverified.

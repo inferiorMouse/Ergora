@@ -14,9 +14,10 @@ from pathlib import Path
 import pytest
 from fixtures.workflow_support import definition, imported, leaf
 
-from ergora.autopilot import _checkpoints, _owner_receipts, _rounds, _store, engine, handoff
+from ergora.autopilot import _checkpoints, _owner_receipts, _projections, _rounds, _store, engine, handoff
 from ergora.autopilot._types import MAX_RUN_STATE_BYTES, ExecContext
 from ergora.configuration import projects
+from ergora.definitions import workflows
 from ergora.identity import canonical_json_bytes, canonical_sha256
 from ergora.storage.state import State
 
@@ -26,6 +27,8 @@ def _run(state):
     leaves = [{"path": f"root/analysis-{i}"} for i in range(8)]
     run = {
         "schema_version": 1, "kind": "autopilot-run", "run_id": directory.name, "round": 1,
+        "render_policy": workflows.RENDER_POLICY, "projection_policy": _projections.PROJECTION_POLICY_V1,
+        "dependency_graph_version": 2,
         "config": {"budget": {"max_rounds": 51}}, "round_history": [], "feedback_notes": [],
         "leaves": leaves, "node_states": _store.initial_node_states(leaves),
     }
@@ -96,7 +99,7 @@ def _replace_with_link(selected, destination):
 
 @pytest.mark.parametrize("damage", [
     "tamper", "missing", "symlink", "linked_directory", "escape", "relocated", "noncanonical",
-    "round", "partial", "timestamp", "order", "missing_tag", "unknown_tag",
+    "round", "partial", "timestamp", "order", "missing_tag", "unknown_tag", "inline",
 ])
 def test_round_references_fail_closed(tmp_path, damage):
     state = State(tmp_path / "data")
@@ -121,6 +124,8 @@ def test_round_references_fail_closed(tmp_path, damage):
         ref.pop("storage")
         if damage == "unknown_tag":
             ref["storage"] = "unknown"
+    elif damage == "inline":
+        doc["round_history"] = [json.loads(path.read_bytes())]
     elif damage == "order":
         doc["round_history"].append(dict(ref))
     elif damage in ("partial", "timestamp"):
@@ -232,7 +237,7 @@ def _start_review(base, monkeypatch, owner):
     program.chmod(0o700)
     monkeypatch.setenv("PATH", str(workspace) + os.pathsep + os.environ["PATH"])
     config = {
-        "project": "demo", "workflow": doc["id"], "goal": "Review the proposal", "budget": {"max_rounds": 2},
+        "project": "demo", "workflow": doc["id"], "goal": "Review the proposal", "mode": "text-only", "budget": {"max_rounds": 2},
         "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "high"},
     }
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(owner_receipts=owner))
@@ -287,10 +292,7 @@ def test_owner_projection_and_handoff_replay_verify_the_archived_round(base, mon
 @pytest.mark.skipif(sys.platform != "linux", reason="Owner reservations use the Linux boot clock")
 def test_second_round_recovers_only_the_original_reservation_with_verified_history(base, monkeypatch):
     state, run = _start_review(base, monkeypatch, owner=True)
-    # Resume an inline writer's committed revision and interrupt the first compact reservation.
-    with monkeypatch.context() as legacy:
-        legacy.setattr(_store, "compact_round_history", lambda directory, snapshot: snapshot)
-        revised = _revise_review(state, run, advance=False)
+    revised = _revise_review(state, run, advance=False)
     directory = _store.run_dir(state, run["run_id"])
     control = directory / "owner-receipts"
     previous = (control / "head.json").read_bytes()
@@ -322,26 +324,6 @@ def test_second_round_recovers_only_the_original_reservation_with_verified_histo
     assert recovered["node_states"][attempt["node"]]["last_run_id"] == attempt["agent_run_id"]
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Uses an executable POSIX backend fixture")
-@pytest.mark.parametrize("owner", [False, pytest.param(True, marks=pytest.mark.skipif(sys.platform != "linux", reason="Linux boot clock"))])
-def test_legacy_inline_history_preserves_inspection_and_handoff_bytes(base, monkeypatch, owner):
-    with monkeypatch.context() as legacy:
-        legacy.setattr(_store, "compact_round_history", lambda directory, snapshot: snapshot)
-        state, run = _accepted_revision(base, legacy, owner=owner)
-    directory = _store.run_dir(state, run["run_id"])
-    projection = next((directory / "owner-receipts").glob("projection-*.json")) if owner else directory / "state.json"
-    original = projection.read_bytes()
-    assert not (directory / "rounds").exists()
-    assert engine.inspect_run(state, directory.name)["round_history"] == run["round_history"]
-    packet = handoff.export_execution_handoff(state, directory.name, kind="development-work")
-    assert packet["run_state_sha256"] == json.loads(original)["state_sha256"]
-    packet_path = Path(packet["path"])
-    packet_bytes = packet_path.read_bytes()
-    assert handoff.inspect_handoff(state, directory.name, packet["handoff_id"]) == packet
-    assert projection.read_bytes() == original
-    assert packet_path.read_bytes() == packet_bytes
-
-
 def test_inline_context_budget_spills_whole_files_in_order(tmp_path):
     from ergora.autopilot import profiles
 
@@ -365,9 +347,9 @@ def test_required_text_and_evidence_precede_optional_inline_context(tmp_path):
 
     (tmp_path / "small").write_bytes(b"\xef\xbb\xbfnotes\r\n")
     (tmp_path / "large").write_bytes(b"x" * 65536)
-    (tmp_path / "binary").write_bytes(b"\xff" * 65537)
+    (tmp_path / "oversized").write_bytes(b"x" * 65537)
     config = profiles.normalize_config({"project": "demo", "workflow": "analysis",
-        "inputs": {"task_text": "a" * 65536, "context_files": ["large", "binary", "large", "small"]}})
+        "inputs": {"task_text": "a" * 65536, "context_files": ["large", "oversized", "large", "small"]}})
     context = _store.snapshot_initial_context(config, {"repo": tmp_path}, options=engine.StartOptions(evidence_files=(tmp_path / "large",)),
                                                artifact_staging=tmp_path / "run/artifacts")
     entries = context["context_files"]

@@ -327,10 +327,7 @@ def _opening_scope(run: dict[str, Any]) -> dict[str, Any]:
     scope = {
         name: run[name] for name in ("project", "project_revision", "manifest_digest", "preview_sha256", "owner_clock")
     }
-    if "render_policy" in run:
-        scope["render_policy"] = run["render_policy"]
-    if "projection_policy" in run:
-        scope["projection_policy"] = run["projection_policy"]
+    scope.update(render_policy=run.get("render_policy"), projection_policy=run.get("projection_policy"))
     if "revise_from" in run.get("admission", {}):
         scope["revise_from"] = run["admission"]["revise_from"]
     if "preset_leaf_projections" in run.get("admission", {}):
@@ -571,13 +568,7 @@ def _require_map_field_matches(pending: dict[str, Any], key: str, expected: dict
 def _require_dispatched_host_checks(
     before: dict[str, Any], pending: dict[str, Any], attempts: list[dict[str, Any]],
 ) -> None:
-    if not _projections.has_projection_policy(before):
-        for key in _FACTUAL_RESERVATION_MAP_FIELDS:
-            if (key in pending) != (key in before) or (
-                key in before and canonical_json_bytes(pending[key]) != canonical_json_bytes(before[key])
-            ):
-                raise ValueError(f"Uncommitted Autopilot reservation modified {key} without projection policy")
-        return
+    _projections.require_projection_policy(before)
     before_maps = {key: _require_optional_map_field(before, key) for key in _FACTUAL_RESERVATION_MAP_FIELDS}
     target_round = before.get("round")
     raw_live = before.get("host_check_receipts")
