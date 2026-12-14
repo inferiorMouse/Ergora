@@ -12,6 +12,7 @@ from typing import Any
 
 from ergora.autopilot import _rounds, _workspace, benchmark
 from ergora.definitions import workflows as workflow_definitions
+from ergora.identity import canonical_sha256
 
 PROJECTION_POLICY_V1 = "leaf-projection-v1"
 PROJECTION_DEFAULT = "default"
@@ -1745,6 +1746,13 @@ def render_blind_problem_brief_lines(run: dict[str, Any]) -> list[str]:
     """Render the stripped host-projected Problem Brief for a tool-less Blind Optimization Proposer."""
     ctx = run.get("initial_context") or {}
     extra = _extract_extra(run)
+    digest = (run.get("admission") or {}).get("problem_brief_sha256")
+    supplied = (run.get("config") or {}).get("inputs", {}).get("problem_brief")
+    if "problem_brief" in ctx or supplied is not None or digest is not None:
+        frozen = ctx.get("problem_brief")
+        if not isinstance(frozen, dict) or frozen != supplied or digest != canonical_sha256(frozen):
+            raise ValueError("Blind problem brief differs from admission")
+        return ["", BLIND_BRIEF_HEADING, json.dumps(frozen, sort_keys=True, ensure_ascii=False)]
     raw_brief_obj = extra.get("problem_brief")
     raw_brief: dict[str, Any] = raw_brief_obj if isinstance(raw_brief_obj, dict) else {}
     forbidden = _REVIEWER_FORBIDDEN_NESTED_KEYS | _BLIND_FORBIDDEN_KEYS

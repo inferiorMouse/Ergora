@@ -57,6 +57,50 @@ def incumbent_at(run: dict, number: int) -> tuple[str | None, int | None]:
     return head, source
 
 
+def _measured_discard(entry: dict, head: str, number: int) -> bool:
+    trial = entry.get("settlement") or {}
+    if (entry.get("partial") or trial.get("round") != number or trial.get("candidate_disposition") != "discard_to_incumbent"
+            or trial.get("working_incumbent_head") != head or trial.get("comparator_commit") != head
+            or trial.get("downgrade_reason") or trial.get("evidence_incomplete")):
+        return False
+    delta = trial.get("measured_delta_summary")
+    if not isinstance(delta, str) or not delta.strip() or re.search(
+        r"\b(?:confounded|incomplete|unverified|inconclusive)\b|missing evidence", delta, re.IGNORECASE,
+    ):
+        return False
+    nodes = entry.get("node_states") or {}
+    writer = nodes.get("root/execute") or {}
+    receipt = writer.get("workspace_receipt") or {}
+    return bool(receipt and receipt.get("round_end_head") == trial.get("measured_candidate")
+                and receipt.get("round_start_head") == head and trial.get("review_sha256")
+                and trial["review_sha256"] == (nodes.get("root/review") or {}).get("output_sha256")
+                and trial.get("artifact_sha256") and trial["artifact_sha256"] == (writer.get("workspace_artifact") or {}).get("sha256")
+                and not any(receipt.get(key) for key in (
+                    "evidence_discovery_incomplete", "evidence_read_failures", "evidence_collection_limit_reached", "evidence_omitted_files",
+                    "truncated_evidence_files", "diff_truncated", "workspace_repo_view_skipped",
+                )))
+
+
+def stagnation_advisory(run: dict) -> dict | None:
+    """Count only consecutive verified discards against the same incumbent."""
+    head = run.get("working_incumbent_head")
+    if not head:
+        return None
+    count = 0
+    restart = max((item["new_round"] for item in run.get("rollback_history", ())), default=1)
+    for entry in (run, *reversed(run.get("round_history", ()))):
+        if run["round"] - count < restart:
+            break
+        if not _measured_discard(entry, head, run["round"] - count):
+            break
+        count += 1
+    if count < 2:
+        return None
+    return {"triggered": True, "consecutive_non_advancing": count,
+            "reasons": ["consecutive_measured_discards", "working_incumbent_unchanged"],
+            "working_incumbent_head": head, "recommended_action": "consider_training_optimization_fork"}
+
+
 def experiment_ledger(run: dict, number: int, contract: dict) -> dict:
     head, _ = incumbent_at(run, number)
     ledger: dict[str, Any] = {

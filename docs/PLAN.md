@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+Autopilot accepts large UTF-8 context files, pins explicit blind briefs and reports consecutive measured discards. Follow-up experiments remain an operator decision.
+
 Operators can summarize local archives with `ergora ops aggregate-evidence`. Reviewers can open individual sealed workspace files from the evidence index.
 
 Admission shows each backend sandbox and rejects incomplete provider routing. Observer readback verifies repository delivery and normalizes cache accounting.

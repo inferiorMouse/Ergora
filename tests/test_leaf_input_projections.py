@@ -5821,3 +5821,33 @@ def test_preset_leaf_projections_catalog_lookup_rejects_ambiguity_and_malformed_
 
 
 
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Workspace routes require Linux")
+def test_explicit_blind_brief_is_frozen_and_isolates_goal_in_compiled_prompt(tmp_path):
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    projects.create(state, "demo", repo)
+    brief = {"objective": "Reduce step time", "hard_constraints": ["Preserve quality"],
+             "measured_target": "85 ms", "relevant_physics_summary": "Memory bound"}
+    config = {"project": "demo", "workflow": "training-optimization-fork", "workspace_dir": str(repo),
+              "goal": f"incumbent --knob={SENTINEL_OPT_KNOB}", "inputs": {"problem_brief": brief}}
+    opts = engine.StartOptions(auto_advance=False)
+    for bad in ({"incumbent": "x"}, {"knob": "x"}, {"trajectory": []}, {"objective": 4},
+                {"hard_constraints": [{"flag": True}]}, {"measured_target": 99}):
+        with pytest.raises(ValueError, match="problem_brief"):
+            engine.start_run(state, raw_config={**config, "inputs": {"problem_brief": {**brief, **bad}}}, options=opts)
+    run = engine.start_run(state, raw_config=config, options=opts)
+    assert run["admission"]["problem_brief_sha256"] == canonical_sha256(brief)
+    leaf = run["leaves"][0]
+    assert leaf["path"] == "root/propose"
+    task = _dispatch.build_leaf_task(run, leaf)
+    directory = _store.run_dir(state, run["run_id"])
+    composition = workflow_definitions.inspect_manifest(directory / "manifest", material=True)["composition"]
+    _, prompt = workflow_definitions.compile_input(composition, leaf["path"], task.content, 262144, shared_task_bytes=task.shared_size)
+    assert SENTINEL_OPT_KNOB.encode() not in prompt and b"Reduce step time" in prompt
+    assert _extract_json_after_heading(task.content.decode(), _projections.BLIND_BRIEF_HEADING) == brief
+    run["initial_context"]["problem_brief"]["objective"] = "Changed"
+    with pytest.raises(ValueError, match="differs from admission"):
+        _dispatch.build_leaf_task(run, leaf)

@@ -884,6 +884,8 @@ def _register_run_parsers(ops: Any) -> None:
     start_cmd.add_argument("--swap-review-models", action="store_true",
                             help="Exchange the two model families across engineering-review axes for this run")
     start_cmd.add_argument("--goal", help="Override or supply the run objective")
+    start_cmd.add_argument("--context-file", action="append", metavar="PATH",
+                           help="Add a repository-relative UTF-8 context file (repeatable, up to 8 MiB each)")
     start_cmd.add_argument(
         "--evidence-file", type=Path, action="append", metavar="PATH",
         help="Freeze a local UTF-8 evidence file for this run (repeatable)",
@@ -963,6 +965,7 @@ def _register_run_parsers(ops: Any) -> None:
     status_cmd.add_argument("--events", action="store_true", help="Include recent structured progress events")
     status_cmd.add_argument("--events-limit", type=int, default=50, help="Max recent events when --events is set")
     _add_run_output_arguments(status_cmd)
+    status_cmd.add_argument("--json", action="store_const", const="json", dest="output_format")
 
     events_cmd = ops.add_parser("events", help="Read structured progress events for an Autopilot run")
     events_cmd.add_argument("run_id", help="Autopilot run ID")
@@ -1244,6 +1247,7 @@ def _handle_start(state: State, args: Any) -> int:
     overrides.update(human_gates=args.human_gate, auto_accept=True if args.auto_accept else None,
                      inactivity_timeout_seconds=getattr(args, "inactivity_timeout", None),
                      checkpoint_ttl_seconds=args.checkpoint_ttl, evidence_files=args.evidence_file,
+                     context_files=getattr(args, "context_file", None),
                      leaf_skills=_parse_leaf_skills(getattr(args, "leaf_skill", None) or []) or None,
                      allowed_tools=getattr(args, "allow_tool", None),
                      acceptance_command=acceptance_command)

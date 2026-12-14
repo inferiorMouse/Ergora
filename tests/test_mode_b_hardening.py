@@ -479,3 +479,58 @@ def test_pre_policy_executor_grant_and_new_admission(campaign):
     policy["inactivity_timeout_seconds"]["value"] = 1200
     assert _dispatch._frozen_timeout_policy(run, path, composition=historical) == policy
     assert _agent_receipts.extended_wall_grant(run, writer) == 4200
+
+
+@pytest.mark.parametrize("sequence", [
+    ("discard", "discard"), ("diagnostic", "discard"), ("discard", "invalid"),
+    ("discard", "discard", "advance"), ("discard", "confounded"), ("incomplete", "discard"),
+    ("discard", "evidence_incomplete"), ("discard", "discard", "invalid"),
+])
+def test_stagnation_is_observational_and_resets_on_advance(campaign, sequence, capsys):
+    from ergora.autopilot import _rounds, supervisor
+    from ergora.interfaces.cli import main
+
+    state, repo, config = campaign
+    baseline = git(repo, "rev-parse", "HEAD")
+    config["budget"] = {"max_rounds": len(sequence)}
+    calls = []
+
+    def runner(req):
+        path, number = req["leaf"]["path"], req["round"]
+        calls.append(path)
+        kind = sequence[number - 1]
+        if path == "root/execute" and kind != "diagnostic":
+            commit(repo, number)
+        if path != "root/review":
+            assert "stagnation_advisory" not in req["task_text"]
+            return {"status": "succeeded", "summary": "Done"}
+        disposition = {"advance": "advance_incumbent", "diagnostic": "diagnostic_only"}.get(kind, "discard_to_incumbent")
+        response = trial_review(git(repo, "rev-parse", "HEAD"), baseline, disposition,
+                                delta="" if kind == "incomplete" else "Regression of 3 ms")
+        if kind in {"confounded", "evidence_incomplete"}:
+            payload = json.loads(response["artifacts"]["response"])
+            response["artifacts"]["response"] = json.dumps({**payload, kind: True})
+        return {"status": "succeeded", "verdict": "request-changes", "result": {} if kind == "invalid" else response}
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    assert calls == ["root/plan", "root/execute", "root/review"] * len(sequence)
+    assert run["status"] == ("failed" if "invalid" in sequence else "awaiting_acceptance"), run.get("stop_reason")
+    events = engine.read_run_events(state, run["run_id"], after_seq=0, limit=500)["events"]
+    notices = [e["details"] for e in events if e["event"] == "stagnation_advisory"]
+    assert len(notices) == int(sequence[:2] == ("discard", "discard"))
+    if sequence == ("discard", "discard"):
+        advisory = run["stagnation_advisory"]
+        assert advisory["consecutive_non_advancing"] == 2 and advisory["triggered"]
+        assert advisory["working_incumbent_head"] == baseline and advisory["reasons"]
+        assert advisory["recommended_action"] == "consider_training_optimization_fork"
+        assert notices == [{"round": 2, **advisory}]
+        # A rollback boundary must split the window even when it restores the same head.
+        reset = {**run, "rollback_history": [{"new_round": 2, "target_head": baseline, "to_round": 1}]}
+        assert _rounds.stagnation_advisory(reset) is None
+        assert "training-optimization-fork" in supervisor._format_run_summary(run)[0]
+        assert main(["--home", str(state.root), "workflow", "autopilot", "status", run["run_id"], "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["stagnation_advisory"] == advisory
+    else:
+        assert "stagnation_advisory" not in run
+        if "advance" in sequence:
+            assert run["working_incumbent_head"] != baseline

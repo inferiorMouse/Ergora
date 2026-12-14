@@ -1162,6 +1162,8 @@ def _context_file_lines(
                 continue
             lines.extend(["", f"Context File ({item['source']}), read via task-mcp: {item['uri']}",
                           f"SHA-256: {item['handle']['sha256']} (handle {canonical_sha256(item['handle'])})"])
+            if "preview" in item:
+                lines.append(f"{item['handle']['size_bytes']} bytes · read(start_line=...) {item['preview']}")
         else:
             lines.extend(["", f"Context File ({item['source']}):", item["text"]])
     return lines

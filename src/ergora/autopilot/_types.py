@@ -80,6 +80,7 @@ class StartOptions:
     clock: ClockFn | None = None
     on_event: EventCallback | None = None
     heartbeat_interval_seconds: float | None = None
+    context_files: tuple[str, ...] = ()
     evidence_files: tuple[Path, ...] = ()
     review_packet: Path | None = None
     swap_review_models: bool = False

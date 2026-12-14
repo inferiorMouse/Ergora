@@ -5,6 +5,7 @@ import asyncio
 import base64
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -1396,6 +1397,7 @@ def _external_resources(document: dict) -> dict[str, _ExternalArtifact]:
     return resources
 
 
+MAX_CONTEXT_ARTIFACT_BYTES = 8 * 1024 * 1024
 _MAX_OUTLINE_BYTES = 256 * 1024
 _MAX_SYMBOLS = 512
 _MAX_SYMBOL_LENGTH = 256
@@ -1427,7 +1429,7 @@ def _python_declarations(tree: ast.Module):
 
 def _lexical_declarations(text: str):
     # Match the source reader's CR/LF semantics. A lexical match proves only one line.
-    for number, line in enumerate(re.split(r"\r\n?|\n", text), 1):
+    for number, line in enumerate(io.StringIO(text, newline=None), 1):
         if match := _LEXICAL_DECLARATION.match(line):
             if len(match[2]) > _MAX_SYMBOL_LENGTH:
                 raise ValueError("Symbol name exceeds outline limit")
@@ -1450,6 +1452,31 @@ def _declarations(raw: bytes, python: bool) -> tuple[str, list[dict]]:
         symbols.append(row)
     symbols.sort(key=lambda row: row["start_line"])
     return ("python" if tree is not None else "lexical"), symbols
+
+
+def context_preview(source: str, raw: bytes) -> str:
+    """Bound navigation hints independently of the sealed UTF-8 source."""
+    if b"\0" in raw:
+        raise ValueError(f"Context file must be UTF-8 without NUL bytes: {source}")
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"Context file must be UTF-8: {source}") from error
+    if source.endswith((".py", ".pyi")):
+        try:
+            parser, rows = _declarations(raw, len(raw) <= _MAX_OUTLINE_BYTES)
+        except ValueError:
+            return "Too many declarations for a symbol index."
+        note = " (declaration lines only)" if parser == "lexical" else ""
+        entries = [f"L{row['start_line']} {row['name']}" for row in rows[:16]]
+        return f"read(symbol=...){note} " + " · ".join(entries)[:768]
+    headings = []
+    for number, line in enumerate(io.StringIO(text, newline=None), 1):
+        if re.match(r"^#{1,6}\s+", line):
+            headings.append(f"L{number} {line.strip()[:96]}")
+            if len(headings) == 12:
+                break
+    return " · ".join(headings)[:768]
 
 
 def _select_grep_uris(repo_files: dict[str, dict], path: str) -> list[str]:
@@ -1708,9 +1735,12 @@ class ResourceView:
             raise ValueError("File exceeds outline limit. Use grep and line ranges.")
         python = path.endswith((".py", ".pyi"))
         identity = self.repo_files[path]
-        key = (identity.get("git_object") or identity["sha256"], python)
+        return self._cached_declarations(resource, resource.size, identity.get("git_object") or identity["sha256"], python)
+
+    def _cached_declarations(self, resource, size: int, digest: str, python: bool) -> tuple[str, list[dict]]:
+        key = (digest, python)
         if key not in self._symbol_indexes:
-            index = _declarations(resource.read(0, resource.size), python)
+            index = _declarations(resource.read(0, size), python)
             if len(self._symbol_indexes) >= 32:
                 del self._symbol_indexes[next(iter(self._symbol_indexes))]
             self._symbol_indexes[key] = index
@@ -1737,9 +1767,19 @@ class ResourceView:
             part.isidentifier() for part in symbol.split(".")
         ):
             raise ValueError("Expected a qualified symbol name")
-        _, rows = self._symbols(path)
+        if path in self.external and path.startswith("context/"):
+            resource = self.external[path]
+            source = resource.handle["provenance"].get("source")
+            size = resource.handle["size_bytes"]
+            if not isinstance(source, str) or not source.endswith((".py", ".pyi")) or size > MAX_CONTEXT_ARTIFACT_BYTES:
+                raise ValueError("Context symbol reads require a sealed Python file")
+            _, rows = self._cached_declarations(resource, size, resource.handle["sha256"], size <= _MAX_OUTLINE_BYTES)
+        else:
+            _, rows = self._symbols(path)
         matches = [row for row in rows if row["name"] == symbol or row["name"].rsplit(".", 1)[-1] == symbol]
         if not matches:
+            if path in self.external:
+                raise ValueError("Unknown context symbol. Use the context preview or read(start_line=...).")
             raise ValueError("Unknown symbol. Call outline(path) to inspect declarations.")
         if len(matches) != 1:
             raise ValueError("Ambiguous symbol. Use a unique qualified name or explicit line range.")
@@ -2231,7 +2271,7 @@ class _ReadArguments:
 
 
 @dataclass(kw_only=True)
-class _RepoReadArguments(_ReadArguments):
+class _SymbolReadArguments(_ReadArguments):
     symbol: str | None = None
 
 
@@ -2283,11 +2323,15 @@ def _build_server(view: ResourceView, observe=None):
     if view.document["tools"] != scope_tools(view.external, view.document.get("repo_view")):
         raise ValueError("Task MCP tool inventory differs from the current grant")
 
-    @wraps(_RepoReadArguments if has_repo else _ReadArguments)
+    has_context = any(uri.startswith("context/") for uri in view.external)
+
+    @wraps(_SymbolReadArguments if has_repo or has_context else _ReadArguments)
     def read_resource(**arguments):
         return view.read(**arguments)
 
     description = _read_tool_description(view.max_response_bytes)
+    if has_context:
+        description += " Use symbol for indexed Python context files."
     if has_repo:
         description += " For repo/ files use symbol from outline instead of offset or line selectors."
     server.add_tool(_client_errors(view.list), name="list", description=_LIST_TOOL_DESCRIPTION, annotations=annotations)

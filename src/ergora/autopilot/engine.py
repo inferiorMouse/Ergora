@@ -112,7 +112,7 @@ __all__ = [
 def bind_start_options(overrides, *, auto_advance: bool, on_event: EventCallback | None = None) -> StartOptions:
     """Bind the present transport values, retaining absent profile overrides."""
     values = {key: value for key, value in overrides.items() if value is not None}
-    for key in ("human_gates", "allowed_tools", "evidence_files"):
+    for key in ("human_gates", "allowed_tools", "evidence_files", "context_files"):
         if key in values:
             values[key] = tuple(values[key])
     return StartOptions(**values, auto_advance=auto_advance, on_event=on_event)
@@ -136,14 +136,23 @@ def _copy_config_for_overrides(config: dict[str, Any], options: StartOptions) ->
         for path, ids in profiles.normalize_leaf_skills(options.leaf_skills).items():
             bindings[path] = [*bindings.get(path, ()), *ids]
         merged["leaf_skills"] = bindings
-    if options.repo_view is not None:
-        inputs = merged.get("inputs")
-        if inputs is None:
-            inputs = {}
-        if not isinstance(inputs, dict) or not isinstance(inputs.get("repo_view", {}), dict):
-            raise ValueError("inputs and inputs.repo_view must be mappings")
-        merged["inputs"] = {**inputs, "repo_view": {**inputs.get("repo_view", {}), "commit": options.repo_view}}
+    if options.repo_view is not None or options.context_files:
+        merged["inputs"] = _override_inputs(merged.get("inputs"), options)
     return merged
+
+
+def _override_inputs(inputs: Any, options: StartOptions) -> dict:
+    if inputs is None:
+        inputs = {}
+    if not isinstance(inputs, dict) or not isinstance(inputs.get("repo_view", {}), dict):
+        raise ValueError("inputs and inputs.repo_view must be mappings")
+    result = dict(inputs)
+    if options.repo_view is not None:
+        result["repo_view"] = {**inputs.get("repo_view", {}), "commit": options.repo_view}
+    if options.context_files:
+        prior = profiles.normalize_context_files(inputs.get("context_files", []))
+        result["context_files"] = [*prior, *options.context_files]
+    return result
 
 
 def _apply_budget_start_overrides(merged: dict[str, Any], options: StartOptions) -> None:
@@ -1004,6 +1013,8 @@ def _freeze_start_context(config, project, leaf_spec, opts, artifacts):
         paged_evidence=lambda context: _paged_evidence_admitted(config, (leaves, admission_meta), context),
     )
     view = config["inputs"].get("repo_view")
+    if admission_meta is not None and "problem_brief" in initial_context:
+        admission_meta["problem_brief_sha256"] = canonical_sha256(initial_context["problem_brief"])
     if view and view["commit"] == "packet-head":
         view["commit"] = initial_context["review_packet"]["repository"]["head"]
     return initial_context, _resource_modes(config, leaves, initial_context, opts, admission_meta=admission_meta)

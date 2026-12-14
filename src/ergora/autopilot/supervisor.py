@@ -272,6 +272,14 @@ def _decision_summary(run, pending):
 
 
 def _format_run_summary(run: dict[str, Any]) -> tuple[str, bool, list[str]]:
+    text, pending, actions = _run_summary(run)
+    if advisory := run.get("stagnation_advisory"):
+        text += (f"\n  Advisory · {advisory['consecutive_non_advancing']} consecutive measured discards at "
+                 f"{advisory['working_incumbent_head']}. Consider training-optimization-fork.")
+    return text, pending, actions
+
+
+def _run_summary(run: dict[str, Any]) -> tuple[str, bool, list[str]]:
     status = run["status"]
     pending = run.get("pending_decision")
     if status in ("awaiting_decision", "awaiting_acceptance") and isinstance(pending, dict):

@@ -7426,3 +7426,40 @@ def test_outline_pages_and_compact_list_are_bounded_and_lossless(tmp_path):
     assert names == [f"fn_{i}" for i in range(task_mcp._MAX_SYMBOLS)]
     with pytest.raises(ValueError, match="count"):
         view.read("repo/too_many.py", symbol="fn_0")
+
+
+def test_context_file_cli_spills_text_with_bounded_navigation_and_size_guard(scoped, tmp_path, capsys):
+    from ergora.autopilot import _dispatch, _store, engine
+
+    state, _, _ = scoped
+    repo = Path(state.project("demo")["repo"])
+    config = tmp_path / "run.json"
+    config.write_text(json.dumps({"project": "demo", "workflow": "inner", "goal": "Read sources"}))
+    code = repo / "code.py"
+    code.write_text("#" * 65536 + "\nclass Model:\n    def forward(self):\n        return 7\n")
+    notes = repo / "notes.md"
+    notes.write_text("# Measurements\n" + "x" * 65536 + "\n## Method\n")
+    args = ["--home", str(state.root), "workflow", "autopilot", "start", str(config), "--no-advance",
+            "--context-file", code.name, "--context-file", notes.name]
+    assert main([*args, "--mode", "text-only"]) == 2
+    assert "requires a native task-mcp" in capsys.readouterr().err
+    assert main([*args, "--mode", "task-mcp"]) == 0
+    run = json.loads(capsys.readouterr().out)
+    leaf = run["leaves"][0]
+    prefix = _dispatch.shared_task_prefix(run, leaf["path"])
+    assert b"Model.forward" in prefix and b"L3 ## Method" in prefix and len(prefix) < 4096
+    code.unlink()
+    notes.unlink()
+    grants = _store.external_context(_store.run_dir(state, run["run_id"]), run["initial_context"], verify=True)
+    scope = {"schema_version": 1, "kind": "task-mcp-scope", "run_id": "a" * 32, "input_digest": "b" * 64,
+             "instance": leaf["path"], "tools": ["list", "query", "read"], "files": {}, "external_artifacts": grants}
+    with task_mcp.ResourceView(scope) as view:
+        task_mcp._build_server(view)
+        assert view.read("context/0000", symbol="Model.forward")["content"] == "    def forward(self):\n        return 7\n"
+        assert view.read("context/0001", start_line=3)["content"] == "## Method\n"
+    raw = json.loads(config.read_bytes())
+    raw.update(mode="task-mcp", inputs={"context_files": [code.name]})
+    for payload, message in [(b"x" * (8 * 1024 * 1024 + 1), "8 MiB"), (b"x" * 65536 + b"\xff", "UTF-8")]:
+        code.write_bytes(payload)
+        with pytest.raises(ValueError, match=message):
+            engine.start_run(state, raw_config=raw, options=engine.StartOptions(auto_advance=False))

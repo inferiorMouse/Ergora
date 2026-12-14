@@ -560,6 +560,14 @@ def trial_payload(document: dict) -> dict:
     return {}
 
 
+def _evidence_exclusion(payload: dict) -> dict:
+    if (payload.get("confounded") or payload.get("incomplete") or payload.get("evidence_incomplete")
+            or payload.get("evidence_complete") is False
+            or payload.get("evidence_status") in ("incomplete", "confounded", "unverified")):
+        return {"evidence_incomplete": True}
+    return {}
+
+
 def validate_trial_review_document(
     document: dict[str, Any],
     *,
@@ -700,6 +708,7 @@ def validate_trial_review_document(
                 actual=item_bytes,
             )
     return {
+        **_evidence_exclusion(payload),
         "candidate_disposition": disposition,
         "measured_candidate": measured_candidate,
         "comparator_commit": comparator_commit,
@@ -796,6 +805,7 @@ def trial_fields(path: str, payload: dict) -> dict:
     if any(not isinstance(c, str | dict) or len(json.dumps(c, ensure_ascii=False).encode()) > _MAX_FALSIFIED_CONSTRAINT_BYTES for c in constraints):
         return {}
     return {"trial": {
+        **_evidence_exclusion(payload),
         "candidate_disposition": payload.get("candidate_disposition"),
         "measured_candidate": payload.get("measured_candidate"),
         "comparator_commit": payload.get("comparator_commit"),

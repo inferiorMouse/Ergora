@@ -157,7 +157,7 @@ _BACKEND_CONFIG_KEYS = frozenset({"codex"})
 _NODE_OVERRIDE_KEYS = TIMEOUT_FIELDS | {"backend", "model", "effort", "mode", "mode_defaulted"}
 _INSTANCE_PATH_SCHEMA = contracts.COMPOSITION_INPUT["properties"]["instance"]
 _INSTANCE_PATH_RE = re.compile(_INSTANCE_PATH_SCHEMA["pattern"])
-_INPUT_KEYS = frozenset({"repo_view", "task_text", "task_file", "context_files", "source_excerpts", "carryover_blockers", "extra"})
+_INPUT_KEYS = frozenset({"problem_brief", "repo_view", "task_text", "task_file", "context_files", "source_excerpts", "carryover_blockers", "extra"})
 _SOURCE_EXCERPT_KEYS = frozenset({"path", "start_line", "end_line", "source_commit"})
 _CARRYOVER_BLOCKER_KEYS = frozenset({
     "producer_leaf",
@@ -881,7 +881,7 @@ def _normalize_carryover_blockers(raw: Any) -> list[dict[str, Any]]:
     return [_normalize_carryover_blocker(entry) for entry in raw]
 
 
-def _normalize_context_files(raw: Any) -> list[str]:
+def normalize_context_files(raw: Any) -> list[str]:
     if not isinstance(raw, list) or len(raw) > MAX_CONTEXT_FILES:
         raise ValueError(f"inputs.context_files must be a list of at most {MAX_CONTEXT_FILES} paths")
     context_files: list[str] = []
@@ -922,6 +922,25 @@ def normalize_extra(extra: Any, *, reviewer_only: bool = False) -> dict[str, Any
     return extra
 
 
+def _problem_brief(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict) or not value:
+        raise ValueError("inputs.problem_brief requires a non-empty mapping")
+    allowed = frozenset({"objective", "hard_constraints", "measured_target", "relevant_physics_summary"})
+    _check_allowed_keys(value, allowed, "inputs.problem_brief")
+    result: dict[str, Any] = {}
+    for key, item in value.items():
+        label = f"inputs.problem_brief.{key}"
+        if key == "hard_constraints":
+            if not isinstance(item, list) or len(item) > 32:
+                raise ValueError(f"{label} must be a list of at most 32 strings")
+            result[key] = [_require_str(row, label) for row in item]
+        else:
+            result[key] = _require_str(item, label)
+    if len(canonical_json_bytes(result)) > MAX_EXTRA_BYTES:
+        raise ValueError("inputs.problem_brief exceeds the context budget")
+    return result
+
+
 def _normalize_inputs(raw: Any) -> dict[str, Any]:
     if raw is None:
         return {"task_text": None, "task_file": None, "context_files": [], "extra": {}}
@@ -931,7 +950,7 @@ def _normalize_inputs(raw: Any) -> dict[str, Any]:
     task_file = _optional_str(raw.get("task_file"), "inputs.task_file", max_len=1024)
     if task_file is not None:
         task_file = relative_input_path(task_file)
-    context_files = _normalize_context_files(raw.get("context_files", []))
+    context_files = normalize_context_files(raw.get("context_files", []))
     source_excerpts = _normalize_source_excerpts(raw.get("source_excerpts"), len(context_files))
     carryover_blockers = _normalize_carryover_blockers(raw.get("carryover_blockers"))
     result: dict[str, Any] = {
@@ -940,6 +959,10 @@ def _normalize_inputs(raw: Any) -> dict[str, Any]:
         "context_files": context_files,
         "extra": normalize_extra(raw.get("extra", {})),
     }
+    if "problem_brief" in raw:
+        if "problem_brief" in result["extra"]:
+            raise ValueError("Provide a single inputs.problem_brief")
+        result["problem_brief"] = _problem_brief(raw["problem_brief"])
     if "repo_view" in raw:
         result["repo_view"] = _normalize_repo_view(raw["repo_view"])
     if source_excerpts:

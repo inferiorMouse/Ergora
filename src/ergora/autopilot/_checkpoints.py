@@ -8,6 +8,7 @@ import math
 import os
 import stat
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -26,7 +27,7 @@ from ergora.autopilot import (
     profiles,
     tool_nodes,
 )
-from ergora.autopilot._rounds import revision_leaves
+from ergora.autopilot._rounds import revision_leaves, stagnation_advisory
 from ergora.autopilot._types import (
     AutopilotConflictError,
     CheckpointOptions,
@@ -1194,6 +1195,8 @@ def _settle_trial(ctx: ExecContext, run: dict, report: dict, captures: dict | No
         "falsified_constraints": trial["falsified_constraints"],
         "advisory_observations": rows["root/execute"].get("advisory_observations", []),
     }
+    if trial.get("evidence_incomplete") or (report.get("acceptance_command") or {}).get("passed") is False:
+        settlement["evidence_incomplete"] = True
     if downgrade_reason is not None:
         settlement["requested_disposition"] = requested
         settlement["downgrade_reason"] = downgrade_reason
@@ -1230,6 +1233,10 @@ def _settle_trial(ctx: ExecContext, run: dict, report: dict, captures: dict | No
     settlement["working_incumbent_head"] = run["working_incumbent_head"]
     settlement["working_incumbent_view"] = run["working_incumbent_view"]
     run["settlement"] = settlement
+    if advisory := stagnation_advisory(run):
+        run["stagnation_advisory"] = advisory
+    else:
+        run.pop("stagnation_advisory", None)
     report.update(incumbent_fields(run))
     return intent_id
 
@@ -1262,6 +1269,12 @@ def _save_settled(ctx: ExecContext, run: dict, intent_id: str | None) -> dict:
     persisted = _store.save_run_state(ctx.run_dir, run)
     if intent_id is not None:
         _workspace.clear_rollback_intent(ctx.run_dir, intent_id)
+    if advisory := persisted.get("stagnation_advisory"):
+        number = run["round"] if "settlement" in run else run["round"] - 1
+        # The advisory is already available in the committed snapshot. Optional
+        # event delivery cannot change the trial or its continuation decision.
+        with suppress(OSError, ValueError):
+            _events.append_event(ctx.run_dir, "stagnation_advisory", {"round": number, **advisory}, on_event=ctx.on_event)
     return persisted
 
 
@@ -2432,6 +2445,7 @@ def _apply_rollback(
         raise AutopilotConflictError(str(error)) from error
     _archive_round(run, partial=pending["kind"] != "final_acceptance")
     if _store.is_optimization_loop(run):
+        run.pop("stagnation_advisory", None)
         run["working_incumbent_head"] = git_result.target_head
         run["working_incumbent_view"] = verified_target.view
     new_round = from_round + 1

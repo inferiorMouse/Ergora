@@ -4,6 +4,8 @@
 
 本记录描述下列修订中的实现和检查。当前作业与图执行接口见[模块地图](../architecture/module-map.md)。
 
+可重复使用 `--context-file` 指定项目相对路径。超过 64 KiB 且不大于 8 MiB 时需要原生任务 MCP 授权。提示列出标题或 Python 符号，大文件提供声明行定位。可在 `inputs.problem_brief` 中提供字符串 `objective`、`measured_target`、`relevant_physics_summary` 及字符串列表 `hard_constraints`。盲提案只接收指定字段。相同基线连续两轮实测后放弃时，通过 `autopilot status RUN --json` 或监督器查看 `stagnation_advisory`，不会自动启动子流程。源码检查覆盖命令行上限、编译提示隔离、诊断和无效反馈，以及经核验推进后重置。
+
 运行 `ergora ops aggregate-evidence --archive-dir RAW --out-dir SUMMARY` 时请分开两个目录。三个摘要文件合计不超过 64 KiB。百分位数使用线性插值，结果标明省略的指标和按确定顺序扫描时首个失败日志。读取器跳过链接，单目录超过 32,768 项或总计超过 250,000 项时停止。审查仍需读取 `workspace/ws-*.md`。通过其中的 `INDEX.md` 定位单个文件，表格超过 4 KiB 时在 `CONTENTS.md` 中提供完整摘要和预览。采样字节仍计入采集预算。源码检查覆盖 500 个进程、日志去重、封存 TSV 查询与篡改拒绝。
 
 原生 stdio 检查覆盖嵌套符号、排除路径、伪造回执与缺失交付。重试测试覆盖令牌总数和计量缺失。新优化运行的账本各节保留最近四条记录，用摘要关联原始归档。令牌计数不能证明实际费用。

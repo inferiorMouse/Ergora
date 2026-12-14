@@ -631,6 +631,8 @@ def _settle_failure(
     phase: str,
 ) -> None:
     timeout_reason, failure_kind = failure
+    if failure_kind == _agent_receipts.INVALID_TRIAL_FEEDBACK:
+        run.pop("stagnation_advisory", None)
     if failure_kind == _provenance.QUOTA_DECISION_KIND:
         _checkpoints.pause_at_leaf(ctx, run, leaf, kind=_provenance.QUOTA_DECISION_KIND, phase=phase)
         run["finished_at"] = None

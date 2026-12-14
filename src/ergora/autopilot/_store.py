@@ -1124,6 +1124,8 @@ def _context_file(repo: Path, source: str, remaining: int, staging: Path | None,
     path = check_input_path(repo / source, repo)
     before = path.stat()
     entry: dict[str, Any]
+    if before.st_size > task_mcp.MAX_CONTEXT_ARTIFACT_BYTES:
+        raise ValueError(f"Context file {source} exceeds the 8 MiB limit")
     if before.st_size <= min(remaining, MAX_CONTEXT_FILE_BYTES):
         raw = read_regular_bytes(path, max_bytes=min(remaining, MAX_CONTEXT_FILE_BYTES), reject_symlink_ancestors=True)
         text = raw.decode("utf-8")
@@ -1146,9 +1148,13 @@ def _context_file(repo: Path, source: str, remaining: int, staging: Path | None,
             output.flush()
             os.fsync(output.fileno())
         (root / locator).chmod(0o400)
+        raw = read_regular_bytes(root / locator, max_bytes=task_mcp.MAX_CONTEXT_ARTIFACT_BYTES, reject_symlink_ancestors=True)
+        preview = task_mcp.context_preview(source, raw)
         handle = LocalReadOnlyArtifactStore().register(root, locator, block_table_dir=staging / "blocks",
-            media_type="application/octet-stream", provenance={"source": source}, sealed_readonly=True)
-        entry, used = {"source": source, "uri": f"context/{locator}", "handle": handle}, 0
+            media_type="text/plain", provenance={"source": source}, sealed_readonly=True)
+        if hashlib.sha256(raw).hexdigest() != handle["sha256"]:
+            raise ValueError("Context changed before sealing")
+        entry, used = {"source": source, "uri": f"context/{locator}", "handle": handle, "preview": preview}, 0
     if (canon_rel := _repo_canonical_rel(path, repo)) is not None and canon_rel != source:
         entry["source_paths"] = [canon_rel]
     after = path.stat()
@@ -2275,6 +2281,8 @@ def snapshot_initial_context(
         "context_files": context_snapshots,
         "extra": inputs["extra"],
     }
+    if "problem_brief" in inputs:
+        context["problem_brief"] = dict(inputs["problem_brief"])
     if excerpt_snapshots:
         context["source_excerpts"] = excerpt_snapshots
     raw_ws = config.get("workspace_dir")
