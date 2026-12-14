@@ -175,18 +175,6 @@ async def _read_update_event(converter, event, entries, update_name, require_rec
             entry['failed'] = completed.outcome.HasField('failure')
 
 
-async def _read_update(client, handle, command, update_name, require_receipt):
-    """Read the exact accepted and completed Update pair in the pinned original History."""
-    entry = _update_entry(handle, command)
-    entries = {command['attempt']['update_id']: entry}
-    converter = client.data_converter.with_context(WorkflowSerializationContext(client.namespace, handle.id))
-    async for event in handle.fetch_history_events(rpc_timeout=RPC_TIMEOUT):
-        await _read_update_event(converter, event, entries, update_name, require_receipt)
-        if 'completed_event_id' in entry:
-            return entry['receipt']
-    return None
-
-
 async def _verify_start_event(converter, event, opening, run_id, expected_memo):
     if (event.event_id != 1 or event.event_type != EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED
             or not event.HasField('workflow_execution_started_event_attributes')):

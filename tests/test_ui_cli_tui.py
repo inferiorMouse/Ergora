@@ -85,6 +85,8 @@ def test_tui_session_prefixes_honest_goal_state_machine_and_shell_bounds(
     assert session.handle_line("/goal pause").status == "error"
     assert session.handle_line("/goal resume").status == "error"
 
+    assert session.handle_line("/theme preview startup").status == "error"
+
     # Five composer prefixes: #, @, !, ?, /
     note_res = session.handle_line("#Never edit vendor lockfiles")
     assert "Pinned constraint #1" in note_res.output

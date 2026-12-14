@@ -12,6 +12,14 @@ The committed-round wait adapter had no production caller. Its fixture and dedic
 
 The four Linux source suites for UI, backend gates, graph receipts and unified loops passed 335 cases. The removals reduced Python source by 3,204 production lines and 1,008 test lines under the architecture counting rule.
 
+The execution code now separates admission, dispatch, settlement and inspection. [Source ownership](../architecture/module-map.md#agent-calls-and-owned-processes) lists the graph, native session, Task MCP and process owners. Git configuration probes and object reads share descendant cleanup and bounded diagnostics. Inventory admission checks each distinct blob once. Continuous coverage, content verification and original attempt bindings still apply. The GPU guard binds all Linux supervision sources used during execution.
+
+Initial checks found stale test imports, a removed console hook, an unnecessary session argument and incomplete runtime dependency declarations. They also caught two typing errors in the new checks and CLI dispatch. Independent review identified an obsolete CLI pin in the notices and a terminal command that silently ignored unsupported arguments. Both were corrected. Further source tracing removed 71 lines of unused recipient preparation, update lookup and process checks. Original receipts retain their validation paths.
+
+Under the architecture counting rule, production Python fell from 88,534 to 85,128 lines and tests from 87,237 to 86,325. The largest new module has 557 lines. The size exception list fell from 33 to 24 with no cap increases. Function-specific limits replaced four file-wide complexity exemptions.
+
+Linux source verification passed 4,307 tests. The 20 skips require another platform or optional tools. The grouped results cover all 4,327 collected cases once. All 119 architecture and governance checks passed, along with preset synchronization, both source maps, Ruff and Pyright. A private environment copy kept isolated subprocesses on the selected source. A separate core-only wheel smoke check exercised doctor, missing SDK diagnostics and a supervised command. A strict offline site build with a cached Mermaid bundle produced 82 matching page pairs. Live providers, a live history service, physical GPUs and native Windows remain unverified.
+
 ## Dispatch and workspace evidence
 
 Autopilot now separates input preparation, dispatch, settlement and handoff verification. A new dispatch batch reads its frozen timeout record once. A recovered reservation still has to match the original attempt, grant and deadline. [Source ownership](../architecture/module-map.md#autopilot-dispatch-and-evidence)

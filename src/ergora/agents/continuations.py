@@ -6,11 +6,10 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-import ergora.agents.backends as agent_backends
 import ergora.configuration.projects as projects
 import ergora.evidence.agent_sources as agent_sources
 from ergora.agents import session_records
-from ergora.agents.recipient_gate import RecipientBlocked, require_payload_support
+from ergora.agents.recipient_gate import RecipientBlocked
 from ergora.definitions.bundles import parse_json
 from ergora.runtime import process_identity
 from ergora.storage.state import State
@@ -20,29 +19,6 @@ def continuation_run_id(session_id: str, intent_id: str) -> str:
     agent_sources.session_id(session_id)
     agent_sources.session_id(intent_id, 'Turn intent')
     return uuid.uuid5(uuid.NAMESPACE_URL, 'ergora:native-turn:' + session_id + ':' + intent_id).hex
-
-
-def prepare_campaign_recipient(state: State, project_id: str, revision: int, declaration: dict) -> dict:
-    """Freeze the exact existing native Codex session and Linux executable before Campaign start."""
-    session, parent = declaration['session_id'], declaration['parent_run_id']
-    session_records._session_prompt(declaration['prompt'], declaration['timeout_seconds'])
-    turns = session_records._session_turns(state, project_id, session)
-    latest = turns[-1]
-    native_id = latest.get('native_session', {}).get('id')
-    if (latest['id'] != parent or latest.get('execution_stopped') is not True or not native_id
-            or latest.get('status') in ('unknown', 'reserved', 'running')):
-        raise ValueError('Campaign recipient must select the original latest stopped native turn')
-    context = session_records._read_session_context(state, turns[0])
-    adapter = agent_backends.for_binding(context['binding'])
-    if session_records._validate_session_authority(state, context)['revision'] != revision:
-        raise ValueError('Campaign requires a persistent Codex recipient from the approved project revision')
-    if (continuation_receipt(state, project_id, session, parent, declaration['intent_id'])['dispatch'] != 'unrecorded'):
-        raise ValueError('Campaign recipient intent already has original native dispatch evidence')
-    inference = context['inference']
-    payload = adapter.verify_campaign_payload(inference)
-    require_payload_support()
-    return {'context_digest': turns[0]['context_digest'], 'role': context['role'], 'native_id': native_id,
-            'source_executable': inference['executable'], **payload}
 
 
 @contextmanager

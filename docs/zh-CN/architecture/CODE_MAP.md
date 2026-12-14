@@ -5,7 +5,7 @@
 > **请勿手工编辑。** 本文件由 `scripts/dev/gen_code_map.py` 基于 `src/ergora/**/*.py` 的 Python AST 确定性生成，并受 `tests/test_repo_governance.py` 门禁校验。
 > 新增辅助函数、解析器、CLI 子命令或子系统前，请先核对本图以确认是否已有现成实现。
 
-- **追踪 Python 模块**：`277` 个文件（`96,347` 行）
+- **追踪 Python 模块**：`277` 个文件（`96,264` 行）
 - **子包列表**：`(root)`, `agents`, `autopilot`, `configuration`, `data`, `definitions`, `development`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `issues`, `operations`, `runtime`, `storage`
 
 ## `(root)`（4 个文件，33 行）
@@ -16,7 +16,7 @@
 - **`src/ergora/identity.py`**（19 行）
   - 公开符号：`canonical_json_bytes()` (L7), `canonical_sha256()` (L12), `sha256_bytes()` (L17)
 
-## `agents`（57 个文件，19,428 行）
+## `agents`（57 个文件，19,369 行）
 
 - **`src/ergora/agents/__init__.py`**（0 行）
 - **`src/ergora/agents/active_fixed_check.py`**（436 行）
@@ -26,11 +26,11 @@
 - **`src/ergora/agents/backend_adapters/__init__.py`**（0 行）
 - **`src/ergora/agents/backend_adapters/antigravity.py`**（1723 行）
   - 公开符号：`cleanup_workspace_scratch_dir()` (L652), `class ReadonlyToolAudit` (L1087), `class AntigravityBackend` (L1146)
-- **`src/ergora/agents/backend_adapters/base.py`**（350 行）
+- **`src/ergora/agents/backend_adapters/base.py`**（346 行）
   - 公开符号：`class ProgressEvent` (L23), `class TokenUsage` (L31), `class ProviderMetrics` (L47), `class AdapterTelemetry` (L88), `token()` (L98), `complete_sum()` (L104)，…（另 6 项）
 - **`src/ergora/agents/backend_adapters/claude.py`**（165 行）
   - 公开符号：`class ClaudeCodeBackend` (L41)
-- **`src/ergora/agents/backend_adapters/codex.py`**（782 行）
+- **`src/ergora/agents/backend_adapters/codex.py`**（766 行）
   - 公开符号：`class CodexBackend` (L308)
 - **`src/ergora/agents/backend_adapters/command.py`**（29 行）
   - 公开符号：`class CommandBackend` (L9)
@@ -48,8 +48,8 @@
   - 公开符号：`main()` (L251)
 - **`src/ergora/agents/check_operations.py`**（243 行）
   - 公开符号：`task_fixed_candidate_check()` (L23), `task_fixed_check_proof()` (L35), `register_action_observers()` (L147), `authorize_candidate_check()` (L177), `candidate_check_status()` (L195), `stop_candidate_check()` (L204)，…（另 3 项）
-- **`src/ergora/agents/continuations.py`**（345 行）
-  - 公开符号：`continuation_run_id()` (L19), `prepare_campaign_recipient()` (L25), `released_campaign_slot()` (L66), `continuation_receipt()` (L173), `campaign_recipient_receipt()` (L250), `campaign_preclaim_revoked()` (L321)
+- **`src/ergora/agents/continuations.py`**（321 行）
+  - 公开符号：`continuation_run_id()` (L18), `released_campaign_slot()` (L42), `continuation_receipt()` (L149), `campaign_recipient_receipt()` (L226), `campaign_preclaim_revoked()` (L297)
 - **`src/ergora/agents/flow_map.py`**（78 行）
   - 公开符号：`class FlowMapBlocked` (L20), `flow_map_producers()` (L28), `validate_flow_map_payload()` (L57)
 - **`src/ergora/agents/git_blobs.py`**（314 行）
@@ -99,8 +99,8 @@
   - 公开符号：`binding()` (L14), `requester_task()` (L55), `request()` (L65), `task()` (L80), `reply()` (L86), `verify()` (L106)
 - **`src/ergora/agents/recipient.py`**（256 行）
   - 公开符号：`class CodexRecipient` (L37)
-- **`src/ergora/agents/recipient_gate.py`**（471 行）
-  - 公开符号：`class RecipientBlocked` (L52), `require_supported_recipient()` (L56), `require_payload_support()` (L61), `verified_source()` (L66), `check_wake_commands()` (L97), `verified_receipt_recovery()` (L105)，…（另 9 项）
+- **`src/ergora/agents/recipient_gate.py`**（456 行）
+  - 公开符号：`class RecipientBlocked` (L52), `require_supported_recipient()` (L56), `verified_source()` (L61), `check_wake_commands()` (L92), `verified_receipt_recovery()` (L100), `assignment_wait()` (L119)，…（另 7 项）
 - **`src/ergora/agents/replay.py`**（86 行）
   - 公开符号：`run_case()` (L11)
 - **`src/ergora/agents/repo_views.py`**（367 行）
@@ -364,7 +364,7 @@
 - **`src/ergora/execution/verification.py`**（377 行）
   - 公开符号：`validate_readback_source()` (L53), `validate_fixed_check_source()` (L69), `validate_fixed_check_locator()` (L86), `fixed_check_receipt_name()` (L99), `subject()` (L106), `script_input()` (L114)，…（另 8 项）
 
-## `graph`（16 个文件，4,664 行）
+## `graph`（16 个文件，4,652 行）
 
 - **`src/ergora/graph/__init__.py`**（0 行）
 - **`src/ergora/graph/acceptance_contracts.py`**（192 行）
@@ -390,8 +390,8 @@
 - **`src/ergora/graph/task_acceptance.py`**（461 行）
   - 公开符号：`evidence_ref_id()` (L25), `command_digest()` (L31), `validate_task_contract()` (L40), `evaluate_launch_fence()` (L51), `validate_decision_command()` (L218), `initial_projection()` (L243)，…（另 4 项）
 - **`src/ergora/graph/temporal_activities.py`**（401 行）
-- **`src/ergora/graph/temporal_runs.py`**（303 行）
-  - 公开符号：`memo()` (L37), `read_acceptance_history()` (L50), `original()` (L209), `current()` (L229), `rollover_successor()` (L239)
+- **`src/ergora/graph/temporal_runs.py`**（291 行）
+  - 公开符号：`memo()` (L37), `read_acceptance_history()` (L50), `original()` (L197), `current()` (L217), `rollover_successor()` (L227)
 - **`src/ergora/graph/temporal_tasks.py`**（294 行）
   - 公开符号：`class FollowupHistoryConflict` (L33), `class WakeHistoryConflict` (L41), `read_task_history()` (L50)
 - **`src/ergora/graph/wake_evidence.py`**（366 行）
@@ -493,7 +493,7 @@
 - **`src/ergora/operations/tools.py`**（213 行）
   - 公开符号：`installation_profiles()` (L27), `describe()` (L31), `catalog()` (L45), `doctor()` (L172)
 
-## `runtime`（26 个文件，8,816 行）
+## `runtime`（26 个文件，8,804 行）
 
 - **`src/ergora/runtime/__init__.py`**（0 行）
 - **`src/ergora/runtime/action_observations.py`**（54 行）
@@ -529,8 +529,8 @@
   - 公开符号：`get_job_runner()` (L6)
 - **`src/ergora/runtime/landlock.py`**（1736 行）
   - 公开符号：`class LandlockProbe` (L288), `class LandlockPolicy` (L308), `probe_landlock()` (L395), `executable_readonly_roots()` (L478), `build_policy()` (L515), `validate_acceptance_launcher_runtime()` (L634)，…（另 10 项）
-- **`src/ergora/runtime/process_identity.py`**（258 行）
-  - 公开符号：`observe_process()` (L15), `identity()` (L24), `open_pidfd()` (L39), `send_signal_pidfd()` (L64), `signal_verified_leader_pidfd()` (L80), `notify_identity()` (L94)，…（另 2 项）
+- **`src/ergora/runtime/process_identity.py`**（246 行）
+  - 公开符号：`observe_process()` (L15), `identity()` (L24), `open_pidfd()` (L39), `send_signal_pidfd()` (L64), `signal_verified_leader_pidfd()` (L80), `notify_identity()` (L94)，…（另 1 项）
 - **`src/ergora/runtime/process_streams.py`**（142 行）
 - **`src/ergora/runtime/process_tree.py`**（124 行）
   - 公开符号：`prepare_supervised()` (L14), `reap_children()` (L107)

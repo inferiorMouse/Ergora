@@ -6,7 +6,7 @@
 
 ## 当前交付
 
-[Agent 执行与进程所有权](delivery/graph-execution.md#agent-执行与进程所有权)正在拆分。界面与图集成检查已通过 335 项。
+[Agent 执行与进程所有权](delivery/graph-execution.md#agent-执行与进程所有权)已分离执行与检查职责。五个目标模块均低于 600 行。Linux 源码验证通过 4,307 项，跳过 20 项。
 
 [Autopilot 分派与工作区证据](delivery/graph-execution.md#分派与工作区证据)现使用统一的有界 Git 执行器，并依据冻结记录与原始尝试核验交接。Linux 源码验证通过 4,357 项，跳过 21 项。
 

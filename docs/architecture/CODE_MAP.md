@@ -5,7 +5,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 > **Do not edit manually.** Generated deterministically from `src/ergora/**/*.py` by `scripts/dev/gen_code_map.py` and verified by `tests/test_repo_governance.py`.
 > Check this map before proposing new helpers, resolvers, CLI commands, or subsystems to avoid re-implementing existing capabilities.
 
-- **Tracked Python modules**: `277` files (`96,347` lines)
+- **Tracked Python modules**: `277` files (`96,264` lines)
 - **Packages**: `(root)`, `agents`, `autopilot`, `configuration`, `data`, `definitions`, `development`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `issues`, `operations`, `runtime`, `storage`
 
 ## `(root)` (4 files, 33 lines)
@@ -16,7 +16,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/identity.py`** (19 lines) — Canonical JSON bytes used to bind stored and native receipts.
   - Public: `canonical_json_bytes()` (L7), `canonical_sha256()` (L12), `sha256_bytes()` (L17)
 
-## `agents` (57 files, 19,428 lines)
+## `agents` (57 files, 19,369 lines)
 
 - **`src/ergora/agents/__init__.py`** (0 lines)
 - **`src/ergora/agents/active_fixed_check.py`** (436 lines) — Deliver one original fixed-check notice through a newly owned Codex App Server.
@@ -26,11 +26,11 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/agents/backend_adapters/__init__.py`** (0 lines)
 - **`src/ergora/agents/backend_adapters/antigravity.py`** (1723 lines) — Antigravity CLI and restricted invocation policy.
   - Public: `cleanup_workspace_scratch_dir()` (L652), `class ReadonlyToolAudit` (L1087), `class AntigravityBackend` (L1146)
-- **`src/ergora/agents/backend_adapters/base.py`** (350 lines) — Shared native Agent backend invocation contract.
+- **`src/ergora/agents/backend_adapters/base.py`** (346 lines) — Shared native Agent backend invocation contract.
   - Public: `class ProgressEvent` (L23), `class TokenUsage` (L31), `class ProviderMetrics` (L47), `class AdapterTelemetry` (L88), `token()` (L98), `complete_sum()` (L104), ... (+6 more)
 - **`src/ergora/agents/backend_adapters/claude.py`** (165 lines) — Claude Code commands and structured result decoding.
   - Public: `class ClaudeCodeBackend` (L41)
-- **`src/ergora/agents/backend_adapters/codex.py`** (782 lines) — Codex invocation and original native session evidence.
+- **`src/ergora/agents/backend_adapters/codex.py`** (766 lines) — Codex invocation and original native session evidence.
   - Public: `class CodexBackend` (L308)
 - **`src/ergora/agents/backend_adapters/command.py`** (29 lines) — Configured command and stage protocol execution.
   - Public: `class CommandBackend` (L9)
@@ -48,8 +48,8 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `main()` (L251)
 - **`src/ergora/agents/check_operations.py`** (243 lines) — Bounded candidate-check admission, observation and cancellation.
   - Public: `task_fixed_candidate_check()` (L23), `task_fixed_check_proof()` (L35), `register_action_observers()` (L147), `authorize_candidate_check()` (L177), `candidate_check_status()` (L195), `stop_candidate_check()` (L204), ... (+3 more)
-- **`src/ergora/agents/continuations.py`** (345 lines) — Verify continuation ancestry, recipient reservations and campaign releases.
-  - Public: `continuation_run_id()` (L19), `prepare_campaign_recipient()` (L25), `released_campaign_slot()` (L66), `continuation_receipt()` (L173), `campaign_recipient_receipt()` (L250), `campaign_preclaim_revoked()` (L321)
+- **`src/ergora/agents/continuations.py`** (321 lines) — Verify continuation ancestry, recipient reservations and campaign releases.
+  - Public: `continuation_run_id()` (L18), `released_campaign_slot()` (L42), `continuation_receipt()` (L149), `campaign_recipient_receipt()` (L226), `campaign_preclaim_revoked()` (L297)
 - **`src/ergora/agents/flow_map.py`** (78 lines) — Resolve and verify the original FlowMap producer for a workflow input.
   - Public: `class FlowMapBlocked` (L20), `flow_map_producers()` (L28), `validate_flow_map_payload()` (L57)
 - **`src/ergora/agents/git_blobs.py`** (314 lines) — Bound blob retention, cold reads and incremental byte-to-line indexes.
@@ -99,8 +99,8 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `binding()` (L14), `requester_task()` (L55), `request()` (L65), `task()` (L80), `reply()` (L86), `verify()` (L106)
 - **`src/ergora/agents/recipient.py`** (256 lines) — Deliver original result and assignment wake intents to their authorized local recipients.
   - Public: `class CodexRecipient` (L37)
-- **`src/ergora/agents/recipient_gate.py`** (471 lines) — Bind a local native continuation to its original Campaign readback and STOP fence.
-  - Public: `class RecipientBlocked` (L52), `require_supported_recipient()` (L56), `require_payload_support()` (L61), `verified_source()` (L66), `check_wake_commands()` (L97), `verified_receipt_recovery()` (L105), ... (+9 more)
+- **`src/ergora/agents/recipient_gate.py`** (456 lines) — Bind a local native continuation to its original Campaign readback and STOP fence.
+  - Public: `class RecipientBlocked` (L52), `require_supported_recipient()` (L56), `verified_source()` (L61), `check_wake_commands()` (L92), `verified_receipt_recovery()` (L100), `assignment_wait()` (L119), ... (+7 more)
 - **`src/ergora/agents/replay.py`** (86 lines) — Execute a frozen workflow case against a metered model and original tool fixtures.
   - Public: `run_case()` (L11)
 - **`src/ergora/agents/repo_views.py`** (367 lines) — Verify and publish sealed repository inventories and Git object descriptors.
@@ -364,7 +364,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/execution/verification.py`** (377 lines) — Frozen CPU text observations, independent of application state and executors.
   - Public: `validate_readback_source()` (L53), `validate_fixed_check_source()` (L69), `validate_fixed_check_locator()` (L86), `fixed_check_receipt_name()` (L99), `subject()` (L106), `script_input()` (L114), ... (+8 more)
 
-## `graph` (16 files, 4,664 lines)
+## `graph` (16 files, 4,652 lines)
 
 - **`src/ergora/graph/__init__.py`** (0 lines)
 - **`src/ergora/graph/acceptance_contracts.py`** (192 lines) — Evidence identities, successor obligations, waits and resource releases.
@@ -390,8 +390,8 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/graph/task_acceptance.py`** (461 lines) — Task acceptance contract, template policies, and shared-queue replay adapter.
   - Public: `evidence_ref_id()` (L25), `command_digest()` (L31), `validate_task_contract()` (L40), `evaluate_launch_fence()` (L51), `validate_decision_command()` (L218), `initial_projection()` (L243), ... (+4 more)
 - **`src/ergora/graph/temporal_activities.py`** (401 lines) — Reconstruct readback, notice and recipient activity evidence from pinned history.
-- **`src/ergora/graph/temporal_runs.py`** (303 lines) — Verify original Temporal starts, successor lineage and acceptance updates.
-  - Public: `memo()` (L37), `read_acceptance_history()` (L50), `original()` (L209), `current()` (L229), `rollover_successor()` (L239)
+- **`src/ergora/graph/temporal_runs.py`** (291 lines) — Verify original Temporal starts, successor lineage and acceptance updates.
+  - Public: `memo()` (L37), `read_acceptance_history()` (L50), `original()` (L197), `current()` (L217), `rollover_successor()` (L227)
 - **`src/ergora/graph/temporal_tasks.py`** (294 lines) — Correlate task commands with Temporal history and verify their wake lineage.
   - Public: `class FollowupHistoryConflict` (L33), `class WakeHistoryConflict` (L41), `read_task_history()` (L50)
 - **`src/ergora/graph/wake_evidence.py`** (366 lines) — Recipient bindings, guarded readback grants, recovery proofs, and original check evidence.
@@ -493,7 +493,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/operations/tools.py`** (213 lines) — Tool catalog and project readiness; selection never changes the reference runtime.
   - Public: `installation_profiles()` (L27), `describe()` (L31), `catalog()` (L45), `doctor()` (L172)
 
-## `runtime` (26 files, 8,816 lines)
+## `runtime` (26 files, 8,804 lines)
 
 - **`src/ergora/runtime/__init__.py`** (0 lines)
 - **`src/ergora/runtime/action_observations.py`** (54 lines) — Observe original actions through registered domain-owned native observers.
@@ -529,8 +529,8 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `get_job_runner()` (L6)
 - **`src/ergora/runtime/landlock.py`** (1736 lines) — Optional Linux Landlock LSM filesystem isolation without network restrictions.
   - Public: `class LandlockProbe` (L288), `class LandlockPolicy` (L308), `probe_landlock()` (L395), `executable_readonly_roots()` (L478), `build_policy()` (L515), `validate_acceptance_launcher_runtime()` (L634), ... (+10 more)
-- **`src/ergora/runtime/process_identity.py`** (258 lines) — Observe Linux process generations, signal verified leaders and confirm group exit.
-  - Public: `observe_process()` (L15), `identity()` (L24), `open_pidfd()` (L39), `send_signal_pidfd()` (L64), `signal_verified_leader_pidfd()` (L80), `notify_identity()` (L94), ... (+2 more)
+- **`src/ergora/runtime/process_identity.py`** (246 lines) — Observe Linux process generations, signal verified leaders and confirm group exit.
+  - Public: `observe_process()` (L15), `identity()` (L24), `open_pidfd()` (L39), `send_signal_pidfd()` (L64), `signal_verified_leader_pidfd()` (L80), `notify_identity()` (L94), ... (+1 more)
 - **`src/ergora/runtime/process_streams.py`** (142 lines) — Bound output observation and inactivity deadlines for supervised commands.
 - **`src/ergora/runtime/process_tree.py`** (124 lines) — Adopt descendants and reap process groups within a bounded shutdown window.
   - Public: `prepare_supervised()` (L14), `reap_children()` (L107)

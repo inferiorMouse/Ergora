@@ -18,7 +18,6 @@ The original header is retained, and the complete license is in
 The fixed-check process monitor derives from the previous reference distribution.
 Its original file inventory and source archive are recorded in revision
 `7f691a2a`. The monitor retains its original provenance and license status.
-The Temporal CLI used for integration tests is pinned in [the CI declaration](scripts/ci/temporal-cli.json).
 
 ## Optional dependencies and tools
 

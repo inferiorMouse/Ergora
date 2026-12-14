@@ -1,6 +1,6 @@
 {
   "agents/backend_adapters/antigravity.py": 1552,
-  "agents/backend_adapters/codex.py": 707,
+  "agents/backend_adapters/codex.py": 692,
   "agents/invocation.py": 1048,
   "agents/job_tool.py": 634,
   "autopilot/_agent_receipts.py": 920,

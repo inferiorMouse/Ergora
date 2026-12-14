@@ -105,18 +105,6 @@ def notify_identity(expected: dict, signum: int) -> None:
             os.close(descriptor)
 
 
-def require_ancestor(pid: int, expected: dict) -> None:
-    """Match a live original ancestor of the selected Linux process."""
-    while pid > 1:
-        fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
-        pid = int(fields[1])
-        if pid == expected['pid']:
-            if identity(pid) == expected:
-                return
-            break
-    raise ValueError('Original managed executor is no longer an ancestor of its GPU driver or guard')
-
-
 def _leader_pid_recycled(pid: int, original: dict | None) -> bool:
     if original is None:
         return False

@@ -1235,11 +1235,11 @@ class TuiSession:
             data={"bindings": load_keybindings(self.state.root)},
         )
 
-    def _cmd_theme(self, _args: str) -> CommandResult:
+    def _cmd_theme(self, args: str) -> CommandResult:
+        if args.strip():
+            return CommandResult(output="Use /theme without arguments to inspect the palette.", status="error")
         return CommandResult(
-            output=(
-                f"Theme: Obsidian Minimal (bg={OBSIDIAN_PALETTE['bg_canvas']}, accent={OBSIDIAN_PALETTE['accent_primary']})\n"
-            )
+            output=f"Theme: Obsidian Minimal (bg={OBSIDIAN_PALETTE['bg_canvas']}, accent={OBSIDIAN_PALETTE['accent_primary']})"
         )
 
     def _cmd_help(self, _args: str) -> CommandResult:

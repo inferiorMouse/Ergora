@@ -328,10 +328,6 @@ class AgentBackend(ABC):
     def session_result(self, output: Path, request: Invocation, *, completed: bool = True) -> dict:
         raise ValueError(f"{self.binding['tool']} does not support persistent native sessions")
 
-    def verify_campaign_payload(self, inference: dict) -> dict:
-        """Verify and return the frozen Linux payload binary metadata for a Campaign recipient."""
-        raise ValueError("Campaign requires a persistent Codex recipient from the approved project revision")
-
     def resolve_native_executable(self, configuration: dict) -> str:
         """Resolve the direct native binary path from a frozen session configuration."""
         return configuration["executable"]

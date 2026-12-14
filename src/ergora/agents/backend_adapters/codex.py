@@ -340,22 +340,6 @@ class CodexBackend(AgentBackend):
             executable, = (file for file in configuration["executable_files"] if Path(file).name == "codex")
         return executable
 
-    def verify_campaign_payload(self, inference: dict) -> dict:
-        candidates = []
-        for path, expected in inference["executable_files"].items():
-            with open(path, "rb") as stream:
-                if stream.read(4) == b"\x7fELF":
-                    stream.seek(0)
-                    details = os.fstat(stream.fileno())
-                    if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
-                        raise ValueError("Selected native Codex executable changed while freezing Campaign authority")
-                    candidates.append((path, expected, details))
-        if len(candidates) != 1:
-            raise ValueError("Campaign recipient requires one frozen installed Codex ELF and protected Linux descriptor exec")
-        path, digest, details = candidates[0]
-        return {"payload_executable": path, "payload_sha256": digest,
-                "device": details.st_dev, "inode": details.st_ino, "size": details.st_size}
-
     def _config_path(self) -> Path | None:
         raw = self.options.get("config")
         if raw is None:

@@ -58,11 +58,6 @@ def require_supported_recipient(opening):
         raise RecipientBlocked('Training recipient execution is unavailable')
 
 
-def require_payload_support():
-    if sys.platform != 'linux' or os.execve not in os.supports_fd:
-        raise ValueError('Campaign recipient requires Linux executable descriptor and read lease support')
-
-
 def verified_source(files, opening, start, run_id, task):
     waiting = files.load_check(opening, start, run_id, task, waiting=True)
     if waiting is None:
@@ -194,16 +189,6 @@ def assignment_acceptance_commands(files, opening, start, run_id, parent_task_id
                 or not 0 < rejected['accepted_event_id'] < rejected['completed_event_id']):
             raise ValueError('Campaign assignment rejection differs from its original decision and History')
     return commands
-
-
-def save_assignment_rejection(files, update_id, row):
-    name = 'assignment-rejected-' + identity(update_id)
-    proof = {field: row[field] for field in ('command_sha256', 'accepted_event_id', 'completed_event_id')}
-    try:
-        files.write(name, proof)
-    except FileExistsError:
-        if files._read(name) != proof:
-            raise ValueError('Campaign assignment rejection conflicts with its original History') from None
 
 
 class RecipientGate:
