@@ -13,6 +13,7 @@ from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 
 import pytest
+from fixtures import workflow_support as workflow_fixture
 from fixtures.review_support import (
     make_packet_source,
     make_restricted_composition_prepared,
@@ -31,7 +32,6 @@ import ergora.agents.runs as agent_runs
 import ergora.configuration.projects as projects
 import ergora.definitions.workflows as workflows
 import ergora.development.review.packets as review_packets
-import ergora.evidence.agent_sources as agent_sources
 import ergora.interfaces.cli as cli
 from ergora.agents import graph_execution, graph_recovery, graphs, run_inspection, workflow_tools
 from ergora.autopilot import _patches, _settlement, _snapshots
@@ -260,7 +260,7 @@ def test_review_hotspots_workflow_run_and_original_readback(hotspot_workflow, tm
     assert run["outputs"]["report"] == report and not run["formal_execution_authorized"]
     assert not run["leaves"] and len(run["tool_runs"]) == 1
     assert run["tool_runs"][0]["intent"]["directory"] == str(packet)
-    assert run["tool_runs"][0]["input_sha256"] == agent_sources.sha(request)
+    assert run["tool_runs"][0]["input_sha256"] == workflow_fixture.sha(request)
 
     stopped = tmp_path / "stopped"
     original_popen = subprocess.Popen
@@ -521,6 +521,35 @@ def test_source_bound_input_exceeding_full_prompt_capacity_is_not_truncated_or_p
     assert not destination.exists() and not list(tmp_path.glob(".review-input-*"))
 
 
+def _write_native_result(argv, output, result):
+    Path(argv[argv.index("--output-last-message") + 1]).write_text(json.dumps(result), encoding="utf-8")
+    output.mkdir()
+    return {"status": "succeeded", "returncode": 0, "output": str(output)}
+
+
+def _markdown_document(rendered):
+    encoded = rendered.split("## Complete source and original observations\n\n", 1)[1]
+    return json.loads("\n".join(line[4:] for line in encoded.split("\n") if line.startswith("    ")))
+
+
+@contextmanager
+def _readonly_reports(state, monkeypatch, *directories):
+    originals = {path: path.read_bytes() for directory in (*directories, state.root / "runs")
+                 for path in directory.rglob("*") if path.is_file()}
+    with state.connect() as db:
+        before = list(db.iterdump())
+    before_runs = run_inspection.runs(state, "demo")
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr(agent_backends, "for_binding", lambda *a, **k: pytest.fail("Report must not readmit a backend"))
+    monkeypatch.setattr(agents, "invoke", lambda *a, **k: pytest.fail("Report must not redispatch"))
+    monkeypatch.setattr(processes, "run", lambda *a, **k: pytest.fail("Report must not invoke"))
+    yield
+    assert run_inspection.runs(state, "demo") == before_runs
+    with state.connect() as db:
+        assert list(db.iterdump()) == before
+    assert {path: path.read_bytes() for path in originals} == originals
+
+
 @pytest.fixture
 def reviewed_source(source, review_manifest, tmp_path, monkeypatch):
     repository, _, options = source
@@ -538,9 +567,7 @@ def reviewed_source(source, review_manifest, tmp_path, monkeypatch):
             response = json.dumps({"findings": rows, "evidence": [response], "limitations": []}, ensure_ascii=False, indent=2)
         result = {"summary": path, "artifacts": {"response": response},
                   "decision": decision if path in ("root/domain/review", "root/correctness") else "approve"}
-        Path(argv[argv.index("--output-last-message") + 1]).write_text(json.dumps(result), encoding="utf-8")
-        output.mkdir()
-        return {"status": "succeeded", "returncode": 0, "output": str(output)}
+        return _write_native_result(argv, output, result)
 
     monkeypatch.setattr(processes, "run", native)
     decision = "request-changes"
@@ -575,125 +602,133 @@ def reviewed_source(source, review_manifest, tmp_path, monkeypatch):
 def test_complete_review_report_retains_each_original_and_minority_without_redispatch(reviewed_source, tmp_path,
                                                                                     monkeypatch, capsys, domain, decision):
     state, packet, options = reviewed_source(domain, decision)
-    with state.connect() as db:
-        before = list(db.iterdump())
-    originals = {str(p): p.read_bytes() for directory in (packet, options["manifest"], state.root / "runs")
-                 for p in directory.rglob("*") if p.is_file()}
-    monkeypatch.setenv("PATH", "")
-    monkeypatch.setattr(agent_backends, "for_binding", lambda *a, **k: pytest.fail("Report must not readmit a backend"))
-    monkeypatch.setattr(agents, "invoke", lambda *a, **k: pytest.fail("Report must not redispatch"))
-    observed = review_requests.report(state, "demo", packet, **options)
-    count = len(options["runs"])
-    assert observed["coverage"] == {"expected": count, "selected": count, "verified": count, "completed": count, "complete": True}
-    assert observed["decision"] == decision and not observed["formal_execution_authorized"]
-    opposed = "root/correctness" if domain == "engineering" else "root/domain/review"
-    assert observed["request_changes"] == ([opposed] if decision == "request-changes" else [])
-    for branch in observed["branches"]:
-        original = branch["observation"]
-        assert original["result"]["bytes"] > 65536 and original["run"]["id"] == options["runs"][branch["instance"]]
-        assert original["run"]["binding"]["tool"] == "codex" and branch["agent"]["specialties"]
-        assert original["input"]["composition"] == observed["manifest"]["composition"]
-        assert original["result"]["document"]["summary"] == branch["instance"]
-    mapping = tmp_path / "runs.json"
-    mapping.write_text(json.dumps(options["runs"]), encoding="utf-8")
-    argv = ["--home", str(state.root), "run", "review", "report", "demo", str(packet), "--source-kind", "local",
-            "--source-sha256", options["source_sha256"], "--manifest", str(options["manifest"]),
-            "--manifest-digest", options["manifest_digest"], "--runs", str(mapping)]
-    assert cli.main(argv) == 0 and json.loads(capsys.readouterr().out) == observed
-    assert cli.main([*argv, "--format", "markdown"]) == 0
-    rendered = capsys.readouterr().out
-    assert "Decision: " + decision in rendered and ("````" if domain == "engineering" else "    ````") in rendered
-    encoded = rendered.split("## Complete source and original observations\n\n", 1)[1]
-    recovered = "\n".join(line[4:] for line in encoded.split("\n") if line.startswith("    "))
-    assert json.loads(recovered) == observed
-    for branch in observed["branches"]:
-        response = branch["observation"]["result"]["document"]["artifacts"]["response"]
-        assert all("    " + line in rendered for line in response.replace("\r\n", "\n").replace("\r", "\n").split("\n"))
-    with state.connect() as db:
-        assert list(db.iterdump()) == before
-    assert {name: Path(name).read_bytes() for name in originals} == originals
+    with _readonly_reports(state, monkeypatch, packet, options["manifest"]):
+        observed = review_requests.report(state, "demo", packet, **options)
+        count = len(options["runs"])
+        assert observed["coverage"] == {"expected": count, "selected": count, "verified": count, "completed": count, "complete": True}
+        assert observed["decision"] == decision and not observed["formal_execution_authorized"]
+        opposed = "root/correctness" if domain == "engineering" else "root/domain/review"
+        assert observed["request_changes"] == ([opposed] if decision == "request-changes" else [])
+        for branch in observed["branches"]:
+            original = branch["observation"]
+            assert original["result"]["bytes"] > 65536 and original["run"]["id"] == options["runs"][branch["instance"]]
+            assert original["run"]["binding"]["tool"] == "codex" and branch["agent"]["specialties"]
+            assert original["input"]["composition"] == observed["manifest"]["composition"]
+            assert original["result"]["document"]["summary"] == branch["instance"]
+        mapping = _save_json(tmp_path / "runs.json", options["runs"])
+        argv = ["--home", str(state.root), "run", "review", "report", "demo", str(packet), "--source-kind", "local",
+                "--source-sha256", options["source_sha256"], "--manifest", str(options["manifest"]),
+                "--manifest-digest", options["manifest_digest"], "--runs", str(mapping)]
+        assert cli.main(argv) == 0 and json.loads(capsys.readouterr().out) == observed
+        assert cli.main([*argv, "--format", "markdown"]) == 0
+        rendered = capsys.readouterr().out
+        assert "Decision: " + decision in rendered and ("````" if domain == "engineering" else "    ````") in rendered
+        assert _markdown_document(rendered) == observed
+        for branch in observed["branches"]:
+            response = branch["observation"]["result"]["document"]["artifacts"]["response"]
+            assert all("    " + line in rendered for line in response.replace("\r\n", "\n").replace("\r", "\n").split("\n"))
 
 
-@pytest.mark.parametrize("expected,fault", [
-    ("confirmed", None), ("disproved", None), ("inconclusive", None),
-    ("confirmed", "selector"), ("confirmed", "reason"), ("confirmed", "binding"), ("confirmed", "recipe"),
-    ("confirmed", "unknown-run"), ("confirmed", "unsupported-mode"), ("confirmed", "saved-unicode"),
-], ids=["confirmed", "disproved", "inconclusive", "invalid-selector", "invalid-reason", "invalid-binding", "same-recipe",
-        "unknown-validator-run", "unsupported-saved-mode", "malformed-saved-unicode"])
-def test_finding_validation_binds_one_original_reply_to_a_cpu_case(expected, fault, review_manifest, tmp_path, monkeypatch, capsys):
-    def call(*arguments, exit_code=0):
-        assert cli.main(["--home", str(state.root), *map(str, arguments)]) == exit_code
-        output = capsys.readouterr()
-        if exit_code:
-            return output.err
-        return json.loads(output.out)
+def _save_json(path, value):
+    path.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+    return path
 
-    def save(path, value):
-        path.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
-        return path
 
-    examples = Path(__file__).resolve().parents[1] / "examples" / "review" / "training_domains.py"
-    oracle_directory = tmp_path / "oracles"
-    example = runpy.run_path(str(examples))["build"](oracle_directory, "pretraining")
-    root = oracle_directory / "pretraining"
-    repository = root / "source"
-    assert example["values"] == pytest.approx({"base": 7.5, "regression": 16 / 3, "valid": 7.5})
-    case = "regression" if expected == "confirmed" else "valid"
-    receipt = example["packets"][case]
-    if expected == "inconclusive":
-        receipt = review_packets.prepare(repository, repository_id="example/pretraining", base=example["base"],
-            head=example["valid"], requirements=root / "request.md", context_paths=["loss.py", "config.json"],
-            destination=root / "missing-caller")
-    source = receipt["directory"]
-    state = State(tmp_path / "finding-state")
-    projects.create(state, "demo", repository)
-
+def _finding_manifests(tmp_path, call, review_manifest, same_agent):
     agent = tmp_path / "validator-agent"
     agent.mkdir()
     instructions = b"Independently validate the selected finding using only the supplied task.\n"
     (agent / "instructions.md").write_bytes(instructions)
-    save(agent / "agent.json", {"schema_version": 1, "id": "finding-inspector", "version": "1.0.0",
+    _save_json(agent / "agent.json", {"schema_version": 1, "id": "finding-inspector", "version": "1.0.0",
         "description": "Check the selected finding", "roles": ["inspector", "reviewer"], "specialties": ["finding-validation"],
         "backend": {"tool": "codex"}, "resources": [{"id": "finding-instructions", "kind": "instructions",
             "path": "instructions.md", "sha256": hashlib.sha256(instructions).hexdigest()}]})
     imported = call("workflow", "agents", "import", agent)
-    policy = {"read": ["workspace", "definitions"], "write": [], "shell": False, "network": []}
+    node = workflow_fixture.leaf("inspect", workflow_fixture.ref(imported, "agent"))
     limits = {"depth": 2, "instances": 4, "concurrency": 1, "material_bytes": 8192}
-    workflow = tmp_path / "validator-workflow"
-    workflow.mkdir()
-    save(workflow / "workflow.json", {"schema_version": 1, "id": "finding-validation", "version": "1.0.0",
-        "description": "One independent inspector", "resources": [], "permissions": policy, "limits": limits,
-        "inputs": ["task"], "outputs": {"result": {"node": "inspect", "output": "result"}},
-        "nodes": [{"id": "inspect", "ref": {"kind": "agent", "id": "finding-inspector", "version": "1.0.0",
-            "digest": imported["digest"]}, "role": "inspector", "depends_on": [],
-            "inputs": {"task": {"input": "task"}}, "permissions": policy}]})
-    call("workflow", "import", workflow)
-    grant = save(tmp_path / "grant.json", {"schema_version": 1, "permissions": policy, "limits": limits})
-    validator = call("workflow", "prepare-manifest", "finding-validation", "1.0.0",
-                     "--grant", grant, "--directory", tmp_path / "validator")
-    validator_scope = ["--validator-manifest", validator["path"], "--validator-manifest-digest", validator["digest"]]
-    if fault == "recipe":
-        recipe = json.loads((workflow / "workflow.json").read_bytes())
-        recipe["id"] = "same-recipe-review"
-        recipe["nodes"][0]["role"] = "reviewer"
-        recipe["nodes"][0]["review_requirement"] = "required"
-        call("workflow", "import", save(workflow / "workflow.json", recipe).parent)
-        manifest = call("workflow", "prepare-manifest", recipe["id"], "1.0.0",
-                        "--grant", grant, "--directory", tmp_path / "same-recipe-review")
-        instance = "root/inspect"
-    else:
-        manifest = review_manifest("pretraining")
-        instance = "root/domain/review"
-    scope = ["--source-kind", "local", "--source-sha256", receipt["packet_sha256"],
-             "--manifest", manifest["path"], "--manifest-digest", manifest["digest"]]
-    exercise_r1_controls = expected == "confirmed" and fault is None
+    grant_path = _save_json(tmp_path / "grant.json", workflow_fixture.grant(**limits))
 
-    claim = ("The head caller reweights the selected tokens before invoking objective." if expected == "inconclusive"
-             else "The head's reduction changes the equally weighted all-token mean.")
+    def prepare(name, **options):
+        workflow = {**workflow_fixture.definition(name, [{**node, **options}]), "limits": limits}
+        call("workflow", "import", workflow_fixture.write_bundle(tmp_path / "validator-workflow", workflow))
+        return call("workflow", "prepare-manifest", name, "1.0.0", "--grant", grant_path, "--directory", tmp_path / name)
+
+    validator = prepare("finding-validation", role="inspector")
+    if same_agent:
+        return validator, prepare("same-recipe-review", review_requirement="required"), "root/inspect"
+    return validator, review_manifest("pretraining"), "root/domain/review"
+
+
+def _cpu_verdict(packet, line):
+    files, blobs = packet["source"]["head"]["files"], packet["source"]["blobs"]
+    if "run.py" not in files:
+        return {"verdict": "inconclusive", "reason": "The original caller run.py is absent.", "evidence": []}
+    batches = json.loads(blobs[files["config.json"]["git_object"]]["text"])["batches"]
+    code = blobs[files["loss.py"]["git_object"]]["text"]
+    if "sum(sum(batch) / len(batch) for batch in batches) / len(batches)" in code:
+        value = sum(sum(batch) / len(batch) for batch in batches) / len(batches)
+    else:
+        assert "sum(sum(batch) for batch in batches) / sum(len(batch) for batch in batches)" in code
+        value = sum(sum(batch) for batch in batches) / sum(len(batch) for batch in batches)
+    return {"verdict": "disproved" if value == 7.5 else "confirmed",
+            "reason": f"The selected source computes {value} with an all-token oracle of 7.5. 🧪",
+            "evidence": [{"side": "head", "path": "loss.py", "start_line": line, "end_line": line}]}
+
+
+def _prepare_inspector(call, tmp_path, variant, scope, validator, target, material):
+    destination = tmp_path / "prepared-validator"
+    args = ["run", "review", "prepare-finding", "demo", *scope, "--validator-manifest", validator["path"],
+            "--validator-manifest-digest", validator["digest"], "--directory", destination, "--max-prompt-bytes", 1000000,
+            "--finding"]
+    selector = {key: target[key] for key in ("instance", "run_id", "result_sha256", "response_span")}
+    finding = _save_json(tmp_path / "finding.json", selector)
+    if variant == "cross-source":
+        start, end = selector["response_span"]
+        split = _save_json(tmp_path / "split.json", {**selector, "response_span": [start + 1, end]})
+        assert "splits a UTF-8 character" in call(*args, split, exit_code=2)
+        assert not destination.exists()
+    if variant == "same-agent":
+        assert "different frozen Agent definition" in call(*args, finding, exit_code=2)
+        # Bypass preparation to verify that report readback independently rejects the same reviewer.
+        task = tmp_path / "same-recipe-task.json"
+        task.write_bytes(review_requests._finding_task(material, target, validator["digest"]))
+        forced = call("workflow", "prepare-from-manifest", validator["path"], "root/inspect", "--task", task,
+                      "--directory", tmp_path / "forced-validator", "--max-prompt-bytes", 1000000)
+        return forced["path"], forced["digest"]
+    prepared = call(*args, finding)
+    assert prepared["finding"] == target
+    assert prepared["execution_authorized"] is False and prepared["instance"] == "root/inspect"
+    return prepared["path"], prepared["input_digest"]
+
+
+@pytest.fixture
+def finding_report(request, review_manifest, tmp_path, monkeypatch, capsys):
+    variant = getattr(request, "param", "regression")
+    root = tmp_path / "oracles" / "pretraining"
+    example = runpy.run_path(str(workflow_fixture.EXAMPLES / "review/training_domains.py"))["build"](root.parent, "pretraining")
+    assert example["values"] == pytest.approx({"base": 7.5, "regression": 16 / 3, "valid": 7.5})
+    case = "valid" if variant in ("valid", "missing-caller") else "regression"
+    receipt = example["packets"][case]
+    claim = "The head's reduction changes the equally weighted all-token mean."
+    if variant == "missing-caller":
+        claim = "The head caller reweights the selected tokens before invoking objective."
+        receipt = review_packets.prepare(root / "source", repository_id="example/pretraining", base=example["base"],
+            head=example["valid"], requirements=root / "request.md", context_paths=["loss.py", "config.json"],
+            destination=root / "missing-caller")
+    state = State(tmp_path / "finding-state")
+    projects.create(state, "demo", root / "source")
+
+    def call(*arguments, exit_code=0, markdown=False):
+        argv = ["--home", str(state.root), *map(str, arguments)]
+        assert cli.main([*argv, "--format", "markdown"] if markdown else argv) == exit_code
+        output = capsys.readouterr()
+        return output.err if exit_code else output.out if markdown else json.loads(output.out)
+
+    validator, manifest, instance = _finding_manifests(tmp_path, call, review_manifest, variant == "same-agent")
     prefix, quote = "审查结果\r\n", "发现：" + claim
     original_reply = prefix + quote + "\r\n\r\nThe original evidence and remaining scope are retained."
-    calls = []
-    invalid_citation = False
+    material = review_packets.read(Path(receipt["directory"]), sha256=receipt["packet_sha256"])
+    calls, citation = [], 3
 
     def native(argv, cwd, output, timeout, stdin, env, **kwargs):
         task = json.loads(stdin.rsplit("Operator supplied task:\n", 1)[1])
@@ -702,205 +737,189 @@ def test_finding_validation_binds_one_original_reply_to_a_cpu_case(expected, fau
             result = {"summary": "Original review", "decision": "request-changes", "artifacts": {"response": original_reply}}
         else:
             assert task["kind"] == "source-bound-finding-validation"
-            assert task["finding"] == prepared["finding"]
-            assert task["material"] == review_packets.read(Path(source), sha256=receipt["packet_sha256"])
-            packet = task["material"]["packet"]
-            files, blobs = packet["source"]["head"]["files"], packet["source"]["blobs"]
-            if "run.py" not in files:
-                reply = {"verdict": "inconclusive", "reason": "The original caller run.py is absent.", "evidence": []}
-            else:
-                batches = json.loads(blobs[files["config.json"]["git_object"]]["text"])["batches"]
-                code = blobs[files["loss.py"]["git_object"]]["text"]
-                if "sum(sum(batch) / len(batch) for batch in batches) / len(batches)" in code:
-                    value = sum(sum(batch) / len(batch) for batch in batches) / len(batches)
-                else:
-                    assert "sum(sum(batch) for batch in batches) / sum(len(batch) for batch in batches)" in code
-                    value = sum(sum(batch) for batch in batches) / sum(len(batch) for batch in batches)
-                reply = {"verdict": "disproved" if value == 7.5 else "confirmed",
-                         "reason": f"The selected source computes {value} with an all-token oracle of 7.5. 🧪",
-                         "evidence": [{"side": "head", "path": "loss.py",
-                                       "start_line": 4 if invalid_citation else 3, "end_line": 4 if invalid_citation else 3}]}
-            if fault == "reason":
+            assert task["finding"] == target and task["material"] == material
+            reply = _cpu_verdict(task["material"]["packet"], citation)
+            if variant == "bad-reason":
                 reply["reason"] = "\ud800"
             result = {"summary": "Independent finding validation", "artifacts": {"response": json.dumps(reply)}}
-        Path(argv[argv.index("--output-last-message") + 1]).write_text(json.dumps(result), encoding="utf-8")
-        output.mkdir()
-        return {"status": "succeeded", "returncode": 0, "output": str(output)}
+        return _write_native_result(argv, output, result)
 
     monkeypatch.setattr(processes, "run", native)
-    original = call("run", "review", "prepare-input", source, *scope, "--instance", instance,
-                    "--directory", tmp_path / "original", "--max-prompt-bytes", 1000000)
-    review_run = call("workflow", "run-input", "demo", original["path"], "--mode", "text-only", "--input-digest", original["input_digest"])
+
+    def review(packet, name, *, pin):
+        scope = [packet["directory"], "--source-kind", "local", "--source-sha256", packet["packet_sha256"],
+                 "--manifest", manifest["path"], "--manifest-digest", manifest["digest"]]
+        original = call("run", "review", "prepare-input", *scope, "--instance", instance,
+                        "--directory", tmp_path / name, "--max-prompt-bytes", 1000000)
+        binding = ["--input-digest", original["input_digest"]] if pin else []
+        run = call("workflow", "run-input", "demo", original["path"], "--mode", "text-only", *binding)
+        return scope, original["input_digest"], run
+
+    scope, original_digest, review_run = review(receipt, "original", pin=True)
     selector = {"instance": instance, "run_id": review_run["id"], "result_sha256": review_run["result_sha256"],
                 "response_span": [len(prefix.encode()), len((prefix + quote).encode())]}
-    finding = save(tmp_path / "finding.json", selector)
-    prepare_args = ["run", "review", "prepare-finding", "demo", source, *scope, *validator_scope,
-                    "--directory", tmp_path / "prepared-validator", "--max-prompt-bytes", 1000000]
-    if exercise_r1_controls:
-        split = {**selector, "response_span": [selector["response_span"][0] + 1, selector["response_span"][1]]}
-        error = call(*prepare_args, "--finding", save(tmp_path / "split.json", split), exit_code=2)
-        assert "splits a UTF-8 character" in error
-        assert not (tmp_path / "prepared-validator").exists()
-    target = {**selector, "quote": quote, "project": "demo",
-        "input_digest": original["input_digest"], "source_kind": "local", "source_sha256": receipt["packet_sha256"],
-        "head": example[case], "manifest_digest": manifest["digest"]}
-    if fault == "recipe":
-        prepare_exit = cli.main(["--home", str(state.root), *map(str, prepare_args), "--finding", str(finding)])
-        prepare_error = capsys.readouterr().err
-        material = review_packets.read(Path(source), sha256=receipt["packet_sha256"])
-        task = tmp_path / "same-recipe-task.json"
-        task.write_bytes(review_requests._finding_task(material, target, validator["digest"]))
-        forced = call("workflow", "prepare-from-manifest", validator["path"], "root/inspect", "--task", task,
-                      "--directory", tmp_path / "forced-validator", "--max-prompt-bytes", 1000000)
-        prepared = {"finding": target, "path": forced["path"], "input_digest": forced["digest"]}
-    else:
-        prepared = call(*prepare_args, "--finding", finding)
-        assert prepared["finding"] == target
-        assert prepared["execution_authorized"] is False and prepared["instance"] == "root/inspect"
-    validation_args = ["workflow", "run-input", "demo", prepared["path"], "--mode", "text-only", "--model", "fixture-selected", "--input-digest"]
-    if exercise_r1_controls:
-        assert "explicitly selected digest" in call(*validation_args, "0" * 64, exit_code=2)
+    target = {**selector, "quote": quote, "project": "demo", "input_digest": original_digest, "source_kind": "local",
+              "source_sha256": receipt["packet_sha256"], "head": example[case], "manifest_digest": manifest["digest"]}
+    path, digest = _prepare_inspector(call, tmp_path, variant, scope, validator, target, material)
+    args = ["demo", path, "--mode", "text-only"]
+    dispatch = ["workflow", "run-input", *args, "--model", "fixture-selected", "--input-digest"]
+    if variant == "cross-source":
+        assert "explicitly selected digest" in call(*dispatch, "0" * 64, exit_code=2)
         assert len(calls) == 1 and len(run_inspection.runs(state, "demo")) == 1
-    admission = call("workflow", "check-input", "demo", prepared["path"], "--mode", "text-only", "--input-digest", prepared["input_digest"])
+    admission = call("workflow", "check-input", *args, "--input-digest", digest)
     assert admission["role"] == "inspector" and admission["policy"]["mode"] == "text-only"
-    validation_run = call(*validation_args, prepared["input_digest"])
-    assert validation_run["binding"] == {"tool": "codex", "model": "fixture-selected"}
-    assert validation_run["requested_binding"] == {"tool": "codex"}
+    run = call(*dispatch, digest)
+    assert run["binding"] == {"tool": "codex", "model": "fixture-selected"}
+    assert run["requested_binding"] == {"tool": "codex"}
     selected = {"finding": selector, "validator_manifest": validator["path"], "validator_manifest_digest": validator["digest"],
-                "input_digest": prepared["input_digest"], "run_id": validation_run["id"]}
-    if exercise_r1_controls:
-        invalid_citation = True
-        malformed = call(*validation_args, prepared["input_digest"])
+                "input_digest": digest, "run_id": run["id"]}
+    expected = ["source-bound-advisory-review", "source-bound-finding-validation"]
+    other = None
+    if variant == "cross-source":
+        citation = 4
+        malformed = call(*dispatch, digest)
         assert malformed["status"] == "succeeded"
-        another = example["packets"]["valid"]
-        another_scope = scope.copy()
-        another_scope[3] = another["packet_sha256"]
-        another_input = call("run", "review", "prepare-input", another["directory"], *another_scope, "--instance", instance,
-                             "--directory", tmp_path / "another-original", "--max-prompt-bytes", 1000000)
-        another_run = call("workflow", "run-input", "demo", another_input["path"], "--mode", "text-only")
-        assert another_run["result_sha256"] == review_run["result_sha256"]
-    assert calls == ["source-bound-advisory-review", "source-bound-finding-validation"] + (
-        ["source-bound-finding-validation", "source-bound-advisory-review"] if exercise_r1_controls else [])
+        another_scope, _, another = review(example["packets"]["valid"], "another-original", pin=False)
+        assert another["result_sha256"] == review_run["result_sha256"]
+        other = SimpleNamespace(scope=another_scope, run_id=another["id"], head=example["valid"],
+                                malformed=malformed["id"], end=len(original_reply.encode()))
+        expected.extend(["source-bound-finding-validation", "source-bound-advisory-review"])
+    assert calls == expected
 
-    originals = {path: path.read_bytes() for path in (state.root / "runs").rglob("*") if path.is_file()}
-    before_runs = run_inspection.runs(state, "demo")
-    monkeypatch.setenv("PATH", "")
-    monkeypatch.setattr(agent_backends, "for_binding", lambda *a, **k: pytest.fail("Report must not readmit a backend"))
-    monkeypatch.setattr(processes, "run", lambda *a, **k: pytest.fail("Report must not invoke"))
-    runs = save(tmp_path / "runs.json", {instance: review_run["id"]})
-    args = ["run", "review", "report", "demo", source, *scope, "--runs", runs]
-    base = call(*args)
-    assert base["decision"] == ("request-changes" if fault == "recipe" else "incomplete")
-    assert base["request_changes"] == [instance]
-    selection = save(tmp_path / "validation.json", selected)
+    def report_args(source, run_id, name):
+        runs = _save_json(tmp_path / name, {instance: run_id})
+        return ["run", "review", "report", "demo", *source, "--runs", runs]
 
-    def invalid_report(error, *, raw_available=True, quote_available=True):
-        for output_format in ("json", "markdown"):
-            options = [*args, "--finding-validation", selection, "--format", output_format]
-            if output_format == "json":
-                document = call(*options)
-            else:
-                assert cli.main(["--home", str(state.root), *map(str, options)]) == 0
-                rendered = capsys.readouterr().out
-                assert "## Finding validation\n\nStatus: incomplete" in rendered
-                encoded = rendered.split("## Complete source and original observations\n\n", 1)[1]
-                document = json.loads("\n".join(line[4:] for line in encoded.split("\n") if line.startswith("    ")))
+    with _readonly_reports(state, monkeypatch):
+        args = report_args(scope, review_run["id"], "runs.json")
+        base = call(*args)
+        assert base["decision"] == ("request-changes" if variant == "same-agent" else "incomplete")
+        assert base["request_changes"] == [instance]
+        selection = _save_json(tmp_path / "validation.json", selected)
+
+        def report(*, replacement=None, markdown=False, moved=False):
+            if replacement is not None:
+                _save_json(selection, {**selected, **replacement})
+            source_args = args
+            if moved:
+                assert other is not None
+                source_args = report_args(other.scope, other.run_id, "another-runs.json")
+            output = call(*source_args, "--finding-validation", selection, markdown=markdown)
+            if moved:
+                return output
+            document = _markdown_document(output) if markdown else output
             validation = document.pop("finding_validation")
             assert document == base
-            assert validation["status"] == "incomplete" and validation["verdict"] is None
-            assert error in validation["error"]
-            if quote_available:
-                assert validation["finding"]["quote"] == quote
-            if raw_available:
-                raw = validation["observation"]["result"]
-                assert raw["available"] and raw["sha256"] == validation_run["result_sha256"]
-                assert raw["document"] == json.loads((state.root / "runs" / validation_run["id"] / "result.json").read_bytes())
+            if markdown:
+                return validation, output.split("## Finding validation\n", 1)[1]
+            return validation
 
-    if fault == "selector":
-        save(selection, {**selected, "finding": {**selector, "response_span": [-1, 1]}})
-        invalid_report("nonempty half-open UTF-8 byte range", quote_available=False)
-        selection.write_text("{", encoding="utf-8")
-        invalid_report("Expecting property name", raw_available=False, quote_available=False)
-    elif fault == "reason":
-        invalid_report("valid UTF-8 text")
-    elif fault == "unknown-run":
-        save(selection, {**selected, "run_id": "unknown-validation"})
-        invalid_report("Unknown agent run", raw_available=False)
-    elif fault in ("binding", "unsupported-mode", "saved-unicode"):
-        if fault == "binding":
-            alternatives = [
-                ({}, "validation run backend binding"),
-                ({"binding": {"tool": "codex", "reasoning_effort": 42}}, "validation run backend binding"),
-                ({"binding": validation_run["binding"], "requested_binding": {"tool": "codex", "model": "other"}},
-                 "requested binding differs"),
-            ]
-        elif fault == "unsupported-mode":
-            alternatives = [({"binding": {"tool": "command", "argv": ["must-not-run"], "protocol": "stage-json",
-                            "capabilities": ["baseline-inspection", "repository-read"]}}, "does not support recorded text-only mode")]
-        else:
-            alternatives = [({"binding": {"tool": "codex", "model": "\ud800"}}, "saved validation observation")]
-        with state.connect() as db:
-            saved = db.execute("SELECT document FROM agent_runs WHERE id=?", (validation_run["id"],)).fetchone()[0]
-        try:
-            for changed, error in alternatives:
-                record = json.loads(saved)
-                del record["binding"]
-                record.update(changed)
-                encoded = json.dumps(record)
-                with state.connect() as db:
-                    db.execute("UPDATE agent_runs SET document=? WHERE id=?", (encoded, validation_run["id"]))
-                invalid_report(error)
-                with state.connect() as db:
-                    assert db.execute("SELECT document FROM agent_runs WHERE id=?", (validation_run["id"],)).fetchone()[0] == encoded
-        finally:
-            with state.connect() as db:
-                db.execute("UPDATE agent_runs SET document=? WHERE id=?", (saved, validation_run["id"]))
-        assert call(*args, "--finding-validation", selection)["finding_validation"]["verdict"] == "confirmed"
-    elif fault == "recipe":
-        invalid_report("different frozen Agent definition")
-        assert prepare_exit == 2 and "different frozen Agent definition" in prepare_error
-    if fault is not None:
-        assert run_inspection.runs(state, "demo") == before_runs
-        assert {path: path.read_bytes() for path in originals} == originals
-        return
+        yield SimpleNamespace(state=state, run=run, report=report, target=target, selector=selector, other=other,
+                              selection=selection)
 
-    report = call(*args, "--finding-validation", selection)
-    finding_report = report.pop("finding_validation")
-    assert report == base
-    assert finding_report["status"] == "completed" and finding_report["verdict"] == expected
-    assert finding_report["finding"]["quote"] == quote
-    assert finding_report["observation"]["run"]["id"] == validation_run["id"]
-    if expected != "inconclusive":
-        assert finding_report["evidence"][0]["commit"] == example[case]
-        assert finding_report["reason"].endswith("🧪")
+
+def _assert_incomplete(case, error, *, raw=True, quote=True, replacement=None):
+    plain = case.report(replacement=replacement)
+    validation, rendered = case.report(markdown=True)
+    assert plain == validation and rendered.startswith("\nStatus: incomplete")
+    assert validation["status"] == "incomplete" and validation["verdict"] is None
+    assert error in validation["error"]
+    if quote:
+        assert validation["finding"]["quote"] == case.target["quote"]
+    if raw:
+        result = validation["observation"]["result"]
+        assert result["available"] and result["sha256"] == case.run["result_sha256"]
+        assert result["document"] == json.loads((case.state.root / "runs" / case.run["id"] / "result.json").read_bytes())
+
+
+@pytest.mark.parametrize(("finding_report", "expected"), [
+    ("regression", "confirmed"), ("valid", "disproved"), ("missing-caller", "inconclusive"),
+], indirect=["finding_report"])
+def test_finding_validation_binds_one_original_reply_to_a_cpu_case(finding_report, expected):
+    result = finding_report.report()
+    assert result["status"] == "completed" and result["verdict"] == expected
+    assert result["finding"] == finding_report.target
+    assert result["observation"]["run"]["id"] == finding_report.run["id"]
+    if expected == "inconclusive":
+        assert result["evidence"] == [] and "run.py" in result["reason"]
     else:
-        assert finding_report["evidence"] == [] and "run.py" in finding_report["reason"]
-    if exercise_r1_controls:
-        different_span = {**selector, "response_span": [selector["response_span"][0], len(original_reply.encode())]}
-        for replacement, error in (
-            ({"finding": different_span}, "selected validator"),
-            ({"run_id": malformed["id"]}, "outside its selected blob"),
-            ({"run_id": "unknown-validation"}, "Unknown agent run"),
-        ):
-            invalid = call(*args, "--finding-validation", save(selection, {**selected, **replacement}))
-            finding_report = invalid.pop("finding_validation")
-            assert invalid == base and finding_report["verdict"] is None
-            assert finding_report["status"] == "incomplete" and error in finding_report["error"]
-        other_selection = {**selected, "finding": {**selector, "run_id": another_run["id"]}}
-        moved = call("run", "review", "report", "demo", another["directory"], *another_scope,
-                     "--runs", save(tmp_path / "another-runs.json", {instance: another_run["id"]}),
-                     "--finding-validation", save(selection, other_selection))
-        assert moved["coverage"]["completed"] == 1 and moved["request_changes"] == [instance]
-        mismatch = moved["finding_validation"]
-        assert mismatch["finding"]["head"] == example["valid"] and mismatch["verdict"] is None
-        assert "selected validator" in mismatch["error"]
-        save(selection, selected)
-        argv = ["--home", str(state.root), *map(str, args), "--finding-validation", str(selection), "--format", "markdown"]
-        assert cli.main(argv) == 0
-        validation_section = capsys.readouterr().out.split("## Finding validation\n", 1)[1]
-        assert "    " + quote in validation_section
-    assert run_inspection.runs(state, "demo") == before_runs
-    assert {path: path.read_bytes() for path in originals} == originals
+        assert result["evidence"][0]["commit"] == finding_report.target["head"]
+        assert result["reason"].endswith("🧪")
+
+
+@pytest.mark.parametrize("finding_report", ["cross-source"], indirect=True)
+def test_finding_validation_rejects_a_changed_span_bad_citation_and_identical_reply_on_another_head(finding_report):
+    case = finding_report
+    selector, other = case.selector, case.other
+    original = case.report()
+    assert original["status"] == "completed" and original["verdict"] == "confirmed"
+    assert original["finding"] == case.target and original["observation"]["run"]["id"] == case.run["id"]
+    assert original["evidence"][0]["commit"] == case.target["head"] and original["reason"].endswith("🧪")
+    different_span = {**selector, "response_span": [selector["response_span"][0], other.end]}
+    for replacement, error in (
+        ({"finding": different_span}, "selected validator"),
+        ({"run_id": other.malformed}, "outside its selected blob"),
+        ({"run_id": "unknown-validation"}, "Unknown agent run"),
+    ):
+        invalid = case.report(replacement=replacement)
+        assert invalid["verdict"] is None and invalid["status"] == "incomplete" and error in invalid["error"]
+    moved = case.report(replacement={"finding": {**selector, "run_id": other.run_id}}, moved=True)
+    assert moved["coverage"]["completed"] == 1 and moved["request_changes"] == [selector["instance"]]
+    mismatch = moved["finding_validation"]
+    assert mismatch["finding"]["head"] == other.head and mismatch["verdict"] is None
+    assert "selected validator" in mismatch["error"]
+    restored, rendered = case.report(replacement={}, markdown=True)
+    assert restored == original and "    " + case.target["quote"] in rendered
+
+
+@pytest.mark.parametrize(("finding_report", "error"), [
+    ("bad-reason", "valid UTF-8 text"), ("same-agent", "different frozen Agent definition"),
+], indirect=["finding_report"])
+def test_invalid_finding_validator_keeps_the_original_result(finding_report, error):
+    _assert_incomplete(finding_report, error)
+
+
+def test_invalid_finding_selection_keeps_available_evidence(finding_report):
+    case = finding_report
+    invalid = {**case.selector, "response_span": [-1, 1]}
+    _assert_incomplete(case, "nonempty half-open UTF-8 byte range", quote=False, replacement={"finding": invalid})
+    case.selection.write_text("{", encoding="utf-8")
+    _assert_incomplete(case, "Expecting property name", raw=False, quote=False)
+    _assert_incomplete(case, "Unknown agent run", raw=False, replacement={"run_id": "unknown-validation"})
+
+
+@pytest.mark.parametrize("changes", [
+    [
+        ({}, "validation run backend binding"),
+        ({"binding": {"tool": "codex", "reasoning_effort": 42}}, "validation run backend binding"),
+        ({"binding": {"tool": "codex", "model": "fixture-selected"},
+          "requested_binding": {"tool": "codex", "model": "other"}}, "requested binding differs"),
+    ],
+    [({"binding": {"tool": "command", "argv": ["must-not-run"], "protocol": "stage-json",
+                   "capabilities": ["baseline-inspection", "repository-read"]}}, "does not support recorded text-only mode")],
+    [({"binding": {"tool": "codex", "model": "\ud800"}}, "saved validation observation")],
+], ids=["binding", "unsupported-mode", "malformed-unicode"])
+def test_invalid_saved_validator_binding_is_read_only_and_recoverable(finding_report, changes):
+    case = finding_report
+    run_id = case.run["id"]
+    query = "SELECT document FROM agent_runs WHERE id=?"
+    update = "UPDATE agent_runs SET document=? WHERE id=?"
+    with case.state.connect() as db:
+        saved = db.execute(query, (run_id,)).fetchone()[0]
+    record = json.loads(saved)
+    del record["binding"]
+    try:
+        for changed, error in changes:
+            encoded = json.dumps({**record, **changed})
+            with case.state.connect() as db:
+                db.execute(update, (encoded, run_id))
+            _assert_incomplete(case, error)
+            with case.state.connect() as db:
+                assert db.execute(query, (run_id,)).fetchone()[0] == encoded
+    finally:
+        with case.state.connect() as db:
+            db.execute(update, (saved, run_id))
+    assert case.report()["verdict"] == "confirmed"
 
 
 def test_review_report_keeps_original_unfinished_states_separate_from_evidence_and_opinion(reviewed_source):
@@ -1512,12 +1531,11 @@ def test_review_preflight_offline_binding_and_provenance(source, tmp_path, capsy
 
 def test_review_preflight_combined_utf8_limit_and_order():
     from ergora.development.review import preflight
-    from ergora.identity import canonical_json_bytes
 
     row = {"check_id": "a", "status": "blocked", "message": "界"}
-    available = 16_384 - len(canonical_json_bytes({"items": [row], "omitted": 0}))
+    available = 16_384 - len(workflow_fixture.canonical({"items": [row], "omitted": 0}))
     row["message"] += "x" * available
-    assert len(canonical_json_bytes(preflight.summarize([row]))) == 16_384
+    assert len(workflow_fixture.canonical(preflight.summarize([row]))) == 16_384
     larger = {**row, "message": row["message"] + "x"}
     assert preflight.summarize([larger]) == {"items": [], "omitted": 1}
     small = {"check_id": "b", "status": "failed"}
@@ -1552,7 +1570,6 @@ def test_diff_index_covers_canonical_rename_deletion_empty_mode_and_utf8(source,
 
 def test_review_ledger_identity_spans_collisions_and_followup_evidence():
     from ergora.development.review import findings, ledger
-    from ergora.identity import canonical_sha256
 
     row = {"axis": "correctness", "severity": "P1", "file": "src/a.py", "line": 2,
            "trigger": "Empty input", "summary": "Division by zero", "fix": "Check length",
@@ -1566,7 +1583,7 @@ def test_review_ledger_identity_spans_collisions_and_followup_evidence():
     a, b = first["response_span"]
     assert json.loads(response.encode()[a:b]) == row
     key, hint = first["finding_id"], second["finding_id"]
-    assert key == canonical_sha256({**identity, "response_span": [a, b]}) and key != hint
+    assert key == workflow_fixture.sha({**identity, "response_span": [a, b]}) and key != hint
     assert first["location_fingerprint"] == second["location_fingerprint"] == ledger.location_fingerprint({**row, "line": 55})
     prior = ledger.assigned([{"reviews": [review]}], "root/correctness")
     assert set(prior) == {key, hint}
@@ -1592,7 +1609,6 @@ def test_review_ledger_identity_spans_collisions_and_followup_evidence():
 
 def test_ledger_keeps_shared_evidence_once_for_large_reviews():
     from ergora.development.review import ledger
-    from ergora.identity import canonical_json_bytes
 
     row = {"file": "module.py", "axis": "architecture", "severity": "P2", "summary": "Unclear owner", "fix": "Name owner"}
     document = {"findings": [{**row, "line": n} for n in range(120)], "evidence": ["x" * 18_000], "limitations": []}
@@ -1600,7 +1616,7 @@ def test_ledger_keeps_shared_evidence_once_for_large_reviews():
               "run_id": "c" * 32, "result_sha256": "d" * 64}
     observed = ledger.observation(json.dumps(document), source, "approve")
     assert len(observed["findings"]) == 120
-    assert canonical_json_bytes(observed).count(document["evidence"][0].encode()) == 1
+    assert workflow_fixture.canonical(observed).count(document["evidence"][0].encode()) == 1
 
 
 @pytest.mark.parametrize("raw", [

@@ -9,8 +9,8 @@ import sys
 from pathlib import Path
 
 import pytest
-from fixtures.autopilot_support import install_benchmark
-from fixtures.workflow_support import definition, imported, leaf
+from fixtures.autopilot_support import install_benchmark, install_job_workflow, tool_node
+from fixtures.workflow_support import definition, imported, sha
 
 from ergora.agents import graph_execution, graph_inspection, graphs
 from ergora.autopilot import engine, experiment_cards
@@ -18,27 +18,6 @@ from ergora.configuration import projects
 from ergora.definitions import workflows
 from ergora.graph import kernel
 from ergora.graph.loop import LoopNode
-
-
-def tool_node(provider, dependencies):
-    return {"id": "measure", "operation": "tool", "capability": f"job.{provider}", "depends_on": dependencies,
-            "inputs": {"request": {"input": "request"}}}
-
-
-def install(base, provider, *, agents):
-    state, reviewer, directory = base
-    repo = directory / "workspace"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    projects.create(state, "demo", repo)
-    nodes = [tool_node(provider, ["plan"] if agents else [])]
-    if agents:
-        nodes = [leaf("plan", reviewer), *nodes, {**leaf("feedback", reviewer), "depends_on": ["measure"]}]
-    doc = definition("measure-workflow", nodes)
-    doc["inputs"] = ["task", "request"] if agents else ["request"]
-    doc["permissions"]["shell"] = True
-    imported(base, doc)
-    return doc
 
 
 def card_feedback(round_number):
@@ -66,7 +45,7 @@ def ceiling_claim():
                                                       (2, "target", True)])
 def test_checkpointed_agent_local_job_feedback_rounds(base, monkeypatch, target, expected, selective):
     state, _, _ = base
-    doc = install(base, "local", agents=True)
+    doc = install_job_workflow(base, "local", agents=True)
     request = {"command": [sys.executable, "-c", "print('sample measured')"], "timeout_seconds": 10}
     config = {"project": "demo", "workflow": doc["id"], "goal": "Measure sample count", "auto_accept": True,
               "loop": {"feedback_node": "root/feedback", "metric": "samples", "comparison": "at_least", "target": target},
@@ -175,7 +154,7 @@ def test_verified_reason_cannot_extend_original_round_budget():
 
 def test_stop_before_tool_prevents_submission(base):
     state, _, _ = base
-    doc = install(base, "local", agents=True)
+    doc = install_job_workflow(base, "local", agents=True)
     config = {"project": "demo", "workflow": doc["id"], "goal": "Measure", "inputs": {"extra": {
         "request": {"command": [sys.executable, "-c", "print(1)"], "timeout_seconds": 10}}}}
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(
@@ -188,7 +167,7 @@ def test_stop_before_tool_prevents_submission(base):
 @pytest.mark.parametrize("valid", [True, False])
 def test_single_shot_kubernetes_from_frozen_graph(base, monkeypatch, valid):
     state, _, directory = base
-    doc = install(base, "k8s", agents=False)
+    doc = install_job_workflow(base, "k8s", agents=False)
     grant = {"schema_version": 1, "permissions": doc["permissions"], "limits": doc["limits"]}
     frozen = workflows.prepare_manifest(state.root, doc["id"], doc["version"], grant, directory / "manifest")
     request = {"command": ["measure"], "timeout_seconds": 10, "namespace": "work", "context": "cluster",
@@ -247,7 +226,7 @@ def test_owner_backed_mixed_graph_handoff_requires_original_tool_output(base, mo
     from ergora.runtime import processes
 
     state, _, _ = base
-    doc = install(base, "local", agents=True)
+    doc = install_job_workflow(base, "local", agents=True)
     request = {"command": [sys.executable, "-c", "print('original measurement')"], "timeout_seconds": 10}
     config = {"project": "demo", "workflow": doc["id"], "mode": "text-only", "goal": "Verify original job output",
               "inputs": {"extra": {"request": request}}, "budget": {"max_rounds": 1}}
@@ -276,7 +255,7 @@ def test_owner_backed_mixed_graph_handoff_requires_original_tool_output(base, mo
 
 def test_failed_local_job_is_terminal_and_cannot_be_dispatched_again(base):
     state, _, _ = base
-    doc = install(base, "local", agents=False)
+    doc = install_job_workflow(base, "local", agents=False)
     request = {"command": [sys.executable, "-c", "raise SystemExit(7)"], "timeout_seconds": 10}
     config = {"project": "demo", "workflow": doc["id"], "goal": "Measure", "inputs": {"extra": {"request": request}}}
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(allowed_tools=("job.local",)))
@@ -339,7 +318,7 @@ def test_lost_local_result_publication_recovers_the_original_single_job(base, mo
     from ergora.agents import job_tool
 
     state, _, _ = base
-    doc = install(base, "local", agents=False)
+    doc = install_job_workflow(base, "local", agents=False)
     request = {"command": [sys.executable, "-c", "print('measurement')"], "timeout_seconds": 10}
     config = {"project": "demo", "workflow": doc["id"], "goal": "Measure", "inputs": {"extra": {"request": request}}}
     write = job_tool.write_immutable_record
@@ -368,7 +347,7 @@ def test_lost_parent_stop_retains_draining_handle_and_never_repeats_cancel(base,
     from ergora.runtime.jobs.contract import JobObservation
 
     state, _, _ = base
-    doc = install(base, "local", agents=False)
+    doc = install_job_workflow(base, "local", agents=False)
     config = {"project": "demo", "workflow": doc["id"], "goal": "Measure", "inputs": {"extra": {
         "request": {"command": [sys.executable, "-c", "print(1)"], "timeout_seconds": 10}}}}
     # Lose the coordinator's terminal publication after obtaining its original provider UID.
@@ -408,7 +387,7 @@ def test_driver_loss_charges_original_job_deadline_before_feedback(base, monkeyp
     from ergora.runtime import budget_clock
 
     state, _, _ = base
-    doc = install(base, "local", agents=True)
+    doc = install_job_workflow(base, "local", agents=True)
     config = {"project": "demo", "workflow": doc["id"], "goal": "Measure", "budget": {"wall_seconds": 10},
               "inputs": {"extra": {"request": {"command": [sys.executable, "-c", "print(2)"], "timeout_seconds": 8}}}}
     leaves = []
@@ -446,7 +425,7 @@ def test_stop_between_job_send_marker_and_submission_prevents_native_launch(base
     from ergora.agents import job_tool
 
     state, _, _ = base
-    install(base, "local", agents=False)
+    install_job_workflow(base, "local", agents=False)
     project = state.project("demo")
     command = {"command": [sys.executable, "-c", "raise SystemExit(3)"], "timeout_seconds": 10}
     intent = job_tool.prepare("local", state, "demo", project["revision"], command)
@@ -595,7 +574,6 @@ def benchmark_agents(monkeypatch, config, scenario):
 
 @pytest.mark.parametrize("scenario", ["wall", "decline-ceiling", "wrong-stream", "wrong-stream-fallback"])
 def test_diagnostic_card_verification_in_text_only_prompts(base, monkeypatch, scenario):
-    from ergora.storage.assets import canonical_sha256
 
     state, _, _ = base
     config = benchmark_config(base, rounds=4)
@@ -609,8 +587,8 @@ def test_diagnostic_card_verification_in_text_only_prompts(base, monkeypatch, sc
     job_dir = state.root / "graph-jobs" / nodes["root/benchmark"]["last_run_id"]
     output = json.loads((job_dir / "output.json").read_bytes())
     stdout = hashlib.sha256(output["artifacts"]["stdout.txt"]["text"].encode()).hexdigest()
-    assert stdout != canonical_sha256(output)
-    expected_candidates = canonical_sha256(sorted(candidates))
+    assert stdout != sha(output)
+    expected_candidates = sha(sorted(candidates))
 
     def prompt_context(path):
         prompt = next(p for leaf, number, p in prompts if leaf == path and number == 4)
@@ -625,7 +603,7 @@ def test_diagnostic_card_verification_in_text_only_prompts(base, monkeypatch, sc
     card = json.loads(design_result["artifacts"]["response"])["ceiling_reached"]
     review, _ = prompt_context("root/review")
     check = review["diagnostic_card_verification"]
-    assert check["proposed_ceiling_sha256"] == canonical_sha256(experiment_cards.validate_ceiling(card))
+    assert check["proposed_ceiling_sha256"] == sha(card)
     assert check["candidates_sha256"] == expected_candidates and check["candidates_sha256_verified"] is True
     assert check["diagnostic_stdout_sha256"] == stdout
     wrong_stream = scenario in {"wrong-stream", "wrong-stream-fallback"}
@@ -1358,7 +1336,7 @@ def test_strict_challenger_uses_the_new_incumbent_after_promotion():
 @pytest.mark.parametrize("cut", ["publication", "interrupted_write", "published", "accepted", "before_accept", "settlement"])
 def test_interrupted_job_submission_preserves_original_status(base, monkeypatch, cut):
     state, _, directory = base
-    doc = install(base, "local", agents=False)
+    doc = install_job_workflow(base, "local", agents=False)
     grant = {"schema_version": 1, "permissions": doc["permissions"], "limits": doc["limits"]}
     frozen = workflows.prepare_manifest(state.root, doc["id"], doc["version"], grant, directory / "manifest")
     graph_dir = directory / "output"

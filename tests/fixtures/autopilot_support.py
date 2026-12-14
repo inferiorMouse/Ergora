@@ -2,16 +2,36 @@
 
 import hashlib
 import json
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 from fixtures import workflow_support
 
+from ergora.configuration import projects
 from ergora.definitions import agents, workflows
 from ergora.storage.state import State
 
 CLEAN_REVIEW = {"response": json.dumps({"findings": [], "evidence": [], "limitations": []})}
+
+
+def make_project(tmp_path: Path, project_id: str = "demo-proj", *, notes="Step latency baseline: 420ms.\n") -> tuple[State, Path]:
+    state = State(tmp_path / "home")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    (repo / "README.md").write_text("# Demo project\n", encoding="utf-8")
+    (repo / "notes.md").write_text(notes, encoding="utf-8")
+    projects.create(state, project_id, repo)
+    return state, repo
+
+
+def write_stub_cli(bin_dir: Path, name: str, body: str) -> Path:
+    path = bin_dir / name
+    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+    path.chmod(0o755)
+    return path
 
 
 def analysis_agent(state: State, stage: Path, role: str) -> dict:
@@ -42,6 +62,27 @@ def install_reader(state: State, stage: Path, node: str) -> str:
         doc = workflow_support.definition(identity, [leaf])
         workflows.import_bundle(state, workflow_support.write_bundle(stage / identity, doc))
     return identity
+
+
+def tool_node(provider, dependencies):
+    return {"id": "measure", "operation": "tool", "capability": f"job.{provider}", "depends_on": dependencies,
+            "inputs": {"request": {"input": "request"}}}
+
+
+def install_job_workflow(base, provider, *, agents, identity="measure-workflow"):
+    state, reviewer, directory = base
+    repo = directory / "workspace"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    projects.create(state, "demo", repo)
+    nodes = [tool_node(provider, ["plan"] if agents else [])]
+    if agents:
+        nodes = [workflow_support.leaf("plan", reviewer), *nodes, {**workflow_support.leaf("feedback", reviewer), "depends_on": ["measure"]}]
+    doc = workflow_support.definition(identity, nodes)
+    doc["inputs"] = ["task", "request"] if agents else ["request"]
+    doc["permissions"]["shell"] = True
+    workflow_support.imported(base, doc)
+    return doc
 
 
 def install_benchmark(state: State, stage: Path, capability: str = "job.local", *,

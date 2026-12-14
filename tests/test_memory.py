@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from queue import Queue
 
 import pytest
+from fixtures import workflow_support
 
 import ergora.configuration.bindings as bindings
 import ergora.configuration.projects as projects
@@ -1005,7 +1006,7 @@ def test_recall_ranks_scope_signature_relevance_and_recency_before_applying_limi
                 "repo_scope": {**scope, "commit": commit * 40, "verified_across_commits": commit == "2"}}
         rows[name] = memory.record_lesson_card(memories, "alpha", card, {"uri": f"runs/{name}", "revision": digest})
     result = lessons.recall_lessons(memories, "alpha", repo_scope=scope, goal="parser stalled", limit=100, now=stamp.isoformat())
-    assert [h["sha256"] for h in result["handles"]] == [canonical_sha256(rows[k]) for k in ("recent", "older", "relevant")]
+    assert [h["sha256"] for h in result["handles"]] == [workflow_support.sha(rows[k]) for k in ("recent", "older", "relevant")]
 
 
 @pytest.mark.parametrize("ambiguous", [False, True])
@@ -1055,7 +1056,6 @@ def test_mirror_recall_reads_committed_wal_and_leaves_closed_database_untouched(
 
 def test_recall_crlf_revision_preserves_original_digest_and_requires_exact_commit(memories):
     from ergora.improvement import lessons
-    from ergora.storage.assets import canonical_sha256
 
     scope = {**_lesson_scope(), "verified_across_commits": True}
     evidence = _lesson_observation(memories, repo_scope=scope)
@@ -1067,7 +1067,7 @@ def test_recall_crlf_revision_preserves_original_digest_and_requires_exact_commi
     historical = "\ufeff---\r\n" + json.dumps(metadata) + "\r\n---\r\n" + body
     revision = memory.save(memories, "alpha", historical, doc["source"], doc["id"], 1)
     handle, = lessons.recall_lessons(memories, "alpha", repo_scope=scope)["handles"]
-    assert handle["revision"] == 2 and handle["sha256"] == canonical_sha256(revision)
+    assert handle["revision"] == 2 and handle["sha256"] == workflow_support.sha(revision)
     assert not lessons.recall_lessons(memories, "alpha", repo_scope={**scope, "commit": "2" * 40})["handles"]
 
 def test_ambiguous_synthesis_requires_owner_budget(memories):

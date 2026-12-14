@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from fixtures import workflow_support
 from fixtures.autopilot_support import install_reader, record_native_failure, trial_review, workspace_reply
+from fixtures.git_support import init_git_repo
 
 from ergora.agents import run_delivery
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
@@ -48,13 +49,7 @@ def git(repo, *args):
 @pytest.fixture
 def campaign(tmp_path):
     repo = tmp_path / "repo"
-    repo.mkdir()
-    git(repo, "init", "-q")
-    git(repo, "config", "user.email", "test@example.com")
-    git(repo, "config", "user.name", "Test User")
-    (repo / "model.py").write_text("VALUE = 0\n")
-    git(repo, "add", "model.py")
-    git(repo, "commit", "-qm", "Baseline")
+    init_git_repo(repo, {"model.py": "VALUE = 0\n"}, message="Baseline")
     state = State(tmp_path / "state")
     projects.create(state, "demo", repo)
     return (
@@ -326,12 +321,11 @@ def test_ten_round_ledger_pressure_and_frozen_allowance(campaign):
     assert "launch bound falsified" in plans[-1] and "short sequences" in plans[-1]
     assert [item["round"] for item in ledger["trajectory"]] == [6, 7, 8, 9]
     from ergora.autopilot import _rounds
-    from ergora.identity import canonical_sha256
 
     original = {**run, "admission": {k: v for k, v in run["admission"].items() if k != "ledger_window"}}
     full = _rounds.experiment_ledger(original, 10, ledger["contract"])
     assert len(full["trajectory"]) == 9
-    assert ledger["archived_trajectory"] == {"count": 5, "sha256": canonical_sha256(full["trajectory"][:5])}
+    assert ledger["archived_trajectory"] == {"count": 5, "sha256": workflow_support.sha(full["trajectory"][:5])}
     planner = run["leaves"][0]
     node = run["round_history"][1]["node_states"]["root/plan"]
     attempt = _tasks.OpeningAttempt(2, node["last_run_id"])

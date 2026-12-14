@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 from fixtures import autopilot_support as persistence
 from fixtures.autopilot_support import install_training_dag, trial_review
+from fixtures.git_support import init_git_repo
 
 from ergora.agents import mcp_scope
 from ergora.agents.backend_adapters import antigravity as antigravity_adapter
@@ -83,19 +84,6 @@ def _remove_dir_link(link: Path) -> None:
         link.rmdir()
     else:
         link.unlink()
-
-
-def _init_git_repo(path: Path) -> str:
-    path.mkdir(parents=True, exist_ok=True)
-    (path / "model.py").write_text("VALUE = 1\n", encoding="utf-8")
-    subprocess.run(["git", "init", "-q"], cwd=path, check=True)
-    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=path, check=True)
-    subprocess.run(["git", "config", "user.name", "Test User"], cwd=path, check=True)
-    subprocess.run(["git", "add", "model.py"], cwd=path, check=True)
-    subprocess.run(["git", "commit", "-qm", "baseline"], cwd=path, check=True)
-    return subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=path, capture_output=True, text=True, check=True,
-    ).stdout.strip()
 
 
 def test_rollback_decision_request_validation_and_cli_http_surface() -> None:
@@ -221,7 +209,7 @@ def _run_two_rounds_to_acceptance(
     _mock_supported_task_mcp_preflight(monkeypatch)
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
-    baseline_head = _init_git_repo(repo)
+    baseline_head = init_git_repo(repo)
     if detached:
         _git_output(repo, "checkout", "-q", "--detach")
     projects.create(state, "demo", repo)
@@ -703,7 +691,7 @@ def test_rollback_preconditions_out_of_range_max_rounds_non_workspace_disallowed
     # 3. Disallowed checkpoint kinds: workspace_handoff_required, budget_exhausted, external_action.
     state_wh = State(tmp_path / "wh_state")
     repo_wh = tmp_path / "wh_repo"
-    _init_git_repo(repo_wh)
+    init_git_repo(repo_wh)
     projects.create(state_wh, "demo", repo_wh)
     run_wh = engine.start_run(
         state_wh,
@@ -761,7 +749,7 @@ def test_rollback_preconditions_out_of_range_max_rounds_non_workspace_disallowed
     # Benchmark-loop run -> rejected through real decide_run with immutability message.
     state_bm = State(tmp_path / "bm_state")
     repo_bm = tmp_path / "bm_repo"
-    _init_git_repo(repo_bm)
+    init_git_repo(repo_bm)
     projects.create(state_bm, "demo", repo_bm)
     install_training_dag(state_bm, tmp_path / "bm_wf")
     run_bm = engine.start_run(
@@ -799,7 +787,7 @@ def test_rollback_from_node_checkpoint_preserves_partial_round_history_and_advan
     _mock_supported_task_mcp_preflight(monkeypatch)
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_git_repo(repo)
     projects.create(state, "demo", repo)
     seen_start_heads: list[tuple[int, str]] = []
     runner = _make_workspace_runner(
@@ -892,7 +880,7 @@ def test_rollback_current_round_unborn_head_and_workspace_lock_conflict(
     # 1. Pause BEFORE first workspace leaf in round 1: no capture exists -> rollback not offered & fails closed.
     state_pre = State(tmp_path / "pre_state")
     repo_pre = tmp_path / "pre_repo"
-    _init_git_repo(repo_pre)
+    init_git_repo(repo_pre)
     projects.create(state_pre, "demo", repo_pre)
     run_pre = engine.start_run(
         state_pre,
@@ -1003,7 +991,7 @@ def test_rollback_native_run_passes_observer_input_and_handoff(
     pytest.importorskip("mcp")
     state = State(tmp_path / "native_state")
     repo = tmp_path / "native_repo"
-    _init_git_repo(repo)
+    init_git_repo(repo)
     projects.create(state, "demo", repo)
     exec_calls = [0]
     planning_heads = []
@@ -1231,7 +1219,7 @@ def test_rollback_blocks_forged_gitfile_and_allows_genuine_linked_worktree(
     _mock_supported_task_mcp_preflight(monkeypatch)
     # 1. Forged .git file pointing at another repository's .git -> refused before touching victim repo.
     victim = tmp_path / "victim_repo"
-    victim_head = _init_git_repo(victim)
+    victim_head = init_git_repo(victim)
     forged_ws = tmp_path / "forged_ws"
     forged_ws.mkdir()
     (forged_ws / ".git").write_text(f"gitdir: {(victim / '.git').as_posix()}\n", encoding="utf-8")
@@ -1250,7 +1238,7 @@ def test_rollback_blocks_forged_gitfile_and_allows_genuine_linked_worktree(
 
     # 2. Primary .git directory with unexpected commondir redirect -> refused.
     primary = tmp_path / "primary_repo"
-    primary_head = _init_git_repo(primary)
+    primary_head = init_git_repo(primary)
     (primary / ".git" / "commondir").write_text((victim / ".git").as_posix() + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="unexpected commondir redirect"):
         ws_rollback.rollback_workspace_to_commit(
@@ -1265,7 +1253,7 @@ def test_rollback_blocks_forged_gitfile_and_allows_genuine_linked_worktree(
 
     # 3. Genuine git worktree add linked worktree -> rollback succeeds cleanly and preserves main repo.
     main_repo = tmp_path / "main_repo"
-    main_head = _init_git_repo(main_repo)
+    main_head = init_git_repo(main_repo)
     linked_wt = tmp_path / "linked_wt"
     subprocess.run(["git", "worktree", "add", "-q", "-b", "wt-exp", str(linked_wt)], cwd=main_repo, check=True)
     state = State(tmp_path / "wt_state")
@@ -1313,7 +1301,7 @@ def test_rollback_blocks_assume_unchanged_skip_worktree_and_ignored_collision(
     _mock_supported_task_mcp_preflight(monkeypatch)
     state = State(tmp_path / "idx_state")
     repo = tmp_path / "idx_repo"
-    _init_git_repo(repo)
+    init_git_repo(repo)
     projects.create(state, "demo", repo)
 
     def runner(req: dict[str, Any]) -> dict[str, Any]:
@@ -1454,7 +1442,7 @@ def test_rollback_feedback_projection_visibility_on_training_optimization_fork(
     _mock_supported_task_mcp_preflight(monkeypatch)
     state = State(tmp_path / "fork_state")
     repo = tmp_path / "fork_repo"
-    _init_git_repo(repo)
+    init_git_repo(repo)
     projects.create(state, "demo", repo)
     seen_r3_tasks: dict[str, str] = {}
 
@@ -1514,7 +1502,7 @@ def test_rollback_multi_workspace_leaf_orders_by_event_seq_and_head_chain(
     _mock_supported_task_mcp_preflight(monkeypatch)
     state = State(tmp_path / "multi_state")
     repo = tmp_path / "multi_repo"
-    _init_git_repo(repo)
+    init_git_repo(repo)
     projects.create(state, "demo", repo)
 
     loop_preset = workflow_definitions.install_preset(state, "training-optimization-loop")
@@ -1657,7 +1645,7 @@ def test_rollback_multi_workspace_leaf_orders_by_event_seq_and_head_chain(
 
     # Part 4: Unlinked multi-leaf chain in the same round (external commit between ws-a and ws-b) fails closed!
     repo_u = tmp_path / "unlinked_repo"
-    _init_git_repo(repo_u)
+    init_git_repo(repo_u)
     state_u = State(tmp_path / "unlinked_state")
     projects.create(state_u, "demo", repo_u)
     workflow_definitions.install_preset(state_u, "training-optimization-loop")
@@ -1757,7 +1745,7 @@ def test_rollback_mid_crash_ref_idempotency_and_options_git_status_ok_parity(
     # Real run with git_status_ok=False receipt omits rollback from options and rejects rollback!
     state_g = State(tmp_path / "git_status_false" / "state")
     repo_g = tmp_path / "git_status_false" / "repo"
-    _init_git_repo(repo_g)
+    init_git_repo(repo_g)
     projects.create(state_g, "demo", repo_g)
     runner_g = _make_workspace_runner(repo_g, round_values={1: 9}, seen_start_heads=[], review_verdicts={1: "approve"})
     def _capture_unverified_status(run_dir_arg, ws_arg, req_arg):
@@ -1835,7 +1823,7 @@ def test_rollback_mid_crash_ref_idempotency_and_options_git_status_ok_parity(
     # Stale loop_feedback on a partial node_checkpoint rollback is NOT copied into the partial archived entry.
     state_p = State(tmp_path / "p1_partial_lf" / "state")
     repo_p = tmp_path / "p1_partial_lf" / "repo"
-    _init_git_repo(repo_p)
+    init_git_repo(repo_p)
     projects.create(state_p, "demo", repo_p)
     runner_p = _make_workspace_runner(repo_p, round_values={1: 7}, seen_start_heads=[])
     run_p = engine.start_run(
@@ -1930,7 +1918,7 @@ def test_rollback_blocks_self_crafted_evil_wt_and_symlinked_refs_under_detached_
     """Self-crafted .evil_wt inside workspace, intermediate link gitdir, and linked refs under detached HEAD all fail closed."""
     _mock_supported_task_mcp_preflight(monkeypatch)
     victim = tmp_path / "victim_repo"
-    victim_head = _init_git_repo(victim)
+    victim_head = init_git_repo(victim)
     victim_branch = _git_output(victim, "symbolic-ref", "HEAD")
 
     # 1. Forged .git -> .evil_wt with bidirectional gitdir backlink + commondir -> victim/.git!
@@ -1957,7 +1945,7 @@ def test_rollback_blocks_self_crafted_evil_wt_and_symlinked_refs_under_detached_
 
     # 2. Portable directory links (POSIX symlink / Windows NTFS junction): intermediate gitdir link & detached-HEAD refs/ergora link.
     main_repo = tmp_path / "sym_main"
-    main_head = _init_git_repo(main_repo)
+    main_head = init_git_repo(main_repo)
     linked = tmp_path / "sym_linked"
     subprocess.run(["git", "worktree", "add", "-q", "-b", "wt-sym", str(linked)], cwd=main_repo, check=True)
     real_wt_admin = Path((linked / ".git").read_text(encoding="utf-8").split(":", 1)[1].strip())
@@ -2008,7 +1996,7 @@ def test_rollback_fast_ignored_dir_scan_and_nested_git_repo_collision(
     _mock_supported_task_mcp_preflight(monkeypatch)
     state = State(tmp_path / "ign_state")
     repo = tmp_path / "ign_repo"
-    _init_git_repo(repo)
+    init_git_repo(repo)
     projects.create(state, "demo", repo)
 
     def runner(req: dict[str, Any]) -> dict[str, Any]:
@@ -2076,7 +2064,7 @@ def test_rollback_fast_ignored_dir_scan_and_nested_git_repo_collision(
 
     # 1. Ignored nested Git repository sub/ colliding with tracked sub/file.txt in target_head -> refused!
     nested = repo / "sub"
-    _init_git_repo(nested)
+    init_git_repo(nested)
     with pytest.raises(ValueError, match="ignored untracked file.*would be overwritten"):
         engine.decide_run(
             state, run_id, "rollback",
@@ -2186,7 +2174,7 @@ def test_rollback_selective_revision_mid_round_rejects_stale_carried_over_leaf(
     _mock_supported_task_mcp_preflight(monkeypatch)
     state = State(tmp_path / "sel_state")
     repo = tmp_path / "sel_repo"
-    _init_git_repo(repo)
+    init_git_repo(repo)
     projects.create(state, "demo", repo)
 
     loop_preset = workflow_definitions.install_preset(state, "training-optimization-loop")
@@ -2447,7 +2435,7 @@ def test_rollback_blocks_ignored_subdir_under_tracked_file_in_target_head(
     _mock_supported_task_mcp_preflight(monkeypatch)
     state = State(tmp_path / "nest_ign_state")
     repo = tmp_path / "nest_ign_repo"
-    _init_git_repo(repo)
+    init_git_repo(repo)
     projects.create(state, "demo", repo)
 
     def runner(req: dict[str, Any]) -> dict[str, Any]:
@@ -2518,7 +2506,7 @@ def test_rollback_blocks_ignored_subdir_under_tracked_file_in_target_head(
 
     monkeypatch.setattr(ws_rollback, "_scan_scoped_ignored_dir", _spy_scoped)
     nested_repo = repo / "sub" / "a" / "nested"
-    _init_git_repo(nested_repo)
+    init_git_repo(nested_repo)
     with pytest.raises(ValueError, match="ignored untracked file.*would be overwritten"):
         engine.decide_run(
             state, run_id, "rollback",
@@ -2593,7 +2581,7 @@ def test_rollback_crash_point_b_blocks_non_rollback_decisions_and_set_checkpoint
     # Also verify node_checkpoint set_checkpoint(--mode auto) is blocked while rollback intent exists, then rollback recovers cleanly!
     state_n = State(tmp_path / "crash_b_node" / "state")
     repo_n = tmp_path / "crash_b_node" / "repo"
-    _init_git_repo(repo_n)
+    init_git_repo(repo_n)
     projects.create(state_n, "demo", repo_n)
     runner_n = _make_workspace_runner(repo_n, round_values={1: 11}, seen_start_heads=[])
     paused_n = engine.start_run(
@@ -2645,7 +2633,7 @@ def test_rollback_crash_point_b_blocks_non_rollback_decisions_and_set_checkpoint
     # Verify checkpoint expiration cleans up an orphaned pending rollback intent file.
     state_e = State(tmp_path / "crash_b_expire" / "state")
     repo_e = tmp_path / "crash_b_expire" / "repo"
-    _init_git_repo(repo_e)
+    init_git_repo(repo_e)
     projects.create(state_e, "demo", repo_e)
     now_ts = [1_000_000.0]
 

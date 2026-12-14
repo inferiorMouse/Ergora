@@ -325,10 +325,11 @@ def classify_change_path(path: str) -> str:
     if ({"tests", "test", "__tests__"}.intersection(parts) or name == "conftest.py" or name.startswith("test_")
             or name.rsplit(".", 1)[0].endswith("_test") or ".test." in name or ".spec." in name):
         return "test"
+    if name.endswith(_CODE_SUFFIXES):
+        return "prod_code"
     if ({"docs", ".github"}.intersection(parts)
             or name in {"readme", "license", "copying", "dockerfile", "makefile", ".gitignore", ".gitattributes", "go.mod"}
-            or (name.startswith(("readme.", "readme-", "license.", "license-", "dockerfile.", "dockerfile-"))
-                and not name.endswith(_CODE_SUFFIXES))
+            or name.startswith(("readme.", "readme-", "license.", "license-", "dockerfile.", "dockerfile-"))
             or name.endswith((".md", ".rst", ".txt", ".json", ".yaml", ".yml", ".ini", ".toml", ".cfg", ".xml"))):
         return "docs_config"
     return "prod_code"

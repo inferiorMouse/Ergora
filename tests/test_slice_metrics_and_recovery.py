@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from fixtures.autopilot_support import mutate_run, native_development_config, workspace_reply
+from fixtures.git_support import init_git_repo
 
 from ergora.agents import mcp_audit, run_delivery, run_inspection, run_records
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
@@ -44,11 +45,7 @@ def commit(repo: Path, **files: bytes) -> str:
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
     root = tmp_path / "repo"
-    root.mkdir()
-    git(root, "init", "-q")
-    git(root, "config", "user.name", "Tester")
-    git(root, "config", "user.email", "test@example.org")
-    commit(root, **{"model.py": b"original\n"})
+    init_git_repo(root, {"model.py": "original\n"}, message="update")
     return root
 
 

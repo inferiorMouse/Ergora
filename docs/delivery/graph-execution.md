@@ -4,6 +4,26 @@ English · [简体中文](../zh-CN/delivery/graph-execution.md) · [Current plan
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Resource and recovery tests
+
+The generated path checks first failed on mixed-case code suffixes under `docs/` and `.github/`. Review plans and Autopilot now count those files as source after checking generated files and tests. Pure renames retain their own category.
+
+The suite shares Git commits, Autopilot workflows and a console DOM. Separate tests cover these failure paths.
+
+- Task MCP compares pages with original bytes and independently measures the JSON response. Tests retain inventory corruption, checkout isolation, proxy races, budget limits, native delivery and historical receipt replay.
+- Projection and workspace tests keep blind inputs separate from author feedback. They check subject identity, sidecar agreement, Unicode names, ordered handoff recovery, interrupted publication and stale reservations.
+- Process, graph and storage tests retain startup cancellation, descendant cleanup, crash and memory failure evidence, retry ownership, detached jobs and original event ordering. Console tests still drive escaping, stale responses and confirmation through the UI modules.
+
+The tests dropped a fabricated terminal snapshot missing a field that the snapshot builder always supplies. The no-admission case still uses the real builder. Failed prompt admission now checks for leftover run directories. Initial checks caught an incorrect assumption about parent directory cleanup and optional values in the new fixtures.
+
+Four deterministic Hypothesis properties cover byte paging, single-byte gaps, change classification and blind briefs. A state machine starts a real run, counts provider submissions and compares each transition with SQLite records. STOP guards dispatch, completion and new decisions in the same transaction. The checks also cover stale writers, event sequences, operation identity, handle recovery, database integrity and foreign keys.
+
+Independent review caught two expectations that relied on the writer. Tests now construct interrupted publication journals and compute request digests independently. In temporary copies, changing the JSON byte count and ignoring coverage gaps each caused a test failure. The architecture check also rejected a 251-line test, a duplicate Git initializer and a production size oracle.
+
+Under the architecture counting rule, test Python fell from 86,325 to 83,515 lines. The 23 tests over 250 lines were split. The longest function starting with `test_` now spans 248 lines, down from 1,028. The four properties ran 50 generated examples each and the state machine ran 20 sequences with a 15-step limit. Without Hypothesis, only the optional module skipped in a separate collection check.
+
+Linux source verification covered all 4,626 cases once in 425.72 seconds across parallel groups. It passed 4,606 and skipped 20 requiring another platform or optional tools. Isolated subprocesses used a private copy of the environment pointing to the same source. All 125 property, architecture and governance checks passed, as did preset synchronization, both source maps, Ruff and Pyright. Native Windows and live providers remain unverified.
+
 ## Agent execution and process ownership
 
 Only the standalone peer and its own tests used the outbound client. Removing both leaves configured backends unchanged. The terminal, web console and doctor now use local brand and keybinding data without loading character packs. The plain banner remains available.

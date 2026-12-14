@@ -9,6 +9,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from fixtures.workflow_support import sha as receipt_identity
 
 from ergora.evidence import agent_sources
 from ergora.graph.frozen_plan import check_intent as receipt_check_intent
@@ -20,7 +21,6 @@ from ergora.graph.wake_evidence import readback_id as receipt_readback_id
 from ergora.graph.wake_evidence import receipt_recovery_activity as receipt_receipt_recovery_activity
 from ergora.graph.wake_evidence import receipt_recovery_id as receipt_receipt_recovery_id
 from ergora.runtime import process_identity
-from ergora.storage.assets import canonical_sha256 as receipt_identity
 from ergora.storage.state import State
 
 pytestmark = pytest.mark.skipif(sys.platform != 'linux', reason='Linux CI for the Unix local operator entry')
@@ -1321,7 +1321,6 @@ def test_signed_hint_rechecks_only_original_fixed_job(tmp_path, monkeypatch):
     import hmac
 
     from ergora.graph import history, receipt_fields
-    from ergora.storage.assets import canonical_sha256
 
     source = {"operation_id": "original-check", "job_sha256": "c" * 64, "pending": True}
     grant = {"secret_env": "NOTICE_TEST_KEY", "repository": "org/repo", "workflow_path": ".github/workflows/check.yml",
@@ -1350,7 +1349,7 @@ def test_signed_hint_rechecks_only_original_fixed_job(tmp_path, monkeypatch):
         return observation
 
     result = history.recheck_notice(None, files, path, signature, read)
-    assert result["job"] == {"status": "queued"} and result["original_evidence_sha256"] == canonical_sha256(observation)
+    assert result["job"] == {"status": "queued"} and result["original_evidence_sha256"] == receipt_identity(observation)
     path.write_bytes(raw + b" ")
     with pytest.raises(ValueError, match="signature"):
         history.recheck_notice(None, files, path, signature, read)

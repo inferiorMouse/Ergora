@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import subprocess
 import sys
 import threading
 import time
@@ -15,6 +14,7 @@ from typing import Any
 import pytest
 from fixtures import autopilot_support as persistence
 from fixtures import workflow_support
+from fixtures.git_support import init_git_repo
 
 from ergora.agents import backends as agent_backends
 from ergora.agents import invocation as agent_invocation
@@ -313,13 +313,7 @@ class TestNarrowProviderQuotaClassification:
 
 def _make_git_project(tmp_path: Path, name: str = "demo") -> tuple[State, Path]:
     repo = tmp_path / f"repo-{name}"
-    repo.mkdir(parents=True, exist_ok=True)
-    (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
-    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
-    subprocess.run(["git", "add", "app.py"], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-qm", "initial"], cwd=repo, check=True)
+    init_git_repo(repo, {"app.py": "VALUE = 1\n"}, message="initial")
     state = State(tmp_path / f"state-{name}")
     projects.create(state, name, repo)
     return state, repo

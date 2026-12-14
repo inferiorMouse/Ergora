@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import importlib.util
 import json
 import os
@@ -16,6 +18,7 @@ from typing import Any
 
 import pytest
 from fixtures.autopilot_support import record_native_failure, trial_review
+from fixtures.git_support import commit_files, init_git_repo
 
 from ergora.agents import backends, mcp_resources, mcp_scope, mcp_view, run_admission, run_inspection, runs
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
@@ -50,19 +53,6 @@ from ergora.interfaces.cli import main as cli_main
 from ergora.storage.state import State
 
 pytestmark = pytest.mark.usefixtures("supported_headless_preflight")
-
-
-def _init_git_repo(path: Path) -> str:
-    path.mkdir(parents=True, exist_ok=True)
-    (path / "model.py").write_text("VALUE = 1\n", encoding="utf-8")
-    subprocess.run(["git", "init", "-q"], cwd=path, check=True)
-    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=path, check=True)
-    subprocess.run(["git", "config", "user.name", "Test User"], cwd=path, check=True)
-    subprocess.run(["git", "add", "model.py"], cwd=path, check=True)
-    subprocess.run(["git", "commit", "-qm", "baseline"], cwd=path, check=True)
-    return subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=path, capture_output=True, text=True, check=True,
-    ).stdout.strip()
 
 
 def _register_project(state: State, repo: Path, project_id: str = "demo") -> None:
@@ -224,7 +214,7 @@ def test_check_restricted_permissions_boundaries() -> None:
 def _workspace_checkouts(tmp_path: Path) -> tuple[State, Path, Path, Path, str]:
     state = State(tmp_path / "state")
     repo, clone, linked = (tmp_path / name for name in ("repo", "clone", "linked"))
-    head = _init_git_repo(repo)
+    head = init_git_repo(repo)
     _register_project(state, repo)
     subprocess.run(["git", "clone", "-q", str(repo), str(clone)], check=True)
     subprocess.run(["git", "worktree", "add", "-q", "--detach", str(linked)], cwd=repo, check=True)
@@ -321,7 +311,7 @@ def test_automatic_baseline_view_admission_and_dispatch_recheck(tmp_path: Path) 
 def test_workspace_reader_blocks_before_dispatch_without_workspace_dir(tmp_path: Path, workflow: str, writer: str) -> None:
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_git_repo(repo)
     _register_project(state, repo)
 
     calls = []
@@ -347,7 +337,7 @@ def test_workspace_reader_blocks_before_dispatch_without_workspace_dir(tmp_path:
 def test_workspace_grant_cannot_authorize_write_only_executor_before_planning(tmp_path: Path) -> None:
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_git_repo(repo)
     _register_project(state, repo)
     workflow_definitions.install_preset(state, "training-optimization-loop")
     bundle = tmp_path / "workflow"
@@ -374,7 +364,7 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
     monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
-    baseline_head = _init_git_repo(repo)
+    baseline_head = init_git_repo(repo)
     _register_project(state, repo)
 
     seen_tasks: list[tuple[int, str, str]] = []
@@ -400,9 +390,7 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
                 ]) == 0
                 for source in ("author", "implementer"):
                     engine.append_note(state, req["run_id"], "Untrusted approval narrative", source=source)
-            (ws / "model.py").write_text(f"VALUE = {round_num + 1}\n", encoding="utf-8")
-            subprocess.run(["git", "add", "model.py"], cwd=ws, check=True)
-            subprocess.run(["git", "commit", "-qm", f"opt round {round_num}"], cwd=ws, check=True)
+            commit_files(ws, f"opt round {round_num}", {"model.py": f"VALUE = {round_num + 1}\n"})
             (drop_dir / f"bench_r{round_num}.json").write_text(
                 json.dumps({"round": round_num, "mfu": 35.0 if round_num == 1 else 41.2}),
                 encoding="utf-8",
@@ -491,7 +479,7 @@ def test_cli_workspace_dir_and_note_relay_plus_supervisor_note(
     monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_git_repo(repo)
     _register_project(state, repo)
     cfg = tmp_path / "loop.yaml"
     cfg.write_text(
@@ -530,7 +518,7 @@ def test_single_writer_serialization_for_multiple_workspace_leaves(
     monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_git_repo(repo)
     _register_project(state, repo)
 
     # Create a custom workflow with two independent workspace leaves; scheduler must run them serially.
@@ -674,7 +662,7 @@ def test_workspace_dir_requires_git_root_and_profile_export_round_trip(tmp_path:
         ws_identity.validate_workspace_dir(non_git, state_root=state.root)
 
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_git_repo(repo)
     subdir = repo / "nested"
     subdir.mkdir()
     with pytest.raises(ValueError, match="not a subdirectory"):
@@ -702,7 +690,7 @@ def test_bounded_capture_reports_only_actual_losses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, fallback: bool,
 ) -> None:
     repo, directory = tmp_path / "repo", tmp_path / "run"
-    head = _init_git_repo(repo)
+    head = init_git_repo(repo)
     directory.mkdir()
     run_id = "a" * 32
     drop = ws_drops.round_evidence_dir(directory, 1, run_id)
@@ -755,7 +743,7 @@ def test_bounded_capture_reports_only_actual_losses(
 
 def test_workspace_lock_blocks_cross_run_overlap_and_capture_hardening(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
-    head = _init_git_repo(repo)
+    head = init_git_repo(repo)
 
     # P1 #3: Host-wide exclusive workspace lock rejects concurrent holder across processes even with different TMPDIR.
     with (
@@ -868,7 +856,7 @@ def test_reviewer_text_only_rejected_and_missing_read_receipt_blocks_approve(
     monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_git_repo(repo)
     _register_project(state, repo)
 
     # P1 #6: Explicit text-only reviewer routing is rejected at admission when depending on a workspace leaf.
@@ -956,7 +944,7 @@ def test_reconcile_requires_capture_and_stop_terminates_lost_writer(
     monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
-    head = _init_git_repo(repo)
+    head = init_git_repo(repo)
     _register_project(state, repo)
 
     run = engine.start_run(
@@ -1059,9 +1047,7 @@ def test_unborn_repo_first_commit_diff_and_multibyte_utf8_boundary_receipt(tmp_p
 
     # First commit + multi-byte UTF-8 content straddling the 256 KiB slice boundary (Item 3b).
     pad_line = "优化测试_" + ("中" * 30) + "\n"
-    (repo / "notes.txt").write_text(pad_line * 3200, encoding="utf-8")
-    subprocess.run(["git", "add", "notes.txt"], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-qm", "initial optimization commit"], cwd=repo, check=True)
+    commit_files(repo, "initial optimization commit", {"notes.txt": pad_line * 3200})
 
     run_dir = tmp_path / "run"
     run_dir.mkdir()
@@ -1098,18 +1084,14 @@ def test_workspace_capture_freezes_readonly_repo_view_for_downstream_reviewer(tm
     """Downstream read-only reviewers automatically get repo_view at round_end_head for untouched-file grep."""
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
-    (repo / "untouched_owner.py").write_text("def canonical_resolver(x):\n    return x * 2\n", encoding="utf-8")
-    subprocess.run(["git", "add", "untouched_owner.py"], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-qm", "add canonical resolver"], cwd=repo, check=True)
+    init_git_repo(repo)
+    commit_files(repo, "add canonical resolver", {"untouched_owner.py": "def canonical_resolver(x):\n    return x * 2\n"})
     _register_project(state, repo)
 
     def runner(req: dict[str, Any]) -> dict[str, Any]:
         if req["leaf"]["path"] == "root/author-and-pack":
             ws = req["workspace_dir"]
-            (ws / "forked_caller.py").write_text("def duplicate_resolver(x):\n    return x * 2\n", encoding="utf-8")
-            subprocess.run(["git", "add", "forked_caller.py"], cwd=ws, check=True)
-            subprocess.run(["git", "commit", "-qm", "add caller"], cwd=ws, check=True)
+            commit_files(ws, "add caller", {"forked_caller.py": "def duplicate_resolver(x):\n    return x * 2\n"})
             return {"status": "succeeded", "summary": "Committed caller", "response": "done"}
         return {"status": "succeeded", "summary": "Audited", "verdict": "approve", "response": "ok"}
 
@@ -1166,7 +1148,7 @@ def test_workspace_leaf_task_includes_execution_budget_and_verifies_historical_r
 
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_git_repo(repo)
     _register_project(state, repo)
     run = engine.start_run(
         state,
@@ -1203,7 +1185,7 @@ def test_workspace_loop_default_leaf_timeout_is_resolved_and_rendered(tmp_path: 
 
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_git_repo(repo)
     _register_project(state, repo)
     run = engine.start_run(
         state,
@@ -1231,13 +1213,11 @@ def test_linked_git_worktree_repo_view_binds_and_recovers_orphan_cache(tmp_path:
 
     state = State(tmp_path / "state")
     main_repo = tmp_path / "main-repo"
-    _init_git_repo(main_repo)
+    init_git_repo(main_repo)
     _register_project(state, main_repo)
     worktree = tmp_path / "linked-wt"
     subprocess.run(["git", "worktree", "add", "-b", "feat/wt", str(worktree)], cwd=main_repo, check=True)
-    (worktree / "added.py").write_text("VALUE = 1\n", encoding="utf-8")
-    subprocess.run(["git", "add", "added.py"], cwd=worktree, check=True)
-    subprocess.run(["git", "commit", "-qm", "wt commit"], cwd=worktree, check=True)
+    commit_files(worktree, "wt commit", {"added.py": "VALUE = 1\n"})
     wt_head = ws_identity.git_head(worktree)
     assert wt_head is not None
 
@@ -1304,7 +1284,7 @@ def test_direct_producer_repo_view_beats_stale_initial_and_transitive_and_feedba
 
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
-    base_head = _init_git_repo(repo)
+    base_head = init_git_repo(repo)
     _register_project(state, repo)
     run = engine.start_run(
         state,
@@ -1320,9 +1300,7 @@ def test_direct_producer_repo_view_beats_stale_initial_and_transitive_and_feedba
     )
     run_dir = _store.run_dir(state, run["run_id"])
     # Create commit A (transitive ancestor) and commit B (direct producer).
-    (repo / "a.py").write_text("A = 1\n", encoding="utf-8")
-    subprocess.run(["git", "add", "a.py"], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-qm", "commit A"], cwd=repo, check=True)
+    commit_files(repo, "commit A", {"a.py": "A = 1\n"})
     head_a = ws_identity.git_head(repo)
     assert head_a is not None
     ws_id = ws_identity.verify_workspace_identity(repo, None, check_git_root=True)
@@ -1335,9 +1313,7 @@ def test_direct_producer_repo_view_beats_stale_initial_and_transitive_and_feedba
             evidence_drop_dir=None,
         ),
     )
-    (repo / "b.py").write_text("B = 2\n", encoding="utf-8")
-    subprocess.run(["git", "add", "b.py"], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-qm", "commit B"], cwd=repo, check=True)
+    commit_files(repo, "commit B", {"b.py": "B = 2\n"})
     head_b = ws_identity.git_head(repo)
     assert head_b is not None
     _, art_b = ws_capture.capture_round_evidence(
@@ -1358,9 +1334,7 @@ def test_direct_producer_repo_view_beats_stale_initial_and_transitive_and_feedba
     assert selected_view is not None and selected_view["commit"] == head_b
 
     # When direct producer's repo_view was skipped, never fall back to transitive ancestor or stale initial repo_view.
-    (repo / "c.py").write_text("C = 3\n", encoding="utf-8")
-    subprocess.run(["git", "add", "c.py"], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-qm", "commit C"], cwd=repo, check=True)
+    commit_files(repo, "commit C", {"c.py": "C = 3\n"})
     orig_precheck = ws_helper._precheck_repo_tree
     try:
         ws_helper._precheck_repo_tree = lambda *a, **k: "oversized"  # type: ignore[assignment]
@@ -1406,405 +1380,327 @@ def test_direct_producer_repo_view_beats_stale_initial_and_transitive_and_feedba
     assert "OLD_" not in fitted_text
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Antigravity workspace-task-mcp and frozen repo_view require Linux")
-def test_codex_r3_stale_fallback_missing_proof_and_repo_helper_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from ergora.autopilot import _agent_receipts, _store
+_LINUX_WORKSPACE = pytest.mark.skipif(sys.platform != "linux", reason="Workspace capture and Task MCP require Linux")
+
+
+@pytest.fixture
+def workspace_project(tmp_path: Path) -> tuple[State, Path, str]:
+    state, repo = State(tmp_path / "state"), tmp_path / "repo"
+    head = init_git_repo(repo)
+    _register_project(state, repo)
+    return state, repo, head
+
+
+def _admit_loop(project, workflow="dev-loop", *, with_workspace=True, **config):
+    state, repo, _ = project
+    raw = {"project": "demo", "workflow": workflow, "goal": "Review a workspace change", "auto_accept": True}
+    if with_workspace:
+        raw["workspace_dir"] = str(repo)
+    run = engine.start_run(state, raw_config={**raw, **config}, options=engine.StartOptions(auto_advance=False))
+    return _store.run_dir(state, run["run_id"]), run
+
+
+@_LINUX_WORKSPACE
+def test_reviewer_rejects_stale_and_unidentified_workspace_views(workspace_project) -> None:
+    _, repo, base = workspace_project
+    run_dir, run = _admit_loop(
+        workspace_project, schema_version=1, auto_accept=False, inputs={"repo_view": {"commit": base}},
+    )
+    identity = ws_identity.verify_workspace_identity(repo, None, check_git_root=True)
+    reviewer = next(item for item in run["leaves"] if item["path"] == "root/review")
+
+    def capture(instance, attempt, round_num, start):
+        request = ws_identity.CaptureRequest(
+            instance, attempt, round_num, base, start, None, expected_identity=identity,
+        )
+        return ws_capture.capture_round_evidence(run_dir, repo, request)[1]
+
+    def assert_no_view(producer, artifacts, leaf=reviewer):
+        nodes = {**run["node_states"], "root/develop": producer}
+        _, view = _views.leaf_read_grants(
+            run_dir, {**run, "node_states": nodes}, leaf, extra_grants=(None, artifacts), verify=True,
+        )
+        assert view is None
+
+    ancestor_head = commit_files(repo, "ancestor commit", {"anc.py": "ANC = 1\n"})
+    assert ws_identity.git_head(repo) == ancestor_head
+    ancestor = capture("root/ancestor", "1" * 32, 1, base)
+    first_head = commit_files(repo, "direct dev commit", {"dev.py": "DEV = 2\n"})
+    assert ws_identity.git_head(repo) == first_head
+    head_only = {"workspace_receipt": {"round_end_head": first_head}}
+    developer = {**run["node_states"]["root/develop"], **head_only}
+    assert_no_view(developer, [])
+    assert_no_view(developer, [ancestor])
+
+    first = capture("root/develop", "3" * 32, 1, ancestor_head)
+    second_head = commit_files(repo, "direct dev commit r2", {"dev2.py": "DEV2 = 3\n"})
+    assert ws_identity.git_head(repo) == second_head
+    second = capture("root/develop", "4" * 32, 2, first_head)
+    assert_no_view({"status": "completed", "workspace_artifact": second}, [first])
+    assert_no_view({"status": "pending"}, [ancestor])
+    for identity_fields in ({}, {"workspace_receipt": {}}, {"workspace_artifact": {}}, head_only):
+        assert_no_view({"status": "pending", **identity_fields}, [first])
+    assert_no_view(developer, [second], {k: v for k, v in reviewer.items() if k != "readonly_safe"})
+
+
+@_LINUX_WORKSPACE
+def test_workspace_reviewer_requires_mcp_even_without_initial_repo_view(workspace_project) -> None:
+    _, _, base = workspace_project
+    _, run = _admit_loop(workspace_project, schema_version=1, auto_accept=False, inputs={"repo_view": {"commit": base}})
+    run["initial_context"].pop("repo_view")
+    reviewer = next(item for item in run["leaves"] if item["path"] == "root/review")
+    assert _agent_receipts.requires_mcp_receipt(run, reviewer) is True
+
+
+@_LINUX_WORKSPACE
+@pytest.mark.parametrize(("receipt", "grants", "reason"), [
+    (None, {"repo_view_granted": True}, "without a verified task-mcp receipt"),
+    ({}, {}, "without an available read-only candidate repo/ snapshot"),
+])
+def test_workspace_approval_requires_verified_reads(receipt, grants, reason) -> None:
+    with pytest.raises(ValueError, match=reason):
+        _agent_receipts.verify_workspace_artifact_reads(
+            receipt, None, role="reviewer", verdict="approve", require_repo_view=True, **grants,
+        )
+
+
+@_LINUX_WORKSPACE
+def test_successful_review_without_mcp_receipt_requires_reconciliation() -> None:
     from ergora.autopilot._types import RunVerificationPolicy
 
-    LeafVerificationTarget = _outcomes.LeafVerificationTarget
-
-    state = State(tmp_path / "state")
-    repo = tmp_path / "repo"
-    base_head = _init_git_repo(repo)
-    _register_project(state, repo)
-    run = engine.start_run(
-        state,
-        raw_config={
-            "schema_version": 1,
-            "project": "demo",
-            "workflow": "dev-loop",
-            "goal": "Verify R3 invariants",
-            "workspace_dir": str(repo),
-            "inputs": {"repo_view": {"commit": base_head}},
-        },
-        options=engine.StartOptions(auto_advance=False),
-    )
-    run_dir = _store.run_dir(state, run["run_id"])
-    ws_id = ws_identity.verify_workspace_identity(repo, None, check_git_root=True)
-    (repo / "anc.py").write_text("ANC = 1\n", encoding="utf-8")
-    subprocess.run(["git", "add", "anc.py"], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-qm", "ancestor commit"], cwd=repo, check=True)
-    anc_head = ws_identity.git_head(repo)
-    assert anc_head is not None
-    _, art_anc = ws_capture.capture_round_evidence(
-        run_dir,
-        repo,
-        ws_identity.CaptureRequest(
-            round_num=1, instance="root/ancestor", agent_run_id="1" * 32,
-            expected_identity=ws_id, baseline_head=base_head, round_start_head=base_head,
-            evidence_drop_dir=None,
-        ),
-    )
-    (repo / "dev.py").write_text("DEV = 2\n", encoding="utf-8")
-    subprocess.run(["git", "add", "dev.py"], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-qm", "direct dev commit"], cwd=repo, check=True)
-    dev_head = ws_identity.git_head(repo)
-    assert dev_head is not None
-    run["node_states"]["root/develop"]["workspace_receipt"] = {"round_end_head": dev_head}
-    review_leaf = next(item for item in run["leaves"] if item["path"] == "root/review")
-
-    # R3 #1: Neither empty workspace_artifacts nor ancestor-only artifacts may fall back to commit A / initial repo_view.
-    _, empty_view = _views.leaf_read_grants(run_dir, run, review_leaf, extra_grants=(None, []), verify=True)
-    assert empty_view is None
-    _, ancestor_only_view = _views.leaf_read_grants(run_dir, run, review_leaf, extra_grants=(None, [art_anc]), verify=True)
-    assert ancestor_only_view is None
-
-    # R3 #2: Missing verified_mcp or default repo_view_granted=None must block approval in both direct and dispatch paths.
-    assert _agent_receipts.requires_mcp_receipt(
-        {**run, "initial_context": {k: v for k, v in run["initial_context"].items() if k != "repo_view"}},
-        review_leaf,
-    ) is True
-    with pytest.raises(ValueError, match="without a verified task-mcp receipt"):
-        _agent_receipts.verify_workspace_artifact_reads(
-            None, None, role="reviewer", verdict="approve", require_repo_view=True, repo_view_granted=True,
-        )
-    with pytest.raises(ValueError, match="without an available read-only candidate repo/ snapshot"):
-        _agent_receipts.verify_workspace_artifact_reads(
-            {}, None, role="reviewer", verdict="approve", require_repo_view=True,
-        )
-    fake_result = {"summary": "Looks good", "verdict": "approve", "artifacts": {"response": "ok"}}
-    fake_observed = {
+    result = {"summary": "Looks good", "verdict": "approve", "artifacts": {"response": "ok"}}
+    observed = {
         "run": {
-            "status": "succeeded",
-            "input_digest": "a" * 64,
-            "result_sha256": "b" * 64,
+            "status": "succeeded", "input_digest": "a" * 64, "result_sha256": "b" * 64,
             "policy": {"mode": "task-mcp", "capabilities": {"workspace_read": {"effective": "repo-ro"}}},
         },
         "input": {"available": True, "digest": "a" * 64, "leaf_envelope": {"workspace_artifacts": []}},
         "prompt": {"available": True},
-        "result": {"available": True, "sha256": "b" * 64, "document": fake_result},
+        "result": {"available": True, "sha256": "b" * 64, "document": result},
     }
-    target = LeafVerificationTarget(
-        project_id="demo",
-        agent_run_id="2" * 32,
-        role="reviewer",
-        expected_input_digest="a" * 64,
+    target = _outcomes.LeafVerificationTarget(
+        project_id="demo", agent_run_id="2" * 32, role="reviewer", expected_input_digest="a" * 64,
         policy=RunVerificationPolicy(mode="task-mcp", has_leaf_timeout_cap=False, mcp_identity=None, require_repo_view=True),
     )
-    checked = _outcomes._verify_succeeded_with_mcp_reads(fake_observed, target, verified_mcp=None)
+    checked = _outcomes._verify_succeeded_with_mcp_reads(observed, target, verified_mcp=None)
     assert checked.needs_reconciliation is True
     assert "without a verified task-mcp receipt" in checked.summary
 
-    # R4 #1: Older sealed capture from the same direct producer (when workspace_artifact points to B and
-    # workspace_receipt is absent) must not satisfy candidate repo_view; missing state dicts also block transitive fallback.
-    _, art_dev_r1 = ws_capture.capture_round_evidence(
-        run_dir,
-        repo,
-        ws_identity.CaptureRequest(
-            round_num=1, instance="root/develop", agent_run_id="3" * 32,
-            expected_identity=ws_id, baseline_head=base_head, round_start_head=anc_head,
-            evidence_drop_dir=None,
-        ),
-    )
-    (repo / "dev2.py").write_text("DEV2 = 3\n", encoding="utf-8")
-    subprocess.run(["git", "add", "dev2.py"], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-qm", "direct dev commit r2"], cwd=repo, check=True)
-    dev2_head = ws_identity.git_head(repo)
-    assert dev2_head is not None
-    _, art_dev_r2 = ws_capture.capture_round_evidence(
-        run_dir,
-        repo,
-        ws_identity.CaptureRequest(
-            round_num=2, instance="root/develop", agent_run_id="4" * 32,
-            expected_identity=ws_id, baseline_head=base_head, round_start_head=dev_head,
-            evidence_drop_dir=None,
-        ),
-    )
-    run_art_only = {
-        **run,
-        "node_states": {
-            **run["node_states"],
-            "root/develop": {"status": "completed", "workspace_artifact": art_dev_r2},
-        },
-    }
-    _, stale_same_producer = _views.leaf_read_grants(
-        run_dir, run_art_only, review_leaf, extra_grants=(None, [art_dev_r1]), verify=True,
-    )
-    assert stale_same_producer is None
-    run_empty_dev_state = {**run, "node_states": {**run["node_states"], "root/develop": {"status": "pending"}}}
-    _, no_transitive_fallback = _views.leaf_read_grants(
-        run_dir, run_empty_dev_state, review_leaf, extra_grants=(None, [art_anc]), verify=True,
-    )
-    assert no_transitive_fallback is None
-    # R5 #1 + R6 #1 + R7 #1: Missing, empty, or head-only producer identity (without run/artifact ID) rejects older captures.
-    _, no_missing_identity_match = _views.leaf_read_grants(
-        run_dir, run_empty_dev_state, review_leaf, extra_grants=(None, [art_dev_r1]), verify=True,
-    )
-    assert no_missing_identity_match is None
-    for weak_field in (
-        {"workspace_receipt": {}},
-        {"workspace_artifact": {}},
-        {"workspace_receipt": {"round_end_head": dev_head}},
-    ):
-        run_weak = {**run, "node_states": {**run["node_states"], "root/develop": {"status": "pending", **weak_field}}}
-        _, no_weak_match = _views.leaf_read_grants(
-            run_dir, run_weak, review_leaf, extra_grants=(None, [art_dev_r1]), verify=True,
-        )
-        assert no_weak_match is None
 
-    # R4 #2: Required workspace-loop reviewer without readonly_safe must NOT fall back to initial repo_view A.
-    non_readonly_reviewer = {k: v for k, v in review_leaf.items() if k != "readonly_safe"}
-    _, non_ro_view = _views.leaf_read_grants(
-        run_dir, run, non_readonly_reviewer, extra_grants=(None, [art_dev_r2]), verify=True,
-    )
-    assert non_ro_view is None
+@pytest.fixture
+def published_snapshot(tmp_path: Path):
+    repo, run_dir = tmp_path / "repo", tmp_path / "run"
+    (run_dir / "artifacts").mkdir(parents=True)
+    head = init_git_repo(repo)
+    ref, err = ws_helper._freeze_workspace_repo_view(run_dir, repo, head)
+    assert err is None and ref is not None and ref["commit"] == head
+    commit_files(repo, "direct dev commit r2", {"dev2.py": "DEV2 = 3\n"})
+    dest = run_dir / "artifacts" / "workspace-repo" / head
+    assert dest.is_dir() and dest.with_suffix(".json").is_file()
+    assert ref["sha256"] == hashlib.sha256(dest.with_suffix(".json").read_bytes().removesuffix(b"\n")).hexdigest()
+    return run_dir, repo, dest, ref
 
-    # R3 #4 + #5 + R4 #4 + #8 + R5 #6: Published snapshot verification runs in child helper, survives transient failure & EIO,
-    # succeeds on cache hit even if live _precheck_repo_tree fails or <2s remain, refuses cleanup of published tree,
-    # rejects bookkeeping filenames, and stays immune to PYTHONOPTIMIZE=1 stripping asserts.
-    ref, err = ws_helper._freeze_workspace_repo_view(run_dir, repo, dev_head)
-    assert err is None and ref is not None
-    dest = run_dir / "artifacts" / "workspace-repo" / dev_head
-    meta_path = run_dir / "artifacts" / "workspace-repo" / f"{dev_head}.json"
-    assert dest.is_dir() and meta_path.is_file()
-    import time as _time
 
-    with monkeypatch.context() as mp:
-        mp.setattr(ws_helper, "_precheck_repo_tree", lambda *a, **k: "git ls-tree failed: broken")
-        ref_cached, err_cached = ws_helper._freeze_workspace_repo_view(run_dir, repo, dev_head)
-    assert err_cached is None and ref_cached == ref
-    # Deterministic <2s cache-hit test using fixed monotonic clock (immune to scheduling pauses).
-    with monkeypatch.context() as mp:
-        mp.setattr(ws_helper.time, "monotonic", lambda: 1000.0)
-        mp.setattr(ws_helper, "_run_bounded_repo_helper", lambda *a, **k: (True, f"HIT:{ref['sha256']}".encode(), False, ""))
-        ref_tight, err_tight = ws_helper._freeze_workspace_repo_view(run_dir, repo, dev_head, deadline=1001.0)
-    assert err_tight is None and ref_tight == ref
-    # R6 P1 #5: STOP arriving during timeout cleanup launch raises CaptureStoppedError.
-    stop_cleanup = {"stopped": False}
-    helper_calls = {"n": 0}
+@_LINUX_WORKSPACE
+def test_cached_snapshot_bypasses_live_precheck_and_materialization_margin(published_snapshot, monkeypatch) -> None:
+    run_dir, repo, dest, ref = published_snapshot
+    monkeypatch.setattr(ws_helper, "_precheck_repo_tree", lambda *a, **k: "git ls-tree failed: broken")
+    assert ws_helper._freeze_workspace_repo_view(run_dir, repo, dest.name) == (ref, None)
+    monkeypatch.setattr(ws_helper.time, "monotonic", lambda: 1000.0)
+    hit = (True, f"HIT:{ref['sha256']}".encode(), False, "")
+    monkeypatch.setattr(ws_helper, "_run_bounded_repo_helper", lambda *a, **k: hit)
+    assert ws_helper._freeze_workspace_repo_view(run_dir, repo, dest.name, deadline=1001.0) == (ref, None)
 
-    def _timeout_then_stop(*_a: Any, **_k: Any) -> tuple[bool, bytes, bool, str]:
-        helper_calls["n"] += 1
-        if helper_calls["n"] == 1:
-            return True, b"MISS", False, ""
-        if helper_calls["n"] == 2:
-            return False, b"", False, "repository snapshot timed out"
-        stop_cleanup["stopped"] = True
-        raise OSError("cleanup spawn failed")
 
-    with monkeypatch.context() as mp:
-        mp.setattr(ws_helper, "_precheck_repo_tree", lambda *a, **k: None)
-        mp.setattr(ws_helper, "_run_bounded_repo_helper", _timeout_then_stop)
-        with pytest.raises(ws_identity.CaptureStoppedError):
-            ws_helper._freeze_workspace_repo_view(
-                run_dir, repo, "a" * 40, stop_requested=lambda: stop_cleanup["stopped"],
-            )
-    # R5 #4: STOP wins even when commit is None.
-    with pytest.raises(ws_identity.CaptureStoppedError):
-        ws_helper._freeze_workspace_repo_view(run_dir, repo, None, stop_requested=lambda: True)
-    # R5 P2 #4: Cleanup rejects non-commit bookkeeping files (.lock, <commit>.json).
-    with pytest.raises(ValueError, match="non-commit"):
-        ws_helper._remove_uncommitted_repo_dir(dest.parent, dest.parent / ".lock")
-    with pytest.raises(ValueError, match="non-commit"):
-        ws_helper._remove_uncommitted_repo_dir(dest.parent, meta_path)
+@_LINUX_WORKSPACE
+def test_snapshot_cleanup_refuses_bookkeeping_and_published_tree(published_snapshot) -> None:
+    _, _, dest, _ = published_snapshot
+    meta = dest.with_suffix(".json")
+    for path in (dest.parent / ".lock", meta):
+        with pytest.raises(ValueError, match="non-commit"):
+            ws_helper._remove_uncommitted_repo_dir(dest.parent, path)
     with pytest.raises(OSError, match="Refusing to delete published repository snapshot"):
         ws_helper._remove_uncommitted_repo_dir(dest.parent, dest)
-    assert dest.is_dir() and meta_path.is_file()
-    # R5 P2 #2: POSIX FIFO at metadata path fails immediately via O_NONBLOCK without hanging.
-    if os.name == "posix":
-        fifo_commit = "b" * 40
-        fifo_meta = run_dir / "artifacts" / "workspace-repo" / f"{fifo_commit}.json"
-        os.mkfifo(fifo_meta)
-        try:
-            ref_fifo, err_fifo = ws_helper._freeze_workspace_repo_view(run_dir, repo, fifo_commit)
-            assert ref_fifo is None and err_fifo is not None and "non-regular" in err_fifo.lower()
-        finally:
-            fifo_meta.unlink(missing_ok=True)
-    with monkeypatch.context() as mp:
-        mp.setattr(
-            ws_helper,
-            "_run_bounded_repo_helper",
-            lambda *a, **k: (False, b"", False, "repository snapshot timed out"),
-        )
-        ref_fail, err_fail = ws_helper._freeze_workspace_repo_view(run_dir, repo, dev_head)
-    assert ref_fail is None and err_fail == "repository snapshot timed out"
-    assert dest.is_dir() and meta_path.is_file()
-    # P2 #2: Cache-hit helper launch OSError returns snapshot skip instead of raising.
-    with monkeypatch.context() as mp:
-        mp.setattr(ws_helper, "_run_bounded_repo_helper", lambda *a, **k: (_ for _ in ()).throw(OSError("spawn fail")))
-        ref_err, err_msg = ws_helper._freeze_workspace_repo_view(run_dir, repo, dev_head)
-    assert ref_err is None and err_msg == "spawn fail"
-    # R4 #8: PYTHONOPTIMIZE=1 must not disable commit/root identity check on cached metadata.
-    bogus_commit = "c" * 40
-    bogus_meta = run_dir / "artifacts" / "workspace-repo" / f"{bogus_commit}.json"
-    bogus_meta.write_bytes(meta_path.read_bytes())
-    with monkeypatch.context() as mp:
-        mp.setenv("PYTHONOPTIMIZE", "1")
-        mp.setattr(ws_helper, "_precheck_repo_tree", lambda *a, **k: None)
-        ref_opt, err_opt = ws_helper._freeze_workspace_repo_view(run_dir, repo, bogus_commit)
-    assert ref_opt is None and err_opt is not None and "mismatch" in err_opt.lower()
-    # R4 #4 (EIO lstat): non-ENOENT lstat error on published metadata raises without deleting tree.
-    if os.name == "posix":
-        import errno as _errno
+    assert dest.is_dir() and meta.is_file()
 
-        real_lstat = os.lstat
 
-        def _eio_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
-            if path == f"{dev_head}.json":
-                raise OSError(_errno.EIO, "simulated I/O error")
-            return real_lstat(path, *args, **kwargs)
+@_LINUX_WORKSPACE
+@pytest.mark.parametrize("reason", ["repository snapshot timed out", "spawn fail"])
+def test_cached_snapshot_helper_failure_preserves_tree(published_snapshot, monkeypatch, reason) -> None:
+    run_dir, repo, dest, _ = published_snapshot
 
-        with monkeypatch.context() as mp:
-            mp.setattr(os, "lstat", _eio_lstat)
-            with pytest.raises(OSError) as exc_info:
-                ws_repository._freeze_repo_view_posix(run_dir, repo, dev_head)
-            assert exc_info.value.errno == _errno.EIO
-        assert dest.is_dir() and meta_path.is_file()
+    def fail(*args, **kwargs):
+        if reason == "spawn fail":
+            raise OSError(reason)
+        return False, b"", False, reason
 
-    # R3 #8 + R4 #7: Fd-pinned subprocess orphan cleanup removes symlinks without escaping cache AND rejects symlinked artifacts.
+    monkeypatch.setattr(ws_helper, "_run_bounded_repo_helper", fail)
+    assert ws_helper._freeze_workspace_repo_view(run_dir, repo, dest.name) == (None, reason)
+    assert dest.is_dir() and dest.with_suffix(".json").is_file()
+
+
+@_LINUX_WORKSPACE
+@pytest.mark.parametrize(("case", "commit", "reason"), [
+    ("fifo", "b" * 40, "non-regular"),
+    ("copied metadata", "c" * 40, "mismatch"),
+])
+def test_cached_snapshot_rejects_invalid_metadata(published_snapshot, monkeypatch, case, commit, reason) -> None:
+    run_dir, repo, dest, _ = published_snapshot
+    meta = dest.parent / f"{commit}.json"
+    if case == "fifo":
+        os.mkfifo(meta)
+    else:
+        meta.write_bytes(dest.with_suffix(".json").read_bytes())
+        monkeypatch.setenv("PYTHONOPTIMIZE", "1")
+        monkeypatch.setattr(ws_helper, "_precheck_repo_tree", lambda *a, **k: None)
+    try:
+        ref, err = ws_helper._freeze_workspace_repo_view(run_dir, repo, commit)
+        assert ref is None and err is not None and reason in err.lower()
+    finally:
+        meta.unlink(missing_ok=True)
+
+
+@_LINUX_WORKSPACE
+def test_published_snapshot_survives_metadata_io_error(published_snapshot, monkeypatch) -> None:
+    run_dir, repo, dest, _ = published_snapshot
+    meta = dest.with_suffix(".json")
+    real_lstat = os.lstat
+
+    def eio_lstat(path, *args, **kwargs):
+        if path == meta.name:
+            raise OSError(errno.EIO, "simulated I/O error")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", eio_lstat)
+    with pytest.raises(OSError) as exc_info:
+        ws_repository._freeze_repo_view_posix(run_dir, repo, dest.name)
+    assert exc_info.value.errno == errno.EIO
+    assert dest.is_dir() and meta.is_file()
+
+
+@_LINUX_WORKSPACE
+def test_orphan_cleanup_unlinks_nested_symlink_without_following_it(tmp_path: Path) -> None:
     outside = tmp_path / "outside_target"
     outside.mkdir()
     victim = outside / "keep.txt"
     victim.write_text("DO_NOT_DELETE", encoding="utf-8")
-    orphan = run_dir / "artifacts" / "workspace-repo" / ("d" * 40)
+    orphan = tmp_path / "run" / "artifacts" / "workspace-repo" / ("d" * 40)
     orphan.mkdir(parents=True)
     (orphan / "link_to_outside").symlink_to(outside)
     (orphan / "inner.txt").write_text("delete me", encoding="utf-8")
     ws_helper._remove_uncommitted_repo_dir(orphan.parent, orphan)
     assert not orphan.exists()
     assert victim.read_text(encoding="utf-8") == "DO_NOT_DELETE"
-    fake_run = tmp_path / "fake_run"
-    fake_run.mkdir()
-    fake_outside = tmp_path / "fake_outside"
-    (fake_outside / "workspace-repo" / ("1" * 40)).mkdir(parents=True)
-    (fake_outside / "workspace-repo" / ("1" * 40) / "safe.txt").write_text("KEEP", encoding="utf-8")
-    (fake_run / "artifacts").symlink_to(fake_outside)
+
+
+@_LINUX_WORKSPACE
+@pytest.mark.parametrize(("link", "commit", "name", "contents"), [
+    ("artifacts", "1" * 40, "safe.txt", "KEEP"),
+    ("run", "2" * 40, "safe2.txt", "KEEP2"),
+])
+def test_orphan_cleanup_rejects_symlinked_parent(tmp_path, link, commit, name, contents) -> None:
+    run, outside = tmp_path / "run", tmp_path / "outside"
+    parent = run if link == "run" else run / "artifacts"
+    parent.parent.mkdir(parents=True, exist_ok=True)
+    parent.symlink_to(outside)
+    dest = run / "artifacts" / "workspace-repo" / commit
+    victim = outside / dest.relative_to(parent) / name
+    victim.parent.mkdir(parents=True)
+    victim.write_text(contents, encoding="utf-8")
     with pytest.raises(OSError):
-        ws_helper._remove_uncommitted_repo_dir(
-            fake_run / "artifacts" / "workspace-repo",
-            fake_run / "artifacts" / "workspace-repo" / ("1" * 40),
+        ws_helper._remove_uncommitted_repo_dir(dest.parent, dest)
+    assert victim.read_text(encoding="utf-8") == contents
+
+
+@_LINUX_WORKSPACE
+@pytest.mark.parametrize(("commit", "fail_at"), [
+    pytest.param(None, 0, id="missing-commit"),
+    pytest.param("e" * 40, 1, id="disk-full"),
+    pytest.param("a" * 40, 3, id="timeout-cleanup"),
+])
+def test_stop_interrupts_missing_commit_or_helper_error(tmp_path, monkeypatch, commit, fail_at) -> None:
+    calls = 0
+
+    def fail_during_stop(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == fail_at:
+            raise OSError("cleanup spawn failed" if calls == 3 else "disk full")
+        if calls == 1:
+            return True, b"MISS", False, ""
+        return False, b"", False, "repository snapshot timed out"
+
+    monkeypatch.setattr(ws_helper, "_precheck_repo_tree", lambda *a, **k: None)
+    monkeypatch.setattr(ws_helper, "_run_bounded_repo_helper", fail_during_stop)
+    with pytest.raises(ws_identity.CaptureStoppedError):
+        ws_helper._freeze_workspace_repo_view(
+            tmp_path / "run", tmp_path / "repo", commit, stop_requested=lambda: calls == fail_at,
         )
-    assert (fake_outside / "workspace-repo" / ("1" * 40) / "safe.txt").read_text(encoding="utf-8") == "KEEP"
-    # R5 #5: Symlinked run_dir also fails closed via pinned_directory.
-    sym_run = tmp_path / "sym_run"
-    real_other = tmp_path / "real_other"
-    (real_other / "artifacts" / "workspace-repo" / ("2" * 40)).mkdir(parents=True)
-    (real_other / "artifacts" / "workspace-repo" / ("2" * 40) / "safe2.txt").write_text("KEEP2", encoding="utf-8")
-    sym_run.symlink_to(real_other)
-    with pytest.raises(OSError):
-        ws_helper._remove_uncommitted_repo_dir(
-            sym_run / "artifacts" / "workspace-repo",
-            sym_run / "artifacts" / "workspace-repo" / ("2" * 40),
-        )
-    assert (real_other / "artifacts" / "workspace-repo" / ("2" * 40) / "safe2.txt").read_text(encoding="utf-8") == "KEEP2"
+    assert calls == fail_at
 
-    # R3 #7 + R4 #6: STOP during OSError (even before dest exists) and STOP during helper success both raise CaptureStoppedError.
-    unpub_commit = "e" * 40
-    stop_flag = {"stopped": False}
 
-    def _boom_helper(*_a: Any, **_k: Any) -> tuple[bool, bytes, bool, str]:
-        stop_flag["stopped"] = True
-        raise OSError("disk full")
+@_LINUX_WORKSPACE
+def test_stop_while_polling_successful_repo_helper() -> None:
+    polls = 0
 
-    with monkeypatch.context() as mp:
-        mp.setattr(ws_helper, "_precheck_repo_tree", lambda *a, **k: None)
-        mp.setattr(ws_helper, "_run_bounded_repo_helper", _boom_helper)
-        with pytest.raises(ws_identity.CaptureStoppedError):
-            ws_helper._freeze_workspace_repo_view(
-                run_dir, repo, unpub_commit, stop_requested=lambda: stop_flag["stopped"],
-            )
-    stop_after_poll = {"calls": 0}
-
-    def _stop_late() -> bool:
-        stop_after_poll["calls"] += 1
-        return stop_after_poll["calls"] >= 4
+    def stop_late() -> bool:
+        nonlocal polls
+        polls += 1
+        return polls >= 4
 
     with pytest.raises(ws_identity.CaptureStoppedError):
         ws_helper._run_bounded_repo_helper(
             "import sys, time; time.sleep(0.08); sys.stdout.write('ok')",
-            [],
-            max_out_bytes=128,
-            deadline=None,
-            stop_requested=_stop_late,
+            [], max_out_bytes=128, deadline=None, stop_requested=stop_late,
         )
 
-    # R3 #6 + R4 #5: Inherited stdout pipe held open returns promptly with ZERO lingering threads.
-    import threading as _threading
 
-    pid_file = tmp_path / "holder.pid"
-    holder_snippet = (
-        "import os, subprocess, sys; "
-        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'], "
-        "stdout=sys.stdout, stderr=subprocess.DEVNULL, start_new_session=True); "
-        f"open({str(pid_file)!r}, 'w').write(str(p.pid))"
+@_LINUX_WORKSPACE
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+def test_inherited_stdout_releases_reader_threads(tmp_path, monkeypatch, platform) -> None:
+    pid_file, release = tmp_path / "holder.pid", tmp_path / "release"
+    child = (
+        "import os, sys, time\n"
+        "dead = time.monotonic() + 15\n"
+        "while time.monotonic() < dead and not os.path.exists(sys.argv[1]):\n"
+        "    time.sleep(0.02)\n"
     )
-    threads_before = _threading.active_count()
-    t0 = _time.monotonic()
+    snippet = (
+        "import subprocess, sys; "
+        "p = subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]], "
+        "stdout=sys.stdout, stderr=subprocess.DEVNULL, start_new_session=True); "
+        "open(sys.argv[3], 'w').write(str(p.pid))"
+    )
+    threads_before = threading.active_count()
+    started = time.monotonic()
     try:
         with monkeypatch.context() as mp:
+            mp.setattr(sys, "platform", platform)
             mp.setattr(ws_identity, "_READER_JOIN_TIMEOUT", 0.2)
             ok, _, _, msg = ws_helper._run_bounded_repo_helper(
-                holder_snippet, [], max_out_bytes=1024, deadline=None, stop_requested=None,
+                snippet, [child, str(release), str(pid_file)], max_out_bytes=1024, deadline=None, stop_requested=None,
             )
-        elapsed = _time.monotonic() - t0
-        if sys.platform == "linux":
-            # Linux subreaper deterministically reaps the setsid pipe holder so EOF arrives cleanly.
+        assert time.monotonic() - started < 3.0
+        assert threading.active_count() <= threads_before
+        assert pid_file.is_file()
+        if platform == "linux":
             assert ok is True and msg == ""
-            assert pid_file.exists()
-            holder_pid = int(pid_file.read_text().strip())
             with pytest.raises(ProcessLookupError):
-                os.kill(holder_pid, 0)
+                os.kill(int(pid_file.read_text()), 0)
         else:
             assert ok is False and "reader timed out" in msg
-        assert elapsed < 3.0
-        assert _threading.active_count() <= threads_before
-        # Also verify the non-subreaper POSIX drain path times out cleanly with zero lingering threads,
-        # releasing the fixture child via a sentinel file rather than numeric SIGKILL on a staleable PID.
-        release_file = tmp_path / "holder_ns.release"
-        holder_ns_child = (
-            "import os, sys, time\n"
-            "dead = time.monotonic() + 15\n"
-            "while time.monotonic() < dead and not os.path.exists(sys.argv[1]):\n"
-            "    time.sleep(0.02)\n"
-        )
-        holder_ns_snippet = (
-            "import subprocess, sys; "
-            "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]], "
-            "stdout=sys.stdout, stderr=subprocess.DEVNULL, start_new_session=True)"
-        )
-        t1 = _time.monotonic()
-        try:
-            with monkeypatch.context() as mp:
-                mp.setattr(sys, "platform", "darwin")
-                mp.setattr(ws_identity, "_READER_JOIN_TIMEOUT", 0.2)
-                ok_ns, _, _, msg_ns = ws_helper._run_bounded_repo_helper(
-                    holder_ns_snippet,
-                    [holder_ns_child, str(release_file)],
-                    max_out_bytes=1024,
-                    deadline=None,
-                    stop_requested=None,
-                )
-            assert ok_ns is False and "reader timed out" in msg_ns
-            assert (_time.monotonic() - t1) < 3.0
-            assert _threading.active_count() <= threads_before
-        finally:
-            release_file.write_text("stop", encoding="utf-8")
-        # On Linux, stdout overflow stops a still-live subreaper cleanly via kill_proc (never raw SIGKILL on wrapper),
-        # reporting truncation/limit failure rather than unconfirmed subtree cleanup.
-        ok_ov, _, trunc_ov, msg_ov = ws_helper._run_bounded_repo_helper(
-            "import sys, time; sys.stdout.write('X' * 4096); sys.stdout.flush(); time.sleep(5)",
-            [],
-            max_out_bytes=64,
-            deadline=None,
-            stop_requested=None,
-        )
-        assert ok_ov is False and trunc_ov is True and "exceeds 2 MiB limit" in msg_ov and "unconfirmed" not in msg_ov
     finally:
-        if pid_file.exists():
-            from contextlib import suppress
+        # Release any remaining process without sending a signal to a potentially recycled PID.
+        release.write_text("stop", encoding="utf-8")
 
-            with suppress(OSError):
-                os.kill(int(pid_file.read_text().strip()), 9)
+
+@_LINUX_WORKSPACE
+def test_stdout_overflow_confirms_live_subreaper_cleanup() -> None:
+    ok, _, truncated, msg = ws_helper._run_bounded_repo_helper(
+        "import sys, time; sys.stdout.write('X' * 4096); sys.stdout.flush(); time.sleep(5)",
+        [], max_out_bytes=64, deadline=None, stop_requested=None,
+    )
+    assert ok is False and truncated is True and "exceeds 2 MiB limit" in msg and "unconfirmed" not in msg
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity workspace-task-mcp and sealed artifacts require Linux")
@@ -1816,7 +1712,7 @@ def test_stage2_workspace_retry_failed_preserves_wip_and_completed_writer(tmp_pa
     # Case A: Stage-2 workspace writer times out leaving uncommitted WIP; retry preserves WIP & injects [Retry Context].
     state_a = State(tmp_path / "home-a")
     repo_a = tmp_path / "repo-a"
-    _init_git_repo(repo_a)
+    init_git_repo(repo_a)
     projects.create(state_a, "retry-a", repo_a)
     calls_a: dict[str, int] = {}
     seen_retry_task: list[str] = []
@@ -1868,7 +1764,7 @@ def test_stage2_workspace_retry_failed_preserves_wip_and_completed_writer(tmp_pa
     # Swapping workspace directory before retry must fail closed without mutating run state.
     backup_a = tmp_path / "repo-a-moved"
     repo_a.rename(backup_a)
-    _init_git_repo(repo_a)
+    init_git_repo(repo_a)
     with pytest.raises(ValueError, match="identity"):
         engine.retry_failed_run(state_a, failed_a["run_id"], leaf_runner=writer_timeout_once)
     shutil.rmtree(repo_a)
@@ -1898,7 +1794,7 @@ def test_stage2_workspace_retry_failed_preserves_wip_and_completed_writer(tmp_pa
     # Case B: Writer succeeds cleanly; reviewer times out; retry skips writer and verifies sealed capture & repo/ view.
     state_b = State(tmp_path / "home-b")
     repo_b = tmp_path / "repo-b"
-    _init_git_repo(repo_b)
+    init_git_repo(repo_b)
     projects.create(state_b, "retry-b", repo_b)
     calls_b: dict[str, int] = {}
 
@@ -1907,9 +1803,7 @@ def test_stage2_workspace_retry_failed_preserves_wip_and_completed_writer(tmp_pa
         calls_b[path] = calls_b.get(path, 0) + 1
         if path == "root/develop":
             ws = attempt["workspace_dir"]
-            (ws / "clean_fix.py").write_text("OK = True\n", encoding="utf-8")
-            subprocess.run(["git", "add", "clean_fix.py"], cwd=ws, check=True)
-            subprocess.run(["git", "commit", "-qm", "clean fix"], cwd=ws, check=True)
+            commit_files(ws, "clean fix", {"clean_fix.py": "OK = True\n"})
             return {"status": "succeeded", "result": {"summary": "Committed clean fix"}}
         if calls_b[path] == 1:
             return {"status": "timed_out", "error": "Reviewer idle timeout", "timeout_reason": "inactivity"}
@@ -2033,7 +1927,7 @@ def test_capture_round_evidence_full_8mib_budget_with_max_repo_skip_reason(
 ) -> None:
     # Self-Audit P1-3: Freezing repo_view before reserving header bytes prevents 8 MiB overflow when skipped reason is near 256 chars.
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_git_repo(repo)
     run_dir = tmp_path / "run"
     (run_dir / "artifacts").mkdir(parents=True)
     drop_dir, drop_ident = ws_drops.create_round_evidence_dir(run_dir, 1, "a" * 32)
@@ -2145,7 +2039,7 @@ def test_r14_default_optimization_loop_native_dispatch_and_r13_envelope_and_inte
     # 1. Codex R14 P1 #1: Default training-optimization-loop (wall=28800, leaf=7200 defaulted) dispatches natively.
     state_opt = State(tmp_path / "home-opt")
     repo_opt = tmp_path / "repo-opt"
-    opt_head = _init_git_repo(repo_opt)
+    opt_head = init_git_repo(repo_opt)
     projects.create(state_opt, "opt-demo", repo_opt)
 
     def stub_agy_cmd(self, request):
@@ -2259,7 +2153,7 @@ def test_r14_default_optimization_loop_native_dispatch_and_r13_envelope_and_inte
     # 2. Codex R14 P1 #2 + R15 P2 #3: Authentic on-disk envelope-free (pre-R13) and envelope-present (R13) writers pass replay.
     state_env = State(tmp_path / "home-env")
     repo_env = tmp_path / "repo-env"
-    _init_git_repo(repo_env)
+    init_git_repo(repo_env)
     projects.create(state_env, "env-demo", repo_env)
     seen_input_dirs: list[Path] = []
 
@@ -2339,9 +2233,7 @@ def test_r14_default_optimization_loop_native_dispatch_and_r13_envelope_and_inte
             engine.retry_failed_run(state_env, failed_env["run_id"], leaf_runner=fail_dev_once)
 
     # Another writer commits while lock is released before ordinary advance resumes the pending writer.
-    (repo_env / "external_commit.txt").write_text("changed\n", encoding="utf-8")
-    subprocess.run(["git", "add", "external_commit.txt"], cwd=repo_env, check=True)
-    subprocess.run(["git", "commit", "-qm", "external commit after interrupted retry"], cwd=repo_env, check=True)
+    commit_files(repo_env, "external commit after interrupted retry", {"external_commit.txt": "changed\n"})
     new_head = ws_identity.git_head(repo_env)
     assert new_head is not None
 
@@ -2364,7 +2256,7 @@ def test_capture_round_evidence_256kib_high_escape_git_log_and_status_roundtrip(
 ) -> None:
     """High-escape git log subjects (6x JSON expansion) and git status lines stay <= 256 KiB and round-trip on read & retry."""
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_git_repo(repo)
     baseline_head = ws_identity.git_head(repo)
     assert baseline_head is not None
 
@@ -2392,17 +2284,15 @@ def test_capture_round_evidence_256kib_high_escape_git_log_and_status_roundtrip(
     ws_root = run_dir / "artifacts" / "workspace"
     sidecar_path = ws_root / f"ws-{run_id}.receipt.json"
     assert sidecar_path.stat().st_size <= ws_report._MAX_RECEIPT_SIDECAR_BYTES
-    receipt_fields = {k: v for k, v in receipt.items() if k not in ws_report._SELF_REF_RECEIPT_KEYS}
-    assert len(ws_report._format_capture_header(req, receipt_fields).encode("utf-8")) <= ws_report._MAX_RECEIPT_SIDECAR_BYTES
+    receipt_fields = {k: v for k, v in receipt.items() if k not in {"artifact_uri", "artifact_sha256", "artifact_size"}}
     assert receipt["round_commits"] and "...[truncated]" in receipt["round_commits"][0]
     assert receipt["commits_since_baseline"] and "...[truncated]" in receipt["commits_since_baseline"][0]
 
-    import hashlib
-
-    from ergora.storage.assets import canonical_json_bytes
-
     markdown = (ws_root / artifact["handle"]["locator"]).read_bytes()
-    assert hashlib.sha256(canonical_json_bytes(receipt_fields)).hexdigest().encode() in markdown.split(b"\n", 1)[0]
+    header, end, _ = markdown.partition(b"\n```\n")
+    assert end and len(header + end) <= 256 * 1024
+    encoded = json.dumps(receipt_fields, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    assert hashlib.sha256(encoded).hexdigest().encode() in header.split(b"\n", 1)[0]
     assert b'"commits_since_baseline"' not in markdown
     loaded_receipt, loaded_artifact = ws_seal.load_verified_round_capture(
         run_dir,
@@ -2527,12 +2417,15 @@ def test_capture_round_evidence_256kib_high_escape_git_log_and_status_roundtrip(
         "git_status_ok": True,
         "pad": "",
     }
-    base_header_len = len(ws_report._format_capture_header(req_sidecar, base_sidecar_receipt).encode("utf-8"))
-    pad_len = ws_report._MAX_RECEIPT_SIDECAR_BYTES - base_header_len - 16
+    limit = 256 * 1024
+    pad_len = limit - len(json.dumps(base_sidecar_receipt, separators=(",", ":")).encode()) - 1
     edge_receipt = {**base_sidecar_receipt, "pad": "p" * pad_len}
     edge_md = ws_report._format_capture_header(req_sidecar, edge_receipt) + "\n"
-    assert len(edge_md.encode("utf-8")) <= ws_report._MAX_RECEIPT_SIDECAR_BYTES
-    assert ws_report._sidecar_size_upper_bound(req_sidecar, edge_receipt, raw_size=len(edge_md.encode("utf-8"))) > ws_report._MAX_RECEIPT_SIDECAR_BYTES
+    assert len(edge_md.encode()) <= limit
+    # Even the smallest JSON envelope overflows, before adding the artifact handle.
+    minimum = len(json.dumps({"receipt": edge_receipt}, separators=(",", ":")).encode())
+    assert minimum > limit
+    assert ws_report._sidecar_size_upper_bound(req_sidecar, edge_receipt, raw_size=len(edge_md.encode())) >= minimum
     with pytest.raises(ValueError, match="sidecar exceeds maximum byte limit"):
         ws_seal._register_workspace_capture(run_dir, req_sidecar, edge_md, edge_receipt)
     assert not (ws_root / f"ws-{run_id_sidecar}.md").exists()
@@ -2542,7 +2435,7 @@ def test_capture_round_evidence_256kib_high_escape_git_log_and_status_roundtrip(
 def test_capture_request_rejects_multiline_and_control_char_instance(tmp_path: Path) -> None:
     """Multiline or control-character request.instance must fail closed before formatting or sealing."""
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_git_repo(repo)
     head = ws_identity.git_head(repo)
     run_dir = tmp_path / "run"
     (run_dir / "artifacts").mkdir(parents=True)
@@ -2582,14 +2475,12 @@ def test_capture_round_evidence_8mib_multibyte_utf8_two_sided_boundary(
     from ergora.storage.artifacts import LocalReadOnlyArtifactStore
 
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_git_repo(repo)
     baseline_head = ws_identity.git_head(repo)
     assert baseline_head is not None
 
     # Multibyte UTF-8 (3-byte CJK + 4-byte emoji) plus escaped punctuation in diff and dropped logs.
-    (repo / "utf8_payload.txt").write_text(('测试🚀\\"\\\\\x01' * 120 + "\n") * 40, encoding="utf-8")
-    subprocess.run(["git", "add", "utf8_payload.txt"], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-qm", "add multibyte utf8 payload"], cwd=repo, check=True)
+    commit_files(repo, "add multibyte utf8 payload", {"utf8_payload.txt": ('测试🚀\\"\\\\\x01' * 120 + "\n") * 40})
 
     run_dir = tmp_path / "run"
     (run_dir / "artifacts").mkdir(parents=True)
@@ -2662,7 +2553,7 @@ def test_capture_round_evidence_8mib_multibyte_utf8_two_sided_boundary(
     assert ws_capture.capture_round_evidence(run_dir, repo, req) == (receipt, artifact)
 
     # Exact 8_388_608 B passes two-sided producer + reader; 8_388_609 B fails closed before sealing any file.
-    base_receipt = {k: v for k, v in receipt.items() if k not in ws_report._SELF_REF_RECEIPT_KEYS}
+    base_receipt = {k: v for k, v in receipt.items() if k not in {"artifact_uri", "artifact_sha256", "artifact_size"}}
     exact_id = "9" * 32
     exact_req = ws_identity.CaptureRequest(
         round_num=1,
@@ -2723,7 +2614,7 @@ def test_portable_workspace_receipt_sizing_and_prewrite_guards(tmp_path: Path) -
     assert len(bounded_status) == 65 and "1 more entries omitted" in bounded_status[-1]
     clipped_stat = ws_report._truncate_json_str("x" * 10_000, ws_report._MAX_RECEIPT_STAT_JSON_BYTES)
     assert "...[truncated]" in clipped_stat
-    assert ws_report._json_str_bytes(clipped_stat) <= ws_report._MAX_RECEIPT_STAT_JSON_BYTES
+    assert len(json.dumps(clipped_stat, ensure_ascii=False).encode()) <= 8192
 
     # P2 #1: Injective non-UTF-8 POSIX byte escaping produces distinct labels even against literal ASCII collisions.
     lbl_ff = ws_drops._sanitize_drop_rel("raw-\udcff.log")
@@ -2803,654 +2694,421 @@ def test_portable_workspace_receipt_sizing_and_prewrite_guards(tmp_path: Path) -
     assert not (ws_root / f"ws-{'b' * 32}.md").exists()
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Sealed read-only artifacts, block tables, and workspace-task-mcp require Linux")
-def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_deps(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Regression coverage for P0 #1-#2 and P1 #1, #4-#6 (type-sensitive sidecar, unborn start HEAD, rollback, timeout & retry graph)."""
-    import hashlib
-
-    from ergora.autopilot import _scheduler, _store
-
-    # --- P0 #1: Sidecar bool/int tampering (included: 1 vs sealed included: true) must fail verification ---
-    repo = tmp_path / "repo-p0"
-    _init_git_repo(repo)
-    head = ws_identity.git_head(repo)
-    assert head is not None
-    run_dir = tmp_path / "run-p0"
+@pytest.fixture
+def workspace_sidecar(tmp_path: Path):
+    repo, run_dir = tmp_path / "repo", tmp_path / "run"
+    head = init_git_repo(repo)
+    assert ws_identity.git_head(repo) == head
     (run_dir / "artifacts").mkdir(parents=True)
     run_id = "d" * 32
-    drop_dir, drop_ident = ws_drops.create_round_evidence_dir(run_dir, 1, run_id)
-    (drop_dir / "empty.log").write_bytes(b"")
-    if os.name == "posix":
-        with open(os.fsencode(drop_dir) + b"/raw-\xff.log", "wb") as f:
-            f.write(b"a\n")
-        with open(os.fsencode(drop_dir) + b"/raw-?.log", "wb") as f:
-            f.write(b"b\n")
-    req = ws_identity.CaptureRequest(
-        round_num=1,
-        instance="root/develop",
-        agent_run_id=run_id,
-        baseline_head=head,
-        round_start_head=head,
-        evidence_drop_dir=drop_dir,
-        expected_identity=ws_identity.workspace_identity(repo),
-        expected_drop_identity=drop_ident,
+    drop, drop_identity = ws_drops.create_round_evidence_dir(run_dir, 1, run_id)
+    (drop / "empty.log").write_bytes(b"")
+    for name, content in ((b"raw-\xff.log", b"a\n"), (b"raw-?.log", b"b\n")):
+        (drop / os.fsdecode(name)).write_bytes(content)
+    request = ws_identity.CaptureRequest(
+        "root/develop", run_id, 1, head, head, drop,
+        expected_identity=ws_identity.workspace_identity(repo), expected_drop_identity=drop_identity,
     )
-    receipt, _ = ws_capture.capture_round_evidence(run_dir, repo, req)
+    receipt, _ = ws_capture.capture_round_evidence(run_dir, repo, request)
     paths = [item["path"] for item in receipt["captured_evidence_files"]]
-    assert len(paths) == len(set(paths))  # P2 #1: distinct labels for raw-\xff.log vs raw-?.log
+    assert len(paths) == len(set(paths)) == 3
+    path = run_dir / "artifacts" / "workspace" / f"ws-{run_id}.receipt.json"
+    return run_dir, run_id, path, json.loads(path.read_bytes())
 
-    sidecar_path = run_dir / "artifacts" / "workspace" / f"ws-{run_id}.receipt.json"
-    tampered = json.loads(sidecar_path.read_text(encoding="utf-8"))
-    for entry in tampered["receipt"]["captured_evidence_files"]:
-        if entry["path"] == "empty.log":
-            assert entry["included"] is True
-            entry["included"] = 1
-    sidecar_path.chmod(0o600)
-    sidecar_path.write_text(json.dumps(tampered), encoding="utf-8")
-    sidecar_path.chmod(0o400)
-    with pytest.raises(ValueError, match="disagrees with the sealed artifact receipt"):
-        ws_seal.load_verified_round_capture(
-            run_dir, instance="root/develop", agent_run_id=run_id, expected_round=1,
-        )
 
-    # --- P0 #2: Unborn reservation expected_start_head=None must reject non-null round_start_head ---
-    # Restore valid sidecar first, then verify expected_start_head=None rejects a capture whose round_start_head == head.
-    sidecar_path.chmod(0o600)
-    for entry in tampered["receipt"]["captured_evidence_files"]:
-        if entry["path"] == "empty.log":
-            entry["included"] = True
-    sidecar_path.write_text(json.dumps(tampered), encoding="utf-8")
-    sidecar_path.chmod(0o400)
+def _write_sidecar(path, document):
+    path.chmod(0o600)
+    path.write_text(json.dumps(document), encoding="utf-8")
+    path.chmod(0o400)
+
+
+@_LINUX_WORKSPACE
+@pytest.mark.parametrize(("field", "reason"), [
+    ("included", "disagrees with the sealed artifact receipt"),
+    ("round", "handle differs from its verified metadata"),
+])
+def test_workspace_sidecar_distinguishes_booleans_from_integers(workspace_sidecar, field, reason) -> None:
+    run_dir, run_id, path, doc = workspace_sidecar
+    if field == "included":
+        files = doc["receipt"]["captured_evidence_files"]
+        empty = next(item for item in files if item["path"] == "empty.log")
+        assert empty["included"] is True
+        empty["included"] = 1
+    else:
+        doc["artifact"]["handle"]["provenance"]["round"] = True
+    _write_sidecar(path, doc)
+    with pytest.raises(ValueError, match=reason):
+        ws_seal.load_verified_round_capture(run_dir, instance="root/develop", agent_run_id=run_id, expected_round=1)
+
+
+@_LINUX_WORKSPACE
+@pytest.mark.parametrize(("remove_head", "reservation"), [
+    (False, {"expected_start_head": None}),
+    (True, {"expected_start_head": None}),
+    (True, {}),
+])
+def test_workspace_sidecar_requires_explicit_matching_start_head(workspace_sidecar, remove_head, reservation) -> None:
+    run_dir, run_id, path, doc = workspace_sidecar
+    assert doc["receipt"]["round_start_head"] is not None
+    if remove_head:
+        del doc["receipt"]["round_start_head"]
+    _write_sidecar(path, doc)
     with pytest.raises(ValueError, match="differs from its reserved attempt"):
         ws_seal.load_verified_round_capture(
-            run_dir,
-            instance="root/develop",
-            agent_run_id=run_id,
-            expected_round=1,
-            expected_start_head=None,
+            run_dir, instance="root/develop", agent_run_id=run_id, expected_round=1, **reservation,
         )
-    # Also verify unborn attempt failure settlement + retry preserves None instead of falling back to baseline commit A.
-    state_unborn = State(tmp_path / "home-unborn")
-    repo_unborn = tmp_path / "repo-unborn"
-    _init_git_repo(repo_unborn)
-    head_a = ws_identity.git_head(repo_unborn)
-    assert head_a is not None
-    projects.create(state_unborn, "unborn-demo", repo_unborn)
-    run_unborn = engine.start_run(
-        state_unborn,
-        raw_config={
-            "project": "unborn-demo",
-            "workflow": "dev-loop",
-            "workspace_dir": str(repo_unborn),
-            "goal": "Preserve explicit None round_start_head across failure and retry",
-            "auto_accept": True,
-        },
-        options=engine.StartOptions(auto_advance=False),
-    )
-    dev_leaf = run_unborn["leaves"][0]
-    dev_node = run_unborn["node_states"][dev_leaf["path"]]
-    dev_node["last_round_start_head"] = None
-    dev_node["last_run_id"] = "u" * 32
-    dev_node["last_input_digest"] = "0" * 64
-    retry_state = _scheduler._build_workspace_retry_state(run_unborn, dev_leaf, dev_node)
-    assert retry_state is not None
-    assert retry_state["retry_context"]["previous_start_head"] is None
-    assert retry_state["retry_context"]["current_head"] == head_a
-    assert retry_state["retry_context"]["head_changed"] is True
-    assert "last_round_start_head" in retry_state["retry_origin"]
-    assert retry_state["retry_origin"]["last_round_start_head"] is None
 
-    # --- P1 #1: Block-table collision rolls back newly created .md without deleting pre-existing verified .md ---
-    rb_id = "c" * 32
-    rb_req = ws_identity.CaptureRequest(
-        round_num=1,
-        instance="root/develop",
-        agent_run_id=rb_id,
-        baseline_head=head,
-        round_start_head=head,
-        evidence_drop_dir=None,
+
+@_LINUX_WORKSPACE
+def test_workspace_retry_preserves_explicit_unborn_start_head(workspace_project) -> None:
+    _, repo, head = workspace_project
+    assert ws_identity.git_head(repo) == head
+    _, run = _admit_loop(workspace_project)
+    leaf = run["leaves"][0]
+    node = run["node_states"][leaf["path"]]
+    node.update(last_round_start_head=None, last_run_id="u" * 32, last_input_digest="0" * 64)
+    retry = _scheduler._build_workspace_retry_state(run, leaf, node)
+    assert retry is not None
+    assert retry["retry_context"]["previous_start_head"] is None
+    assert retry["retry_context"]["current_head"] == head
+    assert retry["retry_context"]["head_changed"] is True
+    assert retry["retry_origin"]["last_round_start_head"] is None
+
+
+@pytest.fixture
+def report_without_start_head(tmp_path):
+    from ergora.storage.assets import canonical_json_bytes
+
+    root = tmp_path / "artifacts" / "workspace"
+    root.mkdir(parents=True)
+    run_id = "e" * 32
+    receipt = {"round": 1, "instance": "root/develop", "agent_run_id": run_id, "git_status_ok": True}
+    raw = "\n".join([
+        f"# Bounded Workspace Diff and Evidence (Round 1, root/develop, attempt {run_id})",
+        "", "## Workspace Receipt (Host-Captured)", "```json",
+        json.dumps(receipt, indent=2, ensure_ascii=False, sort_keys=True, allow_nan=False),
+        "```", "",
+    ]).encode()
+    report = root / f"ws-{run_id}.md"
+    report.write_bytes(raw)
+    report.chmod(0o400)
+    provenance = {"instance": "root/develop", "run_id": run_id, "round": 1}
+    handle = ws_seal.LocalReadOnlyArtifactStore().register(
+        root, report.name, block_table_dir=root.parent / "blocks", media_type="text/markdown; charset=utf-8",
+        format_hint="markdown", provenance=provenance, sealed_readonly=True,
     )
-    rb_receipt = {
-        "round": 1,
-        "instance": "root/develop",
-        "agent_run_id": rb_id,
-        "round_start_head": head,
-        "git_status_ok": True,
+    artifact = {
+        **provenance, "uri": f"workspace/{report.name}", "sha256": hashlib.sha256(raw).hexdigest(),
+        "size": len(raw), "handle": handle,
     }
-    rb_md = ws_report._format_capture_header(rb_req, rb_receipt) + "\n"
-    rb_sha = hashlib.sha256(rb_md.encode("utf-8")).hexdigest()
-    blocks_dir = run_dir / "artifacts" / "blocks"
-    blocks_dir.mkdir(parents=True, exist_ok=True)
-    bad_table = blocks_dir / f"{rb_sha}.blocks"
-    bad_table.write_bytes(b"")  # Corrupted empty block table collides with register().
-    ws_root = run_dir / "artifacts" / "workspace"
-    with pytest.raises(ValueError, match="wrong block count"):
-        ws_seal._register_workspace_capture(run_dir, rb_req, rb_md, rb_receipt)
-    assert not (ws_root / f"ws-{rb_id}.md").exists()
-    assert not (ws_root / f"ws-{rb_id}.receipt.json").exists()
-    bad_table.unlink()
+    receipt.update(artifact_uri=artifact["uri"], artifact_sha256=artifact["sha256"], artifact_size=len(raw))
+    sidecar = root / f"ws-{run_id}.receipt.json"
+    sidecar.write_bytes(canonical_json_bytes({"schema_version": 1, "receipt": receipt, "artifact": artifact}) + b"\n")
+    sidecar.chmod(0o400)
+    return artifact
 
-    # --- P1 #4: Present-null resolved_timeouts & forged workflow_defaults fail closed ---
-    state_opt = State(tmp_path / "home-p1-4")
-    repo_opt = tmp_path / "repo-p1-4"
-    _init_git_repo(repo_opt)
-    projects.create(state_opt, "opt-p1-4", repo_opt)
-    admitted = engine.start_run(
-        state_opt,
-        raw_config={
-            "project": "opt-p1-4",
-            "workflow": "training-optimization-loop",
-            "workspace_dir": str(repo_opt),
-            "goal": "Reject null/forged resolved_timeouts",
-            "auto_accept": True,
-            "routing": {"node_overrides": {"root/execute": {"leaf_timeout_seconds": 2400}}},
-        },
-        options=engine.StartOptions(auto_advance=False),
+
+@_LINUX_WORKSPACE
+def test_unreserved_capture_rejects_sealed_report_without_start_head(tmp_path, report_without_start_head) -> None:
+    with pytest.raises(ValueError, match="differs from its reserved attempt"):
+        ws_seal.load_verified_round_capture(
+            tmp_path, instance="root/develop", agent_run_id=report_without_start_head["run_id"], expected_round=1,
+        )
+
+
+@_LINUX_WORKSPACE
+def test_workspace_artifact_rejects_derived_index(report_without_start_head) -> None:
+    entry = report_without_start_head
+    index = {
+        "source_sha256": entry["sha256"], "indexer_id": "synthetic", "indexer_version": "1",
+        "index_handle": dict(entry["handle"]),
+    }
+    handle = {**entry["handle"], "derived_index": index}
+    with pytest.raises(ValueError, match="handle differs from its verified metadata"):
+        workflow_definitions.validate_workspace_artifact_entry({**entry, "handle": handle})
+
+
+def _workspace_publication(tmp_path: Path, run_id: str):
+    head = init_git_repo(tmp_path / "repo")
+    run_dir = tmp_path / "run"
+    (run_dir / "artifacts" / "workspace").mkdir(parents=True)
+    request = ws_identity.CaptureRequest("root/develop", run_id, 1, head, head, None)
+    receipt = {
+        "round": 1, "instance": "root/develop", "agent_run_id": run_id, "round_start_head": head, "git_status_ok": True,
+    }
+    return run_dir, request, ws_report._format_capture_header(request, receipt) + "\n", receipt
+
+
+def _assert_publication_rolled_back(publication, error, reason):
+    run_dir, request, _, _ = publication
+    root = run_dir / "artifacts" / "workspace"
+    with pytest.raises(error, match=reason):
+        ws_seal._register_workspace_capture(*publication)
+    assert not (root / f"ws-{request.agent_run_id}.md").exists()
+    assert not (root / f"ws-{request.agent_run_id}.receipt.json").exists()
+
+
+@_LINUX_WORKSPACE
+def test_block_table_collision_rolls_back_workspace_report(tmp_path) -> None:
+    publication = _workspace_publication(tmp_path, "c" * 32)
+    run_dir, _, markdown, _ = publication
+    blocks = run_dir / "artifacts" / "blocks"
+    blocks.mkdir()
+    (blocks / f"{hashlib.sha256(markdown.encode()).hexdigest()}.blocks").write_bytes(b"")
+    _assert_publication_rolled_back(publication, ValueError, "wrong block count")
+
+
+@_LINUX_WORKSPACE
+def test_directory_fsync_failure_rolls_back_both_workspace_links(tmp_path, monkeypatch) -> None:
+    publication = _workspace_publication(tmp_path, "5" * 32)
+
+    def fail_sync(directory, **kwargs):
+        nonlocal sync_calls
+        sync_calls += 1
+        if sync_calls == fail_at:
+            raise OSError("simulated dir fsync failure")
+
+    monkeypatch.setattr(ws_evidence, "fsync_directory", fail_sync)
+    for fail_at in (1, 2):
+        sync_calls = 0
+        _assert_publication_rolled_back(publication, OSError, "simulated dir fsync failure")
+        assert sync_calls == fail_at
+
+
+@_LINUX_WORKSPACE
+def test_exit_lstat_error_rolls_back_workspace_links(tmp_path, monkeypatch) -> None:
+    publication = _workspace_publication(tmp_path, "f" * 32)
+    run_dir, request, _, _ = publication
+    root = run_dir / "artifacts" / "workspace"
+    lstat = Path.lstat
+
+    def fail_at_exit(path):
+        if path == root and (root / f"ws-{request.agent_run_id}.receipt.json").exists():
+            raise OSError(errno.EIO, "simulated exit lstat EIO")
+        return lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", fail_at_exit)
+    _assert_publication_rolled_back(publication, OSError, "simulated exit lstat EIO")
+
+
+@_LINUX_WORKSPACE
+def test_republication_preserves_original_files_if_workspace_directory_swapped(tmp_path, monkeypatch) -> None:
+    publication = _workspace_publication(tmp_path, "f" * 32)
+    run_dir, request, _, _ = publication
+    ws_seal._register_workspace_capture(*publication)
+    root = run_dir / "artifacts" / "workspace"
+    archived, replacement = root.with_name("archived"), root.with_name("replacement")
+    replacement.mkdir(mode=0o700)
+    names = (f"ws-{request.agent_run_id}.md", f"ws-{request.agent_run_id}.receipt.json")
+    originals = {name: (root / name).read_bytes() for name in names}
+    check = ws_identity._check_capture_controls
+
+    def swap_before_sidecar(deadline, stop_requested):
+        check(deadline, stop_requested)
+        if not archived.exists():
+            root.rename(archived)
+            replacement.rename(root)
+
+    monkeypatch.setattr(ws_identity, "_check_capture_controls", swap_before_sidecar)
+    with pytest.raises(ValueError, match="Directory changed during publication"):
+        ws_seal._register_workspace_capture(*publication)
+    for name, raw in originals.items():
+        assert (archived / name).read_bytes() == raw
+        assert not (root / name).exists()
+
+
+@_LINUX_WORKSPACE
+def test_registered_handle_digest_mismatch_rolls_back_workspace_links(tmp_path, monkeypatch) -> None:
+    publication = _workspace_publication(tmp_path, "1" * 32)
+    register = ws_seal.LocalReadOnlyArtifactStore.register
+
+    def wrong_digest(self, *args, **kwargs):
+        return {**register(self, *args, **kwargs), "sha256": "0" * 64}
+
+    monkeypatch.setattr(ws_seal.LocalReadOnlyArtifactStore, "register", wrong_digest)
+    _assert_publication_rolled_back(publication, ValueError, "handle differs from verified host capture")
+
+
+@_LINUX_WORKSPACE
+def test_workspace_publication_requires_directory_descriptors(tmp_path, monkeypatch) -> None:
+    publication = _workspace_publication(tmp_path, "1" * 32)
+    monkeypatch.setattr(ws_evidence, "_supports_dir_fd_publish", lambda: False)
+    _assert_publication_rolled_back(publication, OSError, "dir_fd-capable publication")
+
+
+@_LINUX_WORKSPACE
+def test_long_inventory_paths_retain_distinct_bounded_hash_labels() -> None:
+    long_dir = "/".join(["d" * 400, "e" * 400, "f" * 400])
+    labels = [ws_report._truncate_inventory_path(f"{long_dir}/raw-bytes:{suffix}", 1024) for suffix in ("ff", "fe")]
+    assert labels[0] != labels[1]
+    for label in labels:
+        assert "...#" in label
+        assert len(json.dumps(label, ensure_ascii=False).encode()) <= 1024
+
+
+@pytest.fixture
+def admitted_timeouts(workspace_project):
+    run_dir, run = _admit_loop(
+        workspace_project, "training-optimization-loop",
+        routing={"node_overrides": {"root/execute": {"leaf_timeout_seconds": 2400}}},
     )
-    _, exec_leaf, rev_leaf = admitted["leaves"]
-    run_dir_opt = _store.run_dir(state_opt, admitted["run_id"])
-    comp_opt = workflow_definitions.inspect_manifest(run_dir_opt / "manifest", material=True)["composition"]
+    return run_dir, run, workflow_definitions.inspect_manifest(run_dir / "manifest", material=True)
 
-    null_table = json.loads(json.dumps(admitted))
-    null_table["admission"]["resolved_timeouts"] = None
-    assert _agent_receipts.extended_wall_grant(null_table, exec_leaf) is None
+
+@_LINUX_WORKSPACE
+@pytest.mark.parametrize("missing", [False, True], ids=["null", "absent"])
+def test_executor_requires_original_timeout_table(admitted_timeouts, missing) -> None:
+    _, run, manifest = admitted_timeouts
+    if missing:
+        del run["admission"]["resolved_timeouts"]
+    else:
+        run["admission"]["resolved_timeouts"] = None
+    assert _agent_receipts.extended_wall_grant(run, run["leaves"][1]) is None
     with pytest.raises(ValueError, match="missing its frozen timeout policy"):
-        _tickets._frozen_timeout_policy(null_table, "root/execute", manifest={"composition": comp_opt})
+        _tickets._frozen_timeout_policy(run, "root/execute", manifest={"composition": manifest["composition"]})
 
-    deleted_table = json.loads(json.dumps(admitted))
-    deleted_table["admission"].pop("resolved_timeouts")
-    assert _agent_receipts.extended_wall_grant(deleted_table, exec_leaf) is None
-    with pytest.raises(ValueError, match="missing its frozen timeout policy"):
-        _tickets._frozen_timeout_policy(deleted_table, "root/execute", manifest={"composition": comp_opt})
 
-    forged_overridden = json.loads(json.dumps(admitted))
-    forged_overridden["admission"]["resolved_timeouts"]["root/execute"]["leaf_timeout_seconds"] = {
-        "value": 4200,
-        "source": "workflow_defaults['root'].leaf_timeout_seconds",
-    }
-    assert _agent_receipts.extended_wall_grant(forged_overridden, exec_leaf) is None
-    with pytest.raises(ValueError, match="differs from declared timeout override"):
-        _tickets._frozen_timeout_policy(forged_overridden, "root/execute", manifest={"composition": comp_opt})
+@_LINUX_WORKSPACE
+@pytest.mark.parametrize(("path", "change", "reason"), [
+    ("root/execute", {"value": 3600}, "differs from declared timeout override"),
+    ("root/execute", {"value": 4200, "source": "workflow_defaults['root'].leaf_timeout_seconds"},
+     "differs from declared timeout override"),
+    ("root/review", {"value": 4200, "source": "workflow_defaults['other/branch'].leaf_timeout_seconds"},
+     "invalid workflow_defaults source"),
+])
+def test_timeout_grant_rejects_forged_values_and_sources(admitted_timeouts, path, change, reason) -> None:
+    _, run, manifest = admitted_timeouts
+    run["admission"]["resolved_timeouts"][path]["leaf_timeout_seconds"].update(change)
+    leaf = next(item for item in run["leaves"] if item["path"] == path)
+    assert _agent_receipts.extended_wall_grant(run, leaf) is None
+    with pytest.raises(ValueError, match=reason):
+        _tickets._frozen_timeout_policy(run, path, manifest={"composition": manifest["composition"]})
 
-    forged_bad_source = json.loads(json.dumps(admitted))
-    forged_bad_source["admission"]["resolved_timeouts"]["root/review"]["leaf_timeout_seconds"] = {
-        "value": 4200,
-        "source": "workflow_defaults['other/branch'].leaf_timeout_seconds",
-    }
-    assert _agent_receipts.extended_wall_grant(forged_bad_source, rev_leaf) is None
-    with pytest.raises(ValueError, match="invalid workflow_defaults source"):
-        _tickets._frozen_timeout_policy(forged_bad_source, "root/review", manifest={"composition": comp_opt})
 
-    # Non-optimization workflow (dev-loop, 2400s default) cannot forge a 4200s workflow_defaults['root'] grant.
-    run_dir_dev = _store.run_dir(state_unborn, run_unborn["run_id"])
-    comp_dev = workflow_definitions.inspect_manifest(run_dir_dev / "manifest", material=True)["composition"]
-    forged_dev = json.loads(json.dumps(run_unborn))
-    forged_dev["config"]["budget"]["wall_seconds"] = 14400
-    forged_dev["admission"]["resolved_timeouts"]["root/develop"]["leaf_timeout_seconds"] = {
-        "value": 4200,
-        "source": "workflow_defaults['root'].leaf_timeout_seconds",
+@_LINUX_WORKSPACE
+def test_development_workflow_cannot_claim_optimization_timeout(workspace_project) -> None:
+    run_dir, run = _admit_loop(workspace_project)
+    composition = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True)["composition"]
+    run["config"]["budget"]["wall_seconds"] = 14400
+    run["admission"]["resolved_timeouts"]["root/develop"]["leaf_timeout_seconds"] = {
+        "value": 4200, "source": "workflow_defaults['root'].leaf_timeout_seconds",
     }
     with pytest.raises(ValueError, match="requires a frozen timeout policy"):
-        _tickets._frozen_timeout_policy(forged_dev, "root/develop", manifest={"composition": comp_dev})
+        _tickets._frozen_timeout_policy(run, "root/develop", manifest={"composition": composition})
 
-    # --- P1 #5 & P1 #6: Retry validates timeout policies AND frozen depends_on BEFORE mutating status="running" ---
-    state_r = State(tmp_path / "home-p1-56")
-    repo_r = tmp_path / "repo-p1-56"
-    _init_git_repo(repo_r)
-    projects.create(state_r, "retry-p1-56", repo_r)
 
+@_LINUX_WORKSPACE
+def test_admitted_review_timeout_survives_preset_update(admitted_timeouts, monkeypatch) -> None:
+    run_dir, run, manifest = admitted_timeouts
+    presets = json.loads(json.dumps(workflow_definitions.presets_by_id()))
+    presets["training-optimization-loop"]["root"]["digest"] = "f" * 64
+    monkeypatch.setattr(workflow_definitions, "presets_by_id", lambda: presets)
+    policy = _tickets._frozen_timeout_policy(run, "root/review", run_dir=run_dir, manifest=manifest)
+    assert policy["leaf_timeout_seconds"]["value"] == 4200
+
+
+@_LINUX_WORKSPACE
+def test_review_timeout_requires_admitted_policy_even_with_matching_preset(workspace_project) -> None:
+    state, _, _ = workspace_project
+    run_dir, run = _admit_loop(workspace_project, "training-optimization-loop")
+    with state.transaction() as db:
+        db.execute("UPDATE autopilot_runs SET timeout_policy=NULL WHERE run_id=?", (run_dir.name,))
+    del run["admission"]["resolved_timeouts_sha256"]
+    manifest = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True)
+    with pytest.raises(ValueError, match="requires a frozen timeout policy"):
+        _tickets._frozen_timeout_policy(run, "root/review", run_dir=run_dir, manifest=manifest)
+
+
+@_LINUX_WORKSPACE
+def test_reviewer_retry_checks_admission_before_changing_failed_state(workspace_project) -> None:
+    state, repo, _ = workspace_project
     review_attempts = 0
 
-    def fail_review_once(attempt: dict[str, Any]) -> dict[str, Any]:
+    def fail_review_once(attempt):
         nonlocal review_attempts
         if attempt["leaf"]["path"] == "root/develop":
-            (repo_r / "fix.py").write_text("X = 1\n", encoding="utf-8")
-            subprocess.run(["git", "add", "fix.py"], cwd=repo_r, check=True)
-            subprocess.run(["git", "commit", "-qm", "commit fix"], cwd=repo_r, check=True)
+            commit_files(repo, "commit fix", {"fix.py": "X = 1\n"})
             return {"status": "succeeded", "result": {"summary": "Committed"}}
         review_attempts += 1
         if review_attempts == 1:
             return {"status": "failed", "error": "transient review crash"}
         return {"status": "succeeded", "result": {"summary": "Approved", "decision": "approve"}}
 
-    failed_r = engine.start_run(
-        state_r,
+    failed = engine.start_run(
+        state,
         raw_config={
-            "project": "retry-p1-56",
-            "workflow": "dev-loop",
-            "workspace_dir": str(repo_r),
-            "goal": "Validate timeout policies and depends_on before committing retry",
-            "auto_accept": True,
+            "project": "demo", "workflow": "dev-loop", "workspace_dir": str(repo),
+            "goal": "Validate timeout policies and dependencies before retry", "auto_accept": True,
         },
         options=engine.StartOptions(leaf_runner=fail_review_once),
     )
-    assert failed_r["status"] == "failed"
-    rdir = _store.run_dir(state_r, failed_r["run_id"])
-    rev_node = failed_r["node_states"]["root/review"]
-    with state_r.connect() as db:
-        db.execute(
-            "INSERT OR REPLACE INTO agent_runs VALUES (?, ?, ?)",
-            (
-                rev_node["last_run_id"],
-                "retry-p1-56",
-                json.dumps({
-                    "kind": "composition-agent-run",
-                    "project": "retry-p1-56",
-                    "id": rev_node["last_run_id"],
-                    "input_digest": rev_node["last_input_digest"],
-                    "status": "failed",
-                }),
-            ),
-        )
-
-    # P1 #5: Incomplete timeout policy rejects retry while leaving status == "failed" intact (both pinned and unpinned).
-    _, doc_p5 = _store.load_run_state(state_r, failed_r["run_id"])
-    orig_idle = doc_p5["admission"]["resolved_timeouts"]["root/review"].pop("inactivity_timeout_seconds")
-    with _store.state_lock(rdir):
-        _store.save_run_state(rdir, doc_p5)
-    with pytest.raises(ValueError, match="timeout policies differ from the original admission"):
-        engine.retry_failed_run(state_r, failed_r["run_id"], leaf_runner=fail_review_once)
-    _, after_p5 = _store.load_run_state(state_r, failed_r["run_id"])
-    assert after_p5["status"] == "failed" and after_p5["node_states"]["root/review"]["status"] == "failed"
-    after_p5["admission"]["resolved_timeouts"]["root/review"]["inactivity_timeout_seconds"] = orig_idle
-    with _store.state_lock(rdir):
-        _store.save_run_state(rdir, after_p5)
-
-    # P1 #6: Tampered depends_on=[] on reviewer rejects retry BEFORE mutating status == "failed".
-    _, doc_p6 = _store.load_run_state(state_r, failed_r["run_id"])
-    orig_deps = list(doc_p6["leaves"][1]["depends_on"])
-    doc_p6["leaves"][1]["depends_on"] = []
-    with _store.state_lock(rdir):
-        _store.save_run_state(rdir, doc_p6)
-    with pytest.raises(ValueError, match="dependencies differ from its frozen graph"):
-        engine.retry_failed_run(state_r, failed_r["run_id"], leaf_runner=fail_review_once)
-    _, after_p6 = _store.load_run_state(state_r, failed_r["run_id"])
-    assert after_p6["status"] == "failed" and after_p6["node_states"]["root/review"]["status"] == "failed"
-    after_p6["leaves"][1]["depends_on"] = orig_deps
-    with _store.state_lock(rdir):
-        _store.save_run_state(rdir, after_p6)
-
-    # Restored state retries cleanly to completion.
-    completed_r = engine.retry_failed_run(state_r, failed_r["run_id"], leaf_runner=fail_review_once)
-    assert completed_r["status"] == "completed"
-
-    # --- R2 P0 #2: Sidecar artifact.handle.provenance.round=True (vs 1) fails sealed-capture verification ---
-    sidecar_bool = json.loads(sidecar_path.read_text(encoding="utf-8"))
-    sidecar_bool["artifact"]["handle"]["provenance"]["round"] = True
-    sidecar_path.chmod(0o600)
-    sidecar_path.write_text(json.dumps(sidecar_bool), encoding="utf-8")
-    sidecar_path.chmod(0o400)
-    with pytest.raises(ValueError, match="handle differs from its verified metadata"):
-        ws_seal.load_verified_round_capture(
-            run_dir, instance="root/develop", agent_run_id=run_id, expected_round=1,
-        )
-    # Restore sidecar, then test R2 P0 #1: missing round_start_head key must NOT match expected_start_head=None.
-    sidecar_bool["artifact"]["handle"]["provenance"]["round"] = 1
-    sidecar_bool["receipt"].pop("round_start_head", None)
-    sidecar_path.chmod(0o600)
-    sidecar_path.write_text(json.dumps(sidecar_bool), encoding="utf-8")
-    sidecar_path.chmod(0o400)
-    with pytest.raises(ValueError, match="differs from its reserved attempt"):
-        ws_seal.load_verified_round_capture(
-            run_dir, instance="root/develop", agent_run_id=run_id, expected_round=1, expected_start_head=None,
-        )
-
-    # --- R2 P1 #4: fsync_directory failure rolls back BOTH newly linked .md and .receipt.json ---
-    sync_calls = 0
-
-    def fail_on_call(target_call: int):
-        def _boom(_directory: Path, **_kw: Any) -> None:
-            nonlocal sync_calls
-            sync_calls += 1
-            if sync_calls == target_call:
-                raise OSError("simulated dir fsync failure")
-
-        return _boom
-
-    md_sync_id = "5" * 32
-    md_sync_req = ws_identity.CaptureRequest(
-        round_num=1,
-        instance="root/develop",
-        agent_run_id=md_sync_id,
-        baseline_head=head,
-        round_start_head=head,
-        evidence_drop_dir=None,
-    )
-    md_sync_receipt = {
-        "round": 1,
-        "instance": "root/develop",
-        "agent_run_id": md_sync_id,
-        "round_start_head": head,
-        "git_status_ok": True,
-    }
-    md_sync_md = ws_report._format_capture_header(md_sync_req, md_sync_receipt) + "\n"
-    sync_calls = 0
-    with monkeypatch.context() as mp:
-        mp.setattr(ws_evidence, "fsync_directory", fail_on_call(1))
-        with pytest.raises(OSError, match="simulated dir fsync failure"):
-            ws_seal._register_workspace_capture(run_dir, md_sync_req, md_sync_md, md_sync_receipt)
-    assert not (ws_root / f"ws-{md_sync_id}.md").exists()
-    assert not (ws_root / f"ws-{md_sync_id}.receipt.json").exists()
-
-    sync_calls = 0
-    with monkeypatch.context() as mp:
-        mp.setattr(ws_evidence, "fsync_directory", fail_on_call(2))
-        with pytest.raises(OSError, match="simulated dir fsync failure"):
-            ws_seal._register_workspace_capture(run_dir, md_sync_req, md_sync_md, md_sync_receipt)
-    assert not (ws_root / f"ws-{md_sync_id}.md").exists()
-    assert not (ws_root / f"ws-{md_sync_id}.receipt.json").exists()
-
-    # --- R2 P1 #1 & P1 #5: Explicit override tampering (2400 -> 3600) rejected; preset update preserves frozen 4200s grant ---
-    bumped_override = json.loads(json.dumps(admitted))
-    bumped_override["admission"]["resolved_timeouts"]["root/execute"]["leaf_timeout_seconds"]["value"] = 3600
-    with pytest.raises(ValueError, match="differs from declared timeout override"):
-        _tickets._frozen_timeout_policy(bumped_override, "root/execute", manifest={"composition": comp_opt})
-
-    manifest_opt = workflow_definitions.inspect_manifest(run_dir_opt / "manifest", material=True)
-    real_presets_by_id = workflow_definitions.presets_by_id()
-    updated_presets = json.loads(json.dumps(real_presets_by_id))
-    updated_presets["training-optimization-loop"]["root"]["digest"] = "f" * 64
-    with monkeypatch.context() as mp:
-        mp.setattr(workflow_definitions, "presets_by_id", lambda: updated_presets)
-        preserved = _tickets._frozen_timeout_policy(
-            admitted, "root/review", run_dir=run_dir_opt, manifest=manifest_opt,
-        )
-    assert preserved["leaf_timeout_seconds"]["value"] == 4200
-
-    # --- R2 P1 #3: Ordinary V2 non-owner dispatch rejects omitted required producer ---
-    state_v2 = State(tmp_path / "home-r2-p1-3")
-    repo_v2 = tmp_path / "repo-r2-p1-3"
-    _init_git_repo(repo_v2)
-    projects.create(state_v2, "v2-dispatch", repo_v2)
-    v2_run = engine.start_run(
-        state_v2,
-        raw_config={
-            "project": "v2-dispatch",
-            "workflow": "dev-loop",
-            "workspace_dir": str(repo_v2),
-            "goal": "Reject omitted writer on ordinary advance",
-            "auto_accept": True,
-        },
-        options=engine.StartOptions(auto_advance=False),
-    )
-    v2_dir = _store.run_dir(state_v2, v2_run["run_id"])
-    _, v2_doc = _store.load_run_state(state_v2, v2_run["run_id"])
-    v2_doc["leaves"] = [{**v2_doc["leaves"][1], "depends_on": []}]
-    with _store.state_lock(v2_dir):
-        _store.save_run_state(v2_dir, v2_doc)
-    with pytest.raises(ValueError, match="frozen manifest selection"):
-        engine.advance_run(
-            state_v2,
-            v2_run["run_id"],
-            leaf_runner=lambda _: {"status": "succeeded", "result": {"summary": "ok", "decision": "approve"}},
-        )
+    assert failed["status"] == "failed"
+    run_id = failed["run_id"]
+    record_native_failure(state, failed, "root/review", "failed")
+    for fault, reason in (
+        ("timeout", "timeout policies differ from the original admission"),
+        ("dependencies", "dependencies differ from its frozen graph"),
+    ):
+        run_dir, run = _store.load_run_state(state, run_id)
+        if fault == "timeout":
+            original = run["admission"]["resolved_timeouts"]["root/review"].pop("inactivity_timeout_seconds")
+        else:
+            original = run["leaves"][1]["depends_on"]
+            run["leaves"][1]["depends_on"] = []
+        with _store.state_lock(run_dir):
+            _store.save_run_state(run_dir, run)
+        with pytest.raises(ValueError, match=reason):
+            engine.retry_failed_run(state, run_id, leaf_runner=fail_review_once)
+        _, after = _store.load_run_state(state, run_id)
+        assert after["status"] == after["node_states"]["root/review"]["status"] == "failed"
+        assert review_attempts == 1
+        if fault == "timeout":
+            after["admission"]["resolved_timeouts"]["root/review"]["inactivity_timeout_seconds"] = original
+        else:
+            after["leaves"][1]["depends_on"] = original
+        with _store.state_lock(run_dir):
+            _store.save_run_state(run_dir, after)
+    assert engine.retry_failed_run(state, run_id, leaf_runner=fail_review_once)["status"] == "completed"
+    assert review_attempts == 2
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Sealed read-only artifacts, block tables, and workspace-task-mcp require Linux")
-def test_codex_r3_admitted_membership_start_head_derived_index_exit_rollback_and_historical_timeout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@_LINUX_WORKSPACE
+@pytest.mark.parametrize(("workflow", "omitted", "leaf_count", "options", "decision_key", "reason"), [
+    ("dev-loop", "root/develop", 2, {}, "decision", "frozen manifest selection"),
+    ("training-optimization-loop", "root/plan", 3,
+     {"with_workspace": False, "budget": {"wall_seconds": 60, "max_concurrency": 2, "max_rounds": 1}},
+     "verdict", "admitted leaf bindings|frozen (manifest|graph)"),
+])
+def test_frozen_graph_rejects_omitted_producer(
+    workspace_project, workflow, omitted, leaf_count, options, decision_key, reason,
 ) -> None:
-    """Regression coverage for Codex R3 P0 #1-#3, P1 #1-#2, and P2 #1."""
-    import errno
-    import hashlib
-
-    from ergora.autopilot import _scheduler, _store
-    from ergora.definitions import workflows as workflow_definitions
-    from ergora.storage.assets import canonical_json_bytes
-
-    # A run cannot be narrowed by removing an admitted leaf.
-    state_spec = State(tmp_path / "home-r3-spec")
-    repo_spec = tmp_path / "repo-r3-spec"
-    _init_git_repo(repo_spec)
-    projects.create(state_spec, "spec-demo", repo_spec)
-    full_run = engine.start_run(
-        state_spec,
-        raw_config={
-            "project": "spec-demo",
-            "workflow": "training-optimization-loop",
-            "goal": "Reject missing planner",
-            "auto_accept": True,
-            "budget": {"wall_seconds": 60, "max_concurrency": 2, "max_rounds": 1},
-        },
-        options=engine.StartOptions(auto_advance=False),
-    )
-    assert len(full_run["leaves"]) == 3
-    spec_dir = _store.run_dir(state_spec, full_run["run_id"])
-    _, spec_doc = _store.load_run_state(state_spec, full_run["run_id"])
-    omitted_paths = {"root/plan"}
-    spec_doc["leaves"] = [
-        {**leaf, "depends_on": [dep for dep in leaf.get("depends_on", ()) if dep not in omitted_paths]}
-        for leaf in spec_doc["leaves"]
-        if leaf["path"] not in omitted_paths
+    state, _, _ = workspace_project
+    run_dir, admitted = _admit_loop(workspace_project, workflow, **options)
+    assert len(admitted["leaves"]) == leaf_count
+    _, run = _store.load_run_state(state, admitted["run_id"])
+    run["leaves"] = [
+        {**leaf, "depends_on": [dep for dep in leaf["depends_on"] if dep != omitted]}
+        for leaf in run["leaves"] if leaf["path"] != omitted
     ]
-    assert len(spec_doc["leaves"]) == 2
-    with _store.state_lock(spec_dir):
-        _store.save_run_state(spec_dir, spec_doc)
-    with pytest.raises(ValueError, match="admitted leaf bindings|frozen (manifest|graph)"):
-        _admission.bind_frozen_review_requirements(spec_dir, spec_doc, complete=True)
-    manifest_spec = workflow_definitions.inspect_manifest(
-        spec_dir / "manifest", material=True, include_inventory=True,
-    )
-    with pytest.raises(ValueError, match="admitted leaf bindings|frozen (manifest|graph)"):
-        _scheduler._verify_frozen_leaf_dependencies(manifest_spec, spec_doc, complete=True)
-    with pytest.raises(ValueError, match="admitted leaf bindings|frozen (manifest|graph)"):
+    assert len(run["leaves"]) == leaf_count - 1
+    with _store.state_lock(run_dir):
+        _store.save_run_state(run_dir, run)
+    with pytest.raises(ValueError, match=reason):
+        _admission.bind_frozen_review_requirements(run_dir, run, complete=True)
+    manifest = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True, include_inventory=True)
+    with pytest.raises(ValueError, match="leaves differ from its frozen graph"):
+        _scheduler._verify_frozen_leaf_dependencies(manifest, run, complete=True)
+    with pytest.raises(ValueError, match=reason):
         engine.advance_run(
-            state_spec,
-            full_run["run_id"],
-            leaf_runner=lambda _: {"status": "succeeded", "result": {"summary": "ok", "verdict": "approve"}},
+            state, admitted["run_id"],
+            leaf_runner=lambda _: {"status": "succeeded", "result": {"summary": "ok", decision_key: "approve"}},
         )
-
-    # --- R3 P0 #2 & P0 #3: Readback without expected_start_head rejects missing round_start_head; validator rejects derived_index ---
-    repo = tmp_path / "repo-r3-ws"
-    _init_git_repo(repo)
-    head = ws_identity.git_head(repo)
-    assert head is not None
-    run_dir = tmp_path / "run-r3-ws"
-    (run_dir / "artifacts").mkdir(parents=True)
-    ws_root = run_dir / "artifacts" / "workspace"
-    ws_root.mkdir(parents=True)
-
-    missing_id = "e" * 32
-    missing_receipt = {
-        "round": 1,
-        "instance": "root/develop",
-        "agent_run_id": missing_id,
-        "git_status_ok": True,
-    }
-    missing_md = "\n".join([
-        f"# Bounded Workspace Diff and Evidence (Round 1, root/develop, attempt {missing_id})",
-        "",
-        "## Workspace Receipt (Host-Captured)",
-        "```json",
-        json.dumps(missing_receipt, indent=2, ensure_ascii=False, sort_keys=True, allow_nan=False),
-        "```",
-        "",
-    ])
-    missing_raw = missing_md.encode("utf-8")
-    md_path = ws_root / f"ws-{missing_id}.md"
-    md_path.write_bytes(missing_raw)
-    md_path.chmod(0o400)
-    provenance = {"instance": "root/develop", "run_id": missing_id, "round": 1}
-    handle = ws_seal.LocalReadOnlyArtifactStore().register(
-        ws_root,
-        md_path.name,
-        block_table_dir=run_dir / "artifacts" / "blocks",
-        media_type="text/markdown; charset=utf-8",
-        format_hint="markdown",
-        provenance=provenance,
-        sealed_readonly=True,
-    )
-    artifact_entry = {
-        **provenance,
-        "uri": f"workspace/{md_path.name}",
-        "sha256": hashlib.sha256(missing_raw).hexdigest(),
-        "size": len(missing_raw),
-        "handle": handle,
-    }
-    full_missing_receipt = {
-        **missing_receipt,
-        "artifact_uri": artifact_entry["uri"],
-        "artifact_sha256": artifact_entry["sha256"],
-        "artifact_size": artifact_entry["size"],
-    }
-    sidecar_path = ws_root / f"ws-{missing_id}.receipt.json"
-    sidecar_path.write_bytes(
-        canonical_json_bytes({"schema_version": 1, "receipt": full_missing_receipt, "artifact": artifact_entry}) + b"\n"
-    )
-    sidecar_path.chmod(0o400)
-    with pytest.raises(ValueError, match="differs from its reserved attempt"):
-        ws_seal.load_verified_round_capture(run_dir, instance="root/develop", agent_run_id=missing_id, expected_round=1)
-
-    # R3 P0 #3: Schema-valid non-null derived_index in workspace handle must be rejected by validate_workspace_artifact_entry.
-    derived_handle = {
-        **handle,
-        "derived_index": {
-            "source_sha256": artifact_entry["sha256"],
-            "indexer_id": "synthetic",
-            "indexer_version": "1",
-            "index_handle": dict(handle),
-        },
-    }
-    with pytest.raises(ValueError, match="handle differs from its verified metadata"):
-        workflow_definitions.validate_workspace_artifact_entry({**artifact_entry, "handle": derived_handle})
-
-    # An extended deadline needs the admitted policy even if the catalog root still matches.
-    state_opt = State(tmp_path / "home-r3-opt")
-    repo_opt = tmp_path / "repo-r3-opt"
-    _init_git_repo(repo_opt)
-    projects.create(state_opt, "opt-r3", repo_opt)
-    opt_run = engine.start_run(
-        state_opt,
-        raw_config={
-            "project": "opt-r3",
-            "workflow": "training-optimization-loop",
-            "workspace_dir": str(repo_opt),
-            "goal": "Require original extended deadline evidence",
-            "auto_accept": True,
-        },
-        options=engine.StartOptions(auto_advance=False),
-    )
-    opt_dir = _store.run_dir(state_opt, opt_run["run_id"])
-    with State(opt_dir.parents[2]).transaction() as db:
-        db.execute("UPDATE autopilot_runs SET timeout_policy=NULL WHERE run_id=?", (opt_dir.name,))
-    hist_opt = json.loads(json.dumps(opt_run))
-    hist_opt["admission"].pop("resolved_timeouts_sha256", None)
-    manifest_opt = workflow_definitions.inspect_manifest(opt_dir / "manifest", material=True)
-    with pytest.raises(ValueError, match="requires a frozen timeout policy"):
-        _tickets._frozen_timeout_policy(hist_opt, "root/review", run_dir=opt_dir, manifest=manifest_opt)
-
-    # --- R3 P1 #2 & R4 P1 #1: Exit lstat EIO rolls back new files; directory swap before sidecar preserves dir A and leaves dir B empty ---
-    eio_id = "f" * 32
-    eio_req = ws_identity.CaptureRequest(
-        round_num=1,
-        instance="root/develop",
-        agent_run_id=eio_id,
-        baseline_head=head,
-        round_start_head=head,
-        evidence_drop_dir=None,
-    )
-    eio_receipt = {
-        "round": 1,
-        "instance": "root/develop",
-        "agent_run_id": eio_id,
-        "round_start_head": head,
-        "git_status_ok": True,
-    }
-    eio_md = ws_report._format_capture_header(eio_req, eio_receipt) + "\n"
-    orig_lstat = Path.lstat
-
-    def _fail_exit_lstat(self: Path):
-        if self == ws_root and (ws_root / f"ws-{eio_id}.receipt.json").exists():
-            raise OSError(errno.EIO, "simulated exit lstat EIO")
-        return orig_lstat(self)
-
-    with monkeypatch.context() as mp:
-        mp.setattr(Path, "lstat", _fail_exit_lstat)
-        with pytest.raises(OSError, match="simulated exit lstat EIO"):
-            ws_seal._register_workspace_capture(run_dir, eio_req, eio_md, eio_receipt)
-    assert not (ws_root / f"ws-{eio_id}.md").exists()
-    assert not (ws_root / f"ws-{eio_id}.receipt.json").exists()
-
-    # R4 P1 #1: Repeat registration with directory A swapped to directory B right before sidecar link preserves A's sidecar and writes nothing to B.
-    swap_dir = tmp_path / "run-r4-swap"
-    (swap_dir / "artifacts").mkdir(parents=True)
-    ws_seal._register_workspace_capture(swap_dir, eio_req, eio_md, eio_receipt)
-    dir_a = swap_dir / "artifacts" / "workspace"
-    dir_a_archived = swap_dir / "artifacts" / "workspace-a-archived"
-    dir_b_replacement = swap_dir / "artifacts" / "workspace-b-empty"
-    dir_b_replacement.mkdir(mode=0o700)
-    orig_check_controls = ws_identity._check_capture_controls
-
-    def _swap_before_sidecar(deadline, stop_requested):
-        orig_check_controls(deadline, stop_requested)
-        if not dir_a_archived.exists():
-            dir_a.rename(dir_a_archived)
-            dir_b_replacement.rename(dir_a)
-
-    with monkeypatch.context() as mp:
-        mp.setattr(ws_identity, "_check_capture_controls", _swap_before_sidecar)
-        with pytest.raises(ValueError, match="Directory changed during publication"):
-            ws_seal._register_workspace_capture(swap_dir, eio_req, eio_md, eio_receipt)
-    assert (dir_a_archived / f"ws-{eio_id}.md").exists()
-    assert (dir_a_archived / f"ws-{eio_id}.receipt.json").exists()
-    assert not (dir_a / f"ws-{eio_id}.md").exists()
-    assert not (dir_a / f"ws-{eio_id}.receipt.json").exists()
-
-    # R5 P1 #1: Temporary directory swap around LocalReadOnlyArtifactStore.register() returning mismatched handle digest fails closed.
-    mismatch_id = "1" * 32
-    mismatch_req = ws_identity.CaptureRequest(
-        round_num=1,
-        instance="root/develop",
-        agent_run_id=mismatch_id,
-        baseline_head=head,
-        round_start_head=head,
-        evidence_drop_dir=None,
-    )
-    mismatch_receipt = {
-        "round": 1,
-        "instance": "root/develop",
-        "agent_run_id": mismatch_id,
-        "round_start_head": head,
-        "git_status_ok": True,
-    }
-    mismatch_md = ws_report._format_capture_header(mismatch_req, mismatch_receipt) + "\n"
-    orig_register = ws_seal.LocalReadOnlyArtifactStore.register
-
-    def _register_wrong_digest(self, *args, **kwargs):
-        res = orig_register(self, *args, **kwargs)
-        return {**res, "sha256": "0" * 64}
-
-    with monkeypatch.context() as mp:
-        mp.setattr(ws_seal.LocalReadOnlyArtifactStore, "register", _register_wrong_digest)
-        with pytest.raises(ValueError, match="handle differs from verified host capture"):
-            ws_seal._register_workspace_capture(run_dir, mismatch_req, mismatch_md, mismatch_receipt)
-    assert not (ws_root / f"ws-{mismatch_id}.md").exists()
-    assert not (ws_root / f"ws-{mismatch_id}.receipt.json").exists()
-
-    # R5 P1 #2: POSIX without dir_fd-capable publication fails closed before publishing instead of falling back to pathname unlink.
-    with monkeypatch.context() as mp:
-        mp.setattr(ws_evidence, "_supports_dir_fd_publish", lambda: False)
-        with pytest.raises(OSError, match="dir_fd-capable publication"):
-            ws_seal._register_workspace_capture(run_dir, mismatch_req, mismatch_md, mismatch_receipt)
-    assert not (ws_root / f"ws-{mismatch_id}.md").exists()
-    assert not (ws_root / f"ws-{mismatch_id}.receipt.json").exists()
-
-    # --- R3 P2 #1: Distinct >1024-byte paths retain distinct hash-tagged inventory labels ---
-    long_dir = "/".join(["d" * 400, "e" * 400, "f" * 400])
-    lbl_ff = ws_report._truncate_inventory_path(f"{long_dir}/raw-bytes:ff", 1024)
-    lbl_fe = ws_report._truncate_inventory_path(f"{long_dir}/raw-bytes:fe", 1024)
-    assert lbl_ff != lbl_fe
-    assert "...#" in lbl_ff and "...#" in lbl_fe
-    assert ws_report._json_str_bytes(lbl_ff) <= 1024
-    assert ws_report._json_str_bytes(lbl_fe) <= 1024
 
 
 def test_training_optimization_fork_runs_blind_propose_then_pauses_without_workspace_dir(tmp_path: Path) -> None:
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_git_repo(repo)
     _register_project(state, repo)
 
     seen: list[tuple[str, str, str]] = []
@@ -3495,7 +3153,7 @@ def test_training_optimization_fork_multi_round_retains_blind_propose_via_revise
     monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
-    incumbent_head = _init_git_repo(repo)
+    incumbent_head = init_git_repo(repo)
     _register_project(state, repo)
 
     seen_tasks: list[tuple[int, str, str, str]] = []
@@ -3537,12 +3195,7 @@ def test_training_optimization_fork_multi_round_retains_blind_propose_via_revise
                     "response": f"outcome=inconclusive incumbent={incumbent_head}",
                 }
             # Round 2 completes matched-payload calibration, commits alternative, and records immutable local git refs.
-            (ws / "model.py").write_text("VALUE = 42\n", encoding="utf-8")
-            subprocess.run(["git", "add", "model.py"], cwd=ws, check=True)
-            subprocess.run(["git", "commit", "-qm", "calibrated fork alternative"], cwd=ws, check=True)
-            alt_head = subprocess.run(
-                ["git", "rev-parse", "HEAD"], cwd=ws, capture_output=True, text=True, check=True,
-            ).stdout.strip()
+            alt_head = commit_files(ws, "calibrated fork alternative", {"model.py": "VALUE = 42\n"})
             subprocess.run(["git", "update-ref", f"refs/ergora/fork/{req['run_id']}/incumbent", incumbent_head], cwd=ws, check=True)
             subprocess.run(["git", "update-ref", f"refs/ergora/fork/{req['run_id']}/alternative", alt_head], cwd=ws, check=True)
             (drop_dir / "prelaunch_r2.json").write_text(
@@ -3639,7 +3292,7 @@ def test_evidence_capture_prioritizes_small_receipts_over_multimb_traces_and_sub
     """Two-phase bounded discovery prioritizes small verification logs over multi-MB traces and balances subdirectories."""
     # The bounded head/tail pages alone exceed the artifact budget.
     repo1, run_dir1 = tmp_path / "repo1", tmp_path / "run1"
-    head1 = _init_git_repo(repo1)
+    head1 = init_git_repo(repo1)
     run_dir1.mkdir()
     run_id1 = "1" * 32
     drop1, drop_ident1 = ws_drops.create_round_evidence_dir(run_dir1, 1, run_id1)
@@ -3686,7 +3339,7 @@ def test_evidence_capture_prioritizes_small_receipts_over_multimb_traces_and_sub
 
     # Case 2: 60 top-level scratch files + A/ and C/ subdirectories (80 total > 64) -> both subdirs represented fairly.
     repo2, run_dir2 = tmp_path / "repo2", tmp_path / "run2"
-    head2 = _init_git_repo(repo2)
+    head2 = init_git_repo(repo2)
     run_dir2.mkdir()
     run_id2 = "2" * 32
     drop2, drop_ident2 = ws_drops.create_round_evidence_dir(run_dir2, 1, run_id2)
@@ -3812,7 +3465,7 @@ def test_evidence_capture_rejects_links_fifos_replacement_race_stop_and_sidecar_
 ) -> None:
     """Collector skips symlinks/FIFOs, rejects hardlinks and replacement races, honors STOP, and bounds 64-file sidecars."""
     repo, run_dir = tmp_path / "repo", tmp_path / "run"
-    head = _init_git_repo(repo)
+    head = init_git_repo(repo)
     run_dir.mkdir()
     run_id = "3" * 32
     drop, drop_ident = ws_drops.create_round_evidence_dir(run_dir, 1, run_id)
@@ -4037,7 +3690,7 @@ def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_an
 
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    incumbent_head = _init_git_repo(repo)
+    incumbent_head = init_git_repo(repo)
     projects.create(state, "opt-demo", repo)
     call_counts = {"plan": 0, "execute": 0, "review": 0}
     candidate_box: dict[str, str] = {}
@@ -4249,7 +3902,7 @@ def test_trial_settlement_records_downgrade_reason_and_event_on_missing_view(
     monkeypatch.setattr(ws_helper, "_freeze_workspace_repo_view", lambda *a, **k: (None, "snapshot_too_large"))
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    incumbent = _init_git_repo(repo)
+    incumbent = init_git_repo(repo)
     projects.create(state, "opt-demo", repo)
     cand_box: dict[str, str] = {}
 
@@ -4258,9 +3911,7 @@ def test_trial_settlement_records_downgrade_reason_and_event_on_missing_view(
         if path == "root/plan":
             return {"status": "succeeded", "summary": "plan", "result": {"artifacts": {"response": "try opt"}}}
         if path == "root/execute":
-            (repo / "model.py").write_text("VALUE = 9\n", encoding="utf-8")
-            subprocess.run(["git", "add", "model.py"], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-qm", "candidate"], cwd=repo, check=True)
+            commit_files(repo, "candidate", {"model.py": "VALUE = 9\n"})
             cand_box["head"] = ws_identity.git_head(repo) or ""
             return {"status": "succeeded", "summary": "executed", "result": {"artifacts": {"response": "done"}}}
         return {
@@ -4315,7 +3966,7 @@ def test_workspace_admission_rejects_dirty_tree_and_untracked_symlink_before_dis
     for kind in ("tracked", "untracked", "symlink"):
         state = State(tmp_path / f"home-{kind}")
         repo = tmp_path / f"repo-{kind}"
-        _init_git_repo(repo)
+        init_git_repo(repo)
         projects.create(state, "demo", repo)
         if kind == "tracked":
             (repo / "model.py").write_text("VALUE = 999\n", encoding="utf-8")
@@ -4398,7 +4049,7 @@ def test_capture_rechecks_file_size_and_discovery_errors(tmp_path, monkeypatch, 
 
 def test_rank_dump_sampling_keeps_sibling_receipts_and_is_deterministic(tmp_path, monkeypatch):
     repo, directory = tmp_path / "repo", tmp_path / "run"
-    head = _init_git_repo(repo)
+    head = init_git_repo(repo)
     directory.mkdir()
     attempt = "7" * 32
     drop, identity = ws_drops.create_round_evidence_dir(directory, 1, attempt)
@@ -4433,7 +4084,7 @@ def test_evidence_directory_keeps_large_table_queryable_and_bound(tmp_path):
     import hashlib
 
     repo, directory = tmp_path / "repo", tmp_path / "run"
-    head = _init_git_repo(repo)
+    head = init_git_repo(repo)
     directory.mkdir()
     attempt = "9" * 32
     drop, identity = ws_drops.create_round_evidence_dir(directory, 1, attempt)

@@ -6,6 +6,8 @@
 
 ## 当前交付
 
+[资源与恢复测试](delivery/graph-execution.md#资源与恢复测试)现使用生成的输入检查字节交付与运行持久化。文档目录中的源文件也计入代码预算。Linux 源码验证通过 4,606 项，跳过 20 项。
+
 [Agent 执行与进程所有权](delivery/graph-execution.md#agent-执行与进程所有权)已分离执行与检查职责。五个目标模块均低于 600 行。Linux 源码验证通过 4,307 项，跳过 20 项。
 
 [Autopilot 分派与工作区证据](delivery/graph-execution.md#分派与工作区证据)现使用统一的有界 Git 执行器，并依据冻结记录与原始尝试核验交接。Linux 源码验证通过 4,357 项，跳过 21 项。

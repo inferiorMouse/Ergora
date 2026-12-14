@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+[Resource and recovery tests](delivery/graph-execution.md#resource-and-recovery-tests) now check byte delivery and run persistence with generated inputs. Source files under documentation directories count toward code budgets. Linux source checks passed 4,606 tests with 20 skips.
+
 [Agent execution and process ownership](delivery/graph-execution.md#agent-execution-and-process-ownership) now separate execution from inspection. All five targeted modules are below 600 source lines. Linux source checks passed 4,307 cases with 20 skips.
 
 [Autopilot dispatch and workspace evidence](delivery/graph-execution.md#dispatch-and-workspace-evidence) now share one bounded Git runner and verify handoffs from the frozen run and original attempts. Linux source verification passed 4,357 tests with 21 skips.

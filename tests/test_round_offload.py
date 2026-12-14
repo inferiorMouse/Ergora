@@ -13,7 +13,9 @@ from pathlib import Path
 
 import pytest
 from fixtures import autopilot_support as persistence
+from fixtures.workflow_support import canonical as canonical_json_bytes
 from fixtures.workflow_support import definition, imported, leaf
+from fixtures.workflow_support import sha as canonical_sha256
 
 from ergora.autopilot import (
     _admission,
@@ -33,7 +35,6 @@ from ergora.autopilot import (
 from ergora.autopilot._types import MAX_RUN_STATE_BYTES, ExecContext
 from ergora.configuration import projects
 from ergora.definitions import workflows
-from ergora.identity import canonical_json_bytes, canonical_sha256
 from ergora.storage.state import State
 
 

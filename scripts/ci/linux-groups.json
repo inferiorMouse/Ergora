@@ -15,6 +15,7 @@
     ],
     [
       "tests/test_architecture_boundaries.py",
+      "tests/test_property_invariants.py",
       "tests/test_repo_governance.py",
       "tests/test_budget_jobs.py",
       "tests/test_graph_receipts.py",

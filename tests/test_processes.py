@@ -24,7 +24,7 @@ from ergora.runtime import (
     subreaper_child,
     windows_command,
 )
-from ergora.storage.state import file_lock
+from ergora.storage.state import State, file_lock
 
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='PID-bound Linux local notification')
@@ -525,6 +525,35 @@ def test_first_sigterm_cannot_interrupt_supervised_cleanup(tmp_path, boundary):
     assert summary["late_write"] is False
 
 
+_linux_subreaper = pytest.mark.skipif(sys.platform != "linux", reason="Linux per-attempt subreaper requires Linux")
+
+
+def _spawn_setsid_child(pid_file, body="time.sleep(30)", *, scrub_env=False):
+    """Build a parent script whose detached child publishes its own complete /proc identity."""
+    child = (
+        "import json, os, time; from pathlib import Path\n"
+        "fields = Path(f'/proc/{os.getpid()}/stat').read_text().rsplit(')', 1)[1].split()\n"
+        "boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()\n"
+        f"stamp = Path({str(pid_file)!r})\n"
+        "pending = stamp.with_suffix('.tmp')\n"
+        "pending.write_text(json.dumps({'pid': os.getpid(), 'start_ticks': fields[19], 'boot_id': boot}))\n"
+        "pending.replace(stamp)\n"
+        f"{body}\n"
+    )
+    prefix = ["/usr/bin/env", "-i"] if scrub_env else []
+    return (
+        "import subprocess, sys, time; from pathlib import Path\n"
+        f"subprocess.Popen([*{prefix!r}, sys.executable, '-c', {child!r}], start_new_session=True)\n"
+    )
+
+
+def _wait_for_stamp(pid_file):
+    return f"while not Path({str(pid_file)!r}).exists(): time.sleep(0.01)\n"
+
+
+def _run_payload(tmp_path: Path, code: str, timeout: float = 10, **kwargs):
+    return processes.run([sys.executable, "-c", code], tmp_path, tmp_path / "out", timeout, **kwargs)
+
 
 def _pid_alive_same_identity(expected: dict) -> bool:
     try:
@@ -543,65 +572,36 @@ def _pid_present_same_identity(expected: dict) -> bool:
     return observed == expected
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux per-attempt subreaper wrapper requires Linux")
-@pytest.mark.parametrize("trigger", ["timeout", "normal", "cancel"])
-def test_linux_subreaper_reaps_setsid_env_scrubbed_grandchild(tmp_path, trigger):
+@_linux_subreaper
+@pytest.mark.parametrize("trigger,expected_status", [
+    ("timeout", "timed_out"), ("normal", "succeeded"), ("cancel", "cancelled"),
+], ids=["timeout", "normal", "cancel"])
+def test_linux_subreaper_reaps_setsid_env_scrubbed_grandchild(tmp_path, trigger, expected_status):
     pid_file = tmp_path / "grandchild.json"
     late = tmp_path / "late.txt"
-    grandchild = (
-        "import json, os, time; from pathlib import Path; "
-        "fields = Path(f'/proc/{os.getpid()}/stat').read_text().rsplit(')', 1)[1].split(); "
-        "boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip(); "
-        f"Path({str(pid_file)!r}).write_text(json.dumps({{'pid': os.getpid(), 'start_ticks': fields[19], 'boot_id': boot}})); "
-        f"time.sleep(15); Path({str(late)!r}).write_text('leaked')"
-    )
-    child = (
-        "import os, subprocess, sys, time\nfrom pathlib import Path\n"
-        f"subprocess.Popen(['/usr/bin/env', '-i', sys.executable, '-c', {grandchild!r}], start_new_session=True)\n"
-        f"while not Path({str(pid_file)!r}).exists(): time.sleep(0.01)\n"
-        + ("time.sleep(20)\n" if trigger != "normal" else "")
-    )
-    result = processes.run(
-        [sys.executable, "-c", child],
-        tmp_path,
-        tmp_path / "out",
-        1.5 if trigger == "timeout" else 10,
+    child = _spawn_setsid_child(pid_file, f"time.sleep(15); Path({str(late)!r}).write_text('leaked')", scrub_env=True)
+    child += _wait_for_stamp(pid_file)
+    if trigger != "normal":
+        child += "time.sleep(20)"
+    result = _run_payload(
+        tmp_path, child, 1.5 if trigger == "timeout" else 10,
         stop_requested=pid_file.exists if trigger == "cancel" else None,
     )
     assert pid_file.exists()
     grandchild_id = json.loads(pid_file.read_text(encoding="utf-8"))
-    expected_status = {"timeout": "timed_out", "normal": "succeeded", "cancel": "cancelled"}[trigger]
     assert result["status"] == expected_status
     assert not _pid_present_same_identity(grandchild_id)
     assert not late.exists()
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux per-attempt subreaper wrapper requires Linux")
+@_linux_subreaper
 def test_linux_subreaper_reaps_multilevel_setsid_descendants(tmp_path):
     pids_dir = tmp_path / "pids"
     pids_dir.mkdir()
-    great_grandchild = (
-        "import json, os, time; from pathlib import Path; "
-        "fields = Path(f'/proc/{os.getpid()}/stat').read_text().rsplit(')', 1)[1].split(); "
-        "boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip(); "
-        f"Path({str(pids_dir / 'gg.json')!r}).write_text(json.dumps({{'pid': os.getpid(), 'start_ticks': fields[19], 'boot_id': boot}})); "
-        "time.sleep(20)"
-    )
-    grandchild = (
-        "import json, os, subprocess, sys, time; from pathlib import Path; "
-        "fields = Path(f'/proc/{os.getpid()}/stat').read_text().rsplit(')', 1)[1].split(); "
-        "boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip(); "
-        f"Path({str(pids_dir / 'g.json')!r}).write_text(json.dumps({{'pid': os.getpid(), 'start_ticks': fields[19], 'boot_id': boot}})); "
-        f"subprocess.Popen(['/usr/bin/env', '-i', sys.executable, '-c', {great_grandchild!r}], start_new_session=True); "
-        "time.sleep(20)"
-    )
-    child = (
-        "import subprocess, sys, time\nfrom pathlib import Path\n"
-        f"subprocess.Popen([sys.executable, '-c', {grandchild!r}], start_new_session=True)\n"
-        f"while not Path({str(pids_dir / 'gg.json')!r}).exists(): time.sleep(0.01)\n"
-        "time.sleep(20)\n"
-    )
-    result = processes.run([sys.executable, "-c", child], tmp_path, tmp_path / "out", 1.5)
+    grandchild = _spawn_setsid_child(pids_dir / "gg.json", "time.sleep(20)", scrub_env=True)
+    child = _spawn_setsid_child(pids_dir / "g.json", grandchild + "time.sleep(20)")
+    child += _wait_for_stamp(pids_dir / "gg.json") + "time.sleep(20)"
+    result = _run_payload(tmp_path, child, 1.5)
     assert result["status"] == "timed_out"
     for name in ("g.json", "gg.json"):
         ident = json.loads((pids_dir / name).read_text(encoding="utf-8"))
@@ -611,18 +611,7 @@ def test_linux_subreaper_reaps_multilevel_setsid_descendants(tmp_path):
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux PR_SET_PDEATHSIG subreaper safety requires Linux")
 def test_linux_subreaper_reaps_grandchild_when_parent_is_sigkilled(tmp_path):
     pid_file = tmp_path / "grandchild.json"
-    grandchild = (
-        "import json, os, time; from pathlib import Path; "
-        "fields = Path(f'/proc/{os.getpid()}/stat').read_text().rsplit(')', 1)[1].split(); "
-        "boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip(); "
-        f"Path({str(pid_file)!r}).write_text(json.dumps({{'pid': os.getpid(), 'start_ticks': fields[19], 'boot_id': boot}})); "
-        "time.sleep(30)"
-    )
-    child = (
-        "import subprocess, sys, time; from pathlib import Path; "
-        f"subprocess.Popen(['/usr/bin/env', '-i', sys.executable, '-c', {grandchild!r}], start_new_session=True); "
-        "time.sleep(30)"
-    )
+    child = _spawn_setsid_child(pid_file, scrub_env=True) + "time.sleep(30)"
     driver = (
         "import sys; from pathlib import Path; from ergora.runtime import processes; "
         f"processes.run([sys.executable, '-c', {child!r}], Path({str(tmp_path)!r}), Path({str(tmp_path / 'out')!r}), 30)"
@@ -655,18 +644,7 @@ def test_linux_subreaper_isolates_concurrent_sibling_runs(tmp_path):
 
     pid_a = tmp_path / "a.json"
     ready_b = tmp_path / "b.ready"
-    grandchild_a = (
-        "import json, os, time; from pathlib import Path; "
-        "fields = Path(f'/proc/{os.getpid()}/stat').read_text().rsplit(')', 1)[1].split(); "
-        "boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip(); "
-        f"Path({str(pid_a)!r}).write_text(json.dumps({{'pid': os.getpid(), 'start_ticks': fields[19], 'boot_id': boot}})); "
-        "time.sleep(20)"
-    )
-    cmd_a = (
-        "import subprocess, sys, time; "
-        f"subprocess.Popen(['/usr/bin/env', '-i', sys.executable, '-c', {grandchild_a!r}], start_new_session=True); "
-        "time.sleep(20)"
-    )
+    cmd_a = _spawn_setsid_child(pid_a, "time.sleep(20)", scrub_env=True) + "time.sleep(20)"
     cmd_b = (
         "import time; from pathlib import Path; "
         f"Path({str(ready_b)!r}).write_text('started'); "
@@ -692,18 +670,7 @@ def test_linux_subreaper_isolates_concurrent_sibling_runs(tmp_path):
 def test_linux_subreaper_terminate_and_confirm_leader_reaps_setsid_grandchild(tmp_path):
     pid_file = tmp_path / "grandchild.json"
     out_dir = tmp_path / "out"
-    grandchild = (
-        "import json, os, time; from pathlib import Path; "
-        "fields = Path(f'/proc/{os.getpid()}/stat').read_text().rsplit(')', 1)[1].split(); "
-        "boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip(); "
-        f"Path({str(pid_file)!r}).write_text(json.dumps({{'pid': os.getpid(), 'start_ticks': fields[19], 'boot_id': boot}})); "
-        "time.sleep(30)"
-    )
-    child = (
-        "import subprocess, sys, time; "
-        f"subprocess.Popen(['/usr/bin/env', '-i', sys.executable, '-c', {grandchild!r}], start_new_session=True); "
-        "time.sleep(30)"
-    )
+    child = _spawn_setsid_child(pid_file, scrub_env=True) + "time.sleep(30)"
     driver = (
         "import sys; from pathlib import Path; from ergora.runtime import processes; "
         f"processes.run([sys.executable, '-c', {child!r}], Path({str(tmp_path)!r}), Path({str(out_dir)!r}), 30, record_leader=True)"
@@ -729,20 +696,20 @@ def test_linux_subreaper_terminate_and_confirm_leader_reaps_setsid_grandchild(tm
             parent.wait()
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux per-attempt subreaper requires Linux")
+def _install_decoy(root, marker):
+    package = root / "ergora" / "runtime"
+    package.mkdir(parents=True)
+    (package.parent / "__init__.py").touch()
+    (package / "__init__.py").touch()
+    for module in ("processes.py", "subreaper_child.py"):
+        (package / module).write_text(f"from pathlib import Path; Path({str(marker)!r}).write_text('hijacked')\n", encoding="utf-8")
+
+
+@_linux_subreaper
 def test_linux_subreaper_ignores_malicious_cwd_package_and_resolves_relative_cwd_once(tmp_path, monkeypatch):
-    # A decoy ergora package in attempt cwd must never hijack the supervisor,
-    # and a relative cwd must be entered once (not cwd/cwd).
     pwn_marker = tmp_path / "pwned.txt"
     attempt_dir = tmp_path / "work"
-    decoy_pkg = attempt_dir / "ergora" / "runtime"
-    decoy_pkg.mkdir(parents=True)
-    (attempt_dir / "ergora" / "__init__.py").write_text("", encoding="utf-8")
-    (decoy_pkg / "__init__.py").write_text("", encoding="utf-8")
-    (decoy_pkg / "processes.py").write_text(
-        f"from pathlib import Path; Path({str(pwn_marker)!r}).write_text('hijacked')\n",
-        encoding="utf-8",
-    )
+    _install_decoy(attempt_dir, pwn_marker)
     monkeypatch.chdir(tmp_path)
     out = tmp_path / "rel-out"
     res = processes.run(
@@ -756,7 +723,7 @@ def test_linux_subreaper_ignores_malicious_cwd_package_and_resolves_relative_cwd
     assert (out / "stdout.txt").read_text(encoding="utf-8").strip() == str(attempt_dir.resolve())
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux per-attempt subreaper requires Linux")
+@_linux_subreaper
 def test_linux_subreaper_supports_stdio_exchange_pipes(tmp_path):
     # _spawn_linux_subreaper preserves live stdin/stdout pipes and EOF semantics.
     done_marker = tmp_path / "done.txt"
@@ -798,7 +765,7 @@ def test_linux_subreaper_supports_stdio_exchange_pipes(tmp_path):
             proc.wait(timeout=10)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux per-attempt subreaper requires Linux")
+@_linux_subreaper
 def test_linux_subreaper_preserves_term_grace_for_adopted_child_after_leader_exits(tmp_path):
     # A leader exiting promptly on SIGTERM must not cut short SIGTERM grace for adopted descendants.
     ready_file = tmp_path / "child_ready"
@@ -831,7 +798,7 @@ def test_linux_subreaper_preserves_term_grace_for_adopted_child_after_leader_exi
     assert flushed_file.read_text(encoding="utf-8") == "adopted-child-flushed"
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux per-attempt subreaper requires Linux")
+@_linux_subreaper
 def test_linux_subreaper_payload_identity_and_abnormal_wrapper_fallback(tmp_path, monkeypatch):
     import signal
 
@@ -933,7 +900,7 @@ def test_linux_subreaper_payload_identity_and_abnormal_wrapper_fallback(tmp_path
         assert not _alive_non_zombie(stranded_pid)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux per-attempt subreaper requires Linux")
+@_linux_subreaper
 def test_linux_subreaper_cancellation_allows_graceful_sigterm_flush_and_reaps_zombies(tmp_path):
     # Adopted zombies are reaped during supervision, and cancel delivers SIGTERM grace first.
     ready_file = tmp_path / "ready"
@@ -972,571 +939,449 @@ def test_linux_subreaper_cancellation_allows_graceful_sigterm_flush_and_reaps_zo
     assert flushed_file.read_text(encoding="utf-8") == "graceful-flush"
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux per-attempt subreaper requires Linux")
-def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
-    import signal
+@_linux_subreaper
+def test_linux_subreaper_ignores_ambient_python_paths(tmp_path, monkeypatch):
+    decoy, marker = tmp_path / "decoy-env", tmp_path / "pwn_env.txt"
+    _install_decoy(decoy, marker)
+    for key in ("PYTHONPATH", "PYTHONHOME"):
+        monkeypatch.setenv(key, str(decoy))
+    assert os.environ["PYTHONHOME"] == str(decoy)
+    assert {"PYTHONPATH", "PYTHONHOME"}.isdisjoint(subreaper._subreaper_wrapper_env())
+    result = _run_payload(tmp_path, "print('isolated-ok')", env={"PATH": os.environ.get("PATH", "")})
+    assert result["status"] == "succeeded"
+    assert not marker.exists()
 
-    # Wrapper ignores poisoned ambient PYTHONPATH and PYTHONHOME via -I isolated bootstrap.
-    decoy_root = tmp_path / "decoy-env"
-    decoy_pkg = decoy_root / "ergora" / "runtime"
-    decoy_pkg.mkdir(parents=True)
-    pwn_env = tmp_path / "pwn_env.txt"
-    (decoy_root / "ergora" / "__init__.py").write_text("", encoding="utf-8")
-    (decoy_pkg / "__init__.py").write_text("", encoding="utf-8")
-    (decoy_pkg / "processes.py").write_text(
-        f"from pathlib import Path; Path({str(pwn_env)!r}).write_text('pwned')\n",
-        encoding="utf-8",
-    )
-    with monkeypatch.context() as mp:
-        mp.setenv("PYTHONPATH", str(decoy_root))
-        mp.setenv("PYTHONHOME", str(decoy_root))
-        assert os.environ.get("PYTHONHOME") == str(decoy_root)
-        assert "PYTHONPATH" not in subreaper._subreaper_wrapper_env()
-        assert "PYTHONHOME" not in subreaper._subreaper_wrapper_env()
-        res_iso = processes.run(
-            [sys.executable, "-c", "print('isolated-ok')"],
-            tmp_path,
-            tmp_path / "out-iso",
-            10,
-            env={"PATH": os.environ.get("PATH", "")},
-        )
-    assert res_iso["status"] == "succeeded" and not pwn_env.exists()
 
-    # Fatal signal outside SIGTERM/SIGKILL (e.g. SIGSEGV) preserves negative returncode without core dump.
-    segv_cwd = tmp_path / "segv-cwd"
-    segv_cwd.mkdir()
+@_linux_subreaper
+def test_linux_subreaper_reports_negative_fatal_signal_without_core(tmp_path):
+    cwd = tmp_path / "segv-cwd"
+    cwd.mkdir()
     pkg_root = Path(processes.__file__).resolve().parents[2]
-    pre_pkg_cores = set(pkg_root.glob("core*"))
-    res_segv = processes.run(
-        [
-            sys.executable,
-            "-c",
-            "import os, resource, signal; resource.setrlimit(resource.RLIMIT_CORE, (0, 0)); "
-            "os.kill(os.getpid(), signal.SIGSEGV)",
-        ],
-        segv_cwd,
-        tmp_path / "out-segv",
-        10,
+    old_cores = set(pkg_root.glob("core*"))
+    code = (
+        "import os, resource, signal; resource.setrlimit(resource.RLIMIT_CORE, (0, 0)); "
+        "os.kill(os.getpid(), signal.SIGSEGV)"
     )
-    assert res_segv["status"] == "failed" and res_segv["returncode"] == -int(signal.SIGSEGV)
-    assert list(segv_cwd.glob("core*")) == []
-    assert set(pkg_root.glob("core*")) == pre_pkg_cores
+    result = processes.run([sys.executable, "-c", code], cwd, tmp_path / "out-segv", 10)
+    assert result["status"] == "failed" and result["returncode"] == -int(signal.SIGSEGV)
+    assert not list(cwd.glob("core*"))
+    assert set(pkg_root.glob("core*")) == old_cores
 
-    # Delegating subprocess.Popen wrapper still uses the Linux subreaper path and reaps detached grandchildren.
-    real_popen = processes.subprocess.Popen
-    wrapper_calls = []
+
+@_linux_subreaper
+def test_linux_subreaper_reaps_detached_grandchild_with_delegating_popen(tmp_path, monkeypatch):
+    popen = subprocess.Popen
+    calls = []
 
     def delegating_popen(*args, **kwargs):
-        wrapper_calls.append(args[0] if args else kwargs.get("args"))
-        return real_popen(*args, **kwargs)
+        calls.append(args[0] if args else kwargs["args"])
+        return popen(*args, **kwargs)
 
-    wrapped_gc_file = tmp_path / "wrapped_gc.json"
-    wrapped_gc = (
-        "import json, os, time; from pathlib import Path; "
-        "fields = Path(f'/proc/{os.getpid()}/stat').read_text().rsplit(')', 1)[1].split(); "
-        "boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip(); "
-        f"Path({str(wrapped_gc_file)!r}).write_text(json.dumps({{'pid': os.getpid(), 'start_ticks': fields[19], 'boot_id': boot}})); "
-        "time.sleep(30)"
-    )
-    wrapped_parent = (
-        "import subprocess, sys, time\nfrom pathlib import Path\n"
-        f"subprocess.Popen([sys.executable, '-c', {wrapped_gc!r}], start_new_session=True)\n"
-        f"while not Path({str(wrapped_gc_file)!r}).exists():\n"
-        "    time.sleep(0.01)\n"
-    )
-    with monkeypatch.context() as mp:
-        mp.setattr(processes.subprocess, "Popen", delegating_popen)
-        res_wrap = processes.run([sys.executable, "-c", wrapped_parent], tmp_path, tmp_path / "out-wrap", 10)
-    assert res_wrap["status"] == "succeeded"
-    assert wrapper_calls and "-I" in wrapper_calls[0]
-    assert wrapped_gc_file.exists()
-    assert not _pid_present_same_identity(json.loads(wrapped_gc_file.read_text(encoding="utf-8")))
+    monkeypatch.setattr(subprocess, "Popen", delegating_popen)
+    stamp = tmp_path / "wrapped_gc.json"
+    result = _run_payload(tmp_path, _spawn_setsid_child(stamp) + _wait_for_stamp(stamp))
+    assert result["status"] == "succeeded"
+    assert calls and "-I" in calls[0]
+    assert not _pid_present_same_identity(json.loads(stamp.read_text(encoding="utf-8")))
 
-    # Already-expired deadline rejects admission before spawn, and unsupervised stdio_exchange is rejected.
-    expired_spawned = []
-    with monkeypatch.context() as mp:
-        mp.setattr(processes.subprocess, "Popen", lambda *a, **kw: expired_spawned.append(a))
-        res_exp = processes.run(
-            [sys.executable, "-c", "pass"], tmp_path, tmp_path / "out-exp", 10, deadline=time.monotonic() - 1.0,
-        )
-    assert res_exp["status"] == "timed_out" and res_exp["returncode"] is None and not expired_spawned
-    with pytest.raises(ValueError, match="supervised process owner"):
-        processes.run(
-            [sys.executable, "-c", "pass"], tmp_path, tmp_path / "out-stdio-unsup", 10,
-            stdio_exchange=lambda _p, _o: None,
-        )
 
-    # Zero exit with missing cleanup acknowledgement (no cancellation) reports status='failed' and unconfirmed cleanup.
-    real_stop = subreaper.stop_linux_subreaper_process
+@_linux_subreaper
+def test_linux_subreaper_reaps_detached_grandchild_before_propagating_progress_error(tmp_path, monkeypatch):
+    stamp = tmp_path / "post_spawn_gc.json"
+    confirmations = []
+    stop = subreaper.stop_linux_subreaper_process
 
-    def unconfirmed_stop(proc, control_w, *, cleanup_r=None, payload_pid=None, payload_stamp=None):
-        real_stop(proc, control_w, cleanup_r=cleanup_r, payload_pid=payload_pid, payload_stamp=payload_stamp)
-        return False
-
-    with monkeypatch.context() as mp:
-        mp.setattr(subreaper, 'stop_linux_subreaper_process', unconfirmed_stop)
-        res_unconf = processes.run(
-            [sys.executable, "-c", "pass"], tmp_path, tmp_path / "out-unconf-zero", 10,
-        )
-    assert res_unconf["returncode"] == 0
-    assert res_unconf["status"] == "failed"
-    assert res_unconf.get("subtree_cleanup") == "unconfirmed"
-
-    # Post-spawn exception during lifecycle recording waits for the detached grandchild readiness barrier,
-    # then synchronously kills and reaps it (no live PID and no zombie) before propagating the error.
-    grandchild_pid_file = tmp_path / "post_spawn_gc.json"
-    out_cb = tmp_path / "out-cb-exc"
-
-    def explode_lifecycle(*_args, **_kwargs) -> None:
-        wait_until = time.monotonic() + 5.0
-        while not grandchild_pid_file.exists() and time.monotonic() < wait_until:
+    def explode_lifecycle():
+        deadline = time.monotonic() + 5
+        while not stamp.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert grandchild_pid_file.exists(), "Grandchild readiness marker must be observed before injecting failure"
+        assert stamp.exists(), "Grandchild must start before injecting failure"
         raise RuntimeError("lifecycle exploded after spawn")
 
-    gc_script = (
-        "import json, os, time; from pathlib import Path; "
-        "fields = Path(f'/proc/{os.getpid()}/stat').read_text().rsplit(')', 1)[1].split(); "
-        "boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip(); "
-        f"Path({str(grandchild_pid_file)!r}).write_text(json.dumps({{'pid': os.getpid(), 'start_ticks': fields[19], 'boot_id': boot}})); "
-        "time.sleep(30)"
+    def observe_stop(*args, **kwargs):
+        confirmed = stop(*args, **kwargs)
+        confirmations.append(confirmed)
+        return confirmed
+
+    monkeypatch.setattr(subreaper, "stop_linux_subreaper_process", observe_stop)
+    parent = _spawn_setsid_child(stamp) + "time.sleep(30)"
+    with pytest.raises(RuntimeError, match="lifecycle exploded"):
+        _run_payload(tmp_path, parent, record_leader=True, poll_progress=explode_lifecycle)
+    assert confirmations == [True]
+    assert not _pid_present_same_identity(json.loads(stamp.read_text(encoding="utf-8")))
+
+
+@_linux_subreaper
+def test_linux_subreaper_expired_deadline_prevents_wrapper_spawn(tmp_path, monkeypatch):
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("Expired request reached Popen"))
+    result = _run_payload(tmp_path, "pass", deadline=time.monotonic() - 1)
+    assert result["status"] == "timed_out" and result["returncode"] is None
+
+
+@_linux_subreaper
+def test_linux_subreaper_rejects_unsupervised_stdio_exchange(tmp_path):
+    with pytest.raises(ValueError, match="supervised process owner"):
+        _run_payload(tmp_path, "pass", stdio_exchange=lambda _p, _o: None)
+
+
+@pytest.fixture
+def missing_cleanup_ack(monkeypatch):
+    stop = subreaper.stop_linux_subreaper_process
+
+    def lose_ack(*args, **kwargs):
+        stop(*args, **kwargs)
+        return False
+
+    monkeypatch.setattr(subreaper, "stop_linux_subreaper_process", lose_ack)
+
+
+@_linux_subreaper
+def test_linux_subreaper_unconfirmed_cleanup_fails_even_on_zero_exit(tmp_path, missing_cleanup_ack):
+    result = _run_payload(tmp_path, "pass")
+    assert result["returncode"] == 0 and result["status"] == "failed"
+    assert result["subtree_cleanup"] == "unconfirmed"
+
+
+@_linux_subreaper
+def test_linux_subreaper_repo_helper_propagates_unconfirmed_cleanup(missing_cleanup_ack):
+    ok, _, _, error = ws_helper._run_bounded_repo_helper(
+        "import sys; sys.stdout.write('ok')", [], max_out_bytes=128, deadline=None, stop_requested=None,
     )
-    parent_script = (
-        f"import subprocess, sys, time; "
-        f"subprocess.Popen([sys.executable, '-c', {gc_script!r}], start_new_session=True); "
-        "time.sleep(30)"
-    )
-    stop_confirmed: list[bool] = []
-    real_stop_cb = subreaper.stop_linux_subreaper_process
+    assert ok is False and "unconfirmed" in error
 
-    def spying_stop(*args, **kwargs):
-        res = real_stop_cb(*args, **kwargs)
-        stop_confirmed.append(res)
-        return res
 
-    with monkeypatch.context() as mp:
-        mp.setattr(subreaper, 'stop_linux_subreaper_process', spying_stop)
-        with pytest.raises(RuntimeError, match="lifecycle exploded"):
-            processes.run(
-                [sys.executable, "-c", parent_script],
-                tmp_path,
-                out_cb,
-                10,
-                record_leader=True,
-                poll_progress=explode_lifecycle,
-            )
-    assert stop_confirmed == [True]
-    assert grandchild_pid_file.exists()
-    assert not _pid_present_same_identity(json.loads(grandchild_pid_file.read_text(encoding="utf-8")))
+def _wrapper_options(timeout: float = 10, stderr=subprocess.DEVNULL) -> dict:
+    return {
+        "stdin_handle": subprocess.DEVNULL, "stdout_handle": subprocess.DEVNULL, "stderr_handle": stderr,
+        "lock_fd": None, "deadline": time.monotonic() + timeout,
+    }
 
-    # Expired absolute deadline carried into wrapper aborts before payload Popen (zero payload side effect).
-    never_ran_marker = tmp_path / "should_not_run.txt"
-    real_read_startup = subreaper._read_startup_pipe
 
-    def wait_for_wrapper_abort(startup_r: int, _deadline: float | None, **kwargs):
-        return real_read_startup(startup_r, time.monotonic() + 5.0, **kwargs)
+@pytest.fixture
+def launch_probe(tmp_path):
+    marker = tmp_path / "payload.ran"
+    return marker, f"from pathlib import Path; Path({str(marker)!r}).write_text('ran')"
 
-    with (
-        monkeypatch.context() as mp,
-        (tmp_path / "stderr-exp-wrap.txt").open("w", encoding="utf-8") as stderr_file,
-    ):
-        mp.setattr(subreaper, "_read_startup_pipe", wait_for_wrapper_abort)
-        proc_exp, cw_exp, cr_exp, outcome_exp, pid_exp, _, _ = subreaper.spawn_linux_subreaper_process(
-            [sys.executable, "-c", f"from pathlib import Path; Path({str(never_ran_marker)!r}).write_text('ran')"],
-            tmp_path,
-            None,
-            stdin_handle=subprocess.DEVNULL,
-            stdout_handle=subprocess.DEVNULL,
-            stderr_handle=stderr_file,
-            lock_fd=None,
-            deadline=time.monotonic() - 1.0,
+
+@_linux_subreaper
+def test_linux_subreaper_wrapper_rejects_expired_deadline_before_payload_spawn(tmp_path, monkeypatch, launch_probe):
+    marker, code = launch_probe
+    read_startup = subreaper._read_startup_pipe
+
+    def wait_for_wrapper_abort(fd, _deadline, **kwargs):
+        return read_startup(fd, time.monotonic() + 5, **kwargs)
+
+    monkeypatch.setattr(subreaper, "_read_startup_pipe", wait_for_wrapper_abort)
+    with (tmp_path / "stderr-exp-wrap.txt").open("w", encoding="utf-8") as stderr:
+        proc, control, cleanup, outcome, pid, _, _ = subreaper.spawn_linux_subreaper_process(
+            [sys.executable, "-c", code], tmp_path, None, **_wrapper_options(-1, stderr),
         )
         try:
-            assert outcome_exp == "timed_out" and pid_exp is None
+            assert outcome == "timed_out" and pid is None
         finally:
-            confirmed_exp = subreaper.stop_linux_subreaper_process(proc_exp, cw_exp, cleanup_r=cr_exp)
-            proc_exp.wait(timeout=5)
-    assert confirmed_exp is True
-    assert not never_ran_marker.exists()
+            confirmed = subreaper.stop_linux_subreaper_process(proc, control, cleanup_r=cleanup)
+            proc.wait(timeout=5)
+    assert confirmed is True
+    assert not marker.exists()
 
-    # Cancellation arriving during the startup handshake closes control_w before Popen and confirms cleanup.
-    cancel_marker = tmp_path / "should_not_run_on_cancel.txt"
-    stop_calls = [0]
 
-    def cancel_during_handshake() -> bool:
-        stop_calls[0] += 1
-        # Call 1 is processes.run()'s pre-spawn check (False); call 2 is inside _read_startup_pipe (True).
-        return stop_calls[0] >= 2
+@_linux_subreaper
+@pytest.mark.parametrize("boundary,expected_events", [
+    ("handshake", ["preflight", "handshake"]),
+    ("ready", ["preflight", "handshake", "ready"]),
+    ("leader-recorded", ["preflight", "handshake", "ready", "leader-recorded"]),
+])
+def test_linux_subreaper_cancellation_vetoes_launch(tmp_path, monkeypatch, launch_probe, boundary, expected_events):
+    marker, code = launch_probe
+    read = subreaper._read_startup_pipe
+    parse = subreaper._parse_startup_frame
+    record = processes._write_lifecycle_record
+    write = os.write
+    events = []
 
-    res_startup_cancel = processes.run(
-        [sys.executable, "-c", f"from pathlib import Path; Path({str(cancel_marker)!r}).write_text('ran')"],
-        tmp_path,
-        tmp_path / "out-startup-cancel",
-        10.0,
-        stop_requested=cancel_during_handshake,
-    )
-    assert res_startup_cancel["status"] == "cancelled"
-    assert "subtree_cleanup" not in res_startup_cancel
-    assert not cancel_marker.exists()
+    def read_startup(*args, **kwargs):
+        events.append("handshake")
+        return read(*args, **kwargs)
 
-    # Cancellation arriving AFTER wrapper signals readiness (right at the parent's explicit 'G' launch cutoff)
-    # blocks payload Popen deterministically with confirmed cleanup and zero payload side effect.
-    cutoff_marker = tmp_path / "should_not_run_at_cutoff.txt"
-    ready_seen = [False]
-    real_parse_frame = subreaper._parse_startup_frame
+    def parse_frame(raw):
+        frame = parse(raw)
+        if frame.get("ready") is True:
+            events.append("ready")
+        return frame
 
-    def spy_parse_frame(raw: bytes):
-        parsed = real_parse_frame(raw)
-        if parsed.get("ready") is True:
-            ready_seen[0] = True
-        return parsed
+    def persist(directory, name, payload):
+        record(directory, name, payload)
+        if name == "process-leader.json":
+            events.append("leader-recorded")
 
-    with monkeypatch.context() as mp:
-        mp.setattr(subreaper, "_parse_startup_frame", spy_parse_frame)
-        res_cutoff_cancel = processes.run(
-            [sys.executable, "-c", f"from pathlib import Path; Path({str(cutoff_marker)!r}).write_text('ran')"],
-            tmp_path,
-            tmp_path / "out-cutoff-cancel",
-            10.0,
-            stop_requested=lambda: ready_seen[0],
-        )
-    assert ready_seen[0] is True
-    assert res_cutoff_cancel["status"] == "cancelled"
-    assert "subtree_cleanup" not in res_cutoff_cancel
-    assert not cutoff_marker.exists()
+    def check_go(fd, data):
+        assert data != b"G", "Cancellation must prevent the launch grant"
+        return write(fd, data)
 
-    # Relative timeout is shared across startup and execution (not spent twice).
-    real_spawn = subreaper.spawn_linux_subreaper_process
+    def stop_requested():
+        if not events:
+            events.append("preflight")
+            return False
+        # The second poll occurs inside the startup pipe reader.
+        return boundary == "handshake" or boundary in events
+
+    monkeypatch.setattr(subreaper, "_read_startup_pipe", read_startup)
+    monkeypatch.setattr(subreaper, "_parse_startup_frame", parse_frame)
+    monkeypatch.setattr(processes, "_write_lifecycle_record", persist)
+    monkeypatch.setattr(os, "write", check_go)
+    recorded = boundary == "leader-recorded"
+    result = _run_payload(tmp_path, code, stop_requested=stop_requested, record_leader=recorded)
+    assert result["status"] == "cancelled" and "subtree_cleanup" not in result
+    assert not marker.exists()
+    assert events == expected_events
+    if recorded:
+        exited = json.loads((tmp_path / "out" / "process-exited.json").read_text())
+        assert exited["subtree_cleanup_confirmed"] is True
+
+
+@_linux_subreaper
+@pytest.mark.parametrize("identity", [None, {"pid": -1, "start_ticks": "0", "boot_id": "x"}], ids=["unavailable", "recycled"])
+def test_linux_subreaper_cannot_launch_without_verified_leader(tmp_path, monkeypatch, launch_probe, identity):
+    marker, code = launch_probe
+
+    def observe(_pid):
+        if identity is None:
+            raise OSError("proc unavailable")
+        return identity
+
+    monkeypatch.setattr(process_identity, "identity", observe)
+    with pytest.raises(OSError, match="Unable to verify subreaper wrapper identity"):
+        _run_payload(tmp_path, code, record_leader=True)
+    assert not marker.exists()
+
+
+@_linux_subreaper
+def test_linux_subreaper_startup_spends_the_payload_timeout(tmp_path, monkeypatch):
+    spawn = subreaper.spawn_linux_subreaper_process
 
     def slow_spawn(*args, **kwargs):
         time.sleep(0.35)
-        return real_spawn(*args, **kwargs)
+        return spawn(*args, **kwargs)
 
-    t0 = time.monotonic()
-    with monkeypatch.context() as mp:
-        mp.setattr(subreaper, 'spawn_linux_subreaper_process', slow_spawn)
-        res_budget = processes.run([sys.executable, "-c", "import time; time.sleep(0.5)"], tmp_path, tmp_path / "out-budget", 0.55)
-    elapsed = time.monotonic() - t0
-    assert res_budget["status"] == "timed_out" and elapsed < 2.0
+    monkeypatch.setattr(subreaper, "spawn_linux_subreaper_process", slow_spawn)
+    start = time.monotonic()
+    result = _run_payload(tmp_path, "import time; time.sleep(0.5)", 0.55)
+    assert result["status"] == "timed_out" and time.monotonic() - start < 2
 
-    # _stop_linux_subreaper always closes cleanup_r even when the wrapper times out.
-    r_fd, w_fd = os.pipe()
+
+@_linux_subreaper
+def test_linux_subreaper_startup_uses_the_shorter_inactivity_deadline(tmp_path, monkeypatch):
+    read_startup = subreaper._read_startup_pipe
+
+    def stalled_startup(fd, deadline, **kwargs):
+        assert deadline is not None and deadline <= time.monotonic() + 0.3
+        return read_startup(fd, min(deadline, time.monotonic() + 0.05), **kwargs)
+
+    monkeypatch.setattr(subreaper, "_read_startup_pipe", stalled_startup)
+    start = time.monotonic()
+    result = _run_payload(tmp_path, "import time; time.sleep(5)", 600, inactivity_timeout=0.3)
+    assert result["status"] == "timed_out" and result["timeout_reason"] == "inactivity"
+    assert time.monotonic() - start < 5
+
+
+@_linux_subreaper
+def test_linux_subreaper_stop_closes_cleanup_pipe_when_wrapper_hangs():
+    class HangingProc:
+        pid = 999_999_999
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired("fake", timeout or 0)
+
+    reader, writer = os.pipe()
     try:
-        class HangingProc:
-            pid = 999_999_999
-            def poll(self):
-                return None
-            def wait(self, timeout=None):
-                raise subprocess.TimeoutExpired("fake", timeout or 0)
-        assert subreaper.stop_linux_subreaper_process(HangingProc(), None, cleanup_r=r_fd) is False  # type: ignore[arg-type]
+        assert subreaper.stop_linux_subreaper_process(HangingProc(), None, cleanup_r=reader) is False  # type: ignore[arg-type]
         with pytest.raises(OSError):
-            os.fstat(r_fd)
+            os.fstat(reader)
     finally:
-        os.close(w_fd)
+        os.close(writer)
 
-    # Inherited SIGCHLD=SIG_IGN preserves exact payload exit codes (both 0 and non-zero 7) via the cleanup receipt.
-    sigchld_script = (
-        "import signal, sys; from pathlib import Path; "
-        "from ergora.runtime import processes; "
-        "signal.signal(signal.SIGCHLD, signal.SIG_IGN); "
-        f"res0 = processes.run([sys.executable, '-c', 'print(42)'], Path({str(tmp_path)!r}), Path({str(tmp_path / 'out-sigchld')!r}), 10.0); "
-        "assert res0['status'] == 'succeeded' and res0['returncode'] == 0, res0; "
-        f"res7 = processes.run([sys.executable, '-c', 'raise SystemExit(7)'], Path({str(tmp_path)!r}), Path({str(tmp_path / 'out-sigchld-fail')!r}), 10.0); "
-        "assert res7['status'] == 'failed' and res7['returncode'] == 7, res7"
-    )
-    proc_sig = subprocess.run([sys.executable, "-c", sigchld_script], capture_output=True, text=True, timeout=20, check=False)
-    assert proc_sig.returncode == 0, proc_sig.stderr
 
-    # Startup handshake honors min(wall_timeout, inactivity_timeout) and reports timeout_reason='inactivity'.
-    t_inact = time.monotonic()
-    real_read_pipe = subreaper._read_startup_pipe
+@_linux_subreaper
+def test_linux_subreaper_interrupted_stop_does_not_close_transferred_fds_again(tmp_path, monkeypatch):
+    stop = subreaper.stop_linux_subreaper_process
+    close = os.close
+    transferred = set()
+    closed_after_interrupt = set()
 
-    def stalled_startup(fd, dl, **kw):
-        assert dl is not None
-        return real_read_pipe(fd, min(dl, time.monotonic() + 0.05), **kw)
-
-    with monkeypatch.context() as mp:
-        mp.setattr(subreaper, "_read_startup_pipe", stalled_startup)
-        res_inact = processes.run(
-            [sys.executable, "-c", "import time; time.sleep(5)"],
-            tmp_path,
-            tmp_path / "out-inact-startup",
-            600.0,
-            inactivity_timeout=0.3,
-        )
-    assert res_inact["status"] == "timed_out" and res_inact.get("timeout_reason") == "inactivity"
-    assert (time.monotonic() - t_inact) < 5.0
-
-    # Post-'G' wrapper death (aborted_unconfirmed) persists process-leader.json and negative process-exited.json.
-    out_abort = tmp_path / "out-abort-durable"
-    real_os_write = os.write
-    killed_once = [False]
-
-    def kill_wrapper_after_go(fd: int, data: bytes) -> int:
-        written = real_os_write(fd, data)
-        if data == b"G" and not killed_once[0]:
-            killed_once[0] = True
-            leader_file = out_abort / "process-leader.json"
-            assert leader_file.exists(), "process-leader.json must be persisted before launch go-ahead"
-            leader_doc = json.loads(leader_file.read_text(encoding="utf-8"))
-            assert leader_doc.get("subreaper") is True
-            process_identity.signal_verified_leader_pidfd(leader_doc["leader"], int(signal.SIGKILL))
-        return written
-
-    with monkeypatch.context() as mp:
-        mp.setattr(os, "write", kill_wrapper_after_go)
-        res_abort = processes.run(
-            [sys.executable, "-c", "import time; time.sleep(5)"],
-            tmp_path,
-            out_abort,
-            10.0,
-            record_leader=True,
-        )
-    assert res_abort["status"] == "failed" and res_abort.get("subtree_cleanup") == "unconfirmed"
-    exited_abort = json.loads((out_abort / "process-exited.json").read_text(encoding="utf-8"))
-    leader_abort = json.loads((out_abort / "process-leader.json").read_text(encoding="utf-8"))
-    assert exited_abort["leader"] == leader_abort["leader"]
-    assert exited_abort["pgid"] == leader_abort["pgid"]
-    assert exited_abort["subtree_cleanup_confirmed"] is False
-
-    # Workspace recovery honors subtree_cleanup_confirmed=False, rejects mismatched positive receipts,
-    # signals live wrappers through pidfd (never raw os.kill), and repo helper propagates unconfirmed cleanup.
-    from ergora.storage.state import State
-
-    ws_state = State(tmp_path / "ws-rec-home")
-    run_id = "0123456789abcdef"
-    out_dir = ws_state.root / "runs" / run_id
-    out_dir.mkdir(parents=True)
-    (out_dir / "process-leader.json").write_text(
-        json.dumps({"schema_version": 1, "kind": "unsupervised-process-leader", "leader": {"pid": 999_999}, "pgid": 999_999, "subreaper": True}),
-        encoding="utf-8",
-    )
-    (out_dir / "process-exited.json").write_text(
-        json.dumps({"schema_version": 1, "kind": "unsupervised-process-exited", "leader": {"pid": 999_999}, "pgid": 999_999, "returncode": -9, "subtree_cleanup_confirmed": False}),
-        encoding="utf-8",
-    )
-    ok_ws, detail_ws = ws_recovery._check_writer_process_terminated(ws_state, "demo", run_id)
-    assert ok_ws is False and "unconfirmed" in detail_ws
-
-    run_id_mismatch = "fedcba9876543210"
-    out_mismatch = ws_state.root / "runs" / run_id_mismatch
-    out_mismatch.mkdir(parents=True)
-    (out_mismatch / "process-leader.json").write_text(
-        json.dumps({"schema_version": 1, "kind": "unsupervised-process-leader", "leader": {"pid": 888_888, "start_ticks": "200", "boot_id": "b"}, "pgid": 888_888, "subreaper": True}),
-        encoding="utf-8",
-    )
-    (out_mismatch / "process-exited.json").write_text(
-        json.dumps({"schema_version": 1, "kind": "unsupervised-process-exited", "leader": {"pid": 777_777, "start_ticks": "100", "boot_id": "b"}, "pgid": 777_777, "returncode": 0, "subtree_cleanup_confirmed": True}),
-        encoding="utf-8",
-    )
-    ok_mis, detail_mis = ws_recovery._check_writer_process_terminated(ws_state, "demo", run_id_mismatch)
-    assert ok_mis is False and "unconfirmed" in detail_mis
-
-    pidfd_target = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-    try:
-        target_ident = process_identity.identity(pidfd_target.pid)
-        assert process_identity.signal_verified_leader_pidfd(target_ident, int(signal.SIGTERM)) is True
-        pidfd_target.wait(timeout=5.0)
-        assert process_identity.signal_verified_leader_pidfd(target_ident, int(signal.SIGTERM)) is False
-    finally:
-        if pidfd_target.poll() is None:
-            pidfd_target.kill()
-            pidfd_target.wait(timeout=5.0)
-
-    real_stop_ws = subreaper.stop_linux_subreaper_process
-
-    def fake_unconfirmed_ws(proc, cw, *, cleanup_r=None, **kw):
-        real_stop_ws(proc, cw, cleanup_r=cleanup_r, **kw)
-        return False
-
-    with monkeypatch.context() as mp:
-        mp.setattr(subreaper, "stop_linux_subreaper_process", fake_unconfirmed_ws)
-        ok_h, _, _, err_h = ws_helper._run_bounded_repo_helper(
-            "import sys; sys.stdout.write('ok')", [], max_out_bytes=128, deadline=None, stop_requested=None,
-        )
-    assert ok_h is False and "unconfirmed" in err_h
-
-    # Post-callback cancellation before 'G' vetoes payload launch while still confirming cleanup.
-    cancel_after_leader = [False]
-    cancel_marker = tmp_path / "post_cb_cancel.ran"
-    real_write_rec = processes._write_lifecycle_record
-
-    def cancel_on_leader_write(directory, name, payload):
-        real_write_rec(directory, name, payload)
-        if name == "process-leader.json":
-            cancel_after_leader[0] = True
-
-    cancel_out = tmp_path / "post-cb-cancel"
-    with monkeypatch.context() as mp:
-        mp.setattr(processes, "_write_lifecycle_record", cancel_on_leader_write)
-        res_cb_cancel = processes.run(
-            [sys.executable, "-c", f"open({str(cancel_marker)!r}, 'w').write('ran')"],
-            tmp_path,
-            cancel_out,
-            timeout=10,
-            stop_requested=lambda: cancel_after_leader[0],
-            record_leader=True,
-        )
-    assert res_cb_cancel["status"] == "cancelled"
-    assert not cancel_marker.exists()
-    assert json.loads((cancel_out / "process-exited.json").read_text())["subtree_cleanup_confirmed"] is True
-
-    # Failing identity() reconciliation with record_leader=True vetoes payload launch instead of launching unrecorded.
-    nostamp_marker = tmp_path / "nostamp.ran"
-    with monkeypatch.context() as mp:
-        mp.setattr(process_identity, "identity", lambda _pid: (_ for _ in ()).throw(OSError("proc unavailable")))
-        with pytest.raises(OSError, match="subreaper wrapper identity"):
-            processes.run(
-                [sys.executable, "-c", f"open({str(nostamp_marker)!r}, 'w').write('ran')"],
-                tmp_path,
-                tmp_path / "nostamp-out",
-                timeout=10,
-                record_leader=True,
-            )
-    assert not nostamp_marker.exists()
-
-    # Ordinary payload startup failure (ENOENT) with record_leader=True writes confirmed exit record for recovery.
-    enoent_id = "abcdef0123456789"
-    enoent_out = ws_state.root / "runs" / enoent_id
-    with pytest.raises(FileNotFoundError):
-        processes.run(
-            [str(tmp_path / "nonexistent-binary-xyz")],
-            tmp_path,
-            enoent_out,
-            timeout=10,
-            record_leader=True,
-        )
-    assert (enoent_out / "process-leader.json").exists()
-    exited_enoent = json.loads((enoent_out / "process-exited.json").read_text())
-    assert exited_enoent["subtree_cleanup_confirmed"] is True
-    ok_enoent, _ = ws_recovery._check_writer_process_terminated(ws_state, "demo", enoent_id)
-    assert ok_enoent is True
-
-    # Unverified pidfd or missing pidfd never falls back to numeric os.kill, and mismatched stamp clears verified flag.
-    kill_calls: list[tuple[int, int]] = []
-    with monkeypatch.context() as mp:
-        mp.setattr(os, "kill", lambda pid, sig: kill_calls.append((pid, sig)))
-        fake_proc = subprocess.Popen([sys.executable, "-c", "pass"])
-        try:
-            subreaper._signal_wrapper_safe(fake_proc, None, False, int(signal.SIGTERM))
-            subreaper._signal_wrapper_safe(fake_proc, 999, False, int(signal.SIGTERM))
-            st_check: dict[str, object] = {"pidfd_verified": True}
-            subreaper._reconcile_wrapper_stamp(fake_proc, 999, st_check, {"wrapper_stamp": {"pid": -1}})
-            assert st_check["pidfd_verified"] is False
-        finally:
-            fake_proc.wait(timeout=5.0)
-    assert kill_calls == []
-
-    # Interrupted _stop_linux_subreaper in run() does not double-close transferred subreaper FDs.
-    closed_after_interrupt: list[int] = []
-    stop_fds: list[int] = []
-    interrupted_flag = [False]
-    real_os_close = os.close
-
-    def track_close(fd: int) -> None:
-        if interrupted_flag[0]:
-            closed_after_interrupt.append(fd)
-        real_os_close(fd)
-
-    real_stop_fn = subreaper.stop_linux_subreaper_process
-
-    def interrupt_after_stop(proc, cw, **kw):
-        if cw is not None:
-            stop_fds.append(cw)
-        if kw.get("cleanup_r") is not None:
-            stop_fds.append(kw["cleanup_r"])
-        real_stop_fn(proc, cw, **kw)
-        interrupted_flag[0] = True
+    def interrupt_after_stop(proc, control, **kwargs):
+        stop(proc, control, **kwargs)
+        transferred.update(fd for fd in (control, kwargs.get("cleanup_r")) if fd is not None)
         raise KeyboardInterrupt("simulated cleanup interrupt")
 
-    with monkeypatch.context() as mp:
-        mp.setattr(subreaper, 'stop_linux_subreaper_process', interrupt_after_stop)
-        mp.setattr(os, "close", track_close)
-        with pytest.raises(KeyboardInterrupt, match="simulated cleanup interrupt"):
-            processes.run([sys.executable, "-c", "pass"], tmp_path, tmp_path / "int-stop", timeout=10)
-    assert stop_fds and set(stop_fds).isdisjoint(closed_after_interrupt)
+    def track_close(fd):
+        if transferred:
+            closed_after_interrupt.add(fd)
+        close(fd)
 
-    # Reconciliation failure (recycled PID / mismatched wrapper_stamp) vetoes launch when record_leader=True.
-    mismatch_marker = tmp_path / "mismatch_stamp.ran"
-    with monkeypatch.context() as mp:
-        mp.setattr(process_identity, "identity", lambda _pid: {"pid": -1, "start_ticks": "0", "boot_id": "x"})
-        with pytest.raises(OSError, match="Unable to verify subreaper wrapper identity"):
-            processes.run(
-                [sys.executable, "-c", f"open({str(mismatch_marker)!r}, 'w').write('ran')"],
-                tmp_path,
-                tmp_path / "mismatch-stamp-out",
-                timeout=10,
-                record_leader=True,
-            )
-    assert not mismatch_marker.exists()
+    monkeypatch.setattr(subreaper, "stop_linux_subreaper_process", interrupt_after_stop)
+    monkeypatch.setattr(os, "close", track_close)
+    with pytest.raises(KeyboardInterrupt, match="simulated cleanup interrupt"):
+        _run_payload(tmp_path, "pass")
+    assert len(transferred) == 2 and transferred.isdisjoint(closed_after_interrupt)
 
-    # Surviving wrapper durably publishes confirmed process-exited.json on controller crash so recovery succeeds.
-    crash_id = "1122334455667788"
-    crash_out = ws_state.root / "runs" / crash_id
-    crash_out.mkdir(parents=True)
-    wrapper_recorded: list[tuple[int, dict[str, object] | None]] = []
 
-    def save_leader_only(wpid: int, wstamp: dict[str, object] | None) -> None:
-        wrapper_recorded.append((wpid, wstamp))
-        assert wstamp is not None
-        (crash_out / "process-leader.json").write_text(
-            json.dumps({
-                "schema_version": 1,
-                "kind": "unsupervised-process-leader",
-                "leader": wstamp,
-                "pgid": wpid,
-                "subreaper": True,
-            }),
-            encoding="utf-8",
-        )
-
-    proc_c, cw_c, cr_c, out_c, _, _, _ = subreaper.spawn_linux_subreaper_process(
-        [sys.executable, "-c", "import time; time.sleep(10)"],
-        tmp_path,
-        dict(os.environ),
-        stdin_handle=subprocess.DEVNULL,
-        stdout_handle=subprocess.DEVNULL,
-        stderr_handle=subprocess.DEVNULL,
-        lock_fd=None,
-        deadline=time.monotonic() + 10.0,
-        on_wrapper_ready=save_leader_only,
-        exit_record_path=str(crash_out / "process-exited.json"),
+@_linux_subreaper
+def test_linux_subreaper_preserves_exit_codes_with_sigchld_ignored(tmp_path):
+    script = (
+        "import json, signal, sys; from pathlib import Path; from ergora.runtime import processes\n"
+        "signal.signal(signal.SIGCHLD, signal.SIG_IGN)\n"
+        "root = Path(sys.argv[1])\n"
+        "for name, code in [('out-sigchld', 'print(42)'), ('out-sigchld-fail', 'raise SystemExit(7)')]:\n"
+        "    result = processes.run([sys.executable, '-c', code], root, root / name, 10)\n"
+        "    print(json.dumps([result['status'], result['returncode']]))\n"
     )
-    assert out_c == "ok" and wrapper_recorded
-    # Simulate controller death without writing process-exited.json from parent: close control_w and wait for wrapper.
-    assert cw_c is not None
-    os.close(cw_c)
+    proc = subprocess.run([sys.executable, "-c", script, str(tmp_path)], capture_output=True, text=True, timeout=20)
+    assert proc.returncode == 0, proc.stderr
+    assert [json.loads(line) for line in proc.stdout.splitlines()] == [["succeeded", 0], ["failed", 7]]
+
+
+@_linux_subreaper
+def test_linux_subreaper_death_after_go_records_unconfirmed_exit_for_original_leader(tmp_path, monkeypatch):
+    output = tmp_path / "out"
+    write = os.write
+    leaders = []
+
+    def kill_wrapper_after_go(fd, data):
+        if data != b"G" or leaders:
+            return write(fd, data)
+        leader = json.loads((output / "process-leader.json").read_text(encoding="utf-8"))
+        assert leader["subreaper"] is True
+        leaders.append(leader)
+        written = write(fd, data)
+        assert process_identity.signal_verified_leader_pidfd(leader["leader"], int(signal.SIGKILL))
+        return written
+
+    monkeypatch.setattr(os, "write", kill_wrapper_after_go)
+    result = _run_payload(tmp_path, "import time; time.sleep(5)", record_leader=True)
+    assert result["status"] == "failed" and result["subtree_cleanup"] == "unconfirmed"
+    exited = json.loads((output / "process-exited.json").read_text(encoding="utf-8"))
+    assert leaders == [json.loads((output / "process-leader.json").read_text(encoding="utf-8"))]
+    assert exited["leader"] == leaders[0]["leader"]
+    assert exited["pgid"] == leaders[0]["pgid"]
+    assert exited["subtree_cleanup_confirmed"] is False
+
+
+@_linux_subreaper
+def test_linux_subreaper_verified_pidfd_signals_live_generation_once():
+    target = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     try:
-        proc_c.wait(timeout=10.0)
+        identity = process_identity.identity(target.pid)
+        assert process_identity.signal_verified_leader_pidfd(identity, int(signal.SIGTERM)) is True
+        target.wait(timeout=5)
+        assert process_identity.signal_verified_leader_pidfd(identity, int(signal.SIGTERM)) is False
     finally:
-        os.close(cr_c)
-    assert (crash_out / "process-exited.json").exists()
-    ok_crash, _ = ws_recovery._check_writer_process_terminated(ws_state, "demo", crash_id)
-    assert ok_crash is True
+        if target.poll() is None:
+            target.kill()
+            target.wait(timeout=5)
 
-    # Detached spawn reinitializes cleanly after child reset and cleans up abandoned spawns on timeout.
-    detached_spawn._reset_detached_spawner_in_child()
-    p_det, cw_det, cr_det, out_det, _, _, _ = detached_spawn.spawn_linux_subreaper_detached(
-        [sys.executable, "-c", "pass"],
-        tmp_path,
-        dict(os.environ),
-        stdin_handle=subprocess.DEVNULL,
-        stdout_handle=subprocess.DEVNULL,
-        stderr_handle=subprocess.DEVNULL,
-        lock_fd=None,
-        deadline=time.monotonic() + 10.0,
+
+@_linux_subreaper
+def test_linux_subreaper_unverified_pidfd_never_falls_back_to_numeric_kill(monkeypatch):
+    calls = []
+    monkeypatch.setattr(os, "kill", lambda pid, sig: calls.append((pid, sig)))
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    try:
+        for pidfd in (None, 999):
+            subreaper._signal_wrapper_safe(proc, pidfd, False, int(signal.SIGTERM))
+        state: dict[str, object] = {"pidfd_verified": True}
+        subreaper._reconcile_wrapper_stamp(proc, 999, state, {"wrapper_stamp": {"pid": -1}})
+        assert state["pidfd_verified"] is False
+    finally:
+        proc.wait(timeout=5)
+    assert calls == []
+
+
+@pytest.fixture
+def workspace_state(tmp_path):
+    return State(tmp_path / "ws-rec-home")
+
+
+def _record_leader(output, leader):
+    output.mkdir(parents=True)
+    record = {
+        "schema_version": 1, "kind": "unsupervised-process-leader",
+        "leader": leader, "pgid": leader["pid"], "subreaper": True,
+    }
+    (output / "process-leader.json").write_text(json.dumps(record), encoding="utf-8")
+
+
+@_linux_subreaper
+@pytest.mark.parametrize("run_id,leader,exited,code,confirmed", [
+    pytest.param("0123456789abcdef", {"pid": 999_999}, {"pid": 999_999}, -9, False, id="unconfirmed"),
+    pytest.param("fedcba9876543210", {"pid": 888_888, "start_ticks": "200", "boot_id": "b"},
+                 {"pid": 777_777, "start_ticks": "100", "boot_id": "b"}, 0, True, id="wrong-leader"),
+])
+def test_linux_subreaper_workspace_rejects_untrusted_exit_receipt(workspace_state, run_id, leader, exited, code, confirmed):
+    output = workspace_state.root / "runs" / run_id
+    _record_leader(output, leader)
+    receipt = {
+        "schema_version": 1, "kind": "unsupervised-process-exited",
+        "leader": exited, "pgid": exited["pid"], "returncode": code, "subtree_cleanup_confirmed": confirmed,
+    }
+    (output / "process-exited.json").write_text(json.dumps(receipt), encoding="utf-8")
+    ok, detail = ws_recovery._check_writer_process_terminated(workspace_state, "demo", run_id)
+    assert ok is False and "unconfirmed" in detail
+
+
+def _assert_workspace_recovered(state, output):
+    assert (output / "process-leader.json").exists()
+    exited = json.loads((output / "process-exited.json").read_text(encoding="utf-8"))
+    assert exited["subtree_cleanup_confirmed"] is True
+    ok, detail = ws_recovery._check_writer_process_terminated(state, "demo", output.name)
+    assert ok is True, detail
+
+
+@_linux_subreaper
+def test_linux_subreaper_workspace_recovers_after_payload_enoent(tmp_path, workspace_state):
+    output = workspace_state.root / "runs" / "abcdef0123456789"
+    with pytest.raises(FileNotFoundError):
+        processes.run([str(tmp_path / "nonexistent-binary-xyz")], tmp_path, output, timeout=10, record_leader=True)
+    _assert_workspace_recovered(workspace_state, output)
+
+
+@_linux_subreaper
+def test_linux_subreaper_workspace_recovers_from_wrapper_receipt_after_controller_loss(tmp_path, workspace_state):
+    output = workspace_state.root / "runs" / "1122334455667788"
+
+    def save_leader_only(pid, stamp):
+        assert stamp is not None and stamp["pid"] == pid
+        _record_leader(output, stamp)
+
+    proc, control, cleanup, outcome, *_ = subreaper.spawn_linux_subreaper_process(
+        [sys.executable, "-c", "import time; time.sleep(10)"], tmp_path, dict(os.environ),
+        on_wrapper_ready=save_leader_only, exit_record_path=str(output / "process-exited.json"), **_wrapper_options(),
     )
-    assert out_det == "ok"
-    assert subreaper.stop_linux_subreaper_process(p_det, cw_det, cleanup_r=cr_det) is True
-    p_det.wait(timeout=5.0)
+    try:
+        assert outcome == "ok" and control is not None
+        assert (output / "process-leader.json").exists()
+        # Only EOF tells the wrapper the controller died. The controller never writes an exit receipt.
+        os.close(control)
+        control = None
+        proc.wait(timeout=10)
+        _assert_workspace_recovered(workspace_state, output)
+    finally:
+        subreaper.stop_linux_subreaper_process(proc, control, cleanup_r=cleanup)
+
+
+@_linux_subreaper
+def test_linux_subreaper_detached_spawner_restarts_then_rejects_expired_request(tmp_path):
+    detached_spawn._reset_detached_spawner_in_child()
+    spawn = detached_spawn.spawn_linux_subreaper_detached
+    argv = [sys.executable, "-c", "pass"]
+    proc, control, cleanup, outcome, *_ = spawn(argv, tmp_path, dict(os.environ), **_wrapper_options())
+    try:
+        assert outcome == "ok"
+    finally:
+        confirmed = subreaper.stop_linux_subreaper_process(proc, control, cleanup_r=cleanup)
+        proc.wait(timeout=5)
+    assert confirmed is True
     with pytest.raises(TimeoutError, match="detached spawn timed out"):
-        detached_spawn.spawn_linux_subreaper_detached(
-            [sys.executable, "-c", "pass"],
-            tmp_path,
-            dict(os.environ),
-            stdin_handle=subprocess.DEVNULL,
-            stdout_handle=subprocess.DEVNULL,
-            stderr_handle=subprocess.DEVNULL,
-            lock_fd=None,
-            deadline=time.monotonic() - 1.0,
-        )
+        spawn(argv, tmp_path, dict(os.environ), **_wrapper_options(-1))

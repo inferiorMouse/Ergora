@@ -11,6 +11,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fixtures.git_support import init_git_repo
+from fixtures.workflow_support import sha
 
 from ergora.agents import flow_map, mcp_scope, mcp_view
 from ergora.autopilot import _scheduler, _store, _views
@@ -166,7 +168,7 @@ def test_sync_repairs_a_stale_catalog_and_recomputes_a_prompt_pin(tmp_path, monk
     assert catalog['engineering-review']['bundle_sha256'] == _PRESET_BUNDLE_DIGESTS['engineering-review']
     state = State(tmp_path / 'state')
     flow = workflows.install_preset(state, 'evidence-report')
-    assert catalog['evidence-report']['bundle_sha256'] == canonical_sha256({kind: flow[kind] for kind in ('agents', 'workflows')})
+    assert catalog['evidence-report']['bundle_sha256'] == sha({kind: flow[kind] for kind in ('agents', 'workflows')})
 
 
 @pytest.mark.parametrize('preset', ['template-forge', 'dev-loop'])
@@ -1175,14 +1177,7 @@ def test_troubleshoot_loop_freezes_three_leaf_diagnose_develop_review_and_auto_r
 
     # Real admission with workspace_dir (no explicit inputs.repo_view) auto-freezes baseline repo_view for root/diagnose.
     repo = tmp_path / 'repo'
-    repo.mkdir()
-    subprocess.run(['git', 'init', '-q'], cwd=repo, check=True)
-    subprocess.run(['git', 'config', 'user.email', 'test@example.com'], cwd=repo, check=True)
-    subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=repo, check=True)
-    (repo / 'buggy.py').write_text('def f(x):\n    return x\n', encoding='utf-8')
-    subprocess.run(['git', 'add', 'buggy.py'], cwd=repo, check=True)
-    subprocess.run(['git', 'commit', '-qm', 'init'], cwd=repo, check=True)
-    head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repo, text=True).strip()
+    head = init_git_repo(repo, {"buggy.py": "def f(x):\n    return x\n"}, message="init")
 
     run_state = State(tmp_path / 'run-home')
     projects.create(run_state, 'demo', repo)

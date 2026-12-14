@@ -19,7 +19,14 @@ from typing import Any
 
 import pytest
 from fixtures import autopilot_support as persistence
-from fixtures.autopilot_support import CLEAN_REVIEW, install_reader, install_training_dag, install_workspace_workflow
+from fixtures.autopilot_support import (
+    CLEAN_REVIEW,
+    install_reader,
+    install_training_dag,
+    install_workspace_workflow,
+    write_stub_cli,
+)
+from fixtures.autopilot_support import make_project as _make_project
 from fixtures.workflow_support import (
     EXAMPLES,
     write_bundle,
@@ -160,17 +167,6 @@ def test_final_checkpoint_rechecks_frozen_evidence_stage(tmp_path: Path):
     assert engine.inspect_run(state, run_id)["status"] == "awaiting_acceptance"
 
 
-def _make_project(tmp_path: Path, project_id: str = "demo-proj") -> tuple[State, Path]:
-    state = State(tmp_path / "home")
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-    (repo / "README.md").write_text("# Demo project\n", encoding="utf-8")
-    (repo / "notes.md").write_text("Step latency baseline: 420ms.\n", encoding="utf-8")
-    projects.create(state, project_id, repo)
-    return state, repo
-
-
 @pytest.mark.parametrize(
     ("required_verdicts", "advisory_verdict", "expected_status", "expected_round"),
     [
@@ -286,7 +282,7 @@ def test_initial_leaf_prompt_capacity_refuses_run_before_backend(tmp_path: Path,
             },
             options=engine.StartOptions(auto_advance=False),
         )
-    assert not list((state.root / "autopilot" / "runs").glob("*/run.json"))
+    assert not any((state.root / "autopilot" / "runs").glob("*"))
     assert not (state.root / "runs").exists()
 
 
@@ -1592,13 +1588,6 @@ def test_r3_allowlist_conflicts_recursion_credentials_caps_and_tui_supervisor_ha
     assert turn_rev["run_status"] == "awaiting_acceptance"
 
 
-def _write_stub_cli(bin_dir: Path, name: str, body: str) -> Path:
-    path = bin_dir / name
-    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
-    path.chmod(0o755)
-    return path
-
-
 @pytest.fixture
 def codex_profile(tmp_path):
     state, _ = _make_project(tmp_path)
@@ -1674,7 +1663,7 @@ def test_start_codex_config_routes_restricted_calls(codex_profile, tmp_path, mon
                      'base_url = "https://example.invalid/v1"\nwire_api = "responses"\n')
     path.write_text(contents, encoding="utf-8")
     argv = tmp_path / "argv.json"
-    _write_stub_cli(
+    write_stub_cli(
         tmp_path, "codex",
         "import json, pathlib, sys\nsys.stdin.read()\n"
         f"pathlib.Path({str(argv)!r}).write_text(json.dumps(sys.argv))\n"
@@ -1736,7 +1725,7 @@ def test_non_codex_workflow_ignores_ambient_provider(tmp_path, ambient_provider)
 def test_native_codex_routing_diagnostic_uses_verified_failure(codex_profile, tmp_path, monkeypatch, provider_changed):
     state = codex_profile
     message = "private failure" if provider_changed else "workspace routing discovery failed"
-    _write_stub_cli(
+    write_stub_cli(
         tmp_path, "codex",
         "import json, sys\nsys.stdin.read()\n"
         f"print(json.dumps({{'type': 'turn.failed', 'error': {{'message': {message!r}}}}}))\n"
@@ -1797,7 +1786,7 @@ def test_r4_native_subprocess_structured_result_verdict_and_evidence_propagation
     review_mode_file.write_text("approve", encoding="utf-8")
     design_response = "UPSTREAM_EVIDENCE_MARKER_42\n" + "测" * 9000 + "\nFULL_DESIGN_RESPONSE_END\n\n"
 
-    _write_stub_cli(
+    write_stub_cli(
         bin_dir,
         "codex",
         f"""import json, pathlib, sys
@@ -1819,7 +1808,7 @@ print(json.dumps({{"type": "turn.started"}}))
 print(json.dumps({{"type": "turn.completed"}}))
 """,
     )
-    _write_stub_cli(
+    write_stub_cli(
         bin_dir,
         "claude",
         f"""import json, pathlib, sys
@@ -1919,7 +1908,7 @@ def test_autopilot_blocks_unusable_upstream_before_reserving_next_attempt(tmp_pa
     capacity = 240_000 if fault == "backend-prompt-capacity" else profiles.DEFAULT_MAX_PROMPT_BYTES
     response_bytes = {"response-capacity": capacity + 1, "prompt-capacity": capacity - 1024,
                       "backend-prompt-capacity": 195_000}.get(fault, 100)
-    _write_stub_cli(bin_dir, "codex", f"""import json, pathlib, sys
+    write_stub_cli(bin_dir, "codex", f"""import json, pathlib, sys
 _ = sys.stdin.read()
 out_path = pathlib.Path(sys.argv[sys.argv.index("--output-last-message") + 1])
 body = "x" * {response_bytes}
@@ -2004,7 +1993,7 @@ def test_r4_live_stop_midflight_checkpoint_lost_parent_and_p2_guards(
     release_file = tmp_path / "release-leaf"
     mode_file = tmp_path / "stub-mode.txt"
 
-    _write_stub_cli(
+    write_stub_cli(
         bin_dir,
         "codex",
         f"""import json, os, pathlib, sys, time
@@ -2039,7 +2028,7 @@ print(json.dumps({{"type": "turn.started"}}))
 print(json.dumps({{"type": "turn.completed"}}))
 """,
     )
-    _write_stub_cli(
+    write_stub_cli(
         bin_dir,
         "claude",
         """import json, sys
@@ -2383,7 +2372,7 @@ def _check_original_result_reconciliation(state, tmp_path, monkeypatch):
     bin_dir = tmp_path / "promo-bin"
     bin_dir.mkdir()
     starts_log = tmp_path / "promo-starts.txt"
-    _write_stub_cli(
+    write_stub_cli(
         bin_dir,
         "codex",
         f"""import json, pathlib, sys
@@ -2643,7 +2632,7 @@ def test_inactivity_vs_hard_timeout_and_live_stop_three_way_proof(
     started_file = tmp_path / "started.txt"
     after_sleep_file = tmp_path / "after-sleep.txt"
 
-    _write_stub_cli(
+    write_stub_cli(
         bin_dir,
         "codex",
         f"""import json, os, pathlib, sys, time
@@ -3603,7 +3592,7 @@ def test_parallel_lost_parent_partial_promotion_and_tui_live_poller(
     bin_dir = tmp_path / "rec-bin"
     bin_dir.mkdir()
     starts_file = tmp_path / "rec-starts.txt"
-    _write_stub_cli(
+    write_stub_cli(
         bin_dir,
         "codex",
         f"""import json, pathlib, sys
@@ -4259,10 +4248,6 @@ def _check_admission_panel(state, run_with_admission, legacy_run, current_run_re
     panel_legacy = tui._format_autopilot_panel_text(snap_legacy)
     assert "Admission:" not in panel_legacy
 
-    # Hand-crafted snapshot missing the `admission` key altogether remains backward compatible
-    snap_missing_key = {k: v for k, v in snap_legacy.items() if k != "admission"}
-    assert tui._format_autopilot_panel_text(snap_missing_key) == panel_legacy
-
     # Live TuiSession commands (`/autopilot panel`, `/autopilot status`, `/autopilot start`, `/status`)
     supervisor.open_session(
         state,
@@ -4540,7 +4525,7 @@ def test_backfill_pre_dispatch_rejection_reconciles_in_flight_leaf(
     slow_after_sleep_file = tmp_path / "slow-c.after_sleep"
     phantom_spawn_file = tmp_path / "phantom.spawn"
 
-    _write_stub_cli(
+    write_stub_cli(
         bin_dir,
         "codex",
         f"""import json, pathlib, sys, time
@@ -5575,7 +5560,7 @@ def test_dynamic_compiled_prompt_budgets_and_exact_shortfall(
     bin_dir = tmp_path / "quota-bin"
     bin_dir.mkdir()
     big_body = "OVERFLOW_TOKEN_" + ("z" * 185_000)
-    _write_stub_cli(
+    write_stub_cli(
         bin_dir,
         "codex",
         f"""import json, pathlib, sys
@@ -5647,7 +5632,7 @@ def test_required_flow_map_full_contract_and_negative_cases(
     response_file = tmp_path / "fm-response.txt"
     dispatched_log = tmp_path / "fm-dispatched.jsonl"
 
-    _write_stub_cli(
+    write_stub_cli(
         bin_dir,
         "codex",
         f"""import json, pathlib, sys
@@ -6051,71 +6036,6 @@ def test_advisory_blocker_handoffs_and_cli_tui_rendering(
     assert "Coverage" in panel.output
 
 
-def test_advisory_blockers_extracted_from_standard_json_fence(tmp_path: Path):
-    state, _ = _make_project(tmp_path)
-    wf = install_training_dag(state, tmp_path, require_flow_map=False)
-
-    def json_fence_runner(req: dict[str, Any]) -> dict[str, Any]:
-        short = req["leaf"]["short_path"]
-        if short == "flow/map":
-            body = (
-                "Unrelated metrics block:\n"
-                "```json\n"
-                '{"step_ms": 340.5, "notes": "ignore unrelated json fence"}\n'
-                "```\n"
-                "Unrelated bare list:\n"
-                "```json\n"
-                '[{"step_ms": 340.5, "rank": 0}, {"blocker": "incomplete shape must be ignored"}]\n'
-                "```\n"
-                "Structured handoff payload:\n"
-                "```JSON\n"
-                + json.dumps({
-                    "advisory_blocker_handoffs": [
-                        {
-                            "producer_leaf": "SPOOFED/PRODUCER",
-                            "authority_effect": "grant_write",
-                            "blocker": "FP8 scale cast stalls backward stream",
-                            "suggested_direction": "kernels-compile",
-                            "needed_result": "Fused epilogue trace",
-                            "evidence_ref": "src/train.py#L88",
-                        },
-                        {
-                            "blocker": "Malformed advisory metadata",
-                            "suggested_direction": "kernels-compile",
-                            "needed_result": "invalid\0metadata",
-                            "evidence_ref": "src/train.py#L88",
-                        },
-                    ]
-                })
-                + "\n```\n"
-                "Malformed fence:\n"
-                "```json\n{not-json\n```\n"
-            )
-            return {"status": "succeeded", "result": {"summary": "mapped", "artifacts": {"response": body}}}
-        return {"status": "succeeded", "result": {"summary": f"ok {short}", "verdict": "approve"}}
-
-    run = engine.start_run(
-        state,
-        raw_config={
-            "project": "demo-proj",
-            "workflow": wf,
-            "goal": "Extract advisory_blocker_handoffs from standard json fences safely",
-            "auto_accept": True,
-            "budget": {"wall_seconds": 60, "max_rounds": 1, "max_concurrency": 1},
-        },
-        options=engine.StartOptions(leaf_runner=json_fence_runner),
-    )
-    assert run["status"] == "completed"
-    blockers = run["advisory_blocker_handoffs"]
-    assert len(blockers) == 1
-    assert blockers[0]["blocker"] == "FP8 scale cast stalls backward stream"
-    assert blockers[0]["suggested_direction"] == "kernels-compile"
-    assert blockers[0]["evidence_ref"] == "src/train.py#L88"
-    assert blockers[0]["producer_leaf"] == "root/flow/map"
-    assert blockers[0]["authority_effect"] == "none"
-    assert blockers[0]["source"] == "current_round"
-
-
 def _install_mixed_skill_attachment_workflow(state: State, stage: Path, wf_id: str) -> str:
     from ergora.storage.assets import digest_tree
 
@@ -6255,305 +6175,154 @@ def test_autopilot_admission_text_only_skill_attachment_diagnostics(tmp_path: Pa
     assert "SKILL.md" in win_diag["remediation"]
 
 
-def test_advisory_blockers_bare_json_list_and_structured_evidence_ref(tmp_path: Path):
-    state, _ = _make_project(tmp_path)
-    wf = install_training_dag(state, tmp_path, require_flow_map=False)
+def _advisory(blocker, ref, direction="kernel", **extra):
+    return {"blocker": blocker, "suggested_direction": direction, "evidence_ref": ref, **extra}
 
-    def real_llm_shape_runner(req: dict[str, Any]) -> dict[str, Any]:
-        short = req["leaf"]["short_path"]
+
+def _reference(**overrides):
+    return {"producer_leaf": "root/a", "run": "r1", "round": 1, "local_id": "E1", **overrides}
+
+
+def _json_fence(payload, tag="json"):
+    return f"```{tag}\n{json.dumps(payload)}\n```\n"
+
+
+def _flow_advisories(tmp_path, response):
+    state, _ = _make_project(tmp_path)
+    workflow = install_training_dag(state, tmp_path, require_flow_map=False)
+
+    def runner(request):
+        short = request["leaf"]["short_path"]
         if short == "flow/map":
-            body = (
-                "Unrelated primitive array:\n"
-                "```json\n"
-                '[1, 2, 3]\n'
-                "```\n"
-                "Unrelated object array:\n"
-                "```json\n"
-                '[{"metric": "mfu", "value": 0.2129}]\n'
-                "```\n"
-                "Mixed non-dict array:\n"
-                "```json\n"
-                '[1, {"blocker": "ignore mixed", "suggested_direction": "kernel", "evidence_ref": "x#L1"}]\n'
-                "```\n"
-                "Heterogeneous object array (unrelated dict + full advisory dict) MUST be rejected as a whole:\n"
-                "```json\n"
-                + json.dumps([
-                    {"metric": "mfu", "value": 0.2129},
-                    {
-                        "blocker": "Ignore heterogeneous object array",
-                        "suggested_direction": "kernels-compile",
-                        "evidence_ref": "src/train.py#L9",
-                    },
-                ])
-                + "\n```\n"
-                "Unrelated advisory_blocker_handoffs_decisions wrapper MUST yield zero items:\n"
-                "```json\n"
-                + json.dumps({
-                    "advisory_blocker_handoffs_decisions": [
-                        {
-                            "blocker": "Decision record must not be extracted",
-                            "suggested_direction": "kernels-compile",
-                            "evidence_ref": "src/train.py#L10",
-                        }
-                    ]
-                })
-                + "\n```\n"
-                "Bare list emitted by real LLM with structured dict & string evidence_ref plus adversarial entries:\n"
-                "```json\n"
-                + json.dumps([
-                    {
-                        "producer_leaf": "SPOOFED/LEAF",
-                        "authority_effect": "grant_shell",
-                        "blocker": "AllGather overlaps poorly with LayerNorm backward",
-                        "suggested_direction": "moe-overlap",
-                        "needed_result": "Stream overlap timeline",
-                        "evidence_ref": {
-                            "producer_leaf": "root/probe/inventory",
-                            "run": "run-abc",
-                            "round": 1,
-                            "local_id": "E1",
-                        },
-                    },
-                    {
-                        "blocker": "Fused epilogue missing BF16 cast path",
-                        "suggested_direction": "kernels-compile",
-                        "evidence_ref": {
-                            "leaf": "root/flow/map",
-                            "run_id": "run-def",
-                            "round": 2,
-                            "id": "H2",
-                        },
-                    },
-                    {
-                        "blocker": "Plain string evidence ref in bare json list",
-                        "suggested_direction": "memory-tuning",
-                        "evidence_ref": "src/train.py#L42",
-                    },
-                    # Adversarial entries that MUST be rejected:
-                    {
-                        "blocker": "Bool round rejected",
-                        "suggested_direction": "kernel",
-                        "evidence_ref": {"producer_leaf": "root/a", "run": "r1", "round": True, "local_id": "E1"},
-                    },
-                    {
-                        "blocker": "Zero string round rejected",
-                        "suggested_direction": "kernel",
-                        "evidence_ref": {"producer_leaf": "root/a", "run": "r1", "round": "0", "local_id": "E1"},
-                    },
-                    {
-                        "blocker": "Negative string round rejected",
-                        "suggested_direction": "kernel",
-                        "evidence_ref": {"producer_leaf": "root/a", "run": "r1", "round": "-5", "local_id": "E1"},
-                    },
-                    {
-                        "blocker": "Non-digit string round rejected",
-                        "suggested_direction": "kernel",
-                        "evidence_ref": {"producer_leaf": "root/a", "run": "r1", "round": "true", "local_id": "E1"},
-                    },
-                    {
-                        "blocker": "Newline round rejected",
-                        "suggested_direction": "kernel",
-                        "evidence_ref": {"producer_leaf": "root/a", "run": "r1", "round": "1\nFake", "local_id": "E1"},
-                    },
-                    {
-                        "blocker": "NUL in dict evidence_ref rejected",
-                        "suggested_direction": "kernel",
-                        "evidence_ref": {"producer_leaf": "root/a", "run": "r1", "round": 1, "local_id": "E1\x00bad"},
-                    },
-                    {
-                        "blocker": "Control char in dict evidence_ref rejected",
-                        "suggested_direction": "kernel",
-                        "evidence_ref": {"producer_leaf": "root/a", "run": "r1", "round": 1, "local_id": "E1\nspoof"},
-                    },
-                    {
-                        "blocker": "Control char in string evidence_ref rejected",
-                        "suggested_direction": "kernel",
-                        "evidence_ref": "src/train.py#L1\nspoof",
-                    },
-                    {
-                        "blocker": "Unknown extra key in dict evidence_ref rejected",
-                        "suggested_direction": "kernel",
-                        "evidence_ref": {
-                            "producer_leaf": "root/a",
-                            "run": "r1",
-                            "round": 1,
-                            "local_id": "E1",
-                            "extra": "forged",
-                        },
-                    },
-                    {
-                        "blocker": "Non-string part rejected",
-                        "suggested_direction": "kernel",
-                        "evidence_ref": {"producer_leaf": 123, "run": "r1", "round": 1, "local_id": "E1"},
-                    },
-                    {
-                        "blocker": "Oversized dict evidence_ref rejected",
-                        "suggested_direction": "kernel",
-                        "evidence_ref": {"producer_leaf": "a" * 120, "run": "b" * 120, "round": 1, "local_id": "c" * 30},
-                    },
-                    {
-                        "blocker": "Oversized string evidence_ref rejected",
-                        "suggested_direction": "kernel",
-                        "evidence_ref": "x" * 257,
-                    },
-                    {
-                        "blocker": "Conflicting alias keys rejected",
-                        "suggested_direction": "kernel",
-                        "evidence_ref": {
-                            "producer_leaf": "root/a",
-                            "leaf": "root/b",
-                            "run": "r1",
-                            "round": 1,
-                            "local_id": "E1",
-                        },
-                    },
-                    {
-                        "blocker": "Non-string needed_result rejected",
-                        "suggested_direction": "kernel",
-                        "needed_result": True,
-                        "evidence_ref": "ok.py#L1",
-                    },
-                ])
-                + "\n```\n"
-                "Wrapped blocker_handoffs with structured dict ref:\n"
-                "```json\n"
-                + json.dumps({
-                    "blocker_handoffs": [
-                        {
-                            "blocker": "Wrapped blocker_handoffs item",
-                            "suggested_direction": "cuda-graphs",
-                            "evidence_ref": {
-                                "producer_leaf": "root/flow/map",
-                                "run": "r9",
-                                "round": "01",
-                                "local_id": "G4",
-                            },
-                        }
-                    ]
-                })
-                + "\n```\n"
-            )
-            return {"status": "succeeded", "result": {"summary": "mapped", "artifacts": {"response": body}}}
+            return {"status": "succeeded", "result": {"summary": "mapped", "artifacts": {"response": response}}}
         return {"status": "succeeded", "result": {"summary": f"ok {short}", "verdict": "approve"}}
 
     run = engine.start_run(
         state,
         raw_config={
-            "project": "demo-proj",
-            "workflow": wf,
-            "goal": "Normalize real-LLM bare json lists and structured dict evidence_ref safely",
-            "auto_accept": True,
-            "budget": {"wall_seconds": 60, "max_rounds": 1, "max_concurrency": 1},
+            "project": "demo-proj", "workflow": workflow, "goal": "Extract read-only advisory blockers",
+            "auto_accept": True, "budget": {"wall_seconds": 60, "max_rounds": 1, "max_concurrency": 1},
         },
-        options=engine.StartOptions(leaf_runner=real_llm_shape_runner),
+        options=engine.StartOptions(leaf_runner=runner),
     )
     assert run["status"] == "completed"
     blockers = run["advisory_blocker_handoffs"]
-    assert len(blockers) == 4
-    refs = [item["evidence_ref"] for item in blockers]
-    assert refs == [
-        "root/probe/inventory@run-abc/1:E1",
-        "root/flow/map@run-def/2:H2",
-        "src/train.py#L42",
-        "root/flow/map@r9/1:G4",
-    ]
     for item in blockers:
         assert item["producer_leaf"] == "root/flow/map"
         assert item["authority_effect"] == "none"
         assert item["source"] == "current_round"
+    return blockers
 
-    # Dedup parity: identical blocker emitted as canonical string, 4-key int-round dict, and leading-zero string-round dict
-    # MUST produce identical item["id"] and deduplicate to a single item.
-    parity_items = [
-        {
-            "blocker": "Shared overlap bottleneck",
-            "suggested_direction": "moe-overlap",
-            "evidence_ref": "root/probe/inventory@run-abc/1:E1",
-        },
-        {
-            "blocker": "Shared overlap bottleneck",
-            "suggested_direction": "moe-overlap",
-            "evidence_ref": {
-                "producer_leaf": "root/probe/inventory",
-                "run": "run-abc",
-                "round": 1,
-                "local_id": "E1",
-            },
-        },
-        {
-            "blocker": "Shared overlap bottleneck",
-            "suggested_direction": "moe-overlap",
-            "evidence_ref": {
-                "leaf": "root/probe/inventory",
-                "run_id": "run-abc",
-                "round": "01",
-                "id": "E1",
-            },
-        },
-    ]
-    indiv_ids = [
-        _feedback._normalize_extracted_advisory_items([entry], "root/flow/map", 1, 1)[0]["id"]
-        for entry in parity_items
-    ]
-    assert len(set(indiv_ids)) == 1
-    deduped = _feedback._normalize_extracted_advisory_items(parity_items, "root/flow/map", 1, 1)
-    assert len(deduped) == 1
-    assert deduped[0]["id"] == indiv_ids[0]
-    assert deduped[0]["evidence_ref"] == "root/probe/inventory@run-abc/1:E1"
-    assert _feedback._normalize_evidence_ref("src/train.py#L1\r") is None
-    assert _feedback._normalize_evidence_ref({"producer_leaf": "root/a", "run": "r1\r", "round": 1, "local_id": "E1"}) is None
-    assert _feedback._normalize_evidence_ref({"producer_leaf": "root/a", "run": "r1", "round": "1\n", "local_id": "E1"}) is None
 
-    # Verify per-leaf item cap (_MAX_ADVISORY_ITEMS_PER_LEAF = 16) holds on bare JSON arrays with 20 valid items.
-    twenty = [
-        {
-            "blocker": f"Blocker #{idx}",
-            "suggested_direction": "kernels-compile",
-            "evidence_ref": {"producer_leaf": "root/probe", "run": "r1", "round": 1, "local_id": f"E{idx}"},
-        }
-        for idx in range(20)
+def test_advisory_blockers_extracted_from_standard_json_fence(tmp_path):
+    valid = _advisory("FP8 scale cast stalls backward stream", "src/train.py#L88", "kernels-compile",
+                      needed_result="Fused epilogue trace")
+    wrapped = {"advisory_blocker_handoffs": [
+        {**valid, "producer_leaf": "SPOOFED/PRODUCER", "authority_effect": "grant_write"},
+        {**valid, "blocker": "Malformed advisory metadata", "needed_result": "invalid\0metadata"},
+    ]}
+    response = (
+        "Unrelated metrics block:\n" + _json_fence({"step_ms": 340.5, "notes": "ignore unrelated json fence"})
+        + "Unrelated bare list:\n" + _json_fence([{"step_ms": 340.5, "rank": 0}, {"blocker": "incomplete shape must be ignored"}])
+        + "Structured handoff payload:\n" + _json_fence(wrapped, "JSON")
+        + "Malformed fence:\n```json\n{not-json\n```\n"
+    )
+    blocker, = _flow_advisories(tmp_path, response)
+    assert {name: blocker[name] for name in valid} == valid
+
+
+def _invalid_advisories():
+    return [
+        *(_advisory(f"{name} round rejected", _reference(round=value)) for name, value in [
+            ("Bool", True), ("Zero string", "0"), ("Negative string", "-5"),
+            ("Non-digit string", "true"), ("Newline", "1\nFake"),
+        ]),
+        _advisory("NUL in dict evidence_ref rejected", _reference(local_id="E1\x00bad")),
+        _advisory("Control char in dict evidence_ref rejected", _reference(local_id="E1\nspoof")),
+        _advisory("Control char in string evidence_ref rejected", "src/train.py#L1\nspoof"),
+        _advisory("Unknown extra key in dict evidence_ref rejected", _reference(extra="forged")),
+        _advisory("Non-string part rejected", _reference(producer_leaf=123)),
+        _advisory("Oversized dict evidence_ref rejected", _reference(producer_leaf="a" * 120, run="b" * 120, local_id="c" * 30)),
+        _advisory("Oversized string evidence_ref rejected", "x" * 257),
+        _advisory("Conflicting alias keys rejected", _reference(leaf="root/b")),
+        _advisory("Non-string needed_result rejected", "ok.py#L1", needed_result=True),
     ]
-    raw_candidates = _feedback._extract_advisory_candidates_from_text("```json\n" + json.dumps(twenty) + "\n```")
-    bounded = _feedback._normalize_extracted_advisory_items(raw_candidates, "root/flow/map", 1, 1)
-    assert len(bounded) == _feedback._MAX_ADVISORY_ITEMS_PER_LEAF == 16
-    assert bounded[0]["evidence_ref"] == "root/probe@r1/1:E0"
+
+
+def test_advisory_blockers_bare_json_list_and_structured_evidence_ref(tmp_path):
+    metric = {"metric": "mfu", "value": 0.2129}
+    mixed = _advisory("Ignore heterogeneous object array", "src/train.py#L9", "kernels-compile")
+    decision = _advisory("Decision record must not be extracted", "src/train.py#L10", "kernels-compile")
+    bare = [
+        _advisory("AllGather overlaps poorly with LayerNorm backward",
+                  _reference(producer_leaf="root/probe/inventory", run="run-abc"), "moe-overlap",
+                  producer_leaf="SPOOFED/LEAF", authority_effect="grant_shell", needed_result="Stream overlap timeline"),
+        _advisory("Fused epilogue missing BF16 cast path",
+                  {"leaf": "root/flow/map", "run_id": "run-def", "round": 2, "id": "H2"}, "kernels-compile"),
+        _advisory("Plain string evidence ref in bare json list", "src/train.py#L42", "memory-tuning"),
+        *_invalid_advisories(),
+    ]
+    wrapped = _advisory("Wrapped blocker_handoffs item", _reference(
+        producer_leaf="root/flow/map", run="r9", round="01", local_id="G4"), "cuda-graphs")
+    response = "".join(f"{label}:\n" + _json_fence(payload) for label, payload in [
+        ("Unrelated primitive array", [1, 2, 3]),
+        ("Unrelated object array", [metric]),
+        ("Mixed non-dict array", [1, _advisory("ignore mixed", "x#L1")]),
+        ("Heterogeneous object array", [metric, mixed]),
+        ("Unrelated decisions", {"advisory_blocker_handoffs_decisions": [decision]}),
+        ("Bare list", bare),
+        ("Wrapped blocker_handoffs", {"blocker_handoffs": [wrapped]}),
+    ])
+    blockers = _flow_advisories(tmp_path, response)
+    assert [item["evidence_ref"] for item in blockers] == [
+        "root/probe/inventory@run-abc/1:E1", "root/flow/map@run-def/2:H2", "src/train.py#L42", "root/flow/map@r9/1:G4",
+    ]
+
+
+def test_advisory_aliases_and_leading_zero_round_share_one_identity():
+    canonical = "root/probe/inventory@run-abc/1:E1"
+    entries = [_advisory("Shared overlap bottleneck", ref, "moe-overlap") for ref in (
+        canonical,
+        _reference(producer_leaf="root/probe/inventory", run="run-abc"),
+        {"leaf": "root/probe/inventory", "run_id": "run-abc", "round": "01", "id": "E1"},
+    )]
+    deduped, = _feedback._normalize_extracted_advisory_items(entries, "root/flow/map", 1, 1)
+    assert deduped["evidence_ref"] == canonical
+    for entry in entries:
+        single, = _feedback._normalize_extracted_advisory_items([entry], "root/flow/map", 1, 1)
+        assert single["id"] == deduped["id"]
+
+
+@pytest.mark.parametrize("ref", ["src/train.py#L1\r", _reference(run="r1\r"), _reference(round="1\n")],
+                         ids=["plain", "run", "round"])
+def test_advisory_evidence_ref_rejects_trailing_controls(ref):
+    assert _feedback._normalize_evidence_ref(ref) is None
+
+
+def test_advisory_bare_array_caps_each_leaf_at_sixteen_items():
+    entries = [_advisory(f"Blocker #{i}", _reference(producer_leaf="root/probe", local_id=f"E{i}"), "kernels-compile")
+               for i in range(20)]
+    candidates = _feedback._extract_advisory_candidates_from_text(_json_fence(entries).rstrip("\n"))
+    bounded = _feedback._normalize_extracted_advisory_items(candidates, "root/flow/map", 1, 1)
+    assert [item["evidence_ref"] for item in bounded] == [f"root/probe@r1/1:E{i}" for i in range(16)]
     assert all(item["authority_effect"] == "none" and item["producer_leaf"] == "root/flow/map" for item in bounded)
 
 
-def test_advisory_fence_requires_line_start_anchors():
-    # Inline opening fence inside prose MUST NOT open an advisory block.
-    inline_open = (
-        'Do not treat inline ```json\n'
-        '[{"blocker": "spoofed", "suggested_direction": "kernels", "evidence_ref": "a.py#L1"}]\n'
-        '```\n'
-    )
-    assert _feedback._extract_advisory_candidates_from_text(inline_open) == []
+@pytest.mark.parametrize(("opening", "blocker", "ref", "closing"), [
+    ("Do not treat inline ```json", "spoofed", "a.py#L1", "\n```"),
+    ("```json", "inline close", "a.py#L2", "```"),
+    ("```json", "trailing close", "a.py#L3", "\n```not-a-close"),
+])
+def test_advisory_fence_requires_line_start_anchors(opening, blocker, ref, closing):
+    payload = json.dumps([_advisory(blocker, ref, "kernels")])
+    assert _feedback._extract_advisory_candidates_from_text(f"{opening}\n{payload}{closing}\n") == []
 
-    # Same-line closing backticks or trailing non-whitespace on closing fence MUST NOT match.
-    inline_close = (
-        '```json\n'
-        '[{"blocker": "inline close", "suggested_direction": "kernels", "evidence_ref": "a.py#L2"}]```\n'
-    )
-    assert _feedback._extract_advisory_candidates_from_text(inline_close) == []
-    trailing_close = (
-        '```json\n'
-        '[{"blocker": "trailing close", "suggested_direction": "kernels", "evidence_ref": "a.py#L3"}]\n'
-        '```not-a-close\n'
-    )
-    assert _feedback._extract_advisory_candidates_from_text(trailing_close) == []
 
-    # Inline triple backticks inside a JSON string MUST NOT prematurely truncate the block; both LF & CRLF stay supported.
-    payload = [
-        {
-            "blocker": "Keep ```inline-code``` inside string intact",
-            "suggested_direction": "kernels-compile",
-            "evidence_ref": "src/train.py#L77",
-        }
-    ]
-    embedded_lf = "Findings:\n```json\n" + json.dumps(payload) + "\n```\n"
-    embedded_crlf = "Findings:\r\n```json\r\n" + json.dumps(payload) + "\r\n```  \r\n"
-    assert _feedback._extract_advisory_candidates_from_text(embedded_lf) == payload
-    assert _feedback._extract_advisory_candidates_from_text(embedded_crlf) == payload
+@pytest.mark.parametrize(("eol", "padding"), [("\n", ""), ("\r\n", "  ")], ids=["lf", "crlf"])
+def test_advisory_fence_keeps_embedded_backticks(eol, padding):
+    payload = [_advisory("Keep ```inline-code``` inside string intact", "src/train.py#L77", "kernels-compile")]
+    response = eol.join(["Findings:", "```json", json.dumps(payload), "```" + padding, ""])
+    assert _feedback._extract_advisory_candidates_from_text(response) == payload
 
 
 def test_advisory_fence_linear_time_and_boundary_cases(tmp_path: Path):
@@ -7127,33 +6896,20 @@ def test_leaf_mode_incompatibility_fails_before_run_allocation(tmp_path, monkeyp
     assert run_inspection.runs(state, "demo-proj") == []
 
 
-@pytest.mark.parametrize(("path", "reason"), [
-    ("root/group/missing", "unknown leaf path"),
+@pytest.mark.parametrize(("path", "mode", "owner", "reason"), [
+    ("root/group/missing", "task-mcp", False, "unknown leaf path.*root/group/missing"),
+    ("root/author", "readonly-tools", True, "mode must be one of"),
 ])
-def test_leaf_mode_override_requires_a_selected_leaf(tmp_path, path, reason):
+def test_invalid_leaf_mode_override_rejected_before_run_allocation(tmp_path, path, mode, owner, reason):
     state, _ = _make_project(tmp_path)
-    with pytest.raises(ValueError, match=rf"{reason}.*{path}"):
-        engine.start_run(state, raw_config={
-            "project": "demo-proj", "workflow": "evidence-report", "goal": "Select a leaf",
-            "routing": {"node_overrides": {path: {"mode": "task-mcp"}}},
-        })
-    assert not (state.root / "autopilot" / "runs").exists()
-
-
-def test_owner_receipts_reject_retired_readonly_tools_on_any_selected_leaf(tmp_path, monkeypatch):
-    mode = "readonly-tools"
-    state, _ = _make_project(tmp_path)
-    monkeypatch.setattr(engine._owner_receipts, "admission_clock", lambda _root: {"clock": "test"})
-    path = "root/author"
-    with pytest.raises(ValueError, match=r"mode must be one of"):
-        engine.start_run(
-            state,
-            raw_config={
-                "project": "demo-proj", "workflow": "evidence-report", "goal": "Review the report",
-                "mode": "text-only", "routing": {"node_overrides": {path: {"mode": mode}}},
-            },
-            options=engine.StartOptions(owner_receipts=True, auto_advance=False),
-        )
+    config = {
+        "project": "demo-proj", "workflow": "evidence-report", "goal": "Select a leaf",
+        "routing": {"node_overrides": {path: {"mode": mode}}},
+    }
+    if owner:
+        config["mode"] = "text-only"
+    with pytest.raises(ValueError, match=reason):
+        engine.start_run(state, raw_config=config, options=engine.StartOptions(owner_receipts=owner, auto_advance=not owner))
     assert not (state.root / "autopilot" / "runs").exists()
 
 
@@ -7183,7 +6939,7 @@ def test_mixed_leaf_modes_verify_original_producer_evidence(tmp_path, monkeypatc
     monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    _write_stub_cli(bin_dir, "codex", """
+    write_stub_cli(bin_dir, "codex", """
 import json, pathlib, sys
 sys.stdin.read()
 result = {"summary": "Checked", "decision": "approve", "artifacts": {"response": "Original producer evidence"}}

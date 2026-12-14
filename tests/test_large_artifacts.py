@@ -9,11 +9,11 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from fixtures.workflow_support import sha
 from jsonschema import Draft202012Validator
 
 import ergora.storage.artifacts as artifacts
 from ergora._paths import DATA_ROOT
-from ergora.identity import canonical_sha256
 from ergora.storage.artifacts import (
     DEFAULT_ARTIFACT_BLOCK_BYTES,
     ArtifactStore,
@@ -56,7 +56,7 @@ def test_large_sparse_artifact_identity_and_cross_block_reads(tmp_path):
     assert peak < 8 * block
     assert handle["size_bytes"] == size and handle["block_bytes"] == block
     assert len(json.dumps(handle).encode()) < 2048
-    assert handle_digest(handle) == canonical_sha256(handle)
+    assert handle_digest(handle) == sha(handle)
 
     expected_hashes = bytearray()
     whole = hashlib.sha256()

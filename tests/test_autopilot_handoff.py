@@ -9,7 +9,6 @@ import json
 import os
 import shutil
 import stat
-import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,7 +16,9 @@ from typing import Any
 
 import pytest
 from fixtures import autopilot_support as persistence
-from fixtures.autopilot_support import install_reader, install_training_dag, mutate_run
+from fixtures.autopilot_support import install_reader, install_training_dag, make_project, mutate_run, write_stub_cli
+from fixtures.workflow_support import canonical as canonical_json_bytes
+from fixtures.workflow_support import sha as canonical_sha256
 
 import ergora.agents.runs as agent_runs
 import ergora.definitions.workflows as workflow_definitions
@@ -46,29 +47,15 @@ from ergora.definitions import agents as agent_definitions
 from ergora.evidence import agent_sources
 from ergora.interfaces import cli
 from ergora.storage import assets
-from ergora.storage.assets import canonical_json_bytes, canonical_sha256
 from ergora.storage.state import State
 
 
-def _make_project(tmp_path: Path, project_id: str = "demo-proj") -> tuple[State, Path]:
-    state = State(tmp_path / "home")
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-    (repo / "README.md").write_text("# Demo project\n", encoding="utf-8")
-    (repo / "notes.md").write_text("Baseline step time: 420ms.\n", encoding="utf-8")
+def _training_project(tmp_path: Path) -> tuple[State, Path]:
+    state, repo = make_project(tmp_path, notes="Baseline step time: 420ms.\n")
     (repo / "src").mkdir()
     (repo / "src" / "trainer.py").write_text("def step():\n    return 1\n", encoding="utf-8")
-    projects.create(state, project_id, repo)
     install_training_dag(state, tmp_path / "workflows")
     return state, repo
-
-
-def _write_stub_cli(bin_dir: Path, name: str, body: str) -> Path:
-    path = bin_dir / name
-    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
-    path.chmod(0o755)
-    return path
 
 
 _DEMO_BASELINE_SHA = "a" * 64
@@ -91,7 +78,7 @@ def _install_stub_backends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, r
     bin_dir.mkdir(exist_ok=True)
     prompt_log = tmp_path / "stub-prompts.jsonl"
 
-    _write_stub_cli(
+    write_stub_cli(
         bin_dir,
         "codex",
         f"""import json, pathlib, sys
@@ -110,7 +97,7 @@ print(json.dumps({{"type": "turn.started"}}))
 print(json.dumps({{"type": "turn.completed"}}))
 """,
     )
-    _write_stub_cli(
+    write_stub_cli(
         bin_dir,
         "claude",
         f"""import json, pathlib, sys
@@ -241,7 +228,7 @@ def _omit_review_requirements(doc: dict[str, Any]) -> None:
 def test_resume_final_checkpoint_respects_review_requirement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requirement: str, approved: bool,
 ) -> None:
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
     workflow = _install_single_reviewer_workflow(state, tmp_path, requirement)
     run = engine.start_run(state, raw_config=_training_run_config(workflow=workflow))
@@ -268,7 +255,7 @@ def test_resume_final_checkpoint_respects_review_requirement(
 def test_final_acceptance_rejects_conflicting_review_requirement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transition: str,
 ) -> None:
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
     workflow = _install_single_reviewer_workflow(state, tmp_path, "advisory")
     run_id = engine.start_run(state, raw_config=_training_run_config(workflow=workflow))["run_id"]
@@ -292,7 +279,7 @@ def test_final_acceptance_rejects_conflicting_review_requirement(
 
 @pytest.mark.usefixtures("supported_headless_preflight")
 def test_advance_rejects_missing_frozen_reviewer(tmp_path: Path) -> None:
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     omitted = "root/architecture"
 
     def review(request: dict[str, Any]) -> dict[str, Any]:
@@ -329,7 +316,7 @@ def test_advance_rejects_missing_frozen_reviewer(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends for real on-disk leaf receipts")
 def test_final_checkpoint_verifies_frozen_manifest_digest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
     workflow = _install_single_reviewer_workflow(state, tmp_path, "advisory")
     run_id = engine.start_run(state, raw_config=_training_run_config(workflow=workflow))["run_id"]
@@ -343,7 +330,7 @@ def test_final_checkpoint_verifies_frozen_manifest_digest(tmp_path: Path, monkey
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends for real on-disk leaf receipts")
 def test_handoff_binds_advisory_review_to_frozen_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
     workflow = _install_single_reviewer_workflow(state, tmp_path, "advisory")
     run = _run_accepted_proposal(state, workflow=workflow)
@@ -379,7 +366,7 @@ def test_handoff_binds_advisory_review_to_frozen_manifest(tmp_path: Path, monkey
 def test_handoff_rejects_missing_review_requirements(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requirement: str, auto_accept: bool,
 ) -> None:
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
     workflow = _install_single_reviewer_workflow(state, tmp_path, requirement)
     run_id = _run_accepted_proposal(state, auto_accept=auto_accept, workflow=workflow)["run_id"]
@@ -398,7 +385,7 @@ def _build_nested_dict(levels: int) -> dict[str, Any]:
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends for real on-disk leaf receipts")
 def test_zero_review_specialist_requires_human_acceptance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
     # Pure read-only 0-reviewer workflow auto-completes when auto_accept=True, but execution handoff still fails closed.
     auto_run = engine.start_run(
@@ -437,7 +424,7 @@ def test_zero_review_specialist_requires_human_acceptance(tmp_path: Path, monkey
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends for real on-disk leaf receipts")
 def test_zero_review_handoff_cannot_claim_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
     run = _run_accepted_proposal(state, workflow=install_reader(state, tmp_path, "plan"))
     run_id = run["run_id"]
@@ -484,7 +471,7 @@ def test_zero_review_handoff_cannot_claim_approval(tmp_path: Path, monkeypatch: 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends for real on-disk leaf receipts")
 def test_measured_zero_review_cannot_use_cached_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    state, repo = _make_project(tmp_path)
+    state, repo = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
     evidence = repo / "measured.txt"
     evidence.write_text("Original operator-attested timing.\n", encoding="utf-8")
@@ -522,7 +509,7 @@ def test_export_training_and_development_handoffs_from_accepted_runs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
 
     train_run = _run_accepted_proposal(state, auto_accept=False)
@@ -616,7 +603,7 @@ def test_export_rejects_ineligible_statuses_and_forged_acceptance_provenance(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
 
     awaiting = engine.start_run(state, raw_config=_training_run_config(auto_accept=False))
@@ -705,7 +692,7 @@ def test_export_rejects_manifest_tamper_leaf_substitution_and_verdict_forgery(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
 
     # Custom in-memory leaf_runner has no on-disk receipt -> fails closed
@@ -830,7 +817,7 @@ def test_list_and_inspect_handoff_path_traversal_nested_gates_and_run_binding(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
 
     run = _run_accepted_proposal(state, auto_accept=True)
@@ -910,7 +897,7 @@ def test_list_and_inspect_handoff_path_traversal_nested_gates_and_run_binding(
 def test_handoff_cli_uses_recorded_receipts_and_reports_verification_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ):
-    state, repo = _make_project(tmp_path)
+    state, repo = _training_project(tmp_path)
     prompt_log = _install_stub_backends(tmp_path, monkeypatch)
     run = _run_accepted_proposal(state)
     run_id = run["run_id"]
@@ -958,7 +945,7 @@ def test_attach_execution_evidence_attestation_and_next_round_normalize_config(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    state, repo = _make_project(tmp_path)
+    state, repo = _training_project(tmp_path)
     prompt_log = _install_stub_backends(tmp_path, monkeypatch)
 
     run = _run_accepted_proposal(state, auto_accept=True)
@@ -1067,7 +1054,7 @@ def test_evidence_packet_verification_and_fail_closed_security_guards(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    state, repo = _make_project(tmp_path)
+    state, repo = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
 
     run = _run_accepted_proposal(state, auto_accept=True)
@@ -1254,7 +1241,7 @@ def test_retained_handoff_path_must_still_identify_the_opened_file(tmp_path, mon
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends")
 @pytest.mark.parametrize("stage", ["exploratory", None])
 def test_evidence_packet_stage_binding(tmp_path, monkeypatch, stage):
-    state, repo = _make_project(tmp_path)
+    state, repo = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
 
     # 0) Confirm NO parallel self-attesting Tier-3 receipt writer exists on handoff
@@ -1291,7 +1278,7 @@ def test_evidence_packet_stage_binding(tmp_path, monkeypatch, stage):
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends")
 @pytest.mark.parametrize("with_evidence", [False, True])
 def test_measured_adoption_requires_trusted_readback(tmp_path, monkeypatch, with_evidence):
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
     if not with_evidence:
         runs = state.root / "autopilot" / "runs"
@@ -1360,7 +1347,7 @@ def test_handoff_rejects_unverified_receipts_and_requires_a_reviewer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
 
     # Probe 4A: Tier-2 --evidence-file + review_stage="measured-adoption" with forged acceptance_report
@@ -1472,7 +1459,7 @@ def _write_forged_handoff_for_run(state: State, run_doc: dict[str, Any], handoff
     ("remove", "frozen leaf .* declares review_stage='measured-adoption'"),
 ])
 def test_handoff_cross_checks_frozen_task_trust(tmp_path, monkeypatch, trust, reason):
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
 
     # Probe 4A-5: Tier-2 measured-adoption run tampered to strip review_stage from config, initial_context,
@@ -1544,7 +1531,7 @@ def _start_owner_run(
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends for Autopilot start")
 @pytest.mark.parametrize("workflow", ["test-training-dag", "evidence-report"])
 def test_proposal_cli_keeps_ordinary_run_when_owner_receipts_are_not_requested(tmp_path, monkeypatch, capsys, workflow):
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
     monkeypatch.setattr(_owner_receipts, "clock_domain", lambda: pytest.fail("Ordinary start probed owner clock"))
     source = tmp_path / "proposal.json"
@@ -1649,7 +1636,7 @@ def test_owner_storage_accepts_private_home_beneath_sticky_ancestor(tmp_path, mo
 
 @pytest.mark.parametrize("invalid", ["mode", "auto", "version", "clock"])
 def test_owner_start_rejects_unsupported_selection_before_run_allocation(tmp_path, monkeypatch, capsys, invalid):
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     config = _training_run_config(auto_accept=True)
     config["auto_accept"] = False
     if invalid == "mode":
@@ -1675,7 +1662,7 @@ def test_owner_start_rejects_unsupported_selection_before_run_allocation(tmp_pat
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Owner receipts require a verifiable Linux clock domain")
 def test_owner_run_reconciles_original_result_and_stops_after_clock_domain_changes(tmp_path, monkeypatch, capsys):
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     prompt_log = _install_stub_backends(tmp_path, monkeypatch)
     admitted = _start_owner_run(state, tmp_path, capsys, auto_advance=False)
     run_id = admitted["run_id"]
@@ -1700,7 +1687,7 @@ def test_owner_run_reconciles_original_result_and_stops_after_clock_domain_chang
 @pytest.mark.skipif(sys.platform != "linux", reason="Owner receipts require a verifiable Linux clock domain")
 @pytest.mark.parametrize("keep_marker", [True, False])
 def test_owner_run_ticket_refuses_native_launch_when_owner_receipts_disappear(tmp_path, monkeypatch, capsys, keep_marker):
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     prompt_log = _install_stub_backends(tmp_path, monkeypatch)
     admitted = _start_owner_run(state, tmp_path, capsys, auto_advance=False)
     run_id = admitted["run_id"]
@@ -1741,7 +1728,7 @@ def test_owner_run_ticket_refuses_native_launch_when_owner_receipts_disappear(tm
 @pytest.mark.skipif(sys.platform != "linux", reason="Owner receipts require a verifiable Linux clock domain")
 @pytest.mark.parametrize(("keep_owner_clock", "keep_marker"), [(True, True), (False, True), (False, False)])
 def test_owner_run_loss_cannot_downgrade_to_legacy_handoff(tmp_path, monkeypatch, capsys, keep_owner_clock, keep_marker):
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
     run = _start_owner_run(state, tmp_path, capsys, auto_advance=True)
     run_id = run["run_id"]
@@ -1774,7 +1761,7 @@ def test_owner_run_loss_cannot_downgrade_to_legacy_handoff(tmp_path, monkeypatch
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Owner receipts require a verifiable Linux clock domain")
 def test_owner_run_binds_retained_revision_and_acceptance_after_interruption(tmp_path, monkeypatch, capsys):
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     prompt_log = _install_stub_backends(tmp_path, monkeypatch)
     run_input = agent_runs.run_input
     launches = []
@@ -1861,7 +1848,7 @@ def test_owner_run_binds_retained_revision_and_acceptance_after_interruption(tmp
 @pytest.mark.skipif(sys.platform != "linux", reason="Original reservation recovery uses the Linux boot clock")
 @pytest.mark.parametrize("outcome", ["retry", "input-conflict", "native-conflict", "locator-conflict", "wrong-node", "expired"])
 def test_owner_run_retries_only_the_unchanged_unsent_reservation(tmp_path, monkeypatch, capsys, outcome):
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     prompt_log = _install_stub_backends(tmp_path, monkeypatch)
     admitted = _start_owner_run(state, tmp_path, capsys, auto_advance=False)
     run_id = admitted["run_id"]
@@ -1943,7 +1930,7 @@ def _book_owner_tickets(ctx, run_id):
 def _owner_window_with_completed_sibling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[_types.ExecContext, dict[str, Any]]:
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
     config = _training_run_config(workflow="engineering-review")
     config["budget"]["max_concurrency"] = 2
@@ -2007,7 +1994,7 @@ def test_owner_backfill_clock_failure_preserves_committed_sibling(tmp_path, monk
 def owner_at_final_gate(tmp_path, monkeypatch, capsys) -> tuple[State, dict[str, Any]]:
     if sys.platform != "linux":
         pytest.skip("Owner receipts require a verifiable Linux clock domain")
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
     paused = _start_owner_run(state, tmp_path, capsys, auto_advance=True)
     pending = engine.decide_run(
@@ -2138,7 +2125,7 @@ def test_autopilot_clock_callbacks_require_finite_numbers(value: Any):
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Owner receipts require a verifiable Linux clock domain")
 def test_owner_history_reserves_bytes_for_stopping_and_stopped(tmp_path, monkeypatch, capsys):
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     run = _start_owner_run(state, tmp_path, capsys, auto_advance=False)
     run_dir, _ = _store.load_run_state(state, run["run_id"])
     opening, = persistence.document(run_dir)["owner_history"]
@@ -2195,7 +2182,7 @@ def test_native_source_rejects_dangling_artifact_link(tmp_path):
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Owner openings require the Linux monotonic clock domain")
 def test_owner_opening_binds_render_policy_before_dispatch(tmp_path, monkeypatch, capsys):
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
     run = _start_owner_run(state, tmp_path, capsys, auto_advance=False)
     run_dir = _store.run_dir(state, run["run_id"])
@@ -2236,7 +2223,7 @@ def test_autopilot_leaves_share_frozen_attachments_after_reopen(tmp_path, monkey
     from ergora.autopilot import _receipts, observer_input
     from ergora.definitions import agents
 
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
     nodes = []
     for name, role in (("validation-implementer", "implementer"), ("architecture-reviewer", "reviewer")):
@@ -2319,7 +2306,7 @@ def test_handoff_binds_scoped_evidence_to_original_attempt(tmp_path, monkeypatch
 
     from ergora.agents import invocation
 
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
     workflow = _install_single_reviewer_workflow(state, tmp_path, "required")
     config = _training_run_config(workflow=workflow, auto_accept=True)
@@ -2382,7 +2369,7 @@ def test_handoff_binds_scoped_evidence_to_original_attempt(tmp_path, monkeypatch
     ("forged_runner", "differs from on-disk result verdict"),
 ])
 def test_final_gate_rechecks_original_receipt_after_reload(tmp_path, monkeypatch, damage, reason):
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch, reviewer_verdict="request-changes")
     workflow = _install_single_reviewer_workflow(state, tmp_path, "required")
     config = _training_run_config(workflow=workflow)
@@ -2429,7 +2416,7 @@ def test_final_gate_rechecks_original_receipt_after_reload(tmp_path, monkeypatch
     ("request-changes", "required", False), ("approve", "advisory", False),
 ])
 def test_checkpoint_release_uses_original_review_policy(tmp_path, monkeypatch, decision, requirement, released):
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch, reviewer_verdict=decision)
     workflow = _install_single_reviewer_workflow(state, tmp_path, requirement)
     config = _training_run_config(workflow=workflow)
@@ -2519,7 +2506,7 @@ def test_committed_revision_repairs_before_auto_advance(owner_at_final_gate, mon
 
 
 def test_revision_cannot_replay_an_unknown_carryover_selection(tmp_path):
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     workflow = _install_single_reviewer_workflow(state, tmp_path, "required")
     config = _training_run_config(workflow=workflow)
     config["inputs"]["carryover_blockers"] = [{
@@ -2556,7 +2543,7 @@ def test_revision_cannot_replay_an_unknown_carryover_selection(tmp_path):
     ("test-training-dag", "training-experiment"),
 ])
 def test_owner_receipts_follow_the_resolved_workflow(tmp_path, monkeypatch, capsys, workflow, kind):
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch, reviewer_response=json.dumps({
         "findings": [], "evidence": ["Candidate plan"], "limitations": [],
     }))
@@ -2605,7 +2592,7 @@ def test_writable_workflow_rejected_before_owner_allocation(tmp_path):
 
     from ergora.definitions import agents
 
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     agent = agents.import_bundle(state, workflow_support.EXAMPLES / "agents/architecture-reviewer")
     leaf = workflow_support.leaf("edit", workflow_support.ref(agent, "agent"))
     leaf["permissions"]["write"] = ["workspace"]
@@ -2633,7 +2620,7 @@ def test_scheduler_propagates_infrastructure_failure(tmp_path, monkeypatch, erro
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable stubs produce original Agent receipts")
 def test_measured_approval_rejects_forged_native_verdict(tmp_path, monkeypatch):
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch, reviewer_verdict="request-changes")
     workflow = _install_single_reviewer_workflow(state, tmp_path, "required")
     config = _training_run_config(workflow=workflow, extra={"review_stage": "measured-adoption"})
@@ -2655,7 +2642,7 @@ def test_measured_approval_rejects_forged_native_verdict(tmp_path, monkeypatch):
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable stubs produce original Agent receipts")
 def test_final_gate_rejects_same_leaf_receipt_from_another_run(tmp_path, monkeypatch):
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
     workflow = _install_single_reviewer_workflow(state, tmp_path, "required")
     config = _training_run_config(workflow=workflow)
@@ -2671,7 +2658,7 @@ def test_final_gate_rejects_same_leaf_receipt_from_another_run(tmp_path, monkeyp
 
 
 def test_live_runner_cannot_authorize_reopened_synthetic_receipts(tmp_path):
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     workflow = _install_single_reviewer_workflow(state, tmp_path, "required")
 
     class Reviewer:
@@ -2741,7 +2728,7 @@ def test_owner_acceptance_and_export_verify_native_provenance(owner_at_final_gat
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable stubs produce original Agent receipts")
 @pytest.mark.parametrize(("field", "reason"), [("policy", "Agent policy"), ("project_revision", "project revision")])
 def test_native_provenance_at_acceptance_and_handoff(tmp_path, monkeypatch, field, reason):
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
     workflow = _install_single_reviewer_workflow(state, tmp_path, "required")
     paused = engine.start_run(state, raw_config=_training_run_config(workflow=workflow))
@@ -2770,7 +2757,7 @@ def test_native_provenance_at_acceptance_and_handoff(tmp_path, monkeypatch, fiel
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable stubs produce original Agent receipts")
 def test_after_leaf_checkpoint_requires_the_original_result(tmp_path, monkeypatch):
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
     workflow = _install_single_reviewer_workflow(state, tmp_path, "required")
     config = _training_run_config(workflow=workflow)
@@ -2796,7 +2783,7 @@ def test_after_leaf_checkpoint_requires_the_original_result(tmp_path, monkeypatc
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends")
 def test_handoff_requires_original_ceiling_decision(tmp_path, monkeypatch):
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
     run = _run_accepted_proposal(state)
     mutate_run(state, run["run_id"], lambda doc: doc.update(
@@ -2812,7 +2799,7 @@ def test_native_reviewer_uses_binding_admitted_before_upgrade(tmp_path, monkeypa
     from ergora.agents.backend_adapters.codex import CodexBackend
     from ergora.configuration import projects
 
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
 
     native_command = CodexBackend.command
 
@@ -2886,7 +2873,7 @@ def test_ordinary_extended_wall_producer_receipt_verifies_for_dependent(tmp_path
     from ergora.autopilot import _receipts
     from ergora.definitions import agents
 
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
 
     def command(self, request):
         program = "import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())"
@@ -2923,7 +2910,7 @@ def test_ordinary_extended_wall_producer_receipt_verifies_for_dependent(tmp_path
 def test_selective_revision_retains_original_receipts_through_handoff_and_observation(tmp_path, monkeypatch):
     from ergora.autopilot import observer_input
 
-    state, _ = _make_project(tmp_path)
+    state, _ = _training_project(tmp_path)
     prompts = _install_stub_backends(tmp_path, monkeypatch, request_first_revision=True)
     config = _training_run_config()
     config["loop"] = {"revise_from": "root/kernel/assess"}
@@ -3075,7 +3062,7 @@ def test_engineering_review_ledger_reopens_native_dissent_across_candidates(tmp_
             options["head"] = packet_commit(repo, f"Change candidate {index}")
         packets.prepare(repo, destination=directory, **options)
         clean = {"findings": [], "evidence": [], "limitations": []}
-        _write_stub_cli(tmp_path / "stub-bin", "claude", f"""import sys, json
+        write_stub_cli(tmp_path / "stub-bin", "claude", f"""import sys, json
 prompt = sys.stdin.read()
 owner = 'Target Leaf: root/correctness ' in prompt
 response = {clean!r}

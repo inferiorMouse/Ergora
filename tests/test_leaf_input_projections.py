@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
+import unicodedata
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from fixtures import autopilot_support as persistence
+from fixtures import workflow_support
 from fixtures.autopilot_support import install_reader, trial_review, workspace_reply
+from fixtures.git_support import commit_files, init_git_repo
 
 from ergora.agents import mcp_audit, mcp_scope, mcp_view, repo_views
 from ergora.agents.backend_adapters import antigravity as antigravity_adapter
@@ -31,6 +36,7 @@ from ergora.autopilot import (
     _progression,
     _projections,
     _provenance,
+    _receipts,
     _rounds,
     _routing,
     _scheduler,
@@ -68,20 +74,7 @@ SENTINEL_OPT_KNOB = "--incumbent-knob=42"
 SENTINEL_HARD_CONSTRAINT = "max_mem_gb<=80"
 
 
-def _init_git_repo(path: Path) -> str:
-    path.mkdir(parents=True, exist_ok=True)
-    (path / "model.py").write_text(
-        f"CONFIG = '{SENTINEL_OPT_KNOB}'\nVALUE = 1\n",
-        encoding="utf-8",
-    )
-    subprocess.run(["git", "init", "-q"], cwd=path, check=True)
-    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=path, check=True)
-    subprocess.run(["git", "config", "user.name", "Test User"], cwd=path, check=True)
-    subprocess.run(["git", "add", "model.py"], cwd=path, check=True)
-    subprocess.run(["git", "commit", "-qm", "baseline"], cwd=path, check=True)
-    return subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=path, capture_output=True, text=True, check=True,
-    ).stdout.strip()
+init_model = partial(init_git_repo, files={"model.py": f"CONFIG = '{SENTINEL_OPT_KNOB}'\nVALUE = 1\n"})
 
 
 def _extract_json_after_heading(text: str, heading: str) -> dict[str, Any]:
@@ -335,7 +328,7 @@ def test_orthogonal_review_and_review_leaves_projection_inline_and_task_mcp(tmp_
     """Prove all reviewer sentinels across engineering-review / ergora-orthogonal-review (inline + task-mcp)."""
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    head = _init_git_repo(repo)
+    head = init_model(repo)
     projects.create(state, "demo", repo)
 
     factual_evidence = tmp_path / "metrics.txt"
@@ -440,7 +433,7 @@ def test_measurement_review_leaf_projects_factual_manifest(tmp_path: Path) -> No
     """Prove a standalone measurement reviewer enforces Reviewer Factual Manifest."""
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    head = _init_git_repo(repo)
+    head = init_model(repo)
     projects.create(state, "demo", repo)
 
     run = engine.start_run(
@@ -500,7 +493,7 @@ def test_dev_loop_review_leaf_strips_author_narrative_and_verifies_handoff(
     """Prove ergora-dev-loop develop->review strips upstream author rationale across prompt + task-mcp + handoff."""
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_model(repo)
     projects.create(state, "demo", repo)
 
     factual_evidence = tmp_path / "bench.txt"
@@ -658,7 +651,7 @@ def test_blind_problem_brief_and_lead_calibration_three_layer_scoping(tmp_path: 
     """Prove blind proposer scoping strips SENTINEL_OPT_KNOB across prompt, task-mcp, AND tools (text-only)."""
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    head = _init_git_repo(repo)
+    head = init_model(repo)
     projects.create(state, "demo", repo)
     wf_id = _install_fork_workflow(state, tmp_path)
 
@@ -795,7 +788,7 @@ def test_locked_reviewer_downgrade_rejected_and_ordinary_reviewer_gets_four_fiel
     """Locked reviewers cannot downgrade to default/lead_calibration and always receive all 4 manifest fields."""
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    head = _init_git_repo(repo)
+    head = init_model(repo)
     projects.create(state, "demo", repo)
 
     # Ordinary engineering-review with ONLY goal + repo_view (no extras, no workspace captures) still emits all 4 keys.
@@ -866,7 +859,7 @@ def test_short_path_blind_policy_agreement_and_nested_blind_scrubbing(tmp_path: 
     """Short-path blind_problem_brief declaration aligns routing, prompt, grants, and strips nested incumbent keys."""
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    head = _init_git_repo(repo)
+    head = init_model(repo)
     projects.create(state, "demo", repo)
     wf_id = _install_fork_workflow(state, tmp_path)
 
@@ -932,7 +925,7 @@ def test_unknown_candidate_digest_excluded_task_file_and_clarification_delimiter
     """Missing candidate_digest rejects check claims; excluded task_file is omitted; full clarification grammar works."""
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_model(repo)
     projects.create(state, "demo", repo)
 
     # Excluded task_file sitting inside repo (NOT committed to repo_view).
@@ -1014,7 +1007,7 @@ def test_task_mcp_fails_closed_when_excluded_file_is_in_repo_view_or_workspace_c
     """Tracked excluded files inside repo_view or workspace captures fail closed in leaf_read_grants."""
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_model(repo)
     # Commit author_notes.md directly into the pinned repo_view!
     (repo / "author_notes.md").write_text(f"{SENTINEL_AUTHOR_RATIONALE}\n", encoding="utf-8")
     subprocess.run(["git", "add", "author_notes.md"], cwd=repo, check=True)
@@ -1048,7 +1041,7 @@ def test_task_mcp_fails_closed_when_excluded_file_is_in_repo_view_or_workspace_c
 def test_transitive_workspace_capture_binds_reviewer_candidate_digest(tmp_path: Path) -> None:
     """In writer -> analyst -> reviewer, reviewer manifest candidate_digest matches the verified transitive capture grant."""
     repo = tmp_path / "repo"
-    baseline_head = _init_git_repo(repo)
+    baseline_head = init_model(repo)
     (repo / "model.py").write_text("VALUE = 7\n", encoding="utf-8")
     subprocess.run(["git", "add", "model.py"], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-qm", "writer update"], cwd=repo, check=True)
@@ -1247,7 +1240,7 @@ def test_dev_loop_multi_round_compacted_history_and_oversized_upstream_no_spill(
     """Verify 2-round dev-loop compaction parity (HEAD1 -> HEAD2), oversized upstream no-spill, and handoff export."""
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_model(repo)
     projects.create(state, "demo", repo)
 
     factual_evidence = tmp_path / "bench.txt"
@@ -1398,7 +1391,7 @@ def test_dev_loop_multi_round_compacted_history_and_oversized_upstream_no_spill(
 def test_resume_requires_current_opening(tmp_path: Path, field: str, value, reason: str) -> None:
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    head = _init_git_repo(repo)
+    head = init_model(repo)
     projects.create(state, "demo", repo)
 
     run = engine.start_run(
@@ -1427,7 +1420,7 @@ def test_resume_requires_current_opening(tmp_path: Path, field: str, value, reas
 def test_dirty_workspace_captures_require_content_bound_candidate_digest(tmp_path: Path) -> None:
     """Two uncommitted captures sharing HEAD get distinct workspace-capture:<sha> digests and cannot cross-certify."""
     repo = tmp_path / "repo"
-    head = _init_git_repo(repo)
+    head = init_model(repo)
     drop_dir = tmp_path / "drop"
     drop_dir.mkdir()
     ws_id = worktree.workspace_identity(repo)
@@ -1522,7 +1515,7 @@ def test_source_excerpts_canonical_dotfiles_policy_authority_and_receipt_sanitiz
     """Verify source_excerpts filtering, symmetric dotfile paths, single policy authority, and check sanitization."""
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    head = _init_git_repo(repo)
+    head = init_model(repo)
     projects.create(state, "demo", repo)
 
     # Malformed leaf_projections and locked-reviewer downgrades fail closed at admission.
@@ -1640,7 +1633,7 @@ def test_workspace_capture_committed_rename_and_quoted_paths_fail_closed(tmp_pat
     """Committed git mv of an excluded file (clean status, old path absent from repo_view) fails closed via the sealed path inventory."""
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_model(repo)
     (repo / "author_notes.md").write_text(f"{SENTINEL_AUTHOR_RATIONALE}\n", encoding="utf-8")
     subprocess.run(["git", "add", "author_notes.md"], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-qm", "add excluded file"], cwd=repo, check=True)
@@ -1709,7 +1702,7 @@ def test_host_check_record_persist_round_isolation_and_blind_dependency_handoff(
     """Exercise durable engine.record_host_check_receipt across reload/rounds AND dependency-bearing blind handoff."""
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    head = _init_git_repo(repo)
+    head = init_model(repo)
     projects.create(state, "demo", repo)
 
     # Part A: record_host_check_receipt -> persist -> reload -> dispatch -> late check -> handoff export!
@@ -2039,7 +2032,7 @@ def test_projection_policy_strictness_attempt_checks_and_supersession(tmp_path: 
 
 def test_capture_paths_come_from_git_and_the_complete_evidence_directory(tmp_path: Path) -> None:
     repo, drop, directory = tmp_path / "repo", tmp_path / "drop", tmp_path / "run"
-    base = _init_git_repo(repo)
+    base = init_model(repo)
     drop.mkdir()
     directory.mkdir()
     name = "café notes.md"
@@ -2064,412 +2057,260 @@ def test_capture_paths_come_from_git_and_the_complete_evidence_directory(tmp_pat
     ) == (receipt, artifact)
 
 
-def test_projection_round_binding_workspace_scope_validation_and_text_only_handoff(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest,
-) -> None:
-    """Cover late-check round binding, explicit manifest args, strict scope rules, live-workspace exclusions,
-    evidence_ref validation/resilience, and text-only handoff reconstruction with workspace + sibling producers.
-    """
-    from ergora.autopilot import handoff
-    from ergora.autopilot._types import AutopilotConflictError
-
+@pytest.fixture
+def projection_repo(tmp_path: Path):
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    head = _init_git_repo(repo)
+    head = init_model(repo)
     projects.create(state, "demo", repo)
-    ctx_file = repo / "rubric.md"
-    ctx_file.write_text("SECRET_REVIEWER_RUBRIC\n", encoding="utf-8")
+    return state, repo, head
 
-    # 1. project_reviewer_factual_manifest requires explicit workspace_receipts, dispatch_round, and host_check_receipts.
-    with pytest.raises(TypeError):
-        _projections.project_reviewer_factual_manifest({}, {"path": "root/review"})  # type: ignore[call-arg]
-    with pytest.raises(TypeError):
-        _projections.project_reviewer_factual_manifest(
-            {}, {"path": "root/review"}, workspace_receipts=[], dispatch_round=1,
-        )  # type: ignore[call-arg]
 
-    # 2. Misspelled fields, empty rules, duplicate canonical keys, and absolute paths fail closed at admission.
-    for bad_scopes in (
-        {"rubric.md": {"exclude_projection": [_projections.PROJECTION_REVIEWER_FACTUAL]}},
-        {"rubric.md": {}},
-        {"./notes.md": {"audience": "reviewer"}, "notes.md": {"audience": ["implementer", "reviewer"]}},
-        {"/ci/results.json": {"audience": "reviewer"}},
-    ):
-        with pytest.raises(ValueError, match="Unknown attachment_scopes|must declare|Duplicate attachment_scopes|Absolute path"):
-            engine.start_run(
-                state,
-                raw_config={
-                    "project": "demo",
-                    "workflow": install_reader(state, tmp_path, "review"),
-                    "goal": "Reject invalid attachment_scopes rule",
-                    "mode": "text-only",
-                    "auto_accept": True,
-                    "inputs": {
-                        "extra": {"attachment_scopes": bad_scopes},
-                    },
-                },
-                options=engine.StartOptions(auto_advance=False),
-            )
-
-    # 3. Live-workspace leaf excluded by attachment_scopes fails closed at admission (working tree cannot hide the file).
-    with pytest.raises(ValueError, match="live workspace access"):
-        engine.start_run(
-            state,
-            raw_config={
-                "project": "demo",
-                "workflow": "dev-loop",
-                "goal": "Reject unenforceable workspace exclusion",
-                "mode": "task-mcp",
-                "workspace_dir": str(repo),
-                "auto_accept": True,
-                "routing": {"node_overrides": {"root/develop": {"mode": "workspace-task-mcp"}}},
-                "inputs": {
-                    "context_files": ["rubric.md"],
-                    "extra": {"attachment_scopes": {"rubric.md": {"audience": "reviewer"}}},
-                },
-            },
-            options=engine.StartOptions(auto_advance=False),
-        )
-
-    # 4. Unbound host check receipt rejected; late round-1 check rejected after rollover; invalid/absolute evidence_ref rejected;
-    # delayed receipt for a different candidate B never supersedes valid check for candidate A.
-    run = engine.start_run(
+def _admit_review(state: State, *, evidence_files=(), **config) -> dict:
+    return engine.start_run(
         state,
-        raw_config={
-            "project": "demo",
-            "workflow": install_reader(state, tmp_path, "review"),
-            "goal": "Check round binding and evidence_ref safety",
-            "mode": "task-mcp",
-            "auto_accept": True,
-            "inputs": {"repo_view": {"commit": head}},
-        },
-        options=engine.StartOptions(auto_advance=False),
+        raw_config={"project": "demo", "workflow": "engineering-review", "goal": "Review the changes", **config},
+        options=engine.StartOptions(auto_advance=False, evidence_files=evidence_files),
     )
-    with pytest.raises(ValueError, match="explicit round or expected_round"):
-        engine.record_host_check_receipt(
-            state,
-            run["run_id"],
-            {"check_id": "unit", "status": "passed", "subject_digest": head},
-        )
-    for bad_ev in ("../ci/results.json", "/ci/results.json"):
-        with pytest.raises(ValueError, match="Parent path segment|Absolute path|Invalid host check evidence_ref"):
-            engine.record_host_check_receipt(
-                state,
-                run["run_id"],
-                {"check_id": "unit", "status": "passed", "subject_digest": head, "evidence_ref": bad_ev},
-                expected_round=1,
-            )
-    # Candidate-scoped supersession + resilient omission of corrupted stored evidence_ref.
-    other_digest = "b" * 40
-    candidate_checks = [
-        {"check_id": "unit", "status": "passed", "subject_digest": head, "round": 1, "evidence_ref": "../ci/results.json"},
-        {"check_id": "unit", "status": "passed", "subject_digest": other_digest, "round": 1},
-    ]
-    safe_manifest = _projections.project_reviewer_factual_manifest(
-        run,
-        run["leaves"][0],
-        workspace_receipts=[],
-        dispatch_round=1,
-        host_check_receipts=candidate_checks,
-    )
-    assert safe_manifest["checks"][0]["status"] == "passed"
-    assert safe_manifest["checks"][0]["certifies_candidate"] is True
-    assert "superseded" not in safe_manifest["checks"][0]
-    assert "evidence_ref" not in safe_manifest["checks"][0]
-    assert safe_manifest["checks"][1]["status"] == "stale_rejected"
-    assert safe_manifest["checks"][1]["reason"] == "subject_digest_mismatch"
 
-    # Advance persisted run to round 2 and verify late round-1 check is rejected under state_lock.
-    run_dir, persisted = _store.load_run_state(state, run["run_id"])
+
+@pytest.mark.parametrize("kwargs", [{}, {"workspace_receipts": [], "dispatch_round": 1}])
+def test_reviewer_manifest_requires_explicit_dispatch_inputs(kwargs):
+    with pytest.raises(TypeError, match="host_check_receipts"):
+        _projections.project_reviewer_factual_manifest({}, {"path": "root/review"}, **kwargs)
+
+
+@pytest.mark.parametrize(("scopes", "reason"), [
+    ({"rubric.md": {"exclude_projection": ["reviewer_factual_manifest"]}}, "Unknown attachment_scopes"),
+    ({"rubric.md": {}}, "must declare"),
+    ({"./notes.md": {"audience": "reviewer"}, "notes.md": {"audience": ["implementer", "reviewer"]}},
+     "Duplicate attachment_scopes"),
+    ({"/ci/results.json": {"audience": "reviewer"}}, "Absolute path"),
+])
+def test_invalid_attachment_scopes_rejected_at_admission(projection_repo, tmp_path, scopes, reason):
+    state, repo, _ = projection_repo
+    (repo / "rubric.md").write_text("SECRET_REVIEWER_RUBRIC\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=reason):
+        _admit_review(
+            state, workflow=install_reader(state, tmp_path, "review"), mode="text-only", auto_accept=True,
+            inputs={"extra": {"attachment_scopes": scopes}},
+        )
+
+
+def _developer_routing(**backends) -> dict:
+    return {"node_overrides": {"root/develop": {"mode": "workspace-task-mcp"}}, **backends}
+
+
+def test_live_workspace_cannot_hide_reviewer_attachment(projection_repo):
+    state, repo, _ = projection_repo
+    (repo / "rubric.md").write_text("SECRET_REVIEWER_RUBRIC\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="live workspace access"):
+        _admit_review(
+            state, workflow="dev-loop", mode="task-mcp", workspace_dir=str(repo), auto_accept=True,
+            routing=_developer_routing(),
+            inputs={
+                "context_files": ["rubric.md"],
+                "extra": {"attachment_scopes": {"rubric.md": {"audience": "reviewer"}}},
+            },
+        )
+
+
+@pytest.fixture
+def candidate_review(projection_repo, tmp_path):
+    state, _, head = projection_repo
+    run = _admit_review(
+        state, workflow=install_reader(state, tmp_path, "review"), mode="task-mcp", auto_accept=True,
+        inputs={"repo_view": {"commit": head}},
+    )
+    return state, run, {"check_id": "unit", "status": "passed", "subject_digest": head}
+
+
+def test_corrupt_evidence_ref_and_late_candidate_cannot_supersede_current_pass(candidate_review):
+    _, run, check = candidate_review
+    manifest = _projections.project_reviewer_factual_manifest(
+        run, run["leaves"][0], workspace_receipts=[], dispatch_round=1,
+        host_check_receipts=[
+            {**check, "round": 1, "evidence_ref": "../ci/results.json"},
+            {**check, "round": 1, "subject_digest": "b" * 40},
+        ],
+    )
+    current, late = manifest["checks"]
+    assert current["status"] == "passed"
+    assert current["certifies_candidate"] is True
+    assert "superseded" not in current
+    assert "evidence_ref" not in current
+    assert late["status"] == "stale_rejected"
+    assert late["reason"] == "subject_digest_mismatch"
+
+
+def test_host_checks_bind_to_active_round_and_reject_invalid_evidence_before_rollover(candidate_review):
+    state, run, check = candidate_review
+    run_id = run["run_id"]
+    with pytest.raises(ValueError, match="explicit round or expected_round"):
+        engine.record_host_check_receipt(state, run_id, check)
+    for path, reason in (("../ci/results.json", "Parent path segment"), ("/ci/results.json", "Absolute path")):
+        with pytest.raises(ValueError, match=reason):
+            engine.record_host_check_receipt(state, run_id, {**check, "evidence_ref": path}, expected_round=1)
+
+    run_dir, persisted = _store.load_run_state(state, run_id)
     _progression.begin_next_round(persisted, source="operator", note="Round 2")
     _store.save_run_state(run_dir, persisted)
-    with pytest.raises(AutopilotConflictError, match="differs from active Autopilot round 2"):
-        engine.record_host_check_receipt(
-            state,
-            run["run_id"],
-            {"check_id": "unit", "status": "passed", "subject_digest": head, "round": 1},
-        )
-    with pytest.raises(AutopilotConflictError, match="differs from active Autopilot round 2"):
-        engine.record_host_check_receipt(
-            state,
-            run["run_id"],
-            {"check_id": "unit", "status": "passed", "subject_digest": head},
-            expected_round=1,
-        )
+    with pytest.raises(_types.AutopilotConflictError, match="differs from active Autopilot round 2"):
+        engine.record_host_check_receipt(state, run_id, {**check, "round": 1})
+    with pytest.raises(_types.AutopilotConflictError, match="differs from active Autopilot round 2"):
+        engine.record_host_check_receipt(state, run_id, check, expected_round=1)
     updated = engine.record_host_check_receipt(
-        state,
-        run["run_id"],
-        {"check_id": "unit", "status": "failed", "subject_digest": head, "round": 2},
-        expected_round=2,
+        state, run_id, {**check, "status": "failed", "round": 2}, expected_round=2,
     )
-    assert len(updated["host_check_receipts"]) == 1 and updated["host_check_receipts"][0]["round"] == 2
+    assert [item["round"] for item in updated["host_check_receipts"]] == [2]
 
-    # 5. Owner-backed 3-leaf run consuming BOTH a workspace writer AND a sibling upstream producer passes
-    # handoff.export_execution_handoff, and _verify_dependencies reconstructs inline workspace receipt lines
-    # before the sibling entry even when envelope['workspace_artifacts'] is empty (native owner-backed admission
-    # enforces task-mcp on read-only workspace dependents, so Part 6 below covers genuine text-only dispatch via leaf_runner).
-    bundles = tmp_path / "text-only-bundles"
-    bundles.mkdir()
 
-    def _import_agent(agent_id: str, role: str) -> dict[str, Any]:
-        adir = bundles / agent_id
-        adir.mkdir()
+@pytest.fixture
+def sibling_workflow(projection_repo, tmp_path):
+    state, _, _ = projection_repo
+
+    def agent_node(name, agent_id, role):
+        directory = tmp_path / agent_id
+        directory.mkdir()
         instr = f"Execute {agent_id}.\n".encode()
-        (adir / "instructions.md").write_bytes(instr)
+        (directory / "instructions.md").write_bytes(instr)
         manifest = {
-            "schema_version": 1,
-            "id": agent_id,
-            "version": "1.0.0",
-            "description": f"Test {agent_id}",
-            "roles": [role],
-            "specialties": ["engineering"],
+            "schema_version": 1, "id": agent_id, "version": "1.0.0", "description": f"Test {agent_id}",
+            "roles": [role], "specialties": ["engineering"],
             "backend": {"tool": "antigravity-cli", "model": "gemini-3.1-pro"},
-            "resources": [
-                {"id": f"{agent_id}-instr", "kind": "instructions", "path": "instructions.md", "sha256": hashlib.sha256(instr).hexdigest()},
-            ],
+            "resources": [{
+                "id": f"{agent_id}-instr", "kind": "instructions", "path": "instructions.md",
+                "sha256": hashlib.sha256(instr).hexdigest(),
+            }],
         }
-        (adir / "agent.json").write_text(json.dumps(manifest), encoding="utf-8")
-        return agent_definitions.import_bundle(state, adir)
+        (directory / "agent.json").write_text(json.dumps(manifest), encoding="utf-8")
+        ref = workflow_support.ref(agent_definitions.import_bundle(state, directory), "agent")
+        return {**workflow_support.leaf(name, ref), "role": role}
 
-    dev_rec = _import_agent("test-txt-dev", "implementer")
-    met_rec = _import_agent("test-txt-metrics", "planner")
-    rev_rec = _import_agent("test-txt-review", "reviewer")
-    wf_dir = bundles / "wf-text-only-ws-review"
-    wf_dir.mkdir()
-    w_instr = b"Run workspace developer + sibling analyst then reviewer.\n"
-    (wf_dir / "instructions.md").write_bytes(w_instr)
-    wf_manifest = {
-        "schema_version": 1,
-        "id": "test-text-only-ws-review",
-        "version": "1.0.0",
-        "description": "Reviewer consuming workspace writer and sibling producer",
-        "resources": [
-            {"id": "wf-instr", "kind": "instructions", "path": "instructions.md", "sha256": hashlib.sha256(w_instr).hexdigest()},
-        ],
-        "permissions": {"read": ["workspace", "definitions"], "write": ["workspace"], "shell": True, "network": []},
-        "limits": {"depth": 4, "instances": 16, "concurrency": 2, "material_bytes": 262144},
-        "inputs": ["task"],
-        "outputs": {"result": {"node": "review", "output": "result"}},
-        "nodes": [
-            {
-                "id": "develop",
-                "ref": {"kind": "agent", "id": dev_rec["definition"]["id"], "version": dev_rec["definition"]["version"], "digest": dev_rec["digest"]},
-                "role": "implementer",
-                "depends_on": [],
-                "inputs": {"task": {"input": "task"}},
-                "permissions": {"read": ["workspace", "definitions"], "write": ["workspace"], "shell": True, "network": []},
-            },
-            {
-                "id": "metrics",
-                "ref": {"kind": "agent", "id": met_rec["definition"]["id"], "version": met_rec["definition"]["version"], "digest": met_rec["digest"]},
-                "role": "planner",
-                "depends_on": [],
-                "inputs": {"task": {"input": "task"}},
-                "permissions": {"read": ["definitions"], "write": [], "shell": False, "network": []},
-            },
-            {
-                "id": "review",
-                "ref": {"kind": "agent", "id": rev_rec["definition"]["id"], "version": rev_rec["definition"]["version"], "digest": rev_rec["digest"]},
-                "role": "reviewer",
-                "depends_on": ["develop", "metrics"],
-                "inputs": {
-                    "task": {
-                        "fields": {
-                            "task": {"input": "task"},
-                            "develop": {"node": "develop", "output": "result"},
-                            "metrics": {"node": "metrics", "output": "result"},
-                        }
-                    }
-                },
-                "permissions": {"read": ["workspace", "definitions"], "write": [], "shell": False, "network": []},
-            },
-        ],
-    }
-    (wf_dir / "workflow.json").write_text(json.dumps(wf_manifest), encoding="utf-8")
-    workflow_definitions.import_bundle(state, wf_dir)
+    developer = agent_node("develop", "test-txt-dev", "implementer")
+    developer["permissions"].update(write=["workspace"], shell=True)
+    metrics = agent_node("metrics", "test-txt-metrics", "planner")
+    metrics["permissions"]["read"] = ["definitions"]
+    review = agent_node("review", "test-txt-review", "reviewer")
+    review["depends_on"] = ["develop", "metrics"]
+    review["inputs"] = {"task": {"fields": {
+        "task": {"input": "task"},
+        "develop": {"node": "develop", "output": "result"},
+        "metrics": {"node": "metrics", "output": "result"},
+    }}}
+    workflow = workflow_support.definition("test-text-only-ws-review", [developer, metrics, review])
+    workflow["permissions"] = developer["permissions"]
+    workflow["limits"].update(depth=4, instances=16, concurrency=2)
+    source = workflow_support.write_bundle(
+        tmp_path / "wf-text-only-ws-review", workflow, "Run workspace developer + sibling analyst then reviewer.\n",
+    )
+    workflow_definitions.import_bundle(state, source)
+    return workflow["id"]
 
-    ws_repo = tmp_path / "ws-text-only-repo"
-    ws_head = _init_git_repo(ws_repo)
-    projects.create(state, "demo-ws-text", ws_repo)
 
-    def stub_ws_sibling_cmd(self, request):
+@pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
+@pytest.mark.usefixtures("source_task_mcp")
+def test_owner_handoff_reconstructs_workspace_before_sibling_without_envelope_artifacts(
+    projection_repo, sibling_workflow, tmp_path, monkeypatch,
+):
+    state, repo, head = projection_repo
+
+    def sibling_command(self, request):
         if request.role == "implementer":
-            (ws_repo / "model.py").write_text("VALUE = 3\n", encoding="utf-8")
-            subprocess.run(["git", "add", "model.py"], cwd=ws_repo, check=True)
-            subprocess.run(["git", "commit", "-qm", "candidate edit"], cwd=ws_repo, check=True)
+            commit_files(repo, "candidate edit", {"model.py": "VALUE = 3\n"})
             reply = {"summary": "Edited model.py", "artifacts": {"response": "Edited model.py"}}
         elif request.role == "planner":
             reply = {"summary": "Baseline metric 10ms", "artifacts": {"response": "Baseline metric 10ms"}}
         else:
             reply = {"summary": "Approved", "decision": "approve", "artifacts": {"response": "Verified"}}
-        cid = f"conv-{request.role}"
-        init_ev: dict[str, Any] = {"event": "init", "conversation_id": cid, "init": {"cwd": str(request.cwd)}}
-        if request.mode == "task-mcp":
-            init_ev["init"]["agent"] = "ergora-task-mcp"
-        mcp_argv = [request.task_mcp["command"], *request.task_mcp["args"]] if request.task_mcp else []
-        req_uris: list[str] = []
-        if request.role == "reviewer" and request.task_mcp:
-            scope_doc = json.loads(Path(request.task_mcp["args"][-3]).read_text(encoding="utf-8"))
-            req_uris = list(scope_doc.get("external_artifacts", ()))
-        program = (
-            "import json, subprocess, sys; "
-            "mcp_argv, req_uris, cid, init_ev, reply = "
-            "json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3], json.loads(sys.argv[4]), json.loads(sys.argv[5]); "
-            "sys.stdin.read(); print(json.dumps(init_ev), flush=True); "
-            "print(json.dumps({'event': 'step_update', 'conversation_id': cid, 'step_update': {'conversation_id': cid, 'step_type': 'user_input'}}), flush=True); "
-            "p = subprocess.Popen(mcp_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) if mcp_argv else None; "
-            "calls = ["
-            "{'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2025-03-26', 'capabilities': {}, 'clientInfo': {'name': 't', 'version': '1'}}},"
-            "{'jsonrpc': '2.0', 'method': 'notifications/initialized'},"
-            "{'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'},"
-            "]; "
-            "[(p.stdin.write(json.dumps(c) + '\\n'), p.stdin.flush(), ('id' in c and p.stdout.readline())) for c in calls] if p else None; "
-            "[("
-            "p.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': i + 3, 'method': 'tools/call', 'params': {'name': 'read', 'arguments': {'path': u}}}) + '\\n'), "
-            "p.stdin.flush(), "
-            "out := json.loads(p.stdout.readline())['result']['content'][0]['text'], "
-            "print(json.dumps({'event': 'step_update', 'conversation_id': cid, 'step_update': {'conversation_id': cid, 'step_type': 'tool', 'state': 'DONE', 'tool_name': 'mcp_ergora_task_read', 'tool_info': {'name': 'mcp_ergora_task_read', 'output': out}}}), flush=True)"
-            ") for i, u in enumerate(req_uris)] if p else None; "
-            "(p.stdin.close(), p.wait()) if p else None; "
-            "print(json.dumps({'event': 'result', 'conversation_id': cid, 'result': {'conversation_id': cid, 'status': 'SUCCESS', 'num_turns': 1, 'structured_output': reply}}), flush=True)"
-        )
-        return [
-            sys.executable, "-c", program,
-            json.dumps(mcp_argv), json.dumps(req_uris), cid, json.dumps(init_ev), json.dumps(reply),
-        ], "\n"
+        return workspace_reply(request, reply, read=request.role == "reviewer")
 
-    if sys.platform == "linux":
-        request.getfixturevalue("source_task_mcp")
-        monkeypatch.setattr(AntigravityBackend, "command", stub_ws_sibling_cmd)
-        done = engine.start_run(
-            state,
-            raw_config={
-                "project": "demo-ws-text",
-                "workflow": "test-text-only-ws-review",
-                "goal": "Verify handoff reconstruction with workspace writer and sibling producer",
-                "mode": "task-mcp",
-                "workspace_dir": str(ws_repo),
-                "auto_accept": True,
-                "routing": {
-                    "backend": "antigravity-cli",
-                    "review_backend": "antigravity-cli",
-                    "node_overrides": {"root/develop": {"mode": "workspace-task-mcp"}},
-                },
-                "inputs": {"repo_view": {"commit": ws_head}},
-            },
-            options=engine.StartOptions(auto_advance=True),
-        )
-        assert done["status"] == "completed"
-        exported = handoff.export_execution_handoff(
-            State(state.root), done["run_id"], kind="development-work", output_dir=tmp_path / "ws-sibling-handoff",
-        )
-        assert exported["handoff_sha256"] and Path(exported["exported_path"]).is_file()
+    monkeypatch.setattr(AntigravityBackend, "command", sibling_command)
+    done = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo", "workflow": sibling_workflow, "mode": "task-mcp", "auto_accept": True,
+            "goal": "Verify handoff reconstruction with workspace writer and sibling producer",
+            "workspace_dir": str(repo), "inputs": {"repo_view": {"commit": head}},
+            "routing": _developer_routing(backend="antigravity-cli", review_backend="antigravity-cli"),
+        },
+        options=engine.StartOptions(auto_advance=True),
+    )
+    assert done["status"] == "completed", done.get("stop_reason")
+    exported = handoff.export_execution_handoff(
+        State(state.root), done["run_id"], kind="development-work", output_dir=tmp_path / "ws-sibling-handoff",
+    )
+    assert exported["handoff_sha256"] and Path(exported["exported_path"]).is_file()
 
-        # Exercise the owner envelope and factual constraints with the same ordered producers.
-        _, verified_state = _store.load_run_state(state, done["run_id"])
-        from ergora.autopilot import _receipts
-        from ergora.autopilot._handoff_receipts import (
-            _LeafVerificationContext,
-            _VerifiedLeaf,
-            _verify_dependencies,
+    _, run = _store.load_run_state(state, done["run_id"])
+    originals = {}
+    for leaf in run["leaves"]:
+        original = _receipts.verify_leaf(state, run, leaf)
+        envelope = original.supplied_input.get("leaf_envelope")
+        if leaf["path"] == "root/review":
+            assert envelope is not None
+            envelope = {**envelope, "workspace_artifacts": []}
+        originals[leaf["path"]] = _handoff_receipts._VerifiedLeaf(
+            original.receipt, original.task, original.dispatch_round, envelope, original.supplied_input["request"],
         )
+    reviewer = next(item for item in run["leaves"] if item["path"] == "root/review")
+    context = _handoff_receipts._LeafVerificationContext(state, run, evidence_trust=None, owner_backed=True)
+    _handoff_receipts._verify_dependencies(context, reviewer, reviewer, originals)
 
-        originals: dict[str, _VerifiedLeaf] = {}
-        for leaf_doc in verified_state["leaves"]:
-            lp = leaf_doc["path"]
-            orig = _receipts.verify_leaf(state, verified_state, leaf_doc)
-            originals[lp] = _VerifiedLeaf(
-                orig.receipt, orig.task, orig.dispatch_round, orig.supplied_input.get("leaf_envelope"), orig.supplied_input["request"],
-            )
-        rev_orig = originals["root/review"]
-        assert rev_orig.envelope is not None
-        stripped_env = {**rev_orig.envelope, "workspace_artifacts": []}
-        originals["root/review"] = _VerifiedLeaf(
-            rev_orig.receipt, rev_orig.task, rev_orig.dispatch_round, stripped_env, rev_orig.request,
-        )
-        rev_leaf_doc = next(item for item in verified_state["leaves"] if item["path"] == "root/review")
-        verify_ctx = _LeafVerificationContext(
-            state=state,
-            run=verified_state,
-            evidence_trust=None,
-            owner_backed=True,
-        )
-        _verify_dependencies(verify_ctx, rev_leaf_doc, rev_leaf_doc, originals)
 
-    # 6. Genuine text-only reviewer (via leaf_runner, zero MCP grants) consuming a workspace writer + sibling
-    # producer both (a) succeeds cleanly when no excluded files are touched and (b) fails closed on inline
-    # workspace capture when an excluded author-narrative file is modified.
-    text_repo = tmp_path / "ws-text-clean-repo"
-    _init_git_repo(text_repo)
-    projects.create(state, "demo-ws-text-clean", text_repo)
-    seen_text_modes: dict[str, str] = {}
+def _text_workspace_run(state, repo, workflow, runner, **inputs):
+    return engine.start_run(
+        state,
+        raw_config={
+            "project": "demo", "workflow": workflow, "mode": "text-only", "auto_accept": True,
+            "goal": "Review the workspace edit", "workspace_dir": str(repo), "routing": _developer_routing(),
+            "inputs": inputs,
+        },
+        options=engine.StartOptions(auto_advance=True, leaf_runner=runner),
+    )
 
-    def clean_text_runner(payload: dict[str, Any]) -> dict[str, Any]:
-        leaf, prompt, mode = payload["leaf"], payload["task_text"], payload["mode"]
-        seen_text_modes[leaf["path"]] = mode
-        if leaf["path"] == "root/develop":
-            (text_repo / "model.py").write_text("VALUE = 7\n", encoding="utf-8")
-            subprocess.run(["git", "add", "model.py"], cwd=text_repo, check=True)
-            subprocess.run(["git", "commit", "-qm", "clean edit"], cwd=text_repo, check=True)
-            return {"status": "succeeded", "result": {"summary": "Edited model.py", "artifacts": {"response": "Edited model.py"}}}
-        if leaf["path"] == "root/metrics":
-            return {"status": "succeeded", "result": {"summary": "Latency 9ms", "artifacts": {"response": "Latency 9ms"}}}
-        assert "Host-Verified Workspace Receipt" in prompt and "root/metrics" in prompt
+
+def _succeeded(summary, **fields):
+    return {"status": "succeeded", "result": {"summary": summary, "artifacts": {"response": summary}, **fields}}
+
+
+def test_text_only_reviewer_receives_workspace_receipt_before_sibling(projection_repo, sibling_workflow):
+    state, repo, _ = projection_repo
+    modes = {}
+
+    def runner(payload):
+        path = payload["leaf"]["path"]
+        modes[path] = payload["mode"]
+        if path == "root/develop":
+            commit_files(repo, "clean edit", {"model.py": "VALUE = 7\n"})
+            return _succeeded("Edited model.py")
+        if path == "root/metrics":
+            return _succeeded("Latency 9ms")
+        prompt = payload["task_text"]
         assert prompt.index("Host-Verified Workspace Receipt") < prompt.index("root/metrics")
-        return {"status": "succeeded", "result": {"summary": "Approved", "decision": "approve", "artifacts": {"response": "OK"}}}
+        return _succeeded("Approved", decision="approve", artifacts={"response": "OK"})
 
-    clean_text_run = engine.start_run(
-        state,
-        raw_config={
-            "project": "demo-ws-text-clean",
-            "workflow": "test-text-only-ws-review",
-            "goal": "Verify genuine text-only reviewer receives inline workspace lines before sibling producer",
-            "mode": "text-only",
-            "workspace_dir": str(text_repo),
-            "auto_accept": True,
-            "routing": {"node_overrides": {"root/develop": {"mode": "workspace-task-mcp"}}},
-        },
-        options=engine.StartOptions(auto_advance=True, leaf_runner=clean_text_runner),
+    run = _text_workspace_run(state, repo, sibling_workflow, runner)
+    assert run["status"] == "completed", run.get("stop_reason")
+    assert modes["root/review"] == "text-only"
+
+
+def test_excluded_inline_workspace_capture_stops_text_only_review_before_dispatch(projection_repo):
+    state, repo, _ = projection_repo
+
+    def runner(payload):
+        if payload["leaf"]["path"] == "root/develop":
+            commit_files(repo, "add notes", {"author_notes.md": "SECRET_NOTES\n"})
+            return _succeeded("Wrote notes")
+        return _succeeded("Review", decision="approve", artifacts={"response": "OK"})
+
+    run = _text_workspace_run(
+        state, repo, "dev-loop", runner, extra={"author_narrative_attachments": ["author_notes.md"]},
     )
-    assert clean_text_run["status"] == "completed", clean_text_run.get("stop_reason")
-    assert seen_text_modes["root/review"] == "text-only"
-
-    excl_repo = tmp_path / "ws-text-excl-repo"
-    _init_git_repo(excl_repo)
-    projects.create(state, "demo-ws-excl", excl_repo)
-
-    def excl_runner(payload: dict[str, Any]) -> dict[str, Any]:
-        leaf = payload["leaf"]
-        if leaf["path"] == "root/develop":
-            (excl_repo / "author_notes.md").write_text("SECRET_NOTES\n", encoding="utf-8")
-            subprocess.run(["git", "add", "author_notes.md"], cwd=excl_repo, check=True)
-            subprocess.run(["git", "commit", "-qm", "add notes"], cwd=excl_repo, check=True)
-            return {"status": "succeeded", "result": {"summary": "Wrote notes", "artifacts": {"response": "Wrote notes"}}}
-        return {"status": "succeeded", "result": {"summary": "Review", "decision": "approve", "artifacts": {"response": "OK"}}}
-
-    excl_run = engine.start_run(
-        state,
-        raw_config={
-            "project": "demo-ws-excl",
-            "workflow": "dev-loop",
-            "goal": "Reject excluded workspace capture file on text-only reviewer",
-            "mode": "text-only",
-            "workspace_dir": str(excl_repo),
-            "auto_accept": True,
-            "routing": {"node_overrides": {"root/develop": {"mode": "workspace-task-mcp"}}},
-            "inputs": {
-                "extra": {"author_narrative_attachments": ["author_notes.md"]},
-            },
-        },
-        options=engine.StartOptions(auto_advance=True, leaf_runner=excl_runner),
-    )
-    assert excl_run["status"] == "failed"
-    assert excl_run["node_states"]["root/review"]["attempts"] == 0
-    assert "author_notes.md" in (
-        (excl_run["node_states"]["root/review"].get("last_error") or "")
-        + " "
-        + (excl_run.get("stop_reason") or "")
-    )
+    assert run["status"] == "failed"
+    reviewer = run["node_states"]["root/review"]
+    assert reviewer["attempts"] == 0
+    assert "author_notes.md" in f"{reviewer.get('last_error')} {run.get('stop_reason')}"
 
 
 def test_projection_source_identity_commit_stripping_and_owner_recovery(
@@ -2479,7 +2320,7 @@ def test_projection_source_identity_commit_stripping_and_owner_recovery(
 
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    head = _init_git_repo(repo)
+    head = init_model(repo)
     projects.create(state, "demo", repo)
 
     # 1. Dotfile evidence (.notes.md frozen as notes.md) and equivalent relative policy paths (.//rubric.md) stay matched.
@@ -2731,7 +2572,7 @@ def test_owner_backed_reviewer_reservation_recovery_and_strict_json_comparison(
 
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    head = _init_git_repo(repo)
+    head = init_model(repo)
     projects.create(state, "demo", repo)
     def crash_before_send(*args):
         raise RuntimeError("simulated coordinator crash")
@@ -2833,108 +2674,92 @@ def test_owner_backed_reviewer_reservation_recovery_and_strict_json_comparison(
     assert comp_tickets[0].agent_run_id == comp_attempt["agent_run_id"]
 
 
-def test_projection_artifact_subjects_packet_sources_sidecar_agreement_and_multiline_evidence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify commit-subject stripping in sealed artifacts, directory-qualified evidence exclusions,
-    packet summary/diff source binding, sidecar-vs-state agreement, malformed host check rejection,
-    implementer loop-feedback filtering, factual skipped-producer parsing, and multiline evidence scanning.
-    """
-    from ergora.development.review import packets as review_packets
+@pytest.fixture
+def committed_subject(projection_repo):
+    _, repo, _ = projection_repo
+    commit_files(repo, "AUTHOR_SECRET_SUBJECT\u2028SECOND_LINE_PROSE_CLAIM", {"model.py": "VALUE = 99\n"})
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
 
-    state = State(tmp_path / "home")
-    repo = tmp_path / "repo"
-    base_head = _init_git_repo(repo)
-    projects.create(state, "demo", repo)
 
-    # 1. Sealed workspace artifact and sidecar strip author commit subjects (including Unicode line separators)
-    #    when a factual reviewer is downstream.
-    (repo / "model.py").write_text("VALUE = 99\n", encoding="utf-8")
-    subprocess.run(["git", "add", "model.py"], cwd=repo, check=True)
-    subprocess.run(
-        ["git", "commit", "-qm", "AUTHOR_SECRET_SUBJECT\u2028SECOND_LINE_PROSE_CLAIM"],
-        cwd=repo,
-        check=True,
-    )
-    new_head = worktree.git_head(repo)
-    assert new_head is not None
-    cap_run_dir = tmp_path / "cap-run"
-    cap_run_dir.mkdir()
-    ws_id = worktree.verify_workspace_identity(repo, None, check_git_root=True)
-    rec_stripped, art_stripped = ws_capture.capture_round_evidence(
-        cap_run_dir,
-        repo,
-        worktree.CaptureRequest(
-            instance="root/develop",
-            agent_run_id="a" * 32,
-            round_num=1,
-            baseline_head=base_head,
-            round_start_head=base_head,
-            evidence_drop_dir=None,
-            expected_identity=ws_id,
-            strip_commit_subjects=True,
+def _capture_change(run_dir, repo, baseline, identity, instance, attempt):
+    run_dir.mkdir(exist_ok=True)
+    return ws_capture.capture_round_evidence(
+        run_dir, repo, worktree.CaptureRequest(
+            instance=instance, agent_run_id=attempt, round_num=1, baseline_head=baseline,
+            round_start_head=baseline, evidence_drop_dir=None, expected_identity=identity, strip_commit_subjects=True,
         ),
     )
-    assert rec_stripped["round_commits"] == [new_head]
-    assert rec_stripped["commits_since_baseline"] == [new_head]
-    sealed_md = (cap_run_dir / "artifacts" / "workspace" / art_stripped["handle"]["locator"]).read_text(encoding="utf-8")
-    assert "AUTHOR_SECRET_SUBJECT" not in sealed_md
-    assert "SECOND_LINE_PROSE_CLAIM" not in sealed_md
-    assert new_head in sealed_md
-    assert ws_capture._strip_commit_subject_lines([f"{new_head[:7]} subject", "SECOND_LINE_PROSE"]) == [new_head[:7]]
 
-    # 2. Directory-qualified exclusions block repo-absolute, CWD-relative, AND ambiguous out-of-repo absolute
-    #    --evidence-file inputs, while allowing repo-root and public/ siblings.
-    (repo / "private").mkdir()
-    priv_ev = repo / "private" / "notes.md"
-    priv_ev.write_text("PRIVATE_AUTHOR_RATIONALE_TOKEN\n", encoding="utf-8")
-    (repo / "public").mkdir()
-    pub_ev = repo / "public" / "notes.md"
-    pub_ev.write_text("PUBLIC_METRIC_LOG_TOKEN\n", encoding="utf-8")
-    root_ev = repo / "notes.md"
-    root_ev.write_text("REPO_ROOT_ALLOWED_TOKEN\n", encoding="utf-8")
-    outside_priv = tmp_path / "outside" / "private" / "notes.md"
-    outside_priv.parent.mkdir(parents=True)
-    outside_priv.write_text("OUTSIDE_AMBIGUOUS_SECRET_TOKEN\n", encoding="utf-8")
-    dir_run = engine.start_run(
-        state,
-        raw_config={
-            "project": "demo",
-            "workflow": "engineering-review",
-            "goal": "Verify directory-qualified standalone evidence exclusion",
-            "mode": "text-only",
-            "inputs": {
-                "extra": {
-                    "attachment_scopes": {
-                        "private/notes.md": {"exclude_projections": [_projections.PROJECTION_REVIEWER_FACTUAL]},
-                    }
-                }
-            },
-        },
-        options=engine.StartOptions(auto_advance=False, evidence_files=(priv_ev, pub_ev, root_ev, outside_priv)),
-    )
-    dir_leaf = dir_run["leaves"][0]
-    dir_prompt = _tasks.build_leaf_task(dir_run, dir_leaf).content.decode("utf-8")
-    assert "PRIVATE_AUTHOR_RATIONALE_TOKEN" not in dir_prompt
-    assert "OUTSIDE_AMBIGUOUS_SECRET_TOKEN" not in dir_prompt
-    assert "PUBLIC_METRIC_LOG_TOKEN" in dir_prompt
-    assert "REPO_ROOT_ALLOWED_TOKEN" in dir_prompt
-    with monkeypatch.context() as mp:
-        mp.chdir(repo)
-        rel_snap = _snapshots._snapshot_evidence_file(Path("private/notes.md"))
-    assert "private/notes.md" in rel_snap.get("source_paths", ())
-    # Case-insensitive filesystem exclusion blocks Private/Notes.md under private/notes.md rule.
-    ci_run = {
-        **dir_run,
-        "initial_context": {
-            **dir_run["initial_context"],
-            "case_insensitive_fs": True,
-            "task_file": {"source": "Private/Notes.md", "text": "CASE_ALIAS_SECRET_TOKEN"},
-        },
+
+def test_workspace_receipt_and_artifact_strip_multiline_commit_subject(projection_repo, committed_subject, tmp_path):
+    _, repo, baseline = projection_repo
+    directory = tmp_path / "cap-run"
+    identity = worktree.verify_workspace_identity(repo, None, check_git_root=True)
+    receipt, artifact = _capture_change(directory, repo, baseline, identity, "root/develop", "a" * 32)
+    assert receipt["round_commits"] == [committed_subject]
+    assert receipt["commits_since_baseline"] == [committed_subject]
+    sealed = (directory / "artifacts" / "workspace" / artifact["handle"]["locator"]).read_text(encoding="utf-8")
+    assert "AUTHOR_SECRET_SUBJECT" not in sealed
+    assert "SECOND_LINE_PROSE_CLAIM" not in sealed
+    assert committed_subject in sealed
+    short = committed_subject[:7]
+    assert ws_capture._strip_commit_subject_lines([f"{short} subject", "SECOND_LINE_PROSE"]) == [short]
+
+
+def _exclude_factual(*paths):
+    return {"attachment_scopes": {path: {"exclude_projections": ["reviewer_factual_manifest"]} for path in paths}}
+
+
+@pytest.fixture
+def scoped_evidence_review(projection_repo, tmp_path):
+    state, repo, _ = projection_repo
+    evidence = {
+        repo / "private/notes.md": "PRIVATE_AUTHOR_RATIONALE_TOKEN",
+        repo / "public/notes.md": "PUBLIC_METRIC_LOG_TOKEN",
+        repo / "notes.md": "REPO_ROOT_ALLOWED_TOKEN",
+        tmp_path / "outside/private/notes.md": "OUTSIDE_AMBIGUOUS_SECRET_TOKEN",
     }
-    assert "CASE_ALIAS_SECRET_TOKEN" not in _tasks.build_leaf_task(ci_run, dir_leaf).content.decode("utf-8")
+    for path, token in evidence.items():
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_text(token + "\n", encoding="utf-8")
+    return _admit_review(
+        state, mode="text-only", inputs={"extra": _exclude_factual("private/notes.md")}, evidence_files=tuple(evidence),
+    )
 
-    # 3 & 4. Review packet summary binds evidence/changed/context sources, and diff.patch binds actual diff paths.
+
+def test_directory_exclusion_blocks_private_aliases_but_allows_siblings(
+    scoped_evidence_review, projection_repo, monkeypatch,
+):
+    _, repo, _ = projection_repo
+    run = scoped_evidence_review
+    leaf = run["leaves"][0]
+    prompt = _tasks.build_leaf_task(run, leaf).content.decode("utf-8")
+    assert "PRIVATE_AUTHOR_RATIONALE_TOKEN" not in prompt
+    assert "OUTSIDE_AMBIGUOUS_SECRET_TOKEN" not in prompt
+    assert "PUBLIC_METRIC_LOG_TOKEN" in prompt
+    assert "REPO_ROOT_ALLOWED_TOKEN" in prompt
+
+    monkeypatch.chdir(repo)
+    snapshot = _snapshots._snapshot_evidence_file(Path("private/notes.md"))
+    assert "private/notes.md" in snapshot["source_paths"]
+    run["initial_context"].update(
+        case_insensitive_fs=True, task_file={"source": "Private/Notes.md", "text": "CASE_ALIAS_SECRET_TOKEN"},
+    )
+    assert b"CASE_ALIAS_SECRET_TOKEN" not in _tasks.build_leaf_task(run, leaf).content
+
+
+def _set_review_extra(run, extra):
+    run["config"]["inputs"]["extra"] = extra
+    run["initial_context"]["extra"] = dict(extra)
+
+
+def test_packet_summary_and_diff_exclusions_bind_to_original_sources(
+    scoped_evidence_review, projection_repo, committed_subject, tmp_path, monkeypatch,
+):
+    from ergora.development.review import packets as review_packets
+
+    _, _, base_head = projection_repo
+    new_head = committed_subject
     fake_packet = {
         "packet_sha256": "d" * 64,
         "packet": {
@@ -2963,495 +2788,293 @@ def test_projection_artifact_subjects_packet_sources_sidecar_agreement_and_multi
     diff_entry = next(item for item in pkt_entries if item["name"].endswith("-diff.patch"))
     assert "secret_check.log" in summary_entry["source_paths"]
     assert "private/hidden.md" in diff_entry["source_paths"]
-    pkt_run = {
-        **dir_run,
-        "config": {
-            **dir_run["config"],
-            "inputs": {
-                **dir_run["config"]["inputs"],
-                "extra": {
-                    "attachment_scopes": {
-                        "secret_check.log": {"exclude_projections": [_projections.PROJECTION_REVIEWER_FACTUAL]},
-                        "private/hidden.md": {"exclude_projections": [_projections.PROJECTION_REVIEWER_FACTUAL]},
-                    }
-                },
-            },
-        },
-        "initial_context": {
-            **dir_run["initial_context"],
-            "extra": {
-                "attachment_scopes": {
-                    "secret_check.log": {"exclude_projections": [_projections.PROJECTION_REVIEWER_FACTUAL]},
-                    "private/hidden.md": {"exclude_projections": [_projections.PROJECTION_REVIEWER_FACTUAL]},
-                }
-            },
-        },
-    }
-    assert not _projections.attachment_entry_visible_for_leaf(pkt_run, dir_leaf, summary_entry)
-    assert not _projections.attachment_entry_visible_for_leaf(pkt_run, dir_leaf, diff_entry)
-    # Directory-qualified rule targeting packet requirements (bare basename in packet) also excludes summary.md.
-    pkt_req_rule_run = {
-        **dir_run,
-        "config": {
-            **dir_run["config"],
-            "inputs": {
-                **dir_run["config"]["inputs"],
-                "extra": {"attachment_scopes": {"private/req.md": {"exclude_projections": [_projections.PROJECTION_REVIEWER_FACTUAL]}}},
-            },
-        },
-        "initial_context": {
-            **dir_run["initial_context"],
-            "extra": {"attachment_scopes": {"private/req.md": {"exclude_projections": [_projections.PROJECTION_REVIEWER_FACTUAL]}}},
-        },
-    }
-    assert not _projections.attachment_entry_visible_for_leaf(pkt_req_rule_run, dir_leaf, summary_entry)
+    run = scoped_evidence_review
+    leaf = run["leaves"][0]
+    _set_review_extra(run, _exclude_factual("secret_check.log", "private/hidden.md"))
+    assert not _projections.attachment_entry_visible_for_leaf(run, leaf, summary_entry)
+    assert not _projections.attachment_entry_visible_for_leaf(run, leaf, diff_entry)
+    # A packet carrying only the requirements basename cannot disambiguate a private source.
+    _set_review_extra(run, _exclude_factual("private/req.md"))
+    assert not _projections.attachment_entry_visible_for_leaf(run, leaf, summary_entry)
 
-    # 5. Sidecar-vs-node_states dirty mismatch fails closed during upstream capture, and working_tree_dirty=True is honored.
+
+def _leaf(name, role, *dependencies, **fields) -> dict:
+    return {
+        "path": f"root/{name}", "short_path": name, "role": role, "depends_on": list(dependencies), **fields,
+    }
+
+
+def _completed(attempt, **fields) -> dict:
+    return {"status": "completed", "completed_round": 1, "last_run_id": attempt, **fields}
+
+
+@pytest.fixture
+def dirty_workspace(projection_repo, committed_subject, tmp_path):
+    state, repo, baseline = projection_repo
+    directory = tmp_path / "cap-run"
+    identity = worktree.verify_workspace_identity(repo, None, check_git_root=True)
     (repo / "dirty_uncommitted.txt").write_text("DIRTY\n", encoding="utf-8")
-    dirty_rec, dirty_art = ws_capture.capture_round_evidence(
-        cap_run_dir,
-        repo,
-        worktree.CaptureRequest(
-            instance="root/develop",
-            agent_run_id="b" * 32,
-            round_num=1,
-            baseline_head=base_head,
-            round_start_head=base_head,
-            evidence_drop_dir=None,
-            expected_identity=ws_id,
-            strip_commit_subjects=True,
-        ),
-    )
-    assert dirty_rec["git_status_short"]
-    mismatch_run = {
+    receipt, artifact = _capture_change(directory, repo, baseline, identity, "root/develop", "b" * 32)
+    assert receipt["git_status_short"]
+    run = {
         "projection_policy": _projections.PROJECTION_POLICY_V1,
         "config": {"mode": "text-only", "workspace_dir": str(repo), "inputs": {"extra": {}}},
         "initial_context": {"extra": {}},
         "leaves": [
-            {
-                "path": "root/develop",
-                "short_path": "develop",
-                "role": "implementer",
-                "depends_on": [],
-                "permissions": {"write": ["workspace"], "shell": True, "network": False},
-            },
-            {"path": "root/review", "short_path": "review", "role": "reviewer", "depends_on": ["root/develop"]},
+            _leaf("develop", "implementer", permissions={"write": ["workspace"], "shell": True, "network": False}),
+            _leaf("review", "reviewer", "root/develop"),
         ],
         "node_states": {
-            "root/develop": {
-                "status": "completed",
-                "completed_round": 1,
-                "last_run_id": "b" * 32,
-                "workspace_receipt": {**dirty_rec, "git_status_short": []},
-                "workspace_artifact": dirty_art,
-            },
+            "root/develop": _completed("b" * 32, workspace_receipt=receipt, workspace_artifact=artifact),
             "root/review": {"status": "pending"},
         },
     }
-    with pytest.raises(_routing.LeafAdmissionRejectionError, match="differs from verified capture sidecar"):
-        _upstream._upstream_workspace_capture(
-            _types.ExecContext(state=state, run_dir=cap_run_dir),
-            mismatch_run,
-            mismatch_run["leaves"][1],
-            mismatch_run["leaves"][0],
-        )
-    # Tampering ONLY captured_evidence_files or round_commits fails canonical-JSON sidecar comparison.
-    commits_mismatch_run = {
-        **mismatch_run,
-        "node_states": {
-            **mismatch_run["node_states"],
-            "root/develop": {
-                **mismatch_run["node_states"]["root/develop"],
-                "workspace_receipt": {**dirty_rec, "round_commits": ["0" * 40]},
-            },
-        },
-    }
-    with pytest.raises(_routing.LeafAdmissionRejectionError, match="differs from verified capture sidecar"):
-        _upstream._upstream_workspace_capture(
-            _types.ExecContext(state=state, run_dir=cap_run_dir),
-            commits_mismatch_run,
-            commits_mismatch_run["leaves"][1],
-            commits_mismatch_run["leaves"][0],
-        )
-    # Receipt-only non-workspace producer (missing workspace_artifact) fails closed in both capture and manifest.
-    non_ws_receipt_only = {
-        **mismatch_run,
-        "leaves": [
-            {"path": "root/develop", "short_path": "develop", "role": "implementer", "depends_on": []},
-            {"path": "root/review", "short_path": "review", "role": "reviewer", "depends_on": ["root/develop"]},
-        ],
-        "node_states": {
-            "root/develop": {
-                "status": "completed",
-                "completed_round": 1,
-                "last_run_id": "b" * 32,
-                "workspace_receipt": dirty_rec,
-            },
-            "root/review": {"status": "pending"},
-        },
-    }
+    return _types.ExecContext(state=state, run_dir=directory), run
+
+
+@pytest.mark.parametrize(("field", "tampered", "reason"), [
+    ("git_status_short", [], "differs from verified capture sidecar"),
+    ("round_commits", ["0" * 40], "differs from verified capture sidecar"),
+    ("git_status_ok", 1, "missing or malformed"),
+])
+def test_upstream_receipt_requires_strict_sidecar_match(dirty_workspace, field, tampered, reason):
+    context, run = dirty_workspace
+    developer, reviewer = run["leaves"]
+    run["node_states"]["root/develop"]["workspace_receipt"][field] = tampered
+    with pytest.raises(_routing.LeafAdmissionRejectionError, match=reason):
+        _upstream._upstream_workspace_capture(context, run, reviewer, developer)
+
+
+def test_receipt_without_artifact_rejected_even_for_non_workspace_producer(dirty_workspace):
+    context, run = dirty_workspace
+    developer, reviewer = run["leaves"]
+    del developer["permissions"]
+    node = run["node_states"]["root/develop"]
+    del node["workspace_artifact"]
     with pytest.raises(_routing.LeafAdmissionRejectionError, match="missing its verified sha256"):
-        _upstream._upstream_workspace_capture(
-            _types.ExecContext(state=state, run_dir=cap_run_dir),
-            non_ws_receipt_only,
-            non_ws_receipt_only["leaves"][1],
-            non_ws_receipt_only["leaves"][0],
-        )
+        _upstream._upstream_workspace_capture(context, run, reviewer, developer)
     with pytest.raises(ValueError, match="Partial workspace capture state"):
-        _task_context._workspace_receipt_entry("root/develop", {"workspace_receipt": dirty_rec})
-    # Missing saved workspace_receipt OR int-1 git_status_ok coercion must also fail closed.
-    missing_rec_run = {
-        **mismatch_run,
-        "node_states": {
-            **mismatch_run["node_states"],
-            "root/develop": {"status": "completed", "completed_round": 1, "last_run_id": "b" * 32},
-        },
-    }
-    with pytest.raises(_routing.LeafAdmissionRejectionError, match="missing its verified sha256"):
-        _upstream._upstream_workspace_capture(
-            _types.ExecContext(state=state, run_dir=cap_run_dir),
-            missing_rec_run,
-            missing_rec_run["leaves"][1],
-            missing_rec_run["leaves"][0],
-        )
-    coerced_rec_run = {
-        **mismatch_run,
-        "node_states": {
-            **mismatch_run["node_states"],
-            "root/develop": {
-                **mismatch_run["node_states"]["root/develop"],
-                "workspace_receipt": {**dirty_rec, "git_status_ok": 1},
-            },
-        },
-    }
-    with pytest.raises(_routing.LeafAdmissionRejectionError, match="missing or malformed"):
-        _upstream._upstream_workspace_capture(
-            _types.ExecContext(state=state, run_dir=cap_run_dir),
-            coerced_rec_run,
-            coerced_rec_run["leaves"][1],
-            coerced_rec_run["leaves"][0],
-        )
-    explicit_dirty = _task_context._workspace_receipt_entry(
-        "root/develop",
-        {
-            "workspace_receipt": {"git_status_ok": True, "git_status_short": [], "working_tree_dirty": True},
-            "workspace_artifact": {"uri": "workspace/0001", "sha256": "a" * 64},
-        },
-    )
-    assert explicit_dirty is not None and explicit_dirty["working_tree_dirty"] is True
+        _task_context._workspace_receipt_entry("root/develop", {"workspace_receipt": node["workspace_receipt"]})
 
-    # 6. Malformed host receipts (invalid check_id, non-int/null exit_code) are rejected in both ingestion and replay,
-    #    valid digests are consistently lowercased, and malformed subject digests are omitted.
-    with pytest.raises(ValueError, match="exit_code must be an integer"):
-        _projections.normalize_host_check_receipt(
-            {"check_id": "unit", "status": "passed", "subject_digest": new_head, "round": 1, "exit_code": None}
-        )
-    with pytest.raises(ValueError, match="round must be a positive integer"):
-        _projections.normalize_host_check_receipt(
-            {"check_id": "unit", "status": "passed", "subject_digest": new_head, "round": None, "exit_code": 0}
-        )
-    upper_head = new_head.upper()
-    manifest_malformed = _projections.project_reviewer_factual_manifest(
-        {
-            **dir_run,
-            "config": {
-                **dir_run["config"],
-                "inputs": {
-                    **dir_run["config"]["inputs"],
-                    "extra": {
-                        "candidate_subject": {"digest": upper_head},
-                        "incumbent_digest": upper_head,
-                    },
-                },
-            },
-            "initial_context": {
-                **dir_run["initial_context"],
-                "repo_view": {"commit": new_head},
-                "extra": {
-                    "candidate_subject": {"digest": upper_head},
-                    "incumbent_digest": upper_head,
-                },
-            },
-        },
-        dir_leaf,
-        workspace_receipts=[],
-        dispatch_round=1,
+
+def test_workspace_producer_cannot_omit_entire_capture(dirty_workspace):
+    context, run = dirty_workspace
+    developer, reviewer = run["leaves"]
+    run["node_states"]["root/develop"] = _completed("b" * 32)
+    with pytest.raises(_routing.LeafAdmissionRejectionError, match="missing its verified sha256"):
+        _upstream._upstream_workspace_capture(context, run, reviewer, developer)
+
+
+def test_explicit_dirty_flag_overrides_empty_git_status():
+    entry = _task_context._workspace_receipt_entry("root/develop", {
+        "workspace_receipt": {"git_status_ok": True, "git_status_short": [], "working_tree_dirty": True},
+        "workspace_artifact": {"uri": "workspace/0001", "sha256": "a" * 64},
+    })
+    assert entry is not None and entry["working_tree_dirty"] is True
+
+
+@pytest.mark.parametrize(("field", "reason"), [
+    ("exit_code", "exit_code must be an integer"),
+    ("round", "round must be a positive integer"),
+])
+def test_host_check_ingestion_rejects_explicit_null(committed_subject, field, reason):
+    check = {"check_id": "unit", "status": "passed", "subject_digest": committed_subject, "round": 1, "exit_code": 0}
+    with pytest.raises(ValueError, match=reason):
+        _projections.normalize_host_check_receipt({**check, field: None})
+
+
+def test_manifest_replay_rejects_bad_checks_and_normalizes_subjects(scoped_evidence_review, committed_subject):
+    run = scoped_evidence_review
+    upper = committed_subject.upper()
+    _set_review_extra(run, {"candidate_subject": {"digest": upper}, "incumbent_digest": upper})
+    run["initial_context"]["repo_view"] = {"commit": committed_subject}
+    check = {"status": "passed", "subject_digest": committed_subject, "round": 1}
+    manifest = _projections.project_reviewer_factual_manifest(
+        run, run["leaves"][0], workspace_receipts=[], dispatch_round=1,
         host_check_receipts=[
-            {"status": "passed", "subject_digest": new_head, "round": 1, "exit_code": 0},
-            {"check_id": "unit", "status": "passed", "subject_digest": new_head, "round": 1, "exit_code": "1"},
-            {"check_id": "unit-bool", "status": "passed", "subject_digest": new_head, "round": 1, "exit_code": True},
-            {"check_id": "unit-null", "status": "passed", "subject_digest": new_head, "round": 1, "exit_code": None},
+            {**check, "exit_code": 0},
+            {**check, "check_id": "unit", "exit_code": "1"},
+            {**check, "check_id": "unit-bool", "exit_code": True},
+            {**check, "check_id": "unit-null", "exit_code": None},
         ],
     )
-    assert manifest_malformed["subject"]["candidate_digest"] == new_head.lower()
-    assert manifest_malformed["subject"]["candidate_ref"]["digest"] == new_head.lower()
-    assert manifest_malformed["subject"]["incumbent_digest"] == new_head.lower()
-    assert [c["reason"] for c in manifest_malformed["checks"]] == [
-        "invalid_check_id",
-        "invalid_exit_code",
-        "invalid_exit_code",
-        "invalid_exit_code",
-    ]
-    assert all(c["certifies_candidate"] is False for c in manifest_malformed["checks"])
-    bad_subj_manifest = _projections.project_reviewer_factual_manifest(
-        {
-            **dir_run,
-            "config": {
-                **dir_run["config"],
-                "inputs": {
-                    **dir_run["config"]["inputs"],
-                    "extra": {
-                        "candidate_subject": {"label": "cand", "digest": "free-form prose"},
-                        "incumbent_digest": "measurement pending",
-                    },
-                },
-            },
-            "initial_context": {
-                **dir_run["initial_context"],
-                "extra": {
-                    "candidate_subject": {"label": "cand", "digest": "free-form prose"},
-                    "incumbent_digest": "measurement pending",
-                },
-            },
-        },
-        dir_leaf,
-        workspace_receipts=[],
-        dispatch_round=1,
-        host_check_receipts=[],
+    subject = manifest["subject"]
+    assert subject["candidate_digest"] == committed_subject.lower()
+    assert subject["candidate_ref"]["digest"] == committed_subject.lower()
+    assert subject["incumbent_digest"] == committed_subject.lower()
+    assert [item["reason"] for item in manifest["checks"]] == ["invalid_check_id"] + ["invalid_exit_code"] * 3
+    assert all(item["certifies_candidate"] is False for item in manifest["checks"])
+
+
+def test_manifest_omits_prose_in_subject_digests(scoped_evidence_review):
+    run = scoped_evidence_review
+    _set_review_extra(run, {
+        "candidate_subject": {"label": "cand", "digest": "free-form prose"}, "incumbent_digest": "measurement pending",
+    })
+    manifest = _projections.project_reviewer_factual_manifest(
+        run, run["leaves"][0], workspace_receipts=[], dispatch_round=1, host_check_receipts=[],
     )
-    assert "digest" not in bad_subj_manifest["subject"].get("candidate_ref", {})
-    assert "incumbent_digest" not in bad_subj_manifest["subject"]
+    assert "digest" not in manifest["subject"].get("candidate_ref", {})
+    assert "incumbent_digest" not in manifest["subject"]
 
-    # 7. Implementer-sourced metric loop-feedback is filtered from factual reviewers; reviewer feedback_node stays allowed.
-    impl_loop_run = {
-        **mismatch_run,
-        "config": {**mismatch_run["config"], "loop": {"feedback_node": "root/develop", "metric": "mfu"}},
-    }
-    rev_loop_run = {
-        **mismatch_run,
-        "config": {**mismatch_run["config"], "loop": {"feedback_node": "root/review", "metric": "mfu"}},
-    }
-    loop_note = {"round": 1, "source": "loop-feedback", "note": "candidate_delta: author claim"}
-    assert _projections.feedback_note_visible_for_reviewer(loop_note, run=impl_loop_run) is False
-    assert _projections.feedback_note_visible_for_reviewer(loop_note, run=rev_loop_run) is True
 
+@pytest.mark.parametrize(("source", "visible"), [("root/develop", False), ("root/review", True)])
+def test_factual_reviewer_loop_feedback_requires_reviewer_source(dirty_workspace, source, visible):
+    _, run = dirty_workspace
+    run["config"]["loop"] = {"feedback_node": source, "metric": "mfu"}
+    note = {"round": 1, "source": "loop-feedback", "note": "candidate_delta: author claim"}
+    assert _projections.feedback_note_visible_for_reviewer(note, run=run) is visible
+
+
+def _projected_leaf(name, role, mode, **extra):
+    leaf = _leaf(name, role)
+    run = {
+        "projection_policy": _projections.PROJECTION_POLICY_V1,
+        "config": {"inputs": {"extra": {"leaf_projections": {leaf["path"]: mode}, **extra}}},
+        "leaves": [leaf],
+    }
+    return run, leaf
+
+
+def test_blind_proposer_rejects_inherited_workflow_context():
+    run, leaf = _projected_leaf("proposer", "planner", "blind_problem_brief")
+    resource = {"kind": "context", "ids": ["incumbent-launch"]}
     with pytest.raises(ValueError, match="cannot inherit workflow context resource"):
         _projections.validate_workflow_context_resources(
-            {
-                "projection_policy": _projections.PROJECTION_POLICY_V1,
-                "config": {"inputs": {"extra": {"leaf_projections": {"root/proposer": "blind_problem_brief"}}}},
-                "leaves": [{"path": "root/proposer", "short_path": "proposer", "role": "planner", "depends_on": []}],
-            },
-            {
-                "instances": [
-                    {
-                        "path": "root/proposer",
-                        "kind": "agent",
-                        "resources": [{"kind": "context", "ids": ["incumbent-launch"]}],
-                    }
-                ]
-            },
+            run, {"instances": [{"path": leaf["path"], "kind": "agent", "resources": [resource]}]},
         )
-    # Workflow context resource matching author_narrative_attachments is also rejected on factual reviewers.
+
+
+def test_factual_reviewer_rejects_inherited_author_notes():
+    run, leaf = _projected_leaf(
+        "review", "reviewer", "reviewer_factual_manifest", author_narrative_attachments=["author_notes.md"],
+    )
+    resource = {
+        "kind": "context", "id": "notes", "ids": ["notes"], "path": "author_notes.md",
+        "sources": [{"path": "author_notes.md", "uri": "definitions/workflow/x/1/author_notes.md"}],
+    }
     with pytest.raises(ValueError, match="Workflow context resource .* is excluded"):
         _projections.validate_workflow_context_resources(
-            {
-                "projection_policy": _projections.PROJECTION_POLICY_V1,
-                "config": {
-                    "inputs": {
-                        "extra": {
-                            "leaf_projections": {"root/review": "reviewer_factual_manifest"},
-                            "author_narrative_attachments": ["author_notes.md"],
-                        }
-                    }
-                },
-                "leaves": [{"path": "root/review", "short_path": "review", "role": "reviewer", "depends_on": []}],
-            },
-            {
-                "instances": [
-                    {
-                        "path": "root/review",
-                        "kind": "agent",
-                        "resources": [
-                            {
-                                "kind": "context",
-                                "id": "notes",
-                                "ids": ["notes"],
-                                "path": "author_notes.md",
-                                "sources": [{"path": "author_notes.md", "uri": "definitions/workflow/x/1/author_notes.md"}],
-                            }
-                        ],
-                    }
-                ]
-            },
+            run, {"instances": [{"path": leaf["path"], "kind": "agent", "resources": [resource]}]},
         )
-    # Shared resolver enforces workspace-loop blind rejection on non-reviewer leaves and benchmark rejection on reviewers.
+
+
+def test_workspace_loop_forbids_blind_planner():
+    run, leaf = _projected_leaf("planner", "planner", "blind_problem_brief")
+    run["admission"] = {"coverage": {"kind": "workspace-loop"}}
     with pytest.raises(ValueError, match="incompatible with workspace-loop leaf"):
-        _projections.resolve_leaf_projection(
-            {
-                "projection_policy": _projections.PROJECTION_POLICY_V1,
-                "admission": {"coverage": {"kind": "workspace-loop"}},
-                "config": {"inputs": {"extra": {"leaf_projections": {"root/planner": "blind_problem_brief"}}}},
-                "leaves": [{"path": "root/planner", "short_path": "planner", "role": "planner", "depends_on": []}],
-            },
-            {"path": "root/planner", "short_path": "planner", "role": "planner", "depends_on": []},
-        )
+        _projections.resolve_leaf_projection(run, leaf)
+
+
+def test_benchmark_loop_forbids_factual_reviewer():
+    run, leaf = _projected_leaf("review", "reviewer", "reviewer_factual_manifest")
+    run["config"]["loop"] = {"benchmark": {"candidates": []}}
     with pytest.raises(ValueError, match="incompatible with benchmark loop leaf"):
-        _projections.resolve_leaf_projection(
-            {
-                "projection_policy": _projections.PROJECTION_POLICY_V1,
-                "config": {
-                    "loop": {"benchmark": {"candidates": []}},
-                    "inputs": {"extra": {"leaf_projections": {"root/review": "reviewer_factual_manifest"}}},
-                },
-                "leaves": [{"path": "root/review", "short_path": "review", "role": "reviewer", "depends_on": []}],
-            },
-            {"path": "root/review", "short_path": "review", "role": "reviewer", "depends_on": []},
-        )
+        _projections.resolve_leaf_projection(run, leaf)
 
-    # Non-owner handoff rejects a factual task containing forbidden Verified Summary prose after its valid opening.
-    from ergora.autopilot._handoff_receipts import (
-        _LeafVerificationContext,
-        _VerifiedLeaf,
-        _verify_dependencies,
-    )
 
-    empty_checks_sha = canonical_sha256([])
-    ho_run = {
-        **dir_run,
-        "leaves": [
-            {"path": "root/develop", "short_path": "develop", "role": "implementer", "depends_on": []},
-            {"path": "root/review", "short_path": "review", "role": "reviewer", "depends_on": ["root/develop"]},
-        ],
-        "node_states": {
-            "root/develop": {"status": "completed", "completed_round": 1, "last_run_id": "d" * 32},
-            "root/review": {"status": "completed", "completed_round": 1, "last_run_id": "e" * 32,
-                            "dispatch_budget": dict(dir_run["config"]["budget"])},
-        },
-        "host_check_snapshots": {empty_checks_sha: []},
-        "dispatched_host_checks_by_attempt": {"e" * 32: empty_checks_sha},
+def _freeze_empty_checks(run, attempt):
+    digest = hashlib.sha256(b"[]").hexdigest()
+    run["host_check_snapshots"] = {digest: []}
+    run["dispatched_host_checks_by_attempt"] = {attempt: digest}
+
+
+def _original_leaf(leaf, attempt, input_digest, result_digest, task, shared_size):
+    receipt = {
+        "node": leaf["path"], "role": leaf["role"], "agent_run_id": attempt,
+        "input_digest": input_digest, "result_sha256": result_digest,
     }
+    return _handoff_receipts._VerifiedLeaf(receipt, task, 1, None, {"shared_task_bytes": shared_size})
+
+
+@pytest.fixture
+def factual_handoff(scoped_evidence_review, projection_repo):
+    state, _, _ = projection_repo
+    run = scoped_evidence_review
+    developer = _leaf("develop", "implementer")
+    reviewer = _leaf("review", "reviewer", "root/develop")
+    run["leaves"] = [developer, reviewer]
+    run["node_states"] = {
+        "root/develop": _completed("d" * 32),
+        "root/review": _completed("e" * 32, dispatch_budget=dict(run["config"]["budget"])),
+    }
+    _freeze_empty_checks(run, "e" * 32)
+    return _handoff_receipts._LeafVerificationContext(state, run, evidence_trust=None)
+
+
+def test_frozen_host_checks_reject_inline_list_in_place_of_snapshot(factual_handoff):
+    run = factual_handoff.run
+    run["dispatched_host_checks_by_attempt"]["e" * 32] = []
     with pytest.raises(ValueError, match="Corrupted frozen host_check_receipts snapshot"):
-        _task_context._resolve_frozen_host_checks(
-            {**ho_run, "dispatched_host_checks_by_attempt": {"e" * 32: []}},
-            "e" * 32,
-        )
-    ho_rev_leaf = ho_run["leaves"][1]
-    ho_opening = _task_context._opening_task(ho_run, ho_rev_leaf, 1, attempt_run_id="e" * 32).content
-    bad_factual_task = (
-        ho_opening
-        + b"\nCompleted Upstream Evidence:\n"
+        _task_context._resolve_frozen_host_checks(run, "e" * 32)
+
+
+def test_non_owner_replay_rejects_verified_summary_after_valid_opening(factual_handoff):
+    run = factual_handoff.run
+    developer, reviewer = run["leaves"]
+    opening = _task_context._opening_task(run, reviewer, 1, attempt_run_id="e" * 32)
+    task = (
+        opening.content + b"\nCompleted Upstream Evidence:\n"
         + f"- root/develop [run={'d' * 32} input_sha256={'1' * 64} result_sha256={'2' * 64}]\n".encode()
         + b"  Verified Summary: FORBIDDEN AUTHOR PROSE\n"
     )
-    ho_originals = {
-        "root/develop": _VerifiedLeaf(
-            receipt={
-                "node": "root/develop",
-                "role": "implementer",
-                "agent_run_id": "d" * 32,
-                "input_digest": "1" * 64,
-                "result_sha256": "2" * 64,
-            },
-            task=b"dev task",
-            dispatch_round=1,
-            envelope=None,
-            request={"shared_task_bytes": len(_task_context.shared_task_prefix(ho_run, ho_rev_leaf["path"], dispatch_round=1))},
-        ),
-        "root/review": _VerifiedLeaf(
-            receipt={
-                "node": "root/review",
-                "role": "reviewer",
-                "agent_run_id": "e" * 32,
-                "input_digest": "3" * 64,
-                "result_sha256": "4" * 64,
-            },
-            task=bad_factual_task,
-            dispatch_round=1,
-            envelope=None,
-            request={"shared_task_bytes": len(_task_context.shared_task_prefix(ho_run, ho_rev_leaf["path"], dispatch_round=1))},
-        ),
+    originals = {
+        "root/develop": _original_leaf(developer, "d" * 32, "1" * 64, "2" * 64, b"dev task", opening.shared_size),
+        "root/review": _original_leaf(reviewer, "e" * 32, "3" * 64, "4" * 64, task, opening.shared_size),
     }
-    ho_ctx = _LeafVerificationContext(
-        state=state, run=ho_run, evidence_trust=None, owner_backed=False,
-    )
     with pytest.raises(ValueError, match="differs from its generated parameters or upstream evidence"):
-        _verify_dependencies(ho_ctx, ho_rev_leaf, ho_rev_leaf, ho_originals)
+        _handoff_receipts._verify_dependencies(factual_handoff, reviewer, reviewer, originals)
 
-    # Disallowed feedback injected into a factual task tail fails replay verification even after valid opening/upstream.
-    good_tail_run = {
-        **ho_run,
-        "config": {**ho_run["config"], "loop": {"feedback_node": "root/author", "metric": "mfu"}},
-        "dispatched_factual_tails_by_attempt": {"e" * 32: _projections.factual_tail_sha256(ho_run, ho_rev_leaf)},
-    }
-    bad_tail_task = (
-        _task_context._opening_task(good_tail_run, ho_rev_leaf, 1, attempt_run_id="e" * 32).content
-        + _task_context._task_bytes([
-            "",
-            _tasks.UPSTREAM_HEADING,
-            f"- root/author [run={'c' * 32} input_sha256={'1' * 64} result_sha256={'2' * 64} narrative_stripped=true]",
-            "",
-            _projections.FEEDBACK_HEADING,
-            "- [round 1 / loop-feedback] author prose smuggled in feedback",
-        ])
-    )
+
+def _bind_author_feedback(run):
+    run["config"]["loop"] = {"feedback_node": "root/author", "metric": "mfu"}
+    run["dispatched_factual_tails_by_attempt"] = {"e" * 32: hashlib.sha256(b"").hexdigest()}
+
+
+def test_replay_rejects_author_feedback_after_valid_upstream(factual_handoff):
+    run = factual_handoff.run
+    _bind_author_feedback(run)
+    reviewer = run["leaves"][1]
+    upstream = [
+        "", _tasks.UPSTREAM_HEADING,
+        f"- root/author [run={'c' * 32} input_sha256={'1' * 64} result_sha256={'2' * 64} narrative_stripped=true]",
+    ]
+    opening = _task_context._opening_task(run, reviewer, 1, attempt_run_id="e" * 32)
+    feedback = "- [round 1 / loop-feedback] author prose smuggled in feedback"
+    task = opening.content + "\n".join([*upstream, "", _projections.FEEDBACK_HEADING, feedback, ""]).encode()
     with pytest.raises(ValueError, match="tail differs from permitted feedback"):
-        _tasks.verify_leaf_task_prefix(
-            bad_tail_task,
-            good_tail_run,
-            ho_rev_leaf,
-            _tasks.OpeningAttempt(1, "e" * 32),
-            [
-                "",
-                _tasks.UPSTREAM_HEADING,
-                f"- root/author [run={'c' * 32} input_sha256={'1' * 64} result_sha256={'2' * 64} narrative_stripped=true]",
-            ],
-        )
+        _tasks.verify_leaf_task_prefix(task, run, reviewer, _tasks.OpeningAttempt(1, "e" * 32), upstream)
 
-    # Non-owner handoff compares flattened leaf_depends_on (behind joins) rather than raw join node IDs.
-    join_manifest_leaf = {**ho_rev_leaf, "depends_on": ["root/all_join"], "leaf_depends_on": ["root/develop"]}
-    good_join_task = _tasks.build_leaf_task(
-        good_tail_run,
-        ho_rev_leaf,
-        upstream=[
-            "",
-            _tasks.UPSTREAM_HEADING,
-            f"- root/develop [run={'d' * 32} input_sha256={'1' * 64} result_sha256={'2' * 64} narrative_stripped=true]",
-        ],
-    ).content
-    join_originals = {
-        **ho_originals,
-        "root/review": _VerifiedLeaf(
-            receipt=ho_originals["root/review"].receipt,
-            task=good_join_task,
-            dispatch_round=1,
-            envelope=None,
-            request={"shared_task_bytes": len(_task_context.shared_task_prefix(ho_run, ho_rev_leaf["path"], dispatch_round=1))},
-        ),
+
+def test_non_owner_handoff_resolves_join_to_leaf_dependencies(factual_handoff):
+    run = factual_handoff.run
+    _bind_author_feedback(run)
+    developer, reviewer = run["leaves"]
+    manifest = {**reviewer, "depends_on": ["root/all_join"], "leaf_depends_on": ["root/develop"]}
+    task = _tasks.build_leaf_task(run, reviewer, upstream=[
+        "", _tasks.UPSTREAM_HEADING,
+        f"- root/develop [run={'d' * 32} input_sha256={'1' * 64} result_sha256={'2' * 64} narrative_stripped=true]",
+    ])
+    originals = {
+        "root/develop": _original_leaf(developer, "d" * 32, "1" * 64, "2" * 64, b"dev task", task.shared_size),
+        "root/review": _original_leaf(reviewer, "e" * 32, "3" * 64, "4" * 64, task.content, task.shared_size),
     }
-    join_ctx = _LeafVerificationContext(
-        state=state, run=good_tail_run, evidence_trust=None, owner_backed=False,
-    )
-    _verify_dependencies(join_ctx, ho_rev_leaf, join_manifest_leaf, join_originals)
+    _handoff_receipts._verify_dependencies(factual_handoff, reviewer, manifest, originals)
 
-    # 9. Out-of-repo relative vs absolute --evidence-file spelling stays consistently ambiguous,
-    #    mixed-sensitivity child directory detection records canonical on-disk paths, truncated long Git history
-    #    commit logs do not abort capture, U+2028 in diff hunks stays inside hunk counts, uppercase repo_view
-    #    digests normalize consistently, and stripping projection_policy from non-owner run state fails closed.
-    outside_dir = tmp_path / "outside-cwd"
-    outside_dir.mkdir()
-    outside_notes = outside_dir / "notes.md"
-    outside_notes.write_text("OUTSIDE_SECRET\n", encoding="utf-8")
-    with monkeypatch.context() as mp:
-        mp.chdir(outside_dir)
-        rel_entry = _snapshots._snapshot_evidence_file(Path("notes.md"), project_repo=repo)
-        abs_entry = _snapshots._snapshot_evidence_file(outside_notes.resolve(), project_repo=repo)
-    assert rel_entry.get("ambiguous_sources") == ["notes.md"]
-    assert abs_entry.get("ambiguous_sources") == ["notes.md"]
 
-    # Mixed-sensitivity filesystem: case-sensitive root with simulated casefolded child dir.
-    import os
+def test_outside_evidence_remains_ambiguous_for_relative_and_absolute_paths(projection_repo, tmp_path, monkeypatch):
+    _, repo, _ = projection_repo
+    outside = tmp_path / "outside-cwd"
+    outside.mkdir()
+    notes = outside / "notes.md"
+    notes.write_text("OUTSIDE_SECRET\n", encoding="utf-8")
+    monkeypatch.chdir(outside)
+    for path in (Path("notes.md"), notes.resolve()):
+        assert _snapshots._snapshot_evidence_file(path, project_repo=repo)["ambiguous_sources"] == ["notes.md"]
 
+
+def test_canonical_path_detects_casefolded_child_of_sensitive_root(projection_repo, monkeypatch):
+    _, repo, _ = projection_repo
     ci_child = repo / "casefold_sub"
     ci_child.mkdir()
     ci_file = ci_child / "secret.md"
@@ -3476,10 +3099,12 @@ def test_projection_artifact_subjects_packet_sources_sidecar_agreement_and_multi
         canon_ci, saw_ci = _sources._repo_canonical_rel_and_ci(ci_file, repo)
     assert saw_ci is True and canon_ci == "casefold_sub/secret.md"
 
-    # Truncated long commit log discards partial trailing hash cleanly instead of raising.
+
+def test_truncated_commit_log_discards_partial_hash():
     assert ws_capture._parse_commit_id_lines(("a" * 40) + "\n" + ("b" * 9), truncated=True) == ["a" * 40]
 
-    # U+2028 inside a unified diff hunk line does not prematurely terminate hunk line counting.
+
+def test_unicode_separator_in_diff_hunk_does_not_start_new_header():
     u2028_diff = (
         "diff --git a/src/ok.py b/src/ok.py\n"
         "--- a/src/ok.py\n"
@@ -3489,49 +3114,36 @@ def test_projection_artifact_subjects_packet_sources_sidecar_agreement_and_multi
     )
     assert set(_patches._extract_unified_diff_paths(u2028_diff.split("\n"))) == {"src/ok.py"}
 
-    # Uppercase commit hash in repo_view normalizes consistently in both candidate_digest and subject.repo_view.commit.
-    upper_commit = "A" * 40
-    upper_manifest = _projections.project_reviewer_factual_manifest(
-        {
-            "projection_policy": _projections.PROJECTION_POLICY_V1,
-            "config": {"inputs": {"extra": {}}},
-            "initial_context": {"extra": {}, "repo_view": {"commit": upper_commit, "sha256": "B" * 64}},
-            "leaves": [dir_leaf],
-            "round": 1,
-        },
-        dir_leaf,
-        workspace_receipts=[],
-        host_check_receipts=[],
-        dispatch_round=1,
-    )
-    assert upper_manifest["subject"]["candidate_digest"] == "a" * 40
-    assert upper_manifest["subject"]["repo_view"]["commit"] == "a" * 40
-    assert upper_manifest["subject"]["repo_view"]["sha256"] == "b" * 64
 
-    # Stripping projection_policy from a non-owner V1 text-only run state fails read_bound_leaf_task.
-    no_ev_run = engine.start_run(
-        state,
-        raw_config={
-            "project": "demo",
-            "workflow": "engineering-review",
-            "goal": "Bind projection_policy in non-owner frozen task header",
-            "mode": "text-only",
-        },
-        options=engine.StartOptions(auto_advance=False),
+def test_repo_view_and_candidate_normalize_uppercase_digests(scoped_evidence_review):
+    leaf = scoped_evidence_review["leaves"][0]
+    run = {
+        "projection_policy": _projections.PROJECTION_POLICY_V1,
+        "config": {"inputs": {"extra": {}}},
+        "initial_context": {"extra": {}, "repo_view": {"commit": "A" * 40, "sha256": "B" * 64}},
+        "leaves": [leaf], "round": 1,
+    }
+    manifest = _projections.project_reviewer_factual_manifest(
+        run, leaf, workspace_receipts=[], host_check_receipts=[], dispatch_round=1,
     )
-    no_ev_dir, no_ev_state = _store.load_run_state(state, no_ev_run["run_id"])
-    no_ev_leaf = no_ev_state["leaves"][0]
-    no_ev_ctx = _types.ExecContext(state=state, run_dir=no_ev_dir)
-    no_ev_tickets = _dispatch.prepare_tickets_locked(
-        no_ev_ctx, no_ev_state, [no_ev_leaf], verify_leaves=lambda _m, _r, ls: ls,
-    )
-    assert no_ev_tickets and len(no_ev_tickets) == 1
-    no_ev_input = workflow_definitions.inspect_input(
-        no_ev_tickets[0].input_dir, material=True, expected_owner=str(no_ev_dir),
-    )
-    stripped_policy_state = {k: v for k, v in no_ev_state.items() if k != "projection_policy"}
+    assert manifest["subject"]["candidate_digest"] == "a" * 40
+    assert manifest["subject"]["repo_view"]["commit"] == "a" * 40
+    assert manifest["subject"]["repo_view"]["sha256"] == "b" * 64
+
+
+def test_frozen_text_only_task_rejects_stripped_projection_policy(projection_repo):
+    state, _, _ = projection_repo
+    admitted = _admit_review(state, mode="text-only")
+    directory, run = _store.load_run_state(state, admitted["run_id"])
+    leaf = run["leaves"][0]
+    context = _types.ExecContext(state=state, run_dir=directory)
+    tickets = _dispatch.prepare_tickets_locked(context, run, [leaf], verify_leaves=lambda _m, _r, leaves: leaves)
+    assert tickets is not None and len(tickets) == 1
+    ticket = tickets[0]
+    prepared = workflow_definitions.inspect_input(ticket.input_dir, material=True, expected_owner=str(directory))
+    del run["projection_policy"]
     with pytest.raises(_agent_receipts.ReceiptVerificationError, match="Unsupported projection_policy"):
-        _agent_receipts.read_bound_leaf_task(no_ev_input, stripped_policy_state, no_ev_leaf, 1, no_ev_dir)
+        _agent_receipts.read_bound_leaf_task(prepared, run, leaf, 1, directory)
 
 
 def test_owner_recovery_factual_boundary_and_quoted_feedback_heading(
@@ -3540,7 +3152,7 @@ def test_owner_recovery_factual_boundary_and_quoted_feedback_heading(
     """Owner recovery verifies factual tail byte boundaries and tolerates quoted headings in task text."""
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_model(repo)
     projects.create(state, "demo", repo)
 
     run = engine.start_run(
@@ -3592,7 +3204,7 @@ def test_owner_recovery_factual_boundary_and_quoted_feedback_heading(
         **run_state,
         "host_check_snapshots": {empty_checks_sha: []},
         "dispatched_host_checks_by_attempt": {attempt_id: empty_checks_sha},
-        "dispatched_factual_tails_by_attempt": {attempt_id: _projections.factual_tail_sha256(run_state, rev_leaf)},
+        "dispatched_factual_tails_by_attempt": {attempt_id: hashlib.sha256(b"").hexdigest()},
     }
     attempt = {
         "node": rev_leaf["path"],
@@ -3640,7 +3252,7 @@ def test_owner_recovery_factual_boundary_and_quoted_feedback_heading(
         **with_note_run,
         "host_check_snapshots": {empty_checks_sha: []},
         "dispatched_host_checks_by_attempt": {attempt_id: empty_checks_sha},
-        "dispatched_factual_tails_by_attempt": {attempt_id: _projections.factual_tail_sha256(with_note_run, rev_leaf)},
+        "dispatched_factual_tails_by_attempt": {attempt_id: hashlib.sha256(tail_bytes).hexdigest()},
     }
     smuggled_attempt = {
         **attempt,
@@ -3662,8 +3274,15 @@ def test_owner_recovery_factual_boundary_and_quoted_feedback_heading(
     }
     one_note_task = _tasks.build_leaf_task({**trimmed_run, "feedback_notes": [new_note]}, rev_leaf)
     two_note_task = _tasks.build_leaf_task(trimmed_run, rev_leaf)
-    one_bytes = _routing._compiled_prompt_bytes(manifest["composition"], rev_leaf["path"], one_note_task)
-    two_bytes = _routing._compiled_prompt_bytes(manifest["composition"], rev_leaf["path"], two_note_task)
+
+    def prompt_size(task):
+        _, prompt = workflow_definitions.compile_input(
+            manifest["composition"], rev_leaf["path"], task.content, 1_000_000,
+            shared_task_bytes=task.shared_size, compact_sources=task.compact_sources,
+        )
+        return len(prompt)
+
+    one_bytes, two_bytes = map(prompt_size, (one_note_task, two_note_task))
     assert one_bytes < two_bytes
     tight_run = {
         **trimmed_run,
@@ -3671,8 +3290,12 @@ def test_owner_recovery_factual_boundary_and_quoted_feedback_heading(
     }
     fitted = _tasks._fit_leaf_task(tight_run, manifest["composition"], rev_leaf, ([], {}, None))
     assert b"OLD_TRIMMED_" not in fitted.content and b"RETAINED_LATEST_NOTE" in fitted.content
-    assert fitted.factual_tail_sha256 == _projections.factual_tail_sha256({**tight_run, "feedback_notes": [new_note]}, rev_leaf)
-    assert fitted.factual_tail_sha256 != _projections.factual_tail_sha256(tight_run, rev_leaf)
+    assert fitted.content == one_note_task.content
+    assert prompt_size(fitted) <= one_bytes + 64 < two_bytes
+    retained = b"\nFeedback & Revision Notes:\n- [round 2 / operator-guidance] RETAINED_LATEST_NOTE\n"
+    assert fitted.content.endswith(retained)
+    assert fitted.factual_tail_sha256 == hashlib.sha256(retained).hexdigest()
+    assert fitted.factual_tail_sha256 != two_note_task.factual_tail_sha256
     tight_pending = json.loads(json.dumps(tight_run))
     trim_attempt = {
         **attempt,
@@ -3694,601 +3317,371 @@ def test_owner_recovery_factual_boundary_and_quoted_feedback_heading(
         )
 
 
-def test_join_handoff_transitive_workspace_sidecar_and_preserved_leaf(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Non-owner join handoff, transitive workspace sidecars, and preserved-leaf checks fail closed."""
-    state = State(tmp_path / "state")
-    repo = tmp_path / "repo"
-    base_head = _init_git_repo(repo)
-    projects.create(state, "demo", repo)
+@pytest.fixture
+def joined_leaves():
+    writer = _leaf("writer", "implementer", permissions={
+        "read": ["workspace"], "write": ["workspace"], "shell": True, "network": False,
+    })
+    analyst = _leaf("analyst", "analyst", "root/writer", permissions={"read": ["workspace"], "write": []})
+    reviewer = _leaf("review", "reviewer", "root/analyst", permissions={"read": ["workspace"], "write": []})
+    manifest = {
+        "root/writer": dict(writer),
+        "root/analyst": {**analyst, "depends_on": ["root/writer_join"], "leaf_depends_on": ["root/writer"]},
+        "root/review": {**reviewer, "depends_on": ["root/analyst_join"], "leaf_depends_on": ["root/analyst"]},
+    }
+    return [writer, analyst, reviewer], manifest
 
-    cap_run_dir = tmp_path / "cap-run"
-    cap_run_dir.mkdir()
-    (repo / "change.py").write_text("X = 2\n", encoding="utf-8")
-    subprocess.run(["git", "add", "change.py"], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-qm", "writer change"], cwd=repo, check=True)
-    ws_id = worktree.workspace_identity(repo)
-    ws_rec, ws_art = ws_capture.capture_round_evidence(
-        cap_run_dir,
-        repo,
-        worktree.CaptureRequest(
-            instance="root/writer",
-            agent_run_id="a" * 32,
-            round_num=1,
-            baseline_head=base_head,
-            round_start_head=base_head,
-            evidence_drop_dir=None,
-            expected_identity=ws_id,
-            strip_commit_subjects=True,
-        ),
-    )
-    empty_checks_sha = canonical_sha256([])
-    writer_leaf = {
-        "path": "root/writer",
-        "short_path": "writer",
-        "role": "implementer",
-        "depends_on": [],
-        "permissions": {"read": ["workspace"], "write": ["workspace"], "shell": True, "network": False},
-    }
-    analyst_leaf = {
-        "path": "root/analyst",
-        "short_path": "analyst",
-        "role": "analyst",
-        "depends_on": ["root/writer"],
-        "permissions": {"read": ["workspace"], "write": []},
-    }
-    reviewer_leaf = {
-        "path": "root/review",
-        "short_path": "review",
-        "role": "reviewer",
-        "depends_on": ["root/analyst"],
-        "permissions": {"read": ["workspace"], "write": []},
-    }
-    base_run: dict[str, Any] = {
-        "run_id": "run-transitive-join",
-        "project": "demo",
-        "round": 1,
+
+@pytest.fixture
+def transitive_workspace(projection_repo, joined_leaves):
+    state, repo, baseline = projection_repo
+    leaves, _ = joined_leaves
+    run_id = "f" * 32
+    directory = _store.run_dir(state, run_id, create=True)
+    commit_files(repo, "writer change", {"change.py": "X = 2\n"})
+    receipt, artifact = _capture_change(directory, repo, baseline, worktree.workspace_identity(repo), "root/writer", "a" * 32)
+    run = {
+        "run_id": run_id, "project": "demo", "round": 1,
         "render_policy": workflow_definitions.RENDER_POLICY,
         "projection_policy": _projections.PROJECTION_POLICY_V1,
         "config": {
-            "mode": "task-mcp",
-            "budget": {"max_rounds": 3},
-            "workspace_dir": str(repo),
-            "workspace_roles": ["implementer"],
-            "inputs": {"extra": {}},
+            "mode": "task-mcp", "budget": {"max_rounds": 3}, "workspace_dir": str(repo),
+            "workspace_roles": ["implementer"], "inputs": {"extra": {}},
         },
         "initial_context": {
-            "goal": "Check join and transitive workspace captures",
-            "task_text": "Verify workspace.",
-            "task_file": None,
-            "context_files": [],
-            "extra": {},
+            "goal": "Check join and transitive workspace captures", "task_text": "Verify workspace.",
+            "task_file": None, "context_files": [], "extra": {},
         },
         "admission": {"routes": []},
-        "leaves": [writer_leaf, analyst_leaf, reviewer_leaf],
+        "leaves": leaves,
         "node_states": {
-            "root/writer": {
-                "status": "completed",
-                "completed_round": 1,
-                "last_run_id": "a" * 32,
-                "workspace_receipt": ws_rec,
-                "workspace_artifact": ws_art,
-            },
-            "root/analyst": {"status": "completed", "completed_round": 1, "last_run_id": "b" * 32},
-            "root/review": {"status": "completed", "completed_round": 1, "last_run_id": "c" * 32,
-                            "dispatch_budget": {"wall_seconds": 300, "max_rounds": 3}},
+            "root/writer": _completed("a" * 32, workspace_receipt=receipt, workspace_artifact=artifact),
+            "root/analyst": _completed("b" * 32),
+            "root/review": _completed("c" * 32, dispatch_budget={"wall_seconds": 300, "max_rounds": 3}),
         },
-        "host_check_snapshots": {empty_checks_sha: []},
-        "dispatched_host_checks_by_attempt": {"c" * 32: empty_checks_sha},
-        "dispatched_factual_tails_by_attempt": {"c" * 32: _projections.factual_tail_sha256({"feedback_notes": []}, reviewer_leaf)},
+        "dispatched_factual_tails_by_attempt": {"c" * 32: hashlib.sha256(b"").hexdigest()},
         "feedback_notes": [],
     }
-    # 1. Preserved-leaf scheduler check rejects altered round_commits directly.
-    altered_commits_run = {
-        **base_run,
-        "node_states": {
-            **base_run["node_states"],
-            "root/writer": {
-                **base_run["node_states"]["root/writer"],
-                "workspace_receipt": {**ws_rec, "round_commits": ["0" * 40]},
-            },
-        },
-    }
+    _freeze_empty_checks(run, "c" * 32)
+    return _types.ExecContext(state=state, run_dir=directory), run
+
+
+def test_preserved_writer_rejects_altered_round_commits(transitive_workspace):
+    context, run = transitive_workspace
+    run["node_states"]["root/writer"]["workspace_receipt"]["round_commits"] = ["0" * 40]
     with pytest.raises(ValueError, match="sealed capture differs from run state"):
-        _completion.verify_completed_workspace_leaf(
-            cap_run_dir,
-            altered_commits_run,
-            writer_leaf,
-        )
+        _completion.verify_completed_workspace_leaf(context.run_dir, run, run["leaves"][0])
 
-    # 2. Dropping saved workspace_artifact["sha256"] on transitive writer fails closed even when receipt still has artifact_sha256.
-    stripped_sha_art = {k: v for k, v in ws_art.items() if k != "sha256"}
+
+def test_transitive_writer_requires_artifact_digest_even_with_receipt_digest(transitive_workspace):
+    context, run = transitive_workspace
+    writer = run["node_states"]["root/writer"]
+    digest = writer["workspace_artifact"].pop("sha256")
+    assert writer["workspace_receipt"]["artifact_sha256"] == digest
     with pytest.raises(ValueError, match="lacks required uri or sha256"):
-        _task_context._workspace_receipt_entry(
-            "root/writer",
-            {"workspace_receipt": ws_rec, "workspace_artifact": stripped_sha_art},
-        )
-    missing_art_sha_run = {
-        **base_run,
-        "node_states": {
-            **base_run["node_states"],
-            "root/writer": {**base_run["node_states"]["root/writer"], "workspace_artifact": stripped_sha_art},
-        },
-    }
+        _task_context._workspace_receipt_entry("root/writer", writer)
     with pytest.raises(ValueError, match="lacks required uri or sha256"):
-        _task_context.verify_settled_workspace_captures_for_leaf(cap_run_dir, missing_art_sha_run, reviewer_leaf, dispatch_round=1)
-
-    # 3. Tampering transitive writer's saved workspace_receipt is caught by handoff._verified_leaf_results even though
-    #    analyst is the reviewer's only direct producer, AND join-backed non-owner reviewer activates factual verification.
-    rev_opening = _task_context._opening_task(base_run, reviewer_leaf, 1, attempt_run_id="c" * 32).content
-    good_rev_task = (
-        rev_opening
-        + _task_context._task_bytes([
-            "",
-            _tasks.UPSTREAM_HEADING,
-            f"- root/analyst [run={'b' * 32} input_sha256={'3' * 64} result_sha256={'4' * 64} narrative_stripped=true]",
-        ])
-    )
-    bad_join_rev_task = (
-        rev_opening
-        + b"\nCompleted Upstream Evidence:\n"
-        + f"- root/analyst [run={'b' * 32} input_sha256={'3' * 64} result_sha256={'4' * 64}]\n".encode()
-        + b"  Verified Summary: FORBIDDEN JOIN PROSE\n"
-    )
-    manifest_agents = {
-        "root/writer": {**writer_leaf},
-        "root/analyst": {**analyst_leaf, "depends_on": ["root/writer_join"], "leaf_depends_on": ["root/writer"]},
-        "root/review": {**reviewer_leaf, "depends_on": ["root/analyst_join"], "leaf_depends_on": ["root/analyst"]},
-    }
-    report_rows = {
-        "root/writer": {"node": "root/writer", "agent_run_id": "a" * 32},
-        "root/analyst": {"node": "root/analyst", "agent_run_id": "b" * 32},
-        "root/review": {"node": "root/review", "agent_run_id": "c" * 32},
-    }
-
-    def _fake_verify_factory(rev_task_bytes: bytes):
-        verified_map = {
-            "root/writer": _handoff_receipts._VerifiedLeaf(
-                receipt={"node": "root/writer", "role": "implementer", "agent_run_id": "a" * 32, "input_digest": "1" * 64, "result_sha256": "2" * 64},
-                task=b"writer task", dispatch_round=1, envelope=None, request={"shared_task_bytes": len(_task_context.shared_task_prefix(base_run, reviewer_leaf["path"], dispatch_round=1))},
-            ),
-            "root/analyst": _handoff_receipts._VerifiedLeaf(
-                receipt={"node": "root/analyst", "role": "analyst", "agent_run_id": "b" * 32, "input_digest": "3" * 64, "result_sha256": "4" * 64},
-                task=b"analyst task", dispatch_round=1, envelope=None, request={"shared_task_bytes": len(_task_context.shared_task_prefix(base_run, reviewer_leaf["path"], dispatch_round=1))},
-            ),
-            "root/review": _handoff_receipts._VerifiedLeaf(
-                receipt={"node": "root/review", "role": "reviewer", "agent_run_id": "c" * 32, "input_digest": "5" * 64, "result_sha256": "6" * 64},
-                task=rev_task_bytes, dispatch_round=1, envelope=None, request={"shared_task_bytes": len(_task_context.shared_task_prefix(base_run, reviewer_leaf["path"], dispatch_round=1))},
-            ),
-        }
-        return lambda _ctx, lf, _row: verified_map[lf["path"]]
-
-    with monkeypatch.context() as mp:
-        mp.setattr(_store, "run_dir", lambda _s, _rid: cap_run_dir)
-        mp.setattr(_handoff_receipts, "_verify_single_leaf_receipt", _fake_verify_factory(bad_join_rev_task))
-        # Join-backed reviewer resolves factual mode through leaf_depends_on and rejects author prose.
-        with pytest.raises(ValueError, match="differs from its generated parameters or upstream evidence"):
-            _handoff_receipts._verified_leaf_results(
-                _handoff_receipts._LeafVerificationContext(state=state, run=base_run, evidence_trust=None, owner_backed=False),
-                base_run["leaves"],
-                manifest_agents,
-                report_rows,
-            )
-        # Valid task passes when writer capture matches sidecar, and fails when transitive writer round_commits is altered.
-        mp.setattr(_handoff_receipts, "_verify_single_leaf_receipt", _fake_verify_factory(good_rev_task))
-        ok_receipts = _handoff_receipts._verified_leaf_results(
-            _handoff_receipts._LeafVerificationContext(state=state, run=base_run, evidence_trust=None, owner_backed=False),
-            base_run["leaves"],
-            manifest_agents,
-            report_rows,
+        _task_context.verify_settled_workspace_captures_for_leaf(
+            context.run_dir, run, run["leaves"][2], dispatch_round=1,
         )
-        assert len(ok_receipts) == 3
-        with pytest.raises(ValueError, match="differs from verified capture sidecar"):
-            _handoff_receipts._verified_leaf_results(
-                _handoff_receipts._LeafVerificationContext(state=state, run=altered_commits_run, evidence_trust=None, owner_backed=False),
-                altered_commits_run["leaves"],
-                manifest_agents,
-                report_rows,
-            )
 
-        # 4. Tampering an intermediate leaf's depends_on in run['leaves'] is caught by handoff._verified_leaf_results
-        #    so non-owner handoff cannot downgrade transitive-workspace reviewers or skip sidecar verification.
-        tampered_intermediate_leaves = [
-            writer_leaf,
-            {**analyst_leaf, "depends_on": []},
-            reviewer_leaf,
-        ]
-        with pytest.raises(ValueError, match="dependencies differ from frozen manifest"):
-            _handoff_receipts._verified_leaf_results(
-                _handoff_receipts._LeafVerificationContext(
-                    state=state,
-                    run={**base_run, "leaves": tampered_intermediate_leaves},
-                    evidence_trust=None,
-                    owner_backed=False,
-                ),
-                tampered_intermediate_leaves,
-                manifest_agents,
-                report_rows,
-            )
 
-        # 5. Tampering writer permissions/readonly_safe fails _verify_manifest_leaf_binding, and stripping
-        #    config['workspace_dir'] + saved workspace capture still locks reviewer via workspace-task-mcp mode.
-        with pytest.raises(ValueError, match="permissions differ from frozen manifest"):
-            _handoff_receipts._verify_manifest_leaf_binding(
-                [{**writer_leaf, "permissions": {"read": ["workspace"], "write": []}}, analyst_leaf, reviewer_leaf],
-                manifest_agents,
-                "run-transitive-join",
-            )
-        with pytest.raises(ValueError, match="readonly_safe differs from frozen manifest"):
-            _handoff_receipts._verify_manifest_leaf_binding(
-                [{**writer_leaf, "readonly_safe": True}, analyst_leaf, reviewer_leaf],
-                manifest_agents,
-                "run-transitive-join",
-            )
-        with pytest.raises(ValueError, match="readonly_safe must be a boolean"):
-            _handoff_receipts._verify_manifest_leaf_binding(
-                [{**writer_leaf, "readonly_safe": 1}, analyst_leaf, reviewer_leaf],
-                manifest_agents,
-                "run-transitive-join",
-            )
-        with pytest.raises(ValueError, match="readonly_safe must be a boolean"):
-            _admission._bind_manifest_leaf(
-                {**writer_leaf, "readonly_safe": "true"},
-                {k: {"kind": "agent", **v} for k, v in manifest_agents.items()},
-                "run-transitive-join",
-            )
-        stripped_ws_run = {
-            **base_run,
-            "config": {
-                "mode": "task-mcp",
-                "budget": {"max_rounds": 3},
-                "routing": {"node_overrides": {"root/writer": {"mode": "workspace-task-mcp"}}},
-                "inputs": {"extra": {}},
-            },
-            "node_states": {
-                **base_run["node_states"],
-                "root/writer": {"status": "completed", "completed_round": 1, "last_run_id": "a" * 32},
-            },
-        }
-        assert _projections.effective_run_projection(stripped_ws_run, reviewer_leaf).mode == _projections.PROJECTION_REVIEWER_FACTUAL
-        with pytest.raises(ValueError, match="missing its saved workspace capture"):
-            _task_context.verify_settled_workspace_captures_for_leaf(cap_run_dir, stripped_ws_run, reviewer_leaf, dispatch_round=1)
-        # Missing or null historical node_state for an upstream workspace producer must fail closed, not skip.
-        for historical_states in (
-            {k: v for k, v in base_run["node_states"].items() if k != "root/writer"},
-            {**base_run["node_states"], "root/writer": None},
+def _native_attempt(run, original, *, verdict=None, document=None, task_sha=None):
+    receipt = {**original.receipt, "verdict": verdict}
+    path = receipt["node"]
+    digest = task_sha or hashlib.sha256(original.task).hexdigest()
+    run["node_states"][path]["last_task_sha256"] = digest
+    request = {**original.request, "task_sha256": digest}
+    verified = _agent_receipts.VerifiedLeafReceipt(receipt, document or {}, {"request": request}, original.task, 1)
+    report = {
+        "node": path, "status": "completed", "agent_run_id": receipt["agent_run_id"], "verdict": verdict,
+        "input_digest": receipt["input_digest"], "output_sha256": receipt["result_sha256"],
+    }
+    return verified, report
+
+
+def test_join_handoff_checks_factual_task_and_transitive_writer_before_acceptance(
+    transitive_workspace, joined_leaves, monkeypatch,
+):
+    context, run = transitive_workspace
+    (writer, analyst, reviewer), manifest = joined_leaves
+    opening = _task_context._opening_task(run, reviewer, 1, attempt_run_id="c" * 32)
+    identity = f"- root/analyst [run={'b' * 32} input_sha256={'3' * 64} result_sha256={'4' * 64}"
+    bad_task = opening.content + (
+        f"\nCompleted Upstream Evidence:\n{identity}]\n  Verified Summary: FORBIDDEN JOIN PROSE\n"
+    ).encode()
+    clean_task = opening.content + f"\n{_tasks.UPSTREAM_HEADING}\n{identity} narrative_stripped=true]\n".encode()
+
+    attempts = {}
+    reports = {}
+    monkeypatch.setattr(_receipts, "verify_leaf", lambda _s, _r, leaf: attempts[leaf["path"]])
+    verification = _handoff_receipts._LeafVerificationContext(context.state, run, evidence_trust=None)
+
+    def replay(task):
+        for leaf, attempt, source, result, content in (
+            (writer, "a" * 32, "1" * 64, "2" * 64, b"writer task"),
+            (analyst, "b" * 32, "3" * 64, "4" * 64, b"analyst task"),
+            (reviewer, "c" * 32, "5" * 64, "6" * 64, task),
         ):
-            multi_round_missing_hist = {
-                **base_run,
-                "round": 2,
-                "round_history": [{"round": 1, "node_states": historical_states}],
-            }
-            with pytest.raises(ValueError, match="missing its saved workspace capture"):
-                _task_context.verify_settled_workspace_captures_for_leaf(
-                    cap_run_dir, multi_round_missing_hist, reviewer_leaf, dispatch_round=1,
-                )
+            original = _original_leaf(leaf, attempt, source, result, content, opening.shared_size)
+            attempts[leaf["path"]], reports[leaf["path"]] = _native_attempt(run, original)
+        return _handoff_receipts._verified_leaf_results(verification, run["leaves"], manifest, reports)
+
+    with pytest.raises(ValueError, match="differs from its generated parameters or upstream evidence"):
+        replay(bad_task)
+    assert len(replay(clean_task)) == 3
+    receipt = run["node_states"]["root/writer"]["workspace_receipt"]
+    with monkeypatch.context() as patch:
+        patch.setitem(receipt, "round_commits", ["0" * 40])
+        with pytest.raises(ValueError, match="differs from verified capture sidecar"):
+            replay(clean_task)
+    analyst["depends_on"] = []
+    with pytest.raises(ValueError, match="dependencies differ from frozen manifest"):
+        replay(clean_task)
 
 
-def test_per_dir_repo_view_casefold_unicode_nfc_admission_and_context_manifest(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify per-dir repo_view casefolding, Unicode NFC/NFD matching, admission filtering, quoted headings, and context manifests."""
-    import os
-    import unicodedata
+@pytest.mark.parametrize(("tampered", "reason"), [
+    ({"permissions": {"read": ["workspace"], "write": []}}, "permissions differ from frozen manifest"),
+    ({"readonly_safe": True}, "readonly_safe differs from frozen manifest"),
+    ({"readonly_safe": 1}, "readonly_safe must be a boolean"),
+])
+def test_handoff_rejects_weakened_writer_permissions(joined_leaves, tampered, reason):
+    (writer, analyst, reviewer), manifest = joined_leaves
+    with pytest.raises(ValueError, match=reason):
+        _handoff_receipts._verify_manifest_leaf_binding(
+            [{**writer, **tampered}, analyst, reviewer], manifest, "run-transitive-join",
+        )
 
-    state = State(tmp_path / "state")
-    repo = tmp_path / "repo"
-    _init_git_repo(repo)
-    (repo / "reports").mkdir()
-    (repo / "reports" / "Notes.md").write_text("SECRET_REPORT\n", encoding="utf-8")
-    (repo / "src").mkdir()
-    (repo / "src" / "Notes.md").write_text("PUBLIC_CODE_NOTES\n", encoding="utf-8")
-    subprocess.run(["git", "add", "reports/Notes.md", "src/Notes.md"], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-qm", "add reports and src notes"], cwd=repo, check=True)
-    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
-    projects.create(state, "demo", repo)
 
-    # 1. Mixed-sensitivity repo exposed ONLY through repo_view records case_insensitive_dirs=['reports'] without
-    #    turning sibling src/ case-insensitive.
-    reports_dir = (repo / "reports").resolve()
-    real_is_ci = _sources._is_case_insensitive_dir
+def test_admission_rejects_string_readonly_flag(joined_leaves):
+    leaves, manifest = joined_leaves
+    agents = {path: {"kind": "agent", **item} for path, item in manifest.items()}
+    with pytest.raises(ValueError, match="readonly_safe must be a boolean"):
+        _admission._bind_manifest_leaf({**leaves[0], "readonly_safe": "true"}, agents, "run-transitive-join")
 
-    def sim_reports_ci(directory: Path) -> bool:
-        if directory.resolve() == reports_dir:
-            return True
-        return real_is_ci(directory)
 
-    view_dir = tmp_path / "rv-run"
-    view_dir.mkdir()
-    _sources.freeze_repo_view(view_dir, repo, {"commit": head})
-    rv_context: dict[str, Any] = {"extra": {"author_narrative_attachments": ["reports/notes.md", "src/notes.md"]}}
-    with monkeypatch.context() as mp:
-        mp.setattr(_sources, "_is_case_insensitive_dir", sim_reports_ci)
-        _sources.record_repo_view_ci_dirs(rv_context, repo, view_dir / "artifacts" / "repo-view.json")
-    assert rv_context.get("case_insensitive_fs") is not True
-    assert rv_context.get("case_insensitive_dirs") == ["reports"]
-    rev_leaf = {"path": "root/review", "short_path": "review", "role": "reviewer", "depends_on": []}
-    mixed_run = {
-        "projection_policy": _projections.PROJECTION_POLICY_V1,
-        "config": {"inputs": {"extra": {"leaf_projections": {"root/review": "reviewer_factual_manifest"}, **rv_context["extra"]}}},
-        "initial_context": rv_context,
-        "leaves": [rev_leaf],
-    }
-    assert _projections.attachment_visible_for_leaf(mixed_run, rev_leaf, "reports/Notes.md") is False
-    assert _projections.attachment_visible_for_leaf(mixed_run, rev_leaf, "src/Notes.md") is True
-    assert _projections.attachment_visible_for_leaf(mixed_run, rev_leaf, "src/notes.md") is False
+def test_writer_route_still_locks_reviewer_after_workspace_and_capture_removed(transitive_workspace):
+    context, run = transitive_workspace
+    reviewer = run["leaves"][2]
+    del run["config"]["workspace_dir"], run["config"]["workspace_roles"]
+    run["config"]["routing"] = {"node_overrides": {"root/writer": {"mode": "workspace-task-mcp"}}}
+    run["node_states"]["root/writer"] = _completed("a" * 32)
+    assert _projections.effective_run_projection(run, reviewer).mode == _projections.PROJECTION_REVIEWER_FACTUAL
+    with pytest.raises(ValueError, match="missing its saved workspace capture"):
+        _task_context.verify_settled_workspace_captures_for_leaf(context.run_dir, run, reviewer, dispatch_round=1)
 
-    # 2. Unicode NFC vs NFD equivalents match on normalization-insensitive filesystems (e.g., APFS).
-    nfc_name = unicodedata.normalize("NFC", "café.md")
-    nfd_name = unicodedata.normalize("NFD", "café.md")
-    assert nfc_name != nfd_name
-    uni_run = {
-        "projection_policy": _projections.PROJECTION_POLICY_V1,
-        "config": {"inputs": {"extra": {"leaf_projections": {"root/review": "reviewer_factual_manifest"}, "author_narrative_attachments": [nfc_name]}}},
-        "initial_context": {"unicode_normalization_insensitive": True, "extra": {"author_narrative_attachments": [nfc_name]}},
-        "leaves": [rev_leaf],
-    }
-    assert _projections.attachment_visible_for_leaf(uni_run, rev_leaf, nfd_name) is False
-    # _actual_entry_name matches NFD vs NFC via samefile when case_insensitive or macOS normalization applies.
-    uni_dir = tmp_path / "uni-dir"
-    uni_dir.mkdir()
-    (uni_dir / nfc_name).write_text("hi\n", encoding="utf-8")
+
+@pytest.mark.parametrize("historical_writer", [{}, {"root/writer": None}], ids=["missing", "null"])
+def test_historical_capture_never_falls_back_to_current_writer(transitive_workspace, historical_writer):
+    context, run = transitive_workspace
+    historical = {path: node for path, node in run["node_states"].items() if path != "root/writer"}
+    run["round"] = 2
+    run["round_history"] = [{"round": 1, "node_states": {**historical, **historical_writer}}]
+    with pytest.raises(ValueError, match="missing its saved workspace capture"):
+        _task_context.verify_settled_workspace_captures_for_leaf(
+            context.run_dir, run, run["leaves"][2], dispatch_round=1,
+        )
+
+
+@pytest.fixture
+def notes_commit(projection_repo):
+    _, repo, _ = projection_repo
+    commit_files(repo, "add reports and src notes", {
+        "reports/Notes.md": "SECRET_REPORT\n", "src/Notes.md": "PUBLIC_CODE_NOTES\n",
+    })
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+
+def test_repo_view_casefold_stays_local_to_reports(projection_repo, notes_commit, tmp_path, monkeypatch):
+    _, repo, _ = projection_repo
+    reports = (repo / "reports").resolve()
+    real_probe = _sources._is_case_insensitive_dir
+    directory = tmp_path / "rv-run"
+    directory.mkdir()
+    _sources.freeze_repo_view(directory, repo, {"commit": notes_commit})
+    extra = {"author_narrative_attachments": ["reports/notes.md", "src/notes.md"]}
+    context: dict[str, Any] = {"extra": extra}
+    monkeypatch.setattr(_sources, "_is_case_insensitive_dir", lambda path: path.resolve() == reports or real_probe(path))
+    _sources.record_repo_view_ci_dirs(context, repo, directory / "artifacts" / "repo-view.json")
+    assert context.get("case_insensitive_fs") is not True
+    assert context["case_insensitive_dirs"] == ["reports"]
+    run, leaf = _projected_leaf("review", "reviewer", "reviewer_factual_manifest", **extra)
+    run["initial_context"] = context
+    assert _projections.attachment_visible_for_leaf(run, leaf, "reports/Notes.md") is False
+    assert _projections.attachment_visible_for_leaf(run, leaf, "src/Notes.md") is True
+    assert _projections.attachment_visible_for_leaf(run, leaf, "src/notes.md") is False
+
+
+def test_unicode_alias_matches_nfc_policy_and_actual_disk_entry(tmp_path, monkeypatch):
+    nfc = unicodedata.normalize("NFC", "café.md")
+    nfd = unicodedata.normalize("NFD", "café.md")
+    assert nfc != nfd
+    extra = {"author_narrative_attachments": [nfc]}
+    run, leaf = _projected_leaf("review", "reviewer", "reviewer_factual_manifest", **extra)
+    run["initial_context"] = {"unicode_normalization_insensitive": True, "extra": extra}
+    assert _projections.attachment_visible_for_leaf(run, leaf, nfd) is False
+
+    directory = tmp_path / "uni-dir"
+    directory.mkdir()
+    (directory / nfc).write_text("hi\n", encoding="utf-8")
     real_samefile = os.path.samefile
-    with monkeypatch.context() as mp:
-        mp.setattr(os.path, "samefile", lambda a, b: True if Path(a).parent == uni_dir and Path(b).parent == uni_dir else real_samefile(a, b))
-        assert _sources._actual_entry_name(uni_dir, nfd_name, case_insensitive=True) == nfc_name
 
-    # 3. Legal POSIX filename C:metrics.log passes when no attachment exclusions are configured.
-    no_rules_run = {
-        "projection_policy": _projections.PROJECTION_POLICY_V1,
-        "config": {"inputs": {"extra": {"leaf_projections": {"root/review": "reviewer_factual_manifest"}}}},
-        "initial_context": {"extra": {}},
-        "leaves": [rev_leaf],
+    def samefile(a, b):
+        return Path(a).parent == Path(b).parent == directory or real_samefile(a, b)
+
+    monkeypatch.setattr(os.path, "samefile", samefile)
+    assert _sources._actual_entry_name(directory, nfd, case_insensitive=True) == nfc
+
+
+def test_posix_colon_filename_allowed_without_attachment_rules():
+    run, leaf = _projected_leaf("review", "reviewer", "reviewer_factual_manifest")
+    run["initial_context"] = {"extra": {}}
+    assert _projections.attachment_visible_for_leaf(run, leaf, "C:metrics.log") is True
+
+
+def _scoped_architecture_review(state, excluded, *, evidence_files=(), **inputs):
+    extra = {
+        "leaf_projections": {"root/architecture": "reviewer_factual_manifest"},
+        "attachment_scopes": {excluded: {"audience": ["root/code-quality"]}},
     }
-    assert _projections.attachment_visible_for_leaf(no_rules_run, rev_leaf, "C:metrics.log") is True
-
-    # 4. Admission does not reject a text-only factual reviewer when oversized (paged OR spilled) evidence is excluded by audience scope.
-    big_lead_notes = tmp_path / "lead_only_notes.md"
-    big_lead_notes.write_text("L" * 150_000, encoding="utf-8")
-    with monkeypatch.context() as mp:
-        mp.setattr(_snapshots, "MAX_EVIDENCE_FILE_BYTES", 100_000)
-        admitted = engine.start_run(
-            state,
-            raw_config={
-                "project": "demo",
-                "workflow": "engineering-review",
-                "goal": "Exclude lead-only oversized evidence from text-only factual reviewer admission",
-                "mode": "task-mcp",
-                "routing": {"node_overrides": {"root/architecture": {"mode": "text-only"}}},
-                "inputs": {
-                    "extra": {
-                        "leaf_projections": {"root/architecture": "reviewer_factual_manifest"},
-                        "attachment_scopes": {"lead_only_notes.md": {"audience": ["root/code-quality"]}},
-                    },
-                },
-            },
-            options=engine.StartOptions(auto_advance=False, evidence_files=(big_lead_notes,)),
-        )
-    assert admitted["initial_context"].get("spilled_evidence")
-    assert any(r["path"] == "root/architecture" and r["mode"] == "text-only" for r in admitted["admission"]["routes"])
-    # Also verify paged (>64 KiB inline) excluded evidence does not block a text-only factual reviewer.
-    admitted_paged = engine.start_run(
-        state,
-        raw_config={
-            "project": "demo",
-            "workflow": "engineering-review",
-            "goal": "Exclude lead-only paged evidence from text-only factual reviewer admission",
-            "mode": "task-mcp",
-            "routing": {"node_overrides": {"root/architecture": {"mode": "text-only"}}},
-            "inputs": {
-                "extra": {
-                    "leaf_projections": {"root/architecture": "reviewer_factual_manifest"},
-                    "attachment_scopes": {"lead_only_notes.md": {"audience": ["root/code-quality"]}},
-                },
-            },
-        },
-        options=engine.StartOptions(auto_advance=False, evidence_files=(big_lead_notes,)),
+    return _admit_review(
+        state, mode="task-mcp", routing={"node_overrides": {"root/architecture": {"mode": "text-only"}}},
+        inputs={**inputs, "extra": extra}, evidence_files=evidence_files,
     )
-    assert admitted_paged["initial_context"].get("evidence_files")
-    assert any(r["path"] == "root/architecture" and r["mode"] == "text-only" for r in admitted_paged["admission"]["routes"])
 
-    # 5. Quoted Completed Upstream Evidence in Task Instructions does not false-positive in handoff._verify_single_leaf_receipt.
-    quoted_run = engine.start_run(
-        state,
-        raw_config={
-            "project": "demo",
-            "workflow": "engineering-review",
-            "goal": "Allow quoted upstream example in instructions",
-            "mode": "text-only",
-            "inputs": {
-                "task_text": "Example:\n\nCompleted Upstream Evidence:\n- root/skipped-leaf [attempt=a1]\n",
-            },
-        },
-        options=engine.StartOptions(auto_advance=False),
+
+def _assert_architecture_text_only(run):
+    assert any(route["path"] == "root/architecture" and route["mode"] == "text-only"
+               for route in run["admission"]["routes"])
+
+
+@pytest.fixture
+def lead_notes(tmp_path):
+    notes = tmp_path / "lead_only_notes.md"
+    notes.write_text("L" * 150_000, encoding="utf-8")
+    return notes
+
+
+@pytest.mark.parametrize(("limit", "bucket"), [(100_000, "spilled_evidence"), (None, "evidence_files")])
+def test_excluded_oversized_evidence_allows_text_only_reviewer(
+    projection_repo, lead_notes, monkeypatch, limit, bucket,
+):
+    state, _, _ = projection_repo
+    if limit is not None:
+        monkeypatch.setattr(_snapshots, "MAX_EVIDENCE_FILE_BYTES", limit)
+    run = _scoped_architecture_review(state, lead_notes.name, evidence_files=(lead_notes,))
+    assert run["initial_context"][bucket]
+    _assert_architecture_text_only(run)
+
+
+def test_excluded_spilled_context_allows_text_only_reviewer(projection_repo):
+    state, repo, _ = projection_repo
+    path = repo / "author_ctx_large.md"
+    path.write_text("C" * 80_000, encoding="utf-8")
+    run = _scoped_architecture_review(state, path.name, context_files=[path.name])
+    assert any(item.get("handle") for item in run["initial_context"]["context_files"])
+    _assert_architecture_text_only(run)
+
+
+@pytest.fixture
+def mixed_evidence(lead_notes, tmp_path, monkeypatch):
+    visible = tmp_path / "visible_spec.md"
+    visible.write_text("V" * 80_000, encoding="utf-8")
+    monkeypatch.setattr(_snapshots, "MAX_EVIDENCE_FILE_BYTES", 100_000)
+    return lead_notes, visible
+
+
+def test_excluded_spill_does_not_bypass_visible_inline_evidence_limit(projection_repo, mixed_evidence):
+    state, _, _ = projection_repo
+    with pytest.raises(ValueError, match="Inline operator evidence exceeds"):
+        _scoped_architecture_review(state, "lead_only_notes.md", evidence_files=mixed_evidence)
+
+
+def test_default_mode_promotes_mixed_spilled_and_oversize_inline_evidence(projection_repo, mixed_evidence):
+    state, _, _ = projection_repo
+    run = _admit_review(state, evidence_files=mixed_evidence)
+    assert run["initial_context"]["spilled_evidence"]
+    assert run["initial_context"]["evidence_files"]
+    assert run["admission"]["routes"]
+    assert all(route["mode"] == "task-mcp" for route in run["admission"]["routes"])
+
+
+def test_repo_view_does_not_auto_promote_default_blind_leaf(projection_repo, notes_commit):
+    state, _, _ = projection_repo
+    run = _admit_review(state, inputs={
+        "repo_view": {"commit": notes_commit},
+        "extra": {"leaf_projections": {"root/architecture": "blind_problem_brief"}},
+    })
+    overrides = run["config"]["routing"].get("node_overrides", {})
+    assert overrides.get("root/architecture", {}).get("mode") != "task-mcp"
+    _assert_architecture_text_only(run)
+
+
+def test_handoff_accepts_quoted_upstream_heading_in_task_instructions(projection_repo, monkeypatch):
+    state, _, _ = projection_repo
+    admitted = _admit_review(state, mode="text-only", inputs={
+        "task_text": "Example:\n\nCompleted Upstream Evidence:\n- root/skipped-leaf [attempt=a1]\n",
+    })
+    _, run = _store.load_run_state(state, admitted["run_id"])
+    leaf = run["leaves"][0]
+    task = _task_context._opening_task(run, leaf, 1, live_dispatch=True)
+    assert b"Completed Upstream Evidence:\n- root/skipped-leaf [attempt=a1]" in task.content
+    _freeze_empty_checks(run, "9" * 32)
+    run["node_states"][leaf["path"]] = {
+        "status": "completed", "used_custom_runner": False, "dispatch_budget": dict(run["config"]["budget"]),
+    }
+    original = _original_leaf(leaf, "9" * 32, "8" * 64, "7" * 64, task.content, task.shared_size)
+    attempt, report = _native_attempt(
+        run, original, verdict="approve", document={"summary": "ok", "decision": "approve"}, task_sha="a" * 64,
     )
-    q_dir, q_state = _store.load_run_state(state, quoted_run["run_id"])
-    q_leaf = q_state["leaves"][0]
-    q_task = _task_context._opening_task(q_state, q_leaf, 1, live_dispatch=True)
-    q_receipt = {
-        "node": q_leaf["path"],
-        "role": q_leaf["role"],
-        "agent_run_id": "9" * 32,
-        "input_digest": "8" * 64,
-        "result_sha256": "7" * 64,
-        "verdict": "approve",
-    }
-    empty_q_checks = canonical_sha256([])
-    q_state["host_check_snapshots"] = {empty_q_checks: []}
-    q_state["dispatched_host_checks_by_attempt"] = {"9" * 32: empty_q_checks}
-    q_state["node_states"][q_leaf["path"]] = {
-        "status": "completed", "used_custom_runner": False, "dispatch_budget": dict(q_state["config"]["budget"]), "last_task_sha256": "a" * 64,
-    }
-    fake_verified = type(
-        "FakeOriginal",
-        (),
-        {
-            "receipt": q_receipt,
-            "task": q_task.content,
-            "dispatch_round": 1,
-            "supplied_input": {"request": {"shared_task_bytes": q_task.shared_size, "task_sha256": "a" * 64}},
-            "document": {"summary": "ok", "decision": "approve"},
-        },
-    )()
-    with monkeypatch.context() as mp:
-        from ergora.autopilot import _receipts
+    monkeypatch.setattr(_receipts, "verify_leaf", lambda _s, _r, _l: attempt)
+    context = _handoff_receipts._LeafVerificationContext(state, run, evidence_trust=None)
+    verified = _handoff_receipts._verify_single_leaf_receipt(context, leaf, report)
+    assert verified.receipt["node"] == leaf["path"]
 
-        mp.setattr(_receipts, "verify_leaf", lambda _s, _r, _l: fake_verified)
-        verified_leaf = _handoff_receipts._verify_single_leaf_receipt(
-            _handoff_receipts._LeafVerificationContext(
-                state=state,
-                run=q_state,
-                evidence_trust=None,
-                owner_backed=False,
-            ),
-            q_leaf,
-            {"status": "completed", "agent_run_id": "9" * 32, "input_digest": "8" * 64, "output_sha256": "7" * 64, "verdict": "approve"},
-        )
-    assert verified_leaf.receipt["node"] == q_leaf["path"]
 
-    # 6. Actual frozen manifest containing kind == "context" resource is rejected by handoff._verify_manifest_on_disk
-    #    in BOTH owner and non-owner branches.
-    ctx_dir = tmp_path / "ctx-manifest-run"
-    (ctx_dir / "manifest").mkdir(parents=True)
-    fake_checked = {
+@pytest.mark.parametrize("owner_backed", [False, True], ids=["non-owner", "owner"])
+def test_handoff_rejects_frozen_blind_context_resource(tmp_path, monkeypatch, owner_backed):
+    directory = tmp_path / "ctx-manifest-run"
+    (directory / "manifest").mkdir(parents=True)
+    run, leaf = _projected_leaf("proposer", "planner", "blind_problem_brief")
+    run.update(
+        run_id="run-ctx-manifest", manifest_digest="a" * 64, preview_sha256="b" * 64,
+        workflow={"id": "wf", "version": "1.0.0"},
+    )
+    if owner_backed:
+        run["owner_clock"] = "clk-1"
+    checked = {
         "digest": "a" * 64,
-        "owner_run_id": None,
-        "manifest": {
-            "preview_sha256": "b" * 64,
-            "root": {"id": "wf", "version": "1.0.0", "digest": "c" * 64},
-        },
-        "composition": {
-            "instances": [
-                {
-                    "path": "root/proposer",
-                    "kind": "agent",
-                    "role": "planner",
-                    "ref": {"kind": "agent", "id": "planner", "version": "1.0.0"},
-                    "depends_on": [],
-                    "permissions": {"read": [], "write": [], "shell": False, "network": []},
-                    "resources": [{"kind": "context", "ids": ["incumbent-launch"]}],
-                },
-            ],
-        },
+        "owner_run_id": "run-ctx-manifest" if owner_backed else None,
+        "manifest": {"preview_sha256": "b" * 64, "root": {"id": "wf", "version": "1.0.0", "digest": "c" * 64}},
+        "composition": {"instances": [{
+            "path": leaf["path"], "kind": "agent", "role": "planner", "depends_on": [],
+            "ref": {"kind": "agent", "id": "planner", "version": "1.0.0"},
+            "permissions": {"read": [], "write": [], "shell": False, "network": []},
+            "resources": [{"kind": "context", "ids": ["incumbent-launch"]}],
+        }]},
     }
-    base_manifest_run: dict[str, Any] = {
-        "run_id": "run-ctx-manifest",
-        "manifest_digest": "a" * 64,
-        "preview_sha256": "b" * 64,
-        "workflow": {"id": "wf", "version": "1.0.0"},
-        "projection_policy": _projections.PROJECTION_POLICY_V1,
-        "config": {"inputs": {"extra": {"leaf_projections": {"root/proposer": "blind_problem_brief"}}}},
-        "leaves": [{"path": "root/proposer", "short_path": "proposer", "role": "planner", "depends_on": []}],
-    }
-    with monkeypatch.context() as mp:
-        mp.setattr(workflow_definitions, "inspect_manifest", lambda *_a, **_kw: fake_checked)
-        with pytest.raises(ValueError, match="cannot inherit workflow context resource"):
-            _handoff_acceptance._verify_manifest_on_disk(ctx_dir, base_manifest_run)
-        owner_checked = {**fake_checked, "owner_run_id": "run-ctx-manifest"}
-        mp.setattr(workflow_definitions, "inspect_manifest", lambda *_a, **_kw: owner_checked)
-        with pytest.raises(ValueError, match="cannot inherit workflow context resource"):
-            _handoff_acceptance._verify_manifest_on_disk(ctx_dir, {**base_manifest_run, "owner_clock": "clk-1"})
+    monkeypatch.setattr(workflow_definitions, "inspect_manifest", lambda *_a, **_kw: checked)
+    with pytest.raises(ValueError, match="cannot inherit workflow context resource"):
+        _handoff_acceptance._verify_manifest_on_disk(directory, run)
 
-    # 7. Mixed spilled (excluded) + oversized inline (visible) evidence still enforces inline size limits for text-only leaves,
-    #    while an excluded spilled inputs.context_files entry does not block a text-only factual reviewer.
-    visible_spec = tmp_path / "visible_spec.md"
-    visible_spec.write_text("V" * 80_000, encoding="utf-8")
-    with monkeypatch.context() as mp:
-        mp.setattr(_snapshots, "MAX_EVIDENCE_FILE_BYTES", 100_000)
-        with pytest.raises(ValueError, match="Inline operator evidence exceeds"):
-            engine.start_run(
-                state,
-                raw_config={
-                    "project": "demo",
-                    "workflow": "engineering-review",
-                    "goal": "Reject oversized visible inline evidence even when another file spills",
-                    "mode": "task-mcp",
-                    "routing": {"node_overrides": {"root/architecture": {"mode": "text-only"}}},
-                    "inputs": {
-                        "extra": {
-                            "leaf_projections": {"root/architecture": "reviewer_factual_manifest"},
-                            "attachment_scopes": {"lead_only_notes.md": {"audience": ["root/code-quality"]}},
-                        },
-                    },
-                },
-                options=engine.StartOptions(auto_advance=False, evidence_files=(big_lead_notes, visible_spec)),
-            )
-    (repo / "author_ctx_large.md").write_text("C" * 80_000, encoding="utf-8")
-    ctx_admitted = engine.start_run(
-        state,
-        raw_config={
-            "project": "demo",
-            "workflow": "engineering-review",
-            "goal": "Exclude spilled context file from text-only factual reviewer admission",
-            "mode": "task-mcp",
-            "routing": {"node_overrides": {"root/architecture": {"mode": "text-only"}}},
-            "inputs": {
-                "context_files": ["author_ctx_large.md"],
-                "extra": {
-                    "leaf_projections": {"root/architecture": "reviewer_factual_manifest"},
-                    "attachment_scopes": {"author_ctx_large.md": {"audience": ["root/code-quality"]}},
-                },
-            },
-        },
-        options=engine.StartOptions(auto_advance=False),
-    )
-    assert any(item.get("handle") for item in ctx_admitted["initial_context"]["context_files"])
-    assert any(r["path"] == "root/architecture" and r["mode"] == "text-only" for r in ctx_admitted["admission"]["routes"])
 
-    # 8. Blind proposer leaf is never promoted to task-mcp override when repo_view + mode_defaulted=True.
-    blind_admitted = engine.start_run(
-        state,
-        raw_config={
-            "project": "demo",
-            "workflow": "engineering-review",
-            "goal": "Keep blind leaf in text-only mode with repo_view",
-            "inputs": {
-                "repo_view": {"commit": head},
-                "extra": {"leaf_projections": {"root/architecture": "blind_problem_brief"}},
-            },
-        },
-        options=engine.StartOptions(auto_advance=False),
-    )
-    assert blind_admitted["config"]["routing"].get("node_overrides", {}).get("root/architecture", {}).get("mode") != "task-mcp"
-    assert any(r["path"] == "root/architecture" and r["mode"] == "text-only" for r in blind_admitted["admission"]["routes"])
-
-    # 9. Default-mode (mode_defaulted=True) run with spilled + >64 KiB inline evidence auto-promotes cleanly,
-    #    spoofed Feedback heading inside Verified Summary does not hide a subsequent skipped standard producer,
-    #    and a broken symlink
-    #    inside a case-insensitive directory does not short-circuit _is_case_insensitive_dir.
-    with monkeypatch.context() as mp:
-        mp.setattr(_snapshots, "MAX_EVIDENCE_FILE_BYTES", 100_000)
-        default_mixed = engine.start_run(
-            state,
-            raw_config={
-                "project": "demo",
-                "workflow": "engineering-review",
-                "goal": "Default-mode auto-promotion with mixed spilled and >64 KiB inline evidence",
-            },
-            options=engine.StartOptions(auto_advance=False, evidence_files=(big_lead_notes, visible_spec)),
-        )
-    assert default_mixed["initial_context"].get("spilled_evidence")
-    assert default_mixed["initial_context"].get("evidence_files")
-    assert all(r["mode"] == "task-mcp" for r in default_mixed["admission"]["routes"])
-
-    broken_dir = tmp_path / "broken-sym-ci"
-    broken_dir.mkdir()
-    broken_link = broken_dir / "DanglingLink"
-    broken_link.symlink_to(broken_dir / "nonexistent-target")
+def test_casefold_probe_handles_dangling_symlink(tmp_path, monkeypatch):
+    directory = tmp_path / "broken-sym-ci"
+    directory.mkdir()
+    link = directory / "DanglingLink"
+    link.symlink_to(directory / "nonexistent-target")
     real_lstat = os.lstat
-    dangling_stat = real_lstat(broken_link)
-    with monkeypatch.context() as mp:
-        mp.setattr(
-            os,
-            "lstat",
-            lambda p, *a, **kw: dangling_stat if Path(p).parent == broken_dir and Path(p).name.casefold() == "danglinglink" else real_lstat(p, *a, **kw),
-        )
-        assert _sources._is_case_insensitive_dir(broken_dir) is True
+    dangling_stat = real_lstat(link)
+
+    def casefold_lstat(path, *args, **kwargs):
+        if Path(path).parent == directory and Path(path).name.casefold() == "danglinglink":
+            return dangling_stat
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", casefold_lstat)
+    assert _sources._is_case_insensitive_dir(directory) is True
 
 
 def test_git_objects_repo_view_enforces_attachment_exclusions_and_ci_dir_recording(
@@ -4297,18 +3690,9 @@ def test_git_objects_repo_view_enforces_attachment_exclusions_and_ci_dir_recordi
     """Zero-copy mode='git-objects' repo views enforce attachment exclusions and CI-dir probing identically to file copies."""
 
     repo = tmp_path / "git-obj-repo"
-    repo.mkdir()
-    git = ["-c", "user.email=t@e", "-c", "user.name=T", "-c", "commit.gpgsign=false"]
-    subprocess.run(["git", "-C", str(repo), *git, "init", "-q"], check=True)
-    (repo / "src").mkdir()
-    (repo / "src" / "app.py").write_text("print('ok')\n", encoding="utf-8")
-    (repo / "docs").mkdir()
-    (repo / "docs" / "secret-notes.md").write_text("author narrative\n", encoding="utf-8")
-    (repo / "ci_sub").mkdir()
-    (repo / "ci_sub" / "nested.txt").write_text("nested\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(repo), *git, "add", "."], check=True)
-    subprocess.run(["git", "-C", str(repo), *git, "commit", "-qm", "init"], check=True)
-    commit = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    commit = init_git_repo(repo, {
+        "src/app.py": "print('ok')\n", "docs/secret-notes.md": "author narrative\n", "ci_sub/nested.txt": "nested\n",
+    }, message="init")
 
     full_run_dir = tmp_path / "run-full"
     (full_run_dir / "artifacts").mkdir(parents=True)
@@ -4406,22 +3790,9 @@ def test_git_objects_repo_view_enforces_attachment_exclusions_and_ci_dir_recordi
 def test_holistic_integration_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Guard non-portable git-object tree rejection, fail-closed inventory parsing, producer unification, and ws ci_dirs."""
 
-    git_flags = ["-c", "user.email=t@e", "-c", "user.name=T", "-c", "commit.gpgsign=false"]
-
-    def _init_commit(repo_dir: Path, files: dict[str, str]) -> str:
-        repo_dir.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["git", "-C", str(repo_dir), *git_flags, "init", "-q"], check=True)
-        for rel, body in files.items():
-            target = repo_dir / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(body, encoding="utf-8")
-        subprocess.run(["git", "-C", str(repo_dir), *git_flags, "add", "."], check=True)
-        subprocess.run(["git", "-C", str(repo_dir), *git_flags, "commit", "-qm", "init"], check=True)
-        return subprocess.check_output(["git", "-C", str(repo_dir), "rev-parse", "HEAD"], text=True).strip()
-
     # 1. Non-portable committed tree paths fail closed during git-objects materialization (never sealed unmountable).
     bad_repo = tmp_path / "nonportable-repo"
-    bad_commit = _init_commit(bad_repo, {"aux.py": "x = 1\n"})
+    bad_commit = init_git_repo(bad_repo, {"aux.py": "x = 1\n"})
     with pytest.raises(ValueError, match="portable relative path"):
         repo_views.materialize_repo_view(bad_repo, bad_commit, tmp_path / "out-bad")
     with pytest.raises(ValueError, match="portable relative path"):
@@ -4438,7 +3809,7 @@ def test_holistic_integration_regressions(tmp_path: Path, monkeypatch: pytest.Mo
         repo_views.repo_view_inventory_paths({"files": [{"not_path": "a.py"}]})
 
     good_repo = tmp_path / "good-repo"
-    good_commit = _init_commit(good_repo, {"ci_sub/NOTES.MD": "secret\n", "src/app.py": "ok = True\n"})
+    good_commit = init_git_repo(good_repo, {"ci_sub/NOTES.MD": "secret\n", "src/app.py": "ok = True\n"})
     run_dir = tmp_path / "run-route"
     (run_dir / "artifacts").mkdir(parents=True)
     (run_dir / "artifacts").chmod(0o700)
@@ -4581,7 +3952,7 @@ def test_training_optimization_fork_preset_three_layer_isolation_and_fail_closed
     _mock_supported_task_mcp_preflight(monkeypatch)
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    head = _init_git_repo(repo)
+    head = init_model(repo)
     projects.create(state, "demo", repo)
 
     incumbent_log = tmp_path / "incumbent_log.txt"
@@ -4822,7 +4193,7 @@ def test_final_acceptance_revision_scope_and_note_origin(
 ) -> None:
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_model(repo)
     projects.create(state, "demo", repo)
     reviews = []
 
@@ -4882,7 +4253,7 @@ def test_final_acceptance_revision_scope_and_note_origin(
 def test_optimization_replans_from_verified_workspace_and_executor_leads(tmp_path, monkeypatch, explicit):
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
-    baseline = _init_git_repo(repo)
+    baseline = init_model(repo)
     projects.create(state, "demo", repo)
     calls = []
     heads = []
@@ -4951,7 +4322,7 @@ def test_training_optimization_fork_native_e2e_three_layer_isolation_and_handoff
     """Native E2E on bundled training-optimization-fork verifies propose/calibrate/review isolation, git refs, and handoff."""
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    incumbent_head = _init_git_repo(repo)
+    incumbent_head = init_model(repo)
     projects.create(state, "demo", repo)
 
     incumbent_log = tmp_path / "incumbent_metrics.txt"
@@ -5127,7 +4498,7 @@ def test_preset_projection_disk_tampering_fails_closed_across_decide_and_round_a
     _mock_supported_task_mcp_preflight(monkeypatch)
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_model(repo)
     projects.create(state, "demo", repo)
 
     def _fork_runner(req: dict[str, Any]) -> dict[str, Any]:
@@ -5294,7 +4665,7 @@ def test_custom_workflow_sharing_preset_root_id_does_not_collide_with_bundled_pr
     """A custom workflow named ergora-training-optimization-fork@2.0.0 with custom leaves never collides with bundled 1.0.0."""
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_model(repo)
     projects.create(state, "demo", repo)
     workflow_definitions.install_preset(state, "training-optimization-fork")
 
@@ -5404,7 +4775,7 @@ def test_admitted_agent_membership_uses_manifest_permissions_and_completed_leave
     """verify_admitted_agent_membership derives readonly from permissions, includes completed leaves, and scheduler uses manifest leaves."""
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_model(repo)
     projects.create(state, "demo", repo)
 
     run = engine.start_run(
@@ -5481,7 +4852,7 @@ def test_preset_leaf_projections_catalog_lookup_rejects_ambiguity_and_malformed_
 def test_explicit_blind_brief_is_frozen_and_isolates_goal_in_compiled_prompt(tmp_path):
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_model(repo)
     projects.create(state, "demo", repo)
     brief = {"objective": "Reduce step time", "hard_constraints": ["Preserve quality"],
              "measured_target": "85 ms", "relevant_physics_summary": "Memory bound"}
@@ -5493,7 +4864,7 @@ def test_explicit_blind_brief_is_frozen_and_isolates_goal_in_compiled_prompt(tmp
         with pytest.raises(ValueError, match="problem_brief"):
             engine.start_run(state, raw_config={**config, "inputs": {"problem_brief": {**brief, **bad}}}, options=opts)
     run = engine.start_run(state, raw_config=config, options=opts)
-    assert run["admission"]["problem_brief_sha256"] == canonical_sha256(brief)
+    assert run["admission"]["problem_brief_sha256"] == workflow_support.sha(brief)
     leaf = run["leaves"][0]
     assert leaf["path"] == "root/propose"
     task = _tasks.build_leaf_task(run, leaf)
@@ -5511,7 +4882,7 @@ def test_explicit_blind_brief_is_frozen_and_isolates_goal_in_compiled_prompt(tmp
 def test_unbound_installed_blind_proposer_cannot_receive_default_inputs(tmp_path, skills):
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    init_model(repo)
     projects.create(state, "demo", repo)
     root = workflow_definitions.install_preset(state, "training-optimization-fork")["root"]
     source = tmp_path / "unbound"

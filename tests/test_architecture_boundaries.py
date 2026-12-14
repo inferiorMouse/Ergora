@@ -16,6 +16,30 @@ import pytest
 import ergora
 
 
+def test_suite_hygiene():
+    root = Path(__file__).parent
+    violations = []
+    for path in sorted(root.rglob("*.py")):
+        relative = path.relative_to(root)
+        for node in ast.walk(ast.parse(path.read_bytes(), filename=str(relative))):
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                length = (node.end_lineno or node.lineno) - node.lineno + 1
+                if node.name.startswith("test_") and length > 250:
+                    violations.append(f"{relative}:{node.lineno} {node.name} spans {length} lines")
+                if node.name == "_init_git_repo" and relative.parts[0] != "fixtures":
+                    violations.append(f"{relative}:{node.lineno} use the shared Git fixture")
+            match node:
+                case ast.Attribute(attr=name) | ast.Name(id=name) | ast.alias(name=name):
+                    pass
+                case ast.Call(func=ast.Name(id="getattr"), args=[_, ast.Constant(value=name), *_]):
+                    pass
+                case _:
+                    continue
+            if name == "_serialized_response_bytes":
+                violations.append(f"{relative}:{node.lineno} measure the serialized bytes independently")
+    assert not violations, "\n".join(violations)
+
+
 @pytest.fixture(scope="module")
 def module_paths():
     root = Path(ergora.__file__).parent

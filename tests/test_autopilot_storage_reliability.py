@@ -3,18 +3,27 @@
 from __future__ import annotations
 
 import errno
+import hashlib
+import json
 import os
 import shlex
+import shutil
+import subprocess
 import sys
+import time
+import zlib
+from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import pytest
 from fixtures import autopilot_support as persistence
 from fixtures.autopilot_support import CLEAN_REVIEW
+from fixtures.git_support import commit_files, init_git_repo
 
 from ergora.agents import run_delivery, run_inspection
-from ergora.autopilot import _completion, _grants, _pauses, _preverify, _store
+from ergora.autopilot import _completion, _events, _grants, _pauses, _preverify, _scheduler, _store, engine
 from ergora.autopilot.workspace import acceptance as ws_acceptance
 from ergora.autopilot.workspace import capture as ws_capture
 from ergora.autopilot.workspace import cleanup as ws_cleanup
@@ -28,10 +37,14 @@ from ergora.autopilot.workspace import repository as ws_repository
 from ergora.autopilot.workspace import sandbox as ws_sandbox
 from ergora.autopilot.workspace import seal as ws_seal
 from ergora.autopilot.workspace import supervision as ws_supervision
+from ergora.configuration import projects
 from ergora.evidence import agent_sources, handoff
 from ergora.improvement import document_corrections
 from ergora.operations import backups
+from ergora.runtime import landlock
 from ergora.storage import assets
+from ergora.storage.git import isolated_git_context, offline_git_command
+from ergora.storage.state import State
 
 pytestmark = pytest.mark.usefixtures("supported_headless_preflight")
 
@@ -254,38 +267,7 @@ def test_sync_directory_chains_tolerate_execute_only_ancestors(
             document_corrections._sync_directory(child)
 
 
-def _init_test_git_repo(repo: Path) -> str:
-    import subprocess
-
-    repo.mkdir(parents=True, exist_ok=True)
-    env = {
-        **os.environ,
-        "GIT_AUTHOR_NAME": "Tester",
-        "GIT_AUTHOR_EMAIL": "tester@example.com",
-        "GIT_COMMITTER_NAME": "Tester",
-        "GIT_COMMITTER_EMAIL": "tester@example.com",
-    }
-    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True, env=env)
-    (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8", newline="\n")
-    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True, env=env)
-    subprocess.run(["git", "commit", "-m", "initial"], cwd=repo, check=True, capture_output=True, env=env)
-    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
-
-
-def _commit_test_change(repo: Path, filename: str, text: str, message: str = "update") -> str:
-    import subprocess
-
-    env = {
-        **os.environ,
-        "GIT_AUTHOR_NAME": "Tester",
-        "GIT_AUTHOR_EMAIL": "tester@example.com",
-        "GIT_COMMITTER_NAME": "Tester",
-        "GIT_COMMITTER_EMAIL": "tester@example.com",
-    }
-    (repo / filename).write_text(text, encoding="utf-8", newline="\n")
-    subprocess.run(["git", "add", filename], cwd=repo, check=True, capture_output=True, env=env)
-    subprocess.run(["git", "commit", "-m", message], cwd=repo, check=True, capture_output=True, env=env)
-    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+init_app = partial(init_git_repo, files={"app.py": "VALUE = 1\n"}, message="initial", branch="main")
 
 
 def _allow_local_landlock_abi1(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -293,8 +275,6 @@ def _allow_local_landlock_abi1(monkeypatch: pytest.MonkeyPatch) -> None:
 
     On Linux ABI >= 4 (e.g. Hosted Linux CI), leaves production Landlock ABI floor completely unpatched.
     """
-    from ergora.runtime import landlock
-
     probe = landlock.probe_landlock()
     if sys.platform != "linux" or not probe.supported or (probe.abi_version or 0) >= ws_sandbox._ACCEPTANCE_MIN_LANDLOCK_ABI:
         return
@@ -309,299 +289,171 @@ def _allow_local_landlock_abi1(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(landlock, "build_acceptance_policy", _abi_build)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Sandboxed host acceptance_command requires Linux Landlock")
-def test_acceptance_command_pass_fail_dirty_mutation_and_detached_worktree(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Host acceptance_command enforces sandbox fail-closed, clean-tree guard, and detached read-only materialization."""
-    import json as _json
-    import subprocess
+@dataclass
+class _Development:
+    state: State
+    repo: Path
+    value: int = 1
 
-    from ergora.autopilot import engine
-    from ergora.configuration import projects
-    from ergora.runtime import landlock
-    from ergora.storage.state import State
-
-    state = State(tmp_path / "home")
-    repo = tmp_path / "repo"
-    _init_test_git_repo(repo)
-    projects.create(state, "acc-proj", repo)
-
-    # Validation: acceptance_command requires workspace_dir.
-    with pytest.raises(ValueError, match="acceptance_command requires workspace_dir"):
-        engine.start_run(
-            state,
-            raw_config={
-                "project": "acc-proj",
-                "workflow": "dev-loop",
-                "goal": "Reject acceptance_command without workspace_dir",
-                "acceptance_command": {"argv": [sys.executable, "-c", "print('ok')"]},
-            },
-            options=engine.StartOptions(auto_advance=False),
-        )
-
-    commit_counter = [1]
-
-    def runner_ok(req: dict[str, Any]) -> dict[str, Any]:
+    def runner(self, req: dict[str, Any]) -> dict[str, Any]:
         if req["leaf"]["role"] == "implementer":
-            commit_counter[0] += 1
-            _commit_test_change(repo, "app.py", f"VALUE = {commit_counter[0]}\n", f"impl change {commit_counter[0]}")
+            self.value += 1
+            commit_files(self.repo, f"impl change {self.value}", {"app.py": f"VALUE = {self.value}\n"})
             return {"status": "succeeded", "result": {"summary": "implemented"}}
         return {"status": "succeeded", "result": {"summary": "approved", "verdict": "approve"}}
 
-    # 0. Fail-closed host check: when Landlock is unsupported or ABI < 4, acceptance_command MUST NOT launch unsandboxed!
-    class _LowAbiLandlock:
-        supported = True
-        abi_version = 3
-
-    class _NoLandlock:
-        supported = False
-        abi_version = None
-
-    for fake_probe in (_NoLandlock(), _LowAbiLandlock()):
-        with monkeypatch.context() as mp:
-            mp.setattr(landlock, "probe_landlock", lambda fp=fake_probe: fp)
-            with pytest.raises(ValueError, match="sandbox_unavailable"):
-                engine.start_run(
-                    state,
-                    raw_config={
-                        "project": "acc-proj",
-                        "workflow": "dev-loop",
-                        "workspace_dir": str(repo),
-                        "goal": "Fail closed without Landlock ABI >= 4",
-                        "auto_accept": True,
-                        "acceptance_command": {
-                            "argv": [sys.executable, "-c", "open('must_never_run.txt', 'w').write('x')"],
-                            "isolation": "workspace",
-                        },
-                    },
-                    options=engine.StartOptions(leaf_runner=runner_ok),
-                )
-            assert not (repo / "must_never_run.txt").exists()
-
-    # Enable real host Landlock ABI wrapper for pipeline tests on Linux 5.15 (ABI 1); no-op on ABI >= 4.
-    _allow_local_landlock_abi1(monkeypatch)
-
-    # 1. Clean passing command -> auto_accept succeeds, sealed sandboxed acceptance receipt recorded.
-    expected_val = commit_counter[0] + 1
-    passed_run = engine.start_run(
-        state,
-        raw_config={
-            "project": "acc-proj",
-            "workflow": "dev-loop",
-            "workspace_dir": str(repo),
-            "goal": "Run passing acceptance command",
-            "auto_accept": True,
-            "acceptance_command": {
-                "argv": [sys.executable, "-c", f"import app; assert app.VALUE == {expected_val}; print('PASS')"],
-            },
-        },
-        options=engine.StartOptions(leaf_runner=runner_ok),
-    )
-    assert passed_run["status"] == "completed"
-    dev_receipt = passed_run["node_states"]["root/develop"]["workspace_receipt"]
-    assert dev_receipt["acceptance_check"]["passed"] is True
-    assert dev_receipt["acceptance_check"]["sandboxed"] is True
-    assert dev_receipt["acceptance_check"]["exit_code"] == 0
-    assert dev_receipt["acceptance_check"]["mutated_workspace"] is False
-
-    # 2. Nonzero exit -> gates auto_accept even if reviewer approves.
-    failed_cmd_run = engine.start_run(
-        state,
-        raw_config={
-            "project": "acc-proj",
-            "workflow": "dev-loop",
-            "workspace_dir": str(repo),
-            "goal": "Fail acceptance command",
-            "auto_accept": True,
-            "acceptance_command": {"argv": [sys.executable, "-c", "import sys; print('boom'); sys.exit(3)"]},
-        },
-        options=engine.StartOptions(leaf_runner=runner_ok),
-    )
-    assert failed_cmd_run["status"] == "awaiting_acceptance"
-    assert failed_cmd_run["acceptance_report"]["acceptance_command"]["passed"] is False
-    assert failed_cmd_run["node_states"]["root/develop"]["workspace_receipt"]["acceptance_check"]["exit_code"] == 3
-
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-driver-secret-must-not-leak")
-    monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/untrusted-loader")
-    # 3a. Verify sanitized environment strips driver credentials & LD_LIBRARY_PATH, no .git in detached checkout,
-    # and expose_output defaults to False.
-    env_check_run = engine.start_run(
-        state,
-        raw_config={
-            "project": "acc-proj",
-            "workflow": "dev-loop",
-            "workspace_dir": str(repo),
-            "goal": "Verify sanitized acceptance env and default output redaction",
-            "auto_accept": True,
-            "acceptance_command": {
-                "argv": [
-                    sys.executable,
-                    "-c",
-                    "import os; assert 'OPENAI_API_KEY' not in os.environ; "
-                    "assert 'LD_LIBRARY_PATH' not in os.environ; "
-                    "assert not os.path.exists('.git'); "
-                    "open(os.path.join(os.environ['TMPDIR'], 'ok.txt'), 'w').write('scratch'); "
-                    "print('SEC' + 'RET_OUT')",
-                ],
-            },
-        },
-        options=engine.StartOptions(leaf_runner=runner_ok),
-    )
-    assert env_check_run["status"] == "completed"
-    acc_env = env_check_run["node_states"]["root/develop"]["workspace_receipt"]["acceptance_check"]
-    assert acc_env["isolation"] == "detached-worktree"
-    assert acc_env["expose_output"] is False
-    assert acc_env["passed"] is True
-    # Output MUST NOT leak into the reviewer-visible Markdown artifact when expose_output=False.
-    art_uri = env_check_run["node_states"]["root/develop"]["workspace_artifact"]["uri"]
-    art_text = (state.root / "autopilot" / "runs" / env_check_run["run_id"] / "artifacts" / art_uri).read_text(encoding="utf-8")
-    assert "SECRET_OUT" not in art_text
-    assert "## Host Acceptance Command Stdout" not in art_text
-
-    # 3b. Real Landlock denies writes to the checkout in BOTH modes (no leaked files created).
-    denied_run = engine.start_run(
-        state,
-        raw_config={
-            "project": "acc-proj",
-            "workflow": "dev-loop",
-            "workspace_dir": str(repo),
-            "goal": "Landlock blocks checkout mutation",
-            "auto_accept": True,
-            "acceptance_command": {
-                "argv": [sys.executable, "-c", "open('leaked_by_test.txt', 'w').write('dirty')"],
-                "isolation": "workspace",
-            },
-        },
-        options=engine.StartOptions(leaf_runner=runner_ok),
-    )
-    assert denied_run["status"] == "awaiting_acceptance"
-    acc_denied = denied_run["node_states"]["root/develop"]["workspace_receipt"]["acceptance_check"]
-    assert acc_denied["passed"] is False
-    assert acc_denied["exit_code"] != 0
-    assert not (repo / "leaked_by_test.txt").exists()
-
-    # 3c. Defense-in-depth mutation detection: if checkout write were permitted, post-run verifier still fails closed.
-    probe = landlock.probe_landlock()
-    abi = int(probe.abi_version or 1)
-
-    def _permissive_test_launch(
-        argv: list[str], launch, *, ack_fd: int | None = None, **_extra: Any,
-    ):
-        exec_cwd, scratch_dir = launch.exec_cwd, launch.scratch_dir
-        os.chmod(exec_cwd, 0o700)
-        extra_ro = [*landlock.executable_readonly_roots(argv[0])]
-        policy = landlock.build_acceptance_policy(
-            scratch_dir,
-            extra_readonly_paths=tuple(extra_ro),
-            min_abi=abi,
-            restrict_tcp_network=False,
-        )
-        writable_policy = landlock.LandlockPolicy(
-            mode=policy.mode,
-            workspace=policy.workspace,
-            readonly_paths=policy.readonly_paths,
-            writable_paths=(*policy.writable_paths, exec_cwd.resolve()),
-            network_isolated=False,
-            min_abi=policy.min_abi,
-            restrict_tcp_network=False,
-        )
-        policy_path = scratch_dir / ".landlock-policy.json"
-        policy_path.write_text(_json.dumps(writable_policy.to_dict()), encoding="utf-8")
-        wrapped = landlock.wrap_command(
-            argv,
-            writable_policy,
-            policy_file=policy_path,
-            chdir=exec_cwd,
-            isolated_python=True,
-            start_gate_stdin=True,
-            seccomp_profile="acceptance",
-            subreaper=True,
-            ack_fd=ack_fd,
-        )
-        return wrapped, True, None
-
-    with monkeypatch.context() as mp:
-        mp.setattr(ws_sandbox, "probe_acceptance_host_sandbox", lambda *_a, **_kw: (True, None))
-        mp.setattr(ws_sandbox, "_acceptance_launch_argv", _permissive_test_launch)
-        mutating_run = engine.start_run(
-            state,
+    def start(self, script: str, *, runner=None, **settings: Any) -> dict[str, Any]:
+        return engine.start_run(
+            self.state,
             raw_config={
                 "project": "acc-proj",
                 "workflow": "dev-loop",
-                "workspace_dir": str(repo),
-                "goal": "Detect workspace mutation during acceptance_command",
+                "workspace_dir": str(self.repo),
+                "goal": "Check the committed change",
                 "auto_accept": True,
-                "acceptance_command": {
-                    "argv": [sys.executable, "-c", "open('leaked_by_test.txt', 'w').write('dirty')"],
-                    "isolation": "workspace",
-                },
+                "acceptance_command": {"argv": [sys.executable, "-c", script], **settings},
             },
-            options=engine.StartOptions(leaf_runner=runner_ok),
+            options=engine.StartOptions(leaf_runner=runner or self.runner),
         )
-        assert mutating_run["status"] == "awaiting_acceptance"
-        acc_mut = mutating_run["node_states"]["root/develop"]["workspace_receipt"]["acceptance_check"]
-        assert acc_mut["exit_code"] == 0
-        assert acc_mut["mutated_workspace"] is True
-        assert acc_mut["passed"] is False
-        # Live workspace checkout was NEVER exposed or modified even in 'workspace' mode!
-        assert not (repo / "leaked_by_test.txt").exists()
 
-    # 4. Dirty workspace before acceptance_command -> not executed, auto_accept blocked.
-    def runner_dirty(req: dict[str, Any]) -> dict[str, Any]:
-        if req["leaf"]["role"] == "implementer":
-            (repo / "uncommitted.txt").write_text("dirty\n", encoding="utf-8")
-            return {"status": "succeeded", "result": {"summary": "left dirty"}}
-        return {"status": "succeeded", "result": {"summary": "approved", "verdict": "approve"}}
 
-    dirty_run = engine.start_run(
-        state,
-        raw_config={
-            "project": "acc-proj",
-            "workflow": "dev-loop",
-            "workspace_dir": str(repo),
-            "goal": "Skip acceptance command on dirty workspace",
-            "auto_accept": True,
-            "acceptance_command": {"argv": [sys.executable, "-c", "print('should not run')"]},
-        },
-        options=engine.StartOptions(leaf_runner=runner_dirty),
+@pytest.fixture
+def development(tmp_path: Path) -> _Development:
+    state, repo = State(tmp_path / "home"), tmp_path / "repo"
+    init_app(repo)
+    projects.create(state, "acc-proj", repo)
+    return _Development(state, repo)
+
+
+@pytest.fixture
+def sandboxed(development: _Development, monkeypatch: pytest.MonkeyPatch) -> _Development:
+    _allow_local_landlock_abi1(monkeypatch)
+    return development
+
+
+def _acceptance_check(run: dict) -> dict:
+    return run["node_states"]["root/develop"]["workspace_receipt"]["acceptance_check"]
+
+
+def _writable_checkout_launch(argv, launch, *, ack_fd=None, **_extra):
+    """Allow writes only to the isolated checkout so the post-run verifier gets a real mutation."""
+    checkout, scratch = launch.exec_cwd, launch.scratch_dir
+    checkout.chmod(0o700)
+    policy = landlock.build_acceptance_policy(
+        scratch,
+        extra_readonly_paths=tuple(landlock.executable_readonly_roots(argv[0])),
+        min_abi=int(landlock.probe_landlock().abi_version or 1),
+        restrict_tcp_network=False,
     )
-    assert dirty_run["status"] == "awaiting_acceptance"
-    acc_dirty = dirty_run["node_states"]["root/develop"]["workspace_receipt"]["acceptance_check"]
-    assert acc_dirty["executed"] is False
-    assert acc_dirty["reason"] == "dirty_workspace"
-    assert acc_dirty["passed"] is False
-    (repo / "uncommitted.txt").unlink()
-
-    # 5. detached-worktree isolation: command writes to isolated TMPDIR scratch without dirtying checkout or main repo.
-    wt_run = engine.start_run(
-        state,
-        raw_config={
-            "project": "acc-proj",
-            "workflow": "dev-loop",
-            "workspace_dir": str(repo),
-            "goal": "Run acceptance command inside detached worktree",
-            "auto_accept": True,
-            "acceptance_command": {
-                "argv": [
-                    sys.executable,
-                    "-c",
-                    "import os; open(os.path.join(os.environ['TMPDIR'], 'wt_scratch.txt'), 'w').write('ok'); print('WT_OK')",
-                ],
-                "isolation": "detached-worktree",
-                "expose_output": True,
-            },
-        },
-        options=engine.StartOptions(leaf_runner=runner_ok),
+    writable = replace(policy, writable_paths=(*policy.writable_paths, checkout.resolve()))
+    path = scratch / ".landlock-policy.json"
+    path.write_text(json.dumps(writable.to_dict()), encoding="utf-8")
+    wrapped = landlock.wrap_command(
+        argv, writable, policy_file=path, chdir=checkout, isolated_python=True,
+        start_gate_stdin=True, seccomp_profile="acceptance", subreaper=True, ack_fd=ack_fd,
     )
-    assert wt_run["status"] == "completed"
-    acc_wt = wt_run["node_states"]["root/develop"]["workspace_receipt"]["acceptance_check"]
-    assert acc_wt["isolation"] == "detached-worktree"
-    assert acc_wt["passed"] is True
-    assert acc_wt["mutated_workspace"] is False
-    assert not (repo / "wt_scratch.txt").exists()
-    wt_list = subprocess.check_output(["git", "worktree", "list", "--porcelain"], cwd=repo, text=True)
-    assert wt_list.count("worktree ") == 1
+    return wrapped, True, None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Sandboxed host acceptance_command requires Linux Landlock")
+class TestAcceptanceCommand:
+    def test_requires_workspace(self, development: _Development) -> None:
+        with pytest.raises(ValueError, match="acceptance_command requires workspace_dir"):
+            engine.start_run(
+                development.state,
+                raw_config={
+                    "project": "acc-proj", "workflow": "dev-loop", "goal": "Reject missing workspace",
+                    "acceptance_command": {"argv": [sys.executable, "-c", "print('ok')"]},
+                },
+                options=engine.StartOptions(auto_advance=False),
+            )
+
+    @pytest.mark.parametrize("abi", [None, 3], ids=["unsupported", "below-minimum"])
+    def test_unavailable_sandbox_blocks_launch(self, development, monkeypatch, abi):
+        probe = replace(landlock.probe_landlock(), supported=abi is not None, abi_version=abi)
+        monkeypatch.setattr(landlock, "probe_landlock", lambda: probe)
+        with pytest.raises(ValueError, match="sandbox_unavailable"):
+            development.start("open('must_never_run.txt', 'w').write('x')", isolation="workspace")
+        assert not (development.repo / "must_never_run.txt").exists()
+
+    @pytest.mark.parametrize(("script", "exit_code", "status", "passed"), [
+        ("import app; assert app.VALUE == 2; print('PASS')", 0, "completed", True),
+        ("import sys; print('boom'); sys.exit(3)", 3, "awaiting_acceptance", False),
+    ])
+    def test_exit_status_gates_auto_accept(self, sandboxed, script, exit_code, status, passed):
+        run = sandboxed.start(script)
+        check = _acceptance_check(run)
+        assert run["status"] == status
+        assert run["acceptance_report"]["acceptance_command"]["passed"] is passed
+        assert check["passed"] is passed
+        assert check["exit_code"] == exit_code
+        assert check["sandboxed"] is True
+        assert check["mutated_workspace"] is False
+
+    def test_detached_environment_and_default_output_redaction(self, sandboxed, monkeypatch):
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-driver-secret-must-not-leak")
+        monkeypatch.setenv("LD_LIBRARY_PATH", str(sandboxed.repo / "untrusted-loader"))
+        run = sandboxed.start(
+            "import os; assert 'OPENAI_API_KEY' not in os.environ; "
+            "assert 'LD_LIBRARY_PATH' not in os.environ; "
+            "assert not os.path.exists('.git'); "
+            "open(os.path.join(os.environ['TMPDIR'], 'ok.txt'), 'w').write('scratch'); "
+            "print('SEC' + 'RET_OUT')"
+        )
+        assert run["status"] == "completed"
+        check = _acceptance_check(run)
+        assert check["isolation"] == "detached-worktree"
+        assert check["expose_output"] is False
+        assert check["passed"] is True
+        uri = run["node_states"]["root/develop"]["workspace_artifact"]["uri"]
+        run_dir = sandboxed.state.root / "autopilot" / "runs" / run["run_id"]
+        text = (run_dir / "artifacts" / uri).read_text(encoding="utf-8")
+        assert "SECRET_OUT" not in text
+        assert "## Host Acceptance Command Stdout" not in text
+
+    @pytest.mark.parametrize("writable", [False, True], ids=["sandbox-denial", "post-run-check"])
+    def test_checkout_mutation_blocks_approval(self, sandboxed, monkeypatch, writable):
+        if writable:
+            monkeypatch.setattr(ws_sandbox, "probe_acceptance_host_sandbox", lambda *_a, **_kw: (True, None))
+            monkeypatch.setattr(ws_sandbox, "_acceptance_launch_argv", _writable_checkout_launch)
+        run = sandboxed.start("open('leaked_by_test.txt', 'w').write('dirty')", isolation="workspace")
+        assert run["status"] == "awaiting_acceptance"
+        check = _acceptance_check(run)
+        assert check["passed"] is False
+        if writable:
+            assert check["exit_code"] == 0
+            assert check["mutated_workspace"] is True
+        else:
+            assert check["exit_code"] != 0
+        assert not (sandboxed.repo / "leaked_by_test.txt").exists()
+
+    def test_dirty_workspace_prevents_execution(self, sandboxed):
+        def leave_dirty(req):
+            if req["leaf"]["role"] == "implementer":
+                (sandboxed.repo / "uncommitted.txt").write_text("dirty\n", encoding="utf-8")
+                return {"status": "succeeded", "result": {"summary": "left dirty"}}
+            return sandboxed.runner(req)
+
+        run = sandboxed.start("print('should not run')", runner=leave_dirty)
+        assert run["status"] == "awaiting_acceptance"
+        check = _acceptance_check(run)
+        assert check["executed"] is False
+        assert check["reason"] == "dirty_workspace"
+        assert check["passed"] is False
+
+    def test_detached_scratch_is_cleaned_up(self, sandboxed):
+        run = sandboxed.start(
+            "import os; open(os.path.join(os.environ['TMPDIR'], 'wt_scratch.txt'), 'w').write('ok'); print('WT_OK')",
+            isolation="detached-worktree", expose_output=True,
+        )
+        assert run["status"] == "completed"
+        check = _acceptance_check(run)
+        assert check["isolation"] == "detached-worktree"
+        assert check["passed"] is True
+        assert check["mutated_workspace"] is False
+        assert not (sandboxed.repo / "wt_scratch.txt").exists()
+        worktrees = subprocess.check_output(["git", "worktree", "list", "--porcelain"], cwd=sandboxed.repo, text=True)
+        assert worktrees.count("worktree ") == 1
 
 
 def test_decide_extend_recovers_budget_exhausted_and_max_rounds(tmp_path: Path) -> None:
@@ -613,7 +465,7 @@ def test_decide_extend_recovers_budget_exhausted_and_max_rounds(tmp_path: Path) 
 
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    _init_test_git_repo(repo)
+    init_app(repo)
     projects.create(state, "ext-proj", repo)
 
     # 1. Recover mid-round budget_exhausted via decide extend --wall-seconds.
@@ -722,7 +574,7 @@ def test_retry_failed_run_recovers_cancelled_sibling_and_pre_dispatch_failure(tm
 
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    _init_test_git_repo(repo)
+    init_app(repo)
     projects.create(state, "retry-proj", repo)
 
     # Create a run where one leaf failed with a native record, a sibling was cancelled pre-launch
@@ -891,7 +743,7 @@ def test_no_git_subprocess_while_holding_state_lock(
 
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    _init_test_git_repo(repo)
+    init_app(repo)
     projects.create(state, "lock-proj", repo)
 
     lock_depth = [0]
@@ -918,7 +770,7 @@ def test_no_git_subprocess_while_holding_state_lock(
 
     def runner(req: dict[str, Any]) -> dict[str, Any]:
         if req["leaf"]["role"] == "implementer":
-            _commit_test_change(repo, "app.py", "VALUE = 3\n", "impl")
+            commit_files(repo, "impl", {"app.py": "VALUE = 3\n"})
             return {"status": "succeeded", "result": {"summary": "done"}}
         return {"status": "succeeded", "result": {"summary": "ok", "verdict": "approve"}}
 
@@ -978,31 +830,23 @@ def test_observer_input_single_sources_workspace_mcp_and_enforces_capture_bounda
             )
 
 
+def _corrupt_develop_receipt(run_dir: Path, doc: dict) -> None:
+    attempt = doc["node_states"]["root/develop"]["last_run_id"]
+    sidecar = run_dir / "artifacts" / "workspace" / f"ws-{attempt}.receipt.json"
+    sidecar.chmod(0o600)
+    sidecar.write_text("{corrupt", encoding="utf-8")
+    sidecar.chmod(0o400)
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Sandboxed host acceptance_command requires Linux Landlock")
 def test_acceptance_command_frozen_admission_tampering_and_corrupt_capture_block_manual_approve(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    sandboxed: _Development, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Frozen admission enforces acceptance_command; corrupt captures block manual approve; final scan runs unlocked."""
     from contextlib import contextmanager
 
-    from ergora.autopilot import engine
-    from ergora.configuration import projects
-    from ergora.storage.state import State
-
-    _allow_local_landlock_abi1(monkeypatch)
-    state = State(tmp_path / "home")
-    repo = tmp_path / "repo"
-    _init_test_git_repo(repo)
-    projects.create(state, "adm-proj", repo)
-
-    counter = [0]
-
-    def runner(req: dict[str, Any]) -> dict[str, Any]:
-        if req["leaf"]["role"] == "implementer":
-            counter[0] += 1
-            _commit_test_change(repo, "app.py", f"VALUE = {10 + counter[0]}\n", f"c{counter[0]}")
-            return {"status": "succeeded", "result": {"summary": "implemented"}}
-        return {"status": "succeeded", "result": {"summary": "approved", "verdict": "approve"}}
+    state = sandboxed.state
+    sandboxed.value = 10
 
     # 1. Verify final acceptance workspace capture scan happens OUTSIDE the coordinator lock (STOP contention guard).
     lock_depth = [0]
@@ -1026,18 +870,7 @@ def test_acceptance_command_frozen_admission_tampering_and_corrupt_capture_block
     with monkeypatch.context() as mp:
         mp.setattr(_store, "state_lock", tracked_lock)
         mp.setattr(_completion, "verify_completed_workspace_leaf", tracked_verify_ws)
-        ok_run = engine.start_run(
-            state,
-            raw_config={
-                "project": "adm-proj",
-                "workflow": "dev-loop",
-                "workspace_dir": str(repo),
-                "goal": "Verify unlocked pre-verification of workspace captures",
-                "auto_accept": True,
-                "acceptance_command": {"argv": [sys.executable, "-c", "print('ok')"]},
-            },
-            options=engine.StartOptions(leaf_runner=runner),
-        )
+        ok_run = sandboxed.start("print('ok')")
     assert ok_run["status"] == "completed"
     assert verify_depths and all(d == 0 for d in verify_depths), f"Expected unlocked verify, saw depths {verify_depths}"
 
@@ -1045,9 +878,9 @@ def test_acceptance_command_frozen_admission_tampering_and_corrupt_capture_block
     paused = engine.start_run(
         state,
         raw_config={
-            "project": "adm-proj",
+            "project": "acc-proj",
             "workflow": "dev-loop",
-            "workspace_dir": str(repo),
+            "workspace_dir": str(sandboxed.repo),
             "goal": "Tamper test",
             "auto_accept": True,
             "acceptance_command": {"argv": [sys.executable, "-c", "print('admitted')"]},
@@ -1062,28 +895,13 @@ def test_acceptance_command_frozen_admission_tampering_and_corrupt_capture_block
         _completion.load_admitted_acceptance_command(run_dir, doc)
 
     # 3. Genuine nonzero exit is manually overridable, whereas corrupt/missing capture blocks manual approve!
-    nonzero_run = engine.start_run(
-        state,
-        raw_config={
-            "project": "adm-proj",
-            "workflow": "dev-loop",
-            "workspace_dir": str(repo),
-            "goal": "Check nonzero vs corrupt capture approval rules",
-            "auto_accept": True,
-            "acceptance_command": {"argv": [sys.executable, "-c", "import sys; sys.exit(2)"]},
-        },
-        options=engine.StartOptions(leaf_runner=runner),
-    )
+    nonzero_run = sandboxed.start("import sys; sys.exit(2)")
     assert nonzero_run["status"] == "awaiting_acceptance"
     assert "approve" in nonzero_run["pending_decision"]["options"]
 
     # Corrupt the sealed workspace receipt sidecar on disk -> manual approve MUST fail closed!
     nz_dir, nz_doc = _store.load_run_state(state, nonzero_run["run_id"])
-    dev_id = nz_doc["node_states"]["root/develop"]["last_run_id"]
-    sidecar = nz_dir / "artifacts" / "workspace" / f"ws-{dev_id}.receipt.json"
-    sidecar.chmod(0o600)
-    sidecar.write_text("{corrupt", encoding="utf-8")
-    sidecar.chmod(0o400)
+    _corrupt_develop_receipt(nz_dir, nz_doc)
     with pytest.raises(ValueError, match="evidence could not be verified"):
         engine.decide_run(
             state,
@@ -1091,7 +909,7 @@ def test_acceptance_command_frozen_admission_tampering_and_corrupt_capture_block
             "approve",
             engine.DecisionOptions(
                 expected_decision_id=nonzero_run["pending_decision"]["decision_id"],
-                leaf_runner=runner,
+                leaf_runner=sandboxed.runner,
             ),
         )
 
@@ -1112,9 +930,9 @@ def test_acceptance_command_wall_timeout_seals_capture_ignored_files_and_pgid_cl
 
     _allow_local_landlock_abi1(monkeypatch)
     repo = tmp_path / "repo"
-    head = _init_test_git_repo(repo)
+    head = init_app(repo)
     (repo / ".gitignore").write_text("*.ignored\n", encoding="utf-8")
-    head = _commit_test_change(repo, ".gitignore", "*.ignored\n", "ignore pattern")
+    head = commit_files(repo, "ignore pattern", {".gitignore": "*.ignored\n"})
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     ws_id = ws_identity.workspace_identity(repo)
@@ -1219,7 +1037,7 @@ def test_decide_extend_scope_guards_dispatch_budget_and_cli_retry_hint(tmp_path:
 
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    _init_test_git_repo(repo)
+    init_app(repo)
     projects.create(state, "guard-proj", repo)
 
     # 1. At final_acceptance with round=1 < max_rounds=3, extend is NOT offered and MUST be rejected.
@@ -1357,7 +1175,7 @@ def test_gated_workspace_run_skips_workspace_lock_and_observer_capture_size_prec
 
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    _init_test_git_repo(repo)
+    init_app(repo)
     projects.create(state, "gate-proj", repo)
 
     # 1. Hold workspace_lock from another active writer; gated run with before checkpoint must pause cleanly!
@@ -1515,7 +1333,7 @@ def test_acceptance_admission_binding_size_cap_and_missing_record(
     _allow_local_landlock_abi1(monkeypatch)
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    _init_test_git_repo(repo)
+    init_app(repo)
     projects.create(state, "bind-proj", repo)
 
     # 2. Tampering BOTH run.json (stripping acceptance_command & hashes) AND deleting acceptance-command.json
@@ -1586,7 +1404,7 @@ def test_assume_unchanged_setsid_marker_reconcile_and_post_deadline(
 
     _allow_local_landlock_abi1(monkeypatch)
     repo = tmp_path / "repo"
-    head = _init_test_git_repo(repo)
+    head = init_app(repo)
     run_dir = tmp_path / "run-direct"
     run_dir.mkdir()
     ws_id = ws_identity.workspace_identity(repo)
@@ -1754,38 +1572,11 @@ def test_assume_unchanged_setsid_marker_reconcile_and_post_deadline(
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux Landlock workspace producer test")
-def test_handoff_reopens_producer_and_preverify_generation_invalidates(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_handoff_reopens_producer_and_preverify_generation_invalidates(sandboxed: _Development) -> None:
     """Handoff independently reopens producer capture; preverify invalidates on generation change."""
-    from ergora.autopilot import engine
-    from ergora.configuration import projects
-    from ergora.storage.state import State
-
-    _allow_local_landlock_abi1(monkeypatch)
-    state = State(tmp_path / "home")
-    repo = tmp_path / "repo"
-    _init_test_git_repo(repo)
-    projects.create(state, "reopen-proj", repo)
-
-    def runner(req: dict[str, Any]) -> dict[str, Any]:
-        if req["leaf"]["role"] == "implementer":
-            _commit_test_change(repo, "app.py", "VALUE = 77\n", "impl update")
-            return {"status": "succeeded", "result": {"summary": "impl"}}
-        return {"status": "succeeded", "result": {"summary": "ok", "verdict": "approve"}}
-
-    ok_run = engine.start_run(
-        state,
-        raw_config={
-            "project": "reopen-proj",
-            "workflow": "dev-loop",
-            "workspace_dir": str(repo),
-            "goal": "Verify handoff reopens producer sidecar",
-            "auto_accept": True,
-            "acceptance_command": {"argv": [sys.executable, "-c", "print('ok')"]},
-        },
-        options=engine.StartOptions(leaf_runner=runner),
-    )
+    state = sandboxed.state
+    sandboxed.value = 76
+    ok_run = sandboxed.start("print('ok')")
     assert ok_run["status"] == "completed"
     run_dir, doc = _store.load_run_state(state, ok_run["run_id"])
     # Preverify populates cache keyed by lstat generation (both workspace captures and native leaf receipts).
@@ -1796,11 +1587,7 @@ def test_handoff_reopens_producer_and_preverify_generation_invalidates(
     key_before = _preverify._workspace_capture_state_key(run_dir, doc, doc["leaves"][0])
 
     # Tamper producer sidecar on disk -> generation key changes AND handoff independently rejects!
-    dev_id = doc["node_states"]["root/develop"]["last_run_id"]
-    sidecar = run_dir / "artifacts" / "workspace" / f"ws-{dev_id}.receipt.json"
-    sidecar.chmod(0o600)
-    sidecar.write_text("{corrupt", encoding="utf-8")
-    sidecar.chmod(0o400)
+    _corrupt_develop_receipt(run_dir, doc)
     key_after = _preverify._workspace_capture_state_key(run_dir, doc, doc["leaves"][0])
     assert key_after != key_before
     # Even though doc["acceptance_report"]["acceptance_command"]["passed"] is still True, handoff MUST fail closed!
@@ -1820,7 +1607,7 @@ def test_dispatch_budget_carryover_atomic_retry_and_observer_reopen(
 
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
-    _init_test_git_repo(repo)
+    init_app(repo)
     projects.create(state, "budget-proj", repo)
 
     paused = engine.start_run(
@@ -1956,6 +1743,14 @@ def test_dispatch_budget_carryover_atomic_retry_and_observer_reopen(
         )
 
 
+def _publish_siblings(destination: Path) -> tuple[Path, Path, Path]:
+    """Construct the on-disk names left by an interrupted publisher independently of recovery."""
+    tag = hashlib.sha256(destination.name.encode()).hexdigest()[:16]
+    return (destination.with_name(f".pending-{tag}-0123456789abcdef"),
+            destination.with_name(f".pending-j-{tag}"),
+            destination.with_name(f".jtmp-{tag}-deadbeef12345678"))
+
+
 def test_crash_recovered_exclusive_publish_and_zero_inode_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1982,28 +1777,7 @@ def test_crash_recovered_exclusive_publish_and_zero_inode_fail_closed(
         with pytest.raises(ValueError, match="regular file|changed while opening"):
             handoff.verify(sample)
 
-    # 2. POSIX Linux & Darwin: Journaled pending hard link recovers; foreign link & marker fail closed!
     if sys.platform in ("linux", "darwin"):
-        target = tmp_path / "sealed-recover.json"
-        pending_tmp = tmp_path / assets.make_publish_temp_name(target.name)
-        pending_tmp.write_bytes(b'{"recovered":true}\n')
-        os.link(pending_tmp, target)
-        st_tmp = pending_tmp.lstat()
-        journal = tmp_path / assets._publisher_pending_name(target.name)
-        journal.write_bytes(assets.canonical_json_bytes({
-            "schema_version": 1,
-            "destination_name": target.name,
-            "temp_name": pending_tmp.name,
-            "st_dev": st_tmp.st_dev,
-            "st_ino": st_tmp.st_ino,
-        }))
-        assert target.stat().st_nlink == 2
-        with assets.fixed_file(tmp_path, target.name, "recovered sidecar") as (stream, _):
-            assert stream.read() == b'{"recovered":true}\n'
-        assert target.stat().st_nlink == 1
-        assert not pending_tmp.exists()
-        assert not journal.exists()
-
         # Darwin rename_exclusive dispatches to _darwin_renameatx_noreplace instead of raising unsupported!
         called_darwin: list[tuple[str, str]] = []
         with monkeypatch.context() as mp:
@@ -2036,9 +1810,8 @@ def test_crash_recovered_exclusive_publish_and_zero_inode_fail_closed(
             os.close(dir_fd)
 
         # Foreign pending marker MUST NEVER be overwritten by fallback publish_exclusive_at!
-        foreign_marker = tmp_path / assets._publisher_pending_name("protected.json")
+        tmp_src, foreign_marker, _ = _publish_siblings(tmp_path / "protected.json")
         foreign_marker.write_bytes(b"foreign-user-data")
-        tmp_src = tmp_path / assets.make_publish_temp_name("protected.json")
         tmp_src.write_bytes(b'{"new":true}\n')
         dir_fd = os.open(tmp_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
@@ -2063,7 +1836,7 @@ def test_crash_recovered_exclusive_publish_and_zero_inode_fail_closed(
 
         # Post-rename/link sync failure MUST invoke on_linked BEFORE raising so rollback deletes published file!
         sync_dst = tmp_path / "sync-fail.json"
-        sync_tmp = tmp_path / assets.make_publish_temp_name(sync_dst.name)
+        sync_tmp, _, _ = _publish_siblings(sync_dst)
         sync_tmp.write_bytes(b'{"sync":false}\n')
         linked_cb: list[str] = []
         dir_fd = os.open(tmp_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
@@ -2132,7 +1905,7 @@ def test_git_helper_neutralization_and_expanded_materialization(
         "GIT_COMMITTER_EMAIL": "ergora-test@example.invalid",
     }
     repo = tmp_path / "evil-repo"
-    _init_test_git_repo(repo)
+    init_app(repo)
     ctrl_marker = tmp_path / "control-marker"
     pwned = tmp_path / "pwned-marker"
     (repo / ".gitattributes").write_text("*.txt filter=evil diff=evildiff\n", encoding="utf-8")
@@ -2187,7 +1960,7 @@ def test_git_helper_neutralization_and_expanded_materialization(
 
     # 4. Expanded per-path materialization limit catches repeated identical blobs exceeding cap!
     dup_repo = tmp_path / "dup-repo"
-    _init_test_git_repo(dup_repo)
+    init_app(dup_repo)
     payload = b"X" * 4096
     for idx in range(4):
         (dup_repo / f"copy_{idx}.bin").write_bytes(payload)
@@ -2240,7 +2013,7 @@ def test_cleanup_symlink_windows_names_and_admission_seal(
     one_wit_dir.mkdir(parents=True)
     rec = {
         "schema_version": 1, "run_id": one_wit_dir.name, "manifest_digest": "d" * 64,
-        "workspace_dir": str(tmp_path), "acceptance_command": {"argv": ["true"], "isolation": "detached-worktree", "timeout_seconds": 30, "expose_output": False},
+        "workspace_dir": str(tmp_path), "acceptance_command": _acceptance_spec(),
     }
     rec_sha = assets.canonical_sha256(rec)
     (one_wit_dir / "acceptance-command.json").write_bytes(assets.canonical_json_bytes(rec))
@@ -2282,118 +2055,115 @@ def test_cleanup_symlink_windows_names_and_admission_seal(
         ws_seal._read_capture_sidecar(tmp_path, "a1")
 
 
-def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Git binary pinning, FIFO non-blocking, UTF-8 branch, verified repo view, deep cleanup, outcome recovery, scheduler, and backups."""
-    import json as _json
-    import shutil
-    import subprocess
-    import time
-
-    from ergora.autopilot import _events, _scheduler
-    from ergora.autopilot._types import ExecContext
-    from ergora.operations import backups
-    from ergora.storage import assets
-    from ergora.storage.git import isolated_git_context, offline_git_command
-    from ergora.storage.state import State
-
-    # 1. Workspace-local .venv/bin/git on PATH MUST NOT hijack host Git; UTF-8 branch works!
+@pytest.fixture
+def utf8_repo(tmp_path: Path) -> tuple[Path, str]:
     repo = tmp_path / "utf8-repo"
-    _init_test_git_repo(repo)
-    subprocess.run(["git", "-C", str(repo), "checkout", "-qb", "feature/修复"], check=True)
-    venv_bin = repo / ".venv" / "bin"
-    venv_bin.mkdir(parents=True)
-    pwn_marker = tmp_path / "git-hijacked"
-    fake_git = venv_bin / "git"
-    fake_git.write_text(f"#!/bin/sh\necho PWN > {str(pwn_marker)!r}\nexit 0\n", encoding="utf-8")
+    head = init_app(repo)
+    subprocess.run(["git", "checkout", "-qb", "feature/修复"], cwd=repo, check=True)
+    fake_git = repo / ".venv" / "bin" / "git"
+    fake_git.parent.mkdir(parents=True)
+    marker = tmp_path / "git-hijacked"
+    fake_git.write_text(f"#!/bin/sh\necho PWN > {str(marker)!r}\nexit 0\n", encoding="utf-8")
     fake_git.chmod(0o755)
-    with monkeypatch.context() as mp:
-        mp.setenv("PATH", str(venv_bin) + os.pathsep + os.environ.get("PATH", ""))
-        cmd, _ = offline_git_command(repo, "status", "--short")
-        assert Path(cmd[0]).resolve() != fake_git.resolve()
-        with isolated_git_context(repo) as (iso_git, _, _, _):
-            assert Path(iso_git).resolve() != fake_git.resolve()
-    assert not pwn_marker.exists()
+    return repo, head
 
-    # 2. POSIX: FIFO at .git/config fails immediately via O_NONBLOCK instead of blocking indefinitely!
-    if os.name == "posix":
-        fifo_repo = tmp_path / "fifo-repo"
-        (fifo_repo / ".git").mkdir(parents=True)
-        os.mkfifo(fifo_repo / ".git" / "config")
-        t0 = time.monotonic()
-        with pytest.raises(ValueError, match="Git metadata file invalid"), isolated_git_context(fifo_repo):
-            pass
-        assert time.monotonic() - t0 < 2.0
 
-    # 3. Reviewer snapshot rejects corrupted loose blob of identical length!
-    head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
-    blob_oid = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD:app.py"], text=True).strip()
-    run_snap_dir = tmp_path / "snap-run"
-    run_snap_dir.mkdir()
-    ok_sha = ws_repository._freeze_repo_view_posix(run_snap_dir, repo, head) if os.name == "posix" else ws_repository._freeze_repo_view_nonposix(run_snap_dir, repo, head)
-    assert isinstance(ok_sha, str) and len(ok_sha) == 64
-    # Corrupt loose blob in a copied repo with same-length zlib-compressed bytes (different content, same size!).
-    import zlib
-    corrupt_repo = tmp_path / "corrupt-repo"
-    shutil.copytree(repo, corrupt_repo)
-    raw_content = subprocess.check_output(["git", "-C", str(corrupt_repo), "cat-file", "blob", blob_oid])
-    tampered = (b"X" if raw_content[:1] != b"X" else b"Y") + raw_content[1:]
-    obj_path = corrupt_repo / ".git" / "objects" / blob_oid[:2] / blob_oid[2:]
-    if obj_path.exists():
-        obj_path.chmod(0o644)
-        obj_path.write_bytes(zlib.compress(f"blob {len(tampered)}\0".encode() + tampered))
-        bad_run_dir = tmp_path / "snap-bad-run"
-        bad_run_dir.mkdir()
-        worker = ws_repository._freeze_repo_view_posix if os.name == "posix" else ws_repository._freeze_repo_view_nonposix
-        with pytest.raises(ValueError, match="digest verification failed"):
-            worker(bad_run_dir, corrupt_repo, head)
+def test_utf8_branch_ignores_workspace_git_on_path(tmp_path, utf8_repo, monkeypatch):
+    repo, _ = utf8_repo
+    fake_git = repo / ".venv" / "bin" / "git"
+    monkeypatch.setenv("PATH", str(fake_git.parent), prepend=os.pathsep)
+    cmd, _ = offline_git_command(repo, "status", "--short")
+    assert Path(cmd[0]).resolve() != fake_git.resolve()
+    with isolated_git_context(repo) as (iso_git, _, _, _):
+        assert Path(iso_git).resolve() != fake_git.resolve()
+    assert not (tmp_path / "git-hijacked").exists()
 
-    # 4. POSIX: Absent cold dir skipped; iterative cleanup removes 000-mode dirs & deep trees!
-    if os.name == "posix":
-        sp = tmp_path / "scratch-locked"
-        sp.mkdir()
-        ok_abs, d_name, _, _, _ = ws_recovery._verified_owned_scratch_dir(
-            sp, {"name": "mat-a1-deadbeef", "path": str(sp / "mat-a1-deadbeef")}, expected_name="mat-a1-deadbeef",
-        )
-        assert ok_abs is True and d_name is None
-        locked_root = sp / "mat-locked"
-        deep = locked_root
-        for i in range(60):
-            deep = deep / f"d{i}"
-        deep.mkdir(parents=True)
-        (deep / "leaf.txt").write_text("data", encoding="utf-8")
-        os.chmod(deep, 0o000)
-        os.chmod(locked_root / "d0", 0o000)
-        st_l = locked_root.lstat()
-        assert ws_cleanup._remove_materialized_dir_at(
-            sp, locked_root.name, expected_dev=st_l.st_dev, expected_ino=st_l.st_ino,
-        )
-        assert not locked_root.exists()
 
-    # 5. Outcome journal recovers BOTH missing Markdown + sidecar, and rejects mismatched Markdown!
-    out_run = tmp_path / "outcome-run"
-    ws_art_dir = out_run / "artifacts" / "workspace"
-    ws_art_dir.mkdir(parents=True)
-    fake_res = ws_sandbox._AcceptanceExecResult(
-        0, False, False, 0.25, b"ok\n", False, b"", False, None, True, True, True,
+@pytest.mark.skipif(os.name != "posix", reason="Git config FIFO requires POSIX")
+def test_git_config_fifo_does_not_block(tmp_path):
+    fifo_repo = tmp_path / "fifo-repo"
+    (fifo_repo / ".git").mkdir(parents=True)
+    os.mkfifo(fifo_repo / ".git" / "config")
+    t0 = time.monotonic()
+    with pytest.raises(ValueError, match="Git metadata file invalid"), isolated_git_context(fifo_repo):
+        pass
+    assert time.monotonic() - t0 < 2.0
+
+
+def test_snapshot_rejects_same_length_corrupt_blob(tmp_path, utf8_repo):
+    repo, head = utf8_repo
+    freeze = ws_repository._freeze_repo_view_posix if os.name == "posix" else ws_repository._freeze_repo_view_nonposix
+    good, bad = tmp_path / "snap-run", tmp_path / "snap-bad-run"
+    good.mkdir()
+    bad.mkdir()
+    digest = freeze(good, repo, head)
+    assert isinstance(digest, str) and len(digest) == 64
+
+    copied = tmp_path / "corrupt-repo"
+    shutil.copytree(repo, copied)
+    oid = subprocess.check_output(["git", "rev-parse", "HEAD:app.py"], cwd=repo, text=True).strip()
+    raw = subprocess.check_output(["git", "cat-file", "blob", oid], cwd=copied)
+    tampered = (b"X" if raw[:1] != b"X" else b"Y") + raw[1:]
+    obj = copied / ".git" / "objects" / oid[:2] / oid[2:]
+    if obj.exists():
+        obj.chmod(0o644)
+    obj.parent.mkdir(exist_ok=True)
+    obj.write_bytes(zlib.compress(f"blob {len(tampered)}\0".encode() + tampered))
+    with pytest.raises(ValueError, match="digest verification failed"):
+        freeze(bad, copied, head)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX scratch directory identity")
+def test_missing_owned_scratch_is_already_clean(tmp_path):
+    name = "mat-a1-deadbeef"
+    ok, found, *_ = ws_recovery._verified_owned_scratch_dir(
+        tmp_path, {"name": name, "path": str(tmp_path / name)}, expected_name=name,
     )
-    acc_spec = {"argv": ["true"], "isolation": "detached-worktree", "timeout_seconds": 30, "expose_output": False}
-    outcome_path = ws_acceptance._persist_acceptance_outcome(
-        out_run,
-        fake_res,
-        head,
+    assert ok is True and found is None
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory permissions and descriptor limits")
+@pytest.mark.parametrize(("depth", "prefix", "fd_limit"), [(60, "d", None), (150, "x", 8)],
+                         ids=["inaccessible-directories", "limited-descriptors"])
+def test_cleanup_deep_materialization(tmp_path, monkeypatch, depth, prefix, fd_limit):
+    root = tmp_path / "mat-deep"
+    leaf = root.joinpath(*(f"{prefix}{idx}" for idx in range(depth)))
+    leaf.mkdir(parents=True)
+    if fd_limit is None:
+        (leaf / "leaf.txt").write_bytes(b"data")
+        leaf.chmod(0)
+        (root / "d0").chmod(0)
+    else:
+        (leaf / "end.txt").write_bytes(b"ok")
+        monkeypatch.setattr(ws_cleanup, "_MAX_OPEN_CLEANUP_FDS", fd_limit)
+    st = root.lstat()
+    assert ws_cleanup._remove_materialized_dir_at(tmp_path, root.name, expected_dev=st.st_dev, expected_ino=st.st_ino)
+    assert not root.exists()
+
+
+def _acceptance_spec(*, expose=False):
+    return {"argv": ["true"], "isolation": "detached-worktree", "timeout_seconds": 30, "expose_output": expose}
+
+
+def _persist_outcome(run_dir, workspace, attempt, *, elapsed, stdout, expose):
+    repo, head = workspace
+    result = ws_sandbox._AcceptanceExecResult(
+        0, False, False, elapsed, stdout, False, b"", False, None, True, True, True,
+    )
+    return ws_acceptance._persist_acceptance_outcome(
+        run_dir, result, head,
         capture_context={
-            "round": 1,
-            "instance": "root/develop",
-            "agent_run_id": "aidrec01",
-            "workspace_dir": str(repo.resolve()),
-            "workspace_identity": ws_identity.workspace_identity(repo.resolve()),
-            "baseline_head": head,
-            "round_start_head": head,
-            "acceptance_spec": acc_spec,
+            "round": 1, "instance": "root/develop", "agent_run_id": attempt,
+            "workspace_dir": str(repo.resolve()), "workspace_identity": ws_identity.workspace_identity(repo.resolve()),
+            "baseline_head": head, "round_start_head": head, "acceptance_spec": _acceptance_spec(expose=expose),
         },
     )
+
+
+def test_interrupted_recovery_reuses_published_report(tmp_path, utf8_repo, monkeypatch):
+    out_run = tmp_path / "outcome-run"
+    outcome_path = _persist_outcome(out_run, utf8_repo, "aidrec01", elapsed=0.25, stdout=b"ok\n", expose=False)
+    ws_art_dir = out_run / "artifacts" / "workspace"
     raw_journal = outcome_path.read_bytes()
     outcome_path.write_bytes(assets.canonical_json_bytes({**assets.decode_record(raw_journal), "schema_version": 1}))
     with pytest.raises(ValueError, match="Unsupported acceptance outcome journal"):
@@ -2422,11 +2192,22 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
     assert (ws_art_dir / "ws-aidrec01.md").exists() and (ws_art_dir / "ws-aidrec01.receipt.json").exists()
     assert rec_art["run_id"] == "aidrec01"
 
-    # 7. runs/<id>.protocol/prompt.txt tracked, st_ctime_ns included, >1024 entries determinate!
+
+def test_large_escaped_stdout_survives_journal_readback(tmp_path, utf8_repo):
+    journal = _persist_outcome(
+        tmp_path, utf8_repo, "aidbig01", elapsed=0.1, stdout=b"\x01" * 50_000, expose=True,
+    )
+    assert journal.stat().st_size > 256 * 1024
+    loaded = ws_seal._load_validated_outcome_journal(journal.parent, "aidbig01")
+    assert loaded is not None and loaded["stdout_bytes"] == 50_000
+    assert loaded["stdout_text"] == "\x01" * 50_000
+
+
+def test_preverify_includes_ctime_and_hashes_over_1024_entries(tmp_path):
     probe_f = tmp_path / "ctime.txt"
     probe_f.write_bytes(b"aaaa")
     g1 = _preverify._file_generation(probe_f)
-    assert g1 is not None and len(g1) == 7
+    assert g1 is not None and len(g1) == 7 and probe_f.stat().st_ctime_ns in g1
     big_dir = tmp_path / "big-tree"
     big_dir.mkdir()
     for idx in range(1050):
@@ -2434,19 +2215,21 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
     big_gen = _preverify._tree_generations(big_dir, max_entries=1024)
     assert isinstance(big_gen, str) and len(big_gen) == 64
 
-    # 8. Duplicate leaf_completed is idempotent; conflicting completed+failed rejects retry!
-    ev_idem = tmp_path / "autopilot" / "runs" / ("b" * 16)
-    persistence.seed_run(ev_idem)
-    _events.append_event(ev_idem, "leaf_dispatched", {"round": 1, "node": "root/a", "agent_run_id": "run1"})
-    e1 = _events.append_leaf_completed_event(ev_idem, {"round": 1, "node": "root/a", "agent_run_id": "run1", "elapsed_seconds": 5.0})
-    e2 = _events.append_leaf_completed_event(ev_idem, {"round": 1, "node": "root/a", "agent_run_id": "run1", "elapsed_seconds": 9.0})
-    assert e1["seq"] == e2["seq"]
-    _events.append_event(ev_idem, "leaf_failed", {"round": 1, "node": "root/a", "agent_run_id": "run1"})
-    _, _, _, conflict = _scheduler._current_round_leaf_tail(ev_idem, 1, "root/a")
+
+def test_duplicate_leaf_completion_is_idempotent_until_conflicting_failure(tmp_path):
+    run_dir = tmp_path / "autopilot" / "runs" / ("b" * 16)
+    persistence.seed_run(run_dir)
+    details = {"round": 1, "node": "root/a", "agent_run_id": "run1"}
+    _events.append_event(run_dir, "leaf_dispatched", details)
+    first = _events.append_leaf_completed_event(run_dir, {**details, "elapsed_seconds": 5.0})
+    replay = _events.append_leaf_completed_event(run_dir, {**details, "elapsed_seconds": 9.0})
+    assert first["seq"] == replay["seq"]
+    _events.append_event(run_dir, "leaf_failed", details)
+    _, _, _, conflict = _scheduler._current_round_leaf_tail(run_dir, 1, "root/a")
     assert conflict is True
 
-    # 9. Shared verify_completed_final_decision explicitly distinguishes observer read-only auto-accept from handoff,
 
+def test_readonly_auto_accept_is_valid_only_for_observation(tmp_path):
     ro_run = {
         "schema_version": 1,
         "run_id": "ca11ab1eca11", "project": "p", "manifest_digest": "b" * 64, "round": 1, "status": "completed",
@@ -2469,116 +2252,84 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
             ro_dir, ro_run, leaves=ro_run["leaves"], verified_receipts=[],
         )
 
-    # 10. 220-byte destination filename publishes cleanly; 2-link pending journal recovers via jtmp!
+
+def test_exclusive_publish_with_220_byte_filename(tmp_path):
     long_name = "a" * 215 + ".json"
     long_path = tmp_path / long_name
     assets.write_atomic_bytes(long_path, b'{"long":true}\n', mode=0o600, exclusive=True)
     assert long_path.read_bytes() == b'{"long":true}\n'
-    if os.name == "posix":
-        j_dst = tmp_path / "jcrash.json"
-        j_tmp = tmp_path / assets.make_publish_temp_name(j_dst.name)
-        j_tmp.write_bytes(b'{"j":1}\n')
-        os.link(j_tmp, j_dst)
-        st_jt = j_tmp.lstat()
-        j_pend = tmp_path / assets._publisher_pending_name(j_dst.name)
-        j_orig = tmp_path / f".jtmp-{assets._destination_tag(j_dst.name)}-deadbeef12345678"
-        j_orig.write_bytes(assets.canonical_json_bytes({
-            "schema_version": 1, "destination_name": j_dst.name, "temp_name": j_tmp.name,
-            "st_dev": st_jt.st_dev, "st_ino": st_jt.st_ino,
-        }))
-        os.link(j_orig, j_pend)
-        assert j_pend.stat().st_nlink == 2
-        with assets.fixed_file(tmp_path, j_dst.name, "journal crash test") as (stream, _):
-            assert stream.read() == b'{"j":1}\n'
-        assert not j_orig.exists() and not j_pend.exists() and not j_tmp.exists()
 
-    # 11. Linux backup with colon filename restores cleanly; oversized source fails bounded first pass!
-    if sys.platform != "win32":
-        st_b = State(tmp_path / "bk-home")
-        st_b.root.mkdir(parents=True, exist_ok=True)
-        with st_b.connect():
-            pass
-        colon_file = st_b.root / "logs" / "12:30.txt"
-        colon_file.parent.mkdir(parents=True)
-        colon_file.write_text("colon-ok\n", encoding="utf-8")
-        bk_dest = tmp_path / "bk-colon"
-        backups.create(st_b.root, bk_dest, offline=True)
-        st_b.root.rename(tmp_path / "bk-home-orig")
-        backups.restore(st_b.root, bk_dest, offline=True)
-        assert (st_b.root / "logs" / "12:30.txt").read_text(encoding="utf-8") == "colon-ok\n"
 
-    # 12. Post-run acceptance sandbox failure records sandbox_unavailable WITHOUT wiping git/evidence capture!
-    un_run = tmp_path / "un-run"
-    un_run.mkdir()
-    un_drop = tmp_path / "un-drop"
-    un_drop.mkdir()
-    (un_drop / "proof.log").write_text("KEEP_ME\n", encoding="utf-8")
-    with monkeypatch.context() as mp:
-        mp.setattr(ws_sandbox, "probe_acceptance_host_sandbox", lambda *_a, **_kw: (False, "sandbox_unavailable: test"))
-        un_rec, _ = ws_capture.capture_round_evidence(
-            un_run,
-            repo,
-            ws_identity.CaptureRequest(
-                round_num=1,
-                instance="root/develop",
-                agent_run_id="unhost01",
-                baseline_head=head,
-                round_start_head=head,
-                evidence_drop_dir=un_drop,
-                acceptance_command=acc_spec,
-            ),
-        )
-        assert un_rec["round_end_head"] == head
-        assert un_rec["git_status_ok"] is True
-        assert un_rec["git_observations_ok"] is True
-        assert un_rec["acceptance_check"]["executed"] is False
-        assert un_rec["acceptance_check"]["passed"] is False
-        assert un_rec["acceptance_check"]["reason"] == "sandbox_unavailable: test"
-        assert un_rec["evidence_paths"] == [f["path"] for f in un_rec["captured_evidence_files"]] == ["proof.log"]
-        loaded_rec, _ = ws_seal.load_verified_round_capture(
-            un_run, instance="root/develop", agent_run_id="unhost01", expected_round=1,
-        )
-        assert loaded_rec["round_end_head"] == head and loaded_rec["git_status_ok"] is True
+@pytest.mark.skipif(os.name != "posix", reason="Hard-linked publication journal")
+@pytest.mark.parametrize(("name", "payload", "linked_journal"), [
+    ("sealed-recover.json", b'{"recovered":true}\n', False),
+    ("jcrash.json", b'{"j":1}\n', True),
+])
+def test_fixed_file_recovers_pending_publication(tmp_path, name, payload, linked_journal):
+    target = tmp_path / name
+    pending, journal, original = _publish_siblings(target)
+    pending.write_bytes(payload)
+    os.link(pending, target)
+    identity = pending.lstat()
+    record = {"schema_version": 1, "destination_name": name, "temp_name": pending.name,
+              "st_dev": identity.st_dev, "st_ino": identity.st_ino}
+    source = original if linked_journal else journal
+    source.write_bytes(json.dumps(record, sort_keys=True, separators=(",", ":")).encode())
+    if linked_journal:
+        os.link(original, journal)
+    assert journal.stat().st_nlink == (2 if linked_journal else 1)
+    assert target.stat().st_nlink == 2
+    with assets.fixed_file(tmp_path, name, "recovered sidecar") as (stream, _):
+        assert stream.read() == payload
+    assert target.stat().st_nlink == 1
+    assert not any(path.exists() for path in (pending, journal, original))
 
-    # 13. Deep 1200-dir cleanup without EMFILE, tool leaf & .wall.json key, and large escaped outcome journal!
-    if os.name == "posix":
-        sp_deep = tmp_path / "scratch-deep"
-        sp_deep.mkdir()
-        deep_root = sp_deep / "mat-deep"
-        deep_root.mkdir()
-        cur_d = deep_root
-        for i in range(150):
-            cur_d = cur_d / f"x{i}"
-            cur_d.mkdir()
-        (cur_d / "end.txt").write_bytes(b"ok")
-        st_deep = deep_root.lstat()
-        with monkeypatch.context() as mp:
-            mp.setattr(ws_cleanup, "_MAX_OPEN_CLEANUP_FDS", 8)
-            assert ws_cleanup._remove_materialized_dir_at(
-                sp_deep, deep_root.name, expected_dev=st_deep.st_dev, expected_ino=st_deep.st_ino,
-            )
-        assert not deep_root.exists()
 
-    # Large JSON-escaped expose_output=True outcome journal (>256 KiB JSON) still recovers cleanly!
-    big_out_run = tmp_path / "big-outcome-run"
-    (big_out_run / "artifacts" / "workspace").mkdir(parents=True)
-    esc_bytes = b"\x01" * 50_000  # 6x JSON-escaped -> >300 KiB JSON!
-    big_res = ws_sandbox._AcceptanceExecResult(0, False, False, 0.1, esc_bytes, False, b"", False, None, True, True, True)
-    big_spec = {"argv": ["true"], "isolation": "detached-worktree", "timeout_seconds": 30, "expose_output": True}
-    ws_acceptance._persist_acceptance_outcome(
-        big_out_run,
-        big_res,
-        head,
-        capture_context={
-            "round": 1, "instance": "root/develop", "agent_run_id": "aidbig01",
-            "workspace_dir": str(repo.resolve()), "workspace_identity": ws_identity.workspace_identity(repo.resolve()),
-            "baseline_head": head, "round_start_head": head, "acceptance_spec": big_spec,
-        },
+@pytest.mark.skipif(sys.platform == "win32", reason="Colon is reserved in Windows filenames")
+def test_backup_restores_colon_filename(tmp_path):
+    st_b = State(tmp_path / "bk-home")
+    st_b.root.mkdir(parents=True, exist_ok=True)
+    with st_b.connect():
+        pass
+    colon_file = st_b.root / "logs" / "12:30.txt"
+    colon_file.parent.mkdir(parents=True)
+    colon_file.write_text("colon-ok\n", encoding="utf-8")
+    bk_dest = tmp_path / "bk-colon"
+    backups.create(st_b.root, bk_dest, offline=True)
+    st_b.root.rename(tmp_path / "bk-home-orig")
+    backups.restore(st_b.root, bk_dest, offline=True)
+    assert (st_b.root / "logs" / "12:30.txt").read_text(encoding="utf-8") == "colon-ok\n"
+
+
+def test_sandbox_failure_preserves_git_and_evidence_on_readback(tmp_path, utf8_repo, monkeypatch):
+    repo, head = utf8_repo
+    run_dir = tmp_path / "un-run"
+    run_dir.mkdir()
+    drop = tmp_path / "un-drop"
+    drop.mkdir()
+    (drop / "proof.log").write_text("KEEP_ME\n", encoding="utf-8")
+    monkeypatch.setattr(ws_sandbox, "probe_acceptance_host_sandbox", lambda *_a, **_kw: (False, "sandbox_unavailable: test"))
+    receipt, _ = ws_capture.capture_round_evidence(
+        run_dir, repo,
+        ws_identity.CaptureRequest(
+            round_num=1, instance="root/develop", agent_run_id="unhost01",
+            baseline_head=head, round_start_head=head, evidence_drop_dir=drop, acceptance_command=_acceptance_spec(),
+        ),
     )
-    loaded_big = ws_seal._load_validated_outcome_journal(big_out_run / "artifacts" / "workspace", "aidbig01")
-    assert loaded_big is not None and loaded_big["stdout_bytes"] == 50_000
+    loaded, _ = ws_seal.load_verified_round_capture(
+        run_dir, instance="root/develop", agent_run_id="unhost01", expected_round=1,
+    )
+    for record in (receipt, loaded):
+        assert record["round_end_head"] == head
+        assert record["git_status_ok"] is True
+        assert record["git_observations_ok"] is True
+        assert record["acceptance_check"]["executed"] is False
+        assert record["acceptance_check"]["passed"] is False
+        assert record["acceptance_check"]["reason"] == "sandbox_unavailable: test"
+        assert record["evidence_paths"] == [f["path"] for f in record["captured_evidence_files"]] == ["proof.log"]
 
-    # Tool-leaf _leaf_receipt_state_key reacts to tool-grant.json and graph-jobs/<op_id> changes!
+
+def test_tool_grant_change_invalidates_preverification(tmp_path):
     tl_state = State(tmp_path / "tl-state")
     tl_run_dir = tmp_path / "tl-run"
     tl_in = tl_run_dir / "inputs" / "op1"
@@ -2594,11 +2345,10 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
         "node_states": {"root/tool": {"last_run_id": "op1", "tool_attempt": {"input_dir": str(tl_in), "agent_run_id": "op1"}}},
     }
     tl_leaf = {"path": "root/tool", "capability": "job.local", "depends_on": []}
-    tk1 = _preverify._leaf_receipt_state_key(ExecContext(tl_state, tl_run_dir), tl_run, tl_leaf)
+    tk1 = _preverify._leaf_receipt_state_key(engine.ExecContext(tl_state, tl_run_dir), tl_run, tl_leaf)
     (tl_run_dir / "tool-grant.json").write_text('{"g":22}', encoding="utf-8")
-    tk2 = _preverify._leaf_receipt_state_key(ExecContext(tl_state, tl_run_dir), tl_run, tl_leaf)
+    tk2 = _preverify._leaf_receipt_state_key(engine.ExecContext(tl_state, tl_run_dir), tl_run, tl_leaf)
     assert tk1 is not None and tk2 is not None and tk1 != tk2
-    _ = _json
 
 
 def test_empty_commit_materializes_for_isolated_acceptance(tmp_path):

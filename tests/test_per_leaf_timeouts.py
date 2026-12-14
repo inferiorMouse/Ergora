@@ -20,7 +20,6 @@ from ergora.configuration import projects
 from ergora.definitions import workflows
 from ergora.runtime.jobs import JobHandle, JobObservation
 from ergora.runtime.jobs.local import LocalJobRunner
-from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import State
 
 HARD = "leaf_timeout_seconds"
@@ -113,10 +112,10 @@ def test_existing_saved_profile_retains_its_recorded_values_and_digest(state):
     budget = record["config"]["budget"]
     del budget["defaulted_fields"]
     budget[HARD] = None
-    record["config_sha256"] = canonical_sha256(record["config"])
+    record["config_sha256"] = workflow_support.sha(record["config"])
     Path(saved["path"]).write_text(json.dumps(record))
     loaded = profiles.load_profile(state, "original")
-    assert canonical_sha256(loaded["config"]) == loaded["config_sha256"] == record["config_sha256"]
+    assert workflow_support.sha(loaded["config"]) == loaded["config_sha256"] == record["config_sha256"]
     run = engine.start_run(state, profile_name="original", options=engine.StartOptions(auto_advance=False))
     assert run["admission"]["resolved_timeouts"]["root/architecture"] == _pair(None, "budget", 1200, "budget")
 

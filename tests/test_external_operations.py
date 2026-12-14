@@ -9,11 +9,9 @@ import time
 from dataclasses import asdict
 
 import pytest
-from fixtures.autopilot_support import document, seed_run
-from fixtures.workflow_support import definition, imported, leaf
+from fixtures.autopilot_support import document, install_job_workflow, seed_run
 
 from ergora.autopilot import engine, external_ops
-from ergora.configuration import projects
 from ergora.identity import canonical_json_bytes
 from ergora.interfaces import cli
 from ergora.runtime.jobs import JobHandle, JobObservation
@@ -164,18 +162,8 @@ def test_abandon_fences_late_provider_reply(storage, bound):
 
 
 def _workflow(base, *, agents=True):
-    state, reviewer, directory = base
-    repo = directory / "workspace"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    projects.create(state, "demo", repo)
-    job = {"id": "measure", "operation": "tool", "capability": "job.local", "depends_on": ["plan"] if agents else [],
-           "inputs": {"request": {"input": "request"}}}
-    nodes = [leaf("plan", reviewer), job, {**leaf("feedback", reviewer), "depends_on": ["measure"]}] if agents else [job]
-    doc = definition("sample-measure", nodes)
-    doc["inputs"] = ["task", "request"] if agents else ["request"]
-    doc["permissions"]["shell"] = True
-    imported(base, doc)
+    doc = install_job_workflow(base, "local", agents=agents, identity="sample-measure")
+    repo = base[2] / "workspace"
     request = {"detached": True, "timeout_seconds": 20, "command": [sys.executable, "-c", """
 from pathlib import Path
 import time

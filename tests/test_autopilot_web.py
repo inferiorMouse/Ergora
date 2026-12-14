@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import re
 import secrets
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -13,6 +12,7 @@ from pathlib import Path
 import pytest
 from fixtures import autopilot_support as persistence
 from fixtures.autopilot_support import install_training_dag
+from fixtures.console import CONSOLE_DIR, run_console
 
 from ergora.autopilot import _handoff_receipts, _store, handoff
 
@@ -27,10 +27,6 @@ from ergora.interfaces import cli
 from ergora.interfaces.web import create_app
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256
 from ergora.storage.state import State
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
-CONSOLE_DIR = REPO_ROOT / "src" / "ergora" / "data" / "console"
-NODE_BIN = shutil.which("node")
 
 _FORBIDDEN_DOM_SINK_PATTERNS = (
     r"\.\s*innerHTML\b",
@@ -740,992 +736,549 @@ def test_autopilot_console_static_assets_and_security_hygiene(autopilot_console)
         assert cls in css_text
 
 
-@pytest.mark.skipif(NODE_BIN is None, reason="node binary not available")
-def test_autopilot_frontend_module_xss_decision_card_checkpoint_and_chat():
-    assert NODE_BIN is not None
-    console_uri = CONSOLE_DIR.resolve().as_uri()
-    script = f"""
-class ClassList {{
-  constructor(el) {{ this.el = el; }}
-  _parts() {{ return String(this.el.className || '').split(/\\s+/).filter(Boolean); }}
-  add(c) {{ const p = new Set(this._parts()); p.add(c); this.el.className = [...p].join(' '); }}
-  remove(c) {{ this.el.className = this._parts().filter((x) => x !== c).join(' '); }}
-  contains(c) {{ return this._parts().includes(c); }}
-  toggle(c, force) {{
-    const has = this.contains(c);
-    const next = force === undefined ? !has : Boolean(force);
-    if (next) this.add(c); else this.remove(c);
-    return next;
-  }}
-}}
-
-class FakeNode {{
-  constructor(tag, text = null) {{
-    this.tagName = tag ? tag.toUpperCase() : '#text';
-    this.nodeType = tag ? 1 : 3;
-    this._text = text === null ? '' : String(text);
-    this.children = [];
-    this.parentElement = null;
-    this.attributes = {{}};
-    this.listeners = new Map();
-    this.value = '';
-    this.checked = false;
-    this.disabled = false;
-    this.hidden = false;
-    this.selected = false;
-    this.className = '';
-    this.classList = new ClassList(this);
-    this._connected = false;
-  }}
-  get isConnected() {{
-    let cur = this;
-    while (cur) {{
-      if (cur._connected) return true;
-      cur = cur.parentElement;
-    }}
-    return false;
-  }}
-  get textContent() {{
-    if (this.nodeType === 3) return this._text;
-    return this.children.map((c) => c.textContent).join('');
-  }}
-  set textContent(v) {{
-    if (this.nodeType === 3) {{ this._text = String(v); return; }}
-    this.children = [new FakeNode(null, String(v))];
-  }}
-  setAttribute(k, v) {{
-    this.attributes[k] = String(v);
-    if (k === 'class') this.className = String(v);
-  }}
-  getAttribute(k) {{
-    if (k === 'class') return this.className;
-    return this.attributes[k] ?? null;
-  }}
-  append(...items) {{
-    for (const item of items) {{
-      if (item === null || item === undefined) {{
-        throw new Error('DOM append/replaceChildren received null or undefined child');
-      }}
-      const child = item instanceof FakeNode ? item : new FakeNode(null, item);
-      child.parentElement = this;
-      this.children.push(child);
-    }}
-  }}
-  replaceChildren(...items) {{
-    for (const c of this.children) c.parentElement = null;
-    this.children = [];
-    this.append(...items);
-  }}
-  addEventListener(type, fn) {{
-    if (!this.listeners.has(type)) this.listeners.set(type, []);
-    this.listeners.get(type).push(fn);
-  }}
-  async dispatch(type, event = {{}}) {{
-    const fns = this.listeners.get(type) || [];
-    for (const fn of fns) {{
-      await fn({{ target: this, currentTarget: this, preventDefault: () => {{}}, ...event }});
-    }}
-  }}
-  _matches(sel) {{
-    if (this.nodeType !== 1) return false;
-    const attrEq = sel.match(/^\\[([^=\\]]+)="([^"]*)"\\]$/);
-    if (attrEq) return this.getAttribute(attrEq[1]) === attrEq[2];
-    const attrOnly = sel.match(/^\\[([^=\\]]+)\\]$/);
-    if (attrOnly) return this.getAttribute(attrOnly[1]) !== null;
-    if (sel.startsWith('#')) return this.getAttribute('id') === sel.slice(1);
-    return this.tagName === sel.toUpperCase();
-  }}
-  querySelectorAll(sel) {{
-    const out = [];
-    const walk = (n) => {{
-      for (const c of n.children) {{
-        if (c._matches(sel)) out.push(c);
-        if (c.nodeType === 1) walk(c);
-      }}
-    }};
-    walk(this);
-    return out;
-  }}
-  querySelector(sel) {{ return this.querySelectorAll(sel)[0] || null; }}
-}}
-
-const body = new FakeNode('body');
-body._connected = true;
-const noticeEl = new FakeNode('div');
-noticeEl.setAttribute('id', 'notice');
-body.append(noticeEl);
-
-globalThis.Node = FakeNode;
-globalThis.HTMLElement = FakeNode;
-globalThis.sessionStorage = {{ getItem: () => null, setItem: () => {{}} }};
-const _rawSetTimeout = globalThis.setTimeout;
-globalThis.setTimeout = (fn, ms, ...args) => {{
-  const handle = _rawSetTimeout(fn, ms, ...args);
-  if (Number(ms) >= 1000 && typeof handle?.unref === 'function') handle.unref();
-  return handle;
-}};
-globalThis.document = {{
-  body,
-  documentElement: {{ dataset: {{ theme: 'obsidian' }} }},
-  createElement: (tag) => new FakeNode(tag),
-  createTextNode: (text) => new FakeNode(null, text),
-  querySelector: (sel) => body.querySelector(sel),
-  querySelectorAll: (sel) => body.querySelectorAll(sel),
-}};
-
-const requests = [];
-const sampleRun = {{
-  run_id: 'abcdef0123456789',
-  project: 'demo',
-  profile_name: 'opt',
-  workflow: {{ id: 'training-opt', version: '1.0.0', preset: 'test-training-dag' }},
-  status: 'awaiting_decision',
-  round: 1,
-  config: {{
-    default_gate: 'auto',
-    auto_accept: false,
-    budget: {{ wall_seconds: 600, leaf_timeout_seconds: 120, max_rounds: 3, checkpoint_ttl_seconds: 60 }},
-  }},
-  initial_context: {{ goal: 'Inspect <script>alert(1)</script>' }},
-  checkpoints: {{
-    'root/flow/map': {{ mode: 'human', when: 'before' }},
-    final_accept: {{ mode: 'human', when: 'after' }},
-  }},
-  leaves: [
-    {{ path: 'root/flow/map', short_path: 'flow/map', role: 'inspector', readonly_safe: true }},
-    {{ path: 'root/kernel/assess', short_path: 'kernel/assess', role: 'reviewer', readonly_safe: true }},
-  ],
-  node_states: {{
-    'root/flow/map': {{ status: 'pending', attempts: 0, summary: '<img src=x onerror=alert(1)>', verdict: null }},
-    'root/kernel/assess': {{ status: 'pending', attempts: 0, summary: null, verdict: null }},
-  }},
-  pending_decision: {{
-    decision_id: 'dec123456789abcd',
-    kind: 'node_checkpoint',
-    node: 'root/flow/map',
-    short_node: 'flow/map',
-    phase: 'before',
-    round: 1,
-    role: 'inspector',
-    summary: 'Gate summary <img src=x onerror=alert(2)>',
-    options: ['approve', 'revise', 'abort'],
-  }},
-  acceptance_report: null,
-  execution_elapsed_seconds: 4.5,
-  events: [{{ timestamp: '2026-01-01T00:00:00Z', event: 'checkpoint_paused', details: {{ node: 'root/flow/map' }} }}],
-}};
-
-let currentRun = structuredClone(sampleRun);
-const secondRun = {{
-  ...structuredClone(sampleRun),
-  run_id: 'fedcba9876543210',
-  status: 'running',
-  pending_decision: null,
-  initial_context: {{ goal: 'Second concurrent run' }},
-}};
-let currentSession = {{
-  session_id: 'sup-demo1',
-  project: 'demo',
-  profile_name: 'opt',
-  active_run_id: 'abcdef0123456789',
-  transcript: [
-    {{ timestamp: '2026-01-01T00:00:01Z', role: 'supervisor', intent: 'status', text: 'Reply <script>bad()</script>' }},
-  ],
-}};
-const secondSession = {{
-  session_id: 'sup-demo2',
-  project: 'demo',
-  profile_name: null,
-  active_run_id: null,
-  transcript: [
-    {{ timestamp: '2026-01-01T00:00:02Z', role: 'supervisor', intent: 'help', text: 'Second session transcript' }},
-  ],
-}};
-let profilesList = [{{ name: 'opt', project: 'demo', workflow: 'test-training-dag', mode: 'text-only', default_gate: 'auto', human_checkpoints: ['flow/map'] }}];
-let delaySecondRunResolve = null;
-let delaySecondSessionResolve = null;
-let delayChatResolve = null;
-let decideConflictOnce = true;
-let failSecondRunFetch = false;
-let failSecondSessionFetch = false;
-
-globalThis.fetch = async (url, options = {{}}) => {{
-  const method = options.method || 'GET';
-  const bodyObj = options.body ? JSON.parse(options.body) : null;
-  requests.push({{ url, method, headers: options.headers || {{}}, body: bodyObj }});
-  if (url === '/api/autopilot/profiles' && method === 'GET') {{
-    return {{ ok: true, status: 200, json: async () => ({{ schema_version: 1, profiles: structuredClone(profilesList) }}) }};
-  }}
-  if (url === '/api/autopilot/profiles/opt' && method === 'DELETE') {{
-    profilesList = [];
-    return {{ ok: true, status: 200, json: async () => ({{ deleted: true, name: 'opt' }}) }};
-  }}
-  if (url.startsWith('/api/autopilot/runs?') || url === '/api/autopilot/runs') {{
-    return {{
-      ok: true,
-      status: 200,
-      json: async () => ({{
-        schema_version: 1,
-        runs: [
-          {{ run_id: currentRun.run_id, project: 'demo', workflow: 'test-training-dag', status: currentRun.status, round: 1, pending_node: currentRun.pending_decision?.short_node || null }},
-          {{ run_id: secondRun.run_id, project: 'demo', workflow: 'test-training-dag', status: secondRun.status, round: 1, pending_node: null }},
-        ],
-      }}),
-    }};
-  }}
-  if (url === '/api/autopilot/runs/abcdef0123456789' && method === 'GET') {{
-    return {{ ok: true, status: 200, json: async () => structuredClone(currentRun) }};
-  }}
-  if (url === '/api/autopilot/runs/fedcba9876543210' && method === 'GET') {{
-    if (delaySecondRunResolve === 'armed') {{
-      await new Promise((r) => {{ delaySecondRunResolve = r; }});
-    }}
-    if (failSecondRunFetch) {{
-      return {{ ok: false, status: 500, text: async () => JSON.stringify({{ error: 'Simulated run fetch failure' }}) }};
-    }}
-    return {{ ok: true, status: 200, json: async () => structuredClone(secondRun) }};
-  }}
-  if (url === '/api/autopilot/runs/abcdef0123456789/decide' && method === 'POST') {{
-    if (decideConflictOnce) {{
-      decideConflictOnce = false;
-      return {{ ok: false, status: 409, text: async () => JSON.stringify({{ error: 'Transient 409 conflict' }}) }};
-    }}
-    currentRun.status = 'running';
-    currentRun.pending_decision = null;
-    return {{ ok: true, status: 200, json: async () => structuredClone(currentRun) }};
-  }}
-  if (url === '/api/autopilot/runs/abcdef0123456789/checkpoint' && method === 'POST') {{
-    currentRun.checkpoints['root/kernel/assess'] = {{ mode: bodyObj.mode, when: bodyObj.when || 'before' }};
-    return {{ ok: true, status: 200, json: async () => structuredClone(currentRun) }};
-  }}
-  if (url === '/api/autopilot/sessions' && method === 'GET') {{
-    return {{
-      ok: true,
-      status: 200,
-      json: async () => ({{
-        schema_version: 1,
-        sessions: [
-          {{ session_id: 'sup-demo1', project: 'demo', profile_name: 'opt', active_run_id: 'abcdef0123456789' }},
-          {{ session_id: 'sup-demo2', project: 'demo', profile_name: null, active_run_id: null }},
-        ],
-      }}),
-    }};
-  }}
-  if (url === '/api/autopilot/sessions/sup-demo1' && method === 'GET') {{
-    return {{ ok: true, status: 200, json: async () => structuredClone(currentSession) }};
-  }}
-  if (url === '/api/autopilot/sessions/sup-demo2' && method === 'GET') {{
-    if (delaySecondSessionResolve === 'armed') {{
-      await new Promise((r) => {{ delaySecondSessionResolve = r; }});
-    }}
-    if (failSecondSessionFetch) {{
-      return {{ ok: false, status: 500, text: async () => JSON.stringify({{ error: 'Simulated session fetch failure' }}) }};
-    }}
-    return {{ ok: true, status: 200, json: async () => structuredClone(secondSession) }};
-  }}
-  if (url === '/api/autopilot/chat' && method === 'POST') {{
-    if (delayChatResolve === 'armed') {{
-      await new Promise((r) => {{ delayChatResolve = r; }});
-    }}
-    currentSession.transcript.push({{ role: 'user', text: bodyObj.message }});
-    currentSession.transcript.push({{ role: 'supervisor', intent: 'status', text: 'OK <img src=x onerror=alert(3)>' }});
-    return {{
-      ok: true,
-      status: 200,
-      json: async () => ({{
-        session_id: bodyObj.session_id || 'sup-demo1',
-        intent: 'status',
-        reply: 'OK <img src=x onerror=alert(3)>',
-        run_id: 'abcdef0123456789',
-        profile_name: 'opt',
-        suggested_actions: ['status'],
-        transcript: structuredClone(currentSession.transcript),
-      }}),
-    }};
-  }}
-  throw new Error('Unexpected fetch: ' + method + ' ' + url);
-}};
-
-const {{ app }} = await import("{console_uri}/state.js");
-const ap = await import("{console_uri}/autopilot.js");
-
-app.project = 'demo';
-app.bootstrap = {{ state_directory: '/tmp/home', projects: [{{ id: 'demo' }}] }};
-
-const mainEl = new FakeNode('main');
-body.append(mainEl);
-
-const mountView = () => {{
-  const refresh = async () => {{
-    mountView();
-  }};
-  mainEl.replaceChildren(...ap.autopilotView({{ refresh }}));
-}};
-mountView();
-await new Promise((r) => setTimeout(r, 20));
-
-const root = mainEl.querySelector('[data-autopilot-root]');
-await root.querySelector('[data-launch-mode="inline"]').dispatch('click');
-const starterYaml = root.querySelector('[data-autopilot-config-text]').value;
-const xssImgCount = root.querySelectorAll('img').length;
-const xssScriptCount = root.querySelectorAll('script').length;
-const hasLiteralXssText = root.textContent.includes('<img src=x onerror=alert(2)>') && root.textContent.includes('<script>bad()</script>');
-const decisionCardFound = root.querySelector('[data-autopilot-decision-card]') !== null;
-
-// Submit Approve on Decision Card: first hits 409 conflict -> MUST preserve decisionNote!
-const noteInput = root.querySelector('[data-autopilot-decision-note]');
-noteInput.value = 'Looks good';
-await noteInput.dispatch('input');
-await root.querySelector('[data-autopilot-decide="approve"]').dispatch('click');
-await new Promise((r) => setTimeout(r, 20));
-const notePreservedAfter409 = root.querySelector('[data-autopilot-decision-note]')?.value === 'Looks good';
-const errorShownAfter409 = root.querySelector('[data-autopilot-error]')?.textContent.includes('Transient 409 conflict') === true;
-
-// Retry Approve -> succeeds
-await root.querySelector('[data-autopilot-decide="approve"]').dispatch('click');
-await new Promise((r) => setTimeout(r, 20));
-const decideReq = requests.filter((r) => r.url.endsWith('/decide')).at(-1);
-
-// Toggle mid-flight checkpoint on kernel/assess
-await root.querySelector('[data-autopilot-leaf-toggle="kernel/assess"]').dispatch('click');
-await new Promise((r) => setTimeout(r, 20));
-const cpReq = requests.find((r) => r.url.endsWith('/checkpoint'));
-
-// Delete last profile: verifies bodyless DELETE sends X-Ergora-Request: 1 AND clears launchProfile
-await root.querySelector('[data-autopilot-delete-profile="opt"]').dispatch('click');
-await new Promise((r) => setTimeout(r, 20));
-const delReq = requests.find((r) => r.method === 'DELETE');
-await root.querySelector('[data-launch-mode="profile"]').dispatch('click');
-const launchProfileAfterDelete = root.querySelector('[data-autopilot-launch-profile]').value;
-
-// Send Supervisor chat message while typing a follow-up draft mid-flight
-// Also verifies existing session does NOT send payload.project
-delayChatResolve = 'armed';
-const chatInput = root.querySelector('[data-autopilot-chat-input]');
-chatInput.value = '需要我决策';
-await chatInput.dispatch('input');
-const chatPromise = root.querySelector('[data-autopilot-chat-form]').dispatch('submit');
-await new Promise((r) => setTimeout(r, 5));
-const chatInputWhilePending = root.querySelector('[data-autopilot-chat-input]');
-chatInputWhilePending.value = 'follow-up draft';
-await chatInputWhilePending.dispatch('input');
-delayChatResolve();
-await chatPromise;
-await new Promise((r) => setTimeout(r, 20));
-const chatReq = requests.find((r) => r.url === '/api/autopilot/chat');
-const draftPreserved = root.querySelector('[data-autopilot-chat-input]').value === 'follow-up draft';
-
-// Sync button non-deadlock: clicking Sync triggers refresh() remount without stranding loading=true
-await mainEl.querySelector('[data-autopilot-sync]').dispatch('click');
-await new Promise((r) => setTimeout(r, 25));
-const syncedRoot = mainEl.querySelector('[data-autopilot-root]');
-const syncLoadingStuck = syncedRoot.querySelector('[data-autopilot-loading]') !== null;
-const syncHasRunDetail = syncedRoot.querySelector('[data-autopilot-run-detail]') !== null;
-
-// Cross-run & cross-session concurrent click race: both responses must land cleanly
-delaySecondRunResolve = 'armed';
-delaySecondSessionResolve = 'armed';
-const runClick = syncedRoot.querySelector('[data-autopilot-run-id="fedcba9876543210"]').dispatch('click');
-const sessionSelect = syncedRoot.querySelector('[data-autopilot-session-select]');
-sessionSelect.value = 'sup-demo2';
-const sessChange = sessionSelect.dispatch('change');
-await new Promise((r) => setTimeout(r, 5));
-delaySecondSessionResolve();
-delaySecondRunResolve();
-await Promise.all([runClick, sessChange]);
-await new Promise((r) => setTimeout(r, 20));
-const raceRunDetailId = syncedRoot.querySelector('[data-autopilot-run-detail]')?.getAttribute('data-autopilot-run-detail');
-const raceTranscriptHasSecond = syncedRoot.querySelector('[data-autopilot-transcript]').textContent.includes('Second session transcript');
-
-// Remount during in-flight busy mutation: buttons on newly mounted container must re-enable when mutation settles
-delayChatResolve = 'armed';
-const preRemountInput = syncedRoot.querySelector('[data-autopilot-chat-input]');
-preRemountInput.value = 'status';
-await preRemountInput.dispatch('input');
-const remountChatPromise = syncedRoot.querySelector('[data-autopilot-chat-form]').dispatch('submit');
-await new Promise((r) => setTimeout(r, 5));
-await mainEl.querySelector('[data-autopilot-sync]').dispatch('click');
-await new Promise((r) => setTimeout(r, 15));
-const postRemountRoot = mainEl.querySelector('[data-autopilot-root]');
-const disabledDuringBusy = postRemountRoot.querySelector('[data-autopilot-chat-send]').disabled === true;
-delayChatResolve();
-await remountChatPromise;
-await new Promise((r) => setTimeout(r, 20));
-const enabledAfterBusyOnNewContainer = postRemountRoot.querySelector('[data-autopilot-chat-send]').disabled === false;
-
-// Failed selectRun / selectSession clears stale detail pane so selection & detail stay consistent
-failSecondRunFetch = true;
-failSecondSessionFetch = true;
-await postRemountRoot.querySelector('[data-autopilot-run-id="fedcba9876543210"]').dispatch('click');
-await new Promise((r) => setTimeout(r, 15));
-const staleRunClearedOnError = postRemountRoot.querySelector('[data-autopilot-run-detail]') === null;
-const sessSelErr = postRemountRoot.querySelector('[data-autopilot-session-select]');
-sessSelErr.value = 'sup-demo2';
-await sessSelErr.dispatch('change');
-await new Promise((r) => setTimeout(r, 15));
-const staleSessionClearedOnError = !postRemountRoot.querySelector('[data-autopilot-transcript]').textContent.includes('Second session transcript');
-
-console.log(JSON.stringify({{
-  starterYaml,
-  xssImgCount,
-  xssScriptCount,
-  hasLiteralXssText,
-  decisionCardFound,
-  notePreservedAfter409,
-  errorShownAfter409,
-  decideReq,
-  cpReq,
-  delReq,
-  launchProfileAfterDelete,
-  chatReq,
-  draftPreserved,
-  syncLoadingStuck,
-  syncHasRunDetail,
-  raceRunDetailId,
-  raceTranscriptHasSecond,
-  disabledDuringBusy,
-  enabledAfterBusyOnNewContainer,
-  staleRunClearedOnError,
-  staleSessionClearedOnError,
-  toneCompleted: ap.autopilotStatusTone('completed'),
-  toneAwaiting: ap.autopilotStatusTone('awaiting_decision'),
-  parsedGates: ap.parseGateList('kernel/assess, final_accept, kernel/assess'),
-}}));
+_AUTOPILOT = """
+const { app } = await import('./state.js');
+const ap = await import('./autopilot.js');
 """
-    proc = subprocess.run(
-        [NODE_BIN, "--input-type=module", "-e", script],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    assert proc.returncode == 0, f"Node test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-    res = json.loads([line for line in proc.stdout.splitlines() if line.strip()][-1])
-    assert profiles.parse_config_bytes(res["starterYaml"].encode(), ".yaml")["workflow"] == (
-        "training-optimization-loop"
-    )
-    assert res["xssImgCount"] == 0
-    assert res["xssScriptCount"] == 0
-    assert res["hasLiteralXssText"] is True
-    assert res["decisionCardFound"] is True
-    assert res["notePreservedAfter409"] is True
-    assert res["errorShownAfter409"] is True
-    assert res["decideReq"]["headers"]["X-Ergora-Request"] == "1"
-    assert res["decideReq"]["body"] == {
-        "action": "approve",
-        "decision_id": "dec123456789abcd",
-        "note": "Looks good",
-        "advance": False,
+
+
+@pytest.mark.parametrize(("status", "tone"), [("completed", "green"), ("awaiting_decision", "amber")])
+def test_autopilot_status_tone(status, tone):
+    run_console(_AUTOPILOT, f"assert.equal(ap.autopilotStatusTone({json.dumps(status)}), {json.dumps(tone)});")
+
+
+def test_autopilot_checkpoint_deduplication_preserves_order():
+    run_console(_AUTOPILOT, """
+    assert.deepEqual(ap.parseGateList('kernel/assess, final_accept, kernel/assess'), ['kernel/assess', 'final_accept']);
+    """)
+
+
+_DASHBOARD = """
+function makeRun(run_id, goal, secondLeaf) {
+  const leaves = [
+    { path: 'root/flow/map', short_path: 'flow/map', role: 'inspector', readonly_safe: true },
+    secondLeaf,
+  ];
+  const node_states = Object.fromEntries(leaves.map(leaf => [
+    leaf.path, { status: 'pending', attempts: 0, summary: null, verdict: null },
+  ]));
+  return {
+    run_id, project: 'demo', status: 'running', round: 1,
+    workflow: { id: 'training-opt', version: '1.0.0', preset: 'test-training-dag' },
+    config: {
+      default_gate: 'auto', auto_accept: false,
+      budget: { wall_seconds: 600, leaf_timeout_seconds: 120, max_rounds: 3 },
+    },
+    initial_context: { goal }, checkpoints: {}, leaves, node_states,
+    pending_decision: null, acceptance_report: null, execution_elapsed_seconds: 0, events: [],
+  };
+}
+
+const main = new FakeNode('main');
+body.append(main);
+const get = name => main.querySelector('[data-autopilot-' + name + ']');
+const click = name => get(name).dispatch('click');
+const apiRoot = '/api/autopilot/';
+const requestLog = path => requests.filter(req => req.url === apiRoot + path);
+const pending = new Map();
+const failures = new Map();
+
+function delay(path) {
+  pending.set(path, null);
+  return () => {
+    const resolve = pending.get(path);
+    assert.equal(typeof resolve, 'function', 'No in-flight request for ' + path);
+    pending.delete(path);
+    resolve();
+  };
+}
+
+async function mount({ runs, sessions = [], profiles = [], mutate }) {
+  serve(async request => {
+    const { method, url } = request;
+    if (!url.startsWith(apiRoot)) throw new Error('Unexpected endpoint ' + url);
+    const path = url.slice(apiRoot.length);
+    if (pending.has(path)) await new Promise(resolve => pending.set(path, resolve));
+    if (failures.has(path)) return failure(500, failures.get(path));
+    if (method !== 'GET') return mutate?.(method, path, request.body);
+    if (path === 'profiles') return ok({ schema_version: 1, profiles });
+    if (path === 'runs' || path.startsWith('runs?')) {
+      return ok({
+        schema_version: 1,
+        runs: runs.map(run => ({
+          run_id: run.run_id, project: run.project, workflow: run.workflow.preset,
+          status: run.status, round: run.round, pending_node: run.pending_decision?.short_node ?? null,
+        })),
+      });
     }
-    assert res["cpReq"]["headers"]["X-Ergora-Request"] == "1"
-    assert res["cpReq"]["body"]["node"] == "kernel/assess"
-    assert res["cpReq"]["body"]["mode"] == "human"
-    assert res["delReq"]["method"] == "DELETE"
-    assert res["delReq"]["headers"]["X-Ergora-Request"] == "1"
-    assert res["delReq"]["body"] is None
-    assert res["launchProfileAfterDelete"] == ""
-    assert res["chatReq"]["headers"]["X-Ergora-Request"] == "1"
-    assert res["chatReq"]["body"]["message"] == "需要我决策"
-    assert res["chatReq"]["body"]["session_id"] == "sup-demo1"
-    assert "project" not in res["chatReq"]["body"]
-    assert res["draftPreserved"] is True
-    assert res["syncLoadingStuck"] is False
-    assert res["syncHasRunDetail"] is True
-    assert res["raceRunDetailId"] == "fedcba9876543210"
-    assert res["raceTranscriptHasSecond"] is True
-    assert res["disabledDuringBusy"] is True
-    assert res["enabledAfterBusyOnNewContainer"] is True
-    assert res["staleRunClearedOnError"] is True
-    assert res["staleSessionClearedOnError"] is True
-    assert res["toneCompleted"] == "green"
-    assert res["toneAwaiting"] == "amber"
-    assert res["parsedGates"] == ["kernel/assess", "final_accept"]
-
-
-@pytest.mark.skipif(NODE_BIN is None, reason="node binary not available")
-def test_autopilot_frontend_admission_display_xss_and_legacy_fallback():
-    assert NODE_BIN is not None
-    console_uri = CONSOLE_DIR.resolve().as_uri()
-    script = f"""
-class ClassList {{
-  constructor(el) {{ this.el = el; }}
-  _parts() {{ return String(this.el.className || '').split(/\\s+/).filter(Boolean); }}
-  add(c) {{ const p = new Set(this._parts()); p.add(c); this.el.className = [...p].join(' '); }}
-  remove(c) {{ this.el.className = this._parts().filter((x) => x !== c).join(' '); }}
-  contains(c) {{ return this._parts().includes(c); }}
-}}
-
-class FakeNode {{
-  constructor(tag, text = null) {{
-    this.tagName = tag ? tag.toUpperCase() : '#text';
-    this.nodeType = tag ? 1 : 3;
-    this._text = text === null ? '' : String(text);
-    this.children = [];
-    this.parentElement = null;
-    this.attributes = {{}};
-    this.listeners = new Map();
-    this.value = '';
-    this.checked = false;
-    this.disabled = false;
-    this.hidden = false;
-    this.selected = false;
-    this.className = '';
-    this.classList = new ClassList(this);
-    this._connected = false;
-  }}
-  get isConnected() {{
-    let cur = this;
-    while (cur) {{
-      if (cur._connected) return true;
-      cur = cur.parentElement;
-    }}
-    return false;
-  }}
-  get textContent() {{
-    if (this.nodeType === 3) return this._text;
-    return this.children.map((c) => c.textContent).join('');
-  }}
-  set textContent(v) {{
-    if (this.nodeType === 3) {{ this._text = String(v); return; }}
-    this.children = [new FakeNode(null, String(v))];
-  }}
-  setAttribute(k, v) {{
-    this.attributes[k] = String(v);
-    if (k === 'class') this.className = String(v);
-  }}
-  getAttribute(k) {{
-    if (k === 'class') return this.className;
-    return this.attributes[k] ?? null;
-  }}
-  append(...items) {{
-    for (const item of items) {{
-      if (item === null || item === undefined) {{
-        throw new Error('DOM append received null or undefined');
-      }}
-      const child = item instanceof FakeNode ? item : new FakeNode(null, item);
-      child.parentElement = this;
-      this.children.push(child);
-    }}
-  }}
-  replaceChildren(...items) {{
-    for (const c of this.children) c.parentElement = null;
-    this.children = [];
-    this.append(...items);
-  }}
-  addEventListener(type, fn) {{
-    if (!this.listeners.has(type)) this.listeners.set(type, []);
-    this.listeners.get(type).push(fn);
-  }}
-  async dispatch(type, event = {{}}) {{
-    const fns = this.listeners.get(type) || [];
-    for (const fn of fns) {{
-      await fn({{ target: this, currentTarget: this, preventDefault: () => {{}}, ...event }});
-    }}
-  }}
-  _matches(sel) {{
-    if (this.nodeType !== 1) return false;
-    const attrEq = sel.match(/^\\[([^=\\]]+)="([^"]*)"\\]$/);
-    if (attrEq) return this.getAttribute(attrEq[1]) === attrEq[2];
-    const attrOnly = sel.match(/^\\[([^=\\]]+)\\]$/);
-    if (attrOnly) return this.getAttribute(attrOnly[1]) !== null;
-    if (sel.startsWith('#')) return this.getAttribute('id') === sel.slice(1);
-    return this.tagName === sel.toUpperCase();
-  }}
-  querySelectorAll(sel) {{
-    const out = [];
-    const walk = (n) => {{
-      for (const c of n.children) {{
-        if (c._matches(sel)) out.push(c);
-        if (c.nodeType === 1) walk(c);
-      }}
-    }};
-    walk(this);
-    return out;
-  }}
-  querySelector(sel) {{ return this.querySelectorAll(sel)[0] || null; }}
-}}
-
-const body = new FakeNode('body');
-body._connected = true;
-const noticeEl = new FakeNode('div');
-noticeEl.setAttribute('id', 'notice');
-body.append(noticeEl);
-
-globalThis.Node = FakeNode;
-globalThis.HTMLElement = FakeNode;
-globalThis.sessionStorage = {{ getItem: () => null, setItem: () => {{}} }};
-const _rawSetTimeout = globalThis.setTimeout;
-globalThis.setTimeout = (fn, ms, ...args) => {{
-  const handle = _rawSetTimeout(fn, ms, ...args);
-  if (Number(ms) >= 1000 && typeof handle?.unref === 'function') handle.unref();
-  return handle;
-}};
-globalThis.document = {{
-  body,
-  documentElement: {{ dataset: {{ theme: 'obsidian' }} }},
-  createElement: (tag) => new FakeNode(tag),
-  createTextNode: (text) => new FakeNode(null, text),
-  querySelector: (sel) => body.querySelector(sel),
-  querySelectorAll: (sel) => body.querySelectorAll(sel),
-}};
-
-const runWithAdmission = {{
-  run_id: '1111222233334444',
-  project: 'demo',
-  workflow: {{ id: 'training-opt', version: '1.0.0', preset: 'test-training-dag' }},
-  status: 'running',
-  round: 1,
-  config: {{
-    default_gate: 'auto',
-    auto_accept: false,
-    budget: {{ wall_seconds: 600, leaf_timeout_seconds: 120, max_rounds: 3 }},
-  }},
-  initial_context: {{ goal: 'Admission test' }},
-  checkpoints: {{}},
-  leaves: [
-    {{ path: 'root/flow/map', short_path: 'flow/map', role: 'inspector', readonly_safe: true }},
-    {{ path: 'root/apply/patch', short_path: 'apply/patch', role: 'editor', readonly_safe: false }},
-  ],
-  node_states: {{
-    'root/flow/map': {{ status: 'pending', attempts: 0, summary: null, verdict: null }},
-    'root/apply/patch': {{ status: 'pending', attempts: 0, summary: null, verdict: null }},
-  }},
-  pending_decision: null,
-  acceptance_report: null,
-  execution_elapsed_seconds: 0.0,
-  events: [],
-  admission: {{
-    mode: 'text-only',
-    context: {{
-      access: 'frozen-prompt',
-      task_text_provided: true,
-      task_file: null,
-      context_files: ['  path/a.py  ', 'path/<img src=x onerror=alert(1)>.md'],
-      evidence_files: [
-        {{
-          name: '  joint-score.json  ',
-          size: 571,
-          sha256: '4972feddba6743f6aa02021e859e051b280a1b580c9681c58ad1946fb6951f4a',
-        }},
-        {{
-          name: '<img src=x onerror=alert(9)>.txt',
-          size: 42,
-          sha256: 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789',
-        }},
-      ],
-    }},
-    routes: [
-      {{ path: 'flow/map', tool: 'codex', source: 'workflow-default', mode: 'text-only', model: 'gpt-6.2-sol', unknown_extra: 1 }},
-      {{ path: 'analysis/design', tool: 'antigravity-cli', source: 'project-binding', mode: 'text-only' }},
-    ],
-    diagnostics: [
-      {{
-        code: 'workspace_context_unavailable',
-        severity: 'info',
-        message: '  Workspace files are unavailable <script>alert(1)</script>  ',
-      }},
-      {{
-        code: 'whitespace_only_msg',
-        severity: 'info',
-        message: '   \\t\\n  ',
-      }},
-      {{
-        code: 'codex_ambient_provider_ignored',
-        severity: 'warning',
-        message: 'Ambient provider detected',
-        remediation: 'Pass routing.codex_config <img src=x onerror=alert(2)>',
-      }},
-      {{
-        code: 'route_blocked',
-        severity: 'error',
-        message: 'Hard error diagnostic',
-      }},
-    ],
-  }},
-}};
-
-const legacyRun = {{
-  ...structuredClone(runWithAdmission),
-  run_id: '5555666677778888',
-}};
-delete legacyRun.admission;
-
-const fetchedUrls = [];
-globalThis.fetch = async (url, options = {{}}) => {{
-  fetchedUrls.push((options.method || 'GET') + ' ' + url);
-  if (url === '/api/autopilot/profiles') {{
-    return {{ ok: true, status: 200, json: async () => ({{ schema_version: 1, profiles: [] }}) }};
-  }}
-  if (url === '/api/autopilot/runs' || url.startsWith('/api/autopilot/runs?')) {{
-    return {{
-      ok: true,
-      status: 200,
-      json: async () => ({{
-        schema_version: 1,
-        runs: [
-          {{ run_id: runWithAdmission.run_id, project: 'demo', workflow: 'test-training-dag', status: 'running', round: 1, pending_node: null }},
-          {{ run_id: legacyRun.run_id, project: 'demo', workflow: 'test-training-dag', status: 'running', round: 1, pending_node: null }},
-        ],
-      }}),
-    }};
-  }}
-  if (url === '/api/autopilot/runs/1111222233334444') {{
-    return {{ ok: true, status: 200, json: async () => structuredClone(runWithAdmission) }};
-  }}
-  if (url === '/api/autopilot/runs/5555666677778888') {{
-    return {{ ok: true, status: 200, json: async () => structuredClone(legacyRun) }};
-  }}
-  if (url === '/api/autopilot/sessions') {{
-    return {{ ok: true, status: 200, json: async () => ({{ schema_version: 1, sessions: [] }}) }};
-  }}
-  throw new Error('Unexpected fetch: ' + url);
-}};
-
-const {{ app }} = await import("{console_uri}/state.js");
-const ap = await import("{console_uri}/autopilot.js");
-
-// 1. Direct helper checks: null/malformed/degenerate/legacy inputs return null
-const nullCasesAllNull = [
-  ap.renderAdmissionSection(null),
-  ap.renderAdmissionSection(undefined),
-  ap.renderAdmissionSection({{}}),
-  ap.renderAdmissionSection({{ admission: null }}),
-  ap.renderAdmissionSection({{ admission: 'bad' }}),
-  ap.renderAdmissionSection({{ admission: [] }}),
-  ap.renderAdmissionSection({{ admission: {{}} }}),
-  ap.renderAdmissionSection({{ admission: {{ context: {{}} }} }}),
-  ap.renderAdmissionSection({{ admission: {{ mode: '   ', context: {{ access: '  ', evidence_files: [] }} }} }}),
-].every((item) => item === null);
-
-// Empty context_files, attached task_file, unknown access string, empty routes array, absent evidence_files
-const minimalCard = ap.renderAdmissionSection({{
-  admission: {{
-    mode: 'task-mcp',
-    context: {{ access: 'custom-access-mode', task_text_provided: false, task_file: 'docs/task.md', context_files: [] }},
-    routes: [],
-    diagnostics: [],
-  }},
-}});
-const minimalText = minimalCard ? minimalCard.textContent : '';
-const minimalHasEvidence = minimalCard?.querySelector('[data-autopilot-admission-evidence]') !== null;
-
-// 2. Full mounted view: renders admission for runWithAdmission, omits for legacyRun
-app.project = 'demo';
-app.bootstrap = {{ state_directory: '/tmp/admission-home', projects: [{{ id: 'demo' }}] }};
-const mainEl = new FakeNode('main');
-body.append(mainEl);
-mainEl.replaceChildren(...ap.autopilotView());
-await new Promise((r) => setTimeout(r, 25));
-
-const root = mainEl.querySelector('[data-autopilot-root]');
-const card = root.querySelector('[data-autopilot-admission]');
-const cardText = card ? card.textContent : '';
-const materialsText = card?.querySelector('[data-autopilot-admission-materials]')?.textContent || '';
-const evidenceText = card?.querySelector('[data-autopilot-admission-evidence]')?.textContent || '';
-const routeRows = card?.querySelector('tbody')?.querySelectorAll('tr').length ?? 0;
-const routesText = card?.querySelector('[data-autopilot-admission-routes]')?.textContent || '';
-const interactiveCount = card
-  ? card.querySelectorAll('button').length +
-    card.querySelectorAll('form').length +
-    card.querySelectorAll('input').length +
-    card.querySelectorAll('select').length
-  : -1;
-const warnItem = card?.querySelector('[data-autopilot-diagnostic="codex_ambient_provider_ignored"]');
-const errItem = card?.querySelector('[data-autopilot-diagnostic="route_blocked"]');
-const infoItem = card?.querySelector('[data-autopilot-diagnostic="workspace_context_unavailable"]');
-const wsDiagItem = card?.querySelector('[data-autopilot-diagnostic="whitespace_only_msg"]');
-const wsDiagHasMsgDiv = wsDiagItem?.children?.some((c) => c.className === 'autopilot-diagnostic-message') ?? false;
-const xssTagCount = card ? card.querySelectorAll('img').length + card.querySelectorAll('script').length : -1;
-
-// Switch to legacy run without admission -> admission card must disappear cleanly
-await root.querySelector('[data-autopilot-run-id="5555666677778888"]').dispatch('click');
-await new Promise((r) => setTimeout(r, 25));
-const legacyHasAdmission = root.querySelector('[data-autopilot-admission]') !== null;
-
-console.log(JSON.stringify({{
-  nullCasesAllNull,
-  minimalText,
-  minimalHasEvidence,
-  cardFound: card !== null,
-  cardText,
-  materialsText,
-  evidenceText,
-  routeRows,
-  routesText,
-  interactiveCount,
-  warnClass: warnItem?.className || '',
-  errClass: errItem?.className || '',
-  infoClass: infoItem?.className || '',
-  wsDiagHasMsgDiv,
-  xssTagCount,
-  legacyHasAdmission,
-  tones: {{
-    info: ap.admissionDiagnosticTone('info'),
-    warning: ap.admissionDiagnosticTone('warning'),
-    error: ap.admissionDiagnosticTone('error'),
-    unknown: ap.admissionDiagnosticTone('other'),
-  }},
-  fetchedUrls,
-}}));
+    if (path === 'sessions') {
+      return ok({ schema_version: 1, sessions: sessions.map(({ transcript, ...summary }) => summary) });
+    }
+    const detail = runs.find(run => path === 'runs/' + run.run_id)
+      ?? sessions.find(session => path === 'sessions/' + session.session_id);
+    if (detail) return ok(detail);
+  });
+  app.project = 'demo';
+  app.bootstrap = { state_directory: 'home', projects: [{ id: 'demo' }] };
+  function refresh() {
+    const view = mutate ? ap.autopilotView({ refresh }) : ap.autopilotView();
+    main.replaceChildren(...view);
+  }
+  refresh();
+  await settle();
+}
 """
-    proc = subprocess.run(
-        [NODE_BIN, "--input-type=module", "-e", script],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    assert proc.returncode == 0, f"Node admission test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-    res = json.loads([line for line in proc.stdout.splitlines() if line.strip()][-1])
-    assert res["nullCasesAllNull"] is True
-    assert "mode: task-mcp" in res["minimalText"]
-    assert "access: custom-access-mode" in res["minimalText"]
-    assert "task_text: no" in res["minimalText"]
-    assert "docs/task.md" in res["minimalText"]
-    assert "context_files: none" in res["minimalText"]
-    assert "No runnable leaf routes" in res["minimalText"]
-    assert res["minimalHasEvidence"] is False
-
-    assert res["cardFound"] is True
-    assert "mode: text-only" in res["cardText"]
-    assert "access: frozen-prompt" in res["cardText"]
-    assert "task_text: yes" in res["cardText"]
-    assert "task_file: none" in res["cardText"]
-    assert "context_files: 2" in res["materialsText"]
-    assert "context_files: path/a.py, path/<img src=x onerror=alert(1)>.md" in res["materialsText"]
-    # Evidence files render SEPARATELY from repo-relative context_files with byte size & short sha256
-    assert "joint-score.json" not in res["materialsText"]
-    assert "evidence_files: 2" in res["evidenceText"]
-    assert "joint-score.json (571 B, sha256=4972feddba67)" in res["evidenceText"]
-    assert "<img src=x onerror=alert(9)>.txt (42 B, sha256=abcdef012345)" in res["evidenceText"]
-    assert "<script>alert(1)</script>" in res["cardText"]
-    assert "Pass routing.codex_config <img src=x onerror=alert(2)>" in res["cardText"]
-    assert res["wsDiagHasMsgDiv"] is False
-
-    # Routes table reflects strictly run.admission.routes (does NOT invent writable apply/patch leaf!)
-    assert res["routeRows"] == 2
-    assert "flow/map" in res["routesText"]
-    assert "codex / gpt-6.2-sol" in res["routesText"]
-    assert "antigravity-cli" in res["routesText"]
-    assert "apply/patch" not in res["routesText"]
-
-    # Strictly read-only, zero XSS elements, proper severity tones
-    assert res["interactiveCount"] == 0
-    assert res["xssTagCount"] == 0
-    assert "tone-amber" in res["warnClass"]
-    assert "tone-red" in res["errClass"]
-    assert "tone-gray" in res["infoClass"]
-    assert res["legacyHasAdmission"] is False
-    assert res["tones"] == {"info": "gray", "warning": "amber", "error": "red", "unknown": "gray"}
-    assert all(req.startswith("GET ") for req in res["fetchedUrls"])
 
 
-@pytest.mark.skipif(NODE_BIN is None, reason="Node.js is required to exercise console admission and blocker rendering")
-def test_console_renders_coverage_excerpts_flowmap_trust_and_advisory_blockers():
-    """Verify read-only rendering of coverage, source_excerpts, flow_map_requirements, evidence_trust, and advisory blockers."""
-    assert NODE_BIN is not None
-    console_uri = CONSOLE_DIR.resolve().as_uri()
-    script = f"""
-class FakeNode {{
-  constructor(tag, text = '') {{
-    this.tagName = tag.toUpperCase();
-    this.className = '';
-    this.attrs = new Map();
-    this.children = [];
-    this._text = text;
-    this.style = {{}};
-  }}
-  setAttribute(k, v) {{ this.attrs.set(k, String(v)); }}
-  getAttribute(k) {{ return this.attrs.get(k) ?? null; }}
-  addEventListener() {{}}
-  append(...items) {{
-    for (const item of items) {{
-      if (item == null) continue;
-      if (typeof item === 'string') this.children.push(new FakeNode('#text', item));
-      else this.children.push(item);
-    }}
-  }}
-  replaceChildren(...items) {{ this.children = []; this.append(...items); }}
-  get textContent() {{
-    return this.tagName === '#TEXT' ? this._text : this.children.map((c) => c.textContent).join('');
-  }}
-  set textContent(v) {{ this._text = String(v ?? ''); this.children = []; }}
-  querySelectorAll(sel) {{
-    const out = [];
-    const visit = (node) => {{
-      if (node.tagName === '#TEXT') return;
-      if (sel.startsWith('[') && sel.endsWith(']')) {{
-        const inner = sel.slice(1, -1);
-        const eq = inner.indexOf('=');
-        const attr = eq >= 0 ? inner.slice(0, eq) : inner;
-        const val = eq >= 0 ? inner.slice(eq + 1).replace(/^"|"$/g, '') : null;
-        if (node.attrs.has(attr) && (val === null || node.attrs.get(attr) === val)) out.push(node);
-      }} else if (node.tagName.toLowerCase() === sel.toLowerCase()) {{
-        out.push(node);
-      }}
-      for (const child of node.children) visit(child);
-    }};
-    for (const child of this.children) visit(child);
-    return out;
-  }}
-  querySelector(sel) {{ return this.querySelectorAll(sel)[0] ?? null; }}
-}}
-globalThis.Node = FakeNode;
-globalThis.document = {{
-  createElement: (tag) => new FakeNode(tag),
-  createTextNode: (text) => new FakeNode('#text', text),
-}};
-globalThis.sessionStorage = {{ getItem: () => null, setItem: () => {{}}, removeItem: () => {{}} }};
-globalThis.localStorage = {{ getItem: () => null, setItem: () => {{}}, removeItem: () => {{}} }};
-const ap = await import("{console_uri}/autopilot.js");
+_CHECKPOINT_RUN = """
+const current = makeRun('abcdef0123456789', 'Inspect <script>alert(1)</script>', {
+  path: 'root/kernel/assess', short_path: 'kernel/assess', role: 'reviewer', readonly_safe: true,
+});
+current.profile_name = 'opt';
+current.status = 'awaiting_decision';
+current.config.budget.checkpoint_ttl_seconds = 60;
+current.checkpoints = {
+  'root/flow/map': { mode: 'human', when: 'before' },
+  final_accept: { mode: 'human', when: 'after' },
+};
+current.node_states['root/flow/map'].summary = '<img src=x onerror=alert(1)>';
+current.pending_decision = {
+  decision_id: 'dec123456789abcd', kind: 'node_checkpoint', node: 'root/flow/map', short_node: 'flow/map',
+  phase: 'before', round: 1, role: 'inspector', summary: 'Gate summary <img src=x onerror=alert(2)>',
+  options: ['approve', 'revise', 'abort'],
+};
+current.execution_elapsed_seconds = 4.5;
+current.events = [{ timestamp: '2026-01-01T00:00:00Z', event: 'checkpoint_paused', details: { node: 'root/flow/map' } }];
+const second = {
+  ...structuredClone(current), run_id: 'fedcba9876543210', status: 'running', pending_decision: null,
+  initial_context: { goal: 'Second concurrent run' },
+};
+const session = {
+  session_id: 'sup-demo1', project: 'demo', profile_name: 'opt', active_run_id: 'abcdef0123456789',
+  transcript: [
+    { timestamp: '2026-01-01T00:00:01Z', role: 'supervisor', intent: 'status', text: 'Reply <script>bad()</script>' },
+  ],
+};
+const otherSession = {
+  session_id: 'sup-demo2', project: 'demo', profile_name: null, active_run_id: null,
+  transcript: [
+    { timestamp: '2026-01-01T00:00:02Z', role: 'supervisor', intent: 'help', text: 'Second session transcript' },
+  ],
+};
+const profiles = [{
+  name: 'opt', project: 'demo', workflow: 'test-training-dag', mode: 'text-only',
+  default_gate: 'auto', human_checkpoints: ['flow/map'],
+}];
 
-const w7Run = {{
-  run_id: 'w7w7w7w7w7w7',
+const decide = 'runs/abcdef0123456789/decide';
+const checkpoint = 'runs/abcdef0123456789/checkpoint';
+let conflict = true;
+function mutate(method, path, payload) {
+  if (method === 'DELETE' && path === 'profiles/opt') {
+    profiles.length = 0;
+    return ok({ deleted: true, name: 'opt' });
+  }
+  if (method !== 'POST') return;
+  if (path === decide) {
+    if (conflict) {
+      conflict = false;
+      return failure(409, 'Transient 409 conflict');
+    }
+    current.status = 'running';
+    current.pending_decision = null;
+    return ok(current);
+  }
+  if (path === checkpoint) {
+    current.checkpoints['root/kernel/assess'] = { mode: payload.mode, when: payload.when || 'before' };
+    return ok(current);
+  }
+  if (path === 'chat') {
+    const reply = 'OK <img src=x onerror=alert(3)>';
+    session.transcript.push({ role: 'user', text: payload.message }, { role: 'supervisor', intent: 'status', text: reply });
+    return ok({
+      session_id: payload.session_id || 'sup-demo1', intent: 'status', reply, run_id: 'abcdef0123456789',
+      profile_name: 'opt', suggested_actions: ['status'], transcript: session.transcript,
+    });
+  }
+}
+await mount({ runs: [current, second], sessions: [session, otherSession], profiles, mutate });
+await get('root').querySelector('[data-launch-mode="inline"]').dispatch('click');
+"""
+
+
+def _run_checkpoint_console(*scripts: str):
+    return run_console(_AUTOPILOT, _DASHBOARD, _CHECKPOINT_RUN, *scripts)
+
+
+def test_autopilot_inline_starter_selects_optimization_loop():
+    starter = _run_checkpoint_console("console.log(JSON.stringify(get('config-text').value));")
+    assert profiles.parse_config_bytes(json.loads(starter).encode(), ".yaml")["workflow"] == "training-optimization-loop"
+
+
+def test_autopilot_decision_card_and_transcript_render_untrusted_text():
+    _run_checkpoint_console("""
+    const root = get('root');
+    assert.ok(get('decision-card'));
+    assert.equal(root.querySelectorAll('img,script').length, 0);
+    assert.ok(root.textContent.includes('<img src=x onerror=alert(2)>'));
+    assert.ok(root.textContent.includes('<script>bad()</script>'));
+    """)
+
+
+_DECISION_ACTIONS = """
+async function submitNote() {
+  await edit(get('decision-note'), 'Looks good', 'input');
+  await click('decide="approve"');
+  // Watch for an automatic second submission after the conflict.
+  await new Promise(resolve => setTimeout(resolve, 20));
+}
+async function retryApproval() {
+  await submitNote();
+  await click('decide="approve"');
+}
+async function toggleCheckpoint() {
+  await retryApproval();
+  await click('leaf-toggle="kernel/assess"');
+}
+async function deleteLastProfile() {
+  await toggleCheckpoint();
+  await click('delete-profile="opt"');
+  await get('root').querySelector('[data-launch-mode="profile"]').dispatch('click');
+}
+"""
+
+
+def test_autopilot_decision_conflict_preserves_note_for_explicit_retry():
+    _run_checkpoint_console(_DECISION_ACTIONS, """
+    await submitNote();
+    assert.equal(requestLog(decide).length, 1);
+    assert.equal(get('decision-note').value, 'Looks good');
+    assert.ok(get('error').textContent.includes('Transient 409 conflict'));
+    await click('decide="approve"');
+    assert.equal(requestLog(decide).length, 2);
+    const retry = requestLog(decide).at(-1);
+    assert.equal(retry.headers['X-Ergora-Request'], '1');
+    assert.deepEqual(retry.body, {
+      action: 'approve', decision_id: 'dec123456789abcd', note: 'Looks good', advance: false,
+    });
+    assert.equal(get('decision-card'), null);
+    """)
+
+
+def test_autopilot_toggles_checkpoint_on_running_leaf_after_approval():
+    _run_checkpoint_console(_DECISION_ACTIONS, """
+    await toggleCheckpoint();
+    const request = requestLog(checkpoint)[0];
+    assert.equal(request.headers['X-Ergora-Request'], '1');
+    assert.equal(request.body.node, 'kernel/assess');
+    assert.equal(request.body.mode, 'human');
+    """)
+
+
+def test_autopilot_bodyless_delete_clears_last_launch_profile():
+    _run_checkpoint_console(_DECISION_ACTIONS, """
+    await deleteLastProfile();
+    const request = requestLog('profiles/opt')[0];
+    assert.equal(request.method, 'DELETE');
+    assert.equal(request.headers['X-Ergora-Request'], '1');
+    assert.equal(request.body, null);
+    assert.equal(get('launch-profile').value, '');
+    """)
+
+
+_CHAT_ACTIONS = """
+async function submitChat(message) {
+  const release = delay('chat');
+  await edit(get('chat-input'), message, 'input');
+  await get('chat-form').dispatch('submit');
+  return release;
+}
+
+async function sendWithFollowUp() {
+  await deleteLastProfile();
+  const release = await submitChat('需要我决策');
+  await edit(get('chat-input'), 'follow-up draft', 'input');
+  release();
+  await settle();
+}
+
+async function syncAfterChat() {
+  await sendWithFollowUp();
+  await click('sync');
+}
+
+const selectSecondRun = () => click('run-id="fedcba9876543210"');
+const selectSecondSession = () => edit(get('session-select'), 'sup-demo2');
+async function raceSelections() {
+  await syncAfterChat();
+  const releaseRun = delay('runs/fedcba9876543210');
+  const releaseSession = delay('sessions/sup-demo2');
+  const selections = [selectSecondRun(), selectSecondSession()];
+  await settle();
+  releaseSession();
+  releaseRun();
+  await Promise.all(selections);
+  await settle();
+}
+
+async function remountDuringChat() {
+  await raceSelections();
+  const release = await submitChat('status');
+  const original = get('root');
+  await click('sync');
+  assert.equal(original.isConnected, false);
+  return release;
+}
+"""
+
+
+def _run_chat_console(script: str):
+    _run_checkpoint_console(_DECISION_ACTIONS, _CHAT_ACTIONS, script)
+
+
+def test_existing_session_chat_keeps_follow_up_draft_during_submission():
+    _run_chat_console("""
+    await sendWithFollowUp();
+    const request = requestLog('chat')[0];
+    assert.equal(request.headers['X-Ergora-Request'], '1');
+    assert.equal(request.body.message, '需要我决策');
+    assert.equal(request.body.session_id, 'sup-demo1');
+    assert.ok(!('project' in request.body));
+    assert.equal(get('chat-input').value, 'follow-up draft');
+    assert.equal(get('root').querySelectorAll('img,script').length, 0);
+    assert.ok(get('transcript').textContent.includes('OK <img src=x onerror=alert(3)>'));
+    """)
+
+
+def test_autopilot_sync_remount_completes_loading():
+    _run_chat_console("""
+    const original = get('root');
+    await syncAfterChat();
+    assert.equal(original.isConnected, false);
+    assert.equal(get('loading'), null);
+    assert.ok(get('run-detail'));
+    """)
+
+
+def test_concurrent_run_and_session_selection_keeps_both_responses():
+    _run_chat_console("""
+    await raceSelections();
+    assert.equal(get('run-detail').getAttribute('data-autopilot-run-detail'), 'fedcba9876543210');
+    assert.ok(get('transcript').textContent.includes('Second session transcript'));
+    """)
+
+
+def test_chat_send_reenables_on_new_container_when_pending_submission_settles():
+    _run_chat_console("""
+    const release = await remountDuringChat();
+    const remounted = get('root');
+    assert.equal(get('chat-send').disabled, true);
+    release();
+    await settle();
+    assert.ok(get('root') === remounted);
+    assert.equal(get('chat-send').disabled, false);
+    """)
+
+
+def test_failed_selections_clear_previously_loaded_run_and_session_after_remount():
+    _run_chat_console("""
+    const release = await remountDuringChat();
+    release();
+    await settle();
+    assert.equal(get('run-detail').getAttribute('data-autopilot-run-detail'), 'fedcba9876543210');
+    assert.ok(get('transcript').textContent.includes('Second session transcript'));
+
+    failures.set('runs/fedcba9876543210', 'Simulated run fetch failure');
+    failures.set('sessions/sup-demo2', 'Simulated session fetch failure');
+    await selectSecondRun();
+    assert.ok(get('error').textContent.includes('Simulated run fetch failure'));
+    assert.equal(get('run-detail'), null);
+    await selectSecondSession();
+    assert.ok(get('error').textContent.includes('Simulated session fetch failure'));
+    assert.ok(!get('transcript').textContent.includes('Second session transcript'));
+    """)
+
+
+@pytest.mark.parametrize("run", [
+    pytest.param(None, id="null"),
+    pytest.param(..., id="undefined"),
+    pytest.param({}, id="absent"),
+    pytest.param({"admission": None}, id="null-admission"),
+    pytest.param({"admission": "bad"}, id="string"),
+    pytest.param({"admission": []}, id="array"),
+    pytest.param({"admission": {}}, id="empty"),
+    pytest.param({"admission": {"context": {}}}, id="empty-context"),
+    pytest.param({"admission": {"mode": "   ", "context": {"access": "  ", "evidence_files": []}}}, id="blank"),
+])
+def test_autopilot_omits_missing_or_malformed_admission(run):
+    payload = "undefined" if run is ... else json.dumps(run)
+    run_console(_AUTOPILOT, f"assert.equal(ap.renderAdmissionSection({payload}), null);")
+
+
+def test_autopilot_minimal_admission_shows_task_file_and_custom_access_without_evidence():
+    run_console(_AUTOPILOT, """
+    const card = ap.renderAdmissionSection({
+      admission: {
+        mode: 'task-mcp',
+        context: { access: 'custom-access-mode', task_text_provided: false, task_file: 'docs/task.md', context_files: [] },
+        routes: [], diagnostics: [],
+      },
+    });
+    for (const text of [
+      'mode: task-mcp', 'access: custom-access-mode', 'task_text: no', 'docs/task.md',
+      'context_files: none', 'No runnable leaf routes',
+    ]) assert.ok(card.textContent.includes(text), text);
+    assert.equal(card.querySelector('[data-autopilot-admission-evidence]'), null);
+    """)
+
+
+_ADMISSION_RUN = r"""
+const run = makeRun('1111222233334444', 'Admission test', {
+  path: 'root/apply/patch', short_path: 'apply/patch', role: 'editor', readonly_safe: false,
+});
+run.admission = {
+  mode: 'text-only',
+  context: {
+    access: 'frozen-prompt', task_text_provided: true, task_file: null,
+    context_files: ['  path/a.py  ', 'path/<img src=x onerror=alert(1)>.md'],
+    evidence_files: [
+      {
+        name: '  joint-score.json  ', size: 571,
+        sha256: '4972feddba6743f6aa02021e859e051b280a1b580c9681c58ad1946fb6951f4a',
+      },
+      {
+        name: '<img src=x onerror=alert(9)>.txt', size: 42,
+        sha256: 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789',
+      },
+    ],
+  },
+  routes: [
+    { path: 'flow/map', tool: 'codex', source: 'workflow-default', mode: 'text-only', model: 'gpt-6.2-sol', unknown_extra: 1 },
+    { path: 'analysis/design', tool: 'antigravity-cli', source: 'project-binding', mode: 'text-only' },
+  ],
+  diagnostics: [
+    {
+      code: 'workspace_context_unavailable', severity: 'info',
+      message: '  Workspace files are unavailable <script>alert(1)</script>  ',
+    },
+    { code: 'whitespace_only_msg', severity: 'info', message: '   \t\n  ' },
+    {
+      code: 'codex_ambient_provider_ignored', severity: 'warning', message: 'Ambient provider detected',
+      remediation: 'Pass routing.codex_config <img src=x onerror=alert(2)>',
+    },
+    { code: 'route_blocked', severity: 'error', message: 'Hard error diagnostic' },
+  ],
+};
+const withoutAdmission = { ...structuredClone(run), run_id: '5555666677778888' };
+delete withoutAdmission.admission;
+await mount({ runs: [run, withoutAdmission] });
+const card = get('admission');
+"""
+
+
+def test_autopilot_admission_keeps_evidence_size_and_digest_separate_from_context_paths():
+    run_console(_AUTOPILOT, _DASHBOARD, _ADMISSION_RUN, """
+    for (const text of ['mode: text-only', 'access: frozen-prompt', 'task_text: yes', 'task_file: none']) {
+      assert.ok(card.textContent.includes(text), text);
+    }
+    const materials = card.querySelector('[data-autopilot-admission-materials]').textContent;
+    assert.ok(materials.includes('context_files: 2'));
+    assert.ok(materials.includes('context_files: path/a.py, path/<img src=x onerror=alert(1)>.md'));
+    assert.ok(!materials.includes('joint-score.json'));
+    const evidence = card.querySelector('[data-autopilot-admission-evidence]').textContent;
+    assert.ok(evidence.includes('evidence_files: 2'));
+    assert.ok(evidence.includes('joint-score.json (571 B, sha256=4972feddba67)'));
+    assert.ok(evidence.includes('<img src=x onerror=alert(9)>.txt (42 B, sha256=abcdef012345)'));
+    """)
+
+
+def test_autopilot_admission_routes_exclude_unadmitted_writable_leaf():
+    run_console(_AUTOPILOT, _DASHBOARD, _ADMISSION_RUN, """
+    const routes = card.querySelector('[data-autopilot-admission-routes]');
+    assert.equal(routes.querySelector('tbody').querySelectorAll('tr').length, 2);
+    assert.ok(routes.textContent.includes('flow/map'));
+    assert.ok(routes.textContent.includes('codex / gpt-6.2-sol'));
+    assert.ok(routes.textContent.includes('antigravity-cli'));
+    assert.ok(!routes.textContent.includes('apply/patch'));
+    """)
+
+
+@pytest.mark.parametrize(("severity", "tone"), [
+    ("info", "gray"), ("warning", "amber"), ("error", "red"), ("other", "gray"),
+])
+def test_autopilot_admission_diagnostic_tone(severity, tone):
+    run_console(_AUTOPILOT, f"assert.equal(ap.admissionDiagnosticTone({json.dumps(severity)}), {json.dumps(tone)});")
+
+
+def test_autopilot_admission_diagnostics_render_severity_and_literal_nonblank_text():
+    run_console(_AUTOPILOT, _DASHBOARD, _ADMISSION_RUN, """
+    const diagnostic = code => card.querySelector('[data-autopilot-diagnostic="' + code + '"]');
+    assert.ok(diagnostic('codex_ambient_provider_ignored').classList.contains('tone-amber'));
+    assert.ok(diagnostic('route_blocked').classList.contains('tone-red'));
+    assert.ok(diagnostic('workspace_context_unavailable').classList.contains('tone-gray'));
+    assert.equal(diagnostic('whitespace_only_msg').querySelector('.autopilot-diagnostic-message'), null);
+    assert.ok(card.textContent.includes('<script>alert(1)</script>'));
+    assert.ok(card.textContent.includes('Pass routing.codex_config <img src=x onerror=alert(2)>'));
+    """)
+
+
+def test_autopilot_admission_stays_read_only_then_disappears_on_run_switch():
+    run_console(_AUTOPILOT, _DASHBOARD, _ADMISSION_RUN, """
+    assert.ok(card);
+    assert.equal(card.querySelectorAll('button,form,input,select,img,script').length, 0);
+    await click('run-id="5555666677778888"');
+    assert.equal(get('run-detail').getAttribute('data-autopilot-run-detail'), '5555666677778888');
+    assert.equal(get('admission'), null);
+    assert.ok(requests.every(request => request.method === 'GET'));
+    """)
+
+
+_REVIEW_RUN = """
+const run = {
+  run_id: '9999000011112222',
   status: 'awaiting_acceptance',
   round: 1,
-  admission: {{
+  admission: {
     mode: 'text-only',
-    context: {{
+    context: {
       access: 'frozen-prompt',
       task_text_provided: true,
       context_files: [],
       source_excerpts: [
-        {{
+        {
           path: 'src/<img src=x onerror=alert(1)>.py',
           start_line: 10,
           end_line: 25,
           source_commit: 'abcdef0123456789abcdef0123456789abcdef01',
           file_sha256: '1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef',
-        }},
+        },
       ],
-    }},
-    coverage: {{
+    },
+    coverage: {
       coverage_status: "review-leaves",
       recommended_preset: null,
-    }},
+    },
     flow_map_requirements: [
-      {{
+      {
         leaf: 'root/analysis/profile',
         short_leaf: 'analysis/profile',
         port: 'flow',
         producer: 'root/flow/map',
         compatible: false,
         reason: 'missing-original-identities',
-      }},
+      },
     ],
-    evidence_trust: {{
+    evidence_trust: {
       review_stage: 'measured-adoption',
       evidence_trust_level: 'operator_attestation',
       measured_adoption_eligible: false,
       measured_adoption_status: 'unavailable_requires_trusted_readback',
-    }},
+    },
     routes: [],
     diagnostics: [],
-  }},
+  },
   advisory_blocker_handoffs: [
-    {{
+    {
       id: 'blk001',
       producer_leaf: 'root/probe/inventory',
       attempt: 1,
@@ -1736,71 +1289,48 @@ const w7Run = {{
       evidence_ref: 'trace.json#L8',
       authority_effect: 'none',
       source: 'current_round',
-    }},
+    },
   ],
-  pending_decision: {{
+  pending_decision: {
     decision_id: '12345678abcdef00',
     kind: 'final_acceptance',
     short_node: 'final_accept',
     phase: 'after',
     options: ['revise', 'stop'],
-  }},
-  acceptance_report: {{
+  },
+  acceptance_report: {
     all_reviews_approved: true,
     measured_adoption_eligible: false,
     measured_adoption_status: 'unavailable_requires_trusted_readback',
     evidence_trust_level: 'operator_attestation',
     leaf_results: [],
-  }},
-}};
-
-const admCard = ap.renderAdmissionSection(w7Run);
-const blkCard = ap.renderAdvisoryBlockersSection(w7Run);
-const legacyBlkNull = ap.renderAdvisoryBlockersSection({{ run_id: 'legacy' }}) === null;
-const emptyBlkNull = ap.renderAdvisoryBlockersSection({{ advisory_blocker_handoffs: [] }}) === null;
-
-console.log(JSON.stringify({{
-  admText: admCard ? admCard.textContent : '',
-  hasCoverage: admCard?.querySelector('[data-autopilot-admission-coverage]') !== null,
-  hasExcerpts: admCard?.querySelector('[data-autopilot-admission-source-excerpts]') !== null,
-  hasFlowMap: admCard?.querySelector('[data-autopilot-admission-flow-map]') !== null,
-  hasTrust: admCard?.querySelector('[data-autopilot-admission-evidence-trust]') !== null,
-  admInteractive: admCard ? admCard.querySelectorAll('button').length + admCard.querySelectorAll('input').length : -1,
-  admXss: admCard ? admCard.querySelectorAll('img').length + admCard.querySelectorAll('script').length : -1,
-  blkText: blkCard ? blkCard.textContent : '',
-  blkInteractive: blkCard ? blkCard.querySelectorAll('button').length + blkCard.querySelectorAll('input').length : -1,
-  blkXss: blkCard ? blkCard.querySelectorAll('img').length + blkCard.querySelectorAll('script').length : -1,
-  legacyBlkNull,
-  emptyBlkNull,
-}}));
+  },
+};
 """
-    proc = subprocess.run(
-        [NODE_BIN, "--input-type=module", "-e", script],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    assert proc.returncode == 0, f"Console rendering test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-    res = json.loads([line for line in proc.stdout.splitlines() if line.strip()][-1])
-    assert res["hasCoverage"] is True
-    assert res["hasExcerpts"] is True
-    assert res["hasFlowMap"] is True
-    assert res["hasTrust"] is True
-    assert "L10-L25" in res["admText"]
-    assert "review-leaves" in res["admText"]
-    assert "missing-original-identities" in res["admText"]
-    assert "operator_attestation" in res["admText"]
-    assert "unavailable_requires_trusted_readback" in res["admText"]
-    assert res["admInteractive"] == 0
-    assert res["admXss"] == 0
-    assert "AllReduce stalls <script>alert(9)</script>" in res["blkText"]
-    assert "authority_effect: none" in res["blkText"]
-    assert res["blkInteractive"] == 0
-    assert res["blkXss"] == 0
-    assert res["legacyBlkNull"] is True
-    assert res["emptyBlkNull"] is True
+
+
+def test_console_admission_displays_coverage_excerpts_flow_map_and_evidence_trust():
+    run_console(_AUTOPILOT, _REVIEW_RUN, """
+    const card = ap.renderAdmissionSection(run);
+    const section = name => card.querySelector('[data-autopilot-admission-' + name + ']').textContent;
+    assert.ok(section('coverage').includes('review-leaves'));
+    assert.ok(section('source-excerpts').includes('L10-L25'));
+    assert.ok(section('flow-map').includes('missing-original-identities'));
+    assert.ok(section('evidence-trust').includes('operator_attestation'));
+    assert.ok(section('evidence-trust').includes('unavailable_requires_trusted_readback'));
+    assert.equal(card.querySelectorAll('button,input,img,script').length, 0);
+    """)
+
+
+def test_console_displays_advisory_blocker_as_read_only_literal_text_without_authority():
+    run_console(_AUTOPILOT, _REVIEW_RUN, """
+    const card = ap.renderAdvisoryBlockersSection(run);
+    assert.ok(card.textContent.includes('AllReduce stalls <script>alert(9)</script>'));
+    assert.ok(card.textContent.includes('authority_effect: none'));
+    assert.equal(card.querySelectorAll('button,input,img,script').length, 0);
+    assert.equal(ap.renderAdvisoryBlockersSection({ run_id: 'legacy' }), null);
+    assert.equal(ap.renderAdvisoryBlockersSection({ advisory_blocker_handoffs: [] }), null);
+    """)
 
 
 def test_cli_and_http_bind_the_same_present_start_overrides(autopilot_console, monkeypatch):

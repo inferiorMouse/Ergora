@@ -12,12 +12,12 @@ from pathlib import Path
 
 import pytest
 from fixtures.review_support import make_packet_source, make_restricted_composition_prepared
+from fixtures.workflow_support import sha
 
 from ergora.agents import graph_execution
 from ergora.configuration import projects
 from ergora.definitions import workflows
 from ergora.development.review import packets
-from ergora.evidence import agent_sources
 from ergora.improvement import kernel
 from ergora.interfaces import cli
 from ergora.runtime import processes
@@ -200,7 +200,7 @@ def test_public_workflow_tool_lifecycle(workflow_tool, tmp_path, monkeypatch, ca
     expected_status = tool.terminal_status if evidence else ("not_dispatched" if phase == "attempt-stop" else "attempted")
     assert attempt["status"] == expected_status
     if evidence:
-        assert attempt["result_sha256"] == agent_sources.sha(receipt["outputs"]["evidence"])
+        assert attempt["result_sha256"] == sha(receipt["outputs"]["evidence"])
         if phase == "mismatching":
             attempt["result_sha256"] = "0" * 64
             path.write_text(json.dumps(receipt), encoding="utf-8")
