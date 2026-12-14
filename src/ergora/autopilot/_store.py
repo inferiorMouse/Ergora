@@ -76,7 +76,7 @@ _OWNER_RUN_VIEW = "autopilot-owner-run-view"
 MAX_SPILLED_EVIDENCE_BYTES = 16 * 1024 * 1024
 MAX_SPILLED_EVIDENCE_FILES = 64
 MAX_SPILLED_UPSTREAM_BYTES = 16 * 1024 * 1024
-MAX_EXTERNAL_ARTIFACTS = 32
+MAX_EXTERNAL_ARTIFACTS = task_mcp.MAX_EXTERNAL_ARTIFACTS
 _UPSTREAM_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 
@@ -1390,6 +1390,12 @@ def verify_workspace_artifact_grants(
         if verify:
             LocalReadOnlyArtifactStore().verify(handle, grant_root=ws_root, block_table_dir=tables, verify_all_blocks=True)
         resources[uri] = {"handle": handle, "grant_root": str(ws_root), "block_table_dir": str(tables)}
+        receipt = _workspace._verify_and_extract_embedded_receipt(ws_root, handle["locator"], item["sha256"], size)
+        for member in _workspace.evidence_handles(ws_root, receipt, verify=verify).values():
+            total_bytes += member["size_bytes"]
+            if total_bytes > MAX_SPILLED_UPSTREAM_BYTES:
+                raise ValueError("Workspace artifacts exceed maximum total byte limit")
+            resources["workspace/" + member["locator"]] = {**resources[uri], "handle": member}
     return resources
 
 
@@ -2068,9 +2074,9 @@ def leaf_read_grants(
         if extra:
             if external.keys() & extra.keys():
                 raise ValueError("Spilled artifact URI collides with existing external artifact")
-            if len(external) + len(extra) > MAX_EXTERNAL_ARTIFACTS:
-                raise ValueError(f"Combined external artifacts exceed {MAX_EXTERNAL_ARTIFACTS} handle limit")
             external.update(extra)
+    if task_mcp.remaining_external_slots(external) < 0:
+        raise ValueError("Combined external artifacts exceed handle limit")
     view = (
         None
         if projection.strip_repo_view

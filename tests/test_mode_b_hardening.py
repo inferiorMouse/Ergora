@@ -348,7 +348,8 @@ def test_capture_index_and_post_acceptance_failure(campaign, tmp_path, monkeypat
     lines = (directory / "artifacts/workspace" / artifact["handle"]["locator"]).read_text().splitlines()
     assert "## Section Index" in lines[:10] and "Cumulative Diff" not in "\n".join(lines)
     ranges = re.findall(r"^- L(\d+)-L(\d+) (.+)$", "\n".join(lines), re.M)
-    assert len(ranges) == 6
+    assert len(ranges) == 7
+    assert "sample.log" in "\n".join(lines)
     last = 0
     for first, end, label in ranges:
         assert int(first) == last + 1

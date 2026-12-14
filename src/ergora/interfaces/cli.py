@@ -903,6 +903,21 @@ def _register_gpu_pool_parser(commands) -> None:
             operation.add_argument("--proof", required=True)
 
 
+def _register_aggregate_evidence(commands) -> None:
+    operation = commands.add_parser("aggregate-evidence", help="Summarize a read-only telemetry and log archive")
+    operation.add_argument("--archive-dir", required=True, type=Path)
+    operation.add_argument("--out-dir", required=True, type=Path)
+    operation.add_argument("--max-log-tail-bytes", type=int, default=16384)
+    operation.add_argument("--top-k", type=int, default=5)
+
+
+def _handle_aggregate_evidence(args) -> int:
+    from ergora.operations.evidence import aggregate_evidence
+
+    return _emit(aggregate_evidence(args.archive_dir, args.out_dir, top_k=args.top_k,
+                                    max_log_tail_bytes=args.max_log_tail_bytes))
+
+
 def _command_group(commands, name, help_text, registrars) -> None:
     group = commands.add_parser(name, help=help_text)
     actions = group.add_subparsers(dest="command", required=True, metavar="COMMAND")
@@ -928,7 +943,7 @@ def parser() -> argparse.ArgumentParser:
     ))
     _command_group(commands, "ops", "Manage services, state, and resources", (
         _register_state_parser, _register_services_parser, _register_gpu_pool_parser,
-        cluster_cli.register_cluster_parser,
+        cluster_cli.register_cluster_parser, _register_aggregate_evidence,
     ))
     ui_cli.register_doctor_parser(commands)
     return result
@@ -1739,6 +1754,7 @@ def _handle_research(args) -> int:
 
 
 _COMMAND_HANDLERS = {
+    "aggregate-evidence": _handle_aggregate_evidence,
     "autopilot": autopilot_cli.handle_autopilot,
     "cluster": cluster_cli.handle_cluster,
     "remote-github": cluster_cli.handle_remote_github,

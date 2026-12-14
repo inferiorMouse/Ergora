@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+Operators can summarize local archives with `ergora ops aggregate-evidence`. Reviewers can open individual sealed workspace files from the evidence index.
+
 Admission shows each backend sandbox and rejects incomplete provider routing. Observer readback verifies repository delivery and normalizes cache accounting.
 
 Engineering review can rotate its four model assignments. Optimization reviews now accept [longer feedback and sampled evidence](delivery/graph-execution.md#review-evidence-recovery).

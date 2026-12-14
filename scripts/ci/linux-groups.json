@@ -8,6 +8,7 @@
       "tests/test_document_corrections.py",
       "tests/test_memory.py",
       "tests/test_projects_tools.py",
+      "tests/test_operations.py",
       "tests/test_review_associations.py",
       "tests/test_shared_cases.py",
       "tests/test_state_migrations.py"

@@ -1361,9 +1361,34 @@ class _ExternalArtifact:
             raise ValueError("External artifact is unavailable under its grant") from None
 
 
+MAX_EXTERNAL_ARTIFACTS = 32
+
+
+def remaining_external_slots(grants: dict) -> int:
+    """Count sealed workspace members separately from ordinary artifact grants."""
+    ordinary = 0
+    for uri, descriptor in grants.items():
+        match = re.fullmatch(r"workspace/evidence-([A-Za-z0-9_-]{1,64})/.+", uri)
+        if match is None:
+            ordinary += 1
+            continue
+        handle = descriptor["handle"]
+        owner = grants.get(f"workspace/ws-{match[1]}.md")
+        if (not owner or owner["grant_root"] != descriptor["grant_root"]
+                or handle.get("locator") != uri.removeprefix("workspace/")
+                or handle.get("sealed_readonly") is not True
+                or handle.get("provenance") != {"run_id": match[1]}):
+            raise ValueError("Evidence directory member lacks its sealed workspace grant")
+    limit = SCOPE_SCHEMA["properties"]["external_artifacts"]["maxProperties"]
+    return min(MAX_EXTERNAL_ARTIFACTS - ordinary, limit - len(grants))
+
+
 def _external_resources(document: dict) -> dict[str, _ExternalArtifact]:
     resources = {}
-    for uri, descriptor in document.get("external_artifacts", {}).items():
+    grants = document.get("external_artifacts", {})
+    if remaining_external_slots(grants) < 0:
+        raise ValueError("Combined external artifacts exceed handle limit")
+    for uri, descriptor in grants.items():
         definition_bundles.relative_path(uri, "External artifact")
         if uri in document["files"]:
             raise ValueError("External artifact URI already exists in the task scope")

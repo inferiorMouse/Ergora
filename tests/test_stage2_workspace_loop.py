@@ -2580,7 +2580,7 @@ def test_capture_round_evidence_8mib_multibyte_utf8_two_sided_boundary(
     run_id = "8" * 32
     drop_dir, drop_ident = _workspace.create_round_evidence_dir(run_dir, 1, run_id)
 
-    # 10 evidence files (~1 MiB each of 3-byte & 4-byte UTF-8) push total markdown right up to 8_388_608 B.
+    # Exercise the shared capture budget across separate multibyte evidence files.
     utf8_chunk = ("数据🚀\\\"\x01" * 16 + "\n").encode("utf-8")
     one_mib_utf8 = (utf8_chunk * ((_workspace.MAX_SINGLE_EVIDENCE_BYTES // len(utf8_chunk)) + 1))[: _workspace.MAX_SINGLE_EVIDENCE_BYTES - 16]
     # Trim cleanly on a UTF-8 boundary so each input file is valid multibyte UTF-8.
@@ -2606,7 +2606,10 @@ def test_capture_round_evidence_8mib_multibyte_utf8_two_sided_boundary(
         expected_drop_identity=drop_ident,
     )
     receipt, artifact = _workspace.capture_round_evidence(run_dir, repo, req)
-    assert 7_500_000 < artifact["size"] <= _workspace.MAX_WORKSPACE_ARTIFACT_BYTES
+    assert artifact["size"] < 256 * 1024
+    grants = _store.verify_workspace_artifact_grants(run_dir, [artifact], verify=True)
+    retained = sum(row["handle"]["size_bytes"] for name, row in grants.items() if name.endswith(".txt"))
+    assert 7_500_000 < retained <= _workspace.MAX_WORKSPACE_ARTIFACT_BYTES
     assert receipt["truncated_evidence_files"] >= 1
     assert (receipt["evidence_omitted_files"] or 0) >= 1
     assert receipt["evidence_collection_limit_reached"] is True
@@ -2653,6 +2656,7 @@ def test_capture_round_evidence_8mib_multibyte_utf8_two_sided_boundary(
         round_start_head=baseline_head,
         evidence_drop_dir=None,
     )
+    base_receipt.pop("evidence_manifest_sha256")
     exact_receipt = {**base_receipt, "agent_run_id": exact_id}
     exact_header = _workspace._format_capture_header(exact_req, exact_receipt) + "\n"
     remaining = _workspace.MAX_WORKSPACE_ARTIFACT_BYTES - len(exact_header.encode("utf-8"))
@@ -3720,6 +3724,11 @@ def test_evidence_capture_prioritizes_small_receipts_over_multimb_traces_and_sub
     assert _workspace.load_verified_round_capture(
         run_dir2, instance="root/execute", agent_run_id=run_id2, expected_round=1,
     ) == (receipt2, artifact2)
+    grants = _store.verify_workspace_artifact_grants(run_dir2, [artifact2], verify=True)
+    index_path = f"workspace/evidence-{run_id2}/INDEX.md"
+    assert grants[index_path]["handle"]["size_bytes"] <= 4096
+    assert "CONTENTS.md" in (run_dir2 / "artifacts" / index_path).read_text()
+    assert len(grants) == 67 and mcp.remaining_external_slots(grants) == 31
     paths2 = {item["path"] for item in receipt2["captured_evidence_files"]}
     assert len(paths2) == _workspace.MAX_EVIDENCE_FILES == 64
     assert sum(p.startswith("A/") for p in paths2) == 10
@@ -4424,3 +4433,45 @@ def test_rank_dump_sampling_keeps_sibling_receipts_and_is_deterministic(tmp_path
     monkeypatch.setattr(_workspace, "_MAX_WALK_ENTRIES", 52)
     limited = _workspace._collect_drop_files(drop)
     assert limited.walk_exhausted and limited.visited == 52 and limited.oversized_dirs == 1
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Workspace capture requires Linux")
+def test_evidence_directory_keeps_large_table_queryable_and_bound(tmp_path):
+    import hashlib
+
+    repo, directory = tmp_path / "repo", tmp_path / "run"
+    head = _init_git_repo(repo)
+    directory.mkdir()
+    attempt = "9" * 32
+    drop, identity = _workspace.create_round_evidence_dir(directory, 1, attempt)
+    (drop / "trial").mkdir()
+    raw = b"rank\tstep\n" + b"1\t100\n" * 34000 + b"2\t999\n"
+    (drop / "trial/steps.tsv").write_bytes(raw)
+    (drop / "partial.bin").write_bytes(b"\xff\0")
+    (drop / "receipt.log").write_text("small receipt")
+    request = _workspace.CaptureRequest("root/execute", attempt, 1, head, head, drop, expected_drop_identity=identity)
+    receipt, artifact = _workspace.capture_round_evidence(directory, repo, request)
+    prefix = f"workspace/evidence-{attempt}/"
+    uri = prefix + "trial/steps.tsv"
+    index = (directory / "artifacts" / prefix / "INDEX.md").read_bytes()
+    assert len(index) <= 4096 and hashlib.sha256(raw).hexdigest().encode() in index
+    markdown = (directory / "artifacts" / artifact["uri"]).read_bytes()
+    assert len(markdown) < 32768 and b"small receipt" in markdown and b"trial/steps.tsv" in markdown
+    assert b"2\t999" not in markdown and b"INDEX.md" in markdown
+    grants = _store.verify_workspace_artifact_grants(directory, [artifact], verify=True)
+    assert set(grants) == {artifact["uri"], prefix + "INDEX.md", prefix + "receipt.log", prefix + "partial.bin", uri}
+    assert (directory / "artifacts" / prefix / "partial.bin").read_bytes() == b"\xff\0"
+    scope = {"schema_version": 1, "kind": "task-mcp-scope", "run_id": "a" * 32, "input_digest": "b" * 64,
+             "instance": "root/review", "tools": ["list", "query", "read"], "files": {}, "external_artifacts": grants}
+    with mcp.ResourceView(scope) as view:
+        assert view.read(uri, start_line=34002)["content"] == "2\t999\n"
+        result = view.query(uri, "structured_filter", {"mode": "regex", "pattern": "999"})
+        assert result["result"]["matches"] == ["2\t999"]
+    assert receipt["captured_evidence_files"] and not receipt["truncated_evidence_files"]
+    target = directory / "artifacts" / uri
+    assert target.read_bytes() == raw and not target.stat().st_mode & 0o222
+    target.chmod(0o600)
+    target.write_bytes(raw.replace(b"999", b"000"))
+    target.chmod(0o400)
+    with pytest.raises(ValueError):
+        _workspace.load_verified_round_capture(directory, instance="root/execute", agent_run_id=attempt)

@@ -54,7 +54,7 @@
       }
     },
     "external_artifacts": {
-      "type": "object", "maxProperties": 32,
+      "type": "object", "maxProperties": 128,
       "propertyNames": {"type": "string", "minLength": 1, "maxLength": 1100},
       "additionalProperties": {
         "type": "object", "additionalProperties": false, "required": ["handle", "grant_root", "block_table_dir"],

@@ -38,6 +38,7 @@ from ergora.storage.artifacts import DEFAULT_ARTIFACT_BLOCK_BYTES, LocalReadOnly
 from ergora.storage.assets import (
     canonical_json_bytes,
     canonical_sha256,
+    fixed_directory,
     fixed_file,
     fsync_directory,
     is_link,
@@ -46,6 +47,7 @@ from ergora.storage.assets import (
     pinned_directory,
     publish_exclusive_at,
     read_regular_bytes,
+    relative_path,
     write_atomic_bytes,
 )
 from ergora.storage.git import (
@@ -507,12 +509,15 @@ def _read_bounded_stream(
     size: int,
     *,
     max_bytes: int = MAX_SINGLE_EVIDENCE_BYTES,
-) -> tuple[str, int, bool]:
+) -> tuple[str | bytes, int, bool]:
     effective_max = max(0, min(MAX_SINGLE_EVIDENCE_BYTES, max_bytes))
     if size <= effective_max:
         raw = stream.read(effective_max + 1)
         if len(raw) <= effective_max:
-            return raw.decode("utf-8", errors="replace"), size, False
+            try:
+                return raw.decode("utf-8"), size, False
+            except UnicodeDecodeError:
+                return raw, size, False
         stream.seek(0)
     if effective_max >= MAX_SINGLE_EVIDENCE_BYTES:
         head_limit, tail_limit = _EVIDENCE_HEAD_BYTES, _EVIDENCE_TAIL_BYTES
@@ -549,6 +554,7 @@ class _DiscoveredDropFile:
 @dataclass
 class _DropCollection:
     files: list[tuple[str, str, int, bool]] = field(default_factory=list)
+    binary: dict[str, bytes] = field(default_factory=dict)
     read_failures: int = 0
     limit_reached: bool = False
     visited: int = 0
@@ -562,13 +568,16 @@ class _DropCollection:
 
 def _evidence_priority_tier(item: _DiscoveredDropFile) -> int:
     """Assign deterministic selection tier (0 highest .. 3 lowest) using size and filename heuristics."""
-    if item.size > _BULK_EVIDENCE_MIN_BYTES:
+    return _file_tier(item.parts[-1], item.size)
+
+
+def _file_tier(basename: str, size: int) -> int:
+    if size > _BULK_EVIDENCE_MIN_BYTES:
         return 3
-    basename = item.parts[-1]
     ext = PurePosixPath(basename).suffix.lower()
     if ext in _LOW_PRIORITY_EVIDENCE_EXTS:
         return 3
-    if item.size <= _SMALL_RECEIPT_MAX_BYTES:
+    if size <= _SMALL_RECEIPT_MAX_BYTES:
         if ext in _TEXT_EVIDENCE_EXTS or not ext:
             tokens = _EVIDENCE_TOKEN_RE.findall(basename.lower())
             if any(tok in _TIER0_EVIDENCE_TOKENS for tok in tokens):
@@ -645,9 +654,9 @@ def _read_discovered_drop_file(
     item: _DiscoveredDropFile,
     *,
     max_bytes: int,
-) -> tuple[str, int, bool]:
+) -> tuple[str | bytes, int, bool]:
     """Reopen a discovered evidence file through the pinned root, verifying identity before reading."""
-    def read_stable(stream: Any) -> tuple[str, int, bool]:
+    def read_stable(stream: Any) -> tuple[str | bytes, int, bool]:
         before = os.fstat(stream.fileno())
         _verify_drop_file_identity(item, before)
         result = _read_bounded_stream(stream, item.size, max_bytes=max_bytes)
@@ -838,12 +847,14 @@ def _walk_drop_files(
         except (OSError, ValueError):
             result.read_failures += 1
             continue
-        # Replacement characters may expand even a bounded raw read. Charge the
-        # entire retained string, including whitespace that rendering may trim.
+        # Keep non-text members byte-exact. The inline receipt contains only a label.
+        if isinstance(body, bytes):
+            result.binary[sanitized] = body
+            body = "[Binary evidence]"
         body, clipped = _truncate_utf8(body, read_limit)
         truncated |= clipped
         if remaining_bytes is not None:
-            remaining_bytes -= section_overhead + len(body.encode())
+            remaining_bytes -= section_overhead + max(len(body.encode()), len(result.binary.get(sanitized, b"")))
         result.files.append((sanitized, body, orig_size, truncated))
     return result
 
@@ -2821,6 +2832,103 @@ def _acceptance_result_reason(
     return "passed"
 
 
+def _publish_evidence_bytes(root: Path, locator: str, raw: bytes) -> None:
+    target = root / relative_path(locator, "Captured evidence")
+    with fixed_directory(target.parent, "Captured evidence", create=True), pinned_directory(target.parent) as fd:
+        try:
+            _link_exclusive_sealed(target, raw, [], dir_fd=fd)
+        except FileExistsError:
+            _verify_existing_sealed(target.parent, target.name, raw, len(raw), dir_fd=fd)
+
+
+def _evidence_name(rel: str) -> str:
+    try:
+        relative_path(rel, "Evidence")
+        if (len(rel.encode()) <= 960 and rel.split("/")[0].lower() not in {"index.md", "contents.md", "_encoded"}):
+            return rel
+    except ValueError:
+        pass
+    return "_encoded/" + hashlib.sha256(rel.encode()).hexdigest()
+
+
+def _evidence_index(rows: list[str], receipt: dict) -> tuple[str, str | None]:
+    omitted = receipt["evidence_omitted_files"]
+    header = (f"# Captured evidence · {len(rows)} files · omitted {omitted if omitted is not None else 'unknown'}"
+              f" · oversized directories {receipt['evidence_oversized_dirs']} · read failures {receipt['evidence_read_failures']}\n"
+              "Path | Bytes | SHA-256 | Tier | Preview\n---|---:|---|---:|---\n")
+    full = header + "".join(rows)
+    if len(full.encode()) <= 4096:
+        return full, None
+    footer = "\nFull table including all digests and previews in CONTENTS.md\n"
+    page = header.split("\n", 1)[0] + "\n"
+    for row in rows:
+        name, size, _, tier, _ = row.split(" | ", 4)
+        label = f"- {name} ({size} bytes, tier {tier})\n"
+        if len((page + label + footer).encode()) > 4096:
+            break
+        page += label
+    return page + footer, full
+
+
+def _publish_evidence_view(run_dir: Path, request: CaptureRequest, collection: _DropCollection, receipt: dict) -> tuple[str, str]:
+    root = run_dir / "artifacts/workspace"
+    prefix = f"evidence-{request.agent_run_id}"
+    handles = {}
+    rows = []
+    store = LocalReadOnlyArtifactStore()
+
+    def publish(name, raw, media_type="text/plain"):
+        locator = f"{prefix}/{name}"
+        _publish_evidence_bytes(root, locator, raw)
+        handle = store.register(root, locator, media_type=media_type, sealed_readonly=True,
+                                provenance={"run_id": request.agent_run_id}, block_table_dir=root.parent / "blocks")
+        if handle["sha256"] != hashlib.sha256(raw).hexdigest() or handle["size_bytes"] != len(raw):
+            raise ValueError("Evidence changed before sealing")
+        handles[name] = handle
+        return handle["sha256"]
+
+    deadline = None if receipt.get("acceptance_check") else request.deadline
+    for rel, body, size, clipped in collection.files:
+        _check_capture_controls(deadline, request.stop_requested)
+        raw = collection.binary.get(rel, body.encode())
+        name = _evidence_name(rel)
+        digest = publish(name, raw, "application/octet-stream" if rel in collection.binary else "text/plain")
+        tier = _file_tier(PurePosixPath(rel).name, size)
+        preview = " ".join(body[:96].split())[:64].replace("|", "&#124;").replace("`", "&#96;")
+        label = f"{len(raw)} of {size} (clipped)" if clipped else str(len(raw))
+        rows.append(f"{name.replace(chr(96), '&#96;')} | {label} | {digest} | {tier} | {preview}\n")
+    index, overflow = _evidence_index(rows, receipt)
+    publish("INDEX.md", index.encode())
+    if overflow:
+        publish("CONTENTS.md", overflow.encode())
+    manifest = canonical_json_bytes(handles)
+    if len(manifest) > _MAX_RECEIPT_SIDECAR_BYTES:
+        raise ValueError("Evidence manifest exceeds capture capacity")
+    _publish_evidence_bytes(root, prefix + ".json", manifest)
+    return hashlib.sha256(manifest).hexdigest(), index
+
+
+def evidence_handles(root: Path, receipt: dict, *, verify: bool) -> dict:
+    """Recover only the individually sealed files bound by the original workspace digest."""
+    if "evidence_manifest_sha256" not in receipt:
+        return {}
+    prefix = f"evidence-{receipt['agent_run_id']}"
+    with fixed_file(root, prefix + ".json", "Evidence manifest") as (stream, info):
+        raw = stream.read(_MAX_RECEIPT_SIDECAR_BYTES + 1)
+        if info.st_mode & 0o222 or hashlib.sha256(raw).hexdigest() != receipt["evidence_manifest_sha256"]:
+            raise ValueError("Evidence manifest differs from the workspace receipt")
+    handles = json.loads(raw)
+    if not isinstance(handles, dict) or "INDEX.md" not in handles or len(handles) > MAX_EVIDENCE_FILES + 2:
+        raise ValueError("Invalid evidence directory inventory")
+    for name, handle in handles.items():
+        if not isinstance(handle, dict) or handle.get("locator") != f"{prefix}/{name}" or handle.get("sealed_readonly") is not True:
+            raise ValueError("Evidence file belongs to a different capture")
+        if verify:
+            LocalReadOnlyArtifactStore().verify(handle, grant_root=root, block_table_dir=root.parent / "blocks",
+                                                verify_all_blocks=True)
+    return handles
+
+
 def _index_reserve(request: CaptureRequest, evidence_count: int) -> int:
     # Title, header, two diff entries, optional acceptance streams and bounded evidence labels.
     return 384 + (288 if request.acceptance_command is not None else 0) + evidence_count * 224
@@ -2896,10 +3004,15 @@ def _build_body_sections(
             )
 
     inventory: list[dict[str, Any]] = []
+    inline_remaining = 32768
     for idx, (rel, body, orig_size, truncated) in enumerate(dropped):
         receipt_path = inventory_paths[idx] if inventory_paths is not None else rel
         header = _evidence_header(rel, orig_size)
-        included, final_trunc = _append_section(header, "text", body, truncated)
+        retained = len(body.encode())
+        if retained <= inline_remaining and (_file_tier(PurePosixPath(rel).name, orig_size) == 0 or len(dropped) == 1):
+            _append_section(header, "text", body, truncated)
+            inline_remaining -= retained
+        included, final_trunc = bool(body), truncated
         inventory.append({
             "path": receipt_path,
             "bytes": orig_size,
@@ -4529,6 +4642,10 @@ def capture_round_evidence(
     else:
         raw_round_commits = [line for line in round_log.split("\n") if line.strip()]
         raw_base_commits = [line for line in base_log.split("\n") if line.strip()]
+    index = ""
+    if collection.files:
+        digest, index = _publish_evidence_view(run_dir, request, collection, base_receipt)
+        base_receipt["evidence_manifest_sha256"] = digest
     receipt, inventory_paths, header_reserve = _fit_receipt_to_budget(
         request,
         base_receipt,
@@ -4541,7 +4658,7 @@ def capture_round_evidence(
         dropped=collection.files,
     )
     body_sections, inventory, diff_truncated = _build_body_sections(
-        body_budget=MAX_WORKSPACE_ARTIFACT_BYTES - header_reserve,
+        body_budget=MAX_WORKSPACE_ARTIFACT_BYTES - header_reserve - len(index.encode()) - 256,
         round_start_head=request.round_start_head,
         baseline_head=request.baseline_head,
         round_diff=round_diff,
@@ -4550,6 +4667,8 @@ def capture_round_evidence(
         inventory_paths=inventory_paths,
         acceptance_output=acceptance_output,
     )
+    if index:
+        body_sections.append(f"\n## Evidence directory · workspace/evidence-{request.agent_run_id}/INDEX.md\n```text\n{index.rstrip()}\n```")
     omitted = sum(not item["included"] for item in inventory)
     if omitted:
         receipt["evidence_omitted_during_fitting"] = omitted
@@ -4876,6 +4995,7 @@ def load_verified_round_capture(
     expected_embedded = {key: value for key, value in receipt.items() if key not in _SELF_REF_RECEIPT_KEYS}
     if canonical_json_bytes(embedded) != canonical_json_bytes(expected_embedded):
         raise ValueError("Workspace capture sidecar disagrees with the sealed artifact receipt")
+    evidence_handles(root, receipt, verify=True)
     return receipt, artifact
 
 
@@ -5227,6 +5347,8 @@ def render_workspace_receipt_lines(
         )
     if stat_text := receipt.get("round_diff_stat"):
         lines.append("    Round Diff Stat: " + " | ".join(line.strip() for line in str(stat_text).splitlines()[-4:]))
+    if receipt.get("evidence_manifest_sha256"):
+        lines.append(f"    Read workspace/evidence-{receipt['agent_run_id']}/INDEX.md for individual files and queries.")
     if files:
         file_summary = ", ".join(
             f"{item['path']} ({item['bytes']}B{', omitted' if item.get('included') is False else ''})"

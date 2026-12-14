@@ -1,0 +1,65 @@
+"""Offline archive evidence delivered to workspace reviewers."""
+
+import hashlib
+import json
+import os
+
+import pytest
+
+from ergora.interfaces.cli import main
+from ergora.operations import evidence
+
+
+def test_aggregate_rank_telemetry_and_logs_is_compact_and_deterministic(tmp_path):
+    archive, out = tmp_path / "archive", tmp_path / "out"
+    archive.mkdir()
+    for rank in range(500):
+        (archive / f"rank{rank}.csv").write_text(f"rank,step_ms\n{rank},{rank}\n")
+    (archive / "more.jsonl").write_text('{"count":7,"flag":true,"tied":1}\n{"count":9,"rank":8,"tied":1}\n')
+    (archive / "rank0.log").write_text("ready\n" * 20000 + "rank zero done\n")
+    (archive / "rank47.log").write_text("RuntimeError: CUDA out of memory rank 47\n" + "padding\n" * 4000)
+    (archive / "rank82.txt").write_text("RuntimeError: CUDA out of memory rank 82\n")
+    (archive / "timing.tsv").write_text("elapsed\tname\n5.5\trun\n")
+    if os.name == "posix":
+        (tmp_path / "excluded.csv").write_text("step_ms\n99999\n")
+        (archive / "escape.csv").symlink_to(tmp_path / "excluded.csv")
+        (archive / "loop").symlink_to(archive)
+        os.mkfifo(archive / "pipe.csv")
+    args = ["ops", "aggregate-evidence", "--archive-dir", str(archive), "--out-dir", str(out)]
+    assert main(args) == 0
+    bundle = {p.name: p.read_bytes() for p in out.iterdir()}
+    assert len(bundle) == 3 and sum(map(len, bundle.values())) <= 65536
+    metrics = json.loads(bundle["telemetry_summary.json"])["metrics"]
+    steps = metrics["step_ms"]
+    assert [steps[k] for k in ("count", "min", "p50", "p95", "p99", "max")] == pytest.approx(
+        [500, 0, 249.5, 474.05, 494.01, 499])
+    assert [r["rank"] for r in steps["top_k"]["highest"]] == [499, 498, 497, 496, 495]
+    assert steps["top_k"]["lowest"][0]["source"] == "rank0.csv"
+    assert metrics["elapsed"]["min"] == 5.5 and metrics["count"]["p50"] == 8 and "flag" not in metrics
+    assert [r["rank"] for r in metrics["tied"]["top_k"]["highest"]] == [None, 8]
+    logs = bundle["logs_summary.md"]
+    assert len(logs) <= 16384 and b"rank zero done" in logs and b"rank47.log" in logs and b"CUDA out of memory" in logs
+    assert "2 × runtimeerror" in logs.decode()
+    manifest = json.loads(bundle["archive_manifest.json"])
+    assert manifest["total_raw_files"] == 505 and manifest["archive_path"] == str(archive)
+    assert manifest["total_raw_bytes"] == sum(p.stat().st_size for p in archive.iterdir() if not p.is_symlink() and p.is_file())
+    for item in manifest["top_artifacts"]:
+        assert hashlib.sha256((archive / item["path"]).read_bytes()).hexdigest() == item["sha256"]
+    assert main(args) == 0 and {p.name: p.read_bytes() for p in out.iterdir()} == bundle
+
+
+def test_archive_rejects_overlap_unsafe_destination_and_bounds_metric_output(tmp_path):
+    archive, out = tmp_path / "raw", tmp_path / "out"
+    archive.mkdir()
+    (archive / "wide.jsonl").write_text(json.dumps(dict.fromkeys(map(str, range(500)), 1)) + "\n")
+    with pytest.raises(ValueError, match="disjoint"):
+        evidence.aggregate_evidence(archive, archive / "nested")
+    assert not (archive / "nested").exists()
+    assert evidence.aggregate_evidence(archive, out)["bytes"] <= 65536
+    assert json.loads((out / "telemetry_summary.json").read_bytes())["omitted_metrics"] > 0
+    if os.name == "posix":
+        link = tmp_path / "link"
+        link.symlink_to(archive)
+        for source, dest in [(link, out), (archive, link)]:
+            with pytest.raises((ValueError, OSError)):
+                evidence.aggregate_evidence(source, dest)
