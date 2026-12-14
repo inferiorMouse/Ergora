@@ -17,6 +17,7 @@ import hashlib
 import json
 import re
 import warnings
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -45,41 +46,12 @@ _UNSAFE_PATH_CHARS_RE = re.compile(
 )
 _QUALNAME_ALLOWED_RE = re.compile(r"[^A-Za-z0-9_.<>]+")
 
-_NESTING_NODE_TYPES: tuple[type[ast.AST], ...] = tuple(
-    cls
-    for cls in (
-        ast.If,
-        ast.For,
-        ast.AsyncFor,
-        ast.While,
-        ast.Try,
-        getattr(ast, "TryStar", None),
-        ast.With,
-        ast.AsyncWith,
-        ast.Match,
-        ast.IfExp,
-        ast.ListComp,
-        ast.SetComp,
-        ast.DictComp,
-        ast.GeneratorExp,
-    )
-    if isinstance(cls, type)
+_NESTING_NODE_TYPES = (
+    ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try, ast.TryStar, ast.With, ast.AsyncWith,
+    ast.Match, ast.IfExp, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp,
 )
-
-_SINGLE_BRANCH_TYPES: tuple[type[ast.AST], ...] = (
-    ast.If,
-    ast.IfExp,
-    ast.For,
-    ast.AsyncFor,
-    ast.While,
-    ast.ExceptHandler,
-)
-
-_SCOPE_BOUNDARY_TYPES: tuple[type[ast.AST], ...] = (
-    ast.FunctionDef,
-    ast.AsyncFunctionDef,
-    ast.ClassDef,
-)
+_SINGLE_BRANCH_TYPES = (ast.If, ast.IfExp, ast.For, ast.AsyncFor, ast.While, ast.ExceptHandler)
+_SCOPE_BOUNDARY_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 
 _PARSE_ERROR_REASONS: tuple[tuple[type[BaseException], str], ...] = (
     (SyntaxError, "syntax-error"),
@@ -355,12 +327,7 @@ def _score_function_iterative(func: ast.FunctionDef | ast.AsyncFunctionDef, chan
         delta_branch_count += delta_w
         for child in reversed(list(ast.iter_child_nodes(node))):
             stack.append((child, _child_nesting_depth(node, child, depth, next_depth)))
-    return _Metrics(
-        branch_count=branch_count,
-        delta_branch_count=delta_branch_count,
-        max_nesting=max_nesting,
-        delta_max_nesting=delta_max_nesting,
-    )
+    return _Metrics(branch_count, delta_branch_count, max_nesting, delta_max_nesting)
 
 
 def _merge_clamped_spans(
@@ -409,21 +376,63 @@ def _relabel_hotspots(entries: list[dict[str, Any]], safe_path: str) -> list[dic
     return [{"path": safe_path, **entry} for entry in entries]
 
 
-def _score_python_content(
-    before_text: str | None,
-    after_text: str,
-) -> tuple[list[dict[str, Any]], str | None]:
+def _private_site(node: ast.Call) -> bool:
+    name = getattr(node.func, "attr", getattr(node.func, "id", ""))
+    return name.startswith("_") or (name in {"patch", "setattr", "object"} and any(
+        isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+        and arg.value.split(".")[-1].startswith("_") for arg in node.args[:2]))
+
+
+def _test_hygiene(tree: ast.Module, anchors: list[_FunctionAnchor], changed: set[int], lines: list[int]) -> Counter[str]:
+    """Triage only. Count changed test scopes even below the branch hotspot threshold."""
+    counts: Counter[str] = Counter(mega_test_defs=0, nested_helper_loc=0, private_patch_or_call_sites=0,
+                                   param_rows=0, new_defs=0, missing_visible_assert=0)
+    counts["private_patch_or_call_sites"] = sum(_private_site(n) for n in ast.walk(tree)
+                                                if isinstance(n, ast.Call) and n.lineno in changed)
+    for anchor in anchors:
+        fn = anchor.node
+        start, end = _node_span(fn)
+        first = min((d.lineno for d in fn.decorator_list), default=start)
+        if not fn.name.startswith("test_") or not _count_lines_in_range(lines, first, end):
+            continue
+        counts["mega_test_defs"] += int(end - start + 1 >= 100)
+        counts["new_defs"] += int(start in changed)
+        for dec in fn.decorator_list:
+            if (isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute) and dec.func.attr == "parametrize"
+                    and len(dec.args) >= 2 and isinstance(dec.args[1], ast.List | ast.Tuple)):
+                counts["param_rows"] += len(dec.args[1].elts)
+        visible = False
+        stack: list[ast.AST] = list(fn.body)
+        while stack:
+            node = stack.pop()
+            if isinstance(node, _SCOPE_BOUNDARY_TYPES):
+                low, high = _node_span(node)
+                counts["nested_helper_loc"] += high - low + 1
+                continue
+            stack.extend(ast.iter_child_nodes(node))
+            visible |= isinstance(node, ast.Assert)
+            if isinstance(node, ast.Call):
+                name = getattr(node.func, "attr", getattr(node.func, "id", ""))
+                visible |= name.startswith("assert") or name in {"raises", "fail"}
+        counts["missing_visible_assert"] += int(not visible)
+    return counts
+
+
+_Score = tuple[list[dict[str, Any]], str | None, Counter[str]]
+
+
+def _score_python_content(before_text: str | None, after_text: str, is_test: bool) -> _Score:
     changed_lines, diff_error = _changed_after_lines(before_text, after_text)
     if diff_error is not None or changed_lines is None:
-        return [], diff_error or "file-too-large"
+        return [], diff_error or "file-too-large", Counter()
     if not changed_lines:
-        return [], None
+        return [], None, Counter()
     tree, parse_error = _parse_python_module(after_text)
     if parse_error is not None or tree is None:
-        return [], parse_error or "invalid-source"
+        return [], parse_error or "invalid-source", Counter()
     anchors, walk_error = _collect_functions_iterative(tree)
     if walk_error is not None or anchors is None:
-        return [], walk_error or "ast-walk-error"
+        return [], walk_error or "ast-walk-error", Counter()
 
     sorted_changed = sorted(changed_lines)
     entries: list[dict[str, Any]] = []
@@ -452,7 +461,8 @@ def _score_python_content(
                 "risk": risk,
             }
         )
-    return entries, None
+    entries.sort(key=_content_hotspot_sort_key)
+    return entries, None, _test_hygiene(tree, anchors, changed_lines, sorted_changed) if is_test else Counter()
 
 
 def _content_cache_key(oid: str | None, text: str | None) -> tuple[str, Any] | None:
@@ -566,6 +576,9 @@ def _binary_trim_list(report: dict[str, Any], field: str, max_output_bytes: int)
 def _enforce_byte_budget(report: dict[str, Any], max_output_bytes: int) -> dict[str, Any]:
     if _encoded_size(report) <= max_output_bytes:
         return report
+    if "test_hygiene" in report and _encoded_size({**report, "hotspots": [], "skipped_python_files": []}) > max_output_bytes:
+        del report["test_hygiene"]
+        report["truncated"] = True
     orig_skipped = len(report["skipped_python_files"])
     orig_hotspots = len(report["hotspots"])
     was_truncated = bool(report["truncated"])
@@ -610,24 +623,6 @@ def _extract_python_candidates(changes: list[Any]) -> tuple[list[Mapping[str, An
     return candidates, duplicate_skips, skipped_non_python
 
 
-def _score_cached_source(
-    source: _ChangeSource,
-    cache: dict[
-        tuple[str, tuple[str, Any] | None, tuple[str, Any] | None],
-        tuple[list[dict[str, Any]], str | None],
-    ],
-) -> tuple[list[dict[str, Any]], str | None]:
-    cached = cache.get(source.cache_key)
-    if cached is not None:
-        return cached
-    entries, file_err = _score_python_content(source.before_text, source.after_text)
-    if file_err is None:
-        entries.sort(key=_content_hotspot_sort_key)
-    result = (entries, file_err)
-    cache[source.cache_key] = result
-    return result
-
-
 def analyze_review_packet(
     packet: Mapping[str, Any],
     *,
@@ -647,10 +642,8 @@ def analyze_review_packet(
 
     all_hotspots: list[dict[str, Any]] = []
     analyzed_count = 0
-    analysis_cache: dict[
-        tuple[str, tuple[str, Any] | None, tuple[str, Any] | None],
-        tuple[list[dict[str, Any]], str | None],
-    ] = {}
+    analysis_cache: dict[tuple, _Score] = {}
+    hygiene: Counter[str] = Counter()
 
     for change in selected:
         rel_path = str(change["path"])
@@ -659,7 +652,12 @@ def analyze_review_packet(
         if source_err is not None or source is None:
             skipped_python.append({"path": safe_path, "reason": source_err or "missing-blob-text"})
             continue
-        entries, file_err = _score_cached_source(source, analysis_cache)
+        is_test = rel_path.rsplit("/", 1)[-1].startswith("test_") or rel_path.endswith("_test.py")
+        key = (is_test, *source.cache_key)
+        if key not in analysis_cache:
+            analysis_cache[key] = _score_python_content(source.before_text, source.after_text, is_test)
+        entries, file_err, signals = analysis_cache[key]
+        hygiene.update(signals)
         if file_err is not None:
             skipped_python.append({"path": safe_path, "reason": file_err})
             continue
@@ -686,4 +684,7 @@ def analyze_review_packet(
         "truncated": truncated,
         "hotspots": all_hotspots[:effective_hotspot_limit],
     }
+    if hygiene:
+        ratio = {"param_rows": hygiene.pop("param_rows"), "new_defs": hygiene.pop("new_defs")}
+        report["test_hygiene"] = {**hygiene, "param_rows_vs_new_defs": ratio}
     return _enforce_byte_budget(report, capped_bytes)

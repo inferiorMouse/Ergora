@@ -4,6 +4,14 @@
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Offline review plans
+
+The planner counts each change once and reports oversized files and dependency cycles. Applying the emitted patches to the base index reproduced the candidate trees for SHA-1 and SHA-256 repositories. A separate run split 510 changed files and 5,336,199 patch bytes into 37 slices under the default byte ceiling. These checks cover local material and advisory analysis. Every proposed intermediate revision still needs its own verification.
+
+On a synthetic file with 100 parameterized tests, the full hotspot analysis took a median of 6.16 ms across 25 local runs. The hints carry no acceptance authority.
+
+All 227 local architecture, partition, hotspot, packet and governance cases passed. Ruff and changed-file Pyright checks passed.
+
 ## Architecture boundaries
 
 All 66 architecture cases passed locally with Ruff and Pyright clean on the test module. The size check counts nonblank lines except comment-only lines, including docstrings. The 42 modules over 600 lines have individual ceilings in `tests/architecture/sloc_ratchet.json`. Lower a ceiling after a reduction of 50 lines and remove it at 600. Registration template membership is distinct from preset dispatch even when identifiers coincide.

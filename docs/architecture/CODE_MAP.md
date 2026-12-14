@@ -5,7 +5,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 > **Do not edit manually.** Generated deterministically from `src/ergora/**/*.py` by `scripts/dev/gen_code_map.py` and verified by `tests/test_repo_governance.py`.
 > Check this map before proposing new helpers, resolvers, CLI commands, or subsystems to avoid re-implementing existing capabilities.
 
-- **Tracked Python modules**: `193` files (`101,841` lines)
+- **Tracked Python modules**: `194` files (`102,273` lines)
 - **Packages**: `(root)`, `agents`, `autopilot`, `configuration`, `data`, `definitions`, `development`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `issues`, `operations`, `runtime`, `storage`
 
 ## `(root)` (4 files, 33 lines)
@@ -182,7 +182,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/definitions/workflows.py`** (3002 lines) — Static, bounded composition; no model calls, scheduler, or execution authorization.
   - Public: `bundled_skill_ids()` (L464), `preset_bundle_sha256()` (L469), `preset_reference()` (L474), `inspect_preset_catalog()` (L690), `preset_leaf_projections_for_preset()` (L727), `preset_leaf_projections_for_root()` (L799), ... (+51 more)
 
-## `development` (10 files, 1,828 lines)
+## `development` (11 files, 2,264 lines)
 
 - **`src/ergora/development/__init__.py`** (0 lines)
 - **`src/ergora/development/dags.py`** (200 lines) — Review dependencies and input port projections for a frozen workflow graph.
@@ -192,12 +192,14 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `engineering()` (L16), `valid_file()` (L22), `displayable()` (L34), `interpret()` (L44), `contract_fields()` (L78), `approved()` (L87), ... (+1 more)
 - **`src/ergora/development/review/hotspot_tool.py`** (186 lines) — Run and read the bounded hotspot report against one original local review packet.
   - Public: `render()` (L37), `main()` (L46), `packet_selection()` (L70), `request_from_packet()` (L74), `prepare()` (L87), `run()` (L105), ... (+2 more)
-- **`src/ergora/development/review/hotspots.py`** (689 lines) — Offline pure-stdlib Python diff-hunk AST branch-hotspot analysis for review packets.
-  - Public: `format_hotspots_json()` (L540), `analyze_review_packet()` (L631)
+- **`src/ergora/development/review/hotspots.py`** (690 lines) — Offline pure-stdlib Python diff-hunk AST branch-hotspot analysis for review packets.
+  - Public: `format_hotspots_json()` (L550), `analyze_review_packet()` (L626)
 - **`src/ergora/development/review/ledger.py`** (152 lines) — Immutable engineering review observations and explicit cross-candidate dispositions.
   - Public: `location_fingerprint()` (L44), `latest()` (L53), `assigned()` (L68), `validate_followup()` (L89), `observation()` (L102), `append()` (L115), ... (+2 more)
 - **`src/ergora/development/review/packets.py`** (241 lines) — State-free local source review material; never formal candidate approval.
   - Public: `prepare()` (L144), `read()` (L221), `verify()` (L239)
+- **`src/ergora/development/review/partitions.py`** (435 lines) — Plan advisory review slices from immutable local Git objects.
+  - Public: `class ReviewRange` (L29), `plan()` (L396)
 - **`src/ergora/development/review/preflight.py`** (163 lines) — Offline normalization of operator-supplied review evidence.
   - Public: `security_surface_touched()` (L23), `binding()` (L32), `summarize()` (L91), `verify()` (L102), `read()` (L113), `import_preflight()` (L133)
 - **`src/ergora/development/review/sources.py`** (100 lines) — Read-only native review observations linked to the original local source packet.
@@ -291,7 +293,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/improvement/skill_adoption.py`** (14 lines) — Compare evaluated Skill candidates and explicitly adopt them.
   - Public: `adopt()` (L8)
 
-## `interfaces` (20 files, 9,772 lines)
+## `interfaces` (20 files, 9,768 lines)
 
 - **`src/ergora/interfaces/__init__.py`** (0 lines)
 - **`src/ergora/interfaces/animation_importer.py`** (869 lines) — Local GIF, WebP, PNG, and awesome-codex-pet spritesheet to character-animation importer.
@@ -304,8 +306,8 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `class AutopilotPayload` (L17), `class SaveProfilePayload` (L21), `class StartRunPayload` (L29), `class AdvanceRunPayload` (L49), `class DecideRunPayload` (L53), `class CheckpointPayload` (L66), ... (+3 more)
 - **`src/ergora/interfaces/brand.py`** (84 lines) — Ergora Obsidian Minimal brand palette and Convergent Prism icon metadata.
   - Public: `favicon_svg()` (L53), `animated_brand_svg()` (L58), `brand_payload()` (L63)
-- **`src/ergora/interfaces/cli.py`** (1946 lines)
-  - Public: `parser()` (L935), `main()` (L1936)
+- **`src/ergora/interfaces/cli.py`** (1942 lines)
+  - Public: `parser()` (L936), `main()` (L1932)
 - **`src/ergora/interfaces/cluster_cli.py`** (158 lines) — CLI subcommands for pluggable cluster allocators and read-only remote GitHub tools.
   - Public: `register_cluster_parser()` (L23), `register_remote_github_parser()` (L62), `handle_cluster()` (L95), `handle_remote_github()` (L136)
 - **`src/ergora/interfaces/command_completion.py`** (535 lines) — Unambiguous prefix command resolution for nested argparse CLIs and slash commands.

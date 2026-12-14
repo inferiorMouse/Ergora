@@ -5,7 +5,7 @@
 > **请勿手工编辑。** 本文件由 `scripts/dev/gen_code_map.py` 基于 `src/ergora/**/*.py` 的 Python AST 确定性生成，并受 `tests/test_repo_governance.py` 门禁校验。
 > 新增辅助函数、解析器、CLI 子命令或子系统前，请先核对本图以确认是否已有现成实现。
 
-- **追踪 Python 模块**：`193` 个文件（`101,841` 行）
+- **追踪 Python 模块**：`194` 个文件（`102,273` 行）
 - **子包列表**：`(root)`, `agents`, `autopilot`, `configuration`, `data`, `definitions`, `development`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `issues`, `operations`, `runtime`, `storage`
 
 ## `(root)`（4 个文件，33 行）
@@ -182,7 +182,7 @@
 - **`src/ergora/definitions/workflows.py`**（3002 行）
   - 公开符号：`bundled_skill_ids()` (L464), `preset_bundle_sha256()` (L469), `preset_reference()` (L474), `inspect_preset_catalog()` (L690), `preset_leaf_projections_for_preset()` (L727), `preset_leaf_projections_for_root()` (L799)，…（另 51 项）
 
-## `development`（10 个文件，1,828 行）
+## `development`（11 个文件，2,264 行）
 
 - **`src/ergora/development/__init__.py`**（0 行）
 - **`src/ergora/development/dags.py`**（200 行）
@@ -192,12 +192,14 @@
   - 公开符号：`engineering()` (L16), `valid_file()` (L22), `displayable()` (L34), `interpret()` (L44), `contract_fields()` (L78), `approved()` (L87)，…（另 1 项）
 - **`src/ergora/development/review/hotspot_tool.py`**（186 行）
   - 公开符号：`render()` (L37), `main()` (L46), `packet_selection()` (L70), `request_from_packet()` (L74), `prepare()` (L87), `run()` (L105)，…（另 2 项）
-- **`src/ergora/development/review/hotspots.py`**（689 行）
-  - 公开符号：`format_hotspots_json()` (L540), `analyze_review_packet()` (L631)
+- **`src/ergora/development/review/hotspots.py`**（690 行）
+  - 公开符号：`format_hotspots_json()` (L550), `analyze_review_packet()` (L626)
 - **`src/ergora/development/review/ledger.py`**（152 行）
   - 公开符号：`location_fingerprint()` (L44), `latest()` (L53), `assigned()` (L68), `validate_followup()` (L89), `observation()` (L102), `append()` (L115)，…（另 2 项）
 - **`src/ergora/development/review/packets.py`**（241 行）
   - 公开符号：`prepare()` (L144), `read()` (L221), `verify()` (L239)
+- **`src/ergora/development/review/partitions.py`**（435 行）
+  - 公开符号：`class ReviewRange` (L29), `plan()` (L396)
 - **`src/ergora/development/review/preflight.py`**（163 行）
   - 公开符号：`security_surface_touched()` (L23), `binding()` (L32), `summarize()` (L91), `verify()` (L102), `read()` (L113), `import_preflight()` (L133)
 - **`src/ergora/development/review/sources.py`**（100 行）
@@ -291,7 +293,7 @@
 - **`src/ergora/improvement/skill_adoption.py`**（14 行）
   - 公开符号：`adopt()` (L8)
 
-## `interfaces`（20 个文件，9,772 行）
+## `interfaces`（20 个文件，9,768 行）
 
 - **`src/ergora/interfaces/__init__.py`**（0 行）
 - **`src/ergora/interfaces/animation_importer.py`**（869 行）
@@ -304,8 +306,8 @@
   - 公开符号：`class AutopilotPayload` (L17), `class SaveProfilePayload` (L21), `class StartRunPayload` (L29), `class AdvanceRunPayload` (L49), `class DecideRunPayload` (L53), `class CheckpointPayload` (L66)，…（另 3 项）
 - **`src/ergora/interfaces/brand.py`**（84 行）
   - 公开符号：`favicon_svg()` (L53), `animated_brand_svg()` (L58), `brand_payload()` (L63)
-- **`src/ergora/interfaces/cli.py`**（1946 行）
-  - 公开符号：`parser()` (L935), `main()` (L1936)
+- **`src/ergora/interfaces/cli.py`**（1942 行）
+  - 公开符号：`parser()` (L936), `main()` (L1932)
 - **`src/ergora/interfaces/cluster_cli.py`**（158 行）
   - 公开符号：`register_cluster_parser()` (L23), `register_remote_github_parser()` (L62), `handle_cluster()` (L95), `handle_remote_github()` (L136)
 - **`src/ergora/interfaces/command_completion.py`**（535 行）

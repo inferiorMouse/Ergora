@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ergora.dev/schemas/review-plan.json",
+  "title": "Proposed local review partitions",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "repository_id", "object_format", "base", "head", "comparison", "diff_base",
+    "classification_policy", "inventory_sha256", "limits", "changes", "slices", "totals_by_category",
+    "interface_edges", "unresolved_edges", "unassigned_changes", "duplicate_primary_changes", "limitations"
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "classification_policy": {"const": 1},
+    "repository_id": {"type": "string", "minLength": 1},
+    "object_format": {"enum": ["sha1", "sha256"]},
+    "base": {"$ref": "#/$defs/oid"},
+    "diff_base": {"$ref": "#/$defs/oid"},
+    "head": {"$ref": "#/$defs/oid"},
+    "comparison": {"enum": ["merge-base", "base"]},
+    "inventory_sha256": {"$ref": "#/$defs/digest"},
+    "limits": {
+      "type": "object",
+      "required": ["target_loc", "max_loc", "max_diff_bytes", "max_files"],
+      "maxProperties": 4,
+      "additionalProperties": {"type": "integer", "minimum": 1}
+    },
+    "changes": {"type": "array", "items": {"$ref": "#/$defs/change"}},
+    "slices": {"type": "array", "items": {"$ref": "#/$defs/slice"}},
+    "totals_by_category": {
+      "type": "object",
+      "required": ["prod_code", "test", "generated_or_lock", "rename_only", "binary", "docs_config"],
+      "maxProperties": 6,
+      "additionalProperties": {"$ref": "#/$defs/totals"}
+    },
+    "interface_edges": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["source", "target", "kind"],
+        "properties": {
+          "source": {"type": "string"}, "target": {"type": "string"},
+          "kind": {"enum": ["import", "shared_config"]}
+        }
+      }
+    },
+    "unresolved_edges": {
+      "type": "array",
+      "items": {
+        "type": "object", "required": ["source", "module", "member", "reason"],
+        "maxProperties": 4, "additionalProperties": {"type": "string"}
+      }
+    },
+    "unassigned_changes": {"const": []},
+    "duplicate_primary_changes": {"const": []},
+    "limitations": {"$ref": "#/$defs/strings"}
+  },
+  "$defs": {
+    "oid": {"type": "string", "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$"},
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "strings": {"type": "array", "items": {"type": "string"}},
+    "totals": {
+      "type": "object", "required": ["files", "loc", "diff_bytes"],
+      "maxProperties": 3, "additionalProperties": {"type": "integer", "minimum": 0}
+    },
+    "change": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "change_id", "old_path", "new_path", "status", "category", "before_oid", "after_oid",
+        "before_mode", "after_mode", "added", "deleted", "patch_bytes"
+      ],
+      "properties": {
+        "change_id": {"type": "string", "pattern": "^c[0-9]+$"},
+        "old_path": {"type": ["string", "null"]},
+        "new_path": {"type": ["string", "null"]},
+        "status": {"enum": ["A", "D", "M", "R", "T"]},
+        "category": {"enum": ["prod_code", "test", "generated_or_lock", "rename_only", "binary", "docs_config"]},
+        "before_oid": {"anyOf": [{"$ref": "#/$defs/oid"}, {"type": "null"}]},
+        "after_oid": {"anyOf": [{"$ref": "#/$defs/oid"}, {"type": "null"}]},
+        "before_mode": {"type": "string", "pattern": "^[0-7]{6}$"},
+        "after_mode": {"type": "string", "pattern": "^[0-7]{6}$"},
+        "added": {"type": ["integer", "null"], "minimum": 0},
+        "deleted": {"type": ["integer", "null"], "minimum": 0},
+        "patch_bytes": {"type": "integer", "minimum": 1}
+      }
+    },
+    "slice": {
+      "type": "object", "additionalProperties": false,
+      "required": [
+        "id", "primary_change_ids", "context_paths", "depends_on", "totals", "oversize_indivisible",
+        "exceeded_limits", "patch_sha256", "evidence_attachable"
+      ],
+      "properties": {
+        "id": {"type": "string", "pattern": "^s[0-9]+$"},
+        "primary_change_ids": {"$ref": "#/$defs/strings", "minItems": 1, "uniqueItems": true},
+        "context_paths": {"$ref": "#/$defs/strings"},
+        "depends_on": {"$ref": "#/$defs/strings"},
+        "totals": {"$ref": "#/$defs/totals"},
+        "oversize_indivisible": {"type": "boolean"},
+        "exceeded_limits": {"type": "array", "items": {"enum": ["max_files", "max_loc", "max_diff_bytes"]}},
+        "patch_sha256": {"$ref": "#/$defs/digest"},
+        "evidence_attachable": {"type": "boolean"}
+      }
+    }
+  }
+}

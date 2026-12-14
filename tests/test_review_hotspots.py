@@ -904,3 +904,29 @@ def test_module_purity_zero_ergora_imports_and_no_recursive_ast_visitor():
 
     # Full call graph must be a DAG (zero direct or mutual recursion)
     tuple(graphlib.TopologicalSorter(call_graph).static_order())
+
+
+@pytest.mark.parametrize("path,lines", [("tests/test_math.py", 99), ("math_test.py", 100)])
+def test_hygiene_counts_changed_tests_independently_of_branch_ranking(path, lines):
+    source = ("@pytest.mark.parametrize('x', [1, 2, 3])\nasync def test_math(x):\n"
+              "    def helper():\n        assert _valid(x)\n    patch('pkg._value')\n    obj._compute()\n"
+              + "    x += 1\n" * (lines - 5))
+    packet = _make_packet([(path, "A", None, source), ("lib.py", "A", None, source)])
+    report = hotspots.analyze_review_packet(packet)
+    assert report["test_hygiene"] == {
+        "mega_test_defs": int(lines == 100), "nested_helper_loc": 2, "private_patch_or_call_sites": 3,
+        "param_rows_vs_new_defs": {"param_rows": 3, "new_defs": 1}, "missing_visible_assert": 1,
+    }
+    assert report["authority_effect"] == "none" and not report["hotspots"]
+    small = hotspots.analyze_review_packet(packet, max_output_bytes=256)
+    assert small["truncated"] and len(hotspots.format_hotspots_json(small).encode()) <= 256
+
+
+@pytest.mark.parametrize("check", ["assert x", "with pytest.raises(ValueError): run()", "self.assertTrue(x)"])
+def test_hygiene_ignores_unchanged_scopes_and_recognizes_visible_checks(check):
+    before = "def test_old():\n" + "    _call()\n" * 100 + "def test_current():\n    pass\n"
+    after = before.replace("pass", check)
+    report = hotspots.analyze_review_packet(_make_packet([("test_case.py", "M", before, after)]))
+    hints = report["test_hygiene"]
+    assert hints["mega_test_defs"] == hints["private_patch_or_call_sites"] == hints["missing_visible_assert"] == 0
+    assert hints["param_rows_vs_new_defs"]["new_defs"] == 0

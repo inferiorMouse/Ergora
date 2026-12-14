@@ -42,6 +42,25 @@ ergora run review prepare /path/to/project \
 
 标准输出为回执，材料目录中仅包含 `packet.json`。`packet_sha256` 是该文件的**字节摘要**；共享材料时请通过另一条可信通道提供该摘要。目标目录必须是全新目录；即使已存在空目录也不会被覆盖。新的 head、选择项或需求应放入新材料包，旧材料包保持不变。
 
+## 拆分大型审查
+
+完整材料包超出限制时，指定本地完整提交 ID 和新目录。
+
+```bash
+ergora run review plan PROJECT_DIR --repository-id PROJECT \
+  --base BASE_OID --head HEAD_OID --comparison merge-base \
+  --directory review-plan --target-loc 1500 --max-loc 2500 \
+  --max-diff-bytes 150000 --max-files 20 --emit-slices
+```
+
+示例使用默认上限。直接比较两个提交时改用 `--comparison base`。`plan.json` 将每项变更计入一个主分片，重命名保留新旧路径。规划器优先安排 Python 依赖和共享配置，将循环依赖放在一起，并尽量合并相邻文件及配套测试。检查 `oversize_indivisible` 和 `exceeded_limits` 以定位超限的单文件或循环依赖。最多处理 20,000 项变更，Git 合并输出上限为 128 MiB。
+
+`interface_index.json` 列出路径、公开 Python 声明和分析限制。请核对未解析的导入和跳过的语法。仅分析候选提交中的变更文件，单文件上限为 256 KiB，总计 32 MiB。每个分片仍需单独构建和测试。
+
+`--emit-slices` 额外生成 `slices/*.json` 和原始 `.patch`。先核对 `patch_sha256` 和 `evidence_attachable`，再用 `--evidence-file` 配合 `--repo-view HEAD_OID` 提交不含 NUL 的 UTF-8 补丁。标志按单文件 4 MiB 检查，具体工作流可能更严格。分片仅覆盖部分审查材料。
+
+对已有材料包运行 `ergora run review hotspots` 还可查看受输出大小限制的 `test_hygiene` 提示，涵盖超长测试、嵌套辅助函数、私有调用或替换、参数行与变更定义行数量、缺少可见断言的测试。这些提示仅供排查，不决定验收结果。
+
 ## 离线校验与读取
 
 将整个材料目录复制到另一台已安装 Ergora 的机器上，无需源仓库、Git 命令、模型服务或控制状态，即可运行以下命令：

@@ -42,6 +42,25 @@ By default, the unique merge-base is computed and saved as `diff_base`; `base` r
 
 stdout is a receipt, and the material directory contains only `packet.json`. `packet_sha256` is this file's **byte digest**; provide it through another trusted channel when sharing. The directory must be new; even an existing empty directory is not overwritten. New heads / selections / requirements belong in a new packet; old packets remain unchanged.
 
+## Plan a large review
+
+When a complete packet exceeds its limits, use full local commit IDs and a new directory.
+
+```bash
+ergora run review plan PROJECT_DIR --repository-id PROJECT \
+  --base BASE_OID --head HEAD_OID --comparison merge-base \
+  --directory review-plan --target-loc 1500 --max-loc 2500 \
+  --max-diff-bytes 150000 --max-files 20 --emit-slices
+```
+
+The example shows the default limits. Use `--comparison base` for a direct comparison. `plan.json` counts each change once, including both names of a rename. It packs changed Python dependencies and shared configuration first, keeps cycles together and favors nearby files and test pairs. Check `oversize_indivisible` and `exceeded_limits` for files or cycles that cannot fit. The planner accepts up to 20,000 changes and 128 MiB of combined Git output.
+
+`interface_index.json` lists paths, public Python declarations and analysis limits. Check unresolved imports and omitted syntax. Python analysis covers up to 256 KiB per changed head file and 32 MiB total. Each proposed slice needs its own build and tests.
+
+`--emit-slices` adds `slices/*.json` and exact `.patch` files. Check `patch_sha256` and `evidence_attachable` before supplying a NUL-free UTF-8 patch with `--evidence-file` and `--repo-view HEAD_OID`. The flag checks a 4 MiB per-file budget. The selected workflow can impose tighter limits. A slice provides partial review evidence only.
+
+For existing packets, `ergora run review hotspots` also reports bounded `test_hygiene` hints for changed Python tests. Review long tests, nested helpers, private calls or patches, literal parameter rows versus changed definition lines, and tests without a visible assertion. These hints never determine acceptance.
+
 ## Verify and read offline
 
 Copy the entire material directory to another machine with Ergora installed to run the following without the source repository, Git command, model service, or control state:

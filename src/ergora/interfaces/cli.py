@@ -129,7 +129,7 @@ def _register_review_request_parsers(operations) -> None:
 
 
 def _register_review_parser(commands) -> None:
-    import ergora.development.review.packets as review_packets
+    from ergora.development.review import packets, partitions
 
     review = commands.add_parser("review", help="Collect review material and report original runs")
     operations = review.add_subparsers(dest="operation", required=True)
@@ -141,25 +141,26 @@ def _register_review_parser(commands) -> None:
     importer.add_argument("--subject", choices=("packet", "head"), default="packet")
     importer.add_argument("--review-scope", choices=("static-only", "verified-ci"), default="static-only")
     preparing = operations.add_parser("prepare", help="Read full local Git objects; never checkout, fetch or execute target code")
-    preparing.add_argument("repository", type=Path)
-    preparing.add_argument("--repository-id", required=True, help="Operator-asserted repository identity; not authenticated")
-    preparing.add_argument("--base", required=True, help="Full target commit ID")
-    preparing.add_argument("--head", required=True, help="Full candidate commit ID")
-    preparing.add_argument("--comparison", choices=("merge-base", "base"), default="merge-base")
-    preparing.add_argument("--requirements", type=Path, required=True, help="Path to a UTF-8 requirements file")
-    preparing.add_argument("--context", action="append", default=[], help="Exact repository-relative caller/config file; repeatable")
-    preparing.add_argument("--evidence", action="append", type=Path, default=[], help="Operator-supplied UTF-8 check output; repeatable, not trusted automatically")
-    preparing.add_argument("--max-source-bytes", type=int, default=review_packets.DEFAULT_REVIEW_MAX_SOURCE_BYTES, help="Full Git material limit (default 5000000, up to 10000000); no truncation")
-    preparing.add_argument("--directory", type=Path, required=True, help="New directory; never overwrites an existing packet")
+    planning = operations.add_parser("plan", help="Partition a local Git diff into proposed review slices")
     collecting = operations.add_parser("collect", help="Read one same-repository PR/MR and local exact objects; provider GET only")
-    collecting.add_argument("repository", type=Path)
+    for operation in (preparing, collecting, planning):
+        operation.add_argument("repository", type=Path)
+        operation.add_argument("--directory", type=Path, required=True, help="New directory, never overwritten")
+    for operation in (preparing, planning):
+        operation.add_argument("--repository-id", required=True, help="Operator-asserted repository identity; not authenticated")
+        operation.add_argument("--base", required=True, help="Full target commit ID")
+        operation.add_argument("--head", required=True, help="Full candidate commit ID")
+        operation.add_argument("--comparison", choices=("merge-base", "base"), default="merge-base")
+    for operation in (preparing, collecting):
+        operation.add_argument("--requirements", type=Path, required=True, help="Path to a UTF-8 requirements file")
+        operation.add_argument("--context", action="append", default=[], help="Exact repository-relative caller/config file; repeatable")
+        operation.add_argument("--evidence", action="append", type=Path, default=[], help="Operator-supplied UTF-8 check output; repeatable, not trusted automatically")
+        operation.add_argument("--max-source-bytes", type=int, default=packets.DEFAULT_REVIEW_MAX_SOURCE_BYTES, help="Full Git material limit (default 5000000, up to 10000000); no truncation")
     collecting.add_argument("--binding", type=Path, required=True, help="GitHub/GitLab binding JSON; credentials only through token_env")
     collecting.add_argument("--number", required=True, help="Repository PR number or project MR iid")
-    collecting.add_argument("--requirements", type=Path, required=True, help="Path to a UTF-8 requirements file")
-    collecting.add_argument("--context", action="append", default=[], help="Exact repository-relative caller/config file; repeatable")
-    collecting.add_argument("--evidence", action="append", type=Path, default=[], help="Operator-supplied UTF-8 checks; repeatable, unverified")
-    collecting.add_argument("--max-source-bytes", type=int, default=review_packets.DEFAULT_REVIEW_MAX_SOURCE_BYTES, help="Complete Git material limit (default 5000000, up to 10000000)")
-    collecting.add_argument("--directory", type=Path, required=True, help="New source directory; never replaces an existing one")
+    for key, default in partitions.DEFAULT_LIMITS.items():
+        planning.add_argument("--" + key.replace("_", "-"), type=int, default=default)
+    planning.add_argument("--emit-slices", action="store_true")
     source_read = operations.add_parser("read-source", help="Read and verify a complete saved PR/MR source offline")
     source_read.add_argument("directory", type=Path)
     source_read.add_argument("--sha256", help="Independently obtained source.json SHA256")
@@ -1027,13 +1028,18 @@ def _handle_review_request(args) -> int:
 
 
 def _handle_review(args) -> int:
-    import ergora.development.review.packets as review_packets
+    from ergora.development.review import packets, partitions, sources
 
     if args.operation == "import-preflight":
         from ergora.development.review import preflight
 
         return _emit(preflight.import_preflight(args.packet, args.output, sarif=args.sarif, checks=args.checks,
                                                 selection=(args.subject, args.review_scope)))
+    if args.operation == "plan":
+        selection = partitions.ReviewRange(args.repository_id, args.base, args.head, args.comparison)
+        limits = {key: getattr(args, key) for key in partitions.DEFAULT_LIMITS}
+        return _emit(partitions.plan(args.repository, selection, destination=args.directory,
+                                     emit_slices=args.emit_slices, **limits))
     if args.operation == "hotspots":
         from ergora.development.review.hotspot_tool import render
 
@@ -1041,24 +1047,14 @@ def _handle_review(args) -> int:
         return 0
     if args.operation in ("prepare-input", "prepare-graph-task", "prepare-finding", "verify-input", "report"):
         return _handle_review_request(args)
-    if args.operation in ("collect", "read-source"):
-        import ergora.development.review.sources as review_sources
-
-        output = (review_sources.collect(
-            definition_bundles.read_json(args.binding), args.number, args.repository,
-            requirements=args.requirements, destination=args.directory, context_paths=args.context,
-            evidence=args.evidence, max_source_bytes=args.max_source_bytes)
-            if args.operation == "collect"
-            else review_sources.read(args.directory, sha256=args.sha256))
-        return _emit(output)
-    if args.operation == "prepare":
-        output = review_packets.prepare(
-            args.repository, repository_id=args.repository_id, base=args.base,
-            head=args.head, requirements=args.requirements, destination=args.directory,
-            context_paths=args.context, evidence=args.evidence, comparison=args.comparison,
-            max_source_bytes=args.max_source_bytes)
-        return _emit(output)
-    operation = review_packets.read if args.operation == "read" else review_packets.verify
+    if args.operation in ("collect", "prepare"):
+        material = dict(requirements=args.requirements, destination=args.directory, context_paths=args.context,
+                        evidence=args.evidence, max_source_bytes=args.max_source_bytes)
+        if args.operation == "collect":
+            return _emit(sources.collect(definition_bundles.read_json(args.binding), args.number, args.repository, **material))
+        return _emit(packets.prepare(args.repository, repository_id=args.repository_id, base=args.base,
+                                     head=args.head, comparison=args.comparison, **material))
+    operation = {"read-source": sources.read, "read": packets.read, "verify": packets.verify}[args.operation]
     return _emit(operation(args.directory, sha256=args.sha256))
 
 

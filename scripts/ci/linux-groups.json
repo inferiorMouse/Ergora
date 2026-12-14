@@ -66,6 +66,7 @@
       "tests/test_project_configuration.py",
       "tests/test_review_hotspots.py",
       "tests/test_review_packets.py",
+      "tests/test_review_partitions.py",
       "tests/test_artifact_query.py",
       "tests/test_large_artifacts.py",
       "tests/test_task_mcp.py"
