@@ -59,6 +59,7 @@ from ergora.autopilot._types import (
 )
 from ergora.evidence.mcp_cleanup import require_same_git_repository
 from ergora.improvement import lessons, rsi_policy
+from ergora.operations.tools import execution_capability_matrix
 from ergora.storage.assets import (
     canonical_json_bytes,
     canonical_sha256,
@@ -1037,6 +1038,25 @@ def _resolve_project_skills(state: State, stub_run: dict) -> dict[str, Path]:
     return sources
 
 
+def _freeze_execution_capabilities(admission: dict, tool_bindings: dict) -> None:
+    operations = set()
+    if admission.get("workspace_dir"):
+        operations.update(("workspace_shell", "resource_limits"))
+    if admission.get("acceptance_command"):
+        operations.add("strict_acceptance")
+    for route in admission["routes"]:
+        if route.get("mode") == "task-mcp":
+            if route.get("tool") == "antigravity-cli":
+                operations.add("task_mcp_filesystem")
+            elif route.get("tool") == "codex":
+                operations.add("codex_task_mcp")
+    if any(row["capability"] == "job.local" for row in tool_bindings.values()):
+        operations.update(("local_blackbox", "blackbox_landlock", "resource_limits"))
+    if operations:
+        matrix = execution_capability_matrix(acceptance=True if "strict_acceptance" in operations else None)
+        admission["execution_capabilities"] = {name: matrix[name] for name in sorted(operations)}
+
+
 def _prepare_start_admission(
     state: State,
     config: dict[str, Any],
@@ -1145,6 +1165,8 @@ def _prepare_start_admission(
         admission,
         workspace_authorized=any(_workspace.workspace_authorized(config, leaf) for leaf in effective_leaves),
     )
+    if opts.leaf_runner is None:
+        _freeze_execution_capabilities(admission, bound.tool_bindings)
     repo_paths = _admit_repo_view_paths(
         _admission_stub_run(config, effective_leaves, initial_context, admission=admission), repo_paths, project,
     )

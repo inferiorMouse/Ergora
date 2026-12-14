@@ -40,6 +40,7 @@ from ergora.interfaces.keybindings import (
     save_keybindings,
 )
 from ergora.interfaces.tui import MODE_ORDER, TuiLaunchConfig, run_tui
+from ergora.operations.tools import execution_capability_matrix
 from ergora.storage.state import State
 
 _OPTIONAL_EXTRAS: tuple[tuple[str, str], ...] = (
@@ -228,6 +229,7 @@ def handle_doctor(args: Any) -> int:
         "local_animation_packs": len(packs),
         "keybindings_path": str(keybindings_path(state.root)),
         "optional_extras": extras,
+        "execution_capabilities": execution_capability_matrix(),
     }
     if args.as_json:
         return _emit_json(payload)
@@ -237,6 +239,9 @@ def handle_doctor(args: Any) -> int:
     print(f"  Local anim packs  : {payload['local_animation_packs']}")
     print(f"  Keybindings       : {payload['keybindings_path']}")
     print("  Optional extras   : " + ", ".join(f"{k}={'ok' if v else 'missing'}" for k, v in extras.items()))
+    print(f"  {'Operation':24} {'Requested':36} Effective")
+    for operation, row in payload["execution_capabilities"].items():
+        print(f"  {operation:24} {row['requested']:36} {row['effective']}")
     return 0
 
 

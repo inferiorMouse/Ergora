@@ -102,7 +102,7 @@ def submit_exploratory_probe(state, run_id: str, parent_operation_id: str, argum
 
     req = entry["probe_request"]
     request = {**req, "command": [*req["command"], *arguments]}
-    intent = job_tool.prepare("local", state, identity["project"], identity["project_revision"], request)
+    intent = job_tool.prepare("local", state, identity["project"], identity["project_revision"], request, deadline=deadline)
     return job_tool.run(state, {**identity, "operation_id": operation_id, "intent": intent}, req["timeout_seconds"],
                         stopped, deadline=deadline)
 

@@ -19,6 +19,7 @@ from ergora.runtime import budget_clock, gpu_guard, gpu_pool, processes
 from ergora.runtime.jobs import JobHandle, JobSpec, get_job_runner
 from ergora.runtime.jobs.contract import BLACKBOX_KIND, DeclaredOutput, JobPreparationStopped, resource_name
 from ergora.runtime.jobs.local import GpuLease
+from ergora.runtime.jobs.local_worker import probe_blackbox_isolation
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore
 from ergora.storage.assets import (
     canonical_json_bytes,
@@ -131,7 +132,7 @@ def _validate_declarations(intent):
 
 
 
-def prepare(provider, state, project_id, revision, request):
+def prepare(provider, state, project_id, revision, request, *, deadline=None):
     project = state.project(project_id)
     if project["revision"] != revision:
         raise ValueError("Project revision changed before job admission")
@@ -153,6 +154,12 @@ def prepare(provider, state, project_id, revision, request):
     spec = _spec(intent, "admission", request["timeout_seconds"])
     _validate_declarations(intent)
     if provider == "local":
+        if spec.blackbox and spec.isolation == "isolated_env":
+            intent["qualified_cpu_profile"] = "isolated_env"
+        elif spec.blackbox:
+            limit = time.monotonic() + min(spec.timeout_seconds, 5)
+            qualified = probe_blackbox_isolation(spec.isolation, min(deadline, limit) if deadline is not None else limit)
+            intent["qualified_cpu_profile"] = qualified["effective_isolation"]
         if bool(spec.gpu_count) != ("gpu_pool_selection" in intent):
             raise ValueError("Local GPU count requires an admitted pool selection")
         if spec.gpu_count:
@@ -412,14 +419,9 @@ def _submit_timeout(folder, intent_seconds, timeout, deadline):
 def run(state, identity, timeout, stop_requested, *, deadline):
     identity = deepcopy(identity)
     operation_id, intent = identity["operation_id"], identity["intent"]
-    request = {k: v for k, v in intent.items() if k != "provider" and not (intent["provider"] == "local" and k == "working_directory")}
-    if prepare(intent["provider"], state, identity["project"], identity["project_revision"], request) != intent:
-        raise ValueError("Graph job differs from its frozen admission")
     folder = _directory(state, operation_id)
     folder.mkdir(parents=True, exist_ok=False, mode=0o700)
     write_immutable_record(folder / "intent.json", identity)
-    lease = partial(_lease, state, identity, folder, stop_requested) if "gpu_pool_selection" in intent else None
-    runner = _runner(intent, folder, gpu_lease=lease, stop_requested=stop_requested)
     authority = {"authority": intent.get("authority", "official")} if is_blackbox(intent) else {}
     def unsent(stopped):
         terminal = {"operation_id": operation_id, "status": "not_dispatched", **authority}
@@ -431,6 +433,23 @@ def run(state, identity, timeout, stop_requested, *, deadline):
     stopped = stop_requested()
     if stopped or deadline - time.monotonic() < 1:
         return unsent(stopped)
+    request = {k: v for k, v in intent.items() if k not in ("provider", "qualified_cpu_profile")
+               and not (intent["provider"] == "local" and k == "working_directory")}
+    try:
+        admitted = prepare(intent["provider"], state, identity["project"], identity["project_revision"], request,
+                           deadline=deadline)
+    except (JobPreparationStopped, ValueError):
+        stopped = stop_requested()
+        if stopped or deadline - time.monotonic() < 1:
+            return unsent(stopped)
+        raise
+    if admitted != intent:
+        raise ValueError("Graph job differs from its frozen admission")
+    stopped = stop_requested()
+    if stopped or deadline - time.monotonic() < 1:
+        return unsent(stopped)
+    lease = partial(_lease, state, identity, folder, stop_requested) if "gpu_pool_selection" in intent else None
+    runner = _runner(intent, folder, gpu_lease=lease, stop_requested=stop_requested)
     def check_preparation():
         if stop_requested() or time.monotonic() >= deadline:
             raise InterruptedError("Job preparation stopped before submission")
@@ -539,7 +558,11 @@ def _execution_controls(intent, handle, raw):
     enforced = mode != "isolated_env"
     if mode not in permitted or controls["confinement_enforced"] is not enforced:
         raise ValueError("Local Job execution differs from its isolation grant")
-    return {key: controls[key] for key in ("effective_isolation", "confinement_enforced", "verifier_sha256")}
+    expected_device = "CUDA_VISIBLE_DEVICES" if intent.get("gpu_count") else "host"
+    if controls.get("network_isolated") is not (mode == "bwrap") or controls.get("device_control") != expected_device:
+        raise ValueError("Local Job network or device controls differ from its execution profile")
+    return {key: controls[key] for key in ("effective_isolation", "confinement_enforced", "verifier_sha256",
+                                           "network_isolated", "device_control")}
 
 
 def _verify_execution_controls(folder, intent, handle, output):
@@ -557,6 +580,11 @@ def _verify_execution_controls(folder, intent, handle, output):
     if hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError(f"Original Job {name} receipt changed")
     controls = _execution_controls(intent, handle, raw)
+    # Original local outputs projected only the isolation and verifier. Always
+    # authenticate and validate the complete raw controls before comparing them.
+    details = {"network_isolated", "device_control"}
+    if "qualified_cpu_profile" not in intent and details.isdisjoint(output):
+        controls = {key: value for key, value in controls.items() if key not in details}
     if any(key not in output or output[key] != value for key, value in controls.items()):
         raise ValueError("Recorded Job execution differs from its original provider receipt")
 
@@ -664,7 +692,7 @@ def _verify_result(state, folder, terminal, output, *, selected):
 
 def observe(state, identity, request) -> dict:
     folder = _directory(state, identity["operation_id"])
-    intent = {k: v for k, v in identity["intent"].items() if k != "provider" and not (identity["intent"]["provider"] == "local" and k == "working_directory")}
+    intent = {k: v for k, v in identity["intent"].items() if k not in ("provider", "qualified_cpu_profile") and not (identity["intent"]["provider"] == "local" and k == "working_directory")}
     if canonical_sha256(intent) != canonical_sha256(request):
         raise ValueError("Job selection differs from its frozen input")
     try:

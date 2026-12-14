@@ -321,7 +321,8 @@ def _turn_metrics(raw: bytes) -> tuple[ProviderMetrics, dict]:
     usage = fields(terminal[0].get("usage"))
     counters = TokenUsage(token(usage.get("input_tokens")), token(usage.get("cached_input_tokens")),
                           token(usage.get("output_tokens")), True if usage else None)
-    return ProviderMetrics(model, counters, complete_sum((counters.input_tokens, counters.output_tokens))), usage
+    return ProviderMetrics(model, counters, complete_sum((counters.input_tokens, counters.output_tokens)),
+                           reasoning_tokens=usage.get("reasoning_output_tokens")), usage
 
 
 def historical_usage(output: Path) -> tuple[dict | None, int | None]:

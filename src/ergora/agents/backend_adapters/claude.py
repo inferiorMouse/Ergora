@@ -73,7 +73,7 @@ class ClaudeCodeBackend(AgentBackend):
         if total is None:
             total = complete_sum((counters.input_tokens, counters.cached_input_tokens,
                                   token(usage.get("cache_creation_input_tokens")), counters.output_tokens))
-        return ProviderMetrics(unique_model(models), counters, total)
+        return ProviderMetrics(unique_model(models), counters, total, usage.get("cache_creation_input_tokens"))
 
     def executable(self) -> str:
         return "claude"

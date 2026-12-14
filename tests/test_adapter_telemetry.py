@@ -282,3 +282,59 @@ def test_deepseek_totals_include_retried_attempt_only_when_metered():
     events[0]["data"] = {"stream": []}
     unknown = backend.provider_metrics(json.dumps(native).encode())
     assert unknown.total_tokens is None and unknown.usage == TokenUsage()
+
+
+def test_normalized_counters_do_not_mutate_or_double_count_native_evidence(tmp_path):
+    backend = backends.for_binding({"tool": "codex"})
+    output = tmp_path / "attempt"
+    output.mkdir()
+    usage = {**_CODEX[1]["usage"], "reasoning_output_tokens": 5}
+    raw = _jsonl([{"type": "turn.completed", "usage": usage}])
+    (output / "stdout.txt").write_bytes(raw)
+    receipt, metrics = backend.decode_telemetry(output, "failed", 1.0, source="codex")
+    assert metrics.normalized_tokens() == {
+        "uncached_input_tokens": 24, "cache_read_tokens": 7, "cache_write_tokens": None,
+        "visible_output_tokens": 4, "reasoning_tokens": 5, "output_tokens": 9, "total_tokens": 40,
+    }
+    assert receipt.source_sha256 == hashlib.sha256(raw).hexdigest()
+    assert asdict(receipt)["usage"] == asdict(TokenUsage(31, 7, 9, True))
+    assert "reasoning_tokens" not in asdict(receipt)
+    for key in ("cached_input_tokens", "reasoning_output_tokens"):
+        invalid = _jsonl([{"type": "turn.completed", "usage": {**usage, key: 40}}])
+        with pytest.raises(ValueError, match="exceed"):
+            backend.provider_metrics(invalid).normalized_tokens()
+    partial = _jsonl([{"type": "turn.completed", "usage": {"input_tokens": 9}}])
+    assert backend.provider_metrics(partial).normalized_tokens()["uncached_input_tokens"] is None
+    separate = backends.for_binding({"tool": "claude-code"})
+    raw = _jsonl([{"type": "result", "usage": {"input_tokens": 3, "cache_read_input_tokens": 21,
+                                               "cache_creation_input_tokens": 6, "output_tokens": 2}}])
+    split = separate.provider_metrics(raw).normalized_tokens()
+    assert (split["uncached_input_tokens"], split["cache_write_tokens"], split["total_tokens"]) == (3, 6, 32)
+
+
+def test_failed_attempt_retains_provider_breakdown_on_retry(tmp_path, monkeypatch):
+    leaf = {"path": "root/review", "role": "reviewer", "readonly_safe": True}
+    run = {"project": "demo", "node_states": {leaf["path"]: {"attempts": 2}}}
+    first = {"node": leaf["path"], "round": 1, "agent_run_id": "a1"}
+    last = {**first, "agent_run_id": "a2"}
+    events = [{"event": name, "details": details} for name, details in [
+        ("leaf_dispatched", first), ("leaf_failed", {**first, "status": "failed", "elapsed_seconds": 1.0}),
+        ("failed_leaves_retried", {"round": 1, "retried_leaves": [leaf["path"]]}),
+        ("leaf_dispatched", last), ("leaf_completed", last),
+    ]]
+    observed = {"run": {"status": "failed"}, "telemetry": {"available": True, "total_tokens": 40,
+                "normalized_tokens": {"uncached_input_tokens": 24}}}
+    monkeypatch.setattr(agent_sources, "find_run", lambda *_: observed["run"])
+    monkeypatch.setattr(runs, "inspect_run", lambda *_: observed)
+    monkeypatch.setattr(observer_input, "_failed_signal", lambda *_: {})
+    failed = {}
+    assert observer_input._retry_costs(None, tmp_path, run, [leaf], events, failed_attempts=failed) == ({"a1": 40}, True)
+    assert failed["a1"]["usage"]["normalized_tokens"]["uncached_input_tokens"] == 24
+
+
+def test_inconsistent_provider_total_does_not_become_a_billed_count():
+    backend = backends.for_binding({"tool": "claude-code"})
+    raw = _jsonl([{"type": "result", "usage": {"input_tokens": 100, "output_tokens": 10, "total_tokens": 1}}])
+    metrics = backend.provider_metrics(raw)
+    with pytest.raises(ValueError, match="exceed provider total"):
+        metrics.normalized_tokens()

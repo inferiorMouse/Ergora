@@ -1235,10 +1235,16 @@ def _observe_telemetry(run: dict, storage: Path, run_id: str) -> dict | None:
         source = run["binding"]["tool"]
         # Offline readback uses the registered decoder without constructing a live binding.
         adapter = agent_backends._BACKENDS[components.COMPONENTS[source]["implementation"]]
-        current = adapter.telemetry(storage / run_id, receipt["termination_reason"], stamp, source=source)
+        current, metrics = adapter.decode_telemetry(storage / run_id, receipt["termination_reason"], stamp, source=source)
         if agent_sources.encode(asdict(current)) != raw:
             raise agent_sources.ArtifactIdentityError("Provider telemetry differs from the original attempt or source")
-        return {"available": current.evidence_state == "observed", **receipt}
+        observation = {"available": current.evidence_state == "observed", **receipt}
+        if observation["available"]:
+            try:
+                observation["normalized_tokens"] = metrics.normalized_tokens()
+            except ValueError as error:
+                observation.update(available=False, normalization_error=str(error))
+        return observation
     except (OSError, KeyError, ValueError, TypeError, RecursionError) as error:
         return {"available": False, **agent_sources.observation_failure(error)}
 

@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import time
+from functools import cached_property
 from pathlib import Path
 
 from ergora.execution.registered import PYTHON, STATE, Blocked, environment, read, require, settings, write
@@ -53,8 +54,9 @@ def process_deadline(deadline: dict | None, binding: dict | None = None) -> floa
 class Sandbox:
     """Trusted native processes inside the operator's existing Docker container."""
 
-    def __init__(self):
-        self.env = environment()
+    @cached_property
+    def env(self) -> dict[str, str]:
+        return environment()
 
     def probe(self) -> dict:
         config = settings()

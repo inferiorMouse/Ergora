@@ -3158,6 +3158,7 @@ def test_task_mcp_mode_config_cli_dispatch_and_fail_closed_guard(
     ]) == 0
     started_cli = json.loads(capsys.readouterr().out)
     assert started_cli["config"]["mode"] == "task-mcp"
+    assert started_cli["admission"]["execution_capabilities"]["task_mcp_filesystem"]["effective"] == "landlock-v3"
     assert started_cli["config"]["budget"]["max_concurrency"] == 3
     assert started_cli["config"]["budget"]["inactivity_timeout_seconds"] == 120
     assert started_cli["project_revision"] == state.project("ap-proj")["revision"]
@@ -9073,3 +9074,64 @@ def test_review_finding_clusters_have_fixed_anchors_and_keep_originals(path):
         assert row["fix"] in rendered
     assert json.loads(run["node_states"][_CORRECTNESS]["response_excerpt"])["findings"] == rows
     assert len(autopilot_cli.group_review_findings(rows)[0]["findings"]) == 3
+
+
+@pytest.mark.parametrize("abi", [0, 1, 3, 4])
+def test_execution_capability_matrix_distinguishes_operations(abi, monkeypatch):
+    from ergora.operations import tools
+
+    probe = landlock.LandlockProbe(bool(abi), abi, "linux", "fixture", landlock.FS_TRUNCATE if abi >= 3 else 0, "")
+    monkeypatch.setattr(landlock, "probe_landlock", lambda: probe)
+    monkeypatch.setattr(tools, "_cgroup_delegation", lambda: {"pids": False, "memory": False})
+    matrix = tools.execution_capability_matrix()
+    assert (matrix["task_mcp_filesystem"]["effective"] != "unavailable") == bool(abi)
+    assert (matrix["blackbox_landlock"]["effective"] == "supported") == (abi >= 3)
+    assert (matrix["strict_acceptance"]["effective"] == "unverified") == (abi >= 4)
+    assert matrix["workspace_shell"]["effective"] == "advisory"
+    assert not any(matrix["resource_limits"]["delegated"].values())
+
+
+def test_denied_blackbox_profile_blocks_before_dispatch(tmp_path, monkeypatch):
+    from ergora.agents import job_tool
+    from ergora.operations import tools
+    from ergora.runtime.jobs import local_worker
+
+    state, _ = _make_project(tmp_path)
+    monkeypatch.setattr(landlock, "probe_landlock", lambda: landlock.LandlockProbe(True, 1, "linux", "", 0, ""))
+    monkeypatch.setattr(local_worker.shutil, "which", lambda _: "bwrap")
+    monkeypatch.setattr(local_worker, "_profile_runs", lambda *_: False)
+    monkeypatch.setattr(job_tool, "_runner", lambda *_: pytest.fail("unsupported experiment dispatched"))
+    matrix = tools.execution_capability_matrix(deadline=time.monotonic() + 3)
+    assert matrix["local_blackbox"]["effective"] == "unavailable"
+    intent = {"command": ["true"], "timeout_seconds": 5, "authority": "exploratory", "provider": "local",
+              "working_directory": state.project("demo-proj")["repo"]}
+    with pytest.raises(ValueError, match="confinement"):
+        job_tool.run(state, {"operation_id": "a" * 32, "intent": intent, "project": "demo-proj",
+                             "project_revision": state.project("demo-proj")["revision"]}, 5, lambda: False,
+                     deadline=time.monotonic() + 5)
+    controls = {"effective_isolation": "bwrap", "confinement_enforced": True, "network_isolated": True,
+                "device_control": "host", "verifier_sha256": "a" * 64}
+    assert job_tool._execution_controls(intent, None, json.dumps(controls).encode()) == controls
+    with pytest.raises(ValueError, match="network"):
+        job_tool._execution_controls(intent, None, json.dumps({**controls, "network_isolated": False}).encode())
+
+
+def test_blackbox_requalification_stop_retains_unsent_terminal(tmp_path, monkeypatch):
+    from ergora.agents import job_tool
+
+    state, _ = _make_project(tmp_path)
+    stopped = False
+
+    def interrupt(*args):
+        nonlocal stopped
+        stopped = True
+        raise job_tool.JobPreparationStopped("stopped")
+
+    monkeypatch.setattr(job_tool, "probe_blackbox_isolation", interrupt)
+    project = state.project("demo-proj")
+    identity = {"operation_id": "d" * 32, "project": "demo-proj", "project_revision": project["revision"],
+                "intent": {"command": ["true"], "timeout_seconds": 5, "authority": "exploratory",
+                           "provider": "local", "working_directory": project["repo"], "qualified_cpu_profile": "bwrap"}}
+    terminal = job_tool.run(state, identity, 5, lambda: stopped, deadline=time.monotonic() + 5)
+    assert terminal["status"] == "not_dispatched" and "timeout_source" not in terminal
+    assert not (state.root / "graph-jobs" / identity["operation_id"] / "submit-attempt.json").exists()

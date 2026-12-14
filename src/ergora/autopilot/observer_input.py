@@ -250,7 +250,8 @@ def _completed(state, directory, run, project, snapshot, *, verified_excerpts=Fa
     _store.external_context(directory, run["initial_context"], verify=True)
     events = _events_for(directory, run)
     attempts = {}
-    retried, metered_retried = _retry_costs(state, directory, run, leaves, events)
+    failed_attempts: dict[str, dict] = {}
+    retried, metered_retried = _retry_costs(state, directory, run, leaves, events, failed_attempts=failed_attempts)
     tokens = sum(count for count in retried.values() if type(count) is int)
     metered_agents = metered_retried
     has_jobs = False
@@ -327,7 +328,7 @@ def _completed(state, directory, run, project, snapshot, *, verified_excerpts=Fa
     return {"project": project, "run": run_id, "state_sha256": run["state_sha256"], "root": root,
             "manifest": str(directory / "manifest"), "manifest_digest": checked["digest"],
             **({"frozen_incumbent": root["digest"]} if selected_benchmark else {}),
-            "events": events, "attempts": attempts, "context": run["initial_context"],
+            "events": events, "attempts": attempts, "failed_attempts": failed_attempts, "context": run["initial_context"],
             "wall_seconds": _seconds(run["execution_elapsed_seconds"]), "tokens": tokens if metered_agents and not has_jobs else None,
             **({"agent_tokens": tokens if metered_agents else None} if has_jobs else {}),
             "max_concurrency": _scheduler._effective_max_concurrency(run),
@@ -728,7 +729,7 @@ def _require_reopen_eligibility(run: dict[str, Any], leaf: dict[str, Any], end: 
 
 def _verify_dispatched_reopened_attempt(
     state, directory, run, leaf, dispatch, end, reopen_name: str,
-) -> tuple[int | None, bool]:
+) -> tuple[int | None, dict | None]:
     attempt = dispatch["agent_run_id"]
     if "capability" in leaf or end.get("agent_run_id") != attempt:
         raise ValueError("Retry differs from the original read-only Agent attempt")
@@ -736,7 +737,7 @@ def _verify_dispatched_reopened_attempt(
     if agent_sources.find_run(state, run["project"], attempt) is None:
         if _is_pre_launch_nonlaunch_failure(state, attempt, end):
             _seconds(end["elapsed_seconds"])
-            return 0, True
+            return 0, None
         raise ValueError("Reopened retry attempt lacks a readable native run record")
     observed = runs.inspect_run(state, run["project"], attempt)
     if end.get("status") == "cancelled" and observed["run"].get("status") == "cancelled":
@@ -752,19 +753,13 @@ def _verify_dispatched_reopened_attempt(
         )
         _seconds(end["elapsed_seconds"])
         _require_intact_telemetry(observed, attempt)
-        count = _attempt_tokens(state, observed, attempt)
-        if type(count) is int and count >= 0:
-            return count, True
-        return None, False
-    _failed_signal(directory, run, leaf, observed, dispatch, end)
-    _seconds(end["elapsed_seconds"])
-    count = _attempt_tokens(state, observed, attempt)
-    if type(count) is int and count >= 0:
-        return count, True
-    return None, False
+    else:
+        _failed_signal(directory, run, leaf, observed, dispatch, end)
+        _seconds(end["elapsed_seconds"])
+    return _attempt_tokens(state, observed, attempt), observed.get("telemetry", observed.get("native_usage"))
 
 
-def _retry_costs(state, directory, run, leaves, events) -> tuple[dict[str, int | None], bool]:
+def _retry_costs(state, directory, run, leaves, events, *, failed_attempts=None) -> tuple[dict[str, int | None], bool]:
     """Bind each overwritten failure to its native receipt and the same-round replacement dispatch."""
     paths = {leaf["path"]: leaf for leaf in leaves}
     history = _collect_retry_history(events)
@@ -805,11 +800,15 @@ def _retry_costs(state, directory, run, leaves, events) -> tuple[dict[str, int |
                 next_event = steps[offset + 3][1]
                 if attempt in costs or next_event.get("agent_run_id") == attempt:
                     raise ValueError("Retry differs from the original read-only Agent attempt")
-                count, ok_meter = _verify_dispatched_reopened_attempt(
+                count, usage = _verify_dispatched_reopened_attempt(
                     state, directory, run, leaf, dispatch, end, reopen_name,
                 )
                 costs[attempt] = count
-                metered = metered and ok_meter
+                metered = metered and count is not None
+                if failed_attempts is not None:
+                    failed_attempts[attempt] = {"node": path, "status": end.get("status", "failed"),
+                                                "elapsed_seconds": end["elapsed_seconds"], "tokens": count,
+                                                "usage": usage}
                 offset += 3
                 continue
             raise ValueError("Missing original dispatch, failure or retry event")

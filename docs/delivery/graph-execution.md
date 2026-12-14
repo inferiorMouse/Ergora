@@ -16,6 +16,12 @@ Final module verification for source tree `c7e6982fcc52e38e18525f4990ec2e4dd5705
 
 [Original finite-controller decision](https://github.com/inferiorMouse/Ergora/blob/c973f70a50f32ee579242a8a2d60895df9aad2e1/docs/architecture/decisions/0011-finite-training-cycle-controller-and-flock-veto.md)
 
+## Execution diagnostics
+
+Doctor reports operation-specific isolation prerequisites. Active tool checks qualify a disposable CPU profile within the probe budget. Local black-box admission checks confinement and the worker rechecks the real mounts. Original Job output retains network and device controls. Observer readback derives cache and output counts without changing sealed telemetry and includes failed retries. Missing counters stay unknown.
+
+Linux source checks passed 55 focused cases and 79 governance and architecture cases after extracting admission diagnostics. Preset synchronization, code maps, Ruff and changed-file Pyright passed. Physical devices and original workload measurements remain unqualified.
+
 ## Codex provider selection
 
 The earlier warning let `troubleshoot-loop` start diagnosis before a downstream Codex leaf ignored a custom provider. Linux tests now verify zero dispatches with and without an API key. Local Codex command fixtures checked explicit custom and built-in routing, inference-only filtering and failure guidance when the user configuration changes after admission. The receipt retains the ignored-provider flag without the provider name or path. The Autopilot, model switching, preset and governance suites passed 369 tests. Another 41 adapter, graph and recovery tests and 35 architecture checks passed, along with preset synchronization, Ruff and production Pyright. Live provider access remains untested. [Operator guide](../operations/autopilot.md)

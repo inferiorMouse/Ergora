@@ -10,6 +10,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -75,6 +76,17 @@ def _gpu_device_paths(uuids):
     return None
 
 
+def supports_blackbox_landlock(probe: landlock.LandlockProbe) -> bool:
+    return bool(probe.supported and probe.handled_access_fs & landlock.FS_TRUNCATE and (probe.abi_version or 0) >= 3)
+
+
+def probe_blackbox_isolation(requested: str | None, deadline: float) -> dict:
+    """Qualify only a disposable CPU profile. The worker repeats this with actual mounts and devices."""
+    with tempfile.TemporaryDirectory(prefix="job-probe-") as scratch:
+        controls, _ = _isolation(requested, Path(scratch), (), {"PATH": os.defpath}, (), deadline)
+        return controls
+
+
 def _isolation(requested, cwd, readonly, env, devices, deadline, *, probe_argv=("/bin/true",)):
     controls = {"network_isolated": False, "device_control": "CUDA_VISIBLE_DEVICES" if devices else "host"}
     if requested == "isolated_env":
@@ -91,7 +103,7 @@ def _isolation(requested, cwd, readonly, env, devices, deadline, *, probe_argv=(
     if requested in ("auto_bwrap_or_fallback", "landlock"):
         probe = landlock.probe_landlock()
         # Sealed inputs require the kernel to mediate truncation outside the writable workspace.
-        if probe.supported and probe.handled_access_fs & landlock.FS_TRUNCATE:
+        if supports_blackbox_landlock(probe):
             nodes = _gpu_device_paths(devices)
             if nodes is not None:
                 policy = landlock.build_policy("landlock-workspace", workspace=cwd, extra_readonly_paths=readonly,

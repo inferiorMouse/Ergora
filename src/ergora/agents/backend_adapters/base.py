@@ -37,14 +37,48 @@ class TokenUsage:
 
 
 @dataclass(frozen=True)
-class ProviderMetrics:
+class _ReportedMetrics:
     observed_model_id: str | None = None
     usage: TokenUsage = field(default_factory=TokenUsage)
     total_tokens: int | None = None
 
 
+@dataclass(frozen=True)
+class ProviderMetrics(_ReportedMetrics):
+    # Optional native observations are projections only. Never extend the sealed receipt.
+    cache_write_tokens: object = None
+    reasoning_tokens: object = None
+
+    def normalized_tokens(self) -> dict[str, int | None]:
+        usage = self.usage
+        inputs = token(usage.input_tokens)
+        reads = token(usage.cached_input_tokens)
+        output = token(usage.output_tokens)
+        reasoning = token(self.reasoning_tokens)
+        uncached = visible = None
+        if usage.cache_included_in_input is False:
+            uncached = inputs
+        elif usage.cache_included_in_input is True and inputs is not None and reads is not None:
+            if reads > inputs:
+                raise ValueError("Cache reads exceed inclusive input")
+            uncached = inputs - reads
+        if output is not None and reasoning is not None:
+            if reasoning > output:
+                raise ValueError("Reasoning exceeds inclusive output")
+            visible = output - reasoning
+        total = token(self.total_tokens)
+        if total is not None and total < (inputs or 0) + (output or 0):
+            raise ValueError("Input and output exceed provider total")
+        writes = self.cache_write_tokens
+        write_count = complete_sum(token(v) for v in writes) if isinstance(writes, tuple) else token(writes)
+        return {"uncached_input_tokens": uncached, "cache_read_tokens": reads,
+                "cache_write_tokens": write_count, "output_tokens": output,
+                "visible_output_tokens": visible, "reasoning_tokens": reasoning,
+                "total_tokens": total}
+
+
 @dataclass(frozen=True, kw_only=True)
-class AdapterTelemetry(ProviderMetrics):
+class AdapterTelemetry(_ReportedMetrics):
     attempt_id: str
     monotonic_seconds: float
     source: str
@@ -230,6 +264,11 @@ class AgentBackend(ABC):
 
     @classmethod
     def telemetry(cls, output: Path, reason: TerminationReason, monotonic_seconds: float, *, source: str) -> AdapterTelemetry:
+        return cls.decode_telemetry(output, reason, monotonic_seconds, source=source)[0]
+
+    @classmethod
+    def decode_telemetry(cls, output: Path, reason: TerminationReason, monotonic_seconds: float,
+                         *, source: str) -> tuple[AdapterTelemetry, ProviderMetrics]:
         """Decode and hash the same bounded bytes from this attempt's fixed provider artifact."""
         metrics = ProviderMetrics()
         digest = None
@@ -246,7 +285,7 @@ class AgentBackend(ABC):
         return AdapterTelemetry(attempt_id=output.name, source=source, termination_reason=reason,
                                 monotonic_seconds=monotonic_seconds, observed_model_id=metrics.observed_model_id,
                                 usage=metrics.usage, total_tokens=metrics.total_tokens,
-                                source_artifact=cls.telemetry_artifact, source_sha256=digest, evidence_state=state)
+                                source_artifact=cls.telemetry_artifact, source_sha256=digest, evidence_state=state), metrics
 
     progress_event_key = "type"
     progress_events: tuple[str, ...] = ()

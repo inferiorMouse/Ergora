@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+[Execution diagnostics](delivery/graph-execution.md#execution-diagnostics) distinguish host prerequisites from Job controls and report normalized provider tokens alongside original attempt evidence.
+
 Engineering review now freezes the verification scope, records unverified external PR-description test/CI prose in `limitations` under `static-only`, specifies canonical `findings[].file` paths, and reports exact duplicate findings once with every source. [Review evidence and dispatch order](delivery/bundled-presets.md#engineering-review)
 
 Autopilot pins project Skills to individual leaves by digest. The starter selects the optimization loop, and the seven-leaf specialist preset remains available for read-only screening. [Project Skills and optimization presets](delivery/bundled-presets.md#project-skills-and-optimization-presets)
