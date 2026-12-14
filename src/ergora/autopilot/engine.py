@@ -877,7 +877,12 @@ def _admit_workspace_dir(state: State, config: dict[str, Any], *, check_git_root
 
 
 def _attach_workspace_admission(
-    state: State, config: dict[str, Any], initial_context: dict[str, Any], admission: dict[str, Any],
+    state: State,
+    config: dict[str, Any],
+    initial_context: dict[str, Any],
+    admission: dict[str, Any],
+    *,
+    workspace_authorized: bool = True,
 ) -> None:
     has_acc = config.get("acceptance_command") is not None
     if has_acc:
@@ -897,6 +902,8 @@ def _attach_workspace_admission(
     else:
         resolved = _admit_workspace_dir(state, config, check_git_root=True)
     if resolved is not None:
+        if workspace_authorized:
+            _workspace.verify_workspace_clean_for_admission(resolved)
         initial_context["workspace_baseline_head"] = _workspace.git_head(resolved)
         initial_context["workspace_identity"] = _workspace.workspace_identity(resolved)
         admission["workspace_dir"] = str(resolved)
@@ -1131,7 +1138,13 @@ def _prepare_start_admission(
     )
     _bind_revision_target(admission, config, bundled, effective_leaves)
     admission["resolved_timeouts"] = bound.resolved_timeouts
-    _attach_workspace_admission(state, config, initial_context, admission)
+    _attach_workspace_admission(
+        state,
+        config,
+        initial_context,
+        admission,
+        workspace_authorized=any(_workspace.workspace_authorized(config, leaf) for leaf in effective_leaves),
+    )
     repo_paths = _admit_repo_view_paths(
         _admission_stub_run(config, effective_leaves, initial_context, admission=admission), repo_paths, project,
     )

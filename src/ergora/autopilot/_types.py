@@ -171,6 +171,8 @@ class DispatchTicket:
     round_start_head: str | None = None
     require_repo_view: bool = False
     trial_review: bool = False
+    expected_trial_candidate: str | None = None
+    expected_trial_comparator: str | None = None
     acceptance_command: dict[str, Any] | None = None
     strip_commit_subjects: bool = False
     capture_reserve_seconds: float = 0.0
@@ -193,6 +195,8 @@ class RunVerificationPolicy:
     mcp_identity: dict | None = None
     require_repo_view: bool = False
     trial_review: bool = False
+    expected_trial_candidate: str | None = None
+    expected_trial_comparator: str | None = None
 
 
 @dataclass(frozen=True)

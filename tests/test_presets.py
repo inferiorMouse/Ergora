@@ -31,8 +31,8 @@ _PRESET_BUNDLE_DIGESTS = {
     'evidence-report': '1cf391dcfd0a22a56f1fadf9bcb924bb932c0952dc2d22272c6be3cb55ebf694',
     'optimization-report': 'a7a0c2dc172fbc74149ffc509a99da9f5090e0a3d2c37c8cb8bbd761f0b6424f',
     'template-forge': '425a2d60a8139d236a321f3d43ce9d6ac10e17c9b2a267cc24c0677f5b8d297b',
-    'training-optimization-loop': 'a70c911102db08d91d8df3ee4c22e64b3a2084f751bc949908b1c2e94be99bb4',
-    'training-optimization-fork': '0fca8d98b5fc7df9af71d9dc2ff46725e0c0e6426c32e55b21f06b8b0235f6b6',
+    'training-optimization-loop': '9eb5f85d14980e1673cc4a765c387a9dd528f2fdf4f20bca5c00afc4468905c9',
+    'training-optimization-fork': 'f6d857d7961c5d495784ee94f407ab4b9952f8a9b172c0cd8e603bbb400e4578',
     'dev-loop': '0725ca263eef0bf0240ad5b28bd2b1abeeb8485bfb34b87b691c63a5ad4e558b',
     'troubleshoot-loop': '7f4f90dfe3644dfe6614bea7357a9da44d4b7332c4eaa2c68690d94dc7f6f8f2',
 }
@@ -184,8 +184,8 @@ def test_sync_shared_skill_advances_the_closure_and_preserves_released_installs(
         'root/propose': 'blind_problem_brief',
         'root/review': 'reviewer_factual_manifest',
     }
-    assert old_fork['root']['version'] == '1.0.5'
-    assert new_fork['root']['version'] == '1.0.6'
+    assert old_fork['root']['version'] == '1.0.6'
+    assert new_fork['root']['version'] == '1.0.7'
     assert workflows.preset_leaf_projections_for_root(old_fork['root']) is None
     assert workflows.preset_leaf_projections_for_root(
         old_fork['root'], include_historical=True,
@@ -198,7 +198,7 @@ def test_sync_shared_skill_advances_the_closure_and_preserves_released_installs(
         'root': old_fork['root'],
         'leaf_projections_sha256': canonical_sha256(expected_fork_projections),
     }
-    assert len(fork_hist['bindings']) == 6
+    assert len(fork_hist['bindings']) == 7
     assert fork_hist['bodies'] == {canonical_sha256(expected_fork_projections): expected_fork_projections}
 
 
@@ -1332,7 +1332,7 @@ def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(t
     assert workflows.install_preset(state, 'training-optimization-fork') == recipe
     root = recipe['root']
     assert (recipe['runtime'], root['id'], root['version']) == (
-        'optimization-loop', 'ergora-training-optimization-fork', '1.0.5',
+        'optimization-loop', 'ergora-training-optimization-fork', '1.0.6',
     )
     assert recipe['workflows'] == [root]
 

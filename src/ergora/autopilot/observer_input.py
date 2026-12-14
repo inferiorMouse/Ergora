@@ -540,19 +540,46 @@ def _attempt_tokens(state, observed, attempt):
     return None
 
 
+_HOST_VALIDATION_FAILURE_KINDS = frozenset({
+    _agent_receipts.INVALID_TRIAL_FEEDBACK,
+    "incomplete_evidence_delivery",
+})
+
+
 def _failed_signal(directory, run, leaf, observed, dispatch, end):
     attempt = dispatch["agent_run_id"]
     orig, supplied, timing = observed["run"], observed["input"], observed["stage_timing"]
     error = timing.get("terminal_error")
     is_timeout = orig["status"] == "timed_out"
+    host_val = orig.get("host_validation")
+    is_host_validation = (
+        orig["status"] == "failed"
+        and isinstance(host_val, dict)
+        and host_val.get("status") == "failed"
+        and host_val.get("provider_status") == "succeeded"
+        and host_val.get("failure_kind") in _HOST_VALIDATION_FAILURE_KINDS
+        and orig.get("failure_kind") == host_val.get("failure_kind")
+        and isinstance(orig.get("error"), str)
+        and bool(orig["error"])
+        and host_val.get("error") == orig["error"]
+    )
+    expected_timing_status = "succeeded" if is_host_validation else orig["status"]
     if (orig["status"] not in {"failed", "timed_out"} or orig["id"] != attempt or orig["project"] != run["project"]
             or orig["role"] != leaf["role"] or not observed["prompt"]["available"] or not supplied["available"]
             or orig["input_digest"] != supplied["digest"] or supplied["digest"] != dispatch["input_digest"]
             or supplied["request"]["instance"] != leaf["path"] or supplied["request"]["preview_sha256"] != run["preview_sha256"]
-            or not timing["available"] or timing["state"] != "available" or timing["status"] != orig["status"]
+            or not timing["available"] or timing["state"] != "available" or timing["status"] != expected_timing_status
             or timing["sha256"] != orig["stage_timing_sha256"] or end["status"] != orig["status"]):
         raise ValueError("Terminal failure differs from the original failed reservation or diagnostic")
-    if not is_timeout and (
+    if is_host_validation:
+        result_obs = observed.get("result") or {}
+        if (
+            not result_obs.get("available")
+            or result_obs.get("sha256") != orig.get("result_sha256")
+            or end["error"] != str(orig["error"])[:_agent_receipts.MAX_SUMMARY_CHARS]
+        ):
+            raise ValueError("Host-validation failure differs from the original completed result or error")
+    elif not is_timeout and (
         not isinstance(error, str) or not error
         or end["error"] != str(orig.get("error") or error)[:_agent_receipts.MAX_SUMMARY_CHARS]
     ):
@@ -566,6 +593,13 @@ def _failed_signal(directory, run, leaf, observed, dispatch, end):
     sealed = _require_intact_telemetry(observed, attempt)
     if is_timeout:
         stage, event, error_text = _timeout_signal_details(orig, timing, end, observed, dispatch, run)
+        ambiguous = False
+    elif is_host_validation:
+        if sealed is not None and sealed.get("termination_reason") != "completed":
+            raise ValueError("Host-validation provider completion differs from sealed adapter telemetry")
+        stage = "host_validation"
+        event = str(host_val["failure_kind"])
+        error_text = str(orig["error"])
         ambiguous = False
     else:
         if sealed is not None and sealed.get("termination_reason") != "failed":

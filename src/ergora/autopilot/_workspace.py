@@ -60,14 +60,34 @@ if os.name == "posix":
 
 MAX_WORKSPACE_ARTIFACT_BYTES = 8 * 1024 * 1024
 MAX_DIFF_BYTES = 1 * 1024 * 1024
-MAX_EVIDENCE_FILES = 12
+MAX_EVIDENCE_FILES = 64
 MAX_SINGLE_EVIDENCE_BYTES = 1 * 1024 * 1024
 _EVIDENCE_HEAD_BYTES = 256 * 1024
 _EVIDENCE_TAIL_BYTES = 512 * 1024
+_SMALL_RECEIPT_MAX_BYTES = 64 * 1024
+_BULK_EVIDENCE_MIN_BYTES = 256 * 1024
 _MAX_RECEIPT_SIDECAR_BYTES = 256 * 1024
 _MAX_ACCEPTANCE_OUTPUT_BYTES = 65_536
 _MAX_ACCEPTANCE_STATUS_LINES = 20
 _MAX_WALK_ENTRIES = 256
+_LOW_PRIORITY_EVIDENCE_EXTS = frozenset({
+    ".py", ".sh", ".bash", ".zsh", ".rc", ".ps1", ".bat", ".cmd",
+    ".status", ".exit", ".pid", ".bin", ".npy", ".npz", ".pt", ".pth",
+    ".ckpt", ".pkl", ".gz", ".tar", ".zip", ".xz", ".zst",
+})
+_TEXT_EVIDENCE_EXTS = frozenset({
+    ".log", ".txt", ".md", ".json", ".jsonl", ".csv", ".tsv",
+    ".out", ".err", ".patch", ".diff", ".yaml", ".yml", ".xml",
+})
+_TIER0_EVIDENCE_TOKENS = frozenset({
+    "receipt", "receipts", "job", "jobs", "terminal", "parity",
+    "bench", "benchmark", "benchmarks", "test", "tests", "pytest", "unittest",
+    "memory", "mem", "oom", "oracle", "metric", "metrics",
+    "summary", "report", "result", "results", "verify", "verified", "verification",
+    "baseline", "eval", "throughput", "latency", "mfu", "tps", "loss", "accuracy",
+    "check", "checks", "audit", "compare", "comparison", "delta",
+})
+_EVIDENCE_TOKEN_RE = re.compile(r"[a-z0-9]+")
 _GIT_TIMEOUT_SECONDS = 15.0
 _READER_JOIN_TIMEOUT = 2.0
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
@@ -480,15 +500,30 @@ def _truncate_utf8(text: str, max_bytes: int) -> tuple[str, bool]:
     return f"{clipped}\n\n[... truncated {omitted} bytes ...]\n", True
 
 
-def _read_bounded_stream(stream: Any, size: int) -> tuple[str, int, bool]:
-    if size <= MAX_SINGLE_EVIDENCE_BYTES:
-        raw = stream.read(MAX_SINGLE_EVIDENCE_BYTES + 1)
-        if len(raw) <= MAX_SINGLE_EVIDENCE_BYTES:
+def _read_bounded_stream(
+    stream: Any,
+    size: int,
+    *,
+    max_bytes: int = MAX_SINGLE_EVIDENCE_BYTES,
+) -> tuple[str, int, bool]:
+    effective_max = max(0, min(MAX_SINGLE_EVIDENCE_BYTES, max_bytes))
+    if size <= effective_max:
+        raw = stream.read(effective_max + 1)
+        if len(raw) <= effective_max:
             return raw.decode("utf-8", errors="replace"), size, False
         stream.seek(0)
-    head = stream.read(_EVIDENCE_HEAD_BYTES)
-    stream.seek(max(0, size - _EVIDENCE_TAIL_BYTES))
-    tail = stream.read(_EVIDENCE_TAIL_BYTES)
+    if effective_max >= MAX_SINGLE_EVIDENCE_BYTES:
+        head_limit, tail_limit = _EVIDENCE_HEAD_BYTES, _EVIDENCE_TAIL_BYTES
+    else:
+        avail = max(0, effective_max - 128)
+        head_limit = avail // 3
+        tail_limit = max(0, avail - head_limit)
+    head = stream.read(head_limit) if head_limit > 0 else b""
+    if tail_limit > 0:
+        stream.seek(max(len(head), size - tail_limit))
+        tail = stream.read(tail_limit)
+    else:
+        tail = b""
     omitted = max(0, size - len(head) - len(tail))
     body = (
         f"{head.decode('utf-8', errors='replace')}\n\n"
@@ -498,23 +533,15 @@ def _read_bounded_stream(stream: Any, size: int) -> tuple[str, int, bool]:
     return body, size, True
 
 
-def _read_drop_fd(dir_fd: int, name: str) -> tuple[str, int, bool]:
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
-    try:
-        details = os.fstat(fd)
-        if not stat.S_ISREG(details.st_mode) or details.st_nlink != 1:
-            raise ValueError("Workspace evidence requires ordinary regular files without hard links")
-        stream = os.fdopen(fd, "rb", buffering=65_536)
-    except BaseException:
-        os.close(fd)
-        raise
-    with stream:
-        return _read_bounded_stream(stream, int(details.st_size))
-
-
-def _read_bounded_drop_file(drop_dir: Path, rel: str) -> tuple[str, int, bool]:
-    with fixed_file(drop_dir, rel, "Workspace evidence") as (stream, details):
-        return _read_bounded_stream(stream, int(details.st_size))
+@dataclass(frozen=True)
+class _DiscoveredDropFile:
+    rel: str
+    parts: tuple[str, ...]
+    parent_dir: str
+    size: int
+    depth: int
+    st_dev: int | None
+    st_ino: int | None
 
 
 @dataclass
@@ -523,34 +550,188 @@ class _DropCollection:
     read_failures: int = 0
     limit_reached: bool = False
     visited: int = 0
+    discovered_files: int = 0
+    omitted_by_count: int = 0
+    omitted_by_budget: int = 0
+    discovery_incomplete: bool = False
+
+
+def _evidence_priority_tier(item: _DiscoveredDropFile) -> int:
+    """Assign deterministic selection tier (0 highest .. 3 lowest) using size and filename heuristics."""
+    if item.size > _BULK_EVIDENCE_MIN_BYTES:
+        return 3
+    basename = item.parts[-1]
+    ext = PurePosixPath(basename).suffix.lower()
+    if ext in _LOW_PRIORITY_EVIDENCE_EXTS:
+        return 3
+    if item.size <= _SMALL_RECEIPT_MAX_BYTES:
+        if ext in _TEXT_EVIDENCE_EXTS or not ext:
+            tokens = _EVIDENCE_TOKEN_RE.findall(basename.lower())
+            if any(tok in _TIER0_EVIDENCE_TOKENS for tok in tokens):
+                return 0
+            if ext in _TEXT_EVIDENCE_EXTS:
+                return 1
+        return 2
+    return 2
+
+
+def _select_drop_candidates(discovered: list[_DiscoveredDropFile]) -> tuple[list[_DiscoveredDropFile], int]:
+    """Select up to MAX_EVIDENCE_FILES via priority-tiered, directory-fair round-robin."""
+    by_tier: dict[int, list[_DiscoveredDropFile]] = {0: [], 1: [], 2: [], 3: []}
+    for item in discovered:
+        by_tier[_evidence_priority_tier(item)].append(item)
+    selected: list[_DiscoveredDropFile] = []
+    for tier in (0, 1, 2, 3):
+        if len(selected) >= MAX_EVIDENCE_FILES:
+            break
+        tier_items = by_tier[tier]
+        if not tier_items:
+            continue
+        dir_buckets: dict[tuple[int, str], deque[_DiscoveredDropFile]] = {}
+        for item in sorted(tier_items, key=lambda entry: entry.rel):
+            key = (item.depth, item.parent_dir)
+            dir_buckets.setdefault(key, deque()).append(item)
+        dir_order = sorted(dir_buckets)
+        while len(selected) < MAX_EVIDENCE_FILES:
+            progressed = False
+            for key in dir_order:
+                bucket = dir_buckets[key]
+                if not bucket:
+                    continue
+                selected.append(bucket.popleft())
+                progressed = True
+                if len(selected) >= MAX_EVIDENCE_FILES:
+                    break
+            if not progressed:
+                break
+    omitted_by_count = max(0, len(discovered) - len(selected))
+    return selected, omitted_by_count
+
+
+def _open_subdir_fd(root_fd: int, parts: tuple[str, ...]) -> int:
+    """Open a nested directory relative to pinned root_fd using O_NOFOLLOW at every component."""
+    cur_fd = root_fd
+    opened: list[int] = []
+    try:
+        for part in parts:
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+            opened.append(nxt)
+            cur_fd = nxt
+        for intermediate in opened[:-1]:
+            with suppress(OSError):
+                os.close(intermediate)
+        return cur_fd
+    except BaseException:
+        for desc in reversed(opened):
+            with suppress(OSError):
+                os.close(desc)
+        raise
+
+
+def _read_discovered_drop_file(
+    root: Path,
+    root_fd: int | None,
+    item: _DiscoveredDropFile,
+    *,
+    max_bytes: int,
+) -> tuple[str, int, bool]:
+    """Reopen a discovered evidence file through the pinned root, verifying identity before reading."""
+    parts = item.parts
+    if not parts:
+        raise ValueError("Workspace evidence item requires a non-empty relative path")
+    filename = parts[-1]
+    if root_fd is not None and os.open in os.supports_dir_fd and os.name == "posix":
+        dir_fd = root_fd
+        owned_dir_fd = False
+        try:
+            if len(parts) > 1:
+                dir_fd = _open_subdir_fd(root_fd, parts[:-1])
+                owned_dir_fd = True
+            file_fd = os.open(
+                filename,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=dir_fd,
+            )
+        finally:
+            if owned_dir_fd:
+                with suppress(OSError):
+                    os.close(dir_fd)
+        try:
+            details = os.fstat(file_fd)
+            if not stat.S_ISREG(details.st_mode) or details.st_nlink != 1:
+                raise ValueError("Workspace evidence requires ordinary regular files without hard links")
+            if (
+                item.st_dev is not None
+                and item.st_ino is not None
+                and (details.st_dev != item.st_dev or details.st_ino != item.st_ino)
+            ):
+                raise ValueError("Workspace evidence file identity changed between discovery and read")
+            stream = os.fdopen(file_fd, "rb", buffering=65_536)
+        except BaseException:
+            os.close(file_fd)
+            raise
+        with stream:
+            return _read_bounded_stream(stream, int(details.st_size), max_bytes=max_bytes)
+    with fixed_file(root, item.rel, "Workspace evidence") as (stream, details):
+        if (
+            os.name == "posix"
+            and item.st_dev is not None
+            and item.st_ino is not None
+            and (details.st_dev != item.st_dev or details.st_ino != item.st_ino)
+        ):
+            raise ValueError("Workspace evidence file identity changed between discovery and read")
+        return _read_bounded_stream(stream, int(details.st_size), max_bytes=max_bytes)
 
 
 def _scan_bounded_entries(
     directory: int | Path,
+    dir_parts: tuple[str, ...],
     result: _DropCollection,
     deadline: float | None,
     stop_requested: Callable[[], bool] | None,
-) -> tuple[list[str], list[str]]:
+) -> tuple[list[str], list[_DiscoveredDropFile]]:
     subdirs: list[str] = []
-    files: list[str] = []
+    files: list[_DiscoveredDropFile] = []
+    parent_dir = "/".join(dir_parts)
+    prefix = f"{parent_dir}/" if parent_dir else ""
+    depth = len(dir_parts)
     try:
         with os.scandir(directory) as entries:
             for entry in entries:
                 _check_capture_controls(deadline, stop_requested)
                 # One lookahead distinguishes an exact fit from an unfinished walk.
                 if result.visited >= _MAX_WALK_ENTRIES:
+                    result.discovery_incomplete = True
                     result.limit_reached = True
                     break
                 result.visited += 1
                 if entry.is_symlink():
                     continue
-                if entry.is_dir(follow_symlinks=False):
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    result.read_failures += 1
+                    continue
+                if stat.S_ISDIR(st.st_mode):
                     subdirs.append(entry.name)
-                elif entry.is_file(follow_symlinks=False):
-                    files.append(entry.name)
+                elif stat.S_ISREG(st.st_mode):
+                    if os.name == "posix" and st.st_nlink != 1:
+                        result.read_failures += 1
+                        continue
+                    files.append(
+                        _DiscoveredDropFile(
+                            rel=prefix + entry.name,
+                            parts=(*dir_parts, entry.name),
+                            parent_dir=parent_dir,
+                            size=int(st.st_size),
+                            depth=depth,
+                            st_dev=st.st_dev if os.name == "posix" else None,
+                            st_ino=st.st_ino if os.name == "posix" else None,
+                        )
+                    )
     except OSError:
         result.read_failures += 1
-    return sorted(subdirs), sorted(files)
+    return sorted(subdirs), sorted(files, key=lambda item: item.rel)
 
 
 def _sanitize_drop_rel(rel: str) -> str:
@@ -571,49 +752,74 @@ def _walk_drop_files(
     root_fd: int | None,
     deadline: float | None,
     stop_requested: Callable[[], bool] | None,
+    *,
+    byte_budget: int | None = None,
 ) -> _DropCollection:
     result = _DropCollection()
-    queue: deque[tuple[int | Path, str]] = deque([(root_fd if root_fd is not None else root, "")])
+    discovered: list[_DiscoveredDropFile] = []
+    queue: deque[tuple[str, ...]] = deque([()])
 
-    def close_child(directory: int | Path) -> None:
-        if isinstance(directory, int) and directory != root_fd:
-            with suppress(OSError):
-                os.close(directory)
+    # Phase 1: bounded BFS metadata discovery across files and subdirectories (at most one child FD open at a time).
+    while queue and not result.discovery_incomplete:
+        _check_capture_controls(deadline, stop_requested)
+        dir_parts = queue.popleft()
+        cur_fd: int | None = None
+        try:
+            if root_fd is not None and os.open in os.supports_dir_fd and os.name == "posix":
+                directory: int | Path = root_fd if not dir_parts else _open_subdir_fd(root_fd, dir_parts)
+                if dir_parts and isinstance(directory, int):
+                    cur_fd = directory
+            else:
+                directory = root.joinpath(*dir_parts) if dir_parts else root
+            subdirs, found_files = _scan_bounded_entries(directory, dir_parts, result, deadline, stop_requested)
+        except OSError:
+            result.read_failures += 1
+            continue
+        finally:
+            if cur_fd is not None:
+                with suppress(OSError):
+                    os.close(cur_fd)
+        discovered.extend(found_files)
+        if result.discovery_incomplete:
+            break
+        for name in subdirs:
+            queue.append((*dir_parts, name))
 
-    try:
-        while queue and not result.limit_reached:
-            _check_capture_controls(deadline, stop_requested)
-            current, prefix = queue.popleft()
-            try:
-                subdirs, files = _scan_bounded_entries(current, result, deadline, stop_requested)
-                for name in files:
-                    if len(result.files) >= MAX_EVIDENCE_FILES:
-                        result.limit_reached = True
-                        break
-                    _check_capture_controls(deadline, stop_requested)
-                    rel = prefix + name
-                    try:
-                        data = (_read_drop_fd(current, name) if isinstance(current, int)
-                                else _read_bounded_drop_file(root, rel))
-                    except (OSError, ValueError):
-                        result.read_failures += 1
-                        continue
-                    result.files.append((_sanitize_drop_rel(rel), *data))
-                if result.limit_reached:
-                    break
-                for name in subdirs:
-                    try:
-                        child = (os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current)
-                                 if isinstance(current, int) else current / name)
-                    except OSError:
-                        result.read_failures += 1
-                        continue
-                    queue.append((child, prefix + name + "/"))
-            finally:
-                close_child(current)
-    finally:
-        for pending, _ in queue:
-            close_child(pending)
+    result.discovered_files = len(discovered)
+    selected, omitted_by_count = _select_drop_candidates(discovered)
+    result.omitted_by_count = omitted_by_count
+    if omitted_by_count > 0:
+        result.limit_reached = True
+
+    # Phase 2: reopen selected files via pinned root, verify identity, and enforce byte budget before materializing.
+    remaining_bytes = max(0, byte_budget) if byte_budget is not None else None
+    for item in selected:
+        _check_capture_controls(deadline, stop_requested)
+        sanitized = _sanitize_drop_rel(item.rel)
+        section_overhead = len(
+            f"\n## Captured Evidence File: {sanitized} ({item.size} bytes) (truncated)\n```text\n\n```".encode()
+        ) + 32
+        if remaining_bytes is not None and remaining_bytes <= section_overhead + 128:
+            result.omitted_by_budget += 1
+            result.limit_reached = True
+            continue
+        read_limit = (
+            min(MAX_SINGLE_EVIDENCE_BYTES, max(0, remaining_bytes - section_overhead))
+            if remaining_bytes is not None
+            else MAX_SINGLE_EVIDENCE_BYTES
+        )
+        try:
+            body, orig_size, truncated = _read_discovered_drop_file(root, root_fd, item, max_bytes=read_limit)
+        except (OSError, ValueError):
+            result.read_failures += 1
+            continue
+        if remaining_bytes is not None and body.strip():
+            actual_overhead = len(
+                f"\n## Captured Evidence File: {sanitized} ({orig_size} bytes)"
+                f"{' (truncated)' if truncated else ''}\n```text\n\n```".encode()
+            )
+            remaining_bytes = max(0, remaining_bytes - actual_overhead - len(body.rstrip().encode()))
+        result.files.append((sanitized, body, orig_size, truncated))
     return result
 
 
@@ -623,6 +829,7 @@ def _collect_drop_files(
     expected_identity: dict[str, Any] | None = None,
     deadline: float | None = None,
     stop_requested: Callable[[], bool] | None = None,
+    byte_budget: int | None = None,
 ) -> _DropCollection:
     if drop_dir is None:
         return _DropCollection()
@@ -639,7 +846,7 @@ def _collect_drop_files(
                 st = os.fstat(root_fd)
                 if expected_identity.get("st_dev") != st.st_dev or expected_identity.get("st_ino") != st.st_ino:
                     raise ValueError("Evidence drop directory identity changed before capture")
-        return _walk_drop_files(resolved, root_fd, deadline, stop_requested)
+        return _walk_drop_files(resolved, root_fd, deadline, stop_requested, byte_budget=byte_budget)
 
 
 _ACCEPTANCE_POSIX_ENV_ALLOWLIST = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ")
@@ -2897,11 +3104,19 @@ def _fit_receipt_to_budget(
             {"path": path, "bytes": orig_size, "included": False, "truncated": False}
             for path, (_, _, orig_size, _) in zip(inventory_paths, dropped, strict=True)
         ]
-        # The longest notice assumes all sections clipped. JSON false takes one more byte than true.
-        worst = {**candidate, "captured_evidence_files": worst_inventory,
-                 "diff_truncated": True, "truncated_evidence_files": len(dropped)}
+        # The longest notice assumes all sections clipped and worst-case omission count. JSON false takes one more byte than true.
+        worst = {
+            **candidate,
+            "captured_evidence_files": worst_inventory,
+            "diff_truncated": True,
+            "truncated_evidence_files": len(dropped),
+            "evidence_discovery_incomplete": False,
+            "evidence_omitted_files": max(int(candidate.get("evidence_omitted_files") or 0), _MAX_WALK_ENTRIES),
+        }
         header_bytes = len(_format_capture_header(request, worst).encode("utf-8")) + _index_reserve(request, len(dropped))
         worst["diff_truncated"] = False
+        worst["evidence_discovery_incomplete"] = candidate.get("evidence_discovery_incomplete", False)
+        worst["evidence_omitted_files"] = candidate.get("evidence_omitted_files")
         if max(header_bytes, _sidecar_size_upper_bound(request, worst)) <= _MAX_RECEIPT_SIDECAR_BYTES:
             return candidate, inventory_paths, header_bytes + 1
     raise ValueError("Workspace capture receipt exceeds maximum byte limit")
@@ -3132,7 +3347,11 @@ def _capture_notice(receipt: dict[str, Any]) -> list[str]:
         issues.append("diff truncated")
     if count := receipt.get("truncated_evidence_files"):
         issues.append(f"{count} evidence file{'s' if count != 1 else ''} clipped or omitted")
-    if receipt.get("evidence_collection_limit_reached"):
+    if receipt.get("evidence_discovery_incomplete"):
+        issues.append("collection limit reached (omitted count unknown)")
+    elif omitted := receipt.get("evidence_omitted_files"):
+        issues.append(f"{omitted} evidence file{'s' if omitted != 1 else ''} omitted (collection limit reached)")
+    elif receipt.get("evidence_collection_limit_reached"):
         issues.append("collection limit reached (omitted count unknown)")
     if failures := receipt.get("evidence_read_failures"):
         issues.append(f"{failures} read failure{'s' if failures != 1 else ''}")
@@ -4160,8 +4379,20 @@ def capture_round_evidence(
         if request.baseline_head and request.baseline_head != request.round_start_head
         else ("", False)
     )
+    round_diff_bytes = (len(round_diff[0].encode("utf-8")) + 128) if round_diff[0].strip() else 0
+    base_diff_bytes = (
+        (len(base_diff[0].encode("utf-8")) + 128)
+        if (request.baseline_head and request.baseline_head != request.round_start_head
+            and base_diff[0] != round_diff[0] and base_diff[0].strip())
+        else 0
+    )
+    acceptance_reserve = (2 * _MAX_ACCEPTANCE_OUTPUT_BYTES + 2048) if request.acceptance_command is not None else 0
+    evidence_byte_budget = max(0, MAX_WORKSPACE_ARTIFACT_BYTES - round_diff_bytes - base_diff_bytes - acceptance_reserve - 4096)
     collection = _collect_drop_files(
-        request.evidence_drop_dir, expected_identity=request.expected_drop_identity, **git_kw,
+        request.evidence_drop_dir,
+        expected_identity=request.expected_drop_identity,
+        byte_budget=evidence_byte_budget,
+        **git_kw,
     )
 
     base_receipt: dict[str, Any] = {
@@ -4181,6 +4412,14 @@ def capture_round_evidence(
         "commits_since_baseline": [],
         "round_diff_stat": "",
         "baseline_diff_stat": "",
+        "evidence_entries_examined": collection.visited,
+        "evidence_files_discovered": collection.discovered_files,
+        "evidence_discovery_incomplete": collection.discovery_incomplete,
+        "evidence_omitted_files": (
+            None
+            if collection.discovery_incomplete
+            else (collection.omitted_by_count + collection.omitted_by_budget)
+        ),
         "evidence_collection_limit_reached": collection.limit_reached,
         "evidence_read_failures": collection.read_failures,
     }
@@ -5256,11 +5495,12 @@ def _check_workspace_clean_for_rollback(
     *,
     target_head: str | None = None,
     check_untracked: bool = True,
+    purpose: str = "rollback",
 ) -> None:
     _, real_git_dir, _ = git_dirs
     for marker in _IN_PROGRESS_GIT_MARKERS:
         if os.path.lexists(real_git_dir / marker):
-            raise ValueError(f"Refusing rollback while Git operation is in progress ({marker} present)")
+            raise ValueError(f"Refusing {purpose} while Git operation is in progress ({marker} present)")
     _check_rollback_git_config(workspace, git_dirs)
     untracked_flag = "--untracked-files=all" if check_untracked else "--untracked-files=no"
     ok, out, truncated, err = _run_git(
@@ -5273,11 +5513,22 @@ def _check_workspace_clean_for_rollback(
         raise ValueError(f"Could not inspect workspace git status: {err or 'git status failed'}")
     if truncated or out.strip():
         raise ValueError(
-            "Refusing rollback on dirty workspace working tree; commit, stash, or remove uncommitted and untracked changes first"
+            f"Refusing {purpose} on dirty workspace working tree; commit, stash, or remove uncommitted and untracked changes first"
         )
     _check_index_flags_clean(workspace, git_dirs)
     if target_head is not None:
         _check_ignored_target_collisions(workspace, git_dirs, target_head)
+
+
+def verify_workspace_clean_for_admission(workspace: Path) -> None:
+    """Verify via sanitized Git status that a workspace-authorized tree is clean before dispatching any leaf."""
+    git_dirs = verify_worktree_git_dirs(workspace)
+    _check_workspace_clean_for_rollback(
+        workspace,
+        git_dirs,
+        check_untracked=True,
+        purpose="workspace admission",
+    )
 
 
 def _verify_commit_exists(workspace: Path, oid: str | None, *, label: str) -> str:

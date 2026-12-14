@@ -659,6 +659,41 @@ def _parent_remaining(remaining):
     return value
 
 
+def _apply_post_validation(
+    document: dict[str, Any],
+    output: Path,
+    post_validate: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any] | None],
+) -> None:
+    """Run host-owned validation before persisting native success, preserving provider artifacts/telemetry."""
+    expected_sha = document.get("result_sha256")
+    raw = agent_sources.artifact(output, "result.json", 8_388_608)
+    if not isinstance(expected_sha, str) or hashlib.sha256(raw).hexdigest() != expected_sha:
+        raise ValueError("Completed native result.json digest differs from recorded result_sha256")
+    parsed = parse_json(raw.decode("utf-8"), "Agent result", finite=True, bounded=True)
+    if not isinstance(parsed, dict):
+        raise ValueError("Completed native result.json must decode to a JSON object")
+    failure = post_validate(document, parsed)
+    if failure is None:
+        return
+    failure_kind = str(failure.get("failure_kind") or "host_validation_failed")
+    error_message = str(failure.get("error") or failure_kind)
+    diagnostic = dict(failure["diagnostic"]) if isinstance(failure.get("diagnostic"), dict) else None
+    document["status"] = "failed"
+    document["error"] = error_message
+    document["failure_kind"] = failure_kind
+    if diagnostic is not None:
+        document["failure_diagnostic"] = diagnostic
+    host_val: dict[str, Any] = {
+        "status": "failed",
+        "failure_kind": failure_kind,
+        "provider_status": "succeeded",
+        "error": error_message,
+    }
+    if diagnostic is not None:
+        host_val["diagnostic"] = diagnostic
+    document["host_validation"] = host_val
+
+
 def run_input(state: State, project_id: str, source: Path, timeout: int | None = None, *,
               inactivity_timeout: int | None = None, timeout_sources: dict[str, str] | None = None,
               max_timeout_seconds: int | None = None, external_artifacts: dict | None = None, repo_view: dict | None = None,
@@ -674,6 +709,7 @@ def run_input(state: State, project_id: str, source: Path, timeout: int | None =
               expected_revision: int | None = None, workspace: Path | None = None,
               workspace_identity: dict[str, Any] | None = None,
               workspace_lock_fd: int | None = None,
+              post_validate: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any] | None] | None = None,
               _fixed_check_proof: dict | None = None, _allow_omitted_response: bool = False) -> dict:
     """Run a restricted leaf through explicit admission and retain its original authority."""
     started = time.monotonic()
@@ -724,6 +760,7 @@ def run_input(state: State, project_id: str, source: Path, timeout: int | None =
         observe_direct_child_start=observe_direct_child_start, inactivity_timeout=inactivity_timeout,
         on_progress=on_progress,
         external_artifacts=external_artifacts, repo_view=repo_view,
+        post_validate=post_validate,
         **({'allow_omitted_response': True} if _allow_omitted_response else {}))
 
 
@@ -760,7 +797,7 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
                   codex_bin, supervised, workspace=None, workspace_lock_fd=None, stop_requested=None, remaining=None,
                   record_lifecycle=False, deadline=None, cancel_before_launch=False, observe_direct_child_start=False,
                   allow_omitted_response=False, inactivity_timeout=None, on_progress=None,
-                  external_artifacts=None, repo_view=None):
+                  external_artifacts=None, repo_view=None, post_validate=None):
     """One immutable snapshot, MCP lifecycle and native invocation evidence owner."""
     run_id = document.get("id") or uuid.uuid4().hex
     output = state.root / "runs" / run_id
@@ -880,6 +917,8 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
                 raise RuntimeError("Succeeded task-mcp run requires native audit and frozen scope")
             document["task_mcp"]["native"] = task_mcp.verify_native(
                 native_audit, scope["sha256"], expected_tools=document["policy"]["capabilities"]["task_mcp"]["tools"])
+        if document["status"] == "succeeded" and post_validate is not None:
+            _apply_post_validation(document, output, post_validate)
         if document['status'] not in ('timed_out', 'cancelled') or (deadline is None and document['returncode'] is None):
             active()
     except _NativeWallExpired as error:

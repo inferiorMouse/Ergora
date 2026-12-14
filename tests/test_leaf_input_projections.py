@@ -5584,6 +5584,8 @@ def test_preset_projection_disk_tampering_fails_closed_across_decide_and_round_a
         run_json.write_bytes(r2_orig)
 
     # Non-preset-locked root (training-optimization-loop): injected admission.preset_leaf_projections fails closed on decide_run.
+    loop_head = _workspace.git_head(repo)
+    assert loop_head is not None
     loop_waiting = engine.start_run(
         state,
         raw_config={
@@ -5599,7 +5601,22 @@ def test_preset_projection_disk_tampering_fails_closed_across_decide_and_round_a
                 "status": "succeeded",
                 "summary": "ok",
                 **({"verdict": "approve"} if req["leaf"]["path"] == "root/review" else {}),
-                "artifacts": {"response": "ok"},
+                "result": {
+                    **({"decision": "approve"} if req["leaf"]["path"] == "root/review" else {}),
+                    "artifacts": {
+                        "response": (
+                            json.dumps({
+                                "candidate_disposition": "diagnostic_only",
+                                "measured_candidate": loop_head,
+                                "comparator_commit": loop_head,
+                                "measured_delta_summary": "Verified diagnostic baseline.",
+                                "falsified_constraints": [],
+                            })
+                            if req["leaf"]["path"] == "root/review"
+                            else "ok"
+                        )
+                    },
+                },
             },
         ),
     )

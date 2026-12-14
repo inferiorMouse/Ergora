@@ -410,11 +410,46 @@ def requires_candidate_repo_view(run: dict[str, Any], leaf: dict[str, Any]) -> b
     )
 
 
+MAX_MEASURED_DELTA_SUMMARY_CHARS = 1024
+INVALID_TRIAL_FEEDBACK = "invalid_trial_feedback"
+VALID_CANDIDATE_DISPOSITIONS = frozenset({"advance_incumbent", "discard_to_incumbent", "diagnostic_only"})
+_HEX_COMMIT = re.compile(r"^[a-f0-9]{40}(?:[a-f0-9]{24})?$")
+_MAX_TRIAL_JSON_BYTES = 32_768
+_MAX_FALSIFIED_CONSTRAINT_BYTES = 1024
+
+
+class InvalidTrialFeedbackError(ValueError):
+    """Typed validation error for malformed or mismatched optimization trial review feedback."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        field: str,
+        reason: str,
+        limit: int | None = None,
+        actual: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.field = field
+        self.reason = reason
+        self.limit = limit
+        self.actual = actual
+
+    def diagnostic(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {"field": self.field, "reason": self.reason}
+        if self.limit is not None:
+            payload["limit"] = self.limit
+        if self.actual is not None:
+            payload["actual"] = self.actual
+        return payload
+
+
 def trial_payload(document: dict) -> dict:
     """Only compact, unambiguous JSON can carry host-actionable experiment claims."""
     text = response_text(document)
     try:
-        if text and len(text.encode()) <= 32_768:
+        if text and len(text.encode()) <= _MAX_TRIAL_JSON_BYTES:
             payload = parse_json(text, "Experiment response", bounded=True, finite=True)
             if isinstance(payload, dict):
                 # Reject escaped lone surrogates before copying any strings into durable state.
@@ -423,6 +458,154 @@ def trial_payload(document: dict) -> dict:
     except (ValueError, RecursionError):
         return {}
     return {}
+
+
+def validate_trial_review_document(
+    document: dict[str, Any],
+    *,
+    expected_candidate: str | None = None,
+    expected_comparator: str | None = None,
+) -> dict[str, Any]:
+    """Strictly validate an optimization root/review response; raise InvalidTrialFeedbackError on any defect."""
+    _, verdict, _ = extract_structured_fields(document, "reviewer")
+    if verdict not in ("approve", "request-changes"):
+        raise InvalidTrialFeedbackError(
+            f"Invalid trial review decision: expected 'approve' or 'request-changes', got {verdict!r}",
+            field="decision",
+            reason="invalid_verdict",
+        )
+    text = response_text(document)
+    if not isinstance(text, str) or not text.strip():
+        raise InvalidTrialFeedbackError(
+            "Invalid trial feedback: artifacts.response must contain one compact JSON object",
+            field="artifacts.response",
+            reason="missing_or_empty",
+        )
+    try:
+        encoded = text.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise InvalidTrialFeedbackError(
+            "Invalid trial feedback: artifacts.response is not valid UTF-8",
+            field="artifacts.response",
+            reason="invalid_utf8",
+        ) from error
+    if len(encoded) > _MAX_TRIAL_JSON_BYTES:
+        raise InvalidTrialFeedbackError(
+            f"Invalid trial feedback: artifacts.response exceeds {_MAX_TRIAL_JSON_BYTES} bytes (got {len(encoded)})",
+            field="artifacts.response",
+            reason="exceeds_max_bytes",
+            limit=_MAX_TRIAL_JSON_BYTES,
+            actual=len(encoded),
+        )
+    try:
+        payload = parse_json(text, "Experiment response", bounded=True, finite=True)
+    except (ValueError, RecursionError) as error:
+        raise InvalidTrialFeedbackError(
+            f"Invalid trial feedback: artifacts.response is not valid compact JSON ({error})",
+            field="artifacts.response",
+            reason="invalid_json",
+        ) from error
+    if not isinstance(payload, dict):
+        raise InvalidTrialFeedbackError(
+            "Invalid trial feedback: artifacts.response must decode to a JSON object",
+            field="artifacts.response",
+            reason="not_a_json_object",
+        )
+    try:
+        json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    except (UnicodeEncodeError, TypeError, ValueError) as error:
+        raise InvalidTrialFeedbackError(
+            "Invalid trial feedback: artifacts.response contains non-UTF-8 or unencodable characters",
+            field="artifacts.response",
+            reason="invalid_utf8",
+        ) from error
+    disposition = payload.get("candidate_disposition")
+    if not isinstance(disposition, str) or disposition not in VALID_CANDIDATE_DISPOSITIONS:
+        raise InvalidTrialFeedbackError(
+            f"Invalid trial feedback: candidate_disposition must be one of "
+            f"{sorted(VALID_CANDIDATE_DISPOSITIONS)}, got {disposition!r}",
+            field="candidate_disposition",
+            reason="invalid_value",
+        )
+    measured_candidate = payload.get("measured_candidate")
+    if not isinstance(measured_candidate, str) or _HEX_COMMIT.fullmatch(measured_candidate) is None:
+        raise InvalidTrialFeedbackError(
+            f"Invalid trial feedback: measured_candidate must be a full lowercase hex commit SHA, got {measured_candidate!r}",
+            field="measured_candidate",
+            reason="invalid_commit_sha",
+        )
+    if expected_candidate is not None and measured_candidate != expected_candidate:
+        raise InvalidTrialFeedbackError(
+            f"Invalid trial feedback: measured_candidate {measured_candidate!r} does not match captured candidate {expected_candidate!r}",
+            field="measured_candidate",
+            reason="commit_mismatch",
+        )
+    comparator_commit = payload.get("comparator_commit")
+    if not isinstance(comparator_commit, str) or _HEX_COMMIT.fullmatch(comparator_commit) is None:
+        raise InvalidTrialFeedbackError(
+            f"Invalid trial feedback: comparator_commit must be a full lowercase hex commit SHA, got {comparator_commit!r}",
+            field="comparator_commit",
+            reason="invalid_commit_sha",
+        )
+    if expected_comparator is not None and comparator_commit != expected_comparator:
+        raise InvalidTrialFeedbackError(
+            f"Invalid trial feedback: comparator_commit {comparator_commit!r} does not match incumbent {expected_comparator!r}",
+            field="comparator_commit",
+            reason="commit_mismatch",
+        )
+    if disposition == "diagnostic_only" and measured_candidate != comparator_commit:
+        raise InvalidTrialFeedbackError(
+            "Invalid trial feedback: candidate_disposition='diagnostic_only' requires measured_candidate == comparator_commit",
+            field="candidate_disposition",
+            reason="diagnostic_only_requires_unchanged_commit",
+        )
+    delta = payload.get("measured_delta_summary", "")
+    if not isinstance(delta, str):
+        raise InvalidTrialFeedbackError(
+            "Invalid trial feedback: measured_delta_summary must be a string",
+            field="measured_delta_summary",
+            reason="invalid_type",
+        )
+    if len(delta) > MAX_MEASURED_DELTA_SUMMARY_CHARS:
+        raise InvalidTrialFeedbackError(
+            f"Invalid trial feedback: measured_delta_summary exceeds {MAX_MEASURED_DELTA_SUMMARY_CHARS} "
+            f"characters (got {len(delta)})",
+            field="measured_delta_summary",
+            reason="exceeds_max_chars",
+            limit=MAX_MEASURED_DELTA_SUMMARY_CHARS,
+            actual=len(delta),
+        )
+    constraints = payload.get("falsified_constraints", [])
+    if not isinstance(constraints, list):
+        raise InvalidTrialFeedbackError(
+            "Invalid trial feedback: falsified_constraints must be a JSON array",
+            field="falsified_constraints",
+            reason="invalid_type",
+        )
+    for item in constraints:
+        if not isinstance(item, str | dict):
+            raise InvalidTrialFeedbackError(
+                "Invalid trial feedback: each falsified_constraints entry must be a string or object",
+                field="falsified_constraints",
+                reason="invalid_item_type",
+            )
+        item_bytes = len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
+        if item_bytes > _MAX_FALSIFIED_CONSTRAINT_BYTES:
+            raise InvalidTrialFeedbackError(
+                f"Invalid trial feedback: falsified_constraints entry exceeds {_MAX_FALSIFIED_CONSTRAINT_BYTES} "
+                f"bytes (got {item_bytes})",
+                field="falsified_constraints",
+                reason="item_exceeds_max_bytes",
+                limit=_MAX_FALSIFIED_CONSTRAINT_BYTES,
+                actual=item_bytes,
+            )
+    return {
+        "candidate_disposition": disposition,
+        "measured_candidate": measured_candidate,
+        "comparator_commit": comparator_commit,
+        "measured_delta_summary": delta,
+        "falsified_constraints": constraints,
+    }
 
 
 def trial_fields(path: str, payload: dict) -> dict:
@@ -435,9 +618,9 @@ def trial_fields(path: str, payload: dict) -> dict:
         return {}
     constraints = payload.get("falsified_constraints", [])
     delta = payload.get("measured_delta_summary", "")
-    if not isinstance(constraints, list) or not isinstance(delta, str) or len(delta) > 512:
+    if not isinstance(constraints, list) or not isinstance(delta, str) or len(delta) > MAX_MEASURED_DELTA_SUMMARY_CHARS:
         return {}
-    if any(not isinstance(c, str | dict) or len(json.dumps(c, ensure_ascii=False).encode()) > 1024 for c in constraints):
+    if any(not isinstance(c, str | dict) or len(json.dumps(c, ensure_ascii=False).encode()) > _MAX_FALSIFIED_CONSTRAINT_BYTES for c in constraints):
         return {}
     return {"trial": {
         "candidate_disposition": payload.get("candidate_disposition"),

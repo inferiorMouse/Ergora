@@ -1373,8 +1373,10 @@ def _workspace_task_lines(run: dict[str, Any], leaf: dict[str, Any], round_evide
         return []
     if round_evidence_dir is not None:
         ws_lines.append(
-            f"- Round Evidence Drop Directory (write raw benchmark/test/profile logs & JSON metrics here so the "
-            f"independent reviewer can verify them without dirtying git): {round_evidence_dir}"
+            f"- Round Evidence Drop Directory (write consolidated verification, job, parity, benchmark, test, and "
+            f"memory receipts here without dirtying git; keep temporary helper scripts in scratch and raw multi-MB "
+            f"profiler traces in external storage — host capture prioritizes small receipts up to "
+            f"{_workspace.MAX_EVIDENCE_FILES} files / 8 MiB): {round_evidence_dir}"
         )
     if retry_line := _workspace_retry_context_line(run, leaf):
         ws_lines.append(retry_line)
@@ -1896,6 +1898,42 @@ def _timeout_outcome_details(
     return "wall_timeout", err_text or "wall_seconds budget timeout"
 
 
+_HOST_VALIDATION_FAILURE_KINDS = frozenset({
+    _agent_receipts.INVALID_TRIAL_FEEDBACK,
+    "incomplete_evidence_delivery",
+})
+
+
+def _typed_failure_fields(doc: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
+    kind = doc.get("failure_kind")
+    if kind != PROVIDER_QUOTA_EXHAUSTED and kind not in _HOST_VALIDATION_FAILURE_KINDS:
+        return None, None
+    raw_diag = doc.get("failure_diagnostic")
+    return str(kind), dict(raw_diag) if isinstance(raw_diag, dict) else None
+
+
+def _trial_review_validator(
+    expected_candidate: str | None,
+    expected_comparator: str | None,
+) -> Callable[[dict[str, Any], dict[str, Any]], dict[str, Any] | None]:
+    def _validate(_document: dict[str, Any], result_document: dict[str, Any]) -> dict[str, Any] | None:
+        try:
+            _agent_receipts.validate_trial_review_document(
+                result_document,
+                expected_candidate=expected_candidate,
+                expected_comparator=expected_comparator,
+            )
+        except _agent_receipts.InvalidTrialFeedbackError as error:
+            return {
+                "failure_kind": _agent_receipts.INVALID_TRIAL_FEEDBACK,
+                "error": str(error),
+                "diagnostic": error.diagnostic(),
+            }
+        return None
+
+    return _validate
+
+
 def _quota_failure_fields(doc: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
     if doc.get("failure_kind") != PROVIDER_QUOTA_EXHAUSTED:
         return None, None
@@ -1930,7 +1968,7 @@ def outcome_from_custom_runner(
         )
     if status != "succeeded":
         err = str(result_doc.get("error") or status)
-        failure_kind, failure_diag = _quota_failure_fields(result_doc) if status == "failed" else (None, None)
+        failure_kind, failure_diag = _typed_failure_fields(result_doc) if status == "failed" else (None, None)
         return LeafOutcome(
             status=status,
             summary=err,
@@ -2040,6 +2078,28 @@ def _verified_failed_outcome(observed: dict[str, Any], target: LeafVerificationT
             f"Original agent run {target.agent_run_id} failure differs from its dispatched input or policy",
         )
     timing = observed.get("stage_timing") or {}
+    host_val = run_meta.get("host_validation")
+    if isinstance(host_val, dict):
+        result_obs = observed.get("result") or {}
+        kind = host_val.get("failure_kind")
+        if (
+            host_val.get("status") != "failed"
+            or host_val.get("provider_status") != "succeeded"
+            or kind not in _HOST_VALIDATION_FAILURE_KINDS
+            or run_meta.get("failure_kind") != kind
+            or not isinstance(run_meta.get("error"), str)
+            or not run_meta["error"]
+            or host_val.get("error") != run_meta["error"]
+            or not result_obs.get("available")
+            or result_obs.get("sha256") != run_meta.get("result_sha256")
+            or not timing.get("available")
+            or timing.get("state") != "available"
+            or timing.get("sha256") != run_meta.get("stage_timing_sha256")
+        ):
+            return _reconciliation_outcome(
+                "needs_reconciliation",
+                f"Original agent run {target.agent_run_id} host-validation failure receipt is inconsistent or tampered",
+            )
     terminal = timing.get("terminal_error") if timing.get("state") == "available" and timing.get("available") else None
     summary = str(run_meta.get("error") or terminal or "failed")
     routing = run_meta.get("inference_routing") or {}
@@ -2049,7 +2109,7 @@ def _verified_failed_outcome(observed: dict[str, Any], target: LeafVerificationT
     ):
         guidance = f". {_CODEX_CONFIG_REMEDIATION}"
     summary = summary[:MAX_SUMMARY_CHARS - len(guidance)] + guidance
-    failure_kind, failure_diag = _quota_failure_fields(run_meta)
+    failure_kind, failure_diag = _typed_failure_fields(run_meta)
     return LeafOutcome(
         status="failed",
         summary=summary,
@@ -2057,6 +2117,7 @@ def _verified_failed_outcome(observed: dict[str, Any], target: LeafVerificationT
         output_sha256=None,
         response_excerpt=None,
         error=summary,
+        elapsed_seconds=_extract_observed_elapsed_seconds(observed),
         failure_kind=failure_kind,
         failure_diagnostic=failure_diag,
     )
@@ -2087,6 +2148,15 @@ def _verify_succeeded_with_mcp_reads(
                 or (caps.get("repo_view_read") or {}).get("effective") == "repo-ro"
             )
             try:
+                validated_trial = (
+                    _agent_receipts.validate_trial_review_document(
+                        observed["result"]["document"],
+                        expected_candidate=target.policy.expected_trial_candidate if target.policy else None,
+                        expected_comparator=target.policy.expected_trial_comparator if target.policy else None,
+                    )
+                    if trial_review
+                    else None
+                )
                 _agent_receipts.verify_workspace_artifact_reads(
                     verified_mcp,
                     ws_artifacts,
@@ -2094,7 +2164,7 @@ def _verify_succeeded_with_mcp_reads(
                     verdict=outcome.verdict,
                     require_repo_view=require_repo_view,
                     repo_view_granted=repo_granted,
-                    trial=_agent_receipts.trial_payload(observed["result"]["document"]) if trial_review else None,
+                    trial=validated_trial,
                 )
             except ValueError as error:
                 return _reconciliation_outcome("needs_reconciliation", str(error))
@@ -2699,6 +2769,15 @@ def _dispatch_ticket(
                 round_start_head=round_start_head,
                 workspace_baseline_head=baseline_head,
             )
+    is_trial_review = _store.is_optimization_loop(run) and leaf["path"] == "root/review"
+    expected_trial_candidate: str | None = None
+    expected_trial_comparator: str | None = None
+    if is_trial_review:
+        exec_receipt = ((run.get("node_states") or {}).get("root/execute") or {}).get("workspace_receipt")
+        if isinstance(exec_receipt, dict) and isinstance(exec_receipt.get("round_end_head"), str):
+            expected_trial_candidate = exec_receipt["round_end_head"]
+        if isinstance(run.get("working_incumbent_head"), str):
+            expected_trial_comparator = run["working_incumbent_head"]
     return DispatchTicket(
         external_artifacts=external, repo_view=repo, grant_sha256=grant,
         max_timeout_seconds=(
@@ -2732,7 +2811,9 @@ def _dispatch_ticket(
         workspace_baseline_head=baseline_head,
         round_start_head=round_start_head,
         require_repo_view=_agent_receipts.requires_candidate_repo_view(run, leaf),
-        trial_review=_store.is_optimization_loop(run) and leaf["path"] == "root/review",
+        trial_review=is_trial_review,
+        expected_trial_candidate=expected_trial_candidate,
+        expected_trial_comparator=expected_trial_comparator,
         acceptance_command=_store.load_admitted_acceptance_command(run_dir, run),
         strip_commit_subjects=_projections.has_factual_reviewer_downstream(run, leaf),
         capture_reserve_seconds=entry.get("campaign_time", {}).get("capture_teardown_reserve_seconds", 0.0),
@@ -3274,6 +3355,33 @@ def _invoke_custom_runner(
         explicit_timeout=ticket.timeout,
         has_leaf_timeout_cap=ticket.leaf_cap_enforced,
     )
+    if ticket.trial_review and outcome.status == "succeeded":
+        raw_payload = result_doc.get("result")
+        trial_doc: dict[str, Any] = (
+            dict(raw_payload)
+            if isinstance(raw_payload, dict)
+            else {"artifacts": {"response": outcome.response_excerpt or ""}}
+        )
+        if outcome.verdict is not None and "decision" not in trial_doc and "verdict" not in trial_doc:
+            trial_doc["decision"] = outcome.verdict
+        try:
+            _agent_receipts.validate_trial_review_document(
+                trial_doc,
+                expected_candidate=ticket.expected_trial_candidate,
+                expected_comparator=ticket.expected_trial_comparator,
+            )
+        except _agent_receipts.InvalidTrialFeedbackError as error:
+            msg = str(error)[:MAX_SUMMARY_CHARS]
+            return LeafOutcome(
+                status="failed",
+                summary=msg,
+                verdict=None,
+                output_sha256=None,
+                response_excerpt=outcome.response_excerpt,
+                error=msg,
+                failure_kind=_agent_receipts.INVALID_TRIAL_FEEDBACK,
+                failure_diagnostic=error.diagnostic(),
+            )
     if outcome.status == "succeeded":
         _store.remember_runner_outcome(ctx, ticket, outcome)
     return outcome
@@ -3339,6 +3447,11 @@ def _invoke_agent_backend(
                 run_env = {**os.environ, "ERGORA_WORKSPACE_DIR": str(ticket.workspace_dir)}
                 if ticket.round_evidence_dir is not None:
                     run_env["ERGORA_ROUND_EVIDENCE_DIR"] = str(ticket.round_evidence_dir)
+            post_validate = (
+                _trial_review_validator(ticket.expected_trial_candidate, ticket.expected_trial_comparator)
+                if ticket.trial_review
+                else None
+            )
             result_doc = agent_runs.run_input(
                 ctx.state,
                 ticket.project,
@@ -3362,6 +3475,7 @@ def _invoke_agent_backend(
                 env=run_env,
                 stop_requested=stop_fn,
                 deadline=deadline,
+                post_validate=post_validate,
                 **extra_kwargs,
             )
     except (OSError, ValueError, RuntimeError) as error:
@@ -3393,7 +3507,7 @@ def _invoke_agent_backend(
     has_failed_timing = status == "failed" and isinstance(result_doc.get("stage_timing_sha256"), str)
     if status != "succeeded" and not has_failed_timing:
         err = str(result_doc.get("error") or status)
-        failure_kind, failure_diag = _quota_failure_fields(result_doc) if status == "failed" else (None, None)
+        failure_kind, failure_diag = _typed_failure_fields(result_doc) if status == "failed" else (None, None)
         return LeafOutcome(
             status=status,
             summary=err,
@@ -3418,6 +3532,8 @@ def _invoke_agent_backend(
                 has_leaf_timeout_cap=ticket.leaf_cap_enforced,
                 require_repo_view=ticket.require_repo_view,
                 trial_review=ticket.trial_review,
+                expected_trial_candidate=ticket.expected_trial_candidate,
+                expected_trial_comparator=ticket.expected_trial_comparator,
             ),
         ),
     )

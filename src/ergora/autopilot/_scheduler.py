@@ -221,12 +221,23 @@ def _verification_policy_for_entry(run: dict[str, Any], leaf: dict, entry: dict[
     if (_agent_receipts.requires_mcp_receipt(run, leaf) or "grant_sha256" in run["node_states"][leaf["path"]]) and (
             not grant or grant != run["node_states"][leaf["path"]].get("grant_sha256")):
         raise ValueError(f"{leaf['path']}: missing or mismatched Task MCP reservation")
+    is_trial_review = _store.is_optimization_loop(run) and leaf["path"] == "root/review"
+    expected_candidate: str | None = None
+    expected_comparator: str | None = None
+    if is_trial_review:
+        exec_receipt = ((run.get("node_states") or {}).get("root/execute") or {}).get("workspace_receipt")
+        if isinstance(exec_receipt, dict) and isinstance(exec_receipt.get("round_end_head"), str):
+            expected_candidate = exec_receipt["round_end_head"]
+        if isinstance(run.get("working_incumbent_head"), str):
+            expected_comparator = run["working_incumbent_head"]
     return RunVerificationPolicy(
         mode=mode,
         has_leaf_timeout_cap=bool(entry.get("has_leaf_timeout_cap", False)),
         mcp_identity=_agent_receipts.mcp_identity(run["run_id"], entry["node"], entry["round"], grant),
         require_repo_view=_agent_receipts.requires_candidate_repo_view(run, leaf),
-        trial_review=_store.is_optimization_loop(run) and leaf["path"] == "root/review",
+        trial_review=is_trial_review,
+        expected_trial_candidate=expected_candidate,
+        expected_trial_comparator=expected_comparator,
     )
 
 
@@ -472,7 +483,12 @@ def _inspect_reconcile_entry(
         ),
     )
     outcome = _require_workspace_capture(ctx, run, leaf, entry, outcome)
-    if outcome.status != "succeeded" and not outcome.needs_reconciliation and _store.read_stop_reason(ctx.run_dir, run) is None:
+    if (
+        outcome.status != "succeeded"
+        and not outcome.needs_reconciliation
+        and _store.read_stop_reason(ctx.run_dir, run) is None
+        and not _is_retryable_recovered_failure(run, leaf, outcome)
+    ):
         return LeafOutcome(
             status=outcome.status,
             summary=f"Original attempt {agent_run_id} ended with status={outcome.status}: {outcome.summary}",
@@ -483,6 +499,57 @@ def _inspect_reconcile_entry(
             timeout_reason=outcome.timeout_reason,
         )
     return outcome
+
+
+_RETRYABLE_RECOVERED_FAILURE_KINDS = frozenset({
+    _agent_receipts.INVALID_TRIAL_FEEDBACK,
+    "incomplete_evidence_delivery",
+})
+
+
+def _is_retryable_recovered_failure(run: dict[str, Any], leaf: dict[str, Any], outcome: LeafOutcome) -> bool:
+    return (
+        outcome.status == "failed"
+        and not outcome.needs_reconciliation
+        and outcome.failure_kind in _RETRYABLE_RECOVERED_FAILURE_KINDS
+        and is_leaf_retry_eligible(run, leaf)
+        and not _workspace.workspace_authorized(run["config"], leaf)
+    )
+
+
+def _commit_recovered_failed_leaf(
+    ctx: ExecContext,
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    outcome: LeafOutcome,
+) -> float:
+    nstate = run["node_states"][leaf["path"]]
+    _apply_observed_leaf_result(run, leaf["path"], outcome)
+    elapsed = outcome.elapsed_seconds if outcome.elapsed_seconds is not None else float(nstate.get("elapsed_seconds", 0.0) or 0.0)
+    nstate["elapsed_seconds"] = round(max(0.0, float(elapsed)), 4)
+    _, last_failed, last_completed, conflict = _current_round_leaf_tail(ctx.run_dir, int(run["round"]), leaf["path"])
+    agent_run_id = nstate.get("last_run_id")
+    if (
+        not conflict
+        and last_completed is None
+        and (last_failed is None or last_failed.get("agent_run_id") != agent_run_id)
+    ):
+        event_details: dict[str, Any] = {
+            "node": leaf["path"],
+            "short_node": leaf["short_path"],
+            "round": run["round"],
+            "agent_run_id": agent_run_id,
+            "status": outcome.status,
+            "error": outcome.summary,
+            "elapsed_seconds": nstate["elapsed_seconds"],
+            "reconciled": True,
+        }
+        if outcome.timeout_reason is not None:
+            event_details["timeout_reason"] = outcome.timeout_reason
+        if outcome.failure_kind is not None:
+            event_details["failure_kind"] = outcome.failure_kind
+        _events.append_event(ctx.run_dir, "leaf_failed", event_details, on_event=ctx.on_event)
+    return float(nstate["elapsed_seconds"])
 
 
 def _merge_advisory_blockers(ctx: ExecContext, run: dict[str, Any], leaf: dict[str, Any]) -> None:
@@ -666,6 +733,20 @@ def refresh_workspace_attempts(state: State, run: dict[str, Any], *, cancel: boo
     return observed
 
 
+def _apply_reconciled_outcome(
+    ctx: ExecContext,
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    outcome: LeafOutcome,
+) -> tuple[list[dict[str, Any]], list[float]]:
+    if outcome.status == "succeeded":
+        return [leaf], [_commit_promoted_leaf(ctx, run, leaf, outcome)]
+    if _is_retryable_recovered_failure(run, leaf, outcome):
+        return [], [_commit_recovered_failed_leaf(ctx, run, leaf, outcome)]
+    _apply_observed_leaf_result(run, leaf["path"], outcome)
+    return [], []
+
+
 def reconcile_in_flight_locked(ctx: ExecContext, run: dict[str, Any], observed=None) -> bool:
     """Reconcile pre-dispatched in-flight attempts after a lost parent without re-dispatching."""
     entries = _store.active_in_flight_list(run)
@@ -690,11 +771,10 @@ def reconcile_in_flight_locked(ctx: ExecContext, run: dict[str, Any], observed=N
             remaining_entries.append(entry)
             if first_unreconciled is None:
                 first_unreconciled = (leaf["path"], outcome)
-        elif outcome.status == "succeeded":
-            promoted_durations.append(_commit_promoted_leaf(ctx, run, leaf, outcome))
-            promoted_leaves.append(leaf)
         else:
-            _apply_observed_leaf_result(run, leaf["path"], outcome)
+            leaves_add, dur_add = _apply_reconciled_outcome(ctx, run, leaf, outcome)
+            promoted_leaves.extend(leaves_add)
+            promoted_durations.extend(dur_add)
     if promoted_durations:
         # Charge recovered parallel batch wall time ONCE (max of overlapping sibling durations), never summed.
         run["execution_elapsed_seconds"] = round(

@@ -2491,7 +2491,7 @@
       "workflows": [
         "ergora-training-optimization-loop"
       ],
-      "bundle_sha256": "a70c911102db08d91d8df3ee4c22e64b3a2084f751bc949908b1c2e94be99bb4"
+      "bundle_sha256": "9eb5f85d14980e1673cc4a765c387a9dd528f2fdf4f20bca5c00afc4468905c9"
     },
     "training-optimization-fork": {
       "revise_from": "root/calibrate",
@@ -2511,7 +2511,7 @@
       "workflows": [
         "ergora-training-optimization-fork"
       ],
-      "bundle_sha256": "0fca8d98b5fc7df9af71d9dc2ff46725e0c0e6426c32e55b21f06b8b0235f6b6",
+      "bundle_sha256": "f6d857d7961c5d495784ee94f407ab4b9952f8a9b172c0cd8e603bbb400e4578",
       "historical_leaf_projections": {
         "bindings": [
           {
@@ -2556,6 +2556,15 @@
               "id": "ergora-training-optimization-fork",
               "version": "1.0.4",
               "digest": "3a6c0f700c8e8dd247236b83dd60f38d50386a3de0a10523cec5db5eea82615b"
+            },
+            "leaf_projections_sha256": "aa3fabcd30e8d3d5b8662b8365a5cdcf5041f9db55cd26fbd1957288207a63b0"
+          },
+          {
+            "root": {
+              "kind": "workflow",
+              "id": "ergora-training-optimization-fork",
+              "version": "1.0.5",
+              "digest": "ff819a5ea3a117cb105ba047fd6f09df9f96df16b00f8664ff0a2c0b4792c81b"
             },
             "leaf_projections_sha256": "aa3fabcd30e8d3d5b8662b8365a5cdcf5041f9db55cd26fbd1957288207a63b0"
           }

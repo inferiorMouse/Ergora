@@ -1122,6 +1122,48 @@ def record_reconciliation(ctx: ExecContext, run: dict, path: str, reason: str, s
     _events.append_event(ctx.run_dir, "reconciliation_required", run["reconciliation"], on_event=ctx.on_event)
 
 
+def _require_verified_trial(
+    run: dict, report: dict, review: dict, candidate: str, incumbent: str,
+) -> tuple[dict[str, Any], str]:
+    trial = review.get("trial")
+    if not isinstance(trial, dict) or not trial:
+        raise ValueError(f"Missing verified trial review feedback for round {run['round']}; refusing silent rollback")
+    requested = trial.get("candidate_disposition")
+    valid = (
+        requested in _agent_receipts.VALID_CANDIDATE_DISPOSITIONS
+        and trial.get("measured_candidate") == candidate
+        and trial.get("comparator_commit") == incumbent
+        and review["verdict"] in ("approve", "request-changes")
+        and not _receipt_failure(report)
+        and (requested != "diagnostic_only" or candidate == incumbent)
+        and isinstance(trial.get("measured_delta_summary"), str)
+        and len(trial["measured_delta_summary"]) <= _agent_receipts.MAX_MEASURED_DELTA_SUMMARY_CHARS
+        and isinstance(trial.get("falsified_constraints"), list)
+    )
+    if not valid:
+        raise ValueError(f"Invalid or unverified trial review feedback for round {run['round']}; refusing silent rollback")
+    return trial, str(requested)
+
+
+def _resolve_trial_disposition(
+    requested: str, receipt: dict[str, Any], acceptance: dict[str, Any] | None,
+) -> tuple[str, bool, str | None]:
+    downgrade_reason: str | None = None
+    if requested == "advance_incumbent":
+        if not receipt.get("workspace_repo_view"):
+            downgrade_reason = "missing_workspace_repo_view"
+        elif acceptance is not None and acceptance["passed"] is not True:
+            reason_code = str(acceptance.get("reason") or "failed")
+            downgrade_reason = f"acceptance_command_failed:{reason_code}"
+    advance = requested == "advance_incumbent" and downgrade_reason is None
+    disposition = (
+        "advance_incumbent"
+        if advance
+        else ("diagnostic_only" if requested == "diagnostic_only" else "discard_to_incumbent")
+    )
+    return disposition, advance, downgrade_reason
+
+
 def _settle_trial(ctx: ExecContext, run: dict, report: dict, captures: dict | None) -> str | None:
     """Bind a verified trial to its entering incumbent before advancing or closing the loop."""
     writer = next(leaf for leaf in run["leaves"] if leaf["path"] == "root/execute")
@@ -1137,30 +1179,34 @@ def _settle_trial(ctx: ExecContext, run: dict, report: dict, captures: dict | No
         raise ValueError("Unverified, dirty or mismatched experiment workspace")
     rows = {row["node"]: row for row in report["leaf_results"]}
     review = rows["root/review"]
-    trial = review.get("trial", {})
-    requested = trial.get("candidate_disposition")
-    valid = (
-        requested in ("advance_incumbent", "discard_to_incumbent", "diagnostic_only")
-        and trial.get("measured_candidate") == candidate and trial.get("comparator_commit") == incumbent
-        and review["verdict"] in ("approve", "request-changes") and not _receipt_failure(report)
-        and (requested != "diagnostic_only" or candidate == incumbent)
+    trial, requested = _require_verified_trial(run, report, review, candidate, incumbent)
+    disposition, advance, downgrade_reason = _resolve_trial_disposition(
+        requested, receipt, report.get("acceptance_command"),
     )
-    acceptance = report.get("acceptance_command")
-    advance = (
-        valid and requested == "advance_incumbent" and receipt.get("workspace_repo_view")
-        and (acceptance is None or acceptance["passed"] is True)
-    )
-    disposition = "advance_incumbent" if advance else (
-        "diagnostic_only" if valid and requested == "diagnostic_only" else "discard_to_incumbent"
-    )
-    settlement = {
+    settlement: dict[str, Any] = {
         "round": run["round"], "candidate_disposition": disposition, "measured_candidate": candidate,
         "comparator_commit": incumbent, "verdict": review["verdict"], "artifact_sha256": artifact["sha256"],
         "review_sha256": review["output_sha256"], "review_summary": review["summary"][:512],
-        "measured_delta_summary": trial["measured_delta_summary"] if valid else "",
-        "falsified_constraints": trial["falsified_constraints"] if valid else [],
+        "measured_delta_summary": trial["measured_delta_summary"],
+        "falsified_constraints": trial["falsified_constraints"],
         "advisory_observations": rows["root/execute"].get("advisory_observations", []),
     }
+    if downgrade_reason is not None:
+        settlement["requested_disposition"] = requested
+        settlement["downgrade_reason"] = downgrade_reason
+        _events.append_event(
+            ctx.run_dir,
+            "trial_disposition_downgraded",
+            {
+                "round": run["round"],
+                "requested_disposition": requested,
+                "effective_disposition": disposition,
+                "downgrade_reason": downgrade_reason,
+                "measured_candidate": candidate,
+                "comparator_commit": incumbent,
+            },
+            on_event=ctx.on_event,
+        )
     context = run["initial_context"]
     workspace = Path(run["config"]["workspace_dir"])
     intent_id = None
