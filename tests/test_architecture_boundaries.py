@@ -1,7 +1,12 @@
 """Static import contracts for the installed, first-party control plane."""
 
 import ast
+import io
+import json
+import re
 import sys
+import tokenize
+from datetime import date
 from graphlib import TopologicalSorter
 from importlib.util import resolve_name
 from pathlib import Path
@@ -31,15 +36,7 @@ def module_imports(module_paths):
     imports = {}
     for module, path in module_paths.items():
         package = module if path.name == "__init__.py" else module.rpartition(".")[0]
-        names = set()
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
-            if isinstance(node, ast.Import):
-                names.update(alias.name for alias in node.names)
-            elif isinstance(node, ast.ImportFrom):
-                source = resolve_name("." * node.level + (node.module or ""), package)
-                names.add(source)
-                names.update(f"{source}.{alias.name}" for alias in node.names)
-        imports[module] = names
+        imports[module] = _import_names(ast.parse(path.read_bytes(), filename=str(path)), package)
     return imports
 
 
@@ -391,3 +388,177 @@ def test_cross_package_callers_use_public_runtime_clock_and_process_apis(module_
             )
             violations.extend((module, lineno, reason) for lineno, reason in hits)
         assert not violations, f"Cross-package private {target_module} usage: {violations}"
+
+
+def _import_names(tree: ast.Module, package: str) -> set[str]:
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            source = resolve_name("." * node.level + (node.module or ""), package)
+            names.add(source)
+            names.update(f"{source}.{alias.name}" for alias in node.names)
+    return names
+
+
+def _private_imports(module: str, names: set[str]) -> set[str]:
+    forbidden = set()
+    for name in names:
+        root, *parts = name.split(".")
+        if root != "ergora" or not parts or parts[0] == "_paths" or parts[:1] == module.split(".")[1:2]:
+            continue
+        if any(part.startswith("_") and not part.endswith("__") for part in parts):
+            forbidden.add(name)
+    return forbidden
+
+
+def _comments(source: str):
+    for token in tokenize.generate_tokens(io.StringIO(source).readline):
+        if token.type == tokenize.COMMENT:
+            yield token
+
+
+def _sloc(source: str) -> int:
+    comments = {token.start[0] for token in _comments(source) if not token.line[:token.start[1]].strip()}
+    return sum(bool(line.strip()) and number not in comments for number, line in enumerate(source.split("\n"), 1))
+
+
+def _ratchet_errors(sizes: dict[str, int], caps: dict[str, int]) -> set[str]:
+    return {path for path, size in sizes.items() if size > caps.get(path, 600)} | {
+        path for path, cap in caps.items() if sizes.get(path, 0) <= 600 or cap - sizes[path] >= 50
+    }
+
+
+def _sunsets(source: str, today: date) -> list[int]:
+    errors = []
+    for token in _comments(source):
+        for marker in re.finditer(r"\bSUNSET\b", token.string):
+            stamp = re.match(r"\(remove-after-(\d{4}-\d{2}-\d{2})\)", token.string[marker.end():])
+            if stamp:
+                try:
+                    if date.fromisoformat(stamp[1]) >= today:
+                        continue
+                except ValueError:
+                    pass
+            errors.append(token.start[0])
+    return errors
+
+
+def _writes_version(tree: ast.Module) -> bool:
+    write = re.compile(r"""\bpragma\s+(?:\w+\s*\.\s*)?["'`\[]?user_version["'`\]]?\s*[=(]""", re.I)
+    prose = {item.value for item in ast.walk(tree) if isinstance(item, ast.Expr)}
+    return any(node not in prose and isinstance(node, ast.Constant) and isinstance(node.value, str) and write.search(node.value)
+               for node in ast.walk(tree))
+
+
+def _preset_control(tree: ast.Module, literals: set[str]) -> set[int]:
+    sites: list[ast.AST] = []
+    registry = {node.value for node in tree.body if isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id.lower().endswith("registry") for t in node.targets)}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Compare):
+            # Registration template IDs have their own namespace, overlapping preset IDs.
+            if (len(node.ops) == 1 and isinstance(node.ops[0], ast.In | ast.NotIn)
+                    and isinstance((lookup := node.comparators[0]), ast.Call)
+                    and isinstance(lookup.func, ast.Attribute) and lookup.func.attr == "get"
+                    and lookup.args and isinstance(lookup.args[0], ast.Constant)
+                    and lookup.args[0].value == "templates"):
+                continue
+            sites.extend((node.left, *node.comparators))
+        elif isinstance(node, ast.Match):
+            sites.extend(case.pattern for case in node.cases)
+        elif isinstance(node, ast.Dict) and node not in registry and any(
+            isinstance(value, ast.Name | ast.Attribute | ast.Lambda) for value in node.values
+        ):
+            sites.extend(key for key in node.keys if key is not None)
+        elif isinstance(node, ast.Subscript) and isinstance(node.value, ast.Dict):
+            sites.extend(key for key in node.value.keys if key is not None)
+    return {item.lineno for site in sites for item in ast.walk(site)
+            if isinstance(item, ast.Constant) and item.value in literals}
+
+
+# Append (source glob relative to ergora, retired syntax pattern) at each removal.
+_TOMBSTONES: tuple[tuple[str, str], ...] = ()
+
+
+def test_production_boundaries():
+    root = Path(ergora.__file__).parent
+    catalog = json.loads((root / "data/presets/presets.json").read_bytes())
+    literals = set(catalog["presets"]) | {"root/plan", "root/execute", "root/review"}
+    caps = json.loads(Path(__file__).with_name("architecture").joinpath("sloc_ratchet.json").read_bytes())
+    sizes, writers = {}, set()
+    today = date.today()
+    for path in sorted(root.rglob("*.py")):
+        rel = path.relative_to(root)
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        module = "ergora." + ".".join(rel.with_suffix("").parts)
+        private = _private_imports(module, _import_names(tree, module.rpartition(".")[0]))
+        assert not private, (module, private)
+        sizes[rel.as_posix()] = _sloc(source)
+        expired = _sunsets(source, today)
+        assert not expired, (module, expired)
+        if _writes_version(tree):
+            writers.add(rel.as_posix())
+        if rel.parts[0] in {"graph", "runtime", "storage"}:
+            violations = _preset_control(tree, literals)
+            assert not violations, (module, violations)
+    assert writers == {"storage/state.py"}
+    errors = _ratchet_errors(sizes, caps)
+    assert not errors, {name: (sizes.get(name), caps.get(name, 600)) for name in errors}
+    for glob, pattern in _TOMBSTONES:
+        assert not [p for p in root.glob(glob) if re.search(pattern, p.read_text(encoding="utf-8"))], pattern
+
+
+@pytest.mark.parametrize("source,blocked", [
+    ("from ..storage.state import _open as start", True),
+    ("import ergora.storage._cache", True),
+    ("from ergora.storage import _cache", True),
+    ("from .local import _helper", False),
+    ("from ergora._paths import DATA_ROOT", False),
+    ("from ergora import __version__", False),
+    ("from ergora.storage import state as _state", False),
+])
+def test_private_import_contract(source, blocked):
+    imports = _import_names(ast.parse(source), "ergora.graph")
+    assert bool(_private_imports("ergora.graph.runner", imports)) is blocked
+
+
+@pytest.mark.parametrize("lines,cap,blocked", [
+    (600, None, False), (601, None, True), (701, 700, True), (651, 700, False),
+    (650, 700, True), (600, 601, True), (601, 601, False),
+])
+def test_size_contract(lines, cap, blocked):
+    source = '"""text\n# still a docstring\n"""\n\n  # ignored\n' + "x = 1  # inline\n" * (lines - 3)
+    size = _sloc(source)
+    assert size == lines
+    assert bool(_ratchet_errors({"a.py": size}, {} if cap is None else {"a.py": cap})) is blocked
+
+
+@pytest.mark.parametrize("source,blocked", [
+    ("if name == 'sample': run()", True), ("if name in ('root/plan',): run()", True),
+    ("match name:\n case 'sample': run()", True), ("dispatch = {'sample': run}", True),
+    ("'sample'\nraise ValueError('sample')", False), ("registry = {'sample': {'id': 'sample'}}", False),
+    ("REGISTRY = {'sample': metadata}", False),
+    ("if 'sample' in definition.get('templates', ()): run()", False),
+])
+def test_preset_contract(source, blocked):
+    assert bool(_preset_control(ast.parse(source), {"sample", "root/plan"})) is blocked
+
+
+@pytest.mark.parametrize("source,blocked", [
+    ("# SUNSET(remove-after-2030-01-01)", True), ("# SUNSET(remove-after-2030-01-02)", False),
+    ("# SUNSET(remove-after-2030-02-31)", True), ("# SUNSET(later)", True),
+    ("text = 'SUNSET(later)'", False),
+])
+def test_sunset_contract(source, blocked):
+    assert bool(_sunsets(source, date(2030, 1, 2))) is blocked
+
+
+@pytest.mark.parametrize("statement,blocked", [
+    ('db.execute(f"PRAGMA user_version={n}")', True), ('db.execute("pragma main.user_version (3)")', True),
+    ('db.execute("PRAGMA user_version")', False),
+])
+def test_version_contract(statement, blocked):
+    assert _writes_version(ast.parse(statement)) is blocked

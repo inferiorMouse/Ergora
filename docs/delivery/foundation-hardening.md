@@ -4,6 +4,10 @@
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Architecture boundaries
+
+All 66 architecture cases passed locally with Ruff and Pyright clean on the test module. The size check counts nonblank lines except comment-only lines, including docstrings. The 42 modules over 600 lines have individual ceilings in `tests/architecture/sloc_ratchet.json`. Lower a ceiling after a reduction of 50 lines and remove it at 600. Registration template membership is distinct from preset dispatch even when identifiers coincide.
+
 ## Run integration checks
 
 The source checks exercise context spill at the individual and aggregate byte limits, a native SDK stdio read after source deletion, refusal of altered retained bytes or native audit, and original deadlines across retries. Local lesson tests cover terminal evidence and frozen recall. These checks use controlled provider fixtures on Linux. Hosted CI, installed-wheel qualification and authenticated provider execution remain separate.
