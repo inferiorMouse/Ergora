@@ -16,7 +16,7 @@ from ergora.autopilot.workspace import cleanup as ws_cleanup
 from ergora.autopilot.workspace import identity as ws_identity
 from ergora.autopilot.workspace import supervision as ws_supervision
 from ergora.evidence import agent_sources
-from ergora.runtime import processes
+from ergora.runtime import process_identity
 from ergora.storage.assets import fixed_file, is_link, parse_json
 from ergora.storage.state import State
 
@@ -51,9 +51,9 @@ def _check_writer_process_terminated(state: State, project_id: str, agent_run_id
             if not leader_matches_exit:
                 leader_info = leader_rec.get("leader")
                 if isinstance(leader_info, dict):
-                    processes.signal_verified_leader_pidfd(leader_info, int(signal.SIGTERM))
+                    process_identity.signal_verified_leader_pidfd(leader_info, int(signal.SIGTERM))
                 return False, f"Workspace writer {agent_run_id} subreaper subtree cleanup is unconfirmed"
-        return processes.terminate_and_confirm_leader(
+        return process_identity.terminate_and_confirm_leader(
             leader_rec.get("leader") or {},
             pgid=leader_rec.get("pgid"),
             env_marker=agent_run_id.encode("ascii"),
@@ -136,7 +136,7 @@ def _reap_leader(path: Path, leader_rec: dict) -> tuple[bool, str]:
     if not marker_bytes:
         return False, f"Malformed acceptance_command leader record (invalid marker): {path.name}"
     leader = leader_rec["leader"]
-    ok, detail = processes.terminate_and_confirm_leader(
+    ok, detail = process_identity.terminate_and_confirm_leader(
         leader, pgid=leader_rec.get("pgid"), env_marker=marker_bytes,
     )
     if not ok:

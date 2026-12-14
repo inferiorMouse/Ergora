@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 from fixtures.autopilot_support import record_native_failure, trial_review
 
-from ergora.agents import backends, mcp, runs
+from ergora.agents import backends, mcp_resources, mcp_scope, mcp_view, run_admission, run_inspection, runs
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.agents.backend_adapters.base import Invocation
 from ergora.autopilot import (
@@ -201,17 +201,17 @@ def test_check_restricted_permissions_boundaries() -> None:
     ws = {"read": ["workspace"], "write": ["workspace"], "shell": True, "network": []}
     net = {"read": ["workspace"], "write": ["workspace"], "shell": True, "network": ["https"]}
 
-    runs.check_restricted_permissions(ro, "text-only")
-    runs.check_restricted_permissions(ro, "task-mcp")
-    runs.check_restricted_permissions(ws, "workspace-task-mcp")
+    run_admission.check_restricted_permissions(ro, "text-only")
+    run_admission.check_restricted_permissions(ro, "task-mcp")
+    run_admission.check_restricted_permissions(ws, "workspace-task-mcp")
 
     with pytest.raises(ValueError, match="read-only"):
-        runs.check_restricted_permissions(ws, "task-mcp")
+        run_admission.check_restricted_permissions(ws, "task-mcp")
     with pytest.raises(ValueError, match="network"):
-        runs.check_restricted_permissions(net, "workspace-task-mcp")
+        run_admission.check_restricted_permissions(net, "workspace-task-mcp")
     for incomplete in (ro, write_only, shell_only, {"read": ["workspace"], "write": ["workspace/sub"], "shell": True, "network": []}):
         with pytest.raises(ValueError, match="full workspace write"):
-            runs.check_restricted_permissions(incomplete, "workspace-task-mcp")
+            run_admission.check_restricted_permissions(incomplete, "workspace-task-mcp")
     assert ws_identity.is_workspace_leaf({"permissions": write_only}) is False
     assert ws_identity.is_workspace_leaf({"permissions": shell_only}) is False
     assert ws_identity.is_workspace_leaf({"permissions": {"read": ["workspace"], "write": ["workspace/sub"], "shell": True, "network": []}}) is False
@@ -371,7 +371,7 @@ def test_workspace_grant_cannot_authorize_write_only_executor_before_planning(tm
 def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(mcp, "check_available", lambda: None)
+    monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
     baseline_head = _init_git_repo(repo)
@@ -488,7 +488,7 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
 def test_cli_workspace_dir_and_note_relay_plus_supervisor_note(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(mcp, "check_available", lambda: None)
+    monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
     _init_git_repo(repo)
@@ -527,7 +527,7 @@ def test_cli_workspace_dir_and_note_relay_plus_supervisor_note(
 def test_single_writer_serialization_for_multiple_workspace_leaves(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(mcp, "check_available", lambda: None)
+    monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
     _init_git_repo(repo)
@@ -865,7 +865,7 @@ def test_workspace_lock_blocks_cross_run_overlap_and_capture_hardening(tmp_path:
 def test_reviewer_text_only_rejected_and_missing_read_receipt_blocks_approve(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(mcp, "check_available", lambda: None)
+    monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
     _init_git_repo(repo)
@@ -953,7 +953,7 @@ def test_workspace_artifact_validator_requires_frozen_upstream_producer(tmp_path
 def test_reconcile_requires_capture_and_stop_terminates_lost_writer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(mcp, "check_available", lambda: None)
+    monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
     head = _init_git_repo(repo)
@@ -998,13 +998,13 @@ def test_reconcile_requires_capture_and_stop_terminates_lost_writer(
     # P1 #5: STOP terminates a live orphan writer process via durable process-leader.json and cleans scratch.
     sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
     try:
-        from ergora.runtime import processes as rt_processes
+        from ergora.runtime import process_identity
 
-        leader = rt_processes.identity(sleeper.pid)
+        leader = process_identity.identity(sleeper.pid)
         # Reject missing or mismatched pgid in lifecycle recovery.
-        null_ok, _ = rt_processes.terminate_and_confirm_leader(leader, pgid=None)
+        null_ok, _ = process_identity.terminate_and_confirm_leader(leader, pgid=None)
         assert null_ok is False
-        bad_ok, bad_msg = rt_processes.terminate_and_confirm_leader(leader, pgid=sleeper.pid + 1)
+        bad_ok, bad_msg = process_identity.terminate_and_confirm_leader(leader, pgid=sleeper.pid + 1)
         assert bad_ok is False and "disagrees" in bad_msg
         run_out = state.root / "runs" / agent_run_id
         run_out.mkdir(parents=True)
@@ -1146,14 +1146,14 @@ def test_workspace_capture_freezes_readonly_repo_view_for_downstream_reviewer(tm
     )
     auditor_input = workflow_definitions.inspect_input(auditor_input_dir, material=True)
     scope_path = tmp_path / "auditor.scope.json"
-    frozen = mcp.freeze(
+    frozen = mcp_scope.freeze(
         auditor_input,
         "1" * 32,
         scope_path,
         external_artifacts=external,
         repo_view=repo_view,
     )
-    view = mcp.ResourceView.load(scope_path, frozen["sha256"])
+    view = mcp_view.ResourceView.load(scope_path, frozen["sha256"])
     assert "repo/untouched_owner.py" in view.repo_files
     assert "repo/forked_caller.py" in view.repo_files
     hits = view.grep("canonical_resolver")["hits"]
@@ -1226,7 +1226,7 @@ def test_workspace_loop_default_leaf_timeout_is_resolved_and_rendered(tmp_path: 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Frozen repository views require Linux")
 def test_linked_git_worktree_repo_view_binds_and_recovers_orphan_cache(tmp_path: Path) -> None:
-    from ergora.agents import runs as agent_runs
+    from ergora.agents import run_delivery
     from ergora.autopilot import _agent_receipts, _store
 
     state = State(tmp_path / "state")
@@ -1262,7 +1262,7 @@ def test_linked_git_worktree_repo_view_binds_and_recovers_orphan_cache(tmp_path:
             "capabilities": {"task_mcp": {}},
         },
     }
-    agent_runs._bind_scope_grant(state, doc, "task-mcp", None, meta)
+    run_delivery._bind_scope_grant(state, doc, "task-mcp", None, meta)
     assert doc["policy"]["capabilities"]["workspace_read"]["effective"] == "repo-ro"
     assert doc["policy"]["capabilities"]["workspace_read"]["commit"] == wt_head
 
@@ -2223,7 +2223,7 @@ def test_r14_default_optimization_loop_native_dispatch_and_r13_envelope_and_inte
     completed = engine.advance_run(State(state_opt.root), admitted["run_id"])
     assert completed["node_states"]["root/execute"]["status"] == "completed", completed.get("stop_reason")
     assert completed["node_states"]["root/review"]["status"] == "completed", completed.get("stop_reason")
-    exec_native = runs.inspect_run(State(state_opt.root), "opt-demo", completed["node_states"]["root/execute"]["last_run_id"])["run"]
+    exec_native = run_inspection.inspect_run(State(state_opt.root), "opt-demo", completed["node_states"]["root/execute"]["last_run_id"])["run"]
     assert exec_native["status"] == "succeeded" and exec_native["max_timeout_seconds"] == 7200
 
     # Codex R15 P1 #1 & #2: Per-leaf extended wall grants never leak from siblings, and incomplete timeout policies fail closed.
@@ -3492,7 +3492,7 @@ def test_training_optimization_fork_multi_round_retains_blind_propose_via_revise
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(mcp, "check_available", lambda: None)
+    monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
     incumbent_head = _init_git_repo(repo)
@@ -3718,7 +3718,7 @@ def test_evidence_capture_prioritizes_small_receipts_over_multimb_traces_and_sub
     index_path = f"workspace/evidence-{run_id2}/INDEX.md"
     assert grants[index_path]["handle"]["size_bytes"] <= 4096
     assert "CONTENTS.md" in (run_dir2 / "artifacts" / index_path).read_text()
-    assert len(grants) == 67 and mcp.remaining_external_slots(grants) == 31
+    assert len(grants) == 67 and mcp_resources.remaining_external_slots(grants) == 31
     paths2 = {item["path"] for item in receipt2["captured_evidence_files"]}
     assert len(paths2) == ws_drops.MAX_EVIDENCE_FILES == 64
     assert sum(p.startswith("A/") for p in paths2) == 10
@@ -4197,7 +4197,7 @@ def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_an
 
     # Native attempt recorded terminal failed with preserved provider result and stage_timing.
     rev_attempt_id = rev_state["last_run_id"]
-    observed_rev = runs.inspect_run(State(state.root), "opt-demo", rev_attempt_id)
+    observed_rev = run_inspection.inspect_run(State(state.root), "opt-demo", rev_attempt_id)
     assert observed_rev["run"]["status"] == "failed"
     assert observed_rev["run"]["failure_kind"] == _agent_receipts.INVALID_TRIAL_FEEDBACK
     assert observed_rev["run"]["host_validation"]["provider_status"] == "succeeded"
@@ -4456,7 +4456,7 @@ def test_evidence_directory_keeps_large_table_queryable_and_bound(tmp_path):
     assert (directory / "artifacts" / prefix / "partial.bin").read_bytes() == b"\xff\0"
     scope = {"schema_version": 1, "kind": "task-mcp-scope", "run_id": "a" * 32, "input_digest": "b" * 64,
              "instance": "root/review", "tools": ["list", "query", "read"], "files": {}, "external_artifacts": grants}
-    with mcp.ResourceView(scope) as view:
+    with mcp_view.ResourceView(scope) as view:
         assert view.read(uri, start_line=34002)["content"] == "2\t999\n"
         result = view.query(uri, "structured_filter", {"mode": "regex", "pattern": "999"})
         assert result["result"]["matches"] == ["2\t999"]

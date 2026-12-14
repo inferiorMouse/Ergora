@@ -14,7 +14,6 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-import ergora.agents.runs as agent_runs
 import ergora.configuration.projects as projects
 import ergora.configuration.registrations as registrations
 import ergora.definitions.skills as skill_assets
@@ -28,6 +27,7 @@ import ergora.operations.services as services
 import ergora.operations.tools as tools
 from ergora import __version__
 from ergora._paths import DATA_ROOT
+from ergora.agents import run_inspection, session_records
 from ergora.configuration import catalog as components
 from ergora.configuration import role_contracts
 from ergora.evidence.agent_sources import RunNotFound
@@ -199,7 +199,7 @@ def create_app(home: Path | None = None, *, auth_token: str | None = None,
         response = await call_next(request)
         return _apply_security_headers(response)
 
-    @application.exception_handler(agent_runs.SessionRejected)
+    @application.exception_handler(session_records.SessionRejected)
     async def session_admission_rejected(request, error):
         return JSONResponse(status_code=400, content={"error": str(error), "admission_rejected": True,
                             "native_effect_started": False, "intent_id": error.intent_id})
@@ -269,7 +269,7 @@ def create_app(home: Path | None = None, *, auth_token: str | None = None,
         project = state.project(project_id)
         return {"project": project, "configuration": projects.effective_configuration(project),
                 "tools": tools.doctor(state, project_id, project=project),
-                "agent_runs": agent_runs.runs(state, project_id), "memories": memory.records(state, project_id),
+                "agent_runs": run_inspection.runs(state, project_id), "memories": memory.records(state, project_id),
                 "skills": skill_assets.versions(state, project_id), "evaluations": evaluation.listing(state, project_id),
                 "research": research.listing(state, project_id),
                 "kernel_runs": kernel.listing(state, project_id)}

@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from fixtures.agents_support import create_agent_project
 
-from ergora.agents import runs as agent_runs
+from ergora.agents import run_inspection, run_records, session_records
 from ergora.autopilot import engine, handoff, profiles
 from ergora.evidence import agent_sources
 from ergora.interfaces import brand, cli, keybindings, tui, ui_cli
@@ -414,15 +414,15 @@ def test_autopilot_handoff_human_format_and_default_json(
 def test_session_observation_distinguishes_missing_records_from_turn_limit(tmp_path, monkeypatch):
     state, _ = create_agent_project(tmp_path)
     with pytest.raises(agent_sources.RunNotFound):
-        agent_runs.output(state, "demo", "missing")
+        run_inspection.output(state, "demo", "missing")
     with pytest.raises(agent_sources.RunNotFound):
-        agent_runs.inspect_session(state, "demo", "missing")
+        session_records.inspect_session(state, "demo", "missing")
 
-    monkeypatch.setattr(agent_runs, "_MAX_SESSION_TURNS", 1)
+    monkeypatch.setattr(session_records, "_MAX_SESSION_TURNS", 1)
     for ident in ("first", "second"):
-        agent_runs._store(state, {"id": ident, "project": "demo", "session": {"id": "first"}})
-    with pytest.raises(agent_runs.ObservationLimitError, match="1-turn observation limit"):
-        agent_runs.inspect_session(state, "demo", "first")
+        run_records._store(state, {"id": ident, "project": "demo", "session": {"id": "first"}})
+    with pytest.raises(session_records.ObservationLimitError, match="1-turn observation limit"):
+        session_records.inspect_session(state, "demo", "first")
 
 
 def test_ui_resume_uses_the_original_native_session_id(
@@ -438,7 +438,7 @@ def test_ui_resume_uses_the_original_native_session_id(
     )
     assert started["status"] == "succeeded"
     session_id = started["id"]
-    assert runs.sessions(state, "demo")["sessions"][0]["id"] == session_id
+    assert session_records.sessions(state, "demo")["sessions"][0]["id"] == session_id
 
     argv = ["--home", str(state.root), "ui"]
     assert cli.main([*argv, "resume", "--project", "demo"]) == 0

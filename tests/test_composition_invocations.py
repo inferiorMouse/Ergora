@@ -24,8 +24,10 @@ import ergora.definitions.agents as agent_definitions
 import ergora.definitions.workflows as workflows
 import ergora.evidence.agent_sources as agent_sources
 from ergora._paths import IMPORT_ROOT
+from ergora.agents import graph_execution, graph_recovery, graph_routes, mcp_scope, run_admission, run_inspection
+from ergora.definitions.graph_contracts import RouteBlocked
 from ergora.interfaces.cli import main
-from ergora.runtime import processes
+from ergora.runtime import process_identity, process_tree, processes, subreaper
 from ergora.storage.assets import canonical_json_bytes
 from ergora.storage.state import State
 
@@ -36,7 +38,7 @@ EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 def test_recoverable_graph_save_retries_the_run_directory_sync_once(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
-    from ergora.agents import graphs
+    from ergora.agents import graph_execution
 
     directory = tmp_path / 'run'
     directory.mkdir()
@@ -55,7 +57,7 @@ def test_recoverable_graph_save_retries_the_run_directory_sync_once(tmp_path, mo
     monkeypatch.setattr(os, 'fsync', interrupt_first_run_directory_sync)
     receipt = {'status': 'running'}
     owner = SimpleNamespace(directory=directory, receipt=receipt, recovery=True, check_owner=lambda: None)
-    graphs._GraphRun.save(cast(graphs._GraphRun, owner))
+    graph_execution._GraphRun.save(cast(graph_execution._GraphRun, owner))
     assert json.loads((directory / 'run.json').read_bytes()) == receipt
     first, second = attempts
     assert first == second
@@ -84,7 +86,7 @@ def test_selected_specialist_floor_rejects_lower_override_before_any_native_call
     with pytest.raises(ValueError, match="at least"):
         agent_runs.run_input(state, "demo", destination,
             binding_override={"tool": "codex", "model": "gpt-6.2-sol", "reasoning_effort": effort})
-    assert agent_runs.runs(state, "demo") == []
+    assert run_inspection.runs(state, "demo") == []
 
 
 @pytest.fixture
@@ -94,13 +96,13 @@ def prepared(tmp_path):
 
 @pytest.mark.parametrize('case', ['success', 'failed-first', 'result-budget', 'lost-outcome'])
 def test_standalone_graph_executes_nested_ports_and_keeps_original_attempts(prepared, tmp_path, monkeypatch, capsys, case):
-    from ergora.agents import graphs
+    from ergora.agents import graph_bindings, graph_inputs
 
     fail_first = case == 'failed-first'
     original_result = {'summary': 'Review', 'artifacts': {'response': 'Verified output'}, 'decision': 'approve'}
     if case == 'result-budget':
         single_result_bytes = len(json.dumps(original_result, sort_keys=True).encode('utf-8'))
-        monkeypatch.setattr(graphs, 'RESULT_LIMIT', single_result_bytes + single_result_bytes//2)
+        monkeypatch.setattr(graph_inputs, 'RESULT_LIMIT', single_result_bytes + single_result_bytes//2)
     state, _, _ = prepared()
     child = workflows.get(state, 'structure-review', '1.0.0')
     root = child['definition']
@@ -133,7 +135,7 @@ def test_standalone_graph_executes_nested_ports_and_keeps_original_attempts(prep
             compiled.append(instance)
             return compile_input(comp, instance, *args, **kwargs)
 
-        bind = graphs.bind_round_options
+        bind = graph_bindings.bind_round_options
         selections = []
 
         def observe_binding(composition, inputs, options, **context):
@@ -142,7 +144,7 @@ def test_standalone_graph_executes_nested_ports_and_keeps_original_attempts(prep
 
         with monkeypatch.context() as patch:
             patch.setattr(workflows, 'compile_input', observe_compilation)
-            patch.setattr(graphs, 'bind_round_options', observe_binding)
+            patch.setattr(graph_bindings, 'bind_round_options', observe_binding)
             assert main([*invocation, '--grant', str(grant_path), '--admission', str(route_path)]) == 0
         assert selections == [('standalone', selected['digest'], 1)]
         assert compiled == ['root/nested/review']
@@ -153,7 +155,7 @@ def test_standalone_graph_executes_nested_ports_and_keeps_original_attempts(prep
         assert admission['manifest_digest'] == selected['digest'] and admission['runtime_status'] == 'not_queried'
         assert {row['instance'] for row in admission['bindings']} == {'root/nested/review', 'root/followup'}
         assert all(row['mode'] == 'text-only' for row in admission['bindings'])
-        assert not destination.exists() and agent_runs.runs(state, 'demo') == []
+        assert not destination.exists() and run_inspection.runs(state, 'demo') == []
     script, call_log = tmp_path / 'provider.py', tmp_path / 'calls.jsonl'
     script.write_text('''import json, sys
 from pathlib import Path
@@ -216,7 +218,7 @@ Path(sys.argv[1]).write_text(json.dumps({'summary': 'Review', 'artifacts': {'res
     assert [leaf['instance'] for leaf in receipt['leaves']] == (
         ['root/nested/review'] if fail_first else ['root/nested/review', 'root/followup'])
     for ordinal, leaf in enumerate(receipt['leaves'], 1):
-        observed = agent_runs.inspect_run(state, 'demo', leaf['run_id'])
+        observed = run_inspection.inspect_run(state, 'demo', leaf['run_id'])
         assert observed['input']['digest'] == leaf['input_digest']
         original = destination / f"input-{ordinal}"
         snapshot = Path(observed['input']['path'])
@@ -280,17 +282,17 @@ result.write_text(json.dumps({'summary': task, 'artifacts': {'response': 'review
         def fail_sample(_pid):
             error = FileNotFoundError if case == 'missing-proc' else PermissionError
             raise error('Controlled procfs read failure')
-        monkeypatch.setattr(processes, '_process_stamp', fail_sample)
-        real_spawn = processes._spawn_linux_subreaper
+        monkeypatch.setattr(process_identity, 'observe_process', fail_sample)
+        real_spawn = subreaper.spawn_linux_subreaper_process
 
         def spawn_with_local_start(*args, **kwargs):
             proc, cw, cr, outcome, payload_pid, payload_stamp, payload_start = real_spawn(*args, **kwargs)
             if outcome == 'ok' and payload_pid is not None:
-                payload_start = processes._observe_direct_child_start(payload_pid)
+                payload_start = process_identity._observe_direct_child_start(payload_pid)
                 payload_stamp = payload_start.get('process')
             return proc, cw, cr, outcome, payload_pid, payload_stamp, payload_start
 
-        monkeypatch.setattr(processes, '_spawn_linux_subreaper', spawn_with_local_start)
+        monkeypatch.setattr(subreaper, 'spawn_linux_subreaper_process', spawn_with_local_start)
 
     cli = ['--home', str(state.root)]
 
@@ -307,7 +309,7 @@ result.write_text(json.dumps({'summary': task, 'artifacts': {'response': 'review
     directory, receipt, leaf = run(case)
     run_id = leaf['run_id']
     other = run('different-input')[2] if case == 'success' else None
-    original_records = {item['id']: item for item in agent_runs.runs(state, 'demo')}
+    original_records = {item['id']: item for item in run_inspection.runs(state, 'demo')}
     assert set(original_records) == ({run_id, other['run_id']} if other is not None else {run_id})
     witnessed = {path.stem: json.loads(path.read_text()) for path in witnesses.iterdir()}
     assert witnessed.keys() == original_records.keys()
@@ -319,7 +321,7 @@ result.write_text(json.dumps({'summary': task, 'artifacts': {'response': 'review
         assert leaf['status'] == expected_graph
     process = witnessed[run_id]
     try:
-        current = processes.identity(process['pid'])
+        current = process_identity.identity(process['pid'])
     except (OSError, ValueError):
         pass
     else:
@@ -328,8 +330,9 @@ result.write_text(json.dumps({'summary': task, 'artifacts': {'response': 'review
     def forbidden(*args, **kwargs):
         pytest.fail('Historical inspection must never dispatch or sample a live PID')
 
-    for operation in ('run', 'identity', '_process_stamp'):
-        monkeypatch.setattr(processes, operation, forbidden)
+    monkeypatch.setattr(processes, 'run', forbidden)
+    monkeypatch.setattr(process_identity, 'identity', forbidden)
+    monkeypatch.setattr(process_identity, 'observe_process', forbidden)
 
     def read_run():
         assert main([*cli, 'run', 'graph', 'leaf', 'demo', run_id]) == 0
@@ -359,7 +362,7 @@ result.write_text(json.dumps({'summary': task, 'artifacts': {'response': 'review
     assert graph['agent_attempts'][0]['original_run']['process_start'] == start
     assert graph['process_start'] == graph['stop_and_cleanup'] == 'unknown'
     assert read_run() == observed and (directory / 'run.json').read_bytes() == receipt_bytes
-    assert {item['id']: item for item in agent_runs.runs(state, 'demo')} == original_records
+    assert {item['id']: item for item in run_inspection.runs(state, 'demo')} == original_records
 
     if case == 'success':
         assert other is not None
@@ -531,7 +534,7 @@ def test_standalone_graph_runs_ready_leaves_within_every_scope(parallel_graph, p
 
 @pytest.mark.parametrize('case', ['failure', 'cancelled', 'timed_out'])
 def test_standalone_graph_stops_dispatch_and_drains_owned_leaves(parallel_graph, monkeypatch, case):
-    from ergora.agents.graphs import _GraphRun
+    from ergora.agents.graph_execution import _GraphRun
 
     original_save = _GraphRun.save
 
@@ -551,7 +554,7 @@ def test_standalone_graph_stops_dispatch_and_drains_owned_leaves(parallel_graph,
         if os.name == 'posix':
             with pytest.raises(ProcessLookupError):
                 os.kill(pid, 0)
-        observed = agent_runs.inspect_run(state, 'demo', attempt['run_id'])
+        observed = run_inspection.inspect_run(state, 'demo', attempt['run_id'])
         assert observed['run']['id'] == attempt['run_id']
         assert observed['run']['status'] == attempt['status']
         assert observed['input']['digest'] == attempt['input_digest']
@@ -646,7 +649,7 @@ emit(document)
 import signal
 import sys
 
-from ergora.agents import backends, graphs
+from ergora.agents import backends, graph_execution, graph_inputs, graph_routes
 from ergora.interfaces.cli import main
 
 provider, path, fault, mode, cut = sys.argv[1:6]
@@ -690,11 +693,11 @@ def hold():
     directory.with_name('interrupted').touch(exist_ok=False)
     signal.pause()
 
-original_settle, original_save = graphs._GraphRun.settle_node, graphs._GraphRun.save
+original_settle, original_save = graph_execution._GraphRun.settle_node, graph_execution._GraphRun.save
 if cut == 'before':
-    graphs._GraphRun.settle_node = before_observation
+    graph_execution._GraphRun.settle_node = before_observation
 elif cut == 'after' or mode == 'parallel':
-    graphs._GraphRun.save = after_observation
+    graph_execution._GraphRun.save = after_observation
 raise SystemExit(main(sys.argv[6:]))
 ''', encoding='utf-8')
     directory = tmp_path / 'run'
@@ -755,7 +758,7 @@ def test_branch_completion_uses_the_frozen_required_output(branch_completion, po
     assert receipt['status'] == expected
     attempts = {leaf['instance']: leaf for leaf in receipt['leaves']}
     dependency = attempts['root/dependency']
-    original = agent_runs.inspect_run(state, 'demo', dependency['run_id'])
+    original = run_inspection.inspect_run(state, 'demo', dependency['run_id'])
     assert original['run']['returncode'] == (7 if fault == 'exit' else 0)
 
     if policy == 'default' or fault == 'malformed':
@@ -764,7 +767,7 @@ def test_branch_completion_uses_the_frozen_required_output(branch_completion, po
         assert not (witnesses / 'root-structure.started').exists()
         assert 'outputs' not in receipt
         return
-    structure = agent_runs.inspect_run(state, 'demo', attempts['root/structure']['run_id'])
+    structure = run_inspection.inspect_run(state, 'demo', attempts['root/structure']['run_id'])
     assert structure['run']['status'] == 'succeeded'
     assert structure['result']['sha256'] == attempts['root/structure']['result_sha256']
     if fault == 'exit':
@@ -820,7 +823,7 @@ def test_branch_completion_corroborates_its_own_reservation(branch_completion):
     assert foreign['input_digest'] == dependency['input_digest'] and foreign['run_id'] != dependency['run_id']
     assert all(leaf['status'] == 'failed' and leaf['original_failure']['returncode'] == 7
                for leaf in (foreign, dependency))
-    reviewed_runs = {item['id']: item for item in agent_runs.runs(state, 'demo')}
+    reviewed_runs = {item['id']: item for item in run_inspection.runs(state, 'demo')}
     assert len(reviewed_runs) == 10 and len(list(witnesses.glob('*.started'))) == 5
 
     def readback(reason_state, reservation_state):
@@ -873,7 +876,7 @@ def test_branch_completion_corroborates_its_own_reservation(branch_completion):
         retained_owner.rename(owner)
 
     readback('corroborated', 'corroborated')
-    assert {item['id']: item for item in agent_runs.runs(state, 'demo')} == reviewed_runs
+    assert {item['id']: item for item in run_inspection.runs(state, 'demo')} == reviewed_runs
     assert len(list(witnesses.glob('*.started'))) == 5
 
 
@@ -913,7 +916,7 @@ def test_branch_completion_stop_fences_the_original_graph(branch_completion, pol
     if policy == 'optional':
         assert dependency['original_failure']['returncode'] == 7
     assert structure['status'] == 'cancelled'
-    assert agent_runs.inspect_run(state, 'demo', structure['run_id'])['run']['status'] == 'cancelled'
+    assert run_inspection.inspect_run(state, 'demo', structure['run_id'])['run']['status'] == 'cancelled'
     with pytest.raises(ProcessLookupError):
         os.kill(json.loads(started.read_bytes())['pid'], 0)
     refused = subprocess.run(resume, env=env, capture_output=True, text=True, timeout=10)
@@ -943,7 +946,7 @@ def test_branch_completion_recovers_the_original_failure(branch_completion, cut)
     reservation = (directory / 'reservation-4.json').read_bytes()
     dependency = earlier['leaves'][-1]
     assert dependency['instance'] == 'root/dependency'
-    original = agent_runs.inspect_run(state, 'demo', dependency['run_id'])
+    original = run_inspection.inspect_run(state, 'demo', dependency['run_id'])
     assert dependency['status'] == ('attempted' if cut == 'before' else 'failed')
     assert original['run']['status'] == 'failed' and original['run']['returncode'] == 7
     assert not (witnesses / 'root-structure.started').exists()
@@ -976,7 +979,7 @@ def test_branch_completion_recovers_the_original_failure(branch_completion, cut)
     assert receipt['leaves'][:3] == earlier['leaves'][:3]
     assert (directory / 'recovery.json').read_bytes() == authority
     assert (directory / 'reservation-4.json').read_bytes() == reservation
-    assert agent_runs.inspect_run(state, 'demo', dependency['run_id']) == original
+    assert run_inspection.inspect_run(state, 'demo', dependency['run_id']) == original
     assert len(list(witnesses.glob('*.started'))) == 5
 
 
@@ -987,15 +990,15 @@ def test_branch_completion_recovers_the_original_failure(branch_completion, cut)
 ])
 def test_standalone_graph_rechecks_admission_after_saving_an_attempt(
         parallel_graph, tmp_path, monkeypatch, condition, terminal, error):
-    from ergora.agents import graphs
+    from ergora.agents import graph_execution, graph_inputs
 
     if condition == 'budget':
         task = {'name': 'a', 'wait_for': 'release-a'}
         result = {'summary': 'a', 'decision': 'approve', 'artifacts': {'response': json.dumps(task)}}
-        monkeypatch.setattr(graphs, 'RESULT_LIMIT', len(json.dumps(result).encode('utf-8')))
+        monkeypatch.setattr(graph_inputs, 'RESULT_LIMIT', len(json.dumps(result).encode('utf-8')))
     previous_status = {'failure': 'failed', 'stop': 'cancelled', 'budget': 'succeeded'}[condition]
     witnesses = tmp_path/'witnesses'
-    original_save = graphs._GraphRun.save
+    original_save = graph_execution._GraphRun.save
     reservations = []
 
     def save(graph):
@@ -1011,7 +1014,7 @@ def test_standalone_graph_rechecks_admission_after_saving_an_attempt(
                 assert first.result(timeout=10)['status'] == previous_status
         original_save(graph)
 
-    monkeypatch.setattr(graphs._GraphRun, 'save', save)
+    monkeypatch.setattr(graph_execution._GraphRun, 'save', save)
     receipt, witnesses, state = parallel_graph(2, 2, 2, 'reservation-' + condition)
     assert receipt['status'] == terminal and receipt['error'] == error
     first, skipped = receipt['leaves']
@@ -1019,14 +1022,14 @@ def test_standalone_graph_rechecks_admission_after_saving_an_attempt(
     assert reservation['status'] == 'attempted'
     assert skipped == {**reservation, 'status': 'not_dispatched'}
     assert first['status'] == previous_status
-    assert {job['id'] for job in agent_runs.runs(state, 'demo')} == {first['run_id']}
+    assert {job['id'] for job in run_inspection.runs(state, 'demo')} == {first['run_id']}
     assert not (witnesses/'b.started').exists()
 
 
 def test_standalone_graph_charges_parallel_results_to_one_budget(parallel_graph, monkeypatch):
-    from ergora.agents import graphs
+    from ergora.agents import graph_inputs
 
-    monkeypatch.setattr(graphs, 'RESULT_LIMIT', 180)
+    monkeypatch.setattr(graph_inputs, 'RESULT_LIMIT', 180)
     receipt, witnesses, state = parallel_graph(2, 2, 2, 'over-budget')
     assert receipt['status'] == 'failed' and 'remaining' in receipt['error']
     assert 'outputs' not in receipt
@@ -1034,7 +1037,7 @@ def test_standalone_graph_charges_parallel_results_to_one_budget(parallel_graph,
     assert [leaf['instance'] for leaf in receipt['leaves']] == ['root/nested/a', 'root/nested/b']
     original_sizes = []
     for attempt in receipt['leaves']:
-        original = agent_runs.inspect_run(state, 'demo', attempt['run_id'])['result']
+        original = run_inspection.inspect_run(state, 'demo', attempt['run_id'])['result']
         assert original['sha256'] == attempt['result_sha256']
         original_sizes.append(original['bytes'])
     assert max(original_sizes) <= 180 < sum(original_sizes)
@@ -1097,9 +1100,9 @@ from pathlib import Path
 import signal
 import sys
 
-from ergora.agents import backends, graphs
+from ergora.agents import backends, graph_execution, graph_inputs, graph_routes
 from ergora.interfaces.cli import main
-from ergora.runtime import budget_clock, processes
+from ergora.runtime import budget_clock, process_identity
 
 case, checkpoint, clock_jump, gate, calls = sys.argv[1:6]
 gate = Path(gate)
@@ -1128,7 +1131,7 @@ def controlled(backend, request):
 backends.CodexBackend.command = controlled
 backends.CodexBackend.check_invocation = lambda self: None
 if case == 'result-budget':
-    graphs.RESULT_LIMIT = 1200
+    graph_inputs.RESULT_LIMIT = 1200
 if clock_jump == 'jump':
     current_clock = budget_clock._clock
     def discontinuity():
@@ -1138,44 +1141,44 @@ if clock_jump == 'jump':
 
 def hold(phase):
     ready = gate.with_suffix('.pending')
-    witness = {'phase': phase, 'owner': processes.identity(os.getpid())}
+    witness = {'phase': phase, 'owner': process_identity.identity(os.getpid())}
     ready.write_text(json.dumps(witness), encoding='utf-8')
     ready.replace(gate)
     signal.pause()
     raise AssertionError('Fixture should terminate its original coordinator')
 
 if checkpoint == 'successor':
-    dispatch = graphs._GraphRun.reserve_leaf
+    dispatch = graph_execution._GraphRun.reserve_leaf
     def before_successor(self, node, task):
         if node['path'] == 'root/second':
             assert self.receipt['leaves'][0]['status'] == 'succeeded'
             hold('successor')
         return dispatch(self, node, task)
-    graphs._GraphRun.reserve_leaf = before_successor
+    graph_execution._GraphRun.reserve_leaf = before_successor
 elif checkpoint == 'reserved':
-    save = graphs._GraphRun.save
+    save = graph_execution._GraphRun.save
     def retain_prior_progress(self):
         if self.receipt['leaves']:
             previous = (self.directory / 'run.json').read_bytes()
             gate.with_name('stale-run.json').write_bytes(previous)
         return save(self)
-    graphs._GraphRun.save = retain_prior_progress
-    admit = graphs._GraphRun.check_leaf_admission
+    graph_execution._GraphRun.save = retain_prior_progress
+    admit = graph_execution._GraphRun.check_leaf_admission
     def before_submit(self):
         settled = admit(self)
         if self.receipt['leaves'] and self.receipt['leaves'][0]['status'] == 'attempted':
             hold('reserved')
         return settled
-    graphs._GraphRun.check_leaf_admission = before_submit
+    graph_execution._GraphRun.check_leaf_admission = before_submit
 elif checkpoint == 'lost':
-    settle = graphs._GraphRun.settle_node
+    settle = graph_execution._GraphRun.settle_node
     def before_receipt(self, ticket, outcome):
         if outcome.result()['status'] == 'succeeded':
             hold('lost')
         return settle(self, ticket, outcome)
-    graphs._GraphRun.settle_node = before_receipt
+    graph_execution._GraphRun.settle_node = before_receipt
 elif checkpoint in ('before-choice', 'after-choice'):
-    choose = graphs._GraphRun.choose_agent
+    choose = graph_routes.choose_agent
     def around_choice(self, node, source):
         assert self.receipt['leaves'][0]['status'] == 'succeeded'
         if checkpoint == 'before-choice':
@@ -1183,7 +1186,7 @@ elif checkpoint in ('before-choice', 'after-choice'):
         result = choose(self, node, source)
         hold(checkpoint)
         return result
-    graphs._GraphRun.choose_agent = around_choice
+    graph_routes.choose_agent = around_choice
 
 raise SystemExit(main(sys.argv[6:]))
 '''
@@ -1216,7 +1219,7 @@ raise SystemExit(main(sys.argv[6:]))
             stdout, stderr = original.communicate(timeout=5)
             pytest.fail(f'Coordinator missed its interruption point: {(stdout, stderr)!r}')
         witness = json.loads(gate.read_bytes())
-        assert witness == {'phase': checkpoint, 'owner': processes.identity(original.pid)}
+        assert witness == {'phase': checkpoint, 'owner': process_identity.identity(original.pid)}
         original_receipt, original_budget = receipt_path.read_bytes(), recovery.read_bytes()
         saved = json.loads(original_receipt)
         first, = saved['leaves']
@@ -1225,9 +1228,9 @@ raise SystemExit(main(sys.argv[6:]))
         assert first['status'] == ('attempted' if checkpoint in ('reserved', 'lost') else 'succeeded')
         assert len(saved.get('route_decisions', [])) == (1 if checkpoint == 'after-choice' else 0)
         if case == 'unknown':
-            assert not calls.exists() and agent_runs.runs(state, 'demo') == []
+            assert not calls.exists() and run_inspection.runs(state, 'demo') == []
         else:
-            original_run = agent_runs.inspect_run(state, 'demo', first['run_id'])
+            original_run = run_inspection.inspect_run(state, 'demo', first['run_id'])
             assert original_run['run']['status'] == 'succeeded'
             assert original_run['input']['digest'] == first['input_digest']
             assert len(calls.read_text(encoding='utf-8').splitlines()) == 1
@@ -1248,7 +1251,7 @@ raise SystemExit(main(sys.argv[6:]))
         assert receipt_path.read_bytes() == original_receipt
         assert recovery.read_bytes() == original_budget
         assert not (directory / 'input-2').exists()
-        assert len(agent_runs.runs(state, 'demo')) == (0 if case == 'unknown' else 1)
+        assert len(run_inspection.runs(state, 'demo')) == (0 if case == 'unknown' else 1)
 
     if case == 'resume':
         missing_home, existing_home = (tmp_path / name for name in ('missing-home', 'other-home'))
@@ -1291,7 +1294,7 @@ raise SystemExit(main(sys.argv[6:]))
             assert refused.returncode == 2 and 'route decision differs from its original analyzer result' in refused.stderr, refused.stderr
             assert receipt_path.read_bytes() == altered and recovery.read_bytes() == original_budget
             assert len(calls.read_text(encoding='utf-8').splitlines()) == 1
-            assert len(agent_runs.runs(state, 'demo')) == 1 and not (directory / 'input-2').exists()
+            assert len(run_inspection.runs(state, 'demo')) == 1 and not (directory / 'input-2').exists()
         finally:
             receipt_path.write_bytes(original_receipt)
         unchanged()
@@ -1341,7 +1344,7 @@ raise SystemExit(main(sys.argv[6:]))
                 assert receipt_path.read_bytes() == stale and witness.read_bytes() == witnessed
                 assert recovery.read_bytes() == original_budget
                 assert workflows.inspect_input(directory / 'input-1')['digest'] == original_input
-                assert not calls.exists() and agent_runs.runs(state, 'demo') == []
+                assert not calls.exists() and run_inspection.runs(state, 'demo') == []
             finally:
                 receipt_path.write_bytes(original_receipt)
             unchanged()
@@ -1353,7 +1356,7 @@ raise SystemExit(main(sys.argv[6:]))
     recovered, *new_leaves = settled['leaves']
     assert recovered['instance'] == first['instance'] and recovered['run_id'] == first['run_id']
     assert recovered['input_digest'] == first['input_digest'] and recovered['result_sha256'] == first_result['sha256']
-    repeated = agent_runs.inspect_run(state, 'demo', first['run_id'])
+    repeated = run_inspection.inspect_run(state, 'demo', first['run_id'])
     assert repeated['input'] == original_run['input'] and repeated['result'] == first_result
     observed = [json.loads(line) for line in calls.read_text(encoding='utf-8').splitlines()]
     if choice is not None:
@@ -1367,12 +1370,12 @@ raise SystemExit(main(sys.argv[6:]))
     assert [row['task'] for row in observed] == [task, first_result['document']]
     if case == 'result-budget':
         assert settled['status'] == 'failed' and 'remaining' in settled['error'] and 'outputs' not in settled
-        next_result = agent_runs.inspect_run(state, 'demo', next_leaf['run_id'])['result']
+        next_result = run_inspection.inspect_run(state, 'demo', next_leaf['run_id'])['result']
         sizes = first_result['bytes'], next_result['bytes']
         assert result_limit is not None and max(sizes) <= result_limit < sum(sizes)
     else:
         assert settled['status'] == 'succeeded' and settled['outputs']['result'] == observed[1]['result']
-        assert len(agent_runs.runs(state, 'demo')) == 2
+        assert len(run_inspection.runs(state, 'demo')) == 2
         if case == 'resume':
             _assert_terminal_resume_refused(resume, receipt_path, recovery, original_budget, calls)
 
@@ -1406,7 +1409,7 @@ def _assert_resumed_route(settled, saved, choice, original, repeated, calls, tas
         assert len(calls) == 2 and calls[1]['task'] == original['result']['document']
         followups[selected] = {'result': calls[1]['result']}
     assert settled['outputs'] == {'selection': {'choice': choice}, 'followups': followups}
-    assert {row['id'] for row in agent_runs.runs(state, 'demo')} == {leaf['run_id'] for leaf in settled['leaves']}
+    assert {row['id'] for row in run_inspection.runs(state, 'demo')} == {leaf['run_id'] for leaf in settled['leaves']}
 
 
 @pytest.mark.skipif(not all(hasattr(os, flag) for flag in ('O_NOFOLLOW', 'O_NONBLOCK', 'O_ACCMODE')),
@@ -1597,7 +1600,7 @@ def test_standalone_graph_rejects_disallowed_leaf_before_reserving_any_effect(pr
     expected = failure.value
     assert inspection['route_admission']['capability'] == {'route': 'standalone-graph', 'status': 'blocked',
                                                            'instance': expected.instance, 'reason': expected.reason}
-    assert not destination.exists() and agent_runs.runs(state, 'demo') == []
+    assert not destination.exists() and run_inspection.runs(state, 'demo') == []
 
 
 def test_leaf_route_preview_binds_the_same_prepared_input_and_policy(prepared):
@@ -1609,7 +1612,7 @@ def test_leaf_route_preview_binds_the_same_prepared_input_and_policy(prepared):
     details = {'route': 'single-leaf', 'project': 'demo', 'directory': str(bundle), 'input_digest': original['digest']}
     root = request['root']
     report = composition_preview.preview(state.root, root['id'], root['version'], request['grant'], details)
-    admission = agent_runs.check_input(state, 'demo', bundle, input_digest=original['digest'])
+    admission = run_admission.check_input(state, 'demo', bundle, input_digest=original['digest'])
     assert report['composition'] == original['composition']
     assert report['route_admission']['input_digest'] == admission['input_digest']
     assert report['route_admission']['policy'] == admission['policy']
@@ -1618,7 +1621,7 @@ def test_leaf_route_preview_binds_the_same_prepared_input_and_policy(prepared):
                                             {**details, 'input_digest': '0' * 64})
     assert different['route_admission']['capability']['status'] == 'blocked'
     assert different['route_admission']['capability']['instance'] == request['instance']
-    assert agent_runs.runs(state, 'demo') == []
+    assert run_inspection.runs(state, 'demo') == []
 
 
 @pytest.mark.parametrize('failure', ['leaf-prompt-capacity', 'codex-config', 'codex-provider-table'])
@@ -1651,7 +1654,7 @@ def test_graph_preview_and_dispatch_share_known_leaf_blockers(prepared, tmp_path
     reason = reasons[failure]
     assert reason in refused.value.reason
     assert refused.value.instance == 'root/review'
-    assert not destination.exists() and agent_runs.runs(state, 'demo') == []
+    assert not destination.exists() and run_inspection.runs(state, 'demo') == []
 
 
 def test_graph_route_preview_and_cli_dispatch_share_the_decoded_tree_bound(prepared, tmp_path, capsys):
@@ -1679,7 +1682,7 @@ def test_graph_route_preview_and_cli_dispatch_share_the_decoded_tree_bound(prepa
     assert main([*cli, 'workflow', 'run', 'demo', str(manifest), '--manifest-digest', frozen['digest'],
                  '--inputs', str(inputs_path), '--directory', str(destination), '--max-prompt-bytes', '50000']) == 2
     assert reason in capsys.readouterr().err
-    assert not destination.exists() and agent_runs.runs(state, 'demo') == []
+    assert not destination.exists() and run_inspection.runs(state, 'demo') == []
 
 
 def _conditional_draft(root):
@@ -1719,7 +1722,7 @@ def conditional_definition(prepared, tmp_path):
 def test_supervised_route_keeps_the_original_graph(conditional_definition, tmp_path, monkeypatch, capsys, case):
     import time
 
-    from ergora.agents import graphs
+    from ergora.agents import graph_execution, graphs
 
     state, _, draft, publish = conditional_definition
     independent = case.startswith('independent')
@@ -1778,7 +1781,7 @@ output.write_text(json.dumps({'summary': 'Review', 'decision': 'approve', 'artif
         assert not directory.exists() and not calls.exists()
     if case == 'independent-stopped':
         stopped = False
-        save = graphs._GraphRun.save
+        save = graph_execution._GraphRun.save
 
         def stop_after_independent_finish(graph):
             nonlocal stopped
@@ -1787,7 +1790,7 @@ output.write_text(json.dumps({'summary': 'Review', 'decision': 'approve', 'artif
                                      for leaf in graph.receipt['leaves'])
 
         with monkeypatch.context() as patch:
-            patch.setattr(graphs._GraphRun, 'save', stop_after_independent_finish)
+            patch.setattr(graph_execution._GraphRun, 'save', stop_after_independent_finish)
             terminal = graphs.run_graph(state, 'demo', manifest, selected['digest'],
                 json.loads(inputs.read_bytes()), directory, 50000, timeout,
                 stop_requested=lambda: stopped, recoverable=True, pause_before_route='root/choose')
@@ -1801,7 +1804,7 @@ output.write_text(json.dumps({'summary': 'Review', 'decision': 'approve', 'artif
         class CoordinatorLost(BaseException):
             pass
 
-        save = graphs._GraphRun.save
+        save = graph_execution._GraphRun.save
 
         def interrupt_after_independent_finish(graph):
             save(graph)
@@ -1811,7 +1814,7 @@ output.write_text(json.dumps({'summary': 'Review', 'decision': 'approve', 'artif
                 raise CoordinatorLost
 
         with monkeypatch.context() as patch:
-            patch.setattr(graphs._GraphRun, 'save', interrupt_after_independent_finish)
+            patch.setattr(graph_execution._GraphRun, 'save', interrupt_after_independent_finish)
             with pytest.raises(CoordinatorLost):
                 invoke([*launch, '--recoverable'])
         paused = invoke(resume)
@@ -1830,7 +1833,7 @@ output.write_text(json.dumps({'summary': 'Review', 'decision': 'approve', 'artif
         completed = invoke([*resume, '--route-checkpoint', proof['sha256'], '--route-action', 'follow-up'])
         assert completed['status'] == 'succeeded' and completed['leaves'][:-1] == paused['leaves']
         assert completed['leaves'][-1]['instance'] == 'root/dependency'
-        independent_result = agent_runs.inspect_run(state, 'demo', paused['leaves'][-1]['run_id'])['result']
+        independent_result = run_inspection.inspect_run(state, 'demo', paused['leaves'][-1]['run_id'])['result']
         assert independent_result['sha256'] == paused['leaves'][-1]['result_sha256']
         assert completed['outputs']['independent'] == independent_result['document']
         assert len(calls.read_text(encoding='utf-8').splitlines()) == 4
@@ -1880,7 +1883,7 @@ output.write_text(json.dumps({'summary': 'Review', 'decision': 'approve', 'artif
     if case in ('expired', 'stopped'):
         assert not decision.exists() and not (directory / 'input-2').exists()
         assert recovery.read_bytes() == clock_bytes and (directory / 'run.json').read_bytes() == original_receipt
-        assert len(agent_runs.runs(state, 'demo')) == 1
+        assert len(run_inspection.runs(state, 'demo')) == 1
         return
 
     action = 'finish' if case == 'finish' else 'follow-up'
@@ -1911,21 +1914,21 @@ output.write_text(json.dumps({'summary': 'Review', 'decision': 'approve', 'artif
             invoke(selected_action, 2, 'before publication' if case == 'lost-before-publish' else 'File exists')
         assert (directory / 'run.json').read_bytes() == original_receipt
         assert recovery.read_bytes() == clock_bytes and not (directory / 'input-2').exists()
-        assert len(agent_runs.runs(state, 'demo')) == 1
+        assert len(run_inspection.runs(state, 'demo')) == 1
         if case == 'conflicting-publication':
             assert decision.read_bytes() == b'Existing decision evidence'
             return
         assert not decision.exists()
         assert invoke(inspect)['recovery']['route_checkpoint']['state'] == 'awaiting'
     if case in ('lost-decision', 'select-lost-decision'):
-        publish = graphs._GraphRun.publish_route_decision
+        publish = graph_routes.publish_route_record
 
-        def lose_ack(graph, record):
-            publish(graph, record)
+        def lose_ack(graph, name, record):
+            publish(graph, name, record)
             raise OSError('Fixture lost the decision reply after publication')
 
         with monkeypatch.context() as patch:
-            patch.setattr(graphs._GraphRun, 'publish_route_decision', lose_ack)
+            patch.setattr(graph_routes, 'publish_route_record', lose_ack)
             invoke(selected_action, 2, 'lost the decision reply')
         assert (directory / 'run.json').read_bytes() == original_receipt
         published = decision.read_bytes()
@@ -1944,7 +1947,7 @@ output.write_text(json.dumps({'summary': 'Review', 'decision': 'approve', 'artif
         invoke(decide('finish'), 2, 'already has a different decision')
         assert decision.read_bytes() == published and not (directory / 'input-2').exists()
     if case == 'lost-progress':
-        save = graphs._GraphRun.save
+        save = graph_execution._GraphRun.save
 
         def lose_progress(graph):
             save(graph)
@@ -1952,7 +1955,7 @@ output.write_text(json.dumps({'summary': 'Review', 'decision': 'approve', 'artif
                 raise OSError('Fixture lost the coordinator after saving resume progress')
 
         with monkeypatch.context() as patch:
-            patch.setattr(graphs._GraphRun, 'save', lose_progress)
+            patch.setattr(graph_execution._GraphRun, 'save', lose_progress)
             invoke(selected_action, 2, 'lost the coordinator')
         published = decision.read_bytes()
         decision.unlink()
@@ -1978,14 +1981,14 @@ output.write_text(json.dumps({'summary': 'Review', 'decision': 'approve', 'artif
     invoke(selected_action, 2, 'terminal or explicitly stopped graph cannot resume')
     assert decision.read_bytes() == published
     assert len(calls.read_text(encoding='utf-8').splitlines()) == (2 if expected else 1)
-    assert len(agent_runs.runs(state, 'demo')) == (2 if expected else 1)
+    assert len(run_inspection.runs(state, 'demo')) == (2 if expected else 1)
 
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='Recoverable standalone graphs require Linux/WSL2')
 @pytest.mark.parametrize('case', ['lost-reply', 'wrong-reply', 'wrong-evidence', 'other-structure', 'other-dependency',
                                   'wider-read', 'historical-ceiling', 'recipient-writes', 'sync-request', 'sync-reply'])
 def test_supervised_packaging_consultation_requires_exact_original_reply(tmp_path, monkeypatch, case):
-    from ergora.agents import graphs, packaging_consultation
+    from ergora.agents import graph_inputs, graph_inspection, graphs, packaging_consultation
 
     state = State(tmp_path / 'state')
     repo = tmp_path / 'repository'
@@ -2074,14 +2077,14 @@ print(json.dumps({'event': 'result', 'result': {'conversation_id': cid, 'status'
         workflows.prepare_manifest(state.root, workflow['id'], workflow['version'], {'schema_version': 1, **policy}, other)
         with pytest.raises(ValueError, match='explicitly selected digest'):
             graphs.run_graph(state, 'demo', other, frozen['digest'], inputs, directory, 50_000, 45, **options)
-        assert not directory.exists() and not calls.exists() and agent_runs.runs(state, 'demo') == []
+        assert not directory.exists() and not calls.exists() and run_inspection.runs(state, 'demo') == []
         return
     if case in ('wider-read', 'recipient-writes'):
         reason = ('Permission exceeds ancestor/project' if case == 'wider-read'
                   else 'Standalone workflow requires a read-only leaf')
         with pytest.raises(ValueError, match=reason):
             graphs.run_graph(*args, **options)
-        assert not directory.exists() and not calls.exists() and agent_runs.runs(state, 'demo') == []
+        assert not directory.exists() and not calls.exists() and run_inspection.runs(state, 'demo') == []
         return
     with monkeypatch.context() as patch:
         if case == 'historical-ceiling':
@@ -2095,7 +2098,7 @@ print(json.dumps({'event': 'result', 'result': {'conversation_id': cid, 'status'
     marker = directory / packaging_consultation.REPLY
     if case.startswith('sync-'):
         run_id = (paused['leaves'][0]['run_id'] if case == 'sync-request'
-                  else graphs._recovery_run_id(paused, 'root/dependency'))
+                  else graph_inputs._recovery_run_id(paused, 'root/dependency'))
         read = agent_sources.artifact
 
         def interrupt_confirmation(folder, name, limit, *, confirm_durable=False):
@@ -2117,7 +2120,7 @@ print(json.dumps({'event': 'result', 'result': {'conversation_id': cid, 'status'
         class LostCoordinator(BaseException):
             pass
 
-        publish = graphs._GraphRun.publish_route_record
+        publish = graph_routes.publish_route_record
 
         def lose_after_reply(run, name, record):
             publish(run, name, record)
@@ -2125,11 +2128,11 @@ print(json.dumps({'event': 'result', 'result': {'conversation_id': cid, 'status'
                 raise LostCoordinator
 
         with monkeypatch.context() as patch:
-            patch.setattr(graphs._GraphRun, 'publish_route_record', lose_after_reply)
+            patch.setattr(graph_routes, 'publish_route_record', lose_after_reply)
             with pytest.raises(LostCoordinator):
                 graphs.resume_graph(*scope, **selector)
         original = marker.read_bytes()
-        readback = graphs.inspect_graph(state, 'demo', directory, frozen['digest'])
+        readback = graph_inspection.inspect_graph(state, 'demo', directory, frozen['digest'])
         assert readback['graph_receipt']['status'] == 'incomplete'
         assert readback['packaging_consultation']['reply']['status'] == 'accepted'
         recovered = graphs.resume_graph(*scope)
@@ -2137,7 +2140,7 @@ print(json.dumps({'event': 'result', 'result': {'conversation_id': cid, 'status'
         displaced = marker.with_suffix('.retained')
         marker.rename(displaced)
         try:
-            missing = graphs.inspect_graph(state, 'demo', directory, frozen['digest'])
+            missing = graph_inspection.inspect_graph(state, 'demo', directory, frozen['digest'])
             assert missing['graph_receipt']['status'] == 'succeeded'
             assert missing['packaging_consultation']['state'] == 'missing'
             assert missing['packaging_consultation']['proof'] == 'reply'
@@ -2147,7 +2150,7 @@ print(json.dumps({'event': 'result', 'result': {'conversation_id': cid, 'status'
     else:
         recovered = graphs.resume_graph(*scope, **selector)
         assert recovered['status'] == 'failed' and 'outputs' not in recovered
-    readback = graphs.inspect_graph(state, 'demo', directory, frozen['digest'])
+    readback = graph_inspection.inspect_graph(state, 'demo', directory, frozen['digest'])
     if case == 'wrong-evidence':
         assert readback['packaging_consultation'] == {'state': 'not_issued'}
         assert 'differs from the original approved question or evidence' in recovered['error']
@@ -2204,7 +2207,7 @@ def test_pinned_fixed_review_recovers_only_the_original_child(prepared, tmp_path
     import time
 
     from ergora.agents import check_operations as application
-    from ergora.agents import graphs
+    from ergora.agents import graph_execution, graph_inputs, graph_inspection, graphs
     from ergora.interfaces import composition_preview
     from ergora.runtime import action_observations
 
@@ -2310,7 +2313,7 @@ else:
         monkeypatch.setattr(agent_backends.AntigravityBackend, '_install_text_only_hook', staticmethod(lambda request: None))
     monkeypatch.setattr(action_observations, 'observe', status)
     monkeypatch.setattr(application, 'read_fixed_check_proof', proof)
-    bound = graphs.PinnedFixedReview('root/dependency', Path(child['path']), child['digest'], inputs)
+    bound = graph_inputs.PinnedFixedReview('root/dependency', Path(child['path']), child['digest'], inputs)
     if cut == 'completed':
         _, engineering = _selected_engineering_review(state)
         architecture = next(node['ref'] for node in engineering['definition']['nodes'] if node['id'] == 'architecture')
@@ -2334,7 +2337,7 @@ else:
                      'manifest_digest': parent['digest'], 'recoverable': True, 'pause_before_route': 'root/choose',
                      'inputs': {'task': {'route': 'dependency'}}, 'max_prompt_bytes': 50_000, 'fixed_follow_up': selected}
         grant = {'schema_version': 1, **policy}
-        before = agent_runs.runs(state, 'demo')
+        before = run_inspection.runs(state, 'demo')
         checked = composition_preview.preview(state.root, definition['id'], definition['version'], grant, admission)
         report = checked['route_admission']
         assert report['capability'] == {'route': 'standalone-graph', 'status': 'admitted'}
@@ -2349,15 +2352,15 @@ else:
                 ({**selected, 'inputs': {**inputs, 'check': {**locator, 'job_sha256': 'bad'}}}, 'root/proof')):
             refused = composition_preview.preview(state.root, definition['id'], definition['version'], grant,
                                                   {**admission, 'fixed_follow_up': wrong})
-            with pytest.raises(graphs.RouteBlocked) as failure:
+            with pytest.raises(RouteBlocked) as failure:
                 graphs.run_graph(state, 'demo', Path(parent['path']), parent['digest'], admission['inputs'], directory,
                     50_000, 45, recoverable=True, pause_before_route='root/choose',
-                    fixed_follow_up=graphs.PinnedFixedReview(bound.branch, Path(wrong['manifest']), wrong['manifest_digest'],
+                    fixed_follow_up=graph_inputs.PinnedFixedReview(bound.branch, Path(wrong['manifest']), wrong['manifest_digest'],
                                                            wrong['inputs']))
             assert failure.value.instance == instance
             assert refused['route_admission']['capability'] == {'route': 'standalone-graph', 'status': 'blocked',
                 'instance': instance, 'reason': failure.value.reason}
-        assert agent_runs.runs(state, 'demo') == before and not reads and not calls.exists() and not directory.exists()
+        assert run_inspection.runs(state, 'demo') == before and not reads and not calls.exists() and not directory.exists()
 
     paused = graphs.run_graph(state, 'demo', Path(parent['path']), parent['digest'],
         {'task': {'route': 'dependency'}}, directory, 50000, 8 if cut.endswith('expiry') else 45, recoverable=True,
@@ -2386,7 +2389,7 @@ else:
             patch.setattr(application, 'read_fixed_check_proof', forbidden)
             patch.setattr(agent_backends.CodexBackend, 'check_invocation', forbidden)
             patch.setattr(agent_backends.AntigravityBackend, 'check_invocation', forbidden)
-            result = graphs.inspect_graph(State(state.root, read_only=True), 'demo', directory, parent['digest'])
+            result = graph_inspection.inspect_graph(State(state.root, read_only=True), 'demo', directory, parent['digest'])
         cli = subprocess.run([sys.executable, '-P', '-m', 'ergora', '--home', str(state.root), 'run', 'graph', 'inspect', 'demo', str(directory), '--manifest-digest', parent['digest']],
                              env={**os.environ, 'PYTHONPATH': str(IMPORT_ROOT)}, capture_output=True, text=True, timeout=15)
         assert cli.returncode == 0, cli.stderr
@@ -2413,10 +2416,10 @@ else:
             assert observed['terminal_status'] == expected
             assert observed['stop']['state'] == ('recorded' if stopped else 'not_recorded')
             assert (child_run / 'stop.json').exists() == stopped
-        starts = agent_runs.runs(state, 'demo')
+        starts = run_inspection.runs(state, 'demo')
         with pytest.raises((ValueError, TimeoutError), match='terminal or explicitly stopped|deadline'):
             resume()
-        assert agent_runs.runs(state, 'demo') == starts
+        assert run_inspection.runs(state, 'demo') == starts
         return
 
     class CoordinatorLost(BaseException):
@@ -2424,21 +2427,21 @@ else:
 
     with monkeypatch.context() as patch:
         if cut != 'unknown':
-            read_follow_up = graphs._GraphRun.read_fixed_follow_up
+            read_follow_up = graph_routes.read_fixed_follow_up
 
             def after_result(run, *args):
                 read_follow_up(run, *args)
                 raise CoordinatorLost
-            patch.setattr(graphs._GraphRun, 'read_fixed_follow_up', after_result)
+            patch.setattr(graph_routes, 'read_fixed_follow_up', after_result)
         else:
-            check_admission = graphs._GraphRun.check_leaf_admission
+            check_admission = graph_execution._GraphRun.check_leaf_admission
 
             def before_submit(run):
                 result = check_admission(run)
                 if run.receipt.get('follow_up_parent') and run.receipt['leaves']:
                     raise CoordinatorLost
                 return result
-            patch.setattr(graphs._GraphRun, 'check_leaf_admission', before_submit)
+            patch.setattr(graph_execution._GraphRun, 'check_leaf_admission', before_submit)
         with pytest.raises(CoordinatorLost):
             resume()
 
@@ -2461,7 +2464,7 @@ else:
         (child_run / 'stop.json').write_text('{"status":"cancelled"}', encoding='utf-8')
     retained = [marker, child_receipt, child_run / 'recovery.json', directory / 'recovery.json', calls]
     before = [path.read_bytes() for path in retained]
-    starts = agent_runs.runs(state, 'demo')
+    starts = run_inspection.runs(state, 'demo')
     if cut == 'completed':
         outcome = resume()
         assert outcome['status'] == 'succeeded'
@@ -2485,12 +2488,12 @@ else:
         assert outcome['status'] == 'failed' and 'outputs' not in outcome
         assert len(starts) == 2
     assert len(reads) == 1
-    assert agent_runs.runs(state, 'demo') == starts and [path.read_bytes() for path in retained] == before
+    assert run_inspection.runs(state, 'demo') == starts and [path.read_bytes() for path in retained] == before
 
 
 @pytest.mark.parametrize('case', ['structure', 'dependency', 'none', 'missing', 'unknown', 'changed-result', 'stopped'])
 def test_standalone_graph_routes_only_the_typed_choice(conditional_definition, tmp_path, monkeypatch, capsys, case):
-    from ergora.agents import graphs
+    from ergora.agents import graph_execution, graphs
 
     state, base, draft, publish = conditional_definition
     imported = publish(draft)
@@ -2564,7 +2567,7 @@ result.write_text(json.dumps(output), encoding='utf-8')
     inputs = {'task': {'choice': choice}}
     failure = case in ('missing', 'unknown', 'changed-result')
     if case == 'stopped':
-        original_save = graphs._GraphRun.save
+        original_save = graph_execution._GraphRun.save
         stopped = []
 
         def stop_after_decision(graph):
@@ -2572,7 +2575,7 @@ result.write_text(json.dumps(output), encoding='utf-8')
             if graph.receipt.get('route_decisions'):
                 stopped.append(True)
 
-        monkeypatch.setattr(graphs._GraphRun, 'save', stop_after_decision)
+        monkeypatch.setattr(graph_execution._GraphRun, 'save', stop_after_decision)
         receipt = graphs.run_graph(state, 'demo', manifest, pinned['digest'], inputs, directory, 50_000, 20,
                                    stop_requested=lambda: bool(stopped))
     else:
@@ -2591,9 +2594,9 @@ result.write_text(json.dumps(output), encoding='utf-8')
     assert executed[0] == inputs['task']
     before, *followups = receipt['leaves']
     assert before['instance'] == analyzer
-    original = agent_runs.inspect_run(state, 'demo', before['run_id'])
+    original = run_inspection.inspect_run(state, 'demo', before['run_id'])
     assert original['input']['digest'] == before['input_digest']
-    assert {job['id'] for job in agent_runs.runs(state, 'demo')} == {leaf['run_id'] for leaf in receipt['leaves']}
+    assert {job['id'] for job in run_inspection.runs(state, 'demo')} == {leaf['run_id'] for leaf in receipt['leaves']}
     observe_argv = ['--home', str(state.root), 'run', 'graph', 'inspect', 'demo', str(directory),
                     '--manifest-digest', pinned['digest']]
     call_bytes = calls.read_bytes()
@@ -2659,7 +2662,7 @@ result.write_text(json.dumps(output), encoding='utf-8')
     else:
         branch, = followups
         assert branch['instance'] == selected and schemas[1]['required'] == ['response']
-        observed = agent_runs.inspect_run(state, 'demo', branch['run_id'])
+        observed = run_inspection.inspect_run(state, 'demo', branch['run_id'])
         assert executed[1:] == [original['result']['document']]
         assert joined[selected] == {'result': observed['result']['document']}
 
@@ -2714,7 +2717,7 @@ def test_choose_agent_rejects_invalid_conditional_graphs(conditional_definition,
         join['depends_on'].append('other-branch')
     with pytest.raises(ValueError, match=diagnostic):
         publish(draft)
-    assert agent_runs.runs(state, 'demo') == []
+    assert run_inspection.runs(state, 'demo') == []
 
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='Native kernel execution requires Linux')
@@ -2832,7 +2835,8 @@ def test_workflow_tool_binds_one_original_campaign(prepared, tmp_path, monkeypat
     capsys.readouterr()
     dispatch += ['--allow-tool', 'kernel.generate', '--timeout', str(graph_timeout)]
     with monkeypatch.context() as patch:
-        patch.setattr(graphs, 'time', SimpleNamespace(monotonic=lambda: clock[0], monotonic_ns=graphs.time.monotonic_ns))
+        for owner in (graphs, graph_execution, graph_recovery):
+            patch.setattr(owner, 'time', SimpleNamespace(monotonic=lambda: clock[0], monotonic_ns=graphs.time.monotonic_ns))
         verifier = original_source_verification if phase == 'source' else verify_graph_source
         patch.setattr(kernel, '_source_identity', verifier)
         assert main(dispatch) == (0 if terminal == 'succeeded' else 1)
@@ -3010,7 +3014,7 @@ Path(sys.argv[1]).write_text(json.dumps({'summary':'Review', 'artifacts':{'respo
 @pytest.mark.parametrize('end', ['complete', 'stop', 'deadline'])
 def test_pending_verification_allows_a_disjoint_branch_and_keeps_its_original_reader(prepared, tmp_path, monkeypatch, end):
     from ergora.agents import check_operations as application
-    from ergora.agents import graphs
+    from ergora.agents import graph_inspection, graphs
 
     state, _, _ = prepared()
     base = workflows.get(state, 'structure-review', '1.0.0')
@@ -3105,7 +3109,7 @@ output.write_text(json.dumps({'summary': 'Review', 'artifacts': {'response': 'Re
         assert receipt['status'] == record['status'] == status
         assert [leaf['instance'] for leaf in receipt['leaves']] == ['root/independent']
         assert not dependent.exists() and 'outputs' not in receipt
-    observation = graphs.inspect_graph(state, 'demo', directory, selected['digest'])
+    observation = graph_inspection.inspect_graph(state, 'demo', directory, selected['digest'])
     observed, = observation['verification_reads']
     assert observed['locator'] == source and observed['status'] == record['status']
     assert observed['original_receipt'] == {'state': 'not_queried'}
@@ -3133,20 +3137,20 @@ def test_standalone_graph_rechecks_selected_manifest_at_each_leaf(prepared, tmp_
     monkeypatch.setattr(workflows, 'prepare_input_from_manifest', replaced)
     receipt = run_graph(state, 'demo', manifest, selected['digest'], {'task': 'test'}, destination, 50_000, 20)
     assert receipt['status'] == 'failed' and 'explicitly selected digest' in receipt['error']
-    assert receipt['leaves'] == agent_runs.runs(state, 'demo') == []
+    assert receipt['leaves'] == run_inspection.runs(state, 'demo') == []
 
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='Original task MCP process identity requires Linux/WSL2')
 def test_task_mcp_closed_audit_cannot_certify_a_still_live_original_process():
-    import ergora.agents.mcp as task_mcp
-    identity = processes.identity(os.getpid())
+    from ergora.evidence import mcp_cleanup
+    identity = process_identity.identity(os.getpid())
     events = [{'event': 'started', 'scope_sha256': 'd' * 64, 'pid': os.getpid(), 'identity': identity},
               {'event': 'closed', 'scope_sha256': 'd' * 64, 'pid': os.getpid()}]
     raw = ('\n'.join(json.dumps(event) for event in events) + '\n').encode()
     with pytest.raises(ValueError, match='still alive'):
-        task_mcp.verify_cleanup(raw, 'd' * 64)
+        mcp_cleanup.verify_cleanup(raw, 'd' * 64)
     with pytest.raises(ValueError, match='closed lifecycle'):
-        task_mcp.verify_cleanup(raw.splitlines()[0], 'd' * 64)
+        mcp_cleanup.verify_cleanup(raw.splitlines()[0], 'd' * 64)
 
 
 @pytest.mark.parametrize('stop', [False, True])
@@ -3156,11 +3160,13 @@ def test_candidate_source_task_mcp_closes_its_actual_original_process(prepared, 
     import importlib.util
 
     import ergora.agents.mcp as task_mcp
+    from ergora.agents import mcp_scope
+    from ergora.evidence import mcp_cleanup
 
     if importlib.util.find_spec('mcp') is None:
         pytest.skip('Source stdio MCP fixture requires task-mcp extra')
     _, _, source = prepared()
-    scope = task_mcp.freeze(workflows.inspect_input(source, material=True), 'f' * 32, tmp_path / 'source-scope.json')
+    scope = mcp_scope.freeze(workflows.inspect_input(source, material=True), 'f' * 32, tmp_path / 'source-scope.json')
     audit = tmp_path / 'source-audit.jsonl'
     configuration = task_mcp.launch(scope, audit)
 
@@ -3175,7 +3181,7 @@ def test_candidate_source_task_mcp_closes_its_actual_original_process(prepared, 
         result = asyncio.run(task_mcp.probe(configuration, tmp_path / 'source-stderr.txt',
                                           stop_requested=stopped, remaining=lambda: 5))
         assert result['read_only_probe'] == 'succeeded'
-    cleanup = task_mcp.verify_cleanup(audit.read_bytes(), scope['sha256'])
+    cleanup = mcp_cleanup.verify_cleanup(audit.read_bytes(), scope['sha256'])
     assert cleanup['state'] == 'closed' and cleanup['process']['pid'] != os.getpid()
 
 
@@ -3189,7 +3195,7 @@ def test_explicit_minimum_reaches_native_command_without_replacing_provider(prep
         '[model_providers.fixture]\nname="Fixture"\nbase_url="https://example.invalid/v1"\n'
         'env_key="ERGORA_TEST_KEY"\nwire_api="responses"\n', encoding="utf-8")
     actual = {**requested, "reasoning_effort": effort}
-    assert agent_runs.check_input(state, "demo", source, backend="codex", codex_config=config)['binding'] == requested
+    assert run_admission.check_input(state, "demo", source, backend="codex", codex_config=config)['binding'] == requested
     calls = []
 
     def native(argv, cwd, output, timeout, stdin, env, **kwargs):
@@ -3209,7 +3215,7 @@ def test_explicit_minimum_reaches_native_command_without_replacing_provider(prep
     run = agent_runs.run_input(state, "demo", source, mode="text-only", codex_config=config, binding_override=actual)
     assert run["status"] == "succeeded" and run["binding"] == actual and run["requested_binding"] == requested
     assert len(calls) == 1
-    inspection = agent_runs.inspect_run(state, "demo", run['id'])
+    inspection = run_inspection.inspect_run(state, "demo", run['id'])
     assert inspection['input']['available']
     assert inspection['run']['inference_routing'] == {
         'source': 'explicit-codex-config', 'user_config_ignored': True,
@@ -3218,7 +3224,7 @@ def test_explicit_minimum_reaches_native_command_without_replacing_provider(prep
     run['binding'] = {**actual, 'reasoning_effort': 'low'}
     with state.connect() as db:
         db.execute("UPDATE agent_runs SET document=? WHERE id=?", (json.dumps(run), run['id']))
-    observed = agent_runs.inspect_run(state, "demo", run['id'])
+    observed = run_inspection.inspect_run(state, "demo", run['id'])
     assert not observed['input']['available'] and 'at least' in observed['input']['error']
     assert observed['run'] == run and len(calls) == 1
 
@@ -3237,7 +3243,7 @@ def test_actual_binding_below_minimum_is_rejected_before_run(prepared, monkeypat
     monkeypatch.setattr(processes, "run", lambda *args, **kwargs: pytest.fail("Rejected calls must not run"))
     with pytest.raises(ValueError, match="requires"):
         agent_runs.run_input(state, "demo", source, mode="text-only", binding_override=binding)
-    assert agent_runs.runs(state, "demo") == []
+    assert run_inspection.runs(state, "demo") == []
 
 
 @pytest.fixture
@@ -3262,11 +3268,11 @@ def test_exact_run_inspection_survives_history_limit_and_relocation_without_curr
     state, repo, run, result = recorded_run
     projects.create(state, "other", repo)
     with pytest.raises(ValueError, match="Unknown agent run in this project"):
-        agent_runs.inspect_run(state, "other", run["id"])
+        run_inspection.inspect_run(state, "other", run["id"])
     with state.connect() as db:
         db.executemany("INSERT INTO agent_runs VALUES (?, ?, ?)",
             [(f"later-{number}", "demo", json.dumps({**run, "id": f"later-{number}"})) for number in range(100)])
-    assert run["id"] not in [item["id"] for item in agent_runs.runs(state, "demo")]
+    assert run["id"] not in [item["id"] for item in run_inspection.runs(state, "demo")]
     moved = tmp_path / "relocated-state"
     shutil.copytree(state.root, moved)
     shutil.rmtree(state.root)
@@ -3281,7 +3287,7 @@ def test_exact_run_inspection_survives_history_limit_and_relocation_without_curr
     assert observed["input"]["request"] == run["input_request"] and observed["prompt"]["available"]
     assert observed["result"]["document"] == result and observed["result"]["bytes"] > 65536
     assert observed["result"]["sha256"] == run["result_sha256"]
-    assert agent_runs.inspect_run(state, "demo", run["id"], max_result_bytes=10**30)["result"] == observed["result"]
+    assert run_inspection.inspect_run(state, "demo", run["id"], max_result_bytes=10**30)["result"] == observed["result"]
     with state.connect() as db:
         assert list(db.iterdump()) == before
 
@@ -3325,11 +3331,11 @@ def test_original_deepseek_usage_is_bound_to_its_run_artifact(prepared, tmp_path
     artifact = moved / "runs" / (run["id"] + ".protocol") / "native-result.json"
     assert artifact.read_bytes() == raw
     artifact.write_bytes(raw + b"\n")
-    changed = agent_runs.inspect_run(State(moved), "demo", run["id"])
+    changed = run_inspection.inspect_run(State(moved), "demo", run["id"])
     assert changed["native_usage"]["state"] == "mismatch" and changed["native_usage"]["available"] is False
     assert changed["result"] == observed["result"]
     artifact.unlink()
-    missing = agent_runs.inspect_run(State(moved), "demo", run["id"])
+    missing = run_inspection.inspect_run(State(moved), "demo", run["id"])
     assert missing["native_usage"]["state"] == "missing" and missing["native_usage"]["available"] is False
     assert missing["result"] == observed["result"]
 
@@ -3368,7 +3374,7 @@ def test_run_inspection_retains_original_state_and_other_material_when_one_artif
         run.update(status="failed", error="No final receipt was recorded")
         with state.connect() as db:
             db.execute("UPDATE agent_runs SET document=? WHERE id=?", (json.dumps(run), run_id))
-    observed = agent_runs.inspect_run(state, "demo", run_id, max_result_bytes=100 if changed == "capacity" else 8_388_608)
+    observed = run_inspection.inspect_run(state, "demo", run_id, max_result_bytes=100 if changed == "capacity" else 8_388_608)
     unavailable = "input" if changed in ("input", "recursive-input") else "prompt" if changed == "prompt" else "result"
     assert observed["run"] == run and not observed[unavailable]["available"] and observed[unavailable]["error"]
     if unavailable != "input":
@@ -3397,7 +3403,7 @@ def test_original_custom_schema_results_obey_observation_tree_capacity(prepared,
     run = agent_runs.run_input(state, "demo", source, mode="text-only", result_schema={"type": "object"})
     assert run["status"] == "succeeded"
     original = Path(run["result"]).read_bytes()
-    observed = agent_runs.inspect_run(state, "demo", run["id"])
+    observed = run_inspection.inspect_run(state, "demo", run["id"])
     assert observed["result"]["available"] == available and observed["input"]["available"] and observed["prompt"]["available"]
     if available:
         assert observed["result"]["document"] == json.loads(raw)
@@ -3410,7 +3416,7 @@ def test_original_custom_schema_results_obey_observation_tree_capacity(prepared,
 def test_call_persists_complete_snapshot_and_explicit_backend_without_ambient_tools(prepared, tmp_path, monkeypatch, capsys, backend):
     state, repo, source = prepared()
     original = workflows.inspect_input(source, material=True)
-    admitted = agent_runs.check_input(state, "demo", source, mode="text-only", backend=backend, model="fixture-model", reason="Explicit test selection",
+    admitted = run_admission.check_input(state, "demo", source, mode="text-only", backend=backend, model="fixture-model", reason="Explicit test selection",
                                      input_digest=original["digest"])
     config = tmp_path / "native.toml"
     config.write_text('model_provider="fixture"\napproval_policy="never"\nsandbox_mode="danger-full-access"\n'
@@ -3419,7 +3425,7 @@ def test_call_persists_complete_snapshot_and_explicit_backend_without_ambient_to
         '[mcp_servers.ambient]\ncommand="must-not-run"\n', encoding="utf-8")
     result = {"summary": "Reviewed supplied input", "artifacts": {"response": "Evidence"}, "decision": "approve"}
     def native(argv, cwd, output, timeout, stdin, env, **kwargs):
-        running = agent_runs.runs(State(state.root), "demo")[0]
+        running = run_inspection.runs(State(state.root), "demo")[0]
         assert running["status"] == "running" and running["binding"]["tool"] == backend
         assert workflows.inspect_input(Path(running["input_path"]))["digest"] == original["digest"]
         assert cwd not in (repo, source) and not list(cwd.iterdir())
@@ -3455,8 +3461,8 @@ def test_call_persists_complete_snapshot_and_explicit_backend_without_ambient_to
     assert saved["prompt"] == original["prompt"] and saved["request"]["execution_authorized"] is False
     protocol = Path(run["output"]).with_name(run["id"] + ".protocol")
     assert hashlib.sha256((protocol / "prompt.txt").read_bytes()).hexdigest() == run["prompt_sha256"]
-    assert agent_runs.runs(State(state.root), "demo")[0] == run
-    assert agent_runs.output(State(state.root), "demo", run["id"])["streams"]["stdout"]["available"]
+    assert run_inspection.runs(State(state.root), "demo")[0] == run
+    assert run_inspection.output(State(state.root), "demo", run["id"])["streams"]["stdout"]["available"]
 
 
 def test_selected_digest_rejects_a_different_valid_input_before_run_or_model(prepared, tmp_path, monkeypatch):
@@ -3467,30 +3473,30 @@ def test_selected_digest_rejects_a_different_valid_input_before_run_or_model(pre
                             b"Review a different candidate.", replacement, 30000)
     selected = workflows.inspect_input(replacement)
     assert selected["digest"] != original["digest"]
-    assert agent_runs.check_input(state, "demo", replacement, input_digest=selected["digest"])["input_digest"] == selected["digest"]
+    assert run_admission.check_input(state, "demo", replacement, input_digest=selected["digest"])["input_digest"] == selected["digest"]
     monkeypatch.setattr(processes, "run", lambda *a, **k: pytest.fail("A changed selection must not call the model"))
-    for operation in (agent_runs.check_input, agent_runs.run_input):
+    for operation in (run_admission.check_input, agent_runs.run_input):
         with pytest.raises(ValueError, match="explicitly selected digest"):
             operation(state, "demo", replacement, input_digest=original["digest"])
-    assert agent_runs.runs(state, "demo") == [] and not (state.root / "runs").exists()
+    assert run_inspection.runs(state, "demo") == [] and not (state.root / "runs").exists()
 
 
 @pytest.mark.parametrize("permission", [("write", ["workspace"]), ("shell", True), ("network", ["https://example.com"])])
 def test_text_only_refuses_unsupported_permissions_before_creating_a_run(prepared, permission):
     state, _, source = prepared(permission=permission)
-    for operation in (agent_runs.check_input, agent_runs.run_input):
+    for operation in (run_admission.check_input, agent_runs.run_input):
         with pytest.raises(ValueError, match="Text-only"):
             operation(state, "demo", source)
-    assert agent_runs.runs(state, "demo") == [] and not (state.root / "runs").exists()
+    assert run_inspection.runs(state, "demo") == [] and not (state.root / "runs").exists()
 
 
 def test_command_cannot_claim_text_only_capability(prepared):
     state, _, source = prepared(binding={"tool": "command", "argv": ["must-not-run"], "protocol": "stage-json",
                                          "capabilities": agents.GENERAL_CAPABILITIES})
-    for operation in (agent_runs.check_input, agent_runs.run_input):
+    for operation in (run_admission.check_input, agent_runs.run_input):
         with pytest.raises(ValueError, match="does not support text-only"):
             operation(state, "demo", source)
-    assert agent_runs.runs(state, "demo") == []
+    assert run_inspection.runs(state, "demo") == []
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity restricted modes require Linux or WSL2")
@@ -3500,7 +3506,7 @@ def test_antigravity_prepared_leaf_rejects_oversize_prompt_before_creating_run(p
 
     monkeypatch.setattr(landlock, "probe_landlock", lambda: landlock.LandlockProbe(
         True, 1, "linux", "x86_64", 0x1FFF, "simulated abi v1"))
-    monkeypatch.setattr(agent_runs.task_mcp, "check_available", lambda: None)
+    monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
     binding = {"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh"}
     state, _, short_input = prepared(binding=binding, permission=("read", ["workspace", "definitions"]))
     short = workflows.inspect_input(short_input, material=True)
@@ -3512,16 +3518,16 @@ def test_antigravity_prepared_leaf_rejects_oversize_prompt_before_creating_run(p
     )
     size = long["request"]["prompt_bytes"]
     assert size > 190_000
-    assert agent_runs.check_input(state, "demo", short_input, mode=mode)["binding"] == binding
+    assert run_admission.check_input(state, "demo", short_input, mode=mode)["binding"] == binding
     leaf = next(instance for instance in short["composition"]["instances"] if instance["path"] == request["instance"])
     with pytest.raises(ValueError, match=f"{size:,} UTF-8 bytes.*190,000"):
-        agent_runs.preflight_graph_leaf(leaf, None, binding=binding, mode=mode, prompt_bytes=size)
+        run_admission.preflight_graph_leaf(leaf, None, binding=binding, mode=mode, prompt_bytes=size)
 
     monkeypatch.setattr(processes, "run", lambda *args, **kwargs: pytest.fail("Rejected prompt must not start a process"))
-    for operation in (agent_runs.check_input, agent_runs.run_input):
+    for operation in (run_admission.check_input, agent_runs.run_input):
         with pytest.raises(ValueError, match=f"{size:,} UTF-8 bytes.*190,000"):
             operation(state, "demo", source, mode=mode, input_digest=long["digest"])
-    assert agent_runs.runs(state, "demo") == []
+    assert run_inspection.runs(state, "demo") == []
     assert not (state.root / "runs").exists()
     assert workflows.inspect_input(source)["digest"] == long["digest"]
 
@@ -3532,15 +3538,15 @@ def test_historical_input_does_not_bypass_current_admission_when_overriding_back
         raise ValueError("Current policy rejects this definition")
     monkeypatch.setattr(bindings, "validate_agent_binding", reject)
     assert workflows.inspect_input(source)["request"]["execution_authorized"] is False
-    for operation in (agent_runs.check_input, agent_runs.run_input):
+    for operation in (run_admission.check_input, agent_runs.run_input):
         with pytest.raises(ValueError, match="Current policy"):
             operation(state, "demo", source, backend="claude-code")
-    assert agent_runs.runs(state, "demo") == []
+    assert run_inspection.runs(state, "demo") == []
 
 
 def test_declared_sandbox_is_visible_but_cannot_expand_restricted_call_tools(prepared, tmp_path, monkeypatch):
     state, _, source = prepared(binding={"tool": "codex", "sandbox": "workspace-write"})
-    admitted = agent_runs.check_input(state, "demo", source, mode="text-only")
+    admitted = run_admission.check_input(state, "demo", source, mode="text-only")
     sandbox = admitted["policy"]["capabilities"]["backend_sandbox"]
     assert sandbox["requested"] == "workspace-write" and sandbox["effective"] == "read-only" and sandbox["status"] == "advisory"
     result = {"summary": "Reviewed", "artifacts": {"response": "Evidence"}, "decision": "approve"}
@@ -3567,10 +3573,10 @@ def test_invalid_inference_config_rejects_check_and_run_before_side_effects(prep
     config = tmp_path / "invalid.toml"
     config.write_text(content, encoding="utf-8")
     monkeypatch.setattr(processes, "run", lambda *a, **k: pytest.fail("Invalid inference config must not call model"))
-    for operation in (agent_runs.check_input, agent_runs.run_input):
+    for operation in (run_admission.check_input, agent_runs.run_input):
         with pytest.raises(ValueError, match=error):
             operation(state, "demo", source, codex_config=config, mode=mode)
-    assert agent_runs.runs(State(state.root), "demo") == [] and not (state.root / "runs").exists()
+    assert run_inspection.runs(State(state.root), "demo") == [] and not (state.root / "runs").exists()
 
 
 def test_native_stdin_matches_saved_prompt_bytes_with_unicode_and_mixed_newlines(tmp_path):
@@ -3609,7 +3615,7 @@ def test_changed_snapshot_fails_before_model_call_and_keeps_durable_failure(prep
     monkeypatch.setattr(processes, "run", lambda *a, **k: pytest.fail("Snapshot mismatch must not call the model"))
     run = agent_runs.run_input(state, "demo", source, mode="text-only")
     assert run["status"] == "failed" and run["finished"] and "differs" in run["error"]
-    assert agent_runs.runs(State(state.root), "demo")[0] == run
+    assert run_inspection.runs(State(state.root), "demo")[0] == run
     assert not (state.root / "runs" / (run["id"] + ".protocol")).exists()
 
 
@@ -3620,12 +3626,12 @@ def test_independent_call_persists_unexpected_preparation_failure(prepared, monk
     run_id = "original-preparation"
 
     def fail(*args, **kwargs):
-        saved, = agent_runs.runs(state, "demo")
+        saved, = run_inspection.runs(state, "demo")
         assert saved["status"] == "preparing"
         raise RecursionError("preparation could not finish")
 
     def allowance():
-        saved, = agent_runs.runs(state, "demo")
+        saved, = run_inspection.runs(state, "demo")
         if saved["status"] != "running":
             return 60
         raise RecursionError("preparation could not finish")
@@ -3637,7 +3643,7 @@ def test_independent_call_persists_unexpected_preparation_failure(prepared, monk
         agent_runs.run_input(state, "demo", source, mode="text-only", run_id=run_id,
                              remaining=None if stage == "snapshot" else allowance)
 
-    saved, = agent_runs.runs(State(state.root), "demo")
+    saved, = run_inspection.runs(State(state.root), "demo")
     assert saved["status"] == "failed" and saved["finished"]
     assert saved["id"] == run_id and saved["input_digest"] == original["digest"]
     assert "preparation could not finish" in saved["error"]
@@ -3661,15 +3667,15 @@ def test_independent_call_persists_unresolved_executor_fault(prepared, monkeypat
         agent_runs.run_input(state, "demo", source, mode="text-only", run_id=run_id)
 
     reopened = State(state.root)
-    saved, = agent_runs.runs(reopened, "demo")
+    saved, = run_inspection.runs(reopened, "demo")
     assert saved["status"] == "unknown" and saved["finished"]
     assert calls == [saved["id"]] == [run_id]
     assert "executor outcome unavailable" in saved["error"]
     assert "stage_timing" not in saved
-    observed = agent_runs.inspect_run(reopened, "demo", run_id)
+    observed = run_inspection.inspect_run(reopened, "demo", run_id)
     assert observed["input"]["available"] and observed["prompt"]["available"]
     assert observed["result"]["state"] == "not_recorded"
-    assert agent_runs.output(reopened, "demo", run_id)["streams"]["stdout"]["text"] == "original dispatch evidence"
+    assert run_inspection.output(reopened, "demo", run_id)["streams"]["stdout"]["text"] == "original dispatch evidence"
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Original supervised cleanup requires Linux")
@@ -3691,14 +3697,14 @@ def test_independent_call_records_unconfirmed_original_cleanup(prepared, monkeyp
         cleanup_calls.append(run_id)
         raise cleanup_fault("cleanup outcome unavailable")
 
-    monkeypatch.setattr(processes, "prepare_supervised", lambda: None)
+    monkeypatch.setattr(process_tree, "prepare_supervised", lambda: None)
     monkeypatch.setattr(processes, "run", execute)
-    monkeypatch.setattr(processes, "reap_children", cleanup)
+    monkeypatch.setattr(process_tree, "reap_children", cleanup)
     with pytest.raises(RuntimeError, match="executor outcome" if executor_fault else "cleanup outcome") as caught:
         agent_runs.run_input(state, "demo", source, mode="text-only", run_id=run_id, supervised=True, record_lifecycle=True)
 
     reopened = State(state.root)
-    saved, = agent_runs.runs(reopened, "demo")
+    saved, = run_inspection.runs(reopened, "demo")
     assert saved["status"] == "unknown" and saved["finished"]
     assert cleanup_calls == [saved["id"]] == [run_id]
     assert "Original preparation cleanup is unconfirmed" in saved["error"]
@@ -3707,7 +3713,7 @@ def test_independent_call_records_unconfirmed_original_cleanup(prepared, monkeyp
         assert "executor outcome unavailable" in saved["error"]
         assert any("cleanup outcome unavailable" in note for note in caught.value.__notes__)
     else:
-        assert agent_runs.inspect_run(reopened, "demo", run_id)["result"]["document"] == result
+        assert run_inspection.inspect_run(reopened, "demo", run_id)["result"]["document"] == result
 
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='Original supervised cleanup requires Linux')
@@ -3717,15 +3723,15 @@ def test_independent_call_denied_allowance_leaves_only_preparation_cleanup(prepa
     def remaining():
         raise ValueError('original allowance unavailable')
 
-    monkeypatch.setattr(processes, 'prepare_supervised', lambda: None)
-    monkeypatch.setattr(processes, 'reap_children', lambda: [])
+    monkeypatch.setattr(process_tree, 'prepare_supervised', lambda: None)
+    monkeypatch.setattr(process_tree, 'reap_children', lambda: [])
     monkeypatch.setattr(processes, 'run', lambda *a, **kw: pytest.fail('No allowance for native dispatch'))
     run = agent_runs.run_input(state, 'demo', source, supervised=True, record_lifecycle=True, remaining=remaining)
     assert run['status'] == 'failed' and 'original allowance unavailable' in run['error']
     assert 'invocation_entered' not in run
     cleanup = state.root / 'runs' / (run['id'] + '.preparation-cleanup') / 'record.json'
     assert json.loads(cleanup.read_bytes())['kind'] == 'composition-preparation-cleanup'
-    assert agent_runs.runs(State(state.root), 'demo') == [run]
+    assert run_inspection.runs(State(state.root), 'demo') == [run]
 
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='Original supervised cleanup requires Linux')
@@ -3741,23 +3747,24 @@ def test_independent_call_stop_during_snapshot_confirms_preparation_cleanup(prep
         return result
 
     monkeypatch.setattr(workflows, 'copy_input_member', stop_copy)
-    monkeypatch.setattr(processes, 'prepare_supervised', lambda: None)
-    monkeypatch.setattr(processes, '_reap_children', lambda: [])
+    monkeypatch.setattr(process_tree, 'prepare_supervised', lambda: None)
+    monkeypatch.setattr(process_tree, 'reap_children', lambda: [])
     monkeypatch.setattr(agents, 'invoke', lambda *a, **k: pytest.fail('Stopped snapshot cannot invoke'))
     run = agent_runs.run_input(state, 'demo', source, supervised=True, record_lifecycle=True,
                               stop_requested=lambda: stopped)
     assert run['status'] == 'failed' and 'parent stopped' in run['error']
     cleanup = state.root / 'runs' / (run['id'] + '.preparation-cleanup') / 'record.json'
     assert json.loads(cleanup.read_bytes())['kind'] == 'composition-preparation-cleanup'
-    assert agent_runs.runs(State(state.root), 'demo')[0] == run
+    assert run_inspection.runs(State(state.root), 'demo')[0] == run
 
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='Task MCP fixed-resource descriptors require Linux')
 def test_independent_call_mcp_preparation_stop_fences_native(prepared, monkeypatch):
     import ergora.agents.mcp as task_mcp
+    from ergora.agents import mcp_scope
     state, _, source = prepared()
     stopped = False
-    monkeypatch.setattr(task_mcp, 'check_available', lambda: None)
+    monkeypatch.setattr(mcp_scope, 'check_available', lambda: None)
 
     async def stop_probe(*args, **kwargs):
         nonlocal stopped
@@ -3777,8 +3784,8 @@ def test_independent_call_mcp_preparation_stop_fences_native(prepared, monkeypat
 @pytest.mark.skipif(sys.platform != 'linux', reason='Original supervised cleanup requires Linux')
 def test_independent_call_fractional_allowance_reaches_original_process_lifecycle(prepared, monkeypatch):
     state, _, source = prepared()
-    monkeypatch.setattr(processes, 'prepare_supervised', lambda: None)
-    monkeypatch.setattr(processes, '_reap_children', lambda: pytest.fail('Native lifecycle already returned'))
+    monkeypatch.setattr(process_tree, 'prepare_supervised', lambda: None)
+    monkeypatch.setattr(process_tree, 'reap_children', lambda: pytest.fail('Native lifecycle already returned'))
     calls = []
 
     def native(argv, cwd, output, timeout, stdin, env, **options):
@@ -3822,7 +3829,7 @@ def test_independent_call_original_stop_fences_final_spawn_and_result(prepared, 
     run = agent_runs.run_input(state, 'demo', source, mode='text-only', stop_requested=lambda: stopped)
     assert run['status'] == 'failed' and 'result' not in run
     assert len(calls) == (0 if boundary == 'command' else 1)
-    assert agent_runs.runs(State(state.root), 'demo')[0] == run
+    assert run_inspection.runs(State(state.root), 'demo')[0] == run
 
 
 @pytest.mark.parametrize("failure", ["timed_out", "invalid-result", "deep-json"])
@@ -3838,7 +3845,7 @@ def test_unsuccessful_calls_are_visible_in_cli_and_durable_record(prepared, monk
     assert main(["--home", str(state.root), "workflow", "run-input", "demo", str(source), "--mode", "text-only"]) == 1
     run = json.loads(capsys.readouterr().out)
     assert run["status"] == ("timed_out" if failure == "timed_out" else "failed")
-    assert run == agent_runs.runs(State(state.root), "demo")[0] and run["finished"]
+    assert run == run_inspection.runs(State(state.root), "demo")[0] and run["finished"]
     if failure == "deep-json":
         assert "Invalid structured agent result" in run["error"] and "recursion" in run["error"].lower()
 
@@ -3904,7 +3911,7 @@ def _flow_map_proposal(state, directory):
                                       sys.platform != 'linux', reason='Graph recovery requires Linux/WSL2'))])
 def test_training_proposal_binds_original_stage_evidence_or_blocks_its_dependents(
         prepared, tmp_path, monkeypatch, case):
-    from ergora.agents import graphs
+    from ergora.agents import graph_execution, graph_inspection, graphs
 
     # This fixture tests evidence binding. Allow Windows manifest and subprocess setup
     # to finish before asserting the original result mismatch or recovery outcome.
@@ -4025,16 +4032,16 @@ else:
                               'stop-profile-result')
     stopped = tmp_path / 'stop-after-original-profile-block'
     if case == 'backend-oversize-measurement-stop':
-        preflight = agent_runs.preflight_graph_leaf
+        preflight = run_admission.preflight_graph_leaf
 
         def stop_at_backend_admission(leaf, *args, **kwargs):
             if leaf['path'] == 'root/measurement/review' and (kwargs.get('prompt_bytes') or 0) > 190_000:
                 stopped.touch()
             return preflight(leaf, *args, **kwargs)
 
-        monkeypatch.setattr(agent_runs, 'preflight_graph_leaf', stop_at_backend_admission)
-    agent_task = graphs._GraphRun.agent_task
-    record_block = graphs._GraphRun.record_flow_map_block
+        monkeypatch.setattr(run_admission, 'preflight_graph_leaf', stop_at_backend_admission)
+    agent_task = graph_execution._GraphRun.agent_task
+    record_block = graph_execution._GraphRun.record_flow_map_block
     blocked_while_design_running = []
 
     def task_after_original_design_starts(run, node, opened):
@@ -4054,8 +4061,8 @@ else:
         resume_design.touch()
 
     if reason:
-        monkeypatch.setattr(graphs._GraphRun, 'agent_task', task_after_original_design_starts)
-        monkeypatch.setattr(graphs._GraphRun, 'record_flow_map_block', unblock_independent_design)
+        monkeypatch.setattr(graph_execution._GraphRun, 'agent_task', task_after_original_design_starts)
+        monkeypatch.setattr(graph_execution._GraphRun, 'record_flow_map_block', unblock_independent_design)
     elif not profile_result:
         resume_design.touch()
 
@@ -4093,7 +4100,7 @@ else:
         monkeypatch.setattr(agent_runs, 'run_input', make_original_result_unavailable)
 
     if profile_result:
-        block_profile_result = graphs._GraphRun.block_profile_result
+        block_profile_result = graph_execution._GraphRun.block_profile_result
 
         def release_design_after_original_result_block(run, node, attempt, observed, **options):
             blocked = block_profile_result(run, node, attempt, observed, **options)
@@ -4106,7 +4113,7 @@ else:
                     resume_design.touch()
             return blocked
 
-        monkeypatch.setattr(graphs._GraphRun, 'block_profile_result', release_design_after_original_result_block)
+        monkeypatch.setattr(graph_execution._GraphRun, 'block_profile_result', release_design_after_original_result_block)
 
     if case in ('resume-success', 'resume-kernel', 'resume-kernel-late-missing-profile'):
         from ergora.graph.kernel import RoundFrame
@@ -4144,7 +4151,7 @@ else:
             finally:
                 hidden.rename(result)
     if case in ('resume-blocked', 'resume-profile-result'):
-        save = graphs._GraphRun.save
+        save = graph_execution._GraphRun.save
 
         def stop_after_local_block(run):
             if not run.frame.active and (run.receipt.get('flow_map_blocks') or
@@ -4154,7 +4161,7 @@ else:
             save(run)
 
         with monkeypatch.context() as fault:
-            fault.setattr(graphs._GraphRun, 'save', stop_after_local_block)
+            fault.setattr(graph_execution._GraphRun, 'save', stop_after_local_block)
             with pytest.raises(RuntimeError, match='coordinator loss'):
                 graphs.run_graph(state, 'demo', manifest, frozen['digest'], {'task':task}, destination,
                                  500000, graph_timeout, recoverable=True)
@@ -4171,7 +4178,7 @@ else:
         assert receipt['recovery_sha256'] == original['recovery_sha256']
         assert receipt['leaves'][:len(original['leaves'])] == original['leaves']
 
-    observed = graphs.inspect_graph(state,'demo',destination,frozen['digest'])
+    observed = graph_inspection.inspect_graph(state,'demo',destination,frozen['digest'])
     calls = [json.loads(line) for line in log.read_text().splitlines()]
     assert [row['task'] for row in calls if row['stage'] == 'design'] == [task]
     assert sum(row['stage']=='flow' for row in calls)==1
@@ -4228,7 +4235,7 @@ else:
 
         def original_reply(path):
             leaf = leaves[path]
-            result = agent_runs.inspect_run(state, 'demo', leaf['run_id'])['result']
+            result = run_inspection.inspect_run(state, 'demo', leaf['run_id'])['result']
             assert result['sha256'] == leaf['result_sha256']
             return result['document']
 
@@ -4260,7 +4267,7 @@ else:
             assert original_map['baseline_sha256'] == task['baseline']['raw_sha256']
             assert original_map['source_sha256'] == task['source']['source_sha256']
         if case == 'oversize-prompt':
-            flow = agent_runs.inspect_run(state, 'demo', original_flow['run_id'])['result']['document']
+            flow = run_inspection.inspect_run(state, 'demo', original_flow['run_id'])['result']['document']
             combined = {'task':task, 'flow_map':json.loads(flow['artifacts']['response']),
                         'flow_map_producer':original_flow}
             data = json.dumps(combined, ensure_ascii=False, separators=(',', ':')).encode()
@@ -4274,21 +4281,21 @@ else:
         try:
             path.write_text(json.dumps(changed))
             with pytest.raises(ValueError, match='original producer evidence'):
-                graphs.inspect_graph(state, 'demo', destination, frozen['digest'])
+                graph_inspection.inspect_graph(state, 'demo', destination, frozen['digest'])
         finally:
             path.write_bytes(raw)
         artifact = state.root/'runs'/original_flow['run_id']/'result.json'
         hidden = artifact.with_suffix('.hidden')
         artifact.rename(hidden)
         try:
-            limited = graphs.inspect_graph(state, 'demo', destination, frozen['digest'])
+            limited = graph_inspection.inspect_graph(state, 'demo', destination, frozen['digest'])
             assert isinstance(expected, dict)
             assert limited['flow_map_blocks']==[{**expected, 'reason_state':'receipt-reported'}]
         finally:
             hidden.rename(artifact)
 
     if case in ('omitted', 'null-response'):
-        producer = agent_runs.inspect_run(state, 'demo', original_flow['run_id'])
+        producer = run_inspection.inspect_run(state, 'demo', original_flow['run_id'])
         actual_artifacts = {} if case == 'omitted' else {'response': None}
         assert producer['result']['document']['artifacts'] == actual_artifacts
         # The separately selected FlowMap root keeps its ordinary Agent result schema.
@@ -4448,10 +4455,10 @@ def test_round_routes_share_nested_order_capacity_and_original_tool_evidence(bas
         assert replayed["outputs"] == standalone["outputs"] == {"result": result, "original": inputs["task"]}
         assert replayed["tools"]["root/measure"]["attempt"] == original_id
         final_id = autopilot["node_states"]["root/finish"]["last_run_id"]
-        assert agent_runs.inspect_run(state, "demo", final_id)["result"]["document"] == replayed["outputs"]["result"]
+        assert run_inspection.inspect_run(state, "demo", final_id)["result"]["document"] == replayed["outputs"]["result"]
         for attempt in standalone["leaves"]:
             if attempt["instance"] in siblings:
-                observed = agent_runs.inspect_run(state, "demo", attempt["run_id"])
+                observed = run_inspection.inspect_run(state, "demo", attempt["run_id"])
                 assert replayed["leaves"][attempt["instance"]]["prompt_sha256"] == observed["input"]["request"]["prompt_sha256"]
     assert budget.tokens == 256 - 3 * (4 if fail_review else 5)
     assert {path.name for path in tool_root.iterdir()} == {ap_id, original_id}

@@ -12,7 +12,7 @@ import pytest
 from fixtures.autopilot_support import install_benchmark
 from fixtures.workflow_support import definition, imported, leaf
 
-from ergora.agents import graphs
+from ergora.agents import graph_execution, graph_inspection, graphs
 from ergora.autopilot import engine, experiment_cards
 from ergora.configuration import projects
 from ergora.definitions import workflows
@@ -230,7 +230,7 @@ print(json.dumps(job))
     if valid:
         run = graphs.run_graph(*args, allowed_tools=("job.k8s",))
         assert run["status"] == "succeeded"
-        observed = graphs.inspect_graph(state, "demo", args[5], frozen["digest"])
+        observed = graph_inspection.inspect_graph(state, "demo", args[5], frozen["digest"])
         assert observed["tool_runs"][0]["result_evidence"] == {"status": "corroborated"}
     else:
         run = graphs.run_graph(*args, allowed_tools=("job.k8s",))
@@ -1364,7 +1364,7 @@ def test_interrupted_job_submission_preserves_original_status(base, monkeypatch,
     graph_dir = directory / "output"
     request = {"command": [sys.executable, "-c", "print(1)"], "timeout_seconds": 10}
     stopped = False
-    save = graphs._GraphRun.save
+    save = graph_execution._GraphRun.save
     submit = kernel.ThreadPoolExecutor.submit
 
     def stop_at_publication(graph):
@@ -1380,7 +1380,7 @@ def test_interrupted_job_submission_preserves_original_status(base, monkeypatch,
             submit(pool, *args).result(timeout=10)
         raise KeyboardInterrupt
 
-    reserve = graphs._GraphRun.reserve_node
+    reserve = graph_execution._GraphRun.reserve_node
 
     def lose_reservation(graph, ready):
         reserve(graph, ready)
@@ -1391,17 +1391,17 @@ def test_interrupted_job_submission_preserves_original_status(base, monkeypatch,
         raise KeyboardInterrupt
 
     if cut == "published":
-        monkeypatch.setattr(graphs._GraphRun, "reserve_node", lose_reservation)
+        monkeypatch.setattr(graph_execution._GraphRun, "reserve_node", lose_reservation)
     elif cut == "settlement":
-        monkeypatch.setattr(graphs._GraphRun, "settle_node", lose_settlement)
+        monkeypatch.setattr(graph_execution._GraphRun, "settle_node", lose_settlement)
     elif cut in {"publication", "interrupted_write"}:
-        monkeypatch.setattr(graphs._GraphRun, "save", stop_at_publication)
+        monkeypatch.setattr(graph_execution._GraphRun, "save", stop_at_publication)
     else:
         monkeypatch.setattr(kernel.ThreadPoolExecutor, "submit", lose_future)
     run = graphs.run_graph(state, "demo", directory / "manifest", frozen["digest"], {"request": request},
                            graph_dir, 65536, 30, allowed_tools=("job.local",), stop_requested=lambda: stopped)
     assert run["status"] == "cancelled"
-    attempt, = graphs.inspect_graph(state, "demo", graph_dir, frozen["digest"])["tool_runs"]
+    attempt, = graph_inspection.inspect_graph(state, "demo", graph_dir, frozen["digest"])["tool_runs"]
     sent = list((state.root / "graph-jobs").glob("*/submit-attempt.json"))
     if cut not in {"accepted", "settlement"}:
         assert attempt["status"] == "not_dispatched" and sent == []

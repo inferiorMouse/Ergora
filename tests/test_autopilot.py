@@ -38,6 +38,7 @@ import ergora.agents.runs as agent_runs
 import ergora.definitions.agents as agent_definitions
 import ergora.definitions.skills as skills
 import ergora.definitions.workflows as workflow_definitions
+from ergora.agents import mcp_scope, run_admission, run_inspection
 from ergora.agents.backend_adapters import headless
 from ergora.agents.flow_map import FlowMapBlocked
 from ergora.autopilot import (
@@ -72,6 +73,7 @@ from ergora.autopilot import (
 from ergora.autopilot.workspace import identity as ws_identity
 from ergora.configuration import projects
 from ergora.development.review import findings
+from ergora.evidence import mcp_cleanup
 from ergora.interfaces import autopilot_cli, cli, tui
 from ergora.runtime import landlock
 from ergora.storage.assets import canonical_sha256
@@ -303,7 +305,7 @@ def test_mixed_autopilot_rejects_incompatible_leaf_before_creating_run(tmp_path,
         engine.start_run(state, raw_config={"project": "demo-proj", "workflow": "test-training-dag",
                                             "goal": "Verify the mixed proposal admission", **settings})
     assert not (state.root / "autopilot" / "runs").exists()
-    assert agent_runs.runs(state, "demo-proj") == []
+    assert run_inspection.runs(state, "demo-proj") == []
 
 
 def test_mixed_autopilot_rejects_native_windows_antigravity_before_creating_run(tmp_path, monkeypatch):
@@ -316,7 +318,7 @@ def test_mixed_autopilot_rejects_native_windows_antigravity_before_creating_run(
         engine.start_run(state, raw_config={"project": "demo-proj", "workflow": "test-training-dag",
                                             "goal": "Verify the native Windows route refusal"})
     assert not (state.root / "autopilot" / "runs").exists()
-    assert agent_runs.runs(state, "demo-proj") == []
+    assert run_inspection.runs(state, "demo-proj") == []
 
 
 def test_mixed_autopilot_admits_text_only_with_frozen_route_order(tmp_path):
@@ -334,7 +336,7 @@ def test_mixed_autopilot_admits_text_only_with_frozen_route_order(tmp_path):
     assert all(row["source"] == "definition-selected" and row["mode"] == "text-only"
                for row in run["admission"]["routes"])
     assert engine.inspect_run(state, run["run_id"])["admission"] == run["admission"]
-    assert agent_runs.runs(state, "demo-proj") == []
+    assert run_inspection.runs(state, "demo-proj") == []
 
 
 @pytest.mark.parametrize("source", ["operator-override", "project-binding:implementer"])
@@ -1758,7 +1760,7 @@ def test_native_codex_routing_diagnostic_uses_verified_failure(codex_profile, tm
         "demo-proj", node["last_run_id"], node["last_input_digest"], "implementer",
     )
     assert _outcomes.inspect_verified_leaf_outcome(state, target).summary == node["summary"]
-    routing = agent_runs.inspect_run(state, "demo-proj", node["last_run_id"])["run"]["inference_routing"]
+    routing = run_inspection.inspect_run(state, "demo-proj", node["last_run_id"])["run"]["inference_routing"]
     assert bool(routing.get("ambient_custom_provider_ignored")) == provider_changed
     assert "private" not in json.dumps(routing) and str(tmp_path) not in json.dumps(routing)
     if not provider_changed:
@@ -1773,7 +1775,7 @@ def test_verified_leaf_failure_keeps_the_specific_agent_error(tmp_path, monkeypa
         "run": {"status": "failed", "input_digest": "expected-input", "error": specific},
         "stage_timing": {"state": "available", "available": True, "terminal_error": "startup_failed: event step_update"},
     }
-    monkeypatch.setattr(agent_runs, "inspect_run", lambda *args: observed)
+    monkeypatch.setattr(run_inspection, "inspect_run", lambda *args: observed)
     target = _outcomes.LeafVerificationTarget("demo-proj", "original-run", "expected-input", "reviewer")
     outcome = _outcomes.inspect_verified_leaf_outcome(State(tmp_path), target)
     assert outcome.status == "failed"
@@ -1868,7 +1870,7 @@ print(json.dumps({{"structured_output": result, "is_error": False}}))
     assert run["acceptance_report"]["all_reviews_approved"] is True
     for leaf in run["leaves"]:
         nstate = run["node_states"][leaf["path"]]
-        observed = agent_runs.inspect_run(state, "demo-proj", nstate["last_run_id"])
+        observed = run_inspection.inspect_run(state, "demo-proj", nstate["last_run_id"])
         assert observed["result"]["available"] is True
         assert nstate["output_sha256"] == observed["result"]["sha256"]
         assert nstate["last_input_digest"] == observed["run"]["input_digest"]
@@ -1933,7 +1935,7 @@ print(json.dumps({{"type": "turn.completed"}}))
     assert run["status"] == "awaiting_decision"
     producer = run["node_states"]["root/flow/map"]
     source_id = producer["last_run_id"]
-    original = agent_runs.inspect_run(state, "demo-proj", source_id)
+    original = run_inspection.inspect_run(state, "demo-proj", source_id)
     assert original["result"]["sha256"] == producer["output_sha256"]
     run_dir = state.root / "autopilot" / "runs" / run["run_id"]
     result = state.root / "runs" / source_id / "result.json"
@@ -2093,7 +2095,7 @@ print(json.dumps({"structured_output": {"summary": "Approved", "decision": "appr
     t_stop.join(timeout=30.0)
     assert not t_stop.is_alive()
     native_id = stopped_ack["in_flight"]["agent_run_id"]
-    assert agent_runs.inspect_run(state, "demo-proj", native_id)["run"]["status"] == "cancelled"
+    assert run_inspection.inspect_run(state, "demo-proj", native_id)["run"]["status"] == "cancelled"
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
     assert not finishes_file.exists()
@@ -2704,7 +2706,7 @@ print(json.dumps({{"type": "turn.completed"}}), flush=True)
     leaf_state_ok = run_ok["node_states"]["root/author"]
     assert leaf_state_ok["status"] == "completed"
     assert leaf_state_ok["timeout_reason"] is None
-    observed_ok = agent_runs.inspect_run(state, "ap-proj", leaf_state_ok["last_run_id"])
+    observed_ok = run_inspection.inspect_run(state, "ap-proj", leaf_state_ok["last_run_id"])
     assert observed_ok["run"]["status"] == "succeeded"
     assert observed_ok["run"]["inactivity_timeout"] == 1
 
@@ -2727,7 +2729,7 @@ print(json.dumps({{"type": "turn.completed"}}), flush=True)
     leaf_state_silent = run_silent["node_states"]["root/author"]
     assert leaf_state_silent["status"] == "failed"
     assert leaf_state_silent["timeout_reason"] == "inactivity"
-    observed_silent = agent_runs.inspect_run(state, "ap-proj", leaf_state_silent["last_run_id"])
+    observed_silent = run_inspection.inspect_run(state, "ap-proj", leaf_state_silent["last_run_id"])
     assert observed_silent["run"]["status"] == "timed_out"
     assert observed_silent["run"]["timeout_reason"] == "inactivity"
     silent_events = engine.read_run_events(state, run_silent["run_id"])["events"]
@@ -2772,7 +2774,7 @@ print(json.dumps({{"type": "turn.completed"}}), flush=True)
     assert not t_adv.is_alive()
     assert not after_sleep_file.exists()
     native_id = ack["in_flight"]["agent_run_id"]
-    assert agent_runs.inspect_run(state, "ap-proj", native_id)["run"]["status"] == "cancelled"
+    assert run_inspection.inspect_run(state, "ap-proj", native_id)["run"]["status"] == "cancelled"
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
     final_stop = engine.inspect_run(state, run_stop["run_id"])
@@ -3018,7 +3020,7 @@ def test_parallel_checkpoint_settling_and_live_stop(tmp_path: Path):
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity invocation requires Linux")
 def test_implicit_mode_uses_resolved_backend_and_preserves_profile(tmp_path, monkeypatch):
     state, _ = _make_project(tmp_path)
-    monkeypatch.setattr(agent_runs.task_mcp, "check_available", lambda: None)
+    monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
     monkeypatch.setattr(landlock, "probe_landlock", lambda: landlock.LandlockProbe(
         False, 0, "linux", "fixture", 0, "fixture disallows Landlock",
     ))
@@ -3061,7 +3063,7 @@ def test_mixed_implicit_modes_do_not_become_profile_overrides(tmp_path, monkeypa
     overrides = {"root/analysis/profile": {"mode": "text-only"}}
     cfg = {"project": "demo-proj", "workflow": "test-training-dag", "goal": "Check mixed defaults",
            "routing": {"node_overrides": overrides}}
-    monkeypatch.setattr(agent_runs.task_mcp, "check_available", lambda: None)
+    monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
     monkeypatch.setattr(landlock, "probe_landlock", lambda: landlock.LandlockProbe(
         False, 0, "linux", "fixture", 0, "Landlock unavailable",
     ))
@@ -3083,7 +3085,7 @@ def test_unavailable_task_mcp_falls_back_only_for_optional_reads(tmp_path, monke
     def missing_sdk():
         raise ValueError("Task MCP SDK unavailable")
 
-    monkeypatch.setattr(agent_runs.task_mcp, "check_available", missing_sdk)
+    monkeypatch.setattr(mcp_scope, "check_available", missing_sdk)
     run = engine.start_run(state, raw_config=cfg, options=opts)
     assert run["admission"]["routes"][0]["mode"] == "text-only"
     assert any("Task MCP SDK unavailable" in item["message"] for item in run["admission"]["diagnostics"])
@@ -3101,7 +3103,7 @@ def test_blind_and_workspace_modes_precede_capability_default(tmp_path, monkeypa
     state, repo = _make_project(tmp_path)
     subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
                     "commit", "--allow-empty", "-qm", "baseline"], cwd=repo, check=True)
-    monkeypatch.setattr(agent_runs.task_mcp, "check_available", lambda: None)
+    monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
     monkeypatch.setattr(landlock, "probe_landlock", lambda: landlock.LandlockProbe(True, 3, "linux", "fixture", 0, "ok"))
     cfg = {"project": "demo-proj", "workflow": "training-optimization-fork", "workspace_dir": str(repo),
            "goal": "Check the fork", "inputs": {"extra": {"problem_brief": {
@@ -3115,10 +3117,10 @@ def test_blind_and_workspace_modes_precede_capability_default(tmp_path, monkeypa
     source = tmp_path / "proposal"
     workflow_definitions.prepare_input_from_manifest(manifest, "root/propose", b"Improve latency", source, 32_768)
     for mode in (None, "task-mcp"):
-        admission = agent_runs.check_input(state, "demo-proj", source, mode=mode)
+        admission = run_admission.check_input(state, "demo-proj", source, mode=mode)
         assert admission["policy"]["mode"] == "text-only"
     with pytest.raises(ValueError, match="full workspace write"):
-        agent_runs.check_input(state, "demo-proj", source, mode="workspace-task-mcp")
+        run_admission.check_input(state, "demo-proj", source, mode="workspace-task-mcp")
     doc = _import_project_skill(state, tmp_path)
     for selector in (_REVIEW_SKILL, f"project:local-guide@{doc['digest']}"):
         with pytest.raises(ValueError, match="blind proposer"):
@@ -3138,7 +3140,7 @@ def test_task_mcp_mode_config_cli_dispatch_and_fail_closed_guard(
     state, _ = _make_project(tmp_path, "ap-proj")
     assert set(profiles.VALID_MODES) == {"text-only", "task-mcp"}
     monkeypatch.setattr(landlock, "probe_landlock", lambda: landlock.LandlockProbe(True, 3, "linux", "fixture", 0, "fixture"))
-    monkeypatch.setattr(agent_runs.task_mcp, "check_available", lambda: None)
+    monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
     scoped_routing = {
         "backend": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh",
         "allow_provider_switch": True, "backend_reason": "Select the supported task-mcp backend",
@@ -3234,7 +3236,7 @@ def test_task_mcp_mode_config_cli_dispatch_and_fail_closed_guard(
     assert captured_kwargs["kwargs"]["expected_revision"] == spy_run["project_revision"]
 
     with pytest.raises(ValueError, match="Composition call mode"):
-        agent_runs.check_restricted_permissions(
+        run_admission.check_restricted_permissions(
             {"read": ["workspace"], "write": [], "shell": False, "network": []},
             "readonly-tools",
         )
@@ -3251,7 +3253,7 @@ def test_task_mcp_mode_config_cli_dispatch_and_fail_closed_guard(
         "prompt": {"available": True},
         "result": {"available": True, "sha256": "sha1", "document": {"summary": "ok"}},
     }
-    monkeypatch.setattr(agent_runs, "inspect_run", lambda *_a, **_k: mismatched_obs)
+    monkeypatch.setattr(run_inspection, "inspect_run", lambda *_a, **_k: mismatched_obs)
     mode_mismatch_out = _outcomes.inspect_verified_leaf_outcome(
         state,
         _outcomes.LeafVerificationTarget(
@@ -3809,7 +3811,7 @@ def test_resume_reconciliation_and_crash_recovery(
             2.0,
         )
     monkeypatch.setattr(
-        agent_runs,
+        run_inspection,
         "inspect_run",
         lambda *_a, **_k: {
             "run": {"status": "succeeded", "input_digest": c_profile.input_digest, "result_sha256": "sha-prof"},
@@ -4626,7 +4628,7 @@ raise SystemExit(99)
     assert slow_c_state["status"] == "cancelled"
     assert slow_c_state["last_run_id"]
     assert slow_c_state["last_input_digest"]
-    inspected_slow = agent_runs.inspect_run(state, "scheduler-project", slow_c_state["last_run_id"])
+    inspected_slow = run_inspection.inspect_run(state, "scheduler-project", slow_c_state["last_run_id"])
     assert inspected_slow["run"]["status"] == "cancelled"
 
     # Zero phantom input directories created for rejected fast-b or final-join
@@ -5303,7 +5305,7 @@ def test_backfill_rejection_preserves_in_flight_needs_reconciliation(
         options=engine.StartOptions(auto_advance=False),
     )
     monkeypatch.setattr(agent_runs, "run_input", fake_run_input)
-    monkeypatch.setattr(agent_runs, "inspect_run", fake_inspect_run)
+    monkeypatch.setattr(run_inspection, "inspect_run", fake_inspect_run)
 
     settled = engine.advance_run(state, init_run["run_id"])
     assert settled["status"] == "needs_reconciliation"
@@ -5618,7 +5620,7 @@ print(json.dumps({{"type": "turn.completed"}}))
         )
         assert ov_run2["status"] == "awaiting_decision"
         src_id = ov_run2["node_states"]["root/flow/map"]["last_run_id"]
-        observed = agent_runs.inspect_run(state, "demo-proj", src_id)
+        observed = run_inspection.inspect_run(state, "demo-proj", src_id)
         # Original upstream response preserved 100% untruncated on disk
         assert observed["result"]["document"]["artifacts"]["response"] == big_body
         capsys.readouterr()
@@ -6207,7 +6209,7 @@ def _install_mixed_skill_attachment_workflow(state: State, stage: Path, wf_id: s
 
 
 def test_autopilot_admission_text_only_skill_attachment_diagnostics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    import ergora.agents.mcp as task_mcp
+    from ergora.agents import mcp_scope
 
     state, _ = _make_project(tmp_path)
     wf_id = _install_mixed_skill_attachment_workflow(state, tmp_path / "bundles", "attachment-review")
@@ -6219,11 +6221,11 @@ def test_autopilot_admission_text_only_skill_attachment_diagnostics(tmp_path: Pa
             "routing": {"backend": backend, "allow_provider_switch": True, "backend_reason": "Check attachment delivery"},
         }
         with monkeypatch.context() as diagnostic:
-            diagnostic.setattr(task_mcp, "sys", SimpleNamespace(platform=platform))
+            diagnostic.setattr(mcp_scope, "sys", SimpleNamespace(platform=platform))
             if mode == "task-mcp":
-                diagnostic.setattr(task_mcp, "check_available", lambda: None)
+                diagnostic.setattr(mcp_scope, "check_available", lambda: None)
             else:
-                diagnostic.setattr(task_mcp, "check_available", lambda: pytest.fail("Unexpected Task MCP admission"))
+                diagnostic.setattr(mcp_scope, "check_available", lambda: pytest.fail("Unexpected Task MCP admission"))
             run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
         return run, [item for item in run["admission"]["diagnostics"] if item["code"] == code]
 
@@ -7057,7 +7059,7 @@ def test_leaf_mode_profile_preserves_only_explicit_fields():
 
 def test_mixed_leaf_modes_dispatch_with_admitted_prompt_limits_after_reload(tmp_path, monkeypatch):
     state, _ = _make_project(tmp_path)
-    monkeypatch.setattr(agent_runs.task_mcp, "check_available", lambda: None)
+    monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
     overrides = {
         "root/analysis/design": {"mode": "text-only"},
         "root/kernel/assess": {"mode": "text-only"},
@@ -7114,7 +7116,7 @@ def test_leaf_mode_incompatibility_fails_before_run_allocation(tmp_path, monkeyp
         install_workspace_workflow(state, tmp_path / "workflows")
     else:
         install_training_dag(state, tmp_path / "workflows")
-    monkeypatch.setattr(agent_runs.task_mcp, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(mcp_scope, "sys", SimpleNamespace(platform="win32"))
     with pytest.raises(ValueError) as rejected:
         engine.start_run(state, raw_config={
             "project": "demo-proj", "workflow": workflow, "goal": "Check route capabilities",
@@ -7122,7 +7124,7 @@ def test_leaf_mode_incompatibility_fails_before_run_allocation(tmp_path, monkeyp
         })
     assert all(field in str(rejected.value) for field in (path, mode, *details))
     assert not (state.root / "autopilot" / "runs").exists()
-    assert agent_runs.runs(state, "demo-proj") == []
+    assert run_inspection.runs(state, "demo-proj") == []
 
 
 @pytest.mark.parametrize(("path", "reason"), [
@@ -7171,14 +7173,14 @@ def test_leaf_mode_override_enforces_adapter_prompt_capacity(tmp_path):
             },
         })
     assert engine.list_runs(state) == []
-    assert agent_runs.runs(state, "demo-proj") == []
+    assert run_inspection.runs(state, "demo-proj") == []
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backend")
 def test_mixed_leaf_modes_verify_original_producer_evidence(tmp_path, monkeypatch):
     state, _ = _make_project(tmp_path)
     workflow = _install_mixed_skill_attachment_workflow(state, tmp_path / "bundles", "mode-review")
-    monkeypatch.setattr(agent_runs.task_mcp, "check_available", lambda: None)
+    monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     _write_stub_cli(bin_dir, "codex", """
@@ -7199,7 +7201,7 @@ print(json.dumps({"type": "turn.completed"}))
     warnings = [d for d in run["admission"]["diagnostics"] if d["code"] == "text_only_unreadable_skill_attachments"]
     assert [d["leaf"] for d in warnings] == ["root/attached"]
     producer = run["node_states"]["root/attached"]
-    observed = agent_runs.inspect_run(state, "demo-proj", producer["last_run_id"])
+    observed = run_inspection.inspect_run(state, "demo-proj", producer["last_run_id"])
     assert observed["run"]["policy"]["mode"] == "text-only"
 
     def consume(request):
@@ -7290,7 +7292,7 @@ def test_node_overrides_heterogeneous_backend_model_routing_and_preflight(tmp_pa
         if not allow_provider_switch and binding["tool"] != leaf["backend_request"]["tool"]:
             raise ValueError("provider switch not authorized")
 
-    monkeypatch.setattr(agent_runs, "preflight_graph_leaf", fake_preflight)
+    monkeypatch.setattr(run_admission, "preflight_graph_leaf", fake_preflight)
     started = engine.start_run(state, raw_config=cfg, options=engine.StartOptions(auto_advance=False))
     assert seen_preflight["root/correctness"] == ("codex", "gpt-6.2-astra")
     assert seen_preflight["root/code-quality"] == ("antigravity-cli", "gemini-4-neon-high")
@@ -8025,7 +8027,7 @@ def test_autopilot_rejects_continue_after_failure_before_publication(tmp_path):
 def test_repo_view_packet_head_config_and_cli(tmp_path, capsys):
     from fixtures.review_support import make_packet_source, packet_git
 
-    from ergora.agents import mcp as task_mcp
+    from ergora.agents import mcp_scope, mcp_view, repo_views
     from ergora.development.review import packets
 
     repo, anchor, options = make_packet_source(tmp_path)
@@ -8058,19 +8060,19 @@ def test_repo_view_packet_head_config_and_cli(tmp_path, capsys):
         assert descriptor["paths"] == paths
         assert descriptor["mode"] == "git-objects"
         assert not (root / "artifacts/repo/caller.py").exists()
-        task_mcp.verify_repo_materialization(descriptor, check_git=True)
+        repo_views.verify_repo_materialization(descriptor, check_git=True)
         leaf_in = tmp_path / f"rv-{idx}.input"
         workflow_definitions.prepare_input_from_manifest(
             root / "manifest", admitted["leaves"][0]["path"], b"Review", leaf_in, 65_536,
         )
         scope_file = tmp_path / f"rv-{idx}.scope.json"
-        frozen_scope = task_mcp.freeze(
+        frozen_scope = mcp_scope.freeze(
             workflow_definitions.inspect_input(leaf_in, material=True),
             f"{idx + 1}" * 32,
             scope_file,
             repo_view=descriptor,
         )
-        with task_mcp.ResourceView.load(scope_file, frozen_scope["sha256"]) as mounted:
+        with mcp_view.ResourceView.load(scope_file, frozen_scope["sha256"]) as mounted:
             assert mounted.read("repo/caller.py")["content"].encode() == packet_git(repo, "show", f"{options['head']}:caller.py")
             if paths is None:
                 assert (
@@ -8129,7 +8131,7 @@ def test_bundled_workspace_loop_coverage(tmp_path, preset, expected_status):
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Stage-2 workspace-task-mcp and frozen repo_view require Linux")
 def test_dev_loop_with_rca_leaf_skills_budget_revision_and_diagnosis_only(tmp_path):
-    from ergora.agents import mcp as task_mcp
+    from ergora.agents import mcp_scope, mcp_view
     from ergora.autopilot import _store
 
     state, repo = _make_project(tmp_path)
@@ -8238,14 +8240,14 @@ def test_dev_loop_with_rca_leaf_skills_budget_revision_and_diagnosis_only(tmp_pa
         run_dir / "manifest", reviewer_leaf["path"], b"Audit debug fix", review_in, 65_536,
     )
     scope_path = tmp_path / "debug-review.scope.json"
-    frozen = task_mcp.freeze(
+    frozen = mcp_scope.freeze(
         workflow_definitions.inspect_input(review_in, material=True),
         "3" * 32,
         scope_path,
         external_artifacts=external,
         repo_view=repo_view,
     )
-    view = task_mcp.ResourceView.load(scope_path, frozen["sha256"])
+    view = mcp_view.ResourceView.load(scope_path, frozen["sha256"])
     assert {"repo/untouched.py", "repo/buggy.py"}.issubset(view.repo_files)
     assert any(hit["uri"] == "repo/untouched.py" for hit in view.grep("CANONICAL_OWNER")["hits"])
     assert view.grep("[DEBUG-")["hits"] == []
@@ -8723,7 +8725,7 @@ def test_explicit_node_overrides_and_review_backend_waive_switch_boilerplate_whi
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Stage-2 workspace-task-mcp and frozen repo_view require Linux")
 def test_dev_loop_workspace_cycle_auto_revises_and_freezes_untouched_repo_view(tmp_path):
-    from ergora.agents import mcp as task_mcp
+    from ergora.agents import mcp_scope, mcp_view
     from ergora.autopilot import _store
 
     state, repo = _make_project(tmp_path)
@@ -8794,8 +8796,8 @@ def test_dev_loop_workspace_cycle_auto_revises_and_freezes_untouched_repo_view(t
     )
     review_input = workflow_definitions.inspect_input(review_input_dir, material=True)
     scope_path = tmp_path / "review.scope.json"
-    frozen = task_mcp.freeze(review_input, "4" * 32, scope_path, external_artifacts=external, repo_view=repo_view)
-    view = task_mcp.ResourceView.load(scope_path, frozen["sha256"])
+    frozen = mcp_scope.freeze(review_input, "4" * 32, scope_path, external_artifacts=external, repo_view=repo_view)
+    view = mcp_view.ResourceView.load(scope_path, frozen["sha256"])
     assert {"repo/pricing.py", "repo/checkout.py"}.issubset(view.repo_files)
     assert any(hit["uri"] == "repo/pricing.py" for hit in view.grep("normalize_currency")["hits"])
 
@@ -9005,7 +9007,7 @@ def test_native_packet_review_recovers_only_confirmed_delivery_failure(tmp_path,
                 def uncertain(*args):
                     raise ValueError("Unknown cleanup")
 
-                patch.setattr(agent_runs.task_mcp, "verify_cleanup", uncertain)
+                patch.setattr(mcp_cleanup, "verify_cleanup", uncertain)
                 return validate(document, output, scope, audit)
         return validate(document, output, scope, audit)
 

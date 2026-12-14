@@ -37,7 +37,7 @@ from ergora.graph.wake_evidence import (
     receipt_recovery_proof,
     wake_intent,
 )
-from ergora.runtime import budget_clock, processes
+from ergora.runtime import budget_clock, process_identity
 from ergora.storage.assets import canonical_sha256 as identity
 from ergora.storage.state import State, file_lock
 
@@ -432,7 +432,7 @@ def _exec(home, project, ident, lock_fd, argv):
     owner = agent_sources.packet(folder / 'owner')
     attempt = agent_sources.packet(folder / 'attempt')
     if (agent_sources.sha(request) != saved['request_sha256'] or owner['request_sha256'] != saved['request_sha256']
-            or attempt['request_sha256'] != saved['request_sha256'] or owner['identity'] != processes.identity(os.getppid())):
+            or attempt['request_sha256'] != saved['request_sha256'] or owner['identity'] != process_identity.identity(os.getppid())):
         raise ValueError('Recipient launch requires the exact native request and original supervision process')
     gate = RecipientGate.load(state.root, project, request['submitted']['campaign_recipient'])
     gate.require_turn(state, ident, request['session']['id'], request['context_digest'], saved['role'],

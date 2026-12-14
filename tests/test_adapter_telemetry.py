@@ -10,11 +10,11 @@ from dataclasses import asdict
 import pytest
 from fixtures.review_support import make_restricted_composition_prepared
 
-from ergora.agents import backends, invocation, runs
+from ergora.agents import backends, invocation, run_inspection, run_records, runs
 from ergora.agents.backend_adapters.base import TokenUsage
 from ergora.autopilot import observer_input
 from ergora.evidence import agent_sources
-from ergora.runtime import processes
+from ergora.runtime import process_identity, process_streams, processes
 
 _CODEX = [
     {"type": "turn.started", "model": "served"},
@@ -91,7 +91,7 @@ def test_original_run_rechecks_adapter_claims_before_observer_count(tmp_path, mo
     run = runs.run_input(state, "demo", prepared, mode="text-only")
     assert run["status"] == "succeeded"
     attempt = run["id"]
-    observed = runs.inspect_run(state, "demo", attempt)
+    observed = run_inspection.inspect_run(state, "demo", attempt)
     assert observer_input._attempt_tokens(observed["telemetry"]) == 40
     assert observed["run"]["telemetry"] == run["telemetry"]
     storage = state.root / "runs"
@@ -104,13 +104,13 @@ def test_original_run_rechecks_adapter_claims_before_observer_count(tmp_path, mo
         raw = agent_sources.encode(run["telemetry"])
         run["telemetry_sha256"] = hashlib.sha256(raw).hexdigest()
         receipt.write_bytes(raw)
-        runs._store(state, run)
+        run_records._store(state, run)
     elif damage == "removed-digest":
         del run["telemetry_sha256"]
-        runs._store(state, run)
+        run_records._store(state, run)
     else:
         receipt.unlink()
-    changed = runs.inspect_run(state, "demo", attempt)
+    changed = run_inspection.inspect_run(state, "demo", attempt)
     assert changed["telemetry"]["available"] is False and "telemetry" not in changed["run"]
     with pytest.raises(ValueError, match="telemetry"):
         observer_input._require_intact_telemetry(changed, attempt)
@@ -168,7 +168,7 @@ print("diagnostic", file=sys.stderr, flush=True)
                and start <= e["monotonic_seconds"] <= telemetry["monotonic_seconds"] for e in events)
     child = int((tmp_path / "attempt.protocol" / "child.pid").read_text())
     with suppress(FileNotFoundError):
-        assert processes.observe_process(child)[0] == "Z"
+        assert process_identity.observe_process(child)[0] == "Z"
 
 
 def test_prelaunch_cancel_returns_bound_reason(tmp_path):
@@ -198,7 +198,7 @@ time.sleep(30)
     assert events and result["telemetry"]["termination_reason"] == "policy_failed"
     assert result["status"] == "failed"
     with suppress(FileNotFoundError):
-        assert processes.observe_process(int((cwd / "child.pid").read_text()))[0] == "Z"
+        assert process_identity.observe_process(int((cwd / "child.pid").read_text()))[0] == "Z"
 
 
 def test_counters_reject_invalid_types_and_keep_cache_writes_separate(tmp_path):
@@ -239,7 +239,7 @@ def test_idle_clock_rejects_replayed_and_future_progress(tmp_path, monkeypatch):
     clock = [100.0]
     monkeypatch.setattr(processes.time, "monotonic", lambda: clock[0])
     with (tmp_path / "out").open("wb") as out, (tmp_path / "err").open("wb") as err:
-        idle = processes._InactivityClock(5, out, err)
+        idle = process_streams._InactivityClock(5, out, err)
         clock[0] += 3
         idle.observe_progress(102.5)
         assert idle.remaining() == 4.5
@@ -253,7 +253,7 @@ def test_admitted_missing_executable_has_failed_envelope(tmp_path):
     state, _, prepared = make_restricted_composition_prepared(tmp_path)()
     run = runs.run_input(state, "demo", prepared, mode="text-only", codex_bin=str(tmp_path / "absent"))
     assert run["status"] == "failed"
-    observed = runs.inspect_run(state, "demo", run["id"])
+    observed = run_inspection.inspect_run(state, "demo", run["id"])
     telemetry = observed["telemetry"]
     assert telemetry["attempt_id"] == run["id"] and telemetry["termination_reason"] == "failed"
     assert telemetry["usage"] == asdict(TokenUsage())
@@ -332,7 +332,7 @@ def test_ambiguous_model_cannot_be_resealed_as_an_observation(tmp_path):
     original = agent_sources.encode(receipt)
     (protocol / "telemetry.json").write_bytes(original)
     run = {"binding": binding, "telemetry": receipt, "telemetry_sha256": hashlib.sha256(original).hexdigest()}
-    observed = runs._observe_telemetry(run, tmp_path, attempt)
+    observed = run_inspection._observe_telemetry(run, tmp_path, attempt)
     assert observed and not observed["available"] and "error" in observed
     assert agent_sources.encode(receipt) == original
 
@@ -352,7 +352,7 @@ def test_original_unknown_model_and_invalid_usage_readback(tmp_path, cached):
     original = agent_sources.encode(receipt)
     (protocol / "telemetry.json").write_bytes(original)
     run = {"binding": binding, "telemetry": receipt, "telemetry_sha256": hashlib.sha256(original).hexdigest()}
-    observed = runs._observe_telemetry(run, tmp_path, output.name)
+    observed = run_inspection._observe_telemetry(run, tmp_path, output.name)
     assert observed and observed["observed_model_id"] == "served"
     assert observed["usage"]["cached_input_tokens"] == cached
     assert observer_input._attempt_tokens(observed) == (40 if cached == 7 else None)
@@ -379,7 +379,7 @@ def test_sealed_failed_turn_preserves_usage(tmp_path):
     sealed = agent_sources.encode(receipt)
     (protocol / "telemetry.json").write_bytes(sealed)
     run = {"binding": binding, "telemetry": receipt, "telemetry_sha256": hashlib.sha256(sealed).hexdigest()}
-    observed = runs._observe_telemetry(run, tmp_path, output.name)
+    observed = run_inspection._observe_telemetry(run, tmp_path, output.name)
     assert observed and observed["available"] and observed["total_tokens"] == 40
     assert observed["normalized_tokens"]["normalized_total"] == 40
     assert agent_sources.encode(receipt) == sealed
@@ -410,5 +410,5 @@ def test_antigravity_large_task_transcript_records_reads_and_sealed_usage(tmp_pa
     assert timing["events"]["successful_reads"] == 960 and timing["events"]["failed_reads"] == 1
     assert timing["events"]["usage"]["cached_input_tokens"] == 100 and timing["events"]["total_tokens"] == 30
     assert run["telemetry"]["source_sha256"] == hashlib.sha256(raw).hexdigest()
-    usage = runs._observe_telemetry({**run, "binding": binding}, tmp_path, output.name)
+    usage = run_inspection._observe_telemetry({**run, "binding": binding}, tmp_path, output.name)
     assert usage and observer_input._attempt_tokens(usage) == 130

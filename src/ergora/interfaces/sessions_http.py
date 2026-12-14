@@ -9,6 +9,7 @@ from pydantic import Field
 import ergora.agents.backends as agent_backends
 import ergora.agents.runs as agent_runs
 import ergora.improvement.kernel as kernel
+from ergora.agents import continuations, run_admission, run_inspection, session_dispatch, session_records
 from ergora.interfaces.http_models import Payload
 from ergora.storage.state import State
 
@@ -77,35 +78,35 @@ def build_sessions_router(state: State) -> APIRouter:
 
     @router.get("/api/projects/{project_id}/agent-runs")
     def list_agent_runs(project_id: str):
-        return agent_runs.runs(state, project_id)
+        return run_inspection.runs(state, project_id)
 
     @router.get("/api/projects/{project_id}/agent-sessions")
     def list_agent_sessions(project_id: str, after: Annotated[int, Query(ge=0)] = 0,
                             limit: Annotated[int, Query(ge=1, le=100)] = 20, intent_id: str | None = None):
-        return agent_runs.sessions(state, project_id, after=after, limit=limit, intent_id=intent_id)
+        return session_records.sessions(state, project_id, after=after, limit=limit, intent_id=intent_id)
 
     @router.get("/api/projects/{project_id}/agent-sessions/{session_id}")
     def inspect_agent_session(project_id: str, session_id: str, after: Annotated[int, Query(ge=0)] = 0,
                               limit: Annotated[int, Query(ge=1, le=100)] = 20):
-        return agent_runs.inspect_session(state, project_id, session_id, after=after, limit=limit)
+        return session_records.inspect_session(state, project_id, session_id, after=after, limit=limit)
 
     @router.get("/api/projects/{project_id}/agent-sessions/{session_id}/continuations/{intent_id}")
     def inspect_agent_continuation(project_id: str, session_id: str, intent_id: str, parent_run_id: str):
-        return agent_runs.continuation_receipt(state, project_id, session_id, parent_run_id, intent_id)
+        return continuations.continuation_receipt(state, project_id, session_id, parent_run_id, intent_id)
 
     @router.post("/api/projects/{project_id}/agent-sessions/{session_id}/continue")
     def continue_agent_session(project_id: str, session_id: str, body: AgentContinuePayload):
-        return agent_runs.continue_session(state, project_id, session_id, body.parent_run_id, body.prompt,
+        return session_dispatch.continue_session(state, project_id, session_id, body.parent_run_id, body.prompt,
                                            expected_revision=body.expected_revision, intent_id=body.intent_id, timeout=body.timeout)
 
     @router.post("/api/projects/{project_id}/agent-sessions/{session_id}/stop")
     def stop_agent_session(project_id: str, session_id: str, body: AgentStopPayload):
-        return agent_runs.stop_session(state, project_id, session_id, body.run_id, intent_id=body.intent_id)
+        return session_dispatch.stop_session(state, project_id, session_id, body.run_id, intent_id=body.intent_id)
 
     @router.post("/api/projects/{project_id}/composition-inputs/check")
     def check_composition_input(project_id: str, body: CompositionInputPayload):
         arguments = body.arguments()
-        admission = agent_runs.check_input(state, project_id, **arguments)
+        admission = run_admission.check_input(state, project_id, **arguments)
         return agent_backends.attach_inference_routing(admission, mode=admission["policy"]["mode"], codex_config=arguments["codex_config"])
 
     @router.post("/api/projects/{project_id}/composition-inputs/run")
@@ -123,7 +124,7 @@ def build_sessions_router(state: State) -> APIRouter:
     @router.get("/api/projects/{project_id}/agent-runs/{run_id}/output")
     def agent_output(project_id: str, run_id: str, native_history: bool = False,
                      history_offset: int = 0, history_limit: int = 65536, history_revision: str | None = None):
-        return agent_runs.output(state, project_id, run_id, native_history=native_history,
+        return run_inspection.output(state, project_id, run_id, native_history=native_history,
                                  offset=history_offset, limit=history_limit, revision=history_revision)
 
     return router

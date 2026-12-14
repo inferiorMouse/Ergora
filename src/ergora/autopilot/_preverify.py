@@ -9,7 +9,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from ergora.agents import runs as agent_runs
+from ergora.agents import run_records
 from ergora.autopilot import _completion, _events, _receipts, _store
 from ergora.autopilot._types import ExecContext
 from ergora.autopilot.workspace import identity as ws_identity
@@ -222,7 +222,7 @@ def _leaf_receipt_state_key(ctx: ExecContext, run: dict[str, Any], leaf: dict[st
     ):
         return None
     native_artifacts = (
-        {p.name: _file_generation(p) for p in agent_runs.attempt_artifact_paths(ctx.state, str(agent_run_id))}
+        {p.name: _file_generation(p) for p in run_records.attempt_artifact_paths(ctx.state, str(agent_run_id))}
         if has_id
         else None
     )

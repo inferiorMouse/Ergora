@@ -7,9 +7,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, NamedTuple
 
-import ergora.agents.runs as agent_runs
 import ergora.definitions.workflows as workflow_definitions
-from ergora.agents import graphs
+from ergora.agents import graph_bindings, run_delivery
 from ergora.autopilot import (
     _agent_receipts,
     _completion,
@@ -237,7 +236,7 @@ def _ticket_routing(run, leaf, pins, *, run_dir: Path | None = None):
     binding = pin["binding"]
     model = binding.get("model")
     if (not row or row["mode"] != mode or mode != pin["mode"] or row["tool"] != binding["tool"]
-            or row.get("model") != model or graphs.effective_leaf_model(binding, routing["codex_config"], mode) != model):
+            or row.get("model") != model or graph_bindings.effective_leaf_model(binding, routing["codex_config"], mode) != model):
         raise ValueError(f"Autopilot route differs from the admitted leaf binding: {path}")
     spec = catalog.tool_effort_spec(binding["tool"])
     base = {**routing, "binding_override": binding, "backend": binding["tool"], "model": binding.get("model"),
@@ -306,7 +305,7 @@ def _dispatch_ticket(
             leaf,
             extra_grants=(spilled_upstream, workspace_artifacts),
         )
-        grant = agent_runs.task_mcp_grant_digest(external_artifacts=external, repo_view=repo)
+        grant = run_delivery.task_mcp_grant_digest(external_artifacts=external, repo_view=repo)
     ws_dir: Path | None = None
     ws_identity: dict[str, Any] | None = None
     drop_dir: Path | None = None

@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from fixtures.autopilot_support import mutate_run, native_development_config, workspace_reply
 
-from ergora.agents import mcp, runs
+from ergora.agents import mcp_audit, run_delivery, run_inspection, run_records
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.autopilot import (
     _agent_receipts,
@@ -188,7 +188,7 @@ def external_reads(intervals, *, delivered=True, digest="a" * 64):
             "read": read, "receipt_sha256": canonical_sha256(read),
         }))
     scope = {"external_artifacts": {item["uri"]: {"handle": handle}}}
-    reads = runs._external_read_receipts(scope, "\n".join(events).encode(), frozenset(["b" * 64] if delivered else []))
+    reads = run_delivery._external_read_receipts(scope, "\n".join(events).encode(), frozenset(["b" * 64] if delivered else []))
     return {"external_reads": reads}, [item, {"uri": "workspace/evidence-1/raw.log"}]
 
 
@@ -267,7 +267,7 @@ def test_readonly_retry_preserves_writer_and_is_bounded(tmp_path, repo, error, p
 @pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux process identity from /proc")
 @pytest.mark.parametrize("cleanup", [True, False])
 def test_restart_captures_orphaned_writer_after_verified_exit(tmp_path, repo, cleanup):
-    from ergora.runtime import processes
+    from ergora.runtime import process_identity
 
     state = State(tmp_path / "state")
     projects.create(state, "demo", repo)
@@ -280,14 +280,14 @@ def test_restart_captures_orphaned_writer_after_verified_exit(tmp_path, repo, cl
     assert tickets and tickets[0].round_evidence_dir
     ticket = tickets[0]
     aid = ticket.agent_run_id
-    runs._store(state, {
+    run_records._store(state, {
         "kind": "composition-agent-run", "project": "demo", "id": aid, "status": "running",
         "input_digest": ticket.input_digest, "policy": {"mode": ticket.mode},
     })
     output = state.root / "runs" / aid
     output.mkdir(parents=True)
     with subprocess.Popen(["cat"], stdin=subprocess.PIPE, start_new_session=True) as process:
-        leader = {"leader": processes.identity(process.pid), "pgid": process.pid, "subreaper": True}
+        leader = {"leader": process_identity.identity(process.pid), "pgid": process.pid, "subreaper": True}
         (output / "process-leader.json").write_text(json.dumps(leader))
         head = commit(repo, **{"candidate.py": b"pass\n"})
         (tickets[0].round_evidence_dir / "trial.log").write_text("measured")
@@ -314,7 +314,7 @@ def test_restart_captures_orphaned_writer_after_verified_exit(tmp_path, repo, cl
     node = result["node_states"]["root/develop"]
     assert node["workspace_receipt"]["round_end_head"] == head and node["attempts"] == 1
     assert node["workspace_receipt"]["captured_evidence_files"][0]["path"] == "trial.log"
-    assert runs.inspect_run(state, "demo", aid)["run"]["status"] == "failed"
+    assert run_inspection.inspect_run(state, "demo", aid)["run"]["status"] == "failed"
     assert engine.is_retry_target_eligible(state, result, "root/develop")
     assert node["workspace_receipt"]["change_metrics"]["round"]["prod_added"] == 1
 
@@ -404,7 +404,7 @@ def test_empty_evidence_file_is_sealed_without_omission(tmp_path, repo):
 
 
 def test_one_unread_workspace_byte_is_a_confirmed_coverage_gap():
-    with pytest.raises(mcp.IncompleteResourceCoverageError) as failure:
+    with pytest.raises(mcp_audit.IncompleteResourceCoverageError) as failure:
         _agent_receipts.verify_workspace_artifact_reads(*external_reads([(0, 99)]), role="reviewer", verdict="approve")
     assert failure.value.missing == [dict(uri="workspace/ws-1.md", size=100, covered_bytes=99, missing_bytes=1)]
 

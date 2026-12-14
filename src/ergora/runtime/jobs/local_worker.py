@@ -10,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-from ergora.runtime import processes
+from ergora.runtime import process_identity, processes
 from ergora.runtime.isolation import IsolationPaths, isolation_command
 from ergora.runtime.jobs.contract import JobPreparationStopped, JobSpec
 
@@ -198,7 +198,7 @@ def main() -> None:
 
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
-        publish(root / "owner.json", processes.identity(os.getpid()))
+        publish(root / "owner.json", process_identity.identity(os.getpid()))
     result = processes.run(
         request["command"],
         Path(request["cwd"]),

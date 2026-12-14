@@ -23,7 +23,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from ergora.runtime import budget_clock, processes
+from ergora.runtime import budget_clock, process_identity, processes
 
 FRAME_LIMIT = 65_536
 JOURNAL_LIMIT = 8 * 1_048_576
@@ -225,7 +225,7 @@ def _publish(path, value, *, replace=False, limit=JOURNAL_LIMIT):
 
 
 def _identity():
-    return processes.identity(os.getpid())
+    return process_identity.identity(os.getpid())
 
 
 def _peer(connection):
@@ -233,7 +233,7 @@ def _peer(connection):
         socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')))
     if uid != os.getuid():
         raise ValueError('GPU admission requires the original local user')
-    return processes.identity(pid)
+    return process_identity.identity(pid)
 
 
 def _send(connection, value):
@@ -277,7 +277,7 @@ def _remaining(origin, *, cleanup=False):
 
 
 def _children(identity):
-    if processes.identity(identity['pid']) != identity:
+    if process_identity.identity(identity['pid']) != identity:
         raise ValueError('Original GPU guardian identity changed')
     tasks = Path('/proc', str(identity['pid']), 'task')
     initial = sorted(tasks.iterdir())
@@ -289,7 +289,7 @@ def _children(identity):
         if any(not value.isdecimal() or int(value) < 1 for value in values):
             raise ValueError('Invalid kernel child observation')
         children.update(int(value) for value in values)
-    if sorted(tasks.iterdir()) != initial or processes.identity(identity['pid']) != identity:
+    if sorted(tasks.iterdir()) != initial or process_identity.identity(identity['pid']) != identity:
         raise ValueError('Original GPU guardian changed during child observation')
     return sorted(children)
 
@@ -356,11 +356,12 @@ def _devices(values, universe=None):
         raise ValueError('GPU request is outside the configured device universe')
 
 
+GUARD_SOURCES = (Path(__file__).with_name('gpu_guard.py'), *processes.SUPERVISION_SOURCES)
+
+
 def guard_source_sha256():
     """Bind the installed cooperating guard and the actual shared reaper source."""
-    directory = Path(__file__).parent
-    return _sha([{'name': name, 'raw_sha256': hashlib.sha256(_read(directory / name)).hexdigest()}
-                 for name in ('gpu_guard.py', 'processes.py')])
+    return _sha([{'name': path.name, 'raw_sha256': hashlib.sha256(_read(path)).hexdigest()} for path in GUARD_SOURCES])
 
 
 def runtime_source_sha256():
@@ -855,7 +856,7 @@ class LocalGpuPool:
         # retain authority over the current resource state.
         raw, _ = _read_snapshot(self.directory / 'journal.json')
         journal = _journal(raw, self.session)
-        if processes.identity(journal['current_owner']['pid']) != journal['current_owner']:
+        if process_identity.identity(journal['current_owner']['pid']) != journal['current_owner']:
             raise PoolUnavailable('Original GPU resource owner is unavailable; explicit recovery is required')
         self.current_owner, self.owner_epoch = journal['current_owner'], journal['owner_epoch']
         return journal
@@ -1162,7 +1163,7 @@ class _Session:
         _timestamp(proof['ready_at'])
         _devices(proof['ordered_device_uuids'], self.configuration['device_uuids'])
         if (proof['session_id'] != self.session['session_id'] or proof['request_id'] != request_id
-                or proof['guard_identity'] != peer or processes.identity(peer['pid']) != peer
+                or proof['guard_identity'] != peer or process_identity.identity(peer['pid']) != peer
                 or proof['prepared_subreaper'] is not True
                 or proof['guard_source_sha256'] != guard_source_sha256()):
             raise ValueError('GPU ready proof lacks its original live prepared guard binding')
@@ -1193,7 +1194,7 @@ class _Session:
         guard = self.guards.get(request['request_id'])
         if guard is None or (connection is not None and connection is not guard):
             raise ValueError('Original live GPU guard channel is unavailable')
-        if _peer(guard.socket) != guard.peer or processes.identity(guard.peer['pid']) != guard.peer:
+        if _peer(guard.socket) != guard.peer or process_identity.identity(guard.peer['pid']) != guard.peer:
             raise ValueError('Original live GPU guard peer identity changed')
         proof, binding = _read_proof(self.directory, request['guard_ready_ref'], request['lease_id'], 'ready')
         if (binding != guard.ready_binding or proof != guard.ready
@@ -1236,7 +1237,7 @@ class _Session:
         request = dict(body, request_sha256=request_sha256, enqueue_sequence=self.journal['sequence'] + 1,
                        state='pending', lease_id=lease_id, consume_binding=None, release_ref=None, reason='queued')
         self._bound_guard(request, initial=True)
-        if processes.identity(body['origin']['owner_identity']['pid']) != body['origin']['owner_identity']:
+        if process_identity.identity(body['origin']['owner_identity']['pid']) != body['origin']['owner_identity']:
             raise ValueError('Original execution owner is unavailable')
         if _remaining(body['origin']) <= 0:
             request['state'], request['reason'] = 'expired', 'original_work_deadline'
@@ -1277,7 +1278,7 @@ class _Session:
             try:
                 if _remaining(request['origin']) <= 0:
                     reason = 'original_work_deadline'
-                elif processes.identity(request['origin']['owner_identity']['pid']) != request['origin']['owner_identity']:
+                elif process_identity.identity(request['origin']['owner_identity']['pid']) != request['origin']['owner_identity']:
                     reason = 'original_owner_unavailable'
                 else:
                     self._bound_guard(request)
@@ -1308,7 +1309,7 @@ class _Session:
             try:
                 self._bound_guard(request, initial=True)
                 if (_remaining(request['origin']) <= 0
-                        or processes.identity(request['origin']['owner_identity']['pid']) != request['origin']['owner_identity']):
+                        or process_identity.identity(request['origin']['owner_identity']['pid']) != request['origin']['owner_identity']):
                     continue
             except (ValueError, OSError):
                 continue
@@ -1330,7 +1331,7 @@ class _Session:
             return self._reply(request['state'] if request['state'] != 'granted' else 'unavailable',
                                request=request, reason='resource_consume_vetoed')
         if (_remaining(request['origin']) <= 0
-                or processes.identity(request['origin']['owner_identity']['pid']) != request['origin']['owner_identity']):
+                or process_identity.identity(request['origin']['owner_identity']['pid']) != request['origin']['owner_identity']):
             return self._reply('unavailable', request=request, reason='original_owner_or_work_deadline')
         updated = _decode(_encode(self.journal))
         target = next(item for item in updated['requests'] if item['request_id'] == request['request_id'])

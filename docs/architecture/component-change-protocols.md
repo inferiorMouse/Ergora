@@ -8,9 +8,9 @@ This page is for Agents and maintainers changing the Ergora repository. First re
 
 |What changes|Owners and actual consumers to read first|Section|
 |---|---|---|
-|Which model/CLI a role invokes|`configuration.catalog`, `configuration.bindings`, `agents.backends`; consumers `agents.invocation` / `agents.runs`|[Agents and external sources](#agents-and-external-sources)|
+|Which model/CLI a role invokes|`configuration.catalog`, `configuration.bindings`, `agents.backends`; consumers `agents.run_admission` / `agents.runs` / `agents.invocation`|[Agents and external sources](#agents-and-external-sources)|
 |Issue platforms and original PR/MR associations|`issues.backends`, `issues.identity`; consumers `issues.application`, `issues.writebacks`, `development.review.sources`|[Agents and external sources](#agents-and-external-sources)|
-|Roles, specialties, nested templates, Skills/MCP/context|`definitions.agents`, `definitions.workflows`, `definitions.bundles`, `agents.mcp`|[Definitions and complete resources](#definitions-and-complete-resources)|
+|Roles, specialties, nested templates, Skills/MCP/context|`definitions.agents`, `definitions.workflows`, `definitions.bundles`, `agents.mcp_scope` / `agents.mcp_view` / `agents.mcp_audit`|[Definitions and complete resources](#definitions-and-complete-resources)|
 |Project configuration, persistent formats or migrations|`configuration.projects`, `configuration.registrations`, `configuration.validation`, `storage.state`; corresponding domain consumers|[Configuration and persistent formats](#configuration-and-persistent-formats)|
 |Graph execution, cancellation and recovery|`graph.kernel`, `agents.workflow_tools`, `execution` and `runtime.jobs`|[Execution and evidence](#execution-and-evidence)|
 |Memory, Skills, evaluation, search or retrospectives|`improvement` domain owners, `definitions.skills` and `definitions.workflows`|[Improvement and optional tools](#improvement-and-optional-tools)|

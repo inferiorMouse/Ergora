@@ -14,7 +14,7 @@ import pytest
 from fixtures import autopilot_support as persistence
 from fixtures.autopilot_support import install_reader, trial_review, workspace_reply
 
-from ergora.agents import mcp as task_mcp
+from ergora.agents import mcp_audit, mcp_scope, mcp_view, repo_views
 from ergora.agents.backend_adapters import antigravity as antigravity_adapter
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.autopilot import (
@@ -412,7 +412,7 @@ def test_orthogonal_review_and_review_leaves_projection_inline_and_task_mcp(tmp_
         )
         prepared = workflow_definitions.inspect_input(input_dir, material=True)
         scope_path = run_dir / "inputs" / f"{leaf_run_id}.scope.json"
-        frozen = task_mcp.freeze(
+        frozen = mcp_scope.freeze(
             prepared,
             leaf_run_id,
             scope_path,
@@ -427,7 +427,7 @@ def test_orthogonal_review_and_review_leaves_projection_inline_and_task_mcp(tmp_
         assert '"review_scope": "verified-ci"' in prepared["prompt"]
 
         # Verify ResourceView.list() exposes metrics.txt and repo/model.py, never author_notes.md.
-        view = task_mcp.ResourceView.load(Path(frozen["path"]), frozen["sha256"])
+        view = mcp_view.ResourceView.load(Path(frozen["path"]), frozen["sha256"])
         listed = view.list(max_entries=100)["files"]
         listed_text = json.dumps(listed)
         assert "metrics.txt" in listed_text
@@ -4295,7 +4295,6 @@ def test_git_objects_repo_view_enforces_attachment_exclusions_and_ci_dir_recordi
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Zero-copy mode='git-objects' repo views enforce attachment exclusions and CI-dir probing identically to file copies."""
-    from ergora.agents import mcp as task_mcp
 
     repo = tmp_path / "git-obj-repo"
     repo.mkdir()
@@ -4314,14 +4313,14 @@ def test_git_objects_repo_view_enforces_attachment_exclusions_and_ci_dir_recordi
     full_run_dir = tmp_path / "run-full"
     (full_run_dir / "artifacts").mkdir(parents=True)
     (full_run_dir / "artifacts").chmod(0o700)
-    full_view = task_mcp.materialize_repo_view(repo, commit, full_run_dir / "artifacts" / "repo")
+    full_view = repo_views.materialize_repo_view(repo, commit, full_run_dir / "artifacts" / "repo")
     assert full_view.get("mode") == "git-objects" and "files" not in full_view
     (full_run_dir / "artifacts" / "repo-view.json").write_text(json.dumps(full_view), encoding="utf-8")
 
     clean_run_dir = tmp_path / "run-clean"
     (clean_run_dir / "artifacts").mkdir(parents=True)
     (clean_run_dir / "artifacts").chmod(0o700)
-    clean_view = task_mcp.materialize_repo_view(repo, commit, clean_run_dir / "artifacts" / "repo", paths=["src"])
+    clean_view = repo_views.materialize_repo_view(repo, commit, clean_run_dir / "artifacts" / "repo", paths=["src"])
     assert clean_view.get("mode") == "git-objects" and "files" not in clean_view
     (clean_run_dir / "artifacts" / "repo-view.json").write_text(json.dumps(clean_view), encoding="utf-8")
 
@@ -4370,7 +4369,7 @@ def test_git_objects_repo_view_enforces_attachment_exclusions_and_ci_dir_recordi
     tampered_run_dir = tmp_path / "run-tampered"
     (tampered_run_dir / "artifacts").mkdir(parents=True)
     (tampered_run_dir / "artifacts").chmod(0o700)
-    tampered_view = task_mcp.materialize_repo_view(repo, commit, tampered_run_dir / "artifacts" / "repo", paths=["src"])
+    tampered_view = repo_views.materialize_repo_view(repo, commit, tampered_run_dir / "artifacts" / "repo", paths=["src"])
     tampered_view = {**tampered_view, "inventory_sha256": "0" * 64}
     (tampered_run_dir / "artifacts" / "repo-view.json").write_text(json.dumps(tampered_view), encoding="utf-8")
     tampered_run = {
@@ -4406,7 +4405,6 @@ def test_git_objects_repo_view_enforces_attachment_exclusions_and_ci_dir_recordi
 
 def test_holistic_integration_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Guard non-portable git-object tree rejection, fail-closed inventory parsing, producer unification, and ws ci_dirs."""
-    from ergora.agents import mcp as task_mcp
 
     git_flags = ["-c", "user.email=t@e", "-c", "user.name=T", "-c", "commit.gpgsign=false"]
 
@@ -4425,40 +4423,40 @@ def test_holistic_integration_regressions(tmp_path: Path, monkeypatch: pytest.Mo
     bad_repo = tmp_path / "nonportable-repo"
     bad_commit = _init_commit(bad_repo, {"aux.py": "x = 1\n"})
     with pytest.raises(ValueError, match="portable relative path"):
-        task_mcp.materialize_repo_view(bad_repo, bad_commit, tmp_path / "out-bad")
+        repo_views.materialize_repo_view(bad_repo, bad_commit, tmp_path / "out-bad")
     with pytest.raises(ValueError, match="portable relative path"):
-        task_mcp.materialize_verified_repo_view(bad_repo, bad_commit, tmp_path / "out-bad-verified")
+        repo_views.materialize_repo_view(bad_repo, bad_commit, tmp_path / "out-bad-verified", verify_blobs=True)
 
     # 2. repo_view_inventory_paths fails closed on unsupported mode, malformed files, and tampered git-objects fields.
     with pytest.raises(ValueError, match="Unsupported repository view mode"):
-        task_mcp.repo_view_inventory_paths({"mode": "unknown-mode", "files": {}})
+        repo_views.repo_view_inventory_paths({"mode": "unknown-mode", "files": {}})
     with pytest.raises(ValueError, match="missing or malformed"):
-        task_mcp.repo_view_inventory_paths({"mode": "sealed-files"})
+        repo_views.repo_view_inventory_paths({"mode": "sealed-files"})
     with pytest.raises(ValueError, match="files map is malformed"):
-        task_mcp.repo_view_inventory_paths({"files": {123: {}}})  # type: ignore[dict-item]
+        repo_views.repo_view_inventory_paths({"files": {123: {}}})  # type: ignore[dict-item]
     with pytest.raises(ValueError, match="files list is malformed"):
-        task_mcp.repo_view_inventory_paths({"files": [{"not_path": "a.py"}]})
+        repo_views.repo_view_inventory_paths({"files": [{"not_path": "a.py"}]})
 
     good_repo = tmp_path / "good-repo"
     good_commit = _init_commit(good_repo, {"ci_sub/NOTES.MD": "secret\n", "src/app.py": "ok = True\n"})
     run_dir = tmp_path / "run-route"
     (run_dir / "artifacts").mkdir(parents=True)
     (run_dir / "artifacts").chmod(0o700)
-    good_view = task_mcp.materialize_repo_view(good_repo, good_commit, run_dir / "artifacts" / "repo")
+    good_view = repo_views.materialize_repo_view(good_repo, good_commit, run_dir / "artifacts" / "repo")
     (run_dir / "artifacts" / "repo-view.json").write_text(json.dumps(good_view), encoding="utf-8")
 
     with pytest.raises(ValueError, match="common_dir"):
-        task_mcp.repo_view_inventory_paths({**good_view, "common_dir": 123})
+        repo_views.repo_view_inventory_paths({**good_view, "common_dir": 123})
     with pytest.raises(ValueError, match="paths"):
-        task_mcp.repo_view_inventory_paths({**good_view, "paths": "src/app.py"})
+        repo_views.repo_view_inventory_paths({**good_view, "paths": "src/app.py"})
     with pytest.raises(ValueError, match="overlay"):
-        task_mcp.repo_view_inventory_paths({**good_view, "overlay": None})
+        repo_views.repo_view_inventory_paths({**good_view, "overlay": None})
     with pytest.raises(ValueError, match="overlay differs"):
-        task_mcp.repo_view_inventory_paths({**good_view, "overlay_sha256": "0" * 64})
+        repo_views.repo_view_inventory_paths({**good_view, "overlay_sha256": "0" * 64})
     no_overlay_sha = {k: v for k, v in good_view.items() if k != "overlay_sha256"}
     with pytest.raises(ValueError, match="overlay differs"):
-        task_mcp.repo_view_inventory_paths({**no_overlay_sha, "overlay": {"extra.py": "0" * 40}})
-    verifier = task_mcp._GitAuditVerifier({**good_view, "inventory_sha256": "0" * 64})
+        repo_views.repo_view_inventory_paths({**no_overlay_sha, "overlay": {"extra.py": "0" * 40}})
+    verifier = mcp_audit._GitAuditVerifier({**good_view, "inventory_sha256": "0" * 64})
     try:
         with pytest.raises(ValueError, match="inventory differs"):
             verifier.validate({"tool": "read_resource", "uri": "repo/src/app.py"})
@@ -4566,7 +4564,7 @@ def test_holistic_integration_regressions(tmp_path: Path, monkeypatch: pytest.Mo
 
 def _mock_supported_task_mcp_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
     """Exercise task-mcp/workspace-task-mcp admission deterministically across platforms."""
-    monkeypatch.setattr(task_mcp, "check_available", lambda: None)
+    monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
     monkeypatch.setattr(antigravity_adapter, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(
         antigravity_adapter.landlock,

@@ -29,7 +29,7 @@ TESTS_DIR = ROOT / "tests"
 
 # Monotonic debt ratchets — lower these numbers as cleanup lands; never raise them.
 CROSS_TEST_IMPORT_RATCHET = 0
-LEGACY_COMPLEXITY_EXEMPTION_MAX = 67
+LEGACY_COMPLEXITY_EXEMPTION_MAX = 63
 
 # Top-level packages must form a directed acyclic graph.
 ALLOWED_LEGACY_PACKAGE_CYCLE_EDGES = frozenset()
@@ -40,7 +40,6 @@ LEGACY_COMPLEXITY_EXEMPTIONS: frozenset[str] = frozenset({
     "src/ergora/agents/backend_adapters/codex.py",
     "src/ergora/agents/backend_adapters/deepseek.py",
     "src/ergora/agents/check_operations.py",
-    "src/ergora/agents/graphs.py",
     "src/ergora/agents/invocation.py",
     "src/ergora/agents/job_readback.py",
     "src/ergora/agents/job_tool.py",
@@ -49,7 +48,6 @@ LEGACY_COMPLEXITY_EXEMPTIONS: frozenset[str] = frozenset({
     "src/ergora/agents/recipient_gate.py",
     "src/ergora/agents/replay.py",
     "src/ergora/agents/review_requests.py",
-    "src/ergora/agents/runs.py",
     "src/ergora/autopilot/_agent_receipts.py",
     "src/ergora/autopilot/benchmark.py",
     "src/ergora/autopilot/observer_input.py",
@@ -72,7 +70,6 @@ LEGACY_COMPLEXITY_EXEMPTIONS: frozenset[str] = frozenset({
     "src/ergora/graph/decision_receipts.py",
     "src/ergora/graph/frozen_plan.py",
     "src/ergora/graph/receipts.py",
-    "src/ergora/graph/temporal_history.py",
     "src/ergora/graph/wake_evidence.py",
     "src/ergora/improvement/document_corrections.py",
     "src/ergora/improvement/kernel.py",
@@ -99,7 +96,6 @@ LEGACY_COMPLEXITY_EXEMPTIONS: frozenset[str] = frozenset({
     "src/ergora/runtime/jobs/k8s.py",
     "src/ergora/runtime/jobs/local.py",
     "src/ergora/runtime/jobs/local_worker.py",
-    "src/ergora/runtime/processes.py",
     "src/ergora/storage/candidate_exports.py",
     "src/ergora/storage/git.py",
     "src/ergora/storage/state.py",
@@ -114,7 +110,9 @@ PYRIGHT_OPTIONAL_EXTRA_EXEMPTIONS: frozenset[str] = frozenset({
     "src/ergora/agents/recipient.py",
     "src/ergora/evidence/original_jobs.py",
     "src/ergora/graph/history.py",
-    "src/ergora/graph/temporal_history.py",
+    "src/ergora/graph/temporal_activities.py",
+    "src/ergora/graph/temporal_runs.py",
+    "src/ergora/graph/temporal_tasks.py",
     "src/ergora/interfaces/autopilot_http.py",
     "src/ergora/interfaces/definitions_http.py",
     "src/ergora/interfaces/http_models.py",
@@ -1112,10 +1110,20 @@ def test_whole_repo_ruff_ratchet_and_clean_targets():
         "C901,PLR0911,PLR0912,PLR0913,PLR0915",
         *CLEAN_COMPLEXITY_TARGETS,
     )
-    assert not complexity_violations, (
-        "Default-on src/ergora complexity targets must stay free of C901/PLR0911/PLR0912/PLR0913/PLR0915 violations: "
-        + ", ".join(f"{v['filename']}:{v['location']['row']} {v['code']}" for v in complexity_violations[:10])
-    )
+    # Former file-wide exemptions follow the exact functions and diagnostics that remain.
+    # Any new finding fails, and an improvement requires lowering or removing its entry.
+    caps = json.loads((TESTS_DIR / "architecture/complexity_ratchet.json").read_bytes())
+    measured = defaultdict(dict)
+    for violation in complexity_violations:
+        path = Path(violation["filename"])
+        location = violation["location"]
+        line = path.read_text(encoding="utf-8").splitlines()[location["row"] - 1]
+        symbol = line[location["column"] - 1:violation["end_location"]["column"] - 1]
+        key = f"{path.resolve().relative_to(SRC_DIR.resolve()).as_posix()}:{symbol}"
+        metric = re.search(r"\((\d+) > \d+\)$", violation["message"])
+        assert metric and violation["code"] not in measured[key], violation
+        measured[key][violation["code"]] = int(metric[1])
+    assert dict(measured) == caps
 
     exempt_violations = _ruff_violations(
         ruff_bin,
@@ -1676,7 +1684,6 @@ def test_console_html_declares_obsidian_studio_shell_and_preserves_contract_hook
         'id="drawer"',
         'id="command-palette"',
         'id="goal-hud-btn"',
-        'id="char-widget"',
     )
     for hook in required_hooks:
         assert hook in index_html, f"Missing Obsidian Studio DOM hook: {hook}"

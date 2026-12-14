@@ -25,7 +25,6 @@ from fixtures.review_support import (
 )
 
 import ergora.agents.backends as agent_backends
-import ergora.agents.graphs as graphs
 import ergora.agents.invocation as agents
 import ergora.agents.review_requests as review_requests
 import ergora.agents.runs as agent_runs
@@ -34,7 +33,7 @@ import ergora.definitions.workflows as workflows
 import ergora.development.review.packets as review_packets
 import ergora.evidence.agent_sources as agent_sources
 import ergora.interfaces.cli as cli
-from ergora.agents import workflow_tools
+from ergora.agents import graph_execution, graph_recovery, graphs, run_inspection, workflow_tools
 from ergora.autopilot import _patches, _settlement, _snapshots
 from ergora.runtime import processes
 from ergora.storage.state import State
@@ -329,7 +328,7 @@ def test_review_hotspots_workflow_keeps_the_original_deadline(hotspot_workflow, 
     dispatch.extend(["--allow-tool", "review.hotspots", "--timeout", "2"])
     delayed = tmp_path / "delayed"
     dispatch_clock = [10.0]
-    write_graph_record = graphs.write_atomic_bytes
+    write_graph_record = graph_execution.write_atomic_bytes
 
     def publish_slowly(path, data):
         write_graph_record(path, data)
@@ -340,8 +339,9 @@ def test_review_hotspots_workflow_keeps_the_original_deadline(hotspot_workflow, 
         pytest.fail("The tool must not start with less than one second of graph budget")
 
     with monkeypatch.context() as patch:
-        patch.setattr(graphs, "time", SimpleNamespace(**{**vars(graphs.time), "monotonic": lambda: dispatch_clock[0]}))
-        patch.setattr(graphs, "write_atomic_bytes", publish_slowly)
+        for owner in (graphs, graph_execution, graph_recovery):
+            patch.setattr(owner, "time", SimpleNamespace(**{**vars(graphs.time), "monotonic": lambda: dispatch_clock[0]}))
+        patch.setattr(graph_execution, "write_atomic_bytes", publish_slowly)
         patch.setattr(processes, "run", unexpected_dispatch)
         assert cli.main([*dispatch, "--directory", str(delayed)]) == 1
     delayed_run = json.loads(capsys.readouterr().out)
@@ -366,7 +366,8 @@ def test_review_hotspots_workflow_keeps_the_original_deadline(hotspot_workflow, 
         return {"status": "cancelled" if stop_requested() else "timed_out", "returncode": None}
 
     with monkeypatch.context() as patch:
-        patch.setattr(graphs, "time", SimpleNamespace(**{**vars(graphs.time), "monotonic": lambda: clock[0]}))
+        for owner in (graphs, graph_execution, graph_recovery):
+            patch.setattr(owner, "time", SimpleNamespace(**{**vars(graphs.time), "monotonic": lambda: clock[0]}))
         patch.setattr(hotspot_tool, "write_atomic_bytes", write_with_setup_time)
         patch.setattr(processes, "run", finish_at_deadline)
         assert cli.main([*dispatch, "--directory", str(expired)]) == 1
@@ -527,7 +528,7 @@ def reviewed_source(source, review_manifest, tmp_path, monkeypatch):
     projects.create(state, "demo", repository)
 
     def native(argv, cwd, output, timeout, stdin, env, **kwargs):
-        run = agent_runs.runs(state, "demo")[0]
+        run = run_inspection.runs(state, "demo")[0]
         path = run["input_request"]["instance"]
         response = "Original reply for " + path + ":\n````\nUnicode: \u0085\u2028\u2029\r\n" + "完整审查意见。" * 10000
         if path.count("/") == 1 and path.split("/")[-1] in {"architecture", "correctness", "code-quality", "test-quality"}:
@@ -759,7 +760,7 @@ def test_finding_validation_binds_one_original_reply_to_a_cpu_case(expected, fau
     validation_args = ["workflow", "run-input", "demo", prepared["path"], "--mode", "text-only", "--model", "fixture-selected", "--input-digest"]
     if exercise_r1_controls:
         assert "explicitly selected digest" in call(*validation_args, "0" * 64, exit_code=2)
-        assert len(calls) == 1 and len(agent_runs.runs(state, "demo")) == 1
+        assert len(calls) == 1 and len(run_inspection.runs(state, "demo")) == 1
     admission = call("workflow", "check-input", "demo", prepared["path"], "--mode", "text-only", "--input-digest", prepared["input_digest"])
     assert admission["role"] == "inspector" and admission["policy"]["mode"] == "text-only"
     validation_run = call(*validation_args, prepared["input_digest"])
@@ -782,7 +783,7 @@ def test_finding_validation_binds_one_original_reply_to_a_cpu_case(expected, fau
         ["source-bound-finding-validation", "source-bound-advisory-review"] if exercise_r1_controls else [])
 
     originals = {path: path.read_bytes() for path in (state.root / "runs").rglob("*") if path.is_file()}
-    before_runs = agent_runs.runs(state, "demo")
+    before_runs = run_inspection.runs(state, "demo")
     monkeypatch.setenv("PATH", "")
     monkeypatch.setattr(agent_backends, "for_binding", lambda *a, **k: pytest.fail("Report must not readmit a backend"))
     monkeypatch.setattr(processes, "run", lambda *a, **k: pytest.fail("Report must not invoke"))
@@ -859,7 +860,7 @@ def test_finding_validation_binds_one_original_reply_to_a_cpu_case(expected, fau
         invalid_report("different frozen Agent definition")
         assert prepare_exit == 2 and "different frozen Agent definition" in prepare_error
     if fault is not None:
-        assert agent_runs.runs(state, "demo") == before_runs
+        assert run_inspection.runs(state, "demo") == before_runs
         assert {path: path.read_bytes() for path in originals} == originals
         return
 
@@ -898,7 +899,7 @@ def test_finding_validation_binds_one_original_reply_to_a_cpu_case(expected, fau
         assert cli.main(argv) == 0
         validation_section = capsys.readouterr().out.split("## Finding validation\n", 1)[1]
         assert "    " + quote in validation_section
-    assert agent_runs.runs(state, "demo") == before_runs
+    assert run_inspection.runs(state, "demo") == before_runs
     assert {path: path.read_bytes() for path in originals} == originals
 
 

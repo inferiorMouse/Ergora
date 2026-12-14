@@ -36,7 +36,14 @@ import ergora.issues.writebacks as issue_writebacks
 import ergora.operations.services as services
 import ergora.operations.tools as tools
 from ergora import __version__
-from ergora.agents import check_operations
+from ergora.agents import (
+    check_operations,
+    continuations,
+    run_admission,
+    run_inspection,
+    session_dispatch,
+    session_records,
+)
 from ergora.configuration import role_contracts
 from ergora.configuration import validation as contracts
 from ergora.interfaces.command_completion import CommandCompletionError, resolve_command_argv
@@ -259,7 +266,7 @@ def _register_composition_execution_parsers(operations) -> None:
             operation.add_argument("--timeout", type=int, help="Maximum backend runtime in seconds")
             operation.add_argument("--inactivity-timeout", type=int, help=(
                 "Seconds without backend output "
-                f"(default: {agent_runs.DEFAULT_LEAF_INACTIVITY_TIMEOUT} when neither limit is set)"))
+                f"(default: {run_admission.DEFAULT_LEAF_INACTIVITY_TIMEOUT} when neither limit is set)"))
     graph = operations.add_parser("run", help="Start a frozen workflow")
     graph.add_argument("project")
     graph.add_argument("manifest", type=Path)
@@ -1392,7 +1399,7 @@ def _composition_preview(args):
 
 
 def _composition_check_input(args) -> dict:
-    admission = agent_runs.check_input(
+    admission = run_admission.check_input(
         State(args.home), args.project, args.directory,
         backend=args.backend, model=args.model, effort=args.effort, reason=args.backend_reason, mode=args.mode,
         codex_config=args.codex_config, input_digest=args.input_digest,
@@ -1413,29 +1420,23 @@ def _composition_lock(args) -> dict:
     )
 
 
-def _composition_inspect_graph(args):
-    from ergora.agents.graphs import inspect_graph
-
-    return inspect_graph(State(args.home, read_only=True), args.project, args.directory, args.manifest_digest)
-
-
 def _handle_graph_history(args) -> int:
+    if args.operation == "recover":
+        return _handle_composition_graph(args)
+    state = State(args.home, read_only=True)
     if args.operation in {"receipts", "recheck-notice"}:
-        from ergora.agents.check_operations import candidate_check_status
         from ergora.graph import history
         from ergora.graph.receipts import CampaignFiles
 
-        state = State(args.home, read_only=True)
         if args.operation == "receipts":
             return _emit(history.inspect(state.root, args.project, args.selection, online=args.online))
         return _emit(history.recheck_notice(state, CampaignFiles(state.root, args.project, args.selection),
-                                            args.payload, args.signature, candidate_check_status))
-    if args.operation == "recover":
-        return _handle_composition_graph(args)
+                                            args.payload, args.signature, check_operations.candidate_check_status))
     if args.operation == "inspect":
-        return _emit(_composition_inspect_graph(args))
-    return _emit(agent_runs.inspect_run(State(args.home, read_only=True), args.project, args.id,
-                                        max_result_bytes=args.max_result_bytes))
+        from ergora.agents.graph_inspection import inspect_graph
+
+        return _emit(inspect_graph(state, args.project, args.directory, args.manifest_digest))
+    return _emit(run_inspection.inspect_run(state, args.project, args.id, max_result_bytes=args.max_result_bytes))
 
 
 def _handle_composition(args) -> int:
@@ -1511,27 +1512,19 @@ def _handle_agent_definition(args):
     return operations[args.definition_operation]()
 
 
-def _agent_continue_operation(state: State, args):
-    prompt = _read_cli_text_file(args.prompt, "--prompt")
-    if args.wait_for_slot:
-        return agent_runs.continue_session(
-            state, args.project, args.id, args.parent, prompt,
-            expected_revision=args.revision, intent_id=args.intent, timeout=args.timeout, wait_for_slot=True)
-    return agent_runs.continue_session(
-        state, args.project, args.id, args.parent, prompt,
-        expected_revision=args.revision, intent_id=args.intent, timeout=args.timeout)
-
-
 def _handle_agent(args) -> int:
     state = State(args.home)
     operations = {
-        "sessions": lambda: agent_runs.sessions(state, args.project, after=args.after, limit=args.limit, intent_id=args.intent),
-        "session": lambda: agent_runs.inspect_session(state, args.project, args.id, after=args.after, limit=args.limit),
-        "continuation-receipt": lambda: agent_runs.continuation_receipt(state, args.project, args.id, args.parent, args.intent),
-        "continue": lambda: _agent_continue_operation(state, args),
-        "stop": lambda: agent_runs.stop_session(state, args.project, args.id, args.run, intent_id=args.intent),
-        "runs": lambda: agent_runs.runs(state, args.project),
-        "output": lambda: agent_runs.output(
+        "sessions": lambda: session_records.sessions(state, args.project, after=args.after, limit=args.limit, intent_id=args.intent),
+        "session": lambda: session_records.inspect_session(state, args.project, args.id, after=args.after, limit=args.limit),
+        "continuation-receipt": lambda: continuations.continuation_receipt(state, args.project, args.id, args.parent, args.intent),
+        "continue": lambda: session_dispatch.continue_session(
+            state, args.project, args.id, args.parent, _read_cli_text_file(args.prompt, "--prompt"),
+            expected_revision=args.revision, intent_id=args.intent, timeout=args.timeout,
+            **({"wait_for_slot": args.wait_for_slot} if args.wait_for_slot else {})),
+        "stop": lambda: session_dispatch.stop_session(state, args.project, args.id, args.run, intent_id=args.intent),
+        "runs": lambda: run_inspection.runs(state, args.project),
+        "output": lambda: run_inspection.output(
             state, args.project, args.id, native_history=args.native_history,
             offset=args.history_offset, limit=args.history_limit, revision=args.history_revision),
         "run": lambda: agent_runs.run_agent(

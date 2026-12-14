@@ -2,6 +2,7 @@ import ast
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -13,7 +14,16 @@ import pytest
 
 from ergora.autopilot.workspace import helper as ws_helper
 from ergora.autopilot.workspace import recovery as ws_recovery
-from ergora.runtime import processes
+from ergora.runtime import (
+    detached_spawn,
+    process_identity,
+    process_streams,
+    process_tree,
+    processes,
+    subreaper,
+    subreaper_child,
+    windows_command,
+)
 from ergora.storage.state import file_lock
 
 
@@ -27,11 +37,11 @@ def test_notification_binds_the_original_identity_before_signalling(monkeypatch,
         monkeypatch.delattr(signal, 'pidfd_send_signal', raising=False)
     child = subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(30)'], start_new_session=True)
     try:
-        expected = processes.identity(child.pid)
+        expected = process_identity.identity(child.pid)
         with pytest.raises(ValueError, match='identity changed'):
-            processes.notify_identity({**expected, 'start_ticks': str(int(expected['start_ticks']) + 1)}, signal.SIGTERM)
+            process_identity.notify_identity({**expected, 'start_ticks': str(int(expected['start_ticks']) + 1)}, signal.SIGTERM)
         assert child.poll() is None
-        processes.notify_identity(expected, signal.SIGTERM)
+        process_identity.notify_identity(expected, signal.SIGTERM)
         assert child.wait(timeout=5) == -signal.SIGTERM
     finally:
         if child.poll() is None:
@@ -139,8 +149,9 @@ def test_inactivity_window_tracks_progress_without_renewing_budget(tmp_path, act
 @pytest.mark.parametrize('delay', ['activity-sample', 'child-wait'])
 def test_watchdog_cannot_accept_completion_past_the_absolute_deadline(tmp_path, monkeypatch, delay):
     clock = [10.0]
-    monkeypatch.setattr(processes, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
-    sample = processes._InactivityClock.remaining
+    for owner in (processes, process_streams, process_tree, windows_command):
+        monkeypatch.setattr(owner, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    sample = process_streams._InactivityClock.remaining
     waits = []
 
     def remaining(activity):
@@ -161,7 +172,7 @@ def test_watchdog_cannot_accept_completion_past_the_absolute_deadline(tmp_path, 
                 clock[0] = 11.0
             return self.returncode
 
-    monkeypatch.setattr(processes._InactivityClock, 'remaining', remaining)
+    monkeypatch.setattr(process_streams._InactivityClock, 'remaining', remaining)
     monkeypatch.setattr(processes.subprocess, 'Popen', Process)
     monkeypatch.setattr(processes.os, 'killpg', lambda *args: None)
     result = processes.run(
@@ -175,7 +186,8 @@ def test_watchdog_cannot_accept_completion_past_the_absolute_deadline(tmp_path, 
 @pytest.mark.parametrize('setup_seconds', [.5, 1])
 def test_absolute_deadline_covers_setup_and_post_spawn_wait(tmp_path, monkeypatch, setup_seconds):
     clock = [10.0]
-    monkeypatch.setattr(processes, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    for owner in (processes, process_streams, process_tree, windows_command):
+        monkeypatch.setattr(owner, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
     write = Path.write_text
 
     def write_input(path, *args, **kwargs):
@@ -208,7 +220,7 @@ def test_absolute_deadline_covers_setup_and_post_spawn_wait(tmp_path, monkeypatc
     assert result['returncode'] == (0 if setup_seconds < 1 else None)
     assert waits == ([.25, None] if setup_seconds < 1 else [])
     if setup_seconds < 1:
-        assert killed[0] == (123, processes.signal.SIGTERM) and killed[-1] == (123, processes.signal.SIGKILL)
+        assert killed[0] == (123, signal.SIGTERM) and killed[-1] == (123, signal.SIGKILL)
     else:
         assert killed == []
 
@@ -217,7 +229,8 @@ def test_absolute_deadline_covers_setup_and_post_spawn_wait(tmp_path, monkeypatc
 @pytest.mark.parametrize('cancelled', [False, True])
 def test_posix_deadline_is_checked_after_stop_callback(tmp_path, monkeypatch, cancelled):
     clock = [10.0]
-    monkeypatch.setattr(processes, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    for owner in (processes, process_streams, process_tree, windows_command):
+        monkeypatch.setattr(owner, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
 
     def stop_requested():
         clock[0] = 11.0
@@ -244,7 +257,8 @@ def test_windows_deadline_is_not_renewed_at_the_command_gate(
     setup_seconds, assignment_seconds, completion_seconds = delays
     stop_after_setup = expected == 'cancelled'
     clock = [10.0]
-    monkeypatch.setattr(processes, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    for owner in (processes, process_streams, process_tree, windows_command):
+        monkeypatch.setattr(owner, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
     released, closed = [], []
 
     class Job:
@@ -278,7 +292,7 @@ def test_windows_deadline_is_not_renewed_at_the_command_gate(
     monkeypatch.setattr(processes.subprocess, 'CREATE_NEW_PROCESS_GROUP', 512, raising=False)
     output = tmp_path / 'output'
     output.mkdir()
-    result = processes._run_windows(['fixture'], tmp_path, output, 10, 'input', None, deadline=10.5,
+    result = windows_command._run_windows(['fixture'], tmp_path, output, 10, 'input', None, deadline=clock[0] + .5,
                                     stop_requested=lambda: stop_after_setup, inactivity_timeout=inactivity_timeout)
     assert result['status'] == expected
     assert len(released) == (1 if not stop_after_setup and setup_seconds + assignment_seconds < .5 else 0)
@@ -290,7 +304,8 @@ def test_windows_deadline_is_not_renewed_at_the_command_gate(
 
 def test_windows_stop_during_wait_keeps_cancellation_at_the_deadline(tmp_path, monkeypatch):
     clock = [10.0]
-    monkeypatch.setattr(processes, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    for owner in (processes, process_streams, process_tree, windows_command):
+        monkeypatch.setattr(owner, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
     job = SimpleNamespace(assign=lambda pid: None)
     monkeypatch.setitem(sys.modules, 'ergora.runtime.windows_job', SimpleNamespace(Job=lambda: nullcontext(job)))
 
@@ -304,7 +319,7 @@ def test_windows_stop_during_wait_keeps_cancellation_at_the_deadline(tmp_path, m
     monkeypatch.setattr(processes.subprocess, 'Popen', lambda *args, **kwargs: child)
     output = tmp_path / 'output'
     output.mkdir()
-    result = processes._run_windows(['fixture'], tmp_path, output, 10, '', None, deadline=11.0,
+    result = windows_command._run_windows(['fixture'], tmp_path, output, 10, '', None, deadline=11.0,
                                     stop_requested=lambda: clock[0] == 11.0)
     assert result['status'] == 'cancelled'
 
@@ -313,7 +328,7 @@ def test_windows_stop_during_wait_keeps_cancellation_at_the_deadline(tmp_path, m
     (.1, .1, 10.5, True), (.6, 0, 10.5, False), (0, .6, 10.5, False), (.6, .6, None, True)])
 def test_windows_child_admission_checks_after_complete_input_preparation(read_seconds, encode_seconds, deadline, admitted):
     # Execute the exact entry branch on this host, without claiming native Windows.
-    entry = ast.parse(Path(processes.__file__).read_text(encoding='utf-8')).body[-1]
+    entry = ast.parse(Path(windows_command.__file__).read_text(encoding='utf-8')).body[-1]
     clock, launches = [10.0], []
 
     class Input(str):
@@ -334,7 +349,7 @@ def test_windows_child_admission_checks_after_complete_input_preparation(read_se
                  'json': SimpleNamespace(load=read_request), 'subprocess': SimpleNamespace(run=launch),
                  'time': SimpleNamespace(monotonic=lambda: clock[0])}
     with pytest.raises(SystemExit):
-        exec(compile(ast.Module(body=[entry], type_ignores=[]), processes.__file__, 'exec'), namespace)  # noqa: S102
+        exec(compile(ast.Module(body=[entry], type_ignores=[]), windows_command.__file__, 'exec'), namespace)  # noqa: S102
     assert len(launches) == int(admitted)
     if launches:
         actual_time, argv, payload = launches[0]
@@ -428,7 +443,7 @@ def test_reaped_leader_with_recycled_pid_is_not_signalled(tmp_path, monkeypatch)
             return 0
 
     monkeypatch.setattr(processes.subprocess, 'Popen', Process)
-    monkeypatch.setattr(processes, '_process_stamp', lambda pid: next(stamps))
+    monkeypatch.setattr(process_identity, 'observe_process', lambda pid: ('R', next(stamps)))
     monkeypatch.setattr(processes.os, 'killpg', lambda *args: killed.append(args))
     result = processes.run(['fixture'], tmp_path, tmp_path / 'output', 10, _linux_subreaper=False)
     assert result['status'] == 'succeeded'
@@ -458,9 +473,9 @@ def test_supervised_reap_runs_even_if_stdio_close_raises(tmp_path, monkeypatch):
         def wait(self, timeout=None):
             return 0
 
-    monkeypatch.setattr(processes, '_adopt_children', lambda: None)
+    monkeypatch.setattr(process_tree, 'prepare_supervised', lambda: None)
     monkeypatch.setattr(processes.subprocess, 'Popen', Process)
-    monkeypatch.setattr(processes, '_reap_children', lambda: reaped.append('reaped') or [])
+    monkeypatch.setattr(process_tree, 'reap_children', lambda: reaped.append('reaped') or [])
     result = processes.run(
         ['fixture'], tmp_path, tmp_path / 'output', 10,
         supervised=True, stdio_exchange=lambda proc, out: None,
@@ -486,14 +501,14 @@ def test_file_lock_refuses_symlink_and_honors_timeout(tmp_path):
 
 
 def test_record_cleanup_writes_atomically_and_cleans_pending_temp_on_conflict(tmp_path):
-    processes._record_cleanup(tmp_path, {'status': 'clean', 'reaped': []})
+    processes._write_lifecycle_record(tmp_path, 'process-cleanup.json', {'status': 'clean', 'reaped': []})
     target = tmp_path / 'process-cleanup.json'
     assert json.loads(target.read_text(encoding='utf-8')) == {'status': 'clean', 'reaped': []}
     if os.name != 'nt':
         assert (target.stat().st_mode & 0o777) == 0o600
     assert list(tmp_path.glob('.pending-cleanup-*')) == []
     with pytest.raises(FileExistsError):
-        processes._record_cleanup(tmp_path, {'status': 'duplicate'})
+        processes._write_lifecycle_record(tmp_path, 'process-cleanup.json', {'status': 'duplicate'})
     assert json.loads(target.read_text(encoding='utf-8')) == {'status': 'clean', 'reaped': []}
     assert list(tmp_path.glob('.pending-cleanup-*')) == []
 
@@ -513,7 +528,7 @@ def test_first_sigterm_cannot_interrupt_supervised_cleanup(tmp_path, boundary):
 
 def _pid_alive_same_identity(expected: dict) -> bool:
     try:
-        state, observed = processes.observe_process(expected["pid"])
+        state, observed = process_identity.observe_process(expected["pid"])
     except (FileNotFoundError, ProcessLookupError, ValueError, OSError):
         return False
     return state != "Z" and observed == expected
@@ -522,7 +537,7 @@ def _pid_alive_same_identity(expected: dict) -> bool:
 def _pid_present_same_identity(expected: dict) -> bool:
     """Return True if the exact PID generation still exists in /proc, including zombies."""
     try:
-        _state, observed = processes.observe_process(expected["pid"])
+        _state, observed = process_identity.observe_process(expected["pid"])
     except (FileNotFoundError, ProcessLookupError, ValueError, OSError):
         return False
     return observed == expected
@@ -622,7 +637,7 @@ def test_linux_subreaper_reaps_grandchild_when_parent_is_sigkilled(tmp_path):
         assert pid_file.exists()
         grandchild_id = json.loads(pid_file.read_text(encoding="utf-8"))
         assert _pid_alive_same_identity(grandchild_id)
-        os.kill(parent.pid, processes.signal.SIGKILL)
+        os.kill(parent.pid, signal.SIGKILL)
         parent.wait(timeout=5)
         reap_deadline = time.monotonic() + 5.0
         while _pid_present_same_identity(grandchild_id) and time.monotonic() < reap_deadline:
@@ -705,7 +720,7 @@ def test_linux_subreaper_terminate_and_confirm_leader_reaps_setsid_grandchild(tm
         grandchild_id = json.loads(pid_file.read_text(encoding="utf-8"))
         leader_rec = json.loads(leader_file.read_text(encoding="utf-8"))
         assert _pid_alive_same_identity(grandchild_id)
-        ok, msg = processes.terminate_and_confirm_leader(leader_rec["leader"], pgid=leader_rec["pgid"])
+        ok, msg = process_identity.terminate_and_confirm_leader(leader_rec["leader"], pgid=leader_rec["pgid"])
         assert ok, msg
         assert not _pid_alive_same_identity(grandchild_id)
     finally:
@@ -753,7 +768,7 @@ def test_linux_subreaper_supports_stdio_exchange_pipes(tmp_path):
         f"Path({str(done_marker)!r}).write_text('ack:' + line, encoding='utf-8')\n"
     )
     with (tmp_path / "stderr.txt").open("w", encoding="utf-8") as stderr_file:
-        proc, control_w, cleanup_r, outcome, payload_pid, payload_stamp, payload_start = processes._spawn_linux_subreaper(
+        proc, control_w, cleanup_r, outcome, payload_pid, payload_stamp, payload_start = subreaper.spawn_linux_subreaper_process(
             [sys.executable, "-c", script],
             tmp_path,
             None,
@@ -776,7 +791,7 @@ def test_linux_subreaper_supports_stdio_exchange_pipes(tmp_path):
             assert proc.wait(timeout=10) == 0
             assert done_marker.read_text(encoding="utf-8") == "ack:ping"
         finally:
-            confirmed = processes._stop_linux_subreaper(
+            confirmed = subreaper.stop_linux_subreaper_process(
                 proc, control_w, cleanup_r=cleanup_r, payload_pid=payload_pid, payload_stamp=payload_stamp,
             )
             assert confirmed is True
@@ -822,8 +837,8 @@ def test_linux_subreaper_payload_identity_and_abnormal_wrapper_fallback(tmp_path
 
     # Parent shutdown wait exceeds wrapper reap timeout, direct_child_start records
     # payload PID (while process-leader.json records wrapper PID), and abnormal wrapper death triggers fallback kill.
-    assert processes._SUBREAPER_SHUTDOWN_SECONDS > (
-        processes._GRACEFUL_DESCENDANT_SHUTDOWN_SECONDS + processes._SUBREAPER_REAP_TIMEOUT_SECONDS
+    assert subreaper._SUBREAPER_SHUTDOWN_SECONDS > (
+        process_tree._GRACEFUL_DESCENDANT_SHUTDOWN_SECONDS + subreaper_child._SUBREAPER_REAP_TIMEOUT_SECONDS
     )
     pid_file = tmp_path / "payload.pid"
     out = tmp_path / "out-ident"
@@ -844,7 +859,7 @@ def test_linux_subreaper_payload_identity_and_abnormal_wrapper_fallback(tmp_path
     # Abnormal wrapper death (SIGKILL wrapper directly): _stop_linux_subreaper must detect unconfirmed cleanup
     # and run parent fallback to terminate the stranded payload process group.
     with (tmp_path / "stderr-abn.txt").open("w", encoding="utf-8") as stderr_file:
-        proc, control_w, cleanup_r, outcome, payload_pid, payload_stamp, _ = processes._spawn_linux_subreaper(
+        proc, control_w, cleanup_r, outcome, payload_pid, payload_stamp, _ = subreaper.spawn_linux_subreaper_process(
             [sys.executable, "-c", "import time; time.sleep(30)"],
             tmp_path,
             None,
@@ -857,7 +872,7 @@ def test_linux_subreaper_payload_identity_and_abnormal_wrapper_fallback(tmp_path
         assert outcome == "ok" and payload_pid is not None
         os.kill(proc.pid, signal.SIGKILL)
         proc.wait(timeout=10)
-        confirmed = processes._stop_linux_subreaper(
+        confirmed = subreaper.stop_linux_subreaper_process(
             proc, control_w, cleanup_r=cleanup_r, payload_pid=payload_pid, payload_stamp=payload_stamp,
         )
         assert confirmed is False
@@ -976,8 +991,8 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
         mp.setenv("PYTHONPATH", str(decoy_root))
         mp.setenv("PYTHONHOME", str(decoy_root))
         assert os.environ.get("PYTHONHOME") == str(decoy_root)
-        assert "PYTHONPATH" not in processes._subreaper_wrapper_env()
-        assert "PYTHONHOME" not in processes._subreaper_wrapper_env()
+        assert "PYTHONPATH" not in subreaper._subreaper_wrapper_env()
+        assert "PYTHONHOME" not in subreaper._subreaper_wrapper_env()
         res_iso = processes.run(
             [sys.executable, "-c", "print('isolated-ok')"],
             tmp_path,
@@ -1052,14 +1067,14 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
         )
 
     # Zero exit with missing cleanup acknowledgement (no cancellation) reports status='failed' and unconfirmed cleanup.
-    real_stop = processes._stop_linux_subreaper
+    real_stop = subreaper.stop_linux_subreaper_process
 
     def unconfirmed_stop(proc, control_w, *, cleanup_r=None, payload_pid=None, payload_stamp=None):
         real_stop(proc, control_w, cleanup_r=cleanup_r, payload_pid=payload_pid, payload_stamp=payload_stamp)
         return False
 
     with monkeypatch.context() as mp:
-        mp.setattr(processes, "_stop_linux_subreaper", unconfirmed_stop)
+        mp.setattr(subreaper, 'stop_linux_subreaper_process', unconfirmed_stop)
         res_unconf = processes.run(
             [sys.executable, "-c", "pass"], tmp_path, tmp_path / "out-unconf-zero", 10,
         )
@@ -1092,7 +1107,7 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
         "time.sleep(30)"
     )
     stop_confirmed: list[bool] = []
-    real_stop_cb = processes._stop_linux_subreaper
+    real_stop_cb = subreaper.stop_linux_subreaper_process
 
     def spying_stop(*args, **kwargs):
         res = real_stop_cb(*args, **kwargs)
@@ -1100,7 +1115,7 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
         return res
 
     with monkeypatch.context() as mp:
-        mp.setattr(processes, "_stop_linux_subreaper", spying_stop)
+        mp.setattr(subreaper, 'stop_linux_subreaper_process', spying_stop)
         with pytest.raises(RuntimeError, match="lifecycle exploded"):
             processes.run(
                 [sys.executable, "-c", parent_script],
@@ -1116,7 +1131,7 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
 
     # Expired absolute deadline carried into wrapper aborts before payload Popen (zero payload side effect).
     never_ran_marker = tmp_path / "should_not_run.txt"
-    real_read_startup = processes._read_startup_pipe
+    real_read_startup = subreaper._read_startup_pipe
 
     def wait_for_wrapper_abort(startup_r: int, _deadline: float | None, **kwargs):
         return real_read_startup(startup_r, time.monotonic() + 5.0, **kwargs)
@@ -1125,8 +1140,8 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
         monkeypatch.context() as mp,
         (tmp_path / "stderr-exp-wrap.txt").open("w", encoding="utf-8") as stderr_file,
     ):
-        mp.setattr(processes, "_read_startup_pipe", wait_for_wrapper_abort)
-        proc_exp, cw_exp, cr_exp, outcome_exp, pid_exp, _, _ = processes._spawn_linux_subreaper(
+        mp.setattr(subreaper, "_read_startup_pipe", wait_for_wrapper_abort)
+        proc_exp, cw_exp, cr_exp, outcome_exp, pid_exp, _, _ = subreaper.spawn_linux_subreaper_process(
             [sys.executable, "-c", f"from pathlib import Path; Path({str(never_ran_marker)!r}).write_text('ran')"],
             tmp_path,
             None,
@@ -1139,7 +1154,7 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
         try:
             assert outcome_exp == "timed_out" and pid_exp is None
         finally:
-            confirmed_exp = processes._stop_linux_subreaper(proc_exp, cw_exp, cleanup_r=cr_exp)
+            confirmed_exp = subreaper.stop_linux_subreaper_process(proc_exp, cw_exp, cleanup_r=cr_exp)
             proc_exp.wait(timeout=5)
     assert confirmed_exp is True
     assert not never_ran_marker.exists()
@@ -1168,7 +1183,7 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
     # blocks payload Popen deterministically with confirmed cleanup and zero payload side effect.
     cutoff_marker = tmp_path / "should_not_run_at_cutoff.txt"
     ready_seen = [False]
-    real_parse_frame = processes._parse_startup_frame
+    real_parse_frame = subreaper._parse_startup_frame
 
     def spy_parse_frame(raw: bytes):
         parsed = real_parse_frame(raw)
@@ -1177,7 +1192,7 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
         return parsed
 
     with monkeypatch.context() as mp:
-        mp.setattr(processes, "_parse_startup_frame", spy_parse_frame)
+        mp.setattr(subreaper, "_parse_startup_frame", spy_parse_frame)
         res_cutoff_cancel = processes.run(
             [sys.executable, "-c", f"from pathlib import Path; Path({str(cutoff_marker)!r}).write_text('ran')"],
             tmp_path,
@@ -1191,7 +1206,7 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
     assert not cutoff_marker.exists()
 
     # Relative timeout is shared across startup and execution (not spent twice).
-    real_spawn = processes._spawn_linux_subreaper
+    real_spawn = subreaper.spawn_linux_subreaper_process
 
     def slow_spawn(*args, **kwargs):
         time.sleep(0.35)
@@ -1199,7 +1214,7 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
 
     t0 = time.monotonic()
     with monkeypatch.context() as mp:
-        mp.setattr(processes, "_spawn_linux_subreaper", slow_spawn)
+        mp.setattr(subreaper, 'spawn_linux_subreaper_process', slow_spawn)
         res_budget = processes.run([sys.executable, "-c", "import time; time.sleep(0.5)"], tmp_path, tmp_path / "out-budget", 0.55)
     elapsed = time.monotonic() - t0
     assert res_budget["status"] == "timed_out" and elapsed < 2.0
@@ -1213,7 +1228,7 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
                 return None
             def wait(self, timeout=None):
                 raise subprocess.TimeoutExpired("fake", timeout or 0)
-        assert processes._stop_linux_subreaper(HangingProc(), None, cleanup_r=r_fd) is False  # type: ignore[arg-type]
+        assert subreaper.stop_linux_subreaper_process(HangingProc(), None, cleanup_r=r_fd) is False  # type: ignore[arg-type]
         with pytest.raises(OSError):
             os.fstat(r_fd)
     finally:
@@ -1234,14 +1249,14 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
 
     # Startup handshake honors min(wall_timeout, inactivity_timeout) and reports timeout_reason='inactivity'.
     t_inact = time.monotonic()
-    real_read_pipe = processes._read_startup_pipe
+    real_read_pipe = subreaper._read_startup_pipe
 
     def stalled_startup(fd, dl, **kw):
         assert dl is not None
         return real_read_pipe(fd, min(dl, time.monotonic() + 0.05), **kw)
 
     with monkeypatch.context() as mp:
-        mp.setattr(processes, "_read_startup_pipe", stalled_startup)
+        mp.setattr(subreaper, "_read_startup_pipe", stalled_startup)
         res_inact = processes.run(
             [sys.executable, "-c", "import time; time.sleep(5)"],
             tmp_path,
@@ -1265,7 +1280,7 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
             assert leader_file.exists(), "process-leader.json must be persisted before launch go-ahead"
             leader_doc = json.loads(leader_file.read_text(encoding="utf-8"))
             assert leader_doc.get("subreaper") is True
-            processes.signal_verified_leader_pidfd(leader_doc["leader"], int(signal.SIGKILL))
+            process_identity.signal_verified_leader_pidfd(leader_doc["leader"], int(signal.SIGKILL))
         return written
 
     with monkeypatch.context() as mp:
@@ -1319,23 +1334,23 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
 
     pidfd_target = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     try:
-        target_ident = processes.identity(pidfd_target.pid)
-        assert processes.signal_verified_leader_pidfd(target_ident, int(signal.SIGTERM)) is True
+        target_ident = process_identity.identity(pidfd_target.pid)
+        assert process_identity.signal_verified_leader_pidfd(target_ident, int(signal.SIGTERM)) is True
         pidfd_target.wait(timeout=5.0)
-        assert processes.signal_verified_leader_pidfd(target_ident, int(signal.SIGTERM)) is False
+        assert process_identity.signal_verified_leader_pidfd(target_ident, int(signal.SIGTERM)) is False
     finally:
         if pidfd_target.poll() is None:
             pidfd_target.kill()
             pidfd_target.wait(timeout=5.0)
 
-    real_stop_ws = processes.stop_linux_subreaper_process
+    real_stop_ws = subreaper.stop_linux_subreaper_process
 
     def fake_unconfirmed_ws(proc, cw, *, cleanup_r=None, **kw):
         real_stop_ws(proc, cw, cleanup_r=cleanup_r, **kw)
         return False
 
     with monkeypatch.context() as mp:
-        mp.setattr(processes, "stop_linux_subreaper_process", fake_unconfirmed_ws)
+        mp.setattr(subreaper, "stop_linux_subreaper_process", fake_unconfirmed_ws)
         ok_h, _, _, err_h = ws_helper._run_bounded_repo_helper(
             "import sys; sys.stdout.write('ok')", [], max_out_bytes=128, deadline=None, stop_requested=None,
         )
@@ -1369,7 +1384,7 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
     # Failing identity() reconciliation with record_leader=True vetoes payload launch instead of launching unrecorded.
     nostamp_marker = tmp_path / "nostamp.ran"
     with monkeypatch.context() as mp:
-        mp.setattr(processes, "identity", lambda _pid: (_ for _ in ()).throw(OSError("proc unavailable")))
+        mp.setattr(process_identity, "identity", lambda _pid: (_ for _ in ()).throw(OSError("proc unavailable")))
         with pytest.raises(OSError, match="subreaper wrapper identity"):
             processes.run(
                 [sys.executable, "-c", f"open({str(nostamp_marker)!r}, 'w').write('ran')"],
@@ -1403,10 +1418,10 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
         mp.setattr(os, "kill", lambda pid, sig: kill_calls.append((pid, sig)))
         fake_proc = subprocess.Popen([sys.executable, "-c", "pass"])
         try:
-            processes._signal_wrapper_safe(fake_proc, None, False, int(signal.SIGTERM))
-            processes._signal_wrapper_safe(fake_proc, 999, False, int(signal.SIGTERM))
+            subreaper._signal_wrapper_safe(fake_proc, None, False, int(signal.SIGTERM))
+            subreaper._signal_wrapper_safe(fake_proc, 999, False, int(signal.SIGTERM))
             st_check: dict[str, object] = {"pidfd_verified": True}
-            processes._reconcile_wrapper_stamp(fake_proc, 999, st_check, {"wrapper_stamp": {"pid": -1}})
+            subreaper._reconcile_wrapper_stamp(fake_proc, 999, st_check, {"wrapper_stamp": {"pid": -1}})
             assert st_check["pidfd_verified"] is False
         finally:
             fake_proc.wait(timeout=5.0)
@@ -1423,7 +1438,7 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
             closed_after_interrupt.append(fd)
         real_os_close(fd)
 
-    real_stop_fn = processes._stop_linux_subreaper
+    real_stop_fn = subreaper.stop_linux_subreaper_process
 
     def interrupt_after_stop(proc, cw, **kw):
         if cw is not None:
@@ -1435,7 +1450,7 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
         raise KeyboardInterrupt("simulated cleanup interrupt")
 
     with monkeypatch.context() as mp:
-        mp.setattr(processes, "_stop_linux_subreaper", interrupt_after_stop)
+        mp.setattr(subreaper, 'stop_linux_subreaper_process', interrupt_after_stop)
         mp.setattr(os, "close", track_close)
         with pytest.raises(KeyboardInterrupt, match="simulated cleanup interrupt"):
             processes.run([sys.executable, "-c", "pass"], tmp_path, tmp_path / "int-stop", timeout=10)
@@ -1444,7 +1459,7 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
     # Reconciliation failure (recycled PID / mismatched wrapper_stamp) vetoes launch when record_leader=True.
     mismatch_marker = tmp_path / "mismatch_stamp.ran"
     with monkeypatch.context() as mp:
-        mp.setattr(processes, "identity", lambda _pid: {"pid": -1, "start_ticks": "0", "boot_id": "x"})
+        mp.setattr(process_identity, "identity", lambda _pid: {"pid": -1, "start_ticks": "0", "boot_id": "x"})
         with pytest.raises(OSError, match="Unable to verify subreaper wrapper identity"):
             processes.run(
                 [sys.executable, "-c", f"open({str(mismatch_marker)!r}, 'w').write('ran')"],
@@ -1475,7 +1490,7 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
             encoding="utf-8",
         )
 
-    proc_c, cw_c, cr_c, out_c, _, _, _ = processes._spawn_linux_subreaper(
+    proc_c, cw_c, cr_c, out_c, _, _, _ = subreaper.spawn_linux_subreaper_process(
         [sys.executable, "-c", "import time; time.sleep(10)"],
         tmp_path,
         dict(os.environ),
@@ -1500,8 +1515,8 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
     assert ok_crash is True
 
     # Detached spawn reinitializes cleanly after child reset and cleans up abandoned spawns on timeout.
-    processes._reset_detached_spawner_in_child()
-    p_det, cw_det, cr_det, out_det, _, _, _ = processes.spawn_linux_subreaper_detached(
+    detached_spawn._reset_detached_spawner_in_child()
+    p_det, cw_det, cr_det, out_det, _, _, _ = detached_spawn.spawn_linux_subreaper_detached(
         [sys.executable, "-c", "pass"],
         tmp_path,
         dict(os.environ),
@@ -1512,10 +1527,10 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
         deadline=time.monotonic() + 10.0,
     )
     assert out_det == "ok"
-    assert processes.stop_linux_subreaper_process(p_det, cw_det, cleanup_r=cr_det) is True
+    assert subreaper.stop_linux_subreaper_process(p_det, cw_det, cleanup_r=cr_det) is True
     p_det.wait(timeout=5.0)
     with pytest.raises(TimeoutError, match="detached spawn timed out"):
-        processes.spawn_linux_subreaper_detached(
+        detached_spawn.spawn_linux_subreaper_detached(
             [sys.executable, "-c", "pass"],
             tmp_path,
             dict(os.environ),

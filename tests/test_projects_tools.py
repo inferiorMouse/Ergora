@@ -13,6 +13,7 @@ import ergora.agents.invocation as agents
 import ergora.agents.runs as agent_runs
 import ergora.configuration.projects as projects
 import ergora.operations.tools as tools
+from ergora.agents import run_inspection, run_records
 from ergora.runtime import processes
 from ergora.storage.state import State
 
@@ -73,7 +74,7 @@ def test_agent_uses_configured_argv_and_keeps_failures(state_project):
     output = Path(result["output"]) / "stdout.txt"
     assert str(repo) in output.read_text()
     assert "literal $HOME; no shell" in output.read_text()
-    assert agent_runs.runs(State(state.root), "demo")[0] == result
+    assert run_inspection.runs(State(state.root), "demo")[0] == result
 
 
 def test_agent_timeout_is_recorded_and_missing_executable_is_visible(state_project):
@@ -94,7 +95,7 @@ def test_agent_records_unresolved_executor_fault_on_original_run(state_project, 
     attempts = []
 
     def execute(argv, cwd, output, *args, **kwargs):
-        original, = agent_runs.runs(state, "demo")
+        original, = run_inspection.runs(state, "demo")
         assert original["status"] == "running" and original["id"] == output.name
         attempts.append(original)
         output.mkdir()
@@ -107,18 +108,18 @@ def test_agent_records_unresolved_executor_fault_on_original_run(state_project, 
 
     original, = attempts
     reopened = State(state.root)
-    saved, = agent_runs.runs(reopened, "demo")
+    saved, = run_inspection.runs(reopened, "demo")
     assert saved["status"] == "unknown" and saved["finished"]
     assert all(saved[key] == original[key] for key in ("id", "started", "binding", "prompt_sha256"))
     assert "executor outcome unavailable" in saved["error"]
-    observed = agent_runs.output(reopened, "demo", original["id"])
+    observed = run_inspection.output(reopened, "demo", original["id"])
     assert observed["streams"]["stdout"]["text"] == "original executor evidence"
 
 
 def test_agent_keeps_executor_error_visible_when_final_store_fails(state_project, monkeypatch):
     state, _ = state_project
     projects.bind(state, "demo", "implementer", {"tool": "command", "argv": [sys.executable]}, 1)
-    store = agent_runs._store
+    store = run_records._store
     executor_error = RuntimeError("original executor fault")
 
     def fail_executor(*args, **kwargs):
@@ -130,13 +131,13 @@ def test_agent_keeps_executor_error_visible_when_final_store_fails(state_project
         return store(state, document)
 
     monkeypatch.setattr(processes, "run", fail_executor)
-    monkeypatch.setattr(agent_runs, "_store", fail_final)
+    monkeypatch.setattr(run_records, "_store", fail_final)
     with pytest.raises(RuntimeError, match="original executor fault") as caught:
         agent_runs.run_agent(state, "demo", "implementer", "Keep the original exception")
 
     assert caught.value is executor_error
     assert any("fixture final store is locked" in note for note in caught.value.__notes__)
-    original, = agent_runs.runs(State(state.root), "demo")
+    original, = run_inspection.runs(State(state.root), "demo")
     assert original["status"] == "running" and "finished" not in original
 
 
@@ -182,7 +183,7 @@ def test_sigint_leaves_a_terminal_run(state_project):
         stdout, stderr = process.communicate(timeout=5)
         assert process.returncode == 1, stderr
         assert json.loads(stdout)["status"] == "cancelled"
-        assert agent_runs.runs(state, "demo")[0]["status"] == "cancelled"
+        assert run_inspection.runs(state, "demo")[0]["status"] == "cancelled"
     finally:
         if process.poll() is None:
             process.kill()

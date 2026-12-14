@@ -20,7 +20,7 @@ import pytest
 from fixtures import autopilot_support as persistence
 from fixtures.autopilot_support import install_training_dag, trial_review
 
-from ergora.agents import mcp as task_mcp
+from ergora.agents import mcp_scope
 from ergora.agents.backend_adapters import antigravity as antigravity_adapter
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.autopilot import (
@@ -55,7 +55,7 @@ pytestmark = pytest.mark.usefixtures("supported_headless_preflight")
 
 def _mock_supported_task_mcp_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
     """Exercise task-mcp/workspace-task-mcp admission deterministically across platforms."""
-    monkeypatch.setattr(task_mcp, "check_available", lambda: None)
+    monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
     monkeypatch.setattr(antigravity_adapter, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(
         antigravity_adapter.landlock,

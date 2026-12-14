@@ -18,7 +18,7 @@ from ergora._paths import IMPORT_ROOT
 from ergora.autopilot.workspace import identity as ws_identity
 from ergora.autopilot.workspace import repository as ws_repository
 from ergora.autopilot.workspace import sandbox as ws_sandbox
-from ergora.runtime import processes, windows_job
+from ergora.runtime import subreaper, windows_job
 from ergora.storage.git import drain_bounded, kill_session
 
 _MAX_HELPER_ERR_BYTES = 65536
@@ -299,8 +299,8 @@ class _HelperOwner:
         elif self.control is not None or self.cleanup is not None:
             writer, reader = self.control, self.cleanup
             self.control = self.cleanup = None
-            self.confirmed = processes.stop_linux_subreaper_process(process, writer, cleanup_r=reader)
-            self.code = processes.pop_linux_subreaper_returncode(process)
+            self.confirmed = subreaper.stop_linux_subreaper_process(process, writer, cleanup_r=reader)
+            self.code = subreaper.pop_linux_subreaper_returncode(process)
 
     def close(self, process):
         if sys.platform == "linux" or process.poll() is None:
@@ -333,7 +333,7 @@ def _run_bounded_repo_helper(
     cmd = [sys.executable, "-I", "-S", "-c", _POSIX_ISOLATED_BOOTSTRAP, str(IMPORT_ROOT), snippet, *args]
     owner = _HelperOwner()
     if sys.platform == "linux":
-        process, control_w, cleanup_r, startup_outcome, _, _, _ = processes.spawn_linux_subreaper_process(
+        process, control_w, cleanup_r, startup_outcome, _, _, _ = subreaper.spawn_linux_subreaper_process(
             cmd,
             cwd_path,
             env,

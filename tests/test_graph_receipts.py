@@ -19,6 +19,7 @@ from ergora.graph.wake_evidence import readback_grant as receipt_readback_grant
 from ergora.graph.wake_evidence import readback_id as receipt_readback_id
 from ergora.graph.wake_evidence import receipt_recovery_activity as receipt_receipt_recovery_activity
 from ergora.graph.wake_evidence import receipt_recovery_id as receipt_receipt_recovery_id
+from ergora.runtime import process_identity
 from ergora.storage.assets import canonical_sha256 as receipt_identity
 from ergora.storage.state import State
 
@@ -375,7 +376,7 @@ def test_assignment_launch_refuses_authority_changed_during_executable_preparati
     monkeypatch.setattr(agent_sources, 'record', lambda *args: saved)
     monkeypatch.setattr(agent_sources, 'turn_folder', lambda *args: folder)
     monkeypatch.setattr(agent_sources, 'packet', lambda path, *args: request if path == folder else recorded)
-    monkeypatch.setattr(recipient_gate.processes, 'identity', lambda pid: owner)
+    monkeypatch.setattr(process_identity, 'identity', lambda pid: owner)
     monkeypatch.setattr(recipient_gate.RecipientGate, 'load', lambda *args: gate)
     monkeypatch.setattr(recipient_gate, 'require_check_project', project)
     monkeypatch.setattr(gate, 'leased_payload', prepare_payload)
@@ -448,8 +449,8 @@ def test_campaign_recipient_reports_revocation_only_before_native_reservation(mo
     from contextlib import nullcontext
 
     pytest.importorskip('temporalio')
+    from ergora.agents import continuations, session_dispatch, session_records
     from ergora.agents import recipient as delivery
-    from ergora.agents import runs
     from ergora.agents.recipient_gate import assignment_refusal
     from ergora.graph.receipt_fields import ASSIGNMENT_ATTEMPT, ASSIGNMENT_REFUSAL
     from ergora.storage.assets import canonical_sha256 as identity
@@ -489,13 +490,13 @@ def test_campaign_recipient_reports_revocation_only_before_native_reservation(mo
 
     def refuse(*args, **kwargs):
         if failure == 'revoked':
-            raise runs._SessionAuthorityRevoked('Original role generation changed')
+            raise session_records._SessionAuthorityRevoked('Original role generation changed')
         if failure == 'identity':
             raise ValueError('Original repository identity differs')
         raise OSError('Native continuation read unavailable')
 
-    monkeypatch.setattr(runs, 'continuation_receipt', read_receipt)
-    monkeypatch.setattr(runs, 'continue_session', refuse)
+    monkeypatch.setattr(continuations, 'continuation_receipt', read_receipt)
+    monkeypatch.setattr(session_dispatch, 'continue_session', refuse)
     activity = delivery.CodexRecipient(files, opening, 'start', 'run', read_wake_history=None)
     if status is None:
         error_type = ValueError if failure == 'identity' else OSError
@@ -980,8 +981,8 @@ def test_receipt_recovery_only_accepts_original_receipt_and_reaped_processes(tmp
             raise PermissionError('Original process status could not be read')
         raise FileNotFoundError
 
-    monkeypatch.setattr(readback.processes, 'identity', observe)
-    monkeypatch.setattr(readback.processes, 'observe_process', observe_worker)
+    monkeypatch.setattr(process_identity, 'identity', observe)
+    monkeypatch.setattr(process_identity, 'observe_process', observe_worker)
     recovery = receipt_receipt_recovery_id(grant)
     env = ActivityEnvironment()
     env.info = replace(env.info, workflow_id=opening['workflow_id'], workflow_run_id=run,
@@ -1010,7 +1011,7 @@ def test_fixed_check_guard_refuses_a_saved_screen_notice(tmp_path):
     saved = job_readback.CampaignFiles(state.root, 'demo', 'original')
     saved.ensure_directory()
     saved.write('readback-attempt', {'grant': {'run_id': 'original', 'deadline_at': time.time() + 30},
-                                      'worker': job_readback.processes.identity(os.getppid()),
+                                      'worker': process_identity.identity(os.getppid()),
                                       'activity_id': 'original-read', 'owner_notice': {'reap_record_sha256': 'f' * 64}})
     with pytest.raises(ValueError, match='fixed-check readback cannot use a screen notice'):
         job_readback._guard(state.root, saved.project, saved.campaign)
@@ -1141,7 +1142,7 @@ def test_original_completion_history_checks_ancestry_and_known_cutoff(monkeypatc
     from temporalio.api.history.v1 import HistoryEvent
     from temporalio.converter import DataConverter
 
-    from ergora.graph import temporal_history as campaign_history
+    from ergora.graph import temporal_activities
     from ergora.graph.receipt_fields import readback_activity as record_readback_activity
     from ergora.graph.wake_evidence import readback_grant as record_readback_grant
     from ergora.graph.wake_evidence import readback_id as record_readback_id
@@ -1158,7 +1159,7 @@ def test_original_completion_history_checks_ancestry_and_known_cutoff(monkeypatc
         validated.append(payload)
         return 'b'*64, {'status': 'succeeded'}
 
-    monkeypatch.setattr(campaign_history, 'readback_result', accept)
+    monkeypatch.setattr(temporal_activities, 'readback_result', accept)
 
     async def exercise():
         converter = DataConverter.default
@@ -1188,7 +1189,7 @@ def test_original_completion_history_checks_ancestry_and_known_cutoff(monkeypatc
             events[wrong_types[case]].event_type = EventType.EVENT_TYPE_TIMER_FIRED
         if stamp is not None:
             events[-1].event_time.seconds, events[-1].event_time.nanos = stamp
-        return await campaign_history._readback_history(converter, events, opening, task, grant, activity, [])
+        return await temporal_activities._readback_history(converter, events, opening, task, grant, activity, [])
 
     if error is not None:
         with pytest.raises(ValueError, match=error):
@@ -1225,7 +1226,7 @@ def test_receipt_recovery_history_requires_original_activity_lineage(monkeypatch
     from temporalio.api.history.v1 import HistoryEvent
     from temporalio.converter import DataConverter
 
-    from ergora.graph import temporal_history as campaign_history
+    from ergora.graph import temporal_activities
     from ergora.graph.receipt_fields import FULL_RESULT_RECOVERY_ACTIVITY as record_FULL_RESULT_RECOVERY_ACTIVITY
     from ergora.graph.receipt_fields import RELEASE_RECOVERY_ACTIVITY as record_RELEASE_RECOVERY_ACTIVITY
     from ergora.graph.wake_evidence import readback_id as record_readback_id
@@ -1264,7 +1265,7 @@ def test_receipt_recovery_history_requires_original_activity_lineage(monkeypatch
         validated.append(result)
         return 'd'*64, {'status': 'succeeded'}
 
-    monkeypatch.setattr(campaign_history, 'readback_result', readback_result)
+    monkeypatch.setattr(temporal_activities, 'readback_result', readback_result)
 
     async def exercise():
         converter = DataConverter.default
@@ -1297,7 +1298,7 @@ def test_receipt_recovery_history_requires_original_activity_lineage(monkeypatch
             events[2].activity_task_completed_event_attributes.started_event_id = 18
         if fault == 'completion-before-start':
             events[2].event_id = 20
-        return await campaign_history._readback_followup_history(
+        return await temporal_activities._readback_followup_history(
             converter, old, events, opening, task, grant, original_id, include_terminal=full_result)
 
     if fault is None:

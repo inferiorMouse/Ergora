@@ -25,7 +25,15 @@ The 14 top-level Python packages under `src/ergora/` have the following owners. 
 
 `graph.kernel.RoundPlan` validates the frozen dependency graph, including nested workflow entry and completion. It resolves leaf dependencies, blocked outputs and the scope of a revision. `RoundFrame` binds ports and tracks completed, waiting and active nodes. `run_round` fills available slots in manifest order, checks STOP between submissions and drains both worker pools before returning.
 
-`agents.graphs` verifies standalone reservations and reconstructs original port values during recovery. `autopilot._scheduler` persists attempts, checks operator gates and owns workspace locks. Both supply reservation, dispatch, settlement and control callbacks. The coordinator has no dependency on either caller.
+For standalone workflows, `agents.graphs` owns launch and recovery. `graph_bindings` applies the selected policy and `graph_inputs` reconstructs leaf inputs. `graph_execution` reserves and settles nodes. `graph_routes` persists operator decisions and `graph_verification` enforces fixed-check deadlines. Offline inspection uses `graph_inspection`, `graph_recovery` and `graph_followup` to verify original records. Autopilot supplies its own callbacks to the same coordinator.
+
+## Agent calls and owned processes
+
+- `agents.run_admission` checks the role and input. `runs` invokes the backend. `run_records` publishes attempt artifacts and `run_inspection` reads them. `session_dispatch` reserves each turn before `session_worker` starts. `session_records` and `continuations` check recorded authority and parentage.
+- `agents.mcp_scope` freezes the read grant. The stdio server in `mcp` opens `mcp_view.ResourceView`. Its resource, paging and search modules enforce byte limits. `mcp_audit` verifies delivered ranges and `run_delivery` binds them to the original attempt and wall budget.
+- `agents.repo_views` publishes descriptors. `git_object_store` reads trees through a persistent worker and `git_proxy` authenticates socket clients. Git configuration and object probes share `evidence.git_commands` for owned child cleanup, with the offline command and stream limits from `storage.git`.
+- `runtime.processes` owns command lifetimes. `process_identity` checks process generations, `process_tree` reaps descendants and `process_streams` bounds output observation. Linux uses `subreaper` and `subreaper_child` for the launch handshake and cleanup receipt. `detached_spawn` keeps the spawning thread alive. `windows_command` assigns the child to its Job before releasing input.
+- The optional online receipt reader in `graph.history` loads `temporal_runs`, `temporal_tasks` and `temporal_activities` for the original service. Offline inspection and local execution do not load this SDK.
 
 ## Autopilot dispatch and evidence
 

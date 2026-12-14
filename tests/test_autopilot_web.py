@@ -199,10 +199,10 @@ def test_invalid_yaml_boolean_is_a_profile_validation_error(autopilot_console):
 
 
 def test_http_omitted_mode_uses_capability_default(autopilot_console, monkeypatch):
-    from ergora.agents import mcp
+    from ergora.agents import mcp_scope
 
     client, _, _ = autopilot_console
-    monkeypatch.setattr(mcp, "check_available", lambda: None)
+    monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
     cfg = {"project": "demo", "workflow": "evidence-report", "goal": "Inspect",
            "routing": {"node_overrides": {"root/author": {
                "backend": "codex", "model": "gpt-6.3-astra", "effort": "high"}}}}

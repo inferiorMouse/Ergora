@@ -94,7 +94,17 @@ def test_control_plane_import_graph_is_acyclic(local_dependencies):
         "ergora.storage.assets", "ergora.storage.candidate_exports", "ergora.issues.identity",
     }),
     ("ergora.runtime.windows_job", set()),
-    ("ergora.runtime.processes", {"ergora.runtime.windows_job"}),
+    ("ergora.runtime.process_identity", set()),
+    ("ergora.runtime.process_streams", set()),
+    ("ergora.runtime.process_tree", {"ergora.runtime", "ergora.runtime.process_identity"}),
+    ("ergora.runtime.subreaper", {"ergora.runtime", "ergora.runtime.process_identity"}),
+    ("ergora.runtime.subreaper_child", {"ergora.runtime", "ergora.runtime.process_identity", "ergora.runtime.process_tree"}),
+    ("ergora.runtime.detached_spawn", {"ergora.runtime", "ergora.runtime.subreaper"}),
+    ("ergora.runtime.windows_command", {"ergora.runtime", "ergora.runtime.process_streams", "ergora.runtime.windows_job"}),
+    ("ergora.runtime.processes", {
+        "ergora.runtime", "ergora.runtime.process_identity", "ergora.runtime.process_streams", "ergora.runtime.process_tree",
+        "ergora.runtime.subreaper", "ergora.runtime.windows_command",
+    }),
     ("ergora.configuration.verification", {"ergora.storage.assets"}),
     ("ergora.execution.verification", {
         "ergora.configuration.verification", "ergora.storage.assets", "ergora.storage.git",
@@ -473,7 +483,7 @@ def _preset_control(tree: ast.Module, literals: set[str]) -> set[int]:
             if isinstance(item, ast.Constant) and item.value in literals}
 
 
-# Source glob, retired syntax and any explicitly allowed native provider filenames.
+# Module names cover both definitions and imports. Source patterns also cover embedded commands.
 _TOMBSTONES = (
     ("autopilot/**/*.py", r"\b(?:_render_projected_upstream_lines|_extract_embedded_receipt_from_head|"
                           r"verify_and_extract_embedded_receipt|_resume_missing_capture_sidecar|_finish_git_process)\b"),
@@ -487,6 +497,10 @@ _TOMBSTONES = (
                 r"_round_projection|_round_concurrency|_branch_blocks|_unavailable_root_outputs|"
                 r"_first_failed_or_cancelled_remaining_leaf|_select_primary_failure|_finalize_window_failure_locked|"
                 r"_pause_first_after_checkpoint_locked|_finish_reconciled_entries|revision_leaves|is_optimization_loop|_preset_budget_kind)\b)"),
+    ("modules", {
+        "agents.a2a_client", "agents.a2a_codex_peer", "autopilot._workspace", "graph.durable_temporal",
+        "graph.temporal_history", "interfaces.animation_importer", "interfaces.animations",
+    }),
     ("**/*.py", r"\b(?:_is_legacy_serial_run|_allow_historical_omitted_provenance|_historical_review_report_rows|"
                 r"_scan_sealed_workspace_artifact|RENDER_POLICY_V1|RENDER_POLICY_V3|historical_usage)\b"),
 )
@@ -500,14 +514,18 @@ def test_production_boundaries():
         "root/benchmark",
     }
     caps = json.loads(Path(__file__).with_name("architecture").joinpath("sloc_ratchet.json").read_bytes())
-    sizes, writers = {}, set()
+    sizes, writers, modules = {}, set(), set()
     today = date.today()
     for path in sorted(root.rglob("*.py")):
         rel = path.relative_to(root)
         source = path.read_text(encoding="utf-8")
         tree = ast.parse(source)
         module = "ergora." + ".".join(rel.with_suffix("").parts)
-        private = _private_imports(module, _import_names(tree, module.rpartition(".")[0]))
+        names = _import_names(tree, module.rpartition(".")[0])
+        modules.update({module, *names})
+        modules.update(node.value for node in ast.walk(tree) if isinstance(node, ast.Constant)
+                       and isinstance(node.value, str) and node.value.startswith("ergora."))
+        private = _private_imports(module, names)
         assert not private, (module, private)
         sizes[rel.as_posix()] = _sloc(source)
         expired = _sunsets(source, today)
@@ -521,6 +539,12 @@ def test_production_boundaries():
     errors = _ratchet_errors(sizes, caps)
     assert not errors, {name: (sizes.get(name), caps.get(name, 600)) for name in errors}
     for glob, pattern, *exceptions in _TOMBSTONES:
+        if isinstance(pattern, set):
+            assert glob == "modules"
+            for retired in pattern:
+                name = "ergora." + retired
+                assert not any(item == name or item.startswith(name + ".") for item in modules), name
+            continue
         allowed = exceptions[0] if exceptions else {}
         for path in root.glob(glob):
             if not path.is_file() or "__pycache__" in path.parts:

@@ -22,6 +22,7 @@ import ergora.configuration.routing as model_routing
 import ergora.definitions.workflows as workflows
 import ergora.interfaces.cli as cli
 import ergora.operations.tools as tools
+from ergora.agents import graph_inspection, mcp_scope, run_admission, run_inspection
 from ergora.agents.backend_adapters.base import Invocation
 from ergora.autopilot import _routing
 from ergora.definitions import agents as agent_definitions
@@ -550,7 +551,7 @@ def test_independent_leaf_cli_capability_default_and_frozen_scope(tmp_path, monk
 
     state, _, source = make_restricted_composition_prepared(tmp_path)()
     command = ["--home", str(state.root), "workflow", "check-input", "demo", str(source)]
-    monkeypatch.setattr(agent_runs.task_mcp, "check_available", lambda: None)
+    monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
     assert cli.main(command) == 0
     admitted = json.loads(capsys.readouterr().out)
     assert admitted["policy"]["mode"] == "task-mcp"
@@ -560,16 +561,16 @@ def test_independent_leaf_cli_capability_default_and_frozen_scope(tmp_path, monk
     def unavailable():
         raise ValueError("optional dependency missing")
 
-    monkeypatch.setattr(agent_runs.task_mcp, "check_available", unavailable)
-    fallback = agent_runs.check_input(state, "demo", source)
+    monkeypatch.setattr(mcp_scope, "check_available", unavailable)
+    fallback = run_admission.check_input(state, "demo", source)
     assert fallback["policy"]["mode"] == "text-only"
     assert "optional dependency missing" in fallback["diagnostics"][0]["message"]
     with pytest.raises(ValueError, match="optional dependency missing"):
-        agent_runs.check_input(state, "demo", source, mode="task-mcp")
+        run_admission.check_input(state, "demo", source, mode="task-mcp")
     with pytest.raises(ValueError, match="optional dependency missing"):
-        agent_runs.check_input(state, "demo", source, external_artifacts={"evidence": {}})
+        run_admission.check_input(state, "demo", source, external_artifacts={"evidence": {}})
     with pytest.raises(ValueError, match="Frozen resources require task-mcp"):
-        agent_runs.check_input(state, "demo", source, mode="text-only", external_artifacts={"evidence": {}})
+        run_admission.check_input(state, "demo", source, mode="text-only", external_artifacts={"evidence": {}})
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity headless invocation requires Linux")
@@ -591,12 +592,12 @@ def test_composition_input_project_bindings_and_provider_switch_audit(tmp_path, 
 
     # Without --allow-provider-switch, Codex floor still blocks
     with pytest.raises(ValueError, match="requires explicit Codex model"):
-        agent_runs.check_input(state, "demo", source, use_project_bindings=True)
+        run_admission.check_input(state, "demo", source, use_project_bindings=True)
     # With --allow-provider-switch but missing reason, fails closed
     with pytest.raises(ValueError, match="explicit non-empty backend reason"):
-        agent_runs.check_input(state, "demo", source, use_project_bindings=True, allow_provider_switch=True)
+        run_admission.check_input(state, "demo", source, use_project_bindings=True, allow_provider_switch=True)
 
-    admitted = agent_runs.check_input(
+    admitted = run_admission.check_input(
         state,
         "demo",
         source,
@@ -636,14 +637,14 @@ def test_composition_input_project_bindings_and_provider_switch_audit(tmp_path, 
     assert run["status"] == "succeeded"
     assert run["provider_switch_authorized"] is True
     assert seen_argv[0][0] == "agy" and "--disable-slash-commands" in seen_argv[0]
-    observed = agent_runs.inspect_run(state, "demo", run["id"])
+    observed = run_inspection.inspect_run(state, "demo", run["id"])
     assert observed["input"]["available"] is True and observed["result"]["available"] is True
 
     # Tampering binding effort below floor still fails offline inspection
     run["binding"] = {"tool": "antigravity-cli", "model": "gemini-2.5-pro", "effort": "low"}
     with state.connect() as db:
         db.execute("UPDATE agent_runs SET document=? WHERE id=?", (json.dumps(run), run["id"]))
-    tampered = agent_runs.inspect_run(state, "demo", run["id"])
+    tampered = run_inspection.inspect_run(state, "demo", run["id"])
     assert tampered["input"]["available"] is False and "at least high" in tampered["input"]["error"]
 
     # Multi-backend leaf (antigravity-cli minimum): unauthorized switch rejected; explicit switch enforces mapped floor
@@ -653,29 +654,29 @@ def test_composition_input_project_bindings_and_provider_switch_audit(tmp_path, 
     agy_requested = {"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh"}
     agy_state, _, agy_source = agy_factory(binding=agy_requested, minimum=agy_requested)
     with pytest.raises(ValueError, match="requires explicit antigravity-cli model gemini-4-neon-xhigh"):
-        agent_runs.check_input(agy_state, "demo", agy_source, backend="codex", model="gpt-6.2-sol", effort="max")
+        run_admission.check_input(agy_state, "demo", agy_source, backend="codex", model="gpt-6.2-sol", effort="max")
     with pytest.raises(ValueError, match="explicit non-empty backend reason"):
-        agent_runs.check_input(
+        run_admission.check_input(
             agy_state, "demo", agy_source, backend="codex", model="gpt-6.2-sol", effort="max",
             allow_provider_switch=True,
         )
     with pytest.raises(ValueError, match="requires reasoning_effort at least xhigh"):
-        agent_runs.check_input(
+        run_admission.check_input(
             agy_state, "demo", agy_source, backend="codex", model="gpt-6.2-sol", effort="high",
             allow_provider_switch=True, reason="Too low on codex",
         )
     with pytest.raises(ValueError, match="requires effort at least xhigh"):
-        agent_runs.check_input(
+        run_admission.check_input(
             agy_state, "demo", agy_source, backend="claude-code", model="claude-opus-4-6", effort="ultracode",
             allow_provider_switch=True, reason="ultracode is non-linear workflow mode",
         )
-    switched_codex = agent_runs.check_input(
+    switched_codex = run_admission.check_input(
         agy_state, "demo", agy_source, backend="codex", model="gpt-6.2-sol", effort="xhigh",
         allow_provider_switch=True, reason="Authorized switch to codex at xhigh",
     )
     assert switched_codex["binding"] == {"tool": "codex", "model": "gpt-6.2-sol", "reasoning_effort": "xhigh"}
     assert switched_codex["provider_switch_authorized"] is True
-    switched_claude = agent_runs.check_input(
+    switched_claude = run_admission.check_input(
         agy_state, "demo", agy_source, backend="claude-code", model="claude-opus-4-6", effort="max",
         allow_provider_switch=True, reason="Authorized switch to claude-code at max",
     )
@@ -770,7 +771,7 @@ def test_standalone_graph_supports_leaf_overrides(tmp_path, monkeypatch, preset)
     assert receipt["leaf_bindings"][gemini_leaf]["binding"]["tool"] == "antigravity-cli"
     programs = {prog for prog, _ in dispatched}
     assert programs == {"agy", "claude"}
-    inspected = graphs.inspect_graph(state, "demo", tmp_path / "graph-run", manifest["digest"])
+    inspected = graph_inspection.inspect_graph(state, "demo", tmp_path / "graph-run", manifest["digest"])
     assert inspected["graph_receipt"]["status"] == "succeeded"
 
     # TA-B3: invalid override container & unknown tool raise ValueError cleanly (never KeyError)
@@ -1252,7 +1253,7 @@ def test_gemini_fixed_tier_conflict_overrides_fail_before_dispatch(tmp_path, mon
         {"reviewer": {"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh"}},
         expected_revision=1,
     )
-    admitted_default = agent_runs.check_input(
+    admitted_default = run_admission.check_input(
         free_state, "demo", free_source, use_project_bindings=True
     )
     assert admitted_default["binding"] == {
@@ -1260,7 +1261,7 @@ def test_gemini_fixed_tier_conflict_overrides_fail_before_dispatch(tmp_path, mon
         "model": "gemini-4-neon-xhigh",
         "effort": "xhigh",
     }
-    admitted_matching = agent_runs.check_input(
+    admitted_matching = run_admission.check_input(
         free_state,
         "demo",
         free_source,
@@ -1273,7 +1274,7 @@ def test_gemini_fixed_tier_conflict_overrides_fail_before_dispatch(tmp_path, mon
         "model": "gemini-4-neon-high",
         "effort": "high",
     }
-    admitted_custom = agent_runs.check_input(
+    admitted_custom = run_admission.check_input(
         free_state,
         "demo",
         free_source,
@@ -1286,7 +1287,7 @@ def test_gemini_fixed_tier_conflict_overrides_fail_before_dispatch(tmp_path, mon
         "model": "custom-gemini-pro",
         "effort": "max",
     }
-    admitted_flexible = agent_runs.check_input(
+    admitted_flexible = run_admission.check_input(
         free_state,
         "demo",
         free_source,
@@ -1308,7 +1309,7 @@ def test_gemini_fixed_tier_conflict_overrides_fail_before_dispatch(tmp_path, mon
         (None, "max", r"gemini-4-neon-xhigh.*conflicts with --effort=max"),
     ):
         with pytest.raises(ValueError, match=expected_match):
-            agent_runs.check_input(
+            run_admission.check_input(
                 free_state,
                 "demo",
                 free_source,
@@ -1359,7 +1360,7 @@ def test_gemini_fixed_tier_conflict_overrides_fail_before_dispatch(tmp_path, mon
     assert reviewer_row["validation"]["valid"] is False
     assert "conflicts with --effort=xhigh" in reviewer_row["validation"]["error"]
     with pytest.raises(ValueError, match=r"gemini-4-neon-high.*conflicts with --effort=xhigh"):
-        agent_runs.check_input(free_state, "demo", free_source, use_project_bindings=True)
+        run_admission.check_input(free_state, "demo", free_source, use_project_bindings=True)
     with pytest.raises(ValueError, match=r"gemini-4-neon-high.*conflicts with --effort=xhigh"):
         agent_backends.for_binding(legacy_conflict).check_invocation()
 
@@ -1621,12 +1622,12 @@ def test_prepared_leaf_minimum_reports_binding_effort_and_leaf_context(tmp_path)
         ValueError,
         match=r"root/review.*role=reviewer.*got 'high' on codex:gpt-6.2-sol.*reasoning_effort at least max",
     ):
-        agent_runs.check_input(state, "demo", prepared, effort="high")
+        run_admission.check_input(state, "demo", prepared, effort="high")
     with pytest.raises(
         ValueError,
         match=r"got codex:gpt-6.1-sol.*requires explicit Codex model gpt-6.2-sol.*reasoning_effort at least max",
     ):
-        agent_runs.check_input(state, "demo", prepared, model="gpt-6.1-sol")
+        run_admission.check_input(state, "demo", prepared, model="gpt-6.1-sol")
 
 
 def test_fixed_effort_antigravity_model_infers_tier_when_effort_omitted():

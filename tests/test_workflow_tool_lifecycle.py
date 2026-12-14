@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 from fixtures.review_support import make_packet_source, make_restricted_composition_prepared
 
-from ergora.agents import graphs
+from ergora.agents import graph_execution
 from ergora.configuration import projects
 from ergora.definitions import workflows
 from ergora.development.review import packets
@@ -138,7 +138,7 @@ def _commands(state, tmp_path, tool, directory):
 
 
 def _interrupt_graph_save(monkeypatch, directory, phase, tool):
-    original_save = graphs._GraphRun.save
+    original_save = graph_execution._GraphRun.save
 
     def save(run):
         attempts = run.receipt.get("tool_runs", [])
@@ -159,7 +159,7 @@ def _interrupt_graph_save(monkeypatch, directory, phase, tool):
             if phase == "graph-attempt":
                 raise InterruptedGraph
 
-    monkeypatch.setattr(graphs._GraphRun, "save", save)
+    monkeypatch.setattr(graph_execution._GraphRun, "save", save)
 
 
 @pytest.mark.parametrize("lifecycle", [

@@ -182,12 +182,12 @@ def _write_exclusive_meta_fd(repo_fd: int, meta_name: str, data: bytes) -> None:
 
 
 def _verify_meta_view(raw: bytes, commit: str, expected_root: str) -> str:
-    from ergora.agents import mcp
+    from ergora.agents import repo_views
 
     view = parse_json(raw.decode("utf-8"), "Workspace repository view", finite=True, bounded=True)
     if not isinstance(view, dict) or view.get("commit") != commit or view.get("root") != expected_root:
         raise ValueError("Workspace repository view metadata mismatch")
-    mcp.verify_repo_materialization(view, check_git=view.get("mode") == "git-objects")
+    repo_views.verify_repo_materialization(view, check_git=view.get("mode") == "git-objects")
     return canonical_sha256(view)
 
 
@@ -264,9 +264,9 @@ def _rm_entry_nonposix(target: Path) -> None:
 
 
 def _snapshot_metadata(workspace: Path, commit: str, dest: Path, parent_fd: int | None = None) -> tuple[bytes, str]:
-    from ergora.agents import mcp
+    from ergora.agents import repo_views
 
-    view = mcp.materialize_verified_repo_view(workspace, commit, dest, parent_fd=parent_fd)
+    view = repo_views.materialize_repo_view(workspace, commit, dest, parent_fd=parent_fd, verify_blobs=True)
     if not isinstance(view, dict) or view.get("commit") != commit or view.get("root") != str(dest):
         raise ValueError("Workspace repository snapshot metadata mismatch")
     raw = canonical_json_bytes(view)

@@ -9,7 +9,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from ergora.agents import job_tool, mcp, runs
+from ergora.agents import job_tool, mcp_audit, mcp_resources, mcp_scope, run_delivery, run_inspection
 from ergora.autopilot import (
     _admission,
     _agent_receipts,
@@ -31,7 +31,7 @@ from ergora.autopilot import (
 )
 from ergora.autopilot.workspace import identity as ws_identity
 from ergora.definitions import workflows
-from ergora.evidence import agent_sources
+from ergora.evidence import agent_sources, mcp_cleanup
 from ergora.graph import kernel
 from ergora.improvement import lessons, memory
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256, decode_record, read_regular_bytes
@@ -127,7 +127,7 @@ def _resource_inventory(prepared, leaf):
         # inspect_input has already verified each handle against the frozen leaf and its bytes.
         return {uri: {k: row[k] for k in ("size", "sha256", "sources")} for uri, row in shared["files"].items()}
     assets = Path(prepared["path"]) / "assets"
-    projected = mcp.scope_resources(assets, leaf, prepared["request"])
+    projected = mcp_scope.scope_resources(assets, leaf, prepared["request"])
     inventory = {}
     for uri, item in projected.items():
         raw = read_regular_bytes(item["bundle"] / item["name"], max_bytes=_MAX_BYTES, reject_symlink_ancestors=True)
@@ -141,7 +141,7 @@ def _resources(state, observed, leaf, attempt, mode, *, receipt=None):
     prepared = observed["input"]
     inventory = _resource_inventory(prepared, leaf)
     if mode == "text-only":
-        if any(not mcp.is_inlined_in_prompt(uri, r) for uri, r in inventory.items()):
+        if any(not mcp_resources.is_inlined_in_prompt(uri, r) for uri, r in inventory.items()):
             raise ValueError("Text-only receipt lacks complete attachment delivery")
     elif mode in ("task-mcp", "workspace-task-mcp"):
         _verify_restricted_mcp(state, observed, leaf["path"], attempt, receipt)
@@ -157,7 +157,7 @@ def _verify_restricted_mcp(state, observed, path, attempt, receipt):
     original, prepared = observed["run"], observed["input"]
     envelope = prepared.get("leaf_envelope") or {}
     grant = original.get("scope_grant_sha256") if receipt is None else None
-    runs.verify_task_mcp_receipt(state, original["project"], attempt, input_digest=prepared["digest"],
+    run_delivery.verify_task_mcp_receipt(state, original["project"], attempt, input_digest=prepared["digest"],
         instance=path, parent_run_id=envelope.get("parent_run_id"),
         dispatch_round=envelope.get("dispatch_round"), grant_sha256=grant)
 
@@ -166,12 +166,12 @@ def _tool_bytes(state, observed, attempt):
     native = (observed["run"].get("task_mcp") or {}).get("native") or {}
     if not native.get("receipt_sha256"):
         return {}
-    raw = mcp.read_audit(state.root / "runs" / (attempt + ".mcp-native.jsonl"))
+    raw = mcp_audit.read_audit(state.root / "runs" / (attempt + ".mcp-native.jsonl"))
     if hashlib.sha256(raw).hexdigest() != native["receipt_sha256"]:
         raise ValueError("Tool metering differs from original audit")
     spans = {}
     total = 0
-    for event in mcp.parse_audit_events(raw, "Tool metering"):
+    for event in mcp_cleanup.parse_audit_events(raw, "Tool metering"):
         if event.get("success") is not True:
             continue
         if read := event.get("read"):
@@ -279,7 +279,7 @@ def _completed(state, directory, run, project, snapshot, *, verified_excerpts=Fa
             inventory = _job_receipt(state, attempt, node)
             inventory["request_sha256"] = view["admission"]["tool_bindings"][path]["input_sha256"]
         elif "capability" not in leaf:
-            observed = runs.inspect_run(state, project, attempt)
+            observed = run_inspection.inspect_run(state, project, attempt)
             prompt = observed["input"]["prompt"]
             instance = next(i for i in observed["input"]["composition"]["instances"] if i["path"] == path)
             inventory = _resources(state, observed, instance, attempt,
@@ -595,7 +595,7 @@ def _failed_attempt(state, directory, view, leaf, node, events):
             if leaf["capability"] in {"job.local", "job.k8s"}:
                 _job_receipt(state, attempt, node)
             return 0, None
-    observed = runs.inspect_run(state, view["project"], attempt)
+    observed = run_inspection.inspect_run(state, view["project"], attempt)
     tokens = _attempt_tokens(_require_intact_telemetry(observed, attempt))
     if receipt is not None:
         if type(tokens) is not int or tokens < 0:
@@ -686,7 +686,7 @@ def _verify_dispatched_reopened_attempt(
             _seconds(end["elapsed_seconds"])
             return 0, None
         raise ValueError("Reopened retry attempt lacks a readable native run record")
-    observed = runs.inspect_run(state, run["project"], attempt)
+    observed = run_inspection.inspect_run(state, run["project"], attempt)
     if end.get("status") == "cancelled" and observed["run"].get("status") == "cancelled":
         orig, supplied = observed["run"], observed["input"]
         if (orig["id"] != attempt or orig["project"] != run["project"] or orig["role"] != leaf["role"]

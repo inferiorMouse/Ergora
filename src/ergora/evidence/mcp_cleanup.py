@@ -4,25 +4,20 @@ import hashlib
 import json
 import os
 import re
-import selectors
-import signal
 import stat
 import struct
 import subprocess
 import sys
-import threading
-import time
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
 
 import ergora.definitions.bundles as definition_bundles
 from ergora._paths import DATA_ROOT
 from ergora.configuration import validation as contracts
 from ergora.definitions import workflows
+from ergora.evidence import git_commands
 from ergora.identity import canonical_json_bytes, canonical_sha256
-from ergora.runtime import processes
-from ergora.runtime.windows_job import Job, SyncIoCanceller, spawn_in_process_job
+from ergora.runtime import process_identity
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_SECONDS
 from ergora.storage.assets import (
     fixed_file,
@@ -32,7 +27,7 @@ from ergora.storage.assets import (
     read_regular_with_stat,
     relative_path,
 )
-from ergora.storage.git import offline_git_command
+from ergora.storage.git import GitLimits, offline_git_command
 
 MAX_AUDIT_BYTES = 1_000_000
 MAX_INLINE_SCOPE_BYTES = 16_000_000
@@ -226,7 +221,6 @@ def _is_valid_process_identity(expected: object, pid: int) -> bool:
 
 def verify_cleanup(raw: bytes, scope_sha256: str) -> dict:
     """Bind a closed server audit to its actual original Linux process."""
-    from ergora.runtime import processes
 
     events = parse_audit_events(raw, 'Task MCP lifecycle')
     starts = [event for event in events if event.get('event') == 'started']
@@ -251,7 +245,7 @@ def verify_cleanup(raw: bytes, scope_sha256: str) -> dict:
     if not _is_valid_process_identity(expected, pid):
         raise ValueError('Task MCP lifecycle differs from its original process')
     try:
-        current = processes.identity(pid)
+        current = process_identity.identity(pid)
     except (FileNotFoundError, ProcessLookupError, ValueError):
         current = None
     if current == expected:
@@ -608,288 +602,6 @@ def resolve_git_physical_store_dirs(git_dir: Path, common_dir: Path | None) -> t
     return tuple(roots)
 
 
-def _kill_proc_group(proc: subprocess.Popen[bytes], job: Job | None = None) -> None:
-    if job is not None:
-        with suppress(OSError):
-            job.terminate()
-    if os.name == "posix":
-        if proc.returncode is not None or proc.pid <= 0:
-            return
-        if hasattr(signal, "SIGCHLD") and signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
-            return
-        if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
-            try:
-                os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
-            except ChildProcessError:
-                return
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            with suppress(OSError):
-                os.kill(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        return
-    with suppress(OSError):
-        proc.kill()
-
-
-def _drain_bounded_stream(stream: Any, chunks: list[bytes], limit: int) -> None:
-    if stream is None:
-        return
-    total = 0
-    while True:
-        try:
-            piece = stream.read(4096)
-        except (OSError, ValueError):
-            break
-        if not piece:
-            break
-        if total < limit:
-            chunks.append(piece[: limit - total])
-            total += len(piece)
-
-
-def _read_bounded_pipe_stdout_posix(stdout: Any, limit: int, deadline: float) -> bytes:
-    fd = stdout.fileno()
-    os.set_blocking(fd, False)
-    chunks: list[bytes] = []
-    total = 0
-    with selectors.DefaultSelector() as selector:
-        selector.register(fd, selectors.EVENT_READ)
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise ValueError("Git configuration read timed out")
-            try:
-                ready = selector.select(timeout=min(0.05, remaining))
-            except InterruptedError:
-                continue
-            if not ready:
-                continue
-            try:
-                piece = os.read(fd, 4096)
-            except BlockingIOError:
-                continue
-            if not piece:
-                return b"".join(chunks)
-            total += len(piece)
-            if total > limit:
-                raise ValueError("Git configuration output exceeds bounded limit")
-            chunks.append(piece)
-
-
-def _read_bounded_pipe_stdout_blocking(
-    proc: subprocess.Popen[bytes], stdout: Any, limit: int, deadline: float, job: Job | None = None,
-) -> bytes:
-    timed_out = threading.Event()
-    done = threading.Event()
-    canceller = SyncIoCanceller()
-
-    def _on_timeout() -> None:
-        timed_out.set()
-        _kill_proc_group(proc, job)
-        while not done.is_set():
-            canceller.cancel()
-            done.wait(0.05)
-
-    timer = threading.Timer(max(0.0, deadline - time.monotonic()), _on_timeout)
-    timer.daemon = True
-    timer.start()
-    chunks: list[bytes] = []
-    total = 0
-    try:
-        while True:
-            if timed_out.is_set() or time.monotonic() > deadline:
-                raise ValueError("Git configuration read timed out")
-            try:
-                piece = stdout.read(4096)
-            except OSError as error:
-                if timed_out.is_set():
-                    raise ValueError("Git configuration read timed out") from error
-                raise
-            if not piece:
-                if timed_out.is_set():
-                    raise ValueError("Git configuration read timed out")
-                return b"".join(chunks)
-            total += len(piece)
-            if total > limit:
-                raise ValueError("Git configuration output exceeds bounded limit")
-            chunks.append(piece)
-    finally:
-        done.set()
-        timer.cancel()
-        canceller.close()
-
-
-def _read_bounded_pipe_stdout(
-    proc: subprocess.Popen[bytes], limit: int, deadline: float, job: Job | None = None,
-) -> bytes:
-    stdout = proc.stdout
-    if stdout is None:
-        return b""
-    if os.name == "posix":
-        return _read_bounded_pipe_stdout_posix(stdout, limit, deadline)
-    return _read_bounded_pipe_stdout_blocking(proc, stdout, limit, deadline, job=job)
-
-
-def _wait_git_config_exit(
-    proc: subprocess.Popen[bytes], err_thread: threading.Thread, deadline: float, job: Job | None,
-) -> int:
-    if os.name == "posix" and hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
-        step = 0.005
-        while True:
-            try:
-                if os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None:
-                    break
-            except ChildProcessError as error:
-                raise ValueError("Git subprocess exit status unavailable (reaped externally or SIGCHLD ignored)") from error
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise ValueError("Git configuration read timed out")
-            time.sleep(min(step, remaining))
-            step = min(step * 2, 0.05)
-        err_thread.join(timeout=min(0.2, max(0.05, deadline - time.monotonic())))
-        _kill_proc_group(proc, job)
-        return proc.wait()
-    try:
-        return proc.wait(timeout=max(0.05, deadline - time.monotonic()))
-    except subprocess.TimeoutExpired as error:
-        raise ValueError("Git configuration read timed out") from error
-
-
-def _wait_fd_ready(fd: int, deadline: float, timeout_msg: str) -> None:
-    with selectors.DefaultSelector() as selector:
-        selector.register(fd, selectors.EVENT_READ)
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise ValueError(timeout_msg)
-            try:
-                if selector.select(timeout=min(0.05, remaining)):
-                    return
-            except InterruptedError:
-                continue
-
-
-def _run_bounded_git_config_linux(cmd: list[str], env: dict[str, str]) -> tuple[int, bytes, bytes]:
-    deadline = time.monotonic() + 15.0
-    proc, control_w, cleanup_r, startup_outcome, _, _, _ = processes.spawn_linux_subreaper_process(
-        cmd,
-        Path.cwd(),
-        env,
-        stdin_handle=subprocess.DEVNULL,
-        stdout_handle=subprocess.PIPE,
-        stderr_handle=subprocess.PIPE,
-        lock_fd=None,
-        deadline=deadline,
-        text=False,
-        detach_stderr=True,
-    )
-    err_chunks: list[bytes] = []
-    err_thread = threading.Thread(
-        target=_drain_bounded_stream, args=(proc.stderr, err_chunks, _MAX_GIT_CONFIG_STDERR_BYTES), daemon=True,
-    )
-    err_started = succeeded = False
-    confirmed = False
-    reported_rc: int | None = None
-    try:
-        if startup_outcome != "ok":
-            raise ValueError("Git configuration read timed out")
-        err_thread.start()
-        err_started = True
-        out = _read_bounded_pipe_stdout_posix(proc.stdout, _MAX_GIT_CONFIG_STDOUT_BYTES, deadline)
-        _wait_fd_ready(cleanup_r, deadline, "Git configuration read timed out")
-        succeeded = True
-    finally:
-        confirmed = processes.stop_linux_subreaper_process(proc, control_w, cleanup_r=cleanup_r)
-        reported_rc = processes.pop_linux_subreaper_returncode(proc)
-        with suppress(OSError, subprocess.TimeoutExpired):
-            proc.wait(timeout=1.0)
-        if err_started:
-            err_thread.join(timeout=2.0)
-        if proc.stdout is not None:
-            with suppress(OSError):
-                proc.stdout.close()
-        if (not err_started or not err_thread.is_alive()) and proc.stderr is not None:
-            with suppress(OSError):
-                proc.stderr.close()
-    if succeeded:
-        if not confirmed or reported_rc is None:
-            raise ValueError("Git configuration subprocess cleanup or exit status was unconfirmed")
-        if err_started and err_thread.is_alive():
-            raise ValueError("Git configuration subprocess left a surviving descendant holding stderr open")
-    return reported_rc if reported_rc is not None else 1, out, b"".join(err_chunks)
-
-
-def _cleanup_git_config_proc(
-    proc: subprocess.Popen[bytes],
-    job: Any,
-    err_thread: threading.Thread,
-    *,
-    reaped: bool,
-    err_started: bool,
-) -> BaseException | None:
-    job_close_error: BaseException | None = None
-    if not reaped:
-        _kill_proc_group(proc, job)
-        with suppress(OSError, subprocess.TimeoutExpired):
-            proc.wait(timeout=1.0)
-    if job is not None:
-        try:
-            job.close()
-        except (OSError, TimeoutError) as error:
-            job_close_error = error
-    if err_started:
-        err_thread.join(timeout=2.0)
-    if proc.stdout is not None:
-        with suppress(OSError):
-            proc.stdout.close()
-    if (not err_started or not err_thread.is_alive()) and proc.stderr is not None:
-        with suppress(OSError):
-            proc.stderr.close()
-    return job_close_error
-
-
-def _run_bounded_git_config(cmd: list[str], env: dict[str, str]) -> tuple[int, bytes, bytes]:
-    if sys.platform == "linux":
-        return _run_bounded_git_config_linux(cmd, env)
-    if os.name == "posix" and hasattr(signal, "SIGCHLD") and signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
-        raise ValueError("Git subprocess exit status unavailable (reaped externally or SIGCHLD ignored)")
-    deadline = time.monotonic() + 15.0
-    proc, job = spawn_in_process_job(
-        lambda flags: subprocess.Popen(
-            cmd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=os.name == "posix",
-            creationflags=flags,
-        )
-    )
-    err_chunks: list[bytes] = []
-    err_thread = threading.Thread(
-        target=_drain_bounded_stream, args=(proc.stderr, err_chunks, _MAX_GIT_CONFIG_STDERR_BYTES), daemon=True,
-    )
-    err_started = reaped = succeeded = False
-    try:
-        err_thread.start()
-        err_started = True
-        out = _read_bounded_pipe_stdout(proc, _MAX_GIT_CONFIG_STDOUT_BYTES, deadline, job=job)
-        rc = _wait_git_config_exit(proc, err_thread, deadline, job)
-        reaped = True
-        succeeded = True
-    finally:
-        job_close_error = _cleanup_git_config_proc(proc, job, err_thread, reaped=reaped, err_started=err_started)
-    if succeeded:
-        if job_close_error is not None:
-            raise ValueError(f"Git configuration subprocess Job cleanup failed: {job_close_error}") from job_close_error
-        if err_started and err_thread.is_alive():
-            raise ValueError("Git configuration subprocess left a surviving descendant holding stderr open")
-    return rc, out, b"".join(err_chunks)
-
-
 def _git_config_get_bytes(git_dir: Path, key: str, *, bool_type: bool = False) -> bytes | None:
     args = ["--git-dir", str(git_dir), "config"]
     if bool_type:
@@ -899,7 +611,9 @@ def _git_config_get_bytes(git_dir: Path, key: str, *, bool_type: bool = False) -
         cmd, env = offline_git_command(git_dir, *args)
     except ValueError as error:
         raise ValueError(f"Unable to inspect repository {key} configuration: {error}") from error
-    rc, stdout, stderr = _run_bounded_git_config(cmd, env)
+    rc, stdout, stderr = git_commands.run(
+        cmd, env, GitLimits(_MAX_GIT_CONFIG_STDOUT_BYTES, 15, _MAX_GIT_CONFIG_STDERR_BYTES),
+    )
     if rc == 0:
         return stdout.removesuffix(b"\x00")
     if rc == 1:
@@ -1164,7 +878,9 @@ def verify_git_store_isolation(git_dir: Path, common_dir: Path | None, *, worktr
 def run_bounded_git_rev_parse(repository: Path, *args: str) -> bytes:
     """Run offline ``git rev-parse`` through the bounded, Job-managed runner."""
     cmd, env = offline_git_command(repository, "rev-parse", *args)
-    rc, stdout, stderr = _run_bounded_git_config(cmd, env)
+    rc, stdout, stderr = git_commands.run(
+        cmd, env, GitLimits(_MAX_GIT_CONFIG_STDOUT_BYTES, 15, _MAX_GIT_CONFIG_STDERR_BYTES),
+    )
     if rc != 0:
         detail = stderr.decode("utf-8", errors="replace").strip()
         raise ValueError(f"Git rev-parse failed for {repository}: {detail or rc}")

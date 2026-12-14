@@ -23,7 +23,7 @@ from fixtures.gpu_support import (
 
 from ergora.runtime import gpu_guard as local_gpu_guard
 from ergora.runtime import gpu_pool as local_gpu_pool
-from ergora.runtime import processes
+from ergora.runtime import process_identity
 
 pytestmark = pytest.mark.skipif(sys.platform != 'linux', reason='Dedicated Linux local resource guardians')
 
@@ -92,7 +92,7 @@ def test_stop_after_acknowledged_resource_grant_cleans_the_original_lease(tmp_pa
             assert original['state'] == 'granted' and original['consume_binding'] is None
             ready = json.loads((pool.directory / original['guard_ready_ref']['relative_path']).read_bytes())
             try:
-                processes.notify_identity(ready['guard_identity'], signal.SIGTERM)
+                process_identity.notify_identity(ready['guard_identity'], signal.SIGTERM)
                 released = _until(lambda: next((row for row in pool.inspect()['requests']
                     if row['lease_id'] == original['lease_id'] and row['state'] == 'released'), None))
                 assert released['release_ref']['guard_identity'] == ready['guard_identity']
@@ -125,10 +125,10 @@ local_gpu_pool._Session._reconcile = observe_absent
             ready = json.loads(ready_file.read_bytes())
             try:
                 assert pool.inspect()['requests'] == []
-                processes.notify_identity(ready['guard_identity'], signal.SIGTERM)
+                process_identity.notify_identity(ready['guard_identity'], signal.SIGTERM)
                 _until(absent.exists)
                 assert pool.inspect()['requests'] == []
-                assert processes.identity(ready['guard_identity']['pid']) == ready['guard_identity']
+                assert process_identity.identity(ready['guard_identity']['pid']) == ready['guard_identity']
             finally:
                 setup.with_name('release-original-send').touch()
             result = _result(owner)
@@ -272,7 +272,7 @@ def test_false_authorization_return_cannot_be_interpreted_as_permission(tmp_path
     with fake_pool(tmp_path / 'pool', count=1) as (pool, config, session):
         setup, value = _setup(tmp_path / 'task', config, config['device_uuids'],
                              "from pathlib import Path;Path('unexpected').touch()")
-        origin = dict(value['origin'], owner_identity=processes.identity(os.getpid()))
+        origin = dict(value['origin'], owner_identity=process_identity.identity(os.getpid()))
         with pytest.raises(ValueError, match='refused guard before creation'):
             local_gpu_guard.run_owned_guard(pool, origin, value['command']['argv'], setup.parent,
                 value['command']['env'], device_uuids=value['device_uuids'], source_refs=value['source_refs'],
@@ -506,7 +506,7 @@ def test_guard_death_after_stopped_proof_keeps_unknown_even_when_nvml_empty(tmp_
             _until(proof.exists)
             guardian = json.loads(proof.read_text())['guard_identity']
             assert local_gpu_pool._children(guardian) == []
-            processes.notify_identity(guardian, signal.SIGKILL)
+            process_identity.notify_identity(guardian, signal.SIGKILL)
             result = _result(owner)
         assert result['guard_returncode'] == -signal.SIGKILL
         rows[0]['compute_pids'] = []

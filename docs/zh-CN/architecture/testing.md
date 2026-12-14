@@ -6,6 +6,8 @@
 
 运行 `python -m pytest tests/test_repo_governance.py tests/test_architecture_boundaries.py`。这些测试检查公开文件卫生、双语文件与链接、CLI 对应关系、写入归属、Ruff/Pyright 目标及顶层包无环约束。图和作业测试覆盖 STOP、有界轮次、原 ID 恢复与执行器清理。提示词测试比较实际共享字节与逐次尝试的测量值。[源码地图](module-map.md)
 
+`tests/architecture/sloc_ratchet.json` 只列出超过 600 行的生产模块。计数包含文档字符串，排除空行和纯注释行。已拆分模块沿用的 Ruff 复杂度例外由 `complexity_ratchet.json` 按函数和规则逐项限定。指标降低时同步收紧上限，达标后移除对应记录。
+
 ## 已安装 wheel 的验证
 
 在干净且已提交的检出目录安装构建依赖后，运行：

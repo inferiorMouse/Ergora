@@ -68,7 +68,7 @@ Ergora 将持久化状态明确拆为两种各司其职的存储形态：
 在共享多卡机器上，普通锁文件无法保证被杀掉的训练任务真的释放了显存。Ergora 用两层协作机制解决这一问题（见 [ADR 0009](../architecture/decisions/0009-local-gpu-pool-ownership-and-subreaper-guard.md)）：
 
 - **本地 GPU 会话守护进程（`gpu_pool.py`）**：通过带 `SO_PEERCRED` 对端身份校验的 Unix 域套接字发放独占 GPU 租约，底层配合 `O_EXCL`/`O_NOFOLLOW` 原子日志与不确定写回读恢复。
-- **Subreaper 进程守卫（`gpu_guard.py`、`processes.py`）**：跨全部 `/proc/{pid}/task/*/children` 线程枚举后代进程，发信号前核验 PID 身份，并在确认 GPU 真正释放后才归还租约——杜绝孤儿计算进程偷偷占满显存。
+- **GPU 进程所有权**绑定守卫与 `gpu_pool.GUARD_SOURCES` 列出的 Linux 进程管理源码。守卫跨线程识别后代进程，发信号前核验进程代次，确认 GPU 已释放后才清除租约。
 
 ### 短元数据锁与操作系统权能围栏锁
 

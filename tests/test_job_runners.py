@@ -17,7 +17,7 @@ import pytest
 from fixtures import autopilot_support as persistence
 from fixtures.gpu_support import _setup, fake_pool
 
-from ergora.runtime import processes
+from ergora.runtime import process_identity
 from ergora.runtime.jobs import JobHandle, JobRunner, JobSpec, get_job_runner
 from ergora.runtime.jobs.k8s import KubernetesJobRunner, render_manifest
 from ergora.runtime.jobs.local import GpuLease
@@ -105,7 +105,7 @@ os._exit(0)
         assert handle is not None
         assert runner.observe(handle).state in ("running", "succeeded")
         owner = json.loads(next(tmp_path.glob("ergora-*/owner.json")).read_bytes())
-        assert owner == processes.identity(worker) and worker != submitter
+        assert owner == process_identity.identity(worker) and worker != submitter
     finally:
         (tmp_path / "release").touch()
     assert terminal(runner, handle).state == "succeeded"
@@ -191,7 +191,7 @@ def test_local_gpu_lease_rejects_another_command_and_releases_original_devices(t
         code = "import os;print(os.environ['CUDA_VISIBLE_DEVICES'])"
         setup, raw = _setup(tmp_path / "task", config, list(devices), code)
         value = cast(dict[str, Any], raw)
-        origin = {**value["origin"], "owner_identity": processes.identity(os.getpid())}
+        origin = {**value["origin"], "owner_identity": process_identity.identity(os.getpid())}
         command = tuple(value["command"]["argv"])
         seen = []
 

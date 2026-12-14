@@ -2,7 +2,7 @@
 
 import time
 
-from ergora.agents import graphs
+from ergora.agents import graph_bindings, graph_inputs
 from ergora.definitions import agents
 from ergora.graph import kernel
 from ergora.storage.assets import canonical_sha256
@@ -12,15 +12,15 @@ def run_case(manifest, case, directory, budget, limits, *, send) -> dict:
     composition = manifest["composition"]
     limit = limits["max_prompt_bytes"]
     inputs = case["ports"] if "ports" in case else {"task": case["task"]}
-    bound = graphs.bind_round_options(composition, inputs, graphs.RoundOptions(
+    bound = graph_bindings.bind_round_options(composition, inputs, graph_bindings.RoundOptions(
         "replay", limit, max_concurrency=limits["max_concurrency"], fixtures=limits["tool_results"]))
-    compiler = graphs.GraphLeafInputs(composition, limit, manifest["digest"])
+    compiler = graph_inputs.GraphLeafInputs(composition, limit, manifest["digest"])
     plan = kernel.RoundPlan(composition["instances"])
     frame = kernel.RoundFrame(inputs, bound.concurrency)
     deps = plan.leaf_dependencies()
     directory.mkdir()
     leaves, tools = {}, {}
-    remaining = graphs.RESULT_LIMIT
+    remaining = graph_inputs.RESULT_LIMIT
 
     def reserve(ready):
         node, ports = ready[0]
@@ -35,10 +35,10 @@ def run_case(manifest, case, directory, budget, limits, *, send) -> dict:
             return kernel.Reservation()
         evidence = {dep: frame.completed[dep]["result"] for dep in deps[path] if dep in bound.tool_bindings}
         task = {"task": ports["task"], "tool_results": evidence} if evidence else ports["task"]
-        task_bytes = graphs.bounded_json(task, limit)
+        task_bytes = graph_inputs.bounded_json(task, limit)
         request, prompt = compiler.compile(path, task_bytes)
         payload = {"operation": "replay-leaf", "agent": node["ref"], "instance": path, "prompt": prompt.decode(),
-                   "response_schema": graphs.leaf_result_schema(node)}
+                   "response_schema": graph_inputs.leaf_result_schema(node)}
         if "model_revision" in limits:
             payload["model_revision"] = limits["model_revision"]
         allowance = budget.reserve(limits["max_leaf_tokens"])
@@ -71,7 +71,7 @@ def run_case(manifest, case, directory, budget, limits, *, send) -> dict:
                             "result_sha256": canonical_sha256(result)}
             if "model_revision" in payload:
                 leaves[path].update(prompt=payload["prompt"], model_revision=payload["model_revision"])
-        remaining -= len(graphs.bounded_json(result, remaining))
+        remaining -= len(graph_inputs.bounded_json(result, remaining))
         return kernel.NodeEffects({path: {"result": result}})
 
     def control():
@@ -82,5 +82,5 @@ def run_case(manifest, case, directory, budget, limits, *, send) -> dict:
     result = kernel.run_round(plan, frame, reserve=reserve, dispatch=dispatch, settle=settle, control=control)
     if result.status != "complete":
         raise ValueError("Replay did not reach the complete workflow outputs")
-    graphs.bounded_json(result.outputs, graphs.RESULT_LIMIT)
+    graph_inputs.bounded_json(result.outputs, graph_inputs.RESULT_LIMIT)
     return {"status": "completed", "outputs": result.outputs, "leaves": leaves, **({"tools": tools} if tools else {})}

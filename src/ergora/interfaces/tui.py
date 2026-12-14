@@ -23,12 +23,12 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from typing import Any
 
-import ergora.agents.runs as agent_runs
 import ergora.autopilot.engine as autopilot_engine
 import ergora.autopilot.supervisor as autopilot_supervisor
 import ergora.configuration.projects as projects
 import ergora.configuration.routing as model_routing
 from ergora import __version__
+from ergora.agents import run_inspection, session_records
 from ergora.interfaces.autopilot_cli import (
     AdmissionFormatLimits,
     format_admission_lines,
@@ -941,7 +941,7 @@ class TuiSession:
         runs: list[dict[str, Any]] = []
         if self.project:
             try:
-                runs = agent_runs.runs(self.state, self.project)
+                runs = run_inspection.runs(self.state, self.project)
             except Exception:
                 runs = []
         lines.append(f"Recorded runs   : {len(runs)}")
@@ -1196,7 +1196,7 @@ class TuiSession:
         if not self.project:
             return CommandResult(output="Select a project (`ergora ui terminal --project <id>`) to list resumable sessions.")
         try:
-            payload = agent_runs.sessions(self.state, self.project, after=0, limit=10)
+            payload = session_records.sessions(self.state, self.project, after=0, limit=10)
         except Exception as error:
             return CommandResult(output=f"Could not list sessions: {error}", status="error")
         items = payload.get("sessions", []) if isinstance(payload, dict) else []

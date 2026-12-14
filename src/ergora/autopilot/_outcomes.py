@@ -10,8 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-import ergora.agents.runs as agent_runs
-from ergora.agents import mcp
+from ergora.agents import mcp_audit, run_delivery, run_inspection
 from ergora.agents.backend_adapters.quota import PROVIDER_QUOTA_EXHAUSTED, iter_json_lines, read_bounded_tail
 from ergora.autopilot import _agent_receipts, _routing
 from ergora.autopilot._types import MAX_SUMMARY_CHARS, DispatchTicket, LeafOutcome, RunVerificationPolicy
@@ -64,8 +63,8 @@ def _review_validator(ticket: DispatchTicket) -> Callable[[dict, dict], dict | N
     def validate(result: dict, delivery: dict) -> dict | None:
         try:
             _agent_receipts.validate_review_delivery(result, ticket.leaf["role"], ticket, delivery)
-        except (mcp.IncompleteResourceCoverageError, _agent_receipts.InvalidTrialFeedbackError) as error:
-            kind = (mcp.INCOMPLETE_EVIDENCE_DELIVERY if isinstance(error, mcp.IncompleteResourceCoverageError)
+        except (mcp_audit.IncompleteResourceCoverageError, _agent_receipts.InvalidTrialFeedbackError) as error:
+            kind = (mcp_audit.INCOMPLETE_EVIDENCE_DELIVERY if isinstance(error, mcp_audit.IncompleteResourceCoverageError)
                     else _agent_receipts.INVALID_TRIAL_FEEDBACK)
             return {"failure_kind": kind, "error": str(error), "diagnostic": error.diagnostic()}
         return None
@@ -316,9 +315,9 @@ def inspect_verified_leaf_outcome(state: State, target: LeafVerificationTarget) 
     """Inspect an original agent run against both input/result digests and admission policy."""
     verified_mcp: dict[str, Any] | None = None
     try:
-        observed = agent_runs.inspect_run(state, target.project_id, target.agent_run_id)
+        observed = run_inspection.inspect_run(state, target.project_id, target.agent_run_id)
         if target.policy and target.policy.mcp_identity and observed["run"]["status"] == "succeeded":
-            verified_mcp = agent_runs.verify_task_mcp_receipt(state, target.project_id, target.agent_run_id,
+            verified_mcp = run_delivery.verify_task_mcp_receipt(state, target.project_id, target.agent_run_id,
                 input_digest=target.expected_input_digest, **target.policy.mcp_identity)
     except (OSError, ValueError) as error:
         return _reconciliation_outcome(

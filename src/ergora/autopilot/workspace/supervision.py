@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ergora.autopilot.workspace import identity as ws_identity
-from ergora.runtime import processes
+from ergora.runtime import process_identity
 from ergora.storage.assets import canonical_json_bytes, is_link, write_atomic_bytes
 
 
@@ -89,7 +89,7 @@ def _terminate_and_confirm_marker_descendants(
                 return True
             for proc in live:
                 with suppress(OSError, ValueError):
-                    processes.notify_identity(proc, sig)
+                    process_identity.notify_identity(proc, sig)
             until = time.monotonic() + min(grace, timeout)
             while True:
                 live = _linux_marker_processes(marker, min_starttime)
@@ -131,7 +131,7 @@ def _record_acceptance_leader(
 ) -> tuple[Path, dict[str, Any]]:
     path = _acceptance_leader_path(run_dir, agent_run_id)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    leader = processes.identity(pid) if sys.platform == "linux" else {"pid": pid}
+    leader = process_identity.identity(pid) if sys.platform == "linux" else {"pid": pid}
     payload: dict[str, Any] = {
         "schema_version": 1,
         "agent_run_id": agent_run_id,

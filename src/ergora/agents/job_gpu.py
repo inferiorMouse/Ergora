@@ -4,7 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 
-from ergora.runtime import budget_clock, gpu_guard, gpu_pool, processes
+from ergora.runtime import budget_clock, gpu_pool, process_identity
 from ergora.runtime.jobs.contract import resource_name
 from ergora.storage.assets import canonical_sha256, decode_record, read_raw, write_immutable_record
 
@@ -45,9 +45,9 @@ def lease(state, identity, attempt, stop_requested, spec):
     write_immutable_record(config, intent)
     config_ref = {**_ref(config), "semantic_sha256": canonical_sha256(intent)}
     source_refs = [_ref(Path(__file__).with_name("job_tool.py")), _ref(Path(__file__)), _ref(Path(gpu_pool.__file__))]
-    guard_refs = [_ref(Path(filename)) for filename in (gpu_guard.__file__, processes.__file__)]
+    guard_refs = [_ref(path) for path in gpu_pool.GUARD_SOURCES]
     origin = {"kind": "supervised-command", "operation_id": spec.job_id, "attempt_ref": attempt_ref,
-              "owner_identity": processes.identity(os.getpid()), "source_sha256": canonical_sha256(source_refs),
+              "owner_identity": process_identity.identity(os.getpid()), "source_sha256": canonical_sha256(source_refs),
               "config_sha256": canonical_sha256(intent), "authorization_ref": _ref(folder / "gpu-authorization.json"),
               **{k: auth[k] for k in ("clock", "wall_seconds", "cleanup_reserve_seconds")}}
     def authorize(current):

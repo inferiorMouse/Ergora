@@ -9,7 +9,7 @@ import pytest
 from fixtures import workflow_support
 from fixtures.autopilot_support import install_reader, record_native_failure, trial_review, workspace_reply
 
-from ergora.agents import runs
+from ergora.agents import run_delivery
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.autopilot import (
     _agent_receipts,
@@ -179,8 +179,8 @@ def test_incumbent_and_rejected_trial_are_independent_across_restart(campaign, m
     original = _agent_receipts.verify_agent_leaf(state, done, review)
     assert original.dispatch_round == 4
     prior = {**done, **done["round_history"][0]}
-    verify = runs.verify_task_mcp_receipt
-    monkeypatch.setattr(runs, "verify_task_mcp_receipt", lambda *a, **kw: {**verify(*a, **kw), "external_reads": {}})
+    verify = run_delivery.verify_task_mcp_receipt
+    monkeypatch.setattr(run_delivery, "verify_task_mcp_receipt", lambda *a, **kw: {**verify(*a, **kw), "external_reads": {}})
     with pytest.raises(ValueError, match="read receipt"):
         _agent_receipts.verify_agent_leaf(state, prior, review)
     _agent_receipts.verify_agent_leaf(state, done, review)

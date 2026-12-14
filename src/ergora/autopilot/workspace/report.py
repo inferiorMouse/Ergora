@@ -7,7 +7,7 @@ import json
 from pathlib import PurePosixPath
 from typing import Any, NamedTuple
 
-from ergora.agents.git_object_store import line_break_count
+from ergora.agents.git_blobs import line_break_count
 from ergora.autopilot.workspace import drops as ws_drops
 from ergora.autopilot.workspace import identity as ws_identity
 from ergora.storage.artifacts import DEFAULT_ARTIFACT_BLOCK_BYTES, LocalReadOnlyArtifactStore

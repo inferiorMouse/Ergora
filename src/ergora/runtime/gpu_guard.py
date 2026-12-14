@@ -22,7 +22,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from ergora.runtime import gpu_pool as resources
-from ergora.runtime import processes
+from ergora.runtime import process_identity, process_tree, processes
 
 _INPUT_FIELDS = {'schema_version', 'kind', 'session_id', 'origin', 'ordered_device_uuids',
                  'command', 'source_refs', 'config_ref', 'guard_source_refs', 'owner_identity', 'owner_nonce'}
@@ -101,7 +101,7 @@ def _verify_input(value):
     _artifact(origin['attempt_ref'])
     _artifact(origin['authorization_ref'])
     guard_paths = {_artifact(reference) for reference in value['guard_source_refs']}
-    if not {Path(__file__).absolute(), Path(processes.__file__).absolute()}.issubset(guard_paths):
+    if not set(resources.GUARD_SOURCES).issubset(guard_paths):
         raise ValueError('Guard references must include this installed guard and process implementation')
     if not isinstance(value['owner_nonce'], str) or len(value['owner_nonce']) != 32:
         raise ValueError('Invalid original owner channel nonce')
@@ -208,7 +208,7 @@ def run_owned_guard(pool, origin, argv, cwd, env, *, device_uuids, source_refs, 
         raise ValueError('Original owner authorization and stop callbacks are required')
     if before_request is not None and not callable(before_request):
         raise ValueError('Original lease publication must be a callback')
-    owner = processes.identity(os.getpid())
+    owner = process_identity.identity(os.getpid())
     if origin['owner_identity'] != owner:
         raise ValueError('Owned guard must be called by the original execution owner')
     environment = dict(env, CUDA_VISIBLE_DEVICES=','.join(device_uuids))
@@ -230,7 +230,7 @@ def run_owned_guard(pool, origin, argv, cwd, env, *, device_uuids, source_refs, 
 
         try:
             _verify_input(value)
-            if processes.identity(os.getpid()) != owner or stopped or original_stop() or resources._remaining(origin) <= 0:
+            if process_identity.identity(os.getpid()) != owner or stopped or original_stop() or resources._remaining(origin) <= 0:
                 raise ValueError('Original execution owner stopped or expired')
             if authorize(origin) is not None:
                 raise ValueError('Original owner authorization must return None or raise its refusal')
@@ -258,7 +258,7 @@ def run_owned_guard(pool, origin, argv, cwd, env, *, device_uuids, source_refs, 
                                    env=dict(os.environ, CUDA_VISIBLE_DEVICES=''), pass_fds=(child.fileno(),),
                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         child.close()
-        guardian = processes.identity(process.pid)
+        guardian = process_identity.identity(process.pid)
         binding = _bindings(value, guardian)
         deadline = _deadline(origin)
         _wire(parent, deadline, value=_message(binding, 'BIND', 0, value))
@@ -362,7 +362,7 @@ def _guard(connection, pool):
 
     signal.signal(signal.SIGINT, cancel)
     signal.signal(signal.SIGTERM, cancel)
-    guardian = processes.identity(os.getpid())
+    guardian = process_identity.identity(os.getpid())
     message = _wire(connection, time.monotonic() + 1.0)
     if message is None:
         raise EOFError("GPU guard channel closed before initial BIND message")
@@ -371,9 +371,9 @@ def _guard(connection, pool):
     _verify_message(message, binding, 'BIND', 0)
     origin = value['origin']
     if (resources._peer(connection) != value['owner_identity'] or os.getppid() != value['owner_identity']['pid']
-            or processes.identity(os.getppid()) != value['owner_identity'] or value['session_id'] != pool.session['session_id']):
+            or process_identity.identity(os.getppid()) != value['owner_identity'] or value['session_id'] != pool.session['session_id']):
         raise ValueError('Dedicated guard lost its original parent or pool session')
-    processes.prepare_supervised()
+    process_tree.prepare_supervised()
     if resources._children(guardian):
         raise ValueError('Dedicated guard already owns children before admission')
     refusal = _launcher_refusal(value['command'])
@@ -401,7 +401,7 @@ def _guard(connection, pool):
             return False
         try:
             _verify_input(value)
-            if os.getppid() != value['owner_identity']['pid'] or processes.identity(os.getppid()) != value['owner_identity']:
+            if os.getppid() != value['owner_identity']['pid'] or process_identity.identity(os.getppid()) != value['owner_identity']:
                 raise ValueError('Original execution owner exited')
             deadline = _deadline(origin)
             _wire(connection, deadline, value=_message(binding, 'CHECK', sequence, {'phase': phase}))
@@ -491,7 +491,7 @@ def _guard(connection, pool):
                 observation = exchange(channel, 'veto', {'request_id': request_id})
                 if observation['status'] != 'consumed' or observation.get('veto', False):
                     stopped = True
-                if resources._remaining(origin) <= 0 or processes.identity(origin['owner_identity']['pid']) != origin['owner_identity']:
+                if resources._remaining(origin) <= 0 or process_identity.identity(origin['owner_identity']['pid']) != origin['owner_identity']:
                     stopped = True
             except (OSError, ValueError, EOFError):
                 stopped = True

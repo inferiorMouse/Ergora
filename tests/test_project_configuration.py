@@ -14,6 +14,7 @@ import ergora.agents.runs as agent_runs
 import ergora.configuration.projects as projects
 import ergora.improvement.memory as memory
 import ergora.operations.tools as tools
+from ergora.agents import run_inspection
 from ergora.configuration import catalog as components
 from ergora.storage.state import State
 
@@ -84,7 +85,7 @@ def test_incompatible_inherited_role_is_visible_and_does_not_block_other_roles(l
     assert "reviewer" in check["error"]
     with pytest.raises(ValueError, match="Unsupported|does not support"):
         agent_runs.run_agent(state, "demo", "reviewer", "incompatible review")
-    assert agent_runs.runs(state, "demo") == []
+    assert run_inspection.runs(state, "demo") == []
     projects.bind(state, "demo", "reviewer", project["bindings"]["implementer"], 2)
     run = agent_runs.run_agent(state, "demo", "reviewer", "valid role despite unrelated invalid inheritance")
     assert run["status"] == "succeeded"
@@ -97,7 +98,7 @@ def test_invocation_saves_effective_snapshot_before_tool_and_keeps_it_after_revi
     original_invoke = agents.invoke
 
     def invoke(binding, role, *args, **kwargs):
-        running = agent_runs.runs(State(state.root), "demo")[0]
+        running = run_inspection.runs(State(state.root), "demo")[0]
         assert running["status"] == "running" and running["configuration"] == configuration
         projects.bind(state, "demo", "implementer", {"tool": "command", "argv": ["/missing/new-choice"]}, 1)
         return original_invoke(binding, role, *args, **kwargs)
@@ -108,7 +109,7 @@ def test_invocation_saves_effective_snapshot_before_tool_and_keeps_it_after_revi
     assert run["binding"] == project["bindings"]["implementer"]
     assert run["project_revision"] == 1 and run["configuration"] == configuration
     assert projects.effective_configuration(state.project("demo"))["sha256"] != configuration["sha256"]
-    assert agent_runs.runs(State(state.root), "demo")[0] == run
+    assert run_inspection.runs(State(state.root), "demo")[0] == run
     assert "legacy" in Path(run["output"], "stdout.txt").read_text(encoding="utf-8")
 
 
@@ -132,7 +133,7 @@ def test_recall_keeps_initial_sqlite_choice_when_project_changes_before_search(l
     assert run["context"]["memories"] == [saved]
     assert run["configuration"] == configuration and run["project_revision"] == 1
     assert state.project("demo")["revision"] == 2
-    assert agent_runs.runs(State(state.root), "demo")[0] == run
+    assert run_inspection.runs(State(state.root), "demo")[0] == run
 
 
 def test_recall_search_and_sync_keep_initial_reme_endpoint_when_project_changes(legacy_project, monkeypatch):
@@ -161,7 +162,7 @@ def test_recall_search_and_sync_keep_initial_reme_endpoint_when_project_changes(
     assert run["context"]["memories"] == [saved]
     assert run["configuration"] == configuration and run["project_revision"] == 2
     assert state.project("demo")["revision"] == 3
-    assert agent_runs.runs(State(state.root), "demo")[0] == run
+    assert run_inspection.runs(State(state.root), "demo")[0] == run
 
 
 def test_cli_and_api_return_the_same_readonly_effective_configuration(legacy_project):

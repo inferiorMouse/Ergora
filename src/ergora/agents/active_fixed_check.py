@@ -18,7 +18,7 @@ from ergora.agents import check_operations
 from ergora.definitions.bundles import parse_json
 from ergora.evidence import agent_sources
 from ergora.execution import verification
-from ergora.runtime import processes
+from ergora.runtime import process_identity, processes
 from ergora.runtime.fixed_checks import PENDING_JOB_STATES, original_check_evidence
 from ergora.storage.assets import read_raw, write_atomic_bytes
 from ergora.storage.state import file_lock
@@ -293,7 +293,7 @@ def run(state, document, request, context, environment, inherited, remaining, *,
             if first.get('status') != 'inProgress':
                 raise ValueError('App Server did not start the selected original turn')
             original = {'thread_id': thread_id, 'turn_id': _identity(first['id']), 'rollout': str(rollout.relative_to(home)),
-                        'request_sha256': request_sha, 'app_server': processes.identity(proc.pid),
+                        'request_sha256': request_sha, 'app_server': process_identity.identity(proc.pid),
                         'executable_sha256': configuration['executable_files'][str(Path(argv[0]).resolve())]}
             outcome['native_session'] = {'id': thread_id, 'completed': False, 'observed_in_turn': True, 'usage': None}
             while _turn_event(wire.read(), 'turn/started', original) is None:

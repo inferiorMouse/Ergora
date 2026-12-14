@@ -443,10 +443,10 @@ def _review_response(run: dict, node: dict, state: State | None) -> str:
         return ""
     if state is None or not excerpt.startswith("{") or "\n[Response excerpt. Original length " not in excerpt:
         return excerpt
-    from ergora.agents import runs
+    from ergora.agents import run_inspection
 
     try:
-        observed = runs.inspect_run(state, run["project"], node["last_run_id"])
+        observed = run_inspection.inspect_run(state, run["project"], node["last_run_id"])
     except (OSError, ValueError):
         return excerpt
     result = observed["result"]

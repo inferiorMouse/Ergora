@@ -10,8 +10,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from ergora.agents import flow_map
-from ergora.agents import runs as agent_runs
+from ergora.agents import flow_map, run_inspection, run_records
 from ergora.agents.backend_adapters.antigravity import cleanup_workspace_scratch_dir
 from ergora.autopilot import (
     _admission,
@@ -382,7 +381,7 @@ def _recover_writer(ctx, run, entry, leaf, outcome):
     try:
         workspace = Path(entry["workspace_dir"])
         if outcome.status == "running":
-            agent_runs.record_interrupted_attempt(ctx.state, run["project"], aid, entry["input_digest"])
+            run_records.record_interrupted_attempt(ctx.state, run["project"], aid, entry["input_digest"])
             outcome = LeafOutcome("failed", "Writer interrupted after dispatch", None, None, None)
         root = ctx.run_dir / "artifacts" / "workspace"
         if (root / f"ws-{aid}.md").exists() or (root / f"ws-{aid}.receipt.json").exists():
@@ -1104,7 +1103,7 @@ def _reconcile_entry_state_key(
     if not agent_run_id:
         return None
     runs_dir = ctx.state.root / "runs"
-    native_paths = agent_runs.attempt_artifact_paths(ctx.state, agent_run_id)
+    native_paths = run_records.attempt_artifact_paths(ctx.state, agent_run_id)
     run_tree = _preverify._tree_generations(runs_dir / agent_run_id)
     input_gens = _preverify._prepared_input_generations(runs_dir, agent_run_id, entry.get("input_dir"))
     protocol_tree = _preverify._tree_generations(runs_dir / f"{agent_run_id}.protocol")
@@ -1827,7 +1826,7 @@ def _verify_retry_target(ctx: ExecContext, run: dict, path: str) -> None:
                                            for item in (node, record, last_failed))):
         leaf = next(item for item in run["leaves"] if item["path"] == path)
         try:
-            observed = agent_runs.inspect_run(ctx.state, run["project"], attempt)
+            observed = run_inspection.inspect_run(ctx.state, run["project"], attempt)
             kind = _agent_receipts.verify_host_validation_receipt(
                 ctx.state, observed, _agent_receipts.host_verification_policy(run, leaf, last_dispatch),
             )
@@ -1944,7 +1943,7 @@ def _retry_target_evidence_key(
             fallback_inputs = _preverify._tree_generations(ctx.run_dir / "inputs", max_entries=1024)
             if fallback_inputs is None:
                 return None
-        native_paths = agent_runs.attempt_artifact_paths(ctx.state, attempt)
+        native_paths = run_records.attempt_artifact_paths(ctx.state, attempt)
         entry.update({
             "native_exists": agent_sources.run_id_exists(ctx.state, attempt),
             "native_row": _native_row_snapshot(ctx.state, run["project"], attempt),

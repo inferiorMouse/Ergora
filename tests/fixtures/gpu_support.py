@@ -16,8 +16,7 @@ from pathlib import Path
 import pytest
 
 from ergora._paths import IMPORT_ROOT
-from ergora.runtime import budget_clock, processes
-from ergora.runtime import gpu_guard as local_gpu_guard
+from ergora.runtime import budget_clock
 from ergora.runtime import gpu_pool as local_gpu_pool
 
 _OWNER = Path(__file__).resolve().parent / "local_gpu_owner.py"
@@ -183,7 +182,7 @@ def _setup(directory: Path, configuration: dict, uuids: list[str], code: str, *,
     payload = directory / "payload.py"
     payload.write_text(code, encoding="utf-8")
     sources = [_ref(_OWNER), _ref(payload)]
-    guard_sources = [_ref(Path(local_gpu_guard.__file__)), _ref(Path(processes.__file__))]
+    guard_sources = [_ref(path) for path in local_gpu_pool.GUARD_SOURCES]
     config = _save(directory / "task-config.json", {"fixture": "original-task"})
     environment = {"PATH": os.defpath, "PYTHONUTF8": "1", "CUDA_VISIBLE_DEVICES": ",".join(uuids)}
     command = {"argv": [sys.executable, str(payload)], "cwd": str(directory), "env": environment}

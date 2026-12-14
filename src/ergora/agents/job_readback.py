@@ -28,7 +28,7 @@ from ergora.graph.wake_evidence import (
     receipt_recovery_activity,
     receipt_recovery_id,
 )
-from ergora.runtime import action_observations, processes
+from ergora.runtime import action_observations, process_identity
 from ergora.storage.assets import canonical_sha256 as identity
 from ergora.storage.state import State, file_lock
 
@@ -86,7 +86,7 @@ class CampaignReadback:
                 or wall < grant['due_at'] or wall >= grant['deadline_at'] - READBACK_CLEANUP_SECONDS):
             raise ApplicationError('Fixed-check readback does not bind the current original wait', non_retryable=True)
         self.files.write('readback-attempt', {'grant': grant, 'activity_id': info.activity_id,
-                                               'worker': processes.identity(os.getpid())})
+                                               'worker': process_identity.identity(os.getpid())})
         spawning = asyncio.create_task(asyncio.create_subprocess_exec(
             sys.executable, '-P', '-m', 'ergora.agents.job_readback', str(self.files.home),
             self.files.project, self.files.campaign,
@@ -136,7 +136,7 @@ class CampaignReadback:
 
 
 def _require_original_read_exits(guard, model):
-    boot = processes.identity(os.getpid())['boot_id']
+    boot = process_identity.identity(os.getpid())['boot_id']
     for role, saved in (('worker', guard['worker']), ('guard', guard['guard']), ('reader', model)):
         if (not isinstance(saved, dict) or saved.keys() != {'pid', 'start_ticks', 'boot_id'}
                 or not isinstance(saved['start_ticks'], str)
@@ -149,10 +149,10 @@ def _require_original_read_exits(guard, model):
         try:
             exited = False
             if role == 'worker':
-                process_state, original_process = processes.observe_process(saved['pid'])
+                process_state, original_process = process_identity.observe_process(saved['pid'])
                 exited = process_state in ('Z', 'X', 'x')
             else:
-                original_process = processes.identity(saved['pid'])
+                original_process = process_identity.identity(saved['pid'])
         except FileNotFoundError:
             continue
         if original_process == saved and not exited:
@@ -170,13 +170,13 @@ def _guard(home, project, campaign):
     if 'owner_notice' in request:
         raise ValueError('A fixed-check readback cannot use a screen notice')
     grant, worker, activity_id = request['grant'], request['worker'], request['activity_id']
-    if processes.identity(os.getppid()) != worker:
+    if process_identity.identity(os.getppid()) != worker:
         raise ValueError('Original Campaign Worker is unavailable before guard admission')
     sampled = time.monotonic()
     remaining = grant['deadline_at'] - time.time()
     deadline = sampled + remaining
     work_cutoff = deadline - READBACK_CLEANUP_SECONDS
-    guard = processes.identity(os.getpid())
+    guard = process_identity.identity(os.getpid())
     opening, attempt, result = files.load()
     task = readback_task(opening)
     run_id = grant['run_id']
@@ -199,7 +199,7 @@ def _guard(home, project, campaign):
         if time.time() >= grant['deadline_at'] - READBACK_CLEANUP_SECONDS:
             return True
         try:
-            if processes.identity(worker['pid']) != worker:
+            if process_identity.identity(worker['pid']) != worker:
                 return True
         except (OSError, ValueError):
             return True

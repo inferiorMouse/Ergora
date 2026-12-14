@@ -7,11 +7,11 @@ from pathlib import Path
 from typing import Any
 
 import ergora.agents.backends as agent_backends
-import ergora.agents.runs as agent_runs
 import ergora.definitions.agents as agent_definitions
 import ergora.definitions.workflows as workflow_definitions
 import ergora.development.review.packets as review_packets
 import ergora.development.review.sources as review_sources
+from ergora.agents import run_inspection
 from ergora.configuration import catalog as components
 from ergora.configuration import validation as contracts
 from ergora.definitions.bundles import parse_json, read_json
@@ -243,7 +243,7 @@ def prepare_finding(state: State, project_id: str, source: Path, *, source_kind:
     material, packet = _material(source, source_kind, source_sha256)
     original = _manifest(manifest, manifest_digest)
     reviewer = _review_leaf(original["composition"], finding["instance"], packet)
-    observed = agent_runs.inspect_run(state, project_id, finding["run_id"], max_result_bytes=max_result_bytes)
+    observed = run_inspection.inspect_run(state, project_id, finding["run_id"], max_result_bytes=max_result_bytes)
     source_task = _task(material, source_kind, source_sha256, manifest_digest)
     _bound_result(observed, original["composition"], finding["instance"], hashlib.sha256(source_task).hexdigest(), review=True)
     target = _finding(finding, observed, packet, source_kind, source_sha256, manifest_digest)
@@ -336,7 +336,7 @@ def _observe_validation(state: State, project_id: str, document: dict, packet: d
                 raise ValueError("Select the original validation run ID")
             _require_utf8(run_id, "Finding validation run ID")
             observation["run_id"] = run_id
-            observed = agent_runs.inspect_run(state, project_id, run_id, max_result_bytes=max_result_bytes)
+            observed = run_inspection.inspect_run(state, project_id, run_id, max_result_bytes=max_result_bytes)
             _retain_validation_run(observation, observed)
         except (OSError, ValueError, RecursionError) as error:
             errors.append(str(error))
@@ -418,7 +418,7 @@ def report(state: State, project_id: str, source: Path, *, source_kind: str, sou
             branch["error"] = "No original run selected for this reviewer"
             continue
         try:
-            observed = agent_runs.inspect_run(state, project_id, runs[path], max_result_bytes=max_result_bytes)
+            observed = run_inspection.inspect_run(state, project_id, runs[path], max_result_bytes=max_result_bytes)
             branch["observation"] = observed
             result = _bound_result(observed, composition, path, task_sha256, review=True)
             branch.update(verified=True, completed=observed["run"].get("status") == "succeeded", decision=result["decision"])

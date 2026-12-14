@@ -141,16 +141,16 @@ def test_binding_revisions_and_cli_web_share_durable_state(console):
 
 
 def test_agent_lookup_status_for_missing_and_over_limit_sessions(console, monkeypatch):
-    from ergora.agents import runs
+    from ergora.agents import run_records, session_records
 
     client, state, _ = console
     url = "/api/projects/demo/agent-sessions/"
     assert client.get(url + "missing").status_code == 404
     assert client.get("/api/projects/demo/agent-runs/missing/output").status_code == 404
 
-    monkeypatch.setattr(runs, "_MAX_SESSION_TURNS", 1)
+    monkeypatch.setattr(session_records, "_MAX_SESSION_TURNS", 1)
     for ident in ("first", "second"):
-        runs._store(state, {"id": ident, "project": "demo", "session": {"id": "first"}})
+        run_records._store(state, {"id": ident, "project": "demo", "session": {"id": "first"}})
     response = client.get(url + "first")
     assert response.status_code == 400
     assert "1-turn observation limit" in response.json()["error"]
@@ -302,6 +302,7 @@ def test_native_correction_http_first_reply_contains_preview_but_polling_is_ligh
 def test_project_sessions_http_and_cli_preserve_exact_operation_inputs(console, tmp_path, monkeypatch, capsys):
     import ergora.agents.runs as agent_runs
     import ergora.interfaces.cli as cli
+    from ergora.agents import continuations, session_dispatch, session_records
 
     client, state, _ = console
     calls = []
@@ -336,11 +337,11 @@ def test_project_sessions_http_and_cli_preserve_exact_operation_inputs(console, 
         return stopped
 
     monkeypatch.setattr(agent_runs, "run_agent", start)
-    monkeypatch.setattr(agent_runs, "sessions", listing)
-    monkeypatch.setattr(agent_runs, "inspect_session", inspect)
-    monkeypatch.setattr(agent_runs, "continuation_receipt", inspect_continuation)
-    monkeypatch.setattr(agent_runs, "continue_session", followup)
-    monkeypatch.setattr(agent_runs, "stop_session", stop)
+    monkeypatch.setattr(session_records, "sessions", listing)
+    monkeypatch.setattr(session_records, "inspect_session", inspect)
+    monkeypatch.setattr(continuations, "continuation_receipt", inspect_continuation)
+    monkeypatch.setattr(session_dispatch, "continue_session", followup)
+    monkeypatch.setattr(session_dispatch, "stop_session", stop)
     prompt = tmp_path / "prompt.md"
     prompt.write_text("Continue developing: café\n", encoding="utf-8")
     config = tmp_path / "native options.toml"

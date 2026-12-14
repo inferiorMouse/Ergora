@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
-from ergora.runtime import gpu_guard, processes
+from ergora.runtime import gpu_guard, process_identity
 from ergora.runtime.gpu_pool import LocalGpuPool
 from ergora.runtime.jobs.contract import (
     JobArtifacts,
@@ -199,7 +199,7 @@ class LocalJobRunner:
                     raise RuntimeError("Missing local worker input pipe")
                 with worker.stdin:
                     if sys.platform == "linux":
-                        publish(root / "owner.json", processes.identity(worker.pid))
+                        publish(root / "owner.json", process_identity.identity(worker.pid))
                     publish(root / "operation.json", {"operation_key": spec.operation_key})
                     worker.stdin.write(json.dumps(request).encode())
             finally:
@@ -230,7 +230,7 @@ class LocalJobRunner:
 
         thread = threading.Thread(target=execute, name="ergora-local-job", daemon=False)
         if sys.platform == "linux":
-            publish(root / "owner.json", processes.identity(os.getpid()))
+            publish(root / "owner.json", process_identity.identity(os.getpid()))
         if spec.operation_key is not None:
             publish(root / "operation.json", {"operation_key": spec.operation_key, "gpu": True})
         thread.start()
@@ -263,7 +263,7 @@ class LocalJobRunner:
             if sys.platform == "linux":
                 owner = json.loads((root / "owner.json").read_bytes())
                 try:
-                    alive = processes.identity(owner["pid"]) == owner
+                    alive = process_identity.identity(owner["pid"]) == owner
                 except (FileNotFoundError, ProcessLookupError, ValueError):
                     alive = False
                 if not alive:

@@ -8,9 +8,9 @@
 
 | 变更内容 | 首先阅读的所有者与真实消费方 | 章节 |
 | --- | --- | --- |
-| 角色调用哪个模型或 CLI | `configuration.catalog`、`configuration.bindings`、`agents.backends`；消费方 `agents.invocation` / `agents.runs` | [Agent 与外部来源](#agent-与外部来源) |
+| 角色调用哪个模型或 CLI | `configuration.catalog`、`configuration.bindings`、`agents.backends`；消费方 `agents.run_admission` / `agents.runs` / `agents.invocation` | [Agent 与外部来源](#agent-与外部来源) |
 | 工单平台与原始 PR/MR 关联 | `issues.backends`、`issues.identity`；消费方 `issues.application`、`issues.writebacks`、`development.review.sources` | [Agent 与外部来源](#agent-与外部来源) |
-| 角色、专长、嵌套模板、Skill/MCP/上下文 | `definitions.agents`、`definitions.workflows`、`definitions.bundles`、`agents.mcp` | [定义与完整资源](#定义与完整资源) |
+| 角色、专长、嵌套模板、Skill/MCP/上下文 | `definitions.agents`、`definitions.workflows`、`definitions.bundles`、`agents.mcp_scope` / `agents.mcp_view` / `agents.mcp_audit` | [定义与完整资源](#定义与完整资源) |
 | 项目配置、持久化格式或数据库迁移 | `configuration.projects`、`configuration.registrations`、`configuration.validation`、`storage.state` 及对应领域消费方 | [配置与持久化格式](#配置与持久化格式) |
 |图执行、取消与恢复|`graph.kernel`、`agents.workflow_tools`、`execution` 与 `runtime.jobs`|[执行与证据](#执行与证据)|
 | 项目记忆、Skill、评测、调研或复盘 | `improvement` 领域所有者、`definitions.skills` 与 `definitions.workflows` | [改进与可选工具](#改进与可选工具) |

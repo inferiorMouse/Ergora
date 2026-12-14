@@ -8,9 +8,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-import ergora.agents.runs as agent_runs
 import ergora.definitions.workflows as workflow_definitions
 import ergora.evidence.agent_sources as agent_sources
+from ergora.agents import run_admission, run_records
 from ergora.autopilot import (
     _admission,
     _agent_receipts,
@@ -37,7 +37,7 @@ def _require_unsent_attempt(state: State, attempt: dict[str, Any]) -> None:
     ident = attempt.get("agent_run_id")
     if not isinstance(ident, str) or re.fullmatch(r"[a-f0-9]{32}", ident) is None:
         raise ValueError("Uncommitted Autopilot reservation lacks an original Agent ID")
-    native_paths = agent_runs.attempt_artifact_paths(state, ident)
+    native_paths = run_records.attempt_artifact_paths(state, ident)
     if agent_sources.run_id_exists(state, ident) or any(os.path.lexists(path) for path in native_paths):
         raise ValueError(f"Uncommitted Autopilot reservation {ident} already has native Agent evidence")
 
@@ -233,7 +233,7 @@ def prepare_tickets_locked(
         if ctx.leaf_runner is not None and _agent_receipts.requires_mcp_receipt(run, leaf):
             raise ValueError(f"{leaf['path']}: frozen Task MCP resources require the native runner")
         if "capability" not in leaf:
-            agent_runs.check_restricted_permissions(leaf["permissions"], _agent_receipts.effective_leaf_mode(run["config"], leaf["path"], run=run))
+            run_admission.check_restricted_permissions(leaf["permissions"], _agent_receipts.effective_leaf_mode(run["config"], leaf["path"], run=run))
     if owner_recorded and run.get("prepared_reservation"):
         return _recover_reservation_locked(ctx, run, leaves)
     bindings = _tickets.bind_tickets(run, ctx.run_dir, leaves, manifest)

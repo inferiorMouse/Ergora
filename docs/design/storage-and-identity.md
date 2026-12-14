@@ -68,7 +68,7 @@ Wall-clock timestamps (`time.time()`) can jump forward or backward when NTP adju
 On shared multi-GPU hosts, plain lockfiles cannot guarantee that a killed training job actually released GPU memory before the next job starts. Ergora solves this in two cooperating layers (see [ADR 0009](../architecture/decisions/0009-local-gpu-pool-ownership-and-subreaper-guard.md)):
 
 - **Local GPU Session daemon (`gpu_pool.py`)**: Grants exclusive GPU leases over a Unix domain socket verified via `SO_PEERCRED`, backed by atomic `O_EXCL`/`O_NOFOLLOW` journals and uncertain-write readback recovery.
-- **Subreaper process guard (`gpu_guard.py`, `processes.py`)**: Tracks descendants across all `/proc/{pid}/task/*/children` threads, verifies PID identity before signaling, and confirms actual GPU release before clearing a lease—preventing orphaned zombie compute processes from silently consuming HBM.
+- **GPU process ownership** binds the guard and the Linux supervision files listed in `gpu_pool.GUARD_SOURCES`. The guard identifies descendants across threads, verifies each process generation before signaling and confirms GPU release before clearing a lease.
 
 ### Short metadata locks versus OS capability-fence locks
 

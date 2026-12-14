@@ -17,7 +17,7 @@ def _path(value, name):
 
 
 def _standalone(state, project, composition, selection, result):
-    from ergora.agents import graphs
+    from ergora.agents import graph_bindings, graph_inputs
     from ergora.evidence import agent_sources
 
     recoverable = selection.get('recoverable', False)
@@ -38,7 +38,7 @@ def _standalone(state, project, composition, selection, result):
     if follow_up is not None:
         if not isinstance(follow_up, dict) or follow_up.keys() != {'branch', 'manifest', 'manifest_digest', 'inputs'}:
             raise ValueError('Fixed review follow-up requires branch, manifest, manifest_digest and inputs')
-        follow_up = graphs.PinnedFixedReview(follow_up['branch'], _path(follow_up['manifest'], 'fixed follow-up manifest'),
+        follow_up = graph_inputs.PinnedFixedReview(follow_up['branch'], _path(follow_up['manifest'], 'fixed follow-up manifest'),
                                            follow_up['manifest_digest'], follow_up['inputs'])
     mode = selection.get('mode', 'text-only')
     routing = {key: selection[key] for key in _GRAPH_ROUTING_FIELDS if key in selection}
@@ -50,7 +50,7 @@ def _standalone(state, project, composition, selection, result):
     allowed = selection.get('allowed_tools', [])
     if not isinstance(allowed, list) or not all(isinstance(item, str) for item in allowed):
         raise ValueError('Allowed workflow tools must be a list of capability IDs')
-    bound = graphs.bind_round_options(composition, selection['inputs'], graphs.RoundOptions(
+    bound = graph_bindings.bind_round_options(composition, selection['inputs'], graph_bindings.RoundOptions(
         'standalone', capacity, mode=mode, timeout=selection.get('timeout', 300), manifest_digest=manifest_digest,
         recoverable=recoverable, pause_before_route=selection.get('pause_before_route'), codex_config=config,
         packaging_consultation=selection.get('packaging_consultation', False), fixed_follow_up=follow_up,
@@ -67,7 +67,7 @@ def _standalone(state, project, composition, selection, result):
 
 
 def _leaf(state, composition, selection, result):
-    from ergora.agents import runs
+    from ergora.agents import run_admission
 
     directory = _path(selection['directory'], 'directory')
     prepared = workflows.inspect_input(directory)
@@ -77,7 +77,7 @@ def _leaf(state, composition, selection, result):
         raise RouteBlocked(instance, 'Selected leaf input differs from the definition preview or its original digest')
     config = selection.get('codex_config')
     try:
-        admitted = runs.check_input(state, selection['project'], directory, input_digest=selection['input_digest'],
+        admitted = run_admission.check_input(state, selection['project'], directory, input_digest=selection['input_digest'],
             mode=selection.get('mode'), backend=selection.get('backend'), model=selection.get('model'),
             reason=selection.get('backend_reason'), codex_config=_path(config, 'codex_config') if config is not None else None)
     except (OSError, ValueError) as error:

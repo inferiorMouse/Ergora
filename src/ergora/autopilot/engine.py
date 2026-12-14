@@ -14,12 +14,11 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 import ergora.agents.invocation as agent_invocation
-import ergora.agents.mcp as task_mcp
 import ergora.configuration.routing as configuration_routing
 import ergora.definitions.agents as agent_definitions
 import ergora.definitions.skills as skill_assets
 import ergora.definitions.workflows as workflow_definitions
-from ergora.agents import backends, graphs
+from ergora.agents import backends, graph_bindings, mcp_scope
 from ergora.autopilot import (
     _admission,
     _agent_receipts,
@@ -369,10 +368,10 @@ def _skill_attachment_requirements(
         compiled_leaf = by_path.get(leaf_path)
         if compiled_leaf is None:
             continue
-        attachments = task_mcp.uninlined_skill_attachments(store_root, compiled_leaf, bundle_cache=bundle_cache)
+        attachments = mcp_scope.uninlined_skill_attachments(store_root, compiled_leaf, bundle_cache=bundle_cache)
         if attachments and route["mode"] == "text-only":
             diagnostics.append(
-                task_mcp.text_only_skill_attachment_diagnostic(leaf_path, attachments, tool=route["tool"])
+                mcp_scope.text_only_skill_attachment_diagnostic(leaf_path, attachments, tool=route["tool"])
             )
         elif attachments:
             mandatory.append(leaf_path)
@@ -519,7 +518,7 @@ def _round_options(previewed, config, leaves, opts, timeouts):
         raise ValueError("Loop feedback_node must select an admitted Agent leaf")
     overrides = config["routing"].get("node_overrides", {})
     mode_paths = frozenset(path for path, fields in overrides.items() if "mode" in fields)
-    return graphs.RoundOptions("autopilot", config["budget"]["max_prompt_bytes"],
+    return graph_bindings.RoundOptions("autopilot", config["budget"]["max_prompt_bytes"],
         allowed_tools=opts.allowed_tools, mode_paths=mode_paths,
         max_concurrency=config["budget"]["max_concurrency"],
         leaf_routes={leaf["path"]: _routing.routing_for_leaf(config["routing"], leaf["role"], leaf_path=leaf["path"])
@@ -530,11 +529,11 @@ def _round_options(previewed, config, leaves, opts, timeouts):
 
 def _default_readonly_mode(project, instance, options, *, required):
     path = instance["path"]
-    binding, _ = graphs.select_graph_leaf_binding(project, instance, {}, options)
+    binding, _ = graph_bindings.select_graph_leaf_binding(project, instance, {}, options)
     try:
         adapter = backends.for_binding(binding, {"codex": {"config": options.leaf_routes[path]["codex_config"]}})
         return backends.scoped_mode(
-            None, adapter=adapter, path=path, required=required, check_available=task_mcp.check_available,
+            None, adapter=adapter, path=path, required=required, check_available=mcp_scope.check_available,
         )
     except (OSError, ValueError) as error:
         raise ValueError(
@@ -821,7 +820,7 @@ def _resolve_project_skills(state: State, stub_run: dict) -> dict[str, Path]:
     return sources
 
 
-def _freeze_execution_capabilities(admission: dict, bound: graphs.BoundRoundOptions) -> None:
+def _freeze_execution_capabilities(admission: dict, bound: graph_bindings.BoundRoundOptions) -> None:
     rows = {}
     operations = set()
     if admission.get("workspace_dir"):
@@ -954,7 +953,7 @@ def _prepare_start_admission(
             raise ValueError("Benchmark request must bind to a root input")
         root_inputs = {**root_inputs, port: benchmark_grant["request"]}
     try:
-        bound = graphs.bind_round_options(previewed, root_inputs, options, native=(state, project), selected_paths=leaf_modes)
+        bound = graph_bindings.bind_round_options(previewed, root_inputs, options, native=(state, project), selected_paths=leaf_modes)
     except ValueError as error:
         detailed = _format_spilled_admission_error(error, initial_context)
         if detailed is not error:

@@ -8,7 +8,7 @@ import re
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from ergora.agents import mcp as task_mcp
+from ergora.agents import mcp_resources
 from ergora.autopilot.workspace import identity as ws_identity
 from ergora.autopilot.workspace import seal as ws_seal
 from ergora.definitions import workflows as workflow_definitions
@@ -18,7 +18,7 @@ from ergora.storage.assets import read_regular_bytes, write_atomic_bytes
 MAX_SPILLED_EVIDENCE_BYTES = 16 * 1024 * 1024
 MAX_SPILLED_EVIDENCE_FILES = 64
 MAX_SPILLED_UPSTREAM_BYTES = 16 * 1024 * 1024
-MAX_EXTERNAL_ARTIFACTS = task_mcp.MAX_EXTERNAL_ARTIFACTS
+MAX_EXTERNAL_ARTIFACTS = mcp_resources.MAX_EXTERNAL_ARTIFACTS
 _UPSTREAM_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 

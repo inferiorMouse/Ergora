@@ -14,7 +14,7 @@ from fixtures import autopilot_support as persistence
 from fixtures.review_support import make_restricted_composition_prepared
 from fixtures.workflow_support import EXAMPLES, child, definition, grant, imported, leaf, ref
 
-from ergora.agents import graphs, runs, workflow_tools
+from ergora.agents import graph_inspection, run_admission, run_inspection, runs, workflow_tools
 from ergora.autopilot import _events, engine, handoff
 from ergora.configuration import projects
 from ergora.definitions import agents, workflows
@@ -63,7 +63,7 @@ def test_original_evidence_invalidates_and_recovers(
     run_id = attempt["id"]
     # Readback must use the archived input even after the submitted input changes.
     (leaf_input / "task.txt").write_bytes(b"A different candidate")
-    original = runs.inspect_run(state, "demo", run_id)
+    original = run_inspection.inspect_run(state, "demo", run_id)
     assert original["input"]["digest"] == prepared["digest"] == attempt["input_digest"]
     assert original["prompt"]["input_compared"]
     assert original["result"]["document"] == result
@@ -76,12 +76,12 @@ def test_original_evidence_invalidates_and_recovers(
     }[artifact]
     raw = path.read_bytes()
     path.write_bytes(raw + b"\n")
-    damaged = runs.inspect_run(state, "demo", run_id)
+    damaged = run_inspection.inspect_run(state, "demo", run_id)
     assert damaged[artifact]["available"] is False
     assert damaged["run"] == original["run"]
 
     path.write_bytes(raw)
-    assert runs.inspect_run(state, "demo", run_id) == original
+    assert run_inspection.inspect_run(state, "demo", run_id) == original
 
 
 @pytest.fixture
@@ -152,14 +152,14 @@ def test_write_scope_narrows_at_every_boundary(
         with pytest.raises(ValueError, match="Composition call mode"):
             runs.run_input(state, "demo", target, mode="readonly-tools")
     else:
-        policy = runs.check_input(state, "demo", target)["policy"]
+        policy = run_admission.check_input(state, "demo", target)["policy"]
         assert [row["permissions"]["write"] for row in policy["permission_ceilings"]] == [
             ["workspace"],
             ["workspace/src"],
             ["workspace/src"],
             [],
         ]
-    assert runs.runs(state, "demo") == []
+    assert run_inspection.runs(state, "demo") == []
 
 
 @pytest.mark.parametrize(
@@ -214,7 +214,7 @@ def test_saved_experiment_selection_has_no_tool_owner():
     assert blocked.value.instance == node["path"]
     receipt = {"status": "incomplete", "tool_bindings": {"root/select": {"capability": "experiment.selection"}}}
     with pytest.raises(ValueError, match="Unknown workflow tool capability"):
-        graphs._tool_observations(None, "demo", receipt, [node])
+        graph_inspection._tool_observations(None, "demo", receipt, [node])
 
 
 def _install_workflow(base: tuple[State, dict, Path], nodes: list[dict]) -> None:

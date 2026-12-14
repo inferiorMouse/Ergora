@@ -31,16 +31,16 @@ async def _read_history(files, opening, attempt, result, stop):
     try:
         from temporalio.client import Client
 
-        from ergora.graph import temporal_history
+        from ergora.graph import temporal_runs, temporal_tasks
     except ImportError as error:
         raise ValueError("Original Temporal history requires the temporalio SDK (1.34.0)") from error
     service = opening["scheduler"]
     async with asyncio.timeout(30):
         client = await Client.connect(service["address"], namespace=service["namespace"])
         if result is None:
-            handle, description = await temporal_history.original(client, opening, attempt, None)
+            handle, description = await temporal_runs.original(client, opening, attempt, None)
         else:
-            handle, description, _ = await temporal_history.current(client, files, opening, attempt, result["run_id"])
+            handle, description, _ = await temporal_runs.current(client, files, opening, attempt, result["run_id"])
         first_run = result["run_id"] if result else handle.run_id
         _, commands = files.load_checks(opening, attempt, first_run)
         handles = {first_run: client.get_workflow_handle(opening["workflow_id"], run_id=first_run), handle.run_id: handle}
@@ -49,7 +49,7 @@ async def _read_history(files, opening, attempt, result, stop):
         checks = {}
         for run_id, pinned in handles.items():
             selected = [command for command in commands if command["intent"]["run_id"] == run_id]
-            checks[run_id] = await temporal_history.read_task_history(client, pinned, opening, selected, start_attempt=attempt)
+            checks[run_id] = await temporal_tasks.read_task_history(client, pinned, opening, selected, start_attempt=attempt)
         observed, completion, *_ = checks[handle.run_id]
         verified = {cmd["intent"]["task_id"]: observed[cmd["attempt"]["update_id"]]["receipt"]
                     for cmd in commands if cmd["intent"]["run_id"] == handle.run_id
@@ -64,7 +64,7 @@ async def _read_history(files, opening, attempt, result, stop):
             revoked = True
         else:
             revoked = False
-        updates, _, projection = await temporal_history.read_acceptance_history(
+        updates, _, projection = await temporal_runs.read_acceptance_history(
             client, handle, opening, canonical_sha256(attempt), stop_requested=stop[0] is not None,
             expired=time.time() >= opening["plan"]["limits"]["expires_at"], authority_revoked=revoked,
             verified_resource_releases=releases, observed_receipts=verified or None)

@@ -17,6 +17,7 @@ import ergora.definitions.skills as skill_assets
 import ergora.improvement.evaluation as evaluation
 import ergora.improvement.memory as memory
 import ergora.improvement.skill_adoption as skills
+from ergora.agents import run_admission, run_inspection
 from ergora.storage.state import State
 
 
@@ -325,7 +326,7 @@ def test_missing_selected_asset_is_rejected_before_agent_or_evaluator_runs(skill
         agent_runs.run_agent(state, "demo", "implementer", "Use selected context", skill_names=["test-skill"])
     with pytest.raises(ValueError, match="content changed"):
         evaluation.evaluate(state, "demo", baseline["digest"], suite["digest"])
-    assert agent_runs.runs(state, "demo") == []
+    assert run_inspection.runs(state, "demo") == []
     assert evaluation.listing(state, "demo")["runs"] == []
 
 
@@ -1290,7 +1291,7 @@ def observer_run(tmp_path, monkeypatch, request, supported_headless_preflight):
     monkeypatch.setattr(invocation, "invoke", native)
     # Simulate a long completed production task with a deterministic advancing clock,
     # independent of host OS timer resolution or replay speed.
-    monkeypatch.setattr(agent_runs, "preflight_graph_leaf", lambda *a, **k: None)
+    monkeypatch.setattr(run_admission, "preflight_graph_leaf", lambda *a, **k: None)
     config = {"project": "demo", "workflow": installed["id"], "goal": "Return JSON", "auto_accept": True}
     options = engine.StartOptions(clock=itertools.count(1_000_000.0, 20.0).__next__)
     if has_job:
@@ -1630,7 +1631,7 @@ def test_observer_reopens_original_job_without_provider_access(observer_run):
     ("job", "missing"), ("job", "foreign"), ("job", "command"),
 ], indirect=["observer_run"])
 def test_benchmark_observer_replays_only_pinned_tool_output(observer_run, change, monkeypatch, capsys):
-    from ergora.agents import graphs, job_tool
+    from ergora.agents import graph_execution, job_tool
 
     state, run, digest, suite, cli = observer_run
     spec = json.loads(suite.read_bytes())
@@ -1680,7 +1681,7 @@ def test_benchmark_observer_replays_only_pinned_tool_output(observer_run, change
 
     def no_job(*args, **kwargs):
         pytest.fail("Observer or replay attempted live job dispatch")
-    monkeypatch.setattr(graphs._GraphRun, "reserve_tool", no_job)
+    monkeypatch.setattr(graph_execution._GraphRun, "reserve_tool", no_job)
     monkeypatch.setattr(job_tool, "_runner", no_job)
     monkeypatch.setattr(cli, "_observer_request", send)
     args = ["--home", str(state.root), "run", "retrospective"]

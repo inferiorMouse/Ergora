@@ -16,7 +16,7 @@ from typing import Any
 
 import ergora.agents.runs as agent_runs
 import ergora.definitions.workflows as workflow_definitions
-from ergora.agents import graphs
+from ergora.agents import graph_bindings, run_delivery
 from ergora.autopilot import _agent_receipts, _events, _outcomes, _owner_receipts, _store, tool_nodes
 from ergora.autopilot._types import (
     DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
@@ -159,7 +159,7 @@ def _native_codex_config(ticket):
     with TemporaryDirectory() as directory:
         snapshot = Path(directory) / "config.toml"
         shutil.copyfile(config, snapshot)
-        if graphs.effective_leaf_model(binding, snapshot, ticket.mode) is not None:
+        if graph_bindings.effective_leaf_model(binding, snapshot, ticket.mode) is not None:
             raise ValueError("Codex configuration changed the originally admitted model")
         yield snapshot
 
@@ -190,7 +190,7 @@ def _invoke_agent_backend(
         if needs_extended_wall:
             if ticket.max_timeout_seconds is None:
                 raise RuntimeError("Extended wall reservation requires max_timeout_seconds")
-            agent_runs.reserve_input_wall(
+            run_delivery.reserve_input_wall(
                 ctx.state,
                 ticket.project,
                 ticket.agent_run_id,

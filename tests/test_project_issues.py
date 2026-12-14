@@ -8,12 +8,12 @@ import sys
 import pytest
 from fixtures.issues_support import bind, native
 
-import ergora.agents.runs as agent_runs
 import ergora.configuration.projects as projects
 import ergora.configuration.registrations as registrations
 import ergora.issues.application as issues
 import ergora.issues.identity as issue_identity
 import ergora.operations.tools as tools
+from ergora.agents import run_inspection
 from ergora.configuration import validation as contracts
 
 
@@ -42,7 +42,7 @@ def test_complete_native_identity_and_context_are_shared_without_running_tasks(s
     edited = issues.show(source.state, 'demo', '7')
     assert edited['response']['sha256'] != observed['response']['sha256']
     assert edited['issue']['updated_at'] == observed['issue']['updated_at']
-    assert source.state.project('demo') == before and agent_runs.runs(source.state, 'demo') == []
+    assert source.state.project('demo') == before and run_inspection.runs(source.state, 'demo') == []
     assert not (source.state.root / 'tasks').exists()
 
 

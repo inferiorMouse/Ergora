@@ -483,7 +483,8 @@ def test_observer_authenticates_combined_task_scope_above_inline_limit(tmp_path)
     import hashlib
     import json
 
-    from ergora.agents import mcp
+    from ergora.agents import mcp_audit
+    from ergora.evidence import mcp_cleanup
     from ergora.storage.artifacts import LocalReadOnlyArtifactStore
     from ergora.storage.state import State
 
@@ -520,12 +521,12 @@ def test_observer_authenticates_combined_task_scope_above_inline_limit(tmp_path)
             return json.dumps({"scope_sha256": sha, "method": "tools/list", "success": True, "tools": names}) + "\n"
         audit.write_text(listed(doc["tools"]))
         native = {"scope": {"path": str(path), "sha256": sha},
-                  "native": mcp.native_receipt(audit.read_bytes(), audit, sha, expected_tools=doc["tools"])}
+                  "native": mcp_audit.native_receipt(audit.read_bytes(), audit, sha, expected_tools=doc["tools"])}
         audit.write_text(listed(tools))
-        loaded = mcp.read_scope(path, sha)
+        loaded = mcp_cleanup.read_scope(path, sha)
         assert loaded["run_id"] == attempt and loaded["input_digest"] == digest and loaded["instance"] == leaf["path"]
         assert {uri: {k: entry[k] for k in ("size", "sha256", "sources")} for uri, entry in loaded["files"].items()} == inventory
-        verified = mcp.verify_native(audit, sha, expected_tools=loaded["tools"])
+        verified = mcp_audit.verify_native(audit, sha, expected_tools=loaded["tools"])
         assert verified == native["native"]
     assert 16_000_000 < len(json.dumps(scope).encode()) < 16_262_144
     verify(scope, scope["tools"])
@@ -703,7 +704,7 @@ def test_restricted_observer_rejects_changed_artifact_and_issued_tool_list(base,
 
     from fixtures.workflow_support import definition, grant, imported, leaf
 
-    from ergora.agents import invocation, mcp, runs
+    from ergora.agents import invocation, mcp, run_inspection, runs
     from ergora.autopilot import observer_input
     from ergora.configuration import projects
     from ergora.definitions import workflows
@@ -730,7 +731,7 @@ def test_restricted_observer_rejects_changed_artifact_and_issued_tool_list(base,
     monkeypatch.setattr(invocation, "invoke", invoke)
     run = runs.run_input(state, "demo", source, mode="task-mcp", external_artifacts=grants)
     assert run["status"] == "succeeded", run.get("error")
-    observed = runs.inspect_run(state, "demo", run["id"])
+    observed = run_inspection.inspect_run(state, "demo", run["id"])
     instance = next(i for i in observed["input"]["composition"]["instances"] if i["path"] == "root/review")
     def verify():
         return observer_input._resources(state, observed, instance, run["id"], "task-mcp")
@@ -884,7 +885,7 @@ def test_advice_yields_to_exact_compiled_prompt_limit(base, monkeypatch, upstrea
     from fixtures.review_support import make_packet_source
     from fixtures.workflow_support import definition, imported, leaf
 
-    from ergora.agents import runs
+    from ergora.agents import run_inspection
     from ergora.autopilot import engine
     from ergora.configuration import projects
     from ergora.improvement import memory
@@ -910,7 +911,7 @@ def test_advice_yields_to_exact_compiled_prompt_limit(base, monkeypatch, upstrea
     memory.record_lesson_card(state, "demo", card, source)
     exact = engine.start_run(state, raw_config={**config, "budget": {"max_prompt_bytes": limit}})
     assert exact["status"] == "awaiting_acceptance"
-    prompts = [runs.inspect_run(state, "demo", node["last_run_id"])["input"]["prompt"] for node in exact["node_states"].values()]
+    prompts = [run_inspection.inspect_run(state, "demo", node["last_run_id"])["input"]["prompt"] for node in exact["node_states"].values()]
     assert ("Optional advice." in prompts[0]) is upstream
     assert "Optional advice." not in prompts[-1] and len(prompts[-1].encode()) == limit
     if upstream:

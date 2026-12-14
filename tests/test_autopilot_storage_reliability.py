@@ -13,6 +13,7 @@ import pytest
 from fixtures import autopilot_support as persistence
 from fixtures.autopilot_support import CLEAN_REVIEW
 
+from ergora.agents import run_delivery, run_inspection
 from ergora.autopilot import _completion, _grants, _pauses, _preverify, _store
 from ergora.autopilot.workspace import acceptance as ws_acceptance
 from ergora.autopilot.workspace import capture as ws_capture
@@ -948,7 +949,7 @@ def test_observer_input_single_sources_workspace_mcp_and_enforces_capture_bounda
         called.append((project, attempt))
         return {"scope_sha256": "a" * 64}
 
-    monkeypatch.setattr(observer_input.runs, "verify_task_mcp_receipt", fake_verify)
+    monkeypatch.setattr(run_delivery, "verify_task_mcp_receipt", fake_verify)
     observed = {
         "run": {"project": "demo", "scope_grant_sha256": None},
         "input": {
@@ -1481,7 +1482,7 @@ def test_observer_retry_costs_replay_grammar_and_unknown_cancelled_metering(
     }
     with monkeypatch.context() as mp:
         mp.setattr(observer_input.agent_sources, "find_run", lambda *a, **kw: fake_observed["run"])
-        mp.setattr(observer_input.runs, "inspect_run", lambda *a, **kw: fake_observed)
+        mp.setattr(run_inspection, "inspect_run", lambda *a, **kw: fake_observed)
         mp.setattr(_agent_receipts, "read_bound_leaf_task", lambda *a, **kw: (1, b"task"))
         costs_ext, metered_ext, _ = observer_input._retry_costs(state, run_dir, run, [leaf], events_ext)
     assert costs_ext == {"c1": None}
@@ -2325,7 +2326,7 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
             pass
         assert time.monotonic() - t0 < 2.0
 
-    # 3. Reviewer snapshot (_materialize_verified_repo_view) rejects corrupted loose blob of identical length!
+    # 3. Reviewer snapshot rejects corrupted loose blob of identical length!
     head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     blob_oid = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD:app.py"], text=True).strip()
     run_snap_dir = tmp_path / "snap-run"

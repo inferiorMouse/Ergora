@@ -18,7 +18,8 @@ import ergora.agents.runs as agent_runs
 import ergora.configuration.projects as projects
 import ergora.definitions.agents as agent_definitions
 import ergora.definitions.workflows as workflow_definitions
-from ergora.runtime import processes
+from ergora.agents import run_inspection
+from ergora.runtime import process_streams, processes
 from ergora.storage.state import State
 
 
@@ -165,7 +166,7 @@ print(json.dumps({{"type": "turn.completed"}}), flush=True)
     assert run["status"] == status
     assert run.get("timeout_reason") == reason
     assert run.get("inactivity_timeout") == (limits.get("inactivity_timeout") if limits else 1200)
-    assert agent_runs.inspect_run(state, "demo", run["id"])["run"]["status"] == status
+    assert run_inspection.inspect_run(state, "demo", run["id"])["run"]["status"] == status
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable fake codex driver")
@@ -202,7 +203,7 @@ raise SystemExit(2)
     assert timing["stages"]["last_output"]["stderr_bytes"] > 0
     assert timing["stages"]["structured_result"] is None
 
-    observed = agent_runs.inspect_run(state, "demo", run["id"])
+    observed = run_inspection.inspect_run(state, "demo", run["id"])
     assert observed["run"] == run
     assert observed["stage_timing"]["available"] is True
     assert observed["stage_timing"]["state"] == "available"
@@ -258,7 +259,7 @@ raise SystemExit(1)
     raw_lines = (output / "stdout.txt").read_bytes().splitlines(keepends=True)
     assert len(raw_lines) == 5
     assert raw_lines[-1] == b'{"type": "turn.failed", "error": {"message": "workspace routing discovery failed"}}\n'
-    observed = agent_runs.inspect_run(state, "demo", run["id"])["stage_timing"]
+    observed = run_inspection.inspect_run(state, "demo", run["id"])["stage_timing"]
     assert observed["available"] is True
     assert observed["terminal_error"] == timing["terminal_error"]
     assert observed["sha256"] == hashlib.sha256((output / "stage-timing.json").read_bytes()).hexdigest()
@@ -277,7 +278,7 @@ def test_missing_executable_records_pre_launch_startup_failure(tmp_path):
     assert timing["stages"]["first_model_event"] is None
     assert timing["terminal_error"] == "startup_failed: event pre_launch (FileNotFoundError)"
     assert str(missing) not in json.dumps(timing)
-    observed = agent_runs.inspect_run(state, "demo", run["id"])
+    observed = run_inspection.inspect_run(state, "demo", run["id"])
     assert observed["stage_timing"]["available"] is True
     assert observed["stage_timing"]["terminal_stage"] == "startup_failed"
 
@@ -340,7 +341,7 @@ time.sleep(10)
     # Mutating stdout.txt mtime after completion must not alter the recorded receipt timing.
     stdout_path = Path(run["output"]) / "stdout.txt"
     os.utime(stdout_path, (1_700_000_000, 1_700_000_000))
-    observed = agent_runs.inspect_run(state, "demo", run["id"])
+    observed = run_inspection.inspect_run(state, "demo", run["id"])
     assert observed["stage_timing"]["available"] is True
     assert observed["stage_timing"]["silent_tail_seconds"] == timing["silent_tail_seconds"]
     assert observed["stage_timing"]["stages"]["last_output"]["at"] == last_out["at"]
@@ -422,7 +423,7 @@ emit({"type": "turn.completed", "usage": {"input_tokens": 100, "output_tokens": 
     shutil.rmtree(state.root)
     monkeypatch.setenv("PATH", "")
     monkeypatch.setattr(agent_backends, "for_binding", lambda *a, **k: pytest.fail("No live backend during inspect"))
-    observed = agent_runs.inspect_run(State(moved), "demo", run["id"])
+    observed = run_inspection.inspect_run(State(moved), "demo", run["id"])
     assert observed["run"] == run
     assert observed["result"]["available"] is True
     assert observed["stage_timing"]["available"] is True
@@ -504,7 +505,7 @@ time.sleep(20)
     assert pre_stopped["status"] == "cancelled"
     assert pre_stopped["stage_timing"]["terminal_stage"] == "cancelled_before_launch"
     assert pre_stopped["stage_timing"]["stages"]["startup"]["process_launched"] is False
-    observed_pre = agent_runs.inspect_run(state, "demo", pre_stopped["id"])
+    observed_pre = run_inspection.inspect_run(state, "demo", pre_stopped["id"])
     assert observed_pre["stage_timing"]["available"] is True
     assert observed_pre["stage_timing"]["state"] == "pre_launch"
 
@@ -713,13 +714,13 @@ sys.stdout.flush()
 
     # 1. Disk artifact modified -> mismatch.
     artifact.write_bytes(original_bytes + b"\n")
-    tampered_disk = agent_runs.inspect_run(state, "demo", run["id"])
+    tampered_disk = run_inspection.inspect_run(state, "demo", run["id"])
     assert tampered_disk["stage_timing"]["available"] is False
     assert tampered_disk["stage_timing"]["state"] == "mismatch"
 
     # 2. Disk artifact deleted -> missing.
     artifact.unlink()
-    missing_disk = agent_runs.inspect_run(state, "demo", run["id"])
+    missing_disk = run_inspection.inspect_run(state, "demo", run["id"])
     assert missing_disk["stage_timing"]["available"] is False
     assert missing_disk["stage_timing"]["state"] == "missing"
 
@@ -727,7 +728,7 @@ sys.stdout.flush()
     decoy = tmp_path / "decoy-stage-timing.json"
     decoy.write_bytes(original_bytes)
     artifact.symlink_to(decoy)
-    symlink_obs = agent_runs.inspect_run(state, "demo", run["id"])
+    symlink_obs = run_inspection.inspect_run(state, "demo", run["id"])
     assert symlink_obs["stage_timing"]["available"] is False
     assert symlink_obs["stage_timing"]["state"] == "invalid"
 
@@ -738,7 +739,7 @@ sys.stdout.flush()
     altered_run["stage_timing"]["terminal_stage"] = "startup_failed"
     with state.connect() as db:
         db.execute("UPDATE agent_runs SET document=? WHERE id=?", (json.dumps(altered_run), run["id"]))
-    tampered_db = agent_runs.inspect_run(state, "demo", run["id"])
+    tampered_db = run_inspection.inspect_run(state, "demo", run["id"])
     assert tampered_db["stage_timing"]["available"] is False
     assert tampered_db["stage_timing"]["state"] == "mismatch"
 
@@ -746,7 +747,7 @@ sys.stdout.flush()
     stripped_digest = {k: v for k, v in run.items() if k != "stage_timing_sha256"}
     with state.connect() as db:
         db.execute("UPDATE agent_runs SET document=? WHERE id=?", (json.dumps(stripped_digest), run["id"]))
-    no_digest_obs = agent_runs.inspect_run(state, "demo", run["id"])
+    no_digest_obs = run_inspection.inspect_run(state, "demo", run["id"])
     assert no_digest_obs["stage_timing"]["available"] is False
     assert no_digest_obs["stage_timing"]["state"] == "invalid"
 
@@ -756,7 +757,7 @@ sys.stdout.flush()
     forged_pre["stage_timing"]["stages"]["startup"]["process_launched"] = False
     with state.connect() as db:
         db.execute("UPDATE agent_runs SET document=? WHERE id=?", (json.dumps(forged_pre), run["id"]))
-    forged_pre_obs = agent_runs.inspect_run(state, "demo", run["id"])
+    forged_pre_obs = run_inspection.inspect_run(state, "demo", run["id"])
     assert forged_pre_obs["stage_timing"]["available"] is False
     assert forged_pre_obs["stage_timing"]["state"] == "invalid"
 
@@ -775,7 +776,7 @@ sys.stdout.flush()
     shadowed_run = {**run, "stage_timing": shadowed, "stage_timing_sha256": hashlib.sha256(shadowed_bytes).hexdigest()}
     with state.connect() as db:
         db.execute("UPDATE agent_runs SET document=? WHERE id=?", (json.dumps(shadowed_run), run["id"]))
-    shadowed_obs = agent_runs.inspect_run(state, "demo", run["id"])
+    shadowed_obs = run_inspection.inspect_run(state, "demo", run["id"])
     assert shadowed_obs["stage_timing"]["available"] is False
     assert shadowed_obs["stage_timing"]["state"] == "invalid"
 
@@ -791,7 +792,7 @@ sys.stdout.flush()
     pre_extra_run["stage_timing"] = pre_extra
     with state.connect() as db:
         db.execute("UPDATE agent_runs SET document=? WHERE id=?", (json.dumps(pre_extra_run), run["id"]))
-    pre_extra_obs = agent_runs.inspect_run(state, "demo", run["id"])
+    pre_extra_obs = run_inspection.inspect_run(state, "demo", run["id"])
     assert pre_extra_obs["stage_timing"]["available"] is False
     assert pre_extra_obs["stage_timing"]["state"] == "invalid"
 
@@ -799,7 +800,7 @@ sys.stdout.flush()
     legacy_run = {k: v for k, v in run.items() if k not in ("stage_timing", "stage_timing_sha256")}
     with state.connect() as db:
         db.execute("UPDATE agent_runs SET document=? WHERE id=?", (json.dumps(legacy_run), run["id"]))
-    legacy_obs = agent_runs.inspect_run(state, "demo", run["id"])
+    legacy_obs = run_inspection.inspect_run(state, "demo", run["id"])
     assert legacy_obs["stage_timing"]["available"] is False
     assert legacy_obs["stage_timing"]["state"] == "not_recorded"
 
@@ -873,7 +874,7 @@ sys.stdout.flush()
     assert stored["status"] == "succeeded"
     assert stored["result_sha256"] == run["result_sha256"]
 
-    observed = agent_runs.inspect_run(state, "demo", run["id"])
+    observed = run_inspection.inspect_run(state, "demo", run["id"])
     assert observed["run"] == run
     assert observed["result"]["available"] is True
     assert observed["result"]["document"]["artifacts"]["response"] == "preserved"
@@ -1067,7 +1068,7 @@ def test_pre_launch_stage_timing_isolates_permission_error_and_dangling_symlink(
     (pre_dir / "stage-timing.json").symlink_to(tmp_path / "missing-target.json")
     failed_dangling = agent_runs.run_input(state, "demo", prepared, mode="text-only", timeout=10, run_id=fixed_id)
     assert failed_dangling["status"] == "failed"
-    stored = agent_runs.inspect_run(state, "demo", fixed_id)
+    stored = run_inspection.inspect_run(state, "demo", fixed_id)
     assert stored["run"]["status"] == "failed"
     assert stored["run"]["finished"] is not None
     assert stored["stage_timing"]["available"] is False
@@ -1081,7 +1082,7 @@ def test_pre_launch_stage_timing_isolates_permission_error_and_dangling_symlink(
     finally:
         runs_dir.chmod(0o700)
     assert failed_locked["status"] == "failed"
-    stored_locked = agent_runs.inspect_run(state, "demo", locked_id)
+    stored_locked = run_inspection.inspect_run(state, "demo", locked_id)
     assert stored_locked["run"]["status"] == "failed"
     assert stored_locked["run"]["finished"] is not None
     assert stored_locked["stage_timing"]["available"] is False
@@ -1158,7 +1159,7 @@ sys.stdout.flush()
         raise OSError("simulated live tailer open failure")
 
     monkeypatch.setattr(agent_backends.CodexBackend, "command", python_command)
-    monkeypatch.setattr(processes, "_OutputTailer", fail_tailer_open)
+    monkeypatch.setattr(process_streams, "_OutputTailer", fail_tailer_open)
     run = agent_runs.run_input(state, "demo", prepared, mode="text-only", timeout=10, codex_bin=str(fake_codex))
     assert run["status"] == "succeeded", run.get("error")
     timing = run["stage_timing"]

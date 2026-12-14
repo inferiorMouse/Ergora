@@ -25,7 +25,15 @@
 
 `graph.kernel.RoundPlan` 校验冻结的依赖图，区分嵌套工作流的进入和完成，解析叶节点依赖、受阻输出与修订范围。`RoundFrame` 绑定端口并跟踪已完成、等待和运行中的节点。`run_round` 按清单顺序分配空闲并发名额，在两次提交之间检查 STOP，返回前等待两个工作线程池全部结束。
 
-`agents.graphs` 核验独立执行的预留记录，恢复时重建原始端口值。`autopilot._scheduler` 持久化尝试记录，检查人工关卡并管理工作区锁。两者均提供预留、分派、结算和控制回调。协调器不依赖这两个调用方。
+独立工作流由 `agents.graphs` 启动和恢复。`graph_bindings` 应用选定策略，`graph_inputs` 重建叶输入，`graph_execution` 预留并结算节点。`graph_routes` 持久化操作员决策，`graph_verification` 执行固定检查的原始截止时间。离线检查通过 `graph_inspection`、`graph_recovery` 和 `graph_followup` 核验原始记录。Autopilot 向同一协调器提供自己的回调。
+
+## Agent 调用与进程所有权
+
+- `agents.run_admission` 检查角色与输入，`runs` 调用后端，`run_records` 发布尝试产物，`run_inspection` 负责读取。`session_dispatch` 在启动 `session_worker` 前预留每个回合。`session_records` 和 `continuations` 核验原始授权和父回合。
+- `agents.mcp_scope` 冻结读取授权。`mcp` 中的标准输入输出服务打开 `mcp_view.ResourceView`，由资源、分页和搜索模块限制字节数。`mcp_audit` 核验实际投递的字节范围，`run_delivery` 将其绑定到原始尝试和时限。
+- `agents.repo_views` 发布描述符。`git_object_store` 经常驻工作进程读取 Git 树，`git_proxy` 验证套接字客户端。Git 配置与对象探测共用 `evidence.git_commands` 回收子进程，并使用 `storage.git` 的离线命令和流量限制。
+- `runtime.processes` 管理命令生命周期。`process_identity` 核验进程代次，`process_tree` 回收后代，`process_streams` 限制输出观测。Linux 通过 `subreaper` 与 `subreaper_child` 完成启动握手和清理回执。`detached_spawn` 保持启动线程存活。`windows_command` 将子进程加入 Job 后才发送输入。
+- `graph.history` 的可选在线回执读取器通过 `temporal_runs`、`temporal_tasks` 和 `temporal_activities` 核验原始服务记录。离线检查与本地执行不加载该 SDK。
 
 ## Autopilot 分派与证据
 

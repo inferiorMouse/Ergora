@@ -10,7 +10,7 @@ from typing import Any
 
 import ergora.agents.backends as agent_backends
 import ergora.definitions.workflows as workflow_definitions
-from ergora.agents import mcp
+from ergora.agents import mcp_scope
 from ergora.autopilot import _agent_receipts, _grants, _provenance, profiles
 from ergora.configuration import validation as contracts
 from ergora.storage.state import State
@@ -115,7 +115,7 @@ def _packet_prompt_tools(run: dict, leaf: dict) -> list[str]:
     context = run["initial_context"]
     external = leaf.get("depends_on") or _grants.spilled_evidence(context) or _grants.spilled_context(context, leaf)
     repo = "repo_view" in context or _agent_receipts.requires_candidate_repo_view(run, leaf)
-    return mcp.scope_tools({"query": True} if external else None, {} if repo else None)
+    return mcp_scope.scope_tools({"query": True} if external else None, {} if repo else None)
 
 
 def _leaf_by_path(run: dict[str, Any], path: str) -> dict[str, Any]:

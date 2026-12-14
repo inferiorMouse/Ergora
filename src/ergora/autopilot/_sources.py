@@ -11,7 +11,7 @@ from contextlib import suppress
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from ergora.agents import mcp as task_mcp
+from ergora.agents import repo_views
 from ergora.autopilot import _projections
 from ergora.autopilot._types import MAX_CONTEXT_FILE_BYTES, MAX_TOTAL_CONTEXT_BYTES
 from ergora.storage.assets import (
@@ -381,7 +381,7 @@ def _repo_view_rel_paths(repo_view: dict[str, Any] | Path) -> list[str]:
         view = repo_view
     else:
         return []
-    return task_mcp.repo_view_inventory_paths(view) if isinstance(view, dict) else []
+    return repo_views.repo_view_inventory_paths(view) if isinstance(view, dict) else []
 
 
 def record_repo_view_ci_dirs(context: dict[str, Any], repo: Path, repo_view: dict[str, Any] | Path) -> None:
@@ -433,7 +433,7 @@ def freeze_repo_view(directory: Path, repo: Path, request: dict) -> dict:
     if os.name == "posix":
         artifacts.chmod(0o700)
     try:
-        view = task_mcp.materialize_repo_view(repo, request["commit"], artifacts / "repo", paths=request.get("paths"))
+        view = repo_views.materialize_repo_view(repo, request["commit"], artifacts / "repo", paths=request.get("paths"))
     except ValueError as error:
         raise ValueError(f"Cannot freeze repo_view at {request['commit']} in the project repository: {error}") from error
     write_immutable_record(artifacts / "repo-view.json", view)

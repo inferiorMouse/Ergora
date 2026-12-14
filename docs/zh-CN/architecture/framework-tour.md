@@ -8,7 +8,7 @@
 
 ## 分派就绪叶节点
 
-独立运行器 `agents.graphs` 和 Autopilot 调度器均调用 `graph.kernel.run_window`。所有者先处理已完成工作，再按剩余全局及祖先并发限额预留依赖已满足的节点。原始预留先于发送。`RENDER_POLICY_V3` 将共享资源和任务上下文置于本次分派文本之前。`resource_meter` 为该次尝试记录字节数、剩余容量、耗时毫秒数及轮次。
+独立运行器 `agents.graph_execution` 和 Autopilot 调度器均调用 `graph.kernel.run_round`。所有者先处理已完成工作，再按剩余全局及祖先并发限额预留依赖已满足的节点。原始预留先于发送。`definitions.workflows.RENDER_POLICY` 将共享资源和任务上下文置于本次分派文本之前。`resource_meter` 为该次尝试记录字节数、剩余容量、耗时毫秒数及轮次。
 
 ## 决定下一轮
 

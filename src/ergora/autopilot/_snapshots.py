@@ -12,7 +12,7 @@ from itertools import chain
 from pathlib import Path
 from typing import Any
 
-from ergora.agents import mcp as task_mcp
+from ergora.agents import mcp_resources
 from ergora.autopilot import _evidence, _grants, _patches, _projections, _sources, _views, profiles
 from ergora.autopilot._types import (
     MAX_CONTEXT_FILE_BYTES,
@@ -397,7 +397,7 @@ def _context_file(repo: Path, source: str, remaining: int, staging: Path | None,
     path = check_input_path(repo / source, repo)
     before = path.stat()
     entry: dict[str, Any]
-    if before.st_size > task_mcp.MAX_CONTEXT_ARTIFACT_BYTES:
+    if before.st_size > mcp_resources.MAX_CONTEXT_ARTIFACT_BYTES:
         raise ValueError(f"Context file {source} exceeds the 8 MiB limit")
     if before.st_size <= min(remaining, MAX_CONTEXT_FILE_BYTES):
         raw = read_regular_bytes(path, max_bytes=min(remaining, MAX_CONTEXT_FILE_BYTES), reject_symlink_ancestors=True)
@@ -421,8 +421,8 @@ def _context_file(repo: Path, source: str, remaining: int, staging: Path | None,
             output.flush()
             os.fsync(output.fileno())
         (root / locator).chmod(0o400)
-        raw = read_regular_bytes(root / locator, max_bytes=task_mcp.MAX_CONTEXT_ARTIFACT_BYTES, reject_symlink_ancestors=True)
-        preview = task_mcp.context_preview(source, raw)
+        raw = read_regular_bytes(root / locator, max_bytes=mcp_resources.MAX_CONTEXT_ARTIFACT_BYTES, reject_symlink_ancestors=True)
+        preview = mcp_resources.context_preview(source, raw)
         handle = LocalReadOnlyArtifactStore().register(root, locator, block_table_dir=staging / "blocks",
             media_type="text/plain", provenance={"source": source}, sealed_readonly=True)
         if hashlib.sha256(raw).hexdigest() != handle["sha256"]:

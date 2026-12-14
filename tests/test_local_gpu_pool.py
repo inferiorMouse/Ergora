@@ -25,7 +25,7 @@ from fixtures.gpu_support import (
     fake_pool,
 )
 
-from ergora.runtime import budget_clock, processes
+from ergora.runtime import budget_clock, process_identity
 from ergora.runtime import gpu_pool as local_gpu_pool
 
 pytestmark = pytest.mark.skipif(sys.platform != 'linux', reason='Linux local GPU resource-owner contract')
@@ -62,7 +62,7 @@ def _origin(tmp_path):
             'attempt_ref': reference('attempt.json'), 'authorization_ref': reference('authorization.json'),
             'source_sha256': 'a' * 64, 'config_sha256': 'b' * 64,
             'clock': budget_clock.authorize(30), 'wall_seconds': 30, 'cleanup_reserve_seconds': 2,
-            'owner_identity': processes.identity(os.getpid())}
+            'owner_identity': process_identity.identity(os.getpid())}
 
 
 @pytest.mark.parametrize('legacy_bytes', [b'{"devices":[0,1]}\n', b'not-complete-json{'])
@@ -113,7 +113,7 @@ def test_configured_universe_and_ordered_subset_identity_are_not_fixed_to_eight(
         assert all(row['memory']['available'] is False for row in observation['availability']['nvml']['devices'])
         origin = _origin(tmp_path)
         ordered = [configuration['device_uuids'][-1], configuration['device_uuids'][0]]
-        identity = processes.identity(os.getpid())
+        identity = process_identity.identity(os.getpid())
         request_id, lease_id = pool.request_identity(origin, ordered, identity, 'c' * 64)
         assert (request_id, lease_id) == pool.request_identity(origin, ordered, identity, 'c' * 64)
         assert (request_id, lease_id) != pool.request_identity(origin, list(reversed(ordered)), identity, 'c' * 64)
@@ -124,7 +124,7 @@ def test_resource_only_request_cannot_grant_without_its_original_live_guard(tmp_
     with fake_pool(tmp_path) as (pool, configuration, child):
         origin = _origin(tmp_path)
         selected = [configuration['device_uuids'][1], configuration['device_uuids'][0]]
-        request_id, lease_id = pool.request_identity(origin, selected, processes.identity(os.getpid()), 'c' * 64)
+        request_id, lease_id = pool.request_identity(origin, selected, process_identity.identity(os.getpid()), 'c' * 64)
         result = pool.request({'request_id': request_id, 'origin': origin, 'ordered_device_uuids': selected,
                                'guard_ready_ref': {'relative_path': f'proofs/{lease_id}/ready.json',
                                                    'raw_sha256': 'd' * 64}})
@@ -512,7 +512,7 @@ def test_sentinel_unlink_failure_retains_exact_fence_until_original_close_comple
 def test_ready_proof_with_wrong_guard_birth_cannot_bind_the_actual_socket_peer(tmp_path):
     with fake_pool(tmp_path) as (pool, configuration, _child):
         origin = _origin(tmp_path)
-        peer = processes.identity(os.getpid())
+        peer = process_identity.identity(os.getpid())
         wrong_birth = dict(peer, start_ticks=str(int(peer['start_ticks']) + 1))
         selected = configuration['device_uuids'][:1]
         request_id, lease_id = pool.request_identity(origin, selected, wrong_birth, 'c' * 64)
@@ -675,7 +675,7 @@ def test_old_client_snapshot_cannot_route_across_actual_owner_recovery(tmp_path,
             observed = pool.inspect()
             assert observed['owner_epoch'] == original['owner_epoch'] + 1
             assert restarted is not None
-            assert observed['current_owner'] == processes.identity(restarted.pid)
+            assert observed['current_owner'] == process_identity.identity(restarted.pid)
             assert observed['requests'] == []
         finally:
             if restarted is not None:
@@ -694,7 +694,7 @@ def test_journal_owner_cannot_bind_a_foreign_actual_socket_peer(tmp_path):
                 with pytest.raises(ValueError):
                     pool.inspect()
                 assert child.poll() is None
-                assert pool.current_owner == processes.identity(child.pid)
+                assert pool.current_owner == process_identity.identity(child.pid)
             finally:
                 assert path.stat().st_ino == inode
                 path.unlink()

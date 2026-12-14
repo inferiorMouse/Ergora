@@ -19,6 +19,7 @@ import pytest
 from fixtures import autopilot_support as persistence
 from fixtures.autopilot_support import install_reader, install_training_dag, mutate_run
 
+import ergora.agents.runs as agent_runs
 import ergora.definitions.workflows as workflow_definitions
 from ergora.agents import invocation
 from ergora.autopilot import (
@@ -1775,7 +1776,7 @@ def test_owner_run_loss_cannot_downgrade_to_legacy_handoff(tmp_path, monkeypatch
 def test_owner_run_binds_retained_revision_and_acceptance_after_interruption(tmp_path, monkeypatch, capsys):
     state, _ = _make_project(tmp_path)
     prompt_log = _install_stub_backends(tmp_path, monkeypatch)
-    run_input = _dispatch.agent_runs.run_input
+    run_input = agent_runs.run_input
     launches = []
 
     def inspect_first_launch(state, project, input_dir, **kwargs):
@@ -1791,7 +1792,7 @@ def test_owner_run_binds_retained_revision_and_acceptance_after_interruption(tmp
         launches.append(kwargs["run_id"])
         return run_input(state, project, input_dir, **kwargs)
 
-    monkeypatch.setattr(_dispatch.agent_runs, "run_input", inspect_first_launch)
+    monkeypatch.setattr(agent_runs, "run_input", inspect_first_launch)
     paused = _start_owner_run(state, tmp_path, capsys, auto_advance=True)
     run_id = paused["run_id"]
     run_dir, _ = _store.load_run_state(state, run_id)
@@ -1876,7 +1877,7 @@ def test_owner_run_retries_only_the_unchanged_unsent_reservation(tmp_path, monke
     attempt, = prepared["prepared_reservation"]["attempts"]
     assert not any(e["event"] == "leaf_dispatched" for e in persistence.events(run_dir))
     assert not prompt_log.exists()
-    run_input = _dispatch.agent_runs.run_input
+    run_input = agent_runs.run_input
     launches = []
 
     def inspect_launch(state, project, directory, **kwargs):
@@ -1890,7 +1891,7 @@ def test_owner_run_retries_only_the_unchanged_unsent_reservation(tmp_path, monke
         launches.append(kwargs["run_id"])
         return run_input(state, project, directory, **kwargs)
 
-    monkeypatch.setattr(_dispatch.agent_runs, "run_input", inspect_launch)
+    monkeypatch.setattr(agent_runs, "run_input", inspect_launch)
     if outcome == "retry":
         paused = engine.advance_run(state, run_id)
         assert paused["pending_decision"]["short_node"] == "analysis/design"
@@ -2231,7 +2232,7 @@ def test_autopilot_leaves_share_frozen_attachments_after_reopen(tmp_path, monkey
     pytest.importorskip("mcp")
     from fixtures import workflow_support as ws
 
-    from ergora.agents import mcp
+    from ergora.agents import mcp_audit, mcp_view
     from ergora.autopilot import _receipts, observer_input
     from ergora.definitions import agents
 
@@ -2280,11 +2281,11 @@ def test_autopilot_leaves_share_frozen_attachments_after_reopen(tmp_path, monkey
         native = state.root / "runs" / attempt
         scope_path = native.with_suffix(".scope.json")
         scope = json.loads(scope_path.read_bytes())
-        view = mcp.ResourceView(scope, scope=scope_path)
+        view = mcp_view.ResourceView(scope, scope=scope_path)
         sibling = "architecture-reviewer" if row["node"] == "root/implementer" else "validation-implementer"
         with pytest.raises(ValueError, match="Unknown task resource"):
             view.read(f"definitions/agent/{sibling}/1.0.0/instructions.md")
-        coverage = mcp.verify_reads(scope, native.with_suffix(".mcp-native.jsonl").read_bytes())["attachments"]
+        coverage = mcp_audit.verify_reads(scope, native.with_suffix(".mcp-native.jsonl").read_bytes())["attachments"]
         assert {item["sha256"] for item in coverage.values()} == bodies.keys()
         for uri, item in coverage.items():
             body = bodies[item["sha256"]]
@@ -2807,7 +2808,7 @@ def test_handoff_requires_original_ceiling_decision(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("source", ["project_binding", "explicit_config", "implicit_model", "changed_after_booking"])
 def test_native_reviewer_uses_binding_admitted_before_upgrade(tmp_path, monkeypatch, source):
-    from ergora.agents import runs
+    from ergora.agents import run_inspection
     from ergora.agents.backend_adapters.codex import CodexBackend
     from ergora.configuration import projects
 
@@ -2844,7 +2845,7 @@ def test_native_reviewer_uses_binding_admitted_before_upgrade(tmp_path, monkeypa
         with pytest.raises(ValueError, match="admitted leaf binding"):
             engine.advance_run(cold, admitted["run_id"])
         assert not (state.root / "autopilot" / "runs" / admitted["run_id"] / "inputs").exists()
-        assert runs.runs(cold, admitted["project"]) == []
+        assert run_inspection.runs(cold, admitted["project"]) == []
         return
     if source == "changed_after_booking":
         def change_config(event):
@@ -2853,7 +2854,7 @@ def test_native_reviewer_uses_binding_admitted_before_upgrade(tmp_path, monkeypa
 
         failed = engine.advance_run(cold, admitted["run_id"], on_event=change_config)
         assert failed["status"] == "failed" and "originally admitted model" in failed["stop_reason"]
-        assert runs.runs(cold, admitted["project"]) == []
+        assert run_inspection.runs(cold, admitted["project"]) == []
         return
     if source == "project_binding":
         # Project revision changed after admission, so advance_run fails closed on revision drift rather than switching models.
@@ -2862,7 +2863,7 @@ def test_native_reviewer_uses_binding_admitted_before_upgrade(tmp_path, monkeypa
         return
     final = engine.advance_run(cold, admitted["run_id"])
     assert final["status"] == "completed", final.get("stop_reason")
-    native = runs.inspect_run(cold, final["project"], final["node_states"][route["path"]]["last_run_id"])["run"]
+    native = run_inspection.inspect_run(cold, final["project"], final["node_states"][route["path"]]["last_run_id"])["run"]
     assert (native["binding"]["tool"], native["binding"]["model"], native["policy"]["mode"]) == (
         route["tool"], "gpt-5.4", route["mode"])
     directory = _store.run_dir(cold, final["run_id"])

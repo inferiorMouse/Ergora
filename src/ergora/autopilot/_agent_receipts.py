@@ -10,8 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ergora.agents import runs as agent_runs
-from ergora.agents.mcp import INCOMPLETE_EVIDENCE_DELIVERY, require_external_read
+from ergora.agents import run_delivery, run_inspection
+from ergora.agents.mcp_audit import INCOMPLETE_EVIDENCE_DELIVERY, require_external_read
 from ergora.autopilot import (
     _evidence,
     _grants,
@@ -465,7 +465,7 @@ def _verify_provenance(original: dict, run: dict, path: str) -> None:
 
 def _inspect_original(state: State, project: str, run_id: str, path: str) -> dict:
     try:
-        return agent_runs.inspect_run(state, project, run_id)
+        return run_inspection.inspect_run(state, project, run_id)
     except (agent_sources.RunNotFound, agent_sources.ArtifactIdentityError, FileNotFoundError) as error:
         raise ReceiptVerificationError(path, f"original Agent receipt could not be verified: {error}") from error
     except ValueError as error:
@@ -753,7 +753,7 @@ def verify_host_validation_receipt(
         if policy.mode == "task-mcp":
             if state is None or not policy.mcp_identity:
                 raise ValueError("Missing original trial review reservation")
-            agent_runs.verify_rejected_task_mcp_delivery(
+            run_delivery.verify_rejected_task_mcp_delivery(
                 state, record["project"], record["id"], input_digest=record["input_digest"], **policy.mcp_identity,
             )
         try:
@@ -769,7 +769,7 @@ def verify_host_validation_receipt(
         if state is None or not policy.mcp_identity or policy.mode != "task-mcp":
             raise ValueError("Missing read-only Task MCP reservation")
         artifacts = (observed["input"].get("leaf_envelope") or {}).get("workspace_artifacts")
-        receipt = agent_runs.verify_task_mcp_incomplete_delivery_receipt(
+        receipt = run_delivery.verify_task_mcp_incomplete_delivery_receipt(
             state, record["project"], record["id"], input_digest=record["input_digest"], **policy.mcp_identity,
             verify_external=lambda reads: validate_review_delivery(result["document"], record["role"], policy,
                                                                    {"workspace_artifacts": artifacts, "external_reads": reads}),
@@ -960,11 +960,11 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict) -> VerifiedLeafReceip
             )
         except (OSError, ValueError) as error:
             raise ReceiptVerificationError(path, str(error)) from error
-        grant = agent_runs.task_mcp_grant_digest(external_artifacts=external, repo_view=repo)
+        grant = run_delivery.task_mcp_grant_digest(external_artifacts=external, repo_view=repo)
         if grant != node.get("grant_sha256"):
             raise ReceiptVerificationError(path, "Task MCP grant differs from the reservation")
         try:
-            verified = agent_runs.verify_task_mcp_receipt(state, run["project"], run_id, input_digest=supplied["digest"],
+            verified = run_delivery.verify_task_mcp_receipt(state, run["project"], run_id, input_digest=supplied["digest"],
                 parent_run_id=run["run_id"], instance=path, dispatch_round=dispatch_round, grant_sha256=grant)
             verify_workspace_artifact_reads(
                 verified,

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from ergora.agents import mcp as task_mcp
+from ergora.agents import mcp_resources, repo_views
 from ergora.autopilot import _grants, _patches, _projections, _rounds, _sources
 from ergora.autopilot._types import RUN_ID_RE
 from ergora.autopilot.workspace import identity as ws_identity
@@ -82,7 +82,7 @@ def _verify_materialized_repo_members(view: dict[str, Any]) -> None:
         if type(size) is not int or size < 0 or not isinstance(digest, str):
             raise ValueError("Workspace repository view member metadata is malformed")
         total_bytes += size
-        if total_bytes > task_mcp.MAX_REPO_BYTES:
+        if total_bytes > repo_views.MAX_REPO_BYTES:
             raise ValueError("Workspace repository view inventory exceeds size limit")
         try:
             with VerifiedBlockFile(
@@ -122,9 +122,9 @@ def verify_workspace_repo_ref(
         raise ValueError("Workspace repository view differs from its original capture")
     if verify:
         if view.get("mode") == "git-objects":
-            task_mcp.verify_repo_materialization(view, check_git=True, verify_blobs=True)
+            repo_views.verify_repo_materialization(view, check_git=True, verify_blobs=True)
         else:
-            task_mcp.verify_repo_materialization(view)
+            repo_views.verify_repo_materialization(view)
             _verify_materialized_repo_members(view)
     return view
 
@@ -357,7 +357,7 @@ def leaf_read_grants(
             external.update(extra)
     for receipt in views.receipts.values():
         _patches.check_workspace_capture_exclusions_for_receipt(run, leaf, receipt, projection)
-    if task_mcp.remaining_external_slots(external) < 0:
+    if mcp_resources.remaining_external_slots(external) < 0:
         raise ValueError("Combined external artifacts exceed handle limit")
     view = (
         None

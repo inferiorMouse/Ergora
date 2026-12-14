@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import ergora.definitions.workflows as workflow_definitions
-from ergora.agents import mcp
+from ergora.agents import mcp_resources
 from ergora.autopilot import (
     _agent_receipts,
     _feedback,
@@ -265,7 +265,7 @@ def _fit_upstream_entries(
         actual, producer = _first_overflow_producer(run, leaf, entries, sizing, effective_limit)
         _raise_upstream_capacity_error(run, leaf, actual, producer, run_dir=ctx.run_dir)
     existing_external, _ = _views.leaf_read_grants(ctx.run_dir, run, leaf)
-    max_new = mcp.remaining_external_slots(existing_external or {})
+    max_new = mcp_resources.remaining_external_slots(existing_external or {})
     spilled_indices: set[int] = set()
     spilled_bytes = 0
     actual = _compiled_upstream_bytes(run, leaf, inline_lines, diagnostic, composition)

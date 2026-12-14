@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ergora.agents import flow_map, mcp
+from ergora.agents import flow_map, mcp_scope, mcp_view
 from ergora.autopilot import _scheduler, _store, _views
 from ergora.definitions import agents, skills, workflows
 from ergora.development.dags import ReviewDAG
@@ -519,8 +519,8 @@ def test_template_forge_compiles_scoped_ports_and_delivers_the_method(template_f
     assert selected['request']['instance'] == path and selected['prompt'].endswith(payload.decode())
     assert selected['prompt'].count(raw.decode()) == 1
     scope = tmp_path / f'{run_id}.scope.json'
-    frozen = mcp.freeze(selected, run_id, scope)
-    view = mcp.ResourceView.load(scope, frozen['sha256'])
+    frozen = mcp_scope.freeze(selected, run_id, scope)
+    view = mcp_view.ResourceView.load(scope, frozen['sha256'])
     uri = f"definitions/workflow/{_FORGE_ROOT}/{graph['root']['version']}/{_FORGE_METHOD}"
     assert view.read(uri)['content'].encode() == raw
     assert all(entry['inlined_in_prompt'] for entry in view.list()['files'])
@@ -788,8 +788,8 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
         selected = workflows.inspect_input(source, material=True)
         assert selected['request']['instance'] == path and selected['prompt'].endswith(payload.decode())
         scope = tmp_path / f'{run_id}.scope.json'
-        frozen = mcp.freeze(selected, run_id, scope)
-        view = mcp.ResourceView.load(scope, frozen['sha256'])
+        frozen = mcp_scope.freeze(selected, run_id, scope)
+        view = mcp_view.ResourceView.load(scope, frozen['sha256'])
         assert all(entry['inlined_in_prompt'] for entry in view.list()['files'])
 
 
@@ -833,8 +833,8 @@ def test_dev_loop_attaches_shared_rca_skill_for_troubleshooting_and_diagnosis_on
     )
     selected = workflows.inspect_input(source, material=True)
     scope = tmp_path / f'{run_id}.scope.json'
-    frozen = mcp.freeze(selected, run_id, scope)
-    view = mcp.ResourceView.load(scope, frozen['sha256'])
+    frozen = mcp_scope.freeze(selected, run_id, scope)
+    view = mcp_view.ResourceView.load(scope, frozen['sha256'])
     rca_digest = digest_tree(shared_rca)[0]
     assert view.read(f'definitions/shared-skills/ergora-root-cause-diagnosis/{rca_digest}/SKILL.md')['content'].encode() == rca_raw
 

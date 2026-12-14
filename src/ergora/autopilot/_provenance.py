@@ -6,10 +6,9 @@ from pathlib import Path
 from typing import Any
 
 import ergora.agents.backends as agent_backends
-import ergora.agents.graphs as graphs
-import ergora.agents.runs as agent_runs
 import ergora.configuration.catalog as catalog
 import ergora.definitions.workflows as workflow_definitions
+from ergora.agents import graph_bindings, run_admission
 from ergora.agents.backend_adapters.quota import PROVIDER_QUOTA_EXHAUSTED
 from ergora.autopilot import _events, _records
 from ergora.development.review import ledger
@@ -472,7 +471,7 @@ def validate_fallback_binding(
     if fallback_model is not None:
         candidate["model"] = fallback_model
     elif fallback_backend == "codex":
-        resolved_model = graphs.effective_leaf_model(candidate, codex_config, leaf_mode)
+        resolved_model = graph_bindings.effective_leaf_model(candidate, codex_config, leaf_mode)
         if resolved_model is not None:
             candidate["model"] = resolved_model
     pins = read_admitted_leaf_bindings(run_dir, run)
@@ -481,7 +480,7 @@ def validate_fallback_binding(
         if admitted_binding.get("tool") == "codex" and admitted_binding.get("sandbox") == "current-container":
             candidate["sandbox"] = "current-container"
     _apply_switched_minimum(candidate, instance.get("invocation_minimum"))
-    agent_runs.preflight_graph_leaf(
+    run_admission.preflight_graph_leaf(
         instance,
         codex_config,
         binding=candidate,

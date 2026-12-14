@@ -11,7 +11,7 @@ import signal
 import sys
 from pathlib import Path
 
-from ergora.runtime import budget_clock, processes
+from ergora.runtime import budget_clock, process_identity
 from ergora.runtime import gpu_guard as guard
 from ergora.runtime import gpu_pool as pool
 
@@ -55,7 +55,7 @@ def run(setup, signal_requested):
         raise ValueError('Unsupported fixture setup')
     _exact(setup['origin'], _ORIGIN_FIELDS, 'origin')
     _exact(setup['command'], {'argv', 'cwd', 'env'}, 'command')
-    origin = {**setup['origin'], 'owner_identity': processes.identity(os.getpid())}
+    origin = {**setup['origin'], 'owner_identity': process_identity.identity(os.getpid())}
     if (origin['kind'] != 'supervised-command'
             or not isinstance(origin['operation_id'], str) or not origin['operation_id']
             or type(origin['wall_seconds']) is not int or origin['wall_seconds'] <= 0
@@ -112,7 +112,7 @@ def run(setup, signal_requested):
 
     def authorize(original_origin):
         if (pool._encode(original_origin) != frozen_origin
-                or processes.identity(os.getpid()) != original_origin['owner_identity']
+                or process_identity.identity(os.getpid()) != original_origin['owner_identity']
                 or stop_requested()):
             raise ValueError('Original fixture owner stopped or its identity changed')
         if pool._remaining(original_origin) <= 0:
@@ -151,7 +151,7 @@ def run(setup, signal_requested):
                 or source_paths[1] != Path(argv[1]) or not Path(argv[1]).is_absolute()):
             raise ValueError('Fixture source bytes must include this owner and the actual payload')
         guard_paths = {guard._artifact(reference) for reference in setup['guard_source_refs']}
-        if not {Path(guard.__file__).absolute(), Path(processes.__file__).absolute()}.issubset(guard_paths):
+        if not set(pool.GUARD_SOURCES).issubset(guard_paths):
             raise ValueError('Fixture requires the actual installed guard and process implementation')
         guard._artifact(setup['config_ref'])
         source_sha256 = pool._sha(sources)

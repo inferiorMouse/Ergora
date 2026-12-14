@@ -8,9 +8,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import ergora.agents.runs as agent_runs
 import ergora.configuration.projects as projects
 from ergora import __version__
+from ergora.agents import run_inspection, session_records
 from ergora.execution.capabilities import execution_capability_matrix
 from ergora.interfaces.brand import GLYPH_COMPACT_ASCII, brand_payload
 from ergora.interfaces.keybindings import (
@@ -107,7 +107,7 @@ def _latest_session_id(state: State, project_id: str | None) -> str | None:
     if not project_id:
         return None
     try:
-        payload = agent_runs.sessions(state, project_id, after=0, limit=1)
+        payload = session_records.sessions(state, project_id, after=0, limit=1)
     except Exception:
         return None
     items = payload.get("sessions", []) if isinstance(payload, dict) else []
@@ -178,7 +178,7 @@ def handle_status(args: Any) -> int:
     runs: list[dict[str, Any]] = []
     if active:
         try:
-            runs = agent_runs.runs(state, active)
+            runs = run_inspection.runs(state, active)
         except Exception:
             runs = []
     payload = {
@@ -204,7 +204,7 @@ def handle_resume(args: Any) -> int:
     sessions_list: list[dict[str, Any]] = []
     if project_id:
         try:
-            res = agent_runs.sessions(state, project_id, after=0, limit=20)
+            res = session_records.sessions(state, project_id, after=0, limit=20)
             if isinstance(res, dict):
                 sessions_list = list(res.get("sessions", []))
         except Exception:
