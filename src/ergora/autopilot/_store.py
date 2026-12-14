@@ -932,11 +932,13 @@ def _snapshot_review_packet(
         )
     entries.extend(context_entries)
     diff_text = str(packet["source"].get("diff") or "")
+    diff_name = f"{prefix}-diff.patch"
+    diff_bytes = len(diff_text.encode("utf-8"))
     if diff_text:
         diff_sources = [*change_sources, *_extract_unified_diff_paths(diff_text.split("\n"))]
         entries.append(
             _make_frozen_evidence_entry(
-                f"{prefix}-diff.patch", diff_text, max_bytes=max_entry_bytes, source_paths=diff_sources,
+                diff_name, diff_text, max_bytes=max_entry_bytes, source_paths=diff_sources,
             )
         )
     metadata = {
@@ -947,6 +949,8 @@ def _snapshot_review_packet(
         "checks": packet["coverage"]["checks"],
         "diagnostics": diagnostics,
         "evidence_names": [str(doc["name"]) for doc in ev_docs],
+        **({"diff_name": diff_name, "diff_sha256": str(packet["source"]["diff_sha256"]), "diff_bytes": diff_bytes}
+           if diff_text else {}),
     }
     return entries, metadata
 

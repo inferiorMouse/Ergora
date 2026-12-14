@@ -1357,9 +1357,11 @@ def start_run(
             _initialize_incumbent(run)
             specialist_selection.verify_frozen_selection(checked, run, _scheduler.extract_leaves)
             _projections.validate_manifest_projections(run, checked["composition"], checked["manifest"]["root"])
+            _dispatch.freeze_packet_diff_delivery_plan(run, checked["composition"])
             prompt_budgets = _dispatch.compute_initial_prompt_budgets(run, checked["composition"])
             if run["initial_context"].get("recalled_lessons") and any(b["base_headroom_bytes"] < 0 for b in prompt_budgets.values()):
                 del run["initial_context"]["recalled_lessons"]
+                _dispatch.freeze_packet_diff_delivery_plan(run, checked["composition"])
                 prompt_budgets = _dispatch.compute_initial_prompt_budgets(run, checked["composition"])
             _dispatch.check_initial_prompt_capacity(run, checked["composition"], prompt_budgets)
             admission["prompt_budgets"] = prompt_budgets

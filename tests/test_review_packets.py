@@ -1330,3 +1330,119 @@ def test_sha256_git_objects_are_verified_without_assuming_sha1_width(tmp_path):
                                     requirements=requirements, destination=tmp_path / "review")
     assert result["repository"]["object_format"] == "sha256" and len(head) == 64
     assert review_packets.verify(tmp_path / "review")["packet_sha256"] == result["packet_sha256"]
+
+
+def test_review_prepare_5mb_default_measured_overflow_hint_and_cli_help(tmp_path, capsys):
+    """Default review preparation succeeds up to 5 MB and reports exact/lower-bound measured bytes on overflow."""
+    from ergora.interfaces import cli
+    from ergora.storage.git import GitMaterials, GitMaterialSizeError
+
+    parser = cli.parser()
+    with pytest.raises(SystemExit) as help_exc:
+        parser.parse_args(["run", "review", "prepare", "--help"])
+    assert help_exc.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "UTF-8 requirements file" in help_text
+    assert "5000000" in help_text
+
+    # 2.2 MB of source blobs exceeds old 1 MB default but prepares cleanly under the 5 MB review default.
+    repo = tmp_path / "repo-5mb"
+    repo.mkdir()
+    git(repo, "init", "-q", "--initial-branch=main")
+    (repo / "module_a.txt").write_text("a" * 800_000 + "\n", encoding="utf-8")
+    git(repo, "add", ".")
+    base = commit(repo, "base")
+    (repo / "module_a.txt").write_text("a" * 799_990 + "CHANGED_A\n", encoding="utf-8")
+    (repo / "module_b.txt").write_text("b" * 700_000 + "\n", encoding="utf-8")
+    git(repo, "add", ".")
+    head = commit(repo, "head")
+    req = tmp_path / "requirements.md"
+    req.write_text("Review large change cleanly.\n", encoding="utf-8")
+
+    packet_dir = tmp_path / "packet-default"
+    prepared = review_packets.prepare(
+        repo, repository_id="local/large", base=base, head=head, requirements=req, destination=packet_dir,
+    )
+    assert prepared["changes"] == 2
+    shutil.rmtree(repo)
+    verified = review_packets.verify(packet_dir, sha256=prepared["packet_sha256"])
+    assert verified["packet_sha256"] == prepared["packet_sha256"]
+
+    # Exact overflow hint from repository_sources (--batch-check) and lower-bound overflow from streaming read.
+    repo_over = tmp_path / "repo-over"
+    repo_over.mkdir()
+    git(repo_over, "init", "-q", "--initial-branch=main")
+    (repo_over / "f.txt").write_text("x" * 12_000 + "\n", encoding="utf-8")
+    git(repo_over, "add", ".")
+    b2 = commit(repo_over, "base")
+    (repo_over / "f.txt").write_text("y" * 12_000 + "\n", encoding="utf-8")
+    git(repo_over, "add", ".")
+    h2 = commit(repo_over, "head")
+
+    out_fail = tmp_path / "packet-over"
+    with pytest.raises(ValueError) as exc_exact:
+        review_packets.prepare(
+            repo_over, repository_id="local/over", base=b2, head=h2, requirements=req,
+            destination=out_fail, max_source_bytes=5_000,
+        )
+    msg_exact = str(exc_exact.value)
+    assert "requires " in msg_exact and "5,000 bytes" in msg_exact and "--max-source-bytes 5000000" in msg_exact
+    assert not out_fail.exists()
+
+    # Streaming lower-bound overflow on GitMaterials.read().
+    reader = GitMaterials(repo_over, max_bytes=4_096)
+    with pytest.raises(GitMaterialSizeError) as exc_stream:
+        reader.read("diff", "--no-ext-diff", "--no-textconv", b2, h2, "--")
+    assert exc_stream.value.is_lower_bound is True
+    assert exc_stream.value.limit_bytes == 4_096
+    assert (exc_stream.value.measured_bytes or 0) > 4_096
+    assert "at least " in str(exc_stream.value) and "--max-source-bytes 5000000" in str(exc_stream.value)
+
+
+def test_review_prepare_bounded_rename_aware_diff_preserves_canonical_inventory_and_sha256(tmp_path):
+    """Textual diff uses bounded rename detection while canonical changes, old/new blobs, and ancestor AGENTS.md stay intact."""
+    for fmt in ("sha1", "sha256"):
+        repo = tmp_path / f"rename-{fmt}"
+        repo.mkdir()
+        git(repo, "init", "-q", "--initial-branch=main", f"--object-format={fmt}")
+        (repo / "old_dir").mkdir()
+        (repo / "old_dir" / "AGENTS.md").write_text("Old directory guidance.\n", encoding="utf-8")
+        pure_body = "".join(f"line_{i:04d} = {i}\n" for i in range(400))
+        edited_body = "".join(f"item_{i:04d} = {i * 2}\n" for i in range(400))
+        (repo / "old_dir" / "pure.py").write_text(pure_body, encoding="utf-8")
+        (repo / "old_dir" / "edited.py").write_text(edited_body, encoding="utf-8")
+        git(repo, "add", ".")
+        base = commit(repo, "base")
+
+        (repo / "new_dir").mkdir()
+        (repo / "new_dir" / "AGENTS.md").write_text("New directory guidance.\n", encoding="utf-8")
+        (repo / "old_dir" / "pure.py").rename(repo / "new_dir" / "pure.py")
+        (repo / "old_dir" / "edited.py").unlink()
+        (repo / "new_dir" / "edited.py").write_text(
+            edited_body.replace("item_0010 = 20\n", "item_0010 = 999\n"), encoding="utf-8",
+        )
+        git(repo, "add", ".")
+        head = commit(repo, "rename pure and edited")
+        req = tmp_path / f"req-{fmt}.md"
+        req.write_text("Verify bounded rename-aware diff.\n", encoding="utf-8")
+        pkt_dir = tmp_path / f"pkt-{fmt}"
+        prepared = review_packets.prepare(
+            repo, repository_id=f"local/rename-{fmt}", base=base, head=head, requirements=req, destination=pkt_dir,
+        )
+        loaded = review_packets.read(pkt_dir, sha256=prepared["packet_sha256"])["packet"]
+        # Canonical changes inventory keeps D/A entries with no R status.
+        statuses = {(c["path"], c["status"]) for c in loaded["changes"]}
+        assert ("old_dir/pure.py", "D") in statuses and ("new_dir/pure.py", "A") in statuses
+        assert ("old_dir/edited.py", "D") in statuses and ("new_dir/edited.py", "A") in statuses
+        assert all(c["status"] in ("A", "D", "M") for c in loaded["changes"])
+        # Both old and new ancestor AGENTS.md and full before/after blobs are preserved.
+        assert "old_dir/AGENTS.md" in loaded["source"]["scope"]
+        assert "new_dir/AGENTS.md" in loaded["source"]["scope"]
+        assert "old_dir/pure.py" in loaded["source"]["diff_base"]["files"]
+        assert "new_dir/pure.py" in loaded["source"]["head"]["files"]
+        # Textual diff uses rename headers and is far smaller than uncompacted delete+add (~12 KB -> < 2 KB).
+        diff_text = loaded["source"]["diff"]
+        assert "rename from old_dir/pure.py" in diff_text and "rename to new_dir/pure.py" in diff_text
+        assert "rename from old_dir/edited.py" in diff_text and "rename to new_dir/edited.py" in diff_text
+        assert "-item_0010 = 20" in diff_text and "+item_0010 = 999" in diff_text
+        assert len(diff_text.encode("utf-8")) < len(pure_body.encode("utf-8"))

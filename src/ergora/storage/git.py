@@ -842,6 +842,26 @@ def text_blob(content: bytes) -> dict:
 class GitMaterialSizeError(ValueError):
     """The complete Git material exceeds its caller's byte limit."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        measured_bytes: int | None = None,
+        limit_bytes: int | None = None,
+        is_lower_bound: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.measured_bytes = measured_bytes
+        self.limit_bytes = limit_bytes
+        self.is_lower_bound = is_lower_bound
+
+
+def _material_size_hint(measured_bytes: int) -> str:
+    if measured_bytes <= 10_000_000:
+        suggested = min(10_000_000, max(5_000_000, measured_bytes))
+        return f" Retry with --max-source-bytes {suggested}."
+    return " Complete material exceeds the 10,000,000-byte packet ceiling."
+
 
 class GitMaterials:
     """Read exact objects, never the worktree, filters or an implicit fetch."""
@@ -868,7 +888,15 @@ class GitMaterials:
                     while chunk := stream.read(65536):
                         if complete and len(content) + len(chunk) > budget:
                             process.kill()
-                            raise GitMaterialSizeError("Complete candidate material exceeds the input byte limit")
+                            observed = len(content) + len(chunk)
+                            raise GitMaterialSizeError(
+                                f"Complete candidate material exceeds the configured input byte limit of "
+                                f"{budget:,} bytes (at least {observed:,} bytes read before stopping)."
+                                f"{_material_size_hint(observed)}",
+                                measured_bytes=observed,
+                                limit_bytes=budget,
+                                is_lower_bound=True,
+                            )
                         content.extend(chunk[:max(0, budget - len(content))])
                     return bytes(content)
 
@@ -940,7 +968,13 @@ class GitMaterials:
             expected[oid] = int(fields[2])
             total += int(fields[2]) + len(header) + 2
         if total > self.max_bytes:
-            raise GitMaterialSizeError("Complete candidate material exceeds the input byte limit")
+            raise GitMaterialSizeError(
+                f"Complete candidate material requires {total:,} bytes, exceeding the configured input byte limit "
+                f"of {self.max_bytes:,} bytes.{_material_size_hint(total)}",
+                measured_bytes=total,
+                limit_bytes=self.max_bytes,
+                is_lower_bound=False,
+            )
         raw = self.read("cat-file", "--batch", input_data=requests)
         offset, blobs = 0, {}
         for oid in ordered:

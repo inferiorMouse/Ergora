@@ -1968,9 +1968,79 @@ def operator_evidence_index(items: tuple[OperatorEvidence, ...]) -> list[dict]:
     return [item.entry(ordinal) for ordinal, item in enumerate(items, 1)]
 
 
+def inlined_patch_markers(name: str, sha256: str, size: int) -> tuple[str, str]:
+    return (
+        f"<<<BEGIN UNTRUSTED REVIEW PATCH {name} (sha256={sha256}, bytes={size})>>>\n",
+        f"\n<<<END UNTRUSTED REVIEW PATCH {name} (sha256={sha256})>>>",
+    )
+
+
+def format_inlined_patch_block(name: str, sha256: str, text: str) -> str:
+    size = len(text.encode("utf-8"))
+    start, end = inlined_patch_markers(name, sha256, size)
+    return f"{start}{text}{end}"
+
+
+def build_inlined_evidence_proofs(prompt: bytes, items: tuple[OperatorEvidence, ...]) -> list[dict]:
+    proofs: list[dict] = []
+    for item in items:
+        size = len(item.content)
+        if size <= 0:
+            raise ValueError("Inlined evidence requires nonempty content")
+        digest = hashlib.sha256(item.content).hexdigest()
+        start_s, end_s = inlined_patch_markers(item.name, digest, size)
+        prefix, suffix = start_s.encode("utf-8"), end_s.encode("utf-8")
+        framed = prefix + item.content + suffix
+        idx = prompt.find(framed)
+        if idx < 0:
+            raise ValueError(f"Inlined evidence block for {item.name} is absent from the compiled prompt")
+        offset = idx + len(prefix)
+        end = offset + size
+        if prompt[offset:end] != item.content:
+            raise ValueError(f"Inlined evidence slice mismatch for {item.name}")
+        proofs.append({
+            "name": item.name,
+            "sha256": digest,
+            "size": size,
+            "prompt_offset": offset,
+            "prompt_end": end,
+        })
+    return proofs
+
+
+def verify_inlined_evidence_proofs(prompt: bytes, entries: list[dict]) -> tuple[OperatorEvidence, ...]:
+    items: list[OperatorEvidence] = []
+    for entry in entries:
+        name = entry["name"]
+        digest = entry["sha256"]
+        size = entry["size"]
+        offset = entry["prompt_offset"]
+        end = entry["prompt_end"]
+        if (
+            type(offset) is not int or type(end) is not int or type(size) is not int
+            or not (0 <= offset < end <= len(prompt))
+            or end - offset != size
+        ):
+            raise ValueError(f"Inlined evidence proof has invalid prompt offsets for {name}")
+        body = prompt[offset:end]
+        if hashlib.sha256(body).hexdigest() != digest:
+            raise ValueError(f"Inlined evidence proof digest mismatch for {name}")
+        start_s, end_s = inlined_patch_markers(name, digest, size)
+        prefix, suffix = start_s.encode("utf-8"), end_s.encode("utf-8")
+        if (
+            offset < len(prefix)
+            or prompt[offset - len(prefix):offset] != prefix
+            or prompt[end:end + len(suffix)] != suffix
+        ):
+            raise ValueError(f"Inlined evidence proof delimiters are missing or tampered for {name}")
+        items.append(OperatorEvidence(name, body))
+    return tuple(items)
+
+
 class _MaterialOptions(TypedDict, total=False):
     leaf_scope_note: bool
     operator_evidence: tuple[OperatorEvidence, ...]
+    inlined_evidence: tuple[OperatorEvidence, ...]
 
 
 class _RenderOptions(_MaterialOptions, total=False):
@@ -2067,6 +2137,10 @@ def _compile_input(composition: dict, instance: str, task: bytes, max_prompt_byt
         prompt = _prefix_ordered_prompt(selected, label, task, shared_task_bytes, port=input_origin == "workflow-port")
     if len(prompt) > max_prompt_bytes:
         raise PromptCapacityError(f"Complete composition prompt exceeds the input byte limit: {len(prompt)} > {max_prompt_bytes}")
+    if inlined := options.get("inlined_evidence", ()):
+        if document["input_origin"] != "operator-supplied":
+            raise ValueError("Inlined evidence requires an operator-supplied task")
+        document["inlined_evidence"] = build_inlined_evidence_proofs(prompt, inlined)
     document.update(prompt_sha256=hashlib.sha256(prompt).hexdigest(), prompt_bytes=len(prompt))
     contracts.validate(document, contracts.COMPOSITION_INPUT, "Composition input")
     return document, prompt
@@ -2554,11 +2628,18 @@ def _recompile_input(source: Path, request: dict, composition: dict, files: dict
                      inventory_root: Path | None = None) -> tuple[dict, bytes]:
     evidence = (_claimed_evidence(inventory_root, request["attachment_inventory"], request) if inventory_root is not None else
                 _sealed_evidence(source, request.get("operator_evidence", []), files, required))
+    inlined_entries = request.get("inlined_evidence", [])
+    inlined = (
+        verify_inlined_evidence_proofs(_bundle_member(source, "prompt.txt", files), inlined_entries)
+        if inlined_entries
+        else ()
+    )
     return _compile_input(composition, request["instance"], _bundle_member(source, "task.txt", files),
                          request["max_prompt_bytes"], host_port_scope=request.get("host_port_scope"),
                          input_origin=request["input_origin"],
                          shared_task_bytes=request.get("shared_task_bytes"),
-                         leaf_scope_note=request.get("leaf_scope_note", False), operator_evidence=evidence)
+                         leaf_scope_note=request.get("leaf_scope_note", False), operator_evidence=evidence,
+                         inlined_evidence=inlined)
 
 
 def _verify_snapshot_assets(source: Path, composition: dict, files: dict, required: set[str]) -> None:

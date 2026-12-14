@@ -49,7 +49,7 @@ def _check(source: dict, packet: dict) -> None:
 
 def collect(binding: dict, number: str, repository: Path, *, requirements: Path, destination: Path,
             context_paths: list[str] | None = None, evidence: list[Path] | None = None,
-            max_source_bytes: int = 1_000_000) -> dict:
+            max_source_bytes: int = review_packets.DEFAULT_REVIEW_MAX_SOURCE_BYTES) -> dict:
     """Collect two native GET observations and local objects, never remote diffs or execution."""
     backend = issue_backends.for_binding(binding)
     native_repository = backend.repository()

@@ -784,6 +784,17 @@ def _merge_byte_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
     return merged
 
 
+def _first_unread_offset(size: int, spans: list[tuple[int, int]]) -> int | None:
+    if size == 0:
+        return None if spans else 0
+    cursor = 0
+    for start, finish in spans:
+        if start > cursor:
+            return cursor
+        cursor = max(cursor, finish)
+    return cursor if cursor < size else None
+
+
 def _unread_line_ranges(
     size: int,
     spans: list[tuple[int, int]],
@@ -849,6 +860,7 @@ class _ReadContext:
     start_line_at_offset: int | None
     prior_spans: list[tuple[int, int]] | None
     read_block: Callable[[int, int], bytes]
+    global_required_hint: Callable[[list[tuple[int, int]]], tuple[int, dict[str, Any] | None]] | None = None
 
 
 def _read_payload(ctx: _ReadContext, chunk: bytes, *, binary: bool = False, line_truncated: bool = False) -> dict:
@@ -871,7 +883,12 @@ def _read_payload(ctx: _ReadContext, chunk: bytes, *, binary: bool = False, line
     }
     if ctx.prior_spans is not None and ctx.line_index is not None:
         spans = _merge_byte_spans([*ctx.prior_spans, (ctx.offset, end)])
-        payload["unread_ranges"] = _unread_line_ranges(ctx.size, spans, ctx.line_index, ctx.read_block)
+        unread = _unread_line_ranges(ctx.size, spans, ctx.line_index, ctx.read_block)
+        payload["unread_ranges"] = unread
+        if ctx.global_required_hint is not None and (eof or not unread):
+            remaining, next_req = ctx.global_required_hint(spans)
+            payload["required_remaining"] = remaining
+            payload["next_required"] = next_req
     if binary:
         return payload
     payload["total_lines"] = ctx.line_index.total_lines if ctx.line_index is not None else (0 if ctx.size == 0 else None)
@@ -1686,6 +1703,24 @@ class ResourceView:
         definition_bundles.relative_path(canonical, "Task MCP")
         return canonical
 
+    def _global_required_hint(
+        self, current_uri: str, candidate_spans: "list[tuple[int, int]]",
+    ) -> tuple[int, dict[str, Any] | None]:
+        missing: list[tuple[str, int]] = []
+        for uri in sorted(self._required_uris):
+            spans = candidate_spans if uri == current_uri else self._read_spans.get(uri, [])
+            req_size = int(self.document["files"][uri]["size"])
+            first_gap = _first_unread_offset(req_size, spans)
+            if first_gap is not None:
+                missing.append((uri, first_gap))
+        if not missing:
+            return 0, None
+        next_uri, next_off = missing[0]
+        return len(missing), {
+            "selector": self._uri_to_selector.get(next_uri, next_uri),
+            "offset": next_off,
+        }
+
     def read(
         self,
         path: str,
@@ -1741,6 +1776,11 @@ class ResourceView:
             raise ValueError("Read max_bytes is too small to fit a complete UTF-8 character or CRLF sequence in line mode")
 
         prior_spans = self._read_spans.get(canonical, []) if canonical in self._required_uris else None
+        global_hint = (
+            (lambda cand_spans: self._global_required_hint(canonical, cand_spans))
+            if prior_spans is not None
+            else None
+        )
         ctx = _ReadContext(
             uri=canonical,
             details=details,
@@ -1756,6 +1796,7 @@ class ResourceView:
             start_line_at_offset=start_line_at_offset,
             prior_spans=prior_spans,
             read_block=read_block,
+            global_required_hint=global_hint,
         )
         fitted = _fit_read_payload(ctx)
         if canonical in self._required_uris:
@@ -2016,6 +2057,7 @@ _READ_TOOL_DESCRIPTION = (
     "frozen operator evidence, and spilled upstream outputs. Prefer line-native reading with 1-based "
     "start_line/end_line (mutually exclusive with offset); text pages snap to complete lines and return "
     "start_line, end_line, total_lines, next_line, and eof (plus unread_ranges on required resources until []). "
+    "eof=true closes only the current resource; follow next_required while required_remaining > 0. "
     "Paginate with start_line=next_line, or offset=next_offset whenever eof=false and next_line is null "
     "(default max_bytes=65536)."
 )
@@ -2029,7 +2071,8 @@ def _read_tool_description(max_response_bytes: int) -> str:
         f"Responses are paged to stay within {max_response_bytes} serialized bytes and snap text to complete lines. "
         "Use 1-based start_line/end_line and paginate with start_line=next_line, "
         "or offset=next_offset whenever eof=false and next_line is null. "
-        "Required resources report unread_ranges until empty []."
+        "Required resources report unread_ranges until empty []; eof=true closes only the current resource, "
+        "so follow next_required while required_remaining > 0."
     )
 
 
@@ -2621,6 +2664,29 @@ def _scoped_reads(scope: dict, events: list[dict]):
             git_verifier.close()
 
 
+INCOMPLETE_EVIDENCE_DELIVERY = "incomplete_evidence_delivery"
+
+
+class IncompleteResourceCoverageError(ValueError):
+    """Confirmed incomplete delivery of one or more mandatory scoped resources on an intact audit."""
+
+    def __init__(self, message: str, *, missing: list[dict[str, Any]]) -> None:
+        super().__init__(message)
+        self.missing = list(missing)
+
+    def diagnostic(self) -> dict[str, Any]:
+        return {"missing_resources": list(self.missing)}
+
+
+def _continuous_coverage_end(intervals: list[tuple[int, int]]) -> int:
+    end = 0
+    for start, finish in sorted(intervals):
+        if start > end:
+            break
+        end = max(end, finish)
+    return end
+
+
 def verify_reads(scope: dict, audit: bytes, *, delivered_output_digests: frozenset[str] | None = None) -> dict:
     """Require continuous byte delivery of resources absent from the inline prompt.
 
@@ -2631,7 +2697,7 @@ def verify_reads(scope: dict, audit: bytes, *, delivered_output_digests: frozens
     """
     files = scope['files']
     required = {uri: details for uri, details in files.items() if not is_inlined_in_prompt(uri, details)}
-    ranges = {uri: [] for uri in required}
+    ranges: dict[str, list[tuple[int, int]]] = {uri: [] for uri in required}
     scope_digest = None
     if "run_id" in scope:
         scope_digest = hashlib.sha256(json.dumps(scope, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
@@ -2644,15 +2710,25 @@ def verify_reads(scope: dict, audit: bytes, *, delivered_output_digests: frozens
         if uri in ranges:
             ranges[uri].append(span)
     coverage = {}
-    for uri, intervals in ranges.items():
-        end = 0
-        for start, finish in sorted(intervals):
-            if start > end:
-                break
-            end = max(end, finish)
-        if not intervals or end != required[uri]['size']:
-            raise ValueError('Required scoped resource was not completely read: ' + uri)
-        coverage[uri] = {'sha256': required[uri]['sha256'], 'size': required[uri]['size'], 'covered_bytes': end}
+    missing: list[dict[str, Any]] = []
+    for uri in sorted(ranges):
+        intervals = ranges[uri]
+        end = _continuous_coverage_end(intervals)
+        req_size = int(required[uri]['size'])
+        if not intervals or end != req_size:
+            missing.append({
+                "uri": uri,
+                "size": req_size,
+                "covered_bytes": end,
+                "missing_bytes": max(0, req_size - end),
+            })
+        else:
+            coverage[uri] = {'sha256': required[uri]['sha256'], 'size': req_size, 'covered_bytes': end}
+    if missing:
+        raise IncompleteResourceCoverageError(
+            'Required scoped resource was not completely read: ' + missing[0]['uri'],
+            missing=missing,
+        )
     basis = ('Complete sealed inline material and intact native read responses matched to server receipts'
              if delivered_output_digests is not None
              else 'Complete sealed inline material and continuous successful native read responses')

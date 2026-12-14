@@ -15,6 +15,7 @@ from ergora.storage.assets import is_link, publish_directory, read_regular_bytes
 from ergora.storage.git import GitMaterials, text_blob
 
 MAX_PACKET_BYTES = 10_000_000
+DEFAULT_REVIEW_MAX_SOURCE_BYTES = 5_000_000
 _SCHEMA = json.loads((DATA_ROOT / "schemas/local-review-packet.json").read_text(encoding="utf-8"))
 _COVERAGE = {"changed_sources": "complete", "context": "explicit-files-only",
              "instructions": "ancestor-AGENTS.md", "checks": "operator-supplied-unverified",
@@ -133,7 +134,7 @@ def _summary(packet: dict, sha256: str) -> dict:
 
 def prepare(repository: Path, *, repository_id: str, base: str, head: str, requirements: Path,
             destination: Path, context_paths: list[str] | None = None, evidence: list[Path] | None = None,
-            comparison: str = "merge-base", max_source_bytes: int = 1_000_000) -> dict:
+            comparison: str = "merge-base", max_source_bytes: int = DEFAULT_REVIEW_MAX_SOURCE_BYTES) -> dict:
     """Freeze local objects into a new directory without running target code."""
     if not 1 <= max_source_bytes <= MAX_PACKET_BYTES:
         raise ValueError("Review max_source_bytes must be between 1 and 10000000")
@@ -173,8 +174,8 @@ def prepare(repository: Path, *, repository_id: str, base: str, head: str, requi
             scope,
             skip_symlink_paths=optional_instructions,
         )
-        source["diff"] = reader.read("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-relative",
-            "--no-color", "--text", "--diff-algorithm=myers", "--no-indent-heuristic", "--unified=3",
+        source["diff"] = reader.read("diff", "--no-ext-diff", "--no-textconv", "--find-renames=50%", "-l1000",
+            "--no-relative", "--no-color", "--text", "--diff-algorithm=myers", "--no-indent-heuristic", "--unified=3",
             "--src-prefix=a/", "--dst-prefix=b/", "--ignore-submodules=none", "-O", os.devnull,
             diff_base, head, "--").decode("utf-8")
         source["diff_sha256"] = hashlib.sha256(source["diff"].encode("utf-8")).hexdigest()

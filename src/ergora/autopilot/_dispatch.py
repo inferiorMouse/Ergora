@@ -322,6 +322,57 @@ def compute_leaf_prompt_budget(
     return budget
 
 
+def freeze_packet_diff_delivery_plan(run: dict[str, Any], composition: dict[str, Any]) -> None:
+    """Freeze a per-leaf complete-patch inline vs paged delivery plan at admission under the effective prompt limit."""
+    admission = run.get("admission")
+    if not isinstance(admission, dict) or not _agent_receipts.uses_scoped_rendering(run):
+        return
+    found = _agent_receipts.packet_diff_entries(run)
+    if found is None:
+        admission.pop("packet_diff_delivery", None)
+        return
+    diff_name, diff_sha, diff_bytes, matched = found
+    entry_names = [str(item["name"]) for item in matched]
+    delivery: dict[str, dict[str, Any]] = {}
+    for leaf in run["leaves"]:
+        if "capability" in leaf:
+            continue
+        path = leaf["path"]
+        if effective_leaf_mode(run["config"], path, run=run) not in ("task-mcp", "workspace-task-mcp"):
+            continue
+        projection = _projections.effective_run_projection(run, leaf)
+        if projection.strip_operator_evidence or not all(
+            _projections.attachment_entry_visible_for_leaf(run, leaf, item, projection=projection)
+            for item in matched
+        ):
+            continue
+        candidate = {
+            "route": "inline",
+            "name": diff_name,
+            "sha256": diff_sha,
+            "size": diff_bytes,
+            "entries": entry_names,
+        }
+        probe_run = {**run, "admission": {**admission, "packet_diff_delivery": {path: candidate}}}
+        compiled_bytes = _compiled_prompt_bytes(composition, path, build_leaf_task(probe_run, leaf))
+        effective_limit = _effective_compiled_limit(run, path)
+        upstream_reserve = 8192 * len(leaf.get("depends_on", ()))
+        if compiled_bytes + upstream_reserve <= effective_limit:
+            delivery[path] = candidate
+        else:
+            delivery[path] = {
+                "route": "paged",
+                "name": diff_name,
+                "sha256": diff_sha,
+                "size": diff_bytes,
+                "entries": entry_names,
+            }
+    if delivery:
+        admission["packet_diff_delivery"] = delivery
+    else:
+        admission.pop("packet_diff_delivery", None)
+
+
 def compute_initial_prompt_budgets(
     run: dict[str, Any],
     composition: dict[str, Any],
@@ -1060,11 +1111,18 @@ def _operator_evidence_lines(
     if active.strip_operator_evidence:
         return []
     lines: list[str] = []
+    if inlined := _agent_receipts.inlined_packet_diff(run, leaf_path):
+        for item in inlined:
+            digest = hashlib.sha256(item.content).hexdigest()
+            lines.extend([
+                "",
+                workflow_definitions.format_inlined_patch_block(item.name, digest, item.content.decode("utf-8")),
+            ])
     if items := _scoped_evidence(run, leaf_path):
         index = workflow_definitions.operator_evidence_index(items)
         lines.extend(["", "Operator Evidence (read by URI through task-mcp):",
                       *(json.dumps(entry, separators=(",", ":")) for entry in index)])
-    else:
+    elif not inlined:
         for item in run["initial_context"].get("evidence_files", ()):
             if not _projections.attachment_entry_visible_for_leaf(run, leaf, item, projection=active):
                 continue
@@ -1835,7 +1893,14 @@ def _check_compiled_prompt_capacity(
     run_dir: Path | None = None,
 ) -> None:
     task, limit = task_limit
-    request, _ = workflow_definitions.compile_input(composition, path, task.content, limit, shared_task_bytes=task.shared_size)
+    request, _ = workflow_definitions.compile_input(
+        composition,
+        path,
+        task.content,
+        limit,
+        shared_task_bytes=task.shared_size,
+        inlined_evidence=_agent_receipts.inlined_packet_diff(run, path),
+    )
     tool = _effective_leaf_tool(run, path, run_dir=run_dir)
     if tool is not None:
         adapter = agent_backends.for_binding({"tool": tool})
@@ -2070,7 +2135,32 @@ def _verified_succeeded_outcome(observed: dict[str, Any], target: LeafVerificati
     )
 
 
-def _verified_failed_outcome(observed: dict[str, Any], target: LeafVerificationTarget) -> LeafOutcome:
+def _verify_incomplete_delivery_receipt(
+    state: State | None, target: LeafVerificationTarget, run_meta: dict[str, Any],
+) -> str | None:
+    if (
+        state is None
+        or target.policy is None
+        or not target.policy.mcp_identity
+        or (run_meta.get("policy") or {}).get("mode") != "task-mcp"
+    ):
+        return f"Original agent run {target.agent_run_id} incomplete_evidence_delivery receipt lacks read-only task-mcp policy"
+    try:
+        agent_runs.verify_task_mcp_incomplete_delivery_receipt(
+            state,
+            target.project_id,
+            target.agent_run_id,
+            input_digest=target.expected_input_digest,
+            **target.policy.mcp_identity,
+        )
+    except (OSError, ValueError) as error:
+        return f"Original agent run {target.agent_run_id} incomplete_evidence_delivery audit could not be verified: {error}"
+    return None
+
+
+def _verified_failed_outcome(
+    observed: dict[str, Any], target: LeafVerificationTarget, *, state: State | None = None,
+) -> LeafOutcome:
     run_meta = observed["run"]
     if run_meta.get("input_digest") != target.expected_input_digest or not _agent_receipts.matches_policy(run_meta, target.policy):
         return _reconciliation_outcome(
@@ -2100,6 +2190,10 @@ def _verified_failed_outcome(observed: dict[str, Any], target: LeafVerificationT
                 "needs_reconciliation",
                 f"Original agent run {target.agent_run_id} host-validation failure receipt is inconsistent or tampered",
             )
+        if kind == "incomplete_evidence_delivery" and (
+            err_msg := _verify_incomplete_delivery_receipt(state, target, run_meta)
+        ):
+            return _reconciliation_outcome("needs_reconciliation", err_msg)
     terminal = timing.get("terminal_error") if timing.get("state") == "available" and timing.get("available") else None
     summary = str(run_meta.get("error") or terminal or "failed")
     routing = run_meta.get("inference_routing") or {}
@@ -2195,7 +2289,7 @@ def inspect_verified_leaf_outcome(state: State, target: LeafVerificationTarget) 
     if status == "timed_out":
         return _inspected_timeout(run_meta, target)
     if status == "failed":
-        return _verified_failed_outcome(observed, target)
+        return _verified_failed_outcome(observed, target, state=state)
     if status != "succeeded":
         err = str(run_meta.get("error") or status)
         return LeafOutcome(status=status, summary=err, verdict=None, output_sha256=None, response_excerpt=None, error=err)
@@ -2450,6 +2544,7 @@ def _stage_prepared_inputs(
                 leaf_envelope=envelope,
                 shared_task_bytes=task.shared_size,
                 operator_evidence=_scoped_evidence(run, leaf["path"]),
+                inlined_evidence=_agent_receipts.inlined_packet_diff(run, leaf["path"]),
             )
             spilled: list[dict[str, Any]] = (
                 list(envelope.get("spilled_upstream") or ()) if isinstance(envelope, dict) else []

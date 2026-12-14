@@ -209,14 +209,92 @@ def mcp_identity(parent: str, path: str, number: int, grant: str | None) -> dict
     return {"parent_run_id": parent, "instance": path, "dispatch_round": number, "grant_sha256": grant}
 
 
+def packet_diff_entries(run: dict[str, Any]) -> tuple[str, str, int, list[dict[str, Any]]] | None:
+    """Locate the complete frozen review-packet diff entries in initial_context['evidence_files'], if not spilled."""
+    ctx = run.get("initial_context") or {}
+    meta = ctx.get("review_packet")
+    if not isinstance(meta, dict):
+        return None
+    diff_name = meta.get("diff_name")
+    diff_sha = meta.get("diff_sha256")
+    diff_bytes = meta.get("diff_bytes")
+    packet_sha = meta.get("packet_sha256")
+    if (
+        not isinstance(diff_name, str) or not diff_name
+        or not isinstance(diff_sha, str) or not diff_sha
+        or type(diff_bytes) is not int or diff_bytes <= 0
+        or not isinstance(packet_sha, str) or len(packet_sha) < 12
+    ):
+        return None
+    prefix = f"review-packet-{packet_sha[:12]}"
+    raw_items = [item for item in ctx.get("evidence_files", ()) if isinstance(item, dict)]
+    matched = [item for item in raw_items if item.get("name") == diff_name]
+    if not matched:
+        part_prefix = f"{prefix}-diff-part"
+        matched = [
+            item for item in raw_items
+            if isinstance(item.get("name"), str)
+            and item["name"].startswith(part_prefix)
+            and item["name"].endswith(".patch")
+        ]
+    if not matched:
+        return None
+    joined = "".join(str(item.get("text", "")) for item in matched).encode("utf-8")
+    if len(joined) != diff_bytes or hashlib.sha256(joined).hexdigest() != diff_sha:
+        return None
+    return diff_name, diff_sha, diff_bytes, matched
+
+
+def inlined_packet_diff(run: dict[str, Any], leaf_path: str) -> tuple[workflow_definitions.OperatorEvidence, ...]:
+    """Return the authenticated complete review-packet diff to inline for leaf_path per frozen admission plan."""
+    delivery = ((run.get("admission") or {}).get("packet_diff_delivery") or {}).get(leaf_path)
+    if not isinstance(delivery, dict) or delivery.get("route") != "inline":
+        return ()
+    if (
+        not uses_scoped_rendering(run)
+        or effective_leaf_mode(run["config"], leaf_path, run=run) not in _MCP_MODES
+    ):
+        raise ReceiptVerificationError(leaf_path, "inlined packet diff requires scoped task-mcp delivery")
+    found = packet_diff_entries(run)
+    if found is None:
+        raise ReceiptVerificationError(leaf_path, "inlined packet diff is missing from frozen operator evidence")
+    diff_name, diff_sha, diff_bytes, matched = found
+    expected_names = [str(item["name"]) for item in matched]
+    if (
+        delivery.get("name") != diff_name
+        or delivery.get("sha256") != diff_sha
+        or delivery.get("size") != diff_bytes
+        or delivery.get("entries") != expected_names
+    ):
+        raise ReceiptVerificationError(leaf_path, "frozen packet diff delivery plan differs from packet evidence")
+    leaf = next((item for item in run.get("leaves", ()) if isinstance(item, dict) and item.get("path") == leaf_path), None)
+    if leaf is not None:
+        projection = _projections.effective_run_projection(run, leaf)
+        if projection.strip_operator_evidence or not all(
+            _projections.attachment_entry_visible_for_leaf(run, leaf, item, projection=projection)
+            for item in matched
+        ):
+            raise ReceiptVerificationError(leaf_path, "inlined packet diff violates leaf attachment exclusions")
+    joined = "".join(str(item["text"]) for item in matched).encode("utf-8")
+    return (workflow_definitions.OperatorEvidence(diff_name, joined),)
+
+
 def scoped_evidence(run: dict[str, Any], leaf_path: str) -> tuple[workflow_definitions.OperatorEvidence, ...]:
     if (
         not uses_scoped_rendering(run)
         or effective_leaf_mode(run["config"], leaf_path, run=run) not in _MCP_MODES
     ):
         return ()
+    inlined = inlined_packet_diff(run, leaf_path)
+    inlined_names: set[str] = set()
+    if inlined:
+        delivery = ((run.get("admission") or {}).get("packet_diff_delivery") or {}).get(leaf_path) or {}
+        inlined_names = set(delivery.get("entries") or ())
     leaf = next((item for item in run.get("leaves", ()) if isinstance(item, dict) and item.get("path") == leaf_path), None)
-    raw_items = list(run["initial_context"].get("evidence_files", []))
+    raw_items = [
+        item for item in run["initial_context"].get("evidence_files", [])
+        if not (isinstance(item, dict) and item.get("name") in inlined_names)
+    ]
     if leaf is not None:
         projection = _projections.effective_run_projection(run, leaf)
         raw_items = [
@@ -231,6 +309,17 @@ def verify_operator_evidence(run: dict[str, Any], request: dict[str, Any], leaf_
     expected = workflow_definitions.operator_evidence_index(scoped_evidence(run, target))
     if request.get("operator_evidence", []) != expected:
         raise ReceiptVerificationError(target, "sealed operator evidence differs from the original Autopilot run")
+    expected_inlined = [
+        (item.name, hashlib.sha256(item.content).hexdigest(), len(item.content))
+        for item in inlined_packet_diff(run, target)
+    ]
+    actual_inlined = [
+        (entry.get("name"), entry.get("sha256"), entry.get("size"))
+        for entry in request.get("inlined_evidence", ())
+        if isinstance(entry, dict)
+    ]
+    if actual_inlined != expected_inlined:
+        raise ReceiptVerificationError(target, "sealed inlined patch proof differs from the frozen delivery plan")
 
 
 def task_header(

@@ -7087,3 +7087,218 @@ def test_git_objects_inventory_integrity_and_edge_hardening(scoped, tmp_path, mo
             assert page["next_cursor"] is not None and page["scanned_bytes"] == len(b"ALPHA_CONTENT\n")
         finally:
             to_proxy.close()
+
+
+def test_global_next_required_hints_bounded_9216_unread_final_byte_and_repo_deleted_hunk_coverage(
+    tmp_path: Path,
+) -> None:
+    """Global next_required/required_remaining guides multi-attachment reads under 9,216 B without exempting deleted hunks."""
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+
+    state = State(tmp_path / "home")
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "mod.py").write_text("def keep():\n    return 2\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q", "--initial-branch=main"], cwd=source, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=source, check=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=source, check=True)
+    subprocess.run(["git", "add", "."], cwd=source, check=True)
+    subprocess.run(["git", "commit", "-qm", "head"], cwd=source, check=True)
+    head_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=source, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    projects.create(state, "demo", source)
+
+    agent_dir = tmp_path / "agent"
+    agent_dir.mkdir()
+    (agent_dir / "instructions.md").write_text("Review carefully.\n", encoding="utf-8")
+    (agent_dir / "agent.json").write_text(json.dumps({
+        "schema_version": 1,
+        "id": "review-agent",
+        "version": "1.0.0",
+        "description": "Read-only reviewer",
+        "roles": ["reviewer"],
+        "specialties": ["code-review"],
+        "backend": {"tool": "codex", "model": "gpt-6.3-astra", "reasoning_effort": "high"},
+        "resources": [{
+            "id": "instr",
+            "kind": "instructions",
+            "path": "instructions.md",
+            "sha256": hashlib.sha256(b"Review carefully.\n").hexdigest(),
+        }],
+    }), encoding="utf-8")
+    agents_def = agent_definitions.import_bundle(state, agent_dir)
+    wf_dir = tmp_path / "wf"
+    wf_dir.mkdir()
+    (wf_dir / "workflow.json").write_text(json.dumps({
+        "schema_version": 1,
+        "id": "review-wf",
+        "version": "1.0.0",
+        "description": "Review workflow",
+        "permissions": READ,
+        "limits": LIMITS,
+        "inputs": ["task"],
+        "outputs": {"result": {"node": "review", "output": "result"}},
+        "resources": [],
+        "nodes": [{
+            "id": "review",
+            "role": "reviewer",
+            "depends_on": [],
+            "inputs": {"task": {"input": "task"}},
+            "permissions": READ,
+            "ref": {"kind": "agent", "id": "review-agent", "version": "1.0.0", "digest": agents_def["digest"]},
+        }],
+    }), encoding="utf-8")
+    workflows.import_bundle(state, wf_dir)
+    grant = {
+        "schema_version": 1,
+        "permissions": READ,
+        "limits": LIMITS,
+    }
+    ev1 = ("alpha-line\n" * 1100).encode("utf-8")  # > 9,216 B
+    ev2 = (
+        b"diff --git a/mod.py b/mod.py\n"
+        b"--- a/mod.py\n+++ b/mod.py\n"
+        b"@@ -1,3 +1,2 @@\n"
+        b"-def removed_validator():\n"
+        b"-    raise ValueError('guard')\n"
+        b" def keep():\n"
+        b"     return 2\n"
+    )
+    ev3 = ("gamma-line\n" * 20).encode("utf-8")
+    inp_dir = tmp_path / "leaf.input"
+    workflows.prepare_input(
+        state.root, "review-wf", "1.0.0", "root/review", grant, b"Review attachments.", inp_dir, 65_536,
+        operator_evidence=(
+            workflows.OperatorEvidence("part1.txt", ev1),
+            workflows.OperatorEvidence("patch.diff", ev2),
+            workflows.OperatorEvidence("part3.txt", ev3),
+        ),
+    )
+    prepared = workflows.inspect_input(inp_dir, material=True)
+    repo_view = task_mcp.materialize_repo_view(source, head_sha, tmp_path / "repo-view", paths=["mod.py"])
+    scope_path = tmp_path / "global-hints.scope.json"
+    frozen = task_mcp.freeze(
+        prepared, "7" * 32, scope_path, repo_view=repo_view, max_response_bytes=9_216,
+    )
+    scope_doc = task_mcp.read_scope(scope_path, frozen["sha256"])
+
+    with task_mcp.ResourceView(scope_doc, scope=scope_path) as view:
+        # 1. Read operator-evidence/0002 completely first (out of order) -> eof=True points to 0001 offset 0.
+        r2 = view.read("operator-evidence/0002")
+        assert task_mcp._serialized_response_bytes(r2) <= 9_216
+        assert r2["eof"] is True and r2["required_remaining"] == 2
+        assert r2["next_required"] == {"selector": "operator-evidence/0001", "offset": 0}
+
+        # 2. Read operator-evidence/0001 skipping bytes [0, 4096) all the way to EOF -> eof=True STILL points to 0001 offset 0.
+        offset = 4096
+        while True:
+            page = view.read("operator-evidence/0001", offset=offset)
+            assert task_mcp._serialized_response_bytes(page) <= 9_216
+            if page["eof"]:
+                assert page["required_remaining"] == 2
+                assert page["next_required"] == {"selector": "operator-evidence/0001", "offset": 0}
+                break
+            offset = page["next_offset"]
+
+        # 3. Close the [0, 4096) gap in 0001 -> unread_ranges=[] transitions next_required to 0003!
+        gap_page = view.read("operator-evidence/0001", offset=0, max_bytes=4096)
+        assert task_mcp._serialized_response_bytes(gap_page) <= 9_216
+        assert gap_page["unread_ranges"] == []
+        assert gap_page["required_remaining"] == 1
+        assert gap_page["next_required"] == {"selector": "operator-evidence/0003", "offset": 0}
+
+        # 4. Read 0003 completely -> required_remaining == 0, next_required is None.
+        r3 = view.read("operator-evidence/0003")
+        assert task_mcp._serialized_response_bytes(r3) <= 9_216
+        assert r3["eof"] is True and r3["required_remaining"] == 0 and r3["next_required"] is None
+
+    # 5. Unread final byte AND reading full repo/mod.py while skipping deleted patch hunk BOTH fail verify_reads!
+    ev2_uri = next(u for u in scope_doc["files"] if u.startswith("operator-evidence/0002/"))
+    ev1_uri = next(u for u in scope_doc["files"] if u.startswith("operator-evidence/0001/"))
+    ev3_uri = next(u for u in scope_doc["files"] if u.startswith("operator-evidence/0003/"))
+    scope_sha = frozen["sha256"]
+
+    from ergora.identity import canonical_sha256
+
+    def _audit_read(uri: str, start: int, end: int, sha: str, size: int, kind: str | None = None, out_sha: str = "1" * 64) -> dict:
+        read_obj: dict[str, object] = {"uri": uri, "offset": start, "bytes": end - start, "size": size, "sha256": sha}
+        if kind is not None:
+            read_obj["kind"] = kind
+            if kind in ("external_artifact", "repo_file"):
+                read_obj["slice_sha256"] = sha
+        op = {
+            "attempt": "7" * 32,
+            "commit": head_sha,
+            "tool": "read",
+            "success": True,
+            "uri": uri,
+            "offset": start,
+            "arguments_sha256": "0" * 64,
+            "output_sha256": out_sha,
+        }
+        entry: dict[str, object] = {
+            "pid": 100,
+            "scope_sha256": scope_sha,
+            "method": "tools/call",
+            "tool": "read",
+            "success": True,
+            "read": read_obj,
+            "operation": op,
+            "operation_sha256": canonical_sha256(op),
+        }
+        if kind in ("external_artifact", "repo_file"):
+            entry["receipt_sha256"] = canonical_sha256(read_obj)
+        return entry
+
+    # Case A: unread final byte on ev3 (missing 1 byte at end).
+    audit_missing_last_byte = "\n".join(json.dumps(row) for row in [
+        _audit_read(ev1_uri, 0, len(ev1), hashlib.sha256(ev1).hexdigest(), len(ev1)),
+        _audit_read(ev2_uri, 0, len(ev2), hashlib.sha256(ev2).hexdigest(), len(ev2)),
+        _audit_read(ev3_uri, 0, len(ev3) - 1, hashlib.sha256(ev3).hexdigest(), len(ev3)),
+    ]).encode("utf-8") + b"\n"
+    with pytest.raises(task_mcp.IncompleteResourceCoverageError) as exc_last_byte:
+        task_mcp.verify_reads(scope_doc, audit_missing_last_byte)
+    assert exc_last_byte.value.missing[0]["uri"] == ev3_uri
+    assert exc_last_byte.value.missing[0]["missing_bytes"] == 1
+
+    # Case B: complete repo/mod.py read does NOT exempt deleted hunk in ev2 (patch.diff).
+    mod_bytes = (source / "mod.py").read_bytes()
+    audit_repo_only = "\n".join(json.dumps(row) for row in [
+        _audit_read(ev1_uri, 0, len(ev1), hashlib.sha256(ev1).hexdigest(), len(ev1)),
+        _audit_read(ev3_uri, 0, len(ev3), hashlib.sha256(ev3).hexdigest(), len(ev3)),
+        _audit_read("repo/mod.py", 0, len(mod_bytes), hashlib.sha256(mod_bytes).hexdigest(), len(mod_bytes), kind="repo_file"),
+    ]).encode("utf-8") + b"\n"
+    with pytest.raises(task_mcp.IncompleteResourceCoverageError) as exc_deleted_hunk:
+        task_mcp.verify_reads(scope_doc, audit_repo_only)
+    assert [m["uri"] for m in exc_deleted_hunk.value.missing] == [ev2_uri]
+
+    # Case C: truncated native tool output earns zero delivery credit even when server audit recorded complete read.
+    cid = "conv-trunc-credit"
+    trunc_dir = tmp_path / "trunc-out"
+    trunc_dir.mkdir()
+    (trunc_dir / "stdout.txt").write_text("\n".join(json.dumps(ev) for ev in [
+        {"event": "init", "conversation_id": cid, "init": {"cwd": str(source)}},
+        {
+            "event": "step_update",
+            "conversation_id": cid,
+            "step_update": {
+                "conversation_id": cid,
+                "step_type": "tool",
+                "state": "DONE",
+                "tool_name": "mcp_ergora_task_read",
+                "tool_info": {"name": "mcp_ergora_task_read", "output": "Output truncated to scratch file"},
+            },
+        },
+        {"event": "result", "conversation_id": cid, "result": {"conversation_id": cid, "status": "SUCCESS", "num_turns": 1}},
+    ]) + "\n", encoding="utf-8")
+    delivered_empty = AntigravityBackend.native_read_output_digests(trunc_dir)
+    assert delivered_empty == frozenset()
+    audit_complete_server = "\n".join(json.dumps(row) for row in [
+        _audit_read(ev1_uri, 0, len(ev1), hashlib.sha256(ev1).hexdigest(), len(ev1), out_sha="a" * 64),
+        _audit_read(ev2_uri, 0, len(ev2), hashlib.sha256(ev2).hexdigest(), len(ev2), out_sha="b" * 64),
+        _audit_read(ev3_uri, 0, len(ev3), hashlib.sha256(ev3).hexdigest(), len(ev3), out_sha="c" * 64),
+    ]).encode("utf-8") + b"\n"
+    with pytest.raises(task_mcp.IncompleteResourceCoverageError) as exc_trunc:
+        task_mcp.verify_reads(scope_doc, audit_complete_server, delivered_output_digests=delivered_empty)
+    assert len(exc_trunc.value.missing) == 3
