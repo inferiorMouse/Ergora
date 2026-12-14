@@ -2905,8 +2905,9 @@ def _mark_reserved_leaf(
     node["attempts"] = int(node["attempts"]) + 1
     node["last_run_id"] = entry["agent_run_id"]
     node["last_input_digest"] = entry["input_digest"]
-    if "campaign_time" in entry:
-        node["campaign_time"] = entry["campaign_time"]
+    for key in ("campaign_time", "grant_sha256", "prompt_bytes", "timeout_sources", "timeout_grant"):
+        if key in entry:
+            node[key] = entry[key]
     node["last_input_dir"] = str(entry["input_dir"])
     node["last_task_sha256"] = task_sha
     budget = run.get("config", {}).get("budget")
@@ -2917,16 +2918,8 @@ def _mark_reserved_leaf(
             "defaulted_fields": list(budget.get("defaulted_fields", ())),
         }
     node.pop("retry_origin", None)
-    if "grant_sha256" in entry:
-        node["grant_sha256"] = entry["grant_sha256"]
-    if "prompt_bytes" in entry:
-        node["prompt_bytes"] = entry["prompt_bytes"]
     node["used_custom_runner"] = entry["used_custom_runner"]
     node["timeout_reason"] = None
-    if "timeout_sources" in entry:
-        node["timeout_sources"] = entry["timeout_sources"]
-    if "timeout_grant" in entry:
-        node["timeout_grant"] = entry["timeout_grant"]
     if _projections.effective_run_projection(run, leaf).mode == _projections.PROJECTION_REVIEWER_FACTUAL:
         for key in ("host_check_snapshots", "dispatched_host_checks_by_attempt", "dispatched_factual_tails_by_attempt"):
             if key in run and not isinstance(run[key], dict):
@@ -3642,9 +3635,11 @@ def _capture_workspace_outcome(
     stop_fn: Callable[[], bool],
 ) -> LeafOutcome:
     interrupted = outcome.status != "succeeded"
-    if ticket.workspace_dir is None or outcome.needs_reconciliation or outcome.status not in ("succeeded", "failed", "timed_out"):
-        return outcome
-    if interrupted and (stop_fn() or not outcome.launched):
+    if (
+        ticket.workspace_dir is None or outcome.needs_reconciliation
+        or outcome.status not in ("succeeded", "failed", "timed_out")
+        or (interrupted and (stop_fn() or not outcome.launched))
+    ):
         return outcome
     capture_deadline = time.monotonic() + max(0.0, ticket.hard_timeout_seconds - max(0.0, measure_tick(ctx.clock) - started))
     if ticket.window_deadline is not None and ctx.clock is None:
@@ -3684,22 +3679,16 @@ def _capture_workspace_outcome(
     except _workspace.NoSurvivingWork:
         return outcome
     except _workspace.CaptureStoppedError as error:
-        return LeafOutcome(
-            status="cancelled", summary=str(error), verdict=None, output_sha256=None,
-            response_excerpt=None, needs_reconciliation=True, error=str(error),
-        )
+        status, msg, reason = "cancelled", str(error), None
     except _workspace.CaptureTimeoutError as error:
+        status, msg = "timed_out", str(error)
         reason = "leaf_timeout" if ticket.leaf_cap_enforced else "wall_timeout"
-        return LeafOutcome(
-            status="timed_out", summary=str(error), verdict=None, output_sha256=None,
-            response_excerpt=None, needs_reconciliation=True, error=str(error), timeout_reason=reason,
-        )
     except (OSError, ValueError) as error:
-        msg = f"Host workspace capture failed after native completion: {error}"
-        return LeafOutcome(
-            status="failed", summary=msg, verdict=None, output_sha256=None,
-            response_excerpt=None, needs_reconciliation=True, error=msg,
-        )
+        status, msg, reason = "failed", f"Host workspace capture failed after native completion: {error}", None
+    return LeafOutcome(
+        status=status, summary=msg, verdict=None, output_sha256=None,
+        response_excerpt=None, needs_reconciliation=True, error=msg, timeout_reason=reason,
+    )
 
 
 def _dispatch_leaf_body(

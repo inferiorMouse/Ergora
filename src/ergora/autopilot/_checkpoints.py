@@ -199,28 +199,10 @@ def _acceptance_leaf_entry(
             payload = _agent_receipts.trial_payload({"artifacts": {"response": synthetic.response_excerpt}})
             row.update(_agent_receipts.trial_fields(path, payload))
         return {**row, "summary": synthetic.summary, "verdict": synthetic.verdict}, None, True
-    if isinstance(preverified, dict):
-        leaf_cache = preverified.get("leaf_receipts")
-        if not isinstance(leaf_cache, dict) or path not in leaf_cache:
-            raise PreverifyStaleError(f"Preverified leaf receipt missing for {path}")
-        key, cached_receipt, cached_err = leaf_cache[path]
-        cur_key = _leaf_receipt_state_key(ctx, run, leaf)
-        if key is not None and cur_key is not None:
-            if key != cur_key:
-                raise PreverifyStaleError(f"Preverified leaf receipt generation changed for {path}")
-            if cached_err is not None:
-                err_row = {**row, "status": "unverified", "verdict": None,
-                           "summary": f"Original receipt verification failed for {path}: {cached_err}"}
-                return err_row, None, False
-            row.update({k: cached_receipt[k] for k in ("trial", "advisory_observations", "review_contract_gap", "review_observation") if k in cached_receipt})
-            eff = (cached_receipt.get("backend"), cached_receipt.get("model"))
-            return {**row, "summary": cached_receipt["summary"], "verdict": cached_receipt["verdict"]}, eff, False
-    try:
-        receipt = _receipts.verify_leaf(ctx.state, run, leaf).receipt
-    except (ValueError, OSError) as error:
-        err_row = {**row, "status": "unverified", "verdict": None,
-                   "summary": f"Original receipt verification failed for {path}: {error}"}
-        return err_row, None, False
+    receipt, error = _resolve_verified_leaf_receipt(ctx, run, leaf, preverified)
+    if receipt is None or error is not None:
+        return {**row, "status": "unverified", "verdict": None,
+                "summary": f"Original receipt verification failed for {path}: {error}"}, None, False
     row.update({k: receipt[k] for k in ("trial", "advisory_observations", "review_contract_gap", "review_observation") if k in receipt})
     eff = (receipt.get("backend"), receipt.get("model"))
     return {**row, "summary": receipt["summary"], "verdict": receipt["verdict"]}, eff, False
@@ -530,6 +512,26 @@ def preverify_round_workspace_evidence(
                 except (OSError, ValueError) as error:
                     leaf_receipts[path] = (lkey, None, str(error))
     return {"captures": captures, "leaf_receipts": leaf_receipts}
+
+
+def _resolve_verified_leaf_receipt(
+    ctx: ExecContext, run: dict, leaf: dict, preverified: dict[str, Any] | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    path = leaf["path"]
+    if isinstance(preverified, dict):
+        leaf_cache = preverified.get("leaf_receipts")
+        if not isinstance(leaf_cache, dict) or path not in leaf_cache:
+            raise PreverifyStaleError(f"Preverified leaf receipt missing for {path}")
+        key, cached_receipt, cached_err = leaf_cache[path]
+        cur_key = _leaf_receipt_state_key(ctx, run, leaf)
+        if key is not None and cur_key is not None:
+            if key != cur_key:
+                raise PreverifyStaleError(f"Preverified leaf receipt generation changed for {path}")
+            return cached_receipt, cached_err
+    try:
+        return _receipts.verify_leaf(ctx.state, run, leaf).receipt, None
+    except (ValueError, OSError) as error:
+        return None, str(error)
 
 
 def _resolve_verified_workspace_capture(
@@ -2624,8 +2626,6 @@ def _apply_transition(
 ) -> tuple[str, dict] | None:
     kind = run["pending_decision"]["kind"]
     final = kind == "final_acceptance"
-    if request.slice_budget_waiver and not final:
-        raise ValueError("Only final approval can waive a slice budget")
     leaves = _store.bind_frozen_review_requirements(ctx.run_dir, run, complete=final and request.action == "approve")
     if request.action == "revise" and "benchmark" in run["config"].get("loop", {}) and (
         final or run["pending_decision"]["phase"] == "after"
@@ -2684,6 +2684,8 @@ def apply_decision(
 ) -> dict[str, Any]:
     if request.carryover_blockers and request.action not in ("revise", "extend"):
         raise ValueError("carryover_blockers is only supported with action='revise' or 'extend'")
+    if request.slice_budget_waiver and run["pending_decision"]["kind"] != "final_acceptance":
+        raise ValueError("Only final approval can waive a slice budget")
     entry = _build_decision_entry(run["pending_decision"], run, request)
     effective_preverified = (
         preverified_captures if preverified_captures is not None else ctx.preverified_captures

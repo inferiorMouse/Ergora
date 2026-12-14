@@ -1051,9 +1051,11 @@ def _handle_review(args) -> int:
         material = dict(requirements=args.requirements, destination=args.directory, context_paths=args.context,
                         evidence=args.evidence, max_source_bytes=args.max_source_bytes)
         if args.operation == "collect":
-            return _emit(sources.collect(definition_bundles.read_json(args.binding), args.number, args.repository, **material))
-        return _emit(packets.prepare(args.repository, repository_id=args.repository_id, base=args.base,
-                                     head=args.head, comparison=args.comparison, **material))
+            output = sources.collect(definition_bundles.read_json(args.binding), args.number, args.repository, **material)
+        else:
+            output = packets.prepare(args.repository, repository_id=args.repository_id, base=args.base,
+                                     head=args.head, comparison=args.comparison, **material)
+        return _emit(output)
     operation = {"read-source": sources.read, "read": packets.read, "verify": packets.verify}[args.operation]
     return _emit(operation(args.directory, sha256=args.sha256))
 

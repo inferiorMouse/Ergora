@@ -956,6 +956,13 @@ def _attach_workspace_admission(
         admission["workspace_dir"] = str(resolved)
 
 
+def _admit_slice_policy(admission: dict, config: dict, project: dict) -> None:
+    if admission["coverage"]["kind"] == "workspace-loop":
+        policy = admission["slice_policy"] = slice_metrics.development_policy(config["inputs"]["extra"])
+        if base := policy["review_base"]:
+            _workspace._verify_commit_exists(Path(admission.get("workspace_dir") or project["repo"]), base, label="review_base")
+
+
 def _leaf_paged_evidence_mode(
     stub_run: dict[str, Any],
     leaf: dict[str, Any],
@@ -1276,10 +1283,7 @@ def _prepare_start_admission(
             and any(_workspace.workspace_authorized(config, leaf) for leaf in effective_leaves)
         ),
     )
-    if coverage_doc["kind"] == "workspace-loop":
-        policy = admission["slice_policy"] = slice_metrics.development_policy(config["inputs"]["extra"])
-        if base := policy["review_base"]:
-            _workspace._verify_commit_exists(Path(admission.get("workspace_dir") or project["repo"]), base, label="review_base")
+    _admit_slice_policy(admission, config, project)
     if opts.leaf_runner is None:
         _freeze_execution_capabilities(admission, bound)
     repo_paths = _admit_repo_view_paths(

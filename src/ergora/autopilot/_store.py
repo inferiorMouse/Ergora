@@ -2946,13 +2946,10 @@ def _verify_acceptance_command_record(
     record: Any,
     run: dict[str, Any],
     admission_map: dict[str, Any],
-    opening: tuple[bool, str | None],
+    opening_digest: str,
 ) -> dict[str, Any] | None:
     cfg = run.get("config", {})
     ws_dir, configured = cfg.get("workspace_dir"), cfg.get("acceptance_command")
-    opening_bound, opening_digest = opening
-    if not opening_bound or not opening_digest:
-        raise ValueError("acceptance_command record lacks immutable opening witness binding")
     if (
         not isinstance(record, dict)
         or record.get("schema_version") != 1
@@ -2987,7 +2984,7 @@ def load_admitted_acceptance_command(run_dir: Path, run: dict[str, Any]) -> dict
     admission = run.get("admission")
     admission_map = admission if isinstance(admission, dict) else {}
     configured = run.get("config", {}).get("acceptance_command")
-    opening = _opening_acceptance_record_digest(run_dir, run)
+    opening_bound, opening_digest = _opening_acceptance_record_digest(run_dir, run)
     path = run_dir / "acceptance-command.json"
     has_any_claim = (
         configured is not None
@@ -2995,14 +2992,16 @@ def load_admitted_acceptance_command(run_dir: Path, run: dict[str, Any]) -> dict
         or "acceptance_command_sha256" in admission_map
         or "acceptance_command_record_sha256" in admission_map
     )
-    if not opening[0]:
+    if not opening_bound:
         if os.path.lexists(path) or has_any_claim:
             raise ValueError("acceptance_command requires immutable opening witness binding")
         return None
     if not os.path.lexists(path):
         raise ValueError("Frozen acceptance-command admission record is missing")
     record = decode_record(read_regular_bytes(path, max_bytes=65_536, reject_symlink_ancestors=True))
-    return _verify_acceptance_command_record(record, run, admission_map, opening)
+    if not opening_digest:
+        raise ValueError("acceptance_command record lacks immutable opening witness binding")
+    return _verify_acceptance_command_record(record, run, admission_map, opening_digest)
 
 
 def _producer_acceptance_passed(
@@ -3048,9 +3047,9 @@ def verify_completed_acceptance_command(
     expected_acc = load_admitted_acceptance_command(run_dir, run)
     if expected_acc is None:
         if (run.get("admission", {}).get("slice_policy") or {}).get("caps"):
-            for leaf in leaves or run["leaves"]:
-                if _workspace.workspace_authorized(run["config"], leaf):
-                    verify_completed_workspace_leaf(run_dir, run, leaf)
+            producers = (leaf for leaf in leaves or run["leaves"] if _workspace.workspace_authorized(run["config"], leaf))
+            for leaf in producers:
+                verify_completed_workspace_leaf(run_dir, run, leaf)
         return True
     report = run.get("acceptance_report")
     acc_report = report.get("acceptance_command") if isinstance(report, dict) else None
