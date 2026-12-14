@@ -842,14 +842,32 @@ def _make_frozen_evidence_entry(
 def _packet_context_entries(packet: dict, prefix: str, *, max_entry_bytes: int = MAX_EVIDENCE_FILE_BYTES) -> tuple[list[dict], list[str]]:
     entries, index = [], []
     source = packet["source"]
-    for number, path in enumerate(packet["context_paths"], 1):
+    # A pure rename has no textual hunk. Bind the head source even when the
+    # reviewer has no repository view or only a subset of the candidate tree.
+    removed: dict[str, list[str]] = {}
+    for row in packet["changes"]:
+        if row["status"] == "D":
+            removed.setdefault(row["before"]["git_object"], []).append(row["path"])
+    renamed = [row["path"] for row in packet["changes"] if row["status"] == "A"
+               and source["head"]["files"][row["path"]]["git_object"] in removed]
+    rename_entries: dict[str, dict] = {}
+    for number, path in enumerate(dict.fromkeys([*packet["context_paths"], *renamed]), 1):
         # A path deleted on the candidate can still be explicitly selected as context.
         revision = next(key for key in ("head", "diff_base", "base") if path in source[key]["files"])
         oid = source[revision]["files"][path]["git_object"]
         blob = source["blobs"][oid]
         slug = SAFE_SLUG_RE.sub("_", path)[:80]
         name = f"{prefix}-ctx{number:02d}-{slug}"
-        entries.append(_make_frozen_evidence_entry(name, blob["text"], max_bytes=max_entry_bytes, source_paths=[path]))
+        if path in renamed and oid in rename_entries:
+            entry = rename_entries[oid]
+            name = entry["name"]
+            entry["source_paths"].append(path)
+        else:
+            origins = [path, *removed[oid]] if path in renamed else [path]
+            entry = _make_frozen_evidence_entry(name, blob["text"], max_bytes=max_entry_bytes, source_paths=origins)
+            entries.append(entry)
+            if path in renamed:
+                rename_entries[oid] = entry
         index.append(f"- {path} ({revision}, sha256={blob['sha256']}): {name}")
     return entries, index
 
@@ -969,7 +987,7 @@ def _expand_packet_diff_chunks(entries: list[dict[str, Any]], packet_meta: dict[
                     _make_frozen_evidence_entry(
                         f"{prefix}-diff-part{idx:02d}.patch",
                         chunk.decode("utf-8"),
-                        source_paths=item.get("source_paths"),
+                        source_paths=[diff_name, *item.get("source_paths", [])],
                     )
                 )
         else:

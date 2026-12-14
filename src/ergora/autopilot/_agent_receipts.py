@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ergora.agents import runs as agent_runs
+from ergora.agents.mcp import INCOMPLETE_EVIDENCE_DELIVERY
 from ergora.autopilot import _evidence, _projections, _provenance, _store, _workspace, benchmark, profiles
 from ergora.autopilot._rounds import load_round_history_entry
 from ergora.autopilot._types import (
@@ -122,7 +123,8 @@ def requires_mcp_receipt(run: dict, leaf: dict) -> bool:
         return False
     context = run["initial_context"]
     return ("owner_clock" in run or bool(_store.spilled_context(context, leaf))
-            or bool(_store.spilled_evidence(context))
+            or leaf["path"] in (run.get("admission") or {}).get("mandatory_skill_attachments", ())
+            or bool(_store.spilled_evidence(context)) or bool(scoped_evidence(run, leaf["path"]))
             or ("repo_view" in context and "workspace" in leaf["permissions"]["read"])
             or requires_candidate_repo_view(run, leaf))
 
@@ -209,7 +211,26 @@ def mcp_identity(parent: str, path: str, number: int, grant: str | None) -> dict
     return {"parent_run_id": parent, "instance": path, "dispatch_round": number, "grant_sha256": grant}
 
 
-def packet_diff_entries(run: dict[str, Any]) -> tuple[str, str, int, list[dict[str, Any]]] | None:
+@dataclass(frozen=True)
+class PacketDiff:
+    name: str
+    sha256: str
+    content: bytes
+    entries: tuple[dict[str, Any], ...]
+
+    def plan(self, route: str) -> dict:
+        return {"route": route, "name": self.name, "sha256": self.sha256, "size": len(self.content),
+                "entries": [entry["name"] for entry in self.entries]}
+
+    def visible(self, run: dict, leaf: dict) -> bool:
+        projection = _projections.effective_run_projection(run, leaf)
+        return not projection.strip_operator_evidence and all(
+            _projections.attachment_entry_visible_for_leaf(run, leaf, item, projection=projection)
+            for item in ({"name": self.name}, *self.entries)
+        )
+
+
+def packet_diff_entries(run: dict[str, Any]) -> PacketDiff | None:
     """Locate the complete frozen review-packet diff entries in initial_context['evidence_files'], if not spilled."""
     ctx = run.get("initial_context") or {}
     meta = ctx.get("review_packet")
@@ -242,7 +263,7 @@ def packet_diff_entries(run: dict[str, Any]) -> tuple[str, str, int, list[dict[s
     joined = "".join(str(item.get("text", "")) for item in matched).encode("utf-8")
     if len(joined) != diff_bytes or hashlib.sha256(joined).hexdigest() != diff_sha:
         return None
-    return diff_name, diff_sha, diff_bytes, matched
+    return PacketDiff(diff_name, diff_sha, joined, tuple(matched))
 
 
 def inlined_packet_diff(run: dict[str, Any], leaf_path: str) -> tuple[workflow_definitions.OperatorEvidence, ...]:
@@ -258,25 +279,12 @@ def inlined_packet_diff(run: dict[str, Any], leaf_path: str) -> tuple[workflow_d
     found = packet_diff_entries(run)
     if found is None:
         raise ReceiptVerificationError(leaf_path, "inlined packet diff is missing from frozen operator evidence")
-    diff_name, diff_sha, diff_bytes, matched = found
-    expected_names = [str(item["name"]) for item in matched]
-    if (
-        delivery.get("name") != diff_name
-        or delivery.get("sha256") != diff_sha
-        or delivery.get("size") != diff_bytes
-        or delivery.get("entries") != expected_names
-    ):
+    if delivery != found.plan("inline"):
         raise ReceiptVerificationError(leaf_path, "frozen packet diff delivery plan differs from packet evidence")
-    leaf = next((item for item in run.get("leaves", ()) if isinstance(item, dict) and item.get("path") == leaf_path), None)
-    if leaf is not None:
-        projection = _projections.effective_run_projection(run, leaf)
-        if projection.strip_operator_evidence or not all(
-            _projections.attachment_entry_visible_for_leaf(run, leaf, item, projection=projection)
-            for item in matched
-        ):
-            raise ReceiptVerificationError(leaf_path, "inlined packet diff violates leaf attachment exclusions")
-    joined = "".join(str(item["text"]) for item in matched).encode("utf-8")
-    return (workflow_definitions.OperatorEvidence(diff_name, joined),)
+    leaf = next((item for item in run.get("leaves", ()) if item["path"] == leaf_path), None)
+    if leaf is None or not found.visible(run, leaf):
+        raise ReceiptVerificationError(leaf_path, "inlined packet diff violates leaf attachment exclusions")
+    return (workflow_definitions.OperatorEvidence(found.name, found.content),)
 
 
 def scoped_evidence(run: dict[str, Any], leaf_path: str) -> tuple[workflow_definitions.OperatorEvidence, ...]:
@@ -501,6 +509,7 @@ def requires_candidate_repo_view(run: dict[str, Any], leaf: dict[str, Any]) -> b
 
 MAX_MEASURED_DELTA_SUMMARY_CHARS = 1024
 INVALID_TRIAL_FEEDBACK = "invalid_trial_feedback"
+HOST_VALIDATION_FAILURE_KINDS = frozenset({INVALID_TRIAL_FEEDBACK, INCOMPLETE_EVIDENCE_DELIVERY})
 VALID_CANDIDATE_DISPOSITIONS = frozenset({"advance_incumbent", "discard_to_incumbent", "diagnostic_only"})
 _HEX_COMMIT = re.compile(r"^[a-f0-9]{40}(?:[a-f0-9]{24})?$")
 _MAX_TRIAL_JSON_BYTES = 32_768
@@ -648,7 +657,7 @@ def validate_trial_review_document(
             field="candidate_disposition",
             reason="diagnostic_only_requires_unchanged_commit",
         )
-    delta = payload.get("measured_delta_summary", "")
+    delta = payload.get("measured_delta_summary")
     if not isinstance(delta, str):
         raise InvalidTrialFeedbackError(
             "Invalid trial feedback: measured_delta_summary must be a string",
@@ -664,7 +673,7 @@ def validate_trial_review_document(
             limit=MAX_MEASURED_DELTA_SUMMARY_CHARS,
             actual=len(delta),
         )
-    constraints = payload.get("falsified_constraints", [])
+    constraints = payload.get("falsified_constraints")
     if not isinstance(constraints, list):
         raise InvalidTrialFeedbackError(
             "Invalid trial feedback: falsified_constraints must be a JSON array",
@@ -697,6 +706,79 @@ def validate_trial_review_document(
     }
 
 
+def expected_trial_review_commits(run: dict, leaf: dict) -> tuple[str | None, str | None]:
+    if not _store.is_optimization_loop(run) or leaf["path"] != "root/review":
+        return None, None
+    receipt = run["node_states"]["root/execute"].get("workspace_receipt") or {}
+    return receipt.get("round_end_head"), receipt.get("round_start_head") or run.get("working_incumbent_head")
+
+
+def host_verification_policy(run: dict, leaf: dict, dispatch: dict) -> RunVerificationPolicy:
+    number = dispatch["round"]
+    view = next(({**run, **row} for row in run.get("round_history", ()) if row["round"] == number), run)
+    candidate, comparator = expected_trial_review_commits(view, leaf)
+    return RunVerificationPolicy(
+        mode=effective_leaf_mode(run["config"], leaf["path"], run=run),
+        mcp_identity=mcp_identity(run["run_id"], leaf["path"], number, dispatch.get("grant_sha256")),
+        trial_review=_store.is_optimization_loop(run) and leaf["path"] == "root/review",
+        expected_trial_candidate=candidate, expected_trial_comparator=comparator,
+    )
+
+
+def verify_host_validation_receipt(
+    state: State | None, observed: dict, policy: RunVerificationPolicy | None,
+) -> str | None:
+    """Reproduce a host rejection from the completed provider result or original scoped audit."""
+    record = observed["run"]
+    timing = observed.get("stage_timing") or {}
+    kind = record.get("failure_kind")
+    host = record.get("host_validation")
+    if "host_validation" not in record and kind not in HOST_VALIDATION_FAILURE_KINDS and timing.get("status") != "succeeded":
+        return None
+    result = observed.get("result") or {}
+    if (
+        record.get("status") != "failed" or not isinstance(host, dict)
+        or kind not in HOST_VALIDATION_FAILURE_KINDS or policy is None
+        or not matches_policy(record, policy)
+        or not timing.get("available") or timing.get("state") != "available" or timing.get("status") != "succeeded"
+        or not timing.get("sha256") or timing["sha256"] != record.get("stage_timing_sha256")
+        or not result.get("available") or not isinstance(result.get("document"), dict)
+        or not result.get("sha256") or result["sha256"] != record.get("result_sha256")
+        or not (observed.get("input") or {}).get("available") or not (observed.get("prompt") or {}).get("available")
+    ):
+        raise ValueError("Inconsistent host-validation failure receipt")
+    if kind == INVALID_TRIAL_FEEDBACK:
+        if not policy.trial_review or not policy.expected_trial_candidate or not policy.expected_trial_comparator:
+            raise ValueError("Missing original trial review identities")
+        if policy.mode == "task-mcp":
+            if state is None or not policy.mcp_identity:
+                raise ValueError("Missing original trial review reservation")
+            agent_runs.verify_rejected_task_mcp_delivery(
+                state, record["project"], record["id"], input_digest=record["input_digest"], **policy.mcp_identity,
+            )
+        try:
+            validate_trial_review_document(
+                result["document"], expected_candidate=policy.expected_trial_candidate,
+                expected_comparator=policy.expected_trial_comparator,
+            )
+        except InvalidTrialFeedbackError as error:
+            message, diagnostic = str(error), error.diagnostic()
+        else:
+            raise ValueError("Valid trial feedback contradicts recorded failure")
+    else:
+        if state is None or not policy.mcp_identity or policy.mode != "task-mcp":
+            raise ValueError("Missing read-only Task MCP reservation")
+        receipt = agent_runs.verify_task_mcp_incomplete_delivery_receipt(
+            state, record["project"], record["id"], input_digest=record["input_digest"], **policy.mcp_identity,
+        )
+        message, diagnostic = receipt["error"], {"missing_resources": receipt["missing_resources"]}
+    if (record.get("error") != message or record.get("failure_diagnostic") != diagnostic
+            or host != {"status": "failed", "provider_status": "succeeded", "failure_kind": kind,
+                        "error": message, "diagnostic": diagnostic}):
+        raise ValueError("Host-validation failure differs from original result or audit")
+    return kind
+
+
 def trial_fields(path: str, payload: dict) -> dict:
     if path == "root/execute":
         observations = payload.get("advisory_observations")
@@ -705,8 +787,8 @@ def trial_fields(path: str, payload: dict) -> dict:
         return {}
     if path != "root/review" or not payload:
         return {}
-    constraints = payload.get("falsified_constraints", [])
-    delta = payload.get("measured_delta_summary", "")
+    constraints = payload.get("falsified_constraints")
+    delta = payload.get("measured_delta_summary")
     if not isinstance(constraints, list) or not isinstance(delta, str) or len(delta) > MAX_MEASURED_DELTA_SUMMARY_CHARS:
         return {}
     if any(not isinstance(c, str | dict) or len(json.dumps(c, ensure_ascii=False).encode()) > _MAX_FALSIFIED_CONSTRAINT_BYTES for c in constraints):

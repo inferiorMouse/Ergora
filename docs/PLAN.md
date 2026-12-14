@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+Autopilot [verifies host rejections](delivery/graph-execution.md#review-evidence-recovery) before retrying a reviewer and accounts for interrupted attempts.
+
 Frozen repository grants now support [outlines and symbol reads](delivery/bundled-presets.md#read-only-admission). Workspace writers receive a pinned navigation Skill.
 
 [Execution diagnostics](delivery/graph-execution.md#execution-diagnostics) distinguish host prerequisites from Job controls and report normalized provider tokens alongside original attempt evidence.

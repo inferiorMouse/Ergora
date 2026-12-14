@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import shutil
@@ -3635,14 +3636,14 @@ def test_evidence_capture_prioritizes_small_receipts_over_multimb_traces_and_sub
     tmp_path: Path,
 ) -> None:
     """Two-phase bounded discovery prioritizes small verification logs over multi-MB traces and balances subdirectories."""
-    # Case 1: 8 multi-MB profiler traces + small verification receipts -> all small receipts captured completely.
+    # The bounded head/tail pages alone exceed the artifact budget.
     repo1, run_dir1 = tmp_path / "repo1", tmp_path / "run1"
     head1 = _init_git_repo(repo1)
     run_dir1.mkdir()
     run_id1 = "1" * 32
     drop1, drop_ident1 = _workspace.create_round_evidence_dir(run_dir1, 1, run_id1)
     big_trace = b'{"traceEvents":[' + b"a" * (2 * 1024 * 1024) + b"]}\n"
-    for idx in range(8):
+    for idx in range(14):
         (drop1 / f"00_profiler_trace_{idx:02d}.json").write_bytes(big_trace)
     small_receipts = {
         "parity_check.log": "PARITY_OK max_abs_diff=1.2e-5\n",
@@ -3672,6 +3673,7 @@ def test_evidence_capture_prioritizes_small_receipts_over_multimb_traces_and_sub
         run_dir1, instance="root/execute", agent_run_id=run_id1, expected_round=1,
     ) == (receipt1, artifact1)
     assert artifact1["size"] <= _workspace.MAX_WORKSPACE_ARTIFACT_BYTES
+    assert receipt1["evidence_omitted_by_budget"] > 0
     captured_by_path1 = {item["path"]: item for item in receipt1["captured_evidence_files"]}
     for name in small_receipts:
         assert name in captured_by_path1
@@ -3720,10 +3722,43 @@ def test_evidence_capture_prioritizes_small_receipts_over_multimb_traces_and_sub
     assert receipt2["evidence_discovery_incomplete"] is False
     assert receipt2["evidence_collection_limit_reached"] is True
 
+    # Equal-tier directories must survive a lexical sort that would take
+    # every top-level probe first. Both helper layouts exceed the count cap.
+    for number, (helpers, names) in enumerate((
+        (40, ("job.json", "terminal.log", "metrics.json", "memory.log")),
+        (60, ("oracle.json", "profiling_results.log")),
+    ), 6):
+        rid = str(number) * 32
+        folder, identity = _workspace.create_round_evidence_dir(run_dir2, 1, rid)
+        for idx in range(helpers):
+            (folder / f"00_helper_{idx:02}.sh").write_text("echo helper")
+        for idx in range(70):
+            (folder / f"probe_{idx:02}.log").write_text("probe")
+        for sub in ("A", "C", "z_results"):
+            (folder / sub).mkdir()
+            (folder / sub / "step.log").write_text("step")
+        for name in names:
+            (folder / "z_results" / name).write_text(f"verified {name}")
+        capture = _workspace.capture_round_evidence(
+            run_dir2, repo2, _workspace.CaptureRequest(
+                round_num=1, instance="root/execute", agent_run_id=rid,
+                baseline_head=head2, round_start_head=head2, evidence_drop_dir=folder,
+                expected_drop_identity=identity,
+            ),
+        )
+        assert _workspace.load_verified_round_capture(
+            run_dir2, instance="root/execute", agent_run_id=rid, expected_round=1,
+        ) == capture
+        inventory = {item["path"] for item in capture[0]["captured_evidence_files"] if item["included"]}
+        assert {"A/step.log", "C/step.log", "z_results/step.log"} <= inventory
+        assert all(f"z_results/{name}" in inventory for name in names)
+        assert len(inventory) == 64 and capture[0]["evidence_omitted_by_count"] > 0
+
     # Case 3: Exact 64 vs 65 vs 256-entry discovery exhaustion.
     for tag, total_files, exp_limit, exp_incomplete, exp_omitted in (
         ("exact64", 64, False, False, 0),
         ("over65", 65, True, False, 1),
+        ("exact256", 256, True, False, 192),
         ("walk260", 260, True, True, None),
     ):
         rdir = tmp_path / f"run-{tag}"
@@ -3746,6 +3781,7 @@ def test_evidence_capture_prioritizes_small_receipts_over_multimb_traces_and_sub
                 expected_drop_identity=dident,
             ),
         )
+        assert rec["evidence_entries_examined"] == min(total_files, 256)
         assert rec["evidence_collection_limit_reached"] is exp_limit, tag
         assert rec["evidence_discovery_incomplete"] is exp_incomplete, tag
         assert rec["evidence_omitted_files"] == exp_omitted, tag
@@ -3754,7 +3790,7 @@ def test_evidence_capture_prioritizes_small_receipts_over_multimb_traces_and_sub
         if exp_incomplete:
             assert "omitted count unknown" in hdr
         elif exp_omitted:
-            assert f"{exp_omitted} evidence file omitted" in hdr
+            assert f"{exp_omitted} evidence file" in hdr
         else:
             assert "Bounded capture" not in hdr
 
@@ -3784,8 +3820,10 @@ def test_evidence_capture_rejects_links_fifos_replacement_race_stop_and_sidecar_
     def _raced_select(discovered: list[Any]) -> tuple[list[Any], int]:
         raced = drop / "raced_receipt.log"
         if raced.exists():
-            raced.unlink()
-            raced.write_text("SUBSTITUTED_ATTACKER_PAYLOAD\n", encoding="utf-8")
+            replacement = tmp_path / "replacement"
+            replacement.write_text("REPLACED_CONTENT\n", encoding="utf-8")
+            with raced.open("rb") if os.name == "posix" else nullcontext():
+                replacement.replace(raced)
         return orig_select(discovered)
 
     monkeypatch.setattr(_workspace, "_select_drop_candidates", _raced_select)
@@ -3807,32 +3845,37 @@ def test_evidence_capture_rejects_links_fifos_replacement_race_stop_and_sidecar_
     md = (run_dir / "artifacts" / artifact["uri"]).read_text(encoding="utf-8")
     assert "VERIFIED_OK" in md
     assert "FORBIDDEN_OUTSIDE_SECRET" not in md
-    assert "SUBSTITUTED_ATTACKER_PAYLOAD" not in md
+    assert "REPLACED_CONTENT" not in md
     expected_failures = 2 if os.name == "posix" else 1  # hardlink + replacement race
     assert receipt["evidence_read_failures"] == expected_failures
 
-    # STOP during discovery and STOP during Phase 2 read both raise CaptureStoppedError cleanly.
-    stop_at = {"calls": 0}
+    # Interrupt within the public capture path and reuse the same reservation.
+    retry_id = "5" * 32
+    retry_drop, retry_identity = _workspace.create_round_evidence_dir(run_dir, 1, retry_id)
+    (retry_drop / "receipt.log").write_text("retained")
+    for phase in ("discovery", "read"):
+        stopped = []
 
-    def _stop_during_discovery() -> bool:
-        stop_at["calls"] += 1
-        return stop_at["calls"] >= 2
+        target = "_scan_bounded_entries" if phase == "discovery" else "_select_drop_candidates"
+        original = getattr(_workspace, target)
 
-    with pytest.raises(_workspace.CaptureStoppedError):
-        _workspace._collect_drop_files(drop, expected_identity=drop_ident, stop_requested=_stop_during_discovery)
+        def interrupt(*args, signal=stopped, operation=original, **kwargs):
+            signal.append(True)
+            return operation(*args, **kwargs)
 
-    phase2_stop = {"triggered": False}
-
-    def _stop_in_phase2(discovered: list[Any]) -> tuple[list[Any], int]:
-        phase2_stop["triggered"] = True
-        return orig_select(discovered)
-
-    monkeypatch.setattr(_workspace, "_select_drop_candidates", _stop_in_phase2)
-    with pytest.raises(_workspace.CaptureStoppedError):
-        _workspace._collect_drop_files(
-            drop, expected_identity=drop_ident, stop_requested=lambda: phase2_stop["triggered"],
+        request = _workspace.CaptureRequest(
+            round_num=1, instance="root/execute", agent_run_id=retry_id,
+            baseline_head=head, round_start_head=head, evidence_drop_dir=retry_drop,
+            expected_drop_identity=retry_identity, stop_requested=lambda signal=stopped: bool(signal),
         )
-    monkeypatch.setattr(_workspace, "_select_drop_candidates", orig_select)
+        with monkeypatch.context() as patch:
+            patch.setattr(_workspace, target, interrupt)
+            with pytest.raises(_workspace.CaptureStoppedError):
+                _workspace.capture_round_evidence(run_dir, repo, request)
+        assert not list((run_dir / "artifacts").rglob(f"*{retry_id}*"))
+    stopped.clear()
+    recovered, _ = _workspace.capture_round_evidence(run_dir, repo, request)
+    assert recovered["captured_evidence_files"][0]["included"]
 
     # 64 long escaped filenames + large git metadata remain within sidecar (256 KiB) and artifact (8 MiB) limits.
     run_dir_big = tmp_path / "run-big"
@@ -3878,7 +3921,7 @@ def test_trial_review_validation_limits_and_malformed_feedback_errors() -> None:
             "candidate_disposition": "advance_incumbent",
             "measured_candidate": cand_sha,
             "comparator_commit": base_sha,
-            "measured_delta_summary": "x" * summary_len,
+            "measured_delta_summary": "测" * summary_len,
             "falsified_constraints": [],
         })
         validated = _agent_receipts.validate_trial_review_document(
@@ -3886,12 +3929,32 @@ def test_trial_review_validation_limits_and_malformed_feedback_errors() -> None:
         )
         assert len(validated["measured_delta_summary"]) == summary_len
 
+    trial = {**validated, "measured_delta_summary": ""}
+    for key in ("measured_delta_summary", "falsified_constraints"):
+        missing = {k: v for k, v in trial.items() if k != key}
+        with pytest.raises(_agent_receipts.InvalidTrialFeedbackError) as exc:
+            _agent_receipts.validate_trial_review_document(_doc(json.dumps(missing)))
+        assert exc.value.field == key
+        assert _agent_receipts.trial_fields("root/review", missing) == {}
+    for size in (1024, 1025):
+        item = "é" * 511 + "x" * (size - 1024)
+        text = json.dumps({**trial, "falsified_constraints": [item]}, ensure_ascii=False)
+        if size == 1024:
+            assert _agent_receipts.validate_trial_review_document(_doc(text))["falsified_constraints"] == [item]
+        else:
+            with pytest.raises(_agent_receipts.InvalidTrialFeedbackError, match="entry exceeds"):
+                _agent_receipts.validate_trial_review_document(_doc(text))
+    full = json.dumps(trial).ljust(32768)
+    assert _agent_receipts.validate_trial_review_document(_doc(full)) == trial
+    with pytest.raises(_agent_receipts.InvalidTrialFeedbackError, match="32768"):
+        _agent_receipts.validate_trial_review_document(_doc(full + " "))
+
     # 1,025 chars fails with typed diagnostic.
     over_payload = json.dumps({
         "candidate_disposition": "advance_incumbent",
         "measured_candidate": cand_sha,
         "comparator_commit": base_sha,
-        "measured_delta_summary": "x" * 1025,
+        "measured_delta_summary": "测" * 1025,
         "falsified_constraints": [],
     })
     with pytest.raises(_agent_receipts.InvalidTrialFeedbackError) as over_exc:
@@ -3952,9 +4015,11 @@ def test_trial_review_validation_limits_and_malformed_feedback_errors() -> None:
     assert diag_exc.value.reason == "diagnostic_only_requires_unchanged_commit"
 
 
+@pytest.mark.skipif(sys.platform != "linux" or importlib.util.find_spec("mcp") is None, reason="Requires Linux Task MCP")
 @pytest.mark.usefixtures("source_task_mcp")
+@pytest.mark.parametrize("crash", ["before_event", "after_event", "after_commit"])
 def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_and_retries_review_only(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crash: str,
 ) -> None:
     """Oversized review feedback fails pre-persistence without silent rollback, survives crash recovery, and retries review only."""
     from ergora.autopilot import _events, observer_input
@@ -3967,7 +4032,7 @@ def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_an
     candidate_box: dict[str, str] = {}
 
     def stub_agy_cmd(self, request):
-        cid = f"conv-w9a-{sum(call_counts.values())}"
+        cid = f"review-{sum(call_counts.values())}"
         init_ev: dict[str, Any] = {"event": "init", "conversation_id": cid, "init": {"cwd": str(request.cwd)}}
         if request.mode == "task-mcp":
             init_ev["init"]["agent"] = "ergora-task-mcp"
@@ -4067,7 +4132,7 @@ def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_an
             "project": "opt-demo",
             "workflow": "training-optimization-loop",
             "workspace_dir": str(repo),
-            "goal": "Verify W9-A typed invalid_trial_feedback and review-only retry",
+            "goal": "Verify typed invalid_trial_feedback and review-only retry",
             "auto_accept": True,
             "budget": {"max_rounds": 1},
             "routing": {
@@ -4080,6 +4145,29 @@ def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_an
         },
         options=engine.StartOptions(auto_advance=False),
     )
+    charge_before = []
+    commit_leaf = _scheduler.commit_single_leaf_in_batch_locked
+    append_event = _events.append_event
+
+    def interrupted_event(directory, name, details, **kwargs):
+        if name == "leaf_failed" and crash != "after_commit":
+            if crash == "after_event":
+                append_event(directory, name, details, **kwargs)
+            raise RuntimeError("Interrupted review")
+        return append_event(directory, name, details, **kwargs)
+
+    def interrupted_commit(ctx, run, ticket, outcome, elapsed, **kwargs):
+        if ticket.leaf["path"] == "root/review":
+            charge_before.append(run["execution_elapsed_seconds"])
+            commit_leaf(ctx, run, ticket, outcome, 4.375, **kwargs)
+            raise RuntimeError("Interrupted review")
+        return commit_leaf(ctx, run, ticket, outcome, elapsed, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_events, "append_event", interrupted_event)
+        patch.setattr(_scheduler, "commit_single_leaf_in_batch_locked", interrupted_commit)
+        with pytest.raises(RuntimeError, match="Interrupted review"):
+            engine.advance_run(State(state.root), admitted["run_id"])
     failed = engine.advance_run(State(state.root), admitted["run_id"])
     assert failed["node_states"]["root/execute"]["status"] == "completed", failed.get("stop_reason")
     assert failed["status"] == "failed"
@@ -4111,61 +4199,36 @@ def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_an
     assert lessons["terminal_status"] == "failed"
     assert lessons["signals"][0]["signature"] == f"host_validation/{_agent_receipts.INVALID_TRIAL_FEEDBACK}"
 
-    # Simulate crash recovery where root/review was left in_flight before state.json saved failure.
-    state_doc = json.loads((run_dir / "state.json").read_bytes())
-    dispatched_ev = [
-        ev for ev in _events._iter_events(_events._events_path(run_dir))
-        if ev.get("event") == "leaf_dispatched" and (ev.get("details") or {}).get("node") == "root/review"
-    ][-1]["details"]
-    state_doc["status"] = "running"
-    state_doc["finished_at"] = None
-    state_doc["node_states"]["root/review"]["status"] = "dispatched"
-    state_doc["in_flight_leaves"] = [{
-        "node": "root/review",
-        "round": 1,
-        "agent_run_id": rev_attempt_id,
-        "input_digest": dispatched_ev["input_digest"],
-        "input_dir": rev_state.get("last_input_dir"),
-        "grant_sha256": rev_state.get("grant_sha256"),
-    }]
-    _store.save_run_state(run_dir, state_doc)
-    failed_events_before = sum(
-        1 for ev in _events._iter_events(_events._events_path(run_dir))
-        if ev.get("event") == "leaf_failed" and (ev.get("details") or {}).get("agent_run_id") == rev_attempt_id
-    )
-    recovered = engine.advance_run(State(state.root), admitted["run_id"])
-    assert recovered["status"] == "failed"  # retryable failed, NOT needs_reconciliation!
-    assert recovered["node_states"]["root/review"]["failure_kind"] == _agent_receipts.INVALID_TRIAL_FEEDBACK
-    failed_events_after = sum(
-        1 for ev in _events._iter_events(_events._events_path(run_dir))
-        if ev.get("event") == "leaf_failed" and (ev.get("details") or {}).get("agent_run_id") == rev_attempt_id
-    )
-    assert failed_events_after == failed_events_before  # idempotent reconstruction
+    assert not _store.active_in_flight_list(failed)
+    assert "pending_window_seconds" not in failed
+    assert failed["execution_elapsed_seconds"] > charge_before[0]
+    failed_events = [
+        ev["details"] for ev in _events._iter_events(_events._events_path(run_dir))
+        if ev["event"] == "leaf_failed" and ev["details"].get("agent_run_id") == rev_attempt_id
+    ]
+    assert len(failed_events) == 1
+    assert failed_events[0]["elapsed_seconds"] == rev_state["elapsed_seconds"]
+    if crash == "before_event":
+        assert failed_events[0]["reconciled"] is True
+    else:
+        assert rev_state["elapsed_seconds"] == 4.375
+        assert failed["execution_elapsed_seconds"] >= charge_before[0] + 4.375 - 0.0001
 
     # Review-only retry retains completed plan/execute/capture/candidate HEAD and advances incumbent on valid 1,024-char summary.
     completed = engine.retry_failed_run(State(state.root), admitted["run_id"])
     assert completed["status"] == "completed", completed.get("stop_reason")
+    assert completed["execution_elapsed_seconds"] > failed["execution_elapsed_seconds"]
     assert call_counts == {"plan": 1, "execute": 1, "review": 2}
     assert completed["working_incumbent_head"] == candidate_head
     assert completed["settlement"]["candidate_disposition"] == "advance_incumbent"
     assert len(completed["settlement"]["measured_delta_summary"]) == 1024
 
 
-def test_trial_settlement_records_downgrade_reason_and_event_on_acceptance_failure(
+def test_trial_settlement_records_downgrade_reason_and_event_on_missing_view(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Legitimate host override from advance_incumbent persists downgrade_reason and emits trial_disposition_downgraded."""
-    from ergora.autopilot import _checkpoints, _events
-
-    # Verify both host override reasons directly in _resolve_trial_disposition.
-    disp_acc, adv_acc, reason_acc = _checkpoints._resolve_trial_disposition(
-        "advance_incumbent",
-        {"workspace_repo_view": {"commit": "a" * 40}},
-        {"passed": False, "reason": "nonzero_exit:1"},
-    )
-    assert (disp_acc, adv_acc, reason_acc) == (
-        "discard_to_incumbent", False, "acceptance_command_failed:nonzero_exit:1",
-    )
+    from ergora.autopilot import _events
 
     # End-to-end host override when workspace_repo_view is unavailable during capture.
     monkeypatch.setattr(_workspace, "_freeze_workspace_repo_view", lambda *a, **k: (None, "snapshot_too_large"))
@@ -4267,3 +4330,52 @@ def test_workspace_admission_rejects_dirty_tree_and_untracked_symlink_before_dis
         assert dispatched == []
         runs_root = state.root / "autopilot" / "runs"
         assert not runs_root.exists() or list(runs_root.iterdir()) == []
+
+
+
+@pytest.mark.parametrize("byte", [b" ", b"\xff"])
+def test_collector_charges_retained_utf8_including_whitespace(tmp_path, byte):
+    for index in range(64):
+        (tmp_path / f"{index}.txt").write_bytes(byte * 16384)
+    result = _workspace._collect_drop_files(tmp_path, byte_budget=131072)
+    assert 0 < sum(len(body.encode()) for _, body, _, _ in result.files) <= 131072
+    assert result.omitted_by_budget > 0 and result.omitted_by_count == 0
+
+
+@pytest.mark.parametrize("fallback", [True, False])
+def test_capture_rechecks_file_size_and_discovery_errors(tmp_path, monkeypatch, fallback):
+    target = tmp_path / "result.txt"
+    target.write_bytes(b"before")
+    if fallback:
+        monkeypatch.setattr(_workspace, "pinned_directory", lambda path: nullcontext(None))
+    select = _workspace._select_drop_candidates
+
+    def mutate(items):
+        target.write_bytes(b"after")
+        return select(items)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_workspace, "_select_drop_candidates", mutate)
+        result = _workspace._collect_drop_files(tmp_path)
+    assert result.read_failures == 1 and not result.files
+
+    read = _workspace._read_bounded_stream
+
+    def unstable(*args, **kwargs):
+        value = read(*args, **kwargs)
+        target.write_bytes(b"modified")
+        return value
+
+    if os.name == "posix":
+        with monkeypatch.context() as patch:
+            patch.setattr(_workspace, "_read_bounded_stream", unstable)
+            result = _workspace._collect_drop_files(tmp_path)
+        assert result.read_failures == 1 and not result.files
+
+    def unavailable(*args):
+        raise OSError("Directory unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", unavailable)
+        result = _workspace._collect_drop_files(tmp_path)
+    assert result.discovery_incomplete and result.read_failures

@@ -216,28 +216,14 @@ def _apply_observed_leaf_result(
 
 
 def _verification_policy_for_entry(run: dict[str, Any], leaf: dict, entry: dict[str, Any]) -> RunVerificationPolicy:
-    mode = _dispatch.effective_leaf_mode(run["config"], str(entry.get("node") or ""), run=run)
     grant = entry.get("grant_sha256")
     if (_agent_receipts.requires_mcp_receipt(run, leaf) or "grant_sha256" in run["node_states"][leaf["path"]]) and (
             not grant or grant != run["node_states"][leaf["path"]].get("grant_sha256")):
         raise ValueError(f"{leaf['path']}: missing or mismatched Task MCP reservation")
-    is_trial_review = _store.is_optimization_loop(run) and leaf["path"] == "root/review"
-    expected_candidate: str | None = None
-    expected_comparator: str | None = None
-    if is_trial_review:
-        exec_receipt = ((run.get("node_states") or {}).get("root/execute") or {}).get("workspace_receipt")
-        if isinstance(exec_receipt, dict) and isinstance(exec_receipt.get("round_end_head"), str):
-            expected_candidate = exec_receipt["round_end_head"]
-        if isinstance(run.get("working_incumbent_head"), str):
-            expected_comparator = run["working_incumbent_head"]
-    return RunVerificationPolicy(
-        mode=mode,
+    return replace(
+        _agent_receipts.host_verification_policy(run, leaf, entry),
         has_leaf_timeout_cap=bool(entry.get("has_leaf_timeout_cap", False)),
-        mcp_identity=_agent_receipts.mcp_identity(run["run_id"], entry["node"], entry["round"], grant),
         require_repo_view=_agent_receipts.requires_candidate_repo_view(run, leaf),
-        trial_review=is_trial_review,
-        expected_trial_candidate=expected_candidate,
-        expected_trial_comparator=expected_comparator,
     )
 
 
@@ -501,17 +487,11 @@ def _inspect_reconcile_entry(
     return outcome
 
 
-_RETRYABLE_RECOVERED_FAILURE_KINDS = frozenset({
-    _agent_receipts.INVALID_TRIAL_FEEDBACK,
-    "incomplete_evidence_delivery",
-})
-
-
 def _is_retryable_recovered_failure(run: dict[str, Any], leaf: dict[str, Any], outcome: LeafOutcome) -> bool:
     return (
         outcome.status == "failed"
         and not outcome.needs_reconciliation
-        and outcome.failure_kind in _RETRYABLE_RECOVERED_FAILURE_KINDS
+        and outcome.failure_kind in _agent_receipts.HOST_VALIDATION_FAILURE_KINDS
         and is_leaf_retry_eligible(run, leaf)
         and not _workspace.workspace_authorized(run["config"], leaf)
     )
@@ -529,6 +509,8 @@ def _commit_recovered_failed_leaf(
     nstate["elapsed_seconds"] = round(max(0.0, float(elapsed)), 4)
     _, last_failed, last_completed, conflict = _current_round_leaf_tail(ctx.run_dir, int(run["round"]), leaf["path"])
     agent_run_id = nstate.get("last_run_id")
+    if last_failed and last_failed.get("agent_run_id") == agent_run_id:
+        nstate["elapsed_seconds"] = last_failed["elapsed_seconds"]
     if (
         not conflict
         and last_completed is None
@@ -775,6 +757,8 @@ def reconcile_in_flight_locked(ctx: ExecContext, run: dict[str, Any], observed=N
             leaves_add, dur_add = _apply_reconciled_outcome(ctx, run, leaf, outcome)
             promoted_leaves.extend(leaves_add)
             promoted_durations.extend(dur_add)
+    if "pending_window_seconds" in run:
+        promoted_durations.append(run.pop("pending_window_seconds"))
     if promoted_durations:
         # Charge recovered parallel batch wall time ONCE (max of overlapping sibling durations), never summed.
         run["execution_elapsed_seconds"] = round(
@@ -813,6 +797,9 @@ def commit_single_leaf_in_batch_locked(
     remaining_in_flight = [
         item for item in in_flight if item.get("node") != leaf["path"]
     ]
+    # Persist overlapping wall time with the node. Normal finalization replaces this
+    # checkpoint with the full window charge, recovery consumes it exactly once.
+    run["pending_window_seconds"] = max(run.get("pending_window_seconds", 0.0), nstate["elapsed_seconds"])
     _store.set_in_flight_leaves(run, remaining_in_flight)
     if outcome.status == "succeeded":
         _apply_observed_leaf_result(run, leaf["path"], outcome)
@@ -1011,7 +998,7 @@ def _finalize_window_locked(
 ) -> bool:
     """Finalize run state transitions deterministically after all leaves in a window settle."""
     run["execution_elapsed_seconds"] = round(
-        float(run["execution_elapsed_seconds"]) + max(0.0, window.elapsed_seconds),
+        float(run["execution_elapsed_seconds"]) + max(run.pop("pending_window_seconds", 0.0), window.elapsed_seconds),
         4,
     )
     stop_reason = _store.read_stop_reason(ctx.run_dir, run)
@@ -1264,6 +1251,9 @@ def _native_row_snapshot(state: State, project: str, agent_run_id: str) -> dict[
         "input_digest": row.get("input_digest"),
         "result_sha256": row.get("result_sha256"),
         "stage_timing_sha256": row.get("stage_timing_sha256"),
+        "host_validation": row.get("host_validation"),
+        "failure_kind": row.get("failure_kind"),
+        "failure_diagnostic": row.get("failure_diagnostic"),
         "finished": row.get("finished"),
         "error": row.get("error"),
     }
@@ -1377,7 +1367,12 @@ def _reconcile_step_locked(
     pre_reconciled: dict[str, tuple[str | None, LeafOutcome]] | None,
 ) -> tuple[str, dict[str, Any] | None]:
     """Handle active in-flight reconciliation under .state.lock; return ('done'|'reconcile_unlocked'|'return_latest', snapshot)."""
-    if run["status"] in TERMINAL_STATUSES or not _store.active_in_flight_list(run):
+    if run["status"] in TERMINAL_STATUSES:
+        return "done", None
+    if not _store.active_in_flight_list(run):
+        if "pending_window_seconds" in run:
+            run["execution_elapsed_seconds"] = round(run["execution_elapsed_seconds"] + run.pop("pending_window_seconds"), 4)
+            _store.save_run_state(ctx.run_dir, run)
         return "done", None
     merged_observed = _match_preverified_reconcile_locked(ctx, run, observed, pre_reconciled)
     if merged_observed is None:
@@ -1532,6 +1527,7 @@ class _RoundWindow:
                 try:
                     with _store.state_lock(self.ctx.run_dir):
                         _, latest = _store.load_run_state(self.ctx.state, self.run_id)
+                        latest["pending_window_seconds"] = self.elapsed()
                         committed = commit_single_leaf_in_batch_locked(
                             settle_ctx, latest, ticket.payload, outcome, elapsed,
                         )
@@ -1586,7 +1582,8 @@ class _RoundWindow:
     ) -> list[DispatchTicket]:
         try:
             if batch and self.started is not None and not self.frame.active:
-                run["execution_elapsed_seconds"] = round(run["execution_elapsed_seconds"] + self.elapsed(), 4)
+                elapsed = max(self.elapsed(), run.pop("pending_window_seconds", 0.0))
+                run["execution_elapsed_seconds"] = round(run["execution_elapsed_seconds"] + elapsed, 4)
                 _store.save_run_state(self.ctx.run_dir, run)
                 self.started = None
             tickets, self.rejection = _prepare_batch_locked(
@@ -1987,6 +1984,21 @@ def _verify_retry_target(ctx: ExecContext, run: dict, path: str) -> None:
     ):
         raise ValueError(f"Cannot retry {path}: attempt {attempt} does not match the latest durable failure")
     _verify_retry_native_record(ctx, run, path, attempt, digest)
+    record = agent_sources.find_run(ctx.state, run["project"], attempt) or {}
+    if ("host_validation" in record or any(item.get("failure_kind") in _agent_receipts.HOST_VALIDATION_FAILURE_KINDS
+                                           for item in (node, record, last_failed))):
+        leaf = next(item for item in run["leaves"] if item["path"] == path)
+        try:
+            observed = agent_runs.inspect_run(ctx.state, run["project"], attempt)
+            kind = _agent_receipts.verify_host_validation_receipt(
+                ctx.state, observed, _agent_receipts.host_verification_policy(run, leaf, last_dispatch),
+            )
+            if (not kind or kind != node.get("failure_kind") or kind != last_failed.get("failure_kind")
+                    or node.get("failure_diagnostic") != record.get("failure_diagnostic")
+                    or last_dispatch.get("grant_sha256") != node.get("grant_sha256")):
+                raise ValueError("Failure classification differs from the original dispatch")
+        except (OSError, ValueError) as error:
+            raise _agent_receipts.ReceiptVerificationError(path, str(error)) from error
     _verify_retry_prepared_input(ctx, run, path, (attempt, digest, input_dir))
 
 
@@ -2203,6 +2215,20 @@ def _pause_changed_retry_workspace(ctx: ExecContext, before: dict, error: Except
         _store.save_run_state(ctx.run_dir, run)
 
 
+def _verify_retry_or_reconcile(ctx, before, retryable, completed) -> bool:
+    try:
+        _verify_retry_batch_inputs(ctx, before, retryable, completed)
+    except _agent_receipts.ReceiptVerificationError as error:
+        with _store.state_lock(ctx.run_dir):
+            _, latest = _store.load_run_state(ctx.state, before["run_id"])
+            if latest["state_sha256"] != before["state_sha256"]:
+                raise AutopilotConflictError("Run changed during retry verification") from error
+            _checkpoints.record_reconciliation(ctx, latest, error.leaf_path, str(error))
+            _store.save_run_state(ctx.run_dir, latest)
+        return False
+    return True
+
+
 def _prepare_retry_failed_locked(
     ctx: ExecContext, run_id: str,
 ) -> tuple[ExitStack, int | None, tuple[dict[str, Any], str | None]] | None:
@@ -2220,7 +2246,10 @@ def _prepare_retry_failed_locked(
         try:
             pre_key = _retry_preverify_key(ctx, pre_run, pre_retryable, pre_completed)
             _verify_retry_manifest_unlocked(ctx, pre_run)
-            _verify_retry_batch_inputs(ctx, pre_run, pre_retryable, pre_completed)
+            if not _verify_retry_or_reconcile(ctx, pre_run, pre_retryable, pre_completed):
+                if preheld_ws is not None:
+                    preheld_ws[0].close()
+                return None
             # Phase 3: re-verify fast invariants + lstat/DB generation under .state.lock.
             with _store.state_lock(ctx.run_dir):
                 _, run = _store.load_run_state(ctx.state, run_id)

@@ -620,7 +620,7 @@ def test_successful_model_cannot_substitute_for_missing_native_mcp_connection(sc
         assert response.status_code == 200, response.text
         run = response.json()
     assert run["policy"]["mode"] == "task-mcp"
-    assert run["status"] == "failed" and run["finished"] and "receipt is missing" in run["error"]
+    assert run["status"] == "unknown" and run["finished"] and "receipt is missing" in run["error"]
     assert run == agent_runs.runs(State(state.root), "demo")[0]
 
 
@@ -637,7 +637,9 @@ def test_task_mcp_reports_missing_dependency_or_platform_before_a_model_call(mon
 @pytest.mark.parametrize("backend", ["codex", "claude-code"])
 @pytest.mark.parametrize("transport_failure", [True, False])
 def test_native_transport_failure_cannot_be_hidden_by_a_valid_result_but_resource_rejection_can_recover(
-        scoped, monkeypatch, capsys, backend, transport_failure):
+        scoped, monkeypatch, capsys, backend, transport_failure, source_task_mcp):
+    from fixtures.full_stage_resources import read_all
+
     state, prepared, _ = scoped
     result = {"summary": "Review completed", "artifacts": {"response": "Evidence"}, "decision": "approve"}
 
@@ -646,10 +648,9 @@ def test_native_transport_failure_cannot_be_hidden_by_a_valid_result_but_resourc
 
     def native(argv, cwd, output, *args, **kwargs):
         running = agent_runs.runs(state, "demo")[0]
-        digest = running["task_mcp"]["scope"]["sha256"]
         audit = state.root / "runs" / (running["id"] + ".mcp-native.jsonl")
-        audit.write_text(json.dumps({"scope_sha256": digest, "method": "tools/list", "success": True,
-                                     "tools": ["list", "read"]}) + "\n", encoding="utf-8")
+        with capsys.disabled():
+            asyncio.run(read_all(task_mcp.launch(running["task_mcp"]["scope"], audit)))
         # Shapes captured from the actual CLIs: both final results are valid.
         if backend == "codex":
             Path(argv[argv.index("--output-last-message") + 1]).write_text(json.dumps(result), encoding="utf-8")
@@ -4771,7 +4772,7 @@ def test_required_resource_line_paging_unread_ranges_and_full_coverage_over_stdi
                 raw_text = _tool_text(res)
                 read_texts.append(raw_text)
                 page = json.loads(raw_text)
-                assert task_mcp._serialized_response_bytes(page) <= 9_216
+                assert len(raw_text.encode()) <= 9_216
                 rebuilt_multi.extend(page["content"].encode("utf-8"))
                 page_count += 1
                 if page["eof"]:
@@ -4801,7 +4802,7 @@ def test_required_resource_line_paging_unread_ranges_and_full_coverage_over_stdi
                 raw_text = _tool_text(w_res)
                 read_texts.append(raw_text)
                 w_page = json.loads(raw_text)
-                assert task_mcp._serialized_response_bytes(w_page) <= 9_216
+                assert len(raw_text.encode()) <= 9_216
                 rebuilt_wide.extend(w_page["content"].encode("utf-8"))
                 if w_page["eof"]:
                     assert w_page["unread_ranges"] == []
@@ -7099,8 +7100,9 @@ def test_git_objects_inventory_integrity_and_edge_hardening(scoped, tmp_path, mo
             to_proxy.close()
 
 
+@pytest.mark.skipif(sys.platform != "linux" or importlib.util.find_spec("mcp") is None, reason="Requires Linux Task MCP")
 def test_global_next_required_hints_bounded_9216_unread_final_byte_and_repo_deleted_hunk_coverage(
-    tmp_path: Path,
+    tmp_path: Path, source_task_mcp,
 ) -> None:
     """Global next_required/required_remaining guides multi-attachment reads under 9,216 B without exempting deleted hunks."""
     from ergora.agents.backend_adapters.antigravity import AntigravityBackend
@@ -7223,65 +7225,50 @@ def test_global_next_required_hints_bounded_9216_unread_final_byte_and_repo_dele
         assert task_mcp._serialized_response_bytes(r3) <= 9_216
         assert r3["eof"] is True and r3["required_remaining"] == 0 and r3["next_required"] is None
 
-    # 5. Unread final byte AND reading full repo/mod.py while skipping deleted patch hunk BOTH fail verify_reads!
-    ev2_uri = next(u for u in scope_doc["files"] if u.startswith("operator-evidence/0002/"))
-    ev1_uri = next(u for u in scope_doc["files"] if u.startswith("operator-evidence/0001/"))
-    ev3_uri = next(u for u in scope_doc["files"] if u.startswith("operator-evidence/0003/"))
-    scope_sha = frozen["sha256"]
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
 
-    from ergora.identity import canonical_sha256
+    audit = tmp_path / "hints.jsonl"
 
-    def _audit_read(uri: str, start: int, end: int, sha: str, size: int, kind: str | None = None, out_sha: str = "1" * 64) -> dict:
-        read_obj: dict[str, object] = {"uri": uri, "offset": start, "bytes": end - start, "size": size, "sha256": sha}
-        if kind is not None:
-            read_obj["kind"] = kind
-            if kind in ("external_artifact", "repo_file"):
-                read_obj["slice_sha256"] = sha
-        op = {
-            "attempt": "7" * 32,
-            "commit": head_sha,
-            "tool": "read",
-            "success": True,
-            "uri": uri,
-            "offset": start,
-            "arguments_sha256": "0" * 64,
-            "output_sha256": out_sha,
-        }
-        entry: dict[str, object] = {
-            "pid": 100,
-            "scope_sha256": scope_sha,
-            "method": "tools/call",
-            "tool": "read",
-            "success": True,
-            "read": read_obj,
-            "operation": op,
-            "operation_sha256": canonical_sha256(op),
-        }
-        if kind in ("external_artifact", "repo_file"):
-            entry["receipt_sha256"] = canonical_sha256(read_obj)
-        return entry
+    async def exercise(stderr):
+        async with (
+            stdio_client(StdioServerParameters(**task_mcp.launch(frozen, audit)), errlog=stderr) as (reader, writer),
+            ClientSession(reader, writer) as session,
+        ):
+            await session.initialize()
 
-    # Case A: unread final byte on ev3 (missing 1 byte at end).
-    audit_missing_last_byte = "\n".join(json.dumps(row) for row in [
-        _audit_read(ev1_uri, 0, len(ev1), hashlib.sha256(ev1).hexdigest(), len(ev1)),
-        _audit_read(ev2_uri, 0, len(ev2), hashlib.sha256(ev2).hexdigest(), len(ev2)),
-        _audit_read(ev3_uri, 0, len(ev3) - 1, hashlib.sha256(ev3).hexdigest(), len(ev3)),
-    ]).encode("utf-8") + b"\n"
-    with pytest.raises(task_mcp.IncompleteResourceCoverageError) as exc_last_byte:
-        task_mcp.verify_reads(scope_doc, audit_missing_last_byte)
-    assert exc_last_byte.value.missing[0]["uri"] == ev3_uri
-    assert exc_last_byte.value.missing[0]["missing_bytes"] == 1
+            async def read(path, **kwargs):
+                response = await session.call_tool("read", {"path": path, **kwargs})
+                assert not response.is_error
+                raw = _tool_text(response)
+                assert len(raw.encode()) <= 9216
+                return json.loads(raw)
 
-    # Case B: complete repo/mod.py read does NOT exempt deleted hunk in ev2 (patch.diff).
-    mod_bytes = (source / "mod.py").read_bytes()
-    audit_repo_only = "\n".join(json.dumps(row) for row in [
-        _audit_read(ev1_uri, 0, len(ev1), hashlib.sha256(ev1).hexdigest(), len(ev1)),
-        _audit_read(ev3_uri, 0, len(ev3), hashlib.sha256(ev3).hexdigest(), len(ev3)),
-        _audit_read("repo/mod.py", 0, len(mod_bytes), hashlib.sha256(mod_bytes).hexdigest(), len(mod_bytes), kind="repo_file"),
-    ]).encode("utf-8") + b"\n"
-    with pytest.raises(task_mcp.IncompleteResourceCoverageError) as exc_deleted_hunk:
-        task_mcp.verify_reads(scope_doc, audit_repo_only)
-    assert [m["uri"] for m in exc_deleted_hunk.value.missing] == [ev2_uri]
+            offset = 0
+            while True:
+                page = await read("operator-evidence/0001", offset=offset)
+                if page["eof"]:
+                    break
+                offset = page["next_offset"]
+            await read("repo/mod.py")
+            begin, end = ev2.index(b"-def"), ev2.index(b" def keep")
+            await read("operator-evidence/0002", max_bytes=begin)
+            await read("operator-evidence/0002", offset=end)
+            await read("operator-evidence/0003", max_bytes=len(ev3) - 1)
+            with pytest.raises(task_mcp.IncompleteResourceCoverageError) as gaps:
+                task_mcp.verify_reads(scope_doc, audit.read_bytes())
+            # Coverage records the continuous prefix up to the first unread byte.
+            assert sorted(item["missing_bytes"] for item in gaps.value.missing) == [1, len(ev2) - begin]
+            await read("operator-evidence/0002", offset=begin, max_bytes=end - begin)
+            with pytest.raises(task_mcp.IncompleteResourceCoverageError) as last:
+                task_mcp.verify_reads(scope_doc, audit.read_bytes())
+            assert len(last.value.missing) == 1 and last.value.missing[0]["missing_bytes"] == 1
+            await read("operator-evidence/0003", offset=len(ev3) - 1)
+
+    with (tmp_path / "hints.stderr").open("w", encoding="utf-8") as stderr:
+        asyncio.run(exercise(stderr))
+    audit_complete_server = audit.read_bytes()
+    task_mcp.verify_reads(scope_doc, audit_complete_server)
 
     # Case C: truncated native tool output earns zero delivery credit even when server audit recorded complete read.
     cid = "conv-trunc-credit"
@@ -7304,11 +7291,6 @@ def test_global_next_required_hints_bounded_9216_unread_final_byte_and_repo_dele
     ]) + "\n", encoding="utf-8")
     delivered_empty = AntigravityBackend.native_read_output_digests(trunc_dir)
     assert delivered_empty == frozenset()
-    audit_complete_server = "\n".join(json.dumps(row) for row in [
-        _audit_read(ev1_uri, 0, len(ev1), hashlib.sha256(ev1).hexdigest(), len(ev1), out_sha="a" * 64),
-        _audit_read(ev2_uri, 0, len(ev2), hashlib.sha256(ev2).hexdigest(), len(ev2), out_sha="b" * 64),
-        _audit_read(ev3_uri, 0, len(ev3), hashlib.sha256(ev3).hexdigest(), len(ev3), out_sha="c" * 64),
-    ]).encode("utf-8") + b"\n"
     with pytest.raises(task_mcp.IncompleteResourceCoverageError) as exc_trunc:
         task_mcp.verify_reads(scope_doc, audit_complete_server, delivered_output_digests=delivered_empty)
     assert len(exc_trunc.value.missing) == 3

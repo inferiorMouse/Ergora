@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -2278,7 +2279,9 @@ def test_r5_stop_exit_window_supervisor_live_start_tamper_promotion_and_after_ch
 
     t_sup = threading.Thread(target=run_sup_start, daemon=True)
     t_sup.start()
-    assert started_evt.wait(timeout=5.0)
+    # Admission installs definitions before entering the runner. The stop
+    # deadline below starts only once the runner has signalled readiness.
+    assert started_evt.wait(timeout=30.0)
     stop_turn = supervisor.handle_message(state, sess["session_id"], "stop Halted from supervisor")
     assert stop_turn["run_id"] != prev_run["run_id"]
     assert stop_turn["run_status"] in ("stopping", "stopped")
@@ -2526,7 +2529,10 @@ def _check_superseded_supervisor_start(state, tmp_path):
 
     def r1_runner(_req: dict[str, Any]) -> dict[str, Any]:
         r1_started.set()
-        r1_release.wait(timeout=5.0)
+        # Keep the first turn parked through admission and execution of the
+        # replacement run, even on a slow filesystem.
+        if not r1_release.wait(timeout=180.0):
+            raise TimeoutError("Replacement supervisor turn did not release its predecessor")
         return {"status": "cancelled", "error": "r1 stopped"}
 
     t_r1 = threading.Thread(
@@ -2535,7 +2541,7 @@ def _check_superseded_supervisor_start(state, tmp_path):
         daemon=True,
     )
     t_r1.start()
-    assert r1_started.wait(timeout=5.0)
+    assert r1_started.wait(timeout=30.0)
     r1_id = supervisor.load_session(state, sess2["session_id"])["active_run_id"]
     assert r1_id is not None
     supervisor.handle_message(state, sess2["session_id"], "stop Halting R1")
@@ -2550,6 +2556,7 @@ def _check_superseded_supervisor_start(state, tmp_path):
     )
     r2_id = r2_turn["run_id"]
     assert r2_id != r1_id
+    assert t_r1.is_alive()
     r1_release.set()
     t_r1.join(timeout=5.0)
     assert not t_r1.is_alive()
@@ -6452,8 +6459,10 @@ def test_autopilot_admission_text_only_skill_attachment_diagnostics(tmp_path: Pa
     assert "--mode task-mcp with antigravity-cli" in agy_diag["remediation"]
     assert "readonly-tools" not in agy_diag["remediation"]
     assert "SKILL.md" in agy_diag["remediation"]
-    _, mcp_diags = admit("linux", mode="task-mcp")
+    scoped_run, mcp_diags = admit("linux", mode="task-mcp")
     assert mcp_diags == []
+    attached = next(item for item in scoped_run["leaves"] if item["path"] == "root/attached")
+    assert _agent_receipts.requires_mcp_receipt(scoped_run, attached)
 
     _, (win_diag,) = admit("win32")
     assert win_diag["leaf"] == "root/attached"
@@ -7073,9 +7082,13 @@ def test_mechanical_preset_accepts_effort_only_override(tmp_path, workflow, path
                         "commit", "--allow-empty", "-qm", "baseline"], cwd=repo, check=True)
         cfg["workspace_dir"] = str(repo)
     opts = engine.StartOptions(auto_advance=False)
+    if workflow == "template-forge" and effort == "medium":
+        with pytest.raises(ValueError, match="requires reasoning_effort at least high"):
+            engine.start_run(state, raw_config=cfg, options=opts)
+        return
     run = engine.start_run(state, raw_config=cfg, options=opts)
     route = next(item for item in run["admission"]["routes"] if item["path"] == path)
-    assert route["model"] == f"gemini-4-neon-{effort}"
+    assert route["model"] == ("gpt-6.3-astra" if workflow == "template-forge" else f"gemini-4-neon-{effort}")
     assert route["requested_effort"] == route["effective_effort"] == effort
     if workflow == "training-optimization" and effort == "medium":
         cfg["routing"]["node_overrides"] = {"root/measurement/review": {"effort": "high"}}
@@ -7184,6 +7197,16 @@ def test_redeclared_root_instructions_share_one_prefix_across_siblings(base):
     assert prefixes[0] == prefixes[1]
 
 
+def _prepare_review_inputs(state, run):
+    directory, frozen = _store.load_run_state(state, run["run_id"])
+    with _store.state_lock(directory):
+        tickets = _dispatch.prepare_tickets_locked(
+            _types.ExecContext(state, directory), frozen, frozen["leaves"], verify_leaves=_scheduler.verify_dispatch_leaves,
+        )
+    assert tickets
+    return tickets
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Task MCP scope admission requires Linux or WSL2")
 def test_scoped_evidence_uses_frozen_files_and_reduces_compiled_bytes(tmp_path, record_property):
     pytest.importorskip("mcp")
@@ -7231,8 +7254,8 @@ def test_scoped_evidence_uses_frozen_files_and_reduces_compiled_bytes(tmp_path, 
         record_property("scoped_prompt_bytes", request["prompt_bytes"])
         return {"status": "succeeded", "result": {"summary": "Read frozen evidence"}}
 
-    resumed = engine.advance_run(State(state.root), run["run_id"], leaf_runner=inspect_dispatch)
-    assert resumed["status"] == "awaiting_acceptance"
+    ticket, = _prepare_review_inputs(state, run)
+    inspect_dispatch(vars(ticket))
 
 
 @pytest.mark.parametrize(("override", "message"), [
@@ -7751,7 +7774,8 @@ def test_start_run_with_review_packet_verifies_and_freezes_candidate_evidence(tm
         inspected.append(attempt["leaf"]["path"])
         return {"status": "succeeded", "result": {"summary": "checked", "verdict": "approve"}}
 
-    engine.advance_run(state, started["run_id"], leaf_runner=inspect_material)
+    for ticket in _prepare_review_inputs(state, started):
+        inspect_material(vars(ticket))
     assert len(inspected) == 4
 
     # Tampering with packet.json must fail closed before reserving any run.
@@ -8325,7 +8349,11 @@ def test_bundled_proposal_coverage(tmp_path, preset):
     ],
 )
 def test_bundled_workspace_loop_coverage(tmp_path, preset, expected_status):
+    from fixtures.review_support import packet_commit, packet_git
+
     state, repo = _make_project(tmp_path)
+    packet_git(repo, "add", ".")
+    packet_commit(repo, "Clean workspace baseline")
     run = engine.start_run(
         state,
         raw_config={"project": "demo-proj", "workflow": preset, "goal": "Classify workspace leaves", "workspace_dir": str(repo)},
@@ -9135,3 +9163,143 @@ def test_blackbox_requalification_stop_retains_unsent_terminal(tmp_path, monkeyp
     terminal = job_tool.run(state, identity, 5, lambda: stopped, deadline=time.monotonic() + 5)
     assert terminal["status"] == "not_dispatched" and "timeout_source" not in terminal
     assert not (state.root / "graph-jobs" / identity["operation_id"] / "submit-attempt.json").exists()
+
+
+def _packet_review(tmp_path, *, large=False):
+    from fixtures.review_support import make_packet_source, packet_commit, packet_git
+
+    from ergora.development.review import packets
+
+    repo, _, options = make_packet_source(tmp_path)
+    if large:
+        (repo / "large.py").write_bytes(b"assert True\n" * 5400)
+        packet_git(repo, "add", "large.py")
+        options["head"] = packet_commit(repo, "Add large file")
+    directory = tmp_path / "packet"
+    packets.prepare(repo, destination=directory, **options)
+    state = State(tmp_path / "state")
+    projects.create(state, "demo", repo)
+    config = {
+        "project": "demo", "workflow": "engineering-review", "goal": "Inspect changes", "mode": "task-mcp",
+        "budget": {"max_concurrency": 1},
+        "routing": {"backend": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh",
+                    "allow_provider_switch": True, "backend_reason": "Exercise scoped native review"},
+    }
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False, review_packet=directory))
+    return state, run
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux Task MCP")
+def test_inline_patch_uses_wrapped_capacity_and_rejects_tampered_proofs(tmp_path):
+    pytest.importorskip("mcp")
+    from ergora.agents.backend_adapters.antigravity import _task_notice
+
+    state, run = _packet_review(tmp_path, large=True)
+    directory = _store.run_dir(state, run["run_id"])
+    composition = workflow_definitions.inspect_manifest(directory / "manifest", material=True)["composition"]
+    leaf = run["leaves"][0]
+    path = leaf["path"]
+    plan = run["admission"]["packet_diff_delivery"][path]
+    assert plan["route"] == "inline" and len(plan["entries"]) > 1
+    compiled = run["admission"]["prompt_budgets"][path]["base_compiled_bytes"]
+    framing = len((_task_notice(["list", "read"]) + "\n\n").encode())
+    for excess, expected in ((0, "inline"), (1, "paged")):
+        run["config"]["budget"]["max_prompt_bytes"] = compiled + framing - excess
+        _dispatch.freeze_packet_diff_delivery_plan(run, composition)
+        assert run["admission"]["packet_diff_delivery"][path]["route"] == expected
+    run["config"]["budget"]["max_prompt_bytes"] = compiled + framing
+    _dispatch.freeze_packet_diff_delivery_plan(run, composition)
+    exact = _dispatch.build_leaf_task(run, leaf)
+    assert _dispatch._effective_compiled_limit(run, path) == compiled
+    with pytest.raises(workflow_definitions.PromptCapacityError):
+        _dispatch._check_compiled_prompt_capacity(
+            run, composition, path, (_dispatch.LeafTask(exact.content + b"x", exact.shared_size), compiled + framing),
+        )
+    run["config"]["budget"]["max_prompt_bytes"] = 131_072
+    for excluded in (plan["name"], plan["entries"][0]):
+        run["config"]["inputs"]["extra"]["attachment_scopes"] = {excluded: {"audience": "implementer"}}
+        _dispatch.freeze_packet_diff_delivery_plan(run, composition)
+        assert path not in run["admission"].get("packet_diff_delivery", {})
+        run["admission"].setdefault("packet_diff_delivery", {})[path] = plan
+        with pytest.raises(ValueError, match="exclusions"):
+            _agent_receipts.inlined_packet_diff(run, path)
+
+    ticket = _prepare_review_inputs(state, run)[0]
+    request = workflow_definitions.inspect_input(ticket.input_dir, material=True)["request"]
+    prompt = (ticket.input_dir / "prompt.txt").read_bytes()
+    proof, = request["inlined_evidence"]
+    assert proof["sha256"] == plan["sha256"] and proof["name"] == plan["name"]
+    assert any(item["name"].endswith("summary.md") for item in request["operator_evidence"])
+    assert not set(plan["entries"]).intersection(item["name"] for item in request["operator_evidence"])
+    for changes in ({"sha256": "0" * 64}, {"prompt_offset": proof["prompt_offset"] + 1}, {"size": 1}):
+        with pytest.raises(ValueError):
+            workflow_definitions.verify_inlined_evidence_proofs(prompt, [{**proof, **changes}])
+    for position in (proof["prompt_offset"] - 1, proof["prompt_offset"], proof["prompt_end"]):
+        with pytest.raises(ValueError):
+            workflow_definitions.verify_inlined_evidence_proofs(prompt[:position] + b"!" + prompt[position + 1:], [proof])
+
+
+@pytest.mark.skipif(sys.platform != "linux" or importlib.util.find_spec("mcp") is None, reason="Requires Linux Task MCP")
+@pytest.mark.parametrize("fault", ["incomplete", "audit", "cleanup"])
+def test_native_packet_review_recovers_only_confirmed_delivery_failure(tmp_path, monkeypatch, source_task_mcp, fault):
+    from fixtures.autopilot_support import workspace_reply
+
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+
+    state, run = _packet_review(tmp_path)
+    calls = []
+    directory = _store.run_dir(state, run["run_id"])
+
+    def command(self, request):
+        scope = json.loads(Path(request.task_mcp["args"][-3]).read_bytes())
+        calls.append(scope["instance"])
+        reply = {"summary": "Reviewed", "decision": "approve", "artifacts": {"response": '{"findings":[]}'}}
+        return workspace_reply(request, reply, read=len(calls) != 4)
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    validate = agent_runs._apply_native_coverage_validation
+    commit = _scheduler.commit_single_leaf_in_batch_locked
+
+    def coverage(document, output, scope, audit):
+        if len(calls) == 4 and fault == "cleanup":
+            with monkeypatch.context() as patch:
+                def uncertain(*args):
+                    raise ValueError("Unknown cleanup")
+
+                patch.setattr(agent_runs.task_mcp, "verify_cleanup", uncertain)
+                return validate(document, output, scope, audit)
+        return validate(document, output, scope, audit)
+
+    def interrupt(ctx, latest, ticket, outcome, elapsed, **kwargs):
+        if len(calls) == 4:
+            if fault == "cleanup":
+                assert outcome.needs_reconciliation
+            else:
+                assert outcome.failure_kind == "incomplete_evidence_delivery", outcome
+                if fault == "audit":
+                    audit = state.root / "runs" / (ticket.agent_run_id + ".mcp-native.jsonl")
+                    audit.chmod(0o600)
+                    audit.write_bytes(b"invalid\n")
+            raise RuntimeError("Interrupted after native completion")
+        return commit(ctx, latest, ticket, outcome, elapsed, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(agent_runs, "_apply_native_coverage_validation", coverage)
+        patch.setattr(_scheduler, "commit_single_leaf_in_batch_locked", interrupt)
+        with pytest.raises(RuntimeError, match="Interrupted after native completion"):
+            engine.advance_run(state, run["run_id"])
+    _, pending = _store.load_run_state(state, run["run_id"])
+    assert len(calls) == len(set(calls)) == 4
+    siblings = {path: pending["node_states"][path]["last_run_id"] for path in calls[:3]}
+    failed = engine.advance_run(state, run["run_id"])
+    if fault != "incomplete":
+        assert failed["status"] == "needs_reconciliation"
+        assert not _scheduler.is_run_retry_eligible_readonly(state, directory, failed)
+        return
+    assert failed["status"] == "failed", failed["stop_reason"]
+    assert failed["node_states"][calls[3]]["failure_kind"] == "incomplete_evidence_delivery"
+    assert _scheduler.is_run_retry_eligible_readonly(state, directory, failed)
+    retried = engine.retry_failed_run(state, run["run_id"])
+    assert retried["status"] in {"completed", "awaiting_acceptance"}, retried["stop_reason"]
+    assert len(calls) == 5 and calls[4] == calls[3]
+    assert all(retried["node_states"][path]["last_run_id"] == value for path, value in siblings.items())

@@ -199,6 +199,7 @@ def test_rollback_checks_abandoned_head_under_lock(campaign):
 @pytest.mark.parametrize("drift", ["branch", "dirty", "head", "before_execute", "retry", "retry_identity"])
 def test_workspace_drift_pauses_without_reset(campaign, drift):
     state, repo, config = campaign
+    baseline = git(repo, "rev-parse", "HEAD")
     executed = []
     preserved = []
 
@@ -216,7 +217,8 @@ def test_workspace_drift_pauses_without_reset(campaign, drift):
             else:
                 commit(repo, 2)
             preserved.append(git(repo, "rev-parse", "HEAD"))
-        return {"status": "succeeded", "summary": "Test", "verdict": "request-changes"}
+        review = trial_review(executed[0], baseline, "discard_to_incumbent") if path == "root/review" else {}
+        return {"status": "succeeded", "summary": "Test", "verdict": "request-changes", "result": review}
 
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
     if drift.startswith("retry"):
@@ -357,6 +359,7 @@ def test_capture_index_and_post_acceptance_failure(campaign, tmp_path, monkeypat
     projected = _dispatch._workspace_receipt_entry(
         "root/execute", {"workspace_receipt": failed, "workspace_artifact": artifact}
     )
+    assert projected is not None
     assert projected["working_tree_dirty"] is True
     assert "UNVERIFIED" in "\n".join(_workspace.render_workspace_receipt_lines(failed))
 
@@ -364,7 +367,7 @@ def test_capture_index_and_post_acceptance_failure(campaign, tmp_path, monkeypat
 @pytest.mark.parametrize(
     "case", ["missing", "diagnostic", "wrong_comparator", "wrong_candidate", "failed_check", "unverified_check"]
 )
-def test_invalid_advance_restores_without_auto_acceptance(campaign, monkeypatch, case):
+def test_invalid_advance_requires_verified_trial_before_rollback(campaign, monkeypatch, case):
     state, repo, config = campaign
     baseline = git(repo, "rev-parse", "HEAD")
     config.update(auto_accept=True, budget={"max_rounds": 1})
@@ -375,7 +378,8 @@ def test_invalid_advance_restores_without_auto_acceptance(campaign, monkeypatch,
         def acceptance(directory, attempt, workspace, end, spec, **kwargs):
             check = _workspace._acceptance_base_receipt(spec, end)
             check.update(
-                executed=True, sandboxed=True, passed=True, exit_code=1 if case == "failed_check" else 0, post_head=end
+                executed=True, sandboxed=True, passed=case != "failed_check", exit_code=1 if case == "failed_check" else 0,
+                reason="nonzero_exit:1" if case == "failed_check" else "passed", post_head=end,
             )
             if case == "unverified_check":
                 check["argv"] = ["other"]
@@ -395,11 +399,39 @@ def test_invalid_advance_restores_without_auto_acceptance(campaign, monkeypatch,
         return {"status": "succeeded", "verdict": "approve", "result": {} if case == "missing" else result}
 
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    if case != "failed_check":
+        assert git(repo, "rev-parse", "HEAD") != baseline
+        assert not run.get("settlement")
+        if case == "unverified_check":
+            assert run["status"] == "needs_reconciliation"
+        else:
+            assert run["status"] == "failed"
+            assert run["node_states"]["root/review"]["failure_kind"] == "invalid_trial_feedback"
+        return
     assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
+    assert run["settlement"]["downgrade_reason"] == "acceptance_command_failed:nonzero_exit:1"
     assert git(repo, "rev-parse", "HEAD") == run["working_incumbent_head"] == baseline
     assert run["acceptance_report"]["candidate_disposition"] == "discard_to_incumbent"
-    if case.endswith("check"):
-        assert run["acceptance_report"]["acceptance_command"]["passed"] is False
+    assert run["acceptance_report"]["acceptance_command"]["checks"][0]["reason"] == "nonzero_exit:1"
+    from ergora.autopilot import _events
+
+    directory = _store.run_dir(state, run["run_id"])
+    event, = [e for e in _events._iter_events(_events._events_path(directory)) if e["event"] == "trial_disposition_downgraded"]
+    assert event["details"]["downgrade_reason"] == run["settlement"]["downgrade_reason"]
+
+
+def test_custom_trial_settlement_preserves_full_verified_constraints(campaign):
+    state, repo, config = campaign
+    head = git(repo, "rev-parse", "HEAD")
+    constraints = ["a" * 900] * 11
+
+    def runner(req):
+        result = trial_review(head, head, "diagnostic_only", constraints=constraints)
+        return {"status": "succeeded", "verdict": "approve", "result": result}
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    assert run["settlement"]["falsified_constraints"] == constraints
+    assert len(run["node_states"]["root/review"]["response_excerpt"]) <= 8192
 
 
 def test_pre_policy_executor_grant_and_new_admission(campaign):

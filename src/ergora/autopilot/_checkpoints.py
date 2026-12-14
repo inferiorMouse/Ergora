@@ -190,7 +190,9 @@ def _acceptance_leaf_entry(
     }
     synthetic = _store.live_runner_outcome(ctx, run, path) if node.get("status") == "completed" else None
     if synthetic is not None:
-        if _store.is_optimization_loop(run):
+        if synthetic.trial is not None:
+            row["trial"] = synthetic.trial
+        elif _store.is_optimization_loop(run) and path == "root/execute":
             payload = _agent_receipts.trial_payload({"artifacts": {"response": synthetic.response_excerpt}})
             row.update(_agent_receipts.trial_fields(path, payload))
         return {**row, "summary": synthetic.summary, "verdict": synthetic.verdict}, None, True
@@ -1153,7 +1155,8 @@ def _resolve_trial_disposition(
         if not receipt.get("workspace_repo_view"):
             downgrade_reason = "missing_workspace_repo_view"
         elif acceptance is not None and acceptance["passed"] is not True:
-            reason_code = str(acceptance.get("reason") or "failed")
+            reason_code = next((check["reason"] for check in acceptance["checks"]
+                                if not check["passed"] and check.get("reason")), "failed")
             downgrade_reason = f"acceptance_command_failed:{reason_code}"
     advance = requested == "advance_incumbent" and downgrade_reason is None
     disposition = (

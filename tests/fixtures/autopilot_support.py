@@ -97,12 +97,12 @@ def workspace_reply(request, reply, *, read=True):
         init_ev["init"]["agent"] = "ergora-task-mcp"
     mcp_argv = [request.task_mcp["command"], *request.task_mcp["args"]] if request.task_mcp else []
     req_uris: list[str] = []
-    if read and request.mode == "task-mcp" and scope_path is not None:
+    if read and scope_path is not None:
         scope_doc = json.loads(scope_path.read_text(encoding="utf-8"))
         req_uris = [
             *(uri for uri in scope_doc["files"] if uri.startswith("operator-evidence/")),
             *scope_doc.get("external_artifacts", ()),
-            *(["repo/model.py"] if "repo_view" in scope_doc else []),
+            *(["repo/model.py"] if request.mode == "task-mcp" and "repo_view" in scope_doc else []),
         ]
     program = (
         "import json, subprocess, sys; "

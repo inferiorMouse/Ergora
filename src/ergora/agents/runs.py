@@ -545,6 +545,14 @@ def verify_task_mcp_receipt(state: State, project_id: str, run_id: str, *, input
     }
 
 
+def verify_rejected_task_mcp_delivery(state: State, project_id: str, run_id: str, *, input_digest: str, **identity) -> None:
+    """A rejected trial still needs intact delivery and cleanup before a read-only retry."""
+    common = _verify_task_mcp_common(
+        state, project_id, run_id, input_digest=input_digest, expected_status="failed", allowed_modes=("task-mcp",), **identity,
+    )
+    task_mcp.verify_reads(common["scope"], common["raw"], delivered_output_digests=common["delivered"])
+
+
 def verify_task_mcp_incomplete_delivery_receipt(
     state: State, project_id: str, run_id: str, *, input_digest: str, instance: str,
     parent_run_id: str | None = None, dispatch_round: int | None = None,
@@ -573,6 +581,7 @@ def verify_task_mcp_incomplete_delivery_receipt(
             "scope_sha256": common["digest"],
             "cleanup": common["cleanup"],
             "missing_resources": coverage_error.missing,
+            "error": str(coverage_error),
         }
     raise ValueError("Task MCP incomplete_evidence_delivery failure disagrees with complete audit coverage")
 
@@ -768,9 +777,6 @@ def _apply_native_coverage_validation(
             error_message=str(coverage_error),
             diagnostic=coverage_error.diagnostic(),
         )
-    except (OSError, ValueError):
-        # Integrity, scope, transcript, or cleanup uncertainty must remain non-retryable for reconciliation.
-        return
 
 
 def _apply_post_validation(
@@ -1030,8 +1036,11 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
         document.update(status="timed_out", error=str(error))
         _record_pre_launch_stage_timing(document, output, mode, error_kind=type(error).__name__)
     except (OSError, ValueError) as error:
-        document.update(status="failed", error=str(error))
-        _record_pre_launch_stage_timing(document, output, mode, error_kind=type(error).__name__)
+        # A provider completion followed by an unreadable audit or result is indeterminate.
+        uncertain = invocation_entered and document.get("status") == "succeeded"
+        document.update(status="unknown" if uncertain else "failed", error=str(error))
+        if not uncertain:
+            _record_pre_launch_stage_timing(document, output, mode, error_kind=type(error).__name__)
     except BaseException as error:
         # The native owner reports a confirmed cancellation. An interruption escaping its call leaves the effect unknown.
         if isinstance(error, KeyboardInterrupt) and (not invocation_entered or document['status'] != 'running'):

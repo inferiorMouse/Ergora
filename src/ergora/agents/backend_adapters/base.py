@@ -210,6 +210,10 @@ class AgentBackend(ABC):
         """Return the adapter's compiled UTF-8 prompt limit for this mode, if defined."""
         return None
 
+    def task_prompt_framing_bytes(self, mode: str, tools: list[str]) -> int:
+        """Additional UTF-8 user message bytes for the scoped provider invocation."""
+        return 0
+
     def max_task_mcp_response_bytes(self) -> int | None:
         """Return the serialized Task MCP tool response limit for this backend, if bounded."""
         return None

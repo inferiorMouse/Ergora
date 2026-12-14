@@ -23,7 +23,7 @@ import ergora.agents.backends as agent_backends
 import ergora.agents.runs as agent_runs
 import ergora.definitions.workflows as workflow_definitions
 import ergora.evidence.agent_sources as agent_sources
-from ergora.agents import flow_map, graphs
+from ergora.agents import flow_map, graphs, mcp
 from ergora.agents.backend_adapters.quota import PROVIDER_QUOTA_EXHAUSTED
 from ergora.autopilot import (
     _agent_receipts,
@@ -252,8 +252,14 @@ def _effective_compiled_limit(run: dict[str, Any], path: str, *, run_dir: Path |
     if tool is None:
         return config_limit
     adapter = agent_backends.for_binding({"tool": tool})
-    transport_limit = adapter.max_prompt_bytes(effective_leaf_mode(run["config"], path, run=run))
-    return config_limit if transport_limit is None else min(config_limit, transport_limit)
+    mode = effective_leaf_mode(run["config"], path, run=run)
+    transport_limit = adapter.max_prompt_bytes(mode)
+    limit = config_limit if transport_limit is None else min(config_limit, transport_limit)
+    delivery = ((run.get("admission") or {}).get("packet_diff_delivery") or {}).get(path)
+    if delivery and delivery["route"] == "inline":
+        tools = _packet_prompt_tools(run, _leaf_by_path(run, path))
+        limit = min(limit, profiles.DEFAULT_MAX_PROMPT_BYTES) - adapter.task_prompt_framing_bytes(mode, tools)
+    return limit
 
 
 @dataclass(frozen=True)
@@ -322,6 +328,19 @@ def compute_leaf_prompt_budget(
     return budget
 
 
+# A spilled dependency still contributes its entire Unicode summary and a
+# provenance/URI block. Writers also receive a drop path, retry and campaign timing.
+_DEPENDENCY_RESERVE = 4 * MAX_SUMMARY_CHARS + 2048
+_WORKSPACE_TAIL_RESERVE = 8192
+
+
+def _packet_prompt_tools(run: dict, leaf: dict) -> list[str]:
+    context = run["initial_context"]
+    external = leaf.get("depends_on") or _store.spilled_evidence(context) or _store.spilled_context(context, leaf)
+    repo = "repo_view" in context or _agent_receipts.requires_candidate_repo_view(run, leaf)
+    return mcp.scope_tools({"query": True} if external else None, {} if repo else None)
+
+
 def freeze_packet_diff_delivery_plan(run: dict[str, Any], composition: dict[str, Any]) -> None:
     """Freeze a per-leaf complete-patch inline vs paged delivery plan at admission under the effective prompt limit."""
     admission = run.get("admission")
@@ -331,42 +350,22 @@ def freeze_packet_diff_delivery_plan(run: dict[str, Any], composition: dict[str,
     if found is None:
         admission.pop("packet_diff_delivery", None)
         return
-    diff_name, diff_sha, diff_bytes, matched = found
-    entry_names = [str(item["name"]) for item in matched]
     delivery: dict[str, dict[str, Any]] = {}
     for leaf in run["leaves"]:
+        path = leaf["path"]
         if "capability" in leaf:
             continue
-        path = leaf["path"]
-        if effective_leaf_mode(run["config"], path, run=run) not in ("task-mcp", "workspace-task-mcp"):
+        mode = effective_leaf_mode(run["config"], path, run=run)
+        if mode not in ("task-mcp", "workspace-task-mcp") or not found.visible(run, leaf):
             continue
-        projection = _projections.effective_run_projection(run, leaf)
-        if projection.strip_operator_evidence or not all(
-            _projections.attachment_entry_visible_for_leaf(run, leaf, item, projection=projection)
-            for item in matched
-        ):
-            continue
-        candidate = {
-            "route": "inline",
-            "name": diff_name,
-            "sha256": diff_sha,
-            "size": diff_bytes,
-            "entries": entry_names,
-        }
+        candidate = found.plan("inline")
         probe_run = {**run, "admission": {**admission, "packet_diff_delivery": {path: candidate}}}
-        compiled_bytes = _compiled_prompt_bytes(composition, path, build_leaf_task(probe_run, leaf))
-        effective_limit = _effective_compiled_limit(run, path)
-        upstream_reserve = 8192 * len(leaf.get("depends_on", ()))
-        if compiled_bytes + upstream_reserve <= effective_limit:
-            delivery[path] = candidate
-        else:
-            delivery[path] = {
-                "route": "paged",
-                "name": diff_name,
-                "sha256": diff_sha,
-                "size": diff_bytes,
-                "entries": entry_names,
-            }
+        compiled = _compiled_prompt_bytes(composition, path, build_leaf_task(probe_run, leaf))
+        limit = _effective_compiled_limit(probe_run, path)
+        reserve = _DEPENDENCY_RESERVE * len(leaf.get("depends_on", ()))
+        if mode == "workspace-task-mcp":
+            reserve += _WORKSPACE_TAIL_RESERVE
+        delivery[path] = candidate if compiled + reserve <= limit else found.plan("paged")
     if delivery:
         admission["packet_diff_delivery"] = delivery
     else:
@@ -1893,6 +1892,8 @@ def _check_compiled_prompt_capacity(
     run_dir: Path | None = None,
 ) -> None:
     task, limit = task_limit
+    if (run.get("admission") or {}).get("packet_diff_delivery", {}).get(path, {}).get("route") == "inline":
+        limit = min(limit, _effective_compiled_limit(run, path, run_dir=run_dir))
     request, _ = workflow_definitions.compile_input(
         composition,
         path,
@@ -1963,15 +1964,9 @@ def _timeout_outcome_details(
     return "wall_timeout", err_text or "wall_seconds budget timeout"
 
 
-_HOST_VALIDATION_FAILURE_KINDS = frozenset({
-    _agent_receipts.INVALID_TRIAL_FEEDBACK,
-    "incomplete_evidence_delivery",
-})
-
-
 def _typed_failure_fields(doc: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
     kind = doc.get("failure_kind")
-    if kind != PROVIDER_QUOTA_EXHAUSTED and kind not in _HOST_VALIDATION_FAILURE_KINDS:
+    if kind != PROVIDER_QUOTA_EXHAUSTED and kind not in _agent_receipts.HOST_VALIDATION_FAILURE_KINDS:
         return None, None
     raw_diag = doc.get("failure_diagnostic")
     return str(kind), dict(raw_diag) if isinstance(raw_diag, dict) else None
@@ -1997,13 +1992,6 @@ def _trial_review_validator(
         return None
 
     return _validate
-
-
-def _quota_failure_fields(doc: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
-    if doc.get("failure_kind") != PROVIDER_QUOTA_EXHAUSTED:
-        return None, None
-    raw_diag = doc.get("failure_diagnostic")
-    return PROVIDER_QUOTA_EXHAUSTED, dict(raw_diag) if isinstance(raw_diag, dict) else None
 
 
 def outcome_from_custom_runner(
@@ -2135,29 +2123,6 @@ def _verified_succeeded_outcome(observed: dict[str, Any], target: LeafVerificati
     )
 
 
-def _verify_incomplete_delivery_receipt(
-    state: State | None, target: LeafVerificationTarget, run_meta: dict[str, Any],
-) -> str | None:
-    if (
-        state is None
-        or target.policy is None
-        or not target.policy.mcp_identity
-        or (run_meta.get("policy") or {}).get("mode") != "task-mcp"
-    ):
-        return f"Original agent run {target.agent_run_id} incomplete_evidence_delivery receipt lacks read-only task-mcp policy"
-    try:
-        agent_runs.verify_task_mcp_incomplete_delivery_receipt(
-            state,
-            target.project_id,
-            target.agent_run_id,
-            input_digest=target.expected_input_digest,
-            **target.policy.mcp_identity,
-        )
-    except (OSError, ValueError) as error:
-        return f"Original agent run {target.agent_run_id} incomplete_evidence_delivery audit could not be verified: {error}"
-    return None
-
-
 def _verified_failed_outcome(
     observed: dict[str, Any], target: LeafVerificationTarget, *, state: State | None = None,
 ) -> LeafOutcome:
@@ -2168,32 +2133,10 @@ def _verified_failed_outcome(
             f"Original agent run {target.agent_run_id} failure differs from its dispatched input or policy",
         )
     timing = observed.get("stage_timing") or {}
-    host_val = run_meta.get("host_validation")
-    if isinstance(host_val, dict):
-        result_obs = observed.get("result") or {}
-        kind = host_val.get("failure_kind")
-        if (
-            host_val.get("status") != "failed"
-            or host_val.get("provider_status") != "succeeded"
-            or kind not in _HOST_VALIDATION_FAILURE_KINDS
-            or run_meta.get("failure_kind") != kind
-            or not isinstance(run_meta.get("error"), str)
-            or not run_meta["error"]
-            or host_val.get("error") != run_meta["error"]
-            or not result_obs.get("available")
-            or result_obs.get("sha256") != run_meta.get("result_sha256")
-            or not timing.get("available")
-            or timing.get("state") != "available"
-            or timing.get("sha256") != run_meta.get("stage_timing_sha256")
-        ):
-            return _reconciliation_outcome(
-                "needs_reconciliation",
-                f"Original agent run {target.agent_run_id} host-validation failure receipt is inconsistent or tampered",
-            )
-        if kind == "incomplete_evidence_delivery" and (
-            err_msg := _verify_incomplete_delivery_receipt(state, target, run_meta)
-        ):
-            return _reconciliation_outcome("needs_reconciliation", err_msg)
+    try:
+        _agent_receipts.verify_host_validation_receipt(state, observed, target.policy)
+    except (OSError, ValueError) as error:
+        return _reconciliation_outcome("needs_reconciliation", f"Original agent run {target.agent_run_id}: {error}")
     terminal = timing.get("terminal_error") if timing.get("state") == "available" and timing.get("available") else None
     summary = str(run_meta.get("error") or terminal or "failed")
     routing = run_meta.get("inference_routing") or {}
@@ -2865,14 +2808,7 @@ def _dispatch_ticket(
                 workspace_baseline_head=baseline_head,
             )
     is_trial_review = _store.is_optimization_loop(run) and leaf["path"] == "root/review"
-    expected_trial_candidate: str | None = None
-    expected_trial_comparator: str | None = None
-    if is_trial_review:
-        exec_receipt = ((run.get("node_states") or {}).get("root/execute") or {}).get("workspace_receipt")
-        if isinstance(exec_receipt, dict) and isinstance(exec_receipt.get("round_end_head"), str):
-            expected_trial_candidate = exec_receipt["round_end_head"]
-        if isinstance(run.get("working_incumbent_head"), str):
-            expected_trial_comparator = run["working_incumbent_head"]
+    expected_trial_candidate, expected_trial_comparator = _agent_receipts.expected_trial_review_commits(run, leaf)
     return DispatchTicket(
         external_artifacts=external, repo_view=repo, grant_sha256=grant,
         max_timeout_seconds=(
@@ -3063,6 +2999,7 @@ def _book_prepared_tickets(
                 "role": ticket.leaf["role"],
                 "agent_run_id": ticket.agent_run_id,
                 "input_digest": ticket.input_digest,
+                "grant_sha256": ticket.grant_sha256,
                 "mode": ticket.mode,
                 "hard_timeout_seconds": ticket.hard_timeout_seconds,
                 "inactivity_timeout_seconds": ticket.inactivity_timeout if "capability" not in ticket.leaf else None,
@@ -3455,16 +3392,17 @@ def _invoke_custom_runner(
         trial_doc: dict[str, Any] = (
             dict(raw_payload)
             if isinstance(raw_payload, dict)
-            else {"artifacts": {"response": outcome.response_excerpt or ""}}
+            else {"artifacts": {"response": raw_payload if isinstance(raw_payload, str) else ""}}
         )
         if outcome.verdict is not None and "decision" not in trial_doc and "verdict" not in trial_doc:
             trial_doc["decision"] = outcome.verdict
         try:
-            _agent_receipts.validate_trial_review_document(
+            trial = _agent_receipts.validate_trial_review_document(
                 trial_doc,
                 expected_candidate=ticket.expected_trial_candidate,
                 expected_comparator=ticket.expected_trial_comparator,
             )
+            outcome = replace(outcome, trial=trial)
         except _agent_receipts.InvalidTrialFeedbackError as error:
             msg = str(error)[:MAX_SUMMARY_CHARS]
             return LeafOutcome(

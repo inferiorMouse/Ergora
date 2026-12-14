@@ -12,7 +12,7 @@ from ergora._paths import DATA_ROOT
 from ergora.configuration import validation as contracts
 from ergora.definitions.bundles import parse_json, relative_path
 from ergora.storage.assets import is_link, publish_directory, read_regular_bytes
-from ergora.storage.git import GitMaterials, text_blob
+from ergora.storage.git import GitMaterials, GitMaterialSizeError, text_blob
 
 MAX_PACKET_BYTES = 10_000_000
 DEFAULT_REVIEW_MAX_SOURCE_BYTES = 5_000_000
@@ -132,6 +132,15 @@ def _summary(packet: dict, sha256: str) -> dict:
             "coverage": packet["coverage"]}
 
 
+def _material_error(error: ValueError | OSError) -> str:
+    if not isinstance(error, GitMaterialSizeError) or error.measured_bytes is None:
+        return str(error)
+    if error.measured_bytes > MAX_PACKET_BYTES:
+        return f"{error} Complete material exceeds the {MAX_PACKET_BYTES:,}-byte packet ceiling."
+    suggested = max(DEFAULT_REVIEW_MAX_SOURCE_BYTES, error.measured_bytes)
+    return f"{error} Retry with --max-source-bytes {suggested}."
+
+
 def prepare(repository: Path, *, repository_id: str, base: str, head: str, requirements: Path,
             destination: Path, context_paths: list[str] | None = None, evidence: list[Path] | None = None,
             comparison: str = "merge-base", max_source_bytes: int = DEFAULT_REVIEW_MAX_SOURCE_BYTES) -> dict:
@@ -158,7 +167,7 @@ def prepare(repository: Path, *, repository_id: str, base: str, head: str, requi
     try:
         changes = _changes(reader, diff_base, head)
     except ValueError as error:
-        raise ValueError("Review packet not published; complete change inventory unavailable: " + str(error)) from error
+        raise ValueError("Review packet not published; complete change inventory unavailable: " + _material_error(error)) from error
     contexts = sorted(set(context_paths or []))
     selected = [item["path"] for item in changes] + contexts
     instructions = _instructions(selected)
@@ -198,7 +207,7 @@ def prepare(repository: Path, *, repository_id: str, base: str, head: str, requi
             raise ValueError("Complete review packet exceeds 10 MB including JSON, diff and documents")
     except (ValueError, OSError) as error:
         raise ValueError("Review packet not published; no coverage claimed for " + json.dumps(scope, ensure_ascii=False)
-                         + ": " + str(error)) from error
+                         + ": " + _material_error(error)) from error
     destination = destination.expanduser().absolute()
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".review-", dir=destination.parent) as temporary:

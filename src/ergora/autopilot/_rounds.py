@@ -71,6 +71,10 @@ def experiment_ledger(run: dict, number: int, contract: dict) -> dict:
         ledger["trajectory"].append({k: trial[k] for k in (
             "round", "candidate_disposition", "measured_candidate", "comparator_commit", "measured_delta_summary",
         )})
+        if "downgrade_reason" in trial:
+            ledger["trajectory"][-1].update(
+                requested_disposition=trial["requested_disposition"], downgrade_reason=trial["downgrade_reason"],
+            )
         if trial["falsified_constraints"]:
             ledger["falsified_constraints"].append({k: trial[k] for k in (
                 "round", "review_sha256", "artifact_sha256", "falsified_constraints",

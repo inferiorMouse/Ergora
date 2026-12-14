@@ -16,6 +16,12 @@ Final module verification for source tree `c7e6982fcc52e38e18525f4990ec2e4dd5705
 
 [Original finite-controller decision](https://github.com/inferiorMouse/Ergora/blob/c973f70a50f32ee579242a8a2d60895df9aad2e1/docs/architecture/decisions/0011-finite-training-cycle-controller-and-flock-veto.md)
 
+## Review evidence recovery
+
+A confirmed missing read or invalid trial response can be retried under the original budget. Uncertain native delivery pauses for reconciliation. Review packets account for provider notices before inlining a patch and include the source of pure renames. Capture checks file identity before and after reading and charges retained UTF-8 bytes.
+
+Linux source tests exercised three interruption points around reviewer settlement, sibling-preserving retry, corrupted audits, uncertain cleanup, byte limits and frozen packet selection. Local provider fixtures used real Task MCP stdio. Live model behavior and original workload performance remain unverified.
+
 ## Execution diagnostics
 
 Doctor reports operation-specific isolation prerequisites. Active tool checks qualify a disposable CPU profile within the probe budget. Local black-box admission checks confinement and the worker rechecks the real mounts. Original Job output retains network and device controls. Observer readback derives cache and output counts without changing sealed telemetry and includes failed retries. Missing counters stay unknown.

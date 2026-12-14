@@ -523,7 +523,7 @@ def test_dev_loop_review_leaf_strips_author_narrative_and_verifies_handoff(
             init_ev["init"]["agent"] = "ergora-task-mcp"
         mcp_argv = [request.task_mcp["command"], *request.task_mcp["args"]] if request.task_mcp else []
         req_uris: list[str] = []
-        if request.role == "reviewer" and request.task_mcp:
+        if request.task_mcp:
             scope_doc = json.loads(Path(request.task_mcp["args"][-3]).read_text(encoding="utf-8"))
             req_uris = [
                 *(uri for uri in scope_doc["files"] if uri.startswith("operator-evidence/")),
@@ -1300,7 +1300,7 @@ def test_dev_loop_multi_round_compacted_history_and_oversized_upstream_no_spill(
             init_ev["init"]["agent"] = "ergora-task-mcp"
         mcp_argv = [request.task_mcp["command"], *request.task_mcp["args"]] if request.task_mcp else []
         req_uris: list[str] = []
-        if request.role == "reviewer" and request.task_mcp:
+        if request.task_mcp:
             scope_doc = json.loads(Path(request.task_mcp["args"][-3]).read_text(encoding="utf-8"))
             req_uris = [
                 *(uri for uri in scope_doc["files"] if uri.startswith("operator-evidence/")),
@@ -3107,6 +3107,8 @@ def test_projection_artifact_subjects_packet_sources_sidecar_agreement_and_multi
             },
         },
     }
+    source = fake_packet["packet"]["source"]
+    source["diff_sha256"] = hashlib.sha256(source["diff"].encode()).hexdigest()
     with monkeypatch.context() as mp:
         mp.setattr(review_packets, "read", lambda _p: fake_packet)
         pkt_entries, _ = _store._snapshot_review_packet(tmp_path / "pkt")

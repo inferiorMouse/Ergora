@@ -1345,14 +1345,14 @@ def test_review_prepare_5mb_default_measured_overflow_hint_and_cli_help(tmp_path
     assert "UTF-8 requirements file" in help_text
     assert "5000000" in help_text
 
-    # 2.2 MB of source blobs exceeds old 1 MB default but prepares cleanly under the 5 MB review default.
+    # Keep the diff small while exercising a deduplicated blob batch just under 5 MB.
     repo = tmp_path / "repo-5mb"
     repo.mkdir()
     git(repo, "init", "-q", "--initial-branch=main")
-    (repo / "module_a.txt").write_text("a" * 800_000 + "\n", encoding="utf-8")
+    (repo / "module_a.txt").write_text("a" * 2_140_000 + "\n" + "row\n" * 10 + "old\n", encoding="utf-8")
     git(repo, "add", ".")
     base = commit(repo, "base")
-    (repo / "module_a.txt").write_text("a" * 799_990 + "CHANGED_A\n", encoding="utf-8")
+    (repo / "module_a.txt").write_text("a" * 2_140_000 + "\n" + "row\n" * 10 + "new\n", encoding="utf-8")
     (repo / "module_b.txt").write_text("b" * 700_000 + "\n", encoding="utf-8")
     git(repo, "add", ".")
     head = commit(repo, "head")
@@ -1364,6 +1364,10 @@ def test_review_prepare_5mb_default_measured_overflow_hint_and_cli_help(tmp_path
         repo, repository_id="local/large", base=base, head=head, requirements=req, destination=packet_dir,
     )
     assert prepared["changes"] == 2
+    assert review_packets.read(packet_dir)["packet"]["limits"]["max_source_bytes"] == 5_000_000
+    for object_file in (repo / ".git/objects").rglob("*"):
+        if object_file.is_file():
+            object_file.chmod(0o600)
     shutil.rmtree(repo)
     verified = review_packets.verify(packet_dir, sha256=prepared["packet_sha256"])
     assert verified["packet_sha256"] == prepared["packet_sha256"]
@@ -1396,7 +1400,7 @@ def test_review_prepare_5mb_default_measured_overflow_hint_and_cli_help(tmp_path
     assert exc_stream.value.is_lower_bound is True
     assert exc_stream.value.limit_bytes == 4_096
     assert (exc_stream.value.measured_bytes or 0) > 4_096
-    assert "at least " in str(exc_stream.value) and "--max-source-bytes 5000000" in str(exc_stream.value)
+    assert "at least " in str(exc_stream.value) and "--max-source-bytes" not in str(exc_stream.value)
 
 
 def test_review_prepare_bounded_rename_aware_diff_preserves_canonical_inventory_and_sha256(tmp_path):
@@ -1440,6 +1444,15 @@ def test_review_prepare_bounded_rename_aware_diff_preserves_canonical_inventory_
         assert "new_dir/AGENTS.md" in loaded["source"]["scope"]
         assert "old_dir/pure.py" in loaded["source"]["diff_base"]["files"]
         assert "new_dir/pure.py" in loaded["source"]["head"]["files"]
+        for revision, path in (("diff_base", "old_dir/edited.py"), ("head", "new_dir/edited.py")):
+            ref = base if revision == "diff_base" else head
+            oid = git(repo, "rev-parse", f"{ref}:{path}").decode().strip()
+            assert loaded["source"][revision]["files"][path]["git_object"] == oid
+            assert loaded["source"]["blobs"][oid]["text"].encode() == git(repo, "cat-file", "blob", oid)
+        from ergora.autopilot import _store
+
+        entries, _ = _store._snapshot_review_packet(pkt_dir)
+        assert any("new_dir/pure.py" in item["source_paths"] and item["text"] == pure_body for item in entries)
         # Textual diff uses rename headers and is far smaller than uncompacted delete+add (~12 KB -> < 2 KB).
         diff_text = loaded["source"]["diff"]
         assert "rename from old_dir/pure.py" in diff_text and "rename to new_dir/pure.py" in diff_text

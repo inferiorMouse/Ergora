@@ -628,6 +628,13 @@ def _open_subdir_fd(root_fd: int, parts: tuple[str, ...]) -> int:
         raise
 
 
+def _verify_drop_file_identity(item: _DiscoveredDropFile, details: os.stat_result) -> None:
+    if not stat.S_ISREG(details.st_mode) or details.st_nlink != 1:
+        raise ValueError("Workspace evidence requires ordinary regular files without hard links")
+    if (details.st_dev, details.st_ino, details.st_size) != (item.st_dev, item.st_ino, item.size):
+        raise ValueError("Workspace evidence file identity changed between discovery and read")
+
+
 def _read_discovered_drop_file(
     root: Path,
     root_fd: int | None,
@@ -636,6 +643,16 @@ def _read_discovered_drop_file(
     max_bytes: int,
 ) -> tuple[str, int, bool]:
     """Reopen a discovered evidence file through the pinned root, verifying identity before reading."""
+    def read_stable(stream: Any) -> tuple[str, int, bool]:
+        before = os.fstat(stream.fileno())
+        _verify_drop_file_identity(item, before)
+        result = _read_bounded_stream(stream, item.size, max_bytes=max_bytes)
+        after = os.fstat(stream.fileno())
+        _verify_drop_file_identity(item, after)
+        if (before.st_mtime_ns, before.st_ctime_ns) != (after.st_mtime_ns, after.st_ctime_ns):
+            raise ValueError("Workspace evidence changed during read")
+        return result
+
     parts = item.parts
     if not parts:
         raise ValueError("Workspace evidence item requires a non-empty relative path")
@@ -656,31 +673,10 @@ def _read_discovered_drop_file(
             if owned_dir_fd:
                 with suppress(OSError):
                     os.close(dir_fd)
-        try:
-            details = os.fstat(file_fd)
-            if not stat.S_ISREG(details.st_mode) or details.st_nlink != 1:
-                raise ValueError("Workspace evidence requires ordinary regular files without hard links")
-            if (
-                item.st_dev is not None
-                and item.st_ino is not None
-                and (details.st_dev != item.st_dev or details.st_ino != item.st_ino)
-            ):
-                raise ValueError("Workspace evidence file identity changed between discovery and read")
-            stream = os.fdopen(file_fd, "rb", buffering=65_536)
-        except BaseException:
-            os.close(file_fd)
-            raise
-        with stream:
-            return _read_bounded_stream(stream, int(details.st_size), max_bytes=max_bytes)
-    with fixed_file(root, item.rel, "Workspace evidence") as (stream, details):
-        if (
-            os.name == "posix"
-            and item.st_dev is not None
-            and item.st_ino is not None
-            and (details.st_dev != item.st_dev or details.st_ino != item.st_ino)
-        ):
-            raise ValueError("Workspace evidence file identity changed between discovery and read")
-        return _read_bounded_stream(stream, int(details.st_size), max_bytes=max_bytes)
+        with os.fdopen(file_fd, "rb", buffering=65_536) as stream:
+            return read_stable(stream)
+    with fixed_file(root, item.rel, "Workspace evidence") as (stream, _):
+        return read_stable(stream)
 
 
 def _scan_bounded_entries(
@@ -708,7 +704,7 @@ def _scan_bounded_entries(
                 if entry.is_symlink():
                     continue
                 try:
-                    st = entry.stat(follow_symlinks=False)
+                    st = entry.stat(follow_symlinks=False) if os.name == "posix" else os.lstat(entry.path)
                 except OSError:
                     result.read_failures += 1
                     continue
@@ -725,8 +721,8 @@ def _scan_bounded_entries(
                             parent_dir=parent_dir,
                             size=int(st.st_size),
                             depth=depth,
-                            st_dev=st.st_dev if os.name == "posix" else None,
-                            st_ino=st.st_ino if os.name == "posix" else None,
+                            st_dev=st.st_dev,
+                            st_ino=st.st_ino,
                         )
                     )
     except OSError:
@@ -745,6 +741,14 @@ def _sanitize_drop_rel(rel: str) -> str:
     if rel.startswith(("raw-bytes:", "utf8-literal:")):
         return f"utf8-literal:{rel}"
     return rel
+
+
+def _section_overhead(header: str, fence: str) -> int:
+    return len(header.encode()) + len(fence.encode()) + 32
+
+
+def _evidence_header(rel: str, size: int) -> str:
+    return f"## Captured Evidence File: {rel} ({size} bytes)"
 
 
 def _walk_drop_files(
@@ -785,6 +789,7 @@ def _walk_drop_files(
         for name in subdirs:
             queue.append((*dir_parts, name))
 
+    result.discovery_incomplete |= result.read_failures > 0
     result.discovered_files = len(discovered)
     selected, omitted_by_count = _select_drop_candidates(discovered)
     result.omitted_by_count = omitted_by_count
@@ -796,9 +801,7 @@ def _walk_drop_files(
     for item in selected:
         _check_capture_controls(deadline, stop_requested)
         sanitized = _sanitize_drop_rel(item.rel)
-        section_overhead = len(
-            f"\n## Captured Evidence File: {sanitized} ({item.size} bytes) (truncated)\n```text\n\n```".encode()
-        ) + 32
+        section_overhead = _section_overhead(_evidence_header(sanitized, item.size), "text")
         if remaining_bytes is not None and remaining_bytes <= section_overhead + 128:
             result.omitted_by_budget += 1
             result.limit_reached = True
@@ -813,12 +816,12 @@ def _walk_drop_files(
         except (OSError, ValueError):
             result.read_failures += 1
             continue
-        if remaining_bytes is not None and body.strip():
-            actual_overhead = len(
-                f"\n## Captured Evidence File: {sanitized} ({orig_size} bytes)"
-                f"{' (truncated)' if truncated else ''}\n```text\n\n```".encode()
-            )
-            remaining_bytes = max(0, remaining_bytes - actual_overhead - len(body.rstrip().encode()))
+        # Replacement characters may expand even a bounded raw read. Charge the
+        # entire retained string, including whitespace that rendering may trim.
+        body, clipped = _truncate_utf8(body, read_limit)
+        truncated |= clipped
+        if remaining_bytes is not None:
+            remaining_bytes -= section_overhead + len(body.encode())
         result.files.append((sanitized, body, orig_size, truncated))
     return result
 
@@ -836,7 +839,7 @@ def _collect_drop_files(
     if not os.path.lexists(drop_dir) or is_link(drop_dir) or not drop_dir.is_dir():
         if expected_identity is not None:
             raise ValueError(f"Reserved evidence drop directory missing or invalid: {drop_dir}")
-        return _DropCollection(read_failures=1)
+        return _DropCollection(read_failures=1, discovery_incomplete=True)
     resolved = drop_dir.resolve()
     with pinned_directory(resolved) as root_fd:
         if expected_identity is not None:
@@ -2833,7 +2836,7 @@ def _build_body_sections(
         nonlocal budget
         if not text.strip():
             return False, already_truncated
-        overhead = len(header.encode("utf-8")) + len(fence.encode("utf-8")) + 32
+        overhead = _section_overhead(header, fence)
         if budget <= overhead + 128:
             return False, True
         fitted, clipped = _truncate_utf8(text.rstrip(), budget - overhead)
@@ -2873,14 +2876,13 @@ def _build_body_sections(
     inventory: list[dict[str, Any]] = []
     for idx, (rel, body, orig_size, truncated) in enumerate(dropped):
         receipt_path = inventory_paths[idx] if inventory_paths is not None else rel
-        included, final_trunc = _append_section(
-            f"## Captured Evidence File: {rel} ({orig_size} bytes)", "text", body, truncated,
-        )
+        header = _evidence_header(rel, orig_size)
+        included, final_trunc = _append_section(header, "text", body, truncated)
         inventory.append({
             "path": receipt_path,
             "bytes": orig_size,
             "included": included,
-            "truncated": final_trunc,
+            "truncated": included and final_trunc,
         })
     return body_sections, inventory, diff_truncated
 
@@ -3346,9 +3348,9 @@ def _capture_notice(receipt: dict[str, Any]) -> list[str]:
     if receipt.get("diff_truncated"):
         issues.append("diff truncated")
     if count := receipt.get("truncated_evidence_files"):
-        issues.append(f"{count} evidence file{'s' if count != 1 else ''} clipped or omitted")
+        issues.append(f"{count} evidence file{'s' if count != 1 else ''} clipped")
     if receipt.get("evidence_discovery_incomplete"):
-        issues.append("collection limit reached (omitted count unknown)")
+        issues.append("discovery incomplete (omitted count unknown)")
     elif omitted := receipt.get("evidence_omitted_files"):
         issues.append(f"{omitted} evidence file{'s' if omitted != 1 else ''} omitted (collection limit reached)")
     elif receipt.get("evidence_collection_limit_reached"):
@@ -4387,7 +4389,8 @@ def capture_round_evidence(
         else 0
     )
     acceptance_reserve = (2 * _MAX_ACCEPTANCE_OUTPUT_BYTES + 2048) if request.acceptance_command is not None else 0
-    evidence_byte_budget = max(0, MAX_WORKSPACE_ARTIFACT_BYTES - round_diff_bytes - base_diff_bytes - acceptance_reserve - 4096)
+    header_allowance = _index_reserve(request, MAX_EVIDENCE_FILES) + 4096
+    evidence_byte_budget = max(0, MAX_WORKSPACE_ARTIFACT_BYTES - round_diff_bytes - base_diff_bytes - acceptance_reserve - header_allowance)
     collection = _collect_drop_files(
         request.evidence_drop_dir,
         expected_identity=request.expected_drop_identity,
@@ -4420,6 +4423,9 @@ def capture_round_evidence(
             if collection.discovery_incomplete
             else (collection.omitted_by_count + collection.omitted_by_budget)
         ),
+        "evidence_omitted_by_count": collection.omitted_by_count,
+        "evidence_omitted_by_budget": collection.omitted_by_budget,
+        "evidence_omitted_during_fitting": 0,
         "evidence_collection_limit_reached": collection.limit_reached,
         "evidence_read_failures": collection.read_failures,
     }
@@ -4520,6 +4526,12 @@ def capture_round_evidence(
         inventory_paths=inventory_paths,
         acceptance_output=acceptance_output,
     )
+    omitted = sum(not item["included"] for item in inventory)
+    if omitted:
+        receipt["evidence_omitted_during_fitting"] = omitted
+        receipt["evidence_collection_limit_reached"] = True
+        if receipt["evidence_omitted_files"] is not None:
+            receipt["evidence_omitted_files"] += omitted
     receipt["captured_evidence_files"] = inventory
     receipt["diff_truncated"] = diff_truncated
     receipt["truncated_evidence_files"] = sum(item["truncated"] for item in inventory)
@@ -5348,20 +5360,20 @@ def _run_real_git(
     return True, text_out, False, ""
 
 
-def _validate_rollback_config_entry(scope: str, entry: str) -> None:
+def _validate_rollback_config_entry(scope: str, entry: str, purpose: str) -> None:
     if scope == "command":
         return
     key, sep, val = entry.partition("\n")
     norm_key = key.strip().lower()
     if norm_key == "core.worktree":
-        raise ValueError("Refusing rollback: repository/worktree config sets core.worktree")
+        raise ValueError(f"Refusing {purpose}: repository/worktree config sets core.worktree")
     if norm_key in ("core.bare", "core.sparsecheckout") and (not sep or val.strip().lower() not in _FALSE_GIT_BOOLS):
-        raise ValueError(f"Refusing rollback: repository/worktree config enables {norm_key}")
+        raise ValueError(f"Refusing {purpose}: repository/worktree config enables {norm_key}")
     if norm_key.startswith("filter.") and norm_key.rsplit(".", 1)[-1] in ("clean", "smudge", "process"):
-        raise ValueError(f"Refusing rollback: repository/worktree config defines Git filter {key!r}")
+        raise ValueError(f"Refusing {purpose}: repository/worktree config defines Git filter {key!r}")
 
 
-def _check_rollback_git_config(workspace: Path, git_dirs: tuple[Path, Path, Path]) -> None:
+def _check_rollback_git_config(workspace: Path, git_dirs: tuple[Path, Path, Path], purpose: str) -> None:
     ok, out, truncated, err = _run_real_git(
         workspace,
         git_dirs,
@@ -5377,10 +5389,10 @@ def _check_rollback_git_config(workspace: Path, git_dirs: tuple[Path, Path, Path
     if len(tokens) % 2 != 0:
         raise ValueError("Malformed workspace Git config inspection output")
     for idx in range(0, len(tokens), 2):
-        _validate_rollback_config_entry(tokens[idx], tokens[idx + 1])
+        _validate_rollback_config_entry(tokens[idx], tokens[idx + 1], purpose)
 
 
-def _check_index_flags_clean(workspace: Path, git_dirs: tuple[Path, Path, Path]) -> None:
+def _check_index_flags_clean(workspace: Path, git_dirs: tuple[Path, Path, Path], purpose: str) -> None:
     ok, out, truncated, err = _run_real_git(
         workspace,
         git_dirs,
@@ -5394,7 +5406,7 @@ def _check_index_flags_clean(workspace: Path, git_dirs: tuple[Path, Path, Path])
             continue
         if len(entry) < 2 or entry[1] != " " or entry[0] != "H":
             raise ValueError(
-                "Refusing rollback: workspace Git index contains assume-unchanged, skip-worktree, or non-standard entries"
+                f"Refusing {purpose}: workspace Git index contains assume-unchanged, skip-worktree, or non-standard entries"
             )
 
 
@@ -5489,7 +5501,7 @@ def _check_ignored_target_collisions(
         )
 
 
-def _check_workspace_clean_for_rollback(
+def _check_workspace_clean(
     workspace: Path,
     git_dirs: tuple[Path, Path, Path],
     *,
@@ -5501,7 +5513,7 @@ def _check_workspace_clean_for_rollback(
     for marker in _IN_PROGRESS_GIT_MARKERS:
         if os.path.lexists(real_git_dir / marker):
             raise ValueError(f"Refusing {purpose} while Git operation is in progress ({marker} present)")
-    _check_rollback_git_config(workspace, git_dirs)
+    _check_rollback_git_config(workspace, git_dirs, purpose)
     untracked_flag = "--untracked-files=all" if check_untracked else "--untracked-files=no"
     ok, out, truncated, err = _run_git(
         workspace,
@@ -5515,7 +5527,7 @@ def _check_workspace_clean_for_rollback(
         raise ValueError(
             f"Refusing {purpose} on dirty workspace working tree; commit, stash, or remove uncommitted and untracked changes first"
         )
-    _check_index_flags_clean(workspace, git_dirs)
+    _check_index_flags_clean(workspace, git_dirs, purpose)
     if target_head is not None:
         _check_ignored_target_collisions(workspace, git_dirs, target_head)
 
@@ -5523,7 +5535,7 @@ def _check_workspace_clean_for_rollback(
 def verify_workspace_clean_for_admission(workspace: Path) -> None:
     """Verify via sanitized Git status that a workspace-authorized tree is clean before dispatching any leaf."""
     git_dirs = verify_worktree_git_dirs(workspace)
-    _check_workspace_clean_for_rollback(
+    _check_workspace_clean(
         workspace,
         git_dirs,
         check_untracked=True,
@@ -5557,7 +5569,7 @@ def verify_trial_workspace(workspace: Path, context: dict, expected_head: str) -
         raise ValueError("Workspace branch changed since admission")
     if _verified_real_git_head(workspace, dirs, label="Workspace HEAD") != expected_head:
         raise ValueError("Workspace HEAD differs from the expected trial commit")
-    _check_workspace_clean_for_rollback(workspace, dirs)
+    _check_workspace_clean(workspace, dirs)
     return identity
 
 
@@ -5780,14 +5792,14 @@ def _ensure_abandoned_ref_with_intent(
     intent = _load_rollback_intent(request)
     preferred_ref: str | None = None
     if intent is not None:
-        _check_workspace_clean_for_rollback(workspace, git_dirs, check_untracked=request.expected_abandoned_head is not None)
+        _check_workspace_clean(workspace, git_dirs, check_untracked=request.expected_abandoned_head is not None)
         recovered = _recover_from_rollback_intent(workspace, git_dirs, intent, tip_sha, target_head)
         if recovered is not None:
             return recovered
         preferred_ref = str(intent["abandoned_ref"])
     if request.expected_abandoned_head is not None and request.expected_abandoned_head != tip_sha:
         raise ValueError("Workspace HEAD differs from the expected abandoned commit")
-    _check_workspace_clean_for_rollback(workspace, git_dirs, target_head=target_head, check_untracked=True)
+    _check_workspace_clean(workspace, git_dirs, target_head=target_head, check_untracked=True)
     abandoned_ref, needs_create = _select_abandoned_ref(
         workspace, git_dirs, request, heads, preferred_ref=preferred_ref,
     )
@@ -5829,7 +5841,7 @@ def rollback_workspace_to_commit(
             if (_verify_rollback_head_ref(git_dirs) != branch
                     or _verified_real_git_head(workspace, git_dirs, label="Pre-reset HEAD") != tip_sha):
                 raise ValueError("Workspace HEAD changed before restoration")
-            _check_workspace_clean_for_rollback(workspace, git_dirs, target_head=target_head)
+            _check_workspace_clean(workspace, git_dirs, target_head=target_head)
         ok, _, _, err = _run_real_git(workspace, git_dirs, ["reset", "--hard", target_head], max_bytes=4096)
         if not ok:
             raise ValueError(f"Workspace git reset --hard {target_head} failed: {err or 'reset failed'}")
@@ -5837,5 +5849,5 @@ def rollback_workspace_to_commit(
         if post_head != target_head:
             raise ValueError(f"Post-rollback workspace HEAD {post_head!r} differs from target {target_head!r}")
         _verify_abandoned_ref_commit(workspace, git_dirs, abandoned_ref, tip_sha)
-        _check_workspace_clean_for_rollback(workspace, git_dirs, check_untracked=request.expected_abandoned_head is not None)
+        _check_workspace_clean(workspace, git_dirs, check_untracked=request.expected_abandoned_head is not None)
         return RollbackGitResult(target_head=target_head, abandoned_ref=abandoned_ref, abandoned_head=tip_sha)

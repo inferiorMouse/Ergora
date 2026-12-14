@@ -129,6 +129,8 @@ def _register_review_request_parsers(operations) -> None:
 
 
 def _register_review_parser(commands) -> None:
+    import ergora.development.review.packets as review_packets
+
     review = commands.add_parser("review", help="Collect review material and report original runs")
     operations = review.add_subparsers(dest="operation", required=True)
     preparing = operations.add_parser("prepare", help="Read full local Git objects; never checkout, fetch or execute target code")
@@ -140,7 +142,7 @@ def _register_review_parser(commands) -> None:
     preparing.add_argument("--requirements", type=Path, required=True, help="Path to a UTF-8 requirements file")
     preparing.add_argument("--context", action="append", default=[], help="Exact repository-relative caller/config file; repeatable")
     preparing.add_argument("--evidence", action="append", type=Path, default=[], help="Operator-supplied UTF-8 check output; repeatable, not trusted automatically")
-    preparing.add_argument("--max-source-bytes", type=int, default=5_000_000, help="Full Git material limit (default 5000000, up to 10000000); no truncation")
+    preparing.add_argument("--max-source-bytes", type=int, default=review_packets.DEFAULT_REVIEW_MAX_SOURCE_BYTES, help="Full Git material limit (default 5000000, up to 10000000); no truncation")
     preparing.add_argument("--directory", type=Path, required=True, help="New directory; never overwrites an existing packet")
     collecting = operations.add_parser("collect", help="Read one same-repository PR/MR and local exact objects; provider GET only")
     collecting.add_argument("repository", type=Path)
@@ -149,7 +151,7 @@ def _register_review_parser(commands) -> None:
     collecting.add_argument("--requirements", type=Path, required=True, help="Path to a UTF-8 requirements file")
     collecting.add_argument("--context", action="append", default=[], help="Exact repository-relative caller/config file; repeatable")
     collecting.add_argument("--evidence", action="append", type=Path, default=[], help="Operator-supplied UTF-8 checks; repeatable, unverified")
-    collecting.add_argument("--max-source-bytes", type=int, default=5_000_000, help="Complete Git material limit (default 5000000, up to 10000000)")
+    collecting.add_argument("--max-source-bytes", type=int, default=review_packets.DEFAULT_REVIEW_MAX_SOURCE_BYTES, help="Complete Git material limit (default 5000000, up to 10000000)")
     collecting.add_argument("--directory", type=Path, required=True, help="New source directory; never replaces an existing one")
     source_read = operations.add_parser("read-source", help="Read and verify a complete saved PR/MR source offline")
     source_read.add_argument("directory", type=Path)

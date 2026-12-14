@@ -534,29 +534,32 @@ def _initial_advisory_blockers(config: dict[str, Any]) -> list[dict[str, Any]]:
     return items
 
 
-def _skill_attachment_diagnostics(
+def _skill_attachment_requirements(
     store_root: Path,
     previewed: dict[str, Any],
     routes: list[dict[str, str]],
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], list[str]]:
     by_path = {
         str(item["path"]): item
         for item in previewed.get("instances") or ()
         if isinstance(item, dict) and item.get("kind") == "agent"
     }
     bundle_cache: dict[tuple[str, str], dict[str, Any]] = {}
+    mandatory = []
     diagnostics: list[dict[str, Any]] = []
     for route in routes:
         leaf_path = route["path"]
         compiled_leaf = by_path.get(leaf_path)
-        if route["mode"] != "text-only" or compiled_leaf is None:
+        if compiled_leaf is None:
             continue
         attachments = task_mcp.uninlined_skill_attachments(store_root, compiled_leaf, bundle_cache=bundle_cache)
-        if attachments:
+        if attachments and route["mode"] == "text-only":
             diagnostics.append(
                 task_mcp.text_only_skill_attachment_diagnostic(leaf_path, attachments, tool=route["tool"])
             )
-    return diagnostics
+        elif attachments:
+            mandatory.append(leaf_path)
+    return diagnostics, mandatory
 
 
 def _admit_evidence_trust(
@@ -1137,12 +1140,13 @@ def _prepare_start_admission(
         for leaf in effective_leaves if leaf["readonly_safe"] and leaf_modes[leaf["path"]] == "text-only"
         for path in leaf["permissions"]["read"]
     )
+    skill_diagnostics, mandatory_skills = _skill_attachment_requirements(definitions_root, previewed, routes)
     all_diagnostics: list[dict[str, Any]] = [
         *coverage_diags,
         *mode_diags,
         *flow_map_diags,
         *trust_diags,
-        *_skill_attachment_diagnostics(definitions_root, previewed, routes),
+        *skill_diagnostics,
     ]
     admission = _store.admission_report(
         config,
@@ -1156,6 +1160,7 @@ def _prepare_start_admission(
             evidence_trust=evidence_trust,
         ),
     )
+    admission["mandatory_skill_attachments"] = mandatory_skills
     _bind_revision_target(admission, config, bundled, effective_leaves)
     admission["resolved_timeouts"] = bound.resolved_timeouts
     _attach_workspace_admission(
@@ -1163,7 +1168,10 @@ def _prepare_start_admission(
         config,
         initial_context,
         admission,
-        workspace_authorized=any(_workspace.workspace_authorized(config, leaf) for leaf in effective_leaves),
+        workspace_authorized=(
+            _store.is_optimization_loop(_admission_stub_run(config, effective_leaves, admission=admission))
+            and any(_workspace.workspace_authorized(config, leaf) for leaf in effective_leaves)
+        ),
     )
     if opts.leaf_runner is None:
         _freeze_execution_capabilities(admission, bound.tool_bindings)

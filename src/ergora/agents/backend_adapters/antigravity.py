@@ -1261,6 +1261,10 @@ class AntigravityBackend(HeadlessCliBackend):
             return None
         return self.native_read_output_digests(output)
 
+    def task_prompt_framing_bytes(self, mode: str, tools: list[str]) -> int:
+        notice = _workspace_task_notice if mode == "workspace-task-mcp" else _task_notice
+        return len(notice(tools).encode()) + 2
+
     def check_prompt_size(self, mode: str, prompt_bytes: int) -> None:
         limit = self.max_prompt_bytes(mode)
         if limit is not None and prompt_bytes > limit:

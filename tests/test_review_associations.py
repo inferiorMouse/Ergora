@@ -332,7 +332,7 @@ def test_external_collection_freezes_observed_commits_and_new_heads_without_stat
     assert [call['method'] for call in service.calls] == ['GET', 'GET']
     assert not any('/branches/' in call['path'] or '/git/ref/' in call['path'] for call in service.calls)
     # Current branches need not exist: only the PR/MR observation supplies commit identity.
-    (repository / 'src/train.py').write_bytes(b'VALUE = 3\n')
+    (repository / 'src/train.py').write_bytes(b'VALUE = 3\n' + b'#' * 4_970_000)
     git(repository, 'add', 'src/train.py')
     new_head = commit(repository, 'next observed head')
     if service.provider == 'github':
@@ -342,6 +342,7 @@ def test_external_collection_freezes_observed_commits_and_new_heads_without_stat
     updated = review_sources.collect(service.backend.binding, '11', repository,
                                      destination=tmp_path / 'next', **options)
     assert updated['repository']['head'] == new_head != result['repository']['head']
+    assert review_sources.read(tmp_path / 'next')['material']['packet']['limits']['max_source_bytes'] == 5_000_000
     assert {name: (destination / name).read_bytes() for name in original} == original
     with service.state.connect() as db:
         assert list(db.iterdump()) == before

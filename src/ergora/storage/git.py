@@ -856,13 +856,6 @@ class GitMaterialSizeError(ValueError):
         self.is_lower_bound = is_lower_bound
 
 
-def _material_size_hint(measured_bytes: int) -> str:
-    if measured_bytes <= 10_000_000:
-        suggested = min(10_000_000, max(5_000_000, measured_bytes))
-        return f" Retry with --max-source-bytes {suggested}."
-    return " Complete material exceeds the 10,000,000-byte packet ceiling."
-
-
 class GitMaterials:
     """Read exact objects, never the worktree, filters or an implicit fetch."""
 
@@ -890,9 +883,8 @@ class GitMaterials:
                             process.kill()
                             observed = len(content) + len(chunk)
                             raise GitMaterialSizeError(
-                                f"Complete candidate material exceeds the configured input byte limit of "
-                                f"{budget:,} bytes (at least {observed:,} bytes read before stopping)."
-                                f"{_material_size_hint(observed)}",
+                                f"Complete Git material exceeds the configured input byte limit of "
+                                f"{budget:,} bytes (at least {observed:,} bytes read before stopping).",
                                 measured_bytes=observed,
                                 limit_bytes=budget,
                                 is_lower_bound=True,
@@ -969,8 +961,8 @@ class GitMaterials:
             total += int(fields[2]) + len(header) + 2
         if total > self.max_bytes:
             raise GitMaterialSizeError(
-                f"Complete candidate material requires {total:,} bytes, exceeding the configured input byte limit "
-                f"of {self.max_bytes:,} bytes.{_material_size_hint(total)}",
+                f"Complete Git material requires {total:,} bytes, exceeding the configured input byte limit "
+                f"of {self.max_bytes:,} bytes.",
                 measured_bytes=total,
                 limit_bytes=self.max_bytes,
                 is_lower_bound=False,

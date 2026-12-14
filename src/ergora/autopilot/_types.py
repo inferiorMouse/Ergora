@@ -217,6 +217,7 @@ class LeafOutcome:
     elapsed_seconds: float | None = None
     failure_kind: str | None = None
     failure_diagnostic: dict[str, Any] | None = None
+    trial: dict[str, Any] | None = None
 
 
 def _read_clock(clock: ClockFn) -> float:
