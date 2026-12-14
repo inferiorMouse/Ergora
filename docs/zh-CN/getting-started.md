@@ -24,7 +24,7 @@ ergora --version
 ergora workflow presets
 ```
 
-目录列出六个组合预设。参阅[内置领域组合](definitions/workflows/compose.md#使用内置领域组合)。
+目录列出十个组合预设。参阅[内置领域组合](definitions/workflows/compose.md#使用内置领域组合)。
 
 默认 `control` 安装配置在 `~/.local/share/ergora-app/venv` 创建虚拟环境并安装 `web` 依赖，在 `~/.local/bin/ergora` 安装启动器。
 

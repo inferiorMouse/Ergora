@@ -272,7 +272,7 @@ CLI 使用以下 `ergora.autopilot.handoff` API。
 
 - **配置与指标零密钥**：严禁在配置文件、已保存配置档或挂载的实测指标中写入密钥字段（如 `api_key`、`token`、`secret`、`password`、`authorization`）；同时拒绝 YAML 锚点/别名、非 JSON 原生类型、`NaN` / `Infinity` 非有限数值与符号链接路径。
 - **上下文文件限仓内读取**：`inputs.task_file` 与 `inputs.context_files` 必须为仓库内普通相对路径，禁止 `..` 越界与中间符号链接。内联材料的上限为每文件 64 KiB、总计 256 KiB。获准读取的上下文超出内联限额时使用本次运行的制品句柄。
-- **绝不静默扩权**：Autopilot 仅执行只读叶准入（`text-only` 或 `task-mcp`）。遇到申请工作区 `write`、`shell` 或 `network` 权限的叶节点时会自动 fail-closed（`workspace_handoff_required`），此时可中止运行，通过项目自身的开发流程取得工作区授权。获授权的作业工具可以执行冻结的请求。包含`choose-agent`、`verify-evidence` 或 `verify-fixed-check` 节点的图会在启动前拒收，需改用 `ergora workflow run`。
+- **绝不静默扩权**：默认情况下，Autopilot 在只读叶准入下执行 Agent（优先 `task-mcp`，不支持时显式回退至 `text-only`）。若工作流进入申请工作区 `write`、`shell` 或 `network` 权限的叶节点而调用方未通过 `--workspace-dir` 在已批准的干净 Git 工作树上显式授权，Autopilot 会自动 fail-closed（`workspace_handoff_required`）并给出中止操作；仅在显式传入 `--workspace-dir` 后，才对声明的工作区执行叶授予 `workspace-task-mcp` 权限，同时保持规划与审查叶仍为只读。获授权的作业工具可以执行冻结的请求。包含 `choose-agent`、`verify-evidence` 或 `verify-fixed-check` 节点的图会在启动前拒收，需改用 `ergora workflow run`。
 - **交接权限**。导出包记录 `execution_authorized: false`。接收项目依据自己的授权运行基准作业或候选检查。
 - Autopilot 与模板监管者执行冻结的逐叶超时、整图运行时间、并发、轮数和检查点有效期限制。
 - **运行中无阻塞控制与失联恢复**：`stop` 与 `checkpoint` 均在推进锁之外立即登记控制意图，不会被正在运行的叶进程阻塞；`stop` 通过 `stop_requested` 通知底层回收子进程（`stopping` → `stopped`）并永久禁止再次推进。每次派发后端前，Autopilot 会先持久化具体 `agent_run_id` 与 `input_digest`（`status: dispatched`）；若驱动进程异常失联，后续 `advance` 仅只读核验该原尝试，在状态未明时保留 `needs_reconciliation`，绝不盲目重复拉起第二个后端进程。

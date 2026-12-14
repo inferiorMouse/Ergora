@@ -20,6 +20,16 @@ Provide raw requirements, exact baseline, complete changes and actual validation
 
 Set scope before selecting/freezing reviewers. Once a formal review graph is selected, retain all required members, coverage and original six-stage order. Record stage-irrelevant axes as deferred with reasons, rather than inventing an all-axis gate or deleting an already-required contract. Original deterministic tests, numerical/quality/performance/evidence gates, candidate binding, resource budgets, STOP and cleanup remain with their owners.
 
+### Outer review-fix macro loop and cross-model axis rotation
+
+When `engineering-review` cooperates with an external coding executor, treat review and remediation as an **outer macro loop** that continues until **zero P0 and zero P1 findings** remain:
+
+```text
+Round 1 review (2+2 axes) -> external executor fixes all P0/P1 -> Round 2 review (rotated models) -> fix -> ... -> approve (0 P0/P1)
+```
+
+Cross-model rotation operates across rounds of this **outer macro loop**, not inside a single review pass: for example, if Round 1 assigns Model A to `architecture` / `code-quality` and Model B to `correctness` / `test-quality`, Round 2 swaps those assignments across axes (using explicit `routing.node_overrides` or provider-switch routing) so each axis is audited by both model families and single-model blind spots are surfaced before release. Each round re-verifies prior P0/P1 resolutions plus regressions against the new committed candidate without weakening evidence-binding requirements.
+
 ## Hand off to domain or specialist review leaves
 
 Install `engineering-review` for four reviews of the same candidate covering architecture, code quality, correctness and test quality. For pretraining or posttraining, attach the relevant Skill to a [custom reviewer](training.md). Each leaf inherits the expertise, complete materials and permissions of its frozen composition.

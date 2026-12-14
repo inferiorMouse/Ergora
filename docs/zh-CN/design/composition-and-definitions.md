@@ -4,7 +4,7 @@
 
 ## 资源、权限与依赖
 
-工作流向叶节点传递完整的祖先指令、上下文与 Skill。子节点在授权范围内收窄权限。控制依赖决定节点何时就绪，具名端口将输入绑定到原生产者。预览与冻结将展开结果绑定到版本化资源树。软件包内含六个预设，并提供位于 `src/ergora/data/presets/skills/` 中的共享 Skill 库。[组合与冻结](../definitions/workflows/compose.md)
+工作流向叶节点传递完整的祖先指令、上下文与 Skill。子节点在授权范围内收窄权限。控制依赖决定节点何时就绪，具名端口将输入绑定到原生产者。预览与冻结将展开结果绑定到版本化资源树。软件包内含十个预设，并提供位于 `src/ergora/data/presets/skills/` 中的共享 Skill 库。[组合与冻结](../definitions/workflows/compose.md)
 
 ## 稳定的提示词前缀
 

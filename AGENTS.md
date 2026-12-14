@@ -3,8 +3,9 @@
 At the start of work, after context compaction, or after switching machines:
 
 1. Read `docs/PLAN.md`, including the current checkpoint and the active slice.
-2. Check the current branch, `git status`, and recent commits. Reconcile these with the checkpoint before editing.
-3. Read the active slice's delivery record and relevant implementation. Treat older research as design evidence, not as proof of implemented features.
+2. Check `docs/architecture/CODE_MAP.md` (auto-generated AST symbol index via `scripts/dev/gen_code_map.py --check`) before proposing new helpers, resolvers, CLI commands, or subsystems so you reuse existing implementations.
+3. Check the current branch, `git status`, and recent commits. Reconcile these with the checkpoint before editing.
+4. Read the active slice's delivery record and relevant implementation. Treat older research as design evidence, not as proof of implemented features.
 
 Update `docs/PLAN.md` when a slice changes state, validation finishes, a decision changes, or work is handed off. Record actual checks and remaining work in that slice's delivery record under `docs/delivery/`. Keep secrets, runtime data, and machine-specific paths outside public documents.
 

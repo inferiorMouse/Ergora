@@ -50,7 +50,7 @@ The [portability follow-up](delivery/site-and-wheel.md#graph-input-verification-
 
 The [specialist benchmark](operations/autopilot.md) recomputes paired measurements from original Job receipts. Graph leaves share frozen attachments within their own read grants. A completed run can feed a [read-only observer and independent workflow replay](improvement/retrospectives.md). The [source map](architecture/module-map.md) identifies the public job API and the owners in the acyclic package graph.
 
-The [catalog](delivery/bundled-presets.md) now includes six presets. The template author and required auditor inherit one editable root Skill. Standalone review and candidate checks retain their [execution routes](delivery/development-runtime-removal.md). Earlier [job runner](delivery/job-runners.md) and [prompt measurement](delivery/autopilot-prompts.md) results retain their original scope.
+The [catalog](delivery/bundled-presets.md) now includes ten presets. The template author and required auditor inherit one editable root Skill. Standalone review and candidate checks retain their [execution routes](delivery/development-runtime-removal.md). Earlier [job runner](delivery/job-runners.md) and [prompt measurement](delivery/autopilot-prompts.md) results retain their original scope.
 
 ## Contracts to preserve
 

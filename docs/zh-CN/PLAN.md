@@ -50,7 +50,7 @@ Autopilot 将完整轮次和局部修订前的轮次快照存入按摘要寻址�
 
 [专家基准测试](operations/autopilot.md)根据原始作业回执重算配对测量值。图内各叶节点按各自读取权限共享冻结附件。已完成的运行可用于[只读观察与独立工作流回放](improvement/retrospectives.md)。[源码地图](architecture/module-map.md)列出公开作业接口及无环子包图中的职责归属。
 
-[预设目录](delivery/bundled-presets.md)现有六项预设。模板编写节点和必需的审查节点继承同一份可编辑的根级技能。独立审查与候选检查参见[开发执行变更记录](delivery/development-runtime-removal.md)。[作业运行器](delivery/job-runners.md)和[提示词度量](delivery/autopilot-prompts.md)保留先前验证的原范围。
+[预设目录](delivery/bundled-presets.md)现有十项预设。模板编写节点和必需的审查节点继承同一份可编辑的根级技能。独立审查与候选检查参见[开发执行变更记录](delivery/development-runtime-removal.md)。[作业运行器](delivery/job-runners.md)和[提示词度量](delivery/autopilot-prompts.md)保留先前验证的原范围。
 
 ## 必须保留的契约
 

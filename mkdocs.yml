@@ -252,6 +252,7 @@ nav:
       - Framework Tour: architecture/framework-tour.md
       - Current Architecture: architecture/current.md
       - Module Map: architecture/module-map.md
+      - Auto-Generated Code Map: architecture/CODE_MAP.md
       - Interfaces: architecture/interfaces.md
       - Component Change Protocols: architecture/component-change-protocols.md
       - State Migrations: architecture/state-migrations.md

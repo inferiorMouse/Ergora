@@ -2510,3 +2510,18 @@ def test_zero_cross_package_private_imports():
         ):
             violations.append(f"{rel.as_posix()}:{lineno}: {detail}")
     assert not violations, f"Cross-package private import/boundary access forbidden: {violations}"
+
+
+def test_generated_code_map_is_up_to_date() -> None:
+    """AST-generated architecture CODE_MAP.md (EN + zh-CN) must match current src/ergora."""
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "dev" / "gen_code_map.py"), "--check"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, (
+        "Auto-generated CODE_MAP.md is out of date; run `python3 scripts/dev/gen_code_map.py`.\n"
+        f"stdout: {result.stdout}\nstderr: {result.stderr}"
+    )
