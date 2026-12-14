@@ -28,7 +28,9 @@ When `engineering-review` cooperates with an external coding executor, treat rev
 Round 1 review (2+2 axes) -> external executor fixes all P0/P1 -> Round 2 review (rotated models) -> fix -> ... -> approve (0 P0/P1)
 ```
 
-Cross-model rotation operates across rounds of this **outer macro loop**, not inside a single review pass: for example, if Round 1 assigns Model A to `architecture` / `code-quality` and Model B to `correctness` / `test-quality`, Round 2 swaps those assignments across axes (using explicit `routing.node_overrides` or provider-switch routing) so each axis is audited by both model families and single-model blind spots are surfaced before release. Each round re-verifies prior P0/P1 resolutions plus regressions against the new committed candidate without weakening evidence-binding requirements.
+For the second pass, start a new `engineering-review` run against the updated packet. Add `--swap-review-models` to `ergora workflow autopilot start` or set `routing.swap_review_models: true` in the config. The default is `false`.
+
+The switch assigns the preset’s correctness and test-quality models to `architecture` and `code-quality`, and vice versa. It sets the provider, model and effort for those four leaves, preserves their modes and timeouts, and records the switch in `routing.backend_reason`. Check the frozen routes with `--no-advance`. Other presets reject this option. Each pass must verify previous fixes and regressions against its own candidate.
 
 ## Hand off to domain or specialist review leaves
 

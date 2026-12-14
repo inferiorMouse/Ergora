@@ -9303,3 +9303,48 @@ def test_native_packet_review_recovers_only_confirmed_delivery_failure(tmp_path,
     assert retried["status"] in {"completed", "awaiting_acceptance"}, retried["stop_reason"]
     assert len(calls) == 5 and calls[4] == calls[3]
     assert all(retried["node_states"][path]["last_run_id"] == value for path, value in siblings.items())
+
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native reviewer admission requires Linux")
+def test_swap_review_models_freezes_opposite_family_with_reason(tmp_path, capsys):
+    state, _ = _make_project(tmp_path)
+    config = {"project": "demo-proj", "workflow": "engineering-review", "goal": "Review update", "mode": "text-only"}
+    profiles.save_profile(state, "review", config)
+    default = engine.start_run(state, profile_name="review", options=engine.StartOptions(auto_advance=False))
+    routes = {r["path"]: (r["tool"], r["model"]) for r in default["admission"]["routes"]}
+    assert len(routes) == 4 and len(set(routes.values())) == 2
+    assert "swap_review_models" not in default["config"]["routing"]
+    assert cli.main([
+        "--home", str(state.root), "workflow", "autopilot", "start", "--profile", "review",
+        "--swap-review-models", "--no-advance",
+    ]) == 0
+    swapped = json.loads(capsys.readouterr().out)
+    rotation = swapped["config"]["routing"]
+    assert rotation["swap_review_models"] and rotation["allow_provider_switch"]
+    assert "swap_review_models" in rotation["backend_reason"]
+    expected = {
+        "root/architecture": routes["root/correctness"],
+        "root/code-quality": routes["root/test-quality"],
+        "root/correctness": routes["root/architecture"],
+        "root/test-quality": routes["root/code-quality"],
+    }
+    assert all(expected[key] != routes[key] for key in routes)
+    assert {r["path"]: (r["tool"], r["model"]) for r in swapped["admission"]["routes"]} == expected
+    for ticket in _prepare_review_inputs(state, swapped):
+        binding = ticket.routing["binding_override"]
+        assert (binding["tool"], binding["model"]) == expected[ticket.leaf["path"]]
+        assert ticket.routing["backend_reason"] == rotation["backend_reason"]
+        assert ticket.routing["allow_provider_switch"] is True
+    assert "swap_review_models" not in profiles.load_profile(state, "review")["config"]["routing"]
+
+
+def test_swap_review_models_rejects_wrong_workflow_and_nonboolean():
+    base = {"project": "demo", "workflow": "engineering-review", "routing": {"swap_review_models": True}}
+    assert profiles.normalize_config(base)["routing"]["swap_review_models"] is True
+    disabled = profiles.normalize_config({**base, "routing": {"swap_review_models": False}})
+    assert disabled == profiles.normalize_config({**base, "routing": {}})
+    with pytest.raises(ValueError, match="engineering-review"):
+        profiles.normalize_config({**base, "workflow": "dev-loop"})
+    with pytest.raises(ValueError, match="swap_review_models"):
+        profiles.normalize_config({**base, "routing": {"swap_review_models": "true"}})

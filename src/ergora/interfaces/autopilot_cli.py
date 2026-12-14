@@ -874,6 +874,8 @@ def _register_run_parsers(ops: Any) -> None:
     )
     start_cmd.add_argument("--leaf-skill", action="append", metavar="LEAF=SELECTOR",
                            help="Attach a bundled <skill-id> or project:<name>@<sha256> to a full Agent leaf path (repeatable)")
+    start_cmd.add_argument("--swap-review-models", action="store_true",
+                            help="Exchange the two model families across engineering-review axes for this run")
     start_cmd.add_argument("--goal", help="Override or supply the run objective")
     start_cmd.add_argument(
         "--evidence-file", type=Path, action="append", metavar="PATH",
@@ -1218,7 +1220,7 @@ def _handle_start(state: State, args: Any) -> int:
     stream_format = str(getattr(args, "stream_format", "human"))
     on_event = _build_stream_callback(stream_enabled, stream_format)
     overrides = {key: getattr(args, key, None) for key in ("goal", "mode", "wall_seconds", "max_concurrency",
-                                                            "max_rounds", "review_packet", "repo_view", "owner_receipts",
+                                                            "max_rounds", "review_packet", "repo_view", "owner_receipts", "swap_review_models",
                                                             "workspace_dir", "codex_config")}
     acceptance_args = getattr(args, "acceptance_arg", None)
     acceptance_iso = getattr(args, "acceptance_isolation", None)

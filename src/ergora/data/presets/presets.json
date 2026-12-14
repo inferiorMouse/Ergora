@@ -2491,7 +2491,7 @@
       "workflows": [
         "ergora-training-optimization-loop"
       ],
-      "bundle_sha256": "ef547ce050b4dedfac0bf420298beae0aeca84e05680998f79613e6d301410b4"
+      "bundle_sha256": "b61d0c3e049aef245b345c6f2fbb93be6a62adae1da662fed9848bf931fff129"
     },
     "training-optimization-fork": {
       "revise_from": "root/calibrate",

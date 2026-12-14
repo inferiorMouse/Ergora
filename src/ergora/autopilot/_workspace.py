@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import heapq
 import json
 import os
 import re
@@ -69,7 +70,8 @@ _BULK_EVIDENCE_MIN_BYTES = 256 * 1024
 _MAX_RECEIPT_SIDECAR_BYTES = 256 * 1024
 _MAX_ACCEPTANCE_OUTPUT_BYTES = 65_536
 _MAX_ACCEPTANCE_STATUS_LINES = 20
-_MAX_WALK_ENTRIES = 256
+_MAX_WALK_ENTRIES = 2_048
+_MAX_ENTRIES_PER_DIR = 128
 _LOW_PRIORITY_EVIDENCE_EXTS = frozenset({
     ".py", ".sh", ".bash", ".zsh", ".rc", ".ps1", ".bat", ".cmd",
     ".status", ".exit", ".pid", ".bin", ".npy", ".npz", ".pt", ".pth",
@@ -554,6 +556,8 @@ class _DropCollection:
     omitted_by_count: int = 0
     omitted_by_budget: int = 0
     discovery_incomplete: bool = False
+    oversized_dirs: int = 0
+    walk_exhausted: bool = False
 
 
 def _evidence_priority_tier(item: _DiscoveredDropFile) -> int:
@@ -691,15 +695,35 @@ def _scan_bounded_entries(
     parent_dir = "/".join(dir_parts)
     prefix = f"{parent_dir}/" if parent_dir else ""
     depth = len(dir_parts)
+
+    def checked_names(entries):
+        for entry in entries:
+            _check_capture_controls(deadline, stop_requested)
+            yield entry
+
     try:
         with os.scandir(directory) as entries:
-            for entry in entries:
+            # Prefer child directories so a file dump cannot hide the next
+            # level. Break ties by name, independent of filesystem ordering.
+            # Only sampled entries get a full metadata check.
+            remaining = _MAX_WALK_ENTRIES - result.visited
+            quota = min(_MAX_ENTRIES_PER_DIR, remaining)
+            names = checked_names(entries)
+            if not quota:
+                if next(names, None) is not None:
+                    result.walk_exhausted = result.discovery_incomplete = result.limit_reached = True
+                return [], []
+            sample = heapq.nsmallest(
+                _MAX_ENTRIES_PER_DIR + 1, names,
+                key=lambda entry: (not entry.is_dir(follow_symlinks=False), entry.name),
+            )
+            if len(sample) > _MAX_ENTRIES_PER_DIR:
+                result.oversized_dirs += 1
+            if len(sample) > quota:
+                result.discovery_incomplete = result.limit_reached = True
+                result.walk_exhausted = quota == remaining
+            for entry in sample[:quota]:
                 _check_capture_controls(deadline, stop_requested)
-                # One lookahead distinguishes an exact fit from an unfinished walk.
-                if result.visited >= _MAX_WALK_ENTRIES:
-                    result.discovery_incomplete = True
-                    result.limit_reached = True
-                    break
                 result.visited += 1
                 if entry.is_symlink():
                     continue
@@ -764,7 +788,7 @@ def _walk_drop_files(
     queue: deque[tuple[str, ...]] = deque([()])
 
     # Phase 1: bounded BFS metadata discovery across files and subdirectories (at most one child FD open at a time).
-    while queue and not result.discovery_incomplete:
+    while queue and not result.walk_exhausted:
         _check_capture_controls(deadline, stop_requested)
         dir_parts = queue.popleft()
         cur_fd: int | None = None
@@ -784,8 +808,6 @@ def _walk_drop_files(
                 with suppress(OSError):
                     os.close(cur_fd)
         discovered.extend(found_files)
-        if result.discovery_incomplete:
-            break
         for name in subdirs:
             queue.append((*dir_parts, name))
 
@@ -4418,6 +4440,8 @@ def capture_round_evidence(
         "evidence_entries_examined": collection.visited,
         "evidence_files_discovered": collection.discovered_files,
         "evidence_discovery_incomplete": collection.discovery_incomplete,
+        "evidence_oversized_dirs": collection.oversized_dirs,
+        "evidence_walk_exhausted": collection.walk_exhausted,
         "evidence_omitted_files": (
             None
             if collection.discovery_incomplete

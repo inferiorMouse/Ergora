@@ -57,6 +57,7 @@ from ergora.autopilot._types import (
     LeafRunner,
     StartOptions,
 )
+from ergora.configuration import catalog
 from ergora.evidence.mcp_cleanup import require_same_git_repository
 from ergora.improvement import lessons, rsi_policy
 from ergora.operations.tools import execution_capability_matrix
@@ -162,6 +163,11 @@ def _apply_budget_start_overrides(merged: dict[str, Any], options: StartOptions)
 
 def _apply_start_overrides(config: dict[str, Any], options: StartOptions) -> dict[str, Any]:
     merged = _copy_config_for_overrides(config, options)
+    if options.swap_review_models:
+        routing = merged.get("routing", {})
+        if not isinstance(routing, dict):
+            raise ValueError("Autopilot routing must be a mapping")
+        merged["routing"] = {**routing, "swap_review_models": True}
     if options.goal is not None:
         merged["goal"] = options.goal
     if options.workspace_dir is not None:
@@ -675,6 +681,29 @@ def _initial_admission_meta(
     return meta
 
 
+def _swap_review_models(config: dict, previewed: dict, bundled: dict) -> None:
+    """Resolve the opposite preset requests before mode selection and native binding."""
+    routing = config["routing"]
+    if not routing.get("swap_review_models"):
+        return
+    if bundled.get("id") != "engineering-review":
+        raise ValueError("Model rotation requires the bundled engineering-review preset")
+    requests = {node["path"]: node["backend_request"] for node in previewed["instances"] if node["kind"] == "agent"}
+    overrides = routing.setdefault("node_overrides", {})
+    for left, right in (("root/architecture", "root/correctness"), ("root/code-quality", "root/test-quality")):
+        for path, partner in ((left, right), (right, left)):
+            target = requests[partner]
+            spec = catalog.tool_effort_spec(target["tool"])
+            if not spec:
+                raise ValueError("Engineering review model lacks an effort binding")
+            effort_key = spec[0]
+            overrides.setdefault(path, {}).update(
+                backend=target["tool"], model=target["model"], effort=target[effort_key],
+            )
+    routing["allow_provider_switch"] = True
+    routing["backend_reason"] = "Explicit routing.swap_review_models for engineering-review"
+
+
 def _round_options(previewed, config, leaves, opts):
     if "feedback_node" in config.get("loop", {}) and not any(item["kind"] == "agent" and item["path"] == config["loop"]["feedback_node"]
                                     for item in previewed["instances"]):
@@ -1093,6 +1122,7 @@ def _prepare_start_admission(
         definitions_root, previewed, effective_leaves, grant, root_id, root_version = _stage_specialist_selection(
             state, staging, config, previewed, (raw_coverage, effective_leaves, coverage_doc, bool(benchmark)),
         )
+    _swap_review_models(config, previewed, bundled)
     _validate_override_paths(config, raw_leaves, effective_leaves, coverage_doc)
     base_resolved_checkpoints = _checkpoints.resolve_checkpoint_map(config["checkpoints"], effective_leaves)
     effective_checkpoints = _apply_runtime_checkpoint_overrides(base_resolved_checkpoints, config, effective_leaves, opts)

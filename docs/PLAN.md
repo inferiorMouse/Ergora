@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+Engineering review can rotate its four model assignments. Optimization reviews now accept [longer feedback and sampled evidence](delivery/graph-execution.md#review-evidence-recovery).
+
 Autopilot [verifies host rejections](delivery/graph-execution.md#review-evidence-recovery) before retrying a reviewer and accounts for interrupted attempts.
 
 Frozen repository grants now support [outlines and symbol reads](delivery/bundled-presets.md#read-only-admission). Workspace writers receive a pinned navigation Skill.

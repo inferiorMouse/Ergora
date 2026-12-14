@@ -149,6 +149,7 @@ _ROUTING_KEYS = frozenset({
     "review_backend",
     "review_model",
     "review_effort",
+    "swap_review_models",
     "allow_provider_switch",
     "backend_reason",
 })
@@ -698,6 +699,7 @@ def _normalize_routing(raw: Any, maximum: int) -> dict[str, Any]:
         "review_backend": review_backend,
         "review_model": review_model,
         "review_effort": review_effort,
+        **({"swap_review_models": True} if _require_bool(raw.get("swap_review_models", False), "routing.swap_review_models") else {}),
         "allow_provider_switch": allow_switch,
         "backend_reason": backend_reason,
         **({"backend_configs": backend_configs} if backend_configs else {}),
@@ -1083,6 +1085,8 @@ def normalize_config(raw: dict[str, Any], *, require_goal: bool = False) -> dict
         "checkpoints": checkpoints,
         "inputs": inputs,
     }
+    if result["routing"].get("swap_review_models") and workflow != "engineering-review":
+        raise ValueError("routing.swap_review_models requires the engineering-review preset")
     _apply_optional_config_fields(raw, result, specialist_groups)
     return result
 

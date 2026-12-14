@@ -507,13 +507,13 @@ def requires_candidate_repo_view(run: dict[str, Any], leaf: dict[str, Any]) -> b
     )
 
 
-MAX_MEASURED_DELTA_SUMMARY_CHARS = 1024
+MAX_MEASURED_DELTA_SUMMARY_CHARS = 2048
 INVALID_TRIAL_FEEDBACK = "invalid_trial_feedback"
 HOST_VALIDATION_FAILURE_KINDS = frozenset({INVALID_TRIAL_FEEDBACK, INCOMPLETE_EVIDENCE_DELIVERY})
 VALID_CANDIDATE_DISPOSITIONS = frozenset({"advance_incumbent", "discard_to_incumbent", "diagnostic_only"})
 _HEX_COMMIT = re.compile(r"^[a-f0-9]{40}(?:[a-f0-9]{24})?$")
 _MAX_TRIAL_JSON_BYTES = 32_768
-_MAX_FALSIFIED_CONSTRAINT_BYTES = 1024
+_MAX_FALSIFIED_CONSTRAINT_BYTES = 2048
 
 
 class InvalidTrialFeedbackError(ValueError):

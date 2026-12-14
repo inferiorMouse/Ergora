@@ -31,7 +31,7 @@ _PRESET_BUNDLE_DIGESTS = {
     'evidence-report': '1cf391dcfd0a22a56f1fadf9bcb924bb932c0952dc2d22272c6be3cb55ebf694',
     'optimization-report': 'a7a0c2dc172fbc74149ffc509a99da9f5090e0a3d2c37c8cb8bbd761f0b6424f',
     'template-forge': '555e8c53e18296a3ac5b8bc50b58e0451c15674ff0ddea288373fb6c60b86fe3',
-    'training-optimization-loop': 'ef547ce050b4dedfac0bf420298beae0aeca84e05680998f79613e6d301410b4',
+    'training-optimization-loop': 'b61d0c3e049aef245b345c6f2fbb93be6a62adae1da662fed9848bf931fff129',
     'training-optimization-fork': 'eca17d8453e4eac8ec36bf042c9fdbaedd750ad6177be198082b0e5482ead4bd',
     'dev-loop': 'da14fb4775a6e54b3cd27fbd9154a2325096675e9090ced601258fd1743a659f',
     'troubleshoot-loop': '93887abde32f893aa330981e9647d0bb9b792bf731e4f4ecfc1f63046cb331f3',

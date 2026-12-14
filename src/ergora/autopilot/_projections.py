@@ -150,7 +150,7 @@ def feedback_note_visible_for_reviewer(note: Any, *, run: dict[str, Any] | None 
         return False
     if source == "loop-feedback":
         return _loop_feedback_allowed_for_reviewer(run)
-    return source in REVIEWER_ALLOWED_FEEDBACK_SOURCES or source.startswith("operator-revise:")
+    return source in REVIEWER_ALLOWED_FEEDBACK_SOURCES or bool(re.fullmatch(r"operator-[^\s\x00-\x1f\x7f]+", source))
 
 
 def advisory_visible_for_reviewer(item: Any, *, run: dict[str, Any] | None = None) -> bool:

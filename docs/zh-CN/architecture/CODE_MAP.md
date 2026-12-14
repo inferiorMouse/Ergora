@@ -5,7 +5,7 @@
 > **请勿手工编辑。** 本文件由 `scripts/dev/gen_code_map.py` 基于 `src/ergora/**/*.py` 的 Python AST 确定性生成，并受 `tests/test_repo_governance.py` 门禁校验。
 > 新增辅助函数、解析器、CLI 子命令或子系统前，请先核对本图以确认是否已有现成实现。
 
-- **追踪 Python 模块**：`187` 个文件（`100,283` 行）
+- **追踪 Python 模块**：`187` 个文件（`100,344` 行）
 - **子包列表**：`(root)`, `agents`, `autopilot`, `configuration`, `data`, `definitions`, `development`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `issues`, `operations`, `runtime`, `storage`
 
 ## `(root)`（4 个文件，33 行）
@@ -81,7 +81,7 @@
 - **`src/ergora/agents/workflow_tools.py`**（131 行）
   - 公开符号：`operation_identity()` (L17), `resolve()` (L46), `is_read_only_analyzer()` (L53), `catalog_nodes()` (L59), `root_input_port()` (L67), `admit_tools()` (L103)
 
-## `autopilot`（24 个文件，32,067 行）
+## `autopilot`（24 个文件，32,126 行）
 
 - **`src/ergora/autopilot/__init__.py`**（1 行）
 - **`src/ergora/autopilot/_agent_receipts.py`**（1045 行）
@@ -108,22 +108,22 @@
   - 公开符号：`extract_leaves()` (L49), `filter_specialist_leaves()` (L98), `verify_dispatch_leaves()` (L166), `observe_in_flight_for_stop()` (L280), `finalize_stopping_if_idle()` (L307), `refresh_tool_attempts()` (L671)，…（另 8 项）
 - **`src/ergora/autopilot/_store.py`**（3110 行）
   - 公开符号：`remember_runner_outcome()` (L110), `live_runner_outcome()` (L118), `validate_run_id()` (L132), `runs_dir()` (L138), `run_dir()` (L143), `state_lock()` (L152)，…（另 55 项）
-- **`src/ergora/autopilot/_types.py`**（245 行）
-  - 公开符号：`class AutopilotConflictError` (L57), `class AutopilotNotFoundError` (L61), `class StartOptions` (L66), `class DecisionOptions` (L95), `class CheckpointOptions` (L114), `class ExecContext` (L124)，…（另 6 项）
-- **`src/ergora/autopilot/_workspace.py`**（5853 行）
-  - 公开符号：`class CaptureStoppedError` (L131), `class CaptureTimeoutError` (L135), `class CaptureRequest` (L140), `is_workspace_leaf()` (L157), `workspace_authorized()` (L173), `workspace_identity()` (L309)，…（另 25 项）
+- **`src/ergora/autopilot/_types.py`**（246 行）
+  - 公开符号：`class AutopilotConflictError` (L57), `class AutopilotNotFoundError` (L61), `class StartOptions` (L66), `class DecisionOptions` (L96), `class CheckpointOptions` (L115), `class ExecContext` (L125)，…（另 6 项）
+- **`src/ergora/autopilot/_workspace.py`**（5877 行）
+  - 公开符号：`class CaptureStoppedError` (L133), `class CaptureTimeoutError` (L137), `class CaptureRequest` (L142), `is_workspace_leaf()` (L159), `workspace_authorized()` (L175), `workspace_identity()` (L311)，…（另 25 项）
 - **`src/ergora/autopilot/benchmark.py`**（637 行）
   - 公开符号：`validate_grant()` (L73), `read_round()` (L150), `seed_reference()` (L160), `paired_bootstrap()` (L175), `data_argument()` (L201), `effective_binding()` (L226)，…（另 8 项）
-- **`src/ergora/autopilot/engine.py`**（2101 行）
-  - 公开符号：`bind_start_options()` (L111), `start_run()` (L1324), `class DistillSynthesisOptions` (L1552), `distill_terminal_lessons()` (L1575), `advance_run()` (L1649), `retry_failed_run()` (L1662)，…（另 12 项）
+- **`src/ergora/autopilot/engine.py`**（2131 行）
+  - 公开符号：`bind_start_options()` (L112), `start_run()` (L1354), `class DistillSynthesisOptions` (L1582), `distill_terminal_lessons()` (L1605), `advance_run()` (L1679), `retry_failed_run()` (L1692)，…（另 12 项）
 - **`src/ergora/autopilot/experiment_cards.py`**（172 行）
   - 公开符号：`format_experiment_cards()` (L108), `validate_ceiling()` (L113), `parse_loop_feedback()` (L130), `parse_experiment_cards()` (L162)
 - **`src/ergora/autopilot/handoff.py`**（2180 行）
   - 公开符号：`class EvidenceSubmission` (L131), `export_execution_handoff()` (L1496), `inspect_handoff()` (L1655), `list_handoffs()` (L1679), `attach_execution_evidence()` (L1781), `verify_evidence_packet()` (L2072)，…（另 1 项）
 - **`src/ergora/autopilot/observer_input.py`**（923 行）
   - 公开符号：`read()` (L212), `lesson_evidence()` (L877)
-- **`src/ergora/autopilot/profiles.py`**（1292 行）
-  - 公开符号：`ensure_safe_dir()` (L174), `validate_profile_name()` (L191), `validate_checkpoint_target()` (L200), `looks_like_credential_key()` (L211), `declared_budget()` (L337), `timeout_ceiling()` (L348)，…（另 21 项）
+- **`src/ergora/autopilot/profiles.py`**（1296 行）
+  - 公开符号：`ensure_safe_dir()` (L175), `validate_profile_name()` (L192), `validate_checkpoint_target()` (L201), `looks_like_credential_key()` (L212), `declared_budget()` (L338), `timeout_ceiling()` (L349)，…（另 21 项）
 - **`src/ergora/autopilot/specialist_selection.py`**（423 行）
   - 公开符号：`stage_selected_workflow()` (L114), `admission_coverage()` (L186), `benchmark_binding()` (L207), `verify_frozen_selection()` (L283), `class SpecialistSelection` (L321), `historical_selection()` (L408)
 - **`src/ergora/autopilot/supervisor.py`**（755 行）
@@ -283,14 +283,14 @@
 - **`src/ergora/improvement/skill_adoption.py`**（14 行）
   - 公开符号：`adopt()` (L8)
 
-## `interfaces`（20 个文件，9,774 行）
+## `interfaces`（20 个文件，9,776 行）
 
 - **`src/ergora/interfaces/__init__.py`**（0 行）
 - **`src/ergora/interfaces/animation_importer.py`**（869 行）
   - 公开符号：`class PackBuildOptions` (L272), `class GifImportOptions` (L285), `class PetInstallOptions` (L301), `curated_pet_catalog()` (L320), `sanitize_animation_id()` (L325), `parse_codex_pet_slug()` (L340)，…（另 9 项）
 - **`src/ergora/interfaces/animations.py`**（887 行）
   - 公开符号：`is_windows_reserved_name()` (L61), `has_unsafe_control_chars()` (L67), `has_unsafe_ansi_escapes()` (L72), `strip_ansi()` (L77), `validate_animation_pack()` (L663), `local_packs_dir()` (L674)，…（另 9 项）
-- **`src/ergora/interfaces/autopilot_cli.py`**（1392 行）
+- **`src/ergora/interfaces/autopilot_cli.py`**（1394 行）
   - 公开符号：`class AdmissionFormatLimits` (L26), `format_advisory_blocker_lines()` (L278), `format_admission_lines()` (L303), `group_review_findings()` (L396), `format_run_human()` (L640), `format_stream_event_line()` (L682)，…（另 2 项）
 - **`src/ergora/interfaces/autopilot_http.py`**（288 行）
   - 公开符号：`class AutopilotPayload` (L17), `class SaveProfilePayload` (L21), `class StartRunPayload` (L29), `class AdvanceRunPayload` (L49), `class DecideRunPayload` (L53), `class CheckpointPayload` (L66)，…（另 3 项）

@@ -5,7 +5,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 > **Do not edit manually.** Generated deterministically from `src/ergora/**/*.py` by `scripts/dev/gen_code_map.py` and verified by `tests/test_repo_governance.py`.
 > Check this map before proposing new helpers, resolvers, CLI commands, or subsystems to avoid re-implementing existing capabilities.
 
-- **Tracked Python modules**: `187` files (`100,283` lines)
+- **Tracked Python modules**: `187` files (`100,344` lines)
 - **Packages**: `(root)`, `agents`, `autopilot`, `configuration`, `data`, `definitions`, `development`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `issues`, `operations`, `runtime`, `storage`
 
 ## `(root)` (4 files, 33 lines)
@@ -81,7 +81,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/agents/workflow_tools.py`** (131 lines) — Installed tool operations shared by standalone graph execution and its catalog.
   - Public: `operation_identity()` (L17), `resolve()` (L46), `is_read_only_analyzer()` (L53), `catalog_nodes()` (L59), `root_input_port()` (L67), `admit_tools()` (L103)
 
-## `autopilot` (24 files, 32,067 lines)
+## `autopilot` (24 files, 32,126 lines)
 
 - **`src/ergora/autopilot/__init__.py`** (1 lines)
 - **`src/ergora/autopilot/_agent_receipts.py`** (1045 lines) — Read original Agent receipts and derive verdicts bound to the frozen leaf input.
@@ -108,22 +108,22 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `extract_leaves()` (L49), `filter_specialist_leaves()` (L98), `verify_dispatch_leaves()` (L166), `observe_in_flight_for_stop()` (L280), `finalize_stopping_if_idle()` (L307), `refresh_tool_attempts()` (L671), ... (+8 more)
 - **`src/ergora/autopilot/_store.py`** (3110 lines) — Durable run state persistence, file locks, stop control, and context snapshotting.
   - Public: `remember_runner_outcome()` (L110), `live_runner_outcome()` (L118), `validate_run_id()` (L132), `runs_dir()` (L138), `run_dir()` (L143), `state_lock()` (L152), ... (+55 more)
-- **`src/ergora/autopilot/_types.py`** (245 lines) — Shared constants, dataclasses, and clock helpers for the Autopilot engine.
-  - Public: `class AutopilotConflictError` (L57), `class AutopilotNotFoundError` (L61), `class StartOptions` (L66), `class DecisionOptions` (L95), `class CheckpointOptions` (L114), `class ExecContext` (L124), ... (+6 more)
-- **`src/ergora/autopilot/_workspace.py`** (5853 lines) — Controlled single-writer workspace admission, locking, and host-verified post-run evidence capture.
-  - Public: `class CaptureStoppedError` (L131), `class CaptureTimeoutError` (L135), `class CaptureRequest` (L140), `is_workspace_leaf()` (L157), `workspace_authorized()` (L173), `workspace_identity()` (L309), ... (+25 more)
+- **`src/ergora/autopilot/_types.py`** (246 lines) — Shared constants, dataclasses, and clock helpers for the Autopilot engine.
+  - Public: `class AutopilotConflictError` (L57), `class AutopilotNotFoundError` (L61), `class StartOptions` (L66), `class DecisionOptions` (L96), `class CheckpointOptions` (L115), `class ExecContext` (L125), ... (+6 more)
+- **`src/ergora/autopilot/_workspace.py`** (5877 lines) — Controlled single-writer workspace admission, locking, and host-verified post-run evidence capture.
+  - Public: `class CaptureStoppedError` (L133), `class CaptureTimeoutError` (L137), `class CaptureRequest` (L142), `is_workspace_leaf()` (L159), `workspace_authorized()` (L175), `workspace_identity()` (L311), ... (+25 more)
 - **`src/ergora/autopilot/benchmark.py`** (637 lines) — Frozen benchmark inputs, paired measurements and receipt-backed round decisions.
   - Public: `validate_grant()` (L73), `read_round()` (L150), `seed_reference()` (L160), `paired_bootstrap()` (L175), `data_argument()` (L201), `effective_binding()` (L226), ... (+8 more)
-- **`src/ergora/autopilot/engine.py`** (2101 lines) — Autopilot DAG execution engine facade with pluggable per-node human checkpoints.
-  - Public: `bind_start_options()` (L111), `start_run()` (L1324), `class DistillSynthesisOptions` (L1552), `distill_terminal_lessons()` (L1575), `advance_run()` (L1649), `retry_failed_run()` (L1662), ... (+12 more)
+- **`src/ergora/autopilot/engine.py`** (2131 lines) — Autopilot DAG execution engine facade with pluggable per-node human checkpoints.
+  - Public: `bind_start_options()` (L112), `start_run()` (L1354), `class DistillSynthesisOptions` (L1582), `distill_terminal_lessons()` (L1605), `advance_run()` (L1679), `retry_failed_run()` (L1692), ... (+12 more)
 - **`src/ergora/autopilot/experiment_cards.py`** (172 lines) — Validate and round-trip experiment cards as inert JSON or fenced Markdown.
   - Public: `format_experiment_cards()` (L108), `validate_ceiling()` (L113), `parse_loop_feedback()` (L130), `parse_experiment_cards()` (L162)
 - **`src/ergora/autopilot/handoff.py`** (2180 lines) — Cryptographically bound handoff bridge from accepted Autopilot proposals to execution.
   - Public: `class EvidenceSubmission` (L131), `export_execution_handoff()` (L1496), `inspect_handoff()` (L1655), `list_handoffs()` (L1679), `attach_execution_evidence()` (L1781), `verify_evidence_packet()` (L2072), ... (+1 more)
 - **`src/ergora/autopilot/observer_input.py`** (923 lines) — Read complete original Autopilot telemetry without acquiring a run lock.
   - Public: `read()` (L212), `lesson_evidence()` (L877)
-- **`src/ergora/autopilot/profiles.py`** (1292 lines) — Declarative Autopilot configuration parsing and reusable profile storage.
-  - Public: `ensure_safe_dir()` (L174), `validate_profile_name()` (L191), `validate_checkpoint_target()` (L200), `looks_like_credential_key()` (L211), `declared_budget()` (L337), `timeout_ceiling()` (L348), ... (+21 more)
+- **`src/ergora/autopilot/profiles.py`** (1296 lines) — Declarative Autopilot configuration parsing and reusable profile storage.
+  - Public: `ensure_safe_dir()` (L175), `validate_profile_name()` (L192), `validate_checkpoint_target()` (L201), `looks_like_credential_key()` (L212), `declared_budget()` (L338), `timeout_ceiling()` (L349), ... (+21 more)
 - **`src/ergora/autopilot/specialist_selection.py`** (423 lines) — Freeze and verify a preset's selected specialist branches.
   - Public: `stage_selected_workflow()` (L114), `admission_coverage()` (L186), `benchmark_binding()` (L207), `verify_frozen_selection()` (L283), `class SpecialistSelection` (L321), `historical_selection()` (L408)
 - **`src/ergora/autopilot/supervisor.py`** (755 lines) — Conversational template Supervisor backed by persistent Autopilot state.
@@ -283,14 +283,14 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/improvement/skill_adoption.py`** (14 lines) — Compare evaluated Skill candidates and explicitly adopt them.
   - Public: `adopt()` (L8)
 
-## `interfaces` (20 files, 9,774 lines)
+## `interfaces` (20 files, 9,776 lines)
 
 - **`src/ergora/interfaces/__init__.py`** (0 lines)
 - **`src/ergora/interfaces/animation_importer.py`** (869 lines) — Local GIF, WebP, PNG, and awesome-codex-pet spritesheet to character-animation importer.
   - Public: `class PackBuildOptions` (L272), `class GifImportOptions` (L285), `class PetInstallOptions` (L301), `curated_pet_catalog()` (L320), `sanitize_animation_id()` (L325), `parse_codex_pet_slug()` (L340), ... (+9 more)
 - **`src/ergora/interfaces/animations.py`** (887 lines) — Dual-tier pure-character animation catalog and renderer for CLI, CI, and Web console.
   - Public: `is_windows_reserved_name()` (L61), `has_unsafe_control_chars()` (L67), `has_unsafe_ansi_escapes()` (L72), `strip_ansi()` (L77), `validate_animation_pack()` (L663), `local_packs_dir()` (L674), ... (+9 more)
-- **`src/ergora/interfaces/autopilot_cli.py`** (1392 lines) — CLI subcommands for config-driven Autopilot runs, saved profiles, and Supervisor chat.
+- **`src/ergora/interfaces/autopilot_cli.py`** (1394 lines) — CLI subcommands for config-driven Autopilot runs, saved profiles, and Supervisor chat.
   - Public: `class AdmissionFormatLimits` (L26), `format_advisory_blocker_lines()` (L278), `format_admission_lines()` (L303), `group_review_findings()` (L396), `format_run_human()` (L640), `format_stream_event_line()` (L682), ... (+2 more)
 - **`src/ergora/interfaces/autopilot_http.py`** (288 lines) — HTTP routes for Autopilot profiles, DAG runs, checkpoint decisions, and Supervisor chat.
   - Public: `class AutopilotPayload` (L17), `class SaveProfilePayload` (L21), `class StartRunPayload` (L29), `class AdvanceRunPayload` (L49), `class DecideRunPayload` (L53), `class CheckpointPayload` (L66), ... (+3 more)

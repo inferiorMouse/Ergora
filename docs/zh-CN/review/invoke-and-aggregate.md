@@ -28,7 +28,9 @@
 Round 1 审查（2+2 四轴） -> 外部执行器修复全部 P0/P1 -> Round 2 审查（跨轴互换模型） -> 修复 -> ... -> 0 P0/P1 放行
 ```
 
-跨模型交叉审查作用于上述**外层大循环的轮次之间**，而非单个审查过程内部：例如第 1 轮由模型 A 审 `architecture` / `code-quality`、模型 B 审 `correctness` / `test-quality`，第 2 轮即可通过显式 `routing.node_overrides`（或显式后端切换配置）在各方向间互换审查模型，使每个关键维度都经由不同模型家族交叉检视以规避单一模型的局限性。每一轮均针对最新提交的候选代码核验前序 P0/P1 修复与回归，不降低候选绑定与原始证据要求。
+第二轮针对更新后的材料包启动新的 `engineering-review` 运行。在 `ergora workflow autopilot start` 命令中添加 `--swap-review-models`，或在配置中设置 `routing.swap_review_models: true`，默认值为 `false`。
+
+该选项将预设中 `correctness` 和 `test-quality` 的模型分别与 `architecture` 和 `code-quality` 的模型互换。它设置四个叶节点的提供方、模型和推理强度，保留各叶节点的模式和超时，并在 `routing.backend_reason` 中记录切换原因。可用 `--no-advance` 核对冻结后的路由。其他预设拒绝该选项。每轮都要针对本轮候选核验前序修复和回归。
 
 ## 移交至领域或专项审查叶节点
 

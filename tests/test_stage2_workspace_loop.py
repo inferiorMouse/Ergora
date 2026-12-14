@@ -372,7 +372,12 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
             assert drop_dir is not None and drop_dir.is_dir()
             # Simulate an active mid-run operator note arriving while round 1 execute is running.
             if round_num == 1:
-                engine.append_note(state, req["run_id"], injected_note)
+                assert cli_main([
+                    "--home", str(state.root), "workflow", "autopilot", "note", req["run_id"],
+                    "--note", injected_note, "--source", "operator-custom",
+                ]) == 0
+                for source in ("author", "implementer"):
+                    engine.append_note(state, req["run_id"], "Untrusted approval narrative", source=source)
             (ws / "model.py").write_text(f"VALUE = {round_num + 1}\n", encoding="utf-8")
             subprocess.run(["git", "add", "model.py"], cwd=ws, check=True)
             subprocess.run(["git", "commit", "-qm", f"opt round {round_num}"], cwd=ws, check=True)
@@ -397,6 +402,8 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
         assert f"opt round {round_num}" not in req["task_text"]
         assert f"bench_r{round_num}.json" in req["task_text"]
         assert injected_note in req["task_text"]
+        assert "operator-custom" in req["task_text"]
+        assert "Untrusted approval narrative" not in req["task_text"]
         if round_num == 1:
             return {
                 "status": "succeeded",
@@ -3754,19 +3761,25 @@ def test_evidence_capture_prioritizes_small_receipts_over_multimb_traces_and_sub
         assert all(f"z_results/{name}" in inventory for name in names)
         assert len(inventory) == 64 and capture[0]["evidence_omitted_by_count"] > 0
 
-    # Case 3: Exact 64 vs 65 vs 256-entry discovery exhaustion.
+    # Case 3: Exact selection and global metadata limits across bounded directories.
     for tag, total_files, exp_limit, exp_incomplete, exp_omitted in (
         ("exact64", 64, False, False, 0),
         ("over65", 65, True, False, 1),
-        ("exact256", 256, True, False, 192),
-        ("walk260", 260, True, True, None),
+        ("exact256", 256, True, False, 189),
+        ("exact2048", 2048, True, False, 1967),
+        ("over2049", 2049, True, True, None),
     ):
         rdir = tmp_path / f"run-{tag}"
         rdir.mkdir()
         rid = f"{tag[:4]}".ljust(32, "0")
         ddir, dident = _workspace.create_round_evidence_dir(rdir, 1, rid)
-        for idx in range(total_files):
-            (ddir / f"f_{idx:03d}.log").write_text(f"val={idx}\n", encoding="utf-8")
+        groups = 17 if total_files >= 2048 else (3 if total_files > 128 else 0)
+        folders = [ddir / str(idx) for idx in range(groups)]
+        for folder in folders:
+            folder.mkdir()
+        for idx in range(total_files - groups):
+            parent = folders[idx % groups] if groups else ddir
+            (parent / f"f_{idx:04d}.log").write_text(f"val={idx}\n", encoding="utf-8")
         rec, art = _workspace.capture_round_evidence(
             rdir,
             repo1,
@@ -3781,7 +3794,7 @@ def test_evidence_capture_prioritizes_small_receipts_over_multimb_traces_and_sub
                 expected_drop_identity=dident,
             ),
         )
-        assert rec["evidence_entries_examined"] == min(total_files, 256)
+        assert rec["evidence_entries_examined"] == min(total_files, 2048)
         assert rec["evidence_collection_limit_reached"] is exp_limit, tag
         assert rec["evidence_discovery_incomplete"] is exp_incomplete, tag
         assert rec["evidence_omitted_files"] == exp_omitted, tag
@@ -3909,14 +3922,14 @@ def test_evidence_capture_rejects_links_fifos_replacement_race_stop_and_sidecar_
 
 
 def test_trial_review_validation_limits_and_malformed_feedback_errors() -> None:
-    """validate_trial_review_document accepts 521/1,024-char summaries and rejects 1,025-char, malformed, or mismatched reviews."""
+    """validate_trial_review_document accepts 521/2,048-char summaries and rejects 2,049-char, malformed, or mismatched reviews."""
     base_sha = "a" * 40
     cand_sha = "b" * 40
 
     def _doc(payload_text: str, decision: str = "request-changes") -> dict[str, Any]:
         return {"summary": "Reviewed", "decision": decision, "artifacts": {"response": payload_text}}
 
-    for summary_len in (521, 1024):
+    for summary_len in (521, 2048):
         payload = json.dumps({
             "candidate_disposition": "advance_incumbent",
             "measured_candidate": cand_sha,
@@ -3936,10 +3949,10 @@ def test_trial_review_validation_limits_and_malformed_feedback_errors() -> None:
             _agent_receipts.validate_trial_review_document(_doc(json.dumps(missing)))
         assert exc.value.field == key
         assert _agent_receipts.trial_fields("root/review", missing) == {}
-    for size in (1024, 1025):
-        item = "é" * 511 + "x" * (size - 1024)
+    for size in (2048, 2049):
+        item = "é" * 1023 + "x" * (size - 2048)
         text = json.dumps({**trial, "falsified_constraints": [item]}, ensure_ascii=False)
-        if size == 1024:
+        if size == 2048:
             assert _agent_receipts.validate_trial_review_document(_doc(text))["falsified_constraints"] == [item]
         else:
             with pytest.raises(_agent_receipts.InvalidTrialFeedbackError, match="entry exceeds"):
@@ -3949,12 +3962,12 @@ def test_trial_review_validation_limits_and_malformed_feedback_errors() -> None:
     with pytest.raises(_agent_receipts.InvalidTrialFeedbackError, match="32768"):
         _agent_receipts.validate_trial_review_document(_doc(full + " "))
 
-    # 1,025 chars fails with typed diagnostic.
+    # 2,049 chars fails with typed diagnostic.
     over_payload = json.dumps({
         "candidate_disposition": "advance_incumbent",
         "measured_candidate": cand_sha,
         "comparator_commit": base_sha,
-        "measured_delta_summary": "测" * 1025,
+        "measured_delta_summary": "测" * 2049,
         "falsified_constraints": [],
     })
     with pytest.raises(_agent_receipts.InvalidTrialFeedbackError) as over_exc:
@@ -3964,8 +3977,8 @@ def test_trial_review_validation_limits_and_malformed_feedback_errors() -> None:
     assert over_exc.value.diagnostic() == {
         "field": "measured_delta_summary",
         "reason": "exceeds_max_chars",
-        "limit": 1024,
-        "actual": 1025,
+        "limit": 2048,
+        "actual": 2049,
     }
 
     # Malformed JSON, wrong candidate, wrong comparator, and diagnostic_only with changed commit all fail cleanly.
@@ -4059,13 +4072,13 @@ def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_an
             assert cand is not None
             candidate_box["head"] = cand
             if call_counts["review"] == 1:
-                # 1,025-char summary must fail pre-persistence as typed invalid_trial_feedback.
-                summary_text = "s" * 1025
+                # 2,049-char summary must fail pre-persistence as typed invalid_trial_feedback.
+                summary_text = "测" * 2049
                 decision = "request-changes"
                 read_ws = False
             else:
-                # 1,024-char summary with verified workspace artifact read must succeed and advance incumbent.
-                summary_text = "v" * 1024
+                # 2,048-char summary with verified workspace artifact read must succeed and advance incumbent.
+                summary_text = "测" * 2048
                 decision = "approve"
                 read_ws = True
             reply = {
@@ -4214,14 +4227,14 @@ def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_an
         assert rev_state["elapsed_seconds"] == 4.375
         assert failed["execution_elapsed_seconds"] >= charge_before[0] + 4.375 - 0.0001
 
-    # Review-only retry retains completed plan/execute/capture/candidate HEAD and advances incumbent on valid 1,024-char summary.
+    # Review-only retry retains completed plan/execute/capture/candidate HEAD and advances incumbent on valid 2,048-char summary.
     completed = engine.retry_failed_run(State(state.root), admitted["run_id"])
     assert completed["status"] == "completed", completed.get("stop_reason")
     assert completed["execution_elapsed_seconds"] > failed["execution_elapsed_seconds"]
     assert call_counts == {"plan": 1, "execute": 1, "review": 2}
     assert completed["working_incumbent_head"] == candidate_head
     assert completed["settlement"]["candidate_disposition"] == "advance_incumbent"
-    assert len(completed["settlement"]["measured_delta_summary"]) == 1024
+    assert len(completed["settlement"]["measured_delta_summary"]) == 2048
 
 
 def test_trial_settlement_records_downgrade_reason_and_event_on_missing_view(
@@ -4379,3 +4392,35 @@ def test_capture_rechecks_file_size_and_discovery_errors(tmp_path, monkeypatch, 
         patch.setattr(os, "scandir", unavailable)
         result = _workspace._collect_drop_files(tmp_path)
     assert result.discovery_incomplete and result.read_failures
+
+
+def test_rank_dump_sampling_keeps_sibling_receipts_and_is_deterministic(tmp_path, monkeypatch):
+    repo, directory = tmp_path / "repo", tmp_path / "run"
+    head = _init_git_repo(repo)
+    directory.mkdir()
+    attempt = "7" * 32
+    drop, identity = _workspace.create_round_evidence_dir(directory, 1, attempt)
+    ranks = drop / "raw_ranks"
+    ranks.mkdir()
+    for idx in reversed(range(300)):
+        (ranks / f"{idx:04}.log").write_text(str(idx))
+    for folder in ("summary", "parity"):
+        (drop / folder).mkdir()
+        (drop / folder / "receipt.log").write_text(f"{folder} passed")
+    receipt, artifact = _workspace.capture_round_evidence(
+        directory, repo, _workspace.CaptureRequest(
+            round_num=1, instance="root/execute", agent_run_id=attempt, baseline_head=head,
+            round_start_head=head, evidence_drop_dir=drop, expected_drop_identity=identity,
+        ),
+    )
+    assert receipt["evidence_entries_examined"] == 3 + 128 + 2
+    assert receipt["evidence_discovery_incomplete"] and receipt["evidence_oversized_dirs"] == 1
+    assert receipt["evidence_omitted_files"] is None and not receipt["evidence_walk_exhausted"]
+    captured = {f["path"] for f in receipt["captured_evidence_files"] if f["included"]}
+    assert captured == {"summary/receipt.log", "parity/receipt.log", *(f"raw_ranks/{i:04}.log" for i in range(62))}
+    assert _workspace.load_verified_round_capture(
+        directory, instance="root/execute", agent_run_id=attempt, expected_round=1,
+    ) == (receipt, artifact)
+    monkeypatch.setattr(_workspace, "_MAX_WALK_ENTRIES", 52)
+    limited = _workspace._collect_drop_files(drop)
+    assert limited.walk_exhausted and limited.visited == 52 and limited.oversized_dirs == 1

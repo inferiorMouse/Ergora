@@ -6,6 +6,8 @@
 
 ## 当前交付
 
+工程审查支持四个方向的模型轮换。优化审查支持[更长的反馈和按目录采样的证据](delivery/graph-execution.md#审查证据恢复)。
+
 自动驾驶在重试审查叶之前[核验主机拒绝原因](delivery/graph-execution.md#审查证据恢复)，并计入中断尝试的耗时。
 
 [执行诊断](delivery/graph-execution.md#执行诊断)按操作区分主机支持与实际控制，并按原始尝试推导令牌计数。冻结仓库支持[声明大纲与符号读取](delivery/bundled-presets.md#只读准入)。

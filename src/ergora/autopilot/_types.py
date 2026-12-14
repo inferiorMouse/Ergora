@@ -82,6 +82,7 @@ class StartOptions:
     heartbeat_interval_seconds: float | None = None
     evidence_files: tuple[Path, ...] = ()
     review_packet: Path | None = None
+    swap_review_models: bool = False
     repo_view: str | None = None
     allowed_tools: tuple[str, ...] = ()
     owner_receipts: bool = False

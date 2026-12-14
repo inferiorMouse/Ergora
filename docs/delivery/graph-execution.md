@@ -22,6 +22,12 @@ A confirmed missing read or invalid trial response can be retried under the orig
 
 Linux source tests exercised three interruption points around reviewer settlement, sibling-preserving retry, corrupted audits, uncertain cleanup, byte limits and frozen packet selection. Local provider fixtures used real Task MCP stdio. Live model behavior and original workload performance remain unverified.
 
+The eight Linux source suites passed 755 cases for the recovery changes. The two provider transport tests now read the mandatory resources over stdio. The workspace fixtures also deliver operator evidence to the writer. Each pytest process used its own temporary directory after concurrent cleanup errors on shared storage.
+
+Optimization summaries allow 2,048 Unicode characters. Each constraint allows 2,048 serialized UTF-8 bytes within the 32,768-byte response. Sampling reads names and directory types to select children deterministically. It checks full metadata for up to 128 children per directory and 2,048 across the tree. Factual reviewers retain custom operator notes. The engineering review model switch pins the opposite preset assignments at admission.
+
+Focused Linux tests exercised the two feedback limits, the CLI note and model switch, frozen dispatch bindings, and sibling coverage beside a 300-file directory. Live services and native Windows remain unverified.
+
 ## Execution diagnostics
 
 Doctor reports operation-specific isolation prerequisites. Active tool checks qualify a disposable CPU profile within the probe budget. Local black-box admission checks confinement and the worker rechecks the real mounts. Original Job output retains network and device controls. Observer readback derives cache and output counts without changing sealed telemetry and includes failed retries. Missing counters stay unknown.
