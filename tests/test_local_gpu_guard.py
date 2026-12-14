@@ -264,8 +264,8 @@ def test_fixture_authority_rejects_changed_original_before_any_guard_or_claim(tm
 
 def test_owner_authorization_callbacks_are_required_by_public_interface():
     with pytest.raises(TypeError, match='authorize.*stop_requested'):
-        local_gpu_guard.run_owned_guard(None, {}, [], Path('/'), {}, device_uuids=[], source_refs=[],
-                                        config_ref={}, guard_source_refs=[])
+        local_gpu_guard.run_owned_guard(  # pyright: ignore[reportCallIssue]  # Omit both required callbacks deliberately.
+            None, {}, [], Path('/'), {}, device_uuids=[], source_refs=[], config_ref={}, guard_source_refs=[])
 
 
 def test_false_authorization_return_cannot_be_interpreted_as_permission(tmp_path):
@@ -277,7 +277,8 @@ def test_false_authorization_return_cannot_be_interpreted_as_permission(tmp_path
             local_gpu_guard.run_owned_guard(pool, origin, value['command']['argv'], setup.parent,
                 value['command']['env'], device_uuids=value['device_uuids'], source_refs=value['source_refs'],
                 config_ref=value['config_ref'], guard_source_refs=value['guard_source_refs'],
-                authorize=lambda original: False, stop_requested=lambda: False)
+                authorize=lambda original: False,  # pyright: ignore[reportArgumentType]  # Invalid callback result under test.
+                stop_requested=lambda: False)
         assert pool.inspect()['requests'] == []
         assert not (setup.parent / 'unexpected').exists()
 

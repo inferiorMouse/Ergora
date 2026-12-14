@@ -24,8 +24,10 @@ def completion(**kwargs):
     assert kwargs["tools"][0]["function"]["name"] == "bash"
     rendered = kwargs["messages"][1]["content"]
     assert "mswea_bash_command" not in rendered
-    submission = re.search(r"<submission-path>(.*?)</submission-path>", rendered, re.S).group(1)
-    finish = re.search(r"<submission-command>(.*?)</submission-command>", rendered, re.S).group(1)
+    submission_path = re.search(r"<submission-path>(.*?)</submission-path>", rendered, re.S)
+    submission_command = re.search(r"<submission-command>(.*?)</submission-command>", rendered, re.S)
+    assert submission_path and submission_command
+    submission, finish = submission_path.group(1), submission_command.group(1)
     if action == "complete":
         code = "from pathlib import Path;Path('candidate.txt').write_text('fixture candidate');Path(" + repr(submission) + ").write_text(" + repr(json.dumps(result)) + ")"
         command = shlex.join([sys.executable, "-c", code]) if calls == 1 else finish

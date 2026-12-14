@@ -1017,7 +1017,7 @@ def test_registration_recovery_document_rejects_symlink_and_resume_rechecks_revi
     link = tmp_path / "journal-link.json"
     link.symlink_to(real)
     with pytest.raises(ValueError, match="symlink"):
-        registrations._recovery_document(tmp_path, "journal-link.json", 4096)
+        registrations._recovery_document(tmp_path, Path("journal-link.json"), 4096)
 
     preview = registrations.preview_import(state, specification, 0)
     project = registrations.apply_import(state, specification, 0, preview["preview_sha256"])

@@ -82,7 +82,7 @@ def make_issue_source(tmp_path: Path):
         thread.join(timeout=5)
 
 
-def native(provider: str, body: str = "Full issue text. 完整正文。") -> dict:
+def native(provider: str, body: str | None = "Full issue text. 完整正文。") -> dict:
     common = {"id": 9001, "title": "Implement delivery", "updated_at": "2026-11-11T01:02:03Z"}
     if provider == "github":
         return {

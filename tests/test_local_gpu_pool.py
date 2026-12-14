@@ -674,6 +674,7 @@ def test_old_client_snapshot_cannot_route_across_actual_owner_recovery(tmp_path,
                 pool.inspect()
             observed = pool.inspect()
             assert observed['owner_epoch'] == original['owner_epoch'] + 1
+            assert restarted is not None
             assert observed['current_owner'] == processes.identity(restarted.pid)
             assert observed['requests'] == []
         finally:
@@ -758,7 +759,7 @@ def test_closed_session_retries_close_completion_until_finished(monkeypatch):
     owner.listener = None
     owner.socket_stat = None
     owner.journal = {'mode': 'closed', 'requests': []}
-    owner.selector = SimpleNamespace(select=lambda timeout=None: [], close=lambda: None)
+    monkeypatch.setattr(owner, "selector", SimpleNamespace(select=lambda timeout=None: [], close=lambda: None), raising=False)
     owner._listen = lambda: None
     owner._admit = lambda: None
     owner._reply = lambda status, **extra: {'status': status, **extra}
@@ -770,7 +771,7 @@ def test_closed_session_retries_close_completion_until_finished(monkeypatch):
             raise OSError('transient close failure')
         owner.finished = True
 
-    owner._close = flaky_close
+    monkeypatch.setattr(owner, "_close", flaky_close)
     clock = iter([0.0, 0.3, 0.6, 0.9])
     monkeypatch.setattr(local_gpu_pool, 'time', SimpleNamespace(monotonic=lambda: next(clock)))
     reply = owner.run(lambda: False)

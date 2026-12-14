@@ -903,7 +903,8 @@ def test_duplicate_terminal_notifications_preserve_all_local_revisions(memories)
     doc, = memory.list_active_local(memories, "alpha")
     assert doc["source"] == evidence["signals"][0]["source"]
     assert datetime.fromisoformat(doc["expires_at"]) - datetime.fromisoformat(evidence["terminal_at"]) == timedelta(days=30)
-    assert memory.lesson_from_markdown(doc["text"], doc["source"])["statement"] == "invalid_structured_result occurred under review on linux."
+    lesson = memory.lesson_from_markdown(doc["text"], doc["source"])
+    assert lesson and lesson["statement"] == "invalid_structured_result occurred under review on linux."
     memory.save(memories, "alpha", "corrected", doc["source"], doc["id"], 1)
     assert notify(None)["status"] == "no-new-lesson"
     assert len(memory.history(memories, "alpha", doc["id"])) == 2
@@ -964,7 +965,9 @@ def test_recall_charges_exact_utf8_bytes_and_reads_only_local_revisions(reme_mem
     def recall(**kwargs):
         return lessons.recall_lessons(state, "alpha", repo_scope=scope, **kwargs)
     first = recall()
-    statement = memory.lesson_from_markdown(doc["text"], doc["source"])["statement"]
+    lesson = memory.lesson_from_markdown(doc["text"], doc["source"])
+    assert lesson is not None
+    statement = lesson["statement"]
     room = 4096 - (len(first["text"].encode()) - len(statement.encode()))
     replacement = "界" * (room // 3) + "x" * (room % 3)
     memory.save(state, "alpha", doc["text"].removesuffix(statement) + replacement, doc["source"], doc["id"], 1)

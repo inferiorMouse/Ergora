@@ -462,7 +462,8 @@ def _run_pytest(command, environment, root, directory, output):
                                        name='ergora-ci-phase-monitor')
             monitor.start()
             try:
-                assert process.stdout is not None
+                if process.stdout is None:
+                    raise RuntimeError('Missing pytest output pipe')
                 for line in process.stdout:
                     log.write(line)
                     output(line)

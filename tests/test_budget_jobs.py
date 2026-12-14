@@ -37,7 +37,7 @@ def _monitor_frame(tmp_path, *, cutoff_seconds=1.25, timeout=1.25):
     return runtime, folder, request, marker, finished
 
 
-def _run_original_monitor(runtime, folder, *, snapshot_delay=0, admission_delay=0):
+def _run_original_monitor(runtime, folder, *, snapshot_delay: float = 0, admission_delay: float = 0):
     # Only Git's readonly snapshot is controlled; admission, timeout and child
     # stopping use the actual native monitor and its original process group.
     source = '''
@@ -595,9 +595,10 @@ def test_retry_windows_sharing_handles_crt_eacces_without_winerror(monkeypatch):
     assert calls == 3
 
     def non_retryable_winerror():
-        err = PermissionError(errno.EACCES, 'Other', 'result.json')
-        err.winerror = 999
-        raise err
+        class SharingError(PermissionError):
+            winerror = 999
+
+        raise SharingError(errno.EACCES, 'Other', 'result.json')
 
     with pytest.raises(PermissionError):
         local_worker.retry_windows_sharing(non_retryable_winerror)

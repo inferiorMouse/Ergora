@@ -3524,6 +3524,12 @@ def test_native_leaf_timeout_uses_explicit_run_wall_grant(tmp_path, monkeypatch)
 
     def invoke(binding, role, prompt, cwd, output, timeout, schema, **options):
         windows.append((timeout, options.get("inactivity_timeout"), options.get("deadline")))
+        if options.get("task_mcp"):
+            import asyncio
+
+            from fixtures.full_stage_resources import read_all
+
+            asyncio.run(read_all(options["task_mcp"]))
         return {"status": "succeeded", "returncode": 0}
 
     monkeypatch.setattr(agent_runs.agents, "invoke", invoke)

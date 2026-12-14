@@ -22,7 +22,7 @@ def source_project(tmp_path):
     state = State(tmp_path / "data")
     projects.create(state, "demo", repo)
     projects.create(state, "other", repo)
-    source = {"text": "<h1>Version one</h1><script>never execute this</script>"}
+    source: dict = {"text": "<h1>Version one</h1><script>never execute this</script>"}
     started, release = threading.Event(), threading.Event()
 
     class Handler(BaseHTTPRequestHandler):
@@ -316,7 +316,7 @@ def test_pinned_https_handler_preserves_default_certificate_and_hostname_checks(
     from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request
 
     opener = research.pinned_opener([], HTTPRedirectHandler())
-    handler = next(item for item in opener.handlers if isinstance(item, HTTPSHandler))
+    handler = next(item for item in vars(opener)["handlers"] if isinstance(item, HTTPSHandler))
     observed = []
 
     def inspect(connection_type, request, **options):

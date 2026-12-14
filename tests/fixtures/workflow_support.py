@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Sequence
 from copy import deepcopy
 from pathlib import Path
 
@@ -180,7 +181,7 @@ def make_evidence() -> tuple[dict, bytes]:
     return index, binary
 
 
-def text_evidence(evidence: tuple[dict, bytes], texts: list[str | bytes]) -> tuple[dict, dict[str, bytes]]:
+def text_evidence(evidence: tuple[dict, bytes], texts: Sequence[str | bytes]) -> tuple[dict, dict[str, bytes]]:
     index, _ = evidence
     original = index["jobs"][0]
     blobs: dict[str, bytes] = {}
