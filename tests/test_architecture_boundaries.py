@@ -479,7 +479,11 @@ def _preset_control(tree: ast.Module, literals: set[str]) -> set[int]:
 
 
 # Append (source glob relative to ergora, retired syntax pattern) at each removal.
-_TOMBSTONES: tuple[tuple[str, str], ...] = ()
+_TOMBSTONES: tuple[tuple[str, str], ...] = (
+    ("data/presets/presets.json", r'"historical_(?:coverage|leaf_projections|preset_ids)"\s*:'),
+    ("data/presets/presets.json", r'"(?:training-optimization|optimization-report|training-flow-map)"\s*:'),
+    ("**/*.py", r"\bRENDER_POLICY_V2\b"),
+)
 
 
 def test_production_boundaries():

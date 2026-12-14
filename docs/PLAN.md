@@ -6,7 +6,7 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
-Both optimization workflows now enforce [Skill and compiled review prompt limits](delivery/bundled-presets.md) in source checks. All 680 selected cases passed.
+The [integrated catalog](delivery/bundled-presets.md#catalog-integration) passed 1,248 local source tests across 14 suites, including Skill limits, review planning and workspace recovery.
 
 The [seven-preset catalog](delivery/bundled-presets.md) moves report layouts and flow mapping into optional Skills. [Migration guide](delivery/retired-presets.md)
 

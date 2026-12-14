@@ -6,7 +6,7 @@
 
 ## 当前交付
 
-内置技能已完成压缩。[审查提示词与字节上限](delivery/bundled-presets.md)覆盖两个优化工作流。选定的 680 项用例均通过。
+[预设目录集成](delivery/bundled-presets.md#预设目录集成)通过本地 14 组、共 1,248 项源码测试，覆盖技能上限、审查分片与工作区恢复。
 
 [七项预设](delivery/bundled-presets.md)将优化报告模板和流图分析改为按需挂载的技能。[迁移指南](delivery/retired-presets.md)
 

@@ -1270,7 +1270,8 @@ def test_measurement_review_prompt_budget(tmp_path, preset):
     ('ergora-optimization-report', 3000), ('ergora-training-flow-map', 3000),
     ('ergora-template-forge', 4500), ('ergora-dev-reviewer', 4500),
     ('ergora-dev-implementer', 3200), ('ergora-experiment-designer', 4000),
-    ('ergora-design-rfc-review', 2500),
+    ('ergora-architecture-reviewer', 3500), ('ergora-test-quality-reviewer', 3000),
+    ('ergora-security-review', 2500), ('ergora-design-rfc-review', 2500),
 ])
 def test_skill_ceiling_refuses_one_extra_byte(preset_copy, name, limit):
     skill, = preset_copy.glob(f'**/skills/{name}/SKILL.md')

@@ -26,6 +26,8 @@ Key = tuple[str, str]
 
 # Explicit exceptions to the shared (2500) and embedded (4000) defaults.
 SKILL_LIMITS = {
+    'ergora-architecture-reviewer': 3500,
+    'ergora-test-quality-reviewer': 3000,
     'ergora-mr-compaction': 1800,
     'ergora-dev-implementer': 3200,
     'ergora-dev-reviewer': 4500,

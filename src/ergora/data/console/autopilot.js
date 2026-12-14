@@ -115,6 +115,8 @@ export function buildStarterYaml(projectId) {
   return [
     `project: ${project}`,
     "workflow: training-optimization-loop",
+    "# Before launch, set workspace_dir to the absolute path of a Git worktree this run may modify.",
+    "# workspace_dir: /path/to/worktree",
     "goal: Inspect baseline and propose bounded improvements",
     "human_gates:",
     "  - final_accept",

@@ -2,6 +2,12 @@
 
 English · [简体中文](../zh-CN/delivery/bundled-presets.md) · [Current plan](../PLAN.md)
 
+## Catalog integration
+
+All 1,248 cases in 14 Linux source suites passed. The seven presets retain the engineering review bundle and its optional security Skill. Architecture checks reject retired catalog keys, standalone presets and the removed render policy. Nine module ceilings decreased. Preset sync, both code maps, Ruff and changed-file Pyright passed.
+
+Two Task MCP cases initially failed on a long socket path and a captured stream descriptor. All 158 passed in collection order with shorter temporary paths. Four additional console checks passed after the starter began explaining how to authorize a writable worktree. Hosted CI and live providers remain unverified.
+
 ## Choosing a preset
 
 The seven presets are `dev-loop`, `troubleshoot-loop`, `engineering-review`, `training-optimization-loop`, `training-optimization-fork`, `evidence-report` and `template-forge`. Add a top-level preset only for a different graph topology, permission boundary or host projection or state-machine contract such as blind isolation or `revise_from`. When only domain instructions or templates differ, attach a shared Skill to the same graph.
@@ -12,7 +18,7 @@ Source checks covered installation, per-leaf attachment, blind isolation, Job sc
 
 ## Skill and review prompt limits
 
-The catalog shrank from 96,170 to 4,322 bytes. Removing history alone eliminated 2,302 of the original 2,620 lines. The 22 Skill entry points total 59,021 bytes. Shared Skills default to 2,500 bytes and embedded Skills to 4,000. Compaction allows 1,800 bytes, development implementation 3,200, development review and template authoring 4,500, measurement review 3,500 and optimization execution 3,800. Pretraining review, posttraining review, optimization reporting and training flow mapping each allow 3,000 bytes.
+The catalog shrank from 96,170 to 4,322 bytes. Removing history alone eliminated 2,302 of the original 2,620 lines. The 13 shared and 10 embedded Skill entry points total 59,795 bytes, including the optional security review. Shared Skills default to 2,500 bytes and embedded Skills to 4,000. Architecture review allows 3,500 bytes and test quality review allows 3,000. Compaction allows 1,800 bytes, development implementation 3,200, development review and template authoring 4,500, measurement review 3,500 and optimization execution 3,800. Pretraining review, posttraining review, optimization reporting and training flow mapping each allow 3,000 bytes.
 
 With the same short task, the measurement reviewer compiled to 10,262 bytes on the loop and 13,443 on the blind fork. Both fit the 16,000-byte regression limit. Actual task inputs remain subject to the run grant.
 
