@@ -12,7 +12,8 @@ from typing import Any
 
 from ergora.autopilot import engine, handoff, profiles, supervisor
 from ergora.definitions.workflows import presets_by_id
-from ergora.storage.assets import parse_json, read_raw, relative_path, write_atomic_text
+from ergora.development.review import findings as review_findings
+from ergora.storage.assets import parse_json, read_raw, write_atomic_text
 from ergora.storage.state import State, resolve_home
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
@@ -408,8 +409,8 @@ def group_review_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]
         if not isinstance(item, dict):
             continue
         key = None
-        if _valid_finding(item):
-            key = (item["file"], item["line"], item["severity"], item["summary"], item["fix"])
+        if review_findings.displayable(item):
+            key = (item["file"], item["line"], item["severity"], item["summary"], item["fix"], item.get("trigger"))
         entry = exact.get(key) if key is not None else None
         if entry is None:
             entry = {**item, "axes": [], "leaves": [], "agent_run_ids": []}
@@ -436,42 +437,13 @@ def group_review_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]
     return ordered
 
 
-def _valid_finding(row: Any) -> bool:
-    if not isinstance(row, dict) or type(row.get("line")) is not int or row["line"] < 0:
-        return False
-    try:
-        for key in ("severity", "file", "summary", "fix"):
-            value = row.get(key)
-            if not isinstance(value, str):
-                return False
-            value.encode("utf-8")
-    except UnicodeEncodeError:
-        return False
-    return bool(row["summary"].strip())
-
-
-_OPAQUE_EVIDENCE_FILE = re.compile(r"operator-evidence/[0-9]+(?:/[0-9a-fA-F]{64}(?:\.[^/\s]+)?)?$")
-
-
-def _valid_finding_file(path: str, line: int) -> bool:
-    if not path:
-        return line == 0
-    if path != _clean_inline(path) or path.startswith("repo/") or _OPAQUE_EVIDENCE_FILE.fullmatch(path):
-        return False
-    try:
-        relative_path(path)
-    except ValueError:
-        return False
-    return True
-
-
 def _display_clusters(rows: list[dict]) -> list[list[dict]]:
     """Anchor each span at its first line, independent of severity ordering."""
     clusters: list[list[dict]] = []
     anchor = None
     for row in sorted(rows, key=lambda item: item["line"]):
         path, line = row["file"], row["line"]
-        if not line or not path or path.startswith(("operator-evidence/", "review-packet-")) or not _valid_finding_file(path, line):
+        if not line or not path or path.startswith(("operator-evidence/", "review-packet-")) or not review_findings.valid_file(path, line):
             anchor = None
             clusters.append([row])
         elif anchor is None or path != anchor["file"] or line - anchor["line"] > 2:
@@ -480,29 +452,6 @@ def _display_clusters(rows: list[dict]) -> list[list[dict]]:
         else:
             clusters[-1].append(row)
     return clusters
-
-
-def _review_findings(response: str, *, axis: str | None) -> tuple[list[dict], bool]:
-    """Return usable findings and a diagnostic flag, keeping valid siblings of malformed rows."""
-    if not response.lstrip().startswith("{"):
-        return [], axis is not None
-    try:
-        document = parse_json(response, "Review response", finite=True, bounded=True)
-    except (ValueError, RecursionError):
-        return [], True
-    rows = document.get("findings")
-    if not isinstance(rows, list):
-        return [], axis is not None or "findings" in document
-    valid = [row for row in rows if _valid_finding(row)]
-    malformed = len(valid) != len(rows)
-    if axis is not None:
-        for row in valid:
-            if (row.get("axis") != axis or not re.fullmatch(r"P[0-9]+", row["severity"])
-                    or not _valid_finding_file(row["file"], row["line"]) or not row["fix"].strip()):
-                malformed = True
-            # Attribute even a partially malformed report to the actual dispatch path.
-            row["axis"] = axis
-    return valid, malformed
 
 
 def _review_response(run: dict, node: dict, state: State | None) -> str:
@@ -526,9 +475,6 @@ def _review_response(run: dict, node: dict, state: State | None) -> str:
 
 def _format_review_findings(run: dict, state: State | None) -> list[str]:
     workflow = run.get("workflow")
-    orthogonal = isinstance(workflow, dict) and (
-        workflow.get("preset") == "engineering-review" or workflow.get("id") == "ergora-orthogonal-review"
-    )
     findings = []
     lines = []
     for leaf in run.get("leaves") or ():
@@ -537,8 +483,8 @@ def _format_review_findings(run: dict, state: State | None) -> list[str]:
         node = (run.get("node_states") or {}).get(leaf.get("path"), {})
         if leaf.get("role") == "reviewer" and node.get("status") == "completed":
             path, run_id = leaf["path"], node.get("last_run_id")
-            axis = path.rsplit("/", 1)[-1] if orthogonal else None
-            rows, malformed = _review_findings(_review_response(run, node, state), axis=axis)
+            axis = path.rsplit("/", 1)[-1] if review_findings.engineering(workflow) else None
+            rows, malformed = review_findings.interpret(_review_response(run, node, state), axis=axis, verdict=node.get("verdict"))
             if malformed:
                 lines.append(f"  Warning: malformed JSON findings from {_clean_inline(path)} ({_clean_inline(run_id)})")
             findings.extend({**row, "leaf": path, "agent_run_id": run_id} for row in rows)
@@ -552,6 +498,8 @@ def _format_review_findings(run: dict, state: State | None) -> list[str]:
                 leaves = ", ".join(map(_clean_inline, row["leaves"]))
                 attempts = ", ".join(map(_clean_inline, row["agent_run_ids"]))
                 lines.append(f"    {severity} line {row['line']} ({leaves} | {attempts}): {summary} | Fix: {fix}")
+                if row.get("trigger"):
+                    lines.append(f"      Trigger: {_clean_inline(row['trigger'])}")
     return ["Review findings:", *lines] if lines else []
 
 

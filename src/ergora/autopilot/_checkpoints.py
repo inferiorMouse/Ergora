@@ -38,6 +38,7 @@ from ergora.autopilot._types import (
     current_epoch,
     format_epoch,
 )
+from ergora.development.review import findings
 from ergora.evidence import agent_sources
 from ergora.graph.loop import LoopNode
 from ergora.storage.assets import canonical_sha256, decode_record, read_raw, write_immutable_record
@@ -169,11 +170,6 @@ class PreverifyStaleError(RuntimeError):
     """Raised under .state.lock when unlocked preverification no longer matches current artifact generations."""
 
 
-def reviews_approved(review_verdicts: Sequence[dict[str, Any]]) -> bool:
-    required_reviews = [item for item in review_verdicts if item.get("review_requirement", "required") == "required"]
-    return bool(required_reviews) and all(item["verdict"] == "approve" for item in required_reviews)
-
-
 def _acceptance_leaf_entry(
     ctx: ExecContext,
     run: dict,
@@ -191,6 +187,7 @@ def _acceptance_leaf_entry(
     }
     synthetic = _store.live_runner_outcome(ctx, run, path) if node.get("status") == "completed" else None
     if synthetic is not None:
+        row.update(findings.contract_fields(run["workflow"], path, synthetic.response_excerpt, synthetic.verdict))
         if synthetic.trial is not None:
             row["trial"] = synthetic.trial
         elif _store.is_optimization_loop(run) and path == "root/execute":
@@ -210,7 +207,7 @@ def _acceptance_leaf_entry(
                 err_row = {**row, "status": "unverified", "verdict": None,
                            "summary": f"Original receipt verification failed for {path}: {cached_err}"}
                 return err_row, None, False
-            row.update({k: cached_receipt[k] for k in ("trial", "advisory_observations") if k in cached_receipt})
+            row.update({k: cached_receipt[k] for k in ("trial", "advisory_observations", "review_contract_gap") if k in cached_receipt})
             eff = (cached_receipt.get("backend"), cached_receipt.get("model"))
             return {**row, "summary": cached_receipt["summary"], "verdict": cached_receipt["verdict"]}, eff, False
     try:
@@ -219,7 +216,7 @@ def _acceptance_leaf_entry(
         err_row = {**row, "status": "unverified", "verdict": None,
                    "summary": f"Original receipt verification failed for {path}: {error}"}
         return err_row, None, False
-    row.update({k: receipt[k] for k in ("trial", "advisory_observations") if k in receipt})
+    row.update({k: receipt[k] for k in ("trial", "advisory_observations", "review_contract_gap") if k in receipt})
     eff = (receipt.get("backend"), receipt.get("model"))
     return {**row, "summary": receipt["summary"], "verdict": receipt["verdict"]}, eff, False
 
@@ -236,6 +233,8 @@ def _acceptance_leaf_row(
 
 
 def _receipt_failure(report: dict) -> str | None:
+    if any(row.get("review_contract_gap") for row in report.get("review_verdicts", ())):
+        return "Incomplete or contradictory engineering review response"
     leaf_failure = next((row["summary"] for row in report["leaf_results"] if row["status"] != "completed"), None)
     if leaf_failure is not None:
         return leaf_failure
@@ -716,7 +715,7 @@ def build_acceptance_report(
     ]
     leaf_rows = [entry[0] for entry in leaf_entries]
     review_verdicts = [
-        _receipts.review_row(row, leaf) for row, leaf in zip(leaf_rows, leaves, strict=True) if leaf["role"] == "reviewer"
+        findings.review_row(row, leaf) for row, leaf in zip(leaf_rows, leaves, strict=True) if leaf["role"] == "reviewer"
     ]
     report: dict[str, Any] = {
         "schema_version": 1,
@@ -729,7 +728,7 @@ def build_acceptance_report(
         "execution_elapsed_seconds": round(float(run["execution_elapsed_seconds"]), 3),
         "budget_wall_seconds": run["config"]["budget"]["wall_seconds"],
         "manifest_digest": run["manifest_digest"],
-        "all_reviews_approved": all(row["status"] == "completed" for row in leaf_rows) and reviews_approved(review_verdicts),
+        "all_reviews_approved": all(row["status"] == "completed" for row in leaf_rows) and findings.approved(review_verdicts),
         "review_verdicts": review_verdicts,
         "review_provenance": review_provenance,
         "leaf_results": leaf_rows,

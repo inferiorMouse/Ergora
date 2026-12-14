@@ -17,6 +17,7 @@ from ergora.configuration import validation as contracts
 from ergora.definitions.bundles import parse_json, read_json
 from ergora.definitions.graph_contracts import fixed_check_review
 from ergora.development import dags as review_dags
+from ergora.development.review import findings
 from ergora.storage.assets import publish_directory
 from ergora.storage.state import State
 
@@ -421,6 +422,12 @@ def report(state: State, project_id: str, source: Path, *, source_kind: str, sou
             branch["observation"] = observed
             result = _bound_result(observed, composition, path, task_sha256, review=True)
             branch.update(verified=True, completed=observed["run"].get("status") == "succeeded", decision=result["decision"])
+            if findings.engineering(composition["root"]):
+                rows, gap = findings.interpret(result["artifacts"]["response"], axis=path.rsplit("/", 1)[-1],
+                                               verdict=result["decision"])
+                branch["findings"] = rows
+                if gap:
+                    branch.update(completed=False, error="Engineering review response contradicts its contract or verdict")
         except (OSError, ValueError, RecursionError) as error:
             branch["error"] = str(error)
     complete = all(branch["completed"] for branch in branches)

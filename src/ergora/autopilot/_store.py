@@ -47,6 +47,7 @@ from ergora.autopilot._types import (
     StartOptions,
 )
 from ergora.definitions import workflows as workflow_definitions
+from ergora.development.review import findings
 from ergora.development.review import packets as review_packets
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore, VerifiedBlockFile
 from ergora.storage.assets import (
@@ -2653,6 +2654,8 @@ def bind_frozen_review_requirements(
     checked = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True)
     if checked["digest"] != run["manifest_digest"] or checked["manifest"]["preview_sha256"] != run["preview_sha256"]:
         raise ValueError(f"Autopilot run {run['run_id']} frozen manifest digest mismatch on disk")
+    if findings.engineering(checked["manifest"].get("root")) != findings.engineering(run.get("workflow")):
+        raise ValueError("Review contract differs from frozen manifest")
     verify_leaf_skill_bindings(checked, run)
     instances = [instance for instance in checked["composition"]["instances"] if instance["kind"] in {"agent", "tool"}]
     leaves = run["leaves"]
@@ -2985,20 +2988,12 @@ def verify_report_reviewer_verdicts(
         raise ValueError(f"Autopilot run {label_id} has zero verified reviewer receipts for frozen manifest")
     if {receipt["node"] for receipt in reviewer_receipts} != manifest_reviewers:
         raise ValueError(f"Autopilot run {label_id} verified reviewer receipts do not match frozen manifest reviewers")
-    expected_reviews = tuple(
-        {
-            "node": item["short_node"],
-            "verdict": item["verdict"],
-            "review_requirement": leaf_specs[item["node"]].get("review_requirement", "required"),
-        }
-        for item in reviewer_receipts
-    )
+    expected_reviews = tuple(findings.review_row(item, leaf_specs[item["node"]]) for item in reviewer_receipts)
     recorded_reviews = report.get("review_verdicts")
     expected_report_rows = list(expected_reviews)
     if _historical_review_report_rows(leaves or [], recorded_reviews):
         expected_report_rows = [{"node": row["node"], "verdict": row["verdict"]} for row in expected_reviews]
-    required_reviews = [row for row in expected_report_rows if row.get("review_requirement", "required") == "required"]
-    expected_all_approved = bool(required_reviews) and all(row["verdict"] == "approve" for row in required_reviews)
+    expected_all_approved = findings.approved(expected_report_rows) and not any(item.get("review_contract_gap") for item in expected_reviews)
     recorded_all_approved = report.get("all_reviews_approved")
     if type(recorded_all_approved) is not bool or (expected_reviews and recorded_all_approved is not expected_all_approved):
         raise ValueError(
@@ -3008,6 +3003,8 @@ def verify_report_reviewer_verdicts(
         raise ValueError(
             f"Autopilot run {label_id} acceptance_report.review_verdicts contradicts verified leaf verdicts"
         )
+    if any(row.get("review_contract_gap") for row in expected_reviews):
+        raise ValueError("Incomplete or contradictory engineering review response")
     return expected_reviews, expected_all_approved
 
 

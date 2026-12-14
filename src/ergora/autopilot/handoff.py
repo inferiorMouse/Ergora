@@ -28,6 +28,7 @@ from ergora.autopilot import (
     specialist_selection,
 )
 from ergora.autopilot._types import MAX_EVIDENCE_FILE_BYTES, MAX_EVIDENCE_FILES, AutopilotNotFoundError
+from ergora.development.review import findings
 from ergora.storage.assets import (
     canonical_json_bytes,
     canonical_sha256,
@@ -370,7 +371,7 @@ class _VerifiedRunAcceptance:
 
     @property
     def all_reviews_approved(self) -> bool:
-        return _checkpoints.reviews_approved(self.verified_review_verdicts)
+        return findings.approved(self.verified_review_verdicts)
 
 
 @dataclass(frozen=True)

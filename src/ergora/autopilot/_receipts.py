@@ -1,7 +1,5 @@
 """Verify completed leaves against the original Agent run or tool operation."""
 
-from typing import Any
-
 from ergora.autopilot import _agent_receipts, tool_nodes
 from ergora.autopilot._agent_receipts import ReceiptVerificationError, VerifiedLeafReceipt
 from ergora.evidence import agent_sources
@@ -27,10 +25,3 @@ def verify_leaf(state: State, run: dict, leaf: dict, *, require_policy: bool = F
                "summary": document["summary"], "verified": True, "capability": leaf["capability"]}
     return VerifiedLeafReceipt(receipt, document, {"request": {"task_sha256": node["last_input_digest"]},
                                "leaf_envelope": {"upstream": record["upstream"]}}, b"", record["round"])
-
-
-def review_row(receipt: dict, leaf: dict) -> dict[str, Any]:
-    return {
-        "node": receipt["short_node"], "verdict": receipt["verdict"],
-        "review_requirement": leaf.get("review_requirement", "required"),
-    }

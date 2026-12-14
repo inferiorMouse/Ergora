@@ -6,6 +6,10 @@ The bundled presets cover specialist training optimization, closed-loop Stage-2 
 
 ## Engineering review
 
+Engineering review requires a concrete trigger for each P0/P1. A malformed response or contradictory approval prevents acceptance.
+
+Source checks exercised trigger validation, distinct counterexamples, sibling retention and replay. Original decisions remain visible. Live reviewer precision is unmeasured.
+
 The CLI groups nearby positive lines for display within two lines of the first finding. Exact JSON results remain unchanged. The template author uses Codex Astra high and captures one full verification pass per unchanged commit and test environment. The independent auditor uses Gemini Neon xhigh. Linux source checks passed 34 focused tests and 44 governance tests, then nine preset checks after restoring explicit SIGPIPE guidance, preset synchronization, both code maps, Ruff and changed-file Pyright. Live model behavior remains unmeasured.
 
 [Autopilot](../operations/autopilot.md#route-and-recover-review-leaves) freezes the verification scope separately from the file list. The four required reviewers return JSON findings. The CLI warns about malformed results and combines exact matches for display while preserving each verdict.

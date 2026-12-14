@@ -1,0 +1,90 @@
+"""Interpret engineering review responses without losing dissent or usable siblings."""
+
+import json
+import re
+from typing import Any
+
+from ergora._paths import DATA_ROOT
+from ergora.configuration import validation
+from ergora.storage.assets import parse_json, relative_path
+
+_SCHEMA = json.loads((DATA_ROOT / "schemas/engineering-review-response.json").read_text(encoding="utf-8"))
+_OPAQUE = re.compile(r"operator-evidence/[0-9]+(?:/[0-9a-fA-F]{64}(?:\.[^/\s]+)?)?$")
+
+
+def engineering(workflow: Any) -> bool:
+    return isinstance(workflow, dict) and (
+        workflow.get("preset") == "engineering-review" or workflow.get("id") == "ergora-orthogonal-review"
+    )
+
+
+def valid_file(path: str, line: int) -> bool:
+    if not path:
+        return line == 0
+    if path != " ".join(path.split()) or path.startswith("repo/") or _OPAQUE.fullmatch(path):
+        return False
+    try:
+        relative_path(path)
+    except ValueError:
+        return False
+    return True
+
+
+def displayable(row: Any) -> bool:
+    if not isinstance(row, dict) or type(row.get("line")) is not int or row["line"] < 0:
+        return False
+    for key in ("severity", "file", "summary", "fix", "trigger"):
+        value = row.get(key, "" if key == "trigger" else None)
+        if not isinstance(value, str) or re.search(r"[\ud800-\udfff]", value):
+            return False
+    return bool(row["summary"].strip())
+
+
+def interpret(response: str | None, *, axis: str | None, verdict: str | None = None) -> tuple[list[dict], bool]:
+    """Return display rows and a contract gap. Only engineering reviews require structured output."""
+    if not response or not response.lstrip().startswith("{"):
+        return [], axis is not None
+    try:
+        document = parse_json(response, "Review response", finite=True, bounded=True)
+    except (ValueError, RecursionError):
+        return [], True
+    rows = document.get("findings")
+    if not isinstance(rows, list):
+        return [], axis is not None or "findings" in document
+    visible = [row for row in rows if displayable(row)]
+    gap = len(visible) != len(rows)
+    if axis is None:
+        return visible, gap
+    try:
+        validation.validate(document, _SCHEMA, "Engineering review")
+        json.dumps(document, ensure_ascii=False).encode()
+    except (ValueError, RecursionError):
+        gap = True
+    for row in visible:
+        if row.get("axis") != axis or not valid_file(row["file"], row["line"]):
+            gap = True
+        row["axis"] = axis
+    blocking = any(row["severity"] in ("P0", "P1") for row in visible)
+    if verdict is not None and verdict != ("request-changes" if blocking else "approve"):
+        gap = True
+    return visible, gap
+
+
+def contract_fields(workflow: dict, path: str, response: str | None, verdict: str | None) -> dict:
+    if not engineering(workflow):
+        return {}
+    _, gap = interpret(response, axis=path.rsplit("/", 1)[-1], verdict=verdict or "unknown")
+    return {"review_contract_gap": True} if gap else {}
+
+
+def approved(reviews) -> bool:
+    required = [item for item in reviews if item.get("review_requirement", "required") == "required"]
+    return bool(required) and all(item["verdict"] == "approve" and not item.get("review_contract_gap") for item in required)
+
+
+def review_row(receipt: dict, leaf: dict) -> dict[str, Any]:
+    return {
+        **({"review_contract_gap": True} if receipt.get("review_contract_gap") else {}),
+        "node": receipt["short_node"], "verdict": receipt["verdict"],
+        "review_requirement": leaf.get("review_requirement", "required"),
+    }

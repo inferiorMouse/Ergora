@@ -51,6 +51,7 @@ from ergora.autopilot import (
     supervisor,
 )
 from ergora.configuration import projects
+from ergora.development.review import findings
 from ergora.interfaces import autopilot_cli, cli, tui
 from ergora.runtime import landlock
 from ergora.storage.assets import canonical_sha256
@@ -2854,7 +2855,7 @@ def test_bounded_parallel_dag_execution_and_concurrency_cap(tmp_path: Path):
     def review_runner(req: dict[str, Any]) -> dict[str, Any]:
         short = req["leaf"]["short_path"]
         rev_barrier.wait()
-        return {"status": "succeeded", "result": {"summary": f"reviewed {short}", "verdict": "approve"}}
+        return {"status": "succeeded", "result": {"summary": f"reviewed {short}", "verdict": "approve", "artifacts": _CLEAN_REVIEW}}
 
     rev_run = engine.start_run(
         state,
@@ -7672,7 +7673,8 @@ def test_advance_retry_failed_preserves_completed_leaves_and_blocks_unsafe_retri
 
     _save_native_attempt(state, failed_run, "root/correctness", "timed_out")
     resumed = engine.retry_failed_run(state, failed_run["run_id"], clock=clock, leaf_runner=fail_correctness_once)
-    assert resumed["status"] == "completed", resumed["stop_reason"]
+    assert resumed["status"] == "awaiting_acceptance", resumed["stop_reason"]
+    assert not resumed["acceptance_report"]["all_reviews_approved"]
     assert calls["root/correctness"] == 2
     for path, orig_run_id in completed_before.items():
         assert calls[path] == 1
@@ -7824,13 +7826,14 @@ _REVIEW_CONFIG = {"project": "demo-proj", "workflow": "engineering-review",
                   "goal": "Review candidate changes", "auto_accept": True}
 _CORRECTNESS = "root/correctness"
 
-_FINDING = {"file": "shape.py", "line": 12, "severity": "P1", "summary": "Width mismatch", "fix": "Project width"}
+_CLEAN_REVIEW = {"response": json.dumps({"findings": [], "evidence": [], "limitations": []})}
+_FINDING = {"trigger": "Load a narrow input into a wide layer", "file": "shape.py", "line": 12, "severity": "P1", "summary": "Width mismatch", "fix": "Project width"}
 
 
 def test_review_findings_merge_only_exact_matches_and_preserve_sources():
     first = {**_FINDING, "axis": "architecture", "leaf": "root/architecture", "agent_run_id": "r1"}
     second = {**_FINDING, "axis": "correctness", "leaf": _CORRECTNESS, "agent_run_id": "r2"}
-    variations = [{"severity": "P0"}, {"summary": "Loses tokens"}, {"fix": "Reject input"}, {"line": 13},
+    variations = [{"trigger": "Load a wide input into a narrow layer"}, {"severity": "P0"}, {"summary": "Loses tokens"}, {"fix": "Reject input"}, {"line": 13},
                   {"summary": "Width  mismatch"}, {"fix": "project width"}, {"file": " shape.py"}]
     rows = [first, second, {**second, "agent_run_id": "r3"}, *({**second, **change} for change in variations)]
     grouped = autopilot_cli.group_review_findings(rows)
@@ -7934,7 +7937,7 @@ def test_project_leaf_skill_cli_freezes_selected_version_across_registry_changes
 
     def inspect_prompt(request):
         prompts[request["leaf"]["path"]] = (request["input_dir"] / "prompt.txt").read_text(encoding="utf-8")
-        return {"status": "succeeded", "result": {"summary": "Checked", "verdict": "approve"}}
+        return {"status": "succeeded", "result": {"summary": "Checked", "verdict": "approve", "artifacts": _CLEAN_REVIEW}}
 
     resumed = engine.advance_run(State(state.root), started["run_id"], leaf_runner=inspect_prompt)
     assert resumed["status"] == "completed", resumed["stop_reason"]
@@ -8033,7 +8036,7 @@ def test_leaf_skill_survives_reopen_only_in_selected_prompt(tmp_path, capsys, mo
     prompts = {}
     def inspect_prompt(request):
         prompts[request["leaf"]["path"]] = (request["input_dir"] / "prompt.txt").read_text(encoding="utf-8")
-        return {"status": "succeeded", "result": {"summary": "Checked", "verdict": "approve"}}
+        return {"status": "succeeded", "result": {"summary": "Checked", "verdict": "approve", "artifacts": _CLEAN_REVIEW}}
     reopened = engine.advance_run(State(state.root), started["run_id"], leaf_runner=inspect_prompt)
     assert reopened["status"] == "completed", reopened["stop_reason"]
     assert set(prompts) == {_CORRECTNESS, "root/architecture", "root/code-quality", "root/test-quality"}
@@ -8564,7 +8567,10 @@ def test_selective_revision_requires_fresh_feedback(tmp_path):
 
     def review(attempt):
         decision = "request-changes" if attempt["leaf"]["path"] == "root/correctness" else "approve"
-        return {"status": "succeeded", "result": {"summary": decision, "verdict": decision}}
+        rows = [{**_FINDING, "axis": "correctness"}] if decision == "request-changes" else []
+        response = json.dumps({"findings": rows, "evidence": [], "limitations": []})
+        return {"status": "succeeded", "result": {"summary": decision, "decision": decision,
+                                                 "artifacts": {"response": response}}}
 
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=review))
     assert run["status"] == "awaiting_acceptance" and run["round"] == 1
@@ -8601,7 +8607,7 @@ def test_review_only_workflow_does_not_auto_loop_even_with_higher_max_rounds(tmp
     assert run["status"] == "awaiting_acceptance"
     assert run["round"] == 1
     assert len(calls) == 4
-    assert "review-only workflow" in run["pending_decision"]["summary"]
+    assert "contradictory engineering review" in run["pending_decision"]["summary"]
     before = canonical_sha256(run)
     rendered = autopilot_cli.format_run_human(run)
     assert canonical_sha256(run) == before
@@ -8609,7 +8615,8 @@ def test_review_only_workflow_does_not_auto_loop_even_with_higher_max_rounds(tmp
     merged = next(line for line in rendered.splitlines() if "Width mismatch" in line)
     for path in ("root/architecture", _CORRECTNESS):
         assert path in merged and run["node_states"][path]["last_run_id"] in merged
-    assert rendered.count("malformed JSON findings") == 1
+    assert rendered.count("malformed JSON findings") == 2
+    assert "malformed JSON findings from root/architecture" in rendered
     assert "malformed JSON findings from root/test-quality" in rendered
     assert "verdict=request-changes" in rendered and "verdict=approve" in rendered
     assert run["acceptance_report"]["all_reviews_approved"] is False
@@ -9271,7 +9278,7 @@ def test_native_packet_review_recovers_only_confirmed_delivery_failure(tmp_path,
     def command(self, request):
         scope = json.loads(Path(request.task_mcp["args"][-3]).read_bytes())
         calls.append(scope["instance"])
-        reply = {"summary": "Reviewed", "decision": "approve", "artifacts": {"response": '{"findings":[]}'}}
+        reply = {"summary": "Reviewed", "decision": "approve", "artifacts": _CLEAN_REVIEW}
         return workspace_reply(request, reply, read=len(calls) != 4)
 
     monkeypatch.setattr(AntigravityBackend, "command", command)
@@ -9366,3 +9373,37 @@ def test_swap_review_models_rejects_wrong_workflow_and_nonboolean():
         profiles.normalize_config({**base, "workflow": "dev-loop"})
     with pytest.raises(ValueError, match="swap_review_models"):
         profiles.normalize_config({**base, "routing": {"swap_review_models": "true"}})
+
+@pytest.mark.parametrize("severity", ["P0", "P1", "P2"])
+@pytest.mark.parametrize("trigger", [None, "  ", "Load an empty batch"])
+def test_review_trigger_contract_preserves_siblings(severity, trigger):
+    sibling = {**_FINDING, "axis": "correctness"}
+    row = {**sibling, "severity": severity, "summary": "Another issue"}
+    if trigger is None:
+        del row["trigger"]
+    else:
+        row["trigger"] = trigger
+    response = json.dumps({"findings": [row, sibling], "evidence": [], "limitations": []})
+    rows, gap = findings.interpret(response, axis="correctness", verdict="request-changes")
+    assert sibling in rows
+    assert gap == (trigger == "  " or (trigger is None and severity != "P2"))
+    assert findings.interpret(response, axis="correctness", verdict="approve")[1]
+
+
+def test_contradictory_engineering_approval_fails_acceptance_and_replay(tmp_path):
+    state, _ = _make_project(tmp_path)
+
+    def review(request):
+        row = {**_FINDING, "axis": "correctness"}
+        response = json.dumps({"findings": [row], "evidence": [], "limitations": []})
+        artifacts = {"response": response} if request["leaf"]["path"] == _CORRECTNESS else _CLEAN_REVIEW
+        return {"status": "succeeded", "result": {"decision": "approve", "artifacts": artifacts}}
+
+    run = engine.start_run(state, raw_config=_REVIEW_CONFIG, options=engine.StartOptions(leaf_runner=review))
+    report = run["acceptance_report"]
+    assert run["status"] == "awaiting_acceptance" and not report["all_reviews_approved"]
+    assert [r["node"] for r in report["review_verdicts"] if r.get("review_contract_gap")] == ["correctness"]
+    specs = {leaf["path"]: leaf for leaf in run["leaves"]}
+    with pytest.raises(ValueError, match="contradicts verified leaf verdicts"):
+        _store.verify_report_reviewer_verdicts(run["run_id"], {**report, "all_reviews_approved": True},
+                                               specs, report["leaf_results"])

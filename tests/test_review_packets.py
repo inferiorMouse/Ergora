@@ -527,6 +527,11 @@ def reviewed_source(source, review_manifest, tmp_path, monkeypatch):
         run = agent_runs.runs(state, "demo")[0]
         path = run["input_request"]["instance"]
         response = "Original reply for " + path + ":\n````\nUnicode: \u0085\u2028\u2029\r\n" + "完整审查意见。" * 10000
+        if path.count("/") == 1 and path.split("/")[-1] in {"architecture", "correctness", "code-quality", "test-quality"}:
+            row = {"axis": "correctness", "file": "src/train.py", "line": 1, "severity": "P1",
+                   "trigger": "Empty batch reaches division", "summary": "Zero divisor", "fix": "Guard empty batch"}
+            rows = [row] if path == "root/correctness" and decision != "approve" else []
+            response = json.dumps({"findings": rows, "evidence": [response], "limitations": []}, ensure_ascii=False, indent=2)
         result = {"summary": path, "artifacts": {"response": response},
                   "decision": decision if path in ("root/domain/review", "root/correctness") else "approve"}
         Path(argv[argv.index("--output-last-message") + 1]).write_text(json.dumps(result), encoding="utf-8")
@@ -593,7 +598,7 @@ def test_complete_review_report_retains_each_original_and_minority_without_redis
     assert cli.main(argv) == 0 and json.loads(capsys.readouterr().out) == observed
     assert cli.main([*argv, "--format", "markdown"]) == 0
     rendered = capsys.readouterr().out
-    assert "Decision: " + decision in rendered and "    ````" in rendered
+    assert "Decision: " + decision in rendered and ("````" if domain == "engineering" else "    ````") in rendered
     encoded = rendered.split("## Complete source and original observations\n\n", 1)[1]
     recovered = "\n".join(line[4:] for line in encoded.split("\n") if line.startswith("    "))
     assert json.loads(recovered) == observed

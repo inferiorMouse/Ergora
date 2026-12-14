@@ -22,6 +22,7 @@ from ergora.autopilot._types import (
     RunVerificationPolicy,
 )
 from ergora.definitions import workflows as workflow_definitions
+from ergora.development.review import findings
 from ergora.evidence import agent_sources
 from ergora.storage.assets import decode_record, parse_json, read_regular_bytes
 from ergora.storage.state import State
@@ -1030,6 +1031,7 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict, *, require_policy: bo
         "backend": binding.get("tool"), "model": binding.get("model"), "verdict": verdict, "summary": summary or "(completed)",
         "verified": True, **scope,
     }
+    receipt.update(findings.contract_fields(run["workflow"], path, response_text(document), verdict))
     receipt.update(trial_fields(path, payload))
     return VerifiedLeafReceipt(receipt, document, supplied, task, dispatch_round)
 

@@ -1759,7 +1759,7 @@ def test_host_check_record_persist_round_isolation_and_blind_dependency_handoff(
             reply: dict[str, Any] = {
                 "summary": "Verified host check factually.",
                 "decision": "approve",
-                "artifacts": {"response": "Verified pytest-unit host receipt."},
+                "artifacts": {"response": json.dumps({"findings": [], "evidence": ["pytest-unit"], "limitations": []})},
             }
         else:
             reply = {

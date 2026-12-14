@@ -81,7 +81,7 @@ _DEMO_FLOW_MAP_RESPONSE = json.dumps(
 
 
 def _install_stub_backends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, reviewer_verdict: str = "approve",
-                           request_first_revision: bool = False) -> Path:
+                           request_first_revision: bool = False, reviewer_response: str = "Verified paired A/B plan and invariant coverage") -> Path:
     bin_dir = tmp_path / "stub-bin"
     bin_dir.mkdir(exist_ok=True)
     prompt_log = tmp_path / "stub-prompts.jsonl"
@@ -115,7 +115,7 @@ with pathlib.Path({str(prompt_log)!r}).open("a", encoding="utf-8") as fh:
 result = {{
     "summary": "Supply the missing measurement" if {request_first_revision!r} and "(round 1/" in prompt else "Independent review approved candidate and measurement plan",
     "decision": "request-changes" if {request_first_revision!r} and "(round 1/" in prompt else {reviewer_verdict!r},
-    "artifacts": {{"response": "Verified paired A/B plan and invariant coverage"}},
+    "artifacts": {{"response": {reviewer_response!r}}},
 }}
 print(json.dumps({{"type": "result", "structured_output": result, "is_error": False}}))
 """,
@@ -3574,7 +3574,9 @@ def test_historical_revision_cannot_replay_an_unknown_carryover_selection(tmp_pa
 ])
 def test_owner_receipts_follow_the_resolved_workflow(tmp_path, monkeypatch, capsys, workflow, kind, groups):
     state, _ = _make_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    _install_stub_backends(tmp_path, monkeypatch, reviewer_response=json.dumps({
+        "findings": [], "evidence": ["Candidate plan"], "limitations": [],
+    }))
     config = _training_run_config(workflow=workflow, auto_accept=True)
     config["budget"]["max_concurrency"] = 2
     if groups:
