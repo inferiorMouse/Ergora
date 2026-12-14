@@ -1,14 +1,14 @@
 {
   "schema_version": 1,
   "id": "ergora-orthogonal-review",
-  "version": "1.0.12",
+  "version": "1.0.13",
   "description": "Gather four orthogonal engineering reviews (macro architecture, micro code quality, behavioral correctness, and test quality) of the same exact candidate.",
   "resources": [
     {
       "id": "ergora-orthogonal-review-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "537a58b47e44fd93f8a106d1fe7d0ff050c95455a243f1c225cf7ade5d333e9c"
+      "sha256": "feb79ef1aa12690665e18d2e431eff8f11f8188af40f2fdd0b02b8774a878fa2"
     }
   ],
   "permissions": {
@@ -35,6 +35,7 @@
       "output": "result"
     }
   },
+  "ready_order": "declared",
   "nodes": [
     {
       "id": "architecture",
@@ -63,12 +64,12 @@
       "review_requirement": "required"
     },
     {
-      "id": "code-quality",
+      "id": "correctness",
       "ref": {
         "kind": "agent",
-        "id": "ergora-code-quality-reviewer",
-        "version": "1.0.6",
-        "digest": "171909958e409d726dbf9bf4c219647c3eb56e160ac746a730eea9778c9f9784"
+        "id": "ergora-correctness-quality-reviewer",
+        "version": "1.0.7",
+        "digest": "6e656566dfca45746f7781dc621074408af3c6c2cf25a7bdcc8faafe7f4b45fd"
       },
       "role": "reviewer",
       "depends_on": [],
@@ -89,12 +90,12 @@
       "review_requirement": "required"
     },
     {
-      "id": "correctness",
+      "id": "code-quality",
       "ref": {
         "kind": "agent",
-        "id": "ergora-correctness-quality-reviewer",
-        "version": "1.0.7",
-        "digest": "6e656566dfca45746f7781dc621074408af3c6c2cf25a7bdcc8faafe7f4b45fd"
+        "id": "ergora-code-quality-reviewer",
+        "version": "1.0.6",
+        "digest": "171909958e409d726dbf9bf4c219647c3eb56e160ac746a730eea9778c9f9784"
       },
       "role": "reviewer",
       "depends_on": [],
@@ -145,8 +146,8 @@
       "join": "all",
       "depends_on": [
         "architecture",
-        "code-quality",
         "correctness",
+        "code-quality",
         "test-quality"
       ]
     }

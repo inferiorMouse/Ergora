@@ -2854,8 +2854,10 @@ def test_bounded_parallel_dag_execution_and_concurrency_cap(tmp_path: Path):
     assert rev_run["status"] == "completed"
     outstanding = set()
     completed = set()
+    dispatched = []
     for event in engine.read_run_events(state, rev_run["run_id"])["events"]:
         if event["event"] == "leaf_dispatched":
+            dispatched.append(event["details"]["short_node"])
             outstanding.add(event["details"]["node"])
             assert len(outstanding) <= 2
         elif event["event"] == "leaf_completed":
@@ -2864,6 +2866,7 @@ def test_bounded_parallel_dag_execution_and_concurrency_cap(tmp_path: Path):
             completed.add(node)
     assert not outstanding
     assert len(completed) == 4
+    assert dispatched == ["architecture", "correctness", "code-quality", "test-quality"]
 
     for bad_conc in (0, -1, 9, True):
         with pytest.raises(ValueError, match="max_concurrency"):
@@ -7450,6 +7453,8 @@ def test_review_leaves_budget_defaults_and_coverage_classification(tmp_path: Pat
     assert explicit["budget"]["max_rounds"] == 2
 
     started = engine.start_run(state, raw_config=cfg, options=engine.StartOptions(auto_advance=False))
+    assert started["config"]["inputs"]["extra"]["review_scope"] == "static-only"
+    assert started["admission"]["review_scope"] == "static-only"
     coverage = started["admission"]["coverage"]
     assert coverage["coverage_status"] == "review-leaves"
     assert coverage["kind"] == "review-leaves"
@@ -7458,6 +7463,15 @@ def test_review_leaves_budget_defaults_and_coverage_classification(tmp_path: Pat
     assert "workflow_coverage_unclassified" not in diag_codes
     rendered = autopilot_cli.format_run_human(started)
     assert "status=review-leaves | review_leaves=4" in rendered
+    assert "static-only" in rendered
+
+
+@pytest.mark.parametrize("invalid", ["invalid", "", None, True, 3, ["verified-ci"]])
+def test_invalid_review_scope_rejected_before_dispatch(tmp_path, invalid):
+    state, _ = _make_project(tmp_path)
+    with pytest.raises(ValueError, match=r"inputs\.extra\.review_scope"):
+        engine.start_run(state, raw_config={**_REVIEW_CONFIG, "inputs": {"extra": {"review_scope": invalid}}},
+                         options=engine.StartOptions(auto_advance=False))
 
 
 def test_node_overrides_heterogeneous_backend_model_routing_and_preflight(tmp_path: Path, monkeypatch):
@@ -7771,6 +7785,43 @@ _REVIEW_SKILL = "ergora-pretraining-reviewer"
 _REVIEW_CONFIG = {"project": "demo-proj", "workflow": "engineering-review",
                   "goal": "Review candidate changes", "auto_accept": True}
 _CORRECTNESS = "root/correctness"
+
+_FINDING = {"file": "shape.py", "line": 12, "severity": "P1", "summary": "Width mismatch", "fix": "Project width"}
+
+
+def test_review_findings_merge_only_exact_matches_and_preserve_sources():
+    first = {**_FINDING, "axis": "architecture", "leaf": "root/architecture", "agent_run_id": "r1"}
+    second = {**_FINDING, "axis": "correctness", "leaf": _CORRECTNESS, "agent_run_id": "r2"}
+    variations = [{"severity": "P0"}, {"summary": "Loses tokens"}, {"fix": "Reject input"}, {"line": 13},
+                  {"summary": "Width  mismatch"}, {"fix": "project width"}, {"file": " shape.py"}]
+    rows = [first, second, {**second, "agent_run_id": "r3"}, *({**second, **change} for change in variations)]
+    grouped = autopilot_cli.group_review_findings(rows)
+    entries = [item for group in grouped for item in group["findings"]]
+    assert len(entries) == 1 + len(variations)
+    merged, = [item for item in entries if all(item[k] == v for k, v in _FINDING.items())]
+    assert merged["axes"] == ["architecture", "correctness"]
+    assert merged["leaves"] == ["root/architecture", _CORRECTNESS]
+    assert merged["agent_run_ids"] == ["r1", "r2", "r3"]
+    assert (merged["leaf"], merged["agent_run_id"]) == ("root/architecture", "r1")
+    assert "axes" not in first and "axes" not in second
+
+
+@pytest.mark.parametrize("response", ["{broken", "## Review", "[]", "{}", '{"findings": {}}',
+                                      '{"findings": [false]}', {"omitted": True}, None])
+def test_malformed_review_findings_visible_only_for_expected_json(response):
+    run = {"workflow": {"id": "ergora-orthogonal-review"},
+           "leaves": [{"path": _CORRECTNESS, "role": "reviewer"}],
+           "node_states": {_CORRECTNESS: {"status": "completed", "last_run_id": "r1", "response_excerpt": response}}}
+    assert "malformed JSON findings from root/correctness (r1)" in autopilot_cli.format_run_human(run)
+
+
+def test_other_workflows_allow_reviewer_markdown_but_surface_broken_json():
+    node = {"status": "completed", "last_run_id": "r1", "response_excerpt": "## Review"}
+    run = {"workflow": {"preset": "dev-loop"}, "leaves": [{"path": "root/review", "role": "reviewer"}],
+           "node_states": {"root/review": node}}
+    assert "Review findings:" not in autopilot_cli.format_run_human(run)
+    node["response_excerpt"] = "{broken"
+    assert "malformed JSON findings from root/review (r1)" in autopilot_cli.format_run_human(run)
 
 
 def _import_project_skill(state, tmp_path, name="local-guide", note="Original reference"):
@@ -8446,7 +8497,13 @@ def test_review_only_workflow_does_not_auto_loop_even_with_higher_max_rounds(tmp
     def review(attempt):
         calls.append((attempt["round"], attempt["leaf"]["path"]))
         decision = "request-changes" if attempt["leaf"]["path"] == "root/correctness" else "approve"
-        return {"status": "succeeded", "result": {"summary": f"verdict={decision}", "verdict": decision}}
+        axis = attempt["leaf"]["short_path"]
+        rows = [{**_FINDING, "axis": axis}] if axis in ("architecture", "correctness") else []
+        if axis == "test-quality":
+            rows = [{**_FINDING, "axis": axis, "line": True}, {**_FINDING, "axis": axis, "summary": "Loses tokens"}]
+        response = json.dumps({"findings": rows, "evidence": ["shape.py"], "limitations": []})
+        return {"status": "succeeded", "result": {"summary": f"verdict={decision}", "decision": decision,
+                                                  "artifacts": {"response": response}}}
 
     run = engine.start_run(
         state,
@@ -8463,6 +8520,16 @@ def test_review_only_workflow_does_not_auto_loop_even_with_higher_max_rounds(tmp
     assert run["round"] == 1
     assert len(calls) == 4
     assert "review-only workflow" in run["pending_decision"]["summary"]
+    before = canonical_sha256(run)
+    rendered = autopilot_cli.format_run_human(run)
+    assert canonical_sha256(run) == before
+    assert rendered.count("Width mismatch") == 1 and "Loses tokens" in rendered
+    merged = next(line for line in rendered.splitlines() if "Width mismatch" in line)
+    for path in ("root/architecture", _CORRECTNESS):
+        assert path in merged and run["node_states"][path]["last_run_id"] in merged
+    assert rendered.count("malformed JSON findings") == 1
+    assert "malformed JSON findings from root/test-quality" in rendered
+    assert "verdict=request-changes" in rendered and "verdict=approve" in rendered
     assert run["acceptance_report"]["all_reviews_approved"] is False
 
 

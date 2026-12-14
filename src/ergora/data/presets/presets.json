@@ -2462,7 +2462,7 @@
       "workflows": [
         "ergora-orthogonal-review"
       ],
-      "bundle_sha256": "9da287449cc236f89dd0b26f3ed99bc5add6ee32bd4573ae9dceeafb490a4c10"
+      "bundle_sha256": "0965dad86ab9d5eaac5d2e2616ae4b81e05a921aea4633821b5a71e2baaf00da"
     },
     "template-forge": {
       "revise_from": "root/author-and-pack",

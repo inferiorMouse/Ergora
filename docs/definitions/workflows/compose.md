@@ -6,6 +6,8 @@ Workflow packages compose exact versions of specialists or subworkflows into a b
 
 Compile the graph and inspect the selected execution route before running a workflow. For historical Development Tasks, retain the receipts and contracts from the original installation.
 
+Within each dependency level, the compiler orders nodes by ID by default. Set `"ready_order": "declared"` on a workflow to use the order of its `nodes` array within each level. The frozen preview records this order. Dependencies and concurrency limits still determine when each node can start.
+
 The Web console's “Agent and composition library” reuses the same version library, import and preview use cases without requiring project registration. Select an exact workflow version, inspect the static ceilings initialized from its root declaration, and explicitly preview it to see every instance's structural parent chain, predecessor dependencies, named ports, complete resource provenance and assembled prompt; see [page operations](#browse-and-preview-definitions-in-the-page). Static ceilings do not authorize a project, and backend fields are requests. Downloaded definition JSON and preview JSON support reading and comparison; share complete resources and exact dependencies through `export`, `prepare-manifest` below or [freeze the current preview](#freeze-the-current-preview-into-the-persistent-control-directory). [Explicitly revise](revisions.md#revise-workflows-on-the-page) the standard document on the page; see the [workflow guide](revisions.md#view-published-nested-relationships) for the nested canvas and formal handoff.
 
 ## Inspect a selected execution route
@@ -285,7 +287,7 @@ Run `ergora workflow presets` to retrieve the exact roots and versions in your i
 | Preset | Current workflow root | Purpose |
 |---|---|---|
 | `training-optimization` | `ergora-training-specialist-proposal@1.0.14` | Runtime probe, four parallel domain specialists, synthesis, and independent measurement review across nineteen canonical directions. [Direction selection](../../training/specialists.md) |
-| `engineering-review` | `ergora-orthogonal-review@1.0.10` | Four required reviews of the same candidate covering architecture, code quality, correctness, and test quality. [Invoke and aggregate](../../review/invoke-and-aggregate.md) |
+| `engineering-review` | `ergora-orthogonal-review@1.0.13` | Four required reviews of the same candidate covering architecture, code quality, correctness, and test quality. [Invoke and aggregate](../../review/invoke-and-aggregate.md) |
 | `training-flow-map` | `ergora-training-flow-map@1.1.7` | Map complete training source and configuration through `root/map`. [Getting Started](../../getting-started.md) |
 | `evidence-report` | `ergora-evidence-report@1.0.7` | Author engineering, research, or experiment reports from original materials through `root/author`. [Evidence reports](../../review/evidence-reports.md) |
 | `optimization-report` | `ergora-optimization-report@1.0.6` | Report original baselines, candidates, measurements, and decisions through `root/author`. [Optimization reports](../../review/evidence-reports.md) |
@@ -296,7 +298,7 @@ Run `ergora workflow presets` to retrieve the exact roots and versions in your i
 ```bash
 ergora workflow presets
 ergora workflow install-preset engineering-review
-ergora workflow show ergora-orthogonal-review 1.0.10 --material
+ergora workflow show ergora-orthogonal-review 1.0.13 --material
 ergora workflow agents show ergora-architecture-reviewer 1.0.7 --material
 ```
 

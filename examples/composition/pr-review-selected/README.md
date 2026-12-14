@@ -6,7 +6,7 @@ From a source checkout, install the preset and freeze a read-only manifest in a 
 
 ```bash
 ergora --home ./review-home workflow install-preset engineering-review
-ergora --home ./review-home workflow prepare-manifest ergora-orthogonal-review 1.0.10 \
+ergora --home ./review-home workflow prepare-manifest ergora-orthogonal-review 1.0.13 \
   --grant examples/composition/pr-review-selected/grant.json --directory ./review-manifest
 ergora --home ./review-home project add review-project --repo /path/to/repository
 ```
@@ -14,7 +14,7 @@ ergora --home ./review-home project add review-project --repo /path/to/repositor
 Use the actual manifest `digest` and original source digest. For a local packet, prepare and call each leaf explicitly. For an external source directory, use `--source-kind external --source-sha256 SOURCE_SHA256`.
 
 ```bash
-for instance in root/architecture root/code-quality root/correctness root/test-quality; do
+for instance in root/architecture root/correctness root/code-quality root/test-quality; do
   name=${instance#root/}
   ergora --home ./review-home run review prepare-input ./candidate-source \
     --source-kind local --source-sha256 PACKET_SHA256 \

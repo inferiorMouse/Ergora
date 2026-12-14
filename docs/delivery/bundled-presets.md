@@ -4,6 +4,12 @@ English · [简体中文](../zh-CN/delivery/bundled-presets.md) · [Current plan
 
 The bundled presets cover specialist training optimization, closed-loop Stage-2 training optimization, optional blind optimization proposals with bounded calibration, closed-loop Stage-2 planning/development and skill-composable troubleshooting, orthogonal engineering review, training flow mapping, evidence reporting, optimization reporting and Stage-2 template authoring.
 
+## Engineering review
+
+[Autopilot](../operations/autopilot.md#route-and-recover-review-leaves) freezes the verification scope separately from the file list. The four required reviewers return JSON findings. The CLI warns about malformed results and combines exact matches for display while preserving each verdict.
+
+Reordering the definition alone left the second dispatch unchanged because compilation sorted peers by ID. The preset now requests declaration order. With two slots, the dispatch log showed architecture and correctness first. The control workflow retained ID order. All 24 focused review tests and 145 workflow definition tests passed on Linux. Live provider cache hits and model behavior remain unmeasured.
+
 ## Project Skills and optimization presets
 
 [Autopilot](../operations/autopilot.md) resolves Skills by project and tree digest and reopens only frozen copies. Blind proposers reject extra Skills. The starter selects the training optimization loop. The seven-leaf specialist preset keeps nineteen directions and uses `fsdp-sharding` in the parallel memory group.

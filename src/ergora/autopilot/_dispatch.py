@@ -1163,9 +1163,12 @@ def _context_lines(
     ctx = run["initial_context"]
     leaf = _leaf_by_path(run, path)
     projection = _projections.effective_run_projection(run, leaf)
-    if projection.mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF:
-        return _projections.render_blind_problem_brief_lines(run)
     lines: list[str] = []
+    if (leaf.get("role") == "reviewer" and _projections.has_projection_policy(run)
+            and projection.mode != _projections.PROJECTION_REVIEWER_FACTUAL and "review_scope" in ctx["extra"]):
+        lines.extend(["", f"review_scope: {ctx['extra']['review_scope']}"])
+    if projection.mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF:
+        return [*lines, *_projections.render_blind_problem_brief_lines(run)]
     if ctx["goal"]:
         lines.extend(["", "Objective:", ctx["goal"]])
     if ctx["task_text"]:

@@ -100,6 +100,7 @@ _POLICY_EXTRA_KEYS = frozenset({
     "attachment_scopes",
     "author_narrative_attachments",
     "leaf_projections",
+    "review_scope",
 })
 
 _PROJECTION_INTERNAL_EXTRA_KEYS = _POLICY_EXTRA_KEYS | frozenset({"problem_brief"})
@@ -915,7 +916,7 @@ def _has_workspace_upstream(run: dict[str, Any], leaf: dict[str, Any]) -> bool:
     return False
 
 
-def _is_reviewer_only_workflow(run: dict[str, Any]) -> bool:
+def is_reviewer_only_workflow(run: dict[str, Any]) -> bool:
     agent_leaves = [
         item for item in run.get("leaves", ())
         if isinstance(item, dict) and "capability" not in item
@@ -934,7 +935,7 @@ def _is_locked_reviewer_leaf(run: dict[str, Any], leaf: dict[str, Any]) -> bool:
     return (
         coverage_kind in ("workspace-loop", "review-leaves", "optimization-loop")
         or _has_workspace_upstream(run, leaf)
-        or (_is_reviewer_only_workflow(run) and not leaf.get("depends_on"))
+        or (is_reviewer_only_workflow(run) and not leaf.get("depends_on"))
         or bool(_FACTUAL_EXTRA_KEYS.intersection(extra))
     )
 
@@ -1673,6 +1674,8 @@ def project_reviewer_factual_manifest(
     extra = _extract_extra(run)
     ws_list = list(workspace_receipts)
     contract = _build_contract_section(run, leaf, extra, projection)
+    if "review_scope" in extra:
+        contract["review_scope"] = extra["review_scope"]
     subject, candidate = _build_subject_section(run, extra, ws_list)
     checks = _project_checks(
         (run, leaf, projection),

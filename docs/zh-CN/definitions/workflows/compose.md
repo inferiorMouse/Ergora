@@ -6,6 +6,8 @@
 
 运行工作流前先编译图并检查所选执行路径。历史开发任务应保留原安装的回执与契约。
 
+编译器默认在每个依赖层内按节点 ID 排序。在工作流中设置 `"ready_order": "declared"` 可让同层节点按 `nodes` 数组的声明顺序排列。冻结的预览会记录该顺序。节点何时可以启动仍由依赖和并发上限决定。
+
 Web 控制台的“Agent 与组合库”复用同一版本库、导入与预览用例，无需先登记项目。选择精确工作流版本，检查由根声明初始化的静态上限后显式预览，即可查看每个实例的结构父链、前序依赖、具名端口、完整资源来源与装配提示；见[在页面浏览与预览定义](#在页面浏览与预览定义)。静态上限不构成项目授权，后端字段仅为请求。页面下载的定义 JSON 与预览 JSON 用于阅读和比较；分享完整资源与精确依赖请使用下文的 `export`、`prepare-manifest` 或[固定当前预览到持久控制目录](#固定当前预览到持久控制目录)。标准正文可在页面[明确修订](revisions.md#在页面修订工作流)；嵌套画布与正式交接见[工作流修订指南](revisions.md#查看已发布的嵌套关系图)。
 
 ## 检查选定的执行路由
@@ -285,7 +287,7 @@ ergora workflow run my-project ./conditional-review-manifest --manifest-digest M
 |预设|当前工作流根|用途|
 |---|---|---|
 | `training-optimization` | `ergora-training-specialist-proposal@1.0.14` | 运行时探针、四个并行领域专家、跨域综合与独立测量审查，覆盖十九个规范方向。[方向选择](../../training/specialists.md) |
-| `engineering-review` | `ergora-orthogonal-review@1.0.10` | 对同一候选执行架构、代码质量、行为正确性和测试质量四项必需审查。[调用与汇总](../../review/invoke-and-aggregate.md) |
+| `engineering-review` | `ergora-orthogonal-review@1.0.13` | 对同一候选执行架构、代码质量、行为正确性和测试质量四项必需审查。[调用与汇总](../../review/invoke-and-aggregate.md) |
 | `training-flow-map` | `ergora-training-flow-map@1.1.7` | 对完整训练源码与配置绘制流图。调用 `root/map`。[上手示例](../../getting-started.md) |
 | `evidence-report` | `ergora-evidence-report@1.0.7` | 从原工程、实验或研究材料撰写报告。调用 `root/author`。[证据报告](../../review/evidence-reports.md) |
 | `optimization-report` | `ergora-optimization-report@1.0.6` | 从原基线、候选、测量与决策撰写优化报告。调用 `root/author`。[优化报告](../../review/evidence-reports.md) |
@@ -296,7 +298,7 @@ ergora workflow run my-project ./conditional-review-manifest --manifest-digest M
 ```bash
 ergora workflow presets
 ergora workflow install-preset engineering-review
-ergora workflow show ergora-orthogonal-review 1.0.10 --material
+ergora workflow show ergora-orthogonal-review 1.0.13 --material
 ergora workflow agents show ergora-architecture-reviewer 1.0.7 --material
 ```
 

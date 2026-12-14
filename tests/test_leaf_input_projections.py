@@ -335,12 +335,14 @@ def test_orthogonal_review_and_review_leaves_projection_inline_and_task_mcp(tmp_
             "inputs": {
                 "repo_view": {"commit": head},
                 "context_files": ["author_notes.md"],
-                "extra": _factual_extras(head),
+                "extra": {**_factual_extras(head), "review_scope": "verified-ci"},
             },
         },
         options=engine.StartOptions(auto_advance=False, evidence_files=(factual_evidence, author_notes)),
     )
     assert run["admission"]["coverage"]["kind"] == "review-leaves"
+    assert run["admission"]["review_scope"] == "verified-ci"
+    assert run["initial_context"]["extra"]["scope"] == ["model.py"]
     run_dir = state.root / "autopilot" / "runs" / run["run_id"]
 
     run["host_check_receipts"] = _host_verified_checks(head)
@@ -397,7 +399,10 @@ def test_orthogonal_review_and_review_leaves_projection_inline_and_task_mcp(tmp_
             max_response_bytes=9216,
         )
         scope_raw = Path(frozen["path"]).read_text(encoding="utf-8")
-        _assert_reviewer_manifest_invariants(task_text, expected_head=head, mcp_scope_text=scope_raw)
+        manifest = _assert_reviewer_manifest_invariants(task_text, expected_head=head, mcp_scope_text=scope_raw)
+        assert manifest["contract"]["scope"] == ["model.py"]
+        assert manifest["contract"]["review_scope"] == "verified-ci"
+        assert '"review_scope": "verified-ci"' in prepared["prompt"]
 
         # Verify ResourceView.list() exposes metrics.txt and repo/model.py, never author_notes.md.
         view = task_mcp.ResourceView.load(Path(frozen["path"]), frozen["sha256"])
@@ -793,6 +798,7 @@ def test_locked_reviewer_downgrade_rejected_and_ordinary_reviewer_gets_four_fiel
     assert set(manifest.keys()) == {"contract", "subject", "checks", "measurement"}
     assert manifest["measurement"] == {}
     assert manifest["subject"]["candidate_digest"] == head
+    assert manifest["contract"]["review_scope"] == "static-only"
 
     # Explicit downgrade of a locked reviewer to default or lead_calibration must fail closed.
     for bad_mode in (_projections.PROJECTION_DEFAULT, _projections.PROJECTION_LEAD_CALIBRATION):
@@ -814,22 +820,27 @@ def test_locked_reviewer_downgrade_rejected_and_ordinary_reviewer_gets_four_fiel
             _projections.resolve_leaf_projection(mutated, leaf)
 
     # Stricter blind_problem_brief on a locked reviewer remains permitted and aligns routing + prompt authority.
-    stricter = {
-        **plain_run,
-        "config": {
-            **plain_run["config"],
-            "inputs": {
-                **plain_run["config"]["inputs"],
-                "extra": {"leaf_projections": {leaf["short_path"]: _projections.PROJECTION_BLIND_PROBLEM_BRIEF}},
-            },
+    stricter = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo",
+            "workflow": "ergora-orthogonal-review",
+            "goal": "Audit with restricted inputs",
+            "inputs": {"extra": {
+                "leaf_projections": {leaf["short_path"]: _projections.PROJECTION_BLIND_PROBLEM_BRIEF},
+                "review_scope": "verified-ci",
+                "scope": ["private-notes.md"],
+            }},
         },
-        "initial_context": {
-            **plain_run["initial_context"],
-            "extra": {"leaf_projections": {leaf["short_path"]: _projections.PROJECTION_BLIND_PROBLEM_BRIEF}},
-        },
-    }
+        options=engine.StartOptions(auto_advance=False),
+    )
     assert _projections.resolve_leaf_projection(stricter, leaf).mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF
     assert _dispatch.effective_leaf_mode(stricter["config"], leaf["path"]) == "text-only"
+    task = _dispatch.build_leaf_task(stricter, leaf).content.decode("utf-8")
+    assert "review_scope: verified-ci" in task and "private-notes.md" not in task
+    stricter["initial_context"]["extra"] = {**stricter["initial_context"]["extra"], "review_scope": "static-only"}
+    with pytest.raises(ValueError, match="Conflicting review_scope"):
+        _dispatch.build_leaf_task(stricter, leaf)
 
 
 def test_short_path_blind_policy_agreement_and_nested_blind_scrubbing(tmp_path: Path) -> None:

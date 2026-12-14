@@ -24,7 +24,15 @@ Map prompt/data -> rollout/generation -> reward/filter/group assembly -> trainer
 
 ## Findings and evidence
 
-For each suspected issue, inspect the full consumer and a valid configuration variant, then try to falsify it. Report source path/commit, concrete configured scenario, consequence and minimum repair. Separate confirmed defects from assumptions, unverified claims and uncovered material. Use the caller's existing reviewer result contract; the response artifact must state coverage, findings with concrete triggering evidence, and missing evidence. Return `request-changes` whenever verified blocking defects (P0/P1) or missing required verification evidence exist (missing required evidence always blocks approval). When all required verification evidence is present and no blocking defect exists, approve with non-blocking notes for P2/polish items or unexecuted dynamic hypotheses, and return an explicit `CLEAN` / no-finding `approve` when the finding set is empty. The result does not itself publish a review, grant execution, approve a platform MR or adopt an optimization.
+For each suspected issue, inspect the full consumer and a valid configuration variant, then try to falsify it. Report source path/commit, concrete configured scenario, consequence and minimum repair. Separate confirmed defects from assumptions, unverified claims and uncovered material. Use the caller's existing reviewer result contract; the response artifact must state coverage, findings with concrete triggering evidence, and missing evidence.
+
+Read `inputs.extra.review_scope` from the projected review contract. The separate `scope` field lists files.
+
+- In `static-only` (default), record absent runtime, GPU or CI logs under `limitations`. Their absence alone does not block approval.
+- In `verified-ci`, return `request-changes` whenever a required verification or CI receipt is missing or unverified.
+- In either mode, an unsubstantiated green claim blocks approval. Require successful check output for the exact candidate before accepting a claim that tests or CI passed.
+
+Return `request-changes` for verified blocking defects (P0/P1). If no blockers remain, approve with non-blocking notes for P2/polish items or unexecuted dynamic hypotheses, and return an explicit `CLEAN` / no-finding `approve` when the finding set is empty. The result does not itself publish a review, grant execution, approve a platform MR or adopt an optimization.
 
 ## Method sources
 

@@ -281,6 +281,15 @@ CLI 使用以下 `ergora.autopilot.handoff` API。
 
 ## 路由与恢复审查叶节点
 
+`engineering-review` 的 `inputs.extra.review_scope` 与文件列表 `inputs.extra.scope` 分开设置。准入时冻结审查模式，每个审查叶节点都能在任务中看到该模式。
+
+- 仅含审查者的工作流默认使用 `static-only`。缺失的运行时、GPU 或 CI 日志记入 `limitations`，仅缺少日志不会阻止通过。声称检查已通过却没有证据，仍须要求修改。
+- 使用 `verified-ci` 时，任何必需的验证或 CI 回执缺失或无法核实，审查者都须要求修改。
+
+设置 `budget.max_concurrency: 2` 后，预设先派发 `architecture` 与 `correctness`，让两个默认提供方都能预热缓存，再派发 `code-quality` 与 `test-quality`。四项审查均为必需且相互独立。
+
+每个审查者在 `artifacts.response` 字符串中返回含 `findings`、`evidence` 和 `limitations` 的 JSON 对象。命令行的可读输出仅合并文件、行号、严重程度、摘要和修复建议完全相同的问题，列出所有报告该问题的叶路径和运行 ID，并对格式错误的问题给出警告。每份原始裁决和摘要均独立保留。
+
 在 `routing.node_overrides` 中按编译后的叶路径设置覆盖项。例如 `root/review: {backend: codex, model: YOUR_MODEL_ID}` 指定该叶的后端与模型。路径取自展开后的工作流，所选后端须支持该模型。
 
 对于运行类型为 `review-leaves` 的预设，默认运行时限为 3,600 秒，空闲超时为 1,200 秒，轮数上限为一轮。使用 `ergora workflow autopilot start CONFIG --review-packet DIR`，其中目录须包含 `packet.json`。它是 `ergora run review prepare` 的输出目录，或 `ergora run review collect` 输出下的 `material/` 子目录。自动驾驶核验材料包摘要，并按上述证据容量限制冻结需求、证据与差异。系统还冻结每个选定的未改动上下文文件的正文，并在索引中记录路径、修订、SHA-256 和附件名。要冻结材料包 head 对应的本地 Git 提交，请在 `CONFIG --review-packet DIR` 之后附加 `--repo-view`。若放在 `CONFIG` 之前，请用 `--repo-view=packet-head` 显式指定选项值。配置文件可用 `inputs: {repo_view: {commit: packet-head}}` 请求相同视图。也可用 `--repo-view COMMIT` 直接指定本地提交的完整 OID。在 PR 审查中，只要已提交的普通文件树在仓库视图上限内（至多 4,096 个文件、128 MiB，不含符号链接与子模块），请保持省略 `inputs.repo_view.paths`；若超出上限，请在该上限内将 `paths` 设得足够宽以涵盖相关的源码、配置和脚本目录，不要仅将 `repo_view` 限缩到差异相邻目录，以便只读审查者通过 `grep` 检索跨目录同类实现与协议字面量。

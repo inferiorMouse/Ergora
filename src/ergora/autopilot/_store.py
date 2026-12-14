@@ -365,7 +365,7 @@ class AdmissionSections:
 
     workspace_requested: bool
     diagnostics: list[dict[str, Any]] = field(default_factory=list)
-    coverage: dict[str, Any] | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
     flow_map_requirements: list[dict[str, Any]] | None = None
     evidence_trust: dict[str, Any] | None = None
     prompt_budgets: dict[str, dict[str, int]] | None = None
@@ -2451,13 +2451,14 @@ def admission_report(
         context["review_packet"] = dict(initial_context["review_packet"])
         diagnostics.extend(context["review_packet"].get("diagnostics", ()))
     report: dict[str, Any] = {
+        **sections.metadata,
         "mode": mode,
         "context": context,
         "routes": routes,
         "diagnostics": diagnostics,
     }
-    if sections.coverage is not None:
-        report["coverage"] = sections.coverage
+    if "review_scope" in initial_context["extra"]:
+        report["review_scope"] = initial_context["extra"]["review_scope"]
     if sections.flow_map_requirements is not None:
         report["flow_map_requirements"] = sections.flow_map_requirements
     if sections.evidence_trust is not None:

@@ -281,6 +281,15 @@ The CLI uses the `ergora.autopilot.handoff` APIs below.
 
 ## Route and recover review leaves
 
+For `engineering-review`, set `inputs.extra.review_scope` independently of the file list in `inputs.extra.scope`. Admission freezes the mode and each reviewer sees it in the task.
+
+- `static-only` is the default for reviewer-only workflows. Reviewers record missing runtime, GPU or CI logs in `limitations`. Missing logs alone do not block approval. An unsupported claim that checks passed still blocks approval.
+- `verified-ci` requires reviewers to request changes if any required verification or CI receipt is missing or unverified.
+
+With `budget.max_concurrency: 2`, the preset dispatches `architecture` and `correctness` first so both default providers can warm their caches, followed by `code-quality` and `test-quality`. All four reviewers are required and independent.
+
+Each reviewer returns a JSON object in the `artifacts.response` string with `findings`, `evidence` and `limitations`. The human CLI groups findings only when file, line, severity, summary and fix match exactly. It lists the reporting leaves and run IDs and warns about malformed findings. Each original decision and summary remains separate.
+
 Set `routing.node_overrides` by compiled leaf path. An entry such as `root/review: {backend: codex, model: YOUR_MODEL_ID}` selects that leaf’s backend and model. Use a path from the expanded workflow and a model supported by the selected backend.
 
 For a preset with runtime `review-leaves`, defaults are 3,600 seconds for the run, 1,200 seconds of inactivity and one round. Use `ergora workflow autopilot start CONFIG --review-packet DIR` with the directory containing `packet.json`. This is the output of `ergora run review prepare`, or the `material/` subdirectory from `ergora run review collect`. Autopilot verifies the packet digest and freezes the requirements, evidence and diff using the evidence limits above. It also freezes the text of each selected unchanged context blob. The packet index records its path, revision, SHA-256 and attachment name. To freeze the packet head’s local Git commit, append `--repo-view` after `CONFIG --review-packet DIR`. Before `CONFIG`, use `--repo-view=packet-head` so the option has an explicit value. A profile can request the same view with `inputs: {repo_view: {commit: packet-head}}`. An explicit `--repo-view COMMIT` accepts a full local commit OID independently of a packet. For PR reviews, keep `inputs.repo_view.paths` omitted when the committed ordinary-file tree fits the repository-view bounds (at most 4,096 files and 128 MiB, excluding symlinks and submodules), or set `paths` broad enough within those bounds to include all relevant source, configuration, and script trees rather than only diff-adjacent directories, so read-only reviewers can `grep` for cross-directory peers and protocol literals.

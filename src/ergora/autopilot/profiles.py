@@ -903,6 +903,23 @@ def _normalize_repo_view(view) -> dict:
     return result
 
 
+def normalize_extra(extra: Any, *, reviewer_only: bool = False) -> dict[str, Any]:
+    """Validate structured inputs, including any default added after workflow resolution."""
+    if not isinstance(extra, dict):
+        raise ValueError("inputs.extra must be a mapping")
+    if reviewer_only and "review_scope" not in extra:
+        extra = {**extra, "review_scope": "static-only"}
+    if "review_scope" in extra and extra["review_scope"] not in ("static-only", "verified-ci"):
+        raise ValueError("inputs.extra.review_scope must be 'static-only' or 'verified-ci'")
+    try:
+        encoded_extra = canonical_json_bytes(extra)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"inputs.extra must contain finite JSON values: {error}") from error
+    if len(encoded_extra) > MAX_EXTRA_BYTES:
+        raise ValueError(f"inputs.extra exceeds serialized limit of {MAX_EXTRA_BYTES} bytes")
+    return extra
+
+
 def _normalize_inputs(raw: Any) -> dict[str, Any]:
     if raw is None:
         return {"task_text": None, "task_file": None, "context_files": [], "extra": {}}
@@ -915,20 +932,11 @@ def _normalize_inputs(raw: Any) -> dict[str, Any]:
     context_files = _normalize_context_files(raw.get("context_files", []))
     source_excerpts = _normalize_source_excerpts(raw.get("source_excerpts"), len(context_files))
     carryover_blockers = _normalize_carryover_blockers(raw.get("carryover_blockers"))
-    extra_raw = raw.get("extra", {})
-    if not isinstance(extra_raw, dict):
-        raise ValueError("inputs.extra must be a mapping")
-    try:
-        encoded_extra = canonical_json_bytes(extra_raw)
-    except (TypeError, ValueError) as error:
-        raise ValueError(f"inputs.extra must contain finite JSON values: {error}") from error
-    if len(encoded_extra) > MAX_EXTRA_BYTES:
-        raise ValueError(f"inputs.extra exceeds serialized limit of {MAX_EXTRA_BYTES} bytes")
     result: dict[str, Any] = {
         "task_text": _optional_str(raw.get("task_text"), "inputs.task_text", max_len=65_536, allow_newlines=True),
         "task_file": task_file,
         "context_files": context_files,
-        "extra": extra_raw,
+        "extra": normalize_extra(raw.get("extra", {})),
     }
     if "repo_view" in raw:
         result["repo_view"] = _normalize_repo_view(raw["repo_view"])

@@ -326,6 +326,8 @@ def format_admission_lines(
             admission.get("diagnostics"), sub=sub, max_diagnostics=cfg.max_diagnostics
         ),
     ]
+    if review_scope := _clean_inline(admission.get("review_scope")):
+        body.append(f"{sub}Review scope: {review_scope}")
     if not body:
         return []
     return [f"{indent}Admission:", *body]
@@ -392,13 +394,26 @@ _SEVERITY_RANK = {
 
 
 def group_review_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Group structured leaf findings by file and sort by severity without lossy cross-leaf merging."""
+    """Merge only complete, verbatim matches. Keep the first report and all reporting sources."""
     grouped: dict[str, list[dict[str, Any]]] = {}
+    exact: dict[tuple, dict[str, Any]] = {}
     for item in findings:
         if not isinstance(item, dict):
             continue
-        file_key = _clean_inline(item.get("file")) or "(general)"
-        grouped.setdefault(file_key, []).append(dict(item))
+        key = None
+        if _valid_finding(item):
+            key = (item["file"], item["line"], item["severity"], item["summary"], item["fix"])
+        entry = exact.get(key) if key is not None else None
+        if entry is None:
+            entry = {**item, "axes": [], "leaves": [], "agent_run_ids": []}
+            if key is not None:
+                exact[key] = entry
+            file_key = _clean_inline(item.get("file")) or "(general)"
+            grouped.setdefault(file_key, []).append(entry)
+        for field, sources in (("axis", "axes"), ("leaf", "leaves"), ("agent_run_id", "agent_run_ids")):
+            value = item.get(field)
+            if isinstance(value, str) and value and value not in entry[sources]:
+                entry[sources].append(value)
     ordered: list[dict[str, Any]] = []
     for file_key in sorted(grouped, key=lambda key: (key == "(general)", key)):
         items = sorted(
@@ -428,21 +443,33 @@ def _valid_finding(row: Any) -> bool:
     return bool(row["summary"].strip())
 
 
-def _review_findings(response: str) -> list[dict]:
+def _review_findings(response: str, *, axis: str | None) -> tuple[list[dict], bool]:
+    """Return usable findings and a diagnostic flag, keeping valid siblings of malformed rows."""
     if not response.lstrip().startswith("{"):
-        return []
+        return [], axis is not None
     try:
         document = parse_json(response, "Review response", finite=True, bounded=True)
     except (ValueError, RecursionError):
-        return []
-    rows = document.get("findings") if isinstance(document, dict) else None
+        return [], True
+    rows = document.get("findings")
     if not isinstance(rows, list):
-        return []
-    return [row for row in rows if _valid_finding(row)]
+        return [], axis is not None or "findings" in document
+    valid = [row for row in rows if _valid_finding(row)]
+    malformed = len(valid) != len(rows)
+    if axis is not None:
+        for row in valid:
+            if (row.get("axis") != axis or not re.fullmatch(r"P[0-9]+", row["severity"])
+                    or not row["file"].strip() or not row["fix"].strip()):
+                malformed = True
+            # Attribute even a partially malformed report to the actual dispatch path.
+            row["axis"] = axis
+    return valid, malformed
 
 
 def _review_response(run: dict, node: dict, state: State | None) -> str:
-    excerpt = node.get("response_excerpt") or ""
+    excerpt = node.get("response_excerpt")
+    if not isinstance(excerpt, str):
+        return ""
     if state is None or not excerpt.startswith("{") or "\n[Response excerpt. Original length " not in excerpt:
         return excerpt
     from ergora.agents import runs
@@ -459,20 +486,30 @@ def _review_response(run: dict, node: dict, state: State | None) -> str:
 
 
 def _format_review_findings(run: dict, state: State | None) -> list[str]:
+    workflow = run.get("workflow")
+    orthogonal = isinstance(workflow, dict) and (
+        workflow.get("preset") == "engineering-review" or workflow.get("id") == "ergora-orthogonal-review"
+    )
     findings = []
+    lines = []
     for leaf in run.get("leaves") or ():
         if not isinstance(leaf, dict):
             continue
         node = (run.get("node_states") or {}).get(leaf.get("path"), {})
         if leaf.get("role") == "reviewer" and node.get("status") == "completed":
-            findings.extend({**row, "leaf": leaf["path"], "agent_run_id": node.get("last_run_id")}
-                            for row in _review_findings(_review_response(run, node, state)))
-    lines = []
+            path, run_id = leaf["path"], node.get("last_run_id")
+            axis = path.rsplit("/", 1)[-1] if orthogonal else None
+            rows, malformed = _review_findings(_review_response(run, node, state), axis=axis)
+            if malformed:
+                lines.append(f"  Warning: malformed JSON findings from {_clean_inline(path)} ({_clean_inline(run_id)})")
+            findings.extend({**row, "leaf": path, "agent_run_id": run_id} for row in rows)
     for group in group_review_findings(findings):
         lines.append(f"  {group['file']}")
         for row in group["findings"]:
             severity, summary, fix = (_clean_inline(row[key]) for key in ("severity", "summary", "fix"))
-            lines.append(f"    {severity} line {row['line']} ({_clean_inline(row['leaf'])}): {summary} | Fix: {fix}")
+            leaves = ", ".join(map(_clean_inline, row["leaves"]))
+            attempts = ", ".join(map(_clean_inline, row["agent_run_ids"]))
+            lines.append(f"    {severity} line {row['line']} ({leaves} | {attempts}): {summary} | Fix: {fix}")
     return ["Review findings:", *lines] if lines else []
 
 

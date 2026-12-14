@@ -25,7 +25,15 @@ Trace one batch from dataset/packing and labels through forward, loss, accumulat
 
 Try to disprove each suspected defect using the full caller and a valid configuration variant. Report confirmed defects with exact source path/commit, reachable configured input, consequence and smallest useful fix. Separate assumptions and missing evidence. Preserve test limitations, minority concerns and failed checks. A source-only review can assess a code path; claims about distributed correctness, convergence or speed remain tied to independent runtime evidence.
 
-Use the caller's existing reviewer result contract. In its response artifact, state coverage and missing material, confirmed findings with concrete triggering evidence, and the evidence required for unresolved claims. Return `request-changes` whenever verified blocking defects (P0/P1) or missing required verification evidence exist (missing required evidence always blocks approval). When all required verification evidence is present and no blocking defect exists, approve with non-blocking notes for P2/polish items or unexecuted dynamic hypotheses, and return an explicit `CLEAN` / no-finding `approve` when the finding set is empty. An agent decision is advisory outside the original formal stage and does not grant platform approval, execution or adoption.
+Use the caller's existing reviewer result contract. In its response artifact, state coverage and missing material, confirmed findings with concrete triggering evidence, and the evidence required for unresolved claims.
+
+Read `inputs.extra.review_scope` from the projected review contract. The separate `scope` field lists files.
+
+- In `static-only` (default), record absent runtime, GPU or CI logs under `limitations`. Their absence alone does not block approval.
+- In `verified-ci`, return `request-changes` whenever a required verification or CI receipt is missing or unverified.
+- In either mode, an unsubstantiated green claim blocks approval. Require successful check output for the exact candidate before accepting a claim that tests or CI passed.
+
+Return `request-changes` for verified blocking defects (P0/P1). If no blockers remain, approve with non-blocking notes for P2/polish items or unexecuted dynamic hypotheses, and return an explicit `CLEAN` / no-finding `approve` when the finding set is empty. An agent decision is advisory outside the original formal stage and does not grant platform approval, execution or adoption.
 
 ## Method sources
 

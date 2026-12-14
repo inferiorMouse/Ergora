@@ -1072,6 +1072,8 @@ def _prepare_start_admission(
     _admit_workspace_dir(state, config, check_git_root=(config.get("acceptance_command") is None))
     admission_meta = _initial_admission_meta(coverage_doc, previewed["root"], preset_map)
     stub_run = _admission_stub_run(config, effective_leaves, admission=admission_meta)
+    if _projections.is_reviewer_only_workflow(stub_run):
+        config["inputs"]["extra"] = profiles.normalize_extra(config["inputs"]["extra"], reviewer_only=True)
     _projections.validate_run_projections(stub_run)
     project_skills = _resolve_project_skills(state, stub_run)
     options = _round_options(previewed, config, effective_leaves, opts)
@@ -1122,14 +1124,12 @@ def _prepare_start_admission(
         _store.AdmissionSections(
             workspace_requested=workspace_requested,
             diagnostics=all_diagnostics,
-            coverage=coverage_doc,
+            metadata=admission_meta,
             flow_map_requirements=flow_map_reqs,
             evidence_trust=evidence_trust,
         ),
     )
     _bind_revision_target(admission, config, bundled, effective_leaves)
-    if "preset_leaf_projections" in admission_meta:
-        admission["preset_leaf_projections"] = dict(admission_meta["preset_leaf_projections"])
     admission["resolved_timeouts"] = bound.resolved_timeouts
     _attach_workspace_admission(state, config, initial_context, admission)
     repo_paths = _admit_repo_view_paths(

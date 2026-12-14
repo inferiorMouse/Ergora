@@ -1067,9 +1067,11 @@ def _levels(definition: dict) -> list[list[str]]:
         graph.prepare()
     except CycleError as error:
         raise ValueError(f"Workflow dependency cycle: {error.args[1]}") from error
+    # The level order is part of the frozen preview and feeds dispatch when slots are limited.
+    order = {name: index for index, name in enumerate(nodes)} if definition.get("ready_order") == "declared" else None
     levels = []
     while graph.is_active():
-        ready = sorted(graph.get_ready())
+        ready = sorted(graph.get_ready(), key=order.__getitem__ if order is not None else None)
         levels.append(ready)
         graph.done(*ready)
     return levels

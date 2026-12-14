@@ -26,7 +26,7 @@ _PRESETS_ROOT = workflows._PRESETS
 _SPECIALIST_PRESET = 'training-optimization'
 _PRESET_BUNDLE_DIGESTS = {
     _SPECIALIST_PRESET: '6d726c45183bba0526b90fd5fa9acf3d48311c3a3d7ff5de8806e729d001c82f',
-    'engineering-review': '9da287449cc236f89dd0b26f3ed99bc5add6ee32bd4573ae9dceeafb490a4c10',
+    'engineering-review': '0965dad86ab9d5eaac5d2e2616ae4b81e05a921aea4633821b5a71e2baaf00da',
     'training-flow-map': '4b369d476a1115f5b8907f49f397039e72537c434f250a3f2cfdf432e7e1ca67',
     'evidence-report': '1cf391dcfd0a22a56f1fadf9bcb924bb932c0952dc2d22272c6be3cb55ebf694',
     'optimization-report': 'a7a0c2dc172fbc74149ffc509a99da9f5090e0a3d2c37c8cb8bbd761f0b6424f',
@@ -443,8 +443,8 @@ def test_shared_skill_materializes_attachments_empty_directories_and_context(tmp
 
 
 @pytest.mark.parametrize(('name', 'expected_sha256'), [
-    ('ergora-pretraining-reviewer', 'b4d7438e52e3c7e97ba98681bb442b5cba04e57fb87a74462e087fe6fb2ab818'),
-    ('ergora-posttraining-reviewer', '59b03692516e395aab5c617df27b461c225b95ee9e5b5b83f69b615d8e1e0a4b'),
+    ('ergora-pretraining-reviewer', '8c32b9ec31a0044d0a6a83edf6029c7867486818fa9b849b90d47fb74ac57482'),
+    ('ergora-posttraining-reviewer', 'df3ef61c0082664045bf05e596ad09115d71ed6cabab2b545cca865655b14086'),
 ])
 def test_extracted_domain_review_skills_are_valid_and_preserve_the_original_method(name, expected_sha256):
     skill = _PRESETS_ROOT / 'skills' / name
@@ -801,15 +801,28 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
     installed = workflows.install_preset(state, 'engineering-review')
     assert workflows.install_preset(state, 'engineering-review') == installed
     assert installed['runtime'] == 'review-leaves' and installed['execution_authorized'] is False
-    assert installed['root']['id'] == 'ergora-orthogonal-review' and installed['root']['version'] == '1.0.12'
+    assert installed['root']['id'] == 'ergora-orthogonal-review' and installed['root']['version'] == '1.0.13'
 
     root = workflows.get(state, installed['root']['id'], installed['root']['version'])['definition']
     assert root['limits']['concurrency'] == 4
+    axes = ['architecture', 'correctness', 'code-quality', 'test-quality']
+    assert [node['id'] for node in root['nodes']] == [*axes, 'gather']
+    assert root['nodes'][-1] == {'id': 'gather', 'join': 'all', 'depends_on': axes}
     assert root['permissions'] == {'read': ['workspace', 'definitions'], 'write': [], 'shell': False, 'network': []}
+    # With no ordering policy, the same graph retains the default by-ID order.
+    control = shutil.copytree(_PRESETS_ROOT / 'workflows' / root['id'], tmp_path / 'control')
+    by_id = {**root, 'id': 'review-control'}
+    by_id.pop('ready_order')
+    (control / 'workflow.json').write_text(json.dumps(by_id), encoding='utf-8')
+    workflows.import_bundle(state, control)
+    control_manifest = _manifest(state, by_id, tmp_path / 'by-id')
+    control_graph = workflows.inspect_manifest(control_manifest, material=True)['composition']
+    assert [leaf['short_path'] for leaf in _scheduler.extract_leaves(control_graph)] == sorted(axes)
     manifest = _manifest(state, installed['root'], tmp_path / 'manifest')
     _remove_definition_libraries(state)
 
     graph = workflows.inspect_manifest(manifest, material=True)['composition']
+    assert [leaf['short_path'] for leaf in _scheduler.extract_leaves(graph)] == axes
     dag = ReviewDAG(graph, 'root')
     removed_silo_and_overfit = (
         'strictly inside its assigned axis',
@@ -873,6 +886,10 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
         prompt = workflows.inspect_input(Path(prepared['path']), material=True)['prompt']
         assert 'Attachment boundary:' in prompt and 'task-mcp' in prompt and 'frozen repository views' in prompt
         assert 'Reserve `decision="request-changes"` strictly for verified blocking defects' in prompt
+        assert 'pure JSON object' in prompt and 'no Markdown code fences' in prompt
+        assert 'as Markdown sections' not in prompt
+        assert all(f'"{key}"' in prompt for key in ('findings', 'axis', 'severity', 'file', 'line',
+                                                     'summary', 'fix', 'evidence', 'limitations'))
         assert 'blocks automatic acceptance' in prompt
         assert 'follow concrete blocking evidence across files or axes' in prompt
         for marker in markers:
@@ -1237,12 +1254,19 @@ def test_preset_skill_audit_contracts_and_rubric_clauses():
     assert 'Skip formatting or lint already enforced' not in code_quality
     assert 'in standalone code-quality review, retain the frozen-repository peer lookup' in code_quality
 
-    # Pretraining and posttraining reviewer Skills give missing required evidence precedence over approve.
+    # Missing logs and unsupported claims have different consequences in static review.
+    ortho = (_PRESETS_ROOT / 'workflows' / 'ergora-orthogonal-review' / 'instructions.md').read_text(encoding='utf-8')
+    review_guides = [ortho]
     for skill_name in ('ergora-pretraining-reviewer', 'ergora-posttraining-reviewer'):
         text = (_PRESETS_ROOT / 'skills' / skill_name / 'SKILL.md').read_text(encoding='utf-8')
-        assert 'missing required evidence always blocks approval' in text
+        review_guides.append(text)
+        assert 'missing required evidence always blocks approval' not in text
         assert 'approve with non-blocking notes' in text
         assert 'explicit `CLEAN` / no-finding `approve` when the finding set is empty' in text
+    for guide in review_guides:
+        assert 'review_scope' in guide and '`static-only` (default)' in guide
+        assert '`limitations`' in guide and 'unsubstantiated green claim' in guide
+        assert '`verified-ci`' in guide and 'missing or unverified' in guide and '`request-changes`' in guide
 
     # All 4 domain analyst Skills preserve statically provable source/config defects when runtime traces are absent.
     for agent_name in (
@@ -1279,7 +1303,6 @@ def test_preset_skill_audit_contracts_and_rubric_clauses():
     ):
         text = (_PRESETS_ROOT / rel).read_text(encoding='utf-8')
         assert 'SIGPIPE' in text and 'capture' in text and '/tmp/' not in text
-    ortho = (_PRESETS_ROOT / 'workflows' / 'ergora-orthogonal-review' / 'instructions.md').read_text(encoding='utf-8')
     assert 'explicit `CLEAN` / no-finding `approve`' in ortho
     assert 'Verify terminal state, exit/cleanup receipts' in ortho
     dev_rev = (_PRESETS_ROOT / 'agents' / 'ergora-dev-reviewer' / 'skills' / 'ergora-dev-reviewer' / 'SKILL.md').read_text(encoding='utf-8')
