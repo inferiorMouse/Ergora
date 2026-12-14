@@ -6,6 +6,8 @@
 
 ## 当前交付
 
+[Autopilot 分派与工作区证据](delivery/graph-execution.md#分派与工作区证据)现使用统一的有界 Git 执行器，并依据冻结记录与原始尝试核验交接。Linux 源码验证通过 4,357 项，跳过 21 项。
+
 [并发恢复](delivery/graph-execution.md#并发恢复)现可在多个写入方竞争时保留分离作业的执行进程身份、STOP 请求和已提交的叶节点结果。最终复测的八组 Linux 源码测试通过 686 项，跳过两项。
 
 [图执行协调](delivery/graph-execution.md#共享图执行协调器)统一了独立执行与 Autopilot 的依赖和恢复规则。自定义优化与基准工作流可以自行命名叶节点。Linux 源码测试通过 4,347 项，跳过 21 项。

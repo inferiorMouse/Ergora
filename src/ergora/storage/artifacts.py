@@ -209,12 +209,12 @@ def _table_hashes(handle: dict, directory: Path, first: int = 0, stop: int = 0, 
     return selected.getvalue()
 
 
-def _verify_one(handle: dict, root: Path, tables: Path, *, full: bool, copy_to: BinaryIO | None = None) -> None:
+def _verify_one(handle: dict, root: Path, tables: Path, *, full: bool, on_block: Callable[[bytes], object] | None = None) -> None:
     _table_hashes(handle, tables)
     with _artifact_file(root, handle).open(handle["size_bytes"]) as source:
         if full:
             table = hashlib.sha256()
-            if source.scan(table.update, copy_to) != handle["sha256"] or table.hexdigest() != handle["block_table_sha256"]:
+            if source.scan(table.update, on_block=on_block) != handle["sha256"] or table.hexdigest() != handle["block_table_sha256"]:
                 raise ValueError("Artifact content or block hashes changed")
 
 
@@ -311,16 +311,16 @@ class LocalReadOnlyArtifactStore:
         return handle
 
     def verify(self, handle: dict[str, Any], *, grant_root: Path, block_table_dir: Path,
-               verify_all_blocks: bool = False) -> None:
+               verify_all_blocks: bool = False, on_block: Callable[[bytes], object] | None = None) -> None:
         """Check nested handles and their tables. Full verification also streams their contents."""
-        for member in validated_handles(handle):
-            _verify_one(member, grant_root, block_table_dir, full=verify_all_blocks)
+        for index, member in enumerate(validated_handles(handle)):
+            _verify_one(member, grant_root, block_table_dir, full=verify_all_blocks, on_block=on_block if index == 0 else None)
 
     def copy_verified(self, handle: dict[str, Any], destination: BinaryIO, *, grant_root: Path,
                       block_table_dir: Path) -> None:
         """Copy authenticated bytes to private staging. Discard the copy on any failure."""
         members = validated_handles(handle)
-        _verify_one(members[0], grant_root, block_table_dir, full=True, copy_to=destination)
+        _verify_one(members[0], grant_root, block_table_dir, full=True, on_block=destination.write)
         for nested in members[1:]:
             _verify_one(nested, grant_root, block_table_dir, full=False)
 

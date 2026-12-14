@@ -12,15 +12,18 @@ from ergora.agents import mcp, runs
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.autopilot import (
     _agent_receipts,
+    _completion,
     _dispatch,
     _scheduler,
     _store,
-    _workspace,
     engine,
     handoff,
     profiles,
     slice_metrics,
 )
+from ergora.autopilot.workspace import capture as ws_capture
+from ergora.autopilot.workspace import identity as ws_identity
+from ergora.autopilot.workspace import seal as ws_seal
 from ergora.configuration import projects
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import State, owner_epoch
@@ -56,7 +59,7 @@ def config(repo: Path, **extra) -> dict:
 
 @pytest.mark.parametrize(("lines", "expected"), [(600, "ok"), (601, "advisory"), (1500, "advisory"), (1501, "warning")])
 def test_thresholds_and_deduplicated_git_reads(repo, lines, expected):
-    base = _workspace.git_head(repo)
+    base = ws_identity.git_head(repo)
     assert base is not None
     head = commit(repo, **{"new.py": b"pass\n" * lines})
     calls = []
@@ -74,7 +77,7 @@ def test_thresholds_and_deduplicated_git_reads(repo, lines, expected):
 
 
 def test_scopes_deletions_reverts_and_custom_thresholds(repo):
-    review = _workspace.git_head(repo)
+    review = ws_identity.git_head(repo)
     baseline = commit(repo, **{"new.py": b"pass\n" * 3000})
     (repo / "new.py").unlink()
     start = commit(repo, **{"test_model.py": b"pass\n" * 4})
@@ -96,7 +99,7 @@ def test_scopes_deletions_reverts_and_custom_thresholds(repo):
 @pytest.mark.parametrize("name", ["other file.py", pytest.param("other\tfile.py", marks=pytest.mark.skipif(
     sys.platform == "win32", reason="Tabs are not portable filenames"))])
 def test_binary_rename_generated_and_noop(repo, name):
-    base = _workspace.git_head(repo)
+    base = ws_identity.git_head(repo)
     (repo / "model.py").rename(repo / name)
     head = commit(repo, **{"bin": b"\0bytes", "x.generated.py": b"pass\n", "file.md": b"# Title\n"})
     metrics = slice_metrics.change_metrics(lambda args: (True, git(repo, *args), ""), start=head, baseline=base, head=head)
@@ -160,15 +163,15 @@ def test_approved_candidate_requires_audited_budget_waiver(tmp_path, repo):
     reason = "Single atomic change"
     accepted = engine.decide_run(state, run_id, "approve", engine.DecisionOptions(leaf_runner=runner, slice_budget_waiver=reason))
     assert accepted["status"] == "completed" and accepted["decision_history"][-1]["slice_budget_waiver"] == reason
-    assert _store._has_human_final_approval(accepted, require_waiver=True)
+    assert _completion._has_human_final_approval(accepted, require_waiver=True)
     accepted["decision_history"][-1].pop("slice_budget_waiver")
-    assert not _store._has_human_final_approval(accepted, require_waiver=True)
+    assert not _completion._has_human_final_approval(accepted, require_waiver=True)
     accepted["node_states"]["root/develop"]["workspace_receipt"]["change_metrics"]["round"]["files"] = 0
     with pytest.raises(ValueError, match="sealed capture differs"):
-        _store.verify_completed_acceptance_command(_store.run_dir(state, run_id), accepted)
+        _completion.verify_completed_acceptance_command(_store.run_dir(state, run_id), accepted)
     accepted["admission"]["slice_policy"]["caps"].clear()
     with pytest.raises(ValueError, match="frozen admission"):
-        _store.load_admitted_acceptance_command(_store.run_dir(state, run_id), accepted)
+        _completion.load_admitted_acceptance_command(_store.run_dir(state, run_id), accepted)
 
 
 def external_reads(intervals, *, delivered=True, digest="a" * 64):
@@ -229,7 +232,7 @@ def test_writer_interruption_seals_surviving_work(tmp_path, repo, committed, evi
     assert calls == ["root/develop"] and run["status"] == "failed" and not run["in_flight_leaves"]
     node = run["node_states"]["root/develop"]
     assert node["output_sha256"] is None and node["status"] == "failed"
-    receipt, artifact = _workspace.load_verified_round_capture(
+    receipt, artifact = ws_seal.load_verified_round_capture(
         _store.run_dir(state, run["run_id"]), instance="root/develop", agent_run_id=node["last_run_id"],
     )
     assert receipt == node["workspace_receipt"] and artifact == node["workspace_artifact"]
@@ -304,7 +307,7 @@ def test_restart_captures_orphaned_writer_after_verified_exit(tmp_path, repo, cl
         assert result["status"] == "needs_reconciliation" and result["reconciliation"]
         node = result["node_states"]["root/develop"]
         assert node["attempts"] == 1 and node["last_run_id"] == aid and not node.get("workspace_receipt")
-        assert _workspace.git_head(repo) == head and not list((directory / "artifacts/workspace").glob("ws-*.md"))
+        assert ws_identity.git_head(repo) == head and not list((directory / "artifacts/workspace").glob("ws-*.md"))
         assert not result["node_states"]["root/review"]["attempts"]
         return
     assert result["status"] == "failed" and result["reconciliation"] is None
@@ -357,10 +360,10 @@ def test_edited_rename_counts_against_target_budget(repo, tmp_path):
     names = git(repo, "diff", "-M", "--name-status", base, head)
     assert b"R099" in names and b"R100" in names
     policy = slice_metrics.development_policy({"hard_constraints": {"slice": {"round": {"prod_changed": 2}}}})
-    request = _workspace.CaptureRequest(instance="root/author-and-pack", agent_run_id="a" * 32, round_num=1,
+    request = ws_identity.CaptureRequest(instance="root/author-and-pack", agent_run_id="a" * 32, round_num=1,
         baseline_head=base, round_start_head=base, evidence_drop_dir=None, slice_policy=policy,
-        expected_identity=_workspace.workspace_identity(repo))
-    receipt, _ = _workspace.capture_round_evidence(tmp_path / "run", repo, request)
+        expected_identity=ws_identity.workspace_identity(repo))
+    receipt, _ = ws_capture.capture_round_evidence(tmp_path / "run", repo, request)
     result = receipt["change_metrics"]
     row = result["round"]
     assert row["prod_changed"] == row["prod_added"] == 3 and row["files"] == 2

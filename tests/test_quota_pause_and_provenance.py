@@ -25,11 +25,16 @@ from ergora.agents.backend_adapters.quota import (
     classify_provider_quota_failure,
 )
 from ergora.autopilot import (
+    _acceptance,
     _agent_receipts,
     _checkpoints,
-    _dispatch,
+    _decisions,
+    _pauses,
+    _preverify,
     _provenance,
+    _routing,
     _store,
+    _tasks,
     engine,
     handoff,
     observer_input,
@@ -961,7 +966,7 @@ class TestNativeQuotaProvenanceAndTamperResistance:
         with pytest.raises(ValueError, match="without an authorized operator fallback decision"):
             handoff.export_execution_handoff(state, completed["run_id"], kind="development-work")
         _, tampered_run = _store.load_run_state(state, completed["run_id"])
-        report = _checkpoints.build_acceptance_report(ExecContext(state, run_dir), tampered_run, tampered_run["leaves"])
+        report = _acceptance.build_acceptance_report(ExecContext(state, run_dir), tampered_run, tampered_run["leaves"])
         review_row = next(r for r in report["leaf_results"] if r["node"] == "root/review")
         assert review_row["status"] == "unverified"
         assert "without an authorized operator fallback decision" in review_row["summary"]
@@ -1010,7 +1015,7 @@ class TestNativeQuotaProvenanceAndTamperResistance:
                 tampered,
                 next(leaf for leaf in tampered["leaves"] if leaf["path"] == "root/review"),
             )
-        report = _checkpoints.build_acceptance_report(ExecContext(state, run_dir), tampered, tampered["leaves"])
+        report = _acceptance.build_acceptance_report(ExecContext(state, run_dir), tampered, tampered["leaves"])
         review_row = next(r for r in report["leaf_results"] if r["node"] == "root/review")
         assert review_row["status"] == "unverified"
 
@@ -1480,7 +1485,7 @@ class TestAdversarialReviewRegressions:
             _provenance.build_leaf_provenance_entry(
                 run_dir, awaiting, "root/review", ("codex", "gpt-5.4"), target_round=1,
             )
-        report = _checkpoints.build_acceptance_report(ExecContext(state, run_dir), awaiting, awaiting["leaves"])
+        report = _acceptance.build_acceptance_report(ExecContext(state, run_dir), awaiting, awaiting["leaves"])
         review_row = next(item for item in report["leaf_results"] if item["node"] == "root/review")
         assert review_row["status"] == "unverified"
         assert report["all_reviews_approved"] is False
@@ -1800,7 +1805,7 @@ class TestAdversarialReviewRegressions:
         review_run_id = done["node_states"]["root/review"]["last_run_id"]
         ctx = ExecContext(state, run_dir)
 
-        gen_before = _checkpoints._native_agent_row_generation(ctx, "p2-gen", review_run_id)
+        gen_before = _preverify._native_agent_row_generation(ctx, "p2-gen", review_run_id)
         assert gen_before is not None
         assert "binding" in gen_before
         assert "telemetry_sha256" in gen_before
@@ -1814,14 +1819,14 @@ class TestAdversarialReviewRegressions:
             mutated = {**orig, "telemetry_sha256": "0" * 64}
             db.execute("UPDATE agent_runs SET document=? WHERE id=?", (json.dumps(mutated), review_run_id))
             db.commit()
-        gen_after_tel = _checkpoints._native_agent_row_generation(ctx, "p2-gen", review_run_id)
+        gen_after_tel = _preverify._native_agent_row_generation(ctx, "p2-gen", review_run_id)
         assert gen_after_tel != gen_before
 
         with state.connect() as db:
             mutated_binding = {**orig, "binding": {"tool": "claude-code", "model": "claude-sonnet-4-6"}}
             db.execute("UPDATE agent_runs SET document=? WHERE id=?", (json.dumps(mutated_binding), review_run_id))
             db.commit()
-        gen_after_bind = _checkpoints._native_agent_row_generation(ctx, "p2-gen", review_run_id)
+        gen_after_bind = _preverify._native_agent_row_generation(ctx, "p2-gen", review_run_id)
         assert gen_after_bind != gen_before
 
     def test_r2_p1_1_forged_fallback_in_state_without_events_jsonl_fails_closed(
@@ -1868,7 +1873,7 @@ class TestAdversarialReviewRegressions:
             match="absent from or contradicts the event log",
         ):
             _agent_receipts.verify_agent_leaf(state, awaiting, review_leaf)
-        report = _checkpoints.build_acceptance_report(ExecContext(state, run_dir), awaiting, awaiting["leaves"])
+        report = _acceptance.build_acceptance_report(ExecContext(state, run_dir), awaiting, awaiting["leaves"])
         review_row = next(item for item in report["leaf_results"] if item["node"] == "root/review")
         assert review_row["status"] == "unverified"
         assert "the event log" in review_row["summary"]
@@ -2199,34 +2204,34 @@ class TestAdversarialReviewRegressions:
         review_leaf = next(leaf for leaf in done["leaves"] if leaf["path"] == "root/review")
         ctx = ExecContext(state, run_dir)
 
-        base_key = _checkpoints._leaf_receipt_state_key(ctx, done, review_leaf)
+        base_key = _preverify._leaf_receipt_state_key(ctx, done, review_leaf)
         assert base_key is not None
 
         # Mutating stage-timing.json changes key.
         stage_path = state.root / "runs" / review_run_id / "stage-timing.json"
         orig_stage = stage_path.read_bytes()
         stage_path.write_bytes(orig_stage + b" ")
-        assert _checkpoints._leaf_receipt_state_key(ctx, done, review_leaf) != base_key
+        assert _preverify._leaf_receipt_state_key(ctx, done, review_leaf) != base_key
         stage_path.write_bytes(orig_stage)
 
         # Mutating stdout.txt changes key.
         stdout_path = state.root / "runs" / review_run_id / "stdout.txt"
         orig_stdout = stdout_path.read_bytes()
         stdout_path.write_bytes(orig_stdout + b"\n")
-        assert _checkpoints._leaf_receipt_state_key(ctx, done, review_leaf) != base_key
+        assert _preverify._leaf_receipt_state_key(ctx, done, review_leaf) != base_key
         stdout_path.write_bytes(orig_stdout)
 
         # Mutating the event log changes key.
         orig_events = persistence.events(run_dir)
         _store._events.append_event(run_dir, "note", {})
-        assert _checkpoints._leaf_receipt_state_key(ctx, done, review_leaf) != base_key
+        assert _preverify._leaf_receipt_state_key(ctx, done, review_leaf) != base_key
         persistence.replace_events(run_dir, orig_events)
 
         # Mutating decision_history content with same length changes key.
         run_copy_a = {**done, "decision_history": [{"decision_id": "a"}]}
         run_copy_b = {**done, "decision_history": [{"decision_id": "b"}]}
-        assert _checkpoints._leaf_receipt_state_key(ctx, run_copy_a, review_leaf) != (
-            _checkpoints._leaf_receipt_state_key(ctx, run_copy_b, review_leaf)
+        assert _preverify._leaf_receipt_state_key(ctx, run_copy_a, review_leaf) != (
+            _preverify._leaf_receipt_state_key(ctx, run_copy_b, review_leaf)
         )
 
     def test_r2_p2_3_bool_round_rejected_in_fallback_matching(self, tmp_path: Path) -> None:
@@ -2391,7 +2396,7 @@ class TestAdversarialReviewRegressions:
             match="lacks a matching committed operator fallback decision",
         ):
             _agent_receipts.verify_agent_leaf(state, bad_plan_run, review_leaf)
-        report = _checkpoints.build_acceptance_report(
+        report = _acceptance.build_acceptance_report(
             ExecContext(state, run_dir), bad_plan_run, bad_plan_run["leaves"],
         )
         review_row = next(item for item in report["leaf_results"] if item["node"] == "root/review")
@@ -2668,7 +2673,7 @@ class TestEventLogAuthorityAndAuthSuppression:
             _provenance.verified_leaf_fallback_decision(rolled, "root/review", target_round=1, run_dir=run_dir)
         with pytest.raises(_agent_receipts.ReceiptVerificationError, match="superseded"):
             _agent_receipts.verify_agent_leaf(state, rolled, review_leaf)
-        report_rolled = _checkpoints.build_acceptance_report(ExecContext(state, run_dir), rolled, rolled["leaves"])
+        report_rolled = _acceptance.build_acceptance_report(ExecContext(state, run_dir), rolled, rolled["leaves"])
         assert next(r for r in report_rolled["leaf_results"] if r["node"] == "root/review")["status"] == "unverified"
         with pytest.raises(ValueError, match="superseded"):
             handoff.export_execution_handoff(state, completed["run_id"], kind="development-work")
@@ -2687,7 +2692,7 @@ class TestEventLogAuthorityAndAuthSuppression:
             _provenance.verified_leaf_fallback_decision(erased, "root/review", target_round=1, run_dir=run_dir)
         with pytest.raises(_agent_receipts.ReceiptVerificationError, match="absent from Autopilot run state"):
             _agent_receipts.verify_agent_leaf(state, erased, review_leaf)
-        report_erased = _checkpoints.build_acceptance_report(ExecContext(state, run_dir), erased, erased["leaves"])
+        report_erased = _acceptance.build_acceptance_report(ExecContext(state, run_dir), erased, erased["leaves"])
         assert next(r for r in report_erased["leaf_results"] if r["node"] == "root/review")["status"] == "unverified"
         with pytest.raises(ValueError, match="absent from Autopilot run state"):
             handoff.export_execution_handoff(state, completed["run_id"], kind="development-work")
@@ -2785,13 +2790,13 @@ class TestEventLogAuthorityAndAuthSuppression:
         persistence.replace_events(run_dir, [ev for ev in persistence.events(run_dir) if ev.get("decision_id") != dec_id])
         review_leaf = next(leaf for leaf in done["leaves"] if leaf["path"] == "root/review")
         with pytest.raises(ValueError, match="absent from or contradicts the event log"):
-            _checkpoints._quota_pause_fields(
+            _pauses._quota_pause_fields(
                 ExecContext(state, run_dir), done, review_leaf, done["node_states"]["root/review"],
             )
         with pytest.raises(ValueError, match="absent from or contradicts the event log"):
-            _dispatch._effective_leaf_tool(done, "root/review", run_dir=run_dir)
+            _routing._effective_leaf_tool(done, "root/review", run_dir=run_dir)
         with pytest.raises(ValueError, match="absent from or contradicts the event log"):
-            _dispatch._fit_leaf_task(
+            _tasks._fit_leaf_task(
                 done, checked_manifest["composition"], review_leaf, ([], {}, None), run_dir=run_dir,
             )
 
@@ -2830,7 +2835,7 @@ class TestEventLogAuthorityAndAuthSuppression:
         persistence.replace_events(syn_run_dir, [ev for ev in persistence.events(syn_run_dir) if ev.get("decision_id") != syn_dec_id])
 
         syn_ctx = ExecContext(syn_state, syn_run_dir, leaf_runner=syn_runner)
-        syn_report = _checkpoints.build_acceptance_report(syn_ctx, syn_awaiting, syn_awaiting["leaves"])
+        syn_report = _acceptance.build_acceptance_report(syn_ctx, syn_awaiting, syn_awaiting["leaves"])
         syn_row = next(r for r in syn_report["leaf_results"] if r["node"] == "root/review")
         assert syn_row["status"] == "unverified"
         assert "Reviewer provenance verification failed" in syn_row["summary"]
@@ -2918,11 +2923,11 @@ class TestEventLogAuthorityAndAuthSuppression:
         run_dir = state.root / "autopilot" / "runs" / awaiting["run_id"]
         review_run_id = awaiting["node_states"]["root/review"]["last_run_id"]
         ctx = ExecContext(state, run_dir)
-        preverified = _checkpoints.preverify_round_workspace_evidence(ctx, awaiting, awaiting["leaves"])
+        preverified = _preverify.preverify_round_workspace_evidence(ctx, awaiting, awaiting["leaves"])
 
         # 1. Corrupting leaf_backend_overrides to non-dict invalidates cache and fails closed in build_acceptance_report!
         corrupt_run = {**awaiting, "leaf_backend_overrides": ["not-a-dict"]}
-        report_corrupt = _checkpoints.build_acceptance_report(
+        report_corrupt = _acceptance.build_acceptance_report(
             ctx, corrupt_run, corrupt_run["leaves"], preverified_captures=preverified,
         )
         plan_row = next(r for r in report_corrupt["leaf_results"] if r["node"] == "root/plan")
@@ -2937,8 +2942,8 @@ class TestEventLogAuthorityAndAuthSuppression:
         stage_path = state.root / "runs" / review_run_id / "stage-timing.json"
         orig_stage = stage_path.read_bytes()
         stage_path.write_text("{corrupt", encoding="utf-8")
-        with pytest.raises(_checkpoints.PreverifyStaleError, match="generation changed"):
-            _checkpoints.build_acceptance_report(
+        with pytest.raises(_preverify.PreverifyStaleError, match="generation changed"):
+            _acceptance.build_acceptance_report(
                 ctx, awaiting, awaiting["leaves"], preverified_captures=preverified,
             )
         stage_path.write_bytes(orig_stage)
@@ -2947,8 +2952,8 @@ class TestEventLogAuthorityAndAuthSuppression:
         orig_events = persistence.events(run_dir)
         persistence.replace_events(run_dir, [ev for ev in persistence.events(run_dir) if ev.get("decision_id") != dec_id])
 
-        with pytest.raises(_checkpoints.PreverifyStaleError, match="generation changed"):
-            _checkpoints.build_acceptance_report(
+        with pytest.raises(_preverify.PreverifyStaleError, match="generation changed"):
+            _acceptance.build_acceptance_report(
                 ctx, awaiting, awaiting["leaves"], preverified_captures=preverified,
             )
         persistence.replace_events(run_dir, orig_events)
@@ -2956,8 +2961,8 @@ class TestEventLogAuthorityAndAuthSuppression:
         # 4. Mutating decision_history in-place with same length triggers PreverifyStaleError (cache invalidated)!
         mutated_dec = [{**awaiting["decision_history"][0], "decision_id": "tampered-same-len"}]
         tampered_run = {**awaiting, "decision_history": mutated_dec}
-        with pytest.raises(_checkpoints.PreverifyStaleError, match="generation changed"):
-            _checkpoints.build_acceptance_report(
+        with pytest.raises(_preverify.PreverifyStaleError, match="generation changed"):
+            _acceptance.build_acceptance_report(
                 ctx, tampered_run, tampered_run["leaves"], preverified_captures=preverified,
             )
 
@@ -3380,7 +3385,7 @@ class TestEventLogAuthorityAndAuthSuppression:
             "pending_decision": {**owner_paused["pending_decision"], "options": ["abort"]},
         }
         review_leaf = next(leaf for leaf in owner_paused["leaves"] if leaf["path"] == "root/review")
-        _, owner_opts, _ = _checkpoints._quota_pause_fields(
+        _, owner_opts, _ = _pauses._quota_pause_fields(
             owner_ctx, owner_view, review_leaf, owner_paused["node_states"]["root/review"],
         )
         assert owner_opts == ["abort"]
@@ -3388,13 +3393,13 @@ class TestEventLogAuthorityAndAuthSuppression:
             "retry", DecisionOptions(note="Try retry on owner run"),
         )
         with pytest.raises(ValueError, match="not offered for this checkpoint"):
-            _checkpoints.apply_decision(owner_ctx, owner_view, retry_req)
+            _decisions.apply_decision(owner_ctx, owner_view, retry_req)
         forged_opts_view = {
             **owner_view,
             "pending_decision": {**owner_paused["pending_decision"], "options": ["retry", "abort"]},
         }
         with pytest.raises(ValueError, match="not offered for this checkpoint"):
-            _checkpoints.apply_decision(owner_ctx, forged_opts_view, retry_req)
+            _decisions.apply_decision(owner_ctx, forged_opts_view, retry_req)
 
     def test_multiline_traceback_boundary_stops_and_malformed_fallback_log_events(self, tmp_path: Path) -> None:
         # 1. Blank line terminates exception block (quota text after blank line must NOT match).

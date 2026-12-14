@@ -20,7 +20,29 @@ from fixtures.autopilot_support import record_native_failure, trial_review
 from ergora.agents import backends, mcp, runs
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.agents.backend_adapters.base import Invocation
-from ergora.autopilot import _agent_receipts, _scheduler, _store, _workspace, engine, profiles, supervisor
+from ergora.autopilot import (
+    _admission,
+    _agent_receipts,
+    _grants,
+    _outcomes,
+    _scheduler,
+    _store,
+    _tasks,
+    _tickets,
+    _views,
+    engine,
+    profiles,
+    supervisor,
+)
+from ergora.autopilot.workspace import capture as ws_capture
+from ergora.autopilot.workspace import drops as ws_drops
+from ergora.autopilot.workspace import evidence as ws_evidence
+from ergora.autopilot.workspace import helper as ws_helper
+from ergora.autopilot.workspace import identity as ws_identity
+from ergora.autopilot.workspace import recovery as ws_recovery
+from ergora.autopilot.workspace import report as ws_report
+from ergora.autopilot.workspace import repository as ws_repository
+from ergora.autopilot.workspace import seal as ws_seal
 from ergora.configuration import projects
 from ergora.definitions import agents as agent_definitions
 from ergora.definitions import workflows as workflow_definitions
@@ -190,10 +212,10 @@ def test_check_restricted_permissions_boundaries() -> None:
     for incomplete in (ro, write_only, shell_only, {"read": ["workspace"], "write": ["workspace/sub"], "shell": True, "network": []}):
         with pytest.raises(ValueError, match="full workspace write"):
             runs.check_restricted_permissions(incomplete, "workspace-task-mcp")
-    assert _workspace.is_workspace_leaf({"permissions": write_only}) is False
-    assert _workspace.is_workspace_leaf({"permissions": shell_only}) is False
-    assert _workspace.is_workspace_leaf({"permissions": {"read": ["workspace"], "write": ["workspace/sub"], "shell": True, "network": []}}) is False
-    assert _workspace.is_workspace_leaf({"permissions": ws}) is True
+    assert ws_identity.is_workspace_leaf({"permissions": write_only}) is False
+    assert ws_identity.is_workspace_leaf({"permissions": shell_only}) is False
+    assert ws_identity.is_workspace_leaf({"permissions": {"read": ["workspace"], "write": ["workspace/sub"], "shell": True, "network": []}}) is False
+    assert ws_identity.is_workspace_leaf({"permissions": ws}) is True
     adapter = backends.for_binding({"tool": "codex"})
     assert backends.scoped_mode("workspace-task-mcp", adapter=adapter, path="root/write",
                                 required=True, check_available=lambda: None) == ("workspace-task-mcp", None)
@@ -206,7 +228,7 @@ def _workspace_checkouts(tmp_path: Path) -> tuple[State, Path, Path, Path, str]:
     _register_project(state, repo)
     subprocess.run(["git", "clone", "-q", str(repo), str(clone)], check=True)
     subprocess.run(["git", "worktree", "add", "-q", "--detach", str(linked)], cwd=repo, check=True)
-    assert _workspace.git_head(clone) == head
+    assert ws_identity.git_head(clone) == head
     return state, repo, clone, linked, head
 
 
@@ -280,14 +302,14 @@ def test_automatic_baseline_view_admission_and_dispatch_recheck(tmp_path: Path) 
     run = engine.start_run(state, raw_config={**config, "workspace_dir": str(linked)}, options=options)
     directory = _store.run_dir(state, run["run_id"])
     leaf = next(item for item in run["leaves"] if item["path"] == "root/diagnose")
-    _, view = _store.leaf_read_grants(directory, run, leaf, verify=True)
+    _, view = _views.leaf_read_grants(directory, run, leaf, verify=True)
     assert view and view["repository"] == str(linked)
     source = tmp_path / "diagnose.input"
     workflow_definitions.prepare_input_from_manifest(directory / "manifest", leaf["path"], b"Diagnose", source, 65_536)
     # Keep the admitted directory inode and commit unchanged, replacing only the Git metadata.
     (linked / ".git").rename(tmp_path / "worktree-pointer")
     (clone / ".git").rename(linked / ".git")
-    assert _workspace.git_head(linked) == head
+    assert ws_identity.git_head(linked) == head
     with pytest.raises(ValueError, match="registered repository"):
         runs.run_input(state, "demo", source, mode="task-mcp", repo_view=view)
 
@@ -390,7 +412,7 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
                 "result": {"summary": f"committed round {round_num}", "artifacts": {"response": json.dumps({"advisory_observations": [f"round {round_num} done"]})}},
             }
         assert path == "root/review"
-        trial = trial_review(_workspace.git_head(repo), subprocess.check_output(
+        trial = trial_review(ws_identity.git_head(repo), subprocess.check_output(
             ["git", "rev-parse", "HEAD^"], cwd=repo, text=True,
         ).strip())
         # Downstream factual reviewer receives commit IDs without author commit subjects, plus the mid-run note.
@@ -451,7 +473,7 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
     # Verify host-captured sealed workspace artifact on disk and tamper fail-closed check.
     run_dir = _store.run_dir(state, run["run_id"])
     artifact = run["node_states"]["root/execute"]["workspace_artifact"]
-    grants = _store.verify_workspace_artifact_grants(run_dir, [artifact], verify=True)
+    grants = _grants.verify_workspace_artifact_grants(run_dir, [artifact], receipts={})
     assert artifact["uri"] in grants
     artifact_file = run_dir / "artifacts/workspace" / artifact["handle"]["locator"]
     text = artifact_file.read_text(encoding="utf-8")
@@ -459,7 +481,7 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
 
     tampered = {**artifact, "size": artifact["size"] + 1}
     with pytest.raises(ValueError, match="differs from its verified metadata|invalid or duplicated"):
-        _store.verify_workspace_artifact_grants(run_dir, [tampered], verify=True)
+        _grants.verify_workspace_artifact_grants(run_dir, [tampered], receipts={})
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity workspace-task-mcp requires Linux")
@@ -649,15 +671,15 @@ def test_workspace_dir_requires_git_root_and_profile_export_round_trip(tmp_path:
     non_git = tmp_path / "plain-dir"
     non_git.mkdir()
     with pytest.raises(ValueError, match="Git worktree root"):
-        _workspace.validate_workspace_dir(non_git, state_root=state.root)
+        ws_identity.validate_workspace_dir(non_git, state_root=state.root)
 
     repo = tmp_path / "repo"
     _init_git_repo(repo)
     subdir = repo / "nested"
     subdir.mkdir()
     with pytest.raises(ValueError, match="not a subdirectory"):
-        _workspace.validate_workspace_dir(subdir, state_root=state.root)
-    assert _workspace.validate_workspace_dir(repo, state_root=state.root) == repo.resolve()
+        ws_identity.validate_workspace_dir(subdir, state_root=state.root)
+    assert ws_identity.validate_workspace_dir(repo, state_root=state.root) == repo.resolve()
 
     # P2 #3: export_profile_yaml preserves workspace_dir and omitted default mode across export/import round trip.
     exported = profiles.export_profile_yaml({
@@ -683,11 +705,11 @@ def test_bounded_capture_reports_only_actual_losses(
     head = _init_git_repo(repo)
     directory.mkdir()
     run_id = "a" * 32
-    drop = _workspace.round_evidence_dir(directory, 1, run_id)
+    drop = ws_drops.round_evidence_dir(directory, 1, run_id)
     if fallback:
-        pin = _workspace.pinned_directory
-        monkeypatch.setattr(_workspace, "pinned_directory", lambda path: nullcontext(None) if path == drop else pin(path))
-    count = _workspace.MAX_EVIDENCE_FILES
+        pin = ws_drops.pinned_directory
+        monkeypatch.setattr(ws_drops, "pinned_directory", lambda path: nullcontext(None) if path == drop else pin(path))
+    count = ws_drops.MAX_EVIDENCE_FILES
     for index in range(count):
         (drop / f"{index:02d}.log").write_text("ok", encoding="utf-8")
     if case == "file-limit":
@@ -696,19 +718,19 @@ def test_bounded_capture_reports_only_actual_losses(
     elif case in {"exact", "walk-limit"}:
         (drop / "group").mkdir()
         (drop / "00.log").rename(drop / "group" / "00.log")
-        monkeypatch.setattr(_workspace, "_MAX_WALK_ENTRIES", count + int(case == "exact"))
+        monkeypatch.setattr(ws_drops, "_MAX_WALK_ENTRIES", count + int(case == "exact"))
     elif case == "read-failure":
         os.link(drop / "00.log", tmp_path / "hardlink")
     elif case == "clipped":
-        (repo / "model.py").write_bytes(b"x" * (_workspace.MAX_DIFF_BYTES + 1))
-        (drop / "00.log").write_bytes(b"y" * (_workspace.MAX_SINGLE_EVIDENCE_BYTES + 1))
-    receipt, artifact = _workspace.capture_round_evidence(
-        directory, repo, _workspace.CaptureRequest(
+        (repo / "model.py").write_bytes(b"x" * (ws_identity.MAX_DIFF_BYTES + 1))
+        (drop / "00.log").write_bytes(b"y" * (ws_drops.MAX_SINGLE_EVIDENCE_BYTES + 1))
+    receipt, artifact = ws_capture.capture_round_evidence(
+        directory, repo, ws_identity.CaptureRequest(
             round_num=1, instance="root/develop", agent_run_id=run_id, baseline_head=head,
             round_start_head=head, evidence_drop_dir=drop,
         ),
     )
-    assert _workspace.load_verified_round_capture(
+    assert ws_seal.load_verified_round_capture(
         directory, instance="root/develop", agent_run_id=run_id, expected_round=1,
     ) == (receipt, artifact)
     assert len(receipt["captured_evidence_files"]) == count - int(case in {"read-failure", "walk-limit"})
@@ -717,7 +739,7 @@ def test_bounded_capture_reports_only_actual_losses(
     assert receipt["diff_truncated"] is (case == "clipped")
     assert receipt["truncated_evidence_files"] == int(case == "clipped")
     markdown = (directory / "artifacts" / artifact["uri"]).read_text(encoding="utf-8")
-    summary = "\n".join(_workspace.render_workspace_receipt_lines(receipt))
+    summary = "\n".join(ws_capture.render_workspace_receipt_lines(receipt))
     for header in (markdown.split("## Workspace Receipt")[0], summary):
         assert "Bounded Workspace Diff and Evidence" in header
         assert ("Bounded capture" in header) == (case != "exact")
@@ -737,9 +759,9 @@ def test_workspace_lock_blocks_cross_run_overlap_and_capture_hardening(tmp_path:
 
     # P1 #3: Host-wide exclusive workspace lock rejects concurrent holder across processes even with different TMPDIR.
     with (
-        _workspace.workspace_lock(repo),
+        ws_identity.workspace_lock(repo),
         pytest.raises(BlockingIOError),
-        _workspace.workspace_lock(repo),
+        ws_identity.workspace_lock(repo),
     ):
         pass
     if os.name == "posix":
@@ -747,26 +769,26 @@ def test_workspace_lock_blocks_cross_run_overlap_and_capture_hardening(tmp_path:
         alt_tmp.mkdir()
         child_code = (
             "import sys; from pathlib import Path; "
-            "from ergora.autopilot import _workspace\n"
+            "from ergora.autopilot.workspace import identity\n"
             "try:\n"
-            "    with _workspace.workspace_lock(Path(sys.argv[1])):\n"
+            "    with identity.workspace_lock(Path(sys.argv[1])):\n"
             "        raise SystemExit(0)\n"
             "except BlockingIOError:\n"
             "    raise SystemExit(42)\n"
         )
-        with _workspace.workspace_lock(repo):
-            env = {**os.environ, "TMPDIR": str(alt_tmp), "PYTHONPATH": str(Path(_workspace.__file__).resolve().parents[2])}
+        with ws_identity.workspace_lock(repo):
+            env = {**os.environ, "TMPDIR": str(alt_tmp), "PYTHONPATH": str(Path(ws_identity.__file__).resolve().parents[3])}
             proc = subprocess.run([sys.executable, "-c", child_code, str(repo)], env=env, check=False)
             assert proc.returncode == 42
 
     # P1 #9: Attempt-exclusive drop dirs never collide; symlinks inside drop dir are ignored safely.
     run_dir = tmp_path / "run"
     run_dir.mkdir()
-    d1 = _workspace.round_evidence_dir(run_dir, 1, "a" * 32, exclusive=True)
-    d2 = _workspace.round_evidence_dir(run_dir, 1, "b" * 32, exclusive=True)
+    d1 = ws_drops.round_evidence_dir(run_dir, 1, "a" * 32, exclusive=True)
+    d2 = ws_drops.round_evidence_dir(run_dir, 1, "b" * 32, exclusive=True)
     assert d1 != d2
     with pytest.raises(FileExistsError):
-        _workspace.round_evidence_dir(run_dir, 1, "a" * 32, exclusive=True)
+        ws_drops.round_evidence_dir(run_dir, 1, "a" * 32, exclusive=True)
     secret = tmp_path / "secret.txt"
     secret.write_text("TOP_SECRET_VALUE\n", encoding="utf-8")
     (d1 / "good.log").write_text("metric=42.0\n", encoding="utf-8")
@@ -778,13 +800,13 @@ def test_workspace_lock_blocks_cross_run_overlap_and_capture_hardening(tmp_path:
     (repo / "stray_untracked.tmp").write_text("oops\n", encoding="utf-8")
 
     # P1 #8 & #10: Capture binds identity, observes STOP, and never renders failed git status as (clean).
-    ident = _workspace.workspace_identity(repo)
-    drop_ident = _workspace.workspace_identity(d1)
-    with pytest.raises(_workspace.CaptureStoppedError):
-        _workspace.capture_round_evidence(
+    ident = ws_identity.workspace_identity(repo)
+    drop_ident = ws_identity.workspace_identity(d1)
+    with pytest.raises(ws_identity.CaptureStoppedError):
+        ws_capture.capture_round_evidence(
             run_dir,
             repo,
-            _workspace.CaptureRequest(
+            ws_identity.CaptureRequest(
                 instance="root/execute",
                 agent_run_id="a" * 32,
                 round_num=1,
@@ -796,10 +818,10 @@ def test_workspace_lock_blocks_cross_run_overlap_and_capture_hardening(tmp_path:
                 stop_requested=lambda: True,
             ),
         )
-    receipt, artifact = _workspace.capture_round_evidence(
+    receipt, artifact = ws_capture.capture_round_evidence(
         run_dir,
         repo,
-        _workspace.CaptureRequest(
+        ws_identity.CaptureRequest(
             instance="root/execute",
             agent_run_id="a" * 32,
             round_num=1,
@@ -816,13 +838,13 @@ def test_workspace_lock_blocks_cross_run_overlap_and_capture_hardening(tmp_path:
     assert receipt["captured_evidence_files"][0]["included"] is True
     md_text = (run_dir / "artifacts/workspace" / artifact["handle"]["locator"]).read_text(encoding="utf-8")
     assert "TOP_SECRET_VALUE" not in md_text
-    loaded_receipt, loaded_artifact = _workspace.load_verified_round_capture(
+    loaded_receipt, loaded_artifact = ws_seal.load_verified_round_capture(
         run_dir, instance="root/execute", agent_run_id="a" * 32, expected_round=1,
         expected_workspace_dir=str(repo.resolve()), expected_start_head=head,
     )
     assert loaded_receipt == receipt and loaded_artifact == artifact
 
-    # P1 #4: Sidecar disagreement with embedded Markdown receipt must fail verification.
+    # P1 #4: Receipt disagreement with the original sealed report must fail verification.
     sidecar_path = run_dir / "artifacts/workspace" / f"ws-{'a' * 32}.receipt.json"
     tampered_sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
     tampered_sidecar["receipt"]["git_status_short"] = []
@@ -830,11 +852,11 @@ def test_workspace_lock_blocks_cross_run_overlap_and_capture_hardening(tmp_path:
     sidecar_path.write_text(json.dumps(tampered_sidecar), encoding="utf-8")
     sidecar_path.chmod(0o400)
     with pytest.raises(ValueError, match="disagrees with the sealed artifact receipt"):
-        _workspace.load_verified_round_capture(
+        ws_seal.load_verified_round_capture(
             run_dir, instance="root/execute", agent_run_id="a" * 32, expected_round=1,
         )
 
-    bad_lines = "\n".join(_workspace.render_workspace_receipt_lines({**receipt, "git_status_ok": False, "git_errors": ["boom"]}))
+    bad_lines = "\n".join(ws_capture.render_workspace_receipt_lines({**receipt, "git_status_ok": False, "git_errors": ["boom"]}))
     assert "(clean)" not in bad_lines
     assert "UNVERIFIED" in bad_lines
 
@@ -1018,9 +1040,9 @@ def test_reconcile_requires_capture_and_stop_terminates_lost_writer(
             "INSERT INTO agent_runs VALUES (?, ?, ?)",
             (missing_status_id, "demo", json.dumps({"id": missing_status_id, "project": "demo"})),
         )
-    ok, detail = _workspace.reconcile_stopped_writer(state, run, {**entry, "agent_run_id": orphan_id})
+    ok, detail = ws_recovery.reconcile_stopped_writer(state, run, {**entry, "agent_run_id": orphan_id})
     assert ok is False and "without durable process identity" in detail
-    ok2, detail2 = _workspace.reconcile_stopped_writer(state, run, {**entry, "agent_run_id": missing_status_id})
+    ok2, detail2 = ws_recovery.reconcile_stopped_writer(state, run, {**entry, "agent_run_id": missing_status_id})
     assert ok2 is False and "without durable process identity" in detail2
 
 
@@ -1032,8 +1054,8 @@ def test_unborn_repo_first_commit_diff_and_multibyte_utf8_boundary_receipt(tmp_p
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
-    assert _workspace.git_head(repo) is None
-    ident = _workspace.workspace_identity(repo)
+    assert ws_identity.git_head(repo) is None
+    ident = ws_identity.workspace_identity(repo)
 
     # First commit + multi-byte UTF-8 content straddling the 256 KiB slice boundary (Item 3b).
     pad_line = "优化测试_" + ("中" * 30) + "\n"
@@ -1043,11 +1065,11 @@ def test_unborn_repo_first_commit_diff_and_multibyte_utf8_boundary_receipt(tmp_p
 
     run_dir = tmp_path / "run"
     run_dir.mkdir()
-    drop_dir, drop_ident = _workspace.create_round_evidence_dir(run_dir, 1, "c" * 32, exclusive=True)
-    receipt, artifact = _workspace.capture_round_evidence(
+    drop_dir, drop_ident = ws_drops.create_round_evidence_dir(run_dir, 1, "c" * 32, exclusive=True)
+    receipt, artifact = ws_capture.capture_round_evidence(
         run_dir,
         repo,
-        _workspace.CaptureRequest(
+        ws_identity.CaptureRequest(
             instance="root/execute",
             agent_run_id="c" * 32,
             round_num=1,
@@ -1061,7 +1083,7 @@ def test_unborn_repo_first_commit_diff_and_multibyte_utf8_boundary_receipt(tmp_p
     assert any("initial optimization commit" in line for line in receipt["round_commits"])
     assert "notes.txt" in receipt["round_diff_stat"]
     # Single-open verification must succeed without UnicodeDecodeError across 256 KiB UTF-8 boundary.
-    loaded_receipt, loaded_artifact = _workspace.load_verified_round_capture(
+    loaded_receipt, loaded_artifact = ws_seal.load_verified_round_capture(
         run_dir,
         instance="root/execute",
         agent_run_id="c" * 32,
@@ -1107,12 +1129,12 @@ def test_workspace_capture_freezes_readonly_repo_view_for_downstream_reviewer(tm
     run_dir = _store.run_dir(state, run["run_id"])
     artifact = run["node_states"]["root/author-and-pack"]["workspace_artifact"]
     auditor_leaf = next(item for item in run["leaves"] if item["path"] == "root/adversarial-stress-auditor")
-    external, repo_view = _store.leaf_read_grants(
+    external, repo_view = _views.leaf_read_grants(
         run_dir, run, auditor_leaf, extra_grants=(None, [artifact]), verify=True,
     )
     assert external is not None and artifact["uri"] in external
     assert repo_view is not None
-    assert repo_view["commit"] == _workspace.git_head(repo)
+    assert repo_view["commit"] == ws_identity.git_head(repo)
     assert repo_view["mode"] == "git-objects"
     auditor_input_dir = tmp_path / "auditor.input"
     workflow_definitions.prepare_input_from_manifest(
@@ -1141,7 +1163,6 @@ def test_workspace_capture_freezes_readonly_repo_view_for_downstream_reviewer(tm
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity workspace-task-mcp requires Linux")
 def test_workspace_leaf_task_includes_execution_budget_and_verifies_historical_round(tmp_path: Path) -> None:
-    from ergora.autopilot import _dispatch
 
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
@@ -1167,19 +1188,18 @@ def test_workspace_leaf_task_includes_execution_budget_and_verifies_historical_r
     develop_leaf = next(item for item in run["leaves"] if item["path"] == "root/develop")
     drop_dir = tmp_path / "drop"
     drop_dir.mkdir()
-    built = _dispatch.build_leaf_task(run, develop_leaf, round_evidence_dir=drop_dir)
+    built = _tasks.build_leaf_task(run, develop_leaf, round_evidence_dir=drop_dir)
     text = built.content.decode("utf-8")
     assert "- Execution Budget: round=1/4, leaf_timeout_seconds=1800, inactivity_timeout_seconds=900" in text
     assert "- Round Evidence Drop Directory (" in text and str(drop_dir) in text
 
     # Historical prefix verification for Round 1 must still pass after the run advances to Round 2.
     advanced = {**run, "round": 2}
-    _dispatch.verify_leaf_task_prefix(built.content, advanced, develop_leaf, 1, [])
+    _tasks.verify_leaf_task_prefix(built.content, advanced, develop_leaf, 1, [])
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity workspace-task-mcp requires Linux")
 def test_workspace_loop_default_leaf_timeout_is_resolved_and_rendered(tmp_path: Path) -> None:
-    from ergora.autopilot import _dispatch
 
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
@@ -1200,7 +1220,7 @@ def test_workspace_loop_default_leaf_timeout_is_resolved_and_rendered(tmp_path: 
     assert resolved["leaf_timeout_seconds"]["value"] == 2400
     assert resolved["leaf_timeout_seconds"]["source"] == "workflow_defaults['root'].leaf_timeout_seconds"
     develop_leaf = next(item for item in run["leaves"] if item["path"] == "root/develop")
-    built = _dispatch.build_leaf_task(run, develop_leaf)
+    built = _tasks.build_leaf_task(run, develop_leaf)
     assert "- Execution Budget: round=1/6, leaf_timeout_seconds=2400, inactivity_timeout_seconds=1200" in built.content.decode("utf-8")
 
 
@@ -1218,7 +1238,7 @@ def test_linked_git_worktree_repo_view_binds_and_recovers_orphan_cache(tmp_path:
     (worktree / "added.py").write_text("VALUE = 1\n", encoding="utf-8")
     subprocess.run(["git", "add", "added.py"], cwd=worktree, check=True)
     subprocess.run(["git", "commit", "-qm", "wt commit"], cwd=worktree, check=True)
-    wt_head = _workspace.git_head(worktree)
+    wt_head = ws_identity.git_head(worktree)
     assert wt_head is not None
 
     # Plant an orphaned uncommitted repo-view directory without its <commit>.json metadata.
@@ -1227,7 +1247,7 @@ def test_linked_git_worktree_repo_view_binds_and_recovers_orphan_cache(tmp_path:
     orphan.mkdir(parents=True)
     (orphan / "stale.txt").write_text("partial", encoding="utf-8")
 
-    ref, skipped = _workspace._freeze_workspace_repo_view(run_dir, worktree, wt_head)
+    ref, skipped = ws_helper._freeze_workspace_repo_view(run_dir, worktree, wt_head)
     assert skipped is None and ref is not None and ref["commit"] == wt_head
     meta = json.loads((run_dir / "artifacts" / "workspace-repo" / f"{wt_head}.json").read_text(encoding="utf-8"))
     assert meta["repository"] == str(worktree)
@@ -1279,7 +1299,7 @@ def test_linked_git_worktree_repo_view_binds_and_recovers_orphan_cache(tmp_path:
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity workspace-task-mcp and frozen repo_view require Linux")
 def test_direct_producer_repo_view_beats_stale_initial_and_transitive_and_feedback_trims(tmp_path: Path) -> None:
-    from ergora.autopilot import _dispatch, _store
+    from ergora.autopilot import _store
     from ergora.definitions import workflows as workflow_definitions
 
     state = State(tmp_path / "state")
@@ -1303,13 +1323,13 @@ def test_direct_producer_repo_view_beats_stale_initial_and_transitive_and_feedba
     (repo / "a.py").write_text("A = 1\n", encoding="utf-8")
     subprocess.run(["git", "add", "a.py"], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-qm", "commit A"], cwd=repo, check=True)
-    head_a = _workspace.git_head(repo)
+    head_a = ws_identity.git_head(repo)
     assert head_a is not None
-    ws_id = _workspace.verify_workspace_identity(repo, None, check_git_root=True)
-    _, art_a = _workspace.capture_round_evidence(
+    ws_id = ws_identity.verify_workspace_identity(repo, None, check_git_root=True)
+    _, art_a = ws_capture.capture_round_evidence(
         run_dir,
         repo,
-        _workspace.CaptureRequest(
+        ws_identity.CaptureRequest(
             round_num=1, instance="root/ancestor", agent_run_id="a" * 32,
             expected_identity=ws_id, baseline_head=base_head, round_start_head=base_head,
             evidence_drop_dir=None,
@@ -1318,12 +1338,12 @@ def test_direct_producer_repo_view_beats_stale_initial_and_transitive_and_feedba
     (repo / "b.py").write_text("B = 2\n", encoding="utf-8")
     subprocess.run(["git", "add", "b.py"], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-qm", "commit B"], cwd=repo, check=True)
-    head_b = _workspace.git_head(repo)
+    head_b = ws_identity.git_head(repo)
     assert head_b is not None
-    _, art_b = _workspace.capture_round_evidence(
+    _, art_b = ws_capture.capture_round_evidence(
         run_dir,
         repo,
-        _workspace.CaptureRequest(
+        ws_identity.CaptureRequest(
             round_num=1, instance="root/develop", agent_run_id="b" * 32,
             expected_identity=ws_id, baseline_head=base_head, round_start_head=head_a,
             evidence_drop_dir=None,
@@ -1332,7 +1352,7 @@ def test_direct_producer_repo_view_beats_stale_initial_and_transitive_and_feedba
     review_leaf = next(item for item in run["leaves"] if item["path"] == "root/review")
     run["node_states"]["root/develop"]["workspace_artifact"] = art_b
     # Pass direct producer first and transitive ancestor second (matching _dispatch.py order).
-    _, selected_view = _store.leaf_read_grants(
+    _, selected_view = _views.leaf_read_grants(
         run_dir, run, review_leaf, extra_grants=(None, [art_b, art_a]), verify=True,
     )
     assert selected_view is not None and selected_view["commit"] == head_b
@@ -1341,22 +1361,22 @@ def test_direct_producer_repo_view_beats_stale_initial_and_transitive_and_feedba
     (repo / "c.py").write_text("C = 3\n", encoding="utf-8")
     subprocess.run(["git", "add", "c.py"], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-qm", "commit C"], cwd=repo, check=True)
-    orig_precheck = _workspace._precheck_repo_tree
+    orig_precheck = ws_helper._precheck_repo_tree
     try:
-        _workspace._precheck_repo_tree = lambda *a, **k: "oversized"  # type: ignore[assignment]
-        _, art_c_skipped = _workspace.capture_round_evidence(
+        ws_helper._precheck_repo_tree = lambda *a, **k: "oversized"  # type: ignore[assignment]
+        _, art_c_skipped = ws_capture.capture_round_evidence(
             run_dir,
             repo,
-            _workspace.CaptureRequest(
+            ws_identity.CaptureRequest(
                 round_num=2, instance="root/develop", agent_run_id="e" * 32,
                 expected_identity=ws_id, baseline_head=base_head, round_start_head=head_b,
                 evidence_drop_dir=None,
             ),
         )
     finally:
-        _workspace._precheck_repo_tree = orig_precheck  # type: ignore[assignment]
+        ws_helper._precheck_repo_tree = orig_precheck  # type: ignore[assignment]
     run["node_states"]["root/develop"]["workspace_artifact"] = art_c_skipped
-    _, no_stale_view = _store.leaf_read_grants(
+    _, no_stale_view = _views.leaf_read_grants(
         run_dir, run, review_leaf, extra_grants=(None, [art_c_skipped, art_a]), verify=True,
     )
     assert no_stale_view is None
@@ -1364,8 +1384,8 @@ def test_direct_producer_repo_view_beats_stale_initial_and_transitive_and_feedba
     # STOP aborts orphan cleanup immediately without walking the directory tree.
     orphan_stop = run_dir / "artifacts" / "workspace-repo" / ("f" * 40)
     orphan_stop.mkdir(parents=True)
-    with pytest.raises(_workspace.CaptureStoppedError):
-        _workspace._remove_uncommitted_repo_dir(
+    with pytest.raises(ws_identity.CaptureStoppedError):
+        ws_helper._remove_uncommitted_repo_dir(
             orphan_stop.parent, orphan_stop, stop_requested=lambda: True,
         )
 
@@ -1380,7 +1400,7 @@ def test_direct_producer_repo_view_beats_stale_initial_and_transitive_and_feedba
             {"round": 2, "source": "independent-reviewer", "note": "LATEST_KEEP_ME"},
         ],
     }
-    fitted = _dispatch._fit_leaf_task(tight_run, composition, develop_leaf, ([], {}, None))
+    fitted = _tasks._fit_leaf_task(tight_run, composition, develop_leaf, ([], {}, None))
     fitted_text = fitted.content.decode("utf-8")
     assert "LATEST_KEEP_ME" in fitted_text
     assert "OLD_" not in fitted_text
@@ -1388,10 +1408,10 @@ def test_direct_producer_repo_view_beats_stale_initial_and_transitive_and_feedba
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity workspace-task-mcp and frozen repo_view require Linux")
 def test_codex_r3_stale_fallback_missing_proof_and_repo_helper_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from ergora.autopilot import _agent_receipts, _dispatch, _store
+    from ergora.autopilot import _agent_receipts, _store
     from ergora.autopilot._types import RunVerificationPolicy
 
-    LeafVerificationTarget = _dispatch.LeafVerificationTarget
+    LeafVerificationTarget = _outcomes.LeafVerificationTarget
 
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
@@ -1410,16 +1430,16 @@ def test_codex_r3_stale_fallback_missing_proof_and_repo_helper_hardening(tmp_pat
         options=engine.StartOptions(auto_advance=False),
     )
     run_dir = _store.run_dir(state, run["run_id"])
-    ws_id = _workspace.verify_workspace_identity(repo, None, check_git_root=True)
+    ws_id = ws_identity.verify_workspace_identity(repo, None, check_git_root=True)
     (repo / "anc.py").write_text("ANC = 1\n", encoding="utf-8")
     subprocess.run(["git", "add", "anc.py"], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-qm", "ancestor commit"], cwd=repo, check=True)
-    anc_head = _workspace.git_head(repo)
+    anc_head = ws_identity.git_head(repo)
     assert anc_head is not None
-    _, art_anc = _workspace.capture_round_evidence(
+    _, art_anc = ws_capture.capture_round_evidence(
         run_dir,
         repo,
-        _workspace.CaptureRequest(
+        ws_identity.CaptureRequest(
             round_num=1, instance="root/ancestor", agent_run_id="1" * 32,
             expected_identity=ws_id, baseline_head=base_head, round_start_head=base_head,
             evidence_drop_dir=None,
@@ -1428,15 +1448,15 @@ def test_codex_r3_stale_fallback_missing_proof_and_repo_helper_hardening(tmp_pat
     (repo / "dev.py").write_text("DEV = 2\n", encoding="utf-8")
     subprocess.run(["git", "add", "dev.py"], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-qm", "direct dev commit"], cwd=repo, check=True)
-    dev_head = _workspace.git_head(repo)
+    dev_head = ws_identity.git_head(repo)
     assert dev_head is not None
     run["node_states"]["root/develop"]["workspace_receipt"] = {"round_end_head": dev_head}
     review_leaf = next(item for item in run["leaves"] if item["path"] == "root/review")
 
     # R3 #1: Neither empty workspace_artifacts nor ancestor-only artifacts may fall back to commit A / initial repo_view.
-    _, empty_view = _store.leaf_read_grants(run_dir, run, review_leaf, extra_grants=(None, []), verify=True)
+    _, empty_view = _views.leaf_read_grants(run_dir, run, review_leaf, extra_grants=(None, []), verify=True)
     assert empty_view is None
-    _, ancestor_only_view = _store.leaf_read_grants(run_dir, run, review_leaf, extra_grants=(None, [art_anc]), verify=True)
+    _, ancestor_only_view = _views.leaf_read_grants(run_dir, run, review_leaf, extra_grants=(None, [art_anc]), verify=True)
     assert ancestor_only_view is None
 
     # R3 #2: Missing verified_mcp or default repo_view_granted=None must block approval in both direct and dispatch paths.
@@ -1471,16 +1491,16 @@ def test_codex_r3_stale_fallback_missing_proof_and_repo_helper_hardening(tmp_pat
         expected_input_digest="a" * 64,
         policy=RunVerificationPolicy(mode="task-mcp", has_leaf_timeout_cap=False, mcp_identity=None, require_repo_view=True),
     )
-    checked = _dispatch._verify_succeeded_with_mcp_reads(fake_observed, target, verified_mcp=None)
+    checked = _outcomes._verify_succeeded_with_mcp_reads(fake_observed, target, verified_mcp=None)
     assert checked.needs_reconciliation is True
     assert "without a verified task-mcp receipt" in checked.summary
 
     # R4 #1: Older sealed capture from the same direct producer (when workspace_artifact points to B and
     # workspace_receipt is absent) must not satisfy candidate repo_view; missing state dicts also block transitive fallback.
-    _, art_dev_r1 = _workspace.capture_round_evidence(
+    _, art_dev_r1 = ws_capture.capture_round_evidence(
         run_dir,
         repo,
-        _workspace.CaptureRequest(
+        ws_identity.CaptureRequest(
             round_num=1, instance="root/develop", agent_run_id="3" * 32,
             expected_identity=ws_id, baseline_head=base_head, round_start_head=anc_head,
             evidence_drop_dir=None,
@@ -1489,12 +1509,12 @@ def test_codex_r3_stale_fallback_missing_proof_and_repo_helper_hardening(tmp_pat
     (repo / "dev2.py").write_text("DEV2 = 3\n", encoding="utf-8")
     subprocess.run(["git", "add", "dev2.py"], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-qm", "direct dev commit r2"], cwd=repo, check=True)
-    dev2_head = _workspace.git_head(repo)
+    dev2_head = ws_identity.git_head(repo)
     assert dev2_head is not None
-    _, art_dev_r2 = _workspace.capture_round_evidence(
+    _, art_dev_r2 = ws_capture.capture_round_evidence(
         run_dir,
         repo,
-        _workspace.CaptureRequest(
+        ws_identity.CaptureRequest(
             round_num=2, instance="root/develop", agent_run_id="4" * 32,
             expected_identity=ws_id, baseline_head=base_head, round_start_head=dev_head,
             evidence_drop_dir=None,
@@ -1507,17 +1527,17 @@ def test_codex_r3_stale_fallback_missing_proof_and_repo_helper_hardening(tmp_pat
             "root/develop": {"status": "completed", "workspace_artifact": art_dev_r2},
         },
     }
-    _, stale_same_producer = _store.leaf_read_grants(
+    _, stale_same_producer = _views.leaf_read_grants(
         run_dir, run_art_only, review_leaf, extra_grants=(None, [art_dev_r1]), verify=True,
     )
     assert stale_same_producer is None
     run_empty_dev_state = {**run, "node_states": {**run["node_states"], "root/develop": {"status": "pending"}}}
-    _, no_transitive_fallback = _store.leaf_read_grants(
+    _, no_transitive_fallback = _views.leaf_read_grants(
         run_dir, run_empty_dev_state, review_leaf, extra_grants=(None, [art_anc]), verify=True,
     )
     assert no_transitive_fallback is None
     # R5 #1 + R6 #1 + R7 #1: Missing, empty, or head-only producer identity (without run/artifact ID) rejects older captures.
-    _, no_missing_identity_match = _store.leaf_read_grants(
+    _, no_missing_identity_match = _views.leaf_read_grants(
         run_dir, run_empty_dev_state, review_leaf, extra_grants=(None, [art_dev_r1]), verify=True,
     )
     assert no_missing_identity_match is None
@@ -1527,14 +1547,14 @@ def test_codex_r3_stale_fallback_missing_proof_and_repo_helper_hardening(tmp_pat
         {"workspace_receipt": {"round_end_head": dev_head}},
     ):
         run_weak = {**run, "node_states": {**run["node_states"], "root/develop": {"status": "pending", **weak_field}}}
-        _, no_weak_match = _store.leaf_read_grants(
+        _, no_weak_match = _views.leaf_read_grants(
             run_dir, run_weak, review_leaf, extra_grants=(None, [art_dev_r1]), verify=True,
         )
         assert no_weak_match is None
 
     # R4 #2: Required workspace-loop reviewer without readonly_safe must NOT fall back to initial repo_view A.
     non_readonly_reviewer = {k: v for k, v in review_leaf.items() if k != "readonly_safe"}
-    _, non_ro_view = _store.leaf_read_grants(
+    _, non_ro_view = _views.leaf_read_grants(
         run_dir, run, non_readonly_reviewer, extra_grants=(None, [art_dev_r2]), verify=True,
     )
     assert non_ro_view is None
@@ -1542,7 +1562,7 @@ def test_codex_r3_stale_fallback_missing_proof_and_repo_helper_hardening(tmp_pat
     # R3 #4 + #5 + R4 #4 + #8 + R5 #6: Published snapshot verification runs in child helper, survives transient failure & EIO,
     # succeeds on cache hit even if live _precheck_repo_tree fails or <2s remain, refuses cleanup of published tree,
     # rejects bookkeeping filenames, and stays immune to PYTHONOPTIMIZE=1 stripping asserts.
-    ref, err = _workspace._freeze_workspace_repo_view(run_dir, repo, dev_head)
+    ref, err = ws_helper._freeze_workspace_repo_view(run_dir, repo, dev_head)
     assert err is None and ref is not None
     dest = run_dir / "artifacts" / "workspace-repo" / dev_head
     meta_path = run_dir / "artifacts" / "workspace-repo" / f"{dev_head}.json"
@@ -1550,14 +1570,14 @@ def test_codex_r3_stale_fallback_missing_proof_and_repo_helper_hardening(tmp_pat
     import time as _time
 
     with monkeypatch.context() as mp:
-        mp.setattr(_workspace, "_precheck_repo_tree", lambda *a, **k: "git ls-tree failed: broken")
-        ref_cached, err_cached = _workspace._freeze_workspace_repo_view(run_dir, repo, dev_head)
+        mp.setattr(ws_helper, "_precheck_repo_tree", lambda *a, **k: "git ls-tree failed: broken")
+        ref_cached, err_cached = ws_helper._freeze_workspace_repo_view(run_dir, repo, dev_head)
     assert err_cached is None and ref_cached == ref
     # Deterministic <2s cache-hit test using fixed monotonic clock (immune to scheduling pauses).
     with monkeypatch.context() as mp:
-        mp.setattr(_workspace.time, "monotonic", lambda: 1000.0)
-        mp.setattr(_workspace, "_run_bounded_repo_helper", lambda *a, **k: (True, f"HIT:{ref['sha256']}".encode(), False, ""))
-        ref_tight, err_tight = _workspace._freeze_workspace_repo_view(run_dir, repo, dev_head, deadline=1001.0)
+        mp.setattr(ws_helper.time, "monotonic", lambda: 1000.0)
+        mp.setattr(ws_helper, "_run_bounded_repo_helper", lambda *a, **k: (True, f"HIT:{ref['sha256']}".encode(), False, ""))
+        ref_tight, err_tight = ws_helper._freeze_workspace_repo_view(run_dir, repo, dev_head, deadline=1001.0)
     assert err_tight is None and ref_tight == ref
     # R6 P1 #5: STOP arriving during timeout cleanup launch raises CaptureStoppedError.
     stop_cleanup = {"stopped": False}
@@ -1573,22 +1593,22 @@ def test_codex_r3_stale_fallback_missing_proof_and_repo_helper_hardening(tmp_pat
         raise OSError("cleanup spawn failed")
 
     with monkeypatch.context() as mp:
-        mp.setattr(_workspace, "_precheck_repo_tree", lambda *a, **k: None)
-        mp.setattr(_workspace, "_run_bounded_repo_helper", _timeout_then_stop)
-        with pytest.raises(_workspace.CaptureStoppedError):
-            _workspace._freeze_workspace_repo_view(
+        mp.setattr(ws_helper, "_precheck_repo_tree", lambda *a, **k: None)
+        mp.setattr(ws_helper, "_run_bounded_repo_helper", _timeout_then_stop)
+        with pytest.raises(ws_identity.CaptureStoppedError):
+            ws_helper._freeze_workspace_repo_view(
                 run_dir, repo, "a" * 40, stop_requested=lambda: stop_cleanup["stopped"],
             )
     # R5 #4: STOP wins even when commit is None.
-    with pytest.raises(_workspace.CaptureStoppedError):
-        _workspace._freeze_workspace_repo_view(run_dir, repo, None, stop_requested=lambda: True)
+    with pytest.raises(ws_identity.CaptureStoppedError):
+        ws_helper._freeze_workspace_repo_view(run_dir, repo, None, stop_requested=lambda: True)
     # R5 P2 #4: Cleanup rejects non-commit bookkeeping files (.lock, <commit>.json).
     with pytest.raises(ValueError, match="non-commit"):
-        _workspace._remove_uncommitted_repo_dir(dest.parent, dest.parent / ".lock")
+        ws_helper._remove_uncommitted_repo_dir(dest.parent, dest.parent / ".lock")
     with pytest.raises(ValueError, match="non-commit"):
-        _workspace._remove_uncommitted_repo_dir(dest.parent, meta_path)
+        ws_helper._remove_uncommitted_repo_dir(dest.parent, meta_path)
     with pytest.raises(OSError, match="Refusing to delete published repository snapshot"):
-        _workspace._remove_uncommitted_repo_dir(dest.parent, dest)
+        ws_helper._remove_uncommitted_repo_dir(dest.parent, dest)
     assert dest.is_dir() and meta_path.is_file()
     # R5 P2 #2: POSIX FIFO at metadata path fails immediately via O_NONBLOCK without hanging.
     if os.name == "posix":
@@ -1596,23 +1616,23 @@ def test_codex_r3_stale_fallback_missing_proof_and_repo_helper_hardening(tmp_pat
         fifo_meta = run_dir / "artifacts" / "workspace-repo" / f"{fifo_commit}.json"
         os.mkfifo(fifo_meta)
         try:
-            ref_fifo, err_fifo = _workspace._freeze_workspace_repo_view(run_dir, repo, fifo_commit)
+            ref_fifo, err_fifo = ws_helper._freeze_workspace_repo_view(run_dir, repo, fifo_commit)
             assert ref_fifo is None and err_fifo is not None and "non-regular" in err_fifo.lower()
         finally:
             fifo_meta.unlink(missing_ok=True)
     with monkeypatch.context() as mp:
         mp.setattr(
-            _workspace,
+            ws_helper,
             "_run_bounded_repo_helper",
             lambda *a, **k: (False, b"", False, "repository snapshot timed out"),
         )
-        ref_fail, err_fail = _workspace._freeze_workspace_repo_view(run_dir, repo, dev_head)
+        ref_fail, err_fail = ws_helper._freeze_workspace_repo_view(run_dir, repo, dev_head)
     assert ref_fail is None and err_fail == "repository snapshot timed out"
     assert dest.is_dir() and meta_path.is_file()
     # P2 #2: Cache-hit helper launch OSError returns snapshot skip instead of raising.
     with monkeypatch.context() as mp:
-        mp.setattr(_workspace, "_run_bounded_repo_helper", lambda *a, **k: (_ for _ in ()).throw(OSError("spawn fail")))
-        ref_err, err_msg = _workspace._freeze_workspace_repo_view(run_dir, repo, dev_head)
+        mp.setattr(ws_helper, "_run_bounded_repo_helper", lambda *a, **k: (_ for _ in ()).throw(OSError("spawn fail")))
+        ref_err, err_msg = ws_helper._freeze_workspace_repo_view(run_dir, repo, dev_head)
     assert ref_err is None and err_msg == "spawn fail"
     # R4 #8: PYTHONOPTIMIZE=1 must not disable commit/root identity check on cached metadata.
     bogus_commit = "c" * 40
@@ -1620,8 +1640,8 @@ def test_codex_r3_stale_fallback_missing_proof_and_repo_helper_hardening(tmp_pat
     bogus_meta.write_bytes(meta_path.read_bytes())
     with monkeypatch.context() as mp:
         mp.setenv("PYTHONOPTIMIZE", "1")
-        mp.setattr(_workspace, "_precheck_repo_tree", lambda *a, **k: None)
-        ref_opt, err_opt = _workspace._freeze_workspace_repo_view(run_dir, repo, bogus_commit)
+        mp.setattr(ws_helper, "_precheck_repo_tree", lambda *a, **k: None)
+        ref_opt, err_opt = ws_helper._freeze_workspace_repo_view(run_dir, repo, bogus_commit)
     assert ref_opt is None and err_opt is not None and "mismatch" in err_opt.lower()
     # R4 #4 (EIO lstat): non-ENOENT lstat error on published metadata raises without deleting tree.
     if os.name == "posix":
@@ -1637,7 +1657,7 @@ def test_codex_r3_stale_fallback_missing_proof_and_repo_helper_hardening(tmp_pat
         with monkeypatch.context() as mp:
             mp.setattr(os, "lstat", _eio_lstat)
             with pytest.raises(OSError) as exc_info:
-                _workspace._freeze_repo_view_posix(run_dir, repo, dev_head)
+                ws_repository._freeze_repo_view_posix(run_dir, repo, dev_head)
             assert exc_info.value.errno == _errno.EIO
         assert dest.is_dir() and meta_path.is_file()
 
@@ -1650,7 +1670,7 @@ def test_codex_r3_stale_fallback_missing_proof_and_repo_helper_hardening(tmp_pat
     orphan.mkdir(parents=True)
     (orphan / "link_to_outside").symlink_to(outside)
     (orphan / "inner.txt").write_text("delete me", encoding="utf-8")
-    _workspace._remove_uncommitted_repo_dir(orphan.parent, orphan)
+    ws_helper._remove_uncommitted_repo_dir(orphan.parent, orphan)
     assert not orphan.exists()
     assert victim.read_text(encoding="utf-8") == "DO_NOT_DELETE"
     fake_run = tmp_path / "fake_run"
@@ -1660,7 +1680,7 @@ def test_codex_r3_stale_fallback_missing_proof_and_repo_helper_hardening(tmp_pat
     (fake_outside / "workspace-repo" / ("1" * 40) / "safe.txt").write_text("KEEP", encoding="utf-8")
     (fake_run / "artifacts").symlink_to(fake_outside)
     with pytest.raises(OSError):
-        _workspace._remove_uncommitted_repo_dir(
+        ws_helper._remove_uncommitted_repo_dir(
             fake_run / "artifacts" / "workspace-repo",
             fake_run / "artifacts" / "workspace-repo" / ("1" * 40),
         )
@@ -1672,7 +1692,7 @@ def test_codex_r3_stale_fallback_missing_proof_and_repo_helper_hardening(tmp_pat
     (real_other / "artifacts" / "workspace-repo" / ("2" * 40) / "safe2.txt").write_text("KEEP2", encoding="utf-8")
     sym_run.symlink_to(real_other)
     with pytest.raises(OSError):
-        _workspace._remove_uncommitted_repo_dir(
+        ws_helper._remove_uncommitted_repo_dir(
             sym_run / "artifacts" / "workspace-repo",
             sym_run / "artifacts" / "workspace-repo" / ("2" * 40),
         )
@@ -1687,10 +1707,10 @@ def test_codex_r3_stale_fallback_missing_proof_and_repo_helper_hardening(tmp_pat
         raise OSError("disk full")
 
     with monkeypatch.context() as mp:
-        mp.setattr(_workspace, "_precheck_repo_tree", lambda *a, **k: None)
-        mp.setattr(_workspace, "_run_bounded_repo_helper", _boom_helper)
-        with pytest.raises(_workspace.CaptureStoppedError):
-            _workspace._freeze_workspace_repo_view(
+        mp.setattr(ws_helper, "_precheck_repo_tree", lambda *a, **k: None)
+        mp.setattr(ws_helper, "_run_bounded_repo_helper", _boom_helper)
+        with pytest.raises(ws_identity.CaptureStoppedError):
+            ws_helper._freeze_workspace_repo_view(
                 run_dir, repo, unpub_commit, stop_requested=lambda: stop_flag["stopped"],
             )
     stop_after_poll = {"calls": 0}
@@ -1699,8 +1719,8 @@ def test_codex_r3_stale_fallback_missing_proof_and_repo_helper_hardening(tmp_pat
         stop_after_poll["calls"] += 1
         return stop_after_poll["calls"] >= 4
 
-    with pytest.raises(_workspace.CaptureStoppedError):
-        _workspace._run_bounded_repo_helper(
+    with pytest.raises(ws_identity.CaptureStoppedError):
+        ws_helper._run_bounded_repo_helper(
             "import sys, time; time.sleep(0.08); sys.stdout.write('ok')",
             [],
             max_out_bytes=128,
@@ -1722,8 +1742,8 @@ def test_codex_r3_stale_fallback_missing_proof_and_repo_helper_hardening(tmp_pat
     t0 = _time.monotonic()
     try:
         with monkeypatch.context() as mp:
-            mp.setattr(_workspace, "_READER_JOIN_TIMEOUT", 0.2)
-            ok, _, _, msg = _workspace._run_bounded_repo_helper(
+            mp.setattr(ws_identity, "_READER_JOIN_TIMEOUT", 0.2)
+            ok, _, _, msg = ws_helper._run_bounded_repo_helper(
                 holder_snippet, [], max_out_bytes=1024, deadline=None, stop_requested=None,
             )
         elapsed = _time.monotonic() - t0
@@ -1756,8 +1776,8 @@ def test_codex_r3_stale_fallback_missing_proof_and_repo_helper_hardening(tmp_pat
         try:
             with monkeypatch.context() as mp:
                 mp.setattr(sys, "platform", "darwin")
-                mp.setattr(_workspace, "_READER_JOIN_TIMEOUT", 0.2)
-                ok_ns, _, _, msg_ns = _workspace._run_bounded_repo_helper(
+                mp.setattr(ws_identity, "_READER_JOIN_TIMEOUT", 0.2)
+                ok_ns, _, _, msg_ns = ws_helper._run_bounded_repo_helper(
                     holder_ns_snippet,
                     [holder_ns_child, str(release_file)],
                     max_out_bytes=1024,
@@ -1771,7 +1791,7 @@ def test_codex_r3_stale_fallback_missing_proof_and_repo_helper_hardening(tmp_pat
             release_file.write_text("stop", encoding="utf-8")
         # On Linux, stdout overflow stops a still-live subreaper cleanly via kill_proc (never raw SIGKILL on wrapper),
         # reporting truncation/limit failure rather than unconfirmed subtree cleanup.
-        ok_ov, _, trunc_ov, msg_ov = _workspace._run_bounded_repo_helper(
+        ok_ov, _, trunc_ov, msg_ov = ws_helper._run_bounded_repo_helper(
             "import sys, time; sys.stdout.write('X' * 4096); sys.stdout.flush(); time.sleep(5)",
             [],
             max_out_bytes=64,
@@ -1839,7 +1859,7 @@ def test_stage2_workspace_retry_failed_preserves_wip_and_completed_writer(tmp_pa
     assert f"advance {failed_a['run_id']} --retry-failed" in autopilot_cli.format_run_human(failed_a, state=state_a)
 
     # P1 #1: Contended workspace lock during retry fails closed without destroying retryability.
-    with _workspace.workspace_lock(repo_a), pytest.raises(BlockingIOError):
+    with ws_identity.workspace_lock(repo_a), pytest.raises(BlockingIOError):
         engine.retry_failed_run(state_a, failed_a["run_id"], leaf_runner=writer_timeout_once)
     still_failed_a = engine.inspect_run(state_a, failed_a["run_id"])
     assert still_failed_a["status"] == "failed"
@@ -1984,11 +2004,11 @@ def test_stage2_workspace_retry_failed_preserves_wip_and_completed_writer(tmp_pa
     tampered_run = json.loads(json.dumps(failed_b))
     tampered_run["leaves"][1]["permissions"] = {"read": ["workspace"], "write": ["workspace"], "shell": True, "network": []}
     with pytest.raises(ValueError, match="permissions"):
-        _store.bind_frozen_review_requirements(run_dir_b, tampered_run)
+        _admission.bind_frozen_review_requirements(run_dir_b, tampered_run)
     omitted_perms_run = json.loads(json.dumps(failed_b))
     omitted_perms_run["leaves"][0].pop("permissions", None)
     with pytest.raises(ValueError, match="permissions"):
-        _store.bind_frozen_review_requirements(run_dir_b, omitted_perms_run)
+        _admission.bind_frozen_review_requirements(run_dir_b, omitted_perms_run)
 
     # Codex R15 P1 #3: Omitting a completed writer row from cached run["leaves"] must fail retry preflight before mutating state.
     _, state_doc_b = _store.load_run_state(state_b, failed_b["run_id"])
@@ -2016,25 +2036,25 @@ def test_capture_round_evidence_full_8mib_budget_with_max_repo_skip_reason(
     _init_git_repo(repo)
     run_dir = tmp_path / "run"
     (run_dir / "artifacts").mkdir(parents=True)
-    drop_dir, drop_ident = _workspace.create_round_evidence_dir(run_dir, 1, "a" * 32)
-    payload = b"x" * _workspace.MAX_SINGLE_EVIDENCE_BYTES
+    drop_dir, drop_ident = ws_drops.create_round_evidence_dir(run_dir, 1, "a" * 32)
+    payload = b"x" * ws_drops.MAX_SINGLE_EVIDENCE_BYTES
     for idx in range(9):
         (drop_dir / f"ev-{idx:02d}.log").write_bytes(payload)
     skip_msg = ("skipped: " + '\\"' * 64 + "z" * 200)[:256]
-    monkeypatch.setattr(_workspace, "_freeze_workspace_repo_view", lambda *a, **k: (None, skip_msg))
-    req = _workspace.CaptureRequest(
+    monkeypatch.setattr(ws_helper, "_freeze_workspace_repo_view", lambda *a, **k: (None, skip_msg))
+    req = ws_identity.CaptureRequest(
         round_num=1,
         instance="root/develop",
         agent_run_id="a" * 32,
-        baseline_head=_workspace.git_head(repo),
-        round_start_head=_workspace.git_head(repo),
+        baseline_head=ws_identity.git_head(repo),
+        round_start_head=ws_identity.git_head(repo),
         evidence_drop_dir=drop_dir,
-        expected_identity=_workspace.workspace_identity(repo),
+        expected_identity=ws_identity.workspace_identity(repo),
         expected_drop_identity=drop_ident,
     )
-    receipt, artifact = _workspace.capture_round_evidence(run_dir, repo, req)
+    receipt, artifact = ws_capture.capture_round_evidence(run_dir, repo, req)
     assert receipt["workspace_repo_view_skipped"] == skip_msg
-    assert artifact["size"] <= _workspace.MAX_WORKSPACE_ARTIFACT_BYTES
+    assert artifact["size"] <= ws_identity.MAX_WORKSPACE_ARTIFACT_BYTES
     assert receipt["truncated_evidence_files"] == 1
     assert receipt["evidence_omitted_files"] == 1
     assert receipt["evidence_collection_limit_reached"] is True
@@ -2048,20 +2068,17 @@ def test_portable_windows_repo_helper_guards_and_reparse_classification(
     import time as _time
 
     with monkeypatch.context() as mp:
-        mp.setattr(_workspace, "_MAX_HELPER_ERR_BYTES", 1024)
-        ok_err, _, _, msg_err = _workspace._run_bounded_repo_helper_windows(
+        mp.setattr(ws_helper, "_MAX_HELPER_ERR_BYTES", 1024)
+        ok_err, _, _, msg_err = ws_helper._run_bounded_repo_helper_windows(
             "from __future__ import annotations\nimport sys\nsys.stderr.write('x' * 4096); sys.stderr.flush()",
             [],
             dict(os.environ),
-            max_out_bytes=1024,
-            step_deadline=_time.monotonic() + 30.0,
-            deadline=None,
-            stop_requested=None,
+            ws_helper.HelperLimits(1024, _time.monotonic() + 30.0, None, None),
         )
     assert ok_err is False and "stderr exceeds limit" in msg_err
-    assert _workspace._parse_freeze_helper_output(b"MI\xffSS") == (None, False)
-    assert _workspace._META_TMP_RE.fullmatch(".meta.notes.tmp") is None
-    assert _workspace._META_TMP_RE.fullmatch(".meta.1234.56789.tmp") is not None
+    assert ws_helper._parse_freeze_helper_output(b"MI\xffSS") == (None, False)
+    assert ws_repository._META_TMP_RE.fullmatch(".meta.notes.tmp") is None
+    assert ws_repository._META_TMP_RE.fullmatch(".meta.1234.56789.tmp") is not None
 
     fake_reparse_flag = getattr(os.stat_result, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
     with monkeypatch.context() as mp:
@@ -2071,7 +2088,7 @@ def test_portable_windows_repo_helper_guards_and_reparse_classification(
             st_mode = _stat.S_IFDIR | 0o700
             st_file_attributes = fake_reparse_flag
 
-        assert _workspace._is_reparse_or_link_stat(_FakeJunctionStat()) is True  # type: ignore[arg-type]
+        assert ws_repository._is_reparse_or_link_stat(_FakeJunctionStat()) is True  # type: ignore[arg-type]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX dir_fd metadata publication requires POSIX")
@@ -2110,7 +2127,7 @@ def test_write_exclusive_meta_fd_fsyncs_parent_before_unlink(
             mp.setattr(os, "link", tracked_link)
             mp.setattr(os, "fsync", tracked_fsync)
             mp.setattr(os, "unlink", tracked_unlink)
-            _workspace._write_exclusive_meta_fd(repo_fd, "commit.json", b'{"ok":true}\n')
+            ws_repository._write_exclusive_meta_fd(repo_fd, "commit.json", b'{"ok":true}\n')
     finally:
         os.close(repo_fd)
     assert events == ["link", "fsync_dir", "unlink", "fsync_dir"]
@@ -2210,7 +2227,6 @@ def test_r14_default_optimization_loop_native_dispatch_and_r13_envelope_and_inte
     assert exec_native["status"] == "succeeded" and exec_native["max_timeout_seconds"] == 7200
 
     # Codex R15 P1 #1 & #2: Per-leaf extended wall grants never leak from siblings, and incomplete timeout policies fail closed.
-    from ergora.autopilot import _dispatch
 
     admitted_split = engine.start_run(
         state_opt,
@@ -2233,12 +2249,12 @@ def test_r14_default_optimization_loop_native_dispatch_and_r13_envelope_and_inte
     incomplete_policy = json.loads(json.dumps(admitted_split))
     incomplete_policy["admission"]["resolved_timeouts"]["root/execute"].pop("leaf_timeout_seconds")
     with pytest.raises(ValueError, match="incomplete"):
-        _dispatch._frozen_timeout_policy(incomplete_policy, "root/execute")
+        _tickets._frozen_timeout_policy(incomplete_policy, "root/execute")
     assert _agent_receipts.extended_wall_grant(incomplete_policy, exec_leaf) is None
     missing_row = json.loads(json.dumps(admitted_split))
     missing_row["admission"]["resolved_timeouts"].pop("root/execute")
     with pytest.raises(ValueError, match="missing its frozen timeout policy"):
-        _dispatch._frozen_timeout_policy(missing_row, "root/execute")
+        _tickets._frozen_timeout_policy(missing_row, "root/execute")
 
     # 2. Codex R14 P1 #2 + R15 P2 #3: Authentic on-disk envelope-free (pre-R13) and envelope-present (R13) writers pass replay.
     state_env = State(tmp_path / "home-env")
@@ -2326,7 +2342,7 @@ def test_r14_default_optimization_loop_native_dispatch_and_r13_envelope_and_inte
     (repo_env / "external_commit.txt").write_text("changed\n", encoding="utf-8")
     subprocess.run(["git", "add", "external_commit.txt"], cwd=repo_env, check=True)
     subprocess.run(["git", "commit", "-qm", "external commit after interrupted retry"], cwd=repo_env, check=True)
-    new_head = _workspace.git_head(repo_env)
+    new_head = ws_identity.git_head(repo_env)
     assert new_head is not None
 
     seen_resumed_task: list[str] = []
@@ -2349,7 +2365,7 @@ def test_capture_round_evidence_256kib_high_escape_git_log_and_status_roundtrip(
     """High-escape git log subjects (6x JSON expansion) and git status lines stay <= 256 KiB and round-trip on read & retry."""
     repo = tmp_path / "repo"
     _init_git_repo(repo)
-    baseline_head = _workspace.git_head(repo)
+    baseline_head = ws_identity.git_head(repo)
     assert baseline_head is not None
 
     # 1. Real git commit with 24,000 SOH (\x01) bytes in subject -> 144 KiB JSON per list (288 KiB across round+baseline).
@@ -2362,33 +2378,33 @@ def test_capture_round_evidence_256kib_high_escape_git_log_and_status_roundtrip(
     run_dir = tmp_path / "run"
     (run_dir / "artifacts").mkdir(parents=True)
     run_id = "e" * 32
-    req = _workspace.CaptureRequest(
+    req = ws_identity.CaptureRequest(
         round_num=1,
         instance="root/develop",
         agent_run_id=run_id,
         baseline_head=baseline_head,
         round_start_head=baseline_head,
         evidence_drop_dir=None,
-        expected_identity=_workspace.workspace_identity(repo),
+        expected_identity=ws_identity.workspace_identity(repo),
     )
 
-    receipt, artifact = _workspace.capture_round_evidence(run_dir, repo, req)
+    receipt, artifact = ws_capture.capture_round_evidence(run_dir, repo, req)
     ws_root = run_dir / "artifacts" / "workspace"
     sidecar_path = ws_root / f"ws-{run_id}.receipt.json"
-    assert sidecar_path.stat().st_size <= _workspace._MAX_RECEIPT_SIDECAR_BYTES
-    embedded_only = {k: v for k, v in receipt.items() if k not in _workspace._SELF_REF_RECEIPT_KEYS}
-    assert len(_workspace._format_capture_header(req, embedded_only).encode("utf-8")) <= _workspace._MAX_RECEIPT_SIDECAR_BYTES
+    assert sidecar_path.stat().st_size <= ws_report._MAX_RECEIPT_SIDECAR_BYTES
+    receipt_fields = {k: v for k, v in receipt.items() if k not in ws_report._SELF_REF_RECEIPT_KEYS}
+    assert len(ws_report._format_capture_header(req, receipt_fields).encode("utf-8")) <= ws_report._MAX_RECEIPT_SIDECAR_BYTES
     assert receipt["round_commits"] and "...[truncated]" in receipt["round_commits"][0]
     assert receipt["commits_since_baseline"] and "...[truncated]" in receipt["commits_since_baseline"][0]
 
-    # Two-sided reader checks: sidecar reader, embedded Markdown reader, and full load_verified_round_capture.
-    sidecar_receipt, sidecar_artifact = _workspace._read_capture_sidecar(ws_root, run_id)
-    assert sidecar_receipt == receipt and sidecar_artifact == artifact
-    extracted = _workspace.verify_and_extract_embedded_receipt(
-        ws_root, artifact["handle"]["locator"], artifact["sha256"], artifact["size"],
-    )
-    assert extracted == embedded_only
-    loaded_receipt, loaded_artifact = _workspace.load_verified_round_capture(
+    import hashlib
+
+    from ergora.storage.assets import canonical_json_bytes
+
+    markdown = (ws_root / artifact["handle"]["locator"]).read_bytes()
+    assert hashlib.sha256(canonical_json_bytes(receipt_fields)).hexdigest().encode() in markdown.split(b"\n", 1)[0]
+    assert b'"commits_since_baseline"' not in markdown
+    loaded_receipt, loaded_artifact = ws_seal.load_verified_round_capture(
         run_dir,
         instance="root/develop",
         agent_run_id=run_id,
@@ -2400,11 +2416,11 @@ def test_capture_round_evidence_256kib_high_escape_git_log_and_status_roundtrip(
     assert loaded_receipt == receipt and loaded_artifact == artifact
 
     # Idempotent retry with identical CaptureRequest must succeed cleanly.
-    retry_receipt, retry_artifact = _workspace.capture_round_evidence(run_dir, repo, req)
+    retry_receipt, retry_artifact = ws_capture.capture_round_evidence(run_dir, repo, req)
     assert retry_receipt == receipt and retry_artifact == artifact
 
     # 2. High-escape git status paths (> 300 KiB JSON-expanded across 64 lines) stay bounded, non-empty, and round-trip.
-    real_run_git = _workspace._run_git
+    real_run_git = ws_identity._run_git
     high_escape_status = "\n".join(
         f'?? "dir_{idx:02d}/' + ('\\"\\\\' + "\x01") * 180 + '.tmp"'
         for idx in range(64)
@@ -2416,69 +2432,69 @@ def test_capture_round_evidence_256kib_high_escape_git_log_and_status_roundtrip(
         return real_run_git(ws, args, **kwargs)
 
     run_id_status = "f" * 32
-    req_status = _workspace.CaptureRequest(
+    req_status = ws_identity.CaptureRequest(
         round_num=1,
         instance="root/develop",
         agent_run_id=run_id_status,
         baseline_head=baseline_head,
         round_start_head=baseline_head,
         evidence_drop_dir=None,
-        expected_identity=_workspace.workspace_identity(repo),
+        expected_identity=ws_identity.workspace_identity(repo),
     )
     with monkeypatch.context() as mp:
-        mp.setattr(_workspace, "_run_git", status_injected_git)
-        st_receipt, st_artifact = _workspace.capture_round_evidence(run_dir, repo, req_status)
-        st_retry_receipt, st_retry_artifact = _workspace.capture_round_evidence(run_dir, repo, req_status)
+        mp.setattr(ws_identity, "_run_git", status_injected_git)
+        st_receipt, st_artifact = ws_capture.capture_round_evidence(run_dir, repo, req_status)
+        st_retry_receipt, st_retry_artifact = ws_capture.capture_round_evidence(run_dir, repo, req_status)
     assert st_retry_receipt == st_receipt and st_retry_artifact == st_artifact
     assert st_receipt["git_status_short"]  # dirty tree must never collapse to []
-    assert (ws_root / f"ws-{run_id_status}.receipt.json").stat().st_size <= _workspace._MAX_RECEIPT_SIDECAR_BYTES
-    st_loaded_r, st_loaded_a = _workspace.load_verified_round_capture(
+    assert (ws_root / f"ws-{run_id_status}.receipt.json").stat().st_size <= ws_report._MAX_RECEIPT_SIDECAR_BYTES
+    st_loaded_r, st_loaded_a = ws_seal.load_verified_round_capture(
         run_dir, instance="root/develop", agent_run_id=run_id_status, expected_round=1,
     )
     assert st_loaded_r == st_receipt and st_loaded_a == st_artifact
 
     # 3. Progressive tier fallback under tight budget + fail-closed before sealing on irreducible overflow.
     run_id_tight = "1" * 32
-    req_tight = _workspace.CaptureRequest(
+    req_tight = ws_identity.CaptureRequest(
         round_num=1,
         instance="root/develop",
         agent_run_id=run_id_tight,
         baseline_head=baseline_head,
         round_start_head=baseline_head,
         evidence_drop_dir=None,
-        expected_identity=_workspace.workspace_identity(repo),
+        expected_identity=ws_identity.workspace_identity(repo),
     )
     with monkeypatch.context() as mp:
-        mp.setattr(_workspace, "_MAX_RECEIPT_SIDECAR_BYTES", 4096)
-        mp.setattr(_workspace, "_run_git", status_injected_git)
-        tight_r, tight_a = _workspace.capture_round_evidence(run_dir, repo, req_tight)
+        mp.setattr(ws_report, "_MAX_RECEIPT_SIDECAR_BYTES", 4096)
+        mp.setattr(ws_identity, "_run_git", status_injected_git)
+        tight_r, tight_a = ws_capture.capture_round_evidence(run_dir, repo, req_tight)
         assert tight_r["git_status_short"]
         assert (ws_root / f"ws-{run_id_tight}.receipt.json").stat().st_size <= 4096
-        assert _workspace.load_verified_round_capture(
+        assert ws_seal.load_verified_round_capture(
             run_dir, instance="root/develop", agent_run_id=run_id_tight, expected_round=1,
         ) == (tight_r, tight_a)
-        assert _workspace.capture_round_evidence(run_dir, repo, req_tight) == (tight_r, tight_a)
+        assert ws_capture.capture_round_evidence(run_dir, repo, req_tight) == (tight_r, tight_a)
 
     run_id_impossible = "2" * 32
-    req_impossible = _workspace.CaptureRequest(
+    req_impossible = ws_identity.CaptureRequest(
         round_num=1,
         instance="root/develop",
         agent_run_id=run_id_impossible,
         baseline_head=baseline_head,
         round_start_head=baseline_head,
         evidence_drop_dir=None,
-        expected_identity=_workspace.workspace_identity(repo),
+        expected_identity=ws_identity.workspace_identity(repo),
     )
     with monkeypatch.context() as mp:
-        mp.setattr(_workspace, "_MAX_RECEIPT_SIDECAR_BYTES", 512)
+        mp.setattr(ws_report, "_MAX_RECEIPT_SIDECAR_BYTES", 512)
         with pytest.raises(ValueError, match="exceeds maximum byte limit"):
-            _workspace.capture_round_evidence(run_dir, repo, req_impossible)
+            ws_capture.capture_round_evidence(run_dir, repo, req_impossible)
     assert not (ws_root / f"ws-{run_id_impossible}.md").exists()
     assert not (ws_root / f"ws-{run_id_impossible}.receipt.json").exists()
 
     # 4. Direct _register_workspace_capture guard never seals an unreadable oversized header or sidecar.
     run_id_direct = "3" * 32
-    req_direct = _workspace.CaptureRequest(
+    req_direct = ws_identity.CaptureRequest(
         round_num=1,
         instance="root/develop",
         agent_run_id=run_id_direct,
@@ -2486,16 +2502,16 @@ def test_capture_round_evidence_256kib_high_escape_git_log_and_status_roundtrip(
         round_start_head=baseline_head,
         evidence_drop_dir=None,
     )
-    oversized_receipt = {**embedded_only, "agent_run_id": run_id_direct, "round_commits": ["x" * (_workspace._MAX_RECEIPT_SIDECAR_BYTES + 100)]}
-    oversized_md = _workspace._format_capture_header(req_direct, oversized_receipt) + "\n"
+    oversized_receipt = {**receipt_fields, "agent_run_id": run_id_direct, "round_commits": ["x" * (ws_report._MAX_RECEIPT_SIDECAR_BYTES + 100)]}
+    oversized_md = ws_report._format_capture_header(req_direct, oversized_receipt) + "\n"
     with pytest.raises(ValueError, match="truncated|exceeds maximum byte limit"):
-        _workspace._register_workspace_capture(run_dir, req_direct, oversized_md, oversized_receipt)
+        ws_seal._register_workspace_capture(run_dir, req_direct, oversized_md, oversized_receipt)
     assert not (ws_root / f"ws-{run_id_direct}.md").exists()
     assert not (ws_root / f"ws-{run_id_direct}.receipt.json").exists()
 
-    # Craft a receipt whose embedded header fits <= 256 KiB, while canonical sidecar (with handle/artifact) exceeds 256 KiB.
+    # Craft a receipt whose report header fits <= 256 KiB, while canonical sidecar (with handle/artifact) exceeds 256 KiB.
     run_id_sidecar = "4" * 32
-    req_sidecar = _workspace.CaptureRequest(
+    req_sidecar = ws_identity.CaptureRequest(
         round_num=1,
         instance="root/develop",
         agent_run_id=run_id_sidecar,
@@ -2511,14 +2527,14 @@ def test_capture_round_evidence_256kib_high_escape_git_log_and_status_roundtrip(
         "git_status_ok": True,
         "pad": "",
     }
-    base_header_len = len(_workspace._format_capture_header(req_sidecar, base_sidecar_receipt).encode("utf-8"))
-    pad_len = _workspace._MAX_RECEIPT_SIDECAR_BYTES - base_header_len - 16
+    base_header_len = len(ws_report._format_capture_header(req_sidecar, base_sidecar_receipt).encode("utf-8"))
+    pad_len = ws_report._MAX_RECEIPT_SIDECAR_BYTES - base_header_len - 16
     edge_receipt = {**base_sidecar_receipt, "pad": "p" * pad_len}
-    edge_md = _workspace._format_capture_header(req_sidecar, edge_receipt) + "\n"
-    assert len(edge_md.encode("utf-8")) <= _workspace._MAX_RECEIPT_SIDECAR_BYTES
-    assert _workspace._sidecar_size_upper_bound(req_sidecar, edge_receipt, raw_size=len(edge_md.encode("utf-8"))) > _workspace._MAX_RECEIPT_SIDECAR_BYTES
+    edge_md = ws_report._format_capture_header(req_sidecar, edge_receipt) + "\n"
+    assert len(edge_md.encode("utf-8")) <= ws_report._MAX_RECEIPT_SIDECAR_BYTES
+    assert ws_report._sidecar_size_upper_bound(req_sidecar, edge_receipt, raw_size=len(edge_md.encode("utf-8"))) > ws_report._MAX_RECEIPT_SIDECAR_BYTES
     with pytest.raises(ValueError, match="sidecar exceeds maximum byte limit"):
-        _workspace._register_workspace_capture(run_dir, req_sidecar, edge_md, edge_receipt)
+        ws_seal._register_workspace_capture(run_dir, req_sidecar, edge_md, edge_receipt)
     assert not (ws_root / f"ws-{run_id_sidecar}.md").exists()
     assert not (ws_root / f"ws-{run_id_sidecar}.receipt.json").exists()
 
@@ -2527,7 +2543,7 @@ def test_capture_request_rejects_multiline_and_control_char_instance(tmp_path: P
     """Multiline or control-character request.instance must fail closed before formatting or sealing."""
     repo = tmp_path / "repo"
     _init_git_repo(repo)
-    head = _workspace.git_head(repo)
+    head = ws_identity.git_head(repo)
     run_dir = tmp_path / "run"
     (run_dir / "artifacts").mkdir(parents=True)
     ws_root = run_dir / "artifacts" / "workspace"
@@ -2539,21 +2555,21 @@ def test_capture_request_rejects_multiline_and_control_char_instance(tmp_path: P
     ]
     for idx, bad_instance in enumerate(bad_instances):
         run_id = f"{idx}" * 32
-        req = _workspace.CaptureRequest(
+        req = ws_identity.CaptureRequest(
             round_num=1,
             instance=bad_instance,
             agent_run_id=run_id,
             baseline_head=head,
             round_start_head=head,
             evidence_drop_dir=None,
-            expected_identity=_workspace.workspace_identity(repo),
+            expected_identity=ws_identity.workspace_identity(repo),
         )
         with pytest.raises(ValueError, match="Invalid instance"):
-            _workspace._format_capture_header(req, {"round": 1})
+            ws_report._format_capture_header(req, {"round": 1})
         with pytest.raises(ValueError, match="Invalid instance"):
-            _workspace._register_workspace_capture(run_dir, req, "# dummy\n", {"round": 1})
+            ws_seal._register_workspace_capture(run_dir, req, "# dummy\n", {"round": 1})
         with pytest.raises(ValueError, match="Invalid instance"):
-            _workspace.capture_round_evidence(run_dir, repo, req)
+            ws_capture.capture_round_evidence(run_dir, repo, req)
         assert not (ws_root / f"ws-{run_id}.md").exists()
         assert not (ws_root / f"ws-{run_id}.receipt.json").exists()
 
@@ -2567,7 +2583,7 @@ def test_capture_round_evidence_8mib_multibyte_utf8_two_sided_boundary(
 
     repo = tmp_path / "repo"
     _init_git_repo(repo)
-    baseline_head = _workspace.git_head(repo)
+    baseline_head = ws_identity.git_head(repo)
     assert baseline_head is not None
 
     # Multibyte UTF-8 (3-byte CJK + 4-byte emoji) plus escaped punctuation in diff and dropped logs.
@@ -2578,11 +2594,11 @@ def test_capture_round_evidence_8mib_multibyte_utf8_two_sided_boundary(
     run_dir = tmp_path / "run"
     (run_dir / "artifacts").mkdir(parents=True)
     run_id = "8" * 32
-    drop_dir, drop_ident = _workspace.create_round_evidence_dir(run_dir, 1, run_id)
+    drop_dir, drop_ident = ws_drops.create_round_evidence_dir(run_dir, 1, run_id)
 
     # Exercise the shared capture budget across separate multibyte evidence files.
     utf8_chunk = ("数据🚀\\\"\x01" * 16 + "\n").encode("utf-8")
-    one_mib_utf8 = (utf8_chunk * ((_workspace.MAX_SINGLE_EVIDENCE_BYTES // len(utf8_chunk)) + 1))[: _workspace.MAX_SINGLE_EVIDENCE_BYTES - 16]
+    one_mib_utf8 = (utf8_chunk * ((ws_drops.MAX_SINGLE_EVIDENCE_BYTES // len(utf8_chunk)) + 1))[: ws_drops.MAX_SINGLE_EVIDENCE_BYTES - 16]
     # Trim cleanly on a UTF-8 boundary so each input file is valid multibyte UTF-8.
     one_mib_utf8 = one_mib_utf8.decode("utf-8", errors="ignore").encode("utf-8")
     for idx in range(10):
@@ -2594,22 +2610,22 @@ def test_capture_round_evidence_8mib_multibyte_utf8_two_sided_boundary(
             handle.write("ok-测试🚀\n".encode())
 
     skip_msg = ("skipped: " + '\\"' * 64 + "测" * 200)[:256]
-    monkeypatch.setattr(_workspace, "_freeze_workspace_repo_view", lambda *a, **k: (None, skip_msg))
-    req = _workspace.CaptureRequest(
+    monkeypatch.setattr(ws_helper, "_freeze_workspace_repo_view", lambda *a, **k: (None, skip_msg))
+    req = ws_identity.CaptureRequest(
         round_num=1,
         instance="root/develop",
         agent_run_id=run_id,
         baseline_head=baseline_head,
         round_start_head=baseline_head,
         evidence_drop_dir=drop_dir,
-        expected_identity=_workspace.workspace_identity(repo),
+        expected_identity=ws_identity.workspace_identity(repo),
         expected_drop_identity=drop_ident,
     )
-    receipt, artifact = _workspace.capture_round_evidence(run_dir, repo, req)
+    receipt, artifact = ws_capture.capture_round_evidence(run_dir, repo, req)
     assert artifact["size"] < 256 * 1024
-    grants = _store.verify_workspace_artifact_grants(run_dir, [artifact], verify=True)
+    grants = _grants.verify_workspace_artifact_grants(run_dir, [artifact], receipts={})
     retained = sum(row["handle"]["size_bytes"] for name, row in grants.items() if name.endswith(".txt"))
-    assert 7_500_000 < retained <= _workspace.MAX_WORKSPACE_ARTIFACT_BYTES
+    assert 7_500_000 < retained <= ws_identity.MAX_WORKSPACE_ARTIFACT_BYTES
     assert receipt["truncated_evidence_files"] >= 1
     assert (receipt["evidence_omitted_files"] or 0) >= 1
     assert receipt["evidence_collection_limit_reached"] is True
@@ -2620,9 +2636,9 @@ def test_capture_round_evidence_8mib_multibyte_utf8_two_sided_boundary(
     assert len(md_bytes) == artifact["size"]
     # Strict UTF-8 decode proves truncation at the 8 MiB boundary never splits a multibyte codepoint.
     md_bytes.decode("utf-8", errors="strict")
-    assert (ws_root / f"ws-{run_id}.receipt.json").stat().st_size <= _workspace._MAX_RECEIPT_SIDECAR_BYTES
+    assert (ws_root / f"ws-{run_id}.receipt.json").stat().st_size <= ws_report._MAX_RECEIPT_SIDECAR_BYTES
 
-    loaded_r, loaded_a = _workspace.load_verified_round_capture(
+    loaded_r, loaded_a = ws_seal.load_verified_round_capture(
         run_dir,
         instance="root/develop",
         agent_run_id=run_id,
@@ -2643,12 +2659,12 @@ def test_capture_round_evidence_8mib_multibyte_utf8_two_sided_boundary(
     )
     assert tail_slice == md_bytes[-4096:]
     # Idempotent retry at ~8 MiB boundary must succeed identically.
-    assert _workspace.capture_round_evidence(run_dir, repo, req) == (receipt, artifact)
+    assert ws_capture.capture_round_evidence(run_dir, repo, req) == (receipt, artifact)
 
     # Exact 8_388_608 B passes two-sided producer + reader; 8_388_609 B fails closed before sealing any file.
-    base_receipt = {k: v for k, v in receipt.items() if k not in _workspace._SELF_REF_RECEIPT_KEYS}
+    base_receipt = {k: v for k, v in receipt.items() if k not in ws_report._SELF_REF_RECEIPT_KEYS}
     exact_id = "9" * 32
-    exact_req = _workspace.CaptureRequest(
+    exact_req = ws_identity.CaptureRequest(
         round_num=1,
         instance="root/develop",
         agent_run_id=exact_id,
@@ -2658,20 +2674,20 @@ def test_capture_round_evidence_8mib_multibyte_utf8_two_sided_boundary(
     )
     base_receipt.pop("evidence_manifest_sha256")
     exact_receipt = {**base_receipt, "agent_run_id": exact_id}
-    exact_header = _workspace._format_capture_header(exact_req, exact_receipt) + "\n"
-    remaining = _workspace.MAX_WORKSPACE_ARTIFACT_BYTES - len(exact_header.encode("utf-8"))
+    exact_header = ws_report._format_capture_header(exact_req, exact_receipt) + "\n"
+    remaining = ws_identity.MAX_WORKSPACE_ARTIFACT_BYTES - len(exact_header.encode("utf-8"))
     # Fill remaining bytes with 4-byte emoji + ASCII remainder to land on exact MAX_WORKSPACE_ARTIFACT_BYTES.
     exact_body = ("🚀" * (remaining // 4)) + ("a" * (remaining % 4))
     exact_md = exact_header + exact_body
-    assert len(exact_md.encode("utf-8")) == _workspace.MAX_WORKSPACE_ARTIFACT_BYTES
-    reg_r, reg_a = _workspace._register_workspace_capture(run_dir, exact_req, exact_md, exact_receipt)
-    assert reg_a["size"] == _workspace.MAX_WORKSPACE_ARTIFACT_BYTES
-    assert _workspace.load_verified_round_capture(
+    assert len(exact_md.encode("utf-8")) == ws_identity.MAX_WORKSPACE_ARTIFACT_BYTES
+    reg_r, reg_a = ws_seal._register_workspace_capture(run_dir, exact_req, exact_md, exact_receipt)
+    assert reg_a["size"] == ws_identity.MAX_WORKSPACE_ARTIFACT_BYTES
+    assert ws_seal.load_verified_round_capture(
         run_dir, instance="root/develop", agent_run_id=exact_id, expected_round=1,
     ) == (reg_r, reg_a)
 
     over_id = "0" * 32
-    over_req = _workspace.CaptureRequest(
+    over_req = ws_identity.CaptureRequest(
         round_num=1,
         instance="root/develop",
         agent_run_id=over_id,
@@ -2680,12 +2696,12 @@ def test_capture_round_evidence_8mib_multibyte_utf8_two_sided_boundary(
         evidence_drop_dir=None,
     )
     over_receipt = {**base_receipt, "agent_run_id": over_id}
-    over_header = _workspace._format_capture_header(over_req, over_receipt) + "\n"
-    over_rem = _workspace.MAX_WORKSPACE_ARTIFACT_BYTES - len(over_header.encode("utf-8")) + 1
+    over_header = ws_report._format_capture_header(over_req, over_receipt) + "\n"
+    over_rem = ws_identity.MAX_WORKSPACE_ARTIFACT_BYTES - len(over_header.encode("utf-8")) + 1
     over_md = over_header + ("🚀" * (over_rem // 4)) + ("b" * (over_rem % 4))
-    assert len(over_md.encode("utf-8")) == _workspace.MAX_WORKSPACE_ARTIFACT_BYTES + 1
+    assert len(over_md.encode("utf-8")) == ws_identity.MAX_WORKSPACE_ARTIFACT_BYTES + 1
     with pytest.raises(ValueError, match="exceeds maximum byte limit"):
-        _workspace._register_workspace_capture(run_dir, over_req, over_md, over_receipt)
+        ws_seal._register_workspace_capture(run_dir, over_req, over_md, over_receipt)
     assert not (ws_root / f"ws-{over_id}.md").exists()
     assert not (ws_root / f"ws-{over_id}.receipt.json").exists()
 
@@ -2698,24 +2714,24 @@ def test_portable_workspace_receipt_sizing_and_prewrite_guards(tmp_path: Path) -
 
     # P2 #2: List slicing past max_items appends an explicit omission marker; oversized ASCII diff stat marks truncation.
     status_lines = [f"?? file_{idx:03d}.py" for idx in range(65)]
-    bounded_status = _workspace._bound_json_lines(
+    bounded_status = ws_report._bound_json_lines(
         status_lines,
         max_items=64,
-        max_item_json_bytes=_workspace._MAX_RECEIPT_LINE_JSON_BYTES,
-        max_total_json_bytes=_workspace._MAX_RECEIPT_LIST_JSON_BYTES,
+        max_item_json_bytes=ws_report._MAX_RECEIPT_LINE_JSON_BYTES,
+        max_total_json_bytes=ws_report._MAX_RECEIPT_LIST_JSON_BYTES,
     )
     assert len(bounded_status) == 65 and "1 more entries omitted" in bounded_status[-1]
-    clipped_stat = _workspace._truncate_json_str("x" * 10_000, _workspace._MAX_RECEIPT_STAT_JSON_BYTES)
+    clipped_stat = ws_report._truncate_json_str("x" * 10_000, ws_report._MAX_RECEIPT_STAT_JSON_BYTES)
     assert "...[truncated]" in clipped_stat
-    assert _workspace._json_str_bytes(clipped_stat) <= _workspace._MAX_RECEIPT_STAT_JSON_BYTES
+    assert ws_report._json_str_bytes(clipped_stat) <= ws_report._MAX_RECEIPT_STAT_JSON_BYTES
 
     # P2 #1: Injective non-UTF-8 POSIX byte escaping produces distinct labels even against literal ASCII collisions.
-    lbl_ff = _workspace._sanitize_drop_rel("raw-\udcff.log")
-    lbl_fe = _workspace._sanitize_drop_rel("raw-\udcfe.log")
-    lbl_q = _workspace._sanitize_drop_rel("raw-?.log")
-    lbl_raw_one = _workspace._sanitize_drop_rel("\udcff")
-    lbl_literal_collision = _workspace._sanitize_drop_rel(lbl_raw_one)
-    lbl_double_literal = _workspace._sanitize_drop_rel(lbl_literal_collision)
+    lbl_ff = ws_drops._sanitize_drop_rel("raw-\udcff.log")
+    lbl_fe = ws_drops._sanitize_drop_rel("raw-\udcfe.log")
+    lbl_q = ws_drops._sanitize_drop_rel("raw-?.log")
+    lbl_raw_one = ws_drops._sanitize_drop_rel("\udcff")
+    lbl_literal_collision = ws_drops._sanitize_drop_rel(lbl_raw_one)
+    lbl_double_literal = ws_drops._sanitize_drop_rel(lbl_literal_collision)
     assert len({lbl_ff, lbl_fe, lbl_q, lbl_raw_one, lbl_literal_collision, lbl_double_literal}) == 6
     assert lbl_q == "raw-?.log"
     for lbl in (lbl_ff, lbl_fe, lbl_q, lbl_raw_one, lbl_literal_collision, lbl_double_literal):
@@ -2723,7 +2739,7 @@ def test_portable_workspace_receipt_sizing_and_prewrite_guards(tmp_path: Path) -
 
     # P1 #2, P0 #1 & R2 P0 #1: _register_workspace_capture rejects mismatched identity, missing round_start_head,
     # missing git_status_ok, bool/int mismatch, and > 8 MiB without sealing files.
-    req_b = _workspace.CaptureRequest(
+    req_b = ws_identity.CaptureRequest(
         round_num=1,
         instance="root/develop",
         agent_run_id="b" * 32,
@@ -2738,15 +2754,15 @@ def test_portable_workspace_receipt_sizing_and_prewrite_guards(tmp_path: Path) -
         "round_start_head": None,
         "git_status_ok": True,
     }
-    mismatched_md = _workspace._format_capture_header(req_b, mismatched_receipt) + "\n"
+    mismatched_md = ws_report._format_capture_header(req_b, mismatched_receipt) + "\n"
     with pytest.raises(ValueError, match="identity or git_status_ok"):
-        _workspace._register_workspace_capture(run_dir, req_b, mismatched_md, mismatched_receipt)
+        ws_seal._register_workspace_capture(run_dir, req_b, mismatched_md, mismatched_receipt)
     assert not (ws_root / f"ws-{'b' * 32}.md").exists()
 
     missing_start_head = {"round": 1, "instance": "root/develop", "agent_run_id": "b" * 32, "git_status_ok": True}
     with pytest.raises(ValueError, match="identity or git_status_ok"):
-        _workspace._register_workspace_capture(
-            run_dir, req_b, _workspace._format_capture_header(req_b, missing_start_head) + "\n", missing_start_head,
+        ws_seal._register_workspace_capture(
+            run_dir, req_b, ws_report._format_capture_header(req_b, missing_start_head) + "\n", missing_start_head,
         )
     assert not (ws_root / f"ws-{'b' * 32}.md").exists()
 
@@ -2758,8 +2774,8 @@ def test_portable_workspace_receipt_sizing_and_prewrite_guards(tmp_path: Path) -
         "git_status_ok": False,
     }
     with pytest.raises(ValueError, match="identity or git_status_ok"):
-        _workspace._register_workspace_capture(
-            run_dir, req_b, _workspace._format_capture_header(req_b, no_status_ok) + "\n", no_status_ok,
+        ws_seal._register_workspace_capture(
+            run_dir, req_b, ws_report._format_capture_header(req_b, no_status_ok) + "\n", no_status_ok,
         )
 
     false_receipt = {
@@ -2774,16 +2790,16 @@ def test_portable_workspace_receipt_sizing_and_prewrite_guards(tmp_path: Path) -
         **false_receipt,
         "captured_evidence_files": [{"path": "empty.log", "bytes": 0, "included": 0, "truncated": False}],
     }
-    false_md = _workspace._format_capture_header(req_b, false_receipt) + "\n"
-    with pytest.raises(ValueError, match="embedded receipt differs"):
-        _workspace._register_workspace_capture(run_dir, req_b, false_md, zero_receipt)
+    false_md = ws_report._format_capture_header(req_b, false_receipt) + "\n"
+    with pytest.raises(ValueError, match="receipt differs"):
+        ws_seal._register_workspace_capture(run_dir, req_b, false_md, zero_receipt)
     assert not (ws_root / f"ws-{'b' * 32}.md").exists()
 
-    header = _workspace._format_capture_header(req_b, false_receipt) + "\n"
-    over_rem = _workspace.MAX_WORKSPACE_ARTIFACT_BYTES - len(header.encode("utf-8")) + 1
+    header = ws_report._format_capture_header(req_b, false_receipt) + "\n"
+    over_rem = ws_identity.MAX_WORKSPACE_ARTIFACT_BYTES - len(header.encode("utf-8")) + 1
     over_md = header + ("🚀" * (over_rem // 4)) + ("x" * (over_rem % 4))
     with pytest.raises(ValueError, match="exceeds maximum byte limit"):
-        _workspace._register_workspace_capture(run_dir, req_b, over_md, false_receipt)
+        ws_seal._register_workspace_capture(run_dir, req_b, over_md, false_receipt)
     assert not (ws_root / f"ws-{'b' * 32}.md").exists()
 
 
@@ -2794,34 +2810,34 @@ def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_d
     """Regression coverage for P0 #1-#2 and P1 #1, #4-#6 (type-sensitive sidecar, unborn start HEAD, rollback, timeout & retry graph)."""
     import hashlib
 
-    from ergora.autopilot import _dispatch, _scheduler, _store
+    from ergora.autopilot import _scheduler, _store
 
-    # --- P0 #1: Sidecar bool/int tampering (included: 1 vs embedded included: true) must fail verification ---
+    # --- P0 #1: Sidecar bool/int tampering (included: 1 vs sealed included: true) must fail verification ---
     repo = tmp_path / "repo-p0"
     _init_git_repo(repo)
-    head = _workspace.git_head(repo)
+    head = ws_identity.git_head(repo)
     assert head is not None
     run_dir = tmp_path / "run-p0"
     (run_dir / "artifacts").mkdir(parents=True)
     run_id = "d" * 32
-    drop_dir, drop_ident = _workspace.create_round_evidence_dir(run_dir, 1, run_id)
+    drop_dir, drop_ident = ws_drops.create_round_evidence_dir(run_dir, 1, run_id)
     (drop_dir / "empty.log").write_bytes(b"")
     if os.name == "posix":
         with open(os.fsencode(drop_dir) + b"/raw-\xff.log", "wb") as f:
             f.write(b"a\n")
         with open(os.fsencode(drop_dir) + b"/raw-?.log", "wb") as f:
             f.write(b"b\n")
-    req = _workspace.CaptureRequest(
+    req = ws_identity.CaptureRequest(
         round_num=1,
         instance="root/develop",
         agent_run_id=run_id,
         baseline_head=head,
         round_start_head=head,
         evidence_drop_dir=drop_dir,
-        expected_identity=_workspace.workspace_identity(repo),
+        expected_identity=ws_identity.workspace_identity(repo),
         expected_drop_identity=drop_ident,
     )
-    receipt, _ = _workspace.capture_round_evidence(run_dir, repo, req)
+    receipt, _ = ws_capture.capture_round_evidence(run_dir, repo, req)
     paths = [item["path"] for item in receipt["captured_evidence_files"]]
     assert len(paths) == len(set(paths))  # P2 #1: distinct labels for raw-\xff.log vs raw-?.log
 
@@ -2835,7 +2851,7 @@ def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_d
     sidecar_path.write_text(json.dumps(tampered), encoding="utf-8")
     sidecar_path.chmod(0o400)
     with pytest.raises(ValueError, match="disagrees with the sealed artifact receipt"):
-        _workspace.load_verified_round_capture(
+        ws_seal.load_verified_round_capture(
             run_dir, instance="root/develop", agent_run_id=run_id, expected_round=1,
         )
 
@@ -2848,7 +2864,7 @@ def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_d
     sidecar_path.write_text(json.dumps(tampered), encoding="utf-8")
     sidecar_path.chmod(0o400)
     with pytest.raises(ValueError, match="differs from its reserved attempt"):
-        _workspace.load_verified_round_capture(
+        ws_seal.load_verified_round_capture(
             run_dir,
             instance="root/develop",
             agent_run_id=run_id,
@@ -2859,7 +2875,7 @@ def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_d
     state_unborn = State(tmp_path / "home-unborn")
     repo_unborn = tmp_path / "repo-unborn"
     _init_git_repo(repo_unborn)
-    head_a = _workspace.git_head(repo_unborn)
+    head_a = ws_identity.git_head(repo_unborn)
     assert head_a is not None
     projects.create(state_unborn, "unborn-demo", repo_unborn)
     run_unborn = engine.start_run(
@@ -2888,7 +2904,7 @@ def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_d
 
     # --- P1 #1: Block-table collision rolls back newly created .md without deleting pre-existing verified .md ---
     rb_id = "c" * 32
-    rb_req = _workspace.CaptureRequest(
+    rb_req = ws_identity.CaptureRequest(
         round_num=1,
         instance="root/develop",
         agent_run_id=rb_id,
@@ -2903,7 +2919,7 @@ def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_d
         "round_start_head": head,
         "git_status_ok": True,
     }
-    rb_md = _workspace._format_capture_header(rb_req, rb_receipt) + "\n"
+    rb_md = ws_report._format_capture_header(rb_req, rb_receipt) + "\n"
     rb_sha = hashlib.sha256(rb_md.encode("utf-8")).hexdigest()
     blocks_dir = run_dir / "artifacts" / "blocks"
     blocks_dir.mkdir(parents=True, exist_ok=True)
@@ -2911,7 +2927,7 @@ def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_d
     bad_table.write_bytes(b"")  # Corrupted empty block table collides with register().
     ws_root = run_dir / "artifacts" / "workspace"
     with pytest.raises(ValueError, match="wrong block count"):
-        _workspace._register_workspace_capture(run_dir, rb_req, rb_md, rb_receipt)
+        ws_seal._register_workspace_capture(run_dir, rb_req, rb_md, rb_receipt)
     assert not (ws_root / f"ws-{rb_id}.md").exists()
     assert not (ws_root / f"ws-{rb_id}.receipt.json").exists()
     bad_table.unlink()
@@ -2941,13 +2957,13 @@ def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_d
     null_table["admission"]["resolved_timeouts"] = None
     assert _agent_receipts.extended_wall_grant(null_table, exec_leaf) is None
     with pytest.raises(ValueError, match="missing its frozen timeout policy"):
-        _dispatch._frozen_timeout_policy(null_table, "root/execute", composition=comp_opt)
+        _tickets._frozen_timeout_policy(null_table, "root/execute", manifest={"composition": comp_opt})
 
     deleted_table = json.loads(json.dumps(admitted))
     deleted_table["admission"].pop("resolved_timeouts")
     assert _agent_receipts.extended_wall_grant(deleted_table, exec_leaf) is None
     with pytest.raises(ValueError, match="missing its frozen timeout policy"):
-        _dispatch._frozen_timeout_policy(deleted_table, "root/execute", composition=comp_opt)
+        _tickets._frozen_timeout_policy(deleted_table, "root/execute", manifest={"composition": comp_opt})
 
     forged_overridden = json.loads(json.dumps(admitted))
     forged_overridden["admission"]["resolved_timeouts"]["root/execute"]["leaf_timeout_seconds"] = {
@@ -2956,7 +2972,7 @@ def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_d
     }
     assert _agent_receipts.extended_wall_grant(forged_overridden, exec_leaf) is None
     with pytest.raises(ValueError, match="differs from declared timeout override"):
-        _dispatch._frozen_timeout_policy(forged_overridden, "root/execute", composition=comp_opt)
+        _tickets._frozen_timeout_policy(forged_overridden, "root/execute", manifest={"composition": comp_opt})
 
     forged_bad_source = json.loads(json.dumps(admitted))
     forged_bad_source["admission"]["resolved_timeouts"]["root/review"]["leaf_timeout_seconds"] = {
@@ -2965,7 +2981,7 @@ def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_d
     }
     assert _agent_receipts.extended_wall_grant(forged_bad_source, rev_leaf) is None
     with pytest.raises(ValueError, match="invalid workflow_defaults source"):
-        _dispatch._frozen_timeout_policy(forged_bad_source, "root/review", composition=comp_opt)
+        _tickets._frozen_timeout_policy(forged_bad_source, "root/review", manifest={"composition": comp_opt})
 
     # Non-optimization workflow (dev-loop, 2400s default) cannot forge a 4200s workflow_defaults['root'] grant.
     run_dir_dev = _store.run_dir(state_unborn, run_unborn["run_id"])
@@ -2977,7 +2993,7 @@ def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_d
         "source": "workflow_defaults['root'].leaf_timeout_seconds",
     }
     with pytest.raises(ValueError, match="requires a frozen timeout policy"):
-        _dispatch._frozen_timeout_policy(forged_dev, "root/develop", composition=comp_dev)
+        _tickets._frozen_timeout_policy(forged_dev, "root/develop", manifest={"composition": comp_dev})
 
     # --- P1 #5 & P1 #6: Retry validates timeout policies AND frozen depends_on BEFORE mutating status="running" ---
     state_r = State(tmp_path / "home-p1-56")
@@ -3067,7 +3083,7 @@ def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_d
     sidecar_path.write_text(json.dumps(sidecar_bool), encoding="utf-8")
     sidecar_path.chmod(0o400)
     with pytest.raises(ValueError, match="handle differs from its verified metadata"):
-        _workspace.load_verified_round_capture(
+        ws_seal.load_verified_round_capture(
             run_dir, instance="root/develop", agent_run_id=run_id, expected_round=1,
         )
     # Restore sidecar, then test R2 P0 #1: missing round_start_head key must NOT match expected_start_head=None.
@@ -3077,7 +3093,7 @@ def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_d
     sidecar_path.write_text(json.dumps(sidecar_bool), encoding="utf-8")
     sidecar_path.chmod(0o400)
     with pytest.raises(ValueError, match="differs from its reserved attempt"):
-        _workspace.load_verified_round_capture(
+        ws_seal.load_verified_round_capture(
             run_dir, instance="root/develop", agent_run_id=run_id, expected_round=1, expected_start_head=None,
         )
 
@@ -3094,7 +3110,7 @@ def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_d
         return _boom
 
     md_sync_id = "5" * 32
-    md_sync_req = _workspace.CaptureRequest(
+    md_sync_req = ws_identity.CaptureRequest(
         round_num=1,
         instance="root/develop",
         agent_run_id=md_sync_id,
@@ -3109,20 +3125,20 @@ def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_d
         "round_start_head": head,
         "git_status_ok": True,
     }
-    md_sync_md = _workspace._format_capture_header(md_sync_req, md_sync_receipt) + "\n"
+    md_sync_md = ws_report._format_capture_header(md_sync_req, md_sync_receipt) + "\n"
     sync_calls = 0
     with monkeypatch.context() as mp:
-        mp.setattr(_workspace, "fsync_directory", fail_on_call(1))
+        mp.setattr(ws_evidence, "fsync_directory", fail_on_call(1))
         with pytest.raises(OSError, match="simulated dir fsync failure"):
-            _workspace._register_workspace_capture(run_dir, md_sync_req, md_sync_md, md_sync_receipt)
+            ws_seal._register_workspace_capture(run_dir, md_sync_req, md_sync_md, md_sync_receipt)
     assert not (ws_root / f"ws-{md_sync_id}.md").exists()
     assert not (ws_root / f"ws-{md_sync_id}.receipt.json").exists()
 
     sync_calls = 0
     with monkeypatch.context() as mp:
-        mp.setattr(_workspace, "fsync_directory", fail_on_call(2))
+        mp.setattr(ws_evidence, "fsync_directory", fail_on_call(2))
         with pytest.raises(OSError, match="simulated dir fsync failure"):
-            _workspace._register_workspace_capture(run_dir, md_sync_req, md_sync_md, md_sync_receipt)
+            ws_seal._register_workspace_capture(run_dir, md_sync_req, md_sync_md, md_sync_receipt)
     assert not (ws_root / f"ws-{md_sync_id}.md").exists()
     assert not (ws_root / f"ws-{md_sync_id}.receipt.json").exists()
 
@@ -3130,7 +3146,7 @@ def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_d
     bumped_override = json.loads(json.dumps(admitted))
     bumped_override["admission"]["resolved_timeouts"]["root/execute"]["leaf_timeout_seconds"]["value"] = 3600
     with pytest.raises(ValueError, match="differs from declared timeout override"):
-        _dispatch._frozen_timeout_policy(bumped_override, "root/execute", composition=comp_opt)
+        _tickets._frozen_timeout_policy(bumped_override, "root/execute", manifest={"composition": comp_opt})
 
     manifest_opt = workflow_definitions.inspect_manifest(run_dir_opt / "manifest", material=True)
     real_presets_by_id = workflow_definitions.presets_by_id()
@@ -3138,7 +3154,7 @@ def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_d
     updated_presets["training-optimization-loop"]["root"]["digest"] = "f" * 64
     with monkeypatch.context() as mp:
         mp.setattr(workflow_definitions, "presets_by_id", lambda: updated_presets)
-        preserved = _dispatch._frozen_timeout_policy(
+        preserved = _tickets._frozen_timeout_policy(
             admitted, "root/review", run_dir=run_dir_opt, manifest=manifest_opt,
         )
     assert preserved["leaf_timeout_seconds"]["value"] == 4200
@@ -3180,7 +3196,7 @@ def test_codex_r3_admitted_membership_start_head_derived_index_exit_rollback_and
     import errno
     import hashlib
 
-    from ergora.autopilot import _dispatch, _scheduler, _store
+    from ergora.autopilot import _scheduler, _store
     from ergora.definitions import workflows as workflow_definitions
     from ergora.storage.assets import canonical_json_bytes
 
@@ -3213,7 +3229,7 @@ def test_codex_r3_admitted_membership_start_head_derived_index_exit_rollback_and
     with _store.state_lock(spec_dir):
         _store.save_run_state(spec_dir, spec_doc)
     with pytest.raises(ValueError, match="admitted leaf bindings|frozen (manifest|graph)"):
-        _store.bind_frozen_review_requirements(spec_dir, spec_doc, complete=True)
+        _admission.bind_frozen_review_requirements(spec_dir, spec_doc, complete=True)
     manifest_spec = workflow_definitions.inspect_manifest(
         spec_dir / "manifest", material=True, include_inventory=True,
     )
@@ -3229,7 +3245,7 @@ def test_codex_r3_admitted_membership_start_head_derived_index_exit_rollback_and
     # --- R3 P0 #2 & P0 #3: Readback without expected_start_head rejects missing round_start_head; validator rejects derived_index ---
     repo = tmp_path / "repo-r3-ws"
     _init_git_repo(repo)
-    head = _workspace.git_head(repo)
+    head = ws_identity.git_head(repo)
     assert head is not None
     run_dir = tmp_path / "run-r3-ws"
     (run_dir / "artifacts").mkdir(parents=True)
@@ -3257,7 +3273,7 @@ def test_codex_r3_admitted_membership_start_head_derived_index_exit_rollback_and
     md_path.write_bytes(missing_raw)
     md_path.chmod(0o400)
     provenance = {"instance": "root/develop", "run_id": missing_id, "round": 1}
-    handle = _workspace.LocalReadOnlyArtifactStore().register(
+    handle = ws_seal.LocalReadOnlyArtifactStore().register(
         ws_root,
         md_path.name,
         block_table_dir=run_dir / "artifacts" / "blocks",
@@ -3285,7 +3301,7 @@ def test_codex_r3_admitted_membership_start_head_derived_index_exit_rollback_and
     )
     sidecar_path.chmod(0o400)
     with pytest.raises(ValueError, match="differs from its reserved attempt"):
-        _workspace.load_verified_round_capture(run_dir, instance="root/develop", agent_run_id=missing_id, expected_round=1)
+        ws_seal.load_verified_round_capture(run_dir, instance="root/develop", agent_run_id=missing_id, expected_round=1)
 
     # R3 P0 #3: Schema-valid non-null derived_index in workspace handle must be rejected by validate_workspace_artifact_entry.
     derived_handle = {
@@ -3323,11 +3339,11 @@ def test_codex_r3_admitted_membership_start_head_derived_index_exit_rollback_and
     hist_opt["admission"].pop("resolved_timeouts_sha256", None)
     manifest_opt = workflow_definitions.inspect_manifest(opt_dir / "manifest", material=True)
     with pytest.raises(ValueError, match="requires a frozen timeout policy"):
-        _dispatch._frozen_timeout_policy(hist_opt, "root/review", run_dir=opt_dir, manifest=manifest_opt)
+        _tickets._frozen_timeout_policy(hist_opt, "root/review", run_dir=opt_dir, manifest=manifest_opt)
 
     # --- R3 P1 #2 & R4 P1 #1: Exit lstat EIO rolls back new files; directory swap before sidecar preserves dir A and leaves dir B empty ---
     eio_id = "f" * 32
-    eio_req = _workspace.CaptureRequest(
+    eio_req = ws_identity.CaptureRequest(
         round_num=1,
         instance="root/develop",
         agent_run_id=eio_id,
@@ -3342,7 +3358,7 @@ def test_codex_r3_admitted_membership_start_head_derived_index_exit_rollback_and
         "round_start_head": head,
         "git_status_ok": True,
     }
-    eio_md = _workspace._format_capture_header(eio_req, eio_receipt) + "\n"
+    eio_md = ws_report._format_capture_header(eio_req, eio_receipt) + "\n"
     orig_lstat = Path.lstat
 
     def _fail_exit_lstat(self: Path):
@@ -3353,19 +3369,19 @@ def test_codex_r3_admitted_membership_start_head_derived_index_exit_rollback_and
     with monkeypatch.context() as mp:
         mp.setattr(Path, "lstat", _fail_exit_lstat)
         with pytest.raises(OSError, match="simulated exit lstat EIO"):
-            _workspace._register_workspace_capture(run_dir, eio_req, eio_md, eio_receipt)
+            ws_seal._register_workspace_capture(run_dir, eio_req, eio_md, eio_receipt)
     assert not (ws_root / f"ws-{eio_id}.md").exists()
     assert not (ws_root / f"ws-{eio_id}.receipt.json").exists()
 
     # R4 P1 #1: Repeat registration with directory A swapped to directory B right before sidecar link preserves A's sidecar and writes nothing to B.
     swap_dir = tmp_path / "run-r4-swap"
     (swap_dir / "artifacts").mkdir(parents=True)
-    _workspace._register_workspace_capture(swap_dir, eio_req, eio_md, eio_receipt)
+    ws_seal._register_workspace_capture(swap_dir, eio_req, eio_md, eio_receipt)
     dir_a = swap_dir / "artifacts" / "workspace"
     dir_a_archived = swap_dir / "artifacts" / "workspace-a-archived"
     dir_b_replacement = swap_dir / "artifacts" / "workspace-b-empty"
     dir_b_replacement.mkdir(mode=0o700)
-    orig_check_controls = _workspace._check_capture_controls
+    orig_check_controls = ws_identity._check_capture_controls
 
     def _swap_before_sidecar(deadline, stop_requested):
         orig_check_controls(deadline, stop_requested)
@@ -3374,9 +3390,9 @@ def test_codex_r3_admitted_membership_start_head_derived_index_exit_rollback_and
             dir_b_replacement.rename(dir_a)
 
     with monkeypatch.context() as mp:
-        mp.setattr(_workspace, "_check_capture_controls", _swap_before_sidecar)
+        mp.setattr(ws_identity, "_check_capture_controls", _swap_before_sidecar)
         with pytest.raises(ValueError, match="Directory changed during publication"):
-            _workspace._register_workspace_capture(swap_dir, eio_req, eio_md, eio_receipt)
+            ws_seal._register_workspace_capture(swap_dir, eio_req, eio_md, eio_receipt)
     assert (dir_a_archived / f"ws-{eio_id}.md").exists()
     assert (dir_a_archived / f"ws-{eio_id}.receipt.json").exists()
     assert not (dir_a / f"ws-{eio_id}.md").exists()
@@ -3384,7 +3400,7 @@ def test_codex_r3_admitted_membership_start_head_derived_index_exit_rollback_and
 
     # R5 P1 #1: Temporary directory swap around LocalReadOnlyArtifactStore.register() returning mismatched handle digest fails closed.
     mismatch_id = "1" * 32
-    mismatch_req = _workspace.CaptureRequest(
+    mismatch_req = ws_identity.CaptureRequest(
         round_num=1,
         instance="root/develop",
         agent_run_id=mismatch_id,
@@ -3399,36 +3415,36 @@ def test_codex_r3_admitted_membership_start_head_derived_index_exit_rollback_and
         "round_start_head": head,
         "git_status_ok": True,
     }
-    mismatch_md = _workspace._format_capture_header(mismatch_req, mismatch_receipt) + "\n"
-    orig_register = _workspace.LocalReadOnlyArtifactStore.register
+    mismatch_md = ws_report._format_capture_header(mismatch_req, mismatch_receipt) + "\n"
+    orig_register = ws_seal.LocalReadOnlyArtifactStore.register
 
     def _register_wrong_digest(self, *args, **kwargs):
         res = orig_register(self, *args, **kwargs)
         return {**res, "sha256": "0" * 64}
 
     with monkeypatch.context() as mp:
-        mp.setattr(_workspace.LocalReadOnlyArtifactStore, "register", _register_wrong_digest)
+        mp.setattr(ws_seal.LocalReadOnlyArtifactStore, "register", _register_wrong_digest)
         with pytest.raises(ValueError, match="handle differs from verified host capture"):
-            _workspace._register_workspace_capture(run_dir, mismatch_req, mismatch_md, mismatch_receipt)
+            ws_seal._register_workspace_capture(run_dir, mismatch_req, mismatch_md, mismatch_receipt)
     assert not (ws_root / f"ws-{mismatch_id}.md").exists()
     assert not (ws_root / f"ws-{mismatch_id}.receipt.json").exists()
 
     # R5 P1 #2: POSIX without dir_fd-capable publication fails closed before publishing instead of falling back to pathname unlink.
     with monkeypatch.context() as mp:
-        mp.setattr(_workspace, "_supports_dir_fd_publish", lambda: False)
+        mp.setattr(ws_evidence, "_supports_dir_fd_publish", lambda: False)
         with pytest.raises(OSError, match="dir_fd-capable publication"):
-            _workspace._register_workspace_capture(run_dir, mismatch_req, mismatch_md, mismatch_receipt)
+            ws_seal._register_workspace_capture(run_dir, mismatch_req, mismatch_md, mismatch_receipt)
     assert not (ws_root / f"ws-{mismatch_id}.md").exists()
     assert not (ws_root / f"ws-{mismatch_id}.receipt.json").exists()
 
     # --- R3 P2 #1: Distinct >1024-byte paths retain distinct hash-tagged inventory labels ---
     long_dir = "/".join(["d" * 400, "e" * 400, "f" * 400])
-    lbl_ff = _workspace._truncate_inventory_path(f"{long_dir}/raw-bytes:ff", 1024)
-    lbl_fe = _workspace._truncate_inventory_path(f"{long_dir}/raw-bytes:fe", 1024)
+    lbl_ff = ws_report._truncate_inventory_path(f"{long_dir}/raw-bytes:ff", 1024)
+    lbl_fe = ws_report._truncate_inventory_path(f"{long_dir}/raw-bytes:fe", 1024)
     assert lbl_ff != lbl_fe
     assert "...#" in lbl_ff and "...#" in lbl_fe
-    assert _workspace._json_str_bytes(lbl_ff) <= 1024
-    assert _workspace._json_str_bytes(lbl_fe) <= 1024
+    assert ws_report._json_str_bytes(lbl_ff) <= 1024
+    assert ws_report._json_str_bytes(lbl_fe) <= 1024
 
 
 def test_training_optimization_fork_runs_blind_propose_then_pauses_without_workspace_dir(tmp_path: Path) -> None:
@@ -3626,7 +3642,7 @@ def test_evidence_capture_prioritizes_small_receipts_over_multimb_traces_and_sub
     head1 = _init_git_repo(repo1)
     run_dir1.mkdir()
     run_id1 = "1" * 32
-    drop1, drop_ident1 = _workspace.create_round_evidence_dir(run_dir1, 1, run_id1)
+    drop1, drop_ident1 = ws_drops.create_round_evidence_dir(run_dir1, 1, run_id1)
     big_trace = b'{"traceEvents":[' + b"a" * (2 * 1024 * 1024) + b"]}\n"
     for idx in range(14):
         (drop1 / f"00_profiler_trace_{idx:02d}.json").write_bytes(big_trace)
@@ -3640,24 +3656,24 @@ def test_evidence_capture_prioritizes_small_receipts_over_multimb_traces_and_sub
     for name, body in small_receipts.items():
         (drop1 / name).write_text(body, encoding="utf-8")
 
-    receipt1, artifact1 = _workspace.capture_round_evidence(
+    receipt1, artifact1 = ws_capture.capture_round_evidence(
         run_dir1,
         repo1,
-        _workspace.CaptureRequest(
+        ws_identity.CaptureRequest(
             round_num=1,
             instance="root/execute",
             agent_run_id=run_id1,
             baseline_head=head1,
             round_start_head=head1,
             evidence_drop_dir=drop1,
-            expected_identity=_workspace.workspace_identity(repo1),
+            expected_identity=ws_identity.workspace_identity(repo1),
             expected_drop_identity=drop_ident1,
         ),
     )
-    assert _workspace.load_verified_round_capture(
+    assert ws_seal.load_verified_round_capture(
         run_dir1, instance="root/execute", agent_run_id=run_id1, expected_round=1,
     ) == (receipt1, artifact1)
-    assert artifact1["size"] <= _workspace.MAX_WORKSPACE_ARTIFACT_BYTES
+    assert artifact1["size"] <= ws_identity.MAX_WORKSPACE_ARTIFACT_BYTES
     assert receipt1["evidence_omitted_by_budget"] > 0
     captured_by_path1 = {item["path"]: item for item in receipt1["captured_evidence_files"]}
     for name in small_receipts:
@@ -3673,7 +3689,7 @@ def test_evidence_capture_prioritizes_small_receipts_over_multimb_traces_and_sub
     head2 = _init_git_repo(repo2)
     run_dir2.mkdir()
     run_id2 = "2" * 32
-    drop2, drop_ident2 = _workspace.create_round_evidence_dir(run_dir2, 1, run_id2)
+    drop2, drop_ident2 = ws_drops.create_round_evidence_dir(run_dir2, 1, run_id2)
     for idx in range(60):
         (drop2 / f"probe_{idx:02d}.log").write_text(f"top-level probe {idx}\n", encoding="utf-8")
     for sub in ("A", "C"):
@@ -3681,30 +3697,30 @@ def test_evidence_capture_prioritizes_small_receipts_over_multimb_traces_and_sub
         for idx in range(10):
             (drop2 / sub / f"step_{idx:02d}.log").write_text(f"{sub}-log-{idx}\n", encoding="utf-8")
 
-    receipt2, artifact2 = _workspace.capture_round_evidence(
+    receipt2, artifact2 = ws_capture.capture_round_evidence(
         run_dir2,
         repo2,
-        _workspace.CaptureRequest(
+        ws_identity.CaptureRequest(
             round_num=1,
             instance="root/execute",
             agent_run_id=run_id2,
             baseline_head=head2,
             round_start_head=head2,
             evidence_drop_dir=drop2,
-            expected_identity=_workspace.workspace_identity(repo2),
+            expected_identity=ws_identity.workspace_identity(repo2),
             expected_drop_identity=drop_ident2,
         ),
     )
-    assert _workspace.load_verified_round_capture(
+    assert ws_seal.load_verified_round_capture(
         run_dir2, instance="root/execute", agent_run_id=run_id2, expected_round=1,
     ) == (receipt2, artifact2)
-    grants = _store.verify_workspace_artifact_grants(run_dir2, [artifact2], verify=True)
+    grants = _grants.verify_workspace_artifact_grants(run_dir2, [artifact2], receipts={})
     index_path = f"workspace/evidence-{run_id2}/INDEX.md"
     assert grants[index_path]["handle"]["size_bytes"] <= 4096
     assert "CONTENTS.md" in (run_dir2 / "artifacts" / index_path).read_text()
     assert len(grants) == 67 and mcp.remaining_external_slots(grants) == 31
     paths2 = {item["path"] for item in receipt2["captured_evidence_files"]}
-    assert len(paths2) == _workspace.MAX_EVIDENCE_FILES == 64
+    assert len(paths2) == ws_drops.MAX_EVIDENCE_FILES == 64
     assert sum(p.startswith("A/") for p in paths2) == 10
     assert sum(p.startswith("C/") for p in paths2) == 10
     assert receipt2["evidence_files_discovered"] == 80
@@ -3719,7 +3735,7 @@ def test_evidence_capture_prioritizes_small_receipts_over_multimb_traces_and_sub
         (60, ("oracle.json", "profiling_results.log")),
     ), 6):
         rid = str(number) * 32
-        folder, identity = _workspace.create_round_evidence_dir(run_dir2, 1, rid)
+        folder, identity = ws_drops.create_round_evidence_dir(run_dir2, 1, rid)
         for idx in range(helpers):
             (folder / f"00_helper_{idx:02}.sh").write_text("echo helper")
         for idx in range(70):
@@ -3729,14 +3745,14 @@ def test_evidence_capture_prioritizes_small_receipts_over_multimb_traces_and_sub
             (folder / sub / "step.log").write_text("step")
         for name in names:
             (folder / "z_results" / name).write_text(f"verified {name}")
-        capture = _workspace.capture_round_evidence(
-            run_dir2, repo2, _workspace.CaptureRequest(
+        capture = ws_capture.capture_round_evidence(
+            run_dir2, repo2, ws_identity.CaptureRequest(
                 round_num=1, instance="root/execute", agent_run_id=rid,
                 baseline_head=head2, round_start_head=head2, evidence_drop_dir=folder,
                 expected_drop_identity=identity,
             ),
         )
-        assert _workspace.load_verified_round_capture(
+        assert ws_seal.load_verified_round_capture(
             run_dir2, instance="root/execute", agent_run_id=rid, expected_round=1,
         ) == capture
         inventory = {item["path"] for item in capture[0]["captured_evidence_files"] if item["included"]}
@@ -3755,7 +3771,7 @@ def test_evidence_capture_prioritizes_small_receipts_over_multimb_traces_and_sub
         rdir = tmp_path / f"run-{tag}"
         rdir.mkdir()
         rid = f"{tag[:4]}".ljust(32, "0")
-        ddir, dident = _workspace.create_round_evidence_dir(rdir, 1, rid)
+        ddir, dident = ws_drops.create_round_evidence_dir(rdir, 1, rid)
         groups = 17 if total_files >= 2048 else (3 if total_files > 128 else 0)
         folders = [ddir / str(idx) for idx in range(groups)]
         for folder in folders:
@@ -3763,17 +3779,17 @@ def test_evidence_capture_prioritizes_small_receipts_over_multimb_traces_and_sub
         for idx in range(total_files - groups):
             parent = folders[idx % groups] if groups else ddir
             (parent / f"f_{idx:04d}.log").write_text(f"val={idx}\n", encoding="utf-8")
-        rec, art = _workspace.capture_round_evidence(
+        rec, art = ws_capture.capture_round_evidence(
             rdir,
             repo1,
-            _workspace.CaptureRequest(
+            ws_identity.CaptureRequest(
                 round_num=1,
                 instance="root/execute",
                 agent_run_id=rid,
                 baseline_head=head1,
                 round_start_head=head1,
                 evidence_drop_dir=ddir,
-                expected_identity=_workspace.workspace_identity(repo1),
+                expected_identity=ws_identity.workspace_identity(repo1),
                 expected_drop_identity=dident,
             ),
         )
@@ -3799,7 +3815,7 @@ def test_evidence_capture_rejects_links_fifos_replacement_race_stop_and_sidecar_
     head = _init_git_repo(repo)
     run_dir.mkdir()
     run_id = "3" * 32
-    drop, drop_ident = _workspace.create_round_evidence_dir(run_dir, 1, run_id)
+    drop, drop_ident = ws_drops.create_round_evidence_dir(run_dir, 1, run_id)
 
     outside_secret = tmp_path / "secret.txt"
     outside_secret.write_text("FORBIDDEN_OUTSIDE_SECRET\n", encoding="utf-8")
@@ -3811,7 +3827,7 @@ def test_evidence_capture_rejects_links_fifos_replacement_race_stop_and_sidecar_
         os.mkfifo(drop / "pipe.fifo")
 
     # Simulate replacement race between Phase 1 discovery and Phase 2 reopen.
-    orig_select = _workspace._select_drop_candidates
+    orig_select = ws_drops._select_drop_candidates
 
     def _raced_select(discovered: list[Any]) -> tuple[list[Any], int]:
         raced = drop / "raced_receipt.log"
@@ -3822,22 +3838,22 @@ def test_evidence_capture_rejects_links_fifos_replacement_race_stop_and_sidecar_
                 replacement.replace(raced)
         return orig_select(discovered)
 
-    monkeypatch.setattr(_workspace, "_select_drop_candidates", _raced_select)
-    receipt, artifact = _workspace.capture_round_evidence(
+    monkeypatch.setattr(ws_drops, "_select_drop_candidates", _raced_select)
+    receipt, artifact = ws_capture.capture_round_evidence(
         run_dir,
         repo,
-        _workspace.CaptureRequest(
+        ws_identity.CaptureRequest(
             round_num=1,
             instance="root/execute",
             agent_run_id=run_id,
             baseline_head=head,
             round_start_head=head,
             evidence_drop_dir=drop,
-            expected_identity=_workspace.workspace_identity(repo),
+            expected_identity=ws_identity.workspace_identity(repo),
             expected_drop_identity=drop_ident,
         ),
     )
-    monkeypatch.setattr(_workspace, "_select_drop_candidates", orig_select)
+    monkeypatch.setattr(ws_drops, "_select_drop_candidates", orig_select)
     md = (run_dir / "artifacts" / artifact["uri"]).read_text(encoding="utf-8")
     assert "VERIFIED_OK" in md
     assert "FORBIDDEN_OUTSIDE_SECRET" not in md
@@ -3847,59 +3863,59 @@ def test_evidence_capture_rejects_links_fifos_replacement_race_stop_and_sidecar_
 
     # Interrupt within the public capture path and reuse the same reservation.
     retry_id = "5" * 32
-    retry_drop, retry_identity = _workspace.create_round_evidence_dir(run_dir, 1, retry_id)
+    retry_drop, retry_identity = ws_drops.create_round_evidence_dir(run_dir, 1, retry_id)
     (retry_drop / "receipt.log").write_text("retained")
     for phase in ("discovery", "read"):
         stopped = []
 
         target = "_scan_bounded_entries" if phase == "discovery" else "_select_drop_candidates"
-        original = getattr(_workspace, target)
+        original = getattr(ws_drops, target)
 
         def interrupt(*args, signal=stopped, operation=original, **kwargs):
             signal.append(True)
             return operation(*args, **kwargs)
 
-        request = _workspace.CaptureRequest(
+        request = ws_identity.CaptureRequest(
             round_num=1, instance="root/execute", agent_run_id=retry_id,
             baseline_head=head, round_start_head=head, evidence_drop_dir=retry_drop,
             expected_drop_identity=retry_identity, stop_requested=lambda signal=stopped: bool(signal),
         )
         with monkeypatch.context() as patch:
-            patch.setattr(_workspace, target, interrupt)
-            with pytest.raises(_workspace.CaptureStoppedError):
-                _workspace.capture_round_evidence(run_dir, repo, request)
+            patch.setattr(ws_drops, target, interrupt)
+            with pytest.raises(ws_identity.CaptureStoppedError):
+                ws_capture.capture_round_evidence(run_dir, repo, request)
         assert not list((run_dir / "artifacts").rglob(f"*{retry_id}*"))
     stopped.clear()
-    recovered, _ = _workspace.capture_round_evidence(run_dir, repo, request)
+    recovered, _ = ws_capture.capture_round_evidence(run_dir, repo, request)
     assert recovered["captured_evidence_files"][0]["included"]
 
     # 64 long escaped filenames + large git metadata remain within sidecar (256 KiB) and artifact (8 MiB) limits.
     run_dir_big = tmp_path / "run-big"
     run_dir_big.mkdir()
     run_id_big = "4" * 32
-    drop_big, drop_ident_big = _workspace.create_round_evidence_dir(run_dir_big, 1, run_id_big)
+    drop_big, drop_ident_big = ws_drops.create_round_evidence_dir(run_dir_big, 1, run_id_big)
     nested = drop_big / ("d" * 40) / ("e" * 40)
     nested.mkdir(parents=True)
     for idx in range(64):
         (nested / (f"receipt_{idx:02d}_" + "q" * 80 + ".log")).write_text(f"ok-{idx}\n", encoding="utf-8")
-    rec_big, art_big = _workspace.capture_round_evidence(
+    rec_big, art_big = ws_capture.capture_round_evidence(
         run_dir_big,
         repo,
-        _workspace.CaptureRequest(
+        ws_identity.CaptureRequest(
             round_num=1,
             instance="root/execute",
             agent_run_id=run_id_big,
             baseline_head=head,
             round_start_head=head,
             evidence_drop_dir=drop_big,
-            expected_identity=_workspace.workspace_identity(repo),
+            expected_identity=ws_identity.workspace_identity(repo),
             expected_drop_identity=drop_ident_big,
         ),
     )
-    assert art_big["size"] <= _workspace.MAX_WORKSPACE_ARTIFACT_BYTES
+    assert art_big["size"] <= ws_identity.MAX_WORKSPACE_ARTIFACT_BYTES
     sidecar_size = (run_dir_big / "artifacts" / "workspace" / f"ws-{run_id_big}.receipt.json").stat().st_size
-    assert sidecar_size <= _workspace._MAX_RECEIPT_SIDECAR_BYTES
-    assert _workspace.load_verified_round_capture(
+    assert sidecar_size <= ws_report._MAX_RECEIPT_SIDECAR_BYTES
+    assert ws_seal.load_verified_round_capture(
         run_dir_big, instance="root/execute", agent_run_id=run_id_big, expected_round=1,
     ) == (rec_big, art_big)
 
@@ -4050,7 +4066,7 @@ def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_an
             read_ws = False
         else:
             call_counts["review"] += 1
-            cand = candidate_box.get("head") or _workspace.git_head(repo)
+            cand = candidate_box.get("head") or ws_identity.git_head(repo)
             assert cand is not None
             candidate_box["head"] = cand
             if call_counts["review"] == 1:
@@ -4173,7 +4189,7 @@ def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_an
     assert failed["round"] == 1
     assert failed.get("settlement") is None
     assert failed["working_incumbent_head"] == incumbent_head
-    candidate_head = _workspace.git_head(repo)
+    candidate_head = ws_identity.git_head(repo)
     assert candidate_head is not None and candidate_head != incumbent_head  # zero silent rollback!
     rev_state = failed["node_states"]["root/review"]
     assert rev_state["status"] == "failed"
@@ -4230,7 +4246,7 @@ def test_trial_settlement_records_downgrade_reason_and_event_on_missing_view(
     from ergora.autopilot import _events
 
     # End-to-end host override when workspace_repo_view is unavailable during capture.
-    monkeypatch.setattr(_workspace, "_freeze_workspace_repo_view", lambda *a, **k: (None, "snapshot_too_large"))
+    monkeypatch.setattr(ws_helper, "_freeze_workspace_repo_view", lambda *a, **k: (None, "snapshot_too_large"))
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
     incumbent = _init_git_repo(repo)
@@ -4245,7 +4261,7 @@ def test_trial_settlement_records_downgrade_reason_and_event_on_missing_view(
             (repo / "model.py").write_text("VALUE = 9\n", encoding="utf-8")
             subprocess.run(["git", "add", "model.py"], cwd=repo, check=True)
             subprocess.run(["git", "commit", "-qm", "candidate"], cwd=repo, check=True)
-            cand_box["head"] = _workspace.git_head(repo) or ""
+            cand_box["head"] = ws_identity.git_head(repo) or ""
             return {"status": "succeeded", "summary": "executed", "result": {"artifacts": {"response": "done"}}}
         return {
             "status": "succeeded",
@@ -4282,7 +4298,7 @@ def test_trial_settlement_records_downgrade_reason_and_event_on_missing_view(
     assert settlement["candidate_disposition"] == "discard_to_incumbent"
     assert settlement["requested_disposition"] == "advance_incumbent"
     assert settlement["downgrade_reason"] == "missing_workspace_repo_view"
-    assert _workspace.git_head(repo) == incumbent
+    assert ws_identity.git_head(repo) == incumbent
     run_dir = state.root / "autopilot" / "runs" / run["run_id"]
     downgrade_events = [
         ev for ev in _events._iter_events(run_dir)
@@ -4336,7 +4352,7 @@ def test_workspace_admission_rejects_dirty_tree_and_untracked_symlink_before_dis
 def test_collector_charges_retained_utf8_including_whitespace(tmp_path, byte):
     for index in range(64):
         (tmp_path / f"{index}.txt").write_bytes(byte * 16384)
-    result = _workspace._collect_drop_files(tmp_path, byte_budget=131072)
+    result = ws_drops._collect_drop_files(tmp_path, byte_budget=131072)
     assert 0 < sum(len(body.encode()) for _, body, _, _ in result.files) <= 131072
     assert result.omitted_by_budget > 0 and result.omitted_by_count == 0
 
@@ -4346,19 +4362,19 @@ def test_capture_rechecks_file_size_and_discovery_errors(tmp_path, monkeypatch, 
     target = tmp_path / "result.txt"
     target.write_bytes(b"before")
     if fallback:
-        monkeypatch.setattr(_workspace, "pinned_directory", lambda path: nullcontext(None))
-    select = _workspace._select_drop_candidates
+        monkeypatch.setattr(ws_drops, "pinned_directory", lambda path: nullcontext(None))
+    select = ws_drops._select_drop_candidates
 
     def mutate(items):
         target.write_bytes(b"after")
         return select(items)
 
     with monkeypatch.context() as patch:
-        patch.setattr(_workspace, "_select_drop_candidates", mutate)
-        result = _workspace._collect_drop_files(tmp_path)
+        patch.setattr(ws_drops, "_select_drop_candidates", mutate)
+        result = ws_drops._collect_drop_files(tmp_path)
     assert result.read_failures == 1 and not result.files
 
-    read = _workspace._read_bounded_stream
+    read = ws_drops._read_bounded_stream
 
     def unstable(*args, **kwargs):
         value = read(*args, **kwargs)
@@ -4367,8 +4383,8 @@ def test_capture_rechecks_file_size_and_discovery_errors(tmp_path, monkeypatch, 
 
     if os.name == "posix":
         with monkeypatch.context() as patch:
-            patch.setattr(_workspace, "_read_bounded_stream", unstable)
-            result = _workspace._collect_drop_files(tmp_path)
+            patch.setattr(ws_drops, "_read_bounded_stream", unstable)
+            result = ws_drops._collect_drop_files(tmp_path)
         assert result.read_failures == 1 and not result.files
 
     def unavailable(*args):
@@ -4376,7 +4392,7 @@ def test_capture_rechecks_file_size_and_discovery_errors(tmp_path, monkeypatch, 
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "scandir", unavailable)
-        result = _workspace._collect_drop_files(tmp_path)
+        result = ws_drops._collect_drop_files(tmp_path)
     assert result.discovery_incomplete and result.read_failures
 
 
@@ -4385,7 +4401,7 @@ def test_rank_dump_sampling_keeps_sibling_receipts_and_is_deterministic(tmp_path
     head = _init_git_repo(repo)
     directory.mkdir()
     attempt = "7" * 32
-    drop, identity = _workspace.create_round_evidence_dir(directory, 1, attempt)
+    drop, identity = ws_drops.create_round_evidence_dir(directory, 1, attempt)
     ranks = drop / "raw_ranks"
     ranks.mkdir()
     for idx in reversed(range(300)):
@@ -4393,8 +4409,8 @@ def test_rank_dump_sampling_keeps_sibling_receipts_and_is_deterministic(tmp_path
     for folder in ("summary", "parity"):
         (drop / folder).mkdir()
         (drop / folder / "receipt.log").write_text(f"{folder} passed")
-    receipt, artifact = _workspace.capture_round_evidence(
-        directory, repo, _workspace.CaptureRequest(
+    receipt, artifact = ws_capture.capture_round_evidence(
+        directory, repo, ws_identity.CaptureRequest(
             round_num=1, instance="root/execute", agent_run_id=attempt, baseline_head=head,
             round_start_head=head, evidence_drop_dir=drop, expected_drop_identity=identity,
         ),
@@ -4404,11 +4420,11 @@ def test_rank_dump_sampling_keeps_sibling_receipts_and_is_deterministic(tmp_path
     assert receipt["evidence_omitted_files"] is None and not receipt["evidence_walk_exhausted"]
     captured = {f["path"] for f in receipt["captured_evidence_files"] if f["included"]}
     assert captured == {"summary/receipt.log", "parity/receipt.log", *(f"raw_ranks/{i:04}.log" for i in range(62))}
-    assert _workspace.load_verified_round_capture(
+    assert ws_seal.load_verified_round_capture(
         directory, instance="root/execute", agent_run_id=attempt, expected_round=1,
     ) == (receipt, artifact)
-    monkeypatch.setattr(_workspace, "_MAX_WALK_ENTRIES", 52)
-    limited = _workspace._collect_drop_files(drop)
+    monkeypatch.setattr(ws_drops, "_MAX_WALK_ENTRIES", 52)
+    limited = ws_drops._collect_drop_files(drop)
     assert limited.walk_exhausted and limited.visited == 52 and limited.oversized_dirs == 1
 
 
@@ -4420,14 +4436,14 @@ def test_evidence_directory_keeps_large_table_queryable_and_bound(tmp_path):
     head = _init_git_repo(repo)
     directory.mkdir()
     attempt = "9" * 32
-    drop, identity = _workspace.create_round_evidence_dir(directory, 1, attempt)
+    drop, identity = ws_drops.create_round_evidence_dir(directory, 1, attempt)
     (drop / "trial").mkdir()
     raw = b"rank\tstep\n" + b"1\t100\n" * 34000 + b"2\t999\n"
     (drop / "trial/steps.tsv").write_bytes(raw)
     (drop / "partial.bin").write_bytes(b"\xff\0")
     (drop / "receipt.log").write_text("small receipt")
-    request = _workspace.CaptureRequest("root/execute", attempt, 1, head, head, drop, expected_drop_identity=identity)
-    receipt, artifact = _workspace.capture_round_evidence(directory, repo, request)
+    request = ws_identity.CaptureRequest("root/execute", attempt, 1, head, head, drop, expected_drop_identity=identity)
+    receipt, artifact = ws_capture.capture_round_evidence(directory, repo, request)
     prefix = f"workspace/evidence-{attempt}/"
     uri = prefix + "trial/steps.tsv"
     index = (directory / "artifacts" / prefix / "INDEX.md").read_bytes()
@@ -4435,7 +4451,7 @@ def test_evidence_directory_keeps_large_table_queryable_and_bound(tmp_path):
     markdown = (directory / "artifacts" / artifact["uri"]).read_bytes()
     assert len(markdown) < 32768 and b"small receipt" in markdown and b"trial/steps.tsv" in markdown
     assert b"2\t999" not in markdown and b"INDEX.md" in markdown
-    grants = _store.verify_workspace_artifact_grants(directory, [artifact], verify=True)
+    grants = _grants.verify_workspace_artifact_grants(directory, [artifact], receipts={})
     assert set(grants) == {artifact["uri"], prefix + "INDEX.md", prefix + "receipt.log", prefix + "partial.bin", uri}
     assert (directory / "artifacts" / prefix / "partial.bin").read_bytes() == b"\xff\0"
     scope = {"schema_version": 1, "kind": "task-mcp-scope", "run_id": "a" * 32, "input_digest": "b" * 64,
@@ -4451,4 +4467,4 @@ def test_evidence_directory_keeps_large_table_queryable_and_bound(tmp_path):
     target.write_bytes(raw.replace(b"999", b"000"))
     target.chmod(0o400)
     with pytest.raises(ValueError):
-        _workspace.load_verified_round_capture(directory, instance="root/execute", agent_run_id=attempt)
+        ws_seal.load_verified_round_capture(directory, instance="root/execute", agent_run_id=attempt)

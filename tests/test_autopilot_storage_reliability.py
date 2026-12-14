@@ -13,6 +13,20 @@ import pytest
 from fixtures import autopilot_support as persistence
 from fixtures.autopilot_support import CLEAN_REVIEW
 
+from ergora.autopilot import _completion, _grants, _pauses, _preverify, _store
+from ergora.autopilot.workspace import acceptance as ws_acceptance
+from ergora.autopilot.workspace import capture as ws_capture
+from ergora.autopilot.workspace import cleanup as ws_cleanup
+from ergora.autopilot.workspace import evidence as ws_evidence
+from ergora.autopilot.workspace import helper as ws_helper
+from ergora.autopilot.workspace import identity as ws_identity
+from ergora.autopilot.workspace import objects as ws_objects
+from ergora.autopilot.workspace import recovery as ws_recovery
+from ergora.autopilot.workspace import report as ws_report
+from ergora.autopilot.workspace import repository as ws_repository
+from ergora.autopilot.workspace import sandbox as ws_sandbox
+from ergora.autopilot.workspace import seal as ws_seal
+from ergora.autopilot.workspace import supervision as ws_supervision
 from ergora.evidence import agent_sources, handoff
 from ergora.improvement import document_corrections
 from ergora.operations import backups
@@ -278,11 +292,10 @@ def _allow_local_landlock_abi1(monkeypatch: pytest.MonkeyPatch) -> None:
 
     On Linux ABI >= 4 (e.g. Hosted Linux CI), leaves production Landlock ABI floor completely unpatched.
     """
-    from ergora.autopilot import _workspace
     from ergora.runtime import landlock
 
     probe = landlock.probe_landlock()
-    if sys.platform != "linux" or not probe.supported or (probe.abi_version or 0) >= _workspace._ACCEPTANCE_MIN_LANDLOCK_ABI:
+    if sys.platform != "linux" or not probe.supported or (probe.abi_version or 0) >= ws_sandbox._ACCEPTANCE_MIN_LANDLOCK_ABI:
         return
     abi = int(probe.abi_version or 1)
     orig_build = landlock.build_acceptance_policy
@@ -291,7 +304,7 @@ def _allow_local_landlock_abi1(monkeypatch: pytest.MonkeyPatch) -> None:
         return orig_build(*args, **{**kwargs, "min_abi": abi, "restrict_tcp_network": False})
 
     landlock._probe_acceptance_child.cache_clear()
-    monkeypatch.setattr(_workspace, "_ACCEPTANCE_MIN_LANDLOCK_ABI", abi)
+    monkeypatch.setattr(ws_sandbox, "_ACCEPTANCE_MIN_LANDLOCK_ABI", abi)
     monkeypatch.setattr(landlock, "build_acceptance_policy", _abi_build)
 
 
@@ -303,7 +316,7 @@ def test_acceptance_command_pass_fail_dirty_mutation_and_detached_worktree(
     import json as _json
     import subprocess
 
-    from ergora.autopilot import _workspace, engine
+    from ergora.autopilot import engine
     from ergora.configuration import projects
     from ergora.runtime import landlock
     from ergora.storage.state import State
@@ -472,8 +485,9 @@ def test_acceptance_command_pass_fail_dirty_mutation_and_detached_worktree(
     abi = int(probe.abi_version or 1)
 
     def _permissive_test_launch(
-        argv: list[str], exec_cwd: Path, scratch_dir: Path, *, ack_fd: int | None = None, **_extra: Any,
+        argv: list[str], launch, *, ack_fd: int | None = None, **_extra: Any,
     ):
+        exec_cwd, scratch_dir = launch.exec_cwd, launch.scratch_dir
         os.chmod(exec_cwd, 0o700)
         extra_ro = [*landlock.executable_readonly_roots(argv[0])]
         policy = landlock.build_acceptance_policy(
@@ -507,8 +521,8 @@ def test_acceptance_command_pass_fail_dirty_mutation_and_detached_worktree(
         return wrapped, True, None
 
     with monkeypatch.context() as mp:
-        mp.setattr(_workspace, "_probe_acceptance_host_sandbox", lambda *_a, **_kw: (True, None))
-        mp.setattr(_workspace, "_acceptance_launch_argv", _permissive_test_launch)
+        mp.setattr(ws_sandbox, "probe_acceptance_host_sandbox", lambda *_a, **_kw: (True, None))
+        mp.setattr(ws_sandbox, "_acceptance_launch_argv", _permissive_test_launch)
         mutating_run = engine.start_run(
             state,
             raw_config={
@@ -701,7 +715,7 @@ def test_retry_failed_run_recovers_cancelled_sibling_and_pre_dispatch_failure(tm
     """retry_failed_run must not deadlock on cancelled siblings or pre-dispatch failures."""
     import json
 
-    from ergora.autopilot import _store, engine
+    from ergora.autopilot import engine
     from ergora.configuration import projects
     from ergora.storage.state import State
 
@@ -870,7 +884,7 @@ def test_no_git_subprocess_while_holding_state_lock(
     """Neither workspace dispatch reservation nor retry_failed_run may run git subprocesses under the coordinator lock."""
     from contextlib import contextmanager
 
-    from ergora.autopilot import _store, _workspace, engine
+    from ergora.autopilot import engine
     from ergora.configuration import projects
     from ergora.storage.state import State
 
@@ -881,7 +895,7 @@ def test_no_git_subprocess_while_holding_state_lock(
 
     lock_depth = [0]
     real_state_lock = _store.state_lock
-    real_run_git = _workspace._run_git
+    real_run_git = ws_identity._run_git
     git_calls_under_lock: list[list[str]] = []
 
     @contextmanager
@@ -899,7 +913,7 @@ def test_no_git_subprocess_while_holding_state_lock(
         return real_run_git(workspace, args, *a, **kw)
 
     monkeypatch.setattr(_store, "state_lock", tracked_state_lock)
-    monkeypatch.setattr(_workspace, "_run_git", tracked_run_git)
+    monkeypatch.setattr(ws_identity, "_run_git", tracked_run_git)
 
     def runner(req: dict[str, Any]) -> dict[str, Any]:
         if req["leaf"]["role"] == "implementer":
@@ -926,7 +940,7 @@ def test_observer_input_single_sources_workspace_mcp_and_enforces_capture_bounda
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """observer_input must delegate workspace-task-mcp to runs.verify_task_mcp_receipt and enforce capture caps."""
-    from ergora.autopilot import _workspace, observer_input
+    from ergora.autopilot import observer_input
 
     called: list[tuple[str, str]] = []
 
@@ -955,10 +969,10 @@ def test_observer_input_single_sources_workspace_mcp_and_enforces_capture_bounda
         ws_dir.mkdir(parents=True)
         run_id = "e" * 32
         sidecar = ws_dir / f"ws-{run_id}.receipt.json"
-        sidecar.write_bytes(b"{" + b" " * (_workspace._MAX_RECEIPT_SIDECAR_BYTES + 16) + b"}")
+        sidecar.write_bytes(b"{" + b" " * (ws_report._MAX_RECEIPT_SIDECAR_BYTES + 16) + b"}")
         sidecar.chmod(0o400)
         with pytest.raises(ValueError, match="exceeds byte limit"):
-            _workspace.load_verified_round_capture(
+            ws_seal.load_verified_round_capture(
                 run_dir, instance="root/develop", agent_run_id=run_id, expected_round=1,
             )
 
@@ -970,8 +984,7 @@ def test_acceptance_command_frozen_admission_tampering_and_corrupt_capture_block
     """Frozen admission enforces acceptance_command; corrupt captures block manual approve; final scan runs unlocked."""
     from contextlib import contextmanager
 
-    from ergora.autopilot import _store, engine
-    from ergora.autopilot import handoff as autopilot_handoff
+    from ergora.autopilot import engine
     from ergora.configuration import projects
     from ergora.storage.state import State
 
@@ -994,7 +1007,7 @@ def test_acceptance_command_frozen_admission_tampering_and_corrupt_capture_block
     lock_depth = [0]
     verify_depths: list[int] = []
     real_lock = _store.state_lock
-    real_verify_ws = _store.verify_completed_workspace_leaf
+    real_verify_ws = _completion.verify_completed_workspace_leaf
 
     @contextmanager
     def tracked_lock(run_dir: Path):
@@ -1011,7 +1024,7 @@ def test_acceptance_command_frozen_admission_tampering_and_corrupt_capture_block
 
     with monkeypatch.context() as mp:
         mp.setattr(_store, "state_lock", tracked_lock)
-        mp.setattr(_store, "verify_completed_workspace_leaf", tracked_verify_ws)
+        mp.setattr(_completion, "verify_completed_workspace_leaf", tracked_verify_ws)
         ok_run = engine.start_run(
             state,
             raw_config={
@@ -1045,7 +1058,7 @@ def test_acceptance_command_frozen_admission_tampering_and_corrupt_capture_block
     with _store.state_lock(run_dir):
         _store.save_run_state(run_dir, doc)
     with pytest.raises(ValueError, match="differs from frozen admission"):
-        _store.load_admitted_acceptance_command(run_dir, doc)
+        _completion.load_admitted_acceptance_command(run_dir, doc)
 
     # 3. Genuine nonzero exit is manually overridable, whereas corrupt/missing capture blocks manual approve!
     nonzero_run = engine.start_run(
@@ -1085,7 +1098,7 @@ def test_acceptance_command_frozen_admission_tampering_and_corrupt_capture_block
     ok_dir, ok_doc = _store.load_run_state(state, ok_run["run_id"])
     ok_doc["acceptance_report"]["acceptance_command"]["passed"] = False
     with pytest.raises(ValueError, match="verdict disagrees with sealed producer captures|lacks verified final acceptance"):
-        autopilot_handoff._verify_run_acceptance(ok_dir, ok_doc, ok_run["run_id"])
+        _completion.verify_completed_acceptance_command(ok_dir, ok_doc)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Sandboxed host acceptance_command requires Linux Landlock")
@@ -1095,7 +1108,6 @@ def test_acceptance_command_wall_timeout_seals_capture_ignored_files_and_pgid_cl
     """Wall timeout during acceptance_command seals sidecar cleanly; ignored files in workspace mode fail; pgid cleaned."""
     import time
 
-    from ergora.autopilot import _workspace
 
     _allow_local_landlock_abi1(monkeypatch)
     repo = tmp_path / "repo"
@@ -1104,14 +1116,14 @@ def test_acceptance_command_wall_timeout_seals_capture_ignored_files_and_pgid_cl
     head = _commit_test_change(repo, ".gitignore", "*.ignored\n", "ignore pattern")
     run_dir = tmp_path / "run"
     run_dir.mkdir()
-    ws_id = _workspace.workspace_identity(repo)
+    ws_id = ws_identity.workspace_identity(repo)
 
     # 1. Pre-existing ignored build product fails closed in 'workspace' mode.
     (repo / "stale.ignored").write_text("stale artifact\n", encoding="utf-8")
-    receipt_ig, _ = _workspace.capture_round_evidence(
+    receipt_ig, _ = ws_capture.capture_round_evidence(
         run_dir,
         repo,
-        _workspace.CaptureRequest(
+        ws_identity.CaptureRequest(
             instance="root/develop",
             agent_run_id="a" * 32,
             round_num=1,
@@ -1132,10 +1144,10 @@ def test_acceptance_command_wall_timeout_seals_capture_ignored_files_and_pgid_cl
     (repo / "stale.ignored").unlink()
 
     # 2. Wall timeout during acceptance_command seals sidecar cleanly (reason='wall_timeout', no CaptureTimeoutError).
-    receipt_wt, _ = _workspace.capture_round_evidence(
+    receipt_wt, _ = ws_capture.capture_round_evidence(
         run_dir,
         repo,
-        _workspace.CaptureRequest(
+        ws_identity.CaptureRequest(
             instance="root/develop",
             agent_run_id="b" * 32,
             round_num=1,
@@ -1165,10 +1177,10 @@ def test_acceptance_command_wall_timeout_seals_capture_ignored_files_and_pgid_cl
         "open(os.path.join(os.environ['TMPDIR'], 'child.pid'), 'w').write(str(p.pid)); "
         "print(p.pid)"
     )
-    receipt_pg, _ = _workspace.capture_round_evidence(
+    receipt_pg, _ = ws_capture.capture_round_evidence(
         run_dir,
         repo,
-        _workspace.CaptureRequest(
+        ws_identity.CaptureRequest(
             instance="root/develop",
             agent_run_id="c" * 32,
             round_num=1,
@@ -1187,7 +1199,7 @@ def test_acceptance_command_wall_timeout_seals_capture_ignored_files_and_pgid_cl
     assert receipt_pg["acceptance_check"]["passed"] is True
     art_path = run_dir / "artifacts" / receipt_pg["artifact_uri"]
     art_body = art_path.read_text(encoding="utf-8")
-    lines = _workspace.render_workspace_receipt_lines(receipt_pg)
+    lines = ws_capture.render_workspace_receipt_lines(receipt_pg)
     assert any("Host Acceptance Command: passed=True" in line for line in lines)
     assert pid_file.exists() is False  # Child pid was written inside isolated TMPDIR scratch and cleaned up.
     assert "## Host Acceptance Command Stdout" in art_body
@@ -1199,7 +1211,7 @@ def test_acceptance_command_wall_timeout_seals_capture_ignored_files_and_pgid_cl
 
 def test_decide_extend_scope_guards_dispatch_budget_and_cli_retry_hint(tmp_path: Path) -> None:
     """decide extend enforces checkpoint options, max caps, dispatch-time headers, and CLI retry hint."""
-    from ergora.autopilot import _agent_receipts, _checkpoints, engine, profiles
+    from ergora.autopilot import _agent_receipts, engine, profiles
     from ergora.configuration import projects
     from ergora.interfaces import autopilot_cli
     from ergora.storage.state import State
@@ -1244,8 +1256,8 @@ def test_decide_extend_scope_guards_dispatch_budget_and_cli_retry_hint(tmp_path:
         "execution_elapsed_seconds": 10.0,
         "admission": {},
     }
-    assert _checkpoints._can_extend_budget(at_cap, kind="budget_exhausted") is False
-    assert _checkpoints._can_extend_budget(at_cap, kind="final_acceptance") is False
+    assert _pauses._can_extend_budget(at_cap, kind="budget_exhausted") is False
+    assert _pauses._can_extend_budget(at_cap, kind="final_acceptance") is False
 
     # 3. Dispatch-time budget snapshot preserves round-1 task_header '1/1' even after max_rounds becomes 2!
     leaf = paused["leaves"][0]
@@ -1256,7 +1268,7 @@ def test_decide_extend_scope_guards_dispatch_budget_and_cli_retry_hint(tmp_path:
     assert "(round 1/3)" in hdr
 
     # 4. CLI retry hint requires durable current-round pre-dispatch leaf_failed event (no false positives without event!).
-    from ergora.autopilot import _events, _store
+    from ergora.autopilot import _events
 
     assert autopilot_cli._node_has_retry_hint_attempt(
         paused,
@@ -1337,7 +1349,7 @@ def test_gated_workspace_run_skips_workspace_lock_and_observer_capture_size_prec
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A gated workspace run must not contend on workspace_lock; capture size cap runs before block verify."""
-    from ergora.autopilot import _workspace, engine
+    from ergora.autopilot import engine
     from ergora.configuration import projects
     from ergora.storage.artifacts import LocalReadOnlyArtifactStore
     from ergora.storage.state import State
@@ -1348,7 +1360,7 @@ def test_gated_workspace_run_skips_workspace_lock_and_observer_capture_size_prec
     projects.create(state, "gate-proj", repo)
 
     # 1. Hold workspace_lock from another active writer; gated run with before checkpoint must pause cleanly!
-    with _workspace.workspace_lock(repo):
+    with ws_identity.workspace_lock(repo):
         gated = engine.start_run(
             state,
             raw_config={
@@ -1382,7 +1394,7 @@ def test_gated_workspace_run_skips_workspace_lock_and_observer_capture_size_prec
         provenance={"instance": "root/develop", "run_id": run_id, "round": 1},
         sealed_readonly=True,
     )
-    oversized = _workspace.MAX_WORKSPACE_ARTIFACT_BYTES + 1024
+    oversized = ws_identity.MAX_WORKSPACE_ARTIFACT_BYTES + 1024
     handle = {**real_handle, "size_bytes": oversized}
     digest = handle["sha256"]
     receipt = {
@@ -1418,7 +1430,7 @@ def test_gated_workspace_run_skips_workspace_lock_and_observer_capture_size_prec
         lambda *a, **kw: pytest.fail("verify() must not run on >8 MiB workspace capture"),
     )
     with pytest.raises(ValueError, match="exceeds maximum byte limit"):
-        _workspace.load_verified_round_capture(
+        ws_seal.load_verified_round_capture(
             run_dir, instance="root/develop", agent_run_id=run_id, expected_round=1,
         )
 
@@ -1488,7 +1500,7 @@ def test_acceptance_admission_binding_size_cap_and_missing_record(
 ) -> None:
     """Opening binding defeats run.json+sidecar strip; base runs stay compat; oversized commands are rejected."""
 
-    from ergora.autopilot import _store, engine, profiles
+    from ergora.autopilot import engine, profiles
     from ergora.configuration import projects
     from ergora.storage.state import State
 
@@ -1530,7 +1542,7 @@ def test_acceptance_admission_binding_size_cap_and_missing_record(
     with _store.state_lock(run_dir):
         _store.save_run_state(run_dir, doc)
     with pytest.raises(ValueError, match="admission record is missing"):
-        _store.load_admitted_acceptance_command(run_dir, doc)
+        _completion.load_admitted_acceptance_command(run_dir, doc)
 
     # Even a workspace with no command needs its original admission record.
     workspace_run = engine.start_run(
@@ -1555,7 +1567,7 @@ def test_acceptance_admission_binding_size_cap_and_missing_record(
     events[0]["details"].pop("acceptance_command_record_sha256")
     persistence.replace_events(leg_dir, events)
     with pytest.raises(ValueError, match="immutable opening witness"):
-        _store.load_admitted_acceptance_command(leg_dir, leg_doc)
+        _completion.load_admitted_acceptance_command(leg_dir, leg_doc)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux Landlock, /proc marker scan, and POSIX permissions")
@@ -1567,7 +1579,7 @@ def test_assume_unchanged_setsid_marker_reconcile_and_post_deadline(
     import subprocess
     import time
 
-    from ergora.autopilot import _workspace, engine
+    from ergora.autopilot import engine
     from ergora.configuration import projects
     from ergora.storage.state import State
 
@@ -1576,16 +1588,16 @@ def test_assume_unchanged_setsid_marker_reconcile_and_post_deadline(
     head = _init_test_git_repo(repo)
     run_dir = tmp_path / "run-direct"
     run_dir.mkdir()
-    ws_id = _workspace.workspace_identity(repo)
+    ws_id = ws_identity.workspace_identity(repo)
 
     # 1. Hidden `git update-index --assume-unchanged` edit MUST be caught in 'workspace' mode!
     subprocess.run(["git", "update-index", "--assume-unchanged", "app.py"], cwd=repo, check=True, capture_output=True)
     (repo / "app.py").write_text("VALUE = 999  # hidden edit\n", encoding="utf-8")
     try:
-        receipt_au, _ = _workspace.capture_round_evidence(
+        receipt_au, _ = ws_capture.capture_round_evidence(
             run_dir,
             repo,
-            _workspace.CaptureRequest(
+            ws_identity.CaptureRequest(
                 instance="root/develop",
                 agent_run_id="1" * 32,
                 round_num=1,
@@ -1615,10 +1627,10 @@ def test_assume_unchanged_setsid_marker_reconcile_and_post_deadline(
         "time.sleep(0.15); "
         "print(p.pid)"
     )
-    receipt_sid, _ = _workspace.capture_round_evidence(
+    receipt_sid, _ = ws_capture.capture_round_evidence(
         run_dir,
         repo,
-        _workspace.CaptureRequest(
+        ws_identity.CaptureRequest(
             instance="root/develop",
             agent_run_id="2" * 32,
             round_num=1,
@@ -1655,8 +1667,8 @@ def test_assume_unchanged_setsid_marker_reconcile_and_post_deadline(
     # 3a. Malformed leader JSON fails closed.
     bad_leader = acc_dir / f"accept-{'3' * 32}.leader.json"
     bad_leader.write_text("{corrupt", encoding="utf-8")
-    assert _workspace.has_pending_acceptance_artifacts(pdir) is True
-    rec_ok, rec_err = _workspace.reconcile_run_acceptance_artifacts(pdir)
+    assert ws_recovery.has_pending_acceptance_artifacts(pdir) is True
+    rec_ok, rec_err = ws_recovery.reconcile_run_acceptance_artifacts(pdir)
     assert rec_ok is False and rec_err is not None
     bad_leader.unlink()
 
@@ -1667,12 +1679,12 @@ def test_assume_unchanged_setsid_marker_reconcile_and_post_deadline(
     tampered_aid = "4" * 32
     mat_rec = acc_dir / f"accept-{tampered_aid}.materialization.json"
     mat_rec.write_text(json.dumps({"path": str(external_root)}), encoding="utf-8")
-    assert _workspace.has_pending_acceptance_artifacts(pdir) is True
-    rec_ok_ext, _ = _workspace.reconcile_run_acceptance_artifacts(pdir)
+    assert ws_recovery.has_pending_acceptance_artifacts(pdir) is True
+    rec_ok_ext, _ = ws_recovery.reconcile_run_acceptance_artifacts(pdir)
     assert rec_ok_ext is False
     assert (external_root / "keep.txt").exists()
 
-    scratch_parent = _workspace._acceptance_scratch_root(pdir)
+    scratch_parent = ws_supervision._acceptance_scratch_root(pdir)
     stale_suffix = "deadbeef1234"
     lingering_mat = scratch_parent / f"mat-{tampered_aid}-{stale_suffix}"
     lingering_scratch = scratch_parent / f"scratch-{tampered_aid}-{stale_suffix}"
@@ -1680,9 +1692,8 @@ def test_assume_unchanged_setsid_marker_reconcile_and_post_deadline(
     lingering_scratch.mkdir(mode=0o700)
     (lingering_mat / "ro.txt").write_text("stale", encoding="utf-8")
     (lingering_mat / "ro.txt").chmod(0o444)
-    _workspace._record_acceptance_materialization(
-        pdir, tampered_aid, parent_dir=scratch_parent,
-        mat_dir=lingering_mat, scratch_dir=lingering_scratch, attempt_token=stale_suffix,
+    ws_supervision._record_acceptance_materialization(
+        pdir, tampered_aid, stale_suffix, (lingering_mat, lingering_scratch, None),
     )
     stopped = engine.stop_run(state, paused["run_id"], reason="cleanup test")
     assert stopped["status"] == "stopped"
@@ -1693,14 +1704,14 @@ def test_assume_unchanged_setsid_marker_reconcile_and_post_deadline(
     # 4. Post-acceptance wall-deadline expiry skips optional repo_view cleanly; unverified post-status rendered.
     with monkeypatch.context() as mp:
         mp.setattr(
-            _workspace,
+            ws_helper,
             "_freeze_workspace_repo_view",
-            lambda *a, **kw: (_ for _ in ()).throw(_workspace.CaptureTimeoutError("deadline elapsed")),
+            lambda *a, **kw: (_ for _ in ()).throw(ws_identity.CaptureTimeoutError("deadline elapsed")),
         )
-        receipt_post, _ = _workspace.capture_round_evidence(
+        receipt_post, _ = ws_capture.capture_round_evidence(
             run_dir,
             repo,
-            _workspace.CaptureRequest(
+            ws_identity.CaptureRequest(
                 instance="root/develop",
                 agent_run_id="5" * 32,
                 round_num=1,
@@ -1721,7 +1732,7 @@ def test_assume_unchanged_setsid_marker_reconcile_and_post_deadline(
         assert receipt_post.get("workspace_repo_view") is None
         assert receipt_post["workspace_repo_view_skipped"] == "wall_timeout"
 
-    unverified_lines = _workspace.render_workspace_receipt_lines(
+    unverified_lines = ws_capture.render_workspace_receipt_lines(
         {
             "round": 1,
             "round_start_head": head,
@@ -1746,8 +1757,7 @@ def test_handoff_reopens_producer_and_preverify_generation_invalidates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Handoff independently reopens producer capture; preverify invalidates on generation change."""
-    from ergora.autopilot import _checkpoints, _store, engine
-    from ergora.autopilot import handoff as autopilot_handoff
+    from ergora.autopilot import engine
     from ergora.configuration import projects
     from ergora.storage.state import State
 
@@ -1779,10 +1789,10 @@ def test_handoff_reopens_producer_and_preverify_generation_invalidates(
     run_dir, doc = _store.load_run_state(state, ok_run["run_id"])
     # Preverify populates cache keyed by lstat generation (both workspace captures and native leaf receipts).
     ctx = engine.ExecContext(state, run_dir)
-    cache = _checkpoints.preverify_round_workspace_evidence(ctx, doc, doc["leaves"])
+    cache = _preverify.preverify_round_workspace_evidence(ctx, doc, doc["leaves"])
     assert "root/develop" in cache["captures"]
     assert "root/develop" in cache["leaf_receipts"]
-    key_before = _checkpoints._workspace_capture_state_key(run_dir, doc, doc["leaves"][0])
+    key_before = _preverify._workspace_capture_state_key(run_dir, doc, doc["leaves"][0])
 
     # Tamper producer sidecar on disk -> generation key changes AND handoff independently rejects!
     dev_id = doc["node_states"]["root/develop"]["last_run_id"]
@@ -1790,19 +1800,19 @@ def test_handoff_reopens_producer_and_preverify_generation_invalidates(
     sidecar.chmod(0o600)
     sidecar.write_text("{corrupt", encoding="utf-8")
     sidecar.chmod(0o400)
-    key_after = _checkpoints._workspace_capture_state_key(run_dir, doc, doc["leaves"][0])
+    key_after = _preverify._workspace_capture_state_key(run_dir, doc, doc["leaves"][0])
     assert key_after != key_before
     # Even though doc["acceptance_report"]["acceptance_command"]["passed"] is still True, handoff MUST fail closed!
     assert doc["acceptance_report"]["acceptance_command"]["passed"] is True
     with pytest.raises(ValueError, match="Expecting property name|Failed to verify|Invalid|corrupt|JSON"):
-        autopilot_handoff._verify_run_acceptance(run_dir, doc, ok_run["run_id"])
+        _completion.verify_completed_acceptance_command(run_dir, doc)
 
 
 def test_dispatch_budget_carryover_atomic_retry_and_observer_reopen(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Frozen dispatch budget, carryover rollback, crash-atomic retry event, and observer cost/size caps."""
-    from ergora.autopilot import _agent_receipts, _events, _scheduler, _store, engine, observer_input
+    from ergora.autopilot import _agent_receipts, _events, _scheduler, engine, observer_input
     from ergora.configuration import projects
     from ergora.storage.artifacts import LocalReadOnlyArtifactStore
     from ergora.storage.state import State
@@ -1922,7 +1932,7 @@ def test_dispatch_budget_carryover_atomic_retry_and_observer_reopen(
         provenance={"instance": "root/develop", "run_id": "d" * 32, "round": 1},
         sealed_readonly=True,
     )
-    bad_size = _store._workspace.MAX_WORKSPACE_ARTIFACT_BYTES + 1
+    bad_size = ws_identity.MAX_WORKSPACE_ARTIFACT_BYTES + 1
     bad_handle = {**handle, "size_bytes": bad_size}
     monkeypatch.setattr(
         LocalReadOnlyArtifactStore,
@@ -1930,7 +1940,7 @@ def test_dispatch_budget_carryover_atomic_retry_and_observer_reopen(
         lambda *a, **kw: pytest.fail("verify() must not run on >8 MiB artifact grant"),
     )
     with pytest.raises(ValueError, match="exceeds maximum individual byte limit"):
-        _store.verify_workspace_artifact_grants(
+        _grants.verify_workspace_artifact_grants(
             grant_dir,
             [{
                 "instance": "root/develop",
@@ -1941,7 +1951,7 @@ def test_dispatch_budget_carryover_atomic_retry_and_observer_reopen(
                 "size": bad_size,
                 "handle": bad_handle,
             }],
-            verify=True,
+            receipts={},
         )
 
 
@@ -1949,7 +1959,6 @@ def test_crash_recovered_exclusive_publish_and_zero_inode_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Pending link recovery, foreign link rejection, zero inode fail closed, and Windows readonly publish."""
-    from ergora.autopilot import _workspace
 
     # 1. st_ino == 0 fails closed in backups._open_regular and handoff.verify!
     sample = tmp_path / "zero-ino.bin"
@@ -2077,8 +2086,8 @@ def test_crash_recovered_exclusive_publish_and_zero_inode_fail_closed(
     created_ro: list[str] = []
     with monkeypatch.context() as mp:
         if os.name == "posix":
-            mp.setattr(_workspace.os, "name", "nonposix")
-        _workspace._link_exclusive_sealed(ro_dst, b"sealed", created_ro, mode=0o400)
+            mp.setattr(ws_repository.os, "name", "nonposix")
+        ws_evidence._link_exclusive_sealed(ro_dst, b"sealed", created_ro, mode=0o400)
     assert created_ro == [ro_dst.name]
     assert ro_dst.read_bytes() == b"sealed"
     assert (ro_dst.stat().st_mode & 0o222) == 0
@@ -2096,12 +2105,12 @@ def test_crash_recovered_exclusive_publish_and_zero_inode_fail_closed(
 
     with monkeypatch.context() as mp:
         if os.name == "posix":
-            mp.setattr(_workspace.os, "name", "nonposix")
+            mp.setattr(ws_repository.os, "name", "nonposix")
         mp.setattr(Path, "lstat", _boom_lstat)
         with pytest.raises(OSError, match="injected post-rename lstat failure"):
-            _workspace._link_exclusive_sealed(rb_dst, b"sealed", created_rb, mode=0o400)
+            ws_evidence._link_exclusive_sealed(rb_dst, b"sealed", created_rb, mode=0o400)
         assert created_rb == [rb_dst.name]
-        _workspace._rollback_created_names(tmp_path, None, created_rb)
+        ws_evidence._rollback_created_names(tmp_path, None, created_rb)
     assert not rb_dst.exists()
 
 
@@ -2111,7 +2120,6 @@ def test_git_helper_neutralization_and_expanded_materialization(
     """Git local helper neutralization, legacy witness rejection, expanded byte cap, and torn event tail."""
     import subprocess
 
-    from ergora.autopilot import _workspace
     from ergora.storage.git import offline_git_command
 
     # 1. Positive control proves benign helper runs normally; isolated_git_context & offline_git_command neutralize it!
@@ -2184,13 +2192,13 @@ def test_git_helper_neutralization_and_expanded_materialization(
         (dup_repo / f"copy_{idx}.bin").write_bytes(payload)
     subprocess.run(["git", "-C", str(dup_repo), "add", "."], check=True, capture_output=True, env=git_ident_env)
     subprocess.run(["git", "-C", str(dup_repo), "commit", "-m", "dup blobs"], check=True, capture_output=True, env=git_ident_env)
-    head = _workspace.git_head(dup_repo)
+    head = ws_identity.git_head(dup_repo)
     assert head is not None
     with monkeypatch.context() as mp:
-        mp.setattr(_workspace, "_MAX_MATERIALIZED_BYTES", 8192)
-        ok, entries, _ = _workspace._list_commit_tree_entries(dup_repo, head, deadline=None, stop_requested=None)
+        mp.setattr(ws_identity, "_MAX_MATERIALIZED_BYTES", 8192)
+        ok, entries, _ = ws_objects._list_commit_tree_entries(dup_repo, head, deadline=None, stop_requested=None)
         assert ok
-        ok_b, _, err_b = _workspace._read_commit_blobs(dup_repo, entries, deadline=None, stop_requested=None)
+        ok_b, _, err_b = ws_objects._read_commit_blobs(dup_repo, entries, deadline=None, stop_requested=None)
         assert not ok_b and "materialized byte limit" in err_b
 
 
@@ -2198,7 +2206,6 @@ def test_cleanup_symlink_windows_names_and_admission_seal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Symlink dir chmod safety, incomplete witness rejection, Windows filenames, complete tail, and sidecar sealing."""
-    from ergora.autopilot import _checkpoints, _store, _workspace
     from ergora.operations import backups
 
     # 1. POSIX: Candidate-created directory symlink inside scratch MUST NOT have its host target chmodded!
@@ -2212,7 +2219,7 @@ def test_cleanup_symlink_windows_names_and_admission_seal(
         (mat / "escape-link").symlink_to(host_secret_dir)
         st = mat.lstat()
         try:
-            assert _workspace._remove_materialized_dir_at(
+            assert ws_cleanup._remove_materialized_dir_at(
                 scratch_parent, mat.name, expected_dev=st.st_dev, expected_ino=st.st_ino,
             )
             assert not mat.exists()
@@ -2223,7 +2230,7 @@ def test_cleanup_symlink_windows_names_and_admission_seal(
     # 2. Windows-invalid component names rejected on win32; valid POSIX colon names allowed on Linux!
     for bad in ("CONIN$", "CONOUT$", "COM\u00b9", "LPT\u00b2", "a/C:evil", "a/foo:stream", "a/bad<x", "a/trail ", "a/dot.", "a/\x07bell"):
         with pytest.raises(ValueError, match="Unsafe"):
-            _workspace._validate_tree_relpath(bad)
+            ws_objects._validate_tree_relpath(bad)
         with pytest.raises(ValueError, match="Unsafe state backup path"):
             backups._relative(bad, platform_name="win32")
     assert backups._relative("logs/12:30.txt", platform_name="linux") == Path("logs/12:30.txt")
@@ -2234,8 +2241,8 @@ def test_cleanup_symlink_windows_names_and_admission_seal(
         "schema_version": 1, "run_id": one_wit_dir.name, "manifest_digest": "d" * 64,
         "workspace_dir": str(tmp_path), "acceptance_command": {"argv": ["true"], "isolation": "detached-worktree", "timeout_seconds": 30, "expose_output": False},
     }
-    rec_sha = _workspace.canonical_sha256(rec)
-    (one_wit_dir / "acceptance-command.json").write_bytes(_workspace.canonical_json_bytes(rec))
+    rec_sha = assets.canonical_sha256(rec)
+    (one_wit_dir / "acceptance-command.json").write_bytes(assets.canonical_json_bytes(rec))
     persistence.seed_run(one_wit_dir, bindings={
         "run_id": one_wit_dir.name, "manifest_digest": "d" * 64, "leaves": {},
         "acceptance_command_record_sha256": rec_sha,
@@ -2245,12 +2252,12 @@ def test_cleanup_symlink_windows_names_and_admission_seal(
         "config": {"workspace_dir": str(tmp_path), "acceptance_command": rec["acceptance_command"]},
         "admission": {
             "acceptance_command": rec["acceptance_command"],
-            "acceptance_command_sha256": _workspace.canonical_sha256(rec["acceptance_command"]),
+            "acceptance_command_sha256": assets.canonical_sha256(rec["acceptance_command"]),
             "acceptance_command_record_sha256": rec_sha,
         },
     }
     with pytest.raises(ValueError, match="incomplete or disagree"):
-        _store.load_admitted_acceptance_command(one_wit_dir, one_run)
+        _completion.load_admitted_acceptance_command(one_wit_dir, one_run)
 
     # 5. _block_table_generation tracks <sha>.blocks and _file_generation tracks mode changes!
     blocks_dir = tmp_path / "artifacts" / "blocks"
@@ -2258,11 +2265,11 @@ def test_cleanup_symlink_windows_names_and_admission_seal(
     sha = "e" * 64
     blk = blocks_dir / f"{sha}.blocks"
     blk.write_bytes(b"\x00" * 32)
-    gen1 = _checkpoints._block_table_generation(tmp_path, {"sha256": sha})
+    gen1 = _preverify._block_table_generation(tmp_path, {"sha256": sha})
     assert gen1 is not None
     if os.name == "posix":
         blk.chmod(0o400)
-        gen2 = _checkpoints._block_table_generation(tmp_path, {"sha256": sha})
+        gen2 = _preverify._block_table_generation(tmp_path, {"sha256": sha})
         assert gen2 is not None and gen2 != gen1
         blk.chmod(0o600)
 
@@ -2271,7 +2278,7 @@ def test_cleanup_symlink_windows_names_and_admission_seal(
     sidecar.write_bytes(b'{"ok":true}\n')
     sidecar.chmod(0o600)
     with pytest.raises(ValueError, match="read-only"):
-        _workspace._read_capture_sidecar(tmp_path, "a1")
+        ws_seal._read_capture_sidecar(tmp_path, "a1")
 
 
 def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
@@ -2283,7 +2290,7 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
     import subprocess
     import time
 
-    from ergora.autopilot import _checkpoints, _events, _scheduler, _workspace, handoff
+    from ergora.autopilot import _events, _scheduler
     from ergora.autopilot._types import ExecContext
     from ergora.operations import backups
     from ergora.storage import assets
@@ -2323,7 +2330,7 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
     blob_oid = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD:app.py"], text=True).strip()
     run_snap_dir = tmp_path / "snap-run"
     run_snap_dir.mkdir()
-    ok_sha = _workspace._freeze_repo_view_posix(run_snap_dir, repo, head) if os.name == "posix" else _workspace._freeze_repo_view_nonposix(run_snap_dir, repo, head)
+    ok_sha = ws_repository._freeze_repo_view_posix(run_snap_dir, repo, head) if os.name == "posix" else ws_repository._freeze_repo_view_nonposix(run_snap_dir, repo, head)
     assert isinstance(ok_sha, str) and len(ok_sha) == 64
     # Corrupt loose blob in a copied repo with same-length zlib-compressed bytes (different content, same size!).
     import zlib
@@ -2337,7 +2344,7 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
         obj_path.write_bytes(zlib.compress(f"blob {len(tampered)}\0".encode() + tampered))
         bad_run_dir = tmp_path / "snap-bad-run"
         bad_run_dir.mkdir()
-        worker = _workspace._freeze_repo_view_posix if os.name == "posix" else _workspace._freeze_repo_view_nonposix
+        worker = ws_repository._freeze_repo_view_posix if os.name == "posix" else ws_repository._freeze_repo_view_nonposix
         with pytest.raises(ValueError, match="digest verification failed"):
             worker(bad_run_dir, corrupt_repo, head)
 
@@ -2345,7 +2352,7 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
     if os.name == "posix":
         sp = tmp_path / "scratch-locked"
         sp.mkdir()
-        ok_abs, d_name, _, _, _ = _workspace._verified_owned_scratch_dir(
+        ok_abs, d_name, _, _, _ = ws_recovery._verified_owned_scratch_dir(
             sp, {"name": "mat-a1-deadbeef", "path": str(sp / "mat-a1-deadbeef")}, expected_name="mat-a1-deadbeef",
         )
         assert ok_abs is True and d_name is None
@@ -2358,7 +2365,7 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
         os.chmod(deep, 0o000)
         os.chmod(locked_root / "d0", 0o000)
         st_l = locked_root.lstat()
-        assert _workspace._remove_materialized_dir_at(
+        assert ws_cleanup._remove_materialized_dir_at(
             sp, locked_root.name, expected_dev=st_l.st_dev, expected_ino=st_l.st_ino,
         )
         assert not locked_root.exists()
@@ -2367,13 +2374,12 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
     out_run = tmp_path / "outcome-run"
     ws_art_dir = out_run / "artifacts" / "workspace"
     ws_art_dir.mkdir(parents=True)
-    fake_res = _workspace._AcceptanceExecResult(
+    fake_res = ws_sandbox._AcceptanceExecResult(
         0, False, False, 0.25, b"ok\n", False, b"", False, None, True, True, True,
     )
     acc_spec = {"argv": ["true"], "isolation": "detached-worktree", "timeout_seconds": 30, "expose_output": False}
-    outcome_path = _workspace._persist_acceptance_outcome(
+    outcome_path = ws_acceptance._persist_acceptance_outcome(
         out_run,
-        "aidrec01",
         fake_res,
         head,
         capture_context={
@@ -2381,22 +2387,35 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
             "instance": "root/develop",
             "agent_run_id": "aidrec01",
             "workspace_dir": str(repo.resolve()),
-            "workspace_identity": _workspace.workspace_identity(repo.resolve()),
+            "workspace_identity": ws_identity.workspace_identity(repo.resolve()),
             "baseline_head": head,
             "round_start_head": head,
             "acceptance_spec": acc_spec,
         },
-        post_observed=False,
     )
     raw_journal = outcome_path.read_bytes()
     outcome_path.write_bytes(assets.canonical_json_bytes({**assets.decode_record(raw_journal), "schema_version": 1}))
     with pytest.raises(ValueError, match="Unsupported acceptance outcome journal"):
-        _workspace.load_verified_round_capture(out_run, instance="root/develop", agent_run_id="aidrec01")
+        ws_seal.load_verified_round_capture(out_run, instance="root/develop", agent_run_id="aidrec01")
     assert not (ws_art_dir / "ws-aidrec01.md").exists()
     outcome_path.write_bytes(raw_journal)
-    rec_receipt, rec_art = _workspace.load_verified_round_capture(
-        out_run, instance="root/develop", agent_run_id="aidrec01", expected_round=1,
-    )
+    # Save the on-disk state of a second interruption after the report link but before the receipt.
+    interrupted = tmp_path / "interrupted-recovery"
+    publish = ws_evidence._link_exclusive_sealed
+
+    def snapshot_before_receipt(path, *args, **kwargs):
+        if path.name == "ws-aidrec01.receipt.json":
+            shutil.copytree(out_run, interrupted)
+        publish(path, *args, **kwargs)
+
+    with monkeypatch.context() as cut:
+        cut.setattr(ws_evidence, "_link_exclusive_sealed", snapshot_before_receipt)
+        rec_receipt, rec_art = ws_seal.load_verified_round_capture(
+            out_run, instance="root/develop", agent_run_id="aidrec01", expected_round=1,
+        )
+    assert ws_seal.load_verified_round_capture(
+        interrupted, instance="root/develop", agent_run_id="aidrec01", expected_round=1,
+    ) == (rec_receipt, rec_art)
     assert rec_receipt["acceptance_check"]["reason"] == "recovered_before_post_tree_check"
     assert rec_receipt["acceptance_check"]["passed"] is False
     assert (ws_art_dir / "ws-aidrec01.md").exists() and (ws_art_dir / "ws-aidrec01.receipt.json").exists()
@@ -2405,13 +2424,13 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
     # 7. runs/<id>.protocol/prompt.txt tracked, st_ctime_ns included, >1024 entries determinate!
     probe_f = tmp_path / "ctime.txt"
     probe_f.write_bytes(b"aaaa")
-    g1 = _checkpoints._file_generation(probe_f)
+    g1 = _preverify._file_generation(probe_f)
     assert g1 is not None and len(g1) == 7
     big_dir = tmp_path / "big-tree"
     big_dir.mkdir()
     for idx in range(1050):
         (big_dir / f"f{idx:04d}.txt").write_bytes(b"1")
-    big_gen = _checkpoints._tree_generations(big_dir, max_entries=1024)
+    big_gen = _preverify._tree_generations(big_dir, max_entries=1024)
     assert isinstance(big_gen, str) and len(big_gen) == 64
 
     # 8. Duplicate leaf_completed is idempotent; conflicting completed+failed rejects retry!
@@ -2426,7 +2445,6 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
     assert conflict is True
 
     # 9. Shared verify_completed_final_decision explicitly distinguishes observer read-only auto-accept from handoff,
-    from ergora.autopilot import _store
 
     ro_run = {
         "schema_version": 1,
@@ -2440,16 +2458,15 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
     }
     ro_dir = tmp_path / "autopilot" / "runs" / "ca11ab1eca11"
     persistence.seed_run(ro_dir, ro_run, bindings={"run_id": ro_dir.name, "manifest_digest": ro_run["manifest_digest"]})
-    src_obs, _, _ = _store.verify_completed_observer_decision(
+    src_obs, _, _ = _completion.verify_completed_final_decision(
         ro_dir, ro_run, leaves=ro_run["leaves"], verified_receipts=[],
+        policy=_completion.ApprovalPolicy(observer=True),
     )
     assert src_obs == "auto_accept"
     with pytest.raises(ValueError, match="final acceptance"):
-        _store.verify_completed_final_decision(
+        _completion.verify_completed_final_decision(
             ro_dir, ro_run, leaves=ro_run["leaves"], verified_receipts=[],
         )
-    with pytest.raises(ValueError, match="final acceptance"):
-        handoff._verify_run_acceptance(ro_dir, ro_run, "ca11ab1eca11", verify_acceptance_command=False)
 
     # 10. 220-byte destination filename publishes cleanly; 2-link pending journal recovers via jtmp!
     long_name = "a" * 215 + ".json"
@@ -2496,11 +2513,11 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
     un_drop.mkdir()
     (un_drop / "proof.log").write_text("KEEP_ME\n", encoding="utf-8")
     with monkeypatch.context() as mp:
-        mp.setattr(_workspace, "_probe_acceptance_host_sandbox", lambda *_a, **_kw: (False, "sandbox_unavailable: test"))
-        un_rec, _ = _workspace.capture_round_evidence(
+        mp.setattr(ws_sandbox, "probe_acceptance_host_sandbox", lambda *_a, **_kw: (False, "sandbox_unavailable: test"))
+        un_rec, _ = ws_capture.capture_round_evidence(
             un_run,
             repo,
-            _workspace.CaptureRequest(
+            ws_identity.CaptureRequest(
                 round_num=1,
                 instance="root/develop",
                 agent_run_id="unhost01",
@@ -2517,7 +2534,7 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
         assert un_rec["acceptance_check"]["passed"] is False
         assert un_rec["acceptance_check"]["reason"] == "sandbox_unavailable: test"
         assert un_rec["evidence_paths"] == [f["path"] for f in un_rec["captured_evidence_files"]] == ["proof.log"]
-        loaded_rec, _ = _workspace.load_verified_round_capture(
+        loaded_rec, _ = ws_seal.load_verified_round_capture(
             un_run, instance="root/develop", agent_run_id="unhost01", expected_round=1,
         )
         assert loaded_rec["round_end_head"] == head and loaded_rec["git_status_ok"] is True
@@ -2535,8 +2552,8 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
         (cur_d / "end.txt").write_bytes(b"ok")
         st_deep = deep_root.lstat()
         with monkeypatch.context() as mp:
-            mp.setattr(_workspace, "_MAX_OPEN_CLEANUP_FDS", 8)
-            assert _workspace._remove_materialized_dir_at(
+            mp.setattr(ws_cleanup, "_MAX_OPEN_CLEANUP_FDS", 8)
+            assert ws_cleanup._remove_materialized_dir_at(
                 sp_deep, deep_root.name, expected_dev=st_deep.st_dev, expected_ino=st_deep.st_ino,
             )
         assert not deep_root.exists()
@@ -2545,21 +2562,19 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
     big_out_run = tmp_path / "big-outcome-run"
     (big_out_run / "artifacts" / "workspace").mkdir(parents=True)
     esc_bytes = b"\x01" * 50_000  # 6x JSON-escaped -> >300 KiB JSON!
-    big_res = _workspace._AcceptanceExecResult(0, False, False, 0.1, esc_bytes, False, b"", False, None, True, True, True)
+    big_res = ws_sandbox._AcceptanceExecResult(0, False, False, 0.1, esc_bytes, False, b"", False, None, True, True, True)
     big_spec = {"argv": ["true"], "isolation": "detached-worktree", "timeout_seconds": 30, "expose_output": True}
-    _workspace._persist_acceptance_outcome(
+    ws_acceptance._persist_acceptance_outcome(
         big_out_run,
-        "aidbig01",
         big_res,
         head,
         capture_context={
             "round": 1, "instance": "root/develop", "agent_run_id": "aidbig01",
-            "workspace_dir": str(repo.resolve()), "workspace_identity": _workspace.workspace_identity(repo.resolve()),
+            "workspace_dir": str(repo.resolve()), "workspace_identity": ws_identity.workspace_identity(repo.resolve()),
             "baseline_head": head, "round_start_head": head, "acceptance_spec": big_spec,
         },
-        post_observed=False,
     )
-    loaded_big = _workspace._load_validated_outcome_journal(big_out_run / "artifacts" / "workspace", "aidbig01")
+    loaded_big = ws_seal._load_validated_outcome_journal(big_out_run / "artifacts" / "workspace", "aidbig01")
     assert loaded_big is not None and loaded_big["stdout_bytes"] == 50_000
 
     # Tool-leaf _leaf_receipt_state_key reacts to tool-grant.json and graph-jobs/<op_id> changes!
@@ -2578,8 +2593,21 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
         "node_states": {"root/tool": {"last_run_id": "op1", "tool_attempt": {"input_dir": str(tl_in), "agent_run_id": "op1"}}},
     }
     tl_leaf = {"path": "root/tool", "capability": "job.local", "depends_on": []}
-    tk1 = _checkpoints._leaf_receipt_state_key(ExecContext(tl_state, tl_run_dir), tl_run, tl_leaf)
+    tk1 = _preverify._leaf_receipt_state_key(ExecContext(tl_state, tl_run_dir), tl_run, tl_leaf)
     (tl_run_dir / "tool-grant.json").write_text('{"g":22}', encoding="utf-8")
-    tk2 = _checkpoints._leaf_receipt_state_key(ExecContext(tl_state, tl_run_dir), tl_run, tl_leaf)
+    tk2 = _preverify._leaf_receipt_state_key(ExecContext(tl_state, tl_run_dir), tl_run, tl_leaf)
     assert tk1 is not None and tk2 is not None and tk1 != tk2
     _ = _json
+
+
+def test_empty_commit_materializes_for_isolated_acceptance(tmp_path):
+    import subprocess
+
+    repo, target = tmp_path / "repo", tmp_path / "isolated"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                    "commit", "--allow-empty", "-qm", "Empty tree"], cwd=repo, check=True)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    ok, manifest, error = ws_objects._materialize_commit_readonly(repo, head, target, deadline=None, stop_requested=None)
+    assert ok, error
+    assert manifest == {} and not list(target.iterdir())

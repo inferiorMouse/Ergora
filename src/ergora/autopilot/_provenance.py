@@ -22,7 +22,7 @@ FALLBACK_APPROVED_EVENT = "provider_fallback_approved"
 QUOTA_REOPEN_EVENTS = frozenset({QUOTA_RETRY_EVENT, FALLBACK_APPROVED_EVENT})
 
 
-def read_admitted_leaf_bindings(run_dir: Path, run: dict[str, Any]) -> dict[str, Any]:
+def read_admitted_leaf_bindings(run_dir: Path, run: dict[str, Any], *, verify_context: bool = False) -> dict[str, Any]:
     record = _records.admission(run_dir)
     admission = run.get("admission")
     digest = admission.get("leaf_bindings_sha256") if isinstance(admission, dict) else None
@@ -36,6 +36,8 @@ def read_admitted_leaf_bindings(run_dir: Path, run: dict[str, Any]) -> dict[str,
         or not isinstance(record.get("leaves"), dict)
     ):
         raise ValueError("Autopilot leaf bindings differ from the original admission")
+    if verify_context and "owner_clock" in run and record.get("context_sha256") != canonical_sha256(run["initial_context"]):
+        raise ValueError("Autopilot owner task context differs from the original admission")
     return record["leaves"]
 
 

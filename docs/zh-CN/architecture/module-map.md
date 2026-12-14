@@ -27,6 +27,14 @@
 
 `agents.graphs` 核验独立执行的预留记录，恢复时重建原始端口值。`autopilot._scheduler` 持久化尝试记录，检查人工关卡并管理工作区锁。两者均提供预留、分派、结算和控制回调。协调器不依赖这两个调用方。
 
+## Autopilot 分派与证据
+
+在 `autopilot` 中，`_store` 负责带版本校验的 SQLite 更新。`_snapshots` 冻结操作员输入，`_grants` 核验外部产物，`_views` 选择各叶节点可读的资源。`_dispatch` 恢复尚未发送的尝试。对于新任务，`_staging` 准备输入，`_tickets` 预留原始授权，`_invocation` 在协调锁外调用后端。
+
+[工作区采集](../../../src/ergora/autopilot/workspace/capture.py)汇总 Git 观测、投递文件和独立验收结果。`workspace.seal` 核验回执与报告。`workspace.rollback` 在重置前保留被放弃的提交。`storage.git` 负责有界 Git 命令，`storage.git_repository` 解析可信可执行文件和 Git 元数据。
+
+`_preverify` 在锁内结算前核验原始回执。`_settlement` 推进试验，`_decisions` 应用操作员决策。`_completion` 为观察者与交接读取方核验最终决策。[交接核验](../../../src/ergora/autopilot/_handoff_receipts.py)将原始生产节点与已验收的清单及选定尝试绑定。
+
 ## 外部操作持久化
 
 `storage.state.State` 以 WAL 模式打开 SQLite，启用 `synchronous=FULL`、外键和显式事务。`autopilot.external_ops` 使用已有的 STRICT 表 `external_operations`。第一个短事务以 `BEGIN IMMEDIATE` 开始，提交运行、叶节点、尝试、唯一操作键、请求摘要、提供方、进程身份（PID、启动时间和系统启动 ID）及写入版本。初始状态为 `waiting_external`，句柄为空。第二个短事务绑定返回的句柄，并转为 `running_external`。所有提供方调用都在事务外进行。

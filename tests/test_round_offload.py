@@ -15,7 +15,21 @@ import pytest
 from fixtures import autopilot_support as persistence
 from fixtures.workflow_support import definition, imported, leaf
 
-from ergora.autopilot import _checkpoints, _owner_receipts, _projections, _rounds, _store, engine, handoff
+from ergora.autopilot import (
+    _admission,
+    _checkpoints,
+    _decisions,
+    _grants,
+    _owner_receipts,
+    _progression,
+    _projections,
+    _rounds,
+    _snapshots,
+    _store,
+    _tickets,
+    engine,
+    handoff,
+)
 from ergora.autopilot._types import MAX_RUN_STATE_BYTES, ExecContext
 from ergora.configuration import projects
 from ergora.definitions import workflows
@@ -31,7 +45,7 @@ def _run(state):
         "render_policy": workflows.RENDER_POLICY, "projection_policy": _projections.PROJECTION_POLICY_V1,
         "dependency_graph_version": 2,
         "config": {"budget": {"max_rounds": 51}}, "round_history": [], "feedback_notes": [],
-        "leaves": leaves, "node_states": _store.initial_node_states(leaves),
+        "leaves": leaves, "node_states": _admission.initial_node_states(leaves),
     }
     return directory, persistence.seed_run(directory, run)
 
@@ -39,9 +53,9 @@ def _run(state):
 def _revise(ctx, run, partial):
     if partial:
         run["pending_decision"] = {"phase": "after", "node": "root/analysis-0", "short_node": "analysis-0"}
-        _checkpoints.apply_node_decision(ctx, run, _checkpoints.DecisionRequest("revise", "Review evidence", ()))
+        _decisions.apply_node_decision(ctx, run, _checkpoints.DecisionRequest("revise", "Review evidence", ()))
     else:
-        _checkpoints.begin_next_round(run, source="operator-acceptance", note="Review evidence")
+        _progression.begin_next_round(run, source="operator-acceptance", note="Review evidence")
 
 
 def test_fifty_archived_rounds_keep_the_state_bounded(tmp_path):
@@ -104,7 +118,7 @@ def _replace_with_link(selected, destination):
 def test_round_references_fail_closed(tmp_path, damage):
     state = State(tmp_path / "data")
     directory, run = _run(state)
-    _checkpoints.begin_next_round(run, source="operator-acceptance", note="Review")
+    _progression.begin_next_round(run, source="operator-acceptance", note="Review")
     _store.save_run_state(directory, run)
     doc = json.loads(canonical_json_bytes(persistence.document(directory)))
     ref, = doc["round_history"]
@@ -147,7 +161,7 @@ def test_failed_archive_sync_leaves_previous_state_and_retries_exclusively(tmp_p
     directory, run = _run(state)
     _store.save_run_state(directory, run)
     initial = canonical_json_bytes(persistence.document(directory))
-    _checkpoints.begin_next_round(run, source="operator-acceptance", note="Review")
+    _progression.begin_next_round(run, source="operator-acceptance", note="Review")
     sync = _rounds.fsync_directory
 
     def fail_sync(path, **kwargs):
@@ -176,7 +190,7 @@ def test_failed_archive_sync_leaves_previous_state_and_retries_exclusively(tmp_p
 def test_stop_fences_the_current_attempt_with_damaged_history(tmp_path, monkeypatch, active):
     state = State(tmp_path / "data")
     directory, run = _run(state)
-    _checkpoints.begin_next_round(run, source="operator-acceptance", note="Review")
+    _progression.begin_next_round(run, source="operator-acceptance", note="Review")
     run.update(status="running", pending_decision=None, admission={"tool_bindings": {"root/measure": {}}},
                in_flight_leaves=[{"node": "root/measure", "agent_run_id": "original-attempt"}])
     _store.save_run_state(directory, run)
@@ -204,7 +218,7 @@ def test_directory_replacement_cannot_redirect_publication(tmp_path, monkeypatch
     directory, run = _run(state)
     _store.save_run_state(directory, run)
     original = canonical_json_bytes(persistence.document(directory))
-    _checkpoints.begin_next_round(run, source="operator-acceptance", note="Review")
+    _progression.begin_next_round(run, source="operator-acceptance", note="Review")
     publish = _rounds.write_exclusive_bytes_at
 
     def replace_directory(descriptor, name, raw):
@@ -291,7 +305,7 @@ def test_second_round_recovers_only_the_original_reservation_with_verified_histo
     _revise_review(state, run, advance=False)
     directory = _store.run_dir(state, run["run_id"])
     with monkeypatch.context() as cut:
-        cut.setattr(engine._dispatch, "_authorize_dispatch", lambda *_: (_ for _ in ()).throw(OSError("reservation pending")))
+        cut.setattr(_tickets, "_authorize_dispatch", lambda *_: (_ for _ in ()).throw(OSError("reservation pending")))
         with pytest.raises(OSError, match="reservation pending"):
             engine.advance_run(state, run["run_id"])
     before = persistence.document(directory)
@@ -320,12 +334,12 @@ def test_inline_context_budget_spills_whole_files_in_order(tmp_path):
     for name in files:
         (repo / name).write_bytes(b"x" * 65536)
     config = profiles.normalize_config({"project": "demo", "workflow": "analysis", "inputs": {"context_files": files}})
-    context = _store.snapshot_initial_context(config, {"repo": repo}, artifact_staging=directory / "artifacts")
+    context = _snapshots.snapshot_initial_context(config, {"repo": repo}, artifact_staging=directory / "artifacts")
     assert [item["source"] for item in context["context_files"]] == files
     assert [len(item.get("text", "")) for item in context["context_files"]] == [65536] * 4 + [0]
     assert context["context_files"][-1]["handle"]["sha256"] == hashlib.sha256(b"x" * 65536).hexdigest()
     (repo / "five").unlink()
-    assert tuple(_store.external_context(directory, context, verify=True)) == ("context/0004",)
+    assert tuple(_grants.external_context(directory, context, verify=True)) == ("context/0004",)
 
 
 def test_required_text_and_evidence_precede_optional_inline_context(tmp_path):
@@ -336,7 +350,7 @@ def test_required_text_and_evidence_precede_optional_inline_context(tmp_path):
     (tmp_path / "oversized").write_bytes(b"x" * 65537)
     config = profiles.normalize_config({"project": "demo", "workflow": "analysis",
         "inputs": {"task_text": "a" * 65536, "context_files": ["large", "oversized", "large", "small"]}})
-    context = _store.snapshot_initial_context(config, {"repo": tmp_path}, options=engine.StartOptions(evidence_files=(tmp_path / "large",)),
+    context = _snapshots.snapshot_initial_context(config, {"repo": tmp_path}, options=engine.StartOptions(evidence_files=(tmp_path / "large",)),
                                                artifact_staging=tmp_path / "run/artifacts")
     entries = context["context_files"]
     assert ["handle" in item for item in entries] == [False, True, False, True]
@@ -352,7 +366,7 @@ def test_paged_evidence_accounts_for_json_escaping_in_run_state(tmp_path):
     (tmp_path / "context.txt").write_bytes(b"\x01" * (50 * 1024))
     config = profiles.normalize_config({"project": "demo", "workflow": "review", "mode": "task-mcp",
                                         "inputs": {"context_files": ["context.txt", "context.txt"]}})
-    context = _store.snapshot_initial_context(config, {"repo": tmp_path}, options=engine.StartOptions(evidence_files=(report,)))
+    context = _snapshots.snapshot_initial_context(config, {"repo": tmp_path}, options=engine.StartOptions(evidence_files=(report,)))
     run["initial_context"] = context
     assert len(canonical_json_bytes(run)) > MAX_RUN_STATE_BYTES
     _evidence.publish(directory, context)

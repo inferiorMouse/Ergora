@@ -16,7 +16,7 @@ from fixtures.workflow_support import canonical, sha, text_evidence
 
 import ergora.evidence.handoff as handoff
 import ergora.interfaces.cli as cli
-from ergora.autopilot import experiment_cards
+from ergora.autopilot import _handoff_evidence, experiment_cards
 from ergora.autopilot import handoff as autopilot_handoff
 
 
@@ -86,7 +86,7 @@ def test_autopilot_handoff_digest_failure_is_an_offline_verification_result(tmp_
     if digest != "packet_sha256":
         document["packet_sha256"] = sha({k: v for k, v in document.items() if k != "packet_sha256"})
     path.write_bytes(canonical(document))
-    monkeypatch.setattr(autopilot_handoff, "_verify_referenced_evidence_file", lambda _: pytest.fail("Read unverified file"))
+    monkeypatch.setattr(_handoff_evidence, "_verify_referenced_evidence_file", lambda _: pytest.fail("Read unverified file"))
     home = tmp_path / "offline-home"
     command = ["--home", str(home), "workflow", "autopilot", "handoff", "verify", str(path)]
     assert cli.main([*command, "--format", "json"]) == 1

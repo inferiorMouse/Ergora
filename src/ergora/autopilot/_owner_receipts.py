@@ -369,8 +369,15 @@ def confirm_acceptance(run_dir: Path, run: dict[str, Any]) -> str | None:
     snapshot = _records.projection(_records.database(run_dir), run_dir.name)
     resolve_round_history(run_dir, snapshot)
     receipts = history(snapshot)
+    if snapshot["fencing_epoch"] != run["fencing_epoch"] or snapshot.get("prepared_reservation"):
+        raise ValueError("Autopilot handoff has no matching committed owner acceptance")
+    return accepted_selection(run, receipts)
+
+
+def accepted_selection(run: dict, receipts: list[dict]) -> str:
+    """Bind the terminal owner decision to the complete original reservation selection."""
     terminal = receipts[-1]
-    if terminal["change"] != "acceptance" or snapshot["fencing_epoch"] != run["fencing_epoch"] or snapshot.get("prepared_reservation"):
+    if terminal["change"] != "acceptance" or run.get("prepared_reservation"):
         raise ValueError("Autopilot handoff has no matching committed owner acceptance")
     original = terminal["original"]
     if original != _acceptance_original(run, original.get("checkpoint")):

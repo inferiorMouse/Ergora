@@ -12,7 +12,15 @@ from typing import Any
 
 from ergora.agents import runs as agent_runs
 from ergora.agents.mcp import INCOMPLETE_EVIDENCE_DELIVERY, require_external_read
-from ergora.autopilot import _evidence, _projections, _provenance, _store, _workspace, benchmark, profiles
+from ergora.autopilot import (
+    _evidence,
+    _grants,
+    _projections,
+    _provenance,
+    _views,
+    benchmark,
+    profiles,
+)
 from ergora.autopilot._rounds import load_round_history_entry, trial_slots
 from ergora.autopilot._types import (
     APPROVE_TOKENS,
@@ -22,6 +30,7 @@ from ergora.autopilot._types import (
     DispatchTicket,
     RunVerificationPolicy,
 )
+from ergora.autopilot.workspace import identity as ws_identity
 from ergora.definitions import workflows as workflow_definitions
 from ergora.development.review import findings, ledger
 from ergora.evidence import agent_sources
@@ -120,10 +129,10 @@ def requires_mcp_receipt(run: dict, leaf: dict) -> bool:
     if "capability" in leaf or effective_leaf_mode(run["config"], leaf["path"], run=run) not in _MCP_MODES:
         return False
     context = run["initial_context"]
-    return ("owner_clock" in run or bool(_store.spilled_context(context, leaf))
+    return ("owner_clock" in run or bool(_grants.spilled_context(context, leaf))
             or leaf["path"] in (run.get("admission") or {}).get("mandatory_skill_attachments", ())
             or context.get("review_packet", {}).get("inventory_sha256") is not None
-            or bool(_store.spilled_evidence(context)) or bool(scoped_evidence(run, leaf["path"]))
+            or bool(_grants.spilled_evidence(context)) or bool(scoped_evidence(run, leaf["path"]))
             or ("repo_view" in context and "workspace" in leaf["permissions"]["read"])
             or requires_candidate_repo_view(run, leaf))
 
@@ -376,7 +385,7 @@ def read_bound_leaf_task(
     expects_envelope = requires_leaf_envelope(run, leaf, dispatch_budget=eff_budget) or (
         mode in _MCP_MODES and bool(spilled_upstream or workspace_artifacts)
     )
-    if expects_envelope or (envelope is not None and _workspace.workspace_authorized(run["config"], leaf)):
+    if expects_envelope or (envelope is not None and ws_identity.workspace_authorized(run["config"], leaf)):
         if not isinstance(envelope, dict) or (
             envelope.get("parent_run_id"), envelope.get("instance"), envelope.get("dispatch_round"),
         ) != (run["run_id"], path, dispatch_round):
@@ -482,7 +491,7 @@ def completed_node(run: dict, path: str) -> dict:
 def requires_candidate_repo_view(run: dict[str, Any], leaf: dict[str, Any]) -> bool:
     """Require an intact read-only candidate snapshot for mandatory loop reviewers."""
     return (
-        _store.is_candidate_reviewer(run, leaf)
+        _views.is_candidate_reviewer(run, leaf)
         and leaf.get("review_requirement") == "required"
         and "workspace" in (leaf.get("permissions") or {}).get("read", ())
     )
@@ -821,23 +830,6 @@ def verify_workspace_artifact_reads(
             require_external_read(reads.get(item["uri"]), item, subject)
 
 
-def _verify_workspace_artifact_sources(
-    run_dir: Path, path: str, workspace_artifacts: list[dict[str, Any]] | None,
-) -> None:
-    for item in workspace_artifacts or ():
-        try:
-            _, captured = _workspace.load_verified_round_capture(
-                run_dir,
-                instance=item["instance"],
-                agent_run_id=item["run_id"],
-                expected_round=item["round"],
-            )
-        except (OSError, ValueError) as error:
-            raise ReceiptVerificationError(path, f"workspace artifact capture could not be verified: {error}") from error
-        if captured != item:
-            raise ReceiptVerificationError(path, f"workspace artifact {item['uri']} differs from sealed host capture")
-
-
 def _verify_spilled_upstream_sources(state: State, path: str, spilled_upstream: list[dict[str, Any]] | None) -> None:
     for item in spilled_upstream or ():
         try:
@@ -958,9 +950,8 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict) -> VerifiedLeafReceip
     workspace_artifacts = (supplied.get("leaf_envelope") or {}).get("workspace_artifacts")
     if "grant_sha256" in node or requires_mcp_receipt(run, leaf) or spilled_upstream or workspace_artifacts:
         _verify_spilled_upstream_sources(state, path, spilled_upstream)
-        _verify_workspace_artifact_sources(run_dir, path, workspace_artifacts)
         try:
-            external, repo = _store.leaf_read_grants(
+            external, repo = _views.leaf_read_grants(
                 run_dir,
                 run,
                 leaf,

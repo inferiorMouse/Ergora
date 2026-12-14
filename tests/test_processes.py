@@ -11,6 +11,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from ergora.autopilot.workspace import helper as ws_helper
+from ergora.autopilot.workspace import recovery as ws_recovery
 from ergora.runtime import processes
 from ergora.storage.state import file_lock
 
@@ -1284,7 +1286,6 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
 
     # Workspace recovery honors subtree_cleanup_confirmed=False, rejects mismatched positive receipts,
     # signals live wrappers through pidfd (never raw os.kill), and repo helper propagates unconfirmed cleanup.
-    from ergora.autopilot import _workspace
     from ergora.storage.state import State
 
     ws_state = State(tmp_path / "ws-rec-home")
@@ -1299,7 +1300,7 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
         json.dumps({"schema_version": 1, "kind": "unsupervised-process-exited", "leader": {"pid": 999_999}, "pgid": 999_999, "returncode": -9, "subtree_cleanup_confirmed": False}),
         encoding="utf-8",
     )
-    ok_ws, detail_ws = _workspace._check_writer_process_terminated(ws_state, "demo", run_id)
+    ok_ws, detail_ws = ws_recovery._check_writer_process_terminated(ws_state, "demo", run_id)
     assert ok_ws is False and "unconfirmed" in detail_ws
 
     run_id_mismatch = "fedcba9876543210"
@@ -1313,7 +1314,7 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
         json.dumps({"schema_version": 1, "kind": "unsupervised-process-exited", "leader": {"pid": 777_777, "start_ticks": "100", "boot_id": "b"}, "pgid": 777_777, "returncode": 0, "subtree_cleanup_confirmed": True}),
         encoding="utf-8",
     )
-    ok_mis, detail_mis = _workspace._check_writer_process_terminated(ws_state, "demo", run_id_mismatch)
+    ok_mis, detail_mis = ws_recovery._check_writer_process_terminated(ws_state, "demo", run_id_mismatch)
     assert ok_mis is False and "unconfirmed" in detail_mis
 
     pidfd_target = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
@@ -1335,7 +1336,7 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
 
     with monkeypatch.context() as mp:
         mp.setattr(processes, "stop_linux_subreaper_process", fake_unconfirmed_ws)
-        ok_h, _, _, err_h = _workspace._run_bounded_repo_helper(
+        ok_h, _, _, err_h = ws_helper._run_bounded_repo_helper(
             "import sys; sys.stdout.write('ok')", [], max_out_bytes=128, deadline=None, stop_requested=None,
         )
     assert ok_h is False and "unconfirmed" in err_h
@@ -1393,7 +1394,7 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
     assert (enoent_out / "process-leader.json").exists()
     exited_enoent = json.loads((enoent_out / "process-exited.json").read_text())
     assert exited_enoent["subtree_cleanup_confirmed"] is True
-    ok_enoent, _ = _workspace._check_writer_process_terminated(ws_state, "demo", enoent_id)
+    ok_enoent, _ = ws_recovery._check_writer_process_terminated(ws_state, "demo", enoent_id)
     assert ok_enoent is True
 
     # Unverified pidfd or missing pidfd never falls back to numeric os.kill, and mismatched stamp clears verified flag.
@@ -1495,7 +1496,7 @@ def test_linux_subreaper_hardening_invariants(tmp_path, monkeypatch):
     finally:
         os.close(cr_c)
     assert (crash_out / "process-exited.json").exists()
-    ok_crash, _ = _workspace._check_writer_process_terminated(ws_state, "demo", crash_id)
+    ok_crash, _ = ws_recovery._check_writer_process_terminated(ws_state, "demo", crash_id)
     assert ok_crash is True
 
     # Detached spawn reinitializes cleanly after child reset and cleans up abandoned spawns on timeout.

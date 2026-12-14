@@ -41,17 +41,35 @@ import ergora.definitions.workflows as workflow_definitions
 from ergora.agents.backend_adapters import headless
 from ergora.agents.flow_map import FlowMapBlocked
 from ergora.autopilot import (
+    _admission,
     _agent_receipts,
+    _capacity,
+    _completion,
+    _decisions,
     _dispatch,
     _events,
+    _feedback,
+    _invocation,
+    _outcomes,
+    _progression,
     _projections,
+    _routing,
     _scheduler,
+    _settlement,
+    _snapshots,
     _store,
+    _task_context,
+    _tasks,
+    _tickets,
     _types,
+    _upstream,
+    _views,
     engine,
+    handoff,
     profiles,
     supervisor,
 )
+from ergora.autopilot.workspace import identity as ws_identity
 from ergora.configuration import projects
 from ergora.development.review import findings
 from ergora.interfaces import autopilot_cli, cli, tui
@@ -81,13 +99,12 @@ _DEMO_FLOW_MAP_RESPONSE = json.dumps(
 
 
 def test_measured_adoption_rechecks_frozen_evidence_file_bytes():
-    from ergora.autopilot import _store
 
     extra = {"review_stage": "measured-adoption"}
     content = "冻结证据\r\n"
     raw = content.encode("utf-8")
     evidence = {"name": "evidence.txt", "text": content, "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
-    attested = _store.evaluate_evidence_trust({"extra": extra, "evidence_files": [evidence]})
+    attested = _admission.evaluate_evidence_trust({"extra": extra, "evidence_files": [evidence]})
     assert attested is not None and attested["tier"] == 2 and attested["measured_adoption_eligible"] is False
 
     for files in (
@@ -98,7 +115,7 @@ def test_measured_adoption_rechecks_frozen_evidence_file_bytes():
         [{**evidence, "sha256": "0" * 64}],
         [evidence] * 33,
     ):
-        missing = _store.evaluate_evidence_trust({"extra": extra, "evidence_files": files})
+        missing = _admission.evaluate_evidence_trust({"extra": extra, "evidence_files": files})
         assert missing is not None and missing["tier"] == 1
 
 
@@ -225,7 +242,7 @@ def test_review_routing_inherits_model_and_effort_only_for_same_backend(review, 
         "project": "demo-proj", "workflow": "test-training-dag", "goal": "Review the proposal",
         "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "max", **review},
     })
-    route = _dispatch.routing_for_leaf(config["routing"], "reviewer")
+    route = _routing.routing_for_leaf(config["routing"], "reviewer")
     assert tuple(route[key] for key in ("backend", "model", "effort")) == expected
 
 
@@ -239,11 +256,11 @@ def test_review_routing_inherits_model_and_effort_only_for_same_backend(review, 
 def test_effective_prompt_limit_uses_the_selected_route_and_configured_budget(tool, mode, budget, expected):
     config = {"mode": mode, "budget": {"max_prompt_bytes": budget}}
     run: dict[str, Any] = {"config": config}
-    assert _dispatch._effective_compiled_limit(run, "root/review") == budget
+    assert _routing._effective_compiled_limit(run, "root/review") == budget
 
     run["admission"] = {"routes": [{"path": "root/review", "tool": tool, "mode": mode}]}
-    assert _dispatch._effective_compiled_limit(run, "root/review") == expected
-    assert _dispatch._effective_compiled_limit(run, "root/other") == budget
+    assert _routing._effective_compiled_limit(run, "root/review") == expected
+    assert _routing._effective_compiled_limit(run, "root/other") == budget
 
 
 @pytest.mark.parametrize(("workflow", "budget", "sizes", "message"), [
@@ -707,7 +724,7 @@ def test_stored_leaf_paths_must_be_unique(tmp_path, frozen_leaf_selection, index
     _, run = frozen_leaf_selection
     run["leaves"].append(dict(run["leaves"][index]))
     with pytest.raises(ValueError, match="Stored Autopilot run contains duplicate leaf paths"):
-        _store.bind_frozen_review_requirements(tmp_path, run)
+        _admission.bind_frozen_review_requirements(tmp_path, run)
 
 
 @pytest.mark.parametrize("index", [0, 2], ids=["material", "reviewer"])
@@ -717,13 +734,13 @@ def test_manifest_agent_paths_must_be_unique_at_start_and_readback(tmp_path, fro
     with pytest.raises(ValueError, match="Autopilot composition contains duplicate leaf paths"):
         _scheduler.extract_leaves({"instances": instances})
     with pytest.raises(ValueError, match="Frozen Autopilot manifest contains duplicate leaf paths"):
-        _store.bind_frozen_review_requirements(tmp_path, run)
+        _admission.bind_frozen_review_requirements(tmp_path, run)
 
 
 def test_readback_requires_frozen_reviewer_requirements(tmp_path, frozen_leaf_selection):
     _, run = frozen_leaf_selection
     with pytest.raises(ValueError, match="review_requirement"):
-        _store.bind_frozen_review_requirements(tmp_path, run)
+        _admission.bind_frozen_review_requirements(tmp_path, run)
 
 
 class _ManualClock:
@@ -1737,17 +1754,17 @@ def test_native_codex_routing_diagnostic_uses_verified_failure(codex_profile, tm
     assert "private" not in run["stop_reason"]
 
     node = run["node_states"]["root/author"]
-    target = _dispatch.LeafVerificationTarget(
+    target = _outcomes.LeafVerificationTarget(
         "demo-proj", node["last_run_id"], node["last_input_digest"], "implementer",
     )
-    assert _dispatch.inspect_verified_leaf_outcome(state, target).summary == node["summary"]
+    assert _outcomes.inspect_verified_leaf_outcome(state, target).summary == node["summary"]
     routing = agent_runs.inspect_run(state, "demo-proj", node["last_run_id"])["run"]["inference_routing"]
     assert bool(routing.get("ambient_custom_provider_ignored")) == provider_changed
     assert "private" not in json.dumps(routing) and str(tmp_path) not in json.dumps(routing)
     if not provider_changed:
         timing = state.root / "runs" / node["last_run_id"] / "stage-timing.json"
         timing.write_bytes(timing.read_bytes() + b"\n")
-        assert _dispatch.inspect_verified_leaf_outcome(state, target).summary == "failed"
+        assert _outcomes.inspect_verified_leaf_outcome(state, target).summary == "failed"
 
 
 def test_verified_leaf_failure_keeps_the_specific_agent_error(tmp_path, monkeypatch):
@@ -1757,8 +1774,8 @@ def test_verified_leaf_failure_keeps_the_specific_agent_error(tmp_path, monkeypa
         "stage_timing": {"state": "available", "available": True, "terminal_error": "startup_failed: event step_update"},
     }
     monkeypatch.setattr(agent_runs, "inspect_run", lambda *args: observed)
-    target = _dispatch.LeafVerificationTarget("demo-proj", "original-run", "expected-input", "reviewer")
-    outcome = _dispatch.inspect_verified_leaf_outcome(State(tmp_path), target)
+    target = _outcomes.LeafVerificationTarget("demo-proj", "original-run", "expected-input", "reviewer")
+    outcome = _outcomes.inspect_verified_leaf_outcome(State(tmp_path), target)
     assert outcome.status == "failed"
     assert outcome.error == specific
 
@@ -2603,11 +2620,11 @@ def _check_stop_after_result_recovery(state, promo_dir, monkeypatch):
 
     json_fallback_summary, _, _ = _agent_receipts.extract_dict_fields({"payload": "z" * (engine.MAX_SUMMARY_CHARS + 500)})
     assert len(json_fallback_summary) == engine.MAX_SUMMARY_CHARS
-    custom_out = _dispatch.outcome_from_custom_runner({"status": "succeeded", "summary": "q" * (engine.MAX_SUMMARY_CHARS + 200)}, "analyst")
+    custom_out = _outcomes.outcome_from_custom_runner({"status": "succeeded", "summary": "q" * (engine.MAX_SUMMARY_CHARS + 200)}, "analyst")
     assert len(custom_out.summary) == engine.MAX_SUMMARY_CHARS
 
     monkeypatch.setattr(agent_runs, "run_input", lambda *_args, **_kwargs: {"status": "unknown", "error": "indeterminate"})
-    non_term_out, _ = _dispatch.execute_dispatch_unlocked(_types.ExecContext(state, promo_dir), res_ticket)
+    non_term_out, _ = _invocation.execute_dispatch_unlocked(_types.ExecContext(state, promo_dir), res_ticket)
     assert non_term_out.needs_reconciliation is True
 
 
@@ -2661,7 +2678,7 @@ print(json.dumps({{"type": "turn.completed"}}), flush=True)
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "empty-codex-home"))
 
     # Pure unit check: wall_seconds > 3600 with unset leaf_timeout_seconds stays timeout=None (never trips 3600s limit)
-    assert _dispatch.compute_leaf_timeouts(
+    assert _tickets.compute_leaf_timeouts(
         {"wall_seconds": 7200, "inactivity_timeout_seconds": 600, "leaf_timeout_seconds": None},
         7200.0,
     ) == (None, 7200.0, 600)
@@ -3093,7 +3110,7 @@ def test_blind_and_workspace_modes_precede_capability_default(tmp_path, monkeypa
     run = engine.start_run(state, raw_config=cfg, options=opts)
     modes = {row["path"]: row["mode"] for row in run["admission"]["routes"]}
     assert modes == {"root/propose": "text-only", "root/calibrate": "workspace-task-mcp", "root/review": "task-mcp"}
-    assert _dispatch.effective_leaf_mode(run["config"], "root/propose") == "text-only"
+    assert _agent_receipts.effective_leaf_mode(run["config"], "root/propose") == "text-only"
     manifest = _store.run_dir(state, run["run_id"]) / "manifest"
     source = tmp_path / "proposal"
     workflow_definitions.prepare_input_from_manifest(manifest, "root/propose", b"Improve latency", source, 32_768)
@@ -3235,14 +3252,14 @@ def test_task_mcp_mode_config_cli_dispatch_and_fail_closed_guard(
         "result": {"available": True, "sha256": "sha1", "document": {"summary": "ok"}},
     }
     monkeypatch.setattr(agent_runs, "inspect_run", lambda *_a, **_k: mismatched_obs)
-    mode_mismatch_out = _dispatch.inspect_verified_leaf_outcome(
+    mode_mismatch_out = _outcomes.inspect_verified_leaf_outcome(
         state,
-        _dispatch.LeafVerificationTarget(
+        _outcomes.LeafVerificationTarget(
             project_id="ap-proj",
             agent_run_id="run123",
             expected_input_digest="dig1",
             role="analyst",
-            policy=_dispatch.RunVerificationPolicy(mode="task-mcp"),
+            policy=_types.RunVerificationPolicy(mode="task-mcp"),
         ),
     )
     assert mode_mismatch_out.needs_reconciliation is True
@@ -3277,8 +3294,8 @@ def test_task_mcp_mode_config_cli_dispatch_and_fail_closed_guard(
         },
     })
     assert gemini_review_cfg["routing"]["review_effort"] == "xhigh"
-    assert _dispatch.routing_for_leaf(gemini_review_cfg["routing"], "reviewer")["effort"] == "xhigh"
-    assert _dispatch.routing_for_leaf(gemini_review_cfg["routing"], "implementer")["effort"] == "high"
+    assert _routing.routing_for_leaf(gemini_review_cfg["routing"], "reviewer")["effort"] == "xhigh"
+    assert _routing.routing_for_leaf(gemini_review_cfg["routing"], "implementer")["effort"] == "high"
 
     gemini_primary_cfg = profiles.normalize_config({
         "project": "ap-proj",
@@ -3286,8 +3303,8 @@ def test_task_mcp_mode_config_cli_dispatch_and_fail_closed_guard(
         "routing": {"backend": "antigravity-cli"},
     })
     assert gemini_primary_cfg["routing"]["review_effort"] == "xhigh"
-    assert _dispatch.routing_for_leaf(gemini_primary_cfg["routing"], "reviewer")["effort"] == "xhigh"
-    assert _dispatch.routing_for_leaf(gemini_primary_cfg["routing"], "supervisor")["effort"] == "xhigh"
+    assert _routing.routing_for_leaf(gemini_primary_cfg["routing"], "reviewer")["effort"] == "xhigh"
+    assert _routing.routing_for_leaf(gemini_primary_cfg["routing"], "supervisor")["effort"] == "xhigh"
 
 
 def test_progress_events_heartbeats_cli_stream_and_tui_progress_panel(
@@ -3486,7 +3503,7 @@ def _check_live_progress_panel(state, tmp_path, monkeypatch, wait_seconds):
         state,
         supervisor.OpenSessionOptions(session_id="tui-live-stop", run_id=live_run["run_id"]),
     )
-    monkeypatch.setattr(_dispatch, "DEFAULT_HEARTBEAT_INTERVAL_SECONDS", 0.08)
+    monkeypatch.setattr(_invocation, "DEFAULT_HEARTBEAT_INTERVAL_SECONDS", 0.08)
     t_tui = threading.Thread(
         target=engine.advance_run,
         args=(state, live_run["run_id"]),
@@ -3813,9 +3830,9 @@ def test_resume_reconciliation_and_crash_recovery(
     assert unexpected_calls == []
 
     # wall_timeout vs leaf_timeout binding check + checkpoint_scope for completed unsettled sibling
-    assert _dispatch.leaf_cap_is_binding({"leaf_timeout_seconds": 30}, remaining=5.0) is False
-    assert _dispatch.leaf_cap_is_binding({"leaf_timeout_seconds": 10}, remaining=30.0) is True
-    out_wall = _dispatch.outcome_from_custom_runner(
+    assert _tickets.leaf_cap_is_binding({"leaf_timeout_seconds": 30}, remaining=5.0) is False
+    assert _tickets.leaf_cap_is_binding({"leaf_timeout_seconds": 10}, remaining=30.0) is True
+    out_wall = _outcomes.outcome_from_custom_runner(
         {"status": "timed_out"},
         "analyst",
         explicit_timeout=5,
@@ -5435,7 +5452,7 @@ def test_source_excerpts_commit_blob_dirty_checkout_and_limits(tmp_path: Path):
 
 
     with pytest.raises(ValueError, match=r"large\.txt.*65,536 B full-blob cap.*fewer lines.*complete blob"):
-        _store.snapshot_initial_context(
+        _snapshots.snapshot_initial_context(
             {**run["config"], "inputs": {**run["config"]["inputs"],
              "source_excerpts": [{"path": "large.txt", "start_line": 1, "end_line": 1}]}}, state.project("demo-proj"),
         )
@@ -5492,22 +5509,22 @@ def test_saved_flow_map_binding_must_match_verified_manifest(
     composition = manifest["composition"]
     target = next(leaf for leaf in run["leaves"] if leaf["path"] == "root/analysis/profile")
 
-    _dispatch._verify_frozen_flow_map_bindings(composition, [target])
+    _feedback._verify_frozen_flow_map_bindings(composition, [target])
     # Older saved leaf metadata did not carry the FlowMap binding.
     with pytest.raises(FlowMapBlocked, match="FlowMap binding differs from the frozen manifest"):
-        _dispatch._verify_frozen_flow_map_bindings(composition, [{"path": target["path"]}])
+        _feedback._verify_frozen_flow_map_bindings(composition, [{"path": target["path"]}])
     for unavailable_path in ("root/retired-leaf", "root"):
         with pytest.raises(FlowMapBlocked, match="is not an Agent leaf in the frozen manifest"):
-            _dispatch._verify_frozen_flow_map_bindings(composition, [{"path": unavailable_path}])
+            _feedback._verify_frozen_flow_map_bindings(composition, [{"path": unavailable_path}])
 
     # Run a normal saved continuation with a refusal from the manifest binding check.
     def refuse_binding(_composition, leaves):
         path = leaves[0]["path"]
-        raise _dispatch.FlowMapBlockError(
+        raise _feedback.FlowMapBlockError(
             f"Autopilot leaf {path} is not an Agent leaf in the frozen manifest", reason="unverified-producer",
         )
 
-    monkeypatch.setattr(_dispatch, "_verify_frozen_flow_map_bindings", refuse_binding)
+    monkeypatch.setattr(_feedback, "_verify_frozen_flow_map_bindings", refuse_binding)
     result = engine.advance_run(
         state, run["run_id"], leaf_runner=lambda _request: pytest.fail("Rejected binding started an Agent"),
     )
@@ -5851,12 +5868,12 @@ def test_probe13_required_flow_map_missing_producer_dependency_blocked(tmp_path:
         }
         by_path = {item["path"]: item for item in probe_run["leaves"]}
         with pytest.raises(FlowMapBlocked) as check_exc:
-            _dispatch._check_required_flow_map_producer(probe_run, bad_consumer, by_path)
-        assert isinstance(check_exc.value, _dispatch.FlowMapBlockError)
+            _feedback._check_required_flow_map_producer(probe_run, bad_consumer, by_path)
+        assert isinstance(check_exc.value, _feedback.FlowMapBlockError)
         assert check_exc.value.reason == "unverified-producer"
         with pytest.raises(FlowMapBlocked) as fmt_exc:
-            _dispatch.format_upstream_evidence(_types.ExecContext(state, tmp_path), probe_run, bad_consumer)
-        assert isinstance(fmt_exc.value, _dispatch.FlowMapBlockError)
+            _upstream.format_upstream_evidence(_types.ExecContext(state, tmp_path), probe_run, bad_consumer)
+        assert isinstance(fmt_exc.value, _feedback.FlowMapBlockError)
         assert fmt_exc.value.reason == "unverified-producer"
 
 
@@ -6473,17 +6490,17 @@ def test_advisory_blockers_bare_json_list_and_structured_evidence_ref(tmp_path: 
         },
     ]
     indiv_ids = [
-        _dispatch._normalize_extracted_advisory_items([entry], "root/flow/map", 1, 1)[0]["id"]
+        _feedback._normalize_extracted_advisory_items([entry], "root/flow/map", 1, 1)[0]["id"]
         for entry in parity_items
     ]
     assert len(set(indiv_ids)) == 1
-    deduped = _dispatch._normalize_extracted_advisory_items(parity_items, "root/flow/map", 1, 1)
+    deduped = _feedback._normalize_extracted_advisory_items(parity_items, "root/flow/map", 1, 1)
     assert len(deduped) == 1
     assert deduped[0]["id"] == indiv_ids[0]
     assert deduped[0]["evidence_ref"] == "root/probe/inventory@run-abc/1:E1"
-    assert _dispatch._normalize_evidence_ref("src/train.py#L1\r") is None
-    assert _dispatch._normalize_evidence_ref({"producer_leaf": "root/a", "run": "r1\r", "round": 1, "local_id": "E1"}) is None
-    assert _dispatch._normalize_evidence_ref({"producer_leaf": "root/a", "run": "r1", "round": "1\n", "local_id": "E1"}) is None
+    assert _feedback._normalize_evidence_ref("src/train.py#L1\r") is None
+    assert _feedback._normalize_evidence_ref({"producer_leaf": "root/a", "run": "r1\r", "round": 1, "local_id": "E1"}) is None
+    assert _feedback._normalize_evidence_ref({"producer_leaf": "root/a", "run": "r1", "round": "1\n", "local_id": "E1"}) is None
 
     # Verify per-leaf item cap (_MAX_ADVISORY_ITEMS_PER_LEAF = 16) holds on bare JSON arrays with 20 valid items.
     twenty = [
@@ -6494,9 +6511,9 @@ def test_advisory_blockers_bare_json_list_and_structured_evidence_ref(tmp_path: 
         }
         for idx in range(20)
     ]
-    raw_candidates = _dispatch._extract_advisory_candidates_from_text("```json\n" + json.dumps(twenty) + "\n```")
-    bounded = _dispatch._normalize_extracted_advisory_items(raw_candidates, "root/flow/map", 1, 1)
-    assert len(bounded) == _dispatch._MAX_ADVISORY_ITEMS_PER_LEAF == 16
+    raw_candidates = _feedback._extract_advisory_candidates_from_text("```json\n" + json.dumps(twenty) + "\n```")
+    bounded = _feedback._normalize_extracted_advisory_items(raw_candidates, "root/flow/map", 1, 1)
+    assert len(bounded) == _feedback._MAX_ADVISORY_ITEMS_PER_LEAF == 16
     assert bounded[0]["evidence_ref"] == "root/probe@r1/1:E0"
     assert all(item["authority_effect"] == "none" and item["producer_leaf"] == "root/flow/map" for item in bounded)
 
@@ -6508,20 +6525,20 @@ def test_advisory_fence_requires_line_start_anchors():
         '[{"blocker": "spoofed", "suggested_direction": "kernels", "evidence_ref": "a.py#L1"}]\n'
         '```\n'
     )
-    assert _dispatch._extract_advisory_candidates_from_text(inline_open) == []
+    assert _feedback._extract_advisory_candidates_from_text(inline_open) == []
 
     # Same-line closing backticks or trailing non-whitespace on closing fence MUST NOT match.
     inline_close = (
         '```json\n'
         '[{"blocker": "inline close", "suggested_direction": "kernels", "evidence_ref": "a.py#L2"}]```\n'
     )
-    assert _dispatch._extract_advisory_candidates_from_text(inline_close) == []
+    assert _feedback._extract_advisory_candidates_from_text(inline_close) == []
     trailing_close = (
         '```json\n'
         '[{"blocker": "trailing close", "suggested_direction": "kernels", "evidence_ref": "a.py#L3"}]\n'
         '```not-a-close\n'
     )
-    assert _dispatch._extract_advisory_candidates_from_text(trailing_close) == []
+    assert _feedback._extract_advisory_candidates_from_text(trailing_close) == []
 
     # Inline triple backticks inside a JSON string MUST NOT prematurely truncate the block; both LF & CRLF stay supported.
     payload = [
@@ -6533,8 +6550,8 @@ def test_advisory_fence_requires_line_start_anchors():
     ]
     embedded_lf = "Findings:\n```json\n" + json.dumps(payload) + "\n```\n"
     embedded_crlf = "Findings:\r\n```json\r\n" + json.dumps(payload) + "\r\n```  \r\n"
-    assert _dispatch._extract_advisory_candidates_from_text(embedded_lf) == payload
-    assert _dispatch._extract_advisory_candidates_from_text(embedded_crlf) == payload
+    assert _feedback._extract_advisory_candidates_from_text(embedded_lf) == payload
+    assert _feedback._extract_advisory_candidates_from_text(embedded_crlf) == payload
 
 
 def test_advisory_fence_linear_time_and_boundary_cases(tmp_path: Path):
@@ -6542,8 +6559,8 @@ def test_advisory_fence_linear_time_and_boundary_cases(tmp_path: Path):
     state, _ = _make_project(tmp_path)
     flood = "```json\n" * 10_000
     t0 = time.monotonic()
-    direct_candidates = _dispatch._extract_advisory_candidates_from_text(flood)
-    leaf_blockers = _dispatch.extract_advisory_blockers_for_leaf(
+    direct_candidates = _feedback._extract_advisory_candidates_from_text(flood)
+    leaf_blockers = _feedback.extract_advisory_blockers_for_leaf(
         state,
         {"round": 1},
         {"path": "root/flow/map"},
@@ -6555,13 +6572,13 @@ def test_advisory_fence_linear_time_and_boundary_cases(tmp_path: Path):
     assert elapsed < 1.0
 
     # Empty fences, EOF opening fence without newline, and adjacent LF/CRLF fences stay exact.
-    assert _dispatch._extract_advisory_candidates_from_text("```json\n```\n```json\r\n```\r\n```json") == []
+    assert _feedback._extract_advisory_candidates_from_text("```json\n```\n```json\r\n```\r\n```json") == []
     first = {"blocker": "First adjacent", "suggested_direction": "kernels-compile", "evidence_ref": "a.py#L1"}
     second = {"blocker": "Second adjacent", "suggested_direction": "moe-overlap", "evidence_ref": "b.py#L2"}
     adjacent_lf = f"```json\n{json.dumps([first])}\n```\n```json\n{json.dumps([second])}\n```"
     adjacent_crlf = f"```json\r\n{json.dumps([first])}\r\n```\r\n```json\r\n{json.dumps([second])}\r\n```"
-    assert _dispatch._extract_advisory_candidates_from_text(adjacent_lf) == [first, second]
-    assert _dispatch._extract_advisory_candidates_from_text(adjacent_crlf) == [first, second]
+    assert _feedback._extract_advisory_candidates_from_text(adjacent_lf) == [first, second]
+    assert _feedback._extract_advisory_candidates_from_text(adjacent_crlf) == [first, second]
 
 
 def test_advisory_fence_ignores_unencodable_raw_text_and_keeps_next_block():
@@ -6571,7 +6588,7 @@ def test_advisory_fence_ignores_unencodable_raw_text_and_keeps_next_block():
     raw_good = json.dumps([valid], ensure_ascii=False)
     response = f"```json\n{raw_bad}\n```\n```json\n{raw_good}\n```"
 
-    assert _dispatch._extract_advisory_candidates_from_text(response) == [valid]
+    assert _feedback._extract_advisory_candidates_from_text(response) == [valid]
 
 
 def test_unencodable_optional_advisories_preserve_durable_leaf_completion(tmp_path: Path):
@@ -6804,7 +6821,7 @@ def test_admitted_fan_in_budget_matches_compiler_and_exposes_signed_shortfall(tm
     manifest = state.root / "autopilot" / "runs" / run["run_id"] / "manifest"
     composition = workflow_definitions.inspect_manifest(manifest, material=True)["composition"]
     leaf = next(leaf for leaf in run["leaves"] if leaf["path"] == path)
-    task = _dispatch.build_leaf_task(run, leaf)
+    task = _tasks.build_leaf_task(run, leaf)
     request, prompt = workflow_definitions.compile_input(
         composition, path, task.content, 40_000, shared_task_bytes=task.shared_size,
     )
@@ -6819,12 +6836,12 @@ def test_admitted_fan_in_budget_matches_compiler_and_exposes_signed_shortfall(tm
     assert run["status"] == "running"
 
     run["config"]["budget"]["max_prompt_bytes"] = len(prompt) - 1
-    tight_budgets = _dispatch.compute_initial_prompt_budgets(run, composition)
+    tight_budgets = _capacity.compute_initial_prompt_budgets(run, composition)
     assert tight_budgets[path]["base_headroom_bytes"] == -1
     assert tight_budgets[path]["remaining_upstream_bytes"] == 0
     assert tight_budgets[path]["estimated_per_upstream_headroom_bytes"] == -1
     with pytest.raises(ValueError, match=r"base_headroom_bytes=-\d+"):
-        _dispatch.check_initial_prompt_capacity(run, composition, tight_budgets)
+        _capacity.check_initial_prompt_capacity(run, composition, tight_budgets)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Native preset admission requires Linux")
@@ -6895,7 +6912,7 @@ def test_opening_leaf_scope_and_exact_prompt_boundary(tmp_path, workflow, scoped
     for leaf in run["leaves"]:
         path = leaf["path"]
         goal = config["goal"]
-        task = _dispatch.build_leaf_task(run, leaf)
+        task = _tasks.build_leaf_task(run, leaf)
         request, prompt = workflow_definitions.compile_input(
             composition, path, task.content, 262_144, shared_task_bytes=task.shared_size,
         )
@@ -6969,7 +6986,7 @@ def test_scoped_evidence_uses_frozen_files_and_reduces_compiled_bytes(tmp_path, 
     first.write_text("changed on disk", encoding="utf-8")
     second.unlink()
     leaf, = run["leaves"]
-    mode_task = _dispatch.build_leaf_task({**run, "config": {**run["config"], "mode": "text-only"}}, leaf)
+    mode_task = _tasks.build_leaf_task({**run, "config": {**run["config"], "mode": "text-only"}}, leaf)
     assert all(raw in mode_task.content for raw in bodies)
     inline = mode_task.content
 
@@ -7257,11 +7274,11 @@ def test_node_overrides_heterogeneous_backend_model_routing_and_preflight(tmp_pa
             },
         },
     })
-    corr_route = _dispatch.routing_for_leaf(cfg["routing"], "reviewer", leaf_path="root/correctness")
+    corr_route = _routing.routing_for_leaf(cfg["routing"], "reviewer", leaf_path="root/correctness")
     assert (corr_route["backend"], corr_route["model"], corr_route["effort"]) == ("codex", "gpt-6.2-astra", "xhigh")
-    arch_route = _dispatch.routing_for_leaf(cfg["routing"], "reviewer", leaf_path="root/architecture")
+    arch_route = _routing.routing_for_leaf(cfg["routing"], "reviewer", leaf_path="root/architecture")
     assert arch_route["backend"] == "codex" and arch_route["model"] is None and arch_route["effort"] is None
-    cq_route = _dispatch.routing_for_leaf(cfg["routing"], "reviewer", leaf_path="root/code-quality")
+    cq_route = _routing.routing_for_leaf(cfg["routing"], "reviewer", leaf_path="root/code-quality")
     assert (cq_route["backend"], cq_route["model"], cq_route["effort"]) == (
         "antigravity-cli", "gemini-4-neon-high", "high",
     )
@@ -7955,12 +7972,12 @@ def test_stall_consumes_one_granted_diagnostic_before_pausing():
     rule = {"benchmark": {"diagnostic": {"timeout_seconds": 180}}}
     run = {"config": {"loop": rule}, "admission": {"diagnostic_rounds": 1}}
     first = {"stall": True, "decision": "continue", "next_candidate": "selected"}
-    engine._checkpoints._schedule_diagnostic(run, first, 240, None)
+    _progression._schedule_diagnostic(run, first, 240, None)
     assert first["next_diagnostic"] is True
     diagnostic = {"stall": False, "decision": "continue", "next_candidate": "selected"}
-    engine._checkpoints._schedule_diagnostic(run, diagnostic, 240, first)
+    _progression._schedule_diagnostic(run, diagnostic, 240, first)
     repeated = {"stall": True, "decision": "continue", "next_candidate": "selected"}
-    engine._checkpoints._schedule_diagnostic(run, repeated, 240, diagnostic)
+    _progression._schedule_diagnostic(run, repeated, 240, diagnostic)
     assert repeated["decision"] == "recurring_stall" and repeated["next_candidate"] is None
     assert repeated["next_diagnostic"] is False
 
@@ -7984,11 +8001,11 @@ def test_spilled_context_respects_sibling_read_grants(base):
     leaves = {item["short_path"]: item for item in run["leaves"]}
     source, notes = leaves["source"], leaves["notes"]
     directory = state.root / "autopilot/runs" / run["run_id"]
-    grants = _store.leaf_read_grants(directory, run, source)[0]
+    grants = _views.leaf_read_grants(directory, run, source)[0]
     assert grants is not None and tuple(grants) == ("context/0000",)
-    assert _store.leaf_read_grants(directory, run, notes) == (None, None)
-    assert b"context/0000" in _dispatch.shared_task_prefix(run, source["path"])
-    assert b"context/0000" not in _dispatch.shared_task_prefix(run, notes["path"])
+    assert _views.leaf_read_grants(directory, run, notes) == (None, None)
+    assert b"context/0000" in _task_context.shared_task_prefix(run, source["path"])
+    assert b"context/0000" not in _task_context.shared_task_prefix(run, notes["path"])
 
 
 def test_autopilot_rejects_continue_after_failure_before_publication(tmp_path):
@@ -8113,7 +8130,7 @@ def test_bundled_workspace_loop_coverage(tmp_path, preset, expected_status):
 @pytest.mark.skipif(sys.platform != "linux", reason="Stage-2 workspace-task-mcp and frozen repo_view require Linux")
 def test_dev_loop_with_rca_leaf_skills_budget_revision_and_diagnosis_only(tmp_path):
     from ergora.agents import mcp as task_mcp
-    from ergora.autopilot import _store, _workspace
+    from ergora.autopilot import _store
 
     state, repo = _make_project(tmp_path)
     subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
@@ -8172,7 +8189,7 @@ def test_dev_loop_with_rca_leaf_skills_budget_revision_and_diagnosis_only(tmp_pa
             subprocess.run(["git", "commit", "-qm", "fix true root cause"], cwd=ws, check=True)
             drop = attempt.get("round_evidence_dir")
             if drop is not None:
-                head = _workspace.git_head(ws)
+                head = ws_identity.git_head(ws)
                 (drop / "verify.txt").write_text(f"HEAD={head}\nEXIT=0\n", encoding="utf-8")
             return {"status": "succeeded", "result": {"summary": "r2 root cause fixed"}}
         if attempt["round"] == 1:
@@ -8210,11 +8227,11 @@ def test_dev_loop_with_rca_leaf_skills_budget_revision_and_diagnosis_only(tmp_pa
     run_dir = _store.run_dir(state, run["run_id"])
     artifact = run["node_states"]["root/develop"]["workspace_artifact"]
     reviewer_leaf = next(item for item in run["leaves"] if item["path"] == "root/review")
-    external, repo_view = _store.leaf_read_grants(
+    external, repo_view = _views.leaf_read_grants(
         run_dir, run, reviewer_leaf, extra_grants=(None, [artifact]), verify=True,
     )
     assert external is not None and artifact["uri"] in external
-    assert repo_view is not None and repo_view["commit"] == _workspace.git_head(repo)
+    assert repo_view is not None and repo_view["commit"] == ws_identity.git_head(repo)
     assert repo_view["mode"] == "git-objects"
     review_in = tmp_path / "debug-review.input"
     workflow_definitions.prepare_input_from_manifest(
@@ -8234,7 +8251,7 @@ def test_dev_loop_with_rca_leaf_skills_budget_revision_and_diagnosis_only(tmp_pa
     assert view.grep("[DEBUG-")["hits"] == []
 
     # Diagnosis-only mode via attached RCA Skill: unchanged HEAD + dropped receipt freezes repo_view and approves.
-    head_before = _workspace.git_head(repo)
+    head_before = ws_identity.git_head(repo)
 
     def diag_runner(attempt):
         if attempt["leaf"]["path"] == "root/develop":
@@ -8257,7 +8274,7 @@ def test_dev_loop_with_rca_leaf_skills_budget_revision_and_diagnosis_only(tmp_pa
         options=engine.StartOptions(leaf_runner=diag_runner),
     )
     assert diag_run["status"] == "completed" and diag_run["round"] == 1
-    assert _workspace.git_head(repo) == head_before
+    assert ws_identity.git_head(repo) == head_before
     diag_receipt = diag_run["node_states"]["root/develop"]["workspace_receipt"]
     assert diag_receipt["round_start_head"] == diag_receipt["round_end_head"] == head_before
     assert diag_receipt["git_status_short"] == []
@@ -8385,7 +8402,6 @@ def test_mixed_workspace_workflow_revise_from_reviewer_only_does_not_auto_loop(t
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Stage-2 workspace-task-mcp requires Linux")
 def test_independent_reviewer_revision_guards_for_author_and_reviewer(tmp_path):
-    from ergora.autopilot import _dispatch
 
     state, repo = _make_project(tmp_path)
     seen_tasks: dict[tuple[int, str], str] = {}
@@ -8412,27 +8428,27 @@ def test_independent_reviewer_revision_guards_for_author_and_reviewer(tmp_path):
     reviewer_r2 = seen_tasks[(2, reviewer_path)]
 
     # Round 1 has no revision feedback guard
-    assert _dispatch._AUTHOR_REVISION_GUARD not in author_r1
-    assert _dispatch._REVIEWER_REVISION_GUARD not in seen_tasks[(1, reviewer_path)]
+    assert _projections.AUTHOR_REVISION_GUARD not in author_r1
+    assert _projections.REVIEWER_REVISION_GUARD not in seen_tasks[(1, reviewer_path)]
     # Round 2 injects role-specific guards alongside independent-reviewer notes
-    assert _dispatch._AUTHOR_REVISION_GUARD in author_r2
-    assert _dispatch._REVIEWER_REVISION_GUARD not in author_r2
-    assert _dispatch._REVIEWER_REVISION_GUARD in reviewer_r2
-    assert _dispatch._AUTHOR_REVISION_GUARD not in reviewer_r2
+    assert _projections.AUTHOR_REVISION_GUARD in author_r2
+    assert _projections.REVIEWER_REVISION_GUARD not in author_r2
+    assert _projections.REVIEWER_REVISION_GUARD in reviewer_r2
+    assert _projections.AUTHOR_REVISION_GUARD not in reviewer_r2
 
     # Prefix verifier still accepts Round-2 guarded tasks; operator-only / loop-feedback notes stay unguarded
     author_leaf = next(item for item in run["leaves"] if item["path"] == author_path)
     reviewer_leaf = next(item for item in run["leaves"] if item["path"] == reviewer_path)
-    _dispatch.verify_leaf_task_prefix(seen_tasks[(2, author_path)].encode("utf-8"), run, author_leaf, 2, [])
-    upstream_sample = ["", _dispatch.UPSTREAM_HEADING, f"- {author_path}: round 2 proposal"]
-    rev_built = _dispatch.build_leaf_task(run, reviewer_leaf, upstream=upstream_sample)
-    assert _dispatch._REVIEWER_REVISION_GUARD in rev_built.content.decode("utf-8")
-    _dispatch.verify_leaf_task_prefix(rev_built.content, run, reviewer_leaf, 2, upstream_sample)
+    _tasks.verify_leaf_task_prefix(seen_tasks[(2, author_path)].encode("utf-8"), run, author_leaf, 2, [])
+    upstream_sample = ["", _tasks.UPSTREAM_HEADING, f"- {author_path}: round 2 proposal"]
+    rev_built = _tasks.build_leaf_task(run, reviewer_leaf, upstream=upstream_sample)
+    assert _projections.REVIEWER_REVISION_GUARD in rev_built.content.decode("utf-8")
+    _tasks.verify_leaf_task_prefix(rev_built.content, run, reviewer_leaf, 2, upstream_sample)
 
     for source in ("operator-checkpoint", "loop-feedback"):
         non_rev = {**run, "feedback_notes": [{"round": 2, "source": source, "note": "Keep strict cap"}]}
-        rendered = _dispatch.build_leaf_task(non_rev, author_leaf).content.decode("utf-8")
-        assert _dispatch._AUTHOR_REVISION_GUARD not in rendered
+        rendered = _tasks.build_leaf_task(non_rev, author_leaf).content.decode("utf-8")
+        assert _projections.AUTHOR_REVISION_GUARD not in rendered
         assert f"[round 2 / {source}] Keep strict cap" in rendered
 
     # Operator-triggered Round 3 lifts reviewer scope freeze while retaining author guard for historical reviewer notes
@@ -8444,15 +8460,15 @@ def test_independent_reviewer_revision_guards_for_author_and_reviewer(tmp_path):
             {"round": 3, "source": "operator-acceptance", "note": "Add new requirement"},
         ],
     }
-    assert _dispatch._REVIEWER_REVISION_GUARD not in _dispatch.build_leaf_task(op_round3, reviewer_leaf).content.decode("utf-8")
-    assert _dispatch._AUTHOR_REVISION_GUARD in _dispatch.build_leaf_task(op_round3, author_leaf).content.decode("utf-8")
-    assert _dispatch._reviewer_feedback_guard(author_leaf, run["feedback_notes"], 2, receipt_backed=True) is None
+    assert _projections.REVIEWER_REVISION_GUARD not in _tasks.build_leaf_task(op_round3, reviewer_leaf).content.decode("utf-8")
+    assert _projections.AUTHOR_REVISION_GUARD in _tasks.build_leaf_task(op_round3, author_leaf).content.decode("utf-8")
+    assert _projections.reviewer_feedback_guard(author_leaf, run["feedback_notes"], 2, receipt_backed=True) is None
 
 
 def test_auto_accept_matrix_for_reviewerless_and_reviewed_workflows(tmp_path):
     from fixtures.workflow_support import definition, imported
 
-    from ergora.autopilot import _checkpoints, _store, handoff
+    from ergora.autopilot import _store
 
     state, _ = _make_project(tmp_path)
 
@@ -8485,7 +8501,7 @@ def test_auto_accept_matrix_for_reviewerless_and_reviewed_workflows(tmp_path):
     assert "no reviewer leaf declared" in paused_run["pending_decision"]["summary"]
     run_dir, loaded = _store.load_run_state(state, paused_run["run_id"])
     loaded["checkpoints"]["final_accept"] = {"mode": "auto", "when": "after"}
-    assert _checkpoints.release_pending_checkpoint_if_unblocked(
+    assert _decisions.release_pending_checkpoint_if_unblocked(
         engine.ExecContext(state, run_dir, leaf_runner=ok_runner),
         loaded,
         "final_accept",
@@ -8518,18 +8534,17 @@ def test_auto_accept_matrix_for_reviewerless_and_reviewed_workflows(tmp_path):
     }
     base_run = {"config": {"loop": {}}}
     ro_leaf = {"path": "root/step", "readonly_safe": True}
-    assert _checkpoints._can_auto_accept(base_run, [ro_leaf], base_report, None) is True
-    assert _checkpoints._can_auto_accept(base_run, [{"path": "root/step", "readonly_safe": False}], base_report, None) is False
-    assert _checkpoints._can_auto_accept(base_run, [{**ro_leaf, "capability": "job.local"}], base_report, None) is False
-    assert _checkpoints._can_auto_accept({"config": {"loop": {"benchmark": {}}}}, [ro_leaf], base_report, None) is False
-    assert _checkpoints._can_auto_accept(base_run, [ro_leaf], base_report, {"measured_adoption_eligible": False}) is False
+    assert _settlement._can_auto_accept(base_run, [ro_leaf], base_report, None) is True
+    assert _settlement._can_auto_accept(base_run, [{"path": "root/step", "readonly_safe": False}], base_report, None) is False
+    assert _settlement._can_auto_accept(base_run, [{**ro_leaf, "capability": "job.local"}], base_report, None) is False
+    assert _settlement._can_auto_accept({"config": {"loop": {"benchmark": {}}}}, [ro_leaf], base_report, None) is False
+    assert _settlement._can_auto_accept(base_run, [ro_leaf], base_report, {"measured_adoption_eligible": False}) is False
     unverified_report = {**base_report, "leaf_results": [{"node": "root/step", "status": "unverified"}]}
-    assert _checkpoints._can_auto_accept(base_run, [ro_leaf], unverified_report, None) is False
+    assert _settlement._can_auto_accept(base_run, [ro_leaf], unverified_report, None) is False
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Stage-2 workspace-task-mcp requires Linux")
 def test_reviewer_rejection_feedback_includes_bounded_excerpt_and_receipt_ref(tmp_path):
-    from ergora.autopilot import _checkpoints, _dispatch
 
     state, repo = _make_project(tmp_path)
     seen_tasks: dict[tuple[int, str], str] = {}
@@ -8568,11 +8583,11 @@ def test_reviewer_rejection_feedback_includes_bounded_excerpt_and_receipt_ref(tm
     assert "Found blocking state leak" in note
     assert "Findings excerpt:\nBLOCKER: src/core.py:42 leaks state across rounds." in note
     assert "[truncated]" in note
-    assert len(note) <= _checkpoints._MAX_TOTAL_REVIEWER_FEEDBACK_CHARS
+    assert len(note) <= _progression._MAX_TOTAL_REVIEWER_FEEDBACK_CHARS
     author_r2 = seen_tasks[(2, "root/author-and-pack")]
     assert "BLOCKER: src/core.py:42 leaks state across rounds." in author_r2
     author_leaf = next(item for item in run["leaves"] if item["path"] == "root/author-and-pack")
-    _dispatch.verify_leaf_task_prefix(author_r2.encode("utf-8"), run, author_leaf, 2, [])
+    _tasks.verify_leaf_task_prefix(author_r2.encode("utf-8"), run, author_leaf, 2, [])
 
     # Multi-reviewer rejections reserve every reviewer header/summary before dividing excerpt budget.
     three_leaves = [{"path": f"root/r{i}", "short_path": f"r{i}", "role": "reviewer"} for i in (1, 2, 3)]
@@ -8585,13 +8600,13 @@ def test_reviewer_rejection_feedback_includes_bounded_excerpt_and_receipt_ref(tm
     }
     three_run = {"node_states": {f"root/r{i}": {"status": "completed"} for i in (1, 2, 3)}}
     three_ctx = engine.ExecContext(state, tmp_path)
-    orig_excerpt = _checkpoints._verified_reviewer_excerpt
+    orig_excerpt = _progression._verified_reviewer_excerpt
     try:
-        _checkpoints._verified_reviewer_excerpt = lambda _ctx, _run, leaf: f"detail-{leaf['short_path']}-" + ("z" * 5000)
-        multi_note = _checkpoints._reviewer_rejection_notes(three_ctx, three_run, three_leaves, three_report, {"r1", "r2", "r3"})
+        _progression._verified_reviewer_excerpt = lambda _ctx, _run, leaf: f"detail-{leaf['short_path']}-" + ("z" * 5000)
+        multi_note = _progression._reviewer_rejection_notes(three_ctx, three_run, three_leaves, three_report, {"r1", "r2", "r3"})
     finally:
-        _checkpoints._verified_reviewer_excerpt = orig_excerpt
-    assert len(multi_note) <= _checkpoints._MAX_TOTAL_REVIEWER_FEEDBACK_CHARS
+        _progression._verified_reviewer_excerpt = orig_excerpt
+    assert len(multi_note) <= _progression._MAX_TOTAL_REVIEWER_FEEDBACK_CHARS
     for idx in (1, 2, 3):
         assert f"r{idx} [" in multi_note and f": summary-{idx}" in multi_note and f"detail-r{idx}-" in multi_note
 
@@ -8616,7 +8631,7 @@ def test_explicit_node_overrides_and_review_backend_waive_switch_boilerplate_whi
     )
     route, = node_run["admission"]["routes"]
     assert route["tool"] == "codex" and route["model"] == "gpt-6.2-astra"
-    leaf_route = _dispatch.routing_for_leaf(node_run["config"]["routing"], "implementer", leaf_path="root/author")
+    leaf_route = _routing.routing_for_leaf(node_run["config"]["routing"], "implementer", leaf_path="root/author")
     assert leaf_route["allow_provider_switch"] is True
     assert leaf_route["backend_reason"] == "explicit routing.node_overrides['root/author']"
 
@@ -8653,7 +8668,7 @@ def test_explicit_node_overrides_and_review_backend_waive_switch_boilerplate_whi
         options=engine.StartOptions(auto_advance=False),
     )
     assert all(row["tool"] == "codex" and row["model"] == "gpt-6.2-astra" for row in rev_run["admission"]["routes"])
-    rev_route = _dispatch.routing_for_leaf(rev_run["config"]["routing"], "reviewer", leaf_path="root/correctness")
+    rev_route = _routing.routing_for_leaf(rev_run["config"]["routing"], "reviewer", leaf_path="root/correctness")
     assert rev_route["allow_provider_switch"] is True
     assert rev_route["backend_reason"] == "explicit routing.review_backend/review_model"
 
@@ -8709,7 +8724,7 @@ def test_explicit_node_overrides_and_review_backend_waive_switch_boilerplate_whi
 @pytest.mark.skipif(sys.platform != "linux", reason="Stage-2 workspace-task-mcp and frozen repo_view require Linux")
 def test_dev_loop_workspace_cycle_auto_revises_and_freezes_untouched_repo_view(tmp_path):
     from ergora.agents import mcp as task_mcp
-    from ergora.autopilot import _dispatch, _store, _workspace
+    from ergora.autopilot import _store
 
     state, repo = _make_project(tmp_path)
     subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
@@ -8762,16 +8777,16 @@ def test_dev_loop_workspace_cycle_auto_revises_and_freezes_untouched_repo_view(t
     assert run["config"]["budget"]["max_rounds"] == 6
     assert run["config"]["budget"]["leaf_timeout_seconds"] == 2400
     assert "checkout.py:1 duplicates pricing.py:1 normalize_currency." in seen_tasks[(2, "root/develop")]
-    assert _dispatch._AUTHOR_REVISION_GUARD in seen_tasks[(2, "root/develop")]
-    assert _dispatch._REVIEWER_REVISION_GUARD in seen_tasks[(2, "root/review")]
+    assert _projections.AUTHOR_REVISION_GUARD in seen_tasks[(2, "root/develop")]
+    assert _projections.REVIEWER_REVISION_GUARD in seen_tasks[(2, "root/review")]
 
     # Downstream reviewer automatically gets both workspace/ws-*.md and frozen repo/ at round_end_head.
     run_dir = _store.run_dir(state, run["run_id"])
     artifact = run["node_states"]["root/develop"]["workspace_artifact"]
     review_leaf = next(item for item in run["leaves"] if item["path"] == "root/review")
-    external, repo_view = _store.leaf_read_grants(run_dir, run, review_leaf, extra_grants=(None, [artifact]), verify=True)
+    external, repo_view = _views.leaf_read_grants(run_dir, run, review_leaf, extra_grants=(None, [artifact]), verify=True)
     assert external is not None and artifact["uri"] in external
-    assert repo_view is not None and repo_view["commit"] == _workspace.git_head(repo)
+    assert repo_view is not None and repo_view["commit"] == ws_identity.git_head(repo)
     assert repo_view["mode"] == "git-objects"
     review_input_dir = tmp_path / "review.input"
     workflow_definitions.prepare_input_from_manifest(
@@ -8929,20 +8944,20 @@ def test_inline_patch_uses_wrapped_capacity_and_rejects_tampered_proofs(tmp_path
     framing = len((_task_notice(["list", "read"]) + "\n\n").encode())
     for excess, expected in ((0, "inline"), (1, "paged")):
         run["config"]["budget"]["max_prompt_bytes"] = compiled + framing - excess
-        _dispatch.freeze_packet_diff_delivery_plan(run, composition)
+        _capacity.freeze_packet_diff_delivery_plan(run, composition)
         assert run["admission"]["packet_diff_delivery"][path]["route"] == expected
     run["config"]["budget"]["max_prompt_bytes"] = compiled + framing
-    _dispatch.freeze_packet_diff_delivery_plan(run, composition)
-    exact = _dispatch.build_leaf_task(run, leaf)
-    assert _dispatch._effective_compiled_limit(run, path) == compiled
+    _capacity.freeze_packet_diff_delivery_plan(run, composition)
+    exact = _tasks.build_leaf_task(run, leaf)
+    assert _routing._effective_compiled_limit(run, path) == compiled
     with pytest.raises(workflow_definitions.PromptCapacityError):
-        _dispatch._check_compiled_prompt_capacity(
-            run, composition, path, (_dispatch.LeafTask(exact.content + b"x", exact.shared_size), compiled + framing),
+        _routing._check_compiled_prompt_capacity(
+            run, composition, path, (_routing.LeafTask(exact.content + b"x", exact.shared_size), compiled + framing),
         )
     run["config"]["budget"]["max_prompt_bytes"] = 131_072
     for excluded in (plan["name"], plan["entries"][0]):
         run["config"]["inputs"]["extra"]["attachment_scopes"] = {excluded: {"audience": "implementer"}}
-        _dispatch.freeze_packet_diff_delivery_plan(run, composition)
+        _capacity.freeze_packet_diff_delivery_plan(run, composition)
         assert path not in run["admission"].get("packet_diff_delivery", {})
         run["admission"].setdefault("packet_diff_delivery", {})[path] = plan
         with pytest.raises(ValueError, match="exclusions"):
@@ -9103,7 +9118,7 @@ def test_frozen_engineering_review_contract_is_independent_of_catalog(tmp_path, 
     checked = wf_defs.inspect_manifest(run_dir / "manifest", material=True)
     assert findings.engineering(checked["composition"]) is True
     assert findings.engineering(run["workflow"]) is True
-    assert _store.bind_frozen_review_requirements(run_dir, run, complete=True)
+    assert _admission.bind_frozen_review_requirements(run_dir, run, complete=True)
 
 
 def test_swap_review_models_rejects_wrong_workflow_and_nonboolean(tmp_path):
@@ -9162,7 +9177,7 @@ def test_contradictory_engineering_approval_fails_acceptance_and_replay(tmp_path
     assert [r["node"] for r in report["review_verdicts"] if r.get("review_contract_gap")] == ["correctness"]
     specs = {leaf["path"]: leaf for leaf in run["leaves"]}
     with pytest.raises(ValueError, match="contradicts verified leaf verdicts"):
-        _store.verify_report_reviewer_verdicts(run["run_id"], {**report, "all_reviews_approved": True},
+        _completion.verify_report_reviewer_verdicts(run["run_id"], {**report, "all_reviews_approved": True},
                                                specs, report["leaf_results"])
 
 
@@ -9205,7 +9220,7 @@ def test_preflight_reopens_frozen_attestation_with_explicit_skill_and_four_leave
         assert ("Differential security review" in prompt) == (ticket.leaf["path"] == _CORRECTNESS)
     run["initial_context"]["preflight"]["summary"]["items"].clear()
     with pytest.raises(ValueError, match="digest"):
-        _dispatch._opening_task(run, run["leaves"][0], 1)
+        _task_context._opening_task(run, run["leaves"][0], 1)
 
 
 def test_fenced_run_writes_and_event_callbacks(tmp_path):

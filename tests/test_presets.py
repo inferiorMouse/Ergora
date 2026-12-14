@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from ergora.agents import flow_map, mcp
-from ergora.autopilot import _scheduler
+from ergora.autopilot import _scheduler, _store, _views
 from ergora.definitions import agents, skills, workflows
 from ergora.development.dags import ReviewDAG
 from ergora.improvement import retrospectives
@@ -1131,7 +1131,7 @@ def test_preset_leaf_projections_validation_fails_closed(tmp_path, preset_copy, 
 
 
 def test_troubleshoot_loop_freezes_three_leaf_diagnose_develop_review_and_auto_repo_view(tmp_path):
-    from ergora.autopilot import _store, engine
+    from ergora.autopilot import engine
     from ergora.configuration import projects
 
     state = State(tmp_path / 'troubleshoot-state')
@@ -1213,9 +1213,9 @@ def test_troubleshoot_loop_freezes_three_leaf_diagnose_develop_review_and_auto_r
 
     run_dir, loaded = _store.load_run_state(run_state, admitted['run_id'])
     leaves_by_path = {leaf['path']: leaf for leaf in loaded['leaves']}
-    _, diag_view = _store.leaf_read_grants(run_dir, loaded, leaves_by_path['root/diagnose'], verify=True)
+    _, diag_view = _views.leaf_read_grants(run_dir, loaded, leaves_by_path['root/diagnose'], verify=True)
     assert isinstance(diag_view, dict) and diag_view['commit'] == head
-    _, rev_view = _store.leaf_read_grants(run_dir, loaded, leaves_by_path['root/review'], verify=False)
+    _, rev_view = _views.leaf_read_grants(run_dir, loaded, leaves_by_path['root/review'], verify=False)
     assert rev_view is None  # review never falls back to pre-edit baseline repo_view
 
     # 2-leaf dev-loop remains unaffected (no unused pre-edit repo_view frozen).

@@ -14,12 +14,14 @@ import pytest
 from fixtures import autopilot_support as persistence
 from fixtures.autopilot_support import install_training_dag
 
+from ergora.autopilot import _handoff_receipts, _store, handoff
+
 pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 from fastapi.testclient import TestClient
 
 from ergora.agents import invocation
-from ergora.autopilot import _events, _store, engine, handoff, profiles
+from ergora.autopilot import _events, engine, profiles
 from ergora.configuration import projects
 from ergora.interfaces import cli
 from ergora.interfaces.web import create_app
@@ -570,7 +572,7 @@ def test_autopilot_cli_and_supervisor_status_summarize_recorded_handoffs(autopil
         pytest.fail("Status tried to replay handoff receipts")
 
     monkeypatch.setattr(handoff, "list_handoffs", unexpected_verification)
-    monkeypatch.setattr(handoff, "_verify_live_run_for_handoff", unexpected_verification)
+    monkeypatch.setattr(_handoff_receipts, "_verify_live_run_for_handoff", unexpected_verification)
     prefix = ["--home", str(state.root), "workflow", "autopilot"]
     assert cli.main([*prefix, "status", run_id, "--compact", "--events"]) == 0
     status = json.loads(capsys.readouterr().out)

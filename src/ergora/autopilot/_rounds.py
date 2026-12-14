@@ -9,8 +9,8 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from ergora.autopilot import _workspace
 from ergora.autopilot._types import MAX_RUN_STATE_BYTES
+from ergora.autopilot.workspace import identity as ws_identity
 from ergora.identity import canonical_json_bytes, canonical_sha256
 from ergora.storage.assets import (
     check_document_tree,
@@ -48,7 +48,7 @@ def trial_slots(run: dict) -> TrialSlots | None:
     plan, writer, review = leaves
     if (plan.get("role") in {"experiment-planner", "planner", "proposer"} and plan.get("readonly_safe")
             and "workspace" in plan["permissions"]["read"] and not plan["depends_on"]
-            and _workspace.is_workspace_leaf(writer) and writer["depends_on"] == [plan["path"]]
+            and ws_identity.is_workspace_leaf(writer) and writer["depends_on"] == [plan["path"]]
             and review["role"] == "reviewer" and review["readonly_safe"] and review["review_requirement"] == "required"
             and writer["path"] in review["depends_on"] and review["ref"] != writer["ref"]):
         return TrialSlots(plan["path"], writer["path"], review["path"])
@@ -272,3 +272,15 @@ def compact_round_history(directory: Path, run: dict) -> dict:
             fsync_directory(rounds, nofollow_ancestors=True)
         fsync_directory(directory, nofollow_ancestors=True)
     return {**run, "round_history": references}
+
+
+def iter_completed_round_leaves(run: dict[str, Any], leaves: list[dict[str, Any]]):
+    for history in (*run.get("round_history", []), run):
+        view = {**run, **history}
+        for leaf in leaves:
+            path = leaf["path"]
+            node = view["node_states"][path]
+            attempt = node["last_run_id"]
+            if history is not run and history.get("partial") and not attempt and node.get("status") == "pending":
+                continue
+            yield view, leaf, path, node, attempt

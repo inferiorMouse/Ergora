@@ -15,7 +15,7 @@ from fixtures import autopilot_support as persistence
 from fixtures import workflow_support
 
 from ergora.agents import job_tool
-from ergora.autopilot import _dispatch, _store, engine, profiles
+from ergora.autopilot import _dispatch, _invocation, _outcomes, _store, _tickets, engine, profiles
 from ergora.configuration import projects
 from ergora.definitions import workflows
 from ergora.runtime.jobs import JobHandle, JobObservation
@@ -174,8 +174,8 @@ print(json.dumps({"type": "turn.completed"}))
         if resume and path == short:
             assert "exhausted before leaf launch" in nodes[path]["summary"]
         else:
-            original = _dispatch.inspect_verified_leaf_outcome(
-                state, _dispatch.LeafVerificationTarget("demo", nodes[path]["last_run_id"], nodes[path]["last_input_digest"], "reviewer"),
+            original = _outcomes.inspect_verified_leaf_outcome(
+                state, _outcomes.LeafVerificationTarget("demo", nodes[path]["last_run_id"], nodes[path]["last_input_digest"], "reviewer"),
             )
             assert original.timeout_reason == reason and source in original.summary
     for path in ("root/code-quality", "root/test-quality"):
@@ -239,10 +239,10 @@ def test_recovered_reservation_retains_original_deadline_and_source(state):
                "hard_timeout_seconds": 7, "has_leaf_timeout_cap": True,
                "timeout_sources": {"leaf_timeout": policy[HARD]["source"], "inactivity": policy[IDLE]["source"]}}
     ticket = _dispatch._pending_budget_ticket(run, leaf, attempt, b"")
-    resumed = _dispatch._ticket_at_launch(ticket, 105)
+    resumed = _invocation._ticket_at_launch(ticket, 105)
     assert resumed and resumed.agent_run_id == "original" and resumed.hard_timeout_seconds == 2
     assert resumed.timeout_sources == {"leaf_timeout": policy[HARD]["source"], "inactivity": policy[IDLE]["source"]}
-    assert _dispatch._ticket_at_launch(ticket, 107) is None
+    assert _invocation._ticket_at_launch(ticket, 107) is None
     for changes in ({"window_deadline": 108}, {"hard_timeout_seconds": 9}, {"remaining_seconds": 5}):
         with pytest.raises(ValueError, match="original budget policy"):
             _dispatch._pending_budget_ticket(run, leaf, {**attempt, **changes}, b"")
@@ -253,7 +253,7 @@ def _interrupt_reservation(state, run_id, monkeypatch):
         raise OSError("Interrupted reservation publication")
 
     with monkeypatch.context() as cut:
-        cut.setattr(_dispatch, "_authorize_dispatch", lose_head)
+        cut.setattr(_tickets, "_authorize_dispatch", lose_head)
         with pytest.raises(OSError, match="Interrupted reservation"):
             engine.advance_run(state, run_id)
 

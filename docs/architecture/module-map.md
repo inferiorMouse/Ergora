@@ -27,6 +27,14 @@ The 14 top-level Python packages under `src/ergora/` have the following owners. 
 
 `agents.graphs` verifies standalone reservations and reconstructs original port values during recovery. `autopilot._scheduler` persists attempts, checks operator gates and owns workspace locks. Both supply reservation, dispatch, settlement and control callbacks. The coordinator has no dependency on either caller.
 
+## Autopilot dispatch and evidence
+
+Within `autopilot`, `_store` owns the fenced SQLite update. `_snapshots` freezes operator inputs, `_grants` verifies external artifacts and `_views` selects the resources each leaf can read. `_dispatch` recovers unsent attempts. For new work, `_staging` prepares the inputs, `_tickets` books the original grants and `_invocation` runs the backend outside the coordinator lock.
+
+[Workspace capture](../../src/ergora/autopilot/workspace/capture.py) collects Git observations, dropped files and independent acceptance results. `workspace.seal` authenticates the receipt and report. `workspace.rollback` preserves the abandoned commit before reset. `storage.git` runs bounded Git commands and `storage.git_repository` resolves trusted executables and Git metadata.
+
+`_preverify` checks original receipts before locked settlement. `_settlement` advances trials and `_decisions` applies operator choices. `_completion` verifies the final decision for observers and handoff readers. [Handoff verification](../../src/ergora/autopilot/_handoff_receipts.py) binds the original producers to the accepted manifest and the selected attempts.
+
 ## Durable external operations
 
 `storage.state.State` opens SQLite in WAL mode with `synchronous=FULL`, foreign keys and explicit transactions. `autopilot.external_ops` uses the existing STRICT `external_operations` table. A short `BEGIN IMMEDIATE` transaction commits the run, leaf, attempt, unique operation key, request digest, provider, process identity (PID, start time and boot ID) and fencing epoch. The initial state is `waiting_external` with a null handle. A second transaction binds the returned handle and sets `running_external`. Provider calls occur outside both transactions.

@@ -4,6 +4,20 @@ English · [简体中文](../zh-CN/delivery/graph-execution.md) · [Current plan
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Dispatch and workspace evidence
+
+Autopilot now separates input preparation, dispatch, settlement and handoff verification. A new dispatch batch reads its frozen timeout record once. A recovered reservation still has to match the original attempt, grant and deadline. [Source ownership](../architecture/module-map.md#autopilot-dispatch-and-evidence)
+
+Git configuration probes, material reads, workspace observations and rollback use one bounded runner. The workspace report exposes reviewer facts, including committed change metrics. The host reads a single structured receipt and checks its binding while streaming the report. The acceptance journal retains enough information to finish an interrupted publication without reading a receipt out of Markdown.
+
+Handoff readers load owner history and run state at one SQLite epoch. The admitted owner context and native task digest bind ordinary inputs. Reviewers still need independent checks for projected content, operator evidence, upstream identity and continuous read obligations. A report missing the current receipt binding or an owner run missing the context binding fails verification. Existing evidence keeps its original identity.
+
+The first full source run exposed stale test patches and missing reviewer metrics. Independent review also found an empty Git tree failure and a second interruption during acceptance recovery. Both failures reproduced locally. The corrected tests verify an empty materialization and recovery of the same failed acceptance after publishing only the report. Artifact generation checks still detect changes between unlocked preverification and settlement.
+
+The second run exposed three changes in rejection diagnostics. Eligibility checks again reject a missing approval before reading the result, and lost owner metadata exposes the original manifest mismatch. All 11 focused rechecks passed.
+
+The final Linux source suite passed 4,357 tests and skipped 21 native-platform or optional-tool cases. A Landlock fixture emitted one warning about forking in a multithreaded process. A private environment copy selected the current source for isolated Python. All 112 architecture and governance checks, both code maps, preset synchronization, Ruff and Pyright passed. The module ratchet fell from 39 exceptions to 33. The largest new module has 571 source lines. Live providers and native Windows remain unverified.
+
 ## Concurrent recovery
 
 A short-lived submitter now publishes the Linux worker identity and operation key before handing off a command. Threaded Jobs publish their key before starting. When an owner-backed attempt was never sent or the operator confirms it absent, the attempt fails with its original reservation intact.

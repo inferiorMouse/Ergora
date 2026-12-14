@@ -21,18 +21,29 @@ import ergora.definitions.skills as skill_assets
 import ergora.definitions.workflows as workflow_definitions
 from ergora.agents import backends, graphs
 from ergora.autopilot import (
+    _admission,
     _agent_receipts,
+    _capacity,
     _checkpoints,
-    _dispatch,
+    _completion,
+    _decisions,
     _events,
     _evidence,
+    _feedback,
+    _grants,
     _owner_receipts,
+    _preverify,
+    _progression,
     _projections,
     _provenance,
     _records,
+    _routing,
     _scheduler,
+    _snapshots,
+    _sources,
     _store,
-    _workspace,
+    _tasks,
+    _views,
     benchmark,
     observer_input,
     profiles,
@@ -59,6 +70,9 @@ from ergora.autopilot._types import (
     LeafRunner,
     StartOptions,
 )
+from ergora.autopilot.workspace import identity as ws_identity
+from ergora.autopilot.workspace import recovery as ws_recovery
+from ergora.autopilot.workspace import rollback as ws_rollback
 from ergora.configuration import catalog
 from ergora.development.review import findings, ledger, preflight
 from ergora.evidence.mcp_cleanup import require_same_git_repository
@@ -274,7 +288,7 @@ def _build_flow_map_requirements(
     initial_context: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     active_paths = {leaf["path"] for leaf in leaves}
-    original_identities, identity_error = _dispatch.extract_flow_map_identities(initial_context)
+    original_identities, identity_error = _feedback.extract_flow_map_identities(initial_context)
     requirements: list[dict[str, Any]] = []
     diagnostics: list[dict[str, str]] = []
     for leaf in leaves:
@@ -324,7 +338,7 @@ def _initial_advisory_blockers(config: dict[str, Any]) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
     for entry in raw_items:
-        item = _store.build_advisory_blocker_item(
+        item = _admission.build_advisory_blocker_item(
             producer_leaf=entry["producer_leaf"],
             attempt=entry["attempt"],
             round_num=entry["round"],
@@ -368,7 +382,7 @@ def _skill_attachment_requirements(
 def _admit_evidence_trust(
     initial_context: dict[str, Any],
 ) -> tuple[dict[str, Any] | None, list[dict[str, str]]]:
-    trust = _store.evaluate_evidence_trust(initial_context)
+    trust = _admission.evaluate_evidence_trust(initial_context)
     if trust is None:
         return None, []
     if trust["tier"] == 1:
@@ -407,7 +421,7 @@ def _build_initial_run_doc(
         "checkpoints": metadata["checkpoints"],
         "checkpoint_changes": [],
         "leaves": metadata["leaves"],
-        "node_states": _store.initial_node_states(metadata["leaves"]),
+        "node_states": _admission.initial_node_states(metadata["leaves"]),
         "initial_context": metadata["initial_context"],
         "admission": metadata["admission"],
         "advisory_blocker_handoffs": metadata["advisory_blocker_handoffs"],
@@ -437,7 +451,7 @@ def _initialize_incumbent(run: dict) -> None:
     admission = run["admission"]
     if trial_slots(run) and admission.get("workspace_dir"):
         context = run["initial_context"]
-        context["workspace_branch"] = _workspace.workspace_branch(Path(admission["workspace_dir"]))
+        context["workspace_branch"] = ws_rollback.workspace_branch(Path(admission["workspace_dir"]))
         run["working_incumbent_head"] = context["workspace_baseline_head"]
         run["working_incumbent_view"] = context.get("repo_view")
         if run["working_incumbent_view"] and run["working_incumbent_view"]["commit"] != run["working_incumbent_head"]:
@@ -508,9 +522,9 @@ def _round_options(previewed, config, leaves, opts, timeouts):
     return graphs.RoundOptions("autopilot", config["budget"]["max_prompt_bytes"],
         allowed_tools=opts.allowed_tools, mode_paths=mode_paths,
         max_concurrency=config["budget"]["max_concurrency"],
-        leaf_routes={leaf["path"]: _dispatch.routing_for_leaf(config["routing"], leaf["role"], leaf_path=leaf["path"])
+        leaf_routes={leaf["path"]: _routing.routing_for_leaf(config["routing"], leaf["role"], leaf_path=leaf["path"])
                      for leaf in leaves
-                     if leaf["readonly_safe"] or _workspace.workspace_authorized(config, leaf) or leaf["path"] in mode_paths},
+                     if leaf["readonly_safe"] or ws_identity.workspace_authorized(config, leaf) or leaf["path"] in mode_paths},
         resolved_timeouts=timeouts)
 
 
@@ -542,7 +556,7 @@ def _resolve_leaf_modes(project, previewed, options, stub_run, *, native):
         explicit = overrides.get(path, {}).get("mode")
         if _projections.is_blind_proposer_leaf(config, path, run=stub_run):
             overrides.setdefault(path, {}).update(mode="text-only", mode_defaulted=explicit is None)
-        elif _workspace.workspace_authorized(config, leaf):
+        elif ws_identity.workspace_authorized(config, leaf):
             if explicit not in (None, "workspace-task-mcp"):
                 raise ValueError(f"{path}: workspace-authorized leaf requires mode='workspace-task-mcp', got {explicit!r}")
             if explicit is None:
@@ -604,14 +618,14 @@ def _admit_readonly_resource_mode(
     path = leaf["path"]
     if _projections.is_blind_proposer_leaf(config, path, run=stub_run):
         return set(), False
-    mode = _dispatch.effective_leaf_mode(config, path, run=stub_run)
+    mode = _agent_receipts.effective_leaf_mode(config, path, run=stub_run)
     selected = [
-        item["source"] for item in _store.spilled_context(context, leaf)
+        item["source"] for item in _grants.spilled_context(context, leaf)
         if _projections.attachment_entry_visible_for_leaf(stub_run, leaf, item)
     ]
     spilled = selected[0] if selected else None
     spilled_ev = [
-        item for item in _store.spilled_evidence(context)
+        item for item in _grants.spilled_evidence(context)
         if _projections.attachment_entry_visible_for_leaf(stub_run, leaf, item)
     ]
     if spilled and (mode != "task-mcp" or opts.leaf_runner is not None):
@@ -623,7 +637,7 @@ def _admit_readonly_resource_mode(
     reads_workspace = "workspace" in leaf["permissions"]["read"]
     if reads_workspace and "repo_view" in config["inputs"] and mode != "task-mcp":
         raise ValueError(f"{path}: inputs.repo_view requires an admitted native task-mcp leaf with workspace read permission")
-    needs_capture = depends_on_workspace or (has_workspace_peer and (reads_workspace or _store.is_round_planner(stub_run, leaf)))
+    needs_capture = depends_on_workspace or (has_workspace_peer and (reads_workspace or _views.is_round_planner(stub_run, leaf)))
     if needs_capture and opts.leaf_runner is None and mode != "task-mcp":
         raise ValueError(
             f"{path}: depends on a workspace-authorized leaf and requires native task-mcp mode (mode={mode})"
@@ -632,9 +646,9 @@ def _admit_readonly_resource_mode(
 
 
 def _resource_modes(config, leaves, context, opts, *, admission_meta: dict[str, Any] | None = None):
-    unclaimed = {item["source"] for item in _store.spilled_context(context)}
+    unclaimed = {item["source"] for item in _grants.spilled_context(context)}
     view = config["inputs"].get("repo_view")
-    ws_paths = {item["path"] for item in leaves if _workspace.workspace_authorized(config, item)}
+    ws_paths = {item["path"] for item in leaves if ws_identity.workspace_authorized(config, item)}
     ws_dependents = _workspace_dependent_paths(leaves, ws_paths)
     has_workspace_peer = bool(ws_paths)
     stub_run = _admission_stub_run(config, leaves, context, admission=admission_meta)
@@ -646,7 +660,7 @@ def _resource_modes(config, leaves, context, opts, *, admission_meta: dict[str, 
         if path in ws_paths:
             unclaimed.difference_update(
                 item["source"]
-                for item in _store.spilled_context(context, leaf)
+                for item in _grants.spilled_context(context, leaf)
                 if _projections.attachment_entry_visible_for_leaf(stub_run, leaf, item)
             )
         elif leaf["readonly_safe"]:
@@ -688,54 +702,11 @@ def _freeze_lessons(state, config, context, scope, routes):
         context["recalled_lessons"] = {**recalled, "handles": list(recalled["handles"])}
 
 
-def _admit_workspace_dir(state: State, config: dict[str, Any], *, check_git_root: bool = True) -> Path | None:
-    if not config.get("workspace_dir"):
-        return None
-    resolved = _workspace.validate_workspace_dir(
-        config["workspace_dir"], state_root=state.root, check_git_root=check_git_root,
-    )
-    config["workspace_dir"] = str(resolved)
-    return resolved
-
-
-def _attach_workspace_admission(
-    state: State,
-    config: dict[str, Any],
-    initial_context: dict[str, Any],
-    admission: dict[str, Any],
-    *,
-    workspace_authorized: bool = True,
-) -> None:
-    has_acc = config.get("acceptance_command") is not None
-    if has_acc:
-        resolved = _admit_workspace_dir(state, config, check_git_root=False)
-        if resolved is None:
-            raise ValueError("acceptance_command requires workspace_dir")
-        sandbox_ok, sandbox_err = _workspace.probe_acceptance_host_sandbox(resolved)
-        if not sandbox_ok:
-            reason = sandbox_err or "sandbox_unavailable"
-            raise ValueError(
-                f"Host cannot enforce acceptance_command sandbox ({reason}). "
-                "Omit acceptance_command / --acceptance-arg or run on Linux with Landlock ABI >= 4."
-            )
-        _workspace.verify_workspace_identity(resolved, check_git_root=True)
-        admission["acceptance_command"] = dict(config["acceptance_command"])
-        admission["acceptance_command_sha256"] = canonical_sha256(config["acceptance_command"])
-    else:
-        resolved = _admit_workspace_dir(state, config, check_git_root=True)
-    if resolved is not None:
-        if workspace_authorized:
-            _workspace.verify_workspace_clean_for_admission(resolved)
-        initial_context["workspace_baseline_head"] = _workspace.git_head(resolved)
-        initial_context["workspace_identity"] = _workspace.workspace_identity(resolved)
-        admission["workspace_dir"] = str(resolved)
-
-
 def _admit_slice_policy(admission: dict, config: dict, project: dict) -> None:
     if admission["coverage"]["kind"] == "workspace-loop":
         policy = admission["slice_policy"] = slice_metrics.development_policy(config["inputs"]["extra"])
         if base := policy["review_base"]:
-            _workspace.verify_commit_exists(Path(admission.get("workspace_dir") or project["repo"]), base, label="review_base")
+            ws_rollback.verify_commit_exists(Path(admission.get("workspace_dir") or project["repo"]), base, label="review_base")
 
 
 def _leaf_paged_evidence_mode(
@@ -747,7 +718,7 @@ def _leaf_paged_evidence_mode(
     context = stub_run["initial_context"]
     leaf_spilled_ctx = any(
         _projections.attachment_entry_visible_for_leaf(stub_run, leaf, item)
-        for item in _store.spilled_context(context, leaf)
+        for item in _grants.spilled_context(context, leaf)
     )
     leaf_spilled_ev = (
         any(_projections.attachment_entry_visible_for_leaf(stub_run, leaf, item) for item in spilled_ev_items)
@@ -759,7 +730,7 @@ def _leaf_paged_evidence_mode(
             return None
     elif named_spill and not leaf_spilled_ev and not leaf_spilled_ctx:
         return None
-    return _dispatch.effective_leaf_mode(stub_run["config"], leaf["path"], run=stub_run)
+    return _agent_receipts.effective_leaf_mode(stub_run["config"], leaf["path"], run=stub_run)
 
 
 def _paged_evidence_admitted(
@@ -768,7 +739,7 @@ def _paged_evidence_admitted(
     context: dict[str, Any],
 ) -> bool:
     leaves, admission_meta = leaf_spec
-    spilled_ev_items = _store.spilled_evidence(context)
+    spilled_ev_items = _grants.spilled_evidence(context)
     inline_ev_items = [item for item in (context.get("evidence_files") or ()) if isinstance(item, dict)]
     named_spill = bool(spilled_ev_items) and all(isinstance(item.get("name"), str) for item in spilled_ev_items)
     named_inline = bool(inline_ev_items) and all(isinstance(item.get("name"), str) for item in inline_ev_items)
@@ -790,7 +761,7 @@ def _freeze_start_context(config, project, leaf_spec, opts, artifacts):
     leaves, admission_meta = leaf_spec if isinstance(leaf_spec, tuple) else (leaf_spec, None)
     if config["inputs"].get("repo_view", {}).get("commit") == "packet-head" and opts.review_packet is None:
         raise ValueError("inputs.repo_view commit packet-head requires --review-packet")
-    initial_context = _store.snapshot_initial_context(
+    initial_context = _snapshots.snapshot_initial_context(
         config,
         project,
         options=opts,
@@ -823,8 +794,8 @@ def _bind_revision_target(admission, config, default_revision, leaves):
 
 
 def _format_spilled_admission_error(error: ValueError, initial_context: dict[str, Any]) -> ValueError:
-    sources = [item["source"] for item in _store.spilled_context(initial_context)]
-    spilled_ev = [item["name"] for item in _store.spilled_evidence(initial_context)]
+    sources = [item["source"] for item in _grants.spilled_context(initial_context)]
+    spilled_ev = [item["name"] for item in _grants.spilled_evidence(initial_context)]
     details = []
     if sources:
         details.append(f"Frozen context files: {', '.join(sources)}")
@@ -900,14 +871,14 @@ def _admit_review_context(state: State, run_id: str | None, config: dict, contex
     report = prior.get("acceptance_report") or {}
     if not report.get("review_ledger"):
         raise ValueError("Prior review lacks a complete original ledger")
-    leaves = _store.bind_frozen_review_requirements(directory, prior, complete=True)
+    leaves = _admission.bind_frozen_review_requirements(directory, prior, complete=True)
     receipts = []
     for leaf in leaves:
         original = _agent_receipts.verify_agent_leaf(state, prior, leaf)
-        _dispatch.verify_opening_rendering(original.task, prior, leaf,
-            _dispatch.OpeningAttempt(original.dispatch_round, original.receipt["agent_run_id"]), original.supplied_input["request"])
+        _tasks.verify_opening_rendering(original.task, prior, leaf,
+            _tasks.OpeningAttempt(original.dispatch_round, original.receipt["agent_run_id"]), original.supplied_input["request"])
         receipts.append(original.receipt)
-    _store.verify_report_reviewer_verdicts(run_id, report, {leaf["path"]: leaf for leaf in leaves}, receipts)
+    _completion.verify_report_reviewer_verdicts(run_id, report, {leaf["path"]: leaf for leaf in leaves}, receipts)
     _provenance.verify_report_review_provenance(directory, prior, report, receipts)
     rounds = report["review_ledger"]["rounds"]
     owners = {node["path"] for node in graph["instances"] if node.get("role") == "reviewer" and node["kind"] == "agent"}
@@ -951,7 +922,7 @@ def _prepare_start_admission(
     needs_staging = bool(config["inputs"]["context_files"] or opts.review_packet is not None or opts.evidence_files)
     scratch = Path(staging.enter_context(TemporaryDirectory(dir=state.root))) if needs_staging else None
     artifacts = scratch / "artifacts" if scratch else None
-    _admit_workspace_dir(state, config, check_git_root=(config.get("acceptance_command") is None))
+    _admission.admit_workspace_dir(state, config, check_git_root=(config.get("acceptance_command") is None))
     admission_meta = _initial_admission_meta(coverage_doc, previewed["root"], effective_leaves, preset_map)
     stub_run = _admission_stub_run(config, effective_leaves, admission=admission_meta)
     if _projections.is_reviewer_only_workflow(stub_run):
@@ -968,7 +939,7 @@ def _prepare_start_admission(
     _admit_review_context(state, opts.prior_review, config, initial_context, previewed)
     packet = ({"directory": str(opts.review_packet.absolute()), "packet_sha256": initial_context["review_packet"]["packet_sha256"]}
               if opts.review_packet else None)
-    leaf_modes = {leaf["path"]: _dispatch.effective_leaf_mode(config, leaf["path"], run=stub_run)
+    leaf_modes = {leaf["path"]: _agent_receipts.effective_leaf_mode(config, leaf["path"], run=stub_run)
                   for leaf in effective_leaves}
     overrides = config["routing"]["node_overrides"]
     options = replace(options, review_packet=packet, mode=config["mode"], modes=leaf_modes,
@@ -990,8 +961,8 @@ def _prepare_start_admission(
             raise detailed from error
         raise
     routes = bound.bindings
-    _dispatch.validate_codex_routing(config, routes)
-    scope = _store.admission_repo_scope(project, config, initial_context, previewed["root"], routes)
+    _routing.validate_codex_routing(config, routes)
+    scope = _sources.admission_repo_scope(project, config, initial_context, previewed["root"], routes)
     _freeze_lessons(state, config, initial_context, scope, routes)
     evidence_trust, trust_diags = _admit_evidence_trust(initial_context)
     flow_map_reqs, flow_map_diags = _build_flow_map_requirements(effective_leaves, initial_context)
@@ -1007,11 +978,11 @@ def _prepare_start_admission(
         *trust_diags,
         *skill_diagnostics,
     ]
-    admission = _store.admission_report(
+    admission = _admission.admission_report(
         config,
         initial_context,
         routes,
-        _store.AdmissionSections(
+        _snapshots.AdmissionSections(
             workspace_requested=workspace_requested,
             diagnostics=all_diagnostics,
             metadata=admission_meta,
@@ -1022,7 +993,7 @@ def _prepare_start_admission(
     admission["mandatory_skill_attachments"] = mandatory_skills
     _bind_revision_target(admission, config, bundled.get("revise_from", slots.planner if slots else None), effective_leaves)
     admission["resolved_timeouts"] = bound.resolved_timeouts
-    _attach_workspace_admission(state, config, initial_context, admission,
+    _admission.attach_workspace_admission(state, config, initial_context, admission,
                                 workspace_authorized=bool(slots and config.get("workspace_dir")))
     _admit_slice_policy(admission, config, project)
     if opts.leaf_runner is None:
@@ -1066,7 +1037,7 @@ def _prepare_run_manifest(directory: Path, admitted: dict, config: dict, owner_r
             stub_run = _admission_stub_run(config, admitted["leaves"], admission=admitted["admission"])
             indexed = {
                 path for path in selection
-                if _dispatch.effective_leaf_mode(config, path, run=stub_run) in ("task-mcp", "workspace-task-mcp")
+                if _agent_receipts.effective_leaf_mode(config, path, run=stub_run) in ("task-mcp", "workspace-task-mcp")
             }
             workflow_definitions.stage_leaf_skills(
                 skills, selection, indexed_leaves=indexed, project_sources=admitted["project_skills"],
@@ -1084,7 +1055,7 @@ def _prepare_run_manifest(directory: Path, admitted: dict, config: dict, owner_r
     ):
         raise ValueError("Frozen Autopilot manifest differs from the admitted preview")
     if selection:
-        admitted["admission"]["leaf_skills"] = _store.leaf_skill_bindings(checked)
+        admitted["admission"]["leaf_skills"] = _admission.leaf_skill_bindings(checked)
     return checked
 
 
@@ -1093,7 +1064,7 @@ def _admit_repo_view_paths(run: dict, repo_paths: list[str], project: dict) -> l
     config, admission, leaves = run["config"], run["admission"], run["leaves"]
     explicit = config["inputs"].get("repo_view")
     initial = repo_paths if explicit else []
-    writers = {leaf["path"] for leaf in leaves if _workspace.workspace_authorized(config, leaf)}
+    writers = {leaf["path"] for leaf in leaves if ws_identity.workspace_authorized(config, leaf)}
     if not writers:
         return initial
     downstream = _workspace_dependent_paths(leaves, writers)
@@ -1124,8 +1095,8 @@ def _publish_repo_view_grant(run_dir: Path, admitted: dict[str, Any], config: di
         repo, request = Path(ws_dir), {"commit": commit}
     else:
         return
-    context["repo_view"] = _store.freeze_repo_view(run_dir, repo, request)
-    _store.record_repo_view_ci_dirs(context, repo, run_dir / "artifacts/repo-view.json")
+    context["repo_view"] = _sources.freeze_repo_view(run_dir, repo, request)
+    _sources.record_repo_view_ci_dirs(context, repo, run_dir / "artifacts/repo-view.json")
     for route in admitted["admission"]["routes"]:
         if route["path"] not in paths:
             continue
@@ -1197,12 +1168,10 @@ def start_run(
             _publish_read_grants(run_dir, admitted, config, project)
             checked = _prepare_run_manifest(run_dir / "manifest", admitted, config, owner_run_id)
             acc_record_sha = _write_admitted_acceptance_record(run_dir, run_id, checked["digest"], admission)
-            bindings: dict[str, Any] = {
-                "run_id": run_id, "manifest_digest": checked["digest"], "leaves": admitted["leaf_bindings"],
-            }
+            bindings: dict[str, Any] = {"run_id": run_id, "manifest_digest": checked["digest"],
+                                        "leaves": admitted["leaf_bindings"]}
             if acc_record_sha is not None:
                 bindings["acceptance_command_record_sha256"] = acc_record_sha
-            admission["leaf_bindings_sha256"] = canonical_sha256(bindings)
             timeout_record = {
                 "schema_version": 1,
                 "run_id": run_id,
@@ -1231,18 +1200,20 @@ def start_run(
             )
             _initialize_incumbent(run)
             _projections.validate_manifest_projections(run, checked["composition"], checked["manifest"]["root"])
-            _dispatch.freeze_packet_diff_delivery_plan(run, checked["composition"])
-            prompt_budgets = _dispatch.compute_initial_prompt_budgets(run, checked["composition"])
+            _capacity.freeze_packet_diff_delivery_plan(run, checked["composition"])
+            prompt_budgets = _capacity.compute_initial_prompt_budgets(run, checked["composition"])
             if run["initial_context"].get("recalled_lessons") and any(b["base_headroom_bytes"] < 0 for b in prompt_budgets.values()):
                 del run["initial_context"]["recalled_lessons"]
-                _dispatch.freeze_packet_diff_delivery_plan(run, checked["composition"])
-                prompt_budgets = _dispatch.compute_initial_prompt_budgets(run, checked["composition"])
-            _dispatch.check_initial_prompt_capacity(run, checked["composition"], prompt_budgets)
+                _capacity.freeze_packet_diff_delivery_plan(run, checked["composition"])
+                prompt_budgets = _capacity.compute_initial_prompt_budgets(run, checked["composition"])
+            _capacity.check_initial_prompt_capacity(run, checked["composition"], prompt_budgets)
             admission["prompt_budgets"] = prompt_budgets
-            admission["diagnostics"].extend(_dispatch.prompt_headroom_diagnostics(prompt_budgets))
-            _dispatch.verify_run_binding(state, run)
+            admission["diagnostics"].extend(_capacity.prompt_headroom_diagnostics(prompt_budgets))
+            _routing.verify_run_binding(state, run)
             if owner_clock is not None:
                 run["owner_clock"] = owner_clock
+                bindings["context_sha256"] = canonical_sha256(run["initial_context"])
+            admission["leaf_bindings_sha256"] = canonical_sha256(bindings)
             if "tool_bindings" in admission:
                 admission["tool_clock"] = tool_nodes.grant_clock(config["budget"]["wall_seconds"])
                 write_immutable_record(run_dir / "tool-grant.json", {
@@ -1448,9 +1419,9 @@ def _prepare_advance_context(
     _checkpoints.require_checkpoint_clock(run, clock)
     if "owner_clock" in run and leaf_runner is not None:
         raise ValueError("Owner-backed dispatch requires the native runner")
-    _store.external_context(run_dir, run["initial_context"], verify=True)
-    _store.bind_frozen_review_requirements(run_dir, run, complete=True)
-    _checkpoints.verify_benchmark_history(state, run_dir, run)
+    _grants.external_context(run_dir, run["initial_context"], verify=True)
+    _admission.bind_frozen_review_requirements(run_dir, run, complete=True)
+    _progression.verify_benchmark_history(state, run_dir, run)
     return ExecContext(state, run_dir, leaf_runner, clock, on_event)
 
 
@@ -1527,7 +1498,7 @@ def set_checkpoint(
         preverified: dict[str, Any] | None = None
         pending_snap = snapshot.get("pending_decision")
         if isinstance(pending_snap, dict) and pending_snap.get("kind") == "final_acceptance":
-            preverified = _checkpoints.preverify_round_workspace_evidence(
+            preverified = _preverify.preverify_round_workspace_evidence(
                 ExecContext(state, run_dir), snapshot, snapshot.get("leaves", ()),
             )
         try:
@@ -1542,8 +1513,8 @@ def set_checkpoint(
                 spec = profiles.normalize_checkpoint_spec(canonical, spec_input)
                 if "owner_clock" in run and canonical == profiles.FINAL_ACCEPT_GATE:
                     _owner_receipts.require_manual_final(spec)
-                scope = _checkpoints.checkpoint_scope(run, canonical, spec)
-                released_pending = _checkpoints.release_pending_checkpoint_if_unblocked(
+                scope = _decisions.checkpoint_scope(run, canonical, spec)
+                released_pending = _decisions.release_pending_checkpoint_if_unblocked(
                     ExecContext(state, run_dir, preverified_captures=preverified), run, canonical, spec, opts,
                 )
                 change_record = {
@@ -1561,7 +1532,7 @@ def set_checkpoint(
                 run["checkpoints"][canonical] = spec
                 run["checkpoint_changes"].append(change_record)
                 return _store.save_run_state(run_dir, run, changes=[("checkpoint_updated", change_record)])
-        except _checkpoints.PreverifyStaleError:
+        except _preverify.PreverifyStaleError:
             continue
     raise AutopilotConflictError(f"Autopilot run {run_id} evidence changed concurrently during set_checkpoint")
 
@@ -1621,7 +1592,7 @@ def _finish_stop(state, run_dir, cleaned, observed):
                                      "attempts": {key: value.summary for key, value in observed.items()}}
             return _store.save_run_state(run_dir, run)
         extra_event = _scheduler.observe_in_flight_for_stop(state, run, observed=observed)
-        return _checkpoints.finalize_stopped(run_dir, run, cleaned, extra_event=extra_event)
+        return _progression.finalize_stopped(run_dir, run, cleaned, extra_event=extra_event)
 
 
 def _record_stop_locked(state: State, run_dir: Path, run: dict, reason: str) -> dict | None:
@@ -1633,13 +1604,13 @@ def _record_stop_locked(state: State, run_dir: Path, run: dict, reason: str) -> 
     active_nodes = {str(item.get("node") or "") for item in in_flight}
     cfg = run.get("config") or {}
     has_active_workspace = bool(in_flight) and any(
-        leaf["path"] in active_nodes and _workspace.workspace_authorized(cfg, leaf)
+        leaf["path"] in active_nodes and ws_identity.workspace_authorized(cfg, leaf)
         for leaf in (run.get("leaves") or ())
     )
     active_tools = in_flight and (run.get("admission") or {}).get("tool_bindings")
-    if not (_workspace.has_pending_acceptance_artifacts(run_dir) or active_tools or has_active_workspace):
+    if not (ws_recovery.has_pending_acceptance_artifacts(run_dir) or active_tools or has_active_workspace):
         extra_event = _scheduler.observe_in_flight_for_stop(state, run)
-        return _checkpoints.finalize_stopped(run_dir, run, reason, extra_event=extra_event)
+        return _progression.finalize_stopped(run_dir, run, reason, extra_event=extra_event)
     run.update(status="stopping", stop_reason=reason)
     _store.save_run_state(run_dir, run)
     return None
@@ -1666,7 +1637,7 @@ def _commit_pending_decision(
         raise ValueError("Owner-backed Autopilot decisions require the original decision ID")
     if expected_id is not None and pending["decision_id"] != expected_id:
         raise AutopilotConflictError(f"Stale or duplicate decision_id {expected_id!r}; current pending is {pending['decision_id']!r}")
-    if request.action not in ("rollback", "abort") and _workspace.has_pending_rollback_intent(
+    if request.action not in ("rollback", "abort") and ws_rollback.has_pending_rollback_intent(
         ctx.run_dir, str(pending["decision_id"]),
     ):
         raise AutopilotConflictError(
@@ -1674,10 +1645,10 @@ def _commit_pending_decision(
             "retry the interrupted 'rollback' decision or 'abort' the run"
         )
     decision_ctx = replace(ctx, preverified_captures=preverified_captures) if preverified_captures is not None else ctx
-    entry = _checkpoints.apply_decision(decision_ctx, run, request)
+    entry = _decisions.apply_decision(decision_ctx, run, request)
     persisted = _store.save_run_state(ctx.run_dir, run)
     if request.action in ("rollback", "abort"):
-        _workspace.clear_rollback_intent(ctx.run_dir, str(entry["decision_id"]))
+        ws_rollback.clear_rollback_intent(ctx.run_dir, str(entry["decision_id"]))
     return persisted, entry
 
 
@@ -1724,8 +1695,8 @@ def _decide_run_locked_once(
         if "owner_clock" in run and opts.leaf_runner is not None:
             raise ValueError("Owner-backed decisions require the native runner")
         if action != "abort":
-            _store.external_context(ctx.run_dir, run["initial_context"], verify=True)
-            _checkpoints.verify_benchmark_history(ctx.state, ctx.run_dir, run)
+            _grants.external_context(ctx.run_dir, run["initial_context"], verify=True)
+            _progression.verify_benchmark_history(ctx.state, ctx.run_dir, run)
         _checkpoints.require_checkpoint_clock(run, opts.clock)
         expected_id = opts.expected_decision_id
         if opts.require_pending:
@@ -1736,14 +1707,14 @@ def _decide_run_locked_once(
                 ctx, run, request, expected_id, preverified_captures=preverified_captures,
             )
         else:
-            _store.bind_frozen_review_requirements(ctx.run_dir, run)
+            _admission.bind_frozen_review_requirements(ctx.run_dir, run)
             try:
                 request.require_match(entry)
             except ValueError as error:
                 raise AutopilotConflictError(str(error)) from error
             if entry.get("action") in ("rollback", "abort"):
-                _workspace.clear_rollback_intent(ctx.run_dir, str(entry["decision_id"]))
-        _checkpoints.publish_decision_events(ctx, entry)
+                ws_rollback.clear_rollback_intent(ctx.run_dir, str(entry["decision_id"]))
+        _decisions.publish_decision_events(ctx, entry)
         resumable = run["status"] == "running" and run["decision_history"][-1]["decision_id"] == entry["decision_id"]
         return run, resumable
 
@@ -1810,11 +1781,11 @@ def decide_run(
             and isinstance(snapshot.get("pending_decision"), dict)
             and snapshot["pending_decision"].get("kind") == "final_acceptance"
         ):
-            preverified_captures = _checkpoints.preverify_round_workspace_evidence(ctx, snapshot, snapshot.get("leaves", ()))
+            preverified_captures = _preverify.preverify_round_workspace_evidence(ctx, snapshot, snapshot.get("leaves", ()))
         try:
             run, resumable = _decide_run_locked_once(ctx, run_id, request, opts, preverified_captures)
             break
-        except _checkpoints.PreverifyStaleError:
+        except _preverify.PreverifyStaleError:
             continue
     if run is None or ctx is None:
         raise AutopilotConflictError(f"Autopilot run {run_id} evidence changed concurrently during decide_run")
@@ -1831,7 +1802,7 @@ def decide_run(
 def inspect_run(state: State, run_id: str, *, clock: ClockFn | None = None) -> dict[str, Any]:
     """Read the verified run and flag an overdue decision against its stored deadline."""
     directory, run = _store.load_run_state(state, run_id)
-    committed = _checkpoints.verify_benchmark_history(state, directory, run)
+    committed = _progression.verify_benchmark_history(state, directory, run)
     if committed is not None:
         run["committed_loop_round"] = committed
     if advisory := slice_metrics.status_advisory(run):

@@ -23,6 +23,7 @@ import ergora.definitions.workflows as workflows
 import ergora.interfaces.cli as cli
 import ergora.operations.tools as tools
 from ergora.agents.backend_adapters.base import Invocation
+from ergora.autopilot import _routing
 from ergora.definitions import agents as agent_definitions
 from ergora.interfaces.tui import TuiLaunchConfig, TuiSession
 from ergora.interfaces.web import create_app
@@ -1629,7 +1630,6 @@ def test_prepared_leaf_minimum_reports_binding_effort_and_leaf_context(tmp_path)
 
 
 def test_fixed_effort_antigravity_model_infers_tier_when_effort_omitted():
-    from ergora.autopilot import _dispatch
 
     # 1. Fixed-effort Antigravity SKU without explicit effort satisfies matching floor; lower tier or non-fixed model still fails.
     high_floor = {"model": "gpt-6.2-sol", "reasoning_effort": "high"}
@@ -1671,7 +1671,7 @@ def test_fixed_effort_antigravity_model_infers_tier_when_effort_omitted():
         }
     )
     assert cfg["routing"]["review_effort"] == "high"
-    leaf_route = _dispatch.routing_for_leaf(cfg["routing"], "reviewer", leaf_path="root/correctness")
+    leaf_route = _routing.routing_for_leaf(cfg["routing"], "reviewer", leaf_path="root/correctness")
     assert leaf_route["model"] == "gemini-4-neon-high" and leaf_route["effort"] == "high"
 
     # 3. Per-node override to fixed-effort Antigravity model aligns effort for both reviewer and planner leaves.
@@ -1690,7 +1690,7 @@ def test_fixed_effort_antigravity_model_infers_tier_when_effort_omitted():
             },
         }
     )
-    rev = _dispatch.routing_for_leaf(override_cfg["routing"], "reviewer", leaf_path="root/correctness")
+    rev = _routing.routing_for_leaf(override_cfg["routing"], "reviewer", leaf_path="root/correctness")
     assert rev["model"] == "gemini-4-neon-high" and rev["effort"] == "high"
     switched_cfg = autopilot_profiles.normalize_config(
         {
@@ -1706,6 +1706,6 @@ def test_fixed_effort_antigravity_model_infers_tier_when_effort_omitted():
             },
         }
     )
-    switched_rev = _dispatch.routing_for_leaf(switched_cfg["routing"], "reviewer", leaf_path="root/correctness")
+    switched_rev = _routing.routing_for_leaf(switched_cfg["routing"], "reviewer", leaf_path="root/correctness")
     assert switched_rev["backend"] == "antigravity-cli"
     assert switched_rev["model"] == "gemini-4-neon-high" and switched_rev["effort"] == "high"

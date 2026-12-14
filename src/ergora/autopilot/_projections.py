@@ -10,7 +10,8 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
 
-from ergora.autopilot import _rounds, _workspace
+from ergora.autopilot import _rounds
+from ergora.autopilot.workspace import identity as ws_identity
 from ergora.definitions import workflows as workflow_definitions
 from ergora.development.review import ledger, preflight
 from ergora.identity import canonical_sha256
@@ -155,11 +156,6 @@ def feedback_note_visible_for_reviewer(note: Any, *, run: dict[str, Any] | None 
     return source in REVIEWER_ALLOWED_FEEDBACK_SOURCES or bool(re.fullmatch(r"operator-[^\s\x00-\x1f\x7f]+", source))
 
 
-def advisory_visible_for_reviewer(item: Any, *, run: dict[str, Any] | None = None) -> bool:
-    """Apply the reviewer source allowlist to advisory blocker handoffs before rendering."""
-    return feedback_note_visible_for_reviewer(item, run=run)
-
-
 def render_advisory_blocker_lines(blockers: list[dict[str, Any]]) -> list[str]:
     if not blockers:
         return []
@@ -198,7 +194,7 @@ def render_factual_tail_lines(run: dict[str, Any], leaf: dict[str, Any]) -> list
     """Render the host-filtered advisory and feedback tail for a factual reviewer leaf."""
     advisories = [
         item for item in (run.get("advisory_blocker_handoffs") or ())
-        if isinstance(item, dict) and advisory_visible_for_reviewer(item, run=run)
+        if isinstance(item, dict) and feedback_note_visible_for_reviewer(item, run=run)
     ]
     lines = render_advisory_blocker_lines(advisories)
     notes = [
@@ -466,7 +462,7 @@ def _leaf_has_live_workspace_access(
         return False
     override = (config.get("routing") or {}).get("node_overrides", {}).get(leaf["path"])
     mode = override["mode"] if isinstance(override, dict) and isinstance(override.get("mode"), str) else str(config.get("mode") or "")
-    return mode in _LIVE_WORKSPACE_MODES or _workspace.workspace_authorized(config, leaf)
+    return mode in _LIVE_WORKSPACE_MODES or ws_identity.workspace_authorized(config, leaf)
 
 
 def _attachment_allowed_by_policy(
@@ -874,10 +870,10 @@ def is_workspace_producer_leaf(
     raw_config = run.get("config")
     config: dict[str, Any] = raw_config if isinstance(raw_config, dict) else {}
     if isinstance(leaf, dict):
-        if _workspace.workspace_authorized(config, leaf):
+        if ws_identity.workspace_authorized(config, leaf):
             return True
         path = leaf.get("path")
-        if isinstance(path, str) and _workspace.is_workspace_leaf(leaf) and _is_workspace_mode_leaf(run, path):
+        if isinstance(path, str) and ws_identity.is_workspace_leaf(leaf) and _is_workspace_mode_leaf(run, path):
             return True
     return isinstance(nstate, dict) and (
         isinstance(nstate.get("workspace_artifact"), dict) or isinstance(nstate.get("workspace_receipt"), dict)
@@ -1201,7 +1197,7 @@ def _authoritative_clarifications(extra: dict[str, Any]) -> list[dict[str, Any]]
 
 def _workspace_receipt_is_clean(selected: dict[str, Any]) -> bool:
     if "git_status_ok" in selected or "post_acceptance_status_ok" in selected:
-        return _workspace.verified_clean(selected)
+        return ws_identity.verified_clean(selected)
     if "working_tree_dirty" in selected:
         return selected.get("working_tree_dirty") is False and not selected.get("git_status_short")
     return False

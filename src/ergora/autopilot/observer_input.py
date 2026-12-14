@@ -11,19 +11,25 @@ from typing import Any
 
 from ergora.agents import job_tool, mcp, runs
 from ergora.autopilot import (
+    _admission,
     _agent_receipts,
-    _checkpoints,
+    _completion,
     _dispatch,
     _events,
+    _grants,
+    _outcomes,
     _owner_receipts,
+    _progression,
     _provenance,
     _receipts,
     _records,
+    _rounds,
     _scheduler,
+    _sources,
     _store,
-    _workspace,
     benchmark,
 )
+from ergora.autopilot.workspace import identity as ws_identity
 from ergora.definitions import workflows
 from ergora.evidence import agent_sources
 from ergora.graph import kernel
@@ -220,31 +226,19 @@ def read(state: State, project: str, run_id: str, snapshot: str) -> dict:
     return _completed(local, directory, run, project, snapshot)
 
 
-def _iter_completed_round_leaves(run: dict[str, Any], leaves: list[dict[str, Any]]):
-    for history in (*run.get("round_history", []), run):
-        view = {**run, **history}
-        for leaf in leaves:
-            path = leaf["path"]
-            node = view["node_states"][path]
-            attempt = node["last_run_id"]
-            if history is not run and history.get("partial") and not attempt and node.get("status") == "pending":
-                continue
-            yield view, leaf, path, node, attempt
-
-
 def _completed(state, directory, run, project, snapshot, *, verified_excerpts=False):
     run_id = run["run_id"]
     if (run["project"] != project or run["status"] != "completed" or not run.get("finished_at")
             or run.get("pending_decision") or run.get("reconciliation") or _store.active_in_flight_list(run)):
         raise ValueError("Observation requires a settled completed run of the selected project")
     _owner_receipts.confirm_acceptance(directory, run)
-    leaves = _store.bind_frozen_review_requirements(directory, run, complete=True)
-    _store.load_admitted_acceptance_command(directory, run)
+    leaves = _admission.bind_frozen_review_requirements(directory, run, complete=True)
+    _completion.load_admitted_acceptance_command(directory, run)
     selected_benchmark = "benchmark" in run["config"].get("loop", {})
     checked = workflows.inspect_manifest(directory / "manifest", material=selected_benchmark, include_inventory=selected_benchmark)
     if selected_benchmark:
         _scheduler.verify_dispatch_leaves(checked, run, run["leaves"])
-        _checkpoints.verify_benchmark_history(state, directory, run)
+        _progression.verify_benchmark_history(state, directory, run)
     root = checked["manifest"]["root"]
     if root["digest"] != snapshot or checked.get("owner_run_id") != (run_id if "owner_clock" in run else None):
         raise ValueError("Snapshot or manifest owner differs from the selected run")
@@ -252,15 +246,15 @@ def _completed(state, directory, run, project, snapshot, *, verified_excerpts=Fa
         raise ValueError("Source excerpts cannot establish complete observation")
     for item in run["initial_context"].get("evidence_files", []):
         workflows.OperatorEvidence.from_snapshot(item)
-    _store.external_context(directory, run["initial_context"], verify=True)
+    _grants.external_context(directory, run["initial_context"], verify=True)
     events = _events_for(directory, run)
     attempts = {}
     retried, metered_agents, failed_attempts = _retry_costs(state, directory, run, leaves, events)
     tokens = sum(count for count in retried.values() if type(count) is int)
     has_jobs = False
-    for view, leaf, path, node, attempt in _iter_completed_round_leaves(run, leaves):
+    for view, leaf, path, node, attempt in _rounds.iter_completed_round_leaves(run, leaves):
         has_ws = (
-            _workspace.workspace_authorized(view["config"], leaf)
+            ws_identity.workspace_authorized(view["config"], leaf)
             or node.get("workspace_receipt") is not None
             or node.get("workspace_artifact") is not None
         )
@@ -271,11 +265,11 @@ def _completed(state, directory, run, project, snapshot, *, verified_excerpts=Fa
                     or attempts[attempt]["ws_artifact_sha"] != canonical_sha256(node.get("workspace_artifact"))):
                 raise ValueError("Retained attempt differs from its original round")
             if has_ws:
-                _store.verify_completed_workspace_leaf(directory, view, leaf)
+                _completion.verify_completed_workspace_leaf(directory, view, leaf)
             continue
         verified = _receipts.verify_leaf(state, view, leaf)
         if has_ws:
-            _store.verify_completed_workspace_leaf(directory, view, leaf)
+            _completion.verify_completed_workspace_leaf(directory, view, leaf)
         elapsed = _seconds(node.get("elapsed_seconds"))
         prompt = ""
         usage, count = None, None
@@ -309,7 +303,7 @@ def _completed(state, directory, run, project, snapshot, *, verified_excerpts=Fa
                              "ws_receipt_sha": canonical_sha256(node.get("workspace_receipt")),
                              "ws_artifact_sha": canonical_sha256(node.get("workspace_artifact"))}
     final_receipts = [attempts[run["node_states"][leaf["path"]]["last_run_id"]]["receipt"] for leaf in leaves]
-    _store.verify_completed_observer_decision(directory, run, leaves=leaves, verified_receipts=final_receipts)
+    _completion.verify_completed_final_decision(directory, run, leaves=leaves, verified_receipts=final_receipts, policy=_completion.ApprovalPolicy(observer=True))
     dispatch_seq = {e["details"].get("agent_run_id"): e["seq"] for e in events if e["event"] == "leaf_dispatched"}
     if any(e["seq"] <= dispatch_seq.get(e["details"].get("agent_run_id"), e["seq"])
            for e in events if e["event"] == "leaf_completed"):
@@ -353,17 +347,17 @@ def _lesson_scope(state, run, root):
     commits = {v for v in (packet.get("head"), pinned.get("commit")) if v is not None}
     excerpts = context.get("source_excerpts", [])
     if excerpts:
-        verified, _ = _store._snapshot_source_excerpts(excerpts, repo, 0)
+        verified, _ = _sources._snapshot_source_excerpts(excerpts, repo, 0)
         if excerpts != verified:
             raise ValueError("Frozen source differs from original commit")
         commits.update(row["source_commit"] for row in verified)
     if len(commits) != 1:
         raise ValueError("Missing or mixed repository revisions")
     commit, = commits
-    if not _store._COMMIT_SHA_RE.fullmatch(commit) or _store._resolve_git_commit(GitMaterials(repo), commit, label="Lesson") != commit:
+    if not _sources._COMMIT_SHA_RE.fullmatch(commit) or _sources._resolve_git_commit(GitMaterials(repo), commit, label="Lesson") != commit:
         raise ValueError("Missing original repository revision")
     grant = run["config"].get("loop", {}).get("benchmark", {})
-    scope = _store.lesson_scope(project, root, grant, commit)
+    scope = _sources.lesson_scope(project, root, grant, commit)
     if pinned:
         if (not memory.valid_lesson_scope(pinned) or pinned["project"] != project["id"]
                 or not scope["applicability"].items() <= pinned["applicability"].items()
@@ -483,10 +477,10 @@ def _timeout_signal_details(orig: dict, timing: dict, end: dict, telemetry: dict
     else:
         body = error_text
     if reason == "inactivity":
-        _, expected = _dispatch._timeout_outcome_details(orig, inactivity_timeout=orig.get("inactivity_timeout"))
+        _, expected = _outcomes._timeout_outcome_details(orig, inactivity_timeout=orig.get("inactivity_timeout"))
         valid = body == expected
     elif reason == "wall_timeout":
-        _, expected = _dispatch._timeout_outcome_details(orig, has_leaf_timeout_cap=False)
+        _, expected = _outcomes._timeout_outcome_details(orig, has_leaf_timeout_cap=False)
         valid = body == expected
     elif reason == "leaf_timeout":
         raw_err = orig.get("error")
@@ -505,7 +499,7 @@ def _timeout_signal_details(orig: dict, timing: dict, end: dict, telemetry: dict
             )
             valid = match is not None and 1 <= int(match.group(1)) <= ceiling
     else:
-        _, expected = _dispatch._timeout_outcome_details(orig)
+        _, expected = _outcomes._timeout_outcome_details(orig)
         valid = body == expected
     if not valid:
         raise ValueError("Timeout diagnostic differs from the original timed-out reservation")
@@ -592,10 +586,10 @@ def _failed_attempt(state, directory, view, leaf, node, events):
         if (closing != "leaf_completed" or end["output_sha256"] != node["output_sha256"]
                 or dispatch["round"] != original.dispatch_round):
             raise ValueError("Completed sibling differs from original receipt")
-        if (_workspace.workspace_authorized(view["config"], leaf)
+        if (ws_identity.workspace_authorized(view["config"], leaf)
                 or node.get("workspace_receipt") is not None
                 or node.get("workspace_artifact") is not None):
-            _store.verify_completed_workspace_leaf(directory, view, leaf)
+            _completion.verify_completed_workspace_leaf(directory, view, leaf)
         receipt = original.receipt
         if "capability" in leaf:
             if leaf["capability"] in {"job.local", "job.k8s"}:
@@ -752,8 +746,8 @@ def _retry_costs(state, directory, run, leaves, events) -> tuple[dict[str, int |
                             or end.get("failure_kind") or steps[offset + 2][1].get("agent_run_id") != attempt
                             or sum(name == "transport_retry" for name, _ in steps) != 1
                             or any(_seconds(replacement.get(k)) > _seconds(grant.get(k)) for k in ("deadline", "deadline_epoch"))
-                            or not (_dispatch.transport_drop(end["error"])
-                                    or _dispatch.native_transport_drop(state.root / "runs" / attempt))):
+                            or not (_outcomes.transport_drop(end["error"])
+                                    or _outcomes.native_transport_drop(state.root / "runs" / attempt))):
                         raise ValueError("Invalid transport retry or extended original deadline")
                 if attempt in costs or next_event.get("agent_run_id") == attempt:
                     raise ValueError("Retry differs from the original read-only Agent attempt")
@@ -791,11 +785,11 @@ def _verify_failure_reservations(directory, run, events):
 
 
 def _failed_lesson(state, directory, run):
-    leaves = _store.bind_frozen_review_requirements(directory, run, complete=True)
+    leaves = _admission.bind_frozen_review_requirements(directory, run, complete=True)
     raw = _raw_events(directory, run)
     events = _failure_events(raw, run)
     _verify_failure_reservations(directory, run, events)
-    _store.external_context(directory, run["initial_context"], verify=True)
+    _grants.external_context(directory, run["initial_context"], verify=True)
     signals, seen = [], {}
     retried, metered_retried, _ = _retry_costs(state, directory, run, leaves, raw)
     if not metered_retried:
@@ -823,12 +817,12 @@ def _failed_lesson(state, directory, run):
                 if (
                     node["status"] == "completed"
                     and (
-                        _workspace.workspace_authorized(view["config"], leaf)
+                        ws_identity.workspace_authorized(view["config"], leaf)
                         or node.get("workspace_receipt") is not None
                         or node.get("workspace_artifact") is not None
                     )
                 ):
-                    _store.verify_completed_workspace_leaf(directory, view, leaf)
+                    _completion.verify_completed_workspace_leaf(directory, view, leaf)
                 continue
             count, signal = _failed_attempt(state, directory, view, leaf, node, events.pop(attempt))
             seen[attempt] = identity

@@ -22,13 +22,19 @@ from fixtures.autopilot_support import install_reader, install_training_dag, mut
 import ergora.definitions.workflows as workflow_definitions
 from ergora.agents import invocation
 from ergora.autopilot import (
-    _checkpoints,
+    _admission,
     _dispatch,
     _events,
     _evidence,
+    _handoff_evidence,
+    _handoff_files,
+    _invocation,
     _owner_receipts,
     _scheduler,
+    _settlement,
     _store,
+    _task_context,
+    _tickets,
     _types,
     engine,
     handoff,
@@ -503,7 +509,7 @@ def test_measured_zero_review_cannot_use_cached_approval(tmp_path: Path, monkeyp
         "evidence_trust_level": "verified_training_readback",
         "measured_adoption_status": "verified",
     }
-    monkeypatch.setattr(_store, "evaluate_evidence_trust", lambda _: trusted)
+    monkeypatch.setattr(_admission, "evaluate_evidence_trust", lambda _: trusted)
     mutate_run(state, run_id, lambda doc: doc["acceptance_report"].update(all_reviews_approved=True))
     with pytest.raises(ValueError, match="without independent reviewer approval"):
         engine.decide_run(state, run_id, "approve", decision)
@@ -1186,7 +1192,7 @@ def test_evidence_packet_verification_and_fail_closed_security_guards(
     sym_direct = tmp_path / "sym-ev-direct.txt"
     sym_direct.symlink_to(ev_file)
     oversized = tmp_path / "oversized.bin"
-    oversized.write_bytes(b"x" * (handoff.MAX_EVIDENCE_FILE_BYTES + 1))
+    oversized.write_bytes(b"x" * (_types.MAX_EVIDENCE_FILE_BYTES + 1))
 
     for bad_files in (
         [],
@@ -1228,20 +1234,20 @@ def test_retained_handoff_path_must_still_identify_the_opened_file(tmp_path, mon
         replacement.replace(path)
         return result
 
-    monkeypatch.setattr(handoff, "read_regular_with_stat", read_then_replace)
+    monkeypatch.setattr(_handoff_files, "read_regular_with_stat", read_then_replace)
     if reader == "verified-evidence":
-        verified = handoff._verify_referenced_evidence_file({
+        verified = _handoff_evidence._verify_referenced_evidence_file({
             "path": str(path), "bytes": 2, "sha256": hashlib.sha256(b"{}").hexdigest(),
         })
         assert not verified["verified"] and "identity changed after read" in verified["error"]
         return
     with pytest.raises(ValueError, match="identity changed after read"):
         if reader == "evidence-file":
-            handoff._hash_evidence_files([path], tmp_path)
+            _handoff_evidence._hash_evidence_files([path], tmp_path)
         elif reader == "handoff":
             handoff._read_handoff_record(path, "run", "handoff")
         else:
-            handoff._load_evidence_packet_json(path)
+            _handoff_evidence._load_evidence_packet_json(path)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends")
@@ -1408,7 +1414,7 @@ def test_handoff_rejects_unverified_receipts_and_requires_a_reviewer(
     persistence.replace_document(tier2_state_path, tier2_orig)
     mutate_run(state, tier2_rid, _forge_trusted_acceptance)
     monkeypatch.setattr(
-        _store,
+        _admission,
         "evaluate_evidence_trust",
         lambda _ctx: {
             "review_stage": "measured-adoption",
@@ -1675,7 +1681,7 @@ def test_owner_run_reconciles_original_result_and_stops_after_clock_domain_chang
     run_dir, _ = _store.load_run_state(state, run_id)
     ctx = _types.ExecContext(state, run_dir)
     ticket, = _book_owner_tickets(ctx, run_id)
-    outcome, _ = _dispatch.execute_dispatch_unlocked(ctx, ticket)
+    outcome, _ = _invocation.execute_dispatch_unlocked(ctx, ticket)
     assert outcome.status == "succeeded"
     before = prompt_log.read_bytes()
     clock = admitted["owner_clock"]
@@ -1699,7 +1705,7 @@ def test_owner_run_ticket_refuses_native_launch_when_owner_receipts_disappear(tm
     run_id = admitted["run_id"]
     run_dir, _ = _store.load_run_state(state, run_id)
     marker = run_dir / "manifest" / "autopilot-owner.json"
-    original_invoke = _dispatch._invoke_agent_backend
+    original_invoke = _invocation._invoke_agent_backend
     attempted = []
 
     def invoke_after_receipt_loss(ctx, ticket, stop_fn):
@@ -1724,7 +1730,7 @@ def test_owner_run_ticket_refuses_native_launch_when_owner_receipts_disappear(tm
                 if not keep_marker:
                     (tmp_path / "unavailable-marker.json").rename(marker)
 
-    monkeypatch.setattr(_dispatch, "_invoke_agent_backend", invoke_after_receipt_loss)
+    monkeypatch.setattr(_invocation, "_invoke_agent_backend", invoke_after_receipt_loss)
     failed = engine.advance_run(state, run_id)
     assert failed["status"] == "failed"
     assert attempted == [failed["node_states"]["root/flow/map"]["last_run_id"]]
@@ -1863,7 +1869,7 @@ def test_owner_run_retries_only_the_unchanged_unsent_reservation(tmp_path, monke
         raise OSError("reservation recorded before send")
 
     with monkeypatch.context() as crash:
-        crash.setattr(_dispatch, "_authorize_dispatch", fail_send)
+        crash.setattr(_tickets, "_authorize_dispatch", fail_send)
         with pytest.raises(OSError, match="reservation recorded before send"):
             engine.advance_run(state, run_id)
     prepared = persistence.document(run_dir)
@@ -1928,7 +1934,7 @@ def _book_owner_tickets(ctx, run_id):
     window = _scheduler._RoundWindow(ctx, run)
     for entry in _store.active_in_flight_list(run):
         window.frame.active[Future()] = Ticket(entry["node"], None)
-        window.started = _dispatch.measure_tick(None)
+        window.started = _types.measure_tick(None)
     batch = window.reserve(window.frame.ready(window.plan))
     return [ticket.payload for ticket in batch.tickets]
 
@@ -1945,9 +1951,9 @@ def _owner_window_with_completed_sibling(
     run_dir, _ = _store.load_run_state(state, run_id)
     ctx = _types.ExecContext(state, run_dir)
     first, sibling = _book_owner_tickets(ctx, run_id)
-    sibling_outcome, _ = _dispatch.execute_dispatch_unlocked(ctx, sibling)
+    sibling_outcome, _ = _invocation.execute_dispatch_unlocked(ctx, sibling)
     assert sibling_outcome.status == "succeeded"
-    outcome, elapsed = _dispatch.execute_dispatch_unlocked(ctx, first)
+    outcome, elapsed = _invocation.execute_dispatch_unlocked(ctx, first)
     assert outcome.status == "succeeded"
     with _store.state_lock(run_dir):
         _, run = _store.load_run_state(state, run_id)
@@ -1965,7 +1971,7 @@ def test_owner_run_reconciles_an_interrupted_backfill(tmp_path, monkeypatch, con
         raise OSError("backfill prepared")
 
     with monkeypatch.context() as cut:
-        cut.setattr(_dispatch, "_authorize_dispatch", interrupt)
+        cut.setattr(_tickets, "_authorize_dispatch", interrupt)
         with pytest.raises(OSError, match="backfill prepared"):
             _book_owner_tickets(ctx, run_id)
     pending = persistence.document(ctx.run_dir)
@@ -2058,14 +2064,30 @@ def test_owner_partial_revision_requires_an_original_target_reservation():
         _owner_receipts._original_reservations([revision], leaves)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends")
-def test_owner_handoff_rejects_an_automatic_acceptance_source(tmp_path, monkeypatch):
-    state, _ = _make_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
-    accepted = _run_accepted_proposal(state, auto_accept=True)
-    monkeypatch.setattr(_owner_receipts, "confirm_acceptance", lambda *_args: "a" * 64)
+def test_owner_handoff_rejects_an_automatic_acceptance_source(owner_at_final_gate, monkeypatch):
+    state, pending = owner_at_final_gate
+    accepted = _approve_owner(state, pending)
+
+    def forge_auto(run):
+        run["decision_history"].pop()
+        run["checkpoints"]["final_accept"]["mode"] = "auto"
+
+    mutate_run(state, accepted["run_id"], forge_auto)
+    # Even an independently confirmed reservation set cannot replace a manual final decision.
+    monkeypatch.setattr(_owner_receipts, "accepted_selection", lambda *_args: "a" * 64)
     with pytest.raises(ValueError, match="owner-backed handoff requires human final acceptance"):
         handoff.export_execution_handoff(state, accepted["run_id"], kind="training-experiment")
+
+
+def test_owner_handoff_uses_frozen_input_and_rejects_replaced_context(owner_at_final_gate, monkeypatch):
+    state, pending = owner_at_final_gate
+    run_id = _approve_owner(state, pending)["run_id"]
+    monkeypatch.setattr(_task_context, "_opening_task", lambda *_a, **_kw: pytest.fail("Rebuilt a bound text-only task"))
+    exported = handoff.export_execution_handoff(state, run_id, kind="training-experiment")
+    assert handoff.inspect_handoff(state, run_id, exported["handoff_id"]) == exported
+    mutate_run(state, run_id, lambda run: run["initial_context"].update(goal="replacement"))
+    with pytest.raises(ValueError, match="context differs from the original admission"):
+        handoff.inspect_handoff(state, run_id, exported["handoff_id"])
 
 
 def test_owner_handoff_rejects_staged_work_past_acceptance(owner_at_final_gate):
@@ -2338,7 +2360,7 @@ def test_handoff_binds_scoped_evidence_to_original_attempt(tmp_path, monkeypatch
     monkeypatch.setattr(invocation, "invoke", model)
     with monkeypatch.context() as dispatch:
         if omit_index:
-            dispatch.setattr(_dispatch, "_operator_evidence_lines", lambda run, leaf_path: [])
+            dispatch.setattr(_task_context, "_operator_evidence_lines", lambda run, leaf_path: [])
         accepted = engine.advance_run(state, run["run_id"])
     assert accepted["status"] == "completed", accepted["stop_reason"]
     if omit_index:
@@ -2620,7 +2642,7 @@ def test_measured_approval_rejects_forged_native_verdict(tmp_path, monkeypatch):
     paused = engine.start_run(state, raw_config=config, options=engine.StartOptions(evidence_files=(evidence,)))
     report = paused["acceptance_report"]
     trust = {**report["evidence_trust"], "measured_adoption_eligible": True, "verified_by_training_readback": True}
-    monkeypatch.setattr(_store, "evaluate_evidence_trust", lambda _: trust)
+    monkeypatch.setattr(_admission, "evaluate_evidence_trust", lambda _: trust)
     paused["node_states"]["root/review"].update(verdict="approve", used_custom_runner=True)
     report["all_reviews_approved"] = True
     run_id = paused["run_id"]
@@ -3082,7 +3104,7 @@ print(json.dumps({{"type": "result", "structured_output": result, "is_error": Fa
     assert original["states"][key] == "open"
     # Even a unanimous report must settle every unverified historical blocker.
     unanimous = {"all_reviews_approved": True, "review_ledger": original}
-    assert not _checkpoints._can_auto_accept(first, first["leaves"], unanimous, None)
+    assert not _settlement._can_auto_accept(first, first["leaves"], unanimous, None)
     config["workflow"] = install_review_fork(state, tmp_path / "renamed", name="renamed-review", rename=True)
     with pytest.raises(ValueError, match="orphan.*root/correctness"):
         start(2, first["run_id"], "verified")

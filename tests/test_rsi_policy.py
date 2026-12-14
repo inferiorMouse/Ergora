@@ -10,6 +10,7 @@ import sys
 import pytest
 from fixtures import autopilot_support as persistence
 
+from ergora.autopilot import _sources, _task_context, _tasks, handoff
 from ergora.improvement.rsi_policy import (
     RsiCadencePolicy,
     check_milestone_rsi_admission,
@@ -422,18 +423,17 @@ def test_terminal_lesson_reader_reopens_original_rounds_and_native_attempts(base
     import shutil
     from pathlib import Path
 
-    from ergora.autopilot import _store
     project = state.project("demo")
     excerpt = observer_input._lesson_scope(state, {**run, "initial_context": legacy}, root)
     packet = {"review_packet": {"repository": {"head": excerpt["commit"], "id": "packet-label"}}}
     assert observer_input._lesson_scope(state, {**run, "initial_context": packet}, root) == excerpt
-    admitted_excerpt = _store.admission_repo_scope(project, run["config"], legacy, root, [])
-    admitted_packet = _store.admission_repo_scope(project, run["config"], packet, root, [])
+    admitted_excerpt = _sources.admission_repo_scope(project, run["config"], legacy, root, [])
+    admitted_packet = _sources.admission_repo_scope(project, run["config"], packet, root, [])
     assert admitted_excerpt == admitted_packet == excerpt
     relocated = Path(project["repo"]).parent / "relocated-repo"
     if not relocated.exists():
         shutil.copytree(project["repo"], relocated)
-    assert _store.admission_repo_scope({**project, "repo": str(relocated)}, run["config"], legacy, root, []) == excerpt
+    assert _sources.admission_repo_scope({**project, "repo": str(relocated)}, run["config"], legacy, root, []) == excerpt
     if failed:
         import hashlib
 
@@ -631,7 +631,7 @@ def test_distill_completed_benchmark_from_original_job_and_review(base, monkeypa
 @pytest.mark.skipif(os.name == "nt", reason="Executable provider fixture")
 @pytest.mark.parametrize("configured", [False, True])
 def test_engine_distills_terminal_failure_and_freezes_matching_recall(base, monkeypatch, configured):
-    from ergora.autopilot import _dispatch, engine
+    from ergora.autopilot import engine
     from ergora.improvement import lessons
 
     state, run, _ = _terminal_review(base, monkeypatch, failed=True, distill=configured)
@@ -646,7 +646,7 @@ def test_engine_distills_terminal_failure_and_freezes_matching_recall(base, monk
     recalled = next_run["initial_context"]["recalled_lessons"]
     assert len(recalled["handles"]) == 1 and recalled["text"].startswith(lessons.HEADER)
     assert len(recalled["text"].encode()) <= 4096
-    assert recalled["text"].encode() in _dispatch.shared_task_prefix(next_run, "root/review")
+    assert recalled["text"].encode() in _task_context.shared_task_prefix(next_run, "root/review")
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Executable provider fixture")
@@ -846,7 +846,7 @@ def test_mixed_backend_rerun_delivers_failure_only_to_matching_leaf(base, monkey
     from fixtures.review_support import make_packet_source
     from fixtures.workflow_support import definition, imported, leaf
 
-    from ergora.autopilot import _dispatch, engine
+    from ergora.autopilot import engine
     from ergora.configuration import projects
     from ergora.improvement import memory
 
@@ -871,7 +871,7 @@ def test_mixed_backend_rerun_delivers_failure_only_to_matching_leaf(base, monkey
     common = {**failure, "repo_scope": scope, "evidence_sha256": "d" * 64, "statement": "Shared observation."}
     memory.record_lesson_card(state, "demo", common, {"uri": "runs/common", "revision": common["evidence_sha256"]})
     rerun = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
-    first, second = [_dispatch.build_leaf_task(rerun, leaf).content for leaf in rerun["leaves"]]
+    first, second = [_tasks.build_leaf_task(rerun, leaf).content for leaf in rerun["leaves"]]
     assert b"Shared observation." in first and b"Shared observation." in second
     assert failure["statement"].encode() in first and failure["statement"].encode() not in second
     assert len(rerun["initial_context"]["recalled_lessons"]["text"].encode()) <= 4096
@@ -885,7 +885,7 @@ def test_advice_yields_to_exact_compiled_prompt_limit(base, monkeypatch, upstrea
     from fixtures.workflow_support import definition, imported, leaf
 
     from ergora.agents import runs
-    from ergora.autopilot import engine, handoff
+    from ergora.autopilot import engine
     from ergora.configuration import projects
     from ergora.improvement import memory
 
@@ -931,7 +931,7 @@ def test_observer_budget_remaining_never_exceeds_wall_cap_from_float_rounding(mo
 
 @pytest.mark.skipif(os.name == "nt", reason="Executable provider fixture")
 def test_timed_out_run_distills_deterministic_lesson_and_recalls_next_run(base, monkeypatch):
-    from ergora.autopilot import _dispatch, engine, observer_input
+    from ergora.autopilot import engine, observer_input
     from ergora.improvement import lessons, memory
 
     state, _, workspace = base
@@ -972,7 +972,7 @@ def test_timed_out_run_distills_deterministic_lesson_and_recalls_next_run(base, 
     next_run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
     recalled = next_run["initial_context"]["recalled_lessons"]
     assert len(recalled["handles"]) == 1 and recalled["text"].startswith(lessons.HEADER)
-    assert card["statement"].encode() in _dispatch.shared_task_prefix(next_run, "root/review")
+    assert card["statement"].encode() in _task_context.shared_task_prefix(next_run, "root/review")
 
     # Tampering the recorded timeout diagnostic or forging timeout_reason across timeout_sources fails closed.
     directory = state.root / "autopilot" / "runs" / run["run_id"]

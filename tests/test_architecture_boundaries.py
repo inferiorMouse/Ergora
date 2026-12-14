@@ -80,7 +80,8 @@ def test_control_plane_import_graph_is_acyclic(local_dependencies):
     ("ergora.graph.kernel", set()),
     ("ergora.configuration.catalog", {"ergora._paths"}),
     ("ergora.configuration.validation", {"ergora._paths"}),
-    ("ergora.storage.state", set()), ("ergora.storage.git", set()),
+    ("ergora.storage.state", set()), ("ergora.storage.git_repository", set()),
+    ("ergora.storage.git", {"ergora.storage.git_repository"}),
     ("ergora.runtime.github_actions_notice", set()),
     ("ergora.storage.assets", {"ergora.identity"}),
     ("ergora.improvement.case_markdown", {"ergora.storage.assets"}),
@@ -106,7 +107,7 @@ def test_foundations_do_not_depend_on_application_modules(local_dependencies, mo
         "ergora._paths", "ergora.configuration.catalog", "ergora.definitions.graph_contracts", "ergora.development.dags",
         "ergora.issues.identity",
         "ergora.runtime.action_observations", "ergora.runtime.budget_clock",
-        "ergora.storage.git",
+        "ergora.storage.git", "ergora.storage.git_repository",
         "ergora.execution.verification", "ergora.improvement.case_markdown", "ergora.storage.assets",
     }:
         external_roots = {name.split(".")[0] for name in module_imports[module]
@@ -474,6 +475,8 @@ def _preset_control(tree: ast.Module, literals: set[str]) -> set[int]:
 
 # Source glob, retired syntax and any explicitly allowed native provider filenames.
 _TOMBSTONES = (
+    ("autopilot/**/*.py", r"\b(?:_render_projected_upstream_lines|_extract_embedded_receipt_from_head|"
+                          r"verify_and_extract_embedded_receipt|_resume_missing_capture_sidecar|_finish_git_process)\b"),
     ("data/presets/presets.json", r'"historical_(?:coverage|leaf_projections|preset_ids)"\s*:'),
     ("data/presets/presets.json", r'"(?:training-optimization|optimization-report|training-flow-map)"\s*:'),
     ("**/*", r"state_sha256|state\.json|leaf-bindings\.json|timeout-policies\.json|events\.jsonl",

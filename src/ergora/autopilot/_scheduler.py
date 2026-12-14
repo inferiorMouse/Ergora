@@ -12,21 +12,33 @@ from typing import Any
 
 from ergora.agents import flow_map
 from ergora.agents import runs as agent_runs
+from ergora.agents.backend_adapters.antigravity import cleanup_workspace_scratch_dir
 from ergora.autopilot import (
+    _admission,
     _agent_receipts,
     _checkpoints,
+    _completion,
     _dispatch,
     _events,
+    _feedback,
+    _grants,
+    _invocation,
+    _outcomes,
+    _pauses,
+    _preverify,
+    _progression,
     _provenance,
     _receipts,
     _records,
+    _settlement,
     _store,
-    _workspace,
+    _tickets,
     profiles,
     tool_nodes,
 )
-from ergora.autopilot._dispatch import FlowMapBlockError, LeafAdmissionRejectionError
+from ergora.autopilot._feedback import FlowMapBlockError
 from ergora.autopilot._rounds import trial_slots
+from ergora.autopilot._routing import LeafAdmissionRejectionError
 from ergora.autopilot._types import (
     MAX_SUMMARY_CHARS,
     SUPPORTED_INSTANCE_KINDS,
@@ -39,6 +51,12 @@ from ergora.autopilot._types import (
     current_epoch,
     measure_tick,
 )
+from ergora.autopilot.workspace import capture as ws_capture
+from ergora.autopilot.workspace import identity as ws_identity
+from ergora.autopilot.workspace import recovery as ws_recovery
+from ergora.autopilot.workspace import rollback as ws_rollback
+from ergora.autopilot.workspace import sandbox as ws_sandbox
+from ergora.autopilot.workspace import seal as ws_seal
 from ergora.definitions import workflows as workflow_definitions
 from ergora.definitions.graph_contracts import fixed_check_review
 from ergora.definitions.workflows import PromptCapacityError
@@ -67,7 +85,7 @@ def extract_leaves(composition: dict[str, Any]) -> list[dict[str, Any]]:
     agent_items = [item for item in instances if item.get("kind") in {"agent", "tool"}]
     if not agent_items:
         raise ValueError("Resolved workflow contains no executable agent leaves")
-    _store.require_unique_leaf_paths(agent_items, "Autopilot composition")
+    _admission.require_unique_leaf_paths(agent_items, "Autopilot composition")
     plan = kernel.RoundPlan(instances)
     canonical_producers = flow_map.flow_map_producers(plan.nodes)
     resolved_deps = plan.leaf_dependencies()
@@ -111,7 +129,7 @@ def _verify_frozen_leaf_dependencies(
         if saved.get("depends_on") != resolved_by_path[saved["path"]]["depends_on"]:
             raise ValueError(f"Autopilot leaf {saved['path']} dependencies differ from its frozen graph")
     if complete and isinstance(manifest.get("path"), str):
-        _store.verify_admitted_agent_membership(Path(manifest["path"]).parent, run, resolved, complete=True)
+        _admission.verify_admitted_agent_membership(Path(manifest["path"]).parent, run, resolved, complete=True)
     return resolved
 
 
@@ -140,7 +158,7 @@ def _apply_observed_leaf_result(
                       last_round_start_head=outcome.workspace_receipt["round_start_head"])
         # A changed trial HEAD requires independent native process cleanup.
         if (not nstate.get("used_custom_runner") and outcome.workspace_receipt.get("native_interruption")
-                and _workspace.verified_clean(outcome.workspace_receipt) and "workspace_round" in nstate):
+                and ws_identity.verified_clean(outcome.workspace_receipt) and "workspace_round" in nstate):
             nstate["workspace_round"]["interrupted_head"] = outcome.workspace_receipt["round_end_head"]
     if outcome.status == "succeeded":
         nstate["status"] = "completed"
@@ -204,9 +222,9 @@ def _observe_single_stop_entry(
     elif "capability" in leaf:
         outcome = tool_nodes.reconcile(state, run, leaf, entry)
     else:
-        outcome = _dispatch.inspect_verified_leaf_outcome(
+        outcome = _outcomes.inspect_verified_leaf_outcome(
             state,
-            _dispatch.LeafVerificationTarget(
+            _outcomes.LeafVerificationTarget(
                 project_id=run["project"],
                 agent_run_id=agent_run_id,
                 expected_input_digest=input_digest,
@@ -264,18 +282,18 @@ def finalize_stopping_if_idle(ctx: ExecContext, run_id: str) -> None:
                 return
             _, latest = _store.load_run_state(ctx.state, run_id)
             if latest["status"] in ("running", "stopping"):
-                if _workspace.has_pending_acceptance_artifacts(ctx.run_dir):
+                if ws_recovery.has_pending_acceptance_artifacts(ctx.run_dir):
                     return
                 unresolved = {entry["node"] for entry in _store.active_in_flight_list(latest)}
                 cfg = latest.get("config") or {}
                 if any(
                     leaf["path"] in unresolved
-                    and ("capability" in leaf or _workspace.workspace_authorized(cfg, leaf))
+                    and ("capability" in leaf or ws_identity.workspace_authorized(cfg, leaf))
                     for leaf in (latest.get("leaves") or ())
                 ):
                     return
                 extra_event = observe_in_flight_for_stop(ctx.state, latest)
-                _checkpoints.finalize_stopped(
+                _progression.finalize_stopped(
                     ctx.run_dir,
                     latest,
                     _store.read_stop_reason(ctx.run_dir, latest) or "stopped by operator",
@@ -284,43 +302,6 @@ def finalize_stopping_if_idle(ctx: ExecContext, run_id: str) -> None:
                 )
     except (OSError, ValueError):
         pass
-
-
-def _entry_capture_key(run_dir: Path, entry: dict[str, Any]) -> str | None:
-    agent_run_id = str(entry.get("agent_run_id") or "")
-    ws_root = run_dir / "artifacts" / "workspace"
-    blocks_tree = _checkpoints._tree_generations(run_dir / "artifacts" / "blocks")
-    if blocks_tree is None:
-        return None
-    return canonical_sha256({
-        "agent_run_id": agent_run_id,
-        "round": entry.get("round"),
-        "workspace_dir": entry.get("workspace_dir"),
-        "round_start_head": entry.get("round_start_head"),
-        "receipt_gen": _checkpoints._file_generation(ws_root / f"ws-{agent_run_id}.receipt.json"),
-        "artifact_gen": _checkpoints._file_generation(ws_root / f"ws-{agent_run_id}.md"),
-        "blocks_tree": blocks_tree,
-        "pending_acc": _workspace.has_pending_acceptance_artifacts(run_dir),
-    })
-
-
-def _preverify_entry_workspace_capture_unlocked(
-    run_dir: Path, leaf: dict[str, Any], entry: dict[str, Any],
-) -> tuple[str | None, tuple[dict[str, Any], dict[str, Any]] | None, str | None]:
-    agent_run_id = str(entry.get("agent_run_id") or "")
-    key = _entry_capture_key(run_dir, entry)
-    try:
-        loaded = _workspace.load_verified_round_capture(
-            run_dir,
-            instance=leaf["path"],
-            agent_run_id=agent_run_id,
-            expected_round=entry.get("round"),
-            expected_workspace_dir=entry.get("workspace_dir"),
-            expected_start_head=entry.get("round_start_head", _workspace._UNSET),
-        )
-        return key, loaded, None
-    except (OSError, ValueError) as error:
-        return key, None, str(error)
 
 
 def _needs_capture_reconcile_outcome(msg: str) -> LeafOutcome:
@@ -343,18 +324,18 @@ def _load_or_match_capture(
     pre_cap = pre_map.get("settlement_capture") if pre_map is not None else None
     if isinstance(pre_cap, tuple) and len(pre_cap) == 3:
         key, loaded, err = pre_cap
-        if key != _entry_capture_key(ctx.run_dir, entry):
-            raise _checkpoints.PreverifyStaleError(f"Workspace capture changed during settlement for {leaf['path']}")
+        if key != _preverify.entry_capture_key(ctx.run_dir, entry):
+            raise _preverify.PreverifyStaleError(f"Workspace capture changed during settlement for {leaf['path']}")
         if err is not None or loaded is None:
             raise ValueError(err or "verified host capture unavailable")
         return loaded
-    return _workspace.load_verified_round_capture(
+    return ws_seal.load_verified_round_capture(
         ctx.run_dir,
         instance=leaf["path"],
         agent_run_id=agent_run_id,
         expected_round=entry.get("round"),
         expected_workspace_dir=entry.get("workspace_dir"),
-        expected_start_head=entry.get("round_start_head", _workspace._UNSET),
+        expected_start_head=entry.get("round_start_head", ws_identity._UNSET),
     )
 
 
@@ -365,14 +346,14 @@ def _require_workspace_capture(
     entry: dict[str, Any],
     outcome: LeafOutcome,
 ) -> LeafOutcome:
-    if not _workspace.workspace_authorized(run["config"], leaf) or outcome.needs_reconciliation:
+    if not ws_identity.workspace_authorized(run["config"], leaf) or outcome.needs_reconciliation:
         return outcome
     agent_run_id = str(entry.get("agent_run_id") or "")
     if outcome.status != "succeeded":
         if not entry.get("used_custom_runner"):
             ws_dir = Path(entry["workspace_dir"]) if isinstance(entry.get("workspace_dir"), str) else None
             protocol = ctx.state.root / "runs" / f"{agent_run_id}.protocol"
-            if not _workspace.cleanup_workspace_scratch_dir(protocol, cwd=ws_dir):
+            if not cleanup_workspace_scratch_dir(protocol, cwd=ws_dir):
                 msg = f"{outcome.summary}; workspace scratch HOME cleanup is unconfirmed"
                 return replace(outcome, needs_reconciliation=True, summary=msg, error=msg)
         return outcome
@@ -383,7 +364,7 @@ def _require_workspace_capture(
             f"Original workspace attempt {agent_run_id} lacks verified host capture: {error}"
         )
     acc = receipt.get("acceptance_check")
-    if (isinstance(acc, dict) and acc.get("needs_reconciliation")) or _workspace.has_pending_acceptance_artifacts(ctx.run_dir):
+    if (isinstance(acc, dict) and acc.get("needs_reconciliation")) or ws_recovery.has_pending_acceptance_artifacts(ctx.run_dir):
         return _needs_capture_reconcile_outcome(
             f"Original workspace attempt {agent_run_id} has unconfirmed acceptance_command cleanup; reconciliation required"
         )
@@ -395,7 +376,7 @@ def _recover_writer(ctx, run, entry, leaf, outcome):
     if outcome.status not in ("failed", "timed_out", "running") or _store.read_stop_reason(ctx.run_dir, run):
         return outcome
     aid = entry["agent_run_id"]
-    ok, detail = _workspace.reconcile_stopped_writer(ctx.state, run, entry)
+    ok, detail = ws_recovery.reconcile_stopped_writer(ctx.state, run, entry)
     if not ok:
         return _needs_capture_reconcile_outcome(detail)
     try:
@@ -408,13 +389,13 @@ def _recover_writer(ctx, run, entry, leaf, outcome):
             receipt, artifact = _load_or_match_capture(ctx, leaf, entry)
         else:
             grant = entry.get("timeout_grant") or {}
-            remaining = min(90.0, _dispatch.remaining_wall_seconds(run, ctx),
+            remaining = min(90.0, _tickets.remaining_wall_seconds(run, ctx),
                             entry["window_deadline"] - measure_tick(ctx.clock),
                             grant.get("deadline_epoch", float("inf")) - current_epoch(ctx.clock))
             if remaining <= 0:
                 return outcome
-            with _workspace.workspace_lock(workspace):
-                receipt, artifact = _workspace.capture_round_evidence(ctx.run_dir, workspace, _workspace.CaptureRequest(
+            with ws_identity.workspace_lock(workspace):
+                receipt, artifact = ws_capture.capture_round_evidence(ctx.run_dir, workspace, ws_identity.CaptureRequest(
                     instance=leaf["path"], agent_run_id=aid, round_num=entry["round"],
                     baseline_head=entry["workspace_baseline_head"], round_start_head=entry["round_start_head"],
                     evidence_drop_dir=Path(entry["round_evidence_dir"]), expected_identity=entry["workspace_identity"],
@@ -423,9 +404,9 @@ def _recover_writer(ctx, run, entry, leaf, outcome):
                     stop_requested=lambda: _store.stop_flag_present(ctx.run_dir),
                 ))
         return replace(outcome, workspace_receipt=receipt, workspace_artifact=artifact)
-    except _workspace.NoSurvivingWork:
+    except ws_identity.NoSurvivingWork:
         return outcome
-    except (KeyError, OSError, ValueError, _workspace.CaptureStoppedError, _workspace.CaptureTimeoutError) as error:
+    except (KeyError, OSError, ValueError, ws_identity.CaptureStoppedError, ws_identity.CaptureTimeoutError) as error:
         return _needs_capture_reconcile_outcome(f"Interrupted workspace capture unavailable: {error}")
 
 
@@ -448,9 +429,9 @@ def _inspect_reconcile_entry(
             response_excerpt=None,
             needs_reconciliation=True,
         )
-    outcome = _dispatch.inspect_verified_leaf_outcome(
+    outcome = _outcomes.inspect_verified_leaf_outcome(
         ctx.state,
-        _dispatch.LeafVerificationTarget(
+        _outcomes.LeafVerificationTarget(
             project_id=run["project"],
             agent_run_id=agent_run_id,
             expected_input_digest=input_digest,
@@ -458,7 +439,7 @@ def _inspect_reconcile_entry(
             policy=_verification_policy_for_entry(run, leaf, entry),
         ),
     )
-    if _workspace.workspace_authorized(run["config"], leaf) and not entry.get("used_custom_runner"):
+    if ws_identity.workspace_authorized(run["config"], leaf) and not entry.get("used_custom_runner"):
         outcome = _recover_writer(ctx, run, entry, leaf, outcome)
     outcome = _require_workspace_capture(ctx, run, leaf, entry, outcome)
     if (
@@ -482,10 +463,10 @@ def _inspect_reconcile_entry(
 def _is_retryable_recovered_failure(run: dict[str, Any], leaf: dict[str, Any], outcome: LeafOutcome) -> bool:
     if outcome.needs_reconciliation or not is_leaf_retry_eligible(run, leaf):
         return False
-    if _workspace.workspace_authorized(run["config"], leaf):
+    if ws_identity.workspace_authorized(run["config"], leaf):
         return outcome.status in ("failed", "timed_out")
     return outcome.status == "failed" and (
-        outcome.failure_kind in _agent_receipts.HOST_VALIDATION_FAILURE_KINDS or _dispatch.transport_drop(outcome.summary)
+        outcome.failure_kind in _agent_receipts.HOST_VALIDATION_FAILURE_KINDS or _outcomes.transport_drop(outcome.summary)
         or outcome.failure_diagnostic == {"transport_drop": True}
     )
 
@@ -533,7 +514,7 @@ def _commit_recovered_failed_leaf(
 
 def _merge_advisory_blockers(ctx: ExecContext, run: dict[str, Any], leaf: dict[str, Any]) -> None:
     nstate = run["node_states"][leaf["path"]]
-    extracted = _dispatch.extract_advisory_blockers_for_leaf(ctx.state, run, leaf, nstate)
+    extracted = _feedback.extract_advisory_blockers_for_leaf(ctx.state, run, leaf, nstate)
     if not extracted:
         return
     existing = run.setdefault("advisory_blocker_handoffs", [])
@@ -599,7 +580,7 @@ def _commit_promoted_leaf(
 
 def _retry_transport_failures(ctx, run, failed, changes) -> bool:
     """One automatic read-only retry per round, retaining both original deadline clocks."""
-    if "owner_clock" in run or _dispatch.remaining_wall_seconds(run, ctx) <= 0:
+    if "owner_clock" in run or _tickets.remaining_wall_seconds(run, ctx) <= 0:
         return False
     for leaf in failed:
         node = run["node_states"][leaf["path"]]
@@ -607,7 +588,7 @@ def _retry_transport_failures(ctx, run, failed, changes) -> bool:
         if not (
             leaf["readonly_safe"] and "capability" not in leaf and node["status"] == "failed"
             and not node.get("failure_kind") and not node.get("timeout_reason")
-            and (_dispatch.transport_drop(node.get("summary") or "") or node.get("failure_diagnostic") == {"transport_drop": True})
+            and (_outcomes.transport_drop(node.get("summary") or "") or node.get("failure_diagnostic") == {"transport_drop": True})
             and node.get("transport_retry_round") != run["round"]
             and grant.get("deadline", 0) > measure_tick(ctx.clock)
             and grant.get("deadline_epoch", 0) > current_epoch(ctx.clock)
@@ -618,7 +599,7 @@ def _retry_transport_failures(ctx, run, failed, changes) -> bool:
         changes.append(("transport_retry", {
             "node": leaf["path"], "round": run["round"], "agent_run_id": node["last_run_id"],
         }))
-        _store.reset_node_outcome(node)
+        _admission.reset_node_outcome(node)
         node["transport_retry_round"] = run["round"]
     return bool(failed)
 
@@ -636,7 +617,7 @@ def _settle_terminal_leaves(ctx, run, changes, outcomes=None) -> bool:
             changes.extend(_settle_failure(ctx, run, leaf, (node.get("timeout_reason"), node.get("failure_kind")), "after"))
             return False
     if pending := _pending_after(run):
-        changes.extend(_checkpoints.pause_at_leaf(ctx, run, pending, kind="node_checkpoint", phase="after"))
+        changes.extend(_pauses.pause_at_leaf(ctx, run, pending, kind="node_checkpoint", phase="after"))
         return False
     return True
 
@@ -659,7 +640,7 @@ def _settle_failure(
         run.update(status="failed", finished_at=now())
         return []
     run["finished_at"] = None
-    return _checkpoints.pause_at_leaf(ctx, run, leaf, kind=kind, phase=phase)
+    return _pauses.pause_at_leaf(ctx, run, leaf, kind=kind, phase=phase)
 
 
 def refresh_tool_attempts(state, run, *, cancel=False):
@@ -676,13 +657,13 @@ def refresh_workspace_attempts(state: State, run: dict[str, Any], *, cancel: boo
         return {}
     cfg = run.get("config") or {}
     writers = {
-        leaf["path"]: leaf for leaf in (run.get("leaves") or ()) if _workspace.workspace_authorized(cfg, leaf)
+        leaf["path"]: leaf for leaf in (run.get("leaves") or ()) if ws_identity.workspace_authorized(cfg, leaf)
     }
     observed: dict[str, LeafOutcome] = {}
     for entry in _store.active_in_flight_list(run):
         if entry.get("node") not in writers:
             continue
-        ok, detail = _workspace.reconcile_stopped_writer(state, run, entry)
+        ok, detail = ws_recovery.reconcile_stopped_writer(state, run, entry)
         observed[str(entry["agent_run_id"])] = LeafOutcome(
             status="cancelled" if ok else "lost_parent",
             summary=detail,
@@ -695,7 +676,7 @@ def refresh_workspace_attempts(state: State, run: dict[str, Any], *, cancel: boo
     run_id = str(run.get("run_id") or "")
     if run_id:
         run_dir = state.root / "autopilot" / "runs" / run_id
-        acc_ok, acc_detail = _workspace.reconcile_run_acceptance_artifacts(run_dir)
+        acc_ok, acc_detail = ws_recovery.reconcile_run_acceptance_artifacts(run_dir)
         if not acc_ok:
             observed["__acceptance_cleanup__"] = LeafOutcome(
                 status="lost_parent",
@@ -718,7 +699,7 @@ def _charge_window(run, elapsed=0.0):
 def _apply_reconciled_outcome(ctx, run, leaf, outcome) -> float | None:
     if outcome.status in ("unsent", "confirmed_absent") and "owner_clock" not in run:
         node = run["node_states"][leaf["path"]]
-        _store.reset_node_outcome(node)
+        _admission.reset_node_outcome(node)
         node.pop("tool_attempt", None)
         if outcome.status == "confirmed_absent":
             node["before_approved_round"] = 0
@@ -752,7 +733,7 @@ def reconcile_in_flight_locked(ctx: ExecContext, run: dict[str, Any], observed=N
         outcome = (observed or {}).get(entry["agent_run_id"]) or _inspect_reconcile_entry(ctx, run, entry, leaf)
         if outcome.status == "abandoned":
             run["reconciliation"] = None
-            _checkpoints.finalize_stopped(ctx.run_dir, run, outcome.summary, on_event=ctx.on_event)
+            _progression.finalize_stopped(ctx.run_dir, run, outcome.summary, on_event=ctx.on_event)
             return False
         if outcome.needs_reconciliation:
             remaining_entries.append(entry)
@@ -763,7 +744,7 @@ def reconcile_in_flight_locked(ctx: ExecContext, run: dict[str, Any], observed=N
         _charge_window(run, max(promoted_durations, default=0.0))
     _store.set_in_flight_leaves(run, remaining_entries)
     if first_unreconciled is not None:
-        _checkpoints.record_reconciliation(ctx, run, first_unreconciled[0], first_unreconciled[1].summary, first_unreconciled[1].status)
+        _settlement.record_reconciliation(ctx, run, first_unreconciled[0], first_unreconciled[1].summary, first_unreconciled[1].status)
         return False
     return _finish_settled_locked(ctx, run, _store.read_stop_reason(ctx.run_dir, run))
 
@@ -832,7 +813,7 @@ def _reset_aborted_siblings_for_reconciliation(
     for ticket in tickets:
         outcome = outcomes[ticket.leaf["path"]]
         if outcome.status == "cancelled" and not outcome.needs_reconciliation and "capability" not in ticket.leaf:
-            _store.reset_node_outcome(run["node_states"][ticket.leaf["path"]])
+            _admission.reset_node_outcome(run["node_states"][ticket.leaf["path"]])
 
 
 @dataclass(frozen=True)
@@ -895,7 +876,7 @@ def _record_pre_dispatch_failure_locked(
     leaf = rejection.leaf
     err = rejection.error[:MAX_SUMMARY_CHARS]
     if rejection.status == "needs_reconciliation":
-        return _checkpoints.record_reconciliation(ctx, run, leaf["path"], err)
+        return _settlement.record_reconciliation(ctx, run, leaf["path"], err)
     nstate = run["node_states"][leaf["path"]]
     nstate["status"] = "failed"
     nstate["summary"] = err
@@ -933,7 +914,7 @@ def _finish_settled_locked(ctx, run, stop_reason, window=None, *, unresolved=Fal
     """Live and recovered windows follow the same STOP, failure and checkpoint order."""
     run["reconciliation"] = None
     if stop_reason is not None:
-        _checkpoints.finalize_stopped(ctx.run_dir, run, stop_reason, on_event=ctx.on_event)
+        _progression.finalize_stopped(ctx.run_dir, run, stop_reason, on_event=ctx.on_event)
         return False
     _store.set_in_flight_leaves(run, [])
     if _expire_run_if_due_locked(ctx, run):
@@ -964,7 +945,7 @@ def _finalize_window_locked(
     if first_reconcile is not None:
         if stop_reason is None:
             _reset_aborted_siblings_for_reconciliation(run, window.tickets, window.outcomes)
-        _checkpoints.record_reconciliation(ctx, run, first_reconcile[0].leaf["path"], first_reconcile[1].summary, first_reconcile[1].status)
+        _settlement.record_reconciliation(ctx, run, first_reconcile[0].leaf["path"], first_reconcile[1].summary, first_reconcile[1].status)
         return False
     return _finish_settled_locked(ctx, run, stop_reason, window, unresolved=unresolved)
 
@@ -976,7 +957,7 @@ def _pending_after(run):
 
 
 def _needs_workspace_handoff(config, leaf):
-    return "capability" not in leaf and not leaf["readonly_safe"] and not _workspace.workspace_authorized(config, leaf)
+    return "capability" not in leaf and not leaf["readonly_safe"] and not ws_identity.workspace_authorized(config, leaf)
 
 
 def _before_gate(run, leaf, originals):
@@ -1003,14 +984,14 @@ def _gated_batch(ctx, run, ready, *, publish_gate, active_paths=()):
     batch = []
     originals = {leaf["path"]: leaf for leaf in run["leaves"]}
     def exclusive(leaf):
-        return tool_nodes.detached(run, leaf["path"]) or _workspace.workspace_authorized(run["config"], leaf)
+        return tool_nodes.detached(run, leaf["path"]) or ws_identity.workspace_authorized(run["config"], leaf)
     if any(path in originals and exclusive(originals[path]) for path in active_paths):
         return []
     for leaf, _ in ready:
         target, gate = _before_gate(run, leaf, originals)
         if gate:
             if not batch and publish_gate:
-                changes = _checkpoints.pause_at_leaf(ctx, run, target, kind=gate, phase="before")
+                changes = _pauses.pause_at_leaf(ctx, run, target, kind=gate, phase="before")
                 _store.save_run_state(ctx.run_dir, run, changes=changes, on_event=ctx.on_event)
             break
         alone = exclusive(leaf)
@@ -1063,7 +1044,7 @@ def _advance_round_boundary(ctx, run, *, preverified_captures=None):
     while run["status"] == "running":
         cursor = _checkpoints.sync_cursor(run)
         if cursor >= len(run["leaves"]):
-            run = _checkpoints.finish_round_or_loop(ctx, run, preverified_captures=preverified_captures)
+            run = _settlement.finish_round_or_loop(ctx, run, preverified_captures=preverified_captures)
             preverified_captures = None
             continue
         changes = []
@@ -1124,15 +1105,15 @@ def _reconcile_entry_state_key(
         return None
     runs_dir = ctx.state.root / "runs"
     native_paths = agent_runs.attempt_artifact_paths(ctx.state, agent_run_id)
-    run_tree = _checkpoints._tree_generations(runs_dir / agent_run_id)
-    input_gens = _checkpoints._prepared_input_generations(runs_dir, agent_run_id, entry.get("input_dir"))
-    protocol_tree = _checkpoints._tree_generations(runs_dir / f"{agent_run_id}.protocol")
+    run_tree = _preverify._tree_generations(runs_dir / agent_run_id)
+    input_gens = _preverify._prepared_input_generations(runs_dir, agent_run_id, entry.get("input_dir"))
+    protocol_tree = _preverify._tree_generations(runs_dir / f"{agent_run_id}.protocol")
     if run_tree is None or input_gens is None or protocol_tree is None:
         return None
     ws_part: dict[str, Any] | None = None
-    if _workspace.workspace_authorized(run["config"], leaf):
-        capture_key = _entry_capture_key(ctx.run_dir, entry)
-        repo_gens = _checkpoints._tree_generations(ctx.run_dir / "artifacts" / "workspace-repo")
+    if ws_identity.workspace_authorized(run["config"], leaf):
+        capture_key = _preverify.entry_capture_key(ctx.run_dir, entry)
+        repo_gens = _preverify._tree_generations(ctx.run_dir / "artifacts" / "workspace-repo")
         if capture_key is None or repo_gens is None:
             return None
         ws_part = {
@@ -1147,7 +1128,7 @@ def _reconcile_entry_state_key(
         "stop_reason": _store.read_stop_reason(ctx.run_dir, run),
         "native_exists": agent_sources.run_id_exists(ctx.state, agent_run_id),
         "native_row": _native_row_snapshot(ctx.state, run["project"], agent_run_id),
-        "native_artifacts": {p.name: _checkpoints._file_generation(p) for p in native_paths},
+        "native_artifacts": {p.name: _preverify._file_generation(p) for p in native_paths},
         "native_run_tree": run_tree,
         "native_input_gens": input_gens,
         "native_protocol_tree": protocol_tree,
@@ -1260,13 +1241,13 @@ def _open_round(ctx: ExecContext, run_id: str, observed=None) -> dict[str, Any]:
                 pre_reconciled = None
                 stop_reason = _store.read_stop_reason(ctx.run_dir, run)
                 if stop_reason is not None and run["status"] not in TERMINAL_STATUSES:
-                    return _checkpoints.finalize_stopped(ctx.run_dir, run, stop_reason, on_event=ctx.on_event)
+                    return _progression.finalize_stopped(ctx.run_dir, run, stop_reason, on_event=ctx.on_event)
                 if preverified is None and _needs_unlocked_capture_preverify(run):
                     snapshot = (dict(run), list(run["leaves"]))
                 else:
                     try:
                         return _advance_round_boundary(ctx, run, preverified_captures=preverified)
-                    except _checkpoints.PreverifyStaleError:
+                    except _preverify.PreverifyStaleError:
                         snapshot = (dict(run), list(run["leaves"]))
         if reconcile_snapshot is not None:
             pre_reconciled = _preverify_reconcile_entries_unlocked(ctx, reconcile_snapshot, observed)
@@ -1274,7 +1255,7 @@ def _open_round(ctx: ExecContext, run_id: str, observed=None) -> dict[str, Any]:
         if snapshot is None:
             raise RuntimeError("Round evidence verification snapshot is required")
         # Verify immutable sealed workspace captures & materialized repo views OUTSIDE the coordinator lock.
-        preverified = _checkpoints.preverify_round_workspace_evidence(ctx, snapshot[0], snapshot[1])
+        preverified = _preverify.preverify_round_workspace_evidence(ctx, snapshot[0], snapshot[1])
     raise AutopilotConflictError(f"Autopilot run {run_id} state changed repeatedly while opening round")
 
 
@@ -1320,7 +1301,7 @@ class _RoundWindow:
             stack.close()
 
     def _probe_workspace_leaf_unlocked(
-        self, ws_dir: Path, ws_identity: Any,
+        self, ws_dir: Path, expected_identity: Any,
     ) -> tuple[ExitStack | None, int | None, tuple[dict[str, Any], str | None] | None, Exception | None, Exception | None, bool]:
         """Acquire workspace lock and run git identity/HEAD checks OUTSIDE the coordinator lock for an eligible workspace leaf."""
         if self._preheld_ws is not None:
@@ -1330,20 +1311,20 @@ class _RoundWindow:
         else:
             ws_stack = ExitStack()
             try:
-                lock_fd = ws_stack.enter_context(_workspace.workspace_lock(ws_dir))
+                lock_fd = ws_stack.enter_context(ws_identity.workspace_lock(ws_dir))
             except (BlockingIOError, OSError, ValueError) as error:
                 ws_stack.close()
                 return None, None, None, error, None, False
         try:
-            skip = _workspace.should_skip_candidate_git_for_acceptance(ws_dir, self._opening_config.get("acceptance_command"))
+            skip = ws_sandbox.should_skip_candidate_git_for_acceptance(ws_dir, self._opening_config.get("acceptance_command"))
             if self._trial:
                 if skip or not self._expected_head:
                     raise ValueError("Cannot verify the admitted optimization workspace")
-                ws_ident = _workspace.verify_trial_workspace(ws_dir, self._opening_context, self._expected_head)
+                ws_ident = ws_rollback.verify_trial_workspace(ws_dir, self._opening_context, self._expected_head)
                 curr_head = self._expected_head
             else:
-                ws_ident = _workspace.verify_workspace_identity(ws_dir, ws_identity, check_git_root=not skip)
-                curr_head = None if skip else _workspace.git_head(ws_dir)
+                ws_ident = ws_identity.verify_workspace_identity(ws_dir, expected_identity, check_git_root=not skip)
+                curr_head = None if skip else ws_identity.git_head(ws_dir)
         except (OSError, ValueError) as error:
             ws_stack.close()
             return None, None, None, None, error, False
@@ -1355,14 +1336,14 @@ class _RoundWindow:
         if (
             outcome.status != "succeeded"
             or outcome.needs_reconciliation
-            or not _workspace.workspace_authorized(self._opening_config, leaf)
+            or not ws_identity.workspace_authorized(self._opening_config, leaf)
         ):
             return None
         _, snap = _store.load_run_state(self.ctx.state, self.run_id)
         entry = next((item for item in _store.active_in_flight_list(snap) if item.get("node") == leaf["path"]), None)
         if entry is None:
             return None
-        return _preverify_entry_workspace_capture_unlocked(self.ctx.run_dir, leaf, entry)
+        return _preverify.verify_entry_capture(self.ctx.run_dir, leaf, entry)
 
     @_records.retry_stale_epoch
     def _commit(self, ctx, ticket, outcome, elapsed):
@@ -1399,7 +1380,7 @@ class _RoundWindow:
                                 control=kernel.RoundControl("failed", committed.summary, ticket.path),
                             )
                     break
-                except _checkpoints.PreverifyStaleError:
+                except _preverify.PreverifyStaleError:
                     if attempt_idx == 2:
                         msg = f"Workspace capture changed repeatedly during settlement for {ticket.path}"
                         stale = _needs_capture_reconcile_outcome(msg)
@@ -1517,7 +1498,7 @@ class _RoundWindow:
             run, batch, early = self._select_batch_locked(ready)
             if early is not None:
                 return early
-            ws_leaf = next((leaf for leaf in batch if _workspace.workspace_authorized(run["config"], leaf)), None)
+            ws_leaf = next((leaf for leaf in batch if ws_identity.workspace_authorized(run["config"], leaf)), None)
             if ws_leaf is None:
                 return self._book_batch_reservation(run, batch)
             ws_probe_target = (
@@ -1534,7 +1515,7 @@ class _RoundWindow:
                 run, batch, early = self._select_batch_locked(ready)
                 if early is not None:
                     return early
-                ws_leaf = next((leaf for leaf in batch if _workspace.workspace_authorized(run["config"], leaf)), None)
+                ws_leaf = next((leaf for leaf in batch if ws_identity.workspace_authorized(run["config"], leaf)), None)
                 active_ws_stack, active_ws_fd, active_ws_snapshot, consumed_stack, rejection = (
                     self._claim_probed_workspace(ws_leaf, probed)
                 )
@@ -1550,7 +1531,7 @@ class _RoundWindow:
         return max(0.0, measure_tick(self.ctx.clock) - self.started) if self.started is not None else 0.0
 
     def dispatch(self, ticket, stop_requested):
-        return _dispatch.execute_dispatch_unlocked(self.ctx, ticket.payload, stop_requested=stop_requested)
+        return _invocation.execute_dispatch_unlocked(self.ctx, ticket.payload, stop_requested=stop_requested)
 
     def control(self):
         if _store.stop_flag_present(self.ctx.run_dir):
@@ -1592,26 +1573,26 @@ def is_leaf_retry_eligible(run: dict[str, Any], leaf: dict[str, Any]) -> bool:
     cfg = run.get("config")
     return "capability" not in leaf and (
         bool(leaf.get("readonly_safe", False))
-        or (isinstance(cfg, dict) and _workspace.workspace_authorized(cfg, leaf))
+        or (isinstance(cfg, dict) and ws_identity.workspace_authorized(cfg, leaf))
     )
 
 
 def _verify_retryable_workspace_access_unlocked(
     run: dict[str, Any], retryable: list[dict[str, Any]],
 ) -> tuple[ExitStack, int | None, tuple[dict[str, Any], str | None]] | None:
-    if not any(_workspace.workspace_authorized(run["config"], leaf) for leaf in retryable):
+    if not any(ws_identity.workspace_authorized(run["config"], leaf) for leaf in retryable):
         return None
     ws_dir = Path(run["config"]["workspace_dir"])
     expected_ident = (run.get("initial_context") or {}).get("workspace_identity")
     ws_stack = ExitStack()
     try:
-        lock_fd = ws_stack.enter_context(_workspace.workspace_lock(ws_dir))
-        if _workspace.should_skip_candidate_git_for_acceptance(ws_dir, run["config"].get("acceptance_command")):
-            ws_ident = _workspace.verify_workspace_identity(ws_dir, expected_ident, check_git_root=False)
+        lock_fd = ws_stack.enter_context(ws_identity.workspace_lock(ws_dir))
+        if ws_sandbox.should_skip_candidate_git_for_acceptance(ws_dir, run["config"].get("acceptance_command")):
+            ws_ident = ws_identity.verify_workspace_identity(ws_dir, expected_ident, check_git_root=False)
             curr_head = None
         else:
-            ws_ident = _workspace.verify_workspace_identity(ws_dir, expected_ident, check_git_root=True)
-            curr_head = _workspace.git_head(ws_dir)
+            ws_ident = ws_identity.verify_workspace_identity(ws_dir, expected_ident, check_git_root=True)
+            curr_head = ws_identity.git_head(ws_dir)
     except BaseException:
         ws_stack.close()
         raise
@@ -1640,12 +1621,13 @@ def _validate_retryable_run_fast_locked(
 
 def _verify_retry_manifest_unlocked(ctx: ExecContext, run: dict[str, Any]) -> None:
     """Verify frozen manifest, review bindings, dependencies, and timeout policies OUTSIDE the coordinator lock."""
-    bound_leaves = _store.bind_frozen_review_requirements(ctx.run_dir, run, complete=True)
     manifest = workflow_definitions.inspect_manifest(ctx.run_dir / "manifest", material=True, include_inventory=True)
-    _verify_frozen_leaf_dependencies(manifest, run, complete=True)
+    bound_leaves = _admission.bind_frozen_review_requirements(ctx.run_dir, run, complete=True, checked=manifest)
+    _verify_frozen_leaf_dependencies(manifest, run, complete=False)
+    record = _tickets._read_frozen_timeout_record(run, ctx.run_dir)
     for leaf in bound_leaves:
         if run["node_states"][leaf["path"]]["status"] != "completed":
-            _dispatch._frozen_timeout_policy(run, leaf["path"], run_dir=ctx.run_dir, manifest=manifest)
+            _tickets._frozen_timeout_policy(run, leaf["path"], manifest=manifest, timeout_record=record)
 
 
 def _retry_attempt_binding(run: dict[str, Any], node: dict[str, Any]) -> tuple[Any, Any, Any, Any, bool]:
@@ -1835,11 +1817,11 @@ def _verify_retry_target(ctx: ExecContext, run: dict, path: str) -> None:
         raise ValueError(f"Cannot retry {path}: attempt {attempt} does not match the latest durable failure")
     _verify_retry_native_record(ctx, run, path, attempt, digest)
     if node.get("workspace_receipt"):
-        capture = _workspace.load_verified_round_capture(
+        capture = ws_seal.load_verified_round_capture(
             ctx.run_dir, instance=path, agent_run_id=attempt, expected_round=run["round"],
             expected_workspace_dir=run["config"]["workspace_dir"], expected_start_head=node["last_round_start_head"],
         )
-        _workspace.verify_saved_workspace_capture_matches(path, node["workspace_receipt"], node["workspace_artifact"], *capture)
+        ws_seal.verify_saved_workspace_capture_matches(path, node["workspace_receipt"], node["workspace_artifact"], *capture)
     record = agent_sources.find_run(ctx.state, run["project"], attempt) or {}
     if ("host_validation" in record or any(item.get("failure_kind") in _agent_receipts.HOST_VALIDATION_FAILURE_KINDS
                                            for item in (node, record, last_failed))):
@@ -1871,26 +1853,20 @@ def is_run_retry_eligible_readonly(state: State, run_dir: Path, run: dict[str, A
     """Shared read-only batch retry eligibility predicate matching retry_failed_run."""
     ctx = ExecContext(state, run_dir)
     try:
-        _store.external_context(run_dir, run.get("initial_context") or {}, verify=True)
+        _grants.external_context(run_dir, run.get("initial_context") or {}, verify=True)
         retryable, completed = _validate_retryable_run_fast_locked(ctx, run)
         _verify_retry_manifest_unlocked(ctx, run)
         _verify_retry_batch_inputs(ctx, run, retryable, completed)
-        if any(_workspace.workspace_authorized(run["config"], leaf) for leaf in retryable):
+        if any(ws_identity.workspace_authorized(run["config"], leaf) for leaf in retryable):
             ws_dir = Path(run["config"]["workspace_dir"])
             expected_ident = (run.get("initial_context") or {}).get("workspace_identity")
-            check_git = not _workspace.should_skip_candidate_git_for_acceptance(
+            check_git = not ws_sandbox.should_skip_candidate_git_for_acceptance(
                 ws_dir, run["config"].get("acceptance_command"),
             )
-            _workspace.verify_workspace_identity(ws_dir, expected_ident, check_git_root=check_git)
+            ws_identity.verify_workspace_identity(ws_dir, expected_ident, check_git_root=check_git)
     except (OSError, ValueError, KeyError):
         return False
     return True
-
-
-def _verify_completed_workspace_leaf(ctx: ExecContext, run: dict[str, Any], leaf: dict[str, Any]) -> None:
-    if not _workspace.workspace_authorized(run["config"], leaf):
-        return
-    _store.verify_completed_workspace_leaf(ctx.run_dir, run, leaf)
 
 
 def _build_workspace_retry_state(
@@ -1898,15 +1874,15 @@ def _build_workspace_retry_state(
     leaf: dict[str, Any],
     node: dict[str, Any],
     *,
-    curr_head: Any = _workspace._UNSET,
+    curr_head: Any = ws_identity._UNSET,
 ) -> dict[str, Any] | None:
-    if not _workspace.workspace_authorized(run["config"], leaf):
+    if not ws_identity.workspace_authorized(run["config"], leaf):
         return None
     prev_run_id, prev_digest, prev_input_dir, prev_start_head, has_start_head = _retry_attempt_binding(run, node)
     baseline_head = (run.get("initial_context") or {}).get("workspace_baseline_head")
     ref_head = prev_start_head if has_start_head else baseline_head
-    if curr_head is _workspace._UNSET:
-        curr_head = _workspace.git_head(Path(run["config"]["workspace_dir"]))
+    if curr_head is ws_identity._UNSET:
+        curr_head = ws_identity.git_head(Path(run["config"]["workspace_dir"]))
     reason = str(node.get("timeout_reason") or node.get("summary") or "failed").strip()[:200]
     retry_origin: dict[str, Any] = {
         "round": run["round"],
@@ -1934,7 +1910,7 @@ def _verify_preheld_workspace_locked(
     retryable: list[dict[str, Any]],
     preheld_ws: tuple[ExitStack, int | None, tuple[dict[str, Any], str | None]] | None,
 ) -> tuple[tuple[ExitStack, int | None, tuple[dict[str, Any], str | None]] | None, str | None]:
-    if not any(_workspace.workspace_authorized(run["config"], leaf) for leaf in retryable):
+    if not any(ws_identity.workspace_authorized(run["config"], leaf) for leaf in retryable):
         if preheld_ws is not None:
             preheld_ws[0].close()
         return None, None
@@ -1943,8 +1919,8 @@ def _verify_preheld_workspace_locked(
     ws_dir = Path(run["config"]["workspace_dir"])
     expected_ident = (run.get("initial_context") or {}).get("workspace_identity")
     ws_ident, curr_head = preheld_ws[2]
-    _workspace.verify_workspace_identity(ws_dir, expected_ident, check_git_root=False)
-    _workspace.verify_workspace_identity(ws_dir, ws_ident, check_git_root=False)
+    ws_identity.verify_workspace_identity(ws_dir, expected_ident, check_git_root=False)
+    ws_identity.verify_workspace_identity(ws_dir, ws_ident, check_git_root=False)
     return preheld_ws, curr_head
 
 
@@ -1957,22 +1933,22 @@ def _retry_target_evidence_key(
     entry: dict[str, Any] = {"node": node}
     if isinstance(attempt, str) and attempt:
         runs_dir = ctx.state.root / "runs"
-        input_gens = _checkpoints._prepared_input_generations(runs_dir, attempt, input_dir)
+        input_gens = _preverify._prepared_input_generations(runs_dir, attempt, input_dir)
         if input_gens is None:
             return None
-        run_tree = _checkpoints._tree_generations(runs_dir / attempt, max_entries=1024)
+        run_tree = _preverify._tree_generations(runs_dir / attempt, max_entries=1024)
         if run_tree is None:
             return None
         fallback_inputs: Any = None
         if input_dir is None:
-            fallback_inputs = _checkpoints._tree_generations(ctx.run_dir / "inputs", max_entries=1024)
+            fallback_inputs = _preverify._tree_generations(ctx.run_dir / "inputs", max_entries=1024)
             if fallback_inputs is None:
                 return None
         native_paths = agent_runs.attempt_artifact_paths(ctx.state, attempt)
         entry.update({
             "native_exists": agent_sources.run_id_exists(ctx.state, attempt),
             "native_row": _native_row_snapshot(ctx.state, run["project"], attempt),
-            "native_artifacts": {p.name: _checkpoints._file_generation(p) for p in native_paths},
+            "native_artifacts": {p.name: _preverify._file_generation(p) for p in native_paths},
             "native_run_tree": run_tree,
             "input_gens": input_gens,
             "fallback_inputs": fallback_inputs,
@@ -1983,7 +1959,7 @@ def _retry_target_evidence_key(
 def _retry_preverify_key(
     ctx: ExecContext, run: dict[str, Any], retryable: list[dict[str, Any]], completed: list[dict[str, Any]],
 ) -> str | None:
-    manifest_gens = _checkpoints._tree_generations(ctx.run_dir / "manifest", max_entries=4096)
+    manifest_gens = _preverify._tree_generations(ctx.run_dir / "manifest", max_entries=4096)
     if manifest_gens is None:
         return None
     retry_keys: dict[str, Any] = {}
@@ -1994,14 +1970,14 @@ def _retry_preverify_key(
         retry_keys[leaf["path"]] = tkey
     completed_receipts: dict[str, str] = {}
     for leaf in completed:
-        lkey = _checkpoints._leaf_receipt_state_key(ctx, run, leaf)
+        lkey = _preverify._leaf_receipt_state_key(ctx, run, leaf)
         if lkey is None:
             return None
         completed_receipts[leaf["path"]] = lkey
     completed_ws: dict[str, str] = {}
     for leaf in completed:
-        if _workspace.workspace_authorized(run["config"], leaf):
-            wkey = _checkpoints._workspace_capture_state_key(ctx.run_dir, run, leaf)
+        if ws_identity.workspace_authorized(run["config"], leaf):
+            wkey = _preverify._workspace_capture_state_key(ctx.run_dir, run, leaf)
             if wkey is None:
                 return None
             completed_ws[leaf["path"]] = wkey
@@ -2024,7 +2000,8 @@ def _verify_retry_batch_inputs(
     for leaf in completed:
         if _store.live_runner_outcome(ctx, run, leaf["path"]) is None:
             _receipts.verify_leaf(ctx.state, run, leaf)
-        _verify_completed_workspace_leaf(ctx, run, leaf)
+        if ws_identity.workspace_authorized(run["config"], leaf):
+            _completion.verify_completed_workspace_leaf(ctx.run_dir, run, leaf)
 
 
 def _apply_retry_reset_locked(
@@ -2037,7 +2014,7 @@ def _apply_retry_reset_locked(
     for leaf in retryable:
         node = run["node_states"][leaf["path"]]
         retry_state = _build_workspace_retry_state(run, leaf, node, curr_head=curr_head)
-        _store.reset_node_outcome(node)
+        _admission.reset_node_outcome(node)
         node.pop("timeout_grant", None)
         if retry_state is not None:
             node.update(retry_state)
@@ -2065,7 +2042,7 @@ def _pause_changed_retry_workspace(ctx: ExecContext, before: dict, error: Except
         _, run = _store.load_run_state(ctx.state, before["run_id"])
         if run["fencing_epoch"] != before["fencing_epoch"]:
             raise AutopilotConflictError("Run changed during workspace retry verification") from error
-        _checkpoints.record_reconciliation(ctx, run, slots.writer, str(error))
+        _settlement.record_reconciliation(ctx, run, slots.writer, str(error))
 
 
 def _verify_retry_or_reconcile(ctx, before, retryable, completed) -> bool:
@@ -2076,7 +2053,7 @@ def _verify_retry_or_reconcile(ctx, before, retryable, completed) -> bool:
             _, latest = _store.load_run_state(ctx.state, before["run_id"])
             if latest["fencing_epoch"] != before["fencing_epoch"]:
                 raise AutopilotConflictError("Run changed during retry verification") from error
-            _checkpoints.record_reconciliation(ctx, latest, error.leaf_path, str(error))
+            _settlement.record_reconciliation(ctx, latest, error.leaf_path, str(error))
         return False
     return True
 

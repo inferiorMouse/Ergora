@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+[Autopilot dispatch and workspace evidence](delivery/graph-execution.md#dispatch-and-workspace-evidence) now share one bounded Git runner and verify handoffs from the frozen run and original attempts. Linux source verification passed 4,357 tests with 21 skips.
+
 [Concurrent recovery](delivery/graph-execution.md#concurrent-recovery) now preserves detached Job ownership, STOP and committed leaf outcomes across competing writers. The final eight Linux source suites passed 686 tests with two skips.
 
 [Graph coordination](delivery/graph-execution.md#shared-graph-coordination) now uses the same dependency and recovery rules for standalone execution and Autopilot. Custom optimization and benchmark workflows can name their own leaves. Linux source verification passed 4,347 tests with 21 skips.

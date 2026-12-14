@@ -1,0 +1,469 @@
+"""Launch agent and custom backends, monitor liveness and capture writer outcomes."""
+
+from __future__ import annotations
+
+import math
+import os
+import shutil
+import threading
+import time
+from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
+
+import ergora.agents.runs as agent_runs
+import ergora.definitions.workflows as workflow_definitions
+from ergora.agents import graphs
+from ergora.autopilot import _agent_receipts, _events, _outcomes, _owner_receipts, _store, tool_nodes
+from ergora.autopilot._types import (
+    DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+    MAX_SUMMARY_CHARS,
+    DispatchTicket,
+    ExecContext,
+    LeafOutcome,
+    RunVerificationPolicy,
+    measure_tick,
+)
+from ergora.autopilot.workspace import capture as ws_capture
+from ergora.autopilot.workspace import identity as ws_identity
+from ergora.autopilot.workspace import sandbox as ws_sandbox
+
+
+def _require_owner_dispatch(ctx: ExecContext, run: dict[str, Any]) -> None:
+    if ctx.leaf_runner is not None or ctx.clock is not None:
+        raise ValueError("Owner-backed dispatch requires its native runner and clock")
+    _owner_receipts.require_clock(run.get("owner_clock"))
+
+
+def _start_heartbeat_worker(
+    ctx: ExecContext,
+    ticket: DispatchTicket,
+    started: float,
+    stop_fn: Callable[[], bool],
+) -> tuple[threading.Event, threading.Thread | None]:
+    done = threading.Event()
+    interval = (
+        DEFAULT_HEARTBEAT_INTERVAL_SECONDS
+        if ctx.heartbeat_interval_seconds is None
+        else float(ctx.heartbeat_interval_seconds)
+    )
+    if interval <= 0:
+        return done, None
+
+    def _beat() -> None:
+        while not done.wait(timeout=interval):
+            if stop_fn():
+                return
+            elapsed = round(max(0.0, measure_tick(ctx.clock) - started), 2)
+            _events.append_event(
+                ctx.run_dir,
+                "leaf_heartbeat",
+                {
+                    "node": ticket.leaf["path"],
+                    "short_node": ticket.leaf["short_path"],
+                    "round": ticket.round_num,
+                    "agent_run_id": ticket.agent_run_id,
+                    "elapsed_seconds": elapsed,
+                    "inactivity_timeout_seconds": ticket.inactivity_timeout if "capability" not in ticket.leaf else None,
+                    "hard_timeout_seconds": round(ticket.hard_timeout_seconds, 2),
+                },
+                on_event=ctx.on_event,
+            )
+
+    worker = threading.Thread(target=_beat, name=f"ergora-hb-{ticket.agent_run_id[:8]}", daemon=True)
+    worker.start()
+    return done, worker
+
+
+def _invoke_custom_runner(
+    ctx: ExecContext,
+    ticket: DispatchTicket,
+    stop_fn: Callable[[], bool],
+) -> LeafOutcome:
+    if ctx.leaf_runner is None:
+        raise RuntimeError("Custom leaf execution requires a leaf_runner callable")
+    try:
+        result_doc = ctx.leaf_runner({
+            "run_id": ticket.run_id,
+            "agent_run_id": ticket.agent_run_id,
+            "round": ticket.round_num,
+            "project": ticket.project,
+            "leaf": ticket.leaf,
+            "input_dir": ticket.input_dir,
+            "input_digest": ticket.input_digest,
+            "task_text": ticket.task_text,
+            "timeout": ticket.timeout,
+            "hard_timeout_seconds": ticket.hard_timeout_seconds,
+            "inactivity_timeout": ticket.inactivity_timeout,
+            "mode": ticket.mode,
+            "expected_revision": ticket.expected_revision,
+            "routing": ticket.routing,
+            "workspace_dir": ticket.workspace_dir,
+            "round_evidence_dir": ticket.round_evidence_dir,
+            "stop_requested": stop_fn,
+        })
+    except (OSError, ValueError, RuntimeError) as error:
+        result_doc = {"status": "failed", "error": str(error)}
+    outcome = _outcomes.outcome_from_custom_runner(
+        result_doc,
+        ticket.leaf["role"],
+        inactivity_timeout=ticket.inactivity_timeout,
+        explicit_timeout=ticket.timeout,
+        has_leaf_timeout_cap=ticket.leaf_cap_enforced,
+    )
+    if ticket.trial_review and outcome.status == "succeeded":
+        raw_payload = result_doc.get("result")
+        trial_doc: dict[str, Any] = (
+            dict(raw_payload)
+            if isinstance(raw_payload, dict)
+            else {"artifacts": {"response": raw_payload if isinstance(raw_payload, str) else ""}}
+        )
+        if outcome.verdict is not None and "decision" not in trial_doc and "verdict" not in trial_doc:
+            trial_doc["decision"] = outcome.verdict
+        try:
+            trial = _agent_receipts.validate_trial_review_document(
+                trial_doc,
+                expected_candidate=ticket.expected_trial_candidate,
+                expected_comparator=ticket.expected_trial_comparator,
+            )
+            outcome = replace(outcome, trial=trial)
+        except _agent_receipts.InvalidTrialFeedbackError as error:
+            msg = str(error)[:MAX_SUMMARY_CHARS]
+            return LeafOutcome(
+                status="failed",
+                summary=msg,
+                verdict=None,
+                output_sha256=None,
+                response_excerpt=outcome.response_excerpt,
+                error=msg,
+                failure_kind=_agent_receipts.INVALID_TRIAL_FEEDBACK,
+                failure_diagnostic=error.diagnostic(),
+            )
+    if outcome.status == "succeeded":
+        _store.remember_runner_outcome(ctx, ticket, outcome)
+    return outcome
+
+
+@contextmanager
+def _native_codex_config(ticket):
+    config = ticket.routing["codex_config"]
+    binding = ticket.routing.get("binding_override", {})
+    if config is None or binding.get("tool") != "codex" or "model" in binding:
+        yield config
+        return
+    # The adapter reads the config again at command construction. Verify and use the same
+    # private copy so an explicitly unselected model stays unselected through that read.
+    with TemporaryDirectory() as directory:
+        snapshot = Path(directory) / "config.toml"
+        shutil.copyfile(config, snapshot)
+        if graphs.effective_leaf_model(binding, snapshot, ticket.mode) is not None:
+            raise ValueError("Codex configuration changed the originally admitted model")
+        yield snapshot
+
+
+def _invoke_agent_backend(
+    ctx: ExecContext,
+    ticket: DispatchTicket,
+    stop_fn: Callable[[], bool],
+) -> LeafOutcome:
+    selectors = ("backend", "model", "effort", "use_project_bindings")
+    extra_kwargs = ({"binding_override": ticket.routing["binding_override"]} if "binding_override" in ticket.routing else
+                    {key: ticket.routing[key] for key in selectors})
+    deadline = time.monotonic() + ticket.hard_timeout_seconds
+    if ctx.clock is None and ticket.window_deadline is not None:
+        deadline = min(deadline, ticket.window_deadline - ticket.capture_reserve_seconds)
+    try:
+        _owner_receipts.require_ticket(ctx.run_dir, ticket)
+        needs_extended_wall = (
+            ticket.max_timeout_seconds is not None
+            and ticket.max_timeout_seconds > 3600
+            and ((ticket.timeout is not None and ticket.timeout > 3600) or ticket.hard_timeout_seconds > 3600)
+        )
+        effective_max_timeout = (
+            ticket.max_timeout_seconds
+            if ticket.max_timeout_seconds is None or needs_extended_wall
+            else min(ticket.max_timeout_seconds, 3600)
+        )
+        if needs_extended_wall:
+            if ticket.max_timeout_seconds is None:
+                raise RuntimeError("Extended wall reservation requires max_timeout_seconds")
+            agent_runs.reserve_input_wall(
+                ctx.state,
+                ticket.project,
+                ticket.agent_run_id,
+                parent_run_id=ticket.run_id,
+                dispatch_round=ticket.round_num,
+                instance=ticket.leaf["path"],
+                input_digest=ticket.input_digest,
+                max_timeout_seconds=ticket.max_timeout_seconds,
+                deadline=deadline,
+            )
+        with _native_codex_config(ticket) as config:
+            run_env: dict[str, str] | None = None
+            if ticket.workspace_dir is not None:
+                run_env = {**os.environ, "ERGORA_WORKSPACE_DIR": str(ticket.workspace_dir)}
+                if ticket.round_evidence_dir is not None:
+                    run_env["ERGORA_ROUND_EVIDENCE_DIR"] = str(ticket.round_evidence_dir)
+            post_validate = _outcomes._review_validator(ticket) if ticket.trial_review or ticket.mode == "task-mcp" else None
+            result_doc = agent_runs.run_input(
+                ctx.state,
+                ticket.project,
+                ticket.input_dir,
+                timeout=ticket.timeout,
+                inactivity_timeout=ticket.inactivity_timeout,
+                max_timeout_seconds=effective_max_timeout,
+                external_artifacts=ticket.external_artifacts,
+                repo_view=ticket.repo_view,
+                timeout_sources=ticket.timeout_sources,
+                reason=ticket.routing["backend_reason"],
+                codex_config=config,
+                mode=ticket.mode,
+                allow_provider_switch=ticket.routing["allow_provider_switch"],
+                input_digest=ticket.input_digest,
+                run_id=ticket.agent_run_id,
+                expected_revision=ticket.expected_revision,
+                workspace=ticket.workspace_dir,
+                workspace_identity=ticket.workspace_identity,
+                workspace_lock_fd=ticket.workspace_lock_fd,
+                env=run_env,
+                stop_requested=stop_fn,
+                deadline=deadline,
+                post_validate=post_validate,
+                **extra_kwargs,
+            )
+    except (OSError, ValueError, RuntimeError) as error:
+        return LeafOutcome(
+            status="failed",
+            summary=str(error),
+            verdict=None,
+            output_sha256=None,
+            response_excerpt=None,
+            error=str(error),
+        )
+    status = str(result_doc.get("status", "failed"))
+    if result_doc.get("subtree_cleanup") == "unconfirmed":
+        return _outcomes._reconciliation_outcome("needs_reconciliation", "Native process cleanup unconfirmed")
+    if status == "timed_out":
+        timeout_reason, err = _outcomes._timeout_outcome_details(
+            result_doc,
+            inactivity_timeout=ticket.inactivity_timeout,
+            explicit_timeout=ticket.timeout,
+            has_leaf_timeout_cap=ticket.leaf_cap_enforced,
+        )
+        return LeafOutcome(
+            status="timed_out",
+            summary=err,
+            verdict=None,
+            output_sha256=None,
+            response_excerpt=None,
+            error=err,
+            timeout_reason=timeout_reason,
+        )
+    has_failed_timing = status == "failed" and isinstance(result_doc.get("stage_timing_sha256"), str)
+    if status != "succeeded" and not has_failed_timing:
+        err = str(result_doc.get("error") or status)
+        failure_kind, failure_diag = _outcomes._typed_failure_fields(result_doc) if status == "failed" else (None, None)
+        return LeafOutcome(
+            status=status,
+            summary=err,
+            verdict=None,
+            output_sha256=None,
+            response_excerpt=None,
+            needs_reconciliation=status in ("preparing", "running", "unknown"),
+            error=err,
+            failure_kind=failure_kind,
+            failure_diagnostic=failure_diag,
+        )
+    return _outcomes.inspect_verified_leaf_outcome(
+        ctx.state,
+        _outcomes.LeafVerificationTarget(
+            project_id=ticket.project,
+            agent_run_id=ticket.agent_run_id,
+            expected_input_digest=ticket.input_digest,
+            role=ticket.leaf["role"],
+            policy=RunVerificationPolicy(
+                mode=ticket.mode,
+                mcp_identity=_agent_receipts.mcp_identity(ticket.run_id, ticket.leaf["path"], ticket.round_num, ticket.grant_sha256),
+                has_leaf_timeout_cap=ticket.leaf_cap_enforced,
+                require_repo_view=ticket.require_repo_view,
+                required_coverage=ticket.required_coverage,
+                trial_review=ticket.trial_review,
+                expected_trial_candidate=ticket.expected_trial_candidate,
+                expected_trial_comparator=ticket.expected_trial_comparator,
+            ),
+        ),
+    )
+
+
+def _ticket_at_launch(ticket: DispatchTicket, started: float) -> DispatchTicket | None:
+    if ticket.window_deadline is None:
+        return ticket
+    remaining = ticket.window_deadline - started
+    if remaining <= 0:
+        return None
+    timeout = min(ticket.timeout, max(1, math.ceil(remaining))) if ticket.timeout is not None else None
+    hard = min(remaining, ticket.hard_timeout_seconds)
+    return replace(ticket, timeout=timeout, hard_timeout_seconds=hard,
+                   inactivity_timeout=min(ticket.inactivity_timeout, max(1, math.ceil(hard))))
+
+
+def _verify_launch_skills(ctx: ExecContext, ticket: DispatchTicket, stop_requested: Callable[[], bool]) -> None:
+    if ticket.leaf_skill_manifest_digest is not None and not stop_requested():
+        checked = workflow_definitions.inspect_manifest(ctx.run_dir / "manifest")
+        if checked["digest"] != ticket.leaf_skill_manifest_digest:
+            raise ValueError("Frozen shared Skill manifest differs from admission at launch")
+
+
+def _capture_workspace_outcome(
+    ctx: ExecContext,
+    ticket: DispatchTicket,
+    outcome: LeafOutcome,
+    started: float,
+    stop_fn: Callable[[], bool],
+) -> LeafOutcome:
+    interrupted = outcome.status != "succeeded"
+    if (
+        ticket.workspace_dir is None or outcome.needs_reconciliation
+        or outcome.status not in ("succeeded", "failed", "timed_out")
+        or (interrupted and (stop_fn() or not outcome.launched))
+    ):
+        return outcome
+    capture_deadline = time.monotonic() + max(0.0, ticket.hard_timeout_seconds - max(0.0, measure_tick(ctx.clock) - started))
+    if ticket.window_deadline is not None and ctx.clock is None:
+        capture_deadline = min(capture_deadline, ticket.window_deadline)
+    if interrupted and capture_deadline <= time.monotonic():
+        return outcome
+    try:
+        receipt, artifact = ws_capture.capture_round_evidence(
+            ctx.run_dir,
+            ticket.workspace_dir,
+            ws_identity.CaptureRequest(
+                instance=ticket.leaf["path"],
+                agent_run_id=ticket.agent_run_id,
+                round_num=ticket.round_num,
+                baseline_head=ticket.workspace_baseline_head,
+                slice_policy=ticket.slice_policy,
+                round_start_head=ticket.round_start_head,
+                evidence_drop_dir=ticket.round_evidence_dir,
+                expected_identity=ticket.workspace_identity,
+                expected_drop_identity=ticket.round_evidence_identity,
+                deadline=capture_deadline,
+                stop_requested=stop_fn,
+                acceptance_command=None if interrupted else ticket.acceptance_command,
+                interrupted_status=outcome.status if interrupted else None,
+                strip_commit_subjects=ticket.strip_commit_subjects,
+            ),
+        )
+        acc_check = receipt.get("acceptance_check")
+        if isinstance(acc_check, dict) and acc_check.get("needs_reconciliation") is True:
+            msg = f"Host acceptance_command cleanup is unconfirmed: {acc_check.get('reason')}"
+            return LeafOutcome(
+                status="failed", summary=msg, verdict=None, output_sha256=None,
+                response_excerpt=None, needs_reconciliation=True, error=msg,
+                workspace_receipt=receipt, workspace_artifact=artifact,
+            )
+        return replace(outcome, workspace_receipt=receipt, workspace_artifact=artifact)
+    except ws_identity.NoSurvivingWork:
+        return outcome
+    except ws_identity.CaptureStoppedError as error:
+        status, msg, reason = "cancelled", str(error), None
+    except ws_identity.CaptureTimeoutError as error:
+        status, msg = "timed_out", str(error)
+        reason = "leaf_timeout" if ticket.leaf_cap_enforced else "wall_timeout"
+    except (OSError, ValueError) as error:
+        status, msg, reason = "failed", f"Host workspace capture failed after native completion: {error}", None
+    return LeafOutcome(
+        status=status, summary=msg, verdict=None, output_sha256=None,
+        response_excerpt=None, needs_reconciliation=True, error=msg, timeout_reason=reason,
+    )
+
+
+def _dispatch_leaf_body(
+    ctx: ExecContext,
+    current_ticket: DispatchTicket,
+    started: float,
+    stop_fn: Callable[[], bool],
+) -> LeafOutcome:
+    if current_ticket.workspace_dir is not None:
+        check_git = not ws_sandbox.should_skip_candidate_git_for_acceptance(
+            current_ticket.workspace_dir, current_ticket.acceptance_command,
+        )
+        try:
+            ws_identity.verify_workspace_identity(
+                current_ticket.workspace_dir, current_ticket.workspace_identity, check_git_root=check_git,
+            )
+        except (OSError, ValueError) as error:
+            return LeafOutcome(
+                status="failed", summary=str(error), verdict=None, output_sha256=None,
+                response_excerpt=None, error=str(error),
+            )
+    capture_ticket = current_ticket
+    if current_ticket.capture_reserve_seconds:
+        allowance = current_ticket.hard_timeout_seconds - current_ticket.capture_reserve_seconds
+        if allowance <= 0:
+            return LeafOutcome(status="timed_out", summary="No time left before workspace capture", verdict=None,
+                               output_sha256=None, response_excerpt=None, timeout_reason="wall_timeout", launched=False)
+        current_ticket = replace(
+            current_ticket, hard_timeout_seconds=allowance, timeout=math.ceil(allowance),
+            inactivity_timeout=min(current_ticket.inactivity_timeout, math.ceil(allowance)),
+        )
+    outcome = (
+        tool_nodes.execute(ctx, current_ticket, stop_fn) if "capability" in current_ticket.leaf else
+        _invoke_custom_runner(ctx, current_ticket, stop_fn)
+        if ctx.leaf_runner is not None
+        else _invoke_agent_backend(ctx, current_ticket, stop_fn)
+    )
+    return _capture_workspace_outcome(ctx, capture_ticket, outcome, started, stop_fn)
+
+
+def execute_dispatch_unlocked(
+    ctx: ExecContext,
+    ticket: DispatchTicket,
+    *,
+    stop_requested: Callable[[], bool] | None = None,
+) -> tuple[LeafOutcome, float]:
+    """Run one pre-dispatched leaf OUTSIDE the coordinator lock so STOP and checkpoint edits never block."""
+
+    def stop_fn() -> bool:
+        return _store.stop_flag_present(ctx.run_dir) or (stop_requested is not None and stop_requested())
+
+    try:
+        _verify_launch_skills(ctx, ticket, stop_fn)
+    except (OSError, ValueError) as error:
+        return LeafOutcome(status="failed", summary=str(error), verdict=None, output_sha256=None,
+                           response_excerpt=None, error=str(error)), 0.0
+    if stop_fn():
+        return (
+            LeafOutcome(
+                status="cancelled",
+                summary="stopped before leaf dispatch",
+                verdict=None,
+                output_sha256=None,
+                response_excerpt=None,
+                error="stopped before leaf dispatch",
+                launched=False,
+            ),
+            0.0,
+        )
+    started = measure_tick(ctx.clock)
+    current_ticket = _ticket_at_launch(ticket, started)
+    if current_ticket is None:
+        reason = "leaf_timeout" if ticket.leaf_cap_enforced else "wall_timeout"
+        error = f"Autopilot {ticket.hard_timeout_source} exhausted before leaf launch"
+        return LeafOutcome(status="timed_out", summary=error, verdict=None, output_sha256=None,
+                           response_excerpt=None, error=error, timeout_reason=reason, launched=False), 0.0
+    hb_done, hb_worker = _start_heartbeat_worker(ctx, current_ticket, started, stop_fn)
+    try:
+        outcome = _dispatch_leaf_body(ctx, current_ticket, started, stop_fn)
+    finally:
+        hb_done.set()
+        if hb_worker is not None:
+            hb_worker.join(timeout=1.0)
+    elapsed = max(0.0, measure_tick(ctx.clock) - started)
+    if "capability" not in ticket.leaf and outcome.timeout_reason in ticket.timeout_sources:
+        detail = f"{outcome.summary} ({ticket.timeout_sources[outcome.timeout_reason]})"
+        outcome = replace(outcome, summary=detail, error=detail)
+    return outcome, elapsed

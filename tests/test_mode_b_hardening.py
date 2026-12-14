@@ -11,7 +11,23 @@ from fixtures.autopilot_support import install_reader, record_native_failure, tr
 
 from ergora.agents import runs
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
-from ergora.autopilot import _agent_receipts, _dispatch, _store, _workspace, engine, handoff
+from ergora.autopilot import (
+    _agent_receipts,
+    _projections,
+    _store,
+    _task_context,
+    _tasks,
+    _tickets,
+    engine,
+    handoff,
+)
+from ergora.autopilot.workspace import acceptance as ws_acceptance
+from ergora.autopilot.workspace import capture as ws_capture
+from ergora.autopilot.workspace import drops as ws_drops
+from ergora.autopilot.workspace import identity as ws_identity
+from ergora.autopilot.workspace import rollback as ws_rollback
+from ergora.autopilot.workspace import sandbox as ws_sandbox
+from ergora.autopilot.workspace import seal as ws_seal
 from ergora.configuration import projects
 from ergora.definitions import workflows
 from ergora.storage.state import State
@@ -116,14 +132,14 @@ def test_incumbent_and_rejected_trial_are_independent_across_restart(campaign, m
     monkeypatch.setattr(AntigravityBackend, "command", command)
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
     directory = _store.run_dir(state, run["run_id"])
-    rollback = _workspace.rollback_workspace_to_commit
+    rollback = ws_rollback.rollback_workspace_to_commit
 
     def crash_after_reset(*args, **kwargs):
         rollback(*args, **kwargs)
         raise RuntimeError("Interrupted after reset")
 
     with monkeypatch.context() as patch:
-        patch.setattr(_workspace, "rollback_workspace_to_commit", crash_after_reset)
+        patch.setattr(ws_rollback, "rollback_workspace_to_commit", crash_after_reset)
         with pytest.raises(RuntimeError, match="Interrupted after reset"):
             engine.advance_run(state, run["run_id"])
     assert git(repo, "rev-parse", "HEAD") == heads[0]
@@ -206,9 +222,9 @@ def test_rollback_checks_abandoned_head_under_lock(campaign):
     candidate = commit(repo, 1)
     drift = commit(repo, 2)
     with pytest.raises(ValueError, match="HEAD"):
-        _workspace.rollback_workspace_to_commit(
+        ws_rollback.rollback_workspace_to_commit(
             repo,
-            _workspace.WorkspaceRollbackRequest(
+            ws_rollback.WorkspaceRollbackRequest(
                 target_head=base,
                 run_id="a" * 16,
                 decision_id="b" * 16,
@@ -219,7 +235,7 @@ def test_rollback_checks_abandoned_head_under_lock(campaign):
         )
     assert git(repo, "rev-parse", "HEAD") == drift
     assert not git(repo, "for-each-ref", "refs/ergora")
-    assert not _workspace.has_pending_rollback_intent(state.root, "b" * 16)
+    assert not ws_rollback.has_pending_rollback_intent(state.root, "b" * 16)
 
 
 @pytest.mark.parametrize("drift", ["branch", "dirty", "head", "before_execute", "retry", "retry_identity"])
@@ -272,7 +288,7 @@ def test_ten_round_ledger_pressure_and_frozen_allowance(campaign):
 
     def runner(req):
         path, text = req["leaf"]["path"], req["task_text"]
-        assert _dispatch._AUTHOR_REVISION_GUARD not in text and _dispatch._REVIEWER_REVISION_GUARD not in text
+        assert _projections.AUTHOR_REVISION_GUARD not in text and _projections.REVIEWER_REVISION_GUARD not in text
         if path == "root/plan":
             plans.append(text)
             return {"status": "succeeded", "summary": "Plan"}
@@ -318,19 +334,19 @@ def test_ten_round_ledger_pressure_and_frozen_allowance(campaign):
     assert ledger["archived_trajectory"] == {"count": 5, "sha256": canonical_sha256(full["trajectory"][:5])}
     planner = run["leaves"][0]
     node = run["round_history"][1]["node_states"]["root/plan"]
-    attempt = _dispatch.OpeningAttempt(2, node["last_run_id"])
-    opening_bytes = _dispatch.shared_task_prefix(run, "root/plan", dispatch_round=2)
+    attempt = _tasks.OpeningAttempt(2, node["last_run_id"])
+    opening_bytes = _task_context.shared_task_prefix(run, "root/plan", dispatch_round=2)
     request = {"shared_task_bytes": len(opening_bytes)}
-    _dispatch.verify_opening_rendering(plans[1].encode(), run, planner, attempt, request)
+    _tasks.verify_opening_rendering(plans[1].encode(), run, planner, attempt, request)
     with pytest.raises(ValueError, match="opening"):
-        _dispatch.verify_opening_rendering(
+        _tasks.verify_opening_rendering(
             plans[1].replace("launch bound", "wrong").encode(), run, planner, attempt, request
         )
     directory = _store.run_dir(state, run["run_id"])
     composition = workflows.inspect_manifest(directory / "manifest", material=True)["composition"]
     run["config"]["budget"]["max_prompt_bytes"] = run["admission"]["prompt_budgets"]["root/plan"]["base_compiled_bytes"]
     with pytest.raises(workflows.PromptCapacityError, match="protected Experiment Ledger"):
-        _dispatch._fit_leaf_task(run, composition, planner, ([], {}, None), run_dir=directory)
+        _tasks._fit_leaf_task(run, composition, planner, ([], {}, None), run_dir=directory)
 
 
 def test_capture_index_and_post_acceptance_failure(campaign, tmp_path, monkeypatch):
@@ -343,7 +359,7 @@ def test_capture_index_and_post_acceptance_failure(campaign, tmp_path, monkeypat
     candidate = commit(repo, 2)
     directory = _store.run_dir(state, "a" * 16, create=True)
     attempt = "b" * 32
-    drop, ident = _workspace.create_round_evidence_dir(directory, 1, attempt, exclusive=True)
+    drop, ident = ws_drops.create_round_evidence_dir(directory, 1, attempt, exclusive=True)
     (drop / "sample.log").write_bytes(b"sample one\rprogress\r\n## Embedded heading\nsample two\n")
     check = {
         "argv": ["check"],
@@ -356,11 +372,11 @@ def test_capture_index_and_post_acceptance_failure(campaign, tmp_path, monkeypat
         "timed_out": False,
         "mutated_workspace": False,
     }
-    monkeypatch.setattr(_workspace, "_run_acceptance_command", lambda *a, **kw: (check, "first\nsecond", "warning"))
-    receipt, artifact = _workspace.capture_round_evidence(
+    monkeypatch.setattr(ws_acceptance, "_run_acceptance_command", lambda *a, **kw: (check, "first\nsecond", "warning"))
+    receipt, artifact = ws_capture.capture_round_evidence(
         directory,
         repo,
-        _workspace.CaptureRequest(
+        ws_identity.CaptureRequest(
             "root/execute",
             attempt,
             1,
@@ -384,18 +400,18 @@ def test_capture_index_and_post_acceptance_failure(campaign, tmp_path, monkeypat
         assert lines[last - 1] == "```"
     assert last == len(lines)
     assert (
-        _workspace.load_verified_round_capture(
+        ws_seal.load_verified_round_capture(
             directory, instance="root/execute", agent_run_id=attempt, expected_round=1
         )[0]
         == receipt
     )
     failed = {**receipt, "post_acceptance_status_ok": False}
-    projected = _dispatch._workspace_receipt_entry(
+    projected = _task_context._workspace_receipt_entry(
         "root/execute", {"workspace_receipt": failed, "workspace_artifact": artifact}
     )
     assert projected is not None
     assert projected["working_tree_dirty"] is True
-    assert "UNVERIFIED" in "\n".join(_workspace.render_workspace_receipt_lines(failed))
+    assert "UNVERIFIED" in "\n".join(ws_capture.render_workspace_receipt_lines(failed))
 
 
 @pytest.mark.parametrize(
@@ -407,10 +423,11 @@ def test_invalid_advance_requires_verified_trial_before_rollback(campaign, monke
     config.update(auto_accept=True, budget={"max_rounds": 1})
     if case.endswith("check"):
         config["acceptance_command"] = {"argv": ["check"]}
-        monkeypatch.setattr(_workspace, "probe_acceptance_host_sandbox", lambda ws: (True, None))
+        monkeypatch.setattr(ws_sandbox, "probe_acceptance_host_sandbox", lambda ws: (True, None))
 
-        def acceptance(directory, attempt, workspace, end, spec, **kwargs):
-            check = _workspace._acceptance_base_receipt(spec, end)
+        def acceptance(directory, request, workspace, end, context):
+            spec = context["acceptance_spec"]
+            check = ws_acceptance._acceptance_base_receipt(spec, end)
             check.update(
                 executed=True, sandboxed=True, passed=case != "failed_check", exit_code=1 if case == "failed_check" else 0,
                 reason="nonzero_exit:1" if case == "failed_check" else "passed", post_head=end,
@@ -419,7 +436,7 @@ def test_invalid_advance_requires_verified_trial_before_rollback(campaign, monke
                 check["argv"] = ["other"]
             return check, "", ""
 
-        monkeypatch.setattr(_workspace, "_run_acceptance_command", acceptance)
+        monkeypatch.setattr(ws_acceptance, "_run_acceptance_command", acceptance)
 
     def runner(req):
         if req["leaf"]["path"] == "root/execute":
@@ -501,12 +518,12 @@ def test_pre_policy_executor_grant_and_new_admission(campaign):
     path = writer["path"]
     run_dir = _store.run_dir(state, run["run_id"])
     policy = run["admission"]["resolved_timeouts"][path]
-    assert _dispatch._frozen_timeout_policy(run, path, run_dir=run_dir) == policy
+    assert _tickets._frozen_timeout_policy(run, path, run_dir=run_dir) == policy
     with pytest.raises(ValueError, match="requires a frozen timeout policy"):
-        _dispatch._frozen_timeout_policy(run, path)
+        _tickets._frozen_timeout_policy(run, path)
     policy["leaf_timeout_seconds"]["value"] = 4200
     with pytest.raises(ValueError, match="timeout policies differ from the original admission"):
-        _dispatch._frozen_timeout_policy(run, path, run_dir=run_dir)
+        _tickets._frozen_timeout_policy(run, path, run_dir=run_dir)
 
 
 @pytest.mark.parametrize("sequence", [

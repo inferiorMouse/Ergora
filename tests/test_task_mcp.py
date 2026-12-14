@@ -27,6 +27,7 @@ import ergora.definitions.agents as agent_definitions
 import ergora.definitions.workflows as workflows
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.agents.backend_adapters.base import Invocation
+from ergora.autopilot import _capacity, _grants, _snapshots, _store, _task_context, _upstream, _views, handoff
 from ergora.interfaces.cli import main
 from ergora.runtime import landlock, processes
 from ergora.storage.assets import digest_tree
@@ -2478,7 +2479,7 @@ def test_autopilot_owner_retains_spilled_context_and_pinned_tree(scoped, mounted
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
-    from ergora.autopilot import engine, handoff
+    from ergora.autopilot import engine
 
     state, _, _ = scoped
     repository = Path(state.project("demo")["repo"])
@@ -2646,7 +2647,7 @@ def test_oversized_review_packet_spills_to_sealed_artifact_handle_readable_and_q
     from mcp import ClientSession
     from mcp.client.stdio import StdioServerParameters, stdio_client
 
-    from ergora.autopilot import _store, engine, handoff
+    from ergora.autopilot import engine
     from ergora.development.review import packets as review_packets
 
     state, _, _ = scoped
@@ -2769,13 +2770,13 @@ def test_oversized_review_packet_spills_to_sealed_artifact_handle_readable_and_q
 
     # 4. Tampering one byte of the sealed spilled evidence or flipping sealed_readonly fails closed everywhere.
     run_dir = state.root / "autopilot/runs" / rid
-    assert _store.external_context(run_dir, run["initial_context"], verify=True)
+    assert _grants.external_context(run_dir, run["initial_context"], verify=True)
     bad_ctx = deepcopy(run["initial_context"])
     bad_ctx["spilled_evidence"][0]["handle"]["sealed_readonly"] = False
     with pytest.raises(ValueError, match="differs from its frozen source"):
-        _store.external_context(run_dir, bad_ctx, verify=True)
+        _grants.external_context(run_dir, bad_ctx, verify=True)
     with pytest.raises(ValueError, match="malformed|handle object"):
-        _store.external_context(run_dir, {**run["initial_context"], "spilled_evidence": ["bad"]}, verify=True)
+        _grants.external_context(run_dir, {**run["initial_context"], "spilled_evidence": ["bad"]}, verify=True)
     spilled_path = run_dir / "artifacts/evidence/0000"
     spilled_path.chmod(0o600)
     data = bytearray(spilled_path.read_bytes())
@@ -2783,7 +2784,7 @@ def test_oversized_review_packet_spills_to_sealed_artifact_handle_readable_and_q
     spilled_path.write_bytes(bytes(data))
     spilled_path.chmod(0o400)
     with pytest.raises(ValueError, match="changed|digest"):
-        _store.external_context(run_dir, run["initial_context"], verify=True)
+        _grants.external_context(run_dir, run["initial_context"], verify=True)
     with pytest.raises(ValueError, match="changed|digest"):
         handoff.inspect_handoff(State(state.root), rid, record["handoff_id"])
 
@@ -2826,7 +2827,7 @@ def test_task_mcp_spills_oversized_upstream_leaf_responses_and_verifies_cold(
     from mcp import ClientSession
     from mcp.client.stdio import StdioServerParameters, stdio_client
 
-    from ergora.autopilot import _agent_receipts, engine, handoff, observer_input
+    from ergora.autopilot import _agent_receipts, engine, observer_input
 
     state, _, _ = scoped
     wf_id, wf_digest = _install_fan_in_workflow(state, tmp_path, f"fanin-{'owner' if owner_receipts else 'std'}")
@@ -2964,7 +2965,7 @@ def test_text_only_and_manifest_overflow_fail_closed_without_spilling(scoped, tm
     from mcp import ClientSession
     from mcp.client.stdio import StdioServerParameters, stdio_client
 
-    from ergora.autopilot import _dispatch, engine
+    from ergora.autopilot import engine
 
     state, _, _ = scoped
     wf_id, _ = _install_fan_in_workflow(state, tmp_path, "fanin-failclosed")
@@ -3023,7 +3024,7 @@ def test_text_only_and_manifest_overflow_fail_closed_without_spilling(scoped, tm
         state.root / "autopilot/runs" / probe_run["run_id"] / "manifest", material=True,
     )["composition"]
     synth_leaf = next(leaf for leaf in probe_run["leaves"] if leaf["path"] == "root/synth")
-    base_bytes = _dispatch.compute_leaf_prompt_budget(probe_run, composition, synth_leaf)["base_compiled_bytes"]
+    base_bytes = _capacity.compute_leaf_prompt_budget(probe_run, composition, synth_leaf)["base_compiled_bytes"]
     tight_run = engine.start_run(
         state,
         raw_config={
@@ -3036,20 +3037,20 @@ def test_text_only_and_manifest_overflow_fail_closed_without_spilling(scoped, tm
     assert not (state.root / "autopilot/runs" / tight_run["run_id"] / "artifacts/upstream").exists()
 
     # 3. Spill candidate filter excludes tool leaves, net-negative tiny responses, and >16 MiB cumulative spills.
-    from ergora.autopilot import _agent_receipts, _store
+    from ergora.autopilot import _agent_receipts
 
     def _entry(path: str, run_id: str, text: str, *, capability: str | None = None):
         ref = {"instance": path, "run_id": run_id, "input_digest": "a" * 64, "result_sha256": "b" * 64}
         doc = {"summary": "s", "artifacts": {"response": text}}
         leaf_doc: dict = {"path": path, "role": "planner", **({"capability": capability} if capability else {})}
         orig = _agent_receipts.VerifiedLeafReceipt(ref, doc, {}, b"", 1)
-        inline = _dispatch.render_original_upstream(ref, doc, "planner")
-        return _dispatch._UpstreamEntry(leaf_doc, run_id, inline, ref, orig, text, len(text.encode("utf-8")))
+        inline = _upstream.render_original_upstream(ref, doc, "planner")
+        return _upstream._UpstreamEntry(leaf_doc, run_id, inline, ref, orig, text, len(text.encode("utf-8")))
 
     e_tool = _entry("root/job", "1" * 32, "T" * 10_000, capability="job.local")
     e_tiny = _entry("root/tiny", "2" * 32, "short")
     e_big = _entry("root/big", "3" * 32, "B" * 20_000)
-    assert _dispatch._eligible_spill_candidates([e_tool, e_tiny, e_big]) == [2]
+    assert _upstream._eligible_spill_candidates([e_tool, e_tiny, e_big]) == [2]
 
     # Cumulative byte cap check (monkeypatched cap) fails closed with PromptCapacityError without writing files.
     cap_run = engine.start_run(
@@ -3061,7 +3062,7 @@ def test_text_only_and_manifest_overflow_fail_closed_without_spilling(scoped, tm
         options=engine.StartOptions(auto_advance=False),
     )
     with monkeypatch.context() as mp:
-        mp.setattr(_store, "MAX_SPILLED_UPSTREAM_BYTES", 40_000)
+        mp.setattr(_grants, "MAX_SPILLED_UPSTREAM_BYTES", 40_000)
         cap_done = engine.advance_run(state, cap_run["run_id"])
     assert cap_done["status"] == "failed"
     assert "prompt limit" in (cap_done.get("stop_reason") or "").lower()
@@ -7445,7 +7446,7 @@ def test_outline_pages_and_compact_list_are_bounded_and_lossless(tmp_path):
 
 
 def test_context_file_cli_spills_text_with_bounded_navigation_and_size_guard(scoped, tmp_path, capsys):
-    from ergora.autopilot import _dispatch, _store, engine
+    from ergora.autopilot import engine
 
     state, _, _ = scoped
     repo = Path(state.project("demo")["repo"])
@@ -7462,11 +7463,11 @@ def test_context_file_cli_spills_text_with_bounded_navigation_and_size_guard(sco
     assert main([*args, "--mode", "task-mcp"]) == 0
     run = json.loads(capsys.readouterr().out)
     leaf = run["leaves"][0]
-    prefix = _dispatch.shared_task_prefix(run, leaf["path"])
+    prefix = _task_context.shared_task_prefix(run, leaf["path"])
     assert b"Model.forward" in prefix and b"L3 ## Method" in prefix and len(prefix) < 4096
     code.unlink()
     notes.unlink()
-    grants = _store.external_context(_store.run_dir(state, run["run_id"]), run["initial_context"], verify=True)
+    grants = _grants.external_context(_store.run_dir(state, run["run_id"]), run["initial_context"], verify=True)
     scope = {"schema_version": 1, "kind": "task-mcp-scope", "run_id": "a" * 32, "input_digest": "b" * 64,
              "instance": leaf["path"], "tools": ["list", "query", "read"], "files": {}, "external_artifacts": grants}
     with task_mcp.ResourceView(scope) as view:
@@ -7484,7 +7485,7 @@ def test_context_file_cli_spills_text_with_bounded_navigation_and_size_guard(sco
 def test_optional_packet_sides_bind_divergent_commits_and_never_cover_required_bytes(scoped, tmp_path):
     from fixtures.review_support import make_packet_source, packet_commit, packet_git
 
-    from ergora.autopilot import _projections, _store
+    from ergora.autopilot import _projections
     from ergora.development.review import packets
 
     _, prepared, _ = scoped
@@ -7496,18 +7497,18 @@ def test_optional_packet_sides_bind_divergent_commits_and_never_cover_required_b
     options["head"] = packet_commit(repo, "Add example")
     packet = tmp_path / "packet"
     packets.prepare(repo, destination=packet, **options)
-    _, meta = _store._snapshot_review_packet(packet, staging=tmp_path / "artifacts")
+    _, meta = _snapshots._snapshot_review_packet(packet, staging=tmp_path / "artifacts")
     shutil.rmtree(packet)
     shutil.rmtree(repo)
     run = {"projection_policy": _projections.PROJECTION_POLICY_V1, "initial_context": {"review_packet": meta}}
     leaf = {"path": "root/inner/review", "permissions": {"read": ["workspace"]}}
     projection = _projections.effective_run_projection(run, leaf)
-    grants = _store._packet_grants(tmp_path, run, leaf, projection)
+    grants = _views._packet_grants(tmp_path, run, leaf, projection)
     narrow = {**leaf, "permissions": {"read": ["workspace/src"]}}
     extra = {"attachment_scopes": {"src/deleted.py": {"exclude_projections": ["default"]}}}
     restricted = {"projection_policy": _projections.PROJECTION_POLICY_V1, "config": {"inputs": {"extra": extra}},
                   "initial_context": {**run["initial_context"], "extra": extra}}
-    selected = _store._packet_grants(tmp_path, restricted, narrow, projection)
+    selected = _views._packet_grants(tmp_path, restricted, narrow, projection)
     assert "packet/head/src/train.py" in selected
     assert all("/src/" in uri and not uri.endswith("deleted.py") for uri in selected)
     assert "packet/head/src/deleted.py" not in grants

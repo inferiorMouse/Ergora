@@ -1,0 +1,192 @@
+"""Compile and stage complete input sets within the remaining wall budget."""
+
+from __future__ import annotations
+
+import shutil
+import uuid
+from pathlib import Path
+from typing import Any
+
+import ergora.definitions.workflows as workflow_definitions
+from ergora.autopilot import (
+    _agent_receipts,
+    _checkpoints,
+    _receipts,
+    _routing,
+    _store,
+    _tasks,
+    _tickets,
+    _upstream,
+    benchmark,
+    tool_nodes,
+)
+from ergora.autopilot._rounds import trial_slots
+from ergora.autopilot._types import ExecContext, current_epoch, measure_tick
+from ergora.autopilot.workspace import drops as ws_drops
+from ergora.autopilot.workspace import identity as ws_identity
+from ergora.autopilot.workspace import sandbox as ws_sandbox
+
+
+def _sample_campaign_time(run: dict, ctx: ExecContext, leaf: dict, policy: dict, window_started: float | None) -> None:
+    if not (slots := trial_slots(run)) or leaf["path"] != slots.writer:
+        return
+    remaining = _tickets.remaining_wall_seconds(run, ctx, window_started)
+    _, hard, _ = _tickets.compute_leaf_timeouts({k: v["value"] for k, v in policy.items()}, remaining)
+    node = run["node_states"][leaf["path"]]
+    if (grant := node.get("timeout_grant")) and grant["round"] == run["round"]:
+        hard = max(0.0, min(hard, grant["deadline"] - measure_tick(ctx.clock), grant["deadline_epoch"] - current_epoch(ctx.clock)))
+    reserve = min(120.0, hard * 0.1)
+    node["campaign_time"] = {
+        "remaining_wall_seconds": round(remaining, 3), "effective_leaf_seconds": round(hard - reserve, 3),
+        "capture_teardown_reserve_seconds": round(reserve, 3),
+    }
+
+
+def _cleanup_staged_input_dirs(staged_dirs: list[Path], run: dict[str, Any], initial_input_seq: int) -> None:
+    for directory in staged_dirs:
+        shutil.rmtree(directory, ignore_errors=True)
+    run["input_seq"] = initial_input_seq
+
+
+def _refresh_workspace_retry_context(
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    workspace_snapshot: tuple[dict[str, Any], str | None] | None,
+) -> None:
+    retry_ctx = run["node_states"][leaf["path"]].get("retry_context")
+    if not isinstance(retry_ctx, dict) or retry_ctx.get("round") != run["round"]:
+        return
+    ws_dir = Path(run["config"]["workspace_dir"])
+    expected_ident = (run.get("initial_context") or {}).get("workspace_identity")
+    if workspace_snapshot is not None:
+        ws_ident, curr_head = workspace_snapshot
+        ws_identity.verify_workspace_identity(ws_dir, expected_ident, check_git_root=False)
+        ws_identity.verify_workspace_identity(ws_dir, ws_ident, check_git_root=False)
+    elif ws_sandbox.should_skip_candidate_git_for_acceptance(ws_dir, run["config"].get("acceptance_command")):
+        ws_identity.verify_workspace_identity(ws_dir, expected_ident, check_git_root=False)
+        curr_head = None
+    else:
+        ws_identity.verify_workspace_identity(ws_dir, expected_ident, check_git_root=True)
+        curr_head = ws_identity.git_head(ws_dir)
+    retry_ctx["current_head"] = curr_head
+    retry_ctx["head_changed"] = curr_head != retry_ctx.get("previous_start_head")
+
+
+def _compile_leaf_tasks(
+    ctx: ExecContext,
+    run: dict[str, Any],
+    leaves: list[dict[str, Any]],
+    plan: tuple[dict, dict[str, _tickets.TicketBinding]],
+    window_started: float | None = None,
+) -> list[tuple[dict[str, Any], _routing.LeafTask, dict[str, Any] | None, str, tuple[Path, dict[str, Any]] | None]]:
+    tasks: list[tuple[dict[str, Any], _routing.LeafTask, dict[str, Any] | None, str, tuple[Path, dict[str, Any]] | None]] = []
+    composition, bindings = plan
+    rule = run["config"].get("loop", {})
+    if "benchmark" in rule and run["round"] > 1:
+        seed = benchmark.read_round(ctx.run_dir, run, 1)
+        run["loop_feedback"].update(benchmark.seed_reference(rule, seed))
+    for leaf in leaves:
+        policy = bindings[leaf["path"]].timeouts
+        _sample_campaign_time(run, ctx, leaf, policy, window_started)
+        attempt_id = uuid.uuid4().hex
+        if "capability" in leaf:
+            for path in leaf["depends_on"]:
+                if _store.live_runner_outcome(ctx, run, path) is None:
+                    producer = next(item for item in run["leaves"] if item["path"] == path)
+                    _receipts.verify_leaf(ctx.state, run, producer)
+            tasks.append((leaf, _routing.LeafTask(b"", None), None, attempt_id, None))
+            continue
+        upstream, references, diagnostic, spilled_upstream, workspace_artifacts = _upstream.format_upstream_evidence(
+            ctx, run, leaf, composition=composition,
+        )
+        drop_binding = None
+        if ws_identity.workspace_authorized(run["config"], leaf):
+            _refresh_workspace_retry_context(run, leaf, ctx.workspace_snapshot)
+            drop_binding = ws_drops.create_round_evidence_dir(
+                ctx.run_dir, run["round"], attempt_id, exclusive=True,
+            )
+        drop_dir = drop_binding[0] if drop_binding is not None else None
+        task = _tasks._fit_leaf_task(run, composition, leaf, (upstream, diagnostic, drop_dir), run_dir=ctx.run_dir)
+        envelope = None
+        if (
+            _agent_receipts.requires_leaf_envelope(run, leaf, dispatch_budget=run["config"]["budget"])
+            or spilled_upstream
+            or workspace_artifacts
+        ):
+            if "owner_clock" in run and len(references) != len(leaf.get("depends_on", ())):
+                raise _routing.LeafAdmissionRejectionError(leaf["path"], "requires verified original upstream evidence")
+            envelope = {
+                "parent_run_id": run["run_id"],
+                "instance": leaf["path"],
+                "dispatch_round": run["round"],
+                "inputs_extra": run["initial_context"]["extra"],
+                "upstream": references,
+                **({"spilled_upstream": spilled_upstream} if spilled_upstream else {}),
+                **({"workspace_artifacts": workspace_artifacts} if workspace_artifacts else {}),
+            }
+        tasks.append((leaf, task, envelope, attempt_id, drop_binding))
+    return tasks
+
+
+def _stage_prepared_inputs(
+    ctx: ExecContext,
+    run: dict[str, Any],
+    tasks: list[tuple[dict[str, Any], _routing.LeafTask, dict[str, Any] | None, str, tuple[Path, dict[str, Any]] | None]],
+    manifest: dict[str, Any],
+    window_started: float | None,
+) -> tuple[
+    list[tuple[dict[str, Any], Path, _routing.LeafTask, dict[str, Any], str, list[dict[str, Any]], list[dict[str, Any]], tuple[Path, dict[str, Any]] | None]],
+    float,
+] | None:
+    limit = int(run["config"]["budget"]["max_prompt_bytes"])
+    initial_input_seq = int(run.get("input_seq", 0))
+    staged_dirs: list[Path] = []
+    prepared_items: list[
+        tuple[dict[str, Any], Path, _routing.LeafTask, dict[str, Any], str, list[dict[str, Any]], list[dict[str, Any]], tuple[Path, dict[str, Any]] | None]
+    ] = []
+    try:
+        for leaf, task, envelope, attempt_id, drop_binding in tasks:
+            if _tickets.remaining_wall_seconds(run, ctx, window_started) < 1.0:
+                _cleanup_staged_input_dirs(staged_dirs, run, initial_input_seq)
+                return None
+            input_dir = _store.allocate_input_dir(ctx.run_dir, run, leaf)
+            staged_dirs.append(input_dir)
+            if "capability" in leaf:
+                record = tool_nodes.request(ctx.state, run, leaf, attempt_id)
+                _checkpoints.require_action_approval(run, leaf, record)
+                prepared = tool_nodes.prepare(input_dir, record)
+                prepared_items.append((leaf, input_dir, _routing.LeafTask(b"", None), prepared, attempt_id, [], [], None))
+                continue
+            local_files = (
+                _agent_receipts.effective_leaf_mode(run["config"], leaf["path"], run=run) in ("task-mcp", "workspace-task-mcp")
+                and _routing._selected_route(run, leaf["path"]) is None
+            )
+            prepared = workflow_definitions.stage_manifest_input(
+                manifest,
+                leaf["path"],
+                task.content,
+                input_dir,
+                limit,
+                manifest_digest=run["manifest_digest"],
+                inventory_root=None if local_files else ctx.run_dir,
+                leaf_envelope=envelope,
+                shared_task_bytes=task.shared_size, compact_sources=task.compact_sources,
+                operator_evidence=_agent_receipts.scoped_evidence(run, leaf["path"]),
+                inlined_evidence=_agent_receipts.inlined_packet_diff(run, leaf["path"]),
+            )
+            spilled: list[dict[str, Any]] = (
+                list(envelope.get("spilled_upstream") or ()) if isinstance(envelope, dict) else []
+            )
+            ws_artifacts: list[dict[str, Any]] = (
+                list(envelope.get("workspace_artifacts") or ()) if isinstance(envelope, dict) else []
+            )
+            prepared_items.append((leaf, input_dir, task, prepared, attempt_id, spilled, ws_artifacts, drop_binding))
+        sampled_at = measure_tick(ctx.clock)
+        remaining = _tickets.remaining_wall_seconds(run, ctx, window_started)
+        if remaining < 1.0:
+            _cleanup_staged_input_dirs(staged_dirs, run, initial_input_seq)
+            return None
+    except BaseException:
+        _cleanup_staged_input_dirs(staged_dirs, run, initial_input_seq)
+        raise
+    return prepared_items, sampled_at + remaining

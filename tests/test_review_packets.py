@@ -35,6 +35,7 @@ import ergora.development.review.packets as review_packets
 import ergora.evidence.agent_sources as agent_sources
 import ergora.interfaces.cli as cli
 from ergora.agents import workflow_tools
+from ergora.autopilot import _patches, _settlement, _snapshots
 from ergora.runtime import processes
 from ergora.storage.state import State
 
@@ -1457,9 +1458,8 @@ def test_review_prepare_bounded_rename_aware_diff_preserves_canonical_inventory_
             oid = git(repo, "rev-parse", f"{ref}:{path}").decode().strip()
             assert loaded["source"][revision]["files"][path]["git_object"] == oid
             assert loaded["source"]["blobs"][oid]["text"].encode() == git(repo, "cat-file", "blob", oid)
-        from ergora.autopilot import _store
 
-        entries, _ = _store._snapshot_review_packet(pkt_dir)
+        entries, _ = _snapshots._snapshot_review_packet(pkt_dir)
         assert any("new_dir/pure.py" in item["source_paths"] and item["text"] == pure_body for item in entries)
         # Textual diff uses rename headers and is far smaller than uncompacted delete+add (~12 KB -> < 2 KB).
         diff_text = loaded["source"]["diff"]
@@ -1524,7 +1524,6 @@ def test_review_preflight_combined_utf8_limit_and_order():
 
 
 def test_diff_index_covers_canonical_rename_deletion_empty_mode_and_utf8(source, tmp_path):
-    from ergora.autopilot import _store
 
     repo, _, options = source
     (repo / "empty").touch()
@@ -1536,7 +1535,7 @@ def test_diff_index_covers_canonical_rename_deletion_empty_mode_and_utf8(source,
     review_packets.prepare(repo, destination=target, **options)
     packet = review_packets.read(target)["packet"]
     patch = packet["source"]["diff"].encode()
-    index = _store.diff_index(packet)
+    index = _patches.diff_index(packet)
     rows = {row["path"]: row for row in index["files"]}
     assert [*rows] == sorted(item["path"] for item in packet["changes"])
     assert rows["src/old.py"]["ranges"] == rows["src/renamed.py"]["ranges"]
@@ -1547,7 +1546,7 @@ def test_diff_index_covers_canonical_rename_deletion_empty_mode_and_utf8(source,
     assert all(patch[a:b].startswith(b"diff --git ") for a, b in sections)
     assert b"".join(patch[a:b] for a, b in sections) == patch
     packet["source"]["diff"] += "diff --git a/unknown b/unknown\n"
-    assert "complete patch" in _store.diff_index(packet)["fallback"]
+    assert "complete patch" in _patches.diff_index(packet)["fallback"]
 
 
 def test_review_ledger_identity_spans_collisions_and_followup_evidence():
@@ -1618,7 +1617,6 @@ def test_ledger_rejects_malformed_finding_spans(raw):
 @pytest.mark.parametrize("severity", ["P0", "P1"])
 @pytest.mark.parametrize("state", ["open", "fixed", "deferred", "disputed", "verified"])
 def test_historical_blockers_require_verified_resolution_even_with_unanimous_approval(severity, state):
-    from ergora.autopilot import _checkpoints
 
     finding = {"finding_id": "f", "severity": severity, "reviewer_instance": "root/original"}
     first = {"reviews": [{"findings": [finding], "dispositions": []}]}
@@ -1627,9 +1625,9 @@ def test_historical_blockers_require_verified_resolution_even_with_unanimous_app
     current = {"reviews": [{"reviewer_instance": "root/renamed", "findings": [], "dispositions": []}]}
     run = {"initial_context": {"prior_review": [first, followup]}, "config": {}}
     report: dict = {"all_reviews_approved": True}
-    assert not _checkpoints._can_auto_accept(run, [], report, None)
+    assert not _settlement._can_auto_accept(run, [], report, None)
     report["review_ledger"] = {"rounds": [first, followup, current], "states": {"f": state}}
-    assert _checkpoints._can_auto_accept(run, [], report, None) is (state == "verified")
+    assert _settlement._can_auto_accept(run, [], report, None) is (state == "verified")
 
 
 def test_ledger_rejects_cross_reviewer_disposition_ownership():

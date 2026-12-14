@@ -13,6 +13,8 @@ from pathlib import Path
 
 import pytest
 
+from ergora.autopilot.workspace import recovery as ws_recovery
+from ergora.autopilot.workspace import supervision as ws_supervision
 from ergora.runtime import landlock
 
 _CHILD_PROBE_SCRIPT = """
@@ -676,7 +678,6 @@ def test_fcntl_filter_launcher_overlap_aggregate_limits_and_subreaper_loss(tmp_p
     import signal
     import time
 
-    from ergora.autopilot import _workspace
 
     probe = landlock.probe_landlock()
     abi = int(probe.abi_version or 1)
@@ -804,7 +805,7 @@ def test_fcntl_filter_launcher_overlap_aggregate_limits_and_subreaper_loss(tmp_p
         "open(pid_file, 'w').write(str(c.pid))\n"
         "time.sleep(60)\n"
     )
-    reap_kill = _workspace._acceptance_reap_receipt_path(run_dir, "aidkill1")
+    reap_kill = ws_supervision._acceptance_reap_receipt_path(run_dir, "aidkill1")
     reap_kill.parent.mkdir(parents=True, exist_ok=True)
     ack_r3, ack_w3 = os.pipe()
     cmd_kill = landlock.wrap_command(
@@ -823,7 +824,7 @@ def test_fcntl_filter_launcher_overlap_aggregate_limits_and_subreaper_loss(tmp_p
         cmd_kill, cwd=str(scratch), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(ack_w3,),
     )
     os.close(ack_w3)
-    leader_path, _ = _workspace._record_acceptance_leader(
+    leader_path, _ = ws_supervision._record_acceptance_leader(
         run_dir, "aidkill1", proc3.pid, "ergora-accept-sigkill-marker", reap_receipt=reap_kill,
     )
     assert proc3.stdin is not None
@@ -840,7 +841,7 @@ def test_fcntl_filter_launcher_overlap_aggregate_limits_and_subreaper_loss(tmp_p
         proc3.wait(timeout=10)
         os.close(ack_r3)
         assert not reap_kill.exists()
-        ok_rec, detail_rec = _workspace._reconcile_acceptance_leader_file(leader_path)
+        ok_rec, detail_rec = ws_recovery._reconcile_acceptance_leader_file(leader_path)
         assert ok_rec is False and "durable whole-tree ECHILD receipt" in detail_rec
         assert leader_path.exists()
     finally:
