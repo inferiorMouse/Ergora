@@ -68,7 +68,7 @@ The original HTTP save interface `POST /api/projects/PROJECT_ID/memories` accept
 
 ReMe synchronization removes expired/deleted projections without requiring a timer. After remote retrieval, local validity and revision are rechecked, dropping hits that expired, were deleted or were corrected in flight. Remote bodies never become canonical. Watcher delays still affect remote index cleanup, so instantaneous deletion is not guaranteed; explicitly synchronize or rebuild when needed.
 
-The current database uses consolidated schema 1. **Stop old CLI tasks, the console and workers before upgrading them together and explicitly restarting.** Reopened old clients refuse the consolidated baseline, while writer-fence triggers reject already-open old writers. SQLite cannot revoke materials or caches an old reader already fetched. New and old processes must not share one home concurrently. Rollback requires the complete pre-upgrade offline backup at the original home; retain new-version data separately.
+The current database uses consolidated schema 2. **Stop old CLI tasks, the console and workers before upgrading them together and explicitly restarting.** Reopened old clients refuse the consolidated baseline, while writer-fence triggers reject already-open old writers. SQLite cannot revoke materials or caches an old reader already fetched. New and old processes must not share one home concurrently. Rollback requires the complete pre-upgrade offline backup at the original home; retain new-version data separately.
 
 ## Shared local case library
 

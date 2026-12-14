@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from fixtures.autopilot_support import _resign_run_state, native_development_config, workspace_reply
+from fixtures.autopilot_support import mutate_run, native_development_config, workspace_reply
 
 from ergora.agents import mcp, runs
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
@@ -452,6 +452,6 @@ def test_native_approval_gap_and_waiver_replay(tmp_path, repo, monkeypatch, sour
     assert accepted["status"] == "completed"
     exported = handoff.export_execution_handoff(state, rid, kind="development-work")
     assert handoff.inspect_handoff(state, rid, exported["handoff_id"]) == exported
-    _resign_run_state(state, rid, lambda doc: doc["decision_history"][-1].pop("slice_budget_waiver"))
+    mutate_run(state, rid, lambda doc: doc["decision_history"][-1].pop("slice_budget_waiver"))
     with pytest.raises(ValueError, match="audited final waiver"):
         handoff.inspect_handoff(state, rid, exported["handoff_id"])

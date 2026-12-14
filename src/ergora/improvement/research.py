@@ -303,7 +303,7 @@ def listing(state: State, project_id: str) -> dict:
 
 def cancel(state: State, project_id: str, run_id: str) -> dict:
     document = get(state, project_id, run_id)
-    with state.connect() as db:
+    with state.transaction() as db:
         db.execute("UPDATE research_runs SET cancel=1 WHERE project=? AND id=?", (project_id, run_id))
     return {"id": run_id, "cancel_requested": True, "status": document["status"]}
 
@@ -324,8 +324,7 @@ def proposal(state: State, project_id: str, proposal_id: str) -> dict:
 def review(state: State, project_id: str, proposal_id: str, status: str, expected_revision: int, reason: str) -> dict:
     if status not in ("reviewed", "dismissed") or not reason.strip():
         raise ValueError("Choose reviewed/dismissed and provide a reason")
-    with state.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
+    with state.transaction() as db:
         row = db.execute("SELECT document FROM research_proposals WHERE project=? AND id=?", (project_id, proposal_id)).fetchone()
         if row is None:
             raise ValueError("Unknown research proposal in this project")
@@ -350,8 +349,7 @@ def run(state: State, project_id: str, urls: list[str], max_bytes: int = 1_000_0
     locks = state.root / "locks"
     locks.mkdir(exist_ok=True)
     with file_lock(locks / f"research-{run_id}.lock", blocking=False):
-        with state.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with state.transaction() as db:
             row = db.execute("SELECT project,document FROM research_runs WHERE id=?", (run_id,)).fetchone()
             if row:
                 document = json.loads(row["document"])
@@ -374,7 +372,7 @@ def run(state: State, project_id: str, urls: list[str], max_bytes: int = 1_000_0
         def checkpoint():
             document["elapsed_seconds"] = elapsed_before + time.monotonic() - session_started
             document["checkpoint_epoch"] = time.time()
-            with state.connect() as db:
+            with state.transaction() as db:
                 db.execute("UPDATE research_runs SET document=? WHERE id=?", (json.dumps(document), run_id))
 
         def check():
@@ -438,8 +436,7 @@ def run(state: State, project_id: str, urls: list[str], max_bytes: int = 1_000_0
                 document.pop("inflight")
                 observation = {"url": url, "final_url": final_url, "sha": sha, "content_type": content_type, "observed": now()}
                 proposal_id = uuid.uuid5(uuid.NAMESPACE_URL, f"{project_id}/{run_id}/{url}/{sha}").hex
-                with state.connect() as db:
-                    db.execute("BEGIN IMMEDIATE")
+                with state.transaction() as db:
                     previous = db.execute("SELECT sha FROM source_heads WHERE project=? AND url=?", (project_id, url)).fetchone()
                     previous_sha = previous[0] if previous else None
                     existing = db.execute("SELECT document FROM research_proposals WHERE id=?", (proposal_id,)).fetchone()

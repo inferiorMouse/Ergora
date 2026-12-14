@@ -76,7 +76,7 @@ Ergora 在并发治理中总结出一条极关键的区分：**并非所有文�
 
 | 锁类型 | 典型位置 | 正确的持锁生命周期 | 设计原因 |
 |---|---|---|---|
-| **短元数据锁** | Temporal 或 HTTP 远端调用前后的本地 `state.json` / `intent` / `receipt` 锁 | 拿锁 -> 同步读写本地 intent -> **在任何 `await` 或网络 RPC 前释放锁** -> 返回后短暂拿锁 CAS 提交回执 | 跨 15 秒 HTTP 或 Temporal RPC 持续持阻塞锁会饿死并发 `status` 读取，甚至导致紧急人工 `STOP` 报 `BlockingIOError`。 |
+| **短元数据锁** | Temporal 或 HTTP 远端调用前后的SQLite 运行事务及本地意图或回执锁 | 拿锁 -> 同步读写本地 intent -> **在任何 `await` 或网络 RPC 前释放锁** -> 返回后短暂拿锁 CAS 提交回执 | 跨 15 秒 HTTP 或 Temporal RPC 持续持阻塞锁会饿死并发 `status` 读取，甚至导致紧急人工 `STOP` 报 `BlockingIOError`。 |
 | **进程守护锁** | `improvement/kernel.py` 中继承的进程守护文件描述符 | 在持有原生进程及清理期间保留 |
 
 明确区分这两类锁，才能同时避免“锁太宽导致阻塞停机”与“误拆围栏锁导致竞态失控”两种极端错误。

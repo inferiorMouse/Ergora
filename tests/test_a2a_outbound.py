@@ -209,7 +209,7 @@ def test_validate_bearer_token_rejects_non_printable_control_whitespace_and_non_
     [
         "!" * 32,
         "~" * 32,
-        _TEST_TOKEN,
+        pytest.param(_TEST_TOKEN, id="generated"),
         "A0!#$%&'*+-.^_`|~aZ9012345678901",
     ],
 )

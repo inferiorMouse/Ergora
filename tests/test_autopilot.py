@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -15,9 +16,9 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from weakref import WeakValueDictionary
 
 import pytest
+from fixtures import autopilot_support as persistence
 from fixtures.autopilot_support import CLEAN_REVIEW, install_reader, install_training_dag, install_workspace_workflow
 from fixtures.workflow_support import (
     EXAMPLES,
@@ -196,6 +197,9 @@ def test_auto_accept_uses_required_reviews(
         },
         options=engine.StartOptions(leaf_runner=review),
     )
+    directory = _store.run_dir(state, run["run_id"])
+    retired = {"state.json", "events.jsonl", "leaf-bindings.json", "timeout-policies.json", ".state.lock", ".events.lock"}
+    assert retired.isdisjoint(path.name for path in directory.iterdir())
     report = run["acceptance_report"]
     assert (run["status"], report["all_reviews_approved"]) == (expected_status, expected_status == "completed")
     assert run["round"] == expected_round
@@ -866,11 +870,11 @@ def test_saved_checkpoint_requires_a_numeric_expiry_without_blocking_stop(tmp_pa
     run_dir.mkdir(parents=True)
     pending = {"decision_id": "fixture-decision", "node": "root/check", "short_node": "check",
                "phase": "before", "expires_at": "1970-01-01T00:01:39.750000Z", **expiry}
-    saved = _store.save_run_state(run_dir, {**_RUN_FORMAT, "run_id": run_id,
+    saved = persistence.seed_run(run_dir, {**_RUN_FORMAT, "run_id": run_id,
                                             "status": "awaiting_decision", "round": 1, "decision_history": [],
                                             "pending_decision": pending})
-    state_path = run_dir / "state.json"
-    original = state_path.read_bytes()
+    saved = _store.save_run_state(run_dir, saved)
+    original = persistence.document(run_dir)
 
     def clock():
         return 100.0
@@ -880,11 +884,11 @@ def test_saved_checkpoint_requires_a_numeric_expiry_without_blocking_stop(tmp_pa
             engine.inspect_run(state, run_id, clock=clock)
         with pytest.raises(ValueError, match="expires_at_epoch must be a finite number"):
             engine.decide_run(state, run_id, "abort", engine.DecisionOptions(clock=clock))
-        assert state_path.read_bytes() == original and not (run_dir / "events.jsonl").exists()
+        assert persistence.document(run_dir) == original and not persistence.events(run_dir)
         stopped = engine.stop_run(state, run_id, reason="fixture STOP", clock=clock)
         assert stopped["run_id"] == stopped["stop_request"]["run_id"] == run_id
         assert stopped["status"] == "stopped" and stopped["stop_reason"] == "fixture STOP"
-        assert [event["event"] for event in engine.read_run_events(state, run_id)["events"]] == ["run_stopped"]
+        assert [event["event"] for event in engine.read_run_events(state, run_id)["events"]] == ["stop_requested", "run_stopped"]
         return
 
     observed = engine.inspect_run(state, run_id, clock=clock)
@@ -892,9 +896,8 @@ def test_saved_checkpoint_requires_a_numeric_expiry_without_blocking_stop(tmp_pa
         "attempt_total_leaf_wall_ms": 0, "total_leaf_wall_ms": 0, "total_prompt_bytes": 0, "completed_leaves": 0, "round_index": 1,
     }
     assert observed == ({**saved, "checkpoint_overdue": True} if overdue else saved)
-    assert state_path.read_bytes() == original
-    assert not (run_dir / ".state.lock").exists()
-    assert not (run_dir / "events.jsonl").exists()
+    assert persistence.document(run_dir) == original
+    assert not persistence.events(run_dir)
 
 
 def test_non_readonly_leaf_never_silently_escalates_permissions(tmp_path: Path):
@@ -1229,7 +1232,9 @@ def test_fail_closed_verdict_revise_flows_paused_auto_release_budget_and_list_re
     # list_runs / list_profiles / list_sessions survive corrupted sibling entries
     bad_run = state.root / "autopilot" / "runs" / "deadbeef1234"
     bad_run.mkdir(parents=True)
-    (bad_run / "state.json").write_text("{corrupt", encoding="utf-8")
+    persistence.seed_run(bad_run)
+    with state.transaction() as db:
+        db.execute("UPDATE autopilot_runs SET document='{' WHERE run_id=?", (bad_run.name,))
     assert len(engine.list_runs(state)) >= 3
 
     bad_prof = state.root / "autopilot" / "profiles" / "corrupt.json"
@@ -1484,22 +1489,8 @@ def test_r3_allowlist_conflicts_recursion_credentials_caps_and_tui_supervisor_ha
     with pytest.raises(ValueError, match="already terminal"):
         engine.stop_run(state, unapproved["run_id"], clock=clock)
 
-    # _append_event rejects symlink & _load_run_state rejects run_id mismatch
-    ev_dir = tmp_path / "ev"
-    ev_dir.mkdir()
-    target_ev = tmp_path / "other.log"
-    target_ev.write_text("", encoding="utf-8")
-    (ev_dir / "events.jsonl").symlink_to(target_ev)
-    with pytest.raises(ValueError, match="symlink"):
-        _events.append_event(ev_dir, "test", {})
-
     mismatch_dir = state.root / "autopilot" / "runs" / "aaaaaaaaaaaa"
-    mismatch_dir.mkdir(parents=True)
-    bad_body = {"schema_version": 1, "kind": "autopilot-run", "run_id": "bbbbbbbbbbbb"}
-    (mismatch_dir / "state.json").write_text(
-        json.dumps({**bad_body, "state_sha256": canonical_sha256(bad_body)}),
-        encoding="utf-8",
-    )
+    persistence.seed_run(mismatch_dir, {"run_id": "bbbbbbbbbbbb"})
     with pytest.raises(ValueError, match="Corrupted Autopilot run state"):
         engine.inspect_run(state, "aaaaaaaaaaaa")
 
@@ -2195,7 +2186,7 @@ def test_workspace_leaf_and_inactive_tui_keep_their_gates(tmp_path):
         options=engine.StartOptions(auto_advance=False),
     )
     ro_dir = state.root / "autopilot" / "runs" / ro_run["run_id"]
-    ro_state = json.loads((ro_dir / "state.json").read_text(encoding="utf-8"))
+    ro_state = persistence.document(ro_dir)
     ro_state["leaves"][0]["readonly_safe"] = False
     _store.save_run_state(ro_dir, ro_state)
     gated = engine.advance_run(state, ro_run["run_id"], leaf_runner=should_not_run)
@@ -2444,7 +2435,7 @@ print(json.dumps({{"type": "turn.completed"}}))
     stopped_orphan = engine.stop_run(state, orphan_run["run_id"], reason="Direct operator stop")
     assert stopped_orphan["status"] == "stopped"
     assert stopped_orphan["reconciliation"]["agent_run_id"] == orphan_ticket.agent_run_id
-    orphan_events = [json.loads(line) for line in (orphan_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    orphan_events = persistence.events(orphan_dir)
     assert any(
         ev["event"] == "run_stopped" and ev["details"].get("unreconciled_agent_run_id") == orphan_ticket.agent_run_id
         for ev in orphan_events
@@ -3153,7 +3144,7 @@ def test_task_mcp_mode_config_cli_dispatch_and_fail_closed_guard(
     roundtripped = profiles.parse_config_bytes(profiles.export_profile_yaml(saved).encode("utf-8"), ".yaml")
     assert roundtripped["mode"] == "task-mcp"
 
-    # CLI --mode task-mcp pins project_revision in state.json
+    # CLI --mode task-mcp pins project_revision in the run document
     base_json = tmp_path / "base.json"
     base_json.write_text(
         json.dumps({"project": "ap-proj", "workflow": "evidence-report", "goal": "CLI mode override",
@@ -3610,7 +3601,7 @@ print(json.dumps({{"type": "turn.completed"}}))
     monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "empty-codex-home"))
 
-    # Complete flow/map, then pre-dispatch both analysis/design + analysis/profile under .state.lock
+    # Complete flow/map, then pre-dispatch both analysis/design + analysis/profile under the coordinator lock
     run = engine.start_run(
         state,
         raw_config={
@@ -3859,22 +3850,24 @@ def test_archived_status_counts_retained_attempts_without_measured_prompt_sizes(
     retained = {"status": "completed", "last_run_id": "first", "elapsed_seconds": 0.25}
     second = {**retained, "last_run_id": "second", "elapsed_seconds": None}
     _store.save_run_state(directory, {
-        **_RUN_FORMAT, "run_id": run_id, "round": 2, "status": "completed",
+        **persistence.seed_run(directory), **_RUN_FORMAT, "run_id": run_id, "round": 2, "status": "completed",
         "round_history": [{"round": 1, "node_states": {"root/a": retained}}],
         "node_states": {"root/a": retained, "root/b": second},
     })
-    raw = (directory / "state.json").read_bytes()
+    raw = persistence.document(directory)
     assert engine.inspect_run(state, run_id)["resource_meter"] == {
         "completed_leaves": 2, "round_index": 2, "attempt_total_leaf_wall_ms": None, "total_leaf_wall_ms": None, "total_prompt_bytes": None,
     }
-    assert (directory / "state.json").read_bytes() == raw
+    assert persistence.document(directory) == raw
 
 
 def test_retry_meter_marks_missing_historical_measurements_unavailable(tmp_path):
     node = {"status": "completed", "attempts": 2, "last_run_id": "second", "elapsed_seconds": 0.5}
     run = {"node_states": {"root/author": node}}
-    (tmp_path / "events.jsonl").write_text('{"event":"leaf_failed","details":null}\n', encoding="utf-8")
-    meter = _store.resource_summary(run, tmp_path)
+    directory = tmp_path / "autopilot" / "runs" / "aabbccddeeff"
+    persistence.seed_run(directory)
+    _events.append_event(directory, "leaf_failed", {})
+    meter = _store.resource_summary(run, directory)
     assert meter["total_leaf_wall_ms"] == 500
     assert meter["attempt_total_leaf_wall_ms"] is None
 
@@ -3884,25 +3877,22 @@ def test_event_page_preserves_recorded_sequences_and_journal_order(tmp_path: Pat
     run_id = "0123456789abcdef"
     run_dir = state.root / "autopilot" / "runs" / run_id
     run_dir.mkdir(parents=True)
-    _store.save_run_state(run_dir, {**_RUN_FORMAT, "run_id": run_id})
-    (run_dir / "events.jsonl").write_bytes(
-        b'{"seq":9,"event":"first"}\n\ninvalid journal record\n{"seq":3,"event":"second"}\n'
-        b'{"seq":8,"event":"third"}\n{"seq":2,"event":"last"}\n'
-    )
+    persistence.seed_run(run_dir, _RUN_FORMAT)
+    entries = [_events.append_event(run_dir, name, {}) for name in ("first", "second", "third", "last")]
 
     def read_page(after: int, limit: int) -> dict:
         assert cli.main(["--home", str(state.root), "workflow", "autopilot", "events", run_id,
                          "--after", str(after), "--limit", str(limit)]) == 0
         return json.loads(capsys.readouterr().out)
 
-    common = {"schema_version": 1, "run_id": run_id, "latest_seq": 2, "total_events": 4}
+    common = {"schema_version": 1, "run_id": run_id, "latest_seq": 4, "total_events": 4}
     assert read_page(0, 3) == {
-        **common, "after_seq": 0, "limit": 3, "last_seq": 2, "truncated": True, "has_more": False,
-        "events": [{"seq": 3, "event": "second"}, {"seq": 8, "event": "third"}, {"seq": 2, "event": "last"}],
+        **common, "after_seq": 0, "limit": 3, "last_seq": 4, "truncated": True, "has_more": False,
+        "events": entries[1:],
     }
-    assert read_page(3, 1) == {
-        **common, "after_seq": 3, "limit": 1, "last_seq": 9, "truncated": False, "has_more": True,
-        "events": [{"seq": 9, "event": "first"}],
+    assert read_page(1, 1) == {
+        **common, "after_seq": 1, "limit": 1, "last_seq": 2, "truncated": False, "has_more": True,
+        "events": entries[1:2],
     }
     assert read_page(10, 1) == {
         **common, "after_seq": 10, "limit": 1, "last_seq": 10, "truncated": False, "has_more": False, "events": [],
@@ -3916,35 +3906,16 @@ def test_event_page_discards_unselected_records(tmp_path: Path, monkeypatch, aft
     run_id = "0123456789abcdef"
     run_dir = state.root / "autopilot" / "runs" / run_id
     run_dir.mkdir(parents=True)
-    _store.save_run_state(run_dir, {**_RUN_FORMAT, "run_id": run_id})
+    persistence.seed_run(run_dir, _RUN_FORMAT)
     count = 200
-    with (run_dir / "events.jsonl").open("w", encoding="utf-8") as journal:
-        for seq in range(1, count + 1):
-            journal.write(json.dumps({"seq": seq, "event": "progress", "details": {"text": "x" * 1024}}) + "\n")
-
-    class TrackedEvent(dict[str, Any]):
-        pass
-
-    parse = _events._parse_event_line
-    retained: WeakValueDictionary[int, TrackedEvent] = WeakValueDictionary()
-    peak = 0
-
-    def track(raw: bytes | None) -> dict[str, Any] | None:
-        nonlocal peak
-        parsed = parse(raw)
-        if parsed is None:
-            return None
-        event = TrackedEvent(parsed)
-        retained[event["seq"]] = event
-        peak = max(peak, len(retained))
-        return event
-
-    monkeypatch.setattr(_events, "_parse_event_line", track)
+    with state.transaction() as db:
+        for _ in range(count):
+            _events.insert(db, run_id, "progress", {"text": "x" * 1024})
+        db.execute("UPDATE autopilot_events SET document='invalid' WHERE run_id=? AND seq=1", (run_id,))
     page = engine.read_run_events(state, run_id, after_seq=after, limit=limit)
     first = after + 1 if after else count - limit + 1
     assert [event["seq"] for event in page["events"]] == list(range(first, first + limit))
     assert page["total_events"] == count
-    assert peak <= limit + 2
 
 
 def test_event_journal_bounds_sanitization_and_tui_cache(tmp_path: Path):
@@ -3964,19 +3935,7 @@ def test_event_journal_bounds_sanitization_and_tui_cache(tmp_path: Path):
     assert ev_huge["seq"] == 4
     assert ev_huge["details"].get("_truncated") is True
     assert ev_next["seq"] == 5
-    raw_lines = (run_dir / "events.jsonl").read_bytes().splitlines()
-    assert all(len(line) <= _events.MAX_EVENT_LINE_BYTES for line in raw_lines)
-
-    # A journal without sequence numbers cannot establish an append position.
-    unsequenced = tmp_path / "unsequenced"
-    unsequenced.mkdir()
-    (unsequenced / "events.jsonl").write_bytes(b'{"event":"note"}\n')
-    with pytest.raises(ValueError, match="sequence number"):
-        _events.append_event(unsequenced, "run_completed", {"round": 1})
-
-    # Oversized raw line injected externally into events.jsonl is skipped safely without OOM
-    with (run_dir / "events.jsonl").open("ab") as handle:
-        handle.write(b'{"seq":99,"event":"corrupt","details":{"x":"' + b"Z" * 320_000 + b'"}}\n')
+    assert all(len(json.dumps(event).encode()) <= _events.MAX_EVENT_LINE_BYTES for event in persistence.events(run_dir))
     after_corrupt = _events.append_event(run_dir, "run_completed", {"round": 1})
     assert after_corrupt["seq"] >= 6
     read_back = engine.read_run_events(state, run["run_id"], after_seq=0, limit=200)
@@ -9247,3 +9206,151 @@ def test_preflight_reopens_frozen_attestation_with_explicit_skill_and_four_leave
     run["initial_context"]["preflight"]["summary"]["items"].clear()
     with pytest.raises(ValueError, match="digest"):
         _dispatch._opening_task(run, run["leaves"][0], 1)
+
+
+def test_fenced_run_writes_and_event_callbacks(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    state, _ = _make_project(tmp_path)
+    run = engine.start_run(state, raw_config={"project": "demo-proj", "workflow": "evidence-report", "goal": "Review"},
+                           options=engine.StartOptions(auto_advance=False))
+    directory, stale = _store.load_run_state(state, run["run_id"])
+    updated = engine.append_note(state, run["run_id"], "Keep this note")
+    assert updated["fencing_epoch"] == stale["fencing_epoch"] + 1
+    with pytest.raises(engine.AutopilotConflictError, match="Stale"):
+        _store.save_run_state(directory, stale)
+    assert engine.inspect_run(state, run["run_id"]) == updated
+
+    observed = []
+    def observe(entry):
+        with state.transaction() as db:
+            row = db.execute("SELECT document FROM autopilot_events WHERE run_id=? AND seq=?",
+                             (directory.name, entry["seq"])).fetchone()
+            observed.append(json.loads(row[0]))
+
+    def publish(index):
+        return _events.append_event(directory, "progress", {"index": index}, on_event=observe, decision_slot=("one", 0))
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        repeated = list(workers.map(publish, range(8)))
+        distinct = list(workers.map(lambda n: _events.append_event(directory, "progress", {"n": n}), range(16)))
+    assert observed == [repeated[0]] and repeated == observed * 8
+    seq = repeated[0]["seq"]
+    assert sorted(event["seq"] for event in distinct) == list(range(seq + 1, seq + 17))
+    assert [ev["seq"] for ev in persistence.events(directory)] == list(range(1, seq + 17))
+    stopped = engine.stop_run(state, directory.name)
+    with pytest.raises(engine.AutopilotConflictError):
+        _store.delete_run(state, directory.name, updated["fencing_epoch"])
+    _store.delete_run(state, directory.name, stopped["fencing_epoch"])
+    assert engine.list_runs(state) == [] and persistence.events(directory) == []
+    with pytest.raises(engine.AutopilotConflictError):
+        _store.save_run_state(directory, stopped)
+
+
+def test_opening_and_dispatch_events_roll_back_with_the_run(tmp_path, monkeypatch):
+    state, _ = _make_project(tmp_path)
+    cfg = {"project": "demo-proj", "workflow": "evidence-report", "goal": "Review"}
+    observed = []
+    with state.transaction() as db:
+        db.execute("""CREATE TRIGGER interrupt_event BEFORE INSERT ON autopilot_events
+                      WHEN NEW.event IN ('round_started', 'leaf_dispatched')
+                      BEGIN SELECT RAISE(ABORT, 'interrupted'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
+        engine.start_run(state, raw_config=cfg, options=engine.StartOptions(on_event=observed.append))
+    assert engine.list_runs(state) == [] and not observed
+    with state.transaction() as db:
+        assert db.execute("SELECT count(*) FROM autopilot_events").fetchone()[0] == 0
+        db.execute("DROP TRIGGER interrupt_event")
+    run = engine.start_run(state, raw_config=cfg, options=engine.StartOptions(auto_advance=False))
+    directory = _store.run_dir(state, run["run_id"])
+    before = persistence.document(directory)
+    with state.transaction() as db:
+        db.execute("""CREATE TRIGGER interrupt_dispatch BEFORE INSERT ON autopilot_events WHEN NEW.event='leaf_dispatched'
+                      BEGIN SELECT RAISE(ABORT, 'interrupted'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
+        engine.advance_run(state, run["run_id"], leaf_runner=lambda _: pytest.fail("uncommitted dispatch"))
+    assert persistence.document(directory) == before
+    assert [ev["event"] for ev in persistence.events(directory)] == ["run_started", "round_started"]
+
+
+def test_run_and_event_survive_process_exit_at_commit(tmp_path):
+    state, _ = _make_project(tmp_path)
+    original = engine.start_run(
+        state, raw_config={"project": "demo-proj", "workflow": "evidence-report", "goal": "Review"},
+        options=engine.StartOptions(auto_advance=False),
+    )
+    directory = _store.run_dir(state, original["run_id"])
+    code = """import os, sys
+from pathlib import Path
+from ergora.storage.state import State
+from ergora.autopilot import _events, _store
+state = State(Path(sys.argv[1]))
+directory, run = _store.load_run_state(state, sys.argv[2])
+if sys.argv[3] == "rollback":
+    with state.transaction() as db:
+        db.execute("UPDATE autopilot_runs SET fencing_epoch=99 WHERE run_id=?", (directory.name,))
+        _events.insert(db, directory.name, "uncommitted", {})
+        os._exit(17)
+run["feedback_notes"].append({"note": "committed"})
+_store.save_run_state(directory, run)
+_events.append_event(directory, "committed", {})
+os._exit(17)
+"""
+    for phase in ("rollback", "commit"):
+        child = subprocess.run([sys.executable, "-c", code, str(state.root), directory.name, phase], timeout=20)
+        assert child.returncode == 17
+        reopened = State(state.root, read_only=True)
+        snapshot = engine.inspect_run(reopened, directory.name)
+        events = engine.read_run_events(reopened, directory.name)["events"]
+        if phase == "rollback":
+            assert snapshot == original and len(events) == 2
+        else:
+            assert snapshot["fencing_epoch"] == original["fencing_epoch"] + 1
+            assert snapshot["feedback_notes"] == [{"note": "committed"}]
+            assert events[-1]["event"] == "committed" and events[-1]["seq"] == 3
+            with pytest.raises(engine.AutopilotConflictError):
+                _store.save_run_state(directory, original)
+
+
+def test_stop_committed_after_final_review_blocks_automatic_completion(tmp_path, monkeypatch):
+    state, _ = _make_project(tmp_path)
+    save = _store.save_run_state
+
+    def stop_at_commit(directory, run, **kwargs):
+        if run["status"] == "completed":
+            _store.write_stop_flag(directory, run["run_id"], "stop before completion")
+        return save(directory, run, **kwargs)
+
+    monkeypatch.setattr(_store, "save_run_state", stop_at_commit)
+    with pytest.raises(engine.AutopilotConflictError, match="STOP"):
+        engine.start_run(state, raw_config={
+            "project": "demo-proj", "workflow": "evidence-report", "goal": "Summarize results", "auto_accept": True,
+        }, options=engine.StartOptions(leaf_runner=lambda _: {"status": "succeeded", "result": {"verdict": "approve"}}))
+    summary, = engine.list_runs(state)
+    assert summary["status"] == "stopped"
+    assert "run_completed" not in {e["event"] for e in engine.read_run_events(state, summary["run_id"])["events"]}
+
+
+def test_interrupted_auto_acceptance_can_publish_the_terminal_event_on_resume(tmp_path):
+    state, _ = _make_project(tmp_path)
+    calls = []
+
+    def review(request):
+        calls.append(request["leaf"]["path"])
+        return {"status": "succeeded", "result": {"verdict": "approve"}}
+
+    with state.transaction() as db:
+        db.execute("""CREATE TRIGGER interrupt_completion BEFORE INSERT ON autopilot_events
+                      WHEN NEW.event='run_completed' BEGIN SELECT RAISE(ABORT, 'interrupted'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
+        engine.start_run(state, raw_config={
+            "project": "demo-proj", "workflow": "evidence-report", "goal": "Summarize results", "auto_accept": True,
+        }, options=engine.StartOptions(leaf_runner=review))
+    summary, = engine.list_runs(state)
+    assert summary["status"] == "running"
+    launches = list(calls)
+    with state.transaction() as db:
+        db.execute("DROP TRIGGER interrupt_completion")
+    completed = engine.advance_run(state, summary["run_id"], leaf_runner=review)
+    assert completed["status"] == "completed" and calls == launches
+    assert [e["event"] for e in engine.read_run_events(state, summary["run_id"])["events"]].count("run_completed") == 1

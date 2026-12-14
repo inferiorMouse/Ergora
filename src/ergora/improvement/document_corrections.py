@@ -671,11 +671,10 @@ def complete_native(state: State, project_id: str, proposal_id: str, run_id: str
                 if remaining() <= 0:
                     raise ValueError('Original native deadline ended before suggestion completion')
                 value = check_native(state, project_id, proposal_id, run_id)
-                project = state.project(project_id)
-                if project['revision'] != task['revision'] or project.get('correction_suggestions_enabled', True) is not True:
-                    raise ValueError('Project correction preference/revision changed during the native turn')
                 with state.connect() as db:
-                    _current(state, db, task)
+                    project = _current(state, db, task)
+                if project.get('correction_suggestions_enabled', True) is not True:
+                    raise ValueError('Project correction preference/revision changed during the native turn')
                 if remaining() <= 0:
                     raise ValueError('Original native deadline ended before suggestion publication')
                 if value['candidate_digest'] is None:
@@ -697,12 +696,10 @@ def complete_native(state: State, project_id: str, proposal_id: str, run_id: str
                         raise ValueError('Original native allowance ended before final eligibility')
                     # This final positive admission comes after all provisional
                     # candidate/outcome I/O. It does not modify frozen D, N or R.
-                    _original(state, task)
-                    project = state.project(project_id)
+                    with state.connect() as db:
+                        project = _current(state, db, task)
                     if project.get('correction_suggestions_enabled', True) is not True:
                         raise ValueError('Project correction suggestions changed before final eligibility')
-                    with state.connect() as db:
-                        _current(state, db, task)
                     allowance = remaining()
                     if allowance <= 0:
                         raise ValueError('Original native deadline/stop denied final eligibility')
@@ -823,17 +820,22 @@ def withdraw(state: State, project_id: str, value: dict, *, reason: str) -> dict
     return status(state, project_id, value)
 
 
-def _current(state: State, db, task: dict) -> None:
+def _current_project(db, task: dict) -> dict:
+    row = db.execute('SELECT document FROM projects WHERE id=?', (task['project'],)).fetchone()
+    if not row or (project := json.loads(row[0]))['revision'] != task['revision']:
+        raise ValueError('Project revision changed; prepare a fresh preview and consent')
+    return project
+
+
+def _current(state: State, db, task: dict) -> dict:
     _original(state, task)
     if task['parent'] is not None and _parent_observation(task['parent']) != task['parent']:
         raise ValueError('Parent document lineage changed; prepare a fresh full preview and consent')
-    row = db.execute('SELECT document FROM projects WHERE id=?', (task['project'],)).fetchone()
-    project = json.loads(row[0]) if row else None
-    if project is None or project['revision'] != task['revision']:
-        raise ValueError('Project revision changed; prepare a fresh preview and consent')
+    project = _current_project(db, task)
     limit = task['max_material_bytes'] - len(task['correction']['text'].encode('utf-8'))
     if _snapshot(project, task['baseline']['file']['path'], limit) != task['baseline']:
         raise ValueError('Document source/HEAD/rules/mode/path changed; prepare a fresh full diff and consent')
+    return project
 
 
 def apply(state: State, project_id: str, value: dict, *, revision: int, candidate_digest: str,
@@ -862,7 +864,6 @@ def apply(state: State, project_id: str, value: dict, *, revision: int, candidat
         if checked != value:
             raise ValueError('Original document input/result/candidate changed; inspect a fresh proposal')
         with _parent_lock(task['parent']), state.connect() as db:
-            db.execute('BEGIN IMMEDIATE')
             _current(state, db, task)
             relative = bundles.relative_path(value['change']['path'], 'Project document')
             with _parent_fd(repo, relative) as parent:
@@ -877,14 +878,15 @@ def apply(state: State, project_id: str, value: dict, *, revision: int, candidat
                         os.fsync(stream.fileno())
                     _current(state, db, task)
                     decision = {'action': 'apply', 'candidate_digest': candidate_digest, 'base_sha256': base_sha256,
-                                'scope_sha256': scope_sha256, 'revision': revision, 'at': now(),
-                                'staged': staged, 'stage_identity': stage_identity}
+                                'scope_sha256': scope_sha256, 'revision': revision, 'at': now(), 'staged': staged, 'stage_identity': stage_identity}
                     _consume(slot, value, decision)
                     _publish(slot / 'decision', decision)
                     attempt = {'decision_sha256': _hash(decision), 'candidate_digest': candidate_digest, 'at': now()}
                     _publish(slot / 'attempt', attempt)
                     _current(state, db, task)
-                    os.replace(staged, relative.name, src_dir_fd=parent, dst_dir_fd=parent)
+                    with state.transaction() as writer:
+                        _current_project(writer, task)
+                        os.replace(staged, relative.name, src_dir_fd=parent, dst_dir_fd=parent)
                     os.fsync(parent)
                     actual = _file(repo, relative.as_posix(), task['max_material_bytes'])
                     if any(actual[key] != value['change']['after'][key] for key in ('sha256', 'mode', 'text')):

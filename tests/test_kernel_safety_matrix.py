@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from fixtures import autopilot_support as persistence
 from fixtures.review_support import make_restricted_composition_prepared
 from fixtures.workflow_support import EXAMPLES, child, definition, grant, imported, leaf, ref
 
@@ -20,7 +21,6 @@ from ergora.definitions import agents, workflows
 from ergora.definitions.graph_contracts import RouteBlocked
 from ergora.graph import task_acceptance
 from ergora.runtime import budget_clock, processes
-from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import State
 
 EPOCH = 1_700_000_000
@@ -289,11 +289,7 @@ def test_auto_accept_requires_independent_review(
         assert engine.inspect_run(state, run["run_id"])["status"] == "awaiting_acceptance"
     if status == "completed" and verdicts:
         run_id = run["run_id"]
-        path = state.root / "autopilot" / "runs" / run_id / "state.json"
-        reordered = json.loads(path.read_bytes())
-        reordered.pop("state_sha256")
-        reordered["leaves"].reverse()
-        path.write_text(json.dumps({**reordered, "state_sha256": canonical_sha256(reordered)}), encoding="utf-8")
+        persistence.mutate_run(state, run_id, lambda doc: doc["leaves"].reverse())
         with pytest.raises(ValueError, match="leaves do not match frozen manifest agent instance order"):
             handoff.export_execution_handoff(state, run_id, kind="development-work")
 
@@ -449,18 +445,16 @@ def test_bounded_readback_keeps_deterministic_cursors(project_base: tuple[State,
     run = engine.start_run(state, raw_config=_config(), options=engine.StartOptions(auto_advance=False))
     run_id = run["run_id"]
     directory = state.root / "autopilot" / "runs" / run_id
-    journal = directory / "events.jsonl"
     first = _events.append_event(directory, "matrix", {"summary": "first"})
-    oversized = {**first, "seq": first["seq"] + 1, "event": "oversized", "details": {"pad": "x" * 300_000}}
-    with journal.open("ab") as stream:
-        stream.write((json.dumps(oversized) + "\n").encode("utf-8"))
+    oversized = _events.append_event(directory, "oversized", {"pad": "x" * 300_000})
+    assert oversized["details"]["_truncated"]
     second = _events.append_event(directory, "matrix", {"summary": "second"})
     third = _events.append_event(directory, "matrix", {"summary": "third"})
     assert first["seq"] < oversized["seq"] < second["seq"] < third["seq"]
-    raw = journal.read_bytes()
+    raw = persistence.events(directory)
 
     cursor = first["seq"]
-    for expected, has_more in [(second, True), (third, False)]:
+    for expected, has_more in [(oversized, True), (second, True), (third, False)]:
         page = engine.read_run_events(state, run_id, after_seq=cursor, limit=1)
         assert page == engine.read_run_events(State(state.root), run_id, after_seq=cursor, limit=1)
         assert page["events"] == [expected] and page["has_more"] is has_more
@@ -469,5 +463,5 @@ def test_bounded_readback_keeps_deterministic_cursors(project_base: tuple[State,
         cursor = page["last_seq"]
     empty = engine.read_run_events(state, run_id, after_seq=cursor, limit=1)
     assert empty["events"] == [] and empty["last_seq"] == cursor
-    assert engine.read_recent_run_events(state, run_id, limit=3) == [first, second, third]
-    assert journal.read_bytes() == raw
+    assert engine.read_recent_run_events(state, run_id, limit=3) == [oversized, second, third]
+    assert persistence.events(directory) == raw

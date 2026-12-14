@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from fixtures import autopilot_support as persistence
 from fixtures.gpu_support import _setup, fake_pool
 
 from ergora.runtime import processes
@@ -91,7 +92,8 @@ def test_local_stops_and_reaps_detached_descendant(tmp_path, stop):
     command = (
         "import os,pathlib,subprocess,sys,time;"
         f"p=subprocess.Popen([sys.executable,'-c',{child!r}],start_new_session=True);"
-        "pathlib.Path('spawned').write_text(f'{p.pid} {os.getppid()}');time.sleep(60)"
+        "pathlib.Path('starting').write_text(f'{p.pid} {os.getppid()}');"
+        "os.replace('starting','spawned');time.sleep(60)"
     )
     runner = get_job_runner("local", directory=tmp_path)
     handle = runner.submit(
@@ -420,7 +422,6 @@ def test_missing_kubectl_fails_visibly(tmp_path):
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux GPU lease coordination")
 def test_graph_gpu_probe_queue_stop_release_and_cold_reconciliation(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
-    from types import SimpleNamespace
     from uuid import uuid4
 
     from ergora.agents import job_tool
@@ -429,7 +430,10 @@ def test_graph_gpu_probe_queue_stop_release_and_cold_reconciliation(tmp_path):
 
     repo = tmp_path / "repo"
     repo.mkdir()
-    state = SimpleNamespace(root=tmp_path, project=lambda _: {"revision": 2, "repo": str(repo)})
+    from ergora.storage.state import State
+    state = State(tmp_path)
+    with state.transaction() as db:
+        db.execute("INSERT INTO projects VALUES (?,?)", ("sample", json.dumps({"revision": 2, "repo": str(repo)})))
     with fake_pool(tmp_path / "pool", count=1) as (pool, config, _):
         selection = {"configuration": config, "session_id": pool.session["session_id"], "runtime_sha256": gpu_pool.runtime_source_sha256(),
                      "ordered_device_uuids": config["device_uuids"]}
@@ -448,7 +452,7 @@ def test_graph_gpu_probe_queue_stop_release_and_cold_reconciliation(tmp_path):
         run = {"kind": "autopilot-run", "schema_version": 1, "run_id": run_id, "project": "sample",
                "project_revision": 2, "round": 3, "status": "running", "in_flight_leaves": [entry],
                "config": {"budget": {"wall_seconds": 60}}, "admission": {"tool_clock": tool_nodes.grant_clock(60)}}
-        _store.save_run_state(directory, run)
+        run = persistence.seed_run(directory, run)
         stop_run, stop_queue = threading.Event(), threading.Event()
         pid_file = repo / "pid"
         code = ("import pathlib,subprocess,sys,time;"
@@ -467,10 +471,10 @@ def test_graph_gpu_probe_queue_stop_release_and_cold_reconciliation(tmp_path):
         with pytest.raises(ValueError, match="live diagnosis"):
             tool_nodes.submit_exploratory_probe(state, run_id, uuid4().hex, [], operation_id=uuid4().hex,
                                                 stop_requested=lambda: False, deadline=time.monotonic() + 300)
-        _store.save_run_state(directory, {**run, "in_flight_leaves": [{**entry, "window_deadline": time.monotonic() - 1}]})
+        expired = _store.save_run_state(directory, {**run, "in_flight_leaves": [{**entry, "window_deadline": time.monotonic() - 1}]})
         with pytest.raises(ValueError, match="deadline expired"):
             submit(uuid4().hex, "", stop_run)
-        _store.save_run_state(directory, run)
+        _store.save_run_state(directory, {**run, "fencing_epoch": expired["fencing_epoch"]})
         with ThreadPoolExecutor(2) as workers:
             running = workers.submit(submit, uuid4().hex, code, stop_run)
             try:
@@ -489,7 +493,7 @@ def test_graph_gpu_probe_queue_stop_release_and_cold_reconciliation(tmp_path):
         # Subsequent probes belong to a new live run. The original remains fenced.
         run_id, parent = uuid4().hex, uuid4().hex
         directory = _store.run_dir(cast(Any, state), run_id, create=True)
-        _store.save_run_state(directory, {**run, "run_id": run_id, "in_flight_leaves": [{**entry, "agent_run_id": parent}]})
+        persistence.seed_run(directory, {**run, "run_id": run_id, "in_flight_leaves": [{**entry, "agent_run_id": parent}]})
         unsent_op = uuid4().hex
         unsent_folder = state.root / "graph-jobs" / unsent_op
         early = tool_nodes.submit_exploratory_probe(state, run_id, parent, ["-c", "raise AssertionError()"],

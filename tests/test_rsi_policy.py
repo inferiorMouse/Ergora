@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import sys
 
 import pytest
+from fixtures import autopilot_support as persistence
 
 from ergora.improvement.rsi_policy import (
     RsiCadencePolicy,
@@ -665,12 +667,12 @@ def test_same_round_retry_meters_both_failures_and_distills_only_current_receipt
     assert lessons.distill_lessons(state, stale, recheck=read)["status"] == "no-new-lesson"
     assert lessons.distill_lessons(state, live, recheck=read)["card"]["source"] == signal["source"]
     directory = state.root / "autopilot" / "runs" / run["run_id"]
-    events = directory / "events.jsonl"
-    raw = events.read_bytes()
-    assert b"failed_leaves_retried" in raw
-    events.write_bytes(raw.replace(b"failed_leaves_retried", b"unconfirmed_retry"))
+    events = persistence.events(directory)
+    changed = [{**ev, "event": "unconfirmed_retry"} if ev["event"] == "failed_leaves_retried" else ev for ev in events]
+    assert events != changed
+    persistence.replace_events(directory, changed)
     assert not read()["verified"]
-    events.write_bytes(raw)
+    persistence.replace_events(directory, events)
     prior = state.root / stale["signals"][0]["source"]["uri"]
     original = prior.read_bytes()
     prior.write_bytes(original + b" ")
@@ -765,17 +767,14 @@ def test_retry_committed_after_recheck_fences_lesson_writes(base, monkeypatch, b
     def read_then_retry(*args):
         result = read(*args)
         assert result["signals"][0]["ambiguous"] is ambiguous
-        checks.append(result["state_sha256"])
+        checks.append(result["fencing_epoch"])
         if len(checks) == (3 if boundary == "synthesized-insert" else 2):
             retried = engine.retry_failed_run(state, run["run_id"])
-            assert retried["status"] == "failed" and retried["state_sha256"] != result["state_sha256"]
+            assert retried["status"] == "failed" and retried["fencing_epoch"] != result["fencing_epoch"]
         return result
 
     def send(request):
-        from ergora.storage.state import file_lock
-
-        directory = state.root / "autopilot" / "runs" / run["run_id"]
-        with file_lock(directory / ".state.lock", blocking=False):
+        with state.transaction(timeout=0):
             requests.append(request)
         return {"tokens": 5, "response": {"evidence_sha256": request["evidence_sha256"], "selected_fact": "failure_signature"}}
 
@@ -976,12 +975,13 @@ def test_timed_out_run_distills_deterministic_lesson_and_recalls_next_run(base, 
     assert card["statement"].encode() in _dispatch.shared_task_prefix(next_run, "root/review")
 
     # Tampering the recorded timeout diagnostic or forging timeout_reason across timeout_sources fails closed.
-    events_path = state.root / "autopilot" / "runs" / run["run_id"] / "events.jsonl"
-    raw_events = events_path.read_bytes()
-    assert b"inactivity timeout" in raw_events
-    events_path.write_bytes(raw_events.replace(b"inactivity timeout", b"fabricated timeout", 1))
+    directory = state.root / "autopilot" / "runs" / run["run_id"]
+    events = persistence.events(directory)
+    raw = json.dumps(events)
+    assert "inactivity timeout" in raw
+    persistence.replace_events(directory, json.loads(raw.replace("inactivity timeout", "fabricated timeout", 1)))
     assert observer_input.lesson_evidence(state, "demo", run["run_id"], snapshot)["verified"] is False
-    events_path.write_bytes(raw_events)
+    persistence.replace_events(directory, events)
     assert lessons.select_lesson_signal(None) == {"status": "no-new-lesson"}  # type: ignore[arg-type]
 
     # On-disk telemetry.json tamper fails closed through runs.inspect_run() -> lesson_evidence().

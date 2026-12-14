@@ -1302,7 +1302,7 @@ def export_execution_handoff(
         "workflow": dict(run["workflow"]),
         "manifest_digest": run["manifest_digest"],
         "preview_sha256": run["preview_sha256"],
-        "run_state_sha256": run["state_sha256"],
+        "fencing_epoch": run["fencing_epoch"],
         "acceptance": {
             "verdict": "accepted",
             "source": acceptance.acceptance_source,
@@ -1368,8 +1368,8 @@ def _read_handoff_record(path: Path, expected_run_id: str, expected_handoff_id: 
         or record.get("run_id") != expected_run_id
         or record.get("handoff_id") != expected_handoff_id
         or record.get("handoff_kind") not in HANDOFF_KINDS
-        or not _is_exact_int(record.get("round"))
-        or record["round"] < 1
+        or not _is_exact_int(record.get("round")) or record["round"] < 1
+        or not _is_exact_int(record.get("fencing_epoch")) or record["fencing_epoch"] < 1
         or not isinstance(record.get("created_at"), str)
         or not record["created_at"].strip()
     ):
@@ -1402,7 +1402,7 @@ def _verify_handoff_matches_run(
         or record.get("project") != run.get("project")
         or record.get("manifest_digest") != run.get("manifest_digest")
         or record.get("preview_sha256") != run.get("preview_sha256")
-        or record.get("run_state_sha256") != run.get("state_sha256")
+        or record.get("fencing_epoch") != run.get("fencing_epoch")
         or record.get("round") != run.get("round")
         or any(record.get(k) != v for k, v in _checkpoints.incumbent_fields(run).items())
         or record.get("receipts_sha256") != verified_receipts_sha256

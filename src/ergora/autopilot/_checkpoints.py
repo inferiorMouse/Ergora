@@ -8,7 +8,6 @@ import math
 import os
 import stat
 from collections.abc import Callable, Sequence
-from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -169,7 +168,7 @@ def _select_carryover_blockers(
 
 
 class PreverifyStaleError(RuntimeError):
-    """Raised under .state.lock when unlocked preverification no longer matches current artifact generations."""
+    """Raised under the coordinator lock when unlocked preverification no longer matches current artifact generations."""
 
 
 def _acceptance_leaf_entry(
@@ -476,8 +475,7 @@ def _leaf_receipt_state_key(ctx: ExecContext, run: dict[str, Any], leaf: dict[st
         "protocol_tree": protocol_tree,
         "input_gens": input_gens,
         "dep_ws": dep_ws,
-        "leaf_bindings_gen": _file_generation(ctx.run_dir / "leaf-bindings.json"),
-        "events_gen": _file_generation(_events._events_path(ctx.run_dir)),
+        "fencing_epoch": run.get("fencing_epoch"), "events_gen": _events.generation(ctx.run_dir),
         "leaf_override": leaf_override,
         "decision_history_sha256": canonical_sha256(run.get("decision_history") or ()),
     })
@@ -486,7 +484,7 @@ def _leaf_receipt_state_key(ctx: ExecContext, run: dict[str, Any], leaf: dict[st
 def preverify_round_workspace_evidence(
     ctx: ExecContext, run: dict[str, Any], leaves: Sequence[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Verify immutable sealed workspace captures, repo views, and native leaf receipts OUTSIDE .state.lock."""
+    """Verify immutable sealed workspace captures, repo views, and native leaf receipts OUTSIDE the coordinator lock."""
     captures: dict[str, tuple[str | None, tuple[dict[str, Any], dict[str, Any]] | None, str | None]] = {}
     leaf_receipts: dict[str, tuple[str | None, dict[str, Any] | None, str | None]] = {}
     for leaf in leaves:
@@ -801,14 +799,9 @@ def expire_checkpoint(run_dir: Path, run: dict[str, Any], *, on_event: EventCall
     run["stop_reason"] = f"Checkpoint {pending['short_node']} ({pending['phase']}) expired at {pending['expires_at']}"
     run["pending_decision"] = None
     run["finished_at"] = now()
-    persisted = _store.save_run_state(run_dir, run)
+    details = {key: pending[key] for key in ("decision_id", "node", "short_node")}
+    persisted = _store.save_run_state(run_dir, run, changes=[("run_expired", details)], on_event=on_event)
     _workspace.clear_rollback_intent(run_dir, str(pending["decision_id"]))
-    _events.append_event(
-        run_dir,
-        "run_expired",
-        {"decision_id": pending["decision_id"], "node": pending["node"], "short_node": pending["short_node"]},
-        on_event=on_event,
-    )
     return persisted
 
 
@@ -895,8 +888,7 @@ def finalize_stopped(
     event_data: dict[str, Any] = {"run_id": run["run_id"], "round": run["round"], "reason": reason}
     if extra_event:
         event_data.update(extra_event)
-    _events.append_event(run_dir, "run_stopped", event_data, on_event=on_event)
-    persisted = _store.save_run_state(run_dir, run)
+    persisted = _store.save_run_state(run_dir, run, changes=[("run_stopped", event_data)], on_event=on_event)
     if isinstance(pending_id, str):
         _workspace.clear_rollback_intent(run_dir, pending_id)
     return persisted
@@ -1048,8 +1040,7 @@ def _round_decision(ctx, run, leaves, report, rejected):
 
 def _end_failed_round(ctx, run, reason):
     run.update(status="failed", stop_reason=reason, finished_at=now())
-    _events.append_event(ctx.run_dir, "run_failed", {"reason": reason}, on_event=ctx.on_event)
-    return _store.save_run_state(ctx.run_dir, run)
+    return _store.save_run_state(ctx.run_dir, run, changes=[("run_failed", {"reason": reason})], on_event=ctx.on_event)
 
 
 _MAX_REVIEWER_FEEDBACK_EXCERPT_CHARS = 8_000
@@ -1269,16 +1260,18 @@ def verify_settled_incumbent(run: dict, report: dict) -> None:
         raise ValueError("Acceptance differs from settled working incumbent")
 
 
-def _save_settled(ctx: ExecContext, run: dict, intent_id: str | None) -> dict:
-    persisted = _store.save_run_state(ctx.run_dir, run)
+def _save_settled(ctx: ExecContext, run: dict, intent_id: str | None, event: tuple[str, dict]) -> dict:
+    changes = []
+    if advisory := run.get("stagnation_advisory"):
+        number = run["round"] if "settlement" in run else run["round"] - 1
+        changes.append(("stagnation_advisory", {"round": number, **advisory}))
+    if event[0] == "checkpoint_waiting":
+        changes.insert(0, event)
+    else:
+        changes.append(event)
+    persisted = _store.save_run_state(ctx.run_dir, run, changes=changes, on_event=ctx.on_event)
     if intent_id is not None:
         _workspace.clear_rollback_intent(ctx.run_dir, intent_id)
-    if advisory := persisted.get("stagnation_advisory"):
-        number = run["round"] if "settlement" in run else run["round"] - 1
-        # The advisory is already available in the committed snapshot. Optional
-        # event delivery cannot change the trial or its continuation decision.
-        with suppress(OSError, ValueError):
-            _events.append_event(ctx.run_dir, "stagnation_advisory", {"round": number, **advisory}, on_event=ctx.on_event)
     return persisted
 
 
@@ -1342,9 +1335,7 @@ def finish_round_or_loop(
     if decision == "continue" and not report.get("retained_rejections") and not review_only_no_producer:
         notes = carried if metric_loop else _reviewer_rejection_notes(ctx, run, leaves, report, rejected)
         details = begin_next_round(run, source="loop-feedback" if metric_loop else "independent-reviewer", note=notes)
-        persisted = _save_settled(ctx, run, intent_id)
-        _events.append_event(ctx.run_dir, "round_started", details, on_event=ctx.on_event)
-        return persisted
+        return _save_settled(ctx, run, intent_id, ("round_started", details))
     final_gate = run["checkpoints"].get(profiles.FINAL_ACCEPT_GATE, {"mode": "human", "when": "after"})
     run["acceptance_report"] = report
     adoption_blocked = evidence_trust is not None and not evidence_trust["measured_adoption_eligible"]
@@ -1352,15 +1343,13 @@ def finish_round_or_loop(
         run["loop_stop_reason"] = decision
     if (final_gate["mode"] == "human" or rejected or not _can_auto_accept(run, leaves, report, evidence_trust)
             or adoption_blocked or decision in ("max_rounds", "recurring_stall")):
-        _pause_final_acceptance(ctx, run, report, rejected=bool(rejected), evidence_trust=evidence_trust)
+        event = _pause_final_acceptance(ctx, run, report, rejected=bool(rejected), evidence_trust=evidence_trust)
     else:
         run["status"] = "completed"
         run["pending_decision"] = None
         run["finished_at"] = now()
-    persisted = _save_settled(ctx, run, intent_id)
-    if run["status"] == "completed":
-        _events.append_event(ctx.run_dir, "run_completed", {"round": run["round"], "auto_accepted": True}, on_event=ctx.on_event)
-    return persisted
+        event = ("run_completed", {"round": run["round"], "auto_accepted": True})
+    return _save_settled(ctx, run, intent_id, event)
 
 
 def _rejected_acceptance_reason(run: dict[str, Any], at_max: bool) -> str:
@@ -1527,7 +1516,7 @@ def _pause_final_acceptance(
     *,
     rejected: bool,
     evidence_trust: dict[str, Any] | None = None,
-) -> None:
+) -> tuple[str, dict]:
     run["status"] = "awaiting_acceptance"
     reason, options = _final_acceptance_reason_and_options(
         run, report, rejected=rejected, evidence_trust=evidence_trust
@@ -1556,23 +1545,11 @@ def _pause_final_acceptance(
         pending["measured_adoption_eligible"] = bool(evidence_trust["measured_adoption_eligible"])
         pending["measured_adoption_status"] = evidence_trust["measured_adoption_status"]
     run["pending_decision"] = pending
-    _events.append_event(
-        ctx.run_dir,
-        "checkpoint_waiting",
-        {
-            "kind": "final_acceptance",
-            "node": profiles.FINAL_ACCEPT_GATE,
-            "short_node": profiles.FINAL_ACCEPT_GATE,
-            "phase": "after",
-            "round": run["round"],
-            "decision_id": decision_id,
-            "all_reviews_approved": report["all_reviews_approved"],
-            **incumbent_fields(run),
-            "options": options,
-            "summary": reason,
-        },
-        on_event=ctx.on_event,
-    )
+    return "checkpoint_waiting", {
+        **{key: pending[key] for key in ("kind", "node", "short_node", "phase", "round", "decision_id",
+                                         "all_reviews_approved", "options", "summary")},
+        **incumbent_fields(run),
+    }
 
 
 def _quota_pause_fields(
@@ -2262,10 +2239,7 @@ def _validate_sealed_workspace_identity(
 
 def _leaf_completed_seqs_for_round(run_dir: Path, run_id: str, round_num: int) -> dict[tuple[str, str], list[int]]:
     seqs: dict[tuple[str, str], list[int]] = {}
-    events_path = _events._events_path(run_dir)
-    if not events_path.exists():
-        return seqs
-    for event in _events._iter_events(events_path):
+    for event in _events._iter_events(run_dir):
         if event.get("run_id", run_dir.name) != run_id or event.get("event") != "leaf_completed":
             continue
         details = event.get("details")

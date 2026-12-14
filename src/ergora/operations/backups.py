@@ -32,6 +32,7 @@ from ergora.storage.assets import (
     write_atomic_text,
 )
 from ergora.storage.assets import is_link as _is_link
+from ergora.storage.blobs import verify_blobs
 from ergora.storage.state import (
     APPLICATION_ID,
     SCHEMA_VERSION,
@@ -39,6 +40,7 @@ from ergora.storage.state import (
     file_lock,
     inspect_schema,
     now,
+    open_database,
     peek_header_ids,
     resolve_home,
     tracked_connection,
@@ -404,12 +406,12 @@ def _inventory(
 
 
 @contextmanager
-def _database(path: Path, *, writable: bool = False):
+def _database(path: Path, *, sealed: bool = False):
     if not path.is_file() or _is_link(path):
         raise ValueError(f"No regular state database at {path}")
     try:
-        uri = path.resolve().as_uri() + ("?mode=rw" if writable else "?mode=ro")
-        with tracked_connection(path, lambda: sqlite3.connect(uri, uri=True, timeout=15)) as db:
+        uri = path.resolve().as_uri() + "?mode=ro" + ("&immutable=1" if sealed else "")
+        with tracked_connection(path, lambda: open_database(uri, uri=True)) as db:
             db.row_factory = sqlite3.Row
             yield db
     except sqlite3.Error as error:
@@ -418,8 +420,6 @@ def _database(path: Path, *, writable: bool = False):
 
 def info(root: Path) -> dict:
     database = root / "ergora.sqlite3"
-    if not database.is_file() or _is_link(database):
-        raise ValueError(f"No regular state database at {database}")
     header = peek_header_ids(database)
     if header is not None and header[:2] not in ((0, 0), (SCHEMA_VERSION, APPLICATION_ID)):
         return {"home": str(root), "database_schema_version": header[0], "current_schema_version": SCHEMA_VERSION,
@@ -662,17 +662,19 @@ def _verify_staged_bundle(bundle: Path, encoded: bytes, manifest: dict, original
             raise ValueError(f"State backup file changed: {name}")
     if directories != manifest["directories"]:
         raise ValueError("State backup directory inventory changed")
-    with _database(data / "ergora.sqlite3") as db:
+    with _database(data / "ergora.sqlite3", sealed=True) as db:
         status, version, _ = inspect_schema(db)
         if version != manifest["database_schema_version"] or status not in ("current", "uninitialized"):
             raise ValueError("State backup database version is mismatched or unsupported")
         if [row[0] for row in db.execute("PRAGMA integrity_check")] != ["ok"]:
             raise ValueError("State backup database integrity check failed")
+        if status == "current":
+            if db.execute("PRAGMA foreign_key_check").fetchone():
+                raise ValueError("State backup foreign key check failed")
+            verify_blobs(db, data)
         assets = _check_assets(db, data, original_home)
     return {
-        "status": "verified",
-        "backup": str(bundle.resolve()),
-        "source_home": str(original_home),
+        "status": "verified", "backup": str(bundle.resolve()), "source_home": str(original_home),
         "platform": manifest["platform"],
         "database_schema_version": version,
         "files": len(files),
@@ -754,16 +756,14 @@ def create(root: Path, destination: Path, *, offline: bool = False) -> dict:
         data = bundle / "data"
         data.mkdir(parents=True, mode=0o700)
         bundle.chmod(0o700)
-        with file_lock(root / ".schema.lock"), _database(database, writable=True) as db, db:
-            db.execute("BEGIN IMMEDIATE")
+        with file_lock(root / ".schema.lock"), _database(database) as db:
+            version_before = db.execute("PRAGMA data_version").fetchone()[0]
             status, version, _ = inspect_schema(db)
             if status not in ("current", "uninitialized"):
                 raise ValueError(f"Unsupported state database schema {version}")
             files, directories = _inventory(root, _SOURCE_EXCLUSIONS)
-            with closing(sqlite3.connect(data / "ergora.sqlite3")) as snapshot:
-                with _database(root / "ergora.sqlite3") as reader:
-                    reader.backup(snapshot)
-                snapshot.execute("PRAGMA journal_mode=DELETE")
+            with closing(open_database(data / "ergora.sqlite3", writable=True)) as snapshot:
+                db.backup(snapshot)
             (data / "ergora.sqlite3").chmod(0o600)
             for directory in directories:
                 (data / _relative(directory)).mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -775,7 +775,7 @@ def create(root: Path, destination: Path, *, offline: bool = False) -> dict:
                         _copy_regular_verified(root, name, target, details)
                 finally:
                     _ACTIVE_COPY_ROOT_FD.reset(token)
-            if _inventory(root, _SOURCE_EXCLUSIONS) != (files, directories):
+            if _inventory(root, _SOURCE_EXCLUSIONS) != (files, directories) or db.execute("PRAGMA data_version").fetchone()[0] != version_before:
                 raise ValueError("State files changed during offline backup; stop writers before retrying")
             copied, copied_directories = _inventory(data)
             for name, details in files.items():
@@ -817,7 +817,6 @@ def restore(root: Path, backup: Path, *, offline: bool = False) -> dict:
         raise ValueError("Restore requires the original state home; absolute record paths are not rewritten")
     if root.exists() or root.is_symlink():
         raise ValueError("Restore requires a nonexistent home; keep the existing home aside before restoring")
-    # Authenticate source backup inventory against the single verified manifest before staging.
     src_files, src_directories = _inventory(backup / "data", expected_files=manifest["files"])
     if src_files.keys() != manifest["files"].keys():
         raise ValueError("State backup file inventory changed (missing or unexpected files)")

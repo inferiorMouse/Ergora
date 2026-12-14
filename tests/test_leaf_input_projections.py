@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from fixtures import autopilot_support as persistence
 from fixtures.autopilot_support import install_reader, trial_review, workspace_reply
 
 from ergora.agents import mcp as task_mcp
@@ -2705,73 +2706,15 @@ def test_owner_backed_reviewer_reservation_recovery_and_strict_json_comparison(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Interrupted owner-backed reviewer reservations recover cleanly and reject JSON type coercion."""
-    from ergora.autopilot import _owner_receipts
     from ergora.storage.assets import canonical_sha256
 
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
     head = _init_git_repo(repo)
     projects.create(state, "demo", repo)
-    owner_run = engine.start_run(
-        state,
-        raw_config={
-            "project": "demo",
-            "workflow": "engineering-review",
-            "goal": "Recover interrupted owner-backed reviewer reservation",
-            "mode": "text-only",
-        },
-        options=engine.StartOptions(auto_advance=False, owner_receipts=True),
-    )
-    owner_dir, before_state = _store.load_run_state(state, owner_run["run_id"])
-    owner_leaf = before_state["leaves"][0]
-    before_state["host_check_receipts"] = [
-        {"check_id": "unit", "status": "passed", "subject_digest": head, "round": 1, "exit_code": 0}
-    ]
-    before_body = {k: v for k, v in before_state.items() if k != "state_sha256"}
-    before_state["state_sha256"] = canonical_sha256(before_body)
-    control = _owner_receipts.directory(owner_dir)
-    assert control is not None
-    _owner_receipts.commit(control, before_state)
+    def crash_before_send(*args):
+        raise RuntimeError("simulated coordinator crash")
 
-    pending_state = json.loads(json.dumps(before_state))
-    attempt_id = "0" * 32
-    _dispatch._mark_reserved_leaf(
-        pending_state,
-        owner_leaf,
-        {
-            "agent_run_id": attempt_id,
-            "input_digest": "1" * 64,
-            "input_dir": str(owner_dir / "inputs" / attempt_id),
-            "used_custom_runner": False,
-        },
-        "2" * 64,
-    )
-    pending_state["in_flight"] = [owner_leaf["path"]]
-    pending_state["in_flight_leaves"] = [
-        {
-            "node": owner_leaf["path"],
-            "agent_run_id": attempt_id,
-            "round": 1,
-            "input_digest": "1" * 64,
-            "task_sha256": "2" * 64,
-            "used_custom_runner": False,
-        }
-    ]
-    pending_body = {k: v for k, v in pending_state.items() if k != "state_sha256"}
-    pending_state["state_sha256"] = canonical_sha256(pending_body)
-
-    def crash_before_head(*_args: Any, **_kwargs: Any) -> None:
-        raise RuntimeError("simulated coordinator crash before head publish")
-
-    with monkeypatch.context() as mp:
-        mp.setattr(_owner_receipts, "_publish_head", crash_before_head)
-        with pytest.raises(RuntimeError, match="simulated coordinator crash"):
-            _owner_receipts.commit(control, pending_state)
-    recovered = _owner_receipts.pending_reservation(owner_dir, before_state)
-    assert recovered is not None and recovered.attempts[0]["agent_run_id"] == attempt_id
-    _owner_receipts.recommit_reservation(recovered)
-
-    # Also test real prepare_tickets_locked owner recovery verifying projected opening against pending snapshot!
     rec_run = engine.start_run(
         state,
         raw_config={
@@ -2792,7 +2735,7 @@ def test_owner_backed_reviewer_reservation_recovery_and_strict_json_comparison(
     rec_leaf = rec_before["leaves"][0]
     rec_ctx = _dispatch.ExecContext(state=state, run_dir=rec_dir)
     with monkeypatch.context() as mp:
-        mp.setattr(_owner_receipts, "_publish_head", crash_before_head)
+        mp.setattr(_dispatch, "_authorize_dispatch", crash_before_send)
         with pytest.raises(RuntimeError, match="simulated coordinator crash"):
             _dispatch.prepare_tickets_locked(
                 rec_ctx,
@@ -2801,18 +2744,17 @@ def test_owner_backed_reviewer_reservation_recovery_and_strict_json_comparison(
                 verify_leaves=lambda _m, _r, ls: ls,
             )
     _, rec_reloaded = _store.load_run_state(state, rec_run["run_id"])
-    rec_pending = _owner_receipts.pending_reservation(rec_dir, rec_reloaded)
-    assert rec_pending is not None
-    # Tampering the pending snapshot's host check list so the prepared task.txt opening disagrees must fail closed!
-    tampered_snap = json.loads(json.dumps(rec_pending.snapshot))
-    empty_sha = canonical_sha256([])
-    tampered_snap["dispatched_host_checks_by_attempt"][rec_pending.attempts[0]["agent_run_id"]] = []
+    attempt, = rec_reloaded["prepared_reservation"]["attempts"]
+    attempt_id = attempt["agent_run_id"]
+    tampered_snap = json.loads(json.dumps(rec_reloaded))
+    tampered_snap["dispatched_host_checks_by_attempt"] = {attempt_id: []}
     with pytest.raises(ValueError, match="Corrupted frozen host_check_receipts snapshot"):
-        _dispatch._pending_ticket(rec_ctx, rec_reloaded, rec_leaf, rec_pending.attempts[0], opening_run=tampered_snap)
-    tampered_snap.setdefault("host_check_snapshots", {})[empty_sha] = []
-    tampered_snap["dispatched_host_checks_by_attempt"][rec_pending.attempts[0]["agent_run_id"]] = empty_sha
+        _dispatch._pending_ticket(rec_ctx, rec_reloaded, rec_leaf, attempt, opening_run=tampered_snap)
+    empty_sha = canonical_sha256([])
+    tampered_snap["host_check_snapshots"] = {empty_sha: []}
+    tampered_snap["dispatched_host_checks_by_attempt"][attempt_id] = empty_sha
     with pytest.raises(ValueError, match="frozen task differs"):
-        _dispatch._pending_ticket(rec_ctx, rec_reloaded, rec_leaf, rec_pending.attempts[0], opening_run=tampered_snap)
+        _dispatch._pending_ticket(rec_ctx, rec_reloaded, rec_leaf, attempt, opening_run=tampered_snap)
     # Valid recovery through prepare_tickets_locked succeeds and returns the original ticket.
     recovered_tickets = _dispatch.prepare_tickets_locked(
         rec_ctx,
@@ -2821,20 +2763,13 @@ def test_owner_backed_reviewer_reservation_recovery_and_strict_json_comparison(
         verify_leaves=lambda _m, _r, ls: ls,
     )
     assert recovered_tickets is not None and len(recovered_tickets) == 1
-    assert recovered_tickets[0].agent_run_id == rec_pending.attempts[0]["agent_run_id"]
+    assert recovered_tickets[0].agent_run_id == attempt_id
 
-    # Tampering with host check snapshot (including bool True vs int 1 JSON type coercion) fails closed,
-    # and explicit JSON null on host check map is never conflated with an absent map.
-    bad_pending = json.loads(json.dumps(pending_state))
-    check_digest = bad_pending["dispatched_host_checks_by_attempt"][attempt_id]
-    assert isinstance(check_digest, str) and check_digest in bad_pending["host_check_snapshots"]
-    bad_pending["host_check_snapshots"][check_digest][0]["round"] = True
-    with pytest.raises(ValueError, match="host_check_snapshots differs"):
-        _owner_receipts._require_dispatched_host_checks(before_state, bad_pending, pending_state["in_flight_leaves"])
-    null_pending = json.loads(json.dumps(before_state))
-    null_pending["dispatched_host_checks_by_attempt"] = None
-    with pytest.raises(ValueError, match="malformed dispatched_host_checks_by_attempt"):
-        _owner_receipts._require_dispatched_host_checks(before_state, null_pending, [])
+    authorized = persistence.document(rec_dir)
+    digest = authorized["dispatched_host_checks_by_attempt"][attempt_id]
+    authorized["host_check_snapshots"][digest][0]["round"] = True
+    with pytest.raises(ValueError, match="host_check"):
+        _dispatch._pending_ticket(rec_ctx, rec_reloaded, rec_leaf, attempt, opening_run=authorized)
 
     # Owner recovery with compacted >256 KiB operator evidence (evidence_blob_sha256) succeeds cleanly.
     big_ev = tmp_path / "big-evidence.txt"
@@ -2854,7 +2789,7 @@ def test_owner_backed_reviewer_reservation_recovery_and_strict_json_comparison(
     comp_leaf = comp_before["leaves"][0]
     comp_ctx = _dispatch.ExecContext(state=state, run_dir=comp_dir)
     with monkeypatch.context() as mp:
-        mp.setattr(_owner_receipts, "_publish_head", crash_before_head)
+        mp.setattr(_dispatch, "_authorize_dispatch", crash_before_send)
         with pytest.raises(RuntimeError, match="simulated coordinator crash"):
             _dispatch.prepare_tickets_locked(
                 comp_ctx,
@@ -2863,10 +2798,10 @@ def test_owner_backed_reviewer_reservation_recovery_and_strict_json_comparison(
                 verify_leaves=lambda _m, _r, ls: ls,
             )
     _, comp_reloaded = _store.load_run_state(state, comp_run["run_id"])
-    comp_pending = _owner_receipts.pending_reservation(comp_dir, comp_reloaded)
-    assert comp_pending is not None
-    assert "evidence_blob_sha256" in comp_pending.snapshot["initial_context"]
-    assert "evidence_files" not in comp_pending.snapshot["initial_context"]
+    prepared = persistence.document(comp_dir)
+    comp_attempt, = prepared["prepared_reservation"]["attempts"]
+    assert "evidence_blob_sha256" in prepared["initial_context"]
+    assert "evidence_files" not in prepared["initial_context"]
     comp_tickets = _dispatch.prepare_tickets_locked(
         comp_ctx,
         comp_reloaded,
@@ -2874,7 +2809,7 @@ def test_owner_backed_reviewer_reservation_recovery_and_strict_json_comparison(
         verify_leaves=lambda _m, _r, ls: ls,
     )
     assert comp_tickets is not None and len(comp_tickets) == 1
-    assert comp_tickets[0].agent_run_id == comp_pending.attempts[0]["agent_run_id"]
+    assert comp_tickets[0].agent_run_id == comp_attempt["agent_run_id"]
 
 
 def test_projection_artifact_subjects_packet_sources_sidecar_agreement_and_multiline_evidence(
@@ -3696,7 +3631,6 @@ def test_owner_recovery_factual_boundary_and_quoted_feedback_heading(
 
     # Trimming oldest feedback_notes under tight max_prompt_bytes synchronizes dispatched_factual_tails_by_attempt
     # with the actual trimmed tail in task.txt so both handoff and owner recovery stay consistent.
-    from ergora.autopilot import _owner_receipts
 
     old_note = {"round": 1, "source": "user", "note": "OLD_TRIMMED_" + ("A" * 4000)}
     new_note = {"round": 2, "source": "operator-guidance", "note": "RETAINED_LATEST_NOTE"}
@@ -3730,37 +3664,11 @@ def test_owner_recovery_factual_boundary_and_quoted_feedback_heading(
     _dispatch.verify_leaf_task_prefix(
         fitted.content, tight_pending, rev_leaf, _dispatch.OpeningAttempt(1, "a" * 32), [],
     )
-    _owner_receipts._require_dispatched_host_checks(tight_run, tight_pending, [trim_attempt])
-    tight_pending["input_seq"] = 3
-    _store.set_in_flight_leaves(tight_pending, [trim_attempt])
-    _dispatch._checkpoints.sync_cursor(tight_pending)
-    trim_res = _owner_receipts.PendingReservation(
-        control=run_dir / "owner-receipts",
-        previous_head=(1, "0" * 64),
-        sha256="1" * 64,
-        projection_name="000002.json",
-        snapshot=tight_pending,
-        attempts=[trim_attempt],
-        history_bytes=128,
-    )
-    _dispatch._verify_pending_projection(tight_run, [rev_leaf], trim_res)
-    forged_pending = json.loads(json.dumps(tight_pending))
-    forged_pending["dispatched_factual_tails_by_attempt"]["a" * 32] = "0" * 64
-    with pytest.raises(ValueError, match="dispatched_factual_tails_by_attempt differs"):
-        _owner_receipts._require_dispatched_host_checks(tight_run, forged_pending, [trim_attempt])
-    with pytest.raises(ValueError, match="outside its original leaf batch"):
-        _dispatch._verify_pending_projection(
-            tight_run,
-            [rev_leaf],
-            _owner_receipts.PendingReservation(
-                control=run_dir / "owner-receipts",
-                previous_head=(1, "0" * 64),
-                sha256="1" * 64,
-                projection_name="000002.json",
-                snapshot=forged_pending,
-                attempts=[trim_attempt],
-                history_bytes=128,
-            ),
+    assert tight_pending["dispatched_factual_tails_by_attempt"]["a" * 32] == fitted.factual_tail_sha256
+    tight_pending["dispatched_factual_tails_by_attempt"]["a" * 32] = "0" * 64
+    with pytest.raises(ValueError, match="factual|tail|upstream"):
+        _dispatch.verify_leaf_task_prefix(
+            fitted.content, tight_pending, rev_leaf, _dispatch.OpeningAttempt(1, "a" * 32), [],
         )
 
 
@@ -5238,8 +5146,7 @@ def test_preset_projection_disk_tampering_fails_closed_across_decide_and_round_a
     assert waiting["status"] == "awaiting_acceptance", waiting.get("stop_reason")
     run_id = waiting["run_id"]
     run_dir = state.root / "autopilot" / "runs" / run_id
-    run_json = run_dir / "state.json"
-    original_bytes = run_json.read_bytes()
+    original_doc = persistence.document(run_dir)
 
     mutations: list[tuple[str, Any, str]] = [
         ("strip_policy", lambda d: d.pop("projection_policy", None), "Unsupported projection_policy"),
@@ -5259,9 +5166,9 @@ def test_preset_projection_disk_tampering_fails_closed_across_decide_and_round_a
         ),
     ]
     for label, mutate, error_pattern in mutations:
-        doc = json.loads(original_bytes)
+        doc = persistence.document(run_dir)
         mutate(doc)
-        _store.save_run_state(run_dir, doc)
+        persistence.replace_document(run_dir, doc)
         with pytest.raises(ValueError, match=error_pattern):
             engine.decide_run(State(state.root), run_id, "approve")
         with pytest.raises(ValueError, match=error_pattern):
@@ -5271,19 +5178,19 @@ def test_preset_projection_disk_tampering_fails_closed_across_decide_and_round_a
                 "revise",
                 options=engine.DecisionOptions(note=f"retry-{label}", auto_advance=False),
             )
-        run_json.write_bytes(original_bytes)
+        persistence.replace_document(run_dir, original_doc)
 
     # Also verify round-boundary advance_run (_advance_round_boundary -> finish_round_or_loop)
     # and post-revise round-2 advance_run both fail closed when tampered on disk.
     for _label, mutate, error_pattern in mutations:
-        doc = json.loads(original_bytes)
+        doc = persistence.document(run_dir)
         doc["status"] = "running"
         doc["pending_decision"] = None
         mutate(doc)
-        _store.save_run_state(run_dir, doc)
+        persistence.replace_document(run_dir, doc)
         with pytest.raises(ValueError, match=error_pattern):
             engine.advance_run(State(state.root), run_id, leaf_runner=_fork_runner)
-        run_json.write_bytes(original_bytes)
+        persistence.replace_document(run_dir, original_doc)
 
     revising = engine.decide_run(
         State(state.root),
@@ -5293,11 +5200,11 @@ def test_preset_projection_disk_tampering_fails_closed_across_decide_and_round_a
     )
     assert revising["status"] == "running" and revising["round"] == 2
     revise_decision_id = revising["decision_history"][-1]["decision_id"]
-    r2_orig = run_json.read_bytes()
+    r2_orig = persistence.document(run_dir)
     for _label, mutate, error_pattern in mutations:
-        _, doc = _store.load_run_state(state, run_id)
+        doc = persistence.document(run_dir)
         mutate(doc)
-        _store.save_run_state(run_dir, doc)
+        persistence.replace_document(run_dir, doc)
         with pytest.raises(ValueError, match=error_pattern):
             engine.advance_run(State(state.root), run_id, leaf_runner=_fork_runner)
         with pytest.raises(ValueError, match=error_pattern):
@@ -5312,7 +5219,7 @@ def test_preset_projection_disk_tampering_fails_closed_across_decide_and_round_a
                     auto_advance=False,
                 ),
             )
-        run_json.write_bytes(r2_orig)
+        persistence.replace_document(run_dir, r2_orig)
 
     # Non-preset-locked root (training-optimization-loop): injected admission.preset_leaf_projections fails closed on decide_run.
     loop_head = _workspace.git_head(repo)
@@ -5353,7 +5260,7 @@ def test_preset_projection_disk_tampering_fails_closed_across_decide_and_round_a
     )
     assert loop_waiting["status"] == "awaiting_acceptance"
     loop_dir = state.root / "autopilot" / "runs" / loop_waiting["run_id"]
-    loop_doc = json.loads((loop_dir / "state.json").read_bytes())
+    loop_doc = persistence.document(loop_dir)
     loop_doc["admission"]["preset_leaf_projections"] = {"root/review": "reviewer_factual_manifest"}
     _store.save_run_state(loop_dir, loop_doc)
     with pytest.raises(ValueError, match="not permitted for a non-preset-locked workflow root"):

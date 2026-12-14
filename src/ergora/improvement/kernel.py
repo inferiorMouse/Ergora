@@ -72,7 +72,7 @@ def available(binding: dict) -> dict:
 
 
 def _store(state: State, project_id: str, document: dict) -> dict:
-    with state.connect() as db:
+    with state.transaction() as db:
         db.execute("INSERT OR REPLACE INTO kernel_runs VALUES (?, ?, ?)", (document["id"], project_id, json.dumps(document)))
     return document
 

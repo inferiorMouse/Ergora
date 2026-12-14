@@ -6,6 +6,8 @@
 
 ## 当前交付
 
+[运行记录](delivery/graph-execution.md#持久化运行记录)已切换到 SQLite WAL。本地恢复验证通过。Linux 源码测试通过 4,311 项，跳过 21 项。
+
 [运行回执](delivery/graph-execution.md#运行回执)现在固定统一的提示布局和结构化工作区路径。Linux 源码检查通过 4,322 项，跳过 21 项。
 
 [复核与恢复](delivery/bundled-presets.md#复核与恢复)已通过本地源码检查。跨轮阻断问题必须核验后才能自动验收。只读重试保留原始证据和用量记录。

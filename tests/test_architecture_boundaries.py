@@ -482,6 +482,7 @@ def _preset_control(tree: ast.Module, literals: set[str]) -> set[int]:
 _TOMBSTONES: tuple[tuple[str, str], ...] = (
     ("data/presets/presets.json", r'"historical_(?:coverage|leaf_projections|preset_ids)"\s*:'),
     ("data/presets/presets.json", r'"(?:training-optimization|optimization-report|training-flow-map)"\s*:'),
+    ("autopilot/**/*.py", r"state_sha256|state\.json|events\.jsonl|leaf-bindings\.json|timeout-policies\.json"),
     ("**/*.py", r"\bRENDER_POLICY_V2\b"),
     ("**/*.py", r"\b(?:_is_legacy_serial_run|_allow_historical_omitted_provenance|_historical_review_report_rows|"
                 r"_scan_sealed_workspace_artifact|RENDER_POLICY_V1|RENDER_POLICY_V3|historical_usage)\b"),

@@ -12,6 +12,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
+from fixtures import autopilot_support as persistence
 from fixtures.workflow_support import definition, imported, leaf
 
 from ergora.autopilot import _checkpoints, _owner_receipts, _projections, _rounds, _store, engine, handoff
@@ -32,7 +33,7 @@ def _run(state):
         "config": {"budget": {"max_rounds": 51}}, "round_history": [], "feedback_notes": [],
         "leaves": leaves, "node_states": _store.initial_node_states(leaves),
     }
-    return directory, run
+    return directory, persistence.seed_run(directory, run)
 
 
 def _revise(ctx, run, partial):
@@ -61,7 +62,7 @@ def test_fifty_archived_rounds_keep_the_state_bounded(tmp_path):
         run = _store.save_run_state(directory, run)
 
     assert len(canonical_json_bytes(originals)) > MAX_RUN_STATE_BYTES
-    raw_state = (directory / "state.json").read_bytes()
+    raw_state = canonical_json_bytes(persistence.document(directory))
     assert len(raw_state) < 65_536
     refs = json.loads(raw_state)["round_history"]
     assert len(list((directory / "rounds").iterdir())) == len(refs) == 50
@@ -83,8 +84,7 @@ def test_fifty_archived_rounds_keep_the_state_bounded(tmp_path):
 
 
 def _write_state(directory, doc):
-    body = {k: v for k, v in doc.items() if k != "state_sha256"}
-    (directory / "state.json").write_bytes(canonical_json_bytes({**body, "state_sha256": canonical_sha256(body)}) + b"\n")
+    persistence.replace_document(directory, doc)
 
 
 def _replace_with_link(selected, destination):
@@ -106,7 +106,7 @@ def test_round_references_fail_closed(tmp_path, damage):
     directory, run = _run(state)
     _checkpoints.begin_next_round(run, source="operator-acceptance", note="Review")
     _store.save_run_state(directory, run)
-    doc = json.loads((directory / "state.json").read_bytes())
+    doc = json.loads(canonical_json_bytes(persistence.document(directory)))
     ref, = doc["round_history"]
     path = directory / ref["blob_relpath"]
     if damage == "tamper":
@@ -116,7 +116,7 @@ def test_round_references_fail_closed(tmp_path, damage):
     elif damage in ("symlink", "linked_directory"):
         _replace_with_link(path if damage == "symlink" else path.parent, tmp_path / "elsewhere")
     elif damage == "escape":
-        ref["blob_relpath"] = "../state.json"
+        ref["blob_relpath"] = "../outside"
     elif damage == "relocated":
         path.rename(directory / "rounds" / "elsewhere.json")
         ref["blob_relpath"] = "rounds/elsewhere.json"
@@ -146,7 +146,7 @@ def test_failed_archive_sync_leaves_previous_state_and_retries_exclusively(tmp_p
     state = State(tmp_path / "data")
     directory, run = _run(state)
     _store.save_run_state(directory, run)
-    initial = (directory / "state.json").read_bytes()
+    initial = canonical_json_bytes(persistence.document(directory))
     _checkpoints.begin_next_round(run, source="operator-acceptance", note="Review")
     sync = _rounds.fsync_directory
 
@@ -159,14 +159,14 @@ def test_failed_archive_sync_leaves_previous_state_and_retries_exclusively(tmp_p
         cut.setattr(_rounds, "fsync_directory", fail_sync)
         with pytest.raises(OSError, match="sync interrupted"):
             _store.save_run_state(directory, run)
-    assert (directory / "state.json").read_bytes() == initial
+    assert canonical_json_bytes(persistence.document(directory)) == initial
     path, = (directory / "rounds").iterdir()
     original = path.read_bytes()
     path.write_bytes(b"{}")
     with pytest.raises(ValueError, match="immutable"):
         _store.save_run_state(directory, run)
     assert path.read_bytes() == b"{}"
-    assert (directory / "state.json").read_bytes() == initial
+    assert canonical_json_bytes(persistence.document(directory)) == initial
     path.write_bytes(original)
     _store.save_run_state(directory, run)
     assert _store.load_run_state(state, directory.name)[1]["round_history"] == run["round_history"]
@@ -180,7 +180,7 @@ def test_stop_fences_the_current_attempt_with_damaged_history(tmp_path, monkeypa
     run.update(status="running", pending_decision=None, admission={"tool_bindings": {"root/measure": {}}},
                in_flight_leaves=[{"node": "root/measure", "agent_run_id": "original-attempt"}])
     _store.save_run_state(directory, run)
-    original = (directory / "state.json").read_bytes()
+    original = canonical_json_bytes(persistence.document(directory))
     blob, = (directory / "rounds").iterdir()
     blob.unlink()
     cancellations = []
@@ -193,9 +193,9 @@ def test_stop_fences_the_current_attempt_with_damaged_history(tmp_path, monkeypa
     monkeypatch.setattr(engine._scheduler, "refresh_tool_attempts", cancel_attempt)
     with _store.advance_lock(directory) if active else nullcontext(), pytest.raises(ValueError, match="round blob"):
         engine.stop_run(state, directory.name, reason="Cancel the original attempt")
-    assert json.loads((directory / "stop.json").read_bytes())["reason"] == "Cancel the original attempt"
+    assert _store.read_stop_reason(directory, {}) == "Cancel the original attempt"
     assert cancellations == ([] if active else run["in_flight_leaves"])
-    assert (directory / "state.json").read_bytes() == original
+    assert canonical_json_bytes(persistence.document(directory)) == original
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows pins the directory against rename")
@@ -203,7 +203,7 @@ def test_directory_replacement_cannot_redirect_publication(tmp_path, monkeypatch
     state = State(tmp_path / "data")
     directory, run = _run(state)
     _store.save_run_state(directory, run)
-    original = (directory / "state.json").read_bytes()
+    original = canonical_json_bytes(persistence.document(directory))
     _checkpoints.begin_next_round(run, source="operator-acceptance", note="Review")
     publish = _rounds.write_exclusive_bytes_at
 
@@ -216,7 +216,7 @@ def test_directory_replacement_cannot_redirect_publication(tmp_path, monkeypatch
     with pytest.raises(ValueError, match="Directory changed"):
         _store.save_run_state(directory, run)
     assert list((directory / "rounds").iterdir()) == []
-    assert (directory / "state.json").read_bytes() == original
+    assert canonical_json_bytes(persistence.document(directory)) == original
 
 
 def _start_review(base, monkeypatch, owner):
@@ -266,9 +266,7 @@ def test_owner_projection_and_handoff_replay_verify_the_archived_round(base, mon
     state, run = _accepted_revision(base, monkeypatch, owner=True)
     directory, loaded = _store.load_run_state(State(state.root, read_only=True), run["run_id"])
     assert loaded == run
-    control = directory / "owner-receipts"
-    projection, = control.glob("projection-*.json")
-    ref, = json.loads(projection.read_bytes())["round_history"]
+    ref, = persistence.document(directory)["round_history"]
     assert ref["storage"] == "round_blob" and "node_states" not in ref
     blob = directory / ref["blob_relpath"]
     assert json.loads(blob.read_bytes()) == run["round_history"][0]
@@ -283,8 +281,6 @@ def test_owner_projection_and_handoff_replay_verify_the_archived_round(base, mon
     with pytest.raises(ValueError, match="round blob"):
         _owner_receipts.confirm_acceptance(directory, run)
     with pytest.raises(ValueError, match="round blob"):
-        _owner_receipts.history(control)
-    with pytest.raises(ValueError, match="round blob"):
         handoff.inspect_handoff(state, directory.name, packet["handoff_id"])
     assert packet_path.read_bytes() == original
 
@@ -292,31 +288,21 @@ def test_owner_projection_and_handoff_replay_verify_the_archived_round(base, mon
 @pytest.mark.skipif(sys.platform != "linux", reason="Owner reservations use the Linux boot clock")
 def test_second_round_recovers_only_the_original_reservation_with_verified_history(base, monkeypatch):
     state, run = _start_review(base, monkeypatch, owner=True)
-    revised = _revise_review(state, run, advance=False)
+    _revise_review(state, run, advance=False)
     directory = _store.run_dir(state, run["run_id"])
-    control = directory / "owner-receipts"
-    previous = (control / "head.json").read_bytes()
-
-    def interrupt_head(*args):
-        raise OSError("reservation pending")
-
     with monkeypatch.context() as cut:
-        cut.setattr(_owner_receipts, "_publish_head", interrupt_head)
+        cut.setattr(engine._dispatch, "_authorize_dispatch", lambda *_: (_ for _ in ()).throw(OSError("reservation pending")))
         with pytest.raises(OSError, match="reservation pending"):
             engine.advance_run(state, run["run_id"])
-    with _store.state_lock(directory):
-        reservation = _owner_receipts.pending_reservation(directory, revised)
-        assert reservation is not None
-        attempt, = reservation.attempts
-        ref, = reservation.snapshot["round_history"]
-        blob = directory / ref["blob_relpath"]
-        original = blob.read_bytes()
-        blob.unlink()
-        with pytest.raises(ValueError, match="round blob"):
-            _owner_receipts.recommit_reservation(reservation)
-        with pytest.raises(ValueError, match="round blob"):
-            _owner_receipts.pending_reservation(directory, revised)
-    assert (control / "head.json").read_bytes() == previous
+    before = persistence.document(directory)
+    attempt, = before["prepared_reservation"]["attempts"]
+    ref, = before["round_history"]
+    blob = directory / ref["blob_relpath"]
+    original = blob.read_bytes()
+    blob.unlink()
+    with pytest.raises(ValueError, match="round blob"):
+        engine.advance_run(state, run["run_id"])
+    assert persistence.document(directory) == before
     assert not (state.root / "runs" / attempt["agent_run_id"]).exists()
     blob.write_bytes(original)
     recovered = engine.advance_run(state, run["run_id"])

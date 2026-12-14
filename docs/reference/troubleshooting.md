@@ -63,7 +63,7 @@ ergora workflow prepare-from-manifest "$MANIFEST_PATH" root/map \
 
 ### Database schema mismatch after switching Ergora builds
 
-- **Symptom**: Ergora reports `Unsupported database schema ...; this Ergora supports consolidated schema 1`.
+- **Symptom**: Ergora reports `Unsupported database schema ...; this Ergora supports consolidated schema 2`.
 - **Cause**: Both legacy pre-consolidation databases and newer schema versions are refused without mutating existing files or WAL sidecars.
 - **Fix**: Never downgrade an application directly against an incompatible database. Keep or back up the existing home directory, initialize a fresh home for this release, or restore both the matching Ergora release and its corresponding offline backup from [State migrations](../architecture/state-migrations.md) and [Backup and recovery](../operations/backup-recovery.md).
 

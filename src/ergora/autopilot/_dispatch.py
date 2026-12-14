@@ -29,11 +29,11 @@ from ergora.autopilot import (
     _agent_receipts,
     _checkpoints,
     _events,
-    _evidence,
     _owner_receipts,
     _projections,
     _provenance,
     _receipts,
+    _records,
     _store,
     _workspace,
     benchmark,
@@ -43,6 +43,7 @@ from ergora.autopilot import (
 from ergora.autopilot._types import (
     DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
     MAX_SUMMARY_CHARS,
+    AutopilotConflictError,
     DispatchTicket,
     ExecContext,
     LeafOutcome,
@@ -53,7 +54,7 @@ from ergora.autopilot._types import (
 from ergora.configuration import catalog
 from ergora.configuration import validation as contracts
 from ergora.improvement import lessons
-from ergora.storage.assets import canonical_json_bytes, canonical_sha256, decode_record, parse_json, read_raw
+from ergora.storage.assets import canonical_json_bytes, canonical_sha256, parse_json
 from ergora.storage.state import State, now
 
 _SHA256_HEX_RE = re.compile(r"^[a-f0-9]{64}$")
@@ -2510,12 +2511,11 @@ def _seal_completed_dependencies(run: dict[str, Any], leaf: dict[str, Any]) -> N
 
 
 def _read_frozen_timeout_record(run: dict[str, Any], directory: Path) -> dict[str, Any]:
-    record_path = directory / "timeout-policies.json"
+    record = _records.admission(directory, timeout=True)
     admission = run.get("admission")
     digest = admission.get("resolved_timeouts_sha256") if isinstance(admission, dict) else None
-    if not digest or not record_path.exists():
+    if not digest or record is None:
         raise ValueError("Autopilot requires a frozen timeout policy")
-    record = decode_record(read_raw(record_path))
     if (
         not isinstance(record, dict)
         or canonical_sha256(record) != digest
@@ -2933,7 +2933,7 @@ def _book_prepared_tickets(
         entry.update(window_deadline=ticket.window_deadline, hard_timeout_seconds=ticket.hard_timeout_seconds,
                      has_leaf_timeout_cap=ticket.leaf_cap_enforced, timeout_sources=ticket.timeout_sources)
         if "owner_clock" in run:
-            entry.update(owner_clock=run["owner_clock"], booked_monotonic=booked_at,
+            entry.update(owner_clock=run["owner_clock"], booked_monotonic=booked_at, charged_seconds=run["execution_elapsed_seconds"],
                          task_sha256=prepared["request"]["task_sha256"])
         else:
             entry["timeout_grant"] = grant
@@ -2944,12 +2944,27 @@ def _book_prepared_tickets(
         tickets.append(ticket)
     merged_in_flight = _merge_in_flight_entries(run, in_flight_entries)
     _store.set_in_flight_leaves(run, merged_in_flight)
-    active_short = [entry["short_node"] for entry in merged_in_flight]
+    if "owner_clock" in run:
+        _, original = _store.load_run_state(ctx.state, run["run_id"])
+        if original["fencing_epoch"] != run["fencing_epoch"]:
+            raise AutopilotConflictError("Stale Autopilot fencing epoch")
+        tails = run.get("dispatched_factual_tails_by_attempt", {})
+        original["prepared_reservation"] = {
+            "attempts": in_flight_entries,
+            "tails": {item["agent_run_id"]: tails[item["agent_run_id"]] for item in in_flight_entries
+                      if item["agent_run_id"] in tails},
+        }
+        run["fencing_epoch"] = _store.save_run_state(ctx.run_dir, original)["fencing_epoch"]
+    _authorize_dispatch(ctx, run, tickets)
+    return tickets
+
+
+def _authorize_dispatch(ctx: ExecContext, run: dict, tickets: list[DispatchTicket]) -> None:
+    run.pop("prepared_reservation", None)
+    active_short = [entry["short_node"] for entry in run["in_flight_leaves"]]
+    details = []
     for ticket in tickets:
-        _events.append_event(
-            ctx.run_dir,
-            "leaf_dispatched",
-            {
+        details.append({
                 "node": ticket.leaf["path"],
                 "short_node": ticket.leaf["short_path"],
                 "round": ticket.round_num,
@@ -2965,11 +2980,9 @@ def _book_prepared_tickets(
                 "batch_size": len(tickets),
                 "active_leaves": active_short,
                 "dispatch_budget": dict(run["node_states"][ticket.leaf["path"]]["dispatch_budget"]),
-            },
-            on_event=ctx.on_event,
-        )
-    _store.save_run_state(ctx.run_dir, run)
-    return tickets
+            })
+    _store.save_run_state(ctx.run_dir, run, changes=[("leaf_dispatched", row) for row in details], on_event=ctx.on_event)
+
 
 
 def _verify_frozen_flow_map_bindings(composition: dict[str, Any], leaves: list[dict[str, Any]]) -> None:
@@ -3097,11 +3110,13 @@ def _pending_budget_ticket(
     remaining = attempt.get("remaining_seconds")
     deadline = attempt.get("window_deadline")
     booked = attempt.get("booked_monotonic")
+    charged = attempt.get("charged_seconds")
     if (
         not isinstance(remaining, int | float) or not isinstance(deadline, int | float)
         or not isinstance(booked, int | float) or any(type(item) is bool for item in (remaining, deadline, booked))
         or remaining <= 0 or deadline <= booked
-        or remaining > float(run["config"]["budget"]["wall_seconds"]) - run["execution_elapsed_seconds"]
+        or not isinstance(charged, int | float) or isinstance(charged, bool) or not 0 <= charged <= run["execution_elapsed_seconds"]
+        or remaining > float(run["config"]["budget"]["wall_seconds"]) - charged
     ):
         raise ValueError("Uncommitted Autopilot reservation lacks its original bounded deadline")
     run_dir = Path(attempt["input_dir"]).parent.parent
@@ -3120,92 +3135,40 @@ def _pending_budget_ticket(
     return ticket
 
 
-def _verify_pending_projection(
-    run: dict[str, Any], leaves: list[dict[str, Any]], pending: _owner_receipts.PendingReservation,
-) -> None:
-    expected = {
-        **run,
-        "node_states": {path: dict(node) for path, node in run["node_states"].items()},
-        **{
-            key: dict(run[key])
-            for key in ("host_check_snapshots", "dispatched_host_checks_by_attempt", "dispatched_factual_tails_by_attempt")
-            if isinstance(run.get(key), dict)
-        },
-    }
-    _checkpoints.sync_cursor(expected)
-    input_seq = run["input_seq"]
-    for leaf, attempt in zip(leaves, pending.attempts, strict=True):
-        if run["node_states"][leaf["path"]]["status"] != "pending" or attempt["round"] != run["round"]:
-            raise ValueError("Uncommitted Autopilot reservation does not extend the original pending leaves")
-        name = Path(attempt["input_dir"]).name
-        sequence = re.match(r"s([0-9]+)-r", name)
-        if sequence is None or int(sequence[1]) <= input_seq:
-            raise ValueError("Uncommitted Autopilot reservation differs from its original input order")
-        input_seq = int(sequence[1])
-        pending_tails = pending.snapshot.get("dispatched_factual_tails_by_attempt")
-        recorded_tail = pending_tails.get(attempt["agent_run_id"]) if isinstance(pending_tails, dict) else None
-        allowed_tail = (
-            recorded_tail
-            if isinstance(recorded_tail, str) and recorded_tail in _projections.allowed_factual_tail_digests(run, leaf)
-            else None
-        )
-        _mark_reserved_leaf(expected, leaf, attempt, attempt["task_sha256"], factual_tail_sha=allowed_tail)
-    expected["input_seq"] = input_seq
-    _store.set_in_flight_leaves(expected, _merge_in_flight_entries(run, pending.attempts))
-    if any(
-        pending.snapshot.get(key) != expected.get(key)
-        for key in (
-            "cursor",
-            "input_seq",
-            "node_states",
-            "in_flight",
-            "in_flight_leaves",
-            "host_check_snapshots",
-            "dispatched_host_checks_by_attempt",
-            "dispatched_factual_tails_by_attempt",
-        )
-    ):
-        raise ValueError("Uncommitted Autopilot reservation changes state outside its original leaf batch")
-
-
-def discard_uncommitted_backfill_locked(ctx: ExecContext, run: dict[str, Any]) -> None:
-    pending = _owner_receipts.pending_reservation(ctx.run_dir, run)
-    if pending is None:
-        return
-    leaves_by_path = {leaf["path"]: leaf for leaf in run["leaves"]}
-    leaves: list[dict[str, Any]] = []
-    for attempt in pending.attempts:
-        _require_unsent_attempt(ctx.state, attempt)
-        leaf = leaves_by_path.get(attempt["node"])
-        if leaf is None:
-            raise ValueError("Uncommitted Autopilot backfill references an unknown leaf")
-        leaves.append(leaf)
-    _verify_pending_projection(run, leaves, pending)
-    _owner_receipts.discard_backfill(pending)
-
-
-def _recover_reservation_locked(
-    ctx: ExecContext, run: dict[str, Any], leaves: list[dict[str, Any]], pending: _owner_receipts.PendingReservation,
-) -> list[DispatchTicket]:
-    if [item["node"] for item in pending.attempts] != [leaf["path"] for leaf in leaves]:
-        raise ValueError("Uncommitted Autopilot reservations differ from the original ready leaf batch")
-    opening_run = _evidence.expand(ctx.run_dir, _store.resolve_round_history(ctx.run_dir, pending.snapshot))
-    tickets = [
-        _pending_ticket(ctx, run, leaf, attempt, opening_run=opening_run)
-        for leaf, attempt in zip(leaves, pending.attempts, strict=True)
-    ]
-    _verify_pending_projection(run, leaves, pending)
+def _recover_reservation_locked(ctx: ExecContext, run: dict, leaves: list[dict]) -> list[DispatchTicket]:
+    """Rebuild only a prepared, never-authorized send, keeping its exact input and original deadline."""
+    prepared = run["prepared_reservation"]
+    attempts = prepared["attempts"]
+    # Reconciliation can free additional slots. Only authorize the originally prepared subset.
+    prepared_paths = [item["node"] for item in attempts]
+    leaves = [leaf for leaf in leaves if leaf["path"] in prepared_paths]
+    if not attempts or prepared_paths != [leaf["path"] for leaf in leaves]:
+        raise ValueError("Autopilot reservations differ from the original ready leaves")
+    _checkpoints.sync_cursor(run)
+    for leaf, attempt in zip(leaves, attempts, strict=True):
+        sequence = re.match(r"s([0-9]+)-r", Path(attempt["input_dir"]).name)
+        if (run["node_states"][leaf["path"]]["status"] != "pending" or sequence is None
+                or int(sequence[1]) <= run["input_seq"] or attempt.get("used_custom_runner") is not False):
+            raise ValueError("Invalid original Autopilot reservation")
+        run["input_seq"] = int(sequence[1])
+        tail = prepared["tails"].get(attempt["agent_run_id"])
+        if tail is not None and tail not in _projections.allowed_factual_tail_digests(run, leaf):
+            raise ValueError("Prepared factual tail differs from host state")
+        _mark_reserved_leaf(run, leaf, attempt, attempt["task_sha256"], factual_tail_sha=tail)
+    _store.set_in_flight_leaves(run, _merge_in_flight_entries(run, attempts))
+    tickets = [_pending_ticket(ctx, run, leaf, item) for leaf, item in zip(leaves, attempts, strict=True)]
     verify_run_binding(ctx.state, run)
     _owner_receipts.require_clock(run.get("owner_clock"))
     if _store.read_stop_reason(ctx.run_dir, run) is not None:
         raise ValueError("Cannot recover a stopped original Autopilot reservation")
     started = measure_tick(ctx.clock)
-    if any(started < attempt["booked_monotonic"] for attempt in pending.attempts) or all(
+    # Settling a sibling since booking can reduce the shared wall budget.
+    available = run["config"]["budget"]["wall_seconds"] - run["execution_elapsed_seconds"]
+    if any(started < item["booked_monotonic"] or item["window_deadline"] > started + available for item in attempts) or all(
         _ticket_at_launch(ticket, started) is None for ticket in tickets
     ):
         raise ValueError("The original Autopilot reservation deadline expired or its clock changed")
-    # Recommit the exact original batch. Launch settles expired leaves individually.
-    _store.recommit_run_reservation(ctx.run_dir, pending)
+    _authorize_dispatch(ctx, run, tickets)
     return tickets
 
 
@@ -3217,7 +3180,7 @@ def prepare_tickets_locked(
     verify_leaves: Callable[[dict[str, Any], dict[str, Any], list[dict[str, Any]]], list[dict[str, Any]]],
     window_started: float | None = None,
 ) -> list[DispatchTicket] | None:
-    """Persist durable pre-dispatch identity under .state.lock for one or more independent leaves."""
+    """Persist durable pre-dispatch identity under the coordinator lock for one or more independent leaves."""
     tool_nodes.verify_open_round(ctx.run_dir, run)
     if remaining_wall_seconds(run, ctx, window_started) < 1.0:
         return None
@@ -3242,11 +3205,8 @@ def prepare_tickets_locked(
             raise ValueError(f"{leaf['path']}: frozen Task MCP resources require the native runner")
         if "capability" not in leaf:
             agent_runs.check_restricted_permissions(leaf["permissions"], effective_leaf_mode(run["config"], leaf["path"], run=run))
-    pending = _owner_receipts.pending_reservation(ctx.run_dir, run) if owner_recorded else None
-    if pending is not None:
-        if window_started is not None:
-            raise ValueError("Cannot recover an uncommitted Autopilot backfill inside an active window")
-        return _recover_reservation_locked(ctx, run, leaves, pending)
+    if owner_recorded and run.get("prepared_reservation"):
+        return _recover_reservation_locked(ctx, run, leaves)
     pins = _provenance.read_admitted_leaf_bindings(ctx.run_dir, run)
     routes = {leaf["path"]: _ticket_routing(run, leaf, pins, run_dir=ctx.run_dir) for leaf in leaves}
     tasks = _compile_leaf_tasks(ctx, run, leaves, manifest, window_started)
@@ -3650,7 +3610,7 @@ def execute_dispatch_unlocked(
     *,
     stop_requested: Callable[[], bool] | None = None,
 ) -> tuple[LeafOutcome, float]:
-    """Run one pre-dispatched leaf OUTSIDE .state.lock so STOP and checkpoint edits never block."""
+    """Run one pre-dispatched leaf OUTSIDE the coordinator lock so STOP and checkpoint edits never block."""
 
     def stop_fn() -> bool:
         return _store.stop_flag_present(ctx.run_dir) or (stop_requested is not None and stop_requested())

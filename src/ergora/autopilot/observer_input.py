@@ -18,6 +18,7 @@ from ergora.autopilot import (
     _owner_receipts,
     _provenance,
     _receipts,
+    _records,
     _scheduler,
     _store,
     _workspace,
@@ -73,18 +74,15 @@ def _observed_decision_events(events: list[dict[str, Any]]) -> list[tuple[Any, i
 def _raw_events(directory: Path, run: dict) -> list[dict]:
     events = []
     size = 0
-    with _events._open_event_stream(directory / "events.jsonl") as stream:
-        for seq, line in enumerate(_events._iter_bounded_lines(stream), 1):
-            event = _events._parse_event_line(line)
-            if (not line or not line.endswith(b"\n") or event is None or type(event.get("seq")) is not int
-                    or event["seq"] != seq or event.get("run_id") != run["run_id"]
-                    or not isinstance(event.get("details"), dict) or "_truncated" in event["details"]
-                    or not event.get("timestamp")):
-                raise ValueError(f"Incomplete, truncated or foreign raw event at sequence {seq}")
-            size += len(line)
-            if size > _MAX_BYTES:
-                raise ValueError("Complete raw event stream exceeds observer capacity")
-            events.append(event)
+    for seq, event in enumerate(_events._iter_events(directory), 1):
+        if (type(event.get("seq")) is not int or event["seq"] != seq or event.get("run_id") != run["run_id"]
+                or not isinstance(event.get("details"), dict) or "_truncated" in event["details"]
+                or not event.get("timestamp")):
+            raise ValueError(f"Incomplete, truncated or foreign raw event at sequence {seq}")
+        size += len(canonical_json_bytes(event))
+        if size > _MAX_BYTES:
+            raise ValueError("Complete raw event stream exceeds observer capacity")
+        events.append(event)
     planned = []
     for decision in run["decision_history"]:
         for slot, plan in enumerate(_validate_decision_plan(decision)):
@@ -329,10 +327,10 @@ def _completed(state, directory, run, project, snapshot, *, verified_excerpts=Fa
                     or details.get("elapsed_seconds") != original["elapsed_seconds"]
                     or details.get("resource_meter", {}).get("prompt_bytes") != original["prompt_bytes"]):
                 raise ValueError("Completion event differs from original result or resource measurements")
-    if (_store.load_run_state(state, run_id)[1]["state_sha256"] != run["state_sha256"]
+    if (_store.load_run_state(state, run_id)[1]["fencing_epoch"] != run["fencing_epoch"]
             or _events_for(directory, run) != events):
         raise ValueError("Original run changed during observation")
-    return {"project": project, "run": run_id, "state_sha256": run["state_sha256"], "root": root,
+    return {"project": project, "run": run_id, "fencing_epoch": run["fencing_epoch"], "root": root,
             "manifest": str(directory / "manifest"), "manifest_digest": checked["digest"],
             **({"frozen_incumbent": root["digest"]} if selected_benchmark else {}),
             "events": events, "attempts": attempts, **({"failed_attempts": failed_attempts} if failed_attempts else {}), "context": run["initial_context"],
@@ -774,13 +772,9 @@ def _retry_costs(state, directory, run, leaves, events) -> tuple[dict[str, int |
 
 
 def _verify_failure_reservations(directory, run, events):
-    control = _owner_receipts.directory(directory)
-    if control is None:
+    if "owner_clock" not in run:
         return
-    _, history = _owner_receipts.history(control)
-    _owner_receipts._require_terminal_head(control, history[-1]["sequence"])
-    if history[0]["original"] != _owner_receipts._opening_scope(run):
-        raise ValueError("Owner opening differs from the failed run")
+    history = _owner_receipts.history(_records.projection(_records.database(directory), run["run_id"]))
     reserved = set()
     for step in history:
         if step["change"] != "reservation":
@@ -880,7 +874,7 @@ def lesson_evidence(state: State, project: str, run_id: str, snapshot: str) -> d
                 raise ValueError("Diagnostic differs from the frozen backend")
             scope = {**scope, "applicability": {**facts, "backend": backend}}
         seconds = _seconds(run["execution_elapsed_seconds"])
-        if _store.load_run_state(local, run_id)[1]["state_sha256"] != run["state_sha256"]:
+        if _store.load_run_state(local, run_id)[1]["fencing_epoch"] != run["fencing_epoch"]:
             return {**result, "reason": "snapshot-drift"}
         zero_token_failure = lessons.allows_zero_token_failure(run["status"], signals)
         valid_tokens = (
@@ -891,8 +885,8 @@ def lesson_evidence(state: State, project: str, run_id: str, snapshot: str) -> d
         if not valid_tokens or seconds <= 0:
             return {**result, "reason": "insufficient-evidence"}
         result.update(verified=True, repo_scope=scope, metered_tokens=tokens, wall_seconds=seconds, signals=signals,
-                      state_sha256=run["state_sha256"], terminal_at=run["finished_at"],
-                      evidence_sha256=signals[0]["source"]["revision"] if signals else run["state_sha256"])
+                      fencing_epoch=run["fencing_epoch"], terminal_at=run["finished_at"],
+                      evidence_sha256=signals[0]["source"]["revision"] if signals else run["manifest_digest"])
         return {**result, "projection_sha256": canonical_sha256(result)}
     except (OSError, ValueError, TypeError, KeyError, IndexError, RecursionError):
         return {**result, "reason": "insufficient-evidence"}

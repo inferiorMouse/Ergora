@@ -10,14 +10,15 @@ import sys
 import unicodedata
 from collections import Counter
 from collections.abc import Callable, Iterable
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from itertools import chain
 from pathlib import Path, PurePosixPath
-from threading import Lock
+from tempfile import TemporaryDirectory
+from threading import Lock, RLock
 from types import MethodType
 from typing import Any
-from weakref import WeakKeyDictionary, WeakMethod, ref
+from weakref import WeakKeyDictionary, WeakMethod, WeakValueDictionary, ref
 
 from ergora.agents import mcp as task_mcp
 from ergora.autopilot import (
@@ -26,6 +27,7 @@ from ergora.autopilot import (
     _owner_receipts,
     _projections,
     _provenance,
+    _records,
     _workspace,
     profiles,
     slice_metrics,
@@ -39,7 +41,8 @@ from ergora.autopilot._types import (
     MAX_TOTAL_CONTEXT_BYTES,
     RUN_ID_RE,
     SAFE_SLUG_RE,
-    AutopilotNotFoundError,
+    TERMINAL_STATUSES,
+    AutopilotConflictError,
     DispatchTicket,
     ExecContext,
     LeafOutcome,
@@ -57,7 +60,6 @@ from ergora.storage.assets import (
     decode_record,
     fsync_directory,
     is_link,
-    parse_json,
     read_raw,
     read_regular_bytes,
     relative_input_path,
@@ -65,14 +67,15 @@ from ergora.storage.assets import (
     write_immutable_record,
 )
 from ergora.storage.git import GitMaterials, GitMaterialSizeError
-from ergora.storage.state import State, file_lock, now
+from ergora.storage.state import State, file_lock, now, owner_epoch
 
 EVIDENCE_TRUST_LEVEL_OPERATOR_ATTESTATION = "operator_attestation"
 EVIDENCE_TRUST_LEVEL_MISSING = "missing"
 REVIEW_STAGE_MEASURED_ADOPTION = "measured-adoption"
 MEASURED_ADOPTION_STATUS_MISSING = "missing_evidence"
 MEASURED_ADOPTION_STATUS_UNAVAILABLE = "unavailable_requires_trusted_readback"
-_OWNER_RUN_VIEW = "autopilot-owner-run-view"
+_COORDINATORS: WeakValueDictionary[Path, RLock] = WeakValueDictionary()
+_COORDINATOR_LOCK = Lock()
 MAX_SPILLED_EVIDENCE_BYTES = 16 * 1024 * 1024
 MAX_SPILLED_EVIDENCE_FILES = 64
 MAX_SPILLED_UPSTREAM_BYTES = 16 * 1024 * 1024
@@ -149,12 +152,17 @@ def run_dir(state: State, run_id: str, *, create: bool = False) -> Path:
     return profiles.ensure_safe_dir(target, create=create, label="Autopilot run")
 
 
+@contextmanager
 def state_lock(directory: Path):
-    return file_lock(directory / ".state.lock")
+    """Serialize sibling callbacks locally. Workspace effects also need cross-process exclusion."""
+    with _COORDINATOR_LOCK:
+        lock = _COORDINATORS.setdefault(directory, RLock())
+    with lock, _records.workspace_effects(directory):
+        yield
 
 
 def advance_lock(directory: Path):
-    return file_lock(directory / ".advance.lock", blocking=False)
+    return file_lock(directory.parent.parent / f"{directory.name}.advance.lock", blocking=False)
 
 
 def driver_is_active(directory: Path) -> bool:
@@ -165,39 +173,31 @@ def driver_is_active(directory: Path) -> bool:
         return True
 
 
-def stop_flag_path(directory: Path) -> Path:
-    return directory / "stop.json"
+def _stop_request(directory: Path) -> dict | None:
+    with _records.database(directory).connect() as db:
+        row = db.execute("SELECT document FROM autopilot_events WHERE run_id=? AND event='stop_requested' "
+                         "ORDER BY seq DESC LIMIT 1", (directory.name,)).fetchone()
+    return json.loads(row[0])["details"] if row else None
 
 
 def stop_flag_present(directory: Path) -> bool:
-    path = stop_flag_path(directory)
-    return path.exists() or path.is_symlink()
+    return _stop_request(directory) is not None
 
 
 def write_stop_flag(directory: Path, run_id: str, reason: str) -> dict[str, Any]:
     record = {"schema_version": 1, "run_id": run_id, "requested_at": now(), "reason": reason}
-    path = stop_flag_path(directory)
-    if (path.exists() or path.is_symlink()) and is_link(path):
-        raise ValueError("Refusing symlink Autopilot stop control file")
-    write_atomic_bytes(path, canonical_json_bytes(record) + b"\n", mode=0o600)
+    with _records.database(directory, write=True).transaction() as db:
+        row = db.execute("SELECT status, json_extract(document,'$.round') FROM autopilot_runs WHERE run_id=?",
+                         (run_id,)).fetchone()
+        if row is None or row[0] in TERMINAL_STATUSES:
+            raise AutopilotConflictError(f"Cannot stop inactive Autopilot run {run_id}")
+        _events.insert(db, run_id, "stop_requested", {**record, "round": row[1]})
     return record
 
 
 def read_stop_reason(directory: Path, run: dict[str, Any]) -> str | None:
-    req = run.get("stop_request")
-    if isinstance(req, dict) and isinstance(req.get("reason"), str) and req["reason"].strip():
-        return req["reason"].strip()
-    path = stop_flag_path(directory)
-    if not path.exists() and not path.is_symlink():
-        return None
-    try:
-        raw = read_regular_bytes(path, max_bytes=16_384)
-        parsed = parse_json(raw.decode("utf-8"), "Autopilot stop control", finite=True, bounded=True)
-        if isinstance(parsed, dict) and isinstance(parsed.get("reason"), str) and parsed["reason"].strip():
-            return parsed["reason"].strip()
-    except (OSError, ValueError, UnicodeError, RecursionError):
-        return "stopped by operator"
-    return "stopped by operator"
+    request = run.get("stop_request") or _stop_request(directory)
+    return (request.get("reason") or "stopped by operator") if request else None
 
 
 def _attempt_wall_ms(run: dict, directory: Path, timings: dict) -> int | None:
@@ -242,106 +242,121 @@ def resource_summary(run: dict[str, Any], directory: Path) -> dict[str, int | No
             "completed_leaves": len(completed), "round_index": run.get("round")}
 
 
-def save_run_state(directory: Path, run: dict[str, Any], *, owner_opening: bool = False) -> dict[str, Any]:
-    body = {k: v for k, v in run.items() if k != "state_sha256"}
-    body["resource_meter"] = resource_summary(run, directory)
-    body["updated_at"] = now()
-    projection = _evidence.compact(compact_round_history(directory, body))
-    digest = canonical_sha256(projection)
-    persisted = {**projection, "state_sha256": digest}
-    encoded = canonical_json_bytes(persisted) + b"\n"
+def save_run_state(directory: Path, run: dict[str, Any], *, opening: tuple[dict, dict] | None = None,
+                   changes: Iterable[tuple[str, dict]] = (), on_event=None) -> dict[str, Any]:
+    """Prepare frozen artifacts before taking the writer, then compare and advance the original epoch."""
+    state = _records.database(directory, write=True)
+    epoch = run.get("fencing_epoch")
+    valid_epoch = epoch is None if opening else type(epoch) is int and epoch > 0
+    if directory.name != run["run_id"] or not valid_epoch:
+        raise AutopilotConflictError("Invalid Autopilot run identity or fencing epoch")
+    body = {**run, "resource_meter": resource_summary(run, directory), "updated_at": now()}
+    projection = dict(_evidence.compact(compact_round_history(directory, body)))
+    projection.pop("fencing_epoch", None)
+    encoded = canonical_json_bytes(projection)
     if len(encoded) > MAX_RUN_STATE_BYTES:
         raise ValueError(f"Autopilot run state exceeds {MAX_RUN_STATE_BYTES} byte limit")
-    control = _owner_receipts.directory(directory)
-    if control is not None:
-        _owner_receipts.commit(control, persisted, opening=owner_opening)
-        _write_owner_view(directory, persisted)
-    else:
-        if "owner_clock" in persisted or _owner_receipts.requires_owner_receipts(directory):
-            raise ValueError("Owner-backed Autopilot state requires its original owner receipts")
-        write_atomic_bytes(directory / "state.json", encoded, mode=0o600)
-    return {**body, "state_sha256": digest}
+    if ("owner_clock" in run) != _owner_receipts.requires_owner_receipts(directory):
+        raise ValueError("Owner-backed Autopilot state requires its original owner receipts")
+    if "owner_clock" in run:
+        projection["owner_history"] = _owner_receipts.extend(directory, projection, epoch)
+        encoded = canonical_json_bytes(projection)
+    params = (run["status"], json.dumps(owner_epoch()), encoded.decode(), body["updated_at"], run["run_id"], run["project"])
+    frozen = tuple(canonical_json_bytes(item).decode() for item in opening) if opening else ()
+    events = []
+    with state.transaction() as db:
+        if opening:
+            inserted = db.execute(
+                "INSERT INTO autopilot_runs(status,owner_epoch,document,updated_at,run_id,project,admission_bindings,timeout_policy) "
+                "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(run_id) DO NOTHING",
+                (*params, *frozen),
+            )
+            if not inserted.rowcount:
+                raise AutopilotConflictError("Autopilot run already exists")
+            events = _opening_events(db, run)
+        elif not db.execute(
+            "UPDATE autopilot_runs SET status=?, owner_epoch=?, document=?, updated_at=?, fencing_epoch=fencing_epoch+1 "
+            "WHERE run_id=? AND project=? AND fencing_epoch=?", (*params, epoch),
+        ).rowcount:
+            raise AutopilotConflictError("Stale Autopilot fencing epoch")
+        events.extend(_events.insert(db, directory.name, kind, details) for kind, details in changes)
+        if (run["status"] == "completed" or any(e["event"] == "leaf_dispatched" for e in events)) and db.execute(
+            "SELECT 1 FROM autopilot_events WHERE run_id=? AND event='stop_requested' LIMIT 1", (directory.name,)
+        ).fetchone():
+            raise AutopilotConflictError("Autopilot dispatch or completion blocked by STOP")
+    run["fencing_epoch"] = body["fencing_epoch"] = (epoch or 0) + 1
+    _events.notify(on_event, *events)
+    return body
 
 
-def _owner_view_bytes(snapshot: dict[str, Any]) -> bytes:
-    view = {
-        "schema_version": 1, "kind": _OWNER_RUN_VIEW, "run_id": snapshot["run_id"],
-        "project": snapshot["project"], "round": snapshot["round"], "status": snapshot["status"],
-    }
-    return canonical_json_bytes(view) + b"\n"
+def _opening_events(db, run):
+    config, admission = run["config"], run["admission"]
+    details = {"project": run["project"], "workflow": run["workflow"], "manifest_digest": run["manifest_digest"],
+               "mode": config["mode"], "max_concurrency": config["budget"]["max_concurrency"],
+               "diagnostics": admission["diagnostics"]}
+    if "acceptance_command_record_sha256" in admission:
+        details["acceptance_command_record_sha256"] = admission["acceptance_command_record_sha256"]
+    return [_events.insert(db, run["run_id"], "run_started", details),
+            _events.insert(db, run["run_id"], "round_started",
+                           {"round": 1, "max_rounds": config["budget"]["max_rounds"], "source": "initial"})]
 
 
-def _write_owner_view(directory: Path, snapshot: dict[str, Any]) -> None:
-    write_atomic_bytes(directory / "state.json", _owner_view_bytes(snapshot), mode=0o600)
-
-
-def confirm_decision_view(directory: Path, snapshot: dict[str, Any]) -> None:
-    """Confirm published names after a retry, including a rename whose directory sync failed."""
-    if "owner_clock" not in snapshot:
-        fsync_directory(directory)
-        return
-    fsync_directory(directory / "owner-receipts")
-    try:
-        view = read_regular_bytes(directory / "state.json", max_bytes=MAX_RUN_STATE_BYTES)
-    except FileNotFoundError:
-        view = None
-    if view != _owner_view_bytes(snapshot):
-        _write_owner_view(directory, snapshot)
-    else:
-        fsync_directory(directory)
-
-
-def recommit_run_reservation(directory: Path, pending: _owner_receipts.PendingReservation) -> None:
-    """Publish the original projection after its unchanged owner step commits."""
-    _owner_receipts.recommit_reservation(pending)
-    _write_owner_view(directory, pending.snapshot)
-
-
-def _read_run_projection(directory: Path, safe_id: str) -> Any:
-    state_path = directory / "state.json"
-    if not state_path.exists() and not state_path.is_symlink():
-        raise AutopilotNotFoundError(f"Unknown Autopilot run: {safe_id}")
-    raw = read_regular_bytes(state_path, max_bytes=MAX_RUN_STATE_BYTES)
-    try:
-        return parse_json(raw.decode("utf-8"), f"Autopilot run {safe_id}", finite=True, bounded=True)
-    except (UnicodeError, json.JSONDecodeError, RecursionError) as error:
-        raise ValueError(f"Corrupted Autopilot run state {safe_id}: {error}") from error
+def delete_run(state: State, run_id: str, fencing_epoch: int) -> None:
+    """Remove a settled run and its dependent rows only at the observed epoch."""
+    directory, run = load_run_projection(state, run_id)
+    if type(fencing_epoch) is not int or run["fencing_epoch"] != fencing_epoch:
+        raise AutopilotConflictError("Stale Autopilot fencing epoch")
+    if run["status"] not in TERMINAL_STATUSES or active_in_flight_list(run):
+        raise AutopilotConflictError("Cannot delete an active Autopilot run")
+    with advance_lock(directory):
+        with state.transaction() as db:
+            if not db.execute("DELETE FROM autopilot_runs WHERE run_id=? AND fencing_epoch=?", (run_id, fencing_epoch)).rowcount:
+                raise AutopilotConflictError("Stale Autopilot fencing epoch")
+        if directory.exists():
+            with TemporaryDirectory(dir=directory.parent) as cleanup:
+                directory.rename(Path(cleanup) / "retired")
 
 
 def load_run_projection(state: State, run_id: str) -> tuple[Path, dict[str, Any]]:
-    """Authenticate the stored projection. STOP can fence active work even with a damaged archive."""
-    safe_id = validate_run_id(run_id)
-    directory = run_dir(state, safe_id, create=False)
-    control = _owner_receipts.directory(directory)
-    if control is None and _owner_receipts.requires_owner_receipts(directory):
-        raise ValueError(f"Autopilot run {safe_id} requires its original owner receipts; the frozen manifest binds them")
-    record = (_read_run_projection(directory, safe_id) if control is None else
-              _owner_receipts.current(control)[2]["snapshot"])
-    if control is None and isinstance(record, dict) and (
-        record.get("kind") == _OWNER_RUN_VIEW or "owner_clock" in record
-    ):
-        raise ValueError(f"Autopilot run {safe_id} requires its original owner receipts; the view cannot recover them")
-    if (
-        not isinstance(record, dict)
-        or record.get("kind") != "autopilot-run"
-        or record.get("schema_version") != 1
-        or record.get("run_id") != safe_id
-    ):
-        raise ValueError(f"Corrupted Autopilot run state: {safe_id}")
-    recorded_sha = record.get("state_sha256")
-    body = {k: v for k, v in record.items() if k != "state_sha256"}
-    if recorded_sha != canonical_sha256(body):
-        raise ValueError(f"Autopilot run state digest mismatch: {safe_id}")
-    return directory, record
+    """STOP can fence active work even with a damaged archive."""
+    directory = run_dir(state, run_id)
+    return directory, _checked_projection(directory, _records.projection(state, run_id))
+
+
+def _checked_projection(directory: Path, record: dict) -> dict:
+    owner = "owner_clock" in record
+    if owner != _owner_receipts.requires_owner_receipts(directory) or owner != ("owner_history" in record):
+        raise ValueError(f"Autopilot run {directory.name} requires its original owner receipts")
+    if owner:
+        _owner_receipts.history(record)
+        record.pop("owner_history")
+    return record
 
 
 def load_run_state(state: State, run_id: str) -> tuple[Path, dict[str, Any]]:
     directory, record = load_run_projection(state, run_id)
+    return directory, _expand_projection(directory, record)
+
+
+def _expand_projection(directory: Path, record: dict) -> dict:
     workflow_definitions.require_render_policy(record.get("render_policy"))
     _projections.require_projection_policy(record)
     if type(record.get("dependency_graph_version")) is not int or record["dependency_graph_version"] != 2:
         raise ValueError("Unsupported Autopilot dependency graph")
-    return directory, _evidence.expand(directory, resolve_round_history(directory, record))
+    return _evidence.expand(directory, resolve_round_history(directory, record))
+
+
+def list_runs(state: State, project: str | None) -> Iterable[dict]:
+    """Read the index and run projections at a single WAL snapshot."""
+    with state.connect() as db:
+        for row in db.execute("SELECT run_id, project, status, fencing_epoch, document FROM autopilot_runs "
+                              "WHERE ? IS NULL OR project=? ORDER BY updated_at DESC, run_id DESC", (project, project)):
+            try:
+                directory = run_dir(state, row["run_id"])
+                record = _checked_projection(directory, _records.decode(row))
+                yield _expand_projection(directory, record)
+            except (OSError, ValueError):
+                continue
 
 
 def allocate_input_dir(directory: Path, run: dict[str, Any], leaf: dict[str, Any]) -> Path:
@@ -2712,51 +2727,20 @@ def verify_completed_workspace_leaf(
     return loaded_receipt, loaded_artifact
 
 
-def _pins_acceptance_witness(run_dir: Path, run: dict[str, Any]) -> tuple[bool, bool, str | None]:
-    """Return (present, has_digest, digest) from leaf-bindings.json."""
-    pins = run_dir / "leaf-bindings.json"
-    if not os.path.lexists(pins):
-        return False, False, None
-    record = decode_record(read_raw(pins))
-    if (
-        not isinstance(record, dict)
-        or record.get("run_id") != run.get("run_id")
-        or record.get("manifest_digest") != run.get("manifest_digest")
+def _opening_acceptance_record_digest(run_dir: Path, run: dict[str, Any]) -> str | None:
+    bindings = _records.admission(run_dir)
+    if (not isinstance(bindings, dict) or bindings.get("run_id") != run.get("run_id")
+            or bindings.get("manifest_digest") != run.get("manifest_digest")):
+        raise ValueError("Immutable admission bindings do not match run identity")
+    key = "acceptance_command_record_sha256"
+    opening = next(_events._iter_events(run_dir), {})
+    details = opening.get("details") if opening.get("event") == "run_started" else {}
+    digest = bindings.get(key)
+    if (key in bindings or key in (details or {})) and (
+        not isinstance(digest, str) or not digest or not isinstance(details, dict) or details.get(key) != digest
     ):
-        raise ValueError("Immutable leaf-bindings.json does not match run identity")
-    if "acceptance_command_record_sha256" not in record:
-        return True, False, None
-    digest = record.get("acceptance_command_record_sha256")
-    if not isinstance(digest, str) or not digest:
-        raise ValueError("Immutable leaf-bindings.json has malformed acceptance_command_record_sha256")
-    return True, True, digest
-
-
-def _event_acceptance_witness(run_dir: Path) -> tuple[bool, bool, str | None]:
-    """Return (present, has_digest, digest) from run_started in events.jsonl."""
-    for event in _events._iter_events(_events._events_path(run_dir)):
-        if event.get("run_id", run_dir.name) != run_dir.name:
-            continue
-        if event.get("event") == "run_started":
-            details = event.get("details")
-            if isinstance(details, dict) and "acceptance_command_record_sha256" in details:
-                digest = details.get("acceptance_command_record_sha256")
-                if not isinstance(digest, str) or not digest:
-                    raise ValueError("run_started event has malformed acceptance_command_record_sha256")
-                return True, True, digest
-            return True, False, None
-    return False, False, None
-
-
-def _opening_acceptance_record_digest(run_dir: Path, run: dict[str, Any]) -> tuple[bool, str | None]:
-    """Read and cross-check both independent opening witnesses (leaf-bindings.json and run_started)."""
-    pins_present, pins_has, pins_digest = _pins_acceptance_witness(run_dir, run)
-    ev_present, ev_has, ev_digest = _event_acceptance_witness(run_dir)
-    if pins_has or ev_has:
-        if not (pins_present and ev_present and pins_has and ev_has and pins_digest == ev_digest):
-            raise ValueError("Immutable opening witnesses are incomplete or disagree on acceptance_command_record_sha256")
-        return True, pins_digest
-    return False, None
+        raise ValueError("Immutable opening witnesses are incomplete or disagree on acceptance_command_record_sha256")
+    return digest
 
 
 def _verify_acceptance_command_record(
@@ -2801,7 +2785,7 @@ def load_admitted_acceptance_command(run_dir: Path, run: dict[str, Any]) -> dict
     admission = run.get("admission")
     admission_map = admission if isinstance(admission, dict) else {}
     configured = run.get("config", {}).get("acceptance_command")
-    opening_bound, opening_digest = _opening_acceptance_record_digest(run_dir, run)
+    opening_digest = _opening_acceptance_record_digest(run_dir, run)
     path = run_dir / "acceptance-command.json"
     has_any_claim = (
         configured is not None or run.get("config", {}).get("workspace_dir") is not None
@@ -2809,15 +2793,13 @@ def load_admitted_acceptance_command(run_dir: Path, run: dict[str, Any]) -> dict
         or "acceptance_command_sha256" in admission_map
         or "acceptance_command_record_sha256" in admission_map
     )
-    if not opening_bound:
+    if not opening_digest:
         if os.path.lexists(path) or has_any_claim:
             raise ValueError("acceptance_command requires immutable opening witness binding")
         return None
     if not os.path.lexists(path):
         raise ValueError("Frozen acceptance-command admission record is missing")
     record = decode_record(read_regular_bytes(path, max_bytes=65_536, reject_symlink_ancestors=True))
-    if not opening_digest:
-        raise ValueError("acceptance_command record lacks immutable opening witness binding")
     return _verify_acceptance_command_record(record, run, admission_map, opening_digest)
 
 

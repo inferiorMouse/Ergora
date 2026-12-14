@@ -345,8 +345,7 @@ def _intent(before: dict | None, project: dict, source: dict) -> tuple[dict, byt
 def _reserve(state: State, record: dict, encoded: bytes) -> None:
     before, project = record['before'], record['after']
     _record(_journal(state, project), record, encoded=encoded, sync_root=state.root)
-    with state.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
+    with state.transaction() as db:
         row = db.execute("SELECT document FROM projects WHERE id=?", (project["id"],)).fetchone()
         current = json.loads(row[0]) if row else None
         if current != before:
@@ -372,8 +371,7 @@ def _finish(state: State, project: dict) -> dict:
                      if item["operation"] == "adopt"}
     registration_files.registration_io(execution, project["id"], files=registration["files"], publish=True,
                               source_sha256=source_sha256)
-    with state.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
+    with state.transaction() as db:
         current = json.loads(db.execute("SELECT document FROM projects WHERE id=?", (project["id"],)).fetchone()[0])
         if current != project:
             raise ValueError("Project revision changed during publication; reload and resume")

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fixtures import autopilot_support as persistence
 from fixtures import workflow_support
 
 from ergora.agents import backends as agent_backends
@@ -510,7 +511,7 @@ class TestQuotaPauseAndFallbackDecisions:
         assert pending["kind"] == PROVIDER_QUOTA_EXHAUSTED
 
         run_dir = state.root / "autopilot" / "runs" / paused["run_id"]
-        pins_before = (run_dir / "leaf-bindings.json").read_bytes()
+        pins_before = _provenance.read_admitted_leaf_bindings(run_dir, paused)
 
         completed = engine.decide_run(
             state,
@@ -525,7 +526,7 @@ class TestQuotaPauseAndFallbackDecisions:
             ),
         )
         assert completed["status"] == "completed"
-        assert (run_dir / "leaf-bindings.json").read_bytes() == pins_before
+        assert _provenance.read_admitted_leaf_bindings(run_dir, paused) == pins_before
         fallback_dispatch = dispatched[-1]
         assert fallback_dispatch["path"] == "root/review"
         assert fallback_dispatch["routing"]["backend"] == "claude-code"
@@ -716,16 +717,6 @@ class TestQuotaPauseAndFallbackDecisions:
         assert done["acceptance_report"]["review_provenance"] == []
 
 
-def _resign_state(state: State, run_id: str, mutator) -> dict[str, Any]:
-    state_path = state.root / "autopilot" / "runs" / run_id / "state.json"
-    doc = json.loads(state_path.read_text(encoding="utf-8"))
-    mutator(doc)
-    body = {k: v for k, v in doc.items() if k != "state_sha256"}
-    doc["state_sha256"] = canonical_sha256(body)
-    state_path.write_bytes(canonical_json_bytes(doc) + b"\n")
-    return doc
-
-
 def _install_native_mock_processes(
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -824,7 +815,7 @@ def test_transport_retry_keeps_deadline_and_metering_before_after_gate(tmp_path,
     done = engine.decide_run(state, paused["run_id"], "approve")
     assert done["status"] == "completed"
     directory = _store.run_dir(state, done["run_id"])
-    events = [json.loads(line) for line in (directory / "events.jsonl").read_text().splitlines()]
+    events = persistence.events(directory)
     first, second = [e["details"] for e in events if e["event"] == "leaf_dispatched" and e["details"]["node"] == "root/review"]
     assert first["timeout_grant"] == second["timeout_grant"] == node["timeout_grant"]
     digest = workflow_definitions.inspect_manifest(directory / "manifest")["manifest"]["root"]["digest"]
@@ -932,15 +923,14 @@ class TestNativeQuotaProvenanceAndTamperResistance:
             return
 
         # Tamper 1: stripping review_provenance from acceptance_report fails closed in handoff.
-        state_path = run_dir / "state.json"
-        original_state_bytes = state_path.read_bytes()
-        _resign_state(state, completed["run_id"], lambda doc: doc["acceptance_report"].pop("review_provenance"))
+        original_state_bytes = persistence.document(run_dir)
+        persistence.mutate_run(state, completed["run_id"], lambda doc: doc["acceptance_report"].pop("review_provenance"))
         with pytest.raises(ValueError, match="missing mandatory review_provenance"):
             handoff.export_execution_handoff(state, completed["run_id"], kind="development-work")
 
         # Tamper 2: lying about substituted=False in acceptance_report fails closed in handoff.
-        state_path.write_bytes(original_state_bytes)
-        _resign_state(
+        persistence.replace_document(run_dir, original_state_bytes)
+        persistence.mutate_run(
             state,
             completed["run_id"],
             lambda doc: doc["acceptance_report"]["review_provenance"][0].update(substituted=False),
@@ -949,8 +939,8 @@ class TestNativeQuotaProvenanceAndTamperResistance:
             handoff.export_execution_handoff(state, completed["run_id"], kind="development-work")
 
         # Tamper 3: removing committed fallback decision from decision_history fails closed on receipt verification.
-        state_path.write_bytes(original_state_bytes)
-        _resign_state(
+        persistence.replace_document(run_dir, original_state_bytes)
+        persistence.mutate_run(
             state,
             completed["run_id"],
             lambda doc: (
@@ -964,16 +954,10 @@ class TestNativeQuotaProvenanceAndTamperResistance:
         with pytest.raises(ValueError, match="absent from Autopilot run state"):
             handoff.export_execution_handoff(state, completed["run_id"], kind="development-work")
 
-        # Tamper 4: even if events.jsonl is also stripped of the fallback event, unauthorized substitution fails closed.
-        events_path = run_dir / "events.jsonl"
-        orig_events = events_path.read_bytes()
-        events_path.write_text(
-            "\n".join(
-                line for line in orig_events.decode("utf-8").splitlines()
-                if json.loads(line).get("decision_id") != pending["decision_id"]
-            ) + "\n",
-            encoding="utf-8",
-        )
+        # Tamper 4: even if the event log is also stripped of the fallback event, unauthorized substitution fails closed.
+        orig_events = persistence.events(run_dir)
+        persistence.replace_events(run_dir, [ev for ev in persistence.events(run_dir) if ev.get("decision_id") != pending["decision_id"]])
+
         with pytest.raises(ValueError, match="without an authorized operator fallback decision"):
             handoff.export_execution_handoff(state, completed["run_id"], kind="development-work")
         _, tampered_run = _store.load_run_state(state, completed["run_id"])
@@ -982,7 +966,7 @@ class TestNativeQuotaProvenanceAndTamperResistance:
         assert review_row["status"] == "unverified"
         assert "without an authorized operator fallback decision" in review_row["summary"]
         assert report["all_reviews_approved"] is False
-        events_path.write_bytes(orig_events)
+        persistence.replace_events(run_dir, orig_events)
 
     def test_tampered_override_without_committed_decision_fails_closed(
         self,
@@ -999,7 +983,7 @@ class TestNativeQuotaProvenanceAndTamperResistance:
         )
         assert completed["status"] == "completed"
         run_dir = state.root / "autopilot" / "runs" / completed["run_id"]
-        _resign_state(
+        persistence.mutate_run(
             state,
             completed["run_id"],
             lambda doc: doc.__setitem__(
@@ -1714,8 +1698,7 @@ class TestAdversarialReviewRegressions:
         run_dir = state.root / "autopilot" / "runs" / completed["run_id"]
         checked_manifest = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True)
         digest = checked_manifest["manifest"]["root"]["digest"]
-        state_path = run_dir / "state.json"
-        original_state_bytes = state_path.read_bytes()
+        original_state_bytes = persistence.document(run_dir)
 
         # Forging planned_events=[] on the retry decision fails closed in provenance, observer_input, and handoff.
         def empty_planned(doc: dict[str, Any]) -> None:
@@ -1723,7 +1706,7 @@ class TestAdversarialReviewRegressions:
                 if item.get("action") == "retry":
                     item["planned_events"] = []
 
-        _resign_state(state, completed["run_id"], empty_planned)
+        persistence.mutate_run(state, completed["run_id"], empty_planned)
         _, tampered = _store.load_run_state(state, completed["run_id"])
         with pytest.raises(ValueError, match="lacks a matching committed operator fallback decision"):
             _provenance.verified_leaf_fallback_decision(tampered, "root/review", target_round=1)
@@ -1733,14 +1716,14 @@ class TestAdversarialReviewRegressions:
             handoff.export_execution_handoff(state, completed["run_id"], kind="development-work")
 
         # Forging planned_events with only decision_recorded (omitting provider_fallback_approved) also fails closed.
-        state_path.write_bytes(original_state_bytes)
+        persistence.replace_document(run_dir, original_state_bytes)
 
         def drop_fallback_event(doc: dict[str, Any]) -> None:
             for item in doc["decision_history"]:
                 if item.get("action") == "retry":
                     item["planned_events"] = [{"event": "decision_recorded"}]
 
-        _resign_state(state, completed["run_id"], drop_fallback_event)
+        persistence.mutate_run(state, completed["run_id"], drop_fallback_event)
         _, tampered_event = _store.load_run_state(state, completed["run_id"])
         with pytest.raises(ValueError, match="lacks a matching committed operator fallback decision"):
             _provenance.verified_leaf_fallback_decision(tampered_event, "root/review", target_round=1)
@@ -1748,7 +1731,7 @@ class TestAdversarialReviewRegressions:
             observer_input.read(state, "p1-forged-plan", completed["run_id"], digest)
 
         # Forging an empty decision_id or missing effective_mode on a fallback decision fails closed.
-        state_path.write_bytes(original_state_bytes)
+        persistence.replace_document(run_dir, original_state_bytes)
         _, clean_run = _store.load_run_state(state, completed["run_id"])
         bad_id_entry = {**clean_run["decision_history"][0], "decision_id": "   "}
         assert not _provenance._is_matching_fallback_decision(
@@ -1876,27 +1859,21 @@ class TestAdversarialReviewRegressions:
         approve_id = awaiting["pending_decision"]["decision_id"]
         review_leaf = next(leaf for leaf in awaiting["leaves"] if leaf["path"] == "root/review")
 
-        # Strip fallback decision events from events.jsonl while state.json retains decision_history + planned_events.
-        events_path = run_dir / "events.jsonl"
-        orig_events = events_path.read_bytes()
-        kept_lines = [
-            line
-            for line in orig_events.decode("utf-8").splitlines()
-            if json.loads(line).get("decision_id") != pending["decision_id"]
-        ]
-        events_path.write_text("\n".join(kept_lines) + "\n", encoding="utf-8")
+        # Strip fallback decision events from the event log while the run document retains decision_history + planned_events.
+        orig_events = persistence.events(run_dir)
+        persistence.replace_events(run_dir, [ev for ev in persistence.events(run_dir) if ev.get("decision_id") != pending["decision_id"]])
 
         with pytest.raises(
             _agent_receipts.ReceiptVerificationError,
-            match="absent from or contradicts events.jsonl",
+            match="absent from or contradicts the event log",
         ):
             _agent_receipts.verify_agent_leaf(state, awaiting, review_leaf)
         report = _checkpoints.build_acceptance_report(ExecContext(state, run_dir), awaiting, awaiting["leaves"])
         review_row = next(item for item in report["leaf_results"] if item["node"] == "root/review")
         assert review_row["status"] == "unverified"
-        assert "events.jsonl" in review_row["summary"]
+        assert "the event log" in review_row["summary"]
         assert report["all_reviews_approved"] is False
-        with pytest.raises(ValueError, match="absent from or contradicts events.jsonl"):
+        with pytest.raises(ValueError, match="absent from or contradicts the event log"):
             engine.decide_run(
                 state,
                 paused["run_id"],
@@ -1904,8 +1881,8 @@ class TestAdversarialReviewRegressions:
                 DecisionOptions(expected_decision_id=approve_id, note="Try accept without events"),
             )
 
-        # Restore events.jsonl, approve cleanly, export handoff, then strip events.jsonl again -> export/inspect fail!
-        events_path.write_bytes(orig_events)
+        # Restore the event log, approve cleanly, export handoff, then strip the event log again -> export/inspect fail!
+        persistence.replace_events(run_dir, orig_events)
         completed = engine.decide_run(
             state,
             paused["run_id"],
@@ -1915,20 +1892,15 @@ class TestAdversarialReviewRegressions:
         exported = handoff.export_execution_handoff(state, completed["run_id"], kind="development-work")
         assert handoff.inspect_handoff(state, completed["run_id"], exported["handoff_id"]) == exported
 
-        stripped_post = [
-            line
-            for line in events_path.read_text(encoding="utf-8").splitlines()
-            if json.loads(line).get("decision_id") != pending["decision_id"]
-        ]
-        events_path.write_text("\n".join(stripped_post) + "\n", encoding="utf-8")
-        with pytest.raises(ValueError, match="absent from or contradicts events.jsonl"):
+        persistence.replace_events(run_dir, [ev for ev in persistence.events(run_dir) if ev.get("decision_id") != pending["decision_id"]])
+        with pytest.raises(ValueError, match="absent from or contradicts the event log"):
             handoff.export_execution_handoff(state, completed["run_id"], kind="development-work")
-        with pytest.raises(ValueError, match="absent from or contradicts events.jsonl"):
+        with pytest.raises(ValueError, match="absent from or contradicts the event log"):
             handoff.inspect_handoff(state, completed["run_id"], exported["handoff_id"])
 
-        # Also verify completely fabricated fallback decision in state.json (with valid planned_events) without
-        # events.jsonl entries fails closed in build_leaf_provenance_entry and export_execution_handoff.
-        events_path.write_bytes(orig_events)
+        # Also verify completely fabricated fallback decision in the run document (with valid planned_events) without
+        # the event log entries fails closed in build_leaf_provenance_entry and export_execution_handoff.
+        persistence.replace_events(run_dir, orig_events)
         forged_id = "forged-dec-9999"
 
         def inject_forged_decision(doc: dict[str, Any]) -> None:
@@ -1974,8 +1946,8 @@ class TestAdversarialReviewRegressions:
             doc["acceptance_report"]["review_provenance"][0]["fallback_decision_id"] = forged_id
             doc["acceptance_report"]["review_provenance"][0]["fallback_reason"] = "provider_quota_exhausted: Forged"
 
-        _resign_state(state, completed["run_id"], inject_forged_decision)
-        with pytest.raises(ValueError, match="absent from or contradicts events.jsonl"):
+        persistence.mutate_run(state, completed["run_id"], inject_forged_decision)
+        with pytest.raises(ValueError, match="absent from or contradicts the event log"):
             handoff.export_execution_handoff(state, completed["run_id"], kind="development-work")
 
     def test_r2_p1_3_deepseek_harness_finish_reason_error_quota_classification(self, tmp_path: Path) -> None:
@@ -2200,7 +2172,7 @@ class TestAdversarialReviewRegressions:
         assert done["leaf_backend_overrides"]["root/review"]["decision_id"] == d2_id
 
         # Resurrecting superseded D1 in leaf_backend_overrides fails closed!
-        _resign_state(
+        persistence.mutate_run(
             state,
             done["run_id"],
             lambda doc: doc["leaf_backend_overrides"].__setitem__("root/review", d1_override),
@@ -2244,12 +2216,11 @@ class TestAdversarialReviewRegressions:
         assert _checkpoints._leaf_receipt_state_key(ctx, done, review_leaf) != base_key
         stdout_path.write_bytes(orig_stdout)
 
-        # Mutating events.jsonl changes key.
-        events_path = run_dir / "events.jsonl"
-        orig_events = events_path.read_bytes()
-        events_path.write_bytes(orig_events + b"\n")
+        # Mutating the event log changes key.
+        orig_events = persistence.events(run_dir)
+        _store._events.append_event(run_dir, "note", {})
         assert _checkpoints._leaf_receipt_state_key(ctx, done, review_leaf) != base_key
-        events_path.write_bytes(orig_events)
+        persistence.replace_events(run_dir, orig_events)
 
         # Mutating decision_history content with same length changes key.
         run_copy_a = {**done, "decision_history": [{"decision_id": "a"}]}
@@ -2259,6 +2230,8 @@ class TestAdversarialReviewRegressions:
         )
 
     def test_r2_p2_3_bool_round_rejected_in_fallback_matching(self, tmp_path: Path) -> None:
+        directory = tmp_path / "autopilot" / "runs" / ("a" * 16)
+        persistence.seed_run(directory)
         binding = {"tool": "claude-code", "model": "claude-sonnet-4-6"}
         valid_plan = [
             {
@@ -2283,9 +2256,9 @@ class TestAdversarialReviewRegressions:
             "effective_mode": "text-only",
             "planned_events": valid_plan,
         }
-        base_run = {"run_id": "run-bool", "round": 1, "decision_history": [bool_entry]}
+        base_run = {"run_id": directory.name, "round": 1, "decision_history": [bool_entry]}
         assert _provenance.verified_leaf_fallback_decision(
-            base_run, "root/review", target_round=1, run_dir=tmp_path,
+            base_run, "root/review", target_round=1, run_dir=directory,
         ) is None
         bool_plan_entry = {
             **bool_entry,
@@ -2299,15 +2272,15 @@ class TestAdversarialReviewRegressions:
             ],
         }
         assert _provenance.verified_leaf_fallback_decision(
-            {"run_id": "run-bool", "round": 1, "decision_history": [bool_plan_entry]},
+            {"run_id": directory.name, "round": 1, "decision_history": [bool_plan_entry]},
             "root/review",
             target_round=1,
-            run_dir=tmp_path,
+            run_dir=directory,
         ) is None
         with pytest.raises(ValueError, match="fallback override is malformed"):
             _provenance.verified_leaf_fallback_decision(
                 {
-                    "run_id": "run-bool",
+                    "run_id": directory.name,
                     "round": 1,
                     "decision_history": [],
                     "leaf_backend_overrides": {
@@ -2324,7 +2297,7 @@ class TestAdversarialReviewRegressions:
                 },
                 "root/review",
                 target_round=1,
-                run_dir=tmp_path,
+                run_dir=directory,
             )
 
     def test_r3_p1_1_state_only_forged_fallback_blocked_in_dispatch_decide_and_metadata(
@@ -2349,7 +2322,7 @@ class TestAdversarialReviewRegressions:
         pending = paused["pending_decision"]
         assert len(calls) == 2
 
-        # Approve fallback with auto_advance=False so leaf is ready for dispatch, then strip events.jsonl.
+        # Approve fallback with auto_advance=False so leaf is ready for dispatch, then strip the event log.
         queued = engine.decide_run(
             state,
             paused["run_id"],
@@ -2364,54 +2337,45 @@ class TestAdversarialReviewRegressions:
         )
         assert queued["status"] == "running"
         run_dir = state.root / "autopilot" / "runs" / paused["run_id"]
-        events_path = run_dir / "events.jsonl"
-        orig_events = events_path.read_bytes()
+        orig_events = persistence.events(run_dir)
 
         # Calling verified_leaf_fallback_decision with run_dir=None when a fallback exists must fail closed!
         with pytest.raises(ValueError, match="requires run_dir"):
             _provenance.verified_leaf_fallback_decision(queued, "root/review", target_round=1)
 
-        # Stripping events.jsonl prevents advance_run from dispatching ANY backend!
-        stripped_lines = [
-            line
-            for line in orig_events.decode("utf-8").splitlines()
-            if json.loads(line).get("decision_id") != pending["decision_id"]
-        ]
-        events_path.write_text("\n".join(stripped_lines) + "\n", encoding="utf-8")
-        with pytest.raises(ValueError, match="absent from or contradicts events.jsonl"):
+        # Stripping the event log prevents advance_run from dispatching ANY backend!
+        persistence.replace_events(run_dir, [ev for ev in persistence.events(run_dir) if ev.get("decision_id") != pending["decision_id"]])
+        with pytest.raises(ValueError, match="absent from or contradicts the event log"):
             engine.advance_run(state, paused["run_id"])
         assert len(calls) == 2  # Zero unauthorized fallback launch!
 
-        # Restore events.jsonl and let the run complete cleanly.
-        events_path.write_bytes(orig_events)
+        # Restore the event log and let the run complete cleanly.
+        persistence.replace_events(run_dir, orig_events)
         completed = engine.advance_run(state, paused["run_id"])
         assert completed["status"] == "completed"
         assert [c["executable"] for c in calls] == ["codex", "codex", "claude"]
 
-        # Mutating event_slot from 0 to bool False in events.jsonl fails closed!
-        post_events = events_path.read_bytes()
-        bool_slot_lines = []
-        for raw_line in post_events.decode("utf-8").splitlines():
-            ev = json.loads(raw_line)
+        # Mutating event_slot from 0 to bool False in the event log fails closed!
+        post_events = persistence.events(run_dir)
+        modified = persistence.events(run_dir)
+        for ev in modified:
             if ev.get("decision_id") == pending["decision_id"] and ev.get("event_slot") == 0:
                 ev["event_slot"] = False
-            bool_slot_lines.append(json.dumps(ev))
-        events_path.write_text("\n".join(bool_slot_lines) + "\n", encoding="utf-8")
-        with pytest.raises(ValueError, match="malformed event metadata in events.jsonl"):
+        persistence.replace_events(run_dir, modified)
+        with pytest.raises(ValueError, match="malformed event metadata in the event log"):
             _provenance.verified_leaf_fallback_decision(
                 completed, "root/review", target_round=1, run_dir=run_dir,
             )
         checked_m = workflow_definitions.inspect_manifest(run_dir / "manifest")
         with pytest.raises(ValueError, match="invalid non-integer event_slot"):
             observer_input.read(state, "r3-p1-1", completed["run_id"], checked_m["manifest"]["root"]["digest"])
-        with pytest.raises(ValueError, match="Malformed provider_fallback_approved event in events.jsonl"):
+        with pytest.raises(ValueError, match="Malformed provider_fallback_approved event in the event log"):
             handoff.export_execution_handoff(state, completed["run_id"], kind="development-work")
-        events_path.write_bytes(post_events)
+        persistence.replace_events(run_dir, post_events)
 
         # Extra {} dict in planned_events fails closed via ValueError (NEVER uncaught KeyError).
-        state_path = run_dir / "state.json"
-        orig_state = state_path.read_bytes()
-        _resign_state(
+        orig_state = persistence.document(run_dir)
+        persistence.mutate_run(
             state,
             completed["run_id"],
             lambda doc: doc["decision_history"][0]["planned_events"].append({}),
@@ -2432,9 +2396,9 @@ class TestAdversarialReviewRegressions:
         )
         review_row = next(item for item in report["leaf_results"] if item["node"] == "root/review")
         assert review_row["status"] == "unverified"
-        state_path.write_bytes(orig_state)
+        persistence.replace_document(run_dir, orig_state)
 
-        # Also verify decide_run("retry") (same-backend) rejects state.json-only forged fallback without events.jsonl!
+        # Also verify decide_run("retry") (same-backend) rejects the run document-only forged fallback without the event log!
         state2, _ = _make_git_project(tmp_path, "r3-p1-1-decide")
         wf2 = _install_plan_review_workflow(state2, tmp_path, workflow_id="r3-p1-1-decide")
         paused2 = engine.start_run(
@@ -2492,8 +2456,8 @@ class TestAdversarialReviewRegressions:
                 }
             }
 
-        _resign_state(state2, paused2["run_id"], inject_state_only_fallback)
-        with pytest.raises(ValueError, match="absent from or contradicts events.jsonl"):
+        persistence.mutate_run(state2, paused2["run_id"], inject_state_only_fallback)
+        with pytest.raises(ValueError, match="absent from or contradicts the event log"):
             engine.decide_run(
                 state2,
                 paused2["run_id"],
@@ -2688,18 +2652,17 @@ class TestEventLogAuthorityAndAuthSuppression:
         )
         assert completed["status"] == "completed"
         run_dir = state.root / "autopilot" / "runs" / completed["run_id"]
-        state_path = run_dir / "state.json"
-        orig_state = state_path.read_bytes()
+        orig_state = persistence.document(run_dir)
         review_leaf = next(leaf for leaf in completed["leaves"] if leaf["path"] == "root/review")
 
-        # Attack A (superseded fallback resurrection): roll state.json back to d1 while events.jsonl still has d2!
+        # Attack A (superseded fallback resurrection): roll the run document back to d1 while the event log still has d2!
         def rollback_to_d1(doc: dict[str, Any]) -> None:
             doc["decision_history"] = [d1_entry] + [
                 item for item in doc["decision_history"] if item.get("action") != "retry"
             ]
             doc["leaf_backend_overrides"] = {"root/review": d1_override}
 
-        _resign_state(state, completed["run_id"], rollback_to_d1)
+        persistence.mutate_run(state, completed["run_id"], rollback_to_d1)
         _, rolled = _store.load_run_state(state, completed["run_id"])
         with pytest.raises(ValueError, match="superseded"):
             _provenance.verified_leaf_fallback_decision(rolled, "root/review", target_round=1, run_dir=run_dir)
@@ -2710,15 +2673,15 @@ class TestEventLogAuthorityAndAuthSuppression:
         with pytest.raises(ValueError, match="superseded"):
             handoff.export_execution_handoff(state, completed["run_id"], kind="development-work")
 
-        # Attack B (committed fallback erasure): strip ALL fallback decisions & overrides from state.json while
-        # events.jsonl still records them!
-        state_path.write_bytes(orig_state)
+        # Attack B (committed fallback erasure): strip ALL fallback decisions & overrides from the run document while
+        # the event log still records them!
+        persistence.replace_document(run_dir, orig_state)
 
         def erase_fallbacks(doc: dict[str, Any]) -> None:
             doc["decision_history"] = [item for item in doc["decision_history"] if item.get("action") != "retry"]
             doc.pop("leaf_backend_overrides", None)
 
-        _resign_state(state, completed["run_id"], erase_fallbacks)
+        persistence.mutate_run(state, completed["run_id"], erase_fallbacks)
         _, erased = _store.load_run_state(state, completed["run_id"])
         with pytest.raises(ValueError, match="absent from Autopilot run state"):
             _provenance.verified_leaf_fallback_decision(erased, "root/review", target_round=1, run_dir=run_dir)
@@ -2730,7 +2693,7 @@ class TestEventLogAuthorityAndAuthSuppression:
             handoff.export_execution_handoff(state, completed["run_id"], kind="development-work")
 
         # Attack C (dispatch-time erasure): erase fallback while leaf is pending -> advance_run fails closed!
-        state_path.write_bytes(orig_state)
+        persistence.replace_document(run_dir, orig_state)
 
         def erase_and_reopen(doc: dict[str, Any]) -> None:
             erase_fallbacks(doc)
@@ -2740,7 +2703,7 @@ class TestEventLogAuthorityAndAuthSuppression:
             doc["pending_decision"] = None
             doc["node_states"]["root/review"]["status"] = "pending"
 
-        _resign_state(state, completed["run_id"], erase_and_reopen)
+        persistence.mutate_run(state, completed["run_id"], erase_and_reopen)
         with pytest.raises(ValueError, match="absent from Autopilot run state"):
             engine.advance_run(state, completed["run_id"])
 
@@ -2773,10 +2736,8 @@ class TestEventLogAuthorityAndAuthSuppression:
         )
         assert done["status"] == "completed"
         run_dir = state.root / "autopilot" / "runs" / done["run_id"]
-        events_path = run_dir / "events.jsonl"
-        orig_events = events_path.read_bytes()
-        state_path = run_dir / "state.json"
-        orig_state = state_path.read_bytes()
+        orig_events = persistence.events(run_dir)
+        orig_state = persistence.document(run_dir)
         checked_manifest = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True)
         digest = checked_manifest["manifest"]["root"]["digest"]
 
@@ -2791,23 +2752,21 @@ class TestEventLogAuthorityAndAuthSuppression:
             handoff.inspect_handoff(state, done["run_id"], exported["handoff_id"])
 
         # 1b. Nested bool-as-int (ev["details"]["round"] = True) caught by canonical_json_bytes everywhere!
-        bool_detail_lines = []
-        for raw_line in orig_events.decode("utf-8").splitlines():
-            ev = json.loads(raw_line)
+        modified = persistence.events(run_dir)
+        for ev in modified:
             if ev.get("decision_id") == dec_id and ev.get("event") == "decision_recorded":
                 ev["details"]["round"] = True
-            bool_detail_lines.append(json.dumps(ev))
-        events_path.write_text("\n".join(bool_detail_lines) + "\n", encoding="utf-8")
-        with pytest.raises(ValueError, match="contradicts events.jsonl"):
+        persistence.replace_events(run_dir, modified)
+        with pytest.raises(ValueError, match="contradicts the event log"):
             _provenance.verified_leaf_fallback_decision(done, "root/review", target_round=1, run_dir=run_dir)
         with pytest.raises(ValueError, match="Raw checkpoint events differ"):
             observer_input.read(state, "canon-check", done["run_id"], digest)
-        with pytest.raises(ValueError, match="contradicts events.jsonl"):
+        with pytest.raises(ValueError, match="contradicts the event log"):
             handoff.export_execution_handoff(state, done["run_id"], kind="development-work")
-        events_path.write_bytes(orig_events)
+        persistence.replace_events(run_dir, orig_events)
 
         # 2. Extra planned_events entry missing "details" raises ValueError (NEVER uncaught KeyError).
-        _resign_state(
+        persistence.mutate_run(
             state,
             done["run_id"],
             lambda doc: doc["decision_history"][0]["planned_events"].append({"event": "extra_event"}),
@@ -2819,30 +2778,25 @@ class TestEventLogAuthorityAndAuthSuppression:
             )
         with pytest.raises(ValueError, match="missing required planned_events"):
             observer_input.read(state, "canon-check", done["run_id"], digest)
-        state_path.write_bytes(orig_state)
+        persistence.replace_document(run_dir, orig_state)
 
-        # 3. All newly-wired run_dir callers fail closed when events.jsonl is stripped:
+        # 3. All newly-wired run_dir callers fail closed when the event log is stripped:
         #    _quota_pause_fields, _dispatch._effective_leaf_tool, and _dispatch._fit_leaf_task!
-        stripped_events = [
-            line
-            for line in orig_events.decode("utf-8").splitlines()
-            if json.loads(line).get("decision_id") != dec_id
-        ]
-        events_path.write_text("\n".join(stripped_events) + "\n", encoding="utf-8")
+        persistence.replace_events(run_dir, [ev for ev in persistence.events(run_dir) if ev.get("decision_id") != dec_id])
         review_leaf = next(leaf for leaf in done["leaves"] if leaf["path"] == "root/review")
-        with pytest.raises(ValueError, match="absent from or contradicts events.jsonl"):
+        with pytest.raises(ValueError, match="absent from or contradicts the event log"):
             _checkpoints._quota_pause_fields(
                 ExecContext(state, run_dir), done, review_leaf, done["node_states"]["root/review"],
             )
-        with pytest.raises(ValueError, match="absent from or contradicts events.jsonl"):
+        with pytest.raises(ValueError, match="absent from or contradicts the event log"):
             _dispatch._effective_leaf_tool(done, "root/review", run_dir=run_dir)
-        with pytest.raises(ValueError, match="absent from or contradicts events.jsonl"):
+        with pytest.raises(ValueError, match="absent from or contradicts the event log"):
             _dispatch._fit_leaf_task(
                 done, checked_manifest["composition"], review_leaf, ([], {}, None), run_dir=run_dir,
             )
 
         # 4. Real synthetic leaf_runner fallback run hits `if is_synthetic:` in _leaf_provenance_entry and fails closed
-        #    when events.jsonl is stripped!
+        #    when the event log is stripped!
         syn_state, _ = _make_git_project(tmp_path, "syn-prov")
         syn_wf = _install_plan_review_workflow(syn_state, tmp_path, workflow_id="syn-prov")
 
@@ -2873,23 +2827,17 @@ class TestEventLogAuthorityAndAuthSuppression:
         )
         assert syn_awaiting["status"] == "awaiting_acceptance"
         syn_run_dir = syn_state.root / "autopilot" / "runs" / syn_awaiting["run_id"]
-        syn_events = syn_run_dir / "events.jsonl"
-        syn_events.write_text(
-            "\n".join(
-                line for line in syn_events.read_text(encoding="utf-8").splitlines()
-                if json.loads(line).get("decision_id") != syn_dec_id
-            ) + "\n",
-            encoding="utf-8",
-        )
+        persistence.replace_events(syn_run_dir, [ev for ev in persistence.events(syn_run_dir) if ev.get("decision_id") != syn_dec_id])
+
         syn_ctx = ExecContext(syn_state, syn_run_dir, leaf_runner=syn_runner)
         syn_report = _checkpoints.build_acceptance_report(syn_ctx, syn_awaiting, syn_awaiting["leaves"])
         syn_row = next(r for r in syn_report["leaf_results"] if r["node"] == "root/review")
         assert syn_row["status"] == "unverified"
         assert "Reviewer provenance verification failed" in syn_row["summary"]
-        assert "events.jsonl" in syn_row["summary"]
+        assert "the event log" in syn_row["summary"]
 
         # 5. Pre-overwrite validation in _apply_quota_retry_decision rejects fallback_backend != None when existing
-        #    override lacks events.jsonl backing (BEFORE overwriting leaf_backend_overrides)!
+        #    override lacks the event log backing (BEFORE overwriting leaf_backend_overrides)!
         ov_state, _ = _make_git_project(tmp_path, "pre-overwrite")
         ov_wf = _install_plan_review_workflow(ov_state, tmp_path, workflow_id="pre-overwrite")
         ov_attempts = {"count": 0}
@@ -2920,15 +2868,10 @@ class TestEventLogAuthorityAndAuthSuppression:
         )
         assert ov_p2["status"] == "awaiting_decision"
         ov_d2 = ov_p2["pending_decision"]["decision_id"]
-        ov_events = ov_state.root / "autopilot" / "runs" / ov_p2["run_id"] / "events.jsonl"
-        ov_events.write_text(
-            "\n".join(
-                line for line in ov_events.read_text(encoding="utf-8").splitlines()
-                if json.loads(line).get("decision_id") != ov_d1
-            ) + "\n",
-            encoding="utf-8",
-        )
-        with pytest.raises(ValueError, match="absent from or contradicts events.jsonl"):
+        ov_dir = ov_state.root / "autopilot" / "runs" / ov_p2["run_id"]
+        persistence.replace_events(ov_dir, [ev for ev in persistence.events(ov_dir) if ev.get("decision_id") != ov_d1])
+
+        with pytest.raises(ValueError, match="absent from or contradicts the event log"):
             engine.decide_run(
                 ov_state,
                 ov_p2["run_id"],
@@ -3000,21 +2943,15 @@ class TestEventLogAuthorityAndAuthSuppression:
             )
         stage_path.write_bytes(orig_stage)
 
-        # 3. Stripping events.jsonl after preverify triggers PreverifyStaleError (cache invalidated)!
-        events_path = run_dir / "events.jsonl"
-        orig_events = events_path.read_bytes()
-        events_path.write_text(
-            "\n".join(
-                line for line in orig_events.decode("utf-8").splitlines()
-                if json.loads(line).get("decision_id") != dec_id
-            ) + "\n",
-            encoding="utf-8",
-        )
+        # 3. Stripping the event log after preverify triggers PreverifyStaleError (cache invalidated)!
+        orig_events = persistence.events(run_dir)
+        persistence.replace_events(run_dir, [ev for ev in persistence.events(run_dir) if ev.get("decision_id") != dec_id])
+
         with pytest.raises(_checkpoints.PreverifyStaleError, match="generation changed"):
             _checkpoints.build_acceptance_report(
                 ctx, awaiting, awaiting["leaves"], preverified_captures=preverified,
             )
-        events_path.write_bytes(orig_events)
+        persistence.replace_events(run_dir, orig_events)
 
         # 4. Mutating decision_history in-place with same length triggers PreverifyStaleError (cache invalidated)!
         mutated_dec = [{**awaiting["decision_history"][0], "decision_id": "tampered-same-len"}]
@@ -3550,34 +3487,24 @@ class TestEventLogAuthorityAndAuthSuppression:
                 },
             ),
         ):
-            rdir = tmp_path / slug
-            rdir.mkdir()
-            (rdir / "events.jsonl").write_text(json.dumps(bad_event) + "\n", encoding="utf-8")
+            rdir = tmp_path / slug / "autopilot" / "runs" / ("a" * 16)
+            persistence.seed_run(rdir)
+            persistence.replace_events(rdir, [{**bad_event, "run_id": rdir.name}])
             with pytest.raises(ValueError, match="Malformed provider_fallback_approved"):
                 _provenance.verified_leaf_fallback_decision(
-                    {"run_id": "run-malformed", "round": 1, "decision_history": []},
+                    {"run_id": rdir.name, "round": 1, "decision_history": []},
                     "root/review",
                     run_dir=rdir,
                 )
 
-        # 5. Round 2 erased fallback with target_round=None fails closed consistently against events.jsonl!
-        r2_dir = tmp_path / "r2-erased-none"
-        r2_dir.mkdir()
-        (r2_dir / "events.jsonl").write_text(
-            json.dumps({
-                "seq": 1,
-                "run_id": "run-r2-erased",
-                "timestamp": "2026-01-01T00:00:00Z",
-                "event": _provenance.FALLBACK_APPROVED_EVENT,
-                "decision_id": "dec-r2",
-                "event_slot": 0,
-                "details": {"node": "root/review", "round": 2},
-            }) + "\n",
-            encoding="utf-8",
-        )
+        # 5. Round 2 erased fallback with target_round=None fails closed consistently against the event log!
+        r2_dir = tmp_path / "autopilot" / "runs" / ("b" * 16)
+        persistence.seed_run(r2_dir)
+        _store._events.append_event(r2_dir, _provenance.FALLBACK_APPROVED_EVENT, {"node": "root/review", "round": 2},
+                                    decision_slot=("dec-r2", 0))
         with pytest.raises(ValueError, match="absent from Autopilot run state"):
             _provenance.verified_leaf_fallback_decision(
-                {"run_id": "run-r2-erased", "round": 2, "decision_history": []},
+                {"run_id": r2_dir.name, "round": 2, "decision_history": []},
                 "root/review",
                 run_dir=r2_dir,
             )

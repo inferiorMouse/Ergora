@@ -76,7 +76,7 @@ One of the most important concurrency lessons in Ergora is that **not all file l
 
 | Lock class | Example | Correct lifetime | Why |
 |---|---|---|---|
-| **Short metadata lock** | Local `state.json` / `intent` / `receipt` file locks around Temporal or HTTP calls | Acquire -> read/write local intent -> **release lock before any `await` or network RPC** -> re-acquire briefly to CAS-commit receipt | Holding a blocking lock across a 15-second HTTP or Temporal RPC starves concurrent `status` reads and blocks urgent operator `STOP` commands (`BlockingIOError`). |
+| **Short metadata lock** | SQLite run transactions and local intent or receipt locks around Temporal or HTTP calls | Acquire -> read/write local intent -> **release lock before any `await` or network RPC** -> re-acquire briefly to CAS-commit receipt | Holding a blocking lock across a 15-second HTTP or Temporal RPC starves concurrent `status` reads and blocks urgent operator `STOP` commands (`BlockingIOError`). |
 | **Process guard lock** | Inherited process-guard file descriptors in `improvement/kernel.py` | Held through native process ownership and cleanup |
 
 Distinguishing these two lock classes explicitly prevents both deadlocks from over-broad locking and race conditions from over-eager lock shrinking.

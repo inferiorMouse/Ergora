@@ -859,16 +859,19 @@ def _lesson_scope():
             "applicability": {"workflow": "review@1.0.0", "platform": "linux"}}
 
 
-def _lesson_observation(*, ambiguous=False, **changes):
+def _lesson_observation(state, *, ambiguous=False, **changes):
     from datetime import UTC, datetime
 
     from ergora.storage.assets import canonical_sha256
 
+    with state.transaction() as db:
+        db.execute("INSERT OR IGNORE INTO autopilot_runs(run_id,project,status,document,updated_at) "
+                   "VALUES ('original','alpha','failed','{}','now')")
     source = {"uri": "runs/attempt/stage-timing.json", "revision": "c" * 64}
     signal = {"category": "failure_signature", "signature": "invalid_structured_result", "attempt": "attempt",
               "conditions": "review on linux", "error_sha256": "e" * 64, "source": source, "ambiguous": ambiguous}
     body = {"verified": True, "terminal_status": "failed", "project": "alpha", "run_id": "original",
-            "state_sha256": "a" * 64, "snapshot": "d" * 64, "repo_scope": _lesson_scope(), "evidence_sha256": source["revision"],
+            "fencing_epoch": 1, "snapshot": "d" * 64, "repo_scope": _lesson_scope(), "evidence_sha256": source["revision"],
             "signals": [signal], "terminal_at": datetime.now(UTC).isoformat(), "wall_seconds": 600, "metered_tokens": 10000, **changes}
     return {**body, "projection_sha256": canonical_sha256(body)}
 
@@ -881,7 +884,7 @@ def _lesson_observation(*, ambiguous=False, **changes):
 def test_no_lesson_needs_no_reservation_or_model(memories, changes):
     from ergora.improvement import lessons
 
-    evidence = _lesson_observation(ambiguous=True, **changes)
+    evidence = _lesson_observation(memories, ambiguous=True, **changes)
     result = lessons.distill_lessons(memories, evidence, recheck=lambda: evidence,
                                      send=lambda _: pytest.fail("unexpected synthesis"))
     assert result == {"status": "no-new-lesson"}
@@ -894,7 +897,7 @@ def test_duplicate_terminal_notifications_preserve_all_local_revisions(memories)
 
     from ergora.improvement import lessons
 
-    evidence = _lesson_observation()
+    evidence = _lesson_observation(memories)
     def notify(_):
         return lessons.distill_lessons(memories, evidence, recheck=lambda: evidence, send=lambda _: pytest.fail("unexpected synthesis"))
     with ThreadPoolExecutor(4) as pool:
@@ -918,7 +921,7 @@ def test_one_metered_reflection_with_both_passes(memories, outcome):
     from ergora.improvement import lessons
     from ergora.improvement.rsi_policy import ObserverBudget
 
-    evidence = _lesson_observation(ambiguous=True)
+    evidence = _lesson_observation(memories, ambiguous=True)
     budget = ObserverBudget.from_task(600, 1000, .2, .1)
     calls = []
     def recheck():
@@ -959,7 +962,7 @@ def test_recall_charges_exact_utf8_bytes_and_reads_only_local_revisions(reme_mem
         pytest.fail("local recall touched the mirror")
     monkeypatch.setattr(memory, "sync", no_remote)
     monkeypatch.setattr(memory, "_job", no_remote)
-    evidence = _lesson_observation()
+    evidence = _lesson_observation(state)
     doc = lessons.distill_lessons(state, evidence, recheck=lambda: evidence)["card"]
     scope = evidence["repo_scope"]
     def recall(**kwargs):
@@ -1009,10 +1012,10 @@ def test_recall_ranks_scope_signature_relevance_and_recency_before_applying_limi
 def test_distillation_requires_current_source_before_spending_or_saving(memories, ambiguous):
     from ergora.improvement import lessons
 
-    evidence = _lesson_observation(ambiguous=ambiguous)
+    evidence = _lesson_observation(memories, ambiguous=ambiguous)
     def no_send(_):
         pytest.fail("Stale source authorized synthesis")
-    for recheck in (None, lambda: _lesson_observation(ambiguous=ambiguous, state_sha256="b" * 64)):
+    for recheck in (None, lambda: _lesson_observation(memories, ambiguous=ambiguous, fencing_epoch=2)):
         assert lessons.distill_lessons(memories, evidence, send=no_send, recheck=recheck) == {"status": "no-new-lesson"}
     assert not memory.list_active_local(memories, "alpha")
     assert not list(memories.root.rglob("lesson-*.json"))
@@ -1032,7 +1035,7 @@ def test_mirror_recall_reads_committed_wal_and_leaves_closed_database_untouched(
         writer.execute("BEGIN")
         writer.execute("SELECT count(*) FROM memories").fetchone()
         assert not recall()
-        evidence = _lesson_observation()
+        evidence = _lesson_observation(state)
         doc = lessons.distill_lessons(state, evidence, recheck=lambda: evidence)["card"]
         assert (state.root / "ergora.sqlite3-wal").stat().st_size > 0
         assert recall()[0]["revision"] == doc["revision"]
@@ -1055,7 +1058,7 @@ def test_recall_crlf_revision_preserves_original_digest_and_requires_exact_commi
     from ergora.storage.assets import canonical_sha256
 
     scope = {**_lesson_scope(), "verified_across_commits": True}
-    evidence = _lesson_observation(repo_scope=scope)
+    evidence = _lesson_observation(memories, repo_scope=scope)
     doc = lessons.distill_lessons(memories, evidence, recheck=lambda: evidence)["card"]
     assert "verified_across_commits" not in doc["text"]
     _, header, body = doc["text"].split("---\n")
@@ -1070,7 +1073,7 @@ def test_recall_crlf_revision_preserves_original_digest_and_requires_exact_commi
 def test_ambiguous_synthesis_requires_owner_budget(memories):
     from ergora.improvement import lessons
 
-    evidence = _lesson_observation(ambiguous=True)
+    evidence = _lesson_observation(memories, ambiguous=True)
     result = lessons.distill_lessons(memories, evidence, recheck=lambda: evidence,
                                      send=lambda _: pytest.fail("Synthesis spent without an owner budget"))
     assert result == {"status": "no-new-lesson"}
@@ -1078,24 +1081,20 @@ def test_ambiguous_synthesis_requires_owner_budget(memories):
     assert not memory.list_active_local(memories, "alpha")
 
 
-def test_busy_lesson_insert_releases_guard_and_rechecks_before_retry(memories):
-    from contextlib import contextmanager
-
+def test_lesson_insert_rechecks_run_after_waiting_for_a_writer(memories):
     from ergora.improvement import lessons
 
-    evidence = _lesson_observation()
-    checks = []
-    with memories.connect() as writer:
-        writer.execute("BEGIN IMMEDIATE")
+    evidence = _lesson_observation(memories)
+    observed = threading.Event()
 
-        @contextmanager
-        def guard(expected):
-            assert expected == evidence["state_sha256"]
-            checks.append(expected)
-            yield len(checks) == 1
-            # A different writer owned SQLite during the first guarded insert.
-            writer.rollback()
+    def read():
+        observed.set()
+        return evidence
 
-        result = lessons.distill_lessons(memories, evidence, recheck=lambda: evidence, commit_guard=guard)
-    assert result["status"] == "no-new-lesson" and len(checks) == 2
+    with ThreadPoolExecutor(1) as pool:
+        with memories.transaction() as db:
+            db.execute("UPDATE autopilot_runs SET fencing_epoch=2 WHERE run_id='original'")
+            pending = pool.submit(lessons.distill_lessons, memories, evidence, recheck=read)
+            assert observed.wait(timeout=5)
+        assert pending.result(timeout=5)["status"] == "no-new-lesson"
     assert not memory.list_active_local(memories, "alpha")

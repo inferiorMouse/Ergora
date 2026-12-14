@@ -1468,7 +1468,7 @@ function renderRunDetail(container, expectedScope, run) {
             ),
           ),
         )
-      : empty("暂无记录的进度事件 (events.jsonl)。"),
+      : empty("暂无记录的进度事件。"),
   );
 
   const reportNode = run.acceptance_report

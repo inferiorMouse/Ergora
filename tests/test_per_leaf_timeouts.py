@@ -11,10 +11,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fixtures import autopilot_support as persistence
 from fixtures import workflow_support
 
 from ergora.agents import job_tool
-from ergora.autopilot import _dispatch, _owner_receipts, _store, engine, profiles
+from ergora.autopilot import _dispatch, _store, engine, profiles
 from ergora.configuration import projects
 from ergora.definitions import workflows
 from ergora.runtime.jobs import JobHandle, JobObservation
@@ -185,8 +186,8 @@ print(json.dumps({"type": "turn.completed"}))
     assert dispatched[short]["batch_size"] == 4
     assert dispatched[short]["hard_timeout_seconds"] == 2
     assert dispatched[idle]["hard_timeout_seconds"] == 30
-    control = state.root / "autopilot" / "runs" / run["run_id"] / "owner-receipts"
-    _, steps = _owner_receipts.history(control)
+    control = state.root / "autopilot" / "runs" / run["run_id"]
+    steps = persistence.document(control)["owner_history"]
     reservation, = [step["original"]["attempts"] for step in steps if step["change"] == "reservation"]
     assert {entry["node"] for entry in reservation} == set(dispatched)
     for entry in reservation:
@@ -234,7 +235,7 @@ def test_recovered_reservation_retains_original_deadline_and_source(state):
     policy = _pair(7, "routing.node_overrides['root']", 5, "budget")
     inputs = _store.run_dir(state, run["run_id"]) / "inputs" / "original"
     attempt = {"agent_run_id": "original", "input_digest": "input", "input_dir": str(inputs),
-               "remaining_seconds": 10, "booked_monotonic": 100, "window_deadline": 107,
+               "remaining_seconds": 10, "charged_seconds": 0, "booked_monotonic": 100, "window_deadline": 107,
                "hard_timeout_seconds": 7, "has_leaf_timeout_cap": True,
                "timeout_sources": {"leaf_timeout": policy[HARD]["source"], "inactivity": policy[IDLE]["source"]}}
     ticket = _dispatch._pending_budget_ticket(run, leaf, attempt, b"")
@@ -252,7 +253,7 @@ def _interrupt_reservation(state, run_id, monkeypatch):
         raise OSError("Interrupted reservation publication")
 
     with monkeypatch.context() as cut:
-        cut.setattr(_owner_receipts, "_publish_head", lose_head)
+        cut.setattr(_dispatch, "_authorize_dispatch", lose_head)
         with pytest.raises(OSError, match="Interrupted reservation"):
             engine.advance_run(state, run_id)
 

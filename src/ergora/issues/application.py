@@ -203,8 +203,7 @@ def link_review(state: State, project_id: str, task_id: str, expected_revision: 
         'relationship': 'operator_asserted_review_context', 'context_only': True,
         'execution_authorized': False, 'proves_original_attempt': False}
     row = {'project': project_id, 'scope': scope, 'sha': _identity(payload), 'document': json.dumps(payload, ensure_ascii=False)}
-    with state.connect() as db:
-        db.execute('BEGIN IMMEDIATE')
+    with state.transaction() as db:
         current = json.loads(db.execute('SELECT document FROM projects WHERE id=?', (project_id,)).fetchone()[0])
         _revision(current, expected_revision)
         previous = db.execute(query, (project_id, scope)).fetchone()
@@ -224,8 +223,7 @@ def capture(state: State, project_id: str, issue_id: str, expected_revision: int
     payload = {'schema_version': 1, 'observation': observation, 'tracker_binding': binding}
     digest = _identity(payload)
     # The GET has finished. A changed binding cannot retarget this frozen read.
-    with state.connect() as db:
-        db.execute('BEGIN IMMEDIATE')
+    with state.transaction() as db:
         db.execute('INSERT INTO issue_snapshots VALUES (?,?,?,?) ON CONFLICT(project,sha) DO NOTHING',
                    (project_id, digest, observed_at, json.dumps(payload, ensure_ascii=False)))
         row = db.execute('SELECT * FROM issue_snapshots WHERE project=? AND sha=?', (project_id, digest)).fetchone()
@@ -299,8 +297,7 @@ def link_task(state: State, project_id: str, digest: str, task_id: str, creation
                  'created_revision': target['created_revision']}, 'reason': reason, 'linked_at': now(),
         'context_only': True, 'relationship': 'operator_asserted_context', 'execution_authorized': False}
     contracts.validate(payload, _LINK, 'Issue task link')
-    with state.connect() as db:
-        db.execute('BEGIN IMMEDIATE')
+    with state.transaction() as db:
         existing = db.execute(query, key).fetchone()
         if existing is not None:
             return _link(existing)

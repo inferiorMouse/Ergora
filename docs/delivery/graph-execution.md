@@ -4,6 +4,14 @@ English · [简体中文](../zh-CN/delivery/graph-execution.md) · [Current plan
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Durable run records
+
+Run admission, bindings and opening events commit together in SQLite. Updates compare the run epoch. A prepared dispatch retains its input, attempt and deadline. The console and handoff checks use the same records, with events paged by sequence. Offline verification covers committed WAL data and content-addressed files. The external operations table reserves storage only.
+
+Initial checks exposed obsolete fixtures, an unstable test identifier during parallel collection and an isolated CLI loading a different installation. Independent review found races during rollback and STOP, a gap between automatic acceptance and event publication, a missing console byte limit and reader commands that could initialize a database. Rechecks passed after correction. Competing workspace actions now serialize through the rollback commit. Leaf execution releases that guard. A committed STOP blocks dispatch and acceptance.
+
+The final Linux source run with twelve pytest workers passed 4,311 tests and skipped 21 platform or optional-tool cases. The cancellation fixture now publishes both process IDs atomically after an earlier read saw an empty file. One process cleanup test reported a warning about forking with multiple threads. Preset synchronization, both code maps, Ruff, Pyright and architecture checks passed. A local provider substitute completed a proposal. After moving the original home aside, a restore verified 139 files, the original run at epoch 16, all 15 events, the handoff and blobs of 65,535 and 65,536 bytes. Live services and native Windows remain unverified.
+
 ## Run receipts
 
 Graph execution and replay use the same task prefix. Autopilot requires its frozen dependency edges, projection policy, backend and timeout bindings, archived round references and review provenance. Workspace capture seals the Git path inventory and evidence names before rendering the report. The observer verifies the original attempt telemetry and the replay digest.
@@ -138,11 +146,11 @@ A database created by that baseline reopened with its original optimization row 
 
 ## Immutable round history
 
-Each full or partial revision archives the original node states and feedback under the run's `rounds/` directory. The coordinator publishes canonical JSON exclusively and syncs the archive before committing its reference in the run state or owner receipt. The owner-backed `state.json` remains a small presentation view. The owner projection holds the authoritative references. Each archive read is bounded by the 2 MiB limit for a single live run state.
+Each full or partial revision archives the original node states and feedback under the run's `rounds/` directory. The coordinator publishes canonical JSON exclusively and syncs the archive before committing its reference in the run state or owner receipt. That implementation kept a separate owner projection and a small display file. Each archive read is bounded by the 2 MiB limit for a single live run state.
 
 Run loading verifies each reference's path, raw SHA-256, canonical SHA-256, round and metadata before exposing the archived entries to callers. Owner reservation recovery and handoff replay authenticate the original projection. Historical inline projections retain their original state and packet identities on inspection.
 
-The Linux storage stress test exercised 25 full and 25 partial checkpoints with eight leaves each. The 50 archives contained 2,736,763 bytes and the final `state.json` occupied 27,967 bytes. The stress test drives the storage and checkpoint functions directly. The profile admission limit is 20 rounds.
+The Linux storage stress test exercised 25 full and 25 partial checkpoints with eight leaves each. The 50 archives contained 2,736,763 bytes and the final display file occupied 27,967 bytes. The stress test drives the storage and checkpoint functions directly. The profile admission limit is 20 rounds.
 
 A cross-version check created two accepted two-round runs and their handoff packages at `4f139483`, one with owner receipts and one without. The new reader reopened both original packets, preserved their complete file hashes and state digests, and verified the original owner head. Additional checks interrupted a second-round reservation during the transition from inline to compact history and exercised STOP against the original Job UID after an archive was removed.
 

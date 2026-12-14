@@ -107,7 +107,7 @@ def register(state: State, project_id: str, manifest: dict) -> dict:
     frozen = {**manifest, "evaluator_argv": argv, "file_sha256": fingerprints, "path_bindings": path_bindings}
     digest = manifest_sha256(frozen)
     document = {"project": project_id, "digest": digest, "manifest": frozen, "created": now()}
-    with state.connect() as db:
+    with state.transaction() as db:
         db.execute("INSERT OR IGNORE INTO evaluation_suites VALUES (?, ?, ?)", (project_id, digest, json.dumps(document)))
     return document
 
@@ -220,7 +220,7 @@ def _record_case_result(document: dict, row: dict, case_id: str, output: Path, e
 
 
 def _save_evaluation(state: State, document: dict) -> None:
-    with state.connect() as db:
+    with state.transaction() as db:
         db.execute("UPDATE evaluations SET document=? WHERE id=?", (json.dumps(document), document["id"]))
 
 
@@ -246,7 +246,7 @@ def evaluate(state: State, project_id: str, digest: str, suite_digest: str, case
                 "reported_cost_complete": True, "output": str(directory), "cost_limit": cost_limit}
     if expected_identity is not None:
         document["expected_execution_identity"] = expected_identity
-    with state.connect() as db:
+    with state.transaction() as db:
         db.execute("INSERT INTO evaluations VALUES (?, ?, ?)", (run_id, project_id, json.dumps(document)))
 
     for index, case in enumerate(cases):

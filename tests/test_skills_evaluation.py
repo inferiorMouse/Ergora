@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fixtures import autopilot_support as persistence
 
 import ergora.agents.runs as agent_runs
 import ergora.configuration.projects as projects
@@ -1430,12 +1431,9 @@ def test_observer_cli_full_workflow_ratchet(observer_run, change, verdict, monke
         verify = ["verify", "demo", "--proposal", observed["proposal"], "--suite", str(suite),
                   "--expected-best", "f" * 64 if change == "stale" else digest]
         if change == "changed-telemetry":
-            events = run_dir / "events.jsonl"
-            lines = events.read_bytes().splitlines(keepends=True)
-            detail = json.loads(lines[0])
-            detail["details"]["diagnostics"].append({"message": "Different observation"})
-            lines[0] = json.dumps(detail).encode() + b"\n"
-            events.write_bytes(b"".join(lines))
+            events = persistence.events(run_dir)
+            events[0]["details"]["diagnostics"].append({"message": "Different observation"})
+            persistence.replace_events(run_dir, events)
             unchanged = originals()
         if change == "interrupted-append":
             # Interrupt the real append after publication and a prefix of the terminal record.
@@ -1548,22 +1546,18 @@ def test_incomplete_original_telemetry_never_dispatches(observer_run, damage, mo
 
     state, run, digest, suite, _ = observer_run
     source = state.root / "autopilot" / "runs" / run["run_id"]
-    stream = source / "events.jsonl"
-    lines = stream.read_bytes().splitlines(keepends=True)
+    events = persistence.events(source)
     if damage == "terminal":
-        stream.write_bytes(b"".join(lines[:-1]))
+        persistence.replace_events(source, events[:-1])
     elif damage == "truncated":
-        event = json.loads(lines[1])
-        event["details"]["_truncated"] = True
-        lines[1] = json.dumps(event).encode() + b"\n"
-        stream.write_bytes(b"".join(lines))
+        events[1]["details"]["_truncated"] = True
+        persistence.replace_events(source, events)
     elif damage == "excerpt":
-        stream.write_bytes(b"".join(lines[-2:]))
+        persistence.replace_events(source, events[-2:])
     elif damage == "timing":
-        event = next(json.loads(line) for line in lines if json.loads(line)["event"] == "leaf_completed")
+        event = next(row for row in events if row["event"] == "leaf_completed")
         event["details"].pop("elapsed_seconds")
-        lines[event["seq"]-1] = json.dumps(event).encode() + b"\n"
-        stream.write_bytes(b"".join(lines))
+        persistence.replace_events(source, events)
     else:
         leaf = state.root / "runs" / next(iter(run["node_states"].values()))["last_run_id"]
         if damage == "receipt":

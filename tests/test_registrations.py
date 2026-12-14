@@ -1073,13 +1073,13 @@ def test_registration_record_retry_completes_parent_and_ancestor_fsync_before_sq
 
     # Third attempt succeeds, preserves the original operation identity/inode, and syncs parent + ancestors before SQLite.
     sqlite_seen_synced: list[list[Path]] = []
-    real_connect = state.connect
+    real_transaction = state.transaction
 
-    def tracked_connect():
+    def tracked_transaction():
         sqlite_seen_synced.append(list(synced))
-        return real_connect()
+        return real_transaction()
 
-    monkeypatch.setattr(state, "connect", tracked_connect)
+    monkeypatch.setattr(state, "transaction", tracked_transaction)
     registrations._reserve(state, record, encoded)
     saved = state.project(project["id"])
     assert saved["registration"]["operation_id"] == project["registration"]["operation_id"]

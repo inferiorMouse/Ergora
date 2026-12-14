@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from fixtures import autopilot_support as persistence
 from fixtures.autopilot_support import install_training_dag, trial_review
 
 from ergora.agents import mcp as task_mcp
@@ -573,12 +574,12 @@ def test_rollback_refuses_dirty_trees_in_progress_git_ops_and_protects_immutable
 def test_rollback_rejects_tampered_round_end_head_and_capture_artifacts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Tampered state.json/round_history round_end_head, tampered sidecar, tampered artifact, or non-commit OID all fail closed."""
-    # Case A: Forged round_end_head in archived round blob (even with recomputed blob_sha256 + state_sha256!).
+    """Tampered the run document/round_history round_end_head, tampered sidecar, tampered artifact, or non-commit OID all fail closed."""
+    # Case A: Forged round_end_head in archived round blob (even with recomputed blob_sha256!).
     state_a, repo_a, run_a, heads_a, _ = _run_two_rounds_to_acceptance(tmp_path / "tamper_state", monkeypatch)
     run_dir_a = _store.run_dir(state_a, run_a["run_id"])
     did_a = run_a["pending_decision"]["decision_id"]
-    state_doc_a = json.loads((run_dir_a / "state.json").read_text(encoding="utf-8"))
+    state_doc_a = persistence.document(run_dir_a)
     ref_entry = state_doc_a["round_history"][0]
     blob_path = run_dir_a / ref_entry["blob_relpath"]
     blob_doc = json.loads(blob_path.read_text(encoding="utf-8"))
@@ -589,9 +590,7 @@ def test_rollback_rejects_tampered_round_end_head_and_capture_artifacts(
     (run_dir_a / forged_rel).write_bytes(forged_raw)
     ref_entry["blob_relpath"] = forged_rel
     ref_entry["blob_sha256"] = forged_sha
-    body_a = {k: v for k, v in state_doc_a.items() if k != "state_sha256"}
-    state_doc_a["state_sha256"] = canonical_sha256(body_a)
-    (run_dir_a / "state.json").write_bytes(canonical_json_bytes(state_doc_a) + b"\n")
+    persistence.replace_document(run_dir_a, state_doc_a)
 
     with pytest.raises(ValueError, match="sealed capture differs from run state"):
         engine.decide_run(
@@ -1383,20 +1382,18 @@ def test_rollback_blocks_assume_unchanged_skip_worktree_and_ignored_collision(
 def test_rollback_enforces_sealed_workspace_identity_against_tampered_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Tampering or stripping initial_context.workspace_identity in state.json cannot bypass sealed capture identity."""
+    """Tampering or stripping initial_context.workspace_identity in the run document cannot bypass sealed capture identity."""
     state, repo, run, heads, _ = _run_two_rounds_to_acceptance(tmp_path / "ident_case", monkeypatch)
     run_id = run["run_id"]
     did = run["pending_decision"]["decision_id"]
     run_dir = _store.run_dir(state, run_id)
 
     def _rewrite_state(mutator: Any) -> None:
-        doc = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+        doc = persistence.document(run_dir)
         mutator(doc)
-        body = {k: v for k, v in doc.items() if k != "state_sha256"}
-        doc["state_sha256"] = canonical_sha256(body)
-        (run_dir / "state.json").write_bytes(canonical_json_bytes(doc) + b"\n")
+        persistence.replace_document(run_dir, doc)
 
-    # 1. Rewriting initial_context.workspace_identity in state.json fails closed against sealed receipt.
+    # 1. Rewriting initial_context.workspace_identity in the run document fails closed against sealed receipt.
     _rewrite_state(lambda d: d["initial_context"].update({"workspace_identity": {"path": str(repo.resolve()), "st_dev": 0, "st_ino": 0}}))
     with pytest.raises(ValueError, match="workspace_identity disagrees with sealed capture"):
         engine.decide_run(
@@ -1628,19 +1625,16 @@ def test_rollback_multi_workspace_leaf_orders_by_event_seq_and_head_chain(
     resolved_r1 = _checkpoints._resolve_verified_rollback_target(ctx, live_doc, reversed_leaves, 1, repo)
     assert resolved_r1.target_head == recorded_heads[(1, "ws-b")]
 
-    # Part 3: Missing leaf_completed event in events.jsonl fails closed instead of guessing leaves order.
-    ev_path = run_dir / "events.jsonl"
-    orig_events = ev_path.read_text(encoding="utf-8")
-    filtered = "\n".join(
-        line for line in orig_events.splitlines()
-        if not ('"event":"leaf_completed"' in line.replace(" ", "") and '"root/ws-a"' in line and '"round":1' in line.replace(" ", ""))
-    ) + "\n"
-    ev_path.write_text(filtered, encoding="utf-8")
+    # Part 3: Missing leaf_completed event in the event log fails closed instead of guessing leaves order.
+    orig_events = persistence.events(run_dir)
+    persistence.replace_events(run_dir, [ev for ev in orig_events if not (
+        ev["event"] == "leaf_completed" and ev["details"]["node"] == "root/ws-a" and ev["details"]["round"] == 1
+    )])
     try:
         with pytest.raises(ValueError, match="unambiguous execution order"):
             _checkpoints._resolve_verified_rollback_target(ctx, live_doc, live_doc["leaves"], 1, repo)
     finally:
-        ev_path.write_text(orig_events, encoding="utf-8")
+        persistence.replace_events(run_dir, orig_events)
 
     # Part 4: Unlinked multi-leaf chain in the same round (external commit between ws-a and ws-b) fails closed!
     repo_u = tmp_path / "unlinked_repo"
@@ -2103,7 +2097,7 @@ def test_rollback_fast_ignored_dir_scan_and_nested_git_repo_collision(
 def test_rollback_crash_point_b_recovery_via_intent_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Crash after git reset --hard before state.json save recovers exact abandoned_ref/abandoned_head idempotently."""
+    """Crash after git reset --hard before the run document save recovers exact abandoned_ref/abandoned_head idempotently."""
     state, repo, run, heads, _ = _run_two_rounds_to_acceptance(tmp_path / "crash_b_case", monkeypatch)
     run_id = run["run_id"]
     did = run["pending_decision"]["decision_id"]
@@ -2123,7 +2117,7 @@ def test_rollback_crash_point_b_recovery_via_intent_receipt(
                 engine.DecisionOptions(to_round=1, expected_decision_id=did, auto_advance=False),
             )
 
-    # Verify Crash Point B on disk: workspace already at r1, primary_ref -> r2, intent persisted, state.json still at r2.
+    # Verify Crash Point B on disk: workspace already at r1, primary_ref -> r2, intent persisted, the run document still at r2.
     assert _git_output(repo, "rev-parse", "HEAD") == heads["r1"]
     assert _git_output(repo, "rev-parse", "--verify", f"{primary_ref}^{{commit}}") == heads["r2"]
     assert intent_file.exists()
@@ -2836,3 +2830,51 @@ def test_rollback_reflog_suppression_orig_head_chained_symref_and_abandoned_symr
 
 
 
+
+
+def test_rollback_cannot_reset_head_after_another_process_aborts(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    state, repo, run, heads, _ = _run_two_rounds_to_acceptance(tmp_path, monkeypatch)
+    run_id = run["run_id"]
+    decision = run["pending_decision"]["decision_id"]
+    code = """import sys
+from pathlib import Path
+from ergora.storage.state import State
+from ergora.autopilot import engine, _checkpoints
+apply = _checkpoints.apply_decision
+def pause(*args):
+    print("ready", flush=True)
+    if not sys.stdin.readline():
+        raise RuntimeError("lost caller")
+    return apply(*args)
+_checkpoints.apply_decision = pause
+result = engine.decide_run(State(Path(sys.argv[1])), sys.argv[2], "abort",
+    engine.DecisionOptions(expected_decision_id=sys.argv[3], auto_advance=False))
+print(result["status"])
+"""
+    entering = Event()
+    lock = _store.state_lock
+
+    def signal_entry(directory):
+        entering.set()
+        return lock(directory)
+
+    monkeypatch.setattr(_store, "state_lock", signal_entry)
+    options = engine.DecisionOptions(to_round=1, expected_decision_id=decision, auto_advance=False)
+    with ThreadPoolExecutor(1) as pool, subprocess.Popen(
+        [sys.executable, "-c", code, str(state.root), run_id, decision],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    ) as child:
+        assert child.stdout is not None and child.stdout.readline().strip() == "ready"
+        pending = pool.submit(engine.decide_run, state, run_id, "rollback", options)
+        assert entering.wait(timeout=10)
+        with pytest.raises(TimeoutError):
+            pending.result(timeout=.2)
+        output, _ = child.communicate("commit\n", timeout=20)
+        assert child.returncode == 0 and output.strip() == "aborted"
+        with pytest.raises(engine.AutopilotConflictError):
+            pending.result(timeout=20)
+    assert _git_output(repo, "rev-parse", "HEAD") == heads["r2"]
+    assert engine.inspect_run(state, run_id)["status"] == "aborted"

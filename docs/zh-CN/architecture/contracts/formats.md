@@ -12,7 +12,7 @@
 | 角色与受支持工具绑定 | 上述配置；项目 v1 中的绑定沿用既有独立无版本 `{tool, ...}` 格式 | `configuration.bindings` 委托给实际所有者：`agents.invocation` 校验角色/能力，`improvement.kernel` 校验原生路径，`issues.backends` 校验 tracker 连通性；其他支持层校验 schema 与 ReMe URL/环境变量名；共享结构校验 |
 | 指定工单观测 | `data/schemas/issue-observation.json`，独立于任务与请求版本 | `issues.backends` 校验原生响应与完整原始字节摘要；`issues.application.show` 附加固定项目修订号、配置摘要与观测时间。`source` 包含完整 API 基址、命名空间与编号或 `iid`，原生 ID 单独存入 `issue`；正文属于 `context_only`，`show` 既不写入表行也不派发工作。`ETag` 与更新时间不构成写入 CAS |
 | 工单快照与显式上下文关联 | `issues.identity.validate_snapshot`、`issues.snapshots` 所有者与 `issues.application._LINK` 在统一 SQLite 基线表上校验严格领域记录 | 快照 SHA 对不含 `observed_at` 的完整观测及其对应 tracker 绑定的 UTF-8 规范 JSON 计算摘要；首次观测时间单独存储。关联记录固定快照 SHA、任务 ID 与原始创建意图/编译 SHA；`created_revision` 为项目修订号，`operator_asserted_context` 不授予执行权。离线备份在不解析当前凭据或原执行目录的前提下校验记录、列、摘要与引用 |
-| 显式候选评论 | `issues.writebacks` 中的严格领域 v1 意图/尝试/结果与观测契约；统一 SQLite schema 1 包含其两张专用表 | 固定正文与范围绑定原始工单来源、任务/创建/运行/候选/导出；意图 SHA 还包含准备行为者与项目历史。逻辑范围全局唯一；重新准备或新请求 ID 不会重发，已提交尝试不再留出新 POST 槽位。只有完整原始 201 响应中受支持的目标、作者、完整正文及已保存结果才构成已确认（acknowledged）；后续观测绝不能证明原始尝试 |
+| 显式候选评论 | `issues.writebacks` 中的严格领域 v1 意图/尝试/结果与观测契约；统一 SQLite schema 2 包含其两张专用表 | 固定正文与范围绑定原始工单来源、任务/创建/运行/候选/导出；意图 SHA 还包含准备行为者与项目历史。逻辑范围全局唯一；重新准备或新请求 ID 不会重发，已提交尝试不再留出新 POST 槽位。只有完整原始 201 响应中受支持的目标、作者、完整正文及已保存结果才构成已确认（acknowledged）；后续观测绝不能证明原始尝试 |
 | Agent 结构化结果 | `definitions.agents.result_schema` 生成所选模板角色的必需产物与审查结论；命令信封沿用 `stage-json` | `definitions.agents.validate_result` 用同一 schema 校验实际输出，保留非空摘要/产物并拒绝多余字段；进程成功不等于正式验收通过 |
 | 静态 Agent 定义包 | `data/schemas/agent-definition.json`，严格整数版本 `1`；定义库所有者校验索引 | `definitions.agents` 校验功能/后端、包内资源与精确版本；离线备份按索引→对象→资源链路核验，不增设新数据库表，也不授予运行时准入 |
 | 静态工作流定义包与预览 | `data/schemas/workflow-definition.json`，严格整数版本 `1`；预览与授权均为严格整数 `1` | 支持在 `reviewer` 节点上可选声明 `required`/`advisory` `review_requirement`、独立操作节点与根 `completion`；`definitions.workflows` 校验精确引用、端口/有界 DAG、完整祖先材料/权限与预算。预览保持 `executable: false`；`definitions.bundles` 逐包发布且不附带执行权限 |
@@ -23,7 +23,7 @@
 | 离线控制平面备份 | `data/schemas/state-backup.json`，严格整数版本 `1` | `operations.backups` 校验数据库、文件、Skill 与来源身份以及同平台原主目录恢复；CLI 状态命令不会先创建或迁移 `State` |
 | 完整项目登记与旧登记导入 | `data/schemas/project-registration.json`；导入规范与旧项目格式复用其属性结构，版本均严格为整数 `1` | `configuration.registrations` 拥有 Git 根目录、角色能力、检查项、修订号以及意图/恢复；`native.registration` 拥有投影路径、原始范围/路径校验与不覆盖发布。每份投影上限 1 MiB；旧来源需为原始运行时可读的 UTF-8 |
 | CLI JSON 文件 / Web 请求体 | CLI 保留 `utf-8-sig`（接受 UTF-8 BOM）；Web 保留原有 Pydantic 传输 DTO | 业务绑定与评测复用同一组函数；传输层错误仍由各自入口解释。Agent 与评测器的 stdout 保持严格 UTF-8 JSON，不自动剥离 BOM |
-| Skill 元数据与资产、记忆、调研与持久化文档 | 沿用各领域既有格式与 `schema_version` | 原模块在统一 SQLite schema 1 基线上拥有目录、修订号、来源与领域状态，并执行显式 schema 版本校验 |
+| Skill 元数据与资产、记忆、调研与持久化文档 | 沿用各领域既有格式与 `schema_version` | 原模块在统一 SQLite schema 2 基线上拥有目录、修订号、来源与领域状态，并执行显式 schema 版本校验 |
 
 结构错误统一采用 `CONTEXT at /field/0: REASON` 格式；路径使用 JSON Pointer，将 `/` 与 `~` 分别转义为 `~1` 与 `~0`。缺失字段或多余字段的结构错误指向所属容器对象并在原因中列出字段名。业务错误仍返回具体业务原因，而不把 URL 可达性、文件可用性或评分判断伪装为 schema 规则。
 

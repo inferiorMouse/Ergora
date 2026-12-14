@@ -671,7 +671,7 @@ def _node_with_excerpt_pointer(node: Any) -> Any:
 
 
 def _compact_run(run: dict[str, Any]) -> dict[str, Any]:
-    """Project inline text for display; any state SHA still identifies the stored run."""
+    """Project inline text for display while preserving the observed fencing epoch."""
     view = dict(run)
     context = run.get("initial_context")
     if isinstance(context, dict):
@@ -691,7 +691,7 @@ def _compact_run(run: dict[str, Any]) -> dict[str, Any]:
 
 def _emit_run(args: Any, run: dict[str, Any], code: int = 0) -> int:
     if getattr(args, "output_format", "json") == "human":
-        print(format_run_human(run, state=State(getattr(args, "home", None), existing_only=True)))
+        print(format_run_human(run, state=State(getattr(args, "home", None), read_only=True)))
         return code
     return _emit_json(_compact_run(run) if getattr(args, "compact", False) else run, code)
 
@@ -1093,7 +1093,7 @@ def _handle_handoff(args: Any) -> int:
         result = handoff.verify_evidence_packet(args.packet)
         return _emit_handoff(args, {**result, "handoff_format": "attested-autopilot-json"}, 0 if result["verified"] else 1)
 
-    state = State(getattr(args, "home", None), existing_only=True)
+    state = State(getattr(args, "home", None), read_only=op in ("inspect", "list"), existing_only=True)
     if op == "export":
         return _emit_handoff(
             args,
@@ -1314,7 +1314,7 @@ def handle_autopilot(args: Any) -> int:
         return _handle_init(args)
     if getattr(args, "compact", False) and getattr(args, "output_format", "json") != "json":
         raise ValueError("--compact requires --format json")
-    state = State(resolve_home(getattr(args, "home", None)), read_only=args.operation == "status")
+    state = State(resolve_home(getattr(args, "home", None)), read_only=args.operation in ("status", "events", "runs"))
     handlers = {
         "profile": _handle_profile,
         "start": _handle_start,

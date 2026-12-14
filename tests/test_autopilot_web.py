@@ -8,12 +8,10 @@ import secrets
 import shutil
 import subprocess
 import sys
-from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any
 
 import pytest
+from fixtures import autopilot_support as persistence
 from fixtures.autopilot_support import install_training_dag
 
 pytest.importorskip("fastapi")
@@ -26,7 +24,7 @@ from ergora.configuration import projects
 from ergora.interfaces import cli
 from ergora.interfaces.web import create_app
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256
-from ergora.storage.state import State, file_lock
+from ergora.storage.state import State
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONSOLE_DIR = REPO_ROOT / "src" / "ergora" / "data" / "console"
@@ -272,19 +270,16 @@ def test_autopilot_run_lifecycle_events_checkpoint_and_stop(autopilot_console):
     )
     assert toggled_final.status_code == 200
 
-    # Graceful events.jsonl handling: missing events.jsonl -> returns [] without error
-    events_file = state.root / "autopilot" / "runs" / run_id / "events.jsonl"
-    assert events_file.exists()
-    events_file.unlink()
+    directory = state.root / "autopilot" / "runs" / run_id
+    persistence.replace_events(directory, [])
     without_events = client.get(f"/api/autopilot/runs/{run_id}")
     assert without_events.status_code == 200
     assert without_events.json()["events"] == []
 
-    # Corrupted lines in events.jsonl are skipped gracefully
-    events_file.write_text('{"seq":1,"event":"custom_ok","details":{"n":1}}\n{broken-json\n', encoding="utf-8")
+    created_event = _events.append_event(directory, "custom_ok", {"n": 1})
     with_events = client.get(f"/api/autopilot/runs/{run_id}")
     assert with_events.status_code == 200
-    assert with_events.json()["events"] == [{"seq": 1, "event": "custom_ok", "details": {"n": 1}}]
+    assert with_events.json()["events"] == [created_event]
 
     # Non-blocking live STOP
     stopped = client.post(f"/api/autopilot/runs/{run_id}/stop", json={"reason": "operator stopped via web"})
@@ -433,12 +428,9 @@ def test_status_reads_overdue_checkpoint_without_settling(autopilot_console, mon
     pending.update(expires_at_epoch=1, expires_at="1970-01-01T00:00:01Z")
     with _store.state_lock(directory):
         saved = _store.save_run_state(directory, run)
-    paths = [directory / "state.json", directory / "events.jsonl"]
-    if owner_receipts:
-        paths.append(directory / "owner-receipts" / "head.json")
 
     def snapshot():
-        return [(path.read_bytes(), path.stat().st_mtime_ns) for path in paths]
+        return persistence.document(directory), persistence.events(directory)
 
     before = snapshot()
     url = f"/api/autopilot/runs/{run_id}"
@@ -609,7 +601,7 @@ def test_autopilot_events_hardening_conflicts_and_whitespace_chat_no_orphan(auto
     assert blank_resp.status_code == 400
     assert not sessions_dir.exists() or list(sessions_dir.iterdir()) == []
 
-    # 2. Malformed / NaN / Infinity / deeply nested / oversized / symlinked events.jsonl never cause 500
+    # Keep the detail response bounded even for a large event history.
     created = client.post(
         "/api/autopilot/runs",
         json={
@@ -623,149 +615,30 @@ def test_autopilot_events_hardening_conflicts_and_whitespace_chat_no_orphan(auto
     run_id = created.json()["run_id"]
     decision_id = created.json()["pending_decision"]["decision_id"]
     run_dir = state.root / "autopilot" / "runs" / run_id
-    events_file = run_dir / "events.jsonl"
-
-    deep_nested = '{"a":' * 200 + '1' + '}' * 200
-    events_file.write_text(
-        "\n".join([
-            '{"seq":1,"event":"valid_before","details":{"ok":true}}',
-            '{"event":"nan_val","details":{"x":NaN}}',
-            '{"event":"inf_val","details":{"x":Infinity}}',
-            '{"event":"neginf_val","details":{"x":-Infinity}}',
-            deep_nested,
-            '["not-a-dict"]',
-            '{"seq":2,"event":"valid_after","details":{"note":"line\\u2028kept"}}',
-        ]) + "\n",
-        encoding="utf-8",
-    )
-    inspected = client.get(f"/api/autopilot/runs/{run_id}")
-    assert inspected.status_code == 200, inspected.text
-    assert [ev["event"] for ev in inspected.json()["events"]] == ["valid_before", "valid_after"]
-    assert inspected.json()["events"][1]["details"]["note"] == "line\u2028kept"
-
-    # Oversized events.jsonl (> 512 KB) returns only the recent valid tail cleanly
-    padding = "".join(json.dumps({"seq": n, "event": "pad", "details": {"blob": "x" * 1000}}) + "\n" for n in range(1, 601))
-    tail = {"seq": 601, "event": "tail_marker", "details": {"seq": 999}}
-    events_file.write_text(padding + json.dumps(tail) + "\n", encoding="utf-8")
+    with state.transaction() as db:
+        for _ in range(600):
+            _events.insert(db, run_id, "progress", {"blob": "x" * 1000})
+    tail = _events.append_event(run_dir, "tail_marker", {"note": "line\u2028kept"})
     tail_resp = client.get(f"/api/autopilot/runs/{run_id}", params={"event_limit": 5})
     assert tail_resp.status_code == 200
     assert tail_resp.json()["events"][-1] == tail
     assert len(tail_resp.json()["events"]) == 5
 
-    # Symlinked events.jsonl is refused safely and returns []
-    outside_target = tmp_path / "outside-events.jsonl"
-    outside_target.write_text('{"event":"leaked","details":{}}\n', encoding="utf-8")
-    events_file.unlink()
-    events_file.symlink_to(outside_target)
-    symlink_resp = client.get(f"/api/autopilot/runs/{run_id}")
-    assert symlink_resp.status_code == 200
-    assert symlink_resp.json()["events"] == []
-    events_file.unlink()
-
-    # 3. Concurrent .advance.lock held -> 409 Conflict
-    with file_lock(run_dir / ".advance.lock"):
+    with _store.advance_lock(run_dir):
         busy = client.post(f"/api/autopilot/runs/{run_id}/advance", json={})
         assert busy.status_code == 409, busy.text
         assert "currently advancing in another process" in busy.json()["error"]
 
     # 4. Expired checkpoint decision -> 409 Conflict (persisted past deadline, no engine.time coupling)
-    state_file = run_dir / "state.json"
-    state_doc = json.loads(state_file.read_text(encoding="utf-8"))
-    state_doc["pending_decision"]["expires_at_epoch"] = 1_577_836_800.0
-    state_doc["pending_decision"]["expires_at"] = "2020-01-01T00:00:00Z"
-    body_without_sha = {k: v for k, v in state_doc.items() if k != "state_sha256"}
-    state_doc["state_sha256"] = canonical_sha256(body_without_sha)
-    state_file.write_bytes(canonical_json_bytes(state_doc) + b"\n")
+    _, state_doc = _store.load_run_state(state, run_id)
+    state_doc["pending_decision"].update(expires_at_epoch=1_577_836_800.0, expires_at="2020-01-01T00:00:00Z")
+    _store.save_run_state(run_dir, state_doc)
     expired_decide = client.post(
         f"/api/autopilot/runs/{run_id}/decide",
         json={"action": "approve", "decision_id": decision_id},
     )
     assert expired_decide.status_code == 409, expired_decide.text
     assert "expired" in expired_decide.json()["error"]
-
-
-@pytest.fixture
-def event_tail_read_sizes(monkeypatch):
-    open_stream = _events._open_event_stream
-    observed = []
-
-    @contextmanager
-    def observe(path):
-        with open_stream(path) as stream:
-            def read(size=-1):
-                offset = stream.tell()
-                data = stream.read(size)
-                observed.append((offset, size, len(data)))
-                return data
-
-            yield SimpleNamespace(fileno=stream.fileno, seek=stream.seek, read=read)
-
-    monkeypatch.setattr(_events, "_open_event_stream", observe)
-    return observed
-
-
-def test_autopilot_run_detail_reads_only_the_bounded_event_tail(autopilot_console, monkeypatch, event_tail_read_sizes):
-    client, state, _repo = autopilot_console
-    started = client.post("/api/autopilot/runs", json={"config": {
-        "project": "demo", "workflow": "evidence-report", "goal": "Read recent progress",
-    }})
-    assert started.status_code == 200, started.text
-    run_id = started.json()["run_id"]
-    path = state.root / "autopilot" / "runs" / run_id / "events.jsonl"
-    large_events = [
-        {"seq": seq, "event": "progress", "run_id": run_id, "details": {"text": "x" * 200_000}}
-        for seq in range(1, 4)
-    ]
-    recent_event = {"seq": 8, "event": "progress", "details": {"step": "wrap up"}}
-    path.write_bytes(
-        b"".join(canonical_json_bytes(event) + b"\n" for event in large_events)
-        + b'{"seq":4,"details":{"missing":"event"}}\n'
-        + b'{"seq":5,"event":"invalid_utf8","details":{"value":"\xff"}}\n'
-        + b'{"seq":6,"event":"wrong_run","run_id":"000000000000"}\n'
-        + b'{"seq":7,"event":"unpaired_surrogate","details":{"value":"\\ud800"}}\n'
-        + canonical_json_bytes(recent_event) + b"\n"
-    )
-
-    def fail_full_read(*args, **kwargs):
-        pytest.fail("Run detail must not scan the full journal")
-
-    monkeypatch.setattr(_events, "_iter_events", fail_full_read)
-    event_tail_read_sizes.clear()
-    response = client.get(f"/api/autopilot/runs/{run_id}", params={"event_limit": 5})
-    assert response.status_code == 200, response.text
-    events = response.json()["events"]
-    assert [event["event"] for event in events] == ["progress", "progress", "progress"]
-    assert [event["seq"] for event in events[:-1]] == [2, 3]
-    assert events[-1] == recent_event
-    window = _events._RECENT_EVENT_BYTES + 1
-    assert event_tail_read_sizes == [(path.stat().st_size - window, window, window)]
-
-
-def test_autopilot_run_detail_keeps_a_complete_tail_boundary_record(autopilot_console, event_tail_read_sizes):
-    client, state, _repo = autopilot_console
-    started = client.post("/api/autopilot/runs", json={"config": {
-        "project": "demo", "workflow": "evidence-report", "goal": "Read a bounded journal",
-    }})
-    assert started.status_code == 200, started.text
-    run_id = started.json()["run_id"]
-    path = state.root / "autopilot" / "runs" / run_id / "events.jsonl"
-    events: list[dict[str, Any]] = [
-        {"seq": seq, "event": "progress", "details": {"text": ""}} for seq in range(2, 5)
-    ]
-    fixed_bytes = sum(len(canonical_json_bytes(event)) + 1 for event in events)
-    width, remainder = divmod(_events._RECENT_EVENT_BYTES - fixed_bytes, len(events))
-    for index, event in enumerate(events):
-        event["details"]["text"] = "x" * (width + (index < remainder))
-    tail = b"".join(canonical_json_bytes(event) + b"\n" for event in events)
-    assert len(tail) == _events._RECENT_EVENT_BYTES
-    path.write_bytes(b'{"seq":1,"event":"start","details":{}}\n' + tail)
-
-    event_tail_read_sizes.clear()
-    response = client.get(f"/api/autopilot/runs/{run_id}", params={"event_limit": 5})
-    assert response.status_code == 200, response.text
-    assert [event["seq"] for event in response.json()["events"]] == [2, 3, 4]
-    window = _events._RECENT_EVENT_BYTES + 1
-    assert event_tail_read_sizes == [(path.stat().st_size - window, window, window)]
 
 
 def test_autopilot_http_security_csrf_origin_and_auth_token(autopilot_console, tmp_path: Path):
@@ -1928,99 +1801,6 @@ console.log(JSON.stringify({{
     assert res["emptyBlkNull"] is True
 
 
-def _assert_torn_event_log_recovery(tmp_path: Path) -> None:
-    state = State(tmp_path)
-    run_id = "0123456789abcdef"
-    run_dir = state.root / "autopilot" / "runs" / run_id
-    run_dir.mkdir(parents=True)
-    _store.save_run_state(run_dir, {"kind": "autopilot-run", "schema_version": 1, "run_id": run_id})
-    events_path = run_dir / "events.jsonl"
-    first = _events.append_event(run_dir, "first", {})
-    assert first["seq"] == 1
-    torn_line = b'{"seq": 2, "type": "torn'
-    clean_prefix = events_path.read_bytes()
-    with events_path.open("ab") as stream:
-        stream.write(torn_line)
-
-    second = _events.append_event(run_dir, "second", {})
-    assert second["seq"] == 2
-    assert _events.read_run_events(run_dir, after_seq=1)["events"] == [second]
-    assert _events.read_run_events(run_dir)["events"] == [first, second]
-    assert _events.read_recent_events(run_dir, limit=10) == [first, second]
-    assert events_path.read_bytes() == clean_prefix + canonical_json_bytes(second) + b"\n"
-
-    third = _events.append_event(run_dir, "third", {})
-    assert third["seq"] == 3
-    assert _events.read_run_events(run_dir, after_seq=2)["events"] == [third]
-
-
-def test_event_append_recovers_torn_trailing_line(tmp_path: Path):
-    _assert_torn_event_log_recovery(tmp_path)
-
-
-def test_event_append_recovers_torn_trailing_line_without_pread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    import errno
-    import os
-
-    seek = os.lseek
-    tail_fds: list[int] = []
-
-    def track_tail_seek(fd: int, offset: int, whence: int) -> int:
-        if whence == os.SEEK_END and offset == -1:
-            tail_fds.append(fd)
-        return seek(fd, offset, whence)
-
-    def fail_read(_fd: int, _size: int) -> bytes:
-        raise OSError("Tail read failed")
-
-    with monkeypatch.context() as patch:
-        patch.delattr(os, "pread", raising=False)
-        patch.setattr(os, "lseek", track_tail_seek)
-        _assert_torn_event_log_recovery(tmp_path)
-        assert len(tail_fds) == 2
-        for fd in tail_fds:
-            with pytest.raises(OSError) as closed:
-                os.fstat(fd)
-            assert closed.value.errno == errno.EBADF
-
-        events_path = tmp_path / "events.jsonl"
-        events_path.write_bytes(b'{"event":')
-        patch.setattr(os, "read", fail_read)
-        with pytest.raises(OSError, match="Tail read failed"):
-            _events._write_event_line(events_path, b"{}\n")
-        assert len(tail_fds) == 3
-        with pytest.raises(OSError) as closed:
-            os.fstat(tail_fds[-1])
-        assert closed.value.errno == errno.EBADF
-        assert events_path.read_bytes() == b'{"event":'
-
-
-def test_event_append_preserves_clean_boundaries_and_rejects_nonregular_paths(tmp_path: Path):
-    import os
-
-    events_path = tmp_path / "events.jsonl"
-    events_path.touch()
-    first = _events.append_event(tmp_path, "first", {})
-    second = _events.append_event(tmp_path, "second", {})
-    assert events_path.read_bytes() == canonical_json_bytes(first) + b"\n" + canonical_json_bytes(second) + b"\n"
-
-    symlink = tmp_path / "symlink.jsonl"
-    try:
-        symlink.symlink_to(events_path)
-    except OSError as error:
-        if getattr(error, "winerror", None) != 1314:
-            raise
-    else:
-        with pytest.raises(ValueError, match="symlink"):
-            _events._write_event_line(symlink, b"{}\n")
-
-    if hasattr(os, "mkfifo"):
-        fifo = tmp_path / "fifo.jsonl"
-        os.mkfifo(fifo)
-        with pytest.raises((ValueError, OSError)):
-            _events._write_event_line(fifo, b"{}\n")
-
-
 def test_cli_and_http_bind_the_same_present_start_overrides(autopilot_console, monkeypatch):
     client, state, _ = autopilot_console
     bound = []
@@ -2047,3 +1827,21 @@ def test_cli_and_http_bind_the_same_present_start_overrides(autopilot_console, m
     assert bound[0].auto_accept is None
     assert cli.main([*command, "--no-advance"]) == 0 and not bound[-1].auto_advance
     assert client.post("/api/autopilot/runs", json={**values, "evidence_files": ["local"]}).status_code == 422
+
+
+@pytest.mark.parametrize("extra, expected", [(0, [3, 4, 5]), (1, [4, 5])])
+def test_detail_tail_keeps_only_whole_events_within_byte_budget(autopilot_console, extra, expected):
+    client, state, _repo = autopilot_console
+    run = engine.start_run(state, raw_config={"project": "demo", "workflow": "evidence-report", "goal": "Read progress"},
+                           options=engine.StartOptions(auto_advance=False))
+    run_id = run["run_id"]
+    with state.transaction() as db:
+        for seq, size in ((3, 200_000 + extra), (4, 200_000), (5, 124_288)):
+            event = {"run_id": run_id, "seq": seq, "timestamp": "now", "event": "progress", "details": {"text": ""}}
+            event["details"]["text"] = "x" * (size - len(canonical_json_bytes(event)))
+            db.execute("INSERT INTO autopilot_events VALUES (?,?,?,?,?)",
+                       (run_id, seq, "progress", "now", canonical_json_bytes(event).decode()))
+    detail = client.get(f"/api/autopilot/runs/{run_id}", params={"event_limit": 5})
+    assert detail.status_code == 200
+    assert [ev["seq"] for ev in detail.json()["events"]] == expected
+    assert [ev["seq"] for ev in engine.read_run_events(state, run_id, after_seq=2)["events"]] == [3, 4, 5]

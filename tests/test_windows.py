@@ -5,7 +5,6 @@ import os
 import shutil
 import subprocess
 import sys
-from contextlib import suppress
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
@@ -15,13 +14,11 @@ import pytest
 import ergora.agents.check_operations as development_native
 import ergora.agents.invocation as agents
 import ergora.agents.runs as agent_runs
-import ergora.autopilot._events as autopilot_events
 import ergora.configuration.projects as projects
 import ergora.improvement.evaluation as evaluation
 import ergora.improvement.kernel as kernel
 import ergora.operations.tools as tools
 import ergora.storage.assets as assets
-from ergora.autopilot import _store
 from ergora.storage.state import State
 
 _WINDOWS_BINARY = 0x8000
@@ -45,60 +42,6 @@ def windows_file_api(monkeypatch):
     platform = SimpleNamespace(platform='win32')
     monkeypatch.setattr(assets, 'sys', platform)
     return api, convert
-
-
-def test_autopilot_event_journal_uses_binary_descriptors(tmp_path, monkeypatch):
-    state = State(tmp_path)
-    run_id = '0123456789abcdef'
-    run_dir = state.root / 'autopilot' / 'runs' / run_id
-    run_dir.mkdir(parents=True)
-    _store.save_run_state(run_dir, {"kind": "autopilot-run", "schema_version": 1, "run_id": run_id})
-    journal = run_dir / 'events.jsonl'
-    original = b'{"seq":4,"event":"original"}\r\n'
-    journal.write_bytes(original)
-    real_flag = getattr(os, 'O_BINARY', 0)
-    binary_flag = real_flag or 0x8000
-    opens: list[int] = []
-
-    def observe_open(path, flags, *args):
-        opens.append(flags)
-        return os.open(path, flags if real_flag else flags & ~binary_flag, *args)
-
-    simulated_os = SimpleNamespace(**{**vars(os), 'O_BINARY': binary_flag, 'open': observe_open})
-    monkeypatch.setattr(autopilot_events, 'os', simulated_os)
-
-    created = autopilot_events.append_event(run_dir, 'appended', {})
-    observed = autopilot_events.read_run_events(run_dir)['events']
-
-    assert created['seq'] == 5
-    assert [entry['seq'] for entry in observed] == [4, 5]
-    assert len(opens) == 3 and all(flags & binary_flag for flags in opens)
-    raw = journal.read_bytes()
-    assert raw.startswith(original)
-    assert raw[len(original):].endswith(b'}\n')
-
-
-def test_autopilot_event_tail_closes_descriptor_when_stream_setup_fails(tmp_path, monkeypatch):
-    (tmp_path / 'events.jsonl').write_bytes(b'{"seq":1,"event":"started"}\n')
-    opened: list[int] = []
-
-    def fail_fdopen(fd, *_args, **_kwargs):
-        opened.append(fd)
-        raise OSError(errno.EMFILE, 'Could not create event stream')
-
-    simulated_os = SimpleNamespace(**{**vars(os), 'fdopen': fail_fdopen})
-    monkeypatch.setattr(autopilot_events, 'os', simulated_os)
-
-    try:
-        assert autopilot_events.read_recent_events(tmp_path, 1) == []
-        fd, = opened
-        with pytest.raises(OSError) as error:
-            os.fstat(fd)
-        assert error.value.errno == errno.EBADF
-    finally:
-        for fd in opened:
-            with suppress(OSError):
-                os.close(fd)
 
 
 def test_windows_nofollow_rejects_nul_before_native_path_conversion(tmp_path, windows_file_api):

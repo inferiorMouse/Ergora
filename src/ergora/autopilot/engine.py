@@ -7,7 +7,7 @@ import math
 import time
 import uuid
 from collections.abc import Callable, Sequence
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -47,7 +47,6 @@ from ergora.autopilot._types import (
     MAX_SUMMARY_CHARS,
     MAX_TOTAL_CONTEXT_BYTES,
     NON_EDITABLE_STATUSES,
-    RUN_ID_RE,
     TERMINAL_STATUSES,
     AutopilotConflictError,
     AutopilotNotFoundError,
@@ -68,7 +67,6 @@ from ergora.storage.assets import (
     canonical_json_bytes,
     canonical_sha256,
     fsync_directory,
-    is_link,
     read_regular_bytes,
     write_immutable_record,
 )
@@ -1151,13 +1149,6 @@ def _publish_read_grants(run_dir, admitted, config, project):
     _publish_repo_view_grant(run_dir, admitted, config, project)
 
 
-def _save_opening(run_dir: Path, run: dict[str, Any]) -> dict[str, Any]:
-    if "owner_clock" not in run:
-        return _store.save_run_state(run_dir, run)
-    _owner_receipts.create(run_dir)
-    return _store.save_run_state(run_dir, run, owner_opening=True)
-
-
 def _write_admitted_acceptance_record(
     run_dir: Path, run_id: str, manifest_digest: str, admission: dict[str, Any],
 ) -> str | None:
@@ -1214,7 +1205,6 @@ def start_run(
             }
             if acc_record_sha is not None:
                 bindings["acceptance_command_record_sha256"] = acc_record_sha
-            write_immutable_record(run_dir / "leaf-bindings.json", bindings)
             admission["leaf_bindings_sha256"] = canonical_sha256(bindings)
             timeout_record = {
                 "schema_version": 1,
@@ -1223,7 +1213,6 @@ def start_run(
                 "root": checked["manifest"]["root"],
                 "resolved_timeouts": admission["resolved_timeouts"],
             }
-            write_immutable_record(run_dir / "timeout-policies.json", timeout_record)
             admission["resolved_timeouts_sha256"] = canonical_sha256(timeout_record)
             workflow_meta = {"id": root_id, "version": root_version, "preset": preset_id,
                              **findings.response_binding(checked["composition"])}
@@ -1265,34 +1254,8 @@ def start_run(
                     **tool_nodes.benchmark_grant(run)})
             if admission.get("leaf_skills"):
                 workflow_definitions.seal_attachment_manifest(checked)
-            persisted = _save_opening(run_dir, run)
+            persisted = _store.save_run_state(run_dir, run, opening=(bindings, timeout_record), on_event=opts.on_event)
             state_persisted = True
-            run_started_details: dict[str, Any] = {
-                "project": config["project"],
-                "workflow": workflow_meta,
-                "manifest_digest": checked["digest"],
-                "mode": config["mode"],
-                "max_concurrency": config["budget"]["max_concurrency"],
-                "diagnostics": admission["diagnostics"],
-            }
-            if acc_record_sha is not None:
-                run_started_details["acceptance_command_record_sha256"] = acc_record_sha
-            _events.append_event(
-                run_dir,
-                "run_started",
-                run_started_details,
-                on_event=opts.on_event,
-            )
-            _events.append_event(
-                run_dir,
-                "round_started",
-                {
-                    "round": 1,
-                    "max_rounds": config["budget"]["max_rounds"],
-                    "source": "initial",
-                },
-                on_event=opts.on_event,
-            )
         staging.close()
         if not opts.auto_advance:
             return persisted
@@ -1306,7 +1269,7 @@ def start_run(
         )
         return _after_transition(state, _scheduler.drive_run(ctx, run_id))
     except Exception:
-        if run_dir is not None and not state_persisted and _owner_receipts.directory(run_dir) is None:
+        if run_dir is not None and not state_persisted:
             # TemporaryDirectory also reclaims sealed read-only trees on rollback.
             with TemporaryDirectory(dir=run_dir.parent) as cleanup:
                 run_dir.rename(Path(cleanup) / "unpublished")
@@ -1451,17 +1414,11 @@ def distill_terminal_lessons(
         if synthesis is not None
         else send
     )
-    directory, run = _store.load_run_projection(state, run_id)
+    _, run = _store.load_run_projection(state, run_id)
     snapshot = run["admission"]["coverage"]["root_digest"]
 
     def evidence():
         return observer_input.lesson_evidence(state, run["project"], run_id, snapshot)
-
-    @contextmanager
-    def commit_guard(expected):
-        with _store.state_lock(directory):
-            _, current = _store.load_run_projection(state, run_id)
-            yield current["state_sha256"] == expected
 
     current_evidence = evidence()
     effective_budget = budget
@@ -1473,7 +1430,6 @@ def distill_terminal_lessons(
         send=sender,
         budget=effective_budget,
         recheck=evidence,
-        commit_guard=commit_guard,
     )
 
 
@@ -1607,9 +1563,7 @@ def set_checkpoint(
                 }
                 run["checkpoints"][canonical] = spec
                 run["checkpoint_changes"].append(change_record)
-                persisted = _store.save_run_state(run_dir, run)
-                _events.append_event(run_dir, "checkpoint_updated", change_record)
-                return persisted
+                return _store.save_run_state(run_dir, run, changes=[("checkpoint_updated", change_record)])
         except _checkpoints.PreverifyStaleError:
             continue
     raise AutopilotConflictError(f"Autopilot run {run_id} evidence changed concurrently during set_checkpoint")
@@ -1668,7 +1622,6 @@ def _record_stop_locked(state: State, run_dir: Path, run: dict, reason: str) -> 
     if run["status"] in ("running", "stopping") and _store.driver_is_active(run_dir):
         if run["status"] != "stopping":
             run.update(status="stopping", stop_reason=reason)
-            _events.append_event(run_dir, "stop_requested", {"run_id": run["run_id"], "round": run["round"], "reason": reason})
         return _store.save_run_state(run_dir, run)
     in_flight = _store.active_in_flight_list(run)
     active_nodes = {str(item.get("node") or "") for item in in_flight}
@@ -1697,6 +1650,8 @@ def _commit_pending_decision(
     *,
     preverified_captures: dict[str, Any] | None = None,
 ) -> tuple[dict, dict]:
+    if _store.stop_flag_present(ctx.run_dir):
+        raise AutopilotConflictError("Pending decision blocked by STOP")
     if _checkpoints.expire_if_past_deadline(ctx.run_dir, run, ctx.clock, on_event=ctx.on_event) is not None:
         raise AutopilotConflictError(f"Autopilot checkpoint expired for run {run['run_id']}: {run['stop_reason']}")
     pending = run.get("pending_decision")
@@ -1752,14 +1707,8 @@ def append_note(
             raise AutopilotConflictError(f"Cannot add note to terminal Autopilot run {run_id} (status={run['status']})")
         entry = {"round": run["round"], "source": source, "note": cleaned, "recorded_at": now()}
         run["feedback_notes"].append(entry)
-        persisted = _store.save_run_state(directory, run)
-        _events.append_event(
-            directory,
-            "operator_note_added",
-            {"round": run["round"], "source": source, "note": cleaned[:512]},
-            on_event=on_event,
-        )
-        return persisted
+        details = {"round": run["round"], "source": source, "note": cleaned[:512]}
+        return _store.save_run_state(directory, run, changes=[("operator_note_added", details)], on_event=on_event)
 
 
 def _decide_run_locked_once(
@@ -1792,7 +1741,6 @@ def _decide_run_locked_once(
                 request.require_match(entry)
             except ValueError as error:
                 raise AutopilotConflictError(str(error)) from error
-            _store.confirm_decision_view(ctx.run_dir, run)
             if entry.get("action") in ("rollback", "abort"):
                 _workspace.clear_rollback_intent(ctx.run_dir, str(entry["decision_id"]))
         _checkpoints.publish_decision_events(ctx, entry)
@@ -1835,19 +1783,8 @@ def record_host_check_receipt(
         if not isinstance(receipts, list):
             raise ValueError("Corrupted host_check_receipts list in Autopilot run state")
         receipts.append(entry)
-        persisted = _store.save_run_state(directory, run)
-        _events.append_event(
-            directory,
-            "host_check_recorded",
-            {
-                "round": run["round"],
-                "check_id": entry["check_id"],
-                "status": entry["status"],
-                "subject_digest": entry["subject_digest"],
-            },
-            on_event=on_event,
-        )
-        return persisted
+        details = {key: entry[key] for key in ("round", "check_id", "status", "subject_digest")}
+        return _store.save_run_state(directory, run, changes=[("host_check_recorded", details)], on_event=on_event)
 
 
 def decide_run(
@@ -1911,7 +1848,7 @@ def read_run_events(
     limit: int = DEFAULT_EVENT_READ_LIMIT,
 ) -> dict[str, Any]:
     """Return bounded structured progress events for an Autopilot run."""
-    directory, _ = _store.load_run_state(state, run_id)
+    directory = _store.run_dir(state, run_id)
     return _events.read_run_events(directory, after_seq=after_seq, limit=limit)
 
 
@@ -1919,29 +1856,14 @@ def read_recent_run_events(
     state: State, run_id: str, *, limit: int = DEFAULT_EVENT_READ_LIMIT,
 ) -> list[dict[str, Any]]:
     """Return the newest journal records within the bounded detail window."""
-    run_dir, _ = _store.load_run_state(state, run_id)
+    run_dir = _store.run_dir(state, run_id)
     return _events.read_recent_events(run_dir, limit)
 
 
 def list_runs(state: State, *, project_id: str | None = None) -> list[dict[str, Any]]:
     """List valid recorded Autopilot runs, newest first, skipping corrupted entries safely."""
-    base = _store.runs_dir(state, create=False)
-    if not base.exists():
-        return []
     rows: list[dict[str, Any]] = []
-    for child in sorted(base.iterdir()):
-        if RUN_ID_RE.fullmatch(child.name) is None:
-            continue
-        try:
-            if not child.is_dir() or is_link(child):
-                continue
-            if not (child / "state.json").exists() and not _owner_receipts.has_committed_head(child):
-                continue
-            _, run = _store.load_run_state(state, child.name)
-        except (OSError, ValueError):
-            continue
-        if project_id is not None and run["project"] != project_id:
-            continue
+    for run in _store.list_runs(state, project_id):
         rows.append({
             "run_id": run["run_id"],
             "project": run["project"],
@@ -1953,5 +1875,4 @@ def list_runs(state: State, *, project_id: str | None = None) -> list[dict[str, 
             "created_at": run["created_at"],
             "updated_at": run["updated_at"],
         })
-    rows.sort(key=lambda item: (item["updated_at"], item["run_id"]), reverse=True)
     return rows

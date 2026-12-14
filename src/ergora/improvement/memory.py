@@ -7,7 +7,7 @@ import shutil
 import sqlite3
 import time
 import uuid
-from contextlib import ExitStack, closing, nullcontext
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from ipaddress import IPv6Address
@@ -26,6 +26,7 @@ from ergora.storage.state import (
     file_lock,
     inspect_schema,
     now,
+    open_database,
     peek_header_ids,
     tracked_connection,
     unsupported_schema_message,
@@ -103,7 +104,7 @@ def _local_documents(state: State, project: str) -> list[dict]:
     # A checkpointed database still has a WAL-mode header. A normal mode=ro
     # schema read would create an empty WAL and shared-memory index beside it.
     uri = database.as_uri() + "?mode=ro&immutable=1"
-    with tracked_connection(database, lambda: sqlite3.connect(uri, uri=True), precheck_current=True) as db:
+    with tracked_connection(database, lambda: open_database(uri, uri=True), precheck_current=True) as db:
         if before[1] is None:
             status, version, _ = inspect_schema(db)
             if status != "current":
@@ -114,7 +115,7 @@ def _local_documents(state: State, project: str) -> list[dict]:
             # an index. Let SQLite rebuild its index in a private copy.
             with TemporaryDirectory() as temporary:
                 private = Path(temporary) / database.name
-                with closing(sqlite3.connect(private)) as copy:
+                with closing(open_database(private, writable=True)) as copy:
                     db.backup(copy)
                 shutil.copyfile(wal, private.with_name(wal.name))
                 with State(private.parent, read_only=True).connect() as copy:
@@ -165,8 +166,7 @@ def save(state: State, project_id: str, text: str, source: dict, memory_id: str 
         expires_at = expiry.isoformat() if expiry is not None else None
     is_correction = memory_id is not None
     memory_id = memory_id or uuid.uuid4().hex
-    with state.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
+    with state.transaction() as db:
         latest = db.execute("SELECT MAX(revision) FROM memories WHERE project=? AND id=?", (project_id, memory_id)).fetchone()[0]
         if is_correction and latest is None:
             raise ValueError("Unknown memory in this project")
@@ -253,7 +253,7 @@ def lesson_from_markdown(text: str, source: dict) -> dict | None:
 
 
 def record_lesson_card(state: State, project: str, card: dict, source: dict, *, expires_at: str | None = None,
-                       commit_guard=None) -> dict | None:
+                       fencing_epoch: int | None = None) -> dict | None:
     """Insert revision one once. Corrections, expiry and tombstones survive terminal retries."""
     state.project(project)
     _validate_card(card, source)
@@ -270,37 +270,26 @@ def record_lesson_card(state: State, project: str, card: dict, source: dict, *, 
     text = "---\n" + json.dumps(metadata, ensure_ascii=False, sort_keys=True) + "\n---\n" + card["statement"]
     doc = {"project": project, "id": key, "revision": 1, "status": "active",
            "expires_at": expiry.isoformat(), "source": source, "text": text}
-    with state.connect() as db:
-        return _insert_lesson(db, doc, expiry, commit_guard)
+    with state.transaction() as db:
+        doc["observed"] = now()
+        if expiry <= datetime.fromisoformat(doc["observed"]):
+            return None
+        if fencing_epoch is not None and not lesson_run_current(db, project, card["run_id"], fencing_epoch):
+            return None
+        row = db.execute("""INSERT INTO memories SELECT ?, ?, 1, ?
+            WHERE NOT EXISTS (SELECT 1 FROM memories WHERE project=? AND id=?)""",
+            (project, key, json.dumps(doc), project, key))
+        return doc if row.rowcount else None
 
 
-def _insert_lesson(db, doc, expiry, guard):
-    # A competing SQLite writer must not hold up the retry owner's state lock.
-    timeout_ms = db.execute("PRAGMA busy_timeout").fetchone()[0]
-    deadline = time.monotonic() + timeout_ms / 1000
-    if guard is not None:
-        db.execute("PRAGMA busy_timeout=0")
-    while True:
-        with (guard() if guard else nullcontext(True)) as current:
-            doc["observed"] = now()
-            if not current or expiry <= datetime.fromisoformat(doc["observed"]):
-                return None
-            try:
-                with db:  # Commit or roll back before releasing the guard.
-                    row = db.execute("""INSERT INTO memories SELECT ?, ?, 1, ?
-                        WHERE NOT EXISTS (SELECT 1 FROM memories WHERE project=? AND id=?)""",
-                        (doc["project"], doc["id"], json.dumps(doc), doc["project"], doc["id"]))
-                return doc if row.rowcount else None
-            except sqlite3.OperationalError as error:
-                if error.sqlite_errorcode != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
-                    raise
-        time.sleep(.02)
+def lesson_run_current(db: sqlite3.Connection, project: str, run_id: str, epoch: int) -> bool:
+    return db.execute("SELECT 1 FROM autopilot_runs WHERE project=? AND run_id=? AND fencing_epoch=? "
+                      "AND status IN ('failed','completed')", (project, run_id, epoch)).fetchone() is not None
 
 
 def delete(state: State, project_id: str, memory_id: str, expected_revision: int) -> dict:
     state.project(project_id)
-    with state.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
+    with state.transaction() as db:
         versions = [json.loads(row[0]) for row in db.execute(
             "SELECT document FROM memories WHERE project=? AND id=? ORDER BY revision", (project_id, memory_id))]
         if not versions:
@@ -414,8 +403,7 @@ class _MirrorChange:
             if not self.pending(db):
                 return False
         _job(json.loads(self.binding), self.operation, json.loads(self.payload))
-        with state.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with state.transaction() as db:
             if not self.pending(db):
                 return False
             if self.operation == "delete":
@@ -484,8 +472,7 @@ def sync(state: State, project_id: str, rebuild: bool = False, *, project: dict 
     state.project(project_id)  # Only a registered project ID can name the planning lock.
     locks = state.root / "locks" / "memory-mirrors"
     locks.mkdir(parents=True, exist_ok=True)
-    with file_lock(locks.parent / f"memory-{project_id}.lock"), state.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
+    with file_lock(locks.parent / f"memory-{project_id}.lock"), state.transaction() as db:
         changes = _mirror_plan(db, project_id, project, rebuild)
     changed = _sync_targets(state, locks, changes)
     return {"project": project_id, "changes_acknowledged": changed, "index_visibility": "eventual; controlled by ReMe watcher"}

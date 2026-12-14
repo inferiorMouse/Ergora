@@ -65,7 +65,7 @@ HTTP 与 CLI 共用同一用例，POST 保留本地 Origin 与 `X-Ergora-Request
 |关联|`POST /api/projects/PROJECT/issue-links`，`{"snapshot_sha256":"…","task_id":"TASK","creation_sha256":"…","revision":2,"reason":"…"}`|
 |关联列表|`GET /api/projects/PROJECT/issue-links?task_id=TASK&snapshot_sha256=SNAPSHOT_SHA&limit=20`（两过滤条件可选，支持 `after`）|
 
-快照与关联存于控制面 SQLite 数据库，随既有 `state backup / verify-backup / restore` 完整离线备份与恢复。当前数据库采用单一基线 schema 1：升级前须停止旧进程并留存旧库备份，旧客户端无法写入新基线库，见[记忆有效期与检索](../improvement/memory.md#记忆有效期与检索)。完整备份仍要求停写、同平台与原目录；外置执行目录须单独保存，上下文关联无法重建任务。来源派工见下文，候选评论见[观察与回写精确候选](candidate-actions.md#为已导出的候选发布工单评论)，页面读取见下节，其余工单动作见[项目工单来源](#项目工单来源)。
+快照与关联存于控制面 SQLite 数据库，随既有 `state backup / verify-backup / restore` 完整离线备份与恢复。当前数据库采用单一基线 schema 2：升级前须停止旧进程并留存旧库备份，旧客户端无法写入新基线库，见[记忆有效期与检索](../improvement/memory.md#记忆有效期与检索)。完整备份仍要求停写、同平台与原目录；外置执行目录须单独保存，上下文关联无法重建任务。来源派工见下文，候选评论见[观察与回写精确候选](candidate-actions.md#为已导出的候选发布工单评论)，页面读取见下节，其余工单动作见[项目工单来源](#项目工单来源)。
 
 ## 在页面读取与保存工单
 

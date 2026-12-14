@@ -94,6 +94,6 @@ ergora project issue review-link-show PROJECT SAVED_SHA256
 
 原任务 base、当前远端 base 尖端与 PR 响应 `base.sha` 分开保留。若当前 base 已前进仍允许保存，`base_matches_task_base=false` 不改写原基线。GitLab 的 `diff_refs` 为 null 或空表示版本信息未就绪；非空 `base_sha` 为 merge-base，`start_sha` 为该版 diff 的目标提交，均非当前目标尖端。`diff_version_head_matches_candidate` 单独投影 true/false/null 而不覆盖 MR 的 `sha`。state 与 draft 按观察保存，已关闭或已合并资源仍须满足上述当前引用条件。
 
-一个原候选槽位仅能保存一条审查关联。以相同目标与 base 再次调用返回原 `record`、`already_saved=true`、`fresh_observations=false` 并忽略新理由；入口查到原记录时不重读平台。若两次首次请求并发，后保存者可能已读平台但最终返回先保存的原记录，`fresh_observations=false` 仅描述返回材料，不能证明本次未发生读取。更换编号或 base 会显式冲突而不会覆盖。`review-link-show` 仅需已保存的控制面记录，可完全离线读取（无需 token、原任务文件、Git 或平台仍可见）。该记录纳入统一 schema 1 备份，读取与备份校验同一身份合同；外部执行目录仍需单独备份。
+一个原候选槽位仅能保存一条审查关联。以相同目标与 base 再次调用返回原 `record`、`already_saved=true`、`fresh_observations=false` 并忽略新理由；入口查到原记录时不重读平台。若两次首次请求并发，后保存者可能已读平台但最终返回先保存的原记录，`fresh_observations=false` 仅描述返回材料，不能证明本次未发生读取。更换编号或 base 会显式冲突而不会覆盖。`review-link-show` 仅需已保存的控制面记录，可完全离线读取（无需 token、原任务文件、Git 或平台仍可见）。该记录纳入统一 schema 2 备份，读取与备份校验同一身份合同；外部执行目录仍需单独备份。
 
 HTTP 保存入口为 `POST /api/projects/PROJECT/candidate-review-links`（正文 `revision`/`task_id`/`run_id`/`candidate_sha`/`base_branch`/`review_number`/`reason`，受同源与 `X-Ergora-Request: 1` 保护）；离线读取为 `GET /api/projects/PROJECT/candidate-review-links/SAVED_SHA256`。常规首次关联向平台发五次有界 GET 且不持 SQLite 写锁，每次上限 1 MiB、20 秒 socket I/O、无重定向或重试；完整规范关联另设 1 MiB 上限，超限拒绝不截断，不保证总墙钟 20 秒。多次读取不构成统一快照或 CAS，无法发现 ABA，平台 GET 也可能计算派生对象。本地保存不触发平台业务变更，不推送也不创建/编辑/合并 PR/MR。来源页支持读取与保存完整工单，候选动作遵循[项目工单来源](issues.md#项目工单来源)。

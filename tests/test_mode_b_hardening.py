@@ -426,7 +426,7 @@ def test_invalid_advance_requires_verified_trial_before_rollback(campaign, monke
     from ergora.autopilot import _events
 
     directory = _store.run_dir(state, run["run_id"])
-    event, = [e for e in _events._iter_events(_events._events_path(directory)) if e["event"] == "trial_disposition_downgraded"]
+    event, = [e for e in _events._iter_events(directory) if e["event"] == "trial_disposition_downgraded"]
     assert event["details"]["downgrade_reason"] == run["settlement"]["downgrade_reason"]
 
 

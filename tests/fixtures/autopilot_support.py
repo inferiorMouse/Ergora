@@ -9,7 +9,6 @@ from typing import Any
 from fixtures import workflow_support
 
 from ergora.definitions import agents, workflows
-from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import State
 
 CLEAN_REVIEW = {"response": json.dumps({"findings": [], "evidence": [], "limitations": []})}
@@ -195,14 +194,52 @@ def record_native_failure(state: State, run: dict[str, Any], path: str, status: 
         )
 
 
-def _resign_run_state(state: State, run_id: str, mutator: Any) -> dict[str, Any]:
-    state_path = state.root / "autopilot" / "runs" / run_id / "state.json"
-    doc = json.loads(state_path.read_text(encoding="utf-8"))
+def seed_run(directory: Path, run: dict | None = None, *, bindings=None) -> dict:
+    state = State(directory.parents[2])
+    directory.mkdir(parents=True, exist_ok=True)
+    doc = {"kind": "autopilot-run", "schema_version": 1, "project": "demo", "status": "running",
+           "run_id": directory.name, **(run or {})}
+    doc.pop("fencing_epoch", None)
+    with state.transaction() as db:
+        db.execute("INSERT INTO autopilot_runs(run_id,project,status,document,admission_bindings,updated_at) "
+                   "VALUES (?,?,?,?,?,?)", (directory.name, doc["project"], doc["status"], json.dumps(doc),
+                                           json.dumps(bindings or {}), "initial"))
+    return {**doc, "fencing_epoch": 1}
+
+
+def document(directory: Path) -> dict:
+    with State(directory.parents[2], read_only=True).connect() as db:
+        row = db.execute("SELECT document, fencing_epoch FROM autopilot_runs WHERE run_id=?", (directory.name,)).fetchone()
+    return {**json.loads(row[0]), "fencing_epoch": row[1]}
+
+
+def replace_document(directory: Path, doc: dict) -> None:
+    body = {k: v for k, v in doc.items() if k != "fencing_epoch"}
+    with State(directory.parents[2], existing_only=True).transaction() as db:
+        assert db.execute("UPDATE autopilot_runs SET document=?,status=? WHERE run_id=?",
+                          (json.dumps(body), body["status"], directory.name)).rowcount == 1
+
+
+def events(directory: Path) -> list[dict]:
+    with State(directory.parents[2], read_only=True).connect() as db:
+        return [json.loads(row[0]) for row in db.execute(
+            "SELECT document FROM autopilot_events WHERE run_id=? ORDER BY seq", (directory.name,))]
+
+
+def replace_events(directory: Path, items: list[dict]) -> None:
+    with State(directory.parents[2], existing_only=True).transaction() as db:
+        db.execute("DELETE FROM autopilot_events WHERE run_id=?", (directory.name,))
+        db.executemany("INSERT INTO autopilot_events VALUES(?,?,?,?,?)", [
+            (directory.name, item["seq"], item["event"], item["timestamp"], json.dumps(item)) for item in items
+        ])
+
+
+def mutate_run(state: State, run_id: str, mutator: Any) -> dict[str, Any]:
+    directory = state.root / "autopilot" / "runs" / run_id
+    doc = document(directory)
     mutator(doc)
-    body = {k: v for k, v in doc.items() if k != "state_sha256"}
-    persisted = {**body, "state_sha256": canonical_sha256(body)}
-    state_path.write_text(json.dumps(persisted, sort_keys=True) + "\n", encoding="utf-8")
-    return persisted
+    replace_document(directory, doc)
+    return doc
 
 
 def native_development_config(repo):

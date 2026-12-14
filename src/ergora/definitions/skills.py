@@ -108,9 +108,9 @@ def import_bundle(state: State, project_id: str, source: Path, hypothesis: str =
         if parent is not None and get(state, project_id, parent)["name"] != meta["name"]:
             raise ValueError("Candidate parent belongs to a different skill")
         destination = publication / meta["name"]
-        with file_lock(publication / ".import.lock"), state.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            existing = db.execute("SELECT document FROM skill_versions WHERE project=? AND digest=?", (project_id, digest)).fetchone()
+        with file_lock(publication / ".import.lock"):
+            with state.connect() as db:
+                existing = db.execute("SELECT document FROM skill_versions WHERE project=? AND digest=?", (project_id, digest)).fetchone()
             actual = digest_tree(destination)[0] if destination.exists() else None
             if actual != digest:
                 if existing:
@@ -122,15 +122,16 @@ def import_bundle(state: State, project_id: str, source: Path, hypothesis: str =
                 copy.rename(destination)
             if existing:
                 return json.loads(existing[0])
-            previous = db.execute("SELECT digest FROM skill_heads WHERE project=? AND name=?", (project_id, meta["name"])).fetchone()
-            document = {**meta, "project": project_id, "digest": digest, "path": str(destination), "files": files,
-                        "parent": parent or (previous[0] if previous else None), "hypothesis": hypothesis,
-                        "source": str(source), "created": now()}
-            db.execute("INSERT INTO skill_versions VALUES (?, ?, ?)", (project_id, digest, json.dumps(document)))
-            if previous is None:
-                db.execute("INSERT INTO skill_heads VALUES (?, ?, ?, 1)", (project_id, meta["name"], digest))
-                event = {"action": "baseline", "to": digest, "reason": "Initial imported baseline; not a measured improvement", "at": now()}
-                db.execute("INSERT INTO skill_events VALUES (?, ?, ?)", (project_id, meta["name"], json.dumps(event)))
+            with state.transaction() as db:
+                previous = db.execute("SELECT digest FROM skill_heads WHERE project=? AND name=?", (project_id, meta["name"])).fetchone()
+                document = {**meta, "project": project_id, "digest": digest, "path": str(destination), "files": files,
+                            "parent": parent or (previous[0] if previous else None), "hypothesis": hypothesis,
+                            "source": str(source), "created": now()}
+                db.execute("INSERT INTO skill_versions VALUES (?, ?, ?)", (project_id, digest, json.dumps(document)))
+                if previous is None:
+                    db.execute("INSERT INTO skill_heads VALUES (?, ?, ?, 1)", (project_id, meta["name"], digest))
+                    event = {"action": "baseline", "to": digest, "reason": "Initial imported baseline; not a measured improvement", "at": now()}
+                    db.execute("INSERT INTO skill_events VALUES (?, ?, ?)", (project_id, meta["name"], json.dumps(event)))
     return document
 
 
@@ -158,8 +159,7 @@ def move_head(state: State, project_id: str, name: str, digest: str, expected_re
                action: str, reason: str, expected_digest: str | None = None, evidence: list | None = None) -> dict:
     if not reason.strip():
         raise ValueError("A reason is required for adoption or rollback")
-    with state.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
+    with state.transaction() as db:
         head = db.execute("SELECT digest,revision FROM skill_heads WHERE project=? AND name=?", (project_id, name)).fetchone()
         if head is None or head["revision"] != expected_revision or (expected_digest and head["digest"] != expected_digest):
             raise ValueError("Active skill changed; reload and evaluate the current baseline")

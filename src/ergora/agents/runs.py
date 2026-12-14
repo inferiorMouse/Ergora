@@ -124,7 +124,7 @@ def _record_pre_launch_stage_timing(
 
 
 def _store(state: State, document: dict) -> None:
-    with state.connect() as db:
+    with state.transaction() as db:
         written = db.execute("INSERT INTO agent_runs VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET document=excluded.document "
                              "WHERE agent_runs.project=excluded.project",
                              (document["id"], document["project"], json.dumps(document)))

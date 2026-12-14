@@ -143,7 +143,7 @@ ergora run handoff verify .\task-handoff.zip --sha256 EXPECTED_PACKET_SHA256
 
 停止写入后备份完整 `ERGORA_HOME`（默认 data 目录）、业务 Git 仓库与外部工具配置。换机后重新安装应用并核对每个项目路径与登录状态。恢复与删除语义见[服务远程访问、恢复与维护](../operations/services.md#远程访问恢复与维护)。
 
-在新路径登记新项目、导入精确模板并选择角色后端属于[换机与新项目重建](upgrades.md#换机与新项目重建)。续接历史任务要求同平台、原绝对数据目录与匹配状态；控制平面备份不包含外部执行 CONFIG/STATE、Temporal、业务 Git 或认证信息。当前数据库使用 schema 1 和 `ERG1` 应用标识。从其他 SQLite 基线切换时使用全新控制目录，并为每份安装保留准确的源码提交。回退前先留存升级后的状态，再恢复匹配的旧应用与旧备份，切勿手动降低 `user_version` 或只切 Git 代码。完整 Linux/WSL2 栈请按[联合备份与恢复](../operations/backup-recovery.md)处理；Windows 应用 CI 通过不证明活动工作流恢复。
+在新路径登记新项目、导入精确模板并选择角色后端属于[换机与新项目重建](upgrades.md#换机与新项目重建)。续接历史任务要求同平台、原绝对数据目录与匹配状态；控制平面备份不包含外部执行 CONFIG/STATE、Temporal、业务 Git 或认证信息。当前数据库使用 schema 2 和 `ERG2` 应用标识。从其他 SQLite 基线切换时使用全新控制目录，并为每份安装保留准确的源码提交。回退前先留存升级后的状态，再恢复匹配的旧应用与旧备份，切勿手动降低 `user_version` 或只切 Git 代码。完整 Linux/WSL2 栈请按[联合备份与恢复](../operations/backup-recovery.md)处理；Windows 应用 CI 通过不证明活动工作流恢复。
 
 控制平面无需管理员权限即可执行完整离线备份。先停止控制台、Worker 与其他工作，并对账外部作业：
 

@@ -35,7 +35,7 @@ def new_document(project_id: str, repo: Path) -> dict:
 def create(state: State, project_id: str, repo: Path) -> dict:
     document = new_document(project_id, repo)
     try:
-        with state.connect() as db:
+        with state.transaction() as db:
             db.execute("INSERT INTO projects VALUES (?, ?)", (project_id, json.dumps(document)))
     except sqlite3.IntegrityError as error:
         raise ValueError(f"Project already exists: {project_id}") from error
@@ -91,8 +91,7 @@ def bind(state: State, project_id: str, layer: str, binding: dict, expected_revi
     if type(expected_revision) is not int or expected_revision < 1:
         raise ValueError("Expected project revision must be a positive integer")
     validate_binding(layer, binding)
-    with state.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
+    with state.transaction() as db:
         row = db.execute("SELECT document FROM projects WHERE id=?", (project_id,)).fetchone()
         if row is None:
             raise ValueError(f"Unknown project: {project_id}")
@@ -134,8 +133,7 @@ def bind_roles(state: State, project_id: str, role_bindings: dict[str, dict], ex
     if type(expected_revision) is not int or expected_revision < 1:
         raise ValueError("Expected project revision must be a positive integer")
     validated = _validate_role_bindings(role_bindings)
-    with state.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
+    with state.transaction() as db:
         row = db.execute("SELECT document FROM projects WHERE id=?", (project_id,)).fetchone()
         if row is None:
             raise ValueError(f"Unknown project: {project_id}")
@@ -168,8 +166,7 @@ def set_correction_suggestions(state: State, project_id: str, enabled: bool, exp
         raise ValueError('Correction suggestions require an explicit boolean')
     if type(expected_revision) is not int or expected_revision < 1:
         raise ValueError('Expected project revision must be a positive integer')
-    with state.connect() as db:
-        db.execute('BEGIN IMMEDIATE')
+    with state.transaction() as db:
         row = db.execute('SELECT document FROM projects WHERE id=?', (project_id,)).fetchone()
         if row is None:
             raise ValueError(f'Unknown project: {project_id}')

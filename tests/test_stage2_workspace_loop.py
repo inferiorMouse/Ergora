@@ -3317,7 +3317,8 @@ def test_codex_r3_admitted_membership_start_head_derived_index_exit_rollback_and
         options=engine.StartOptions(auto_advance=False),
     )
     opt_dir = _store.run_dir(state_opt, opt_run["run_id"])
-    (opt_dir / "timeout-policies.json").unlink()
+    with State(opt_dir.parents[2]).transaction() as db:
+        db.execute("UPDATE autopilot_runs SET timeout_policy=NULL WHERE run_id=?", (opt_dir.name,))
     hist_opt = json.loads(json.dumps(opt_run))
     hist_opt["admission"].pop("resolved_timeouts_sha256", None)
     manifest_opt = workflow_definitions.inspect_manifest(opt_dir / "manifest", material=True)
@@ -4198,7 +4199,7 @@ def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_an
     assert "pending_window_seconds" not in failed
     assert failed["execution_elapsed_seconds"] > charge_before[0]
     failed_events = [
-        ev["details"] for ev in _events._iter_events(_events._events_path(run_dir))
+        ev["details"] for ev in _events._iter_events(run_dir)
         if ev["event"] == "leaf_failed" and ev["details"].get("agent_run_id") == rev_attempt_id
     ]
     assert len(failed_events) == 1
@@ -4281,7 +4282,7 @@ def test_trial_settlement_records_downgrade_reason_and_event_on_missing_view(
     assert _workspace.git_head(repo) == incumbent
     run_dir = state.root / "autopilot" / "runs" / run["run_id"]
     downgrade_events = [
-        ev for ev in _events._iter_events(_events._events_path(run_dir))
+        ev for ev in _events._iter_events(run_dir)
         if ev.get("event") == "trial_disposition_downgraded"
     ]
     assert len(downgrade_events) == 1

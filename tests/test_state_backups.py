@@ -549,3 +549,32 @@ def test_recovery_scope_observes_each_original_dispatch_checkpoint(registration)
         observed = inspect()
         assert observed['status'] == status and observed['run_id'] is None
         assert {path: path.read_bytes() for path in folder.iterdir()} == before
+
+
+def test_live_wal_rows_and_blob_files_restore_as_one_snapshot(tmp_path):
+    from ergora.storage.blobs import get_blob, put_blob
+
+    state = State(tmp_path / "home")
+    archive = tmp_path / "archive"
+    data = b"z" * 65_536
+    digest = put_blob(state, data)
+    with state.connect() as writer:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        with state.transaction() as db:
+            db.execute("INSERT INTO autopilot_runs(run_id, project, status, document, updated_at) "
+                       "VALUES ('first', 'demo', 'completed', '{}', 'now')")
+            db.execute("INSERT INTO autopilot_events VALUES ('first', 1, 'started', 'now', '{}')")
+        assert (state.root / "ergora.sqlite3-wal").stat().st_size
+        backups.create(state.root, archive, offline=True)
+    state.root.rename(tmp_path / "saved")
+    backups.restore(state.root, archive, offline=True)
+    restored = State(state.root, read_only=True)
+    assert get_blob(restored, digest) == data
+    with restored.connect() as db:
+        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert db.execute("SELECT event FROM autopilot_events WHERE run_id='first'").fetchone()[0] == "started"
+    (state.root / "blobs" / digest[:2] / digest).unlink()
+    with pytest.raises((ValueError, FileNotFoundError)):
+        backups.create(state.root, tmp_path / "incomplete", offline=True)
+    assert not (tmp_path / "incomplete").exists()

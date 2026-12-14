@@ -162,7 +162,9 @@ Restricted Codex leaves ignore user configuration. If it selects a custom provid
 
 ## 3. Inspect, Stream Progress, Decide, Adjust Checkpoints, and Stop
 
-Every paused run emits a pending decision card with a unique `decision_id` and optional expiration timestamp (`checkpoint_ttl_seconds`). Chat binds approval to the displayed ID. Owner-backed and external-action decisions require that ID. For ordinary CLI decisions it is optional. Supplying it rejects a decision for a different card. Structured lifecycle events—including leaf dispatch, periodic elapsed heartbeats, parallel branch states, checkpoint pauses, and terminal receipts—are appended to `events.jsonl` and surfaced through the `events` feed, CLI live progress streaming, and the TUI live Autopilot panel:
+Status reports a `fencing_epoch` that advances on every committed run update. The first events page returns the latest entries. Pass its `last_seq` as the next cursor to follow new events. The run directory holds the frozen manifest, inputs, round archives and workspace evidence. Use a [complete backup](../architecture/state-migrations.md) to recover the run.
+
+Every paused run emits a pending decision card with a unique `decision_id` and optional expiration timestamp (`checkpoint_ttl_seconds`). Chat binds approval to the displayed ID. Owner-backed and external-action decisions require that ID. For ordinary CLI decisions it is optional. Supplying it rejects a decision for a different card. Structured lifecycle events—including leaf dispatch, periodic elapsed heartbeats, parallel branch states, checkpoint pauses, and terminal receipts—are committed to SQLite in per-run sequence order and surfaced through the `events` feed, CLI live progress streaming, and the TUI live Autopilot panel:
 
 ```bash
 # Inspect state, pending decision card, and leaf receipts (optionally with recent events)

@@ -1,0 +1,66 @@
+"""Address a run's database from its frozen artifact directory."""
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+from threading import local
+
+from ergora.autopilot._types import RUN_ID_RE, AutopilotNotFoundError
+from ergora.storage.assets import parse_json
+from ergora.storage.state import State, file_lock
+
+_workspace_guards = local()
+
+
+def database(directory: Path, *, write: bool = False) -> State:
+    if directory.parent.parts[-2:] != ("autopilot", "runs") or not RUN_ID_RE.fullmatch(directory.name):
+        raise ValueError("Invalid Autopilot run directory")
+    return State(directory.parents[2], read_only=not write, existing_only=True)
+
+
+def admission(directory: Path, *, timeout: bool = False) -> dict | None:
+    column = "timeout_policy" if timeout else "admission_bindings"
+    with database(directory).connect() as db:
+        row = db.execute(f"SELECT {column} FROM autopilot_runs WHERE run_id=?", (directory.name,)).fetchone()
+    return json.loads(row[0]) if row and row[0] else None
+
+
+def projection(state: State, run_id: str) -> dict:
+    with state.connect() as db:
+        row = db.execute(
+            "SELECT run_id, project, status, fencing_epoch, document FROM autopilot_runs WHERE run_id=?", (run_id,)
+        ).fetchone()
+    if row is None:
+        raise AutopilotNotFoundError(f"Unknown Autopilot run: {run_id}")
+    return decode(row)
+
+
+def decode(row: sqlite3.Row) -> dict:
+    run_id = row["run_id"]
+    try:
+        record = parse_json(row["document"], f"Autopilot run {run_id}", finite=True, bounded=True)
+    except (ValueError, RecursionError) as error:
+        raise ValueError(f"Corrupted Autopilot run state {run_id}: {error}") from error
+    if (not isinstance(record, dict) or record.get("kind") != "autopilot-run" or record.get("schema_version") != 1
+            or record.get("run_id") != run_id or record.get("project") != row["project"]
+            or record.get("status") != row["status"] or row["fencing_epoch"] < 1):
+        raise ValueError(f"Corrupted Autopilot run state: {run_id}")
+    record["fencing_epoch"] = row["fencing_epoch"]
+    return record
+
+
+@contextmanager
+def workspace_effects(directory: Path):
+    """Hold the run's workspace decision through Git effects and their commit, never across a leaf."""
+    held = getattr(_workspace_guards, "held", ())
+    if directory in held or "acceptance_command_record_sha256" not in (admission(directory) or {}):
+        yield
+        return
+    # A Git reset cannot be undone by rolling back a losing SQLite transaction.
+    with file_lock(directory.parent.parent / f"{directory.name}.workspace.lock"):
+        _workspace_guards.held = (*held, directory)
+        try:
+            yield
+        finally:
+            _workspace_guards.held = held

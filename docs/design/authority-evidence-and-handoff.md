@@ -19,30 +19,28 @@ In Ergora, completing execution (`status = completed`) and gaining authority to 
   3. **Verified measured adoption**: Requires machine-verified agreement across original candidate identity, trusted runner/quality receipts, and explicit acceptance authority.
 - **Non-empty required reviewers**: Auto-acceptance checks `bool(required_reviews) and all(verdict == "approve")`. A workflow with zero reviewers or only `advisory` reviewers can never satisfy `all_reviews_approved`—preventing both the classic Python `all([]) == True` trap and advisory-only bypasses.
 
-## Hash-chained Owner Receipts and Transactional Outbox
+## Run state and owner receipts
 
-A mutable `state.json` file is convenient for UI dashboards, but it is a weak source of truth under crashes or tampering. Ergora therefore pairs a **cryptographic commit log** with a **Transactional Outbox** for operator decisions:
+SQLite holds the run, frozen admission bindings and timeouts, owner receipts and ordered events. A writer must match the saved `fencing_epoch` to update a run. Callbacks receive events after commit. Frozen inputs and evidence remain on disk.
 
 ```mermaid
 sequenceDiagram
-  participant Op as Operator / Engine
-  participant Lock as Short State Lock
-  participant Chain as Owner Receipts Hash Chain
-  participant View as Materialized state.json & events.jsonl
-
-  Op->>Lock: Acquire lock & verify Linux clock domain
-  Op->>Chain: Write reservation step + projection (seq N+1)
-  Op->>Chain: Atomically publish head.json -> step SHA-256
-  Op->>View: Materialize state.json & append event slot
-  Op->>Lock: Release lock
-  Note over Op,View: If crash occurs after head.json commit,<br/>retrying with the same decision_id<br/>reconciles view & backfills missing event slot exactly once.
+  participant C as Coordinator
+  participant DB as SQLite WAL
+  participant A as Executor
+  C->>DB: Reserve original attempt, input and deadline
+  C->>DB: Check epoch and commit dispatch with its event
+  DB-->>C: Committed
+  C->>A: Launch original attempt
+  A-->>C: Return result and evidence
+  C->>DB: Check epoch and record outcome
 ```
 
-### How hash-chained Owner Receipts protect every transition
+### Recovery after interruption
 
-- **Uncommitted reservation recovery (`_owner_receipts.py`)**: Before dispatching any leaf, the coordinator writes a durable reservation step and caches its verified `history_bytes` in `PendingReservation` (eliminating redundant full-history replays under the state lock). If the process crashes before publishing `head.json`, recovery proves from the hash chain that the reservation was never committed and safely reconciles without launching duplicate attempts.
-- **Torn event-log self-healing (`_events.py`)**: If a crash leaves a partial line without a trailing newline at the end of `events.jsonl`, the next append detects the missing `\n` on the pinned descriptor and prepends `\n` before writing, guaranteeing subsequent cursor reads never lose events.
-- **Transactional Outbox idempotency (`decide_run`)**: When an operator submits an approval or revision decision (`decision_id`), the hashed projection stores the bounded request identity and event descriptor inside `decision_history` (without breaking outer step schemas). If writing `state.json` or appending one of the two decision events fails after the owner head commits, retrying the exact same decision repairs the view and backfills each missing `(run_id, decision_id, event_slot)` exactly once—while rejecting conflicting parameters for an already-spent `decision_id`.
+With owner receipts enabled, a prepared attempt can resume before dispatch authorization in its original clock domain. The coordinator verifies the input, remaining time and absence of native execution evidence. After authorization, recovery reconciles the saved attempt and checks cleanup. Manual acceptance must cover the original reservations of all selected leaves.
+
+Operator decisions persist under `decision_id`. Retrying the same request fills missing events by `event_slot`. A repeated request cannot spend the decision twice, and conflicting parameters are rejected.
 
 ## Single-source receipt verification and capability predicates
 
@@ -50,7 +48,7 @@ Two subtle architectural antipatterns appeared during real dogfooding—and both
 
 ### 1. Never trust cached projections for security gates
 
-If `auto_accept` reads cached verdicts from `run["node_states"]` while `handoff` re-reads frozen disk receipts, the two gates drift apart. Even worse, trusting a persisted `state.json["used_custom_runner"]` flag to skip disk verification would let a single edit to `state.json` bypass acceptance checks.
+Both automatic acceptance and handoff inspection must verify original receipts. Cached verdicts and the saved custom-runner flag alone cannot establish acceptance.
 
 Ergora extracts **one shared, acyclic receipt verifier** sitting below both `_checkpoints` and `handoff`:
 

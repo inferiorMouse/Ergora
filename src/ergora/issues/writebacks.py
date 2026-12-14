@@ -290,8 +290,7 @@ def _prepare(state: State, project_id: str, task_id: str, expected_revision: int
     intent['actor_id'] = backend.current_actor()
     intent.update(action.select(backend, intent), prepared_at=now())
     digest = identity(intent)
-    with state.connect() as db:
-        db.execute('BEGIN IMMEDIATE')
+    with state.transaction() as db:
         _revision(json.loads(db.execute('SELECT document FROM projects WHERE id=?', (project_id,)).fetchone()[0]), expected_revision)
         # Unique logical scope also covers simultaneous prepare with another actor
         # or a newly captured snapshot; there is one approved candidate association.
@@ -338,7 +337,7 @@ def status(state: State, project_id: str, digest: str) -> dict:
 
 
 def _save_observation(state: State, project_id: str, digest: str, document: dict) -> None:
-    with state.connect() as db:
+    with state.transaction() as db:
         _load(db, project_id, digest)
         db.execute('INSERT INTO issue_writeback_observations VALUES (?,?,?,?) ON CONFLICT(project,write_sha,sha) DO NOTHING',
                    (project_id, digest, identity(document), json.dumps(document, ensure_ascii=False)))
@@ -367,8 +366,7 @@ def send(state: State, project_id: str, digest: str, expected_revision: int, *, 
     if any(intent[key] != value for key, value in selected.items() if key != 'target_at_prepare_sha256'):
         raise ValueError('Frozen writeback operand or native identity changed; the original intent cannot be retargeted')
     attempt = _attempt(intent, now(), selected['target_at_prepare_sha256'])
-    with state.connect() as db:
-        db.execute('BEGIN IMMEDIATE')
+    with state.transaction() as db:
         current = _load(db, project_id, digest)
         if current['status'] != 'prepared':
             return current
@@ -386,8 +384,7 @@ def send(state: State, project_id: str, digest: str, expected_revision: int, *, 
         return status(state, project_id, digest)
     result = {'schema_version': 1, 'intent_sha256': digest, 'attempt_sha256': identity(attempt),
               'received_at': now(), 'native': native}
-    with state.connect() as db:
-        db.execute('BEGIN IMMEDIATE')
+    with state.transaction() as db:
         current = _load(db, project_id, digest)
         if current['attempt'] != attempt:
             raise ValueError('Original issue writeback attempt changed before its result could be saved')

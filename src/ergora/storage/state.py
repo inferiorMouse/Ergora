@@ -19,6 +19,19 @@ _CONNECTION_LOCK = threading.Lock()
 _ACTIVE_CONNECTIONS: dict[Path, int] = {}
 
 _TABLES = {
+    "autopilot_runs": """(run_id TEXT PRIMARY KEY, project TEXT NOT NULL, status TEXT NOT NULL,
+        owner_epoch TEXT, fencing_epoch INTEGER NOT NULL DEFAULT 1, document TEXT NOT NULL,
+        admission_bindings TEXT, timeout_policy TEXT, updated_at TEXT NOT NULL) STRICT""",
+    "autopilot_events": """(run_id TEXT NOT NULL, seq INTEGER NOT NULL, event TEXT NOT NULL,
+        timestamp TEXT NOT NULL, document TEXT NOT NULL, PRIMARY KEY(run_id, seq),
+        FOREIGN KEY(run_id) REFERENCES autopilot_runs(run_id) ON DELETE CASCADE) STRICT""",
+    "external_operations": """(op_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, leaf_path TEXT NOT NULL,
+        attempt_id TEXT NOT NULL, operation_key TEXT NOT NULL UNIQUE, request_digest TEXT NOT NULL,
+        provider TEXT NOT NULL, state TEXT NOT NULL, external_handle TEXT, owner_epoch TEXT,
+        fencing_epoch INTEGER NOT NULL DEFAULT 0, result_document TEXT, created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL, FOREIGN KEY(run_id) REFERENCES autopilot_runs(run_id) ON DELETE CASCADE) STRICT""",
+    "artifact_blobs": """(sha256 TEXT PRIMARY KEY, size INTEGER NOT NULL, media_type TEXT NOT NULL,
+        inline_blob BLOB, cas_relpath TEXT, created_at TEXT NOT NULL) STRICT""",
     "projects": "(id TEXT PRIMARY KEY, document TEXT NOT NULL)",
     "agent_runs": "(id TEXT PRIMARY KEY, project TEXT NOT NULL, document TEXT NOT NULL)",
     "memories": "(project TEXT, id TEXT, revision INTEGER, document TEXT NOT NULL, PRIMARY KEY(project, id, revision))",
@@ -46,12 +59,36 @@ _EXPECTED_TRIGGERS = frozenset(
     for table in _TABLES
     for operation in ("insert", "update", "delete")
 )
-SCHEMA_VERSION = 1
-APPLICATION_ID = 0x45524731  # ASCII 'ERG1' — consolidated Ergora SQLite baseline
+SCHEMA_VERSION = 2
+APPLICATION_ID = 0x45524732  # ASCII 'ERG2'
+_PROCESS_START = time.time_ns()
+_PROCESS_DOMAIN = uuid.uuid4().hex
+
+
+def owner_epoch() -> tuple[int, int, str]:
+    """Identify this process across PID reuse, fork and reboot."""
+    try:
+        fields = Path("/proc/self/stat").read_bytes().rsplit(b") ", 1)[1].split()
+        return os.getpid(), int(fields[19]), Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except (OSError, IndexError, ValueError):
+        return os.getpid(), _PROCESS_START, _PROCESS_DOMAIN
+
+
+def open_database(path: Path | str, *, uri: bool = False, timeout: float = 15, writable: bool = False):
+    db = sqlite3.connect(path, uri=uri, timeout=timeout, isolation_level=None)
+    try:
+        db.execute("PRAGMA foreign_keys=ON")
+        if writable and db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
+            raise ValueError("State database requires WAL support")
+        db.execute("PRAGMA synchronous=FULL")
+        return db
+    except BaseException:
+        db.close()
+        raise
 
 
 def _expected_columns() -> dict[str, list[tuple]]:
-    with closing(sqlite3.connect(":memory:")) as expected:
+    with closing(open_database(":memory:")) as expected:
         columns = {}
         for table, declaration in _TABLES.items():
             expected.execute(f'CREATE TABLE "{table}" {declaration}')
@@ -211,7 +248,11 @@ def tracked_connection(
 
 
 def _baseline_structure_valid(db: sqlite3.Connection) -> bool:
+    definitions = dict(db.execute("SELECT name, sql FROM sqlite_schema WHERE type='table'"))
     for table, expected in _EXPECTED_COLUMNS.items():
+        declaration = _TABLES[table]
+        if declaration.endswith(" STRICT") and definitions.get(table) != f'CREATE TABLE "{table}" {declaration}':
+            return False
         if [tuple(row) for row in db.execute(f'PRAGMA table_xinfo("{table}")')] != expected:
             return False
     index = db.execute(
@@ -258,6 +299,9 @@ def _init_schema(db: sqlite3.Connection) -> None:
         db.execute(f'CREATE TABLE IF NOT EXISTS "{table}" {declaration}')
         _writer_fences(db, table)
     db.execute("CREATE INDEX IF NOT EXISTS issue_task_links_target ON issue_task_links(project,task_id,sha)")
+    db.execute("CREATE INDEX IF NOT EXISTS autopilot_event_kind ON autopilot_events(run_id,event,seq)")
+    if not _baseline_structure_valid(db):
+        raise ValueError("Unsupported state table constraints")
 
 
 def _backup_before_init(root: Path, version: int) -> Path:
@@ -267,10 +311,9 @@ def _backup_before_init(root: Path, version: int) -> Path:
     staging = backup.with_suffix(".sqlite3.part")
     complete = False
     try:
-        # A separate reader avoids backup waiting on its own
-        # write transaction; BEGIN IMMEDIATE excludes writers.
+        # The initializer checks data_version again after reserving the writer.
         uri = (root / "ergora.sqlite3").as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True)) as source, closing(sqlite3.connect(staging)) as target:
+        with closing(open_database(uri, uri=True)) as source, closing(open_database(staging, writable=True)) as target:
             source.backup(target)
             if target.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                 raise ValueError("Pre-migration database backup failed its integrity check")
@@ -287,9 +330,6 @@ def _backup_before_init(root: Path, version: int) -> Path:
         if not complete:
             staging.unlink(missing_ok=True)
     return backup
-
-
-_MIGRATIONS = (_init_schema,)
 
 
 @contextmanager
@@ -377,17 +417,23 @@ class State:
                 raise ValueError(unsupported_schema_message(version))
             backup = None
             try:
+                observed = db.execute("PRAGMA data_version").fetchone()[0]
+                if db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+                    backup = _backup_before_init(self.root, version)
                 with db:
                     db.execute("BEGIN IMMEDIATE")
-                    if db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
-                        backup = _backup_before_init(self.root, version)
-                    for next_version in range(version + 1, SCHEMA_VERSION + 1):
-                        _MIGRATIONS[next_version - 1](db)
-                        db.execute(f"PRAGMA application_id={APPLICATION_ID}")
-                        db.execute(f"PRAGMA user_version={next_version}")
+                    if db.execute("PRAGMA data_version").fetchone()[0] != observed:
+                        raise ValueError("Database changed during initialization backup")
+                    _init_schema(db)
+                    db.execute(f"PRAGMA application_id={APPLICATION_ID}")
+                    db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             except (OSError, sqlite3.Error, ValueError) as error:
                 detail = f"Pre-migration DB backup: {backup}" if backup and backup.exists() else "No complete pre-migration DB backup was created"
                 raise ValueError(f"State migration failed; database transaction rolled back. {detail}. {error}") from error
+
+    @property
+    def read_only(self) -> bool:
+        return self._read_only
 
     def _precheck_existing(self) -> bool:
         """Fail closed before acquiring locks or opening SQLite when an existing DB is unsupported."""
@@ -401,12 +447,12 @@ class State:
                 return False
             if header[:2] != (SCHEMA_VERSION, APPLICATION_ID):
                 raise ValueError(unsupported_schema_message(header[0]))
-            if header[2] or os.path.lexists(self.root / "ergora.sqlite3-journal"):
+            if not header[2] or os.path.lexists(self.root / "ergora.sqlite3-journal"):
                 return False
             _ACTIVE_CONNECTIONS[key] = 1
         try:
             uri = database.as_uri() + "?mode=ro"
-            with closing(sqlite3.connect(uri, uri=True, timeout=15)) as db:
+            with closing(open_database(uri, uri=True)) as db:
                 status, version, _ = inspect_schema(db)
         finally:
             _release_active(key)
@@ -418,9 +464,9 @@ class State:
         database = self.root / "ergora.sqlite3"
         if self._existing_only:
             mode = "ro" if self._read_only else "rw"
-            db = sqlite3.connect(database.as_uri() + "?mode=" + mode, timeout=timeout, uri=True)
+            db = open_database(database.as_uri() + "?mode=" + mode, timeout=timeout, uri=True, writable=not self._read_only)
         else:
-            db = sqlite3.connect(database, timeout=timeout)
+            db = open_database(database, timeout=timeout, writable=True)
         db.row_factory = sqlite3.Row
         if not self._read_only:
             db.create_function("ergora_writer_schema_version", 0, lambda: APPLICATION_ID, deterministic=True)
@@ -436,6 +482,21 @@ class State:
                 raise ValueError(unsupported_schema_message(version))
             with db:
                 yield db
+
+    @contextmanager
+    def transaction(self, *, timeout=None):
+        """Reserve the writer for a short unit of work. Never wait for external effects here."""
+        if self._read_only:
+            raise ValueError("Cannot start a write transaction on read-only state")
+        with self.connect(timeout=timeout) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                yield db
+                db.execute("COMMIT")
+            except BaseException:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise
 
     def project(self, project_id: str) -> dict:
         with self.connect() as db:

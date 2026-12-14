@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fixtures import autopilot_support as persistence
 from fixtures.autopilot_support import CLEAN_REVIEW
 
 from ergora.evidence import agent_sources, handoff
@@ -783,8 +784,7 @@ def test_retry_failed_run_recovers_cancelled_sibling_and_pre_dispatch_failure(tm
     # Appending leaf_failed after an already-recorded leaf_completed for the same dispatch MUST fail (conflict)!
     from ergora.autopilot import _events
 
-    ev_path = run_dir / "events.jsonl"
-    orig_ev_bytes = ev_path.read_bytes()
+    original_events = persistence.events(run_dir)
     _events.append_event(
         run_dir,
         "leaf_failed",
@@ -802,9 +802,7 @@ def test_retry_failed_run_recovers_cancelled_sibling_and_pre_dispatch_failure(tm
         engine.retry_failed_run(state, failed["run_id"], leaf_runner=runner)
 
     # Now rewrite the event log to a genuine cancelled-sibling history (no leaf_completed for root/correctness) -> retry succeeds!
-    rewritten_lines: list[bytes] = []
-    for raw_line in orig_ev_bytes.splitlines():
-        row = json.loads(raw_line.decode("utf-8"))
+    for row in original_events:
         if row.get("event") == "leaf_completed" and (row.get("details") or {}).get("node") == "root/correctness":
             row["event"] = "leaf_failed"
             row["details"] = {
@@ -816,8 +814,7 @@ def test_retry_failed_run_recovers_cancelled_sibling_and_pre_dispatch_failure(tm
                 "error": "stopped before leaf dispatch",
                 "elapsed_seconds": 0.0,
             }
-        rewritten_lines.append(json.dumps(row, sort_keys=True).encode("utf-8"))
-    ev_path.write_bytes(b"\n".join(rewritten_lines) + b"\n")
+    persistence.replace_events(run_dir, original_events)
     resumed = engine.retry_failed_run(state, failed["run_id"], leaf_runner=runner)
     assert resumed["status"] == "completed"
 
@@ -870,7 +867,7 @@ def test_retry_failed_run_recovers_cancelled_sibling_and_pre_dispatch_failure(tm
 def test_no_git_subprocess_while_holding_state_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Neither workspace dispatch reservation nor retry_failed_run may run git subprocesses under .state.lock."""
+    """Neither workspace dispatch reservation nor retry_failed_run may run git subprocesses under the coordinator lock."""
     from contextlib import contextmanager
 
     from ergora.autopilot import _store, _workspace, engine
@@ -916,13 +913,13 @@ def test_no_git_subprocess_while_holding_state_lock(
             "project": "lock-proj",
             "workflow": "dev-loop",
             "workspace_dir": str(repo),
-            "goal": "Verify zero git subprocesses under .state.lock",
+            "goal": "Verify zero git subprocesses under the coordinator lock",
             "auto_accept": True,
         },
         options=engine.StartOptions(leaf_runner=runner),
     )
     assert completed["status"] == "completed"
-    assert git_calls_under_lock == [], f"Unexpected git subprocesses held .state.lock: {git_calls_under_lock}"
+    assert git_calls_under_lock == [], f"Unexpected git subprocesses held the coordinator lock: {git_calls_under_lock}"
 
 
 def test_observer_input_single_sources_workspace_mcp_and_enforces_capture_boundaries(
@@ -993,7 +990,7 @@ def test_acceptance_command_frozen_admission_tampering_and_corrupt_capture_block
             return {"status": "succeeded", "result": {"summary": "implemented"}}
         return {"status": "succeeded", "result": {"summary": "approved", "verdict": "approve"}}
 
-    # 1. Verify final acceptance workspace capture scan happens OUTSIDE .state.lock (STOP contention guard).
+    # 1. Verify final acceptance workspace capture scan happens OUTSIDE the coordinator lock (STOP contention guard).
     lock_depth = [0]
     verify_depths: list[int] = []
     real_lock = _store.state_lock
@@ -1490,7 +1487,6 @@ def test_acceptance_admission_binding_size_cap_and_missing_record(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Opening binding defeats run.json+sidecar strip; base runs stay compat; oversized commands are rejected."""
-    import json
 
     from ergora.autopilot import _store, engine, profiles
     from ergora.configuration import projects
@@ -1510,7 +1506,7 @@ def test_acceptance_admission_binding_size_cap_and_missing_record(
     projects.create(state, "bind-proj", repo)
 
     # 2. Tampering BOTH run.json (stripping acceptance_command & hashes) AND deleting acceptance-command.json
-    # MUST STILL fail closed via immutable leaf-bindings.json and run_started opening event!
+    # MUST STILL fail closed via immutable admission bindings and run_started opening event!
     paused = engine.start_run(
         state,
         raw_config={
@@ -1537,35 +1533,27 @@ def test_acceptance_admission_binding_size_cap_and_missing_record(
         _store.load_admitted_acceptance_command(run_dir, doc)
 
     # Even a workspace with no command needs its original admission record.
-    legacy = engine.start_run(
+    workspace_run = engine.start_run(
         state,
         raw_config={
             "project": "bind-proj",
             "workflow": "dev-loop",
             "workspace_dir": str(repo),
-            "goal": "Legacy base workspace run without acceptance_command",
+            "goal": "Workspace without an acceptance command",
         },
         options=engine.StartOptions(auto_advance=False),
     )
-    leg_dir, leg_doc = _store.load_run_state(state, legacy["run_id"])
-    # Simulate a legacy run that predated acceptance-command.json and opening binding fields.
+    leg_dir, leg_doc = _store.load_run_state(state, workspace_run["run_id"])
+    # Removing both original bindings must still block acceptance.
     (leg_dir / "acceptance-command.json").chmod(0o600)
     (leg_dir / "acceptance-command.json").unlink()
     leg_doc["admission"].pop("acceptance_command_record_sha256", None)
-    lb_path = leg_dir / "leaf-bindings.json"
-    lb_data = json.loads(lb_path.read_text(encoding="utf-8"))
-    lb_data.pop("acceptance_command_record_sha256", None)
-    lb_path.chmod(0o600)
-    lb_path.write_text(json.dumps(lb_data), encoding="utf-8")
-    lb_path.chmod(0o400)
-    ev_path = leg_dir / "events.jsonl"
-    ev_lines = []
-    for raw in ev_path.read_text(encoding="utf-8").splitlines():
-        row = json.loads(raw)
-        if row.get("event") == "run_started":
-            row["details"].pop("acceptance_command_record_sha256", None)
-        ev_lines.append(json.dumps(row))
-    ev_path.write_text("\n".join(ev_lines) + "\n", encoding="utf-8")
+    with state.transaction() as db:
+        db.execute("UPDATE autopilot_runs SET admission_bindings=json_remove(admission_bindings, "
+                   "'$.acceptance_command_record_sha256') WHERE run_id=?", (leg_dir.name,))
+    events = persistence.events(leg_dir)
+    events[0]["details"].pop("acceptance_command_record_sha256")
+    persistence.replace_events(leg_dir, events)
     with pytest.raises(ValueError, match="immutable opening witness"):
         _store.load_admitted_acceptance_command(leg_dir, leg_doc)
 
@@ -1892,7 +1880,7 @@ def test_dispatch_budget_carryover_atomic_retry_and_observer_reopen(
     }
     _scheduler._publish_pending_retry_event_locked(ctx, doc)
     retried_events = [
-        e for e in _events._iter_events(_events._events_path(run_dir)) if e["event"] == "failed_leaves_retried"
+        e for e in _events._iter_events(run_dir) if e["event"] == "failed_leaves_retried"
     ]
     assert len(retried_events) == 1
     assert retried_events[0].get("retry_id") == "retry-atomic-1"
@@ -2117,13 +2105,13 @@ def test_crash_recovered_exclusive_publish_and_zero_inode_fail_closed(
     assert not rb_dst.exists()
 
 
-def test_git_helper_neutralization_legacy_witness_torn_events_and_expanded_materialization(
+def test_git_helper_neutralization_and_expanded_materialization(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Git local helper neutralization, legacy witness rejection, expanded byte cap, and torn event tail."""
     import subprocess
 
-    from ergora.autopilot import _events, _store, _workspace
+    from ergora.autopilot import _workspace
     from ergora.storage.git import offline_git_command
 
     # 1. Positive control proves benign helper runs normally; isolated_git_context & offline_git_command neutralize it!
@@ -2188,43 +2176,6 @@ def test_git_helper_neutralization_legacy_witness_torn_events_and_expanded_mater
         assert subprocess.run([*iso_flags, "diff"], env=iso_env, capture_output=True, check=False).returncode == 0
     assert not pwned.exists()
 
-    # 2. Legacy run without opening witness digest MUST refuse manufactured acceptance-command.json!
-    run_dir = tmp_path / "legacy-run"
-    run_dir.mkdir()
-    legacy_run = {
-        "run_id": "legacy-run",
-        "manifest_digest": "a" * 64,
-        "config": {"workspace_dir": str(repo), "acceptance_command": {"argv": ["true"], "isolation": "detached-worktree", "timeout_seconds": 30, "expose_output": False}},
-        "admission": {},
-    }
-    (run_dir / "leaf-bindings.json").write_bytes(
-        _workspace.canonical_json_bytes({"run_id": "legacy-run", "manifest_digest": "a" * 64, "leaves": {}})
-    )
-    rec = {
-        "schema_version": 1, "run_id": "legacy-run", "manifest_digest": "a" * 64,
-        "workspace_dir": str(repo), "acceptance_command": legacy_run["config"]["acceptance_command"],
-    }
-    (run_dir / "acceptance-command.json").write_bytes(_workspace.canonical_json_bytes(rec))
-    legacy_run["admission"] = {
-        "acceptance_command": rec["acceptance_command"],
-        "acceptance_command_sha256": _workspace.canonical_sha256(rec["acceptance_command"]),
-        "acceptance_command_record_sha256": _workspace.canonical_sha256(rec),
-    }
-    with pytest.raises(ValueError, match="immutable opening witness"):
-        _store.load_admitted_acceptance_command(run_dir, legacy_run)
-
-    # 3. Torn unterminated tail line in events.jsonl is cleanly truncated before idempotent retry publication!
-    ev_dir = tmp_path / "torn-events-run"
-    ev_dir.mkdir()
-    _events.append_event(ev_dir, "run_started", {"project": "demo", "manifest_digest": "b" * 64})
-    ev_path = ev_dir / "events.jsonl"
-    ev_path.write_bytes(ev_path.read_bytes() + b'{"seq":2,"event":"failed_leaves_retried","details":{"partial')
-    _events.append_retry_event(ev_dir, {"round": 1, "retried_leaves": ["root/a"]}, retry_id="retry-1")
-    lines = ev_path.read_bytes().splitlines()
-    assert len(lines) == 2
-    assert all(_events._parse_event_line(line + b"\n") is not None for line in lines)
-    assert _events._parse_event_line(lines[1] + b"\n")["seq"] == 2  # type: ignore[index]
-
     # 4. Expanded per-path materialization limit catches repeated identical blobs exceeding cap!
     dup_repo = tmp_path / "dup-repo"
     _init_test_git_repo(dup_repo)
@@ -2243,11 +2194,11 @@ def test_git_helper_neutralization_legacy_witness_torn_events_and_expanded_mater
         assert not ok_b and "materialized byte limit" in err_b
 
 
-def test_cleanup_symlink_windows_names_complete_tail_and_sidecar_seal(
+def test_cleanup_symlink_windows_names_and_admission_seal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Symlink dir chmod safety, incomplete witness rejection, Windows filenames, complete tail, and sidecar sealing."""
-    from ergora.autopilot import _checkpoints, _events, _store, _workspace
+    from ergora.autopilot import _checkpoints, _store, _workspace
     from ergora.operations import backups
 
     # 1. POSIX: Candidate-created directory symlink inside scratch MUST NOT have its host target chmodded!
@@ -2277,38 +2228,20 @@ def test_cleanup_symlink_windows_names_complete_tail_and_sidecar_seal(
             backups._relative(bad, platform_name="win32")
     assert backups._relative("logs/12:30.txt", platform_name="linux") == Path("logs/12:30.txt")
 
-    # 3. Complete sequential JSON event missing only its trailing newline is preserved (not truncated)!
-    ev_dir = tmp_path / "complete-tail-run"
-    ev_dir.mkdir()
-    _events.append_event(ev_dir, "run_started", {"project": "demo", "manifest_digest": "c" * 64})
-    ev_path = ev_dir / "events.jsonl"
-    complete_no_nl = (
-        b'{"seq":2,"run_id":"complete-tail-run","timestamp":"2026-01-01T00:00:00Z",'
-        b'"event":"round_started","details":{"round":1}}'
-    )
-    ev_path.write_bytes(ev_path.read_bytes() + complete_no_nl)
-    _events.append_event(ev_dir, "leaf_dispatched", {"round": 1, "node": "root/a"})
-    lines = ev_path.read_bytes().splitlines()
-    assert len(lines) == 3
-    parsed = [_events._parse_event_line(line + b"\n") for line in lines]
-    assert [row["seq"] for row in parsed if row is not None] == [1, 2, 3]
-    assert parsed[1] is not None and parsed[1]["event"] == "round_started"
-
-    # 4. Modern command-bearing opening with only ONE witness (missing run_started) MUST fail closed!
-    one_wit_dir = tmp_path / "one-witness-run"
-    one_wit_dir.mkdir()
+    one_wit_dir = tmp_path / "autopilot" / "runs" / ("a" * 16)
+    one_wit_dir.mkdir(parents=True)
     rec = {
-        "schema_version": 1, "run_id": "one-witness-run", "manifest_digest": "d" * 64,
+        "schema_version": 1, "run_id": one_wit_dir.name, "manifest_digest": "d" * 64,
         "workspace_dir": str(tmp_path), "acceptance_command": {"argv": ["true"], "isolation": "detached-worktree", "timeout_seconds": 30, "expose_output": False},
     }
     rec_sha = _workspace.canonical_sha256(rec)
     (one_wit_dir / "acceptance-command.json").write_bytes(_workspace.canonical_json_bytes(rec))
-    (one_wit_dir / "leaf-bindings.json").write_bytes(_workspace.canonical_json_bytes({
-        "run_id": "one-witness-run", "manifest_digest": "d" * 64, "leaves": {},
+    persistence.seed_run(one_wit_dir, bindings={
+        "run_id": one_wit_dir.name, "manifest_digest": "d" * 64, "leaves": {},
         "acceptance_command_record_sha256": rec_sha,
-    }))
+    })
     one_run = {
-        "run_id": "one-witness-run", "manifest_digest": "d" * 64,
+        "run_id": one_wit_dir.name, "manifest_digest": "d" * 64,
         "config": {"workspace_dir": str(tmp_path), "acceptance_command": rec["acceptance_command"]},
         "admission": {
             "acceptance_command": rec["acceptance_command"],
@@ -2469,20 +2402,6 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
     assert (ws_art_dir / "ws-aidrec01.md").exists() and (ws_art_dir / "ws-aidrec01.receipt.json").exists()
     assert rec_art["run_id"] == "aidrec01"
 
-    # 6. Opening recovery appends ONLY missing round_started after crash following run_started!
-    open_dir = tmp_path / "open-run"
-    open_dir.mkdir()
-    _events.append_event(open_dir, "run_started", {"project": "p", "manifest_digest": "a" * 64})
-    open_run = {
-        "run_id": "open-run", "project": "p", "workflow": {"id": "w", "version": "1"},
-        "manifest_digest": "a" * 64, "round": 1, "status": "running",
-        "config": {"mode": "auto", "budget": {"max_rounds": 2, "max_concurrency": 1}},
-        "admission": {"diagnostics": []}, "node_states": {"root/a": {"status": "pending"}},
-    }
-    _scheduler._ensure_opening_events_locked(ExecContext(State(tmp_path / "st-open"), open_dir), open_run)
-    evs = list(_events._iter_events(_events._events_path(open_dir)))
-    assert [e["event"] for e in evs] == ["run_started", "round_started"]
-
     # 7. runs/<id>.protocol/prompt.txt tracked, st_ctime_ns included, >1024 entries determinate!
     probe_f = tmp_path / "ctime.txt"
     probe_f.write_bytes(b"aaaa")
@@ -2496,8 +2415,8 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
     assert isinstance(big_gen, str) and len(big_gen) == 64
 
     # 8. Duplicate leaf_completed is idempotent; conflicting completed+failed rejects retry!
-    ev_idem = tmp_path / "idem-run"
-    ev_idem.mkdir()
+    ev_idem = tmp_path / "autopilot" / "runs" / ("b" * 16)
+    persistence.seed_run(ev_idem)
     _events.append_event(ev_idem, "leaf_dispatched", {"round": 1, "node": "root/a", "agent_run_id": "run1"})
     e1 = _events.append_leaf_completed_event(ev_idem, {"round": 1, "node": "root/a", "agent_run_id": "run1", "elapsed_seconds": 5.0})
     e2 = _events.append_leaf_completed_event(ev_idem, {"round": 1, "node": "root/a", "agent_run_id": "run1", "elapsed_seconds": 9.0})
@@ -2511,16 +2430,16 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
 
     ro_run = {
         "schema_version": 1,
-        "run_id": "ro-run", "project": "p", "manifest_digest": "b" * 64, "round": 1, "status": "completed",
+        "run_id": "ca11ab1eca11", "project": "p", "manifest_digest": "b" * 64, "round": 1, "status": "completed",
         "config": {"loop": {}}, "checkpoints": {"final_accept": {"mode": "auto"}}, "decision_history": [],
         "leaves": [{"path": "root/a", "short_path": "a", "role": "analyst", "readonly_safe": True}],
         "acceptance_report": {
-            "schema_version": 1, "run_id": "ro-run", "project": "p", "manifest_digest": "b" * 64,
+            "schema_version": 1, "run_id": "ca11ab1eca11", "project": "p", "manifest_digest": "b" * 64,
             "round": 1, "verdict": "accepted", "all_reviews_approved": False, "review_verdicts": [], "review_provenance": [],
         },
     }
-    ro_dir = tmp_path / "ro-run"
-    ro_dir.mkdir()
+    ro_dir = tmp_path / "autopilot" / "runs" / "ca11ab1eca11"
+    persistence.seed_run(ro_dir, ro_run, bindings={"run_id": ro_dir.name, "manifest_digest": ro_run["manifest_digest"]})
     src_obs, _, _ = _store.verify_completed_observer_decision(
         ro_dir, ro_run, leaves=ro_run["leaves"], verified_receipts=[],
     )
@@ -2530,7 +2449,7 @@ def test_git_pin_fifo_utf8_outcome_recovery_scheduler_and_backups(
             ro_dir, ro_run, leaves=ro_run["leaves"], verified_receipts=[],
         )
     with pytest.raises(ValueError, match="final acceptance"):
-        handoff._verify_run_acceptance(ro_dir, ro_run, "ro-run", verify_acceptance_command=False)
+        handoff._verify_run_acceptance(ro_dir, ro_run, "ca11ab1eca11", verify_acceptance_command=False)
 
     # 10. 220-byte destination filename publishes cleanly; 2-link pending journal recovers via jtmp!
     long_name = "a" * 215 + ".json"

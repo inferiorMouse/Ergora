@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any
 
@@ -12,9 +11,9 @@ import ergora.agents.runs as agent_runs
 import ergora.configuration.catalog as catalog
 import ergora.definitions.workflows as workflow_definitions
 from ergora.agents.backend_adapters.quota import PROVIDER_QUOTA_EXHAUSTED
-from ergora.autopilot import _events
+from ergora.autopilot import _events, _records
 from ergora.development.review import ledger
-from ergora.storage.assets import canonical_json_bytes, canonical_sha256, decode_record, read_raw
+from ergora.storage.assets import canonical_json_bytes, canonical_sha256
 
 QUOTA_DECISION_KIND = PROVIDER_QUOTA_EXHAUSTED
 QUOTA_PAUSE_EVENT = "run_quota_paused"
@@ -24,12 +23,11 @@ QUOTA_REOPEN_EVENTS = frozenset({QUOTA_RETRY_EVENT, FALLBACK_APPROVED_EVENT})
 
 
 def read_admitted_leaf_bindings(run_dir: Path, run: dict[str, Any]) -> dict[str, Any]:
-    pins = run_dir / "leaf-bindings.json"
+    record = _records.admission(run_dir)
     admission = run.get("admission")
     digest = admission.get("leaf_bindings_sha256") if isinstance(admission, dict) else None
-    if not digest or not pins.exists():
+    if not digest or record is None:
         raise ValueError("Autopilot leaf bindings missing from the original admission")
-    record = decode_record(read_raw(pins))
     if (
         not isinstance(record, dict)
         or canonical_sha256(record) != digest
@@ -164,7 +162,7 @@ def _validate_fallback_log_event(event: dict[str, Any], path: str) -> tuple[str,
     details = event.get("details")
     node = details.get("node") if isinstance(details, dict) else None
     if not isinstance(details, dict) or not isinstance(node, str) or not node.strip():
-        raise ValueError(f"Malformed {FALLBACK_APPROVED_EVENT} event in events.jsonl: missing node")
+        raise ValueError(f"Malformed {FALLBACK_APPROVED_EVENT} event in the event log: missing node")
     ev_round = details.get("round")
     decision_id = event.get("decision_id")
     slot = event.get("event_slot")
@@ -176,7 +174,7 @@ def _validate_fallback_log_event(event: dict[str, Any], path: str) -> tuple[str,
         or type(slot) is not int
         or slot < 0
     ):
-        raise ValueError(f"Malformed {FALLBACK_APPROVED_EVENT} event in events.jsonl for leaf {node or path}")
+        raise ValueError(f"Malformed {FALLBACK_APPROVED_EVENT} event in the event log for leaf {node or path}")
     return node, ev_round, decision_id
 
 
@@ -187,13 +185,10 @@ def _latest_fallback_event_decision_id(
     *,
     target_round: int | None,
 ) -> str | None:
-    events_path = _events._events_path(run_dir)
-    if not os.path.lexists(events_path):
-        return None
     run_id = run.get("run_id")
     effective_round = _resolve_effective_round(run, target_round)
     latest_id: str | None = None
-    for event in _events._iter_events(events_path):
+    for event in _events._iter_events(run_dir):
         if event.get("run_id") != run_id or event.get("event") != FALLBACK_APPROVED_EVENT:
             continue
         node, ev_round, decision_id = _validate_fallback_log_event(event, path)
@@ -205,16 +200,13 @@ def _latest_fallback_event_decision_id(
 
 
 def _verify_fallback_events_in_log(run_dir: Path, run: dict[str, Any], entry: dict[str, Any]) -> None:
-    events_path = _events._events_path(run_dir)
-    if not os.path.lexists(events_path):
-        raise ValueError("Autopilot event log is missing committed fallback decision events")
     run_id = run.get("run_id")
     decision_id = str(entry["decision_id"])
     path = str(entry["node"])
     entry_round = entry["round"]
     expected = _expected_decision_event_tuples(entry)
     observed: list[tuple[str, int, str, dict[str, Any]]] = []
-    for event in _events._iter_events(events_path):
+    for event in _events._iter_events(run_dir):
         if event.get("run_id") != run_id or event.get("decision_id") != decision_id:
             continue
         slot = event.get("event_slot")
@@ -222,17 +214,17 @@ def _verify_fallback_events_in_log(run_dir: Path, run: dict[str, Any], entry: di
         details = event.get("details")
         if type(slot) is not int or slot < 0 or not isinstance(name, str) or not isinstance(details, dict):
             raise ValueError(
-                f"Committed fallback decision {decision_id!r} has malformed event metadata in events.jsonl"
+                f"Committed fallback decision {decision_id!r} has malformed event metadata in the event log"
             )
         observed.append((decision_id, slot, name, details))
     if canonical_json_bytes(observed) != canonical_json_bytes(expected):
         raise ValueError(
-            f"Committed fallback decision {decision_id!r} is absent from or contradicts events.jsonl"
+            f"Committed fallback decision {decision_id!r} is absent from or contradicts the event log"
         )
     latest_log_id = _latest_fallback_event_decision_id(run_dir, run, path, target_round=entry_round)
     if latest_log_id != decision_id:
         raise ValueError(
-            f"Committed fallback decision {decision_id!r} for {path} was superseded by {latest_log_id!r} in events.jsonl"
+            f"Committed fallback decision {decision_id!r} for {path} was superseded by {latest_log_id!r} in the event log"
         )
 
 
@@ -329,14 +321,14 @@ def verified_leaf_fallback_decision(
             latest_log_id = _latest_fallback_event_decision_id(run_dir, run, path, target_round=effective_round)
             if latest_log_id is not None:
                 raise ValueError(
-                    f"events.jsonl records committed fallback decision {latest_log_id!r} for {path} "
+                    f"the event log records committed fallback decision {latest_log_id!r} for {path} "
                     "that is absent from Autopilot run state"
                 )
         return None
     normalized, entry = resolved
     if run_dir is None:
         raise ValueError(
-            f"Verifying committed fallback decision for {path} requires run_dir to cross-check events.jsonl"
+            f"Verifying committed fallback decision for {path} requires run_dir to cross-check the event log"
         )
     _verify_fallback_events_in_log(run_dir, run, entry)
     return normalized

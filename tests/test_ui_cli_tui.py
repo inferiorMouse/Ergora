@@ -626,7 +626,7 @@ def multi_leaf_autopilot_run():
         "workflow": {"preset": "evidence-report", "id": "review", "version": "1"},
         "round": 1,
         "status": "awaiting_acceptance",
-        "state_sha256": "f" * 64,
+        "fencing_epoch": 12,
         "leaves": [{"path": path} for path in paths],
         "initial_context": {
             "goal": "Compare training latency",
@@ -676,7 +676,7 @@ def test_autopilot_compact_stdout_bytes(
 
 def _assert_compact_run_handles(run, compact):
     assert compact.keys() == run.keys()
-    assert compact["state_sha256"] == run["state_sha256"]
+    assert compact["fencing_epoch"] == run["fencing_epoch"]
     context = compact["initial_context"]
     original = run["initial_context"]
     assert context["goal"] == original["goal"]
@@ -732,9 +732,10 @@ def test_autopilot_full_decision_id_and_human_mutation_output(multi_leaf_autopil
     assert "status=stopped" in capsys.readouterr().out
 
 
-def test_autopilot_status_leaves_missing_home_untouched(tmp_path, capsys):
+@pytest.mark.parametrize("args", [["status", "a" * 16], ["runs"], ["events", "a" * 16], ["handoff", "list", "a" * 16]])
+def test_autopilot_reads_leave_missing_home_untouched(tmp_path, capsys, args):
     home = tmp_path / "missing-home"
-    assert cli.main(["--home", str(home), "workflow", "autopilot", "status", "a" * 16]) == 2
+    assert cli.main(["--home", str(home), "workflow", "autopilot", *args]) == 2
     assert capsys.readouterr().err
     assert not home.exists()
 

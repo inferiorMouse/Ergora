@@ -4,10 +4,8 @@ import hashlib
 import math
 import re
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from functools import partial
 from pathlib import Path
 
 from ergora.improvement import memory, rsi_policy, shared_cases
@@ -83,7 +81,7 @@ def _eligible(evidence: dict) -> bool:
     )
     return (evidence.get("verified") is True and not evidence.get("already_distilled")
             and evidence.get("terminal_status") in ("completed", "failed")
-            and _digest(evidence.get("snapshot")) and _digest(evidence.get("state_sha256"))
+            and _digest(evidence.get("snapshot")) and type(evidence.get("fencing_epoch")) is int and evidence["fencing_epoch"] > 0
             and _text(evidence.get("run_id"), 128) and memory.valid_lesson_scope(evidence.get("repo_scope"))
             and evidence["repo_scope"]["project"] == evidence.get("project")
             and tokens_ok
@@ -130,14 +128,14 @@ def select_lesson_signal(evidence: dict) -> dict:
     return dict(_NO_LESSON)
 
 
-def _save(state, evidence, selected, guard):
+def _save(state, evidence, selected):
     signal = selected["signal"]
     card = {**{k: evidence[k] for k in ("run_id", "repo_scope", "evidence_sha256", "terminal_at")},
             "category": signal["category"], "statement": selected["statement"]}
     if card["category"] == "failure_signature":
         card["error_signature"] = signal["signature"]
     doc = memory.record_lesson_card(state, evidence["project"], card, signal["source"],
-                                    expires_at=_expiry(evidence).isoformat(), commit_guard=guard)
+                                    expires_at=_expiry(evidence).isoformat(), fencing_epoch=evidence["fencing_epoch"])
     return {"status": "recorded", "card": doc} if doc else dict(_NO_LESSON)
 
 
@@ -165,17 +163,14 @@ def _synthesis_marker(state, evidence, category):
     return path
 
 
-def _reserve_synthesis(path, original, budget, guard):
-    with (guard() if guard else nullcontext(True)) as current:
-        if not current:
-            return None
-        budget.remaining()
-        marker = {**original, "status": "reserved", "tokens": budget.tokens}
-        try:
-            write_atomic_bytes(path, canonical_json_bytes(marker), exclusive=True)
-        except FileExistsError:
-            return None
-        return budget.reserve(marker["tokens"])
+def _reserve_synthesis(path, original, budget):
+    budget.remaining()
+    marker = {**original, "status": "reserved", "tokens": budget.tokens}
+    try:
+        write_atomic_bytes(path, canonical_json_bytes(marker), exclusive=True)
+    except FileExistsError:
+        return None
+    return budget.reserve(marker["tokens"])
 
 
 @dataclass
@@ -197,16 +192,19 @@ class _Synthesis:
         write_atomic_bytes(path, canonical_json_bytes(row))
         return row
 
-    def run(self, state, evidence, selected, guard):
+    def run(self, state, evidence, selected):
         category = selected["signal"]["category"]
         if memory.lesson_recorded(state, evidence["project"], {**evidence, "category": category}):
             return None
-        original = {k: evidence[k] for k in ("snapshot", "state_sha256", "evidence_sha256", "projection_sha256")}
+        original = {k: evidence[k] for k in ("snapshot", "fencing_epoch", "evidence_sha256", "projection_sha256")}
         path = _synthesis_marker(state, evidence, category)
         try:
             row = decode_record(read_regular_bytes(path, max_bytes=32_768, reject_symlink_ancestors=True))
         except FileNotFoundError:
-            reservation = _reserve_synthesis(path, original, self.budget, guard)
+            with state.connect() as db:
+                if not memory.lesson_run_current(db, evidence["project"], evidence["run_id"], evidence["fencing_epoch"]):
+                    return None
+            reservation = _reserve_synthesis(path, original, self.budget)
             if reservation is None:
                 return None
             fsync_directory(path.parent.parent)
@@ -227,26 +225,24 @@ def _current(evidence, recheck, expected):
         return False
 
 
-def distill_lessons(state: State, evidence: dict, *, send: Callable[[dict], dict] | None = None,  # noqa: PLR0913, RUF100 - injected owner services
-                    budget: rsi_policy.ObserverBudget | None = None, recheck: Callable[[], dict] | None = None,
-                    commit_guard: Callable[[str], AbstractContextManager[bool]] | None = None) -> dict:
+def distill_lessons(state: State, evidence: dict, *, send: Callable[[dict], dict] | None = None,
+                    budget: rsi_policy.ObserverBudget | None = None, recheck: Callable[[], dict] | None = None) -> dict:
     """Reopen the observation outside the owner's short reservation and insert guard."""
     selected = select_lesson_signal(evidence)
     if selected["status"] != "eligible" or not _current(evidence, recheck, evidence["projection_sha256"]):
         return dict(_NO_LESSON)
-    guard = partial(commit_guard, evidence["state_sha256"]) if commit_guard else None
     if not selected["signal"].get("ambiguous"):
-        return _save(state, evidence, selected, guard)
+        return _save(state, evidence, selected)
     if send is None or budget is None:
         return dict(_NO_LESSON)
     try:
-        pending = _Synthesis(budget, send).run(state, evidence, selected, guard)
+        pending = _Synthesis(budget, send).run(state, evidence, selected)
     except ValueError:
         return dict(_NO_LESSON)
     if pending is None:
         return dict(_NO_LESSON)
     row, path = pending
-    saved = _save(state, evidence, selected, guard) if _current(evidence, recheck, row["projection_sha256"]) else dict(_NO_LESSON)
+    saved = _save(state, evidence, selected) if _current(evidence, recheck, row["projection_sha256"]) else dict(_NO_LESSON)
     # Keep only the metering/identity marker once SQLite owns the claim, including after a concurrent retry.
     write_atomic_bytes(path, canonical_json_bytes({**row, "selected_fact": None, "status": "settled"}))
     return saved

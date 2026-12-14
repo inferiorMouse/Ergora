@@ -19,30 +19,28 @@ Ergora 把权威性校验与崩溃恢复当作一等公民状态机不变量来�
   3. **可信实测采纳**：必须满足原候选身份、可信执行器/质量回执与显式验收权三方机检匹配。
 - **必审集合非空**：自动验收严格校验 `bool(required_reviews) and all(verdict == "approve")`。零审查叶或仅含 `advisory` 审查叶的工作流永远无法满足 `all_reviews_approved`——从根本上消灭 Python 的 `all([]) == True` 空集合陷阱与纯建议审查绕过。
 
-## 哈希链 Owner Receipts 与事务外盒（Transactional Outbox）
+## 运行状态与所有者回执
 
-可变的 `state.json` 适合前端看板展示，但在崩溃或篡改场景下绝不能充当唯一权威真源。Ergora 用**密码学提交链**配合**事务外盒**保护每一次关键状态跃迁：
+SQLite 保存运行状态、准入时冻结的绑定与超时策略、所有者回执和有序事件。每次修改运行记录都须匹配原 `fencing_epoch`。提交后才向调用方发送进度。文件系统保存冻结的输入与证据。
 
 ```mermaid
 sequenceDiagram
-  participant Op as 操作者 / 引擎
-  participant Lock as 短状态锁
-  participant Chain as Owner Receipts 哈希链
-  participant View as 物化 state.json 与 events.jsonl
-
-  Op->>Lock: 获取短锁并核验 Linux 时钟域
-  Op->>Chain: 写入预留步与投影 (seq N+1)
-  Op->>Chain: 原子发布 head.json -> 步摘要 SHA-256
-  Op->>View: 物化 state.json 并追加事件槽位
-  Op->>Lock: 释放锁
-  Note over Op,View: 若在 head.json 提交后崩溃，<br/>以同一 decision_id 重试会幂等修复视图<br/>并恰好补齐缺失事件一次。
+  participant C as 协调器
+  participant DB as SQLite WAL
+  participant A as 执行器
+  C->>DB: 提交原始尝试、输入标识与截止时间
+  C->>DB: 核对版本并提交派发授权和事件
+  DB-->>C: 提交成功
+  C->>A: 使用原始尝试启动
+  A-->>C: 返回结果与证据
+  C->>DB: 核对版本并记录结果
 ```
 
-### 哈希链回执如何保护每一次跃迁
+### 中断后如何恢复
 
-- **未提交预留恢复（`_owner_receipts.py`）**：派发任何叶前，协调器先落盘耐久预留步，并在 `PendingReservation` 中复用单次校验过的 `history_bytes`（消除锁内重复全史重放）。若在发布 `head.json` 前崩溃，恢复路径可从哈希链严格证明该预留从未发出并安全对账，绝不重复派发。
-- **事件日志撕裂行自愈（`_events.py`）**：若异常中止在 `events.jsonl` 末尾残留缺换行符的半行字节，下一次追加会在同一钉扎描述符上检测末字节并先补 `\n` 再写新行，确保前游标读回绝不丢失后续事件。
-- **事务外盒幂等补写（`decide_run`）**：当操作者提交批准或修订决定（`decision_id`）时，已哈希投影内的 `decision_history` 记录有界请求身份与事件描述符（不破坏外层步 Schema）。若在 owner head 提交后物化 `state.json` 或追加事件失败，以同一 `decision_id` 重试会自动修复视图并按 `(run_id, decision_id, event_slot)` 恰好补齐缺失事件一次；而参数冲突的重试会被立即拒绝。
+启用所有者回执时，准备完成且尚未授权的尝试可以在原时钟域内恢复。协调器检查原始输入、剩余时间和本地执行记录。授权后中断则先核对已记录尝试的结果与清理状态。手动验收必须覆盖全部选定叶节点的原始预留。
+
+操作决策按 `decision_id` 保存。重试相同请求时，按 `event_slot` 补齐缺失的事件。重复请求不会再次消费决策，参数冲突会被拒绝。
 
 ## 单源原件核验与结构化能力谓词
 
@@ -50,7 +48,7 @@ sequenceDiagram
 
 ### 1. 安全门禁绝不轻信展示缓存
 
-如果 `auto_accept` 直接读 `run["node_states"]` 的缓存裁决，而 `handoff` 从磁盘重验冻结原件，两道门禁就会分裂；更危险的是，如果允许仅凭持久化的 `state.json["used_custom_runner"]` 标志跳过磁盘核验，篡改一行 `state.json` 就能绕过审批门禁。
+自动验收与交接检查均须核验原始回执。运行记录中的缓存裁决和自定义执行器标志无法单独证明验收通过。
 
 Ergora 抽取了**唯一的无环底层原件核验器**，位于 `_checkpoints` 与 `handoff` 下游供两者共用：
 

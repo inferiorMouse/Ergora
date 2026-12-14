@@ -102,7 +102,7 @@ def test_existing_writer_never_creates_a_database(tmp_path):
 def test_new_state_has_complete_schema_without_lazy_ddl_or_backup(tmp_path):
     state = State(tmp_path / "new")
     with state.connect() as db:
-        assert storage.SCHEMA_VERSION == 1
+        assert storage.SCHEMA_VERSION == 2
         assert db.execute("PRAGMA user_version").fetchone()[0] == storage.SCHEMA_VERSION
         assert db.execute("PRAGMA application_id").fetchone()[0] == storage.APPLICATION_ID
         assert {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")} == CURRENT_TABLES
@@ -172,7 +172,7 @@ def test_failed_init_rolls_back_ddl_version_and_writer_guards(uninitialized_home
     root, document = uninitialized_home
     with closing(sqlite3.connect(root / 'ergora.sqlite3')) as db:
         original = list(db.iterdump())
-    migrate = storage._MIGRATIONS[-1]
+    migrate = storage._init_schema
 
     def interrupted(db):
         migrate(db)
@@ -180,7 +180,7 @@ def test_failed_init_rolls_back_ddl_version_and_writer_guards(uninitialized_home
         raise RuntimeError("injected migration interruption")
 
     with monkeypatch.context() as patch:
-        patch.setattr(storage, "_MIGRATIONS", (interrupted,))
+        patch.setattr(storage, "_init_schema", interrupted)
         with pytest.raises(RuntimeError, match="injected migration interruption"):
             State(root)
     with closing(sqlite3.connect(root / "ergora.sqlite3")) as db, db:
@@ -198,11 +198,11 @@ def test_abrupt_process_exit_during_init_recovers_the_old_transaction(uninitiali
     code = '''import os,sys
 from pathlib import Path
 from ergora.storage import state
-original=state._MIGRATIONS[-1]
+original=state._init_schema
 def crash(db):
  original(db)
  os._exit(19)
-state._MIGRATIONS=(crash,)
+state._init_schema=crash
 state.State(Path(sys.argv[1]))
 '''
     child = subprocess.run([sys.executable, "-c", code, str(root)], capture_output=True, text=True, timeout=20)
@@ -381,9 +381,9 @@ def test_tampered_consolidated_baseline_is_refused(tmp_path, tamper):
                 'CREATE TRIGGER "ergora_writer_v1_projects_insert" BEFORE INSERT ON "projects" '
                 "WHEN ergora_writer_schema_version() IS NOT 1 BEGIN SELECT RAISE(ABORT, 'old'); END"
             )
-    with pytest.raises(ValueError, match="Unsupported database schema 1"):
+    with pytest.raises(ValueError, match=f"Unsupported database schema {storage.SCHEMA_VERSION}"):
         State(state.root)
-    with pytest.raises(ValueError, match="Unsupported database schema 1"), state.connect():
+    with pytest.raises(ValueError, match=f"Unsupported database schema {storage.SCHEMA_VERSION}"), state.connect():
         pytest.fail("Tampered baseline must not open")
     assert state_backups.info(state.root)["supported"] is False
 
@@ -522,3 +522,59 @@ def test_nested_connect_and_state_init_preserve_begin_immediate_lock(tmp_path):
             text=True,
         )
         assert probe.returncode != 0 and "locked" in probe.stderr.lower()
+
+
+def test_wal_connections_and_explicit_transaction_boundaries(tmp_path):
+    state = State(tmp_path)
+    reader = State(state.root, read_only=True)
+    for selected in (state, reader, State(state.root, existing_only=True)):
+        with selected.connect() as db:
+            assert db.isolation_level is None and not db.in_transaction
+            assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+            assert db.execute("PRAGMA synchronous").fetchone()[0] == 2
+            assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+            strict = {row[1] for row in db.execute("PRAGMA table_list") if row[5]}
+            assert {"autopilot_runs", "autopilot_events", "external_operations", "artifact_blobs"} <= strict
+    with pytest.raises(RuntimeError, match="interrupt"), state.transaction() as writer:
+        assert writer.in_transaction
+        writer.execute("INSERT INTO projects VALUES ('pending','{}')")
+        with pytest.raises(ValueError, match="Unknown project"):
+            reader.project("pending")
+        with pytest.raises(sqlite3.OperationalError, match="locked"), state.transaction(timeout=0):
+            pytest.fail("A second writer entered a reserved transaction")
+        raise RuntimeError("interrupt")
+    with pytest.raises(ValueError, match="Unknown project"):
+        state.project("pending")
+    with state.transaction() as db:
+        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+            db.execute("INSERT INTO autopilot_events VALUES ('missing',1,'start','now','{}')")
+        with pytest.raises(sqlite3.IntegrityError, match="INTEGER"):
+            db.execute("INSERT INTO artifact_blobs VALUES ('a','wrong','text/plain',NULL,NULL,'now')")
+    pid, started, boot = storage.owner_epoch()
+    assert pid == os.getpid() and started > 0 and boot and (pid, started, boot) == storage.owner_epoch()
+
+
+@pytest.mark.parametrize("size", [0, 65_535, 65_536, 80_000])
+def test_blob_storage_and_corruption_detection(tmp_path, size):
+    from ergora.storage.blobs import get_blob, put_blob
+
+    state = State(tmp_path)
+    payload = os.urandom(size)
+    digest = hashlib.sha256(payload).hexdigest()
+    assert put_blob(state, payload) == put_blob(state, payload) == digest
+    assert get_blob(State(tmp_path, read_only=True), digest) == payload
+    with state.connect() as db:
+        row, = db.execute("SELECT * FROM artifact_blobs")
+    path = tmp_path / "blobs" / digest[:2] / digest
+    if size < 65_536:
+        assert row["inline_blob"] == payload and row["cas_relpath"] is None and not path.exists()
+        with state.transaction() as db:
+            db.execute("UPDATE artifact_blobs SET inline_blob=?", (b"corrupt",))
+    else:
+        assert row["inline_blob"] is None and row["cas_relpath"] == path.relative_to(tmp_path).as_posix()
+        assert path.read_bytes() == payload
+        path.write_bytes(bytes([payload[0] ^ 1]) + payload[1:])
+    with pytest.raises(ValueError, match="digest mismatch"):
+        get_blob(state, digest)
+    with pytest.raises(ValueError, match="digest mismatch"):
+        put_blob(state, payload)
