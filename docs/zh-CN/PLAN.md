@@ -6,6 +6,8 @@
 
 ## 当前交付
 
+审查分片、离线预检和工作区恢复已通过[源码集成检查](delivery/foundation-hardening.md#审查与工作区集成)。
+
 中断后，自动驾驶可封存写入节点留存的证据，并在只读节点暂时断流时重试一次。[恢复检查](delivery/graph-execution.md)已在本地通过。
 
 自动驾驶封存[提交变化和审查读取覆盖范围](delivery/graph-execution.md)，豁免硬性变更预算需要有记录的人工决定。

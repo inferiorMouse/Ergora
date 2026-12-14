@@ -4,6 +4,12 @@
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Review and workspace integration
+
+At `679ec8fc`, all 1,075 cases in 12 Linux source suites passed. The CLI split 36 changed files into three slices, and the preflight import retained the same candidate and packet digest. All 42 module ceilings match measured source sizes. Preset sync, both code maps, Ruff and changed-file Pyright passed.
+
+The initial run encountered temporary directory cleanup errors on shared storage. Separate roots isolated each process. Governance flagged eight complexity violations, and one intermediate Task MCP case reported a stream descriptor error. The final run passed both suites with unchanged thresholds. Live providers and hosted CI remain unverified.
+
 ## Offline review plans
 
 The planner counts each change once and reports oversized files and dependency cycles. Applying the emitted patches to the base index reproduced the candidate trees for SHA-1 and SHA-256 repositories. A separate run split 510 changed files and 5,336,199 patch bytes into 37 slices under the default byte ceiling. These checks cover local material and advisory analysis. Every proposed intermediate revision still needs its own verification.
