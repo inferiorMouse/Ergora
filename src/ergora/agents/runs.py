@@ -277,7 +277,7 @@ def _admit_input(state: State, project_id: str, source: Path, *, backend: str | 
     check_restricted_permissions(leaf["permissions"], mode if mode is not None else "text-only")
     if mode in (None, "task-mcp"):
         projections = workflow_definitions.preset_leaf_projections_for_root(
-            prepared["composition"]["root"], include_historical=True,
+            prepared["composition"]["root"], leaves=[leaf],
         )
         if projections and projections.get(leaf["path"]) == "blind_problem_brief":
             mode = "text-only"

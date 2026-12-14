@@ -86,7 +86,7 @@ flowchart LR
 | `ergora workflow run-input` | `id`, `kind`, `status`, `role`, `model`, `input_digest` | Single leaf invocation receipt (`id` feeds `ergora run graph leaf`) |
 | `ergora run graph leaf` | `run.status`, `input.available`, `prompt.input_compared`, `result.available`, `result.document.artifacts.response` | Complete offline audit record comparing original input, prompt, and structured response |
 
-For `root/map`, parsing `result.document.artifacts.response` as JSON returns `kind: "training-flow-map"`, `source_sha256`, `baseline_sha256`, and `map` (the source-anchored Markdown analysis).
+For `root/author`, decode `result.document.artifacts.response` as JSON and verify `markdown`, `html`, `sources` and `limitations` against the original inputs.
 
 ## Graph rounds, jobs and measurements
 

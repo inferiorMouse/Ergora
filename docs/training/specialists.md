@@ -4,26 +4,6 @@ English · [简体中文](../zh-CN/training/specialists.md) · [Documentation](.
 
 ## General performance diagnosis
 
-Install `training-optimization`. Run `ergora workflow presets` to check the exact root and its nineteen canonical directions under `coverage`.
+Use `training-optimization-loop` to plan, execute and review a bounded experiment. Start from the measured bottleneck. For memory pressure compare live allocations, reserved memory and peaks per rank. For low throughput separate input stalls, communication and compute. Check numerical parity and restart behavior before attributing gains.
 
-```bash
-ergora workflow install-preset training-optimization
-ergora workflow show ergora-training-specialist-proposal 1.0.14 --material
-```
-
-The runtime probe reads actual configuration and original reports to identify the effective execution path and evidence gaps. Supply a reproducible symptom, entry point, fixed workload, hardware and the original sampling window. Keep gaps `unknown` and request bounded measurements from the original runner.
-
-## Independent optimization-direction subtemplates
-
-Four domain groups run in parallel after `root/probe/inventory`. `root/design/synthesize` synthesizes their originals and `root/measurement/review` independently reviews proposal readiness or actual measurements.
-
-| Leaf | Canonical directions |
-|---|---|
-| `root/probe/inventory` | profiling, performance-diagnosis, memory-snapshot, sequence-packing |
-| `root/specialists/kernels-compile` | cuda-graphs, low-precision, kernel |
-| `root/specialists/moe-comm` | tp-dp-overlap, moe-dispatcher, moe-overlap |
-| `root/specialists/parallel-memory` | memory-tuning, activation-recompute, cpu-offloading, parallelism, fsdp-sharding, hierarchical-cp |
-| `root/specialists/pipeline-schedule` | recipe-model |
-| `root/measurement/review` | model-verification, cluster-resiliency |
-
-Select domain groups using the current profile, source map and correctness evidence. For example, set `specialist_groups: [moe-comm]` in [Autopilot](../operations/autopilot.md) to keep the MoE communication group alongside the runtime probe, synthesis and measurement review. Omit that field for the full seven leaves. Actual experiments require original runner authorization, budget, STOP ownership and paired evidence.
+Attach `--leaf-skill root/plan=ergora-training-flow-map` for source and state lifetime analysis. For read-only work use `evidence-report` with `--leaf-skill root/author=ergora-optimization-report`. [Migration](../delivery/retired-presets.md)

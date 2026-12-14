@@ -30,8 +30,8 @@ from ergora.autopilot.experiment_cards import validate_ceiling
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256, decode_record, read_raw
 
 JOB = "root/benchmark"
-DESIGN = "root/design/synthesize"
-REVIEW = "root/measurement/review"
+DESIGN = "root/plan"
+REVIEW = "root/review"
 _TRIAL_KEYS = {DESIGN: ["candidate"], REVIEW: ["candidate", "metrics"]}
 _TRIAL_KEYS_HEADING = b"Use these exact response keys when the Job parameters specify trial mode."
 
@@ -70,13 +70,27 @@ def _positive(value):
     return type(value) in (float, int) and 0 < value <= 2**53 - 1
 
 
+def validate_workflow(leaves: list[dict], grant: dict) -> None:
+    """Require an explicit Job and two independent read-only decisions."""
+    by_path = {leaf["path"]: leaf for leaf in leaves}
+    if set(by_path) != {JOB, DESIGN, REVIEW}:
+        raise ValueError("Benchmark requires a Job, planner and reviewer")
+    job, plan, review = by_path[JOB], by_path[DESIGN], by_path[REVIEW]
+    if (job.get("capability") != grant["capability"] or job["depends_on"]
+            or plan["role"] != "experiment-planner" or plan["depends_on"] != [JOB]
+            or review["role"] != "reviewer" or review.get("review_requirement") != "required"
+            or set(review["depends_on"]) != {JOB, DESIGN} or plan["ref"] == review["ref"]
+            or not plan["readonly_safe"] or not review["readonly_safe"]):
+        raise ValueError("Benchmark workflow differs from its Job grant or independent review contract")
+
+
 def validate_grant(rule):
     grant = rule["benchmark"]
     fields = {"capability", "request", "seed", "candidates", "baseline", "workload", "oracle", "unit", "constraints"}
     if (not isinstance(grant, dict) or not fields <= grant.keys() <= fields | {"diagnostic", "driver_sha256", "driver_arg", "baseline_relative_tolerance", "min_relative_improvement", "parity_oracle_sha256", "parity_verifier", "comparison_ref"}
             or len(canonical_json_bytes(grant)) > _LIMIT or rule["feedback_node"] != REVIEW
             or not _positive(rule["target"]) or not _name(rule["metric"]) or not _name(grant["unit"])):
-        raise ValueError("Invalid specialist benchmark grant or metric")
+        raise ValueError("Invalid benchmark grant or metric")
     tolerance = grant.get("baseline_relative_tolerance", 0)
     if type(tolerance) not in (int, float) or not 0 <= tolerance < 1:
         raise ValueError("Benchmark baseline relative tolerance must be in [0, 1)")

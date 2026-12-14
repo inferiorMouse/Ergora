@@ -35,7 +35,7 @@ In the [Getting Started guide](../getting-started.md), one command registers `de
 ergora project add demo-opt --repo "$WORK_DIR/demo-repo"
 ```
 
-Every later receipt binds `project = "demo-opt"` and its revision number (`revision = 1`). When `root/map` runs in `text-only` mode, Ergora executes inside a new empty working directory and leaves `$WORK_DIR/demo-repo` untouched.
+Every later receipt binds `project = "demo-opt"` and its revision number (`revision = 1`). When `root/author` runs in `text-only` mode, Ergora executes inside a new empty working directory and leaves `$WORK_DIR/demo-repo` untouched.
 
 ## Candidate branches and backup boundaries
 

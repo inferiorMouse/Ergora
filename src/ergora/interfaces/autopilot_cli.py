@@ -174,19 +174,6 @@ def _format_admission_diagnostic_lines(raw_diags: Any, *, sub: str, max_diagnost
     return lines
 
 
-def _coverage_count_part(status: str, raw_coverage: dict[str, Any]) -> str | None:
-    if status == "review-leaves":
-        declared = raw_coverage.get("declared_leaves")
-        return f"review_leaves={len(declared)}" if isinstance(declared, list) and declared else None
-    active = raw_coverage.get("active_specialist_leaves")
-    if not _is_valid_byte_size(active):
-        return None
-    total = raw_coverage.get("total_available_specialists")
-    if isinstance(total, int) and not isinstance(total, bool) and total > 0:
-        return f"active_specialists={active}/{total}"
-    return f"active_specialists={active}"
-
-
 def _format_admission_coverage_lines(raw_coverage: Any, *, sub: str) -> list[str]:
     if not isinstance(raw_coverage, dict):
         return []
@@ -194,16 +181,9 @@ def _format_admission_coverage_lines(raw_coverage: Any, *, sub: str) -> list[str
     if not status:
         return []
     parts = [f"status={status}"]
-    if count_part := _coverage_count_part(status, raw_coverage):
-        parts.append(count_part)
-    for field, label in (("selected_groups", "selected"), ("skipped_groups", "skipped")):
-        items = raw_coverage.get(field)
-        if isinstance(items, list):
-            clean = [text for item in items if (text := _clean_inline(item))]
-            if clean:
-                parts.append(f"{label}={', '.join(clean)}")
-    if recommended := _clean_inline(raw_coverage.get("recommended_preset")):
-        parts.append(f"recommended_preset={recommended}")
+    declared = raw_coverage.get("declared_leaves")
+    if status == "review-leaves" and isinstance(declared, list) and declared:
+        parts.append(f"review_leaves={len(declared)}")
     return [f"{sub}Coverage    : {' | '.join(parts)}"]
 
 
@@ -960,8 +940,7 @@ def register_autopilot_parser(commands: Any) -> None:
 
     init_cmd = ops.add_parser("init", help="Write a starter Autopilot YAML config")
     init_cmd.add_argument("--workflow", default="training-optimization-loop",
-                          help="Default %(default)s needs --workspace-dir at start. "
-                               "Choose training-optimization for read-only specialists")
+                          help="Default %(default)s needs --workspace-dir at start.")
     init_cmd.add_argument("--out", type=Path, help="Create a new file instead of writing to stdout")
 
     decide_cmd = ops.add_parser(

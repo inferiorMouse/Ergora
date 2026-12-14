@@ -2,20 +2,19 @@
 
 English · [简体中文](../zh-CN/review/evidence-reports.md) · [Documentation](../README.md)
 
-The `evidence-report` preset provides the read-only author `ergora-evidence-report-author@1.0.6`, workflow root `ergora-evidence-report@1.0.7`, and standalone leaf `root/author`. It organizes complete engineering, research or experiment material supplied by the operator into concise Markdown and, on explicit request, static self-contained HTML, with sources, actual coverage and unverified scope. Unlike the programmatic [`review report`](materials.md), which reads original reviewer runs without an LLM call, this leaf is an explicit report-author invocation. It does not issue formal approval.
+The `evidence-report` preset provides the read-only author `ergora-evidence-report-author@1.0.7`, workflow root `ergora-evidence-report@1.0.8`, and standalone leaf `root/author`. It organizes complete engineering, research or experiment material supplied by the operator into concise Markdown and, on explicit request, static self-contained HTML, with sources, actual coverage and unverified scope. Unlike the programmatic [`review report`](materials.md), which reads original reviewer runs without an LLM call, this leaf is an explicit report-author invocation. It does not issue formal approval.
 
 ## Optimization reports
 
-Select `optimization-report` for workflow root `ergora-optimization-report@1.0.6` and author `ergora-optimization-report-author@1.0.5`, with the same `root/author`, read-only ceiling and four-field response. It retains the complete general evidence-report Skill and adds a dedicated [optimization-report Skill](../../src/ergora/data/presets/agents/ergora-optimization-report-author/skills/ergora-optimization-report/SKILL.md) and [placeholder layout](../../src/ergora/data/presets/agents/ergora-optimization-report-author/skills/ergora-optimization-report/assets/optimization-report-template.md). The entire layout is a context resource included in the frozen prompt.
+Attach the [optimization report Skill](../../src/ergora/data/presets/skills/ergora-optimization-report/SKILL.md) to the evidence author. It includes a [layout](../../src/ergora/data/presets/skills/ergora-optimization-report/assets/optimization-report-template.md).
 
-Supply the complete original task, algorithm/computation/data-flow analysis (for example, the original `training-flow-map` result), redundancy evidence, baseline and every retained trial's full configuration, actual output locations, raw measurements and quality checks. The report proceeds from scope/objective to source flow and redundancy hypotheses, then comparable baseline/candidate tables, diagnosis, decisions and remaining bottlenecks. It preserves complete combined settings, negative results, missing evidence and measured/estimated/unverified distinctions. Different phases, hardware or useful work use separate tables; MFU is optional. This author does not run the flow-map predecessor or measure performance.
+Supply the complete original task, algorithm/computation/data-flow analysis (for example, the original `ergora-training-flow-map` result), redundancy evidence, baseline and every retained trial's full configuration, actual output locations, raw measurements and quality checks. The report proceeds from scope/objective to source flow and redundancy hypotheses, then comparable baseline/candidate tables, diagnosis, decisions and remaining bottlenecks. It preserves complete combined settings, negative results, missing evidence and measured/estimated/unverified distinctions. Different phases, hardware or useful work use separate tables; MFU is optional. This author does not run the flow-map predecessor or measure performance.
 
 ```bash
-ergora workflow install-preset optimization-report
-ergora workflow show ergora-optimization-report 1.0.6 --material
+ergora workflow autopilot start report.yaml --leaf-skill root/author=ergora-optimization-report
 ```
 
-Then use the grant and explicit invocation flow below, replacing the `prepare-manifest` workflow/version with `ergora-optimization-report 1.0.6` and choosing fresh manifest/input/output directories. Original evidence, static HTML checks and explicit result export retain the same obligations. The report does not validate the workload or establish performance acceptance.
+Use `workflow: evidence-report` in `report.yaml`. The standalone commands below cover the base author.
 
 ## Prepare original material
 
@@ -42,7 +41,7 @@ Reuse the [complete manifest and single-leaf input](../definitions/workflows/lea
 
 ```bash
 ergora workflow install-preset evidence-report
-ergora workflow show ergora-evidence-report 1.0.7 --material
+ergora workflow show ergora-evidence-report 1.0.8 --material
 ```
 
 Save `report-grant.json` with the new root's exact read-only ceiling:
@@ -56,7 +55,7 @@ Save `report-grant.json` with the new root's exact read-only ceiling:
 ```
 
 ```bash
-ergora workflow prepare-manifest ergora-evidence-report 1.0.7 \
+ergora workflow prepare-manifest ergora-evidence-report 1.0.8 \
   --grant ./report-grant.json --directory ./report-manifest
 ergora workflow prepare-from-manifest ./report-manifest root/author \
   --task ./report-task.md --directory ./report-input --max-prompt-bytes 190000

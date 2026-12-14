@@ -62,8 +62,8 @@ def test_recoverable_graph_save_retries_the_run_directory_sync_once(tmp_path, mo
 
 
 @pytest.mark.parametrize("preset,instance,effort", [
-    ("training-optimization", "root/probe/inventory", "low"),
-    ("training-optimization", "root/specialists/kernels-compile", "high"),
+    ("evidence-report", "root/author", "low"),
+    ("training-optimization-loop", "root/plan", "high"),
     ("engineering-review", "root/architecture", "medium"),
     ("engineering-review", "root/correctness", "medium"),
 ])
@@ -3852,25 +3852,30 @@ def test_unsuccessful_calls_are_visible_in_cli_and_durable_record(prepared, monk
 
 
 def _flow_map_proposal(state, directory):
-    flow = workflows.install_preset(state, 'training-flow-map')['root']
-    installed = workflows.install_preset(state, 'training-optimization')
-    references = {item['id']: item for item in installed['workflows']}
+    from fixtures.autopilot_support import analysis_agent
+    from fixtures.workflow_support import leaf
 
-    def selected_node(identity, node_id):
-        selected = references[identity]
-        stored = workflows.get(state, selected['id'], selected['version'])['definition']
-        return next(node for node in stored['nodes'] if node['id'] == node_id)
-
-    design = {**selected_node('ergora-specialist-design', 'synthesize'), 'id': 'design'}
-    profile = {**selected_node('ergora-specialist-probe', 'inventory'), 'id': 'profile', 'required_flow_map': 'flow'}
+    installed = workflows.install_preset(state, 'training-optimization-loop')
+    planner, _, reviewer = installed['agents']
+    analyst = analysis_agent(state, directory, 'performance-analyst')
+    profile = {**leaf('profile', analyst), 'role': 'performance-analyst', 'required_flow_map': 'flow'}
+    flow_doc = workflow_definition('source-map', [
+        {**leaf('map', analyst), 'role': 'performance-analyst'},
+        {'id': 'gather', 'join': 'all', 'depends_on': ['map']},
+    ])
+    flow = ref(workflows.import_bundle(state, write_bundle(
+        directory / 'map', flow_doc, 'Map the exact supplied training source before proposing changes.',
+    )), 'workflow')
+    design = {**leaf('design', planner), 'role': 'experiment-planner'}
     analysis = workflow_definition('flow-map-analysis', [
         design, profile, {'id': 'gather', 'join': 'all', 'depends_on': ['design', 'profile']},
     ])
     analysis['inputs'].append('flow')
-    analyzed = workflows.import_bundle(state, write_bundle(directory / analysis['id'], analysis))
+    analyzed = workflows.import_bundle(state, write_bundle(directory / analysis['id'], analysis, 'Analyze. ' * 500))
 
-    assess = {**selected_node('ergora-specialist-fanout', 'kernels-compile'), 'id': 'assess',
-              'inputs': {'task': {'input': 'task'}}}
+    assess = {**leaf('assess', analysis_agent(state, directory, 'kernel-tuner')), 'role': 'kernel-tuner'}
+    review_doc = workflow_definition('measurement', [leaf('review', reviewer)])
+    measurement = ref(workflows.import_bundle(state, write_bundle(directory / 'review', review_doc)), 'workflow')
     kernel = workflow_definition('flow-map-kernel', [
         assess, {'id': 'gather', 'join': 'all', 'depends_on': ['assess']},
     ])
@@ -3882,7 +3887,7 @@ def _flow_map_proposal(state, directory):
          'inputs': {'task': {'input': 'task'}, 'flow': result['flow']}},
         {**child('kernel', ref(assessed, 'workflow')), 'depends_on': ['analysis'],
          'inputs': {'task': {'fields': {'task': {'input': 'task'}, 'analysis': result['analysis']}}}},
-        {**child('measurement', references['ergora-specialist-measurement-review']), 'depends_on': list(result),
+        {**child('measurement', measurement), 'depends_on': list(result),
          'inputs': {'task': {'fields': {'task': {'input': 'task'}, **result}}}},
         {'id': 'gather', 'join': 'all', 'depends_on': [*result, 'measurement']},
     ])
@@ -4295,7 +4300,7 @@ else:
         actual_artifacts = {} if case == 'omitted' else {'response': None}
         assert producer['result']['document']['artifacts'] == actual_artifacts
         # The separately selected FlowMap root keeps its ordinary Agent result schema.
-        independent = workflows.install_preset(state, 'training-flow-map')['root']
+        independent = definition['nodes'][0]['ref']
         separate = tmp_path/'standalone-map-manifest'
         pinned = workflows.prepare_manifest(state.root, independent['id'], independent['version'], grant, separate)
         failed = graphs.run_graph(state, 'demo', separate, pinned['digest'], {'task':task},

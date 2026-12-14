@@ -683,7 +683,7 @@ def test_composition_input_project_bindings_and_provider_switch_audit(tmp_path, 
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity headless invocation requires Linux")
-@pytest.mark.parametrize("preset", ["engineering-review", "training-optimization"])
+@pytest.mark.parametrize("preset", ["engineering-review"])
 def test_standalone_graph_supports_leaf_overrides(tmp_path, monkeypatch, preset):
     state, _ = _init_project(tmp_path)
     installed = workflows.install_preset(state, preset)
@@ -759,12 +759,6 @@ def test_standalone_graph_supports_leaf_overrides(tmp_path, monkeypatch, preset)
     assert programs == {"agy", "claude"}
     inspected = graphs.inspect_graph(state, "demo", tmp_path / "graph-run", manifest["digest"])
     assert inspected["graph_receipt"]["status"] == "succeeded"
-    if preset == "training-optimization":
-        assert claude_leaf == "root/probe/inventory"
-        assert any(
-            item["instance"] == "root/measurement/review" and item["status"] == "succeeded"
-            for item in receipt["leaves"]
-        )
 
     # TA-B3: invalid override container & unknown tool raise ValueError cleanly (never KeyError)
     with pytest.raises(ValueError, match="JSON object"):
@@ -1423,7 +1417,7 @@ def test_single_source_antigravity_fixed_tier_validation_for_bindings_and_autopi
     # 3. Autopilot profile normalization rejects unknown routing_profile and explicit direct fixed-tier conflicts
     with pytest.raises(ValueError, match="routing_profile"):
         autopilot_profiles.normalize_config(
-            {"project": "demo", "workflow": "training-flow-map", "routing": {"routing_profile": "all-gemini"}}
+            {"project": "demo", "workflow": "evidence-report", "routing": {"routing_profile": "all-gemini"}}
         )
     for bad_routing, expected_match in (
         (
@@ -1474,7 +1468,7 @@ def test_single_source_antigravity_fixed_tier_validation_for_bindings_and_autopi
     ):
         with pytest.raises(ValueError, match=expected_match):
             autopilot_profiles.normalize_config(
-                {"project": "demo", "workflow": "training-flow-map", "routing": bad_routing}
+                {"project": "demo", "workflow": "evidence-report", "routing": bad_routing}
             )
 
     # 4. save_profile rejects explicit direct fixed-tier conflicts before writing anything to disk
@@ -1494,7 +1488,7 @@ def test_single_source_antigravity_fixed_tier_validation_for_bindings_and_autopi
                 "broken-gemini",
                 {
                     "project": "demo",
-                    "workflow": "training-flow-map",
+                    "workflow": "evidence-report",
                     "routing": bad_profile_routing,
                 },
             )
@@ -1525,7 +1519,7 @@ def test_single_source_antigravity_fixed_tier_validation_for_bindings_and_autopi
     reviewless_cfg = autopilot_profiles.normalize_config(
         {
             "project": "demo",
-            "workflow": "training-flow-map",
+            "workflow": "evidence-report",
             "routing": {
                 "backend": "antigravity-cli",
                 "model": "gemini-4-neon-high",
@@ -1533,7 +1527,7 @@ def test_single_source_antigravity_fixed_tier_validation_for_bindings_and_autopi
             },
         }
     )
-    assert reviewless_cfg["workflow"] == "training-flow-map"
+    assert reviewless_cfg["workflow"] == "evidence-report"
     assert reviewless_cfg["routing"]["model"] == "gemini-4-neon-high"
     assert reviewless_cfg["routing"]["effort"] == "high"
     assert reviewless_cfg["routing"]["review_effort"] == "high"
@@ -1570,7 +1564,7 @@ def test_single_source_antigravity_fixed_tier_validation_for_bindings_and_autopi
         {"use_project_bindings": True, "effort": "low"},
     ):
         normalized = autopilot_profiles.normalize_config(
-            {"project": "demo", "workflow": "training-flow-map", "routing": valid_routing}
+            {"project": "demo", "workflow": "evidence-report", "routing": valid_routing}
         )
         assert normalized["project"] == "demo"
         assert autopilot_profiles.normalize_config(normalized) == normalized
@@ -1594,7 +1588,7 @@ def test_single_source_antigravity_fixed_tier_validation_for_bindings_and_autopi
     autopilot_profiles.normalize_config(
         {
             "project": "demo",
-            "workflow": "training-flow-map",
+            "workflow": "evidence-report",
             "routing": {"backend": "antigravity-cli", "model": "gemini-4-carbon-high", "effort": "high", "review_effort": "high"},
         }
     )

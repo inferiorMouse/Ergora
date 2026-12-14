@@ -16,7 +16,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from ergora.definitions import bundles, skills, workflows
-from ergora.identity import canonical_sha256, sha256_bytes
+from ergora.identity import sha256_bytes
 from ergora.storage.assets import digest_tree, is_link, write_atomic_bytes
 
 REPO = Path(__file__).resolve().parents[2]
@@ -30,9 +30,8 @@ SKILL_LIMITS = {
     'ergora-dev-implementer': 3200,
     'ergora-dev-reviewer': 4500,
     'ergora-template-forge': 4500,
-    'ergora-evidence-report': 4127,
-    'ergora-optimization-report': 5114,
-    'ergora-training-flow-map': 5370,
+    'ergora-optimization-report': 3000,
+    'ergora-training-flow-map': 3000,
     'ergora-measurement-reviewer': 6249,
     'ergora-optimization-executor': 4102,
     'ergora-pretraining-reviewer': 6044,
@@ -68,7 +67,8 @@ def skill_paragraphs(path: Path, root: Path, baseline: Path) -> set[str]:
     default = 2500 if path.parent.parent == root / 'skills' else 4000
     limit = SKILL_LIMITS.get(name, default)
     previous = baseline / path.relative_to(root)
-    if previous.is_file() and limit > default and name not in {'ergora-dev-reviewer', 'ergora-template-forge'}:
+    if previous.is_file() and name in {'ergora-pretraining-reviewer', 'ergora-posttraining-reviewer',
+                                        'ergora-measurement-reviewer', 'ergora-optimization-executor'}:
         limit = min(limit, max(default, previous.stat().st_size))
     if len(raw) > limit:
         raise ValueError(f'{name}: {len(raw)} bytes exceeds {limit}')
@@ -202,90 +202,16 @@ def order_selectors(root: Path, name: str, entry: dict, refs: dict[Key, dict]) -
         entry['workflows'].sort(key=lambda selector: rank['workflow', selector])
 
 
-def sync_coverage_leaves(coverage: dict, refs: dict[Key, dict]) -> None:
-    leaves = [*coverage['required_leaves'], *coverage['optional_domain_groups'].values(),
-              *(coverage[name] for name in ('probe_leaf', 'design_leaf', 'review_leaf') if coverage[name])]
-    for leaf in leaves:
-        leaf['agent_version'] = refs['agent', leaf['agent_id']]['version']
-
-
-def preserve_coverage(entry: dict, old: dict, root: dict, old_root: dict) -> None:
-    released_history = old.get('historical_coverage', {})
-    history = entry.get('historical_coverage', {})
-    if (any(binding not in history.get('bindings', []) for binding in released_history.get('bindings', []))
-            or any(history.get('bodies', {}).get(k) != v for k, v in released_history.get('bodies', {}).items())):
-        raise ValueError('Released historical coverage bindings and bodies must be preserved')
-    if 'coverage' not in old:
-        return
-    original = old['coverage']
-    if old_root == root:
-        if entry.get('coverage') != original:
-            raise ValueError('Changing coverage for a released root requires a new workflow version')
-        return
-    digest = canonical_sha256(original)
-    history = entry.setdefault('historical_coverage', {'bindings': [], 'bodies': {}})
-    binding = {'root': old_root, 'coverage_sha256': digest}
-    if binding not in history['bindings']:
-        history['bindings'].append(binding)
-    history['bodies'].setdefault(digest, original)
-
-
-def preserve_leaf_projections(entry: dict, old: dict, root: dict, old_root: dict) -> None:
-    released_history = old.get('historical_leaf_projections', {})
-    history = entry.get('historical_leaf_projections', {})
-    if (any(binding not in history.get('bindings', []) for binding in released_history.get('bindings', []))
-            or any(history.get('bodies', {}).get(k) != v for k, v in released_history.get('bodies', {}).items())):
-        raise ValueError('Released historical leaf_projections bindings and bodies must be preserved')
-    if 'leaf_projections' not in old:
-        return
-    original = dict(sorted(old['leaf_projections'].items()))
-    if old_root == root:
-        current = entry.get('leaf_projections')
-        if not isinstance(current, dict) or dict(sorted(current.items())) != original:
-            raise ValueError('Changing leaf_projections for a released root requires a new workflow version')
-        return
-    digest = canonical_sha256(original)
-    history = entry.setdefault('historical_leaf_projections', {'bindings': [], 'bodies': {}})
-    binding = {'root': old_root, 'leaf_projections_sha256': digest}
-    if binding not in history['bindings']:
-        history['bindings'].append(binding)
-    history['bodies'].setdefault(digest, original)
-
-
 def sync_catalog(root: Path, refs: dict[Key, dict], baseline: Path, released: dict[Key, dict]) -> None:
     document = catalog_at(root)
-    originals = catalog_at(baseline)['presets']
-    by_root = {entry['root']: entry for entry in document['presets'].values()}
-    old_by_root = {entry['root']: (old_name, entry) for old_name, entry in originals.items()}
-    for name in originals.keys() - document['presets'].keys():
-        old = originals[name]
-        if {'coverage', 'historical_coverage'} & old.keys() and old['root'] not in by_root:
-            raise ValueError(f'Preset {name} is required for released coverage lookup')
-        if {'leaf_projections', 'historical_leaf_projections'} & old.keys() and old['root'] not in by_root:
-            raise ValueError(f'Preset {name} is required for released leaf_projections lookup')
+    originals = {item['root']: item for item in catalog_at(baseline)['presets'].values()}
     for name, entry in document['presets'].items():
-        if name in originals:
-            old_name, old = name, originals[name]
-        else:
-            old_name, old = old_by_root.get(entry['root'], (name, {}))
-        digest = closure(entry, refs)
         order_selectors(root, name, entry, refs)
-        if 'bundle_sha256' in entry or 'bundle_sha256' in old or not old or digest != closure(old, released):
-            entry['bundle_sha256'] = digest
-        if 'coverage' in entry:
-            sync_coverage_leaves(entry['coverage'], refs)
-        if {'coverage', 'historical_coverage'} & old.keys():
-            preserve_coverage(entry, old, refs['workflow', entry['root']], released['workflow', old['root']])
-        if {'leaf_projections', 'historical_leaf_projections'} & old.keys():
-            preserve_leaf_projections(entry, old, refs['workflow', entry['root']], released['workflow', old['root']])
-        if {'coverage', 'historical_coverage', 'leaf_projections', 'historical_leaf_projections'} & old.keys():
-            aliases = list(dict.fromkeys([
-                *old.get('historical_preset_ids', ()),
-                *entry.get('historical_preset_ids', ()),
-                *([old_name] if old_name != name else ()),
-            ]))
-            if aliases:
-                entry['historical_preset_ids'] = aliases
+        entry['bundle_sha256'] = closure(entry, refs)
+        key = 'workflow', entry['root']
+        old = originals.get(entry['root'])
+        if old and refs[key] == released[key] and entry.get('leaf_projections') != old.get('leaf_projections'):
+            raise ValueError('Changing leaf_projections for a released root requires a new workflow version')
     workflows.inspect_preset_catalog(root, document['presets'])
     save_json(root / 'presets.json', document)
 

@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 from fixtures.workflow_support import child, definition, grant, write_bundle
 
-from ergora.definitions import packages, workflows
+from ergora.definitions import agents, packages, workflows
 from ergora.definitions.bundles import DefinitionLibrary
 from ergora.interfaces.cli import main
 from ergora.storage import assets
@@ -26,7 +26,6 @@ from ergora.storage.state import State
 def reports(tmp_path):
     state = State(tmp_path / "reports")
     first = workflows.install_preset(state, "evidence-report")["root"]
-    second = workflows.install_preset(state, "optimization-report")["root"]
     alias = tmp_path / "alias"
     workflows.export(state, first["id"], first["version"], alias)
     path = alias / "workflow.json"
@@ -35,6 +34,17 @@ def reports(tmp_path):
     path.write_bytes(canonical_json_bytes(doc))
     imported = workflows.import_bundle(state, alias)
     other = {"kind": "workflow", "id": doc["id"], "version": doc["version"], "digest": imported["digest"]}
+    author = doc["nodes"][0]["ref"]
+    agent_dir = tmp_path / "second-author"
+    agents.export(state, author["id"], author["version"], agent_dir)
+    agent_json = agent_dir / "agent.json"
+    agent = json.loads(agent_json.read_bytes())
+    agent["id"] = "second-author"
+    agent_json.write_bytes(canonical_json_bytes(agent))
+    author.update(id=agent["id"], digest=agents.import_bundle(state, agent_dir)["digest"])
+    doc["id"] = "other-report"
+    path.write_bytes(canonical_json_bytes(doc))
+    second = {**other, "id": doc["id"], "digest": workflows.import_bundle(state, alias)["digest"]}
     nodes = [child("evidence", first), child("other-evidence", other), child("optimization", second)]
     root = definition("paired-reports", [
         *nodes, {"id": "gather", "join": "all", "depends_on": [node["id"] for node in nodes]},
@@ -84,7 +94,7 @@ def test_offline_report_closure_installs_exact_shared_dependencies(tmp_path, rep
     agent_records = {
         item["ref"]["id"]: item for item in expected["packages"] if item["ref"]["kind"] == "agent"
     }
-    assert agent_records.keys() == {"ergora-evidence-report-author", "ergora-optimization-report-author"}
+    assert agent_records.keys() == {"ergora-evidence-report-author", "second-author"}
     assert len(expected["packages"]) == 6
     for item in agent_records.values():
         shared, = (skill for skill in item["skills"] if skill["name"] == "ergora-evidence-report")
@@ -94,9 +104,6 @@ def test_offline_report_closure_installs_exact_shared_dependencies(tmp_path, rep
             / "skills" / shared["name"]
         )
         assert inventory_tree(frozen_skill) == inventory_tree(shared_tree)
-    assert any(skill["name"] == "ergora-optimization-report" for skill in agent_records[
-        "ergora-optimization-report-author"
-    ]["skills"])
     authors = [item for item in manifest_doc["composition"]["instances"] if item["kind"] == "agent"]
     assert len(authors) == 3
     for author in authors:

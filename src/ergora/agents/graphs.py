@@ -199,7 +199,7 @@ def _fixed_follow_up_binding(composition, selector, selection, max_prompt_bytes,
     _verify_sources(child, inputs)
     _fixed_review_context(child, inputs, selection.manifest_digest)
     if preflight:
-        _preflight_leaves(GraphLeafInputs(child, max_prompt_bytes, workflows.RENDER_POLICY_V2), inputs, None)
+        _preflight_leaves(GraphLeafInputs(child, max_prompt_bytes, workflows.RENDER_POLICY_V3), inputs, None)
     if 'wait_seconds' in inputs['check']:
         raise ValueError('Fixed review follow-up requires a completed original check')
     root = child['instances'][0]
@@ -243,7 +243,7 @@ class GraphLeafInputs:
         self.composition = composition
         self.limit = limit
         count = sum(node['kind'] == 'agent' for node in composition['instances'])
-        self.scoped = workflows.uses_scoped_rendering(policy, latest=workflows.RENDER_POLICY_V3) and count > 1
+        self.scoped = workflows.uses_scoped_rendering(policy) and count > 1
         self.prefix = policy == workflows.RENDER_POLICY_V3
 
     @classmethod

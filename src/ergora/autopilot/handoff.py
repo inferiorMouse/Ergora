@@ -20,12 +20,12 @@ from ergora.autopilot import (
     _projections,
     _provenance,
     _receipts,
+    _rounds,
     _scheduler,
     _store,
     _workspace,
     engine,
     profiles,
-    specialist_selection,
 )
 from ergora.autopilot._types import MAX_EVIDENCE_FILE_BYTES, MAX_EVIDENCE_FILES, AutopilotNotFoundError
 from ergora.development.review import findings
@@ -65,18 +65,6 @@ MAX_SUMMARY_CHARS = 8_192
 _RUN_ID_RE = re.compile(r"^[a-f0-9]{12,64}$")
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
-_UPSTREAM_PRODUCER_LINE_RE = re.compile(
-    r"^- (?P<path>root(?:/[a-z0-9]+(?:-[a-z0-9]+)*)+) "
-    r"\[(?:run=[A-Za-z0-9][A-Za-z0-9_-]{0,63} input_sha256=[a-f0-9]{64} result_sha256=[a-f0-9]{64}"
-    r"(?: verdict=[a-z_-]+)?|custom runner attempt=[^\]]+)\]$"
-)
-_FACTUAL_UPSTREAM_PRODUCER_LINE_RE = re.compile(
-    r"^- (?P<path>root(?:/[a-z0-9]+(?:-[a-z0-9]+)*)+) "
-    r"\[(?:run=[A-Za-z0-9][A-Za-z0-9_-]{0,63} input_sha256=[a-f0-9]{64} result_sha256=[a-f0-9]{64}"
-    r"|attempt=[^\]]+) narrative_stripped=true\]$"
-)
-_UPSTREAM_SUMMARY_PREFIXES = ("  Verified Summary: ", "  Unverified Custom Runner Summary: ")
-
 _EXPECTED_EXTRA_KEYS = frozenset(
     {
         "source_run_id",
@@ -379,7 +367,6 @@ class _LeafVerificationContext:
     state: State
     run: dict[str, Any]
     evidence_trust: dict[str, Any] | None
-    skipped_paths: frozenset[str]
     owner_backed: bool = False
 
 
@@ -590,12 +577,15 @@ def _extract_verified_manifest_root(checked: dict[str, Any], run: dict[str, Any]
         or run_wf.get("version") != manifest_root["version"]
     ):
         raise ValueError(f"Autopilot run {run['run_id']} workflow metadata differs from frozen manifest root")
+    coverage = _rounds.admission_coverage(run)
+    if coverage.get("root_digest", manifest_root["digest"]) != manifest_root["digest"]:
+        raise ValueError("Autopilot admission coverage contradicts frozen manifest root")
     return dict(manifest_root)
 
 
 def _verify_manifest_on_disk(
     run_dir: Path, run: dict[str, Any],
-) -> tuple[dict[str, dict[str, Any]], dict[str, Any], set[str] | None]:
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     manifest_dir = profiles.ensure_safe_dir(run_dir / "manifest", create=False, label="Autopilot manifest")
     _reject_symlink_chain(manifest_dir, "Autopilot manifest", include_self=True)
     if not manifest_dir.exists():
@@ -604,27 +594,12 @@ def _verify_manifest_on_disk(
     manifest_root = _extract_verified_manifest_root(checked, run)
     if checked.get("owner_run_id") != (run["run_id"] if "owner_clock" in run else None):
         raise ValueError(f"Autopilot run {run['run_id']} differs from its original owner manifest")
-    omitted = specialist_selection.verify_frozen_selection(checked, run, _scheduler.extract_leaves)
     extracted_leaves = _scheduler.extract_leaves(checked["composition"])
-    active_paths = {
-        item["path"]
-        for item in run.get("leaves", ())
-        if isinstance(item, dict) and isinstance(item.get("path"), str)
-    }
-    manifest_active_leaves = (
-        [
-            {**leaf, "depends_on": [dep for dep in leaf.get("depends_on", ()) if dep in active_paths]}
-            for leaf in extracted_leaves
-            if leaf["path"] in active_paths
-        ]
-        if active_paths
-        else extracted_leaves
-    )
     _projections.validate_manifest_projections(
-        {**run, "leaves": manifest_active_leaves}, checked.get("composition"), manifest_root,
+        {**run, "leaves": extracted_leaves}, checked["composition"], manifest_root,
     )
     if "owner_clock" in run:
-        return {leaf["path"]: leaf for leaf in extracted_leaves}, manifest_root, omitted
+        return {leaf["path"]: leaf for leaf in extracted_leaves}, manifest_root
     instances = (checked.get("composition") or {}).get("instances")
     if not isinstance(instances, list):
         raise ValueError(f"Autopilot run {run['run_id']} frozen manifest has malformed composition")
@@ -641,7 +616,7 @@ def _verify_manifest_on_disk(
             manifest_agents[inst_path] = entry
     if not manifest_agents:
         raise ValueError(f"Autopilot run {run['run_id']} frozen manifest contains no agent leaves")
-    return manifest_agents, manifest_root, omitted
+    return manifest_agents, manifest_root
 
 
 def _task_lines(task_text: str) -> list[str]:
@@ -669,74 +644,10 @@ def _extract_frozen_structured_parameters(task_text: str) -> list[dict[str, Any]
     return blocks
 
 
-def _match_upstream_producer_line(lines: list[str], idx: int, *, allow_factual: bool = True) -> str | None:
-    line = lines[idx]
-    if allow_factual and (factual := _FACTUAL_UPSTREAM_PRODUCER_LINE_RE.fullmatch(line)) is not None:
-        return factual.group("path")
-    match = _UPSTREAM_PRODUCER_LINE_RE.fullmatch(line)
-    if match is not None and idx + 1 < len(lines) and lines[idx + 1].startswith(_UPSTREAM_SUMMARY_PREFIXES):
-        return match.group("path")
-    return None
-
-
-def _is_post_upstream_section_boundary(lines: list[str], idx: int) -> bool:
-    if idx == 0 or lines[idx - 1] != "" or idx + 1 >= len(lines):
-        return False
-    line = lines[idx]
-    nxt = lines[idx + 1]
-    if line == _dispatch._WORKSPACE_ENV_HEADING:
-        return nxt.startswith("- Workspace Directory: ")
-    if line == _projections.ADVISORY_HEADING:
-        return nxt.startswith("- [")
-    if line == _projections.FEEDBACK_HEADING:
-        return (
-            nxt.startswith("- [round ")
-            or nxt in (_projections.REVIEWER_REVISION_GUARD, _projections.AUTHOR_REVISION_GUARD)
-        )
-    return False
-
-
-def _extract_upstream_evidence_producers(task_text: str) -> set[str]:
-    """Extract producer leaf paths from Completed Upstream Evidence headers in a verified frozen task.txt."""
-    lines = _task_lines(task_text)
-    producers: set[str] = set()
-    in_upstream = False
-    in_response = False
-    allow_factual = True
-    for idx, line in enumerate(lines):
-        if not in_upstream:
-            if (
-                line == _dispatch.UPSTREAM_HEADING
-                and idx > 0
-                and lines[idx - 1] == ""
-                and idx + 1 < len(lines)
-                and _match_upstream_producer_line(lines, idx + 1) is not None
-            ):
-                in_upstream = True
-            continue
-        if in_response:
-            if line == "  End Verified Response":
-                in_response = False
-            elif (producer := _match_upstream_producer_line(lines, idx, allow_factual=False)) is not None:
-                producers.add(producer)
-            continue
-        if line == "  Verified Response (artifacts.response):":
-            in_response = True
-            continue
-        if _is_post_upstream_section_boundary(lines, idx):
-            allow_factual = False
-            continue
-        if (producer := _match_upstream_producer_line(lines, idx, allow_factual=allow_factual)) is not None:
-            producers.add(producer)
-    return producers
-
-
 def _verify_frozen_leaf_task(
     task_text: str,
     leaf_path: str,
     verify_ctx: _LeafVerificationContext,
-    *,
-    upstream_scan_text: str | None = None,
 ) -> None:
     run_id = str(verify_ctx.run["run_id"])
     has_measured_stage = any(
@@ -752,14 +663,6 @@ def _verify_frozen_leaf_task(
             f"Autopilot run {run_id} frozen leaf {leaf_path} input declares "
             f"review_stage={REVIEW_STAGE_MEASURED_ADOPTION!r} without verified eligible evidence trust"
         )
-    if verify_ctx.skipped_paths:
-        scan_target = task_text if upstream_scan_text is None else upstream_scan_text
-        referenced_skipped = sorted(_extract_upstream_evidence_producers(scan_target) & verify_ctx.skipped_paths)
-        if referenced_skipped:
-            raise ValueError(
-                f"Autopilot run {run_id} frozen leaf {leaf_path} input references upstream evidence "
-                f"from leaf declared skipped: {', '.join(referenced_skipped)}"
-            )
 
 
 def _verify_single_leaf_receipt(
@@ -782,19 +685,7 @@ def _verify_single_leaf_receipt(
     if verify_ctx.owner_backed and node.get("used_custom_runner") is True:
         raise ValueError(f"Leaf {leaf['path']} is missing original Agent evidence from its custom runner")
     if not verify_ctx.owner_backed and "capability" not in leaf:
-        scan_slice: str | None = None
-        if verify_ctx.skipped_paths:
-            try:
-                opening = _dispatch._dispatched_opening(
-                    original.task, run, leaf, original.dispatch_round, attempt_run_id=receipt["agent_run_id"],
-                ).content
-                if original.task.startswith(opening):
-                    scan_slice = original.task[len(opening):].decode("utf-8", errors="replace")
-            except ValueError:
-                scan_slice = None
-        _verify_frozen_leaf_task(
-            original.task.decode("utf-8-sig"), leaf["path"], verify_ctx, upstream_scan_text=scan_slice,
-        )
+        _verify_frozen_leaf_task(original.task.decode("utf-8-sig"), leaf["path"], verify_ctx)
     if "capability" not in leaf:
         _dispatch.verify_opening_rendering(
             original.task,
@@ -813,97 +704,6 @@ def _verify_single_leaf_receipt(
     )
 
 
-def _validate_admission_group_list(raw: Any, expected: set[str], label: str, run_id: str) -> None:
-    if raw is None:
-        return
-    if not isinstance(raw, list) or any(not isinstance(item, str) for item in raw):
-        raise ValueError(f"Autopilot run {run_id} admission.coverage.{label} must be a list of group IDs")
-    if len(set(raw)) != len(raw) or set(raw) != expected:
-        raise ValueError(f"Autopilot run {run_id} admission.coverage.{label} contradicts config.specialist_groups")
-
-
-def _verify_declared_skipped_list(
-    raw_skipped: Any,
-    selection: specialist_selection.SpecialistSelection,
-    run_id: str,
-) -> None:
-    if not isinstance(raw_skipped, list):
-        raise ValueError(f"Autopilot run {run_id} declares malformed skipped_leaf_paths")
-    skipped: set[str] = set()
-    for item in raw_skipped:
-        if not isinstance(item, str) or item not in selection.allowed_optional_paths:
-            raise ValueError(f"Autopilot run {run_id} declares invalid skipped specialist leaf: {item!r}")
-        if item in skipped:
-            raise ValueError(f"Autopilot run {run_id} declares duplicate skipped specialist leaf: {item!r}")
-        skipped.add(item)
-    if skipped == selection.skipped_paths:
-        return
-    if len(selection.allowed_optional_paths) - len(skipped) < selection.min_specialists:
-        raise ValueError(
-            f"Autopilot run {run_id} leaves fewer active specialists than authoritative minimum {selection.min_specialists}"
-        )
-    raise ValueError(f"Autopilot run {run_id} admission.coverage.skipped_leaf_paths contradicts config.specialist_groups")
-
-
-def _verify_specialist_admission_projection(
-    admission_cov: dict[str, Any],
-    selection: specialist_selection.SpecialistSelection,
-    run_id: str,
-) -> None:
-    if admission_cov.get("kind") != "specialist-fanout":
-        raise ValueError(f"Autopilot run {run_id} admission.coverage.kind contradicts specialist-fanout config")
-    raw_skipped = admission_cov.get("skipped_leaf_paths")
-    if raw_skipped is not None:
-        _verify_declared_skipped_list(raw_skipped, selection, run_id)
-    _validate_admission_group_list(
-        admission_cov.get("selected_groups"), selection.selected_groups, "selected_groups", run_id
-    )
-    _validate_admission_group_list(
-        admission_cov.get("skipped_groups"), selection.skipped_groups, "skipped_groups", run_id
-    )
-
-
-def _declared_skipped_leaf_paths(
-    run: dict[str, Any],
-    manifest_agents: dict[str, dict[str, Any]],
-    manifest_root: dict[str, Any],
-) -> set[str]:
-    run_id = str(run["run_id"])
-    raw_config = run.get("config")
-    if not isinstance(raw_config, dict):
-        raise ValueError(f"Autopilot run {run_id} has missing or invalid config")
-    raw_groups = raw_config.get("specialist_groups")
-
-    admission = run.get("admission")
-    admission_cov = admission.get("coverage") if isinstance(admission, dict) else None
-    if admission_cov is not None and not isinstance(admission_cov, dict):
-        raise ValueError(f"Autopilot run {run_id} has malformed admission.coverage")
-    if (
-        isinstance(admission_cov, dict)
-        and admission_cov.get("root_digest") is not None
-        and admission_cov.get("root_digest") != manifest_root["digest"]
-    ):
-        raise ValueError(f"Autopilot run {run_id} admission.coverage.root_digest contradicts frozen manifest root")
-
-    if raw_groups is None:
-        raw_skipped = admission_cov.get("skipped_leaf_paths") if isinstance(admission_cov, dict) else None
-        raw_skipped_groups = admission_cov.get("skipped_groups") if isinstance(admission_cov, dict) else None
-        if raw_skipped is not None and raw_skipped != []:
-            raise ValueError(
-                f"Autopilot run {run_id} declares invalid skipped specialist leaf(s) without config.specialist_groups"
-            )
-        if raw_skipped_groups is not None and raw_skipped_groups != []:
-            raise ValueError(
-                f"Autopilot run {run_id} declares skipped_groups without config.specialist_groups"
-            )
-        return set()
-
-    selection = specialist_selection.historical_selection(run, manifest_agents, manifest_root)
-    if isinstance(admission_cov, dict):
-        _verify_specialist_admission_projection(admission_cov, selection, run_id)
-    return set(selection.skipped_paths)
-
-
 def _verify_leaf_manifest_permissions(
     leaf: dict[str, Any], inst: dict[str, Any], run_id: str,
 ) -> None:
@@ -916,11 +716,8 @@ def _verify_manifest_leaf_binding(
     leaves: list[dict[str, Any]],
     manifest_agents: dict[str, dict[str, Any]],
     run_id: str,
-    *,
-    skipped_paths: set[str] | None = None,
 ) -> list[str]:
     expected_nodes: list[str] = []
-    skipped = skipped_paths or set()
     for leaf in leaves:
         if not isinstance(leaf, dict) or not isinstance(leaf.get("path"), str):
             raise ValueError(f"Autopilot run {run_id} has malformed leaf descriptor")
@@ -941,7 +738,7 @@ def _verify_manifest_leaf_binding(
     node_set = set(expected_nodes)
     if len(expected_nodes) != len(node_set):
         raise ValueError(f"Autopilot run {run_id} contains duplicate leaf paths")
-    if expected_nodes != [path for path in manifest_agents if path not in skipped]:
+    if expected_nodes != list(manifest_agents):
         raise ValueError(f"Autopilot run {run_id} leaves do not match frozen manifest agent instance order")
     return expected_nodes
 
@@ -965,7 +762,6 @@ def _verify_all_leaf_receipts(
     run: dict[str, Any],
     acceptance: _VerifiedRunAcceptance,
     manifest_agents: dict[str, dict[str, Any]],
-    skipped_paths: set[str],
 ) -> list[dict[str, Any]]:
     report = acceptance.report
     leaves = run.get("leaves")
@@ -973,7 +769,7 @@ def _verify_all_leaf_receipts(
     if not isinstance(leaves, list) or not leaves or not isinstance(report_rows, list):
         raise ValueError(f"Autopilot run {run['run_id']} has missing leaf receipts")
     expected_nodes = _verify_manifest_leaf_binding(
-        leaves, manifest_agents, str(run["run_id"]), skipped_paths=skipped_paths
+        leaves, manifest_agents, str(run["run_id"])
     )
     row_by_node: dict[str, dict[str, Any]] = {}
     for row in report_rows:
@@ -987,17 +783,9 @@ def _verify_all_leaf_receipts(
         state=state,
         run=run,
         evidence_trust=acceptance.evidence_trust,
-        skipped_paths=frozenset(skipped_paths),
         owner_backed=acceptance.owner_head_sha256 is not None,
     )
     receipts = _verified_leaf_results(verify_ctx, leaves, manifest_agents, row_by_node)
-    if skipped_paths and isinstance(run.get("node_states"), dict):
-        leaked_skipped = sorted(skipped_paths & set(run["node_states"]))
-        if leaked_skipped:
-            raise ValueError(
-                f"Autopilot run {run['run_id']} node_states contains leaf declared skipped: "
-                f"{', '.join(leaked_skipped)}"
-            )
     acceptance.verified_review_verdicts = _verify_reviewer_verdicts(
         str(run["run_id"]), report, manifest_agents, receipts, leaves=leaves
     )
@@ -1023,7 +811,6 @@ def _verified_leaf_results(
             inst = manifest_agents[leaf["path"]]
             expected_deps = [
                 dep for dep in inst.get("leaf_depends_on", inst.get("depends_on", ()))
-                if dep not in verify_ctx.skipped_paths
             ]
             if leaf.get("depends_on") != expected_deps:
                 raise ValueError(
@@ -1131,7 +918,7 @@ def _verify_projected_upstream_prefix(
     run = verify_ctx.run
     original = originals[leaf["path"]]
     raw_deps = manifest_leaf.get("leaf_depends_on", manifest_leaf["depends_on"])
-    paths = [path for path in raw_deps if path not in verify_ctx.skipped_paths]
+    paths = raw_deps
     if leaf.get("depends_on") != paths:
         raise ValueError(f"Leaf {leaf['path']} dependencies differ from the ordered frozen graph")
     producers = [originals[path] for path in paths]
@@ -1170,7 +957,7 @@ def _verify_owner_dependencies(
     envelope = original.envelope
     if envelope is None:
         raise RuntimeError("Verified handoff leaf requires an original envelope")
-    paths = [path for path in manifest_leaf["depends_on"] if path not in verify_ctx.skipped_paths]
+    paths = manifest_leaf["depends_on"]
     if leaf.get("depends_on") != paths:
         raise ValueError(f"Leaf {leaf['path']} dependencies differ from the ordered frozen graph")
     producers = [originals[path] for path in paths]
@@ -1235,10 +1022,9 @@ def _verify_live_run_for_handoff(
     if owner_head is not None and acceptance.acceptance_source != "human_final_accept":
         raise ValueError("An owner-backed handoff requires human final acceptance")
     acceptance = replace(acceptance, owner_head_sha256=owner_head)
-    manifest_agents, manifest_root, omitted = _verify_manifest_on_disk(run_dir, run)
-    skipped = omitted if omitted is not None else _declared_skipped_leaf_paths(run, manifest_agents, manifest_root)
+    manifest_agents, manifest_root = _verify_manifest_on_disk(run_dir, run)
     _checkpoints.verify_benchmark_history(state, run_dir, run)
-    verified_receipts = _verify_all_leaf_receipts(state, run, acceptance, manifest_agents, skipped)
+    verified_receipts = _verify_all_leaf_receipts(state, run, acceptance, manifest_agents)
     manifest_leaves = [manifest_agents[leaf["path"]] for leaf in run["leaves"] if leaf["path"] in manifest_agents]
     if len(manifest_leaves) != len(run["leaves"]):
         raise ValueError(f"Autopilot run {run['run_id']} leaves differ from frozen manifest instances")

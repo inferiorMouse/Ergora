@@ -13,8 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from ergora.agents import flow_map, mcp
-from ergora.autopilot import _scheduler, specialist_selection
-from ergora.configuration.catalog import validate_agent_minimum
+from ergora.autopilot import _scheduler
 from ergora.definitions import agents, skills, workflows
 from ergora.development.dags import ReviewDAG
 from ergora.improvement import retrospectives
@@ -23,52 +22,17 @@ from ergora.storage.assets import canonical_sha256, digest_tree, inventory_tree
 from ergora.storage.state import State
 
 _PRESETS_ROOT = workflows._PRESETS
-_SPECIALIST_PRESET = 'training-optimization'
 _PRESET_BUNDLE_DIGESTS = {
-    _SPECIALIST_PRESET: '44fbba81b05114cb6a6bb0154b7664e9b9335f74268dac5cbfbff83b6ab00efc',
     'engineering-review': '745f27bb6dc73a08f1657901db91bd2bdf6da0bd58d0e666bc837d9e4bccdc83',
-    'training-flow-map': '8fcc44472e50e6c3a12134fb3a420e02a751d5bc81ab649c7ae7c252c326c506',
-    'evidence-report': '1cf391dcfd0a22a56f1fadf9bcb924bb932c0952dc2d22272c6be3cb55ebf694',
-    'optimization-report': 'a7a0c2dc172fbc74149ffc509a99da9f5090e0a3d2c37c8cb8bbd761f0b6424f',
-    'template-forge': '555e8c53e18296a3ac5b8bc50b58e0451c15674ff0ddea288373fb6c60b86fe3',
-    'training-optimization-loop': '0e79b6cc349dccef14533738956c450a10eaf712873093ba075c761be3a17acd',
+    'evidence-report': '50bb1ca2ff9266127e436d12521d581c06c9301112459ba7fcdbd0c41f9b49fa',
+    'template-forge': 'b9b224cfc671549d167bc06fac18b5c5d8c7201d4fd4df3eedf944adb8b82433',
+    'training-optimization-loop': '5faa05ac22b726f29080c4becb8bf8cd1b232e2570cf9085c554aebda7c42128',
     'training-optimization-fork': '74d79c588c275b4c10e602e2b4ae5461224dd3c646bcb209e95dc440b406b41d',
     'dev-loop': '9fad0bc3aab1bb7491e5407d7128b1e03632e1ba6abfd7a444c74723046e596c',
     'troubleshoot-loop': 'abbe99a04088ffad328037ca9d8069ac9647868902ac9db39fc8bcabca4c402a',
 }
-_HISTORICAL_COVERAGE_SHA256 = '47d15f6f3c2f9b0d86700e2b202121bc00e907d556d2308cf2b5a5b14a73d502'
-_HISTORICAL_ROOTS = {
-    '1.0.0': ('6abb6be7771e81554cf41953d1bec561896c99f1e57957fbe850dbf35c1903c8', _HISTORICAL_COVERAGE_SHA256),
-    '1.0.1': ('a8fb6cdf0ea7bd9e590eecc25ec727a3dae7a2c95f7623693e14744463494749', _HISTORICAL_COVERAGE_SHA256),
-    '1.0.2': ('209d8a3f29a8c5aa9b6e09debd4b1807d2d5ddb2ad8d8ae01d3e98b8d882bedf',
-              '64220e9dbe424520c42069adf9a7ecb8b097a77ddcadeb98ee40cd2a9544fa57'),
-    '1.0.3': ('c0e5aee7da0842488ffcf9209cde3e911f349a500a4c9d32efdc3010e11430a6',
-              '80dbf840f498948460ce5a72222d8e5d9f9c4d28ddfcbca2937951b201f3988f'),
-    '1.0.4': ('b7f4a63f321966d5d22df1cd6a0b5e0a0d3a981b1e26e7cd8bdfc658423746f1',
-              'd46abfb7d2e05b0d0c582457eb6fa09126eb4560a93e88f42ab96df4b33144fb'),
-    '1.0.5': ('62cdaf3c35c4a04e585525ff841d7233f06856ef275d07f3564b13ca8dd4841d',
-              '5fb6ef4b9ba81aab2943e46907eb35d9c349199a5d4eef7fe4bd53c402abf2a4'),
-    '1.0.6': ('ca067f14e3137f372b1dc9d970228156ca2735667988260ba8b45fc7cfe5317a',
-              '7ed25326d37bd7321e744059e44a40c134e7d477470d2de4c40a7a7d232f3d00'),
-    '1.0.7': ('ac6786ab0203a0173bffc84282f7ef9575f2fceb44e2c9535a95b193c303e739',
-              '1d66958900a0113608f4ea6bcd4fc6a325e737f74cf480fd1c179292af131bf8'),
-    '1.0.8': ('acf2bcc44f5f7eadc33b209d2a0d09a0d666d8741ba751ba916158fec339214e',
-              'b5c2ae7d2df07f85235d802c49e92e5f4dfa2fb424bce6c84e1d36be7f1c6751'),
-    '1.0.9': ('85096e678fc0fe7feac7a91621c5a74dd8d5da27c2d4d3b60a7b329d7f035e78',
-              'fae2619d0a0b178007fbc1dd673202d7d94ee72efe5d88f4a27434ac03029729'),
-    '1.0.10': ('408a57c74c0244a8f56d7c0c964999e9c3493c9801ab330a789005c3d38b1de8',
-               'c6dbea6993941a2bcf7feeee9d7807273ac60f08e399d46d4dc6c362b2bfd9b9'),
-    '1.0.11': ('2858ba1615c72fd93772ef86d645cf24f41a49cff8a5f4283d5ae759e9518405',
-               '2e85c2ce636bfd03baea630ff8afca3c429d9e06345017c3f3801d7df0f00bbd'),
-    '1.0.12': ('7c2345a54628830de310276042da0e3d0edf0eeda7fd976d9482a942f13e89b0',
-               'c72cbd2fea5702f875e1c205d3cd2869826947ef3fc386c33c6787a271ff1084'),
-    '1.0.13': ('356219e7144ac5b3f4ff8a4ffd1919629b64454432588f1c3bdb90989e0601da',
-               '5e739be80e0b1828b8f358d0d4bcc0b01ba0c5c0e99590d8f58bc1b76b272f16'),
-    '1.0.14': ('246aee2c99e9946d6ccec824066b29e5986af9b89d93bc5d29582cff91e7ceee',
-               '87f891209e146e6a91c3b88dd0e1f56a0b7964e06f06f090dfa7ba8f10b58e55'),
-}
 _REPORT_SKILL = 'ergora-evidence-report'
-_REPORT_SKILL_DIGEST = '833bb2f2c9f410baeacd06569862f82dc47e41b0e5c035b87ca744ee6835e91f'
+_REPORT_SKILL_DIGEST = 'e0923f6162b6cfeef5086a4a0c59ae92424fafc555ef7dcbcd0155887e8272e1'
 _FORGE_ROOT = 'ergora-template-forge'
 _FORGE_METHOD = f'skills/{_FORGE_ROOT}/SKILL.md'
 _AUTHOR = 'author-and-pack'
@@ -94,7 +58,7 @@ def test_catalog_contains_exact_release_bundles_and_installs_idempotently(tmp_pa
     state = State(tmp_path / 'state')
     listed = workflows.presets_by_id()
     assert listed.keys() == _PRESET_BUNDLE_DIGESTS.keys()
-    assert listed["training-optimization"]["revise_from"] == "root/design/synthesize"
+    assert all(not key.startswith('historical_') for item in workflows._preset_catalog().values() for key in item)
     recipes = [workflows.install_preset(state, name) for name in listed]
     for recipe in recipes:
         name = recipe['id']
@@ -103,7 +67,7 @@ def test_catalog_contains_exact_release_bundles_and_installs_idempotently(tmp_pa
         refs = {kind: sorted(recipe[kind], key=lambda ref: ref['id']) for kind in ('agents', 'workflows')}
         assert canonical_sha256(refs) == _PRESET_BUNDLE_DIGESTS[name]
         assert workflows.install_preset(state, name) == recipe
-    for kind, count in (('agent', 21), ('workflow', 14)):
+    for kind, count in (('agent', 14), ('workflow', 7)):
         published = {ref['id'] for recipe in recipes for ref in recipe[f'{kind}s']}
         root = _PRESETS_ROOT / f'{kind}s'
         assert len(published) == count
@@ -135,15 +99,13 @@ def test_sync_shared_skill_advances_the_closure_and_preserves_released_installs(
 
     state = State(tmp_path / 'state')
     old = {name: workflows.install_preset(state, name) for name in _PRESET_BUNDLE_DIGESTS}
-    original = old[_SPECIALIST_PRESET]
-    old_coverage = workflows.preset_coverage(_SPECIALIST_PRESET)
     leaf = tree / 'skills' / 'ergora-optimization-evidence' / 'SKILL.md'
     leaf.write_bytes(leaf.read_bytes() + b'\nReport the original evidence source.\n')
     dirty = _preset_bytes(tree)
     report = _sync_presets('--check', *args, expected=1)
     affected = {
         Path(kind) / ref['id'] / filename
-        for preset_name in (_SPECIALIST_PRESET, 'training-optimization-loop', 'training-optimization-fork')
+        for preset_name in ('training-optimization-loop', 'training-optimization-fork')
         for kind, filename in [('agents', 'agent.json'), ('workflows', 'workflow.json')]
         for ref in old[preset_name][kind]
         if ref['id'] not in ('ergora-optimization-executor', 'ergora-blind-optimization-proposer')
@@ -164,21 +126,8 @@ def test_sync_shared_skill_advances_the_closure_and_preserves_released_installs(
     for name, entry in listed.items():
         current = workflows.install_preset(state, name)
         assert current['root'] == entry['root']
-        if name not in (_SPECIALIST_PRESET, 'training-optimization-loop', 'training-optimization-fork'):
+        if name not in ('training-optimization-loop', 'training-optimization-fork'):
             assert current == old[name]
-    new = workflows.install_preset(state, _SPECIALIST_PRESET)
-    for kind in ('agents', 'workflows'):
-        for before, after in zip(original[kind], new[kind], strict=True):
-            assert before['id'] == after['id'] and before['digest'] != after['digest']
-            major, minor, patch = before['version'].split('.')
-            assert after['version'] == f'{major}.{minor}.{int(patch) + 1}'
-    for index, root in enumerate((original['root'], new['root'])):
-        _manifest(state, root, tmp_path / f'manifest-{index}')
-    assert workflows.preset_coverage_for_root(
-        original['root'], preset_id=_SPECIALIST_PRESET, include_historical=True,
-    ) == old_coverage
-    assert workflows.preset_coverage_for_root(new['root']) != old_coverage
-
     old_fork = old['training-optimization-fork']
     new_fork = workflows.install_preset(state, 'training-optimization-fork')
     expected_fork_projections = {
@@ -186,22 +135,13 @@ def test_sync_shared_skill_advances_the_closure_and_preserves_released_installs(
         'root/propose': 'blind_problem_brief',
         'root/review': 'reviewer_factual_manifest',
     }
-    assert old_fork['root']['version'] == '1.0.8'
-    assert new_fork['root']['version'] == '1.0.9'
-    assert workflows.preset_leaf_projections_for_root(old_fork['root']) is None
-    assert workflows.preset_leaf_projections_for_root(
-        old_fork['root'], include_historical=True,
-    ) == expected_fork_projections
+    for before, after in zip(old_fork['workflows'], new_fork['workflows'], strict=True):
+        major, minor, patch = before['version'].split('.')
+        assert after['version'] == f'{major}.{minor}.{int(patch) + 1}'
+        assert after['digest'] != before['digest']
+    for index, recipe in enumerate((old_fork, new_fork)):
+        _manifest(state, recipe['root'], tmp_path / f'manifest-{index}')
     assert workflows.preset_leaf_projections_for_root(new_fork['root']) == expected_fork_projections
-    fork_hist = json.loads((tree / 'presets.json').read_bytes())['presets']['training-optimization-fork'][
-        'historical_leaf_projections'
-    ]
-    assert fork_hist['bindings'][-1] == {
-        'root': old_fork['root'],
-        'leaf_projections_sha256': canonical_sha256(expected_fork_projections),
-    }
-    assert len(fork_hist['bindings']) == 9
-    assert fork_hist['bodies'] == {canonical_sha256(expected_fork_projections): expected_fork_projections}
 
 
 def test_sync_repairs_a_stale_catalog_and_recomputes_a_prompt_pin(tmp_path, monkeypatch):
@@ -210,11 +150,8 @@ def test_sync_repairs_a_stale_catalog_and_recomputes_a_prompt_pin(tmp_path, monk
     catalog_path = tree / 'presets.json'
     catalog = json.loads(catalog_path.read_bytes())
     catalog['presets']['engineering-review']['bundle_sha256'] = '0' * 64
-    specialists = catalog['presets'][_SPECIALIST_PRESET]
-    specialists['workflows'].remove(specialists['root'])
-    specialists['workflows'].insert(0, specialists['root'])
     catalog_path.write_text(json.dumps(catalog, indent=2) + '\n', encoding='utf-8')
-    directory = tree / 'agents' / 'ergora-training-flow-analyst'
+    directory = tree / 'agents' / 'ergora-evidence-report-author'
     prompt = directory / 'instructions.md'
     prompt.write_bytes(prompt.read_bytes() + b'\nInclude file names.\n')
     report = _sync_presets('--check', *args, expected=1)
@@ -228,26 +165,22 @@ def test_sync_repairs_a_stale_catalog_and_recomputes_a_prompt_pin(tmp_path, monk
     catalog = json.loads(catalog_path.read_bytes())['presets']
     assert catalog['engineering-review']['bundle_sha256'] == _PRESET_BUNDLE_DIGESTS['engineering-review']
     state = State(tmp_path / 'state')
-    assert workflows.install_preset(state, _SPECIALIST_PRESET)['root']['id'] == specialists['root']
-    flow = workflows.install_preset(state, 'training-flow-map')
-    assert catalog['training-flow-map']['bundle_sha256'] == canonical_sha256({kind: flow[kind] for kind in ('agents', 'workflows')})
+    flow = workflows.install_preset(state, 'evidence-report')
+    assert catalog['evidence-report']['bundle_sha256'] == canonical_sha256({kind: flow[kind] for kind in ('agents', 'workflows')})
 
 
-@pytest.mark.parametrize('error', ['omits dependencies', 'required for released coverage lookup'])
-def test_sync_rejects_incomplete_catalog_before_writing_any_pins(tmp_path, error):
+@pytest.mark.parametrize('preset', ['template-forge', 'dev-loop'])
+def test_sync_rejects_incomplete_catalog_before_writing_any_pins(tmp_path, preset):
     tree = Path(shutil.copytree(_PRESETS_ROOT, tmp_path / 'presets'))
     manifest = tree / 'presets.json'
     catalog = json.loads(manifest.read_bytes())
-    if error == 'omits dependencies':
-        catalog['presets']['template-forge']['agents'].pop()
-    else:
-        del catalog['presets'][_SPECIALIST_PRESET]
+    catalog['presets'][preset]['agents'].pop()
     manifest.write_text(json.dumps(catalog), encoding='utf-8')
     prompt = tree / 'agents' / 'ergora-template-author' / 'instructions.md'
     prompt.write_bytes(prompt.read_bytes() + b'\nInclude source files.\n')
     before = _preset_bytes(tree)
     result = _sync_presets('--write', '--root', tree, '--baseline', _PRESETS_ROOT, expected=2)
-    assert error in result
+    assert 'omits dependencies' in result
     assert _preset_bytes(tree) == before
 
 
@@ -258,10 +191,11 @@ def test_preset_listing_and_installation_are_offline_cli_operations(tmp_path, ca
     listed = json.loads(capsys.readouterr().out)
     assert listed == workflows.presets()
     available = sorted(path.name for path in (_PRESETS_ROOT / "skills").iterdir() if (path / "SKILL.md").is_file())
-    assert len(available) == 11 and "ergora-security-review" in available
+    assert len(available) == 13
+    assert {"ergora-security-review", "ergora-mr-compaction", "ergora-optimization-report", "ergora-training-flow-map"} <= set(available)
     assert all(item["available_shared_skills"] == available for item in listed)
     assert not home.exists()
-    assert main([*command, 'install-preset', _SPECIALIST_PRESET]) == 0
+    assert main([*command, 'install-preset', 'evidence-report']) == 0
     assert json.loads(capsys.readouterr().out)['runtime'] == 'proposal-leaves'
     assert workflows.definitions(State(home))
 
@@ -272,18 +206,28 @@ def test_preset_with_embedded_skills_does_not_allocate_shared_staging(tmp_path, 
 
     monkeypatch.setattr(workflows, 'tempfile', SimpleNamespace(TemporaryDirectory=unexpected_staging))
     state = State(tmp_path / 'state')
-    installed = workflows.install_preset(state, 'training-flow-map')
-    assert installed['root']['id'] == 'ergora-training-flow-map'
+    installed = workflows.install_preset(state, 'engineering-review')
+    assert installed['root']['id'] == 'ergora-orthogonal-review'
 
 
 @pytest.mark.parametrize('preset, leaf_path, role', [
-    ('training-flow-map', 'root/map', 'performance-analyst'),
     ('evidence-report', 'root/author', 'implementer'),
-    ('optimization-report', 'root/author', 'implementer'),
 ])
 def test_readonly_analysis_presets_freeze_complete_material(tmp_path, preset, leaf_path, role):
     state = State(tmp_path / 'state')
     installed = workflows.install_preset(state, preset)
+    shared = _PRESETS_ROOT / 'skills' / _REPORT_SKILL
+    assert skills.metadata(shared)['name'] == _REPORT_SKILL
+    assert digest_tree(shared)[0] == _REPORT_SKILL_DIGEST
+    ref, = installed['agents']
+    assert not (_PRESETS_ROOT / 'agents' / ref['id'] / 'skills' / _REPORT_SKILL).exists()
+    materialized = agents.get(state, ref['id'], ref['version'])
+    destination = Path(materialized['path']) / 'skills' / _REPORT_SKILL
+    assert materialized['digest'] == ref['digest']
+    assert inventory_tree(destination) == inventory_tree(shared)
+    for method in destination.parent.glob('*/SKILL.md'):
+        text = method.read_text(encoding='utf-8')
+        assert 'Markdown only' in text and 'explicitly requests HTML' in text
     manifest = _manifest(state, installed['root'], tmp_path / 'manifest')
     _remove_definition_libraries(state)
     graph = workflows.inspect_manifest(manifest, material=True)['composition']
@@ -299,13 +243,33 @@ def test_readonly_analysis_presets_freeze_complete_material(tmp_path, preset, le
     assert {source['instance'] for resource in leaf['resources'] for source in resource['sources']} == {'root', leaf_path}
 
 
-def test_installed_flow_map_response_example_validates_with_original_task_identities(tmp_path):
-    state = State(tmp_path / "state")
-    root = workflows.install_preset(state, "training-flow-map")["root"]
-    manifest = _manifest(state, root, tmp_path / "manifest")
+@pytest.mark.parametrize('preset, leaf, skill', [
+    ('training-optimization-loop', 'root/plan', 'ergora-training-flow-map'),
+    ('evidence-report', 'root/author', 'ergora-optimization-report'),
+    ('dev-loop', 'root/develop', 'ergora-mr-compaction'),
+    ('dev-loop', 'root/review', 'ergora-mr-compaction'),
+])
+def test_opt_in_skill_is_frozen_only_on_selected_leaf(tmp_path, preset, leaf, skill):
+    state = State(tmp_path / 'state')
+    root = workflows.install_preset(state, preset)['root']
+    definition = workflows.get(state, root['id'], root['version'])['definition']
+    grant = {'schema_version': 1, 'permissions': definition['permissions'], 'limits': definition['limits']}
+    stage, manifest = tmp_path / 'skills', tmp_path / 'manifest'
+    workflows.stage_leaf_skills(stage, {leaf: [skill]}, indexed_leaves={leaf})
+    workflows.prepare_manifest(state.root, root['id'], root['version'], grant, manifest, leaf_skill_root=stage)
+    shutil.rmtree(stage)
+    graph = workflows.inspect_manifest(manifest, material=True)['composition']
+    body = (_PRESETS_ROOT / 'skills' / skill / 'SKILL.md').read_text()
+    assert [node['path'] for node in graph['instances'] if body in node.get('prompt', '')] == [leaf]
+    if skill == 'ergora-optimization-report':
+        template = 'optimization-report-template.md'
+        frozen, = manifest.rglob(template)
+        assert frozen.read_bytes() == (_PRESETS_ROOT / 'skills' / skill / 'assets' / template).read_bytes()
+    if skill != 'ergora-training-flow-map':
+        return
     original = {"baseline": {"raw_sha256": "a" * 64}, "source": {"source_sha256": "b" * 64}}
     task = json.dumps(original).encode()
-    prepared = workflows.prepare_input_from_manifest(manifest, "root/map", task, tmp_path / "input", 100_000)
+    prepared = workflows.prepare_input_from_manifest(manifest, leaf, task, tmp_path / "input", 100_000)
     prompt = (Path(prepared["path"]) / "prompt.txt").read_text()
     example = next(line for line in prompt.splitlines() if line.startswith('{"schema_version":1,"kind":"training-flow-map"'))
     response = (example.replace("<baseline.raw_sha256>", original["baseline"]["raw_sha256"])
@@ -319,23 +283,6 @@ def test_installed_flow_map_response_example_validates_with_original_task_identi
         with pytest.raises(flow_map.FlowMapBlocked):
             flow_map.validate_flow_map_payload(incomplete, {"artifacts": {"response": response}},
                                                 expected_task_sha256=digest, producer_task_sha256=digest, producer=root)
-
-
-def test_report_authors_materialize_the_same_shared_skill(tmp_path):
-    shared = _PRESETS_ROOT / 'skills' / _REPORT_SKILL
-    assert skills.metadata(shared)['name'] == _REPORT_SKILL
-    assert digest_tree(shared)[0] == _REPORT_SKILL_DIGEST
-    state = State(tmp_path / 'state')
-    for preset in ('evidence-report', 'optimization-report'):
-        ref, = workflows.install_preset(state, preset)['agents']
-        assert not (_PRESETS_ROOT / 'agents' / ref['id'] / 'skills' / _REPORT_SKILL).exists()
-        materialized = agents.get(state, ref['id'], ref['version'])
-        destination = Path(materialized['path']) / 'skills' / _REPORT_SKILL
-        assert materialized['digest'] == ref['digest']
-        assert inventory_tree(destination) == inventory_tree(shared)
-        for method in destination.parent.glob('*/SKILL.md'):
-            text = method.read_text(encoding='utf-8')
-            assert 'Markdown only' in text and 'explicitly requests HTML' in text
 
 
 @pytest.fixture
@@ -483,7 +430,7 @@ def template_forge(tmp_path):
 def test_template_forge_freezes_one_root_method_and_stage2_workspace_loop(template_forge):
     state, recipe, manifest = template_forge
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', _FORGE_ROOT, '2.0.4')
+    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', _FORGE_ROOT, '2.0.5')
     assert workflows.presets_by_id()['template-forge']['revise_from'] == 'root/author-and-pack'
     assert recipe['workflows'] == [root]
     shared = _PRESETS_ROOT / 'skills' / _FORGE_ROOT
@@ -608,7 +555,7 @@ def test_template_forge_rejects_auditor_bound_to_author_digest(tmp_path, preset_
     catalog_file.write_bytes(json.dumps(catalog).encode())
     with pytest.raises(ValueError, match='Definition reference digest mismatch: ergora-template-stress-auditor'):
         workflows.install_preset(state, 'template-forge')
-    assert workflows.library(state.root).lookup(_FORGE_ROOT, '2.0.4') is None
+    assert workflows.library(state.root).lookup(_FORGE_ROOT, '2.0.5') is None
 
 
 @pytest.mark.parametrize('target', ['instructions.md', _FORGE_METHOD])
@@ -626,7 +573,7 @@ def test_template_forge_observer_changes_only_selected_root_text(template_forge,
     )
     checked = workflows.inspect_manifest(Path(candidate['path']), material=True)
     ref = checked['manifest']['root']
-    assert ref['version'] == '2.0.5' and ref['digest'] != root['digest']
+    assert ref['version'] == '2.0.6' and ref['digest'] != root['digest']
     revised = workflows.library(scratch).get(ref['id'], ref['version'])
     assert revised['files'].keys() == original['files'].keys()
     assert {f for f in revised['files'] if revised['files'][f] != original['files'][f]} == {target, 'workflow.json'}
@@ -644,171 +591,6 @@ def test_template_forge_observer_changes_only_selected_root_text(template_forge,
     assert all(after in leaf['prompt'] for leaf in (author, audit))
     assert workflows.library(state.root).lookup(_FORGE_ROOT, ref['version']) is None
     assert workflows.inspect_manifest(manifest)['manifest']['root'] == root
-
-
-def test_training_optimization_specialists_compiles_seven_leaf_four_stage_dag_and_low_review_base(tmp_path):
-    state = State(tmp_path / 'specialists-state')
-    installed = workflows.install_preset(state, _SPECIALIST_PRESET)
-    manifest = _manifest(state, installed['root'], tmp_path / 'manifest')
-    review_ref = next(ref for ref in installed['workflows'] if ref['id'] == 'ergora-specialist-measurement-review')
-    standalone = _manifest(state, review_ref, tmp_path / 'standalone-manifest')
-    _remove_definition_libraries(state)
-
-    graph = workflows.inspect_manifest(manifest, material=True)['composition']
-    extracted = _scheduler.extract_leaves(graph)
-    expected_leaves = [
-        ('root/probe/inventory', 'ergora-runtime-probe-analyst', '1.0.6', 'performance-analyst', []),
-        ('root/specialists/kernels-compile', 'ergora-domain-kernels-compile-analyst', '1.0.7', 'kernel-tuner', ['root/probe/inventory']),
-        ('root/specialists/moe-comm', 'ergora-domain-moe-comm-analyst', '1.0.7', 'performance-analyst', ['root/probe/inventory']),
-        ('root/specialists/parallel-memory', 'ergora-domain-parallel-memory-analyst', '1.0.7', 'performance-analyst', ['root/probe/inventory']),
-        ('root/specialists/pipeline-schedule', 'ergora-domain-pipeline-schedule-analyst', '1.0.6', 'performance-analyst', ['root/probe/inventory']),
-        (
-            'root/design/synthesize',
-            'ergora-experiment-designer',
-            '2.1.11',
-            'experiment-planner',
-            [
-                'root/probe/inventory',
-                'root/specialists/kernels-compile',
-                'root/specialists/moe-comm',
-                'root/specialists/parallel-memory',
-                'root/specialists/pipeline-schedule',
-            ],
-        ),
-        (
-            'root/measurement/review',
-            'ergora-measurement-reviewer',
-            '2.0.16',
-            'reviewer',
-            [
-                'root/probe/inventory',
-                'root/specialists/kernels-compile',
-                'root/specialists/moe-comm',
-                'root/specialists/parallel-memory',
-                'root/specialists/pipeline-schedule',
-                'root/design/synthesize',
-            ],
-        ),
-    ]
-    assert [
-        (item['path'], item['ref']['id'], item['ref']['version'], item['role'], item['depends_on'])
-        for item in extracted
-    ] == expected_leaves
-
-    coverage = workflows.preset_coverage(_SPECIALIST_PRESET)
-    assert coverage is not None and len(coverage['canonical_directions']) == 19
-    directions = coverage['canonical_directions']
-    assert directions == sorted(set(directions)) and 'fsdp-sharding' in directions
-    assert 'fsdp-sharding' in coverage['optional_domain_groups']['parallel-memory']['direction_ids']
-    assert 'megatron-fsdp' not in json.dumps(coverage)
-    assert canonical_sha256(coverage) == 'd8feb917a7257de0866a068da28438333cad7c190d82c4a2376504d9e2faafcd'
-    declared = {
-        leaf['path']: (leaf['agent_id'], leaf['agent_version'], leaf['role'], leaf['depends_on'])
-        for leaf in coverage['required_leaves']
-    }
-    for group in coverage['optional_domain_groups'].values():
-        declared[group['leaf_path']] = (group['agent_id'], group['agent_version'], group['role'], group['depends_on'])
-    assert declared == {path: (identity, version, role, parents) for path, identity, version, role, parents in expected_leaves}
-
-    instances_by_path = {item['path']: item for item in graph['instances'] if item['kind'] == 'agent'}
-    for spec in [*coverage['required_leaves'], *coverage['optional_domain_groups'].values()]:
-        leaf = instances_by_path[spec.get('leaf_path') or spec['path']]
-        method, = (r for r in leaf['resources'] if r['id'] == f"{spec['agent_id']}-skill")
-        assert all(f'`{direction}`' in method['text'] for direction in spec['direction_ids'])
-        evidence, = (r for r in leaf['resources'] if r['id'] == 'ergora-optimization-evidence-skill')
-        assert 'text-only' not in evidence['text'] and 'best measured under this budget' in evidence['text']
-        assert 'file_sha256' not in evidence['text'] and 'Rung 4' not in evidence['text']
-    expected_gemini = {'tool': 'antigravity-cli', 'model': 'gemini-4-neon-xhigh', 'effort': 'xhigh'}
-    for leaf in instances_by_path.values():
-        assert not leaf['permissions']['write'] and not leaf['permissions']['shell'] and not leaf['permissions']['network']
-        assert leaf['backend_request'] == expected_gemini
-        floor = 'medium' if leaf['path'] == 'root/probe/inventory' else 'xhigh'
-        assert leaf['invocation_minimum'] == {**expected_gemini, 'effort': floor}
-        validate_agent_minimum({'tool': 'codex', 'model': 'gpt-6.2-astra', 'reasoning_effort': 'xhigh'},
-                               leaf['invocation_minimum'], allow_provider_switch=True)
-    assert instances_by_path['root/measurement/review']['review_requirement'] == 'required'
-
-    review_doc, review_bytes = workflows.compile_input(graph, 'root/measurement/review', b'Minimal proposal task.', 190_000)
-    assert review_doc['prompt_bytes'] <= 30_000
-    review_prompt = review_bytes.decode('utf-8')
-    for marker in (
-        'Declared workflow review stage: `review_stage: proposal-readiness`',
-        'review_stage: measured-adoption',
-        'proposal ready for authorized execution handoff (not post-execution adoption)',
-        'workflow autopilot handoff export',
-        'workflow autopilot handoff attach-evidence',
-        'process-set PSS/shared-page + cgroup',
-        'UNKNOWN',
-        'operator_attestation',
-        'requested vs effective',
-        'earliest candidate error',
-        'file::Symbol',
-        'model-verification',
-        'cluster-resiliency',
-        'checkpoint save/resume',
-        'rank-drop/recovery',
-        'no user-authorized freedom was left untested',
-    ):
-        assert marker in review_prompt, f'Missing specialist review marker: {marker}'
-    assert 'R/F/K/C/P/S/D' not in review_prompt and 'M1..Mn' not in review_prompt
-
-    standalone_graph = workflows.inspect_manifest(standalone, material=True)['composition']
-    _, standalone_bytes = workflows.compile_input(standalone_graph, 'root/review', b'Minimal proposal task.', 190_000)
-    standalone_prompt = standalone_bytes.decode('utf-8')
-    assert 'Default stage `measured-adoption`' in standalone_prompt
-    assert 'NEVER infer or downgrade to `proposal-readiness`' in standalone_prompt
-    assert 'Declared workflow review stage: `review_stage: proposal-readiness`' not in standalone_prompt
-
-    _, design_bytes = workflows.compile_input(graph, 'root/design/synthesize', b'Minimal proposal task.', 190_000)
-    design_prompt = design_bytes.decode('utf-8')
-    for marker in (
-        'advisory_blocker_handoffs',
-        'authority_effect: "none"',
-        'highest-value unresolved hypothesis',
-        'cheapest probe that could falsify it',
-        'best measured under this budget',
-        'runtime_overlay_or_wheel',
-        'cache_state',
-        'zero-legacy',
-        'file::Symbol',
-        'experiment_cards',
-        'falsified_constraints',
-        'falsification_condition',
-        'hardware_bound',
-    ):
-        assert marker in design_prompt, f'Missing specialist design marker: {marker}'
-    assert 'supervisor_rationale' not in design_prompt and 'Rung 4 checkpoint save/restore' not in design_prompt
-
-
-def test_specialist_subset_freezes_only_selected_groups_and_dependencies(tmp_path):
-    state = State(tmp_path / 'state')
-    root = workflows.install_preset(state, _SPECIALIST_PRESET)['root']
-    definition = workflows.get(state, root['id'], root['version'])['definition']
-    grant = {'schema_version': 1, 'permissions': definition['permissions'], 'limits': definition['limits']}
-    full = workflows.preview(state.root, root['id'], root['version'], grant)
-    coverage = workflows.preset_coverage_for_root(root, preset_id=_SPECIALIST_PRESET)
-    assert coverage is not None
-
-    stage = State(tmp_path / 'selected')
-    selected, _ = specialist_selection.stage_selected_workflow(
-        state.root, stage.root, full, coverage, {'specialist_groups': ['kernels-compile', 'moe-comm']},
-    )
-    assert selected['root']['digest'] != root['digest']
-    manifest = _manifest(stage, selected['root'], tmp_path / 'manifest')
-    _remove_definition_libraries(state)
-    _remove_definition_libraries(stage)
-    frozen = workflows.inspect_manifest(manifest, material=True)['composition']
-    leaves = _scheduler.extract_leaves(frozen)
-    probe = 'root/probe/inventory'
-    kernels = 'root/specialists/kernels-compile'
-    moe = 'root/specialists/moe-comm'
-    design = 'root/design/synthesize'
-    review = 'root/measurement/review'
-    assert {leaf['path']: leaf['depends_on'] for leaf in leaves} == {
-        probe: [], kernels: [probe], moe: [probe], design: [probe, kernels, moe], review: [probe, kernels, moe, design],
-    }
-    agents_in_closure = {ref['id'] for ref in workflows.bundle_references(frozen) if ref['kind'] == 'agent'}
-    assert agents_in_closure == {leaf['ref']['id'] for leaf in leaves}
 
 
 def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tmp_path):
@@ -917,114 +699,6 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
             assert disallowed not in prompt, (path, disallowed)
 
 
-def test_preset_root_coverage_rejects_ambiguous_and_invalid_references(monkeypatch):
-    name = "training-optimization"
-    original = workflows.presets_by_id()[name]
-    root = original["root"]
-    catalog = {name: original}
-    copied = workflows.preset_coverage_for_root(root, preset_id=name, catalog=catalog)
-    assert copied is not None
-    copied["canonical_directions"].clear()
-    assert original["coverage"]["canonical_directions"]
-
-    for changed in ({**root, "digest": None}, {**root, "kind": "agent"}, {"id": root["id"]}):
-        with pytest.raises(ValueError):
-            workflows.preset_coverage_for_root(changed, catalog=catalog)
-    with pytest.raises(ValueError, match="Preset ID"):
-        workflows.preset_coverage_for_root(root, preset_id="", catalog=catalog)
-    with pytest.raises(ValueError, match="differs from"):
-        workflows.preset_coverage_for_root({**root, "digest": "0" * 64}, preset_id=name, catalog=catalog)
-
-    alias = {**original, "id": "another-preset"}
-    with pytest.raises(ValueError, match="Multiple presets"):
-        workflows.preset_coverage_for_root(root, catalog={**catalog, alias["id"]: alias})
-    monkeypatch.setattr(workflows, "presets", lambda: [original, original])
-    with pytest.raises(ValueError, match="duplicate preset IDs"):
-        workflows.presets_by_id()
-
-
-def test_historical_coverage_reuses_one_body_and_resolves_exact_original_roots():
-    historical = workflows._preset_catalog()[_SPECIALIST_PRESET]['historical_coverage']
-    bindings = [
-        {'root': {'kind': 'workflow', 'id': 'ergora-training-specialist-proposal', 'version': version, 'digest': digest},
-         'coverage_sha256': coverage_sha}
-        for version, (digest, coverage_sha) in _HISTORICAL_ROOTS.items()
-    ]
-    assert historical['bindings'] == bindings
-    assert historical['bodies'].keys() == {binding['coverage_sha256'] for binding in bindings}
-
-    catalog = workflows.presets_by_id()
-    for binding in bindings:
-        root = binding['root']
-        body = historical['bodies'][binding['coverage_sha256']]
-        assert canonical_sha256(body) == binding['coverage_sha256']
-        assert workflows.preset_coverage_for_root(root, catalog=catalog) is None
-        coverage = workflows.preset_coverage_for_root(
-            root, preset_id=_SPECIALIST_PRESET, catalog=catalog, include_historical=True,
-        )
-        assert coverage is not None and coverage == body
-        coverage['canonical_directions'].clear()
-        assert workflows.preset_coverage_for_root(root, catalog=catalog, include_historical=True) == body
-        with pytest.raises(ValueError, match='differs from the frozen workflow root'):
-            workflows.preset_coverage_for_root(
-                {**root, 'digest': '0' * 64}, preset_id=_SPECIALIST_PRESET, catalog=catalog, include_historical=True,
-            )
-        # Historical renamed preset IDs resolve strictly on readback and never on new admission.
-        assert workflows.preset_coverage_for_root(
-            root, preset_id='training-optimization-specialists', catalog=catalog, include_historical=True,
-        ) == body
-    assert 'training-optimization-specialists' not in catalog
-    assert workflows.preset_coverage('training-optimization-specialists') is None
-    assert workflows.preset_coverage('training-optimization-specialists', include_historical=True) == catalog[_SPECIALIST_PRESET]['coverage']
-    current_root = catalog[_SPECIALIST_PRESET]['root']
-    assert workflows.preset_coverage_for_root(
-        current_root, preset_id='training-optimization-specialists', catalog=catalog, include_historical=True,
-    ) == catalog[_SPECIALIST_PRESET]['coverage']
-    with pytest.raises(ValueError, match='differs from the frozen workflow root'):
-        workflows.preset_coverage_for_root(
-            current_root, preset_id='training-optimization-specialists', catalog=catalog, include_historical=False,
-        )
-
-
-@pytest.mark.parametrize(('damage', 'error'), [
-    ('mismatched-body', 'coverage differs from the historical binding'),
-    ('missing-body', 'refers to a missing coverage body'),
-    ('unbound-body', 'declares an unbound historical coverage body'),
-    ('empty-bindings', 'must be a nonempty list of bindings'),
-    ('duplicate-root', 'multiple coverage bindings'),
-    ('other-current-root', 'declares a current workflow root as historical'),
-    ('other-preset-duplicate-root', 'Multiple presets declare coverage for the same historical workflow root'),
-])
-def test_invalid_historical_bindings_fail_listing_and_partial_lookup(monkeypatch, damage, error):
-    catalog = workflows.presets_by_id()
-    shipped = workflows._preset_catalog()
-    historical = shipped[_SPECIALIST_PRESET]['historical_coverage']
-    other = 'training-flow-map'
-    if damage == 'mismatched-body':
-        historical['bodies'][_HISTORICAL_COVERAGE_SHA256]['min_specialists'] = 2
-    elif damage == 'missing-body':
-        historical['bindings'][0]['coverage_sha256'] = '0' * 64
-    elif damage == 'unbound-body':
-        spare = {**historical['bodies'][_HISTORICAL_COVERAGE_SHA256], 'min_specialists': 2}
-        historical['bodies'][canonical_sha256(spare)] = spare
-    elif damage == 'empty-bindings':
-        historical['bindings'].clear()
-    elif damage == 'duplicate-root':
-        historical['bindings'].append(deepcopy(historical['bindings'][0]))
-    elif damage == 'other-current-root':
-        historical['bindings'][0]['root'] = catalog[other]['root']
-    else:
-        shipped[other]['historical_coverage'] = deepcopy(historical)
-    monkeypatch.setattr(workflows, '_preset_catalog', lambda: shipped)
-
-    with pytest.raises(ValueError, match=error):
-        workflows.presets()
-    with pytest.raises(ValueError, match=error):
-        workflows.preset_coverage_for_root(
-            catalog[other]['root'], preset_id=other, catalog={other: catalog[other]}, include_historical=True,
-        )
-
-
 @pytest.mark.parametrize('selectors', [['../ergora-architecture-reviewer'], ['ergora-architecture-reviewer'] * 2])
 def test_invalid_bundle_selectors_are_rejected_before_publication(tmp_path, monkeypatch, selectors):
     shipped = workflows._preset_catalog()
@@ -1037,68 +711,6 @@ def test_invalid_bundle_selectors_are_rejected_before_publication(tmp_path, monk
     with pytest.raises(ValueError, match='canonical lowercase kebab identifier|duplicate Bundled preset agent selector'):
         workflows.install_preset(state, name)
     assert all(not library.exists() for library in _definition_libraries(state))
-
-
-def test_validate_preset_coverage_rejects_malformed_declarations():
-    valid = workflows.preset_coverage('training-optimization')
-    assert valid is not None
-
-    def _check_invalid(mutator, match: str) -> None:
-        broken = deepcopy(valid)
-        mutator(broken)
-        with pytest.raises(ValueError, match=match):
-            workflows._validate_preset_coverage(
-                'training-optimization',
-                broken,
-                known_presets=set(_PRESET_BUNDLE_DIGESTS),
-            )
-
-    _check_invalid(lambda c: c.__setitem__('active_specialist_leaves', True), 'non-negative integer')
-    _check_invalid(lambda c: c.__setitem__('min_specialists', True), 'non-negative integer')
-    _check_invalid(lambda c: c.__setitem__('kind', 'custom'), 'kind')
-    _check_invalid(lambda c: c.__setitem__('active_specialist_leaves', 3), 'must equal optional_domain_groups count')
-    _check_invalid(lambda c: c.__setitem__('min_specialists', 0), '1 <= min_specialists')
-    _check_invalid(lambda c: c.__setitem__('min_specialists', 5), '1 <= min_specialists')
-    _check_invalid(lambda c: c.__setitem__('recommended_preset', 'no-such-preset'), 'unknown preset')
-    _check_invalid(lambda c: c.__setitem__('extra_key', 1), 'keys mismatch')
-    _check_invalid(lambda c: c.pop('review_leaf'), 'keys mismatch')
-    _check_invalid(lambda c: c['canonical_directions'].reverse(), 'sorted')
-    _check_invalid(
-        lambda c: c['optional_domain_groups']['moe-comm']['direction_ids'].append('unknown-dir'),
-        'unknown canonical directions',
-    )
-    _check_invalid(
-        lambda c: c['optional_domain_groups']['moe-comm']['direction_ids'].append('kernel'),
-        'more than once',
-    )
-    _check_invalid(
-        lambda c: c['optional_domain_groups']['pipeline-schedule']['direction_ids'].clear(),
-        'must be non-empty',
-    )
-    _check_invalid(
-        lambda c: c['optional_domain_groups']['moe-comm']['direction_ids'].pop(),
-        'does not cover all canonical_directions',
-    )
-    _check_invalid(
-        lambda c: c['optional_domain_groups']['moe-comm'].__setitem__('leaf_path', 'specialists/moe-comm'),
-        'root-anchored leaf path',
-    )
-    _check_invalid(
-        lambda c: c['optional_domain_groups']['moe-comm'].__setitem__('leaf_path', 'root/probe/inventory'),
-        'duplicates another declared leaf',
-    )
-    _check_invalid(
-        lambda c: c['optional_domain_groups']['moe-comm']['depends_on'].append('root/specialists/moe-comm'),
-        'cannot depend on itself',
-    )
-    _check_invalid(
-        lambda c: c['optional_domain_groups']['moe-comm']['depends_on'].append('root/missing/leaf'),
-        'undeclared leaf',
-    )
-    _check_invalid(
-        lambda c: c['required_leaves'][0]['depends_on'].append('root/specialists/moe-comm'),
-        'cycle',
-    )
 
 
 def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_path):
@@ -1240,7 +852,7 @@ def test_preset_skill_audit_contracts_and_rubric_clauses():
     """Verify every audited preset Skill contract fix, sharpened rubric, and exit-code preservation clause."""
     # Missing baseline/source identity admits a legal non-JSON/null output without inventing digests.
     flow_map_skill = (
-        _PRESETS_ROOT / 'agents' / 'ergora-training-flow-analyst' / 'skills' / 'ergora-training-flow-map' / 'SKILL.md'
+        _PRESETS_ROOT / 'skills' / 'ergora-training-flow-map' / 'SKILL.md'
     ).read_text(encoding='utf-8')
     assert 'When both `baseline.raw_sha256` and `source.source_sha256` are supplied' in flow_map_skill
     assert 'do not emit the JSON object or invent a digest' in flow_map_skill
@@ -1299,17 +911,6 @@ def test_preset_skill_audit_contracts_and_rubric_clauses():
     assert 'in `static-only`, record unverified external PR-description or requirements test/CI prose under `limitations`' in test_quality
     assert 'In `verified-ci`, or for committed verification artifacts and in-run handoff claims' in test_quality
 
-    # All 4 domain analyst Skills preserve statically provable source/config defects when runtime traces are absent.
-    for agent_name in (
-        'ergora-domain-kernels-compile-analyst',
-        'ergora-domain-moe-comm-analyst',
-        'ergora-domain-parallel-memory-analyst',
-        'ergora-domain-pipeline-schedule-analyst',
-    ):
-        text = (_PRESETS_ROOT / 'agents' / agent_name / 'skills' / agent_name / 'SKILL.md').read_text(encoding='utf-8')
-        assert 'still report statically provable source or config defects' in text
-        assert 'source, or config, return only' in text
-
     # Measurement-reviewer cleanly partitions proposal-readiness vs measured-adoption and requires a terminal receipt.
     measurement = (
         _PRESETS_ROOT / 'agents' / 'ergora-measurement-reviewer' / 'skills' / 'ergora-measurement-reviewer' / 'SKILL.md'
@@ -1320,7 +921,7 @@ def test_preset_skill_audit_contracts_and_rubric_clauses():
 
     # Optimization-report keeps response contract and preserves command exit status.
     opt_report = (
-        _PRESETS_ROOT / 'agents' / 'ergora-optimization-report-author' / 'skills' / 'ergora-optimization-report' / 'SKILL.md'
+        _PRESETS_ROOT / 'skills' / 'ergora-optimization-report' / 'SKILL.md'
     ).read_text(encoding='utf-8')
     assert 'Return `markdown`, `html`, `sources` and `limitations` in the existing response string.' in opt_report
     assert 'preserve exit status in any quoted diagnostic command' in opt_report.lower()
@@ -1433,77 +1034,21 @@ def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(t
     assert '$ERGORA_ROUND_EVIDENCE_DIR' not in review_section
 
 
-def test_sync_rejects_in_place_leaf_projections_change_and_deletion_without_version_bump(tmp_path):
+@pytest.mark.parametrize('change', ['weaken', 'remove'])
+def test_sync_rejects_in_place_leaf_projections_change_and_deletion_without_version_bump(tmp_path, change):
     tree = Path(shutil.copytree(_PRESETS_ROOT, tmp_path / 'presets'))
     manifest = tree / 'presets.json'
     catalog = json.loads(manifest.read_bytes())
-    catalog['presets']['training-optimization-fork']['leaf_projections']['root/propose'] = 'lead_calibration'
+    fork = catalog['presets']['training-optimization-fork']
+    if change == 'remove':
+        del fork['leaf_projections']
+    else:
+        fork['leaf_projections']['root/propose'] = 'lead_calibration'
     manifest.write_text(json.dumps(catalog, indent=2) + '\n', encoding='utf-8')
     before = _preset_bytes(tree)
     result = _sync_presets('--write', '--root', tree, '--baseline', _PRESETS_ROOT, expected=2)
     assert 'Changing leaf_projections for a released root requires a new workflow version' in result
     assert _preset_bytes(tree) == before
-
-    catalog = json.loads((_PRESETS_ROOT / 'presets.json').read_bytes())
-    del catalog['presets']['training-optimization-fork']
-    manifest.write_text(json.dumps(catalog, indent=2) + '\n', encoding='utf-8')
-    before_del = _preset_bytes(tree)
-    result_del = _sync_presets('--write', '--root', tree, '--baseline', _PRESETS_ROOT, expected=2)
-    assert 'required for released leaf_projections lookup' in result_del
-    assert _preset_bytes(tree) == before_del
-
-
-@pytest.mark.parametrize(('damage', 'error'), [
-    ('mismatched-body', 'leaf_projections differs from the historical binding'),
-    ('missing-body', 'refers to a missing leaf_projections body'),
-    ('unbound-body', 'declares an unbound historical leaf_projections body'),
-    ('empty-bindings', 'must be a nonempty list of bindings'),
-    ('duplicate-root', 'multiple leaf_projections bindings'),
-    ('current-root', 'declares a current workflow root as historical'),
-    ('other-preset-duplicate-root', 'Multiple presets declare leaf_projections for the same historical workflow root'),
-])
-def test_invalid_historical_leaf_projections_fail_listing_and_lookup(monkeypatch, damage, error):
-    catalog = workflows.presets_by_id()
-    shipped = workflows._preset_catalog()
-    body = {
-        'root/calibrate': 'lead_calibration',
-        'root/propose': 'blind_problem_brief',
-        'root/review': 'reviewer_factual_manifest',
-    }
-    body_sha = canonical_sha256(body)
-    hist_root = {
-        'kind': 'workflow',
-        'id': 'ergora-training-optimization-fork',
-        'version': '0.9.0',
-        'digest': '1' * 64,
-    }
-    historical = {
-        'bindings': [{'root': deepcopy(hist_root), 'leaf_projections_sha256': body_sha}],
-        'bodies': {body_sha: deepcopy(body)},
-    }
-    shipped['training-optimization-fork']['historical_leaf_projections'] = historical
-    other = 'training-flow-map'
-    if damage == 'mismatched-body':
-        historical['bodies'][body_sha]['root/calibrate'] = 'default'
-    elif damage == 'missing-body':
-        historical['bindings'][0]['leaf_projections_sha256'] = '0' * 64
-    elif damage == 'unbound-body':
-        spare = {**body, 'root/calibrate': 'default'}
-        historical['bodies'][canonical_sha256(spare)] = spare
-    elif damage == 'empty-bindings':
-        historical['bindings'].clear()
-    elif damage == 'duplicate-root':
-        historical['bindings'].append(deepcopy(historical['bindings'][0]))
-    elif damage == 'current-root':
-        historical['bindings'][0]['root'] = catalog[other]['root']
-    else:
-        shipped[other]['historical_leaf_projections'] = deepcopy(historical)
-    monkeypatch.setattr(workflows, '_preset_catalog', lambda: shipped)
-
-    with pytest.raises(ValueError, match=error):
-        workflows.presets()
-    with pytest.raises(ValueError, match=error):
-        workflows.preset_leaf_projections_for_root(hist_root, catalog={other: catalog[other]}, include_historical=True)
 
 
 @pytest.mark.parametrize(('mutation', 'error'), [

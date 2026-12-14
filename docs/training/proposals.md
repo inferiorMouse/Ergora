@@ -24,44 +24,21 @@ Keep generator reports with the candidate. Verify its correctness and performanc
 
 ## Optional experiment-expert proposals
 
-Install `training-optimization` for the seven-leaf, four-stage read-only proposal graph. The runtime probe precedes parallel screening in four domains, cross-domain synthesis, and independent measurement review. See [domain ownership and leaf paths](specialists.md). The design and review leaves select the backends and effort declared by `ergora-experiment-designer@2.1.10` and `ergora-measurement-reviewer@2.0.15`.
+Use the optimization loop to test a falsifiable proposal. Record the effective runtime settings and evidence gaps first.
 
 For each intervention, record its source or measurement evidence, invariants, budget, stop conditions and rollback procedure. Mark missing measurements explicitly.
 
 ## Source-anchored flow maps
 
 ```bash
-ergora workflow install-preset training-flow-map
-ergora workflow show ergora-training-flow-map 1.1.8 --material
+ergora workflow autopilot start autopilot.yaml --workspace-dir "$WORKTREE" --leaf-skill root/plan=ergora-training-flow-map
 ```
 
-This root provides independent read-only leaf `root/map`, with Agent `ergora-training-flow-analyst@1.1.7`. Generate grant/manifest for root `ergora-training-flow-map@1.1.8` through [complete manifest and single-leaf input](../definitions/workflows/leaf-calls.md#prepare-complete-single-leaf-input), supplying complete training entry points, callers, actual configuration, requirements and existing original reports. Complete `review read` results from an [exact local package](../review/materials.md) can also serve as task. The Skill is self-contained without external attachments and supports authenticated backends' `text-only` mode.
-
-```bash
-ergora workflow prepare-from-manifest ./flow-map-manifest root/map \
-  --task ./full-training-source.json --directory ./flow-map-input --max-prompt-bytes 1000000
-ergora workflow run-input my-project ./flow-map-input --backend codex \
-  --mode text-only --timeout 600
-```
-
-The original run response retains three artifacts: source-anchored algorithm map, execution/communication/parallel-dependency map, and key-state lifecycle table. It also supplies necessary dependencies, falsifiable redundancy-removal hypotheses and minimal additional-evidence requests. It distinguishes read source, inference, configuration declarations and actual runtime; missing external modules/traces explicitly make maps incomplete. Identical code, mathematical zero terms or repeated storage require checking producers/consumers, gradients/collectives, versions and lifecycles before removal; appearance alone is insufficient.
-
-Preserve original reference and workload/semantics first; the original runner then fixes comparable baseline and measurements. Maps themselves prove no bottleneck, implemented parallelism or gain. Explicitly hand this leaf's complete original result to design/diagnosis experts; it never automatically invokes later nodes. Kernel-expert assessment remains in the new overall path below and may conclude no kernel change is needed. Select actual decoupling/redundancy, memory, communication, host-scheduling or operator interventions by evidence. Original owners retain multi-round execution; this leaf replaces neither training nor adoption approval.
+Select `training-optimization-loop` in the profile. The planner traces algorithm, dependencies and state lifetimes. A formal map port still requires both original digests.
 
 ## Organize complete proposals around bottlenecks
 
-In `proposal-inputs.json`, put the complete request, original source, effective configuration and comparable baseline in the root `task` object. Prepare a read-only grant through the [complete manifest procedure](../definitions/workflows/compose.md#save-and-share-a-complete-composition) and use the returned manifest digest.
-
-```bash
-ergora workflow install-preset training-optimization
-ergora workflow prepare-manifest ergora-training-specialist-proposal 1.0.14 \
-  --grant ./proposal-grant.json --directory ./proposal-manifest
-ergora workflow run PROJECT ./proposal-manifest --manifest-digest MANIFEST_SHA256 \
-  --inputs ./proposal-inputs.json --directory ./original-proposal-run \
-  --max-prompt-bytes 500000 --timeout 600 --recoverable
-```
-
-The graph passes complete original results through its declared ports. Read the original run with `ergora run graph inspect`. For an explicit single-leaf call, supply the complete predecessor results and their identities yourself. Measurement review distinguishes proposal readiness from measured adoption and retains no-gain, noise, failed and unknown outcomes.
+Supply the request, original source, effective configuration and comparable baseline. Use matched unprofiled timings and independent quality evidence for claims.
 
 ## When to refresh measurements and profiles
 

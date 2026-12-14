@@ -2,7 +2,13 @@
 
 English · [简体中文](../zh-CN/delivery/bundled-presets.md) · [Current plan](../PLAN.md)
 
-The bundled presets cover specialist training optimization, closed-loop Stage-2 training optimization, optional blind optimization proposals with bounded calibration, closed-loop Stage-2 planning/development and skill-composable troubleshooting, orthogonal engineering review, training flow mapping, evidence reporting, optimization reporting and Stage-2 template authoring.
+## Choosing a preset
+
+The seven presets are `dev-loop`, `troubleshoot-loop`, `engineering-review`, `training-optimization-loop`, `training-optimization-fork`, `evidence-report` and `template-forge`. Add a top-level preset only for a different graph topology, permission boundary or host projection or state-machine contract such as blind isolation or `revise_from`. When only domain instructions or templates differ, attach a shared Skill to the same graph.
+
+See [retired presets](retired-presets.md) for migration. Attach `--leaf-skill root/author=ergora-optimization-report` to `evidence-report` or `--leaf-skill root/plan=ergora-training-flow-map` to `training-optimization-loop`.
+
+Source checks covered installation, per-leaf attachment, blind isolation, Job scoring, receipt recovery and handoff. Shared temporary directory cleanup hit busy filesystem entries. Separate scratch directories isolated the test groups. Checks covered the revised callers and simulated read delivery. Extended default deadlines now require their original frozen policy. An installed fork with an unbound blind proposer fails before dispatch.
 
 ## Opt-in compaction
 
@@ -36,7 +42,7 @@ The `ergora-orthogonal-review@1.0.14` refinement (`ergora-test-quality-reviewer@
 
 ## Project Skills and optimization presets
 
-[Autopilot](../operations/autopilot.md) resolves Skills by project and tree digest and reopens only frozen copies. Blind proposers reject extra Skills. The starter selects the training optimization loop. The seven-leaf specialist preset keeps nineteen directions and uses `fsdp-sharding` in the parallel memory group.
+[Autopilot](../operations/autopilot.md) freezes project Skills by digest and rejects extra Skills on blind proposers. The starter selects the optimization loop.
 
 Linux source tests covered CLI and profile selection, resume after moving the project head and removing the original copy, and attachment access by selected leaves. All thirteen prior root bindings and twelve historical coverage bodies matched the previous bytes. A specialist handoff test exposed missing leaves and malformed coverage reaching the scheduler and loop classifier before validation. After correction, 22 focused handoff, workspace, blind proposal and Skill checks passed. Live model behavior and training performance remain unmeasured.
 
@@ -48,7 +54,7 @@ The five Linux source suites passed 378 tests, including 156 Task MCP cases. Pre
 
 Autopilot and independent leaf calls prefer Task MCP when the selected backend and host support it. Admission explains any fallback to text-only. Required frozen evidence still needs a native Task MCP route. Standalone graphs and historical replay retain text-only execution.
 
-The two report authors, training flow analyst, and runtime probe analyst accept medium and high effort. Their default requests stay at xhigh. For a fixed-tier model, an effort-only override selects the matching variant in the same family. Both report Skills default to concise Markdown with an empty HTML field. The troubleshooting workflow uses the diagnostic agent’s own Skill attachment.
+The report author returns Markdown with an empty HTML field unless HTML is requested. Only the diagnostician receives the troubleshooting Skill by default.
 
 Linux source checks covered profile round trips, CLI and HTTP admission, frozen input delivery, workspace access, graph replay and installed preset resources. The focused mode and preset run passed 92 cases, and 26 selected Task MCP, projection and workspace cases passed. Preset synchronization, Ruff and production Pyright passed. Live model quality and token savings remain unmeasured.
 
@@ -60,7 +66,7 @@ Install the optional fork with `ergora workflow install-preset training-optimiza
 
 Install `template-forge` with `ergora workflow install-preset template-forge`. Grant a clean git workspace (`--workspace-dir`), supply the caller's task and SOTA/domain references, and run the closed loop (`revise_from: root/author-and-pack`). The workspace author (`ergora-template-author@2.0.3`, `workspace-task-mcp`) researches, writes files directly, runs `sync_presets.py` and tests, and executes real adversarial defect + clean-control pair checks in isolated scratch outside git. The required read-only auditor (`ergora-template-stress-auditor@2.0.1`, `task-mcp`) verifies the host-captured `workspace/ws-*.md` receipt, git diff, sync/test outputs, and empirical stress-test results before returning `result.decision`. The external evaluator owns final grading and promotion.
 
-The current root `ergora-template-forge@2.0.4` carries the shared method at `skills/ergora-template-forge/SKILL.md` with a 262,144-byte material budget and `workspace-loop` runtime defaults. Live model quality and promotion require separate evaluation on the frozen suite.
+The current root `ergora-template-forge@2.0.5` carries the shared method at `skills/ergora-template-forge/SKILL.md` with a 262,144-byte material budget and `workspace-loop` runtime defaults. Live model quality and promotion require separate evaluation on the frozen suite.
 
 Install `dev-loop` with `ergora workflow install-preset dev-loop`. Grant a clean git workspace (`--workspace-dir`), supply the task, and run the closed loop (`ergora-dev-loop@1.0.8`, `revise_from: root/develop`, `workspace-loop` runtime defaults, 262,144-byte material budget). The workspace implementer (`ergora-dev-implementer@1.0.5`, `codex` `gpt-6.3-astra` `high`, `workspace-task-mcp`, attaching the shared `ergora-dev-refactor` Skill plus its embedded `ergora-dev-implementer` Skill) dynamically plans from live callers, implements one minimal single-source slice with RED->GREEN tests (or honors an explicit diagnosis-only / no-change task), commits cleanly, and writes post-commit HEAD-stamped verification logs into `$ERGORA_ROUND_EVIDENCE_DIR`. The required read-only reviewer (`ergora-dev-reviewer@1.0.6`, `gemini-4-neon-xhigh`, `task-mcp`) verifies host-captured `workspace/ws-*.md` and the automatic `repo/` snapshot at `round_end_head` (including untouched-file peer `grep`, HEAD-stamp parity, failure-path/rollback checks, and clean git status) before returning `result.decision` (`approve` or `request-changes`). For root-cause troubleshooting where upfront read-only diagnosis and hypothesis planning should lead before any workspace edits, install `troubleshoot-loop` (`ergora-troubleshoot-loop@1.0.4`, `revise_from: root/develop`): `root/diagnose` (`ergora-root-cause-diagnostician@1.0.3`, `gemini-4-neon-xhigh`, `task-mcp` with an auto-frozen baseline `repo/` snapshot) produces competing hypotheses and the cheapest discriminating probe/RED plan, `root/develop` (`ergora-dev-implementer@1.0.5`, `codex` `gpt-6.3-astra` `high`, `workspace-task-mcp`) executes probes and fixes, and `root/review` (`ergora-dev-reviewer@1.0.6`, `gemini-4-neon-xhigh`, `task-mcp`) independently audits the post-edit candidate; only `root/diagnose` receives the `ergora-root-cause-diagnosis` Skill. Alternatively, `dev-loop` still supports composing `ergora-root-cause-diagnosis` via `--leaf-skill`.
 
@@ -90,7 +96,7 @@ A retry checks the original project, attempt ID, input digest and terminal failu
 
 Packet context follows the candidate tree, or the comparison tree when the file was deleted. The summary names the selected revision, path, attachment and digest. Logs retain their original bytes and unverified status. A conflicting declared HEAD produces an admission warning.
 
-The flow-map root is now 1.1.4 and the orthogonal review root is 1.0.5. The flow analyst receives the machine-readable payload contract. Reviewers can supply structured findings for grouped CLI display. The host identifies its own workflow-port scope in newly prepared operator inputs.
+At that release the flow-map root was 1.1.4 and the orthogonal review root is 1.0.5. The flow analyst receives the machine-readable payload contract. Reviewers can supply structured findings for grouped CLI display. The host identifies its own workflow-port scope in newly prepared operator inputs.
 
 Re-reading three sealed packets reproduced the explicit context file and all three original logs byte for byte. Only the log declaring another commit produced a HEAD warning. For a five-attempt run, the journal summed to 403,780 ms including the timeout. Its four completed outputs accounted for 253,726 ms.
 
@@ -100,7 +106,7 @@ Ruff and the repository's complexity targets passed. Pyright reported zero error
 
 ### Earlier specialist measurements
 
-The specialist root advanced from 1.0.2 to 1.0.3. With each root's published permissions and limits, compiled static material across seven leaves fell from 75,563 to 55,869 bytes. Training flow mapping fell from 10,236 to 6,944 bytes, evidence reporting from 9,012 to 6,196 and optimization reporting from 24,430 to 18,303. The catalog preserves each former specialist root's original coverage for handoff verification.
+The specialist root advanced from 1.0.2 to 1.0.3. With each root's published permissions and limits, compiled static material across seven leaves fell from 75,563 to 55,869 bytes. Training flow mapping fell from 10,236 to 6,944 bytes, evidence reporting from 9,012 to 6,196 and optimization reporting from 24,430 to 18,303. That release retained earlier coverage for handoff verification.
 
 All 933 source tests across 11 modules passed, including frozen preset closures, task MCP, Autopilot handoff and recovery, governance and architecture checks. The handoff regression cases replace a file with identical bytes during the read and verify that its changed identity is rejected. Ruff and Pyright passed on all 12 changed Python files. Independent review checked the staged implementation and the corrected scheduler interruption test.
 

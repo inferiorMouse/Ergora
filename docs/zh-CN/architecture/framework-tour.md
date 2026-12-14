@@ -4,7 +4,7 @@
 
 ## 冻结输入
 
-用 `ergora workflow presets` 从十个预设中选择。安装会解析版本化根定义、嵌套工作流、Agent 及共享 Skill。按授权生成预览，检查展开路径，再冻结该预览摘要。后续准入使用清单固定的输入。[快速上手](../getting-started.md)
+用 `ergora workflow presets` 从七个预设中选择。安装会解析版本化根定义、嵌套工作流、Agent 及共享 Skill。按授权生成预览，检查展开路径，再冻结该预览摘要。后续准入使用清单固定的输入。[快速上手](../getting-started.md)
 
 ## 分派就绪叶节点
 

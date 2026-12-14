@@ -458,27 +458,14 @@ def test_pre_policy_executor_grant_and_new_admission(campaign):
     writer = run["leaves"][1]
     assert _agent_receipts.extended_wall_grant(run, writer) == 7200
     path = writer["path"]
-    historical = {
-        "instances": [
-            {
-                "kind": "workflow",
-                "path": "root",
-                "ref": {
-                    "kind": "workflow",
-                    "id": "ergora-training-optimization-loop",
-                    "version": "1.0.0",
-                    "digest": "8292ef1db7bb4a3272276b7950a92a6fcbde851a759d4bf61e32bb845300d23a",
-                },
-            }
-        ]
-    }
+    run_dir = _store.run_dir(state, run["run_id"])
     policy = run["admission"]["resolved_timeouts"][path]
-    with pytest.raises(ValueError, match="extended timeout grant differs"):
-        _dispatch._frozen_timeout_policy(run, path, composition=historical)
+    assert _dispatch._frozen_timeout_policy(run, path, run_dir=run_dir) == policy
+    with pytest.raises(ValueError, match="requires a frozen timeout policy"):
+        _dispatch._frozen_timeout_policy(run, path)
     policy["leaf_timeout_seconds"]["value"] = 4200
-    policy["inactivity_timeout_seconds"]["value"] = 1200
-    assert _dispatch._frozen_timeout_policy(run, path, composition=historical) == policy
-    assert _agent_receipts.extended_wall_grant(run, writer) == 4200
+    with pytest.raises(ValueError, match="timeout policies differ from the original admission"):
+        _dispatch._frozen_timeout_policy(run, path, run_dir=run_dir)
 
 
 @pytest.mark.parametrize("sequence", [

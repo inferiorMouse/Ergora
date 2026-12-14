@@ -14,7 +14,7 @@ Ergora 将项目目标、角色、允许的变更、可信检查与独立审查�
 
 ## 快速开始
 
-阅读[新手入门指南](docs/zh-CN/getting-started.md)，从当前源码安装 Ergora，用 `training-flow-map` 分析合成源码，并核验保存的输入与运行回执。
+阅读[新手入门指南](docs/zh-CN/getting-started.md)，从当前源码安装 Ergora，用 `evidence-report` 分析合成源码，并核验保存的输入与运行回执。
 
 在 Linux 上使用 Git、Python 3.11+ 和 venv/pip。将当前源码克隆到新目录。
 

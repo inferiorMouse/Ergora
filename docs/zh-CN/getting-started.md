@@ -2,7 +2,7 @@
 
 [English](../getting-started.md) · 简体中文 · [文档](../README.zh-CN.md)
 
-使用随包的 `training-flow-map` 工作流分析一份合成训练源码。安装预设、预览工作流和校验输入均可离线进行。运行叶节点还需要已完成认证的 [Codex CLI](agents/configuration.md#安装与认证-agent-cli)。
+使用随包的 `evidence-report` 工作流分析一份合成训练源码。安装预设、预览工作流和校验输入均可离线进行。运行叶节点还需要已完成认证的 [Codex CLI](agents/configuration.md#安装与认证-agent-cli)。
 
 ## 1. 安装当前源码
 
@@ -24,7 +24,7 @@ ergora --version
 ergora workflow presets
 ```
 
-目录列出十个组合预设。参阅[内置领域组合](definitions/workflows/compose.md#使用内置领域组合)。
+目录列出七个组合预设。参阅[内置领域组合](definitions/workflows/compose.md#使用内置领域组合)。
 
 默认 `control` 安装配置在 `~/.local/share/ergora-app/venv` 创建虚拟环境并安装 `web` 依赖，在 `~/.local/bin/ergora` 安装启动器。
 
@@ -58,7 +58,7 @@ ergora project add demo-opt --repo "$WORK_DIR/demo-repo"
 安装预设并保存只读授权。授权允许读取工作区和定义，关闭写入、shell 与网络工具。
 
 ```bash
-ergora workflow install-preset training-flow-map
+ergora workflow install-preset evidence-report
 cat > "$WORK_DIR/grant.json" <<'EOF'
 {
   "schema_version": 1,
@@ -66,18 +66,18 @@ cat > "$WORK_DIR/grant.json" <<'EOF'
   "limits": {"depth": 8, "instances": 16, "concurrency": 4, "material_bytes": 262144}
 }
 EOF
-ergora workflow preview ergora-training-flow-map 1.1.5 --grant "$WORK_DIR/grant.json" \
+ergora workflow preview ergora-evidence-report 1.0.8 --grant "$WORK_DIR/grant.json" \
   > "$WORK_DIR/preview.json"
 ```
 
-在预览中确认 `root/map` 及其权限，再按预览的准确摘要冻结清单。
+在预览中确认 `root/author` 及其权限，再按预览的准确摘要冻结清单。
 
 ```bash
 read_receipt_field() {
   python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$1" "$2"
 }
 PREVIEW_SHA="$(read_receipt_field "$WORK_DIR/preview.json" preview_sha256)"
-ergora workflow freeze-manifest ergora-training-flow-map 1.1.5 \
+ergora workflow freeze-manifest ergora-evidence-report 1.0.8 \
   --grant "$WORK_DIR/grant.json" --preview-sha256 "$PREVIEW_SHA" \
   > "$WORK_DIR/manifest-receipt.json"
 MANIFEST_PATH="$(read_receipt_field "$WORK_DIR/manifest-receipt.json" path)"
@@ -118,8 +118,8 @@ task = {
     "task": (
         "Map this synthetic source with line anchors. Record dependencies, "
         "unmeasured facts and the baseline fields to measure before a "
-        "performance claim. Return the typed source map when the supplied "
-        "code is enough. Use the supplied exact source and baseline hashes."
+        "performance claim. Cite the supplied exact source and baseline hashes "
+        "in the report's sources."
     ),
     "source": {
         "path": "train.py",
@@ -137,7 +137,7 @@ PY
 ```
 
 ```bash
-ergora workflow prepare-from-manifest "$MANIFEST_PATH" root/map \
+ergora workflow prepare-from-manifest "$MANIFEST_PATH" root/author \
   --task "$WORK_DIR/task.json" --directory "$WORK_DIR/flow-input" --max-prompt-bytes 65536 \
   > "$WORK_DIR/flow-prepare.json"
 INPUT_DIGEST="$(read_receipt_field "$WORK_DIR/flow-prepare.json" digest)"
@@ -156,7 +156,7 @@ RUN_ID="$(read_receipt_field "$WORK_DIR/flow-run.json" id)"
 ergora run graph leaf demo-opt "$RUN_ID" > "$WORK_DIR/original-run.json"
 ```
 
-打开原运行记录。检查 `run.status` 为 `succeeded`，且 `input.available`、`result.available` 和 `prompt.input_compared` 均为 true。在 `result.document.artifacts.response` 中核对 `training-flow-map` 结果的 `source_sha256` 和 `baseline_sha256` 与任务输入一致，并审阅流图与证据缺口。若调用失败并返回运行 ID，请读取该原运行记录。
+检查 `run.status` 为 `succeeded`，且 `input.available`、`result.available`、`prompt.input_compared` 均为 true。将 `result.document.artifacts.response` 解析为 JSON。核对 `sources` 中的标识与原任务是否一致，再阅读 `markdown` 和 `limitations`。
 
 使用已保存的流图[准备专家提案](training/proposals.md)，或[审查候选](development/run-and-recover.md)。
 
@@ -172,7 +172,7 @@ ergora run graph leaf demo-opt "$RUN_ID" > "$WORK_DIR/original-run.json"
 
 ### 3.2 运行角色与权限边界
 
-流图叶节点分析输入源码。要迭代优化训练，请用 `ergora workflow autopilot init` 生成默认的 [`training-optimization-loop` 配置](operations/autopilot.md)。如需只读筛查，可选择七叶[优化专家](training/specialists.md)预设 `training-optimization`，并用 `specialist_groups: [parallel-memory]` 聚焦并行与显存问题。
+迭代训练优化时，使用干净工作区与 `training-optimization-loop`，再挂载 `--leaf-skill root/plan=ergora-training-flow-map` 分析源码和状态生命周期。
 
 ### 3.3 状态与可核验的证据回执
 
@@ -183,7 +183,7 @@ ergora run graph leaf demo-opt "$RUN_ID" > "$WORK_DIR/original-run.json"
 preview_sha256
   -> manifest digest (execution_authorized: false)
   -> leaf input_digest (pins task.json + prompt + Skills, formal_execution_authorized: false)
-  -> run graph leaf (run.status: succeeded, input.available: true, result.available: true, kind: training-flow-map)
+  -> run graph leaf (run.status: succeeded, input.available: true, result.available: true)
 ```
 
 若运行成功，请核对原结果中的源码及基线摘要。
@@ -217,7 +217,7 @@ ergora ui web
 
 Ergora 将三类决定彼此隔离，因此任何 Agent 消息都不会自动授予批准。
 
-1. **提案**通过 `training-optimization` 在只读权限下给出优化建议。
+1. **提案**使用只读的 `evidence-report` 汇总所提供的证据。
 2. **执行**需要为选定的作业请求显式授权。
 3. **采用**需要项目负责人核对该候选的实测结果与正确性检查。
 
@@ -228,8 +228,8 @@ Ergora 将三类决定彼此隔离，因此任何 Agent 消息都不会自动授
 ### 5.1 组合继承、依赖与命名端口
 
 1. 结构祖先向每个后代提供完整指令、Skill 和上下文，权限下行收窄。
-2. `depends_on` 约束执行顺序。例如，训练专家组依赖运行时探针。
-3. 命名端口按声明传递原结果。例如，领域组结果经 `specialists` 端口交给综合与测量审查。
+- **控制依赖**规定执行顺序。执行节点等待规划节点完成。
+- **命名数据端口**传递原始结果。审查节点接收执行结果。
 
 参阅[组合与冻结工作流](definitions/workflows/compose.md)及[工作流数据与执行合同](definitions/workflows/contracts.md)。
 
@@ -278,9 +278,9 @@ flowchart LR
 | 采集 PR/MR 审查证据或执行复盘改进 | [审查材料](review/materials.md) · [改进工作流](improvement/workflow.md) |
 
 <details>
-<summary>历史入门演示</summary>
+<summary>证据报告清单示例</summary>
 
-此演示记录了[提交 8077f920](https://github.com/inferiorMouse/Ergora/blob/8077f92070bcb5cf2de975a42fe3bf1c0d6275ae/docs/zh-CN/getting-started.md)的五叶入门流程。
+下图摘录当前命令输出。[早期五叶教程](https://github.com/inferiorMouse/Ergora/blob/8077f92070bcb5cf2de975a42fe3bf1c0d6275ae/docs/getting-started.md)保留原始流程。
 
 ![Ergora 快速上手终端示范](../assets/demos/quickstart-flow.svg)
 

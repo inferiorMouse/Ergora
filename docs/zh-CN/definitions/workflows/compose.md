@@ -286,14 +286,13 @@ ergora workflow run my-project ./conditional-review-manifest --manifest-digest M
 
 |预设|当前工作流根|用途|
 |---|---|---|
-| `training-optimization` | `ergora-training-specialist-proposal@1.0.14` | 运行时探针、四个并行领域专家、跨域综合与独立测量审查，覆盖十九个规范方向。[方向选择](../../training/specialists.md) |
-| `engineering-review` | `ergora-orthogonal-review@1.0.14` | 对同一候选执行架构、代码质量、行为正确性和测试质量四项必需审查。[调用与汇总](../../review/invoke-and-aggregate.md) |
-| `training-flow-map` | `ergora-training-flow-map@1.1.8` | 对完整训练源码与配置绘制流图。调用 `root/map`。[上手示例](../../getting-started.md) |
-| `evidence-report` | `ergora-evidence-report@1.0.7` | 从原工程、实验或研究材料撰写报告。调用 `root/author`。[证据报告](../../review/evidence-reports.md) |
-| `optimization-report` | `ergora-optimization-report@1.0.6` | 从原基线、候选、测量与决策撰写优化报告。调用 `root/author`。[优化报告](../../review/evidence-reports.md) |
-| `template-forge` | `ergora-template-forge@2.0.4` | Stage-2 闭环模板编写、同步验证与真实对抗压力测试。[模板编写](../../delivery/bundled-presets.md) |
-| `training-optimization-loop` | `ergora-training-optimization-loop@1.0.8` | 每轮训练优化依次进行只读规划、工作区执行和独立测量审查。[内置预设](../../delivery/bundled-presets.md) |
-| `dev-loop` | `ergora-dev-loop@1.0.7` | Stage-2 闭环规划、自主工作区开发与可组合技能排障（通过 `--leaf-skill` 挂载 `ergora-root-cause-diagnosis`），配对宿主证据绑定的独立只读审查。[内置预设](../../delivery/bundled-presets.md) |
+| `evidence-report` | `ergora-evidence-report@1.0.8` | 只读报告作者 |
+| `engineering-review` | `ergora-orthogonal-review@1.0.14` | 四维独立审查 |
+| `template-forge` | `ergora-template-forge@2.0.5` | 模板编写与审计 |
+| `training-optimization-loop` | `ergora-training-optimization-loop@1.0.11` | 规划、实验与审查 |
+| `training-optimization-fork` | `ergora-training-optimization-fork@1.0.8` | 盲提案与校准 |
+| `dev-loop` | `ergora-dev-loop@1.0.8` | 开发闭环 |
+| `troubleshoot-loop` | `ergora-troubleshoot-loop@1.0.4` | 先诊断再开发 |
 
 ```bash
 ergora workflow presets

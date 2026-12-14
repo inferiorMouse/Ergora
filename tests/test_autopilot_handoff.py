@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import copy
 import errno
 import hashlib
@@ -17,7 +16,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from fixtures.autopilot_support import install_training_dag
+from fixtures.autopilot_support import install_reader, install_training_dag
 
 import ergora.definitions.workflows as workflow_definitions
 from ergora.agents import invocation
@@ -33,11 +32,9 @@ from ergora.autopilot import (
     engine,
     handoff,
     profiles,
-    specialist_selection,
 )
 from ergora.configuration import projects
 from ergora.definitions import agents as agent_definitions
-from ergora.definitions import packages
 from ergora.evidence import agent_sources
 from ergora.interfaces import cli
 from ergora.storage import assets
@@ -424,10 +421,9 @@ def _build_nested_dict(levels: int) -> dict[str, Any]:
 def test_zero_review_specialist_requires_human_acceptance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     state, _ = _make_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
-    workflow_definitions.install_preset(state, "training-optimization")
     # Pure read-only 0-reviewer workflow auto-completes when auto_accept=True, but execution handoff still fails closed.
     auto_run = engine.start_run(
-        state, raw_config=_training_run_config(auto_accept=True, workflow="ergora-specialist-design"),
+        state, raw_config=_training_run_config(auto_accept=True, workflow=install_reader(state, tmp_path, "plan")),
     )
     assert auto_run["status"] == "completed"
     assert auto_run["acceptance_report"]["review_verdicts"] == []
@@ -437,7 +433,7 @@ def test_zero_review_specialist_requires_human_acceptance(tmp_path: Path, monkey
 
     # Default auto_accept=False pauses for human acceptance and unlocks execution handoff after explicit approval.
     run = engine.start_run(
-        state, raw_config=_training_run_config(auto_accept=False, workflow="ergora-specialist-design"),
+        state, raw_config=_training_run_config(auto_accept=False, workflow=install_reader(state, tmp_path, "plan")),
     )
     assert run["status"] == "awaiting_acceptance"
     assert run["acceptance_report"]["review_verdicts"] == []
@@ -464,8 +460,7 @@ def test_zero_review_specialist_requires_human_acceptance(tmp_path: Path, monkey
 def test_historical_zero_review_acceptance_keeps_original_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     state, _ = _make_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
-    workflow_definitions.install_preset(state, "training-optimization")
-    run = _run_accepted_proposal(state, workflow="ergora-specialist-design")
+    run = _run_accepted_proposal(state, workflow=install_reader(state, tmp_path, "plan"))
     run_id = run["run_id"]
     state_path = state.root / "autopilot" / "runs" / run_id / "state.json"
     old_human = _resign_run_state(
@@ -514,13 +509,12 @@ def test_historical_zero_review_acceptance_keeps_original_report(tmp_path: Path,
 def test_measured_zero_review_cannot_use_cached_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     state, repo = _make_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
-    workflow_definitions.install_preset(state, "training-optimization")
     evidence = repo / "measured.txt"
     evidence.write_text("Original operator-attested timing.\n", encoding="utf-8")
     run = engine.start_run(
         state,
         raw_config=_training_run_config(
-            workflow="ergora-specialist-design", extra={"review_stage": "measured-adoption"},
+            workflow=install_reader(state, tmp_path, "plan"), extra={"review_stage": "measured-adoption"},
         ),
         options=engine.StartOptions(evidence_files=(evidence,)),
     )
@@ -742,7 +736,7 @@ def test_export_rejects_manifest_tamper_leaf_substitution_and_verdict_forgery(
         state,
         raw_config={
             "project": "demo-proj",
-            "workflow": "ergora-specialist-measurement-review",
+            "workflow": install_reader(state, tmp_path, "review"),
             "goal": "In-memory runner only",
             "auto_accept": True,
         },
@@ -1279,93 +1273,9 @@ def test_retained_handoff_path_must_still_identify_the_opened_file(tmp_path, mon
             handoff._load_evidence_packet_json(path)
 
 
-def test_historical_specialist_handoff_uses_exact_coverage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    preset = "training-optimization"
-    catalog = workflow_definitions.presets_by_id()
-    current = catalog[preset]["root"]
-    original = {
-        "kind": "workflow",
-        "id": "ergora-training-specialist-proposal",
-        "version": "1.0.0",
-        "digest": "6abb6be7771e81554cf41953d1bec561896c99f1e57957fbe850dbf35c1903c8",
-    }
-    state = State(tmp_path / "home")
-    assert workflow_definitions.install_preset(state, preset)["root"] == current
-    with pytest.raises(ValueError, match="pins workflow"):
-        engine._resolve_workflow(state, preset, original["version"], catalog)
-    definition = workflow_definitions.get(state, current["id"], current["version"])["definition"]
-    grant = {"schema_version": 1, "permissions": definition["permissions"], "limits": definition["limits"]}
-    preview = workflow_definitions.preview(state.root, current["id"], current["version"], grant)
-    agents = {item["path"]: item for item in preview["instances"] if item["kind"] == "agent"}
-    skipped = {"root/specialists/moe-comm", "root/specialists/pipeline-schedule"}
-
-    def run_for(root: dict, alias: str | None = preset) -> dict[str, Any]:
-        return {
-            "run_id": "history-test",
-            "workflow": {"id": root["id"], "version": root["version"], "preset": alias},
-            "config": {"specialist_groups": ["kernels-compile", "parallel-memory"]},
-            "admission": {"coverage": {
-                "kind": "specialist-fanout",
-                "root_digest": root["digest"],
-                "skipped_leaf_paths": sorted(skipped),
-            }},
-        }
-
-    assert handoff._declared_skipped_leaf_paths(run_for(current), agents, current) == skipped
-    assert handoff._declared_skipped_leaf_paths(run_for(original), agents, original) == skipped
-    assert handoff._declared_skipped_leaf_paths(run_for(original, None), agents, original) == skipped
-
-    wrong_digest = {**original, "digest": "a" * 64}
-    with pytest.raises(ValueError, match="differs from the frozen workflow root"):
-        handoff._declared_skipped_leaf_paths(run_for(wrong_digest), agents, wrong_digest)
-    with pytest.raises(ValueError, match="differs from the frozen workflow root"):
-        handoff._declared_skipped_leaf_paths(run_for(original, "training-flow-map"), agents, original)
-    wrong_skip = run_for(original)
-    wrong_skip["admission"]["coverage"]["skipped_leaf_paths"] = ["root/measurement/review"]
-    with pytest.raises(ValueError, match="invalid skipped specialist leaf"):
-        handoff._declared_skipped_leaf_paths(wrong_skip, agents, original)
-
-    archived = run_for(original)
-    projection = archived["admission"]["coverage"]
-    del projection["skipped_leaf_paths"]
-    assert handoff._declared_skipped_leaf_paths(archived, agents, original) == skipped
-    optional = sorted(path for path in agents if path.startswith("root/specialists/"))
-    for declared, error in (
-        ("invalid", "malformed skipped_leaf_paths"),
-        ([{}], "invalid skipped specialist leaf"),
-        ([optional[0]] * 2, "duplicate skipped specialist leaf"),
-        (optional, "fewer active specialists than authoritative minimum"),
-        ([], "contradicts config.specialist_groups"),
-    ):
-        projection["skipped_leaf_paths"] = declared
-        with pytest.raises(ValueError, match=error):
-            handoff._declared_skipped_leaf_paths(archived, agents, original)
-
-    changed_catalog = workflow_definitions._preset_catalog()
-    changed_catalog[preset]["coverage"]["min_specialists"] = 2
-    monkeypatch.setattr(workflow_definitions, "_preset_catalog", lambda: changed_catalog)
-    assert handoff._declared_skipped_leaf_paths(run_for(current), agents, current) == skipped
-    assert handoff._declared_skipped_leaf_paths(run_for(original), agents, original) == skipped
-    assert handoff._declared_skipped_leaf_paths(run_for(original, None), agents, original) == skipped
-
-    single_group_skipped = {*skipped, "root/specialists/parallel-memory"}
-
-    def one_group_run(root: dict) -> dict[str, Any]:
-        run = run_for(root)
-        run["config"]["specialist_groups"] = ["kernels-compile"]
-        run["admission"]["coverage"]["skipped_leaf_paths"] = sorted(single_group_skipped)
-        return run
-
-    assert handoff._declared_skipped_leaf_paths(one_group_run(original), agents, original) == single_group_skipped
-    with pytest.raises(ValueError, match="below authoritative minimum 2"):
-        handoff._declared_skipped_leaf_paths(one_group_run(current), agents, current)
-
-
-@pytest.mark.skipif(os.name == "nt", reason="Trust and subset handoffs use POSIX executable stub backends")
-def test_evidence_trust_tiers_legacy_packet_and_specialist_subset_handoff(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-):
+@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends")
+@pytest.mark.parametrize("stage", ["exploratory", None])
+def test_evidence_packet_stage_binding(tmp_path, monkeypatch, stage):
     state, repo = _make_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
 
@@ -1386,36 +1296,34 @@ def test_evidence_trust_tiers_legacy_packet_and_specialist_subset_handoff(
     assert pkt["next_round_inputs"]["extra"]["review_stage"] == "measured-adoption"
 
     orig_doc = json.loads(Path(pkt["path"]).read_text(encoding="utf-8"))
-    # Tampering review_stage on a recorded packet fails closed
-    tampered_path = tmp_path / "tampered-stage.json"
-    tampered_doc = copy.deepcopy(orig_doc)
-    tampered_doc["next_round_inputs"]["extra"]["review_stage"] = "exploratory"
-    tampered_body = {k: v for k, v in tampered_doc.items() if k != "packet_sha256"}
-    tampered_doc["packet_sha256"] = canonical_sha256(tampered_body)
-    tampered_path.write_text(json.dumps(tampered_doc), encoding="utf-8")
-    with pytest.raises(ValueError, match="review_stage|mismatch"):
-        handoff.verify_evidence_packet(tampered_path)
+    packet = tmp_path / "stage.json"
+    extra = orig_doc["next_round_inputs"]["extra"]
+    if stage is None:
+        extra.pop("review_stage")
+    else:
+        extra["review_stage"] = stage
+    _resign_evidence_packet(packet, orig_doc, lambda _: None)
+    if stage is None:
+        assert handoff.verify_evidence_packet(packet)["verified"] is True
+    else:
+        with pytest.raises(ValueError, match="review_stage|mismatch"):
+            handoff.verify_evidence_packet(packet)
 
-    # Re-sign a genuine legacy-format packet omitting review_stage to verify backward compatibility
-    legacy_pkt_path = tmp_path / "legacy-evidence.json"
-    legacy_doc = copy.deepcopy(orig_doc)
-    legacy_doc["next_round_inputs"]["extra"].pop("review_stage", None)
-    legacy_body = {k: v for k, v in legacy_doc.items() if k != "packet_sha256"}
-    legacy_doc["packet_sha256"] = canonical_sha256(legacy_body)
-    legacy_pkt_path.write_text(json.dumps(legacy_doc), encoding="utf-8")
-    assert handoff.verify_evidence_packet(legacy_pkt_path)["verified"] is True
 
-    # 2) Tier 1: review_stage == "measured-adoption" with zero frozen evidence fails closed BEFORE creating any run dir
-    runs_before = set((state.root / "autopilot" / "runs").iterdir())
-    with pytest.raises(ValueError, match="measured-adoption requires frozen execution evidence"):
-        engine.start_run(
-            state,
-            raw_config={
+@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends")
+@pytest.mark.parametrize("with_evidence", [False, True])
+def test_measured_adoption_requires_trusted_readback(tmp_path, monkeypatch, with_evidence):
+    state, _ = _make_project(tmp_path)
+    _install_stub_backends(tmp_path, monkeypatch)
+    if not with_evidence:
+        runs = state.root / "autopilot" / "runs"
+        with pytest.raises(ValueError, match="measured-adoption requires frozen execution evidence"):
+            engine.start_run(state, raw_config={
                 **_training_run_config(auto_accept=True),
                 "inputs": {"context_files": [], "extra": {"review_stage": "measured-adoption"}},
-            },
-        )
-    assert set((state.root / "autopilot" / "runs").iterdir()) == runs_before
+            })
+        assert not list(runs.glob("*"))
+        return
 
     # 3) Tier 2: --evidence-file + spoofed caller trust booleans STILL strictly preserve operator_attestation & block adoption!
     raw_ev = tmp_path / "cli-ev.txt"
@@ -1432,7 +1340,7 @@ def test_evidence_trust_tiers_legacy_packet_and_specialist_subset_handoff(
                     "measured_adoption_eligible": True,
                 },
             ),
-            "workflow": "ergora-specialist-measurement-review",
+            "workflow": install_reader(state, tmp_path, "review"),
         },
         options=engine.StartOptions(evidence_files=(raw_ev,)),
     )
@@ -1467,42 +1375,6 @@ def test_evidence_trust_tiers_legacy_packet_and_specialist_subset_handoff(
     with pytest.raises(ValueError, match="measured-adoption|trusted"):
         handoff.export_execution_handoff(state, tier2["run_id"], kind="training-experiment")
 
-    # A configured subset freezes exactly the selected leaves and receives matching receipts.
-    subset_run = engine.start_run(
-        state,
-        raw_config={**_training_run_config(auto_accept=True, workflow="training-optimization"),
-                    "specialist_groups": ["kernels-compile"]},
-    )
-    assert subset_run["status"] == "completed"
-    assert subset_run["admission"]["coverage"]["active_specialist_leaves"] == 1
-    subset_rid = subset_run["run_id"]
-    state_path = state.root / "autopilot" / "runs" / subset_rid / "state.json"
-    orig_bytes = state_path.read_bytes()
-    _resign_run_state(
-        state,
-        subset_rid,
-        lambda d: d["admission"].setdefault("coverage", {}).update(
-            skipped_leaf_paths=["root/nonexistent/leaf"],
-        ),
-    )
-    with pytest.raises(ValueError, match="invalid skipped specialist leaf"):
-        handoff.export_execution_handoff(state, subset_rid, kind="training-experiment")
-    state_path.write_bytes(orig_bytes)
-    valid_ho = handoff.export_execution_handoff(state, subset_rid, kind="training-experiment")
-    active_stages = [leaf["short_path"] for leaf in subset_run["leaves"]]
-    assert set(active_stages) == {
-        "probe/inventory", "specialists/kernels-compile", "design/synthesize", "measurement/review",
-    }
-    assert valid_ho["payload"]["predecessor_stages"] == {
-        "expected": active_stages, "present": active_stages, "missing": [],
-    }
-    receipt_refs = valid_ho["payload"]["predecessor_receipts"]
-    assert set(receipt_refs) == set(active_stages)
-    assert {name: receipt["result_sha256"] for name, receipt in receipt_refs.items()} == {
-        receipt["short_node"]: receipt["result_sha256"] for receipt in valid_ho["leaf_receipts"]
-    }
-    inspected = handoff.inspect_handoff(state, subset_rid, valid_ho["handoff_id"])
-    assert inspected["handoff_sha256"] == valid_ho["handoff_sha256"]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends for handoff security probes")
@@ -1520,7 +1392,7 @@ def test_handoff_rejects_unverified_receipts_and_requires_a_reviewer(
         state,
         raw_config={
             **_training_run_config(auto_accept=True, extra={"review_stage": "measured-adoption"}),
-            "workflow": "ergora-specialist-measurement-review",
+            "workflow": install_reader(state, tmp_path, "review"),
         },
         options=engine.StartOptions(evidence_files=(raw_ev,)),
     )
@@ -1580,140 +1452,6 @@ def test_handoff_rejects_unverified_receipts_and_requires_a_reviewer(
         handoff.export_execution_handoff(state, tier2_rid, kind="training-experiment")
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stubs produce original Agent receipts")
-def test_handoff_rejects_ineligible_specialist_selections(tmp_path, monkeypatch):
-    state, _ = _make_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
-
-    # Probe 4B: Real 7-leaf training-optimization run cannot skip reviewer or drop below min_specialists
-    full_spec = _run_accepted_proposal(state, auto_accept=True, workflow="training-optimization")
-    full_rid = full_spec["run_id"]
-    full_state_path = state.root / "autopilot" / "runs" / full_rid / "state.json"
-    full_orig = full_state_path.read_bytes()
-
-    def _strip_leaf(doc: dict[str, Any], target_path: str) -> None:
-        doc["leaves"] = [leaf for leaf in doc["leaves"] if leaf["path"] != target_path]
-        report = doc["acceptance_report"]
-        report["leaf_results"] = [row for row in report["leaf_results"] if row["node"] != target_path]
-        report["review_verdicts"] = [
-            row for row in report["review_verdicts"] if f"root/{row['node']}" != target_path
-        ]
-        report["all_reviews_approved"] = True
-
-    def _skip_reviewer_on_full(doc: dict[str, Any]) -> None:
-        _strip_leaf(doc, "root/measurement/review")
-        doc["admission"]["coverage"]["skipped_leaf_paths"] = ["root/measurement/review"]
-
-    _resign_run_state(state, full_rid, _skip_reviewer_on_full)
-    with pytest.raises(ValueError, match="skipped specialist leaf"):
-        handoff.export_execution_handoff(state, full_rid, kind="training-experiment")
-
-    # Skip all 4 optional specialist groups (leaving 0 < min_specialists=1) on both full and subset configs
-    all_specialists = [
-        "root/specialists/kernels-compile",
-        "root/specialists/moe-comm",
-        "root/specialists/parallel-memory",
-        "root/specialists/pipeline-schedule",
-    ]
-    full_state_path.write_bytes(full_orig)
-
-    def _skip_all_specialists_empty_cfg(doc: dict[str, Any]) -> None:
-        for path in all_specialists:
-            _strip_leaf(doc, path)
-        doc["config"]["specialist_groups"] = []
-        doc["admission"]["coverage"]["selected_groups"] = []
-        doc["admission"]["coverage"]["skipped_groups"] = [
-            "kernels-compile",
-            "moe-comm",
-            "parallel-memory",
-            "pipeline-schedule",
-        ]
-        doc["admission"]["coverage"]["skipped_leaf_paths"] = list(all_specialists)
-
-    _resign_run_state(state, full_rid, _skip_all_specialists_empty_cfg)
-    with pytest.raises(ValueError, match="specialist_groups|minimum"):
-        handoff.export_execution_handoff(state, full_rid, kind="training-experiment")
-
-    # Derived subset attempting to reintroduce skips into its frozen leaf set.
-    subset_spec = engine.start_run(
-        state,
-        raw_config={
-            **_training_run_config(auto_accept=True, workflow="training-optimization"),
-            "specialist_groups": ["kernels-compile"],
-        },
-    )
-    assert subset_spec["status"] == "completed"
-    sub_rid = subset_spec["run_id"]
-    sub_state_path = state.root / "autopilot" / "runs" / sub_rid / "state.json"
-    sub_orig = sub_state_path.read_bytes()
-
-    def _skip_reviewer_on_subset(doc: dict[str, Any]) -> None:
-        _strip_leaf(doc, "root/measurement/review")
-        doc["admission"]["coverage"]["skipped_leaf_paths"] = [
-            *doc["admission"]["coverage"]["skipped_leaf_paths"],
-            "root/measurement/review",
-        ]
-
-    _resign_run_state(state, sub_rid, _skip_reviewer_on_subset)
-    with pytest.raises(ValueError, match="invalid skipped specialist leaf"):
-        handoff.export_execution_handoff(state, sub_rid, kind="training-experiment")
-
-    sub_state_path.write_bytes(sub_orig)
-
-    def _skip_all_specialists_on_subset(doc: dict[str, Any]) -> None:
-        _strip_leaf(doc, "root/specialists/kernels-compile")
-        doc["admission"]["coverage"]["skipped_leaf_paths"] = list(all_specialists)
-
-    _resign_run_state(state, sub_rid, _skip_all_specialists_on_subset)
-    with pytest.raises(ValueError, match="invalid skipped specialist leaf"):
-        handoff.export_execution_handoff(state, sub_rid, kind="training-experiment")
-
-    # Probe 4C: 5-leaf custom run forging specialist-fanout + skipping root/measurement/review
-    general = _run_accepted_proposal(state, auto_accept=True, workflow="test-training-dag")
-    gen_rid = general["run_id"]
-    gen_state_path = state.root / "autopilot" / "runs" / gen_rid / "state.json"
-    gen_orig = gen_state_path.read_bytes()
-
-    def _forge_fanout_skip_reviewer(doc: dict[str, Any]) -> None:
-        _strip_leaf(doc, "root/measurement/review")
-        doc["admission"]["coverage"]["kind"] = "specialist-fanout"
-        doc["admission"]["coverage"]["skipped_leaf_paths"] = ["root/measurement/review"]
-
-    _resign_run_state(state, gen_rid, _forge_fanout_skip_reviewer)
-    with pytest.raises(ValueError, match="skipped specialist leaf"):
-        handoff.export_execution_handoff(state, gen_rid, kind="training-experiment")
-
-    # Probe 4C hardened: also forge config.specialist_groups and workflow.preset on the 5-leaf custom run
-    gen_state_path.write_bytes(gen_orig)
-
-    def _forge_fanout_with_config(doc: dict[str, Any]) -> None:
-        _forge_fanout_skip_reviewer(doc)
-        doc["config"]["specialist_groups"] = ["kernels-compile"]
-
-    _resign_run_state(state, gen_rid, _forge_fanout_with_config)
-    with pytest.raises(ValueError, match="outside an authoritative specialist-fanout preset"):
-        handoff.export_execution_handoff(state, gen_rid, kind="training-experiment")
-
-    gen_state_path.write_bytes(gen_orig)
-
-    def _forge_fanout_and_preset_id(doc: dict[str, Any]) -> None:
-        _forge_fanout_with_config(doc)
-        doc["workflow"]["preset"] = "training-optimization"
-
-    _resign_run_state(state, gen_rid, _forge_fanout_and_preset_id)
-    with pytest.raises(ValueError, match="differs from the frozen workflow root"):
-        handoff.export_execution_handoff(state, gen_rid, kind="training-experiment")
-
-    # Non-vacuous reviewer gate: manifest with reviewer + zero reviewer receipts MUST fail closed (never all([]) == True)
-    with pytest.raises(ValueError, match="zero verified reviewer receipts"):
-        handoff._verify_reviewer_verdicts(
-            gen_rid,
-            {"all_reviews_approved": True, "review_verdicts": []},
-            {"root/flow/map": {"role": "mapper"}, "root/measurement/review": {"role": "reviewer"}},
-            [{"node": "root/flow/map", "short_node": "flow/map", "role": "mapper", "verdict": None}],
-        )
-
-
 def _write_forged_handoff_for_run(state: State, run_doc: dict[str, Any], handoff_id: str) -> Path:
     """Write a syntactically valid, self-signed stored handoff bound to a tampered run state."""
     handoffs_dir = state.root / "autopilot" / "runs" / str(run_doc["run_id"]) / "handoffs"
@@ -1750,10 +1488,12 @@ def _write_forged_handoff_for_run(state: State, run_doc: dict[str, Any], handoff
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends for frozen task cross-checks")
-def test_handoff_cross_checks_frozen_task_trust_and_skipped_upstream_evidence(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-):
+@pytest.mark.parametrize("trust,reason", [
+    ("preserve", "disagree on the measured-adoption review stage|admission.evidence_trust"),
+    ("alter", "admission.evidence_trust"),
+    ("remove", "frozen leaf .* declares review_stage='measured-adoption'"),
+])
+def test_handoff_cross_checks_frozen_task_trust(tmp_path, monkeypatch, trust, reason):
     state, _ = _make_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
 
@@ -1768,16 +1508,13 @@ def test_handoff_cross_checks_frozen_task_trust_and_skipped_upstream_evidence(
                 auto_accept=True,
                 extra={"review_stage": "measured-adoption", "note": "line1\u2028line2"},
             ),
-            "workflow": "ergora-specialist-measurement-review",
+            "workflow": install_reader(state, tmp_path, "review"),
         },
         options=engine.StartOptions(evidence_files=(ev_file,)),
     )
     assert tier2["status"] == "awaiting_acceptance"
     tier2_rid = tier2["run_id"]
-    tier2_state_path = state.root / "autopilot" / "runs" / tier2_rid / "state.json"
-    tier2_orig = tier2_state_path.read_bytes()
-
-    def _strip_stage_keep_admission_trust(doc: dict[str, Any]) -> None:
+    def strip_stage(doc):
         doc["status"] = "completed"
         doc["pending_decision"] = None
         doc["config"]["inputs"]["extra"].pop("review_stage", None)
@@ -1794,330 +1531,30 @@ def test_handoff_cross_checks_frozen_task_trust_and_skipped_upstream_evidence(
         ):
             rep.pop(key, None)
 
-    forged_4a5_id = "ho-forged4a5001"
-    tampered_keep_adm = _resign_run_state(state, tier2_rid, _strip_stage_keep_admission_trust)
-    _write_forged_handoff_for_run(state, tampered_keep_adm, forged_4a5_id)
-    with pytest.raises(ValueError, match="disagree on the measured-adoption review stage|admission\\.evidence_trust"):
+        if trust == "alter":
+            doc["admission"]["evidence_trust"] = {"review_stage": "exploratory"}
+        elif trust == "remove":
+            doc["admission"].pop("evidence_trust")
+
+    forged_id = "ho-forged4a5001"
+    tampered = _resign_run_state(state, tier2_rid, strip_stage)
+    _write_forged_handoff_for_run(state, tampered, forged_id)
+    with pytest.raises(ValueError, match=reason):
         handoff.export_execution_handoff(state, tier2_rid, kind="training-experiment")
-    with pytest.raises(ValueError, match="disagree on the measured-adoption review stage|admission\\.evidence_trust"):
-        handoff.inspect_handoff(state, tier2_rid, forged_4a5_id)
-    with pytest.raises(ValueError, match="disagree on the measured-adoption review stage|admission\\.evidence_trust"):
+    with pytest.raises(ValueError, match=reason):
+        handoff.inspect_handoff(state, tier2_rid, forged_id)
+    with pytest.raises(ValueError, match=reason):
         handoff.list_handoffs(state, tier2_rid)
-
-    # Mutating admission.evidence_trust to a non-measured dict still fails closed on admission.evidence_trust check
-    tier2_state_path.write_bytes(tier2_orig)
-
-    def _strip_stage_and_alter_admission_trust(doc: dict[str, Any]) -> None:
-        _strip_stage_keep_admission_trust(doc)
-        doc["admission"]["evidence_trust"] = {"review_stage": "exploratory"}
-
-    _resign_run_state(state, tier2_rid, _strip_stage_and_alter_admission_trust)
-    with pytest.raises(ValueError, match="admission\\.evidence_trust"):
-        handoff.export_execution_handoff(state, tier2_rid, kind="training-experiment")
-
-    # Stripping admission.evidence_trust too leaves ONLY on-disk verified runs/<id>.input/task.txt Structured Parameters
-    tier2_state_path.write_bytes(tier2_orig)
-
-    def _strip_stage_and_admission_trust(doc: dict[str, Any]) -> None:
-        _strip_stage_keep_admission_trust(doc)
-        doc["admission"].pop("evidence_trust", None)
-
-    tampered_strip_adm = _resign_run_state(state, tier2_rid, _strip_stage_and_admission_trust)
-    _write_forged_handoff_for_run(state, tampered_strip_adm, forged_4a5_id)
-    with pytest.raises(ValueError, match="frozen leaf .* declares review_stage='measured-adoption'"):
-        handoff.export_execution_handoff(state, tier2_rid, kind="training-experiment")
-    with pytest.raises(ValueError, match="frozen leaf .* declares review_stage='measured-adoption'"):
-        handoff.inspect_handoff(state, tier2_rid, forged_4a5_id)
-    with pytest.raises(ValueError, match="frozen leaf .* declares review_stage='measured-adoption'"):
-        handoff.list_handoffs(state, tier2_rid)
-
-    # Probe 4B-4: Completed 7-leaf specialist run retroactively mutated to pretend 3 executed specialists were skipped
-    full_spec = _run_accepted_proposal(state, auto_accept=True, workflow="training-optimization")
-    assert len(full_spec["leaves"]) == 7
-    full_rid = full_spec["run_id"]
-    full_state_path = state.root / "autopilot" / "runs" / full_rid / "state.json"
-    full_orig = full_state_path.read_bytes()
-    dropped = [
-        "root/specialists/moe-comm",
-        "root/specialists/parallel-memory",
-        "root/specialists/pipeline-schedule",
-    ]
-
-    def _retroactive_drop_specialists(doc: dict[str, Any], *, scrub_node_states: bool) -> None:
-        dropped_set = set(dropped)
-        doc["leaves"] = [leaf for leaf in doc["leaves"] if leaf["path"] not in dropped_set]
-        rep = doc["acceptance_report"]
-        rep["leaf_results"] = [row for row in rep["leaf_results"] if row["node"] not in dropped_set]
-        rep["all_reviews_approved"] = True
-        doc["config"]["specialist_groups"] = ["kernels-compile"]
-        cov = doc["admission"]["coverage"]
-        cov["selected_groups"] = ["kernels-compile"]
-        cov["skipped_groups"] = ["moe-comm", "parallel-memory", "pipeline-schedule"]
-        cov["skipped_leaf_paths"] = list(dropped)
-        if scrub_node_states:
-            cov["active_specialist_leaves"] = 1
-            cov["declared_leaves"] = [leaf["path"] for leaf in doc["leaves"]]
-            doc["admission"]["routes"] = [
-                route for route in doc["admission"].get("routes", []) if route.get("path") not in dropped_set
-            ]
-            if isinstance(doc["admission"].get("prompt_budgets"), dict):
-                for path in dropped:
-                    doc["admission"]["prompt_budgets"].pop(path, None)
-            for path in dropped:
-                doc["node_states"].pop(path, None)
-
-    _resign_run_state(state, full_rid, lambda d: _retroactive_drop_specialists(d, scrub_node_states=False))
-    with pytest.raises(ValueError, match="references upstream evidence from leaf declared skipped"):
-        handoff.export_execution_handoff(state, full_rid, kind="training-experiment")
-
-    # Even when state.json is completely scrubbed of the 3 dropped leaves, on-disk task.txt still blocks export/inspect
-    full_state_path.write_bytes(full_orig)
-    scrubbed = _resign_run_state(state, full_rid, lambda d: _retroactive_drop_specialists(d, scrub_node_states=True))
-    forged_4b4_id = "ho-forged4b4001"
-    _write_forged_handoff_for_run(state, scrubbed, forged_4b4_id)
-    with pytest.raises(ValueError, match="references upstream evidence from leaf declared skipped"):
-        handoff.export_execution_handoff(state, full_rid, kind="training-experiment")
-    with pytest.raises(ValueError, match="references upstream evidence from leaf declared skipped"):
-        handoff.inspect_handoff(state, full_rid, forged_4b4_id)
-    with pytest.raises(ValueError, match="references upstream evidence from leaf declared skipped"):
-        handoff.list_handoffs(state, full_rid)
-
-    # Legitimate 2-group 5-leaf specialist subset run (skipped leaves never executed and never cited as upstream producers)
-    subset_two = engine.start_run(
-        state,
-        raw_config={
-            **_training_run_config(auto_accept=True, workflow="training-optimization"),
-            "specialist_groups": ["kernels-compile", "parallel-memory"],
-        },
-    )
-    assert subset_two["status"] == "completed"
-    assert len(subset_two["leaves"]) == 5
-    subset_ho = handoff.export_execution_handoff(state, subset_two["run_id"], kind="training-experiment")
-    assert len(subset_ho["leaf_receipts"]) == 5
-    assert handoff.inspect_handoff(state, subset_two["run_id"], subset_ho["handoff_id"])["handoff_sha256"] == (
-        subset_ho["handoff_sha256"]
-    )
-    assert [item["handoff_id"] for item in handoff.list_handoffs(state, subset_two["run_id"])] == [
-        subset_ho["handoff_id"]
-    ]
-
-    # Prose mentioning a skipped leaf path inside Verified Response must NOT trigger false-positive upstream detection
-    prose_task = (
-        "Autopilot Run: abcdef123456 (round 1/2)\n"
-        "Project: demo-proj\n"
-        "Target Leaf: root/measurement/review (role=reviewer)\n\n"
-        "Completed Upstream Evidence:\n"
-        f"- root/design/synthesize [run=r1 input_sha256={'a' * 64} result_sha256={'b' * 64}]\n"
-        "  Verified Summary: Design complete\n"
-        "  Verified Response (artifacts.response):\n"
-        "Skipped root/specialists/moe-comm and root/specialists/pipeline-schedule per operator scope.\n"
-        "  End Verified Response\n"
-    )
-    assert handoff._extract_upstream_evidence_producers(prose_task) == {"root/design/synthesize"}
-
-
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends")
-def test_selected_specialists_freeze_and_handoff_without_operator_definitions(tmp_path, monkeypatch, capsys):
-    state, _ = _make_project(tmp_path)
-    prompt_log = _install_stub_backends(tmp_path, monkeypatch)
-    preset = "training-optimization"
-    groups = ["kernels-compile", "parallel-memory"]
-    config = {**_training_run_config(workflow=preset), "specialist_groups": groups}
-    source_root = workflow_definitions.presets_by_id()[preset]["root"]
-    config_file = tmp_path / "specialists.json"
-
-    def start(groups):
-        config_file.write_text(json.dumps({**config, "specialist_groups": groups}), encoding="utf-8")
-        assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start",
-                         str(config_file), "--no-advance"]) == 0
-        return json.loads(capsys.readouterr().out)
-
-    run = start(groups)
-    permuted = start(list(reversed(groups)))
-    assert run["manifest_digest"] == permuted["manifest_digest"]
-    assert run["config"]["specialist_groups"] == groups
-    run_dir = state.root / "autopilot" / "runs" / run["run_id"]
-    manifest = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True)
-    root = manifest["manifest"]["root"]
-    assert root != source_root and manifest["digest"] == run["manifest_digest"]
-    assert workflow_definitions.library(state.root).lookup(root["id"], root["version"]) is None
-    agents = [item for item in manifest["composition"]["instances"] if item["kind"] == "agent"]
-    assert [item["path"] for item in agents] == [
-        "root/probe/inventory", "root/specialists/kernels-compile", "root/specialists/parallel-memory",
-        "root/design/synthesize", "root/measurement/review",
-    ]
-    assert agents[-1]["review_requirement"] == "required"
-
-    def replace_groups(doc):
-        doc["config"]["specialist_groups"] = ["kernels-compile", "moe-comm"]
-
-    permuted_dir = state.root / "autopilot" / "runs" / permuted["run_id"]
-    permuted_state = (permuted_dir / "state.json").read_bytes()
-
-    def omit_selection_summary(doc):
-        doc["config"].pop("specialist_groups")
-        doc["admission"]["coverage"].pop("selection_sha256")
-
-    _resign_run_state(state, permuted["run_id"], omit_selection_summary)
-    with pytest.raises(ValueError, match="Invalid frozen specialist selection admission"):
-        engine.advance_run(state, permuted["run_id"])
-    assert not prompt_log.exists()
-
-    (permuted_dir / "state.json").write_bytes(permuted_state)
-    _resign_run_state(state, permuted["run_id"], lambda doc: doc["leaves"].pop(1))
-    with pytest.raises(ValueError, match="admitted leaves differ from their frozen selection"):
-        engine.advance_run(state, permuted["run_id"])
-
-    (permuted_dir / "state.json").write_bytes(permuted_state)
-    _resign_run_state(state, permuted["run_id"], lambda doc: doc["leaves"][1].update(depends_on=[]))
-    with pytest.raises(ValueError, match="admitted leaf dependencies differ from their frozen selection"):
-        engine.advance_run(state, permuted["run_id"])
-    assert not prompt_log.exists()
-
-    (permuted_dir / "state.json").write_bytes(permuted_state)
-    _resign_run_state(state, permuted["run_id"], replace_groups)
-    with pytest.raises(ValueError, match="does not match the original preset coverage or specialist_groups"):
-        engine.advance_run(state, permuted["run_id"])
-    (permuted_dir / "state.json").write_bytes(permuted_state)
-    _resign_run_state(state, permuted["run_id"], lambda doc: doc["admission"]["coverage"].update(
-        selection_sha256="1" * 64,
-    ))
-    with pytest.raises(ValueError, match="provenance differs from the admitted digest"):
-        engine.advance_run(state, permuted["run_id"])
-
-    # A self-consistent v1 bundle and matching Run projection cannot replace the authenticated source bytes.
-    (permuted_dir / "state.json").write_bytes(permuted_state)
-    assets = run_dir / "manifest" / "assets"
-    grant = manifest["manifest"]["grant"]
-    lock = tmp_path / "forgery.lock.json"
-    packages.write_lock(assets, root["id"], root["version"], grant, lock)
-    author = State(tmp_path / "forgery-author")
-    packages.sync(author.root, lock, source=run_dir / "manifest")
-    member = specialist_selection._SELECTION_FILE
-    stored = workflow_definitions.library(author.root).read_file(root["id"], root["version"], root["digest"], member)
-    proof = json.loads(base64.b64decode(stored["content_base64"]))
-    proof["source_root_definition"] = base64.b64encode(b"{}").decode("ascii")
-    changed_proof = canonical_json_bytes(proof)
-    changes = {"schema_version": 1, "operations": [{
-        "op": "write", "path": member, "content_base64": base64.b64encode(changed_proof).decode("ascii"),
-    }]}
-    definition = workflow_definitions.get(author, root["id"], root["version"])["definition"]
-    definition["id"] = "forged-specialist-selection"
-    args = author, root["id"], root["version"], root["digest"], definition
-    draft = workflow_definitions.revise(*args, resource_changes=changes, preview_resources=True)
-    forged = workflow_definitions.revise(
-        *args, resource_changes=changes, accepted_candidate=draft["candidate"], publish=True,
-    )
-    shutil.rmtree(permuted_dir / "manifest")
-    forged_manifest = workflow_definitions.prepare_manifest(
-        author.root, definition["id"], definition["version"], grant, permuted_dir / "manifest",
-    )
-
-    def replace_selection(doc):
-        doc["workflow"]["id"] = definition["id"]
-        doc["manifest_digest"] = forged_manifest["digest"]
-        doc["preview_sha256"] = forged_manifest["manifest"]["preview_sha256"]
-        doc["admission"]["coverage"].update(root_digest=forged["digest"],
-                                            selection_sha256=hashlib.sha256(changed_proof).hexdigest())
-
-    _resign_run_state(state, permuted["run_id"], replace_selection)
-    with pytest.raises(ValueError, match="source definition differs from its exact original bundle"):
-        engine.advance_run(state, permuted["run_id"])
-    assert not prompt_log.exists()
-
-    awaiting = engine.advance_run(state, run["run_id"])
-    assert awaiting["status"] == "awaiting_acceptance"
-    with pytest.raises(ValueError, match="requires completed and accepted run"):
-        handoff.export_execution_handoff(state, run["run_id"], kind="training-experiment")
-    approved = engine.decide_run(state, run["run_id"], "approve",
-                                 engine.DecisionOptions(expected_decision_id=awaiting["pending_decision"]["decision_id"]))
-    assert approved["status"] == "completed"
-    _check_selected_handoff_readback(state, approved, agents, prompt_log, monkeypatch)
-
-
-def _check_selected_handoff_readback(state, run, agents, prompt_log, monkeypatch):
-    run_dir = state.root / "autopilot" / "runs" / run["run_id"]
-    approved_state = (run_dir / "state.json").read_bytes()
-    invalid_projections = [
-        {"kind": "generic-base"},
-        {"selected_groups": ["kernels-compile", "kernels-compile"]},
-        {"skipped_groups": []},
-        {"active_specialist_leaves": 4},
-        {"declared_leaves": ["root/fake/leaf"]},
-    ]
-    for invalid in invalid_projections:
-        (run_dir / "state.json").write_bytes(approved_state)
-        _resign_run_state(state, run["run_id"], lambda doc, fields=invalid: doc["admission"]["coverage"].update(fields))
-        with pytest.raises(ValueError, match="coverage differs from its frozen selection"):
-            handoff.export_execution_handoff(state, run["run_id"], kind="training-experiment")
-    (run_dir / "state.json").write_bytes(approved_state)
-    _resign_run_state(state, run["run_id"], lambda doc: doc["admission"].update(coverage=["invalid"]))
-    with pytest.raises(ValueError, match="Autopilot admission coverage.*object"):
-        handoff.export_execution_handoff(state, run["run_id"], kind="training-experiment")
-    (run_dir / "state.json").write_bytes(approved_state)
-
-    exported = handoff.export_execution_handoff(state, run["run_id"], kind="training-experiment")
-    assert exported["execution_authorized"] is False
-    assert [item["node"] for item in exported["leaf_receipts"]] == [item["path"] for item in agents]
-    assert exported["manifest_digest"] == run["manifest_digest"]
-    logged = prompt_log.read_bytes()
-    assert len(logged.splitlines()) == len(agents)
-
-    cold_home = prompt_log.parent / "cold-home"
-    cold_home.mkdir()
-    shutil.copy2(state.root / "ergora.sqlite3", cold_home)
-    shutil.copytree(state.root / "runs", cold_home / "runs")
-    cold_run = cold_home / "autopilot" / "runs" / run["run_id"]
-    shutil.copytree(run_dir, cold_run)
-    cold = State(cold_home, read_only=True)
-    catalog = workflow_definitions._preset_catalog()
-    rules = catalog[run["workflow"]["preset"]]["coverage"]
-    rules["optional_domain_groups"] = dict(reversed(rules["optional_domain_groups"].items()))
-    with monkeypatch.context() as reordered:
-        reordered.setattr(workflow_definitions, "_preset_catalog", lambda: catalog)
-        observed = handoff.inspect_handoff(cold, run["run_id"], exported["handoff_id"])
-    cold_record = cold_home / Path(exported["path"]).relative_to(state.root)
-    assert observed == {**exported, "path": str(cold_record)}
-    assert engine.advance_run(state, run["run_id"])["status"] == "completed"
-    assert prompt_log.read_bytes() == logged
-
-
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends")
-def test_ordinary_frozen_workflow_cannot_claim_another_preset(tmp_path, monkeypatch):
-    state, _ = _make_project(tmp_path)
-    prompt_log = _install_stub_backends(tmp_path, monkeypatch)
-    preset = "training-optimization"
-    workflow_definitions.install_preset(state, preset)
-    run = engine.start_run(
-        state, raw_config=_training_run_config(workflow="ergora-specialist-design"),
-        options=engine.StartOptions(auto_advance=False),
-    )
-
-    def claim_preset(doc):
-        doc["config"]["workflow"] = preset
-        doc["workflow"]["preset"] = preset
-
-    _resign_run_state(state, run["run_id"], claim_preset)
-    with pytest.raises(ValueError, match="differs from the frozen workflow root"):
-        engine.advance_run(state, run["run_id"])
-    assert not prompt_log.exists()
-
-
-def _specialist_handoff_config() -> dict[str, Any]:
-    return {
-        **_training_run_config(auto_accept=True, workflow="training-optimization"),
-        "specialist_groups": ["kernels-compile", "parallel-memory"],
-    }
 
 
 def _start_owner_run(
     state: State, tmp_path: Path, capsys: pytest.CaptureFixture[str], *, auto_advance: bool,
 ) -> dict[str, Any]:
-    config = _specialist_handoff_config()
+    config = _training_run_config(auto_accept=True)
     config["auto_accept"] = False
     config["budget"]["max_concurrency"] = 2
-    config["checkpoints"] = {"specialists/kernels-compile": {"mode": "human", "when": "after"}}
-    source = tmp_path / "specialist.json"
+    config["checkpoints"] = {"analysis/design": {"mode": "human", "when": "after"}}
+    source = tmp_path / "proposal.json"
     source.write_text(json.dumps(config), encoding="utf-8")
     arguments = ["--home", str(state.root), "workflow", "autopilot", "start", str(source), "--owner-receipts"]
     if not auto_advance:
@@ -2127,12 +1564,13 @@ def _start_owner_run(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends for Autopilot start")
-def test_specialist_cli_keeps_ordinary_run_when_owner_receipts_are_not_requested(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("workflow", ["test-training-dag", "evidence-report"])
+def test_proposal_cli_keeps_ordinary_run_when_owner_receipts_are_not_requested(tmp_path, monkeypatch, capsys, workflow):
     state, _ = _make_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
     monkeypatch.setattr(_owner_receipts, "clock_domain", lambda: pytest.fail("Ordinary start probed owner clock"))
-    source = tmp_path / "specialist.json"
-    source.write_text(json.dumps(_specialist_handoff_config()), encoding="utf-8")
+    source = tmp_path / "proposal.json"
+    source.write_text(json.dumps(_training_run_config(auto_accept=True, workflow=workflow)), encoding="utf-8")
     assert cli.main([
         "--home", str(state.root), "workflow", "autopilot", "start", str(source), "--no-advance",
     ]) == 0
@@ -2231,14 +1669,12 @@ def test_owner_storage_accepts_private_home_beneath_sticky_ancestor(tmp_path, mo
     assert _owner_receipts.admission_clock(home) == clock
 
 
-@pytest.mark.parametrize("invalid", ["groups", "mode", "auto", "version", "clock"])
+@pytest.mark.parametrize("invalid", ["mode", "auto", "version", "clock"])
 def test_owner_start_rejects_unsupported_selection_before_run_allocation(tmp_path, monkeypatch, capsys, invalid):
     state, _ = _make_project(tmp_path)
-    config = _specialist_handoff_config()
+    config = _training_run_config(auto_accept=True)
     config["auto_accept"] = False
-    if invalid == "groups":
-        config["workflow"] = "test-training-dag"
-    elif invalid == "mode":
+    if invalid == "mode":
         config["mode"] = "readonly-tools"
     elif invalid == "auto":
         config["auto_accept"] = True
@@ -2249,12 +1685,12 @@ def test_owner_start_rejects_unsupported_selection_before_run_allocation(tmp_pat
             raise ValueError("Autopilot owner receipts require a verifiable Linux boot and monotonic clock domain")
 
         monkeypatch.setattr(_owner_receipts, "clock_domain", unavailable)
-    source = tmp_path / "specialist.json"
+    source = tmp_path / "proposal.json"
     source.write_text(json.dumps(config), encoding="utf-8")
     assert cli.main([
         "--home", str(state.root), "workflow", "autopilot", "start", str(source), "--owner-receipts",
     ]) == 2
-    message = {"groups": "specialist_groups", "version": "pins workflow", "mode": "mode"}.get(invalid, "owner receipts")
+    message = {"version": "workflow not found", "mode": "mode"}.get(invalid, "owner receipts")
     assert message in capsys.readouterr().err.lower()
     assert not (state.root / "autopilot" / "runs").exists()
 
@@ -2321,7 +1757,7 @@ def test_owner_run_ticket_refuses_native_launch_when_owner_receipts_disappear(tm
     monkeypatch.setattr(_dispatch, "_invoke_agent_backend", invoke_after_receipt_loss)
     failed = engine.advance_run(state, run_id)
     assert failed["status"] == "failed"
-    assert attempted == [failed["node_states"]["root/probe/inventory"]["last_run_id"]]
+    assert attempted == [failed["node_states"]["root/flow/map"]["last_run_id"]]
     assert not prompt_log.exists()
 
 
@@ -2389,7 +1825,7 @@ def test_owner_run_binds_retained_revision_and_acceptance_after_projection_failu
     previous_view = stop_before_view.read_bytes()
     assert json.loads(previous_view)["kind"] == "autopilot-owner-run-view"
     previous_prompts = prompt_log.read_bytes()
-    prior_memory = paused["node_states"]["root/specialists/parallel-memory"]
+    prior_memory = paused["node_states"]["root/analysis/profile"]
     save_view = _store.write_atomic_bytes
 
     def fail_projection(path, data, **kwargs):
@@ -2413,13 +1849,13 @@ def test_owner_run_binds_retained_revision_and_acceptance_after_projection_failu
     assert recovered["round"] == 2
     revision = _owner_receipts.current(control)[2]["original"]
     assert revision["checkpoint"]["decision_id"] == paused["pending_decision"]["decision_id"]
-    retained = next(item for item in revision["retained"] if item["node"] == "root/specialists/parallel-memory")
+    retained = next(item for item in revision["retained"] if item["node"] == "root/analysis/profile")
     assert retained == {
-        "node": "root/specialists/parallel-memory", "round": 1, "agent_run_id": prior_memory["last_run_id"],
+        "node": "root/analysis/profile", "round": 1, "agent_run_id": prior_memory["last_run_id"],
         "input_digest": prior_memory["last_input_digest"], "result_sha256": prior_memory["output_sha256"],
     }
     compiler_review = engine.advance_run(state, run_id)
-    assert compiler_review["pending_decision"]["short_node"] == "specialists/kernels-compile"
+    assert compiler_review["pending_decision"]["short_node"] == "analysis/design"
     final_review = engine.decide_run(
         state, run_id, "approve",
         engine.DecisionOptions(expected_decision_id=compiler_review["pending_decision"]["decision_id"]),
@@ -2615,7 +2051,7 @@ def test_owner_run_retries_only_the_unchanged_unsent_reservation(tmp_path, monke
     monkeypatch.setattr(_dispatch.agent_runs, "run_input", inspect_launch)
     if outcome == "retry":
         paused = engine.advance_run(state, run_id)
-        assert paused["pending_decision"]["short_node"] == "specialists/kernels-compile"
+        assert paused["pending_decision"]["short_node"] == "analysis/design"
         assert launches.count(attempt["agent_run_id"]) == 1
         _, committed = _owner_receipts.history(control)
         assert committed[opening_seq] == step
@@ -2674,7 +2110,7 @@ def test_owner_run_reader_retries_a_projection_retired_after_its_head_read(tmp_p
             retired_during_read = True
             assert sequence == previous_sequence
             engine.set_checkpoint(
-                state, run_id, "probe/inventory", mode="human", options=engine.CheckpointOptions(when="before"),
+                state, run_id, "flow/map", mode="human", options=engine.CheckpointOptions(when="before"),
             )
             assert not old_projection.exists()
         return read_projection(directory, sequence, step)
@@ -2682,7 +2118,7 @@ def test_owner_run_reader_retries_a_projection_retired_after_its_head_read(tmp_p
     monkeypatch.setattr(_owner_receipts, "_read_projection", retire_before_read)
     recovered = engine.inspect_run(state, run_id)
     assert retired_during_read
-    assert recovered["checkpoints"]["root/probe/inventory"] == {"mode": "human", "when": "before"}
+    assert recovered["checkpoints"]["root/flow/map"] == {"mode": "human", "when": "before"}
     assert _owner_receipts.current(control)[0] == previous_sequence + 1
     assert len(list(control.glob("projection-*.json"))) == 1
 
@@ -2701,7 +2137,7 @@ def test_owner_run_resumes_from_committed_head_after_an_incomplete_transition(tm
 
     def checkpoint():
         return engine.set_checkpoint(
-            state, run_id, "probe/inventory", mode="human", options=engine.CheckpointOptions(when="before"),
+            state, run_id, "flow/map", mode="human", options=engine.CheckpointOptions(when="before"),
         )
 
     def fail_step(directory, name, body, limit):
@@ -2731,7 +2167,7 @@ def test_owner_run_resumes_from_committed_head_after_an_incomplete_transition(tm
     checkpoint()
     assert _owner_receipts.current(control)[0] == start_sequence + 1
     assert [event["event"] for event in engine.read_recent_run_events(state, run_id)].count("checkpoint_updated") == 1
-    assert engine.advance_run(state, run_id)["pending_decision"]["short_node"] == "probe/inventory"
+    assert engine.advance_run(state, run_id)["pending_decision"]["short_node"] == "flow/map"
     assert not prompt_log.exists()
 
 
@@ -2778,19 +2214,12 @@ def _owner_window_with_completed_sibling(
 ) -> tuple[_types.ExecContext, dict[str, Any]]:
     state, _ = _make_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
-    config = _specialist_handoff_config()
-    del config["specialist_groups"]
-    config["auto_accept"] = False
+    config = _training_run_config(workflow="engineering-review")
+    config["budget"]["max_concurrency"] = 2
     admitted = engine.start_run(state, raw_config=config, options=engine.StartOptions(owner_receipts=True, auto_advance=False))
     run_id = admitted["run_id"]
     run_dir, _ = _store.load_run_state(state, run_id)
     ctx = _types.ExecContext(state, run_dir)
-    probe, = _book_owner_tickets(ctx, run_id)
-    outcome, elapsed = _dispatch.execute_dispatch_unlocked(ctx, probe)
-    assert outcome.status == "succeeded"
-    with _store.state_lock(run_dir):
-        _, run = _store.load_run_state(state, run_id)
-        _scheduler.commit_single_leaf_in_batch_locked(ctx, run, probe, outcome, elapsed)
     first, sibling = _book_owner_tickets(ctx, run_id)
     sibling_outcome, _ = _dispatch.execute_dispatch_unlocked(ctx, sibling)
     assert sibling_outcome.status == "succeeded"
@@ -2915,7 +2344,7 @@ def test_historical_owner_run_preserves_admitted_reviewer_leaves(tmp_path, monke
     assert any(leaf["role"] == "reviewer" for leaf in run["leaves"])
     assert all("review_requirement" not in leaf for leaf in run["leaves"])
     updated = engine.set_checkpoint(
-        state, run["run_id"], "specialists/kernels-compile", mode="human",
+        state, run["run_id"], "analysis/design", mode="human",
         options=engine.CheckpointOptions(when="after"),
     )
     assert updated["leaves"] == run["leaves"]
@@ -3097,7 +2526,7 @@ def test_owner_history_reserves_bytes_for_stopping_and_stopped(tmp_path, monkeyp
     monkeypatch.setattr(_owner_receipts, "_MAX_HISTORY_BYTES", step_bytes * 3)
     before = _owner_receipts.current(control)[:2]
     with pytest.raises(ValueError, match="history exceeds its byte limit"):
-        engine.set_checkpoint(state, run["run_id"], "probe/inventory", mode="human")
+        engine.set_checkpoint(state, run["run_id"], "flow/map", mode="human")
     assert _owner_receipts.current(control)[:2] == before
     assert list(control.glob("step-*.json")) == [opening]
     with _store.state_lock(run_dir):
@@ -3118,7 +2547,7 @@ def test_owner_projection_staging_directory_and_retirement_eio(tmp_path, monkeyp
     staged = control / _owner_receipts._projection_name(sequence + 1, "a" * 64)
     staged.mkdir()
     with pytest.raises(ValueError, match="Staged Autopilot owner projection is a directory"):
-        engine.set_checkpoint(state, run["run_id"], "probe/inventory", mode="human")
+        engine.set_checkpoint(state, run["run_id"], "flow/map", mode="human")
     assert _owner_receipts.current(control)[:2] == (sequence, head)
     staged.rmdir()
     unlink = Path.unlink
@@ -3129,7 +2558,7 @@ def test_owner_projection_staging_directory_and_retirement_eio(tmp_path, monkeyp
         return unlink(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "unlink", fail_retirement)
-    updated = engine.set_checkpoint(state, run["run_id"], "probe/inventory", mode="human")
+    updated = engine.set_checkpoint(state, run["run_id"], "flow/map", mode="human")
     assert old_projection.is_file()
     assert _owner_receipts.current(control)[0] == sequence + 1
     assert engine.inspect_run(state, run["run_id"]) == updated
@@ -3567,20 +2996,17 @@ def test_historical_revision_cannot_replay_an_unknown_carryover_selection(tmp_pa
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Owner receipts bind the original Linux clock")
-@pytest.mark.parametrize(("workflow", "kind", "groups"), [
-    ("engineering-review", "development-work", None),
-    ("training-optimization", "training-experiment", None),
-    ("training-optimization", "training-experiment", ["moe-comm"]),
+@pytest.mark.parametrize(("workflow", "kind"), [
+    ("engineering-review", "development-work"),
+    ("test-training-dag", "training-experiment"),
 ])
-def test_owner_receipts_follow_the_resolved_workflow(tmp_path, monkeypatch, capsys, workflow, kind, groups):
+def test_owner_receipts_follow_the_resolved_workflow(tmp_path, monkeypatch, capsys, workflow, kind):
     state, _ = _make_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch, reviewer_response=json.dumps({
         "findings": [], "evidence": ["Candidate plan"], "limitations": [],
     }))
     config = _training_run_config(workflow=workflow, auto_accept=True)
     config["budget"]["max_concurrency"] = 2
-    if groups:
-        config["specialist_groups"] = groups
     source = tmp_path / "workflow.json"
     source.write_text(json.dumps(config), encoding="utf-8")
     arguments = ["--home", str(state.root), "workflow", "autopilot"]
@@ -3591,13 +3017,8 @@ def test_owner_receipts_follow_the_resolved_workflow(tmp_path, monkeypatch, caps
 
     opening = run_cli("start", str(source), "--no-advance", "--human-gate", "final_accept", "--owner-receipts")
     run_id = opening["run_id"]
-    assert opening["config"].get("specialist_groups") == groups
     if kind == "training-experiment":
-        assert len(opening["leaves"]) == (4 if groups else 7)
-        if groups:
-            assert {leaf["path"] for leaf in opening["leaves"] if leaf["path"].startswith("root/specialists/")} == {
-                "root/specialists/moe-comm",
-            }
+        assert len(opening["leaves"]) == 5
         assert all(row["mode"] == "text-only" for row in opening["admission"]["routes"])
         assert all(item["code"] != "text_only_unreadable_skill_attachments" for item in opening["admission"]["diagnostics"])
     directory, _ = _store.load_run_state(state, run_id)
@@ -4035,16 +3456,17 @@ def test_selective_revision_retains_original_receipts_through_handoff_and_observ
 
     state, _ = _make_project(tmp_path)
     prompts = _install_stub_backends(tmp_path, monkeypatch, request_first_revision=True)
-    config = _training_run_config(workflow="training-optimization")
+    config = _training_run_config()
+    config["loop"] = {"revise_from": "root/kernel/assess"}
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(owner_receipts=True))
     assert run["status"] == "awaiting_acceptance", run["stop_reason"]
     assert run["round"] == 2 and run["acceptance_report"]["all_reviews_approved"]
     run = _approve_owner(state, run)
-    synthesized, review = "root/design/synthesize", "root/measurement/review"
+    synthesized, review = "root/kernel/assess", "root/measurement/review"
     reset = [synthesized, review]
     before, = run["round_history"]
     retained = [leaf["path"] for leaf in run["leaves"] if leaf["path"] not in reset]
-    assert len(retained) == 5
+    assert len(retained) == 3
     for path, node in run["node_states"].items():
         if path in retained:
             assert node["attempts"] == 1 and node["completed_round"] == 1
@@ -4062,7 +3484,7 @@ def test_selective_revision_retains_original_receipts_through_handoff_and_observ
     exported = handoff.export_execution_handoff(state, run["run_id"], kind="training-experiment")
     assert handoff.inspect_handoff(state, run["run_id"], exported["handoff_id"]) == exported
     observed = observer_input.read(state, run["project"], run["run_id"], run["admission"]["coverage"]["root_digest"])
-    assert len(observed["attempts"]) == 9
+    assert len(observed["attempts"]) == 7
     assert sorted(row["node"] for row in observed["attempts"].values() if row["round"] == 2) == reset
 
     control = _store.run_dir(state, run["run_id"]) / "owner-receipts"

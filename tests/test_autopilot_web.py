@@ -203,8 +203,8 @@ def test_http_omitted_mode_uses_capability_default(autopilot_console, monkeypatc
 
     client, _, _ = autopilot_console
     monkeypatch.setattr(mcp, "check_available", lambda: None)
-    cfg = {"project": "demo", "workflow": "training-flow-map", "goal": "Inspect",
-           "routing": {"node_overrides": {"root/map": {
+    cfg = {"project": "demo", "workflow": "evidence-report", "goal": "Inspect",
+           "routing": {"node_overrides": {"root/author": {
                "backend": "codex", "model": "gpt-6.3-astra", "effort": "high"}}}}
     for options, expected in (({}, "task-mcp"), ({"mode": "text-only"}, "text-only")):
         response = client.post("/api/autopilot/runs", json={"config": cfg, **options})
@@ -706,7 +706,7 @@ def event_tail_read_sizes(monkeypatch):
 def test_autopilot_run_detail_reads_only_the_bounded_event_tail(autopilot_console, monkeypatch, event_tail_read_sizes):
     client, state, _repo = autopilot_console
     started = client.post("/api/autopilot/runs", json={"config": {
-        "project": "demo", "workflow": "training-flow-map", "goal": "Read recent progress",
+        "project": "demo", "workflow": "evidence-report", "goal": "Read recent progress",
     }})
     assert started.status_code == 200, started.text
     run_id = started.json()["run_id"]
@@ -743,7 +743,7 @@ def test_autopilot_run_detail_reads_only_the_bounded_event_tail(autopilot_consol
 def test_autopilot_run_detail_keeps_a_complete_tail_boundary_record(autopilot_console, event_tail_read_sizes):
     client, state, _repo = autopilot_console
     started = client.post("/api/autopilot/runs", json={"config": {
-        "project": "demo", "workflow": "training-flow-map", "goal": "Read a bounded journal",
+        "project": "demo", "workflow": "evidence-report", "goal": "Read a bounded journal",
     }})
     assert started.status_code == 200, started.text
     run_id = started.json()["run_id"]
@@ -1327,7 +1327,7 @@ console.log(JSON.stringify({{
     assert proc.returncode == 0, f"Node test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     res = json.loads([line for line in proc.stdout.splitlines() if line.strip()][-1])
     assert profiles.parse_config_bytes(res["starterYaml"].encode(), ".yaml")["workflow"] == (
-        "training-optimization"
+        "training-optimization-loop"
     )
     assert res["xssImgCount"] == 0
     assert res["xssScriptCount"] == 0
@@ -1826,11 +1826,7 @@ const w7Run = {{
       ],
     }},
     coverage: {{
-      coverage_status: 'specialist-subset',
-      active_specialist_leaves: 2,
-      total_available_specialists: 4,
-      selected_groups: ['kernels-compile', 'moe-comm'],
-      skipped_groups: ['parallel-memory', 'pipeline-schedule'],
+      coverage_status: "review-leaves",
       recommended_preset: null,
     }},
     flow_map_requirements: [
@@ -1916,10 +1912,7 @@ console.log(JSON.stringify({{
     assert res["hasExcerpts"] is True
     assert res["hasFlowMap"] is True
     assert res["hasTrust"] is True
-    assert "specialist-subset" in res["admText"]
-    assert "2/4" in res["admText"]
-    assert "kernels-compile, moe-comm" in res["admText"]
-    assert "L10-L25" in res["admText"]
+    assert "review-leaves" in res["admText"]
     assert "missing-original-identities" in res["admText"]
     assert "operator_attestation" in res["admText"]
     assert "unavailable_requires_trusted_readback" in res["admText"]

@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 
 from ergora.autopilot._types import MAX_RUN_STATE_BYTES
-from ergora.autopilot.specialist_selection import admission_coverage
 from ergora.identity import canonical_json_bytes, canonical_sha256
 from ergora.storage.assets import (
     check_document_tree,
@@ -22,6 +21,17 @@ from ergora.storage.assets import (
     write_atomic_bytes,
     write_exclusive_bytes_at,
 )
+
+
+def admission_coverage(run: dict) -> dict:
+    """Read the admitted coverage before classifying a frozen run."""
+    admission = run.get("admission")
+    if admission is not None and not isinstance(admission, dict):
+        raise ValueError("Autopilot admission must be an object")
+    coverage = admission.get("coverage") if admission is not None else None
+    if coverage is not None and not isinstance(coverage, dict):
+        raise ValueError("Autopilot admission coverage must be an object")
+    return coverage or {}
 
 
 def is_optimization_loop(run: dict) -> bool:

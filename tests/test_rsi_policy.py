@@ -456,6 +456,7 @@ def test_benchmark_lesson_requires_an_official_comparative_win_or_measured_falsi
               "paired_bootstrap": {"comparison_ref": "a" * 64, "ci_low": .02, "ci_high": .04, "point_effect": .03,
                                    "min_relative_improvement": .01}}
     win = observer_input._benchmark_signal(strict, previous, rule)
+    assert win is not None
     assert win["comparator"] == "a" * 64 and win["effect"] == .03 and win["ci"] == [.02, .04] and win["parity"] == "verified"
     for reason in ("seed", "tie", "no_material_improvement"):
         assert observer_input._benchmark_signal({**strict, "reason": reason}, previous, rule) is None
@@ -465,6 +466,7 @@ def test_benchmark_lesson_requires_an_official_comparative_win_or_measured_falsi
                   "experiment_cards": [{"id": "trial", "baseline_ref": "a" * 64, "candidate_delta": "b" * 64}],
                   "falsified_constraints": [{"card_id": "trial", "observed_metric": {"rate": 8}, "stop_reason": "regression"}]}
     constraint = observer_input._benchmark_signal(regression, previous, rule)
+    assert constraint is not None
     assert constraint["category"] == "falsified_constraints" and "rate=8" in constraint["observation"]
 
 
@@ -537,6 +539,8 @@ def test_distill_completed_benchmark_from_original_job_and_review(base, monkeypa
     import subprocess
     from pathlib import Path
 
+    from fixtures.autopilot_support import install_benchmark
+
     from ergora.agents.backend_adapters.codex import CodexBackend
     from ergora.autopilot import engine, observer_input
     from ergora.configuration import projects
@@ -562,9 +566,9 @@ def test_distill_completed_benchmark_from_original_job_and_review(base, monkeypa
     projects.create(state, "demo", repo)
     def command(self, request):
         score = 100 if "(round 1/2)" in request.prompt else (110 if strict else 80)
-        response = {"candidate": "b" * 64}
+        response: dict = {"candidate": "b" * 64}
         doc = {"summary": "Measured", "artifacts": {}}
-        if "Target Leaf: root/measurement/review" in request.prompt:
+        if "Target Leaf: root/review" in request.prompt:
             response["metrics"] = {"rate": score}
             doc["decision"] = "approve"
         doc["artifacts"]["response"] = json.dumps(response)
@@ -580,13 +584,13 @@ def test_distill_completed_benchmark_from_original_job_and_review(base, monkeypa
         grant["min_relative_improvement"] = .01
         grant["request"].update(executable_sha256=hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest(),
                                 isolation="isolated_env", trusted_host_command=True)
-    config = {"project": "demo", "workflow": "training-optimization", "mode": "text-only", "goal": "Compare paired samples",
-              "auto_accept": True, "specialist_groups": ["parallel-memory"], "budget": {"max_rounds": 2},
+    config = {"project": "demo", "workflow": install_benchmark(state, workspace)["id"], "mode": "text-only", "goal": "Compare paired samples",
+              "auto_accept": True, "budget": {"max_rounds": 2},
               "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "max",
                           "allow_provider_switch": True, "backend_reason": "Offline benchmark fixture"},
               "inputs": {"source_excerpts": [{"path": "measure.py", "start_line": 1, "end_line": 1}]},
               "loop": {"benchmark": grant, "metric": "rate", "comparison": "at_least", "target": 200,
-                       "feedback_node": "root/measurement/review"}}
+                       "feedback_node": "root/review"}}
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(allowed_tools=("job.local",)))
     assert run["status"] == "awaiting_acceptance" and run["loop_stop_reason"] == "max_rounds"
     run = engine.decide_run(state, run["run_id"], "approve",
@@ -857,6 +861,7 @@ def test_mixed_backend_rerun_delivers_failure_only_to_matching_leaf(base, monkey
     assert "backend" not in scope["applicability"]
     recorded = engine.distill_terminal_lessons(state, run["run_id"])["card"]
     failure = memory.lesson_from_markdown(recorded["text"], recorded["source"])
+    assert failure is not None
     assert failure["repo_scope"]["applicability"]["backend"] == "codex"
     common = {**failure, "repo_scope": scope, "evidence_sha256": "d" * 64, "statement": "Shared observation."}
     memory.record_lesson_card(state, "demo", common, {"uri": "runs/common", "revision": common["evidence_sha256"]})
@@ -955,6 +960,7 @@ def test_timed_out_run_distills_deterministic_lesson_and_recalls_next_run(base, 
     active = memory.list_active_local(state, "demo")
     assert len(active) == 1
     card = memory.lesson_from_markdown(active[0]["text"], active[0]["source"])
+    assert card is not None
     assert card["error_signature"] == "timed_out_before_first_event/inactivity"
 
     # Next run recalls the distilled timeout lesson in the frozen shared prefix.
@@ -970,7 +976,7 @@ def test_timed_out_run_distills_deterministic_lesson_and_recalls_next_run(base, 
     events_path.write_bytes(raw_events.replace(b"inactivity timeout", b"fabricated timeout", 1))
     assert observer_input.lesson_evidence(state, "demo", run["run_id"], snapshot)["verified"] is False
     events_path.write_bytes(raw_events)
-    assert lessons.select_lesson_signal(None) == {"status": "no-new-lesson"}
+    assert lessons.select_lesson_signal(None) == {"status": "no-new-lesson"}  # type: ignore[arg-type]
 
     # On-disk telemetry.json tamper fails closed through runs.inspect_run() -> lesson_evidence().
     attempt_id = run["node_states"]["root/review"]["last_run_id"]

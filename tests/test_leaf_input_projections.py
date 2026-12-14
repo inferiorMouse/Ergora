@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from fixtures.autopilot_support import trial_review, workspace_reply
+from fixtures.autopilot_support import install_reader, trial_review, workspace_reply
 
 from ergora.agents import mcp as task_mcp
 from ergora.agents.backend_adapters import antigravity as antigravity_adapter
@@ -323,7 +323,6 @@ def test_orthogonal_review_and_review_leaves_projection_inline_and_task_mcp(tmp_
     # Also test context_files attachment filtering (author narrative file excluded for reviewers).
     (repo / "author_notes.md").write_text(f"{SENTINEL_AUTHOR_RATIONALE}\n", encoding="utf-8")
 
-    workflow_definitions.install_preset(state, "training-optimization")
     run = engine.start_run(
         state,
         raw_config={
@@ -415,18 +414,17 @@ def test_orthogonal_review_and_review_leaves_projection_inline_and_task_mcp(tmp_
 
 
 def test_measurement_review_leaf_projects_factual_manifest(tmp_path: Path) -> None:
-    """Prove standalone ergora-specialist-measurement-review leaf enforces Reviewer Factual Manifest."""
+    """Prove a standalone measurement reviewer enforces Reviewer Factual Manifest."""
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
     head = _init_git_repo(repo)
     projects.create(state, "demo", repo)
 
-    workflow_definitions.install_preset(state, "training-optimization")
     run = engine.start_run(
         state,
         raw_config={
             "project": "demo",
-            "workflow": "ergora-specialist-measurement-review",
+            "workflow": install_reader(state, tmp_path, "review"),
             "goal": "Audit measurement evidence",
             "mode": "task-mcp",
             "auto_accept": True,
@@ -449,7 +447,7 @@ def test_measurement_review_leaf_projects_factual_manifest(tmp_path: Path) -> No
         state,
         raw_config={
             "project": "demo",
-            "workflow": "ergora-specialist-measurement-review",
+            "workflow": install_reader(state, tmp_path, "review"),
             "goal": "Audit unattested candidate digest",
             "mode": "text-only",
             "auto_accept": True,
@@ -644,7 +642,6 @@ def test_blind_problem_brief_and_lead_calibration_three_layer_scoping(tmp_path: 
     evidence = tmp_path / "incumbent_log.txt"
     evidence.write_text(f"cmd: train.py {SENTINEL_OPT_KNOB}\n", encoding="utf-8")
 
-    workflow_definitions.install_preset(state, "training-optimization")
     run = engine.start_run(
         state,
         raw_config={
@@ -777,7 +774,6 @@ def test_locked_reviewer_downgrade_rejected_and_ordinary_reviewer_gets_four_fiel
     repo = tmp_path / "repo"
     head = _init_git_repo(repo)
     projects.create(state, "demo", repo)
-    workflow_definitions.install_preset(state, "training-optimization")
 
     # Ordinary engineering-review with ONLY goal + repo_view (no extras, no workspace captures) still emits all 4 keys.
     plain_run = engine.start_run(
@@ -915,7 +911,6 @@ def test_unknown_candidate_digest_excluded_task_file_and_clarification_delimiter
     repo = tmp_path / "repo"
     _init_git_repo(repo)
     projects.create(state, "demo", repo)
-    workflow_definitions.install_preset(state, "training-optimization")
 
     # Excluded task_file sitting inside repo (NOT committed to repo_view).
     (repo / "author_notes.md").write_text(f"{SENTINEL_AUTHOR_RATIONALE} task file narrative\n", encoding="utf-8")
@@ -924,7 +919,7 @@ def test_unknown_candidate_digest_excluded_task_file_and_clarification_delimiter
         state,
         raw_config={
             "project": "demo",
-            "workflow": "ergora-specialist-measurement-review",
+            "workflow": install_reader(state, tmp_path, "review"),
             "goal": "Review without candidate digest",
             "mode": "text-only",
             "auto_accept": True,
@@ -1005,7 +1000,6 @@ def test_task_mcp_fails_closed_when_excluded_file_is_in_repo_view_or_workspace_c
         ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True,
     ).stdout.strip()
     projects.create(state, "demo", repo)
-    workflow_definitions.install_preset(state, "training-optimization")
 
     run = engine.start_run(
         state,
@@ -1394,7 +1388,6 @@ def test_pre_projection_legacy_run_replays_original_bytes_without_manifest(tmp_p
     repo = tmp_path / "repo"
     head = _init_git_repo(repo)
     projects.create(state, "demo", repo)
-    workflow_definitions.install_preset(state, "training-optimization")
 
     run = engine.start_run(
         state,
@@ -1525,7 +1518,6 @@ def test_source_excerpts_canonical_dotfiles_policy_authority_and_receipt_sanitiz
     repo = tmp_path / "repo"
     head = _init_git_repo(repo)
     projects.create(state, "demo", repo)
-    workflow_definitions.install_preset(state, "training-optimization")
 
     # Malformed leaf_projections and locked-reviewer downgrades fail closed at admission.
     with pytest.raises(ValueError, match="leaf_projections must be a mapping"):
@@ -1557,7 +1549,7 @@ def test_source_excerpts_canonical_dotfiles_policy_authority_and_receipt_sanitiz
         state,
         raw_config={
             "project": "demo",
-            "workflow": "ergora-specialist-measurement-review",
+            "workflow": install_reader(state, tmp_path, "review"),
             "goal": "Check excerpt filtering, canonical dotfiles, and receipt sanitization",
             "mode": "text-only",
             "auto_accept": True,
@@ -1655,7 +1647,6 @@ def test_workspace_capture_committed_rename_and_quoted_paths_fail_closed(tmp_pat
     subprocess.run(["git", "mv", "author_notes.md", "public_notes.md"], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-qm", "rename excluded file"], cwd=repo, check=True)
     projects.create(state, "demo", repo)
-    workflow_definitions.install_preset(state, "training-optimization")
 
     run = engine.start_run(
         state,
@@ -1713,7 +1704,6 @@ def test_host_check_record_persist_round_isolation_and_blind_dependency_handoff(
     repo = tmp_path / "repo"
     head = _init_git_repo(repo)
     projects.create(state, "demo", repo)
-    workflow_definitions.install_preset(state, "training-optimization")
 
     # Part A: record_host_check_receipt -> persist -> reload -> dispatch -> late check -> handoff export!
     recorded_events: list[dict[str, Any]] = []
@@ -2118,7 +2108,6 @@ def test_projection_round_binding_workspace_scope_validation_and_text_only_hando
     from ergora.autopilot._types import AutopilotConflictError
 
     state = State(tmp_path / "home")
-    workflow_definitions.install_preset(state, "training-optimization")
     repo = tmp_path / "repo"
     head = _init_git_repo(repo)
     projects.create(state, "demo", repo)
@@ -2145,7 +2134,7 @@ def test_projection_round_binding_workspace_scope_validation_and_text_only_hando
                 state,
                 raw_config={
                     "project": "demo",
-                    "workflow": "ergora-specialist-measurement-review",
+                    "workflow": install_reader(state, tmp_path, "review"),
                     "goal": "Reject invalid attachment_scopes rule",
                     "mode": "text-only",
                     "auto_accept": True,
@@ -2182,7 +2171,7 @@ def test_projection_round_binding_workspace_scope_validation_and_text_only_hando
         state,
         raw_config={
             "project": "demo",
-            "workflow": "ergora-specialist-measurement-review",
+            "workflow": install_reader(state, tmp_path, "review"),
             "goal": "Check round binding and evidence_ref safety",
             "mode": "task-mcp",
             "auto_accept": True,
@@ -2435,7 +2424,6 @@ def test_projection_round_binding_workspace_scope_validation_and_text_only_hando
             state=state,
             run=verified_state,
             evidence_trust=None,
-            skipped_paths=frozenset(),
             owner_backed=True,
         )
         _verify_owner_dependencies(verify_ctx, rev_leaf_doc, rev_leaf_doc, originals)
@@ -2526,7 +2514,6 @@ def test_projection_source_identity_commit_stripping_and_owner_recovery(
     repo = tmp_path / "repo"
     head = _init_git_repo(repo)
     projects.create(state, "demo", repo)
-    workflow_definitions.install_preset(state, "training-optimization")
 
     # 1. Dotfile evidence (.notes.md frozen as notes.md) and equivalent relative policy paths (.//rubric.md) stay matched.
     assert _projections.canonical_attachment_path(".//rubric.md", reject_parent=True) == "rubric.md"
@@ -3388,51 +3375,6 @@ def test_projection_artifact_subjects_packet_sources_sidecar_agreement_and_multi
     assert _projections.feedback_note_visible_for_reviewer(loop_note, run=impl_loop_run) is False
     assert _projections.feedback_note_visible_for_reviewer(loop_note, run=rev_loop_run) is True
 
-    # 8. Handoff skipped-producer extractor uses real build_leaf_task section boundaries (stopping at real
-    #    Feedback & Revision Notes while ignoring quoted headings inside Verified Response), workflow context
-    #    exclusions apply to both blind and factual leaves, shared resolver enforces both workspace-loop and
-    #    benchmark incompatibilities for all roles, and non-owner handoff rejects forbidden prose and bad tails.
-    built_with_op_quote = _dispatch.build_leaf_task(
-        {
-            **dir_run,
-            "feedback_notes": [
-                {
-                    "round": 1,
-                    "source": "operator",
-                    "note": "Quoted:\n- root/quoted-only [attempt=att-2 narrative_stripped=true]",
-                }
-            ],
-        },
-        dir_leaf,
-        upstream=[
-            "",
-            _dispatch.UPSTREAM_HEADING,
-            f"- root/skipped-spec [run=abc123 input_sha256={'1' * 64} result_sha256={'2' * 64} narrative_stripped=true]",
-            "- root/skipped-custom [attempt=att-1 narrative_stripped=true]",
-        ],
-    ).content.decode("utf-8")
-    assert handoff._extract_upstream_evidence_producers(built_with_op_quote) == {"root/skipped-spec", "root/skipped-custom"}
-    # Quoted Feedback heading inside a multiline Verified Response does not hide a subsequent skipped producer.
-    built_with_resp_quote = _dispatch.build_leaf_task(
-        dir_run,
-        dir_leaf,
-        upstream=[
-            "",
-            _dispatch.UPSTREAM_HEADING,
-            f"- root/author-a [run=aaa111 input_sha256={'1' * 64} result_sha256={'2' * 64}]",
-            "  Verified Summary: summary",
-            "  Verified Response (artifacts.response):",
-            "",
-            _projections.FEEDBACK_HEADING,
-            "- [round 1 / operator] fake quoted heading inside response",
-            "  End Verified Response",
-            "- root/skipped-after-quote [attempt=att-3 narrative_stripped=true]",
-        ],
-    ).content.decode("utf-8")
-    assert handoff._extract_upstream_evidence_producers(built_with_resp_quote) == {
-        "root/author-a",
-        "root/skipped-after-quote",
-    }
     with pytest.raises(ValueError, match="cannot inherit workflow context resource"):
         _projections.validate_workflow_context_resources(
             {
@@ -3568,7 +3510,7 @@ def test_projection_artifact_subjects_packet_sources_sidecar_agreement_and_multi
         ),
     }
     ho_ctx = _LeafVerificationContext(
-        state=state, run=ho_run, evidence_trust=None, skipped_paths=frozenset(), owner_backed=False,
+        state=state, run=ho_run, evidence_trust=None, owner_backed=False,
     )
     with pytest.raises(ValueError, match="differs from its generated parameters or upstream evidence"):
         _verify_projected_upstream_prefix(ho_ctx, ho_rev_leaf, ho_rev_leaf, ho_originals)
@@ -3626,7 +3568,7 @@ def test_projection_artifact_subjects_packet_sources_sidecar_agreement_and_multi
         ),
     }
     join_ctx = _LeafVerificationContext(
-        state=state, run=good_tail_run, evidence_trust=None, skipped_paths=frozenset(), owner_backed=False,
+        state=state, run=good_tail_run, evidence_trust=None, owner_backed=False,
     )
     _verify_projected_upstream_prefix(join_ctx, ho_rev_leaf, join_manifest_leaf, join_originals)
 
@@ -4142,7 +4084,7 @@ def test_join_handoff_transitive_workspace_sidecar_and_preserved_leaf(
         # Join-backed reviewer resolves factual mode through leaf_depends_on and rejects author prose.
         with pytest.raises(ValueError, match="differs from its generated parameters or upstream evidence"):
             handoff._verified_leaf_results(
-                handoff._LeafVerificationContext(state=state, run=base_run, evidence_trust=None, skipped_paths=frozenset(), owner_backed=False),
+                handoff._LeafVerificationContext(state=state, run=base_run, evidence_trust=None, owner_backed=False),
                 base_run["leaves"],
                 manifest_agents,
                 report_rows,
@@ -4150,7 +4092,7 @@ def test_join_handoff_transitive_workspace_sidecar_and_preserved_leaf(
         # Valid task passes when writer capture matches sidecar, and fails when transitive writer round_commits is altered.
         mp.setattr(handoff, "_verify_single_leaf_receipt", _fake_verify_factory(good_rev_task))
         ok_receipts = handoff._verified_leaf_results(
-            handoff._LeafVerificationContext(state=state, run=base_run, evidence_trust=None, skipped_paths=frozenset(), owner_backed=False),
+            handoff._LeafVerificationContext(state=state, run=base_run, evidence_trust=None, owner_backed=False),
             base_run["leaves"],
             manifest_agents,
             report_rows,
@@ -4158,7 +4100,7 @@ def test_join_handoff_transitive_workspace_sidecar_and_preserved_leaf(
         assert len(ok_receipts) == 3
         with pytest.raises(ValueError, match="differs from verified capture sidecar"):
             handoff._verified_leaf_results(
-                handoff._LeafVerificationContext(state=state, run=altered_commits_run, evidence_trust=None, skipped_paths=frozenset(), owner_backed=False),
+                handoff._LeafVerificationContext(state=state, run=altered_commits_run, evidence_trust=None, owner_backed=False),
                 altered_commits_run["leaves"],
                 manifest_agents,
                 report_rows,
@@ -4177,7 +4119,6 @@ def test_join_handoff_transitive_workspace_sidecar_and_preserved_leaf(
                     state=state,
                     run={**base_run, "leaves": tampered_intermediate_leaves},
                     evidence_trust=None,
-                    skipped_paths=frozenset(),
                     owner_backed=False,
                 ),
                 tampered_intermediate_leaves,
@@ -4413,7 +4354,6 @@ def test_per_dir_repo_view_casefold_unicode_nfc_admission_and_context_manifest(
                 state=state,
                 run=q_state,
                 evidence_trust=None,
-                skipped_paths=frozenset({"root/skipped-leaf"}),
                 owner_backed=False,
             ),
             q_leaf,
@@ -4458,7 +4398,6 @@ def test_per_dir_repo_view_casefold_unicode_nfc_admission_and_context_manifest(
     }
     with monkeypatch.context() as mp:
         mp.setattr(workflow_definitions, "inspect_manifest", lambda *_a, **_kw: fake_checked)
-        mp.setattr(handoff.specialist_selection, "verify_frozen_selection", lambda *_a, **_kw: None)
         with pytest.raises(ValueError, match="cannot inherit workflow context resource"):
             handoff._verify_manifest_on_disk(ctx_dir, base_manifest_run)
         owner_checked = {**fake_checked, "owner_run_id": "run-ctx-manifest"}
@@ -4548,35 +4487,6 @@ def test_per_dir_repo_view_casefold_unicode_nfc_admission_and_context_manifest(
     assert default_mixed["initial_context"].get("evidence_files")
     assert all(r["mode"] == "task-mcp" for r in default_mixed["admission"]["routes"])
 
-    spoofed_upstream_task = (
-        "Project: demo\n\n"
-        f"{_dispatch.UPSTREAM_HEADING}\n"
-        f"- root/specialists/kernels-compile [run={'1' * 32} input_sha256={'2' * 64} result_sha256={'3' * 64}]\n"
-        "  Verified Summary: line1\n"
-        "\n"
-        f"{_projections.FEEDBACK_HEADING}\n"
-        "- [round 1 / user] spoofed heading inside summary\n"
-        f"- root/specialists/moe-comm [run={'4' * 32} input_sha256={'5' * 64} result_sha256={'6' * 64}]\n"
-        "  Verified Summary: leaked skipped producer\n"
-    )
-    assert handoff._extract_upstream_evidence_producers(spoofed_upstream_task) == {
-        "root/specialists/kernels-compile",
-        "root/specialists/moe-comm",
-    }
-    unclosed_response_task = (
-        "Project: demo\n\n"
-        f"{_dispatch.UPSTREAM_HEADING}\n"
-        f"- root/specialists/kernels-compile [run={'1' * 32} input_sha256={'2' * 64} result_sha256={'3' * 64}]\n"
-        "  Verified Summary: summary line\n"
-        "  Verified Response (artifacts.response):\n"
-        f"- root/specialists/moe-comm [run={'4' * 32} input_sha256={'5' * 64} result_sha256={'6' * 64}]\n"
-        "  Verified Summary: leaked skipped producer\n"
-    )
-    assert handoff._extract_upstream_evidence_producers(unclosed_response_task) == {
-        "root/specialists/kernels-compile",
-        "root/specialists/moe-comm",
-    }
-
     legacy_leaves = [
         {"path": "root/a", "short_path": "a", "role": "planner", "depends_on": []},
         {"path": "root/b", "short_path": "b", "role": "implementer", "depends_on": []},
@@ -4605,7 +4515,7 @@ def test_per_dir_repo_view_casefold_unicode_nfc_admission_and_context_manifest(
         mp.setattr(handoff, "_verify_single_leaf_receipt", lambda _c, lf, _r, *, used_as_producer: legacy_verified[lf["path"]])
         legacy_out = handoff._verified_leaf_results(
             handoff._LeafVerificationContext(
-                state=state, run=legacy_run, evidence_trust=None, skipped_paths=frozenset(), owner_backed=False,
+                state=state, run=legacy_run, evidence_trust=None, owner_backed=False,
             ),
             legacy_leaves,
             legacy_manifest,
@@ -5805,18 +5715,18 @@ def test_preset_leaf_projections_catalog_lookup_rejects_ambiguity_and_malformed_
         "preset-b": {"root": root, "leaf_projections": {"root/propose": "blind_problem_brief"}},
     }
     with pytest.raises(ValueError, match="Multiple presets declare leaf_projections"):
-        workflow_definitions.preset_leaf_projections_for_root(root, catalog=ambiguous, include_historical=False)
+        workflow_definitions.preset_leaf_projections_for_root(root, catalog=ambiguous)
 
     malformed = {"preset-bad": {"root": root, "leaf_projections": "blind_problem_brief"}}
     with pytest.raises(ValueError, match="non-empty mapping"):
-        workflow_definitions.preset_leaf_projections_for_root(root, catalog=malformed, include_historical=False)
+        workflow_definitions.preset_leaf_projections_for_root(root, catalog=malformed)
 
     ordered = {
         "preset-plain": {"root": root},
         "preset-locked": {"root": root, "leaf_projections": {"root/propose": "blind_problem_brief"}},
     }
     assert workflow_definitions.preset_leaf_projections_for_root(
-        root, catalog=ordered, include_historical=False,
+        root, catalog=ordered,
     ) == {"root/propose": "blind_problem_brief"}
 
 
@@ -5851,3 +5761,22 @@ def test_explicit_blind_brief_is_frozen_and_isolates_goal_in_compiled_prompt(tmp
     run["initial_context"]["problem_brief"]["objective"] = "Changed"
     with pytest.raises(ValueError, match="differs from admission"):
         _dispatch.build_leaf_task(run, leaf)
+
+
+@pytest.mark.parametrize("skills", [{}, {"root/propose": ["ergora-training-flow-map"]}])
+def test_unbound_installed_blind_proposer_cannot_receive_default_inputs(tmp_path, skills):
+    state = State(tmp_path / "home")
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    projects.create(state, "demo", repo)
+    root = workflow_definitions.install_preset(state, "training-optimization-fork")["root"]
+    source = tmp_path / "unbound"
+    workflow_definitions.export(state, root["id"], root["version"], source)
+    path = source / "workflow.json"
+    path.write_text(json.dumps({**json.loads(path.read_bytes()), "version": "0.1.0"}))
+    workflow_definitions.import_bundle(state, source)
+    config = {"project": "demo", "workflow": root["id"], "workflow_version": "0.1.0",
+              "goal": "Private comparison notes", "leaf_skills": skills}
+    with pytest.raises(ValueError, match="Blind proposer requires the exact current preset root"):
+        engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    assert not engine.list_runs(state)

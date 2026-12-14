@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+The [seven-preset catalog](delivery/bundled-presets.md) moves report layouts and flow mapping into optional Skills. [Migration guide](delivery/retired-presets.md)
+
 Development and troubleshooting loops support [opt-in compaction](delivery/bundled-presets.md) per leaf.
 
 Review planning, offline preflight and workspace recovery passed [integrated source checks](delivery/foundation-hardening.md#review-and-workspace-integration).
@@ -40,7 +42,7 @@ Frozen repository grants now support [outlines and symbol reads](delivery/bundle
 
 Engineering review now freezes the verification scope, records unverified external PR-description test/CI prose in `limitations` under `static-only`, specifies canonical `findings[].file` paths, and reports exact duplicate findings once with every source. [Review evidence and dispatch order](delivery/bundled-presets.md#engineering-review)
 
-Autopilot pins project Skills to individual leaves by digest. The starter selects the optimization loop, and the seven-leaf specialist preset remains available for read-only screening. [Project Skills and optimization presets](delivery/bundled-presets.md#project-skills-and-optimization-presets)
+Autopilot pins project Skills to individual leaves by digest. The starter selects the optimization loop. [Project Skills and optimization presets](delivery/bundled-presets.md#project-skills-and-optimization-presets)
 
 Read-only leaves now choose Task MCP per backend at admission. Report authors generate HTML on request, and the troubleshooting workflow sends the diagnosis Skill only to the diagnostician. [Mode selection and preset checks](delivery/bundled-presets.md#read-only-admission)
 
@@ -50,7 +52,7 @@ The training optimization loop replans from the verified incumbent and retains e
 
 Autopilot checks repository identity before granting workspace-derived views and reports incomplete evidence in the capture header. The optimization presets now distinguish exploratory remote measurements from verified adoption. [Workspace checks](delivery/graph-execution.md#workspace-views-and-bounded-evidence)
 
-Autopilot admits paged operator evidence, freezes the review packet head on request and renews failed leaf timeouts within the remaining run budget. Automatic specialist revisions retain verified upstream attempts. Evidence readback now requires a digest-matched JSON list, and the Antigravity stream audit verifies indexed pre-execution denials. [Checks and receipt replay](delivery/graph-execution.md#operator-evidence-and-selective-revision)
+Autopilot admits paged operator evidence, freezes the review packet head on request and renews failed leaf timeouts within the remaining run budget. Selective revisions retain verified upstream attempts. Evidence readback now requires a digest-matched JSON list, and the Antigravity stream audit verifies indexed pre-execution denials. [Checks and receipt replay](delivery/graph-execution.md#operator-evidence-and-selective-revision)
 
 Autopilot now binds frozen repository views and oversized context to native leaf receipts. Bounded runs expose external-action and budget decisions, and may recall and distill source-bound local lessons. The selected Linux suites passed 1,090 tests and skipped one Temporal CLI case. [Run integration](delivery/graph-execution.md#frozen-inputs-and-run-decisions) · [Source checks](delivery/foundation-hardening.md#run-integration-checks)
 
@@ -80,9 +82,9 @@ The integrated candidate at `2659786c` passed local site and Linux wheel qualifi
 
 The [portability follow-up](delivery/site-and-wheel.md#graph-input-verification-and-supervisor-shutdown) reduced file opens across six graph cases by 56% and verified Supervisor shutdown during socket and PID cleanup. The eight selected Linux source suites passed 707 tests, with one native-platform skip. Hosted Linux and native Windows results for the corrected source remain pending.
 
-The [specialist benchmark](operations/autopilot.md) recomputes paired measurements from original Job receipts. Graph leaves share frozen attachments within their own read grants. A completed run can feed a [read-only observer and independent workflow replay](improvement/retrospectives.md). The [source map](architecture/module-map.md) identifies the public job API and the owners in the acyclic package graph.
+The [Job benchmark](operations/autopilot.md) recomputes paired measurements from original Job receipts. Graph leaves share frozen attachments within their own read grants. A completed run can feed a [read-only observer and independent workflow replay](improvement/retrospectives.md). The [source map](architecture/module-map.md) identifies the public job API and the owners in the acyclic package graph.
 
-The [catalog](delivery/bundled-presets.md) now includes ten presets. The template author and required auditor inherit one editable root Skill. Standalone review and candidate checks retain their [execution routes](delivery/development-runtime-removal.md). Earlier [job runner](delivery/job-runners.md) and [prompt measurement](delivery/autopilot-prompts.md) results retain their original scope.
+The [catalog](delivery/bundled-presets.md) now includes seven presets. The template author and required auditor inherit one editable root Skill. Standalone review and candidate checks retain their [execution routes](delivery/development-runtime-removal.md). Earlier [job runner](delivery/job-runners.md) and [prompt measurement](delivery/autopilot-prompts.md) results retain their original scope.
 
 ## Contracts to preserve
 

@@ -24,7 +24,6 @@ from ergora.autopilot import (
     _workspace,
     benchmark,
 )
-from ergora.autopilot.specialist_selection import verify_frozen_selection
 from ergora.definitions import workflows
 from ergora.evidence import agent_sources
 from ergora.improvement import lessons, memory
@@ -267,7 +266,7 @@ def _completed(state, directory, run, project, snapshot, *, verified_excerpts=Fa
     selected_benchmark = "benchmark" in run["config"].get("loop", {})
     checked = workflows.inspect_manifest(directory / "manifest", material=selected_benchmark, include_inventory=selected_benchmark)
     if selected_benchmark:
-        verify_frozen_selection(checked, run, _scheduler.extract_leaves)
+        _scheduler.verify_dispatch_leaves(checked, run, run["leaves"])
         _checkpoints.verify_benchmark_history(state, directory, run)
     root = checked["manifest"]["root"]
     if root["digest"] != snapshot or checked.get("owner_run_id") != (run_id if "owner_clock" in run else None):

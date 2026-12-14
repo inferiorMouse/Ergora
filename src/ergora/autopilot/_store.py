@@ -29,7 +29,6 @@ from ergora.autopilot import (
     _workspace,
     profiles,
     slice_metrics,
-    specialist_selection,
 )
 from ergora.autopilot._rounds import compact_round_history, incumbent_at, is_optimization_loop, resolve_round_history
 from ergora.autopilot._types import (
@@ -2783,12 +2782,8 @@ def bind_frozen_review_requirements(
     if bound_reviewers != manifest_reviewers:
         raise ValueError(f"Autopilot run {run['run_id']} reviewer leaves differ from frozen manifest reviewers")
     if complete:
-        missing = agents.keys() - {leaf["path"] for leaf in leaves}
-        if missing:
-            allowed = (specialist_selection.historical_selection(run, agents, checked["manifest"]["root"]).skipped_paths
-                       if run["config"].get("specialist_groups") else set())
-            if missing != allowed:
-                raise ValueError(f"Autopilot run {run['run_id']} completed leaves do not match the frozen manifest selection")
+        if agents.keys() != {leaf["path"] for leaf in leaves}:
+            raise ValueError(f"Autopilot run {run['run_id']} completed leaves do not match the frozen manifest selection")
         verify_admitted_agent_membership(run_dir, run, bound_leaves, complete=True)
     _projections.validate_manifest_projections(
         {**run, "leaves": bound_leaves}, checked["composition"], checked["manifest"].get("root"),

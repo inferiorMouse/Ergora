@@ -62,8 +62,8 @@ def test_preset_and_installed_root_defaults(state):
 
 
 def test_defaults_bind_to_actual_installed_workflow(state, tmp_path):
-    agent = workflows.install_preset(state, "training-flow-map")["agents"][0]
-    leaf = {**workflow_support.leaf("custom", agent), "role": "performance-analyst"}
+    agent = workflows.install_preset(state, "evidence-report")["agents"][0]
+    leaf = {**workflow_support.leaf("custom", agent), "role": "implementer"}
     doc = workflow_support.definition(ROOT_ID, [leaf])
     doc["version"] = "2.0.0"
     workflows.import_bundle(state, workflow_support.write_bundle(tmp_path / "custom", doc))
@@ -199,7 +199,7 @@ print(json.dumps({"type": "turn.completed"}))
     (3, 3, "leaf"), (25, 5, "wall"), (None, 5, "wall"),
 ])
 def test_retry_failed_renews_leaf_window_within_remaining_run_budget(state, leaf_cap, remaining, source):
-    path = "root/map"
+    path = "root/author"
     tick = [100.0]
     seen = []
 
@@ -208,7 +208,7 @@ def test_retry_failed_renews_leaf_window_within_remaining_run_budget(state, leaf
         tick[0] += 5
         return {"status": "failed", "error": "interrupted"}
 
-    cfg = _config("training-flow-map", budget={"wall_seconds": 10},
+    cfg = _config("evidence-report", budget={"wall_seconds": 10},
                   routing={"node_overrides": {path: ({HARD: leaf_cap, IDLE: 1} if leaf_cap else {IDLE: 1})}})
     failed = engine.start_run(state, raw_config=cfg, options=engine.StartOptions(clock=lambda: tick[0], leaf_runner=runner))
     node = failed["node_states"][path]
@@ -386,7 +386,7 @@ def test_job_cancellation_cause_survives_later_provider_confirmation(state, tmp_
 
 
 def test_retry_failed_renews_extended_leaf_deadline(state):
-    path = "root/map"
+    path = "root/author"
     tick = [1000.0]
     seen = []
 
@@ -395,7 +395,7 @@ def test_retry_failed_renews_extended_leaf_deadline(state):
         tick[0] += 100
         return {"status": "failed", "error": "interrupted"}
 
-    settings = _config("training-flow-map", budget={"wall_seconds": 7200, IDLE: 4000},
+    settings = _config("evidence-report", budget={"wall_seconds": 7200, IDLE: 4000},
                        routing={"node_overrides": {path: {HARD: 5400}}})
     failed = engine.start_run(state, raw_config=settings, options=engine.StartOptions(clock=lambda: tick[0], leaf_runner=interrupt))
     node = failed["node_states"][path]

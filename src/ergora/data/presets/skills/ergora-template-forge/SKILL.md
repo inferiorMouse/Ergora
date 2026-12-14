@@ -7,6 +7,7 @@ description: Research, author, validate, and empirically stress-test a workflow 
 
 Read `Feedback & Revision Notes`, the caller's request, existing presets (`src/ergora/data/presets/presets.json`), shared Skills, and workspace/autopilot resolvers directly before writing anything.
 Trace the caller's input to the decision that changes. Try deletion, a Skill edit, or composing installed workflows and shared resolvers first; never fork an existing execution core or config resolver.
+Create a top-level preset only for a distinct graph topology, permission boundary or host projection or state-machine contract (`revise_from`, blind isolation). For domain instructions or templates on the same graph, attach an opt-in shared Skill.
 Compare candidate topologies at matched budget (`1-leaf` vs `2-leaf` vs `3-leaf`): every extra leaf must change a named downstream decision for a named consumer; coupled workspace edits belong to one single-writer owner.
 Guard against rigid static plans that ignore runtime probes, context asymmetry across leaves (e.g., an upstream read-only leaf blind to `workspace_dir`), and reviewer prose rubber-stamping.
 

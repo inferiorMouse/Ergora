@@ -14,14 +14,9 @@
 
 ```mermaid
 flowchart LR
-  Task["task"] --> Probe["probe"]
-  Probe -->|"probe.result"| Domains["specialists"]
-  Domains -->|"specialists.result"| Design["design"]
-  Domains -->|"specialists.result"| Review["measurement"]
-  Probe -->|"probe.result"| Design
-  Probe -->|"probe.result"| Review
-  Design -->|"design.result"| Review
-  Review --> Gather["gather · all"]
+  Task["task"] --> Plan["plan"]
+  Plan -->|"plan.result"| Execute["execute"]
+  Execute -->|"execute.result"| Review["review"]
 ```
 
 ## 预览、冻结与核验
@@ -34,7 +29,7 @@ Ergora 不会凭预设名直接执行未经审阅的图。静态组合始终遵�
 
 ## `demo-opt` 实操示例
 
-[新手入门](../getting-started.md)使用 `training-flow-map` 冻结单叶 `root/map`，再把精确任务、编译后 prompt 与材料写入自包含输入目录。修改原任务文件不改变已冻结的副本。
+[新手入门](../getting-started.md)使用 `evidence-report` 冻结单叶 `root/author`，再把精确任务、编译后 prompt 与材料写入自包含输入目录。修改原任务文件不改变已冻结的副本。
 
 ## 静态清单与实时执行边界
 

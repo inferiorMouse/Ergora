@@ -286,14 +286,13 @@ Run `ergora workflow presets` to retrieve the exact roots and versions in your i
 
 | Preset | Current workflow root | Purpose |
 |---|---|---|
-| `training-optimization` | `ergora-training-specialist-proposal@1.0.14` | Runtime probe, four parallel domain specialists, synthesis, and independent measurement review across nineteen canonical directions. [Direction selection](../../training/specialists.md) |
-| `engineering-review` | `ergora-orthogonal-review@1.0.14` | Four required reviews of the same candidate covering architecture, code quality, correctness, and test quality. [Invoke and aggregate](../../review/invoke-and-aggregate.md) |
-| `training-flow-map` | `ergora-training-flow-map@1.1.8` | Map complete training source and configuration through `root/map`. [Getting Started](../../getting-started.md) |
-| `evidence-report` | `ergora-evidence-report@1.0.7` | Author engineering, research, or experiment reports from original materials through `root/author`. [Evidence reports](../../review/evidence-reports.md) |
-| `optimization-report` | `ergora-optimization-report@1.0.6` | Report original baselines, candidates, measurements, and decisions through `root/author`. [Optimization reports](../../review/evidence-reports.md) |
-| `template-forge` | `ergora-template-forge@2.0.4` | Closed-loop Stage-2 template authoring, validation, and empirical adversarial stress-testing. [Template authoring](../../delivery/bundled-presets.md) |
-| `training-optimization-loop` | `ergora-training-optimization-loop@1.0.8` | Each training round runs a read-only planner, a workspace executor and an independent measurement reviewer. [Bundled presets](../../delivery/bundled-presets.md) |
-| `dev-loop` | `ergora-dev-loop@1.0.7` | Closed-loop Stage-2 planning, autonomous workspace implementation, and skill-composable troubleshooting (attach `ergora-root-cause-diagnosis` via `--leaf-skill`) with host-evidence-bound independent review. [Bundled presets](../../delivery/bundled-presets.md) |
+| `evidence-report` | `ergora-evidence-report@1.0.8` | Read-only report author |
+| `engineering-review` | `ergora-orthogonal-review@1.0.14` | Four independent review axes |
+| `template-forge` | `ergora-template-forge@2.0.5` | Template authoring and audit |
+| `training-optimization-loop` | `ergora-training-optimization-loop@1.0.11` | Plan, experiment and review |
+| `training-optimization-fork` | `ergora-training-optimization-fork@1.0.8` | Blind proposal and calibration |
+| `dev-loop` | `ergora-dev-loop@1.0.8` | Development |
+| `troubleshoot-loop` | `ergora-troubleshoot-loop@1.0.4` | Diagnosis before development |
 
 ```bash
 ergora workflow presets

@@ -2,7 +2,7 @@
 
 [English](../../architecture/current.md) · 简体中文 · [文档索引](../../README.zh-CN.md)
 
-Ergora 在项目授权范围内编译不可变的 Agent 和工作流定义。wheel 内含十个预设，并提供位于 `src/ergora/data/presets/skills/` 中的 Skill 库。可以先安装预设，查看展开的叶节点及其权限，再冻结已接受的预览。[工作流组合](../definitions/workflows/compose.md)
+Ergora 在项目授权范围内编译不可变的 Agent 和工作流定义。wheel 内含七个预设，并提供位于 `src/ergora/data/presets/skills/` 中的 Skill 库。可以先安装预设，查看展开的叶节点及其权限，再冻结已接受的预览。[工作流组合](../definitions/workflows/compose.md)
 
 ## 执行与观测
 

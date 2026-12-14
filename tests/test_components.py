@@ -187,4 +187,4 @@ raise SystemExit(main(['--home', sys.argv[1], 'workflow', 'presets']))
 '''
     result = subprocess.run([sys.executable, "-c", program, str(tmp_path / "data")], capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
-    assert "training-flow-map" in {recipe["id"] for recipe in json.loads(result.stdout)}
+    assert "evidence-report" in {recipe["id"] for recipe in json.loads(result.stdout)}

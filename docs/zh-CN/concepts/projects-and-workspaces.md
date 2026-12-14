@@ -35,7 +35,7 @@ Ergora 支持两级项目登记方式。
 ergora project add demo-opt --repo "$WORK_DIR/demo-repo"
 ```
 
-后续每份回执都会绑定 `project = "demo-opt"` 及其版本号（`revision = 1`）。在 `text-only` 模式下运行 `root/map` 时，Ergora 会在新建的空工作目录中执行，不会改动 `$WORK_DIR/demo-repo`。
+后续每份回执都会绑定 `project = "demo-opt"` 及其版本号（`revision = 1`）。在 `text-only` 模式下运行 `root/author` 时，Ergora 会在新建的空工作目录中执行，不会改动 `$WORK_DIR/demo-repo`。
 
 ## 候选分支与备份边界
 

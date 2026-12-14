@@ -14,14 +14,9 @@ Every composition combines three explicit relationships:
 
 ```mermaid
 flowchart LR
-  Task["task"] --> Probe["probe"]
-  Probe -->|"probe.result"| Domains["specialists"]
-  Domains -->|"specialists.result"| Design["design"]
-  Domains -->|"specialists.result"| Review["measurement"]
-  Probe -->|"probe.result"| Design
-  Probe -->|"probe.result"| Review
-  Design -->|"design.result"| Review
-  Review --> Gather["gather · all"]
+  Task["task"] --> Plan["plan"]
+  Plan -->|"plan.result"| Execute["execute"]
+  Execute -->|"execute.result"| Review["review"]
 ```
 
 ## Preview, freeze, and check
@@ -34,7 +29,7 @@ Ergora never executes an unreviewed graph directly from a preset name. Every sta
 
 ## Concrete `demo-opt` example
 
-The [Getting Started guide](../getting-started.md) freezes `training-flow-map` and prepares `root/map` in a self-contained directory with the exact task, compiled prompt and resources. Editing the original task file keeps the frozen copy intact.
+The [Getting Started guide](../getting-started.md) freezes `evidence-report` and prepares `root/author` in a self-contained directory with the exact task, compiled prompt and resources. Editing the original task file keeps the frozen copy intact.
 
 ## Static manifests vs live execution
 

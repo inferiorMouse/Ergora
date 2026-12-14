@@ -8,7 +8,7 @@ Ergora divides multi-agent work into three separate authorities: proposing chang
 
 | Stage | Who acts | Authority ceiling | Output produced |
 |---|---|---|---|
-| 1. Proposal | Read-only specialist Agents | `write: []`, `shell: false`, `formal_execution_authorized: false` | Advisory maps, designs, and review reports (`training-flow-map`) |
+| 1. Proposal | Read-only specialist Agents | `write: []`, `shell: false`, `formal_execution_authorized: false` | Advisory maps, designs, and review reports (`evidence-report`) |
 | 2. Execution | Operator-authorized Job | Frozen request, tool grant and deadline | Original handle, observations and artifacts |
 | 3. Acceptance | Project owner and independent reviewer | Exact candidate, trusted checks and required review | Recorded decision for that candidate |
 
@@ -19,9 +19,9 @@ Ergora divides multi-agent work into three separate authorities: proposing chang
 The `demo-opt` walkthrough reaches the advisory model receipt. The fifth tier requires a separately authorized measurement and a project decision.
 
 1. **Input specification** records the intended workload, resources and acceptance requirements.
-2. **Frozen proposal contract**: Immutable manifest digest (`72e5ba0c...`, `execution_authorized: false`).
+2. **Frozen proposal contract**: Immutable manifest digest (`624aca99...`, `execution_authorized: false`).
 3. **Static admission receipt**: `check-input` checks prompt size and permission ceilings without running a model.
-4. **Advisory model receipt**: `run-input` plus `run graph leaf` returning a checked `training-flow-map` bound to `source_sha256` and `baseline_sha256` with zero repository edits.
+4. **Advisory model receipt** records the evidence report and its source identities.
 5. **Measured evidence and adoption**. Inspect paired observations and quality checks from the original Jobs. The project owner decides whether the candidate meets the acceptance criteria.
 
 ## Preserving negative results

@@ -558,7 +558,7 @@ def _catalog_preset_projections(config_or_run: dict[str, Any]) -> dict[str, str]
     if isinstance(workflow_meta, dict):
         if all(isinstance(workflow_meta.get(k), str) and workflow_meta.get(k) for k in ("id", "version", "digest")):
             found = workflow_definitions.preset_leaf_projections_for_root(
-                workflow_meta, include_historical=True,
+                workflow_meta,
             )
             return dict(found) if found is not None else {}
         raw_preset = workflow_meta.get("preset")
@@ -702,7 +702,7 @@ def verify_preset_projection_binding(
     admission = run.get("admission")
     has_recorded = isinstance(admission, dict) and "preset_leaf_projections" in admission
     expected = (
-        workflow_definitions.preset_leaf_projections_for_root(manifest_root, include_historical=True)
+        workflow_definitions.preset_leaf_projections_for_root(manifest_root, leaves=run.get("leaves"))
         if isinstance(manifest_root, dict)
         else None
     )

@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from fixtures.autopilot_support import install_benchmark
 from fixtures.workflow_support import definition, imported, leaf
 
 from ergora.agents import graphs
@@ -241,15 +242,15 @@ def test_durable_round_survives_worker_replacement():
 
     pytest.importorskip("temporalio")
     from fixtures.temporal_loop import Wait
-    from temporalio.testing import WorkflowEnvironment
-    from temporalio.worker import UnsandboxedWorkflowRunner, Worker
+    WorkflowEnvironment = pytest.importorskip("temporalio.testing").WorkflowEnvironment
+    worker_api = pytest.importorskip("temporalio.worker")
 
     async def verify():
         async with await WorkflowEnvironment.start_local(dev_server_existing_path=os.environ["ERGORA_TEST_TEMPORAL_BIN"]) as env:
             queue = uuid.uuid4().hex
 
             def worker():
-                return Worker(env.client, task_queue=queue, workflows=[Wait], workflow_runner=UnsandboxedWorkflowRunner())
+                return worker_api.Worker(env.client, task_queue=queue, workflows=[Wait], workflow_runner=worker_api.UnsandboxedWorkflowRunner())
 
             async with worker():
                 handle = await env.client.start_workflow(Wait.run, {}, id=queue, task_queue=queue)
@@ -540,12 +541,12 @@ print(json.dumps(row))
              "constraints": {"devices": "one"}, "unit": "samples/window",
              "diagnostic": {"model": "throughput_cap", "constraint": "devices", "source": canonical_sha256(provenance),
                  "timeout_seconds": 200}}
-    return {"workflow": "training-optimization", "mode": "text-only", "project": "benchmark", "goal": "Improve sample rate",
+    return {"workflow": install_benchmark(state, directory)["id"], "mode": "text-only", "project": "benchmark", "goal": "Improve sample rate",
             "auto_accept": True, "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "max",
             "allow_provider_switch": True, "backend_reason": "Offline result-file measurement"},
             "budget": {"max_rounds": rounds, "wall_seconds": 900, "max_prompt_bytes": 65_536},
             "loop": {"benchmark": grant, "metric": "rate", "comparison": "at_least",
-                     "target": 200, "feedback_node": "root/measurement/review"}}
+                     "target": 200, "feedback_node": "root/review"}}
 
 
 def diagnostic_card(incumbent, receipt):
@@ -572,7 +573,7 @@ def benchmark_agents(monkeypatch, config, scenario):
         prompts.append((path, number, prompt))
         response = {}
         decision = "approve"
-        if path in {"root/design/synthesize", "root/measurement/review"}:
+        if path in {"root/plan", "root/review"}:
             lines = [json.loads(s) for s in prompt.splitlines() if s.startswith('{"') and s.endswith("}")]
             measured = next(doc for doc in lines if "trial" in doc)
             context = next(doc for doc in lines if "recent_trial" in doc)
@@ -584,7 +585,7 @@ def benchmark_agents(monkeypatch, config, scenario):
             if trial["parameters"]["mode"] == "diagnostic":
                 if repeat_oom and scenario != "wrong-stream-fallback":
                     response = {}
-                if path == "root/design/synthesize":
+                if path == "root/plan":
                     card = diagnostic_card(context["current_best"], context["diagnostic_stdout_sha256"])
                     if scenario in {"wrong-stream", "wrong-stream-fallback"}:
                         card["physical_bottleneck"]["evidence"] = measured["job_output_sha256"]
@@ -595,9 +596,9 @@ def benchmark_agents(monkeypatch, config, scenario):
                                     evidence=verification["diagnostic_stdout_sha256"])
                     if scenario == "decline-ceiling":
                         decision = "request-changes"
-            if path == "root/design/synthesize" and scenario == "extra-design-key":
+            if path == "root/plan" and scenario == "extra-design-key":
                 response["ceiling_reached"] = {}
-            if path == "root/measurement/review":
+            if path == "root/review":
                 if scenario == "wrong-successor":
                     response["candidate"] = trial["parameters"]["candidate"]
                 samples = trial.get("paired_samples")
@@ -607,7 +608,7 @@ def benchmark_agents(monkeypatch, config, scenario):
                 if scenario == "wrong-successor" or (number == 2 and scenario == "rejected"):
                     decision = "request-changes"
         doc = {"summary": path, "artifacts": {"response": json.dumps(response)}}
-        if path == "root/measurement/review":
+        if path == "root/review":
             doc["decision"] = decision
         program = "import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())"
         return [sys.executable, "-c", program, str(request.protocol / "result.json")], json.dumps(doc)
@@ -623,7 +624,6 @@ def test_diagnostic_card_verification_in_text_only_prompts(base, monkeypatch, sc
 
     state, _, _ = base
     config = benchmark_config(base, rounds=4)
-    config["specialist_groups"] = ["parallel-memory"]
     candidates = config["loop"]["benchmark"]["candidates"]
     candidates[1], candidates[2] = candidates[2], candidates[1]
     prompts = benchmark_agents(monkeypatch, config, scenario)
@@ -678,14 +678,12 @@ def test_diagnostic_card_verification_in_text_only_prompts(base, monkeypatch, sc
 
 
 @pytest.mark.parametrize("scenario", ["ceiling", "fabricated", "rejected", "reachable"])
-def test_specialist_benchmark_receipt_ratchet(base, monkeypatch, scenario):
+def test_benchmark_receipt_ratchet(base, monkeypatch, scenario):
     from ergora.autopilot import handoff
     from ergora.storage.state import State
 
     state, _, _ = base
     config = benchmark_config(base)
-    if scenario in {"reachable", "ceiling"}:
-        config["specialist_groups"] = ["parallel-memory"]
     if scenario == "reachable":
         config["loop"]["target"] = 140
         config["budget"]["max_rounds"] = 7
@@ -697,7 +695,7 @@ def test_specialist_benchmark_receipt_ratchet(base, monkeypatch, scenario):
     frozen = workflows.inspect_manifest(directory / "manifest", material=True)["composition"]
     assert {node["path"] for node in frozen["instances"] if node["permissions"]["shell"]} == {"root", "root/benchmark"}
     assert all(leaf["permissions"]["shell"] is ("capability" in leaf) for leaf in run["leaves"])
-    assert len(run["leaves"]) == (5 if scenario in {"reachable", "ceiling"} else 8)
+    assert len(run["leaves"]) == 3
     assert prompts and max(len(prompt.encode()) for _, _, prompt in prompts) <= config["budget"]["max_prompt_bytes"]
     decisions = [json.loads(p.read_bytes()) for p in sorted((directory / "benchmark").glob("round-*.json"))]
     jobs = list((state.root / "graph-jobs").glob("*/submit-attempt.json"))
@@ -720,7 +718,7 @@ def test_specialist_benchmark_receipt_ratchet(base, monkeypatch, scenario):
     assert decisions[2]["falsified_constraints"][0]["window"] == decisions[2]["receipt"]
     assert [d["next_diagnostic"] for d in decisions] == [False]*5 + [True, False]
     assert run["round"] == len(jobs) == 7 < config["budget"]["max_rounds"]
-    assert len(prompts) == 4 * len(jobs)
+    assert len(prompts) == 2 * len(jobs)
     assert run["loop_stop_reason"] == "ceiling_reached"
     assert run["decision_card"]["current_best"]["value"] == 110.5
     cold = State(state.root)
@@ -737,13 +735,13 @@ def test_specialist_benchmark_receipt_ratchet(base, monkeypatch, scenario):
     attempt = next_nodes["root/benchmark"]["tool_attempt"]
     bench = next(leaf for leaf in run["leaves"] if leaf["path"] == "root/benchmark")
     reserved, _ = tool_nodes.inspect(cold, run, bench, attempt, recover=True)
-    assert reserved["selection"]["root/design/synthesize"] == seed_nodes["root/design/synthesize"]["output_sha256"]
-    assert reserved["selection"]["root/measurement/review"] == seed_nodes["root/measurement/review"]["output_sha256"]
-    for path in ("root/design/synthesize", "root/measurement/review"):
+    assert reserved["selection"]["root/plan"] == seed_nodes["root/plan"]["output_sha256"]
+    assert reserved["selection"]["root/review"] == seed_nodes["root/review"]["output_sha256"]
+    for path in ("root/plan", "root/review"):
         leaves = [{**leaf, "capability": bench["capability"]} if leaf["path"] == path else leaf for leaf in run["leaves"]]
         with pytest.raises(ValueError, match="tool capability"):
             tool_nodes.inspect(cold, {**run, "leaves": leaves}, bench, attempt, recover=True)
-    design_result = state.root / "runs" / seed_nodes["root/design/synthesize"]["last_run_id"] / "result.json"
+    design_result = state.root / "runs" / seed_nodes["root/plan"]["last_run_id"] / "result.json"
     original_design = design_result.read_bytes()
     design_result.write_text("{}", encoding="utf-8")
     with pytest.raises(ValueError, match="result receipt SHA-256 mismatch"):
@@ -770,18 +768,18 @@ def test_specialist_benchmark_receipt_ratchet(base, monkeypatch, scenario):
 
 
 @pytest.mark.parametrize("fault", [None, "lost-handle", "replaced-pod"])
-def test_specialist_kubernetes_benchmark_from_pinned_job(base, monkeypatch, fault):
+def test_kubernetes_benchmark_from_pinned_job(base, monkeypatch, fault):
     from ergora.agents import job_tool
     from ergora.runtime.jobs.k8s import KubernetesJobRunner
 
     state, _, _ = base
     config = benchmark_config(base, rounds=1)
-    config["specialist_groups"] = ["parallel-memory"]
     config["loop"]["target"] = 100
     grant = config["loop"]["benchmark"]
     grant.pop("driver_sha256")
     command = ["measure", "--literal=$(NAME)"]
     image = "example/measure@sha256:" + "1"*64
+    config["workflow"] = install_benchmark(state, base[2], "job.k8s")["id"]
     grant.update(capability="job.k8s", request={"command": command, "namespace": "bench", "context": "sandbox",
                                                "image": image, "timeout_seconds": 17})
     benchmark_agents(monkeypatch, config, "k8s")
@@ -842,7 +840,6 @@ def test_specialist_kubernetes_benchmark_from_pinned_job(base, monkeypatch, faul
 def test_stopped_benchmark_preserves_original_round(base, monkeypatch):
     state, _, _ = base
     config = benchmark_config(base)
-    config["specialist_groups"] = ["moe-comm"]
     benchmark_agents(monkeypatch, config, "stop")
     opts = engine.StartOptions(allowed_tools=("job.local",), human_gates=("benchmark",))
     run = engine.start_run(state, raw_config=config, options=opts)
@@ -859,7 +856,6 @@ def test_stop_uses_sent_benchmark_uid_when_round_archive_is_missing(base, monkey
 
     state, _, _ = base
     config = benchmark_config(base, rounds=2)
-    config["specialist_groups"] = ["parallel-memory"]
     benchmark_agents(monkeypatch, config, "measured")
     write = job_tool.write_immutable_record
     completed = []
@@ -914,7 +910,7 @@ def test_two_oom_receipts_select_one_diagnostic_and_close_grant(base, monkeypatc
 
     state, _, _ = base
     config = benchmark_config(base)
-    config.update(auto_accept=False, specialist_groups=["moe-comm"])
+    config.update(auto_accept=False)
     benchmark_agents(monkeypatch, config, "wall")
     remaining = tool_nodes.remaining_budget
 
@@ -1049,12 +1045,11 @@ def test_paired_baseline_drift_and_ungranted_selection_retain_incumbent():
 def test_benchmark_identifies_invalid_design_and_successor(base, monkeypatch, scenario, detail):
     state, _, _ = base
     config = benchmark_config(base, rounds=1)
-    config["specialist_groups"] = ["parallel-memory"]
     prompts = benchmark_agents(monkeypatch, config, scenario)
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(allowed_tools=("job.local",)))
     assert run["status"] == "failed" and detail in run["stop_reason"]
     if scenario == "extra-design-key":
-        assert all(path != "root/measurement/review" for path, _, _ in prompts)
+        assert all(path != "root/review" for path, _, _ in prompts)
     else:
         assert run["loop_stop_reason"] == "review_rejected"
         assert run["committed_loop_round"] == 1
@@ -1085,7 +1080,6 @@ def test_benchmark_review_and_handoff_use_committed_evidence(base, monkeypatch):
 
     state, _, _ = base
     config = benchmark_config(base, rounds=3)
-    config["specialist_groups"] = ["parallel-memory"]
     config["loop"]["benchmark"]["baseline_relative_tolerance"] = .02
     prompts = benchmark_agents(monkeypatch, config, "measured")
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(allowed_tools=("job.local",)))
@@ -1096,10 +1090,10 @@ def test_benchmark_review_and_handoff_use_committed_evidence(base, monkeypatch):
     run_id = run["run_id"]
     seed = json.loads((state.root / "autopilot" / "runs" / run_id / "benchmark" / "round-1.json").read_bytes())
     for path, number, prompt in prompts:
-        if number == 1 and path in ("root/design/synthesize", "root/measurement/review"):
+        if number == 1 and path in ("root/plan", "root/review"):
             example, _ = json.JSONDecoder().raw_decode(prompt.split("A trial design result looks like ", 1)[1])
             assert json.loads(example["artifacts"]["response"]) == {"candidate": "<64-hex-sha256>"}
-    reviews = [prompt for path, number, prompt in prompts if path == "root/measurement/review" and number > 1]
+    reviews = [prompt for path, number, prompt in prompts if path == "root/review" and number > 1]
     assert len(reviews) == 2
     for prompt in reviews:
         context = next(json.loads(line) for line in prompt.splitlines() if line.startswith('{"candidates":'))
@@ -1297,7 +1291,6 @@ def test_strict_benchmark_cold_recomputes_original_interval_and_output(base, mon
 
     state, _, _ = base
     config = benchmark_config(base, rounds=3 if rejection else 2)
-    config["specialist_groups"] = ["parallel-memory"]
     grant = config["loop"]["benchmark"]
     grant["min_relative_improvement"] = .01
     grant["request"].update(executable_sha256=hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest(),

@@ -2,7 +2,13 @@
 
 [English](../../delivery/bundled-presets.md) · 简体中文 · [当前计划](../PLAN.md)
 
-内置预设涵盖训练优化专家组、Stage-2 闭环训练优化、可选盲提案与有界校准、Stage-2 闭环规划开发与可组合技能排障、正交工程审查、训练流程梳理、证据报告、优化报告以及 Stage-2 模板编写。
+## 选择预设
+
+七项预设为 `dev-loop`、`troubleshoot-loop`、`engineering-review`、`training-optimization-loop`、`training-optimization-fork`、`evidence-report` 和 `template-forge`。仅当图拓扑、权限边界、宿主投影或状态机契约（例如盲隔离、`revise_from`）有差异时才新增顶层预设。仅领域指令或模板不同，就在原图按需挂载共享技能。
+
+迁移见[已停用的预设](retired-presets.md)。在 `evidence-report` 上使用 `--leaf-skill root/author=ergora-optimization-report`，在 `training-optimization-loop` 上使用 `--leaf-skill root/plan=ergora-training-flow-map`。
+
+源码检查覆盖七项预设的安装、按叶挂载、盲隔离、作业计分、回执恢复和交接。共享临时目录清理遇到文件系统忙，改用分组独立目录。检查覆盖迁移后的调用方与模拟读取。延长默认时限必须有原始冻结策略。已安装的分叉若无法绑定盲提案策略，会在派发前被拒绝。
 
 ## 按需精简
 
@@ -36,7 +42,7 @@ Linux 源码集成验证通过 922 项测试，覆盖仓库治理、预设、材
 
 ## 项目技能与优化预设
 
-[自动驾驶](../operations/autopilot.md)按项目和目录树摘要解析技能，恢复运行时仅使用冻结副本。盲提案叶拒绝追加技能。起始配置默认选择训练优化闭环。七叶专家预设保留十九个方向，其中并行与显存组使用 `fsdp-sharding`。
+[自动驾驶](../operations/autopilot.md)按摘要冻结项目技能，盲提案节点拒绝额外技能。起始配置使用优化闭环。
 
 Linux 源码测试覆盖命令行、配置档、切换当前版本并移走原副本后的恢复，以及仅向指定叶提供附件。与变更前逐字节对比，原有的十三个历史根绑定与十二份覆盖正文均未改变。专家交接测试还发现，缺少叶节点或覆盖数据格式错误时会跳过预期校验。修正后，交接、工作区授权、盲提案和技能专项检查共通过 22 项。未调用真实模型或测量训练性能。
 
@@ -48,7 +54,7 @@ Linux 源码测试覆盖命令行、配置档、切换当前版本并移走原�
 
 自动驾驶和独立叶调用在所选后端和主机支持时优先使用任务 MCP。准入报告会说明回退到纯文本的原因。必需的冻结证据仍要求原生任务 MCP 路由。独立图和历史回放保持纯文本执行。
 
-两种报告作者、训练流程分析、运行时探测均可指定 medium 或 high，默认请求仍为 xhigh。对于固定档位模型，仅覆盖思考强度时会选择同系列的对应档位。两种报告技能默认生成简洁的 Markdown，HTML 字段留空。排障工作流仅使用诊断代理本身挂载的根因诊断技能。
+报告作者默认给出 Markdown，HTML 字段留空，明确要求时才生成 HTML。排障技能默认仅发给诊断节点。
 
 Linux 源码检查覆盖配置往返、CLI 和 HTTP 准入、冻结输入交付、工作区访问、图回放和已安装的预设资源。模式与预设专项测试通过 92 项，任务 MCP、投影和工作区专项测试通过 26 项。预设同步、Ruff 与生产源码 Pyright 检查通过。尚未测量真实模型质量和令牌节省量。
 
@@ -60,7 +66,7 @@ Linux 源码检查覆盖配置往返、CLI 和 HTTP 准入、冻结输入交付�
 
 运行 `ergora workflow install-preset template-forge` 安装模板编写预设。授予干净的 Git 工作区（`--workspace-dir`），提供调用方任务与参考资料，即可启动闭环（`revise_from: root/author-and-pack`）。工作区编写节点（`ergora-template-author@2.0.3`，`workspace-task-mcp`）直接在工作区内调研、落盘、运行 `sync_presets.py` 与测试，并在 git 外的隔离目录执行缺陷用例与干净对照的真实对抗实验；必需的只读审查节点（`ergora-template-stress-auditor@2.0.1`，`task-mcp`）核验宿主捕获的 `workspace/ws-*.md` 回执、代码差异、同步/测试输出与对抗实测证据后返回 `result.decision`。外部评估方负责最终评分与晋升。
 
-当前根定义 `ergora-template-forge@2.0.4` 在 `skills/ergora-template-forge/SKILL.md` 中保存共享方法，采用 262,144 字节材料上限与 `workspace-loop` 运行时默认预算。实际模型效果与晋升需使用冻结的评估集另行验证。
+当前根定义 `ergora-template-forge@2.0.5` 在 `skills/ergora-template-forge/SKILL.md` 中保存共享方法，采用 262,144 字节材料上限与 `workspace-loop` 运行时默认预算。实际模型效果与晋升需使用冻结的评估集另行验证。
 
 运行 `ergora workflow install-preset dev-loop` 安装规划与开发预设。授予干净的 Git 工作区（`--workspace-dir`）并提供任务，即可启动闭环（`ergora-dev-loop@1.0.8`，`revise_from: root/develop`，采用 `workspace-loop` 运行时默认预算与 262,144 字节材料上限）。工作区开发节点（`ergora-dev-implementer@1.0.5`，`codex` `gpt-6.3-astra` `high`，`workspace-task-mcp`，挂载共享技能 `ergora-dev-refactor` 及内置技能 `ergora-dev-implementer`）从真实调用链动态规划，完成单源最小切片与真实调用方 RED->GREEN 测试（或按要求执行只诊断模式），干净提交并将提交后带 HEAD 戳的验证回执写入 `$ERGORA_ROUND_EVIDENCE_DIR`；必需的只读审查节点（`ergora-dev-reviewer@1.0.6`，`gemini-4-neon-xhigh`，`task-mcp`）核验宿主捕获的 `workspace/ws-*.md` 与 `round_end_head` 自动冻结的 `repo/` 视图（含未改动文件跨仓查重、HEAD 戳一致、失败路径与回滚安全以及干净工作区）后返回 `result.decision`（`approve` 或 `request-changes`）。需要前置只读诊断与假设规划的根因排障任务，优先使用三叶预设 `troubleshoot-loop`（`ergora-troubleshoot-loop@1.0.4`，`revise_from: root/develop`）：`root/diagnose`（`ergora-root-cause-diagnostician@1.0.3`，`gemini-4-neon-xhigh`，`task-mcp` 并自动冻结基线 `repo/` 视图）先做只读排查、列出竞争假设与最小判别探针/RED 复现计划，再由 `root/develop`（`ergora-dev-implementer@1.0.5`，`codex` `gpt-6.3-astra` `high`，`workspace-task-mcp`）执行复现与修复，最后由 `root/review`（`ergora-dev-reviewer@1.0.6`，`gemini-4-neon-xhigh`，`task-mcp`）独立核验。只有 `root/diagnose` 挂载共享技能 `ergora-root-cause-diagnosis`。也可继续在 `dev-loop` 中通过 `--leaf-skill` 按需挂载 `ergora-root-cause-diagnosis`。
 

@@ -114,7 +114,7 @@ export function buildStarterYaml(projectId) {
   const project = projectId || "demo-project";
   return [
     `project: ${project}`,
-    "workflow: training-optimization",
+    "workflow: training-optimization-loop",
     "goal: Inspect baseline and propose bounded improvements",
     "human_gates:",
     "  - final_accept",
@@ -242,37 +242,10 @@ function renderAdmissionCoverage(admission) {
   if (!coverage || typeof coverage !== "object" || Array.isArray(coverage)) return null;
   const status = cleanText(coverage.coverage_status) || cleanText(coverage.kind);
   if (!status) return null;
-  const active =
-    typeof coverage.active_specialist_leaves === "number" && Number.isInteger(coverage.active_specialist_leaves)
-      ? coverage.active_specialist_leaves
-      : null;
-  const total =
-    typeof coverage.total_available_specialists === "number" && Number.isInteger(coverage.total_available_specialists)
-      ? coverage.total_available_specialists
-      : null;
-  const selected = Array.isArray(coverage.selected_groups)
-    ? coverage.selected_groups.map((item) => cleanText(item)).filter(Boolean)
-    : [];
-  const skipped = Array.isArray(coverage.skipped_groups)
-    ? coverage.skipped_groups.map((item) => cleanText(item)).filter(Boolean)
-    : [];
-  const recommended = cleanText(coverage.recommended_preset);
-  const statusTone = status === "specialist-fanout" ? "green" : status === "generic-base" ? "amber" : "gray";
-  const badges = [
-    badge(`coverage: ${status}`, statusTone),
-    active !== null
-      ? badge(total && total > 0 ? `specialists: ${active}/${total}` : `specialists: ${active}`, "gray")
-      : null,
-    recommended ? badge(`recommended: ${recommended}`, "gray") : null,
-  ].filter(Boolean);
-  const details = [];
-  if (selected.length) details.push(`selected_groups: ${selected.join(", ")}`);
-  if (skipped.length) details.push(`skipped_groups: ${skipped.join(", ")}`);
   return node(
     "div",
     { className: "autopilot-admission-materials", "data-autopilot-admission-coverage": "1" },
-    node("div", { className: "autopilot-inline-badges" }, ...badges),
-    ...details.map((line) => node("div", { className: "autopilot-meta mono" }, line)),
+    badge(`coverage: ${status}`, "gray"),
   );
 }
 

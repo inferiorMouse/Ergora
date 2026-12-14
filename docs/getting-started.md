@@ -2,7 +2,7 @@
 
 English · [简体中文](zh-CN/getting-started.md) · [Documentation](README.md)
 
-Map a small synthetic training source file with the packaged `training-flow-map` workflow. You can install the preset, preview it, and verify the saved input offline. Running the leaf additionally requires an authenticated [Codex CLI](agents/configuration.md#install-and-authenticate-agent-clis).
+Map a small synthetic training source file with the packaged `evidence-report` workflow. You can install the preset, preview it, and verify the saved input offline. Running the leaf additionally requires an authenticated [Codex CLI](agents/configuration.md#install-and-authenticate-agent-clis).
 
 ## 1. Install the current source
 
@@ -24,7 +24,7 @@ ergora --version
 ergora workflow presets
 ```
 
-The catalog lists ten presets. [Choose a bundled composition](definitions/workflows/compose.md#use-bundled-domain-compositions).
+The catalog lists seven presets. [Choose a bundled composition](definitions/workflows/compose.md#use-bundled-domain-compositions).
 
 The default `control` profile creates a virtual environment at `~/.local/share/ergora-app/venv`, installs the `web` extra and writes the launcher to `~/.local/bin/ergora`.
 
@@ -58,7 +58,7 @@ ergora project add demo-opt --repo "$WORK_DIR/demo-repo"
 Install the preset and save a grant that allows workspace and definition reads with no write, shell, or network tools.
 
 ```bash
-ergora workflow install-preset training-flow-map
+ergora workflow install-preset evidence-report
 cat > "$WORK_DIR/grant.json" <<'EOF'
 {
   "schema_version": 1,
@@ -66,18 +66,18 @@ cat > "$WORK_DIR/grant.json" <<'EOF'
   "limits": {"depth": 8, "instances": 16, "concurrency": 4, "material_bytes": 262144}
 }
 EOF
-ergora workflow preview ergora-training-flow-map 1.1.5 --grant "$WORK_DIR/grant.json" \
+ergora workflow preview ergora-evidence-report 1.0.8 --grant "$WORK_DIR/grant.json" \
   > "$WORK_DIR/preview.json"
 ```
 
-Read the preview to confirm `root/map` and its permissions, then freeze that exact preview.
+Read the preview to confirm `root/author` and its permissions, then freeze that exact preview.
 
 ```bash
 read_receipt_field() {
   python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$1" "$2"
 }
 PREVIEW_SHA="$(read_receipt_field "$WORK_DIR/preview.json" preview_sha256)"
-ergora workflow freeze-manifest ergora-training-flow-map 1.1.5 \
+ergora workflow freeze-manifest ergora-evidence-report 1.0.8 \
   --grant "$WORK_DIR/grant.json" --preview-sha256 "$PREVIEW_SHA" \
   > "$WORK_DIR/manifest-receipt.json"
 MANIFEST_PATH="$(read_receipt_field "$WORK_DIR/manifest-receipt.json" path)"
@@ -118,8 +118,8 @@ task = {
     "task": (
         "Map this synthetic source with line anchors. Record dependencies, "
         "unmeasured facts and the baseline fields to measure before a "
-        "performance claim. Return the typed source map when the supplied "
-        "code is enough. Use the supplied exact source and baseline hashes."
+        "performance claim. Cite the supplied exact source and baseline hashes "
+        "in the report's sources."
     ),
     "source": {
         "path": "train.py",
@@ -137,7 +137,7 @@ PY
 ```
 
 ```bash
-ergora workflow prepare-from-manifest "$MANIFEST_PATH" root/map \
+ergora workflow prepare-from-manifest "$MANIFEST_PATH" root/author \
   --task "$WORK_DIR/task.json" --directory "$WORK_DIR/flow-input" --max-prompt-bytes 65536 \
   > "$WORK_DIR/flow-prepare.json"
 INPUT_DIGEST="$(read_receipt_field "$WORK_DIR/flow-prepare.json" digest)"
@@ -156,7 +156,7 @@ RUN_ID="$(read_receipt_field "$WORK_DIR/flow-run.json" id)"
 ergora run graph leaf demo-opt "$RUN_ID" > "$WORK_DIR/original-run.json"
 ```
 
-Open the original run. Check that `run.status` is `succeeded`, `input.available` and `result.available` are true, and `prompt.input_compared` is true. In `result.document.artifacts.response`, compare the `training-flow-map` result's `source_sha256` and `baseline_sha256` with the task input, then read the map and its evidence gaps. If the call fails and returns a run ID, inspect that original run.
+Check that `run.status` is `succeeded` and `input.available`, `result.available` and `prompt.input_compared` are true. Decode `result.document.artifacts.response` as JSON. Compare the identities in `sources` against the task, then read `markdown` and `limitations`.
 
 Use the saved map to [prepare a specialist proposal](training/proposals.md) or [review a candidate](development/run-and-recover.md).
 
@@ -172,7 +172,7 @@ Check the expanded permissions before dispatch. [Inherited resources, permission
 
 ### 3.2 Execution roles and authority boundaries
 
-The flow-map leaf analyzes the supplied source. For iterative training optimization, run `ergora workflow autopilot init` to generate the default [`training-optimization-loop` config](operations/autopilot.md). For read-only screening, select the seven-leaf [`training-optimization` preset](training/specialists.md). Set `specialist_groups: [parallel-memory]` to focus on parallelism and memory.
+For iterative training optimization, use `training-optimization-loop` with a clean workspace. Attach `--leaf-skill root/plan=ergora-training-flow-map` for source and state lifetime analysis.
 
 ### 3.3 Status states and verifiable evidence receipts
 
@@ -183,7 +183,7 @@ The commands save status and digest receipts for each step.
 preview_sha256
   -> manifest digest (execution_authorized: false)
   -> leaf input_digest (pins task.json + prompt + Skills, formal_execution_authorized: false)
-  -> run graph leaf (run.status: succeeded, input.available: true, result.available: true, kind: training-flow-map)
+  -> run graph leaf (run.status: succeeded, input.available: true, result.available: true)
 ```
 
 If the run succeeds, read the original result and compare its source and baseline hashes with the prepared task.
@@ -217,7 +217,7 @@ The console uses first-party assets with no Node build and no external CDN. Open
 
 Ergora keeps three decisions separate so an agent message never grants approval.
 
-1. **Proposal** uses `training-optimization` to recommend changes under read-only permissions.
+1. **Proposal** uses `evidence-report` to summarize the supplied evidence under read-only permissions.
 2. **Execution** requires an explicit grant for the selected Job request.
 3. **Adoption** requires the project owner to review the measured results and correctness checks for the exact candidate.
 
@@ -228,8 +228,8 @@ The `demo-opt` workflow shows how Ergora organizes static definitions, execution
 ### 5.1 Composition inheritance, dependencies, and named ports
 
 - **Structural inheritance** supplies complete parent instructions, Skills and context and narrows permissions.
-- **Control dependencies** order the graph. For example, training specialist groups depend on the runtime probe.
-- **Named data ports** pass exact originals. For example, the `specialists` port supplies the domain group results to synthesis and measurement review.
+- **Control dependencies** order the graph. Execution waits for planning.
+- **Named data ports** pass originals. The reviewer receives the execution result.
 
 Read [Compose and freeze a workflow](definitions/workflows/compose.md) and [Workflow data and execution contracts](definitions/workflows/contracts.md) for custom graphs.
 
@@ -278,9 +278,9 @@ Choose the next guide based on your target workflow.
 | Collect PR/MR review evidence or run retrospectives | [Review materials](review/materials.md) · [Improvement workflow](improvement/workflow.md) |
 
 <details>
-<summary>Historical quickstart recording</summary>
+<summary>Evidence report manifest example</summary>
 
-This recording captures the original five-leaf tutorial at [commit 8077f920](https://github.com/inferiorMouse/Ergora/blob/8077f92070bcb5cf2de975a42fe3bf1c0d6275ae/docs/getting-started.md).
+The illustration shows selected fields from the current commands. See the [earlier five-leaf tutorial](https://github.com/inferiorMouse/Ergora/blob/8077f92070bcb5cf2de975a42fe3bf1c0d6275ae/docs/getting-started.md) for the original workflow.
 
 ![Ergora quickstart terminal session](assets/demos/quickstart-flow.svg)
 

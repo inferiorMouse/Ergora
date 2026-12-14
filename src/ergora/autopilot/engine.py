@@ -32,10 +32,10 @@ from ergora.autopilot import (
     _scheduler,
     _store,
     _workspace,
+    benchmark,
     observer_input,
     profiles,
     slice_metrics,
-    specialist_selection,
     tool_nodes,
 )
 from ergora.autopilot._rounds import RoundHistoryError, revision_leaves
@@ -269,221 +269,6 @@ def _load_base_config(
     return raw_config
 
 
-def _validate_coverage_leaf(
-    spec: Any,
-    by_path: dict[str, dict[str, Any]],
-    *,
-    path_key: str = "path",
-    label: str = "coverage leaf",
-) -> str:
-    if not isinstance(spec, dict):
-        raise ValueError(f"Invalid {label} declaration: expected mapping")
-    leaf_path = spec.get(path_key)
-    if not isinstance(leaf_path, str) or not leaf_path.strip():
-        raise ValueError(f"Invalid {label} declaration: missing {path_key}")
-    leaf = by_path.get(leaf_path)
-    if leaf is None:
-        raise ValueError(f"Declared {label} missing from compiled workflow: {leaf_path}")
-    role = spec.get("role")
-    if role is not None and leaf["role"] != role:
-        raise ValueError(f"Declared {label} role mismatch at {leaf_path}: expected {role!r}, got {leaf['role']!r}")
-    ref = leaf.get("ref") or {}
-    agent_id = spec.get("agent_id")
-    if agent_id is not None and ref.get("id") != agent_id:
-        raise ValueError(f"Declared {label} agent_id mismatch at {leaf_path}: expected {agent_id!r}, got {ref.get('id')!r}")
-    agent_ver = spec.get("agent_version")
-    if agent_ver is not None and ref.get("version") != agent_ver:
-        raise ValueError(
-            f"Declared {label} agent_version mismatch at {leaf_path}: expected {agent_ver!r}, got {ref.get('version')!r}"
-        )
-    leaf_deps = set(leaf.get("depends_on") or ())
-    raw_deps = spec.get("depends_on") or ()
-    if not isinstance(raw_deps, list | tuple):
-        raise ValueError(f"Declared {label} depends_on must be a list at {leaf_path}")
-    for dep in raw_deps:
-        if not isinstance(dep, str) or dep not in by_path or dep not in leaf_deps:
-            raise ValueError(f"Declared {label} dependency edge missing at {leaf_path}: {dep!r}")
-    return leaf_path
-
-
-def _validate_role_summary_leaves(raw_coverage: dict[str, Any], by_path: dict[str, dict[str, Any]]) -> None:
-    for key in ("probe_leaf", "design_leaf", "review_leaf"):
-        entry = raw_coverage.get(key)
-        if entry is not None:
-            _validate_coverage_leaf(entry, by_path, label=key)
-
-
-def _validate_required_coverage_leaves(raw_coverage: dict[str, Any], by_path: dict[str, dict[str, Any]]) -> list[str]:
-    required_raw = raw_coverage.get("required_leaves") or ()
-    if not isinstance(required_raw, list | tuple):
-        raise ValueError("Preset coverage required_leaves must be a list")
-    paths: list[str] = []
-    seen: set[str] = set()
-    for item in required_raw:
-        leaf_path = _validate_coverage_leaf(item, by_path, label="required leaf")
-        if leaf_path in seen:
-            raise ValueError(f"Duplicate declared required coverage leaf: {leaf_path}")
-        seen.add(leaf_path)
-        paths.append(leaf_path)
-    return paths
-
-
-def _select_specialist_groups(
-    optional_groups: dict[str, Any],
-    requested_groups: list[str] | None,
-    min_specialists: int,
-) -> tuple[list[str], list[str]]:
-    if requested_groups is None:
-        return list(optional_groups.keys()), []
-    unknown = [group for group in requested_groups if group not in optional_groups]
-    if unknown:
-        raise ValueError(
-            f"Unknown specialist_groups: {', '.join(unknown)}; available: {', '.join(sorted(optional_groups))}"
-        )
-    if len(requested_groups) < min_specialists:
-        raise ValueError(
-            f"specialist_groups requires at least {min_specialists} domain group(s), got {len(requested_groups)}"
-        )
-    selected_groups = list(requested_groups)
-    selected_set = set(selected_groups)
-    skipped_groups = [group for group in optional_groups if group not in selected_set]
-    return selected_groups, skipped_groups
-
-
-def _admit_specialist_fanout(
-    raw_coverage: dict[str, Any],
-    preview_leaves: list[dict[str, Any]],
-    requested_groups: list[str] | None,
-    root_digest: str,
-) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, str]]]:
-    by_path = {leaf["path"]: leaf for leaf in preview_leaves}
-    if len(by_path) != len(preview_leaves):
-        raise ValueError("Compiled workflow contains duplicate leaf paths")
-    _validate_role_summary_leaves(raw_coverage, by_path)
-    required_paths = _validate_required_coverage_leaves(raw_coverage, by_path)
-    optional_groups = raw_coverage.get("optional_domain_groups")
-    if not isinstance(optional_groups, dict) or not optional_groups:
-        raise ValueError("specialist-fanout preset coverage requires a non-empty optional_domain_groups mapping")
-    seen_paths = set(required_paths)
-    group_leaf_paths: dict[str, str] = {}
-    for group_id, spec in optional_groups.items():
-        if not isinstance(group_id, str) or not group_id.strip():
-            raise ValueError(f"Invalid optional_domain_groups key: {group_id!r}")
-        leaf_path = _validate_coverage_leaf(spec, by_path, path_key="leaf_path", label=f"domain group {group_id}")
-        if leaf_path in seen_paths:
-            raise ValueError(f"Duplicate leaf path in preset coverage: {leaf_path}")
-        seen_paths.add(leaf_path)
-        group_leaf_paths[group_id] = leaf_path
-    raw_min = raw_coverage.get("min_specialists")
-    if type(raw_min) is not int or not (1 <= raw_min <= len(optional_groups)):
-        raise ValueError(f"Invalid specialist-fanout min_specialists: {raw_min!r}")
-    selected_groups, skipped_groups = _select_specialist_groups(optional_groups, requested_groups, raw_min)
-    skipped_leaf_paths = [group_leaf_paths[group] for group in skipped_groups]
-    effective_leaves = _scheduler.filter_specialist_leaves(preview_leaves, skipped_leaf_paths)
-    coverage_doc: dict[str, Any] = {
-        "coverage_status": "specialist-fanout",
-        "kind": "specialist-fanout",
-        "root_digest": root_digest,
-        "active_specialist_leaves": len(selected_groups),
-        "total_available_specialists": len(optional_groups),
-        "min_specialists": raw_min,
-        "recommended_preset": raw_coverage.get("recommended_preset"),
-        "selected_groups": selected_groups,
-        "skipped_groups": skipped_groups,
-        "skipped_leaf_paths": skipped_leaf_paths,
-        "declared_leaves": [leaf["path"] for leaf in effective_leaves],
-        "probe_leaf": raw_coverage.get("probe_leaf"),
-        "design_leaf": raw_coverage.get("design_leaf"),
-        "review_leaf": raw_coverage.get("review_leaf"),
-        "canonical_directions": list(raw_coverage.get("canonical_directions") or ()),
-    }
-    return effective_leaves, coverage_doc, []
-
-
-def _admit_generic_base(
-    raw_coverage: dict[str, Any],
-    preview_leaves: list[dict[str, Any]],
-    requested_groups: list[str] | None,
-    root_digest: str,
-) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, str]]]:
-    by_path = {leaf["path"]: leaf for leaf in preview_leaves}
-    if len(by_path) != len(preview_leaves):
-        raise ValueError("Compiled workflow contains duplicate leaf paths")
-    _validate_role_summary_leaves(raw_coverage, by_path)
-    required_paths = _validate_required_coverage_leaves(raw_coverage, by_path)
-    recommended = raw_coverage.get("recommended_preset")
-    if requested_groups is not None:
-        hint = f" Use preset {recommended!r} instead." if isinstance(recommended, str) and recommended else ""
-        raise ValueError(f"specialist_groups is not supported on generic-base workflow.{hint}")
-    coverage_doc: dict[str, Any] = {
-        "coverage_status": "generic-base",
-        "kind": "generic-base",
-        "root_digest": root_digest,
-        "active_specialist_leaves": 0,
-        "total_available_specialists": 0,
-        "recommended_preset": recommended,
-        "selected_groups": [],
-        "skipped_groups": [],
-        "skipped_leaf_paths": [],
-        "declared_leaves": required_paths,
-        "probe_leaf": raw_coverage.get("probe_leaf"),
-        "design_leaf": raw_coverage.get("design_leaf"),
-        "review_leaf": raw_coverage.get("review_leaf"),
-        "canonical_directions": list(raw_coverage.get("canonical_directions") or ()),
-    }
-    diag: dict[str, str] = {
-        "code": "generic_base_coverage",
-        "severity": "info",
-        "message": "Workflow uses generic-base coverage (active_specialist_leaves=0).",
-    }
-    if isinstance(recommended, str) and recommended.strip():
-        diag["remediation"] = f"Use preset {recommended} for specialist domain fan-out coverage."
-    return list(preview_leaves), coverage_doc, [diag]
-
-
-def _admit_preset_coverage(
-    previewed: dict[str, Any],
-    preview_leaves: list[dict[str, Any]],
-    raw_coverage: dict[str, Any] | None,
-    requested_groups: list[str] | None,
-    *,
-    preset_runtime: str | None = None,
-) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, str]]]:
-    root_digest = str(previewed["root"]["digest"])
-    if raw_coverage is None:
-        if requested_groups is not None:
-            raise ValueError("specialist_groups is only supported on specialist-fanout workflows with declared coverage")
-        kind = preset_runtime or "custom-unclassified"
-        coverage_doc: dict[str, Any] = {
-            "coverage_status": kind,
-            "kind": kind,
-            "root_digest": root_digest,
-            "active_specialist_leaves": 0,
-            "total_available_specialists": 0,
-            "recommended_preset": None,
-            "selected_groups": [],
-            "skipped_groups": [],
-            "skipped_leaf_paths": [],
-            "declared_leaves": [leaf["path"] for leaf in preview_leaves] if preset_runtime else [],
-            "probe_leaf": None,
-            "design_leaf": None,
-            "review_leaf": None,
-            "canonical_directions": [],
-        }
-        diagnostics = [] if preset_runtime else [{
-            "code": "workflow_coverage_unclassified",
-            "severity": "info",
-            "message": "Workflow has no preset coverage classification (custom-unclassified; active_specialist_leaves=0).",
-        }]
-        return list(preview_leaves), coverage_doc, diagnostics
-    kind = raw_coverage.get("kind")
-    if kind == "generic-base":
-        return _admit_generic_base(raw_coverage, preview_leaves, requested_groups, root_digest)
-    if kind == "specialist-fanout":
-        return _admit_specialist_fanout(raw_coverage, preview_leaves, requested_groups, root_digest)
-    raise ValueError(f"Unsupported preset coverage kind: {kind!r}")
-
-
 def _build_flow_map_requirements(
     leaves: list[dict[str, Any]],
     initial_context: dict[str, Any],
@@ -682,13 +467,14 @@ def _admission_stub_run(
 def _initial_admission_meta(
     coverage_doc: dict[str, Any],
     root: dict[str, Any],
-    preset_map: dict[str, dict[str, Any]],
+    leaves: list[dict],
+    preset_map: dict[str, dict],
 ) -> dict[str, Any]:
     meta: dict[str, Any] = {"coverage": coverage_doc}
     if coverage_doc.get("kind") == "optimization-loop":
         meta["ledger_window"] = 4
     locked = workflow_definitions.preset_leaf_projections_for_root(
-        root, catalog=preset_map, include_historical=True,
+        root, catalog=preset_map, leaves=leaves,
     )
     if locked is not None:
         meta["preset_leaf_projections"] = locked
@@ -891,17 +677,11 @@ def _unsupported_override_paths(overrides: dict, leaves: list[dict]) -> set[str]
     }
 
 
-def _validate_override_paths(config: dict, raw_leaves: list[dict], selected: list[dict], coverage: dict) -> None:
+def _validate_override_paths(config: dict, leaves: list[dict]) -> None:
     overrides = config["routing"].get("node_overrides", {})
-    unknown = _unsupported_override_paths(overrides, raw_leaves + selected)
+    unknown = _unsupported_override_paths(overrides, leaves)
     if unknown:
         raise ValueError(f"routing.node_overrides refers to unknown leaf path(s): {', '.join(sorted(unknown))}")
-    excluded = _unsupported_override_paths(overrides, selected)
-    if excluded:
-        raise ValueError(
-            f"routing.node_overrides leaf path(s) excluded by specialist selection: {', '.join(sorted(excluded))} "
-            f"(selected groups: {', '.join(coverage['selected_groups'])})"
-        )
 
 
 def _freeze_lessons(state, config, context, scope, routes):
@@ -1060,29 +840,6 @@ def _format_spilled_admission_error(error: ValueError, initial_context: dict[str
     return ValueError(f"{error}. {'; '.join(details)}") if details else error
 
 
-def _stage_specialist_selection(
-    state: State,
-    staging: ExitStack,
-    config: dict[str, Any],
-    previewed: dict[str, Any],
-    coverage: tuple[dict[str, Any] | None, list[dict[str, Any]], dict[str, Any], bool],
-) -> tuple[Path, dict[str, Any], list[dict[str, Any]], dict[str, Any], str, str]:
-    raw_coverage, effective_leaves, coverage_doc, benchmark = coverage
-    if raw_coverage is None:
-        raise RuntimeError("Specialist staging requires raw coverage metadata")
-    definitions_root = Path(staging.enter_context(TemporaryDirectory(prefix="ergora-specialists-")))
-    staged, selection_sha = specialist_selection.stage_selected_workflow(
-        state.root, definitions_root, previewed, raw_coverage, config,
-    )
-    selected_leaves = _scheduler.extract_leaves(staged)
-    if benchmark:
-        coverage_doc["declared_leaves"] = [leaf["path"] for leaf in selected_leaves]
-    elif selected_leaves != effective_leaves:
-        raise ValueError("Frozen specialist selection differs from the admitted leaf schedule")
-    coverage_doc.update(root_digest=staged["root"]["digest"], skipped_leaf_paths=[], selection_sha256=selection_sha)
-    return definitions_root, staged, selected_leaves, staged["grant"], staged["root"]["id"], staged["root"]["version"]
-
-
 def _resolve_project_skills(state: State, stub_run: dict) -> dict[str, Path]:
     config = stub_run["config"]
     selection = config.get("leaf_skills", {})
@@ -1183,32 +940,28 @@ def _prepare_start_admission(
     grant = {"schema_version": 1, "permissions": definition["permissions"], "limits": definition["limits"]}
     previewed = workflow_definitions.preview(state.root, root_id, root_version, grant)
     profiles.bind_workflow_budget(config, previewed["root"], preset_map)
-    raw_leaves = _scheduler.extract_leaves(previewed)
-    raw_coverage = workflow_definitions.preset_coverage_for_root(
-        previewed["root"], preset_id=preset_id, catalog=preset_map,
-    )
+    effective_leaves = _scheduler.extract_leaves(previewed)
     bundled = next((item for item in preset_map.values() if item["root"] == previewed["root"]), {})
-    preset_runtime = bundled.get("runtime")
-    effective_leaves, coverage_doc, coverage_diags = _admit_preset_coverage(
-        previewed, raw_leaves, raw_coverage, config.get("specialist_groups"), preset_runtime=preset_runtime
-    )
+    if preset_id and preset_id != bundled.get("id"):
+        raise ValueError("Installed workflow differs from the pinned preset root")
+    kind = bundled.get("runtime", "custom-unclassified")
+    coverage_doc = {
+        "coverage_status": kind, "kind": kind, "root_digest": previewed["root"]["digest"],
+        "declared_leaves": [leaf["path"] for leaf in effective_leaves],
+    }
     definitions_root = state.root
-    benchmark = specialist_selection.benchmark_binding(config)
-    if benchmark and coverage_doc["kind"] != "specialist-fanout":
-        raise ValueError("Benchmark jobs require the specialist workflow")
-    if coverage_doc["skipped_leaf_paths"] or benchmark:
-        definitions_root, previewed, effective_leaves, grant, root_id, root_version = _stage_specialist_selection(
-            state, staging, config, previewed, (raw_coverage, effective_leaves, coverage_doc, bool(benchmark)),
-        )
+    benchmark_grant = config.get("loop", {}).get("benchmark")
+    if benchmark_grant:
+        benchmark.validate_workflow(effective_leaves, benchmark_grant)
     _swap_review_models(config, previewed, bundled)
-    _validate_override_paths(config, raw_leaves, effective_leaves, coverage_doc)
+    _validate_override_paths(config, effective_leaves)
     base_resolved_checkpoints = _checkpoints.resolve_checkpoint_map(config["checkpoints"], effective_leaves)
     effective_checkpoints = _apply_runtime_checkpoint_overrides(base_resolved_checkpoints, config, effective_leaves, opts)
     needs_staging = bool(config["inputs"]["context_files"] or opts.review_packet is not None or opts.evidence_files)
     scratch = Path(staging.enter_context(TemporaryDirectory(dir=state.root))) if needs_staging else None
     artifacts = scratch / "artifacts" if scratch else None
     _admit_workspace_dir(state, config, check_git_root=(config.get("acceptance_command") is None))
-    admission_meta = _initial_admission_meta(coverage_doc, previewed["root"], preset_map)
+    admission_meta = _initial_admission_meta(coverage_doc, previewed["root"], effective_leaves, preset_map)
     stub_run = _admission_stub_run(config, effective_leaves, admission=admission_meta)
     if _projections.is_reviewer_only_workflow(stub_run):
         config["inputs"]["extra"] = profiles.normalize_extra(config["inputs"]["extra"], reviewer_only=True)
@@ -1230,7 +983,7 @@ def _prepare_start_admission(
                       report_effort=any(fields.keys() - profiles.TIMEOUT_FIELDS for fields in overrides.values()))
     owner_clock = _owner_receipts.admit(state.root, config, effective_leaves, opts, leaf_modes)
     root_inputs = config["inputs"]["extra"]
-    if benchmark:
+    if benchmark_grant:
         root_inputs = {**root_inputs, "benchmark-request": config["loop"]["benchmark"]["request"]}
     try:
         bound = graphs.bind_round_options(previewed, root_inputs, options, native=(state, project), selected_paths=leaf_modes)
@@ -1252,7 +1005,6 @@ def _prepare_start_admission(
     )
     skill_diagnostics, mandatory_skills = _skill_attachment_requirements(definitions_root, previewed, routes)
     all_diagnostics: list[dict[str, Any]] = [
-        *coverage_diags,
         *mode_diags,
         *flow_map_diags,
         *trust_diags,
@@ -1289,7 +1041,7 @@ def _prepare_start_admission(
     repo_paths = _admit_repo_view_paths(
         _admission_stub_run(config, effective_leaves, initial_context, admission=admission), repo_paths, project,
     )
-    if benchmark:
+    if benchmark_grant:
         admission["diagnostic_rounds"] = int("diagnostic" in config["loop"]["benchmark"])
     if bound.tool_bindings:
         admission["tool_bindings"] = bound.tool_bindings
@@ -1497,7 +1249,6 @@ def start_run(
                 },
             )
             _initialize_incumbent(run)
-            specialist_selection.verify_frozen_selection(checked, run, _scheduler.extract_leaves)
             _projections.validate_manifest_projections(run, checked["composition"], checked["manifest"]["root"])
             _dispatch.freeze_packet_diff_delivery_plan(run, checked["composition"])
             prompt_budgets = _dispatch.compute_initial_prompt_budgets(run, checked["composition"])
@@ -1750,10 +1501,7 @@ def _prepare_advance_context(
     if "owner_clock" in run and leaf_runner is not None:
         raise ValueError("Owner-backed dispatch requires the native runner")
     _store.external_context(run_dir, run["initial_context"], verify=True)
-    _store.bind_frozen_review_requirements(run_dir, run)
-    if specialist_selection.benchmark_binding(run["config"]):
-        manifest = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True, include_inventory=True)
-        specialist_selection.verify_frozen_selection(manifest, run, _scheduler.extract_leaves)
+    _store.bind_frozen_review_requirements(run_dir, run, complete=True)
     _checkpoints.verify_benchmark_history(state, run_dir, run)
     return ExecContext(state, run_dir, leaf_runner, clock, on_event)
 

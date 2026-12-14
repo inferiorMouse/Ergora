@@ -60,7 +60,7 @@ ergora workflow file kernel-delivery 1.0.0 instructions.md --base-digest BASE_DI
 
 ### 沿完整依赖链发布资源修订
 
-训练专家提案的测量审查链为 Agent `ergora-measurement-reviewer` → `ergora-specialist-measurement-review` → 根 `ergora-training-specialist-proposal`。每一层都使用发布回执中的准确版本与摘要更新父引用。
+修订 `ergora-measurement-reviewer` 时，使用发布回执中的版本与摘要更新两个优化工作流中的固定引用。
 
 1. 从旧根先保存完整 manifest 与所需叶输入，保留原版本作为对照。各层添加材料时保留既有 `resources`；Skill 须包含入口文件、全部引用文件及必要空目录，普通未声明附件也可留在包内。
 2. 从 Agent 起步，逐一提高改动包的版本并按上述资源预览、显式接受、检查与发布流程操作。在父级将 `nodes[].ref` 更新为刚发布子级的完整 `kind/id/version/digest`，再发布父级，最后发布根。检查会拒绝未发布依赖或摘要不匹配；切勿编造预测摘要或修改旧索引。

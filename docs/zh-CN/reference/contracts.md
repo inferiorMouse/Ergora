@@ -86,7 +86,7 @@ flowchart LR
 | `ergora workflow run-input` | `id`、`kind`、`status`、`role`、`model`、`input_digest` | 单次叶节点调用回执（其中 `id` 传给 `ergora run graph leaf`） |
 | `ergora run graph leaf` | `run.status`、`input.available`、`prompt.input_compared`、`result.available`、`result.document.artifacts.response` | 离线完整审计记录，核对原始输入、提示词与结构化输出 |
 
-对 `root/map` 而言，将 `result.document.artifacts.response` 按 JSON 解析后会得到 `kind: "training-flow-map"`、`source_sha256`、`baseline_sha256` 与 `map`（带行号锚点的 Markdown 源码分析）。
+对 `root/author`，将 `result.document.artifacts.response` 解析为 JSON，对照原始输入检查 `markdown`、`html`、`sources` 和 `limitations`。
 
 ## 图轮次、作业与测量
 

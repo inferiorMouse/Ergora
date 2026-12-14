@@ -1146,6 +1146,10 @@ def _install_observer_workflow(state, tmp_path, variant):
 
     from ergora.definitions import agents, workflows
 
+    if variant == "benchmark":
+        from fixtures.autopilot_support import install_benchmark
+
+        return install_benchmark(state, tmp_path), {}
     if variant == "template-forge":
         return workflows.install_preset(state, "template-forge")["root"], {}
 
@@ -1229,12 +1233,12 @@ def observer_run(tmp_path, monkeypatch, request, supported_headless_preflight):
     if variant == "template-forge":
         subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
         subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=repo, check=True)
-        (repo / "README.md").write_text("demo\n", encoding="utf-8")
-        subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
+        (repo / "model.py").write_text("value = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "model.py"], cwd=repo, check=True)
         subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
     projects.create(state, "demo", repo)
     installed, optional_nodes = _install_observer_workflow(state, tmp_path, variant)
-    selected_benchmark = variant == "specialist"
+    selected_benchmark = variant == "benchmark"
     has_job = variant == "job"
     result = {"summary": "verified", "artifacts": {"response": "valid"}, "decision": "approve"}
 
@@ -1253,71 +1257,16 @@ def observer_run(tmp_path, monkeypatch, request, supported_headless_preflight):
             body["artifacts"] = {"response": json.dumps(response)}
         raw = json.dumps(body).encode()
         (output / "result.json").write_bytes(raw)
-        tool_steps: list[dict] = []
+        tool_steps = []
         if isinstance(kwargs.get("task_mcp"), dict):
-            scope_path = output.with_name(output.name + ".scope.json")
-            preflight_path = output.with_name(output.name + ".mcp-preflight.jsonl")
-            audit_path = output.with_name(output.name + ".mcp-native.jsonl")
-            scope_raw = scope_path.read_bytes()
-            scope_sha = hashlib.sha256(scope_raw).hexdigest()
-            scope_doc = json.loads(scope_raw.decode("utf-8"))
-            audit_events = [json.loads(line) for line in preflight_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-            pid = audit_events[0]["pid"]
-            closed_event = audit_events.pop()
-            if role == "reviewer":
-                from ergora.identity import canonical_sha256
+            from fixtures.autopilot_support import workspace_reply
 
-                repo_commit = (scope_doc.get("repo_view") or {}).get("commit")
-                out_text = '{"content":"ok"}'
-                out_sha = hashlib.sha256(out_text.encode("utf-8")).hexdigest()
-                for idx, (uri, meta) in enumerate((scope_doc.get("external_artifacts") or {}).items(), start=1):
-                    if uri.startswith("workspace/"):
-                        handle = meta["handle"]
-                        op = {
-                            "attempt": scope_doc["run_id"],
-                            "commit": repo_commit,
-                            "tool": "read",
-                            "success": True,
-                            "uri": uri,
-                            "offset": 0,
-                            "arguments_sha256": "0" * 64,
-                            "output_sha256": out_sha,
-                        }
-                        read_rec = {
-                            "kind": "external_artifact",
-                            "uri": uri,
-                            "sha256": handle["sha256"],
-                            "size": handle["size_bytes"],
-                            "offset": 0,
-                            "bytes": min(handle["size_bytes"], 4096),
-                            "slice_sha256": "2" * 64,
-                        }
-                        audit_events.append({
-                            "pid": pid,
-                            "method": "tools/call",
-                            "tool": "read",
-                            "success": True,
-                            "scope_sha256": scope_sha,
-                            "operation": op,
-                            "operation_sha256": canonical_sha256(op),
-                            "read": read_rec,
-                            "receipt_sha256": canonical_sha256(read_rec),
-                        })
-                        tool_steps.append({
-                            "event": "step_update",
-                            "step_update": {
-                                "conversation_id": "conv-observer",
-                                "step_index": idx,
-                                "state": "DONE",
-                                "step_type": "tool",
-                                "tool_name": "mcp_ergora_task_read",
-                                "tool_info": {"name": "mcp_ergora_task_read", "parameters": {"uri": uri}, "output": out_text},
-                            },
-                        })
-            audit_events.append(closed_event)
-            audit_path.write_bytes(b"".join(json.dumps(e).encode() + b"\n" for e in audit_events))
+            request = SimpleNamespace(cwd=cwd, role=role, mode=kwargs["mode"], task_mcp=kwargs["task_mcp"])
+            command, data = workspace_reply(request, body, read=role == "reviewer")
+            stream = subprocess.check_output(command, input=data, text=True)
+            tool_steps = [row for row in map(json.loads, stream.splitlines()) if row["event"] == "step_update"]
         if binding.get("tool") == "antigravity-cli":
-            cid = "conv-observer"
+            cid = f"conv-{role}"
             events = [
                 {"event": "init", "conversation_id": cid, "init": {"model": binding.get("model", "gemini-4-neon-xhigh")}},
                 *tool_steps,
@@ -1356,11 +1305,10 @@ def observer_run(tmp_path, monkeypatch, request, supported_headless_preflight):
                  "driver_sha256": hashlib.sha256(driver.read_bytes()).hexdigest(), "seed": "c" * 64,
                  "candidates": ["c" * 64], "baseline": "b" * 64, "workload": "a" * 64, "oracle": "d" * 64,
                  "unit": "samples", "constraints": {"devices": "one"}}
-        config.update(workflow="training-optimization", specialist_groups=["parallel-memory"],
-                      routing={"backend": "codex", "model": "gpt-6.2-sol", "effort": "max",
+        config.update(routing={"backend": "codex", "model": "gpt-6.2-sol", "effort": "max",
                                "allow_provider_switch": True, "backend_reason": "Offline replay fixture"},
                       loop={"benchmark": grant, "metric": "rate", "comparison": "at_least", "target": 42,
-                            "feedback_node": "root/measurement/review"})
+                            "feedback_node": "root/review"})
         options = engine.StartOptions(allowed_tools=("job.local",), clock=itertools.count(1_000_000.0, 20.0).__next__)
     if variant == "template-forge":
         config["workspace_dir"] = str(repo)
@@ -1381,7 +1329,7 @@ def observer_run(tmp_path, monkeypatch, request, supported_headless_preflight):
     if selected_benchmark:
         manifest = state.root / "autopilot" / "runs" / run["run_id"] / "manifest"
         root = workflows.inspect_manifest(manifest)["manifest"]["root"]
-        assert workflows.library(state.root).lookup(root["id"], root["version"]) is None
+        assert root == installed
         digest, spec["workflow"] = root["digest"], root["id"]
     if has_job or selected_benchmark:
         port = {"benchmark-request": config["loop"]["benchmark"]["request"]} if selected_benchmark else config["inputs"]["extra"]
@@ -1684,7 +1632,7 @@ def test_observer_reopens_original_job_without_provider_access(observer_run):
 
 
 @pytest.mark.parametrize(("observer_run", "change"), [
-    ("job", "simplify"), ("specialist", "selected"), ("job", "tool"), ("job", "grant"),
+    ("job", "simplify"), ("benchmark", "selected"), ("job", "tool"), ("job", "grant"),
     ("job", "missing"), ("job", "foreign"), ("job", "command"),
 ], indirect=["observer_run"])
 def test_benchmark_observer_replays_only_pinned_tool_output(observer_run, change, monkeypatch, capsys):
@@ -1712,9 +1660,7 @@ def test_benchmark_observer_replays_only_pinned_tool_output(observer_run, change
         if data["operation"] == "observe":
             assert "tool_receipts" not in data and "cases" not in data
             patch = {"path": "instructions.md", "before": "Redundant rule.", "after": ""}
-            if change == "selected":
-                patch["before"] = "The final all-join returns all four stage results."
-            elif change == "tool":
+            if change == "tool":
                 patch = {"operation": "remove", "optional_node": "benchmark"}
             elif change == "grant":
                 patch = {"path": "workflow.json", "before": '"shell": true', "after": '"shell": false'}
@@ -1723,10 +1669,9 @@ def test_benchmark_observer_replays_only_pinned_tool_output(observer_run, change
             path, prompt = data["instance"], data["prompt"]
             calls.append(path)
             if change == "selected":
-                if path in {"root/probe/inventory", "root/design/synthesize", "root/measurement/review"}:
-                    assert output["handle"]["uid"] in prompt and "paired_samples" in prompt
+                assert output["handle"]["uid"] in prompt and "paired_samples" in prompt
                 response = {"summary": "verified", "artifacts": {"response": "valid"}}
-                if path == "root/measurement/review":
+                if path == "root/review":
                     response["decision"] = "approve"
             elif path == "root/probe":
                 assert output["handle"]["uid"] in prompt and "42" in prompt
@@ -2108,7 +2053,7 @@ def test_compaction_preserves_fail_closed_boundary(tmp_path, leaf, candidate, eq
 
     name = 'ergora-mr-compaction'
     frozen = tmp_path / 'skills'
-    workflows.stage_leaf_skills(frozen, {leaf: [name]}, indexed_leaves={'root/develop', 'root/review'})
+    workflows.stage_leaf_skills(frozen, {leaf: [name]}, indexed_leaves={leaf})
     bindings = json.loads((frozen / 'bindings.json').read_bytes())
     assert bindings['leaves'] == {leaf: [name]}
     assert skill_assets.digest_tree(frozen / name)[0] == bindings['trees'][name]['tree_digest']

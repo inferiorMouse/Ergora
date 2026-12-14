@@ -24,44 +24,21 @@ JSON 输入输出与采用流程见[Skill 评价](../improvement/skills-and-eval
 
 ## 可选实验专家提案
 
-安装 `training-optimization` 可运行只读的七叶四级提案图。运行时探针后并行筛选四个领域，随后进行跨域综合与独立测量审查。见[领域及叶节点](specialists.md)。设计专家 `ergora-experiment-designer@2.1.10` 与测量审查者 `ergora-measurement-reviewer@2.0.15` 保留定义中的实际后端与强度要求。
+使用优化闭环检验可证伪的提案。先记录实际运行设置和证据缺口。
 
 为每项改动记录源码或测量依据、不变量、预算、停止条件和回退步骤。明确标出缺失的测量。
 
 ## 源码锚定流图
 
 ```bash
-ergora workflow install-preset training-flow-map
-ergora workflow show ergora-training-flow-map 1.1.8 --material
+ergora workflow autopilot start autopilot.yaml --workspace-dir "$WORKTREE" --leaf-skill root/plan=ergora-training-flow-map
 ```
 
-该根提供独立只读叶节点 `root/map`，绑定 Agent `ergora-training-flow-analyst@1.1.7`。请通过[完整清单与单叶输入](../definitions/workflows/leaf-calls.md#准备完整的单叶输入)为根 `ergora-training-flow-map@1.1.8` 生成授权文件和清单，并提供完整训练入口、调用方、实际配置、要求及已有原报告。来自[精确本地材料包](../review/materials.md)的完整 `review read` 结果也可作为任务输入。该 Skill 自包含且无外部附件，支持已认证后端的 `text-only` 模式。
-
-```bash
-ergora workflow prepare-from-manifest ./flow-map-manifest root/map \
-  --task ./full-training-source.json --directory ./flow-map-input --max-prompt-bytes 1000000
-ergora workflow run-input my-project ./flow-map-input --backend codex \
-  --mode text-only --timeout 600
-```
-
-原运行响应保留三份产物：源码锚定算法流图、执行/通信/并行依赖图以及关键状态生命周期表，同时给出必要依赖、可证伪的去冗余假设和最小补充证据请求。它严格区分已读源码、推断、配置声明与实际运行时；缺失外部模块或 trace 会显式将流图标为不完整。对于相同代码、数学零项或重复存储，移除前必须核查生产者/消费者、梯度与集合通信、版本与生命周期，不能仅凭表象判断。
-
-先保留原参考与工作负载/语义，再由原 runner 固定可比基线和测量。流图本身不证明瓶颈、已实现并行度或性能收益。请显式将该叶节点的完整原结果交给设计与诊断专家；它绝不会自动调用后续节点。算子专家评估保留在下方新的整体路径中，并可得出无需算子改动的结论。应依据证据选择实际的解耦/去冗余、显存、通信、主机调度或算子干预。多轮执行归原 owner 负责；该叶节点既不替代训练，也不替代采用批准。
+配置档选择 `training-optimization-loop`。规划节点追踪算法、依赖和状态生命周期。正式流图端口仍要求两个原始摘要。
 
 ## 围绕瓶颈组织完整提案
 
-在 `proposal-inputs.json` 的根 `task` 对象内提供完整需求、原始源码、实际配置和可比基线。按[完整清单流程](../definitions/workflows/compose.md#保存和分享完整组合)准备只读授权，使用清单回执中的摘要。
-
-```bash
-ergora workflow install-preset training-optimization
-ergora workflow prepare-manifest ergora-training-specialist-proposal 1.0.14 \
-  --grant ./proposal-grant.json --directory ./proposal-manifest
-ergora workflow run PROJECT ./proposal-manifest --manifest-digest MANIFEST_SHA256 \
-  --inputs ./proposal-inputs.json --directory ./original-proposal-run \
-  --max-prompt-bytes 500000 --timeout 600 --recoverable
-```
-
-图按端口传递并核验原结果。使用 `ergora run graph inspect` 观察原图运行。单独调用某一叶节点时，请提供该叶所需的所有原始上游结果及其身份。测量审查区分提案准备度和实测采用条件，保留不增益、噪音、失败及未知情况。
+提供需求、原始源码、有效配置和可比基线。主张收益须给出匹配且无剖析开销的计时以及独立质量证据。
 
 ## 何时更新测量与剖析数据
 

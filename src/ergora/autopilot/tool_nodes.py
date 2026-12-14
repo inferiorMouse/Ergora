@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ergora.agents import job_tool, workflow_tools
-from ergora.autopilot import _agent_receipts, _owner_receipts, _store, benchmark, specialist_selection
+from ergora.autopilot import _agent_receipts, _owner_receipts, _store, benchmark
 from ergora.autopilot._types import DispatchTicket, LeafOutcome
 from ergora.runtime import budget_clock
 from ergora.runtime.jobs import JobHandle, get_job_runner
@@ -178,14 +178,15 @@ def _parity_evidence(state, run, operation_id, params):
 
 
 def benchmark_grant(run):
-    if binding := specialist_selection.benchmark_binding(run.get("config", {})):
-        return {"benchmark_sha256": binding["sha256"],
+    config = run.get("config", {})
+    if "benchmark" in config.get("loop", {}):
+        return {"benchmark_sha256": canonical_sha256({"loop": config["loop"], "budget": config["budget"]}),
                 **{k: v for k, v in run["admission"].items() if k == "diagnostic_rounds"}}
     return {}
 
 
 def verify_grant(directory, run):
-    if not (run.get("admission") or {}).get("tool_bindings") and not (directory / "tool-grant.json").exists():
+    if not (run.get("admission") or {}).get("tool_bindings") and not (directory / "tool-grant.json").exists() and not benchmark_grant(run):
         return
     grant = decode_record(read_raw(directory / "tool-grant.json", 1_048_576))
     if not (run.get("admission") or {}).get("tool_bindings") or grant != {"run_id": run["run_id"], "manifest_digest": run["manifest_digest"],

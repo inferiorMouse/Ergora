@@ -2976,7 +2976,7 @@ def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_d
         "value": 4200,
         "source": "workflow_defaults['root'].leaf_timeout_seconds",
     }
-    with pytest.raises(ValueError, match="differs from frozen admission policy"):
+    with pytest.raises(ValueError, match="requires a frozen timeout policy"):
         _dispatch._frozen_timeout_policy(forged_dev, "root/develop", composition=comp_dev)
 
     # --- P1 #5 & P1 #6: Retry validates timeout policies AND frozen depends_on BEFORE mutating status="running" ---
@@ -3184,7 +3184,7 @@ def test_codex_r3_admitted_membership_start_head_derived_index_exit_rollback_and
     from ergora.definitions import workflows as workflow_definitions
     from ergora.storage.assets import canonical_json_bytes
 
-    # --- R3 P0 #1: Full 7-leaf specialist run cannot be narrowed to 5 leaves via state.json tampering ---
+    # A run cannot be narrowed by removing an admitted leaf.
     state_spec = State(tmp_path / "home-r3-spec")
     repo_spec = tmp_path / "repo-r3-spec"
     _init_git_repo(repo_spec)
@@ -3193,34 +3193,33 @@ def test_codex_r3_admitted_membership_start_head_derived_index_exit_rollback_and
         state_spec,
         raw_config={
             "project": "spec-demo",
-            "workflow": "training-optimization",
-            "goal": "Reject narrowed specialist selection on a full 7-leaf run",
+            "workflow": "training-optimization-loop",
+            "goal": "Reject missing planner",
             "auto_accept": True,
             "budget": {"wall_seconds": 60, "max_concurrency": 2, "max_rounds": 1},
         },
         options=engine.StartOptions(auto_advance=False),
     )
-    assert len(full_run["leaves"]) == 7
+    assert len(full_run["leaves"]) == 3
     spec_dir = _store.run_dir(state_spec, full_run["run_id"])
     _, spec_doc = _store.load_run_state(state_spec, full_run["run_id"])
-    omitted_paths = {"root/specialists/parallel-memory", "root/specialists/pipeline-schedule"}
-    spec_doc["config"]["specialist_groups"] = ["kernels-compile", "moe-comm"]
+    omitted_paths = {"root/plan"}
     spec_doc["leaves"] = [
         {**leaf, "depends_on": [dep for dep in leaf.get("depends_on", ()) if dep not in omitted_paths]}
         for leaf in spec_doc["leaves"]
         if leaf["path"] not in omitted_paths
     ]
-    assert len(spec_doc["leaves"]) == 5
+    assert len(spec_doc["leaves"]) == 2
     with _store.state_lock(spec_dir):
         _store.save_run_state(spec_dir, spec_doc)
-    with pytest.raises(ValueError, match="admitted leaf bindings"):
+    with pytest.raises(ValueError, match="admitted leaf bindings|frozen (manifest|graph)"):
         _store.bind_frozen_review_requirements(spec_dir, spec_doc, complete=True)
     manifest_spec = workflow_definitions.inspect_manifest(
         spec_dir / "manifest", material=True, include_inventory=True,
     )
-    with pytest.raises(ValueError, match="admitted leaf bindings"):
+    with pytest.raises(ValueError, match="admitted leaf bindings|frozen (manifest|graph)"):
         _scheduler._verify_frozen_leaf_dependencies(manifest_spec, spec_doc, complete=True, check_edges=True)
-    with pytest.raises(ValueError, match="admitted leaf bindings"):
+    with pytest.raises(ValueError, match="admitted leaf bindings|frozen (manifest|graph)"):
         engine.advance_run(
             state_spec,
             full_run["run_id"],
@@ -3301,7 +3300,7 @@ def test_codex_r3_admitted_membership_start_head_derived_index_exit_rollback_and
     with pytest.raises(ValueError, match="handle differs from its verified metadata"):
         workflow_definitions.validate_workspace_artifact_entry({**artifact_entry, "handle": derived_handle})
 
-    # --- R3 P1 #1: Pre-timeout-policies.json 4200s grant survives preset digest update; forged root rejected ---
+    # An extended deadline needs the admitted policy even if the catalog root still matches.
     state_opt = State(tmp_path / "home-r3-opt")
     repo_opt = tmp_path / "repo-r3-opt"
     _init_git_repo(repo_opt)
@@ -3312,7 +3311,7 @@ def test_codex_r3_admitted_membership_start_head_derived_index_exit_rollback_and
             "project": "opt-r3",
             "workflow": "training-optimization-loop",
             "workspace_dir": str(repo_opt),
-            "goal": "Verify historical pre-timeout-policies 4200s grant",
+            "goal": "Require original extended deadline evidence",
             "auto_accept": True,
         },
         options=engine.StartOptions(auto_advance=False),
@@ -3322,34 +3321,8 @@ def test_codex_r3_admitted_membership_start_head_derived_index_exit_rollback_and
     hist_opt = json.loads(json.dumps(opt_run))
     hist_opt["admission"].pop("resolved_timeouts_sha256", None)
     manifest_opt = workflow_definitions.inspect_manifest(opt_dir / "manifest", material=True)
-    hist_manifest = json.loads(json.dumps(manifest_opt))
-    for item in hist_manifest["composition"]["instances"]:
-        if item["kind"] == "workflow" and item["path"] == "root":
-            # Stamp the pre-timeout-policies.json shipped workflow root ref for historical replay.
-            item["ref"]["version"] = "1.0.0"
-            item["ref"]["digest"] = "8292ef1db7bb4a3272276b7950a92a6fcbde851a759d4bf61e32bb845300d23a"
-    updated_presets = json.loads(json.dumps(workflow_definitions.presets_by_id()))
-    updated_presets["training-optimization-loop"]["root"]["digest"] = "f" * 64
-    with monkeypatch.context() as mp:
-        mp.setattr(workflow_definitions, "presets_by_id", lambda: updated_presets)
-        preserved = _dispatch._frozen_timeout_policy(
-            hist_opt, "root/review", run_dir=opt_dir, manifest=hist_manifest,
-        )
-    assert preserved["leaf_timeout_seconds"]["value"] == 4200
-    # R4 P1 #2: Later preset catalog digest ("f"*64) cannot retroactively authorize a pre-timeout-policies run;
-    # and missing frozen composition fails closed instead of skipping verification.
-    forged_manifest = json.loads(json.dumps(manifest_opt))
-    for item in forged_manifest["composition"]["instances"]:
-        if item["kind"] == "workflow" and item["path"] == "root":
-            item["ref"]["digest"] = "f" * 64
-    with monkeypatch.context() as mp:
-        mp.setattr(workflow_definitions, "presets_by_id", lambda: updated_presets)
-        with pytest.raises(ValueError, match="extended timeout grant differs"):
-            _dispatch._frozen_timeout_policy(
-                hist_opt, "root/review", run_dir=opt_dir, manifest=forged_manifest,
-            )
-    with pytest.raises(ValueError, match="requires frozen manifest"):
-        _dispatch._frozen_timeout_policy(hist_opt, "root/review", run_dir=opt_dir)
+    with pytest.raises(ValueError, match="requires a frozen timeout policy"):
+        _dispatch._frozen_timeout_policy(hist_opt, "root/review", run_dir=opt_dir, manifest=manifest_opt)
 
     # --- R3 P1 #2 & R4 P1 #1: Exit lstat EIO rolls back new files; directory swap before sidecar preserves dir A and leaves dir B empty ---
     eio_id = "f" * 32

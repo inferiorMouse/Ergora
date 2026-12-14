@@ -18,38 +18,21 @@ goal: Reduce training step time while preserving numerical results
 ergora workflow autopilot start autopilot.yaml --workspace-dir "$WORKTREE"
 ```
 
-For read-only bottleneck screening, choose the seven-leaf specialist preset with `init --workflow training-optimization`. Run `ergora workflow presets` to inspect its current root and `coverage`.
+To map the training flow add `--leaf-skill root/plan=ergora-training-flow-map` to the start command.
 
 Bundled analysis, planning, and supervision leaves default to `antigravity-cli` (`gemini-4-neon-xhigh`, `effort: "xhigh"`), execution leaves (`ergora-optimization-executor`, `ergora-dev-implementer`) default to `codex` (`gpt-6.3-astra`, `reasoning_effort: "high"`, `sandbox: "current-container"`), and `engineering-review` defaults to 2× `gemini-4-neon-xhigh` (`architecture`, `code-quality`) + 2× `codex` `gpt-6.3-astra` `xhigh` (`correctness`, `test-quality`); on native Windows or when switching providers, set explicit `routing` overrides with `allow_provider_switch: true` and `backend_reason`.
 
-Set `specialist_groups` to focus on a known bottleneck. Omit it to run all four domain groups. You can also supply `inputs.source_excerpts` and `inputs.carryover_blockers`.
-
-```yaml
-project: demo-opt
-workflow: training-optimization
-specialist_groups: [parallel-memory]
-goal: Identify ways to reduce peak activation memory
-budget:
-  wall_seconds: 1800
-```
-
-Save this specialist config as `specialists.yaml`. You can reuse it through a saved profile.
+Save a reusable profile for read-only reporting. Supply the task and original material before dispatch. Linux owner receipts require a supported read-only workflow and manual final acceptance.
 
 ```bash
-ergora workflow autopilot profile save opt-train ./specialists.yaml
-ergora workflow autopilot start --profile opt-train --goal "Reduce attention latency"
+ergora workflow autopilot init --workflow evidence-report --out report.yaml
 ```
 
-You can also start directly from the file.
+Set the project and goal in `report.yaml`.
 
 ```bash
-ergora workflow autopilot start ./specialists.yaml
-```
-
-For a local Linux specialist run, `--owner-receipts` records original reservations, retained attempts and final acceptance. Use the exact `training-optimization` preset with read-only `text-only` or audited `task-mcp` leaves and manual final acceptance. Approve or revise with the current `--decision-id`. The training handoff records the committed owner head and still requires separate formal execution authorization.
-
-```bash
-ergora workflow autopilot start --profile opt-train --owner-receipts --no-advance
+ergora workflow autopilot profile save opt-train ./report.yaml
+ergora workflow autopilot start --profile opt-train --leaf-skill root/author=ergora-optimization-report --no-advance
 ```
 
 Use a trusted local control home. New dispatch and reservation recovery require the original Linux boot and monotonic clock domain. You can still inspect the original run and issue STOP after a clock change.
@@ -103,9 +86,11 @@ leaf_skills:
 
 Use one version per name across the run. Blind proposers reject extra Skills. Admission records the selector and source. Resume reads only the frozen manifest, even after a head change or local deletion. The selected backend can read this material. Protect the run directory and exports accordingly.
 
-### Run a specialist benchmark
+### Run a Job benchmark
 
-Set `loop.feedback_node` to `root/measurement/review` and specify the metric, comparison and target. In `loop.benchmark`, freeze the job request, seed, allowed candidate digests, baseline, workload, quality oracle, constraints and unit. A local request pins the driver's SHA-256. Strict local scoring also requires `executable_sha256` for the executable. A Kubernetes request pins the image digest and sets zero retries. At start, pass the matching `--allow-tool job.local` or `--allow-tool job.k8s`. This adds a single tool slot at `root/benchmark`. The specialist Agent leaves retain read-only permissions.
+Use an installed workflow with exactly three leaves. Declare a `root/benchmark` Job bound to the `benchmark-request` input. A read-only `root/plan` experiment planner depends on that Job. A distinct required read-only `root/review` reviewer depends on both. Pin both agent references and use the capability granted below.
+
+Set `loop.feedback_node` to `root/review` and specify the metric, comparison and target. In `loop.benchmark`, freeze the job request, seed, allowed candidate digests, baseline, workload, quality oracle, constraints and unit. A local request pins the driver's SHA-256. Strict local scoring also requires `executable_sha256` for the executable. A Kubernetes request pins the image digest and sets zero retries. At start, pass the matching `--allow-tool job.local` or `--allow-tool job.k8s`.
 
 For each measured round, the checkpoint reads the original successful job output and recomputes the mean of the candidate column in the paired samples. It checks the independent review, quality result, scoring window and drift from the seed baseline before advancing the incumbent on a strict improvement. Baseline drift tolerance defaults to zero. In strict black-box scoring, a challenger also needs official evidence for 8–128 valid, unprofiled interleaved pairs against the frozen comparator. The lower bound of the paired 95% bootstrap interval must strictly exceed the frozen improvement threshold. A grant that requests parity also requires independent parity evidence.
 
@@ -136,7 +121,7 @@ By default:
 - Set `leaf_timeout_seconds` and `inactivity_timeout_seconds` independently in `routing.node_overrides`. A leaf inherits each omitted field from its nearest enclosing override, then the explicit run `budget`, the enclosing workflow default, and finally the global default. Ancestor entries accept timeout fields only. For example, `root/review` can set the subtree's idle limit while `root/review/correctness` sets its own hard cap. An explicit `budget.wall_seconds` grant of 10–86,400 seconds permits explicit leaf and idle limits through that grant. Native Autopilot dispatch above 3,600 seconds requires the Linux same-boot clock and binds the booked deadline to the attempt, round, leaf and prepared input. An omitted wall keeps the 3,600-second ceiling on explicit fields. When a node selects an explicit pair across these layers, the idle limit must fit the hard cap.
 - Inspect `admission.resolved_timeouts` for the value and source of each leaf setting. Each dispatch also checks the remaining run wall time and any Job intent deadline. Recovery of an in-flight attempt retains its original deadline. Job tools enforce their own submitted timeout and the remaining runtime grant. They do not expose streaming output activity, so admission rejects node-level idle overrides for those tools.
 - Reviewer leaves default to `review_requirement: required`. Only a required reviewer’s `request-changes` verdict triggers automatic revision. Autopilot carries the feedback into the next round if `budget.max_rounds` allows it.
-- Set `loop.revise_from` to a full leaf path to rerun that leaf and its dependents after review. The specialist preset starts revisions at `root/design/synthesize` and reuses the completed probe and specialist receipts. A metric loop must rerun its feedback leaf. If a retained required reviewer requests changes, the final checkpoint offers an operator decision. Benchmark rounds run fresh measurements.
+- Set `loop.revise_from` to a full leaf path to rerun that leaf and its dependents after review. A metric loop must rerun its feedback leaf. If a retained required reviewer requests changes, the final checkpoint offers an operator decision. Benchmark rounds run fresh measurements.
 - `auto_accept: true` requires at least one `required` reviewer and an explicit `approve` verdict from every required reviewer. An `advisory` verdict can inform the operator without triggering revision or blocking auto-acceptance. Handoff still verifies receipts for every reviewer in the frozen manifest, including advisory reviewers.
 - By default, the run pauses at `final_accept` (`status: awaiting_acceptance`) with a structured `acceptance_report` so the operator performs final sign-off.
 
@@ -144,9 +129,8 @@ To pause before or after a compiled Agent leaf, or at both points, configure `hu
 
 ```yaml
 project: demo-opt
-workflow: training-optimization
+workflow: training-optimization-loop
 goal: Profile and review optimization candidates
-mode: text-only
 budget:
   wall_seconds: 1800
   inactivity_timeout_seconds: 600
@@ -155,10 +139,10 @@ budget:
   max_rounds: 3
   checkpoint_ttl_seconds: 3600
 human_gates:
-  - design/synthesize
+  - execute
   - final_accept
 checkpoints:
-  probe/inventory:
+  plan:
     mode: human
     when: after
 inputs:
@@ -166,7 +150,7 @@ inputs:
     - docs/perf-notes.md
 ```
 
-At launch and during a run, specify a full Agent leaf path (`root/design/synthesize`), a unique suffix (`design/synthesize`), or `final_accept`. The final checkpoint occurs after the round. Structural joins such as `root/gather` cannot be checkpoint targets.
+At launch and during a run, specify a full Agent leaf path (`root/execute`), a unique suffix (`execute`), or `final_accept`. The final checkpoint occurs after the round. Structural joins such as `root/gather` cannot be checkpoint targets.
 
 This example uses each leaf's definition-selected backend, model, and effort. Create `docs/perf-notes.md` in the registered checkout or replace it with an existing repository-relative file.
 
@@ -193,8 +177,8 @@ ergora workflow autopilot decide RUN_ID revise --decision-id DECISION_ID --note 
 ergora workflow autopilot decide RUN_ID abort --note "Switching workload"
 
 # Dynamically add or remove a leaf checkpoint under the original run identity
-ergora workflow autopilot checkpoint RUN_ID design/synthesize --mode human --when before
-ergora workflow autopilot checkpoint RUN_ID design/synthesize --mode auto
+ergora workflow autopilot checkpoint RUN_ID execute --mode human --when before
+ergora workflow autopilot checkpoint RUN_ID execute --mode auto
 
 # Continue a run launched with --no-advance, or halt any active/paused run immediately
 ergora workflow autopilot advance RUN_ID --stream

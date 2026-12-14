@@ -3406,17 +3406,18 @@ def test_optimization_report_template_and_sibling_attachment_visibility(tmp_path
     import ergora.definitions.workflows as workflow_definitions
 
     state, _ = project(tmp_path)
-    template_rel = "skills/ergora-optimization-report/assets/optimization-report-template.md"
-    root = workflow_definitions.install_preset(state, "optimization-report")["root"]
+    root = workflow_definitions.install_preset(state, "evidence-report")["root"]
     defn = workflow_definitions.get(state, root["id"], root["version"])["definition"]
     grant = {"schema_version": 1, "permissions": defn["permissions"], "limits": defn["limits"]}
-    prepared = workflow_definitions.prepare_input(
-        state.root, root["id"], root["version"], "root/author", grant, b"Report.\n",
-        tmp_path / "report-input", 131_072,
+    stage = tmp_path / "stage-skills"
+    workflow_definitions.stage_leaf_skills(stage, {"root/author": ["ergora-optimization-report"]}, indexed_leaves=set())
+    manifest = tmp_path / "manifest"
+    workflow_definitions.prepare_manifest(state.root, root["id"], root["version"], grant, manifest, leaf_skill_root=stage)
+    prepared = workflow_definitions.prepare_input_from_manifest(
+        manifest, "root/author", b"Report.\n", tmp_path / "report-input", 131_072,
     )
     inspected = workflow_definitions.inspect_input(Path(prepared["path"]), material=True)
-    leaf = next(i for i in inspected["composition"]["instances"] if i["path"] == "root/author")
-    assert any(r["kind"] == "context" and any(s["path"] == template_rel for s in r["sources"]) for r in leaf["resources"])
+    assert "assets/optimization-report-template.md" in inspected["prompt"]
     checked = agent_runs.check_input(
         state, "demo", Path(prepared["path"]), mode="text-only",
         backend="codex", model="gpt-6.2-astra", effort="xhigh",

@@ -39,7 +39,7 @@ def flow_map_producers(nodes: dict[str, dict]) -> dict[str, str]:
         if 'node' not in binding or parent is None:
             continue
         flow = nodes[f"{parent}/{binding['node']}"]
-        if flow['kind'] != 'workflow' or flow['ref']['id'] != 'ergora-training-flow-map':
+        if flow['kind'] != 'workflow':
             continue
         result = flow['outputs'][binding['output']]
         if 'node' not in result or result['output'] != 'result':
@@ -49,7 +49,7 @@ def flow_map_producers(nodes: dict[str, dict]) -> dict[str, str]:
             continue
         producer, = join['depends_on']
         actor = nodes[producer]
-        if actor['kind'] == 'agent' and actor['ref']['id'] == 'ergora-training-flow-analyst':
+        if actor['kind'] == 'agent' and actor['role'] == 'performance-analyst':
             producers[path] = producer
     return producers
 

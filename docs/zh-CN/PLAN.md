@@ -6,6 +6,8 @@
 
 ## 当前交付
 
+[七项预设](delivery/bundled-presets.md)将优化报告模板和流图分析改为按需挂载的技能。[迁移指南](delivery/retired-presets.md)
+
 开发与排障闭环可按叶节点选择[合并请求精简技能](delivery/bundled-presets.md)。
 
 审查分片、离线预检和工作区恢复已通过[源码集成检查](delivery/foundation-hardening.md#审查与工作区集成)。
@@ -38,7 +40,7 @@
 
 工程审查现在会冻结验证范围，在 `static-only` 下将上游 PR 说明中未附日志的外部测试/CI 描述记入 `limitations`，规范 `findings[].file` 路径，并将完全相同的问题只展示一次且列出所有来源。[审查证据与派发顺序](delivery/bundled-presets.md#工程审查)
 
-自动驾驶可按摘要为叶节点冻结项目技能。起始配置默认使用训练优化闭环，七叶只读专家预设仍可单独选择。[项目技能与优化预设](delivery/bundled-presets.md#项目技能与优化预设)
+自动驾驶可按摘要为叶节点冻结项目技能。起始配置默认使用训练优化闭环。[项目技能与优化预设](delivery/bundled-presets.md#项目技能与优化预设)
 
 只读叶在准入时按后端选择任务 MCP。报告作者仅在明确要求时生成 HTML，排障工作流仅向诊断叶提供根因诊断技能。[模式选择与预设验证](delivery/bundled-presets.md#只读准入)
 
@@ -80,7 +82,7 @@ Autopilot 将完整轮次和局部修订前的轮次快照存入按摘要寻址�
 
 [专家基准测试](operations/autopilot.md)根据原始作业回执重算配对测量值。图内各叶节点按各自读取权限共享冻结附件。已完成的运行可用于[只读观察与独立工作流回放](improvement/retrospectives.md)。[源码地图](architecture/module-map.md)列出公开作业接口及无环子包图中的职责归属。
 
-[预设目录](delivery/bundled-presets.md)现有十项预设。模板编写节点和必需的审查节点继承同一份可编辑的根级技能。独立审查与候选检查参见[开发执行变更记录](delivery/development-runtime-removal.md)。[作业运行器](delivery/job-runners.md)和[提示词度量](delivery/autopilot-prompts.md)保留先前验证的原范围。
+[预设目录](delivery/bundled-presets.md)现有七项预设。模板编写节点和必需的审查节点继承同一份可编辑的根级技能。独立审查与候选检查参见[开发执行变更记录](delivery/development-runtime-removal.md)。[作业运行器](delivery/job-runners.md)和[提示词度量](delivery/autopilot-prompts.md)保留先前验证的原范围。
 
 ## 必须保留的契约
 

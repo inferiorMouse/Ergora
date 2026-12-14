@@ -22,7 +22,6 @@ from ergora.autopilot import (
     _store,
     _workspace,
     profiles,
-    specialist_selection,
     tool_nodes,
 )
 from ergora.autopilot._dispatch import FlowMapBlockError, LeafAdmissionRejectionError
@@ -97,31 +96,6 @@ def extract_leaves(composition: dict[str, Any]) -> list[dict[str, Any]]:
     return leaves
 
 
-def filter_specialist_leaves(
-    preview_leaves: list[dict[str, Any]],
-    skipped_leaf_paths: list[str],
-) -> list[dict[str, Any]]:
-    if not skipped_leaf_paths:
-        return list(preview_leaves)
-    skipped_set = set(skipped_leaf_paths)
-    kept: list[dict[str, Any]] = []
-    kept_paths: set[str] = set()
-    for leaf in preview_leaves:
-        if leaf["path"] in skipped_set:
-            continue
-        filtered = {
-            **leaf,
-            "depends_on": [dep for dep in leaf.get("depends_on", ()) if dep not in skipped_set],
-        }
-        kept.append(filtered)
-        kept_paths.add(filtered["path"])
-    for leaf in kept:
-        broken = [dep for dep in leaf["depends_on"] if dep not in kept_paths]
-        if broken:
-            raise ValueError(f"Filtered specialist leaf {leaf['path']} has broken dependency edge(s): {', '.join(broken)}")
-    return kept
-
-
 def _is_legacy_serial_run(run: dict[str, Any]) -> bool:
     return (
         run.get("dependency_graph_version") != 2
@@ -133,24 +107,10 @@ def _is_legacy_serial_run(run: dict[str, Any]) -> bool:
 def _verify_frozen_leaf_dependencies(
     manifest: dict[str, Any], run: dict[str, Any], *, complete: bool = True, check_edges: bool = True,
 ) -> list[dict[str, Any]]:
-    specialist_selection.verify_frozen_selection(manifest, run, extract_leaves)
-    graph = extract_leaves(manifest["composition"])
+    resolved = extract_leaves(manifest["composition"])
     active = {leaf["path"] for leaf in run["leaves"]}
-    skipped = [leaf["path"] for leaf in graph if leaf["path"] not in active]
-    if complete and skipped:
-        agents = {
-            item["path"]: item
-            for item in manifest["composition"]["instances"]
-            if item["kind"] in {"agent", "tool"}
-        }
-        allowed = (
-            specialist_selection.historical_selection(run, agents, manifest["manifest"]["root"]).skipped_paths
-            if run["config"].get("specialist_groups")
-            else set()
-        )
-        if set(skipped) != allowed:
-            raise ValueError(f"Autopilot run {run['run_id']} leaves do not match the frozen manifest selection")
-    resolved = filter_specialist_leaves(graph, skipped)
+    if "benchmark" in run["config"].get("loop", {}) and run["leaves"] != resolved:
+        raise ValueError("Benchmark leaf permissions or bindings differ from the frozen manifest")
     resolved_by_path = {leaf["path"]: leaf for leaf in resolved}
     if active != resolved_by_path.keys():
         raise ValueError(f"Autopilot run {run['run_id']} leaves differ from its frozen graph")
@@ -168,7 +128,7 @@ def _verify_frozen_leaf_dependencies(
 def verify_dispatch_leaves(
     manifest: dict[str, Any], run: dict[str, Any], selected: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Verify frozen specialist selection, membership, and leaf dependencies against the frozen manifest."""
+    """Verify frozen membership and leaf dependencies against the frozen manifest."""
     legacy_serial = _is_legacy_serial_run(run)
     resolved = _verify_frozen_leaf_dependencies(manifest, run, complete=True, check_edges=not legacy_serial)
     if "owner_clock" not in run:

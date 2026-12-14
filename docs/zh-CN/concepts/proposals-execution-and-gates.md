@@ -8,7 +8,7 @@ Ergora 将多 Agent 协作拆分为三项独立权限：提出方案、执行运
 
 | 阶段 | 执行主体 | 权限边界 | 产出物 |
 |---|---|---|---|
-| 1. 提案 | 只读专家 Agent | `write: []`、`shell: false`、`formal_execution_authorized: false` | 参考性流程图、方案与审查报告（`training-flow-map`） |
+| 1. 提案 | 只读专家 Agent | `write: []`、`shell: false`、`formal_execution_authorized: false` | 参考性流程图、方案与审查报告（`evidence-report`） |
 | 2. 执行 | 操作人授权的作业 | 冻结请求、工具授权与截止时间 | 原始句柄、观测与产物 |
 | 3. 验收 | 项目负责人及独立审查者 | 确切候选、可信检查和必需审查 | 该候选的决策记录 |
 
@@ -19,9 +19,9 @@ Ergora 将多 Agent 协作拆分为三项独立权限：提出方案、执行运
 `demo-opt` 示例可获得参考性的模型回执。第五层需要单独授权的测量和项目决策。
 
 1. **输入规范**记录预期负载、资源与验收要求。
-2. **冻结提案合同**：不可变清单摘要（`72e5ba0c...`，`execution_authorized: false`）。
+2. **冻结提案合同**：不可变清单摘要（`624aca99...`，`execution_authorized: false`）。
 3. **静态准入回执**：`check-input` 核查提示词体积与权限上限，不调用模型。
-4. **参考性模型回执**：`run-input` 加 `run graph leaf` 返回绑定 `source_sha256` 与 `baseline_sha256` 的经核验 `training-flow-map`，仓库零修改。
+4. **参考性模型回执**记录证据报告及其来源标识。
 5. **实测证据与采用**。检查原始作业的配对观测和质量检查，由项目负责人判断该候选是否满足验收条件。
 
 ## 保留负结果记录

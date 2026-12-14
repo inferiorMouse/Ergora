@@ -14,7 +14,7 @@ The package includes six presets and the Shared Skill Library in `src/ergora/dat
 
 ## Quick start
 
-Follow the [Getting Started guide](docs/getting-started.md) to install the current source, map synthetic training source with `training-flow-map`, and verify the saved input and run.
+Follow the [Getting Started guide](docs/getting-started.md) to install the current source, map synthetic training source with `evidence-report`, and verify the saved input and run.
 
 Use Git, Python 3.11+ and venv/pip on Linux. Clone the current source into a new directory.
 

@@ -18,38 +18,21 @@ goal: 在保持数值一致的前提下降低训练单步耗时
 ergora workflow autopilot start autopilot.yaml --workspace-dir "$WORKTREE"
 ```
 
-如只需并行筛查瓶颈，可用 `init --workflow training-optimization` 选择七叶只读专家预设。通过 `ergora workflow presets` 查看当前根版本和 `coverage`。
+如需绘制训练流图，在启动命令中添加 `--leaf-skill root/plan=ergora-training-flow-map`。
 
 内置分析、规划与监管叶默认绑定 `antigravity-cli`（`gemini-4-neon-xhigh`、`effort: "xhigh"`），执行叶（`ergora-optimization-executor`、`ergora-dev-implementer`）默认绑定 `codex`（`gpt-6.3-astra`、`reasoning_effort: "high"`、`sandbox: "current-container"`），`engineering-review` 默认采用 2× `gemini-4-neon-xhigh`（`architecture`、`code-quality`）+ 2× `codex` `gpt-6.3-astra` `xhigh`（`correctness`、`test-quality`）；在原生 Windows 或切换后端时，请在 `routing` 中显式指定目标后端、模型、满足下限的推理强度以及 `allow_provider_switch: true` 与 `backend_reason`。
 
-通过顶层字段 `specialist_groups` 选择与已知瓶颈相关的专家组。省略时运行全部四组。还可提供 `inputs.source_excerpts` 和 `inputs.carryover_blockers`。
-
-```yaml
-project: demo-opt
-workflow: training-optimization
-specialist_groups: [parallel-memory]
-goal: 找出降低激活显存峰值的方法
-budget:
-  wall_seconds: 1800
-```
-
-将上述专家配置写入 `specialists.yaml`，再保存为可复用的配置档。
+保存可复用的只读报告配置档。派发前提供任务和原始材料。Linux 原始回执要求受支持的只读工作流和人工最终验收。
 
 ```bash
-ergora workflow autopilot profile save opt-train ./specialists.yaml
-ergora workflow autopilot start --profile opt-train --goal "降低注意力层延迟"
+ergora workflow autopilot init --workflow evidence-report --out report.yaml
 ```
 
-也可以直接从文件启动。
+在 `report.yaml` 中填写项目与目标。
 
 ```bash
-ergora workflow autopilot start ./specialists.yaml
-```
-
-在本地 Linux 运行专家提案时，`--owner-receipts` 会记录原预留、修订保留的尝试与最终批准。使用精确的 `training-optimization` 预设，只读叶节点采用 `text-only` 或经过审计的 `task-mcp` 模式，并保留人工终审。批准或修订时提供当前的 `--decision-id`。训练交接记录已提交的 owner head，正式执行仍需单独授权。
-
-```bash
-ergora workflow autopilot start --profile opt-train --owner-receipts --no-advance
+ergora workflow autopilot profile save opt-train ./report.yaml
+ergora workflow autopilot start --profile opt-train --leaf-skill root/author=ergora-optimization-report --no-advance
 ```
 
 使用受信任的本地控制目录。新派发和预留恢复要求原 Linux 启动与单调时钟域。时钟变化后仍可查看原 Run 和发出 STOP。
@@ -103,9 +86,11 @@ leaf_skills:
 
 同一运行中每个名称只能绑定一个版本，盲提案叶禁止追加 Skill。准入记录会保存选择器与来源。恢复时只读取冻结清单，切换当前版本或删除本地副本都不会影响已准入的运行。所选后端能读取这些内容，请妥善保护运行目录和导出包。
 
-### 运行专家基准测试
+### 运行作业基准测试
 
-将 `loop.feedback_node` 设为 `root/measurement/review`，指定指标、比较方向和目标。在 `loop.benchmark` 中冻结作业请求、初始候选、允许的候选摘要、基线、工作负载、质量判据、约束和单位。本地请求固定驱动文件的 SHA-256。严格本地评分还要求通过 `executable_sha256` 固定可执行文件。Kubernetes 请求固定镜像摘要且重试次数为零。启动时传入匹配的 `--allow-tool job.local` 或 `--allow-tool job.k8s`，图中会增加一个 `root/benchmark` 工具节点。专家 Agent 叶节点保持只读权限。
+使用仅含三个叶节点的已安装工作流。将 `root/benchmark` 作业绑定到 `benchmark-request` 输入。只读实验规划节点 `root/plan` 依赖该作业。另一个必需的只读审查节点 `root/review` 依赖前两者。固定两个节点的引用，使用下述授权能力。
+
+将 `loop.feedback_node` 设为 `root/review`，指定指标、比较方向和目标。在 `loop.benchmark` 中冻结作业请求、初始候选、允许的候选摘要、基线、工作负载、质量判据、约束和单位。本地请求固定驱动文件的 SHA-256。严格本地评分还要求通过 `executable_sha256` 固定可执行文件。Kubernetes 请求固定镜像摘要且重试次数为零。启动时传入匹配的 `--allow-tool job.local` 或 `--allow-tool job.k8s`。
 
 每个测量轮次结束时，检查点读取成功作业的原始输出，按配对样本的候选列重算均值。只有独立评审、质量判据、评分窗口和相对初始基线的漂移检查均通过，且指标严格改善，才更新当前最优候选。基线漂移容差默认为零。严格黑盒评分还要求挑战者提交官方证据，对冻结的比较对象交错测量 8 至 128 对有效样本，且不启用性能剖析。配对自助法 95% 区间的下界必须严格高于冻结的改进阈值。授权要求等价性检查时，还须提供独立的等价性证据。
 
@@ -136,7 +121,7 @@ leaf_skills:
 - 可在 `routing.node_overrides` 中分别设置 `leaf_timeout_seconds` 与 `inactivity_timeout_seconds`。每个字段依次取叶节点、最近的祖先覆盖项、显式运行预算、所属工作流默认值及全局默认值。祖先条目只接受超时字段。例如，`root/review` 可设定子树的空闲时限，`root/review/correctness` 可另设硬时限。显式设置 10 至 86,400 秒的 `budget.wall_seconds` 后，显式叶节点与空闲时限可延长到该授权值。超过 3,600 秒的原生自动驾驶派发需要 Linux 同次启动时钟，将已预留的截止时间绑定到原尝试、轮次、叶节点和已准备的输入。省略运行时间授权时，显式字段的上限仍为 3,600 秒。节点的两个时限均来自显式设置时，空闲时限不得超过硬时限。
 - 查看 `admission.resolved_timeouts` 可得知每个叶节点的时限与来源。派发时还受整图剩余运行时间及作业原始授权时限的约束。恢复仍在执行的尝试时沿用原始截止时间。作业工具在提交时执行自身时限与剩余运行配额。它们没有流式输出活动接口，准入阶段会拒绝对这类工具指定节点级空闲时限。
 - 审查叶节点默认采用 `review_requirement: required`（必需）。只有必需审查者给出 `request-changes` 才会触发自动修订。若尚未达到 `budget.max_rounds`，Autopilot 将审查意见带入下一轮。
-- 将 `loop.revise_from` 设为叶节点完整路径，可在审查后重跑该叶节点及其下游。专家预设从 `root/design/synthesize` 开始修订，复用探查和专家节点的原始回执。指标循环必须重新执行反馈节点。若保留的必需审查节点要求修改，最终检查点会等待操作者决策。基准测试每轮重新测量。
+- 将 `loop.revise_from` 设为叶节点完整路径，可在审查后重跑该叶节点及其下游。指标循环必须重新执行反馈节点。若保留的必需审查节点要求修改，最终检查点会等待操作者决策。基准测试每轮重新测量。
 - 启用 `auto_accept: true` 时，必须至少有一位 `required` 审查者，且每位必需审查者都须明确给出 `approve`。`advisory`（建议性）结论供操作者参考，不触发自动修订，也不阻止自动验收。交接时仍须核验冻结清单中每位审查者的回执，包括建议性审查者。
 - 所有叶节点完成后默认停在最终验收门禁 `final_accept`（`status: awaiting_acceptance`），生成结构化 `acceptance_report` 供操作者最终确认。
 
@@ -144,9 +129,8 @@ leaf_skills:
 
 ```yaml
 project: demo-opt
-workflow: training-optimization
+workflow: training-optimization-loop
 goal: 分析瓶颈并评估优化候选方案
-mode: text-only
 budget:
   wall_seconds: 1800
   inactivity_timeout_seconds: 600
@@ -155,10 +139,10 @@ budget:
   max_rounds: 3
   checkpoint_ttl_seconds: 3600
 human_gates:
-  - design/synthesize
+  - execute
   - final_accept
 checkpoints:
-  probe/inventory:
+  plan:
     mode: human
     when: after
 inputs:
@@ -166,7 +150,7 @@ inputs:
     - docs/perf-notes.md
 ```
 
-启动时与运行中均可指定 Agent 叶节点的完整路径（`root/design/synthesize`）、唯一后缀（`design/synthesize`）或 `final_accept`。最终检查点在本轮结束后生效。`root/gather` 等结构性汇合节点不能作为检查点目标。
+启动时与运行中均可指定 Agent 叶节点的完整路径（`root/execute`）、唯一后缀（`execute`）或 `final_accept`。最终检查点在本轮结束后生效。`root/gather` 等结构性汇合节点不能作为检查点目标。
 
 示例沿用各叶定义中的后端、模型和推理强度。在登记的工作区创建 `docs/perf-notes.md`，或将其替换为仓库内已有文件的相对路径。
 
@@ -193,8 +177,8 @@ ergora workflow autopilot decide RUN_ID revise --decision-id DECISION_ID --note 
 ergora workflow autopilot decide RUN_ID abort --note "切换工作负载"
 
 # 在运行中按原运行身份动态插入或移除叶节点检查点
-ergora workflow autopilot checkpoint RUN_ID design/synthesize --mode human --when before
-ergora workflow autopilot checkpoint RUN_ID design/synthesize --mode auto
+ergora workflow autopilot checkpoint RUN_ID execute --mode human --when before
+ergora workflow autopilot checkpoint RUN_ID execute --mode auto
 
 # 推进 --no-advance 启动的运行，或随时人工 STOP 任意未结束运行
 ergora workflow autopilot advance RUN_ID --stream

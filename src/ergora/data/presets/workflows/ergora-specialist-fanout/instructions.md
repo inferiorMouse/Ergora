@@ -1,1 +1,0 @@
-Pass the same `task` and `probe` to the selected kernels-compile, moe-comm, parallel-memory and pipeline-schedule leaves. Run up to four in parallel. The all-join publishes each original result with its producer identity.

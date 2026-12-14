@@ -623,7 +623,7 @@ def multi_leaf_autopilot_run():
     return {
         "run_id": "0123456789abcdef",
         "project": "demo",
-        "workflow": {"preset": "training-optimization", "id": "review", "version": "1"},
+        "workflow": {"preset": "evidence-report", "id": "review", "version": "1"},
         "round": 1,
         "status": "awaiting_acceptance",
         "state_sha256": "f" * 64,
@@ -710,7 +710,7 @@ def test_autopilot_full_decision_id_and_human_mutation_output(multi_leaf_autopil
         "event": "decision_required", "details": {"decision_id": decision_id},
     })
     snapshot = {
-        "run_id": run["run_id"], "workflow": "training-optimization", "phase": run["status"],
+        "run_id": run["run_id"], "workflow": "evidence-report", "phase": run["status"],
         "round": 1, "max_rounds": 1, "mode": "text-only", "max_concurrency": 1, "completed_leaves": 12,
         "total_leaves": 12, "elapsed_seconds": 1.0, "pending_checkpoint": decision,
     }

@@ -116,7 +116,7 @@ def effective_leaf_mode(config: dict[str, Any], leaf_path: str, *, run: dict[str
 
 
 def uses_scoped_rendering(run: dict) -> bool:
-    return workflow_definitions.uses_scoped_rendering(run.get("render_policy"), latest=workflow_definitions.RENDER_POLICY_V3)
+    return workflow_definitions.uses_scoped_rendering(run.get("render_policy"))
 
 
 def requires_mcp_receipt(run: dict, leaf: dict) -> bool:

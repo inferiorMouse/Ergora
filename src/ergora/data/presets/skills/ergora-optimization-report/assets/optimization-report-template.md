@@ -1,6 +1,6 @@
 # Optimization report layout — placeholders only
 
-This is an Ergora-authored structural example, not an experiment or measured result. Replace brackets with supplied evidence in the requested language; remove inapplicable columns/sections with a brief reason. Keep missing required evidence visible. The runtime supplies this entire file as context alongside both report Skills.
+This is an Ergora-authored structural example, not an experiment or measured result. Replace brackets with supplied evidence in the requested language; remove inapplicable columns/sections with a brief reason. Keep missing required evidence visible. Use the granted Skill attachment when available.
 
 ## 1. Scope, current state and objective
 

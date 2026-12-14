@@ -230,13 +230,18 @@ def test_revision_http_and_cli_share_candidate_identity_and_keep_base(library_co
 
 def test_save_edited_graph_as_an_independent_workflow(library_console):
     client, state = library_console
-    base = client.post('/api/composition/presets/training-flow-map/install', json={}).json()['root']
+    base = client.post('/api/composition/presets/evidence-report/install', json={}).json()['root']
     review = client.post('/api/composition/presets/engineering-review/install', json={}).json()['root']
     base_url = f"/api/workflow-definitions/{base['id']}/{base['version']}"
     original = client.get(base_url).json()
     draft = deepcopy(original['definition'])
     draft.update(id='independent-flow-map', version='1.0.0')
-    first, gather = draft['nodes']
+    first, = draft['nodes']
+    draft['permissions']['read'].insert(0, 'workspace')
+    draft['limits']['instances'] = 16
+    gather: dict = {'id': 'gather', 'join': 'all'}
+    draft['nodes'].append(gather)
+    draft['outputs']['result']['node'] = 'gather'
     first['depends_on'] = ['review']
     draft['nodes'].insert(0, child('review', review))
     second = {**deepcopy(first), 'id': 'check', 'depends_on': [first['id']]}
@@ -261,7 +266,7 @@ def test_save_edited_graph_as_an_independent_workflow(library_console):
     graph = preview.json()
     assert graph['root']['digest'] == published.json()['digest']
     assert {node['path']: node['depends_on'] for node in graph['instances'] if node['parent'] == 'root'} == {
-        'root/review': [], 'root/map': ['root/review'], 'root/check': ['root/map'], 'root/gather': ['root/check']}
+        'root/review': [], 'root/author': ['root/review'], 'root/check': ['root/author'], 'root/gather': ['root/check']}
     assert next(node['ref'] for node in graph['instances'] if node['path'] == 'root/review') == review
     saved = client.post('/api/composition/manifests', json={**preview_payload, 'preview_sha256': graph['preview_sha256']})
     assert saved.status_code == 200, saved.text

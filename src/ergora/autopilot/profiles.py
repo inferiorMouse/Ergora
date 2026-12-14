@@ -50,7 +50,6 @@ DEFAULT_INACTIVITY_TIMEOUT_SECONDS = 1200
 OPTIMIZATION_LEAF_TIMEOUT_SECONDS = 7_200
 _OPTIMIZATION_READER_TIMEOUT_SECONDS = 4_200
 REVIEW_DEFAULT_WALL_SECONDS = 3600
-SPECIALIST_DEFAULT_WALL_SECONDS = 3600
 DEFAULT_MAX_CONCURRENCY = 2
 MIN_MAX_CONCURRENCY = 1
 MAX_MAX_CONCURRENCY = 8
@@ -114,7 +113,6 @@ _TOP_LEVEL_KEYS = frozenset({
     "project",
     "workflow",
     "workflow_version",
-    "specialist_groups",
     "leaf_skills",
     "goal",
     "mode",
@@ -302,9 +300,6 @@ def _preset_budget_kind(item: dict[str, Any]) -> str:
         return "optimization-loop"
     if item.get("runtime") == "workspace-loop":
         return "workspace-loop"
-    coverage = item.get("coverage")
-    if isinstance(coverage, dict) and coverage.get("kind") == "specialist-fanout":
-        return "specialist-fanout"
     return "default"
 
 
@@ -323,15 +318,10 @@ def _workflow_defaults(kind: str) -> dict[str, int | None]:
     if kind == "optimization-loop":
         return {"wall_seconds": 28_800, "max_rounds": 12,
                 "leaf_timeout_seconds": OPTIMIZATION_LEAF_TIMEOUT_SECONDS, "inactivity_timeout_seconds": 1_800}
-    if kind == "historical-optimization-loop":
-        return {"leaf_timeout_seconds": 4_200, "inactivity_timeout_seconds": 1_200}
     if kind == "workspace-loop":
         return {"wall_seconds": 7_200, "max_rounds": 6,
                 "leaf_timeout_seconds": 2400,
                 "inactivity_timeout_seconds": DEFAULT_INACTIVITY_TIMEOUT_SECONDS}
-    if kind == "specialist-fanout":
-        return {"wall_seconds": SPECIALIST_DEFAULT_WALL_SECONDS, "max_rounds": DEFAULT_MAX_ROUNDS,
-                "leaf_timeout_seconds": None, "inactivity_timeout_seconds": DEFAULT_INACTIVITY_TIMEOUT_SECONDS}
     return {"wall_seconds": DEFAULT_WALL_SECONDS, "max_rounds": DEFAULT_MAX_ROUNDS,
             "leaf_timeout_seconds": None, "inactivity_timeout_seconds": DEFAULT_INACTIVITY_TIMEOUT_SECONDS}
 
@@ -572,23 +562,11 @@ def _resolve_leaf_timeouts(config: dict, path: str, template_kinds: dict[str, st
     return {**defaults, **explicit}
 
 
-# Immutable shipped workflow roots that granted extended defaults prior to timeout-policies.json.
-_HISTORICAL_TIMEOUT_ROOT_KINDS: dict[tuple[str, str, str], str] = {
-    (
-        "ergora-training-optimization-loop",
-        "1.0.0",
-        "8292ef1db7bb4a3272276b7950a92a6fcbde851a759d4bf61e32bb845300d23a",
-    ): "historical-optimization-loop",
-}
-
-
 def resolve_timeouts(
     config: dict,
     leaves: list[dict],
     instances: list[dict],
     presets: dict,
-    *,
-    include_historical: bool = False,
 ) -> dict:
     root_kinds: list[tuple[dict[str, Any], str]] = [
         (item["root"], kind)
@@ -601,10 +579,6 @@ def resolve_timeouts(
             continue
         ref = item["ref"]
         matched_kind = next((kind for root_ref, kind in root_kinds if ref == root_ref), None)
-        if matched_kind is None and include_historical and isinstance(ref, dict) and ref.get("kind") == "workflow":
-            matched_kind = _HISTORICAL_TIMEOUT_ROOT_KINDS.get(
-                (str(ref.get("id") or ""), str(ref.get("version") or ""), str(ref.get("digest") or ""))
-            )
         if matched_kind is not None:
             template_kinds[item["path"]] = matched_kind
     policies = {}
@@ -785,25 +759,6 @@ def _normalize_checkpoints(
     effective_auto_accept = result[FINAL_ACCEPT_GATE]["mode"] == "auto"
     return result, effective_auto_accept
 
-
-def _normalize_specialist_groups(raw: Any) -> list[str] | None:
-    if raw is None:
-        return None
-    if not isinstance(raw, list) or not raw:
-        raise ValueError("specialist_groups must be a non-empty list of domain group IDs")
-    if len(raw) > MAX_CONTEXT_FILES:
-        raise ValueError(f"specialist_groups cannot exceed {MAX_CONTEXT_FILES} entries")
-    seen: set[str] = set()
-    groups: list[str] = []
-    for entry in raw:
-        group_id = _optional_str(entry, "specialist_groups[]", max_len=64)
-        if group_id is None or _NAME_RE.fullmatch(group_id) is None:
-            raise ValueError(f"Invalid specialist_groups entry: {entry!r}")
-        if group_id in seen:
-            raise ValueError(f"Duplicate specialist_groups entry: {group_id}")
-        seen.add(group_id)
-        groups.append(group_id)
-    return groups
 
 
 def _normalize_source_excerpt(entry: Any) -> dict[str, Any]:
@@ -1048,7 +1003,7 @@ def _normalize_acceptance_command(raw: Any) -> dict[str, Any]:
 
 
 def _apply_optional_config_fields(
-    raw: dict[str, Any], result: dict[str, Any], specialist_groups: list[str] | None,
+    raw: dict[str, Any], result: dict[str, Any],
 ) -> None:
     workspace_dir = _optional_str(raw.get("workspace_dir"), "workspace_dir", max_len=4096)
     if workspace_dir is not None:
@@ -1066,8 +1021,6 @@ def _apply_optional_config_fields(
         result["loop"] = _normalize_loop(raw["loop"], result["budget"]["max_rounds"])
     if "leaf_skills" in raw:
         result["leaf_skills"] = normalize_leaf_skills(raw["leaf_skills"])
-    if specialist_groups is not None:
-        result["specialist_groups"] = specialist_groups
 
 
 def normalize_config(raw: dict[str, Any], *, require_goal: bool = False) -> dict[str, Any]:
@@ -1078,7 +1031,6 @@ def normalize_config(raw: dict[str, Any], *, require_goal: bool = False) -> dict
     _validate_finite_json_tree(raw, "config")
     _check_allowed_keys(raw, _TOP_LEVEL_KEYS, "Autopilot config")
     validated_name, project, workflow, mode, default_gate = _validate_config_header(raw)
-    specialist_groups = _normalize_specialist_groups(raw.get("specialist_groups"))
     auto_accept_explicit = "auto_accept" in raw
     auto_accept = _require_bool(raw.get("auto_accept", False), "auto_accept")
     checkpoints, effective_auto_accept = _normalize_checkpoints(
@@ -1114,7 +1066,7 @@ def normalize_config(raw: dict[str, Any], *, require_goal: bool = False) -> dict
     }
     if result["routing"].get("swap_review_models") and workflow != "engineering-review":
         raise ValueError("routing.swap_review_models requires the engineering-review preset")
-    _apply_optional_config_fields(raw, result, specialist_groups)
+    _apply_optional_config_fields(raw, result)
     return result
 
 
@@ -1299,8 +1251,6 @@ def export_profile_yaml(profile: dict[str, Any]) -> str:
     }
     if normalized["workflow_version"]:
         clean["workflow_version"] = normalized["workflow_version"]
-    if normalized.get("specialist_groups"):
-        clean["specialist_groups"] = list(normalized["specialist_groups"])
     if normalized.get("leaf_skills"):
         clean["leaf_skills"] = normalized["leaf_skills"]
     for key in ("name", "description", "goal", "workspace_dir", "acceptance_command", "distill_lessons"):

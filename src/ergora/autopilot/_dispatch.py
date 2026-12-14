@@ -2588,36 +2588,25 @@ def _verify_extended_default_grant(
     manifest: dict[str, Any] | None,
     timeout_record: dict[str, Any] | None,
 ) -> None:
-    value, source = entry["value"], entry["source"]
+    source = entry["source"]
     if "leaf_timeout_seconds" in profiles.explicit_leaf_timeouts(run["config"], path):
         raise ValueError(f"Autopilot leaf {path} frozen leaf_timeout_seconds differs from declared timeout override")
     ancestor = _workflow_default_ancestor(path, source)
     if ancestor is None:
         raise ValueError(f"Autopilot leaf {path} frozen leaf_timeout_seconds has invalid workflow_defaults source")
     composition = manifest.get("composition") if isinstance(manifest, dict) else None
-    if timeout_record is not None:
-        manifest_meta = manifest.get("manifest") if isinstance(manifest, dict) else None
-        if isinstance(manifest_meta, dict) and timeout_record.get("root") != manifest_meta.get("root"):
-            raise ValueError(f"Autopilot leaf {path} timeout policy root differs from frozen manifest")
-        if isinstance(composition, dict) and not any(
-            item.get("kind") == "workflow" and item.get("path") == ancestor
-            for item in composition.get("instances", ())
-        ):
-            raise ValueError(f"Autopilot leaf {path} workflow_defaults ancestor is absent from frozen manifest")
-        recorded_entry = (timeout_record["resolved_timeouts"].get(path) or {}).get("leaf_timeout_seconds")
-        if canonical_json_bytes(recorded_entry) != canonical_json_bytes(entry):
-            raise ValueError(f"Autopilot leaf {path} extended timeout grant differs from frozen admission policy")
-        return
-    if not isinstance(composition, dict):
-        raise ValueError(f"Autopilot leaf {path} historical extended timeout grant requires frozen manifest")
-    expected = profiles.resolve_timeouts(
-        run["config"],
-        [{"path": path}],
-        composition["instances"],
-        {},
-        include_historical=True,
-    )[path]["leaf_timeout_seconds"]
-    if expected.get("value") != value or expected.get("source") != source:
+    if timeout_record is None:
+        raise ValueError(f"Autopilot leaf {path} extended timeout grant requires a frozen timeout policy")
+    manifest_meta = manifest.get("manifest") if isinstance(manifest, dict) else None
+    if isinstance(manifest_meta, dict) and timeout_record.get("root") != manifest_meta.get("root"):
+        raise ValueError(f"Autopilot leaf {path} timeout policy root differs from frozen manifest")
+    if isinstance(composition, dict) and not any(
+        item.get("kind") == "workflow" and item.get("path") == ancestor
+        for item in composition.get("instances", ())
+    ):
+        raise ValueError(f"Autopilot leaf {path} workflow_defaults ancestor is absent from frozen manifest")
+    recorded_entry = (timeout_record["resolved_timeouts"].get(path) or {}).get("leaf_timeout_seconds")
+    if canonical_json_bytes(recorded_entry) != canonical_json_bytes(entry):
         raise ValueError(f"Autopilot leaf {path} extended timeout grant differs from frozen admission policy")
 
 

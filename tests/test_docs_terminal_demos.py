@@ -138,8 +138,8 @@ def test_committed_terminal_demo_svgs_are_safe_non_overlapping_and_accurate():
         assert badge_x - title_right >= 20.0, f"Header title/badge overlap in {name}: {title_right:.1f} vs {badge_x:.1f}"
 
     quickstart_svg = (DEMOS_DIR / "quickstart-flow.svg").read_text(encoding="utf-8")
-    assert "workflow install-preset training-flow-map" in quickstart_svg
-    assert "workflow preview ergora-training-flow-map" in quickstart_svg
+    assert "workflow install-preset evidence-report" in quickstart_svg
+    assert "workflow preview ergora-evidence-report" in quickstart_svg
     assert "workflow verify-manifest" in quickstart_svg
 
     gates_svg = (DEMOS_DIR / "gates-and-contracts.svg").read_text(encoding="utf-8")

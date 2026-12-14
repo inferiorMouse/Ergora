@@ -60,7 +60,7 @@ Joint revision is not a cross-library atomic transaction. Interruption or parent
 
 ### Publish resource revisions through the complete dependency chain
 
-The specialist proposal's measurement review chain is Agent `ergora-measurement-reviewer` → `ergora-specialist-measurement-review` → root `ergora-training-specialist-proposal`. At each level, update the parent with the exact version and digest from the publication receipt.
+When revising `ergora-measurement-reviewer`, update the pinned agent reference in both optimization workflows. Use the version and digest from the publication receipt.
 
 1. Save a complete manifest and required leaf inputs from the old root, retaining the original version as a comparison. Preserve existing `resources` when adding materials at each level; Skills must include their entry point, all referenced files and necessary empty directories. Ordinary undeclared attachments may also remain in the package.
 2. Starting with the Agent, raise each changed package's version and follow resource preview, explicit acceptance, checking and publication above. In the parent, set `nodes[].ref` to the newly published child's complete `kind/id/version/digest`, then publish the parent, root last. Checks refuse unpublished new dependencies or mismatched digests; do not invent predicted digests or edit old indexes.
