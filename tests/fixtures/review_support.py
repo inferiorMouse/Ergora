@@ -242,3 +242,23 @@ def configure_review(service):
 
     service.on_read = read
     return service
+
+
+def install_review_fork(state, stage, *, name="fork-review", rename=False, structured=True, single=False):
+    workflows.install_preset(state, "engineering-review")
+    source = DATA_ROOT / "presets/workflows/ergora-orthogonal-review"
+    shutil.copytree(source, stage)
+    path = stage / "workflow.json"
+    doc = json.loads(path.read_bytes())
+    doc.update(id=name, version="2.0.0")
+    if structured:
+        doc["response_contract"] = "engineering-review-v1"
+    if rename:
+        doc["nodes"][1]["id"] = "spec"
+        doc["nodes"][-1]["depends_on"][1] = "spec"
+    if single:
+        for node in doc["nodes"][:-1]:
+            node["ref"] = doc["nodes"][0]["ref"]
+    path.write_text(json.dumps(doc))
+    workflows.import_bundle(state, stage)
+    return name

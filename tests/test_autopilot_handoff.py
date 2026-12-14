@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from fixtures.autopilot_support import install_reader, install_training_dag
+from fixtures.autopilot_support import _resign_run_state, install_reader, install_training_dag
 
 import ergora.definitions.workflows as workflow_definitions
 from ergora.agents import invocation
@@ -181,16 +181,6 @@ def _run_accepted_proposal(
     )
     assert done["status"] == "completed"
     return done
-
-
-def _resign_run_state(state: State, run_id: str, mutator: Any) -> dict[str, Any]:
-    state_path = state.root / "autopilot" / "runs" / run_id / "state.json"
-    doc = json.loads(state_path.read_text(encoding="utf-8"))
-    mutator(doc)
-    body = {k: v for k, v in doc.items() if k != "state_sha256"}
-    persisted = {**body, "state_sha256": canonical_sha256(body)}
-    state_path.write_text(json.dumps(persisted, sort_keys=True) + "\n", encoding="utf-8")
-    return persisted
 
 
 def _resign_handoff(path: Path, base_doc: dict[str, Any], mutator: Any) -> None:
@@ -3585,7 +3575,7 @@ def test_large_operator_evidence_admission_and_sealed_parts(tmp_path, monkeypatc
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
 def test_engineering_review_ledger_reopens_native_dissent_across_candidates(tmp_path, monkeypatch):
-    from fixtures.review_support import make_packet_source, packet_commit, packet_git
+    from fixtures.review_support import install_review_fork, make_packet_source, packet_commit, packet_git
 
     from ergora.development.review import packets
 
@@ -3607,14 +3597,24 @@ def test_engineering_review_ledger_reopens_native_dissent_across_candidates(tmp_
             options["head"] = packet_commit(repo, f"Change candidate {index}")
         packets.prepare(repo, destination=directory, **options)
         clean = {"findings": [], "evidence": [], "limitations": []}
-        response = {**clean, "findings": [row]} if prior is None else {
-            **clean, "dispositions": [{"finding_id": key, "state": state_name, "evidence_refs": ["src/train.py:1"]}]}
-        result = {"decision": "approve" if state_name == "verified" else "request-changes",
-                  "summary": "Reviewed candidate", "artifacts": {"response": json.dumps(response)}}
-        ok = {"decision": "approve", "summary": "Checked", "artifacts": {"response": json.dumps(clean)}}
         _write_stub_cli(tmp_path / "stub-bin", "claude", f"""import sys, json
 prompt = sys.stdin.read()
-result = {result!r} if 'Target Leaf: root/correctness ' in prompt else {ok!r}
+owner = 'Target Leaf: root/correctness ' in prompt
+response = {clean!r}
+if {prior is not None}:
+    brief, _ = json.JSONDecoder().raw_decode(prompt.split('"re_review":', 1)[1].lstrip())
+    assert 'src/train.py' in brief['remediation_paths']
+    if owner:
+        finding, = brief['prior_findings']
+        assert finding['trigger'] == 'Empty batch underflows'
+        response['dispositions'] = [dict(finding_id=finding['finding_id'], state={state_name!r}, evidence_refs=['src/train.py:1'])]
+    else:
+        assert brief['prior_findings'] == [] and not brief['original_evidence']
+        assert 'Empty batch underflows' not in prompt
+elif owner:
+    response['findings'] = [{row!r}]
+decision = 'request-changes' if owner and {state_name!r} != 'verified' else 'approve'
+result = dict(decision=decision, summary="Reviewed candidate", artifacts=dict(response=json.dumps(response)))
 print(json.dumps({{"type": "result", "structured_output": result, "is_error": False}}))
 """)
         return engine.start_run(state, raw_config=config,
@@ -3625,10 +3625,22 @@ print(json.dumps({{"type": "result", "structured_output": result, "is_error": Fa
     original = first["acceptance_report"]["review_ledger"]
     key, = original["states"]
     assert original["states"][key] == "open"
-    second = start(2, first["run_id"], "disputed")
+    # Even a unanimous report must settle every unverified historical blocker.
+    unanimous = {"all_reviews_approved": True, "review_ledger": original}
+    assert not _checkpoints._can_auto_accept(first, first["leaves"], unanimous, None)
+    config["workflow"] = install_review_fork(state, tmp_path / "renamed", name="renamed-review", rename=True)
+    with pytest.raises(ValueError, match="orphan.*root/correctness"):
+        start(2, first["run_id"], "verified")
+    config["workflow"] = install_review_fork(state, tmp_path / "fork")
+    requirements = options["requirements"].read_bytes()
+    options["requirements"].write_text("Change the acceptance criteria")
+    with pytest.raises(ValueError, match="unchanged baseline and requirements"):
+        start(3, first["run_id"], "verified")
+    options["requirements"].write_bytes(requirements)
+    second = start(4, first["run_id"], "disputed")
     assert second["status"] == "awaiting_acceptance"
     assert second["acceptance_report"]["review_ledger"]["states"] == {key: "disputed"}
-    third = start(3, second["run_id"], "verified")
+    third = start(5, second["run_id"], "verified")
     assert third["status"] == "completed", third.get("stop_reason")
     history = third["acceptance_report"]["review_ledger"]
     assert history["states"] == {key: "verified"} and len(history["rounds"]) == 3

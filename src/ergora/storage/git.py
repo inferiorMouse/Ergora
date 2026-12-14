@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from pathlib import Path
+from typing import BinaryIO, NamedTuple
 
 _SANITIZED_GIT_ENV_KEYS = (
     "PATH", "LANG", "LC_ALL", "TZ", "TMPDIR", "TEMP", "TMP",
@@ -23,32 +24,15 @@ _MAX_LOCAL_CONFIG_STDERR_BYTES = 16 * 1024
 _COMMIT_OID_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 _REF_FORBIDDEN_CHARS = frozenset(" ~^:?*[\\")
 _DEFAULT_TRUSTED_POSIX_PATHS = (
-    "/usr/bin",
-    "/bin",
-    "/usr/local/bin",
-    "/opt/homebrew/bin",
-    "/opt/local/bin",
-    "/run/current-system/sw/bin",
+    "/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin", "/opt/local/bin", "/run/current-system/sw/bin",
 )
 _HELPER_FALSE_KEYS = frozenset({
-    "core.fsmonitor",
-    "core.untrackedcache",
-    "diff.cachetextconv",
-    "status.submodulesummary",
-    "submodule.recurse",
+    "core.fsmonitor", "core.untrackedcache", "diff.cachetextconv", "status.submodulesummary", "submodule.recurse",
 })
-_HELPER_CORE_OVERRIDES: dict[str, str] = {
-    "hookspath": os.devnull,
-    "attributesfile": os.devnull,
-    "excludesfile": os.devnull,
-    "pager": "cat",
-    "editor": "false",
-    "sshcommand": "false",
-    "askpass": "false",
-    "gitproxy": "",
-    "alternaterefscommand": "",
-    "protectntfs": "true",
-    "protecthfs": "true",
+_HELPER_CORE_OVERRIDES = {
+    "hookspath": os.devnull, "attributesfile": os.devnull, "excludesfile": os.devnull, "pager": "cat",
+    "editor": "false", "sshcommand": "false", "askpass": "false", "gitproxy": "", "alternaterefscommand": "",
+    "protectntfs": "true", "protecthfs": "true",
 }
 _PER_WORKTREE_REF_PREFIXES = ("refs/bisect/", "refs/worktree/", "refs/rewritten/")
 
@@ -105,18 +89,10 @@ def _normalize_excluded_roots(excluded_roots: tuple[Path, ...]) -> tuple[Path, .
 
 
 def _path_overlaps_excluded(candidate: Path, excluded_roots: tuple[Path, ...]) -> bool:
-    if not excluded_roots:
-        return False
-    forms = [candidate.absolute()]
+    forms = {candidate.absolute()}
     with suppress(OSError):
-        resolved = candidate.resolve()
-        if resolved not in forms:
-            forms.append(resolved)
-    for form in forms:
-        for ex in excluded_roots:
-            if form.is_relative_to(ex) or ex.is_relative_to(form):
-                return True
-    return False
+        forms.add(candidate.resolve())
+    return any(form.is_relative_to(ex) or ex.is_relative_to(form) for form in forms for ex in excluded_roots)
 
 
 def _dir_is_safe_executable_parent(directory: str, excluded_roots: tuple[Path, ...]) -> bool:
@@ -144,15 +120,9 @@ def _discover_trusted_git(
     """Resolve git from independently trusted system directories before considering sanitized PATH."""
     excluded = _normalize_excluded_roots(excluded_roots)
     trusted_dirs = [d for d in _trusted_system_git_dirs() if _dir_is_safe_executable_parent(d, excluded)]
-    search_groups: list[list[str]] = [trusted_dirs]
-    if fallback_path:
-        extra_dirs = [
-            entry
-            for entry in fallback_path.split(os.pathsep)
-            if entry not in trusted_dirs and _dir_is_safe_executable_parent(entry, excluded)
-        ]
-        if extra_dirs:
-            search_groups.append(extra_dirs)
+    extra_dirs = [entry for entry in (fallback_path or "").split(os.pathsep)
+                  if entry not in trusted_dirs and _dir_is_safe_executable_parent(entry, excluded)]
+    search_groups = (trusted_dirs, extra_dirs)
     for group in search_groups:
         if not group:
             continue
@@ -236,28 +206,14 @@ def _resolve_git_executable(
     return resolved
 
 
-def _drain_bounded_pipe(pipe: object, limit: int, out_buf: list[bytes], overflow: list[bool]) -> None:
-    read_fn = getattr(pipe, "read", None)
-    if read_fn is None:
-        return
-    total = 0
-    try:
-        while True:
-            chunk = read_fn(8192)
-            if not chunk:
-                break
-            if total + len(chunk) > limit:
+def _drain_bounded_pipe(pipe: BinaryIO, limit: int, out_buf: list[bytes], overflow: list[bool]) -> None:
+    with pipe, suppress(OSError):
+        while chunk := pipe.read(8192):
+            limit -= len(chunk)
+            if limit < 0:
                 overflow[0] = True
                 break
             out_buf.append(chunk)
-            total += len(chunk)
-    except OSError:
-        pass
-    finally:
-        close_fn = getattr(pipe, "close", None)
-        if close_fn is not None:
-            with suppress(OSError):
-                close_fn()
 
 
 def _neutralize_value_for_key(key: str) -> str | None:
@@ -311,19 +267,9 @@ def _local_helper_overrides(
     repo_path = Path(repository)
     if not repo_path.exists():
         return []
-    probe_cmd = [
-        git, "--no-pager", "--no-replace-objects",
-        "-C", str(repo_path),
-        "config", "--includes", "--list", "--null",
-    ]
+    probe_cmd = [git, "--no-pager", "--no-replace-objects", "-C", str(repo_path), "config", "--includes", "--list", "--null"]
     try:
-        proc = subprocess.Popen(
-            probe_cmd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
+        proc = subprocess.Popen(probe_cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except OSError as exc:
         raise ValueError(f"Failed to start safe git configuration probe: {exc}") from exc
     out_chunks: list[bytes] = []
@@ -550,24 +496,14 @@ def _verify_git_metadata_no_links(real_git_dir: Path, common_git_dir: Path) -> N
     for req_dir in (common_git_dir / "refs", common_git_dir / "logs", real_git_dir / "logs"):
         if os.path.lexists(req_dir) and (_is_link(req_dir) or not req_dir.is_dir()):
             raise ValueError(f"Refusing link or non-directory Git metadata directory: {req_dir.name}")
-    for candidate in (
-        real_git_dir / "HEAD",
-        real_git_dir / "ORIG_HEAD",
-        common_git_dir / "ORIG_HEAD",
-        real_git_dir / "refs",
-        real_git_dir / "logs" / "HEAD",
-        common_git_dir / "logs" / "HEAD",
-        real_git_dir / "logs" / "ORIG_HEAD",
-        common_git_dir / "logs" / "ORIG_HEAD",
-        real_git_dir / "index",
-        real_git_dir / "packed-refs",
-        common_git_dir / "packed-refs",
-        real_git_dir / "config.worktree",
-        common_git_dir / "config",
-        common_git_dir / "objects",
+    for root, names in (
+        (real_git_dir, ("HEAD", "ORIG_HEAD", "refs", "logs/HEAD", "logs/ORIG_HEAD", "index", "packed-refs", "config.worktree")),
+        (common_git_dir, ("ORIG_HEAD", "logs/HEAD", "logs/ORIG_HEAD", "packed-refs", "config", "objects")),
     ):
-        if os.path.lexists(candidate) and _is_link(candidate):
-            raise ValueError(f"Refusing link inside Git metadata: {candidate.name}")
+        for name in names:
+            candidate = root / name
+            if os.path.lexists(candidate) and _is_link(candidate):
+                raise ValueError(f"Refusing link inside Git metadata: {candidate.name}")
     _verify_loose_oid_file(real_git_dir / "ORIG_HEAD", "ORIG_HEAD")
     if common_git_dir != real_git_dir:
         _verify_loose_oid_file(common_git_dir / "ORIG_HEAD", "common ORIG_HEAD")
@@ -731,37 +667,25 @@ def isolated_git_context(
             cfg_text = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n"
         (hgit / "config").write_text(cfg_text, encoding="utf-8")
         (hgit / "HEAD").write_text(head_content + "\n", encoding="utf-8")
-        iso_env = {
-            **env,
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_CONFIG_SYSTEM": os.devnull,
-            "GIT_TERMINAL_PROMPT": "0",
-            "GIT_NO_LAZY_FETCH": "1",
-            "GIT_OPTIONAL_LOCKS": "0",
-            "GIT_ALLOW_PROTOCOL": "",
-            "GIT_DIR": str(hgit),
-            "GIT_OBJECT_DIRECTORY": str(common_git_dir / "objects"),
-            "GIT_INDEX_FILE": str(real_git_dir / "index"),
-            "GIT_WORK_TREE": str(worktree_root),
-        }
-        base_cmd = [
-            resolved_git, "--no-pager", "--no-replace-objects", "--literal-pathspecs",
-            "-c", "core.fsmonitor=false",
-            "-c", f"core.hooksPath={os.devnull}",
-            "-c", "core.pager=cat",
-            "-c", "core.editor=false",
-            "-c", f"core.attributesFile={os.devnull}",
-            "-c", f"core.excludesFile={os.devnull}",
-            "-c", "protocol.allow=never",
-            "-c", "core.autocrlf=false",
-            "-c", "core.protectNTFS=true",
-            "-c", "core.protectHFS=true",
-            "-c", "diff.cachetextconv=false",
-            "-c", "status.submoduleSummary=false",
-            "-c", "submodule.recurse=false",
-        ]
-        yield resolved_git, iso_env, base_cmd, worktree_root
+        env.update(GIT_DIR=str(hgit), GIT_OBJECT_DIRECTORY=str(common_git_dir / "objects"),
+                   GIT_INDEX_FILE=str(real_git_dir / "index"), GIT_WORK_TREE=str(worktree_root))
+        yield resolved_git, env, _git_command(resolved_git, env), worktree_root
+
+
+def _git_command(git: str, env: dict[str, str], *, allow_file_transport: bool = False) -> list[str]:
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull,
+               GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0", LC_ALL="C",
+               GIT_ALLOW_PROTOCOL="file" if allow_file_transport else "")
+    settings = (
+        "core.fsmonitor=false", f"core.hooksPath={os.devnull}", "core.pager=cat", "core.editor=false",
+        "core.sshCommand=false", "core.askPass=false", "core.gitProxy=", "core.alternateRefsCommand=",
+        f"core.attributesFile={os.devnull}", f"core.excludesFile={os.devnull}", "protocol.allow=never",
+        "core.autocrlf=false", "core.protectNTFS=true", "core.protectHFS=true", "diff.external=",
+        "diff.cachetextconv=false", "credential.helper=", "filter.lfs.clean=", "filter.lfs.smudge=",
+        "filter.lfs.process=", "status.submoduleSummary=false", "submodule.recurse=false",
+    )
+    return [git, "--no-pager", "--no-replace-objects", "--literal-pathspecs",
+            *(arg for setting in settings for arg in ("-c", setting))]
 
 
 def offline_git_command(
@@ -783,40 +707,7 @@ def offline_git_command(
     excluded = tuple(excluded_list)
     env = _sanitized_git_env(sanitized_env=sanitized_env, excluded_roots=excluded)
     resolved_git = _resolve_git_executable(git, env, excluded_roots=excluded)
-    env.update(
-        GIT_CONFIG_NOSYSTEM="1",
-        GIT_CONFIG_GLOBAL=os.devnull,
-        GIT_CONFIG_SYSTEM=os.devnull,
-        GIT_TERMINAL_PROMPT="0",
-        GIT_NO_LAZY_FETCH="1",
-        GIT_OPTIONAL_LOCKS="0",
-        GIT_ALLOW_PROTOCOL="file" if allow_file_transport else "",
-    )
-    command = [
-        resolved_git, "--no-pager", "--no-replace-objects", "--literal-pathspecs",
-        "-c", "core.fsmonitor=false",
-        "-c", f"core.hooksPath={os.devnull}",
-        "-c", "core.pager=cat",
-        "-c", "core.editor=false",
-        "-c", "core.sshCommand=false",
-        "-c", "core.askPass=false",
-        "-c", "core.gitProxy=",
-        "-c", "core.alternateRefsCommand=",
-        "-c", f"core.attributesFile={os.devnull}",
-        "-c", f"core.excludesFile={os.devnull}",
-        "-c", "protocol.allow=never",
-        "-c", "core.autocrlf=false",
-        "-c", "core.protectNTFS=true",
-        "-c", "core.protectHFS=true",
-        "-c", "diff.external=",
-        "-c", "diff.cachetextconv=false",
-        "-c", "credential.helper=",
-        "-c", "filter.lfs.clean=",
-        "-c", "filter.lfs.smudge=",
-        "-c", "filter.lfs.process=",
-        "-c", "status.submoduleSummary=false",
-        "-c", "submodule.recurse=false",
-    ]
+    command = _git_command(resolved_git, env, allow_file_transport=allow_file_transport)
     if arguments[:1] != ("--version",):
         _apply_git_config_env(
             env,
@@ -828,6 +719,79 @@ def offline_git_command(
         command.extend(("-c", "protocol.file.allow=always"))
     command.extend(("-C", str(repository), *arguments))
     return command, env
+
+
+def classify_change_path(path: str) -> str:
+    parts = path.lower().split("/")
+    name = parts[-1]
+    if ("generated" in parts or ".generated." in name or name.endswith((".lock", ".min.js", ".min.css", "_pb2.py"))
+            or name in {"package-lock.json", "pnpm-lock.yaml", "go.sum", "npm-shrinkwrap.json", "code_map.md"}):
+        return "generated_or_lock"
+    if ({"tests", "test", "__tests__"}.intersection(parts) or name == "conftest.py" or name.startswith("test_")
+            or name.rsplit(".", 1)[0].endswith("_test") or ".test." in name or ".spec." in name):
+        return "test"
+    if ({"docs", ".github"}.intersection(parts) or name.startswith(("readme", "license", "dockerfile"))
+            or name.endswith((".md", ".rst", ".txt", ".json", ".yaml", ".yml", ".ini", ".toml", ".cfg", ".xml"))
+            or name in {"makefile", ".gitignore", ".gitattributes", "go.mod"}):
+        return "docs_config"
+    return "prod_code"
+
+
+class GitChange(NamedTuple):
+    before: str
+    after: str
+    old: str
+    new: str
+    status: str
+    first: bytes
+    last: bytes
+    added: int | None
+    deleted: int | None
+
+    @property
+    def category(self) -> str:
+        if self.status == "R" and self.old == self.new and self.before == self.after and self.added == self.deleted == 0:
+            return "rename_only"
+        return "binary" if self.added is None else classify_change_path(self.last.decode(errors="surrogateescape"))
+
+
+def parse_diff(raw: bytes) -> tuple[list[GitChange], bytes, bytes]:
+    """Split a single --raw --numstat -z --patch queue, checking both names for every rename."""
+    if not raw:
+        return [], b"", b""
+    records, separator, patch = raw.partition(b"\0\0")
+    fields = iter(records.split(b"\0"))
+    metadata, changes = [], []
+    try:
+        field = next(fields)
+        while field.startswith(b":"):
+            before, after, old, new, status = field[1:].decode("ascii").split()
+            first = next(fields)
+            last = next(fields) if status.startswith("R") else first
+            metadata.append((before, after, old, new, status[0], first, last))
+            field = next(fields)
+        for i, (before, after, old, new, status, first, last) in enumerate(metadata):
+            added, deleted, name = (next(fields) if i else field).split(b"\t", 2)
+            paths = (name, name) if name else (next(fields), next(fields))
+            if paths != (first, last) or not all(paths):
+                raise ValueError("Git raw and numstat paths disagree")
+            a, d = (None, None) if added == deleted == b"-" else (int(added), int(deleted))
+            changes.append(GitChange(before, after, old, new, status, first, last, a, d))
+    except StopIteration as error:
+        raise ValueError("Incomplete Git diff inventory") from error
+    if not separator or not changes or not patch or next(fields, None) is not None:
+        raise ValueError("Invalid Git diff framing")
+    return changes, records, patch
+
+
+def check_diff_stderr(detail: str, limitations: list[str]) -> None:
+    if detail and not re.fullmatch(
+        r"warning: (?:exhaustive |inexact )?rename detection was skipped due to too many files\.\n"
+        r"warning: you may want to set your diff\.renameLimit variable to at least [0-9]+ and retry the command\.\n?", detail,
+    ):
+        raise ValueError("Git material read failed: " + detail)
+    if detail:
+        limitations.append("rename_detection_truncated")
 
 
 def text_blob(content: bytes) -> dict:
@@ -868,7 +832,7 @@ class GitMaterials:
         self._checked = False
 
     def _run(self, arguments: tuple[str, ...], limit: int, input_data: bytes | None,
-             *, reject_stderr: bool = False) -> bytes:
+             *, reject_stderr: bool = False, diff_limitations: list[str] | None = None) -> bytes:
         command, env = offline_git_command(self.repository, *arguments, git=self.git)
         # File stdin avoids a batch read/write pipe deadlock. Two drainers work
         # on Windows pipes too; neither output nor diagnostic capture is unbounded.
@@ -900,6 +864,8 @@ class GitMaterials:
                         raw, detail = output.result(), errors.result()
                         if process.returncode or (reject_stderr and detail):
                             raise ValueError("Git material read failed: " + detail.decode("utf-8", errors="replace"))
+                        if diff_limitations is not None:
+                            check_diff_stderr(detail.decode("utf-8", "replace"), diff_limitations)
                         return raw
                     finally:
                         if process.poll() is None:
@@ -907,7 +873,7 @@ class GitMaterials:
                         process.wait()
 
     def read(self, *arguments: str, limit: int | None = None, input_data: bytes | None = None,
-             reject_stderr: bool = False) -> bytes:
+             reject_stderr: bool = False, diff_limitations: list[str] | None = None) -> bytes:
         if not self._checked:
             version = self._run(("--version",), 1500, None).decode("ascii").strip()
             match = re.fullmatch(r"git version (\d+)\.(\d+)[^\n]*", version)
@@ -915,7 +881,26 @@ class GitMaterials:
                 raise ValueError("Offline material reading requires Git 2.43 or later with GIT_NO_LAZY_FETCH support")
             self._checked = True
         return self._run(arguments, self.max_bytes if limit is None else limit, input_data,
-                         reject_stderr=reject_stderr)
+                         reject_stderr=reject_stderr, diff_limitations=diff_limitations)
+
+    def resolve_commit_range(self, base: str, head: str, comparison: str) -> tuple[str, str]:
+        object_format = self.read("rev-parse", "--show-object-format").decode("ascii").strip()
+        oid_length = {"sha1": 40, "sha256": 64}.get(object_format)
+        for commit in (base, head):
+            if oid_length is None or not re.fullmatch("[0-9a-f]{" + str(oid_length) + "}", commit):
+                raise ValueError("Review base and head must be full lowercase commit IDs, not refs or abbreviations")
+            if self.read("cat-file", "-t", commit).strip() != b"commit":
+                raise ValueError("Review requires actual local commit objects")
+        if comparison == "merge-base":
+            bases = self.read("merge-base", "--all", base, head).decode("ascii").splitlines()
+            if len(bases) != 1:
+                raise ValueError("Review requires one unique merge-base; select explicit base comparison if appropriate")
+            diff_base = bases[0]
+        elif comparison == "base":
+            diff_base = base
+        else:
+            raise ValueError("Review comparison must be merge-base or base")
+        return object_format, diff_base
 
     def repository_sources(self, commits: dict[str, str], paths: list[str], *,
                            authorize: Callable[[str], bool] | None = None,
@@ -967,9 +952,17 @@ class GitMaterials:
                 limit_bytes=self.max_bytes,
                 is_lower_bound=False,
             )
+        repository["blobs"] = {oid: text_blob(content) for oid, content in self.read_blobs(expected).items()}
+        repository["scope"] = paths
+        return repository
+
+    def read_blobs(self, expected: dict[str, int]) -> dict[str, bytes]:
+        if not expected:
+            return {}
+        requests = "".join(oid + "\n" for oid in expected).encode("ascii")
         raw = self.read("cat-file", "--batch", input_data=requests)
         offset, blobs = 0, {}
-        for oid in ordered:
+        for oid in expected:
             end = raw.index(b"\n", offset)
             if raw[offset:end] != f"{oid} blob {expected[oid]}".encode("ascii"):
                 raise ValueError("Git blob header changed")
@@ -977,10 +970,8 @@ class GitMaterials:
             content = raw[start:finish]
             if len(content) != expected[oid] or raw[finish:finish + 1] != b"\n":
                 raise ValueError("Incomplete Git blob response")
-            blobs[oid] = text_blob(content)
+            blobs[oid] = content
             offset = finish + 1
         if offset != len(raw):
             raise ValueError("Unexpected trailing Git blob response")
-        repository["blobs"] = blobs
-        repository["scope"] = paths
-        return repository
+        return blobs

@@ -148,22 +148,7 @@ def prepare(repository: Path, *, repository_id: str, base: str, head: str, requi
     if not 1 <= max_source_bytes <= MAX_PACKET_BYTES:
         raise ValueError("Review max_source_bytes must be between 1 and 10000000")
     reader = GitMaterials(repository.expanduser().absolute(), max_bytes=max_source_bytes)
-    object_format = reader.read("rev-parse", "--show-object-format").decode("ascii").strip()
-    oid_length = {"sha1": 40, "sha256": 64}.get(object_format)
-    for commit in (base, head):
-        if oid_length is None or not re.fullmatch("[0-9a-f]{" + str(oid_length) + "}", commit):
-            raise ValueError("Review base and head must be full lowercase commit IDs, not refs or abbreviations")
-        if reader.read("cat-file", "-t", commit).strip() != b"commit":
-            raise ValueError("Review requires actual local commit objects")
-    if comparison == "merge-base":
-        bases = reader.read("merge-base", "--all", base, head).decode("ascii").splitlines()
-        if len(bases) != 1:
-            raise ValueError("Review requires one unique merge-base; select explicit base comparison if appropriate")
-        diff_base = bases[0]
-    elif comparison == "base":
-        diff_base = base
-    else:
-        raise ValueError("Review comparison must be merge-base or base")
+    object_format, diff_base = reader.resolve_commit_range(base, head, comparison)
     try:
         changes = _changes(reader, diff_base, head)
     except ValueError as error:

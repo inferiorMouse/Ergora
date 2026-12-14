@@ -2,6 +2,12 @@
 
 English · [简体中文](../zh-CN/delivery/bundled-presets.md) · [Current plan](../PLAN.md)
 
+## Review and recovery
+
+Engineering review binds the response contract to an exact bundled definition or a custom workflow declaration. Follow-ups preserve the reviewer path for each unresolved blocker. Automatic acceptance and handoff verification check all prior blockers. Planning and budget accounting share a Git inventory and classify edits during renames by destination path.
+
+Linux source checks passed 2,499 cases across 31 suites with 12 skips. All 1,374 cases in the 17 review, workspace, preset and governance suites passed. Native process fixtures covered retry deadlines and metering after a stream interruption, a one-byte gap in workspace reads, audit corruption and handoff rejection after waiver removal. Initial checks exposed complexity violations, a catalog dependency in standalone compilation and missing receipts in test fixtures. After correction, preset sync, both code maps, Ruff and full Pyright passed with unchanged module ceilings. Skips require additional tool installations or native Windows. Live services and hosted CI remain unverified.
+
 ## Catalog integration
 
 All 1,248 cases in 14 Linux source suites passed. The seven presets retain the engineering review bundle and its optional security Skill. Architecture checks reject retired catalog keys, standalone presets and the removed render policy. Nine module ceilings decreased. Preset sync, both code maps, Ruff and changed-file Pyright passed.
@@ -28,7 +34,7 @@ All 680 cases in the final seven source suites passed across isolated groups and
 
 On a development or troubleshooting loop use `--leaf-skill root/develop=ergora-mr-compaction`. Add `--leaf-skill root/review=ergora-mr-compaction` for independent review. Freeze behavior and negative cases before deletion and rerun matched checks for each candidate. Line count alone cannot establish a defect.
 
-`sync_presets.py --check` checks all Skills, files and pins. Use `--check-changed-skills --base REF` to compare against a specific commit. Source validation passed preset sync, static checks, 70 preset tests and ten focused checks. The duplicate paragraph fixture initially exceeded the byte limit. Shortening the fixture isolated the intended failure. Model behavior remains unmeasured.
+`sync_presets.py --check` checks all Skills, files and pins. Use `--check --base REF` to compare against a specific commit. Source validation passed preset sync, static checks, 70 preset tests and ten focused checks. The duplicate paragraph fixture initially exceeded the byte limit. Shortening the fixture isolated the intended failure. Model behavior remains unmeasured.
 
 ## Engineering review
 

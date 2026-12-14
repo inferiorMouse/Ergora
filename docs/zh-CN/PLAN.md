@@ -6,6 +6,8 @@
 
 ## 当前交付
 
+[复核与恢复](delivery/bundled-presets.md#复核与恢复)已通过本地源码检查。跨轮阻断问题必须核验后才能自动验收。只读重试保留原始证据和用量记录。
+
 [预设目录集成](delivery/bundled-presets.md#预设目录集成)通过本地 14 组、共 1,248 项源码测试，覆盖技能上限、审查分片与工作区恢复。
 
 [七项预设](delivery/bundled-presets.md)将优化报告模板和流图分析改为按需挂载的技能。[迁移指南](delivery/retired-presets.md)

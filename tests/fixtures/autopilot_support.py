@@ -9,6 +9,7 @@ from typing import Any
 from fixtures import workflow_support
 
 from ergora.definitions import agents, workflows
+from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import State
 
 
@@ -120,7 +121,7 @@ def install_workspace_workflow(state: State, stage: Path) -> str:
     return document["id"]
 
 
-def workspace_reply(request, reply, *, read=True):
+def workspace_reply(request, reply, *, read=True, omit_last_byte=False):
     scope_path = Path(request.task_mcp["args"][-3]) if request.task_mcp else None
     cid = f"conv-{request.role}"
     init_ev: dict[str, Any] = {"event": "init", "conversation_id": cid, "init": {"cwd": str(request.cwd)}}
@@ -135,6 +136,11 @@ def workspace_reply(request, reply, *, read=True):
             *scope_doc.get("external_artifacts", ()),
             *(["repo/model.py"] if request.mode == "task-mcp" and "repo_view" in scope_doc else []),
         ]
+    reads = [{"path": uri} for uri in req_uris]
+    if omit_last_byte:
+        for args in reads:
+            if args["path"].startswith("workspace/ws-"):
+                args["max_bytes"] = scope_doc["external_artifacts"][args["path"]]["handle"]["size_bytes"] - 1
     program = (
         "import json, subprocess, sys; "
         "mcp_argv, req_uris, cid, init_ev, reply = "
@@ -150,7 +156,7 @@ def workspace_reply(request, reply, *, read=True):
         "]; "
         "[(p.stdin.write(json.dumps(c) + '\\n'), p.stdin.flush(), ('id' in c and p.stdout.readline())) for c in calls] if p else None; "
         "[("
-        "p.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': i + 3, 'method': 'tools/call', 'params': {'name': 'read', 'arguments': {'path': u}}}) + '\\n'), "
+        "p.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': i + 3, 'method': 'tools/call', 'params': {'name': 'read', 'arguments': u}}) + '\\n'), "
         "p.stdin.flush(), "
         "out := json.loads(p.stdout.readline())['result']['content'][0]['text'], "
         "print(json.dumps({'event': 'step_update', 'conversation_id': cid, 'step_update': {'conversation_id': cid, 'step_type': 'tool', 'state': 'DONE', 'tool_name': 'mcp_ergora_task_read', 'tool_info': {'name': 'mcp_ergora_task_read', 'output': out}}}), flush=True)"
@@ -160,7 +166,7 @@ def workspace_reply(request, reply, *, read=True):
     )
     return [
         sys.executable, "-c", program,
-        json.dumps(mcp_argv), json.dumps(req_uris), cid, json.dumps(init_ev), json.dumps(reply),
+        json.dumps(mcp_argv), json.dumps(reads), cid, json.dumps(init_ev), json.dumps(reply),
     ], "\n"
 
 
@@ -185,3 +191,20 @@ def record_native_failure(state: State, run: dict[str, Any], path: str, status: 
             "INSERT OR REPLACE INTO agent_runs VALUES (?, ?, ?)",
             (record["id"], record["project"], json.dumps(record)),
         )
+
+
+def _resign_run_state(state: State, run_id: str, mutator: Any) -> dict[str, Any]:
+    state_path = state.root / "autopilot" / "runs" / run_id / "state.json"
+    doc = json.loads(state_path.read_text(encoding="utf-8"))
+    mutator(doc)
+    body = {k: v for k, v in doc.items() if k != "state_sha256"}
+    persisted = {**body, "state_sha256": canonical_sha256(body)}
+    state_path.write_text(json.dumps(persisted, sort_keys=True) + "\n", encoding="utf-8")
+    return persisted
+
+
+def native_development_config(repo):
+    return {"project": "demo", "workflow": "dev-loop", "goal": "Review a committed change", "auto_accept": True,
+            "workspace_dir": str(repo), "budget": {"max_rounds": 1},
+            "routing": {"backend": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh",
+                        "allow_provider_switch": True, "backend_reason": "Local process fixture"}}

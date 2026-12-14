@@ -170,14 +170,11 @@ def _apply_observed_leaf_result(
         nstate["status"] = "cancelled" if outcome.status == "cancelled" else "failed"
         nstate["summary"] = outcome.summary
         nstate["timeout_reason"] = outcome.timeout_reason
-        if outcome.failure_kind is not None:
-            nstate["failure_kind"] = outcome.failure_kind
-        else:
-            nstate.pop("failure_kind", None)
-        if outcome.failure_diagnostic is not None:
-            nstate["failure_diagnostic"] = dict(outcome.failure_diagnostic)
-        else:
-            nstate.pop("failure_diagnostic", None)
+        for name, value in (("failure_kind", outcome.failure_kind), ("failure_diagnostic", outcome.failure_diagnostic)):
+            if value is None:
+                nstate.pop(name, None)
+            else:
+                nstate[name] = value
 
 
 def _verification_policy_for_entry(run: dict[str, Any], leaf: dict, entry: dict[str, Any]) -> RunVerificationPolicy:
@@ -422,7 +419,7 @@ def _recover_writer(ctx, run, entry, leaf, outcome):
             receipt, artifact = _load_or_match_capture(ctx, leaf, entry)
         else:
             grant = entry.get("timeout_grant") or {}
-            remaining = min(90.0, _dispatch._remaining_wall_seconds(run, ctx),
+            remaining = min(90.0, _dispatch.remaining_wall_seconds(run, ctx),
                             entry["window_deadline"] - measure_tick(ctx.clock),
                             grant.get("deadline_epoch", float("inf")) - current_epoch(ctx.clock))
             if remaining <= 0:
@@ -500,6 +497,7 @@ def _is_retryable_recovered_failure(run: dict[str, Any], leaf: dict[str, Any], o
         return outcome.status in ("failed", "timed_out")
     return outcome.status == "failed" and (
         outcome.failure_kind in _agent_receipts.HOST_VALIDATION_FAILURE_KINDS or _dispatch.transport_drop(outcome.summary)
+        or outcome.failure_diagnostic == {"transport_drop": True}
     )
 
 
@@ -625,7 +623,7 @@ def _first_failed_or_cancelled_remaining_leaf(run: dict[str, Any]) -> tuple[dict
 
 def _retry_transport_failures(ctx, run) -> bool:
     """One automatic read-only retry per round, retaining both original deadline clocks."""
-    if "owner_clock" in run or _dispatch._remaining_wall_seconds(run, ctx) <= 0:
+    if "owner_clock" in run or _dispatch.remaining_wall_seconds(run, ctx) <= 0:
         return False
     failed = [(leaf, run["node_states"][leaf["path"]]) for leaf in run["leaves"]
               if run["node_states"][leaf["path"]]["status"] in ("failed", "cancelled")]
@@ -634,7 +632,7 @@ def _retry_transport_failures(ctx, run) -> bool:
         if not (
             leaf["readonly_safe"] and "capability" not in leaf and node["status"] == "failed"
             and not node.get("failure_kind") and not node.get("timeout_reason")
-            and _dispatch.transport_drop(node.get("summary") or "")
+            and (_dispatch.transport_drop(node.get("summary") or "") or node.get("failure_diagnostic") == {"transport_drop": True})
             and node.get("transport_retry_round") != run["round"]
             and grant.get("deadline", 0) > measure_tick(ctx.clock)
             and grant.get("deadline_epoch", 0) > current_epoch(ctx.clock)

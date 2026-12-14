@@ -211,10 +211,7 @@ def _has_context_resource(doc: dict[str, Any] | None) -> bool:
     if not isinstance(resources, list):
         defn = doc.get("definition")
         resources = defn.get("resources") if isinstance(defn, dict) else None
-    return isinstance(resources, list) and any(
-        isinstance(item, dict) and item.get("kind") == "context"
-        for item in resources
-    )
+    return isinstance(resources, list) and any(isinstance(r, dict) and r.get("kind") == "context" for r in resources)
 
 
 def _preset_workflow_leaf_nodes(
@@ -322,8 +319,9 @@ def inspect_preset_catalog(directory: Path, catalog: dict) -> list[dict]:
                 "runtime": entry["runtime"],
                 "root": _reference(root, "workflow"),
             }
-            if "revise_from" in entry:
-                item["revise_from"] = entry["revise_from"]
+            for field in ("revise_from", "response_contract"):
+                if field in entry:
+                    item[field] = entry[field]
             if "leaf_projections" in entry:
                 leaf_nodes = _preset_workflow_leaf_nodes(
                     {doc["definition"]["id"]: doc for doc in agent_docs},
@@ -997,6 +995,8 @@ class _Compilation:
                   "usage": {key: self.total[key] for key in ("instances", "material_bytes")},
                   "pending": ["project admission and approved manifest", "backend permission and resource enforcement",
                               "runtime port values, complete input capacity and durable execution"]}
+        if contract := document["definition"].get("response_contract"):
+            result["response_contract"] = contract
         if self.attached:
             unknown = self.attached.keys() - {item["path"] for item in self.instances if item["kind"] == "agent"}
             if unknown:

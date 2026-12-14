@@ -422,7 +422,7 @@ def report(state: State, project_id: str, source: Path, *, source_kind: str, sou
             branch["observation"] = observed
             result = _bound_result(observed, composition, path, task_sha256, review=True)
             branch.update(verified=True, completed=observed["run"].get("status") == "succeeded", decision=result["decision"])
-            if findings.engineering(composition["root"]):
+            if findings.engineering(composition):
                 rows, gap = findings.interpret(result["artifacts"]["response"], axis=path.rsplit("/", 1)[-1],
                                                verdict=result["decision"])
                 branch["findings"] = rows

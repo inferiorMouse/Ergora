@@ -465,43 +465,39 @@ def _admission_stub_run(
 
 
 def _initial_admission_meta(
-    coverage_doc: dict[str, Any],
-    root: dict[str, Any],
-    leaves: list[dict],
-    preset_map: dict[str, dict],
+    coverage_doc: dict[str, Any], root: dict[str, Any], leaves: list[dict], preset_map: dict[str, dict],
 ) -> dict[str, Any]:
     meta: dict[str, Any] = {"coverage": coverage_doc}
     if coverage_doc.get("kind") == "optimization-loop":
         meta["ledger_window"] = 4
-    locked = workflow_definitions.preset_leaf_projections_for_root(
-        root, catalog=preset_map, leaves=leaves,
-    )
+    locked = workflow_definitions.preset_leaf_projections_for_root(root, catalog=preset_map, leaves=leaves)
     if locked is not None:
         meta["preset_leaf_projections"] = locked
     return meta
 
 
-def _swap_review_models(config: dict, previewed: dict, bundled: dict) -> None:
-    """Resolve the opposite preset requests before mode selection and native binding."""
+def _swap_review_models(config: dict, previewed: dict) -> None:
     routing = config["routing"]
     if not routing.get("swap_review_models"):
         return
-    if bundled.get("id") != "engineering-review":
-        raise ValueError("Model rotation requires the bundled engineering-review preset")
-    requests = {node["path"]: node["backend_request"] for node in previewed["instances"] if node["kind"] == "agent"}
-    overrides = routing.setdefault("node_overrides", {})
-    for left, right in (("root/architecture", "root/correctness"), ("root/code-quality", "root/test-quality")):
-        for path, partner in ((left, right), (right, left)):
-            target = requests[partner]
-            spec = catalog.tool_effort_spec(target["tool"])
-            if not spec:
-                raise ValueError("Engineering review model lacks an effort binding")
-            effort_key = spec[0]
-            overrides.setdefault(path, {}).update(
-                backend=target["tool"], model=target["model"], effort=target[effort_key],
-            )
-    routing["allow_provider_switch"] = True
-    routing["backend_reason"] = "Explicit routing.swap_review_models for engineering-review"
+    requests = {}
+    for node in previewed["instances"]:
+        if node["kind"] not in ("agent", "tool"):
+            continue
+        if node.get("role") != "reviewer" or node["kind"] != "agent":
+            raise ValueError("Model rotation requires reviewer-only leaves")
+        request = node["backend_request"]
+        spec = catalog.tool_effort_spec(request["tool"])
+        if not spec or not request.get("model") or not request.get(spec[0]):
+            raise ValueError("Model rotation requires declared model and effort bindings")
+        requests[node["path"]] = (request["tool"], request["model"], request[spec[0]])
+    families = set(requests.values())
+    if len(families) != 2:
+        raise ValueError("Model rotation requires exactly two distinct reviewer backend requests")
+    for path, current in requests.items():
+        (backend, model, effort), = families - {current}
+        routing.setdefault("node_overrides", {}).setdefault(path, {}).update(backend=backend, model=model, effort=effort)
+    routing.update(allow_provider_switch=True, backend_reason="Explicit routing.swap_review_models")
 
 
 def _round_options(previewed, config, leaves, opts):
@@ -740,7 +736,7 @@ def _admit_slice_policy(admission: dict, config: dict, project: dict) -> None:
     if admission["coverage"]["kind"] == "workspace-loop":
         policy = admission["slice_policy"] = slice_metrics.development_policy(config["inputs"]["extra"])
         if base := policy["review_base"]:
-            _workspace._verify_commit_exists(Path(admission.get("workspace_dir") or project["repo"]), base, label="review_base")
+            _workspace.verify_commit_exists(Path(admission.get("workspace_dir") or project["repo"]), base, label="review_base")
 
 
 def _leaf_paged_evidence_mode(
@@ -894,13 +890,13 @@ def _check_review_inputs(stub: dict, opts: StartOptions) -> None:
             raise ValueError("Cannot expose prior review obligations across attachment exclusions")
 
 
-def _admit_review_context(state: State, run_id: str | None, config: dict, context: dict, root: dict) -> None:
-    if findings.engineering(root) and "review_packet" in context:
+def _admit_review_context(state: State, run_id: str | None, config: dict, context: dict, graph: dict) -> None:
+    if findings.engineering(graph) and "review_packet" in context:
         ledger.candidate({**context, "repo_view": config["inputs"].get("repo_view", {})})
     if run_id is None:
         return
     directory, prior = _store.load_run_state(state, run_id)
-    if (not findings.engineering(root) or not findings.engineering(prior["workflow"])
+    if (not findings.engineering(graph) or not findings.engineering(prior["workflow"])
             or prior["project"] != config["project"] or "review_packet" not in context
             or prior["status"] not in ("awaiting_acceptance", "completed", "aborted")):
         raise ValueError("Select a settled engineering review of the same project and a new packet")
@@ -917,6 +913,9 @@ def _admit_review_context(state: State, run_id: str | None, config: dict, contex
     _store.verify_report_reviewer_verdicts(run_id, report, {leaf["path"]: leaf for leaf in leaves}, receipts)
     _provenance.verify_report_review_provenance(directory, prior, report, receipts)
     rounds = report["review_ledger"]["rounds"]
+    owners = {node["path"] for node in graph["instances"] if node.get("role") == "reviewer" and node["kind"] == "agent"}
+    if missing := ledger.blocker_owners(rounds) - owners:
+        raise ValueError(f"Re-review would orphan open blockers owned by {sorted(missing)}")
     current = ledger.candidate(context)
     if (current["baseline"] != rounds[0]["baseline"]
             or any(record["candidate_head"] == current["candidate_head"] for record in rounds)):
@@ -925,11 +924,7 @@ def _admit_review_context(state: State, run_id: str | None, config: dict, contex
 
 
 def _prepare_start_admission(
-    state: State,
-    config: dict[str, Any],
-    project: dict[str, Any],
-    opts: StartOptions,
-    staging: ExitStack,
+    state: State, config: dict[str, Any], project: dict[str, Any], opts: StartOptions, staging: ExitStack,
 ) -> dict[str, Any]:
     preset_map = workflow_definitions.presets_by_id()
     root_id, root_version, preset_id = _resolve_workflow(
@@ -953,7 +948,7 @@ def _prepare_start_admission(
     benchmark_grant = config.get("loop", {}).get("benchmark")
     if benchmark_grant:
         benchmark.validate_workflow(effective_leaves, benchmark_grant)
-    _swap_review_models(config, previewed, bundled)
+    _swap_review_models(config, previewed)
     _validate_override_paths(config, effective_leaves)
     base_resolved_checkpoints = _checkpoints.resolve_checkpoint_map(config["checkpoints"], effective_leaves)
     effective_checkpoints = _apply_runtime_checkpoint_overrides(base_resolved_checkpoints, config, effective_leaves, opts)
@@ -973,7 +968,7 @@ def _prepare_start_admission(
     initial_context, repo_paths = _freeze_start_context(
         config, project, (effective_leaves, admission_meta), opts, artifacts,
     )
-    _admit_review_context(state, opts.prior_review, config, initial_context, previewed["root"])
+    _admit_review_context(state, opts.prior_review, config, initial_context, previewed)
     packet = ({"directory": str(opts.review_packet.absolute()), "packet_sha256": initial_context["review_packet"]["packet_sha256"]}
               if opts.review_packet else None)
     leaf_modes = {leaf["path"]: _dispatch.effective_leaf_mode(config, leaf["path"], run=stub_run)
@@ -1231,7 +1226,8 @@ def start_run(
             }
             write_immutable_record(run_dir / "timeout-policies.json", timeout_record)
             admission["resolved_timeouts_sha256"] = canonical_sha256(timeout_record)
-            workflow_meta = {"id": root_id, "version": root_version, "preset": preset_id}
+            workflow_meta = {"id": root_id, "version": root_version, "preset": preset_id,
+                             **findings.response_binding(checked["composition"])}
             run = _build_initial_run_doc(
                 run_id,
                 config,

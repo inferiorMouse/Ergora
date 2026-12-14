@@ -17,7 +17,7 @@ Tabulate batches, queues, replicas, gradients, optimizer/scaler, activations, re
 
 ## Falsify redundancy
 
-Justify one necessary dependency. For each suspected duplicate give equality, precision, lifetime and ownership conditions, a counterexample and minimal discriminating probe. Compare unchanged reference, incumbent and candidate on matched unprofiled workloads. Separate diagnostics. Require independent value, gradient, update, restore and quality checks, prior approximation bounds, resource limits and rollback.
+Justify one necessary dependency. For each suspected duplicate give equality, precision, lifetime and ownership conditions, a counterexample and minimal discriminating probe. Compare unchanged reference, incumbent and candidate on matched unprofiled workloads. Keep profiling/diagnostics separate from timing runs. Require independent value, gradient, update, restore and quality checks, prior approximation bounds, resource limits and rollback.
 
 ## Formal map output
 

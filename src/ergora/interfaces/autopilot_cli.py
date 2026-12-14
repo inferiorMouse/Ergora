@@ -819,7 +819,7 @@ def _register_run_parsers(ops: Any) -> None:
     start_cmd.add_argument("--prior-review", help="Reopen original reviewer receipts from an earlier Autopilot run ID")
     start_cmd.add_argument("--preflight", type=Path, help="Freeze a review preflight bundle alongside --review-packet")
     start_cmd.add_argument("--swap-review-models", action="store_true",
-                            help="Exchange the two model families across engineering-review axes for this run")
+                            help="Swap two declared backend, model and effort combinations across reviewer-only leaves")
     start_cmd.add_argument("--goal", help="Override or supply the run objective")
     start_cmd.add_argument("--context-file", action="append", metavar="PATH",
                            help="Add a repository-relative UTF-8 context file (repeatable, up to 8 MiB each)")

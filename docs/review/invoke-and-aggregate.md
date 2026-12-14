@@ -30,7 +30,7 @@ Round 1 review (2+2 axes) -> external executor fixes all P0/P1 -> Round 2 review
 
 For the second pass, start a new `engineering-review` run against the updated packet. Add `--swap-review-models` to `ergora workflow autopilot start` or set `routing.swap_review_models: true` in the config. The default is `false`.
 
-The switch assigns the preset’s correctness and test-quality models to `architecture` and `code-quality`, and vice versa. It sets the provider, model and effort for those four leaves, preserves their modes and timeouts, and records the switch in `routing.backend_reason`. Check the frozen routes with `--no-advance`. Other presets reject this option. Each pass must verify previous fixes and regressions against its own candidate.
+Every executable leaf must be a reviewer. The graph must declare exactly two distinct combinations of provider, model and effort. Each leaf switches to the other combination and keeps its mode and timeouts. You can use a preset name or an installed workflow ID. Inspect the frozen routes with `--no-advance` and check `routing.backend_reason`. Each pass must verify previous fixes and regressions against its own candidate.
 
 ### Recheck earlier objections
 
@@ -40,6 +40,8 @@ ergora workflow autopilot start ./review.json --review-packet ./updated-packet \
 ```
 
 Use a new candidate in the same project with unchanged requirements, comparison baseline and review scope. Supply the previous Autopilot run ID. Autopilot reopens the original native receipts and projects the previous head, changed remediation paths and assigned observations. The acceptance report records `review_ledger`. Each finding ID hashes the source, manifest, reviewer instance, Agent run, result digest and original UTF-8 byte span. Use `origin_id` to link a later observation. Location fingerprints only suggest possible matches. Check `rotation_achieved` against effective model families after fallback. Blind reviewers cannot receive preflight or prior review evidence. Admission rejects those combinations.
+
+The bundled engineering review binds its structured response contract by workflow ID, version and digest. A custom workflow can declare `"response_contract": "engineering-review-v1"` in its root definition. Follow-ups must retain the reviewer path that owns each unresolved P0/P1. Automatic acceptance requires an explicit `verified` disposition for every historical blocker.
 
 Before reporting P0/P1, try to refute the trigger against guards and callers. Include a nonblank `trigger` in each blocking finding. P2 may omit it. Exact display grouping preserves distinct triggers. A malformed response preserves dissent and usable siblings, and prevents acceptance.
 
@@ -53,7 +55,7 @@ This example prepares `root/correctness` from a local packet. Write `review-gran
 
 ```bash
 ergora workflow install-preset engineering-review
-ergora workflow prepare-manifest ergora-orthogonal-review 1.0.14 \
+ergora workflow prepare-manifest ergora-orthogonal-review 1.0.16 \
   --grant ./review-grant.json --directory ./reviews/engineering-manifest
 
 ergora run review prepare-input ./reviews/candidate-01 \

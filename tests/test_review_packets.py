@@ -1598,3 +1598,32 @@ def test_ledger_keeps_shared_evidence_once_for_large_reviews():
     observed = ledger.observation(json.dumps(document), source, "approve")
     assert len(observed["findings"]) == 120
     assert canonical_json_bytes(observed).count(document["evidence"][0].encode()) == 1
+
+
+@pytest.mark.parametrize("raw", [
+    "", "[]", "{}", '{"findings": [', '{"findings": [1]}', '{"findings": {}, "evidence":[]}',
+    '{"findings": [{} {}]}', '{"findings": [{},]}', '{"findings":[] "evidence":[]}',
+    '{"findings":[],"findings":[]}', '{"findings":[],"evidence":[]} trailing',
+])
+def test_ledger_rejects_malformed_finding_spans(raw):
+    from ergora.development.review import ledger
+
+    with pytest.raises(ValueError):
+        ledger.observation(raw, {}, "approve")
+
+
+@pytest.mark.parametrize("severity", ["P0", "P1"])
+@pytest.mark.parametrize("state", ["open", "fixed", "deferred", "disputed", "verified"])
+def test_historical_blockers_require_verified_resolution_even_with_unanimous_approval(severity, state):
+    from ergora.autopilot import _checkpoints
+
+    finding = {"finding_id": "f", "severity": severity, "reviewer_instance": "root/original"}
+    first = {"reviews": [{"findings": [finding], "dispositions": []}]}
+    followup = {"reviews": [{"reviewer_instance": "root/original", "findings": [],
+                             "dispositions": [{"finding_id": "f", "state": state}]}]}
+    current = {"reviews": [{"reviewer_instance": "root/renamed", "findings": [], "dispositions": []}]}
+    run = {"initial_context": {"prior_review": [first, followup]}, "config": {}}
+    report: dict = {"all_reviews_approved": True}
+    assert not _checkpoints._can_auto_accept(run, [], report, None)
+    report["review_ledger"] = {"rounds": [first, followup, current], "states": {"f": state}}
+    assert _checkpoints._can_auto_accept(run, [], report, None) is (state == "verified")

@@ -63,3 +63,13 @@ def test_archive_rejects_overlap_unsafe_destination_and_bounds_metric_output(tmp
         for source, dest in [(link, out), (archive, link)]:
             with pytest.raises((ValueError, OSError)):
                 evidence.aggregate_evidence(source, dest)
+
+
+def test_nccl_info_does_not_mask_first_failing_rank(tmp_path):
+    archive, out = tmp_path / "logs", tmp_path / "summary"
+    archive.mkdir()
+    (archive / "rank0.log").write_text("NCCL INFO Bootstrap : Using network\n")
+    (archive / "rank7.log").write_text("CUDA out of memory\n")
+    evidence.aggregate_evidence(archive, out)
+    assert json.loads((out / "telemetry_summary.json").read_bytes())["first_failing_rank"] == 7
+    assert "First failure in scan order · rank7.log" in (out / "logs_summary.md").read_text(encoding="utf-8")

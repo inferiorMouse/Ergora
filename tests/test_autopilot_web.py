@@ -387,7 +387,8 @@ def test_autopilot_checkpoint_decision_card_cas_and_acceptance(autopilot_console
         protocol = output.with_suffix(".protocol")
         protocol.mkdir()
         (protocol / "prompt.txt").write_bytes(prompt.encode())
-        result = {"summary": "Completed leaf", "artifacts": {"response": "Reviewed precision"}}
+        response = json.dumps({"findings": [], "evidence": ["Reviewed precision"], "limitations": []})
+        result = {"summary": "Completed leaf", "artifacts": {"response": response}}
         if role == "reviewer":
             result["decision"] = "approve"
         (output / "result.json").write_bytes(canonical_json_bytes(result))
@@ -1912,6 +1913,7 @@ console.log(JSON.stringify({{
     assert res["hasExcerpts"] is True
     assert res["hasFlowMap"] is True
     assert res["hasTrust"] is True
+    assert "L10-L25" in res["admText"]
     assert "review-leaves" in res["admText"]
     assert "missing-original-identities" in res["admText"]
     assert "operator_attestation" in res["admText"]

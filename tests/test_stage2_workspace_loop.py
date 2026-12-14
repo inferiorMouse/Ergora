@@ -2384,7 +2384,7 @@ def test_capture_round_evidence_256kib_high_escape_git_log_and_status_roundtrip(
     # Two-sided reader checks: sidecar reader, embedded Markdown reader, and full load_verified_round_capture.
     sidecar_receipt, sidecar_artifact = _workspace._read_capture_sidecar(ws_root, run_id)
     assert sidecar_receipt == receipt and sidecar_artifact == artifact
-    extracted = _workspace._verify_and_extract_embedded_receipt(
+    extracted = _workspace.verify_and_extract_embedded_receipt(
         ws_root, artifact["handle"]["locator"], artifact["sha256"], artifact["size"],
     )
     assert extracted == embedded_only
@@ -2796,7 +2796,7 @@ def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_d
 
     from ergora.autopilot import _dispatch, _scheduler, _store
 
-    # --- P0 #1: Sidecar bool/int tampering (included: 0 vs embedded included: false) must fail verification ---
+    # --- P0 #1: Sidecar bool/int tampering (included: 1 vs embedded included: true) must fail verification ---
     repo = tmp_path / "repo-p0"
     _init_git_repo(repo)
     head = _workspace.git_head(repo)
@@ -2829,8 +2829,8 @@ def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_d
     tampered = json.loads(sidecar_path.read_text(encoding="utf-8"))
     for entry in tampered["receipt"]["captured_evidence_files"]:
         if entry["path"] == "empty.log":
-            assert entry["included"] is False
-            entry["included"] = 0
+            assert entry["included"] is True
+            entry["included"] = 1
     sidecar_path.chmod(0o600)
     sidecar_path.write_text(json.dumps(tampered), encoding="utf-8")
     sidecar_path.chmod(0o400)
@@ -2844,7 +2844,7 @@ def test_codex_audit_p0_p1_sidecar_type_unborn_head_rollback_timeout_and_retry_d
     sidecar_path.chmod(0o600)
     for entry in tampered["receipt"]["captured_evidence_files"]:
         if entry["path"] == "empty.log":
-            entry["included"] = False
+            entry["included"] = True
     sidecar_path.write_text(json.dumps(tampered), encoding="utf-8")
     sidecar_path.chmod(0o400)
     with pytest.raises(ValueError, match="differs from its reserved attempt"):

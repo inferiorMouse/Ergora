@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -14,7 +15,8 @@ from ergora.runtime import landlock
 from ergora.runtime.jobs.contract import JobPreparationStopped
 
 
-def _profile_runs(prefix, cwd, env, deadline, probe_argv=("/bin/true",)):
+def _profile_runs(prefix: list[str], cwd: Path, env: Mapping[str, str], deadline: float,
+                  probe_argv: Sequence[str] = ("/bin/true",)) -> bool:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise JobPreparationStopped("Job deadline expired before isolation qualification")
@@ -25,7 +27,7 @@ def _profile_runs(prefix, cwd, env, deadline, probe_argv=("/bin/true",)):
         return False
 
 
-def _gpu_device_paths(uuids):
+def _gpu_device_paths(uuids: Sequence[str]) -> list[Path] | None:
     """Use driver-reported physical UUID to device-minor mappings without opening a GPU."""
     if not uuids:
         return []
@@ -65,7 +67,8 @@ def probe_blackbox_isolation(requested: str | None, deadline: float) -> dict:
         return controls
 
 
-def isolation_command(requested, paths: IsolationPaths, env, deadline, *, probe_argv=("/bin/true",)):
+def isolation_command(requested: str | None, paths: IsolationPaths, env: Mapping[str, str], deadline: float, *,
+                      probe_argv: Sequence[str] = ("/bin/true",)) -> tuple[dict, list[str]]:
     cwd, readonly, devices = paths.workspace, paths.readonly, paths.devices
     controls = {"network_isolated": False, "device_control": "CUDA_VISIBLE_DEVICES" if devices else "host"}
     if requested == "isolated_env":

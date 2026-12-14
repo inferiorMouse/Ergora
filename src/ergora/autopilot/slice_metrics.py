@@ -7,7 +7,9 @@ import re
 from collections.abc import Callable
 from copy import deepcopy
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, TypedDict, Unpack
+
+from ergora.storage.git import check_diff_stderr, parse_diff
 
 _SCOPES = ("round", "cumulative", "mr")
 _DEFAULTS = {
@@ -66,55 +68,27 @@ def development_policy(extra: dict) -> dict:
     })
 
 
-def _category(path: bytes, renamed: bool) -> str:
-    parts = path.lower().split(b"/")
-    name = parts[-1]
-    if (renamed or b"generated" in parts or b".generated." in name
-            or name.endswith((b".lock", b".min.js", b".min.css", b"_pb2.py"))
-            or name in (b"package-lock.json", b"code_map.md")):
-        return "generated_or_renamed"
-    if (any(p in (b"test", b"tests", b"__tests__") for p in parts)
-            or name.startswith(b"test_") or name.endswith((b"_test.py", b"_test.go"))
-            or b".test." in name or b".spec." in name):
-        return "test"
-    if (b"docs" in parts or b".github" in parts
-            or name.endswith((b".md", b".rst", b".toml", b".ini", b".json", b".yaml", b".yml", b".cfg"))):
-        return "docs_config"
-    return "prod"
-
-
-def _inventory(raw: bytes, numstat: bytes) -> dict[str, Any]:
-    """Consume NUL records in Git order, including both paths of renames and type changes."""
+def _inventory(raw: bytes) -> dict[str, Any]:
+    changes, inventory, patch = parse_diff(raw)
     counts: dict[str, Any] = dict.fromkeys(_FIELDS, 0)
-    counts["inventory_sha256"] = hashlib.sha256(raw + b"\0" + numstat).hexdigest()
-    records = iter(raw.split(b"\0"))
-    stats = iter(numstat.split(b"\0"))
-    for meta in records:
-        if not meta:
-            break
-        renamed = meta.split()[-1].startswith(b"R")
-        old = next(records)
-        path = next(records) if renamed else old
-        added, deleted, target = next(stats).split(b"\t", 2)
-        if renamed and not target and next(stats) == old:
-            target = next(stats)
-        if not path or path != target:
-            raise ValueError("Git inventories disagree")
-        counts["files"] += 1
-        if added == deleted == b"-":
+    counts.update(files=len(changes), inventory_sha256=hashlib.sha256(inventory).hexdigest(), patch_bytes=len(patch))
+    for change in changes:
+        a, d = change.added, change.deleted
+        if a is None or d is None:
             counts["binary_files"] += 1
             continue
-        a, d = int(added), int(deleted)
         counts["total_added"] += a
         counts["total_deleted"] += d
-        category = _category(path, renamed)
+        category = change.category
+        if category == "prod_code":
+            category = "prod"
+        elif category in ("generated_or_lock", "rename_only"):
+            category = "generated_or_renamed"
         if category in ("prod", "test"):
             counts[category + "_added"] += a
             counts[category + "_deleted"] += d
         else:
             counts[category] += a + d
-    if next(stats) or next(stats, None) is not None:
-        raise ValueError("Unexpected numstat entry")
     for prefix in ("prod", "total"):
         counts[prefix + "_changed"] = counts[prefix + "_added"] + counts[prefix + "_deleted"]
     prod = counts["prod_changed"]
@@ -134,29 +108,19 @@ def _measure(git: GitRead, base: str | None, head: str | None) -> dict[str, Any]
         result["limitations"].append("missing_commit_endpoint")
         return result
 
-    def diff(*options: str) -> bytes:
-        ok, output, _ = git([
-            "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--diff-algorithm=myers",
-            "-M", *options, base, head, "--",
-        ])
+    ok, output, detail = git([
+        "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--diff-algorithm=myers", "-M",
+        "--raw", "--no-abbrev", "--numstat", "-z", "--patch", "--binary", "--full-index", "-U3", base, head, "--",
+    ])
+    try:
         if not ok:
             raise ValueError("Git diff unavailable")
-        return output
-
-    try:
-        result.update(_inventory(diff("--raw", "--no-abbrev", "-z"), diff("--numstat", "-z")))
-    except (ValueError, StopIteration):
+        check_diff_stderr(detail, result["limitations"])
+        result.update(_inventory(output), status="ok")
+    except ValueError:
         result["limitations"].append("inventory_unavailable")
-        return result
     if result["binary_files"]:
         result["limitations"].append("binary_line_counts_unavailable")
-    try:
-        result["patch_bytes"] = len(diff("--patch", "--binary", "--full-index", "-U3"))
-    except ValueError:
-        result.update(status="partial", patch_bytes=None)
-        result["limitations"].append("patch_bytes_unavailable")
-    else:
-        result["status"] = "ok"
     return result
 
 
@@ -167,12 +131,18 @@ def _violations(row: dict, limits: dict, *, binding: bool) -> list[str]:
     ]
 
 
+class SliceEndpoints(TypedDict):
+    start: str | None
+    baseline: str | None
+    head: str | None
+
+
 def change_metrics(
-    git: GitRead, *, start: str | None, baseline: str | None, head: str | None, policy: dict | None = None,
+    git: GitRead, *, policy: dict | None = None, instance: str | None = None, **endpoints: Unpack[SliceEndpoints],
 ) -> dict[str, Any]:
     """Measure each endpoint pair once, applying the frozen thresholds independently."""
     policy = policy or development_policy({})
-    bases = {"round": start, "cumulative": baseline}
+    bases = {"round": endpoints["start"], "cumulative": endpoints["baseline"]}
     if policy["review_base"]:
         bases["mr"] = policy["review_base"]
     cache = {}
@@ -181,7 +151,7 @@ def change_metrics(
     exceeded = False
     for name, base in bases.items():
         if base not in cache:
-            cache[base] = _measure(git, base, head)
+            cache[base] = _measure(git, base, endpoints["head"])
         row = metrics[name] = dict(cache[base])
         triggered = []
         status = "ok"
@@ -200,7 +170,7 @@ def change_metrics(
     if reasons:
         metrics["compaction_advisory"] = {
             "recommended": True, "severity": "exceeded" if exceeded else "warning", "reasons": reasons,
-            "suggested_leaf_skill": "root/develop=ergora-mr-compaction",
+            **({"suggested_leaf_skill": f"{instance}=ergora-mr-compaction"} if instance else {}),
             "suggested_actions": ["split_via_review_plan", "compact_with_skill", "waive_or_raise_budget_if_indivisible"],
         }
     return metrics

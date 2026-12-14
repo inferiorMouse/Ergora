@@ -557,7 +557,7 @@ def verify_rejected_task_mcp_delivery(state: State, project_id: str, run_id: str
 def verify_task_mcp_incomplete_delivery_receipt(
     state: State, project_id: str, run_id: str, *, input_digest: str, instance: str,
     parent_run_id: str | None = None, dispatch_round: int | None = None,
-    grant_sha256: str | None = None,
+    grant_sha256: str | None = None, verify_external: Callable[[dict], None] | None = None,
 ) -> dict:
     """Verify an intact read-only attempt failed specifically from confirmed incomplete evidence delivery."""
     common = _verify_task_mcp_common(
@@ -575,6 +575,8 @@ def verify_task_mcp_incomplete_delivery_receipt(
         raise ValueError("Task MCP failed attempt is not a verified incomplete_evidence_delivery failure")
     try:
         task_mcp.verify_reads(common["scope"], common["raw"], delivered_output_digests=common["delivered"])
+        if verify_external:
+            verify_external(_external_read_receipts(common["scope"], common["raw"], common["delivered"]))
     except task_mcp.IncompleteResourceCoverageError as coverage_error:
         return {
             "run_id": run_id,
@@ -608,7 +610,7 @@ def _external_read_receipts(scope: dict, raw: bytes, delivered: frozenset[str] |
             continue
         handle = external[uri]["handle"]
         identity = {"sha256": handle["sha256"], "size": handle["size_bytes"]}
-        validated = task_mcp._validated_read_range({uri: identity}, event)
+        validated = task_mcp.validated_read_range({uri: identity}, event)
         if validated:
             reads.setdefault(uri, {**identity, "intervals": []})["intervals"].append(validated[1])
     return reads
@@ -761,7 +763,7 @@ def _apply_native_coverage_validation(
     output: Path,
     scope: dict[str, Any],
     native_audit: Path,
-) -> None:
+) -> dict:
     """Detect confirmed incomplete mandatory coverage on read-only task-mcp runs before persisting success."""
     try:
         scope_doc = task_mcp.read_scope(Path(scope["path"]), scope["sha256"])
@@ -770,18 +772,15 @@ def _apply_native_coverage_validation(
         adapter = agent_backends.for_binding(document["binding"])
         delivered = adapter.delivered_task_mcp_read_digests(output, scope_doc)
         task_mcp.verify_reads(scope_doc, audit_raw, delivered_output_digests=delivered)
-    except task_mcp.IncompleteResourceCoverageError as coverage_error:
-        _record_host_validation_failure(
-            document,
-            failure_kind=task_mcp.INCOMPLETE_EVIDENCE_DELIVERY,
-            error_message=str(coverage_error),
-            diagnostic=coverage_error.diagnostic(),
-        )
+        return _external_read_receipts(scope_doc, audit_raw, delivered)
+    except task_mcp.IncompleteResourceCoverageError as error:
+        _record_host_validation_failure(document, failure_kind=task_mcp.INCOMPLETE_EVIDENCE_DELIVERY,
+                                        error_message=str(error), diagnostic=error.diagnostic())
+        return {}
 
 
 def _apply_post_validation(
-    document: dict[str, Any],
-    output: Path,
+    document: dict[str, Any], output: Path, delivery: dict,
     post_validate: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any] | None],
 ) -> None:
     """Run host-owned validation before persisting native success, preserving provider artifacts/telemetry."""
@@ -792,15 +791,11 @@ def _apply_post_validation(
     parsed = parse_json(raw.decode("utf-8"), "Agent result", finite=True, bounded=True)
     if not isinstance(parsed, dict):
         raise ValueError("Completed native result.json must decode to a JSON object")
-    failure = post_validate(document, parsed)
+    failure = post_validate(parsed, delivery)
     if failure is None:
         return
-    failure_kind = str(failure.get("failure_kind") or "host_validation_failed")
-    error_message = str(failure.get("error") or failure_kind)
-    diagnostic = dict(failure["diagnostic"]) if isinstance(failure.get("diagnostic"), dict) else None
-    _record_host_validation_failure(
-        document, failure_kind=failure_kind, error_message=error_message, diagnostic=diagnostic,
-    )
+    _record_host_validation_failure(document, failure_kind=failure["failure_kind"],
+                                    error_message=failure["error"], diagnostic=failure["diagnostic"])
 
 
 def run_input(state: State, project_id: str, source: Path, timeout: int | None = None, *,
@@ -1021,15 +1016,17 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
         if start is not None:
             receipt = {'binding': _process_start_binding(document, saved['request']), 'observation': start}
             document.update(process_start_receipt=receipt, process_start_sha256=agent_sources.sha(receipt))
+        delivery = {}
         if mode in ("task-mcp", "workspace-task-mcp") and document["status"] == "succeeded":
             if native_audit is None or scope is None:
                 raise RuntimeError("Succeeded task-mcp run requires native audit and frozen scope")
             document["task_mcp"]["native"] = task_mcp.verify_native(
                 native_audit, scope["sha256"], expected_tools=document["policy"]["capabilities"]["task_mcp"]["tools"])
             if mode == "task-mcp":
-                _apply_native_coverage_validation(document, output, scope, native_audit)
+                delivery["external_reads"] = _apply_native_coverage_validation(document, output, scope, native_audit)
+                delivery["workspace_artifacts"] = (saved.get("leaf_envelope") or {}).get("workspace_artifacts")
         if document["status"] == "succeeded" and post_validate is not None:
-            _apply_post_validation(document, output, post_validate)
+            _apply_post_validation(document, output, delivery, post_validate)
         if document['status'] not in ('timed_out', 'cancelled') or (deadline is None and document['returncode'] is None):
             active()
     except _NativeWallExpired as error:

@@ -7662,7 +7662,7 @@ def test_review_findings_merge_only_exact_matches_and_preserve_sources():
 @pytest.mark.parametrize("response", ["{broken", "## Review", "[]", "{}", '{"findings": {}}',
                                       '{"findings": [false]}', {"omitted": True}, None])
 def test_malformed_review_findings_visible_only_for_expected_json(response):
-    run = {"workflow": {"id": "ergora-orthogonal-review"},
+    run = {"workflow": {"response_contract": "engineering-review-v1"},
            "leaves": [{"path": _CORRECTNESS, "role": "reviewer"}],
            "node_states": {_CORRECTNESS: {"status": "completed", "last_run_id": "r1", "response_excerpt": response}}}
     assert "malformed JSON findings from root/correctness (r1)" in autopilot_cli.format_run_human(run)
@@ -7686,7 +7686,7 @@ def test_other_workflows_allow_reviewer_markdown_but_surface_broken_json():
 def test_orthogonal_review_flags_opaque_or_invalid_finding_file_paths(bad_file, line):
     payload = json.dumps({"findings": [{**_FINDING, "axis": "correctness", "file": bad_file, "line": line}],
                           "evidence": [], "limitations": []})
-    run = {"workflow": {"id": "ergora-orthogonal-review"},
+    run = {"workflow": {"response_contract": "engineering-review-v1"},
            "leaves": [{"path": _CORRECTNESS, "role": "reviewer"}],
            "node_states": {_CORRECTNESS: {"status": "completed", "last_run_id": "r1", "response_excerpt": payload}}}
     rendered = autopilot_cli.format_run_human(run)
@@ -7702,7 +7702,7 @@ def test_orthogonal_review_accepts_canonical_repo_packet_and_general_finding_pat
                               "evidence": [], "limitations": []})
     test_quality = json.dumps({"findings": [{**packet_finding, "axis": "test-quality"}],
                                "evidence": [], "limitations": []})
-    run = {"workflow": {"id": "ergora-orthogonal-review"},
+    run = {"workflow": {"response_contract": "engineering-review-v1"},
            "leaves": [{"path": _CORRECTNESS, "role": "reviewer"}, {"path": "root/test-quality", "role": "reviewer"}],
            "node_states": {
                _CORRECTNESS: {"status": "completed", "last_run_id": "r1", "response_excerpt": correctness},
@@ -9149,13 +9149,49 @@ def test_swap_review_models_freezes_opposite_family_with_reason(tmp_path, capsys
     assert "swap_review_models" not in profiles.load_profile(state, "review")["config"]["routing"]
 
 
-def test_swap_review_models_rejects_wrong_workflow_and_nonboolean():
+@pytest.mark.parametrize("workflow", ["ergora-orthogonal-review", "fork-review"])
+def test_swap_resolves_installed_reviewer_graph(tmp_path, workflow):
+    from fixtures.review_support import install_review_fork
+
+    state, _ = _make_project(tmp_path)
+    install_review_fork(state, tmp_path / "fork", rename=True)
+    config = {**_REVIEW_CONFIG, "workflow": workflow, "mode": "text-only"}
+
+    def routes(swap):
+        run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False, swap_review_models=swap))
+        assert findings.engineering(run["workflow"])
+        return {r["path"]: (r["tool"], r["model"]) for r in run["admission"]["routes"]}
+
+    declared, rotated = routes(False), routes(True)
+    assert len(set(declared.values())) == 2
+    assert all({declared[path], rotated[path]} == set(declared.values()) for path in declared)
+
+
+def test_same_id_prose_review_has_no_structured_contract(tmp_path):
+    from fixtures.review_support import install_review_fork
+
+    state, _ = _make_project(tmp_path)
+    name = install_review_fork(state, tmp_path / "fork", name="ergora-orthogonal-review", structured=False)
+    config = {**_REVIEW_CONFIG, "workflow": name, "workflow_version": "2.0.0"}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=lambda _: {
+        "status": "succeeded", "result": {"decision": "approve", "summary": "OK", "artifacts": {"response": "Looks good"}}}))
+    assert run["status"] == "completed" and "review_ledger" not in run["acceptance_report"]
+    assert not findings.engineering(run["workflow"])
+
+
+def test_swap_review_models_rejects_wrong_workflow_and_nonboolean(tmp_path):
+    from fixtures.review_support import install_review_fork
+
     base = {"project": "demo", "workflow": "engineering-review", "routing": {"swap_review_models": True}}
     assert profiles.normalize_config(base)["routing"]["swap_review_models"] is True
     disabled = profiles.normalize_config({**base, "routing": {"swap_review_models": False}})
     assert disabled == profiles.normalize_config({**base, "routing": {}})
-    with pytest.raises(ValueError, match="engineering-review"):
-        profiles.normalize_config({**base, "workflow": "dev-loop"})
+    state, _ = _make_project(tmp_path)
+    single = install_review_fork(state, tmp_path / "fork", single=True)
+    for workflow, message in [("dev-loop", "reviewer-only"), (single, "exactly two")]:
+        with pytest.raises(ValueError, match=message):
+            engine.start_run(state, raw_config={**_REVIEW_CONFIG, "workflow": workflow},
+                             options=engine.StartOptions(auto_advance=False, swap_review_models=True))
     with pytest.raises(ValueError, match="swap_review_models"):
         profiles.normalize_config({**base, "routing": {"swap_review_models": "true"}})
 
@@ -9175,16 +9211,25 @@ def test_review_trigger_contract_preserves_siblings(severity, trigger):
     assert findings.interpret(response, axis="correctness", verdict="approve")[1]
 
 
-def test_contradictory_engineering_approval_fails_acceptance_and_replay(tmp_path):
+@pytest.mark.parametrize("contract", ["bundled", "declared", "missing-trigger"])
+def test_contradictory_engineering_approval_fails_acceptance_and_replay(tmp_path, contract):
+    from fixtures.review_support import install_review_fork
+
     state, _ = _make_project(tmp_path)
+    config = dict(_REVIEW_CONFIG)
+    if contract != "bundled":
+        config["workflow"] = install_review_fork(state, tmp_path / "fork")
 
     def review(request):
         row = {**_FINDING, "axis": "correctness"}
+        if contract == "missing-trigger":
+            del row["trigger"]
         response = json.dumps({"findings": [row], "evidence": [], "limitations": []})
         artifacts = {"response": response} if request["leaf"]["path"] == _CORRECTNESS else _CLEAN_REVIEW
-        return {"status": "succeeded", "result": {"decision": "approve", "artifacts": artifacts}}
+        decision = "request-changes" if contract == "missing-trigger" and request["leaf"]["path"] == _CORRECTNESS else "approve"
+        return {"status": "succeeded", "result": {"decision": decision, "artifacts": artifacts}}
 
-    run = engine.start_run(state, raw_config=_REVIEW_CONFIG, options=engine.StartOptions(leaf_runner=review))
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=review))
     report = run["acceptance_report"]
     assert run["status"] == "awaiting_acceptance" and not report["all_reviews_approved"]
     assert [r["node"] for r in report["review_verdicts"] if r.get("review_contract_gap")] == ["correctness"]

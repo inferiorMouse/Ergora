@@ -7337,9 +7337,33 @@ def test_global_next_required_hints_bounded_9216_unread_final_byte_and_repo_dele
     ]) + "\n", encoding="utf-8")
     delivered_empty = AntigravityBackend.native_read_output_digests(trunc_dir)
     assert delivered_empty == frozenset()
-    with pytest.raises(task_mcp.IncompleteResourceCoverageError) as exc_trunc:
+    with pytest.raises(ValueError, match="Repository read lacks intact native delivery"):
         task_mcp.verify_reads(scope_doc, audit_complete_server, delivered_output_digests=delivered_empty)
+    repo_reads = frozenset(event["operation"]["output_sha256"] for event in map(json.loads, audit_complete_server.splitlines())
+                           if event.get("read", {}).get("kind") == "repo_file")
+    with pytest.raises(task_mcp.IncompleteResourceCoverageError) as exc_trunc:
+        task_mcp.verify_reads(scope_doc, audit_complete_server, delivered_output_digests=repo_reads)
     assert len(exc_trunc.value.missing) == 3
+
+
+@pytest.mark.skipif(importlib.util.find_spec("mcp") is None, reason="Requires MCP SDK")
+def test_sdk_rejects_obsolete_tool_inventory(tmp_path):
+    document = _seal_repo_view(tmp_path, "historical", {"a.py": b"pass"})
+    document["tools"] = ["grep", "list", "read"]
+    with task_mcp.ResourceView(document) as view, pytest.raises(ValueError, match="current grant"):
+        task_mcp._build_server(view)
+
+
+def test_undelivered_repository_read_precedes_incomplete_attachment(tmp_path):
+    doc = _seal_repo_view(tmp_path, "source", {"test.py": b"pass\n"})
+    with task_mcp.ResourceView(doc) as view:
+        result = view.read("repo/test.py")
+        fields = task_mcp._audit_call(view, "read", True, {"content": [{"text": json.dumps(result)}]}, {"path": "repo/test.py"})
+    doc["files"]["operator-evidence/example"] = {"size": 100, "sha256": "e" * 64, "sources": []}
+    digest = hashlib.sha256(json.dumps(doc, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    event = {"scope_sha256": digest, "method": "tools/call", "success": True, **fields}
+    with pytest.raises(ValueError, match="Repository read lacks intact native delivery"):
+        task_mcp.verify_reads(doc, json.dumps(event).encode(), delivered_output_digests=frozenset())
 
 
 def test_structural_navigation_preserves_exact_bytes_scope_and_cache(tmp_path, monkeypatch):
@@ -7369,9 +7393,6 @@ def test_structural_navigation_preserves_exact_bytes_scope_and_cache(tmp_path, m
     historical = {**document, "tools": ["grep", "list", "read"]}
     with task_mcp.ResourceView(historical) as replay:
         assert replay.read(path, start_line=3, end_line=7) == view.read(path, symbol="First.run")
-        if importlib.util.find_spec("mcp") is not None:
-            with pytest.raises(ValueError, match="current grant"):
-                task_mcp._build_server(replay)
     with monkeypatch.context() as patch:
         patch.setattr(task_mcp, "_declarations", lambda *_: pytest.fail("same content parsed again"))
         outline["symbols"][0]["name"] = "forged"
@@ -7475,7 +7496,7 @@ def test_optional_packet_sides_bind_divergent_commits_and_never_cover_required_b
     directory = tmp_path / "checkout"
     directory.mkdir()
     repo, anchor, options = make_packet_source(directory)
-    (repo / "src/train.py").write_text("def total():\n    return 'π'\n")
+    (repo / "src/train.py").write_text("def total():\n    return 'π'\n\ndef other(): pass\n", encoding="utf-8")
     packet_git(repo, "add", ".")
     options["head"] = packet_commit(repo, "Add example")
     packet = tmp_path / "packet"
@@ -7508,7 +7529,11 @@ def test_optional_packet_sides_bind_divergent_commits_and_never_cover_required_b
             view.read(path, max_bytes=65537)
         with pytest.raises(ValueError, match="Unknown task resource"):
             view.read("packet/head/src/deleted.py")
-        result = view.read(path, symbol="total")
+        assert not view.external and "repo_view" not in view.document
+        server = task_mcp._build_server(view)
+        tool = next(tool for tool in asyncio.run(server.list_tools()) if tool.name == "read")
+        assert "symbol" in tool.input_schema["properties"] and "packet/" in (tool.description or "")
+        result = json.loads(_tool_text(asyncio.run(server.call_tool("read", {"path": path, "symbol": "total"}))))
         assert result["content"] == "def total():\n    return 'π'\n"
         assert result["commit"] == options["head"] and result["packet_sha256"] == meta["packet_sha256"]
         payload = {"content": [{"text": json.dumps(result)}]}

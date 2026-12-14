@@ -7,7 +7,7 @@ import itertools
 import math
 import os
 import stat
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,7 +39,7 @@ from ergora.autopilot._types import (
     current_epoch,
     format_epoch,
 )
-from ergora.development.review import findings
+from ergora.development.review import findings, ledger
 from ergora.evidence import agent_sources
 from ergora.graph.loop import LoopNode
 from ergora.storage.assets import canonical_sha256, decode_record, read_raw, write_immutable_record
@@ -124,7 +124,8 @@ def needs_after_checkpoint(run: dict[str, Any], leaf: dict[str, Any], nstate: di
     gate = gate_for_leaf(run, leaf["path"])
     completed_round = int(nstate.get("completed_round") or run["round"])
     return (
-        gate["mode"] == "human"
+        nstate["status"] == "completed" and bool(nstate.get("last_run_id"))
+        and gate["mode"] == "human"
         and gate["when"] in ("after", "both")
         and int(nstate.get("after_approved_round", 0)) < completed_round
     )
@@ -514,47 +515,37 @@ def preverify_round_workspace_evidence(
     return {"captures": captures, "leaf_receipts": leaf_receipts}
 
 
+def _resolve_preverified(cache: dict | None, path: str, label: str, current_key: Callable[[], str | None],
+                         verify: Callable[[], Any]) -> tuple[Any, str | None]:
+    if cache is not None:
+        if not isinstance(cache, dict) or path not in cache:
+            raise PreverifyStaleError(f"Preverified {label} missing for {path}")
+        key, verified, err = cache[path]
+        if key is not None and (current := current_key()) is not None:
+            if key != current:
+                raise PreverifyStaleError(f"Preverified {label} generation changed for {path}")
+            return verified, err
+    try:
+        return verify(), None
+    except (OSError, ValueError) as error:
+        return None, str(error)
+
+
 def _resolve_verified_leaf_receipt(
     ctx: ExecContext, run: dict, leaf: dict, preverified: dict[str, Any] | None,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    path = leaf["path"]
-    if isinstance(preverified, dict):
-        leaf_cache = preverified.get("leaf_receipts")
-        if not isinstance(leaf_cache, dict) or path not in leaf_cache:
-            raise PreverifyStaleError(f"Preverified leaf receipt missing for {path}")
-        key, cached_receipt, cached_err = leaf_cache[path]
-        cur_key = _leaf_receipt_state_key(ctx, run, leaf)
-        if key is not None and cur_key is not None:
-            if key != cur_key:
-                raise PreverifyStaleError(f"Preverified leaf receipt generation changed for {path}")
-            return cached_receipt, cached_err
-    try:
-        return _receipts.verify_leaf(ctx.state, run, leaf).receipt, None
-    except (ValueError, OSError) as error:
-        return None, str(error)
+    cache = (preverified.get("leaf_receipts") or {}) if preverified is not None else None
+    return _resolve_preverified(cache, leaf["path"], "leaf receipt", lambda: _leaf_receipt_state_key(ctx, run, leaf),
+                                lambda: _receipts.verify_leaf(ctx.state, run, leaf).receipt)
 
 
 def _resolve_verified_workspace_capture(
-    ctx: ExecContext,
-    run: dict[str, Any],
-    leaf: dict[str, Any],
-    preverified: dict[str, Any] | None,
+    ctx: ExecContext, run: dict, leaf: dict, preverified: dict[str, Any] | None,
 ) -> tuple[tuple[dict[str, Any], dict[str, Any]] | None, str | None]:
-    path = leaf["path"]
-    if isinstance(preverified, dict):
-        captures = preverified.get("captures", preverified)
-        if not isinstance(captures, dict) or path not in captures:
-            raise PreverifyStaleError(f"Preverified workspace capture missing for {path}")
-        key, verified, err = captures[path]
-        cur_key = _workspace_capture_state_key(ctx.run_dir, run, leaf)
-        if key is not None and cur_key is not None:
-            if key != cur_key:
-                raise PreverifyStaleError(f"Preverified workspace capture generation changed for {path}")
-            return verified, err
-    try:
-        return _store.verify_completed_workspace_leaf(ctx.run_dir, run, leaf), None
-    except (OSError, ValueError) as error:
-        return None, str(error)
+    cache = (preverified.get("captures", preverified) or {}) if preverified is not None else None
+    return _resolve_preverified(cache, leaf["path"], "workspace capture",
+                                lambda: _workspace_capture_state_key(ctx.run_dir, run, leaf),
+                                lambda: _store.verify_completed_workspace_leaf(ctx.run_dir, run, leaf))
 
 
 def _evaluate_acceptance_leaf_check(
@@ -1294,7 +1285,7 @@ def _can_auto_accept(
     report: dict[str, Any],
     evidence_trust: dict[str, Any] | None,
 ) -> bool:
-    if slice_metrics.budget_exceeded(run):
+    if slice_metrics.budget_exceeded(run) or not ledger.settled(run.get("initial_context", {}), report):
         return False
     if _store.is_optimization_loop(run) and report.get("candidate_disposition") != "advance_incumbent":
         return False

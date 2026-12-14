@@ -287,7 +287,7 @@ Run `ergora workflow presets` to retrieve the exact roots and versions in your i
 | Preset | Current workflow root | Purpose |
 |---|---|---|
 | `evidence-report` | `ergora-evidence-report@1.0.8` | Read-only report author |
-| `engineering-review` | `ergora-orthogonal-review@1.0.14` | Four independent review axes |
+| `engineering-review` | `ergora-orthogonal-review@1.0.16` | Four independent review axes |
 | `template-forge` | `ergora-template-forge@2.0.5` | Template authoring and audit |
 | `training-optimization-loop` | `ergora-training-optimization-loop@1.0.12` | Plan, experiment and review |
 | `training-optimization-fork` | `ergora-training-optimization-fork@1.0.9` | Blind proposal and calibration |
@@ -297,8 +297,8 @@ Run `ergora workflow presets` to retrieve the exact roots and versions in your i
 ```bash
 ergora workflow presets
 ergora workflow install-preset engineering-review
-ergora workflow show ergora-orthogonal-review 1.0.14 --material
-ergora workflow agents show ergora-architecture-reviewer 1.0.7 --material
+ergora workflow show ergora-orthogonal-review 1.0.16 --material
+ergora workflow agents show ergora-architecture-reviewer 1.0.8 --material
 ```
 
 Preview and freeze the selected root using the [complete-manifest procedure](#save-and-share-a-complete-composition), or use `workflow lock --preset` and `workflow sync` to share the exact dependency closure. Both report authors consume the same Skill from the shared library. Each frozen bundle includes the complete resources and digests. Attach pretraining and posttraining Skills to [custom domain reviewers](../../review/training.md) when needed.

@@ -1366,7 +1366,7 @@ _WORKSPACE_ENV_HEADING = "Workspace Execution Environment:"
 def _sample_campaign_time(run: dict, ctx: ExecContext, leaf: dict, policy: dict, window_started: float | None) -> None:
     if not _store.is_optimization_loop(run) or leaf["path"] != "root/execute":
         return
-    remaining = _remaining_wall_seconds(run, ctx, window_started)
+    remaining = remaining_wall_seconds(run, ctx, window_started)
     _, hard, _ = compute_leaf_timeouts({k: v["value"] for k, v in policy.items()}, remaining)
     node = run["node_states"][leaf["path"]]
     if (grant := node.get("timeout_grant")) and grant["round"] == run["round"]:
@@ -1979,26 +1979,17 @@ def _typed_failure_fields(doc: dict[str, Any]) -> tuple[str | None, dict[str, An
     return str(kind), dict(raw_diag) if isinstance(raw_diag, dict) else None
 
 
-def _trial_review_validator(
-    expected_candidate: str | None,
-    expected_comparator: str | None,
-) -> Callable[[dict[str, Any], dict[str, Any]], dict[str, Any] | None]:
-    def _validate(_document: dict[str, Any], result_document: dict[str, Any]) -> dict[str, Any] | None:
+def _review_validator(ticket: DispatchTicket) -> Callable[[dict, dict], dict | None]:
+    def validate(result: dict, delivery: dict) -> dict | None:
         try:
-            _agent_receipts.validate_trial_review_document(
-                result_document,
-                expected_candidate=expected_candidate,
-                expected_comparator=expected_comparator,
-            )
-        except _agent_receipts.InvalidTrialFeedbackError as error:
-            return {
-                "failure_kind": _agent_receipts.INVALID_TRIAL_FEEDBACK,
-                "error": str(error),
-                "diagnostic": error.diagnostic(),
-            }
+            _agent_receipts.validate_review_delivery(result, ticket.leaf["role"], ticket, delivery)
+        except (mcp.IncompleteResourceCoverageError, _agent_receipts.InvalidTrialFeedbackError) as error:
+            kind = (mcp.INCOMPLETE_EVIDENCE_DELIVERY if isinstance(error, mcp.IncompleteResourceCoverageError)
+                    else _agent_receipts.INVALID_TRIAL_FEEDBACK)
+            return {"failure_kind": kind, "error": str(error), "diagnostic": error.diagnostic()}
         return None
 
-    return _validate
+    return validate
 
 
 def outcome_from_custom_runner(
@@ -2140,7 +2131,7 @@ def transport_drop(message: str) -> bool:
     return bool(_TRANSPORT_DROP.search(message))
 
 
-def _native_transport_drop(output: Path) -> bool:
+def native_transport_drop(output: Path) -> bool:
     stderr = read_bounded_tail(output / "stderr.txt", 16384) or b""
     if transport_drop(stderr.decode(errors="replace")):
         return True
@@ -2167,17 +2158,17 @@ def _verified_failed_outcome(
     summary = str(run_meta.get("error") or terminal or "failed")
     if run_meta.get("subtree_cleanup") == "unconfirmed":
         return _reconciliation_outcome("needs_reconciliation", "Native process cleanup unconfirmed")
+    failure_kind, failure_diag = _typed_failure_fields(run_meta)
     if (state and run_meta.get("returncode") and not run_meta.get("failure_kind")
-            and _native_transport_drop(state.root / "runs" / target.agent_run_id)):
-        summary = f"Stream disconnected. {summary}"
+            and native_transport_drop(state.root / "runs" / target.agent_run_id)):
+        failure_diag = {"transport_drop": True}
     routing = run_meta.get("inference_routing") or {}
     guidance = ""
-    if routing.get("source") == "default-ignore-user-config" and (
+    if not failure_diag and routing.get("source") == "default-ignore-user-config" and (
         routing.get("ambient_custom_provider_ignored") or "workspace routing discovery failed" in summary
     ):
         guidance = f". {_CODEX_CONFIG_REMEDIATION}"
     summary = summary[:MAX_SUMMARY_CHARS - len(guidance)] + guidance
-    failure_kind, failure_diag = _typed_failure_fields(run_meta)
     return LeafOutcome(
         status="failed",
         summary=summary,
@@ -2308,7 +2299,7 @@ def _merge_in_flight_entries(run: dict[str, Any], new_entries: list[dict[str, An
     return [*existing, *new_entries]
 
 
-def _remaining_wall_seconds(
+def remaining_wall_seconds(
     run: dict[str, Any],
     ctx: ExecContext,
     window_started: float | None = None,
@@ -2491,7 +2482,7 @@ def _stage_prepared_inputs(
     ] = []
     try:
         for leaf, task, envelope, attempt_id, drop_binding in tasks:
-            if _remaining_wall_seconds(run, ctx, window_started) < 1.0:
+            if remaining_wall_seconds(run, ctx, window_started) < 1.0:
                 _cleanup_staged_input_dirs(staged_dirs, run, initial_input_seq)
                 return None
             input_dir = _store.allocate_input_dir(ctx.run_dir, run, leaf)
@@ -2529,7 +2520,7 @@ def _stage_prepared_inputs(
             )
             prepared_items.append((leaf, input_dir, task, prepared, attempt_id, spilled, ws_artifacts, drop_binding))
         sampled_at = measure_tick(ctx.clock)
-        remaining = _remaining_wall_seconds(run, ctx, window_started)
+        remaining = remaining_wall_seconds(run, ctx, window_started)
         if remaining < 1.0:
             _cleanup_staged_input_dirs(staged_dirs, run, initial_input_seq)
             return None
@@ -3024,6 +3015,7 @@ def _book_prepared_tickets(
                 "grant_sha256": ticket.grant_sha256,
                 "mode": ticket.mode,
                 "hard_timeout_seconds": ticket.hard_timeout_seconds,
+                "timeout_grant": run["node_states"][ticket.leaf["path"]].get("timeout_grant"),
                 "inactivity_timeout_seconds": ticket.inactivity_timeout if "capability" not in ticket.leaf else None,
                 "timeout_sources": ticket.timeout_sources,
                 "batch_size": len(tickets),
@@ -3289,7 +3281,7 @@ def prepare_tickets_locked(
 ) -> list[DispatchTicket] | None:
     """Persist durable pre-dispatch identity under .state.lock for one or more independent leaves."""
     tool_nodes.verify_open_round(ctx.run_dir, run)
-    if _remaining_wall_seconds(run, ctx, window_started) < 1.0:
+    if remaining_wall_seconds(run, ctx, window_started) < 1.0:
         return None
     owner_recorded = "owner_clock" in run
     if owner_recorded:
@@ -3502,11 +3494,7 @@ def _invoke_agent_backend(
                 run_env = {**os.environ, "ERGORA_WORKSPACE_DIR": str(ticket.workspace_dir)}
                 if ticket.round_evidence_dir is not None:
                     run_env["ERGORA_ROUND_EVIDENCE_DIR"] = str(ticket.round_evidence_dir)
-            post_validate = (
-                _trial_review_validator(ticket.expected_trial_candidate, ticket.expected_trial_comparator)
-                if ticket.trial_review
-                else None
-            )
+            post_validate = _review_validator(ticket) if ticket.trial_review or ticket.mode == "task-mcp" else None
             result_doc = agent_runs.run_input(
                 ctx.state,
                 ticket.project,

@@ -170,8 +170,10 @@ def test_live_actionable_rejection_needs_read(campaign, monkeypatch, claim):
 
     monkeypatch.setattr(AntigravityBackend, "command", command)
     run = engine.start_run(state, raw_config={**config, "budget": {"max_rounds": 1}})
-    assert run["status"] == "needs_reconciliation"
+    assert run["status"] == "failed" and not run["reconciliation"], run["stop_reason"]
+    assert run["node_states"]["root/review"]["failure_kind"] == "incomplete_evidence_delivery"
     assert "read receipt" in run["stop_reason"]
+    assert engine.is_retry_target_eligible(state, run, "root/review")
 
 
 def test_rollback_checks_abandoned_head_under_lock(campaign):

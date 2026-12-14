@@ -1064,8 +1064,6 @@ def normalize_config(raw: dict[str, Any], *, require_goal: bool = False) -> dict
         "checkpoints": checkpoints,
         "inputs": inputs,
     }
-    if result["routing"].get("swap_review_models") and workflow != "engineering-review":
-        raise ValueError("routing.swap_review_models requires the engineering-review preset")
     _apply_optional_config_fields(raw, result)
     return result
 

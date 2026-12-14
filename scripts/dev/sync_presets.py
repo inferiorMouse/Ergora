@@ -261,13 +261,12 @@ def main() -> int:
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument('--check', action='store_true', help='show stale pins and exit nonzero if any differ')
     action.add_argument('--write', action='store_true', help='update pins and advance changed definitions by one patch')
-    action.add_argument('--check-changed-skills', action='store_true', help='verify Skill changes and dependent pins against --base')
-    parser.add_argument('--base', help='Git ref for --check-changed-skills')
+    parser.add_argument('--base', help='compare Skills and dependent pins against this Git ref with --check')
     parser.add_argument('--root', type=Path, default=REPO / PRESETS, help='preset source directory')
     parser.add_argument('--baseline', type=Path, help='immutable release preset directory (default: Git HEAD)')
     args = parser.parse_args()
-    if args.check_changed_skills != bool(args.base) or (args.base and args.baseline):
-        parser.error('use --check-changed-skills with --base REF and without --baseline')
+    if args.base is not None and (not args.check or not args.base or args.baseline):
+        parser.error('use --check --base REF without --baseline')
     try:
         with tempfile.TemporaryDirectory(prefix='preset-sync-') as scratch:
             baseline = committed_presets(Path(scratch) / 'base', args.base) if args.base else args.baseline

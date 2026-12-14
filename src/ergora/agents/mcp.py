@@ -2376,13 +2376,13 @@ def _build_server(view: ResourceView, observe=None):
 
     has_context = any(uri.startswith("context/") for uri in view.external)
 
-    @wraps(_SymbolReadArguments if has_repo or has_context else _ReadArguments)
+    @wraps(_SymbolReadArguments if has_repo or has_context or view.packet_files else _ReadArguments)
     def read_resource(**arguments):
         return view.read(**arguments)
 
     description = _read_tool_description(view.max_response_bytes)
-    if has_context:
-        description += " Use symbol for indexed Python context files."
+    if has_context or view.packet_files:
+        description += " Use symbol for granted Python files under context/ or packet/."
     if has_repo:
         description += " For repo/ files use symbol from outline instead of offset or line selectors."
     server.add_tool(_client_errors(view.list), name="list", description=_LIST_TOOL_DESCRIPTION, annotations=annotations)
@@ -2804,7 +2804,7 @@ def native_receipt(raw: bytes, audit: Path, scope_sha256: str, *, expected_tools
     }
 
 
-def _validated_read_range(files: dict, event: dict) -> tuple[str, tuple[int, int]] | None:
+def validated_read_range(files: dict, event: dict) -> tuple[str, tuple[int, int]] | None:
     if event.get('method') != 'tools/call' or event.get('success') is not True or event.get('tool') != 'read':
         return None
     read = event.get('read')
@@ -2843,7 +2843,7 @@ def _external_delivery(event: dict, resources: dict) -> bool:
         if receipt["artifact_sha256"] != handle["sha256"] or receipt["derived_index_sha256"] != expected_index:
             raise ValueError("External query receipt differs from its fixed scope")
     else:
-        _validated_read_range({uri: {"size": handle["size_bytes"], "sha256": handle["sha256"]}}, event)
+        validated_read_range({uri: {"size": handle["size_bytes"], "sha256": handle["sha256"]}}, event)
     return True
 
 
@@ -2921,17 +2921,7 @@ def _verified_repo_operation(event: dict, verifier: _GitAuditVerifier | None, re
         if event["operation"]["uri"] not in repo_files:
             raise ValueError("Outline differs from its fixed scope")
     else:
-        delivered = _validated_read_range(repo_files, event)
-        if delivered is None:
-            raise ValueError("Missing repository read receipt")
-        uri, (start, end) = delivered
-        if uri not in snapshots:
-            item = repo_files[uri]
-            snapshots[uri] = _SnapshotResource(Path(repo["root"]), uri.removeprefix("repo/"),
-                                               item["size"], item["sha256"], sealed=True)
-        if (event["operation"].get("offset") != start or event["operation"].get("uri") != uri
-                or hashlib.sha256(snapshots[uri].read(start, end)).hexdigest() != event["read"].get("slice_sha256")):
-            raise ValueError("Repository slice differs from its fixed scope")
+        _verify_snapshot_read(event, repo_files, snapshots, repo)
     return True
 
 
@@ -2939,18 +2929,24 @@ def _verified_packet_read(event: dict, files: dict, snapshots: dict) -> bool:
     read = event.get("read")
     if not isinstance(read, dict) or read.get("kind") != "packet_file":
         return False
-    delivered = _validated_read_range(files, event)
+    _verify_snapshot_read(event, files, snapshots)
+    return True
+
+
+def _verify_snapshot_read(event: dict, files: dict, snapshots: dict, repo: dict | None = None) -> None:
+    label = "Repository" if repo else "Packet"
+    delivered = validated_read_range(files, event)
     if delivered is None:
-        raise ValueError("Missing packet read receipt")
+        raise ValueError(f"Missing {label.lower()} read receipt")
     uri, (start, end) = delivered
     entry = files[uri]
     if uri not in snapshots:
-        snapshots[uri] = _SnapshotResource(Path(entry["root"]), entry["git_object"], entry["size"], entry["sha256"], sealed=True)
+        root, name = (repo["root"], uri.removeprefix("repo/")) if repo else (entry["root"], entry["git_object"])
+        snapshots[uri] = _SnapshotResource(Path(root), name, entry["size"], entry["sha256"], sealed=True)
     op = event.get("operation", {})
     if (op.get("offset") != start or op.get("uri") != uri
-            or hashlib.sha256(snapshots[uri].read(start, end)).hexdigest() != read.get("slice_sha256")):
-        raise ValueError("Packet slice differs from its fixed scope")
-    return True
+            or hashlib.sha256(snapshots[uri].read(start, end)).hexdigest() != event["read"].get("slice_sha256")):
+        raise ValueError(f"{label} slice differs from its fixed scope")
 
 
 def _scoped_reads(scope: dict, events: list[dict]):
@@ -2976,7 +2972,7 @@ def _scoped_reads(scope: dict, events: list[dict]):
                     # Repository reads need delivery proof but never count as attachment spans.
                     yield event["read"]["uri"], None, event["operation"]["output_sha256"]
                 continue
-            if (delivered := _validated_read_range(scope["files"], event)) is not None:
+            if (delivered := validated_read_range(scope["files"], event)) is not None:
                 op = event.get("operation")
                 yield delivered[0], delivered[1], op.get("output_sha256") if isinstance(op, dict) else None
     finally:
@@ -3007,14 +3003,20 @@ def _continuous_coverage_end(intervals: list[tuple[int, int]]) -> int:
     return end
 
 
-def complete_external_read(record: dict | None, artifact: dict) -> bool:
-    """Check the validated delivered ranges for one sealed artifact obligation."""
-    size = artifact.get("size")
-    return bool(
-        record and type(size) is int and size > 0 and record.get("size") == size
-        and record.get("sha256") == artifact["sha256"]
-        and _continuous_coverage_end(record.get("intervals", [])) == size
-    )
+def require_external_read(record: dict | None, artifact: dict, subject: str) -> None:
+    """Reject proven gaps separately from inconsistent artifact identities."""
+    size, uri = artifact["size"], artifact["uri"]
+    if (type(size) is not int or size <= 0 or (record is not None and
+            (record.get("size") != size or record.get("sha256") != artifact["sha256"]))):
+        raise ValueError(f"Workspace read receipt differs from sealed artifact {uri}")
+    end = _continuous_coverage_end(record["intervals"] if record else [])
+    if end > size:
+        raise ValueError(f"Workspace read receipt exceeds sealed artifact {uri}")
+    if end < size:
+        raise IncompleteResourceCoverageError(
+            f"{subject} without a verified task-mcp read receipt for workspace artifact {uri}",
+            missing=[dict(uri=uri, size=size, covered_bytes=end, missing_bytes=size - end)],
+        )
 
 
 def verify_reads(scope: dict, audit: bytes, *, delivered_output_digests: frozenset[str] | None = None) -> dict:
@@ -3041,6 +3043,8 @@ def verify_reads(scope: dict, audit: bytes, *, delivered_output_digests: frozens
             continue
         if span is not None and uri in ranges:
             ranges[uri].append(span)
+    if missing_repo:
+        raise ValueError("Repository read lacks intact native delivery")
     coverage = {}
     missing: list[dict[str, Any]] = []
     for uri in sorted(ranges):
@@ -3048,12 +3052,7 @@ def verify_reads(scope: dict, audit: bytes, *, delivered_output_digests: frozens
         end = _continuous_coverage_end(intervals)
         req_size = int(required[uri]['size'])
         if not intervals or end != req_size:
-            missing.append({
-                "uri": uri,
-                "size": req_size,
-                "covered_bytes": end,
-                "missing_bytes": max(0, req_size - end),
-            })
+            missing.append(dict(uri=uri, size=req_size, covered_bytes=end, missing_bytes=max(0, req_size - end)))
         else:
             coverage[uri] = {'sha256': required[uri]['sha256'], 'size': req_size, 'covered_bytes': end}
     if missing:
@@ -3061,8 +3060,6 @@ def verify_reads(scope: dict, audit: bytes, *, delivered_output_digests: frozens
             'Required scoped resource was not completely read: ' + missing[0]['uri'],
             missing=missing,
         )
-    if missing_repo:
-        raise ValueError("Repository read lacks intact native delivery")
     basis = ('Complete sealed inline material and intact native read responses matched to server receipts'
              if delivered_output_digests is not None
              else 'Complete sealed inline material and continuous successful native read responses')

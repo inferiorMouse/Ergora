@@ -1,12 +1,8 @@
 """Offline pure-stdlib Python diff-hunk AST branch-hotspot analysis for review packets.
 
-Consumes an already-verified review packet mapping (as returned by
-``ergora.development.review.packets.read``) without touching the filesystem,
-network, or packet hashes. Uses an explicit iterative stack walker (no
-recursive ``ast.NodeVisitor``), bounded Myers line diffing (immune to cubic
-``difflib`` DoS), hard byte/line/node/depth bounds, and emits only sanitized
-structural metadata (never raw source lines or docstrings) capped to the
-configured UTF-8 JSON budget.
+Consumes a verified review packet without reading files or accessing the network.
+Bounded Myers diffs and an iterative AST walk emit only structural metadata
+within the configured UTF-8 JSON budget.
 """
 
 from __future__ import annotations
@@ -21,6 +17,8 @@ from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
+
+from ergora.storage.git import classify_change_path
 
 SCHEMA_VERSION = 1
 AUTHORITY_EFFECT = "none"
@@ -141,7 +139,7 @@ def _trim_common_edges(before: list[str], after: list[str]) -> tuple[int, int]:
     return prefix, suffix
 
 
-def _backtrack_myers_inserts(trace: list[dict[int, int]], n: int, m: int) -> set[int]:
+def _backtrack_myers_inserts(trace: list[dict[int, int]], n: int, m: int, deletions: set[int]) -> set[int]:
     inserted: set[int] = set()
     x, y = n, m
     for d in range(len(trace) - 1, 0, -1):
@@ -153,16 +151,19 @@ def _backtrack_myers_inserts(trace: list[dict[int, int]], n: int, m: int) -> set
         prev_y = prev_x - prev_k
         if moved_down:
             inserted.add(prev_y)
+        else:
+            deletions.add(prev_y)
         x, y = prev_x, prev_y
     return inserted
 
 
-def _myers_inserted_indices(before: list[str], after: list[str]) -> set[int] | None:
+def _myers_inserted_indices(before: list[str], after: list[str], deletions: set[int]) -> set[int] | None:
     """Return 0-based indices inserted/replaced in ``after``, or ``None`` if edit distance exceeds cap."""
     n, m = len(before), len(after)
     if n == 0:
         return set(range(m))
     if m == 0:
+        deletions.add(0)
         return set()
     if abs(n - m) > MAX_MYERS_EDIT_DISTANCE:
         return None
@@ -180,24 +181,26 @@ def _myers_inserted_indices(before: list[str], after: list[str]) -> set[int] | N
                 y += 1
             v[k] = x
             if x >= n and y >= m:
-                return _backtrack_myers_inserts(trace, n, m)
+                return _backtrack_myers_inserts(trace, n, m, deletions)
     return None
 
 
-def _diff_modified_lines(before_lines: list[str], after_lines: list[str]) -> tuple[set[int] | None, str | None]:
+def _diff_modified_lines(before_lines: list[str], after_lines: list[str], removed: set[int]) -> tuple[set[int] | None, str | None]:
     if before_lines == after_lines:
         return set(), None
     prefix, suffix = _trim_common_edges(before_lines, after_lines)
     mid_before = before_lines[prefix : len(before_lines) - suffix]
     mid_after = after_lines[prefix : len(after_lines) - suffix]
-    local_indices = _myers_inserted_indices(mid_before, mid_after)
+    deletions: set[int] = set()
+    local_indices = _myers_inserted_indices(mid_before, mid_after, deletions)
+    removed.update(prefix + offset for offset in deletions)
     if local_indices is None:
         return None, "diff-edit-limit"
     changed = {prefix + idx + 1 for idx in local_indices if _is_code_line(after_lines[prefix + idx])}
     return changed, None
 
 
-def _changed_after_lines(before_text: str | None, after_text: str) -> tuple[set[int] | None, str | None]:
+def _changed_after_lines(before_text: str | None, after_text: str, removed: set[int]) -> tuple[set[int] | None, str | None]:
     """Return 1-based non-blank/non-comment line numbers added or modified in ``after_text``."""
     after_lines = _bounded_physical_lines(after_text)
     if after_lines is None:
@@ -209,7 +212,7 @@ def _changed_after_lines(before_text: str | None, after_text: str) -> tuple[set[
     before_lines = _bounded_physical_lines(before_text)
     if before_lines is None:
         return None, "file-too-large"
-    return _diff_modified_lines(before_lines, after_lines)
+    return _diff_modified_lines(before_lines, after_lines, removed)
 
 
 def _parse_python_module(source_text: str) -> tuple[ast.Module | None, str | None]:
@@ -422,10 +425,11 @@ _Score = tuple[list[dict[str, Any]], str | None, Counter[str]]
 
 
 def _score_python_content(before_text: str | None, after_text: str, is_test: bool) -> _Score:
-    changed_lines, diff_error = _changed_after_lines(before_text, after_text)
+    removed: set[int] = set()
+    changed_lines, diff_error = _changed_after_lines(before_text, after_text, removed)
     if diff_error is not None or changed_lines is None:
         return [], diff_error or "file-too-large", Counter()
-    if not changed_lines:
+    if not changed_lines and not (is_test and removed):
         return [], None, Counter()
     tree, parse_error = _parse_python_module(after_text)
     if parse_error is not None or tree is None:
@@ -462,7 +466,7 @@ def _score_python_content(before_text: str | None, after_text: str, is_test: boo
             }
         )
     entries.sort(key=_content_hotspot_sort_key)
-    return entries, None, _test_hygiene(tree, anchors, changed_lines, sorted_changed) if is_test else Counter()
+    return entries, None, _test_hygiene(tree, anchors, changed_lines, sorted(changed_lines | removed)) if is_test else Counter()
 
 
 def _content_cache_key(oid: str | None, text: str | None) -> tuple[str, Any] | None:
@@ -652,7 +656,7 @@ def analyze_review_packet(
         if source_err is not None or source is None:
             skipped_python.append({"path": safe_path, "reason": source_err or "missing-blob-text"})
             continue
-        is_test = rel_path.rsplit("/", 1)[-1].startswith("test_") or rel_path.endswith("_test.py")
+        is_test = classify_change_path(rel_path) == "test"
         key = (is_test, *source.cache_key)
         if key not in analysis_cache:
             analysis_cache[key] = _score_python_content(source.before_text, source.after_text, is_test)

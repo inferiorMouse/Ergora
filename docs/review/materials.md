@@ -53,7 +53,7 @@ ergora run review plan PROJECT_DIR --repository-id PROJECT \
   --max-diff-bytes 150000 --max-files 20 --emit-slices
 ```
 
-The example shows the default limits. Use `--comparison base` for a direct comparison. `plan.json` counts each change once, including both names of a rename. It packs changed Python dependencies and shared configuration first, keeps cycles together and favors nearby files and test pairs. Check `oversize_indivisible` and `exceeded_limits` for files or cycles that cannot fit. The planner accepts up to 20,000 changes and 128 MiB of combined Git output.
+The example shows the default limits. Use `--comparison base` for a direct comparison. `plan.json` counts each change once, including both names of a rename. It packs changed Python dependencies and shared configuration first, keeps cycles together and favors nearby files and test pairs. Check `oversize_indivisible` and `exceeded_limits` for files or cycles that cannot fit. The planner accepts up to 20,000 changes and 128 MiB of combined Git output. When Git skips exhaustive rename detection, `limitations` includes `rename_detection_truncated`. Unmatched deletions and additions remain separate inventory entries.
 
 `interface_index.json` lists paths, public Python declarations and analysis limits. Check unresolved imports and omitted syntax. Python analysis covers up to 256 KiB per changed head file and 32 MiB total. Each proposed slice needs its own build and tests.
 

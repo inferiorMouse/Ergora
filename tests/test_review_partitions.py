@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import sys
 from collections import Counter
 
 import pytest
@@ -56,14 +57,16 @@ def _group_paths(data):
 
 
 @pytest.mark.parametrize("fmt", ["sha1", "sha256"])
-def test_plan_reproduces_candidate_tree_and_binds_sorted_inventory(tmp_path, fmt):
+@pytest.mark.parametrize("name", ["weird 名.md", pytest.param("weird \t名.md", marks=pytest.mark.skipif(
+    sys.platform == "win32", reason="Tabs are not portable filenames"))])
+def test_plan_reproduces_candidate_tree_and_binds_sorted_inventory(tmp_path, fmt, name):
     repo = _repository(tmp_path, fmt)
     body = "".join(f"value_{i} = {i}\n" for i in range(40))
     base = _snapshot(repo, {"a.py": body, "b.py": "pure\n", "c.py": "gone\n", "d.sh": "echo ok\n"})
     git(repo, "update-index", "--chmod=+x", "d.sh")
     git(repo, "config", "core.filemode", "false")
     head = _snapshot(repo, {"a.py": None, "b.py": None, "c.py": None, "modified.py": body + "extra = 1\n",
-                            "new.py": "pure\n", "weird \t名.md": "docs\n", "image.bin": b"x\x00y",
+                            "new.py": "pure\n", name: "docs\n", "image.bin": b"x\x00y",
                             "generated/keys.py": "A = 1\n", "tests/test_app.py": "def test_app(): pass\n"})
     dest = tmp_path / "result"
     data = _plan(repo, base, head, dest, emit_slices=True, max_files=2)
@@ -71,7 +74,7 @@ def test_plan_reproduces_candidate_tree_and_binds_sorted_inventory(tmp_path, fmt
     Draft202012Validator(json.loads((DATA_ROOT / "schemas/review-plan.json").read_bytes())).validate(data)
     changes = {c["new_path"] or c["old_path"]: c for c in data["changes"]}
     expected = {"modified.py": "prod_code", "new.py": "rename_only", "c.py": "prod_code", "d.sh": "prod_code",
-                "weird \t名.md": "docs_config", "image.bin": "binary", "generated/keys.py": "generated_or_lock",
+                name: "docs_config", "image.bin": "binary", "generated/keys.py": "generated_or_lock",
                 "tests/test_app.py": "test"}
     assert {p: c["category"] for p, c in changes.items()} == expected
     assert changes["c.py"]["new_path"] is None and changes["image.bin"]["added"] is None
@@ -136,7 +139,7 @@ def test_diverged_comparison_cli_and_existing_destination(tmp_path, comparison):
 def test_multiple_merge_bases_require_explicit_comparison(tmp_path, comparison):
     repo, _, options = make_packet_source(tmp_path)
     left, right = options["base"], options["head"]
-    tips = [git(repo, "commit-tree", a + "^{tree}", "-p", a, "-p", b, "-m", "join").decode().strip()
+    tips = [git(repo, "-c", "user.name=Tester", "-c", "user.email=test@example.org", "commit-tree", a + "^{tree}", "-p", a, "-p", b, "-m", "join").decode().strip()
             for a, b in [(left, right), (right, left)]]
     dest = tmp_path / "result"
     if comparison == "merge-base":
@@ -254,3 +257,21 @@ def test_unattachable_patch_and_gitlink_remain_accounted_for(tmp_path, content):
     assert not result["slices"][0]["evidence_attachable"]
     assert any("submodule" in note for note in result["limitations"])
     assert content in (dest / "slices/s0001.patch").read_bytes()
+
+
+def test_rename_limit_warning_preserves_inventory_and_reports_limitation(tmp_path):
+    repo = _repository(tmp_path)
+    git(repo, "config", "diff.renameLimit", "1")
+    before = {f"old{i}.py": f"x = {i}\n" for i in range(3)}
+    base = _snapshot(repo, before)
+    after = {f"new{i}.py": f"y = {i}\n" for i in range(3)}
+    head = _snapshot(repo, dict.fromkeys(before) | after)
+    data = _plan(repo, base, head, tmp_path / "result")
+    assert "rename_detection_truncated" in data["limitations"]
+    assert set().union(*_group_paths(data)) == before.keys() | after.keys()
+    assert len(data["changes"]) == 6
+    git(repo, "config", "diff.renameLimit", "100")
+    (repo / ".gitattributes").write_text("*.py -invalid!name\n")
+    invalid = _snapshot(repo, {"other.py": "pass\n"})
+    with pytest.raises(ValueError, match="Git material read failed"):
+        _plan(repo, base, invalid, tmp_path / "invalid")

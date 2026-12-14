@@ -683,23 +683,32 @@ def test_composition_input_project_bindings_and_provider_switch_audit(tmp_path, 
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity headless invocation requires Linux")
-@pytest.mark.parametrize("preset", ["engineering-review"])
+@pytest.mark.parametrize("preset", ["engineering-review", "nested"])
 def test_standalone_graph_supports_leaf_overrides(tmp_path, monkeypatch, preset):
+    from fixtures.autopilot_support import install_training_dag
+
     state, _ = _init_project(tmp_path)
-    installed = workflows.install_preset(state, preset)
-    root = workflows.get(state, installed["root"]["id"], installed["root"]["version"])["definition"]
+    if preset == "nested":
+        identity = install_training_dag(state, tmp_path / "dag", require_flow_map=False)
+        root = workflows.get(state, identity, "1.0.0")["definition"]
+    else:
+        installed = workflows.install_preset(state, preset)
+        root = workflows.get(state, installed["root"]["id"], installed["root"]["version"])["definition"]
     grant = {"schema_version": 1, "permissions": root["permissions"], "limits": root["limits"]}
     manifest = workflows.prepare_manifest(state.root, root["id"], root["version"], grant, tmp_path / "manifest")
     graph = workflows.inspect_manifest(Path(manifest["path"]), material=True)["composition"]
     first, second, *_ = (item for item in graph["instances"] if item["kind"] == "agent")
     claude_leaf, gemini_leaf = first["path"], second["path"]
+    if preset == "nested":
+        assert claude_leaf == "root/flow/map"
+        gemini_leaf = "root/measurement/review"
 
     dispatched: list[tuple[str, list[str]]] = []
 
     def fake_run(argv, cwd, output, *_args, **_kwargs):
         dispatched.append((argv[0], list(argv)))
         output.mkdir()
-        is_reviewer = any("gemini-2.5-pro" in str(tok) for tok in argv) or preset == "engineering-review"
+        is_reviewer = preset == "engineering-review" or "root/measurement/review" in str(_kwargs.get("stdin", _args))
         payload: dict = {"summary": "Review ok", "artifacts": {"response": "Verified"}}
         if is_reviewer:
             payload["decision"] = "approve"
@@ -722,6 +731,9 @@ def test_standalone_graph_supports_leaf_overrides(tmp_path, monkeypatch, preset)
         claude_leaf: {"tool": "claude-code", "model": "claude-sonnet-4-6", "effort": "max"},
         "role:reviewer": {"tool": "antigravity-cli", "model": "gemini-2.5-pro", "effort": "xhigh"},
     }
+    if preset == "nested":
+        overrides["*"] = {"tool": "claude-code", "model": "claude-sonnet-4-6", "effort": "max"}
+        overrides["role:performance-analyst"] = overrides["role:reviewer"]
     from ergora.interfaces.composition_preview import preview
 
     report = preview(state.root, root["id"], root["version"], grant, {

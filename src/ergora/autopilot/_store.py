@@ -47,7 +47,7 @@ from ergora.autopilot._types import (
     StartOptions,
 )
 from ergora.definitions import workflows as workflow_definitions
-from ergora.development.review import findings, preflight
+from ergora.development.review import findings, ledger, preflight
 from ergora.development.review import packets as review_packets
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore, VerifiedBlockFile
 from ergora.storage.assets import (
@@ -1405,7 +1405,7 @@ def verify_workspace_artifact_grants(
         if verify:
             LocalReadOnlyArtifactStore().verify(handle, grant_root=ws_root, block_table_dir=tables, verify_all_blocks=True)
         resources[uri] = {"handle": handle, "grant_root": str(ws_root), "block_table_dir": str(tables)}
-        receipt = _workspace._verify_and_extract_embedded_receipt(ws_root, handle["locator"], item["sha256"], size)
+        receipt = _workspace.verify_and_extract_embedded_receipt(ws_root, handle["locator"], item["sha256"], size)
         for member in _workspace.evidence_handles(ws_root, receipt, verify=verify).values():
             total_bytes += member["size_bytes"]
             if total_bytes > MAX_SPILLED_UPSTREAM_BYTES:
@@ -2768,7 +2768,7 @@ def bind_frozen_review_requirements(
     checked = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True)
     if checked["digest"] != run["manifest_digest"] or checked["manifest"]["preview_sha256"] != run["preview_sha256"]:
         raise ValueError(f"Autopilot run {run['run_id']} frozen manifest digest mismatch on disk")
-    if findings.engineering(checked["manifest"].get("root")) != findings.engineering(run.get("workflow")):
+    if findings.engineering(checked["composition"]) != findings.engineering(run.get("workflow")):
         raise ValueError("Review contract differs from frozen manifest")
     verify_leaf_skill_bindings(checked, run)
     instances = [instance for instance in checked["composition"]["instances"] if instance["kind"] in {"agent", "tool"}]
@@ -3204,10 +3204,8 @@ def _verify_completed_final_decision_core(
     auto_accepted = (
         final_mode == "auto"
         and acc_passed
-        and (
-            (report.get("all_reviews_approved") is True and expected_all_approved)
-            or readonly_reviewless_auto
-        )
+        and ledger.settled(run.get("initial_context", {}), report)
+        and ((report.get("all_reviews_approved") is True and expected_all_approved) or readonly_reviewless_auto)
     )
     if not (human_accepted or auto_accepted):
         raise ValueError(

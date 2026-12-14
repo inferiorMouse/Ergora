@@ -1251,7 +1251,7 @@ def test_skill_hygiene_rejects_invalid_updates(preset_copy, damage, error):
             'asset': raw + b'`assets/template.md`\n', 'nested': raw + b'`docs/guide.md`\n',
             'command': raw + b'`scripts/missing.py --verify`\n',
         }[damage])
-    assert error in _sync_presets('--check-changed-skills', '--base', 'HEAD', '--root', preset_copy, expected=2)
+    assert error in _sync_presets('--check', '--base', 'HEAD', '--root', preset_copy, expected=2)
 
 
 @pytest.mark.parametrize('preset', ['training-optimization-loop', 'training-optimization-fork'])

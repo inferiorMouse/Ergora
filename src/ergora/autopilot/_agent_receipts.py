@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ergora.agents import runs as agent_runs
-from ergora.agents.mcp import INCOMPLETE_EVIDENCE_DELIVERY, complete_external_read
+from ergora.agents.mcp import INCOMPLETE_EVIDENCE_DELIVERY, require_external_read
 from ergora.autopilot import _evidence, _projections, _provenance, _store, _workspace, benchmark, profiles
 from ergora.autopilot._rounds import load_round_history_entry
 from ergora.autopilot._types import (
@@ -19,6 +19,7 @@ from ergora.autopilot._types import (
     MAX_RESPONSE_EXCERPT_CHARS,
     MAX_SUMMARY_CHARS,
     REQUEST_CHANGES_TOKENS,
+    DispatchTicket,
     RunVerificationPolicy,
 )
 from ergora.definitions import workflows as workflow_definitions
@@ -782,8 +783,11 @@ def verify_host_validation_receipt(
     else:
         if state is None or not policy.mcp_identity or policy.mode != "task-mcp":
             raise ValueError("Missing read-only Task MCP reservation")
+        artifacts = (observed["input"].get("leaf_envelope") or {}).get("workspace_artifacts")
         receipt = agent_runs.verify_task_mcp_incomplete_delivery_receipt(
             state, record["project"], record["id"], input_digest=record["input_digest"], **policy.mcp_identity,
+            verify_external=lambda reads: validate_review_delivery(result["document"], record["role"], policy,
+                                                                   {"workspace_artifacts": artifacts, "external_reads": reads}),
         )
         message, diagnostic = receipt["error"], {"missing_resources": receipt["missing_resources"]}
     if (record.get("error") != message or record.get("failure_diagnostic") != diagnostic
@@ -821,44 +825,40 @@ def compaction_coverage(run: dict, leaf: dict) -> bool:
     return any(s.removeprefix("project:").partition("@")[0] == "ergora-mr-compaction" for s in selectors)
 
 
+def validate_review_delivery(result: dict, role: str, policy: DispatchTicket | RunVerificationPolicy, delivery: dict) -> None:
+    trial = validate_trial_review_document(result, expected_candidate=policy.expected_trial_candidate,
+        expected_comparator=policy.expected_trial_comparator) if policy.trial_review else None
+    if delivery:
+        verify_workspace_artifact_reads(delivery, delivery["workspace_artifacts"], role=role,
+            verdict=extract_dict_fields(result)[1], required_coverage=policy.required_coverage, trial=trial)
+
+
 def verify_workspace_artifact_reads(
-    verified_mcp: dict[str, Any] | None,
-    workspace_artifacts: list[dict[str, Any]] | None,
-    *,
-    role: str,
-    verdict: str | None,
-    require_repo_view: bool = False,
-    repo_view_granted: bool | None = None,
-    trial: dict | None = None,
-    required_coverage: bool = False,
+    verified_mcp: dict | None, workspace_artifacts: list[dict] | None, *, role: str, verdict: str | None,
+    require_repo_view: bool = False, repo_view_granted: bool | None = None,
+    trial: dict | None = None, required_coverage: bool = False,
 ) -> None:
     """Bind approvals and actionable experiment findings to the original workspace reads."""
     actionable = trial and (
         trial.get("candidate_disposition") == "advance_incumbent"
         or trial.get("falsified_constraints") or trial.get("measured_delta_summary")
     )
-    if not (required_coverage or actionable or role == "compactor" or (role == "reviewer" and verdict == "approve")):
+    if not (required_coverage or actionable or (role == "reviewer" and verdict == "approve")):
         return
-    action = "approved" if verdict == "approve" else "reported experiment findings"
+    subject = ("Reviewer reported experiment findings" if actionable else
+               "Compaction leaf responded" if required_coverage else "Reviewer approved")
     if actionable and not workspace_artifacts:
         raise ValueError("Experiment claims require a verified workspace read receipt")
     if (workspace_artifacts or require_repo_view) and verified_mcp is None:
-        raise ValueError(f"Reviewer {action} without a verified task-mcp receipt")
-    reads = verified_mcp.get("external_reads") if isinstance(verified_mcp, dict) else None
-    if not isinstance(reads, dict):
-        reads = {}
-    for item in workspace_artifacts or ():
-        uri = item["uri"]
-        if uri.startswith("workspace/evidence-"):
-            continue
-        if not complete_external_read(reads.get(uri), item):
-            raise ValueError(
-                f"Reviewer {action} without a verified task-mcp read receipt for workspace artifact {uri}",
-            )
+        raise ValueError(f"{subject} without a verified task-mcp receipt")
     if require_repo_view and repo_view_granted is not True:
-        raise ValueError(
-            f"Reviewer {action} without an available read-only candidate repo/ snapshot",
-        )
+        raise ValueError(f"{subject} without an available read-only candidate repo/ snapshot")
+    reads = (verified_mcp or {}).get("external_reads")
+    for item in workspace_artifacts or ():
+        if not item["uri"].startswith("workspace/evidence-"):
+            if not isinstance(reads, dict):
+                raise ValueError("Missing verified external read receipts")
+            require_external_read(reads.get(item["uri"]), item, subject)
 
 
 def _verify_workspace_artifact_sources(

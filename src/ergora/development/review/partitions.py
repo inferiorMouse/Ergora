@@ -7,6 +7,7 @@ import os
 import re
 import tempfile
 from collections import Counter, defaultdict
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from graphlib import TopologicalSorter
 from importlib.util import resolve_name
@@ -16,7 +17,7 @@ from ergora._paths import DATA_ROOT
 from ergora.configuration.validation import validate
 from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
 from ergora.storage.assets import publish_directory
-from ergora.storage.git import GitMaterials
+from ergora.storage.git import GitChange, GitMaterials, parse_diff
 
 DEFAULT_LIMITS = {"target_loc": 1500, "max_loc": 2500, "max_diff_bytes": 150000, "max_files": 20}
 _SHARED = {"pyproject.toml", "setup.cfg", "package.json", "tsconfig.json", "Cargo.toml", "go.mod",
@@ -33,96 +34,40 @@ class ReviewRange:
     comparison: str = "merge-base"
 
 
-def _identity(reader, selection: ReviewRange):
+def _identity(reader: GitMaterials, selection: ReviewRange) -> dict:
     base, head, comparison = selection.base, selection.head, selection.comparison
     if not selection.repository_id.strip():
         raise ValueError("Review plan requires a repository identity")
-    fmt = reader.read("rev-parse", "--show-object-format").decode("ascii").strip()
-    length = {"sha1": 40, "sha256": 64}.get(fmt)
-    for oid in (base, head):
-        if not length or not re.fullmatch(f"[0-9a-f]{{{length}}}", oid):
-            raise ValueError("Review requires full lowercase commit IDs")
-        if reader.read("cat-file", "-t", oid).strip() != b"commit":
-            raise ValueError("Review requires local commit objects")
-    diff_base = base
-    if comparison == "merge-base":
-        bases = reader.read("merge-base", "--all", base, head).decode("ascii").splitlines()
-        if len(bases) != 1:
-            raise ValueError("Review requires a unique merge-base")
-        diff_base = bases[0]
-    elif comparison != "base":
-        raise ValueError("Unknown comparison")
+    fmt, diff_base = reader.resolve_commit_range(base, head, comparison)
     return dict(schema_version=1, repository_id=selection.repository_id, object_format=fmt, base=base,
                 diff_base=diff_base, head=head, comparison=comparison, classification_policy=1)
 
 
-def _test_stem(path):
+def _test_stem(path: PurePosixPath) -> str:
     stem = path.stem
     return stem.removeprefix("test_").removesuffix("_test")
 
 
-def _category(path, pure_rename, binary):
-    if pure_rename:
-        return "rename_only"
-    if binary:
-        return "binary"
-    name = path.name.lower()
-    if ("generated" in path.parts or ".generated." in name or name.endswith((".lock", ".min.js", "_pb2.py"))
-            or name in {"package-lock.json", "pnpm-lock.yaml", "go.sum", "npm-shrinkwrap.json"}):
-        return "generated_or_lock"
-    if _test_stem(path) != path.stem or {"test", "tests"} & set(path.parts) or name == "conftest.py":
-        return "test"
-    if (path.name in _SHARED or "docs" in path.parts or name.startswith(("readme", "license", "dockerfile"))
-            or name.endswith((".md", ".rst", ".txt", ".json", ".yaml", ".yml", ".ini", ".toml", ".cfg", ".xml"))
-            or name in {"makefile", ".gitignore", ".gitattributes"}):
-        return "docs_config"
-    return "prod_code"
-
-
-def _inventory(reader, identity, limitations):
+def _inventory(reader: GitMaterials, identity: dict, limitations: list[str]) -> tuple[dict, dict[str, bytes]]:
     # One diff queue keeps rename choices and patch order identical for all three formats.
     raw = reader.read("--attr-source=" + identity["head"], "-c", "core.quotePath=true",
-                      "diff", "--raw", "--numstat", "-z", "-M50%", "-l2000", "--no-abbrev", "--full-index",
+                      "diff", "--raw", "--numstat", "-z", "-M50%", "--no-abbrev", "--full-index",
                       "--patch", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative",
                       "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "--ignore-submodules=none",
                       "--diff-algorithm=myers", "--no-indent-heuristic", "--unified=3", "--inter-hunk-context=0",
-                      "-O", os.devnull, identity["diff_base"], identity["head"], "--", reject_stderr=True)
-    if not raw:
-        return {}, {}
-    records, _, patch = raw.partition(b"\0\0")
-    return _patches(_records(records), patch, limitations)
+                      "-O", os.devnull, identity["diff_base"], identity["head"], "--", diff_limitations=limitations)
+    records, _, patch = parse_diff(raw)
+    if len(records) > 20000:
+        raise ValueError("Review plan exceeds 20000 changes")
+    return _patches(records, patch, limitations)
 
 
-def _records(records):
-    fields = iter(records.split(b"\0"))
-    metadata = []
-    for field in fields:
-        if not field.startswith(b":"):
-            stats = field
-            break
-        before, after, old, new, status = field[1:].decode("ascii").split()
-        first = next(fields)
-        last = next(fields) if status.startswith("R") else first
-        metadata.append((before, after, old, new, status[0], first, last))
-        if len(metadata) > 20000:
-            raise ValueError("Review plan exceeds 20000 changes")
-    else:
-        raise ValueError("Missing Git numstat inventory")
-    for i, (before, after, old, new, status, first, last) in enumerate(metadata):
-        added, deleted, name = (next(fields) if i else stats).split(b"\t", 2)
-        paths = (name, name) if name else (next(fields), next(fields))
-        if paths != (first, last):
-            raise ValueError("Git raw and numstat paths disagree")
-        yield before, after, old, new, status, first, last, added, deleted
-    if next(fields, None) is not None:
-        raise ValueError("Unexpected trailing Git numstat records")
-
-
-def _patches(records, patch, limitations):
+def _patches(records: list[GitChange], patch: bytes, limitations: list[str]) -> tuple[dict, dict[str, bytes]]:
     starts = [m.start() for m in re.finditer(rb"(?m)^diff --git ", patch)] + [len(patch)]
     changes, patches = {}, {}
     cursor = 0
-    for before, after, old, new, status, first, last, added, deleted in records:
+    for record in records:
+        before, after, old, new, status, first, last, added, deleted = record
         # Type changes have separate deletion and creation sections.
         end = cursor + (2 if status == "T" else 1)
         if end >= len(starts):
@@ -132,18 +77,17 @@ def _patches(records, patch, limitations):
         path = last.decode("utf-8")
         if path in changes:
             raise ValueError("Duplicate Git change")
-        binary = added == b"-"
-        pure = status == "R" and before == after and old == new
+        binary = added is None
         for condition, reason in ((binary, "binary"), ("160000" in (before, after), "submodule"),
                                   ("120000" in (before, after), "symlink"), (old == new and before != after, "mode-only")):
             if condition:
                 limitations.append(f"{path}: {reason}")
         changes[path] = dict(old_path=None if status == "A" else first.decode("utf-8"),
                              new_path=None if status == "D" else path, status=status,
-                             category=_category(PurePosixPath(path), pure, binary),
+                             category=record.category,
                              before_oid=None if status == "A" else old, after_oid=None if status == "D" else new,
-                             before_mode=before, after_mode=after, added=None if binary else int(added),
-                             deleted=None if binary else int(deleted), patch_bytes=len(part))
+                             before_mode=before, after_mode=after, added=added,
+                             deleted=deleted, patch_bytes=len(part))
         patches[path] = part
     if cursor != len(starts) - 1 or starts[0]:
         raise ValueError("Git inventory and patch coverage differ")
@@ -152,7 +96,7 @@ def _patches(records, patch, limitations):
     return changes, patches
 
 
-def _python_blobs(reader, changes, limitations):
+def _python_blobs(reader: GitMaterials, changes: dict, limitations: list[str]) -> Iterator[tuple[str, bytes]]:
     selected = {p: c["after_oid"] for p, c in sorted(changes.items())
                 if p.endswith(".py") and c["after_mode"] in {"100644", "100755"} and c["category"] != "binary"}
     if not selected:
@@ -160,31 +104,26 @@ def _python_blobs(reader, changes, limitations):
     query = "".join(oid + "\n" for oid in selected.values()).encode("ascii")
     sizes = reader.read("cat-file", "--batch-check=%(objectsize)", input_data=query).splitlines()
     eligible = {}
+    paths = {}
     remaining = 32 * 1024 * 1024
     for path, size in zip(selected, sizes, strict=True):
         if int(size) > min(_AST_BYTES, remaining):
             limitations.append(f"{path}: AST byte limit")
         else:
-            eligible[path] = selected[path]
+            paths[path] = selected[path]
+            eligible[selected[path]] = int(size)
             remaining -= int(size)
-    query = "".join(oid + "\n" for oid in eligible.values()).encode("ascii")
-    blobs = reader.read("cat-file", "--batch", input_data=query)
-    pos = 0
-    for path, oid in eligible.items():
-        end = blobs.index(b"\n", pos)
-        actual, kind, size = blobs[pos:end].decode("ascii").split()
-        if actual != oid or kind != "blob":
-            raise ValueError("Git source identity mismatch")
-        pos = end + 2 + int(size)
-        yield path, blobs[end + 1:pos - 1]
+    blobs = reader.read_blobs(eligible)
+    for path, oid in paths.items():
+        yield path, blobs[oid]
 
 
-def _module(path):
+def _module(path: str) -> str:
     parts = PurePosixPath(path).with_suffix("").parts
     return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
 
 
-def _imports(tree, path):
+def _imports(tree: ast.Module, path: str) -> Iterator[tuple[str, str]]:
     package = _module(path) if path.endswith("/__init__.py") else _module(path).rpartition(".")[0]
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -201,7 +140,7 @@ def _imports(tree, path):
                 yield module, alias.name
 
 
-def _declarations(tree, path):
+def _declarations(tree: ast.Module, path: str) -> Iterator[dict]:
     for node in tree.body:
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
             signature = f"{node.name}({ast.unparse(node.args)})"
@@ -221,7 +160,7 @@ def _declarations(tree, path):
             yield dict(path=path, name=node.name, kind=type(node).__name__, signature=signature)
 
 
-def _shared_config(path, changes):
+def _shared_config(path: str, changes: dict) -> Iterator[str]:
     file = PurePosixPath(path)
     if file.name not in _SHARED:
         for parent in file.parents:
@@ -231,7 +170,7 @@ def _shared_config(path, changes):
                     yield target
 
 
-def _dependencies(reader, changes, limitations):
+def _dependencies(reader: GitMaterials, changes: dict, limitations: list[str]) -> tuple[dict[str, set[str]], list, list, list, list]:
     deps = {path: set() for path in changes}
     names = defaultdict(set)
     modules, declarations, unresolved, edges = [], [], [], []
@@ -264,7 +203,7 @@ def _dependencies(reader, changes, limitations):
     return deps, edges, unresolved, modules, declarations
 
 
-def _finish_order(deps):
+def _finish_order(deps: dict[str, set[str]]) -> Iterator[str]:
     seen, order = set(), []
     for root in sorted(deps):
         stack = [(root, False)]
@@ -279,7 +218,7 @@ def _finish_order(deps):
     return reversed(order)
 
 
-def _components(deps):
+def _components(deps: dict[str, set[str]]) -> tuple[dict[str, list[str]], dict[str, set[str]]]:
     """Iterative Kosaraju passes so long dependency chains need no recursion."""
     reverse = {path: set() for path in deps}
     for path, targets in deps.items():
@@ -303,18 +242,18 @@ def _components(deps):
     return groups, graph
 
 
-def _totals(items):
+def _totals(items: Iterable[dict]) -> Counter[str]:
     counts = Counter(files=0, loc=0, diff_bytes=0)
     for item in items:
         counts.update(files=1, loc=(item["added"] or 0) + (item["deleted"] or 0), diff_bytes=item["patch_bytes"])
     return counts
 
 
-def _exceeded(totals, limits):
+def _exceeded(totals: Counter[str], limits: dict[str, int]) -> list[str]:
     return [f"max_{key}" for key in ("files", "loc", "diff_bytes") if totals[key] > limits[f"max_{key}"]]
 
 
-def _preferred(queues, keys, done):
+def _preferred(queues: dict, keys: Iterable, done: set[str]) -> str | None:
     # Entries in multiple affinity queues are removed lazily once assigned.
     candidates = []
     for key in keys:
@@ -326,7 +265,7 @@ def _preferred(queues, keys, done):
     return min(candidates, default=None)
 
 
-def _pack(changes, deps, limits):
+def _pack(changes: dict, deps: dict[str, set[str]], limits: dict[str, int]) -> Iterator[list[str]]:
     groups, graph = _components(deps)
     sorter = TopologicalSorter(graph)
     sorter.prepare()
@@ -347,6 +286,8 @@ def _pack(changes, deps, limits):
                 heapq.heappush(queues[stem, test], key)
         key = (_preferred(queues, pairs, done) or _preferred(queues, dirs, done)
                or _preferred(queues, [None], done))
+        if key is None:
+            raise ValueError("No ready change group in dependency graph")
         group = groups[key]
         size = _totals(changes[p] for p in group)
         if current and (totals["loc"] >= limits["target_loc"] or _exceeded(totals + size, limits)):
@@ -365,7 +306,8 @@ def _pack(changes, deps, limits):
         yield sorted(current)
 
 
-def _slices(changes, patches, deps, limits, output):
+def _slices(changes: dict, patches: dict[str, bytes], deps: dict[str, set[str]], limits: dict[str, int],
+            output: Path | None) -> list[dict]:
     owners, slices = {}, []
     if output:
         output.mkdir()

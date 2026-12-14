@@ -104,7 +104,7 @@ leaf_skills:
 
 评估结果前请先查看 `workspace/ws-*.md` 的开头。章节索引给出从 1 开始的行号范围，便于按需读取。若差异或日志被截断、读取失败或采集达到上限，这里会给出提示。达到上限后，额外遗漏的文件数量未知。
 
-自动驾驶先为任务文本、任务文件、源码摘录和需要写入提示词的证据预留内联空间，再按声明顺序处理 `inputs.context_files`。文件原始大小不超过 65,536 字节且内联总量不超过 262,144 字节时，完整文件保留在提示中。内联内容必须是有效的 UTF-8 且不含 NUL 字符，否则准入失败。超过单文件或累计额度的文件以字节流原样存入本次运行的制品目录，可包含任意字节。继承的读取授权覆盖该工作区路径的叶节点收到虚拟 URI 和摘要，原文件删除后仍能分页读取或查询原始字节。未显式指定的模式可解析为 `task-mcp`。若显式模式或后端不兼容，准入会指出受影响的叶节点。
+自动驾驶先为任务文本、任务文件、源码摘录和需要写入提示词的证据预留内联空间，再按声明顺序处理 `inputs.context_files`。文件原始大小不超过 65,536 字节且内联总量不超过 262,144 字节时，完整文件保留在提示中。每个上下文文件必须是有效的 UTF-8，不含 NUL 字符，且不超过 8 MiB。超过单文件或累计内联额度的文件完整存入本次运行的制品目录。继承的读取授权覆盖该工作区路径的叶节点收到虚拟 URI 和摘要，原文件删除后仍能分页读取或查询原始字节。未显式指定的模式可解析为 `task-mcp`。若显式模式或后端不兼容，准入会指出受影响的叶节点。
 
 检查已提交的源码时，将 `inputs.repo_view.commit` 设为完整 Git 提交 OID，可在 `inputs.repo_view.paths` 中列出相对路径。任务 MCP 叶节点须继承 `workspace` 读取授权。准入记录含提交和实际模式。宿主一次性固化普通 Git 文件，叶节点可列举、读取和搜索冻结树。工作树中未提交的改动不在视图中。已准入的 `review.hotspots` 节点可以直接使用核验后的 `--review-packet DIR`。命令作业仍须提供选定的请求、shell 权限和 `--allow-tool`。
 
@@ -278,7 +278,7 @@ CLI 使用以下 `ergora.autopilot.handoff` API。
 
 对于运行类型为 `review-leaves` 的预设，默认运行时限为 3,600 秒，空闲超时为 1,200 秒，轮数上限为一轮。使用 `ergora workflow autopilot start CONFIG --review-packet DIR`，其中目录须包含 `packet.json`。它是 `ergora run review prepare` 的输出目录，或 `ergora run review collect` 输出下的 `material/` 子目录。自动驾驶核验材料包摘要，并按上述证据容量限制冻结需求、证据与差异。系统还冻结每个选定的未改动上下文文件的正文，并在索引中记录路径、修订、SHA-256 和附件名。要冻结材料包 head 对应的本地 Git 提交，请在 `CONFIG --review-packet DIR` 之后附加 `--repo-view`。若放在 `CONFIG` 之前，请用 `--repo-view=packet-head` 显式指定选项值。配置文件可用 `inputs: {repo_view: {commit: packet-head}}` 请求相同视图。也可用 `--repo-view COMMIT` 直接指定本地提交的完整 OID。在 PR 审查中，只要已提交的普通文件树在仓库视图上限内（至多 4,096 个文件、128 MiB，不含符号链接与子模块），请保持省略 `inputs.repo_view.paths`；若超出上限，请在该上限内将 `paths` 设得足够宽以涵盖相关的源码、配置和脚本目录，不要仅将 `repo_view` 限缩到差异相邻目录，以便只读审查者通过 `grep` 检索跨目录同类实现与协议字面量。
 
-只读 Agent 叶节点失败后，使用 `ergora workflow autopilot advance RUN_ID --retry-failed` 为符合条件的叶节点重新分配超时窗口。新窗口以剩余运行时间为上限，已完成的同级节点保留原回执。部分完成的审查仍为未完成。
+只读 Agent 叶节点失败后，使用 `ergora workflow autopilot advance RUN_ID --retry-failed` 为符合条件的叶节点重新分配超时窗口。新窗口以剩余运行时间为上限，已完成的同级节点保留原回执。部分完成的审查仍为未完成。 审计完整且能确认工作区必读内容存在缺口时，宿主记录 `incomplete_evidence_delivery`。审计缺失或被篡改时，运行进入 `needs_reconciliation`。
 
 ### 变更预算与中断恢复
 
@@ -296,7 +296,7 @@ inputs:
         cumulative: {prod_changed: 1800}
 ```
 
-可选范围为 `round`、`cumulative` 和 `mr`（需要 `review_base`）。按 `prod_changed`、`total_changed`、`files`、`patch_bytes` 的顺序，提示阈值默认为 600、1200、12、100000，警告阈值默认为 1500、2500、25、150000。任一项严格超限即触发。在 `slice_budget` 中直接写范围映射可覆盖提示阈值，也可用 `advisory` 和 `warning` 分别调整。补丁字节数包含二进制补丁和完整对象 ID。文本总行数不含无法统计的二进制行数。
+可选范围为 `round`、`cumulative` 和 `mr`（需要 `review_base`）。按 `prod_changed`、`total_changed`、`files`、`patch_bytes` 的顺序，提示阈值默认为 600、1200、12、100000，警告阈值默认为 1500、2500、25、150000。任一项严格超限即触发。在 `slice_budget` 中直接写范围映射可覆盖提示阈值，也可用 `advisory` 和 `warning` 分别调整。补丁字节数包含二进制补丁和完整对象 ID。文本总行数不含无法统计的二进制行数。 纯重命名不计变更行数。重命名时发生的增删按目标路径的类别计入预算。
 
 在工作区回执中查看 `change_metrics`。触发警告或违反硬性上限时，`ergora workflow autopilot status RUN_ID --json` 还会显示 `compaction_advisory`。只有显式硬性上限会阻止验收，包括相应指标无法测量的情况。不可拆分的工作可在最终验收时执行 `ergora workflow autopilot decide RUN_ID approve --waive-slice-budget "原因"`，决策记录会保存豁免原因。
 

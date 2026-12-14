@@ -11,24 +11,34 @@ import re
 import sqlite3
 import stat
 import tempfile
+from collections.abc import Iterator
 from contextlib import closing, contextmanager
+from io import BufferedReader
 from itertools import islice
 from pathlib import Path
+from typing import Any, Protocol
 
-from ergora.storage.assets import fixed_directory, is_link, pinned_directory
+from ergora.storage.assets import fixed_directory, is_link, open_windows_nofollow_fd, pinned_directory
 
-_ERROR = re.compile(r"Traceback|\bOOM\b|CUDA out of memory|NCCL|RuntimeError|\bERROR\b", re.I)
+_ERROR = re.compile(
+    r"Traceback|\bOOM\b|CUDA out of memory|RuntimeError|\bERROR\b|nccl(?:Unhandled|System|Internal|Invalid|Remote)"
+    r"|\bNCCL\s+(?:WARN|FATAL)\b|\bNCCL\b(?!\s+INFO\b).*(?:error|fail|timeout|watchdog|abort)", re.I,
+)
 _RANK = re.compile(r"(?:^|[^a-z])rank[_-]?(\d+)", re.I)
 _MAX_CHILDREN = 32_768
 _MAX_FILES = 250_000
 _MAX_LINE = 1 << 20
 
 
-def _json(value):
+class _Writer(Protocol):
+    def writerow(self, row: list[Any]) -> object: ...
+
+
+def _json(value: object) -> str:
     return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
 
 
-def _files(root):
+def _files(root: Path) -> Iterator[tuple[str, os.stat_result]]:
     pending = [root]
     remaining = _MAX_FILES
     while pending:
@@ -50,12 +60,10 @@ def _files(root):
 
 
 @contextmanager
-def _source(root, name, info):
+def _source(root: Path, name: str, info: os.stat_result) -> Iterator[BufferedReader]:
     path = root / name
     with pinned_directory(path.parent) as parent:
         if parent is None:
-            from ergora.storage.assets import open_windows_nofollow_fd
-
             fd = open_windows_nofollow_fd(path, share_write=False)
         else:
             fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
@@ -69,14 +77,14 @@ def _source(root, name, info):
                 raise ValueError("Archive source changed during scan")
 
 
-def _lines(stream):
+def _lines(stream: BufferedReader) -> Iterator[str]:
     while chunk := stream.readline(_MAX_LINE + 1):
         if len(chunk) > _MAX_LINE:
             raise ValueError("Telemetry record exceeds the line limit")
         yield chunk.decode("utf-8-sig")
 
 
-def _rows(stream, suffix):
+def _rows(stream: BufferedReader, suffix: str) -> Iterator[dict]:
     if suffix == ".jsonl":
         for line in _lines(stream):
             if line.strip():
@@ -88,7 +96,7 @@ def _rows(stream, suffix):
         yield from csv.DictReader(_lines(stream), delimiter="\t" if suffix == ".tsv" else ",")
 
 
-def _number(value):
+def _number(value: Any) -> float | None:
     if type(value) not in (float, str, int):
         return None
     try:
@@ -98,7 +106,7 @@ def _number(value):
     return number if math.isfinite(number) else None
 
 
-def _record(stream, name, writer):
+def _record(stream: BufferedReader, name: str, writer: _Writer) -> None:
     match = _RANK.search(name)
     try:
         for row in _rows(stream, Path(name).suffix.lower()):
@@ -110,12 +118,12 @@ def _record(stream, name, writer):
         raise ValueError(f"Invalid telemetry in {name}") from error
 
 
-def _tail(stream, limit):
+def _tail(stream: BufferedReader, limit: int) -> str:
     stream.seek(max(0, os.fstat(stream.fileno()).st_size - limit))
     return stream.read(limit).decode("utf-8", "replace")
 
 
-def _log(stream, name, logs, limit):
+def _log(stream: BufferedReader, name: str, logs: dict, limit: int) -> None:
     rank = _RANK.search(name)
     if rank and int(rank[1]) == 0 and "rank0" not in logs:
         logs["rank0"] = (name, _tail(stream, limit))
@@ -130,15 +138,16 @@ def _log(stream, name, logs, limit):
             if "failure" not in logs:
                 position = stream.tell()
                 logs["failure"] = (name, line[:512], _tail(stream, limit))
+                logs["first_failing_rank"] = int(rank[1]) if rank else None
                 stream.seek(position)
 
 
-def _clip(text, limit, *, tail=False):
+def _clip(text: str, limit: int, *, tail: bool = False) -> str:
     raw = text.encode("utf-8", "replace")
     return (raw[-limit:] if tail else raw[:limit]).decode("utf-8", "ignore")
 
 
-def _render_logs(logs):
+def _render_logs(logs: dict) -> str:
     lines = ["# Archive logs"]
     if "failure" in logs:
         name, line, tail = logs["failure"]
@@ -151,7 +160,7 @@ def _render_logs(logs):
     return _clip("\n".join(lines) + "\n", 16384)
 
 
-def _database(path):
+def _database(path: Path) -> Any:
     # Only the normalized private spool is ever passed to the optional SQL engine.
     if path.stat().st_size >= 4 * 1024 * 1024:
         try:
@@ -178,8 +187,8 @@ def _database(path):
     return db
 
 
-def _metric(db, key, count, k):
-    result = {"count": count}
+def _metric(db: Any, key: str, count: int, k: int) -> dict[str, Any]:
+    result: dict[str, Any] = {"count": count}
     for label, p in [("min", 0), ("p50", 50), ("p95", 95), ("p99", 99), ("max", 100)]:
         offset, remainder = divmod((count - 1) * p, 100)
         pair = db.execute("SELECT value FROM samples WHERE metric=? ORDER BY value LIMIT 2 OFFSET ?",
@@ -190,41 +199,45 @@ def _metric(db, key, count, k):
     for label, agg, order in [("highest", "max", "DESC"), ("lowest", "min", "ASC")]:
         rows = db.execute(f"SELECT source,worker,{agg}(value) AS extreme FROM samples WHERE metric=? "
                           f"GROUP BY source,worker ORDER BY extreme {order},source,coalesce(worker, '') LIMIT ?", [key, k]).fetchall()
-        result["top_k"][label] = [{"source": name, "rank": int(rank) if rank else None, "value": value}
+        result["top_k"][label] = [{"source": name, "rank": int(rank) if rank not in ("", None) else None, "value": value}
                                    for name, rank, value in rows]
     return result
 
 
-def _summary(db, k):
+def _summary(db: Any, k: int, first_failing_rank: int | None) -> str:
     metrics = {}
     count = db.execute("SELECT count(DISTINCT metric) FROM samples").fetchone()[0]
     keys = db.execute("SELECT metric,count(*) FROM samples GROUP BY metric ORDER BY metric LIMIT 512").fetchall()
+    used = len(_json({}).encode())
     for key, size in keys:
-        metrics[key] = _metric(db, key, size, k)
-        if len(_json(metrics)) > 40960 - 128:
-            del metrics[key]
+        metric = _metric(db, key, size, k)
+        used += len(_json({key: metric}).encode()) - 3 + bool(metrics)
+        if used > 40960 - 128:
             break
-    return _json({"metrics": metrics, "omitted_metrics": count - len(metrics), "percentiles": "linear"})
+        metrics[key] = metric
+    return _json({"first_failing_rank": first_failing_rank, "metrics": metrics, "omitted_metrics": count - len(metrics), "percentiles": "linear"})
 
 
-def _manifest(root, files, size, largest):
+def _manifest(root: Path, files: int, size: int, largest: list[tuple[int, str, os.stat_result]]) -> str:
     artifacts = []
     result = {"archive_path": str(root), "total_raw_files": files, "total_raw_bytes": size, "top_artifacts": artifacts}
+    used = len(_json(result).encode())
+    if used > 8192:
+        raise ValueError("Archive path exceeds manifest capacity")
     for length, name, info in sorted(largest, reverse=True):
         with _source(root, name, info) as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        artifacts.append({"path": name, "bytes": length, "sha256": digest})
-        if len(_json(result)) > 8192:
-            artifacts.pop()
+        entry = {"path": name, "bytes": length, "sha256": digest}
+        used += len(_json(entry).encode()) - 1 + bool(artifacts)
+        if used > 8192:
             break
-    if len(_json(result)) > 8192:
-        raise ValueError("Archive path exceeds manifest capacity")
+        artifacts.append(entry)
     return _json(result)
 
 
-def _scan(root, path, k, limit):
+def _scan(root: Path, path: Path, k: int, limit: int) -> dict[str, str]:
     largest = []
-    logs = {"errors": {}}
+    logs: dict = {"errors": {}}
     files = size = 0
     with path.open("w", encoding="utf-8", newline="") as spool:
         writer = csv.writer(spool)
@@ -242,7 +255,7 @@ def _scan(root, path, k, limit):
                     else:
                         _record(stream, name, writer)
     with closing(_database(path)) as db:
-        summary = _summary(db, k)
+        summary = _summary(db, k, logs.get("first_failing_rank"))
     return {"telemetry_summary.json": summary, "archive_manifest.json": _manifest(root, files, size, largest),
             "logs_summary.md": _render_logs(logs)}
 

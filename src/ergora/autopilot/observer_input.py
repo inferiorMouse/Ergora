@@ -702,23 +702,16 @@ def _collect_retry_history(events: list[dict[str, Any]]) -> dict[tuple[int, str]
         elif name in _provenance.QUOTA_REOPEN_EVENTS:
             for path in details.get("reopened_leaves") or ():
                 history.setdefault((details["round"], path), []).append((name, details))
-        elif name in {"leaf_dispatched", "leaf_completed", "leaf_failed"}:
+        elif name in {"leaf_dispatched", "leaf_completed", "leaf_failed", "transport_retry"}:
             history.setdefault((details["round"], details["node"]), []).append((name, details))
     return history
 
 
 def _is_pre_launch_nonlaunch_failure(state, attempt: str, end: dict[str, Any]) -> bool:
     status = end.get("status")
-    is_cancelled = status == "cancelled"
-    is_pre_launch_timeout = (
-        status == "timed_out"
-        and end.get("timeout_reason") in ("wall_timeout", "leaf_timeout")
-        and (
-            end.get("launched") is False
-            or "exhausted before leaf launch" in str(end.get("error") or "")
-        )
-    )
-    if not (is_cancelled or is_pre_launch_timeout):
+    timed_out = status == "timed_out" and end.get("timeout_reason") in ("wall_timeout", "leaf_timeout")
+    unsent = end.get("launched") is False or "exhausted before leaf launch" in str(end.get("error") or "")
+    if status != "cancelled" and not (timed_out and unsent):
         return False
     if agent_sources.find_run(state, "", attempt) is not None or agent_sources.run_id_exists(state, attempt):
         return False
@@ -782,7 +775,7 @@ def _retry_costs(state, directory, run, leaves, events) -> tuple[dict[str, int |
     failed_attempts: dict[str, dict] = {}
     costs: dict[str, int | None] = {}
     metered = True
-    reopen_events = frozenset({"failed_leaves_retried", "budget_extended"}) | _provenance.QUOTA_REOPEN_EVENTS
+    reopen_events = frozenset({"failed_leaves_retried", "budget_extended", "transport_retry"}) | _provenance.QUOTA_REOPEN_EVENTS
     for (_, path), steps in history.items():
         leaf = paths[path]
         if [name for name, _ in steps[-2:]] not in (["leaf_dispatched", "leaf_completed"], ["leaf_dispatched", "leaf_failed"]):
@@ -791,11 +784,7 @@ def _retry_costs(state, directory, run, leaves, events) -> tuple[dict[str, int |
         offset = 0
         while offset < prefix_end:
             name = steps[offset][0]
-            if (
-                name == "leaf_failed"
-                and offset + 1 < prefix_end
-                and steps[offset + 1][0] in reopen_events
-            ):
+            if name == "leaf_failed" and offset + 1 < prefix_end and steps[offset + 1][0] in reopen_events - {"transport_retry"}:
                 end = steps[offset][1]
                 if end.get("agent_run_id") is not None:
                     raise ValueError("Missing original dispatch before leaf failure")
@@ -803,15 +792,22 @@ def _retry_costs(state, directory, run, leaves, events) -> tuple[dict[str, int |
                     _seconds(end["elapsed_seconds"])
                 offset += 2
                 continue
-            if (
-                name == "leaf_dispatched"
-                and offset + 2 < prefix_end
-                and steps[offset + 1][0] == "leaf_failed"
-                and steps[offset + 2][0] in reopen_events
-            ):
+            if (name == "leaf_dispatched" and offset + 2 < prefix_end
+                    and steps[offset + 1][0] == "leaf_failed" and steps[offset + 2][0] in reopen_events):
                 dispatch, end, reopen_name = steps[offset][1], steps[offset + 1][1], steps[offset + 2][0]
                 attempt = dispatch["agent_run_id"]
                 next_event = steps[offset + 3][1]
+                if reopen_name == "transport_retry":
+                    grant, replacement = dispatch.get("timeout_grant"), next_event.get("timeout_grant")
+                    if not isinstance(grant, dict) or not isinstance(replacement, dict):
+                        raise ValueError("Missing transport retry deadline")
+                    if (not leaf["readonly_safe"] or "owner_clock" in run or end["status"] != "failed"
+                            or end.get("failure_kind") or steps[offset + 2][1].get("agent_run_id") != attempt
+                            or sum(name == "transport_retry" for name, _ in steps) != 1
+                            or any(_seconds(replacement.get(k)) > _seconds(grant.get(k)) for k in ("deadline", "deadline_epoch"))
+                            or not (_dispatch.transport_drop(end["error"])
+                                    or _dispatch.native_transport_drop(state.root / "runs" / attempt))):
+                        raise ValueError("Invalid transport retry or extended original deadline")
                 if attempt in costs or next_event.get("agent_run_id") == attempt:
                     raise ValueError("Retry differs from the original read-only Agent attempt")
                 count, usage = _verify_dispatched_reopened_attempt(

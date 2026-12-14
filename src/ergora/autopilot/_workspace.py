@@ -573,11 +573,6 @@ class _DropCollection:
     walk_exhausted: bool = False
 
 
-def _evidence_priority_tier(item: _DiscoveredDropFile) -> int:
-    """Assign deterministic selection tier (0 highest .. 3 lowest) using size and filename heuristics."""
-    return _file_tier(item.parts[-1], item.size)
-
-
 def _file_tier(basename: str, size: int) -> int:
     if size > _BULK_EVIDENCE_MIN_BYTES:
         return 3
@@ -599,7 +594,7 @@ def _select_drop_candidates(discovered: list[_DiscoveredDropFile]) -> tuple[list
     """Select up to MAX_EVIDENCE_FILES via priority-tiered, directory-fair round-robin."""
     by_tier: dict[int, list[_DiscoveredDropFile]] = {0: [], 1: [], 2: [], 3: []}
     for item in discovered:
-        by_tier[_evidence_priority_tier(item)].append(item)
+        by_tier[_file_tier(item.parts[-1], item.size)].append(item)
     selected: list[_DiscoveredDropFile] = []
     for tier in (0, 1, 2, 3):
         if len(selected) >= MAX_EVIDENCE_FILES:
@@ -1721,7 +1716,7 @@ def _run_git_bytes(
         return False, b"", f"git {args[0]} output exceeded byte limit"
     if process.returncode != 0:
         return False, b"", raw_err.decode("utf-8", errors="replace").strip() or f"git {args[0]} exited {process.returncode}"
-    return True, raw_out, ""
+    return True, raw_out, raw_err.decode("utf-8", "replace")
 
 
 _WIN_RESERVED_NAMES = frozenset({
@@ -3017,9 +3012,11 @@ def _build_body_sections(
         header = _evidence_header(rel, orig_size)
         retained = len(body.encode())
         if retained <= inline_remaining and (_file_tier(PurePosixPath(rel).name, orig_size) == 0 or len(dropped) == 1):
-            _append_section(header, "text", body, truncated)
-            inline_remaining -= retained
-        included, final_trunc = bool(body), truncated
+            appended, _ = _append_section(header, "text", body, truncated)
+            if appended:
+                inline_remaining -= retained
+        # The sealed evidence view retains files independently of optional inline excerpts.
+        included, final_trunc = bool(body) or orig_size == 0, truncated
         inventory.append({
             "path": receipt_path,
             "bytes": orig_size,
@@ -4550,7 +4547,7 @@ def capture_round_evidence(
     metrics = slice_metrics.change_metrics(
         lambda args: _run_git_bytes(resolved_ws, args, **git_kw),
         start=request.round_start_head or empty_tree, baseline=request.baseline_head or empty_tree,
-        head=end_head, policy=request.slice_policy,
+        head=end_head, policy=request.slice_policy, instance=request.instance,
     )
     base_receipt: dict[str, Any] = {
         "change_metrics": metrics,
@@ -4949,7 +4946,7 @@ def _read_capture_sidecar(root: Path, agent_run_id: str) -> tuple[dict[str, Any]
     return receipt, artifact
 
 
-def _verify_and_extract_embedded_receipt(root: Path, locator: str, expected_sha256: str, expected_size: int) -> dict[str, Any]:
+def verify_and_extract_embedded_receipt(root: Path, locator: str, expected_sha256: str, expected_size: int) -> dict[str, Any]:
     """Hash the sealed Markdown and extract its embedded receipt from ONE fixed_file open."""
     hasher = hashlib.sha256()
     head = bytearray()
@@ -5014,7 +5011,7 @@ def load_verified_round_capture(
     if size > MAX_WORKSPACE_ARTIFACT_BYTES or handle.get("size_bytes", 0) > MAX_WORKSPACE_ARTIFACT_BYTES:
         raise ValueError("Sealed workspace artifact exceeds maximum byte limit")
     LocalReadOnlyArtifactStore().verify(handle, grant_root=root, block_table_dir=staging / "blocks", verify_all_blocks=True)
-    embedded = _verify_and_extract_embedded_receipt(root, handle["locator"], artifact["sha256"], size)
+    embedded = verify_and_extract_embedded_receipt(root, handle["locator"], artifact["sha256"], size)
     expected_embedded = {key: value for key, value in receipt.items() if key not in _SELF_REF_RECEIPT_KEYS}
     if canonical_json_bytes(embedded) != canonical_json_bytes(expected_embedded):
         raise ValueError("Workspace capture sidecar disagrees with the sealed artifact receipt")
@@ -5714,7 +5711,7 @@ def verify_workspace_clean_for_admission(workspace: Path) -> None:
     )
 
 
-def _verify_commit_exists(workspace: Path, oid: str | None, *, label: str) -> str:
+def verify_commit_exists(workspace: Path, oid: str | None, *, label: str) -> str:
     if not isinstance(oid, str) or not _HEX_HASH_RE.fullmatch(oid):
         raise ValueError(f"{label} must be a valid lowercase hex commit OID, got {oid!r}")
     ok, out, truncated, err = _run_git(
@@ -6003,7 +6000,7 @@ def rollback_workspace_to_commit(
         if request.expected_branch is not None and request.expected_branch != branch:
             raise ValueError("Workspace branch changed since admission")
         tip_sha = _verified_real_git_head(workspace, git_dirs, label="Current workspace HEAD")
-        target_head = _verify_commit_exists(workspace, request.target_head, label="Verified rollback round_end_head")
+        target_head = verify_commit_exists(workspace, request.target_head, label="Verified rollback round_end_head")
         ref_or_result = _ensure_abandoned_ref_with_intent(workspace, git_dirs, request, (tip_sha, target_head))
         if isinstance(ref_or_result, RollbackGitResult):
             return ref_or_result

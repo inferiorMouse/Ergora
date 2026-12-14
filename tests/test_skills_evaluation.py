@@ -2043,25 +2043,33 @@ def test_replay_waits_for_inflight_token_refund(base, monkeypatch):
     assert budget.tokens == 34
 
 
-@pytest.mark.parametrize(('leaf', 'candidate', 'equivalent'), [
-    ('root/develop', 'return flag is True', True),
-    ('root/review', 'return flag is not False', False),
-])
-def test_compaction_preserves_fail_closed_boundary(tmp_path, leaf, candidate, equivalent):
-    """Exercise clean wrapper removal and a shorter path admitting missing authorization."""
-    from ergora.definitions import workflows
+@pytest.mark.skipif(sys.platform != "linux", reason="Native workspace dispatch requires Linux")
+@pytest.mark.parametrize(("compact", "complete"), [(False, False), (False, True), (True, False), (True, True)])
+def test_compaction_rejection_requires_complete_workspace_delivery(tmp_path, monkeypatch, source_task_mcp, compact, complete):
+    from fixtures.autopilot_support import native_development_config, workspace_reply
+    from fixtures.review_support import make_packet_source
 
-    name = 'ergora-mr-compaction'
-    frozen = tmp_path / 'skills'
-    workflows.stage_leaf_skills(frozen, {leaf: [name]}, indexed_leaves={leaf})
-    bindings = json.loads((frozen / 'bindings.json').read_bytes())
-    assert bindings['leaves'] == {leaf: [name]}
-    assert skill_assets.digest_tree(frozen / name)[0] == bindings['trees'][name]['tree_digest']
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+    from ergora.autopilot import engine
 
-    def characterize(body):
-        program = f'def allow(flag):\n    {body}\nprint([allow(x) for x in (True, False, None)])'
-        return subprocess.check_output([sys.executable, '-c', program], cwd=tmp_path)
+    repo, _, _ = make_packet_source(tmp_path)
+    state = State(tmp_path / "state")
+    projects.create(state, "demo", repo)
+    config = native_development_config(repo)
+    if compact:
+        config["leaf_skills"] = {"root/review": "ergora-mr-compaction"}
 
-    baseline = characterize('def authorized(): return flag is True\n    return authorized()')
-    assert baseline == b'[True, False, False]\n'
-    assert (characterize(candidate) == baseline) is equivalent
+    def command(self, request):
+        reply = {"summary": "Reviewed", "artifacts": {"response": "Check input size"}}
+        if request.role == "reviewer":
+            reply["decision"] = "request-changes"
+        return workspace_reply(request, reply, read=complete)
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    run = engine.start_run(state, raw_config=config)
+    node = run["node_states"]["root/review"]
+    if compact and not complete:
+        assert run["status"] == "failed" and node["failure_kind"] == "incomplete_evidence_delivery", run.get("stop_reason")
+        assert engine.is_retry_target_eligible(state, run, "root/review")
+    else:
+        assert node["status"] == "completed" and node["verdict"] == "request-changes", run.get("stop_reason")

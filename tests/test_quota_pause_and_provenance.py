@@ -730,6 +730,7 @@ def _install_native_mock_processes(
     monkeypatch: pytest.MonkeyPatch,
     *,
     fail_codex_reviewer_with_quota: bool = True,
+    transport: bool = False,
     unmetered: str = "",
 ) -> list[dict[str, Any]]:
     """Mock processes.run so full native invocation -> SQLite -> receipts -> handoff runs portably on Linux & Win32."""
@@ -743,13 +744,13 @@ def _install_native_mock_processes(
             "",
         )
         calls.append({"executable": executable, "argv": list(argv), "target_leaf": target_leaf})
-        if executable == "codex" and target_leaf == "root/review" and fail_codex_reviewer_with_quota:
+        if executable == "codex" and target_leaf == "root/review" and (fail_codex_reviewer_with_quota or (transport and len(calls) == 2)):
             (output / "stdout.txt").write_text(
                 json.dumps({"type": "thread.started", "thread_id": "thr-quota"}) + "\n"
                 + json.dumps({
                     "type": "turn.failed",
                     "usage": {} if unmetered == "failed" else {"input_tokens": 31, "cached_input_tokens": 7, "output_tokens": 9},
-                    "error": {"message": "You've hit your usage limit. Try again in 3 hours."},
+                    "error": {"message": "SSE EOF" if transport else "You've hit your usage limit. Try again in 3 hours."},
                 }) + "\n",
                 encoding="utf-8",
             )
@@ -807,6 +808,33 @@ def _install_native_mock_processes(
 
     monkeypatch.setattr(agent_invocation.processes, "run", fake_run)
     return calls
+
+
+def test_transport_retry_keeps_deadline_and_metering_before_after_gate(tmp_path, monkeypatch):
+    state, _ = _make_git_project(tmp_path, "retry-demo")
+    workflow = _install_plan_review_workflow(state, tmp_path)
+    config = _base_config("retry-demo", workflow)
+    config["checkpoints"]["review"] = {"mode": "human", "when": "after"}
+    calls = _install_native_mock_processes(monkeypatch, fail_codex_reviewer_with_quota=False, transport=True)
+    paused = engine.start_run(state, raw_config=config)
+    assert [c["target_leaf"] for c in calls] == ["root/plan", "root/review", "root/review"], paused.get("stop_reason")
+    node = paused["node_states"]["root/review"]
+    assert node["status"] == "completed" and node["last_run_id"] and node["attempts"] == 2
+    assert paused["pending_decision"]["phase"] == "after"
+    done = engine.decide_run(state, paused["run_id"], "approve")
+    assert done["status"] == "completed"
+    directory = _store.run_dir(state, done["run_id"])
+    events = [json.loads(line) for line in (directory / "events.jsonl").read_text().splitlines()]
+    first, second = [e["details"] for e in events if e["event"] == "leaf_dispatched" and e["details"]["node"] == "root/review"]
+    assert first["timeout_grant"] == second["timeout_grant"] == node["timeout_grant"]
+    digest = workflow_definitions.inspect_manifest(directory / "manifest")["manifest"]["root"]["digest"]
+    observed = observer_input.read(state, "retry-demo", done["run_id"], digest)
+    assert observed["tokens"] == 370
+    assert observed["failed_attempts"][first["agent_run_id"]]["tokens"] == 40
+    assert observed["attempts"][second["agent_run_id"]]["usage"]["normalized_tokens"]["normalized_total"] == 165
+    second["timeout_grant"]["deadline_epoch"] += 1
+    with pytest.raises(ValueError, match="extended original deadline"):
+        observer_input._retry_costs(state, directory, done, done["leaves"], events)
 
 
 class TestNativeQuotaProvenanceAndTamperResistance:

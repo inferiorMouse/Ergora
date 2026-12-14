@@ -846,7 +846,7 @@ def test_trystar_with_asyncwith_and_asyncfor_branch_and_nesting_metrics():
     assert hit["delta_loc"] == 10
 
 
-def test_module_purity_zero_ergora_imports_and_no_recursive_ast_visitor():
+def test_module_purity_only_shared_classifier_and_no_recursive_ast_visitor():
     source_path = Path(inspect.getsourcefile(hotspots) or "")
     assert source_path.is_file()
     tree = ast.parse(source_path.read_text(encoding="utf-8"))
@@ -877,7 +877,9 @@ def test_module_purity_zero_ergora_imports_and_no_recursive_ast_visitor():
                 imported_roots.add(alias.name.split(".")[0])
         elif isinstance(node, ast.ImportFrom):
             assert node.level == 0, "Relative imports are forbidden in hotspots.py"
-            if node.module:
+            if node.module == "ergora.storage.git":
+                assert [alias.name for alias in node.names] == ["classify_change_path"]
+            elif node.module:
                 imported_roots.add(node.module.split(".")[0])
         elif isinstance(node, ast.ClassDef):
             for base in node.bases:
@@ -929,4 +931,13 @@ def test_hygiene_ignores_unchanged_scopes_and_recognizes_visible_checks(check):
     report = hotspots.analyze_review_packet(_make_packet([("test_case.py", "M", before, after)]))
     hints = report["test_hygiene"]
     assert hints["mega_test_defs"] == hints["private_patch_or_call_sites"] == hints["missing_visible_assert"] == 0
+    assert hints["param_rows_vs_new_defs"]["new_defs"] == 0
+
+
+def test_deleting_only_assertion_marks_surviving_test_scope():
+    after = "def test_output():\n    result = run()\n"
+    before = after + "    assert result\n"
+    packet = _make_packet([("__tests__/checks.py", "M", before, after)])
+    hints = hotspots.analyze_review_packet(packet)["test_hygiene"]
+    assert hints["missing_visible_assert"] == 1
     assert hints["param_rows_vs_new_defs"]["new_defs"] == 0

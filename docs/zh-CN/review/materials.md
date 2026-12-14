@@ -53,7 +53,7 @@ ergora run review plan PROJECT_DIR --repository-id PROJECT \
   --max-diff-bytes 150000 --max-files 20 --emit-slices
 ```
 
-示例使用默认上限。直接比较两个提交时改用 `--comparison base`。`plan.json` 将每项变更计入一个主分片，重命名保留新旧路径。规划器优先安排 Python 依赖和共享配置，将循环依赖放在一起，并尽量合并相邻文件及配套测试。检查 `oversize_indivisible` 和 `exceeded_limits` 以定位超限的单文件或循环依赖。最多处理 20,000 项变更，Git 合并输出上限为 128 MiB。
+示例使用默认上限。直接比较两个提交时改用 `--comparison base`。`plan.json` 将每项变更计入一个主分片，重命名保留新旧路径。规划器优先安排 Python 依赖和共享配置，将循环依赖放在一起，并尽量合并相邻文件及配套测试。检查 `oversize_indivisible` 和 `exceeded_limits` 以定位超限的单文件或循环依赖。最多处理 20,000 项变更，Git 合并输出上限为 128 MiB。 若 Git 因候选过多而跳过穷举式重命名检测，`limitations` 会记录 `rename_detection_truncated`。未配对的删除和新增仍各自计入清单。
 
 `interface_index.json` 列出路径、公开 Python 声明和分析限制。请核对未解析的导入和跳过的语法。仅分析候选提交中的变更文件，单文件上限为 256 KiB，总计 32 MiB。每个分片仍需单独构建和测试。
 

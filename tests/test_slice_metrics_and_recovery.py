@@ -2,12 +2,25 @@
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+from fixtures.autopilot_support import _resign_run_state, native_development_config, workspace_reply
 
-from ergora.agents import runs
-from ergora.autopilot import _agent_receipts, _dispatch, _scheduler, _store, _workspace, engine, profiles, slice_metrics
+from ergora.agents import mcp, runs
+from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+from ergora.autopilot import (
+    _agent_receipts,
+    _dispatch,
+    _scheduler,
+    _store,
+    _workspace,
+    engine,
+    handoff,
+    profiles,
+    slice_metrics,
+)
 from ergora.configuration import projects
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import State
@@ -54,7 +67,7 @@ def test_thresholds_and_deduplicated_git_reads(repo, lines, expected):
 
     result = slice_metrics.change_metrics(read, start=base, baseline=base, head=head)
     row = result["round"]
-    assert row == result["cumulative"] and len(calls) == 3
+    assert row == result["cumulative"] and len(calls) == 1
     assert row["prod_changed"] == lines and row["budget_status"] == expected
     assert row["patch_bytes"] == len(git(repo, "diff", "--binary", "--full-index", base, head))
     assert ("compaction_advisory" in result) == (lines > 1500)
@@ -80,9 +93,11 @@ def test_scopes_deletions_reverts_and_custom_thresholds(repo):
     assert result["compaction_advisory"]["reasons"] == ["round.warning", "cumulative.warning"]
 
 
-def test_binary_rename_generated_and_noop(repo):
+@pytest.mark.parametrize("name", ["other file.py", pytest.param("other\tfile.py", marks=pytest.mark.skipif(
+    sys.platform == "win32", reason="Tabs are not portable filenames"))])
+def test_binary_rename_generated_and_noop(repo, name):
     base = _workspace.git_head(repo)
-    (repo / "model.py").rename(repo / "other\tfile.py")
+    (repo / "model.py").rename(repo / name)
     head = commit(repo, **{"bin": b"\0bytes", "x.generated.py": b"pass\n", "file.md": b"# Title\n"})
     metrics = slice_metrics.change_metrics(lambda args: (True, git(repo, *args), ""), start=head, baseline=base, head=head)
     assert metrics["round"]["files"] == metrics["round"]["patch_bytes"] == 0
@@ -119,6 +134,7 @@ def test_unavailable_inventory_cannot_pass_binding_limits():
     assert result["round"]["files"] is None
     assert result["round"]["exceeded_limits"] == ["files"]
     assert result["compaction_advisory"]["severity"] == "exceeded"
+    assert "suggested_leaf_skill" not in result["compaction_advisory"]
 
 
 def test_approved_candidate_requires_audited_budget_waiver(tmp_path, repo):
@@ -245,7 +261,9 @@ def test_readonly_retry_preserves_writer_and_is_bounded(tmp_path, repo, error, p
     assert not run["in_flight_leaves"] and run["reconciliation"] is None
 
 
-def test_restart_captures_orphaned_writer_after_verified_exit(tmp_path, repo):
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux process identity from /proc")
+@pytest.mark.parametrize("cleanup", [True, False])
+def test_restart_captures_orphaned_writer_after_verified_exit(tmp_path, repo, cleanup):
     from ergora.runtime import processes
 
     state = State(tmp_path / "state")
@@ -272,8 +290,15 @@ def test_restart_captures_orphaned_writer_after_verified_exit(tmp_path, repo):
         (tickets[0].round_evidence_dir / "trial.log").write_text("measured")
         process.kill()
         process.wait()
-    (output / "process-exited.json").write_text(json.dumps({**leader, "subtree_cleanup_confirmed": True}))
+    (output / "process-exited.json").write_text(json.dumps({**leader, "subtree_cleanup_confirmed": cleanup}))
     result = engine.advance_run(state, run["run_id"])
+    if not cleanup:
+        assert result["status"] == "needs_reconciliation" and result["reconciliation"]
+        node = result["node_states"]["root/develop"]
+        assert node["attempts"] == 1 and node["last_run_id"] == aid and not node.get("workspace_receipt")
+        assert _workspace.git_head(repo) == head and not list((directory / "artifacts/workspace").glob("ws-*.md"))
+        assert not result["node_states"]["root/review"]["attempts"]
+        return
     assert result["status"] == "failed" and result["reconciliation"] is None
     node = result["node_states"]["root/develop"]
     assert node["workspace_receipt"]["round_end_head"] == head and node["attempts"] == 1
@@ -313,3 +338,104 @@ def test_retry_cannot_erase_prior_commits_from_round_cap(tmp_path, repo, reopen)
         resumed = engine.decide_run(state, run["run_id"], "extend", options)
     assert resumed["status"] == "awaiting_acceptance"
     assert resumed["node_states"]["root/develop"]["workspace_receipt"]["change_metrics"]["round"]["files"] == 2
+
+
+def test_edited_rename_counts_against_target_budget(repo, tmp_path):
+    body = b"".join(f"v{i} = {i}\n".encode() for i in range(400))
+    base = commit(repo, **{"old.py": body})
+    (repo / "old.py").rename(repo / "renamed.py")
+    (repo / "model.py").rename(repo / "unchanged.py")
+    head = commit(repo, **{"renamed.py": body + b"pass\n" * 3})
+    names = git(repo, "diff", "-M", "--name-status", base, head)
+    assert b"R099" in names and b"R100" in names
+    policy = slice_metrics.development_policy({"hard_constraints": {"slice": {"round": {"prod_changed": 2}}}})
+    request = _workspace.CaptureRequest(instance="root/author-and-pack", agent_run_id="a" * 32, round_num=1,
+        baseline_head=base, round_start_head=base, evidence_drop_dir=None, slice_policy=policy,
+        expected_identity=_workspace.workspace_identity(repo))
+    receipt, _ = _workspace.capture_round_evidence(tmp_path / "run", repo, request)
+    result = receipt["change_metrics"]
+    row = result["round"]
+    assert row["prod_changed"] == row["prod_added"] == 3 and row["files"] == 2
+    assert row["budget_status"] == "exceeded" and row["exceeded_limits"] == ["prod_changed"]
+    assert result["compaction_advisory"]["suggested_leaf_skill"] == "root/author-and-pack=ergora-mr-compaction"
+
+
+def test_empty_evidence_file_is_sealed_without_omission(tmp_path, repo):
+    state = State(tmp_path / "state")
+    projects.create(state, "demo", repo)
+
+    def runner(attempt):
+        if attempt["workspace_dir"]:
+            (attempt["round_evidence_dir"] / "empty.log").touch()
+        return {"status": "succeeded", "result": {"summary": "Done", "decision": "approve"}}
+
+    run = engine.start_run(state, raw_config=config(repo), options=engine.StartOptions(leaf_runner=runner))
+    receipt = run["node_states"]["root/develop"]["workspace_receipt"]
+    assert not receipt["evidence_collection_limit_reached"]
+    assert receipt["evidence_omitted_files"] == receipt["evidence_omitted_during_fitting"] == 0
+    assert receipt["captured_evidence_files"] == [{"path": "empty.log", "included": True, "bytes": 0, "truncated": False}]
+
+
+def test_one_unread_workspace_byte_is_a_confirmed_coverage_gap():
+    with pytest.raises(mcp.IncompleteResourceCoverageError) as failure:
+        _agent_receipts.verify_workspace_artifact_reads(*external_reads([(0, 99)]), role="reviewer", verdict="approve")
+    assert failure.value.missing == [dict(uri="workspace/ws-1.md", size=100, covered_bytes=99, missing_bytes=1)]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native workspace dispatch requires Linux")
+@pytest.mark.parametrize("fault", ["gap", "tampered", "missing"])
+def test_native_approval_gap_and_waiver_replay(tmp_path, repo, monkeypatch, source_task_mcp, fault):
+    state = State(tmp_path / "state")
+    projects.create(state, "demo", repo)
+    raw = native_development_config(repo)
+    raw["inputs"] = {"extra": {"hard_constraints": {"slice": {"round": {"files": 0}}}}}
+    calls = []
+
+    def command(self, request):
+        calls.append(request.role)
+        reply = {"summary": "Complete", "artifacts": {"response": "Checked"}}
+        if request.role == "reviewer":
+            reply["decision"] = "approve"
+        else:
+            commit(repo, **{"new.py": b"pass\n"})
+        return workspace_reply(request, reply, omit_last_byte=len(calls) == 2)
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    settle = _scheduler.commit_single_leaf_in_batch_locked
+
+    def interrupt(ctx, latest, ticket, outcome, elapsed, **kwargs):
+        if ticket.leaf["role"] == "reviewer":
+            assert outcome.failure_kind == "incomplete_evidence_delivery", outcome
+            missing, = outcome.failure_diagnostic["missing_resources"]
+            assert missing["covered_bytes"] == missing["size"] - 1
+            audit = state.root / "runs" / (ticket.agent_run_id + ".mcp-native.jsonl")
+            if fault == "tampered":
+                audit.chmod(0o600)
+                audit.write_bytes(b"invalid\n")
+            elif fault == "missing":
+                audit.unlink()
+            raise RuntimeError("Interrupt after native rejection")
+        return settle(ctx, latest, ticket, outcome, elapsed, **kwargs)
+
+    run = engine.start_run(state, raw_config=raw, options=engine.StartOptions(auto_advance=False))
+    rid = run["run_id"]
+    with monkeypatch.context() as patch:
+        patch.setattr(_scheduler, "commit_single_leaf_in_batch_locked", interrupt)
+        with pytest.raises(RuntimeError, match="Interrupt after native rejection"):
+            engine.advance_run(state, rid)
+    failed = engine.advance_run(state, rid)
+    if fault != "gap":
+        assert failed["status"] == "needs_reconciliation"
+        assert not engine.is_retry_target_eligible(state, failed, "root/review")
+        return
+    assert failed["status"] == "failed" and not failed["reconciliation"], failed["stop_reason"]
+    assert engine.is_retry_target_eligible(state, failed, "root/review")
+    pending = engine.retry_failed_run(state, rid)
+    assert pending["status"] == "awaiting_acceptance" and len(calls) == 3, pending["stop_reason"]
+    accepted = engine.decide_run(state, rid, "approve", engine.DecisionOptions(slice_budget_waiver="Atomic change"))
+    assert accepted["status"] == "completed"
+    exported = handoff.export_execution_handoff(state, rid, kind="development-work")
+    assert handoff.inspect_handoff(state, rid, exported["handoff_id"]) == exported
+    _resign_run_state(state, rid, lambda doc: doc["decision_history"][-1].pop("slice_budget_waiver"))
+    with pytest.raises(ValueError, match="audited final waiver"):
+        handoff.inspect_handoff(state, rid, exported["handoff_id"])
