@@ -160,18 +160,14 @@ def verify_settled_incumbent(run: dict, report: dict) -> None:
         raise ValueError("Acceptance differs from settled working incumbent")
 
 
-def _save_settled(ctx: ExecContext, run: dict, intent_id: str | None, event: tuple[str, dict]) -> dict:
-    changes = []
-    settlement = run.get("settlement") or {}
-    if settlement.get("downgrade_reason") is not None:
-        changes.append(("trial_disposition_downgraded", {
-            "round": settlement["round"],
-            "requested_disposition": settlement["requested_disposition"],
-            "effective_disposition": settlement["candidate_disposition"],
-            "downgrade_reason": settlement["downgrade_reason"],
-            "measured_candidate": settlement["measured_candidate"],
-            "comparator_commit": settlement["comparator_commit"],
-        }))
+def _save_settled(
+    ctx: ExecContext,
+    run: dict,
+    intent_id: str | None,
+    event: tuple[str, dict],
+    settlement: dict | None = None,
+) -> dict:
+    changes: list[tuple[str, dict]] = []
     if advisory := run.get("stagnation_advisory"):
         number = run["round"] if "settlement" in run else run["round"] - 1
         changes.append(("stagnation_advisory", {"round": number, **advisory}))
@@ -179,6 +175,16 @@ def _save_settled(ctx: ExecContext, run: dict, intent_id: str | None, event: tup
         changes.insert(0, event)
     else:
         changes.append(event)
+    settled = settlement if settlement is not None else run.get("settlement") or {}
+    if settled.get("downgrade_reason") is not None:
+        changes.insert(0, ("trial_disposition_downgraded", {
+            "round": settled["round"],
+            "requested_disposition": settled["requested_disposition"],
+            "effective_disposition": settled["candidate_disposition"],
+            "downgrade_reason": settled["downgrade_reason"],
+            "measured_candidate": settled["measured_candidate"],
+            "comparator_commit": settled["comparator_commit"],
+        }))
     persisted = _store.save_run_state(ctx.run_dir, run, changes=changes, on_event=ctx.on_event)
     if intent_id is not None:
         ws_rollback.clear_rollback_intent(ctx.run_dir, intent_id)
@@ -233,10 +239,11 @@ def finish_round_or_loop(
             {"continue", "target", "max_rounds", "ceiling_reached", "recurring_stall"}):
         detail = run["loop_feedback"].get("review_error")
         return _progression._end_failed_round(ctx, run, f"{decision}: {detail}" if detail else decision)
-    intent_id = None
+    intent_id, settled = None, None
     if slots := trial_slots(run):
         try:
             intent_id = _settle_trial(ctx, run, report, preverified_captures, slots)
+            settled = run.get("settlement")
         except (OSError, ValueError) as error:
             return record_reconciliation(ctx, run, slots.writer, str(error))
     metric_loop = "feedback_node" in run["config"].get("loop", {})
@@ -244,7 +251,7 @@ def finish_round_or_loop(
     if decision == "continue" and not report.get("retained_rejections") and not review_only_no_producer:
         notes = carried if metric_loop else _progression._reviewer_rejection_notes(ctx, run, leaves, report, rejected)
         details = _progression.begin_next_round(run, source="loop-feedback" if metric_loop else "independent-reviewer", note=notes)
-        return _save_settled(ctx, run, intent_id, ("round_started", details))
+        return _save_settled(ctx, run, intent_id, ("round_started", details), settled)
     final_gate = run["checkpoints"].get(profiles.FINAL_ACCEPT_GATE, {"mode": "human", "when": "after"})
     run["acceptance_report"] = report
     adoption_blocked = evidence_trust is not None and not evidence_trust["measured_adoption_eligible"]
@@ -258,4 +265,4 @@ def finish_round_or_loop(
         run["pending_decision"] = None
         run["finished_at"] = now()
         event = ("run_completed", {"round": run["round"], "auto_accepted": True})
-    return _save_settled(ctx, run, intent_id, event)
+    return _save_settled(ctx, run, intent_id, event, settled)

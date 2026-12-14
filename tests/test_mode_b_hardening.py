@@ -461,8 +461,51 @@ def test_invalid_advance_requires_verified_trial_before_rollback(campaign, monke
     from ergora.autopilot import _events
 
     directory = _store.run_dir(state, run["run_id"])
-    event, = [e for e in _events._iter_events(directory) if e["event"] == "trial_disposition_downgraded"]
+    events = list(_events._iter_events(directory))
+    names = [e["event"] for e in events]
+    event, = [e for e in events if e["event"] == "trial_disposition_downgraded"]
     assert event["details"]["downgrade_reason"] == run["settlement"]["downgrade_reason"]
+    assert names.index("trial_disposition_downgraded") < names.index("checkpoint_waiting")
+
+
+def test_trial_downgrade_event_persists_across_continuing_round(campaign, monkeypatch):
+    from ergora.autopilot import _events
+    from ergora.autopilot.workspace import acceptance as ws_acceptance
+    from ergora.autopilot.workspace import sandbox as ws_sandbox
+
+    state, repo, config = campaign
+    config.update(budget={"max_rounds": 2}, acceptance_command={"argv": ["check"]})
+    monkeypatch.setattr(ws_sandbox, "probe_acceptance_host_sandbox", lambda ws: (True, None))
+    baseline = git(repo, "rev-parse", "HEAD")
+
+    def acceptance(directory, request, workspace, end, context):
+        spec = context["acceptance_spec"]
+        failed = request.round_num == 1
+        check = ws_acceptance._acceptance_base_receipt(spec, end)
+        check.update(executed=True, sandboxed=True, passed=not failed, exit_code=1 if failed else 0,
+                     reason="nonzero_exit:1" if failed else "passed", post_head=end)
+        return check, "", ""
+
+    monkeypatch.setattr(ws_acceptance, "_run_acceptance_command", acceptance)
+
+    def runner(req):
+        if req["leaf"]["path"] == "root/execute":
+            commit(repo, req["round"])
+            return {"status": "succeeded", "result": {"summary": "Edited"}}
+        if req["leaf"]["path"] == "root/review":
+            head = git(repo, "rev-parse", "HEAD")
+            verdict = "request-changes" if req["round"] == 1 else "approve"
+            return {"status": "succeeded", "verdict": verdict, "result": trial_review(head, baseline, "advance_incumbent")}
+        return {"status": "succeeded", "result": {"summary": "Plan"}}
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    assert run["round"] == 2
+    events = list(_events._iter_events(_store.run_dir(state, run["run_id"])))
+    downgrades = [e for e in events if e["event"] == "trial_disposition_downgraded"]
+    assert len(downgrades) == 1 and downgrades[0]["details"]["round"] == 1
+    assert downgrades[0]["details"]["downgrade_reason"] == "acceptance_command_failed:nonzero_exit:1"
+    r2_start = next(e for e in events if e["event"] == "round_started" and e["details"]["round"] == 2)
+    assert downgrades[0]["seq"] < r2_start["seq"]
 
 
 def test_custom_trial_settlement_preserves_full_verified_constraints(campaign):
