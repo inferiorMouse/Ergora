@@ -9179,6 +9179,19 @@ def test_same_id_prose_review_has_no_structured_contract(tmp_path):
     assert not findings.engineering(run["workflow"])
 
 
+def test_frozen_engineering_review_contract_is_independent_of_catalog(tmp_path, monkeypatch):
+    from ergora.definitions import workflows as wf_defs
+
+    state, _ = _make_project(tmp_path)
+    run = engine.start_run(state, raw_config=_REVIEW_CONFIG, options=engine.StartOptions(auto_advance=False))
+    run_dir = _store.run_dir(state, run["run_id"])
+    monkeypatch.setattr(wf_defs, "presets", lambda: [])
+    checked = wf_defs.inspect_manifest(run_dir / "manifest", material=True)
+    assert findings.engineering(checked["composition"]) is True
+    assert findings.engineering(run["workflow"]) is True
+    assert _store.bind_frozen_review_requirements(run_dir, run, complete=True)
+
+
 def test_swap_review_models_rejects_wrong_workflow_and_nonboolean(tmp_path):
     from fixtures.review_support import install_review_fork
 

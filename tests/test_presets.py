@@ -23,7 +23,7 @@ from ergora.storage.state import State
 
 _PRESETS_ROOT = workflows._PRESETS
 _PRESET_BUNDLE_DIGESTS = {
-    'engineering-review': '745f27bb6dc73a08f1657901db91bd2bdf6da0bd58d0e666bc837d9e4bccdc83',
+    'engineering-review': '84a11adfc226b31745210c4f6abb65ea76a652aaf3966c3d53cd78d8d8a5da55',
     'evidence-report': '50bb1ca2ff9266127e436d12521d581c06c9301112459ba7fcdbd0c41f9b49fa',
     'template-forge': 'b9b224cfc671549d167bc06fac18b5c5d8c7201d4fd4df3eedf944adb8b82433',
     'training-optimization-loop': '4cda027546cee705fc4198a933107183d84b1f5c14873cc847c0c51d016379a0',
@@ -598,7 +598,7 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
     installed = workflows.install_preset(state, 'engineering-review')
     assert workflows.install_preset(state, 'engineering-review') == installed
     assert installed['runtime'] == 'review-leaves' and installed['execution_authorized'] is False
-    assert installed['root']['id'] == 'ergora-orthogonal-review' and installed['root']['version'] == '1.0.16'
+    assert installed['root']['id'] == 'ergora-orthogonal-review' and installed['root']['version'] == '1.0.17'
 
     root = workflows.get(state, installed['root']['id'], installed['root']['version'])['definition']
     assert root['limits']['concurrency'] == 4

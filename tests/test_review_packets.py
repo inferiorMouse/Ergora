@@ -1627,3 +1627,14 @@ def test_historical_blockers_require_verified_resolution_even_with_unanimous_app
     assert not _checkpoints._can_auto_accept(run, [], report, None)
     report["review_ledger"] = {"rounds": [first, followup, current], "states": {"f": state}}
     assert _checkpoints._can_auto_accept(run, [], report, None) is (state == "verified")
+
+
+def test_ledger_rejects_cross_reviewer_disposition_ownership():
+    from ergora.development.review import ledger
+
+    first = {"reviews": [{"findings": [{"finding_id": "f", "severity": "P1", "reviewer_instance": "root/correctness"}],
+                          "dispositions": []}]}
+    hijack = {"reviews": [{"reviewer_instance": "root/architecture", "findings": [],
+                           "dispositions": [{"finding_id": "f", "state": "verified"}]}]}
+    with pytest.raises(ValueError, match="does not belong to this reviewer"):
+        ledger.latest([first, hijack])

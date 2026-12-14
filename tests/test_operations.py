@@ -73,3 +73,16 @@ def test_nccl_info_does_not_mask_first_failing_rank(tmp_path):
     evidence.aggregate_evidence(archive, out)
     assert json.loads((out / "telemetry_summary.json").read_bytes())["first_failing_rank"] == 7
     assert "First failure in scan order · rank7.log" in (out / "logs_summary.md").read_text(encoding="utf-8")
+
+
+def test_summary_envelope_respects_budget_with_wide_rank():
+    import sqlite3
+
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE samples(metric TEXT, value REAL, source TEXT, worker TEXT)")
+    db.execute("INSERT INTO samples VALUES ('x', 1.0, 'wide.jsonl', '')")
+    overhead = len(evidence._json({"x": evidence._metric(db, "x", 1, 100)}).encode())
+    db.execute("UPDATE samples SET metric = ?", ("k" * (40832 - overhead + 1),))
+    out = evidence._summary(db, 100, int("9" * 200))
+    assert len(out.encode("utf-8")) <= 40960
+    assert json.loads(out)["omitted_metrics"] == 1

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-orthogonal-review",
-  "version": "1.0.16",
+  "version": "1.0.17",
   "description": "Gather four orthogonal engineering reviews (macro architecture, micro code quality, behavioral correctness, and test quality) of the same exact candidate.",
   "resources": [
     {
@@ -36,6 +36,7 @@
     }
   },
   "ready_order": "declared",
+  "response_contract": "engineering-review-v1",
   "nodes": [
     {
       "id": "architecture",

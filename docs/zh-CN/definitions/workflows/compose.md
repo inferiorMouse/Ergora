@@ -287,7 +287,7 @@ ergora workflow run my-project ./conditional-review-manifest --manifest-digest M
 |预设|当前工作流根|用途|
 |---|---|---|
 | `evidence-report` | `ergora-evidence-report@1.0.8` | 只读报告作者 |
-| `engineering-review` | `ergora-orthogonal-review@1.0.16` | 四维独立审查 |
+| `engineering-review` | `ergora-orthogonal-review@1.0.17` | 四维独立审查 |
 | `template-forge` | `ergora-template-forge@2.0.5` | 模板编写与审计 |
 | `training-optimization-loop` | `ergora-training-optimization-loop@1.0.12` | 规划、实验与审查 |
 | `training-optimization-fork` | `ergora-training-optimization-fork@1.0.9` | 盲提案与校准 |
@@ -297,7 +297,7 @@ ergora workflow run my-project ./conditional-review-manifest --manifest-digest M
 ```bash
 ergora workflow presets
 ergora workflow install-preset engineering-review
-ergora workflow show ergora-orthogonal-review 1.0.16 --material
+ergora workflow show ergora-orthogonal-review 1.0.17 --material
 ergora workflow agents show ergora-architecture-reviewer 1.0.8 --material
 ```
 

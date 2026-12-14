@@ -287,7 +287,7 @@ Run `ergora workflow presets` to retrieve the exact roots and versions in your i
 | Preset | Current workflow root | Purpose |
 |---|---|---|
 | `evidence-report` | `ergora-evidence-report@1.0.8` | Read-only report author |
-| `engineering-review` | `ergora-orthogonal-review@1.0.16` | Four independent review axes |
+| `engineering-review` | `ergora-orthogonal-review@1.0.17` | Four independent review axes |
 | `template-forge` | `ergora-template-forge@2.0.5` | Template authoring and audit |
 | `training-optimization-loop` | `ergora-training-optimization-loop@1.0.12` | Plan, experiment and review |
 | `training-optimization-fork` | `ergora-training-optimization-fork@1.0.9` | Blind proposal and calibration |
@@ -297,7 +297,7 @@ Run `ergora workflow presets` to retrieve the exact roots and versions in your i
 ```bash
 ergora workflow presets
 ergora workflow install-preset engineering-review
-ergora workflow show ergora-orthogonal-review 1.0.16 --material
+ergora workflow show ergora-orthogonal-review 1.0.17 --material
 ergora workflow agents show ergora-architecture-reviewer 1.0.8 --material
 ```
 

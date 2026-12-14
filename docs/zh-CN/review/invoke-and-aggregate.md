@@ -41,7 +41,7 @@ ergora workflow autopilot start ./review.json --review-packet ./updated-packet \
 
 在同一项目选择新候选，保持原始需求、比较基线和验证范围不变。提供上轮自动驾驶运行 ID。系统重读原生回执，向审查者提供前次提交、修复涉及的路径及分派的问题。验收报告中的 `review_ledger` 以来源、清单、审查实例、Agent 运行、结果摘要和原始 UTF-8 字节区间的散列标识各条问题。后续观察通过 `origin_id` 显式关联。位置指纹只提示可能匹配。按回退后实际模型家族核对 `rotation_achieved`。 盲审叶节点无法接收预检或上轮证据，准入会拒绝这两种组合。
 
-内置工程审查按工作流 ID、版本和摘要绑定结构化响应合同。自定义工作流可在根定义中声明 `"response_contract": "engineering-review-v1"`。复核必须保留所有未解决 P0/P1 所属的审查叶节点路径。自动验收要求历轮阻断问题均有明确的 `verified` 处置记录。
+内置工程审查工作流直接在根定义中声明 `"response_contract": "engineering-review-v1"`，将结构化响应合同冻结进每次运行的清单，不受后续目录升级影响。自定义工作流可在根定义中声明同一字段。复核必须保留所有未解决 P0/P1 所属的审查叶节点路径。自动验收要求历轮阻断问题均有明确的 `verified` 处置记录。
 
 上报 P0/P1 前，先根据保护条件和调用方尝试反证。每个阻断问题都需写明非空白的 `trigger`，P2 可省略。精确展示分组保留不同触发条件。响应有误时保留异议和可用条目，并阻止验收。
 
@@ -55,7 +55,7 @@ ergora workflow autopilot start ./review.json --review-packet ./updated-packet \
 
 ```bash
 ergora workflow install-preset engineering-review
-ergora workflow prepare-manifest ergora-orthogonal-review 1.0.16 \
+ergora workflow prepare-manifest ergora-orthogonal-review 1.0.17 \
   --grant ./review-grant.json --directory ./reviews/engineering-manifest
 
 ergora run review prepare-input ./reviews/candidate-01 \

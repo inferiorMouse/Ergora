@@ -721,6 +721,12 @@ def offline_git_command(
     return command, env
 
 
+_CODE_SUFFIXES = (
+    ".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go", ".rs", ".java", ".kt", ".kts",
+    ".scala", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".cs", ".rb", ".php", ".swift", ".sh", ".cu", ".cuh",
+)
+
+
 def classify_change_path(path: str) -> str:
     parts = path.lower().split("/")
     name = parts[-1]
@@ -730,9 +736,11 @@ def classify_change_path(path: str) -> str:
     if ({"tests", "test", "__tests__"}.intersection(parts) or name == "conftest.py" or name.startswith("test_")
             or name.rsplit(".", 1)[0].endswith("_test") or ".test." in name or ".spec." in name):
         return "test"
-    if ({"docs", ".github"}.intersection(parts) or name.startswith(("readme", "license", "dockerfile"))
-            or name.endswith((".md", ".rst", ".txt", ".json", ".yaml", ".yml", ".ini", ".toml", ".cfg", ".xml"))
-            or name in {"makefile", ".gitignore", ".gitattributes", "go.mod"}):
+    if ({"docs", ".github"}.intersection(parts)
+            or name in {"readme", "license", "copying", "dockerfile", "makefile", ".gitignore", ".gitattributes", "go.mod"}
+            or (name.startswith(("readme.", "readme-", "license.", "license-", "dockerfile.", "dockerfile-"))
+                and not name.endswith(_CODE_SUFFIXES))
+            or name.endswith((".md", ".rst", ".txt", ".json", ".yaml", ".yml", ".ini", ".toml", ".cfg", ".xml"))):
         return "docs_config"
     return "prod_code"
 

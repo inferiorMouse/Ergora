@@ -208,11 +208,12 @@ def _summary(db: Any, k: int, first_failing_rank: int | None) -> str:
     metrics = {}
     count = db.execute("SELECT count(DISTINCT metric) FROM samples").fetchone()[0]
     keys = db.execute("SELECT metric,count(*) FROM samples GROUP BY metric ORDER BY metric LIMIT 512").fetchall()
-    used = len(_json({}).encode())
+    used = len(_json({"first_failing_rank": first_failing_rank, "metrics": {}, "omitted_metrics": count,
+                      "percentiles": "linear"}).encode())
     for key, size in keys:
         metric = _metric(db, key, size, k)
         used += len(_json({key: metric}).encode()) - 3 + bool(metrics)
-        if used > 40960 - 128:
+        if used > 40960:
             break
         metrics[key] = metric
     return _json({"first_failing_rank": first_failing_rank, "metrics": metrics, "omitted_metrics": count - len(metrics), "percentiles": "linear"})

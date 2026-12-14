@@ -16,7 +16,6 @@
     "engineering-review": {
       "description": "Readonly four-leaf engineering review covering architecture, code quality, behavioral correctness, and test quality.",
       "runtime": "review-leaves",
-      "response_contract": "engineering-review-v1",
       "root": "ergora-orthogonal-review",
       "agents": [
         "ergora-architecture-reviewer",
@@ -27,7 +26,7 @@
       "workflows": [
         "ergora-orthogonal-review"
       ],
-      "bundle_sha256": "745f27bb6dc73a08f1657901db91bd2bdf6da0bd58d0e666bc837d9e4bccdc83"
+      "bundle_sha256": "84a11adfc226b31745210c4f6abb65ea76a652aaf3966c3d53cd78d8d8a5da55"
     },
     "template-forge": {
       "revise_from": "root/author-and-pack",

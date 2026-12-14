@@ -41,7 +41,7 @@ ergora workflow autopilot start ./review.json --review-packet ./updated-packet \
 
 Use a new candidate in the same project with unchanged requirements, comparison baseline and review scope. Supply the previous Autopilot run ID. Autopilot reopens the original native receipts and projects the previous head, changed remediation paths and assigned observations. The acceptance report records `review_ledger`. Each finding ID hashes the source, manifest, reviewer instance, Agent run, result digest and original UTF-8 byte span. Use `origin_id` to link a later observation. Location fingerprints only suggest possible matches. Check `rotation_achieved` against effective model families after fallback. Blind reviewers cannot receive preflight or prior review evidence. Admission rejects those combinations.
 
-The bundled engineering review binds its structured response contract by workflow ID, version and digest. A custom workflow can declare `"response_contract": "engineering-review-v1"` in its root definition. Follow-ups must retain the reviewer path that owns each unresolved P0/P1. Automatic acceptance requires an explicit `verified` disposition for every historical blocker.
+The bundled engineering review workflow declares `"response_contract": "engineering-review-v1"` directly in its root definition, freezing the structured contract into every manifest independent of later catalog upgrades. A custom workflow can declare the same field in its root definition. Follow-ups must retain the reviewer path that owns each unresolved P0/P1. Automatic acceptance requires an explicit `verified` disposition for every historical blocker.
 
 Before reporting P0/P1, try to refute the trigger against guards and callers. Include a nonblank `trigger` in each blocking finding. P2 may omit it. Exact display grouping preserves distinct triggers. A malformed response preserves dissent and usable siblings, and prevents acceptance.
 
@@ -55,7 +55,7 @@ This example prepares `root/correctness` from a local packet. Write `review-gran
 
 ```bash
 ergora workflow install-preset engineering-review
-ergora workflow prepare-manifest ergora-orthogonal-review 1.0.16 \
+ergora workflow prepare-manifest ergora-orthogonal-review 1.0.17 \
   --grant ./review-grant.json --directory ./reviews/engineering-manifest
 
 ergora run review prepare-input ./reviews/candidate-01 \

@@ -319,9 +319,8 @@ def inspect_preset_catalog(directory: Path, catalog: dict) -> list[dict]:
                 "runtime": entry["runtime"],
                 "root": _reference(root, "workflow"),
             }
-            for field in ("revise_from", "response_contract"):
-                if field in entry:
-                    item[field] = entry[field]
+            if "revise_from" in entry:
+                item["revise_from"] = entry["revise_from"]
             if "leaf_projections" in entry:
                 leaf_nodes = _preset_workflow_leaf_nodes(
                     {doc["definition"]["id"]: doc for doc in agent_docs},

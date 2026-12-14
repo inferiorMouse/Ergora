@@ -360,6 +360,22 @@ def test_edited_rename_counts_against_target_budget(repo, tmp_path):
     assert result["compaction_advisory"]["suggested_leaf_skill"] == "root/author-and-pack=ergora-mr-compaction"
 
 
+def test_doc_filename_prefixes_do_not_hide_production_source_budget(repo):
+    from ergora.storage.git import classify_change_path
+
+    for prod_path in ("src/license_manager.py", "src/LicenseService.java", "src/license.py", "src/dockerfile.py"):
+        assert classify_change_path(prod_path) == "prod_code"
+    for doc_path in ("LICENSE", "LICENSE-MIT", "LICENSE.md", "Dockerfile", "Dockerfile.prod", "README.zh-CN", "Makefile"):
+        assert classify_change_path(doc_path) == "docs_config"
+    (repo / "src").mkdir()
+    base = commit(repo, **{"src/license_manager.py": b"x = 1\n"})
+    head = commit(repo, **{"src/license_manager.py": b"x = 1\ny = 2\nz = 3\nw = 4\n"})
+    policy = slice_metrics.development_policy({"hard_constraints": {"slice": {"round": {"prod_changed": 2}}}})
+    metrics = slice_metrics.change_metrics(lambda args: (True, git(repo, *args), ""), start=base, baseline=base,
+                                           head=head, policy=policy)
+    assert metrics["round"]["prod_changed"] == 3 and metrics["round"]["budget_status"] == "exceeded"
+
+
 def test_empty_evidence_file_is_sealed_without_omission(tmp_path, repo):
     state = State(tmp_path / "state")
     projects.create(state, "demo", repo)

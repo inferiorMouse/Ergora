@@ -253,6 +253,8 @@ def install_review_fork(state, stage, *, name="fork-review", rename=False, struc
     doc.update(id=name, version="2.0.0")
     if structured:
         doc["response_contract"] = "engineering-review-v1"
+    else:
+        doc.pop("response_contract", None)
     if rename:
         doc["nodes"][1]["id"] = "spec"
         doc["nodes"][-1]["depends_on"][1] = "spec"

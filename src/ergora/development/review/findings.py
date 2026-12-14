@@ -2,11 +2,9 @@
 
 import json
 import re
-from functools import cache
 from typing import Any
 
 from ergora.configuration import validation
-from ergora.definitions import workflows
 from ergora.development.review import ledger
 from ergora.storage.assets import parse_json, relative_path
 
@@ -14,19 +12,8 @@ _CONTRACT = "engineering-review-v1"
 _OPAQUE = re.compile(r"operator-evidence/[0-9]+(?:/[0-9a-fA-F]{64}(?:\.[^/\s]+)?)?$")
 
 
-@cache
-def _structured_roots() -> frozenset[tuple[str, str, str]]:
-    return frozenset((item["root"]["id"], item["root"]["version"], item["root"]["digest"])
-                     for item in workflows.presets() if item.get("response_contract") == _CONTRACT)
-
-
 def engineering(workflow: Any) -> bool:
-    if not isinstance(workflow, dict):
-        return False
-    if "response_contract" in workflow:
-        return workflow["response_contract"] == _CONTRACT
-    root = workflow.get("root", workflow)
-    return bool(root.get("digest") and (root.get("id"), root.get("version"), root["digest"]) in _structured_roots())
+    return isinstance(workflow, dict) and workflow.get("response_contract") == _CONTRACT
 
 
 def response_binding(composition: dict) -> dict[str, str]:
