@@ -24,7 +24,7 @@ ergora workflow autopilot start ./review.json --review-packet ./review-packet --
 
 首先按照[安装手册](../install/linux.md)安装包含此命令的版本，并确认 `ergora run review --help` 可用。需要 Python 3.11+ 和 Git 2.43+，且源仓库必须已包含所有必需的本地对象；此命令不会执行 fetch。需求文档与可选的原始检查文件必须是不含 NUL 字节的 UTF-8 文件，原始换行符会被保留。
 
-将原始需求保存为持久目录中的 `request.md`，写明目标、语义不变量与预期检查。显式选择与实际变更相关的调用方、配置和本地规范；该命令不会自动推断所有依赖。下面命令中的 `BASE_FULL_SHA` 是目标分支提交，`HEAD_FULL_SHA` 是候选提交，两者都必须是完整的小写对象 ID。`--repository-id` 是操作者声明的标识（例如 `github.com/org/project`），既不会从远端自动推断，也不会进行身份认证。
+将原始需求保存为持久目录中的 `request.md`，写明目标、语义不变量与预期检查。显式选择与实际变更相关的调用方、配置和本地规范；该命令不会自动推断所有依赖。下面命令中的 `BASE_FULL_SHA` 是目标分支提交，`HEAD_FULL_SHA` 是候选提交。`prepare` 和 `plan` 都接受无歧义的十六进制缩写，保存时记录完整提交 ID。`--repository-id` 是操作者声明的标识（例如 `github.com/org/project`），既不会从远端自动推断，也不会进行身份认证。
 
 ```bash
 ergora run review prepare /path/to/project \
@@ -44,7 +44,7 @@ ergora run review prepare /path/to/project \
 
 ## 拆分大型审查
 
-完整材料包超出限制时，指定本地完整提交 ID 和新目录。
+完整材料包超出限制时，指定本地提交范围和新目录。`plan` 支持用 `--output-dir` 作为 `--directory` 的别名。
 
 ```bash
 ergora run review plan PROJECT_DIR --repository-id PROJECT \
@@ -59,7 +59,7 @@ ergora run review plan PROJECT_DIR --repository-id PROJECT \
 
 `--emit-slices` 额外生成 `slices/*.json` 和原始 `.patch`。先核对 `patch_sha256` 和 `evidence_attachable`，再用 `--evidence-file` 配合 `--repo-view HEAD_OID` 提交不含 NUL 的 UTF-8 补丁。标志按单文件 4 MiB 检查，具体工作流可能更严格。分片仅覆盖部分审查材料。
 
-对已有材料包运行 `ergora run review hotspots` 还可查看受输出大小限制的 `test_hygiene` 提示，涵盖超长测试、嵌套辅助函数、私有调用或替换、参数行与变更定义行数量、缺少可见断言的测试。这些提示仅供排查，不决定验收结果。
+`ergora run review hotspots` 可接收材料包目录或其中的 `packet.json`，还可查看受输出大小限制的 `test_hygiene` 提示，涵盖超长测试、嵌套辅助函数、私有调用或替换、参数行与变更定义行数量、缺少可见断言的测试。这些提示仅供排查，不决定验收结果。
 
 ## 离线校验与读取
 

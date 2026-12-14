@@ -21,6 +21,12 @@ The 14 top-level Python packages under `src/ergora/` have the following owners. 
 |[runtime](../../src/ergora/runtime/)|Process supervision, budget clocks, GPU leases and local/k8s JobRunner implementations|
 |[storage](../../src/ergora/storage/)|Atomic file and SQLite state, locking and content identity|
 
+## Durable external operations
+
+`storage.state.State` opens SQLite in WAL mode with `synchronous=FULL`, foreign keys and explicit transactions. `autopilot.external_ops` uses the existing STRICT `external_operations` table. A short `BEGIN IMMEDIATE` transaction commits the run, leaf, attempt, unique operation key, request digest, provider, process identity (PID, start time and boot ID) and fencing epoch. The initial state is `waiting_external` with a null handle. A second transaction binds the returned handle and sets `running_external`. Provider calls occur outside both transactions.
+
+The run keeps its in-flight reservation during WAITING_EXTERNAL. Each operation update compares the previous state and epoch, then increases the epoch. Recovery uses bounded `lookup(operation_key)` only when the handle is missing. Observation commits a terminal state and result together. The graph still verifies original Job receipts, artifacts and GPU release. Operator decisions and their audit events commit together. [Resolve an uncertain submission](../operations/autopilot.md#detached-jobs-and-recovery)
+
 ## Data and dependency boundaries
 
 `data/` contains package resources. These include seven presets and the shared Skill library in `data/presets/skills/`. The top-level package graph is acyclic. Both `storage` and `runtime` have zero outgoing package dependencies. [Component change protocols](component-change-protocols.md) · [Auto-generated Code Map](CODE_MAP.md)

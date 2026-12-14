@@ -871,12 +871,8 @@ def _round_started_details(run: dict[str, Any], source: str, note: str) -> dict[
 
 
 def finalize_stopped(
-    run_dir: Path,
-    run: dict[str, Any],
-    reason: str,
-    *,
-    extra_event: dict[str, Any] | None = None,
-    on_event: EventCallback | None = None,
+    run_dir: Path, run: dict[str, Any], reason: str, *,
+    extra_event: dict[str, Any] | None = None, on_event: EventCallback | None = None,
 ) -> dict[str, Any]:
     pending = run.get("pending_decision")
     pending_id = pending.get("decision_id") if isinstance(pending, dict) else None
@@ -1110,6 +1106,9 @@ def _reviewer_rejection_notes(
 
 
 def record_reconciliation(ctx: ExecContext, run: dict, path: str, reason: str, status: str | None = None) -> None:
+    if status == "waiting_external":
+        run.update(status=status, stop_reason=reason, reconciliation=None)
+        return
     node = run["node_states"][path]
     run["status"] = "needs_reconciliation"
     run["stop_reason"] = reason

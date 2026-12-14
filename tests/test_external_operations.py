@@ -1,0 +1,472 @@
+"""Submission crash boundaries, operator intervention and detached graph execution."""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import asdict
+
+import pytest
+from fixtures.autopilot_support import seed_run
+from fixtures.workflow_support import definition, imported, leaf
+
+from ergora.autopilot import engine, external_ops
+from ergora.configuration import projects
+from ergora.identity import canonical_json_bytes
+from ergora.interfaces import cli
+from ergora.runtime.jobs import JobHandle, JobObservation
+from ergora.runtime.jobs.local import LocalJobRunner
+from ergora.storage.state import State, owner_epoch
+
+RUN = "a" * 32
+ATTEMPT = "b" * 32
+REQUEST = external_ops.ExternalRequest(run_id=RUN, leaf_path="root/measure", attempt_id=ATTEMPT, operation_key="measure-once",
+               request_digest="c" * 64, provider="local")
+HANDLE = JobHandle("local", ATTEMPT, "job", "original")
+
+
+@pytest.fixture
+def storage(tmp_path):
+    state = State(tmp_path / "home")
+    seed_run(state.root / "autopilot" / "runs" / RUN)
+    return state
+
+
+class Provider:
+    def __init__(self, state):
+        self.state = state
+        self.lookups = []
+        self.observed = []
+
+    def lookup(self, key):
+        with self.state.transaction(timeout=0):
+            self.lookups.append(key)
+        return HANDLE if len(self.lookups) == 2 and (self.state.root / "sent").exists() else None
+
+    def observe(self, handle):
+        with self.state.transaction(timeout=0):
+            self.observed.append(handle)
+        return JobObservation("succeeded", 0)
+
+
+_CRASH = """
+import json, os, sys
+from pathlib import Path
+from ergora.autopilot.external_ops import job_submit
+from ergora.runtime.jobs import JobHandle
+from ergora.storage.state import State
+
+state = State(Path(sys.argv[1]))
+phase, request = sys.argv[2], json.loads(sys.argv[3])
+
+def submit(key):
+    with state.transaction(timeout=0) as db:
+        assert tuple(db.execute("SELECT state, external_handle FROM external_operations").fetchone()) == ("waiting_external", None)
+    if phase == "post_phase_a_pre_send":
+        os._exit(91)
+    (state.root / "sent").write_text(key)
+    if phase == "post_send_pre_phase_b":
+        os._exit(91)
+    return JobHandle("local", request["attempt_id"], "job", "original")
+
+if phase != "pre_phase_a":
+    job_submit(state, **request, fencing_epoch=1, submit=submit)
+os._exit(91)
+"""
+
+
+@pytest.mark.parametrize(("phase", "lookup"), [
+    ("pre_phase_a", True), ("post_phase_a_pre_send", True),
+    ("post_send_pre_phase_b", True), ("post_send_pre_phase_b", False), ("post_phase_b_pre_settle", True),
+])
+def test_crash_matrix(storage, phase, lookup, capsys):
+    child = subprocess.run([sys.executable, "-c", _CRASH, str(storage.root), phase, json.dumps(REQUEST)])
+    assert child.returncode == 91
+    state = State(storage.root, existing_only=True)
+    provider = Provider(state)
+    runner = provider if lookup else type("ObserveOnly", (), {"observe": staticmethod(provider.observe)})()
+
+    def submit(key):
+        with (state.root / "sent").open("x") as stream:
+            stream.write(key)
+        return HANDLE
+
+    op = external_ops.job_submit(state, **REQUEST, fencing_epoch=1, submit=submit)
+    if phase != "pre_phase_a":
+        assert op["owner_epoch"][0] != owner_epoch()[0]
+    op_id = op["op_id"]
+    recovered = external_ops.reconcile_external_operation(state, op_id, runner, lookup_interval_seconds=0)
+    args = ["--home", str(state.root), "resolve", op_id, "--note", "verified", "--json"]
+    if phase == "post_phase_a_pre_send" or not lookup:
+        assert recovered["state"] == "unknown_resolution_required"
+        assert not provider.observed
+        if lookup:
+            assert provider.lookups == ["measure-once"] * 3 and not (state.root / "sent").exists()
+            assert cli.main([*args, "--confirm-absent"]) == 0
+            assert json.loads(capsys.readouterr().out)["state"] == "confirmed_absent"
+        else:
+            assert cli.main([*args, "--attach", json.dumps(asdict(HANDLE))]) == 0
+            assert json.loads(capsys.readouterr().out)["state"] == "running_external"
+        with state.connect() as db:
+            event, = db.execute("SELECT document FROM autopilot_events WHERE run_id=? AND event=?", (
+                RUN, "external_operation_resolved")).fetchall()
+            details = json.loads(event[0])["details"]
+        assert details["op_id"] == op_id and details["note"] == "verified"
+        if lookup:
+            return
+        recovered = external_ops.reconcile_external_operation(state, op_id, runner)
+    assert provider.lookups == (["measure-once"] * 2 if lookup and phase == "post_send_pre_phase_b" else [])
+    assert recovered["state"] == "succeeded" and recovered["result_document"]["returncode"] == 0
+    assert (state.root / "sent").read_text() == "measure-once"
+    assert external_ops.reconcile_external_operation(state, op_id, runner) == recovered
+    assert provider.observed == [HANDLE]
+
+
+def test_resolution_epoch_and_identity_guards(storage, capsys):
+    args = {**REQUEST, "owner_epoch": owner_epoch(), "fencing_epoch": 1}
+    op = external_ops.begin_external_operation(storage, **args)
+    assert external_ops.begin_external_operation(storage, **args) == op
+    with pytest.raises(ValueError, match="digest"):
+        external_ops.begin_external_operation(storage, **{**args, "request_digest": "other"})
+    with pytest.raises(ValueError, match="epoch"):
+        external_ops.bind_external_handle(storage, op["op_id"], external_handle=HANDLE, fencing_epoch=2)
+    with pytest.raises(ValueError, match="state"):
+        external_ops.resolve_external_operation(storage, op["op_id"], action="confirm_absent")
+    external_ops.reconcile_external_operation(storage, op["op_id"], object())
+    command = ["--home", str(storage.root), "resolve", op["op_id"]]
+    assert cli.main([*command, "--attach", " "]) == 2
+    assert "handle" in capsys.readouterr().err
+    assert cli.main([*command, "--abandon"]) == 0
+    assert "abandoned" in capsys.readouterr().out
+    assert cli.main([*command, "--abandon"]) == 2
+    assert "abandoned" in capsys.readouterr().err
+    assert cli.main([*command[:-1], "absent", "--abandon"]) == 2
+    assert "Unknown external operation" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bound", [True, False])
+def test_abandon_fences_late_provider_reply(storage, bound):
+    op = external_ops.begin_external_operation(storage, **REQUEST, owner_epoch=owner_epoch(), fencing_epoch=1)
+    if bound:
+        external_ops.bind_external_handle(storage, op["op_id"], external_handle=HANDLE, fencing_epoch=1)
+
+    class Race:
+        def abandon(self, _):
+            external_ops.resolve_external_operation(storage, op["op_id"], action="abandon")
+            return JobObservation("succeeded") if bound else HANDLE
+        lookup = observe = abandon
+
+    with pytest.raises(ValueError, match="Stale"):
+        external_ops.reconcile_external_operation(storage, op["op_id"], Race())
+    assert external_ops.reconcile_external_operation(storage, op["op_id"], Race())["state"] == "abandoned"
+
+
+def _workflow(base, *, agents=True):
+    state, reviewer, directory = base
+    repo = directory / "workspace"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    projects.create(state, "demo", repo)
+    job = {"id": "measure", "operation": "tool", "capability": "job.local", "depends_on": ["plan"] if agents else [],
+           "inputs": {"request": {"input": "request"}}}
+    nodes = [leaf("plan", reviewer), job, {**leaf("feedback", reviewer), "depends_on": ["measure"]}] if agents else [job]
+    doc = definition("sample-measure", nodes)
+    doc["inputs"] = ["task", "request"] if agents else ["request"]
+    doc["permissions"]["shell"] = True
+    imported(base, doc)
+    request = {"detached": True, "timeout_seconds": 20, "command": [sys.executable, "-c", """
+from pathlib import Path
+import time
+with Path('sent').open('x') as f:
+    f.write('once')
+while not Path('finish').exists():
+    time.sleep(.02)
+print('sample measured')
+"""]}
+    return repo, {"project": "demo", "workflow": doc["id"], "goal": "Measure", "inputs": {"extra": {"request": request}}}
+
+
+def _advance_until_settled(state, run, respond=None):
+    deadline = time.monotonic() + 15
+    while run["status"] in ("waiting_external", "stopping") and time.monotonic() < deadline:
+        time.sleep(.05)
+        run = engine.advance_run(state, run["run_id"], leaf_runner=respond)
+    return run
+
+
+def test_detached_job_releases_dispatch_and_advances_graph(base):
+    state = base[0]
+    repo, config = _workflow(base)
+    calls = []
+
+    def respond(ticket):
+        name = ticket["leaf"]["short_path"]
+        calls.append(name)
+        if name == "feedback":
+            assert "sample measured" in ticket["task_text"]
+        return {"status": "succeeded", "result": {"summary": name, "decision": "approve", "artifacts": {"response": name}}}
+
+    options = engine.StartOptions(leaf_runner=respond, allowed_tools=("job.local",))
+    run = engine.start_run(state, raw_config=config, options=options)
+    try:
+        assert run["status"] == "waiting_external", run["stop_reason"]
+        attempt = run["in_flight"]["agent_run_id"]
+        folder = state.root / "graph-jobs" / attempt
+        runner = LocalJobRunner(directory=folder)
+        original = runner.lookup(attempt)
+        assert original and runner.lookup("unrelated") is None
+        for _ in range(2):
+            run = engine.advance_run(State(state.root), run["run_id"], leaf_runner=respond)
+            assert run["status"] == "waiting_external" and calls == ["plan"]
+            assert run["in_flight"]["agent_run_id"] == attempt
+    finally:
+        (repo / "finish").touch()
+    run = _advance_until_settled(state, run, respond)
+    assert run["status"] == "awaiting_acceptance", run["stop_reason"]
+    assert calls == ["plan", "feedback"] and run["node_states"]["root/measure"]["attempts"] == 1
+    assert json.loads((folder / "output.json").read_bytes())["handle"] == asdict(original)
+    assert (repo / "sent").read_text() == "once"
+
+
+def test_unknown_stops_dispatch_until_operator_confirms_absence(base, monkeypatch, capsys):
+    state = base[0]
+    repo, config = _workflow(base, agents=False)
+    # The admitted request plus provider identity crosses the former 64 KiB recovery limit.
+    inputs = config["inputs"]["extra"]
+    inputs["request"]["command"].append("界" * ((65_500 - len(canonical_json_bytes(inputs))) // 3))
+    with monkeypatch.context() as patch:
+        def lost(*args):
+            raise TimeoutError("Lost provider response")
+
+        patch.setattr(LocalJobRunner, "submit", lost)
+        run = engine.start_run(state, raw_config=config, options=engine.StartOptions(allowed_tools=("job.local",)))
+    rid = run["run_id"]
+    run = engine.advance_run(state, rid)
+    assert run["status"] == "needs_reconciliation" and "ergora resolve" in run["stop_reason"]
+    original = run["in_flight"]["agent_run_id"]
+    op = external_ops.operation_for_attempt(state, rid, original)
+    assert op and op["state"] == "unknown_resolution_required"
+    assert cli.main(["--home", str(state.root), "resolve", op["op_id"], "--confirm-absent", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "confirmed_absent"
+    (repo / "finish").touch()
+    run = engine.advance_run(state, rid)
+    assert run["status"] == "waiting_external" and run["in_flight"]["agent_run_id"] != original
+    assert _advance_until_settled(state, run)["status"] == "awaiting_acceptance"
+
+
+@pytest.mark.parametrize("lose_first", [False, True])
+def test_stop_cancels_original_detached_job(base, monkeypatch, lose_first):
+    state = base[0]
+    repo, config = _workflow(base, agents=False)
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(allowed_tools=("job.local",)))
+    attempt = run["in_flight"]["agent_run_id"]
+    cancel = LocalJobRunner.cancel
+    cancellations = []
+
+    def interrupt(self, handle):
+        cancellations.append(handle.uid)
+        if lose_first and len(cancellations) == 1:
+            raise TimeoutError("Cancellation never reached the Job")
+        return cancel(self, handle)
+
+    monkeypatch.setattr(LocalJobRunner, "cancel", interrupt)
+    try:
+        run = _advance_until_settled(state, engine.stop_run(state, run["run_id"]))
+        assert len(set(cancellations)) == 1 and len(cancellations) == 1 + lose_first
+        assert run["status"] == "stopped" and not run["in_flight"]
+        op = external_ops.operation_for_attempt(state, run["run_id"], attempt)
+        assert op and op["state"] == "cancelled"
+    finally:
+        (repo / "finish").touch()
+
+
+_KILL_DRIVER = """
+import os, signal, subprocess, sys
+from pathlib import Path
+from ergora.autopilot import engine
+from ergora.storage.state import State
+
+launch = subprocess.Popen
+
+def pause_owner(argv, *args, **kwargs):
+    if argv[1:3] != ["-m", "ergora.autopilot.gpu_job_owner"]:
+        return launch(argv, *args, **kwargs)
+    gate = ("import os,signal,runpy,sys; os.kill(os.getpid(), signal.SIGSTOP); "
+            "sys.argv.pop(0); runpy.run_module(sys.argv[0], run_name='__main__')")
+    child = launch([sys.executable, "-c", gate, *argv[2:]], *args, **kwargs)
+    os.waitpid(child.pid, os.WUNTRACED)
+    print(child.pid, flush=True)
+    os.kill(os.getpid(), signal.SIGKILL)
+
+subprocess.Popen = pause_owner
+engine.advance_run(State(Path(sys.argv[1])), sys.argv[2])
+"""
+
+
+def _interrupt_gpu_submission(state, run):
+    rid = run["run_id"]
+    driver = subprocess.run([sys.executable, "-c", _KILL_DRIVER, str(state.root), rid],
+                            capture_output=True, text=True, timeout=30)
+    assert driver.returncode == -signal.SIGKILL, driver.stderr
+    child = int(driver.stdout)
+    try:
+        with pytest.raises(engine.AdvanceInProgress):
+            engine.advance_run(state, rid)
+        with state.connect() as db:
+            pending, = db.execute("SELECT state FROM external_operations WHERE run_id=?", (rid,)).fetchone()
+        assert pending == "waiting_external"
+    finally:
+        os.kill(child, signal.SIGCONT)
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        try:
+            return engine.advance_run(state, rid)
+        except engine.AdvanceInProgress:
+            time.sleep(.05)
+    pytest.fail("GPU preparation never released its inherited lock")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Local GPU guard requires Linux")
+@pytest.mark.parametrize("kill_driver", [False, True])
+def test_detached_guard_retains_its_original_owner_and_release(base, tmp_path, kill_driver):
+    from fixtures.gpu_support import fake_pool
+
+    from ergora.runtime import gpu_pool
+
+    state = base[0]
+    repo, config = _workflow(base, agents=False)
+    with fake_pool(tmp_path / "pool", count=1) as (pool, settings, _):
+        request = config["inputs"]["extra"]["request"]
+        request.update(gpu_count=1, gpu_pool_selection={
+            "configuration": settings, "session_id": pool.session["session_id"],
+            "runtime_sha256": gpu_pool.runtime_source_sha256(), "ordered_device_uuids": settings["device_uuids"],
+        })
+        options = engine.StartOptions(allowed_tools=("job.local",), auto_advance=not kill_driver)
+        run = engine.start_run(state, raw_config=config, options=options)
+        try:
+            if kill_driver:
+                run = _interrupt_gpu_submission(state, run)
+            assert run["status"] == "waiting_external", run["stop_reason"]
+        finally:
+            (repo / "finish").touch()
+        attempt = run["in_flight"]["agent_run_id"]
+        run = _advance_until_settled(state, run)
+        assert run["status"] == "awaiting_acceptance", run["stop_reason"]
+        folder = state.root / "graph-jobs" / attempt
+        owner = json.loads(next(folder.glob("ergora-*/owner.json")).read_bytes())
+        assert owner["pid"] != owner_epoch()[0]
+        assert json.loads((folder / "terminal.json").read_bytes())["gpu_release"]["status"] == "released"
+
+
+@pytest.mark.parametrize("discovery", [True, False])
+def test_lost_local_ack_restores_original_receipts(base, monkeypatch, discovery):
+    state = base[0]
+    repo, config = _workflow(base, agents=False)
+    submit = LocalJobRunner.submit
+    sent = []
+
+    def lose_reply(self, spec):
+        sent.append(submit(self, spec))
+        raise TimeoutError("Lost acknowledgement")
+
+    monkeypatch.setattr(LocalJobRunner, "submit", lose_reply)
+    if not discovery:
+        monkeypatch.delattr(LocalJobRunner, "lookup")
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(allowed_tools=("job.local",)))
+    try:
+        assert run["status"] == "waiting_external"
+        rid = run["run_id"]
+        run = engine.advance_run(state, rid)
+        if not discovery:
+            op = external_ops.operation_for_attempt(state, rid, sent[0].run_id)
+            assert op and op["state"] == "unknown_resolution_required"
+            args = ["--home", str(state.root), "resolve", op["op_id"], "--attach"]
+            assert cli.main([*args, json.dumps({**asdict(sent[0]), "run_id": "foreign"})]) == 2
+            assert cli.main([*args, sent[0].uid]) == 0
+            run = engine.advance_run(state, rid)
+        assert run["status"] == "waiting_external", run["stop_reason"]
+    finally:
+        (repo / "finish").touch()
+    settled = _advance_until_settled(state, run)
+    assert settled["status"] == "awaiting_acceptance"
+    assert settled["execution_elapsed_seconds"] == settled["node_states"]["root/measure"]["elapsed_seconds"]
+    assert len(sent) == 1
+    receipt = state.root / "graph-jobs" / sent[0].run_id / "handle.json"
+    assert json.loads(receipt.read_bytes()) == asdict(sent[0])
+
+
+@pytest.mark.parametrize(("command", "outcome"), [("raise SystemExit(3)", "failed"), ("import time; time.sleep(30)", "timed_out")])
+def test_detached_terminal_failure_is_not_retried(base, command, outcome):
+    state = base[0]
+    _, config = _workflow(base, agents=False)
+    config["inputs"]["extra"]["request"].update(command=[sys.executable, "-c", command], timeout_seconds=2)
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(allowed_tools=("job.local",)))
+    attempt = run["in_flight"]["agent_run_id"]
+    result = _advance_until_settled(state, run)
+    assert result["status"] == "failed" and not result["in_flight"]
+    op = external_ops.operation_for_attempt(state, result["run_id"], attempt)
+    assert op and op["state"] == outcome and result["node_states"]["root/measure"]["attempts"] == 1
+
+
+@pytest.mark.parametrize("interruption", ["abandon", "stop_during_submit", "abandon_during_submit"])
+def test_cleanup_of_acknowledged_job_even_when_decision_races_send(base, monkeypatch, interruption):
+    state = base[0]
+    repo, config = _workflow(base, agents=False)
+    submit = LocalJobRunner.submit
+
+    def interrupt(self, spec):
+        handle = submit(self, spec)
+        with state.connect() as db:
+            op_id, rid = db.execute("SELECT op_id, run_id FROM external_operations").fetchone()
+        if interruption == "stop_during_submit":
+            assert engine.stop_run(state, rid)["status"] == "stopping"
+        if interruption == "abandon_during_submit":
+            external_ops.resolve_external_operation(state, op_id, action="abandon")
+        return handle
+
+    monkeypatch.setattr(LocalJobRunner, "submit", interrupt)
+    try:
+        run = engine.start_run(state, raw_config=config, options=engine.StartOptions(allowed_tools=("job.local",)))
+        with state.connect() as db:
+            op_id, attempt = db.execute("SELECT op_id, attempt_id FROM external_operations").fetchone()
+        folder = state.root / "graph-jobs" / attempt
+        if interruption == "abandon":
+            external_ops.resolve_external_operation(state, op_id, action="abandon")
+        if interruption == "stop_during_submit":
+            assert (folder / "cancel-attempt.json").exists()
+        result = _advance_until_settled(state, run)
+        assert result["status"] == "stopped" and not result["in_flight"]
+        assert json.loads((folder / "terminal.json").read_bytes())["status"] == "cancelled"
+    finally:
+        (repo / "finish").touch()
+
+
+@pytest.mark.parametrize("response", [b"", b"[]", b'{"items":[{"metadata":{"labels":null}}]}', b'{"items":[{},{}]}'])
+def test_kubernetes_inconclusive_lookup_requires_resolution(storage, monkeypatch, response):
+    from ergora.runtime.jobs.k8s import KubernetesJobRunner
+
+    runner = KubernetesJobRunner(context="test")
+    monkeypatch.setattr(runner, "_command", lambda args: response)
+    request = REQUEST.copy()
+    request["provider"] = "k8s"
+    op = external_ops.begin_external_operation(storage, **request, owner_epoch=owner_epoch(), fencing_epoch=1)
+    result = external_ops.reconcile_external_operation(storage, op["op_id"], runner, lookup_interval_seconds=0)
+    assert result["state"] == "unknown_resolution_required" and result["external_handle"] is None
+
+
+@pytest.mark.parametrize("status", ["missing", "unknown"])
+def test_inconclusive_observation_keeps_original_uid_for_recovery(storage, status):
+    op = external_ops.begin_external_operation(storage, **REQUEST, owner_epoch=owner_epoch(), fencing_epoch=1)
+    external_ops.bind_external_handle(storage, op["op_id"], external_handle=HANDLE, fencing_epoch=1)
+
+    class Unavailable:
+        def observe(self, handle):
+            return JobObservation(status, reason="Provider unavailable")
+
+    with pytest.raises(ValueError, match=f"original is {status}.*unconfirmed.*Provider unavailable"):
+        external_ops.reconcile_external_operation(storage, op["op_id"], Unavailable())
+    runner = Provider(storage)
+    assert external_ops.reconcile_external_operation(storage, op["op_id"], runner)["state"] == "succeeded"
+    assert runner.observed == [HANDLE] and not runner.lookups

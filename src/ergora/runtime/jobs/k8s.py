@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -26,6 +27,11 @@ def _namespace(value: str) -> None:
         raise ValueError("Invalid Kubernetes namespace")
 
 
+def _operation_label(key: str) -> str:
+    # Kubernetes label values allow at most 63 characters.
+    return hashlib.sha256(key.encode()).hexdigest()[:56]
+
+
 def _labels(run_id: str, job_id: str) -> dict[str, str]:
     return {"ergora.io/run-id": run_id, "ergora.io/job-id": job_id}
 
@@ -42,6 +48,8 @@ def render_manifest(spec: JobSpec, namespace: str = "default") -> dict:
     if not isinstance(spec.image, str) or len(spec.image) > 512 or not re.fullmatch(_IMAGE, spec.image, re.ASCII):
         raise ValueError("Kubernetes Job requires a valid container image reference")
     labels = _labels(spec.run_id, spec.job_id)
+    if spec.operation_key is not None:
+        labels["ergora.operation_key"] = _operation_label(spec.operation_key)
     container: dict[str, Any] = {
         "name": "job",
         "image": spec.image,
@@ -220,11 +228,32 @@ class KubernetesJobRunner:
             raise ValueError("Invalid Kubernetes context")
         return ["--context", context, "--namespace", self.namespace]
 
+    def _context(self) -> str:
+        return self.context if self.context is not None else self._command(["config", "current-context"]).decode().strip()
+
+    def lookup(self, operation_key: str) -> JobHandle | None:
+        context, digest = self._context(), _operation_label(operation_key)
+        args = [*self._args(context), "get", "jobs", "-l", f"ergora.operation_key={digest}", "-o", "json"]
+        raw = self._command(args)
+        try:
+            snapshot = json.loads(raw)
+            items = snapshot.get("items")
+            if not isinstance(items, list) or len(items) != 1 or snapshot.get("metadata", {}).get("continue"):
+                return None
+            job = items[0]
+            labels = job["metadata"]["labels"]
+            if labels.get("ergora.operation_key") != digest:
+                return None
+            run_id, job_id = labels["ergora.io/run-id"], labels["ergora.io/job-id"]
+            uid = _identity(job, run_id, job_id, self.namespace)
+            return JobHandle("k8s", run_id, job_id, uid, self.namespace, context, _controller_label(job, uid))
+        except (AttributeError, TypeError, KeyError, ValueError, RecursionError):
+            # An incomplete API response cannot identify a unique controller.
+            return None
+
     def submit(self, spec: JobSpec) -> JobHandle:
         manifest = render_manifest(spec, self.namespace)
-        context = (
-            self.context if self.context is not None else self._command(["config", "current-context"]).decode().strip()
-        )
+        context = self._context()
         raw = self._command([*self._args(context), "create", "-f", "-", "-o", "json"], body=manifest)
         job = json.loads(raw)
         uid = _identity(job, spec.run_id, spec.job_id, self.namespace)

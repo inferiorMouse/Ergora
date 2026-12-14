@@ -15,6 +15,7 @@ from pathlib import Path, PurePosixPath
 
 from ergora._paths import DATA_ROOT
 from ergora.configuration.validation import validate
+from ergora.development.review.packets import resolve_commits
 from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
 from ergora.storage.assets import publish_directory
 from ergora.storage.git import GitChange, GitMaterials, parse_diff
@@ -35,7 +36,8 @@ class ReviewRange:
 
 
 def _identity(reader: GitMaterials, selection: ReviewRange) -> dict:
-    base, head, comparison = selection.base, selection.head, selection.comparison
+    base, head = resolve_commits(reader, selection.base, selection.head)
+    comparison = selection.comparison
     if not selection.repository_id.strip():
         raise ValueError("Review plan requires a repository identity")
     fmt, diff_base = reader.resolve_commit_range(base, head, comparison)

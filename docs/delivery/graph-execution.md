@@ -4,9 +4,21 @@ English · [简体中文](../zh-CN/delivery/graph-execution.md) · [Current plan
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Detached Jobs
+
+Autopilot can hand an authorized local or Kubernetes Job to a separate execution owner and recover by its original key and handle. An ambiguous submission requires explicit resolution. The decision and audit event commit together. [Operator guide](../operations/autopilot.md#detached-jobs-and-recovery)
+
+Review commands now accept abbreviated commit IDs, a planning output directory alias and a packet file path. A missing requirements file fails early. Antigravity timing counts successful Task MCP reads and includes provider usage from the same bounded transcript.
+
+The first full run found a different installation on the isolated CLI path, a missing node field in benchmark replay and complexity violations. All 84 focused rechecks passed after corrections. Detached execution checks cover four interruption points, lost acknowledgements, manual attachment, STOP, timeouts and release with simulated GPU inventory. Interrupted writer checks verify direct capture of surviving commits and evidence.
+
+Independent review found gaps in cancellation after lost replies, GPU ownership after driver loss, oversized request replay and elapsed time accounting. The corrected owner retains the driver lock through submission. A Linux test killed the driver during preparation and verified that recovery waited for the original owner. Three separate CLI invocations observed one local Job through final review. A simulated Kubernetes API recovered a lost acknowledgement by label and returned the original logs.
+
+The final Linux source run passed 4,341 tests with 21 skips and one warning about forking in a multithreaded process. A temporary import path selected the current source for isolated Python. After adjusting a long test argument for portability, all 101 focused checks passed. Preset synchronization, both code maps, Ruff, Pyright and public hygiene checks passed. Native Windows, live Kubernetes, physical GPU and real model execution remain unverified.
+
 ## Durable run records
 
-Run admission, bindings and opening events commit together in SQLite. Updates compare the run epoch. A prepared dispatch retains its input, attempt and deadline. The console and handoff checks use the same records, with events paged by sequence. Offline verification covers committed WAL data and content-addressed files. The external operations table reserves storage only.
+Run admission, bindings and opening events commit together in SQLite. Updates compare the run epoch. A prepared dispatch retains its input, attempt and deadline. The console and handoff checks use the same records, with events paged by sequence. Offline verification covers committed WAL data and content-addressed files. At that checkpoint the external operations table reserved storage only.
 
 Initial checks exposed obsolete fixtures, an unstable test identifier during parallel collection and an isolated CLI loading a different installation. Independent review found races during rollback and STOP, a gap between automatic acceptance and event publication, a missing console byte limit and reader commands that could initialize a database. Rechecks passed after correction. Competing workspace actions now serialize through the rollback commit. Leaf execution releases that guard. A committed STOP blocks dispatch and acceptance.
 

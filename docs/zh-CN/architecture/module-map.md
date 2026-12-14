@@ -21,6 +21,12 @@
 |[runtime](../../../src/ergora/runtime/)|进程监督、预算时钟、GPU 租约与 local/k8s 作业运行器|
 |[storage](../../../src/ergora/storage/)|原子文件与 SQLite 状态、锁与内容身份|
 
+## 外部操作持久化
+
+`storage.state.State` 以 WAL 模式打开 SQLite，启用 `synchronous=FULL`、外键和显式事务。`autopilot.external_ops` 使用已有的 STRICT 表 `external_operations`。第一个短事务以 `BEGIN IMMEDIATE` 开始，提交运行、叶节点、尝试、唯一操作键、请求摘要、提供方、进程身份（PID、启动时间和系统启动 ID）及写入版本。初始状态为 `waiting_external`，句柄为空。第二个短事务绑定返回的句柄，并转为 `running_external`。所有提供方调用都在事务外进行。
+
+运行在 WAITING_EXTERNAL 期间保留原派发记录。每次更新先核对操作状态和版本，再递增版本。仅在缺少句柄时，恢复流程才会限次调用 `lookup(operation_key)`。观察到终态后，状态和结果同时提交。图仍会核验原始作业回执、产物和 GPU 释放证明。人工决策和审计事件也在同一事务内提交。[处理不确定的提交](../operations/autopilot.md#分离执行与作业恢复)
+
 ## 数据与依赖边界
 
 `data/` 保存打包资源。其中包括七个预设和位于 `data/presets/skills/` 中的 Skill 库。顶层子包依赖图无环。`storage` 和 `runtime` 均不导入其他 Ergora 子包。[组件变更协议](component-change-protocols.md) · [自动生成代码地图](CODE_MAP.md)

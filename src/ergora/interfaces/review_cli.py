@@ -1,0 +1,165 @@
+"""Offline review preparation and reporting commands."""
+
+from pathlib import Path
+
+from ergora.definitions import bundles as definition_bundles
+from ergora.storage.state import State
+
+
+def _register_review_request_parsers(operations) -> None:
+    for name in ("prepare-input", "verify-input"):
+        operation = operations.add_parser(name, help="Bind a complete review source to one original read-only leaf input")
+        operation.add_argument("source", type=Path)
+        operation.add_argument("--source-kind", choices=("local", "external"), required=True)
+        operation.add_argument("--source-sha256", required=True)
+        operation.add_argument("--manifest-digest", required=True)
+        if name == "prepare-input":
+            operation.add_argument("--manifest", type=Path, required=True)
+            operation.add_argument("--instance", required=True)
+            operation.add_argument("--max-prompt-bytes", type=int, required=True)
+            operation.add_argument("--directory", type=Path, required=True)
+        else:
+            operation.add_argument("--input", type=Path, required=True)
+            operation.add_argument("--input-digest", required=True)
+    graph_task = operations.add_parser("prepare-graph-task", help="Prepare exact local review task data for a gated graph")
+    graph_task.add_argument("source", type=Path)
+    graph_task.add_argument("--source-sha256", required=True)
+    graph_task.add_argument("--manifest", type=Path, required=True)
+    graph_task.add_argument("--manifest-digest", required=True)
+    finding = operations.add_parser("prepare-finding", help="Prepare a read-only input for one exact original review finding")
+    finding.add_argument("project")
+    finding.add_argument("source", type=Path)
+    finding.add_argument("--source-kind", choices=("local", "external"), required=True)
+    finding.add_argument("--source-sha256", required=True)
+    finding.add_argument("--manifest", type=Path, required=True)
+    finding.add_argument("--manifest-digest", required=True)
+    finding.add_argument("--finding", type=Path, required=True, help="JSON selector for one original review response span")
+    finding.add_argument("--validator-manifest", type=Path, required=True)
+    finding.add_argument("--validator-manifest-digest", required=True)
+    finding.add_argument("--max-prompt-bytes", type=int, required=True)
+    finding.add_argument("--directory", type=Path, required=True)
+    finding.add_argument("--max-result-bytes", type=int, default=8_388_608)
+    for name in ("verify", "read"):
+        operation = operations.add_parser(name, help="Offline integrity check; does not authenticate Git origin or checks")
+        operation.add_argument("directory", type=Path)
+        operation.add_argument("--sha256", help="Independently obtained packet.json SHA256")
+    reporting = operations.add_parser("report", help="Read every declared reviewer against explicit source, manifest and original run IDs")
+    reporting.add_argument("project")
+    reporting.add_argument("source", type=Path)
+    reporting.add_argument("--source-kind", choices=("local", "external"), required=True)
+    reporting.add_argument("--source-sha256", required=True)
+    reporting.add_argument("--manifest", type=Path, required=True)
+    reporting.add_argument("--manifest-digest", required=True)
+    reporting.add_argument("--runs", type=Path, required=True, help="JSON object mapping exact instance paths to original run IDs; omitted members stay incomplete")
+    reporting.add_argument("--finding-validation", type=Path, help="JSON selection of one finding and its original validation run")
+    reporting.add_argument("--max-result-bytes", type=int, default=8_388_608)
+    reporting.add_argument("--format", choices=("json", "markdown"), default="json")
+
+
+def register_review_parser(commands) -> None:
+    from ergora.development.review import packets, partitions
+
+    review = commands.add_parser("review", help="Collect review material and report original runs")
+    operations = review.add_subparsers(dest="operation", required=True)
+    importer = operations.add_parser("import-preflight", help="Bind existing offline reports as unverified review evidence")
+    importer.add_argument("--packet", type=Path, required=True)
+    importer.add_argument("--output", type=Path, required=True)
+    importer.add_argument("--sarif", type=Path, action="append", default=[])
+    importer.add_argument("--checks", type=Path, action="append", default=[])
+    importer.add_argument("--subject", choices=("packet", "head"), default="packet")
+    importer.add_argument("--review-scope", choices=("static-only", "verified-ci"), default="static-only")
+    preparing = operations.add_parser("prepare", help="Read full local Git objects; never checkout, fetch or execute target code")
+    planning = operations.add_parser("plan", help="Partition a local Git diff into proposed review slices")
+    collecting = operations.add_parser("collect", help="Read one pull or merge request and its local objects using provider GET only")
+    for operation in (preparing, collecting, planning):
+        operation.add_argument("repository", type=Path)
+        aliases = ["--output-dir"] if operation is planning else []
+        operation.add_argument("--directory", *aliases, type=Path, required=True, help="New directory, never overwritten")
+    for operation in (preparing, planning):
+        operation.add_argument("--repository-id", required=True, help="Operator-asserted repository identity; not authenticated")
+        operation.add_argument("--base", required=True, help="Target commit ID or unique abbreviation")
+        operation.add_argument("--head", required=True, help="Candidate commit ID or unique abbreviation")
+        operation.add_argument("--comparison", choices=("merge-base", "base"), default="merge-base")
+    for operation in (preparing, collecting):
+        operation.add_argument("--requirements", type=Path, required=True, help="Path to a UTF-8 requirements file")
+        operation.add_argument("--context", action="append", default=[], help="Exact repository-relative caller/config file; repeatable")
+        operation.add_argument("--evidence", action="append", type=Path, default=[], help="Operator-supplied UTF-8 check output; repeatable, not trusted automatically")
+        operation.add_argument("--max-source-bytes", type=int, default=packets.DEFAULT_REVIEW_MAX_SOURCE_BYTES, help="Full Git material limit (default 5000000, up to 10000000); no truncation")
+    collecting.add_argument("--binding", type=Path, required=True, help="GitHub/GitLab binding JSON; credentials only through token_env")
+    collecting.add_argument("--number", required=True, help="Pull request number or project merge request iid")
+    for key, default in partitions.DEFAULT_LIMITS.items():
+        planning.add_argument("--" + key.replace("_", "-"), type=int, default=default)
+    planning.add_argument("--emit-slices", action="store_true")
+    source_read = operations.add_parser("read-source", help="Read and verify a complete saved review source offline")
+    source_read.add_argument("directory", type=Path)
+    source_read.add_argument("--sha256", help="Independently obtained source.json SHA256")
+    hotspots = operations.add_parser("hotspots", help="List changed Python branch hotspots in a review packet")
+    hotspots.add_argument("directory", type=Path, help="Review packet directory or packet.json")
+    hotspots.add_argument("--sha256", help="Expected review packet SHA-256")
+    _register_review_request_parsers(operations)
+
+
+def _handle_review_request(args) -> dict | str:
+    import ergora.agents.review_requests as review_requests
+
+    operations = {
+        "prepare-input": lambda: review_requests.prepare(
+            args.source, source_kind=args.source_kind, source_sha256=args.source_sha256,
+            manifest=args.manifest, manifest_digest=args.manifest_digest, instance=args.instance,
+            destination=args.directory, max_prompt_bytes=args.max_prompt_bytes),
+        "prepare-graph-task": lambda: review_requests.prepare_graph_task(
+            args.source, source_sha256=args.source_sha256,
+            manifest=args.manifest, manifest_digest=args.manifest_digest),
+        "prepare-finding": lambda: review_requests.prepare_finding(
+            State(args.home), args.project, args.source,
+            source_kind=args.source_kind, source_sha256=args.source_sha256, manifest=args.manifest,
+            manifest_digest=args.manifest_digest, finding=definition_bundles.read_json(args.finding),
+            validator_manifest=args.validator_manifest, validator_manifest_digest=args.validator_manifest_digest,
+            destination=args.directory, max_prompt_bytes=args.max_prompt_bytes, max_result_bytes=args.max_result_bytes),
+        "verify-input": lambda: review_requests.verify(
+            args.input, input_digest=args.input_digest, source=args.source,
+            source_kind=args.source_kind, source_sha256=args.source_sha256, manifest_digest=args.manifest_digest),
+    }
+    if args.operation in operations:
+        return operations[args.operation]()
+    output = review_requests.report(
+        State(args.home), args.project, args.source,
+        source_kind=args.source_kind, source_sha256=args.source_sha256, manifest=args.manifest,
+        manifest_digest=args.manifest_digest, runs=definition_bundles.read_json(args.runs),
+        max_result_bytes=args.max_result_bytes, finding_validation=args.finding_validation)
+    if args.format == "markdown":
+        return review_requests.markdown(output)
+    return output
+
+
+def handle_review(args) -> dict | str:
+    from ergora.development.review import packets, partitions, sources
+
+    if args.operation == "import-preflight":
+        from ergora.development.review import preflight
+
+        return preflight.import_preflight(args.packet, args.output, sarif=args.sarif, checks=args.checks,
+                                          selection=(args.subject, args.review_scope))
+    if args.operation == "plan":
+        selection = partitions.ReviewRange(args.repository_id, args.base, args.head, args.comparison)
+        limits = {key: getattr(args, key) for key in partitions.DEFAULT_LIMITS}
+        return partitions.plan(args.repository, selection, destination=args.directory,
+                               emit_slices=args.emit_slices, **limits)
+    if args.operation == "hotspots":
+        from ergora.development.review.hotspot_tool import render
+
+        path = args.directory
+        return render(path.parent if path.name == "packet.json" and path.is_file() else path, sha256=args.sha256) + "\n"
+    if args.operation in ("prepare-input", "prepare-graph-task", "prepare-finding", "verify-input", "report"):
+        return _handle_review_request(args)
+    if args.operation in ("collect", "prepare"):
+        material = dict(requirements=args.requirements, destination=args.directory, context_paths=args.context,
+                        evidence=args.evidence, max_source_bytes=args.max_source_bytes)
+        if args.operation == "collect":
+            output = sources.collect(definition_bundles.read_json(args.binding), args.number, args.repository, **material)
+        else:
+            output = packets.prepare(args.repository, repository_id=args.repository_id, base=args.base,
+                                     head=args.head, comparison=args.comparison, **material)
+        return output
+    operation = {"read-source": sources.read, "read": packets.read, "verify": packets.verify}[args.operation]
+    return operation(args.directory, sha256=args.sha256)

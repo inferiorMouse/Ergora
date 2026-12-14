@@ -114,6 +114,26 @@ leaf_skills:
 
 只读任务与私有暂存区内的探索沿用原有轮次和时间授权。命令工具声明写入、网络访问或共享导出时，运行会在派发前展示所选动作。批准时须提供显示的 `--decision-id`。运行时间耗尽后只能中止。循环轮次用尽，或已用诊断额度后再次核实停滞时，运行暂停等待最终决策。继续执行需要新授权。显式人工关卡、独立评审和基于所有者回执的人工终审仍然适用。
 
+## 分离执行与作业恢复
+
+在 Autopilot 工具节点选定的作业请求中设置 `detached` 为 `true`，授予相应的 `--allow-tool job.local` 或 `--allow-tool job.k8s`，并审批需要确认的外部动作。省略该选项时，调用方会等待作业结束。宿主用冻结的请求执行 `job_submit`。提交后驱动返回，运行状态为 `waiting_external`（WAITING_EXTERNAL）。模型和派发工作进程可以退出。本地 GPU 作业由独立进程负责守护和清理。
+
+用 `ergora workflow autopilot advance RUN_ID` 查询原作业。执行期间运行保持等待。成功后，后继节点会收到已核验的原始输出。失败、取消或超时按原预算结算。用 `ergora workflow autopilot stop RUN_ID` 请求取消，并查看返回状态确认清理结果。
+
+如提交回执丢失，Autopilot 最多按操作键查找三次。提供方不支持查找或无法确定结果时，操作进入 `unknown_resolution_required`，运行进入 `needs_reconciliation`。从停止原因中获取操作 ID，在原提供方核实情况后选择一条命令。
+
+```bash
+ergora resolve OP_ID --attach HANDLE --note "已核实原作业 UID"
+ergora resolve OP_ID --confirm-absent --note "已核实未创建作业" --json
+ergora resolve OP_ID --abandon --note "结束运行"
+```
+
+- 关联原作业时，可提供 UID 或带引号的完整 JSON `JobHandle`，尝试身份与提供方范围须与原请求一致。Kubernetes 使用非默认控制器标签时，请提供完整句柄。
+- 只有确认未创建作业后才能声明缺失。再次推进时，重试会使用新键，仍受审批和剩余预算约束。
+- 放弃操作会结束运行。再次推进时，Autopilot 请求取消已关联的作业并等待清理确认。若缺少句柄，清理状态保持未确认，请在提供方手动核实。
+
+每次决策都记录为 `external_operation_resolved` 事件。再次运行 `advance` 将结果应用到图中。前缀 `r` 同时匹配 `run` 和 `resolve`，运行类命令请用 `run` 或 `ru`。
+
 ## 2. 默认全自动、受控并发、超时语义与可插拔检查点
 
 默认行为如下：

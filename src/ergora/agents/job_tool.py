@@ -10,12 +10,13 @@ import tempfile
 import time
 from contextlib import suppress
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from functools import partial
 from pathlib import Path
 
+from ergora.agents import job_gpu
 from ergora.graph.kernel import WorkflowTool
-from ergora.runtime import budget_clock, gpu_guard, gpu_pool, landlock, processes
+from ergora.runtime import landlock
 from ergora.runtime.isolation import probe_blackbox_isolation
 from ergora.runtime.jobs import JobHandle, JobSpec, get_job_runner
 from ergora.runtime.jobs.contract import BLACKBOX_KIND, DeclaredOutput, JobPreparationStopped, resource_name
@@ -61,55 +62,6 @@ def attempt_bytes(identity: dict) -> bytes:
                                  "authority": intent.get("authority", "official"), "intent_sha256": canonical_sha256(identity)})
 
 
-def _selected_pool(selection):
-    gpu_pool.validate_lease_selection(selection)
-    pool = gpu_pool.LocalGpuPool.connect(selection["configuration"], session_id=selection["session_id"])
-    pool.verify_runtime(selection["runtime_sha256"])
-    if selection["runtime_sha256"] != gpu_pool.runtime_source_sha256():
-        raise ValueError("Local GPU guard differs from the selected pool runtime")
-    observation = pool.inspect()["availability"]["nvml"]
-    if not observation["available"]:
-        raise ValueError(f"Physical GPU inventory unavailable: {observation['errors']}")
-    return pool
-
-
-def _ref(path):
-    raw = read_raw(path, _RESULT_LIMIT)
-    return {"root": str(path.parent), "relative_path": path.name, "raw_sha256": hashlib.sha256(raw).hexdigest(),
-            "semantic_sha256": None}
-
-
-def _lease(state, identity, folder, stop_requested, spec):
-    intent = identity["intent"]
-    selection = intent["gpu_pool_selection"]
-    wall = spec.timeout_seconds
-    # This clock covers the original submission, including time spent waiting for a device.
-    auth = {"clock": budget_clock.authorize(wall), "wall_seconds": wall, "cleanup_reserve_seconds": min(2, wall - 1),
-            "identity_sha256": canonical_sha256(identity)}
-    write_immutable_record(folder / "gpu-authorization.json", auth)
-    pool = _selected_pool(selection)
-    devices = tuple(selection["ordered_device_uuids"])
-    attempt = _ref(folder / "intent.json")
-    config = folder / "gpu-config.json"
-    write_immutable_record(config, intent)
-    config_ref = {**_ref(config), "semantic_sha256": canonical_sha256(intent)}
-    source_refs = [_ref(Path(__file__)), _ref(Path(gpu_pool.__file__))]
-    guard_refs = [_ref(Path(filename)) for filename in (gpu_guard.__file__, processes.__file__)]
-    origin = {"kind": "supervised-command", "operation_id": spec.job_id, "attempt_ref": attempt,
-              "owner_identity": processes.identity(os.getpid()), "source_sha256": canonical_sha256(source_refs),
-              "config_sha256": canonical_sha256(intent), "authorization_ref": _ref(folder / "gpu-authorization.json"),
-              **{k: auth[k] for k in ("clock", "wall_seconds", "cleanup_reserve_seconds")}}
-    def authorize(current):
-        if (origin != current or state.project(identity["project"])["revision"] != identity["project_revision"]
-                or read_raw(folder / "submit-attempt.json", 4096) != attempt_bytes(identity)):
-            raise ValueError("Local GPU execution authority changed")
-    from ergora.runtime.jobs.local import GpuLease
-
-    return GpuLease(spec.run_id, spec.command, Path(intent["working_directory"]).resolve(),
-                    {"CUDA_VISIBLE_DEVICES": ",".join(devices)}, pool, devices, origin, source_refs,
-                    config_ref, guard_refs, authorize, stop_requested)
-
-
 def _validate_declarations(intent):
     paths = set()
     for row in intent.get("inputs", []):
@@ -142,7 +94,9 @@ def prepare(provider, state, project_id, revision, request, *, deadline=None):
     fields = {"command", "timeout_seconds"}
     if provider == "k8s":
         fields |= {"image", "namespace", "context"}
-    optional = _BLACKBOX_FIELDS | {"gpu_count"} | ({"backoff_limit", "working_directory"} if provider == "k8s" else {"gpu_pool_selection"})
+    if "detached" in request and type(request["detached"]) is not bool:
+        raise ValueError("Job detached option must be boolean")
+    optional = _BLACKBOX_FIELDS | {"gpu_count", "detached"} | ({"backoff_limit", "working_directory"} if provider == "k8s" else {"gpu_pool_selection"})
     if not fields <= request.keys() or request.keys() - fields - optional:
         raise ValueError(f"Job request requires {sorted(fields)} and supports optional {sorted(optional)}")
     if "kind" in request and request["kind"] != BLACKBOX_KIND:
@@ -165,7 +119,7 @@ def prepare(provider, state, project_id, revision, request, *, deadline=None):
             raise ValueError("Local GPU count requires an admitted pool selection")
         if spec.gpu_count:
             pool = intent["gpu_pool_selection"]
-            _selected_pool(pool)
+            job_gpu.selected_pool(pool)
             if spec.gpu_count != len(pool["ordered_device_uuids"]):
                 raise ValueError("Local GPU count differs from the ordered selection")
         if "shared_export" in intent:
@@ -217,8 +171,7 @@ def _directory(state, operation_id) -> Path:
 
 def _runner(intent, folder, *, gpu_lease=None, stop_requested=None):
     provider = intent["provider"]
-    options = ({"directory": folder} if provider == "local"
-               else {"namespace": intent["namespace"], "context": intent["context"]})
+    options = {"directory": folder} if provider == "local" else {k: intent[k] for k in ("namespace", "context")}
     if provider == "local" and is_blackbox(intent) and stop_requested is not None:
         options["stop_requested"] = stop_requested
     if gpu_lease is not None:
@@ -401,7 +354,9 @@ def _cancel_original(runner, folder, handle, cause):
     except FileExistsError:
         if _cancel_cause(folder, handle) is None:
             raise ValueError("Original Job cancellation attempt disappeared") from None
-        return runner.observe(handle, cancellation_requested=True)
+        observed = runner.observe(handle, cancellation_requested=True)
+        if observed.state not in ("pending", "running"):
+            return observed
     return runner.cancel(handle)
 
 
@@ -422,7 +377,9 @@ def _request_from_intent(intent):
                and not (intent["provider"] == "local" and k == "working_directory")}
 
 
-def run(state, identity, timeout, stop_requested, *, deadline):
+def run(state, identity, timeout, stop_requested, *, deadline, operation_key=None):
+    if identity["intent"].get("detached") and not operation_key:
+        raise ValueError("Detached Jobs require Autopilot host submission")
     identity = deepcopy(identity)
     operation_id, intent = identity["operation_id"], identity["intent"]
     folder = _directory(state, operation_id)
@@ -453,7 +410,7 @@ def run(state, identity, timeout, stop_requested, *, deadline):
     stopped = stop_requested()
     if stopped or deadline - time.monotonic() < 1:
         return unsent(stopped)
-    lease = partial(_lease, state, identity, folder, stop_requested) if "gpu_pool_selection" in intent else None
+    lease = partial(job_gpu.lease, state, identity, (folder, attempt_bytes(identity)), stop_requested) if "gpu_pool_selection" in intent else None
     runner = _runner(intent, folder, gpu_lease=lease, stop_requested=stop_requested)
     def check_preparation():
         if stop_requested() or time.monotonic() >= deadline:
@@ -469,9 +426,11 @@ def run(state, identity, timeout, stop_requested, *, deadline):
     if stopped or remaining < 1:
         return unsent(stopped)
     try:
-        handle = runner.submit(_spec(intent, operation_id, remaining))
+        handle = runner.submit(replace(_spec(intent, operation_id, remaining), operation_key=operation_key))
     except JobPreparationStopped:
         return unsent(stop_requested())
+    if operation_key is not None:
+        return handle
     try:
         write_immutable_record(folder / "handle.json", asdict(handle))
         observation = runner.observe(handle)
@@ -507,7 +466,7 @@ def _terminal(state, identity, runner, folder, handle, observation):
     if is_blackbox(intent):
         terminal["authority"] = intent.get("authority", "official")
     if "gpu_pool_selection" in intent:
-        terminal["gpu_release"] = _verify_gpu_release(folder, identity, handle, observation.state)
+        terminal["gpu_release"] = job_gpu.verify_release(folder, identity, handle, observation.state)
     if observation.state == "timed_out" and (folder / "timeout-source").exists():
         terminal["timeout_source"] = read_raw(folder / "timeout-source", 64).decode("ascii")
     if observation.state == "cancelled" and _cancel_cause(folder, handle) == "deadline":
@@ -613,62 +572,6 @@ def _complete_output(state, folder, identity, handle, output):
     return terminal
 
 
-class _UnverifiedGpuRelease(ValueError):
-    pass
-
-
-def _verify_gpu_release(folder, identity, handle, status):
-    try:
-        return _gpu_release(folder, identity, handle, status)
-    except (OSError, KeyError, TypeError, ValueError) as error:
-        raise _UnverifiedGpuRelease("Cannot verify the original GPU release") from error
-
-
-def _gpu_release(folder, identity, handle, status):
-    native = folder / resource_name(handle.run_id, handle.job_id)
-    selection = identity["intent"]["gpu_pool_selection"]
-    if (native / "gpu-unsent.json").exists():
-        unsent = decode_record(read_raw(native / "gpu-unsent.json", 4096))
-        if unsent == {"status": status, "uid": handle.uid} and status in ("cancelled", "timed_out"):
-            if (native / "gpu-request.json").exists():
-                receipt = decode_record(read_raw(native / "gpu-guard.json", _RESULT_LIMIT))
-                if (receipt["resource"] is not None or receipt["process_result"] is not None
-                        or receipt["request_id"] is not None or receipt["guard_returncode"] != 0):
-                    raise ValueError("GPU unsent marker conflicts with its original guard")
-            return {"status": "not_requested", "session_id": selection["session_id"]}
-        raise ValueError("GPU job lacks its original request")
-    request = decode_record(read_raw(native / "gpu-request.json", _RESULT_LIMIT))
-    guard = decode_record(read_raw(native / "gpu-guard.json", _RESULT_LIMIT))
-    resource = guard["resource"]
-    if not isinstance(resource, dict):
-        raise ValueError("GPU guard lacks its original lease resource")
-    original = gpu_pool.observe_lease(selection["configuration"], selection["session_id"], request["lease_id"])
-    if (original["attempt_sha256"] != _ref(folder / "intent.json")["raw_sha256"]
-            or any(original.get(k) != resource.get(k) for k in ("status", "request_id", "lease_id", "request_sha256", "release_ref"))
-            or original["request_id"] != guard["request_id"] or request["session_id"] != selection["session_id"]
-            or request["request"]["ordered_device_uuids"] != selection["ordered_device_uuids"]):
-        raise ValueError("Original GPU lease or release proof changed")
-    release = {k: original[k] for k in ("status", "session_id", "lease_id", "request_id", "request_sha256", "release_ref")}
-    if original["status"] in {"cancelled", "expired", "rejected"} and guard["process_result"] is None and status != "succeeded":
-        return release
-    if original["status"] != "released" or not original.get("release_ref") or guard["process_result"] is None:
-        raise ValueError("GPU job lacks its original release and process proof")
-    proof_path = Path(request["output"]).parent / "stopped.json"
-    raw = read_raw(proof_path, _RESULT_LIMIT)
-    proof = decode_record(raw)
-    native_result = decode_record(read_raw(native / "result.json", 4096))
-    process = proof["process_result"]
-    if (native_result["returncode"] != process["returncode"]
-            or (native_result["output"] != process["output"] and not (process["status"] == "cancelled" and native_result["output"] is None))
-            or process["output"] != request["output"]):
-        raise ValueError("Native GPU output differs from the original process proof")
-    if (hashlib.sha256(raw).hexdigest() != original["release_ref"]["proof_ref"]["raw_sha256"]
-            or proof["process_result"] != guard["process_result"] or proof["spawn_closed"] is not True
-            or (proof["process_result"]["status"] != status and (proof["process_result"]["status"], status) != ("cancelled", "timed_out"))):
-        raise ValueError("GPU job differs from its original stopped process proof")
-    return release
-
-
 def result(state, terminal) -> dict:
     return _read_result(state, terminal, selected=None)
 
@@ -687,9 +590,9 @@ def _verify_result(state, folder, terminal, output, *, selected):
         raise ValueError("Original job output digest differs from terminal receipt")
     if "gpu_release" in terminal or "gpu_release" in output:
         identity = decode_record(read_raw(folder / "intent.json", _RESULT_LIMIT))
-        proof = _verify_gpu_release(folder, identity, JobHandle(**output["handle"]), terminal["status"])
+        proof = job_gpu.verify_release(folder, identity, JobHandle(**output["handle"]), terminal["status"])
         if terminal.get("gpu_release") != proof or output.get("gpu_release") != proof:
-            raise _UnverifiedGpuRelease("Job result differs from its original GPU release")
+            raise job_gpu.UnverifiedGpuRelease("Job result differs from its original GPU release")
     if "authority" in terminal or output.get("kind") == BLACKBOX_KIND:
         identity = decode_record(read_raw(folder / "intent.json", _RESULT_LIMIT))
         authority = identity["intent"].get("authority", "official")
@@ -723,7 +626,7 @@ def observe(state, identity, request) -> dict:
     if "gpu_pool_selection" in identity["intent"] and terminal["status"] != "not_dispatched":
         try:
             handle = JobHandle(**decode_record(read_raw(folder / "handle.json", 4096)))
-            if _verify_gpu_release(folder, identity, handle, terminal["status"]) != terminal.get("gpu_release"):
+            if job_gpu.verify_release(folder, identity, handle, terminal["status"]) != terminal.get("gpu_release"):
                 return {"native_status": "unknown"}
         except (OSError, KeyError, ValueError):
             return {"native_status": "unknown"}
@@ -735,7 +638,33 @@ def observe(state, identity, request) -> dict:
     return answer
 
 
-def reconcile(state, identity, request, *, cancel=False) -> dict:
+class DetachedJob:
+    """Observe and cancel only the provider Job belonging to this admitted graph attempt."""
+
+    def __init__(self, state, identity, *, cancel=False):
+        self.folder = _directory(state, identity["operation_id"])
+        self.intent = identity["intent"]
+        self.runner = _runner(self.intent, self.folder)
+        self.cancel = cancel
+
+    def _check(self, handle):
+        if (not isinstance(handle, JobHandle) or handle.run_id != self.folder.name or handle.job_id != "job"
+                or handle.runner != self.intent["provider"]):
+            raise ValueError("Job handle differs from the original graph attempt")
+        return handle
+
+    def lookup(self, operation_key):
+        handle = getattr(self.runner, "lookup", lambda key: None)(operation_key)
+        return self._check(handle) if handle else None
+
+    def observe(self, handle):
+        self._check(handle)
+        if self.cancel:
+            return _cancel_original(self.runner, self.folder, handle, "stop")
+        return self.runner.observe(handle, cancellation_requested=_cancel_cause(self.folder, handle) is not None)
+
+
+def reconcile(state, identity, request, *, cancel=False, observation=None) -> dict:
     """Re-read the original provider UID when submission returned but final publication was interrupted."""
     observed = observe(state, identity, request)
     folder = _directory(state, identity["operation_id"])
@@ -768,17 +697,17 @@ def reconcile(state, identity, request, *, cancel=False) -> dict:
     if saved is not None:
         try:
             _complete_output(state, folder, identity, handle, saved)
-        except _UnverifiedGpuRelease:
+        except job_gpu.UnverifiedGpuRelease:
             return {"native_status": "unknown"}
         return {"native_status": "succeeded", "result": saved}
     runner = _runner(identity["intent"], folder)
-    observation = (_cancel_original(runner, folder, handle, "stop") if cancel else
+    observation = observation or (_cancel_original(runner, folder, handle, "stop") if cancel else
                    runner.observe(handle, cancellation_requested=_cancel_cause(folder, handle) is not None))
     if observation.state in {"succeeded", "failed", "timed_out", "cancelled"}:
         write_immutable_record(folder / "handle.json", asdict(handle))
         try:
             _terminal(state, identity, runner, folder, handle, observation)
-        except _UnverifiedGpuRelease:
+        except job_gpu.UnverifiedGpuRelease:
             return {"native_status": "unknown"}
         return observe(state, identity, request)
     return {"native_status": observation.state}

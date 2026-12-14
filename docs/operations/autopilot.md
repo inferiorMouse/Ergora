@@ -114,6 +114,26 @@ To inspect committed source, set `inputs.repo_view.commit` to the full Git commi
 
 Read-only work and privately staged exploration use the existing round and wall grants. A command tool with declared writes, network access or a shared export shows its selected action before dispatch. Approve it with the displayed `--decision-id`. Wall exhaustion permits abort only. A loop that exhausts its rounds or repeats a verified stall after its diagnostic allowance pauses for a final decision. Further execution needs a fresh grant. Explicit human gates, independent review and owner-backed manual acceptance still apply.
 
+## Detached Jobs and recovery
+
+For an Autopilot tool node, set `detached` to `true` in the selected Job request. Grant the matching `--allow-tool job.local` or `--allow-tool job.k8s` and approve any external action card. Omitting the option keeps the caller waiting for completion. The host runs `job_submit` with the frozen request. After submission the driver returns with status `waiting_external` (WAITING_EXTERNAL). The model and dispatch worker can exit. A local GPU Job keeps its own guard owner until cleanup.
+
+Run `ergora workflow autopilot advance RUN_ID` to observe the original Job. An active Job leaves the run waiting. Success feeds the original verified output to the next node. Failure, cancellation or timeout settles the attempt under its existing budget. Use `ergora workflow autopilot stop RUN_ID` to request cancellation. Check the resulting status for confirmation.
+
+If an acknowledgement was lost, Autopilot tries up to three lookups by operation key. An unavailable or inconclusive lookup leaves the operation in `unknown_resolution_required` and the run in `needs_reconciliation`. Find the operation ID in the stop reason. Check the original provider, then choose one command.
+
+```bash
+ergora resolve OP_ID --attach HANDLE --note "Verified original Job UID"
+ergora resolve OP_ID --confirm-absent --note "Verified no Job was created" --json
+ergora resolve OP_ID --abandon --note "End the run"
+```
+
+- Attach the original UID or a quoted JSON `JobHandle` with the original attempt and provider scope. Supply the full handle for a nondefault Kubernetes controller label.
+- Confirm absence only after establishing that no Job was created. Advancing then retries with a fresh key, subject to approval and the remaining budget.
+- Abandon ends the run. On the next advance, Autopilot requests cancellation of an attached Job and waits for confirmed cleanup. If no handle is available, cleanup stays unconfirmed. Check the provider manually.
+
+Each decision records an `external_operation_resolved` event. Run `advance` again to apply the outcome to the graph. Use `run` or `ru` for run commands since `r` now matches both `run` and `resolve`.
+
 ## 2. Default Automation, Concurrency, Timeout Semantics, and Checkpoints
 
 By default:

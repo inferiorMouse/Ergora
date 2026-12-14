@@ -340,12 +340,15 @@ class TestResolveCommandArgv:
         for bad_opt_argv in (["--home", "--he", "bogus"], ["--home", "--", "bogus"], ["--home", "-x", "bogus"]):
             assert resolve_command_argv(real_parser, bad_opt_argv).argv == tuple(bad_opt_argv)
 
-        result = resolve_command_argv(real_parser, ["r", "ev", "l", "demo"])
+        with pytest.raises(CommandCompletionError) as prefix:
+            resolve_command_argv(real_parser, ["r"])
+        assert set(prefix.value.candidates) == {"resolve", "run"}
+        result = resolve_command_argv(real_parser, ["ru", "ev", "l", "demo"])
         assert result.argv == ("run", "evaluation", "list", "demo")
         parsed = real_parser.parse_args(list(result.argv))
         assert (parsed.group, parsed.command, parsed.operation, parsed.project) == ("run", "evaluation", "list", "demo")
         with pytest.raises(CommandCompletionError) as ambiguous:
-            resolve_command_argv(real_parser, ["r", "re"])
+            resolve_command_argv(real_parser, ["ru", "re"])
         assert ambiguous.value.kind == "ambiguous"
         assert set(ambiguous.value.candidates) == {"retrospective", "review"}
         with pytest.raises(CommandCompletionError) as retired:

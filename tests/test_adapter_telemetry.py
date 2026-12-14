@@ -383,3 +383,32 @@ def test_sealed_failed_turn_preserves_usage(tmp_path):
     assert observed and observed["available"] and observed["total_tokens"] == 40
     assert observed["normalized_tokens"]["normalized_total"] == 40
     assert agent_sources.encode(receipt) == sealed
+
+
+def test_antigravity_large_task_transcript_records_reads_and_sealed_usage(tmp_path, monkeypatch):
+    output = tmp_path / "attempt"
+    reads = [{"event": "step_update", "step_update": {
+        "step_type": "tool", "step_index": i, "tool_name": "mcp_ergora_task_read", "state": "DONE",
+        "tool_info": {"output": "x" * 9000},
+    }} for i in range(960)]
+    raw = _jsonl([{"event": "init", "conversation_id": "one"}, *reads,
+                  {"event": "step_update", "step_update": {"step_type": "tool", "step_index": 960,
+                   "tool_name": "mcp_ergora_task_read", "state": "ERROR"}},
+                  {"event": "result", "result": {"status": "SUCCESS", "conversation_id": "one",
+                   "usage": {"input_tokens": 28, "output_tokens": 2, "cache_read_tokens": 100, "total_tokens": 30}}}])
+    assert len(raw) > 8_388_608
+
+    def finish(*args, **kwargs):
+        output.mkdir()
+        (output / "stdout.txt").write_bytes(raw)
+        return {"status": "succeeded", "returncode": 0}
+
+    monkeypatch.setattr(processes, "run", finish)
+    binding = {"tool": "antigravity-cli", "executable": sys.executable}
+    run = invocation.invoke(binding, "reviewer", "review", tmp_path, output, 10)
+    timing = json.loads((output / "stage-timing.json").read_bytes())
+    assert timing["events"]["successful_reads"] == 960 and timing["events"]["failed_reads"] == 1
+    assert timing["events"]["usage"]["cached_input_tokens"] == 100 and timing["events"]["total_tokens"] == 30
+    assert run["telemetry"]["source_sha256"] == hashlib.sha256(raw).hexdigest()
+    usage = runs._observe_telemetry({**run, "binding": binding}, tmp_path, output.name)
+    assert usage and observer_input._attempt_tokens(usage) == 130

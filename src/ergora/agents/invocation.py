@@ -76,7 +76,7 @@ _MAX_TRACKED_READS = 1024
 _CODEX_READ_TOOLS = frozenset({"read", "read_mcp_resource", "read_file"})
 _CODEX_ROUTING_FAILURE = "workspace routing discovery failed"
 _CLAUDE_READ_TOOLS = frozenset({"mcp__ergora_task__read", "Read"})
-_ANTIGRAVITY_READ_TOOLS = frozenset({"read_file", "view_file"})
+_ANTIGRAVITY_READ_TOOLS = frozenset({"read_file", "view_file", "mcp_ergora_task_read"})
 _Stamp = tuple[str | None, float | None]
 
 
@@ -256,6 +256,9 @@ def _publish_stage_timing(document: dict[str, Any], output: Path, tracker: "_Sta
     """Publish diagnostic stage timing without ever altering original run outcome or result."""
     try:
         stage_timing = tracker.finalize(document)
+        telemetry = document.get("telemetry", {})
+        if telemetry.get("source") == "antigravity-cli" and telemetry.get("evidence_state") == "observed":
+            stage_timing["events"].update(usage=telemetry["usage"], total_tokens=telemetry["total_tokens"])
         if output.is_dir() and not output.is_symlink():
             digest = write_stage_timing(output, stage_timing)
             document["stage_timing"] = stage_timing
@@ -731,17 +734,14 @@ class _StageTimingTracker:
             return
         raw_index = step.get("step_index")
         step_key = f"step_{raw_index}" if type(raw_index) is int else None
-        if state == "DONE":
+        if state in ("DONE", "ERROR"):
             if step_key is not None:
                 self._in_progress_reads.discard(step_key)
-            self._record_read_completion(
-                {"server": "antigravity-cli", "tool": tool_name, "item_id": step_key},
-                stamp,
-            )
-        elif state == "ERROR":
-            if step_key is not None:
-                self._in_progress_reads.discard(step_key)
-            self.failed_reads += 1
+            info = step.get("tool_info")
+            if state == "ERROR" or (isinstance(info, dict) and info.get("error") is not None):
+                self.failed_reads += 1
+            else:
+                self._record_read_completion({"server": "antigravity-cli", "tool": tool_name, "item_id": step_key}, stamp)
         elif step_key is not None and len(self._in_progress_reads) < _MAX_TRACKED_READS:
             self._in_progress_reads.add(step_key)
 
@@ -1130,11 +1130,9 @@ def _invoke_body(
         if usage is not None:
             document["native_usage"] = usage
     _apply_quota_classification(
-        document,
-        backend,
-        output,
-        request,
+        document, backend, output, request,
         eligible=not policy_stop and not schema_validation_failed[0],
     )
+    record_telemetry(document, output, backend, policy_stop=policy_stop)
     _publish_stage_timing(document, output, tracker)
-    return record_telemetry(document, output, backend, policy_stop=policy_stop)
+    return document

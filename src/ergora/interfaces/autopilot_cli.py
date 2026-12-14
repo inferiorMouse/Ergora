@@ -816,7 +816,7 @@ def _register_run_parsers(ops: Any) -> None:
     )
     start_cmd.add_argument("--leaf-skill", action="append", metavar="LEAF=SELECTOR",
                            help="Attach a bundled <skill-id> or project:<name>@<sha256> to a full Agent leaf path (repeatable)")
-    start_cmd.add_argument("--prior-review", help="Reopen original reviewer receipts from an earlier Autopilot run ID")
+    start_cmd.add_argument("--prior-review", help="For a follow-up structured engineering-review run, supply a settled prior run ID and a new --review-packet")
     start_cmd.add_argument("--preflight", type=Path, help="Freeze a review preflight bundle alongside --review-packet")
     start_cmd.add_argument("--swap-review-models", action="store_true",
                             help="Swap two declared backend, model and effort combinations across reviewer-only leaves")
@@ -871,7 +871,7 @@ def _register_run_parsers(ops: Any) -> None:
         metavar="NODE",
         help="Insert a manual checkpoint on a DAG node path/suffix (repeatable)",
     )
-    start_cmd.add_argument("--auto-accept", action="store_true", help="Auto-complete without pausing at final_accept")
+    start_cmd.add_argument("--auto-accept", action="store_true", help="Auto-accept eligible results. A request-changes review verdict still pauses at awaiting_acceptance")
     start_cmd.add_argument("--wall-seconds", type=int, help="Override execution wall_seconds budget")
     start_cmd.add_argument("--inactivity-timeout", type=int, help="Override leaf idle inactivity timeout in seconds")
     start_cmd.add_argument("--max-concurrency", type=int, help="Override max concurrent independent DAG leaves (1-8)")

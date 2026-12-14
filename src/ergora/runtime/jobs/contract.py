@@ -79,6 +79,7 @@ class JobSpec:
     shared_export: dict | None = None
     staged_inputs: bool = False
     trusted_host_command: bool = False
+    operation_key: str | None = None
 
     @property
     def blackbox(self) -> bool:
@@ -86,6 +87,8 @@ class JobSpec:
                    self.isolation, self.authority, self.shared_export, self.driver_sha256)) or bool(self.declared_outputs) or self.staged_inputs or self.trusted_host_command
 
     def __post_init__(self) -> None:
+        if self.operation_key is not None and (not isinstance(self.operation_key, str) or not self.operation_key.strip()):
+            raise ValueError("Job operation key must be nonempty")
         validate_label(self.run_id)
         validate_label(self.job_id)
         if (
@@ -158,3 +161,9 @@ class JobRunner(Protocol):
     def observe(self, handle: JobHandle, *, cancellation_requested: bool = False) -> JobObservation: ...
     def cancel(self, handle: JobHandle) -> JobObservation: ...
     def fetch_artifacts(self, handle: JobHandle) -> JobArtifacts: ...
+
+
+class RecoverableJobRunner(JobRunner, Protocol):
+    """Optional discovery capability for a lost submission acknowledgement."""
+
+    def lookup(self, operation_key: str) -> JobHandle | None: ...

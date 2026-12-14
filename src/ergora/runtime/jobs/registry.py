@@ -1,9 +1,9 @@
 """Construct a supported job runner with its provider-specific options."""
 
-from ergora.runtime.jobs.contract import JobRunner
+from ergora.runtime.jobs.contract import RecoverableJobRunner
 
 
-def get_job_runner(name: str, **options) -> JobRunner:
+def get_job_runner(name: str, **options) -> RecoverableJobRunner:
     if name == "local":
         from ergora.runtime.jobs.local import LocalJobRunner
 

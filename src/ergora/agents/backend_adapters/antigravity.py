@@ -1150,19 +1150,19 @@ class AntigravityBackend(HeadlessCliBackend):
                 "The native sandbox is requested and requires host namespace support. Check actual edits and test results.")
 
     telemetry_artifact = "stdout.txt"
+    telemetry_byte_limit = _AGY_MAX_TRANSCRIPT_BYTES
     progress_event_key = "event"
     progress_events = ("init", "step_update", "result")
 
     @staticmethod
     def provider_metrics(raw: bytes) -> ProviderMetrics:
-        events = list(provider_events(raw))
+        events = [e for e in provider_events(raw) if e.get("event") in ("init", "result")]
         if not any(event.get("event") == "result" for event in events):
-            inits = [event for event in events if event.get("event") == "init"]
-            if len(inits) > 1:
+            if len(events) > 1:
                 raise ValueError("Antigravity telemetry has multiple init events")
-            if inits and not inits[0].get("conversation_id"):
+            if events and not events[0].get("conversation_id"):
                 raise ValueError("Antigravity telemetry init lacks conversation_id")
-            model = unique_model((fields(inits[0].get("init")).get("model"),)) if inits else None
+            model = unique_model((fields(events[0].get("init")).get("model"),)) if events else None
             return ProviderMetrics(model)
         opening, terminal = headless_turn(events, "event", "init", "result")
         result = fields(terminal.get("result"))

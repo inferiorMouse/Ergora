@@ -141,13 +141,33 @@ def _material_error(error: ValueError | OSError) -> str:
     return f"{error} Retry with --max-source-bytes {suggested}."
 
 
+def resolve_commits(reader: GitMaterials, base: str, head: str) -> tuple[str, str]:
+    """Expand only hexadecimal IDs and keep the frozen range independent of movable refs."""
+    def expand(value: str) -> str:
+        if not re.fullmatch(r"[a-fA-F0-9]{4,64}", value):
+            raise ValueError("Review requires commit IDs or unambiguous hexadecimal abbreviations")
+        prefix = value.lower()
+        resolved = reader.read("rev-parse", "--verify", "--end-of-options", prefix + "^{commit}",
+                               reject_stderr=True).decode("ascii").strip()
+        if not resolved.startswith(prefix):
+            raise ValueError("Git resolved a different object than the supplied commit prefix")
+        return resolved
+
+    return expand(base), expand(head)
+
+
 def prepare(repository: Path, *, repository_id: str, base: str, head: str, requirements: Path,
             destination: Path, context_paths: list[str] | None = None, evidence: list[Path] | None = None,
             comparison: str = "merge-base", max_source_bytes: int = DEFAULT_REVIEW_MAX_SOURCE_BYTES) -> dict:
     """Freeze local objects into a new directory without running target code."""
     if not 1 <= max_source_bytes <= MAX_PACKET_BYTES:
         raise ValueError("Review max_source_bytes must be between 1 and 10000000")
+    try:
+        request, used = _document(requirements, MAX_PACKET_BYTES)
+    except FileNotFoundError as error:
+        raise ValueError(f"Missing --requirements file {requirements}") from error
     reader = GitMaterials(repository.expanduser().absolute(), max_bytes=max_source_bytes)
+    base, head = resolve_commits(reader, base, head)
     object_format, diff_base = reader.resolve_commit_range(base, head, comparison)
     try:
         changes = _changes(reader, diff_base, head)
@@ -175,7 +195,6 @@ def prepare(repository: Path, *, repository_id: str, base: str, head: str, requi
         source["diff_sha256"] = hashlib.sha256(source["diff"].encode("utf-8")).hexdigest()
         if len(evidence or []) > _SCHEMA["properties"]["evidence"]["maxItems"]:
             raise ValueError("Review packet exceeds its evidence document count limit")
-        request, used = _document(requirements, MAX_PACKET_BYTES)
         documents = []
         for path in evidence or []:
             document, size = _document(path, MAX_PACKET_BYTES - used)

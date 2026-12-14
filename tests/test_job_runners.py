@@ -277,6 +277,11 @@ class Kubectl:
                     {"name": "job", "imageID": "docker-pullable://" + spec["containers"][0]["image"],
                      "state": {"terminated": {"exitCode": 0}}}]}}
                 result = json.dumps(self.job).encode()
+            elif action[:2] == ["get", "jobs"]:
+                assert self.job and action[2] == "-l"
+                label = self.job["metadata"]["labels"]["ergora.operation_key"]
+                matches = [self.job] if action[3] == "ergora.operation_key=" + label else []
+                result = json.dumps({"items": matches}).encode()
             elif action[:2] == ["get", "job"]:
                 assert "--ignore-not-found" in action
                 if self.job is not None:
@@ -872,3 +877,14 @@ def test_stop_fences_private_driver_copy_before_payload(tmp_path):
     partial, = (tmp_path / "jobs").glob("*/driver/large-driver")
     assert partial.stat().st_size < driver.stat().st_size
     assert not list((tmp_path / "jobs").rglob("handle.json"))
+
+
+def test_kubernetes_lookup_uses_scoped_operation_label(monkeypatch):
+    server = Kubectl()
+    monkeypatch.setattr(subprocess, "run", server.run)
+    runner = KubernetesJobRunner(kubectl="stub-kubectl", namespace="work")
+    key = "dispatch/" + "a" * 80
+    original = runner.submit(replace(SPEC, operation_key=key))
+    assert server.job and server.job["metadata"]["labels"]["ergora.operation_key"] == hashlib.sha256(key.encode()).hexdigest()[:56]
+    assert runner.lookup(key) == original and runner.lookup("different") is None
+    assert sum("create" in args for args in server.calls) == 1

@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+[Detached Jobs](delivery/graph-execution.md#detached-jobs) support recovery by operation key and audited operator decisions. Linux source verification passed 4,341 tests with 21 skips.
+
 [Run records](delivery/graph-execution.md#durable-run-records) now use SQLite WAL. Local recovery passed. Linux source checks passed 4,311 tests with 21 skips.
 
 [Run receipts](delivery/graph-execution.md#run-receipts) now bind one prompt layout and structured workspace paths. Linux source checks passed 4,322 cases with 21 skips.

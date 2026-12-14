@@ -122,12 +122,14 @@ def test_large_inventory_exceeds_packet_limits_with_exact_patches(tmp_path, coun
 def test_diverged_comparison_cli_and_existing_destination(tmp_path, comparison):
     repo, _, options = make_packet_source(tmp_path)
     dest = tmp_path / "result"
-    args = ["run", "review", "plan", str(repo), "--repository-id", "project", "--base", options["base"],
-            "--head", options["head"], "--comparison", comparison, "--directory", str(dest)]
+    flag = "--output-dir" if comparison == "base" else "--directory"
+    args = ["run", "review", "plan", str(repo), "--repository-id", "project", "--base", options["base"][:9],
+            "--head", options["head"][:8], "--comparison", comparison, flag, str(dest)]
     assert cli.main(args) == 0
     raw = (dest / "plan.json").read_bytes()
     data = json.loads(raw)
     common = git(repo, "merge-base", options["base"], options["head"]).decode().strip()
+    assert data["base"] == options["base"] and data["head"] == options["head"]
     assert common != options["base"]
     assert data["diff_base"] == (options["base"] if comparison == "base" else common)
     assert not (dest / "slices").exists()

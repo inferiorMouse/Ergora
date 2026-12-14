@@ -62,6 +62,8 @@ def test_review_hotspots_cli_reads_the_exact_packet(source, tmp_path, capsys):
     command = ["run", "review", "hotspots", str(packet), "--sha256"]
     assert cli.main([*command, receipt["packet_sha256"]]) == 0
     output = capsys.readouterr().out
+    assert cli.main(["run", "review", "hotspots", str(packet / "packet.json")]) == 0
+    assert capsys.readouterr().out == output
     report = json.loads(output)
     assert len(output.encode("utf-8")) <= 2048
     assert report["packet_sha256"] == receipt["packet_sha256"]
@@ -1050,11 +1052,12 @@ def test_cli_is_state_free_and_publication_never_replaces_an_existing_directory(
     repository, _, options = source
     destination, home = tmp_path / "packet", tmp_path / "unused-home"
     command = [sys.executable, "-m", "ergora", "--home", str(home), "run", "review"]
-    prepared = subprocess.run([*command, "prepare", str(repository), "--base", options["base"], "--head", options["head"],
+    prepared = subprocess.run([*command, "prepare", str(repository), "--base", options["base"][:9], "--head", options["head"][:8],
         "--repository-id", options["repository_id"], "--requirements", str(options["requirements"]),
         "--directory", str(destination), "--context", "caller.py"], capture_output=True, text=True)
     assert prepared.returncode == 0, prepared.stderr
     digest = json.loads(prepared.stdout)["packet_sha256"]
+    assert json.loads(prepared.stdout)["repository"]["head"] == options["head"]
     environment = dict(os.environ, PATH="")
     for operation in ("verify", "read"):
         result = subprocess.run([*command, operation, str(destination), "--sha256", digest],
@@ -1638,3 +1641,11 @@ def test_ledger_rejects_cross_reviewer_disposition_ownership():
                            "dispositions": [{"finding_id": "f", "state": "verified"}]}]}
     with pytest.raises(ValueError, match="does not belong to this reviewer"):
         ledger.latest([first, hijack])
+
+def test_missing_requirements_reported_before_inventory(source, tmp_path, capsys):
+    repository, _, options = source
+    args = ["run", "review", "prepare", str(repository), "--base", options["base"], "--head", options["head"],
+            "--repository-id", "example", "--requirements", str(tmp_path / "absent.md"), "--directory", str(tmp_path / "out")]
+    assert cli.main(args) == 2
+    error = capsys.readouterr().err
+    assert "absent.md" in error and "src/train.py" not in error and "coverage" not in error

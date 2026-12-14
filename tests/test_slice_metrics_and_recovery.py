@@ -23,7 +23,7 @@ from ergora.autopilot import (
 )
 from ergora.configuration import projects
 from ergora.storage.assets import canonical_sha256
-from ergora.storage.state import State
+from ergora.storage.state import State, owner_epoch
 
 
 def git(repo: Path, *args: str) -> bytes:
@@ -291,7 +291,15 @@ def test_restart_captures_orphaned_writer_after_verified_exit(tmp_path, repo, cl
         process.kill()
         process.wait()
     (output / "process-exited.json").write_text(json.dumps({**leader, "subtree_cleanup_confirmed": cleanup}))
-    result = engine.advance_run(state, run["run_id"])
+    def unexpected_dispatch(_):
+        pytest.fail("Surviving work must be captured without a second model invocation")
+
+    result = engine.advance_run(state, run["run_id"], leaf_runner=unexpected_dispatch)
+    with state.connect() as db:
+        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        owner, epoch = db.execute("SELECT owner_epoch, fencing_epoch FROM autopilot_runs WHERE run_id=?",
+                                  (run["run_id"],)).fetchone()
+    assert tuple(json.loads(owner)) == owner_epoch() and epoch == result["fencing_epoch"] > opening["fencing_epoch"]
     if not cleanup:
         assert result["status"] == "needs_reconciliation" and result["reconciliation"]
         node = result["node_states"]["root/develop"]

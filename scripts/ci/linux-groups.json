@@ -57,6 +57,7 @@
       "tests/test_docs_terminal_demos.py",
       "tests/test_fixed_observations.py",
       "tests/test_identity.py",
+      "tests/test_external_operations.py",
       "tests/test_job_runners.py",
       "tests/test_local_gpu_pool.py",
       "tests/test_local_gpu_guard.py",

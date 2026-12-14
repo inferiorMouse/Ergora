@@ -748,9 +748,16 @@ def _apply_reconciled_outcome(
     leaf: dict[str, Any],
     outcome: LeafOutcome,
 ) -> tuple[list[dict[str, Any]], list[float]]:
+    if outcome.status in ("unsent", "confirmed_absent"):
+        node = run["node_states"][leaf["path"]]
+        _store.reset_node_outcome(node)
+        node.pop("tool_attempt", None)
+        if outcome.status == "confirmed_absent":
+            node["before_approved_round"] = 0
+        return [], []
     if outcome.status == "succeeded":
         return [leaf], [_commit_promoted_leaf(ctx, run, leaf, outcome)]
-    if _is_retryable_recovered_failure(run, leaf, outcome):
+    if tool_nodes.detached(run, leaf["path"]) or _is_retryable_recovered_failure(run, leaf, outcome):
         return [], [_commit_recovered_failed_leaf(ctx, run, leaf, outcome)]
     _apply_observed_leaf_result(run, leaf["path"], outcome)
     return [], []
@@ -776,15 +783,18 @@ def reconcile_in_flight_locked(ctx: ExecContext, run: dict[str, Any], observed=N
             _store.save_run_state(ctx.run_dir, run)
             return False
         outcome = (observed or {}).get(entry["agent_run_id"]) or _inspect_reconcile_entry(ctx, run, entry, leaf)
+        if outcome.status == "abandoned":
+            run["reconciliation"] = None
+            _checkpoints.finalize_stopped(ctx.run_dir, run, outcome.summary, on_event=ctx.on_event)
+            return False
         if outcome.needs_reconciliation:
             remaining_entries.append(entry)
-            if first_unreconciled is None:
-                first_unreconciled = (leaf["path"], outcome)
+            first_unreconciled = first_unreconciled or (leaf["path"], outcome)
         else:
             leaves_add, dur_add = _apply_reconciled_outcome(ctx, run, leaf, outcome)
             promoted_leaves.extend(leaves_add)
             promoted_durations.extend(dur_add)
-    if "pending_window_seconds" in run:
+    if "pending_window_seconds" in run and (not first_unreconciled or not tool_nodes.detached(run, first_unreconciled[0])):
         promoted_durations.append(run.pop("pending_window_seconds"))
     if promoted_durations:
         # Charge recovered parallel batch wall time ONCE (max of overlapping sibling durations), never summed.
@@ -821,9 +831,7 @@ def commit_single_leaf_in_batch_locked(
         nstate["timeout_reason"] = outcome.timeout_reason
         _store.save_run_state(ctx.run_dir, run)
         return outcome
-    remaining_in_flight = [
-        item for item in in_flight if item.get("node") != leaf["path"]
-    ]
+    remaining_in_flight = [item for item in in_flight if item.get("node") != leaf["path"]]
     # Persist overlapping wall time with the node. Normal finalization replaces this
     # checkpoint with the full window charge, recovery consumes it exactly once.
     run["pending_window_seconds"] = max(run.get("pending_window_seconds", 0.0), nstate["elapsed_seconds"])
@@ -1019,24 +1027,15 @@ def _finalize_window_failure_locked(
 
 
 def _finalize_window_locked(
-    ctx: ExecContext,
-    run: dict[str, Any],
-    window: _WindowResult,
+    ctx: ExecContext, run: dict[str, Any], window: _WindowResult,
 ) -> bool:
     """Finalize run state transitions deterministically after all leaves in a window settle."""
-    run["execution_elapsed_seconds"] = round(
-        float(run["execution_elapsed_seconds"]) + max(run.pop("pending_window_seconds", 0.0), window.elapsed_seconds),
-        4,
-    )
     stop_reason = _store.read_stop_reason(ctx.run_dir, run)
-    first_reconcile = next(
-        (
-            (ticket, window.outcomes[ticket.leaf["path"]])
-            for ticket in window.tickets
-            if window.outcomes[ticket.leaf["path"]].needs_reconciliation
-        ),
-        None,
-    )
+    first_reconcile = next(((t, window.outcomes[t.leaf["path"]]) for t in window.tickets
+                            if window.outcomes[t.leaf["path"]].needs_reconciliation), None)
+    if not first_reconcile or first_reconcile[1].status != "waiting_external":
+        elapsed = max(run.pop("pending_window_seconds", 0.0), window.elapsed_seconds)
+        run["execution_elapsed_seconds"] = round(float(run["execution_elapsed_seconds"]) + elapsed, 4)
     if first_reconcile is not None:
         if stop_reason is None:
             _reset_aborted_siblings_for_reconciliation(run, window.tickets, window.outcomes)
@@ -1114,10 +1113,9 @@ def _before_gate(run, leaf, originals):
 def _gated_batch(ctx, run, ready, *, publish_gate, active_paths=()):
     batch = []
     originals = {leaf["path"]: leaf for leaf in run["leaves"]}
-    if any(
-        path in originals and _workspace.workspace_authorized(run["config"], originals[path])
-        for path in active_paths
-    ):
+    def exclusive(leaf):
+        return tool_nodes.detached(run, leaf["path"]) or _workspace.workspace_authorized(run["config"], leaf)
+    if any(path in originals and exclusive(originals[path]) for path in active_paths):
         return []
     for leaf, _ in ready:
         target, gate = _before_gate(run, leaf, originals)
@@ -1126,11 +1124,11 @@ def _gated_batch(ctx, run, ready, *, publish_gate, active_paths=()):
                 _checkpoints.pause_at_leaf(ctx, run, target, kind=gate, phase="before")
                 _store.save_run_state(ctx.run_dir, run)
             break
-        is_ws = _workspace.workspace_authorized(run["config"], leaf)
-        if is_ws and (batch or active_paths):
+        alone = exclusive(leaf)
+        if alone and (batch or active_paths):
             break
         batch.append(leaf)
-        if is_ws:
+        if alone:
             break
     return batch
 
@@ -2251,7 +2249,7 @@ def drive_run(ctx: ExecContext, run_id: str, *, retry_failed: bool = False) -> d
     """Drive a run under .advance.lock, releasing the coordinator lock during every leaf execution."""
     try:
         advance_ctx = _store.advance_lock(ctx.run_dir)
-        advance_ctx.__enter__()
+        ctx = replace(ctx, advance_fd=advance_ctx.__enter__().fileno())
     except BlockingIOError as error:
         raise AdvanceInProgress(f"Autopilot run {run_id} is currently advancing in another process") from error
     preheld_ws: tuple[ExitStack, int | None, tuple[dict[str, Any], str | None]] | None = None
@@ -2272,6 +2270,8 @@ def drive_run(ctx: ExecContext, run_id: str, *, retry_failed: bool = False) -> d
                 preheld_ws = None
                 keep_going, latest = window.execute()
                 if not keep_going:
+                    if latest["status"] == "waiting_external" and _store.stop_flag_present(ctx.run_dir):
+                        return _open_round(ctx, run_id, refresh_tool_attempts(ctx.state, latest, cancel=True))
                     return latest
         finally:
             if preheld_ws is not None:

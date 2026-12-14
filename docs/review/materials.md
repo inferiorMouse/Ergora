@@ -24,7 +24,7 @@ The summary's `diff_index` maps canonical changes to zero-based half-open UTF-8 
 
 First install a version containing this command using the [installation manual](../install/linux.md), and confirm `ergora run review --help` is available. Python 3.11+ and Git 2.43+ are required, and the source repository must already contain all required local objects; this command does not fetch. Requirements and optional original check files must be NUL-free UTF-8 files; original line endings are preserved.
 
-Save the original requirements as `request.md` in a persistent directory, describing goals, semantic invariants, and expected checks. Explicitly select callers, configuration, and local standards relevant to the actual changes; the command does not infer all dependencies. Below, `BASE_FULL_SHA` is the target branch commit and `HEAD_FULL_SHA` is the candidate commit; both must be full lowercase IDs. `--repository-id` is an operator-declared identity such as `github.com/org/project`; it is neither inferred from a remote nor authenticated.
+Save the original requirements as `request.md` in a persistent directory, describing goals, semantic invariants, and expected checks. Explicitly select callers, configuration, and local standards relevant to the actual changes; the command does not infer all dependencies. Below, `BASE_FULL_SHA` is the target branch commit and `HEAD_FULL_SHA` is the candidate commit. Both `prepare` and `plan` accept unambiguous hexadecimal abbreviations and record the full commit IDs. `--repository-id` is an operator-declared identity such as `github.com/org/project`; it is neither inferred from a remote nor authenticated.
 
 ```bash
 ergora run review prepare /path/to/project \
@@ -44,7 +44,7 @@ stdout is a receipt, and the material directory contains only `packet.json`. `pa
 
 ## Plan a large review
 
-When a complete packet exceeds its limits, use full local commit IDs and a new directory.
+When a complete packet exceeds its limits, choose a local commit range and a new directory. The `plan` command accepts `--output-dir` as an alias for `--directory`.
 
 ```bash
 ergora run review plan PROJECT_DIR --repository-id PROJECT \
@@ -59,7 +59,7 @@ The example shows the default limits. Use `--comparison base` for a direct compa
 
 `--emit-slices` adds `slices/*.json` and exact `.patch` files. Check `patch_sha256` and `evidence_attachable` before supplying a NUL-free UTF-8 patch with `--evidence-file` and `--repo-view HEAD_OID`. The flag checks a 4 MiB per-file budget. The selected workflow can impose tighter limits. A slice provides partial review evidence only.
 
-For existing packets, `ergora run review hotspots` also reports bounded `test_hygiene` hints for changed Python tests. Review long tests, nested helpers, private calls or patches, literal parameter rows versus changed definition lines, and tests without a visible assertion. These hints never determine acceptance.
+Pass a packet directory or its `packet.json` file to `ergora run review hotspots`. It also reports bounded `test_hygiene` hints for changed Python tests. Review long tests, nested helpers, private calls or patches, literal parameter rows versus changed definition lines, and tests without a visible assertion. These hints never determine acceptance.
 
 ## Verify and read offline
 

@@ -478,11 +478,12 @@ def _preset_control(tree: ast.Module, literals: set[str]) -> set[int]:
             if isinstance(item, ast.Constant) and item.value in literals}
 
 
-# Append (source glob relative to ergora, retired syntax pattern) at each removal.
-_TOMBSTONES: tuple[tuple[str, str], ...] = (
+# Source glob, retired syntax and any explicitly allowed native provider filenames.
+_TOMBSTONES = (
     ("data/presets/presets.json", r'"historical_(?:coverage|leaf_projections|preset_ids)"\s*:'),
     ("data/presets/presets.json", r'"(?:training-optimization|optimization-report|training-flow-map)"\s*:'),
-    ("autopilot/**/*.py", r"state_sha256|state\.json|events\.jsonl|leaf-bindings\.json|timeout-policies\.json"),
+    ("**/*", r"state_sha256|state\.json|leaf-bindings\.json|timeout-policies\.json|events\.jsonl",
+     {"agents/backend_adapters/deepseek.py": "native-events.jsonl", "data/drivers/deepseek.py": "native-events.jsonl"}),
     ("**/*.py", r"\bRENDER_POLICY_V2\b"),
     ("**/*.py", r"\b(?:_is_legacy_serial_run|_allow_historical_omitted_provenance|_historical_review_report_rows|"
                 r"_scan_sealed_workspace_artifact|RENDER_POLICY_V1|RENDER_POLICY_V3|historical_usage)\b"),
@@ -514,8 +515,15 @@ def test_production_boundaries():
     assert writers == {"storage/state.py"}
     errors = _ratchet_errors(sizes, caps)
     assert not errors, {name: (sizes.get(name), caps.get(name, 600)) for name in errors}
-    for glob, pattern in _TOMBSTONES:
-        assert not [p for p in root.glob(glob) if re.search(pattern, p.read_text(encoding="utf-8"))], pattern
+    for glob, pattern, *exceptions in _TOMBSTONES:
+        allowed = exceptions[0] if exceptions else {}
+        for path in root.glob(glob):
+            if not path.is_file() or "__pycache__" in path.parts:
+                continue
+            source = path.read_text(encoding="utf-8", errors="ignore")
+            if filename := allowed.get(path.relative_to(root).as_posix()):
+                source = source.replace(filename, "")
+            assert not re.search(pattern, source), (path, pattern)
 
 
 @pytest.mark.parametrize("source,blocked", [

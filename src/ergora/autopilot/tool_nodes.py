@@ -5,19 +5,22 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import socket
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
 from ergora.agents import job_tool, workflow_tools
-from ergora.autopilot import _agent_receipts, _owner_receipts, _store, benchmark
+from ergora.autopilot import _agent_receipts, _owner_receipts, _store, benchmark, external_ops
 from ergora.autopilot._types import DispatchTicket, LeafOutcome
 from ergora.runtime import budget_clock
-from ergora.runtime.jobs import JobHandle, get_job_runner
+from ergora.runtime.jobs import JobHandle, JobObservation, get_job_runner
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore
 from ergora.storage.assets import (
     canonical_json_bytes,
@@ -144,7 +147,7 @@ def _round_request(state, run, leaf, operation_id, *, cancel_dispatch):
             "upstream": [{"instance": dep, "run_id": run["node_states"][dep]["last_run_id"],
                           "input_digest": run["node_states"][dep]["last_input_digest"],
                           "result_sha256": run["node_states"][dep]["output_sha256"]} for dep in leaf["depends_on"]]}
-    if cancel_dispatch is not None and canonical_sha256(cancel_dispatch) != canonical_sha256(_identity(record)):
+    if cancel_dispatch is not None and canonical_sha256(cancel_dispatch) != canonical_sha256(dispatch_identity(record)):
         raise ValueError("Job cancellation differs from its original dispatch")
     return record
 
@@ -214,7 +217,7 @@ def original(directory, digest):
     return record
 
 
-def _identity(record):
+def dispatch_identity(record):
     if record["binding"]["capability"] in ("job.local", "job.k8s") and job_tool.is_blackbox(record["binding"]["intent"]):
         return job_tool.blackbox_identity(record)
     return workflow_tools.operation_identity(record["project"], record["project_revision"],
@@ -289,6 +292,69 @@ def _outcome(record, result, *, elapsed_seconds: float | None = None):
     )
 
 
+def detached(run, path):
+    binding = run.get("admission", {}).get("tool_bindings", {}).get(path, {})
+    return binding.get("capability") in ("job.local", "job.k8s") and binding["intent"].get("detached") is True
+
+
+class _PendingJob(Exception):
+    def __init__(self, status, message):
+        self.outcome = LeafOutcome(status, message, None, None, None,
+                                   needs_reconciliation=status in (external_ops.WAITING, external_ops.UNKNOWN))
+
+
+def _pending(op):
+    op_id = op["op_id"]
+    if op["state"] == external_ops.UNKNOWN:
+        return _PendingJob(external_ops.UNKNOWN, f"Run ergora resolve {op_id} --attach HANDLE | --confirm-absent | --abandon")
+    return _PendingJob(external_ops.WAITING, f"Waiting for external operation {op_id}")
+
+
+def _restore_handle(runner, op):
+    handle = external_ops.job_handle(op)
+    if not isinstance(handle, JobHandle) or handle.run_id != op["attempt_id"] or handle.job_id != "job":
+        raise ValueError("Original external Job handle required")
+    write_immutable_record(runner.folder / "handle.json", asdict(handle))
+    return handle
+
+
+def _abandon_job(state, record, runner, op):
+    reason = f"External operation {op['op_id']} abandoned"
+    if not op["external_handle"]:
+        raise _PendingJob("abandoned", f"{reason}. No handle available, verify provider cleanup manually")
+    handle = _restore_handle(runner, op)
+    outcome = job_tool.reconcile(state, dispatch_identity(record), record["binding"]["request"], cancel=True)
+    if outcome["native_status"] in ("unknown", "missing"):
+        raise ValueError(f"{reason}. Job {handle.uid} is {outcome['native_status']}. Verify provider cleanup")
+    if outcome["native_status"] not in external_ops.SETTLED:
+        raise _PendingJob(external_ops.WAITING, f"{reason}. Waiting for original Job cleanup")
+    raise _PendingJob("abandoned", f"{reason}. Provider confirmed {outcome['native_status']}")
+
+
+def _recover_job(state, run, entry, record, dispatch, cancel):
+    identity = dispatch_identity(record)
+    op = external_ops.operation_for_attempt(state, run["run_id"], record["operation_id"])
+    if op is None:
+        # No committed intent means no provider call was authorized.
+        raise _PendingJob("unsent", "Interrupted before external submission")
+    if (op["leaf_path"] != record["instance"] or op["request_digest"] != entry["input_digest"]
+            or op["provider"] != identity["intent"]["provider"]
+            or decode_record(read_raw(dispatch, 1_048_576)) != identity):
+        raise ValueError("External operation differs from its reserved dispatch")
+    runner = job_tool.DetachedJob(state, identity, cancel=cancel)
+    op = external_ops.reconcile_external_operation(state, op["op_id"], runner)
+    if op["state"] == "abandoned":
+        _abandon_job(state, record, runner, op)
+    if op["state"] == "confirmed_absent":
+        raise _PendingJob(op["state"], f"External operation {op['op_id']} {op['state']}")
+    if op["state"] not in external_ops.SETTLED:
+        raise _pending(op)
+    if op["external_handle"] is not None:
+        _restore_handle(runner, op)
+    return job_tool.reconcile(state, identity, record["binding"]["request"],
+                              observation=JobObservation(**op["result_document"]))
+
+
 def inspect(state, run, leaf, entry, *, recover=False, cancel=False):
     directory = state.root / "autopilot" / "runs" / run["run_id"]
     source = check_input_path(Path(entry["input_dir"]), directory)
@@ -298,16 +364,19 @@ def inspect(state, run, leaf, entry, *, recover=False, cancel=False):
     record = original(source, entry["input_digest"])
     snapshot = {**run, "round": entry["round"]}
     dispatch = source / "dispatch.json"
-    sent = decode_record(read_raw(dispatch, 65_536)) if recover and cancel and dispatch.exists() else None
+    sent = decode_record(read_raw(dispatch, 1_048_576)) if recover and cancel and dispatch.exists() else None
     if record != _round_request(state, snapshot, leaf, entry["agent_run_id"], cancel_dispatch=sent):
         raise ValueError("Tool attempt differs from its original round or binding")
     tool = workflow_tools.resolve(leaf["capability"])
-    args = state, _identity(record), record["binding"]["request"]
-    if recover and not dispatch.exists():
+    args = state, dispatch_identity(record), record["binding"]["request"]
+    if recover and detached(run, leaf["path"]):
+        observed = _recover_job(state, run, entry, record, dispatch, cancel)
+    elif recover and not dispatch.exists():
         if tool.observe(*args)["native_status"] == "unconfirmed":
             raise ToolEnded("not_dispatched", leaf["capability"])
         raise ValueError("Provider has original evidence outside the recorded dispatch")
-    observed = tool.reconcile(*args, cancel=cancel) if recover and tool.reconcile else tool.observe(*args)
+    else:
+        observed = tool.reconcile(*args, cancel=cancel) if recover and tool.reconcile else tool.observe(*args)
     status = observed["native_status"]
     _require_result(status, leaf["capability"], observed.get("timeout_source"))
     if status != tool.result_status or "result" not in observed:
@@ -326,7 +395,7 @@ def _verify_benchmark_result(state, record, result, source):
     folder = state.root / "graph-jobs" / record["operation_id"]
     handle = JobHandle(**result["handle"])
     terminal = {"operation_id": record["operation_id"], "status": "succeeded", "output_sha256": canonical_sha256(result)}
-    identity = _identity(record)
+    identity = dispatch_identity(record)
     if any(row.get("authority") == "exploratory" for row in (result, identity["intent"])):
         raise ValueError("Benchmark verification requires official Job authority")
     if "gpu_pool_selection" in identity["intent"]:
@@ -340,7 +409,7 @@ def _verify_benchmark_result(state, record, result, source):
                 or result.get("attempt_sha256") != canonical_sha256(identity)):
             raise ValueError("Benchmark authority differs from its original host attempt")
         job_tool.verify_blackbox_output(state, identity, result)
-    if (decode_record(read_raw(source / "dispatch.json", 65_536)) != identity
+    if (decode_record(read_raw(source / "dispatch.json", 1_048_576)) != identity
             or read_raw(folder / "submit-attempt.json", 4096) != job_tool.attempt_bytes(identity)
             or decode_record(read_raw(folder / "terminal.json", 4096)) != terminal
             or ((source / "terminal.json").exists() and decode_record(read_raw(source / "terminal.json", 4096)) != terminal)):
@@ -383,10 +452,37 @@ def reconcile(state, run, leaf, entry, *, refresh=False, cancel=False):
         record, result = inspect(state, run, leaf, entry, recover=refresh, cancel=cancel)
         elapsed = _recover_tool_elapsed_seconds(state, record, result, entry)
         return _outcome(record, result, elapsed_seconds=elapsed)
+    except _PendingJob as pending:
+        return pending.outcome
     except ToolEnded as error:
         return _ended_outcome(error, entry.get("timeout_sources", {}), leaf["path"])
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
         return LeafOutcome("unknown", str(error), None, None, None, needs_reconciliation=True)
+
+
+def _submit_local_gpu(ctx, attempt: str, deadline: float) -> JobHandle | dict:
+    """Wait only for the original submit acknowledgement. The guard outlives this CLI."""
+    if sys.platform != "linux" or ctx.advance_fd is None:
+        raise ValueError("Detached local GPU Jobs require the Linux driver lock")
+    parent, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
+    with parent, child:
+        fd = child.fileno()
+        worker = subprocess.Popen(
+            [sys.executable, "-m", "ergora.autopilot.gpu_job_owner", str(ctx.run_dir), attempt, str(deadline),
+             str(fd), str(ctx.advance_fd)],
+            start_new_session=True, pass_fds=(fd, ctx.advance_fd), stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        child.close()
+        threading.Thread(target=worker.wait, daemon=True).start()
+        parent.settimeout(max(0.01, deadline - time.monotonic()))
+        reply = parent.recv(4096)
+    if not reply:
+        raise RuntimeError("Local GPU owner exited without a submission acknowledgement")
+    payload = json.loads(reply)
+    if "error" in payload:
+        raise RuntimeError(payload["error"])
+    return payload if "status" in payload else JobHandle(**payload)
 
 
 def execute(ctx, ticket: DispatchTicket, stopped):
@@ -430,8 +526,22 @@ def execute(ctx, ticket: DispatchTicket, stopped):
             raise ToolEnded("not_dispatched", binding["capability"])
         if remaining < 1:
             raise ToolEnded("timed_out", binding["capability"], "deadline")
-        write_atomic_bytes(ticket.input_dir / "dispatch.json", canonical_json_bytes(_identity(record)), exclusive=True)
-        terminal = tool.invoke(ctx.state, _identity(record), (deadline, deadline - time.monotonic()), stop_job)
+        write_atomic_bytes(ticket.input_dir / "dispatch.json", canonical_json_bytes(dispatch_identity(record)), exclusive=True)
+        if binding["capability"] in ("job.local", "job.k8s") and binding["intent"].get("detached"):
+            _, run = _store.load_run_projection(ctx.state, ticket.run_id)
+            def submit(key):
+                if "gpu_pool_selection" in binding["intent"]:
+                    return _submit_local_gpu(ctx, key, deadline)
+                return job_tool.run(ctx.state, dispatch_identity(record), deadline - time.monotonic(), stop_job,
+                                    deadline=deadline, operation_key=key)
+
+            op = external_ops.job_submit(
+                ctx.state, run_id=ticket.run_id, leaf_path=ticket.leaf["path"], attempt_id=ticket.agent_run_id,
+                operation_key=ticket.agent_run_id, request_digest=ticket.input_digest, provider=tool.provider,
+                fencing_epoch=run["fencing_epoch"], submit=submit,
+            )
+            return _pending(op).outcome
+        terminal = tool.invoke(ctx.state, dispatch_identity(record), (deadline, deadline - time.monotonic()), stop_job)
         result = tool.finish(ctx.state, terminal, record_terminal)
         return _outcome(record, result)
     except (ToolEnded, InterruptedError) as error:
@@ -442,4 +552,8 @@ def execute(ctx, ticket: DispatchTicket, stopped):
             return LeafOutcome("unknown", str(error), None, None, None, needs_reconciliation=True)
         return _ended_outcome(error, ticket.timeout_sources, ticket.leaf["path"])
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+        if binding["intent"].get("detached"):
+            op = external_ops.operation_for_attempt(ctx.state, ticket.run_id, ticket.agent_run_id)
+            if op and op["state"] == external_ops.WAITING:
+                return _pending(op).outcome
         return LeafOutcome("unknown", str(error), None, None, None, needs_reconciliation=True)

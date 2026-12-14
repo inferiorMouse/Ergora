@@ -267,6 +267,7 @@ class AgentBackend(ABC):
         return False
 
     telemetry_artifact: str | None = None
+    telemetry_byte_limit = 8_388_608
     telemetry_in_protocol = False
 
     @staticmethod
@@ -287,7 +288,7 @@ class AgentBackend(ABC):
         if cls.telemetry_artifact:
             directory = output.with_name(output.name + ".protocol") if cls.telemetry_in_protocol else output
             try:
-                raw = agent_sources.artifact(directory, cls.telemetry_artifact, 8_388_608)
+                raw = agent_sources.artifact(directory, cls.telemetry_artifact, cls.telemetry_byte_limit)
                 digest = hashlib.sha256(raw).hexdigest()
                 metrics = cls.provider_metrics(raw)
                 state = "observed"

@@ -28,7 +28,7 @@ DEFAULT_EVENT_READ_LIMIT = 200
 RUN_ID_RE = re.compile(r"^[a-f0-9]{12,64}$")
 SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 TERMINAL_STATUSES = frozenset({"completed", "aborted", "stopped", "expired", "failed"})
-NON_EDITABLE_STATUSES = TERMINAL_STATUSES | frozenset({"stopping", "needs_reconciliation"})
+NON_EDITABLE_STATUSES = TERMINAL_STATUSES | frozenset({"stopping", "needs_reconciliation", "waiting_external"})
 SUPPORTED_INSTANCE_KINDS = frozenset({"agent", "workflow", "join", "tool"})
 REQUEST_CHANGES_TOKENS = frozenset({
     "request-changes",
@@ -137,6 +137,7 @@ class ExecContext:
     heartbeat_interval_seconds: float | None = None
     workspace_snapshot: tuple[dict[str, Any], str | None] | None = None
     preverified_captures: dict[str, Any] | None = None
+    advance_fd: int | None = None
 
 
 @dataclass(frozen=True)

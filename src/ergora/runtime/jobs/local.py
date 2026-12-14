@@ -132,6 +132,17 @@ class LocalJobRunner:
         self.gpu_lease = gpu_lease
         self.stop_requested = stop_requested
 
+    def lookup(self, operation_key: str) -> JobHandle | None:
+        match = None
+        for path in self.directory.glob("ergora-*/operation.json"):
+            if json.loads(path.read_bytes()) != {"operation_key": operation_key}:
+                continue
+            handle = JobHandle(**json.loads((path.parent / "handle.json").read_bytes()))
+            if match is not None or self._directory_for(handle) != path.parent:
+                return None
+            match = handle
+        return match
+
     def submit(self, spec: JobSpec) -> JobHandle:
         if sys.platform != "linux" and os.name != "nt":
             raise ValueError("Local process-tree ownership requires Linux or Windows")
@@ -178,13 +189,27 @@ class LocalJobRunner:
             publish(root / "owner.json", processes.identity(os.getpid()))
         publish(root / "handle.json", asdict(handle))
 
+        request = {"command": command, "env": env, "cwd": str(cwd), "directory": str(root), "deadline": deadline}
+        if spec.operation_key is not None and lease is None:
+            # Transfer command ownership before acknowledging. The CLI may now exit.
+            worker = subprocess.Popen(
+                [sys.executable, "-m", "ergora.runtime.jobs.local_worker"], stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+            threading.Thread(target=worker.wait, daemon=True).start()
+            if worker.stdin is None:
+                raise RuntimeError("Missing local worker input pipe")
+            with worker.stdin:
+                worker.stdin.write(json.dumps(request).encode())
+            publish(root / "operation.json", {"operation_key": spec.operation_key})
+            return handle
+
         def execute():
             try:
                 if lease is not None:
                     result = _guarded_command(lease, root, deadline, handle.uid)
                     publish(root / "result.json", result)
                 else:
-                    request = {"command": command, "env": env, "cwd": str(cwd), "directory": str(root), "deadline": deadline}
                     child = subprocess.run(
                         [sys.executable, "-m", "ergora.runtime.jobs.local_worker"],
                         input=json.dumps(request),
@@ -202,6 +227,8 @@ class LocalJobRunner:
 
         thread = threading.Thread(target=execute, name="ergora-local-job", daemon=False)
         thread.start()
+        if spec.operation_key is not None:
+            publish(root / "operation.json", {"operation_key": spec.operation_key})
         return handle
 
     def _directory_for(self, handle: JobHandle) -> Path:
