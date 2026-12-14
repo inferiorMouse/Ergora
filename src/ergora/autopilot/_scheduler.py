@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 import uuid
 from collections.abc import Sequence
 from contextlib import ExitStack
@@ -35,6 +36,7 @@ from ergora.autopilot._types import (
     ExecContext,
     LeafOutcome,
     RunVerificationPolicy,
+    current_epoch,
     measure_tick,
 )
 from ergora.definitions import workflows as workflow_definitions
@@ -184,6 +186,13 @@ def _apply_observed_leaf_result(
     outcome: LeafOutcome,
 ) -> None:
     nstate = run["node_states"][leaf_path]
+    if outcome.workspace_receipt is not None:
+        nstate.update(workspace_receipt=outcome.workspace_receipt, workspace_artifact=outcome.workspace_artifact,
+                      last_round_start_head=outcome.workspace_receipt["round_start_head"])
+        # A changed trial HEAD requires independent native process cleanup.
+        if (not nstate.get("used_custom_runner") and outcome.workspace_receipt.get("native_interruption")
+                and _workspace.verified_clean(outcome.workspace_receipt) and "workspace_round" in nstate):
+            nstate["workspace_round"]["interrupted_head"] = outcome.workspace_receipt["round_end_head"]
     if outcome.status == "succeeded":
         nstate["status"] = "completed"
         nstate["completed_round"] = run["round"]
@@ -197,10 +206,6 @@ def _apply_observed_leaf_result(
         nstate.pop("retry_context", None)
         nstate.pop("retry_origin", None)
         nstate.pop("last_round_start_head", None)
-        if outcome.workspace_receipt is not None:
-            nstate["workspace_receipt"] = outcome.workspace_receipt
-        if outcome.workspace_artifact is not None:
-            nstate["workspace_artifact"] = outcome.workspace_artifact
     else:
         nstate["status"] = "cancelled" if outcome.status == "cancelled" else "failed"
         nstate["summary"] = outcome.summary
@@ -439,6 +444,45 @@ def _require_workspace_capture(
     return replace(outcome, workspace_receipt=receipt, workspace_artifact=artifact)
 
 
+def _recover_writer(ctx, run, entry, leaf, outcome):
+    """Under the advance lock, confirm cleanup before inspecting the surviving workspace."""
+    if outcome.status not in ("failed", "timed_out", "running") or _store.read_stop_reason(ctx.run_dir, run):
+        return outcome
+    aid = entry["agent_run_id"]
+    ok, detail = _workspace.reconcile_stopped_writer(ctx.state, run, entry)
+    if not ok:
+        return _needs_capture_reconcile_outcome(detail)
+    try:
+        workspace = Path(entry["workspace_dir"])
+        if outcome.status == "running":
+            agent_runs.record_interrupted_attempt(ctx.state, run["project"], aid, entry["input_digest"])
+            outcome = LeafOutcome("failed", "Writer interrupted after dispatch", None, None, None)
+        root = ctx.run_dir / "artifacts" / "workspace"
+        if (root / f"ws-{aid}.md").exists() or (root / f"ws-{aid}.receipt.json").exists():
+            receipt, artifact = _load_or_match_capture(ctx, leaf, entry)
+        else:
+            grant = entry.get("timeout_grant") or {}
+            remaining = min(90.0, _dispatch._remaining_wall_seconds(run, ctx),
+                            entry["window_deadline"] - measure_tick(ctx.clock),
+                            grant.get("deadline_epoch", float("inf")) - current_epoch(ctx.clock))
+            if remaining <= 0:
+                return outcome
+            with _workspace.workspace_lock(workspace):
+                receipt, artifact = _workspace.capture_round_evidence(ctx.run_dir, workspace, _workspace.CaptureRequest(
+                    instance=leaf["path"], agent_run_id=aid, round_num=entry["round"],
+                    baseline_head=entry["workspace_baseline_head"], round_start_head=entry["round_start_head"],
+                    evidence_drop_dir=Path(entry["round_evidence_dir"]), expected_identity=entry["workspace_identity"],
+                    expected_drop_identity=entry["round_evidence_identity"], slice_policy=run["admission"].get("slice_policy"),
+                    interrupted_status=outcome.status, deadline=time.monotonic() + remaining,
+                    stop_requested=lambda: _store.stop_flag_present(ctx.run_dir),
+                ))
+        return replace(outcome, workspace_receipt=receipt, workspace_artifact=artifact)
+    except _workspace.NoSurvivingWork:
+        return outcome
+    except (KeyError, OSError, ValueError, _workspace.CaptureStoppedError, _workspace.CaptureTimeoutError) as error:
+        return _needs_capture_reconcile_outcome(f"Interrupted workspace capture unavailable: {error}")
+
+
 def _inspect_reconcile_entry(
     ctx: ExecContext,
     run: dict[str, Any],
@@ -468,6 +512,8 @@ def _inspect_reconcile_entry(
             policy=_verification_policy_for_entry(run, leaf, entry),
         ),
     )
+    if _workspace.workspace_authorized(run["config"], leaf) and not entry.get("used_custom_runner"):
+        outcome = _recover_writer(ctx, run, entry, leaf, outcome)
     outcome = _require_workspace_capture(ctx, run, leaf, entry, outcome)
     if (
         outcome.status != "succeeded"
@@ -488,12 +534,12 @@ def _inspect_reconcile_entry(
 
 
 def _is_retryable_recovered_failure(run: dict[str, Any], leaf: dict[str, Any], outcome: LeafOutcome) -> bool:
-    return (
-        outcome.status == "failed"
-        and not outcome.needs_reconciliation
-        and outcome.failure_kind in _agent_receipts.HOST_VALIDATION_FAILURE_KINDS
-        and is_leaf_retry_eligible(run, leaf)
-        and not _workspace.workspace_authorized(run["config"], leaf)
+    if outcome.needs_reconciliation or not is_leaf_retry_eligible(run, leaf):
+        return False
+    if _workspace.workspace_authorized(run["config"], leaf):
+        return outcome.status in ("failed", "timed_out")
+    return outcome.status == "failed" and (
+        outcome.failure_kind in _agent_receipts.HOST_VALIDATION_FAILURE_KINDS or _dispatch.transport_drop(outcome.summary)
     )
 
 
@@ -505,7 +551,11 @@ def _commit_recovered_failed_leaf(
 ) -> float:
     nstate = run["node_states"][leaf["path"]]
     _apply_observed_leaf_result(run, leaf["path"], outcome)
-    elapsed = outcome.elapsed_seconds if outcome.elapsed_seconds is not None else float(nstate.get("elapsed_seconds", 0.0) or 0.0)
+    elapsed = outcome.elapsed_seconds
+    if elapsed is None:
+        grant = nstate.get("timeout_grant")
+        elapsed = (min(current_epoch(ctx.clock), grant["deadline_epoch"]) - grant["booked_epoch"]
+                   if grant else float(nstate.get("elapsed_seconds") or 0.0))
     nstate["elapsed_seconds"] = round(max(0.0, float(elapsed)), 4)
     _, last_failed, last_completed, conflict = _current_round_leaf_tail(ctx.run_dir, int(run["round"]), leaf["path"])
     agent_run_id = nstate.get("last_run_id")
@@ -613,9 +663,38 @@ def _first_failed_or_cancelled_remaining_leaf(run: dict[str, Any]) -> tuple[dict
     return cancelled_match
 
 
+def _retry_transport_failures(ctx, run) -> bool:
+    """One automatic read-only retry per round, retaining both original deadline clocks."""
+    if "owner_clock" in run or _dispatch._remaining_wall_seconds(run, ctx) <= 0:
+        return False
+    failed = [(leaf, run["node_states"][leaf["path"]]) for leaf in run["leaves"]
+              if run["node_states"][leaf["path"]]["status"] in ("failed", "cancelled")]
+    for leaf, node in failed:
+        grant = node.get("timeout_grant") or {}
+        if not (
+            leaf["readonly_safe"] and "capability" not in leaf and node["status"] == "failed"
+            and not node.get("failure_kind") and not node.get("timeout_reason")
+            and _dispatch.transport_drop(node.get("summary") or "")
+            and node.get("transport_retry_round") != run["round"]
+            and grant.get("deadline", 0) > measure_tick(ctx.clock)
+            and grant.get("deadline_epoch", 0) > current_epoch(ctx.clock)
+        ):
+            return False
+    for leaf, node in failed:
+        _events.append_event(ctx.run_dir, "transport_retry", {
+            "node": leaf["path"], "round": run["round"], "agent_run_id": node["last_run_id"],
+        }, on_event=ctx.on_event)
+        _store.reset_node_outcome(node)
+        node["transport_retry_round"] = run["round"]
+    return bool(failed)
+
+
 def _fail_from_remaining_terminal_leaf(ctx, run: dict[str, Any]) -> bool:
     prior_fail = _first_failed_or_cancelled_remaining_leaf(run)
     if prior_fail is None:
+        return False
+    if _retry_transport_failures(ctx, run):
+        _store.save_run_state(ctx.run_dir, run)
         return False
     leaf, nstate = prior_fail
     run["stop_reason"] = f"Leaf {leaf['short_path']} {nstate['status']}: {nstate.get('summary') or nstate['status']}"
@@ -984,7 +1063,7 @@ def _finalize_window_failure_locked(
         _record_pre_dispatch_failure_locked(ctx, run, window.backfill_rejection)
         return True
     primary_failure = _select_primary_failure(window.tickets, window.outcomes)
-    if primary_failure is None:
+    if primary_failure is None or _retry_transport_failures(ctx, run):
         return False
     fail_ticket, fail_outcome = primary_failure
     run["stop_reason"] = f"Leaf {fail_ticket.leaf['short_path']} {fail_outcome.status}: {fail_outcome.summary}"
@@ -1118,6 +1197,13 @@ def _gated_batch(ctx, run, ready, *, publish_gate, active_paths=()):
     return batch
 
 
+def _expected_trial_head(run: dict) -> str | None:
+    origin = run["node_states"]["root/execute"].get("workspace_round") or {}
+    if origin.get("round") == run["round"] and origin.get("interrupted_head"):
+        return origin["interrupted_head"]
+    return run.get("working_incumbent_head")
+
+
 def _prepare_batch_locked(
     ctx,
     run,
@@ -1129,7 +1215,7 @@ def _prepare_batch_locked(
     if not batch:
         return [], None
     if (_store.is_optimization_loop(run) and batch[0]["path"] == "root/execute"
-            and (workspace_snapshot is None or workspace_snapshot[1] != run.get("working_incumbent_head"))):
+            and (workspace_snapshot is None or workspace_snapshot[1] != _expected_trial_head(run))):
         return [], _BackfillRejection(batch[0], "needs_reconciliation", "Workspace HEAD differs from the working incumbent")
     dispatch_ctx = replace(ctx, workspace_snapshot=workspace_snapshot) if workspace_snapshot is not None else ctx
     try:
@@ -1447,7 +1533,7 @@ class _RoundWindow:
         self._optimization_loop = _store.is_optimization_loop(opening)
         self._opening_leaves = {leaf["path"]: leaf for leaf in opening["leaves"]}
         self._opening_context = opening["initial_context"]
-        self._incumbent = opening.get("working_incumbent_head")
+        self._expected_head = _expected_trial_head(opening) if self._optimization_loop else None
         self.plan, self.frame = _round_projection(opening)
         self.started: float | None = None
         self.tickets: list[DispatchTicket] = []
@@ -1483,10 +1569,10 @@ class _RoundWindow:
         try:
             skip = _workspace.should_skip_candidate_git_for_acceptance(ws_dir, self._opening_config.get("acceptance_command"))
             if self._optimization_loop:
-                if skip or not self._incumbent:
+                if skip or not self._expected_head:
                     raise ValueError("Cannot verify the admitted optimization workspace")
-                ws_ident = _workspace.verify_trial_workspace(ws_dir, self._opening_context, self._incumbent)
-                curr_head = self._incumbent
+                ws_ident = _workspace.verify_trial_workspace(ws_dir, self._opening_context, self._expected_head)
+                curr_head = self._expected_head
             else:
                 ws_ident = _workspace.verify_workspace_identity(ws_dir, ws_identity, check_git_root=not skip)
                 curr_head = None if skip else _workspace.git_head(ws_dir)
@@ -1986,6 +2072,12 @@ def _verify_retry_target(ctx: ExecContext, run: dict, path: str) -> None:
     ):
         raise ValueError(f"Cannot retry {path}: attempt {attempt} does not match the latest durable failure")
     _verify_retry_native_record(ctx, run, path, attempt, digest)
+    if node.get("workspace_receipt"):
+        capture = _workspace.load_verified_round_capture(
+            ctx.run_dir, instance=path, agent_run_id=attempt, expected_round=run["round"],
+            expected_workspace_dir=run["config"]["workspace_dir"], expected_start_head=node["last_round_start_head"],
+        )
+        _workspace.verify_saved_workspace_capture_matches(path, node["workspace_receipt"], node["workspace_artifact"], *capture)
     record = agent_sources.find_run(ctx.state, run["project"], attempt) or {}
     if ("host_validation" in record or any(item.get("failure_kind") in _agent_receipts.HOST_VALIDATION_FAILURE_KINDS
                                            for item in (node, record, last_failed))):

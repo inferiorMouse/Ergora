@@ -295,3 +295,27 @@ CLI 使用以下 `ergora.autopilot.handoff` API。
 对于运行类型为 `review-leaves` 的预设，默认运行时限为 3,600 秒，空闲超时为 1,200 秒，轮数上限为一轮。使用 `ergora workflow autopilot start CONFIG --review-packet DIR`，其中目录须包含 `packet.json`。它是 `ergora run review prepare` 的输出目录，或 `ergora run review collect` 输出下的 `material/` 子目录。自动驾驶核验材料包摘要，并按上述证据容量限制冻结需求、证据与差异。系统还冻结每个选定的未改动上下文文件的正文，并在索引中记录路径、修订、SHA-256 和附件名。要冻结材料包 head 对应的本地 Git 提交，请在 `CONFIG --review-packet DIR` 之后附加 `--repo-view`。若放在 `CONFIG` 之前，请用 `--repo-view=packet-head` 显式指定选项值。配置文件可用 `inputs: {repo_view: {commit: packet-head}}` 请求相同视图。也可用 `--repo-view COMMIT` 直接指定本地提交的完整 OID。在 PR 审查中，只要已提交的普通文件树在仓库视图上限内（至多 4,096 个文件、128 MiB，不含符号链接与子模块），请保持省略 `inputs.repo_view.paths`；若超出上限，请在该上限内将 `paths` 设得足够宽以涵盖相关的源码、配置和脚本目录，不要仅将 `repo_view` 限缩到差异相邻目录，以便只读审查者通过 `grep` 检索跨目录同类实现与协议字面量。
 
 只读 Agent 叶节点失败后，使用 `ergora workflow autopilot advance RUN_ID --retry-failed` 为符合条件的叶节点重新分配超时窗口。新窗口以剩余运行时间为上限，已完成的同级节点保留原回执。部分完成的审查仍为未完成。
+
+### 变更预算与中断恢复
+
+开发循环可在 `inputs.extra.scope` 中声明路径前缀，在 `review_base` 中指定本地提交的完整 ID。宿主分别从本轮起点、初始基线和可选评审基线统计所有已提交的变化。范围声明仅说明工作意图，不过滤统计。
+
+```yaml
+inputs:
+  extra:
+    scope: [src/, tests/]
+    slice_budget:
+      warning:
+        round: {files: 30}
+    hard_constraints:
+      slice:
+        cumulative: {prod_changed: 1800}
+```
+
+可选范围为 `round`、`cumulative` 和 `mr`（需要 `review_base`）。按 `prod_changed`、`total_changed`、`files`、`patch_bytes` 的顺序，提示阈值默认为 600、1200、12、100000，警告阈值默认为 1500、2500、25、150000。任一项严格超限即触发。在 `slice_budget` 中直接写范围映射可覆盖提示阈值，也可用 `advisory` 和 `warning` 分别调整。补丁字节数包含二进制补丁和完整对象 ID。文本总行数不含无法统计的二进制行数。
+
+在工作区回执中查看 `change_metrics`。触发警告或违反硬性上限时，`ergora workflow autopilot status RUN_ID --json` 还会显示 `compaction_advisory`。只有显式硬性上限会阻止验收，包括相应指标无法测量的情况。不可拆分的工作可在最终验收时执行 `ergora workflow autopilot decide RUN_ID approve --waive-slice-budget "原因"`，决策记录会保存豁免原因。
+
+批准、压缩变更或给出可执行试验结论前，应完整读取授权的 `workspace/ws-*.md`，可乱序分页。各证据文件仍按需读取。普通修改请求无需完整读取。
+
+只读节点遇到暂时断流时，每轮可在原截止时间内自动重试一次。驱动中断后执行 `advance RUN_ID`。确认写入进程已清理后，宿主可在剩余预算内封存干净提交或留存的证据文件。原尝试仍记为失败。显式重试写入节点前，请检查回执和外部操作。采集不调用模型总结，也不执行回滚。

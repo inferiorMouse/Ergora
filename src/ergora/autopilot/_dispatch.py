@@ -24,7 +24,7 @@ import ergora.agents.runs as agent_runs
 import ergora.definitions.workflows as workflow_definitions
 import ergora.evidence.agent_sources as agent_sources
 from ergora.agents import flow_map, graphs, mcp
-from ergora.agents.backend_adapters.quota import PROVIDER_QUOTA_EXHAUSTED
+from ergora.agents.backend_adapters.quota import PROVIDER_QUOTA_EXHAUSTED, iter_json_lines, read_bounded_tail
 from ergora.autopilot import (
     _agent_receipts,
     _checkpoints,
@@ -2130,6 +2130,25 @@ def _verified_succeeded_outcome(observed: dict[str, Any], target: LeafVerificati
     )
 
 
+_TRANSPORT_DROP = re.compile(
+    r"\b(?:SSE(?: stream)?[^\n]{0,64}?EOF|unexpected EOF|stream (?:disconnected|ended unexpectedly)|"
+    r"connection (?:reset by peer|aborted|closed unexpectedly)|remote end closed connection)\b", re.I,
+)
+
+
+def transport_drop(message: str) -> bool:
+    return bool(_TRANSPORT_DROP.search(message))
+
+
+def _native_transport_drop(output: Path) -> bool:
+    stderr = read_bounded_tail(output / "stderr.txt", 16384) or b""
+    if transport_drop(stderr.decode(errors="replace")):
+        return True
+    events = iter_json_lines(read_bounded_tail(output / "stdout.txt", 16384) or b"")
+    return any(transport_drop(str(e.get("error") or e.get("message") or e.get("result")))
+               for e in events if (e.get("type") or e.get("event")) in ("error", "turn.failed", "result"))
+
+
 def _verified_failed_outcome(
     observed: dict[str, Any], target: LeafVerificationTarget, *, state: State | None = None,
 ) -> LeafOutcome:
@@ -2146,6 +2165,11 @@ def _verified_failed_outcome(
         return _reconciliation_outcome("needs_reconciliation", f"Original agent run {target.agent_run_id}: {error}")
     terminal = timing.get("terminal_error") if timing.get("state") == "available" and timing.get("available") else None
     summary = str(run_meta.get("error") or terminal or "failed")
+    if run_meta.get("subtree_cleanup") == "unconfirmed":
+        return _reconciliation_outcome("needs_reconciliation", "Native process cleanup unconfirmed")
+    if (state and run_meta.get("returncode") and not run_meta.get("failure_kind")
+            and _native_transport_drop(state.root / "runs" / target.agent_run_id)):
+        summary = f"Stream disconnected. {summary}"
     routing = run_meta.get("inference_routing") or {}
     guidance = ""
     if routing.get("source") == "default-ignore-user-config" and (
@@ -2238,7 +2262,7 @@ def inspect_verified_leaf_outcome(state: State, target: LeafVerificationTarget) 
             f"inspect via `ergora run graph leaf {target.project_id} {target.agent_run_id}`",
         )
     if status == "timed_out":
-        return _inspected_timeout(run_meta, target)
+        return replace(_inspected_timeout(run_meta, target), elapsed_seconds=_extract_observed_elapsed_seconds(observed))
     if status == "failed":
         return _verified_failed_outcome(observed, target, state=state)
     if status != "succeeded":
@@ -2807,6 +2831,10 @@ def _dispatch_ticket(
                 drop_dir, drop_identity = _workspace.create_round_evidence_dir(
                     run_dir, run["round"], entry["agent_run_id"], exclusive=True,
                 )
+            # Outcome resets (retry, quota fallback, wall extension) cannot reset the round delta.
+            origin = run["node_states"][leaf["path"]].get("workspace_round") or {}
+            if origin.get("round") == run["round"]:
+                round_start_head = origin["start_head"]
             entry.update(
                 workspace_dir=str(ws_dir),
                 workspace_identity=ws_identity,
@@ -2871,6 +2899,8 @@ def _mark_reserved_leaf(
 ) -> None:
     _seal_completed_dependencies(run, leaf)
     node = run["node_states"][leaf["path"]]
+    if "round_start_head" in entry:
+        node["workspace_round"] = {"round": run["round"], "start_head": entry["round_start_head"]}
     node["status"] = "dispatched"
     node["attempts"] = int(node["attempts"]) + 1
     node["last_run_id"] = entry["agent_run_id"]
@@ -3531,6 +3561,8 @@ def _invoke_agent_backend(
             error=str(error),
         )
     status = str(result_doc.get("status", "failed"))
+    if result_doc.get("subtree_cleanup") == "unconfirmed":
+        return _reconciliation_outcome("needs_reconciliation", "Native process cleanup unconfirmed")
     if status == "timed_out":
         timeout_reason, err = _timeout_outcome_details(
             result_doc,
@@ -3609,11 +3641,16 @@ def _capture_workspace_outcome(
     started: float,
     stop_fn: Callable[[], bool],
 ) -> LeafOutcome:
-    if ticket.workspace_dir is None or outcome.status != "succeeded":
+    interrupted = outcome.status != "succeeded"
+    if ticket.workspace_dir is None or outcome.needs_reconciliation or outcome.status not in ("succeeded", "failed", "timed_out"):
+        return outcome
+    if interrupted and (stop_fn() or not outcome.launched):
         return outcome
     capture_deadline = time.monotonic() + max(0.0, ticket.hard_timeout_seconds - max(0.0, measure_tick(ctx.clock) - started))
     if ticket.window_deadline is not None and ctx.clock is None:
         capture_deadline = min(capture_deadline, ticket.window_deadline)
+    if interrupted and capture_deadline <= time.monotonic():
+        return outcome
     try:
         receipt, artifact = _workspace.capture_round_evidence(
             ctx.run_dir,
@@ -3630,7 +3667,8 @@ def _capture_workspace_outcome(
                 expected_drop_identity=ticket.round_evidence_identity,
                 deadline=capture_deadline,
                 stop_requested=stop_fn,
-                acceptance_command=ticket.acceptance_command,
+                acceptance_command=None if interrupted else ticket.acceptance_command,
+                interrupted_status=outcome.status if interrupted else None,
                 strip_commit_subjects=ticket.strip_commit_subjects,
             ),
         )
@@ -3643,6 +3681,8 @@ def _capture_workspace_outcome(
                 workspace_receipt=receipt, workspace_artifact=artifact,
             )
         return replace(outcome, workspace_receipt=receipt, workspace_artifact=artifact)
+    except _workspace.NoSurvivingWork:
+        return outcome
     except _workspace.CaptureStoppedError as error:
         return LeafOutcome(
             status="cancelled", summary=str(error), verdict=None, output_sha256=None,

@@ -133,6 +133,10 @@ _ACTIVE_WORKSPACES_LOCK = threading.Lock()
 _ACTIVE_WORKSPACES: set[str] = set()
 
 
+class NoSurvivingWork(Exception):
+    """Interrupted writer left neither a clean candidate nor capturable evidence."""
+
+
 class CaptureStoppedError(RuntimeError):
     """Raised when operator STOP interrupts post-run workspace evidence capture."""
 
@@ -158,6 +162,7 @@ class CaptureRequest:
     acceptance_command: dict[str, Any] | None = None
     strip_commit_subjects: bool = False
     slice_policy: dict | None = None
+    interrupted_status: str | None = None
 
 
 def is_workspace_leaf(leaf: dict[str, Any]) -> bool:
@@ -4538,6 +4543,10 @@ def capture_round_evidence(
         **git_kw,
     )
 
+    if request.interrupted_status and not collection.files and (
+        not end_head or end_head == request.round_start_head or status_short.strip()
+    ):
+        raise NoSurvivingWork
     metrics = slice_metrics.change_metrics(
         lambda args: _run_git_bytes(resolved_ws, args, **git_kw),
         start=request.round_start_head or empty_tree, baseline=request.baseline_head or empty_tree,
@@ -4545,6 +4554,7 @@ def capture_round_evidence(
     )
     base_receipt: dict[str, Any] = {
         "change_metrics": metrics,
+        **({"native_interruption": {"status": request.interrupted_status}} if request.interrupted_status else {}),
         "round": request.round_num,
         "instance": request.instance,
         "agent_run_id": request.agent_run_id,

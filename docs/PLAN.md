@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+After an interruption, Autopilot can seal surviving writer evidence and retry a transient read-only stream failure once. [Recovery checks](delivery/graph-execution.md) passed locally.
+
 Autopilot seals [committed changes and review coverage](delivery/graph-execution.md) and requires an audited decision to waive a binding slice budget.
 
 Reviewers can [plan large local diffs](review/materials.md#plan-a-large-review) and inspect test hygiene hints. [Source checks](delivery/foundation-hardening.md#offline-review-plans)

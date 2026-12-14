@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from ergora.agents import runs
-from ergora.autopilot import _agent_receipts, _store, _workspace, engine, profiles, slice_metrics
+from ergora.autopilot import _agent_receipts, _dispatch, _scheduler, _store, _workspace, engine, profiles, slice_metrics
 from ergora.configuration import projects
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import State
@@ -193,3 +193,123 @@ def test_complete_out_of_order_and_delivery_identity():
         verify(*external_reads([(0, 100)], delivered=False), role="reviewer", verdict="approve")
     with pytest.raises(ValueError, match="fixed scope"):
         external_reads([(0, 100)], digest="c" * 64)
+
+
+@pytest.mark.parametrize(("committed", "evidence"), [(True, False), (False, True), (True, True)])
+def test_writer_interruption_seals_surviving_work(tmp_path, repo, committed, evidence):
+    state = State(tmp_path / "state")
+    projects.create(state, "demo", repo)
+    calls = []
+
+    def interrupted(attempt):
+        calls.append(attempt["leaf"]["path"])
+        if committed:
+            commit(repo, **{"new.py": b"pass\n"})
+        if evidence:
+            (attempt["round_evidence_dir"] / "trial.log").write_text("measured")
+        return {"status": "failed", "error": "Process received SIGKILL"}
+
+    run = engine.start_run(state, raw_config=config(repo), options=engine.StartOptions(leaf_runner=interrupted))
+    assert calls == ["root/develop"] and run["status"] == "failed" and not run["in_flight_leaves"]
+    node = run["node_states"]["root/develop"]
+    assert node["output_sha256"] is None and node["status"] == "failed"
+    receipt, artifact = _workspace.load_verified_round_capture(
+        _store.run_dir(state, run["run_id"]), instance="root/develop", agent_run_id=node["last_run_id"],
+    )
+    assert receipt == node["workspace_receipt"] and artifact == node["workspace_artifact"]
+    assert receipt["native_interruption"]["status"] == "failed"
+    assert receipt["round_end_head"] == git(repo, "rev-parse", "HEAD").decode().strip()
+    assert (receipt["round_end_head"] != receipt["round_start_head"]) == committed
+    assert bool(receipt["captured_evidence_files"]) == evidence
+
+
+@pytest.mark.parametrize(("error", "persist", "status", "count"), [
+    ("SSE EOF", False, "completed", 2),
+    ("connection reset by peer", True, "failed", 2),
+    ("invalid structured result", True, "failed", 1),
+])
+def test_readonly_retry_preserves_writer_and_is_bounded(tmp_path, repo, error, persist, status, count):
+    state = State(tmp_path / "state")
+    projects.create(state, "demo", repo)
+    calls = []
+
+    def runner(attempt):
+        path = attempt["leaf"]["path"]
+        calls.append(path)
+        if path == "root/review" and (persist or calls.count(path) == 1):
+            return {"status": "failed", "error": error}
+        return {"status": "succeeded", "result": {"summary": "Done", "decision": "approve"}}
+
+    run = engine.start_run(state, raw_config=config(repo), options=engine.StartOptions(leaf_runner=runner))
+    assert run["status"] == status and calls == ["root/develop"] + ["root/review"] * count
+    assert not run["in_flight_leaves"] and run["reconciliation"] is None
+
+
+def test_restart_captures_orphaned_writer_after_verified_exit(tmp_path, repo):
+    from ergora.runtime import processes
+
+    state = State(tmp_path / "state")
+    projects.create(state, "demo", repo)
+    opening = engine.start_run(state, raw_config=config(repo), options=engine.StartOptions(auto_advance=False))
+    directory, run = _store.load_run_state(state, opening["run_id"])
+    with _store.state_lock(directory):
+        tickets = _dispatch.prepare_tickets_locked(
+            _scheduler.ExecContext(state, directory), run, run["leaves"][:1], verify_leaves=_scheduler.verify_dispatch_leaves,
+        )
+    assert tickets and tickets[0].round_evidence_dir
+    ticket = tickets[0]
+    aid = ticket.agent_run_id
+    runs._store(state, {
+        "kind": "composition-agent-run", "project": "demo", "id": aid, "status": "running",
+        "input_digest": ticket.input_digest, "policy": {"mode": ticket.mode},
+    })
+    output = state.root / "runs" / aid
+    output.mkdir(parents=True)
+    with subprocess.Popen(["cat"], stdin=subprocess.PIPE, start_new_session=True) as process:
+        leader = {"leader": processes.identity(process.pid), "pgid": process.pid, "subreaper": True}
+        (output / "process-leader.json").write_text(json.dumps(leader))
+        head = commit(repo, **{"candidate.py": b"pass\n"})
+        (tickets[0].round_evidence_dir / "trial.log").write_text("measured")
+        process.kill()
+        process.wait()
+    (output / "process-exited.json").write_text(json.dumps({**leader, "subtree_cleanup_confirmed": True}))
+    result = engine.advance_run(state, run["run_id"])
+    assert result["status"] == "failed" and result["reconciliation"] is None
+    node = result["node_states"]["root/develop"]
+    assert node["workspace_receipt"]["round_end_head"] == head and node["attempts"] == 1
+    assert node["workspace_receipt"]["captured_evidence_files"][0]["path"] == "trial.log"
+    assert runs.inspect_run(state, "demo", aid)["run"]["status"] == "failed"
+    assert engine.is_retry_target_eligible(state, result, "root/develop")
+    assert node["workspace_receipt"]["change_metrics"]["round"]["prod_added"] == 1
+
+
+@pytest.mark.parametrize("reopen", ["retry", "extend"])
+def test_retry_cannot_erase_prior_commits_from_round_cap(tmp_path, repo, reopen):
+    from fixtures.autopilot_support import record_native_failure
+
+    state = State(tmp_path / "state")
+    projects.create(state, "demo", repo)
+    raw = config(repo, hard_constraints={"slice": {"round": {"files": 0}}})
+
+    def fail(attempt):
+        commit(repo, **{"first.py": b"pass\n"})
+        (repo / "pending.py").write_text("pass\n")
+        (attempt["round_evidence_dir"] / "log").write_text("partial")
+        if reopen == "extend":
+            return {"status": "timed_out", "timeout_reason": "wall_timeout"}
+        return {"status": "failed", "error": "SSE EOF"}
+
+    def finish(_):
+        return {"status": "succeeded", "result": {"summary": "OK", "decision": "approve"}}
+
+    run = engine.start_run(state, raw_config=raw, options=engine.StartOptions(leaf_runner=fail))
+    commit(repo)
+    if reopen == "retry":
+        assert run["status"] == "failed"
+        record_native_failure(state, run, "root/develop", "failed")
+        resumed = engine.retry_failed_run(state, run["run_id"], leaf_runner=finish)
+    else:
+        options = engine.DecisionOptions(leaf_runner=finish, wall_seconds=8000)
+        resumed = engine.decide_run(state, run["run_id"], "extend", options)
+    assert resumed["status"] == "awaiting_acceptance"
+    assert resumed["node_states"]["root/develop"]["workspace_receipt"]["change_metrics"]["round"]["files"] == 2

@@ -1076,6 +1076,16 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
     return document
 
 
+def record_interrupted_attempt(state: State, project: str, attempt: str, input_digest: str) -> None:
+    """Close an orphaned writer only after its supervisor has confirmed process cleanup."""
+    record = agent_sources.record(state, project, attempt)
+    if (record.get("status") != "running" or record.get("input_digest") != input_digest
+            or record.get("policy", {}).get("mode") != "workspace-task-mcp"):
+        raise ValueError("Interrupted attempt differs from reserved workspace writer")
+    record.update(status="failed", error="Writer interrupted after dispatch", finished=now())
+    _store(state, record)
+
+
 def runs(state: State, project_id: str) -> list[dict]:
     state.project(project_id)
     with state.connect() as db:

@@ -295,3 +295,27 @@ Set `routing.node_overrides` by compiled leaf path. An entry such as `root/revie
 For a preset with runtime `review-leaves`, defaults are 3,600 seconds for the run, 1,200 seconds of inactivity and one round. Use `ergora workflow autopilot start CONFIG --review-packet DIR` with the directory containing `packet.json`. This is the output of `ergora run review prepare`, or the `material/` subdirectory from `ergora run review collect`. Autopilot verifies the packet digest and freezes the requirements, evidence and diff using the evidence limits above. It also freezes the text of each selected unchanged context blob. The packet index records its path, revision, SHA-256 and attachment name. To freeze the packet head’s local Git commit, append `--repo-view` after `CONFIG --review-packet DIR`. Before `CONFIG`, use `--repo-view=packet-head` so the option has an explicit value. A profile can request the same view with `inputs: {repo_view: {commit: packet-head}}`. An explicit `--repo-view COMMIT` accepts a full local commit OID independently of a packet. For PR reviews, keep `inputs.repo_view.paths` omitted when the committed ordinary-file tree fits the repository-view bounds (at most 4,096 files and 128 MiB, excluding symlinks and submodules), or set `paths` broad enough within those bounds to include all relevant source, configuration, and script trees rather than only diff-adjacent directories, so read-only reviewers can `grep` for cross-directory peers and protocol literals.
 
 After a failed read-only Agent leaf, use `ergora workflow autopilot advance RUN_ID --retry-failed` to start a fresh timeout window for each eligible leaf. The remaining run wall budget caps the new window. Verified completed siblings keep their original receipts. A partial review remains incomplete.
+
+### Change budgets and interrupted attempts
+
+Development loops accept optional path prefixes in `inputs.extra.scope` and a full local commit ID in `review_base`. The host measures all committed changes from the round start, initial baseline and optional review base. Scope describes the intended work. It does not filter the totals.
+
+```yaml
+inputs:
+  extra:
+    scope: [src/, tests/]
+    slice_budget:
+      warning:
+        round: {files: 30}
+    hard_constraints:
+      slice:
+        cumulative: {prod_changed: 1800}
+```
+
+Use `round`, `cumulative` or `mr` (requires `review_base`). For `prod_changed`, `total_changed`, `files` and `patch_bytes`, advisory defaults are 600, 1200, 12 and 100000. Warning defaults are 1500, 2500, 25 and 150000. Exceeding any one triggers the level. A direct scope map in `slice_budget` overrides advisory values. Use named `advisory` and `warning` rows to tune both. Patch bytes include binary patches and full object IDs. Text totals exclude unknown binary line counts.
+
+Inspect `change_metrics` in the workspace receipt. Warnings and binding violations also surface as `compaction_advisory` in `ergora workflow autopilot status RUN_ID --json`. Only explicit hard caps block acceptance, including when measurement fails. For indivisible work, use `ergora workflow autopilot decide RUN_ID approve --waive-slice-budget "reason"` at final acceptance. The decision records the waiver.
+
+Before approving, compacting or making actionable trial claims, read every byte of the granted `workspace/ws-*.md`. Pages can arrive out of order. Individual evidence files remain on demand. An ordinary change request needs no full read.
+
+A read-only Agent can retry a transient stream failure once per round within the original deadline. After a driver interruption, run `advance RUN_ID`. Once writer cleanup is confirmed, the host can seal a surviving clean commit or dropped evidence within the remaining budget. The failed attempt stays failed. Inspect the receipt and any external operations before explicitly retrying a writer. Capture runs no summarizer and performs no rollback.
