@@ -4142,14 +4142,14 @@ def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_an
     )
     charge_before = []
     commit_leaf = _scheduler.commit_single_leaf_in_batch_locked
-    append_event = _events.append_event
+    insert = _events.insert
 
-    def interrupted_event(directory, name, details, **kwargs):
+    def interrupted_event(db, run_id, name, details, **kwargs):
         if name == "leaf_failed" and crash != "after_commit":
             if crash == "after_event":
-                append_event(directory, name, details, **kwargs)
+                insert(db, run_id, name, details, **kwargs)
             raise RuntimeError("Interrupted review")
-        return append_event(directory, name, details, **kwargs)
+        return insert(db, run_id, name, details, **kwargs)
 
     def interrupted_commit(ctx, run, ticket, outcome, elapsed, **kwargs):
         if ticket.leaf["path"] == "root/review":
@@ -4159,10 +4159,14 @@ def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_an
         return commit_leaf(ctx, run, ticket, outcome, elapsed, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(_events, "append_event", interrupted_event)
+        patch.setattr(_events, "insert", interrupted_event)
         patch.setattr(_scheduler, "commit_single_leaf_in_batch_locked", interrupted_commit)
         with pytest.raises(RuntimeError, match="Interrupted review"):
             engine.advance_run(State(state.root), admitted["run_id"])
+    directory, interrupted = _store.load_run_state(state, admitted["run_id"])
+    committed = crash == "after_commit"
+    assert (interrupted["node_states"]["root/review"]["status"] == "failed") == committed
+    assert sum(e["event"] == "leaf_failed" for e in _events._iter_events(directory)) == int(committed)
     failed = engine.advance_run(State(state.root), admitted["run_id"])
     assert failed["node_states"]["root/execute"]["status"] == "completed", failed.get("stop_reason")
     assert failed["status"] == "failed"
@@ -4203,7 +4207,7 @@ def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_an
     ]
     assert len(failed_events) == 1
     assert failed_events[0]["elapsed_seconds"] == rev_state["elapsed_seconds"]
-    if crash == "before_event":
+    if not committed:
         assert failed_events[0]["reconciled"] is True
     else:
         assert rev_state["elapsed_seconds"] == 4.375

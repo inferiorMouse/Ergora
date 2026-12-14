@@ -29,6 +29,7 @@ from ergora.autopilot import (
     _owner_receipts,
     _projections,
     _provenance,
+    _records,
     _scheduler,
     _store,
     _workspace,
@@ -1566,44 +1567,53 @@ def set_checkpoint(
 
 
 def stop_run(
-    state: State,
-    run_id: str,
-    *,
-    reason: str | None = None,
-    clock: ClockFn | None = None,
+    state: State, run_id: str, *, reason: str | None = None, clock: ClockFn | None = None,
 ) -> dict[str, Any]:
     """Explicitly register human STOP without blocking on an in-flight leaf."""
-    run_dir, _ = _store.load_run_projection(state, run_id)
-    archive_error = None
-    with _store.state_lock(run_dir):
+    run_dir = _store.run_dir(state, run_id)
+    cleaned = reason.strip() if isinstance(reason, str) and reason.strip() else "stopped by operator"
+    request = None
+
+    @_records.retry_stale_epoch
+    def record():
+        nonlocal request
         _, run = _store.load_run_projection(state, run_id)
         if run["status"] in TERMINAL_STATUSES:
+            if request is not None:
+                return run, run, None
             raise AutopilotConflictError(f"Autopilot run {run_id} is already terminal (status={run['status']})")
-        # Invalid expiry or damaged history cannot prevent an explicit STOP.
-        with suppress(_checkpoints.InvalidCheckpointExpiry, RoundHistoryError):
-            if _checkpoints.checkpoint_is_due(run, clock):
-                expanded = resolve_round_history(run_dir, run)
-                expired = _checkpoints.expire_checkpoint(run_dir, expanded)
-                raise AutopilotConflictError(f"Autopilot run {run_id} already expired: {expired['stop_reason']}")
-        cleaned = reason.strip() if isinstance(reason, str) and reason.strip() else "stopped by operator"
-        run["stop_request"] = _store.write_stop_flag(run_dir, run_id, cleaned)
+        if request is None:
+            # Invalid expiry or damaged history cannot prevent an explicit STOP.
+            with suppress(_checkpoints.InvalidCheckpointExpiry, RoundHistoryError):
+                if _checkpoints.checkpoint_is_due(run, clock):
+                    expired = _checkpoints.expire_checkpoint(run_dir, resolve_round_history(run_dir, run))
+                    raise AutopilotConflictError(f"Autopilot run {run_id} already expired: {expired['stop_reason']}")
+            request = _store.write_stop_flag(run_dir, run_id, cleaned)
+        run["stop_request"] = request
         try:
             run = resolve_round_history(run_dir, run)
         except RoundHistoryError as error:
             if _store.driver_is_active(run_dir):
                 raise
-            archive_error = error
-        else:
-            completed = _record_stop_locked(state, run_dir, run, cleaned)
-            if completed is not None:
-                return completed
+            return run, None, error
+        return run, _record_stop_locked(state, run_dir, run, cleaned), None
+
+    with _store.state_lock(run_dir):
+        run, completed, archive_error = record()
+        if completed is not None:
+            return completed
     # STOP is durable before a provider or workspace writer is contacted. Recovery addresses saved IDs only.
     observed = _scheduler.refresh_tool_attempts(state, run, cancel=True)
     observed.update(_scheduler.refresh_workspace_attempts(state, run, cancel=True))
     if archive_error is not None:
         raise archive_error
+    return _finish_stop(state, run_dir, cleaned, observed)
+
+
+@_records.retry_stale_epoch
+def _finish_stop(state, run_dir, cleaned, observed):
     with _store.state_lock(run_dir):
-        _, run = _store.load_run_state(state, run_id)
+        _, run = _store.load_run_state(state, run_dir.name)
         if run["status"] in TERMINAL_STATUSES:
             return run
         if any(outcome.needs_reconciliation for outcome in observed.values()):
@@ -1626,11 +1636,8 @@ def _record_stop_locked(state: State, run_dir: Path, run: dict, reason: str) -> 
         leaf["path"] in active_nodes and _workspace.workspace_authorized(cfg, leaf)
         for leaf in (run.get("leaves") or ())
     )
-    has_pending_acceptance = _workspace.has_pending_acceptance_artifacts(run_dir)
-    if (
-        not has_pending_acceptance
-        and ((not (run.get("admission") or {}).get("tool_bindings") and not has_active_workspace) or not in_flight)
-    ):
+    active_tools = in_flight and (run.get("admission") or {}).get("tool_bindings")
+    if not (_workspace.has_pending_acceptance_artifacts(run_dir) or active_tools or has_active_workspace):
         extra_event = _scheduler.observe_in_flight_for_stop(state, run)
         return _checkpoints.finalize_stopped(run_dir, run, reason, extra_event=extra_event)
     run.update(status="stopping", stop_reason=reason)
@@ -1682,13 +1689,10 @@ def _require_pending_id(run: dict, action: str, expected_id: str | None) -> None
         raise AutopilotConflictError(f"Review the current decision card and send: {action} {pending['decision_id']}")
 
 
+@_records.retry_stale_epoch
 def append_note(
-    state: State,
-    run_id: str,
-    note: str,
-    *,
-    source: str = "operator-guidance",
-    on_event: EventCallback | None = None,
+    state: State, run_id: str, note: str, *,
+    source: str = "operator-guidance", on_event: EventCallback | None = None,
 ) -> dict[str, Any]:
     """Append timestamped operator guidance durably to an active or paused Autopilot run."""
     cleaned = note.strip() if isinstance(note, str) else ""
@@ -1696,7 +1700,7 @@ def append_note(
         raise ValueError("Operator note must be non-empty")
     if len(cleaned) > 16_384:
         raise ValueError("Operator note exceeds 16384 characters")
-    directory, _ = _store.load_run_state(state, run_id)
+    directory = _store.run_dir(state, run_id)
     with _store.state_lock(directory):
         _, run = _store.load_run_state(state, run_id)
         if run["status"] in TERMINAL_STATUSES:

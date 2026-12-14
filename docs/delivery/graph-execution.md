@@ -4,6 +4,16 @@ English · [简体中文](../zh-CN/delivery/graph-execution.md) · [Current plan
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Concurrent recovery
+
+A short-lived submitter now publishes the Linux worker identity and operation key before handing off a command. Threaded Jobs publish their key before starting. When an owner-backed attempt was never sent or the operator confirms it absent, the attempt fails with its original reservation intact.
+
+The SQLite writer checks STOP before accepting a decision. Competing notes, STOP and settlement reload stale run state for up to three attempts. During live settlement, leaf and checkpoint events commit with their state. Backup verification resolves private staging paths so a symlinked temporary directory works with file-backed blobs.
+
+The original failures reproduced locally. A competing note also exposed duplicate checkpoint events during retry. A workspace interruption test still targeted the old event writer. Its three cases now inspect both the leaf and event across interruptions before insertion, after insertion and after commit. All three passed.
+
+Across 15 Linux source suites, 1,085 tests passed and two were skipped. Independent review identified a brief incorrect running status for queued GPU Jobs. A fresh observer now uses the GPU marker in the operation receipt to preserve the pending state. The final eight suites passed 686 tests, including architecture and governance checks. A Windows junction and the Temporal CLI were unavailable. Preset synchronization, both code maps, Ruff, Pyright and local hygiene scans passed. GPU checks used simulated inventory.
+
 ## Shared graph coordination
 
 Standalone execution and Autopilot now use the same graph plan for dependency checks, concurrency limits, completion and selective recovery. Autopilot applies the same failure and checkpoint order after a live dispatch or a recovered attempt. A retry retains verified completed siblings. An unresolved external operation still requires reconciliation.

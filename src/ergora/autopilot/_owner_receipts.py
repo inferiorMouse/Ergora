@@ -11,7 +11,7 @@ from typing import Any
 
 from ergora.autopilot import _records
 from ergora.autopilot._rounds import resolve_round_history
-from ergora.autopilot._types import AutopilotConflictError, StartOptions
+from ergora.autopilot._types import StartOptions
 from ergora.autopilot.profiles import FINAL_ACCEPT_GATE
 from ergora.definitions.workflows import has_owner_manifest_marker
 from ergora.graph.kernel import RoundPlan
@@ -231,7 +231,7 @@ def extend(directory: Path, snapshot: dict, epoch: int | None) -> list[dict]:
     if epoch is not None:
         before = _records.projection(_records.database(directory), directory.name)
         if before["fencing_epoch"] != epoch:
-            raise AutopilotConflictError("Stale Autopilot fencing epoch")
+            raise _records.StaleEpochError()
         receipts = history(before)
         if receipts[-1]["change"] == "acceptance":
             raise ValueError("Autopilot owner writes cannot follow committed final acceptance")

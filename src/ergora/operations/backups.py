@@ -288,8 +288,8 @@ def _chmod_tree_writable_for_cleanup(root: Path) -> None:
 @contextmanager
 def _temp_staging_dir(*, prefix: str, parent: Path):
     """Temporary staging directory that safely clears read-only bits before cleanup (e.g. Windows sealed files)."""
-    raw = tempfile.mkdtemp(prefix=prefix, dir=parent)
-    stage = Path(raw)
+    raw = tempfile.mkdtemp(prefix=prefix, dir=parent.resolve())
+    stage = Path(raw).resolve()
     try:
         yield stage
     finally:
@@ -730,7 +730,7 @@ def verify(backup: Path) -> dict:
     if directories != manifest["directories"]:
         raise ValueError("State backup directory inventory changed")
     # Run SQLite and asset inspection against a private staged copy rather than reopening mutable paths.
-    with _temp_staging_dir(prefix=".ergora-verify-", parent=Path(tempfile.gettempdir())) as temporary:
+    with _temp_staging_dir(prefix=".ergora-verify-", parent=Path(tempfile.gettempdir()).resolve()) as temporary:
         bundle = temporary / "bundle"
         _stage_backup_from_manifest(backup, encoded, manifest, bundle, copy_fn=_stream_regular_verified)
         staged = _verify_staged_bundle(bundle, encoded, manifest, original_home)

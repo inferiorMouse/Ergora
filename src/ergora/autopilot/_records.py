@@ -2,15 +2,52 @@
 
 import json
 import sqlite3
-from contextlib import contextmanager
+from collections.abc import Callable
+from contextlib import contextmanager, suppress
+from functools import wraps
 from pathlib import Path
 from threading import local
+from typing import ParamSpec, TypeVar
 
-from ergora.autopilot._types import RUN_ID_RE, AutopilotNotFoundError
+from ergora.autopilot._types import RUN_ID_RE, AutopilotConflictError, AutopilotNotFoundError
 from ergora.storage.assets import parse_json
 from ergora.storage.state import State, file_lock
 
 _workspace_guards = local()
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+class StaleEpochError(AutopilotConflictError):
+    def __init__(self):
+        super().__init__("Stale Autopilot fencing epoch")
+
+
+def retry_stale_epoch(operation: Callable[_P, _T]) -> Callable[_P, _T]:
+    """Retry only a fenced write that reloads its inputs and has no external effects."""
+    @wraps(operation)
+    def retry(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+        for _ in range(2):
+            with suppress(StaleEpochError):
+                return operation(*args, **kwargs)
+        return operation(*args, **kwargs)
+
+    return retry
+
+
+def check_stop(db: sqlite3.Connection, run: dict, changes: tuple) -> None:
+    """Check the previous decision history while holding the same writer as the update."""
+    stopped = db.execute(
+        "SELECT json_array_length(document, '$.decision_history') FROM autopilot_runs WHERE run_id=? "
+        "AND EXISTS (SELECT 1 FROM autopilot_events WHERE run_id=? AND event='stop_requested')",
+        (run["run_id"], run["run_id"]),
+    ).fetchone()
+    if stopped is None:
+        return
+    if len(run.get("decision_history", ())) > (stopped[0] or 0):
+        raise AutopilotConflictError("Pending decision blocked by STOP")
+    if run["status"] == "completed" or any(kind == "leaf_dispatched" for kind, _ in changes):
+        raise AutopilotConflictError("Autopilot dispatch or completion blocked by STOP")
 
 
 def database(directory: Path, *, write: bool = False) -> State:

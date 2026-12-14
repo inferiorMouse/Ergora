@@ -264,7 +264,9 @@ def save_run_state(directory: Path, run: dict[str, Any], *, opening: tuple[dict,
     params = (run["status"], json.dumps(owner_epoch()), encoded.decode(), body["updated_at"], run["run_id"], run["project"])
     frozen = tuple(canonical_json_bytes(item).decode() for item in opening) if opening else ()
     events = []
+    changes = tuple(changes)
     with state.transaction() as db:
+        _records.check_stop(db, run, changes)
         if opening:
             inserted = db.execute(
                 "INSERT INTO autopilot_runs(status,owner_epoch,document,updated_at,run_id,project,admission_bindings,timeout_policy) "
@@ -278,12 +280,8 @@ def save_run_state(directory: Path, run: dict[str, Any], *, opening: tuple[dict,
             "UPDATE autopilot_runs SET status=?, owner_epoch=?, document=?, updated_at=?, fencing_epoch=fencing_epoch+1 "
             "WHERE run_id=? AND project=? AND fencing_epoch=?", (*params, epoch),
         ).rowcount:
-            raise AutopilotConflictError("Stale Autopilot fencing epoch")
+            raise _records.StaleEpochError()
         events.extend(_events.insert(db, directory.name, kind, details) for kind, details in changes)
-        if (run["status"] == "completed" or any(e["event"] == "leaf_dispatched" for e in events)) and db.execute(
-            "SELECT 1 FROM autopilot_events WHERE run_id=? AND event='stop_requested' LIMIT 1", (directory.name,)
-        ).fetchone():
-            raise AutopilotConflictError("Autopilot dispatch or completion blocked by STOP")
     run["fencing_epoch"] = body["fencing_epoch"] = (epoch or 0) + 1
     _events.notify(on_event, *events)
     return body
@@ -305,13 +303,13 @@ def delete_run(state: State, run_id: str, fencing_epoch: int) -> None:
     """Remove a settled run and its dependent rows only at the observed epoch."""
     directory, run = load_run_projection(state, run_id)
     if type(fencing_epoch) is not int or run["fencing_epoch"] != fencing_epoch:
-        raise AutopilotConflictError("Stale Autopilot fencing epoch")
+        raise _records.StaleEpochError()
     if run["status"] not in TERMINAL_STATUSES or active_in_flight_list(run):
         raise AutopilotConflictError("Cannot delete an active Autopilot run")
     with advance_lock(directory):
         with state.transaction() as db:
             if not db.execute("DELETE FROM autopilot_runs WHERE run_id=? AND fencing_epoch=?", (run_id, fencing_epoch)).rowcount:
-                raise AutopilotConflictError("Stale Autopilot fencing epoch")
+                raise _records.StaleEpochError()
         if directory.exists():
             with TemporaryDirectory(dir=directory.parent) as cleanup:
                 directory.rename(Path(cleanup) / "retired")

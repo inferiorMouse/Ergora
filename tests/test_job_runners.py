@@ -65,6 +65,52 @@ def test_local_exit_and_complete_output(tmp_path, exit_code):
     assert reader.cancel(handle) == observation
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Worker identity uses Linux process start ticks")
+def test_detached_owner_survives_immediate_submitter_exit(tmp_path):
+    script = r"""
+import json, os, subprocess, sys
+from pathlib import Path
+from ergora.runtime.jobs import JobSpec
+from ergora.runtime.jobs.local import LocalJobRunner
+
+directory = Path(sys.argv[1])
+runner = LocalJobRunner(directory)
+popen = subprocess.Popen
+
+def spawn(*args, **kwargs):
+    worker = popen(*args, **kwargs)
+    write = worker.stdin.write
+
+    def check_before_send(request):
+        root = Path(json.loads(request)["directory"])
+        assert runner.lookup("key") is not None
+        assert json.loads((root / "owner.json").read_bytes())["pid"] == worker.pid
+        return write(request)
+
+    worker.stdin.write = check_before_send
+    print(os.getpid(), worker.pid, flush=True)
+    return worker
+
+subprocess.Popen = spawn
+command = "import time, pathlib\nwhile not pathlib.Path('release').exists(): time.sleep(.01)"
+runner.submit(JobSpec("run", "task", (sys.executable, "-c", command), 10,
+                      working_directory=str(directory), operation_key="key"))
+os._exit(0)
+"""
+    runner = get_job_runner("local", directory=tmp_path)
+    try:
+        child = subprocess.run([sys.executable, "-c", script, str(tmp_path)], stdout=subprocess.PIPE, check=True, timeout=10)
+        submitter, worker = map(int, child.stdout.split())
+        handle = runner.lookup("key")
+        assert handle is not None
+        assert runner.observe(handle).state in ("running", "succeeded")
+        owner = json.loads(next(tmp_path.glob("ergora-*/owner.json")).read_bytes())
+        assert owner == processes.identity(worker) and worker != submitter
+    finally:
+        (tmp_path / "release").touch()
+    assert terminal(runner, handle).state == "succeeded"
+
+
 def test_local_preserves_published_result_when_supervisor_exits_abnormally(tmp_path, monkeypatch):
     run = subprocess.run
     owners = []
@@ -139,7 +185,7 @@ def test_runner_selection_rejects_unknown_and_unbound_options(tmp_path):
 
 @pytest.mark.skipif(sys.platform != "linux", reason="GPU leases require the Linux guard")
 @pytest.mark.parametrize("revoked", [False, True])
-def test_local_gpu_lease_rejects_another_command_and_releases_original_devices(tmp_path, revoked):
+def test_local_gpu_lease_rejects_another_command_and_releases_original_devices(tmp_path, revoked, monkeypatch):
     with fake_pool(tmp_path / "pool", count=2) as (pool, config, _):
         devices = tuple(reversed(config["device_uuids"]))
         code = "import os;print(os.environ['CUDA_VISIBLE_DEVICES'])"
@@ -172,7 +218,17 @@ def test_local_gpu_lease_rejects_another_command_and_releases_original_devices(t
         with pytest.raises(ValueError, match="authorized"):
             runner.submit(replace(spec, command=("other",)))
         assert pool.inspect()["requests"] == []
-        handle = runner.submit(spec)
+        start = threading.Thread.start
+
+        def check_before_start(thread):
+            if thread.name == "ergora-local-job":
+                reader = get_job_runner("local", directory=tmp_path / "jobs")
+                pending = reader.lookup("gpu-key")
+                assert pending is not None and reader.observe(pending).state == "pending"
+            start(thread)
+
+        monkeypatch.setattr(threading.Thread, "start", check_before_start)
+        handle = runner.submit(replace(spec, operation_key="gpu-key"))
         observation = terminal(runner, handle)
         files = dict(runner.fetch_artifacts(handle).files)
         if revoked:

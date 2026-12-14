@@ -1100,10 +1100,10 @@ def _reviewer_rejection_notes(
     return _clip_feedback_text(separator.join(entries), _MAX_TOTAL_REVIEWER_FEEDBACK_CHARS)
 
 
-def record_reconciliation(ctx: ExecContext, run: dict, path: str, reason: str, status: str | None = None) -> None:
+def record_reconciliation(ctx: ExecContext, run: dict, path: str, reason: str, status: str | None = None) -> dict:
     if status == "waiting_external":
         run.update(status=status, stop_reason=reason, reconciliation=None)
-        return
+        return _store.save_run_state(ctx.run_dir, run)
     node = run["node_states"][path]
     run["status"] = "needs_reconciliation"
     run["stop_reason"] = reason
@@ -1111,7 +1111,7 @@ def record_reconciliation(ctx: ExecContext, run: dict, path: str, reason: str, s
         "recorded_at": now(), "node": path, "agent_run_id": node.get("last_run_id"),
         "input_digest": node.get("last_input_digest"), "observed_status": status or node["status"], "reason": reason,
     }
-    _events.append_event(ctx.run_dir, "reconciliation_required", run["reconciliation"], on_event=ctx.on_event)
+    return _store.save_run_state(ctx.run_dir, run, changes=[("reconciliation_required", run["reconciliation"])], on_event=ctx.on_event)
 
 
 def _require_verified_trial(
@@ -1322,8 +1322,7 @@ def finish_round_or_loop(
         try:
             intent_id = _settle_trial(ctx, run, report, preverified_captures, slots)
         except (OSError, ValueError) as error:
-            record_reconciliation(ctx, run, slots.writer, str(error))
-            return _store.save_run_state(ctx.run_dir, run)
+            return record_reconciliation(ctx, run, slots.writer, str(error))
     metric_loop = "feedback_node" in run["config"].get("loop", {})
     review_only_no_producer = not metric_loop and bool(rejected) and not _has_revision_producer(run, leaves)
     if decision == "continue" and not report.get("retained_rejections") and not review_only_no_producer:
@@ -1634,7 +1633,7 @@ def pause_at_leaf(
     *,
     kind: str,
     phase: str,
-) -> None:
+) -> list[tuple[str, dict]]:
     nstate = run["node_states"][leaf["path"]]
     run["status"] = "awaiting_decision"
     summary, options, extra_fields = _pause_summary_and_options(ctx, run, leaf, kind, phase)
@@ -1666,9 +1665,9 @@ def pause_at_leaf(
         "expires_at_epoch": expires_epoch,
         "options": options,
     }
+    changes = []
     if kind == _provenance.QUOTA_DECISION_KIND:
-        _events.append_event(
-            ctx.run_dir,
+        changes.append((
             _provenance.QUOTA_PAUSE_EVENT,
             {
                 "node": leaf["path"],
@@ -1681,10 +1680,8 @@ def pause_at_leaf(
                 "diagnostic_excerpt": extra_fields.get("diagnostic_excerpt"),
                 "options": options,
             },
-            on_event=ctx.on_event,
-        )
-    _events.append_event(
-        ctx.run_dir,
+        ))
+    changes.append((
         "checkpoint_waiting",
         {
             "kind": kind,
@@ -1696,8 +1693,8 @@ def pause_at_leaf(
             "options": options,
             "summary": summary,
         },
-        on_event=ctx.on_event,
-    )
+    ))
+    return changes
 
 
 def checkpoint_still_gates_pending(pending: dict[str, Any], spec: dict[str, str]) -> bool:

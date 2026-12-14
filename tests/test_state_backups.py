@@ -6,6 +6,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from contextlib import closing
 from pathlib import Path
 
@@ -549,6 +550,24 @@ def test_recovery_scope_observes_each_original_dispatch_checkpoint(registration)
         observed = inspect()
         assert observed['status'] == status and observed['run_id'] is None
         assert {path: path.read_bytes() for path in folder.iterdir()} == before
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Directory symlinks require Windows privileges")
+def test_blob_backup_with_symlinked_temp_directory(tmp_path, monkeypatch):
+    from ergora.storage.blobs import put_blob
+
+    state = State(tmp_path / "home")
+    put_blob(state, b"x" * 65_536)
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(link))
+    archive = tmp_path / "archive"
+    created = backups.create(state.root, archive, offline=True)
+    assert created["status"] == "backed_up"
+    assert backups.verify(archive)["manifest_sha256"] == created["manifest_sha256"]
+    assert not list(real.iterdir())
 
 
 def test_live_wal_rows_and_blob_files_restore_as_one_snapshot(tmp_path):

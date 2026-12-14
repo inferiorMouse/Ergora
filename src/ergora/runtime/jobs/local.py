@@ -135,7 +135,7 @@ class LocalJobRunner:
     def lookup(self, operation_key: str) -> JobHandle | None:
         match = None
         for path in self.directory.glob("ergora-*/operation.json"):
-            if json.loads(path.read_bytes()) != {"operation_key": operation_key}:
+            if json.loads(path.read_bytes()) not in ({"operation_key": operation_key}, {"operation_key": operation_key, "gpu": True}):
                 continue
             handle = JobHandle(**json.loads((path.parent / "handle.json").read_bytes()))
             if match is not None or self._directory_for(handle) != path.parent:
@@ -185,8 +185,6 @@ class LocalJobRunner:
                 env["CUDA_VISIBLE_DEVICES"] = ",".join(lease.device_uuids)
                 lease = replace(lease, command=command, working_directory=cwd, environment=env)
         handle = JobHandle("local", spec.run_id, spec.job_id, uuid4().hex)
-        if sys.platform == "linux":
-            publish(root / "owner.json", processes.identity(os.getpid()))
         publish(root / "handle.json", asdict(handle))
 
         request = {"command": command, "env": env, "cwd": str(cwd), "directory": str(root), "deadline": deadline}
@@ -196,12 +194,17 @@ class LocalJobRunner:
                 [sys.executable, "-m", "ergora.runtime.jobs.local_worker"], stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
             )
-            threading.Thread(target=worker.wait, daemon=True).start()
-            if worker.stdin is None:
-                raise RuntimeError("Missing local worker input pipe")
-            with worker.stdin:
-                worker.stdin.write(json.dumps(request).encode())
-            publish(root / "operation.json", {"operation_key": spec.operation_key})
+            try:
+                if worker.stdin is None:
+                    raise RuntimeError("Missing local worker input pipe")
+                with worker.stdin:
+                    if sys.platform == "linux":
+                        publish(root / "owner.json", processes.identity(worker.pid))
+                    publish(root / "operation.json", {"operation_key": spec.operation_key})
+                    worker.stdin.write(json.dumps(request).encode())
+            finally:
+                # Keep the PID reserved until its identity is captured, even on publication failure.
+                threading.Thread(target=worker.wait, daemon=True).start()
             return handle
 
         def execute():
@@ -226,9 +229,11 @@ class LocalJobRunner:
                 )
 
         thread = threading.Thread(target=execute, name="ergora-local-job", daemon=False)
-        thread.start()
+        if sys.platform == "linux":
+            publish(root / "owner.json", processes.identity(os.getpid()))
         if spec.operation_key is not None:
-            publish(root / "operation.json", {"operation_key": spec.operation_key})
+            publish(root / "operation.json", {"operation_key": spec.operation_key, "gpu": True})
+        thread.start()
         return handle
 
     def _directory_for(self, handle: JobHandle) -> Path:
@@ -244,8 +249,12 @@ class LocalJobRunner:
             state: JobState = "pending"
             output = root / "output"
             request = root / "gpu-request.json"
+            operation = root / "operation.json"
             if request.exists():
                 output = Path(json.loads(request.read_bytes())["output"])
+            elif sys.platform == "linux" and operation.exists() and not json.loads(operation.read_bytes()).get("gpu"):
+                # The detached worker owns the job before its output directory exists.
+                state = "running"
             if output.is_dir():
                 state = "running"
             if (root / "cancel").exists():

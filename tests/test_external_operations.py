@@ -9,7 +9,7 @@ import time
 from dataclasses import asdict
 
 import pytest
-from fixtures.autopilot_support import seed_run
+from fixtures.autopilot_support import document, seed_run
 from fixtures.workflow_support import definition, imported, leaf
 
 from ergora.autopilot import engine, external_ops
@@ -230,7 +230,10 @@ def test_detached_job_releases_dispatch_and_advances_graph(base):
     assert (repo / "sent").read_text() == "once"
 
 
-def test_unknown_stops_dispatch_until_operator_confirms_absence(base, monkeypatch, capsys):
+@pytest.mark.parametrize("owner", [False, pytest.param(True, marks=pytest.mark.skipif(
+    sys.platform != "linux", reason="Owner receipts use the original Linux clock domain",
+))])
+def test_unknown_stops_dispatch_until_operator_confirms_absence(base, monkeypatch, capsys, owner):
     state = base[0]
     repo, config = _workflow(base, agents=False)
     # The admitted request plus provider identity crosses the former 64 KiB recovery limit.
@@ -241,7 +244,8 @@ def test_unknown_stops_dispatch_until_operator_confirms_absence(base, monkeypatc
             raise TimeoutError("Lost provider response")
 
         patch.setattr(LocalJobRunner, "submit", lost)
-        run = engine.start_run(state, raw_config=config, options=engine.StartOptions(allowed_tools=("job.local",)))
+        options = engine.StartOptions(allowed_tools=("job.local",), owner_receipts=owner)
+        run = engine.start_run(state, raw_config=config, options=options)
     rid = run["run_id"]
     run = engine.advance_run(state, rid)
     assert run["status"] == "needs_reconciliation" and "ergora resolve" in run["stop_reason"]
@@ -252,6 +256,14 @@ def test_unknown_stops_dispatch_until_operator_confirms_absence(base, monkeypatc
     assert json.loads(capsys.readouterr().out)["state"] == "confirmed_absent"
     (repo / "finish").touch()
     run = engine.advance_run(state, rid)
+    if owner:
+        assert run["status"] == "failed" and not run["in_flight"]
+        assert run["node_states"]["root/measure"]["status"] == "failed"
+        history = document(state.root / "autopilot" / "runs" / rid)["owner_history"]
+        reservations = [step for step in history if step["change"] == "reservation"]
+        assert [step["original"]["attempts"][0]["agent_run_id"] for step in reservations] == [original]
+        assert engine.inspect_run(state, rid)["status"] == "failed" and not (repo / "sent").exists()
+        return
     assert run["status"] == "waiting_external" and run["in_flight"]["agent_run_id"] != original
     assert _advance_until_settled(state, run)["status"] == "awaiting_acceptance"
 

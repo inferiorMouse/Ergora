@@ -9354,3 +9354,93 @@ def test_interrupted_auto_acceptance_can_publish_the_terminal_event_on_resume(tm
     completed = engine.advance_run(state, summary["run_id"], leaf_runner=review)
     assert completed["status"] == "completed" and calls == launches
     assert [e["event"] for e in engine.read_run_events(state, summary["run_id"])["events"]].count("run_completed") == 1
+
+
+def test_stop_between_decision_read_and_commit_blocks_resume(tmp_path, monkeypatch):
+    state, _ = _make_project(tmp_path)
+    config = {"project": "demo-proj", "workflow": install_reader(state, tmp_path, "author"), "goal": "Review",
+              "checkpoints": {"author": {"mode": "human", "when": "before"}}}
+    paused = engine.start_run(state, raw_config=config)
+    rid = paused["run_id"]
+    save = _store.save_run_state
+
+    def stop_before_save(directory, run, **kwargs):
+        assert run["status"] == "running"
+        _store.write_stop_flag(directory, rid, "stop before approval")
+        return save(directory, run, **kwargs)
+
+    monkeypatch.setattr(_store, "save_run_state", stop_before_save)
+    with pytest.raises(engine.AutopilotConflictError, match="STOP"):
+        engine.decide_run(state, rid, "approve", options=engine.DecisionOptions(auto_advance=False))
+    assert engine.inspect_run(state, rid) == paused
+
+
+def test_stop_reloads_after_note_without_repeating_request(tmp_path, monkeypatch):
+    state, _ = _make_project(tmp_path)
+    run = engine.start_run(state, raw_config={"project": "demo-proj", "workflow": "evidence-report", "goal": "Review"},
+                           options=engine.StartOptions(auto_advance=False))
+    rid = run["run_id"]
+    write = _store.write_stop_flag
+
+    def write_then_note(*args):
+        request = write(*args)
+        engine.append_note(State(state.root), rid, "During STOP")
+        return request
+
+    monkeypatch.setattr(_store, "write_stop_flag", write_then_note)
+    stopped = engine.stop_run(state, rid, reason="Operator cancelled")
+    assert stopped["status"] == "stopped" and stopped["stop_request"]["reason"] == "Operator cancelled"
+    assert [item["note"] for item in stopped["feedback_notes"]] == ["During STOP"]
+    events = engine.read_run_events(state, rid)["events"]
+    assert [e["event"] for e in events][-3:] == ["stop_requested", "operator_note_added", "run_stopped"]
+
+
+@pytest.mark.parametrize(("outcome", "status"), [("succeeded", "completed"), ("failed", "failed")])
+def test_notes_racing_leaf_and_window_commits(tmp_path, monkeypatch, outcome, status):
+    state, _ = _make_project(tmp_path)
+    config = {"project": "demo-proj", "workflow": install_reader(state, tmp_path, "author"), "goal": "Review",
+              "checkpoints": {"author": {"mode": "human", "when": "after"}}}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    rid = run["run_id"]
+    directory = _store.run_dir(state, rid)
+    event = "leaf_" + status
+    save = _store.save_run_state
+    races = []
+    callbacks = []
+    launches = []
+
+    def race(folder, snapshot, **kwargs):
+        node = snapshot["node_states"]["root/author"]
+        if node["status"] == status and not races:
+            races.append("settling")
+            engine.append_note(State(state.root), rid, "settling")
+        elif races == ["settling"] and snapshot["feedback_notes"]:
+            races.append("competing")
+            writer = """import sys
+from pathlib import Path
+from ergora.autopilot import engine
+from ergora.storage.state import State
+engine.append_note(State(Path(sys.argv[1])), sys.argv[2], "competing")
+"""
+            subprocess.run([sys.executable, "-c", writer, str(state.root), rid], check=True, timeout=20)
+        elif races == ["settling", "competing"] and callbacks:
+            races.append("finishing")
+            engine.append_note(State(state.root), rid, "finishing")
+        return save(folder, snapshot, **kwargs)
+
+    def observe(entry):
+        if entry["event"] == event:
+            callbacks.append(persistence.document(directory)["node_states"]["root/author"]["status"])
+
+    def execute(ticket):
+        launches.append(ticket["leaf"]["path"])
+        return {"status": outcome, "result": {"summary": "Reviewed", "verdict": "approve"}}
+
+    monkeypatch.setattr(_store, "save_run_state", race)
+    result = engine.advance_run(state, rid, leaf_runner=execute, on_event=observe)
+    assert result["status"] == ("failed" if outcome == "failed" else "awaiting_decision")
+    assert callbacks == [status] and launches == ["root/author"]
+    assert [item["note"] for item in result["feedback_notes"]] == ["competing", "settling", "finishing"]
+    events = [e["event"] for e in persistence.events(directory)]
+    assert events.count(event) == 1 and events.count("operator_note_added") == 3
+    assert events.count("checkpoint_waiting") == int(outcome == "succeeded")
