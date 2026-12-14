@@ -1683,6 +1683,15 @@ def test_start_codex_config_routes_restricted_calls(codex_profile, tmp_path, mon
     assert "private-provider" not in str(command) and "sandbox_mode" not in str(command)
 
 
+def test_missing_explicit_provider_rejected_before_dispatch(codex_profile, tmp_path):
+    path = tmp_path / "provider.toml"
+    path.write_text('model_provider = "custom"')
+    with pytest.raises(ValueError, match="model_providers"):
+        engine.start_run(codex_profile, raw_config=profiles.load_profile(codex_profile, "trace")["config"],
+                         options=engine.StartOptions(codex_config=str(path), leaf_runner=lambda *_: pytest.fail("dispatched")))
+    assert not (codex_profile.root / "autopilot" / "runs").exists()
+
+
 def test_start_codex_config_validates_path_and_conflicting_aliases(codex_profile, tmp_path):
     config = profiles.load_profile(codex_profile, "trace")["config"]
     path = str(tmp_path / "private-missing.toml")
@@ -3165,7 +3174,9 @@ def test_task_mcp_mode_config_cli_dispatch_and_fail_closed_guard(
     ]) == 0
     started_cli = json.loads(capsys.readouterr().out)
     assert started_cli["config"]["mode"] == "task-mcp"
-    assert started_cli["admission"]["execution_capabilities"]["task_mcp_filesystem"]["effective"] == "landlock-v3"
+    capabilities = started_cli["admission"]["execution_capabilities"]
+    assert any(row["effective"] == "landlock-abi-v3" for row in capabilities.values())
+    assert "Execution:" in "\n".join(autopilot_cli.format_admission_lines(started_cli["admission"]))
     assert started_cli["config"]["budget"]["max_concurrency"] == 3
     assert started_cli["config"]["budget"]["inactivity_timeout_seconds"] == 120
     assert started_cli["project_revision"] == state.project("ap-proj")["revision"]
@@ -7088,6 +7099,8 @@ def test_mechanical_preset_accepts_effort_only_override(tmp_path, workflow, path
         return
     run = engine.start_run(state, raw_config=cfg, options=opts)
     route = next(item for item in run["admission"]["routes"] if item["path"] == path)
+    if workflow == "template-forge":
+        assert route["tool"] == "codex"
     assert route["model"] == ("gpt-6.3-astra" if workflow == "template-forge" else f"gemini-4-neon-{effort}")
     assert route["requested_effort"] == route["effective_effort"] == effort
     if workflow == "training-optimization" and effort == "medium":
@@ -9106,7 +9119,7 @@ def test_review_finding_clusters_have_fixed_anchors_and_keep_originals(path):
 
 @pytest.mark.parametrize("abi", [0, 1, 3, 4])
 def test_execution_capability_matrix_distinguishes_operations(abi, monkeypatch):
-    from ergora.operations import tools
+    from ergora.execution import capabilities as tools
 
     probe = landlock.LandlockProbe(bool(abi), abi, "linux", "fixture", landlock.FS_TRUNCATE if abi >= 3 else 0, "")
     monkeypatch.setattr(landlock, "probe_landlock", lambda: probe)
@@ -9121,13 +9134,13 @@ def test_execution_capability_matrix_distinguishes_operations(abi, monkeypatch):
 
 def test_denied_blackbox_profile_blocks_before_dispatch(tmp_path, monkeypatch):
     from ergora.agents import job_tool
-    from ergora.operations import tools
-    from ergora.runtime.jobs import local_worker
+    from ergora.execution import capabilities as tools
+    from ergora.runtime import isolation
 
     state, _ = _make_project(tmp_path)
     monkeypatch.setattr(landlock, "probe_landlock", lambda: landlock.LandlockProbe(True, 1, "linux", "", 0, ""))
-    monkeypatch.setattr(local_worker.shutil, "which", lambda _: "bwrap")
-    monkeypatch.setattr(local_worker, "_profile_runs", lambda *_: False)
+    monkeypatch.setattr(isolation.shutil, "which", lambda _: "bwrap")
+    monkeypatch.setattr(isolation, "_profile_runs", lambda *_: False)
     monkeypatch.setattr(job_tool, "_runner", lambda *_: pytest.fail("unsupported experiment dispatched"))
     matrix = tools.execution_capability_matrix(deadline=time.monotonic() + 3)
     assert matrix["local_blackbox"]["effective"] == "unavailable"
@@ -9140,6 +9153,11 @@ def test_denied_blackbox_profile_blocks_before_dispatch(tmp_path, monkeypatch):
     controls = {"effective_isolation": "bwrap", "confinement_enforced": True, "network_isolated": True,
                 "device_control": "host", "verifier_sha256": "a" * 64}
     assert job_tool._execution_controls(intent, None, json.dumps(controls).encode()) == controls
+    for abi, mask in [(2, landlock.FS_TRUNCATE), (3, 0), (None, None)]:
+        weak = {**controls, "effective_isolation": "landlock", "abi_version": abi,
+                "handled_access_fs": mask, "network_isolated": False}
+        with pytest.raises(ValueError, match="truncation"):
+            job_tool._execution_controls(intent, None, json.dumps(weak).encode())
     with pytest.raises(ValueError, match="network"):
         job_tool._execution_controls(intent, None, json.dumps({**controls, "network_isolated": False}).encode())
 

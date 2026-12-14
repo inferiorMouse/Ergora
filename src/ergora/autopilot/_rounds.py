@@ -87,6 +87,13 @@ def experiment_ledger(run: dict, number: int, contract: dict) -> dict:
             "candidate_disposition": trial["candidate_disposition"],
             "advisory_observations": trial["advisory_observations"],
         }
+    window = (run.get("admission") or {}).get("ledger_window")
+    if window and len(ledger["trajectory"]) > window:
+        for key in ("trajectory", "falsified_constraints"):
+            archived = ledger[key][:-window]
+            if archived:
+                ledger["archived_" + key] = {"count": len(archived), "sha256": canonical_sha256(archived)}
+                ledger[key] = ledger[key][-window:]
     return ledger
 
 

@@ -158,6 +158,42 @@ class ObserverBudget:
         return reply["response"]
 
 
+def _restore_native_count(item: dict, failed: bool) -> int:
+    usage = item.get("usage") or {}
+    usage.pop("tool_output_bytes", None)
+    usage.pop("repeated_read_bytes", None)
+    normalized = usage.get("normalized_tokens") or {}
+    count = normalized.pop("normalized_total", None)
+    native = usage.get("total_tokens")
+    if failed and "tokens" in usage and "source_sha256" in usage:
+        item["usage"] = None
+    if type(native) is not int or type(count) is not int:
+        return 0
+    if failed and item.get("tokens") == count:
+        item["tokens"] = native
+    return count - native
+
+
+def _matches_telemetry(telemetry: dict, digest: str) -> bool:
+    """Reproduce older projection digests only from reverified attempt evidence."""
+    encoded = canonical_json_bytes(telemetry)
+    if hashlib.sha256(encoded).hexdigest() == digest:
+        return True
+    prior = json.loads(encoded)
+    prior.setdefault("failed_attempts", {})
+    adjustment = sum(_restore_native_count(item, group == "failed_attempts")
+                     for group in ("attempts", "failed_attempts") for item in prior.get(group, {}).values())
+    key = "agent_tokens" if "agent_tokens" in prior else "tokens"
+    if type(prior.get(key)) is int:
+        prior[key] -= adjustment
+    if hashlib.sha256(canonical_json_bytes(prior)).hexdigest() == digest:
+        return True
+    prior.pop("failed_attempts")
+    for item in prior.get("attempts", {}).values():
+        (item.get("usage") or {}).pop("normalized_tokens", None)
+    return hashlib.sha256(canonical_json_bytes(prior)).hexdigest() == digest
+
+
 def _observer_rows(owner: Path) -> list[dict]:
     # A durable append intent owns the tail, which can still be partially written.
     pending = owner / "pending.json"
@@ -552,7 +588,7 @@ class _ProposalReplay:
         if workflows.inspect_manifest(Path(candidate["path"]))["digest"] != candidate["digest"]:
             raise ValueError("Replayed candidate manifest changed before publication")
         telemetry = read(self.state, document["project"], document["run"], document["snapshot"])
-        if hashlib.sha256(canonical_json_bytes(telemetry)).hexdigest() != document["telemetry"]:
+        if not _matches_telemetry(telemetry, document["telemetry"]):
             raise ValueError("Source telemetry changed during replay")
         evaluation.workflow_suite(self.suite, document["suite"])
         self.budget.remaining()
@@ -610,7 +646,7 @@ def _verification_inputs(state, suite, row, document, read):
         raise ValueError("Registered workflow suite or benchmark bytes changed")
     _, spec = evaluation.workflow_suite(suite, submitted_suite)
     telemetry, _ = retrospectives.observer_source(state, project, run, snapshot, spec, read)
-    if hashlib.sha256(canonical_json_bytes(telemetry)).hexdigest() != document["telemetry"]:
+    if not _matches_telemetry(telemetry, document["telemetry"]):
         raise ValueError("Original run telemetry changed after observation")
     return spec, telemetry
 

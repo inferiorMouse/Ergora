@@ -116,7 +116,7 @@ def _sdk_metrics(usages: list[dict], model: str | None = None) -> ProviderMetric
 
     return ProviderMetrics(model, TokenUsage(summed("inputTokens"), summed("cacheReadTokens"),
                                              summed("outputTokens"), False), summed("totalTokens"),
-                           tuple(usage.get("cacheWriteTokens") for usage in usages))
+                           cache_write_tokens=summed("cacheWriteTokens"))
 
 
 def _attempt_usage(data: dict) -> dict:

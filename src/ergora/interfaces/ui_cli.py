@@ -12,6 +12,7 @@ from typing import Any
 import ergora.agents.runs as agent_runs
 import ergora.configuration.projects as projects
 from ergora import __version__
+from ergora.execution.capabilities import execution_capability_matrix
 from ergora.interfaces.animation_importer import (
     DEFAULT_CODEX_PET_BASE_URL,
     DEFAULT_CODEX_PET_LICENSE,
@@ -40,7 +41,6 @@ from ergora.interfaces.keybindings import (
     save_keybindings,
 )
 from ergora.interfaces.tui import MODE_ORDER, TuiLaunchConfig, run_tui
-from ergora.operations.tools import execution_capability_matrix
 from ergora.storage.state import State
 
 _OPTIONAL_EXTRAS: tuple[tuple[str, str], ...] = (

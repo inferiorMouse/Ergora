@@ -435,7 +435,7 @@ def test_graph_gpu_probe_queue_stop_release_and_cold_reconciliation(tmp_path):
                      "ordered_device_uuids": config["device_uuids"]}
         parent = uuid4().hex
         run_id = uuid4().hex
-        directory = _store.run_dir(state, run_id, create=True)
+        directory = _store.run_dir(cast(Any, state), run_id, create=True)
         probe = {"command": [sys.executable], "timeout_seconds": 30, "gpu_count": 1,
                  "authority": "exploratory", "isolation": "isolated_env", "trusted_host_command": True,
                  "gpu_pool_selection": selection,
@@ -488,7 +488,7 @@ def test_graph_gpu_probe_queue_stop_release_and_cold_reconciliation(tmp_path):
             submit(uuid4().hex, "", stop_run)
         # Subsequent probes belong to a new live run. The original remains fenced.
         run_id, parent = uuid4().hex, uuid4().hex
-        directory = _store.run_dir(state, run_id, create=True)
+        directory = _store.run_dir(cast(Any, state), run_id, create=True)
         _store.save_run_state(directory, {**run, "run_id": run_id, "in_flight_leaves": [{**entry, "agent_run_id": parent}]})
         unsent_op = uuid4().hex
         unsent_folder = state.root / "graph-jobs" / unsent_op
@@ -586,15 +586,16 @@ def test_kubernetes_declared_output_needs_uid_scoped_export(tmp_path):
 def test_blackbox_isolation_probes_only_authorized_profiles(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
+    from ergora.runtime import isolation
     from ergora.runtime.jobs import local_worker
 
     spec = JobSpec("run", "job", (sys.executable, "-c", "pass"), 10, kind="blackbox_node/v1",
                    executable_sha256=hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest())
-    monkeypatch.setattr(local_worker.landlock, "probe_landlock", lambda: SimpleNamespace(supported=True, handled_access_fs=0x1fff))
+    monkeypatch.setattr(isolation.landlock, "probe_landlock", lambda: SimpleNamespace(supported=True, handled_access_fs=0x1fff))
     calls = []
-    monkeypatch.setattr(local_worker, "_profile_runs", lambda prefix, *args: calls.append(prefix) or False)
-    which = local_worker.shutil.which
-    monkeypatch.setattr(local_worker.shutil, "which", lambda cmd, *a, **kw: "/usr/bin/bwrap" if cmd == "bwrap" else which(cmd, *a, **kw))
+    monkeypatch.setattr(isolation, "_profile_runs", lambda prefix, *args: calls.append(prefix) or False)
+    which = isolation.shutil.which
+    monkeypatch.setattr(isolation.shutil, "which", lambda cmd, *a, **kw: "/usr/bin/bwrap" if cmd == "bwrap" else which(cmd, *a, **kw))
     with pytest.raises(ValueError, match="trusted host"):
         replace(spec, isolation="isolated_env")
     for mode in (None, "isolated_env", "auto_bwrap_or_fallback", "landlock"):
@@ -617,15 +618,16 @@ def test_blackbox_isolation_probes_only_authorized_profiles(tmp_path, monkeypatc
 def test_blackbox_pinned_executable_probes_memfd_exec_and_falls_back_to_landlock(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
+    from ergora.runtime import isolation
     from ergora.runtime.jobs import local_worker
 
     digest = hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()
     spec = JobSpec("run", "job", (sys.executable, "-I", "-c", "pass"), 10, kind="blackbox_node/v1",
                    executable_sha256=digest)
-    monkeypatch.setattr(local_worker.landlock, "probe_landlock",
+    monkeypatch.setattr(isolation.landlock, "probe_landlock",
                         lambda: SimpleNamespace(supported=True, abi_version=4, handled_access_fs=0x7FFF))
-    which = local_worker.shutil.which
-    monkeypatch.setattr(local_worker.shutil, "which",
+    which = isolation.shutil.which
+    monkeypatch.setattr(isolation.shutil, "which",
                         lambda cmd, *a, **kw: "/usr/bin/bwrap" if cmd == "bwrap" else which(cmd, *a, **kw))
     probes = []
 
@@ -633,7 +635,7 @@ def test_blackbox_pinned_executable_probes_memfd_exec_and_falls_back_to_landlock
         probes.append((prefix[0], probe_argv))
         return prefix[0] != "/usr/bin/bwrap"
 
-    monkeypatch.setattr(local_worker, "_profile_runs", fake_probe)
+    monkeypatch.setattr(isolation, "_profile_runs", fake_probe)
     folder = tmp_path / "fallback"
     folder.mkdir()
     command, _, _ = local_worker.blackbox_command(spec, folder, tmp_path, (), time.monotonic() + 10)
@@ -641,7 +643,7 @@ def test_blackbox_pinned_executable_probes_memfd_exec_and_falls_back_to_landlock
     assert controls["effective_isolation"] == "landlock" and controls["confinement_enforced"] is True
     assert len(probes) == 2 and probes[0][0] == "/usr/bin/bwrap" and probes[1][0] == sys.executable
     assert all(argv[3] == local_worker._PINNED_LINUX and argv[4] == digest for _, argv in probes)
-    assert command[2] == local_worker.landlock.__file__
+    assert command[2] == isolation.landlock.__file__
 
 
 @pytest.mark.parametrize("interrupted_file", ["output.json", "terminal.json"])
@@ -669,6 +671,7 @@ def test_kubernetes_export_admission_and_recovery_after_original_job_disappears(
                 "intent": job_tool.prepare("k8s", state, "sample", 1, req)}
     def run_api(argv, **kwargs):
         if "get" in argv and "job" in argv and server.job:
+            assert server.job is not None
             server.job["status"] = {"conditions": [{"type": "Complete", "status": "True"}]}
         return server.run(["stub-kubectl", *argv[1:]], **kwargs)
     monkeypatch.setattr(subprocess, "run", run_api)
@@ -745,6 +748,7 @@ def test_kubernetes_blackbox_rejects_unverified_pod(tmp_path, monkeypatch, path,
     def run_api(argv, **kwargs):
         response = server.run(["stub-kubectl", *argv[1:]], **kwargs)
         if "create" in argv:
+            assert server.job is not None
             server.job["status"] = {"conditions": [{"type": "Complete", "status": "True"}]}
             field = server.pod
             for key in path[:-1]:

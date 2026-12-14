@@ -126,6 +126,10 @@ def test_historical_usage_without_a_telemetry_record(tmp_path):
     observed = {"run": {"binding": {"tool": "codex"}}}
     assert observer_input._usage(state, observed, output.name) == (
         {"tokens": _CODEX[-1]["usage"], "source_sha256": hashlib.sha256(raw).hexdigest()}, 40)
+    bad = {**_CODEX[-1]["usage"], "cached_input_tokens": 40}
+    (output / "stdout.txt").write_bytes(_jsonl([{"type": "turn.completed", "usage": bad}]))
+    evidence, count = observer_input._usage(state, observed, output.name)
+    assert evidence is not None and count is None and evidence["tokens"] == bad and "normalization_error" in evidence
     native = {"available": True, "sdk_tokens": {"totalTokens": 22}}
     assert observer_input._usage(state, {"native_usage": native}, output.name) == (native, 22)
 
@@ -294,7 +298,7 @@ def test_normalized_counters_do_not_mutate_or_double_count_native_evidence(tmp_p
     receipt, metrics = backend.decode_telemetry(output, "failed", 1.0, source="codex")
     assert metrics.normalized_tokens() == {
         "uncached_input_tokens": 24, "cache_read_tokens": 7, "cache_write_tokens": None,
-        "visible_output_tokens": 4, "reasoning_tokens": 5, "output_tokens": 9, "total_tokens": 40,
+        "visible_output_tokens": 4, "reasoning_tokens": 5, "output_tokens": 9, "total_tokens": 40, "normalized_total": 40,
     }
     assert receipt.source_sha256 == hashlib.sha256(raw).hexdigest()
     assert asdict(receipt)["usage"] == asdict(TokenUsage(31, 7, 9, True))
@@ -310,26 +314,6 @@ def test_normalized_counters_do_not_mutate_or_double_count_native_evidence(tmp_p
                                                "cache_creation_input_tokens": 6, "output_tokens": 2}}])
     split = separate.provider_metrics(raw).normalized_tokens()
     assert (split["uncached_input_tokens"], split["cache_write_tokens"], split["total_tokens"]) == (3, 6, 32)
-
-
-def test_failed_attempt_retains_provider_breakdown_on_retry(tmp_path, monkeypatch):
-    leaf = {"path": "root/review", "role": "reviewer", "readonly_safe": True}
-    run = {"project": "demo", "node_states": {leaf["path"]: {"attempts": 2}}}
-    first = {"node": leaf["path"], "round": 1, "agent_run_id": "a1"}
-    last = {**first, "agent_run_id": "a2"}
-    events = [{"event": name, "details": details} for name, details in [
-        ("leaf_dispatched", first), ("leaf_failed", {**first, "status": "failed", "elapsed_seconds": 1.0}),
-        ("failed_leaves_retried", {"round": 1, "retried_leaves": [leaf["path"]]}),
-        ("leaf_dispatched", last), ("leaf_completed", last),
-    ]]
-    observed = {"run": {"status": "failed"}, "telemetry": {"available": True, "total_tokens": 40,
-                "normalized_tokens": {"uncached_input_tokens": 24}}}
-    monkeypatch.setattr(agent_sources, "find_run", lambda *_: observed["run"])
-    monkeypatch.setattr(runs, "inspect_run", lambda *_: observed)
-    monkeypatch.setattr(observer_input, "_failed_signal", lambda *_: {})
-    failed = {}
-    assert observer_input._retry_costs(None, tmp_path, run, [leaf], events, failed_attempts=failed) == ({"a1": 40}, True)
-    assert failed["a1"]["usage"]["normalized_tokens"]["uncached_input_tokens"] == 24
 
 
 def test_inconsistent_provider_total_does_not_become_a_billed_count():
@@ -367,3 +351,69 @@ def test_historical_ambiguous_model_replays_without_claiming_an_observation(tmp_
     assert observed and observed["available"] and observed["observed_model_id"] is None
     assert observed["normalized_tokens"]["uncached_input_tokens"] == 24
     assert agent_sources.encode(receipt) == original
+
+
+@pytest.mark.parametrize("cached", [7, 40])
+def test_original_unknown_model_and_invalid_usage_readback(tmp_path, cached):
+    output = tmp_path / "attempt"
+    output.mkdir()
+    protocol = tmp_path / "attempt.protocol"
+    protocol.mkdir()
+    event = {"type": "turn.completed", "model": 7, "model_id": "served",
+             "usage": {**_CODEX[-1]["usage"], "cached_input_tokens": cached}}
+    (output / "stdout.txt").write_bytes(_jsonl([event]))
+    binding = {"tool": "codex"}
+    receipt = asdict(backends.for_binding(binding).telemetry(output, "completed", 1.0, source="codex"))
+    receipt["observed_model_id"] = None
+    original = agent_sources.encode(receipt)
+    (protocol / "telemetry.json").write_bytes(original)
+    run = {"binding": binding, "telemetry": receipt, "telemetry_sha256": hashlib.sha256(original).hexdigest()}
+    observed = runs._observe_telemetry(run, tmp_path, output.name)
+    assert observed and observed["observed_model_id"] == "served"
+    assert observed["usage"]["cached_input_tokens"] == cached
+    assert observer_input._usage(None, {"telemetry": observed}, output.name)[1] == (40 if cached == 7 else None)
+    assert agent_sources.encode(receipt) == original
+
+
+def test_cache_exclusive_provider_normalizes_native_total():
+    raw = _jsonl([{"event": "init", "conversation_id": "one"},
+                  {"event": "result", "result": {"conversation_id": "one", "usage": {
+                      "input_tokens": 278, "cache_read_tokens": 30214, "output_tokens": 4, "total_tokens": 282}}}])
+    metrics = backends.for_binding({"tool": "antigravity-cli"}).provider_metrics(raw)
+    assert metrics.total_tokens == 282 and metrics.normalized_tokens()["normalized_total"] == 30496
+
+
+@pytest.mark.parametrize("key", ["tokens", "agent_tokens"])
+def test_historical_observer_digest_reprojects_verified_attempt_totals(key):
+    from ergora.identity import canonical_sha256
+    from ergora.improvement import rsi_policy
+
+    native = {"total_tokens": 282, "source_sha256": "a" * 64, "normalized_tokens": {"cache_read_tokens": 30214}}
+    old = {key: 564, "attempts": {"final": {"usage": native}},
+           "failed_attempts": {"first": {"tokens": 282, "usage": native}}}
+    current = {**native, "normalized_tokens": {"cache_read_tokens": 30214, "normalized_total": 30496}}
+    observed = {key: 60992, "attempts": {"final": {"usage": current}},
+                "failed_attempts": {"first": {"tokens": 30496, "usage": current}}}
+    assert rsi_policy._matches_telemetry(observed, canonical_sha256(old))
+    assert observed[key] == 60992 and "normalized_total" in current["normalized_tokens"]
+    current["source_sha256"] = "b" * 64
+    assert not rsi_policy._matches_telemetry(observed, canonical_sha256(old))
+
+
+def test_sealed_failed_turn_without_historical_counters_replays_native_usage(tmp_path):
+    output = tmp_path / "attempt"
+    output.mkdir()
+    protocol = tmp_path / "attempt.protocol"
+    protocol.mkdir()
+    raw = _jsonl([{"type": "turn.failed", "usage": _CODEX[-1]["usage"]}])
+    (output / "stdout.txt").write_bytes(raw)
+    binding = {"tool": "codex"}
+    receipt = asdict(backends.for_binding(binding).telemetry(output, "failed", 1.0, source="codex"))
+    receipt.update(usage=asdict(TokenUsage()), total_tokens=None)
+    sealed = agent_sources.encode(receipt)
+    (protocol / "telemetry.json").write_bytes(sealed)
+    run = {"binding": binding, "telemetry": receipt, "telemetry_sha256": hashlib.sha256(sealed).hexdigest()}
+    observed = runs._observe_telemetry(run, tmp_path, output.name)
+    assert observed and observed["available"] and observed["total_tokens"] is None
+    assert observed["normalized_tokens"]["normalized_total"] == 40
+    assert agent_sources.encode(receipt) == sealed

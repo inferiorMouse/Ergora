@@ -1702,9 +1702,10 @@ class ResourceView:
                     "next_offset": end if end < len(rows) else None}
 
         count = _max_fitting(len(rows) - offset, lambda n: _serialized_response_bytes(page(n)) <= self.max_response_bytes)
-        if (not count and offset < len(rows)) or _serialized_response_bytes(page(count)) > self.max_response_bytes:
+        result = page(count)
+        if (not count and offset < len(rows)) or _serialized_response_bytes(result) > self.max_response_bytes:
             raise ValueError("Outline metadata exceeds response limit")
-        return page(count)
+        return result
 
     def _symbol_range(self, path: str, symbol: str) -> tuple[int, int]:
         if not isinstance(symbol, str) or not 0 < len(symbol) <= _MAX_SYMBOL_LENGTH or not all(
@@ -2787,7 +2788,8 @@ class _GitAuditVerifier:
             self._store.close()
 
 
-def _verified_repo_operation(event: dict, verifier: _GitAuditVerifier | None, repo_files: dict) -> bool:
+def _verified_repo_operation(event: dict, verifier: _GitAuditVerifier | None, repo_files: dict,
+                             snapshots: dict[str, _SnapshotResource], repo: dict) -> bool:
     outline = event.get("tool") == "outline"
     read = event.get("read")
     if not outline and not (isinstance(read, dict) and read.get("kind") == "repo_file"):
@@ -2798,13 +2800,24 @@ def _verified_repo_operation(event: dict, verifier: _GitAuditVerifier | None, re
         if event["operation"]["uri"] not in repo_files:
             raise ValueError("Outline differs from its fixed scope")
     else:
-        _validated_read_range(repo_files, event)
+        delivered = _validated_read_range(repo_files, event)
+        if delivered is None:
+            raise ValueError("Missing repository read receipt")
+        uri, (start, end) = delivered
+        if uri not in snapshots:
+            item = repo_files[uri]
+            snapshots[uri] = _SnapshotResource(Path(repo["root"]), uri.removeprefix("repo/"),
+                                               item["size"], item["sha256"], sealed=True)
+        if (event["operation"].get("offset") != start or event["operation"].get("uri") != uri
+                or hashlib.sha256(snapshots[uri].read(start, end)).hexdigest() != event["read"].get("slice_sha256")):
+            raise ValueError("Repository slice differs from its fixed scope")
     return True
 
 
 def _scoped_reads(scope: dict, events: list[dict]):
     """Validate scoped calls and yield inline resource ranges eligible for mandatory coverage."""
     repo = scope.get("repo_view", {})
+    snapshots: dict[str, _SnapshotResource] = {}
     git_verifier = _GitAuditVerifier(repo) if repo.get("mode") == "git-objects" else None
     repo_files = {} if git_verifier is not None else {"repo/" + name: row for name, row in repo.get("files", {}).items()}
     try:
@@ -2818,7 +2831,10 @@ def _scoped_reads(scope: dict, events: list[dict]):
                     raise ValueError("Operation audit differs from its fixed scope")
             if event.get("success") is not True or _external_delivery(event, scope.get("external_artifacts", {})):
                 continue
-            if _verified_repo_operation(event, git_verifier, repo_files):
+            if _verified_repo_operation(event, git_verifier, repo_files, snapshots, repo):
+                if event["tool"] == "read":
+                    # Repository reads need delivery proof but never count as attachment spans.
+                    yield event["read"]["uri"], None, event["operation"]["output_sha256"]
                 continue
             if (delivered := _validated_read_range(scope["files"], event)) is not None:
                 op = event.get("operation")
@@ -2868,10 +2884,12 @@ def verify_reads(scope: dict, audit: bytes, *, delivered_output_digests: frozens
     events = parse_audit_events(audit, 'Native resource read audit')
     if scope_digest is not None and any(event.get("scope_sha256") != scope_digest for event in events):
         raise ValueError("Read receipt belongs to a different task scope")
+    missing_repo = False
     for uri, span, output_digest in _scoped_reads(scope, events):
         if delivered_output_digests is not None and output_digest not in delivered_output_digests:
+            missing_repo |= span is None
             continue
-        if uri in ranges:
+        if span is not None and uri in ranges:
             ranges[uri].append(span)
     coverage = {}
     missing: list[dict[str, Any]] = []
@@ -2893,6 +2911,8 @@ def verify_reads(scope: dict, audit: bytes, *, delivered_output_digests: frozens
             'Required scoped resource was not completely read: ' + missing[0]['uri'],
             missing=missing,
         )
+    if missing_repo:
+        raise ValueError("Repository read lacks intact native delivery")
     basis = ('Complete sealed inline material and intact native read responses matched to server receipts'
              if delivered_output_digests is not None
              else 'Complete sealed inline material and continuous successful native read responses')

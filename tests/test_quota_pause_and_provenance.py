@@ -730,6 +730,7 @@ def _install_native_mock_processes(
     monkeypatch: pytest.MonkeyPatch,
     *,
     fail_codex_reviewer_with_quota: bool = True,
+    unmetered: str = "",
 ) -> list[dict[str, Any]]:
     """Mock processes.run so full native invocation -> SQLite -> receipts -> handoff runs portably on Linux & Win32."""
     calls: list[dict[str, Any]] = []
@@ -747,6 +748,7 @@ def _install_native_mock_processes(
                 json.dumps({"type": "thread.started", "thread_id": "thr-quota"}) + "\n"
                 + json.dumps({
                     "type": "turn.failed",
+                    "usage": {} if unmetered == "failed" else {"input_tokens": 31, "cached_input_tokens": 7, "output_tokens": 9},
                     "error": {"message": "You've hit your usage limit. Try again in 3 hours."},
                 }) + "\n",
                 encoding="utf-8",
@@ -790,7 +792,7 @@ def _install_native_mock_processes(
                     "type": "result",
                     "is_error": False,
                     "structured_output": result_payload,
-                    "usage": {"input_tokens": 90, "output_tokens": 40, "total_tokens": 130},
+                    "usage": {} if unmetered == "success" else {"input_tokens": 90, "output_tokens": 40, "total_tokens": 130},
                 }) + "\n",
                 encoding="utf-8",
             )
@@ -808,8 +810,9 @@ def _install_native_mock_processes(
 
 
 class TestNativeQuotaProvenanceAndTamperResistance:
+    @pytest.mark.parametrize("unmetered", ["", "failed", "success"])
     def test_native_end_to_end_quota_pause_fallback_handoff_and_tamper_checks(
-        self,
+        self, unmetered,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -820,7 +823,7 @@ class TestNativeQuotaProvenanceAndTamperResistance:
             workflow_id="native-quota",
             invocation_minimum={"model": "gpt-5.4", "reasoning_effort": "xhigh"},
         )
-        calls = _install_native_mock_processes(monkeypatch, fail_codex_reviewer_with_quota=True)
+        calls = _install_native_mock_processes(monkeypatch, fail_codex_reviewer_with_quota=True, unmetered=unmetered)
 
         paused = engine.start_run(
             state,
@@ -883,6 +886,19 @@ class TestNativeQuotaProvenanceAndTamperResistance:
             checked_manifest["manifest"]["root"]["digest"],
         )
         assert observed["run"] == completed["run_id"]
+
+        assert observed["tokens"] == (None if unmetered else 335)
+        failed_id, = observed["failed_attempts"]
+        failed = observed["failed_attempts"][failed_id]
+        assert failed["tokens"] == (None if unmetered == "failed" else 40)
+        if unmetered != "failed":
+            assert failed["usage"]["normalized_tokens"]["uncached_input_tokens"] == 24
+        for attempt, record in {**observed["attempts"], **observed["failed_attempts"]}.items():
+            assert record["usage"]["attempt_id"] == attempt
+            raw = (state.root / "runs" / attempt / "stdout.txt").read_bytes()
+            assert record["usage"]["source_sha256"] == hashlib.sha256(raw).hexdigest()
+        if unmetered:
+            return
 
         # Tamper 1: stripping review_provenance from acceptance_report fails closed in handoff.
         state_path = run_dir / "state.json"

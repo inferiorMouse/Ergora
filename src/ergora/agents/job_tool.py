@@ -15,11 +15,10 @@ from functools import partial
 from pathlib import Path
 
 from ergora.graph.kernel import WorkflowTool
-from ergora.runtime import budget_clock, gpu_guard, gpu_pool, processes
+from ergora.runtime import budget_clock, gpu_guard, gpu_pool, landlock, processes
+from ergora.runtime.isolation import probe_blackbox_isolation
 from ergora.runtime.jobs import JobHandle, JobSpec, get_job_runner
 from ergora.runtime.jobs.contract import BLACKBOX_KIND, DeclaredOutput, JobPreparationStopped, resource_name
-from ergora.runtime.jobs.local import GpuLease
-from ergora.runtime.jobs.local_worker import probe_blackbox_isolation
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore
 from ergora.storage.assets import (
     canonical_json_bytes,
@@ -104,6 +103,8 @@ def _lease(state, identity, folder, stop_requested, spec):
         if (origin != current or state.project(identity["project"])["revision"] != identity["project_revision"]
                 or read_raw(folder / "submit-attempt.json", 4096) != attempt_bytes(identity)):
             raise ValueError("Local GPU execution authority changed")
+    from ergora.runtime.jobs.local import GpuLease
+
     return GpuLease(spec.run_id, spec.command, Path(intent["working_directory"]).resolve(),
                     {"CUDA_VISIBLE_DEVICES": ",".join(devices)}, pool, devices, origin, source_refs,
                     config_ref, guard_refs, authorize, stop_requested)
@@ -248,7 +249,7 @@ def verify_blackbox_output(state, identity, result, *, selected=None):
     intent = identity["intent"]
     if handle["run_id"] != identity["operation_id"] or handle["runner"] != intent["provider"] or handle["job_id"] != "job":
         raise ValueError("Output handle belongs to another job")
-    if "confinement_enforced" in result or "verifier_sha256" in result:
+    if "qualified_cpu_profile" in intent or "confinement_enforced" in result or "verifier_sha256" in result:
         _verify_execution_controls(_directory(state, identity["operation_id"]), intent, JobHandle(**handle), result)
     root, tables = artifact_grant_paths(state, handle)
     handles = result["artifact_handles"]
@@ -416,6 +417,11 @@ def _submit_timeout(folder, intent_seconds, timeout, deadline):
     return int(min(intent_seconds, timeout, deadline - time.monotonic()))
 
 
+def _request_from_intent(intent):
+    return {k: v for k, v in intent.items() if k not in ("provider", "qualified_cpu_profile")
+               and not (intent["provider"] == "local" and k == "working_directory")}
+
+
 def run(state, identity, timeout, stop_requested, *, deadline):
     identity = deepcopy(identity)
     operation_id, intent = identity["operation_id"], identity["intent"]
@@ -433,12 +439,11 @@ def run(state, identity, timeout, stop_requested, *, deadline):
     stopped = stop_requested()
     if stopped or deadline - time.monotonic() < 1:
         return unsent(stopped)
-    request = {k: v for k, v in intent.items() if k not in ("provider", "qualified_cpu_profile")
-               and not (intent["provider"] == "local" and k == "working_directory")}
+    request = _request_from_intent(intent)
     try:
         admitted = prepare(intent["provider"], state, identity["project"], identity["project_revision"], request,
                            deadline=deadline)
-    except (JobPreparationStopped, ValueError):
+    except JobPreparationStopped:
         stopped = stop_requested()
         if stopped or deadline - time.monotonic() < 1:
             return unsent(stopped)
@@ -549,7 +554,13 @@ def _execution_controls(intent, handle, raw):
     if raw is None:
         raise ValueError("Local Job lacks its execution controls receipt")
     controls = decode_record(raw)
-    mode = controls["effective_isolation"]
+    mode = controls.get("effective_isolation")
+    if "verifier_sha256" not in controls or "confinement_enforced" not in controls:
+        raise ValueError("Incomplete local Job controls")
+    if mode == "landlock":
+        abi, mask = controls.get("abi_version"), controls.get("handled_access_fs")
+        if type(abi) is not int or abi < 3 or type(mask) is not int or mask < 0 or not mask & landlock.FS_TRUNCATE:
+            raise ValueError("Local Job requires Landlock ABI 3 with truncation control")
     permitted = {"landlock", "bwrap"}
     if intent.get("isolation") == "landlock":
         permitted = {"landlock"}
@@ -692,7 +703,7 @@ def _verify_result(state, folder, terminal, output, *, selected):
 
 def observe(state, identity, request) -> dict:
     folder = _directory(state, identity["operation_id"])
-    intent = {k: v for k, v in identity["intent"].items() if k not in ("provider", "qualified_cpu_profile") and not (identity["intent"]["provider"] == "local" and k == "working_directory")}
+    intent = _request_from_intent(identity["intent"])
     if canonical_sha256(intent) != canonical_sha256(request):
         raise ValueError("Job selection differs from its frozen input")
     try:

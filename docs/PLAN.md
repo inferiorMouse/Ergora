@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+Admission shows each backend sandbox and rejects incomplete provider routing. Observer readback verifies repository delivery and normalizes cache accounting.
+
 Engineering review can rotate its four model assignments. Optimization reviews now accept [longer feedback and sampled evidence](delivery/graph-execution.md#review-evidence-recovery).
 
 Autopilot [verifies host rejections](delivery/graph-execution.md#review-evidence-recovery) before retrying a reviewer and accounts for interrupted attempts.

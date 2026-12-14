@@ -4,6 +4,8 @@ English · [简体中文](../zh-CN/delivery/graph-execution.md) · [Current plan
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+Native stdio checks exercised nested Git symbols, excluded paths, forged receipts and missing delivery. Retry checks covered combined and unknown token totals. New optimization runs retain four recent ledger entries per section and link older history by digest. Original archives remain authoritative. Token counts do not establish monetary cost.
+
 Standalone graphs and Autopilot use the same sliding window. Both settle original completions before reserving newly ready work. The run retains the original prompt bytes, review requirements and operation identity. Current Autopilot admission freezes each resolved native leaf binding for dispatch, resume and retry. Earlier runs that recorded only routing selectors lack that guarantee. Local and Kubernetes job nodes require a selected root request, a shell grant and explicit tool permission. A missing submission acknowledgement never authorizes another create.
 
 `LoopNode` bounds rounds, compares the selected metric, validates feedback through the experiment-card contract and checks the STOP fence. A Temporal workflow can wait or continue as new with its original identity and deadline. The registered finite selection retains its measured-prefix, no-effect skip, original-run and executor-reap checks at the experimental owner. Historical receipts and signed fixed-check hints are available through `ergora run graph`. [Operator guide](../training/controllers.md)

@@ -326,6 +326,13 @@ def format_admission_lines(
             admission.get("diagnostics"), sub=sub, max_diagnostics=cfg.max_diagnostics
         ),
     ]
+    capabilities = admission.get("execution_capabilities")
+    if isinstance(capabilities, dict):
+        summaries = [f"{name}={row.get('effective') or row.get('status')}" for name, row in capabilities.items()
+                     if isinstance(row, dict) and (row.get("effective") or row.get("status"))]
+        if summaries:
+            body.append(f"{sub}Execution: " + ", ".join(summaries[:cfg.max_routes]) +
+                        (" …" if len(summaries) > cfg.max_routes else ""))
     if review_scope := _clean_inline(admission.get("review_scope")):
         body.append(f"{sub}Review scope: {review_scope}")
     if not body:

@@ -17,6 +17,7 @@
     "grant": {"type": "object", "description": "Validated by the composition grant contract before compilation."},
     "host_port_scope": {"const": "Host invocation metadata: this invocation has not executed workflow ports."},
     "input_origin": {"enum": ["operator-supplied", "workflow-port"]},
+    "compact_sources": {"const": true},
     "shared_task_bytes": {"type": "integer", "minimum": 1, "maximum": 1000000},
     "leaf_scope_note": {"const": true},
     "attachment_inventory": {

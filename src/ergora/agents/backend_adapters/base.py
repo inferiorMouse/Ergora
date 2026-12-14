@@ -43,10 +43,13 @@ class _ReportedMetrics:
     total_tokens: int | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class ProviderMetrics(_ReportedMetrics):
     # Optional native observations are projections only. Never extend the sealed receipt.
     cache_write_tokens: object = None
+    total_excludes_cache: bool = False
+    failed_turn: bool = False
+    primary_model_checked: bool = False
     reasoning_tokens: object = None
     primary_model_id: str | None = None
 
@@ -70,12 +73,18 @@ class ProviderMetrics(_ReportedMetrics):
         total = token(self.total_tokens)
         if total is not None and total < (inputs or 0) + (output or 0):
             raise ValueError("Input and output exceed provider total")
-        writes = self.cache_write_tokens
-        write_count = complete_sum(token(v) for v in writes) if isinstance(writes, tuple) else token(writes)
+        write_count = token(self.cache_write_tokens)
+        normalized = total
+        if usage.cache_included_in_input is False:
+            cached = (reads or 0) + (write_count or 0)
+            if self.total_excludes_cache:
+                normalized = total + cached if total is not None else None
+            elif total is not None and total < (inputs or 0) + (output or 0) + cached:
+                raise ValueError("Input, cache and output exceed provider total")
         return {"uncached_input_tokens": uncached, "cache_read_tokens": reads,
                 "cache_write_tokens": write_count, "output_tokens": output,
                 "visible_output_tokens": visible, "reasoning_tokens": reasoning,
-                "total_tokens": total}
+                "total_tokens": total, "normalized_total": normalized}
 
 
 @dataclass(frozen=True, kw_only=True)

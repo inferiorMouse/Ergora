@@ -267,17 +267,18 @@ class LeafTask:
     content: bytes
     shared_size: int | None
     factual_tail_sha256: str | None = None
+    compact_sources: bool = False
 
 
 def _compiled_prompt_bytes(composition: dict[str, Any], path: str, task: LeafTask) -> int:
     if len(task.content) > _COMPOSITION_PROMPT_CEILING:
         # Measure the same resource framing with a short task when the original exceeds the parser ceiling.
-        sample = LeafTask(b"xy", 1 if task.shared_size is not None else None)
+        sample = LeafTask(b"xy", 1 if task.shared_size is not None else None, compact_sources=task.compact_sources)
         framing = _compiled_prompt_bytes(composition, path, sample) - len(sample.content)
         return framing + len(task.content.removeprefix(b"\xef\xbb\xbf"))
     try:
         request, _ = workflow_definitions.compile_input(
-            composition, path, task.content, _COMPOSITION_PROMPT_CEILING, shared_task_bytes=task.shared_size,
+            composition, path, task.content, _COMPOSITION_PROMPT_CEILING, shared_task_bytes=task.shared_size, compact_sources=task.compact_sources,
         )
     except workflow_definitions.PromptCapacityError as error:
         overflow = _COMPILED_OVERFLOW_RE.fullmatch(str(error))
@@ -1303,7 +1304,7 @@ def _opening_task(
                 run, leaf["path"], dispatch_round=dispatch_round, attempt_run_id=attempt_run_id, live_dispatch=live_dispatch,
             )
         )
-    return LeafTask(shared + _task_bytes(header), len(shared) or None)
+    return LeafTask(shared + _task_bytes(header), len(shared) or None, compact_sources=bool((run.get("admission") or {}).get("ledger_window")))
 
 
 def _task_bytes(lines: list[str]) -> bytes:
@@ -1494,7 +1495,7 @@ def build_leaf_task(
     lines.extend(_workspace_task_lines(run, leaf, round_evidence_dir))
     if projection.mode == _projections.PROJECTION_REVIEWER_FACTUAL:
         lines.extend(_projections.render_factual_tail_lines(run, leaf))
-        return LeafTask(opening.content + _task_bytes(lines), opening.shared_size) if lines else opening
+        return LeafTask(opening.content + _task_bytes(lines), opening.shared_size, compact_sources=opening.compact_sources) if lines else opening
     advisories: list[dict[str, Any]] = list(run.get("advisory_blocker_handoffs") or ())
     if projection.strip_upstream_narrative:
         advisories = [item for item in advisories if _projections.advisory_visible_for_reviewer(item, run=run)]
@@ -1512,7 +1513,7 @@ def build_leaf_task(
         lines.extend(f"- [round {note['round']} / {note['source']}] {note['note']}" for note in notes)
     if response_contract:
         lines.append(benchmark.trial_response_contract(leaf["path"]).decode())
-    return LeafTask(opening.content + _task_bytes(lines), opening.shared_size) if lines else opening
+    return LeafTask(opening.content + _task_bytes(lines), opening.shared_size, compact_sources=opening.compact_sources) if lines else opening
 
 
 _reviewer_feedback_guard = _projections.reviewer_feedback_guard
@@ -1899,7 +1900,7 @@ def _check_compiled_prompt_capacity(
         path,
         task.content,
         limit,
-        shared_task_bytes=task.shared_size,
+        shared_task_bytes=task.shared_size, compact_sources=task.compact_sources,
         inlined_evidence=_agent_receipts.inlined_packet_diff(run, path),
     )
     tool = _effective_leaf_tool(run, path, run_dir=run_dir)
@@ -1929,11 +1930,12 @@ def check_initial_prompt_capacity(
 
 
 def validate_codex_routing(config: dict[str, Any], routes: list[dict[str, Any]]) -> None:
-    if _codex_config_path(config["routing"]):
-        return
+    path = _codex_config_path(config["routing"])
     codex_modes = dict.fromkeys(row["mode"] for row in routes if row["tool"] == "codex")
     for mode in codex_modes:
-        routing = agent_backends.for_binding({"tool": "codex"}).inference_routing(mode)
+        routing = agent_backends.for_binding({"tool": "codex"}, {"codex": {"config": path}}).inference_routing(mode)
+        if routing and routing.get("provider_table_missing"):
+            raise ValueError("Selected Codex custom provider requires a model_providers table in --codex-config")
         if routing and routing.get("ambient_custom_provider_ignored"):
             ambient_path = "$CODEX_HOME/config.toml" if os.environ.get("CODEX_HOME", "").strip() else "~/.codex/config.toml"
             raise ValueError(
@@ -2485,7 +2487,7 @@ def _stage_prepared_inputs(
                 manifest_digest=run["manifest_digest"],
                 inventory_root=None if local_files else ctx.run_dir,
                 leaf_envelope=envelope,
-                shared_task_bytes=task.shared_size,
+                shared_task_bytes=task.shared_size, compact_sources=task.compact_sources,
                 operator_evidence=_scoped_evidence(run, leaf["path"]),
                 inlined_evidence=_agent_receipts.inlined_packet_diff(run, leaf["path"]),
             )

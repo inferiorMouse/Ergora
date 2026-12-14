@@ -1457,7 +1457,7 @@ def test_observer_retry_costs_replay_grammar_and_unknown_cancelled_metering(
         {"event": "leaf_completed", "details": {"round": 1, "node": "root/review", "agent_run_id": "a1"}},
     ]
     run_one = {**run, "node_states": {"root/review": {"attempts": 1}}}
-    costs, metered = observer_input._retry_costs(state, run_dir, run_one, [leaf], events_pre)
+    costs, metered, _ = observer_input._retry_costs(state, run_dir, run_one, [leaf], events_pre)
     assert costs == {} and metered is True
 
     # 2. Dispatched cancelled attempt reopened by budget_extended with missing metering -> metered=False (NOT 0!).
@@ -1476,8 +1476,8 @@ def test_observer_retry_costs_replay_grammar_and_unknown_cancelled_metering(
         mp.setattr(observer_input.agent_sources, "find_run", lambda *a, **kw: fake_observed["run"])
         mp.setattr(observer_input.runs, "inspect_run", lambda *a, **kw: fake_observed)
         mp.setattr(_agent_receipts, "read_bound_leaf_task", lambda *a, **kw: (1, b"task"))
-        mp.setattr(observer_input, "_attempt_tokens", lambda *a, **kw: None)
-        costs_ext, metered_ext = observer_input._retry_costs(state, run_dir, run, [leaf], events_ext)
+        mp.setattr(observer_input, "_usage", lambda *a, **kw: (None, None))
+        costs_ext, metered_ext, _ = observer_input._retry_costs(state, run_dir, run, [leaf], events_ext)
     assert costs_ext == {"c1": None}
     assert metered_ext is False
 
@@ -1920,7 +1920,7 @@ def test_legacy_dispatch_budget_carryover_atomic_retry_and_observer_reopen(
         {"event": "leaf_dispatched", "details": {"round": 1, "node": "root/review", "agent_run_id": to_id_2, "input_digest": "d2"}},
         {"event": "leaf_completed", "details": {"round": 1, "node": "root/review", "agent_run_id": to_id_2}},
     ]
-    costs_to, metered_to = observer_input._retry_costs(state, run_dir, obs_run, [obs_leaf], events_prelaunch_to)
+    costs_to, metered_to, _ = observer_input._retry_costs(state, run_dir, obs_run, [obs_leaf], events_prelaunch_to)
     assert costs_to == {to_id_1: 0} and metered_to is True
 
     # 5. verify_workspace_artifact_grants enforces <= MAX_WORKSPACE_ARTIFACT_BYTES BEFORE calling store.verify!

@@ -4,17 +4,14 @@ import errno
 import hashlib
 import json
 import os
-import re
-import shutil
 import signal
 import stat
-import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
-from ergora.runtime import landlock, processes
+from ergora.runtime import processes
+from ergora.runtime.isolation import IsolationPaths, isolation_command
 from ergora.runtime.jobs.contract import JobPreparationStopped, JobSpec
 
 
@@ -41,78 +38,6 @@ def publish(path: Path, value: dict) -> None:
     finally:
         if temporary.exists():
             retry_windows_sharing(lambda: temporary.unlink(missing_ok=True))
-
-
-def _profile_runs(prefix, cwd, env, deadline, probe_argv=("/bin/true",)):
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise JobPreparationStopped("Job deadline expired before isolation qualification")
-    try:
-        return subprocess.run([*prefix, *probe_argv], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=min(5, remaining)).returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-
-
-def _gpu_device_paths(uuids):
-    """Use driver-reported physical UUID to device-minor mappings without opening a GPU."""
-    if not uuids:
-        return []
-    found = {}
-    try:
-        for info in Path("/proc/driver/nvidia/gpus").glob("*/information"):
-            fields = dict(line.split(":", 1) for line in info.read_text().splitlines() if ":" in line)
-            minor = fields.get("Device Minor", "").strip()
-            uuid = fields.get("GPU UUID", "").strip()
-            if uuid in uuids and re.fullmatch("[0-9]+", minor):
-                found[uuid] = Path("/dev", "nvidia" + minor)
-        if set(found) == set(uuids):
-            nodes = [*found.values(), Path("/dev/nvidiactl")]
-            nodes.extend(p for p in (Path("/dev/nvidia-uvm"), Path("/dev/nvidia-uvm-tools")) if p.exists())
-            if all(p.is_char_device() for p in nodes):
-                return nodes
-    except OSError:
-        pass
-    return None
-
-
-def supports_blackbox_landlock(probe: landlock.LandlockProbe) -> bool:
-    return bool(probe.supported and probe.handled_access_fs & landlock.FS_TRUNCATE and (probe.abi_version or 0) >= 3)
-
-
-def probe_blackbox_isolation(requested: str | None, deadline: float) -> dict:
-    """Qualify only a disposable CPU profile. The worker repeats this with actual mounts and devices."""
-    with tempfile.TemporaryDirectory(prefix="job-probe-") as scratch:
-        controls, _ = _isolation(requested, Path(scratch), (), {"PATH": os.defpath}, (), deadline)
-        return controls
-
-
-def _isolation(requested, cwd, readonly, env, devices, deadline, *, probe_argv=("/bin/true",)):
-    controls = {"network_isolated": False, "device_control": "CUDA_VISIBLE_DEVICES" if devices else "host"}
-    if requested == "isolated_env":
-        return {**controls, "effective_isolation": "isolated_env", "confinement_enforced": False}, []
-    requested = requested or "auto_bwrap_or_fallback"
-    controls["confinement_enforced"] = True
-    if requested == "auto_bwrap_or_fallback" and sys.platform == "linux" and (bwrap := shutil.which("bwrap")):
-        prefix = [bwrap, "--die-with-parent", "--unshare-net", "--unshare-pid", "--new-session",
-                  "--ro-bind", "/", "/", "--proc", "/proc",
-                  *(["--dev-bind", "/dev", "/dev"] if devices else ["--dev", "/dev"]),
-                  "--bind", str(cwd), str(cwd), "--chdir", str(cwd), "--"]
-        if _profile_runs(prefix, cwd, env, deadline, probe_argv):
-            return {**controls, "effective_isolation": "bwrap", "network_isolated": True}, prefix
-    if requested in ("auto_bwrap_or_fallback", "landlock"):
-        probe = landlock.probe_landlock()
-        # Sealed inputs require the kernel to mediate truncation outside the writable workspace.
-        if supports_blackbox_landlock(probe):
-            nodes = _gpu_device_paths(devices)
-            if nodes is not None:
-                policy = landlock.build_policy("landlock-workspace", workspace=cwd, extra_readonly_paths=readonly,
-                                               extra_writable_paths=nodes)
-                prefix = [sys.executable, "-I", landlock.__file__, *landlock.wrap_command(["/bin/true"], policy)[3:-1]]
-                if _profile_runs(prefix, cwd, env, deadline, probe_argv):
-                    return {**controls, "effective_isolation": "landlock", "abi_version": probe.abi_version,
-                            "handled_access_fs": probe.handled_access_fs}, prefix
-    raise ValueError("Required filesystem confinement could not be enforced")
 
 
 # Preserve argv[0] for relocatable interpreters. Seal the exact bytes that will
@@ -243,7 +168,7 @@ def blackbox_command(spec: JobSpec, root: Path, source_cwd: Path, devices: tuple
                             else hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest())
             probe_argv = (sys.executable, "-I", "-c", _PINNED_LINUX, probe_digest, sys.executable, "-I", "-c", "pass")
         argv = [sys.executable, "-I", "-c", launcher, executable_digest, *argv]
-    controls, prefix = _isolation(spec.isolation, output, readonly, env, devices, deadline, probe_argv=probe_argv)
+    controls, prefix = isolation_command(spec.isolation, IsolationPaths(output, tuple(readonly), devices), env, deadline, probe_argv=probe_argv)
     check()
     publish(root / "isolation.json", {**controls, "verifier_sha256": verifier})
     return tuple([*prefix, *argv]), output, env

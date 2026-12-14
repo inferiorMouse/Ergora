@@ -317,13 +317,14 @@ def _turn_metrics(raw: bytes) -> tuple[ProviderMetrics, dict]:
         if kind in ("turn.completed", "turn.failed", "error"):
             terminal.append(event)
     model = unique_model(models)
-    if len(terminal) != 1 or terminal[0]["type"] != "turn.completed":
-        return ProviderMetrics(model, primary_model_id=unique_model(primary)), {}
+    if len(terminal) != 1 or terminal[0]["type"] not in ("turn.completed", "turn.failed"):
+        return ProviderMetrics(model, primary_model_checked=True, primary_model_id=unique_model(primary)), {}
     usage = fields(terminal[0].get("usage"))
     counters = TokenUsage(token(usage.get("input_tokens")), token(usage.get("cached_input_tokens")),
                           token(usage.get("output_tokens")), True if usage else None)
     return ProviderMetrics(model, counters, complete_sum((counters.input_tokens, counters.output_tokens)),
-                           reasoning_tokens=usage.get("reasoning_output_tokens"), primary_model_id=unique_model(primary)), usage
+                           reasoning_tokens=usage.get("reasoning_output_tokens"), failed_turn=terminal[0]["type"] == "turn.failed",
+                           primary_model_checked=True, primary_model_id=unique_model(primary)), usage
 
 
 def historical_usage(output: Path) -> tuple[dict | None, int | None]:
@@ -332,7 +333,12 @@ def historical_usage(output: Path) -> tuple[dict | None, int | None]:
     metrics, original = _turn_metrics(raw)
     if metrics.total_tokens is None:
         return None, None
-    return {"tokens": original, "source_sha256": hashlib.sha256(raw).hexdigest()}, metrics.total_tokens
+    evidence = {"tokens": original, "source_sha256": hashlib.sha256(raw).hexdigest()}
+    try:
+        count = metrics.normalized_tokens()["normalized_total"]
+    except ValueError as error:
+        return {**evidence, "normalization_error": str(error)}, None
+    return evidence, count
 
 
 class CodexBackend(AgentBackend):
@@ -431,6 +437,7 @@ class CodexBackend(AgentBackend):
                 or _non_empty_str(restricted_config.get("model_reasoning_effort"))
             ),
             "model_provider": provider_name,
+            "provider_table_missing": provider_table_missing,
             "provider_base_url": _sanitize_provider_url(entry.get("base_url")),
             "wire_api": entry.get("wire_api") if isinstance(entry.get("wire_api"), str) else None,
             "supports_websockets": raw_ws if isinstance(raw_ws, bool) else None,

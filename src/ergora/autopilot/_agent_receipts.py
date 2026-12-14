@@ -397,6 +397,8 @@ def read_bound_leaf_task(
     if type(dispatch_round) is not int or not 1 <= dispatch_round <= run["round"]:
         raise ReceiptVerificationError(path, "has no valid original dispatch round")
     header = ("\n".join(task_header(run, leaf, dispatch_round, max_rounds=int(eff_budget["max_rounds"]))) + "\n").encode("utf-8")
+    if bool(request.get("compact_sources")) != bool((run.get("admission") or {}).get("ledger_window")):
+        raise ReceiptVerificationError(path, "resource rendering differs from admission")
     shared_size = request.get("shared_task_bytes")
     if (shared_size is not None) != (run.get("render_policy") == workflow_definitions.RENDER_POLICY_V3):
         raise ReceiptVerificationError(path, "frozen input differs from its original render policy")

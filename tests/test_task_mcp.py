@@ -4977,12 +4977,18 @@ def test_grep_scoped_path_filtering_pagination_and_security_over_stdio(
         asyncio.run(exercise(stderr))
 
     audit_raw = audit_path.read_bytes()
+    from ergora.identity import canonical_json_bytes, canonical_sha256
+
     events = parse_audit_events(audit_raw, "Scoped grep audit")
     outline_event, = [e for e in events if e.get("tool") == "outline"]
     assert "read" not in outline_event
     symbol_event, = [e for e in events if e.get("tool") == "read"]
     assert symbol_event["read"]["offset"] == 9 and symbol_event["read"]["bytes"] == len(b"def f():\n    return 1\n")
     assert task_mcp.verify_reads(scope_doc, audit_raw)["attachments"] == {}
+    symbol_event["read"]["slice_sha256"] = "0" * 64
+    symbol_event["receipt_sha256"] = canonical_sha256(symbol_event["read"])
+    with pytest.raises(ValueError, match="fixed scope"):
+        task_mcp.verify_reads(scope_doc, b"".join(canonical_json_bytes(e) + b"\n" for e in events))
     grep_ops = [e["operation"] for e in events if e.get("tool") == "grep"]
     assert [(op["success"], op["uri"]) for op in grep_ops] == [
         (True, "repo/src/sub"),
@@ -5345,6 +5351,12 @@ def test_git_objects_stdio_audit_receipts_pass_verify_native_and_verify_reads(sc
 
     _, prepared, _ = scoped
     repo, _ = mounted_resources
+    work = Path(repo["repository"])
+    (work / "nav.py").write_text("class First:\n    def run(self):\n        return 1\n")
+    subprocess.run(["git", "add", "nav.py"], cwd=work, check=True)
+    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=t@example.com", "commit", "-qm", "navigation"], cwd=work, check=True)
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=work).decode().strip()
+    repo = task_mcp.materialize_repo_view(work, commit, tmp_path / "selected", paths=["nav.py", "notes"])
     assert repo["mode"] == "git-objects"
     run_id = "6" * 32
     scope_path = tmp_path / f"{run_id}.scope.json"
@@ -5362,6 +5374,11 @@ def test_git_objects_stdio_audit_receipts_pass_verify_native_and_verify_reads(sc
                 await session.list_tools()
                 listed = await session.call_tool("list", {"path": "repo"})
                 assert not listed.is_error
+                assert (await session.call_tool("outline", {"path": "repo/app"})).is_error
+                outline = await session.call_tool("outline", {"path": "repo/nav.py"})
+                assert not outline.is_error
+                selected = await session.call_tool("read", {"path": "repo/nav.py", "symbol": "First.run"})
+                assert json.loads(_tool_text(selected))["content"] == "    def run(self):\n        return 1\n"
                 read_res = await session.call_tool("read", {"path": "repo/notes", "start_line": 1, "end_line": 1})
                 assert not read_res.is_error
                 grep_res = await session.call_tool("grep", {"literal": "match"})
@@ -5379,8 +5396,35 @@ def test_git_objects_stdio_audit_receipts_pass_verify_native_and_verify_reads(sc
     receipt = task_mcp.verify_native(audit_path, scope["sha256"])
     assert receipt["ready"] is True
     assert task_mcp.verify_cleanup(raw, scope["sha256"])["state"] == "closed"
-    coverage = task_mcp.verify_reads(task_mcp.read_scope(scope_path, scope["sha256"]), raw)
-    assert coverage["kind"] == "complete-resource-coverage"
+    doc = task_mcp.read_scope(scope_path, scope["sha256"])
+    from ergora.evidence.mcp_cleanup import parse_audit_events
+    from ergora.identity import canonical_json_bytes, canonical_sha256
+
+    events = parse_audit_events(raw, "Git navigation")
+    reads = [e for e in events if e.get("read")]
+    digests = frozenset(e["operation"]["output_sha256"] for e in reads)
+    coverage = task_mcp.verify_reads(doc, raw, delivered_output_digests=digests)
+    assert coverage["attachments"] and not any(uri.startswith("repo/") for uri in coverage["attachments"])
+    symbol = next(e for e in reads if e["read"]["uri"] == "repo/nav.py")
+    with pytest.raises(ValueError, match="intact native delivery"):
+        task_mcp.verify_reads(doc, raw, delivered_output_digests=digests - {symbol["operation"]["output_sha256"]})
+
+    def encode(rows):
+        return b"".join(canonical_json_bytes(e) + b"\n" for e in rows)
+
+    with pytest.raises(task_mcp.IncompleteResourceCoverageError):
+        task_mcp.verify_reads(doc, encode(e for e in events if not e.get("read")))
+    outline = next(e for e in events if e.get("tool") == "outline" and e["success"])
+    original = deepcopy(outline)
+    outline["operation"]["uri"] = "repo/app"
+    outline["operation_sha256"] = canonical_sha256(outline["operation"])
+    with pytest.raises(ValueError, match="Outline differs"):
+        task_mcp.verify_reads(doc, encode(events))
+    outline.update(original)
+    symbol["read"]["slice_sha256"] = "0" * 64
+    symbol["receipt_sha256"] = canonical_sha256(symbol["read"])
+    with pytest.raises(ValueError, match="fixed scope"):
+        task_mcp.verify_reads(doc, encode(events))
 
 
 def test_git_objects_rejects_worktree_overlap_corrupt_blob_pruned_member_and_forged_audit(scoped, tmp_path):
@@ -5585,7 +5629,9 @@ def test_git_objects_rejects_worktree_overlap_corrupt_blob_pruned_member_and_for
         "read": good_read,
         "receipt_sha256": canonical_sha256(good_read),
     }
-    assert list(task_mcp._scoped_reads(scope_doc, [good_event])) == []
+    uri, attachment_span, output_digest = next(task_mcp._scoped_reads(scope_doc, [good_event]))
+    assert uri == good_read["uri"] and attachment_span is None
+    assert output_digest == good_event["operation"]["output_sha256"]
     bad_slice_read = {**good_read, "slice_sha256": "f" * 64}
     with pytest.raises(ValueError, match="fixed scope"):
         list(task_mcp._scoped_reads(scope_doc, [{**good_event, "read": bad_slice_read, "receipt_sha256": canonical_sha256(bad_slice_read)}]))
@@ -7323,8 +7369,9 @@ def test_structural_navigation_preserves_exact_bytes_scope_and_cache(tmp_path, m
     historical = {**document, "tools": ["grep", "list", "read"]}
     with task_mcp.ResourceView(historical) as replay:
         assert replay.read(path, start_line=3, end_line=7) == view.read(path, symbol="First.run")
-        with pytest.raises(ValueError, match="current grant"):
-            task_mcp._build_server(replay)
+        if importlib.util.find_spec("mcp") is not None:
+            with pytest.raises(ValueError, match="current grant"):
+                task_mcp._build_server(replay)
     with monkeypatch.context() as patch:
         patch.setattr(task_mcp, "_declarations", lambda *_: pytest.fail("same content parsed again"))
         outline["symbols"][0]["name"] = "forged"

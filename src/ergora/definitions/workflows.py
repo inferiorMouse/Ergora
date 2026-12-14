@@ -2045,6 +2045,7 @@ class _MaterialOptions(TypedDict, total=False):
 
 class _RenderOptions(_MaterialOptions, total=False):
     shared_task_bytes: int | None
+    compact_sources: bool
 
 
 class _InputOptions(_RenderOptions, total=False):
@@ -2078,21 +2079,29 @@ def _task_label(document: dict) -> str:
             "workflow-port": "Workflow task port (JSON value):"}[origin]
 
 
-def _prefix_ordered_prompt(selected: dict, label: str, task: bytes, shared_size: int, *, port=False) -> bytes:
+def _prefix_ordered_prompt(selected: dict, label: str, task: bytes, shared_size: int, *, port=False, compact=False) -> bytes:
     if type(shared_size) is not int or not (0 < shared_size < len(task) or (port and shared_size == len(task))):
         raise ValueError("Shared task boundary must lie inside the prepared task")
     shared = task[:shared_size].decode("utf-8-sig")
     tail = task[shared_size:].decode("utf-8")
+    def render(item):
+        if not compact:
+            return _render_resource(item)
+        locations = [source["uri"] for source in item["sources"]]
+        return f"Resource {','.join(item['ids'])} ({item['kind']}) {json.dumps(locations, ensure_ascii=False)}\n" + item["text"]
+
     root, local = [], []
     for item in selected["resources"]:
         inherited = [source for source in item["sources"] if source["instance"] == "root"]
         if not inherited:
-            local.append(_render_resource(item))
+            local.append(render(item))
             continue
         ids = list(dict.fromkeys(source["resource_id"] for source in inherited))
-        root.append(_render_resource({**item, "ids": ids, "sources": inherited}))
+        root.append(render({**item, "ids": ids, "sources": inherited}))
         if len(inherited) != len(item["sources"]):
             additional = [source for source in item["sources"] if source["instance"] != "root"]
+            if compact:
+                additional = [source["uri"] for source in additional]
             local.append(f"Additional sources for {','.join(ids)}: " + json.dumps(additional, sort_keys=True, ensure_ascii=False))
     return "\n\n".join([*root, label + "\n" + shared, *local, tail]).encode("utf-8")
 
@@ -2134,7 +2143,10 @@ def _compile_input(composition: dict, instance: str, task: bytes, max_prompt_byt
         if input_origin == "workflow-port" and shared_task_bytes != len(task):
             raise ValueError("A workflow-port prefix must bind its complete projected value")
         document["shared_task_bytes"] = shared_task_bytes
-        prompt = _prefix_ordered_prompt(selected, label, task, shared_task_bytes, port=input_origin == "workflow-port")
+        if options.get("compact_sources"):
+            document["compact_sources"] = True
+        prompt = _prefix_ordered_prompt(selected, label, task, shared_task_bytes, port=input_origin == "workflow-port",
+                                        compact=bool(options.get("compact_sources")))
     if len(prompt) > max_prompt_bytes:
         raise PromptCapacityError(f"Complete composition prompt exceeds the input byte limit: {len(prompt)} > {max_prompt_bytes}")
     if inlined := options.get("inlined_evidence", ()):
@@ -2637,7 +2649,7 @@ def _recompile_input(source: Path, request: dict, composition: dict, files: dict
     return _compile_input(composition, request["instance"], _bundle_member(source, "task.txt", files),
                          request["max_prompt_bytes"], host_port_scope=request.get("host_port_scope"),
                          input_origin=request["input_origin"],
-                         shared_task_bytes=request.get("shared_task_bytes"),
+                         shared_task_bytes=request.get("shared_task_bytes"), compact_sources=request.get("compact_sources", False),
                          leaf_scope_note=request.get("leaf_scope_note", False), operator_evidence=evidence,
                          inlined_evidence=inlined)
 

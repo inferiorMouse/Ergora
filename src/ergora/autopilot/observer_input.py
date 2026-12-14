@@ -172,10 +172,39 @@ def _verify_workspace_mcp(state, run, prepared, leaf, attempt, inventory):
     _verify_restricted_mcp(state, {"run": run, "input": prepared}, leaf["path"], attempt, None)
 
 
+def _tool_bytes(state, observed, attempt):
+    native = (observed["run"].get("task_mcp") or {}).get("native") or {}
+    if not native.get("receipt_sha256"):
+        return {}
+    raw = mcp.read_audit(state.root / "runs" / (attempt + ".mcp-native.jsonl"))
+    if hashlib.sha256(raw).hexdigest() != native["receipt_sha256"]:
+        raise ValueError("Tool metering differs from original audit")
+    spans = {}
+    total = 0
+    for event in mcp.parse_audit_events(raw, "Tool metering"):
+        if event.get("success") is not True:
+            continue
+        if read := event.get("read"):
+            start = read["offset"]
+            spans.setdefault(read["uri"], []).append((start, start + read["bytes"]))
+        elif query := event.get("receipt"):
+            total += query["output_bytes"]
+    repeated = 0
+    for intervals in spans.values():
+        end = 0
+        for start, stop in sorted(intervals):
+            total += stop - start
+            repeated += max(0, min(end, stop) - start)
+            end = max(end, stop)
+    return {"tool_output_bytes": total, "repeated_read_bytes": repeated}
+
+
 def _usage(state, observed, attempt):
     if "telemetry" in observed:
         telemetry = observed["telemetry"]
-        return telemetry, telemetry.get("total_tokens") if telemetry["available"] else None
+        normalized = telemetry.get("normalized_tokens", {})
+        count = normalized.get("normalized_total", telemetry.get("total_tokens"))
+        return telemetry, count if telemetry["available"] and type(count) is int and count >= 0 else None
     usage = observed.get("native_usage")
     if usage is not None:
         return usage, usage.get("sdk_tokens", {}).get("totalTokens") if usage.get("available") else None
@@ -250,8 +279,7 @@ def _completed(state, directory, run, project, snapshot, *, verified_excerpts=Fa
     _store.external_context(directory, run["initial_context"], verify=True)
     events = _events_for(directory, run)
     attempts = {}
-    failed_attempts: dict[str, dict] = {}
-    retried, metered_retried = _retry_costs(state, directory, run, leaves, events, failed_attempts=failed_attempts)
+    retried, metered_retried, failed_attempts = _retry_costs(state, directory, run, leaves, events)
     tokens = sum(count for count in retried.values() if type(count) is int)
     metered_agents = metered_retried
     has_jobs = False
@@ -289,6 +317,8 @@ def _completed(state, directory, run, project, snapshot, *, verified_excerpts=Fa
                                    _agent_receipts.effective_leaf_mode(run["config"], path, run=view), receipt=verified.receipt)
             _require_intact_telemetry(observed, attempt)
             usage, count = _usage(state, observed, attempt)
+            if usage and "scope_sha256" in verified.receipt:
+                usage = {**usage, **_tool_bytes(state, observed, attempt)}
         size = len(prompt.encode())
         if (type(node.get("prompt_bytes")) is not int or size != node["prompt_bytes"]
                 or size != verified.supplied_input["request"].get("prompt_bytes", 0)):
@@ -328,7 +358,7 @@ def _completed(state, directory, run, project, snapshot, *, verified_excerpts=Fa
     return {"project": project, "run": run_id, "state_sha256": run["state_sha256"], "root": root,
             "manifest": str(directory / "manifest"), "manifest_digest": checked["digest"],
             **({"frozen_incumbent": root["digest"]} if selected_benchmark else {}),
-            "events": events, "attempts": attempts, "failed_attempts": failed_attempts, "context": run["initial_context"],
+            "events": events, "attempts": attempts, **({"failed_attempts": failed_attempts} if failed_attempts else {}), "context": run["initial_context"],
             "wall_seconds": _seconds(run["execution_elapsed_seconds"]), "tokens": tokens if metered_agents and not has_jobs else None,
             **({"agent_tokens": tokens if metered_agents else None} if has_jobs else {}),
             "max_concurrency": _scheduler._effective_max_concurrency(run),
@@ -739,16 +769,18 @@ def _verify_dispatched_reopened_attempt(
     else:
         _failed_signal(state, directory, run, leaf, observed, dispatch, end)
         _seconds(end["elapsed_seconds"])
-    return _attempt_tokens(state, observed, attempt), observed.get("telemetry", observed.get("native_usage"))
+    usage, count = _usage(state, observed, attempt)
+    return (count if type(count) is int and count >= 0 else None), usage
 
 
-def _retry_costs(state, directory, run, leaves, events, *, failed_attempts=None) -> tuple[dict[str, int | None], bool]:
+def _retry_costs(state, directory, run, leaves, events) -> tuple[dict[str, int | None], bool, dict[str, dict]]:
     """Bind each overwritten failure to its native receipt and the same-round replacement dispatch."""
     paths = {leaf["path"]: leaf for leaf in leaves}
     history = _collect_retry_history(events)
     counts = Counter(e["details"]["node"] for e in events if e["event"] == "leaf_dispatched")
     if any(counts[path] != node["attempts"] for path, node in run["node_states"].items()):
         raise ValueError("Dispatch history differs from the original attempt counts")
+    failed_attempts: dict[str, dict] = {}
     costs: dict[str, int | None] = {}
     metered = True
     reopen_events = frozenset({"failed_leaves_retried", "budget_extended"}) | _provenance.QUOTA_REOPEN_EVENTS
@@ -788,14 +820,13 @@ def _retry_costs(state, directory, run, leaves, events, *, failed_attempts=None)
                 )
                 costs[attempt] = count
                 metered = metered and count is not None
-                if failed_attempts is not None:
-                    failed_attempts[attempt] = {"node": path, "status": end.get("status", "failed"),
+                failed_attempts[attempt] = {"node": path, "status": end.get("status", "failed"),
                                                 "elapsed_seconds": end["elapsed_seconds"], "tokens": count,
                                                 "usage": usage}
                 offset += 3
                 continue
             raise ValueError("Missing original dispatch, failure or retry event")
-    return costs, metered
+    return costs, metered, failed_attempts
 
 
 def _verify_failure_reservations(directory, run, events):
@@ -828,7 +859,7 @@ def _failed_lesson(state, directory, run):
     _verify_failure_reservations(directory, run, events)
     _store.external_context(directory, run["initial_context"], verify=True)
     signals, seen = [], {}
-    retried, metered_retried = _retry_costs(state, directory, run, leaves, raw)
+    retried, metered_retried, _ = _retry_costs(state, directory, run, leaves, raw)
     if not metered_retried:
         raise ValueError("Missing provider metering for retried attempt")
     for attempt in retried:

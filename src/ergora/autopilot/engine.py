@@ -59,8 +59,8 @@ from ergora.autopilot._types import (
 )
 from ergora.configuration import catalog
 from ergora.evidence.mcp_cleanup import require_same_git_repository
+from ergora.execution.capabilities import execution_capability_matrix
 from ergora.improvement import lessons, rsi_policy
-from ergora.operations.tools import execution_capability_matrix
 from ergora.storage.assets import (
     canonical_json_bytes,
     canonical_sha256,
@@ -673,6 +673,8 @@ def _initial_admission_meta(
     preset_map: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
     meta: dict[str, Any] = {"coverage": coverage_doc}
+    if coverage_doc.get("kind") == "optimization-loop":
+        meta["ledger_window"] = 4
     locked = workflow_definitions.preset_leaf_projections_for_root(
         root, catalog=preset_map, include_historical=True,
     )
@@ -1070,23 +1072,30 @@ def _resolve_project_skills(state: State, stub_run: dict) -> dict[str, Path]:
     return sources
 
 
-def _freeze_execution_capabilities(admission: dict, tool_bindings: dict) -> None:
+def _freeze_execution_capabilities(admission: dict, bound: graphs.BoundRoundOptions) -> None:
+    rows = {}
     operations = set()
     if admission.get("workspace_dir"):
         operations.update(("workspace_shell", "resource_limits"))
     if admission.get("acceptance_command"):
         operations.add("strict_acceptance")
-    for route in admission["routes"]:
-        if route.get("mode") == "task-mcp":
-            if route.get("tool") == "antigravity-cli":
-                operations.add("task_mcp_filesystem")
-            elif route.get("tool") == "codex":
-                operations.add("codex_task_mcp")
-    if any(row["capability"] == "job.local" for row in tool_bindings.values()):
-        operations.update(("local_blackbox", "blackbox_landlock", "resource_limits"))
+    for path, pin in bound.leaf_bindings.items():
+        adapter = backends.for_binding(pin["binding"])
+        capabilities = adapter.composition_policy(pin["mode"])["capabilities"]
+        sandbox = capabilities["backend_sandbox"]
+        rows[path] = {**sandbox, "mode": pin["mode"], "task_mcp": capabilities["task_mcp"]["status"]}
+        if sandbox.get("requested") == "current-container":
+            operations.add("current_container")
+    for path, row in bound.tool_bindings.items():
+        if row["capability"] == "job.local":
+            intent = row["intent"]
+            rows[path] = {"requested": intent.get("isolation"), "effective": intent.get("qualified_cpu_profile", "host")}
+            operations.add("resource_limits")
     if operations:
-        matrix = execution_capability_matrix(acceptance=True if "strict_acceptance" in operations else None)
-        admission["execution_capabilities"] = {name: matrix[name] for name in sorted(operations)}
+        matrix = execution_capability_matrix(strict_acceptance_enforced="strict_acceptance" in operations)
+        rows.update({name: matrix[name] for name in sorted(operations)})
+    if rows:
+        admission["execution_capabilities"] = rows
 
 
 def _prepare_start_admission(
@@ -1204,7 +1213,7 @@ def _prepare_start_admission(
         ),
     )
     if opts.leaf_runner is None:
-        _freeze_execution_capabilities(admission, bound.tool_bindings)
+        _freeze_execution_capabilities(admission, bound)
     repo_paths = _admit_repo_view_paths(
         _admission_stub_run(config, effective_leaves, initial_context, admission=admission), repo_paths, project,
     )

@@ -1169,7 +1169,7 @@ class AntigravityBackend(HeadlessCliBackend):
         usage = fields(result.get("usage"))
         return ProviderMetrics(model, TokenUsage(token(usage.get("input_tokens")), token(usage.get("cache_read_tokens")),
             token(usage.get("output_tokens")), False if usage else None), token(usage.get("total_tokens")),
-            usage.get("cache_write_tokens"))
+            cache_write_tokens=usage.get("cache_write_tokens"), total_excludes_cache=True)
 
     def __init__(self, binding: dict, options: dict | None = None) -> None:
         super().__init__(binding, options or {})

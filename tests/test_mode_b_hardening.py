@@ -282,7 +282,14 @@ def test_ten_round_ledger_pressure_and_frozen_allowance(campaign):
     assert ledger["prior_trial"]["advisory_observations"] == ["lead-9", "second idea"]
     assert ledger["falsified_constraints"][0]["round"] == 1
     assert "launch bound falsified" in plans[-1] and "short sequences" in plans[-1]
-    assert len(ledger["trajectory"]) == 9
+    assert [item["round"] for item in ledger["trajectory"]] == [6, 7, 8, 9]
+    from ergora.autopilot import _rounds
+    from ergora.identity import canonical_sha256
+
+    original = {**run, "admission": {k: v for k, v in run["admission"].items() if k != "ledger_window"}}
+    full = _rounds.experiment_ledger(original, 10, ledger["contract"])
+    assert len(full["trajectory"]) == 9
+    assert ledger["archived_trajectory"] == {"count": 5, "sha256": canonical_sha256(full["trajectory"][:5])}
     planner = run["leaves"][0]
     node = run["round_history"][1]["node_states"]["root/plan"]
     attempt = _dispatch.OpeningAttempt(2, node["last_run_id"])
