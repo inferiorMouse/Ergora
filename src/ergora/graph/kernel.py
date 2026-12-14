@@ -380,7 +380,7 @@ class _RoundCoordinator:
         if signal.status != "continue":
             priority = ("stopped", "failed", "paused", "continue")
             def rank(control):
-                return priority.index(control.status), self.plan.positions.get(control.path, -1)
+                return priority.index(control.status), self.plan.positions.get(control.path, len(self.plan.positions))
             self.decision = min(self.decision, signal, key=rank)
 
     def apply(self, effects):

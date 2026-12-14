@@ -10,7 +10,6 @@ from ergora.autopilot import (
     _acceptance,
     _admission,
     _agent_receipts,
-    _events,
     _pauses,
     _preverify,
     _progression,
@@ -116,19 +115,6 @@ def _settle_trial(ctx: ExecContext, run: dict, report: dict, captures: dict | No
     if downgrade_reason is not None:
         settlement["requested_disposition"] = requested
         settlement["downgrade_reason"] = downgrade_reason
-        _events.append_event(
-            ctx.run_dir,
-            "trial_disposition_downgraded",
-            {
-                "round": run["round"],
-                "requested_disposition": requested,
-                "effective_disposition": disposition,
-                "downgrade_reason": downgrade_reason,
-                "measured_candidate": candidate,
-                "comparator_commit": incumbent,
-            },
-            on_event=ctx.on_event,
-        )
     context = run["initial_context"]
     workspace = Path(run["config"]["workspace_dir"])
     intent_id = None
@@ -176,6 +162,16 @@ def verify_settled_incumbent(run: dict, report: dict) -> None:
 
 def _save_settled(ctx: ExecContext, run: dict, intent_id: str | None, event: tuple[str, dict]) -> dict:
     changes = []
+    settlement = run.get("settlement") or {}
+    if settlement.get("downgrade_reason") is not None:
+        changes.append(("trial_disposition_downgraded", {
+            "round": settlement["round"],
+            "requested_disposition": settlement["requested_disposition"],
+            "effective_disposition": settlement["candidate_disposition"],
+            "downgrade_reason": settlement["downgrade_reason"],
+            "measured_candidate": settlement["measured_candidate"],
+            "comparator_commit": settlement["comparator_commit"],
+        }))
     if advisory := run.get("stagnation_advisory"):
         number = run["round"] if "settlement" in run else run["round"] - 1
         changes.append(("stagnation_advisory", {"round": number, **advisory}))

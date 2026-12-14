@@ -5,7 +5,7 @@
 > **请勿手工编辑。** 本文件由 `scripts/dev/gen_code_map.py` 基于 `src/ergora/**/*.py` 的 Python AST 确定性生成，并受 `tests/test_repo_governance.py` 门禁校验。
 > 新增辅助函数、解析器、CLI 子命令或子系统前，请先核对本图以确认是否已有现成实现。
 
-- **追踪 Python 模块**：`277` 个文件（`96,265` 行）
+- **追踪 Python 模块**：`277` 个文件（`96,261` 行）
 - **子包列表**：`(root)`, `agents`, `autopilot`, `configuration`, `data`, `definitions`, `development`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `issues`, `operations`, `runtime`, `storage`
 
 ## `(root)`（4 个文件，33 行）
@@ -126,7 +126,7 @@
 - **`src/ergora/agents/workflow_tools.py`**（120 行）
   - 公开符号：`operation_identity()` (L17), `resolve()` (L46), `is_read_only_analyzer()` (L53), `catalog_nodes()` (L59), `admit_tools()` (L92)
 
-## `autopilot`（72 个文件，30,675 行）
+## `autopilot`（72 个文件，30,671 行）
 
 - **`src/ergora/autopilot/__init__.py`**（1 行）
 - **`src/ergora/autopilot/_acceptance.py`**（303 行）
@@ -188,8 +188,8 @@
   - 公开符号：`verify_run_binding()` (L26), `class LeafAdmissionRejectionError` (L34), `class LeafTask` (L75), `routing_for_leaf()` (L159), `validate_codex_routing()` (L228)
 - **`src/ergora/autopilot/_scheduler.py`**（2137 行）
   - 公开符号：`extract_leaves()` (L68), `verify_dispatch_leaves()` (L135), `observe_in_flight_for_stop()` (L248), `finalize_stopping_if_idle()` (L275), `refresh_tool_attempts()` (L645), `refresh_workspace_attempts()` (L653)，…（另 7 项）
-- **`src/ergora/autopilot/_settlement.py`**（265 行）
-  - 公开符号：`record_reconciliation()` (L30), `verify_settled_incumbent()` (L160), `finish_round_or_loop()` (L215)
+- **`src/ergora/autopilot/_settlement.py`**（261 行）
+  - 公开符号：`record_reconciliation()` (L29), `verify_settled_incumbent()` (L146), `finish_round_or_loop()` (L211)
 - **`src/ergora/autopilot/_snapshots.py`**（624 行）
   - 公开符号：`class AdmissionSections` (L31), `snapshot_initial_context()` (L546)
 - **`src/ergora/autopilot/_sources.py`**（459 行）
