@@ -112,6 +112,7 @@ class DecisionOptions:
     to_round: int | None = None
     fallback_backend: str | None = None
     fallback_model: str | None = None
+    slice_budget_waiver: str | None = None
 
 
 @dataclass(frozen=True)
@@ -172,8 +173,10 @@ class DispatchTicket:
     round_evidence_identity: dict[str, Any] | None = None
     workspace_lock_fd: int | None = None
     workspace_baseline_head: str | None = None
+    slice_policy: dict | None = None
     round_start_head: str | None = None
     require_repo_view: bool = False
+    required_coverage: bool = False
     trial_review: bool = False
     expected_trial_candidate: str | None = None
     expected_trial_comparator: str | None = None
@@ -198,6 +201,7 @@ class RunVerificationPolicy:
     has_leaf_timeout_cap: bool = False
     mcp_identity: dict | None = None
     require_repo_view: bool = False
+    required_coverage: bool = False
     trial_review: bool = False
     expected_trial_candidate: str | None = None
     expected_trial_comparator: str | None = None

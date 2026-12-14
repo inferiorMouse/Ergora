@@ -875,7 +875,7 @@ def test_reviewer_text_only_rejected_and_missing_read_receipt_blocks_approve(
         )
 
     # P1 #6: Approving without a verified task-mcp read receipt on the workspace artifact is rejected.
-    ws_art = [{"uri": "workspace/ws-" + "a" * 32 + ".md", "sha256": "c" * 64}]
+    ws_art = [{"uri": "workspace/ws-" + "a" * 32 + ".md", "sha256": "c" * 64, "size": 100}]
     with pytest.raises(ValueError, match="without a verified task-mcp read receipt"):
         _agent_receipts.verify_workspace_artifact_reads(
             {"external_reads": {}}, ws_art, role="reviewer", verdict="approve",
@@ -885,7 +885,7 @@ def test_reviewer_text_only_rejected_and_missing_read_receipt_blocks_approve(
         {"external_reads": {}}, ws_art, role="reviewer", verdict="request-changes",
     )
     _agent_receipts.verify_workspace_artifact_reads(
-        {"external_reads": {ws_art[0]["uri"]: {"sha256": "c" * 64, "size": 100, "bytes_read": 100}}},
+        {"external_reads": {ws_art[0]["uri"]: {"sha256": "c" * 64, "size": 100, "intervals": [(0, 100)]}}},
         ws_art, role="reviewer", verdict="approve",
     )
 
@@ -1258,8 +1258,8 @@ def test_linked_git_worktree_repo_view_binds_and_recovers_orphan_cache(tmp_path:
         )
     with pytest.raises(ValueError, match="without an available read-only candidate repo/ snapshot"):
         _agent_receipts.verify_workspace_artifact_reads(
-            {"external_reads": {"workspace/ws-1.md": {"sha256": "b" * 64, "bytes_read": 42}}},
-            [{"uri": "workspace/ws-1.md", "sha256": "b" * 64}],
+            {"external_reads": {"workspace/ws-1.md": {"sha256": "b" * 64, "size": 42, "intervals": [(0, 42)]}}},
+            [{"uri": "workspace/ws-1.md", "sha256": "b" * 64, "size": 42}],
             role="reviewer",
             verdict="approve",
             require_repo_view=True,
@@ -1268,7 +1268,7 @@ def test_linked_git_worktree_repo_view_binds_and_recovers_orphan_cache(tmp_path:
     # request-changes remains allowed even when repo/ is unavailable.
     _agent_receipts.verify_workspace_artifact_reads(
         {},
-        [{"uri": "workspace/ws-1.md", "sha256": "b" * 64}],
+        [{"uri": "workspace/ws-1.md", "sha256": "b" * 64, "size": 42}],
         role="reviewer",
         verdict="request-changes",
         require_repo_view=True,

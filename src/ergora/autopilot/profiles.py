@@ -12,6 +12,7 @@ from typing import Any
 
 import yaml
 
+from ergora.autopilot import slice_metrics
 from ergora.autopilot._types import AutopilotConflictError, AutopilotNotFoundError
 from ergora.configuration import catalog
 from ergora.configuration import validation as contracts
@@ -1091,7 +1092,10 @@ def normalize_config(raw: dict[str, Any], *, require_goal: bool = False) -> dict
     version = _optional_str(raw.get("workflow_version"), "workflow_version", max_len=64)
     if require_goal and goal is None and inputs["task_text"] is None and inputs["task_file"] is None:
         raise ValueError("Autopilot run requires a goal, inputs.task_text, or inputs.task_file")
-    budget = _normalize_budget(raw.get("budget"), budget_kind=_workflow_budget_kind(workflow, version))
+    kind = _workflow_budget_kind(workflow, version)
+    if kind == "workspace-loop":
+        slice_metrics.development_policy(inputs["extra"])
+    budget = _normalize_budget(raw.get("budget"), budget_kind=kind)
     result: dict[str, Any] = {
         "schema_version": 1,
         "name": validated_name,

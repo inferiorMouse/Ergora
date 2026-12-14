@@ -34,6 +34,7 @@ from ergora.autopilot import (
     _workspace,
     observer_input,
     profiles,
+    slice_metrics,
     specialist_selection,
     tool_nodes,
 )
@@ -1275,6 +1276,10 @@ def _prepare_start_admission(
             and any(_workspace.workspace_authorized(config, leaf) for leaf in effective_leaves)
         ),
     )
+    if coverage_doc["kind"] == "workspace-loop":
+        policy = admission["slice_policy"] = slice_metrics.development_policy(config["inputs"]["extra"])
+        if base := policy["review_base"]:
+            _workspace._verify_commit_exists(Path(admission.get("workspace_dir") or project["repo"]), base, label="review_base")
     if opts.leaf_runner is None:
         _freeze_execution_capabilities(admission, bound)
     repo_paths = _admit_repo_view_paths(
@@ -1414,6 +1419,7 @@ def _write_admitted_acceptance_record(
         "manifest_digest": manifest_digest,
         "workspace_dir": admission.get("workspace_dir"),
         "acceptance_command": admission.get("acceptance_command"),
+        "slice_policy": admission.get("slice_policy"),
     }
     if len(canonical_json_bytes(acc_record)) > 65_536:
         raise ValueError("Frozen acceptance-command admission record exceeds 65536-byte limit")
@@ -2145,6 +2151,8 @@ def inspect_run(state: State, run_id: str, *, clock: ClockFn | None = None) -> d
         run["committed_loop_round"] = committed
     if "attempt_total_leaf_wall_ms" not in run.get("resource_meter", {}):
         run["resource_meter"] = _store.resource_summary(run, directory)
+    if advisory := slice_metrics.status_advisory(run):
+        run["compaction_advisory"] = advisory
     if _checkpoints.checkpoint_is_due(run, clock):
         return {**run, "checkpoint_overdue": True}
     return run

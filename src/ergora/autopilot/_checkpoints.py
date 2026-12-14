@@ -25,6 +25,7 @@ from ergora.autopilot import (
     benchmark,
     experiment_cards,
     profiles,
+    slice_metrics,
     tool_nodes,
 )
 from ergora.autopilot._rounds import revision_leaves, stagnation_advisory
@@ -185,6 +186,10 @@ def _acceptance_leaf_entry(
         "agent_run_id": node.get("last_run_id"), "input_digest": node.get("last_input_digest"),
         "output_sha256": node.get("output_sha256"),
     }
+    if (run.get("admission", {}).get("slice_policy") or {}).get("caps") and _workspace.workspace_authorized(run["config"], leaf):
+        _, error = _resolve_verified_workspace_capture(ctx, run, leaf, preverified)
+        if error:
+            return {**row, "status": "unverified", "verdict": None, "summary": error}, None, False
     synthetic = _store.live_runner_outcome(ctx, run, path) if node.get("status") == "completed" else None
     if synthetic is not None:
         row.update(findings.contract_fields(run, path, synthetic.response_excerpt, synthetic.verdict))
@@ -1287,6 +1292,8 @@ def _can_auto_accept(
     report: dict[str, Any],
     evidence_trust: dict[str, Any] | None,
 ) -> bool:
+    if slice_metrics.budget_exceeded(run):
+        return False
     if _store.is_optimization_loop(run) and report.get("candidate_disposition") != "advance_incumbent":
         return False
     acc = report.get("acceptance_command")
@@ -1515,6 +1522,8 @@ def _final_acceptance_reason_and_options(
             text = "Round budget exhausted. Review the completed evidence and approve or abort."
         return text, options
     reason = _acceptance_gate_reason(run, report, rejected=rejected, at_max=at_max)
+    if slice_metrics.budget_exceeded(run):
+        reason = "Binding slice budget exceeded or unavailable. Approval requires --waive-slice-budget REASON."
     options = ["approve", "abort"] if at_max else ["approve", "revise", "abort"]
     return reason, _with_extend_option(options, run, at_max=at_max)
 
@@ -1914,6 +1923,7 @@ class DecisionRequest:
     to_round: int | None = None
     fallback_backend: str | None = None
     fallback_model: str | None = None
+    slice_budget_waiver: str | None = None
 
     @classmethod
     def from_options(
@@ -1935,7 +1945,12 @@ class DecisionRequest:
         ids = tuple(sorted({item.strip() for item in blockers or () if isinstance(item, str) and item.strip()}))
         if len(ids) > profiles.MAX_CARRYOVER_BLOCKERS or any(len(item) > 256 for item in ids):
             raise ValueError("Decision carryover blocker IDs exceed their count or length limit")
-        return cls(action, cleaned, ids, norm_wall, norm_rounds, norm_to_round, norm_backend, norm_model)
+        waiver = options.slice_budget_waiver
+        if waiver is not None:
+            if action != "approve" or not isinstance(waiver, str) or not waiver.strip() or len(waiver) > 4096:
+                raise ValueError("--waive-slice-budget requires approve and a nonempty reason up to 4096 characters")
+            waiver = waiver.strip()
+        return cls(action, cleaned, ids, norm_wall, norm_rounds, norm_to_round, norm_backend, norm_model, waiver)
 
     def require_match(self, entry: dict) -> None:
         conflict = f"Conflicting request for committed decision_id {entry['decision_id']!r}"
@@ -1950,6 +1965,7 @@ class DecisionRequest:
             self.to_round,
             self.fallback_backend,
             self.fallback_model,
+            self.slice_budget_waiver,
         ) != (
             entry["action"],
             entry.get("note"),
@@ -1959,6 +1975,7 @@ class DecisionRequest:
             entry.get("to_round"),
             entry.get("fallback_backend"),
             entry.get("fallback_model"),
+            entry.get("slice_budget_waiver"),
         ):
             raise ValueError(conflict)
 
@@ -1990,6 +2007,8 @@ def apply_final_decision(
             raise ValueError(failure)
         if evidence_trust is not None and not report["all_reviews_approved"]:
             raise ValueError("Cannot approve measured-adoption acceptance without independent reviewer approval")
+        if slice_metrics.budget_exceeded(run) and not request.slice_budget_waiver:
+            raise ValueError("Binding slice budget exceeded or unavailable. Approval requires --waive-slice-budget REASON")
         verify_settled_incumbent(run, report)
         run["acceptance_report"] = report
         run["status"] = "completed"
@@ -2605,6 +2624,8 @@ def _apply_transition(
 ) -> tuple[str, dict] | None:
     kind = run["pending_decision"]["kind"]
     final = kind == "final_acceptance"
+    if request.slice_budget_waiver and not final:
+        raise ValueError("Only final approval can waive a slice budget")
     leaves = _store.bind_frozen_review_requirements(ctx.run_dir, run, complete=final and request.action == "approve")
     if request.action == "revise" and "benchmark" in run["config"].get("loop", {}) and (
         final or run["pending_decision"]["phase"] == "after"
@@ -2645,7 +2666,7 @@ def _build_decision_entry(pending: dict[str, Any], run: dict[str, Any], request:
         entry["kind"] = _provenance.QUOTA_DECISION_KIND
         entry["exhausted_backend"] = pending.get("exhausted_backend")
         entry["exhausted_model"] = pending.get("exhausted_model")
-    for field in ("wall_seconds", "max_rounds", "fallback_backend", "fallback_model"):
+    for field in ("wall_seconds", "max_rounds", "fallback_backend", "fallback_model", "slice_budget_waiver"):
         value = getattr(request, field)
         if value is not None:
             entry[field] = value

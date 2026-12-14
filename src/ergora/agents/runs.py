@@ -607,11 +607,10 @@ def _external_read_receipts(scope: dict, raw: bytes, delivered: frozenset[str] |
         if delivered is not None and out_sha not in delivered:
             continue
         handle = external[uri]["handle"]
-        count = read_info.get("bytes")
-        if read_info.get("sha256") != handle["sha256"] or type(count) is not int or count <= 0:
-            continue
-        entry = reads.setdefault(uri, {"sha256": handle["sha256"], "size": handle["size_bytes"], "bytes_read": 0})
-        entry["bytes_read"] += count
+        identity = {"sha256": handle["sha256"], "size": handle["size_bytes"]}
+        validated = task_mcp._validated_read_range({uri: identity}, event)
+        if validated:
+            reads.setdefault(uri, {**identity, "intervals": []})["intervals"].append(validated[1])
     return reads
 
 

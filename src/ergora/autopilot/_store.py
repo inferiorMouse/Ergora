@@ -28,6 +28,7 @@ from ergora.autopilot import (
     _provenance,
     _workspace,
     profiles,
+    slice_metrics,
     specialist_selection,
 )
 from ergora.autopilot._rounds import compact_round_history, incumbent_at, is_optimization_loop, resolve_round_history
@@ -2965,6 +2966,8 @@ def _verify_acceptance_command_record(
         raise ValueError("Frozen acceptance-command admission digest mismatch")
     if opening_digest != record_sha:
         raise ValueError("Frozen acceptance-command record differs from immutable opening binding")
+    if record.get("slice_policy") != admission_map.get("slice_policy"):
+        raise ValueError("Slice policy differs from frozen admission")
     admitted = record.get("acceptance_command")
     if admitted is not None and not isinstance(admitted, dict):
         raise ValueError("Frozen acceptance-command admission record is malformed")
@@ -3044,6 +3047,10 @@ def verify_completed_acceptance_command(
         raise ValueError(f"Autopilot run {label_id} has unreconciled acceptance_command artifacts")
     expected_acc = load_admitted_acceptance_command(run_dir, run)
     if expected_acc is None:
+        if (run.get("admission", {}).get("slice_policy") or {}).get("caps"):
+            for leaf in leaves or run["leaves"]:
+                if _workspace.workspace_authorized(run["config"], leaf):
+                    verify_completed_workspace_leaf(run_dir, run, leaf)
         return True
     report = run.get("acceptance_report")
     acc_report = report.get("acceptance_command") if isinstance(report, dict) else None
@@ -3122,7 +3129,7 @@ def verify_report_reviewer_verdicts(
     return expected_reviews, expected_all_approved
 
 
-def _has_human_final_approval(run: dict[str, Any]) -> bool:
+def _has_human_final_approval(run: dict[str, Any], *, require_waiver: bool = False) -> bool:
     run_round = run.get("round")
     if type(run_round) is not int or run_round < 1:
         return False
@@ -3134,6 +3141,7 @@ def _has_human_final_approval(run: dict[str, Any]) -> bool:
         and item.get("phase") == "after"
         and type(item.get("round")) is int
         and item["round"] == run_round
+        and (not require_waiver or (isinstance(item.get("slice_budget_waiver"), str) and item["slice_budget_waiver"].strip()))
         for item in decisions
     )
 
@@ -3188,6 +3196,8 @@ def _verify_completed_final_decision_core(
     )
     _provenance.verify_report_review_provenance(run_dir, run, report, verified_receipts)
     acc_passed = verify_completed_acceptance_command(run_dir, run, leaves=leaves, safe_run_id=label_id)
+    if slice_metrics.budget_exceeded(run) and not _has_human_final_approval(run, require_waiver=True):
+        raise ValueError("Binding slice budget requires audited final waiver")
     human_accepted = _has_human_final_approval(run)
     checkpoints = run.get("checkpoints")
     final_gate = checkpoints.get(profiles.FINAL_ACCEPT_GATE) if isinstance(checkpoints, dict) else None

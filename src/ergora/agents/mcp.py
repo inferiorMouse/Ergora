@@ -3007,6 +3007,16 @@ def _continuous_coverage_end(intervals: list[tuple[int, int]]) -> int:
     return end
 
 
+def complete_external_read(record: dict | None, artifact: dict) -> bool:
+    """Check the validated delivered ranges for one sealed artifact obligation."""
+    size = artifact.get("size")
+    return bool(
+        record and type(size) is int and size > 0 and record.get("size") == size
+        and record.get("sha256") == artifact["sha256"]
+        and _continuous_coverage_end(record.get("intervals", [])) == size
+    )
+
+
 def verify_reads(scope: dict, audit: bytes, *, delivered_output_digests: frozenset[str] | None = None) -> dict:
     """Require continuous byte delivery of resources absent from the inline prompt.
 

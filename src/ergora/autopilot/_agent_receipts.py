@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ergora.agents import runs as agent_runs
-from ergora.agents.mcp import INCOMPLETE_EVIDENCE_DELIVERY
+from ergora.agents.mcp import INCOMPLETE_EVIDENCE_DELIVERY, complete_external_read
 from ergora.autopilot import _evidence, _projections, _provenance, _store, _workspace, benchmark, profiles
 from ergora.autopilot._rounds import load_round_history_entry
 from ergora.autopilot._types import (
@@ -733,6 +733,7 @@ def host_verification_policy(run: dict, leaf: dict, dispatch: dict) -> RunVerifi
     return RunVerificationPolicy(
         mode=effective_leaf_mode(run["config"], leaf["path"], run=run),
         mcp_identity=mcp_identity(run["run_id"], leaf["path"], number, dispatch.get("grant_sha256")),
+        required_coverage=compaction_coverage(run, leaf),
         trial_review=_store.is_optimization_loop(run) and leaf["path"] == "root/review",
         expected_trial_candidate=candidate, expected_trial_comparator=comparator,
     )
@@ -815,6 +816,11 @@ def trial_fields(path: str, payload: dict) -> dict:
     }}
 
 
+def compaction_coverage(run: dict, leaf: dict) -> bool:
+    selectors = run["config"].get("leaf_skills", {}).get(leaf["path"], ())
+    return any(s.removeprefix("project:").partition("@")[0] == "ergora-mr-compaction" for s in selectors)
+
+
 def verify_workspace_artifact_reads(
     verified_mcp: dict[str, Any] | None,
     workspace_artifacts: list[dict[str, Any]] | None,
@@ -824,13 +830,14 @@ def verify_workspace_artifact_reads(
     require_repo_view: bool = False,
     repo_view_granted: bool | None = None,
     trial: dict | None = None,
+    required_coverage: bool = False,
 ) -> None:
     """Bind approvals and actionable experiment findings to the original workspace reads."""
     actionable = trial and (
         trial.get("candidate_disposition") == "advance_incumbent"
         or trial.get("falsified_constraints") or trial.get("measured_delta_summary")
     )
-    if role != "reviewer" or (verdict != "approve" and not actionable):
+    if not (required_coverage or actionable or role == "compactor" or (role == "reviewer" and verdict == "approve")):
         return
     action = "approved" if verdict == "approve" else "reported experiment findings"
     if actionable and not workspace_artifacts:
@@ -842,9 +849,9 @@ def verify_workspace_artifact_reads(
         reads = {}
     for item in workspace_artifacts or ():
         uri = item["uri"]
-        sha = item["sha256"]
-        rec = reads.get(uri)
-        if not isinstance(rec, dict) or rec.get("sha256") != sha or int(rec.get("bytes_read") or 0) <= 0:
+        if uri.startswith("workspace/evidence-"):
+            continue
+        if not complete_external_read(reads.get(uri), item):
             raise ValueError(
                 f"Reviewer {action} without a verified task-mcp read receipt for workspace artifact {uri}",
             )
@@ -1018,6 +1025,7 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict, *, require_policy: bo
                 verdict=verdict,
                 require_repo_view=requires_candidate_repo_view(run, leaf),
                 repo_view_granted=repo is not None,
+                required_coverage=compaction_coverage(run, leaf),
                 trial=payload if path == "root/review" else None,
             )
         except (OSError, ValueError) as error:

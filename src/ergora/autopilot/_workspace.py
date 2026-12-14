@@ -30,6 +30,7 @@ from typing import Any
 from ergora._paths import IMPORT_ROOT
 from ergora.agents.backend_adapters.antigravity import cleanup_workspace_scratch_dir
 from ergora.agents.git_object_store import line_break_count
+from ergora.autopilot import slice_metrics
 from ergora.configuration import validation as contracts
 from ergora.definitions import workflows as workflow_definitions
 from ergora.evidence import agent_sources
@@ -156,6 +157,7 @@ class CaptureRequest:
     stop_requested: Callable[[], bool] | None = None
     acceptance_command: dict[str, Any] | None = None
     strip_commit_subjects: bool = False
+    slice_policy: dict | None = None
 
 
 def is_workspace_leaf(leaf: dict[str, Any]) -> bool:
@@ -4489,6 +4491,10 @@ def capture_round_evidence(
             return "", False
         return out, trunc
 
+    empty_tree = (
+        _empty_tree_hash(resolved_ws, **git_kw)
+        if end_head and (request.round_start_head is None or request.baseline_head is None) else None
+    )
     log_fmt = ["--format=%H", "-n", "500"] if request.strip_commit_subjects else ["--oneline"]
     if request.round_start_head is not None:
         round_log, round_log_trunc = (
@@ -4498,8 +4504,7 @@ def capture_round_evidence(
         )
         round_stat = _git_text(["diff", "--no-ext-diff", "--no-textconv", "--stat", request.round_start_head], limit=32768)[0]
         round_diff = _git_text(["diff", "--no-ext-diff", "--no-textconv", "-U12", request.round_start_head], limit=MAX_DIFF_BYTES, required=True)
-    elif end_head is not None:
-        empty_tree = _empty_tree_hash(resolved_ws, **git_kw)
+    elif empty_tree is not None:
         round_log, round_log_trunc = _git_text(["log", "--no-textconv", *log_fmt, "HEAD"], limit=32768)
         round_stat = _git_text(["diff", "--no-ext-diff", "--no-textconv", "--stat", empty_tree], limit=32768)[0]
         round_diff = _git_text(["diff", "--no-ext-diff", "--no-textconv", "-U12", empty_tree], limit=MAX_DIFF_BYTES, required=True)
@@ -4533,7 +4538,13 @@ def capture_round_evidence(
         **git_kw,
     )
 
+    metrics = slice_metrics.change_metrics(
+        lambda args: _run_git_bytes(resolved_ws, args, **git_kw),
+        start=request.round_start_head or empty_tree, baseline=request.baseline_head or empty_tree,
+        head=end_head, policy=request.slice_policy,
+    )
     base_receipt: dict[str, Any] = {
+        "change_metrics": metrics,
         "round": request.round_num,
         "instance": request.instance,
         "agent_run_id": request.agent_run_id,
@@ -4579,6 +4590,7 @@ def capture_round_evidence(
             "baseline_head": request.baseline_head,
             "round_start_head": request.round_start_head,
             "acceptance_spec": dict(request.acceptance_command),
+            "change_metrics": metrics,
         }
         acceptance_output = _run_acceptance_command(
             run_dir,
@@ -4818,6 +4830,7 @@ def _seal_capture_from_outcome_journal(run_dir: Path, agent_run_id: str, outcome
         "baseline_head": ctx.get("baseline_head"),
         "round_start_head": ctx.get("round_start_head"),
         "round_end_head": outcome["head"],
+        "change_metrics": ctx.get("change_metrics"),
         "git_status_ok": True,
         "git_observations_ok": False,
         "post_acceptance_status_ok": False,
@@ -5339,6 +5352,8 @@ def render_workspace_receipt_lines(
         f"    Round Commits ({len(commits)}): {'; '.join(rendered_commits) if rendered_commits else '(none)'}",
         f"    Dirty Tree ({len(status_lines)}): {dirty_summary}",
     ]
+    if receipt.get("change_metrics"):
+        lines.append("    Read the complete workspace Markdown for committed change_metrics before approval, compaction or trial claims.")
     if isinstance(receipt.get("acceptance_check"), dict):
         acc = receipt["acceptance_check"]
         lines.append(

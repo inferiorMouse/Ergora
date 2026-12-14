@@ -971,6 +971,7 @@ def register_autopilot_parser(commands: Any) -> None:
     decide_cmd.add_argument("run_id", help="Autopilot run ID")
     decide_cmd.add_argument("action", choices=("approve", "revise", "extend", "rollback", "retry", "abort"))
     decide_cmd.add_argument("--note", help="Operator feedback or acceptance note (required for revise)")
+    decide_cmd.add_argument("--waive-slice-budget", metavar="REASON", help="Record an explicit slice budget waiver on final approval")
     decide_cmd.add_argument("--decision-id", help="Expected pending decision_id to prevent duplicate approvals")
     decide_cmd.add_argument("--wall-seconds", type=int, help="New total budget.wall_seconds ceiling for action=extend")
     decide_cmd.add_argument("--max-rounds", type=int, help="New total budget.max_rounds ceiling for action=extend")
@@ -1282,6 +1283,7 @@ def _handle_decide(state: State, args: Any) -> int:
             to_round=getattr(args, "to_round", None),
             fallback_backend=getattr(args, "fallback_backend", None),
             fallback_model=getattr(args, "fallback_model", None),
+            slice_budget_waiver=getattr(args, "waive_slice_budget", None),
         ),
         carryover_blockers=list(raw_carryover) if raw_carryover else None,
     )

@@ -6,6 +6,8 @@
 
 ## 当前交付
 
+自动驾驶封存[提交变化和审查读取覆盖范围](delivery/graph-execution.md)，豁免硬性变更预算需要有记录的人工决定。
+
 审查者可[拆分大型本地差异](review/materials.md#拆分大型审查)，并查看测试质量提示。参见[源码检查](delivery/foundation-hardening.md#离线审查计划)。
 
 [架构检查](delivery/foundation-hardening.md#架构边界)覆盖跨包私有导入、核心调度与预设隔离、模块行数上限、过期标记及 SQLite 版本写入归属。
