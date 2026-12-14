@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Immutable review ledger round",
+  "type": "object", "additionalProperties": false,
+  "required": ["candidate_head", "source_digest", "baseline", "changes", "reviews"],
+  "properties": {
+    "candidate_head": {"type": "string", "pattern": "^[a-f0-9]{40}([a-f0-9]{24})?$"},
+    "source_digest": {"$ref": "#/$defs/digest"},
+    "baseline": {"type": "object", "required": ["repository", "base", "diff_base", "requirements", "scope"]},
+    "changes": {"type": "object"},
+    "reviews": {"type": "array", "minItems": 1, "items": {
+      "type": "object", "required": ["reviewer_instance", "run_id", "result_sha256", "source_digest", "manifest_digest",
+        "verdict", "findings", "dispositions", "provenance"],
+      "properties": {
+        "verdict": {"enum": ["approve", "request-changes"]},
+        "result_sha256": {"$ref": "#/$defs/digest"}, "manifest_digest": {"$ref": "#/$defs/digest"},
+        "source_digest": {"$ref": "#/$defs/digest"},
+        "provenance": {"type": "object", "required": ["effective_model", "effective_backend", "rotation_achieved"]},
+        "dispositions": {"type": "array", "items": {
+          "type": "object", "required": ["finding_id", "state", "evidence_refs"],
+          "properties": {"finding_id": {"$ref": "#/$defs/digest"}, "state": {"enum": ["open", "fixed", "verified", "disputed", "deferred"]}}
+        }},
+        "findings": {"type": "array", "items": {
+          "type": "object", "required": ["finding_id", "response_span", "reviewer_instance", "severity"],
+          "properties": {
+            "finding_id": {"$ref": "#/$defs/digest"}, "origin_id": {"$ref": "#/$defs/digest"},
+            "location_fingerprint": {"$ref": "#/$defs/digest"},
+            "response_span": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 0}}
+          }
+        }}
+      }
+    }}
+  },
+  "$defs": {"digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"}}
+}

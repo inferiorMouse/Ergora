@@ -6,6 +6,12 @@ The bundled presets cover specialist training optimization, closed-loop Stage-2 
 
 ## Engineering review
 
+The integrated Linux source run passed 922 tests across governance, presets, packets, Task MCP, projections, Autopilot, handoff and fallback provenance. Focused follow-ups rejected incompatible blind grants and verified that scoped packet paths respect exclusions. See [offline checks and navigation](../review/materials.md) and [re-review](../review/invoke-and-aggregate.md).
+
+Autopilot now supports cross-run engineering review, indexed patches and optional reads of the three frozen source views.
+
+The four core Skills lead with invariants and retain concrete examples. Architecture checks canonical ownership and compatibility paths. Test review requires a surviving oracle before pruning coverage. The offline preflight suite passed 857 Linux source cases. Local CLI runs exercised three successive candidates, a disputed objection and independent verification. Matched Python, Rust and C++/CUDA model trials remain pending.
+
 Engineering review can freeze offline preflight evidence and recommend an optional security Skill.
 
 The importer accepts existing SARIF 2.1.0 and check JSON. Only explicit Skill selection changes a leaf grant. Linux source checks exercised the combined byte ceiling, stale and edited reports, and all four dispatched prompts. The finding contract passed 854 selected tests including corrected fixture reruns. No external scanner ran.

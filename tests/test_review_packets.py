@@ -1518,3 +1518,83 @@ def test_review_preflight_combined_utf8_limit_and_order():
     assert preflight.summarize([larger]) == {"items": [], "omitted": 1}
     small = {"check_id": "b", "status": "failed"}
     assert preflight.summarize([row, small]) == preflight.summarize([small, row]) == {"items": [row], "omitted": 1}
+
+
+def test_diff_index_covers_canonical_rename_deletion_empty_mode_and_utf8(source, tmp_path):
+    from ergora.autopilot import _store
+
+    repo, _, options = source
+    (repo / "empty").touch()
+    (repo / "src/train.py").write_text("π = 1\n--- marker\n+++ marker\n")
+    git(repo, "add", ".")
+    git(repo, "update-index", "--chmod=+x", "caller.py")
+    options["head"] = commit(repo, "Change modes and content")
+    target = tmp_path / "material"
+    review_packets.prepare(repo, destination=target, **options)
+    packet = review_packets.read(target)["packet"]
+    patch = packet["source"]["diff"].encode()
+    index = _store.diff_index(packet)
+    rows = {row["path"]: row for row in index["files"]}
+    assert [*rows] == sorted(item["path"] for item in packet["changes"])
+    assert rows["src/old.py"]["ranges"] == rows["src/renamed.py"]["ranges"]
+    assert rows["src/deleted.py"]["deleted"] == 1
+    assert rows["caller.py"]["hunks"] == rows["empty"]["hunks"] == 0
+    assert rows["src/train.py"]["added"] == 3
+    sections = sorted({tuple(row["ranges"][0]) for row in rows.values()})
+    assert all(patch[a:b].startswith(b"diff --git ") for a, b in sections)
+    assert b"".join(patch[a:b] for a, b in sections) == patch
+    packet["source"]["diff"] += "diff --git a/unknown b/unknown\n"
+    assert "complete patch" in _store.diff_index(packet)["fallback"]
+
+
+def test_review_ledger_identity_spans_collisions_and_followup_evidence():
+    from ergora.development.review import findings, ledger
+    from ergora.identity import canonical_sha256
+
+    row = {"axis": "correctness", "severity": "P1", "file": "src/a.py", "line": 2,
+           "trigger": "Empty input", "summary": "Division by zero", "fix": "Check length",
+           "anchor_kind": "symbol", "anchor": "mean"}
+    identity = {"source_digest": "1" * 64, "manifest_digest": "2" * 64, "reviewer_instance": "root/correctness",
+                "run_id": "3" * 32, "result_sha256": "4" * 64}
+    preference = {**row, "severity": "P2", "summary": "Prefer another name"}
+    response = json.dumps({"evidence": ["证据"], "limitations": [], "findings": [row, preference]}, ensure_ascii=False, indent=2)
+    review = ledger.observation(response, identity, "request-changes")
+    first, second = review["findings"]
+    a, b = first["response_span"]
+    assert json.loads(response.encode()[a:b]) == row
+    key, hint = first["finding_id"], second["finding_id"]
+    assert key == canonical_sha256({**identity, "response_span": [a, b]}) and key != hint
+    assert first["location_fingerprint"] == second["location_fingerprint"] == ledger.location_fingerprint({**row, "line": 55})
+    prior = ledger.assigned([{"reviews": [review]}], "root/correctness")
+    assert set(prior) == {key, hint}
+
+    def gap(rows, dispositions, decision="request-changes"):
+        reply = json.dumps({"findings": rows, "evidence": [], "limitations": [], "dispositions": dispositions})
+        return findings.interpret(reply, axis="correctness", verdict=decision, prior=prior)[1]
+
+    resolution = {"finding_id": key, "state": "verified", "evidence_refs": ["a.py:55"]}
+    assert gap([], [], "approve") and not gap([], [resolution], "approve")
+    for state in ("open", "fixed", "disputed", "deferred"):
+        unresolved = {**resolution, "state": state}
+        assert gap([], [unresolved], "approve") and not gap([], [unresolved])
+        assert not gap([{**row, "origin_id": key, "basis": "unresolved"}], [unresolved])
+    escalation = {**row, "origin_id": hint, "basis": "new-evidence"}
+    assert gap([escalation], [resolution])
+    evidence = {"justification": "Changed public keyword", "contract_violation": "Keyword no longer accepted",
+                "material_consequence": "Existing caller raises", "evidence_refs": ["caller.py:3"]}
+    assert not gap([{**escalation, **evidence}], [resolution])
+    assert gap([{**escalation, **evidence, "basis": "regression"}], [resolution])
+    assert not gap([{**row, **evidence, "basis": "regression"}], [resolution])
+
+
+def test_ledger_keeps_shared_evidence_once_for_large_reviews():
+    from ergora.development.review import ledger
+    from ergora.identity import canonical_json_bytes
+
+    row = {"file": "module.py", "axis": "architecture", "severity": "P2", "summary": "Unclear owner", "fix": "Name owner"}
+    document = {"findings": [{**row, "line": n} for n in range(120)], "evidence": ["x" * 18_000], "limitations": []}
+    source = {"source_digest": "a" * 64, "manifest_digest": "b" * 64, "reviewer_instance": "root/architecture",
+              "run_id": "c" * 32, "result_sha256": "d" * 64}
+    observed = ledger.observation(json.dumps(document), source, "approve")
+    assert len(observed["findings"]) == 120
+    assert canonical_json_bytes(observed).count(document["evidence"][0].encode()) == 1

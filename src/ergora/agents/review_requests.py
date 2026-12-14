@@ -75,7 +75,7 @@ def _review_leaf(composition: dict, instance: str, packet: dict, *, role: str = 
     paths = {name for label in ("base", "diff_base", "head") for name in packet["source"][label]["files"]}
     for name in sorted(paths):
         wanted = "workspace/" + name
-        if not any(wanted == prefix or wanted.startswith(prefix + "/") for prefix in permissions["read"]):
+        if not workflow_definitions.scope_covers(wanted, permissions["read"]):
             raise ValueError("Review source exceeds the leaf read ceiling: " + name)
     return leaf
 

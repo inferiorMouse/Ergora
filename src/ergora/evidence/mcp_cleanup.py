@@ -118,7 +118,7 @@ def _valid_query(receipt: dict) -> bool:
 def _valid_slice(read: dict) -> bool:
     size, start, length = read.get("size"), read.get("offset"), read.get("bytes")
     return (read.keys() == {"uri", "kind", "sha256", "size", "offset", "bytes", "slice_sha256"}
-            and read["kind"] in ("external_artifact", "repo_file") and type(size) is int
+            and read["kind"] in ("external_artifact", "repo_file", "packet_file") and type(size) is int
             and type(start) is int and _bounded_int(start, size) and _bounded_int(length, min(MAX_OUTPUT_BYTES, size - start))
             and _digest(read["sha256"]) and _digest(read["slice_sha256"]))
 
@@ -126,7 +126,7 @@ def _valid_slice(read: dict) -> bool:
 def _check_external_event(event: dict) -> None:
     tool, read = event.get("tool"), event.get("read")
     query = tool == "query" and event.get("success") is True
-    mounted_read = isinstance(read, dict) and read.get("kind") in ("external_artifact", "repo_file")
+    mounted_read = isinstance(read, dict) and read.get("kind") in ("external_artifact", "repo_file", "packet_file")
     if not (query or mounted_read or "receipt_sha256" in event or "receipt" in event):
         return
     receipt = event.get("receipt") if query else read

@@ -3092,7 +3092,7 @@ def test_projection_artifact_subjects_packet_sources_sidecar_agreement_and_multi
         "packet_sha256": "d" * 64,
         "packet": {
             "repository": {"id": "demo", "object_format": "sha1", "comparison": "two-dot", "base": base_head, "diff_base": base_head, "head": new_head},
-            "changes": [{"status": "M", "path": "model.py"}],
+            "changes": [{"status": "M", "path": "model.py", "after": {"git_object": "d" * 40, "mode": "100644"}}],
             "context_paths": [],
             "requirements": {"name": "req.md", "sha256": "e" * 64, "text": "Keep parity."},
             "evidence": [{"name": "secret_check.log", "sha256": "f" * 64, "text": f"HEAD={'0' * 40}\ncheck output\n"}],

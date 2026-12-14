@@ -7463,3 +7463,58 @@ def test_context_file_cli_spills_text_with_bounded_navigation_and_size_guard(sco
         code.write_bytes(payload)
         with pytest.raises(ValueError, match=message):
             engine.start_run(state, raw_config=raw, options=engine.StartOptions(auto_advance=False))
+
+
+def test_optional_packet_sides_bind_divergent_commits_and_never_cover_required_bytes(scoped, tmp_path):
+    from fixtures.review_support import make_packet_source, packet_commit, packet_git
+
+    from ergora.autopilot import _projections, _store
+    from ergora.development.review import packets
+
+    _, prepared, _ = scoped
+    directory = tmp_path / "checkout"
+    directory.mkdir()
+    repo, anchor, options = make_packet_source(directory)
+    (repo / "src/train.py").write_text("def total():\n    return 'π'\n")
+    packet_git(repo, "add", ".")
+    options["head"] = packet_commit(repo, "Add example")
+    packet = tmp_path / "packet"
+    packets.prepare(repo, destination=packet, **options)
+    _, meta = _store._snapshot_review_packet(packet, staging=tmp_path / "artifacts")
+    shutil.rmtree(packet)
+    shutil.rmtree(repo)
+    run = {"initial_context": {"review_packet": meta}}
+    leaf = {"path": "root/inner/review", "permissions": {"read": ["workspace"]}}
+    projection = _projections.effective_run_projection(run, leaf)
+    grants = _store._packet_grants(tmp_path, run, leaf, projection)
+    narrow = {**leaf, "permissions": {"read": ["workspace/src"]}}
+    extra = {"attachment_scopes": {"src/deleted.py": {"exclude_projections": ["default"]}}}
+    restricted = {"projection_policy": _projections.PROJECTION_POLICY_V1, "config": {"inputs": {"extra": extra}},
+                  "initial_context": {**run["initial_context"], "extra": extra}}
+    selected = _store._packet_grants(tmp_path, restricted, narrow, projection)
+    assert "packet/head/src/train.py" in selected
+    assert all("/src/" in uri and not uri.endswith("deleted.py") for uri in selected)
+    assert "packet/head/src/deleted.py" not in grants
+    scope = task_mcp.freeze(prepared, "b" * 32, tmp_path / "side.json", external_artifacts=grants, max_response_bytes=4096)
+    with task_mcp.ResourceView.load(Path(scope["path"]), scope["sha256"]) as view:
+        base = view.read("packet/base/config.toml", start_line=1)
+        before = view.read("packet/diff_base/config.toml")
+        assert before["content"] == "target = 1\n" and before["commit"] == anchor
+        assert base["content"] == "target = 2\n" and base["commit"] == options["base"]
+        assert view.read("packet/diff_base/src/deleted.py")["content"] == "DELETE = True\n"
+        path = "packet/head/src/train.py"
+        assert view.read(path, max_bytes=3)["content"] == "def"
+        with pytest.raises(ValueError):
+            view.read(path, max_bytes=65537)
+        with pytest.raises(ValueError, match="Unknown task resource"):
+            view.read("packet/head/src/deleted.py")
+        result = view.read(path, symbol="total")
+        assert result["content"] == "def total():\n    return 'π'\n"
+        assert result["commit"] == options["head"] and result["packet_sha256"] == meta["packet_sha256"]
+        payload = {"content": [{"text": json.dumps(result)}]}
+        fields = task_mcp._audit_call(view, "read", True, payload, {"path": path, "symbol": "total"})
+        event = {"scope_sha256": scope["sha256"], "method": "tools/call", "success": True, **fields}
+        assert fields["read"]["bytes"] == len(result["content"].encode())
+        with pytest.raises(task_mcp.IncompleteResourceCoverageError):
+            task_mcp.verify_reads(view.document, json.dumps(event).encode())
+        assert view._read_spans == {}

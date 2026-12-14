@@ -874,6 +874,9 @@ class TestNativeQuotaProvenanceAndTamperResistance:
         # Handoff export & inspect preserve and verify review_provenance.
         exported = handoff.export_execution_handoff(state, completed["run_id"], kind="development-work")
         assert exported["acceptance"]["review_provenance"] == expected_prov
+        actual, = exported["acceptance"]["review_provenance"]
+        assert _provenance.achieved_rotation({"effective_model": "gpt-5.4"}, actual)
+        assert not _provenance.achieved_rotation({"effective_model": "claude-opus-4-6"}, actual)
         assert handoff.inspect_handoff(state, completed["run_id"], exported["handoff_id"]) == exported
 
         # Observer readback verifies quota retry + fallback events cleanly.

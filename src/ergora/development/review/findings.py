@@ -6,6 +6,7 @@ from typing import Any
 
 from ergora._paths import DATA_ROOT
 from ergora.configuration import validation
+from ergora.development.review import ledger
 from ergora.storage.assets import parse_json, relative_path
 
 _SCHEMA = json.loads((DATA_ROOT / "schemas/engineering-review-response.json").read_text(encoding="utf-8"))
@@ -40,7 +41,8 @@ def displayable(row: Any) -> bool:
     return bool(row["summary"].strip())
 
 
-def interpret(response: str | None, *, axis: str | None, verdict: str | None = None) -> tuple[list[dict], bool]:
+def interpret(response: str | None, *, axis: str | None, verdict: str | None = None,
+              prior: dict | None = None) -> tuple[list[dict], bool]:
     """Return display rows and a contract gap. Only engineering reviews require structured output."""
     if not response or not response.lstrip().startswith("{"):
         return [], axis is not None
@@ -64,16 +66,21 @@ def interpret(response: str | None, *, axis: str | None, verdict: str | None = N
         if row.get("axis") != axis or not valid_file(row["file"], row["line"]):
             gap = True
         row["axis"] = axis
-    blocking = any(row["severity"] in ("P0", "P1") for row in visible)
-    if verdict is not None and verdict != ("request-changes" if blocking else "approve"):
+    if prior is not None:
+        return visible, gap or not ledger.validate_followup(document, prior, verdict or "unknown")
+    if document.get("dispositions") or any("origin_id" in row or "basis" in row for row in visible):
         gap = True
-    return visible, gap
+    blocking = any(row["severity"] in ("P0", "P1") for row in visible)
+    expected = "request-changes" if blocking else "approve"
+    return visible, gap or (verdict is not None and verdict != expected)
 
 
-def contract_fields(workflow: dict, path: str, response: str | None, verdict: str | None) -> dict:
-    if not engineering(workflow):
+def contract_fields(run: dict, path: str, response: str | None, verdict: str | None) -> dict:
+    if not engineering(run.get("workflow")):
         return {}
-    _, gap = interpret(response, axis=path.rsplit("/", 1)[-1], verdict=verdict or "unknown")
+    history = run["initial_context"].get("prior_review")
+    _, gap = interpret(response, axis=path.rsplit("/", 1)[-1], verdict=verdict or "unknown",
+                       prior=ledger.assigned(history, path) if history else None)
     return {"review_contract_gap": True} if gap else {}
 
 

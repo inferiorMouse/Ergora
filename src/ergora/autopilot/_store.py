@@ -890,6 +890,7 @@ def _packet_head_diagnostics(documents: list[dict], head: str) -> list[dict]:
 def _snapshot_review_packet(
     packet_dir: Path,
     *,
+    staging: Path | None = None,
     max_entry_bytes: int = MAX_EVIDENCE_FILE_BYTES,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     verified = review_packets.read(packet_dir)
@@ -903,6 +904,7 @@ def _snapshot_review_packet(
     prefix = f"review-packet-{packet_sha[:12]}"
     context_entries, context_index = _packet_context_entries(packet, prefix, max_entry_bytes=max_entry_bytes)
     diagnostics = _packet_head_diagnostics(ev_docs, repo["head"])
+    index = diff_index(packet)
     summary_lines = [
         f"# Verified Review Packet ({packet_sha})",
         f"- repository: `{repo['id']}` (`{repo['object_format']}`)",
@@ -910,6 +912,8 @@ def _snapshot_review_packet(
         "- changed_files: " + (", ".join(f"{item['status']}:{item['path']}" for item in changes) or "(none)"),
         "- context_paths: " + (", ".join(contexts) or "(none)"),
         *context_index,
+        *_index_pages(index),
+        "When granted, read packet/{diff_base,base,head}/<path> with start_line or symbol. Read the complete patch.",
         f"- checks: {packet['coverage']['checks']}",
         *(f"- {item['code']}: {item['message']}" for item in diagnostics),
         "- evidence_docs: " + (", ".join(f"{doc['name']} (sha256={doc['sha256'][:12]})" for doc in ev_docs) or "(none)"),
@@ -964,6 +968,10 @@ def _snapshot_review_packet(
         "packet_sha256": packet_sha,
         "repository": dict(repo),
         "changed_paths": [str(item["path"]) for item in changes],
+        "requirements_sha256": req["sha256"],
+        "head_changes": {item["path"]: item["after"] for item in changes},
+        "diff_index": index,
+        **({"inventory_sha256": _freeze_packet_sides(staging, verified)} if staging else {}),
         "context_paths": contexts,
         "checks": packet["coverage"]["checks"],
         "diagnostics": diagnostics,
@@ -1848,20 +1856,117 @@ def _advance_hunk_line(line: str, old_rem: int, new_rem: int) -> tuple[bool, int
     return False, 0, 0
 
 
-def _extract_unified_diff_paths(lines: Iterable[str]) -> list[str]:
-    paths: list[str] = []
+def _patch_lines(lines: Iterable[str]):
     old_rem = new_rem = 0
     for line in lines:
-        if old_rem > 0 or new_rem > 0:
+        if old_rem or new_rem:
             consumed, old_rem, new_rem = _advance_hunk_line(line, old_rem, new_rem)
             if consumed:
+                yield "body", line
                 continue
         if (match := _HUNK_HEADER_RE.match(line)) is not None:
             old_rem = 1 if match.group(2) is None else int(match.group(2))
             new_rem = 1 if match.group(4) is None else int(match.group(4))
-            continue
-        paths.extend(_extract_diff_line_paths(line))
-    return paths
+            yield "hunk", line
+        else:
+            yield "header", line
+
+
+def _extract_unified_diff_paths(lines: Iterable[str]) -> list[str]:
+    return [path for kind, line in _patch_lines(lines) if kind == "header" for path in _extract_diff_line_paths(line)]
+
+
+def _patch_sections(diff: str):
+    section = None
+    offset = 0
+    for kind, line in _patch_lines(diff.split("\n")):
+        if kind == "header" and line.startswith("diff --git "):
+            if section:
+                yield section, offset
+            section = {"start": offset, "paths": _parse_diff_git_header(line[11:]), "hunks": 0,
+                       "added": 0, "deleted": 0, "rename": []}
+        elif kind == "header" and section and line.startswith(("rename from ", "rename to ")):
+            section["rename"].extend(_extract_diff_line_paths(line))
+        elif kind == "hunk" and section:
+            section["hunks"] += 1
+        elif section and kind == "body":
+            section["added"] += int(line.startswith("+"))
+            section["deleted"] += int(line.startswith("-"))
+        offset += len(line.encode()) + 1
+    if section:
+        yield section, offset - 1
+
+
+def diff_index(packet: dict) -> dict:
+    """Map canonical paths to half-open byte ranges in the unchanged, rename-aware textual patch."""
+    source = packet["source"]
+    inventory = {item["path"]: item["status"] for item in packet["changes"]}
+    rows = {}
+    fallback = {"diff_sha256": source["diff_sha256"], "fallback": "ambiguous index: read complete patch", "files": []}
+    for section, end in _patch_sections(source["diff"]):
+        pair, rename = section["paths"], section["rename"]
+        if len(pair) != 2 or (not rows and section["start"]):
+            return fallback
+        if pair[0] != pair[1]:
+            if rename != pair or [inventory.get(p) for p in pair] != ["D", "A"]:
+                return fallback
+        elif rename:
+            return fallback
+        for path in dict.fromkeys(pair):
+            if path not in inventory or path in rows:
+                return fallback
+            rows[path] = {"path": path, "status": inventory[path], "ranges": [[section["start"], end]],
+                          **{k: section[k] for k in ("hunks", "added", "deleted")}}
+    if rows.keys() != inventory.keys():
+        return fallback
+    return {"diff_sha256": source["diff_sha256"], "files": [rows[path] for path in sorted(rows)]}
+
+
+def _index_pages(index: dict) -> list[str]:
+    rows = index["files"]
+    pages = ["diff_index (UTF-8 bytes, half-open, navigation only)"]
+    for offset in range(0, max(1, len(rows)), 100):
+        page = {**index, "files": rows[offset:offset + 100],
+                "next_offset": offset + 100 if offset + 100 < len(rows) else None}
+        pages.append(canonical_json_bytes(page).decode())
+    return pages
+
+
+def _freeze_packet_sides(staging: Path, verified: dict) -> str:
+    source = verified["packet"]["source"]
+    root = staging / "packet"
+    root.mkdir(mode=0o700, parents=True)
+    for oid, blob in source["blobs"].items():
+        write_atomic_bytes(root / oid, blob["text"].encode(), mode=0o400, exclusive=True)
+    files = {}
+    for side in ("diff_base", "base", "head"):
+        for path, row in source[side]["files"].items():
+            oid = row["git_object"]
+            blob = source["blobs"][oid]
+            files[f"packet/{side}/{path}"] = {"commit": source[side]["commit"], "git_object": oid,
+                                              "sha256": blob["sha256"], "size": len(blob["text"].encode()),
+                                              "packet_sha256": verified["packet_sha256"]}
+    write_immutable_record(root / "inventory.json", files)
+    fsync_directory(root)
+    return canonical_sha256(files)
+
+
+def _packet_grants(directory: Path, run: dict, leaf: dict, projection: _projections.LeafProjection) -> dict:
+    packet = run["initial_context"].get("review_packet", {})
+    pin = packet.get("inventory_sha256")
+    if not pin or projection.strip_repo_view:
+        return {}
+    root = directory / "artifacts/packet"
+    files = decode_record(read_raw(root / "inventory.json", 4_000_000))
+    if canonical_sha256(files) != pin:
+        raise ValueError("Frozen packet inventory differs from admission")
+    grants = {}
+    for uri, entry in files.items():
+        path = uri.split("/", 2)[2]
+        if (workflow_definitions.scope_covers("workspace/" + path, leaf["permissions"]["read"])
+                and _projections.attachment_visible_for_leaf(run, leaf, path, projection=projection)):
+            grants[uri] = {**entry, "root": str(root)}
+    return grants
 
 
 def _extract_captured_header_candidates(header_lines: list[str]) -> list[str]:
@@ -2099,6 +2204,7 @@ def leaf_read_grants(
         _projections.check_exposed_paths_for_leaf(
             check_run, leaf, view_paths, projection=projection, label="Repository view",
         )
+    external.update(_packet_grants(directory, run, leaf, projection))
     return external or None, view
 
 
@@ -2241,7 +2347,7 @@ def snapshot_initial_context(
     options = options or StartOptions()
     max_entry_bytes = MAX_SPILLED_EVIDENCE_BYTES if artifact_staging is not None else MAX_EVIDENCE_FILE_BYTES
     packet_entries, packet_meta = (
-        _snapshot_review_packet(options.review_packet, max_entry_bytes=max_entry_bytes)
+        _snapshot_review_packet(options.review_packet, staging=artifact_staging, max_entry_bytes=max_entry_bytes)
         if options.review_packet is not None
         else ([], None)
     )

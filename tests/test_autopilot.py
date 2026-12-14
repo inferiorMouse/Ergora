@@ -8296,6 +8296,9 @@ def test_repo_view_packet_head_config_and_cli(tmp_path, capsys):
     selected = {**config, "inputs": {"repo_view": view}}
     with pytest.raises(ValueError, match="packet-head requires --review-packet"):
         engine.start_run(state, raw_config=selected)
+    with pytest.raises(ValueError, match="view differs from packet head"):
+        engine.start_run(state, raw_config=selected,
+                         options=engine.StartOptions(review_packet=directory, repo_view=anchor, auto_advance=False))
     run = engine.start_run(state, raw_config=selected, options=engine.StartOptions(review_packet=directory, auto_advance=False))
     file = tmp_path / "review.json"
     file.write_text(json.dumps(config))
@@ -9435,6 +9438,11 @@ def test_preflight_reopens_frozen_attestation_with_explicit_skill_and_four_leave
     assert run["admission"]["preflight_sha256"] == bundle["bundle_sha256"]
     assert set(run["admission"]["leaf_skills"]) == {_CORRECTNESS}
     assert len(run["leaves"]) == 4 and all(leaf["review_requirement"] == "required" for leaf in run["leaves"])
+    blind = {**_REVIEW_CONFIG, "inputs": {"extra": {"leaf_projections": {"correctness": "blind_problem_brief"}}}}
+    for choice in ({"preflight": output}, {"prior_review": run["run_id"]}):
+        with pytest.raises(ValueError, match="Blind leaf root/correctness"):
+            engine.start_run(state, raw_config=blind,
+                             options=engine.StartOptions(review_packet=packet, auto_advance=False, **choice))
     output.unlink()
     checks.unlink()
     for ticket in _prepare_review_inputs(state, run):

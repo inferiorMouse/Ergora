@@ -741,7 +741,8 @@ def materialize_sealed_repo_view(
 
 
 def scope_tools(external_artifacts: dict | None, repo_view: dict | None) -> list[str]:
-    return sorted([*TOOLS, *(["query"] if external_artifacts else []), *(["grep", "outline"] if repo_view is not None else [])])
+    queries = any(not uri.startswith("packet/") for uri in external_artifacts or {})
+    return sorted([*TOOLS, *(["query"] if queries else []), *(["grep", "outline"] if repo_view is not None else [])])
 
 
 class ScopeMounts(TypedDict, total=False):
@@ -878,7 +879,7 @@ def _read_payload(ctx: _ReadContext, chunk: bytes, *, binary: bool = False, line
         "uri": ctx.uri,
         "sha256": ctx.details["sha256"],
         "size": ctx.size,
-        **{k: ctx.details[k] for k in ("commit", "overlay_sha256") if k in ctx.details},
+        **{k: ctx.details[k] for k in ("commit", "overlay_sha256", "git_object", "packet_sha256") if k in ctx.details},
         "offset": ctx.offset,
         "encoding": "base64" if binary else "utf-8",
         "content": base64.b64encode(chunk).decode("ascii") if binary else chunk.decode("utf-8"),
@@ -1044,6 +1045,23 @@ def _fit_read_payload(ctx: _ReadContext) -> dict:
     return _fit_binary_payload(ctx, bounded=bounded)
 
 
+def _mount_grants(document: dict, leaf: dict, external_artifacts: dict | None, repo_view: dict | None) -> dict | None:
+    packet_files = {uri: grant for uri, grant in (external_artifacts or {}).items() if uri.startswith("packet/")}
+    if packet_files:
+        if any(not workflows.scope_covers("workspace/" + uri.split("/", 2)[-1], leaf["permissions"]["read"])
+               for uri in packet_files):
+            raise ValueError("Packet sources exceed the workspace read grant")
+        document["packet_files"] = packet_files
+        external_artifacts = {k: v for k, v in (external_artifacts or {}).items() if k not in packet_files}
+    if external_artifacts:
+        document["external_artifacts"] = external_artifacts
+    if repo_view is not None:
+        if "workspace" not in leaf["permissions"]["read"]:
+            raise ValueError("Repository view requires an explicit workspace read grant")
+        document["repo_view"] = repo_view
+    return external_artifacts
+
+
 def freeze(prepared: dict, run_id: str, destination: Path, *, reference_input: bool = False,
            **mounts: Unpack[ScopeMounts]) -> dict:
     """Consume an already-verified input and freeze only the selected structural chain."""
@@ -1065,12 +1083,7 @@ def freeze(prepared: dict, run_id: str, destination: Path, *, reference_input: b
                 "files": dict(sorted(entries.items()))}
     if max_response_bytes is not None:
         document["max_response_bytes"] = max_response_bytes
-    if external_artifacts is not None:
-        document["external_artifacts"] = external_artifacts
-    if repo_view is not None:
-        if "workspace" not in leaf["permissions"]["read"]:
-            raise ValueError("Repository view requires an explicit workspace read grant")
-        document["repo_view"] = repo_view
+    external_artifacts = _mount_grants(document, leaf, external_artifacts, repo_view)
     document["tools"] = scope_tools(external_artifacts, repo_view)
     if inventory is not None:
         document["inventory_root"] = workflows.inventory_locator(Path(prepared["path"]), prepared["inventory_root"])
@@ -1081,7 +1094,7 @@ def freeze(prepared: dict, run_id: str, destination: Path, *, reference_input: b
         destination.with_name(run_id + ".queries").mkdir(mode=0o700, exist_ok=True)
     write_atomic_bytes(destination, encoded, mode=0o600, exclusive=True)
     return {"path": str(destination), "sha256": hashlib.sha256(encoded).hexdigest(),
-            "files": len(entries) + len(external_artifacts or {}) + len((repo_view or {}).get("files", {})),
+            "files": len(entries) + len(document.get("packet_files", {})) + len(external_artifacts or {}) + len((repo_view or {}).get("files", {})),
             "input_digest": prepared["digest"], "instance": leaf["path"]}
 
 
@@ -1367,6 +1380,7 @@ MAX_EXTERNAL_ARTIFACTS = 32
 
 def remaining_external_slots(grants: dict) -> int:
     """Count sealed workspace members separately from ordinary artifact grants."""
+    grants = {uri: entry for uri, entry in grants.items() if not uri.startswith("packet/")}
     ordinary = 0
     for uri, descriptor in grants.items():
         match = re.fullmatch(r"workspace/evidence-([A-Za-z0-9_-]{1,64})/.+", uri)
@@ -1586,6 +1600,7 @@ class ResourceView:
                                       for uri, handle in document["files"].items()})
             else:
                 self._load_inline_files(document, scope)
+            self._mount_packet(document.get("packet_files", {}))
             self._index_evidence_selectors()
             self._validate_list_entry_limits()
         except BaseException:
@@ -1601,6 +1616,34 @@ class ResourceView:
 
     def __exit__(self, *_exc: object) -> None:
         self.close()
+
+    def _mount_packet(self, files: dict) -> None:
+        self.packet_files = files
+        identities = {}
+        paths = set()
+        commits = {}
+        origins = set()
+        for uri, entry in files.items():
+            definition_bundles.relative_path(uri, "Packet source")
+            _, side, path = uri.split("/", 2)
+            paths.add(path)
+            origins.add((entry["root"], entry["packet_sha256"]))
+            if uri in self.contents or uri in self.external or not Path(entry["root"]).is_absolute():
+                raise ValueError("Invalid or overlapping packet source grant")
+            identity = entry["sha256"], entry["size"]
+            if (identities.setdefault(entry["git_object"], identity) != identity
+                    or commits.setdefault(side, entry["commit"]) != entry["commit"] or len(origins) > 1):
+                raise ValueError("Inconsistent packet source identity")
+        if len(paths) > 500 or sum(size for _, size in identities.values()) > _MAX_RESOURCE_BYTES:
+            raise ValueError("Oversized review packet grant")
+
+    def _content(self, path: str):
+        if path in self.external:
+            return self.external[path]
+        if path not in self.contents and (entry := self.packet_files.get(path)):
+            self.contents[path] = _SnapshotResource(Path(entry["root"]), entry["git_object"], entry["size"],
+                                                    entry["sha256"], sealed=True)
+        return self.contents[path]
 
     def _load_inline_files(self, document: dict, scope: Path | None) -> None:
         total = 0
@@ -1632,7 +1675,7 @@ class ResourceView:
             "uri": name,
             "sha256": entry.get("sha256", "0" * 64),
             "size": size,
-            **{k: entry[k] for k in ("commit", "overlay_sha256") if k in entry},
+            **{k: entry[k] for k in ("commit", "overlay_sha256", "git_object", "packet_sha256") if k in entry},
             "offset": max(0, size - 1),
             "encoding": "utf-8",
             "content": "X" if size else "",
@@ -1647,7 +1690,7 @@ class ResourceView:
         return _serialized_response_bytes(probe)
 
     def _validate_list_entry_limits(self) -> None:
-        all_names = self.contents.keys() | self.external.keys()
+        all_names = self.contents.keys() | self.external.keys() | self.packet_files.keys()
         worst_next = max(len(all_names), 1000)
         for name in all_names:
             entry = self._list_entry(name)
@@ -1715,6 +1758,9 @@ class ResourceView:
         return cls(read_scope(path, expected), scope=path)
 
     def _list_entry(self, name: str) -> dict:
+        if entry := self.packet_files.get(name):
+            return {"uri": name, "kind": "packet_file", "inlined_in_prompt": False,
+                    **{k: v for k, v in entry.items() if k != "root"}}
         if name in self.repo_files:
             return {"uri": name, **self.repo_files[name], "kind": "repo_file", "inlined_in_prompt": False,
                     **{k: v for k, v in self.document["repo_view"].items() if k in ("commit", "overlay_sha256")}}
@@ -1767,7 +1813,12 @@ class ResourceView:
             part.isidentifier() for part in symbol.split(".")
         ):
             raise ValueError("Expected a qualified symbol name")
-        if path in self.external and path.startswith("context/"):
+        if path in self.packet_files:
+            entry = self.packet_files[path]
+            if entry["size"] > _MAX_OUTLINE_BYTES:
+                raise ValueError("Packet file exceeds outline limit. Use line ranges.")
+            _, rows = self._cached_declarations(self._content(path), entry["size"], entry["sha256"], path.endswith((".py", ".pyi")))
+        elif path in self.external and path.startswith("context/"):
             resource = self.external[path]
             source = resource.handle["provenance"].get("source")
             size = resource.handle["size_bytes"]
@@ -1791,9 +1842,9 @@ class ResourceView:
             definition_bundles.relative_path(path, "Task MCP")
         contracts.validate(offset, {"type": "integer", "minimum": 0}, "List offset")
         contracts.validate(max_entries, {"type": "integer", "minimum": 1, "maximum": 100}, "List page size")
-        names = [name for name in sorted(self.contents.keys() | self.external.keys()) if not path or name.startswith(path + "/")]
+        names = [name for name in sorted(self.contents.keys() | self.external.keys() | self.packet_files.keys()) if not path or name.startswith(path + "/")]
         if path and not names and not (path == "repo" and "repo_view" in self.document):
-            if path in self.contents or path in self.external:
+            if path in self.contents or path in self.external or path in self.packet_files:
                 raise ValueError(f"File supplied to list. Call read(path={path!r}) instead.")
             raise ValueError("Unknown task resource directory")
         if offset > len(names):
@@ -1870,11 +1921,11 @@ class ResourceView:
 
     def _resolve_read_uri(self, path: str) -> str:
         canonical = self._evidence_selectors.get(path, path)
-        if canonical not in self.contents and canonical not in self.external:
+        if canonical not in self.contents and canonical not in self.external and canonical not in self.packet_files:
             hint = ""
             if len(path) <= 512:
                 definition_bundles.relative_path(path, "Task MCP")
-                candidates = sorted(self.contents.keys() | self.external.keys() | self._evidence_selectors.keys())
+                candidates = sorted(self.contents.keys() | self.external.keys() | self.packet_files.keys() | self._evidence_selectors.keys())
                 matches = get_close_matches(path, candidates, n=1)
                 if matches:
                     matched = self._evidence_selectors.get(matches[0], matches[0])
@@ -1922,7 +1973,7 @@ class ResourceView:
         if max_bytes is not None:
             contracts.validate(max_bytes, {"type": "integer", "minimum": 1, "maximum": _PAGE_BYTES}, "Read page size")
         effective_max_bytes = _PAGE_BYTES if max_bytes is None else max_bytes
-        content = self.external[canonical] if canonical in self.external else self.contents[canonical]
+        content = self._content(canonical)
         details = self._list_entry(canonical)
         if isinstance(content, _GitBlobResource):
             details = {**details, "sha256": content.sha256}
@@ -2400,8 +2451,9 @@ def _audit_call(view: ResourceView, name: str, success: bool, payload: dict, arg
                    else base64.b64decode(returned["content"], validate=True))
         read = {key: returned[key] for key in ("uri", "sha256", "size", "offset")}
         read["bytes"] = len(content)
-        if read["uri"] in view.external or read["uri"] in view.repo_files:
-            kind = "repo_file" if read["uri"] in view.repo_files else "external_artifact"
+        if kind := view._list_entry(read["uri"]).get("kind"):
+            if kind not in ("packet_file", "external_artifact", "repo_file"):
+                raise ValueError("Unknown mounted read kind")
             read.update(kind=kind, slice_sha256=hashlib.sha256(content).hexdigest())
             fields["receipt_sha256"] = canonical_sha256(read)
         fields["read"] = read
@@ -2883,6 +2935,24 @@ def _verified_repo_operation(event: dict, verifier: _GitAuditVerifier | None, re
     return True
 
 
+def _verified_packet_read(event: dict, files: dict, snapshots: dict) -> bool:
+    read = event.get("read")
+    if not isinstance(read, dict) or read.get("kind") != "packet_file":
+        return False
+    delivered = _validated_read_range(files, event)
+    if delivered is None:
+        raise ValueError("Missing packet read receipt")
+    uri, (start, end) = delivered
+    entry = files[uri]
+    if uri not in snapshots:
+        snapshots[uri] = _SnapshotResource(Path(entry["root"]), entry["git_object"], entry["size"], entry["sha256"], sealed=True)
+    op = event.get("operation", {})
+    if (op.get("offset") != start or op.get("uri") != uri
+            or hashlib.sha256(snapshots[uri].read(start, end)).hexdigest() != read.get("slice_sha256")):
+        raise ValueError("Packet slice differs from its fixed scope")
+    return True
+
+
 def _scoped_reads(scope: dict, events: list[dict]):
     """Validate scoped calls and yield inline resource ranges eligible for mandatory coverage."""
     repo = scope.get("repo_view", {})
@@ -2900,7 +2970,8 @@ def _scoped_reads(scope: dict, events: list[dict]):
                     raise ValueError("Operation audit differs from its fixed scope")
             if event.get("success") is not True or _external_delivery(event, scope.get("external_artifacts", {})):
                 continue
-            if _verified_repo_operation(event, git_verifier, repo_files, snapshots, repo):
+            if (_verified_packet_read(event, scope.get("packet_files", {}), snapshots)
+                    or _verified_repo_operation(event, git_verifier, repo_files, snapshots, repo)):
                 if event["tool"] == "read":
                     # Repository reads need delivery proof but never count as attachment spans.
                     yield event["read"]["uri"], None, event["operation"]["output_sha256"]

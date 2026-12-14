@@ -4159,3 +4159,56 @@ def test_large_operator_evidence_admission_and_sealed_parts(tmp_path, monkeypatc
     blob.write_bytes(b"[]")
     with pytest.raises(ValueError, match="differs from the admitted snapshot"):
         engine.inspect_run(state, run["run_id"])
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+def test_engineering_review_ledger_reopens_native_dissent_across_candidates(tmp_path, monkeypatch):
+    from fixtures.review_support import make_packet_source, packet_commit, packet_git
+
+    from ergora.development.review import packets
+
+    repo, _, options = make_packet_source(tmp_path)
+    state = State(tmp_path / "state")
+    projects.create(state, "demo-proj", repo)
+    _install_stub_backends(tmp_path, monkeypatch)
+    config = _training_run_config(workflow="engineering-review", auto_accept=True)
+    config["budget"]["wall_seconds"] = 240
+    config["inputs"] = {}
+    row = {"file": "src/train.py", "axis": "correctness", "line": 1, "severity": "P1",
+           "trigger": "Empty batch underflows", "summary": "Reject empty batch", "fix": "Check length"}
+
+    def start(index, prior, state_name):
+        directory = tmp_path / f"packet-{index}"
+        if index > 1:
+            (repo / "src/train.py").write_text(f"VALUE = {index + 1}\n")
+            packet_git(repo, "add", ".")
+            options["head"] = packet_commit(repo, f"Change candidate {index}")
+        packets.prepare(repo, destination=directory, **options)
+        clean = {"findings": [], "evidence": [], "limitations": []}
+        response = {**clean, "findings": [row]} if prior is None else {
+            **clean, "dispositions": [{"finding_id": key, "state": state_name, "evidence_refs": ["src/train.py:1"]}]}
+        result = {"decision": "approve" if state_name == "verified" else "request-changes",
+                  "summary": "Reviewed candidate", "artifacts": {"response": json.dumps(response)}}
+        ok = {"decision": "approve", "summary": "Checked", "artifacts": {"response": json.dumps(clean)}}
+        _write_stub_cli(tmp_path / "stub-bin", "claude", f"""import sys, json
+prompt = sys.stdin.read()
+result = {result!r} if 'Target Leaf: root/correctness ' in prompt else {ok!r}
+print(json.dumps({{"type": "result", "structured_output": result, "is_error": False}}))
+""")
+        return engine.start_run(state, raw_config=config,
+            options=engine.StartOptions(review_packet=directory, prior_review=prior))
+
+    first = start(1, None, "open")
+    assert first["status"] == "awaiting_acceptance", first.get("stop_reason")
+    original = first["acceptance_report"]["review_ledger"]
+    key, = original["states"]
+    assert original["states"][key] == "open"
+    second = start(2, first["run_id"], "disputed")
+    assert second["status"] == "awaiting_acceptance"
+    assert second["acceptance_report"]["review_ledger"]["states"] == {key: "disputed"}
+    third = start(3, second["run_id"], "verified")
+    assert third["status"] == "completed", third.get("stop_reason")
+    history = third["acceptance_report"]["review_ledger"]
+    assert history["states"] == {key: "verified"} and len(history["rounds"]) == 3
+    assert history["rounds"][0] == original["rounds"][0]
+    assert engine.inspect_run(state, first["run_id"])["acceptance_report"]["review_ledger"] == original

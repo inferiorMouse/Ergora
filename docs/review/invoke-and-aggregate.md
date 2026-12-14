@@ -32,6 +32,19 @@ For the second pass, start a new `engineering-review` run against the updated pa
 
 The switch assigns the preset’s correctness and test-quality models to `architecture` and `code-quality`, and vice versa. It sets the provider, model and effort for those four leaves, preserves their modes and timeouts, and records the switch in `routing.backend_reason`. Check the frozen routes with `--no-advance`. Other presets reject this option. Each pass must verify previous fixes and regressions against its own candidate.
 
+### Recheck earlier objections
+
+```sh
+ergora workflow autopilot start ./review.json --review-packet ./updated-packet \
+  --prior-review PREVIOUS_RUN_ID --swap-review-models
+```
+
+Use a new candidate in the same project with unchanged requirements, comparison baseline and review scope. Supply the previous Autopilot run ID. Autopilot reopens the original native receipts and projects the previous head, changed remediation paths and assigned observations. The acceptance report records `review_ledger`. Each finding ID hashes the source, manifest, reviewer instance, Agent run, result digest and original UTF-8 byte span. Use `origin_id` to link a later observation. Location fingerprints only suggest possible matches. Check `rotation_achieved` against effective model families after fallback. Blind reviewers cannot receive preflight or prior review evidence. Admission rejects those combinations.
+
+Before reporting P0/P1, try to refute the trigger against guards and callers. Include a nonblank `trigger` in each blocking finding. P2 may omit it. Exact display grouping preserves distinct triggers. A malformed response preserves dissent and usable siblings, and prevents acceptance.
+
+In `artifacts.response`, include `dispositions` for all assigned unresolved blockers. Each item supplies `finding_id`, `state` and nonempty `evidence_refs`. Only `verified` clears a blocker. Use `fixed` for a claimed correction awaiting verification. The states `open`, `disputed` and `deferred` also block. For a continuing blocker use `basis: unresolved` with its origin. A remediation regression or new decisive in-scope evidence requires `basis` of `regression` or `new-evidence`, plus `justification`, `contract_violation`, `material_consequence` and `evidence_refs`. Escalating a linked P2 requires new evidence. Reviewers never execute remediation commands.
+
 ## Hand off to domain or specialist review leaves
 
 Install `engineering-review` for four reviews of the same candidate covering architecture, code quality, correctness and test quality. For pretraining or posttraining, attach the relevant Skill to a [custom reviewer](training.md). Each leaf inherits the expertise, complete materials and permissions of its frozen composition.

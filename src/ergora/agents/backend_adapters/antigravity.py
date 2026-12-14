@@ -612,6 +612,9 @@ def _task_scope_files(scope: Path, document: dict) -> list[Path]:
         else:
             root = Path(repo_view["root"])
             files.extend(check_input_path(root / relative_input_path(name), root) for name in repo_view.get("files", {}))
+    for entry in document.get("packet_files", {}).values():
+        root = Path(entry["root"])
+        files.append(check_input_path(root / entry["git_object"], root))
     for resource in document.get("external_artifacts", {}).values():
         handle = resource["handle"]
         root, tables = Path(resource["grant_root"]), Path(resource["block_table_dir"])

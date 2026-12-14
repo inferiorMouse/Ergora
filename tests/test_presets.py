@@ -26,7 +26,7 @@ _PRESETS_ROOT = workflows._PRESETS
 _SPECIALIST_PRESET = 'training-optimization'
 _PRESET_BUNDLE_DIGESTS = {
     _SPECIALIST_PRESET: '6d726c45183bba0526b90fd5fa9acf3d48311c3a3d7ff5de8806e729d001c82f',
-    'engineering-review': '17e84a35afbc48470bb0e4b9c1674c777f3e1b99e208cc4d14790ca2840de89e',
+    'engineering-review': '745f27bb6dc73a08f1657901db91bd2bdf6da0bd58d0e666bc837d9e4bccdc83',
     'training-flow-map': 'c6afec989dc24759960bf4e9d31742c02665593c98b63642e1354d8cb4ef082f',
     'evidence-report': '1cf391dcfd0a22a56f1fadf9bcb924bb932c0952dc2d22272c6be3cb55ebf694',
     'optimization-report': 'a7a0c2dc172fbc74149ffc509a99da9f5090e0a3d2c37c8cb8bbd761f0b6424f',
@@ -813,7 +813,7 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
     installed = workflows.install_preset(state, 'engineering-review')
     assert workflows.install_preset(state, 'engineering-review') == installed
     assert installed['runtime'] == 'review-leaves' and installed['execution_authorized'] is False
-    assert installed['root']['id'] == 'ergora-orthogonal-review' and installed['root']['version'] == '1.0.15'
+    assert installed['root']['id'] == 'ergora-orthogonal-review' and installed['root']['version'] == '1.0.16'
 
     root = workflows.get(state, installed['root']['id'], installed['root']['version'])['definition']
     assert root['limits']['concurrency'] == 4
@@ -848,26 +848,26 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
     expected_leaves = {
         'root/architecture': (
             'ergora-architecture-reviewer',
-            '1.0.7',
+            '1.0.8',
             ('1 -> 2 -> N', 'Single write-ownership', 'verified active caller',
              'use read-only `grep` over the frozen repository view when granted', 'coverage gap'),
         ),
         'root/code-quality': (
             'ergora-code-quality-reviewer',
-            '1.0.6',
+            '1.0.7',
             ('Guard proportionality and stacked fallbacks', 'P0/P1-cleared subtraction',
              'Deduplicate formatting or lint findings against a successful, in-scope tool receipt',
              'Delegate cross-repo peer/canonical-owner `grep` only when an `architecture` reviewer is covering the run'),
         ),
         'root/correctness': (
             'ergora-correctness-quality-reviewer',
-            '1.0.7',
+            '1.0.8',
             ('Spec compliance and target reachability', 'recompute verdicts from frozen artifacts',
              'Numerical, GPU, and distributed invariants', 'terminal-state/exit receipts'),
         ),
         'root/test-quality': (
             'ergora-test-quality-reviewer',
-            '1.0.6',
+            '1.0.7',
             ('Real-entrypoint seams and contract-parity replay', 'CRLF/LF', 'collected 0', 'tampered display projections'),
         ),
     }

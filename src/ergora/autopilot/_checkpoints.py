@@ -187,7 +187,7 @@ def _acceptance_leaf_entry(
     }
     synthetic = _store.live_runner_outcome(ctx, run, path) if node.get("status") == "completed" else None
     if synthetic is not None:
-        row.update(findings.contract_fields(run["workflow"], path, synthetic.response_excerpt, synthetic.verdict))
+        row.update(findings.contract_fields(run, path, synthetic.response_excerpt, synthetic.verdict))
         if synthetic.trial is not None:
             row["trial"] = synthetic.trial
         elif _store.is_optimization_loop(run) and path == "root/execute":
@@ -207,7 +207,7 @@ def _acceptance_leaf_entry(
                 err_row = {**row, "status": "unverified", "verdict": None,
                            "summary": f"Original receipt verification failed for {path}: {cached_err}"}
                 return err_row, None, False
-            row.update({k: cached_receipt[k] for k in ("trial", "advisory_observations", "review_contract_gap") if k in cached_receipt})
+            row.update({k: cached_receipt[k] for k in ("trial", "advisory_observations", "review_contract_gap", "review_observation") if k in cached_receipt})
             eff = (cached_receipt.get("backend"), cached_receipt.get("model"))
             return {**row, "summary": cached_receipt["summary"], "verdict": cached_receipt["verdict"]}, eff, False
     try:
@@ -216,7 +216,7 @@ def _acceptance_leaf_entry(
         err_row = {**row, "status": "unverified", "verdict": None,
                    "summary": f"Original receipt verification failed for {path}: {error}"}
         return err_row, None, False
-    row.update({k: receipt[k] for k in ("trial", "advisory_observations", "review_contract_gap") if k in receipt})
+    row.update({k: receipt[k] for k in ("trial", "advisory_observations", "review_contract_gap", "review_observation") if k in receipt})
     eff = (receipt.get("backend"), receipt.get("model"))
     return {**row, "summary": receipt["summary"], "verdict": receipt["verdict"]}, eff, False
 
@@ -733,6 +733,10 @@ def build_acceptance_report(
         "review_provenance": review_provenance,
         "leaf_results": leaf_rows,
     }
+    if history := _provenance.review_ledger(run, leaf_rows, review_provenance):
+        report["review_ledger"] = history
+        for row in leaf_rows:
+            row.pop("review_observation", None)
     report.update(incumbent_fields(run))
     if retained := _retained_rejections(run, leaves, review_verdicts):
         report["retained_rejections"] = retained

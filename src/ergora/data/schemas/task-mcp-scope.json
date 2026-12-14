@@ -53,6 +53,21 @@
         "not": {"anyOf": [{"required": ["git_dir"]}, {"required": ["common_dir"]}, {"required": ["tree_sha"]}, {"required": ["inventory_sha256"]}]}
       }
     },
+    "packet_files": {
+      "type": "object", "maxProperties": 1500,
+      "propertyNames": {"type": "string", "pattern": "^packet/(head|diff_base|base)/.+$", "maxLength": 1100},
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false,
+        "required": ["root", "packet_sha256", "commit", "git_object", "size", "sha256"],
+        "properties": {
+          "root": {"type": "string", "minLength": 1, "maxLength": 4096},
+          "packet_sha256": {"$ref": "#/$defs/digest"}, "sha256": {"$ref": "#/$defs/digest"},
+          "commit": {"type": "string", "pattern": "^[a-f0-9]{40}([a-f0-9]{24})?$"},
+          "git_object": {"type": "string", "pattern": "^[a-f0-9]{40}([a-f0-9]{24})?$"},
+          "size": {"type": "integer", "minimum": 0, "maximum": 10000000}
+        }
+      }
+    },
     "external_artifacts": {
       "type": "object", "maxProperties": 128,
       "propertyNames": {"type": "string", "minLength": 1, "maxLength": 1100},

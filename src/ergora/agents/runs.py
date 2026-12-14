@@ -467,7 +467,8 @@ def _verify_task_mcp_common(
     path = directory / (run_id + ".scope.json")
     digest = native["scope"].get("sha256")
     scope = task_mcp.read_scope(path, digest)
-    repo, external = scope.get("repo_view"), scope.get("external_artifacts")
+    repo = scope.get("repo_view")
+    external = {**scope.get("external_artifacts", {}), **scope.get("packet_files", {})}
     grant = task_mcp_grant_digest(external_artifacts=external, repo_view=repo)
     wall = run.get("wall_grant_sha256")
     reservation = _wall_reservation(state, run_id)

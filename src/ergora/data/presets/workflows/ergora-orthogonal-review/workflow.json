@@ -1,14 +1,14 @@
 {
   "schema_version": 1,
   "id": "ergora-orthogonal-review",
-  "version": "1.0.15",
+  "version": "1.0.16",
   "description": "Gather four orthogonal engineering reviews (macro architecture, micro code quality, behavioral correctness, and test quality) of the same exact candidate.",
   "resources": [
     {
       "id": "ergora-orthogonal-review-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "3a1a266a9e7c13dc97565a8bb2ab434b5654f017585cb7ce143cfdf2fb95f5cc"
+      "sha256": "5fdf608741ecbe81b22f009063a83d6c4dad7521119eb92765f2c88bf8d41223"
     }
   ],
   "permissions": {
@@ -42,8 +42,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-architecture-reviewer",
-        "version": "1.0.7",
-        "digest": "8104740a0bbc8248cf52ddb618d5bfa54b41b459d5967d9eee1b6cbd8e150d78"
+        "version": "1.0.8",
+        "digest": "d82468284bb28e9de60a3c1bb16dc6f03cc9b064f8cde6cfd3a96da51ba7dff0"
       },
       "role": "reviewer",
       "depends_on": [],
@@ -68,8 +68,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-correctness-quality-reviewer",
-        "version": "1.0.7",
-        "digest": "6e656566dfca45746f7781dc621074408af3c6c2cf25a7bdcc8faafe7f4b45fd"
+        "version": "1.0.8",
+        "digest": "c84b0e45ce9a83f2b62380a274046acbdaa4a420f711fde3655dd8e35b365e0c"
       },
       "role": "reviewer",
       "depends_on": [],
@@ -94,8 +94,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-code-quality-reviewer",
-        "version": "1.0.6",
-        "digest": "171909958e409d726dbf9bf4c219647c3eb56e160ac746a730eea9778c9f9784"
+        "version": "1.0.7",
+        "digest": "4a1a5ff119c273dfab3981415407af66483c33ec3451b919d91a966af98bfb81"
       },
       "role": "reviewer",
       "depends_on": [],
@@ -120,8 +120,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-test-quality-reviewer",
-        "version": "1.0.6",
-        "digest": "dceda1a5b1ac42b4a35a72e0d4b7a944267268d0d2f880c3113ca05449dadcaf"
+        "version": "1.0.7",
+        "digest": "87f0658cfb2859d2cfcd7135abf07685d5adf3c9b25303392675fe3db9fef037"
       },
       "role": "reviewer",
       "depends_on": [],

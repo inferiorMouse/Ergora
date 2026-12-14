@@ -4,6 +4,22 @@ English · [简体中文](../zh-CN/review/materials.md) · [Documentation](../RE
 
 `ergora run review` saves exact local Git changes as a complete, offline-readable packet. It can also read an explicit GitHub / GitLab PR / MR source and bind it to the same source packet. Material collection and review input preparation require no Agent login, project registration, database, or Temporal; actual model calls use the existing composition entry point. See [coverage, limitations, and further review](invoke-and-aggregate.md#coverage-limitations-and-further-review) for complete reports and the scope of remote comments.
 
+## Optional offline checks
+
+```sh
+ergora run review import-preflight --packet ./review-packet --sarif ./report.sarif --output ./preflight.json
+ergora workflow autopilot start ./review.json --review-packet ./review-packet --preflight ./preflight.json \
+  --leaf-skill root/correctness=ergora-security-review
+```
+
+Use a reviewer-only config. Repeat `--sarif` for SARIF 2.1.0 or `--checks` for JSON such as `{"checks":[{"check_id":"tests","status":"passed","executed":12}]}`. The importer reads up to 64 reports totaling 10 MB. It runs no scanner and follows no remote references. Keep the output outside the packet directory. Select `--subject head` for a repository view at the candidate head. Otherwise the subject defaults to the packet digest. Match `--review-scope verified-ci` to the review config when applicable.
+
+The bundle binds packet, candidate, subject, scope and report hashes. The sorted summary includes omitted counts within 16,384 UTF-8 bytes. Missing reports increment `unavailable`. Imported reports are `operator_attestation` with `authority_effect: none`. Only independently verified fixed checks can certify coverage. Admission lists paths and reasons in `security_surface_touched`. The optional Skill is pinned only on explicit selection. Four reviewers remain required.
+
+## Navigate the frozen comparison
+
+The summary's `diff_index` maps canonical changes to zero-based half-open UTF-8 byte ranges in the patch. A rename can share one range across two paths. If indexing is ambiguous, read the full patch. In Task MCP with workspace read access, use `read("packet/diff_base/src/model.py", start_line=20)` for the actual comparison point, `packet/base/` for the target tip and `read("packet/head/src/model.py", symbol="Model.step")` for the candidate. Missing or excluded files are unavailable. Each page is at most 65,536 bytes subject to the response limit. Symbol lookup is limited to 256 KiB and 512 declarations. Metadata and side reads earn no mandatory patch coverage.
+
 ## Prepare materials
 
 First install a version containing this command using the [installation manual](../install/linux.md), and confirm `ergora run review --help` is available. Python 3.11+ and Git 2.43+ are required, and the source repository must already contain all required local objects; this command does not fetch. Requirements and optional original check files must be NUL-free UTF-8 files; original line endings are preserved.

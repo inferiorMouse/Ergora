@@ -12,7 +12,7 @@ from typing import Any
 
 from ergora.autopilot import _rounds, _workspace, benchmark
 from ergora.definitions import workflows as workflow_definitions
-from ergora.development.review import preflight
+from ergora.development.review import ledger, preflight
 from ergora.identity import canonical_sha256
 
 PROJECTION_POLICY_V1 = "leaf-projection-v1"
@@ -1696,6 +1696,13 @@ def project_reviewer_factual_manifest(
     if "review_scope" in extra:
         contract["review_scope"] = extra["review_scope"]
     subject, candidate = _build_subject_section(run, extra, ws_list)
+    context = run.get("initial_context", {})
+    if context.get("review_packet", {}).get("requirements_sha256"):
+        subject["review_candidate_sha256"] = canonical_sha256(ledger.candidate(context))
+    if context.get("prior_review"):
+        if has_attachment_exclusions(run, effective_run_projection(run, leaf)):
+            raise ValueError("Cannot expose prior review obligations across attachment exclusions")
+        subject["re_review"] = ledger.brief(context, leaf["path"])
     if bundle := reviewer_preflight(run, leaf, ws_list):
         subject["preflight"] = bundle
     checks = _project_checks(

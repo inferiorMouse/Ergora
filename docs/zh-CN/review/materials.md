@@ -4,6 +4,22 @@
 
 `ergora run review` 会将精确的本地 Git 变更保存为完整、可离线读取的材料包（packet）。它还可以读取显式指定的 GitHub / GitLab PR / MR 来源，并将其绑定到同一个来源材料包中。材料采集和审查输入准备不需要 Agent 登录、项目登记、数据库或 Temporal；实际的模型调用通过现有的组合入口执行。有关完整报告以及远端评论的适用范围，请参阅[调用并汇总冻结的审查者](invoke-and-aggregate.md#覆盖范围限制与进一步审查)。
 
+## 可选离线检查
+
+```sh
+ergora run review import-preflight --packet ./review-packet --sarif ./report.sarif --output ./preflight.json
+ergora workflow autopilot start ./review.json --review-packet ./review-packet --preflight ./preflight.json \
+  --leaf-skill root/correctness=ergora-security-review
+```
+
+配置应只包含审查者。可重复使用 `--sarif` 导入 SARIF 2.1.0，或用 `--checks` 导入形如 `{"checks":[{"check_id":"tests","status":"passed","executed":12}]}` 的 JSON。最多读取 64 份报告，共计 10 MB。导入器不执行扫描器，也不访问远程引用。输出必须放在材料包目录外。使用候选提交的仓库视图时选 `--subject head`，否则默认使用材料包摘要。验证范围也应与配置一致，需要时指定 `--review-scope verified-ci`。
+
+预检包绑定材料包、候选、检查对象、范围和报告摘要。排序后的汇总含省略数，限 16,384 个 UTF-8 字节。缺失的报告计入 `unavailable`。导入报告标为 `operator_attestation` 和 `authority_effect: none`，只有独立核实的固定检查可证明覆盖。准入预览在 `security_surface_touched` 列出路径和原因。只有显式选择才固定可选技能，四个审查者仍全部必需。
+
+## 浏览冻结的对比材料
+
+摘要的 `diff_index` 将规范变更映射到补丁中从零开始、左闭右开的 UTF-8 字节区间。重命名的两个路径可共用区间。索引有歧义时查看完整补丁。拥有工作区读取权限时，可通过 Task MCP 用 `read("packet/diff_base/src/model.py", start_line=20)` 查看实际对比起点，用 `packet/base/` 查看目标分支末端，用 `read("packet/head/src/model.py", symbol="Model.step")` 查看候选。缺失或排除的文件不可读。每页最多 65,536 字节，仍受响应上限约束。符号查询限 256 KiB 和 512 个声明。元数据和单侧读取都不抵扣必读补丁覆盖。
+
 ## 准备材料
 
 首先按照[安装手册](../install/linux.md)安装包含此命令的版本，并确认 `ergora run review --help` 可用。需要 Python 3.11+ 和 Git 2.43+，且源仓库必须已包含所有必需的本地对象；此命令不会执行 fetch。需求文档与可选的原始检查文件必须是不含 NUL 字节的 UTF-8 文件，原始换行符会被保留。

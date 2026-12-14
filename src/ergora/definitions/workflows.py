@@ -1040,14 +1040,14 @@ def _permissions(value: dict) -> None:
             raise ValueError(f"Network permission requires a canonical HTTP(S) origin: {origin}")
 
 
-def _covered(path: str, scopes: list[str]) -> bool:
+def scope_covers(path: str, scopes: list[str]) -> bool:
     return any(PurePosixPath(path).is_relative_to(PurePosixPath(scope)) for scope in scopes)
 
 
 def within(request: dict, ceiling: dict, path: str) -> None:
     for access in ("read", "write"):
         for name in request[access]:
-            if not _covered(name, ceiling[access]):
+            if not scope_covers(name, ceiling[access]):
                 raise ValueError(f"Permission exceeds ancestor/project at {path}: {access} {name}")
     if request["shell"] and not ceiling["shell"]:
         raise ValueError(f"Permission exceeds ancestor/project at {path}: shell")
@@ -1285,7 +1285,7 @@ def _materials(inherited: list[dict], document: dict, kind: str, path: str, atta
 def _readable(materials: list[dict], permissions: dict, path: str) -> None:
     for resource in materials:
         for source in resource["sources"]:
-            if not _covered(source["uri"], permissions["read"]):
+            if not scope_covers(source["uri"], permissions["read"]):
                 raise ValueError(f"Required inherited resource is not readable at {path}: {source['uri']}")
 
 

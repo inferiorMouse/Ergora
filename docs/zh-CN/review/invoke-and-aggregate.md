@@ -32,6 +32,19 @@ Round 1 审查（2+2 四轴） -> 外部执行器修复全部 P0/P1 -> Round 2 �
 
 该选项将预设中 `correctness` 和 `test-quality` 的模型分别与 `architecture` 和 `code-quality` 的模型互换。它设置四个叶节点的提供方、模型和推理强度，保留各叶节点的模式和超时，并在 `routing.backend_reason` 中记录切换原因。可用 `--no-advance` 核对冻结后的路由。其他预设拒绝该选项。每轮都要针对本轮候选核验前序修复和回归。
 
+### 复核既有异议
+
+```sh
+ergora workflow autopilot start ./review.json --review-packet ./updated-packet \
+  --prior-review PREVIOUS_RUN_ID --swap-review-models
+```
+
+在同一项目选择新候选，保持原始需求、比较基线和验证范围不变。提供上轮自动驾驶运行 ID。系统重读原生回执，向审查者提供前次提交、修复涉及的路径及分派的问题。验收报告中的 `review_ledger` 以来源、清单、审查实例、Agent 运行、结果摘要和原始 UTF-8 字节区间的散列标识各条问题。后续观察通过 `origin_id` 显式关联。位置指纹只提示可能匹配。按回退后实际模型家族核对 `rotation_achieved`。 盲审叶节点无法接收预检或上轮证据，准入会拒绝这两种组合。
+
+上报 P0/P1 前，先根据保护条件和调用方尝试反证。每个阻断问题都需写明非空白的 `trigger`，P2 可省略。精确展示分组保留不同触发条件。响应有误时保留异议和可用条目，并阻止验收。
+
+在 `artifacts.response` 的 `dispositions` 中逐一回应分派的未解决阻断问题，每项提供 `finding_id`、`state` 和非空的 `evidence_refs`。只有 `verified` 可解除阻断。已声称修复但未核实时用 `fixed`，其余 `open`、`disputed`、`deferred` 也保持阻断。原问题未解决用 `basis: unresolved` 并关联原问题。修复引起的回归或范围内的新决定性证据分别用 `regression` 或 `new-evidence`，并填写 `justification`、`contract_violation`、`material_consequence` 和 `evidence_refs`。关联的 P2 升级必须有新证据。审查者不执行修复命令。
+
 ## 移交至领域或专项审查叶节点
 
 安装 `engineering-review`，对同一候选执行架构、代码质量、行为正确性与测试质量审查。审查预训练或后训练时，可为[自定义定义](training.md)添加领域 Skill。每个叶节点的专长、祖先材料和权限由冻结组合决定。

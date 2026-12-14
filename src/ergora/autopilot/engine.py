@@ -28,6 +28,7 @@ from ergora.autopilot import (
     _evidence,
     _owner_receipts,
     _projections,
+    _provenance,
     _scheduler,
     _store,
     _workspace,
@@ -58,7 +59,7 @@ from ergora.autopilot._types import (
     StartOptions,
 )
 from ergora.configuration import catalog
-from ergora.development.review import preflight
+from ergora.development.review import findings, ledger, preflight
 from ergora.evidence.mcp_cleanup import require_same_git_repository
 from ergora.execution.capabilities import execution_capability_matrix
 from ergora.improvement import lessons, rsi_policy
@@ -1117,6 +1118,47 @@ def _freeze_execution_capabilities(admission: dict, bound: graphs.BoundRoundOpti
         admission["execution_capabilities"] = rows
 
 
+def _check_review_inputs(stub: dict, opts: StartOptions) -> None:
+    if opts.preflight is None and opts.prior_review is None:
+        return
+    for leaf in stub["leaves"]:
+        projection = _projections.effective_run_projection(stub, leaf)
+        if projection.mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF:
+            raise ValueError(f"Blind leaf {leaf['path']} cannot receive preflight or prior review evidence")
+        if opts.prior_review and _projections.has_attachment_exclusions(stub, projection):
+            raise ValueError("Cannot expose prior review obligations across attachment exclusions")
+
+
+def _admit_review_context(state: State, run_id: str | None, config: dict, context: dict, root: dict) -> None:
+    if findings.engineering(root) and "review_packet" in context:
+        ledger.candidate({**context, "repo_view": config["inputs"].get("repo_view", {})})
+    if run_id is None:
+        return
+    directory, prior = _store.load_run_state(state, run_id)
+    if (not findings.engineering(root) or not findings.engineering(prior["workflow"])
+            or prior["project"] != config["project"] or "review_packet" not in context
+            or prior["status"] not in ("awaiting_acceptance", "completed", "aborted")):
+        raise ValueError("Select a settled engineering review of the same project and a new packet")
+    report = prior.get("acceptance_report") or {}
+    if not report.get("review_ledger"):
+        raise ValueError("Prior review lacks a complete original ledger")
+    leaves = _store.bind_frozen_review_requirements(directory, prior, complete=True)
+    receipts = []
+    for leaf in leaves:
+        original = _agent_receipts.verify_agent_leaf(state, prior, leaf)
+        _dispatch.verify_opening_rendering(original.task, prior, leaf,
+            _dispatch.OpeningAttempt(original.dispatch_round, original.receipt["agent_run_id"]), original.supplied_input["request"])
+        receipts.append(original.receipt)
+    _store.verify_report_reviewer_verdicts(run_id, report, {leaf["path"]: leaf for leaf in leaves}, receipts)
+    _provenance.verify_report_review_provenance(directory, prior, report, receipts)
+    rounds = report["review_ledger"]["rounds"]
+    current = ledger.candidate(context)
+    if (current["baseline"] != rounds[0]["baseline"]
+            or any(record["candidate_head"] == current["candidate_head"] for record in rounds)):
+        raise ValueError("Re-review requires an unchanged baseline and requirements with a new candidate")
+    context["prior_review"] = rounds
+
+
 def _prepare_start_admission(
     state: State,
     config: dict[str, Any],
@@ -1163,12 +1205,14 @@ def _prepare_start_admission(
     if _projections.is_reviewer_only_workflow(stub_run):
         config["inputs"]["extra"] = profiles.normalize_extra(config["inputs"]["extra"], reviewer_only=True)
     _projections.validate_run_projections(stub_run)
+    _check_review_inputs(stub_run, opts)
     project_skills = _resolve_project_skills(state, stub_run)
     options = _round_options(previewed, config, effective_leaves, opts)
     mode_diags = _resolve_leaf_modes(project, previewed, options, stub_run, native=opts.leaf_runner is None)
     initial_context, repo_paths = _freeze_start_context(
         config, project, (effective_leaves, admission_meta), opts, artifacts,
     )
+    _admit_review_context(state, opts.prior_review, config, initial_context, previewed["root"])
     packet = ({"directory": str(opts.review_packet.absolute()), "packet_sha256": initial_context["review_packet"]["packet_sha256"]}
               if opts.review_packet else None)
     leaf_modes = {leaf["path"]: _dispatch.effective_leaf_mode(config, leaf["path"], run=stub_run)

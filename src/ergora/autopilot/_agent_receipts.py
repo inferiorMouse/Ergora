@@ -22,7 +22,7 @@ from ergora.autopilot._types import (
     RunVerificationPolicy,
 )
 from ergora.definitions import workflows as workflow_definitions
-from ergora.development.review import findings
+from ergora.development.review import findings, ledger
 from ergora.evidence import agent_sources
 from ergora.storage.assets import decode_record, parse_json, read_regular_bytes
 from ergora.storage.state import State
@@ -125,6 +125,7 @@ def requires_mcp_receipt(run: dict, leaf: dict) -> bool:
     context = run["initial_context"]
     return ("owner_clock" in run or bool(_store.spilled_context(context, leaf))
             or leaf["path"] in (run.get("admission") or {}).get("mandatory_skill_attachments", ())
+            or context.get("review_packet", {}).get("inventory_sha256") is not None
             or bool(_store.spilled_evidence(context)) or bool(scoped_evidence(run, leaf["path"]))
             or ("repo_view" in context and "workspace" in leaf["permissions"]["read"])
             or requires_candidate_repo_view(run, leaf))
@@ -1031,7 +1032,15 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict, *, require_policy: bo
         "backend": binding.get("tool"), "model": binding.get("model"), "verdict": verdict, "summary": summary or "(completed)",
         "verified": True, **scope,
     }
-    receipt.update(findings.contract_fields(run["workflow"], path, response_text(document), verdict))
+    response = response_text(document)
+    receipt.update(findings.contract_fields(run, path, response, verdict))
+    if (response and verdict and findings.engineering(run.get("workflow")) and not receipt.get("review_contract_gap")
+            and (packet := run["initial_context"].get("review_packet"))):
+        receipt["review_observation"] = ledger.observation(response, {
+            "source_digest": packet["packet_sha256"], "manifest_digest": run["manifest_digest"],
+            "reviewer_instance": path, "run_id": run_id, "result_sha256": receipt["result_sha256"],
+        }, verdict)
+        receipt["review_observation"]["effort"] = binding.get("reasoning_effort", binding.get("effort"))
     receipt.update(trial_fields(path, payload))
     return VerifiedLeafReceipt(receipt, document, supplied, task, dispatch_round)
 

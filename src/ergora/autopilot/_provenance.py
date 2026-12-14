@@ -13,6 +13,7 @@ import ergora.configuration.catalog as catalog
 import ergora.definitions.workflows as workflow_definitions
 from ergora.agents.backend_adapters.quota import PROVIDER_QUOTA_EXHAUSTED
 from ergora.autopilot import _events
+from ergora.development.review import ledger
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256, decode_record, read_raw
 
 QUOTA_DECISION_KIND = PROVIDER_QUOTA_EXHAUSTED
@@ -440,6 +441,8 @@ def verify_report_review_provenance(
                 target_round=target_round if type(target_round) is int else None,
             )
         )
+    if report.get("review_ledger") != review_ledger(run, verified_receipts, expected):
+        raise ValueError("Review ledger differs from verified original receipts")
     if "review_provenance" not in report:
         if _allow_historical_omitted_provenance(run_dir, run, expected):
             return expected
@@ -525,3 +528,31 @@ def validate_fallback_binding(
         mode=leaf_mode,
     )
     return candidate
+
+
+def achieved_rotation(previous: dict, current: dict) -> bool:
+    """Count only observed transitions between known model families."""
+    def family(entry: dict) -> str | None:
+        model = entry.get("effective_model")
+        if not isinstance(model, str):
+            return None
+        return next((name for name in ("gpt", "gemini", "claude") if model.startswith(name + "-")), None)
+
+    original, actual = family(previous), family(current)
+    return bool(original and actual and original != actual)
+
+
+def review_ledger(run: dict, receipts: list[dict], provenance: list[dict]) -> dict | None:
+    if not receipts or not all(item.get("review_observation") for item in receipts):
+        return None
+    context = run["initial_context"]
+    prior = context.get("prior_review", [])
+    previous = {row["reviewer_instance"]: row["provenance"] for row in prior[-1]["reviews"]} if prior else {}
+    routes = {item["node"]: item for item in provenance}
+    reviews = []
+    for item in receipts:
+        path = item["node"]
+        actual = routes[path]
+        route = {**actual, "rotation_achieved": achieved_rotation(previous.get(path, {}), actual)}
+        reviews.append({**item["review_observation"], "provenance": route})
+    return ledger.append(prior, ledger.candidate(context), reviews)

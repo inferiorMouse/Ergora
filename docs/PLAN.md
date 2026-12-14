@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+Autopilot now supports cross-run engineering review, indexed patches and optional reads of the three frozen source views.
+
 Engineering review can freeze [offline preflight evidence](delivery/bundled-presets.md#engineering-review) and recommend an optional security Skill.
 
 Engineering review requires a concrete trigger for each P0/P1. A malformed response or contradictory approval prevents acceptance.

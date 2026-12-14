@@ -13,6 +13,7 @@ from typing import Any
 from ergora.autopilot import engine, handoff, profiles, supervisor
 from ergora.definitions.workflows import presets_by_id
 from ergora.development.review import findings as review_findings
+from ergora.development.review import ledger
 from ergora.storage.assets import parse_json, read_raw, write_atomic_text
 from ergora.storage.state import State, resolve_home
 
@@ -486,7 +487,11 @@ def _format_review_findings(run: dict, state: State | None) -> list[str]:
         if leaf.get("role") == "reviewer" and node.get("status") == "completed":
             path, run_id = leaf["path"], node.get("last_run_id")
             axis = path.rsplit("/", 1)[-1] if review_findings.engineering(workflow) else None
-            rows, malformed = review_findings.interpret(_review_response(run, node, state), axis=axis, verdict=node.get("verdict"))
+            history = run.get("initial_context", {}).get("prior_review")
+            rows, malformed = review_findings.interpret(
+                _review_response(run, node, state), axis=axis, verdict=node.get("verdict"),
+                prior=ledger.assigned(history, path) if history else None,
+            )
             if malformed:
                 lines.append(f"  Warning: malformed JSON findings from {_clean_inline(path)} ({_clean_inline(run_id)})")
             findings.extend({**row, "leaf": path, "agent_run_id": run_id} for row in rows)
@@ -831,6 +836,7 @@ def _register_run_parsers(ops: Any) -> None:
     )
     start_cmd.add_argument("--leaf-skill", action="append", metavar="LEAF=SELECTOR",
                            help="Attach a bundled <skill-id> or project:<name>@<sha256> to a full Agent leaf path (repeatable)")
+    start_cmd.add_argument("--prior-review", help="Reopen original reviewer receipts from an earlier Autopilot run ID")
     start_cmd.add_argument("--preflight", type=Path, help="Freeze a review preflight bundle alongside --review-packet")
     start_cmd.add_argument("--swap-review-models", action="store_true",
                             help="Exchange the two model families across engineering-review axes for this run")
@@ -1181,7 +1187,7 @@ def _handle_start(state: State, args: Any) -> int:
     stream_format = str(getattr(args, "stream_format", "human"))
     on_event = _build_stream_callback(stream_enabled, stream_format)
     overrides = {key: getattr(args, key, None) for key in ("goal", "mode", "wall_seconds", "max_concurrency",
-                                                            "max_rounds", "review_packet", "preflight", "repo_view", "owner_receipts", "swap_review_models",
+                                                            "max_rounds", "review_packet", "preflight", "prior_review", "repo_view", "owner_receipts", "swap_review_models",
                                                             "workspace_dir", "codex_config")}
     acceptance_args = getattr(args, "acceptance_arg", None)
     acceptance_iso = getattr(args, "acceptance_isolation", None)
