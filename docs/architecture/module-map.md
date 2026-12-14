@@ -21,6 +21,12 @@ The 14 top-level Python packages under `src/ergora/` have the following owners. 
 |[runtime](../../src/ergora/runtime/)|Process supervision, budget clocks, GPU leases and local/k8s JobRunner implementations|
 |[storage](../../src/ergora/storage/)|Atomic file and SQLite state, locking and content identity|
 
+## Graph execution
+
+`graph.kernel.RoundPlan` validates the frozen dependency graph, including nested workflow entry and completion. It resolves leaf dependencies, blocked outputs and the scope of a revision. `RoundFrame` binds ports and tracks completed, waiting and active nodes. `run_round` fills available slots in manifest order, checks STOP between submissions and drains both worker pools before returning.
+
+`agents.graphs` verifies standalone reservations and reconstructs original port values during recovery. `autopilot._scheduler` persists attempts, checks operator gates and owns workspace locks. Both supply reservation, dispatch, settlement and control callbacks. The coordinator has no dependency on either caller.
+
 ## Durable external operations
 
 `storage.state.State` opens SQLite in WAL mode with `synchronous=FULL`, foreign keys and explicit transactions. `autopilot.external_ops` uses the existing STRICT `external_operations` table. A short `BEGIN IMMEDIATE` transaction commits the run, leaf, attempt, unique operation key, request digest, provider, process identity (PID, start time and boot ID) and fencing epoch. The initial state is `waiting_external` with a null handle. A second transaction binds the returned handle and sets `running_external`. Provider calls occur outside both transactions.

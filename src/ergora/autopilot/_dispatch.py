@@ -40,6 +40,7 @@ from ergora.autopilot import (
     profiles,
     tool_nodes,
 )
+from ergora.autopilot._rounds import incumbent_at, trial_slots
 from ergora.autopilot._types import (
     DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
     MAX_SUMMARY_CHARS,
@@ -884,7 +885,7 @@ def format_upstream_evidence(
         validated_flow_map = validated_flow_map or required_flow_producer == path
         if entry.reference is not None:
             references.append(entry.reference)
-        if entry.original is not None and path in (benchmark.JOB, benchmark.DESIGN):
+        if entry.original is not None:
             benchmark_receipts[path] = entry.original
     if required_flow_producer is not None and not validated_flow_map:
         raise FlowMapBlockError(
@@ -1288,7 +1289,7 @@ def _opening_task(
     attempt_run_id: str | None = None,
     live_dispatch: bool = False,
 ) -> LeafTask:
-    if not live_dispatch and _store.is_optimization_loop(run):
+    if not live_dispatch and trial_slots(run):
         run = {**run, **_round_snapshot(run, dispatch_round)}
     budget = run["config"]["budget"] if live_dispatch else _agent_receipts._effective_budget_for_leaf(run, leaf)
     header = _agent_receipts.task_header(
@@ -1306,24 +1307,25 @@ def _task_bytes(lines: list[str]) -> bytes:
 
 def _benchmark_diagnostic_context(run, path, receipts):
     rule = run["config"].get("loop", {})
-    if "benchmark" not in rule or path not in (benchmark.DESIGN, benchmark.REVIEW):
+    if "benchmark" not in rule:
         return {}
-    required = (benchmark.JOB, benchmark.DESIGN) if path == benchmark.REVIEW else (benchmark.JOB,)
-    if any(key not in receipts or receipts[key].dispatch_round != run["round"] for key in required):
+    job, planner, reviewer = benchmark.slots(run["leaves"], rule)
+    required = (job, planner) if path == reviewer["path"] else (job,)
+    if any(item["path"] not in receipts or receipts[item["path"]].dispatch_round != run["round"] for item in required):
         raise LeafAdmissionRejectionError(path, "benchmark context requires original receipts from the current round")
-    observed = _agent_receipts.benchmark_response(receipts[benchmark.JOB])
+    observed = _agent_receipts.benchmark_response(receipts[job["path"]])
     diagnostic = observed["trial"]["parameters"]["mode"] == "diagnostic"
     grant = rule["benchmark"]
     context = {}
     if diagnostic:
         context = {"diagnostic_stdout_sha256": observed["receipt"], "candidates_sha256": benchmark.candidates_sha256(grant)}
-    if path == benchmark.REVIEW:
-        original = receipts[benchmark.DESIGN]
+    if path == reviewer["path"]:
+        original = receipts[planner["path"]]
         try:
             design = _agent_receipts.benchmark_response(original)
         except ValueError as error:
             raise LeafAdmissionRejectionError(path, f"invalid design artifacts.response: {error}") from error
-        key_error = None if diagnostic else benchmark.trial_key_error(original.task, benchmark.DESIGN, design)
+        key_error = None if diagnostic else benchmark.trial_key_error(original.task, "design", design)
         if problem := key_error or benchmark.design_error(design, grant["candidates"]):
             raise LeafAdmissionRejectionError(path, problem)
         if diagnostic and "ceiling_reached" in design:
@@ -1352,7 +1354,7 @@ _WORKSPACE_ENV_HEADING = "Workspace Execution Environment:"
 
 
 def _sample_campaign_time(run: dict, ctx: ExecContext, leaf: dict, policy: dict, window_started: float | None) -> None:
-    if not _store.is_optimization_loop(run) or leaf["path"] != "root/execute":
+    if not (slots := trial_slots(run)) or leaf["path"] != slots.writer:
         return
     remaining = remaining_wall_seconds(run, ctx, window_started)
     _, hard, _ = compute_leaf_timeouts({k: v["value"] for k, v in policy.items()}, remaining)
@@ -1382,8 +1384,8 @@ def _workspace_env_prefix_lines(run: dict[str, Any], leaf: dict[str, Any], dispa
     if idle_cap:
         parts.append(f"inactivity_timeout_seconds={idle_cap}")
     experiment = []
-    if _store.is_optimization_loop(run):
-        head, _ = _store.incumbent_at(run, dispatch_round)
+    if slots := trial_slots(run):
+        head, _ = incumbent_at(run, dispatch_round, slots)
         experiment = [
             f"- Working incumbent HEAD: {head}",
             "- Optionally put up to two brief planner leads in the JSON response array advisory_observations.",
@@ -1434,26 +1436,25 @@ def _workspace_task_lines(run: dict[str, Any], leaf: dict[str, Any], round_evide
     return ws_lines
 
 
-def _benchmark_feedback_lines(run: dict[str, Any], diagnostic: dict | None, *, response_contract: bool) -> list[str]:
+def _benchmark_feedback_lines(run: dict[str, Any], diagnostic: dict | None) -> list[str]:
     lines = ["", _FEEDBACK_HEADING, _benchmark_context(run, diagnostic or {})]
-    if response_contract:
-        lines.append(
-            'Set artifacts.response to a JSON-encoded string containing one object with exactly the fields below. '
-            'This benchmark contract overrides generic Skill card fields. Omit prose, fences and wrappers. '
-            r'A trial design result looks like {"artifacts":{"response":"{\"candidate\":\"<64-hex-sha256>\"}"}}. '
-            'Select the granted successor '
-            'for the next Job. The review object is {"candidate":"<same successor>","metrics":{...}}. '
-            'Score the Job that just ran under the configured metric. Use {} for unscored trials. '
-            'In diagnostic mode use those same objects to continue. To report a ceiling, design supplies '
-            '{"ceiling_reached":<decision card>} and review supplies {"metrics":{...},"verdict":"ceiling-reached",'
-            '"ceiling_sha256":"<card digest>","evidence":"<raw stream digest>"}. Both may also include the same '
-            'candidate as a fallback successor. The card contains current_best (copy the incumbent), '
-            'physical_bottleneck (observed_bound, unit, model, evidence), and a nonempty relaxations array '
-            '(constraint, proposed_change, expected_headroom, unit, assumptions, source per entry). '
-            'The reviewer sets the outer decision to "approve" when the measurement, comparison and successor '
-            'selection (or verified ceiling) are valid, including seed, OOM and regression rounds. '
-            'Use "request-changes" for an invalid measurement, mismatched metric or invalid successor.'
-        )
+    lines.append(
+        'Set artifacts.response to a JSON-encoded string containing one object with exactly the fields below. '
+        'This benchmark contract overrides generic Skill card fields. Omit prose, fences and wrappers. '
+        r'A trial design result looks like {"artifacts":{"response":"{\"candidate\":\"<64-hex-sha256>\"}"}}. '
+        'Select the granted successor '
+        'for the next Job. The review object is {"candidate":"<same successor>","metrics":{...}}. '
+        'Score the Job that just ran under the configured metric. Use {} for unscored trials. '
+        'In diagnostic mode use those same objects to continue. To report a ceiling, design supplies '
+        '{"ceiling_reached":<decision card>} and review supplies {"metrics":{...},"verdict":"ceiling-reached",'
+        '"ceiling_sha256":"<card digest>","evidence":"<raw stream digest>"}. Both may also include the same '
+        'candidate as a fallback successor. The card contains current_best (copy the incumbent), '
+        'physical_bottleneck (observed_bound, unit, model, evidence), and a nonempty relaxations array '
+        '(constraint, proposed_change, expected_headroom, unit, assumptions, source per entry). '
+        'The reviewer sets the outer decision to "approve" when the measurement, comparison and successor '
+        'selection (or verified ceiling) are valid, including seed, OOM and regression rounds. '
+        'Use "request-changes" for an invalid measurement, mismatched metric or invalid successor.'
+    )
     if diagnostic:
         lines.append("Use diagnostic_stdout_sha256 (the host-verified SHA-256 of raw diagnostic stdout) for physical_bottleneck.evidence. "
                      "job_output_sha256 identifies the whole Job result. candidates_sha256 identifies the frozen sorted candidate list.")
@@ -1495,17 +1496,16 @@ def build_leaf_task(
     lines.extend(_render_advisory_blocker_lines(advisories))
     notes = _projections.dispatch_notes(run, leaf)
     receipt_backed = "benchmark" in run.get("config", {}).get("loop", {})
-    response_contract = receipt_backed and leaf["path"] in (benchmark.DESIGN, benchmark.REVIEW)
     if receipt_backed:
-        lines.extend(_benchmark_feedback_lines(run, diagnostic, response_contract=response_contract))
+        lines.extend(_benchmark_feedback_lines(run, diagnostic))
         notes = [note for note in notes if note["source"] != "loop-feedback"][-1:]
     if notes:
         lines.extend(["", _FEEDBACK_HEADING])
         if guard := _reviewer_feedback_guard(leaf, notes, run["round"], receipt_backed, run=run):
             lines.append(guard)
         lines.extend(f"- [round {note['round']} / {note['source']}] {note['note']}" for note in notes)
-    if response_contract:
-        lines.append(benchmark.trial_response_contract(leaf["path"]).decode())
+    if receipt_backed:
+        lines.append(benchmark.trial_response_contract(leaf["role"]).decode())
     return LeafTask(opening.content + _task_bytes(lines), opening.shared_size, compact_sources=opening.compact_sources) if lines else opening
 
 
@@ -2767,8 +2767,7 @@ def _dispatch_ticket(
                 round_start_head=round_start_head,
                 workspace_baseline_head=baseline_head,
             )
-    is_trial_review = _store.is_optimization_loop(run) and leaf["path"] == "root/review"
-    expected_trial_candidate, expected_trial_comparator = _agent_receipts.expected_trial_review_commits(run, leaf)
+    is_trial_review, expected_trial_candidate, expected_trial_comparator = _agent_receipts.expected_trial_review_commits(run, leaf)
     return DispatchTicket(
         external_artifacts=external, repo_view=repo, grant_sha256=grant,
         max_timeout_seconds=(

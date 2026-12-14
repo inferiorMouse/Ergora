@@ -284,33 +284,14 @@ def _require_int_range(value: Any, label: str, minimum: int, maximum: int) -> in
     return value
 
 
-def _normalize_optional_leaf_timeout(raw_value: Any, wall_seconds: int, maximum: int) -> int | None:
-    if raw_value is None:
-        return None
-    leaf = _require_int_range(raw_value, "budget.leaf_timeout_seconds", 1, maximum)
-    if leaf > wall_seconds:
-        raise ValueError("budget.leaf_timeout_seconds must not exceed budget.wall_seconds")
-    return leaf
+def _workflow_budget_kind(workflow: str, version: str | None) -> str | None:
+    presets = workflow_definitions.presets_by_id()
+    item = presets.get(workflow) or next((p for p in presets.values()
+        if workflow == p["root"]["id"] and version in (None, p["root"]["version"])), {})
+    return item.get("runtime")
 
 
-def _preset_budget_kind(item: dict[str, Any]) -> str:
-    if item.get("runtime") == "review-leaves":
-        return "review-leaves"
-    if item.get("runtime") == "optimization-loop":
-        return "optimization-loop"
-    if item.get("runtime") == "workspace-loop":
-        return "workspace-loop"
-    return "default"
-
-
-def _workflow_budget_kind(workflow: str, version: str | None) -> str:
-    for name, item in workflow_definitions.presets_by_id().items():
-        if workflow == name or (workflow == item["root"]["id"] and version in (None, item["root"]["version"])):
-            return _preset_budget_kind(item)
-    return "default"
-
-
-def _workflow_defaults(kind: str) -> dict[str, int | None]:
+def _workflow_defaults(kind: str | None) -> dict[str, int | None]:
     if kind == "review-leaves":
         return {"wall_seconds": REVIEW_DEFAULT_WALL_SECONDS, "max_rounds": REVIEW_DEFAULT_MAX_ROUNDS,
                 "leaf_timeout_seconds": REVIEW_DEFAULT_WALL_SECONDS,
@@ -342,7 +323,7 @@ def timeout_ceiling(budget: dict) -> int:
     return max(3600, declared_budget(budget).get("wall_seconds", 0))
 
 
-def _normalize_budget(raw: Any, *, budget_kind: str = "default") -> dict[str, Any]:
+def _normalize_budget(raw: Any, *, budget_kind: str | None) -> dict[str, Any]:
     defaults = _workflow_defaults(budget_kind)
     if raw is None:
         raw = {}
@@ -354,9 +335,12 @@ def _normalize_budget(raw: Any, *, budget_kind: str = "default") -> dict[str, An
     maximum = timeout_ceiling(raw)
     inactivity = _require_int_range(raw.get("inactivity_timeout_seconds", defaults["inactivity_timeout_seconds"]),
                                     "budget.inactivity_timeout_seconds", 1, maximum)
-    leaf = _normalize_optional_leaf_timeout(raw.get("leaf_timeout_seconds"), wall, maximum)
-    if "leaf_timeout_seconds" not in raw:
-        leaf = defaults["leaf_timeout_seconds"]
+    leaf = raw.get("leaf_timeout_seconds", defaults["leaf_timeout_seconds"])
+    if "leaf_timeout_seconds" in raw and leaf is not None:
+        leaf = _require_int_range(leaf, "budget.leaf_timeout_seconds", 1, maximum)
+        # An installed workflow's implicit wall is known only after graph admission.
+        if leaf > wall and (budget_kind is not None or "wall_seconds" in raw):
+            raise ValueError("budget.leaf_timeout_seconds must not exceed budget.wall_seconds")
     max_concurrency = _require_int_range(
         raw.get("max_concurrency", DEFAULT_MAX_CONCURRENCY),
         "budget.max_concurrency",
@@ -388,10 +372,8 @@ def _normalize_budget(raw: Any, *, budget_kind: str = "default") -> dict[str, An
     }
 
 
-def bind_workflow_budget(config: dict, root: dict, presets: dict) -> None:
-    """Apply defaults for the exact installed root after its identity becomes known."""
-    matched = next((item for item in presets.values() if item["root"] == root), None)
-    kind = _preset_budget_kind(matched) if matched is not None else "default"
+def bind_workflow_budget(config: dict, kind: str) -> None:
+    """Apply the admitted runtime defaults without replacing explicit selections."""
     config["budget"] = _normalize_budget(declared_budget(config["budget"]), budget_kind=kind)
 
 
@@ -541,50 +523,33 @@ def explicit_leaf_timeouts(config: dict[str, Any], path: str) -> dict[str, dict[
     return explicit
 
 
-def _resolve_leaf_timeouts(config: dict, path: str, template_kinds: dict[str, str]) -> dict:
+def _resolve_leaf_timeouts(config: dict, leaf: dict, template_kinds: dict[str, str]) -> dict:
+    path = leaf["path"]
     lineage = leaf_lineage(path)
     template = next((ancestor for ancestor in lineage if ancestor in template_kinds), None)
     source = f"workflow_defaults[{template!r}]" if template else "global_defaults"
     kind = template_kinds[template] if template is not None else "default"
     defaults = _timeout_selections(_workflow_defaults(kind), source)
-    if kind == "optimization-loop" and path.rsplit("/", 1)[-1] in {"review", "plan", "propose"}:
+    if kind == "optimization-loop" and leaf["readonly_safe"]:
         defaults["leaf_timeout_seconds"]["value"] = _OPTIMIZATION_READER_TIMEOUT_SECONDS
-    explicit = _timeout_selections(declared_budget(config["budget"]), "budget")
-    overrides = config["routing"].get("node_overrides", {})
-    node_fields = {}
-    for node in reversed(lineage):
-        if node in overrides:
-            node_fields.update(_timeout_selections(overrides[node], f"routing.node_overrides[{node!r}]"))
-    explicit.update(node_fields)
-    # Run-wide budgets historically allow the hard deadline to preempt a longer idle window.
-    if node_fields and explicit.keys() >= TIMEOUT_FIELDS:
+    explicit = explicit_leaf_timeouts(config, path)
+    if explicit.keys() >= TIMEOUT_FIELDS and any(v["source"].startswith("routing.") for v in explicit.values()):
         _check_timeout_pair({k: v["value"] for k, v in explicit.items()}, path)
     return {**defaults, **explicit}
 
 
-def resolve_timeouts(
-    config: dict,
-    leaves: list[dict],
-    instances: list[dict],
-    presets: dict,
-) -> dict:
-    root_kinds: list[tuple[dict[str, Any], str]] = [
-        (item["root"], kind)
-        for item in presets.values()
-        if (kind := _preset_budget_kind(item)) in ("review-leaves", "workspace-loop", "optimization-loop")
-    ]
-    template_kinds: dict[str, str] = {}
-    for item in instances:
-        if item["kind"] != "workflow":
-            continue
-        ref = item["ref"]
-        matched_kind = next((kind for root_ref, kind in root_kinds if ref == root_ref), None)
-        if matched_kind is not None:
-            template_kinds[item["path"]] = matched_kind
+def resolve_timeouts(config: dict, leaves: list[dict], instances: list[dict], presets: dict, runtime: str) -> dict:
+    template_kinds = {}
+    for node in instances:
+        if node["kind"] == "workflow":
+            kind = runtime if node["path"] == "root" else next(
+                (p["runtime"] for p in presets.values() if p["root"] == node["ref"]), None)
+            if kind in ("review-leaves", "workspace-loop", "optimization-loop"):
+                template_kinds[node["path"]] = kind
     policies = {}
     for leaf in leaves:
         path = leaf["path"]
-        policy = _resolve_leaf_timeouts(config, path, template_kinds)
+        policy = _resolve_leaf_timeouts(config, leaf, template_kinds)
         if "capability" in leaf:
             idle = policy["inactivity_timeout_seconds"]
             if idle["source"].startswith("routing.node_overrides"):

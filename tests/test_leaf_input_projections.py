@@ -22,6 +22,7 @@ from ergora.autopilot import (
     _dispatch,
     _projections,
     _provenance,
+    _rounds,
     _scheduler,
     _store,
     _workspace,
@@ -1351,8 +1352,8 @@ def test_dev_loop_multi_round_compacted_history_and_oversized_upstream_no_spill(
 
     # Round-history compaction + reload still reconstructs Round-1 opening with HEAD1 even after Round 2 mutated node_states!
     run_dir, reloaded = _store.load_run_state(State(state.root), completed["run_id"])
-    compacted = _store.compact_round_history(run_dir, reloaded)
-    restored = _store.resolve_round_history(run_dir, compacted)
+    compacted = _rounds.compact_round_history(run_dir, reloaded)
+    restored = _rounds.resolve_round_history(run_dir, compacted)
     rev_leaf = next(item for item in restored["leaves"] if item["role"] == "reviewer")
     r1_opening = _dispatch._opening_task(restored, rev_leaf, 1).content.decode("utf-8")
     r2_opening = _dispatch._opening_task(restored, rev_leaf, 2).content.decode("utf-8")

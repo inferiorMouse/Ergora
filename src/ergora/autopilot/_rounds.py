@@ -1,4 +1,4 @@
-"""Immutable archives of completed and partially revised Autopilot rounds."""
+"""Bind trial roles and replay immutable Autopilot round archives."""
 
 from __future__ import annotations
 
@@ -6,10 +6,10 @@ import hashlib
 import os
 import re
 from contextlib import suppress
-from graphlib import TopologicalSorter
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
+from ergora.autopilot import _workspace
 from ergora.autopilot._types import MAX_RUN_STATE_BYTES
 from ergora.identity import canonical_json_bytes, canonical_sha256
 from ergora.storage.assets import (
@@ -34,15 +34,28 @@ def admission_coverage(run: dict) -> dict:
     return coverage or {}
 
 
-def is_optimization_loop(run: dict) -> bool:
-    """Only the admitted three-role loop settles a working incumbent."""
-    return (
-        admission_coverage(run).get("kind") == "optimization-loop"
-        and [leaf["path"] for leaf in run.get("leaves", ())] == ["root/plan", "root/execute", "root/review"]
-    )
+class TrialSlots(NamedTuple):
+    planner: str
+    writer: str
+    reviewer: str
 
 
-def incumbent_at(run: dict, number: int) -> tuple[str | None, int | None]:
+def trial_slots(run: dict) -> TrialSlots | None:
+    """Match a frozen planning chain. Blind proposals cannot read the incumbent."""
+    leaves = run.get("leaves", ())
+    if len(leaves) != 3:
+        return None
+    plan, writer, review = leaves
+    if (plan.get("role") in {"experiment-planner", "planner", "proposer"} and plan.get("readonly_safe")
+            and "workspace" in plan["permissions"]["read"] and not plan["depends_on"]
+            and _workspace.is_workspace_leaf(writer) and writer["depends_on"] == [plan["path"]]
+            and review["role"] == "reviewer" and review["readonly_safe"] and review["review_requirement"] == "required"
+            and writer["path"] in review["depends_on"] and review["ref"] != writer["ref"]):
+        return TrialSlots(plan["path"], writer["path"], review["path"])
+    return None
+
+
+def incumbent_at(run: dict, number: int, slots: TrialSlots) -> tuple[str | None, int | None]:
     """Reconstruct the opening commit and its capture round, including explicit rollbacks."""
     head = run["initial_context"].get("workspace_baseline_head")
     source = None
@@ -51,12 +64,12 @@ def incumbent_at(run: dict, number: int) -> tuple[str | None, int | None]:
         if entry["round"] >= number:
             break
         if settlement := entry.get("settlement"):
-            writer = entry["node_states"]["root/execute"]
+            writer = entry["node_states"][slots.writer]
             receipt = writer["workspace_receipt"]
             if (settlement["comparator_commit"] != head or receipt["round_start_head"] != head
                     or settlement["measured_candidate"] != receipt["round_end_head"]
                     or settlement["artifact_sha256"] != writer["workspace_artifact"]["sha256"]
-                    or settlement["review_sha256"] != entry["node_states"]["root/review"]["output_sha256"]):
+                    or settlement["review_sha256"] != entry["node_states"][slots.reviewer]["output_sha256"]):
                 raise ValueError("Experiment history differs from the verified trial")
             if settlement["candidate_disposition"] == "advance_incumbent":
                 head, source = settlement["measured_candidate"], entry["round"]
@@ -67,7 +80,7 @@ def incumbent_at(run: dict, number: int) -> tuple[str | None, int | None]:
     return head, source
 
 
-def _measured_discard(entry: dict, head: str, number: int) -> bool:
+def _measured_discard(entry: dict, head: str, number: int, slots: TrialSlots) -> bool:
     trial = entry.get("settlement") or {}
     if (entry.get("partial") or trial.get("round") != number or trial.get("candidate_disposition") != "discard_to_incumbent"
             or trial.get("working_incumbent_head") != head or trial.get("comparator_commit") != head
@@ -79,11 +92,11 @@ def _measured_discard(entry: dict, head: str, number: int) -> bool:
     ):
         return False
     nodes = entry.get("node_states") or {}
-    writer = nodes.get("root/execute") or {}
+    writer = nodes.get(slots.writer) or {}
     receipt = writer.get("workspace_receipt") or {}
     return bool(receipt and receipt.get("round_end_head") == trial.get("measured_candidate")
                 and receipt.get("round_start_head") == head and trial.get("review_sha256")
-                and trial["review_sha256"] == (nodes.get("root/review") or {}).get("output_sha256")
+                and trial["review_sha256"] == (nodes.get(slots.reviewer) or {}).get("output_sha256")
                 and trial.get("artifact_sha256") and trial["artifact_sha256"] == (writer.get("workspace_artifact") or {}).get("sha256")
                 and not any(receipt.get(key) for key in (
                     "evidence_discovery_incomplete", "evidence_read_failures", "evidence_collection_limit_reached", "evidence_omitted_files",
@@ -94,14 +107,13 @@ def _measured_discard(entry: dict, head: str, number: int) -> bool:
 def stagnation_advisory(run: dict) -> dict | None:
     """Count only consecutive verified discards against the same incumbent."""
     head = run.get("working_incumbent_head")
-    if not head:
+    if not head or not (slots := trial_slots(run)):
         return None
     count = 0
     restart = max((item["new_round"] for item in run.get("rollback_history", ())), default=1)
     for entry in (run, *reversed(run.get("round_history", ()))):
-        if run["round"] - count < restart:
-            break
-        if not _measured_discard(entry, head, run["round"] - count):
+        number = run["round"] - count
+        if number < restart or not _measured_discard(entry, head, number, slots):
             break
         count += 1
     if count < 2:
@@ -112,7 +124,9 @@ def stagnation_advisory(run: dict) -> dict | None:
 
 
 def experiment_ledger(run: dict, number: int, contract: dict) -> dict:
-    head, _ = incumbent_at(run, number)
+    if not (slots := trial_slots(run)):
+        raise ValueError("Experiment ledger requires a planning chain")
+    head, _ = incumbent_at(run, number, slots)
     ledger: dict[str, Any] = {
         "contract": contract, "working_incumbent_head": head, "trajectory": [], "falsified_constraints": [],
     }
@@ -133,7 +147,7 @@ def experiment_ledger(run: dict, number: int, contract: dict) -> dict:
             ledger["falsified_constraints"].append({k: trial[k] for k in (
                 "round", "review_sha256", "artifact_sha256", "falsified_constraints",
             )})
-        writer = entry["node_states"]["root/execute"]
+        writer = entry["node_states"][slots.writer]
         ledger["prior_trial"] = {
             "uri": writer["workspace_artifact"]["uri"], "sha256": trial["artifact_sha256"],
             "evidence_files": [f["path"] for f in writer["workspace_receipt"]["captured_evidence_files"]],
@@ -153,17 +167,6 @@ def experiment_ledger(run: dict, number: int, contract: dict) -> dict:
 
 class RoundHistoryError(ValueError):
     """The committed history cannot be recovered from its original archives."""
-
-
-def revision_leaves(leaves: dict[str, dict], start: str) -> set[str]:
-    if start not in leaves:
-        raise ValueError(f"revise_from must select an admitted leaf: {start!r}")
-    deps = {path: leaf["depends_on"] for path, leaf in leaves.items()}
-    reset = {start}
-    for path in TopologicalSorter(deps).static_order():
-        if reset.intersection(deps[path]):
-            reset.add(path)
-    return reset
 
 
 def _blob_relpath(number: Any, digest: Any) -> str:

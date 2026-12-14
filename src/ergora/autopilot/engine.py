@@ -38,7 +38,7 @@ from ergora.autopilot import (
     slice_metrics,
     tool_nodes,
 )
-from ergora.autopilot._rounds import RoundHistoryError, revision_leaves
+from ergora.autopilot._rounds import RoundHistoryError, resolve_round_history, trial_slots
 from ergora.autopilot._types import (
     DEFAULT_EVENT_READ_LIMIT,
     MAX_CONTEXT_FILE_BYTES,
@@ -62,6 +62,7 @@ from ergora.configuration import catalog
 from ergora.development.review import findings, ledger, preflight
 from ergora.evidence.mcp_cleanup import require_same_git_repository
 from ergora.execution.capabilities import execution_capability_matrix
+from ergora.graph.kernel import RoundPlan, root_input_port
 from ergora.improvement import lessons, rsi_policy
 from ergora.storage.assets import (
     canonical_json_bytes,
@@ -433,7 +434,7 @@ def _build_initial_run_doc(
 
 def _initialize_incumbent(run: dict) -> None:
     admission = run["admission"]
-    if _store.is_optimization_loop(run) and admission.get("workspace_dir"):
+    if trial_slots(run) and admission.get("workspace_dir"):
         context = run["initial_context"]
         context["workspace_branch"] = _workspace.workspace_branch(Path(admission["workspace_dir"]))
         run["working_incumbent_head"] = context["workspace_baseline_head"]
@@ -497,7 +498,7 @@ def _swap_review_models(config: dict, previewed: dict) -> None:
     routing.update(allow_provider_switch=True, backend_reason="Explicit routing.swap_review_models")
 
 
-def _round_options(previewed, config, leaves, opts):
+def _round_options(previewed, config, leaves, opts, timeouts):
     if "feedback_node" in config.get("loop", {}) and not any(item["kind"] == "agent" and item["path"] == config["loop"]["feedback_node"]
                                     for item in previewed["instances"]):
         raise ValueError("Loop feedback_node must select an admitted Agent leaf")
@@ -509,7 +510,7 @@ def _round_options(previewed, config, leaves, opts):
         leaf_routes={leaf["path"]: _dispatch.routing_for_leaf(config["routing"], leaf["role"], leaf_path=leaf["path"])
                      for leaf in leaves
                      if leaf["readonly_safe"] or _workspace.workspace_authorized(config, leaf) or leaf["path"] in mode_paths},
-        resolved_timeouts=profiles.resolve_timeouts(config, leaves, previewed["instances"], workflow_definitions.presets_by_id()))
+        resolved_timeouts=timeouts)
 
 
 def _default_readonly_mode(project, instance, options, *, required):
@@ -810,13 +811,11 @@ def _freeze_start_context(config, project, leaf_spec, opts, artifacts):
     return initial_context, _resource_modes(config, leaves, initial_context, opts, admission_meta=admission_meta)
 
 
-def _bind_revision_target(admission, config, bundled, leaves):
+def _bind_revision_target(admission, config, default_revision, leaves):
     rule = config.get("loop", {})
-    revise_from = rule.get("revise_from")
-    if bundled and "benchmark" not in rule and revise_from is None:
-        revise_from = bundled.get("revise_from")
+    revise_from = rule.get("revise_from", None if "benchmark" in rule else default_revision)
     if revise_from is not None:
-        reset = revision_leaves({leaf["path"]: leaf for leaf in leaves}, revise_from)
+        reset = RoundPlan(leaves).affected(revise_from)
         if "feedback_node" in rule and rule["feedback_node"] not in reset:
             raise ValueError("revise_from must rerun the loop feedback_node for each measurement")
         admission["revise_from"] = revise_from
@@ -931,20 +930,19 @@ def _prepare_start_admission(
     definition = root_doc["definition"]
     grant = {"schema_version": 1, "permissions": definition["permissions"], "limits": definition["limits"]}
     previewed = workflow_definitions.preview(state.root, root_id, root_version, grant)
-    profiles.bind_workflow_budget(config, previewed["root"], preset_map)
     effective_leaves = _scheduler.extract_leaves(previewed)
     bundled = next((item for item in preset_map.values() if item["root"] == previewed["root"]), {})
     if preset_id and preset_id != bundled.get("id"):
         raise ValueError("Installed workflow differs from the pinned preset root")
-    kind = bundled.get("runtime", "custom-unclassified")
+    slots = trial_slots({"leaves": effective_leaves})
+    kind = bundled.get("runtime", "optimization-loop" if slots else "custom-unclassified")
+    profiles.bind_workflow_budget(config, kind)
     coverage_doc = {
         "coverage_status": kind, "kind": kind, "root_digest": previewed["root"]["digest"],
         "declared_leaves": [leaf["path"] for leaf in effective_leaves],
     }
     definitions_root = state.root
     benchmark_grant = config.get("loop", {}).get("benchmark")
-    if benchmark_grant:
-        benchmark.validate_workflow(effective_leaves, benchmark_grant)
     _swap_review_models(config, previewed)
     _validate_override_paths(config, effective_leaves)
     base_resolved_checkpoints = _checkpoints.resolve_checkpoint_map(config["checkpoints"], effective_leaves)
@@ -960,7 +958,8 @@ def _prepare_start_admission(
     _projections.validate_run_projections(stub_run)
     _check_review_inputs(stub_run, opts)
     project_skills = _resolve_project_skills(state, stub_run)
-    options = _round_options(previewed, config, effective_leaves, opts)
+    timeouts = profiles.resolve_timeouts(config, effective_leaves, previewed["instances"], preset_map, kind)
+    options = _round_options(previewed, config, effective_leaves, opts, timeouts)
     mode_diags = _resolve_leaf_modes(project, previewed, options, stub_run, native=opts.leaf_runner is None)
     initial_context, repo_paths = _freeze_start_context(
         config, project, (effective_leaves, admission_meta), opts, artifacts,
@@ -976,7 +975,12 @@ def _prepare_start_admission(
     owner_clock = _owner_receipts.admit(state.root, config, effective_leaves, opts, leaf_modes)
     root_inputs = config["inputs"]["extra"]
     if benchmark_grant:
-        root_inputs = {**root_inputs, "benchmark-request": config["loop"]["benchmark"]["request"]}
+        job, _, _ = benchmark.slots(effective_leaves, config["loop"])
+        nodes = {node["path"]: node for node in previewed["instances"]}
+        port = root_input_port(nodes[job["path"]], nodes, "request")
+        if port is None:
+            raise ValueError("Benchmark request must bind to a root input")
+        root_inputs = {**root_inputs, port: benchmark_grant["request"]}
     try:
         bound = graphs.bind_round_options(previewed, root_inputs, options, native=(state, project), selected_paths=leaf_modes)
     except ValueError as error:
@@ -1015,18 +1019,10 @@ def _prepare_start_admission(
         ),
     )
     admission["mandatory_skill_attachments"] = mandatory_skills
-    _bind_revision_target(admission, config, bundled, effective_leaves)
+    _bind_revision_target(admission, config, bundled.get("revise_from", slots.planner if slots else None), effective_leaves)
     admission["resolved_timeouts"] = bound.resolved_timeouts
-    _attach_workspace_admission(
-        state,
-        config,
-        initial_context,
-        admission,
-        workspace_authorized=(
-            _store.is_optimization_loop(_admission_stub_run(config, effective_leaves, admission=admission))
-            and any(_workspace.workspace_authorized(config, leaf) for leaf in effective_leaves)
-        ),
-    )
+    _attach_workspace_admission(state, config, initial_context, admission,
+                                workspace_authorized=bool(slots and config.get("workspace_dir")))
     _admit_slice_policy(admission, config, project)
     if opts.leaf_runner is None:
         _freeze_execution_capabilities(admission, bound)
@@ -1586,13 +1582,13 @@ def stop_run(
         # Invalid expiry or damaged history cannot prevent an explicit STOP.
         with suppress(_checkpoints.InvalidCheckpointExpiry, RoundHistoryError):
             if _checkpoints.checkpoint_is_due(run, clock):
-                expanded = _store.resolve_round_history(run_dir, run)
+                expanded = resolve_round_history(run_dir, run)
                 expired = _checkpoints.expire_checkpoint(run_dir, expanded)
                 raise AutopilotConflictError(f"Autopilot run {run_id} already expired: {expired['stop_reason']}")
         cleaned = reason.strip() if isinstance(reason, str) and reason.strip() else "stopped by operator"
         run["stop_request"] = _store.write_stop_flag(run_dir, run_id, cleaned)
         try:
-            run = _store.resolve_round_history(run_dir, run)
+            run = resolve_round_history(run_dir, run)
         except RoundHistoryError as error:
             if _store.driver_is_active(run_dir):
                 raise

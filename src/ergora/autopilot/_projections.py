@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
 
-from ergora.autopilot import _rounds, _workspace, benchmark
+from ergora.autopilot import _rounds, _workspace
 from ergora.definitions import workflows as workflow_definitions
 from ergora.development.review import ledger, preflight
 from ergora.identity import canonical_sha256
@@ -177,16 +177,16 @@ def render_advisory_blocker_lines(blockers: list[dict[str, Any]]) -> list[str]:
 def dispatch_notes(run: dict, leaf: dict) -> list[dict]:
     """Replace accumulated experiment reviews with the ledger before both prompt sizing passes."""
     notes: list[dict] = list(run.get("feedback_notes") or ())
-    if not _rounds.is_optimization_loop(run):
+    if not (slots := _rounds.trial_slots(run)):
         return notes
     return [note for note in notes if note["source"] != "independent-reviewer"
-            or (leaf["path"] != "root/plan" and note["round"] == run["round"])]
+            or (leaf["path"] != slots.planner and note["round"] == run["round"])]
 
 
 def reviewer_feedback_guard(
     leaf: dict[str, Any], notes: list[dict[str, Any]], current_round: int, receipt_backed: bool, *, run: dict | None = None,
 ) -> str | None:
-    if receipt_backed or (run and _rounds.is_optimization_loop(run)):
+    if receipt_backed or (run and _rounds.trial_slots(run)):
         return None
     if leaf.get("role") == "reviewer":
         current_sources = {note.get("source") for note in notes if note.get("round") == current_round}
@@ -916,9 +916,9 @@ def _is_locked_reviewer_leaf(run: dict[str, Any], leaf: dict[str, Any]) -> bool:
     if "capability" in leaf or leaf.get("role") != "reviewer":
         return False
     loop_cfg = (run.get("config") or {}).get("loop", {})
-    if isinstance(loop_cfg, dict) and "benchmark" in loop_cfg and leaf["path"] == benchmark.REVIEW:
+    if isinstance(loop_cfg, dict) and "benchmark" in loop_cfg:
         return False
-    coverage_kind = ((run.get("admission") or {}).get("coverage") or {}).get("kind")
+    coverage_kind = _rounds.admission_coverage(run).get("kind")
     extra = _extract_extra(run)
     return (
         coverage_kind in ("workspace-loop", "review-leaves", "optimization-loop")
@@ -933,7 +933,7 @@ def _check_projection_compatibility(
     leaf: dict[str, Any],
     projection: LeafProjection,
 ) -> None:
-    coverage_kind = ((run.get("admission") or {}).get("coverage") or {}).get("kind")
+    coverage_kind = _rounds.admission_coverage(run).get("kind")
     loop_cfg = (run.get("config") or {}).get("loop", {})
     if projection.mode == PROJECTION_BLIND_PROBLEM_BRIEF and (
         coverage_kind == "workspace-loop" or _has_workspace_upstream(run, leaf) or is_workspace_producer_leaf(run, leaf)

@@ -10,10 +10,11 @@ from pathlib import Path
 from typing import Any
 
 from ergora.autopilot import _records
-from ergora.autopilot._rounds import resolve_round_history, revision_leaves
+from ergora.autopilot._rounds import resolve_round_history
 from ergora.autopilot._types import AutopilotConflictError, StartOptions
 from ergora.autopilot.profiles import FINAL_ACCEPT_GATE
 from ergora.definitions.workflows import has_owner_manifest_marker
+from ergora.graph.kernel import RoundPlan
 from ergora.runtime import budget_clock
 from ergora.storage.assets import (
     canonical_json_bytes,
@@ -312,7 +313,7 @@ def _revision_attempts(active: dict[str, dict], original: dict, leaves: dict[str
             raise ValueError("Autopilot rollback revision differs from its original checkpoint or retains leaves")
         return retained
     if checkpoint is None and revise_from is not None:
-        if active.keys() != leaves.keys() or retained.keys() != leaves.keys() - revision_leaves(leaves, revise_from):
+        if active.keys() != leaves.keys() or retained.keys() != leaves.keys() - RoundPlan(list(leaves.values())).affected(revise_from):
             raise ValueError("Selective revision differs from its admitted retained leaf selection")
         return retained
     if checkpoint is None or (isinstance(checkpoint, dict) and checkpoint.get("kind") == "final_acceptance"):

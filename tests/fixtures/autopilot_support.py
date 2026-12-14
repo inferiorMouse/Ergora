@@ -44,17 +44,19 @@ def install_reader(state: State, stage: Path, node: str) -> str:
     return identity
 
 
-def install_benchmark(state: State, stage: Path, capability: str = "job.local") -> dict:
+def install_benchmark(state: State, stage: Path, capability: str = "job.local", *,
+                      names=("benchmark", "plan", "review", "benchmark-request")) -> dict:
+    measure, design, audit, port = names
     loop = workflows.install_preset(state, "training-optimization-loop")
     planner, _, reviewer = loop["agents"]
-    job = {"id": "benchmark", "operation": "tool", "capability": capability,
-           "depends_on": [], "inputs": {"request": {"input": "benchmark-request"}}}
-    plan = {**workflow_support.leaf("plan", planner), "role": "experiment-planner", "depends_on": ["benchmark"]}
-    review = {**workflow_support.leaf("review", reviewer), "depends_on": ["benchmark", "plan"],
+    job = {"id": measure, "operation": "tool", "capability": capability,
+           "depends_on": [], "inputs": {"request": {"input": port}}}
+    plan = {**workflow_support.leaf(design, planner), "role": "experiment-planner", "depends_on": [measure]}
+    review = {**workflow_support.leaf(audit, reviewer), "depends_on": [measure, design],
               "review_requirement": "required"}
     doc = workflow_support.definition("measure-" + capability.split(".")[-1], [job, plan, review])
     doc["permissions"]["shell"] = True
-    doc["inputs"].append("benchmark-request")
+    doc["inputs"].append(port)
     source = workflow_support.write_bundle(stage / doc["id"], doc, "Review original measurements.\nRedundant rule.\n")
     return workflow_support.ref(workflows.import_bundle(state, source), "workflow")
 

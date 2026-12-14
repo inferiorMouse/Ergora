@@ -492,7 +492,7 @@ def test_stop_between_job_send_marker_and_submission_prevents_native_launch(base
     assert job_tool.reconcile(state, identity, command)["native_status"] == "not_dispatched"
 
 
-def benchmark_config(base, *, rounds=9):
+def benchmark_config(base, *, rounds=9, names=("benchmark", "plan", "review", "benchmark-request")):
     from ergora.storage.assets import canonical_sha256
 
     state, _, directory = base
@@ -541,12 +541,12 @@ print(json.dumps(row))
              "constraints": {"devices": "one"}, "unit": "samples/window",
              "diagnostic": {"model": "throughput_cap", "constraint": "devices", "source": canonical_sha256(provenance),
                  "timeout_seconds": 200}}
-    return {"workflow": install_benchmark(state, directory)["id"], "mode": "text-only", "project": "benchmark", "goal": "Improve sample rate",
+    return {"workflow": install_benchmark(state, directory, names=names)["id"], "mode": "text-only", "project": "benchmark", "goal": "Improve sample rate",
             "auto_accept": True, "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "max",
             "allow_provider_switch": True, "backend_reason": "Offline result-file measurement"},
             "budget": {"max_rounds": rounds, "wall_seconds": 900, "max_prompt_bytes": 65_536},
             "loop": {"benchmark": grant, "metric": "rate", "comparison": "at_least",
-                     "target": 200, "feedback_node": "root/review"}}
+                     "target": 200, "feedback_node": "root/" + names[2]}}
 
 
 def diagnostic_card(incumbent, receipt):
@@ -573,7 +573,7 @@ def benchmark_agents(monkeypatch, config, scenario):
         prompts.append((path, number, prompt))
         response = {}
         decision = "approve"
-        if path in {"root/plan", "root/review"}:
+        if request.role in {"experiment-planner", "reviewer"}:
             lines = [json.loads(s) for s in prompt.splitlines() if s.startswith('{"') and s.endswith("}")]
             measured = next(doc for doc in lines if "trial" in doc)
             context = next(doc for doc in lines if "recent_trial" in doc)
@@ -585,7 +585,7 @@ def benchmark_agents(monkeypatch, config, scenario):
             if trial["parameters"]["mode"] == "diagnostic":
                 if repeat_oom and scenario != "wrong-stream-fallback":
                     response = {}
-                if path == "root/plan":
+                if request.role == "experiment-planner":
                     card = diagnostic_card(context["current_best"], context["diagnostic_stdout_sha256"])
                     if scenario in {"wrong-stream", "wrong-stream-fallback"}:
                         card["physical_bottleneck"]["evidence"] = measured["job_output_sha256"]
@@ -596,9 +596,9 @@ def benchmark_agents(monkeypatch, config, scenario):
                                     evidence=verification["diagnostic_stdout_sha256"])
                     if scenario == "decline-ceiling":
                         decision = "request-changes"
-            if path == "root/plan" and scenario == "extra-design-key":
+            if request.role == "experiment-planner" and scenario == "extra-design-key":
                 response["ceiling_reached"] = {}
-            if path == "root/review":
+            if request.role == "reviewer":
                 if scenario == "wrong-successor":
                     response["candidate"] = trial["parameters"]["candidate"]
                 samples = trial.get("paired_samples")
@@ -608,7 +608,7 @@ def benchmark_agents(monkeypatch, config, scenario):
                 if scenario == "wrong-successor" or (number == 2 and scenario == "rejected"):
                     decision = "request-changes"
         doc = {"summary": path, "artifacts": {"response": json.dumps(response)}}
-        if path == "root/review":
+        if request.role == "reviewer":
             doc["decision"] = decision
         program = "import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())"
         return [sys.executable, "-c", program, str(request.protocol / "result.json")], json.dumps(doc)
@@ -619,7 +619,6 @@ def benchmark_agents(monkeypatch, config, scenario):
 
 @pytest.mark.parametrize("scenario", ["wall", "decline-ceiling", "wrong-stream", "wrong-stream-fallback"])
 def test_diagnostic_card_verification_in_text_only_prompts(base, monkeypatch, scenario):
-    from ergora.autopilot import benchmark
     from ergora.storage.assets import canonical_sha256
 
     state, _, _ = base
@@ -630,8 +629,8 @@ def test_diagnostic_card_verification_in_text_only_prompts(base, monkeypatch, sc
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(allowed_tools=("job.local",)))
     nodes = run["node_states"]
     assert run["config"]["mode"] == "text-only"
-    assert nodes[benchmark.JOB]["status"] == "completed", (run["status"], run.get("stop_reason"), nodes[benchmark.JOB])
-    job_dir = state.root / "graph-jobs" / nodes[benchmark.JOB]["last_run_id"]
+    assert nodes["root/benchmark"]["status"] == "completed", (run["status"], run.get("stop_reason"), nodes["root/benchmark"])
+    job_dir = state.root / "graph-jobs" / nodes["root/benchmark"]["last_run_id"]
     output = json.loads((job_dir / "output.json").read_bytes())
     stdout = hashlib.sha256(output["artifacts"]["stdout.txt"]["text"].encode()).hexdigest()
     assert stdout != canonical_sha256(output)
@@ -641,21 +640,21 @@ def test_diagnostic_card_verification_in_text_only_prompts(base, monkeypatch, sc
         prompt = next(p for leaf, number, p in prompts if leaf == path and number == 4)
         return json.loads(next(line for line in prompt.splitlines() if line.startswith("{") and '"recent_trial":' in line)), prompt
 
-    design, instructions = prompt_context(benchmark.DESIGN)
+    design, instructions = prompt_context("root/plan")
     assert design["diagnostic_stdout_sha256"] == stdout and design["candidates_sha256"] == expected_candidates
     assert "physical_bottleneck.evidence" in instructions
     assert "diagnostic_card_verification" not in design
-    design_run = state.root / "runs" / nodes[benchmark.DESIGN]["last_run_id"]
+    design_run = state.root / "runs" / nodes["root/plan"]["last_run_id"]
     design_result = json.loads((design_run / "result.json").read_bytes())
     card = json.loads(design_result["artifacts"]["response"])["ceiling_reached"]
-    review, _ = prompt_context(benchmark.REVIEW)
+    review, _ = prompt_context("root/review")
     check = review["diagnostic_card_verification"]
     assert check["proposed_ceiling_sha256"] == canonical_sha256(experiment_cards.validate_ceiling(card))
     assert check["candidates_sha256"] == expected_candidates and check["candidates_sha256_verified"] is True
     assert check["diagnostic_stdout_sha256"] == stdout
     wrong_stream = scenario in {"wrong-stream", "wrong-stream-fallback"}
     assert check["physical_bottleneck_evidence_matches"] is (not wrong_stream)
-    review_run = state.root / "runs" / nodes[benchmark.REVIEW]["last_run_id"]
+    review_run = state.root / "runs" / nodes["root/review"]["last_run_id"]
     review_result = json.loads((review_run / "result.json").read_bytes())
     assert review_result["decision"] == ("request-changes" if scenario == "decline-ceiling" else "approve")
     echo = json.loads(review_result["artifacts"]["response"])
@@ -851,7 +850,7 @@ def test_stopped_benchmark_preserves_original_round(base, monkeypatch):
 
 def test_stop_uses_sent_benchmark_uid_when_round_archive_is_missing(base, monkeypatch):
     from ergora.agents import job_tool
-    from ergora.autopilot import _store, benchmark, tool_nodes
+    from ergora.autopilot import _store, tool_nodes
     from ergora.runtime.jobs.contract import JobObservation
 
     state, _, _ = base
@@ -899,7 +898,7 @@ def test_stop_uses_sent_benchmark_uid_when_round_archive_is_missing(base, monkey
     # Completion can race STOP. Only promote a result whose original selection still verifies.
     write(operation / "terminal.json", completed[1])
     projection = _store.load_run_projection(state, run["run_id"])[1]
-    job = next(leaf for leaf in run["leaves"] if leaf["path"] == benchmark.JOB)
+    job = next(leaf for leaf in run["leaves"] if leaf["path"] == "root/benchmark")
     with pytest.raises(ValueError, match="round blob"):
         tool_nodes.inspect(state, projection, job, entry, recover=True, cancel=True)
 
@@ -1031,7 +1030,7 @@ def test_paired_baseline_drift_and_ungranted_selection_retain_incumbent():
     rejected = benchmark.verdict(rule, 2, seed, observation, invalid)
     assert rejected["current_best"] == seed["current_best"] and rejected["next_candidate"] is None
     extra = benchmark.RoundReview(proposal, {**review, "evidence": "f"*64}, True,
-                                  review_task=b"\n" + benchmark.trial_response_contract(benchmark.REVIEW))
+                                  review_task=b"\n" + benchmark.trial_response_contract("reviewer"))
     rejected = benchmark.verdict(rule, 2, seed, observation, extra)
     assert rejected["reason"] == "review_rejected" and "review keys" in rejected["review_error"]
     missing_score = benchmark.RoundReview(proposal, proposal, True, review_task=extra.review_task)
@@ -1079,7 +1078,7 @@ def test_benchmark_review_and_handoff_use_committed_evidence(base, monkeypatch):
     from ergora.storage.assets import canonical_sha256
 
     state, _, _ = base
-    config = benchmark_config(base, rounds=3)
+    config = benchmark_config(base, rounds=3, names=("sample", "select", "assess", "driver"))
     config["loop"]["benchmark"]["baseline_relative_tolerance"] = .02
     prompts = benchmark_agents(monkeypatch, config, "measured")
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(allowed_tools=("job.local",)))
@@ -1089,11 +1088,12 @@ def test_benchmark_review_and_handoff_use_committed_evidence(base, monkeypatch):
     assert run["status"] == "completed", run["stop_reason"]
     run_id = run["run_id"]
     seed = json.loads((state.root / "autopilot" / "runs" / run_id / "benchmark" / "round-1.json").read_bytes())
+    assert set(seed["sources"]) == {"root/sample", "root/select", "root/assess"}
     for path, number, prompt in prompts:
-        if number == 1 and path in ("root/plan", "root/review"):
+        if number == 1 and path in ("root/select", "root/assess"):
             example, _ = json.JSONDecoder().raw_decode(prompt.split("A trial design result looks like ", 1)[1])
             assert json.loads(example["artifacts"]["response"]) == {"candidate": "<64-hex-sha256>"}
-    reviews = [prompt for path, number, prompt in prompts if path == "root/review" and number > 1]
+    reviews = [prompt for path, number, prompt in prompts if path == "root/assess" and number > 1]
     assert len(reviews) == 2
     for prompt in reviews:
         context = next(json.loads(line) for line in prompt.splitlines() if line.startswith('{"candidates":'))
@@ -1455,3 +1455,55 @@ def test_after_gate_holds_dependencies_and_scope_until_release(dependent):
     frame.waiting.remove("root/a")
     assert advance().status == "complete"
     assert sent == (["root/a", "root/b"] if dependent else ["root/a"])
+
+
+
+def test_stop_between_reserved_tickets_fences_and_drains_the_first():
+    from threading import Event
+
+    started = Event()
+    nodes = [{"path": "a"}, {"path": "b"}]
+    settled = {}
+
+    def dispatch(ticket, stopped):
+        started.set()
+        return frame.fence.wait(5) and stopped()
+
+    def control():
+        if frame.active:
+            assert started.wait(5)
+            return kernel.RoundControl("stopped")
+        return kernel.RoundControl()
+
+    def settle(ticket, outcome):
+        settled[ticket.path] = outcome.sent
+        if outcome.sent:
+            assert outcome.result()
+        return kernel.NodeEffects(control=kernel.RoundControl("failed", "cancelled", ticket.path))
+
+    frame = kernel.RoundFrame({}, 2)
+    result = kernel.run_round(kernel.RoundPlan(nodes), frame, control=control, dispatch=dispatch, settle=settle,
+        reserve=lambda ready: kernel.Reservation([kernel.Ticket(n["path"], None) for n, _ in ready]))
+    assert result.status == "stopped" and settled == {"a": True, "b": False}
+    assert not frame.active
+
+
+def test_invalid_prerequisites_cannot_release_a_consumer_or_keep_a_stale_result():
+    nodes = [{"path": "a"}, {"path": "b", "depends_on": ["a"]}]
+    with pytest.raises(ValueError, match="completed dependents"):
+        kernel.RoundFrame.resume(kernel.RoundPlan(nodes), {"a": {"status": "failed"}, "b": {"status": "completed"}}, 1)
+    with pytest.raises(ValueError, match="Unknown graph dependency"):
+        kernel.RoundPlan(nodes[1:])
+    with pytest.raises(ValueError, match="cycle"):
+        kernel.RoundPlan([{"path": "a", "depends_on": ["b"]}, nodes[1]])
+
+
+def test_nested_join_exports_only_its_declared_evidence():
+    plan = kernel.RoundPlan([
+        {"path": "seed", "kind": "agent"},
+        {"path": "study", "kind": "workflow", "depends_on": ["seed"], "limits": {"concurrency": 1}},
+        {"path": "study/sample", "parent": "study", "kind": "tool"},
+        {"path": "study/join", "parent": "study", "kind": "join", "depends_on": ["study/sample"]},
+        {"path": "audit", "kind": "agent", "depends_on": ["study"]},
+    ])
+    assert plan.leaf_dependencies() == {"seed": [], "study/sample": ["seed"], "audit": ["study/sample"]}

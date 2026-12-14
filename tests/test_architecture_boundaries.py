@@ -77,6 +77,7 @@ def test_control_plane_import_graph_is_acyclic(local_dependencies):
 
 @pytest.mark.parametrize("module,allowed", [
     ("ergora._paths", set()),
+    ("ergora.graph.kernel", set()),
     ("ergora.configuration.catalog", {"ergora._paths"}),
     ("ergora.configuration.validation", {"ergora._paths"}),
     ("ergora.storage.state", set()), ("ergora.storage.git", set()),
@@ -454,21 +455,14 @@ def _writes_version(tree: ast.Module) -> bool:
 
 def _preset_control(tree: ast.Module, literals: set[str]) -> set[int]:
     sites: list[ast.AST] = []
-    registry = {node.value for node in tree.body if isinstance(node, ast.Assign)
-                and any(isinstance(t, ast.Name) and t.id.lower().endswith("registry") for t in node.targets)}
     for node in ast.walk(tree):
         if isinstance(node, ast.Compare):
-            # Registration template IDs have their own namespace, overlapping preset IDs.
-            if (len(node.ops) == 1 and isinstance(node.ops[0], ast.In | ast.NotIn)
-                    and isinstance((lookup := node.comparators[0]), ast.Call)
-                    and isinstance(lookup.func, ast.Attribute) and lookup.func.attr == "get"
-                    and lookup.args and isinstance(lookup.args[0], ast.Constant)
-                    and lookup.args[0].value == "templates"):
-                continue
             sites.extend((node.left, *node.comparators))
+        elif isinstance(node, ast.If | ast.IfExp | ast.While):
+            sites.append(node.test)
         elif isinstance(node, ast.Match):
             sites.extend(case.pattern for case in node.cases)
-        elif isinstance(node, ast.Dict) and node not in registry and any(
+        elif isinstance(node, ast.Dict) and any(
             isinstance(value, ast.Name | ast.Attribute | ast.Lambda) for value in node.values
         ):
             sites.extend(key for key in node.keys if key is not None)
@@ -485,6 +479,11 @@ _TOMBSTONES = (
     ("**/*", r"state_sha256|state\.json|leaf-bindings\.json|timeout-policies\.json|events\.jsonl",
      {"agents/backend_adapters/deepseek.py": "native-events.jsonl", "data/drivers/deepseek.py": "native-events.jsonl"}),
     ("**/*.py", r"\bRENDER_POLICY_V2\b"),
+    ("**/*.py", r"""(?:[A-Za-z_]\w*\s*(?::\s*str\s*)?=\s*["']root/(?:plan|execute|review|develop|diagnose|calibrate|propose|benchmark)["']"""
+                r"|\b(?:_DependencyResolver|dependencies_ready|_effective_max_concurrency|_fail_from_remaining_terminal_leaf|"
+                r"_round_projection|_round_concurrency|_branch_blocks|_unavailable_root_outputs|"
+                r"_first_failed_or_cancelled_remaining_leaf|_select_primary_failure|_finalize_window_failure_locked|"
+                r"_pause_first_after_checkpoint_locked|_finish_reconciled_entries|revision_leaves|is_optimization_loop|_preset_budget_kind)\b)"),
     ("**/*.py", r"\b(?:_is_legacy_serial_run|_allow_historical_omitted_provenance|_historical_review_report_rows|"
                 r"_scan_sealed_workspace_artifact|RENDER_POLICY_V1|RENDER_POLICY_V3|historical_usage)\b"),
 )
@@ -493,7 +492,10 @@ _TOMBSTONES = (
 def test_production_boundaries():
     root = Path(ergora.__file__).parent
     catalog = json.loads((root / "data/presets/presets.json").read_bytes())
-    literals = set(catalog["presets"]) | {"root/plan", "root/execute", "root/review"}
+    literals = set(catalog["presets"]) | {
+        "root/plan", "root/execute", "root/review", "root/develop", "root/diagnose", "root/calibrate", "root/propose",
+        "root/benchmark",
+    }
     caps = json.loads(Path(__file__).with_name("architecture").joinpath("sloc_ratchet.json").read_bytes())
     sizes, writers = {}, set()
     today = date.today()
@@ -509,7 +511,7 @@ def test_production_boundaries():
         assert not expired, (module, expired)
         if _writes_version(tree):
             writers.add(rel.as_posix())
-        if rel.parts[0] in {"graph", "runtime", "storage"}:
+        if rel.parts[0] in {"graph", "runtime", "storage", "execution", "autopilot", "development"}:
             violations = _preset_control(tree, literals)
             assert not violations, (module, violations)
     assert writers == {"storage/state.py"}
@@ -555,8 +557,8 @@ def test_size_contract(lines, cap, blocked):
     ("if name == 'sample': run()", True), ("if name in ('root/plan',): run()", True),
     ("match name:\n case 'sample': run()", True), ("dispatch = {'sample': run}", True),
     ("'sample'\nraise ValueError('sample')", False), ("registry = {'sample': {'id': 'sample'}}", False),
-    ("REGISTRY = {'sample': metadata}", False),
-    ("if 'sample' in definition.get('templates', ()): run()", False),
+    ("REGISTRY = {'sample': run}\nREGISTRY[name]()", True),
+    ("if 'sample' in definition.get('templates', ()): run()", True),
 ])
 def test_preset_contract(source, blocked):
     assert bool(_preset_control(ast.parse(source), {"sample", "root/plan"})) is blocked

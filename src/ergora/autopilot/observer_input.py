@@ -26,6 +26,7 @@ from ergora.autopilot import (
 )
 from ergora.definitions import workflows
 from ergora.evidence import agent_sources
+from ergora.graph import kernel
 from ergora.improvement import lessons, memory
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256, decode_record, read_regular_bytes
 from ergora.storage.git import GitMaterials
@@ -254,9 +255,8 @@ def _completed(state, directory, run, project, snapshot, *, verified_excerpts=Fa
     _store.external_context(directory, run["initial_context"], verify=True)
     events = _events_for(directory, run)
     attempts = {}
-    retried, metered_retried, failed_attempts = _retry_costs(state, directory, run, leaves, events)
+    retried, metered_agents, failed_attempts = _retry_costs(state, directory, run, leaves, events)
     tokens = sum(count for count in retried.values() if type(count) is int)
-    metered_agents = metered_retried
     has_jobs = False
     for view, leaf, path, node, attempt in _iter_completed_round_leaves(run, leaves):
         has_ws = (
@@ -336,7 +336,7 @@ def _completed(state, directory, run, project, snapshot, *, verified_excerpts=Fa
             "events": events, "attempts": attempts, **({"failed_attempts": failed_attempts} if failed_attempts else {}), "context": run["initial_context"],
             "wall_seconds": _seconds(run["execution_elapsed_seconds"]), "tokens": tokens if metered_agents and not has_jobs else None,
             **({"agent_tokens": tokens if metered_agents else None} if has_jobs else {}),
-            "max_concurrency": _scheduler._effective_max_concurrency(run),
+            "max_concurrency": kernel.concurrency(run["config"]["budget"]["max_concurrency"]),
             "max_prompt_bytes": run["config"]["budget"]["max_prompt_bytes"],
             "config_sha256": canonical_sha256(run["config"])}
 

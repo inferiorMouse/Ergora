@@ -4,6 +4,16 @@ English · [简体中文](../zh-CN/delivery/graph-execution.md) · [Current plan
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Shared graph coordination
+
+Standalone execution and Autopilot now use the same graph plan for dependency checks, concurrency limits, completion and selective recovery. Autopilot applies the same failure and checkpoint order after a live dispatch or a recovered attempt. A retry retains verified completed siblings. An unresolved external operation still requires reconciliation.
+
+An installed custom workflow with renamed leaves exercised four rounds, including advancement, interruption during rollback, restart, ledger replay, review read coverage and handoff. A local Job benchmark also exercised renamed leaves and a renamed request port. The initial governance check found excessive complexity in recovery. Live and recovered attempts now share the elapsed-time calculation.
+
+The first full run exposed three projection checks that assumed a feedback path before admission and an isolated CLI loading a different installation. The projection check now uses the benchmark reviewer role. The rerun used a private environment copy with the source under test on its isolated import path. Independent review also identified an early timeout check against a provisional wall limit. The regression test covers both explicit and graph-derived limits.
+
+Linux source verification passed 4,347 tests with 21 skips. Preset synchronization, both code maps, Ruff, Pyright, architecture and governance checks passed. A comparison against the previous coordinator matched 5,306 scheduling steps across 500 generated graphs. These checks used local Jobs and simulated model responses. Live providers and workload performance require separate evidence.
+
 ## Detached Jobs
 
 Autopilot can hand an authorized local or Kubernetes Job to a separate execution owner and recover by its original key and handle. An ambiguous submission requires explicit resolution. The decision and audit event commit together. [Operator guide](../operations/autopilot.md#detached-jobs-and-recovery)

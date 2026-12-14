@@ -6,7 +6,8 @@ import sys
 from pathlib import Path
 
 import pytest
-from fixtures.autopilot_support import record_native_failure, trial_review, workspace_reply
+from fixtures import workflow_support
+from fixtures.autopilot_support import install_reader, record_native_failure, trial_review, workspace_reply
 
 from ergora.agents import runs
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
@@ -66,9 +67,27 @@ def commit(repo, n):
     return git(repo, "rev-parse", "HEAD")
 
 
+def install_trial_workflow(state, directory):
+    planner, writer, auditor = workflows.install_preset(state, "training-optimization-loop")["agents"]
+    permissions = {**workflow_support.READ, "write": ["workspace"], "shell": True}
+    definition = workflow_support.definition("latency-study", [
+        {**workflow_support.leaf("design", planner), "role": "experiment-planner"},
+        {**workflow_support.leaf("run-trial", writer), "role": "implementer",
+         "permissions": permissions, "depends_on": ["design"]},
+        {**workflow_support.leaf("audit", auditor), "review_requirement": "required", "depends_on": ["run-trial"]},
+    ])
+    definition["permissions"] = permissions
+    workflows.import_bundle(state, workflow_support.write_bundle(directory, definition, "Measure latency."))
+    return definition["id"]
+
+
 @pytest.mark.usefixtures("source_task_mcp")
-def test_incumbent_and_rejected_trial_are_independent_across_restart(campaign, monkeypatch):
+@pytest.mark.parametrize("paths", [("root/plan", "root/execute", "root/review"),
+                                   ("root/design", "root/run-trial", "root/audit")], ids=["catalog", "custom"])
+def test_incumbent_and_rejected_trial_are_independent_across_restart(campaign, monkeypatch, paths, tmp_path):
     state, repo, config = campaign
+    if paths[0] == "root/design":
+        config["workflow"] = install_trial_workflow(state, tmp_path / "workflow")
     plans, heads, starts, writers = [], [], [], []
     baseline = git(repo, "rev-parse", "HEAD")
 
@@ -114,12 +133,17 @@ def test_incumbent_and_rejected_trial_are_independent_across_restart(campaign, m
     assert [p["repo_view"]["commit"] for p in plans] == starts
     assert all(not w.get("repo_view") for w in writers)
     assert run["initial_context"]["repo_view"]["commit"] == baseline
-    second = run["round_history"][1]["node_states"]["root/execute"]
+    assert tuple(leaf["path"] for leaf in run["leaves"]) == paths
+    second = run["round_history"][1]["node_states"][paths[1]]
     assert list(plans[2]["external_artifacts"]) == [second["workspace_artifact"]["uri"]]
     for number in (2, 4):
         assert git(repo, "rev-parse", f"refs/ergora/abandoned/{run['run_id']}/r{number}") == heads[number - 1]
     assert run["round_history"][2]["settlement"]["candidate_disposition"] == "diagnostic_only"
     plan = _agent_receipts.verify_agent_leaf(state, {**run, **run["round_history"][2]}, run["leaves"][0])
+    ledger = json.loads(plan.task.split(b"Experiment Ledger (host-settled):\n")[1].splitlines()[0])
+    assert [row["measured_candidate"] for row in ledger["trajectory"]] == heads[:2]
+    assert ledger["working_incumbent_head"] == heads[0]
+    assert ledger["prior_trial"]["sha256"] == second["workspace_artifact"]["sha256"]
     assert not plan.supplied_input["leaf_envelope"]["upstream"]
     assert not plan.supplied_input["leaf_envelope"].get("workspace_artifacts")
     assert run["working_incumbent_head"] == git(repo, "rev-parse", "HEAD") == heads[0]
@@ -442,6 +466,21 @@ def test_custom_trial_settlement_preserves_full_verified_constraints(campaign):
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
     assert run["settlement"]["falsified_constraints"] == constraints
     assert len(run["node_states"]["root/review"]["response_excerpt"]) <= 8192
+
+
+def test_custom_leaf_timeout_uses_the_admitted_workflow_wall(campaign, tmp_path):
+    state, _, config = campaign
+    config["workflow"] = install_trial_workflow(state, tmp_path / "study")
+    config["budget"] = {"leaf_timeout_seconds": 2400}
+    options = engine.StartOptions(auto_advance=False)
+    run = engine.start_run(state, raw_config=config, options=options)
+    assert run["config"]["budget"]["wall_seconds"] == 28800
+    assert run["admission"]["resolved_timeouts"]["root/run-trial"]["leaf_timeout_seconds"]["value"] == 2400
+    with pytest.raises(ValueError, match="must not exceed budget.wall_seconds"):
+        engine.start_run(state, raw_config={**config, "budget": {**config["budget"], "wall_seconds": 1800}}, options=options)
+    config["workflow"] = install_reader(state, tmp_path, "plan")
+    with pytest.raises(ValueError, match="must not exceed budget.wall_seconds"):
+        engine.start_run(state, raw_config=config, options=options)
 
 
 def test_pre_policy_executor_grant_and_new_admission(campaign):

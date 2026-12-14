@@ -13,7 +13,7 @@ from typing import Any
 from ergora.agents import runs as agent_runs
 from ergora.agents.mcp import INCOMPLETE_EVIDENCE_DELIVERY, require_external_read
 from ergora.autopilot import _evidence, _projections, _provenance, _store, _workspace, benchmark, profiles
-from ergora.autopilot._rounds import load_round_history_entry
+from ergora.autopilot._rounds import load_round_history_entry, trial_slots
 from ergora.autopilot._types import (
     APPROVE_TOKENS,
     MAX_RESPONSE_EXCERPT_CHARS,
@@ -553,7 +553,7 @@ def validate_trial_review_document(
     expected_candidate: str | None = None,
     expected_comparator: str | None = None,
 ) -> dict[str, Any]:
-    """Strictly validate an optimization root/review response; raise InvalidTrialFeedbackError on any defect."""
+    """Validate the independent measurement review against the captured commits."""
     _, verdict, _ = extract_structured_fields(document, "reviewer")
     if verdict not in ("approve", "request-changes"):
         raise InvalidTrialFeedbackError(
@@ -696,22 +696,22 @@ def validate_trial_review_document(
     }
 
 
-def expected_trial_review_commits(run: dict, leaf: dict) -> tuple[str | None, str | None]:
-    if not _store.is_optimization_loop(run) or leaf["path"] != "root/review":
-        return None, None
-    receipt = run["node_states"]["root/execute"].get("workspace_receipt") or {}
-    return receipt.get("round_end_head"), receipt.get("round_start_head") or run.get("working_incumbent_head")
+def expected_trial_review_commits(run: dict, leaf: dict) -> tuple[bool, str | None, str | None]:
+    if not (slots := trial_slots(run)) or leaf["path"] != slots.reviewer:
+        return False, None, None
+    receipt = run["node_states"][slots.writer].get("workspace_receipt") or {}
+    return True, receipt.get("round_end_head"), receipt.get("round_start_head") or run.get("working_incumbent_head")
 
 
 def host_verification_policy(run: dict, leaf: dict, dispatch: dict) -> RunVerificationPolicy:
     number = dispatch["round"]
     view = next(({**run, **row} for row in run.get("round_history", ()) if row["round"] == number), run)
-    candidate, comparator = expected_trial_review_commits(view, leaf)
+    reviewing, candidate, comparator = expected_trial_review_commits(view, leaf)
     return RunVerificationPolicy(
         mode=effective_leaf_mode(run["config"], leaf["path"], run=run),
         mcp_identity=mcp_identity(run["run_id"], leaf["path"], number, dispatch.get("grant_sha256")),
         required_coverage=compaction_coverage(run, leaf),
-        trial_review=_store.is_optimization_loop(run) and leaf["path"] == "root/review",
+        trial_review=reviewing,
         expected_trial_candidate=candidate, expected_trial_comparator=comparator,
     )
 
@@ -773,27 +773,11 @@ def verify_host_validation_receipt(
     return kind
 
 
-def trial_fields(path: str, payload: dict) -> dict:
-    if path == "root/execute":
-        observations = payload.get("advisory_observations")
-        if isinstance(observations, list):
-            return {"advisory_observations": [v[:256] for v in observations[:2] if isinstance(v, str)]}
-        return {}
-    if path != "root/review" or not payload:
-        return {}
-    constraints = payload.get("falsified_constraints")
-    delta = payload.get("measured_delta_summary")
-    if not isinstance(constraints, list) or not isinstance(delta, str) or len(delta) > MAX_MEASURED_DELTA_SUMMARY_CHARS:
-        return {}
-    if any(not isinstance(c, str | dict) or len(json.dumps(c, ensure_ascii=False).encode()) > _MAX_FALSIFIED_CONSTRAINT_BYTES for c in constraints):
-        return {}
-    return {"trial": {
-        **_evidence_exclusion(payload),
-        "candidate_disposition": payload.get("candidate_disposition"),
-        "measured_candidate": payload.get("measured_candidate"),
-        "comparator_commit": payload.get("comparator_commit"),
-        "measured_delta_summary": delta, "falsified_constraints": constraints,
-    }}
+def trial_observations(document: dict) -> dict:
+    observations = trial_payload(document).get("advisory_observations")
+    if isinstance(observations, list):
+        return {"advisory_observations": [v[:256] for v in observations[:2] if isinstance(v, str)]}
+    return {}
 
 
 def compaction_coverage(run: dict, leaf: dict) -> bool:
@@ -963,7 +947,13 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict) -> VerifiedLeafReceip
     _verify_backend_evidence(state, observed, (run_id, path))
     dispatch_round, task = read_bound_leaf_task(supplied, run, leaf, node.get("completed_round"), run_dir)
     scope = {}
-    payload = trial_payload(document) if _store.is_optimization_loop(run) else {}
+    reviewing, candidate, comparator = expected_trial_review_commits(run, leaf)
+    trial = None
+    if reviewing:
+        try:
+            trial = validate_trial_review_document(document, expected_candidate=candidate, expected_comparator=comparator)
+        except InvalidTrialFeedbackError as error:
+            raise ReceiptVerificationError(path, str(error)) from error
     spilled_upstream = (supplied.get("leaf_envelope") or {}).get("spilled_upstream")
     workspace_artifacts = (supplied.get("leaf_envelope") or {}).get("workspace_artifacts")
     if "grant_sha256" in node or requires_mcp_receipt(run, leaf) or spilled_upstream or workspace_artifacts:
@@ -993,7 +983,7 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict) -> VerifiedLeafReceip
                 require_repo_view=requires_candidate_repo_view(run, leaf),
                 repo_view_granted=repo is not None,
                 required_coverage=compaction_coverage(run, leaf),
-                trial=payload if path == "root/review" else None,
+                trial=trial,
             )
         except (OSError, ValueError) as error:
             raise ReceiptVerificationError(path, str(error)) from error
@@ -1016,7 +1006,10 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict) -> VerifiedLeafReceip
             "reviewer_instance": path, "run_id": run_id, "result_sha256": receipt["result_sha256"],
         }, verdict)
         receipt["review_observation"]["effort"] = binding.get("reasoning_effort", binding.get("effort"))
-    receipt.update(trial_fields(path, payload))
+    if trial is not None:
+        receipt["trial"] = trial
+    elif (slots := trial_slots(run)) and path == slots.writer:
+        receipt.update(trial_observations(document))
     return VerifiedLeafReceipt(receipt, document, supplied, task, dispatch_round)
 
 
@@ -1036,11 +1029,10 @@ def verify_benchmark_successor(state, run, previous):
         directory = state.root / "autopilot" / "runs" / run["run_id"]
         history = load_round_history_entry(directory, history)
     prior = {**run, "round": number, "node_states": history["node_states"]}
-    for leaf in run["leaves"]:
-        if leaf["path"] not in (benchmark.DESIGN, benchmark.REVIEW):
-            continue
+    _, design, review = benchmark.slots(run["leaves"], run["config"]["loop"])
+    for leaf in (design, review):
         original = verify_agent_leaf(state, prior, leaf)
         if (original.dispatch_round != number or original.receipt["result_sha256"] != previous["sources"][leaf["path"]]
                 or benchmark_response(original).get("candidate") != previous["next_candidate"]
-                or (leaf["path"] == benchmark.REVIEW and original.receipt["verdict"] != "approve")):
+                or (leaf is review and original.receipt["verdict"] != "approve")):
             raise ValueError("Benchmark successor differs from its original design or required review")

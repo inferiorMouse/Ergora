@@ -21,6 +21,12 @@
 |[runtime](../../../src/ergora/runtime/)|进程监督、预算时钟、GPU 租约与 local/k8s 作业运行器|
 |[storage](../../../src/ergora/storage/)|原子文件与 SQLite 状态、锁与内容身份|
 
+## 图执行
+
+`graph.kernel.RoundPlan` 校验冻结的依赖图，区分嵌套工作流的进入和完成，解析叶节点依赖、受阻输出与修订范围。`RoundFrame` 绑定端口并跟踪已完成、等待和运行中的节点。`run_round` 按清单顺序分配空闲并发名额，在两次提交之间检查 STOP，返回前等待两个工作线程池全部结束。
+
+`agents.graphs` 核验独立执行的预留记录，恢复时重建原始端口值。`autopilot._scheduler` 持久化尝试记录，检查人工关卡并管理工作区锁。两者均提供预留、分派、结算和控制回调。协调器不依赖这两个调用方。
+
 ## 外部操作持久化
 
 `storage.state.State` 以 WAL 模式打开 SQLite，启用 `synchronous=FULL`、外键和显式事务。`autopilot.external_ops` 使用已有的 STRICT 表 `external_operations`。第一个短事务以 `BEGIN IMMEDIATE` 开始，提交运行、叶节点、尝试、唯一操作键、请求摘要、提供方、进程身份（PID、启动时间和系统启动 ID）及写入版本。初始状态为 `waiting_external`，句柄为空。第二个短事务绑定返回的句柄，并转为 `running_external`。所有提供方调用都在事务外进行。

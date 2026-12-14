@@ -27,7 +27,7 @@ from ergora.autopilot import (
     slice_metrics,
     tool_nodes,
 )
-from ergora.autopilot._rounds import revision_leaves, stagnation_advisory
+from ergora.autopilot._rounds import incumbent_at, stagnation_advisory, trial_slots
 from ergora.autopilot._types import (
     AutopilotConflictError,
     CheckpointOptions,
@@ -40,6 +40,7 @@ from ergora.autopilot._types import (
 )
 from ergora.development.review import findings, ledger
 from ergora.evidence import agent_sources
+from ergora.graph.kernel import RoundPlan
 from ergora.graph.loop import LoopNode
 from ergora.storage.assets import canonical_sha256, decode_record, read_raw, write_immutable_record
 from ergora.storage.state import now
@@ -195,9 +196,8 @@ def _acceptance_leaf_entry(
         row.update(findings.contract_fields(run, path, synthetic.response_excerpt, synthetic.verdict))
         if synthetic.trial is not None:
             row["trial"] = synthetic.trial
-        elif _store.is_optimization_loop(run) and path == "root/execute":
-            payload = _agent_receipts.trial_payload({"artifacts": {"response": synthetic.response_excerpt}})
-            row.update(_agent_receipts.trial_fields(path, payload))
+        elif (slots := trial_slots(run)) and path == slots.writer:
+            row.update(_agent_receipts.trial_observations({"artifacts": {"response": synthetic.response_excerpt}}))
         return {**row, "summary": synthetic.summary, "verdict": synthetic.verdict}, None, True
     receipt, error = _resolve_verified_leaf_receipt(ctx, run, leaf, preverified)
     if receipt is None or error is not None:
@@ -236,7 +236,7 @@ def _retained_rejections(run: dict, leaves: Sequence[dict], verdicts: list[dict]
     rejected = {row["node"] for row in verdicts if row["review_requirement"] == "required" and row["verdict"] == "request-changes"}
     if not start or not rejected:
         return []
-    reset = revision_leaves({leaf["path"]: leaf for leaf in leaves}, start)
+    reset = RoundPlan(leaves).affected(start)
     return [leaf["path"] for leaf in leaves if leaf["short_path"] in rejected and leaf["path"] not in reset]
 
 
@@ -244,7 +244,7 @@ def _has_revision_producer(run: dict[str, Any], leaves: Sequence[dict[str, Any]]
     """Return True if the revision scope includes a producer leaf or multi-stage dependency."""
     by_path = {leaf["path"]: leaf for leaf in leaves}
     start = run.get("admission", {}).get("revise_from")
-    target_paths = revision_leaves(by_path, start) if start else set(by_path)
+    target_paths = RoundPlan(leaves).affected(start) if start else set(by_path)
     return any(
         by_path[path]["role"] != "reviewer"
         or any(dep in target_paths for dep in by_path[path].get("depends_on", ()))
@@ -842,7 +842,7 @@ def begin_next_round(
     reset = set(leaves)
     preserved = []
     if (start := run.get("admission", {}).get("revise_from")) and source in ("loop-feedback", "independent-reviewer", "operator-extend"):
-        reset = revision_leaves({leaf["path"]: leaf for leaf in run["leaves"]}, start)
+        reset = RoundPlan(run["leaves"]).affected(start)
         preserved = [path for path in leaves if path not in reset]
         if any(run["node_states"][path]["status"] != "completed" for path in preserved):
             raise ValueError("Selective revision requires an admitted target and completed preserved leaves")
@@ -892,17 +892,12 @@ def finalize_stopped(
 
 def _benchmark_verdict(state, run, leaves, previous):
     rule = run["config"]["loop"]
-    receipts = {leaf["path"]: _receipts.verify_leaf(state, run, leaf)
-                for leaf in leaves if leaf["path"] in (benchmark.JOB, benchmark.DESIGN, benchmark.REVIEW)}
+    receipts = {leaf["path"]: _receipts.verify_leaf(state, run, leaf) for leaf in benchmark.slots(leaves, rule)}
     if any(original.dispatch_round != run["round"] for original in receipts.values()):
         raise ValueError("Benchmark verdict requires receipts from the current round")
-    reviewer = receipts[benchmark.REVIEW]
-    required = next(leaf for leaf in leaves if leaf["path"] == benchmark.REVIEW)["review_requirement"] == "required"
-    design = _agent_receipts.benchmark_response(receipts[benchmark.DESIGN])
-    review = _agent_receipts.benchmark_response(reviewer)
-    observed = _agent_receipts.benchmark_response(receipts[benchmark.JOB])
-    responses = benchmark.RoundReview(design, review, required and reviewer.receipt["verdict"] == "approve",
-                                      receipts[benchmark.DESIGN].task, reviewer.task)
+    job, planner, reviewer = receipts.values()
+    observed, design, review = map(_agent_receipts.benchmark_response, (job, planner, reviewer))
+    responses = benchmark.RoundReview(design, review, reviewer.receipt["verdict"] == "approve", planner.task, reviewer.task)
     result = benchmark.verdict(rule, run["round"], previous, observed, responses)
     loop = LoopNode(run["config"]["budget"]["max_rounds"], rule["metric"], rule["comparison"], rule["target"])
     best = result["current_best"]
@@ -1162,21 +1157,21 @@ def _resolve_trial_disposition(
     return disposition, advance, downgrade_reason
 
 
-def _settle_trial(ctx: ExecContext, run: dict, report: dict, captures: dict | None) -> str | None:
+def _settle_trial(ctx: ExecContext, run: dict, report: dict, captures: dict | None, slots) -> str | None:
     """Bind a verified trial to its entering incumbent before advancing or closing the loop."""
-    writer = next(leaf for leaf in run["leaves"] if leaf["path"] == "root/execute")
+    writer = next(leaf for leaf in run["leaves"] if leaf["path"] == slots.writer)
     verified, error = _resolve_verified_workspace_capture(ctx, run, writer, captures)
     if not verified:
         raise ValueError(error or "Missing verified experiment capture")
     receipt, artifact = verified
     incumbent = run.get("working_incumbent_head")
     candidate = receipt.get("round_end_head")
-    entering, _ = _store.incumbent_at(run, run["round"])
+    entering, _ = incumbent_at(run, run["round"], slots)
     if (not incumbent or incumbent != entering or not candidate or receipt["round_start_head"] != incumbent
             or not _workspace.verified_clean(receipt)):
         raise ValueError("Unverified, dirty or mismatched experiment workspace")
     rows = {row["node"]: row for row in report["leaf_results"]}
-    review = rows["root/review"]
+    review = rows[slots.reviewer]
     trial, requested = _require_verified_trial(run, report, review, candidate, incumbent)
     disposition, advance, downgrade_reason = _resolve_trial_disposition(
         requested, receipt, report.get("acceptance_command"),
@@ -1187,7 +1182,7 @@ def _settle_trial(ctx: ExecContext, run: dict, report: dict, captures: dict | No
         "review_sha256": review["output_sha256"], "review_summary": review["summary"][:512],
         "measured_delta_summary": trial["measured_delta_summary"],
         "falsified_constraints": trial["falsified_constraints"],
-        "advisory_observations": rows["root/execute"].get("advisory_observations", []),
+        "advisory_observations": rows[slots.writer].get("advisory_observations", []),
     }
     if trial.get("evidence_incomplete") or (report.get("acceptance_command") or {}).get("passed") is False:
         settlement["evidence_incomplete"] = True
@@ -1243,11 +1238,11 @@ def incumbent_fields(run: dict) -> dict:
 
 
 def verify_settled_incumbent(run: dict, report: dict) -> None:
-    if not _store.is_optimization_loop(run):
+    if not (slots := trial_slots(run)):
         return
     settlement = run.get("settlement") or {}
-    entering, _ = _store.incumbent_at(run, run["round"])
-    candidate = run["node_states"]["root/execute"]["workspace_receipt"]["round_end_head"]
+    entering, _ = incumbent_at(run, run["round"], slots)
+    candidate = run["node_states"][slots.writer]["workspace_receipt"]["round_end_head"]
     advanced = settlement.get("candidate_disposition") == "advance_incumbent"
     incumbent = candidate if advanced else entering
     if (not incumbent or settlement.get("comparator_commit") != entering
@@ -1282,7 +1277,7 @@ def _can_auto_accept(
 ) -> bool:
     if slice_metrics.budget_exceeded(run) or not ledger.settled(run.get("initial_context", {}), report):
         return False
-    if _store.is_optimization_loop(run) and report.get("candidate_disposition") != "advance_incumbent":
+    if trial_slots(run) and report.get("candidate_disposition") != "advance_incumbent":
         return False
     acc = report.get("acceptance_command")
     if isinstance(acc, dict) and not acc.get("passed"):
@@ -1323,11 +1318,11 @@ def finish_round_or_loop(
         detail = run["loop_feedback"].get("review_error")
         return _end_failed_round(ctx, run, f"{decision}: {detail}" if detail else decision)
     intent_id = None
-    if _store.is_optimization_loop(run):
+    if slots := trial_slots(run):
         try:
-            intent_id = _settle_trial(ctx, run, report, preverified_captures)
+            intent_id = _settle_trial(ctx, run, report, preverified_captures, slots)
         except (OSError, ValueError) as error:
-            record_reconciliation(ctx, run, "root/execute", str(error))
+            record_reconciliation(ctx, run, slots.writer, str(error))
             return _store.save_run_state(ctx.run_dir, run)
     metric_loop = "feedback_node" in run["config"].get("loop", {})
     review_only_no_producer = not metric_loop and bool(rejected) and not _has_revision_producer(run, leaves)
@@ -2352,7 +2347,7 @@ def _resolve_verified_rollback_target(
     if not isinstance(target_head, str) or not _workspace._HEX_HASH_RE.fullmatch(target_head):
         raise ValueError(f"Round {to_round} capture has missing or invalid verified round_end_head: {target_head!r}")
     view = final_capture.receipt.get("workspace_repo_view")
-    if _store.is_optimization_loop(run) and not view:
+    if trial_slots(run) and not view:
         raise ValueError("Missing verified rollback incumbent snapshot")
     return _VerifiedRollbackTarget(target_head=target_head, view=view, workspace_identity=final_capture.workspace_identity)
 
@@ -2418,7 +2413,7 @@ def _apply_rollback(
     except BlockingIOError as error:
         raise AutopilotConflictError(str(error)) from error
     _archive_round(run, partial=pending["kind"] != "final_acceptance")
-    if _store.is_optimization_loop(run):
+    if trial_slots(run):
         run.pop("stagnation_advisory", None)
         run["working_incumbent_head"] = git_result.target_head
         run["working_incumbent_view"] = verified_target.view

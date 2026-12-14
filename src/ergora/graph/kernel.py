@@ -4,67 +4,30 @@ from collections import Counter
 from collections.abc import Callable, Collection, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
+from graphlib import TopologicalSorter
 from threading import Event
 from typing import Any, Literal
 
 
-def dependencies_ready(node: dict, completed: Callable[[str], bool]) -> bool:
-    return all(completed(path) for path in node.get("depends_on", ()))
+def concurrency(limit: int | None, composition: dict | None = None) -> int:
+    if limit is None and composition is not None:
+        limit = composition["grant"]["limits"]["concurrency"]
+    if type(limit) is not int or limit < 1:
+        raise ValueError("Graph concurrency must be positive")
+    if composition is None:
+        return limit
+    return min(limit, composition["grant"]["limits"]["concurrency"], composition["instances"][0]["limits"]["concurrency"])
 
 
-class _DependencyResolver:
-    """Resolve transitive agent-leaf dependencies across workflow, join, and agent nodes."""
-
-    def __init__(self, plan):
-        self.by_path = plan.nodes
-        self.children = plan.children
-        self._complete_cache: dict[str, frozenset[str]] = {}
-        self._start_cache: dict[str, frozenset[str]] = {}
-
-    def complete_leaves(self, path: str, visiting: set[str]) -> frozenset[str]:
-        if path in self._complete_cache:
-            return self._complete_cache[path]
-        if path in visiting or path not in self.by_path:
-            return frozenset()
-        visiting.add(path)
-        node = self.by_path[path]
-        kind = node.get("kind")
-        if kind in {"agent", "tool"}:
-            result = frozenset({path})
-        elif kind == "join":
-            result = frozenset(self._collect_dep_leaves(node.get("depends_on", []), visiting))
-        else:
-            kids: set[str] = set()
-            for child_path in self.children.get(path, ()):
-                kids.update(self.complete_leaves(child_path, visiting))
-            result = frozenset(kids) if kids else self.start_leaves(path, visiting)
-        visiting.discard(path)
-        self._complete_cache[path] = result
-        return result
-
-    def _collect_dep_leaves(self, raw_deps: list[Any], visiting: set[str]) -> set[str]:
-        deps: set[str] = set()
-        for dep in raw_deps:
-            dep_str = str(dep)
-            deps.update(self.complete_leaves(dep_str, visiting) if dep_str in self.by_path else {dep_str})
-        return deps
-
-    def start_leaves(self, path: str, visiting: set[str]) -> frozenset[str]:
-        if path in self._start_cache:
-            return self._start_cache[path]
-        if path in visiting or path not in self.by_path:
-            return frozenset()
-        visiting.add(path)
-        node = self.by_path[path]
-        deps = self._collect_dep_leaves(node.get("depends_on", []), visiting)
-        parent = node.get("parent")
-        if isinstance(parent, str) and parent in self.by_path:
-            deps.update(self.start_leaves(parent, visiting))
-        deps.discard(path)
-        visiting.discard(path)
-        result = frozenset(deps)
-        self._start_cache[path] = result
-        return result
+def root_input_port(node, nodes, port):
+    """Trace a forwarded input through nested scopes without resolving producer outputs."""
+    binding, parent = node["inputs"][port], node["parent"]
+    while "input" in binding:
+        if parent == "root":
+            return binding["input"]
+        scope = nodes[parent]
+        binding, parent = scope["inputs"][binding["input"]], scope["parent"]
+    return None
 
 
 @dataclass(frozen=True)
@@ -109,29 +72,100 @@ class RoundPlan:
     nodes: dict = field(init=False)
     children: dict = field(init=False)
     scopes: dict = field(init=False)
+    order: tuple = field(init=False)
+    positions: dict = field(init=False)
+    prerequisites: dict = field(init=False)
 
     def __post_init__(self):
         nodes = {node["path"]: node for node in self.instances}
+        if len(nodes) != len(self.instances):
+            raise ValueError("Duplicate graph instance path")
         children: dict[str, list[str]] = {}
-        scopes = {}
+        scopes, deps = {}, {}
+        # A path is a completion. A singleton tuple marks entry into a workflow,
+        # so a dependency on a scope waits for its children without a parent cycle.
         for path, node in nodes.items():
             parent = node.get("parent")
-            if parent is not None:
+            before = list(node.get("depends_on", ()))
+            if set(before) - nodes.keys() or (parent and nodes.get(parent, {}).get("kind") != "workflow"):
+                raise ValueError(f"Unknown graph dependency or parent at {path}")
+            if parent:
                 children.setdefault(parent, []).append(path)
-            inherited = scopes.get(parent, ())
-            scopes[path] = node.get("concurrency_scopes", inherited)
+                before.append((parent,))
             if node.get("kind") == "workflow":
+                deps[(path,)] = before
+                deps[path] = [(path,)]
+            else:
+                deps[path] = before
+        for path, kids in children.items():
+            deps[path].extend(kids)
+        order = tuple(TopologicalSorter(deps).static_order())
+        for key in order:
+            path = key[0] if isinstance(key, tuple) else key
+            node = nodes[path]
+            inherited = scopes.get(node.get("parent"), ())
+            if isinstance(key, tuple):
                 scopes[path] = (*inherited, {"path": path, "limit": node["limits"]["concurrency"]})
+            elif node.get("kind") != "workflow":
+                scopes[path] = node.get("concurrency_scopes", inherited)
         object.__setattr__(self, "nodes", nodes)
         object.__setattr__(self, "children", children)
         object.__setattr__(self, "scopes", scopes)
+        object.__setattr__(self, "order", order)
+        object.__setattr__(self, "positions", {p: i for i, p in enumerate(nodes)})
+        object.__setattr__(self, "prerequisites", deps)
 
     def leaf_dependencies(self) -> dict[str, list[str]]:
-        """Flatten structural prerequisites for leaf receipt and replay evidence consumers."""
-        order = {node["path"]: i for i, node in enumerate(self.instances) if node["kind"] in ("agent", "tool")}
-        resolver = _DependencyResolver(self)
-        return {path: sorted(resolver.start_leaves(path, set()), key=lambda dep: (order.get(dep, len(self.instances)), dep))
-                for path in order}
+        """Collapse joins and scopes to original producers, preserving manifest order."""
+        leaves = {p for p, n in self.nodes.items() if n.get("kind") in ("agent", "tool")}
+        sources, result = {}, {}
+        for key in self.order:
+            # A join exports its own producers. The enclosing entry gate is
+            # needed to start work, but does not grant access to extra evidence.
+            before = self.children.get(key, self.prerequisites[key])
+            if self.nodes.get(key, {}).get("kind") == "join":
+                before = self.nodes[key]["depends_on"]
+            paths = {p for dependency in before for p in sources[dependency]}
+            if key in leaves:
+                result[key] = sorted(paths, key=self.positions.__getitem__)
+                paths = {key}
+            sources[key] = paths
+        return result
+
+    def blocked_by(self, failures):
+        """Propagate causes over the same scope and dependency edges as execution."""
+        causes = {}
+        for key in self.order:
+            paths = {p for dependency in self.prerequisites[key] for p in causes.get(dependency, ())}
+            if key in failures:
+                if paths:
+                    raise ValueError(f"Blocked Workflow leaf has an original branch failure: {key}")
+                paths.add(key)
+            if paths:
+                causes[key] = sorted(paths)
+        return {p: causes[p] for p in self.nodes if p in causes and p != "root"}
+
+    def affected(self, start: str) -> set[str]:
+        if start not in self.nodes:
+            raise ValueError(f"revise_from must select an admitted leaf: {start!r}")
+        return set(self.blocked_by({start}))
+
+    def retry_selection(self, states):
+        """Reopen only terminal failures. Never retain a result downstream of a retry."""
+        retry = [n for p, n in self.nodes.items() if states[p]["status"] in ("failed", "cancelled", "timed_out")]
+        retained = [n for p, n in self.nodes.items() if states[p]["status"] == "completed"]
+        completed = {node["path"] for node in retained}
+        if any(set(node.get("depends_on", ())) - completed for node in retained):
+            raise ValueError("Cannot retain completed dependents of an unfinished leaf")
+        return retry, retained
+
+    def unavailable_outputs(self, blocked):
+        unavailable = {}
+        for name, binding in self.nodes["root"]["outputs"].items():
+            producer = "root/" + binding.get("node", "")
+            if producer in blocked:
+                unavailable[name] = {"producer": producer, "blocked_by": blocked[producer]}
+        return unavailable
 
 
 @dataclass(frozen=True)
@@ -179,6 +213,18 @@ class Outcome:
         return self.read()
 
 
+def first_failure(nodes, states):
+    """Prefer an original failure to collateral cancellations, in manifest order."""
+    cancelled = None
+    for node in nodes:
+        status = states[node["path"]]["status"]
+        if status in ("failed", "timed_out"):
+            return node
+        if status == "cancelled" and cancelled is None:
+            cancelled = node
+    return cancelled
+
+
 def resolve_ports(path, inputs, bindings, completed):
     def resolve(binding):
         if "input" in binding:
@@ -204,6 +250,12 @@ class RoundFrame:
     preferred_agent: str | None = None
     waiting: set[str] = field(default_factory=set)
 
+    @classmethod
+    def resume(cls, plan, states, capacity):
+        """Restore completed leaf paths without treating cursor position as proof."""
+        _, retained = plan.retry_selection(states)
+        return cls({}, capacity, {node["path"]: {} for node in retained})
+
     def released(self, path):
         return path in self.completed and path not in self.waiting
 
@@ -211,7 +263,7 @@ class RoundFrame:
         path = node["path"]
         return (path not in self.waiting and path not in self.completed and path not in self.opened
                 and (not node.get("parent") or node["parent"] in self.opened)
-                and dependencies_ready(node, self.released)
+                and all(map(self.released, node.get("depends_on", ())))
                 and not any(dep in self.blocked for dep in node.get("depends_on", ())))
 
     def __post_init__(self):
@@ -250,38 +302,40 @@ class RoundFrame:
         return True
 
     def progress(self, plan):
-        """Resolve structural nodes against verified outputs, including during reservation recovery."""
-        while True:
-            changed = False
-            for node in plan.instances:
-                path, parent = node["path"], node.get("parent")
-                if path in self.completed or path in self.opened:
-                    continue
-                if parent in self.blocked or any(dep in self.blocked for dep in node.get("depends_on", ())):
-                    self.block(path)
-                elif node.get("kind") in ("join", "workflow") and self.reachable(node):
-                    self.open_structure(node)
-                else:
-                    continue
-                changed = True
-            for path in reversed(tuple(self.opened)):
-                if self.close_scope(plan, path):
-                    changed = True
-            if not changed:
-                return
+        """Open and close each reachable scope once in dependency order."""
+        for key in plan.order:
+            entering = isinstance(key, tuple)
+            path = key[0] if entering else key
+            if path in self.completed:
+                continue
+            node = plan.nodes[path]
+            if path in self.opened:
+                if not entering:
+                    self.close_scope(plan, path)
+            elif node.get("parent") in self.blocked or any(dep in self.blocked for dep in node.get("depends_on", ())):
+                self.block(path)
+            elif (entering or node.get("kind") == "join") and self.reachable(node):
+                self.open_structure(node)
 
-    def ready(self, plan, *, occupied_paths=()):
+    @property
+    def active_paths(self):
+        return {ticket.path for ticket in self.active.values()}
+
+    def frontier(self, plan):
         self.progress(plan)
-        active = {ticket.path for ticket in self.active.values()} | set(occupied_paths)
+        active = self.active_paths
+        return (node for node in plan.instances if node["path"] not in active and self.reachable(node))
+
+    def ready(self, plan):
+        active = self.active_paths
         occupied = Counter(scope["path"] for path in active if plan.nodes[path].get("kind") != "verify-evidence"
                            for scope in plan.scopes[path])
         reader = any(plan.nodes[path].get("kind") == "verify-evidence" for path in active)
         slots = self.concurrency - len(active) + int(reader)
         ready = []
-        for node in plan.instances:
+        for node in self.frontier(plan):
             path = node["path"]
-            if (path in active or not self.reachable(node)
-                    or (node.get("kind") == "agent" and self.preferred_agent not in (None, path))):
+            if node.get("kind") == "agent" and self.preferred_agent not in (None, path):
                 continue
             if node.get("kind") == "verify-evidence":
                 if reader:
@@ -321,8 +375,13 @@ class _RoundCoordinator:
     def observe(self, signal):
         if signal.status in ("stopped", "failed"):
             self.frame.fence.set()
-        if signal.status != "continue" and (self.decision.status == "continue" or signal.status in ("failed", "stopped")):
-            self.decision = signal
+        # STOP wins even if a fenced worker reports failure later. Break ties
+        # in declaration order so worker completion timing cannot choose the cause.
+        if signal.status != "continue":
+            priority = ("stopped", "failed", "paused", "continue")
+            def rank(control):
+                return priority.index(control.status), self.plan.positions.get(control.path, -1)
+            self.decision = min(self.decision, signal, key=rank)
 
     def apply(self, effects):
         self.frame.completed.update(effects.outputs)
@@ -358,9 +417,9 @@ class _RoundCoordinator:
         self.apply(batch.effects)
         if batch.tickets:
             # Recheck settlements and STOP after durable publication, before releasing the batch.
-            self.collect()
-            self.observe(self.control())
             for ticket in batch.tickets:
+                self.collect()
+                self.observe(self.control())
                 self.submit(ticket, reader, workers)
         return bool(batch.tickets or batch.effects.blocked or batch.effects.outputs or batch.effects.waiting)
 
@@ -422,9 +481,7 @@ def _drain(coordinator, before_fence, error):
 def run_window(capacity: int, coordinator: _RoundCoordinator) -> None:
     """Backfill until no admissible nodes or active workers remain, joining both lanes on every exit."""
     frame = coordinator.frame
-    if capacity < 1:
-        raise ValueError("Graph concurrency must be positive")
-    workers = ThreadPoolExecutor(max_workers=capacity, thread_name_prefix="ergora-leaf")
+    workers = ThreadPoolExecutor(max_workers=concurrency(capacity), thread_name_prefix="ergora-leaf")
     reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ergora-evidence")
     fence = frame.fence
     error = None

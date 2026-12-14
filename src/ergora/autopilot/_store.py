@@ -28,11 +28,11 @@ from ergora.autopilot import (
     _projections,
     _provenance,
     _records,
+    _rounds,
     _workspace,
     profiles,
     slice_metrics,
 )
-from ergora.autopilot._rounds import compact_round_history, incumbent_at, is_optimization_loop, resolve_round_history
 from ergora.autopilot._types import (
     MAX_CONTEXT_FILE_BYTES,
     MAX_EVIDENCE_FILE_BYTES,
@@ -251,7 +251,7 @@ def save_run_state(directory: Path, run: dict[str, Any], *, opening: tuple[dict,
     if directory.name != run["run_id"] or not valid_epoch:
         raise AutopilotConflictError("Invalid Autopilot run identity or fencing epoch")
     body = {**run, "resource_meter": resource_summary(run, directory), "updated_at": now()}
-    projection = dict(_evidence.compact(compact_round_history(directory, body)))
+    projection = dict(_evidence.compact(_rounds.compact_round_history(directory, body)))
     projection.pop("fencing_epoch", None)
     encoded = canonical_json_bytes(projection)
     if len(encoded) > MAX_RUN_STATE_BYTES:
@@ -343,7 +343,7 @@ def _expand_projection(directory: Path, record: dict) -> dict:
     _projections.require_projection_policy(record)
     if type(record.get("dependency_graph_version")) is not int or record["dependency_graph_version"] != 2:
         raise ValueError("Unsupported Autopilot dependency graph")
-    return _evidence.expand(directory, resolve_round_history(directory, record))
+    return _evidence.expand(directory, _rounds.resolve_round_history(directory, record))
 
 
 def list_runs(state: State, project: str | None) -> Iterable[dict]:
@@ -1614,16 +1614,12 @@ def _filter_external_grants_for_projection(
 
 def is_candidate_reviewer(run: dict, leaf: dict) -> bool:
     """Loop reviewers must never fall back to a pre-edit view of the workspace."""
-    kind = (run.get("admission") or {}).get("coverage", {}).get("kind")
+    kind = _rounds.admission_coverage(run).get("kind")
     return kind in {"workspace-loop", "optimization-loop"} and leaf.get("role") == "reviewer"
 
 
 def is_round_planner(run: dict, leaf: dict) -> bool:
-    return (
-        leaf.get("path") == "root/plan"
-        and is_optimization_loop(run)
-        and "workspace" in leaf["permissions"]["read"]
-    )
+    return bool((slots := _rounds.trial_slots(run)) and leaf.get("path") == slots.planner)
 
 
 @dataclass(frozen=True)
@@ -1638,14 +1634,14 @@ class PlanningInputs:
 
 def planning_inputs(run: dict, leaf: dict, dispatch_round: int | None = None) -> PlanningInputs:
     """Select the last settled trial and the opening incumbent independently."""
-    if not is_round_planner(run, leaf):
+    if not (slots := _rounds.trial_slots(run)) or leaf["path"] != slots.planner:
         return PlanningInputs()
     number = dispatch_round or run["node_states"][leaf["path"]].get("completed_round") or run["round"]
     history = run.get("round_history", ())
-    latest = next((entry["node_states"]["root/execute"] for entry in reversed(history)
+    latest = next((entry["node_states"][slots.writer] for entry in reversed(history)
                    if entry["round"] < number and entry.get("settlement")), None)
-    head, source = incumbent_at(run, number)
-    snapshot = history[source - 1]["node_states"]["root/execute"] if source else None
+    head, source = _rounds.incumbent_at(run, number, slots)
+    snapshot = history[source - 1]["node_states"][slots.writer] if source else None
     inputs = PlanningInputs(latest, snapshot)
     if snapshot and (snapshot["workspace_receipt"].get("workspace_repo_view") or {}).get("commit") != head:
         raise ValueError("Missing verified incumbent snapshot")
@@ -1664,11 +1660,12 @@ def _resolve_leaf_repo_view(
         return None
     context = run["initial_context"]
     prior = planning_inputs(run, leaf)
-    if is_round_planner(run, leaf) and workspace_artifacts:
+    slots = _rounds.trial_slots(run)
+    if slots and leaf["path"] == slots.planner and workspace_artifacts:
         raise ValueError("Planner cannot receive historical artifacts through upstream dependencies")
-    if prior.snapshot is not None:
+    if slots and prior.snapshot is not None:
         view = _workspace_artifact_repo_view(
-            directory, leaf, [prior.snapshot["workspace_artifact"]], {"root/execute": prior.snapshot}, verify=True,
+            directory, leaf, [prior.snapshot["workspace_artifact"]], {slots.writer: prior.snapshot}, verify=True,
         )
         if view is None or prior.view_ref != {"commit": view["commit"], "sha256": canonical_sha256(view)}:
             raise ValueError("Planner repository view differs from the settled incumbent")

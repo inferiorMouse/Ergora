@@ -3931,7 +3931,6 @@ def test_trial_review_validation_limits_and_malformed_feedback_errors() -> None:
         with pytest.raises(_agent_receipts.InvalidTrialFeedbackError) as exc:
             _agent_receipts.validate_trial_review_document(_doc(json.dumps(missing)))
         assert exc.value.field == key
-        assert _agent_receipts.trial_fields("root/review", missing) == {}
     for size in (2048, 2049):
         item = "é" * 1023 + "x" * (size - 2048)
         text = json.dumps({**trial, "falsified_constraints": [item]}, ensure_ascii=False)

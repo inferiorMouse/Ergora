@@ -90,9 +90,9 @@ Use one version per name across the run. Blind proposers reject extra Skills. Ad
 
 ### Run a Job benchmark
 
-Use an installed workflow with exactly three leaves. Declare a `root/benchmark` Job bound to the `benchmark-request` input. A read-only `root/plan` experiment planner depends on that Job. A distinct required read-only `root/review` reviewer depends on both. Pin both agent references and use the capability granted below.
+Use an installed workflow with exactly three leaves. Bind the Job request to a root input. The read-only `experiment-planner` depends on the Job. A distinct required read-only `reviewer` depends on both. Pin both Agent references and use the granted Job capability. You can choose the leaf and input names.
 
-Set `loop.feedback_node` to `root/review` and specify the metric, comparison and target. In `loop.benchmark`, freeze the job request, seed, allowed candidate digests, baseline, workload, quality oracle, constraints and unit. A local request pins the driver's SHA-256. Strict local scoring also requires `executable_sha256` for the executable. A Kubernetes request pins the image digest and sets zero retries. At start, pass the matching `--allow-tool job.local` or `--allow-tool job.k8s`.
+Set `loop.feedback_node` to the reviewer's full path. For example, a workflow with `root/sample`, `root/select` and `root/assess` can bind the Job request to `driver` and use `root/assess` for feedback. Specify the metric, comparison and target. In `loop.benchmark`, freeze the job request, seed, allowed candidate digests, baseline, workload, quality oracle, constraints and unit. A local request pins the driver's SHA-256. Strict local scoring also requires `executable_sha256` for the executable. A Kubernetes request pins the image digest and sets zero retries. At start, pass the matching `--allow-tool job.local` or `--allow-tool job.k8s`.
 
 For each measured round, the checkpoint reads the original successful job output and recomputes the mean of the candidate column in the paired samples. It checks the independent review, quality result, scoring window and drift from the seed baseline before advancing the incumbent on a strict improvement. Baseline drift tolerance defaults to zero. In strict black-box scoring, a challenger also needs official evidence for 8–128 valid, unprofiled interleaved pairs against the frozen comparator. The lower bound of the paired 95% bootstrap interval must strictly exceed the frozen improvement threshold. A grant that requests parity also requires independent parity evidence.
 
@@ -101,6 +101,10 @@ Two consecutive gains below 1% with a target gap above 10%, or two consecutive o
 ## Frozen files and repository inspection
 
 If a read-only leaf will inspect a baseline or candidate from `--workspace-dir`, use the registered checkout or a linked worktree. A standalone clone can share the same commit and still fail admission. An explicit `inputs.repo_view` selects the registered repository for the initial view. Downstream reviewers still need the workspace candidate.
+
+A custom workflow can use the same experiment ledger. Declare three dependent Agent leaves in order, for example `design` → `run-trial` → `audit`. Give the read-only experiment planner workspace read access. Give the writer workspace write access and shell access with no network. The final leaf must be a separate, required read-only reviewer. A workspace grant is still necessary to execute the writer. Renaming leaves changes the paths used in routing and checkpoints. It preserves the trial response contract and the checks against the opening and measured commits.
+
+A blind proposal without workspace read access cannot plan against an incumbent. Its declared projection and revision target govern which inputs it receives and which leaves repeat.
 
 In `training-optimization-loop`, an explicit initial view must match the workspace baseline. Later planners read the retained commit in `repo/` and the previous trial separately. A reviewer can request another round while retaining a verified gain below target. A rejected commit remains available at `refs/ergora/abandoned/<run_id>/r<n>`. If the worktree is dirty or its branch or commit changed unexpectedly, the run pauses for reconciliation. Check `working_incumbent_head` before closing a run.
 

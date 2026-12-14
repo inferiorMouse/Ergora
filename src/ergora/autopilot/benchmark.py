@@ -29,10 +29,7 @@ from ergora.agents import job_tool
 from ergora.autopilot.experiment_cards import validate_ceiling
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256, decode_record, read_raw
 
-JOB = "root/benchmark"
-DESIGN = "root/plan"
-REVIEW = "root/review"
-_TRIAL_KEYS = {DESIGN: ["candidate"], REVIEW: ["candidate", "metrics"]}
+_TRIAL_KEYS = {"experiment-planner": ["candidate"], "reviewer": ["candidate", "metrics"]}
 _TRIAL_KEYS_HEADING = b"Use these exact response keys when the Job parameters specify trial mode."
 
 _LIMIT = 16_384
@@ -70,25 +67,25 @@ def _positive(value):
     return type(value) in (float, int) and 0 < value <= 2**53 - 1
 
 
-def validate_workflow(leaves: list[dict], grant: dict) -> None:
-    """Require an explicit Job and two independent read-only decisions."""
-    by_path = {leaf["path"]: leaf for leaf in leaves}
-    if set(by_path) != {JOB, DESIGN, REVIEW}:
+def slots(leaves, rule):
+    """Bind the granted Job and independent decisions in frozen dependency order."""
+    if len(leaves) != 3:
         raise ValueError("Benchmark requires a Job, planner and reviewer")
-    job, plan, review = by_path[JOB], by_path[DESIGN], by_path[REVIEW]
-    if (job.get("capability") != grant["capability"] or job["depends_on"]
-            or plan["role"] != "experiment-planner" or plan["depends_on"] != [JOB]
+    job, plan, review = leaves
+    if (job.get("capability") != rule["benchmark"]["capability"] or job["depends_on"]
+            or plan["role"] != "experiment-planner" or plan["depends_on"] != [job["path"]]
             or review["role"] != "reviewer" or review.get("review_requirement") != "required"
-            or set(review["depends_on"]) != {JOB, DESIGN} or plan["ref"] == review["ref"]
-            or not plan["readonly_safe"] or not review["readonly_safe"]):
+            or set(review["depends_on"]) != {job["path"], plan["path"]} or plan["ref"] == review["ref"]
+            or not plan["readonly_safe"] or not review["readonly_safe"] or rule["feedback_node"] != review["path"]):
         raise ValueError("Benchmark workflow differs from its Job grant or independent review contract")
+    return job, plan, review
 
 
 def validate_grant(rule):
     grant = rule["benchmark"]
     fields = {"capability", "request", "seed", "candidates", "baseline", "workload", "oracle", "unit", "constraints"}
     if (not isinstance(grant, dict) or not fields <= grant.keys() <= fields | {"diagnostic", "driver_sha256", "driver_arg", "baseline_relative_tolerance", "min_relative_improvement", "parity_oracle_sha256", "parity_verifier", "comparison_ref"}
-            or len(canonical_json_bytes(grant)) > _LIMIT or rule["feedback_node"] != REVIEW
+            or len(canonical_json_bytes(grant)) > _LIMIT
             or not _positive(rule["target"]) or not _name(rule["metric"]) or not _name(grant["unit"])):
         raise ValueError("Invalid benchmark grant or metric")
     tolerance = grant.get("baseline_relative_tolerance", 0)
@@ -429,11 +426,11 @@ def _review_ceiling_error(review, check):
     return None
 
 
-def trial_response_contract(path):
-    return _TRIAL_KEYS_HEADING + b"\n" + canonical_json_bytes({"trial_response_keys": _TRIAL_KEYS[path]})
+def trial_response_contract(role):
+    return _TRIAL_KEYS_HEADING + b"\n" + canonical_json_bytes({"trial_response_keys": _TRIAL_KEYS[role]})
 
 
-def trial_key_error(task, path, response):
+def trial_key_error(task, role, response):
     # Apply the key restriction issued with this leaf's original input.
     lines = task.rstrip().rsplit(b"\n", 2)
     if len(lines) < 2 or lines[-2] != _TRIAL_KEYS_HEADING:
@@ -443,11 +440,10 @@ def trial_key_error(task, path, response):
         raise ValueError("Invalid trial response key declaration")
     required = set(keys)
     # The scorer classifies a missing review metric and records its falsification.
-    if path == REVIEW:
+    if role == "review":
         required.discard("metrics")
     if required <= response.keys() <= set(keys):
         return None
-    role = "design" if path == DESIGN else "review"
     return f"Invalid benchmark {role} keys (expected {', '.join(keys)})"
 
 
@@ -485,8 +481,8 @@ class RoundReview:
         diagnostic = trial["parameters"]["mode"] == "diagnostic"
         error = _selection_error(self.design, self.review, rule["benchmark"]["candidates"])
         if not diagnostic and not error:
-            error = (trial_key_error(self.design_task, DESIGN, self.design)
-                     or trial_key_error(self.review_task, REVIEW, self.review))
+            error = (trial_key_error(self.design_task, "design", self.design)
+                     or trial_key_error(self.review_task, "review", self.review))
         card = None
         ceiling_error = None
         if diagnostic and "ceiling_reached" in self.design:

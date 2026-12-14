@@ -1,4 +1,4 @@
-"""DAG dependency extraction, bounded parallel scheduling, reconciliation, and driver loop."""
+"""Durable Autopilot reservations, checkpoint gates, settlement and recovery."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from ergora.autopilot import (
     tool_nodes,
 )
 from ergora.autopilot._dispatch import FlowMapBlockError, LeafAdmissionRejectionError
-from ergora.autopilot._rounds import revision_leaves
+from ergora.autopilot._rounds import trial_slots
 from ergora.autopilot._types import (
     MAX_SUMMARY_CHARS,
     SUPPORTED_INSTANCE_KINDS,
@@ -596,26 +596,12 @@ def _commit_promoted_leaf(
     return float(nstate["elapsed_seconds"])
 
 
-def _first_failed_or_cancelled_remaining_leaf(run: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
-    cursor = max(0, int(run.get("cursor", 0)))
-    cancelled_match: tuple[dict[str, Any], dict[str, Any]] | None = None
-    for leaf in run["leaves"][cursor:]:
-        nstate = run["node_states"][leaf["path"]]
-        status = nstate.get("status")
-        if status in ("failed", "timed_out"):
-            return leaf, nstate
-        if status == "cancelled" and cancelled_match is None:
-            cancelled_match = (leaf, nstate)
-    return cancelled_match
-
-
-def _retry_transport_failures(ctx, run) -> bool:
+def _retry_transport_failures(ctx, run, failed) -> bool:
     """One automatic read-only retry per round, retaining both original deadline clocks."""
     if "owner_clock" in run or _dispatch.remaining_wall_seconds(run, ctx) <= 0:
         return False
-    failed = [(leaf, run["node_states"][leaf["path"]]) for leaf in run["leaves"]
-              if run["node_states"][leaf["path"]]["status"] in ("failed", "cancelled")]
-    for leaf, node in failed:
+    for leaf in failed:
+        node = run["node_states"][leaf["path"]]
         grant = node.get("timeout_grant") or {}
         if not (
             leaf["readonly_safe"] and "capability" not in leaf and node["status"] == "failed"
@@ -626,7 +612,8 @@ def _retry_transport_failures(ctx, run) -> bool:
             and grant.get("deadline_epoch", 0) > current_epoch(ctx.clock)
         ):
             return False
-    for leaf, node in failed:
+    for leaf in failed:
+        node = run["node_states"][leaf["path"]]
         _events.append_event(ctx.run_dir, "transport_retry", {
             "node": leaf["path"], "round": run["round"], "agent_run_id": node["last_run_id"],
         }, on_event=ctx.on_event)
@@ -635,16 +622,21 @@ def _retry_transport_failures(ctx, run) -> bool:
     return bool(failed)
 
 
-def _fail_from_remaining_terminal_leaf(ctx, run: dict[str, Any]) -> bool:
-    prior_fail = _first_failed_or_cancelled_remaining_leaf(run)
-    if prior_fail is None:
+def _settle_terminal_leaves(ctx, run, outcomes=None) -> bool:
+    states = run["node_states"]
+    leaf = kernel.first_failure(run["leaves"], states)
+    if leaf is not None:
+        failed, _ = kernel.RoundPlan(run["leaves"]).retry_selection(states)
+        if not _retry_transport_failures(ctx, run, failed):
+            node = states[leaf["path"]]
+            original = (outcomes or {}).get(leaf["path"])
+            status = original.status if original else node["status"]
+            run["stop_reason"] = f"Leaf {leaf['short_path']} {status}: {node.get('summary') or status}"
+            _settle_failure(ctx, run, leaf, (node.get("timeout_reason"), node.get("failure_kind")), "after")
+            return False
+    if pending := _pending_after(run):
+        _checkpoints.pause_at_leaf(ctx, run, pending, kind="node_checkpoint", phase="after")
         return False
-    if _retry_transport_failures(ctx, run):
-        _store.save_run_state(ctx.run_dir, run)
-        return False
-    leaf, nstate = prior_fail
-    run["stop_reason"] = f"Leaf {leaf['short_path']} {nstate['status']}: {nstate.get('summary') or nstate['status']}"
-    _settle_failure(ctx, run, leaf, (nstate.get("timeout_reason"), nstate.get("failure_kind")), "after")
     return True
 
 
@@ -666,33 +658,6 @@ def _settle_failure(
         run["finished_at"] = None
     else:
         run.update(status="failed", finished_at=now())
-
-
-def _finish_reconciled_entries(
-    ctx: ExecContext,
-    run: dict[str, Any],
-    promoted_leaves: list[dict[str, Any]],
-) -> bool:
-    stop_reason = _store.read_stop_reason(ctx.run_dir, run)
-    if stop_reason is not None:
-        run["reconciliation"] = None
-        _checkpoints.finalize_stopped(ctx.run_dir, run, stop_reason, on_event=ctx.on_event)
-        return False
-    run["reconciliation"] = None
-    if _fail_from_remaining_terminal_leaf(ctx, run):
-        _store.save_run_state(ctx.run_dir, run)
-        return False
-    run["status"] = "running"
-    run["stop_reason"] = None
-    for leaf in promoted_leaves:
-        if _checkpoints.needs_after_checkpoint(run, leaf, run["node_states"][leaf["path"]]):
-            _checkpoints.pause_at_leaf(ctx, run, leaf, kind="node_checkpoint", phase="after")
-            _checkpoints.sync_cursor(run)
-            _store.save_run_state(ctx.run_dir, run)
-            return False
-    _checkpoints.sync_cursor(run)
-    _store.save_run_state(ctx.run_dir, run)
-    return True
 
 
 def refresh_tool_attempts(state, run, *, cancel=False):
@@ -742,25 +707,26 @@ def refresh_workspace_attempts(state: State, run: dict[str, Any], *, cancel: boo
     return observed
 
 
-def _apply_reconciled_outcome(
-    ctx: ExecContext,
-    run: dict[str, Any],
-    leaf: dict[str, Any],
-    outcome: LeafOutcome,
-) -> tuple[list[dict[str, Any]], list[float]]:
+def _charge_window(run, elapsed=0.0):
+    """Count overlapping live or recovered work once, retaining the longest observation."""
+    seconds = max(elapsed, run.pop("pending_window_seconds", 0.0))
+    run["execution_elapsed_seconds"] = round(run.get("execution_elapsed_seconds", 0.0) + seconds, 4)
+
+
+def _apply_reconciled_outcome(ctx, run, leaf, outcome) -> float | None:
     if outcome.status in ("unsent", "confirmed_absent"):
         node = run["node_states"][leaf["path"]]
         _store.reset_node_outcome(node)
         node.pop("tool_attempt", None)
         if outcome.status == "confirmed_absent":
             node["before_approved_round"] = 0
-        return [], []
-    if outcome.status == "succeeded":
-        return [leaf], [_commit_promoted_leaf(ctx, run, leaf, outcome)]
-    if tool_nodes.detached(run, leaf["path"]) or _is_retryable_recovered_failure(run, leaf, outcome):
-        return [], [_commit_recovered_failed_leaf(ctx, run, leaf, outcome)]
-    _apply_observed_leaf_result(run, leaf["path"], outcome)
-    return [], []
+    elif outcome.status == "succeeded":
+        return _commit_promoted_leaf(ctx, run, leaf, outcome)
+    elif tool_nodes.detached(run, leaf["path"]) or _is_retryable_recovered_failure(run, leaf, outcome):
+        return _commit_recovered_failed_leaf(ctx, run, leaf, outcome)
+    else:
+        _apply_observed_leaf_result(run, leaf["path"], outcome)
+    return None
 
 
 def reconcile_in_flight_locked(ctx: ExecContext, run: dict[str, Any], observed=None) -> bool:
@@ -773,7 +739,6 @@ def reconcile_in_flight_locked(ctx: ExecContext, run: dict[str, Any], observed=N
     leaves_by_path = {item["path"]: item for item in run["leaves"]}
     remaining_entries: list[dict[str, Any]] = []
     first_unreconciled: tuple[str, LeafOutcome] | None = None
-    promoted_leaves: list[dict[str, Any]] = []
     promoted_durations: list[float] = []
     for entry in entries:
         leaf = leaves_by_path.get(str(entry.get("node") or ""))
@@ -790,23 +755,16 @@ def reconcile_in_flight_locked(ctx: ExecContext, run: dict[str, Any], observed=N
         if outcome.needs_reconciliation:
             remaining_entries.append(entry)
             first_unreconciled = first_unreconciled or (leaf["path"], outcome)
-        else:
-            leaves_add, dur_add = _apply_reconciled_outcome(ctx, run, leaf, outcome)
-            promoted_leaves.extend(leaves_add)
-            promoted_durations.extend(dur_add)
-    if "pending_window_seconds" in run and (not first_unreconciled or not tool_nodes.detached(run, first_unreconciled[0])):
-        promoted_durations.append(run.pop("pending_window_seconds"))
-    if promoted_durations:
-        # Charge recovered parallel batch wall time ONCE (max of overlapping sibling durations), never summed.
-        run["execution_elapsed_seconds"] = round(
-            float(run.get("execution_elapsed_seconds", 0.0)) + max(promoted_durations), 4,
-        )
+        elif (elapsed := _apply_reconciled_outcome(ctx, run, leaf, outcome)) is not None:
+            promoted_durations.append(elapsed)
+    if not first_unreconciled or not tool_nodes.detached(run, first_unreconciled[0]):
+        _charge_window(run, max(promoted_durations, default=0.0))
     _store.set_in_flight_leaves(run, remaining_entries)
     if first_unreconciled is not None:
         _checkpoints.record_reconciliation(ctx, run, first_unreconciled[0], first_unreconciled[1].summary, first_unreconciled[1].status)
         _store.save_run_state(ctx.run_dir, run)
         return False
-    return _finish_reconciled_entries(ctx, run, promoted_leaves)
+    return _finish_settled_locked(ctx, run, _store.read_stop_reason(ctx.run_dir, run))
 
 
 def commit_single_leaf_in_batch_locked(
@@ -866,21 +824,6 @@ def commit_single_leaf_in_batch_locked(
         _events.append_event(ctx.run_dir, "leaf_failed", event_details, on_event=ctx.on_event)
     _store.save_run_state(ctx.run_dir, run)
     return outcome
-
-
-def _select_primary_failure(
-    tickets: list[DispatchTicket],
-    outcomes: dict[str, LeafOutcome],
-) -> tuple[DispatchTicket, LeafOutcome] | None:
-    failed = [
-        (ticket, outcomes[ticket.leaf["path"]])
-        for ticket in tickets
-        if outcomes[ticket.leaf["path"]].status != "succeeded"
-    ]
-    if not failed:
-        return None
-    non_cancelled = [item for item in failed if item[1].status != "cancelled"]
-    return non_cancelled[0] if non_cancelled else failed[0]
 
 
 def _reset_aborted_siblings_for_reconciliation(
@@ -980,24 +923,6 @@ def _record_pre_dispatch_failure_locked(
     return _store.save_run_state(ctx.run_dir, run)
 
 
-def _pause_first_after_checkpoint_locked(
-    ctx: ExecContext,
-    run: dict[str, Any],
-    tickets: list[DispatchTicket],
-) -> bool:
-    ticket_paths = {ticket.leaf["path"] for ticket in tickets}
-    cursor = max(0, int(run.get("cursor", 0)))
-    for leaf in run["leaves"][cursor:]:
-        if leaf["path"] in ticket_paths and _checkpoints.needs_after_checkpoint(
-            run, leaf, run["node_states"][leaf["path"]]
-        ):
-            _checkpoints.pause_at_leaf(ctx, run, leaf, kind="node_checkpoint", phase="after")
-            _checkpoints.sync_cursor(run)
-            _store.save_run_state(ctx.run_dir, run)
-            return True
-    return False
-
-
 def _expire_run_if_due_locked(ctx: ExecContext, run: dict[str, Any]) -> bool:
     if run["status"] == "expired":
         _store.save_run_state(ctx.run_dir, run)
@@ -1008,22 +933,23 @@ def _expire_run_if_due_locked(ctx: ExecContext, run: dict[str, Any]) -> bool:
     )
 
 
-def _finalize_window_failure_locked(
-    ctx: ExecContext,
-    run: dict[str, Any],
-    window: _WindowResult,
-) -> bool:
-    if window.backfill_rejection is not None:
-        _record_pre_dispatch_failure_locked(ctx, run, window.backfill_rejection)
-        return True
-    primary_failure = _select_primary_failure(window.tickets, window.outcomes)
-    if primary_failure is None or _retry_transport_failures(ctx, run):
+def _finish_settled_locked(ctx, run, stop_reason, window=None):
+    """Live and recovered windows follow the same STOP, failure and checkpoint order."""
+    run["reconciliation"] = None
+    if stop_reason is not None:
+        _checkpoints.finalize_stopped(ctx.run_dir, run, stop_reason, on_event=ctx.on_event)
         return False
-    fail_ticket, fail_outcome = primary_failure
-    run["stop_reason"] = f"Leaf {fail_ticket.leaf['short_path']} {fail_outcome.status}: {fail_outcome.summary}"
-    _settle_failure(ctx, run, fail_ticket.leaf, (fail_outcome.timeout_reason, fail_outcome.failure_kind), "after")
+    _store.set_in_flight_leaves(run, [])
+    if _expire_run_if_due_locked(ctx, run):
+        return False
+    if window and window.backfill_rejection:
+        _record_pre_dispatch_failure_locked(ctx, run, window.backfill_rejection)
+        return False
+    run.update(status="running", stop_reason=None)
+    advance = _settle_terminal_leaves(ctx, run, window.outcomes if window else None)
+    _checkpoints.sync_cursor(run)
     _store.save_run_state(ctx.run_dir, run)
-    return True
+    return advance
 
 
 def _finalize_window_locked(
@@ -1034,50 +960,14 @@ def _finalize_window_locked(
     first_reconcile = next(((t, window.outcomes[t.leaf["path"]]) for t in window.tickets
                             if window.outcomes[t.leaf["path"]].needs_reconciliation), None)
     if not first_reconcile or first_reconcile[1].status != "waiting_external":
-        elapsed = max(run.pop("pending_window_seconds", 0.0), window.elapsed_seconds)
-        run["execution_elapsed_seconds"] = round(float(run["execution_elapsed_seconds"]) + elapsed, 4)
+        _charge_window(run, window.elapsed_seconds)
     if first_reconcile is not None:
         if stop_reason is None:
             _reset_aborted_siblings_for_reconciliation(run, window.tickets, window.outcomes)
         _checkpoints.record_reconciliation(ctx, run, first_reconcile[0].leaf["path"], first_reconcile[1].summary, first_reconcile[1].status)
         _store.save_run_state(ctx.run_dir, run)
         return False
-    if stop_reason is not None:
-        run["reconciliation"] = None
-        _checkpoints.finalize_stopped(ctx.run_dir, run, stop_reason, on_event=ctx.on_event)
-        return False
-    _store.set_in_flight_leaves(run, [])
-    run["reconciliation"] = None
-    if _expire_run_if_due_locked(ctx, run):
-        return False
-    if _finalize_window_failure_locked(ctx, run, window):
-        return False
-    run["status"] = "running"
-    run["stop_reason"] = None
-    if _pause_first_after_checkpoint_locked(ctx, run, window.tickets):
-        return False
-    _checkpoints.sync_cursor(run)
-    _store.save_run_state(ctx.run_dir, run)
-    return True
-
-
-def _effective_max_concurrency(run: dict[str, Any]) -> int:
-    config = run.get("config")
-    budget = config.get("budget") if isinstance(config, dict) else None
-    if not isinstance(budget, dict):
-        raise ValueError("Autopilot run config and budget must be objects")
-    raw_conc = budget.get("max_concurrency")
-    if type(raw_conc) is not int or raw_conc < 1:
-        raise ValueError("Invalid Autopilot concurrency budget")
-    return raw_conc
-
-
-def _round_projection(run):
-    leaves = run["leaves"]
-    cursor = _checkpoints.sync_cursor(run)
-    completed = {leaf["path"]: {} for i, leaf in enumerate(leaves)
-                 if i < cursor or run["node_states"][leaf["path"]]["status"] == "completed"}
-    return kernel.RoundPlan(leaves), kernel.RoundFrame({}, _effective_max_concurrency(run), completed)
+    return _finish_settled_locked(ctx, run, stop_reason, window)
 
 
 def _pending_after(run):
@@ -1103,7 +993,7 @@ def _before_gate(run, leaf, originals):
         writers = [path for path, writer in originals.items()
                    if _needs_workspace_handoff(run["config"], writer) and run["node_states"][path]["status"] != "completed"]
         if writers:
-            downstream = revision_leaves(originals, leaf["path"])
+            downstream = kernel.RoundPlan(run["leaves"]).affected(leaf["path"])
             for path in writers:
                 if path in downstream:
                     return originals[path], "workspace_handoff_required"
@@ -1133,8 +1023,8 @@ def _gated_batch(ctx, run, ready, *, publish_gate, active_paths=()):
     return batch
 
 
-def _expected_trial_head(run: dict) -> str | None:
-    origin = run["node_states"]["root/execute"].get("workspace_round") or {}
+def _expected_trial_head(run: dict, writer: str) -> str | None:
+    origin = run["node_states"][writer].get("workspace_round") or {}
     if origin.get("round") == run["round"] and origin.get("interrupted_head"):
         return origin["interrupted_head"]
     return run.get("working_incumbent_head")
@@ -1150,8 +1040,8 @@ def _prepare_batch_locked(
 ):
     if not batch:
         return [], None
-    if (_store.is_optimization_loop(run) and batch[0]["path"] == "root/execute"
-            and (workspace_snapshot is None or workspace_snapshot[1] != _expected_trial_head(run))):
+    if ((slots := trial_slots(run)) and batch[0]["path"] == slots.writer
+            and (workspace_snapshot is None or workspace_snapshot[1] != _expected_trial_head(run, slots.writer))):
         return [], _BackfillRejection(batch[0], "needs_reconciliation", "Workspace HEAD differs from the working incumbent")
     dispatch_ctx = replace(ctx, workspace_snapshot=workspace_snapshot) if workspace_snapshot is not None else ctx
     try:
@@ -1177,10 +1067,7 @@ def _advance_round_boundary(ctx, run, *, preverified_captures=None):
             run = _checkpoints.finish_round_or_loop(ctx, run, preverified_captures=preverified_captures)
             preverified_captures = None
             continue
-        if _fail_from_remaining_terminal_leaf(ctx, run):
-            return _store.save_run_state(ctx.run_dir, run)
-        if pending := _pending_after(run):
-            _checkpoints.pause_at_leaf(ctx, run, pending, kind="node_checkpoint", phase="after")
+        if not _settle_terminal_leaves(ctx, run):
             return _store.save_run_state(ctx.run_dir, run)
         break
     return run
@@ -1341,7 +1228,7 @@ def _reconcile_step_locked(
         return "done", None
     if not _store.active_in_flight_list(run):
         if "pending_window_seconds" in run:
-            run["execution_elapsed_seconds"] = round(run["execution_elapsed_seconds"] + run.pop("pending_window_seconds"), 4)
+            _charge_window(run)
             _store.save_run_state(ctx.run_dir, run)
         return "done", None
     merged_observed = _match_preverified_reconcile_locked(ctx, run, observed, pre_reconciled)
@@ -1411,11 +1298,11 @@ class _RoundWindow:
         self.ctx = ctx
         self.run_id = opening["run_id"]
         self._opening_config = opening["config"]
-        self._optimization_loop = _store.is_optimization_loop(opening)
-        self._opening_leaves = {leaf["path"]: leaf for leaf in opening["leaves"]}
+        self._trial = trial_slots(opening)
         self._opening_context = opening["initial_context"]
-        self._expected_head = _expected_trial_head(opening) if self._optimization_loop else None
-        self.plan, self.frame = _round_projection(opening)
+        self._expected_head = _expected_trial_head(opening, self._trial.writer) if self._trial else None
+        self.plan = kernel.RoundPlan(opening["leaves"])
+        self.frame = kernel.RoundFrame.resume(self.plan, opening["node_states"], opening["config"]["budget"]["max_concurrency"])
         self.started: float | None = None
         self.tickets: list[DispatchTicket] = []
         self.outcomes: dict[str, LeafOutcome] = {}
@@ -1438,7 +1325,7 @@ class _RoundWindow:
         """Acquire workspace lock and run git identity/HEAD checks OUTSIDE the coordinator lock for an eligible workspace leaf."""
         if self._preheld_ws is not None:
             ws_stack, lock_fd, snapshot = self._preheld_ws
-            if not self._optimization_loop:
+            if not self._trial:
                 return ws_stack, lock_fd, snapshot, None, None, True
         else:
             ws_stack = ExitStack()
@@ -1449,7 +1336,7 @@ class _RoundWindow:
                 return None, None, None, error, None, False
         try:
             skip = _workspace.should_skip_candidate_git_for_acceptance(ws_dir, self._opening_config.get("acceptance_command"))
-            if self._optimization_loop:
+            if self._trial:
                 if skip or not self._expected_head:
                     raise ValueError("Cannot verify the admitted optimization workspace")
                 ws_ident = _workspace.verify_trial_workspace(ws_dir, self._opening_context, self._expected_head)
@@ -1551,8 +1438,7 @@ class _RoundWindow:
     ) -> list[DispatchTicket]:
         try:
             if batch and self.started is not None and not self.frame.active:
-                elapsed = max(self.elapsed(), run.pop("pending_window_seconds", 0.0))
-                run["execution_elapsed_seconds"] = round(run["execution_elapsed_seconds"] + elapsed, 4)
+                _charge_window(run, self.elapsed())
                 _store.save_run_state(self.ctx.run_dir, run)
                 self.started = None
             tickets, self.rejection = _prepare_batch_locked(
@@ -1570,7 +1456,7 @@ class _RoundWindow:
         ws_stack, ws_lock_fd, ws_snapshot, lock_err, verify_err, from_preheld = probed
         if ws_leaf is None:
             return None, None, None, False, None
-        if verify_err is not None and not self._optimization_loop:
+        if verify_err is not None and not self._trial:
             raise verify_err
         if error := lock_err or verify_err:
             status = "needs_reconciliation" if verify_err else "failed"
@@ -1589,9 +1475,9 @@ class _RoundWindow:
         if run["status"] != "running" or _store.read_stop_reason(self.ctx.run_dir, run) is not None:
             return run, [], kernel.Reservation(effects=kernel.NodeEffects(control=kernel.RoundControl("stopped")))
         _checkpoints.sync_cursor(run)
-        if _pending_after(run) or _first_failed_or_cancelled_remaining_leaf(run):
+        if _pending_after(run) or kernel.first_failure(run["leaves"], run["node_states"]):
             return run, [], kernel.Reservation(effects=kernel.NodeEffects(control=kernel.RoundControl("paused")))
-        active_paths = {t.path for t in self.frame.active.values()} | {
+        active_paths = self.frame.active_paths | {
             str(item.get("node") or "") for item in _store.active_in_flight_list(run)
         }
         batch = _gated_batch(
@@ -1742,16 +1628,10 @@ def _validate_retryable_run_fast_locked(
         raise ValueError("Cannot retry failed leaves while unreconciled or in-flight attempts exist")
     if "owner_clock" in run or _store.read_stop_reason(ctx.run_dir, run) is not None:
         raise ValueError("Cannot retry failed leaves on an owner-receipts or stopped run")
-    retryable: list[dict[str, Any]] = []
-    completed: list[dict[str, Any]] = []
-    for leaf in run["leaves"]:
-        status = run["node_states"][leaf["path"]]["status"]
-        if status in ("failed", "cancelled"):
-            if not is_leaf_retry_eligible(run, leaf):
-                raise ValueError(f"Cannot retry non-readonly or tool leaf {leaf['path']}")
-            retryable.append(leaf)
-        elif status == "completed":
-            completed.append(leaf)
+    retryable, completed = kernel.RoundPlan(run["leaves"]).retry_selection(run["node_states"])
+    for leaf in retryable:
+        if not is_leaf_retry_eligible(run, leaf):
+            raise ValueError(f"Cannot retry non-readonly or tool leaf {leaf['path']}")
     if not retryable:
         raise ValueError(f"Run {run_id} has no failed leaves eligible for retry")
     return retryable, completed
@@ -2178,13 +2058,13 @@ def _apply_retry_reset_locked(
 
 
 def _pause_changed_retry_workspace(ctx: ExecContext, before: dict, error: Exception) -> None:
-    if not _store.is_optimization_loop(before) or isinstance(error, BlockingIOError):
+    if not (slots := trial_slots(before)) or isinstance(error, BlockingIOError):
         raise error
     with _store.state_lock(ctx.run_dir):
         _, run = _store.load_run_state(ctx.state, before["run_id"])
         if run["fencing_epoch"] != before["fencing_epoch"]:
             raise AutopilotConflictError("Run changed during workspace retry verification") from error
-        _checkpoints.record_reconciliation(ctx, run, "root/execute", str(error))
+        _checkpoints.record_reconciliation(ctx, run, slots.writer, str(error))
         _store.save_run_state(ctx.run_dir, run)
 
 

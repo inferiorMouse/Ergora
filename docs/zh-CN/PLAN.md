@@ -6,6 +6,8 @@
 
 ## 当前交付
 
+[图执行协调](delivery/graph-execution.md#共享图执行协调器)统一了独立执行与 Autopilot 的依赖和恢复规则。自定义优化与基准工作流可以自行命名叶节点。Linux 源码测试通过 4,347 项，跳过 21 项。
+
 [分离作业](delivery/graph-execution.md#分离作业)支持按操作键恢复与人工处置。Linux 源码测试通过 4,341 项，跳过 21 项。
 
 [运行记录](delivery/graph-execution.md#持久化运行记录)已切换到 SQLite WAL。本地恢复验证通过。Linux 源码测试通过 4,311 项，跳过 21 项。

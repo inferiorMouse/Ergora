@@ -127,7 +127,7 @@ def _round_request(state, run, leaf, operation_id, *, cancel_dispatch):
     binding = selection(run, leaf)
     extra = {}
     rule = run["config"].get("loop", {})
-    if "benchmark" in rule and leaf["path"] == benchmark.JOB:
+    if "benchmark" in rule:
         directory = state.root / "autopilot" / "runs" / run["run_id"]
         previous = benchmark.read_round(directory, run, number - 1) if number > 1 else None
         if previous:

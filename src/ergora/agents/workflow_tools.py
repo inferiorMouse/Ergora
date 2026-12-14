@@ -10,7 +10,7 @@ from ergora.configuration import catalog
 from ergora.definitions.graph_contracts import RouteBlocked
 from ergora.development.review import hotspot_tool
 from ergora.evidence import agent_sources
-from ergora.graph.kernel import WorkflowTool
+from ergora.graph.kernel import WorkflowTool, root_input_port
 from ergora.improvement import kernel
 
 
@@ -62,17 +62,6 @@ def catalog_nodes() -> dict[str, list[dict]]:
     for tool in _TOOLS.values():
         nodes.setdefault(tool.provider, []).append(deepcopy(tool.node))
     return nodes
-
-
-def root_input_port(node, nodes, port):
-    binding, parent = node['inputs'][port], node['parent']
-    while 'input' in binding:
-        if parent == 'root':
-            return binding['input']
-        scope = nodes[parent]
-        binding = scope['inputs'][binding['input']]
-        parent = scope['parent']
-    return None
 
 
 class _ReadGrants(TypedDict, total=False):

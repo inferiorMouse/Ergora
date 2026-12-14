@@ -511,42 +511,18 @@ def _profile_result_block_shape(block):
     return block
 
 
-def _branch_blocks(nodes, failures):
-    # Frozen instance order visits each structural parent and each control dependency before its consumers.
-    blocked = {}
-    for path, node in nodes.items():
-        causes = {cause for dependency in (node['parent'], *node['depends_on']) for cause in blocked.get(dependency, ())}
-        if path in failures:
-            if causes:
-                raise ValueError(f'Blocked Workflow leaf has an original branch failure: {path}')
-            causes.add(path)
-        if causes:
-            blocked[path] = sorted(causes)
-    return blocked
-
-
-def _unavailable_root_outputs(root, blocked):
-    unavailable = {}
-    for name, binding in root['outputs'].items():
-        if 'node' in binding:
-            producer = root['path'] + '/' + binding['node']
-            if producer in blocked:
-                unavailable[name] = {'producer': producer, 'blocked_by': blocked[producer]}
-    return unavailable
-
-
 class _GraphRun:
     def __init__(self, state, project, composition, directory, receipt, deadline, codex_config, stop_requested, fixed_review,
                  *, recovery=None, lock_fd=None):
         self.state, self.project = state, project
         self.composition = composition
         self.leaf_inputs = GraphLeafInputs.from_receipt(composition, receipt)
-        self.nodes = {item['path']: item for item in composition['instances']}
+        self.plan = kernel.RoundPlan(composition['instances'])
+        self.nodes = self.plan.nodes
         self.directory, self.receipt, self.deadline = directory, receipt, deadline
         self.codex_config = codex_config
         self.stop_requested = stop_requested
-        self.plan = kernel.RoundPlan(composition['instances'])
-        self.frame = kernel.RoundFrame(receipt['inputs'], _round_concurrency(composition))
+        self.frame = kernel.RoundFrame(receipt['inputs'], kernel.concurrency(None, composition))
         self.stop = self.frame.fence
         self.result_bytes = 0
         self.leaf_started = {}
@@ -559,7 +535,6 @@ class _GraphRun:
         self.leaf_task_hashes = {}
         self.flow_map_producers = flow_map_producers(self.nodes)
         self.flow_map_producer_paths = set(self.flow_map_producers.values())
-        self.has_flow_map_gate = any('required_flow_map' in node for node in self.nodes.values())
         self.fixed_review = fixed_review
         self.recovery = recovery
         self.lock_fd = lock_fd
@@ -615,9 +590,6 @@ class _GraphRun:
             if _owner_identity(lock.stat(follow_symlinks=False)) != self.recovery['owner_identity']:
                 raise ValueError('The original graph owner lock was replaced')
 
-    def reservation_witness(self, sequence, attempt):
-        return _reservation_witness(self.receipt, sequence, attempt)
-
     def check_reservations(self, names, leaves):
         witnesses = {name for name in names if name.startswith('reservation-')}
         expected = {f'reservation-{index}.json' for index in range(1, len(leaves) + 1)}
@@ -633,8 +605,7 @@ class _GraphRun:
             raise ValueError('Workflow has no remaining result bytes')
 
     def reserve_leaf(self, node, task):
-        if self.result_bytes >= self.result_limit:
-            raise ValueError('Workflow has no remaining result bytes')
+        self.check_leaf_admission()
         path = node['path']
         if self.packaging_selection is not None and path == self.packaging_selection['recipient']:
             if self.packaging_request is None:
@@ -667,7 +638,7 @@ class _GraphRun:
         if self.unreserved is None:
             prepared = self.leaf_inputs.prepare(self.directory/'manifest', path, task_bytes, source, self.receipt['manifest_digest'])
         else:
-            prepared = self.recovery_input(source, path, task)
+            prepared = self.leaf_inputs.reconstruct(source, path, task)
             if (path, prepared['digest']) != self.unreserved:
                 raise ValueError('Unreserved graph input changed before its original leaf was dispatched')
             self.unreserved = None
@@ -688,7 +659,7 @@ class _GraphRun:
                 # Keep immutable pre-send identity even if progress is restored from an older snapshot.
                 sequence = len(self.receipt['leaves'])
                 _write_recovery_record(self.directory, f'reservation-{sequence}.json',
-                                       self.reservation_witness(sequence, attempt))
+                                       _reservation_witness(self.receipt, sequence, attempt))
             self.save()
             self.check_before_send = True
         except BaseException:
@@ -782,7 +753,7 @@ class _GraphRun:
         if saved is not None:
             block = _profile_result_block_shape(saved.get('result'))
             if (identity != {key: block[key] for key in ('run_sha256', 'result_sha256')}
-                    or saved != {**self.reservation_witness(sequence, attempt), 'result': block}):
+                    or saved != {**_reservation_witness(self.receipt, sequence, attempt), 'result': block}):
                 raise ValueError(f'Profile result block differs from its original attempt: {path}')
         else:
             if identity is None:
@@ -791,7 +762,7 @@ class _GraphRun:
             if self.recovery is not None:
                 sequence = next(index for index, leaf in enumerate(self.receipt['leaves'], 1) if leaf is attempt)
                 _write_recovery_record(self.directory, f'profile-result-block-{sequence}.json',
-                                       {**self.reservation_witness(sequence, attempt), 'result': block})
+                                       {**_reservation_witness(self.receipt, sequence, attempt), 'result': block})
         attempt.update(status='succeeded', result_sha256=block['result_sha256'], profile_result_block=block)
         self.frame.block(path)
         return True
@@ -1159,9 +1130,6 @@ class _GraphRun:
             raise ValueError(f'Saved FlowMap block differs from its original artifact: {path}')
         self.frame.block(path)
 
-    def recovery_input(self, source, path, task):
-        return self.leaf_inputs.reconstruct(source, path, task)
-
     def recover_leaf(self, node, attempt, prepared, sequence):
         path, run_id = node['path'], attempt.get('run_id')
         if run_id != _recovery_run_id(self.receipt, path) or attempt.get('input_digest') != prepared['digest']:
@@ -1228,11 +1196,10 @@ class _GraphRun:
         def advance_progress():
             while True:
                 self.check_active()
-                self.frame.progress(self.plan)
+                frontier = {node['path']: node for node in self.frame.frontier(self.plan)}
                 if decisions:
                     record = decisions[0]
-                    selector = selectors[record['instance']]
-                    if self.frame.reachable(selector):
+                    if selector := frontier.get(record['instance']):
                         source = self.frame.bind(selector)['source']
                         expected = self.route_decision(selector, source)
                         authority = 'analyzer result'
@@ -1246,10 +1213,8 @@ class _GraphRun:
                         decisions.popleft()
                         self.completed.update(self.route_outputs(expected))
                         continue
-                if not self.has_flow_map_gate:
-                    return
-                for gated in self.nodes.values():
-                    if 'required_flow_map' not in gated or not self.frame.reachable(gated):
+                for gated in frontier.values():
+                    if 'required_flow_map' not in gated:
                         continue
                     path = gated['path']
                     try:
@@ -1260,12 +1225,11 @@ class _GraphRun:
                     if path in original_blocks:
                         raise ValueError(f'Saved FlowMap block has no matching original artifact failure: {path}')
                 else:
-                    return
+                    return frontier
 
         def task_at(path):
-            advance_progress()
-            node = self.nodes.get(path)
-            if node is None or node['kind'] != 'agent' or not self.frame.reachable(node):
+            node = advance_progress().get(path)
+            if node is None or node['kind'] != 'agent':
                 raise ValueError(f'Saved graph input is unreachable through its original dependencies: {path}')
             task = self.agent_task(node, self.frame.bind(node))
             if self.packaging_selection is not None and path == self.packaging_selection['recipient']:
@@ -1274,16 +1238,16 @@ class _GraphRun:
 
         for sequence, attempt in enumerate(leaves, 1):
             path = attempt['instance']
-            prepared = self.recovery_input(self.directory / f'input-{sequence}', path, task_at(path))
+            prepared = self.leaf_inputs.reconstruct(self.directory / f'input-{sequence}', path, task_at(path))
             self.recover_leaf(agent_nodes[path], attempt, prepared, sequence)
-        advance_progress()
+        frontier = advance_progress()
         if original_blocks:
             raise ValueError('Saved FlowMap block is unreachable from its original producer')
         if decisions:
             raise ValueError(f'Saved route decision is unreachable through its original dependencies: {decisions[0]["instance"]}')
         if checkpoint_saved and self.checkpoint_sha is None:
-            selector = self.nodes.get(self.pause_before_route)
-            if selector is None or not self.frame.reachable(selector):
+            selector = frontier.get(self.pause_before_route)
+            if selector is None:
                 raise ValueError('Saved route checkpoint is unreachable through its original dependencies')
             source = self.frame.bind(selector)['source']
             self.check_route_checkpoint(self.route_decision(selector, source))
@@ -1294,7 +1258,7 @@ class _GraphRun:
         if next_slot in slots:
             source = self.directory / next_slot
             path = workflows.inspect_input(source)['request']['instance']
-            prepared = self.recovery_input(source, path, task_at(path))
+            prepared = self.leaf_inputs.reconstruct(source, path, task_at(path))
             self.unreserved = (path, prepared['digest'])
         if packaging.REPLY in names and self.recovered_packaging_reply is None:
             raise ValueError('Saved packaging reply has no verified original recipient attempt')
@@ -1344,7 +1308,7 @@ class _GraphRun:
     def reconcile_tool(self, node, tool, attempt):
         identity = workflow_tools.operation_identity(self.project['id'], self.project['revision'],
                                                      attempt['intent'], attempt['operation_id'])
-        port = workflow_tools.root_input_port(node, self.nodes, 'request')
+        port = kernel.root_input_port(node, self.nodes, 'request')
         request = self.receipt['inputs'][port]
         attempt['status'] = 'unknown'
         observed = (tool.reconcile(self.state, identity, request, cancel=True) if tool.reconcile is not None
@@ -1461,7 +1425,7 @@ class _GraphRun:
         if result.status != 'complete':
             raise ValueError(result.reason)
         if self.branch_failures:
-            self.unavailable_outputs = _unavailable_root_outputs(self.nodes['root'], _branch_blocks(self.nodes, self.branch_failures))
+            self.unavailable_outputs = self.plan.unavailable_outputs(self.plan.blocked_by(self.branch_failures))
         return result.outputs
 
 
@@ -1609,7 +1573,7 @@ def _preflight_leaves(leaf_inputs, inputs, codex_config, context=None, *, mode='
             continue
         try:
             spec = leaf_bindings.get(path) if leaf_bindings else None
-            port = workflow_tools.root_input_port(leaf, nodes, 'task')
+            port = kernel.root_input_port(leaf, nodes, 'task')
             prompt_bytes = None
             if port is not None:
                 task = inputs[port]
@@ -1727,7 +1691,6 @@ def _autopilot_bindings(project, leaves, options):
 
 
 def _check_replay_ports(nodes, inputs, fixtures):
-    from ergora.agents.workflow_tools import root_input_port
     from ergora.storage.assets import canonical_sha256
 
     by_path = {n["path"]: n for n in nodes}
@@ -1738,7 +1701,7 @@ def _check_replay_ports(nodes, inputs, fixtures):
         raise ValueError("Replay fixtures differ from the frozen workflow tools")
     for path, fixture in fixtures.items():
         node = by_path[path]
-        port = root_input_port(node, by_path, "request")
+        port = kernel.root_input_port(node, by_path, "request")
         if port not in inputs or canonical_sha256(inputs[port]) != fixture["request_sha256"]:
             raise ValueError(f"Replay inputs differ from the original tool request at {path}")
         while node:
@@ -1764,21 +1727,12 @@ class BoundRoundOptions:
     leaf_bindings: dict = field(default_factory=dict)
 
 
-def _round_concurrency(composition, requested=None):
-    cap = min(composition["grant"]["limits"]["concurrency"], composition["instances"][0]["limits"]["concurrency"])
-    if requested is None:
-        return cap
-    if type(requested) is not int or requested < 1:
-        raise ValueError("Graph concurrency must be positive")
-    return min(requested, cap)
-
-
 def bind_round_options(composition, inputs, options: RoundOptions, *, native: tuple[State, dict] | None = None,
                        selected_paths=None) -> BoundRoundOptions:
     """Resolve effective leaf policy and capabilities against the selected immutable composition."""
     nodes = composition["instances"]
     leaves = [node for node in nodes if selected_paths is None or node["path"] in selected_paths]
-    cap = _round_concurrency(composition, options.max_concurrency)
+    cap = kernel.concurrency(options.max_concurrency, composition)
     if options.route == "replay":
         _check_replay_ports(nodes, inputs, options.fixtures)
         return BoundRoundOptions([{"instance": node["path"], "mode": "text-only"}
@@ -2622,7 +2576,7 @@ def _tool_observations(state, project, receipt, nodes):
         if 'result_sha256' in attempt and (status != tool.result_status or not isinstance(digest, str)
                                            or re.fullmatch(r'[a-f0-9]{64}', digest) is None):
             raise ValueError('Invalid saved workflow tool attempt result identity')
-        port = workflow_tools.root_input_port(node, by_path, 'request')
+        port = kernel.root_input_port(node, by_path, 'request')
         intent, operation_id = attempt.get('intent'), attempt.get('operation_id')
         if (port is None or not isinstance(intent, dict) or not isinstance(operation_id, str)
                 or re.fullmatch(r'[a-f0-9]{32}', operation_id) is None or attempt.get('capability') != capability
@@ -2694,7 +2648,8 @@ def inspect_graph(state: State, project: str, directory: Path, manifest_digest: 
     if status == 'succeeded' and flow_blocks:
         raise ValueError('Successful graph receipt contains a required FlowMap block')
     attempts, choices, run_ids, remaining = {}, {}, set(), RESULT_LIMIT
-    nodes_by_path = {node['path']: node for node in nodes}
+    plan = kernel.RoundPlan(nodes)
+    nodes_by_path = plan.nodes
     flow_producers = flow_map_producers(nodes_by_path) if flow_blocks else {}
     flow_producer_paths = set(flow_producers.values())
     flow_evidence = {}
@@ -2735,14 +2690,14 @@ def inspect_graph(state: State, project: str, directory: Path, manifest_digest: 
         if choice is not None:
             choices[leaf['instance']] = choice
     branch_failures = {path for path, attempt in attempts.items() if 'original_failure' in attempt}
-    branch_blocks = _branch_blocks(nodes_by_path, branch_failures) if branch_failures else {}
+    branch_blocks = plan.blocked_by(branch_failures) if branch_failures else {}
     blocked_dependents = branch_blocks.keys() - branch_failures
     if attempts.keys() & blocked_dependents:
         raise ValueError('A blocked workflow consumer has an original Agent attempt')
     if (continuing_branches and status == 'succeeded'
             and (attempts.keys() != agent_nodes.keys() - blocked_dependents
                  or any(attempt['status'] != 'succeeded' for path, attempt in attempts.items() if path not in branch_failures)
-                 or agent_sources.encode(unavailable) != agent_sources.encode(_unavailable_root_outputs(root, branch_blocks)))):
+                 or agent_sources.encode(unavailable) != agent_sources.encode(plan.unavailable_outputs(branch_blocks)))):
         raise ValueError('Saved successful outputs differ from the original workflow branch outcomes')
     reads = [_observe_verification(project, sequence, read, sources[read['instance']], fixed_review=fixed_review)
              for sequence, read in enumerate(verification_reads, 1)]
@@ -2807,7 +2762,7 @@ def inspect_graph(state: State, project: str, directory: Path, manifest_digest: 
             if observed is None or producer != {name: observed[name]
                     for name in ('instance', 'run_id', 'input_digest', 'result_sha256')}:
                 raise ValueError('Saved FlowMap block differs from the original producer attempt')
-            port = workflow_tools.root_input_port(agent_nodes[path], nodes_by_path, 'task')
+            port = kernel.root_input_port(agent_nodes[path], nodes_by_path, 'task')
             if port is not None and original_path in flow_evidence:
                 reason_state = leaf_inputs.flow_map_block_reason(path, inputs[port], flow_evidence[original_path], block)
         observed_blocks.append({**block, 'reason_state': reason_state})
