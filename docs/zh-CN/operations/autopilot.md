@@ -283,12 +283,12 @@ CLI 使用以下 `ergora.autopilot.handoff` API。
 
 `engineering-review` 的 `inputs.extra.review_scope` 与文件列表 `inputs.extra.scope` 分开设置。准入时冻结审查模式，每个审查叶节点都能在任务中看到该模式。
 
-- 仅含审查者的工作流默认使用 `static-only`。缺失的运行时、GPU 或 CI 日志记入 `limitations`，仅缺少日志不会阻止通过。声称检查已通过却没有证据，仍须要求修改。
-- 使用 `verified-ci` 时，任何必需的验证或 CI 回执缺失或无法核实，审查者都须要求修改。
+- 仅含审查者的工作流默认使用 `static-only`。缺失的运行时、GPU 或 CI 日志，以及上游 PR 说明或需求文本中未附日志的外部测试/CI 描述，均记入 `limitations` 而不阻止通过。候选差异或运行中交接引入的未经证实的通过声明或伪造验证回执，仍须要求修改。
+- 使用 `verified-ci` 时，任何必需的验证或 CI 回执缺失或无法核实，或任何测试/CI 通过声明缺少当前精确候选的检查输出，审查者都须要求修改。
 
 设置 `budget.max_concurrency: 2` 后，预设先派发 `architecture` 与 `correctness`，让两个默认提供方都能预热缓存，再派发 `code-quality` 与 `test-quality`。四项审查均为必需且相互独立。
 
-每个审查者在 `artifacts.response` 字符串中返回含 `findings`、`evidence` 和 `limitations` 的 JSON 对象。命令行的可读输出仅合并文件、行号、严重程度、摘要和修复建议完全相同的问题，列出所有报告该问题的叶路径和运行 ID，并对格式错误的问题给出警告。每份原始裁决和摘要均独立保留。
+每个审查者在 `artifacts.response` 字符串中返回含 `findings`、`evidence` 和 `limitations` 的 JSON 对象。`findings[].file` 使用不含 `repo/` 前缀的规范仓库相对路径（不得使用不透明的 `operator-evidence/...` URI），仅对非仓库材料包条目使用逻辑附件文件名或 `""`（行号为 `0`，显示在 `(general)` 下）。命令行的可读输出仅合并文件、行号、严重程度、摘要和修复建议完全相同的问题，列出所有报告该问题的叶路径和运行 ID，并对格式错误的问题给出警告。每份原始裁决和摘要均独立保留。
 
 在 `routing.node_overrides` 中按编译后的叶路径设置覆盖项。例如 `root/review: {backend: codex, model: YOUR_MODEL_ID}` 指定该叶的后端与模型。路径取自展开后的工作流，所选后端须支持该模型。
 

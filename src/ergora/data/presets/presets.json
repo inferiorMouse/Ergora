@@ -2462,7 +2462,7 @@
       "workflows": [
         "ergora-orthogonal-review"
       ],
-      "bundle_sha256": "0965dad86ab9d5eaac5d2e2616ae4b81e05a921aea4633821b5a71e2baaf00da"
+      "bundle_sha256": "9d54f920c8f7526b4a603f5f409e20804fc5bc576d2cba57d523e0ca3d885527"
     },
     "template-forge": {
       "revise_from": "root/author-and-pack",
@@ -2476,7 +2476,7 @@
       "workflows": [
         "ergora-template-forge"
       ],
-      "bundle_sha256": "425a2d60a8139d236a321f3d43ce9d6ac10e17c9b2a267cc24c0677f5b8d297b"
+      "bundle_sha256": "8057dce1429faf80542fc552834c3e7b1402eb4890abd07c375b07cb6be60699"
     },
     "training-optimization-loop": {
       "revise_from": "root/plan",

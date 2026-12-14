@@ -7824,6 +7824,45 @@ def test_other_workflows_allow_reviewer_markdown_but_surface_broken_json():
     assert "malformed JSON findings from root/review (r1)" in autopilot_cli.format_run_human(run)
 
 
+@pytest.mark.parametrize(("bad_file", "line"), [
+    ("operator-evidence/0001/" + "a" * 64 + ".txt", 186),
+    ("operator-evidence/0001", 0),
+    ("", 12),
+    ("   ", 0),
+])
+def test_orthogonal_review_flags_opaque_or_invalid_finding_file_paths(bad_file, line):
+    payload = json.dumps({"findings": [{**_FINDING, "axis": "correctness", "file": bad_file, "line": line}],
+                          "evidence": [], "limitations": []})
+    run = {"workflow": {"id": "ergora-orthogonal-review"},
+           "leaves": [{"path": _CORRECTNESS, "role": "reviewer"}],
+           "node_states": {_CORRECTNESS: {"status": "completed", "last_run_id": "r1", "response_excerpt": payload}}}
+    rendered = autopilot_cli.format_run_human(run)
+    assert "malformed JSON findings from root/correctness (r1)" in rendered
+    assert "Width mismatch" in rendered
+
+
+def test_orthogonal_review_accepts_canonical_repo_packet_and_general_finding_paths():
+    packet_finding = {**_FINDING, "file": "review-packet-decc0bc5802d-summary.md", "line": 186}
+    general_finding = {**_FINDING, "file": "", "line": 0, "summary": "Missing verified CI check", "fix": "Attach log"}
+    correctness = json.dumps({"findings": [{**_FINDING, "axis": "correctness"}, {**packet_finding, "axis": "correctness"},
+                                           {**general_finding, "axis": "correctness"}],
+                              "evidence": [], "limitations": []})
+    test_quality = json.dumps({"findings": [{**packet_finding, "axis": "test-quality"}],
+                               "evidence": [], "limitations": []})
+    run = {"workflow": {"id": "ergora-orthogonal-review"},
+           "leaves": [{"path": _CORRECTNESS, "role": "reviewer"}, {"path": "root/test-quality", "role": "reviewer"}],
+           "node_states": {
+               _CORRECTNESS: {"status": "completed", "last_run_id": "r1", "response_excerpt": correctness},
+               "root/test-quality": {"status": "completed", "last_run_id": "r2", "response_excerpt": test_quality},
+           }}
+    rendered = autopilot_cli.format_run_human(run)
+    assert "malformed JSON findings" not in rendered
+    assert "  review-packet-decc0bc5802d-summary.md\n" in rendered
+    assert "  (general)\n" in rendered
+    packet_line = next(line for line in rendered.splitlines() if "line 186" in line)
+    assert "root/correctness, root/test-quality" in packet_line and "r1, r2" in packet_line
+
+
 def _import_project_skill(state, tmp_path, name="local-guide", note="Original reference"):
     source = tmp_path / name
     source.mkdir(exist_ok=True)
@@ -8178,7 +8217,8 @@ def test_spilled_context_respects_sibling_read_grants(base):
     leaves = {item["short_path"]: item for item in run["leaves"]}
     source, notes = leaves["source"], leaves["notes"]
     directory = state.root / "autopilot/runs" / run["run_id"]
-    assert tuple(_store.leaf_read_grants(directory, run, source)[0]) == ("context/0000",)
+    grants = _store.leaf_read_grants(directory, run, source)[0]
+    assert grants is not None and tuple(grants) == ("context/0000",)
     assert _store.leaf_read_grants(directory, run, notes) == (None, None)
     assert b"context/0000" in _dispatch.shared_task_prefix(run, source["path"])
     assert b"context/0000" not in _dispatch.shared_task_prefix(run, notes["path"])
@@ -8681,7 +8721,7 @@ def test_auto_accept_matrix_for_reviewerless_and_reviewed_workflows(tmp_path):
     # 3. Workflow with an advisory-only reviewer leaf STILL pauses under auto_accept=True.
     reviewer_ref = workflow_ref(agent_definitions.import_bundle(state, EXAMPLES / "agents/architecture-reviewer"), "agent")
     advisory_wf = definition("advisory-only-wf", [{**workflow_leaf("adv", reviewer_ref), "review_requirement": "advisory"}])
-    imported((state, None, tmp_path), advisory_wf)
+    imported((state, reviewer_ref, tmp_path), advisory_wf)
     advisory_run = engine.start_run(
         state,
         raw_config={"project": "demo-proj", "workflow": "advisory-only-wf", "goal": "Advisory check", "auto_accept": True},
@@ -9016,3 +9056,20 @@ def test_autopilot_runs_human_format_and_acceptance_arg_help(tmp_path, capsys):
     assert cli.main(["--home", str(state.root), "workflow", "autopilot", "runs", "--format", "human"]) == 0
     out = capsys.readouterr().out
     assert run["run_id"] in out and "workflow=training-flow-map" in out and "project=demo-proj" in out
+
+
+@pytest.mark.parametrize("path", ["shape.py", "../shape.py", "repo/shape.py", "/shape.py", "operator-evidence/0001"])
+def test_review_finding_clusters_have_fixed_anchors_and_keep_originals(path):
+    rows = [{**_FINDING, "file": path, "line": line, "severity": f"P{i}", "fix": f"fix-{i}"}
+            for i, line in enumerate((104, 102, 100))]
+    payload = json.dumps({"findings": rows})
+    run = {"leaves": [{"path": _CORRECTNESS, "role": "reviewer"}],
+           "node_states": {_CORRECTNESS: {"status": "completed", "last_run_id": "r1", "response_excerpt": payload}}}
+    rendered = autopilot_cli.format_run_human(run)
+    assert ("Lines 100-102" in rendered) == (path == "shape.py")
+    assert rendered.count("Lines ") == int(path == "shape.py")
+    for row in rows:
+        assert f"{row['severity']} line {row['line']} (root/correctness | r1)" in rendered
+        assert row["fix"] in rendered
+    assert json.loads(run["node_states"][_CORRECTNESS]["response_excerpt"])["findings"] == rows
+    assert len(autopilot_cli.group_review_findings(rows)[0]["findings"]) == 3

@@ -10,6 +10,8 @@
 
 编译器默认按 ID 排列同层节点，因此只调整定义顺序时第二个派发的节点未变。预设现已指定按声明顺序排列。并发上限为二时，派发日志显示架构和正确性审查先启动。对照工作流仍按 ID 排序。Linux 上的 24 项审查专项测试和 145 项工作流定义测试全部通过。尚未测量实际提供方的缓存命中情况或模型行为。
 
+`ergora-orthogonal-review@1.0.14` 修订（含 `ergora-test-quality-reviewer@1.0.6`、同步更新的预训练/后训练审查技能与 `autopilot_cli` 路径校验）将 `instructions.md` 精简至 3,698 字节，明确在 `static-only` 下将上游 PR 说明或需求文本中未附日志的外部测试/CI 描述记入 `limitations`，同时在 `verified-ci` 与候选差异/运行中交接引入的未证实通过声明上继续阻断；规范了 `findings[].file` 使用仓库相对路径（非仓库材料包条目仅用逻辑附件名或行号 `0` 的 `""`，并对不透明的 `operator-evidence/...` URI 发出告警）。该修订在 Linux 上通过了预设同步、Ruff、Pyright、151 项预设/治理/投影测试、32 项自动驾驶审查专项测试以及隔离的对抗缺陷与干净对照实验。尚未重新测量外部 PR 上的真实模型运行行为。
+
 ## 项目技能与优化预设
 
 [自动驾驶](../operations/autopilot.md)按项目和目录树摘要解析技能，恢复运行时仅使用冻结副本。盲提案叶拒绝追加技能。起始配置默认选择训练优化闭环。七叶专家预设保留十九个方向，其中并行与显存组使用 `fsdp-sharding`。
@@ -20,7 +22,7 @@ Linux 源码测试覆盖命令行、配置档、切换当前版本并移走原�
 
 自动驾驶和独立叶调用在所选后端和主机支持时优先使用任务 MCP。准入报告会说明回退到纯文本的原因。必需的冻结证据仍要求原生任务 MCP 路由。独立图和历史回放保持纯文本执行。
 
-两种报告作者、训练流程分析、运行时探测和模板作者均可指定 medium 或 high，默认请求仍为 xhigh。对于固定档位模型，仅覆盖思考强度时会选择同系列的对应档位。两种报告技能默认生成简洁的 Markdown，HTML 字段留空。排障工作流仅使用诊断代理本身挂载的根因诊断技能。
+两种报告作者、训练流程分析、运行时探测均可指定 medium 或 high，默认请求仍为 xhigh。对于固定档位模型，仅覆盖思考强度时会选择同系列的对应档位。两种报告技能默认生成简洁的 Markdown，HTML 字段留空。排障工作流仅使用诊断代理本身挂载的根因诊断技能。
 
 Linux 源码检查覆盖配置往返、CLI 和 HTTP 准入、冻结输入交付、工作区访问、图回放和已安装的预设资源。模式与预设专项测试通过 92 项，任务 MCP、投影和工作区专项测试通过 26 项。预设同步、Ruff 与生产源码 Pyright 检查通过。尚未测量真实模型质量和令牌节省量。
 
@@ -30,9 +32,9 @@ Linux 源码检查覆盖配置往返、CLI 和 HTTP 准入、冻结输入交付�
 
 运行 `ergora workflow install-preset training-optimization-fork` 安装可选分叉预设。无工具的 `root/propose` 仅接收问题摘要。后续有界校准轮次从 `root/calibrate` 开始，保留盲提案。校准前声明最少预热后样本数与总用时上限，用不可变本地 Git 引用保留提交。止损时将同等负载的实测回退成本与关键路径可回收成本及可信补偿收益之和比较。`root/review` 直接核验 `workspace/ws-*.md`。若达到时限且保留原版本，`inconclusive` 仅表示流程审计通过，不能证明性能提升。
 
-运行 `ergora workflow install-preset template-forge` 安装模板编写预设。授予干净的 Git 工作区（`--workspace-dir`），提供调用方任务与参考资料，即可启动闭环（`revise_from: root/author-and-pack`）。工作区编写节点（`ergora-template-author@2.0.1`，`workspace-task-mcp`）直接在工作区内调研、落盘、运行 `sync_presets.py` 与测试，并在 git 外的隔离目录执行缺陷用例与干净对照的真实对抗实验；必需的只读审查节点（`ergora-template-stress-auditor@2.0.0`，`task-mcp`）核验宿主捕获的 `workspace/ws-*.md` 回执、代码差异、同步/测试输出与对抗实测证据后返回 `result.decision`。外部评估方负责最终评分与晋升。
+运行 `ergora workflow install-preset template-forge` 安装模板编写预设。授予干净的 Git 工作区（`--workspace-dir`），提供调用方任务与参考资料，即可启动闭环（`revise_from: root/author-and-pack`）。工作区编写节点（`ergora-template-author@2.0.2`，`workspace-task-mcp`）直接在工作区内调研、落盘、运行 `sync_presets.py` 与测试，并在 git 外的隔离目录执行缺陷用例与干净对照的真实对抗实验；必需的只读审查节点（`ergora-template-stress-auditor@2.0.1`，`task-mcp`）核验宿主捕获的 `workspace/ws-*.md` 回执、代码差异、同步/测试输出与对抗实测证据后返回 `result.decision`。外部评估方负责最终评分与晋升。
 
-当前根定义 `ergora-template-forge@2.0.2` 在 `skills/ergora-template-forge/SKILL.md` 中保存共享方法，采用 262,144 字节材料上限与 `workspace-loop` 运行时默认预算。实际模型效果与晋升需使用冻结的评估集另行验证。
+当前根定义 `ergora-template-forge@2.0.3` 在 `skills/ergora-template-forge/SKILL.md` 中保存共享方法，采用 262,144 字节材料上限与 `workspace-loop` 运行时默认预算。实际模型效果与晋升需使用冻结的评估集另行验证。
 
 运行 `ergora workflow install-preset dev-loop` 安装规划与开发预设。授予干净的 Git 工作区（`--workspace-dir`）并提供任务，即可启动闭环（`ergora-dev-loop@1.0.6`，`revise_from: root/develop`，采用 `workspace-loop` 运行时默认预算与 262,144 字节材料上限）。工作区开发节点（`ergora-dev-implementer@1.0.3`，`codex` `gpt-6.3-astra` `high`，`workspace-task-mcp`，挂载共享技能 `ergora-dev-refactor` 及内置技能 `ergora-dev-implementer`）从真实调用链动态规划，完成单源最小切片与真实调用方 RED->GREEN 测试（或按要求执行只诊断模式），干净提交并将提交后带 HEAD 戳的验证回执写入 `$ERGORA_ROUND_EVIDENCE_DIR`；必需的只读审查节点（`ergora-dev-reviewer@1.0.5`，`gemini-4-neon-xhigh`，`task-mcp`）核验宿主捕获的 `workspace/ws-*.md` 与 `round_end_head` 自动冻结的 `repo/` 视图（含未改动文件跨仓查重、HEAD 戳一致、失败路径与回滚安全以及干净工作区）后返回 `result.decision`（`approve` 或 `request-changes`）。需要前置只读诊断与假设规划的根因排障任务，优先使用三叶预设 `troubleshoot-loop`（`ergora-troubleshoot-loop@1.0.2`，`revise_from: root/develop`）：`root/diagnose`（`ergora-root-cause-diagnostician@1.0.2`，`gemini-4-neon-xhigh`，`task-mcp` 并自动冻结基线 `repo/` 视图）先做只读排查、列出竞争假设与最小判别探针/RED 复现计划，再由 `root/develop`（`ergora-dev-implementer@1.0.3`，`codex` `gpt-6.3-astra` `high`，`workspace-task-mcp`）执行复现与修复，最后由 `root/review`（`ergora-dev-reviewer@1.0.5`，`gemini-4-neon-xhigh`，`task-mcp`）独立核验。只有 `root/diagnose` 挂载共享技能 `ergora-root-cause-diagnosis`。也可继续在 `dev-loop` 中通过 `--leaf-skill` 按需挂载 `ergora-root-cause-diagnosis`。
 

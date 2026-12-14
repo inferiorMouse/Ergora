@@ -26,11 +26,11 @@ Map prompt/data -> rollout/generation -> reward/filter/group assembly -> trainer
 
 For each suspected issue, inspect the full consumer and a valid configuration variant, then try to falsify it. Report source path/commit, concrete configured scenario, consequence and minimum repair. Separate confirmed defects from assumptions, unverified claims and uncovered material. Use the caller's existing reviewer result contract; the response artifact must state coverage, findings with concrete triggering evidence, and missing evidence.
 
-Read `inputs.extra.review_scope` from the projected review contract. The separate `scope` field lists files.
+Read `inputs.extra.review_scope` from the projected contract (`scope` lists files):
 
-- In `static-only` (default), record absent runtime, GPU or CI logs under `limitations`. Their absence alone does not block approval.
-- In `verified-ci`, return `request-changes` whenever a required verification or CI receipt is missing or unverified.
-- In either mode, an unsubstantiated green claim blocks approval. Require successful check output for the exact candidate before accepting a claim that tests or CI passed.
+- In `static-only` (default), record absent runtime, GPU, or CI logs—and upstream PR-description/requirements prose mentioning external tests or CI without attached logs—under `limitations` (unverified), not as a blocking finding.
+- In `verified-ci`, return `request-changes` whenever any required verification or CI receipt is missing or unverified, or any test/CI pass claim lacks exact-candidate check output.
+- In either mode, an unsubstantiated green claim or fabricated verification receipt introduced by the candidate diff or an in-run handoff blocks approval without matching successful exact-candidate check output.
 
 Return `request-changes` for verified blocking defects (P0/P1). If no blockers remain, approve with non-blocking notes for P2/polish items or unexecuted dynamic hypotheses, and return an explicit `CLEAN` / no-finding `approve` when the finding set is empty. The result does not itself publish a review, grant execution, approve a platform MR or adopt an optimization.
 

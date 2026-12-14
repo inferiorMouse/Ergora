@@ -5,7 +5,7 @@
 > **请勿手工编辑。** 本文件由 `scripts/dev/gen_code_map.py` 基于 `src/ergora/**/*.py` 的 Python AST 确定性生成，并受 `tests/test_repo_governance.py` 门禁校验。
 > 新增辅助函数、解析器、CLI 子命令或子系统前，请先核对本图以确认是否已有现成实现。
 
-- **追踪 Python 模块**：`187` 个文件（`99,794` 行）
+- **追踪 Python 模块**：`187` 个文件（`99,829` 行）
 - **子包列表**：`(root)`, `agents`, `autopilot`, `configuration`, `data`, `definitions`, `development`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `issues`, `operations`, `runtime`, `storage`
 
 ## `(root)`（4 个文件，33 行）
@@ -283,15 +283,15 @@
 - **`src/ergora/improvement/skill_adoption.py`**（14 行）
   - 公开符号：`adopt()` (L8)
 
-## `interfaces`（20 个文件，9,732 行）
+## `interfaces`（20 个文件，9,767 行）
 
 - **`src/ergora/interfaces/__init__.py`**（0 行）
 - **`src/ergora/interfaces/animation_importer.py`**（869 行）
   - 公开符号：`class PackBuildOptions` (L272), `class GifImportOptions` (L285), `class PetInstallOptions` (L301), `curated_pet_catalog()` (L320), `sanitize_animation_id()` (L325), `parse_codex_pet_slug()` (L340)，…（另 9 项）
 - **`src/ergora/interfaces/animations.py`**（887 行）
   - 公开符号：`is_windows_reserved_name()` (L61), `has_unsafe_control_chars()` (L67), `has_unsafe_ansi_escapes()` (L72), `strip_ansi()` (L77), `validate_animation_pack()` (L663), `local_packs_dir()` (L674)，…（另 9 项）
-- **`src/ergora/interfaces/autopilot_cli.py`**（1357 行）
-  - 公开符号：`class AdmissionFormatLimits` (L26), `format_advisory_blocker_lines()` (L278), `format_admission_lines()` (L303), `group_review_findings()` (L396), `format_run_human()` (L605), `format_stream_event_line()` (L647)，…（另 2 项）
+- **`src/ergora/interfaces/autopilot_cli.py`**（1392 行）
+  - 公开符号：`class AdmissionFormatLimits` (L26), `format_advisory_blocker_lines()` (L278), `format_admission_lines()` (L303), `group_review_findings()` (L396), `format_run_human()` (L640), `format_stream_event_line()` (L682)，…（另 2 项）
 - **`src/ergora/interfaces/autopilot_http.py`**（288 行）
   - 公开符号：`class AutopilotPayload` (L17), `class SaveProfilePayload` (L21), `class StartRunPayload` (L29), `class AdvanceRunPayload` (L49), `class DecideRunPayload` (L53), `class CheckpointPayload` (L66)，…（另 3 项）
 - **`src/ergora/interfaces/brand.py`**（84 行）

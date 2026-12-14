@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-template-author",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "Research, author, sync, test, and empirically stress-test one atomic workflow template or Skill change in a granted workspace.",
   "roles": [
     "implementer"
@@ -12,21 +12,22 @@
     "agent-harness-design"
   ],
   "backend": {
-    "tool": "antigravity-cli",
-    "model": "gemini-4-neon-xhigh",
-    "effort": "xhigh"
+    "tool": "codex",
+    "model": "gpt-6.3-astra",
+    "reasoning_effort": "high",
+    "sandbox": "current-container"
   },
   "resources": [
     {
       "id": "ergora-template-author-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "1ea58885b7e9f0fff092b86d12ebb074f3118116f1827ceb8c5497ca215a82ec"
+      "sha256": "322a2ba8d223defbcf0cd3371dad6c5b4d19552280f6b8d0f286a54a74b56a23"
     }
   ],
   "invocation_minimum": {
-    "tool": "antigravity-cli",
-    "model": "gemini-4-neon-xhigh",
-    "effort": "medium"
+    "tool": "codex",
+    "model": "gpt-6.3-astra",
+    "reasoning_effort": "high"
   }
 }

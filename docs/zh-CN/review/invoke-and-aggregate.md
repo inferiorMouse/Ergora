@@ -38,7 +38,7 @@ Round 1 审查（2+2 四轴） -> 外部执行器修复全部 P0/P1 -> Round 2 �
 
 ```bash
 ergora workflow install-preset engineering-review
-ergora workflow prepare-manifest ergora-orthogonal-review 1.0.13 \
+ergora workflow prepare-manifest ergora-orthogonal-review 1.0.14 \
   --grant ./review-grant.json --directory ./reviews/engineering-manifest
 
 ergora run review prepare-input ./reviews/candidate-01 \

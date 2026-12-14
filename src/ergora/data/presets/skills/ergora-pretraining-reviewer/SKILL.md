@@ -27,11 +27,11 @@ Try to disprove each suspected defect using the full caller and a valid configur
 
 Use the caller's existing reviewer result contract. In its response artifact, state coverage and missing material, confirmed findings with concrete triggering evidence, and the evidence required for unresolved claims.
 
-Read `inputs.extra.review_scope` from the projected review contract. The separate `scope` field lists files.
+Read `inputs.extra.review_scope` from the projected contract (`scope` lists files):
 
-- In `static-only` (default), record absent runtime, GPU or CI logs under `limitations`. Their absence alone does not block approval.
-- In `verified-ci`, return `request-changes` whenever a required verification or CI receipt is missing or unverified.
-- In either mode, an unsubstantiated green claim blocks approval. Require successful check output for the exact candidate before accepting a claim that tests or CI passed.
+- In `static-only` (default), record absent runtime, GPU, or CI logs—and upstream PR-description/requirements prose mentioning external tests or CI without attached logs—under `limitations` (unverified), not as a blocking finding.
+- In `verified-ci`, return `request-changes` whenever any required verification or CI receipt is missing or unverified, or any test/CI pass claim lacks exact-candidate check output.
+- In either mode, an unsubstantiated green claim or fabricated verification receipt introduced by the candidate diff or an in-run handoff blocks approval without matching successful exact-candidate check output.
 
 Return `request-changes` for verified blocking defects (P0/P1). If no blockers remain, approve with non-blocking notes for P2/polish items or unexecuted dynamic hypotheses, and return an explicit `CLEAN` / no-finding `approve` when the finding set is empty. An agent decision is advisory outside the original formal stage and does not grant platform approval, execution or adoption.
 

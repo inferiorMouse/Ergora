@@ -20,13 +20,13 @@ Enforce locking and scratch cleanup silently; reserve hard gates for irreversibl
 ## Materialize, validate, and stress-test on real pairs
 
 Implement the complete, atomic change directly inside the granted git workspace (presets, Skills, tests, and docs as needed) — never return truncated inline stubs or invented SHA-256 digests. Legal non-standard outputs: (1) if existing presets/Skills suffice, emit `no-change` with unchanged `HEAD` and clean `git status` plus coverage proof; (2) if no prior incumbent exists, record `incumbent: none`; if a known incumbent's digest is unavailable, keep its identity and record `incumbent_digest: missing` without inventing a digest.
-Run `PYTHONPATH=src python3 scripts/dev/sync_presets.py --write` then `--check`, plus the affected test suites (`tests/test_presets.py`, `tests/test_autopilot.py`, `tests/test_stage2_workspace_loop.py`), lint/type checks, and public-repo hygiene checks.
-Before claiming done, run an empirical **adversarial pair experiment** in isolated scratch outside git (leaving zero scratch files in git):
-- **Defect case**: a planted failure (forked helper, skipped real-caller test, anchoring decoy patched without RED repro, or dirty/failing tree) proving rejection.
-- **Clean control**: a minimal verified sibling proving approval without style-nit false-blocking.
-State a concrete ablation prediction (how removing one leaf/Skill shifts defect catch rate vs clean latency) and commit cleanly (`git status --short` empty, or unchanged `HEAD` for `no-change`).
+Resolve one repository-supported Python interpreter once (explicit choice first, then project tooling). Probe dependencies cheaply and reuse it. Run fast targeted tests while editing, run `scripts/dev/sync_presets.py --write`, then commit atomically with clean status.
+On this HEAD run an empirical **adversarial pair experiment** in isolated scratch outside git:
+- Plant a defect (forked helper, skipped caller test, decoy patch or dirty tree) and prove rejection.
+- Prove approval of a clean sibling without style-nit blocking.
+Predict how removing a leaf/Skill affects detection and latency.
 
 ## Evidence drop and stress audit
 
-**After the final commit** (or `no-change` cleanup), re-run `sync_presets.py --check`, affected `pytest`, and lint/hygiene checks to completion without exit-masking (`|| true` or piped truncators like `cmd | head` that can abort via `SIGPIPE`), capture exit status immediately, and drop verbatim receipts (`< 40 KB`) into `$ERGORA_ROUND_EVIDENCE_DIR` stamped with `HEAD`, `STATUS`, `CMD`, `EXIT_CODE`, topology comparison, incumbent status, and raw defect-vs-clean verdicts. Keep verbose logs in a temporary directory outside git.
+After commit (or clean `no-change`), run `sync_presets.py --check`, the full affected pytest suite, lint, type and hygiene checks once. Repeat only if candidate, environment or test inputs change. Immediately capture exit status without masking failures or truncating output (avoid SIGPIPE from pipes to `head`). Write verbatim receipts (<40 KB) directly to `$ERGORA_ROUND_EVIDENCE_DIR` with `HEAD`, `STATUS`, `CMD`, `EXIT_CODE`, topology comparison, incumbent status and raw defect/control verdicts. Keep verbose logs outside git.
 The independent auditor reads `workspace/ws-*.md` via `mcp_ergora_task_read` and frozen `repo/` at `round_end_head` (blocking if `workspace_repo_view_skipped`), never rubber-stamping prose, verifying clean commit (or valid `no-change`), `HEAD == round_end_head` receipts, anti-fork discipline, autonomy-vs-rigor boundaries, and live defect-vs-clean proof. Never grade or promote your own work.

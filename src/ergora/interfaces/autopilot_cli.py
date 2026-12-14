@@ -12,7 +12,7 @@ from typing import Any
 
 from ergora.autopilot import engine, handoff, profiles, supervisor
 from ergora.definitions.workflows import presets_by_id
-from ergora.storage.assets import parse_json, read_raw, write_atomic_text
+from ergora.storage.assets import parse_json, read_raw, relative_path, write_atomic_text
 from ergora.storage.state import State, resolve_home
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
@@ -443,6 +443,38 @@ def _valid_finding(row: Any) -> bool:
     return bool(row["summary"].strip())
 
 
+_OPAQUE_EVIDENCE_FILE = re.compile(r"operator-evidence/[0-9]+(?:/[0-9a-fA-F]{64}(?:\.[^/\s]+)?)?$")
+
+
+def _valid_finding_file(path: str, line: int) -> bool:
+    if not path:
+        return line == 0
+    if path != _clean_inline(path) or path.startswith("repo/") or _OPAQUE_EVIDENCE_FILE.fullmatch(path):
+        return False
+    try:
+        relative_path(path)
+    except ValueError:
+        return False
+    return True
+
+
+def _display_clusters(rows: list[dict]) -> list[list[dict]]:
+    """Anchor each span at its first line, independent of severity ordering."""
+    clusters: list[list[dict]] = []
+    anchor = None
+    for row in sorted(rows, key=lambda item: item["line"]):
+        path, line = row["file"], row["line"]
+        if not line or not path or path.startswith(("operator-evidence/", "review-packet-")) or not _valid_finding_file(path, line):
+            anchor = None
+            clusters.append([row])
+        elif anchor is None or path != anchor["file"] or line - anchor["line"] > 2:
+            anchor = row
+            clusters.append([row])
+        else:
+            clusters[-1].append(row)
+    return clusters
+
+
 def _review_findings(response: str, *, axis: str | None) -> tuple[list[dict], bool]:
     """Return usable findings and a diagnostic flag, keeping valid siblings of malformed rows."""
     if not response.lstrip().startswith("{"):
@@ -459,7 +491,7 @@ def _review_findings(response: str, *, axis: str | None) -> tuple[list[dict], bo
     if axis is not None:
         for row in valid:
             if (row.get("axis") != axis or not re.fullmatch(r"P[0-9]+", row["severity"])
-                    or not row["file"].strip() or not row["fix"].strip()):
+                    or not _valid_finding_file(row["file"], row["line"]) or not row["fix"].strip()):
                 malformed = True
             # Attribute even a partially malformed report to the actual dispatch path.
             row["axis"] = axis
@@ -505,11 +537,14 @@ def _format_review_findings(run: dict, state: State | None) -> list[str]:
             findings.extend({**row, "leaf": path, "agent_run_id": run_id} for row in rows)
     for group in group_review_findings(findings):
         lines.append(f"  {group['file']}")
-        for row in group["findings"]:
-            severity, summary, fix = (_clean_inline(row[key]) for key in ("severity", "summary", "fix"))
-            leaves = ", ".join(map(_clean_inline, row["leaves"]))
-            attempts = ", ".join(map(_clean_inline, row["agent_run_ids"]))
-            lines.append(f"    {severity} line {row['line']} ({leaves} | {attempts}): {summary} | Fix: {fix}")
+        for cluster in _display_clusters(group["findings"]):
+            if len(cluster) > 1:
+                lines.append(f"    Lines {cluster[0]['line']}-{cluster[-1]['line']}")
+            for row in cluster:
+                severity, summary, fix = (_clean_inline(row[key]) for key in ("severity", "summary", "fix"))
+                leaves = ", ".join(map(_clean_inline, row["leaves"]))
+                attempts = ", ".join(map(_clean_inline, row["agent_run_ids"]))
+                lines.append(f"    {severity} line {row['line']} ({leaves} | {attempts}): {summary} | Fix: {fix}")
     return ["Review findings:", *lines] if lines else []
 
 

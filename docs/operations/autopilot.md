@@ -283,12 +283,12 @@ The CLI uses the `ergora.autopilot.handoff` APIs below.
 
 For `engineering-review`, set `inputs.extra.review_scope` independently of the file list in `inputs.extra.scope`. Admission freezes the mode and each reviewer sees it in the task.
 
-- `static-only` is the default for reviewer-only workflows. Reviewers record missing runtime, GPU or CI logs in `limitations`. Missing logs alone do not block approval. An unsupported claim that checks passed still blocks approval.
-- `verified-ci` requires reviewers to request changes if any required verification or CI receipt is missing or unverified.
+- `static-only` is the default for reviewer-only workflows. Reviewers record missing runtime, GPU, or CI logs—and upstream PR-description or requirements prose mentioning external tests or CI without attached logs—in `limitations` rather than blocking approval. An unsubstantiated green claim or fabricated verification receipt introduced by the candidate diff or an in-run handoff still blocks approval.
+- `verified-ci` requires reviewers to request changes if any required verification or CI receipt is missing or unverified, or any test/CI pass claim lacks exact-candidate check output.
 
 With `budget.max_concurrency: 2`, the preset dispatches `architecture` and `correctness` first so both default providers can warm their caches, followed by `code-quality` and `test-quality`. All four reviewers are required and independent.
 
-Each reviewer returns a JSON object in the `artifacts.response` string with `findings`, `evidence` and `limitations`. The human CLI groups findings only when file, line, severity, summary and fix match exactly. It lists the reporting leaves and run IDs and warns about malformed findings. Each original decision and summary remains separate.
+Each reviewer returns a JSON object in the `artifacts.response` string with `findings`, `evidence` and `limitations`. Finding `file` values use canonical repository-relative paths without a `repo/` prefix (never opaque `operator-evidence/...` URIs), using logical attachment basenames or `""` (at line `0`, displayed under `(general)`) only for non-repo packet items. The human CLI groups findings only when file, line, severity, summary and fix match exactly. It lists the reporting leaves and run IDs and warns about malformed findings. Each original decision and summary remains separate.
 
 Set `routing.node_overrides` by compiled leaf path. An entry such as `root/review: {backend: codex, model: YOUR_MODEL_ID}` selects that leaf’s backend and model. Use a path from the expanded workflow and a model supported by the selected backend.
 
