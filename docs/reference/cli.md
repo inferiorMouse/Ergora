@@ -52,16 +52,10 @@ Read [Backup and recovery](../operations/backup-recovery.md) and [Diagnose and m
 | Command | Purpose | Key Flags |
 |---|---|---|
 | `ergora ui web` | Start the local Obsidian Dark web console on loopback (`127.0.0.1`) | `--port` |
-| `ergora ui terminal` | Open the full-screen terminal console | `--project`, `-p`, `-c`, `-r`, `--mode`, `--model`, `--goal`, `--yes`, `--animation-mode`, `--banner`, `--allow-shell` |
+| `ergora ui terminal` | Open the full-screen terminal console | `--project`, `-p`, `-c`, `-r`, `--mode`, `--model`, `--goal`, `--yes`, `--banner`, `--allow-shell` |
 | `ergora ui keymap` | Show, override, or reset keyboard shortcuts in `keybindings.json` | `--set`, `--reset`, `--json` |
 | `ergora ui theme show` | Show Obsidian palette and brand metadata | `--json` |
-| `ergora ui theme animations` | List all 26 built-in animations and custom packs | `--scene`, `--json` |
-| `ergora ui theme banner` | Preview one monochrome or colored startup banner | `--scene`, `--mode`, `--rate`, `--seed`, `--color`, `--json` |
-| `ergora ui theme import-gif` | Convert a local GIF into a local `$ERGORA_HOME` animation pack | `--scene`, `--id`, `--title`, `--cols`, `--max-frames`, `--fps` |
-| `ergora ui pet catalog` | List curated `awesome-codex-pet` slugs | `--theme`, `--json` |
-| `ergora ui pet install` | Install one local pet pack from a curated slug or local `pet.json` directory | `target`, `--from-dir`, `--slug`, `--cols`, `--timeout` |
-| `ergora ui pet list` | List installed local packs | `--json` |
-| `ergora ui pet preview` | Preview one animation | `--id`, `--scene`, `--color`, `--json` |
+| `ergora ui theme banner` | Print the plain-text banner | `--json` |
 
 Read [Interactive TUI, Console Shortcuts, and Themes](../operations/tui-and-themes.md) for interactive usage.
 

@@ -5,7 +5,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 > **Do not edit manually.** Generated deterministically from `src/ergora/**/*.py` by `scripts/dev/gen_code_map.py` and verified by `tests/test_repo_governance.py`.
 > Check this map before proposing new helpers, resolvers, CLI commands, or subsystems to avoid re-implementing existing capabilities.
 
-- **Tracked Python modules**: `246` files (`99,971` lines)
+- **Tracked Python modules**: `241` files (`96,430` lines)
 - **Packages**: `(root)`, `agents`, `autopilot`, `configuration`, `data`, `definitions`, `development`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `issues`, `operations`, `runtime`, `storage`
 
 ## `(root)` (4 files, 33 lines)
@@ -16,13 +16,9 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/identity.py`** (19 lines) — Canonical JSON bytes used to bind stored and native receipts.
   - Public: `canonical_json_bytes()` (L7), `canonical_sha256()` (L12), `sha256_bytes()` (L17)
 
-## `agents` (33 files, 21,047 lines)
+## `agents` (31 files, 19,596 lines)
 
 - **`src/ergora/agents/__init__.py`** (0 lines)
-- **`src/ergora/agents/a2a_client.py`** (419 lines) — Pure-stdlib A2A 1.0 JSON-RPC outbound client for Ergora peer delegation.
-  - Public: `class A2AError` (L43), `class A2ATransportError` (L47), `class A2ARPCError` (L51), `class A2ATimeoutError` (L61), `require_positive_finite()` (L65), `check_origin_url()` (L72), ... (+7 more)
-- **`src/ergora/agents/a2a_codex_peer.py`** (1032 lines) — Standalone loopback A2A 1.0 JSON-RPC peer wrapping an independent local Codex worker.
-  - Public: `class CodexPeerConfig` (L111), `build_agent_card()` (L176), `class CodexPeerRuntime` (L377), `class CodexA2AServer` (L794), `main()` (L981)
 - **`src/ergora/agents/active_fixed_check.py`** (436 lines) — Deliver one original fixed-check notice through a newly owned Codex App Server.
   - Public: `read_locator()` (L30), `command()` (L60), `run()` (L232), `receipt()` (L379)
 - **`src/ergora/agents/artifact_query.py`** (81 lines) — Launch bounded artifact queries for Task MCP under an owned worker deadline.
@@ -319,7 +315,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/execution/verification.py`** (377 lines) — Frozen CPU text observations, independent of application state and executors.
   - Public: `validate_readback_source()` (L53), `validate_fixed_check_source()` (L69), `validate_fixed_check_locator()` (L86), `fixed_check_receipt_name()` (L99), `subject()` (L106), `script_input()` (L114), ... (+8 more)
 
-## `graph` (15 files, 4,690 lines)
+## `graph` (14 files, 4,644 lines)
 
 - **`src/ergora/graph/__init__.py`** (0 lines)
 - **`src/ergora/graph/acceptance_contracts.py`** (192 lines) — Evidence identities, successor obligations, waits and resource releases.
@@ -328,8 +324,6 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `claim_record_name()` (L29), `claim_intent()` (L33), `validate_claim_command()` (L42), `claim_receipt()` (L95), `require_claim_receipt()` (L128), `verified_readback_resource_releases()` (L159), ... (+1 more)
 - **`src/ergora/graph/decision_receipts.py`** (376 lines) — Acceptance contract validation, evidence references, successor intents, and decision commands.
   - Public: `validate_acceptance_contracts()` (L40), `fixed_check_publisher_actor()` (L118), `fixed_check_acceptance_decision()` (L122), `require_assignment_successor()` (L155), `acceptance_record_name()` (L171), `acceptance_intent()` (L175), ... (+3 more)
-- **`src/ergora/graph/durable_temporal.py`** (46 lines) — Optional Temporal wait at a committed graph round boundary.
-  - Public: `wait_for_next_round()` (L10)
 - **`src/ergora/graph/frozen_plan.py`** (415 lines) — Campaign plan/task/assignment validation, rollover checkpoints, and fixed-check state.
   - Public: `validate_plan()` (L60), `validate_tasks()` (L112), `validate_assignment()` (L215), `rollover_intent()` (L247), `validate_rollover_command()` (L252), `require_rollover_receipt()` (L269), ... (+9 more)
 - **`src/ergora/graph/history.py`** (100 lines) — Read existing task graph receipts and authenticate hints to recheck their original job.
@@ -377,21 +371,17 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/improvement/skill_adoption.py`** (14 lines) — Compare evaluated Skill candidates and explicitly adopt them.
   - Public: `adopt()` (L8)
 
-## `interfaces` (21 files, 9,790 lines)
+## `interfaces` (19 files, 7,746 lines)
 
 - **`src/ergora/interfaces/__init__.py`** (0 lines)
-- **`src/ergora/interfaces/animation_importer.py`** (869 lines) — Local GIF, WebP, PNG, and awesome-codex-pet spritesheet to character-animation importer.
-  - Public: `class PackBuildOptions` (L272), `class GifImportOptions` (L285), `class PetInstallOptions` (L301), `curated_pet_catalog()` (L320), `sanitize_animation_id()` (L325), `parse_codex_pet_slug()` (L340), ... (+9 more)
-- **`src/ergora/interfaces/animations.py`** (887 lines) — Dual-tier pure-character animation catalog and renderer for CLI, CI, and Web console.
-  - Public: `is_windows_reserved_name()` (L61), `has_unsafe_control_chars()` (L67), `has_unsafe_ansi_escapes()` (L72), `strip_ansi()` (L77), `validate_animation_pack()` (L663), `local_packs_dir()` (L674), ... (+9 more)
 - **`src/ergora/interfaces/autopilot_cli.py`** (1343 lines) — CLI subcommands for config-driven Autopilot runs, saved profiles, and Supervisor chat.
   - Public: `class AdmissionFormatLimits` (L28), `format_advisory_blocker_lines()` (L260), `format_admission_lines()` (L285), `group_review_findings()` (L387), `format_run_human()` (L582), `format_stream_event_line()` (L624), ... (+2 more)
 - **`src/ergora/interfaces/autopilot_http.py`** (288 lines) — HTTP routes for Autopilot profiles, DAG runs, checkpoint decisions, and Supervisor chat.
   - Public: `class AutopilotPayload` (L17), `class SaveProfilePayload` (L21), `class StartRunPayload` (L29), `class AdvanceRunPayload` (L49), `class DecideRunPayload` (L53), `class CheckpointPayload` (L66), ... (+3 more)
 - **`src/ergora/interfaces/brand.py`** (84 lines) — Ergora Obsidian Minimal brand palette and Convergent Prism icon metadata.
   - Public: `favicon_svg()` (L53), `animated_brand_svg()` (L58), `brand_payload()` (L63)
-- **`src/ergora/interfaces/cli.py`** (1818 lines)
-  - Public: `parser()` (L845), `main()` (L1808)
+- **`src/ergora/interfaces/cli.py`** (1817 lines)
+  - Public: `parser()` (L845), `main()` (L1807)
 - **`src/ergora/interfaces/cluster_cli.py`** (158 lines) — CLI subcommands for pluggable cluster allocators and read-only remote GitHub tools.
   - Public: `register_cluster_parser()` (L23), `register_remote_github_parser()` (L62), `handle_cluster()` (L95), `handle_remote_github()` (L136)
 - **`src/ergora/interfaces/command_completion.py`** (535 lines) — Unambiguous prefix command resolution for nested argparse CLIs and slash commands.
@@ -412,12 +402,12 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `class RoleBindingsPreviewPayload` (L16), `class RoleBindingsApplyPayload` (L24), `enriched_model_catalog()` (L30), `build_routing_router()` (L37)
 - **`src/ergora/interfaces/sessions_http.py`** (129 lines) — Agent runs, sessions, composition inputs, and kernel HTTP routes.
   - Public: `class CompositionInputPayload` (L16), `class CompositionRunPayload` (L33), `class AgentPayload` (L38), `class AgentContinuePayload` (L50), `class AgentStopPayload` (L58), `class KernelPayload` (L63), ... (+1 more)
-- **`src/ergora/interfaces/tui.py`** (1705 lines) — Ergora terminal console with a full-screen interface and a stream fallback.
-  - Public: `class TuiLaunchConfig` (L105), `class ParsedInput` (L121), `class LocalGoalContract` (L133), `class LocalGoalState` (L181), `class CommandResult` (L207), `parse_input_line()` (L528), ... (+2 more)
-- **`src/ergora/interfaces/ui_cli.py`** (482 lines) — CLI subcommands for Ergora's inline TUI, Obsidian theme/animations, local pets, and ergonomic shortcuts.
-  - Public: `register_doctor_parser()` (L154), `register_ui_parsers()` (L160), `handle_tui()` (L189), `launch_default_tui()` (L212), `handle_doctor()` (L218), `handle_status()` (L248), ... (+4 more)
-- **`src/ergora/interfaces/ui_http.py`** (66 lines) — Read-only HTTP routes exposing Ergora brand, character animations, pets catalog, and keybindings.
-  - Public: `build_ui_router()` (L21)
+- **`src/ergora/interfaces/tui.py`** (1653 lines) — Ergora terminal console with a full-screen interface and a stream fallback.
+  - Public: `class TuiLaunchConfig` (L96), `class ParsedInput` (L111), `class LocalGoalContract` (L123), `class LocalGoalState` (L171), `class CommandResult` (L197), `parse_input_line()` (L518), ... (+2 more)
+- **`src/ergora/interfaces/ui_cli.py`** (289 lines) — CLI subcommands for Ergora's inline TUI, Obsidian theme, and ergonomic shortcuts.
+  - Public: `register_doctor_parser()` (L85), `register_ui_parsers()` (L91), `handle_tui()` (L119), `launch_default_tui()` (L141), `handle_doctor()` (L147), `handle_status()` (L174), ... (+3 more)
+- **`src/ergora/interfaces/ui_http.py`** (24 lines) — Read-only HTTP routes exposing Ergora brand and keybindings.
+  - Public: `build_ui_router()` (L12)
 - **`src/ergora/interfaces/web.py`** (380 lines) — Local control plane. All state transitions use the same application functions as the CLI.
   - Public: `class ProjectPayload` (L45), `class BindingPayload` (L50), `class CorrectionSuggestionsPayload` (L54), `class DoctorPayload` (L59), `class ServicesPayload` (L63), `class RegistrationPayload` (L71), ... (+12 more)
 

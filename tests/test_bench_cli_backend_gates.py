@@ -892,7 +892,7 @@ def test_antigravity_task_mcp_kernel_enforces_isolation_and_hook_allowlist(tmp_p
     monkeypatch.setenv("ANTIGRAVITY_APP_DATA_DIR", str(host_gemini))
     monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:41999")
     monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "parent-csrf-secret")
-    monkeypatch.setenv("ERGORA_A2A_PEER_TOKEN", "parent-a2a-secret")
+    monkeypatch.setenv("ERGORA_PRIVATE_TOKEN", "parent-private-value")
 
     cwd = tmp_path / "empty-cwd"
     cwd.mkdir()
@@ -937,7 +937,7 @@ def test_antigravity_task_mcp_kernel_enforces_isolation_and_hook_allowlist(tmp_p
         f"sibling_denied = blocked(lambda: Path({str(sibling_secret)!r}).read_text(encoding='utf-8'))\n"
         "iso_tok = (Path(os.environ['HOME']) / '.gemini' / 'antigravity-cli' / 'antigravity-oauth-token').read_text(encoding='utf-8').strip()\n"
         "env_tmp_aligned = os.environ['TMPDIR'] == os.environ['TMP'] == os.environ['TEMP']\n"
-        "leaked_env = [k for k in os.environ if k.startswith('ANTIGRAVITY_') or k == 'ERGORA_A2A_PEER_TOKEN']\n"
+        "leaked_env = [k for k in os.environ if k.startswith('ANTIGRAVITY_') or k == 'ERGORA_PRIVATE_TOKEN']\n"
         "cid = 'cid-mcp-kernel'\n"
         "print(json.dumps({'event': 'init', 'conversation_id': cid, 'init': {'cwd': str(cwd), 'agent': 'ergora-task-mcp'}}))\n"
         "print(json.dumps({'event': 'step_update', 'conversation_id': cid, 'step_update': {'conversation_id': cid, 'step_type': 'tool', 'tool_name': 'mcp_ergora_task_list', 'tool_info': {'name': 'mcp_ergora_task_list'}, 'state': 'DONE'}}))\n"
@@ -1378,4 +1378,3 @@ def test_antigravity_task_mcp_rejects_oversized_scope_response_limit(tmp_path, m
         adapter.command(req_ok)
     finally:
         adapter.cleanup_invocation(req_ok)
-

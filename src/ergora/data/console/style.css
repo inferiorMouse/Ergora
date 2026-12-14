@@ -468,75 +468,12 @@ hr {
   color: #f8fafc;
 }
 
-/* Character Micro-Animation Corner Widget */
 .sidebar-bottom {
   margin-top: auto;
   padding-top: 12px;
   display: flex;
   flex-direction: column;
   gap: 10px;
-}
-
-.char-widget {
-  background: #0d0f13;
-  border: 1px solid #222733;
-  border-radius: 8px;
-  padding: 8px 10px;
-}
-
-.char-widget-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  margin-bottom: 4px;
-}
-
-.char-widget-title {
-  font-size: 10px;
-  color: #7e8797;
-  letter-spacing: 0.4px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.char-widget-controls {
-  display: flex;
-  gap: 4px;
-}
-
-.char-mini-btn {
-  border: 1px solid #252b38;
-  background: #151922;
-  color: #949ba8;
-  border-radius: 4px;
-  font-size: 10px;
-  width: 20px;
-  height: 18px;
-  padding: 0;
-  display: grid;
-  place-items: center;
-}
-
-.char-mini-btn:hover {
-  color: #f8fafc;
-  border-color: #3a4356;
-}
-
-.char-widget-stage {
-  margin: 0;
-  padding: 4px 2px 2px;
-  border: 0;
-  background: transparent;
-  font-size: 11px;
-  line-height: 1.25;
-  min-height: 46px;
-  max-height: 92px;
-  overflow: hidden;
-  color: #d5dce6;
-  white-space: pre;
-  text-align: center;
 }
 
 .sidebar-status {
@@ -2413,7 +2350,6 @@ dialog::backdrop {
   .brand > span:last-child,
   .workspace-label,
   .nav-group-label,
-  .char-widget,
   .sidebar-status {
     display: none;
   }

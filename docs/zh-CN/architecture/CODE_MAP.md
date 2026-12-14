@@ -5,7 +5,7 @@
 > **请勿手工编辑。** 本文件由 `scripts/dev/gen_code_map.py` 基于 `src/ergora/**/*.py` 的 Python AST 确定性生成，并受 `tests/test_repo_governance.py` 门禁校验。
 > 新增辅助函数、解析器、CLI 子命令或子系统前，请先核对本图以确认是否已有现成实现。
 
-- **追踪 Python 模块**：`246` 个文件（`99,971` 行）
+- **追踪 Python 模块**：`241` 个文件（`96,430` 行）
 - **子包列表**：`(root)`, `agents`, `autopilot`, `configuration`, `data`, `definitions`, `development`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `issues`, `operations`, `runtime`, `storage`
 
 ## `(root)`（4 个文件，33 行）
@@ -16,13 +16,9 @@
 - **`src/ergora/identity.py`**（19 行）
   - 公开符号：`canonical_json_bytes()` (L7), `canonical_sha256()` (L12), `sha256_bytes()` (L17)
 
-## `agents`（33 个文件，21,047 行）
+## `agents`（31 个文件，19,596 行）
 
 - **`src/ergora/agents/__init__.py`**（0 行）
-- **`src/ergora/agents/a2a_client.py`**（419 行）
-  - 公开符号：`class A2AError` (L43), `class A2ATransportError` (L47), `class A2ARPCError` (L51), `class A2ATimeoutError` (L61), `require_positive_finite()` (L65), `check_origin_url()` (L72)，…（另 7 项）
-- **`src/ergora/agents/a2a_codex_peer.py`**（1032 行）
-  - 公开符号：`class CodexPeerConfig` (L111), `build_agent_card()` (L176), `class CodexPeerRuntime` (L377), `class CodexA2AServer` (L794), `main()` (L981)
 - **`src/ergora/agents/active_fixed_check.py`**（436 行）
   - 公开符号：`read_locator()` (L30), `command()` (L60), `run()` (L232), `receipt()` (L379)
 - **`src/ergora/agents/artifact_query.py`**（81 行）
@@ -319,7 +315,7 @@
 - **`src/ergora/execution/verification.py`**（377 行）
   - 公开符号：`validate_readback_source()` (L53), `validate_fixed_check_source()` (L69), `validate_fixed_check_locator()` (L86), `fixed_check_receipt_name()` (L99), `subject()` (L106), `script_input()` (L114)，…（另 8 项）
 
-## `graph`（15 个文件，4,690 行）
+## `graph`（14 个文件，4,644 行）
 
 - **`src/ergora/graph/__init__.py`**（0 行）
 - **`src/ergora/graph/acceptance_contracts.py`**（192 行）
@@ -328,8 +324,6 @@
   - 公开符号：`claim_record_name()` (L29), `claim_intent()` (L33), `validate_claim_command()` (L42), `claim_receipt()` (L95), `require_claim_receipt()` (L128), `verified_readback_resource_releases()` (L159)，…（另 1 项）
 - **`src/ergora/graph/decision_receipts.py`**（376 行）
   - 公开符号：`validate_acceptance_contracts()` (L40), `fixed_check_publisher_actor()` (L118), `fixed_check_acceptance_decision()` (L122), `require_assignment_successor()` (L155), `acceptance_record_name()` (L171), `acceptance_intent()` (L175)，…（另 3 项）
-- **`src/ergora/graph/durable_temporal.py`**（46 行）
-  - 公开符号：`wait_for_next_round()` (L10)
 - **`src/ergora/graph/frozen_plan.py`**（415 行）
   - 公开符号：`validate_plan()` (L60), `validate_tasks()` (L112), `validate_assignment()` (L215), `rollover_intent()` (L247), `validate_rollover_command()` (L252), `require_rollover_receipt()` (L269)，…（另 9 项）
 - **`src/ergora/graph/history.py`**（100 行）
@@ -377,21 +371,17 @@
 - **`src/ergora/improvement/skill_adoption.py`**（14 行）
   - 公开符号：`adopt()` (L8)
 
-## `interfaces`（21 个文件，9,790 行）
+## `interfaces`（19 个文件，7,746 行）
 
 - **`src/ergora/interfaces/__init__.py`**（0 行）
-- **`src/ergora/interfaces/animation_importer.py`**（869 行）
-  - 公开符号：`class PackBuildOptions` (L272), `class GifImportOptions` (L285), `class PetInstallOptions` (L301), `curated_pet_catalog()` (L320), `sanitize_animation_id()` (L325), `parse_codex_pet_slug()` (L340)，…（另 9 项）
-- **`src/ergora/interfaces/animations.py`**（887 行）
-  - 公开符号：`is_windows_reserved_name()` (L61), `has_unsafe_control_chars()` (L67), `has_unsafe_ansi_escapes()` (L72), `strip_ansi()` (L77), `validate_animation_pack()` (L663), `local_packs_dir()` (L674)，…（另 9 项）
 - **`src/ergora/interfaces/autopilot_cli.py`**（1343 行）
   - 公开符号：`class AdmissionFormatLimits` (L28), `format_advisory_blocker_lines()` (L260), `format_admission_lines()` (L285), `group_review_findings()` (L387), `format_run_human()` (L582), `format_stream_event_line()` (L624)，…（另 2 项）
 - **`src/ergora/interfaces/autopilot_http.py`**（288 行）
   - 公开符号：`class AutopilotPayload` (L17), `class SaveProfilePayload` (L21), `class StartRunPayload` (L29), `class AdvanceRunPayload` (L49), `class DecideRunPayload` (L53), `class CheckpointPayload` (L66)，…（另 3 项）
 - **`src/ergora/interfaces/brand.py`**（84 行）
   - 公开符号：`favicon_svg()` (L53), `animated_brand_svg()` (L58), `brand_payload()` (L63)
-- **`src/ergora/interfaces/cli.py`**（1818 行）
-  - 公开符号：`parser()` (L845), `main()` (L1808)
+- **`src/ergora/interfaces/cli.py`**（1817 行）
+  - 公开符号：`parser()` (L845), `main()` (L1807)
 - **`src/ergora/interfaces/cluster_cli.py`**（158 行）
   - 公开符号：`register_cluster_parser()` (L23), `register_remote_github_parser()` (L62), `handle_cluster()` (L95), `handle_remote_github()` (L136)
 - **`src/ergora/interfaces/command_completion.py`**（535 行）
@@ -412,12 +402,12 @@
   - 公开符号：`class RoleBindingsPreviewPayload` (L16), `class RoleBindingsApplyPayload` (L24), `enriched_model_catalog()` (L30), `build_routing_router()` (L37)
 - **`src/ergora/interfaces/sessions_http.py`**（129 行）
   - 公开符号：`class CompositionInputPayload` (L16), `class CompositionRunPayload` (L33), `class AgentPayload` (L38), `class AgentContinuePayload` (L50), `class AgentStopPayload` (L58), `class KernelPayload` (L63)，…（另 1 项）
-- **`src/ergora/interfaces/tui.py`**（1705 行）
-  - 公开符号：`class TuiLaunchConfig` (L105), `class ParsedInput` (L121), `class LocalGoalContract` (L133), `class LocalGoalState` (L181), `class CommandResult` (L207), `parse_input_line()` (L528)，…（另 2 项）
-- **`src/ergora/interfaces/ui_cli.py`**（482 行）
-  - 公开符号：`register_doctor_parser()` (L154), `register_ui_parsers()` (L160), `handle_tui()` (L189), `launch_default_tui()` (L212), `handle_doctor()` (L218), `handle_status()` (L248)，…（另 4 项）
-- **`src/ergora/interfaces/ui_http.py`**（66 行）
-  - 公开符号：`build_ui_router()` (L21)
+- **`src/ergora/interfaces/tui.py`**（1653 行）
+  - 公开符号：`class TuiLaunchConfig` (L96), `class ParsedInput` (L111), `class LocalGoalContract` (L123), `class LocalGoalState` (L171), `class CommandResult` (L197), `parse_input_line()` (L518)，…（另 2 项）
+- **`src/ergora/interfaces/ui_cli.py`**（289 行）
+  - 公开符号：`register_doctor_parser()` (L85), `register_ui_parsers()` (L91), `handle_tui()` (L119), `launch_default_tui()` (L141), `handle_doctor()` (L147), `handle_status()` (L174)，…（另 3 项）
+- **`src/ergora/interfaces/ui_http.py`**（24 行）
+  - 公开符号：`build_ui_router()` (L12)
 - **`src/ergora/interfaces/web.py`**（380 行）
   - 公开符号：`class ProjectPayload` (L45), `class BindingPayload` (L50), `class CorrectionSuggestionsPayload` (L54), `class DoctorPayload` (L59), `class ServicesPayload` (L63), `class RegistrationPayload` (L71)，…（另 12 项）
 

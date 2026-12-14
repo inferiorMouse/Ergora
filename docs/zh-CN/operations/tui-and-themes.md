@@ -2,11 +2,11 @@
 
 [English](../../operations/tui-and-themes.md) · 简体中文 · [文档目录](../../README.zh-CN.md)
 
-Ergora 提供全屏终端界面（`ergora ui terminal`）、可自定义快捷键（`ergora ui keymap`）、单色极简主题与角色动画（`ergora ui theme` 与 `ergora ui pet`）以及 Obsidian 暗色 Web 控制台（`ergora ui web`）。所有界面资源均在本地离线运行。
+Ergora 提供全屏终端界面（`ergora ui terminal`）、可自定义快捷键（`ergora ui keymap`）、单色极简主题（`ergora ui theme`）以及 Obsidian 暗色 Web 控制台（`ergora ui web`）。所有界面资源均在本地离线运行。
 
 ## 1. 安装可选 TUI 扩展
 
-核心 CLI 仅依赖 `PyYAML` 与 `jsonschema`。如需行编辑补全、快捷键交互以及本地 GIF 动画转换，请安装可选扩展 `tui`：
+核心 CLI 仅依赖 `PyYAML` 与 `jsonschema`。如需行编辑补全和快捷键交互，请安装可选扩展 `tui`：
 
 ```bash
 pip install '.[tui]'
@@ -50,7 +50,6 @@ ergora ui terminal -r SESSION_ID
 | `--mode {plan,guided,goal_lock}` | 设置初始执行模式 |
 | `--model MODEL` | 指定当前会话偏好的模型标签 |
 | `--goal GOAL` | 启动时起草本地目标锁定契约（加 `--yes` 立即批准） |
-| `--animation-mode {default,fun,minimal,off}` | 选择启动动画触发模式 |
 | `--banner` | 在非交互 CI 输出中打印无 ANSI 转义的单次横幅 |
 | `--allow-shell` | 允许在无 shell 展开前提下直接执行 `!command` 本地命令 |
 
@@ -78,7 +77,7 @@ TUI 输入框支持 5 种快捷前缀：
 | `/goal`、`/approve`、`/stop` | 起草、确认、暂停、恢复或停止持久化至 Autopilot 监管者会话的目标锁定契约 |
 | `/dag`、`/agents`、`/review`、`/evidence`、`/diff` | 查看任务图、Agent 运行、审查队列、证据与工作区差异 |
 | `/context`、`/compact`、`/rewind`、`/clear` | 查看固定上下文、压缩历史、回溯检查点或清空对话记录 |
-| `/theme`、`/pet`、`/keymap`、`/console`、`/help`、`/exit` | 管理主题、本地宠物包、快捷键、Web 控制台地址、帮助与退出 |
+| `/theme`、`/keymap`、`/console`、`/help`、`/exit` | 管理主题、快捷键、Web 控制台地址、帮助与退出 |
 
 ### 持久化目标锁定边界
 
@@ -118,48 +117,16 @@ TUI 与 Web 控制台核心默认快捷键：
 
 当 `$ERGORA_HOME/keybindings.json` 内容损坏时，Ergora 会显式报错而不会静默忽略。运行 `ergora ui keymap --reset` 即可恢复干净的默认配置。
 
-## 4. Obsidian 暗色主题与角色动画
+## 4. Obsidian 暗色主题
 
 Ergora 默认采用克制的 **Obsidian 暗色** 单色板（`#0D0F12` 画布、`#13161B` 表面、`#F8FAFC` 纯白高亮），搭配黑白单色 **Convergent Prism** 几何标识。
 
-查看主题色板与内置动画：
+查看主题色板：
 
 ```bash
 ergora ui theme show
-ergora ui theme animations
-ergora ui theme banner --scene startup --mode default
+ergora ui theme banner
 ```
-
-内置 26 套动画覆盖 6 个场景，并遵循双层加权策略：
-
-- **90% 默认几何层**：全场景共 15 套极简黑白单色几何棱镜动画（其中 `startup` 场景 6 套，启动总时长控制在 `<= 450 ms`）。
-- **10% 趣味彩蛋层**：全场景共 11 套原创纯文本动画（其中 `startup` 场景 4 套；可通过 `--animation-mode minimal` 仅保留几何层、`--animation-mode fun` 提高彩蛋概率，或 `--animation-mode off` 完全关闭）。
-
-### 仅限本地的自定义 GIF 与宠物导入器
-
-你可以将本地 GIF 动画或 `awesome-codex-pet` 目录（含 `pet.json` 与 spritesheet）导入 `$ERGORA_HOME/animations/`，无需向 Ergora 仓库提交任何二进制媒体文件。
-
-浏览 23 只精选宠物目录（`awesome-codex-pet` 标识）：
-
-```bash
-ergora ui pet catalog
-```
-
-通过精选目录标识或本地 `pet.json` 目录安装宠物包，或将本地 GIF 转为动画包：
-
-```bash
-ergora ui pet install codex-orb--legeling
-ergora ui pet install /path/to/pet-dir --from-dir --slug my-pet
-ergora ui theme import-gif /path/to/loop.gif --id custom-loop --scene idle
-ergora ui pet list
-ergora ui pet preview --id pet-codex-orb--legeling-startup
-```
-
-自定义动画的安全与开源协议边界：
-
-1. **Apache-2.0 合规隔离**：导入的动画包严格保留在你的本地 `$ERGORA_HOME` 中，切勿将第三方 `CC BY-NC` 素材或位图媒体提交到 Ergora 仓库。
-2. **下载与图像防护**：远程目录安装仅允许直连 `raw.githubusercontent.com` 的 HTTPS 请求、禁止重定向并强制校验公网 DNS IP。图像解码将单帧限制在 `4,000,000` 像素与单边 `4096 px` 以内。
-3. **终端转义安全**：自定义动画会拦截不安全的 OSC、C0 与 C1 控制序列，仅放行安全的 SGR 颜色码。
 
 ## 5. Obsidian Web 控制台交互
 
@@ -175,6 +142,6 @@ Web 控制台快捷交互：
 
 - 按 `Ctrl+K` / `Cmd+K` 打开命令面板。
 - 按 `Alt+G` 打开 Goal Mode 抽屉，按 `Alt+T` 切换 Obsidian 暗色与亮色主题，按 `Alt+R` 刷新工作空间状态。
-- 通过右上角状态按钮查看只读 Goal Mode 状态，通过左下角侧边栏字符挂件切换或暂停单色微动画。
+- 通过右上角状态按钮查看只读 Goal Mode 状态。
 
 回环地址鉴权与服务生命周期规则请参阅 [使用本地控制台](console.md) 与 [诊断与管理服务](services.md)。

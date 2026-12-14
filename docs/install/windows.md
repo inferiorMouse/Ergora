@@ -2,7 +2,7 @@
 
 English · [简体中文](../zh-CN/install/windows.md) · [Documentation](../README.md)
 
-Ergora `0.2.0` provides a native Windows CLI and local graphical console using the same project, role, template and evaluation code as Linux. An updated Windows 11 x64 system, Python 3.11+ and Git for Windows are recommended. Windows 10 can also follow these installation steps; compatibility depends on the selected Agent and device policies. GitHub Actions CI (`portability.yml`) runs application and PowerShell 5.1 installer checks on a Windows runner alongside `quality-gates.yml` and independent `graph-temporal.yml` on Linux; it does not establish model or GPU quality for every configuration.
+Ergora `0.2.0` provides a native Windows CLI and local graphical console using the same project, role, template and evaluation code as Linux. An updated Windows 11 x64 system, Python 3.11+ and Git for Windows are recommended. Windows 10 can also follow these installation steps; compatibility depends on the selected Agent and device policies. GitHub Actions CI (`portability.yml`) runs application and PowerShell 5.1 installer checks on a Windows runner alongside `quality-gates.yml` on Linux; it does not establish model or GPU quality for every configuration.
 
 ## Choose an execution environment
 

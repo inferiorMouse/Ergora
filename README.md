@@ -1,6 +1,6 @@
 # Ergora
 
-[![Portability CI](https://github.com/inferiorMouse/Ergora/actions/workflows/portability.yml/badge.svg)](https://github.com/inferiorMouse/Ergora/actions/workflows/portability.yml) [![Quality Gates](https://github.com/inferiorMouse/Ergora/actions/workflows/quality-gates.yml/badge.svg)](https://github.com/inferiorMouse/Ergora/actions/workflows/quality-gates.yml) [![Graph Temporal CI](https://github.com/inferiorMouse/Ergora/actions/workflows/graph-temporal.yml/badge.svg)](https://github.com/inferiorMouse/Ergora/actions/workflows/graph-temporal.yml) [![Version 0.2.0](https://img.shields.io/badge/version-0.2.0-blue.svg)](pyproject.toml) [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml) [![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-green.svg)](LICENSE)
+[![Portability CI](https://github.com/inferiorMouse/Ergora/actions/workflows/portability.yml/badge.svg)](https://github.com/inferiorMouse/Ergora/actions/workflows/portability.yml) [![Quality Gates](https://github.com/inferiorMouse/Ergora/actions/workflows/quality-gates.yml/badge.svg)](https://github.com/inferiorMouse/Ergora/actions/workflows/quality-gates.yml) [![Version 0.2.0](https://img.shields.io/badge/version-0.2.0-blue.svg)](pyproject.toml) [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml) [![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-green.svg)](LICENSE)
 
 English · [简体中文](README.zh-CN.md)
 
@@ -59,7 +59,7 @@ Use Ergora `0.2.0` for small trials on one machine with trusted projects. Linux 
 
 In [bounded rounds](docs/training/controllers.md), the operator grants each benchmark tool and fixes the round limit and deadline. Evaluate performance against paired observations from the original Jobs and check workload quality before adopting a change.
 
-Backend availability, supported modes, authentication, actual execution and business quality are separate facts. Unsupported operations fail visibly. Source checks, wheel installation, real services, model behavior, GPU results and a candidate's [GitHub Actions](https://github.com/inferiorMouse/Ergora/actions) (`portability.yml`, `quality-gates.yml`, and independent `graph-temporal.yml`) retain their own evidence.
+Backend availability, supported modes, authentication, actual execution and business quality are separate facts. Unsupported operations fail visibly. Source checks, wheel installation, real services, model behavior, GPU results and a candidate's [GitHub Actions](https://github.com/inferiorMouse/Ergora/actions) (`portability.yml`, `quality-gates.yml`) retain their own evidence.
 
 ## Understand and extend
 

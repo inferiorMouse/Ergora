@@ -2,11 +2,11 @@
 
 English · [简体中文](../zh-CN/operations/tui-and-themes.md) · [Documentation](../README.md)
 
-Ergora provides a full-screen terminal console (`ergora ui terminal`), customizable keyboard shortcuts (`ergora ui keymap`), monochrome themes and character animations (`ergora ui theme` and `ergora ui pet`), and an Obsidian Dark web console (`ergora ui web`). All UI assets stay local and offline.
+Ergora provides a full-screen terminal console (`ergora ui terminal`), customizable keyboard shortcuts (`ergora ui keymap`), monochrome themes (`ergora ui theme`), and an Obsidian Dark web console (`ergora ui web`). All UI assets stay local and offline.
 
 ## 1. Install Optional TUI Extras
 
-The core CLI runs with only `PyYAML` and `jsonschema`. For rich line editing, keyboard completion, and local GIF animation conversion, install the optional `tui` extra:
+The core CLI runs with only `PyYAML` and `jsonschema`. For rich line editing and keyboard completion, install the optional `tui` extra:
 
 ```bash
 pip install '.[tui]'
@@ -50,7 +50,6 @@ Common startup flags:
 | `--mode {plan,guided,goal_lock}` | Set the initial execution mode |
 | `--model MODEL` | Set the preferred model label for this session |
 | `--goal GOAL` | Draft a local Goal Lock contract on startup (`--yes` approves immediately) |
-| `--animation-mode {default,fun,minimal,off}` | Select startup animation frequency |
 | `--banner` | Print one ANSI-free banner for non-interactive CI output |
 | `--allow-shell` | Allow `!command` local execution without shell expansion |
 
@@ -78,7 +77,7 @@ Type a unique slash-command prefix, such as `/stat` for `/status`. Press Enter t
 | `/goal`, `/approve`, `/stop` | Draft, confirm, pause, resume, or stop a Goal Lock persisted to the Autopilot Supervisor session |
 | `/dag`, `/agents`, `/review`, `/evidence`, `/diff` | Inspect tasks, agent runs, review queue, evidence, and working-tree diff |
 | `/context`, `/compact`, `/rewind`, `/clear` | Inspect pinned context, compact history, rewind checkpoints, or clear transcript |
-| `/theme`, `/pet`, `/keymap`, `/console`, `/help`, `/exit` | Manage themes, local pet packs, shortcuts, web console URL, help, and exit |
+| `/theme`, `/keymap`, `/console`, `/help`, `/exit` | Manage themes, shortcuts, web console URL, help, and exit |
 
 ### Persisted Goal Lock Boundary
 
@@ -118,48 +117,16 @@ Key default shortcuts across TUI and Web Console:
 
 If `$ERGORA_HOME/keybindings.json` becomes corrupt, Ergora reports an explicit parse error instead of silently hiding it. Run `ergora ui keymap --reset` to restore clean defaults.
 
-## 4. Obsidian Dark Theme and Character Animations
+## 4. Obsidian Dark Theme
 
 Ergora uses a restrained **Obsidian Dark** monochrome palette (`#0D0F12` canvas, `#13161B` surface, `#F8FAFC` pure white highlights) paired with the monochrome **Convergent Prism** mark.
 
-Inspect theme tokens and built-in animations:
+Inspect theme tokens:
 
 ```bash
 ergora ui theme show
-ergora ui theme animations
-ergora ui theme banner --scene startup --mode default
+ergora ui theme banner
 ```
-
-The 26 built-in animations span six scenes and follow a dual-tier selection policy:
-
-- **90% default geometry tier**: 15 subtle monochrome geometric prism animations across all scenes (6 for `startup`, `<= 450 ms` startup budget).
-- **10% fun easter-egg tier**: 11 original pure-text animations across all scenes (4 for `startup`). Set `--animation-mode minimal` for geometry only, `--animation-mode fun` for higher easter-egg frequency, or `--animation-mode off` to disable.
-
-### Local-Only Custom GIF and Pet Importer
-
-You can import local GIF animations or `awesome-codex-pet` directories (`pet.json` plus spritesheet) into `$ERGORA_HOME/animations/` without adding binary media to the Ergora repository.
-
-Browse the curated 23-pet catalog (`awesome-codex-pet` slugs):
-
-```bash
-ergora ui pet catalog
-```
-
-Install one pet locally from a curated slug or local `pet.json` directory, or import a local GIF:
-
-```bash
-ergora ui pet install codex-orb--legeling
-ergora ui pet install /path/to/pet-dir --from-dir --slug my-pet
-ergora ui theme import-gif /path/to/loop.gif --id custom-loop --scene idle
-ergora ui pet list
-ergora ui pet preview --id pet-codex-orb--legeling-startup
-```
-
-Security and license boundaries for custom animations:
-
-1. **Apache-2.0 hygiene**: Imported packs stay strictly inside your local `$ERGORA_HOME`. Never commit third-party `CC BY-NC` artwork or raster media into the Ergora repository.
-2. **Download and image guards**: Remote slug installs allow only `raw.githubusercontent.com` over HTTPS without redirects and enforce public DNS IP checks. Image loading caps each frame at `4,000,000` pixels and `4096 px` per edge.
-3. **Terminal safety**: Custom animations strip unsafe OSC, C0, and C1 control sequences and allow only safe SGR color codes.
 
 ## 5. Obsidian Web Console Controls
 
@@ -175,6 +142,6 @@ Web console controls:
 
 - Press `Ctrl+K` / `Cmd+K` to open the command palette.
 - Press `Alt+G` to open the Goal Mode drawer, `Alt+T` to toggle Obsidian Dark and Light theme, and `Alt+R` to refresh workspace state.
-- Use the top-right status button to inspect read-only Goal Mode status, and use the bottom-left sidebar character widget to cycle or pause monochrome animations.
+- Use the top-right status button to inspect read-only Goal Mode status.
 
 Read [Use the local console](console.md) and [Diagnose and manage services](services.md) for loopback authentication and service lifecycle rules.

@@ -6,7 +6,7 @@ Use `ergora workflow run` for a single frozen graph or `ergora workflow autopilo
 
 The Task Contract binds decisions to the original evidence, required work units, successors and resource releases. The graph launch fence checks STOP, revocation, expiry and pause. A signed GitHub Actions notice can prompt readback of the selected job. Terminal acceptance still requires its original evidence.
 
-Temporal workflow authors can pass `wait_for_next_round` from `ergora.graph.durable_temporal` to `LoopNode.wait`. The workflow owns the absolute deadline, STOP predicate, first execution ID and round checkpoint. It drains handlers before continuing as new. The SDK is optional.
+Local rounds resume from committed checkpoints without a scheduling service. Online verification of original receipts requires the optional SDK and access to the original service.
 
 Use `ergora run graph receipts PROJECT ID --online` to authenticate the original run and read its history. `ergora run graph recheck-notice PROJECT ID PAYLOAD --signature SIGNATURE` checks the signed source and rereads the selected job within its original grant.
 

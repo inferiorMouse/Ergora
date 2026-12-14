@@ -1,5 +1,5 @@
 // Ergora Obsidian Studio shell: Activity Rail, Cmd/Ctrl+K Palette, Slide-over Drawer,
-// Character Micro-Animation Widget, and graph goal display.
+// and graph goal display.
 // All dynamic text enters the DOM exclusively through Text nodes (never innerHTML).
 import { api } from "./api.js";
 import { $, node, button, pre, badge, row, field, notify } from "./ui.js";
@@ -24,32 +24,6 @@ const TAB_LABELS = {
   definitions: ["⋈", "Agent 与组合库", "definitions"],
 };
 
-const FALLBACK_ANIMATIONS = [
-  {
-    id: "convergent-prism-idle",
-    title: "Convergent Prism",
-    category: "geometry",
-    fps: 4,
-    frames_plain: [
-      "───╮\n──◈\n───╯",
-      "───╮\n──◇\n───╯",
-      "───╮\n──◈\n───╯",
-    ],
-    reduced_motion_frame: "───╮\n──◈\n───╯",
-  },
-  {
-    id: "lattice-pulse-idle",
-    title: "Hex Lattice",
-    category: "geometry",
-    fps: 4,
-    frames_plain: [
-      "  ◇  \n◇ ◈ ◇\n  ◇  ",
-      "  ◈  \n◇ ◇ ◇\n  ◈  ",
-    ],
-    reduced_motion_frame: "  ◇  \n◇ ◈ ◇\n  ◇  ",
-  },
-];
-
 const FALLBACK_KEYBINDINGS = [
   { action: "command_palette", keys: "Ctrl+K / Cmd+K", description: "打开命令与快捷跳转面板" },
   { action: "close_overlay", keys: "Esc", description: "关闭抽屉或命令面板" },
@@ -58,24 +32,12 @@ const FALLBACK_KEYBINDINGS = [
   { action: "goal_drawer", keys: "Alt+G", description: "打开监管者 Goal Mode 面板" },
 ];
 
-// Matches 7-bit & 8-bit ANSI escape sequences (OSC, DCS/SOS/PM/APC, CSI, 2-byte ESC).
-// Capture group 1 isolates complete 7-bit CSI bodies so only valid SGR color codes apply.
-const ESC_SEQ_RE =
-  /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\|$)|[PX^_][^\x1b]*(?:\x1b\\|$)|\[([0-9:;<=>?]*[ -/]*[@-~])|\[[0-9:;<=>?]*[ -/]*$|[@-Z\\-_])|\x9b[0-9:;<=>?]*[ -/]*[@-~]|\x9d[^\x07\x9c\x1b]*(?:\x07|\x9c|\x1b\\|$)|[\x90\x98\x9e\x9f][^\x9c\x1b]*(?:\x9c|\x1b\\|$)/g;
-const SGR_PARAMS_RE = /^([0-9;]*)m$/;
-const CONTROL_CHAR_RE = /[\x00-\x09\x0b-\x1f\x7f-\x9f]/g;
-const RGB_BYTE_RE = /^\d{1,3}$/;
 const SAFE_SVG_ASSET_RE = /^\/assets\/[A-Za-z0-9._-]+\.svg$/;
 
 let callbacks = { refresh: null, render: null, helpDialog: null, projectDialog: null };
 let paletteItems = [];
 let paletteIndex = 0;
 let cachedKeybindings = null;
-let charCatalog = [...FALLBACK_ANIMATIONS];
-let charIndex = 0;
-let charFrame = 0;
-let charTimer = null;
-let charPaused = false;
 let activeDrawer = null;
 let lastDrawerTrigger = null;
 let goalSnapshot = null;
@@ -160,133 +122,6 @@ export function closeDrawer() {
   lastDrawerTrigger = null;
 }
 
-function parseRgbByte(part) {
-  if (typeof part !== "string" || !RGB_BYTE_RE.test(part)) return null;
-  const value = Number.parseInt(part, 10);
-  return value >= 0 && value <= 255 ? value : null;
-}
-
-function applySgrCodes(paramStr, state) {
-  if (!paramStr) {
-    state.fg = null;
-    state.bg = null;
-    return;
-  }
-  const parts = paramStr.split(";");
-  let i = 0;
-  while (i < parts.length) {
-    const code = parts[i];
-    if (code === "" || code === "0") {
-      state.fg = null;
-      state.bg = null;
-      i += 1;
-    } else if (code === "39") {
-      state.fg = null;
-      i += 1;
-    } else if (code === "49") {
-      state.bg = null;
-      i += 1;
-    } else if ((code === "38" || code === "48") && parts[i + 1] === "2") {
-      if (i + 4 < parts.length) {
-        const r = parseRgbByte(parts[i + 2]);
-        const g = parseRgbByte(parts[i + 3]);
-        const b = parseRgbByte(parts[i + 4]);
-        if (r !== null && g !== null && b !== null) {
-          const color = `rgb(${r},${g},${b})`;
-          if (code === "38") state.fg = color;
-          else state.bg = color;
-        }
-      }
-      i += 5;
-    } else if ((code === "38" || code === "48") && parts[i + 1] === "5") {
-      i += 3;
-    } else {
-      i += 1;
-    }
-  }
-}
-
-function appendSanitizedChunk(stage, rawChunk, state) {
-  const clean = rawChunk.replace(CONTROL_CHAR_RE, "");
-  if (!clean) return;
-  const styles = [];
-  if (state.fg) styles.push(`color:${state.fg}`);
-  if (state.bg) styles.push(`background-color:${state.bg}`);
-  stage.append(
-    styles.length ? node("span", { style: styles.join(";") }, clean) : document.createTextNode(clean),
-  );
-}
-
-function renderSafeAnsiFrame(stage, frameText) {
-  stage.replaceChildren();
-  const text = String(frameText ?? "");
-  const state = { fg: null, bg: null };
-  let last = 0;
-  ESC_SEQ_RE.lastIndex = 0;
-  let match;
-  while ((match = ESC_SEQ_RE.exec(text)) !== null) {
-    if (match.index > last) {
-      appendSanitizedChunk(stage, text.slice(last, match.index), state);
-    }
-    if (match[1] !== undefined) {
-      const sgr = SGR_PARAMS_RE.exec(match[1]);
-      if (sgr) applySgrCodes(sgr[1], state);
-    }
-    last = ESC_SEQ_RE.lastIndex;
-  }
-  if (last < text.length) {
-    appendSanitizedChunk(stage, text.slice(last), state);
-  }
-}
-
-function renderCharFrame() {
-  const stage = $("#char-widget-stage");
-  const titleEl = $("#char-widget-title");
-  if (!stage || !charCatalog.length) return;
-  const pack = charCatalog[charIndex % charCatalog.length];
-  if (titleEl) titleEl.textContent = pack.title || pack.id || "Ergora";
-  const fallbackFrame =
-    pack.reduced_motion_frame ||
-    (Array.isArray(pack.frames_plain) && pack.frames_plain.length ? pack.frames_plain[0] : "") ||
-    "◈";
-  if (prefersReducedMotion() || charPaused) {
-    renderSafeAnsiFrame(stage, fallbackFrame);
-    return;
-  }
-  const useAnsi =
-    currentTheme() === "obsidian" && Array.isArray(pack.frames_ansi) && pack.frames_ansi.length > 0;
-  const candidate = useAnsi ? pack.frames_ansi : pack.frames_plain;
-  const frames = Array.isArray(candidate) && candidate.length > 0 ? candidate : [fallbackFrame];
-  renderSafeAnsiFrame(stage, frames[charFrame % frames.length]);
-}
-
-function restartCharTimer() {
-  clearInterval(charTimer);
-  charTimer = null;
-  renderCharFrame();
-  if (prefersReducedMotion() || charPaused || !charCatalog.length) return;
-  const pack = charCatalog[charIndex % charCatalog.length];
-  const fps = Math.max(1, Math.min(12, Number(pack.fps) || 4));
-  charTimer = setInterval(() => {
-    charFrame += 1;
-    renderCharFrame();
-  }, Math.round(1000 / fps));
-}
-
-function cycleCharAnimation() {
-  if (!charCatalog.length) return;
-  charIndex = (charIndex + 1) % charCatalog.length;
-  charFrame = 0;
-  restartCharTimer();
-}
-
-function toggleCharPause() {
-  charPaused = !charPaused;
-  const btn = $("#char-toggle-btn");
-  if (btn) btn.textContent = charPaused ? "▶" : "⏸";
-  restartCharTimer();
-}
-
 async function hydrateOptionalUiAssets() {
   const brandImg = $("#brand-icon-img");
   if (brandImg && !prefersReducedMotion()) {
@@ -307,24 +142,6 @@ async function hydrateOptionalUiAssets() {
     } catch {
       // /api/ui/brand is optional; keep static /assets/favicon.svg.
     }
-  }
-  try {
-    const selected = await api("/api/ui/animations/select?scene=idle&mode=default");
-    const catalog = await api("/api/ui/animations?scene=idle");
-    const list = Array.isArray(catalog?.animations) ? catalog.animations : [];
-    const merged = [];
-    if (selected?.animation) merged.push(selected.animation);
-    for (const item of list) {
-      if (item && !merged.some((existing) => existing.id === item.id)) merged.push(item);
-    }
-    if (merged.length) {
-      charCatalog = merged;
-      charIndex = 0;
-      charFrame = 0;
-      restartCharTimer();
-    }
-  } catch {
-    // /api/ui/animations routes are optional; keep pure-Unicode fallback.
   }
   try {
     const kb = await api("/api/ui/keybindings");
@@ -478,13 +295,6 @@ function buildPaletteEntries() {
       meta: "Alt+T",
       keywords: "theme dark light obsidian 暗色 亮色 主题",
       run: () => applyTheme(currentTheme() === "obsidian" ? "light" : "obsidian", { notifyRender: true }),
-    },
-    {
-      icon: "✦",
-      title: "切换左下角字符微动画",
-      meta: "animation",
-      keywords: "animation 动画 字符 pet",
-      run: cycleCharAnimation,
     },
     {
       icon: "✦",
@@ -746,8 +556,6 @@ export function initStudio(hooks) {
   );
   $("#drawer-close")?.addEventListener("click", closeDrawer);
   $("#drawer-backdrop")?.addEventListener("click", closeDrawer);
-  $("#char-cycle-btn")?.addEventListener("click", cycleCharAnimation);
-  $("#char-toggle-btn")?.addEventListener("click", toggleCharPause);
 
   // Command palette input & keyboard handling (IME-safe).
   const paletteDialog = $("#command-palette");
@@ -816,7 +624,6 @@ export function initStudio(hooks) {
     }
   });
 
-  restartCharTimer();
   syncStudioNavigation();
   updateGoalHudPill();
   hydrateOptionalUiAssets();

@@ -17,7 +17,6 @@ from ergora.autopilot import engine, experiment_cards
 from ergora.configuration import projects
 from ergora.definitions import workflows
 from ergora.graph import kernel
-from ergora.graph.durable_temporal import wait_for_next_round
 from ergora.graph.loop import LoopNode
 
 
@@ -161,7 +160,11 @@ def test_committed_terminal_decision_skips_durable_wait(stopped, verified, point
                            verified_stop_reason=verified)
     assert decision == expected
     checkpoint = {"round": number, "loop_stop_reason": decision}
-    assert asyncio.run(loop.wait(checkpoint, stopped=lambda: False, hook=wait_for_next_round,
+
+    async def unexpected_wait(*args, **kwargs):
+        pytest.fail("Terminal checkpoint entered a wait")
+
+    assert asyncio.run(loop.wait(checkpoint, stopped=lambda: False, hook=unexpected_wait,
                                  wake_at=1, continue_as_new=True)) == expected
 
 
@@ -234,33 +237,6 @@ print(json.dumps(job))
         assert run["status"] == "failed" and "UID changed" in run["error"]
         assert not list((state.root / "graph-jobs").glob("*/output.json"))
     assert windows
-
-
-@pytest.mark.skipif(not os.environ.get("ERGORA_TEST_TEMPORAL_BIN"), reason="Requires a local Temporal CLI")
-def test_durable_round_survives_worker_replacement():
-    import uuid
-
-    pytest.importorskip("temporalio")
-    from fixtures.temporal_loop import Wait
-    WorkflowEnvironment = pytest.importorskip("temporalio.testing").WorkflowEnvironment
-    worker_api = pytest.importorskip("temporalio.worker")
-
-    async def verify():
-        async with await WorkflowEnvironment.start_local(dev_server_existing_path=os.environ["ERGORA_TEST_TEMPORAL_BIN"]) as env:
-            queue = uuid.uuid4().hex
-
-            def worker():
-                return worker_api.Worker(env.client, task_queue=queue, workflows=[Wait], workflow_runner=worker_api.UnsandboxedWorkflowRunner())
-
-            async with worker():
-                handle = await env.client.start_workflow(Wait.run, {}, id=queue, task_queue=queue)
-                assert await handle.query(Wait.armed)
-            async with worker():
-                result = await asyncio.wait_for(handle.result(), timeout=35)
-            assert result["decision"] == "continue" and result["round"] == 2
-            assert result["evidence"] == ["trial"] and result["first_run_id"] == handle.first_execution_run_id
-
-    asyncio.run(verify())
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Owner receipts use the original Linux clock domain")

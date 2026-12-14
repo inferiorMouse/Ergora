@@ -19,4 +19,4 @@ Use a fresh qualification directory and keep generated artifacts outside the tra
 
 ## Site and platform checks
 
-`mkdocs build --strict` builds both locales with the docs extra installed. Portability CI exercises the shared wheel on Linux and Windows. The graph Temporal workflow exercises worker replacement using the pinned CLI in `scripts/ci/temporal-cli.json`. A local Linux run records only the platforms and services it actually exercised.
+`mkdocs build --strict` builds both locales with the docs extra installed. Portability CI exercises the shared wheel on Linux and Windows. A local Linux run records only the platforms and services it actually exercised.

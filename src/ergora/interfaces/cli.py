@@ -1664,7 +1664,6 @@ _COMMAND_HANDLERS = {
     "research": _handle_research,
     "terminal": ui_cli.handle_tui,
     "theme": ui_cli.handle_theme,
-    "pet": ui_cli.handle_pet,
     "doctor": ui_cli.handle_doctor,
     "status": ui_cli.handle_status,
     "resume": ui_cli.handle_resume,

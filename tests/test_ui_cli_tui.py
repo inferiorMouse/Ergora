@@ -1,19 +1,13 @@
-"""Tests for Ergora brand assets, dual-tier character animations, GIF/pet importer, TUI, and UI API."""
+"""Interface checks for brand assets, TUI sessions and console metadata."""
 
 from __future__ import annotations
 
-import importlib.util
 import io
 import json
-import os
-import random
 import re
 import secrets
-import socket
-import ssl
 import subprocess
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from fixtures.agents_support import create_agent_project
@@ -21,9 +15,10 @@ from fixtures.agents_support import create_agent_project
 from ergora.agents import runs as agent_runs
 from ergora.autopilot import engine, handoff, profiles
 from ergora.evidence import agent_sources
-from ergora.interfaces import animation_importer, animations, brand, cli, keybindings, tui, ui_cli
+from ergora.interfaces import brand, cli, keybindings, tui, ui_cli
 from ergora.storage.state import State
 
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 
@@ -43,374 +38,6 @@ def test_convergent_prism_brand_assets_and_palette():
     assert payload["assets"]["favicon_url"] == "/assets/favicon.svg"
     assert payload["assets"]["animated_icon_url"] == "/assets/brand-animated.svg"
     assert not _ANSI_RE.search(payload["glyphs"]["compact_ascii"])
-
-
-def test_builtin_animations_schema_ci_safety_and_duration_budget():
-    items = animations.catalog()
-    geometry = [item for item in items if item["category"] == "geometry"]
-    easter_eggs = [item for item in items if item["category"] == "easter_egg"]
-    assert len(geometry) >= 10
-    assert len(easter_eggs) >= 8
-    ids = {item["id"] for item in items}
-    assert "convergent-prism" in ids
-    assert {"chibi-bowl-startup", "chibi-bowl-lock", "meme-67-seal", "terminal-crab", "pixel-frog"} <= ids
-
-    for pack in items:
-        validated = animations.validate_animation_pack(pack)
-        assert validated["frames_ansi"] and validated["frames_plain"]
-        assert len(validated["frames_ansi"]) == len(validated["frames_plain"])
-        assert not animations.has_unsafe_control_chars(validated["reduced_motion_frame"])
-        for frame in validated["frames_plain"]:
-            assert not animations.has_unsafe_control_chars(frame)
-        for frame in validated["frames_ansi"]:
-            assert not animations.has_unsafe_ansi_escapes(frame)
-        if validated["scene"] == "startup":
-            assert validated["duration_ms"] <= animations.MAX_STARTUP_DURATION_MS
-
-
-def test_animation_pack_validation_rejects_osc_injection_nonfinite_and_reserved_names():
-    base = dict(animations.catalog()[0])
-    # OSC clipboard escape injection rejected in both plain and ANSI frames
-    osc_plain = {**base, "frames_plain": ["\x1b]52;c;ZGF0YQ==\x07ok"] * len(base["frames_plain"])}
-    with pytest.raises(ValueError, match="control characters"):
-        animations.validate_animation_pack(osc_plain)
-
-    osc_ansi = {**base, "frames_ansi": ["\x1b]52;c;ZGF0YQ==\x07ok"] * len(base["frames_ansi"])}
-    with pytest.raises(ValueError, match="safe SGR"):
-        animations.validate_animation_pack(osc_ansi)
-
-    # Non-finite fps/weight, missing title/cols/rows, trailing newline, Windows reserved names
-    for mutated in (
-        {**base, "fps": float("inf")},
-        {**base, "weight": float("nan")},
-        {**base, "title": ""},
-        {**base, "cols": 0},
-        {**base, "rows": -1},
-        {**base, "id": "valid-id\n"},
-        {**base, "id": "con"},
-        {**base, "id": "nul.json"},
-    ):
-        with pytest.raises(ValueError):
-            animations.validate_animation_pack(mutated)
-
-
-def test_animation_selection_90_10_distribution_and_ci_guards(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.delenv("ERGORA_EASTER_EGG_RATE", raising=False)
-    rng = random.Random(42)
-    draws = [animations.select_animation("startup", mode="default", rng=rng) for _ in range(1000)]
-    egg_ratio = sum(1 for item in draws if item and item["category"] == "easter_egg") / len(draws)
-    assert 0.06 <= egg_ratio <= 0.14
-
-    minimal_draws = [
-        animations.select_animation("startup", mode="minimal", rng=random.Random(i))
-        for i in range(50)
-    ]
-    assert all(item and item["category"] == "geometry" for item in minimal_draws)
-    assert animations.select_animation("startup", mode="off") is None
-
-    monkeypatch.setenv("ERGORA_EASTER_EGG_RATE", "1.0")
-    forced_egg = animations.select_animation("startup", mode="default", rng=random.Random(1))
-    assert forced_egg is not None and forced_egg["category"] == "easter_egg"
-    monkeypatch.delenv("ERGORA_EASTER_EGG_RATE", raising=False)
-
-    assert animations.should_animate(is_tty=True, env={}) is True
-    assert animations.should_animate(is_tty=False, env={}) is False
-    assert animations.should_animate(is_tty=True, json_mode=True, env={}) is False
-    assert animations.should_animate(is_tty=True, env={"CI": "true"}) is False
-    assert animations.should_animate(is_tty=True, env={"ERGORA_NO_ANIMATION": "1"}) is False
-
-    ci_banner = animations.render_ci_banner("startup", seed=7)
-    assert ci_banner and not animations.has_unsafe_control_chars(ci_banner)
-
-
-def test_rgba_converter_local_pack_roundtrip_single_frame_and_slug_validation(tmp_path: Path):
-    grid_a = [
-        [(0, 0, 0, 0), (91, 156, 246, 255), (91, 156, 246, 255), (0, 0, 0, 0)],
-        [(63, 185, 120, 255), (230, 233, 239, 255), (230, 233, 239, 255), (158, 123, 255, 255)],
-        [(0, 0, 0, 0), (196, 204, 216, 255), (196, 204, 216, 255), (0, 0, 0, 0)],
-        [(0, 0, 0, 0), (91, 156, 246, 128), (158, 123, 255, 128), (0, 0, 0, 0)],
-    ]
-    grid_b = [list(reversed(row)) for row in grid_a]
-    pack = animation_importer.rgba_frames_to_pack(
-        [grid_a, grid_b],
-        animation_importer.PackBuildOptions(
-            anim_id="Custom Bowl Sprite!",
-            title="Custom Bowl Sprite",
-            scene="startup",
-            fps=2.0,
-            attribution={"author": "tester", "license": "CC BY-NC 4.0", "source": "local"},
-        ),
-    )
-    assert pack["id"] == "custom-bowl-sprite"
-    assert pack["duration_ms"] <= animations.MAX_STARTUP_DURATION_MS
-    assert any("▀" in f or "▄" in f for f in pack["frames_ansi"])
-    assert all(not animations.has_unsafe_control_chars(f) for f in pack["frames_plain"])
-
-    # Single-frame high-fps import clamps duration_ms >= 50 instead of failing validation
-    single = animation_importer.rgba_frames_to_pack(
-        [grid_a],
-        animation_importer.PackBuildOptions(anim_id="single-hi-fps", title="Single", scene="idle", fps=30.0),
-    )
-    assert single["duration_ms"] >= animations.MIN_DURATION_MS
-
-    # Windows reserved names get sanitized away from reserved device names
-    assert not animations.is_windows_reserved_name(animation_importer.sanitize_animation_id("CON"))
-
-    saved = animation_importer.write_animation_pack(tmp_path, pack)
-    assert saved.is_file()
-    loaded = animations.load_local_packs(tmp_path)
-    assert [item["id"] for item in loaded] == ["custom-bowl-sprite"]
-    assert any(item["id"] == "custom-bowl-sprite" for item in animations.catalog(tmp_path, scene="startup"))
-
-    slugs = {item["slug"] for item in animation_importer.curated_pet_catalog()}
-    assert {"riceball-maid--qishichuan", "deepseek-whalechan--qimi", "clawd--godxxy1229", "codex-orb--legeling"} <= slugs
-
-    assert animation_importer.parse_codex_pet_slug("awesome-codex-pet/riceball-maid--qishichuan") == "riceball-maid--qishichuan"
-    for bad in ("../escape", "a/b/c", "", "..", "bad slug!", "valid-slug\n", "con", "nul", "com1"):
-        with pytest.raises(ValueError):
-            animation_importer.parse_codex_pet_slug(bad)
-
-
-def test_importer_ssrf_redirects_timeout_bounds_and_symlink_guards(tmp_path: Path):
-    # SSRF / non-allowlisted host / non-HTTPS / query / credentials rejected before network
-    for bad_url in (
-        "https://evil.example/pets/a/pet.json",
-        "https://127.0.0.1/pets/a/pet.json",
-        "http://raw.githubusercontent.com/legeling/awesome-codex-pet/main/pets/a/pet.json",
-        "https://user:pass@raw.githubusercontent.com/legeling/awesome-codex-pet/main/pets/a/pet.json",
-        "https://raw.githubusercontent.com:8443/legeling/awesome-codex-pet/main/pets/a/pet.json",
-        "https://raw.githubusercontent.com/legeling/awesome-codex-pet/main/pets/a/pet.json?x=1",
-    ):
-        with pytest.raises(ValueError):
-            animation_importer.validate_remote_pet_url(bad_url)
-
-    # Redirects explicitly blocked
-    handler = animation_importer._NoRedirectHandler()
-    with pytest.raises(ValueError, match="redirects are disabled"):
-        handler.redirect_request(None, None, 302, "Found", {}, "http://127.0.0.1/")  # type: ignore[arg-type]
-
-    # Timeout bounds enforced (1..60)
-    for bad_timeout in (0, -1, 61, True):
-        with pytest.raises(ValueError, match="Timeout"):
-            animation_importer.validate_timeout(bad_timeout)  # type: ignore[arg-type]
-
-    # Pillow image bomb dimension checks
-    with pytest.raises(ValueError, match="safety limit"):
-        animation_importer._check_image_bounds(SimpleNamespace(size=(5000, 100)))
-    with pytest.raises(ValueError, match="safety limit"):
-        animation_importer._check_image_bounds(SimpleNamespace(size=(2500, 2500)))
-
-    # spritesheetPath cannot overwrite pet.json or use non-image suffixes / newlines
-    for bad_sheet in ("pet.json", "sheet.png\n", "../sheet.png", "CON.png", "readme.txt"):
-        with pytest.raises(ValueError, match="spritesheetPath"):
-            animation_importer._validate_spritesheet_filename(bad_sheet)
-
-    # Symlinked animations parent directory rejected on write
-    if os.name != "nt":
-        real_dir = tmp_path / "real"
-        real_dir.mkdir()
-        home_with_link = tmp_path / "linked-home"
-        home_with_link.mkdir()
-        (home_with_link / "animations").symlink_to(real_dir)
-        sample = dict(animations.catalog()[0])
-        with pytest.raises(ValueError, match="symlinked"):
-            animation_importer.write_animation_pack(home_with_link, sample)
-
-
-@pytest.mark.parametrize(("response", "error"), [
-    (b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npet\n", None),
-    (b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\npets\n", "Downloaded asset exceeds 4 bytes"),
-    (b"HTTP/1.1 302 Found\r\nLocation: /other.json\r\n\r\n", "redirects are disabled"),
-    (b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", r"Failed to download .*\(HTTP 404\)"),
-    (None, r"Network error downloading .*fixture certificate mismatch"),
-])
-def test_pet_download_pins_approved_addresses_without_changing_tls_host(monkeypatch, response, error):
-    host = "raw.githubusercontent.com"
-    address = ("1.1.1.1", 443)
-    lookups, connections, tls_hosts, timeouts = [], [], [], []
-    request = bytearray()
-
-    def resolve(server, port, *, type):
-        lookups.append((server, port))
-        return [(socket.AF_INET, type, socket.IPPROTO_TCP, "", address)]
-
-    class SocketFixture:
-        def settimeout(self, timeout):
-            timeouts.append(timeout)
-
-        def connect(self, peer):
-            connections.append(peer)
-
-        def sendall(self, data):
-            request.extend(data)
-
-        def makefile(self, *_args):
-            return io.BytesIO(response)
-
-        def close(self):
-            pass
-
-    def wrap_socket(context, stream, *, server_hostname):
-        assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
-        tls_hosts.append(server_hostname)
-        if response is None:
-            raise ssl.SSLCertVerificationError("fixture certificate mismatch")
-        return stream
-
-    monkeypatch.setenv("https_proxy", "http://proxy.invalid:8080")
-    monkeypatch.setenv("no_proxy", "")
-    monkeypatch.setattr(socket, "getaddrinfo", resolve)
-    monkeypatch.setattr(socket, "socket", lambda *_args: SocketFixture())
-    monkeypatch.setattr(ssl.SSLContext, "wrap_socket", wrap_socket)
-    url = f"https://{host}/pets/preview/pet.json"
-    if error is None:
-        assert animation_importer._download_https_bytes(url, timeout=7, max_bytes=4) == b"pet\n"
-    else:
-        with pytest.raises(ValueError, match=error):
-            animation_importer._download_https_bytes(url, timeout=7, max_bytes=4)
-
-    assert lookups == [(host, 443)] and connections == [address]
-    assert tls_hosts == [host] and timeouts == [7]
-    if response is None:
-        assert not request
-    else:
-        assert request.startswith(b"GET /pets/preview/pet.json HTTP/")
-        assert f"Host: {host}\r\n".encode() in request
-
-
-def test_pet_download_refuses_mixed_dns_answers_before_connecting(monkeypatch):
-    def resolve(_host, port, *, type):
-        return [(socket.AF_INET, type, socket.IPPROTO_TCP, "", (ip, port))
-                for ip in ("1.1.1.1", "192.0.2.17")]
-
-    def forbid_socket(*_args):
-        pytest.fail("A non-public DNS answer must prevent all network attempts")
-
-    monkeypatch.setattr(socket, "getaddrinfo", resolve)
-    monkeypatch.setattr(socket, "socket", forbid_socket)
-    with pytest.raises(ValueError, match="Refusing non-public IP"):
-        animation_importer._download_https_bytes(
-            "https://raw.githubusercontent.com/pets/preview/pet.json", timeout=7, max_bytes=4,
-        )
-
-
-def test_validate_remote_pet_url_rejects_control_chars_and_non_public_ips(monkeypatch):
-    def forbid_dns(*_args, **_kwargs):
-        pytest.fail("DNS must not be queried for URLs containing control characters or whitespace")
-
-    monkeypatch.setattr(socket, "getaddrinfo", forbid_dns)
-    for bad_url in (
-        "https://raw.githubusercontent.com/foo/bar\r\nX-Inject: 1",
-        "https://raw.githubusercontent.com/foo/bar\npet.json",
-        "https://raw.githubusercontent.com/foo/bar\tpet.json",
-        "https://raw.githubusercontent.com/foo/bar pet.json",
-        " https://raw.githubusercontent.com/foo/bar/pet.json",
-        "https://raw.githubusercontent.com/foo/bar\x00pet.json",
-        "https://raw.githubusercontent.com/foo/bar\x7fpet.json",
-        "https://raw.githubusercontent.com/foo/bar\x80pet.json",
-        "https://raw.githubusercontent.com/foo/bar\x9fpet.json",
-        "https://raw.githubusercontent.com/org/repo/main/pets/a;../secret",
-        "https://raw.githubusercontent.com/org/repo/main/pets/a/..;foo/secret",
-        "https://raw.githubusercontent.com/org/repo/main/pets/a/pet.json;foo=bar",
-        "https://raw.githubusercontent.com/org/repo/main/pets/a/pet.json;",
-        "https://raw.githubusercontent.com/org/repo/main/pets/a/%2e%2e/secret",
-        "https://raw.githubusercontent.com/org/repo/main/pets/a/%252e%252e/secret",
-        "https://raw.githubusercontent.com/org/repo/main/pets/a/..\\secret",
-        "https://raw.githubusercontent.com/org/repo/main/pets/a/..%5csecret",
-        "https://raw.githubusercontent.com/org/repo/main/pets/a/%3bfoo/secret",
-        "https://raw.githubusercontent.com/org/repo/main/pets/a/./secret",
-        "https://raw.githubusercontent.com/org/repo/main/pets/a/%2e/secret",
-        "https://@raw.githubusercontent.com/org/repo/main/pets/a/pet.json",
-        "https://:@raw.githubusercontent.com/org/repo/main/pets/a/pet.json",
-    ):
-        with pytest.raises(ValueError, match="Remote pet download URL"):
-            animation_importer.validate_remote_pet_url(bad_url)
-
-    valid_url = "https://raw.githubusercontent.com/legeling/awesome-codex-pet/main/pets/a/pet.json"
-    for rejected_ip in (
-        "224.0.0.1",
-        "ff02::1",
-        "::ffff:127.0.0.1",
-        "::ffff:224.0.0.1",
-        "2002:7f00:0001::1",
-        "64:ff9b::7f00:1",
-        "fe80::1%eth0",
-        "fec0::1",
-        "fec0:0:0:ffff::1",
-        "feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
-    ):
-        family = socket.AF_INET6 if ":" in rejected_ip else socket.AF_INET
-        sockaddr = (rejected_ip, 443, 0, 0) if family == socket.AF_INET6 else (rejected_ip, 443)
-        monkeypatch.setattr(
-            socket,
-            "getaddrinfo",
-            lambda _h, _p, *, _f=family, _sa=sockaddr, **_kw: [(_f, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", _sa)],
-        )
-        with pytest.raises(ValueError, match="Refusing non-public IP"):
-            animation_importer.validate_remote_pet_url(valid_url)
-
-    monkeypatch.setattr(
-        socket,
-        "getaddrinfo",
-        lambda _h, _p, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (None, 443))],
-    )
-    with pytest.raises(ValueError, match="Refusing non-public IP"):
-        animation_importer.validate_remote_pet_url(valid_url)
-
-    for allowed_ip in ("93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"):
-        family = socket.AF_INET6 if ":" in allowed_ip else socket.AF_INET
-        sockaddr = (allowed_ip, 443, 0, 0) if family == socket.AF_INET6 else (allowed_ip, 443)
-        monkeypatch.setattr(
-            socket,
-            "getaddrinfo",
-            lambda _h, _p, *, _f=family, _sa=sockaddr, **_kw: [(_f, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", _sa)],
-        )
-        parsed = animation_importer.validate_remote_pet_url(valid_url)
-        assert parsed.hostname == "raw.githubusercontent.com"
-
-
-def test_gif_and_codex_pet_directory_import(tmp_path: Path):
-    if importlib.util.find_spec("PIL") is None:
-        dummy = tmp_path / "sample.gif"
-        dummy.write_bytes(b"GIF89a")
-        with pytest.raises(ValueError, match="Pillow"):
-            animation_importer.import_gif(dummy, tmp_path)
-        return
-
-    from PIL import Image  # pyright: ignore[reportMissingImports]
-
-    gif_path = tmp_path / "mini.gif"
-    frame1 = Image.new("RGBA", (8, 8), (91, 156, 246, 255))
-    frame2 = Image.new("RGBA", (8, 8), (158, 123, 255, 255))
-    frame1.save(gif_path, save_all=True, append_images=[frame2], duration=100, loop=0)
-    imported = animation_importer.import_gif(
-        gif_path,
-        tmp_path,
-        animation_importer.GifImportOptions(scene="startup", anim_id="mini-gif", cols=8),
-    )
-    assert imported["pack"]["id"] == "mini-gif"
-    assert Path(imported["path"]).is_file()
-
-    pet_dir = tmp_path / "riceball-maid--qishichuan"
-    pet_dir.mkdir()
-    (pet_dir / "pet.json").write_text(
-        json.dumps({"id": "riceball-maid--qishichuan", "name": "Steel-Bowl Maid", "spriteVersionNumber": 2, "spritesheetPath": "sheet.png"}),
-        encoding="utf-8",
-    )
-    (pet_dir / "submission.json").write_text(
-        json.dumps({"author": "qishichuan", "license": "CC BY-NC 4.0"}),
-        encoding="utf-8",
-    )
-    sheet = Image.new("RGBA", (64, 88), (63, 185, 120, 255))
-    sheet.save(pet_dir / "sheet.png")
-    pet_result = animation_importer.import_codex_pet_directory(
-        pet_dir,
-        tmp_path,
-        animation_importer.PetInstallOptions(cols=8, scenes=["startup", "goal_lock"]),
-    )
-    assert pet_result["slug"] == "riceball-maid--qishichuan"
-    assert pet_result["attribution"]["author"] == "qishichuan"
-    assert len(pet_result["installed"]) == 2
 
 
 def test_keybindings_defaults_override_corrupt_error_and_reset(tmp_path: Path):
@@ -445,7 +72,7 @@ def test_tui_session_prefixes_honest_goal_state_machine_and_shell_bounds(
     monkeypatch: pytest.MonkeyPatch,
 ):
     state = State(tmp_path)
-    session = tui.TuiSession(state, tui.TuiLaunchConfig(animation_mode="default"), color=False)
+    session = tui.TuiSession(state, tui.TuiLaunchConfig(), color=False)
 
     # Shift+Tab cycles view mode without mutating Goal Lock state
     assert session.mode == "guided"
@@ -548,7 +175,7 @@ def test_tui_session_prefixes_honest_goal_state_machine_and_shell_bounds(
 
 def test_run_tui_non_tty_scripted_loop_and_ci_banner(tmp_path: Path):
     state = State(tmp_path)
-    inp = io.StringIO("/goal status\n/theme minimal\n/exit\n")
+    inp = io.StringIO("/goal status\n/theme\n/exit\n")
     out = io.StringIO()
     code = tui.run_tui(
         state,
@@ -558,34 +185,25 @@ def test_run_tui_non_tty_scripted_loop_and_ci_banner(tmp_path: Path):
     )
     assert code == 0
     rendered = out.getvalue()
-    assert not animations.has_unsafe_control_chars(rendered)
+    assert rendered.startswith(brand.GLYPH_COMPACT_ASCII) and not _CONTROL_RE.search(rendered)
     assert "GOAL LOCKED" in rendered
-    assert "Animation mode set to 'minimal'" in rendered
+    assert "Obsidian Minimal" in rendered
     assert "Local Goal Lock is active" in rendered
 
 
-def test_cli_theme_pet_and_ergonomic_commands_json_cleanliness(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+def test_cli_theme_and_ergonomic_commands_json_cleanliness(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     assert cli.main(["--home", str(tmp_path), "ui", "theme", "show", "--json"]) == 0
     show_raw = capsys.readouterr().out
     assert not _ANSI_RE.search(show_raw)
     assert json.loads(show_raw)["concept"] == "convergent-prism"
 
-    assert cli.main(["--home", str(tmp_path), "ui", "theme", "animations", "--scene", "startup", "--json"]) == 0
-    anim_raw = capsys.readouterr().out
-    assert not _ANSI_RE.search(anim_raw)
-    assert json.loads(anim_raw)["counts"]["total"] >= 6
-
-    # Non-TTY banner stays ANSI-free even if --color is passed
-    assert cli.main(["--home", str(tmp_path), "ui", "theme", "banner", "--seed", "3", "--color"]) == 0
+    assert cli.main(["--home", str(tmp_path), "ui", "theme", "banner"]) == 0
     banner_raw = capsys.readouterr().out
-    assert banner_raw.strip() and not animations.has_unsafe_control_chars(banner_raw)
+    assert banner_raw.strip() == brand.GLYPH_COMPACT_ASCII and not _CONTROL_RE.search(banner_raw)
 
     assert cli.main(["--home", str(tmp_path), "ui", "theme", "keymap", "--set", "mode.cycle=Alt+M"]) == 0
     keymap_doc = json.loads(capsys.readouterr().out)
     assert any(b["action"] == "mode.cycle" and b["keys"] == "Alt+M" for b in keymap_doc["bindings"])
-
-    assert cli.main(["--home", str(tmp_path), "ui", "pet", "catalog", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out)["count"] >= 15
 
     # Claude Code / Codex aligned top-level commands
     assert cli.main(["--home", str(tmp_path), "doctor", "--json"]) == 0
@@ -605,7 +223,7 @@ def test_cli_theme_pet_and_ergonomic_commands_json_cleanliness(tmp_path: Path, c
 
     assert cli.main(["--home", str(tmp_path), "ui", "terminal", "--mode", "plan", "--model", "codex-max", "-p", "/status"]) == 0
     tui_one_shot = capsys.readouterr().out
-    assert not animations.has_unsafe_control_chars(tui_one_shot)
+    assert not _CONTROL_RE.search(tui_one_shot)
     assert "mode=PLAN" in tui_one_shot and "codex-max" in tui_one_shot
 
     with pytest.raises(SystemExit) as exc_info:
@@ -852,7 +470,6 @@ def test_web_ui_metadata_brand_assets_and_auth_boundaries(tmp_path: Path):
 
     # Unauthenticated /api/ui/* returns 401; Bearer token succeeds; cross-site Origin returns 403
     assert client.get("/api/ui/brand").status_code == 401
-    assert client.get("/api/ui/animations").status_code == 401
     auth = {"Authorization": f"Bearer {token}"}
     assert client.get("/api/ui/brand", headers={**auth, "Origin": "https://evil.example"}).status_code == 403
 
@@ -865,20 +482,6 @@ def test_web_ui_metadata_brand_assets_and_auth_boundaries(tmp_path: Path):
     brand_resp = client.get("/api/ui/brand", headers=auth)
     assert brand_resp.status_code == 200
     assert brand_resp.json()["concept"] == "convergent-prism"
-
-    anims_resp = client.get("/api/ui/animations", params={"scene": "startup"}, headers=auth)
-    assert anims_resp.status_code == 200
-    assert anims_resp.json()["counts"]["total"] >= 6
-
-    sel_resp = client.get("/api/ui/animations/select", params={"scene": "startup", "mode": "minimal", "seed": 5}, headers=auth)
-    assert sel_resp.status_code == 200
-    assert sel_resp.json()["animation"]["category"] == "geometry"
-
-    assert client.get("/api/ui/animations", params={"scene": "invalid-scene"}, headers=auth).status_code == 400
-
-    pets_resp = client.get("/api/ui/pets/catalog", headers=auth)
-    assert pets_resp.status_code == 200
-    assert any(p["slug"] == "riceball-maid--qishichuan" for p in pets_resp.json()["pets"])
 
     keys_resp = client.get("/api/ui/keybindings", headers=auth)
     assert keys_resp.status_code == 200

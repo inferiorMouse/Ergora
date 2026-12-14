@@ -19,7 +19,7 @@ ergora = "ergora.interfaces.cli:main"
 dev = ["pytest>=8,<10", "ruff==0.12.3", "pyright==1.1.411", "build>=1,<2", "httpx>=0.28,<0.29", "supervisor==4.3.0; sys_platform == 'linux'"]
 task-mcp = ["mcp==2.3.0"]
 web = ["fastapi==0.162.0", "uvicorn==0.54.0"]
-tui = ["prompt_toolkit>=3.0.48,<4", "rich>=13.9,<15", "Pillow>=10.4,<12"]
+tui = ["prompt_toolkit>=3.0.48,<4", "rich>=13.9,<15"]
 docs = ["mkdocs-material>=9.5,<10", "mkdocs-static-i18n>=1.2,<2", "jieba>=0.42,<1"]
 gpu = ["nvidia-ml-py==12.575.51; sys_platform == 'linux'"]
 

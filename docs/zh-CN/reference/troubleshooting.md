@@ -67,7 +67,7 @@ ergora workflow prepare-from-manifest "$MANIFEST_PATH" root/map \
 - **原因**：旧基线数据库与更高版本的数据库都会在不改写原文件和 WAL 旁挂文件的前提下被直接拒收。
 - **修复**：切勿用不兼容的程序直接打开原有数据库。请保留或备份现有主目录并为当前版本初始化新的主目录，或按 [状态库迁移](../architecture/state-migrations.md) 与 [备份与恢复](../operations/backup-recovery.md) 同时恢复匹配的应用版本与对应离线备份。
 
-## 4. TUI、快捷键与自定义宠物问题
+## 4. TUI 与快捷键问题
 
 ### `keybindings.json` 损坏导致 `ergora ui keymap` 或 `ergora ui terminal` 报错
 
@@ -78,12 +78,6 @@ ergora workflow prepare-from-manifest "$MANIFEST_PATH" root/map \
 ```bash
 ergora ui keymap --reset
 ```
-
-### `ergora ui pet install` 拒绝 URL 或图片
-
-- **现象**：远程安装报主机、重定向或图像尺寸错误。
-- **原因**：`ergora ui pet install` 仅允许从 `raw.githubusercontent.com` 通过 HTTPS 直连下载精选包、禁止重定向与非公网 IP、仅接受 `.png`/`.webp`/`.gif` 格式，并限制单帧不超过 `4,000,000` 像素（单边 `4096 px`）。
-- **修复**：从 23 只精选目录中选择（`ergora ui pet catalog`），或将本地 spritesheet 缩放后用 `ergora ui pet install /path/to/pet-dir --from-dir --slug my-pet` 离线导入。
 
 ### 在 `ergora ui terminal` 中输入 `!command` 被拒绝
 

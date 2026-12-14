@@ -19,4 +19,4 @@ python scripts/ci/qualify.py run-local --wheel dist/ergora-0.2.0-py3-none-any.wh
 
 ## 站点与平台检查
 
-安装文档扩展依赖后，`mkdocs build --strict` 构建两种语言。可移植性 CI 在 Linux 和 Windows 上验证同一 wheel。图 Temporal 工作流使用 `scripts/ci/temporal-cli.json` 固定的 CLI 验证工作进程替换。本地 Linux 运行只记录实际覆盖的平台和服务。
+安装文档扩展依赖后，`mkdocs build --strict` 构建两种语言。可移植性 CI 在 Linux 和 Windows 上验证同一 wheel。本地 Linux 运行只记录实际覆盖的平台和服务。

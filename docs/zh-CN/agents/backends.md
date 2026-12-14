@@ -128,16 +128,6 @@ DeepSeek 使用原生配置的默认模型，通过 `headless` profile 和原生
 
 两个适配器均在受信任工作区中执行单次原生实现请求；并发实现任务请各自使用独立 worktree。Ergora 核对工作目录、原生标识与成功完成状态，并在存在阶段 schema 时校验结构化结果。运行记录保留原始 stdout 和 stderr。`ergora tools check PROJECT --probe` 可检查可执行文件版本，并将认证报告为 `not_checked`。受限只读叶继续支持 [DeepSeek Harness SDK 适配器](deepseek-harness.md)。
 
-### 通过 A2A 调用本地 Codex
-
-在服务端和客户端环境中设置 `ERGORA_A2A_PEER_TOKEN`。在已授权工作区中使用已安装的 Codex CLI 启动服务端。
-
-```bash
-python -m ergora.agents.a2a_codex_peer --workspace "$PWD" --ready-file ./peer.json
-```
-
-用返回的服务地址创建 `ergora.agents.a2a_client.A2AClient`。调用 `send_message({"prompt": "Summarize the workspace README."})`，保留返回的任务 ID，以便调用 `get_task` 或 `cancel_task`。Linux 上可用 `--isolation-mode landlock-workspace` 限制文件系统访问。服务端监听回环地址。
-
 ## 维护内置组件描述
 
 源码中的 `src/ergora/data/components.json` 提供内置角色与工具描述，目录版本为 `schema_version: 1`。角色保存能力要求、显示信息和新建项目的推荐绑定；组件保存已实现的驱动名称、能力、操作、平台、探测方式、配置字段及安装来源。`ergora tools list` 和 Web bootstrap 返回这些描述，绑定表单按其字段生成。ForgeKernel 与 mini 安装器也从此文件读取固定源码与提交。

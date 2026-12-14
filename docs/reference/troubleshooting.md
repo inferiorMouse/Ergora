@@ -67,7 +67,7 @@ ergora workflow prepare-from-manifest "$MANIFEST_PATH" root/map \
 - **Cause**: Both legacy pre-consolidation databases and newer schema versions are refused without mutating existing files or WAL sidecars.
 - **Fix**: Never downgrade an application directly against an incompatible database. Keep or back up the existing home directory, initialize a fresh home for this release, or restore both the matching Ergora release and its corresponding offline backup from [State migrations](../architecture/state-migrations.md) and [Backup and recovery](../operations/backup-recovery.md).
 
-## 4. TUI, Keybindings, and Custom Pet Issues
+## 4. TUI and Keybindings
 
 ### `ergora ui keymap` or `ergora ui terminal` fails on corrupt `keybindings.json`
 
@@ -78,12 +78,6 @@ ergora workflow prepare-from-manifest "$MANIFEST_PATH" root/map \
 ```bash
 ergora ui keymap --reset
 ```
-
-### `ergora ui pet install` rejects a URL or image
-
-- **Symptom**: Remote install fails with host, redirect, or image size error.
-- **Cause**: `ergora ui pet install` permits only curated HTTPS downloads from `raw.githubusercontent.com`, blocks redirects and non-public IP addresses, allows only `.png`, `.webp`, and `.gif` files, and caps frames at `4,000,000` pixels (`4096 px` max edge).
-- **Fix**: Use one of the 23 curated slugs (`ergora ui pet catalog`), or resize the local spritesheet and install offline with `ergora ui pet install /path/to/pet-dir --from-dir --slug my-pet`.
 
 ### `!command` rejected inside `ergora ui terminal`
 

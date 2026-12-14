@@ -6,7 +6,7 @@
 
 任务合同把决策绑定到原始证据、必需工作单元、后继任务和资源释放。启动前检查停止、授权撤回、过期与暂停。签名的 GitHub Actions 通知可触发对所选作业的重新读取，最终验收仍需核对原始证据。
 
-在 Temporal 工作流中，可将 `ergora.graph.durable_temporal` 的 `wait_for_next_round` 传给 `LoopNode.wait`。工作流保存绝对截止时间、停止条件、首次执行标识与轮次检查点，待处理程序结束后再延续为新运行。此功能依赖可选 SDK。
+本地轮次从已提交的检查点继续，无需调度服务。在线核验原始回执需另装可选 SDK 并连接原服务。
 
 使用 `ergora run graph receipts PROJECT ID --online` 核对原运行并读取历史。通过 `ergora run graph recheck-notice PROJECT ID PAYLOAD --signature SIGNATURE` 验证已签名的来源，并在原授权窗口内重新读取选定作业。
 

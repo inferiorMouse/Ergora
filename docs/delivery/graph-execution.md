@@ -4,6 +4,14 @@ English · [简体中文](../zh-CN/delivery/graph-execution.md) · [Current plan
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Agent execution and process ownership
+
+Only the standalone peer and its own tests used the outbound client. Removing both leaves configured backends unchanged. The terminal, web console and doctor now use local brand and keybinding data without loading character packs. The plain banner remains available.
+
+The committed-round wait adapter had no production caller. Its fixture and dedicated service check were removed. The terminal checkpoint test still rejects entry into a wait. The separate `run graph receipts --online` command authenticates original history and still needs the optional SDK. Local execution and offline receipts require no service.
+
+The four Linux source suites for UI, backend gates, graph receipts and unified loops passed 335 cases. The removals reduced Python source by 3,204 production lines and 1,008 test lines under the architecture counting rule.
+
 ## Dispatch and workspace evidence
 
 Autopilot now separates input preparation, dispatch, settlement and handoff verification. A new dispatch batch reads its frozen timeout record once. A recovered reservation still has to match the original attempt, grant and deadline. [Source ownership](../architecture/module-map.md#autopilot-dispatch-and-evidence)

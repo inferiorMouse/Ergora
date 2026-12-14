@@ -50,7 +50,7 @@ Ergora 将持久化状态明确拆为两种各司其职的存储形态：
 
 边缘输入校验最常见的退化方式，是五个模块各自写一套略有不同的临时解析器。Ergora 把高风险边界解析收敛为极小、可复用的纯叶模块：
 
-- **严格 URL 语法校验（`storage/urls.py`）**：纯标准库叶模块，被服务绑定、A2A 客户端、后端适配器与远端工单读取器共同复用。在调用 `urlsplit` 前直接拦截空白、C0/DEL/C1 控制字符（`\x00-\x1f`、`\x7f-\x9f`）、原始 `?` 或 `#` 分隔符、空端口或零端口（`:`、`:0`）、空 userinfo（`https://@host`）与非法主机名字符（如 `|`）。各调用方再在统一语法之上叠加各自的传输策略（强制 HTTPS、回环 HTTP 或带 `ProxyHandler({})` 的 SSRF IP 钉扎）。
+- **严格 URL 语法校验（`storage/urls.py`）**：纯标准库叶模块，被服务绑定、后端适配器与远端工单读取器共同复用。在调用 `urlsplit` 前直接拦截空白、C0/DEL/C1 控制字符（`\x00-\x1f`、`\x7f-\x9f`）、原始 `?` 或 `#` 分隔符、空端口或零端口（`:`、`:0`）、空 userinfo（`https://@host`）与非法主机名字符（如 `|`）。各调用方再在统一语法之上叠加各自的传输策略（强制 HTTPS、回环 HTTP 或带 `ProxyHandler({})` 的 SSRF IP 钉扎）。
 - **安全 YAML 解析（`configuration/document_yaml.py`）**：统一替代 Skill frontmatter、包清单与 Autopilot 配置档里的裸 `yaml.safe_load`。它惰性导入 PyYAML，禁用锚点与别名（消灭 YAML 别名炸弹），拒绝重复键与解码后 NUL 字节，并限制嵌套深度与总节点数。
 - **ECMA-262 严格 JSON Schema（`configuration/validation.py`）**：Python `re` 引擎默认允许 `$` 匹配尾随换行符（例如 `"run-1\n"`），会静默放过标准 `jsonschema` 的 `^...$` 正则。`StrictValidator` 用单遍 $O(N)$ 线性扫描把字符类外的未转义 `$` 重写为 `\Z`（避免对 `4,096 * "["` 等病态输入触发二次方回溯），并在显式 Draft 2020-12 `$schema` 子校验器中保持同等严格度。
 - **加固 Git 子进程（`storage/git.py`）**：所有 Git 调用统一清洗宿主 `GIT_*` 环境变量、设置 `GIT_NO_LAZY_FETCH=1`，并附加 `-c core.fsmonitor=false -c core.hooksPath=<devnull> -c protocol.allow=never` 与显式超时——彻底阻断不可信仓库通过 `.git/config` 执行任意命令或在离线校验期暗中联网。

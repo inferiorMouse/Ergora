@@ -6,17 +6,12 @@ on:
     paths-ignore: ["docs/**.md", "docs/delivery/evidence/*.json", "README.md", "AGENTS.md"]
   pull_request:
   workflow_dispatch:
-    inputs:
-      graph_temporal:
-        description: Require the real Temporal Campaign Worker replacement test
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}${{ inputs.graph_temporal && '-graph-temporal' || '' }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -29,8 +24,6 @@ jobs:
       - uses: actions/checkout@v4
       - id: groups
         name: Read explicit test groups
-        env:
-          GRAPH_TEMPORAL_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.graph_temporal }}
         shell: python
         run: |
           import json, os
@@ -40,11 +33,8 @@ jobs:
               raise ValueError('Configure at least one Linux test group')
           include = [{'os': 'ubuntu-latest', 'python': '3.11', 'group': str(index)}
                      for index in range(len(groups))]
-          if os.environ['GRAPH_TEMPORAL_ONLY'] == 'true':
-              include = include[:1]
-          else:
-              include.extend({'os': 'windows-latest', 'python': '3.12', 'group': f'shard-{index}', 'shard': index}
-                             for index in range(3))
+          include.extend({'os': 'windows-latest', 'python': '3.12', 'group': f'shard-{index}', 'shard': index}
+                         for index in range(3))
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as stream:
               stream.write('matrix=' + json.dumps({'include': include}) + '\n')
   build:
@@ -66,7 +56,7 @@ jobs:
           if-no-files-found: error
   native:
     needs: [plan, build]
-    name: ${{ inputs.graph_temporal && 'Durable graph Temporal Worker replacement' || format('Native ({0}, {1}, group {2})', matrix.os, matrix.python, matrix.group) }}
+    name: ${{ format('Native ({0}, {1}, group {2})', matrix.os, matrix.python, matrix.group) }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
@@ -94,37 +84,11 @@ jobs:
         if: runner.os == 'Windows' && matrix.group == 'shard-0'
         run: python scripts/ci/run.py --smoke --output ci-results/smoke
       - name: Linux application regression
-        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || !inputs.graph_temporal)
+        if: runner.os == 'Linux'
         run: python scripts/ci/run.py --group ${{ matrix.group }} --output ci-results
       - name: Windows application regression
         if: runner.os == 'Windows'
         run: python scripts/ci/run.py --shards 3 --shard ${{ matrix.shard }} --output ci-results/regression
-      - name: Require Campaign Worker replacement with real Temporal
-        if: github.event_name == 'workflow_dispatch' && inputs.graph_temporal && runner.os == 'Linux' && matrix.group == '0'
-        timeout-minutes: 4
-        shell: bash
-        run: |
-          pins=scripts/ci/temporal-cli.json
-          evidence=ci-results/graph-temporal
-          mkdir -p "$evidence"
-          cp "$pins" "$evidence/temporal-pin.json"
-          tool_dir="$(mktemp -d)"
-          trap 'rm -rf -- "$tool_dir"' EXIT
-          url="$(python -c 'import json, sys; print(json.load(open(sys.argv[1]))["source_url"])' "$pins")"
-          archive_sha="$(python -c 'import json, sys; print(json.load(open(sys.argv[1]))["archive_sha256"])' "$pins")"
-          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-            --max-time 60 --output "$tool_dir/temporal.tar.gz" "$url"
-          printf '%s  %s\n' "$archive_sha" "$tool_dir/temporal.tar.gz" | sha256sum --check
-          tar -xzf "$tool_dir/temporal.tar.gz" -C "$tool_dir" temporal
-          (
-            cd "$tool_dir"
-            sha256sum temporal
-          ) > "$evidence/temporal-binary.sha256"
-          "$tool_dir/temporal" --version | tee "$evidence/temporal-version.txt"
-          ERGORA_TEST_TEMPORAL_BIN="$tool_dir/temporal" \
-            timeout --signal=INT --kill-after=10s 120s python scripts/ci/run.py \
-              --require-test tests/test_unified_graph_loop.py::test_durable_round_survives_worker_replacement \
-              --output "$evidence/regression"
       - name: Windows PowerShell 5.1 installer and upgrade
         if: runner.os == 'Windows' && matrix.group == 'shard-0' && !cancelled()
         shell: powershell

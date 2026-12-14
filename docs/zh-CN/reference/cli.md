@@ -52,16 +52,10 @@ ergora --help
 | 命令 | 用途 | 关键参数 |
 |---|---|---|
 | `ergora ui web` | 在回环地址（`127.0.0.1`）启动本地 Obsidian 暗色 Web 控制台 | `--port` |
-| `ergora ui terminal` | 启动内联流式终端交互界面 | `--project`、`-p`、`-c`、`-r`、`--mode`、`--model`、`--goal`、`--yes`、`--animation-mode`、`--banner`、`--allow-shell` |
+| `ergora ui terminal` | 启动内联流式终端交互界面 | `--project`、`-p`、`-c`、`-r`、`--mode`、`--model`、`--goal`、`--yes`、`--banner`、`--allow-shell` |
 | `ergora ui keymap` | 查看、覆盖或重置 `keybindings.json` 中的快捷键 | `--set`、`--reset`、`--json` |
 | `ergora ui theme show` | 查看 Obsidian 色板与品牌元数据 | `--json` |
-| `ergora ui theme animations` | 列出全部 26 套内置动画与本地自定义包 | `--scene`、`--json` |
-| `ergora ui theme banner` | 预览单色或彩色启动横幅动画 | `--scene`、`--mode`、`--rate`、`--seed`、`--color`、`--json` |
-| `ergora ui theme import-gif` | 将本地 GIF 转换为 `$ERGORA_HOME` 中的本地动画包 | `--scene`、`--id`、`--title`、`--cols`、`--max-frames`、`--fps` |
-| `ergora ui pet catalog` | 列出精选的 `awesome-codex-pet` 宠物目录 | `--theme`、`--json` |
-| `ergora ui pet install` | 通过精选目录标识或本地 `pet.json` 目录安装本地宠物包 | `target`、`--from-dir`、`--slug`、`--cols`、`--timeout` |
-| `ergora ui pet list` | 列出本地动画包 | `--json` |
-| `ergora ui pet preview` | 预览一个动画 | `--id`, `--scene`, `--color`, `--json` |
+| `ergora ui theme banner` | 显示纯文本标识 | `--json` |
 
 交互用法请参阅 [交互式 TUI、控制台快捷键与主题](../operations/tui-and-themes.md)。
 

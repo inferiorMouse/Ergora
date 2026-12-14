@@ -2,7 +2,7 @@
 
 [English](../../install/windows.md) · 简体中文 · [文档目录](../../README.zh-CN.md)
 
-Ergora `0.2.0` 提供原生 Windows CLI 与本地图形控制台，与 Linux 共享同一套项目、角色、模板和评价代码。建议使用已更新的 Windows 11 x64、Python 3.11+ 和 Git for Windows；Windows 10 也可按以下步骤安装，实际兼容性取决于所选 Agent 与设备策略。GitHub Actions CI（`portability.yml`）在 Windows runner 上运行应用与 PowerShell 5.1 安装器检查，并与 Linux 上的 `quality-gates.yml` 及独立 `graph-temporal.yml` 并行；CI 通过不代表已完成每种配置的模型或 GPU 质量验收。
+Ergora `0.2.0` 提供原生 Windows CLI 与本地图形控制台，与 Linux 共享同一套项目、角色、模板和评价代码。建议使用已更新的 Windows 11 x64、Python 3.11+ 和 Git for Windows；Windows 10 也可按以下步骤安装，实际兼容性取决于所选 Agent 与设备策略。GitHub Actions CI（`portability.yml`）在 Windows runner 上运行应用与 PowerShell 5.1 安装器检查，并与 Linux 上的 `quality-gates.yml` 并行；CI 通过不代表已完成每种配置的模型或 GPU 质量验收。
 
 ## 选择运行环境
 

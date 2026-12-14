@@ -19,7 +19,6 @@
       "tests/test_budget_jobs.py",
       "tests/test_graph_receipts.py",
       "tests/test_kernel_safety_matrix.py",
-      "tests/test_a2a_outbound.py",
       "tests/test_autopilot.py",
       "tests/test_per_leaf_timeouts.py",
       "tests/test_cluster_allocators.py",

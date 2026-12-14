@@ -128,16 +128,6 @@ DeepSeek uses the configured default model and the headless profile with the nat
 
 Both adapters run one native implementer request in a trusted workspace. Use a separate worktree for each concurrent implementation task. Ergora checks the working directory, native identity and successful completion, then validates the stage schema when present. The run retains raw stdout and stderr. `ergora tools check PROJECT --probe` can check the executable version and reports authentication as `not_checked`. The [DeepSeek Harness SDK adapter](deepseek-harness.md) remains available for restricted leaves.
 
-### Call a local Codex peer over A2A
-
-Set `ERGORA_A2A_PEER_TOKEN` in the peer and client environments. Start the peer in an authorized workspace with an installed Codex CLI.
-
-```bash
-python -m ergora.agents.a2a_codex_peer --workspace "$PWD" --ready-file ./peer.json
-```
-
-Use the reported origin with `ergora.agents.a2a_client.A2AClient`. Call `send_message({"prompt": "Summarize the workspace README."})` and retain the returned task ID for `get_task` or `cancel_task`. On Linux, select `--isolation-mode landlock-workspace` to restrict filesystem access. The peer listens on loopback.
-
 ## Maintain built-in component descriptions
 
 `src/ergora/data/components.json` supplies built-in roles/tool descriptions at catalog `schema_version: 1`. Roles save capability requirements, display information and recommended bindings for new projects. Components save implemented driver names, capabilities, operations, platforms, probe methods, configuration fields and installation sources. `ergora tools list` and Web bootstrap return these descriptions; binding forms are generated from their fields. ForgeKernel/mini installers also read pinned sources/commits from this file.

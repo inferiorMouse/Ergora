@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+[Agent execution and process ownership](delivery/graph-execution.md#agent-execution-and-process-ownership) are being separated. The UI and graph integration checks passed 335 cases.
+
 [Autopilot dispatch and workspace evidence](delivery/graph-execution.md#dispatch-and-workspace-evidence) now share one bounded Git runner and verify handoffs from the frozen run and original attempts. Linux source verification passed 4,357 tests with 21 skips.
 
 [Concurrent recovery](delivery/graph-execution.md#concurrent-recovery) now preserves detached Job ownership, STOP and committed leaf outcomes across competing writers. The final eight Linux source suites passed 686 tests with two skips.

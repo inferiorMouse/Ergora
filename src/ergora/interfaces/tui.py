@@ -29,15 +29,6 @@ import ergora.autopilot.supervisor as autopilot_supervisor
 import ergora.configuration.projects as projects
 import ergora.configuration.routing as model_routing
 from ergora import __version__
-from ergora.interfaces.animations import (
-    VALID_MODES,
-    catalog,
-    load_local_packs,
-    play_startup_animation,
-    render_ci_banner,
-    render_frame,
-    select_animation,
-)
 from ergora.interfaces.autopilot_cli import (
     AdmissionFormatLimits,
     format_admission_lines,
@@ -45,6 +36,7 @@ from ergora.interfaces.autopilot_cli import (
 )
 from ergora.interfaces.brand import (
     BRAND_NAME,
+    GLYPH_COMPACT_ASCII,
     GLYPH_INLINE_ASCII,
     GLYPH_INLINE_UNICODE,
     OBSIDIAN_PALETTE,
@@ -87,12 +79,11 @@ SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/compact", "Compact transcript while preserving #constraints and Goal Lock"),
     ("/resume", "List recent sessions for active project"),
     ("/init", "Show quick Ergora project setup and onboarding commands"),
-    ("/config", "Show active TUI theme, animation, and keybindings settings"),
+    ("/config", "Show active TUI theme and keybindings settings"),
     ("/console", "Show local Obsidian Web Console URL and launch command"),
     ("/doctor", "Inspect local Ergora TUI, state, and optional extras readiness"),
     ("/keymap", "Show customizable keyboard shortcuts (alias: /shortcuts)"),
-    ("/theme", "Inspect Obsidian palette, switch animation mode, or preview animation"),
-    ("/pet", "Browse character packs"),
+    ("/theme", "Inspect the Obsidian palette"),
     ("/help", "Show all slash commands and input prefixes"),
     ("/exit", "Exit the terminal (alias: /quit)"),
 )
@@ -112,7 +103,6 @@ class TuiLaunchConfig:
     initial_prompt: str | None = None
     goal: str | None = None
     auto_confirm: bool = False
-    animation_mode: str = "default"
     banner: bool = False
     allow_shell: bool = False
 
@@ -561,8 +551,6 @@ class TuiSession:
         color: bool = True,
     ) -> None:
         cfg = config or TuiLaunchConfig()
-        if cfg.animation_mode not in VALID_MODES:
-            raise ValueError(f"Unsupported animation mode: {cfg.animation_mode!r}")
         if cfg.initial_mode not in MODE_ORDER:
             raise ValueError(f"Unsupported execution mode: {cfg.initial_mode!r}")
         self.state = state
@@ -570,7 +558,6 @@ class TuiSession:
         self.mode = cfg.initial_mode
         self.model = cfg.model
         self.resume_session = cfg.resume_session
-        self.animation_mode = cfg.animation_mode
         self.allow_shell = cfg.allow_shell
         self.color = color
         self.verbose_transcript = False
@@ -1231,17 +1218,13 @@ class TuiSession:
             for name, mod in (
                 ("prompt_toolkit", "prompt_toolkit"),
                 ("rich", "rich"),
-                ("Pillow", "PIL"),
                 ("fastapi", "fastapi"),
             )
         }
-        installed_packs = load_local_packs(self.state.root)
         lines = [
             f"{BRAND_NAME} TUI Doctor (v{__version__}):",
             f"  State root        : {self.state.root}",
             f"  Default theme     : obsidian ({OBSIDIAN_PALETTE['bg_canvas']})",
-            f"  Animation mode    : {self.animation_mode}",
-            f"  Local anim packs  : {len(installed_packs)}",
             "  Optional packages : " + ", ".join(f"{k}={'ok' if v else 'missing'}" for k, v in extras.items()),
         ]
         return CommandResult(output="\n".join(lines), data={"extras": extras})
@@ -1252,40 +1235,12 @@ class TuiSession:
             data={"bindings": load_keybindings(self.state.root)},
         )
 
-    def _cmd_theme(self, args: str) -> CommandResult:
-        parts = args.split()
-        if parts and parts[0] in VALID_MODES:
-            self.animation_mode = parts[0]
-            return CommandResult(output=f"Animation mode set to {self.animation_mode!r}.")
-        if parts and parts[0] == "preview":
-            scene = parts[1] if len(parts) > 1 else "startup"
-            pack = select_animation(scene, home=self.state.root, mode=self.animation_mode)
-            if pack is None:
-                return CommandResult(output="Animations are currently off (`/theme default` to re-enable).")
-            frame = render_frame(pack, -1, color=self.color)
-            return CommandResult(output=f"[{pack['category']}:{pack['id']}]\n{frame}", data={"animation": pack})
-        items = catalog(self.state.root)
-        geo = sum(1 for item in items if item["category"] == "geometry")
-        eggs = sum(1 for item in items if item["category"] == "easter_egg")
+    def _cmd_theme(self, _args: str) -> CommandResult:
         return CommandResult(
             output=(
                 f"Theme: Obsidian Minimal (bg={OBSIDIAN_PALETTE['bg_canvas']}, accent={OBSIDIAN_PALETTE['accent_primary']})\n"
-                f"Animation mode: {self.animation_mode} (90% geometry={geo} packs / 10% easter_egg={eggs} packs)\n"
-                "Usage: /theme minimal|default|fun|off  or  /theme preview [scene]"
             )
         )
-
-    def _cmd_pet(self, args: str) -> CommandResult:
-        if args.strip() == "list":
-            local = load_local_packs(self.state.root)
-            return CommandResult(output="\n".join([
-                f"Installed character packs ({len(local)})",
-                *(f"  {pack['id']} · {pack['title']}" for pack in local[:20]),
-            ]))
-        return CommandResult(output=(
-            "Browse, preview, or install a character pack with `ergora ui pet`. "
-            "Use `/pet list` to see installed packs."
-        ))
 
     def _cmd_help(self, _args: str) -> CommandResult:
         lines = [
@@ -1336,7 +1291,6 @@ class TuiSession:
         return CommandResult(
             output=(
                 f"Theme          : obsidian ({OBSIDIAN_PALETTE['bg_canvas']})\n"
-                f"Animation mode : {self.animation_mode}\n"
                 f"Execution mode : {self.mode}\n"
                 f"Model          : {self.model or '(project default)'}\n"
                 f"Keybindings    : {self.state.root / 'keybindings.json'}"
@@ -1383,7 +1337,6 @@ class TuiSession:
             "/doctor": self._cmd_doctor,
             "/keymap": self._cmd_keymap,
             "/theme": self._cmd_theme,
-            "/pet": self._cmd_pet,
             "/help": self._cmd_help,
             "/exit": self._cmd_exit,
         }
@@ -1629,18 +1582,13 @@ def _emit_startup_header(
     cfg: TuiLaunchConfig,
     *,
     is_tty: bool,
-    inp: Any,
     out: Any,
     full_screen: bool = False,
 ) -> bool:
     if full_screen:
         out.write("Start with /status, /backend, or /help.\n")
-    elif is_tty:
-        play_startup_animation(out, stdin=inp, home=session.state.root, mode=cfg.animation_mode)
-    elif cfg.banner:
-        text_banner = render_ci_banner("startup", home=session.state.root, mode=cfg.animation_mode)
-        if text_banner:
-            out.write(text_banner + "\n")
+    elif is_tty or cfg.banner:
+        out.write(GLYPH_COMPACT_ASCII + "\n")
     if not full_screen:
         out.write(session.hud_line() + "\n")
         out.write("Type /help for commands or /status for project status.\n")
@@ -1694,11 +1642,11 @@ def run_tui(
                    and importlib.util.find_spec("prompt_toolkit") is not None)
     if full_screen:
         startup = StringIO()
-        if _emit_startup_header(session, cfg, is_tty=True, inp=inp, out=startup, full_screen=True):
+        if _emit_startup_header(session, cfg, is_tty=True, out=startup, full_screen=True):
             out.write(startup.getvalue())
             return 0
         return _run_prompt_toolkit_loop(session, startup.getvalue())
-    if _emit_startup_header(session, cfg, is_tty=is_tty, inp=inp, out=out):
+    if _emit_startup_header(session, cfg, is_tty=is_tty, out=out):
         return 0
     if not is_tty and cfg.initial_prompt and inp is sys.stdin:
         return 0
