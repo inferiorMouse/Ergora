@@ -4,6 +4,12 @@
 
 内置预设涵盖训练优化专家组、Stage-2 闭环训练优化、可选盲提案与有界校准、Stage-2 闭环规划开发与可组合技能排障、正交工程审查、训练流程梳理、证据报告、优化报告以及 Stage-2 模板编写。
 
+## 按需精简
+
+对开发或排障闭环使用 `--leaf-skill root/develop=ergora-mr-compaction`，独立审查可再加 `--leaf-skill root/review=ergora-mr-compaction`。先冻结原始行为和负例，再用相同命令验证每个候选。行数本身不能证明缺陷。
+
+`sync_presets.py --check` 检查全部技能、资源和引用。用 `--check-changed-skills --base REF` 对照指定提交。源码验证通过了预设同步、静态检查、70 项预设测试和十项针对性检查。重复段落用例最初先触发了字节限制，缩小样例后验证了预期错误。未测量模型表现。
+
 ## 工程审查
 
 Linux 源码集成验证通过 922 项测试，覆盖仓库治理、预设、材料包、Task MCP、投影、自动驾驶、交接与回退来源。后续定向测试验证了拒绝不兼容的盲审授权，以及对材料包路径的排除规则。参阅[离线检查与导航](../review/materials.md)和[复审](../review/invoke-and-aggregate.md)。
@@ -56,7 +62,7 @@ Linux 源码检查覆盖配置往返、CLI 和 HTTP 准入、冻结输入交付�
 
 当前根定义 `ergora-template-forge@2.0.4` 在 `skills/ergora-template-forge/SKILL.md` 中保存共享方法，采用 262,144 字节材料上限与 `workspace-loop` 运行时默认预算。实际模型效果与晋升需使用冻结的评估集另行验证。
 
-运行 `ergora workflow install-preset dev-loop` 安装规划与开发预设。授予干净的 Git 工作区（`--workspace-dir`）并提供任务，即可启动闭环（`ergora-dev-loop@1.0.7`，`revise_from: root/develop`，采用 `workspace-loop` 运行时默认预算与 262,144 字节材料上限）。工作区开发节点（`ergora-dev-implementer@1.0.4`，`codex` `gpt-6.3-astra` `high`，`workspace-task-mcp`，挂载共享技能 `ergora-dev-refactor` 及内置技能 `ergora-dev-implementer`）从真实调用链动态规划，完成单源最小切片与真实调用方 RED->GREEN 测试（或按要求执行只诊断模式），干净提交并将提交后带 HEAD 戳的验证回执写入 `$ERGORA_ROUND_EVIDENCE_DIR`；必需的只读审查节点（`ergora-dev-reviewer@1.0.5`，`gemini-4-neon-xhigh`，`task-mcp`）核验宿主捕获的 `workspace/ws-*.md` 与 `round_end_head` 自动冻结的 `repo/` 视图（含未改动文件跨仓查重、HEAD 戳一致、失败路径与回滚安全以及干净工作区）后返回 `result.decision`（`approve` 或 `request-changes`）。需要前置只读诊断与假设规划的根因排障任务，优先使用三叶预设 `troubleshoot-loop`（`ergora-troubleshoot-loop@1.0.3`，`revise_from: root/develop`）：`root/diagnose`（`ergora-root-cause-diagnostician@1.0.2`，`gemini-4-neon-xhigh`，`task-mcp` 并自动冻结基线 `repo/` 视图）先做只读排查、列出竞争假设与最小判别探针/RED 复现计划，再由 `root/develop`（`ergora-dev-implementer@1.0.4`，`codex` `gpt-6.3-astra` `high`，`workspace-task-mcp`）执行复现与修复，最后由 `root/review`（`ergora-dev-reviewer@1.0.5`，`gemini-4-neon-xhigh`，`task-mcp`）独立核验。只有 `root/diagnose` 挂载共享技能 `ergora-root-cause-diagnosis`。也可继续在 `dev-loop` 中通过 `--leaf-skill` 按需挂载 `ergora-root-cause-diagnosis`。
+运行 `ergora workflow install-preset dev-loop` 安装规划与开发预设。授予干净的 Git 工作区（`--workspace-dir`）并提供任务，即可启动闭环（`ergora-dev-loop@1.0.8`，`revise_from: root/develop`，采用 `workspace-loop` 运行时默认预算与 262,144 字节材料上限）。工作区开发节点（`ergora-dev-implementer@1.0.5`，`codex` `gpt-6.3-astra` `high`，`workspace-task-mcp`，挂载共享技能 `ergora-dev-refactor` 及内置技能 `ergora-dev-implementer`）从真实调用链动态规划，完成单源最小切片与真实调用方 RED->GREEN 测试（或按要求执行只诊断模式），干净提交并将提交后带 HEAD 戳的验证回执写入 `$ERGORA_ROUND_EVIDENCE_DIR`；必需的只读审查节点（`ergora-dev-reviewer@1.0.6`，`gemini-4-neon-xhigh`，`task-mcp`）核验宿主捕获的 `workspace/ws-*.md` 与 `round_end_head` 自动冻结的 `repo/` 视图（含未改动文件跨仓查重、HEAD 戳一致、失败路径与回滚安全以及干净工作区）后返回 `result.decision`（`approve` 或 `request-changes`）。需要前置只读诊断与假设规划的根因排障任务，优先使用三叶预设 `troubleshoot-loop`（`ergora-troubleshoot-loop@1.0.4`，`revise_from: root/develop`）：`root/diagnose`（`ergora-root-cause-diagnostician@1.0.3`，`gemini-4-neon-xhigh`，`task-mcp` 并自动冻结基线 `repo/` 视图）先做只读排查、列出竞争假设与最小判别探针/RED 复现计划，再由 `root/develop`（`ergora-dev-implementer@1.0.5`，`codex` `gpt-6.3-astra` `high`，`workspace-task-mcp`）执行复现与修复，最后由 `root/review`（`ergora-dev-reviewer@1.0.6`，`gemini-4-neon-xhigh`，`task-mcp`）独立核验。只有 `root/diagnose` 挂载共享技能 `ergora-root-cause-diagnosis`。也可继续在 `dev-loop` 中通过 `--leaf-skill` 按需挂载 `ergora-root-cause-diagnosis`。
 
 此前基线验证记录（`template-forge@1.0.4`）：预设、模型切换、架构边界与仓库治理四组源码测试共 144 项全部通过；从本地构建的 wheel 连续安装两次预设，所得依赖闭包摘要均与源码一致。
 

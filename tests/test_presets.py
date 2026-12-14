@@ -25,16 +25,16 @@ from ergora.storage.state import State
 _PRESETS_ROOT = workflows._PRESETS
 _SPECIALIST_PRESET = 'training-optimization'
 _PRESET_BUNDLE_DIGESTS = {
-    _SPECIALIST_PRESET: '6d726c45183bba0526b90fd5fa9acf3d48311c3a3d7ff5de8806e729d001c82f',
+    _SPECIALIST_PRESET: '44fbba81b05114cb6a6bb0154b7664e9b9335f74268dac5cbfbff83b6ab00efc',
     'engineering-review': '745f27bb6dc73a08f1657901db91bd2bdf6da0bd58d0e666bc837d9e4bccdc83',
-    'training-flow-map': 'c6afec989dc24759960bf4e9d31742c02665593c98b63642e1354d8cb4ef082f',
+    'training-flow-map': '8fcc44472e50e6c3a12134fb3a420e02a751d5bc81ab649c7ae7c252c326c506',
     'evidence-report': '1cf391dcfd0a22a56f1fadf9bcb924bb932c0952dc2d22272c6be3cb55ebf694',
     'optimization-report': 'a7a0c2dc172fbc74149ffc509a99da9f5090e0a3d2c37c8cb8bbd761f0b6424f',
     'template-forge': '555e8c53e18296a3ac5b8bc50b58e0451c15674ff0ddea288373fb6c60b86fe3',
-    'training-optimization-loop': 'b61d0c3e049aef245b345c6f2fbb93be6a62adae1da662fed9848bf931fff129',
-    'training-optimization-fork': 'eca17d8453e4eac8ec36bf042c9fdbaedd750ad6177be198082b0e5482ead4bd',
-    'dev-loop': 'da14fb4775a6e54b3cd27fbd9154a2325096675e9090ced601258fd1743a659f',
-    'troubleshoot-loop': '93887abde32f893aa330981e9647d0bb9b792bf731e4f4ecfc1f63046cb331f3',
+    'training-optimization-loop': '0e79b6cc349dccef14533738956c450a10eaf712873093ba075c761be3a17acd',
+    'training-optimization-fork': '74d79c588c275b4c10e602e2b4ae5461224dd3c646bcb209e95dc440b406b41d',
+    'dev-loop': '9fad0bc3aab1bb7491e5407d7128b1e03632e1ba6abfd7a444c74723046e596c',
+    'troubleshoot-loop': 'abbe99a04088ffad328037ca9d8069ac9647868902ac9db39fc8bcabca4c402a',
 }
 _HISTORICAL_COVERAGE_SHA256 = '47d15f6f3c2f9b0d86700e2b202121bc00e907d556d2308cf2b5a5b14a73d502'
 _HISTORICAL_ROOTS = {
@@ -64,6 +64,8 @@ _HISTORICAL_ROOTS = {
                'c72cbd2fea5702f875e1c205d3cd2869826947ef3fc386c33c6787a271ff1084'),
     '1.0.13': ('356219e7144ac5b3f4ff8a4ffd1919629b64454432588f1c3bdb90989e0601da',
                '5e739be80e0b1828b8f358d0d4bcc0b01ba0c5c0e99590d8f58bc1b76b272f16'),
+    '1.0.14': ('246aee2c99e9946d6ccec824066b29e5986af9b89d93bc5d29582cff91e7ceee',
+               '87f891209e146e6a91c3b88dd0e1f56a0b7964e06f06f090dfa7ba8f10b58e55'),
 }
 _REPORT_SKILL = 'ergora-evidence-report'
 _REPORT_SKILL_DIGEST = '833bb2f2c9f410baeacd06569862f82dc47e41b0e5c035b87ca744ee6835e91f'
@@ -184,8 +186,8 @@ def test_sync_shared_skill_advances_the_closure_and_preserves_released_installs(
         'root/propose': 'blind_problem_brief',
         'root/review': 'reviewer_factual_manifest',
     }
-    assert old_fork['root']['version'] == '1.0.7'
-    assert new_fork['root']['version'] == '1.0.8'
+    assert old_fork['root']['version'] == '1.0.8'
+    assert new_fork['root']['version'] == '1.0.9'
     assert workflows.preset_leaf_projections_for_root(old_fork['root']) is None
     assert workflows.preset_leaf_projections_for_root(
         old_fork['root'], include_historical=True,
@@ -198,7 +200,7 @@ def test_sync_shared_skill_advances_the_closure_and_preserves_released_installs(
         'root': old_fork['root'],
         'leaf_projections_sha256': canonical_sha256(expected_fork_projections),
     }
-    assert len(fork_hist['bindings']) == 8
+    assert len(fork_hist['bindings']) == 9
     assert fork_hist['bodies'] == {canonical_sha256(expected_fork_projections): expected_fork_projections}
 
 
@@ -256,7 +258,8 @@ def test_preset_listing_and_installation_are_offline_cli_operations(tmp_path, ca
     listed = json.loads(capsys.readouterr().out)
     assert listed == workflows.presets()
     available = sorted(path.name for path in (_PRESETS_ROOT / "skills").iterdir() if (path / "SKILL.md").is_file())
-    assert "ergora-security-review" in available and all(item["available_shared_skills"] == available for item in listed)
+    assert len(available) == 11 and "ergora-security-review" in available
+    assert all(item["available_shared_skills"] == available for item in listed)
     assert not home.exists()
     assert main([*command, 'install-preset', _SPECIALIST_PRESET]) == 0
     assert json.loads(capsys.readouterr().out)['runtime'] == 'proposal-leaves'
@@ -654,15 +657,15 @@ def test_training_optimization_specialists_compiles_seven_leaf_four_stage_dag_an
     graph = workflows.inspect_manifest(manifest, material=True)['composition']
     extracted = _scheduler.extract_leaves(graph)
     expected_leaves = [
-        ('root/probe/inventory', 'ergora-runtime-probe-analyst', '1.0.5', 'performance-analyst', []),
-        ('root/specialists/kernels-compile', 'ergora-domain-kernels-compile-analyst', '1.0.6', 'kernel-tuner', ['root/probe/inventory']),
-        ('root/specialists/moe-comm', 'ergora-domain-moe-comm-analyst', '1.0.6', 'performance-analyst', ['root/probe/inventory']),
-        ('root/specialists/parallel-memory', 'ergora-domain-parallel-memory-analyst', '1.0.6', 'performance-analyst', ['root/probe/inventory']),
-        ('root/specialists/pipeline-schedule', 'ergora-domain-pipeline-schedule-analyst', '1.0.5', 'performance-analyst', ['root/probe/inventory']),
+        ('root/probe/inventory', 'ergora-runtime-probe-analyst', '1.0.6', 'performance-analyst', []),
+        ('root/specialists/kernels-compile', 'ergora-domain-kernels-compile-analyst', '1.0.7', 'kernel-tuner', ['root/probe/inventory']),
+        ('root/specialists/moe-comm', 'ergora-domain-moe-comm-analyst', '1.0.7', 'performance-analyst', ['root/probe/inventory']),
+        ('root/specialists/parallel-memory', 'ergora-domain-parallel-memory-analyst', '1.0.7', 'performance-analyst', ['root/probe/inventory']),
+        ('root/specialists/pipeline-schedule', 'ergora-domain-pipeline-schedule-analyst', '1.0.6', 'performance-analyst', ['root/probe/inventory']),
         (
             'root/design/synthesize',
             'ergora-experiment-designer',
-            '2.1.10',
+            '2.1.11',
             'experiment-planner',
             [
                 'root/probe/inventory',
@@ -675,7 +678,7 @@ def test_training_optimization_specialists_compiles_seven_leaf_four_stage_dag_an
         (
             'root/measurement/review',
             'ergora-measurement-reviewer',
-            '2.0.15',
+            '2.0.16',
             'reviewer',
             [
                 'root/probe/inventory',
@@ -698,7 +701,7 @@ def test_training_optimization_specialists_compiles_seven_leaf_four_stage_dag_an
     assert directions == sorted(set(directions)) and 'fsdp-sharding' in directions
     assert 'fsdp-sharding' in coverage['optional_domain_groups']['parallel-memory']['direction_ids']
     assert 'megatron-fsdp' not in json.dumps(coverage)
-    assert canonical_sha256(coverage) == '87f891209e146e6a91c3b88dd0e1f56a0b7964e06f06f090dfa7ba8f10b58e55'
+    assert canonical_sha256(coverage) == 'd8feb917a7257de0866a068da28438333cad7c190d82c4a2376504d9e2faafcd'
     declared = {
         leaf['path']: (leaf['agent_id'], leaf['agent_version'], leaf['role'], leaf['depends_on'])
         for leaf in coverage['required_leaves']
@@ -1102,7 +1105,7 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
     state = State(tmp_path / 'state')
     recipe = workflows.install_preset(state, 'dev-loop')
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-dev-loop', '1.0.7')
+    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-dev-loop', '1.0.8')
     assert workflows.presets_by_id()['dev-loop']['revise_from'] == 'root/develop'
     assert recipe['workflows'] == [root]
 
@@ -1134,8 +1137,8 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
     expected_astra_exec_min = {'tool': 'codex', 'model': 'gpt-6.3-astra', 'reasoning_effort': 'high'}
     expected_astra_exec = {**expected_astra_exec_min, 'sandbox': 'current-container'}
     for leaf, agent_id, expected_ver, expected_req, expected_min in (
-        (develop, 'ergora-dev-implementer', '1.0.4', expected_astra_exec, expected_astra_exec_min),
-        (review, 'ergora-dev-reviewer', '1.0.5', expected_gemini, expected_gemini),
+        (develop, 'ergora-dev-implementer', '1.0.5', expected_astra_exec, expected_astra_exec_min),
+        (review, 'ergora-dev-reviewer', '1.0.6', expected_gemini, expected_gemini),
     ):
         assert (leaf['ref']['id'], leaf['ref']['version']) == (agent_id, expected_ver)
         assert leaf['backend_request'] == expected_req
@@ -1360,7 +1363,7 @@ def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(t
     assert workflows.install_preset(state, 'training-optimization-fork') == recipe
     root = recipe['root']
     assert (recipe['runtime'], root['id'], root['version']) == (
-        'optimization-loop', 'ergora-training-optimization-fork', '1.0.7',
+        'optimization-loop', 'ergora-training-optimization-fork', '1.0.8',
     )
     assert recipe['workflows'] == [root]
 
@@ -1587,7 +1590,7 @@ def test_troubleshoot_loop_freezes_three_leaf_diagnose_develop_review_and_auto_r
     recipe = workflows.install_preset(state, 'troubleshoot-loop')
     assert workflows.install_preset(state, 'troubleshoot-loop') == recipe
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-troubleshoot-loop', '1.0.3')
+    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-troubleshoot-loop', '1.0.4')
     assert workflows.presets_by_id()['troubleshoot-loop']['revise_from'] == 'root/develop'
     assert recipe['workflows'] == [root]
 
@@ -1679,3 +1682,26 @@ def test_troubleshoot_loop_freezes_three_leaf_diagnose_develop_review_and_auto_r
         options=engine.StartOptions(auto_advance=False),
     )
     assert 'repo_view' not in dev_admitted['initial_context']
+
+
+@pytest.mark.parametrize(('damage', 'error'), [
+    ('crlf', 'LF only'), ('newline', 'trailing newline'), ('frontmatter', 'description'),
+    ('heading', 'Markdown heading'), ('bytes', 'exceeds 1800'), ('link', 'missing Skill file'),
+    ('asset', 'missing Skill file'), ('duplicate', 'duplicate paragraph'),
+])
+def test_skill_hygiene_rejects_invalid_updates(preset_copy, damage, error):
+    skill = preset_copy / 'skills' / 'ergora-mr-compaction' / 'SKILL.md'
+    if damage == 'duplicate':
+        skill = preset_copy / 'agents/ergora-dev-implementer/skills/ergora-dev-implementer/SKILL.md'
+        peer = preset_copy / 'skills/ergora-dev-refactor/SKILL.md'
+        for path in (skill, peer):
+            path.write_bytes(path.read_bytes().split(b'\n---\n', 1)[0] + b'\n---\nCopied rule.\n')
+    else:
+        raw = skill.read_bytes()
+        skill.write_bytes({
+            'crlf': raw.replace(b'\n', b'\r\n'), 'newline': raw.rstrip(),
+            'frontmatter': raw.replace(b'description:', b'other:'), 'heading': raw.replace(b'## ', b''),
+            'bytes': raw + ('界' * 100).encode() + b'\n', 'link': raw + b'[missing](./guide.md)\n',
+            'asset': raw + b'`assets/template.md`\n',
+        }[damage])
+    assert error in _sync_presets('--check-changed-skills', '--base', 'HEAD', '--root', preset_copy, expected=2)

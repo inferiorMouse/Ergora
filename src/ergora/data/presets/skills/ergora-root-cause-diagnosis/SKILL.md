@@ -2,6 +2,8 @@
 name: ergora-root-cause-diagnosis
 description: Diagnose and fix reproducible failures via RED repro, competing-hypothesis falsification, and verified upstream remedies.
 ---
+## Repro
+
 
 Record the failing caller, candidate, input and first observable divergence. Before editing production code, inspect read-only, query original traces or receipts, and build a fast deterministic RED repro asserting the exact symptom (minimize load-bearing steps; amplify flakes via loop/seed/concurrency; keep the un-minimized command). If environment-blocked, stop cleanly without guessing and report tried commands plus missing capability.
 

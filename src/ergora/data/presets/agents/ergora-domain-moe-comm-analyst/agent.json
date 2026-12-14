@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-domain-moe-comm-analyst",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "description": "Screen MoE dispatchers, MoE communication overlap, and TP/DP/PP communication overlap from probe evidence.",
   "roles": [
     "performance-analyst",
@@ -29,7 +29,7 @@
       "id": "ergora-optimization-evidence-skill",
       "kind": "skill",
       "path": "skills/ergora-optimization-evidence",
-      "digest": "c782aeb1dee1e3851c411abd15167068868a04bf634b9ecf38c58a04907cad60"
+      "digest": "4b43e6aadf10f48008dd3730a1522051ab8507cd6e10f3c64675fc3cc127af75"
     },
     {
       "id": "ergora-domain-moe-comm-analyst-skill",

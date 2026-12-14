@@ -4,6 +4,7 @@ import argparse
 import difflib
 import io
 import json
+import re
 import shutil
 import stat
 import subprocess
@@ -12,6 +13,7 @@ import tarfile
 import tempfile
 from graphlib import TopologicalSorter
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 from ergora.definitions import bundles, skills, workflows
 from ergora.identity import canonical_sha256, sha256_bytes
@@ -22,9 +24,72 @@ PRESETS = Path('src/ergora/data/presets')
 Key = tuple[str, str]
 
 
-def committed_presets(destination: Path) -> Path:
+# Explicit exceptions to the shared (2500) and embedded (4000) defaults.
+SKILL_LIMITS = {
+    'ergora-mr-compaction': 1800,
+    'ergora-dev-implementer': 3200,
+    'ergora-dev-reviewer': 4500,
+    'ergora-template-forge': 4500,
+    'ergora-evidence-report': 4127,
+    'ergora-optimization-report': 5114,
+    'ergora-training-flow-map': 5370,
+    'ergora-measurement-reviewer': 6249,
+    'ergora-optimization-executor': 4102,
+    'ergora-pretraining-reviewer': 6044,
+    'ergora-posttraining-reviewer': 6533,
+}
+
+
+def check_skill_files(directory: Path, body: str) -> None:
+    links = re.findall(r'\]\(\s*(<[^>]+>|[^\s)]+)|^\s*\[[^\]]+\]:\s*(\S+)', body, re.M)
+    targets = {link or reference for link, reference in links}
+    targets.update(re.findall(r'(?<![\w/])((?:assets|references|scripts)/[\w./-]+\.[\w-]+)(?![\w-]| --)', body))
+    for target in sorted(targets):
+        url = urlsplit(target.strip('<>'))
+        if url.scheme or url.netloc or not url.path:
+            continue
+        relative = unquote(url.path).removeprefix('./')
+        if not (directory / bundles.relative_path(relative)).is_file():
+            raise ValueError(f'{directory.name}: missing Skill file {relative}')
+
+
+def skill_paragraphs(path: Path, root: Path, baseline: Path) -> set[str]:
+    raw = path.read_bytes()
+    name = path.parent.name
+    if b'\r' in raw or not raw.endswith(b'\n'):
+        raise ValueError(f'{name}: require LF only and a trailing newline')
+    text = raw.decode('utf-8')
+    meta = skills.parse_metadata(text)
+    if meta['name'] != name or not meta['description'].strip():
+        raise ValueError(f'{name}: invalid Skill name or description')
+    body = text.split('\n---\n', 1)[1]
+    if len(raw) >= 1024 and not re.search(r'^#{1,6}[ \t]+\S', body, re.M):
+        raise ValueError(f'{name}: missing Markdown heading')
+    default = 2500 if path.parent.parent == root / 'skills' else 4000
+    limit = SKILL_LIMITS.get(name, default)
+    previous = baseline / path.relative_to(root)
+    if previous.is_file() and limit > default and name not in {'ergora-dev-reviewer', 'ergora-template-forge'}:
+        limit = min(limit, max(default, previous.stat().st_size))
+    if len(raw) > limit:
+        raise ValueError(f'{name}: {len(raw)} bytes exceeds {limit}')
+    check_skill_files(path.parent, body)
+    return {p.strip() for p in re.split(r'\n[ \t]*\n', body) if p.strip() and not p.startswith('#')}
+
+
+def check_skills(root: Path, baseline: Path) -> None:
+    paragraphs = {path.parent: skill_paragraphs(path, root, baseline) for path in sorted(root.rglob('SKILL.md'))}
+    for manifest in sorted(root.glob('agents/*/agent.json')):
+        shared = [root / bundles.relative_path(item['path']) for item in bundles.read_json(manifest)['resources']
+                  if item['kind'] == 'skill']
+        for local in sorted(manifest.parent.glob('skills/*')):
+            for source in shared:
+                if source in paragraphs and paragraphs[local] & paragraphs[source]:
+                    raise ValueError(f'{local.name}: duplicate paragraph from {source.name}')
+
+
+def committed_presets(destination: Path, ref: str = 'HEAD') -> Path:
     archive = subprocess.run(
-        ['git', '-c', 'core.autocrlf=false', '-c', 'tar.umask=0000', 'archive', '--format=tar', f'HEAD:{PRESETS.as_posix()}'],
+        ['git', '-c', 'core.autocrlf=false', '-c', 'tar.umask=0000', 'archive', '--format=tar', '--', f'{ref}:{PRESETS.as_posix()}'],
         cwd=REPO, capture_output=True, check=False,
     )
     if archive.returncode:
@@ -251,6 +316,7 @@ def sync(root: Path, baseline: Path | None, scratch: Path, *, write: bool) -> in
     if is_link(root) or any(is_link(path) for path in root.rglob('*')):
         raise ValueError('Preset sources must be ordinary directories and files')
     staged = Path(shutil.copytree(root, scratch / 'candidate', symlinks=True))
+    check_skills(staged, baseline)
     originals = {path: path.read_bytes() for path in [*manifests(staged).values(), staged / 'presets.json']}
     refs = sync_definitions(staged, released)
     sync_catalog(staged, refs, baseline, released)
@@ -262,12 +328,17 @@ def main() -> int:
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument('--check', action='store_true', help='show stale pins and exit nonzero if any differ')
     action.add_argument('--write', action='store_true', help='update pins and advance changed definitions by one patch')
+    action.add_argument('--check-changed-skills', action='store_true', help='verify Skill changes and dependent pins against --base')
+    parser.add_argument('--base', help='Git ref for --check-changed-skills')
     parser.add_argument('--root', type=Path, default=REPO / PRESETS, help='preset source directory')
     parser.add_argument('--baseline', type=Path, help='immutable release preset directory (default: Git HEAD)')
     args = parser.parse_args()
+    if args.check_changed_skills != bool(args.base) or (args.base and args.baseline):
+        parser.error('use --check-changed-skills with --base REF and without --baseline')
     try:
         with tempfile.TemporaryDirectory(prefix='preset-sync-') as scratch:
-            return sync(args.root.resolve(), args.baseline, Path(scratch).resolve(), write=args.write)
+            baseline = committed_presets(Path(scratch) / 'base', args.base) if args.base else args.baseline
+            return sync(args.root.resolve(), baseline, Path(scratch).resolve(), write=args.write)
     except (KeyError, OSError, TypeError, ValueError) as error:
         parser.exit(2, f'preset sync: {error}\n')
 

@@ -11,6 +11,7 @@ Form a concise living contract before mutating code: acceptance criteria & non-g
 ## 2. Atomic vertical slice and RED->GREEN execution
 
 - Add or update a failing regression test through the **real caller or entrypoint** (RED) before or alongside fixing behavior.
+- Prefer real boundary callers, independent oracles, shared fakes, and focused parameterized tables over copied setup, private mocks, or mega-test accretion.
 - Implement the minimal change at the semantic owner (GREEN), migrate affected callers, handle error/cleanup paths without silent swallowing or partial-state corruption, and remove dead shims or temporary probes.
 - Run relevant unit/integration tests and static checks during iteration and fix every failure before committing.
 

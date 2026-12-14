@@ -2,6 +2,8 @@
 name: ergora-optimization-evidence
 description: Evidence and claim discipline for read-only optimization proposals, cross-domain blockers, and measured acceptance.
 ---
+## Evidence scope
+
 
 Read the supplied task, ancestor material, and predecessor originals. Stay read-only, keep responses concise, and fit successor-needed evidence well inside downstream compiled byte budgets.
 Explore bottlenecks freely within granted probes without mid-run approval. Label profiled runs and timings `exploratory`.

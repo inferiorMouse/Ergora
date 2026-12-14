@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-troubleshoot-loop",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Closed-loop Stage-2 troubleshooting pairing an upfront read-only diagnostician/planner with a workspace executor and an independent host-evidence-bound read-only reviewer.",
   "resources": [
     {
@@ -51,8 +51,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-root-cause-diagnostician",
-        "version": "1.0.2",
-        "digest": "cf3101e644bec0918084a3e56ed5a709d9306105499e4d50f7c156805f11cfdc"
+        "version": "1.0.3",
+        "digest": "44bce5b60dee9a76f0e3e3a89792e404a6588bb536c451ab8dda085e0c7de785"
       },
       "role": "inspector",
       "depends_on": [],
@@ -76,8 +76,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-dev-implementer",
-        "version": "1.0.4",
-        "digest": "4a8e94ccd859ed7b2c25e7266bece09f236fc4e632b87fa052344bdbc7676290"
+        "version": "1.0.5",
+        "digest": "0a8992a3d7363ca80ac9d59f1a5a725d057291ac60022e794b5aa1e7ddef1bb1"
       },
       "role": "implementer",
       "depends_on": [
@@ -113,8 +113,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-dev-reviewer",
-        "version": "1.0.5",
-        "digest": "dd77023ed4530334e83e4247723a299f4de75ec75bd3ffff09f2b6e5dd786a51"
+        "version": "1.0.6",
+        "digest": "10f9b8a9a9b71ce3b3dd2b4ab90f2ae5f5854856a017c0cfff93a0f88de9969f"
       },
       "role": "reviewer",
       "review_requirement": "required",

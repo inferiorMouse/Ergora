@@ -1787,6 +1787,7 @@ def test_benchmark_observer_replays_only_pinned_tool_output(observer_run, change
 @pytest.mark.parametrize("name,terms", [
     ("ergora-root-cause-diagnosis", ("caller", "probe", "matched control", "receipt", "unresolved", "untested remedy")),
     ("ergora-design-rfc-review", ("real caller", "failure path", "rollback", "accept, revise or defer")),
+    ("ergora-mr-compaction", ("GREEN(H0)", "GREEN(candidate)", "independent oracle", "negative tests")),
 ])
 def test_lightweight_shared_skill(name, terms):
     from importlib.resources import files
@@ -2095,3 +2096,27 @@ def test_replay_waits_for_inflight_token_refund(base, monkeypatch):
                              send=send)
     assert {path: row["tokens"] for path, row in result["leaves"].items()} == {"root/left": 3, "root/right": 3}
     assert budget.tokens == 34
+
+
+@pytest.mark.parametrize(('leaf', 'candidate', 'equivalent'), [
+    ('root/develop', 'return flag is True', True),
+    ('root/review', 'return flag is not False', False),
+])
+def test_compaction_preserves_fail_closed_boundary(tmp_path, leaf, candidate, equivalent):
+    """Exercise clean wrapper removal and a shorter path admitting missing authorization."""
+    from ergora.definitions import workflows
+
+    name = 'ergora-mr-compaction'
+    frozen = tmp_path / 'skills'
+    workflows.stage_leaf_skills(frozen, {leaf: [name]}, indexed_leaves={'root/develop', 'root/review'})
+    bindings = json.loads((frozen / 'bindings.json').read_bytes())
+    assert bindings['leaves'] == {leaf: [name]}
+    assert skill_assets.digest_tree(frozen / name)[0] == bindings['trees'][name]['tree_digest']
+
+    def characterize(body):
+        program = f'def allow(flag):\n    {body}\nprint([allow(x) for x in (True, False, None)])'
+        return subprocess.check_output([sys.executable, '-c', program], cwd=tmp_path)
+
+    baseline = characterize('def authorized(): return flag is True\n    return authorized()')
+    assert baseline == b'[True, False, False]\n'
+    assert (characterize(candidate) == baseline) is equivalent

@@ -2,6 +2,8 @@
 name: ergora-design-rfc-review
 description: Review an RFC before committing to a new interface, ownership boundary or hard-to-reverse change.
 ---
+## Trace the decision
+
 
 Trace one real caller from entry point to the owner of the behavior. State the caller's decision, current outcome and cheapest observation that would justify changing it. Check the candidate revision and its live callers before relying on a diagram or prior decision.
 

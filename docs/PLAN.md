@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+Development and troubleshooting loops support [opt-in compaction](delivery/bundled-presets.md) per leaf.
+
 Review planning, offline preflight and workspace recovery passed [integrated source checks](delivery/foundation-hardening.md#review-and-workspace-integration).
 
 After an interruption, Autopilot can seal surviving writer evidence and retry a transient read-only stream failure once. [Recovery checks](delivery/graph-execution.md) passed locally.

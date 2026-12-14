@@ -2,8 +2,10 @@
 name: ergora-training-flow-map
 description: Trace a supplied training or rollout algorithm, execution dependencies and state lifetimes to test redundancy hypotheses.
 ---
+## Map
 
-Inventory the request, ancestors, source/callers, resolved config and original reports against commit tables and full blobs. Mark missing/external code. Separate supplied files from repo coverage, declared from effective config, facts from inference and runtime evidence. Use the existing readonly proposal envelope. When both `baseline.raw_sha256` and `source.source_sha256` are supplied, `artifacts.response` must contain a JSON string encoding exactly this object:
+
+Inventory request, ancestors, source/callers, resolved config and original reports against commit tables and full blobs. Mark missing/external code. Separate supplied files from repo coverage, declared from effective config, facts from inference and runtime evidence. Use the readonly proposal envelope. When both `baseline.raw_sha256` and `source.source_sha256` are supplied, `artifacts.response` must contain a JSON string encoding exactly this object:
 
 ```json
 {"schema_version":1,"kind":"training-flow-map","map":"<Markdown map>","baseline_sha256":"<baseline.raw_sha256>","source_sha256":"<source.source_sha256>"}
