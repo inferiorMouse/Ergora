@@ -86,3 +86,17 @@ def test_summary_envelope_respects_budget_with_wide_rank():
     out = evidence._summary(db, 100, int("9" * 200))
     assert len(out.encode("utf-8")) <= 40960
     assert json.loads(out)["omitted_metrics"] == 1
+
+
+def test_aggregate_evidence_handles_headerless_csv_and_ignores_info_xtrace(tmp_path):
+    archive, out = tmp_path / "raw", tmp_path / "agg"
+    archive.mkdir()
+    (archive / "physical0.csv").write_text("2026-12-15, 0, 127794, 100.0\n2026-12-15, 0, 128000, 99.5\n", encoding="utf-8")
+    (archive / "rank0.log").write_text("+ echo '[INFO] NCCL diagnostics: dump_on_timeout=1'\n[INFO] NCCL healthy\n", encoding="utf-8")
+    (archive / "rank3.log").write_text("RuntimeError: CUDA out of memory\n", encoding="utf-8")
+    evidence.aggregate_evidence(archive, out)
+    summary = json.loads((out / "telemetry_summary.json").read_bytes())
+    assert " 0" not in summary["metrics"] and "0" not in summary["metrics"]
+    assert summary["metrics"]["col_2"]["max"] == 128000.0
+    assert summary["first_failing_rank"] == 3
+    assert "First failure in scan order · rank3.log" in (out / "logs_summary.md").read_text(encoding="utf-8")

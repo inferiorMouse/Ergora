@@ -349,7 +349,10 @@ def render_workspace_receipt_lines(
     if stat_text := receipt.get("round_diff_stat"):
         lines.append("    Round Diff Stat: " + " | ".join(line.strip() for line in str(stat_text).splitlines()[-4:]))
     if receipt.get("evidence_manifest_sha256"):
-        lines.append(f"    Read workspace/evidence-{receipt['agent_run_id']}/INDEX.md for individual files and queries.")
+        lines.append(
+            f"    Use workspace/evidence-{receipt['agent_run_id']}/INDEX.md to inspect individual raw files; "
+            f"this does not replace reading {receipt['artifact_uri']} contiguously from offset 0 to EOF."
+        )
     if files:
         file_summary = ", ".join(
             f"{item['path']} ({item['bytes']}B{', omitted' if item.get('included') is False else ''})"
@@ -358,7 +361,7 @@ def render_workspace_receipt_lines(
         lines.append(f"    Captured Raw Logs ({len(files)}): {file_summary}")
     lines.extend(f"    {notice}" for notice in ws_report._capture_notice(receipt))
     lines.append(
-        f"    {ws_report._CAPTURE_TITLE} (read/grep via task-mcp): "
+        f"    {ws_report._CAPTURE_TITLE} (read contiguously from offset 0 to EOF via task-mcp): "
         f"uri={receipt['artifact_uri']} bytes={receipt['artifact_size']} sha256={receipt['artifact_sha256']}"
     )
     if isinstance(receipt.get("workspace_repo_view"), dict):

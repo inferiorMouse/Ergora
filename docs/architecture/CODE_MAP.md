@@ -5,7 +5,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 > **Do not edit manually.** Generated deterministically from `src/ergora/**/*.py` by `scripts/dev/gen_code_map.py` and verified by `tests/test_repo_governance.py`.
 > Check this map before proposing new helpers, resolvers, CLI commands, or subsystems to avoid re-implementing existing capabilities.
 
-- **Tracked Python modules**: `277` files (`96,268` lines)
+- **Tracked Python modules**: `277` files (`96,284` lines)
 - **Packages**: `(root)`, `agents`, `autopilot`, `configuration`, `data`, `definitions`, `development`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `issues`, `operations`, `runtime`, `storage`
 
 ## `(root)` (4 files, 33 lines)
@@ -126,7 +126,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/agents/workflow_tools.py`** (120 lines) — Installed tool operations shared by standalone graph execution and its catalog.
   - Public: `operation_identity()` (L17), `resolve()` (L46), `is_read_only_analyzer()` (L53), `catalog_nodes()` (L59), `admit_tools()` (L92)
 
-## `autopilot` (72 files, 30,678 lines)
+## `autopilot` (72 files, 30,681 lines)
 
 - **`src/ergora/autopilot/__init__.py`** (1 lines)
 - **`src/ergora/autopilot/_acceptance.py`** (303 lines) — Aggregate verified leaf receipts, review provenance and acceptance checks.
@@ -232,7 +232,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `class ToolEnded` (L36), `grant_clock()` (L49), `remaining_budget()` (L55), `submit_exploratory_probe()` (L68), `selection()` (L113), `request()` (L120), ... (+11 more)
 - **`src/ergora/autopilot/workspace/__init__.py`** (0 lines)
 - **`src/ergora/autopilot/workspace/acceptance.py`** (287 lines) — Host acceptance, post-command observations and durable outcome recording.
-- **`src/ergora/autopilot/workspace/capture.py`** (372 lines) — Observe a writer attempt, run independent acceptance and seal evidence.
+- **`src/ergora/autopilot/workspace/capture.py`** (375 lines) — Observe a writer attempt, run independent acceptance and seal evidence.
   - Public: `capture_round_evidence()` (L185), `render_workspace_receipt_lines()` (L313)
 - **`src/ergora/autopilot/workspace/cleanup.py`** (200 lines) — Identity-checked, descriptor-bounded cleanup of materialized trees.
 - **`src/ergora/autopilot/workspace/drops.py`** (464 lines) — Bounded discovery, prioritization and race-safe sampling of dropped evidence.
@@ -481,13 +481,13 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/issues/writebacks.py`** (448 lines) — Explicit candidate writebacks; native observations never replace a send receipt.
   - Public: `prepare()` (L260), `prepare_label()` (L264), `status()` (L328), `send()` (L346), `observe()` (L402), `validate_storage()` (L434)
 
-## `operations` (5 files, 1,712 lines)
+## `operations` (5 files, 1,725 lines)
 
 - **`src/ergora/operations/__init__.py`** (0 lines)
 - **`src/ergora/operations/backups.py`** (842 lines) — Offline state snapshots; canonical records and their absolute paths stay intact.
   - Public: `info()` (L421), `recovery_scope()` (L523), `verify()` (L714), `create()` (L740), `restore()` (L810)
-- **`src/ergora/operations/evidence.py`** (280 lines) — Summarize local telemetry without changing or executing archive contents.
-  - Public: `aggregate_evidence()` (L264)
+- **`src/ergora/operations/evidence.py`** (293 lines) — Summarize local telemetry without changing or executing archive contents.
+  - Public: `aggregate_evidence()` (L277)
 - **`src/ergora/operations/services.py`** (377 lines) — Explicit local service operations; Supervisor owns process lifetime and logs.
   - Public: `status()` (L94), `local_temporal_recovery()` (L102), `control()` (L182), `logs()` (L321)
 - **`src/ergora/operations/tools.py`** (213 lines) — Tool catalog and project readiness; selection never changes the reference runtime.

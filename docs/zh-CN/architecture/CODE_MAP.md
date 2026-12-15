@@ -5,7 +5,7 @@
 > **请勿手工编辑。** 本文件由 `scripts/dev/gen_code_map.py` 基于 `src/ergora/**/*.py` 的 Python AST 确定性生成，并受 `tests/test_repo_governance.py` 门禁校验。
 > 新增辅助函数、解析器、CLI 子命令或子系统前，请先核对本图以确认是否已有现成实现。
 
-- **追踪 Python 模块**：`277` 个文件（`96,268` 行）
+- **追踪 Python 模块**：`277` 个文件（`96,284` 行）
 - **子包列表**：`(root)`, `agents`, `autopilot`, `configuration`, `data`, `definitions`, `development`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `issues`, `operations`, `runtime`, `storage`
 
 ## `(root)`（4 个文件，33 行）
@@ -126,7 +126,7 @@
 - **`src/ergora/agents/workflow_tools.py`**（120 行）
   - 公开符号：`operation_identity()` (L17), `resolve()` (L46), `is_read_only_analyzer()` (L53), `catalog_nodes()` (L59), `admit_tools()` (L92)
 
-## `autopilot`（72 个文件，30,678 行）
+## `autopilot`（72 个文件，30,681 行）
 
 - **`src/ergora/autopilot/__init__.py`**（1 行）
 - **`src/ergora/autopilot/_acceptance.py`**（303 行）
@@ -232,7 +232,7 @@
   - 公开符号：`class ToolEnded` (L36), `grant_clock()` (L49), `remaining_budget()` (L55), `submit_exploratory_probe()` (L68), `selection()` (L113), `request()` (L120)，…（另 11 项）
 - **`src/ergora/autopilot/workspace/__init__.py`**（0 行）
 - **`src/ergora/autopilot/workspace/acceptance.py`**（287 行）
-- **`src/ergora/autopilot/workspace/capture.py`**（372 行）
+- **`src/ergora/autopilot/workspace/capture.py`**（375 行）
   - 公开符号：`capture_round_evidence()` (L185), `render_workspace_receipt_lines()` (L313)
 - **`src/ergora/autopilot/workspace/cleanup.py`**（200 行）
 - **`src/ergora/autopilot/workspace/drops.py`**（464 行）
@@ -481,13 +481,13 @@
 - **`src/ergora/issues/writebacks.py`**（448 行）
   - 公开符号：`prepare()` (L260), `prepare_label()` (L264), `status()` (L328), `send()` (L346), `observe()` (L402), `validate_storage()` (L434)
 
-## `operations`（5 个文件，1,712 行）
+## `operations`（5 个文件，1,725 行）
 
 - **`src/ergora/operations/__init__.py`**（0 行）
 - **`src/ergora/operations/backups.py`**（842 行）
   - 公开符号：`info()` (L421), `recovery_scope()` (L523), `verify()` (L714), `create()` (L740), `restore()` (L810)
-- **`src/ergora/operations/evidence.py`**（280 行）
-  - 公开符号：`aggregate_evidence()` (L264)
+- **`src/ergora/operations/evidence.py`**（293 行）
+  - 公开符号：`aggregate_evidence()` (L277)
 - **`src/ergora/operations/services.py`**（377 行）
   - 公开符号：`status()` (L94), `local_temporal_recovery()` (L102), `control()` (L182), `logs()` (L321)
 - **`src/ergora/operations/tools.py`**（213 行）

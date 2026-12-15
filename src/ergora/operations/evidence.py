@@ -22,8 +22,10 @@ from ergora.storage.assets import fixed_directory, is_link, open_windows_nofollo
 
 _ERROR = re.compile(
     r"Traceback|\bOOM\b|CUDA out of memory|RuntimeError|\bERROR\b|nccl(?:Unhandled|System|Internal|Invalid|Remote)"
-    r"|\bNCCL\s+(?:WARN|FATAL)\b|\bNCCL\b(?!\s+INFO\b).*(?:error|fail|timeout|watchdog|abort)", re.I,
+    r"|\bNCCL\s+(?:WARN|FATAL)\b|\bNCCL\b(?!\s+INFO\b).*(?:\berror\b|\bfail(?:ed|ure)?\b|\btimed?\s*out\b|\bwatchdog\b|\babort(?:ed)?\b)",
+    re.I,
 )
+_BENIGN_LOG = re.compile(r"^\s*\+\s|\[\s*INFO\s*\]", re.I)
 _RANK = re.compile(r"(?:^|[^a-z])rank[_-]?(\d+)", re.I)
 _MAX_CHILDREN = 32_768
 _MAX_FILES = 250_000
@@ -93,7 +95,18 @@ def _rows(stream: BufferedReader, suffix: str) -> Iterator[dict]:
                     raise ValueError("Expected a telemetry object per line")
                 yield row
     else:
-        yield from csv.DictReader(_lines(stream), delimiter="\t" if suffix == ".tsv" else ",")
+        rows = csv.reader(_lines(stream), delimiter="\t" if suffix == ".tsv" else ",")
+        first = next(rows, None)
+        if not first:
+            return
+        cleaned = [cell.strip() for cell in first]
+        if sum(_number(cell) is not None for cell in cleaned) * 2 >= len(cleaned):
+            header = [f"col_{idx}" for idx in range(len(cleaned))]
+            yield dict(zip(header, cleaned, strict=True))
+        else:
+            header = cleaned
+        for row in rows:
+            yield {key: value for key, value in zip(header, row, strict=False) if key}
 
 
 def _number(value: Any) -> float | None:
@@ -130,7 +143,7 @@ def _log(stream: BufferedReader, name: str, logs: dict, limit: int) -> None:
         stream.seek(0)
     for chunk in iter(lambda: stream.readline(65536), b""):
         line = chunk.decode("utf-8", "replace")
-        if _ERROR.search(line):
+        if not _BENIGN_LOG.search(line) and _ERROR.search(line):
             key = re.sub(r"0x[0-9a-f]+|\d+", "#", line.strip().lower())[:200]
             errors = logs["errors"]
             if len(errors) < 64 or key in errors:

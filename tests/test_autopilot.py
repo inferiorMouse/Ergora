@@ -9020,6 +9020,27 @@ def test_fenced_run_writes_and_event_callbacks(tmp_path):
         _store.save_run_state(directory, stopped)
 
 
+def test_append_note_allows_retryable_failed_run_and_rejects_stopped(tmp_path):
+    state, _ = _make_project(tmp_path)
+    run = engine.start_run(
+        state,
+        raw_config={"project": "demo-proj", "workflow": "evidence-report", "goal": "Review"},
+        options=engine.StartOptions(leaf_runner=lambda _: {"status": "failed", "error": "transient"}),
+    )
+    assert run["status"] == "failed"
+    noted = engine.append_note(state, run["run_id"], "Read workspace Markdown contiguously to EOF")
+    assert noted["feedback_notes"][-1]["note"] == "Read workspace Markdown contiguously to EOF"
+    active = engine.start_run(
+        state,
+        raw_config={"project": "demo-proj", "workflow": "evidence-report", "goal": "Review"},
+        options=engine.StartOptions(auto_advance=False),
+    )
+    stopped = engine.stop_run(state, active["run_id"])
+    assert stopped["status"] == "stopped"
+    with pytest.raises(engine.AutopilotConflictError, match="Cannot add note to terminal"):
+        engine.append_note(state, active["run_id"], "Too late")
+
+
 def test_opening_and_dispatch_events_roll_back_with_the_run(tmp_path, monkeypatch):
     state, _ = _make_project(tmp_path)
     cfg = {"project": "demo-proj", "workflow": "evidence-report", "goal": "Review"}

@@ -1673,7 +1673,7 @@ def append_note(
     directory = _store.run_dir(state, run_id)
     with _store.state_lock(directory):
         _, run = _store.load_run_state(state, run_id)
-        if run["status"] in TERMINAL_STATUSES:
+        if run["status"] in (TERMINAL_STATUSES - {"failed"}):
             raise AutopilotConflictError(f"Cannot add note to terminal Autopilot run {run_id} (status={run['status']})")
         entry = {"round": run["round"], "source": source, "note": cleaned, "recorded_at": now()}
         run["feedback_notes"].append(entry)
