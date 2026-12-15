@@ -1,0 +1,366 @@
+"""Contract and fail-closed security tests for Skill optional_references progressive disclosure."""
+
+import asyncio
+import hashlib
+import json
+import os
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+from fixtures.git_support import init_git_repo
+
+from ergora.agents import mcp as task_mcp
+from ergora.agents import mcp_audit, mcp_resources, mcp_scope, mcp_view
+from ergora.autopilot import _agent_receipts, engine, observer_input
+from ergora.configuration import projects
+from ergora.configuration import validation as contracts
+from ergora.definitions import skills, workflows
+from ergora.evidence import mcp_cleanup
+from ergora.improvement import retrospectives
+from ergora.storage.assets import canonical_sha256
+from ergora.storage.state import State
+
+
+def _write_skill(directory: Path, name: str, *, optional_refs: list[str] | None = None,
+                 extra_files: dict[str, bytes] | None = None) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    header = [f"name: {name}", "description: Test skill for optional reference disclosure."]
+    if optional_refs is not None:
+        header.append("optional_references:")
+        header.extend(f"  - {item}" for item in optional_refs)
+    (directory / "SKILL.md").write_text("---\n" + "\n".join(header) + "\n---\n\n# Body\n\nCore rule.\n", encoding="utf-8")
+    for rel, content in (extra_files or {}).items():
+        target = directory / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+    return directory
+
+
+def _read_event(run_id: str, uri: str, sha: str, size: int, offset: int, length: int, output_sha: str) -> dict:
+    op = {
+        "attempt": run_id, "commit": None, "tool": "read", "success": True,
+        "uri": uri, "offset": offset, "arguments_sha256": "0" * 64, "output_sha256": output_sha,
+    }
+    return {
+        "method": "tools/call", "success": True, "tool": "read",
+        "operation": op, "operation_sha256": canonical_sha256(op),
+        "read": {"uri": uri, "sha256": sha, "size": size, "offset": offset, "bytes": length},
+    }
+
+
+def _audit_bytes(scope_doc: dict, events: list[dict]) -> bytes:
+    scope_sha = hashlib.sha256(json.dumps(scope_doc, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+    return ("\n".join(json.dumps({**event, "scope_sha256": scope_sha}) for event in events) + "\n").encode("utf-8")
+
+
+@pytest.mark.parametrize("bad_value", [
+    None,
+    "references/a.md",
+    ["assets/a.md"],
+    ["../SKILL.md"],
+    ["references/../SKILL.md"],
+    ["/etc/passwd"],
+    ["references\\a.md"],
+    ["references/"],
+    ["references/a.md", "references/a.md"],
+])
+def test_parse_metadata_rejects_invalid_optional_references(bad_value):
+    frontmatter = {"name": "demo-skill", "description": "Valid description.", "optional_references": bad_value}
+    text = f"---\n{json.dumps(frontmatter)}\n---\n\n# Heading\n"
+    with pytest.raises(ValueError, match="optional reference|optional_references"):
+        skills.parse_metadata(text)
+
+
+def test_metadata_and_retrospective_reject_missing_and_symlinked_optional_references(tmp_path):
+    missing = _write_skill(tmp_path / "missing-skill", "missing-skill", optional_refs=["references/absent.md"])
+    with pytest.raises(ValueError, match="missing declared optional reference"):
+        skills.metadata(missing)
+
+    files = {
+        "SKILL.md": {
+            "text": "---\nname: retro-skill\ndescription: Retro test.\noptional_references:\n  - references/gone.md\n---\n\n# Body\n",
+            "executable_bits": 0,
+        },
+    }
+    with pytest.raises(ValueError, match="missing declared optional reference"):
+        retrospectives._file_manifest(files, "retro-skill")
+
+    if os.name == "posix":
+        outside = tmp_path / "secret.md"
+        outside.write_text("# Secret\n", encoding="utf-8")
+
+        sym_file = _write_skill(tmp_path / "sym-file", "sym-file", optional_refs=["references/card.md"])
+        (sym_file / "references").mkdir()
+        (sym_file / "references" / "card.md").symlink_to(outside)
+        with pytest.raises(ValueError, match="missing declared optional reference"):
+            skills.metadata(sym_file)
+
+        sym_dir = _write_skill(tmp_path / "sym-dir", "sym-dir", optional_refs=["references/card.md"])
+        outside_dir = tmp_path / "outside-refs"
+        outside_dir.mkdir()
+        (outside_dir / "card.md").write_text("# Escaped\n", encoding="utf-8")
+        (sym_dir / "references").symlink_to(outside_dir, target_is_directory=True)
+        with pytest.raises(ValueError, match="missing declared optional reference"):
+            skills.metadata(sym_dir)
+
+        real_skill = _write_skill(
+            tmp_path / "real-skill", "real-skill",
+            optional_refs=["references/card.md"], extra_files={"references/card.md": b"# Ok\n"},
+        )
+        sym_root = tmp_path / "linked-skill"
+        sym_root.symlink_to(real_skill, target_is_directory=True)
+        with pytest.raises(ValueError, match="ordinary directory"):
+            skills.metadata(sym_root)
+
+
+def test_project_skill_optional_references_end_to_end_scope_audit_and_text_only(tmp_path):
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {"README.md": "demo\n"}, message="init")
+    projects.create(state, "demo", repo)
+    recipe = workflows.install_preset(state, "training-optimization-loop")
+    root = recipe["root"]
+    definition = workflows.get(state, root["id"], root["version"])["definition"]
+    grant = {"schema_version": 1, "permissions": definition["permissions"], "limits": definition["limits"]}
+
+    # Build a project PKB skill with 2 optional cards (one empty), plus 1 undeclared mandatory attachment.
+    card_a = b"# Card A\nLine two detail.\nLine three detail.\nLine four detail.\n"
+    card_empty = b""
+    mandatory = b"Mandatory checklist line.\n"
+    skill_src = _write_skill(
+        tmp_path / "custom-pkb",
+        "custom-pkb",
+        optional_refs=["references/card-a.md", "references/card-empty.md"],
+        extra_files={
+            "references/card-a.md": card_a,
+            "references/card-empty.md": card_empty,
+            "references/mandatory.md": mandatory,
+        },
+    )
+    imported = skills.import_bundle(state, "demo", skill_src)
+    selector = f"project:custom-pkb@{imported['digest']}"
+
+    stage = tmp_path / "staged"
+    manifest = tmp_path / "manifest"
+    workflows.stage_leaf_skills(
+        stage, {"root/plan": [selector]}, indexed_leaves={"root/plan"},
+        project_sources={selector: Path(imported["path"])},
+    )
+    workflows.prepare_manifest(state.root, root["id"], root["version"], grant, manifest, leaf_skill_root=stage)
+    checked = workflows.inspect_manifest(manifest, material=True)
+    plan_leaf = next(inst for inst in checked["composition"]["instances"] if inst["path"] == "root/plan")
+    assert "Line two detail." not in plan_leaf["prompt"]
+    assert "Mandatory checklist line." not in plan_leaf["prompt"]
+
+    # When a leaf is NOT indexed (inline=True), mandatory attachments inline while optional_references stay uninlined and optional.
+    inline_stage = tmp_path / "staged-inline"
+    inline_manifest = tmp_path / "manifest-inline"
+    workflows.stage_leaf_skills(
+        inline_stage, {"root/plan": [selector]}, indexed_leaves=set(),
+        project_sources={selector: Path(imported["path"])},
+    )
+    workflows.prepare_manifest(state.root, root["id"], root["version"], grant, inline_manifest, leaf_skill_root=inline_stage)
+    inline_checked = workflows.inspect_manifest(inline_manifest, material=True)
+    inline_plan = next(inst for inst in inline_checked["composition"]["instances"] if inst["path"] == "root/plan")
+    assert "Mandatory checklist line." in inline_plan["prompt"]
+    assert "Line two detail." not in inline_plan["prompt"]
+    inline_input = tmp_path / "inline.input"
+    workflows.prepare_input_from_manifest(inline_manifest, "root/plan", b'{"goal":"Inline check"}', inline_input, 65_536)
+    inline_prepared = workflows.inspect_input(inline_input, material=True)
+    inline_projected = workflows.projected_resources(workflows.input_assets(inline_prepared), inline_plan, {})
+    prefix = f"definitions/shared-skills/custom-pkb/{imported['digest']}"
+    card_a_uri = f"{prefix}/references/card-a.md"
+    card_empty_uri = f"{prefix}/references/card-empty.md"
+    mandatory_uri = f"{prefix}/references/mandatory.md"
+    assert mcp_resources.is_inlined_in_prompt(mandatory_uri, inline_projected[mandatory_uri]) is True
+    assert mcp_resources.is_inlined_in_prompt(card_a_uri, inline_projected[card_a_uri]) is False
+    assert mcp_resources.is_optional_reference(card_a_uri, inline_projected[card_a_uri]) is True
+
+    run_id = "7" * 32
+    prepared_path = tmp_path / f"{run_id}.input"
+    workflows.prepare_input_from_manifest(
+        manifest, "root/plan", b'{"goal":"Test optional references"}', prepared_path, 65_536,
+        inventory_root=tmp_path, manifest_digest=checked["digest"],
+    )
+    prepared = workflows.inspect_input(prepared_path, material=True)
+    uninlined = mcp_scope.uninlined_skill_attachments(workflows.input_assets(prepared), plan_leaf)
+    assert any("mandatory.md" in item for item in uninlined)
+    assert not any("card-a.md" in item or "card-empty.md" in item for item in uninlined)
+    with pytest.raises(ValueError, match="Text-only receipt lacks complete attachment delivery"):
+        observer_input._resources(state, {"input": prepared}, plan_leaf, 1, "text-only")
+
+    scope_path = tmp_path / f"{run_id}.scope.json"
+    frozen = mcp_scope.freeze(prepared, run_id, scope_path, max_response_bytes=9_216)
+    scope_doc = json.loads(scope_path.read_text(encoding="utf-8"))
+    view = mcp_view.ResourceView.load(scope_path, frozen["sha256"])
+
+    # Compact (<65536B) MCP tool metadata also surfaces optional_reference=true guidance for Antigravity scopes.
+    tools = asyncio.run(task_mcp._build_server(view).list_tools())
+    descriptions = {tool.name: tool.description or "" for tool in tools}
+    assert "optional_reference=true" in descriptions["list"]
+    assert "optional_reference=true" in descriptions["read"]
+
+    listed, offset = [], 0
+    while offset is not None:
+        page = view.list(offset=offset)
+        listed.extend(page["files"])
+        offset = page["next_offset"]
+    by_uri = {item["uri"]: item for item in listed}
+    assert by_uri[card_a_uri]["inlined_in_prompt"] is False and by_uri[card_a_uri]["optional_reference"] is True
+    assert by_uri[card_empty_uri]["inlined_in_prompt"] is False and by_uri[card_empty_uri]["optional_reference"] is True
+    assert by_uri[mandatory_uri]["inlined_in_prompt"] is False and "optional_reference" not in by_uri[mandatory_uri]
+
+    # Observable read paging: reading mandatory.md drops required_remaining to 0 without counting optional cards.
+    card_page = view.read(card_a_uri, start_line=2, end_line=2)
+    assert card_page["content"] == "Line two detail.\n" and "unread_ranges" not in card_page
+    mand_page = view.read(mandatory_uri)
+    assert mand_page["required_remaining"] == 0 and mand_page["next_required"] is None
+
+    mand_sha = scope_doc["files"][mandatory_uri]["sha256"]
+    card_a_sha = scope_doc["files"][card_a_uri]["sha256"]
+    card_empty_sha = scope_doc["files"][card_empty_uri]["sha256"]
+
+    # 1) Mixed failure case: intact optional read MUST NOT mask a 1-byte gap on mandatory.md.
+    slice_offset = card_a.index(b"Line two")
+    slice_len = len(b"Line two detail.\n")
+    partial_mand = _read_event(run_id, mandatory_uri, mand_sha, len(mandatory), 0, len(mandatory) - 1, "1" * 64)
+    card_slice_1 = _read_event(run_id, card_a_uri, card_a_sha, len(card_a), slice_offset, slice_len, "2" * 64)
+    with pytest.raises(mcp_audit.IncompleteResourceCoverageError, match="mandatory.md") as exc_info:
+        mcp_audit.verify_reads(
+            scope_doc, _audit_bytes(scope_doc, [partial_mand, card_slice_1]),
+            delivered_output_digests=frozenset({"1" * 64, "2" * 64}),
+        )
+    assert exc_info.value.missing == [{
+        "uri": mandatory_uri, "size": len(mandatory), "covered_bytes": len(mandatory) - 1, "missing_bytes": 1,
+    }]
+
+    # 2) Full mandatory read + 0 optional reads passes cleanly with no optional_references_read entry.
+    full_mand = _read_event(run_id, mandatory_uri, mand_sha, len(mandatory), 0, len(mandatory), "1" * 64)
+    verified_zero_opt = mcp_audit.verify_reads(
+        scope_doc, _audit_bytes(scope_doc, [full_mand]), delivered_output_digests=frozenset({"1" * 64}),
+    )
+    assert set(verified_zero_opt["attachments"]) == {mandatory_uri}
+    assert "optional_references_read" not in verified_zero_opt
+
+    # 3) Overlapping, repeated, and disjoint optional reads compute exact merged union bytes; empty file records read_bytes=0.
+    overlap_start = slice_offset + 5
+    overlap_len = 15  # extends 3 bytes past slice_offset + slice_len
+    disjoint_start = card_a.index(b"Line four")
+    disjoint_len = len(b"Line four detail.\n")
+    card_overlap = _read_event(run_id, card_a_uri, card_a_sha, len(card_a), overlap_start, overlap_len, "3" * 64)
+    card_repeat = _read_event(run_id, card_a_uri, card_a_sha, len(card_a), slice_offset, slice_len, "2" * 64)
+    card_disjoint = _read_event(run_id, card_a_uri, card_a_sha, len(card_a), disjoint_start, disjoint_len, "4" * 64)
+    empty_read = _read_event(run_id, card_empty_uri, card_empty_sha, 0, 0, 0, "5" * 64)
+    expected_union = (overlap_start + overlap_len - slice_offset) + disjoint_len
+    verified_merged = mcp_audit.verify_reads(
+        scope_doc,
+        _audit_bytes(scope_doc, [full_mand, card_slice_1, card_overlap, card_repeat, card_disjoint, empty_read]),
+        delivered_output_digests=frozenset({"1" * 64, "2" * 64, "3" * 64, "4" * 64, "5" * 64}),
+    )
+    assert verified_merged["optional_references_read"] == {
+        card_a_uri: {"sha256": card_a_sha, "size": len(card_a), "read_bytes": expected_union},
+        card_empty_uri: {"sha256": card_empty_sha, "size": 0, "read_bytes": 0},
+    }
+
+    # 4) Tampered/missing native delivery digest on an optional reference read fails closed.
+    with pytest.raises(ValueError, match="Optional reference read lacks intact native delivery"):
+        mcp_audit.verify_reads(
+            scope_doc, _audit_bytes(scope_doc, [full_mand, card_slice_1]),
+            delivered_output_digests=frozenset({"1" * 64}),
+        )
+
+
+def test_optional_only_workspace_writer_retains_mcp_receipt_and_text_only_permits_optional_only(tmp_path):
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {"README.md": "demo\n"}, message="init")
+    projects.create(state, "demo", repo)
+
+    # Optional-only project Skill attached to a workspace-task-mcp writer (dev-loop root/develop, no repo_view/evidence).
+    opt_only = _write_skill(
+        tmp_path / "writer-cards", "writer-cards",
+        optional_refs=["references/card.md"], extra_files={"references/card.md": b"# Card\nHint.\n"},
+    )
+    imported = skills.import_bundle(state, "demo", opt_only)
+    selector = f"project:writer-cards@{imported['digest']}"
+    admitted = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo",
+            "workflow": "dev-loop",
+            "workspace_dir": str(repo),
+            "goal": "Verify optional-only workspace writer keeps MCP receipt verification",
+            "leaf_skills": {"root/develop": [selector]},
+        },
+        options=engine.StartOptions(auto_advance=False),
+    )
+    assert "root/develop" in admitted["admission"]["mandatory_skill_attachments"]
+    dev_leaf = next(leaf for leaf in admitted["leaves"] if leaf["path"] == "root/develop")
+    assert _agent_receipts.requires_mcp_receipt(admitted, dev_leaf) is True
+
+    # Text-only mode still permits an optional-only leaf without mandatory attachments.
+    recipe = workflows.install_preset(state, "training-optimization-loop")
+    root = recipe["root"]
+    definition = workflows.get(state, root["id"], root["version"])["definition"]
+    grant = {"schema_version": 1, "permissions": definition["permissions"], "limits": definition["limits"]}
+    manifest = tmp_path / "manifest"
+    workflows.prepare_manifest(state.root, root["id"], root["version"], grant, manifest)
+    checked = workflows.inspect_manifest(manifest, material=True)
+    plan_leaf = next(inst for inst in checked["composition"]["instances"] if inst["path"] == "root/plan")
+    prepared_path = tmp_path / "plan.input"
+    workflows.prepare_input_from_manifest(
+        manifest, "root/plan", b'{"goal":"Text-only check"}', prepared_path, 65_536,
+        inventory_root=tmp_path, manifest_digest=checked["digest"],
+    )
+    prepared = workflows.inspect_input(prepared_path, material=True)
+    assert mcp_scope.uninlined_skill_attachments(workflows.input_assets(prepared), plan_leaf) == []
+    observer_input._resources(state, {"input": prepared}, plan_leaf, 1, "text-only")
+
+
+def test_operator_evidence_and_non_reference_cannot_spoof_optional_reference():
+    ev_uri = f"operator-evidence/0001/{'a' * 64}.txt"
+    ev_details = {
+        "sha256": "a" * 64, "size": 10,
+        "sources": [{"kind": "operator_evidence", "ordinal": 1, "name": "log.txt", "sha256": "a" * 64, "size": 10, "optional_reference": True}],
+    }
+    assert mcp_resources.is_optional_reference(ev_uri, ev_details) is False
+
+    # Schema rejects optional_reference on operatorEvidenceSource.
+    op_schema = {**mcp_cleanup.SCOPE_SCHEMA["$defs"]["operatorEvidenceSource"], "$defs": mcp_cleanup.SCOPE_SCHEMA["$defs"]}
+    with pytest.raises(ValueError, match="Additional properties are not allowed"):
+        contracts.validate(ev_details["sources"][0], op_schema, "operatorEvidenceSource")
+
+    def_source = {
+        "instance": "root/leaf",
+        "definition": {"kind": "agent", "id": "demo", "version": "1.0.0", "digest": "b" * 64},
+        "resource_id": "demo-skill",
+        "path": "skills/demo",
+        "uri": "definitions/agent/demo/1.0.0/skills/demo",
+        "optional_reference": True,
+    }
+    shared_source = {
+        **def_source,
+        "path": "leaf-skills/demo",
+        "uri": f"definitions/shared-skills/demo/{'c' * 64}",
+    }
+    # Nested assets/references/, non-references/, trailing slash, and unrelated roots are all rejected.
+    for spoofed_uri, source in (
+        ("definitions/agent/demo/1.0.0/skills/demo/assets/template.md", def_source),
+        ("definitions/agent/demo/1.0.0/skills/demo/assets/references/template.md", def_source),
+        (f"definitions/shared-skills/demo/{'c' * 64}/assets/references/template.md", shared_source),
+        ("definitions/agent/other/1.0.0/skills/other/references/card.md", def_source),
+        ("definitions/agent/demo/1.0.0/skills/demo/references/", def_source),
+    ):
+        assert mcp_resources.is_optional_reference(spoofed_uri, {"sources": [source]}) is False, spoofed_uri
+
+    # Valid direct children under <skill_uri>/references/ pass; mixed mandatory+optional sources stay mandatory.
+    emb_ref = "definitions/agent/demo/1.0.0/skills/demo/references/card.md"
+    shared_ref = f"definitions/shared-skills/demo/{'c' * 64}/references/sub/card.md"
+    assert mcp_resources.is_optional_reference(emb_ref, {"sources": [def_source]}) is True
+    assert mcp_resources.is_optional_reference(shared_ref, {"sources": [shared_source]}) is True
+    mandatory_source = deepcopy(def_source)
+    del mandatory_source["optional_reference"]
+    assert mcp_resources.is_optional_reference(emb_ref, {"sources": [def_source, mandatory_source]}) is False
+    assert mcp_resources.is_required_attachment(emb_ref, {"sources": [def_source, mandatory_source]}) is True
+    assert mcp_resources.is_required_attachment(emb_ref, {"sources": [def_source]}) is False

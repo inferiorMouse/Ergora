@@ -11,7 +11,7 @@
       "workflows": [
         "ergora-evidence-report"
       ],
-      "bundle_sha256": "50bb1ca2ff9266127e436d12521d581c06c9301112459ba7fcdbd0c41f9b49fa"
+      "bundle_sha256": "725ab501ffb3090a8e01b8997456febb694a634aea69e32ad2b31ca83e2f586c"
     },
     "engineering-review": {
       "description": "Readonly four-leaf engineering review covering architecture, code quality, behavioral correctness, and test quality.",
@@ -26,11 +26,11 @@
       "workflows": [
         "ergora-orthogonal-review"
       ],
-      "bundle_sha256": "84a11adfc226b31745210c4f6abb65ea76a652aaf3966c3d53cd78d8d8a5da55"
+      "bundle_sha256": "90d504aeb4503cdf6a1fcace3f73ba5aae1972579a0b774227fd44023d7ba4c0"
     },
     "template-forge": {
       "revise_from": "root/author-and-pack",
-      "description": "Closed-loop Stage-2 template authoring, validation, and empirical adversarial stress-testing with an independent read-only auditor.",
+      "description": "Closed-loop template authoring, validation, and empirical adversarial stress-testing with an independent read-only auditor.",
       "runtime": "workspace-loop",
       "root": "ergora-template-forge",
       "agents": [
@@ -40,7 +40,7 @@
       "workflows": [
         "ergora-template-forge"
       ],
-      "bundle_sha256": "b9b224cfc671549d167bc06fac18b5c5d8c7201d4fd4df3eedf944adb8b82433"
+      "bundle_sha256": "aeafb1ad90682bf9ffe57188b7ec51f4db323259134cdedb36514ade799147c9"
     },
     "training-optimization-loop": {
       "revise_from": "root/plan",
@@ -55,7 +55,7 @@
       "workflows": [
         "ergora-training-optimization-loop"
       ],
-      "bundle_sha256": "4cda027546cee705fc4198a933107183d84b1f5c14873cc847c0c51d016379a0"
+      "bundle_sha256": "5cdcd329697253527f00206c93ff101c5db0767a8d27e6504548d8a07a45ac62"
     },
     "training-optimization-fork": {
       "revise_from": "root/calibrate",
@@ -75,11 +75,11 @@
       "workflows": [
         "ergora-training-optimization-fork"
       ],
-      "bundle_sha256": "d3244c9b2fe5403ecbf6b98722746a76e1cd45a703f45ffcca63113c724f53c8"
+      "bundle_sha256": "39c5cc5b740c67a7dfddaae40929c0e2b5a95fdba01a03030535747513e3fb28"
     },
     "dev-loop": {
       "revise_from": "root/develop",
-      "description": "Closed-loop Stage-2 planning, development, and skill-composable troubleshooting pairing an autonomous workspace implementer with an independent host-evidence-bound read-only reviewer.",
+      "description": "Closed-loop planning, development, and skill-composable troubleshooting pairing an autonomous workspace implementer with an independent host-evidence-bound read-only reviewer.",
       "runtime": "workspace-loop",
       "root": "ergora-dev-loop",
       "agents": [
@@ -89,7 +89,7 @@
       "workflows": [
         "ergora-dev-loop"
       ],
-      "bundle_sha256": "9fad0bc3aab1bb7491e5407d7128b1e03632e1ba6abfd7a444c74723046e596c"
+      "bundle_sha256": "ba5c4b4e98ba2071ec26e394a9a06ef988156284b407e1c5c43a14b19e50b48a"
     },
     "troubleshoot-loop": {
       "revise_from": "root/develop",
@@ -104,7 +104,7 @@
       "workflows": [
         "ergora-troubleshoot-loop"
       ],
-      "bundle_sha256": "abbe99a04088ffad328037ca9d8069ac9647868902ac9db39fc8bcabca4c402a"
+      "bundle_sha256": "0e5e54984cc66ee9c3b46d636409cf85067376a6064157fb930fc3c3fb1935a3"
     }
   }
 }

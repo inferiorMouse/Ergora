@@ -20,6 +20,26 @@ def is_inlined_in_prompt(uri: str, details: dict) -> bool:
                for source in details["sources"])
 
 
+def is_optional_reference(uri: str, details: dict) -> bool:
+    """Return True when every source of a non-inlined Skill reference declares it optional under <skill>/references/."""
+    sources = details.get("sources") or ()
+    if not sources or is_inlined_in_prompt(uri, details):
+        return False
+    for source in sources:
+        base = source.get("uri") if "definition" in source and source.get("optional_reference") is True else None
+        if not isinstance(base, str) or not base.startswith("definitions/"):
+            return False
+        prefix = base + "/references/"
+        if not uri.startswith(prefix) or not uri[len(prefix):]:
+            return False
+    return True
+
+
+def is_required_attachment(uri: str, details: dict) -> bool:
+    """Return True when a scoped resource requires mandatory 0..EOF delivery."""
+    return not is_inlined_in_prompt(uri, details) and not is_optional_reference(uri, details)
+
+
 def _check_resource_sources(uri: str, details: dict) -> None:
     sources = details["sources"]
     evidence = [source for source in sources if source.get("kind") == "operator_evidence"]

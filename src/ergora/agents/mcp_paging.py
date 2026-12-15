@@ -24,7 +24,7 @@ def _serialized_response_bytes(payload: dict) -> int:
     return len(json.dumps(payload, indent=2, ensure_ascii=True).encode("utf-8"))
 
 
-def _merge_byte_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+def merge_byte_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
     if not spans:
         return []
     merged = [min(spans)]
@@ -135,7 +135,7 @@ def _read_payload(ctx: _ReadContext, chunk: bytes, *, binary: bool = False, line
         "eof": eof,
     }
     if ctx.prior_spans is not None and ctx.line_index is not None:
-        spans = _merge_byte_spans([*ctx.prior_spans, (ctx.offset, end)])
+        spans = merge_byte_spans([*ctx.prior_spans, (ctx.offset, end)])
         unread = _unread_line_ranges(ctx.size, spans, ctx.line_index, ctx.read_block)
         payload["unread_ranges"] = unread
         if ctx.global_required_hint is not None and (eof or not unread):

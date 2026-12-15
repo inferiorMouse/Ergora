@@ -39,6 +39,7 @@ SKILL_LIMITS = {
     'ergora-pretraining-reviewer': 3000,
     'ergora-posttraining-reviewer': 3000,
 }
+_OPTIONAL_REFERENCE_LIMIT = 2500
 
 
 def check_skill_files(directory: Path, body: str) -> None:
@@ -62,22 +63,28 @@ def check_skill_files(directory: Path, body: str) -> None:
             raise ValueError(f'{directory.name}: missing Skill file {relative}')
 
 
-def skill_paragraphs(path: Path, root: Path) -> set[str]:
+def _read_lf_text_bytes(path: Path, label: str, limit: int | None = None) -> bytes:
     raw = path.read_bytes()
-    name = path.parent.name
     if b'\r' in raw or not raw.endswith(b'\n'):
-        raise ValueError(f'{name}: require LF only and a trailing newline')
+        raise ValueError(f'{label}: require LF only and a trailing newline')
+    if limit is not None and len(raw) > limit:
+        raise ValueError(f'{label}: {len(raw)} bytes exceeds {limit}')
+    return raw
+
+
+def skill_paragraphs(path: Path, root: Path) -> set[str]:
+    name = path.parent.name
+    default = 2500 if path.parent.parent == root / 'skills' else 4000
+    raw = _read_lf_text_bytes(path, name, SKILL_LIMITS.get(name, default))
     text = raw.decode('utf-8')
-    meta = skills.parse_metadata(text)
+    meta = skills.metadata(path.parent)
     if meta['name'] != name or not meta['description'].strip():
         raise ValueError(f'{name}: invalid Skill name or description')
+    for rel in meta.get('optional_references', ()):
+        _read_lf_text_bytes(path.parent / rel, f'{name}/{rel}', _OPTIONAL_REFERENCE_LIMIT)
     body = text.split('\n---\n', 1)[1]
     if len(raw) >= 1024 and not re.search(r'^#{1,6}[ \t]+\S', body, re.M):
         raise ValueError(f'{name}: missing Markdown heading')
-    default = 2500 if path.parent.parent == root / 'skills' else 4000
-    limit = SKILL_LIMITS.get(name, default)
-    if len(raw) > limit:
-        raise ValueError(f'{name}: {len(raw)} bytes exceeds {limit}')
     check_skill_files(path.parent, body)
     prose = re.sub(r'^#{1,6}[ \t]+.*$', '', body, flags=re.M)
     return {p.strip() for p in re.split(r'\n[ \t]*\n', prose) if p.strip()}

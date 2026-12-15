@@ -51,7 +51,8 @@ class ResourceView:
         self._evidence_selectors: dict[str, str] = {}
         self._uri_to_selector: dict[str, str] = {}
         self._required_uris: frozenset[str] = frozenset(
-            uri for uri, details in document["files"].items() if not mcp_resources.is_inlined_in_prompt(uri, details)
+            uri for uri, details in document["files"].items()
+            if mcp_resources.is_required_attachment(uri, details)
         )
         self._read_spans: dict[str, list[tuple[int, int]]] = {}
         self._symbol_indexes: dict[tuple[str, bool], tuple[str, list[dict]]] = {}
@@ -235,6 +236,8 @@ class ResourceView:
         raw = self.document["files"][name]
         details = {key: raw[key] for key in ("sha256", "size", "sources")}
         entry = {"uri": name, **details, "inlined_in_prompt": mcp_resources.is_inlined_in_prompt(name, raw)}
+        if mcp_resources.is_optional_reference(name, raw):
+            entry["optional_reference"] = True
         if selector := self._uri_to_selector.get(name):
             entry["selector"] = selector
         return entry
@@ -503,7 +506,7 @@ class ResourceView:
         fitted = mcp_paging._fit_read_payload(ctx)
         if canonical in self._required_uris:
             actual_end = fitted["next_offset"] if fitted["next_offset"] is not None else size
-            self._read_spans[canonical] = mcp_paging._merge_byte_spans([*self._read_spans.get(canonical, []), (byte_start, actual_end)])
+            self._read_spans[canonical] = mcp_paging.merge_byte_spans([*self._read_spans.get(canonical, []), (byte_start, actual_end)])
         return fitted
 
     def grep(self, literal: str, path: str = "", **options: Unpack[mcp_search.GrepOptions]) -> dict:

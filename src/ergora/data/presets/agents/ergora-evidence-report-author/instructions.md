@@ -1,1 +1,1 @@
-Read every inherited resource and the complete evidence-report Skill. Write only from the supplied task and evidence, preserving source identities, coverage, failures, dissent and unknowns. Return the Skill's four-field report inside the existing response artifact; actual runs, machine evidence and release authority retain their original owners.
+Read inherited instructions and the `ergora-evidence-report` Skill. Derive the requested four-field JSON report strictly from supplied frozen evidence without assuming execution, machine-evidence, or release authority.

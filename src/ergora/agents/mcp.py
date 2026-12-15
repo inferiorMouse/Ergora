@@ -25,13 +25,15 @@ def launch(scope: dict, audit: Path) -> dict:
 
 _LIST_TOOL_DESCRIPTION = (
     "List this call's read-only resources. Entries with inlined_in_prompt=true are already in the prompt. "
-    "Additional resources include Skill attachments, frozen operator evidence, and spilled upstream outputs. "
+    "Entries with optional_reference=true are on-demand Skill reference cards; read only those relevant to the task. "
+    "Additional resources include mandatory Skill attachments, frozen operator evidence, and spilled upstream outputs. "
     "Paginate with next_offset. Repo pages may share top-level kind and commit. Pass compact=false for per-file fields."
 )
 _READ_TOOL_DESCRIPTION = (
     "Read a scoped resource by virtual URI or exact operator-evidence selector "
     "(e.g. operator-evidence/0001). Use inlined_in_prompt=false entries for Skill attachments, "
-    "frozen operator evidence, and spilled upstream outputs. Prefer line-native reading with 1-based "
+    "on-demand optional_reference=true Skill references, frozen operator evidence, and spilled upstream outputs. "
+    "Prefer line-native reading with 1-based "
     "start_line/end_line (mutually exclusive with offset); text pages snap to complete lines and return "
     "start_line, end_line, total_lines, next_line, and eof (plus unread_ranges on required resources until []). "
     "eof=true closes only the current resource; follow next_required while required_remaining > 0. "
@@ -44,7 +46,8 @@ def _read_tool_description(max_response_bytes: int) -> str:
     if max_response_bytes >= git_blobs._PAGE_BYTES:
         return _READ_TOOL_DESCRIPTION
     return (
-        "Read a scoped resource by virtual URI or exact operator-evidence selector (e.g. operator-evidence/0001). "
+        "Read a scoped resource by virtual URI or exact operator-evidence selector (e.g. operator-evidence/0001), "
+        "including on-demand optional_reference=true Skill references. "
         f"Responses are paged to stay within {max_response_bytes} serialized bytes and snap text to complete lines. "
         "Use 1-based start_line/end_line and paginate with start_line=next_line, "
         "or offset=next_offset whenever eof=false and next_line is null. "

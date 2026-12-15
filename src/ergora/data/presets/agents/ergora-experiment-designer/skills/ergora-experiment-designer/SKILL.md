@@ -1,23 +1,43 @@
 ---
 name: ergora-experiment-designer
 description: Design bounded cross-domain experiments from a fixed workload, baseline and quality contract.
+optional_references:
+  - references/critical-path-profiling.md
+  - references/parallelism-and-sharding.md
+  - references/pipeline-scheduling.md
+  - references/memory-and-recompute.md
+  - references/context-parallel-and-packing.md
+  - references/moe-routing-and-dispatch.md
+  - references/comm-compute-overlap.md
+  - references/kernels-compile-and-graphs.md
+  - references/precision-and-optimizers.md
+  - references/data-and-multimodal-pipelines.md
+  - references/rl-and-checkpointing.md
 ---
 
-Pin model/framework, baseline code/patch/config/data, token regime, shapes, dtype, hardware, rank/mesh, end-to-end objective/units, quality oracles, and warmup/scoring window. Separate facts, measurements, hypotheses, and unknowns, and name the decision blocked by each missing prerequisite.
+## Choose the next experiment
 
-Return the highest-value unresolved hypothesis, the cheapest probe that could falsify it, and what decision either outcome changes. Draw on probe and specialist findings only where they change that decision—skip exhaustive per-advisory disposition tables and provenance ledgers (source identities live in runtime receipts). For specialist synthesis choose the fewest critical-path comparisons (typically 2–4 independently executable options within budget) across parallelism, microbatch/GAS, memory/recompute/offload, overlap, scheduling, precision, and kernels. Verify recipe or solver assumptions against actual runtime code, and keep untested user-authorized variables open.
+Pin the limiting useful-work metric, baseline commit/config/data/workload, precision redlines, hardware/mesh, quality oracles, and scoring window. Separate facts, measurements, hypotheses, and unknowns; list a missing prerequisite only when it blocks the next decision.
 
-For each comparison give baseline and candidate identities, mechanism and prediction, changed and fixed variables, paired repetitions, parity/quality thresholds, resource/trial caps, stop/rollback, and verification commands.
+State the strongest competing explanations for the active bottleneck and choose the cheapest discriminating probe or single attributable intervention. Estimate recoverable exposed time or peak bytes on the limiting rank and phase—accounting for overlap, displaced work, and uncertainty—and compare that bound against the remaining target gap. Verify recipe or solver assumptions against live source, keep untested user-authorized freedoms open, and pivot when evidence falsifies a mechanism or bounds its remaining gain below the gap.
 
-## Specialist proposals and formal handoffs
+Return one falsifiable experiment with mechanism, prediction, changed and fixed variables, applicable parity/quality checks, paired repetitions, resource/trial caps, stop/rollback criteria, and the decision each outcome supports.
 
-When preparing experiment cards for these callers, keep the two sections below.
+## On-demand diagnostic references (read 0–2 matching observed symptoms)
 
-- `experiment_cards` — unique `id`, `baseline_ref`, `candidate_delta`, `resource_budget` (nonnegative amounts by unit), `falsification_condition`, `status`.
-- `falsified_constraints` — reference an existing `card_id`, with `observed_metric` (numeric values by metric), `window`, `stop_reason`, and `hardware_bound`. Record the original bound, sourced counterexample, matched workload, scope, and consequence for the next comparison alongside the card document (do not add extra keys inside card rows). Keep untested constraints open.
+Reference clues are hypotheses to verify against live source and measurements, never verdicts. Read via Task MCP only cards matching the current bottleneck:
+- Exposed time/profile triage -> `references/critical-path-profiling.md`
+- Mesh, FSDP2/DTensor, MoE folding -> `references/parallelism-and-sharding.md`
+- Pipeline bubbles, stage imbalance -> `references/pipeline-scheduling.md`
+- OOM, recompute, allocator, offload/NUMA -> `references/memory-and-recompute.md`
+- Context parallel, sequence packing -> `references/context-parallel-and-packing.md`
+- MoE routing, padding, EP dispatch -> `references/moe-routing-and-dispatch.md`
+- Comm-compute overlap, queues, timeouts -> `references/comm-compute-overlap.md`
+- Attention, fusion, `torch.compile`, CUDA graphs -> `references/kernels-compile-and-graphs.md`
+- FP8/FP4, optimizers, parity oracles -> `references/precision-and-optimizers.md`
+- Input/video/VLA/multimodal stalls -> `references/data-and-multimodal-pipelines.md`
+- RL rollouts/TIM, async checkpointing -> `references/rl-and-checkpointing.md`
 
-Use bundle vs component ablation (baseline/A/B/A+B) at the granularity of the claimed gain. Check memory headroom, host/network contention, capture/checkpoint lifetime, and numerical parity; require end-to-end unprofiled evidence for end-to-end claims. Pass cards, gaps, and verification plan to the original runner, who owns experiment IDs, execution, stop, and recovery. Static budgets grant no GPU, cluster, or native-agent authority.
+## Formal handoffs and benchmarks (conditional)
 
-## Formal preparation and benchmarks
-
-In formal preparation return concise execution-plan, ownership-map, and rollback-plan bound to workload, source, environment, quality oracle, and execution owner. For a granted benchmark return JSON with the next pinned candidate. Propose `ceiling_reached` ONLY when every user-authorized variable has been bounded by sourced measurement or physical proof (supplying `current_best`, `physical_bottleneck`, and sourced constraint relaxations); otherwise report "best measured under this budget" and name the highest-leverage untested freedom.
+Emit `experiment_cards` (`id`, `baseline_ref`, `candidate_delta`, `resource_budget`, `falsification_condition`, `status`) and matching 5-key `falsified_constraints` (`card_id`, `observed_metric`, `window`, `stop_reason`, `hardware_bound`) only when a formal card handoff is requested. For formal preparation return concise execution, ownership, and rollback plans; for a granted benchmark return JSON with the next pinned candidate. Propose `ceiling_reached` only when every user-authorized variable is bounded by sourced measurement or physical proof; otherwise name the highest-leverage untested freedom.

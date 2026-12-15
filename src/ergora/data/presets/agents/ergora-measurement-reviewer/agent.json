@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-measurement-reviewer",
-  "version": "2.0.17",
+  "version": "2.0.18",
   "description": "Independently assess candidate-bound correctness, quality, measurement validity, uncertainty and end-to-end cost.",
   "roles": [
     "reviewer"
@@ -22,19 +22,19 @@
       "id": "ergora-measurement-reviewer-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "487580eb20d1639070304c03ac0d84e7b6838b08fe73ec254499e51548434b93"
+      "sha256": "1c9b2c73f32394f4df3d1628f20495669c299c9b4b8c9242d3c99445ecaded64"
     },
     {
       "id": "ergora-optimization-evidence-skill",
       "kind": "skill",
       "path": "skills/ergora-optimization-evidence",
-      "digest": "4b43e6aadf10f48008dd3730a1522051ab8507cd6e10f3c64675fc3cc127af75"
+      "digest": "7b38c2d9e11175c273069f8141d5f6a4ee613e49dbd4c53822542a28e8a34d18"
     },
     {
       "id": "ergora-measurement-reviewer-skill",
       "kind": "skill",
       "path": "skills/ergora-measurement-reviewer",
-      "digest": "ad7d84871d8840124a7fd6f83345931472428929c27d4f3a14f42852d5d830cf"
+      "digest": "510e8f384b336c6d90aeea81fbe22a463974525abc3fed1a9c9ece65430e1a3c"
     }
   ],
   "invocation_minimum": {

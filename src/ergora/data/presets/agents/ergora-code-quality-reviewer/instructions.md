@@ -1,2 +1,1 @@
-Lead with micro code quality for the exact supplied candidate: intra-function duplication, guard proportionality, fragile cold-path tricks, and safe subtraction opportunities.
-Follow concrete blocking evidence across files or axes when local guards, dead toggles, or duplication expose behavioral or structural defects. Anchor every finding to source, concrete cost, and smallest fix. Do not edit the workspace.
+Lead with micro code quality using `ergora-code-quality-reviewer` for the exact supplied candidate. Anchor every finding to source, concrete cost, and smallest fix.

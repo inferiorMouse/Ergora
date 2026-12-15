@@ -351,29 +351,21 @@ def _initial_advisory_blockers(config: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _skill_attachment_requirements(
-    store_root: Path,
-    previewed: dict[str, Any],
-    routes: list[dict[str, str]],
+    store_root: Path, previewed: dict[str, Any], routes: list[dict[str, str]],
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    by_path = {
-        str(item["path"]): item
-        for item in previewed.get("instances") or ()
-        if isinstance(item, dict) and item.get("kind") == "agent"
-    }
+    by_path = {str(i["path"]): i for i in previewed.get("instances") or () if isinstance(i, dict) and i.get("kind") == "agent"}
     bundle_cache: dict[tuple[str, str], dict[str, Any]] = {}
-    mandatory = []
-    diagnostics: list[dict[str, Any]] = []
+    mandatory, diagnostics = [], []
     for route in routes:
         leaf_path = route["path"]
-        compiled_leaf = by_path.get(leaf_path)
-        if compiled_leaf is None:
+        if (compiled_leaf := by_path.get(leaf_path)) is None:
             continue
         attachments = mcp_scope.uninlined_skill_attachments(store_root, compiled_leaf, bundle_cache=bundle_cache)
         if attachments and route["mode"] == "text-only":
-            diagnostics.append(
-                mcp_scope.text_only_skill_attachment_diagnostic(leaf_path, attachments, tool=route["tool"])
-            )
-        elif attachments:
+            diagnostics.append(mcp_scope.text_only_skill_attachment_diagnostic(leaf_path, attachments, tool=route["tool"]))
+        elif route["mode"] != "text-only" and (
+            attachments or mcp_scope.uninlined_skill_attachments(store_root, compiled_leaf, bundle_cache=bundle_cache, include_optional=True)
+        ):
             mandatory.append(leaf_path)
     return diagnostics, mandatory
 
@@ -1055,6 +1047,8 @@ def _prepare_run_manifest(directory: Path, admitted: dict, config: dict, owner_r
         raise ValueError("Frozen Autopilot manifest differs from the admitted preview")
     if selection:
         admitted["admission"]["leaf_skills"] = _admission.leaf_skill_bindings(checked)
+        _, leaf_mandatory = _skill_attachment_requirements(directory / "assets", checked["composition"], admitted["admission"]["routes"])
+        admitted["admission"]["mandatory_skill_attachments"] = sorted(set(admitted["admission"].get("mandatory_skill_attachments", ())) | set(leaf_mandatory))
     return checked
 
 

@@ -76,6 +76,7 @@ def test_antigravity_supports_all_specialist_roles_and_text_only_composition():
     with pytest.raises(ValueError):
         agents.validate_binding("inspector", {"tool": "antigravity-cli", "effort": "ultra"})
     assert model_routing.MODEL_CATALOG["codex"]["suggested_models"] == [
+        "gpt-6.3-astra",
         "gpt-6.2-sol",
         "gpt-5.4",
         "gpt-5.3-codex",
@@ -1156,12 +1157,12 @@ def test_model_catalog_and_custom_role_overrides(tmp_path, capsys):
     expected_gemini = {"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh"}
     expected_codex = {"tool": "codex", "reasoning_effort": "max"}
 
-    assert model_routing.MODEL_CATALOG["codex"]["suggested_models"][0] == "gpt-6.2-sol"
+    assert model_routing.MODEL_CATALOG["codex"]["suggested_models"][0] == "gpt-6.3-astra"
     assert model_routing.MODEL_CATALOG["antigravity-cli"]["suggested_models"][0] == "gemini-4-neon-xhigh"
 
     assert cli.main(["--home", home, "project", "role-bindings", "demo"]) == 0
     matrix_payload = json.loads(capsys.readouterr().out)
-    assert matrix_payload["model_catalog"]["codex"]["suggested_models"][0] == "gpt-6.2-sol"
+    assert matrix_payload["model_catalog"]["codex"]["suggested_models"][0] == "gpt-6.3-astra"
     assert matrix_payload["model_catalog"]["antigravity-cli"]["suggested_models"][0] == "gemini-4-neon-xhigh"
 
     assert (

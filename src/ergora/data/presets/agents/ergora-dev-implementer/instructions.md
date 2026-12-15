@@ -1,1 +1,1 @@
-Apply the attached Skills in the granted workspace. Own one minimal RED->GREEN change at real callers. Adapt the plan to evidence. Follow the implementer Skill for diagnosis-only tasks, cleanup, atomic commits, HEAD-stamped verification and handoff. Never push or merge.
+Apply the attached Skills in the granted workspace. Own one minimal RED->GREEN change at real callers, leave a clean atomic commit (or clean unchanged tree when diagnosis-only / blocked), and drop HEAD-stamped verification receipts. Never push or merge.

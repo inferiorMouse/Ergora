@@ -5,7 +5,7 @@
 > **请勿手工编辑。** 本文件由 `scripts/dev/gen_code_map.py` 基于 `src/ergora/**/*.py` 的 Python AST 确定性生成，并受 `tests/test_repo_governance.py` 门禁校验。
 > 新增辅助函数、解析器、CLI 子命令或子系统前，请先核对本图以确认是否已有现成实现。
 
-- **追踪 Python 模块**：`277` 个文件（`96,284` 行）
+- **追踪 Python 模块**：`277` 个文件（`96,402` 行）
 - **子包列表**：`(root)`, `agents`, `autopilot`, `configuration`, `data`, `definitions`, `development`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `issues`, `operations`, `runtime`, `storage`
 
 ## `(root)`（4 个文件，33 行）
@@ -16,7 +16,7 @@
 - **`src/ergora/identity.py`**（19 行）
   - 公开符号：`canonical_json_bytes()` (L7), `canonical_sha256()` (L12), `sha256_bytes()` (L17)
 
-## `agents`（57 个文件，19,369 行）
+## `agents`（57 个文件，19,438 行）
 
 - **`src/ergora/agents/__init__.py`**（0 行）
 - **`src/ergora/agents/active_fixed_check.py`**（436 行）
@@ -81,19 +81,19 @@
   - 公开符号：`class CampaignReadback` (L36)
 - **`src/ergora/agents/job_tool.py`**（720 行）
   - 公开符号：`is_blackbox()` (L45), `blackbox_identity()` (L49), `attempt_bytes()` (L56), `prepare()` (L88), `artifact_grant_paths()` (L182), `verify_blackbox_output()` (L199)，…（另 7 项）
-- **`src/ergora/agents/mcp.py`**（466 行）
-  - 公开符号：`launch()` (L22), `serve()` (L332), `probe()` (L410)
-- **`src/ergora/agents/mcp_audit.py`**（359 行）
-  - 公开符号：`read_audit()` (L15), `verify_native()` (L31), `same_receipt()` (L42), `verify_preflight()` (L50), `native_receipt()` (L65), `validated_read_range()` (L100)，…（另 3 项）
+- **`src/ergora/agents/mcp.py`**（469 行）
+  - 公开符号：`launch()` (L22), `serve()` (L335), `probe()` (L413)
+- **`src/ergora/agents/mcp_audit.py`**（400 行）
+  - 公开符号：`read_audit()` (L16), `verify_native()` (L32), `same_receipt()` (L43), `verify_preflight()` (L51), `native_receipt()` (L66), `validated_read_range()` (L101)，…（另 3 项）
 - **`src/ergora/agents/mcp_paging.py`**（350 行）
-  - 公开符号：`class ReadOptions` (L16)
-- **`src/ergora/agents/mcp_resources.py`**（249 行）
-  - 公开符号：`is_inlined_in_prompt()` (L17), `repo_resource()` (L104), `remaining_external_slots()` (L137), `context_preview()` (L227)
-- **`src/ergora/agents/mcp_scope.py`**（247 行）
-  - 公开符号：`check_available()` (L22), `uninlined_skill_attachments()` (L42), `text_only_skill_attachment_remediation()` (L70), `text_only_skill_attachment_diagnostic()` (L111), `scope_resources()` (L138), `scope_tools()` (L174)，…（另 3 项）
+  - 公开符号：`class ReadOptions` (L16), `merge_byte_spans()` (L27)
+- **`src/ergora/agents/mcp_resources.py`**（269 行）
+  - 公开符号：`is_inlined_in_prompt()` (L17), `is_optional_reference()` (L23), `is_required_attachment()` (L38), `repo_resource()` (L124), `remaining_external_slots()` (L157), `context_preview()` (L247)
+- **`src/ergora/agents/mcp_scope.py`**（249 行）
+  - 公开符号：`check_available()` (L22), `uninlined_skill_attachments()` (L42), `text_only_skill_attachment_remediation()` (L72), `text_only_skill_attachment_diagnostic()` (L113), `scope_resources()` (L140), `scope_tools()` (L176)，…（另 3 项）
 - **`src/ergora/agents/mcp_search.py`**（371 行）
   - 公开符号：`class GrepOptions` (L13), `class RepositorySearch` (L233)
-- **`src/ergora/agents/mcp_view.py`**（604 行）
+- **`src/ergora/agents/mcp_view.py`**（607 行）
   - 公开符号：`class ResourceView` (L36)
 - **`src/ergora/agents/packaging_consultation.py`**（110 行）
   - 公开符号：`binding()` (L14), `requester_task()` (L55), `request()` (L65), `task()` (L80), `reply()` (L86), `verify()` (L106)
@@ -126,7 +126,7 @@
 - **`src/ergora/agents/workflow_tools.py`**（120 行）
   - 公开符号：`operation_identity()` (L17), `resolve()` (L46), `is_read_only_analyzer()` (L53), `catalog_nodes()` (L59), `admit_tools()` (L92)
 
-## `autopilot`（72 个文件，30,681 行）
+## `autopilot`（72 个文件，30,675 行）
 
 - **`src/ergora/autopilot/__init__.py`**（1 行）
 - **`src/ergora/autopilot/_acceptance.py`**（303 行）
@@ -211,8 +211,8 @@
   - 公开符号：`verify_workspace_repo_ref()` (L98), `class WorkspaceViews` (L133), `is_candidate_reviewer()` (L216), `is_round_planner()` (L222), `class PlanningInputs` (L227), `planning_inputs()` (L236)，…（另 1 项）
 - **`src/ergora/autopilot/benchmark.py`**（647 行）
   - 公开符号：`slots()` (L70), `validate_grant()` (L84), `read_round()` (L161), `seed_reference()` (L171), `paired_bootstrap()` (L186), `data_argument()` (L212)，…（另 9 项）
-- **`src/ergora/autopilot/engine.py`**（1848 行）
-  - 公开符号：`bind_start_options()` (L128), `start_run()` (L1140), `class DistillSynthesisOptions` (L1340), `distill_terminal_lessons()` (L1363), `advance_run()` (L1427), `retry_failed_run()` (L1440)，…（另 12 项）
+- **`src/ergora/autopilot/engine.py`**（1842 行）
+  - 公开符号：`bind_start_options()` (L128), `start_run()` (L1134), `class DistillSynthesisOptions` (L1334), `distill_terminal_lessons()` (L1357), `advance_run()` (L1421), `retry_failed_run()` (L1434)，…（另 12 项）
 - **`src/ergora/autopilot/experiment_cards.py`**（172 行）
   - 公开符号：`format_experiment_cards()` (L108), `validate_ceiling()` (L113), `parse_loop_feedback()` (L130), `parse_experiment_cards()` (L162)
 - **`src/ergora/autopilot/external_ops.py`**（257 行）
@@ -293,7 +293,7 @@
 - **`src/ergora/data/drivers/mini.py`**（67 行）
   - 公开符号：`class ManagedLocalEnvironment` (L17), `main()` (L29)
 
-## `definitions`（7 个文件，3,695 行）
+## `definitions`（7 个文件，3,750 行）
 
 - **`src/ergora/definitions/__init__.py`**（0 行）
 - **`src/ergora/definitions/agents.py`**（89 行）
@@ -304,9 +304,9 @@
   - 公开符号：`class RouteBlocked` (L6), `fixed_check_review()` (L14), `candidate_check_reviewer()` (L49)
 - **`src/ergora/definitions/packages.py`**（307 行）
   - 公开符号：`write_lock()` (L121), `write_preset_lock()` (L126), `sync()` (L276)
-- **`src/ergora/definitions/skills.py`**（171 行）
-  - 公开符号：`parse_leaf_selector()` (L24), `metadata()` (L37), `parse_metadata()` (L41), `versions()` (L56), `get()` (L69), `diff()` (L82)，…（另 4 项）
-- **`src/ergora/definitions/workflows.py`**（2441 行）
+- **`src/ergora/definitions/skills.py`**（227 行）
+  - 公开符号：`parse_leaf_selector()` (L24), `check_optional_references()` (L53), `validate_skill_metadata()` (L60), `metadata()` (L80), `parse_metadata()` (L92), `versions()` (L112)，…（另 6 项）
+- **`src/ergora/definitions/workflows.py`**（2440 行）
   - 公开符号：`bundled_skill_ids()` (L190), `preset_bundle_sha256()` (L195), `preset_reference()` (L200), `inspect_preset_catalog()` (L307), `preset_leaf_projections_for_preset()` (L337), `preset_leaf_projections_for_root()` (L397)，…（另 49 项）
 
 ## `development`（11 个文件，2,257 行）

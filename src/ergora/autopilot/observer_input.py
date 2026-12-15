@@ -141,7 +141,7 @@ def _resources(state, observed, leaf, attempt, mode, *, receipt=None):
     prepared = observed["input"]
     inventory = _resource_inventory(prepared, leaf)
     if mode == "text-only":
-        if any(not mcp_resources.is_inlined_in_prompt(uri, r) for uri, r in inventory.items()):
+        if any(mcp_resources.is_required_attachment(uri, r) for uri, r in inventory.items()):
             raise ValueError("Text-only receipt lacks complete attachment delivery")
     elif mode in ("task-mcp", "workspace-task-mcp"):
         _verify_restricted_mcp(state, observed, leaf["path"], attempt, receipt)

@@ -3409,6 +3409,76 @@ def test_antigravity_receipts_enforce_native_delivery_only_for_bounded_scopes(
     assert "continuous successful native read responses" in verify(historical_id)
 
 
+def test_antigravity_bounded_receipt_audits_and_fails_closed_on_truncated_optional_reference(
+    tmp_path, monkeypatch, source_task_mcp,
+):
+    from fixtures.git_support import init_git_repo
+
+    state = State(tmp_path / "opt-native-state")
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {"README.md": "demo\n"}, message="init")
+    projects.create(state, "demo", repo)
+    root = workflows.install_preset(state, "training-optimization-loop")["root"]
+    definition = workflows.get(state, root["id"], root["version"])["definition"]
+    grant = {"schema_version": 1, "permissions": definition["permissions"], "limits": definition["limits"]}
+    manifest = tmp_path / "manifest"
+    workflows.prepare_manifest(state.root, root["id"], root["version"], grant, manifest)
+    source_dir = tmp_path / "plan-input"
+    workflows.prepare_input_from_manifest(
+        manifest, "root/plan", b'{"goal":"Verify optional card native delivery"}', source_dir, 65_536,
+    )
+    digest = workflows.inspect_input(source_dir, material=True)["digest"]
+    binding = {
+        "tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh", "executable": sys.executable,
+    }
+
+    async def read_one_optional_card(server, stderr):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        async with (
+            stdio_client(StdioServerParameters(**server), errlog=stderr) as (reader, writer),
+            ClientSession(reader, writer) as session,
+        ):
+            await session.initialize()
+            await session.list_tools()
+            listed = json.loads(_tool_text(await session.call_tool("list", {})))["files"]
+            card = next(entry for entry in listed if entry.get("optional_reference") is True)
+            result = await session.call_tool("read", {"path": card["uri"], "start_line": 1, "end_line": 5})
+            assert not result.is_error
+            return card["uri"], [_tool_text(result)]
+
+    read_uri = {}
+
+    def invoke(binding, role, prompt, cwd, output, timeout, schema, *, task_mcp, **kwargs):
+        with (tmp_path / f"native-{output.name}.stderr").open("w", encoding="utf-8") as stderr:
+            uri, texts = asyncio.run(read_one_optional_card(task_mcp, stderr))
+        read_uri["uri"] = uri
+        return _record_review(output, prompt, _read_transcript(cwd, "cid-opt", texts))
+
+    monkeypatch.setattr(agents, "invoke", invoke)
+    receipt = agent_runs.run_input(
+        state, "demo", source_dir, timeout=30, mode="task-mcp", binding_override=binding,
+        allow_provider_switch=True, reason="Verify optional native receipt", input_digest=digest,
+    )
+    assert receipt["status"] == "succeeded", receipt.get("error")
+    verified = run_delivery.verify_task_mcp_receipt(
+        state, "demo", receipt["id"], input_digest=digest, instance="root/plan",
+    )
+    assert read_uri["uri"] in verified["coverage"]["optional_references_read"]
+    assert verified["coverage"]["optional_references_read"][read_uri["uri"]]["read_bytes"] > 0
+
+    stdout = state.root / "runs" / receipt["id"] / "stdout.txt"
+    events = [json.loads(line) for line in stdout.read_bytes().splitlines()]
+    first = next(event["step_update"] for event in events if event["event"] == "step_update")
+    first["tool_info"]["output"] = "The tool's output was truncated due to being too long."
+    stdout.write_bytes(_json_lines(events))
+    with pytest.raises(ValueError, match="Optional reference read lacks intact native delivery"):
+        run_delivery.verify_task_mcp_receipt(
+            state, "demo", receipt["id"], input_digest=digest, instance="root/plan",
+        )
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Audited native Task MCP requires Linux")
 def test_operator_evidence_selector_resolution_audit_and_fail_closed(
     scoped, tmp_path: Path, monkeypatch, source_task_mcp,

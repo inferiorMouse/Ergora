@@ -3,10 +3,11 @@
 import hashlib
 import json
 import re
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
-from ergora.agents import git_blobs, git_object_store, mcp_resources, repo_views
+from ergora.agents import git_blobs, git_object_store, mcp_paging, mcp_resources, repo_views
 from ergora.evidence import mcp_cleanup
 from ergora.identity import canonical_sha256
 from ergora.storage.artifact_query import select_query_target
@@ -243,7 +244,7 @@ def _verify_snapshot_read(event: dict, files: dict, snapshots: dict, repo: dict 
 
 
 def _scoped_reads(scope: dict, events: list[dict]):
-    """Validate scoped calls and yield inline resource ranges eligible for mandatory coverage."""
+    """Validate scoped calls and yield (uri, byte_span_or_None, output_sha256) for repo and file reads."""
     repo = scope.get("repo_view", {})
     snapshots: dict[str, mcp_resources._SnapshotResource] = {}
     git_verifier = _GitAuditVerifier(repo) if repo.get("mode") == "git-objects" else None
@@ -312,6 +313,38 @@ def require_external_read(record: dict | None, artifact: dict, subject: str) -> 
         )
 
 
+def _collect_verified_spans(
+    scope: dict,
+    events: list[dict],
+    required_uris: Collection[str],
+    optional_uris: Collection[str],
+    delivered_output_digests: frozenset[str] | None,
+) -> tuple[dict[str, list[tuple[int, int]]], dict[str, list[tuple[int, int]]]]:
+    ranges: dict[str, list[tuple[int, int]]] = {uri: [] for uri in required_uris}
+    optional_ranges: dict[str, list[tuple[int, int]]] = {}
+    # Defer raising until _scoped_reads finishes validating every audit event; unlike required files
+    # (which fail IncompleteResourceCoverageError if a tampered span breaks 0..EOF), optional/repo reads
+    # have no EOF gate and therefore fail closed on any unverified native delivery.
+    missing_repo = False
+    missing_optional = False
+    for uri, span, output_digest in _scoped_reads(scope, events):
+        if delivered_output_digests is not None and output_digest not in delivered_output_digests:
+            missing_repo |= span is None
+            missing_optional |= span is not None and uri in optional_uris
+            continue
+        if span is None:
+            continue
+        if uri in ranges:
+            ranges[uri].append(span)
+        elif uri in optional_uris:
+            optional_ranges.setdefault(uri, []).append(span)
+    if missing_repo:
+        raise ValueError("Repository read lacks intact native delivery")
+    if missing_optional:
+        raise ValueError("Optional reference read lacks intact native delivery")
+    return ranges, optional_ranges
+
+
 def verify_reads(scope: dict, audit: bytes, *, delivered_output_digests: frozenset[str] | None = None) -> dict:
     """Require continuous byte delivery of resources absent from the inline prompt.
 
@@ -320,24 +353,21 @@ def verify_reads(scope: dict, audit: bytes, *, delivered_output_digests: frozens
     tool outputs earn coverage credit.
     Inline instructions, context and SKILL.md are already in the sealed prompt.
     """
-    files = scope['files']
-    required = {uri: details for uri, details in files.items() if not mcp_resources.is_inlined_in_prompt(uri, details)}
-    ranges: dict[str, list[tuple[int, int]]] = {uri: [] for uri in required}
-    scope_digest = None
-    if "run_id" in scope:
-        scope_digest = hashlib.sha256(json.dumps(scope, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+    required: dict[str, dict[str, Any]] = {}
+    optional_refs: dict[str, dict[str, Any]] = {}
+    for uri, details in scope['files'].items():
+        if mcp_resources.is_optional_reference(uri, details):
+            optional_refs[uri] = details
+        elif not mcp_resources.is_inlined_in_prompt(uri, details):
+            required[uri] = details
+    scope_digest = (
+        hashlib.sha256(json.dumps(scope, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+        if "run_id" in scope else None
+    )
     events = mcp_cleanup.parse_audit_events(audit, 'Native resource read audit')
     if scope_digest is not None and any(event.get("scope_sha256") != scope_digest for event in events):
         raise ValueError("Read receipt belongs to a different task scope")
-    missing_repo = False
-    for uri, span, output_digest in _scoped_reads(scope, events):
-        if delivered_output_digests is not None and output_digest not in delivered_output_digests:
-            missing_repo |= span is None
-            continue
-        if span is not None and uri in ranges:
-            ranges[uri].append(span)
-    if missing_repo:
-        raise ValueError("Repository read lacks intact native delivery")
+    ranges, optional_ranges = _collect_verified_spans(scope, events, required, optional_refs, delivered_output_digests)
     coverage = {}
     missing: list[dict[str, Any]] = []
     for uri in sorted(ranges):
@@ -353,7 +383,18 @@ def verify_reads(scope: dict, audit: bytes, *, delivered_output_digests: frozens
             'Required scoped resource was not completely read: ' + missing[0]['uri'],
             missing=missing,
         )
+    optional_read = {
+        uri: {
+            'sha256': optional_refs[uri]['sha256'],
+            'size': int(optional_refs[uri]['size']),
+            'read_bytes': sum(e - s for s, e in mcp_paging.merge_byte_spans([(s, e) for s, e in intervals if e > s])),
+        }
+        for uri, intervals in sorted(optional_ranges.items())
+    }
     basis = ('Complete sealed inline material and intact native read responses matched to server receipts'
              if delivered_output_digests is not None
              else 'Complete sealed inline material and continuous successful native read responses')
-    return {'schema_version': 1, 'kind': 'complete-resource-coverage', 'attachments': coverage, 'basis': basis}
+    return {
+        'schema_version': 1, 'kind': 'complete-resource-coverage', 'attachments': coverage, 'basis': basis,
+        **({'optional_references_read': optional_read} if optional_read else {}),
+    }

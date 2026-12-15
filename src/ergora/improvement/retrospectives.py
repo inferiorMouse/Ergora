@@ -158,8 +158,8 @@ def _file_manifest(files: dict, name: str) -> dict:
                 break
             if spelling[offset] != next_spelling[offset]:
                 raise ValueError('Retrospective Skill directory prefixes require consistent portable spelling')
-    if skill_assets.parse_metadata(files['SKILL.md']['text'])['name'] != name:
-        raise ValueError('Candidate Skill metadata must preserve the selected name')
+    skill_assets.validate_skill_metadata(manifest, files['SKILL.md']['text'], name,
+                                         'Candidate Skill metadata must preserve the selected name')
     return manifest
 
 

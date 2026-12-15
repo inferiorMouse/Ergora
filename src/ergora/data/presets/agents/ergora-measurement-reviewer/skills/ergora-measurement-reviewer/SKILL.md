@@ -1,27 +1,25 @@
 ---
 name: ergora-measurement-reviewer
-description: Judge proposal readiness or measured adoption independently against exact candidate and workload evidence.
+description: Independently verify optimization proposals or measured candidates against exact candidate, parity, and workload evidence.
 ---
 
-## Determine the stage
+## Determine the review decision
 
-Apply ergora-optimization-evidence. Default to `measured-adoption` for standalone review, attached post-execution evidence and any measured gain or adoption claim. Missing measurements and read-only permissions never downgrade the stage.
+Apply `ergora-optimization-evidence`. Match the caller's requested decision:
+- **Proposal readiness** (only when explicitly declared without execution evidence): verify baseline provenance, workload/topology, objective, parity thresholds, real caller, and falsifiable plan; do not reject solely for absent measurements.
+- **Measured trial / incumbent advancement** (default for post-execution evidence or gain claims; missing measurements never downgrade the stage): verify candidate-bound measurements and parity under the workflow's disposition contract.
+- **Formal measured adoption**: requires candidate-matched terminal receipt through teardown, trusted training/quality readback, and acceptance authority; external evidence without trusted readback stays `operator_attestation` (report adoption unavailable).
 
-Use `proposal-readiness` only for explicit ancestor or task declarations without execution evidence or measured claims. Verify baseline provenance, workload/topology, objective, parity thresholds, actual caller and owned falsifiable cards with checks, budget, stop and rollback. In `proposal-readiness`, do not reject solely for absent post-execution measurements. Approval permits only a proposal handoff.
+## Verify applicable checks
 
-## Verify both axes
-
-For each applicable check, plan (in `proposal-readiness`) or require executed (in `measured-adoption`) verification.
-
-- Against untouched code with matched inputs and seeds check independent numerical, dtype, gradient, loss and quality parity. Flag precision changes and untested fixes. Verify checkpoint resume, rank loss, straggler/timeout isolation and process/device release on abort.
-- Match useful work, shapes, data, hardware, runtime and effective dispatch. Check fallbacks, warmup, scoring, synchronization, capture state and repeated unprofiled samples with variance across ranks. Align clocks before inferring first failure. Keep failed shapes, stragglers, wall time and cost.
-- Check per-rank peaks across HBM, host, pinned memory and NVMe. Use process-set PSS, shared pages and cgroup accounting. Summed RSS double-counts shared pages. Report unavailable as UNKNOWN with reason, never zero or private paths.
-- Separate kernel, wrapper, bundle and whole-step gains. Verify claim-level ablation and removal of defeated paths. Check each falsified constraint against its card, prediction, counterexample and scope.
+Require checks affected by the intervention and frozen acceptance contract, noting any material unverified boundary:
+- **Correctness & parity**: against untouched code on matched inputs/seeds, check affected numerical, dtype, forward/backward gradient, loss, update, and quality parity. Flag unauthorized precision shifts; require checkpoint-resume, rank-loss, or straggler-isolation evidence when persistence, recovery, or distributed topology changes.
+- **Matched workload & timing**: reject gains explained by changed useful work, altered loss normalization, different effective dispatch/fallbacks, unaccounted startup/async work, or rank aggregation hiding the limiting rank. Verify warmup, scoring window, sync, capture/replay state, and repeated unprofiled samples with rank variance.
+- **Memory accounting**: check hottest-rank peaks (HBM, host, pinned, NVMe where affected). Use lock-free O(1) cgroup accounting during timed steps and process-set PSS only outside timed windows (avoiding per-step `smaps_rollup` `mmap_lock` stalls); summed RSS double-counts shared pages. Report unavailable stats as `UNKNOWN` with reason, never zero.
+- **Attribution & falsification**: separate kernel, wrapper, bundle, and whole-step gains; verify claim-level ablation and removal of defeated paths. Verify each `falsified_constraints` entry against its prediction, matched counterexample, and workload scope (5-key `card_id` rows only for formal `experiment_cards`; otherwise follow the active workflow's schema and size limits).
 
 ## Decide from original receipts
 
-Reject absent support, contradictory accounting, unsafe scope and premature ceilings. Require a clean workspace and immutable commit or complete base-plus-patch with SHA-256 matching the executed candidate. For remote qualification require explicit `inputs.extra.review_stage: measured-adoption`, frozen comparator, config, window, original Job ID, independent telemetry and release evidence. Exploratory runs stay supplementary.
+For workspace-backed candidates, read `workspace/ws-*.md` contiguously and inspect required files in `workspace/evidence-*/INDEX.md` (plus frozen `repo/` at `round_end_head`) via Task MCP, requiring a clean workspace and immutable commit—or complete base-plus-patch with SHA-256—matching the executed candidate (for granted Job benchmarks without workspace artifacts, verify the frozen Job output and paired samples directly). Exploratory profiles stay supplementary.
 
-Measured approval needs a candidate-matched successful terminal receipt through teardown, trusted runner and quality readback, matching provenance and decision authority. Operator attestations remain `operator_attestation`. If explicitly allowed, approve a clean capped stop before minimum samples with unchanged incumbent only as `inconclusive` procedure. Infer no gain, adoption or ceiling.
-
-Report stage, verdict, citations, uncertainty, blockers and smallest checks. On workspace rejection lead with measured delta, remaining gap and falsified assumptions. Leave strategy to planning. For granted benchmarks return confirmed candidate and paired metrics as JSON in `artifacts.response`. Verify ceiling arithmetic, provenance and exhausted authorized levers before confirming `ceiling-reached` with `ceiling_sha256` and evidence.
+If allowed by the workflow, approve a clean capped stop before minimum samples with unchanged incumbent only as `inconclusive` procedure (no gain or adoption). Follow the workflow's `artifacts.response` format and leave next-round strategy to planning.

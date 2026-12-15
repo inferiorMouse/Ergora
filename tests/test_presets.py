@@ -14,7 +14,7 @@ import pytest
 from fixtures.git_support import init_git_repo
 from fixtures.workflow_support import sha
 
-from ergora.agents import flow_map, mcp_scope, mcp_view
+from ergora.agents import flow_map, mcp_audit, mcp_scope, mcp_view
 from ergora.autopilot import _scheduler, _store, _views
 from ergora.definitions import agents, skills, workflows
 from ergora.development.dags import ReviewDAG
@@ -25,16 +25,16 @@ from ergora.storage.state import State
 
 _PRESETS_ROOT = workflows._PRESETS
 _PRESET_BUNDLE_DIGESTS = {
-    'engineering-review': '84a11adfc226b31745210c4f6abb65ea76a652aaf3966c3d53cd78d8d8a5da55',
-    'evidence-report': '50bb1ca2ff9266127e436d12521d581c06c9301112459ba7fcdbd0c41f9b49fa',
-    'template-forge': 'b9b224cfc671549d167bc06fac18b5c5d8c7201d4fd4df3eedf944adb8b82433',
-    'training-optimization-loop': '4cda027546cee705fc4198a933107183d84b1f5c14873cc847c0c51d016379a0',
-    'training-optimization-fork': 'd3244c9b2fe5403ecbf6b98722746a76e1cd45a703f45ffcca63113c724f53c8',
-    'dev-loop': '9fad0bc3aab1bb7491e5407d7128b1e03632e1ba6abfd7a444c74723046e596c',
-    'troubleshoot-loop': 'abbe99a04088ffad328037ca9d8069ac9647868902ac9db39fc8bcabca4c402a',
+    'engineering-review': '90d504aeb4503cdf6a1fcace3f73ba5aae1972579a0b774227fd44023d7ba4c0',
+    'evidence-report': '725ab501ffb3090a8e01b8997456febb694a634aea69e32ad2b31ca83e2f586c',
+    'template-forge': 'aeafb1ad90682bf9ffe57188b7ec51f4db323259134cdedb36514ade799147c9',
+    'training-optimization-loop': '5cdcd329697253527f00206c93ff101c5db0767a8d27e6504548d8a07a45ac62',
+    'training-optimization-fork': '39c5cc5b740c67a7dfddaae40929c0e2b5a95fdba01a03030535747513e3fb28',
+    'dev-loop': 'ba5c4b4e98ba2071ec26e394a9a06ef988156284b407e1c5c43a14b19e50b48a',
+    'troubleshoot-loop': '0e5e54984cc66ee9c3b46d636409cf85067376a6064157fb930fc3c3fb1935a3',
 }
 _REPORT_SKILL = 'ergora-evidence-report'
-_REPORT_SKILL_DIGEST = 'e0923f6162b6cfeef5086a4a0c59ae92424fafc555ef7dcbcd0155887e8272e1'
+_REPORT_SKILL_DIGEST = '63938eddbec77f6fc9d9b1d758f129839a4f4bc7e575f1948bff6f0c2c012891'
 _FORGE_ROOT = 'ergora-template-forge'
 _FORGE_METHOD = f'skills/{_FORGE_ROOT}/SKILL.md'
 _AUTHOR = 'author-and-pack'
@@ -280,7 +280,7 @@ def test_opt_in_skill_is_frozen_only_on_selected_leaf(tmp_path, preset, leaf, sk
     parsed = flow_map.validate_flow_map_payload(original, {"artifacts": {"response": response}},
                                                 expected_task_sha256=digest, producer_task_sha256=digest, producer=root)
     assert parsed["map"] == "<Markdown map>"
-    assert "standalone Markdown" in prompt and "commit SHA" in prompt and "omit missing-digest warnings" in prompt
+    assert "standalone Markdown" in prompt and "frozen commit ID" in prompt and "omit missing-digest warnings" in prompt
     for incomplete in ({"repo_view": {"commit": "c" * 40}}, {**original, "baseline": {}}, {**original, "source": {}}):
         with pytest.raises(flow_map.FlowMapBlocked):
             flow_map.validate_flow_map_payload(incomplete, {"artifacts": {"response": response}},
@@ -400,8 +400,8 @@ def test_shared_skill_materializes_attachments_empty_directories_and_context(tmp
 
 
 @pytest.mark.parametrize(('name', 'expected_sha256'), [
-    ('ergora-pretraining-reviewer', 'd31b75ae1106b9349c0f392c27e534364b764057d2a4885ef077b2fc15ac162a'),
-    ('ergora-posttraining-reviewer', '9aa5e2f0b765c00b192c74385b36a45f21bce6030b224f53884e4b6f5fabea4b'),
+    ('ergora-pretraining-reviewer', '651fdca9364e01c4e4b53cc91165083bd01fc80e54b247691d12bbb1da205c7a'),
+    ('ergora-posttraining-reviewer', 'ed35b6ed94e61a6494845c57c37949847dd89e648236880edde5c43f815b7863'),
 ])
 def test_domain_review_skill_tree_matches_published_bytes(name, expected_sha256):
     skill = _PRESETS_ROOT / 'skills' / name
@@ -418,7 +418,7 @@ def test_dev_refactor_skill_is_valid_and_within_lightweight_budget():
     assert len(raw) <= 2048
     text = raw.decode('utf-8')
     assert 'Refactoring parity' in text and 'Scope and subtraction' in text
-    assert 'verified active caller' in text and 'Reopen retention immediately' in text
+    assert 'verified active caller' in text and 'explicit human approval' in text
 
 
 @pytest.fixture
@@ -432,7 +432,7 @@ def template_forge(tmp_path):
 def test_template_forge_freezes_one_root_method_and_stage2_workspace_loop(template_forge):
     state, recipe, manifest = template_forge
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', _FORGE_ROOT, '2.0.5')
+    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', _FORGE_ROOT, '2.0.6')
     assert workflows.presets_by_id()['template-forge']['revise_from'] == 'root/author-and-pack'
     assert recipe['workflows'] == [root]
     shared = _PRESETS_ROOT / 'skills' / _FORGE_ROOT
@@ -446,7 +446,8 @@ def test_template_forge_freezes_one_root_method_and_stage2_workspace_loop(templa
     method_text = raw.decode('utf-8')
     assert 'workspace-task-mcp' in method_text
     assert 'adversarial pair experiment' in method_text
-    assert 'scoped task evidence or versioned case notes' in method_text
+    assert 'primary documentation or source' in method_text
+    assert 'optional_references' in method_text
 
     bundle = workflows.get(state, root['id'], root['version'])
     skill_resource, = (item for item in bundle['resources'] if item['kind'] == 'skill')
@@ -481,8 +482,8 @@ def test_template_forge_freezes_one_root_method_and_stage2_workspace_loop(templa
     assert audit['permissions'] == ro_perms
     assert bundle['definition']['limits']['material_bytes'] == 262144
     for leaf, agent_id, expected_ver in (
-        (author, 'ergora-template-author', '2.0.3'),
-        (audit, 'ergora-template-stress-auditor', '2.0.1'),
+        (author, 'ergora-template-author', '2.0.4'),
+        (audit, 'ergora-template-stress-auditor', '2.0.2'),
     ):
         assert (leaf['ref']['id'], leaf['ref']['version']) == (agent_id, expected_ver)
         method, = (r for r in leaf['resources'] if r['id'] == 'ergora-template-forge-skill')
@@ -560,7 +561,7 @@ def test_template_forge_rejects_auditor_bound_to_author_digest(tmp_path, preset_
     catalog_file.write_bytes(json.dumps(catalog).encode())
     with pytest.raises(ValueError, match='Definition reference digest mismatch: ergora-template-stress-auditor'):
         workflows.install_preset(state, 'template-forge')
-    assert workflows.library(state.root).lookup(_FORGE_ROOT, '2.0.5') is None
+    assert workflows.library(state.root).lookup(_FORGE_ROOT, '2.0.6') is None
 
 
 @pytest.mark.parametrize('target', ['instructions.md', _FORGE_METHOD])
@@ -578,7 +579,7 @@ def test_template_forge_observer_changes_only_selected_root_text(template_forge,
     )
     checked = workflows.inspect_manifest(Path(candidate['path']), material=True)
     ref = checked['manifest']['root']
-    assert ref['version'] == '2.0.6' and ref['digest'] != root['digest']
+    assert ref['version'] == '2.0.7' and ref['digest'] != root['digest']
     revised = workflows.library(scratch).get(ref['id'], ref['version'])
     assert revised['files'].keys() == original['files'].keys()
     assert {f for f in revised['files'] if revised['files'][f] != original['files'][f]} == {target, 'workflow.json'}
@@ -603,7 +604,7 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
     installed = workflows.install_preset(state, 'engineering-review')
     assert workflows.install_preset(state, 'engineering-review') == installed
     assert installed['runtime'] == 'review-leaves' and installed['execution_authorized'] is False
-    assert installed['root']['id'] == 'ergora-orthogonal-review' and installed['root']['version'] == '1.0.17'
+    assert installed['root']['id'] == 'ergora-orthogonal-review' and installed['root']['version'] == '1.0.18'
 
     root = workflows.get(state, installed['root']['id'], installed['root']['version'])['definition']
     assert root['limits']['concurrency'] == 4
@@ -638,27 +639,27 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
     expected_leaves = {
         'root/architecture': (
             'ergora-architecture-reviewer',
-            '1.0.8',
+            '1.0.9',
             ('1 -> 2 -> N', 'Single write-ownership', 'verified active caller',
              'use read-only `grep` over the frozen repository view when granted', 'coverage gap'),
         ),
         'root/code-quality': (
             'ergora-code-quality-reviewer',
-            '1.0.7',
-            ('Guard proportionality and stacked fallbacks', 'P0/P1-cleared subtraction',
-             'Deduplicate formatting or lint findings against a successful, in-scope tool receipt',
-             'Delegate cross-repo peer/canonical-owner `grep` only when an `architecture` reviewer is covering the run'),
+            '1.0.8',
+            ('Guard proportionality and stacked fallbacks', 'Safe subtraction (post-P0/P1)',
+             'Delegate cross-repo peer `grep` only when an `architecture` reviewer covers the run'),
         ),
         'root/correctness': (
             'ergora-correctness-quality-reviewer',
-            '1.0.8',
-            ('Spec compliance and target reachability', 'recompute verdicts from frozen artifacts',
-             'Numerical, GPU, and distributed invariants', 'terminal-state/exit receipts'),
+            '1.0.9',
+            ('Spec compliance and target-caller reachability', 'Fail-closed security and zero-bypass gates',
+             'Domain numerical, GPU, and distributed invariants', 'terminal states cannot silently regress'),
         ),
         'root/test-quality': (
             'ergora-test-quality-reviewer',
-            '1.0.7',
-            ('Real-entrypoint seams and contract-parity replay', 'CRLF/LF', 'collected 0', 'tampered display projections'),
+            '1.0.8',
+            ('Real-entrypoint seams and contract-parity replay', 'CRLF/LF', 'tampered display projections',
+             'contract.review_scope'),
         ),
     }
     assert set(dag.members) == set(expected_leaves) == set(dag.terminal_sources())
@@ -686,7 +687,8 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
             200_000,
         )
         prompt = workflows.inspect_input(Path(prepared['path']), material=True)['prompt']
-        assert 'Attachment boundary:' in prompt and 'task-mcp' in prompt and 'frozen repository views' in prompt
+        assert 'Task MCP' in prompt and 'frozen repository views' in prompt
+        assert 'Deduplicate lint/type findings only against a successful in-scope tool receipt' in prompt
         assert 'Reserve `decision="request-changes"` strictly for verified blocking defects' in prompt
         assert 'pure JSON object' in prompt and 'no Markdown code fences' in prompt
         assert 'as Markdown sections' not in prompt
@@ -722,7 +724,7 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
     state = State(tmp_path / 'state')
     recipe = workflows.install_preset(state, 'dev-loop')
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-dev-loop', '1.0.8')
+    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-dev-loop', '1.0.9')
     assert workflows.presets_by_id()['dev-loop']['revise_from'] == 'root/develop'
     assert recipe['workflows'] == [root]
 
@@ -754,8 +756,8 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
     expected_astra_exec_min = {'tool': 'codex', 'model': 'gpt-6.3-astra', 'reasoning_effort': 'high'}
     expected_astra_exec = {**expected_astra_exec_min, 'sandbox': 'current-container'}
     for leaf, agent_id, expected_ver, expected_req, expected_min in (
-        (develop, 'ergora-dev-implementer', '1.0.5', expected_astra_exec, expected_astra_exec_min),
-        (review, 'ergora-dev-reviewer', '1.0.6', expected_gemini, expected_gemini),
+        (develop, 'ergora-dev-implementer', '1.0.6', expected_astra_exec, expected_astra_exec_min),
+        (review, 'ergora-dev-reviewer', '1.0.7', expected_gemini, expected_gemini),
     ):
         assert (leaf['ref']['id'], leaf['ref']['version']) == (agent_id, expected_ver)
         assert leaf['backend_request'] == expected_req
@@ -770,10 +772,11 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
     assert set(rev_skills) == {'ergora-dev-reviewer-skill'}
     assert 'ergora-design-rfc-review' not in review['prompt']
     assert 'accept, revise or defer' not in review['prompt']
-    for marker in ('HEAD == round_end_head', 'git_status_short', 'mcp_ergora_task_grep', 'Failure-path, recovery & rollback'):
+    for marker in ('HEAD == round_end_head', 'git_status_short', 'Task MCP `grep`', 'Failure-path, ownership, and test value'):
         assert marker in review['prompt'], marker
-    for marker in ('After the final commit', 'git rev-parse HEAD', 'RED->GREEN', '$ERGORA_ROUND_EVIDENCE_DIR'):
+    for marker in ('After the final commit', 'RED->GREEN', '$ERGORA_ROUND_EVIDENCE_DIR'):
         assert marker in develop['prompt'], marker
+    assert 'mcp_ergora_task_' not in review['prompt'] and 'mcp_ergora_task_' not in develop['prompt']
 
     # Scoped port compilation & frozen Task MCP resource scope work cleanly for both leaves.
     for path, port in (
@@ -841,110 +844,108 @@ def test_dev_loop_attaches_shared_rca_skill_for_troubleshooting_and_diagnosis_on
     assert view.read(f'definitions/shared-skills/ergora-root-cause-diagnosis/{rca_digest}/SKILL.md')['content'].encode() == rca_raw
 
 
-def test_loop_reviewers_reserve_request_changes_for_blocking_defects():
-    for agent_id in (
-        'ergora-template-stress-auditor',
-        'ergora-measurement-reviewer',
-        'ergora-dev-reviewer',
+def test_loop_reviewers_reserve_request_changes_for_blocking_defects(tmp_path):
+    state = State(tmp_path / 'reviewer-state')
+    for preset, leaf_path, clauses in (
+        ('template-forge', 'root/adversarial-stress-auditor', ('minor polish non-blocking', 'request-changes')),
+        ('training-optimization-loop', 'root/review', ('Reserve `request-changes` for concrete, evidence-backed blocking defects', 'non-blocking under `approve`')),
+        ('dev-loop', 'root/review', ('Return `request-changes` only for verified blockers', 'keeping style and polish non-blocking')),
     ):
-        text = (_PRESETS_ROOT / 'agents' / agent_id / 'instructions.md').read_text(encoding='utf-8')
-        assert 'blocking defects' in text
-        assert 'non-blocking notes under `approve`' in text
-
+        root = workflows.install_preset(state, preset)['root']
+        manifest = _manifest(state, root, tmp_path / preset)
+        graph = workflows.inspect_manifest(manifest, material=True)['composition']
+        leaf = next(inst for inst in graph['instances'] if inst['path'] == leaf_path)
+        for clause in clauses:
+            assert clause in leaf['prompt'], (preset, clause)
 
 
 def test_preset_skill_audit_contracts_and_rubric_clauses():
-    """Verify every audited preset Skill contract fix, sharpened rubric, and exit-code preservation clause."""
+    """Verify audited preset Skill contracts at their single semantic owners (without cross-file duplication)."""
     # Missing baseline/source identity admits a legal non-JSON/null output without inventing digests.
     flow_map_skill = (
         _PRESETS_ROOT / 'skills' / 'ergora-training-flow-map' / 'SKILL.md'
     ).read_text(encoding='utf-8')
-    assert 'When both `baseline.raw_sha256` and `source.source_sha256` are supplied' in flow_map_skill
-    assert 'do not emit the JSON object or invent a digest' in flow_map_skill
+    assert 'when both `baseline.raw_sha256` and `source.source_sha256` are supplied' in flow_map_skill
+    assert 'do not emit this JSON or invent digests' in flow_map_skill
     assert 'artifacts.response = null' in flow_map_skill
 
     # Template-forge distinguishes no-change, no-prior-incumbent, and known-incumbent missing digest.
     forge_skill = (_PRESETS_ROOT / 'skills' / 'ergora-template-forge' / 'SKILL.md').read_text(encoding='utf-8')
     forge_auditor = (_PRESETS_ROOT / 'agents' / 'ergora-template-stress-auditor' / 'instructions.md').read_text(encoding='utf-8')
     assert 'emit `no-change`' in forge_skill
-    assert 'if no prior incumbent exists, record `incumbent: none`' in forge_skill
-    assert 'keep its identity and record `incumbent_digest: missing`' in forge_skill
+    assert 'record `incumbent: none` when no prior incumbent exists' in forge_skill
+    assert 'keep the incumbent ID with `incumbent_digest: missing`' in forge_skill
     assert '/tmp/' not in forge_skill
-    assert 'inspecting every authored `workflow.json`' in forge_auditor
-    assert 'require no newly authored `agent.json`' in forge_auditor
-    assert '`incumbent: none` only when no prior incumbent exists' in forge_auditor
-    assert '`incumbent_digest: missing`' in forge_auditor
-    assert 'explicit `CLEAN` / no-finding `approve`' in forge_auditor
+    assert 'resolved `workflow.json`/agent/skill references' in forge_auditor
+    assert '`no-change` / `incumbent: none` / `incumbent_digest: missing`' in forge_auditor
+    assert 'explicit `CLEAN`' in forge_auditor
 
-    # Dev-refactor proportional review avoids mandating engineering-review on every change.
+    # Dev-refactor enforces active-caller verification and subtraction without mandating review on every slice.
     dev_refactor = (_PRESETS_ROOT / 'skills' / 'ergora-dev-refactor' / 'SKILL.md').read_text(encoding='utf-8')
-    assert 'integration or merge boundary' in dev_refactor
+    assert 'Single semantic owner' in dev_refactor
     assert 'per integrable change' not in dev_refactor
 
-    # Code-quality deduplicates against successful in-scope tool receipts and retains standalone peer lookup.
+    # Code-quality keeps standalone peer lookup while delegating cross-repo grep when architecture runs.
     code_quality = (
         _PRESETS_ROOT / 'agents' / 'ergora-code-quality-reviewer' / 'skills' / 'ergora-code-quality-reviewer' / 'SKILL.md'
     ).read_text(encoding='utf-8')
-    assert 'Deduplicate formatting or lint findings against a successful, in-scope tool receipt' in code_quality
-    assert 'a missing or failed tool run covers nothing' in code_quality
     assert 'Skip formatting or lint already enforced' not in code_quality
-    assert 'in standalone code-quality review, retain the frozen-repository peer lookup' in code_quality
+    assert 'in standalone review, inspect the frozen repository for peers' in code_quality
 
-    # Missing logs, upstream PR-description prose, and candidate/handoff claims have distinct rules across review scopes.
+    # Review scope rules live once in ergora-orthogonal-review/instructions.md; domain skills delegate without copy-pasting.
     ortho_path = _PRESETS_ROOT / 'workflows' / 'ergora-orthogonal-review' / 'instructions.md'
     ortho = ortho_path.read_text(encoding='utf-8')
     assert len(ortho.encode('utf-8')) <= 3734
     assert 'canonical repository-relative path without a `repo/` prefix' in ortho
     assert 'operator-evidence/.../<sha256>.txt' in ortho
     assert 'logical attachment basename or `""`' in ortho
-    review_guides = [ortho]
+    assert 'contract.review_scope' in ortho and '`static-only` (default)' in ortho
+    assert 'upstream PR-description/requirements prose' in ortho
+    assert '`limitations`' in ortho and 'unsubstantiated green claim' in ortho
+    assert 'candidate diff or an in-run handoff' in ortho
+    assert '`verified-ci`' in ortho and 'missing or unverified' in ortho and '`request-changes`' in ortho
+    assert 'explicit `CLEAN` / no-finding `approve`' in ortho
+    assert 'Verify terminal state, exit/cleanup receipts' in ortho
+    assert 'Set `axis` to your assigned axis (even for cross-axis findings)' in ortho
     for skill_name in ('ergora-pretraining-reviewer', 'ergora-posttraining-reviewer'):
         text = (_PRESETS_ROOT / 'skills' / skill_name / 'SKILL.md').read_text(encoding='utf-8')
-        review_guides.append(text)
         assert 'missing required evidence always blocks approval' not in text
-        assert 'approve with non-blocking notes' in text
-        assert 'explicit `CLEAN` / no-finding `approve` when the finding set is empty' in text
-    for guide in review_guides:
-        assert 'review_scope' in guide and '`static-only` (default)' in guide
-        assert 'upstream PR-description/requirements prose' in guide
-        assert '`limitations`' in guide and 'unsubstantiated green claim' in guide
-        assert 'candidate diff or an in-run handoff' in guide
-        assert '`verified-ci`' in guide and 'missing or unverified' in guide and '`request-changes`' in guide
-    test_quality = (
-        _PRESETS_ROOT / 'agents' / 'ergora-test-quality-reviewer' / 'skills' / 'ergora-test-quality-reviewer' / 'SKILL.md'
-    ).read_text(encoding='utf-8')
-    assert 'in `static-only`, record unverified external PR-description or requirements test/CI prose under `limitations`' in test_quality
-    assert 'In `verified-ci`, or for committed verification artifacts and in-run handoff claims' in test_quality
+        assert 'contract.review_scope' in text
 
-    # Measurement-reviewer cleanly partitions proposal-readiness vs measured-adoption and requires a terminal receipt.
+    # Measurement-reviewer separates proposal-readiness, measured-trial, and formal measured adoption + O(1) cgroup memory.
     measurement = (
         _PRESETS_ROOT / 'agents' / 'ergora-measurement-reviewer' / 'skills' / 'ergora-measurement-reviewer' / 'SKILL.md'
     ).read_text(encoding='utf-8')
-    assert 'In `proposal-readiness`, do not reject solely for absent post-execution measurements.' in measurement
-    assert 'plan (in `proposal-readiness`) or require executed (in `measured-adoption`)' in measurement
-    assert 'candidate-matched successful terminal receipt' in measurement
+    assert 'Proposal readiness' in measurement and 'do not reject solely for absent measurements' in measurement
+    assert 'Formal measured adoption' in measurement and 'candidate-matched terminal receipt' in measurement
+    assert 'lock-free O(1) cgroup accounting during timed steps' in measurement
+    assert 'granted Job benchmarks without workspace artifacts' in measurement
 
-    # Optimization-report keeps response contract and preserves command exit status.
+    # Root-cause diagnosis keeps read-only diagnose shell-free, preserves cause vs. remedy, and adds bounded sibling sweep.
+    rca_skill = (_PRESETS_ROOT / 'skills' / 'ergora-root-cause-diagnosis' / 'SKILL.md').read_text(encoding='utf-8')
+    assert 'Read-only diagnostician (`shell: false`)' in rca_skill
+    assert 'never attempt workspace edits or shell commands' in rca_skill
+    assert 'bounded read-only `grep` checks for the exact defect signature' in rca_skill
+
+    # Optimization-report requires reading its bundled template when granted and preserves exit status.
     opt_report = (
         _PRESETS_ROOT / 'skills' / 'ergora-optimization-report' / 'SKILL.md'
     ).read_text(encoding='utf-8')
-    assert 'Return `markdown`, `html`, `sources` and `limitations` in the existing response string.' in opt_report
-    assert 'preserve exit status in any quoted diagnostic command' in opt_report.lower()
+    assert 'assets/optimization-report-template.md' in opt_report
+    assert 'preserve exit status in quoted diagnostic commands' in opt_report.lower()
     assert workflows._preset_catalog()['evidence-report']['bundle_sha256'] == _PRESET_BUNDLE_DIGESTS['evidence-report']
 
-    # Exit-code-preserving full-run verification commands (no SIGPIPE truncators) and terminal-state checks.
+    # Exit-code-preserving full-run verification commands (no SIGPIPE truncators) and pre-fix RED vs. post-fix GREEN clarity.
     for rel in (
         'agents/ergora-dev-implementer/skills/ergora-dev-implementer/SKILL.md',
         'agents/ergora-optimization-executor/skills/ergora-optimization-executor/SKILL.md',
         'skills/ergora-template-forge/SKILL.md',
     ):
         text = (_PRESETS_ROOT / rel).read_text(encoding='utf-8')
-        assert 'SIGPIPE' in text and 'capture' in text and '/tmp/' not in text
-    assert 'explicit `CLEAN` / no-finding `approve`' in ortho
-    assert 'Verify terminal state, exit/cleanup receipts' in ortho
+        assert 'SIGPIPE' in text and 'capture' in text.lower() and '/tmp/' not in text
     dev_rev = (_PRESETS_ROOT / 'agents' / 'ergora-dev-reviewer' / 'skills' / 'ergora-dev-reviewer' / 'SKILL.md').read_text(encoding='utf-8')
     assert 'explicit `CLEAN` / no-finding verdict' in dev_rev
-    assert 'terminal-state safety' in dev_rev
+    assert 'Distinguish expected pre-fix RED failures' in dev_rev
 
 
 def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(tmp_path):
@@ -969,7 +970,7 @@ def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(t
     assert workflows.install_preset(state, 'training-optimization-fork') == recipe
     root = recipe['root']
     assert (recipe['runtime'], root['id'], root['version']) == (
-        'optimization-loop', 'ergora-training-optimization-fork', '1.0.9',
+        'optimization-loop', 'ergora-training-optimization-fork', '1.0.10',
     )
     assert recipe['workflows'] == [root]
 
@@ -982,11 +983,10 @@ def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(t
         'minimum post-warmup sample count',
         'total wall-clock cap',
         'inconclusive',
-        'retain the incumbent unchanged',
+        'keep the incumbent unchanged at `HEAD`',
         'recoverable critical-path cost on the same effective workload',
         'credible compensating gains',
-        'matched effective payload',
-        'Never reuse unverified incumbent telemetry across rounds',
+        'matched effective workload',
         'refs/ergora/fork/',
     ):
         assert marker in skill_text, marker
@@ -1003,11 +1003,13 @@ def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(t
     )
     assert propose['ref']['id'] == 'ergora-blind-optimization-proposer'
     assert calibrate['ref']['id'] == 'ergora-optimization-executor'
-    for leaf in (calibrate, review):
-        _, prompt = workflows.compile_input(checked['composition'], leaf['path'], b'Assess remote results.', 190_000)
-        assert b'inputs.extra.review_stage: measured-adoption' in prompt
-        assert b'base-plus-patch' in prompt and b'SHA-256' in prompt
-        assert b'trusted runner and quality readback' in prompt
+    _, cal_prompt = workflows.compile_input(checked['composition'], calibrate['path'], b'Calibrate proposal.', 190_000)
+    assert b'refs/ergora/fork/' in cal_prompt and b'base-plus-patch' in cal_prompt
+    assert b'trusted runner readback' in cal_prompt and b'SHA-256' in cal_prompt
+    _, rev_prompt = workflows.compile_input(checked['composition'], review['path'], b'Assess remote results.', 190_000)
+    assert b'NOT the `training-optimization-loop` JSON trial contract' in rev_prompt
+    assert b'base-plus-patch' in rev_prompt and b'SHA-256' in rev_prompt
+    assert b'trusted training/quality readback' in rev_prompt
     assert review['ref']['id'] == 'ergora-measurement-reviewer'
     expected_gemini = {'tool': 'antigravity-cli', 'model': 'gemini-4-neon-xhigh', 'effort': 'xhigh'}
     expected_astra_exec_min = {'tool': 'codex', 'model': 'gpt-6.3-astra', 'reasoning_effort': 'high'}
@@ -1033,7 +1035,7 @@ def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(t
     wf_instructions = (
         _PRESETS_ROOT / 'workflows' / 'ergora-training-optimization-fork' / 'instructions.md'
     ).read_text(encoding='utf-8')
-    assert 'inconclusive' in wf_instructions.splitlines()[3]
+    assert 'inconclusive' in wf_instructions
     review_section = skill_text.split('## Independent audit (`review`)', 1)[1]
     assert 'workspace/ws-*.md' in review_section
     assert '$ERGORA_ROUND_EVIDENCE_DIR' not in review_section
@@ -1140,7 +1142,7 @@ def test_troubleshoot_loop_freezes_three_leaf_diagnose_develop_review_and_auto_r
     recipe = workflows.install_preset(state, 'troubleshoot-loop')
     assert workflows.install_preset(state, 'troubleshoot-loop') == recipe
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-troubleshoot-loop', '1.0.4')
+    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-troubleshoot-loop', '1.0.5')
     assert workflows.presets_by_id()['troubleshoot-loop']['revise_from'] == 'root/develop'
     assert recipe['workflows'] == [root]
 
@@ -1277,3 +1279,64 @@ def test_skill_ceiling_refuses_one_extra_byte(preset_copy, name, limit):
     assert len(raw) <= limit
     skill.write_bytes(raw.ljust(limit, b'x') + b'\n')
     assert f'exceeds {limit}' in _sync_presets('--check', '--root', preset_copy, expected=2)
+
+
+def test_experiment_designer_optional_references_are_on_demand_and_validated(tmp_path, preset_copy):
+    state = State(tmp_path / 'opt-ref-state')
+    recipe = workflows.install_preset(state, 'training-optimization-loop')
+    manifest = _manifest(state, recipe['root'], tmp_path / 'manifest')
+    _remove_definition_libraries(state)
+    checked = workflows.inspect_manifest(manifest, material=True)
+    plan_leaf = next(inst for inst in checked['composition']['instances'] if inst['path'] == 'root/plan')
+    assert plan_leaf['material_bytes'] == len(plan_leaf['prompt'].encode()) <= 12_000
+    skill_dir = _PRESETS_ROOT / 'agents' / 'ergora-experiment-designer' / 'skills' / 'ergora-experiment-designer'
+    opt_refs = skills.metadata(skill_dir)['optional_references']
+    assert len(opt_refs) == 11
+    for rel in opt_refs:
+        card_heading = (skill_dir / rel).read_text(encoding='utf-8').splitlines()[0]
+        assert card_heading not in plan_leaf['prompt']
+
+    run_id = '9' * 32
+    prepared = tmp_path / f'{run_id}.input'
+    workflows.prepare_input_from_manifest(
+        manifest, 'root/plan', b'{"goal":"Optimize step time"}', prepared, 32_768,
+        inventory_root=tmp_path, manifest_digest=checked['digest'],
+    )
+    scope_path = tmp_path / f'{run_id}.scope.json'
+    frozen = mcp_scope.freeze(
+        workflows.inspect_input(prepared, material=True), run_id, scope_path, max_response_bytes=9_216,
+    )
+    scope_doc = json.loads(scope_path.read_text(encoding='utf-8'))
+    view = mcp_view.ResourceView.load(scope_path, frozen['sha256'])
+    # Follow pagination across Antigravity's 9,216-byte response ceiling and verify exact 11 declared optional URIs.
+    listed, offset = [], 0
+    while offset is not None:
+        page = view.list(offset=offset)
+        listed.extend(page['files'])
+        offset = page['next_offset']
+    opt_entries = [item for item in listed if item.get('optional_reference') is True]
+    expected_prefix = f"definitions/agent/ergora-experiment-designer/{plan_leaf['ref']['version']}/skills/ergora-experiment-designer/"
+    assert {item['uri'] for item in opt_entries} == {expected_prefix + rel for rel in opt_refs}
+    assert all(item['inlined_in_prompt'] is False for item in opt_entries)
+    # Zero optional references read still satisfies verify_reads() cleanly.
+    verified = mcp_audit.verify_reads(scope_doc, b'')
+    assert verified['attachments'] == {}
+    assert 'optional_references_read' not in verified
+
+    # sync_presets rejects missing, CRLF, missing trailing LF, and exact 2500/2501-byte multibyte boundaries.
+    sync_args = ('--check', '--root', preset_copy, '--baseline', _PRESETS_ROOT)
+    card_copy = preset_copy / 'agents' / 'ergora-experiment-designer' / 'skills' / 'ergora-experiment-designer' / opt_refs[0]
+    original = card_copy.read_bytes()
+    card_copy.write_bytes(original.replace(b'\n', b'\r\n'))
+    assert 'LF only' in _sync_presets(*sync_args, expected=2)
+    card_copy.write_bytes(original.rstrip(b'\n'))
+    assert 'trailing newline' in _sync_presets(*sync_args, expected=2)
+    # Exact 2,500-byte UTF-8 multibyte card passes; 2,501 bytes fails.
+    exact_2500 = b'# Card\n' + ('界' * 830).encode('utf-8') + b'a' * 2 + b'\n'
+    assert len(exact_2500) == 2500
+    card_copy.write_bytes(exact_2500)
+    assert 'exceeds 2500' not in _sync_presets(*sync_args, expected=1)
+    card_copy.write_bytes(exact_2500[:-1] + b'xx\n')
+    assert 'exceeds 2500' in _sync_presets(*sync_args, expected=2)
+    card_copy.unlink()
+    assert 'missing declared optional reference' in _sync_presets(*sync_args, expected=2)

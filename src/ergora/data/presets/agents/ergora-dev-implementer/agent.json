@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-dev-implementer",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "Dynamically plan, implement, test at real callers, and cleanly commit one atomic development slice in a granted workspace with post-commit HEAD-stamped receipts.",
   "roles": [
     "implementer"
@@ -23,19 +23,19 @@
       "id": "ergora-dev-implementer-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "e01c16290669db882a13a05b61500afe4a50793a18e5f9e83bff45123c8663ae"
+      "sha256": "d57dab427ecb22318044c49c5fbb49aae8a4fcf434ff5f1936a5e6c2918c5cfd"
     },
     {
       "id": "ergora-dev-refactor-skill",
       "kind": "skill",
       "path": "skills/ergora-dev-refactor",
-      "digest": "ad0cdd3976a4cca7eef3d0c77a14daf06ac6ccae95df7b81b8000f2a62d8f875"
+      "digest": "5e34e8fad196abee00d91b7c00f96ae4903fb212db119a09df728ed2c53af1c4"
     },
     {
       "id": "ergora-dev-implementer-skill",
       "kind": "skill",
       "path": "skills/ergora-dev-implementer",
-      "digest": "f8b26a5b8530540c3b69994c7f7f18889177d5df3afa6ef3a0c174c70a3465df"
+      "digest": "bcf438ab77873c8873628dac9bd9170b58cf4d9aa7a26cc1ea0bc49d71e0ce32"
     },
     {
       "id": "ergora-workspace-navigation-skill",

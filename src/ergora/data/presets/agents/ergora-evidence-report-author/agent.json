@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-evidence-report-author",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "description": "Readonly source-linked evidence reports with Markdown and optional self-contained HTML views.",
   "roles": [
     "implementer"
@@ -21,13 +21,13 @@
       "id": "ergora-evidence-report-author-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "c6fd6ad44f22c58426b2989a471d63b3a2cfedd7768c1f43f810311b4947daea"
+      "sha256": "d98981b4d9082fbc06dade63b7016d614cb79c0fe155070206753a7668da3f71"
     },
     {
       "id": "ergora-evidence-report-skill",
       "kind": "skill",
       "path": "skills/ergora-evidence-report",
-      "digest": "e0923f6162b6cfeef5086a4a0c59ae92424fafc555ef7dcbcd0155887e8272e1"
+      "digest": "63938eddbec77f6fc9d9b1d758f129839a4f4bc7e575f1948bff6f0c2c012891"
     }
   ],
   "invocation_minimum": {

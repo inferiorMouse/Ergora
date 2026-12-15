@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 from ergora.configuration.document_yaml import load_document_yaml
-from ergora.storage.assets import digest_tree
+from ergora.storage.assets import digest_tree, is_link, relative_path
 from ergora.storage.state import State, file_lock, now
 
 
@@ -34,8 +34,59 @@ def parse_leaf_selector(selector: object) -> tuple[str, str | None]:
     raise ValueError("Invalid Skill selector. Use a bundled Skill ID or project:<name>@<64 lowercase hex digits>")
 
 
+def _valid_optional_references(raw: object) -> list[str]:
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise ValueError("Skill optional_references must be a list of relative paths under references/")
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for item in raw:
+        rel = relative_path(item, "Skill optional reference")
+        if len(rel.parts) < 2 or rel.parts[0] != "references":
+            raise ValueError(f"Invalid Skill optional reference path: {item!r}")
+        if item in seen:
+            raise ValueError(f"Duplicate Skill optional reference path: {item!r}")
+        seen.add(item)
+        cleaned.append(item)
+    return cleaned
+
+
+def check_optional_references(files: dict[str, object] | set[str], meta: dict) -> None:
+    """Verify every declared optional reference exists inside the frozen Skill tree."""
+    for rel in meta.get("optional_references", ()):
+        if rel not in files:
+            raise ValueError(f"Skill {meta['name']} missing declared optional reference: {rel}")
+
+
+def validate_skill_metadata(files: dict[str, object] | set[str], skill_text: str, expected_name: str,
+                            error_message: str) -> dict:
+    """Parse SKILL.md, enforce name parity, and verify declared optional references exist."""
+    meta = parse_metadata(skill_text)
+    if meta["name"] != expected_name or "\0" in skill_text:
+        raise ValueError(error_message)
+    check_optional_references(files, meta)
+    return meta
+
+
+def _missing_or_linked_file(directory: Path, rel: str) -> bool:
+    parts = Path(rel).parts
+    try:
+        if any(is_link(directory / Path(*parts[:i])) for i in range(1, len(parts) + 1)):
+            return True
+    except OSError:
+        return True
+    return not (directory / rel).is_file()
+
+
 def metadata(directory: Path) -> dict:
-    return parse_metadata((directory / "SKILL.md").read_text(encoding="utf-8-sig"))
+    if is_link(directory) or not directory.is_dir():
+        raise ValueError(f"Skill directory must be an ordinary directory: {directory.name}")
+    if _missing_or_linked_file(directory, "SKILL.md"):
+        raise ValueError(f"Skill missing ordinary SKILL.md: {directory.name}")
+    meta = parse_metadata((directory / "SKILL.md").read_text(encoding="utf-8-sig"))
+    for rel in meta.get("optional_references", ()):
+        if _missing_or_linked_file(directory, rel):
+            raise ValueError(f"Skill {meta['name']} missing declared optional reference: {rel}")
+    return meta
 
 
 def parse_metadata(text: str) -> dict:
@@ -50,7 +101,12 @@ def parse_metadata(text: str) -> dict:
     description = frontmatter.get("description")
     if not _valid_name(name) or not isinstance(description, str) or not 1 <= len(description) <= 1024:
         raise ValueError("Agent Skills requires a lowercase kebab name (1–64) and description (1–1024)")
-    return {"name": name, "description": description}
+    result: dict = {"name": name, "description": description}
+    if "optional_references" in frontmatter:
+        optional_refs = _valid_optional_references(frontmatter["optional_references"])
+        if optional_refs:
+            result["optional_references"] = optional_refs
+    return result
 
 
 def versions(state: State, project_id: str, *, heads_only: bool = False) -> dict:

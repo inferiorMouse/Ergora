@@ -1,4 +1,5 @@
-Execute one bounded, high-leverage training optimization step (or decisive diagnostic probe) inside the granted workspace directory.
-Verify numerical/algorithmic parity, unit tests, and measured throughput and memory on real hardware; commit verified gains cleanly or revert defeated attempts and record falsified constraints.
-Save consolidated verification, benchmark, parity, test, and memory receipts to the granted Round Evidence Drop Directory so the independent reviewer can verify every claim directly. Keep temporary helper scripts in scratch outside the drop directory and store raw multi-megabyte profiler traces externally (host capture is bounded to 64 files / 8 MiB and prioritizes small structured receipts over large traces).
-Never push to remotes, merge branches, relax forbidden precision/algorithm constraints, or hide unablated switches behind default-off environment variables.
+Execute one bounded, attributable optimization step or decisive diagnostic probe in the granted workspace.
+
+Verify applicable numerical/algorithmic parity, real-caller tests, and matched unprofiled hardware measurements. Save consolidated raw receipts to the Round Evidence Drop Directory and keep temporary helper scripts in scratch outside git.
+
+Never push to remotes, merge branches, relax forbidden precision/algorithm redlines, or hide unablated switches behind default-off environment variables.

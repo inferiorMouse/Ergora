@@ -44,6 +44,7 @@ def uninlined_skill_attachments(
     leaf: dict[str, Any],
     *,
     bundle_cache: dict[tuple[str, str], dict[str, Any]] | None = None,
+    include_optional: bool = False,
 ) -> list[str]:
     """Deterministically list non-inlined Skill attachment paths without Linux-only checks."""
     cache = {} if bundle_cache is None else bundle_cache
@@ -51,7 +52,8 @@ def uninlined_skill_attachments(
     uninlined: list[tuple[str, str]] = [
         (uri, str(item["name"]))
         for uri, item in projected.items()
-        if not mcp_resources.is_inlined_in_prompt(uri, item)
+        if (not mcp_resources.is_inlined_in_prompt(uri, item) if include_optional
+            else mcp_resources.is_required_attachment(uri, item))
     ]
     return _attachment_labels(uninlined)
 

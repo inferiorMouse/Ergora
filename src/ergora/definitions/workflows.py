@@ -609,10 +609,7 @@ def _leaf_skill_instructions(tree: Path, files: dict) -> tuple[str, dict]:
     if "SKILL.md" not in files:
         raise ValueError(f"Missing SKILL.md for {tree.name}")
     text = _bundle_member(tree, "SKILL.md", files).decode("utf-8-sig")
-    meta = skill_assets.parse_metadata(text)
-    if meta["name"] != tree.name or "\0" in text:
-        raise ValueError(f"Invalid SKILL.md for Skill name {tree.name}")
-    return text, meta
+    return text, skill_assets.validate_skill_metadata(files, text, tree.name, f"Invalid SKILL.md for Skill name {tree.name}")
 
 
 def stage_leaf_skills(directory: Path, selection: dict[str, list[str]], *, indexed_leaves: set[str],
@@ -676,9 +673,9 @@ def _shared_skill_resource(directory: Path, identity: str, pin: dict, *, inline:
     text, meta = _leaf_skill_instructions(tree, files)
     definition_bundles.check_path_spellings([*directories, *files], "Shared Skill")
     parts = [text]
-    for name in files:
-        if name != "SKILL.md" and inline:
-            parts.append(_skill_attachment_text(_bundle_member(tree, name, files), name))
+    if inline:
+        optional_refs = set(meta.get("optional_references", ()))
+        parts.extend(_skill_attachment_text(_bundle_member(tree, n, files), n) for n in files if n != "SKILL.md" and n not in optional_refs)
     return {"id": identity, "kind": "skill", "path": f"leaf-skills/{identity}", **provenance,
             "digest": digest, "skill": meta, "instruction_sha256": files["SKILL.md"]["sha256"], "text": "\n\n".join(parts),
             "shared_uri": f"definitions/shared-skills/{identity}/{digest}", "inline_attachments": inline}
@@ -1380,15 +1377,17 @@ def projected_resources(
         kind, sources = resource["kind"], resource.get("sources")
         if not isinstance(sources, list) or not sources:
             raise ValueError(f"{'Skill resource' if kind == 'skill' else 'Resource'} is missing a valid sources list: {resource!r}")
+        optional_refs = set((resource.get("skill") or {}).get("optional_references") or ()) if kind == "skill" else ()
         for origin in sources:
             bundle, files, origin_path, base_uri, source_entry = _resolve_origin(store_root, origin, cache, label, for_scope)
             for name in _origin_names(files, kind, origin_path, label):
                 uri = base_uri + name[len(origin_path):]
                 definition_bundles.relative_path(uri, label)
                 entry = projected.setdefault(uri, {"bundle": bundle, "name": name, "sha256": files[name]["sha256"], "sources": []})
-                # MCP identifies an inlined file by its own source URI.
-                member_source = ({**source_entry, "uri": uri, "path": name}
-                                 if resource.get("inline_attachments") and name != origin_path + "/SKILL.md" else source_entry)
+                # Optional Skill references stay uninlined; MCP identifies inlined attachments by their own URI.
+                member_source = ({**source_entry, "optional_reference": True} if kind == "skill" and name[len(origin_path) + 1:] in optional_refs
+                                 else {**source_entry, "uri": uri, "path": name} if resource.get("inline_attachments") and name != origin_path + "/SKILL.md"
+                                 else source_entry)
                 if member_source not in entry["sources"]:
                     entry["sources"].append(member_source)
     return projected

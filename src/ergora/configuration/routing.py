@@ -47,7 +47,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "codex",
         provider_family="gpt",
         supports_model=True,
-        suggested_models=["gpt-6.2-sol", "gpt-5.4", "gpt-5.3-codex", "o3"],
+        suggested_models=["gpt-6.3-astra", "gpt-6.2-sol", "gpt-5.4", "gpt-5.3-codex", "o3"],
     ),
     "claude-code": _model_catalog_entry(
         "claude-code",

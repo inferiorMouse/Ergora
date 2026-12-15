@@ -88,6 +88,7 @@
       "tests/test_handoff.py",
       "tests/test_project_issues.py",
       "tests/test_presets.py",
+      "tests/test_optional_references.py",
       "tests/test_leaf_input_projections.py",
       "tests/test_slice_metrics_and_recovery.py",
       "tests/test_stage2_workspace_loop.py",
