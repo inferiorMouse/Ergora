@@ -427,15 +427,15 @@ def execute_dispatch_unlocked(
 ) -> tuple[LeafOutcome, float]:
     """Run one pre-dispatched leaf OUTSIDE the coordinator lock so STOP and checkpoint edits never block."""
 
-    def stop_fn() -> bool:
-        return _store.stop_flag_present(ctx.run_dir) or (stop_requested is not None and stop_requested())
+    stop_fn = _store.make_stop_poll(ctx.run_dir, stop_requested)
 
     try:
         _verify_launch_skills(ctx, ticket, stop_fn)
     except (OSError, ValueError) as error:
         return LeafOutcome(status="failed", summary=str(error), verdict=None, output_sha256=None,
                            response_excerpt=None, error=str(error)), 0.0
-    if stop_fn():
+    # Require a fresh durable STOP check immediately before launch; throttle only active monitoring.
+    if _store.stop_flag_present(ctx.run_dir) or (stop_requested is not None and stop_requested()):
         return (
             LeafOutcome(
                 status="cancelled",

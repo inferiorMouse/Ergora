@@ -125,16 +125,16 @@ def effective_leaf_mode(config: dict[str, Any], leaf_path: str, *, run: dict[str
     return str(config["mode"])
 
 
-def requires_mcp_receipt(run: dict, leaf: dict) -> bool:
+def requires_mcp_receipt(run: dict, leaf: dict, *, include_optional_skills: bool = True) -> bool:
     if "capability" in leaf or effective_leaf_mode(run["config"], leaf["path"], run=run) not in _MCP_MODES:
         return False
-    context = run["initial_context"]
+    context, admission = run["initial_context"], run.get("admission") or {}
     return ("owner_clock" in run or bool(_grants.spilled_context(context, leaf))
-            or leaf["path"] in (run.get("admission") or {}).get("mandatory_skill_attachments", ())
+            or leaf["path"] in admission.get("mandatory_skill_attachments", ())
+            or (include_optional_skills and leaf["path"] in admission.get("optional_skill_references", ()))
             or context.get("review_packet", {}).get("inventory_sha256") is not None
             or bool(_grants.spilled_evidence(context)) or bool(scoped_evidence(run, leaf["path"]))
-            or ("repo_view" in context and "workspace" in leaf["permissions"]["read"])
-            or requires_candidate_repo_view(run, leaf))
+            or ("repo_view" in context and "workspace" in leaf["permissions"]["read"]) or requires_candidate_repo_view(run, leaf))
 
 
 _MAX_WORKFLOW_DEFAULT_LEAF_TIMEOUT = profiles.OPTIMIZATION_LEAF_TIMEOUT_SECONDS

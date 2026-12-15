@@ -616,3 +616,31 @@ def test_stagnation_is_observational_and_resets_on_advance(campaign, sequence, c
         assert "stagnation_advisory" not in run
         if "advance" in sequence:
             assert run["working_incumbent_head"] != baseline
+
+
+def test_stagnation_advisory_ignores_prose_keywords_on_valid_measured_discards(campaign):
+    state, repo, config = campaign
+    baseline = git(repo, "rev-parse", "HEAD")
+    config["budget"] = {"max_rounds": 2}
+
+    def runner(req):
+        path, number = req["leaf"]["path"], req["round"]
+        if path == "root/execute":
+            commit(repo, number)
+        if path != "root/review":
+            return {"status": "succeeded", "summary": "Done"}
+        delta = (
+            "Measured +0.6 pp MFU but failed parity; causal attribution of drift remains unverified and inconclusive."
+            if number == 1
+            else "Measured -0.2 pp MFU regression."
+        )
+        return {
+            "status": "succeeded",
+            "verdict": "request-changes",
+            "result": trial_review(git(repo, "rev-parse", "HEAD"), baseline, "discard_to_incumbent", delta=delta),
+        }
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    assert run["status"] == "awaiting_acceptance"
+    advisory = run.get("stagnation_advisory")
+    assert advisory and advisory["triggered"] is True and advisory["consecutive_non_advancing"] == 2

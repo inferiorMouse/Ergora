@@ -350,26 +350,6 @@ def _initial_advisory_blockers(config: dict[str, Any]) -> list[dict[str, Any]]:
     return items
 
 
-def _skill_attachment_requirements(
-    store_root: Path, previewed: dict[str, Any], routes: list[dict[str, str]],
-) -> tuple[list[dict[str, Any]], list[str]]:
-    by_path = {str(i["path"]): i for i in previewed.get("instances") or () if isinstance(i, dict) and i.get("kind") == "agent"}
-    bundle_cache: dict[tuple[str, str], dict[str, Any]] = {}
-    mandatory, diagnostics = [], []
-    for route in routes:
-        leaf_path = route["path"]
-        if (compiled_leaf := by_path.get(leaf_path)) is None:
-            continue
-        attachments = mcp_scope.uninlined_skill_attachments(store_root, compiled_leaf, bundle_cache=bundle_cache)
-        if attachments and route["mode"] == "text-only":
-            diagnostics.append(mcp_scope.text_only_skill_attachment_diagnostic(leaf_path, attachments, tool=route["tool"]))
-        elif route["mode"] != "text-only" and (
-            attachments or mcp_scope.uninlined_skill_attachments(store_root, compiled_leaf, bundle_cache=bundle_cache, include_optional=True)
-        ):
-            mandatory.append(leaf_path)
-    return diagnostics, mandatory
-
-
 def _admit_evidence_trust(
     initial_context: dict[str, Any],
 ) -> tuple[dict[str, Any] | None, list[dict[str, str]]]:
@@ -962,7 +942,7 @@ def _prepare_start_admission(
         for leaf in effective_leaves if leaf["readonly_safe"] and leaf_modes[leaf["path"]] == "text-only"
         for path in leaf["permissions"]["read"]
     )
-    skill_diagnostics, mandatory_skills = _skill_attachment_requirements(definitions_root, previewed, routes)
+    skill_diagnostics, mandatory_skills, optional_skills = _admission.skill_attachment_requirements(definitions_root, previewed, routes)
     all_diagnostics: list[dict[str, Any]] = [
         *mode_diags,
         *flow_map_diags,
@@ -981,7 +961,7 @@ def _prepare_start_admission(
             evidence_trust=evidence_trust,
         ),
     )
-    admission["mandatory_skill_attachments"] = mandatory_skills
+    _admission.record_skill_attachments(admission, mandatory_skills, optional_skills)
     _bind_revision_target(admission, config, bundled.get("revise_from", slots.planner if slots else None), effective_leaves)
     admission["resolved_timeouts"] = bound.resolved_timeouts
     _admission.attach_workspace_admission(state, config, initial_context, admission,
@@ -1047,8 +1027,10 @@ def _prepare_run_manifest(directory: Path, admitted: dict, config: dict, owner_r
         raise ValueError("Frozen Autopilot manifest differs from the admitted preview")
     if selection:
         admitted["admission"]["leaf_skills"] = _admission.leaf_skill_bindings(checked)
-        _, leaf_mandatory = _skill_attachment_requirements(directory / "assets", checked["composition"], admitted["admission"]["routes"])
-        admitted["admission"]["mandatory_skill_attachments"] = sorted(set(admitted["admission"].get("mandatory_skill_attachments", ())) | set(leaf_mandatory))
+        _, leaf_mandatory, leaf_optional = _admission.skill_attachment_requirements(
+            directory / "assets", checked["composition"], admitted["admission"]["routes"],
+        )
+        _admission.record_skill_attachments(admitted["admission"], leaf_mandatory, leaf_optional)
     return checked
 
 

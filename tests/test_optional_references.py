@@ -292,12 +292,48 @@ def test_optional_only_workspace_writer_retains_mcp_receipt_and_text_only_permit
             "workspace_dir": str(repo),
             "goal": "Verify optional-only workspace writer keeps MCP receipt verification",
             "leaf_skills": {"root/develop": [selector]},
+            "checkpoints": {"develop": {"mode": "human", "when": "after"}},
         },
         options=engine.StartOptions(auto_advance=False),
     )
-    assert "root/develop" in admitted["admission"]["mandatory_skill_attachments"]
+    assert "root/develop" not in admitted["admission"]["mandatory_skill_attachments"]
+    assert "root/develop" in admitted["admission"]["optional_skill_references"]
     dev_leaf = next(leaf for leaf in admitted["leaves"] if leaf["path"] == "root/develop")
     assert _agent_receipts.requires_mcp_receipt(admitted, dev_leaf) is True
+    assert _agent_receipts.requires_mcp_receipt(admitted, dev_leaf, include_optional_skills=False) is False
+
+    # End-to-end: custom runner executes optional-only writer without MCP grant; mandatory attachment still blocks it.
+    called_paths: list[str] = []
+
+    def custom_runner(req):
+        called_paths.append(req["leaf"]["path"])
+        return {"status": "succeeded", "summary": "ok", "verdict": "approve"}
+
+    paused = engine.advance_run(state, admitted["run_id"], leaf_runner=custom_runner)
+    assert called_paths == ["root/develop"] and paused["status"] == "awaiting_decision"
+    events = engine.read_run_events(state, admitted["run_id"], after_seq=0, limit=200)["events"]
+    dev_dispatches = [e["details"] for e in events if e["event"] == "leaf_dispatched" and e["details"].get("node") == "root/develop"]
+    assert dev_dispatches and dev_dispatches[0].get("grant_sha256") is None
+
+    mandatory_skill = _write_skill(
+        tmp_path / "writer-mandatory", "writer-mandatory",
+        extra_files={"references/req.md": b"# Mandatory\nMust read.\n"},
+    )
+    mand_imported = skills.import_bundle(state, "demo", mandatory_skill)
+    mand_run = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo",
+            "workflow": "dev-loop",
+            "workspace_dir": str(repo),
+            "goal": "Verify mandatory leaf skill still blocks custom runner",
+            "leaf_skills": {"root/develop": [f"project:writer-mandatory@{mand_imported['digest']}"]},
+        },
+        options=engine.StartOptions(auto_advance=False),
+    )
+    assert "root/develop" in mand_run["admission"]["mandatory_skill_attachments"]
+    with pytest.raises(ValueError, match="frozen Task MCP resources require the native runner"):
+        engine.advance_run(state, mand_run["run_id"], leaf_runner=custom_runner)
 
     # Text-only mode still permits an optional-only leaf without mandatory attachments.
     recipe = workflows.install_preset(state, "training-optimization-loop")

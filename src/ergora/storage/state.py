@@ -1,6 +1,7 @@
 """Durable local state shared by the CLI and control plane."""
 
 import errno
+import hashlib
 import json
 import os
 import sqlite3
@@ -10,13 +11,19 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import BinaryIO
 
 _CONNECTION_LOCK = threading.Lock()
 _ACTIVE_CONNECTIONS: dict[Path, int] = {}
+_VERIFIED_SCHEMA_DIGESTS: set[str] = set()
+_MAX_VERIFIED_SCHEMA_DIGESTS = 32
+_TRANSIENT_RETRY_DELAYS = (0.025, 0.05, 0.1)
+_SQLITE_IOERR = getattr(sqlite3, "SQLITE_IOERR", 10)
+_SQLITE_BUSY = getattr(sqlite3, "SQLITE_BUSY", 5)
+_SQLITE_LOCKED = getattr(sqlite3, "SQLITE_LOCKED", 6)
 
 _TABLES = {
     "autopilot_runs": """(run_id TEXT PRIMARY KEY, project TEXT NOT NULL, status TEXT NOT NULL,
@@ -182,6 +189,20 @@ def _db_key(database: Path) -> Path:
     return database.parent.resolve() / database.name
 
 
+def is_transient_sqlite_error(error: sqlite3.OperationalError, *, allow_locked: bool = True) -> bool:
+    code = getattr(error, "sqlite_errorcode", None)
+    if isinstance(code, int):
+        primary = code & 0xFF
+        if primary == _SQLITE_IOERR:
+            return True
+        if allow_locked and primary in (_SQLITE_BUSY, _SQLITE_LOCKED):
+            return True
+    message = str(error).lower()
+    if "disk i/o error" in message:
+        return True
+    return allow_locked and ("database is locked" in message or "database is busy" in message)
+
+
 def _release_active(key: Path) -> None:
     with _CONNECTION_LOCK:
         remaining = _ACTIVE_CONNECTIONS.get(key, 0) - 1
@@ -270,15 +291,33 @@ def _baseline_structure_valid(db: sqlite3.Connection) -> bool:
     return all(fence_clause in sql for sql in triggers.values())
 
 
+def _schema_fingerprint(db: sqlite3.Connection) -> str:
+    rows = db.execute(
+        "SELECT type, name, sql FROM sqlite_schema WHERE type IN ('table', 'index', 'trigger') ORDER BY type, name"
+    ).fetchall()
+    payload = json.dumps([[row[0], row[1], row[2] or ""] for row in rows], separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def inspect_schema(db: sqlite3.Connection) -> tuple[str, int, int]:
     """Return ('current' | 'uninitialized' | 'unsupported', user_version, application_id)."""
     version = db.execute("PRAGMA user_version").fetchone()[0]
     app_id = db.execute("PRAGMA application_id").fetchone()[0]
     if version == 0 and app_id == 0:
         return ("uninitialized", 0, 0)
-    if version == SCHEMA_VERSION and app_id == APPLICATION_ID and _baseline_structure_valid(db):
-        return ("current", version, app_id)
-    return ("unsupported", version, app_id)
+    if version != SCHEMA_VERSION or app_id != APPLICATION_ID:
+        return ("unsupported", version, app_id)
+    digest = _schema_fingerprint(db)
+    with _CONNECTION_LOCK:
+        if digest in _VERIFIED_SCHEMA_DIGESTS:
+            return ("current", version, app_id)
+    if not _baseline_structure_valid(db):
+        return ("unsupported", version, app_id)
+    with _CONNECTION_LOCK:
+        if len(_VERIFIED_SCHEMA_DIGESTS) >= _MAX_VERIFIED_SCHEMA_DIGESTS:
+            _VERIFIED_SCHEMA_DIGESTS.clear()
+        _VERIFIED_SCHEMA_DIGESTS.add(digest)
+    return ("current", version, app_id)
 
 
 def _writer_fences(db: sqlite3.Connection, table: str) -> None:
@@ -460,7 +499,7 @@ class State:
             return True
         raise ValueError(unsupported_schema_message(version))
 
-    def _open(self, *, timeout=15) -> sqlite3.Connection:
+    def _open(self, *, timeout: float = 15) -> sqlite3.Connection:
         database = self.root / "ergora.sqlite3"
         if self._existing_only:
             mode = "ro" if self._read_only else "rw"
@@ -475,9 +514,29 @@ class State:
     @contextmanager
     def connect(self, *, timeout=None):
         database = self.root / "ergora.sqlite3"
-        opener = self._open if timeout is None else lambda: self._open(timeout=timeout)
-        with tracked_connection(database, opener, precheck_current=True) as db:
-            status, version, _ = inspect_schema(db)
+        base_timeout = 15.0 if timeout is None else float(timeout)
+        deadline = time.monotonic() + max(0.0, base_timeout)
+        with ExitStack() as stack:
+            attempt = 0
+            while True:
+                remaining = 0.0 if base_timeout <= 0 else max(0.0, deadline - time.monotonic())
+                opener = self._open if timeout is None and attempt == 0 else lambda r=remaining: self._open(timeout=r)
+                try:
+                    db = stack.enter_context(tracked_connection(database, opener, precheck_current=True))
+                    status, version, _ = inspect_schema(db)
+                    break
+                except sqlite3.OperationalError as error:
+                    stack.close()
+                    left = deadline - time.monotonic()
+                    if (
+                        base_timeout <= 0
+                        or attempt >= len(_TRANSIENT_RETRY_DELAYS)
+                        or left <= 0
+                        or not is_transient_sqlite_error(error, allow_locked=True)
+                    ):
+                        raise
+                    time.sleep(min(_TRANSIENT_RETRY_DELAYS[attempt], left))
+                    attempt += 1
             if status != "current":
                 raise ValueError(unsupported_schema_message(version))
             with db:

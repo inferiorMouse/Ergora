@@ -400,7 +400,7 @@ def _recover_writer(ctx, run, entry, leaf, outcome):
                     evidence_drop_dir=Path(entry["round_evidence_dir"]), expected_identity=entry["workspace_identity"],
                     expected_drop_identity=entry["round_evidence_identity"], slice_policy=run["admission"].get("slice_policy"),
                     interrupted_status=outcome.status, deadline=time.monotonic() + remaining,
-                    stop_requested=lambda: _store.stop_flag_present(ctx.run_dir),
+                    stop_requested=_store.make_stop_poll(ctx.run_dir),
                 ))
         return replace(outcome, workspace_receipt=receipt, workspace_artifact=artifact)
     except ws_identity.NoSurvivingWork:
@@ -1877,31 +1877,7 @@ def _build_workspace_retry_state(
 ) -> dict[str, Any] | None:
     if not ws_identity.workspace_authorized(run["config"], leaf):
         return None
-    prev_run_id, prev_digest, prev_input_dir, prev_start_head, has_start_head = _retry_attempt_binding(run, node)
-    baseline_head = (run.get("initial_context") or {}).get("workspace_baseline_head")
-    ref_head = prev_start_head if has_start_head else baseline_head
-    if curr_head is ws_identity._UNSET:
-        curr_head = ws_identity.git_head(Path(run["config"]["workspace_dir"]))
-    reason = str(node.get("timeout_reason") or node.get("summary") or "failed").strip()[:200]
-    retry_origin: dict[str, Any] = {
-        "round": run["round"],
-        "last_run_id": prev_run_id,
-        "last_input_digest": prev_digest,
-        "last_input_dir": prev_input_dir,
-    }
-    if has_start_head:
-        retry_origin["last_round_start_head"] = prev_start_head
-    return {
-        "retry_origin": retry_origin,
-        "retry_context": {
-            "round": run["round"],
-            "previous_run_id": str(prev_run_id or "unknown"),
-            "reason": reason,
-            "previous_start_head": ref_head,
-            "current_head": curr_head,
-            "head_changed": curr_head != ref_head,
-        },
-    }
+    return _admission.build_retry_state(run, leaf, node, _retry_attempt_binding(run, node), curr_head=curr_head)
 
 
 def _verify_preheld_workspace_locked(
@@ -2012,11 +1988,12 @@ def _apply_retry_reset_locked(
 ) -> None:
     for leaf in retryable:
         node = run["node_states"][leaf["path"]]
-        retry_state = _build_workspace_retry_state(run, leaf, node, curr_head=curr_head)
+        retry_state = _admission.build_retry_state(
+            run, leaf, node, _retry_attempt_binding(run, node), curr_head=curr_head,
+        )
         _admission.reset_node_outcome(node)
         node.pop("timeout_grant", None)
-        if retry_state is not None:
-            node.update(retry_state)
+        node.update(retry_state)
     retry_details = {
         "round": run["round"],
         "retried_leaves": [leaf["path"] for leaf in retryable],

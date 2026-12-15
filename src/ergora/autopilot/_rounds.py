@@ -87,9 +87,7 @@ def _measured_discard(entry: dict, head: str, number: int, slots: TrialSlots) ->
             or trial.get("downgrade_reason") or trial.get("evidence_incomplete")):
         return False
     delta = trial.get("measured_delta_summary")
-    if not isinstance(delta, str) or not delta.strip() or re.search(
-        r"\b(?:confounded|incomplete|unverified|inconclusive)\b|missing evidence", delta, re.IGNORECASE,
-    ):
+    if not isinstance(delta, str) or not delta.strip():
         return False
     nodes = entry.get("node_states") or {}
     writer = nodes.get(slots.writer) or {}

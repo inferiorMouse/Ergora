@@ -8796,10 +8796,17 @@ def test_native_packet_review_recovers_only_confirmed_delivery_failure(tmp_path,
     assert failed["status"] == "failed", failed["stop_reason"]
     assert failed["node_states"][calls[3]]["failure_kind"] == "incomplete_evidence_delivery"
     assert _scheduler.is_run_retry_eligible_readonly(state, directory, failed)
+    failed_node = failed["node_states"][calls[3]]
+    failed_attempt = failed_node["last_run_id"]
+    first_missing = failed_node["failure_diagnostic"]["missing_resources"][0]
     retried = engine.retry_failed_run(state, run["run_id"])
     assert retried["status"] in {"completed", "awaiting_acceptance"}, retried["stop_reason"]
     assert len(calls) == 5 and calls[4] == calls[3]
     assert all(retried["node_states"][path]["last_run_id"] == value for path, value in siblings.items())
+    retried_task = (Path(retried["node_states"][calls[3]]["last_input_dir"]) / "task.txt").read_text(encoding="utf-8")
+    assert "Retry Failure Diagnostic:" in retried_task
+    assert failed_attempt in retried_task and "incomplete_evidence_delivery" in retried_task
+    assert first_missing["uri"] in retried_task and f"missing {first_missing['missing_bytes']} bytes" in retried_task
 
 
 
@@ -9238,3 +9245,100 @@ engine.append_note(State(Path(sys.argv[1])), sys.argv[2], "competing")
     events = [e["event"] for e in persistence.events(directory)]
     assert events.count(event) == 1 and events.count("operator_note_added") == 3
     assert events.count("checkpoint_waiting") == int(outcome == "succeeded")
+
+
+def test_retry_failed_forwards_failure_diagnostic_to_factual_reviewer_and_verifies_prefix(tmp_path):
+    state, _ = _make_project(tmp_path)
+    run = engine.start_run(
+        state,
+        raw_config={
+            **_REVIEW_CONFIG,
+            "budget": {"max_concurrency": 1},
+            "inputs": {"extra": {"leaf_projections": {_CORRECTNESS: "reviewer_factual_manifest"}}},
+        },
+        options=engine.StartOptions(auto_advance=False),
+    )
+    rid = run["run_id"]
+    seen_tasks: list[str] = []
+
+    def fail_once(ticket):
+        path = ticket["leaf"]["path"]
+        if path != _CORRECTNESS:
+            return {"status": "succeeded", "summary": "Axis clean", "verdict": "approve"}
+        seen_tasks.append(ticket["task_text"])
+        if len(seen_tasks) == 1:
+            return {"status": "failed", "error": "Transient timeout on review attempt 1"}
+        return {"status": "succeeded", "summary": "Full read verified", "verdict": "approve"}
+
+    failed = engine.advance_run(state, rid, leaf_runner=fail_once)
+    assert failed["status"] == "failed"
+    _save_native_attempt(state, failed, _CORRECTNESS, "failed")
+    resumed = engine.retry_failed_run(state, rid, leaf_runner=fail_once)
+    assert resumed["status"] in {"completed", "awaiting_acceptance"} and len(seen_tasks) == 2
+    assert "Retry Failure Diagnostic:" not in seen_tasks[0]
+    assert "Retry Failure Diagnostic:" in seen_tasks[1]
+    assert "Transient timeout on review attempt 1" in seen_tasks[1]
+
+    rev_leaf = next(leaf for leaf in resumed["leaves"] if leaf["path"] == _CORRECTNESS)
+    retried_run_id = resumed["node_states"][_CORRECTNESS]["last_run_id"]
+    assert retried_run_id in resumed["dispatched_retry_diagnostics_by_attempt"]
+    retried_bytes = seen_tasks[1].encode("utf-8")
+    attempt_ref = _tasks.OpeningAttempt(1, retried_run_id)
+    _tasks.verify_leaf_task_prefix(retried_bytes, resumed, rev_leaf, attempt_ref, [])
+
+    # Even with attempts==1 (pre-dispatch failure retry), per-attempt binding still verifies legitimately.
+    pre_dispatch_retry = {
+        **resumed,
+        "node_states": {**resumed["node_states"], _CORRECTNESS: {**resumed["node_states"][_CORRECTNESS], "attempts": 1}},
+    }
+    _tasks.verify_leaf_task_prefix(retried_bytes, pre_dispatch_retry, rev_leaf, attempt_ref, [])
+
+    # Altered diagnostic text or missing per-attempt binding fails closed even when attempts >= 2.
+    with pytest.raises(ValueError, match="retry diagnostic differs"):
+        _tasks.verify_leaf_task_prefix(retried_bytes.replace(b"attempt 1", b"attempt 9"), resumed, rev_leaf, attempt_ref, [])
+    unbound_round2 = {**resumed, "dispatched_retry_diagnostics_by_attempt": {}}
+    with pytest.raises(ValueError, match="frozen task differs"):
+        _tasks.verify_leaf_task_prefix(retried_bytes, unbound_round2, rev_leaf, attempt_ref, [])
+
+    # Tight prompt capacity deterministically drops the optional retry diagnostic rather than failing dispatch.
+    run_dir = _store.run_dir(state, rid)
+    composition = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True)["composition"]
+    tight_retry_state = _admission.build_retry_state(
+        resumed, rev_leaf, {"last_run_id": "a" * 32, "summary": "x" * 180}, ("a" * 32, None, None, None, False),
+    )
+    tight_run = {
+        **resumed,
+        "node_states": {**resumed["node_states"], _CORRECTNESS: {**resumed["node_states"][_CORRECTNESS], **tight_retry_state}},
+    }
+    plain_bytes = _routing._compiled_prompt_bytes(
+        composition, _CORRECTNESS, _tasks.build_leaf_task(resumed, rev_leaf),
+    )
+    tight_run["config"] = {**tight_run["config"], "budget": {**tight_run["config"]["budget"], "max_prompt_bytes": plain_bytes + 8}}
+    fitted = _tasks._fit_leaf_task(tight_run, composition, rev_leaf, ([], {}, None), run_dir=run_dir)
+    assert b"Retry Failure Diagnostic:" not in fitted.content and fitted.retry_diagnostic_sha256 is None
+
+    # Blind proposer retries must never leak failure diagnostics into the frozen brief.
+    blind_run = engine.start_run(
+        state,
+        raw_config={
+            **_REVIEW_CONFIG,
+            "budget": {"max_concurrency": 1},
+            "inputs": {"extra": {"leaf_projections": {_CORRECTNESS: "blind_problem_brief"}}},
+        },
+        options=engine.StartOptions(auto_advance=False),
+    )
+    blind_tasks: list[str] = []
+
+    def fail_blind_once(ticket):
+        if ticket["leaf"]["path"] != _CORRECTNESS:
+            return {"status": "succeeded", "summary": "Axis clean", "verdict": "approve"}
+        blind_tasks.append(ticket["task_text"])
+        if len(blind_tasks) == 1:
+            return {"status": "failed", "error": "SECRET_BLIND_DIAGNOSTIC_MARKER"}
+        return {"status": "succeeded", "summary": "Blind ok", "verdict": "approve"}
+
+    blind_failed = engine.advance_run(state, blind_run["run_id"], leaf_runner=fail_blind_once)
+    _save_native_attempt(state, blind_failed, _CORRECTNESS, "failed")
+    blind_done = engine.retry_failed_run(state, blind_run["run_id"], leaf_runner=fail_blind_once)
+    assert blind_done["status"] in {"completed", "awaiting_acceptance"} and len(blind_tasks) == 2
+    assert blind_tasks[0] == blind_tasks[1] and "SECRET_BLIND_DIAGNOSTIC_MARKER" not in blind_tasks[1]

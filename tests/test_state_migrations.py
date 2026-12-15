@@ -578,3 +578,172 @@ def test_blob_storage_and_corruption_detection(tmp_path, size):
         get_blob(state, digest)
     with pytest.raises(ValueError, match="digest mismatch"):
         put_blob(state, payload)
+
+
+def test_schema_fingerprint_cache_invalidates_on_ddl_and_preserves_preopen_guards(tmp_path, monkeypatch):
+    state = State(tmp_path / "cache-home")
+    reader = State(state.root, read_only=True)
+    structure_calls = 0
+    real_valid = storage._baseline_structure_valid
+
+    def count_valid(db):
+        nonlocal structure_calls
+        structure_calls += 1
+        return real_valid(db)
+
+    monkeypatch.setattr(storage, "_baseline_structure_valid", count_valid)
+    monkeypatch.setattr(storage, "_VERIFIED_SCHEMA_DIGESTS", set())
+
+    with reader.connect() as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == storage.SCHEMA_VERSION
+    assert structure_calls == 1
+    for _ in range(3):
+        with reader.connect() as db:
+            assert db.execute("SELECT 1").fetchone()[0] == 1
+        with state.connect() as db:
+            assert db.execute("SELECT 1").fetchone()[0] == 1
+    assert structure_calls == 1
+
+    # External DDL tampering changes sqlite_schema fingerprint and fails closed.
+    with closing(sqlite3.connect(state.root / "ergora.sqlite3")) as raw, raw:
+        raw.execute("DROP INDEX issue_task_links_target")
+    with pytest.raises(ValueError, match=f"Unsupported database schema {storage.SCHEMA_VERSION}"), reader.connect():
+        pytest.fail("Tampered schema must bypass cache and fail closed")
+    assert structure_calls == 2
+
+    # Warm cache still rejects a symlinked WAL without touching the symlink target.
+    warm_state = State(tmp_path / "warm-symlink")
+    warm_reader = State(warm_state.root, read_only=True)
+    with warm_reader.connect() as db:
+        assert db.execute("SELECT 1").fetchone()[0] == 1
+    if sys.platform != "win32":
+        target_wal = tmp_path / "foreign.wal"
+        target_wal.write_bytes(b"foreign-wal")
+        wal_path = warm_state.root / "ergora.sqlite3-wal"
+        wal_path.unlink(missing_ok=True)
+        os.symlink(target_wal, wal_path)
+        with pytest.raises(ValueError, match="ordinary file without symlinks"), warm_reader.connect():
+            pytest.fail("Warm cache must never open a symlinked WAL")
+        assert target_wal.read_bytes() == b"foreign-wal"
+
+    # In-place DB overwrite preserving inode & matching schema_version still fails closed.
+    replaced = State(tmp_path / "inplace")
+    rep_reader = State(replaced.root, read_only=True)
+    with rep_reader.connect() as db:
+        assert db.execute("SELECT 1").fetchone()[0] == 1
+    bad_db = tmp_path / "bad.sqlite3"
+    with closing(sqlite3.connect(bad_db)) as bad, bad:
+        bad.execute("CREATE TABLE projects (id TEXT)")
+        bad.execute(f"PRAGMA application_id={storage.APPLICATION_ID}")
+        bad.execute(f"PRAGMA user_version={storage.SCHEMA_VERSION}")
+    (replaced.root / "ergora.sqlite3").write_bytes(bad_db.read_bytes())
+    (replaced.root / "ergora.sqlite3-wal").unlink(missing_ok=True)
+    with pytest.raises(ValueError, match=f"Unsupported database schema {storage.SCHEMA_VERSION}"), rep_reader.connect():
+        pytest.fail("In-place replaced incompatible database must fail closed")
+
+
+def test_connect_transient_retries_honor_timeout_zero_and_exhaustion(tmp_path, monkeypatch):
+    state = State(tmp_path / "retry-home")
+    reader = State(state.root, read_only=True)
+    sleeps: list[float] = []
+    monkeypatch.setattr(storage.time, "sleep", sleeps.append)
+    real_inspect = storage.inspect_schema
+
+    for message in ("disk I/O error", "database is locked"):
+        attempts = {"count": 0, "fail": 2}
+
+        def flaky(db, msg=message, track=attempts):
+            track["count"] += 1
+            if track["fail"] > 0:
+                track["fail"] -= 1
+                raise sqlite3.OperationalError(msg)
+            return real_inspect(db)
+
+        monkeypatch.setattr(storage, "inspect_schema", flaky)
+        sleeps.clear()
+        with reader.connect() as db:
+            assert db.execute("SELECT 1").fetchone()[0] == 1
+        assert attempts["count"] == 3 and len(sleeps) == 2
+
+        # timeout=0 is strictly non-blocking: 1 attempt, 0 sleeps.
+        attempts["count"], attempts["fail"] = 0, 2
+        sleeps.clear()
+        with pytest.raises(sqlite3.OperationalError, match=message), reader.connect(timeout=0):
+            pytest.fail("Zero timeout must not retry")
+        assert attempts["count"] == 1 and sleeps == []
+
+        # Exhausted transient failures re-raise after exactly 4 attempts (1 initial + 3 retries).
+        attempts["count"], attempts["fail"] = 0, 10
+        sleeps.clear()
+        with pytest.raises(sqlite3.OperationalError, match=message), reader.connect():
+            pytest.fail("Exhausted transient retries must re-raise")
+        assert attempts["count"] == 4 and len(sleeps) == 3
+
+
+def test_make_stop_poll_threshold_throttle_and_prelaunch_check(tmp_path, monkeypatch):
+    from ergora.autopilot import _store, engine
+
+    fresh = State(tmp_path / "stop-home")
+    repo = tmp_path / "stop-repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    projects.create(fresh, "demo", repo)
+    run = engine.start_run(
+        fresh,
+        raw_config={"project": "demo", "workflow": "evidence-report", "goal": "Test stop poll"},
+        options=engine.StartOptions(auto_advance=False),
+    )
+    run_dir = _store.run_dir(fresh, run["run_id"])
+    real_present = _store.stop_flag_present
+
+    # Deterministic error threshold with interval=0: 3 tolerated, 4th raises, success resets counter, non-transient raises immediately.
+    outcome_queue: list[object] = [
+        sqlite3.OperationalError("disk I/O error"),
+        sqlite3.OperationalError("database is locked"),
+        False,
+        sqlite3.OperationalError("disk I/O error"),
+        sqlite3.OperationalError("disk I/O error"),
+        sqlite3.OperationalError("disk I/O error"),
+        sqlite3.OperationalError("disk I/O error"),
+    ]
+
+    def scripted_present(_dir):
+        item = outcome_queue.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return bool(item)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_store, "stop_flag_present", scripted_present)
+        poll_zero = _store.make_stop_poll(run_dir, interval=0.0)
+        assert [poll_zero() for _ in range(6)] == [False] * 6
+        with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+            poll_zero()
+        outcome_queue.append(sqlite3.OperationalError("no such table: autopilot_events"))
+        with pytest.raises(sqlite3.OperationalError, match="no such table"):
+            _store.make_stop_poll(run_dir, interval=0.0)()
+
+    # Throttle holds even after a first-call transient error; callback cancellation & in-process stop bypass throttle immediately.
+    now_t = [100.0]
+    calls = {"count": 0, "fail_first": True}
+    callback_stop = {"flag": False}
+
+    def throttled_present(directory):
+        calls["count"] += 1
+        if calls["fail_first"]:
+            calls["fail_first"] = False
+            raise sqlite3.OperationalError("disk I/O error")
+        return real_present(directory)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_store.time, "monotonic", lambda: now_t[0])
+        patch.setattr(_store, "stop_flag_present", throttled_present)
+        poll = _store.make_stop_poll(run_dir, lambda: callback_stop["flag"], interval=0.5)
+        assert poll() is False and poll() is False and calls["count"] == 1
+        callback_stop["flag"] = True
+        assert poll() is True and calls["count"] == 1
+        callback_stop["flag"] = False
+        now_t[0] += 0.6
+        assert poll() is False and calls["count"] == 2
+        _store.write_stop_flag(run_dir, run["run_id"], "immediate local stop")
+        assert poll() is True and calls["count"] == 3

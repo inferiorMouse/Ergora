@@ -77,6 +77,7 @@ class LeafTask:
     shared_size: int | None
     factual_tail_sha256: str | None = None
     compact_sources: bool = False
+    retry_diagnostic_sha256: str | None = None
 
 
 def _compiled_prompt_bytes(composition: dict[str, Any], path: str, task: LeafTask) -> int:

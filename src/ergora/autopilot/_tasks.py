@@ -8,13 +8,19 @@ from pathlib import Path
 from typing import Any
 
 import ergora.definitions.workflows as workflow_definitions
-from ergora.autopilot import _grants, _projections, _routing, _task_context, _views, benchmark
+from ergora.agents import mcp_audit
+from ergora.autopilot import _agent_receipts, _grants, _projections, _routing, _task_context, _views, benchmark
 from ergora.autopilot._rounds import incumbent_at, trial_slots
 from ergora.autopilot.workspace import drops as ws_drops
 from ergora.autopilot.workspace import identity as ws_identity
 
 UPSTREAM_HEADING = "Completed Upstream Evidence:"
 _WORKSPACE_ENV_HEADING = "Workspace Execution Environment:"
+_RETRY_DIAGNOSTIC_HEADING = "Retry Failure Diagnostic:"
+_RETRY_DIAGNOSTIC_PREFIX = "- Retry Diagnostic: "
+_MAX_RETRY_REASON_CHARS = 200
+_MAX_RETRY_DIAGNOSTIC_CHARS = 600
+_MAX_RETRY_MISSING_ITEMS = 4
 
 
 def _workspace_env_prefix_lines(run: dict[str, Any], leaf: dict[str, Any], dispatch_round: int) -> list[str]:
@@ -52,13 +58,21 @@ def _workspace_env_prefix_lines(run: dict[str, Any], leaf: dict[str, Any], dispa
     ]
 
 
-def _workspace_retry_context_line(run: dict[str, Any], leaf: dict[str, Any]) -> str | None:
+def _active_retry_context(run: dict[str, Any], leaf: dict[str, Any]) -> tuple[dict[str, Any], str, str] | None:
     node = (run.get("node_states") or {}).get(leaf["path"])
     retry_ctx = node.get("retry_context") if isinstance(node, dict) else None
     if not isinstance(retry_ctx, dict) or retry_ctx.get("round") != run.get("round"):
         return None
     prev_id = str(retry_ctx.get("previous_run_id") or "unknown")
-    reason = str(retry_ctx.get("reason") or "failed").replace("\n", " ").strip()[:200]
+    reason = " ".join(str(retry_ctx.get("reason") or "failed").splitlines()).strip()[:_MAX_RETRY_REASON_CHARS]
+    return retry_ctx, prev_id, reason
+
+
+def _workspace_retry_context_line(run: dict[str, Any], leaf: dict[str, Any]) -> str | None:
+    active = _active_retry_context(run, leaf)
+    if active is None:
+        return None
+    retry_ctx, prev_id, reason = active
     prev_head = retry_ctx.get("previous_start_head") or "(unborn)"
     curr_head = retry_ctx.get("current_head") or "(unborn)"
     changed = " [HEAD CHANGED since failed attempt started]" if retry_ctx.get("head_changed") else ""
@@ -67,6 +81,44 @@ def _workspace_retry_context_line(run: dict[str, Any], leaf: dict[str, Any]) -> 
         f"({reason}; previous_start_head={prev_head}, current_head={curr_head}{changed}); "
         "inspect git status, git diff, and existing workspace WIP before editing to preserve valid progress."
     )
+
+
+def _retry_diagnostic_line(run: dict[str, Any], leaf: dict[str, Any]) -> str | None:
+    active = _active_retry_context(run, leaf)
+    if active is None:
+        return None
+    retry_ctx, prev_id, reason = active
+    kind = retry_ctx.get("failure_kind")
+    diag = retry_ctx.get("failure_diagnostic")
+    if ws_identity.workspace_authorized(run["config"], leaf) and not kind and not diag:
+        return None
+    if (
+        kind == mcp_audit.INCOMPLETE_EVIDENCE_DELIVERY
+        and isinstance(diag, dict)
+        and isinstance(diag.get("missing_resources"), list)
+    ):
+        items = [
+            f"{item.get('uri')} (covered {item.get('covered_bytes')}/{item.get('size')} bytes, "
+            f"missing {item.get('missing_bytes')} bytes; read contiguously from offset=0 to EOF)"
+            for item in diag["missing_resources"][:_MAX_RETRY_MISSING_ITEMS]
+            if isinstance(item, dict) and item.get("uri")
+        ]
+        detail = "; ".join(items) if items else reason
+        text = f"previous attempt {prev_id} failed {kind}: {detail}"
+    elif kind == _agent_receipts.INVALID_TRIAL_FEEDBACK and isinstance(diag, dict):
+        parts = [f"{k}={diag[k]}" for k in ("field", "reason", "limit", "actual") if diag.get(k) is not None]
+        detail = ", ".join(parts) if parts else reason
+        text = f"previous attempt {prev_id} failed {kind} ({detail})"
+    elif isinstance(kind, str) and kind:
+        text = f"previous attempt {prev_id} failed {kind} ({reason})"
+    else:
+        text = f"retrying round {run['round']} after failed attempt {prev_id} ({reason})"
+    return _RETRY_DIAGNOSTIC_PREFIX + " ".join(text.splitlines()).strip()[:_MAX_RETRY_DIAGNOSTIC_CHARS]
+
+
+def _retry_diagnostic_lines(run: dict[str, Any], leaf: dict[str, Any]) -> list[str]:
+    line = _retry_diagnostic_line(run, leaf)
+    return ["", _RETRY_DIAGNOSTIC_HEADING, line] if line else []
 
 
 def _workspace_task_lines(run: dict[str, Any], leaf: dict[str, Any], round_evidence_dir: Path | None) -> list[str]:
@@ -136,9 +188,17 @@ def build_leaf_task(
         return opening
     lines = list(upstream or ())
     lines.extend(_workspace_task_lines(run, leaf, round_evidence_dir))
+    diag_lines = _retry_diagnostic_lines(run, leaf)
+    diag_sha = hashlib.sha256(_task_context._task_bytes(diag_lines)).hexdigest() if diag_lines else None
+    lines.extend(diag_lines)
     if projection.mode == _projections.PROJECTION_REVIEWER_FACTUAL:
         lines.extend(_projections.render_factual_tail_lines(run, leaf))
-        return _routing.LeafTask(opening.content + _task_context._task_bytes(lines), opening.shared_size, compact_sources=opening.compact_sources) if lines else opening
+        return _routing.LeafTask(
+            opening.content + _task_context._task_bytes(lines),
+            opening.shared_size,
+            compact_sources=opening.compact_sources,
+            retry_diagnostic_sha256=diag_sha,
+        ) if lines else opening
     advisories: list[dict[str, Any]] = list(run.get("advisory_blocker_handoffs") or ())
     if projection.strip_upstream_narrative:
         advisories = [item for item in advisories if _projections.feedback_note_visible_for_reviewer(item, run=run)]
@@ -155,11 +215,30 @@ def build_leaf_task(
         lines.extend(f"- [round {note['round']} / {note['source']}] {note['note']}" for note in notes)
     if receipt_backed:
         lines.append(benchmark.trial_response_contract(leaf["role"]).decode())
-    return _routing.LeafTask(opening.content + _task_context._task_bytes(lines), opening.shared_size, compact_sources=opening.compact_sources) if lines else opening
+    return _routing.LeafTask(
+        opening.content + _task_context._task_bytes(lines),
+        opening.shared_size,
+        compact_sources=opening.compact_sources,
+        retry_diagnostic_sha256=diag_sha,
+    ) if lines else opening
 
 
 def _without_lessons(run):
     return {**run, "initial_context": {**run["initial_context"], "recalled_lessons": None}}
+
+
+def _without_retry_diagnostic(run: dict[str, Any], leaf_path: str) -> dict[str, Any]:
+    states = dict(run.get("node_states") or {})
+    node = dict(states.get(leaf_path) or {})
+    retry_ctx = node.get("retry_context")
+    if isinstance(retry_ctx, dict):
+        cleaned = {k: v for k, v in retry_ctx.items() if k not in ("failure_kind", "failure_diagnostic")}
+        if ws_identity.workspace_authorized(run["config"], {"path": leaf_path}):
+            node["retry_context"] = cleaned
+        else:
+            node.pop("retry_context", None)
+        states[leaf_path] = node
+    return {**run, "node_states": states}
 
 
 def _dispatched_opening(
@@ -229,6 +308,33 @@ def verify_opening_rendering(
         raise ValueError(f"Leaf {leaf['path']} frozen task differs from its opening header or operator evidence")
 
 
+def _strip_retry_diagnostic_prefix(
+    tail: bytes, run: dict[str, Any], leaf: dict[str, Any], dispatch_round: int, attempt_run_id: str | None,
+) -> bytes:
+    diag_prefix = _task_context._task_bytes(["", _RETRY_DIAGNOSTIC_HEADING])
+    has_block = tail.startswith(diag_prefix + _RETRY_DIAGNOSTIC_PREFIX.encode("utf-8"))
+    if isinstance(attempt_run_id, str) and attempt_run_id:
+        by_attempt = run.get("dispatched_retry_diagnostics_by_attempt")
+        if "dispatched_retry_diagnostics_by_attempt" in run and not isinstance(by_attempt, dict):
+            raise ValueError(f"Leaf {leaf['path']} has corrupted dispatched_retry_diagnostics_by_attempt map")
+        expected_sha = by_attempt.get(attempt_run_id) if isinstance(by_attempt, dict) else None
+        if expected_sha is None:
+            return tail
+        if not has_block or not isinstance(expected_sha, str):
+            raise ValueError(f"Leaf {leaf['path']} frozen retry diagnostic differs from its recorded attempt binding")
+        line, sep, rest = tail[len(diag_prefix):].partition(b"\n")
+        if not sep or hashlib.sha256(diag_prefix + line + b"\n").hexdigest() != expected_sha:
+            raise ValueError(f"Leaf {leaf['path']} frozen retry diagnostic differs from its recorded attempt binding")
+        return rest
+    if not has_block or dispatch_round != run.get("round"):
+        return tail
+    expected_diag = _retry_diagnostic_line(run, leaf)
+    if expected_diag is None:
+        return tail
+    expected_block = _task_context._task_bytes(["", _RETRY_DIAGNOSTIC_HEADING, expected_diag])
+    return tail[len(expected_block):] if tail.startswith(expected_block) else tail
+
+
 def verify_leaf_task_prefix(
     task: bytes,
     run: dict[str, Any],
@@ -258,6 +364,7 @@ def verify_leaf_task_prefix(
         _, _, tail = tail.partition(b"\n")
     if ws_lines and tail.startswith(b"- Retry Context: "):
         _, _, tail = tail.partition(b"\n")
+    tail = _strip_retry_diagnostic_prefix(tail, run, leaf, dispatch_round, attempt_run_id)
     if tail and not tail.startswith((_task_context._task_bytes(["", _projections.ADVISORY_HEADING]), _task_context._task_bytes(["", _projections.FEEDBACK_HEADING]))):
         raise ValueError(f"Leaf {leaf['path']} frozen task differs from its generated parameters or upstream evidence")
     if projection.mode == _projections.PROJECTION_REVIEWER_FACTUAL:
@@ -288,6 +395,27 @@ def _with_factual_tail_digest(candidate_run: dict[str, Any], leaf: dict[str, Any
     if _projections.effective_run_projection(candidate_run, leaf).mode != _projections.PROJECTION_REVIEWER_FACTUAL:
         return task
     return replace(task, factual_tail_sha256=_projections.factual_tail_sha256(candidate_run, leaf))
+
+
+def _fit_or_drop_retry_diagnostic(
+    candidate_run: dict[str, Any],
+    composition: dict[str, Any],
+    leaf: dict[str, Any],
+    context: tuple[list[str], dict[str, Any], Path | None],
+    sizing: tuple[_routing.LeafTask, int, Path | None],
+) -> tuple[dict[str, Any], _routing.LeafTask]:
+    task, limit, run_dir = sizing
+    if not task.retry_diagnostic_sha256:
+        return candidate_run, task
+    try:
+        _routing._check_compiled_prompt_capacity(candidate_run, composition, leaf["path"], (task, limit), run_dir=run_dir)
+        return candidate_run, task
+    except workflow_definitions.PromptCapacityError:
+        upstream, diagnostic, round_evidence_dir = context
+        trimmed = _without_retry_diagnostic(candidate_run, leaf["path"])
+        return trimmed, build_leaf_task(
+            trimmed, leaf, upstream=upstream, diagnostic=diagnostic, round_evidence_dir=round_evidence_dir,
+        )
 
 
 def _fit_leaf_task(
@@ -333,6 +461,9 @@ def _fit_leaf_task(
                 diagnostic=diagnostic,
                 round_evidence_dir=round_evidence_dir,
             )
+    candidate_run, task = _fit_or_drop_retry_diagnostic(
+        candidate_run, composition, leaf, context, (task, limit, run_dir),
+    )
     try:
         _routing._check_compiled_prompt_capacity(candidate_run, composition, path, (task, limit), run_dir=run_dir)
     except workflow_definitions.PromptCapacityError as error:

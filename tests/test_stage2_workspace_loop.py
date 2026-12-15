@@ -4119,3 +4119,52 @@ def test_evidence_directory_keeps_large_table_queryable_and_bound(tmp_path):
     target.chmod(0o400)
     with pytest.raises(ValueError):
         ws_seal.load_verified_round_capture(directory, instance="root/execute", agent_run_id=attempt)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Workspace capture requires Linux")
+def test_workspace_report_avoids_duplicating_multi_kb_tier0_files_into_ws_markdown(tmp_path):
+    repo, directory = tmp_path / "repo", tmp_path / "run"
+    head = init_git_repo(repo)
+    directory.mkdir()
+    attempt = "8" * 32
+    drop, identity = ws_drops.create_round_evidence_dir(directory, 1, attempt)
+    # Two individually <=4 KiB Tier-0 files exceeding 4 KiB cumulatively verify the aggregate inline budget.
+    first_body = "FIRST_INLINE_MARKER\n" + ("a" * 24 + "\n") * 100
+    second_body = "SECOND_OMITTED_MARKER\n" + ("b" * 24 + "\n") * 100
+    large_body = "log line\n" * 700
+    (drop / "parity_a.json").write_text(first_body, encoding="utf-8")
+    (drop / "receipt_b.json").write_text(second_body, encoding="utf-8")
+    (drop / "logs_summary.md").write_text(large_body, encoding="utf-8")
+    request = ws_identity.CaptureRequest("root/execute", attempt, 1, head, head, drop, expected_drop_identity=identity)
+    receipt, artifact = ws_capture.capture_round_evidence(directory, repo, request)
+    markdown = (directory / "artifacts" / artifact["uri"]).read_bytes()
+    assert b"## Captured Evidence File: parity_a.json" in markdown and b"FIRST_INLINE_MARKER" in markdown
+    assert b"## Captured Evidence File: receipt_b.json" not in markdown
+    assert b"## Captured Evidence File: logs_summary.md" not in markdown and b"log line\nlog line" not in markdown
+    prefix = f"workspace/evidence-{attempt}/"
+    for name, expected in (("parity_a.json", first_body), ("receipt_b.json", second_body), ("logs_summary.md", large_body)):
+        assert (directory / "artifacts" / prefix / name).read_bytes() == expected.encode("utf-8")
+    assert len(receipt["captured_evidence_files"]) == 3 and not receipt["truncated_evidence_files"]
+
+    # Workspace retry emits no redundant diagnostic on plain timeout, and emits both lines on structured failure.
+    ws_leaf = {"path": "root/execute", "role": "implementer", "permissions": {"read": ["workspace"], "write": ["workspace"], "shell": True, "network": False}}
+    base_run = {
+        "round": 1, "config": {"workspace_dir": str(repo)}, "initial_context": {"workspace_baseline_head": head},
+        "leaves": [ws_leaf], "node_states": {"root/execute": {}},
+    }
+    plain_state = _admission.build_retry_state(
+        base_run, ws_leaf, {"last_run_id": "1" * 32, "timeout_reason": "leaf_timeout"}, ("1" * 32, None, None, head, True), curr_head=head,
+    )
+    plain_run = {**base_run, "node_states": {"root/execute": plain_state}}
+    assert _tasks._workspace_retry_context_line(plain_run, ws_leaf) is not None
+    assert _tasks._retry_diagnostic_line(plain_run, ws_leaf) is None
+    struct_state = _admission.build_retry_state(
+        base_run, ws_leaf,
+        {"last_run_id": "2" * 32, "failure_kind": "incomplete_evidence_delivery",
+         "failure_diagnostic": {"missing_resources": [{"uri": "workspace/ws-1.md", "size": 100, "covered_bytes": 50, "missing_bytes": 50}]}},
+        ("2" * 32, None, None, head, True), curr_head=head,
+    )
+    struct_run = {**base_run, "node_states": {"root/execute": struct_state}}
+    assert _tasks._workspace_retry_context_line(struct_run, ws_leaf) is not None
+    diag_line = _tasks._retry_diagnostic_line(struct_run, ws_leaf)
+    assert diag_line and "incomplete_evidence_delivery" in diag_line and "workspace/ws-1.md" in diag_line

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+import time
 from collections import Counter
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
@@ -28,10 +30,14 @@ from ergora.autopilot._types import (
 )
 from ergora.definitions import workflows as workflow_definitions
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256
-from ergora.storage.state import State, file_lock, now, owner_epoch
+from ergora.storage.state import State, file_lock, is_transient_sqlite_error, now, owner_epoch
 
 _COORDINATORS: WeakValueDictionary[Path, RLock] = WeakValueDictionary()
 _COORDINATOR_LOCK = Lock()
+_STOP_WRITE_LOCK = Lock()
+_STOP_WRITE_SEQ = 0
+_STOP_POLL_INTERVAL_SECONDS = 0.5
+_MAX_CONSECUTIVE_STOP_POLL_ERRORS = 3
 
 
 @dataclass(frozen=True)
@@ -133,7 +139,53 @@ def stop_flag_present(directory: Path) -> bool:
     return _stop_request(directory) is not None
 
 
+def make_stop_poll(
+    directory: Path,
+    stop_requested: Callable[[], bool] | None = None,
+    *,
+    interval: float = _STOP_POLL_INTERVAL_SECONDS,
+) -> Callable[[], bool]:
+    """Throttle DB stop-flag polling while keeping in-process writes and callbacks immediate."""
+    poll_lock = Lock()
+    last_check: float | None = None
+    last_seq = -1
+    stopped = False
+    transient_errors = 0
+
+    def poll() -> bool:
+        nonlocal last_check, last_seq, stopped, transient_errors
+        if stop_requested is not None and stop_requested():
+            return True
+        with poll_lock:
+            if stopped:
+                return True
+            with _STOP_WRITE_LOCK:
+                seq = _STOP_WRITE_SEQ
+            now_t = time.monotonic()
+            if last_check is not None and seq == last_seq and (now_t - last_check) < interval:
+                return False
+            try:
+                present = stop_flag_present(directory)
+            except sqlite3.OperationalError as error:
+                if not is_transient_sqlite_error(error, allow_locked=True):
+                    raise
+                transient_errors += 1
+                if transient_errors > _MAX_CONSECUTIVE_STOP_POLL_ERRORS:
+                    raise
+                last_check = now_t
+                last_seq = seq
+                return False
+            transient_errors = 0
+            last_check = now_t
+            last_seq = seq
+            stopped = present
+            return present
+
+    return poll
+
+
 def write_stop_flag(directory: Path, run_id: str, reason: str) -> dict[str, Any]:
+    global _STOP_WRITE_SEQ
     record = {"schema_version": 1, "run_id": run_id, "requested_at": now(), "reason": reason}
     with _records.database(directory, write=True).transaction() as db:
         row = db.execute("SELECT status, json_extract(document,'$.round') FROM autopilot_runs WHERE run_id=?",
@@ -141,6 +193,8 @@ def write_stop_flag(directory: Path, run_id: str, reason: str) -> dict[str, Any]
         if row is None or row[0] in TERMINAL_STATUSES:
             raise AutopilotConflictError(f"Cannot stop inactive Autopilot run {run_id}")
         _events.insert(db, run_id, "stop_requested", {**record, "round": row[1]})
+    with _STOP_WRITE_LOCK:
+        _STOP_WRITE_SEQ += 1
     return record
 
 

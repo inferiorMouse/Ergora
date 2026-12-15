@@ -298,7 +298,7 @@ def _dispatch_ticket(
     leaf_cap = leaf_cap_is_binding(budget, remaining)
     revision = run.get("project_revision")
     external, repo, grant = None, None, None
-    if _agent_receipts.requires_mcp_receipt(run, leaf) or spilled_upstream or workspace_artifacts:
+    if _agent_receipts.requires_mcp_receipt(run, leaf, include_optional_skills=not entry.get("used_custom_runner")) or spilled_upstream or workspace_artifacts:
         external, repo = _views.leaf_read_grants(
             run_dir,
             run,
@@ -446,6 +446,16 @@ def _mark_reserved_leaf(
         )
 
 
+def _record_retry_diagnostic_digest(run: dict[str, Any], agent_run_id: str, digest: str | None) -> None:
+    if not isinstance(digest, str) or not digest:
+        return
+    if "dispatched_retry_diagnostics_by_attempt" in run and not isinstance(
+        run["dispatched_retry_diagnostics_by_attempt"], dict,
+    ):
+        raise ValueError("Corrupted dispatched_retry_diagnostics_by_attempt field in Autopilot run state")
+    run.setdefault("dispatched_retry_diagnostics_by_attempt", {})[agent_run_id] = digest
+
+
 def _reserve_deadline(ticket: DispatchTicket, run: dict, booked: float, epoch: float) -> tuple[DispatchTicket, dict]:
     hard = ticket.hard_timeout_seconds
     source = ticket.hard_timeout_source
@@ -524,6 +534,7 @@ def _book_prepared_tickets(
         _mark_reserved_leaf(
             run, leaf, entry, str(prepared["request"]["task_sha256"]), factual_tail_sha=task_obj.factual_tail_sha256,
         )
+        _record_retry_diagnostic_digest(run, entry["agent_run_id"], task_obj.retry_diagnostic_sha256)
         in_flight_entries.append(entry)
         tickets.append(ticket)
     merged_in_flight = _merge_in_flight_entries(run, in_flight_entries)

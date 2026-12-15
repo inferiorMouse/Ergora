@@ -75,23 +75,22 @@ def isolation_command(requested: str | None, paths: IsolationPaths, env: Mapping
         return {**controls, "effective_isolation": "isolated_env", "confinement_enforced": False}, []
     requested = requested or "auto_bwrap_or_fallback"
     controls["confinement_enforced"] = True
+    if requested not in ("auto_bwrap_or_fallback", "landlock") or (nodes := _gpu_device_paths(devices)) is None:
+        raise ValueError("Required filesystem confinement could not be enforced")
     if requested == "auto_bwrap_or_fallback" and sys.platform == "linux" and (bwrap := shutil.which("bwrap")):
+        dev_args = ["--dev", "/dev", *(arg for node in nodes for arg in ("--dev-bind", str(node), str(node)))]
         prefix = [bwrap, "--die-with-parent", "--unshare-net", "--unshare-pid", "--new-session",
-                  "--ro-bind", "/", "/", "--proc", "/proc",
-                  *(["--dev-bind", "/dev", "/dev"] if devices else ["--dev", "/dev"]),
+                  "--ro-bind", "/", "/", "--proc", "/proc", *dev_args,
                   "--bind", str(cwd), str(cwd), "--chdir", str(cwd), "--"]
         if _profile_runs(prefix, cwd, env, deadline, probe_argv):
             return {**controls, "effective_isolation": "bwrap", "network_isolated": True}, prefix
-    if requested in ("auto_bwrap_or_fallback", "landlock"):
-        probe = landlock.probe_landlock()
-        # Sealed inputs require the kernel to mediate truncation outside the writable workspace.
-        if supports_blackbox_landlock(probe):
-            nodes = _gpu_device_paths(devices)
-            if nodes is not None:
-                policy = landlock.build_policy("landlock-workspace", workspace=cwd, extra_readonly_paths=readonly,
-                                               extra_writable_paths=nodes)
-                prefix = [sys.executable, "-I", landlock.__file__, *landlock.wrap_command(["/bin/true"], policy)[3:-1]]
-                if _profile_runs(prefix, cwd, env, deadline, probe_argv):
-                    return {**controls, "effective_isolation": "landlock", "abi_version": probe.abi_version,
-                            "handled_access_fs": probe.handled_access_fs}, prefix
+    probe = landlock.probe_landlock()
+    # Sealed inputs require the kernel to mediate truncation outside the writable workspace.
+    if supports_blackbox_landlock(probe):
+        policy = landlock.build_policy("landlock-workspace", workspace=cwd, extra_readonly_paths=readonly,
+                                       extra_writable_paths=nodes)
+        prefix = [sys.executable, "-I", landlock.__file__, *landlock.wrap_command(["/bin/true"], policy)[3:-1]]
+        if _profile_runs(prefix, cwd, env, deadline, probe_argv):
+            return {**controls, "effective_isolation": "landlock", "abi_version": probe.abi_version,
+                    "handled_access_fs": probe.handled_access_fs}, prefix
     raise ValueError("Required filesystem confinement could not be enforced")

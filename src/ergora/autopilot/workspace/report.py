@@ -14,6 +14,8 @@ from ergora.storage.artifacts import DEFAULT_ARTIFACT_BLOCK_BYTES, LocalReadOnly
 from ergora.storage.assets import canonical_json_bytes
 
 _MAX_RECEIPT_SIDECAR_BYTES = 256 * 1024
+# Keep ws-*.md compact so multi-KB Tier-0 files stay solely in workspace/evidence-<attempt>/.
+_MAX_INLINE_EVIDENCE_BYTES = 4 * 1024
 _SELF_REF_RECEIPT_KEYS = frozenset({"artifact_uri", "artifact_sha256", "artifact_size"})
 _MAX_RECEIPT_LINE_JSON_BYTES = 2048
 _MAX_RECEIPT_LIST_JSON_BYTES = 32 * 1024
@@ -108,7 +110,7 @@ def _build_body_sections(
             _append_section(f"## Host Acceptance Command {stream.title()}", "text", output, bool(acc_receipt.get(stream + "_truncated")))
 
     inventory: list[dict[str, Any]] = []
-    inline_remaining = 32768
+    inline_remaining = _MAX_INLINE_EVIDENCE_BYTES
     for idx, (rel, body, orig_size, truncated) in enumerate(dropped):
         receipt_path = inventory_paths[idx]
         header = ws_drops._evidence_header(rel, orig_size)

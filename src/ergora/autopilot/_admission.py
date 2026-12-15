@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from ergora.agents import mcp_scope
 from ergora.autopilot import _grants, _projections, _provenance, _snapshots
 from ergora.autopilot._types import MAX_EVIDENCE_FILE_BYTES, MAX_EVIDENCE_FILES
 from ergora.autopilot.workspace import identity as ws_identity
@@ -464,6 +465,80 @@ def reset_node_outcome(nstate: dict[str, Any]) -> None:
     nstate.pop("campaign_time", None)
     nstate.pop("failure_kind", None)
     nstate.pop("failure_diagnostic", None)
+
+
+def record_skill_attachments(admission: dict[str, Any], mandatory: list[str], optional: list[str]) -> None:
+    mandatory_set = set(admission.get("mandatory_skill_attachments", ())) | set(mandatory)
+    admission["mandatory_skill_attachments"] = sorted(mandatory_set)
+    if optional_paths := sorted((set(admission.get("optional_skill_references", ())) | set(optional)) - mandatory_set):
+        admission["optional_skill_references"] = optional_paths
+    else:
+        admission.pop("optional_skill_references", None)
+
+
+def skill_attachment_requirements(
+    store_root: Path, previewed: dict[str, Any], routes: list[dict[str, str]],
+) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+    by_path = {str(i["path"]): i for i in previewed.get("instances") or () if isinstance(i, dict) and i.get("kind") == "agent"}
+    bundle_cache: dict[tuple[str, str], dict[str, Any]] = {}
+    diagnostics, mandatory, optional = [], [], []
+    for route in routes:
+        leaf_path = route["path"]
+        if (compiled_leaf := by_path.get(leaf_path)) is None:
+            continue
+        attachments = mcp_scope.uninlined_skill_attachments(store_root, compiled_leaf, bundle_cache=bundle_cache)
+        if attachments and route["mode"] == "text-only":
+            diagnostics.append(mcp_scope.text_only_skill_attachment_diagnostic(leaf_path, attachments, tool=route["tool"]))
+        elif attachments:
+            mandatory.append(leaf_path)
+        elif route["mode"] != "text-only" and mcp_scope.uninlined_skill_attachments(
+            store_root, compiled_leaf, bundle_cache=bundle_cache, include_optional=True,
+        ):
+            optional.append(leaf_path)
+    return diagnostics, mandatory, optional
+
+
+def build_retry_state(
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    node: dict[str, Any],
+    binding: tuple[str | None, Any, Any, Any, bool],
+    *,
+    curr_head: Any = ws_identity._UNSET,
+) -> dict[str, Any]:
+    """Build unified retry_context (and workspace retry_origin when applicable) before resetting node state."""
+    prev_run_id, prev_digest, prev_input_dir, prev_start_head, has_start_head = binding
+    raw_reason = node.get("timeout_reason") or node.get("failure_kind") or node.get("summary") or node.get("status") or "failed"
+    reason = " ".join(str(raw_reason).splitlines()).strip()[:200]
+    retry_context: dict[str, Any] = {
+        "round": run["round"],
+        "previous_run_id": str(prev_run_id or "unknown"),
+        "reason": reason,
+    }
+    if isinstance(node.get("failure_kind"), str) and node["failure_kind"]:
+        retry_context["failure_kind"] = node["failure_kind"]
+    if isinstance(node.get("failure_diagnostic"), dict) and node["failure_diagnostic"]:
+        retry_context["failure_diagnostic"] = node["failure_diagnostic"]
+    if not ws_identity.workspace_authorized(run["config"], leaf):
+        return {"retry_context": retry_context}
+    baseline_head = (run.get("initial_context") or {}).get("workspace_baseline_head")
+    ref_head = prev_start_head if has_start_head else baseline_head
+    if curr_head is ws_identity._UNSET:
+        curr_head = ws_identity.git_head(Path(run["config"]["workspace_dir"]))
+    retry_origin: dict[str, Any] = {
+        "round": run["round"],
+        "last_run_id": prev_run_id,
+        "last_input_digest": prev_digest,
+        "last_input_dir": prev_input_dir,
+    }
+    if has_start_head:
+        retry_origin["last_round_start_head"] = prev_start_head
+    retry_context.update({
+        "previous_start_head": ref_head,
+        "current_head": curr_head,
+        "head_changed": curr_head != ref_head,
+    })
+    return {"retry_origin": retry_origin, "retry_context": retry_context}
 
 
 def admit_workspace_dir(state: State, config: dict[str, Any], *, check_git_root: bool = True) -> Path | None:

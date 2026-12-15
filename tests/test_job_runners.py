@@ -944,3 +944,45 @@ def test_kubernetes_lookup_uses_scoped_operation_label(monkeypatch):
     assert server.job and server.job["metadata"]["labels"]["ergora.operation_key"] == hashlib.sha256(key.encode()).hexdigest()[:56]
     assert runner.lookup(key) == original and runner.lookup("different") is None
     assert sum("create" in args for args in server.calls) == 1
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux bwrap GPU isolation")
+def test_bwrap_gpu_isolation_binds_only_allocated_device_nodes_and_fails_closed(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ergora.runtime import isolation
+
+    which = isolation.shutil.which
+    monkeypatch.setattr(isolation.shutil, "which", lambda cmd, *a, **kw: "/usr/bin/bwrap" if cmd == "bwrap" else which(cmd, *a, **kw))
+    monkeypatch.setattr(isolation.landlock, "probe_landlock", lambda: SimpleNamespace(supported=True, abi_version=4, handled_access_fs=0x7FFF))
+    probed = []
+    monkeypatch.setattr(isolation, "_profile_runs", lambda prefix, *args: probed.append(list(prefix)) or True)
+
+    # CPU-only profile uses real _gpu_device_paths(()), exact --dev /dev pair, and zero --dev-bind mounts.
+    cpu_controls, cpu_prefix = isolation.isolation_command(
+        "auto_bwrap_or_fallback", isolation.IsolationPaths(tmp_path), {"PATH": os.defpath}, time.monotonic() + 10,
+    )
+    assert cpu_controls["effective_isolation"] == "bwrap" and cpu_controls["device_control"] == "host"
+    assert probed == [cpu_prefix]
+    assert "--dev-bind" not in cpu_prefix
+    dev_idx = cpu_prefix.index("--dev")
+    assert cpu_prefix[dev_idx:dev_idx + 2] == ["--dev", "/dev"]
+
+    # GPU profile binds only allocated device nodes atop --dev /dev (never --dev-bind /dev /dev).
+    probed.clear()
+    nodes = [Path("/dev/nvidia2"), Path("/dev/nvidiactl"), Path("/dev/nvidia-uvm")]
+    monkeypatch.setattr(isolation, "_gpu_device_paths", lambda uuids: nodes if uuids == ("GPU-aaa",) else None)
+    paths = isolation.IsolationPaths(tmp_path, devices=("GPU-aaa",))
+    controls, prefix = isolation.isolation_command("auto_bwrap_or_fallback", paths, {"PATH": os.defpath}, time.monotonic() + 10)
+    assert controls["effective_isolation"] == "bwrap" and controls["device_control"] == "CUDA_VISIBLE_DEVICES"
+    assert probed == [prefix]
+    pairs = [(prefix[i], prefix[i + 1], prefix[i + 2]) for i in range(len(prefix) - 2) if prefix[i] == "--dev-bind"]
+    assert pairs == [("--dev-bind", str(p), str(p)) for p in nodes]
+    assert "--dev" in prefix and ("--dev-bind", "/dev", "/dev") not in pairs
+
+    probed.clear()
+    with pytest.raises(ValueError, match="confinement"):
+        isolation.isolation_command(
+            "auto_bwrap_or_fallback", isolation.IsolationPaths(tmp_path, devices=("GPU-missing",)), {"PATH": os.defpath}, time.monotonic() + 10,
+        )
+    assert probed == []
