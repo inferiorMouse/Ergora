@@ -1585,16 +1585,9 @@ def _build_subject_section(
 ) -> tuple[dict[str, Any], tuple[str | None, bool]]:
     ctx = run.get("initial_context") or {}
     candidate = _resolve_candidate_digest(run, workspace_receipts)
-    candidate_digest = candidate[0]
-    subject: dict[str, Any] = {}
-    if candidate_digest is not None:
-        subject["candidate_digest"] = candidate_digest
+    subject: dict[str, Any] = {"candidate_digest": candidate[0]} if candidate[0] is not None else {}
     baseline_rv = _repo_view_summary(ctx.get("repo_view"))
-    candidate_rv = (
-        _repo_view_summary(workspace_receipts[-1].get("workspace_repo_view"))
-        if workspace_receipts
-        else baseline_rv
-    )
+    candidate_rv = _repo_view_summary(workspace_receipts[-1].get("workspace_repo_view")) if workspace_receipts else baseline_rv
     if candidate_rv is not None:
         subject["repo_view"] = candidate_rv
     if baseline_rv is not None and baseline_rv != candidate_rv:
@@ -1604,15 +1597,8 @@ def _build_subject_section(
         subject["workspace_captures"] = [
             {
                 key: (_normalize_hex_identity(rec[key]) if key in hex_keys else rec[key])
-                for key in (
-                    "instance",
-                    "round_end_head",
-                    "round_start_head",
-                    "working_tree_dirty",
-                    "artifact_uri",
-                    "artifact_sha256",
-                )
-                if key in rec
+                for key in ("instance", "round_end_head", "round_start_head", "working_tree_dirty",
+                            "artifact_uri", "artifact_sha256") if key in rec
             }
             for rec in workspace_receipts
         ]
@@ -1635,6 +1621,13 @@ def _build_subject_section(
     ):
         subject["incumbent_digest"] = cleaned_inc.lower()
     return subject, candidate
+
+
+def reviewer_hygiene(run: dict, leaf: dict) -> dict | None:
+    hints = (run.get("initial_context") or {}).get("review_packet", {}).get("test_hygiene")
+    if hints and not has_attachment_exclusions(run, effective_run_projection(run, leaf)):
+        return hints
+    return None
 
 
 def reviewer_preflight(run: dict, leaf: dict, workspace_receipts: list[dict]) -> dict | None:
@@ -1679,6 +1672,8 @@ def project_reviewer_factual_manifest(
         if has_attachment_exclusions(run, effective_run_projection(run, leaf)):
             raise ValueError("Cannot expose prior review obligations across attachment exclusions")
         subject["re_review"] = ledger.brief(context, leaf["path"])
+    if hints := reviewer_hygiene(run, leaf):
+        subject["test_hygiene"] = hints
     if bundle := reviewer_preflight(run, leaf, ws_list):
         subject["preflight"] = bundle
     checks = _project_checks(

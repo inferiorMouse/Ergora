@@ -271,6 +271,10 @@ class _Index:
             dict(sha256=key, occurrences=group, redundant_statements=(len(group) - 1) * group[0]["statement_count"])
             for key, group in self.clones.items() if len(group) > 1 and any(g["slice_id"] for g in group)
         ]
+        for cluster in clusters:
+            group = cluster["occurrences"]
+            tests = sum(item["path"] in self.tests for item in group)
+            cluster["scope"] = "test_only" if tests == len(group) else "mixed" if tests else "prod"
         clusters.sort(key=lambda c: (-c["redundant_statements"], c["sha256"]))
         dead = [s for s in symbols if s["classification"] == "dead_candidate"]
         warnings = [s for s in symbols if s["dynamic_reasons"]]

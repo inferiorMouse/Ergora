@@ -7,6 +7,7 @@ import copy
 import graphlib
 import hashlib
 import inspect
+import json
 import subprocess
 import sys
 import time
@@ -16,8 +17,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fixtures.git_support import commit_files, init_git_repo
 
-from ergora.development.review import hotspots, packets
+from ergora.development.review import hotspots, hygiene, packets
 
 
 def _make_blob(text: str) -> tuple[str, dict[str, Any]]:
@@ -356,7 +358,7 @@ def test_adversarial_dos_malformed_sources_status_invariants_and_surrogates():
     py2_syntax = 'def old():\n    print "legacy python2"\n'
     nul_source = "def has_nul():\n    x = '\x00'\n    if x:\n        return 1\n"
     huge_after = "def big():\n" + ("    x = 1\n" * 60_000)
-    many_lines = "x\n" * (hotspots.MAX_FILE_LINES + 50)
+    many_lines = "x\n" * (hygiene.MAX_FILE_LINES + 50)
     many_nodes = "def wide(x):\n" + ("    a = 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9 + 10\n" * 3_000)
     valid_sibling = (
         "\ufeffdef healthy(items):\n"
@@ -554,21 +556,21 @@ def test_output_byte_budget_strictly_bounded_preserves_hotspots_and_no_false_tru
     assert len(tight_by_one["hotspots"]) == 0
     assert len(hotspots.format_hotspots_json(tight_by_one).encode("utf-8")) <= full_len - 1
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="must be a mapping"):
         hotspots.analyze_review_packet("not-a-mapping")  # type: ignore[arg-type]
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="must provide"):
         hotspots.analyze_review_packet({"changes": []})
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="max_hotspots"):
         hotspots.analyze_review_packet(_make_packet([]), max_hotspots=True)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="max_hotspots"):
         hotspots.analyze_review_packet(_make_packet([]), max_hotspots=0)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="max_output_bytes"):
         hotspots.analyze_review_packet(_make_packet([]), max_output_bytes=False)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="max_output_bytes"):
         hotspots.analyze_review_packet(_make_packet([]), max_output_bytes=100)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Out of range float"):
         hotspots.format_hotspots_json({"invalid": float("nan")})
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Out of range float"):
         hotspots.format_hotspots_json({"invalid": float("inf")})
 
 
@@ -657,14 +659,14 @@ def test_two_hundred_paths_sharing_large_oid_are_cached(monkeypatch: pytest.Monk
     packet = {"changes": changes, "source": {"blobs": {oid: blob}}}
 
     parse_calls = 0
-    real_parse = hotspots._parse_python_module
+    real_parse = ast.parse
 
-    def counting_parse(source_text: str):
+    def counting_parse(source_text, *args, **kwargs):
         nonlocal parse_calls
         parse_calls += 1
-        return real_parse(source_text)
+        return real_parse(source_text, *args, **kwargs)
 
-    monkeypatch.setattr(hotspots, "_parse_python_module", counting_parse)
+    monkeypatch.setattr(ast, "parse", counting_parse)
 
     t0 = time.monotonic()
     report = hotspots.analyze_review_packet(packet)
@@ -713,7 +715,8 @@ def test_two_hundred_paths_sharing_large_oid_are_cached(monkeypatch: pytest.Monk
     assert fallback_key is not None and fallback_key[0] == "sha256"
 
 
-def test_large_flat_200k_node_file_rejects_bounded_without_prescan(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize(("path", "limit"), [("giant.py", 50_000), ("test_giant.py", 80_000)])
+def test_large_flat_200k_node_file_rejects_bounded_without_prescan(monkeypatch: pytest.MonkeyPatch, path, limit):
     # ~4,000 lines * ~61 AST nodes/line ~= 244,000 AST nodes inside a single FunctionDef
     flat_line = "    x = 1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1\n"
     giant_source = "def giant():\n" + (flat_line * 4_000)
@@ -727,12 +730,12 @@ def test_large_flat_200k_node_file_rejects_bounded_without_prescan(monkeypatch: 
         return real_iter_child_nodes(node)
 
     monkeypatch.setattr(ast, "iter_child_nodes", counting_iter_child_nodes)
-    report = hotspots.analyze_review_packet(_make_packet([("giant.py", "A", None, giant_source)]))
+    report = hotspots.analyze_review_packet(_make_packet([(path, "A", None, giant_source)]))
 
-    assert 1 <= expanded_nodes <= hotspots.MAX_AST_NODES
+    assert 1 <= expanded_nodes <= limit
     assert report["analyzed_python_files"] == 0
     assert report["skipped_python_count"] == 1
-    assert report["skipped_python_files"] == [{"path": "giant.py", "reason": "ast-node-limit"}]
+    assert report["skipped_python_files"] == [{"path": path, "reason": "ast-node-limit"}]
     assert report["hotspots"] == []
 
 
@@ -810,7 +813,7 @@ def test_diff_edit_limit_skips_honestly_without_blaming_sandwiched_untouched_fun
 def test_sanitize_path_strips_arabic_letter_mark_and_zero_width_characters():
     unsafe_chars = ("\u061c", "\u200b", "\u200c", "\u200d", "\u2060", "\ufeff")
     for ch in unsafe_chars:
-        cleaned = hotspots._sanitize_path(f"src/{ch}evil.py")
+        cleaned = hygiene.sanitize_path(f"src/{ch}evil.py")
         assert ch not in cleaned
         assert cleaned == "src/?evil.py"
 
@@ -846,8 +849,9 @@ def test_trystar_with_asyncwith_and_asyncfor_branch_and_nesting_metrics():
     assert hit["delta_loc"] == 10
 
 
-def test_module_purity_only_shared_classifier_and_no_recursive_ast_visitor():
-    source_path = Path(inspect.getsourcefile(hotspots) or "")
+@pytest.mark.parametrize("module", [hotspots, hygiene])
+def test_module_purity_only_shared_classifier_and_no_recursive_ast_visitor(module):
+    source_path = Path(inspect.getsourcefile(module) or "")
     assert source_path.is_file()
     tree = ast.parse(source_path.read_text(encoding="utf-8"))
 
@@ -876,9 +880,11 @@ def test_module_purity_only_shared_classifier_and_no_recursive_ast_visitor():
             for alias in node.names:
                 imported_roots.add(alias.name.split(".")[0])
         elif isinstance(node, ast.ImportFrom):
-            assert node.level == 0, "Relative imports are forbidden in hotspots.py"
+            assert node.level == 0, "Relative imports are forbidden in pure analyzers"
             if node.module == "ergora.storage.git":
                 assert [alias.name for alias in node.names] == ["classify_change_path"]
+            elif module is hotspots and node.module == "ergora.development.review":
+                assert [alias.name for alias in node.names] == ["hygiene"]
             elif node.module:
                 imported_roots.add(node.module.split(".")[0])
         elif isinstance(node, ast.ClassDef):
@@ -915,12 +921,14 @@ def test_hygiene_counts_changed_tests_independently_of_branch_ranking(path, line
               + "    x += 1\n" * (lines - 5))
     packet = _make_packet([(path, "A", None, source), ("lib.py", "A", None, source)])
     report = hotspots.analyze_review_packet(packet)
-    assert report["test_hygiene"] == {
-        "mega_test_defs": int(lines == 100), "nested_helper_loc": 2, "private_patch_or_call_sites": 3,
-        "param_rows_vs_new_defs": {"param_rows": 3, "new_defs": 1}, "missing_visible_assert": 1,
-    }
+    hints = report["test_hygiene"]
+    assert hints["mega_test_defs"] == int(lines == 100)
+    assert (hints["nested_helpers"], hints["nested_helper_loc"]) == (1, 2)
+    assert (hints["literal_private_patches"], hints["imported_private_calls"]) == (1, 0)
+    assert (hints["param_rows"], hints["new_defs"], hints["missing_visible_assert"]) == (3, 1, 1)
     assert report["authority_effect"] == "none" and not report["hotspots"]
     small = hotspots.analyze_review_packet(packet, max_output_bytes=256)
+    assert small["test_hygiene"]["truncated"] and small["test_hygiene"]["status"] == "ok"
     assert small["truncated"] and len(hotspots.format_hotspots_json(small).encode()) <= 256
 
 
@@ -930,8 +938,8 @@ def test_hygiene_ignores_unchanged_scopes_and_recognizes_visible_checks(check):
     after = before.replace("pass", check)
     report = hotspots.analyze_review_packet(_make_packet([("test_case.py", "M", before, after)]))
     hints = report["test_hygiene"]
-    assert hints["mega_test_defs"] == hints["private_patch_or_call_sites"] == hints["missing_visible_assert"] == 0
-    assert hints["param_rows_vs_new_defs"]["new_defs"] == 0
+    assert hints["mega_test_defs"] == hints["imported_private_calls"] == hints["missing_visible_assert"] == 0
+    assert hints["new_defs"] == 0
 
 
 def test_deleting_only_assertion_marks_surviving_test_scope():
@@ -940,4 +948,183 @@ def test_deleting_only_assertion_marks_surviving_test_scope():
     packet = _make_packet([("__tests__/checks.py", "M", before, after)])
     hints = hotspots.analyze_review_packet(packet)["test_hygiene"]
     assert hints["missing_visible_assert"] == 1
-    assert hints["param_rows_vs_new_defs"]["new_defs"] == 0
+    assert hints["new_defs"] == 0
+
+
+@pytest.mark.parametrize("name", ["test_autopilot.py", "test_task_mcp.py"])
+def test_real_large_tests_pass_without_relaxing_production_limit(name):
+    text = Path(__file__).with_name(name).read_text(encoding="utf-8")
+    packet = _make_packet([(f"tests/{name}", "A", None, text)])
+    automatic = hygiene.analyze_packet(packet)
+    assert automatic["status"] == "ok" and automatic["new_defs"] > 0
+    packet["changes"].append({**packet["changes"][0], "path": "pkg/production.py"})
+    report = hotspots.analyze_review_packet(packet, max_hotspots=1)
+    assert report["analyzed_python_files"] == 1
+    assert report["skipped_python_files"] == [{"path": "pkg/production.py", "reason": "ast-node-limit"}]
+    assert report["test_hygiene"]["new_defs"] == automatic["new_defs"]
+
+
+def test_private_references_require_production_targets_and_resolvable_imports():
+    source = """import pkg.core as api
+from pkg.core import _value as value
+from tests.helpers import _fixture
+def _helper(): pass
+def test_calls(monkeypatch):
+    _helper()
+    _fixture()
+    obj._unknown()
+    api.__repr__()
+    value()
+    api._run()
+    patch("tests.test_calls._helper")
+    patch("pkg.core._helper")
+    patch.object(api, "_run")
+    monkeypatch.setattr(api, "_run", _helper)
+    with monkeypatch.context() as local:
+        local.setattr("pkg.core._run", _helper)
+        local.setattr(api, "__init__", _helper)
+    unrelated.setattr(api, "_other", _helper)
+def test_shadow(value):
+    value()
+"""
+    hints = hygiene.analyze_packet(_make_packet([("tests/test_\u202ecalls.py", "A", None, source)]))
+    assert (hints["literal_private_patches"], hints["imported_private_calls"]) == (4, 2)
+    pointers = hints["pointers"]
+    assert len(pointers["literal_private_patches"]) == 3
+    assert pointers["imported_private_calls"] == ["tests/test_?calls.py:10", "tests/test_?calls.py:11"]
+
+
+def test_nested_bindings_and_keyword_patch_targets():
+    source = """from pkg import _hidden
+import pkg.core as api
+class Local:
+    def _helper(self): pass
+def test_nested(monkeypatch):
+    from pkg import _first, _second
+    def _hidden(): pass
+    def helper():
+        _hidden()
+        _first()
+        _second()
+    patch.object(Local, "_helper")
+    monkeypatch.setattr(Local, "_helper", helper)
+    patch(target="pkg.core._one")
+    patch.object(target=api, attribute="_two")
+    monkeypatch.setattr(target=api, name="_three", value=helper)
+"""
+    hints = hygiene.analyze_packet(_make_packet([("test_x.py", "A", None, source)]))
+    assert hints["pointers"]["imported_private_calls"] == ["test_x.py:10", "test_x.py:11"]
+    assert hints["pointers"]["literal_private_patches"] == ["test_x.py:14", "test_x.py:15", "test_x.py:16"]
+    assert hints["literal_private_patches"] == 3
+
+
+def test_nested_test_names_and_untouched_parameter_rows_do_not_inflate_counts():
+    before = "class TestData:\n    @pytest.mark.parametrize('case', [1, 2])\n    def test_run(self, case): pass\n"
+    after = before.replace("pass", "\n        def test_local(): pass\n        assert case")
+    hints = hygiene.analyze_packet(_make_packet([("test_data.py", "M", before, after)]))
+    assert (hints["nested_helpers"], hints["new_defs"], hints["param_rows"]) == (1, 0, 0)
+
+
+def test_raises_tuple_catch_all_and_read_captures_are_scoped():
+    broad = ("ValueError", "TypeError", "RuntimeError", "OSError", "Exception", "BaseException")
+    source = "def test_errors():\n" + "".join(f"    with pytest.raises({exc}): run()\n" for exc in broad)
+    source += """    with pytest.raises((ValueError, OSError)): run()
+    with pytest.raises(ValueError) as unused: run()
+    with pytest.raises(ValueError) as error: run()
+    check(error)
+    with pytest.raises(TypeError, match="wrong"): run()
+    with pytest.raises((KeyError, IndexError)): run()
+    with other.raises(Exception): run()
+"""
+    source += "".join(f"    with pytest.raises(KeyError, match={pat!r}): run()\n"
+                      for pat in ("", ".*", ".+", "^.*$", "^.+$"))
+    source += "def test_other(unused):\n    assert unused\n"
+    hints = hygiene.analyze_packet(_make_packet([("test_a.py", "A", None, source)]))
+    assert hints["bare_raises"] == 6 + 2 + 5
+    assert len(hints["pointers"]["bare_raises"]) == 3
+
+
+def test_changed_parameter_rows_and_new_single_use_helper_span():
+    before = """@pytest.mark.parametrize("value", [
+    1,
+    2,
+])
+async def test_run(value):
+    assert value
+"""
+    helper = "def _helper():\n" + "    pass\n" * 96
+    after = helper + before.replace("    2,", "    3,").replace("value):", "value, request):\n    _helper()")
+    packet = _make_packet([("test_api.py", "M", before, after)])
+    hints = hygiene.analyze_packet(packet)
+    assert (hints["new_defs"], hints["param_rows"], hints["mega_test_defs"]) == (0, 1, 1)
+    for old, new in [(helper + before, after), (before, after + "_helper()\n")]:
+        hints = hygiene.analyze_packet(_make_packet([("test_api.py", "M", old, new)]))
+        assert hints["mega_test_defs"] == 0
+
+
+def test_automatic_limits_charge_both_sides_and_disclose_incomplete_analysis():
+    before = "#".ljust(524288, "x")
+    after = "def test_ok(): pass\n#".ljust(524288, "x")
+    packet = _make_packet([(f"tests/{i}.py", "M", before, after) for i in (3, 2, 1)])
+    hints = hygiene.analyze_packet(packet)
+    assert (hints["analyzed_paths"], hints["omitted_paths"], hints["new_defs"]) == (2, 1, 2)
+    assert hints["truncated"] and hints["limitations"] == ["total-byte-limit"]
+    assert hints["pointers"]["new_defs"] == ["tests/1.py:1", "tests/2.py:1"]
+    tiny = hygiene.analyze_packet(packet, max_output_bytes=256)
+    assert tiny["truncated"] and tiny["status"] == "partial" and tiny["omitted_paths"] == 1
+    assert len(hotspots.format_hotspots_json(tiny).encode()) <= 256
+    cases = [(f"tests/{'界' * 200}{i:02}.py", "A", None, "def test_new():\n    with pytest.raises(Exception): run()")
+             for i in reversed(range(21))]
+    many = hygiene.analyze_packet(_make_packet(cases))
+    assert (many["analyzed_paths"], many["omitted_paths"], many["bare_raises"]) == (20, 1, 20)
+    assert "test-path-limit" in many["limitations"] and len(json.dumps(many, ensure_ascii=False).encode()) <= 2048
+    wide = [(f"tests/{'界' * 50}/{'界' * 57}{i}.py", "A", None, cases[0][3]) for i in range(3)]
+    projected = hygiene.analyze_packet(_make_packet(wide))
+    assert projected["bare_raises"] == 3 and len(json.dumps(projected, ensure_ascii=False).encode()) <= 2048
+    unavailable = hygiene.analyze_packet(_make_packet([("test_bad.py", "A", None, "def (:")]))
+    assert unavailable["status"] == "unavailable" and unavailable["limitations"] == ["syntax-error"]
+    assert "bare_raises" not in unavailable
+
+
+def test_automatic_hints_reach_reviewers_and_round_only_without_changing_material(tmp_path):
+    from ergora.agents import review_requests
+    from ergora.autopilot import _projections, _snapshots, slice_metrics
+    from ergora.autopilot.workspace import capture, identity
+
+    repo = tmp_path / "repo"
+    base = init_git_repo(repo, {"test_api.py": "def test_old(): pass\n"})
+    head = commit_files(repo, "test change", {"test_api.py": "def test_old():\n    with pytest.raises(Exception): run()\n"})
+    requirements = tmp_path / "requirements.md"
+    requirements.write_text("Review the change.", encoding="utf-8")
+    directory = tmp_path / "packet"
+    result = packets.prepare(repo, repository_id="demo", base=base, head=head, requirements=requirements,
+                             destination=directory)
+    hints = result["test_hygiene"]
+    assert hints["authority_effect"] == "none" and hints["bare_raises"] == 1 and hints["new_defs"] == 0
+    material = packets.read(directory, sha256=result["packet_sha256"])
+    task = review_requests._task(material, "local", result["packet_sha256"], "a" * 64)
+    assert json.loads(task)["material"] == material and b"test_hygiene" not in task
+    entries, meta = _snapshots._snapshot_review_packet(directory)
+    assert meta["test_hygiene"] == hints and all("test_hygiene" not in e["text"] for e in entries)
+    leaf = {"path": "root/review", "role": "reviewer", "depends_on": []}
+    run = {"projection_policy": _projections.PROJECTION_POLICY_V1, "leaves": [leaf],
+           "initial_context": {"review_packet": meta, "extra": {}}}
+    for extra in ({}, {"attachment_scopes": {"test_api.py": {"audience": ["author"]}}},
+                  {"author_narrative_attachments": ["test_api.py"]},
+                  {"leaf_projections": {leaf["path"]: "blind_problem_brief"}}):
+        run["initial_context"]["extra"] = extra
+        manifest = _projections.project_reviewer_factual_manifest(
+            run, leaf, workspace_receipts=[], host_check_receipts=[], dispatch_round=1)
+        assert manifest["subject"].get("test_hygiene") == (None if extra else hints)
+
+    policy = slice_metrics.development_policy({"review_base": base, "hard_constraints": {"slice": {"round": {"files": 1}}}})
+    request = identity.CaptureRequest(instance="root/develop", agent_run_id="a" * 32, round_num=1,
+        baseline_head=base, round_start_head=base, evidence_drop_dir=None, slice_policy=policy,
+        expected_identity=identity.workspace_identity(repo))
+    receipt, _ = capture.capture_round_evidence(tmp_path / "run", repo, request)
+    metrics = receipt["change_metrics"]
+    assert metrics["round"]["test_hygiene"] == hints
+    assert metrics["cumulative"] == metrics["mr"] and "test_hygiene" not in metrics["cumulative"]
+    assert not slice_metrics.budget_exceeded({"admission": {"slice_policy": policy},
+                                              "node_states": {"author": {"workspace_receipt": receipt}}})
+    assert hashlib.sha256((directory / "packet.json").read_bytes()).hexdigest() == result["packet_sha256"]

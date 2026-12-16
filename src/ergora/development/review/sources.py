@@ -75,7 +75,7 @@ def collect(binding: dict, number: str, repository: Path, *, requirements: Path,
         publish_directory(staged, destination)
     return {"directory": str(destination), "source_sha256": hashlib.sha256(encoded).hexdigest(),
             "packet_sha256": prepared["packet_sha256"], "source": observation["source"],
-            "review_number": number, "repository": prepared["repository"], "coverage": dict(_COVERAGE)}
+            "test_hygiene": prepared["test_hygiene"], "review_number": number, "repository": prepared["repository"], "coverage": dict(_COVERAGE)}
 
 
 def read(directory: Path, *, sha256: str | None = None) -> dict:

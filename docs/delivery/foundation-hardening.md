@@ -4,6 +4,12 @@
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Automatic test hygiene
+
+The [review advisory](../review/materials.md#plan-a-large-review) now reaches packet summaries, eligible reviewers and sealed round metrics. The two largest Python test modules analyzed together with 70,679 and 61,972 AST nodes and no skipped paths. The compact advisory occupied 1,280 UTF-8 bytes in reviewer JSON. The 256-byte hotspot report retained coverage and marked truncation.
+
+Two initial assertions expected detailed skip reasons after the report had trimmed them. Limiting the test to one ranked hotspot made space for the production-limit check. Independent review identified local binding and keyword patch cases and extra bytes in rendered JSON. The corrected source passed 314 cases across the hotspot, compaction, packet, slice recovery, architecture and governance suites. Another 64 review association cases, 37 selected projection cases and six packet and handoff cases passed. The confidentiality check used the public rules only. Ruff, Pyright and both code maps passed locally. Hosted CI and installation qualification remain separate.
+
 ## Review and workspace integration
 
 At `679ec8fc`, all 1,075 cases in 12 Linux source suites passed. The CLI split 36 changed files into three slices, and the preflight import retained the same candidate and packet digest. All 42 module ceilings match measured source sizes. Preset sync, both code maps, Ruff and changed-file Pyright passed.

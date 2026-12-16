@@ -59,7 +59,13 @@ ergora run review plan PROJECT_DIR --repository-id PROJECT \
 
 `--emit-slices` 额外生成 `slices/*.json` 和原始 `.patch`。先核对 `patch_sha256` 和 `evidence_attachable`，再用 `--evidence-file` 配合 `--repo-view HEAD_OID` 提交不含 NUL 的 UTF-8 补丁。标志按单文件 4 MiB 检查，具体工作流可能更严格。分片仅覆盖部分审查材料。
 
-`ergora run review hotspots` 可接收材料包目录或其中的 `packet.json`，还可查看受输出大小限制的 `test_hygiene` 提示，涵盖超长测试、嵌套辅助函数、私有调用或替换、参数行与变更定义行数量、缺少可见断言的测试。这些提示仅供排查，不决定验收结果。
+将材料包目录或其中的 `packet.json` 传给 `ergora run review hotspots`，即可查看 `test_hygiene` 提示。它会标出跨度达到 100 行的变更测试（计入新增且仅调用一次的辅助函数）、嵌套辅助函数、按字面量替换私有符号、调用导入的私有符号、过宽或使用兜底匹配的 `pytest.raises` 以及缺少可见断言的测试。你可以对比变更的字面量参数行数（`param_rows`）和新增测试定义数（`new_defs`）。每类最多提供三个位置。
+
+`prepare`、`verify` 和 `collect` 在摘要中自动返回提示。附件策略允许时，Autopilot 会将提示提供给非盲审的审查者，并把当轮已提交变更的提示记入 `change_metrics.round.test_hygiene`。提示标有 `"authority_effect": "none"`，不会改变材料包字节、绑定来源的审查任务、预算判定或验收条件。
+
+自动分析按路径顺序选取最多 20 个变更的 Python 测试文件，前后版本合计上限为 2 MiB。单文件上限为 512 KiB，测试文件最多允许 80,000 个 AST 节点，生产文件最多允许 50,000 个。解读计数前应检查 `status`、`omitted_paths`、`limitations` 和 `truncated`。分析不可用时不能推断为零发现。摘要最多占 2,048 字节，上限更小时可能省略细节。
+
+`ergora run review compaction-index` 扫描候选提交的全部 Python 文件，在受影响的包中报告涉及变更文件的克隆组。每个 `clone_clusters` 条目只记录一个 `scope`。`prod` 表示全部来自非测试文件，`test_only` 表示全部来自测试文件，`mixed` 表示两类都有。未变更的同组文件也参与分类。测试文件仍排除在 `dead_candidates` 之外。
 
 ## 离线校验与读取
 
@@ -70,7 +76,7 @@ ergora run review verify ./reviews/candidate-01 --sha256 PACKET_SHA256
 ergora run review read ./reviews/candidate-01 --sha256 PACKET_SHA256 > ./review-material.json
 ```
 
-`verify` 输出提交身份、文件数量、显式上下文与覆盖边界；`read` 输出相同的摘要与完整材料包。应用的 JSON Schema 为 `data/schemas/local-review-packet.json`。文本和 Git blob 采用内容寻址，不重复存储相同内容；`source` 中的 `base / diff_base / head` 通过 `git_object` 引用完整的 `blobs` 表。`requirements`、每份 `evidence`、diff 以及每个 blob 都保留 SHA256 值；blob 还会校验该仓库对象格式对应的 Git ID。
+`verify` 输出提交身份、文件数量、显式上下文与覆盖边界；`read` 输出相同的摘要哈希与完整材料包。应用的 JSON Schema 为 `data/schemas/local-review-packet.json`。文本和 Git blob 采用内容寻址，不重复存储相同内容；`source` 中的 `base / diff_base / head` 通过 `git_object` 引用完整的 `blobs` 表。`requirements`、每份 `evidence`、diff 以及每个 blob 都保留 SHA256 值；blob 还会校验该仓库对象格式对应的 Git ID。
 
 校验会检查内容摘要、来源引用，以及变更清单与所选前后文件之间的一致性。它能证明收到的字节在内部是一致的；结合独立获得的整包摘要，还能确认这是同一个材料包。但它不能证明仓库来源、提交祖先关系、采集者身份、未遗漏任何仓库路径，或已选全所有调用方。diff 正文摘要能检测未同步更新摘要的字节改动；该命令不会离线重放 Git diff，也不会用正文摘要来证明 diff 与树成员的实际对应关系。相同的提交标签必须拥有相同的文件表，但提交内的源路径成员资格仍由原始采集与独立整包摘要绑定。没有独立摘要的内部自洽文件可以被重新构造，不能用于认证来源。
 

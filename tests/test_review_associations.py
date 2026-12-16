@@ -341,6 +341,8 @@ def test_external_collection_freezes_observed_commits_and_new_heads_without_stat
         service.review_document['sha'] = service.review_document['diff_refs']['head_sha'] = new_head
     updated = review_sources.collect(service.backend.binding, '11', repository,
                                      destination=tmp_path / 'next', **options)
+    assert updated["test_hygiene"]["authority_effect"] == result["test_hygiene"]["authority_effect"] == "none"
+    assert "test_hygiene" not in frozen["source"] and "test_hygiene" not in packet
     assert updated['repository']['head'] == new_head != result['repository']['head']
     assert review_sources.read(tmp_path / 'next')['material']['packet']['limits']['max_source_bytes'] == 5_000_000
     assert {name: (destination / name).read_bytes() for name in original} == original

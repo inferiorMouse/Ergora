@@ -12,12 +12,11 @@ import bisect
 import hashlib
 import json
 import re
-import warnings
-from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from ergora.development.review import hygiene
 from ergora.storage.git import classify_change_path
 
 SCHEMA_VERSION = 1
@@ -25,23 +24,14 @@ AUTHORITY_EFFECT = "none"
 LANGUAGE_SCOPE = "python-only"
 
 DEFAULT_MAX_HOTSPOTS = 10
-DEFAULT_MAX_OUTPUT_BYTES = 2_048
+DEFAULT_MAX_OUTPUT_BYTES = hygiene.MAX_OUTPUT_BYTES
 MIN_OUTPUT_BYTES = 256
 MAX_PYTHON_FILES = 200
-MAX_FILE_BYTES = 524_288
-MAX_FILE_LINES = 20_000
-MAX_MYERS_EDIT_DISTANCE = 600
-MAX_AST_NODES = 50_000
-MAX_AST_DEPTH = 256
 MIN_DELTA_LOC = 3
 MAX_QUALNAME_CHARS = 80
-MAX_PATH_CHARS = 240
 MAX_SKIPPED_LIST = 25
 _MIN_HOTSPOT_JSON_BYTES = 96
 
-_UNSAFE_PATH_CHARS_RE = re.compile(
-    r"[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060\u2066-\u2069\ud800-\udfff\ufeff]+"
-)
 _QUALNAME_ALLOWED_RE = re.compile(r"[^A-Za-z0-9_.<>]+")
 
 _NESTING_NODE_TYPES = (
@@ -50,13 +40,6 @@ _NESTING_NODE_TYPES = (
 )
 _SINGLE_BRANCH_TYPES = (ast.If, ast.IfExp, ast.For, ast.AsyncFor, ast.While, ast.ExceptHandler)
 _SCOPE_BOUNDARY_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-
-_PARSE_ERROR_REASONS: tuple[tuple[type[BaseException], str], ...] = (
-    (SyntaxError, "syntax-error"),
-    (RecursionError, "ast-depth-limit"),
-    (ValueError, "invalid-source"),
-    (MemoryError, "memory-limit"),
-)
 
 
 @dataclass(frozen=True)
@@ -87,148 +70,12 @@ def _require_positive_int(value: Any, label: str, *, minimum: int = 1) -> int:
     return value
 
 
-def _sanitize_path(raw: str) -> str:
-    cleaned = _UNSAFE_PATH_CHARS_RE.sub("?", raw).strip()
-    if len(cleaned) <= MAX_PATH_CHARS:
-        return cleaned
-    return "..." + cleaned[-(MAX_PATH_CHARS - 3) :]
-
-
 def _sanitize_qualname(parts: tuple[str, ...]) -> str:
     joined = ".".join(parts)
     cleaned = _QUALNAME_ALLOWED_RE.sub("_", joined).strip(".")
     if not cleaned:
         cleaned = "<anonymous>"
     return cleaned[:MAX_QUALNAME_CHARS]
-
-
-def _is_code_line(line: str) -> bool:
-    stripped = line.lstrip()
-    return bool(stripped) and not stripped.startswith("#")
-
-
-def _split_physical_lines(text: str) -> list[str]:
-    """Split physical lines matching Python AST line numbering (never splitting on \\x0c/\\u2028)."""
-    if not text:
-        return []
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    lines = normalized.split("\n")
-    if lines and lines[-1] == "":
-        lines.pop()
-    return lines
-
-
-def _bounded_physical_lines(text: str) -> list[str] | None:
-    if len(text.encode("utf-8", errors="surrogatepass")) > MAX_FILE_BYTES:
-        return None
-    if text.count("\n") + text.count("\r") > MAX_FILE_LINES * 2:
-        return None
-    lines = _split_physical_lines(text)
-    return lines if len(lines) <= MAX_FILE_LINES else None
-
-
-def _trim_common_edges(before: list[str], after: list[str]) -> tuple[int, int]:
-    limit = min(len(before), len(after))
-    prefix = 0
-    while prefix < limit and before[prefix] == after[prefix]:
-        prefix += 1
-    suffix = 0
-    max_suffix = limit - prefix
-    while suffix < max_suffix and before[len(before) - 1 - suffix] == after[len(after) - 1 - suffix]:
-        suffix += 1
-    return prefix, suffix
-
-
-def _backtrack_myers_inserts(trace: list[dict[int, int]], n: int, m: int, deletions: set[int]) -> set[int]:
-    inserted: set[int] = set()
-    x, y = n, m
-    for d in range(len(trace) - 1, 0, -1):
-        prev_v = trace[d]
-        k = x - y
-        moved_down = k == -d or (k != d and prev_v.get(k - 1, -1) < prev_v.get(k + 1, -1))
-        prev_k = k + 1 if moved_down else k - 1
-        prev_x = prev_v[prev_k]
-        prev_y = prev_x - prev_k
-        if moved_down:
-            inserted.add(prev_y)
-        else:
-            deletions.add(prev_y)
-        x, y = prev_x, prev_y
-    return inserted
-
-
-def _myers_inserted_indices(before: list[str], after: list[str], deletions: set[int]) -> set[int] | None:
-    """Return 0-based indices inserted/replaced in ``after``, or ``None`` if edit distance exceeds cap."""
-    n, m = len(before), len(after)
-    if n == 0:
-        return set(range(m))
-    if m == 0:
-        deletions.add(0)
-        return set()
-    if abs(n - m) > MAX_MYERS_EDIT_DISTANCE:
-        return None
-    v: dict[int, int] = {1: 0}
-    trace: list[dict[int, int]] = []
-    max_d = min(MAX_MYERS_EDIT_DISTANCE, n + m)
-    for d in range(max_d + 1):
-        trace.append(dict(v))
-        for k in range(-d, d + 1, 2):
-            moved_down = k == -d or (k != d and v.get(k - 1, -1) < v.get(k + 1, -1))
-            x = v[k + 1] if moved_down else v[k - 1] + 1
-            y = x - k
-            while x < n and y < m and before[x] == after[y]:
-                x += 1
-                y += 1
-            v[k] = x
-            if x >= n and y >= m:
-                return _backtrack_myers_inserts(trace, n, m, deletions)
-    return None
-
-
-def _diff_modified_lines(before_lines: list[str], after_lines: list[str], removed: set[int]) -> tuple[set[int] | None, str | None]:
-    if before_lines == after_lines:
-        return set(), None
-    prefix, suffix = _trim_common_edges(before_lines, after_lines)
-    mid_before = before_lines[prefix : len(before_lines) - suffix]
-    mid_after = after_lines[prefix : len(after_lines) - suffix]
-    deletions: set[int] = set()
-    local_indices = _myers_inserted_indices(mid_before, mid_after, deletions)
-    removed.update(prefix + offset for offset in deletions)
-    if local_indices is None:
-        return None, "diff-edit-limit"
-    changed = {prefix + idx + 1 for idx in local_indices if _is_code_line(after_lines[prefix + idx])}
-    return changed, None
-
-
-def _changed_after_lines(before_text: str | None, after_text: str, removed: set[int]) -> tuple[set[int] | None, str | None]:
-    """Return 1-based non-blank/non-comment line numbers added or modified in ``after_text``."""
-    after_lines = _bounded_physical_lines(after_text)
-    if after_lines is None:
-        return None, "file-too-large"
-    if not after_lines:
-        return set(), None
-    if before_text is None:
-        return {idx for idx, line in enumerate(after_lines, start=1) if _is_code_line(line)}, None
-    before_lines = _bounded_physical_lines(before_text)
-    if before_lines is None:
-        return None, "file-too-large"
-    return _diff_modified_lines(before_lines, after_lines, removed)
-
-
-def _parse_python_module(source_text: str) -> tuple[ast.Module | None, str | None]:
-    if "\x00" in source_text:
-        return None, "nul-byte"
-    cleaned = source_text.removeprefix("\ufeff")
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", SyntaxWarning)
-            warnings.simplefilter("ignore", DeprecationWarning)
-            return ast.parse(cleaned), None
-    except (SyntaxError, RecursionError, ValueError, MemoryError) as error:
-        reason = next(
-            (label for exc_type, label in _PARSE_ERROR_REASONS if isinstance(error, exc_type)), "invalid-source"
-        )
-        return None, reason
 
 
 def _node_span(node: ast.AST) -> tuple[int, int]:
@@ -238,18 +85,12 @@ def _node_span(node: ast.AST) -> tuple[int, int]:
     return start, end
 
 
-def _collect_functions_iterative(tree: ast.Module) -> tuple[list[_FunctionAnchor] | None, str | None]:
+def _collect_functions_iterative(tree: ast.Module) -> list[_FunctionAnchor]:
     """Collect all function definitions and direct child scope spans within node and depth caps."""
     collected: list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, str, list[tuple[int, int]]]] = []
-    stack: list[tuple[ast.AST, tuple[str, ...], int, int | None]] = [(tree, (), 0, None)]
-    visited = 0
+    stack: list[tuple[ast.AST, tuple[str, ...], int | None]] = [(tree, (), None)]
     while stack:
-        node, scope, depth, enclosing_func_idx = stack.pop()
-        visited += 1
-        if visited > MAX_AST_NODES:
-            return None, "ast-node-limit"
-        if depth > MAX_AST_DEPTH:
-            return None, "ast-depth-limit"
+        node, scope, enclosing_func_idx = stack.pop()
         next_scope = scope
         next_enclosing = enclosing_func_idx
         if isinstance(node, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
@@ -263,11 +104,11 @@ def _collect_functions_iterative(tree: ast.Module) -> tuple[list[_FunctionAnchor
                 collected.append((node, _sanitize_qualname(next_scope), []))
         children = list(ast.iter_child_nodes(node))
         for child in reversed(children):
-            stack.append((child, next_scope, depth + 1, next_enclosing))
+            stack.append((child, next_scope, next_enclosing))
     anchors = [
         _FunctionAnchor(node=fn, qualname=qualname, excluded_spans=tuple(spans)) for fn, qualname, spans in collected
     ]
-    return anchors, None
+    return anchors
 
 
 def _lineno_in_changed(node: ast.AST | None, changed_lines: set[int]) -> bool:
@@ -379,65 +220,15 @@ def _relabel_hotspots(entries: list[dict[str, Any]], safe_path: str) -> list[dic
     return [{"path": safe_path, **entry} for entry in entries]
 
 
-def _private_site(node: ast.Call) -> bool:
-    name = getattr(node.func, "attr", getattr(node.func, "id", ""))
-    return name.startswith("_") or (name in {"patch", "setattr", "object"} and any(
-        isinstance(arg, ast.Constant) and isinstance(arg.value, str)
-        and arg.value.split(".")[-1].startswith("_") for arg in node.args[:2]))
-
-
-def _test_hygiene(tree: ast.Module, anchors: list[_FunctionAnchor], changed: set[int], lines: list[int]) -> Counter[str]:
-    """Triage only. Count changed test scopes even below the branch hotspot threshold."""
-    counts: Counter[str] = Counter(mega_test_defs=0, nested_helper_loc=0, private_patch_or_call_sites=0,
-                                   param_rows=0, new_defs=0, missing_visible_assert=0)
-    counts["private_patch_or_call_sites"] = sum(_private_site(n) for n in ast.walk(tree)
-                                                if isinstance(n, ast.Call) and n.lineno in changed)
-    for anchor in anchors:
-        fn = anchor.node
-        start, end = _node_span(fn)
-        first = min((d.lineno for d in fn.decorator_list), default=start)
-        if not fn.name.startswith("test_") or not _count_lines_in_range(lines, first, end):
-            continue
-        counts["mega_test_defs"] += int(end - start + 1 >= 100)
-        counts["new_defs"] += int(start in changed)
-        for dec in fn.decorator_list:
-            if (isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute) and dec.func.attr == "parametrize"
-                    and len(dec.args) >= 2 and isinstance(dec.args[1], ast.List | ast.Tuple)):
-                counts["param_rows"] += len(dec.args[1].elts)
-        visible = False
-        stack: list[ast.AST] = list(fn.body)
-        while stack:
-            node = stack.pop()
-            if isinstance(node, _SCOPE_BOUNDARY_TYPES):
-                low, high = _node_span(node)
-                counts["nested_helper_loc"] += high - low + 1
-                continue
-            stack.extend(ast.iter_child_nodes(node))
-            visible |= isinstance(node, ast.Assert)
-            if isinstance(node, ast.Call):
-                name = getattr(node.func, "attr", getattr(node.func, "id", ""))
-                visible |= name.startswith("assert") or name in {"raises", "fail"}
-        counts["missing_visible_assert"] += int(not visible)
-    return counts
-
-
-_Score = tuple[list[dict[str, Any]], str | None, Counter[str]]
+_Score = tuple[list[dict[str, Any]], str | None, hygiene.Signals]
 
 
 def _score_python_content(before_text: str | None, after_text: str, is_test: bool) -> _Score:
-    removed: set[int] = set()
-    changed_lines, diff_error = _changed_after_lines(before_text, after_text, removed)
-    if diff_error is not None or changed_lines is None:
-        return [], diff_error or "file-too-large", Counter()
-    if not changed_lines and not (is_test and removed):
-        return [], None, Counter()
-    tree, parse_error = _parse_python_module(after_text)
-    if parse_error is not None or tree is None:
-        return [], parse_error or "invalid-source", Counter()
-    anchors, walk_error = _collect_functions_iterative(tree)
-    if walk_error is not None or anchors is None:
-        return [], walk_error or "ast-walk-error", Counter()
-
+    analysis, error = hygiene.analyze_file(before_text, after_text, is_test=is_test)
+    if analysis is None:
+        return [], error, hygiene.Signals()
+    tree, changed_lines, signals = analysis
+    anchors = _collect_functions_iterative(tree)
     sorted_changed = sorted(changed_lines)
     entries: list[dict[str, Any]] = []
     for anchor in anchors:
@@ -466,7 +257,7 @@ def _score_python_content(before_text: str | None, after_text: str, is_test: boo
             }
         )
     entries.sort(key=_content_hotspot_sort_key)
-    return entries, None, _test_hygiene(tree, anchors, changed_lines, sorted(changed_lines | removed)) if is_test else Counter()
+    return entries, None, signals
 
 
 def _content_cache_key(oid: str | None, text: str | None) -> tuple[str, Any] | None:
@@ -580,26 +371,22 @@ def _binary_trim_list(report: dict[str, Any], field: str, max_output_bytes: int)
 def _enforce_byte_budget(report: dict[str, Any], max_output_bytes: int) -> dict[str, Any]:
     if _encoded_size(report) <= max_output_bytes:
         return report
-    if "test_hygiene" in report and _encoded_size({**report, "hotspots": [], "skipped_python_files": []}) > max_output_bytes:
-        del report["test_hygiene"]
-        report["truncated"] = True
-    orig_skipped = len(report["skipped_python_files"])
-    orig_hotspots = len(report["hotspots"])
-    was_truncated = bool(report["truncated"])
+    # Reserve the original flag width so changing false to true alone cannot claim a truncation.
+    limit = max_output_bytes - int(not report["truncated"])
     report["truncated"] = True
-    _binary_trim_list(report, "skipped_python_files", max_output_bytes)
-    _binary_trim_list(report, "hotspots", max_output_bytes)
-    dropped = len(report["skipped_python_files"]) < orig_skipped or len(report["hotspots"]) < orig_hotspots
-    if not dropped and not was_truncated:
-        # Budget was crossed by 1 byte only when truncated was False ("false" -> "true"); trim 1 item cleanly.
-        if report["skipped_python_files"]:
-            report["skipped_python_files"].pop()
-        elif report["hotspots"]:
-            report["hotspots"].pop()
-        else:
-            raise ValueError(f"max_output_bytes={max_output_bytes} is too small for the hotspot report envelope")
-    if _encoded_size(report) > max_output_bytes:
-        raise ValueError(f"max_output_bytes={max_output_bytes} is too small for the hotspot report envelope")
+    if hints := report.get("test_hygiene"):
+        empty = {**report, "hotspots": [], "skipped_python_files": [], "test_hygiene": {}}
+        room = limit - _encoded_size(empty) + 2
+        report["test_hygiene"] = hygiene.compact(hints, room)
+        if _encoded_size(report["test_hygiene"]) > room:
+            # Tiny reports retain analysis status and explicitly mark omitted details.
+            small = {key: report[key] for key in ("schema_version", "authority_effect", "truncated",
+                     "analyzed_python_files", "skipped_python_count")}
+            small.update(hotspots=[], test_hygiene={})
+            small["test_hygiene"] = hygiene.compact(hints, max_output_bytes - _encoded_size(small) + 2)
+            return small
+    _binary_trim_list(report, "skipped_python_files", limit)
+    _binary_trim_list(report, "hotspots", limit)
     return report
 
 
@@ -619,12 +406,22 @@ def _extract_python_candidates(changes: list[Any]) -> tuple[list[Mapping[str, An
             skipped_non_python += 1
             continue
         if path in seen_paths:
-            duplicate_skips.append({"path": _sanitize_path(path), "reason": "duplicate-path"})
+            duplicate_skips.append({"path": hygiene.sanitize_path(path), "reason": "duplicate-path"})
             continue
         seen_paths.add(path)
         candidates.append(item)
     candidates.sort(key=lambda entry: str(entry["path"]))
     return candidates, duplicate_skips, skipped_non_python
+
+
+def _score_change(change: Mapping[str, Any], blobs: Mapping[str, Any], cache: dict[tuple, _Score], is_test: bool) -> _Score:
+    source, error = _extract_change_sources(change, blobs)
+    if source is None:
+        return [], error or "missing-blob-text", hygiene.Signals()
+    key = (is_test, *source.cache_key)
+    if key not in cache:
+        cache[key] = _score_python_content(source.before_text, source.after_text, is_test)
+    return cache[key]
 
 
 def analyze_review_packet(
@@ -647,21 +444,18 @@ def analyze_review_packet(
     all_hotspots: list[dict[str, Any]] = []
     analyzed_count = 0
     analysis_cache: dict[tuple, _Score] = {}
-    hygiene: Counter[str] = Counter()
+    summary = hygiene.Summary()
+    for item in candidates[MAX_PYTHON_FILES:]:
+        if classify_change_path(item["path"]) == "test":
+            summary.skip("python-path-limit")
 
     for change in selected:
         rel_path = str(change["path"])
-        safe_path = _sanitize_path(rel_path)
-        source, source_err = _extract_change_sources(change, blobs)
-        if source_err is not None or source is None:
-            skipped_python.append({"path": safe_path, "reason": source_err or "missing-blob-text"})
-            continue
+        safe_path = hygiene.sanitize_path(rel_path)
         is_test = classify_change_path(rel_path) == "test"
-        key = (is_test, *source.cache_key)
-        if key not in analysis_cache:
-            analysis_cache[key] = _score_python_content(source.before_text, source.after_text, is_test)
-        entries, file_err, signals = analysis_cache[key]
-        hygiene.update(signals)
+        entries, file_err, signals = _score_change(change, blobs, analysis_cache, is_test)
+        if is_test:
+            summary.record(safe_path, signals, file_err)
         if file_err is not None:
             skipped_python.append({"path": safe_path, "reason": file_err})
             continue
@@ -688,7 +482,6 @@ def analyze_review_packet(
         "truncated": truncated,
         "hotspots": all_hotspots[:effective_hotspot_limit],
     }
-    if hygiene:
-        ratio = {"param_rows": hygiene.pop("param_rows"), "new_defs": hygiene.pop("new_defs")}
-        report["test_hygiene"] = {**hygiene, "param_rows_vs_new_defs": ratio}
+    if summary.analyzed or summary.omitted:
+        report["test_hygiene"] = summary.report()
     return _enforce_byte_budget(report, capped_bytes)

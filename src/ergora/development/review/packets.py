@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 from ergora._paths import DATA_ROOT
 from ergora.configuration import validation as contracts
 from ergora.definitions.bundles import parse_json, relative_path
+from ergora.development.review import hygiene
 from ergora.storage.assets import is_link, publish_directory, read_regular_bytes
 from ergora.storage.git import GitMaterials, GitMaterialSizeError, text_blob
 
@@ -129,7 +130,7 @@ def _summary(packet: dict, sha256: str) -> dict:
     return {"packet_sha256": sha256, "repository": packet["repository"], "changes": len(packet["changes"]),
             "source_files": {label: len(packet["source"][label]["files"]) for label in ("base", "diff_base", "head")},
             "context_paths": packet["context_paths"], "evidence_documents": len(packet["evidence"]),
-            "coverage": packet["coverage"]}
+            "coverage": packet["coverage"], "test_hygiene": hygiene.analyze_packet(packet)}
 
 
 def _material_error(error: ValueError | OSError) -> str:

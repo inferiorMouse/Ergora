@@ -116,6 +116,7 @@ def test_head_references_include_untouched_and_test_callers(history):
 def test_clone_scope_operators_and_passthrough_arguments(history):
     result = build_compaction_index(*history, limits={"max_files": 1})
     cluster, = result["clone_clusters"]
+    assert cluster["scope"] == "prod"
     assert {(item["path"], item["qualname"]) for item in cluster["occurrences"]} == {
         ("pkg/core.py", "accumulate"), ("pkg/use.py", "process"), ("pkg/unchanged.py", "original"),
     }
@@ -230,3 +231,17 @@ def test_aggregate_limit_counts_duplicate_blob_per_python_path():
     with pytest.raises(ValueError, match=r"128.py: .*128 MiB total"):
         list(compaction_index._sources(reader, files, {}))
     assert len(reader.batches) == 16
+
+
+def test_clone_scopes_include_unchanged_test_peers_once(tmp_path):
+    repo = tmp_path / "repo"
+    alternate = _FUNCTION.replace("total +=", "total -=")
+    base = init_git_repo(repo, {"tests/old.py": _FUNCTION, "pkg/test_existing.py": alternate})
+    head = commit_files(repo, "add peers", {"tests/new.py": _FUNCTION, "pkg/new.py": alternate})
+    result = build_compaction_index(repo, base, head)
+    clusters = result["clone_clusters"]
+    assert len({item["sha256"] for item in clusters}) == len(clusters) == 2
+    assert {item["scope"]: {occ["path"] for occ in item["occurrences"]} for item in clusters} == {
+        "test_only": {"tests/old.py", "tests/new.py"}, "mixed": {"pkg/test_existing.py", "pkg/new.py"},
+    }
+    assert [item["path"] for item in result["dead_candidates"]] == ["pkg/new.py"]

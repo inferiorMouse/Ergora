@@ -191,18 +191,13 @@ def _tree_entries(repo: Path, root_tree_oid: str, controls: Controls) -> list[tu
     return sorted(entries, key=lambda row: row[2])
 
 
-def _read_commit_blobs(
-    repo: Path, entries: list[tuple[str, str, str]], *, deadline: float | None, stop_requested: Callable[[], bool] | None,
-) -> tuple[bool, dict[str, bytes], str]:
-    unique_oids = list(dict.fromkeys(oid for _, oid, _ in entries))
-    if not unique_oids:
-        return True, {}, ""
+def _blob_sizes(repo: Path, unique_oids: list[str], controls: Controls) -> tuple[bool, dict[str, int], str]:
     requests = ("\n".join(unique_oids) + "\n").encode("ascii")
     ok, sizes_raw, err = ws_identity._run_git_bytes(
         repo, ["cat-file", "--batch-check"],
         input_bytes=requests,
         max_bytes=len(unique_oids) * 128 + 4096,
-        controls=(deadline, stop_requested),
+        controls=controls,
     )
     if not ok:
         return False, {}, err
@@ -210,14 +205,24 @@ def _read_commit_blobs(
     if len(size_lines) != len(unique_oids):
         return False, {}, "Incomplete git cat-file --batch-check response"
     size_by_oid: dict[str, int] = {}
-    unique_total = 0
     for expected_oid, line in zip(unique_oids, size_lines, strict=True):
         fields = line.decode("ascii", errors="replace").split(" ")
         if len(fields) != 3 or fields[0] != expected_oid or fields[1] != "blob" or not fields[2].isdigit():
             return False, {}, f"Unexpected git object for {expected_oid}"
-        sz = int(fields[2])
-        size_by_oid[expected_oid] = sz
-        unique_total += sz
+        size_by_oid[expected_oid] = int(fields[2])
+    return True, size_by_oid, ""
+
+
+def _read_commit_blobs(
+    repo: Path, entries: list[tuple[str, str, str]], *, deadline: float | None, stop_requested: Callable[[], bool] | None,
+) -> tuple[bool, dict[str, bytes], str]:
+    unique_oids = list(dict.fromkeys(oid for _, oid, _ in entries))
+    if not unique_oids:
+        return True, {}, ""
+    ok, size_by_oid, err = _blob_sizes(repo, unique_oids, (deadline, stop_requested))
+    if not ok:
+        return False, {}, err
+    unique_total = sum(size_by_oid.values())
     # Enforce the materialized byte cap against EXPANDED per-path disk usage, not deduplicated unique blobs.
     expanded_total = sum(size_by_oid[oid] for _, oid, _ in entries)
     if unique_total > ws_identity._MAX_MATERIALIZED_BYTES or expanded_total > ws_identity._MAX_MATERIALIZED_BYTES:

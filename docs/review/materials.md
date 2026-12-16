@@ -59,7 +59,13 @@ The example shows the default limits. Use `--comparison base` for a direct compa
 
 `--emit-slices` adds `slices/*.json` and exact `.patch` files. Check `patch_sha256` and `evidence_attachable` before supplying a NUL-free UTF-8 patch with `--evidence-file` and `--repo-view HEAD_OID`. The flag checks a 4 MiB per-file budget. The selected workflow can impose tighter limits. A slice provides partial review evidence only.
 
-Pass a packet directory or its `packet.json` file to `ergora run review hotspots`. It also reports bounded `test_hygiene` hints for changed Python tests. Review long tests, nested helpers, private calls or patches, literal parameter rows versus changed definition lines, and tests without a visible assertion. These hints never determine acceptance.
+Pass a packet directory or its `packet.json` to `ergora run review hotspots`. The `test_hygiene` advisory flags changed tests spanning at least 100 lines including new single-use helpers, nested helpers, literal private patches, imported private calls, broad or catch-all `pytest.raises` checks and missing visible assertions. Compare changed literal parameter rows (`param_rows`) with newly defined tests (`new_defs`). Each category can point to up to three locations.
+
+`prepare`, `verify` and `collect` return the advisory in their summaries. Autopilot projects it to non-blind reviewers when attachment policy permits and records committed round changes under `change_metrics.round.test_hygiene`. The field carries `"authority_effect": "none"`. Packet bytes, source-bound review tasks, budget decisions and acceptance criteria stay unchanged.
+
+Automatic analysis selects up to 20 changed Python test paths in path order, charging both endpoints against 2 MiB. Each file is limited to 512 KiB and 80,000 AST nodes for tests or 50,000 for production. Check `status`, `omitted_paths`, `limitations` and `truncated` before interpreting a count. Unavailable analysis cannot establish zero findings. The compact advisory fits in 2,048 bytes and can omit details at smaller limits.
+
+`ergora run review compaction-index` scans the full Python head and reports clone clusters anchored to changed files in affected packages. Each `clone_clusters` entry has one `scope`. Use `prod` for non-test occurrences, `test_only` for tests and `mixed` for both. Unchanged peers contribute to the scope. Tests stay out of `dead_candidates`.
 
 ## Verify and read offline
 

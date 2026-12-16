@@ -67,7 +67,8 @@ def test_thresholds_and_deduplicated_git_reads(repo, lines, expected):
 
     result = slice_metrics.change_metrics(read, start=base, baseline=base, head=head)
     row = result["round"]
-    assert row == result["cumulative"] and len(calls) == 1
+    assert row["test_hygiene"]["analyzed_paths"] == 0
+    assert {k: v for k, v in row.items() if k != "test_hygiene"} == result["cumulative"] and len(calls) == 1
     assert row["prod_changed"] == lines and row["budget_status"] == expected
     assert row["patch_bytes"] == len(git(repo, "diff", "--binary", "--full-index", base, head))
     assert ("compaction_advisory" in result) == (lines > 1500)
@@ -131,6 +132,7 @@ def test_absent_commit_rejected_at_admission(tmp_path, repo):
 def test_unavailable_inventory_cannot_pass_binding_limits():
     policy = slice_metrics.development_policy({"hard_constraints": {"slice": {"round": {"files": 1}}}})
     result = slice_metrics.change_metrics(lambda args: (False, b"", "failed"), start="a", baseline="a", head="b", policy=policy)
+    assert result["round"]["test_hygiene"]["status"] == "unavailable"
     assert result["round"]["files"] is None
     assert result["round"]["exceeded_limits"] == ["files"]
     assert result["compaction_advisory"]["severity"] == "exceeded"
