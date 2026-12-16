@@ -89,6 +89,7 @@ class StartOptions:
     repo_view: str | None = None
     allowed_tools: tuple[str, ...] = ()
     owner_receipts: bool = False
+    project_skills: bool | None = None
     leaf_skills: dict[str, str | list[str]] | None = None
     workspace_dir: Path | None = None
     acceptance_command: dict[str, Any] | None = None
@@ -228,6 +229,7 @@ class LeafOutcome:
     launched: bool = True
     elapsed_seconds: float | None = None
     failure_kind: str | None = None
+    isolation_warning: dict[str, Any] | None = None
     failure_diagnostic: dict[str, Any] | None = None
     trial: dict[str, Any] | None = None
     external_wait_handoff: dict[str, str] | None = None

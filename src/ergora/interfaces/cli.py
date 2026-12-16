@@ -745,12 +745,15 @@ def _register_skill_parser(commands) -> None:
     skill = commands.add_parser("skill", help="Import, evaluate, adopt and roll back Agent Skills")
     skill.set_defaults(command="skill")
     operations = skill.add_subparsers(dest="operation", required=True)
-    for name in ("import", "list", "export", "adopt", "rollback"):
+    for name in ("import", "list", "export", "adopt", "rollback", "activate", "deactivate"):
         operation = operations.add_parser(name)
         operation.add_argument("project")
         if name == "import":
             operation.add_argument("directory", type=Path)
             operation.add_argument("--hypothesis", default="Imported candidate")
+        if name in ("activate", "deactivate"):
+            operation.add_argument("name")
+            operation.add_argument("--reason", default=f"Operator {name}d project skill")
         if name in ("export", "rollback"):
             if name == "rollback":
                 operation.add_argument("name")
@@ -1541,10 +1544,20 @@ def _handle_memory(args) -> int:
     return _emit(operations[args.operation]())
 
 
+def _import_skill(state, args):
+    version = skill_assets.import_bundle(state, args.project, args.directory, args.hypothesis)
+    heads = skill_assets.versions(state, args.project, heads_only=True)["active"]
+    return {**version, "active_head": any(h["active"] and h["digest"] == version["digest"] for h in heads),
+            "applies_to": version.get("applies_to") or "general-non-review-workflows",
+            "hint": f"ergora project skill deactivate {args.project} {version['name']} or use --no-project-skills for one run"}
+
+
 def _handle_skill(args) -> int:
     state = State(args.home)
     operations = {
-        "import": lambda: skill_assets.import_bundle(state, args.project, args.directory, args.hypothesis),
+        "import": lambda: _import_skill(state, args),
+        "activate": lambda: skill_assets.activate(state, args.project, args.name, args.reason),
+        "deactivate": lambda: skill_assets.deactivate(state, args.project, args.name, args.reason),
         "list": lambda: {**skill_assets.versions(state, args.project), "available_shared_skills": workflow_definitions.bundled_skill_ids()},
         "export": lambda: skill_assets.export(state, args.project, args.digest, args.destination),
         "adopt": lambda: skills.adopt(state, args.project, args.baseline_run, args.candidate_run, args.revision, args.reason),

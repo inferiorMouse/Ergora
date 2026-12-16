@@ -113,7 +113,7 @@ _TOP_LEVEL_KEYS = frozenset({
     "project",
     "workflow",
     "workflow_version",
-    "leaf_skills",
+    "leaf_skills", "project_skills",
     "goal",
     "mode",
     "budget",
@@ -126,7 +126,7 @@ _TOP_LEVEL_KEYS = frozenset({
     "workspace_dir",
 })
 TIMEOUT_FIELDS = frozenset({"leaf_timeout_seconds", "inactivity_timeout_seconds"})
-_WORKFLOW_BUDGET_FIELDS = TIMEOUT_FIELDS | {"wall_seconds", "max_rounds"}
+_WORKFLOW_BUDGET_FIELDS = TIMEOUT_FIELDS | {"wall_seconds", "max_rounds", "max_concurrency"}
 _BUDGET_KEYS = frozenset({
     "defaulted_fields",
     "wall_seconds",
@@ -149,7 +149,7 @@ _ROUTING_KEYS = frozenset({
     "review_backend",
     "review_model",
     "review_effort",
-    "swap_review_models",
+    "swap_review_models", "allowed_backends",
     "allow_provider_switch",
     "backend_reason",
 })
@@ -325,7 +325,7 @@ def timeout_ceiling(budget: dict) -> int:
 
 
 def _normalize_budget(raw: Any, *, budget_kind: str | None) -> dict[str, Any]:
-    defaults = _workflow_defaults(budget_kind)
+    defaults = {**_workflow_defaults(budget_kind), "max_concurrency": DEFAULT_MAX_CONCURRENCY}
     if raw is None:
         raw = {}
     if not isinstance(raw, dict):
@@ -644,6 +644,11 @@ def _normalize_routing(raw: Any, maximum: int) -> dict[str, Any]:
         **({"backend_configs": backend_configs} if backend_configs else {}),
         **({"node_overrides": node_overrides} if node_overrides else {}),
     }
+    if "allowed_backends" in raw:
+        allowed = raw["allowed_backends"]
+        if not isinstance(allowed, list) or not all(isinstance(name, str) and name.strip() for name in allowed):
+            raise ValueError("routing.allowed_backends must be a list of backend names")
+        normalized["allowed_backends"] = list(dict.fromkeys(allowed))
     if "swap_review_models" in raw:
         normalized["swap_review_models"] = _require_bool(raw["swap_review_models"], "routing.swap_review_models")
     # Leaf routing overrides can change the backend/model/effort pair checked at admission.
@@ -1005,6 +1010,7 @@ def normalize_config(raw: dict[str, Any], *, require_goal: bool = False) -> dict
         "mode": mode,
         "default_gate": default_gate,
         "auto_accept": effective_auto_accept,
+        "project_skills": _require_bool(raw.get("project_skills", True), "project_skills"),
         "budget": budget,
         "routing": _normalize_routing(raw.get("routing"), timeout_ceiling(budget)),
         "checkpoints": checkpoints,
@@ -1192,6 +1198,7 @@ def export_profile_yaml(profile: dict[str, Any]) -> str:
     clean: dict[str, Any] = {
         "project": normalized["project"],
         "workflow": normalized["workflow"],
+        "project_skills": normalized["project_skills"],
     }
     if normalized["workflow_version"]:
         clean["workflow_version"] = normalized["workflow_version"]

@@ -945,8 +945,8 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict) -> VerifiedLeafReceip
             trial = validate_trial_review_document(document, expected_candidate=candidate, expected_comparator=comparator)
         except InvalidTrialFeedbackError as error:
             raise ReceiptVerificationError(path, str(error)) from error
-    spilled_upstream = (supplied.get("leaf_envelope") or {}).get("spilled_upstream")
-    workspace_artifacts = (supplied.get("leaf_envelope") or {}).get("workspace_artifacts")
+    envelope = supplied.get("leaf_envelope") or {}
+    spilled_upstream, workspace_artifacts = envelope.get("spilled_upstream"), envelope.get("workspace_artifacts")
     if "grant_sha256" in node or requires_mcp_receipt(run, leaf) or spilled_upstream or workspace_artifacts:
         _verify_spilled_upstream_sources(state, path, spilled_upstream)
         try:
@@ -978,6 +978,8 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict) -> VerifiedLeafReceip
         except (OSError, ValueError) as error:
             raise ReceiptVerificationError(path, str(error)) from error
         scope = {key: verified[key] for key in ("grant_sha256", "scope_sha256")}
+        if reads := verified["coverage"].get("optional_references_read"):
+            scope["optional_references_read"] = reads
     binding = observed["run"].get("binding") or {}
     _verify_leaf_provenance(run_dir, run, path, binding, dispatch_round)
     receipt = {
@@ -985,8 +987,7 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict) -> VerifiedLeafReceip
         "agent_run_id": run_id, "input_digest": supplied["digest"], "prompt_sha256": observed["prompt"]["sha256"],
         "result_sha256": observed["result"]["sha256"], "result_bytes": size, "result_relpath": f"runs/{run_id}/result.json",
         "backend": binding.get("tool"), "model": binding.get("model"), "verdict": verdict, "summary": summary or "(completed)",
-        "verified": True, **scope,
-    }
+        "verified": True, **scope}
     response = response_text(document)
     receipt.update(findings.contract_fields(run, path, response, verdict))
     if (response and verdict and findings.engineering(run.get("workflow")) and not receipt.get("review_contract_gap")

@@ -2068,3 +2068,41 @@ def test_compaction_rejection_requires_complete_workspace_delivery(tmp_path, mon
         assert engine.is_retry_target_eligible(state, run, "root/review")
     else:
         assert node["status"] == "completed" and node["verdict"] == "request-changes", run.get("stop_reason")
+
+
+@pytest.mark.parametrize("fields", [
+    "activation: invalid", "activation: eager", "activation: eager\napplies_to: {}", "applies_to: []",
+    "applies_to: {unknown: [role]}", "applies_to: {roles: []}", "applies_to: {leaves: [1]}",
+    "applies_to: {workflows: ['   ']}", "applies_to: {roles: reviewer}",
+])
+def test_project_skill_rejects_invalid_activation(skill_project, fields):
+    state, _, source, _, _ = skill_project
+    (source / "SKILL.md").write_text(f"---\nname: test-skill\ndescription: Test\n{fields}\n---\nRule")
+    with pytest.raises(ValueError, match="activation|applies_to"):
+        skill_assets.import_bundle(state, "demo", source)
+    assert len(skill_assets.versions(state, "demo")["versions"]) == 1
+
+
+def test_project_skill_activation_events_and_cli(skill_project, capsys):
+    from ergora.interfaces import cli
+
+    state, _, source, baseline, _ = skill_project
+    command = ["--home", str(state.root), "project", "skill"]
+    assert cli.main([*command, "import", "demo", str(source)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["active_head"] and result["activation"] == "index" and result["digest"] == baseline["digest"]
+    assert result["applies_to"] == "general-non-review-workflows"
+    assert "ergora project skill deactivate demo test-skill" in result["hint"] and "--no-project-skills" in result["hint"]
+    assert cli.main([*command, "deactivate", "demo", "test-skill", "--reason", "Pause"]) == 0
+    assert json.loads(capsys.readouterr().out)["revision"] == 2
+    head, = skill_assets.versions(state, "demo", heads_only=True)["active"]
+    assert not head["active"] and head["digest"] == baseline["digest"]
+    with pytest.raises(ValueError, match="Active skill changed"):
+        skill_assets.activate(state, "demo", "test-skill", expected_revision=1)
+    assert cli.main([*command, "activate", "demo", "test-skill"]) == 0
+    assert json.loads(capsys.readouterr().out)["action"] == "activate"
+    skill_assets.deactivate(state, "demo", "test-skill", expected_revision=3)
+    skill_assets.rollback(state, "demo", "test-skill", baseline["digest"], 4, "Restore")
+    versions = skill_assets.versions(state, "demo")
+    assert versions["active"][0]["active"] and versions["active"][0]["revision"] == 5
+    assert [e["action"] for e in versions["history"]] == ["rollback", "deactivate", "activate", "deactivate", "baseline"]

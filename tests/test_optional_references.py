@@ -400,3 +400,101 @@ def test_operator_evidence_and_non_reference_cannot_spoof_optional_reference():
     assert mcp_resources.is_optional_reference(emb_ref, {"sources": [def_source, mandatory_source]}) is False
     assert mcp_resources.is_required_attachment(emb_ref, {"sources": [def_source, mandatory_source]}) is True
     assert mcp_resources.is_required_attachment(emb_ref, {"sources": [def_source]}) is False
+
+
+def _report_run(state, **overrides):
+    config = {"project": "demo", "workflow": "evidence-report", "goal": "Analyze", "mode": "task-mcp",
+              "routing": {"node_overrides": {"root/author": {
+                  "backend": "codex", "model": "gpt-6.3-astra", "effort": "high"}}}}
+    return engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False, **overrides))
+
+
+def test_default_project_skill_catalog_is_frozen_optional_and_exposure_requires_a_read(tmp_path):
+    from ergora.autopilot import _admission, _incident_projection, _store
+
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {"README.md": "demo\n"}, message="init")
+    projects.create(state, "demo", repo)
+    source = _write_skill(tmp_path / "local-guide", "local-guide",
+                          extra_files={"references/hint.md": b"Hint", "assets/example.txt": b"Example"})
+    (source / "SKILL.md").write_text("---\nname: local-guide\ndescription: |\n  Alpha\n  Beta\n---\n" + "private body" * 20000)
+    doc = skills.import_bundle(state, "demo", source)
+    path, prefix = "root/author", f"definitions/shared-skills/local-guide/{doc['digest']}"
+    run = _report_run(state)
+    index = run["admission"]["project_skill_index"]
+    assert index == {path: [{"name": "local-guide", "digest": doc["digest"], "uri_prefix": prefix}]}
+    assert not run["admission"]["leaf_skills"] and path in run["admission"]["optional_skill_references"]
+    assert path not in run["admission"]["mandatory_skill_attachments"]
+    directory = _store.run_dir(state, run["run_id"])
+    manifest = directory / "manifest"
+    checked = workflows.inspect_manifest(manifest, material=True)
+    skills.deactivate(state, "demo", "local-guide")
+    assert not _report_run(state)["admission"].get("project_skill_index")
+    _admission.verify_leaf_skill_bindings(checked, run)
+    forged = deepcopy(run)
+    forged["admission"]["project_skill_index"][path][0]["uri_prefix"] += "-forged"
+    with pytest.raises(ValueError, match="project_skill_index"):
+        _admission.verify_leaf_skill_bindings(checked, forged)
+    attempt = "8" * 32
+    destination = directory / (attempt + ".input")
+    workflows.prepare_input_from_manifest(manifest, path, b"Inspect", destination, 65536,
+                                          inventory_root=directory, manifest_digest=checked["digest"])
+    prompt = (destination / "prompt.txt").read_text()
+    assert f"- local-guide: Alpha Beta [Task MCP: {prefix}/SKILL.md]" in prompt
+    assert "private body" not in prompt and prompt.count(prefix) == 1
+    scope_path = directory / (attempt + ".scope.json")
+    prepared = workflows.inspect_input(destination, material=True)
+    mcp_scope.freeze(prepared, attempt, scope_path, max_response_bytes=9216)
+    scope = json.loads(scope_path.read_bytes())
+    for rel in ("SKILL.md", "references/hint.md", "assets/example.txt"):
+        uri = f"{prefix}/{rel}"
+        details = scope["files"][uri]
+        assert details["sources"][0]["indexed_skill"] and details["sources"][0]["optional_reference"]
+        assert not mcp_resources.is_inlined_in_prompt(uri, details) and mcp_resources.is_optional_reference(uri, details)
+    artifact = prefix + "/SKILL.md"
+    data = scope["files"][artifact]
+    event = _read_event(attempt, artifact, data["sha256"], data["size"], 0, 50, "a" * 64)
+    reads = mcp_audit.verify_reads(scope, _audit_bytes(scope, [event]), delivered_output_digests=frozenset({"a" * 64}))
+    assert set(reads["optional_references_read"]) == {artifact}
+    projection = _incident_projection.project_non_completed_incident(State(state.root, read_only=True), directory, run)
+    expected = {path: {"local-guide": doc["digest"]}}
+    assert projection["skill_digests"] == {} and projection["indexed_skills_unread"] == expected
+    eof = _read_event(attempt, artifact, data["sha256"], data["size"], data["size"], 0, "b" * 64)
+    empty = mcp_audit.verify_reads(scope, _audit_bytes(scope, [eof]), delivered_output_digests=frozenset({"b" * 64}))
+    assert empty["optional_references_read"][artifact]["read_bytes"] == 0
+    _incident_projection._project_index_reads(projection, index, {attempt: {"node": path, **empty}})
+    assert projection["skill_digests"] == {} and projection["indexed_skills_unread"] == expected
+    _incident_projection._project_index_reads(projection, index, {attempt: {"node": "root/other", **reads}})
+    assert projection["skill_digests"] == {}
+    _incident_projection._project_index_reads(projection, index, {attempt: {"node": path, **reads}})
+    assert projection["skill_digests"] == expected and projection["indexed_skills_unread"] == {}
+
+
+@pytest.mark.parametrize("description", ["Short", "字" * 255])
+def test_project_skill_index_orders_scoped_heads_and_caps_by_count_and_utf8(tmp_path, description):
+    from ergora.autopilot import _store
+
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {"README.md": "demo\n"}, message="init")
+    projects.create(state, "demo", repo)
+    for name in [*(f"guide-{i:02}" for i in range(13)), "role", "specific"]:
+        source = tmp_path / name
+        source.mkdir()
+        scope = {"specific": "leaves: [author]", "role": "roles: [implementer]"}.get(name, "")
+        (source / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {description}\napplies_to: {{{scope}}}\n---\nBody")
+        skills.import_bundle(state, "demo", source)
+    baseline = _report_run(state, project_skills=False)
+    run = _report_run(state)
+    names = [item["name"] for item in run["admission"]["project_skill_index"]["root/author"]]
+    assert names[:2] == ["specific", "role"] and names[2:] == sorted(names[2:])
+    assert len(names) == 12 if description == "Short" else 2 < len(names) < 12
+    capped, = [d for d in run["admission"]["diagnostics"] if d["code"] == "project_skill_index_capped"]
+    assert len(capped["names"]) == 15 - len(names)
+
+    def size(record):
+        checked = workflows.inspect_manifest(_store.run_dir(state, record["run_id"]) / "manifest", material=True)
+        return checked["composition"]["usage"]["material_bytes"]
+
+    assert 0 < size(run) - size(baseline) <= 4096

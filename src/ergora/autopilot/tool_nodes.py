@@ -17,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ergora.agents import job_tool, workflow_tools
-from ergora.autopilot import _agent_receipts, _owner_receipts, _store, benchmark, external_ops
+from ergora.autopilot import _agent_receipts, _isolation_hints, _owner_receipts, _store, benchmark, external_ops
 from ergora.autopilot._types import DispatchTicket, LeafOutcome
 from ergora.runtime import budget_clock
 from ergora.runtime.jobs import JobHandle, JobObservation, get_job_runner
@@ -289,7 +289,7 @@ def _outcome(record, result, *, elapsed_seconds: float | None = None):
     doc = document(record, result)
     return LeafOutcome(
         "succeeded", doc["summary"], None, canonical_sha256(doc), doc["artifacts"]["response"][:8192],
-        elapsed_seconds=elapsed_seconds,
+        elapsed_seconds=elapsed_seconds, isolation_warning=_isolation_hints.worker_warning(record, result),
     )
 
 

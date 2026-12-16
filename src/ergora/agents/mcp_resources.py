@@ -16,12 +16,12 @@ from ergora.storage.artifacts import LocalReadOnlyArtifactStore, VerifiedBlockFi
 
 def is_inlined_in_prompt(uri: str, details: dict) -> bool:
     """Return True when a scope URI is already delivered verbatim in the sealed prompt."""
-    return any("definition" in source and uri in (source["uri"], source["uri"] + "/SKILL.md")
+    return any("definition" in source and source.get("indexed_skill") is not True and uri in (source["uri"], source["uri"] + "/SKILL.md")
                for source in details["sources"])
 
 
 def is_optional_reference(uri: str, details: dict) -> bool:
-    """Return True when every source of a non-inlined Skill reference declares it optional under <skill>/references/."""
+    """Require every source to declare an optional reference or belong to an indexed Skill."""
     sources = details.get("sources") or ()
     if not sources or is_inlined_in_prompt(uri, details):
         return False
@@ -29,6 +29,8 @@ def is_optional_reference(uri: str, details: dict) -> bool:
         base = source.get("uri") if "definition" in source and source.get("optional_reference") is True else None
         if not isinstance(base, str) or not base.startswith("definitions/"):
             return False
+        if source.get("indexed_skill") is True and (uri == base or uri.startswith(base + "/")):
+            continue
         prefix = base + "/references/"
         if not uri.startswith(prefix) or not uri[len(prefix):]:
             return False

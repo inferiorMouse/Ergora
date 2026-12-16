@@ -1377,3 +1377,15 @@ def test_detail_tail_keeps_only_whole_events_within_byte_budget(autopilot_consol
     assert detail.status_code == 200
     assert [ev["seq"] for ev in detail.json()["events"]] == expected
     assert [ev["seq"] for ev in engine.read_run_events(state, run_id, after_seq=2)["events"]] == [3, 4, 5]
+
+
+def test_http_run_rotation_and_project_skill_overrides(autopilot_console):
+    client, _, _ = autopilot_console
+    config = {"project": "demo", "workflow": "engineering-review", "goal": "Review", "mode": "text-only"}
+    response = client.post("/api/autopilot/runs", json={
+        "config": config, "project_skills": False, "swap_review_models": True, "advance": False,
+    })
+    assert response.status_code == 200, response.text
+    run = response.json()
+    assert run["config"]["project_skills"] is False and run["config"]["routing"]["swap_review_models"] is True
+    assert {"review_rotation_active", "project_skills_disabled"} <= {d["code"] for d in run["admission"]["diagnostics"]}

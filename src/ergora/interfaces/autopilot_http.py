@@ -35,6 +35,8 @@ class StartRunPayload(AutopilotPayload):
     mode: Literal["text-only", "task-mcp"] | None = None
     inactivity_timeout_seconds: int | None = Field(default=None, ge=1, le=86_400)
     max_concurrency: int | None = Field(default=None, ge=profiles.MIN_MAX_CONCURRENCY, le=profiles.MAX_MAX_CONCURRENCY)
+    project_skills: bool | None = None
+    swap_review_models: bool | None = None
     leaf_skills: dict[str, str | list[str]] | None = None
     human_gates: list[str] = Field(default_factory=list, max_length=128)
     auto_accept: bool | None = None

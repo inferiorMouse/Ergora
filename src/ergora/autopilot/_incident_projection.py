@@ -24,6 +24,7 @@ class IncidentProjection(TypedDict):
     completeness: str
     workflow_digest: str | None
     skill_digests: dict
+    indexed_skills_unread: dict
     execution_authorized: bool
 
 
@@ -88,6 +89,22 @@ def _settlements(run, receipts):
                                             "review_sha256", "verdict", "evidence_incomplete") if key in record}
 
 
+def _project_index_reads(result, index, receipts):
+    by_leaf = {}
+    for receipt in receipts.values():
+        if reads := receipt.get("optional_references_read"):
+            # An empty file or a read exactly at EOF produces an audit record but exposes no content.
+            by_leaf.setdefault(receipt["node"], set()).update(uri for uri, info in reads.items() if info["read_bytes"] > 0)
+    unread = {}
+    for path, items in index.items():
+        for item in items:
+            prefix = item["uri_prefix"]
+            read = any(uri == prefix or uri.startswith(prefix + "/") for uri in by_leaf.get(path, ()))
+            target = result["skill_digests"] if read else unread
+            target.setdefault(path, {})[item["name"]] = item["digest"]
+    result["indexed_skills_unread"] = unread
+
+
 def _verify_attempts(state, run, leaves, result, completed):
     if completed is None:
         receipts = {attempt: _receipts.verify_leaf(state, view, leaf).receipt
@@ -103,6 +120,7 @@ def _verify_attempts(state, run, leaves, result, completed):
             item["verified"] = True
             if receipt.get("result_relpath"):
                 item["result_sha256"] = receipt["result_sha256"]
+    _project_index_reads(result, run["admission"].get("project_skill_index", {}), receipts)
     if receipts and all(item.get("verified") for item in result["attempts"]):
         result["completeness"] = "verified"
 
@@ -112,7 +130,7 @@ def _project(state, directory, run, completed=None):
         "run_id": run["run_id"], "status": run["status"], "project": run["project"],
         "fencing_epoch": run["fencing_epoch"], "execution_authorized": False,
         "attempts": [], "settlements": [], "captures": [], "completeness": "incomplete",
-        "workflow_digest": None, "skill_digests": {},
+        "workflow_digest": None, "skill_digests": {}, "indexed_skills_unread": {},
     }
     _inventory(directory, run, result)
     try:
@@ -122,8 +140,9 @@ def _project(state, directory, run, completed=None):
         result["workflow_digest"] = checked["manifest"]["root"]["digest"]
         result["skill_digests"] = {
             path: {item["skill_id"]: item["tree_digest"] for item in items}
-            for path, items in checked["composition"].get("leaf_skills", {}).items()
+            for path, items in _admission.leaf_skill_bindings(checked).items()
         }
+        _project_index_reads(result, _admission.project_skill_index(checked), {})
         if any(item["status"] != "verified" for item in result["captures"]):
             return result
         _verify_attempts(state, run, leaves, result, completed)

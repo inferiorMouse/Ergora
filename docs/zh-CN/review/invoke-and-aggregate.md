@@ -28,11 +28,11 @@
 Round 1 审查（2+2 四轴） -> 外部执行器修复剩余 P0/P1 -> Round 2 审查（跨轴互换模型） -> 修复 -> ... -> 0 P0/P1 放行
 ```
 
-每次更新材料包后，启动新的 `engineering-review` 运行。指定 `--prior-review` 后，系统逐路径比较审查者声明的模型家族与上一轮已核验的实际模型家族。仅当所有路径都相同时，系统才交换两组绑定，否则保留原路由。使用内置预设的默认配置时，第二轮和第四轮交换，第三轮恢复首轮分配。
+每次更新材料包后，启动新的 `engineering-review` 运行。指定 `--prior-review` 后，系统按审查轴比较上一轮已核验的实际模型家族与该轴的默认家族。两者相同时，该轴改用下一个可用家族。单轴回退、缺少历史或节点覆盖只影响该轴。全局或审查角色的模型、后端、推理强度覆盖及 `use_project_bindings` 会保留操作人指定的路由。
 
-自动轮换要求所有可执行叶节点都是审查者，且恰好声明两组提供方、模型和推理强度组合，分别属于两个可识别的模型家族（`gemini`、`gpt` 或 `claude`），各自满足对端叶节点的 `invocation_minimum` 且不含自定义 `executable` 等额外 `backend_request` 字段。只要有一条路径缺失、模型家族未知、启用了 `use_project_bindings`，或在全局、角色或叶节点上显式指定了后端、模型或推理强度，整张图就跳过自动交换。
+轮换仅用于纯审查工作流。系统按声明顺序检查不同家族的绑定，考虑 `routing.allowed_backends`、本机调用条件和目标轴的 `invocation_minimum`。检查不执行推理。可识别的家族包括 `gemini`、`gpt`、`claude` 和 `deepseek`。自动轮换无法执行时，`review_rotation_skipped` 列出原因和受影响的轴。用 `--no-advance` 查看 `review_rotation_active` 和冻结路由。
 
-用 `--no-swap-review-models` 或 `routing.swap_review_models: false` 关闭轮换。用 `--swap-review-models` 或 `routing.swap_review_models: true` 强制从声明的分配开始交换，首轮也可使用。强制交换要求所有可执行叶节点都是审查者，且恰好声明两组不同的绑定。模式和超时保持不变。用 `--no-advance` 核对冻结路由和 `routing.backend_reason`。
+用 `--no-swap-review-models` 或 `routing.swap_review_models: false` 关闭轮换。用 `--swap-review-models` 或 `routing.swap_review_models: true` 强制交换未覆盖的轴，首轮也可使用。强制交换缺少可用的兼容家族时，准入会失败。
 
 ### 复核既有异议
 

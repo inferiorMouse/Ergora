@@ -73,6 +73,12 @@ Keep private framework or infrastructure notes in a Skill directory outside the 
 ergora project skill import demo-opt ../local-guide
 ```
 
+The first import activates the baseline. Later candidates replace the head only on adoption. The default `activation: index` adds a one-line description to Task MCP leaves, up to 12 entries and 4096 bytes per leaf. The body and every attachment are optional reads. Unread entries stay out of Skill exposure records. Text-only leaves report skipped entries.
+
+Use frontmatter such as `applies_to: {workflows: [engineering-review], roles: [reviewer], leaves: [root/correctness]}`. Any value within a dimension can match and every specified dimension must match. Reviewer-only workflows require an explicit scope for automatic selection. Blind proposers are excluded. Use `activation: eager` to attach instructions within the automatic prompt budget. It requires a scope. Use `activation: manual` for explicit bindings only.
+
+Pause automatic selection with `ergora project skill deactivate demo-opt local-guide` and resume with `activate`. Use `--no-project-skills` for one run or `project_skills: false` in a profile. Explicit bindings still apply.
+
 Set `DIGEST` to the full `digest` from the import (64 lowercase hex digits) before starting `engineering-review` in the same project.
 
 ```bash
@@ -305,6 +311,8 @@ For `engineering-review`, set `inputs.extra.review_scope` independently of the f
 
 - `static-only` is the default for reviewer-only workflows. Reviewers record missing runtime, GPU, or CI logs—and upstream PR-description or requirements prose mentioning external tests or CI without attached logs—in `limitations` rather than blocking approval. An unsubstantiated green claim or fabricated verification receipt introduced by the candidate diff or an in-run handoff still blocks approval.
 - `verified-ci` requires reviewers to request changes if any required verification or CI receipt is missing or unverified, or any test/CI pass claim lacks exact-candidate check output.
+
+Read-only parallel reviews use the workflow concurrency limit by default, up to eight. Engineering review can run all four axes at once. Write-capable workflows default to two. Explicit limits take priority. Admission diagnostics show `isolation_degraded` when observed isolation falls below the request. Check run status for downgrades detected by the worker.
 
 With `budget.max_concurrency: 2`, the preset dispatches `architecture` and `correctness` first so both default providers can warm their caches, followed by `code-quality` and `test-quality`. All four reviewers are required and independent.
 

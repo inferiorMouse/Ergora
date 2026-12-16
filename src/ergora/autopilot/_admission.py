@@ -13,7 +13,7 @@ from ergora.autopilot._types import MAX_EVIDENCE_FILE_BYTES, MAX_EVIDENCE_FILES
 from ergora.autopilot.workspace import identity as ws_identity
 from ergora.autopilot.workspace import rollback as ws_rollback
 from ergora.autopilot.workspace import sandbox as ws_sandbox
-from ergora.definitions import graph_contracts
+from ergora.definitions import graph_contracts, skill_material
 from ergora.definitions import workflows as workflow_definitions
 from ergora.development.review import findings, preflight
 from ergora.storage.assets import canonical_sha256
@@ -290,12 +290,25 @@ def leaf_skill_bindings(checked: dict) -> dict[str, list[dict]]:
         return record
 
     return {
-        path: [binding(item) for item in items]
+        path: [binding(item) for item in items if not item.get("indexed_skill")]
         for path, items in checked["composition"].get("leaf_skills", {}).items()
+        if any(not item.get("indexed_skill") for item in items)
     }
 
 
+def project_skill_index(checked: dict) -> dict[str, list[dict]]:
+    result = {}
+    for path, items in checked["composition"].get("leaf_skills", {}).items():
+        for item in items:
+            if item.get("indexed_skill"):
+                name, digest = item["skill_id"], item["tree_digest"]
+                result.setdefault(path, []).append({"name": name, "digest": digest, "uri_prefix": skill_material.uri(name, digest)})
+    return result
+
+
 def verify_leaf_skill_bindings(checked: dict, run: dict) -> None:
+    if project_skill_index(checked) != run.get("admission", {}).get("project_skill_index", {}):
+        raise ValueError("Autopilot project_skill_index differs from the frozen manifest")
     bindings = leaf_skill_bindings(checked)
     selection = {path: [item.get("selector", item["skill_id"]) for item in items] for path, items in bindings.items()}
     if bindings != run.get("admission", {}).get("leaf_skills", {}) or selection != run.get("config", {}).get("leaf_skills", {}):

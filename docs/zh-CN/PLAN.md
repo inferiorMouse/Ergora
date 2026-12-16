@@ -6,6 +6,8 @@
 
 ## 当前交付
 
+[项目技能与审查轮换](delivery/graph-execution.md#项目技能与审查轮换)按叶节点冻结技能索引与路由，记录实际读取及隔离降级。本地源码检查通过，尚未推送或部署。
+
 [计划 A 第三轮整改](delivery/graph-execution.md#计划-a-第三轮整改)在准入时绑定审查历史和裁决，原子提交决策与日志，并要求修复经验具备可核验的累计文件变更。[测试治理第一阶段](delivery/bundled-presets.md#测试治理第一阶段)记录当前基线。本地源码与双语文档检查通过，四轴复核待执行。
 
 第二阶段 A 待办：提取 `hygiene.py`，设置测试 AST 的 `80K` 上限，自动接入材料包、快照和切片指标，保持 `review_requests._task()` 不可变，并在 `compaction_index.py` 中对代码簇分类。

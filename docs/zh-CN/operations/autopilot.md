@@ -73,6 +73,12 @@ ergora workflow autopilot start review.json --leaf-skill root/correctness=ergora
 ergora project skill import demo-opt ../local-guide
 ```
 
+首次导入会启用该名称的基线。后续候选需采纳后才会替换当前版本。默认 `activation: index` 只在任务 MCP 叶节点上列出一行说明。每个叶节点最多列出 12 项，共 4096 字节。正文及所有附件都可按需读取，未读的索引项不计入技能使用记录。文本模式跳过索引并给出提示。
+
+在文件头设置 `applies_to: {workflows: [engineering-review], roles: [reviewer], leaves: [root/correctness]}` 可限定范围。同一维度内匹配任一项，不同维度须同时匹配。纯审查工作流只自动选择显式限定范围的技能。盲提案叶始终排除。使用 `activation: eager` 可在预算内直接附加，必须指定范围。使用 `activation: manual` 可仅保留显式绑定。
+
+用 `ergora project skill deactivate demo-opt local-guide` 暂停自动选择，使用 `activate` 恢复。单次运行可传入 `--no-project-skills`，配置档可写 `project_skills: false`。显式绑定仍然生效。
+
 将导入结果中的完整 `digest`（64 位小写十六进制）赋给 `DIGEST`，在同一项目的 `engineering-review` 运行中使用。
 
 ```bash
@@ -305,6 +311,8 @@ CLI 使用以下 `ergora.autopilot.handoff` API。
 
 - 仅含审查者的工作流默认使用 `static-only`。缺失的运行时、GPU 或 CI 日志，以及上游 PR 说明或需求文本中未附日志的外部测试/CI 描述，均记入 `limitations` 而不阻止通过。候选差异或运行中交接引入的未经证实的通过声明或伪造验证回执，仍须要求修改。
 - 使用 `verified-ci` 时，任何必需的验证或 CI 回执缺失或无法核实，或任何测试/CI 通过声明缺少当前精确候选的检查输出，审查者都须要求修改。
+
+只读并行审查默认采用工作流声明的并发上限，最多 8 个。工程审查默认可同时运行 4 个轴。可写工作流默认并发 2。显式上限优先。若实际隔离低于请求，准入诊断会显示 `isolation_degraded`。工作进程确认的降级可在运行状态中查看。
 
 设置 `budget.max_concurrency: 2` 后，预设先派发 `architecture` 与 `correctness`，让两个默认提供方都能预热缓存，再派发 `code-quality` 与 `test-quality`。四项审查均为必需且相互独立。
 

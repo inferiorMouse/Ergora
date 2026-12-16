@@ -288,8 +288,32 @@ def test_missing_executable_records_pre_launch_startup_failure(tmp_path):
     assert observed["stage_timing"]["terminal_stage"] == "startup_failed"
 
 
+@pytest.fixture
+def check_silent_tail(monkeypatch):
+    # Measure process lifetime independently of setup, teardown and the nominal timeout.
+    exits = []
+    on_exit = agents._StageTimingTracker.on_exit
+
+    def record_exit(tracker, mono_ts):
+        exits.append(mono_ts - tracker.mono_start)
+        on_exit(tracker, mono_ts)
+
+    monkeypatch.setattr(agents._StageTimingTracker, "on_exit", record_exit)
+
+    def check(timing):
+        exit_offset, = exits
+        last = timing["stages"]["last_output"]
+        anchor = last["offset_seconds"] if last else timing["stages"]["startup"]["process_launched_offset_seconds"]
+        assert 0 <= timing["silent_tail_seconds"] <= timing["duration_seconds"]
+        if timing["status"] == "timed_out":
+            assert timing["silent_tail_seconds"] > 0
+        assert timing["silent_tail_seconds"] == pytest.approx(exit_offset - anchor, abs=1e-6)
+
+    return check
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable fake codex driver")
-def test_post_read_silence_timeout_separates_stages_without_mtime_dependence(tmp_path):
+def test_post_read_silence_timeout_separates_stages_without_mtime_dependence(tmp_path, check_silent_tail):
     state, _, prepared = _prepare_readonly_leaf(tmp_path, name="silent-after-reads")
     fake_codex = _make_fake_codex(
         tmp_path,
@@ -341,7 +365,7 @@ time.sleep(10)
     assert timing["events"]["failed_reads"] == 1
     assert timing["events"]["in_progress_reads"] == 0
     assert timing["events"]["terminal_event"] is None
-    assert timing["silent_tail_seconds"] >= 1.0
+    check_silent_tail(timing)
 
     # Mutating stdout.txt mtime after completion must not alter the recorded receipt timing.
     stdout_path = Path(run["output"]) / "stdout.txt"
@@ -353,7 +377,7 @@ time.sleep(10)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable fake codex driver")
-def test_builtin_list_mcp_resources_does_not_count_as_material_read(tmp_path):
+def test_builtin_list_mcp_resources_does_not_count_as_material_read(tmp_path, check_silent_tail):
     state, _, prepared = _prepare_readonly_leaf(tmp_path, name="text-only-silence")
     fake_codex = _make_fake_codex(
         tmp_path,
@@ -374,11 +398,11 @@ time.sleep(10)
     timing = run["stage_timing"]
     assert timing["terminal_stage"] == "timed_out_after_model_event"
     assert timing["stages"]["last_successful_read"] is None
-    assert timing["silent_tail_seconds"] >= 0.4
+    check_silent_tail(timing)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable fake codex driver")
-def test_normal_completion_records_all_five_stages_and_survives_offline_relocation(tmp_path, monkeypatch):
+def test_normal_completion_records_all_five_stages_and_survives_offline_relocation(tmp_path, monkeypatch, check_silent_tail):
     state, _, prepared = _prepare_readonly_leaf(tmp_path, name="normal-complete")
     fake_codex = _make_fake_codex(
         tmp_path,
@@ -420,7 +444,7 @@ emit({"type": "turn.completed", "usage": {"input_tokens": 100, "output_tokens": 
     assert stages["structured_result"]["valid"] is True
     assert stages["structured_result"]["sha256"] == run["result_sha256"]
     assert timing["events"]["terminal_event"]["type"] == "turn.completed"
-    assert timing["silent_tail_seconds"] < 0.5
+    check_silent_tail(timing)
 
     # Offline relocation verification with no live backend resolution.
     moved = tmp_path / "relocated-normal-state"
@@ -811,7 +835,7 @@ sys.stdout.flush()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable fake codex driver")
-def test_silent_timeout_before_first_event_and_in_progress_read_tracking(tmp_path):
+def test_silent_timeout_before_first_event_and_in_progress_read_tracking(tmp_path, check_silent_tail):
     state, _, prepared = _prepare_readonly_leaf(tmp_path, name="pre-event-and-inflight")
     silent_codex = _make_fake_codex(tmp_path, "import time\ntime.sleep(10)", name="silent-codex")
     run_silent = agent_runs.run_input(state, "demo", prepared, mode="text-only", timeout=1, codex_bin=str(silent_codex))
@@ -820,7 +844,7 @@ def test_silent_timeout_before_first_event_and_in_progress_read_tracking(tmp_pat
     assert st["terminal_stage"] == "timed_out_before_first_event"
     assert st["stages"]["first_model_event"] is None
     assert st["stages"]["last_output"] is None
-    assert st["silent_tail_seconds"] >= 0.8
+    check_silent_tail(st)
 
     inflight_codex = _make_fake_codex(
         tmp_path,

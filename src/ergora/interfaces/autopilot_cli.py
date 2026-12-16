@@ -155,13 +155,13 @@ def _format_admission_route_lines(raw_routes: Any, *, sub: str, max_routes: int)
 
 
 def _format_admission_diagnostic_lines(raw_diags: Any, *, sub: str, max_diagnostics: int) -> list[str]:
-    if not isinstance(raw_diags, list):
-        return []
-    diagnostics = [item for item in raw_diags if isinstance(item, dict)]
+    diagnostics = [item for item in raw_diags if isinstance(item, dict)] if isinstance(raw_diags, list) else []
     if not diagnostics:
         return []
     lines = [f"{sub}Diagnostics ({len(diagnostics)}):"]
-    for diag in diagnostics[:max_diagnostics]:
+    visible = diagnostics[:max_diagnostics]
+    visible.extend(d for d in diagnostics[max_diagnostics:] if d.get("code") == "isolation_degraded")
+    for diag in visible:
         severity = (_clean_inline(diag.get("severity")) or "info").upper()
         code = _clean_inline(diag.get("code")) or "diagnostic"
         message = _clean_inline(diag.get("message"))
@@ -170,7 +170,7 @@ def _format_admission_diagnostic_lines(raw_diags: Any, *, sub: str, max_diagnost
         remediation = _clean_inline(diag.get("remediation"))
         if remediation:
             lines.append(f"{sub}    remediation: {remediation}")
-    extra = len(diagnostics) - max_diagnostics
+    extra = len(diagnostics) - len(visible)
     if extra > 0:
         lines.append(f"{sub}  ... (+{extra} more diagnostics)")
     return lines
@@ -306,9 +306,7 @@ def format_admission_lines(
         *_format_admission_flow_map_lines(admission.get("flow_map_requirements"), sub=sub),
         *_format_admission_evidence_trust_lines(admission.get("evidence_trust"), sub=sub),
         *_format_admission_route_lines(admission.get("routes"), sub=sub, max_routes=cfg.max_routes),
-        *_format_admission_diagnostic_lines(
-            admission.get("diagnostics"), sub=sub, max_diagnostics=cfg.max_diagnostics
-        ),
+        *_format_admission_diagnostic_lines(admission.get("diagnostics"), sub=sub, max_diagnostics=cfg.max_diagnostics),
     ]
     capabilities = admission.get("execution_capabilities")
     if isinstance(capabilities, dict):
@@ -824,10 +822,7 @@ def _add_stream_arguments(parser: Any) -> None:
 
 def _add_output_format_argument(parser: Any, *, default: str = "json") -> None:
     parser.add_argument(
-        "--format",
-        choices=("json", "human"),
-        default=default,
-        dest="output_format",
+        "--format", choices=("json", "human"), default=default, dest="output_format",
         help=f"Output format: json or human-readable summary (default: {default})",
     )
 
@@ -841,17 +836,20 @@ def _register_start_parser(ops: Any) -> None:
     start_cmd = ops.add_parser("start", help="Launch an Autopilot run from a config file or saved profile")
     start_cmd.add_argument("config", nargs="?", type=Path, help="Optional YAML/TOML/JSON config file")
     start_cmd.add_argument("--profile", help="Saved Autopilot profile name")
+    start_cmd.add_argument("--json", action="store_true", help="Write JSON and use NDJSON for requested progress events")
     start_cmd.add_argument(
         "--codex-config", metavar="PATH",
         help="Inference settings only. Restricted Codex leaves pass --ignore-user-config and require an explicit "
              "config for a custom provider. Native tool and permission settings are ignored.",
     )
+    start_cmd.add_argument("--no-project-skills", dest="project_skills", action="store_false", default=None,
+                           help="Skip automatic project Skills while retaining explicit --leaf-skill selections")
     start_cmd.add_argument("--leaf-skill", action="append", metavar="LEAF=SELECTOR",
                            help="Attach a bundled <skill-id> or project:<name>@<sha256> to a full Agent leaf path (repeatable)")
     start_cmd.add_argument("--prior-review", help="For a follow-up structured engineering-review run, supply a settled prior run ID and a new --review-packet")
     start_cmd.add_argument("--preflight", type=Path, help="Freeze a review preflight bundle alongside --review-packet")
     start_cmd.add_argument("--swap-review-models", action=argparse.BooleanOptionalAction, default=None,
-                           help="Force or disable swapping the two declared reviewer bindings (automatic with --prior-review)")
+                           help="Force or disable rotation among eligible reviewer families (automatic with --prior-review)")
     start_cmd.add_argument("--goal", help="Override or supply the run objective")
     start_cmd.add_argument("--context-file", action="append", metavar="PATH",
                            help="Add a repository-relative UTF-8 context file (repeatable, up to 8 MiB each)")
@@ -1168,10 +1166,12 @@ def _handle_start(state: State, args: Any) -> int:
     if bool(args.config is not None) == bool(args.profile is not None):
         raise ValueError("Provide either a config file path or --profile NAME (not both)")
     stream_enabled = bool(getattr(args, "stream", False))
+    if args.json:
+        args.output_format, args.stream_format = "json", "ndjson"
     stream_format = str(getattr(args, "stream_format", "human"))
     on_event = _build_stream_callback(stream_enabled, stream_format)
     overrides = {key: getattr(args, key, None) for key in ("goal", "mode", "wall_seconds", "max_concurrency",
-                                                            "max_rounds", "review_packet", "preflight", "prior_review", "repo_view", "owner_receipts", "swap_review_models",
+                                                            "max_rounds", "review_packet", "preflight", "prior_review", "repo_view", "owner_receipts", "swap_review_models", "project_skills",
                                                             "workspace_dir", "codex_config")}
     acceptance_args = getattr(args, "acceptance_arg", None)
     acceptance_iso = getattr(args, "acceptance_isolation", None)

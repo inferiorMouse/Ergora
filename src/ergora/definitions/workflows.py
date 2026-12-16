@@ -23,7 +23,7 @@ import ergora.definitions.bundles as definition_bundles
 import ergora.definitions.skills as skill_assets
 from ergora._paths import DATA_ROOT
 from ergora.configuration import validation as contracts
-from ergora.definitions import graph_contracts
+from ergora.definitions import graph_contracts, skill_material
 from ergora.storage.artifacts import validated_handles
 from ergora.storage.assets import (
     MAX_TREE_BYTES,
@@ -589,7 +589,7 @@ def _leaf_skill_instructions(tree: Path, files: dict) -> tuple[str, dict]:
 
 
 def stage_leaf_skills(directory: Path, selection: dict[str, list[str]], *, indexed_leaves: set[str],
-                      project_sources: dict[str, Path] | None = None) -> None:
+                      project_sources: dict[str, Path] | None = None, indexed_only: dict[str, list[str]] | None = None) -> None:
     """Freeze one tree per loading name, independent of the live Skill libraries."""
     catalog = definition_bundles.shared_skill_sources(_PRESETS / "skills")
     selectors = sorted({skill for skills in selection.values() for skill in skills})
@@ -620,18 +620,8 @@ def stage_leaf_skills(directory: Path, selection: dict[str, list[str]], *, index
         pins[identity] = {"tree_digest": original[0], "directories": original[2], "selector": selector}
     (directory / "bindings.json").write_bytes(_encoded({
         "leaves": {path: [names[item] for item in items] for path, items in selection.items()},
-        "trees": pins, "indexed_leaves": sorted(indexed_leaves),
+        "trees": pins, "indexed_leaves": sorted(indexed_leaves), "indexed_only": indexed_only or {},
     }))
-
-
-def _skill_attachment_text(raw: bytes, name: str) -> str:
-    try:
-        text = raw.decode("utf-8")
-        if "\0" not in text:
-            return f"{name}\n{text}"
-    except UnicodeDecodeError:
-        pass
-    return f"{name} (base64)\n" + base64.b64encode(raw).decode("ascii")
 
 
 def _shared_skill_resource(directory: Path, identity: str, pin: dict, *, inline: bool) -> dict:
@@ -648,13 +638,29 @@ def _shared_skill_resource(directory: Path, identity: str, pin: dict, *, inline:
         raise ValueError(f"Frozen shared Skill tree differs from admission: {identity}")
     text, meta = _leaf_skill_instructions(tree, files)
     definition_bundles.check_path_spellings([*directories, *files], "Shared Skill")
+    body = _skill_body(tree, files, text, meta, inline)
+    return {"id": identity, "kind": "skill", "path": f"leaf-skills/{identity}", **provenance,
+            "digest": digest, "skill": meta, "instruction_sha256": files["SKILL.md"]["sha256"], "text": body,
+            "shared_uri": skill_material.uri(identity, digest), "inline_attachments": inline}
+
+
+def _skill_body(tree, files, text, meta, inline):
     parts = [text]
     if inline:
         optional_refs = set(meta.get("optional_references", ()))
-        parts.extend(_skill_attachment_text(_bundle_member(tree, n, files), n) for n in files if n != "SKILL.md" and n not in optional_refs)
-    return {"id": identity, "kind": "skill", "path": f"leaf-skills/{identity}", **provenance,
-            "digest": digest, "skill": meta, "instruction_sha256": files["SKILL.md"]["sha256"], "text": "\n\n".join(parts),
-            "shared_uri": f"definitions/shared-skills/{identity}/{digest}", "inline_attachments": inline}
+        parts.extend(skill_material.attachment_text(_bundle_member(tree, n, files), n) for n in files if n != "SKILL.md" and n not in optional_refs)
+    return "\n\n".join(parts)
+
+
+def eager_skill_bytes(node: dict, version: dict, *, inline: bool) -> int:
+    """Measure the same framed resource and attachments as frozen compilation."""
+    tree, files, name = Path(version["path"]), version["files"], version["name"]
+    text, meta = _leaf_skill_instructions(tree, files)
+    origin = {"instance": node["path"], "definition": node["ref"], "resource_id": name,
+              "path": f"leaf-skills/{name}", "uri": skill_material.uri(name, version["digest"])}
+    body = _skill_body(tree, files, text, meta, inline)
+    rendered = skill_material.render_resource({"ids": [name], "kind": "skill", "sources": [origin], "text": body})
+    return len(rendered.encode("utf-8")) + 2
 
 
 def _leaf_skill_resources(directory: Path | None) -> dict[str, list[dict]]:
@@ -662,24 +668,15 @@ def _leaf_skill_resources(directory: Path | None) -> dict[str, list[dict]]:
         return {}
     raw = read_regular_bytes(directory / "bindings.json", max_bytes=MAX_TREE_BYTES, reject_symlink_ancestors=True)
     bindings = parse_json(raw.decode("utf-8"), "Leaf Skill bindings")
-    if not isinstance(bindings, dict) or set(bindings) != {"trees", "leaves", "indexed_leaves"}:
-        raise ValueError("Invalid frozen shared Skill bindings")
-    trees, leaves, indexed = bindings["trees"], bindings["leaves"], bindings["indexed_leaves"]
-    if not isinstance(trees, dict) or not isinstance(leaves, dict) or not isinstance(indexed, list):
-        raise ValueError("Invalid frozen shared Skill inventory")
-    if not all(isinstance(ids, list) and ids and all(isinstance(skill, str) for skill in ids) for ids in leaves.values()):
-        raise ValueError("Invalid shared Skill IDs for a frozen leaf")
-    if not all(isinstance(path, str) for path in indexed):
-        raise ValueError("Invalid indexed shared Skill leaves")
-    if set(trees) != {skill for skills in leaves.values() for skill in skills} or set(indexed) - leaves.keys():
-        raise ValueError("Frozen shared Skill trees differ from their selected leaves")
-    if {item.name for item in directory.iterdir()} != {"bindings.json", *trees}:
-        raise ValueError("Frozen shared Skill inventory has missing or undeclared members")
+    trees, leaves, indexed, catalog = skill_material.validated_bindings(directory, bindings)
     @cache
-    def resource(identity: str, inline: bool) -> dict:
-        return _shared_skill_resource(directory, identity, trees[identity], inline=inline)
+    def resource(identity: str, inline: bool, indexed_only: bool) -> dict:
+        item = _shared_skill_resource(directory, identity, trees[identity], inline=inline)
+        if indexed_only:
+            item.update(indexed_skill=True, text=skill_material.catalog_line(identity, item["digest"], item["skill"]["description"]))
+        return item
 
-    return {path: [resource(identity, path not in indexed) for identity in ids] for path, ids in leaves.items()}
+    return {path: [resource(identity, path not in indexed, identity in catalog.get(path, ())) for identity in ids] for path, ids in leaves.items()}
 
 
 def _materials(inherited: list[dict], document: dict, kind: str, path: str, attached: tuple | list = ()) -> list[dict]:
@@ -720,11 +717,6 @@ def _readable(materials: list[dict], permissions: dict, path: str) -> None:
         for source in resource["sources"]:
             if not scope_covers(source["uri"], permissions["read"]):
                 raise ValueError(f"Required inherited resource is not readable at {path}: {source['uri']}")
-
-
-def _render_resource(item: dict) -> str:
-    return (f"Resource {','.join(item['ids'])} ({item['kind']}); sources: " +
-            json.dumps(item["sources"], sort_keys=True, ensure_ascii=False) + "\n" + item["text"])
 
 
 class _MaterialLimitExceeded(ValueError):
@@ -870,7 +862,7 @@ class _Compilation:
 
     @staticmethod
     def _prompt(materials: list[dict]) -> str:
-        return "\n\n".join(_render_resource(item) for item in materials)
+        return "\n\n".join(skill_material.render_resource(item) for item in materials)
 
     def _workflow(self, document: dict, path: str, parent: _Inheritance, inputs: dict, dependencies: list[str]) -> None:
         inherited, ceiling, scopes, lineage, project = parent
@@ -978,6 +970,7 @@ class _Compilation:
                 raise ValueError(f"leaf_skills requires an existing Agent leaf: {', '.join(sorted(unknown))}")
             result["leaf_skills"] = {
                 path: [{"skill_id": item["id"], "tree_digest": item["digest"], "relative_path": "assets/" + item["path"],
+                        **({"indexed_skill": True} if item.get("indexed_skill") else {}),
                         **({"selector": item["selector"]} if "selector" in item else {})}
                        for item in resources] for path, resources in self.attached.items()
             }
@@ -1007,7 +1000,7 @@ def _measure_leaf(leaf: dict) -> dict:
     resources = [{
         "ids": item["ids"], "kind": item["kind"], "content_digest": item["content_digest"],
         "sources": item["sources"], "inline_bytes": len(item["text"].encode("utf-8")),
-        "rendered_bytes": len(_render_resource(item).encode("utf-8")) + (2 if index else 0),
+        "rendered_bytes": len(skill_material.render_resource(item).encode("utf-8")) + (2 if index else 0),
     } for index, item in enumerate(leaf["resources"])]
     return {"path": leaf["path"], "ref": leaf["ref"], "material_bytes": leaf["material_bytes"], "resources": resources}
 
@@ -1320,7 +1313,7 @@ def _resolve_origin(
         if raw_path != f"leaf-skills/{identity}":
             raise ValueError("Invalid frozen shared Skill path")
         digest, members = skill_assets.digest_tree(check_input_path(root / raw_path, root))
-        if origin["uri"] != f"definitions/shared-skills/{identity}/{digest}":
+        if origin["uri"] != skill_material.uri(identity, digest):
             raise ValueError(f"Frozen shared Skill tree differs from admission: {identity}")
         return root, {f"{raw_path}/{name}": info for name, info in members.items()}, raw_path, origin["uri"], origin
     bundle, files = _verified_bundle_files(root, definition_ref, cache, label, reject_symlink_ancestors=for_scope)
@@ -1371,7 +1364,8 @@ def projected_resources(
                 definition_bundles.relative_path(uri, label)
                 entry = projected.setdefault(uri, {"bundle": bundle, "name": name, "sha256": files[name]["sha256"], "sources": []})
                 # Optional Skill references stay uninlined; MCP identifies inlined attachments by their own URI.
-                member_source = ({**source_entry, "optional_reference": True} if kind == "skill" and name[len(origin_path) + 1:] in optional_refs
+                member_source = ({**source_entry, "optional_reference": True, "indexed_skill": True} if resource.get("indexed_skill")
+                                 else {**source_entry, "optional_reference": True} if kind == "skill" and name[len(origin_path) + 1:] in optional_refs
                                  else {**source_entry, "uri": uri, "path": name} if resource.get("inline_attachments") and name != origin_path + "/SKILL.md"
                                  else source_entry)
                 if member_source not in entry["sources"]:
@@ -1518,8 +1512,8 @@ def _prefix_ordered_prompt(selected: dict, label: str, task: bytes, shared_size:
     shared = task[:shared_size].decode("utf-8-sig")
     tail = task[shared_size:].decode("utf-8")
     def render(item):
-        if not compact:
-            return _render_resource(item)
+        if not compact or item.get("indexed_skill"):
+            return skill_material.render_resource(item)
         locations = [source["uri"] for source in item["sources"]]
         return f"Resource {','.join(item['ids'])} ({item['kind']}) {json.dumps(locations, ensure_ascii=False)}\n" + item["text"]
 

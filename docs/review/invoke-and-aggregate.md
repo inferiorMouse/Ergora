@@ -28,11 +28,11 @@ When `engineering-review` cooperates with an external coding executor, treat rev
 Round 1 review (2+2 axes) -> external executor fixes outstanding P0/P1 -> Round 2 review (rotated models) -> fix -> ... -> approve (0 P0/P1)
 ```
 
-Start a new `engineering-review` run for each updated packet. With `--prior-review`, Autopilot compares each reviewer’s declared model family with the effective family recorded for that path in the last verified round. If every path matches, it swaps the two declared bindings. Otherwise it leaves the routes unchanged. With the bundled defaults, rounds two and four swap and round three returns to the original assignments.
+Start a new `engineering-review` run for each updated packet. With `--prior-review`, each axis moves to the next eligible family when its last verified effective family matches its default. A fallback, missing history or node override affects only that axis. Global and reviewer backend, model or effort overrides and `use_project_bindings` preserve the operator’s routes.
 
-Automatic rotation requires reviewer-only leaves and exactly two provider, model and effort combinations from two recognized families (`gemini`, `gpt`, or `claude`), each compatible with the opposite leaves’ `invocation_minimum` and free of extra `backend_request` fields such as custom `executable` paths. A missing path, unknown family, `use_project_bindings`, or explicit backend, model or effort override at global, role or leaf level skips the swap for the entire graph.
+Rotation uses reviewer-only workflows. Autopilot checks declared bindings in order against `routing.allowed_backends`, local invocation prerequisites and the destination’s `invocation_minimum`. These checks run without inference. Recognized families include `gemini`, `gpt`, `claude` and `deepseek`. If automatic rotation cannot proceed, `review_rotation_skipped` gives the reason and affected axes. Use `--no-advance` to inspect `review_rotation_active` and the frozen routes.
 
-Use `--no-swap-review-models` or `routing.swap_review_models: false` to opt out. Use `--swap-review-models` or `routing.swap_review_models: true` to force the swap from the declared assignments, even on the first run. Forced swaps require reviewer-only leaves and exactly two distinct bindings. Modes and timeouts stay in place. Use `--no-advance` to inspect frozen routes and `routing.backend_reason`.
+Use `--no-swap-review-models` or `routing.swap_review_models: false` to opt out. Use `--swap-review-models` or `routing.swap_review_models: true` to force rotation on untouched axes, even in the first round. Admission fails if a forced swap has no compatible alternative family.
 
 ### Recheck earlier objections
 

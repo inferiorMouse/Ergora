@@ -137,6 +137,7 @@
         "resource_id": {"type": "string", "maxLength": 64},
         "path": {"type": "string", "maxLength": 512},
         "uri": {"type": "string", "maxLength": 1100},
+        "indexed_skill": {"const": true},
         "optional_reference": {"const": true}
       }
     },

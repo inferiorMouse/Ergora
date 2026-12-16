@@ -380,7 +380,7 @@ def _dispatch_ticket(
         inactivity_timeout_source=policy["inactivity_timeout_seconds"]["source"],
         window_deadline=entry["window_deadline"],
         owner_manifest_digest=run["manifest_digest"] if "owner_clock" in run else None,
-        leaf_skill_manifest_digest=run["manifest_digest"] if run.get("admission", {}).get("leaf_skills") else None,
+        leaf_skill_manifest_digest=run["manifest_digest"] if any(run.get("admission", {}).get(key) for key in ("leaf_skills", "project_skill_index")) else None,
         workspace_dir=ws_dir,
         workspace_identity=ws_identity,
         round_evidence_dir=drop_dir,

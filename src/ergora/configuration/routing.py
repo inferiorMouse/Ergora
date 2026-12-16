@@ -77,6 +77,19 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
 }
 
 
+def model_family(model: object, *, tool: object = None) -> str | None:
+    """Identify observed families, using tool identity only for fixed-model adapters."""
+    if model is None or (isinstance(model, str) and not model.strip()):
+        entry = MODEL_CATALOG.get(tool) if isinstance(tool, str) else None
+        return entry["provider_family"] if entry and entry["supports_model"] is False else None
+    if not isinstance(model, str):
+        return None
+    prefix = model.strip().lower().rsplit("/", 1)[-1].partition("-")[0]
+    if prefix in ("gpt", "o1", "o3", "o4"):
+        return "gpt"
+    return prefix if prefix in ("gemini", "claude", "deepseek") else None
+
+
 def model_catalog() -> dict[str, dict[str, Any]]:
     """Return an isolated copy of backend model and effort suggestions."""
     return deepcopy(MODEL_CATALOG)

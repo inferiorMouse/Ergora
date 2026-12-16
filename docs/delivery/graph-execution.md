@@ -4,6 +4,18 @@ English · [简体中文](../zh-CN/delivery/graph-execution.md) · [Current plan
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Project Skills and reviewer rotation
+
+[Autopilot](../operations/autopilot.md) freezes project Skill catalogs and complete trees per leaf. Verified Task MCP reads distinguish exposure from unread entries. Activation uses head revisions and events. Follow-up review rotates per axis and read-only parallel reviews inherit workflow concurrency. Isolation warnings stay in operator diagnostics. Timing tests measure silence against the recorded process exit.
+
+The first shared-input test placed its manifest, input and scope under different owners. Correcting the fixture passed all 16 optional-reference cases.
+
+The profile test pinned the previous normalized digest. It now checks the Skill switch, default concurrency provenance and the updated digest. Independent review added checks for zero-byte reads, preset matching by exact installed root and isolation warnings beyond the diagnostic display limit.
+
+A three-family case verifies rotation when one backend is excluded. A concurrent check detected stale code maps during that change. Both maps were regenerated and checked again.
+
+Local Linux source validation passed 1,162 cases. Governance and architecture passed 129, Autopilot 336, Task MCP 246, optional references 16, quota and timing 101, Skills, model switching and web interfaces 251, and experience and control flow 83. Another 63 selected preset and timeout cases exercised related paths. Both code maps, preset synchronization, Ruff, complexity, Pyright and local public-content scans passed. Live inference, production isolation, hosted CI and installation remain unverified.
+
 ## Plan A round 3 remediation
 
 Every engineering review binds prior reviews and adjudications at admission, defaulting to two empty lists. Dispatch, settlement and follow-up reject missing or mismatched digests. When verification fails, human status warns the operator and shows readable findings from the original response without IDs.
