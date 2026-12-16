@@ -70,23 +70,28 @@ def test_aliased_typing_guards_exclude_runtime_cycles_in_audit_and_plan(tmp_path
     assert len(plan["slices"]) == 3 and all(not s["cycle_edges"] for s in plan["slices"])
 
 
-@pytest.mark.parametrize(("start", "end", "scope"), [
-    ("def run(check=True):", "run()", "lazy"),
-    ("def run():\n    [(check := True) for _ in (0,)]", "run()", "lazy"),
-    ("for _ in range(2):", "    check = True", "top_level"),
-    ("i = 0\nwhile i < 2:", "    i += 1\n    check = True", "top_level"),
-], ids=["parameter", "walrus", "for", "while"])
-def test_shadowed_guard_keeps_runtime_cycle_and_production_caller(tmp_path, start, end, scope):
+@pytest.mark.parametrize(("body", "scope"), [
+    ("def run(check=True):\n    USE\nrun()", "lazy"),
+    ("def run():\n    [(check := True) for _ in (0,)]\n    USE\nrun()", "lazy"),
+    ("for _ in range(2):\n    USE\n    check = True", "top_level"),
+    ("i = 0\nwhile i < 2:\n    USE\n    i += 1\n    check = True", "top_level"),
+    ("try: check = True\nexcept ValueError: from typing import TYPE_CHECKING as check\nUSE", "top_level"),
+    ("match 1:\n    case 1: check = True\n    case _: from typing import TYPE_CHECKING as check\nUSE", "top_level"),
+    ("for check in (True,): break\nelse: from typing import TYPE_CHECKING as check\nUSE", "top_level"),
+    ("def init(flag=(check := True)): pass\nUSE", "top_level"),
+    ("[(lambda x=(check := True): x) for _ in (0,)]\nUSE", "top_level"),
+    ("for i in range(2):\n    if i: check = True; run()\n    from typing import TYPE_CHECKING as check\n"
+     "    def run():\n        USE", "lazy"),
+    ("def enable(): global check; check = True\ndef run():\n    USE\nenable()\nrun()", "lazy"),
+    ("def outer():\n    from typing import TYPE_CHECKING as check\n    def enable(): nonlocal check; check = True\n"
+     "    def run():\n        USE\n    enable()\n    run()\nouter()", "lazy"),
+], ids=["parameter", "walrus", "for", "while", "except", "match", "break", "default", "lambda", "delayed", "global", "nonlocal"])
+def test_shadowed_guard_keeps_runtime_cycle_and_production_caller(tmp_path, body, scope):
     repo = tmp_path / "repo"
     base = init_git_repo(repo)
+    source = body.replace("USE", "if check: from q.b import serve; serve()")
     head = commit_files(repo, "runtime", {
-        "p/a.py": f"""from typing import TYPE_CHECKING as check
-{start}
-    if check:
-        from q.b import serve
-        serve()
-{end}
-""",
+        "p/a.py": f"from typing import TYPE_CHECKING as check\n{source}\n",
         "q/b.py": "import p.a\ndef serve(): pass\n",
     })
     groups = topology.repo_health(repo)["dependency_components"]
@@ -119,7 +124,7 @@ def test_function_local_guard_excludes_lazy_cycle_and_type_only_caller(tmp_path,
     assert any(s["qualname"] == "X" for s in index["dead_candidates"])
 
 
-def test_guard_imports_and_rebindings_follow_statement_and_scope_order():
+def test_any_conflicting_binding_disqualifies_a_guard_across_scopes():
     tree = hygiene.parse_python("""check = True
 if check: import before
 from typing import TYPE_CHECKING as check
@@ -154,8 +159,9 @@ import other as check
 if check: import after
 """, "example.py")
     scopes = {item.module: item.scope for item in topology.extract_imports(tree, "example.py")}
-    assert {name for name, scope in scopes.items() if scope == "type_checking"} == {"typed", "still_typed", "method_type"}
-    assert {name for name, scope in scopes.items() if scope == "lazy"} == {"loop", "uncertain", "context", "nested"}
+    assert "type_checking" not in scopes.values()
+    assert scopes["typed"] == scopes["still_typed"] == "top_level"
+    assert {name for name, scope in scopes.items() if scope == "lazy"} == {"loop", "uncertain", "context", "nested", "method_type"}
     assert scopes["before"] == scopes["class_body"] == scopes["handler"] == scopes["after"] == "top_level"
 
 
@@ -179,12 +185,12 @@ check = True
 run()
 """, "example.py")
     scopes = {item.module: item.scope for item in topology.extract_imports(tree, "example.py")}
-    assert scopes["typed"] == "type_checking"
+    assert scopes["typed"] == "top_level"
     assert scopes["after_loop"] == scopes["fallback"] == scopes["after_import"] == "top_level"
     assert scopes["late"] == "lazy"
 
 
-def test_back_edges_respect_reimports_and_nested_scopes():
+def test_reimports_never_restore_a_modified_guard_on_back_edges():
     tree = hygiene.parse_python("""async def run(items):
     from typing import TYPE_CHECKING as check
     async for item in items:
@@ -202,7 +208,34 @@ def test_back_edges_respect_reimports_and_nested_scopes():
 """, "loops.py")
     scopes = {item.module: item.scope for item in topology.extract_imports(tree, "loops.py")}
     assert scopes["reachable"] == "lazy"
-    assert scopes["typed"] == scopes["isolated"] == "type_checking"
+    assert scopes["typed"] == scopes["isolated"] == "lazy"
+
+
+@pytest.mark.parametrize("binding", [
+    "if enabled: import typing as t", "for _ in (): import typing as t", "while enabled: import typing as t",
+    "try: import typing as t\nexcept ImportError: pass", "match x:\n    case 1: import typing as t",
+    "with ctx: import typing as t", "class C: import typing as t", "def f(): import typing as t",
+    "import typing as t\nfrom typing import TYPE_CHECKING as t", "from other import *\nimport typing as t",
+    "import typing as t, typing as peer\npeer.TYPE_CHECKING = True",
+])
+def test_guard_requires_an_unambiguous_dominating_import(binding):
+    tree = hygiene.parse_python(f"{binding}\nif t.TYPE_CHECKING: import dep\nif t: import other", "use.py")
+    assert [i.scope for i in topology.extract_imports(tree, "use.py")][-2:] == ["top_level", "top_level"]
+
+
+def test_clean_guards_are_active_only_after_import_in_enclosing_scope():
+    tree = hygiene.parse_python("""if check: import before
+async def outer():
+    from typing import TYPE_CHECKING as check
+    def inner():
+        if check: import nested
+if check: import after
+if TYPE_CHECKING: import bare
+if typing.TYPE_CHECKING: import qualified
+""", "use.py")
+    scopes = {item.module: item.scope for item in topology.extract_imports(tree, "use.py")}
+    assert scopes["before"] == scopes["after"] == "top_level"
+    assert scopes["bare"] == scopes["qualified"] == scopes["nested"] == "type_checking"
 
 
 @pytest.mark.parametrize("expr", [
@@ -366,6 +399,72 @@ def test_call_aliases_are_isolated_between_branches_and_join_by_agreement(tmp_pa
     assert report["primitive_scatter"]["ast_parse"] == dict(
         distinct_files=1, occurrences=1, sites=["use.py:11"], truncated=False)
     assert report["parameter_bundles"][0]["caller_pack"] is None
+
+
+@pytest.mark.parametrize("block", [
+    "for _ in ():\n    from ast import parse as read",
+    "while False:\n    from ast import parse as read",
+    "try: from ast import parse as read\nexcept ImportError: read('1')",
+    "try: from ast import parse as read\nexcept* ImportError: read('1')",
+    "match 2:\n    case 1: from ast import parse as read\n    case _: read('1')",
+])
+def test_optional_imports_do_not_leak_to_peers_or_past_join(tmp_path, block):
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {"use.py": f"read = int\n{block}\nread('2')\n"})
+    assert topology.repo_health(repo)["primitive_scatter"]["ast_parse"]["occurrences"] == 0
+
+
+def test_aliases_survive_agreement_across_handlers_and_exhaustive_cases(tmp_path):
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {"use.py": """try:
+    from ast import parse as read
+except ImportError:
+    from ast import parse as read
+finally:
+    read('1')
+match flag:
+    case 1: from ast import parse as load
+    case _: from ast import parse as load
+load('2')
+"""})
+    assert topology.repo_health(repo)["primitive_scatter"]["ast_parse"]["occurrences"] == 2
+
+
+def test_definition_headers_bind_in_enclosing_scope_and_lambda_body_is_delayed(tmp_path):
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {"use.py": """from ast import parse as read
+class C:
+    run = staticmethod(lambda x=read('1'): read('2'))
+from json import loads as read
+from ast import parse as parse_text
+from ast import parse as header
+def load():
+    header('1')
+    def init(*, flag=(header := int)): pass
+if enabled:
+    from ast import parse as reader
+    later = lambda: reader('3')
+reader = int
+[(lambda x=(parse_text := int): x) for _ in (0,)]
+parse_text('2')
+"""})
+    assert topology.repo_health(repo)["primitive_scatter"]["ast_parse"] == dict(
+        distinct_files=1, occurrences=1, sites=["use.py:3"], truncated=False)
+
+
+def test_class_comprehension_uses_class_only_for_first_iterable_and_captures_locals(tmp_path):
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {"use.py": """from ast import parse as read
+class Loader:
+    from json import loads as read
+    trees = [read('1') for _ in read('[1]')]
+    funcs = [lambda: read('2') for read in (int,)]
+    more = {read('3') for _ in (0,) if read('4')}
+    pairs = {i: read('5') for _ in (0,) for i in read('6')}
+    lazy = (read('7') for _ in (0,))
+"""})
+    assert topology.repo_health(repo)["primitive_scatter"]["ast_parse"] == dict(
+        distinct_files=1, occurrences=6, sites=["use.py:4"], truncated=False)
 
 
 def test_class_lambda_defaults_use_class_and_body_uses_method_closure(tmp_path):

@@ -173,6 +173,26 @@ def bound_names(node: ast.AST) -> tuple[str, ...]:
     return ()
 
 
+_Definition = _Function | ast.ClassDef | ast.Lambda
+
+
+def _header(node: _Definition) -> Iterator[ast.AST]:
+    """Expressions evaluated by the defining scope, excluding parameter bindings."""
+    if not isinstance(node, ast.Lambda):
+        yield from node.decorator_list
+    if isinstance(node, ast.ClassDef):
+        yield from node.bases
+        yield from node.keywords
+        return
+    yield from node.args.defaults
+    yield from (value for value in node.args.kw_defaults if value is not None)
+    for arg in ast.iter_child_nodes(node.args):
+        if isinstance(arg, ast.arg) and arg.annotation:
+            yield arg.annotation
+    if isinstance(node, _Function) and node.returns:
+        yield node.returns
+
+
 def escaping_targets(expr: Comprehension) -> Iterator[ast.expr]:
     """Only assignment expressions bind outside the comprehension, even when nested."""
     stack: list[ast.AST] = [expr]
@@ -180,39 +200,33 @@ def escaping_targets(expr: Comprehension) -> Iterator[ast.expr]:
         node = stack.pop()
         if isinstance(node, ast.NamedExpr):
             yield node.target
-        if not isinstance(node, _Function | ast.ClassDef | ast.Lambda):
-            stack.extend(ast.iter_child_nodes(node))
+        stack.extend(_header(node) if isinstance(node, _Definition) else ast.iter_child_nodes(node))
 
 
-def scope_bindings(owner: ast.Module | _Function | ast.Lambda | ast.For | ast.AsyncFor | ast.While) -> dict[str, int]:
-    """Collect locals and their last possible binding line, without entering child scopes."""
-    names: dict[str, int] = {}
-    if isinstance(owner, _Function | ast.Lambda):
-        names.update((arg.arg, arg.lineno) for arg in ast.iter_child_nodes(owner.args) if isinstance(arg, ast.arg))
+def scope_bindings(owner: _Function | ast.Lambda) -> set[str]:
+    """Collect local names without entering child scopes."""
+    names = {arg.arg for arg in ast.iter_child_nodes(owner.args) if isinstance(arg, ast.arg)}
     stack: list[ast.AST] = [owner.body] if isinstance(owner, ast.Lambda) else list(owner.body)
     while stack:
         node = stack.pop()
-        for name in bound_names(node):
-            names[name] = max(names.get(name, 0), getattr(node, "lineno", 0))
+        names.update(bound_names(node))
         if isinstance(node, Comprehension):
             stack.extend(escaping_targets(node))
-        elif not isinstance(node, _Function | ast.ClassDef | ast.Lambda):
-            stack.extend(ast.iter_child_nodes(node))
+        else:
+            stack.extend(_header(node) if isinstance(node, _Definition) else ast.iter_child_nodes(node))
     return names
 
 
 def ordered_children(node: ast.AST) -> list[ast.AST]:
-    # A store takes effect after the value is evaluated. Comprehensions visit targets before the result.
+    # A store takes effect after the value is evaluated.
     if isinstance(node, ast.Assign):
         return [node.value, *node.targets]
     if isinstance(node, ast.AnnAssign) and node.value:
         return [node.value, node.target, node.annotation]
     if isinstance(node, ast.NamedExpr):
         return [node.value, node.target]
-    if isinstance(node, Comprehension):
-        return [*node.generators, node.key, node.value] if isinstance(node, ast.DictComp) else [*node.generators, node.elt]
     children = list(ast.iter_child_nodes(node))
-    if isinstance(node, ast.comprehension | ast.For | ast.AsyncFor):
+    if isinstance(node, ast.comprehension):
         children[:2] = [node.iter, node.target]
     return children
 
@@ -221,56 +235,83 @@ _Aliases = ChainMap[str, str]
 _Observation = tuple[ast.AST, _Aliases]
 
 
+_Loop = ast.For | ast.AsyncFor | ast.While
+_Branch = ast.If | _Loop | ast.Try | ast.TryStar | ast.Match
+
+
 @dataclass
 class Bindings:
     imports: dict[ast.AST, dict[str, str]] = field(default_factory=lambda: defaultdict(dict))
     type_only: dict[ast.If, list[ast.expr]] = field(default_factory=dict)
 
-    def _branches(self, node: ast.If, aliases: _Aliases, closure: _Aliases | None) -> Iterator[_Observation]:
-        if node in self.type_only:
-            yield from self.scope_nodes([*self.type_only[node], *node.orelse], aliases, closure)
-            return
-        yield from self.scope_nodes([node.test], aliases, closure)
-        left, right = aliases.new_child(), aliases.new_child()
-        yield from self.scope_nodes(node.body, left, closure)
-        yield from self.scope_nodes(node.orelse, right, closure)
-        for name in left.maps[0].keys() | right.maps[0].keys():
-            target = left.get(name, name)
-            aliases[name] = target if target == right.get(name, name) else ""
+    def _join(self, arms: Iterable[Iterable[ast.AST]], aliases: _Aliases, closure: _Aliases | None) -> Iterator[_Observation]:
+        exits = []
+        for arm in arms:
+            branch = aliases.new_child()
+            yield from self.scope_nodes(arm, branch, closure)
+            exits.append(branch)
+        for name in {key for branch in exits for key in branch.maps[0]}:
+            targets = {branch.get(name, name) for branch in exits}
+            aliases[name] = targets.pop() if len(targets) == 1 else ""
+        # A lambda can outlive its arm. Its free names still refer to the enclosing namespace.
+        for branch in exits:
+            branch.clear()
+
+    def _branches(self, node: _Branch, aliases: _Aliases, closure: _Aliases | None) -> Iterator[_Observation]:
+        if isinstance(node, ast.If):
+            if node in self.type_only:
+                yield from self.scope_nodes([*self.type_only[node], *node.orelse], aliases, closure)
+                return
+            yield from self.scope_nodes([node.test], aliases, closure)
+            yield from self._join([node.body, node.orelse], aliases, closure)
+        elif isinstance(node, _Loop):
+            test = node.test if isinstance(node, ast.While) else node.iter
+            body = node.body if isinstance(node, ast.While) else [node.target, *node.body]
+            yield from self.scope_nodes([test], aliases, closure)
+            yield from self._join([[], body], aliases, closure)
+            if node.orelse:
+                yield from self._join([[], node.orelse], aliases, closure)
+        elif isinstance(node, ast.Match):
+            yield from self.scope_nodes([node.subject], aliases, closure)
+            cases = [[case] for case in node.cases]
+            last = node.cases[-1]
+            if last.guard or not (isinstance(last.pattern, ast.MatchAs) and last.pattern.pattern is None):
+                cases.append([])
+            yield from self._join(cases, aliases, closure)
+        else:
+            arms = [[*node.body, *node.orelse], *([handler] for handler in node.handlers)]
+            yield from self._join(arms, aliases, closure)
+            yield from self.scope_nodes(node.finalbody, aliases, closure)
+
+    def _comprehension(self, node: Comprehension, aliases: _Aliases, closure: _Aliases | None) -> Iterator[_Observation]:
+        first, *rest = node.generators
+        yield from self.scope_nodes([first.iter], aliases, closure)
+        local = (closure if closure is not None else aliases).new_child()
+        result = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+        yield from self.scope_nodes([first.target, *first.ifs, *rest, *result], local, None)
+        for target in escaping_targets(node):
+            yield target, aliases
 
     def scope_nodes(self, body: Iterable[ast.AST], aliases: _Aliases, class_closure: _Aliases | None) -> Iterator[_Observation]:
-        stack = [(child, aliases) for child in reversed(list(body))]
+        stack = list(body)
+        stack.reverse()
         while stack:
-            node, current = stack.pop()
-            if isinstance(node, ast.If):
-                yield from self._branches(node, current, class_closure)
-                continue
-            if isinstance(node, _Function | ast.ClassDef):
-                # Decorators, defaults, annotations and bases are evaluated in the defining scope.
-                yield from self.scope_nodes(node.decorator_list, current, class_closure)
-                decorators = set(node.decorator_list)
-                header = (child for child in ast.iter_child_nodes(node) if not isinstance(child, ast.stmt) and child not in decorators)
-                yield from self.scope_nodes(header, current, class_closure)
-                yield node, current
-                continue
-            if isinstance(node, ast.Lambda):
-                yield from self.scope_nodes([node.args], current, class_closure)
-                outer = class_closure if class_closure is not None else current
-                local = outer.new_child(dict.fromkeys(scope_bindings(node), ""))
-                yield from self.scope_nodes([node.body], local, None)
-                continue
-            if isinstance(node, Comprehension):
-                # Apply escaping stores after evaluating the expression in its own namespace.
-                stack.extend((target, current) for target in escaping_targets(node))
-                current = current.new_child()
-            if not isinstance(node, ast.arg):
-                yield node, current
-            stack.extend((child, current) for child in reversed(ordered_children(node)))
+            node = stack.pop()
+            if isinstance(node, _Branch):
+                yield from self._branches(node, aliases, class_closure)
+            elif isinstance(node, _Definition):
+                yield from self.scope_nodes(_header(node), aliases, class_closure)
+                yield node, class_closure if isinstance(node, ast.Lambda) and class_closure is not None else aliases
+            elif isinstance(node, Comprehension):
+                yield from self._comprehension(node, aliases, class_closure)
+            else:
+                yield node, aliases
+                stack.extend(reversed(ordered_children(node)))
 
 
 @dataclass
 class _Scope:
-    owner: ast.Module | _Function | ast.ClassDef
+    owner: ast.Module | _Definition
     path: tuple[str, ...]
     parent: ChainMap[str, str]
     snapshot: dict[str, str] | None = None
@@ -280,12 +321,15 @@ class _Scope:
         # Classes execute immediately. Their methods close over the live, non-class namespace.
         base = ChainMap(self.snapshot) if self.snapshot is not None else self.parent
         aliases = base.new_child()
-        if isinstance(self.owner, _Function):
+        if isinstance(self.owner, _Function | ast.Lambda):
             aliases.update(dict.fromkeys(scope_bindings(self.owner), ""))
         closure = self.parent if self.snapshot is not None else aliases
         cls = ".".join((module, *self.path)) if self.snapshot is not None else ""
-        for node, current in bindings.scope_nodes(self.owner.body, aliases, closure if cls else None):
-            if isinstance(node, _Function | ast.ClassDef):
+        body = [self.owner.body] if isinstance(self.owner, ast.Lambda) else self.owner.body
+        for node, current in bindings.scope_nodes(body, aliases, closure if cls else None):
+            if isinstance(node, ast.Lambda):
+                yield _Scope(node, self.path, current, enclosing_class=self.enclosing_class)
+            elif isinstance(node, _Function | ast.ClassDef):
                 path = (*self.path, node.name)
                 if isinstance(node, ast.ClassDef):
                     snapshot = dict(base if cls else current)

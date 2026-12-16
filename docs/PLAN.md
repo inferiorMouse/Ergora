@@ -46,7 +46,7 @@ After an interruption, Autopilot can seal surviving writer evidence and retry a 
 
 Autopilot seals [committed changes and review coverage](delivery/graph-execution.md) and requires an audited decision to waive a binding slice budget.
 
-Reviewers can [audit a pinned revision](review/materials.md#audit-one-revision) for dependency cycles, module structure and optional commit-relative churn. The audit recognizes aliased type guards. Diff advisories disclose skipped test links and invalid Python after comment edits. [R4 source checks](delivery/foundation-hardening.md#offline-review-plans)
+Reviewers can [audit a pinned revision](review/materials.md#audit-one-revision) for dependency cycles, module structure and optional commit-relative churn. The audit retains runtime edges for ambiguous type guards. Diff advisories disclose skipped test links and invalid Python after comment edits. [R5 source checks, 441 passed](delivery/foundation-hardening.md#offline-review-plans)
 
 Reviewers can [plan large local diffs](review/materials.md#plan-a-large-review) and inspect runtime cycles, candidate provenance, test hygiene, near clones and configuration use. Mixed-language diffs disclose Python coverage limits and retain caller counts alongside bounded samples. [Source checks](delivery/foundation-hardening.md#offline-review-plans)
 

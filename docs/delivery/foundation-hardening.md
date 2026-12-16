@@ -18,9 +18,9 @@ The initial run encountered temporary directory cleanup errors on shared storage
 
 ## Offline review plans
 
-The [whole-revision audit](../review/materials.md#audit-one-revision) and diff planner exclude imports guarded by aliases of `typing.TYPE_CHECKING` from runtime cycles. The compaction index counts changed non-regular Python tests as omissions. Comment-only edits still require valid Python at both endpoints.
+The [whole-revision audit](../review/materials.md#audit-one-revision) and diff planner exclude only recognized type guards from runtime cycles. A conflicting binding anywhere in the file disqualifies the name even after a fresh import. Structural analysis retains call targets that agree across branches and distinguishes definition-time expressions from deferred bodies. The compaction index counts changed non-regular Python tests as omissions. Comment-only edits still require valid Python at both endpoints.
 
-R4 local source verification passed 413 tests across eight suites, including 50 slice and recovery tests. Ruff, extended complexity, Pyright and both code maps passed. Two 90-day audits of the same commit produced byte-identical summaries and details with empty standard error. Each summary was under 64 KiB and reported three directory cycles.
+R5 local source verification passed 441 tests across eight suites, including 83 topology tests and 50 slice and recovery tests. Ruff, extended complexity, Pyright and both code maps passed. Two 90-day audits of the same commit produced byte-identical summaries and details with empty standard error. Each summary was under 64 KiB and reported three directory cycles.
 
 Five read-only comparisons across two mixed-language repositories exercised the [bounded Python index](../review/materials.md#plan-a-large-review). Both previously failing heads disclosed 456 skipped files each. A ten-file change with no Python sources skipped the repository scan in under one second. Two larger indexes shrank from 9,094,154 and 51,489,372 bytes to 431,480 and 1,869,067 bytes. All 2,896 symbol classifications and caller counts matched the complete baseline lists. A packet over the byte ceiling still failed with a 301-byte diagnostic and split instructions.
 
