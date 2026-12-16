@@ -842,8 +842,8 @@ def _register_start_parser(ops: Any) -> None:
         help="Inference settings only. Restricted Codex leaves pass --ignore-user-config and require an explicit "
              "config for a custom provider. Native tool and permission settings are ignored.",
     )
-    start_cmd.add_argument("--no-project-skills", dest="project_skills", action="store_false", default=None,
-                           help="Skip automatic project Skills while retaining explicit --leaf-skill selections")
+    start_cmd.add_argument("--project-skills", action=argparse.BooleanOptionalAction, default=None,
+                           help="Enable or disable automatic project Skills while retaining explicit --leaf-skill selections")
     start_cmd.add_argument("--leaf-skill", action="append", metavar="LEAF=SELECTOR",
                            help="Attach a bundled <skill-id> or project:<name>@<sha256> to a full Agent leaf path (repeatable)")
     start_cmd.add_argument("--prior-review", help="For a follow-up structured engineering-review run, supply a settled prior run ID and a new --review-packet")
@@ -1165,10 +1165,7 @@ def _parse_leaf_skills(values: list[str]) -> dict[str, str | list[str]]:
 def _handle_start(state: State, args: Any) -> int:
     if bool(args.config is not None) == bool(args.profile is not None):
         raise ValueError("Provide either a config file path or --profile NAME (not both)")
-    stream_enabled = bool(getattr(args, "stream", False))
-    if args.json:
-        args.output_format, args.stream_format = "json", "ndjson"
-    stream_format = str(getattr(args, "stream_format", "human"))
+    stream_enabled, stream_format = args.stream, args.stream_format
     on_event = _build_stream_callback(stream_enabled, stream_format)
     overrides = {key: getattr(args, key, None) for key in ("goal", "mode", "wall_seconds", "max_concurrency",
                                                             "max_rounds", "review_packet", "preflight", "prior_review", "repo_view", "owner_receipts", "swap_review_models", "project_skills",
@@ -1310,6 +1307,10 @@ def _handle_runs(state: State, args: Any) -> int:
 
 def handle_autopilot(args: Any) -> int:
     """Dispatch ``ergora workflow autopilot`` subcommands."""
+    if args.operation == "start" and args.json:
+        if args.output_format == "human":
+            raise ValueError("--json conflicts with --format human")
+        args.output_format, args.stream_format = "json", "ndjson"
     if args.operation == "handoff":
         return _handle_handoff(args)
     if args.operation == "init":

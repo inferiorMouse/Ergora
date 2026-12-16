@@ -29,7 +29,9 @@ def is_optional_reference(uri: str, details: dict) -> bool:
         base = source.get("uri") if "definition" in source and source.get("optional_reference") is True else None
         if not isinstance(base, str) or not base.startswith("definitions/"):
             return False
-        if source.get("indexed_skill") is True and (uri == base or uri.startswith(base + "/")):
+        if source.get("indexed_skill") is True:
+            if not (base.startswith("definitions/shared-skills/") and uri.startswith(base + "/") and uri[len(base) + 1:]):
+                return False
             continue
         prefix = base + "/references/"
         if not uri.startswith(prefix) or not uri[len(prefix):]:

@@ -2,7 +2,25 @@
 
 import base64
 import json
+from dataclasses import asdict, dataclass
 from pathlib import Path
+
+from ergora.storage.assets import canonical_json_bytes
+
+
+@dataclass(frozen=True)
+class SkillBindings:
+    trees: dict
+    leaves: dict
+    indexed_leaves: list
+    indexed_only: dict
+
+    def write(self, directory: Path) -> None:
+        (directory / "bindings.json").write_bytes(canonical_json_bytes(asdict(self)))
+
+
+def rendered_bytes(item: dict, *, separator: bool = True) -> int:
+    return len(render_resource(item).encode("utf-8")) + (2 if separator else 0)
 
 
 def uri(name: str, digest: str) -> str:
@@ -42,7 +60,7 @@ def _indexed_only(raw: object, leaves: dict, indexed: list) -> dict:
     return raw
 
 
-def validated_bindings(directory: Path, bindings: object) -> tuple[dict, dict, list, dict]:
+def validated_bindings(directory: Path, bindings: object) -> SkillBindings:
     if not isinstance(bindings, dict) or set(bindings) != {"trees", "leaves", "indexed_leaves", "indexed_only"}:
         raise ValueError("Invalid frozen shared Skill bindings")
     trees, leaves, indexed = bindings["trees"], bindings["leaves"], bindings["indexed_leaves"]
@@ -56,4 +74,4 @@ def validated_bindings(directory: Path, bindings: object) -> tuple[dict, dict, l
         raise ValueError("Frozen shared Skill trees differ from their selected leaves")
     if {item.name for item in directory.iterdir()} != {"bindings.json", *trees}:
         raise ValueError("Frozen shared Skill inventory has missing or undeclared members")
-    return trees, leaves, indexed, _indexed_only(bindings["indexed_only"], leaves, indexed)
+    return SkillBindings(trees, leaves, indexed, _indexed_only(bindings["indexed_only"], leaves, indexed))

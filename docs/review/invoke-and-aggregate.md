@@ -34,6 +34,10 @@ Rotation uses reviewer-only workflows. Autopilot checks declared bindings in ord
 
 Use `--no-swap-review-models` or `routing.swap_review_models: false` to opt out. Use `--swap-review-models` or `routing.swap_review_models: true` to force rotation on untouched axes, even in the first round. Admission fails if a forced swap has no compatible alternative family.
 
+Timeout-only overrides preserve rotation. When routing overrides pin every axis, a forced swap fails. The `routing.allowed_backends` list constrains every Agent leaf, including initial reviews and other workflows. During automatic follow-up, a blocked or unavailable default can use a compatible permitted backend even when only one family remains.
+
+For HTTP follow-up, send `prior_review` with the previous run ID and `review_packet` with the JSON object from the new packet to `POST /api/autopilot/runs`. Server paths are rejected. The same project, baseline and candidate checks apply. With `--json` or `--stream-format ndjson`, CLI start errors produce one JSON event on stderr and exit with code 2.
+
 ### Recheck earlier objections
 
 ```sh

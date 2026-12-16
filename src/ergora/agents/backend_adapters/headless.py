@@ -16,7 +16,7 @@ def read_events(output: Path):
                 yield json.loads(line)
 
 
-def headless_turn(events: Iterable[object], event_key: str, opening_name: str, terminal_name: str) -> tuple[dict, dict]:
+def headless_turn(events: Iterable[object], event_key: str, opening_name: str, terminal_name: str, *, interrupted: bool = False) -> tuple[dict, dict]:
     opening = None
     terminal = None
     for event in events:
@@ -31,9 +31,9 @@ def headless_turn(events: Iterable[object], event_key: str, opening_name: str, t
             if opening is None or terminal is not None:
                 raise ValueError("Headless output contains an unexpected terminal event")
             terminal = event
-    if opening is None or terminal is None:
+    if opening is None or (terminal is None and not interrupted):
         raise ValueError("Headless output has no complete invocation and terminal event")
-    return opening, terminal
+    return opening, terminal or {}
 
 
 def check_headless_cwd(observed: object, request_cwd: Path) -> None:

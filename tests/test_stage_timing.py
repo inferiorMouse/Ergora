@@ -288,6 +288,18 @@ def test_missing_executable_records_pre_launch_startup_failure(tmp_path):
     assert observed["stage_timing"]["terminal_stage"] == "startup_failed"
 
 
+def test_no_output_silence_starts_at_launch_and_stops_at_exit(monkeypatch):
+    clock = iter([100.0, 103.0])
+    monkeypatch.setattr(agents, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    tracker = agents._StageTimingTracker("codex", "text-only")
+    tracker.on_launch(100.25)
+    tracker.on_exit(101.75)
+    timing = tracker.finalize({"status": "timed_out", "returncode": None})
+    assert timing["stages"]["startup"]["process_launched_offset_seconds"] == 0.25
+    assert timing["stages"]["last_output"] is None
+    assert timing["silent_tail_seconds"] == 1.5
+
+
 @pytest.fixture
 def check_silent_tail(monkeypatch):
     # Measure process lifetime independently of setup, teardown and the nominal timeout.
@@ -838,8 +850,10 @@ sys.stdout.flush()
 def test_silent_timeout_before_first_event_and_in_progress_read_tracking(tmp_path, check_silent_tail):
     state, _, prepared = _prepare_readonly_leaf(tmp_path, name="pre-event-and-inflight")
     silent_codex = _make_fake_codex(tmp_path, "import time\ntime.sleep(10)", name="silent-codex")
+    started = time.monotonic()
     run_silent = agent_runs.run_input(state, "demo", prepared, mode="text-only", timeout=1, codex_bin=str(silent_codex))
     assert run_silent["status"] == "timed_out"
+    assert started + 1.0 <= run_silent["deadline_monotonic"] <= time.monotonic()
     st = run_silent["stage_timing"]
     assert st["terminal_stage"] == "timed_out_before_first_event"
     assert st["stages"]["first_model_event"] is None

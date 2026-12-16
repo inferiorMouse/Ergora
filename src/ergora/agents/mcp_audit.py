@@ -336,7 +336,7 @@ def _collect_verified_spans(
             continue
         if uri in ranges:
             ranges[uri].append(span)
-        elif uri in optional_uris:
+        elif uri in optional_uris and span[1] > span[0]:
             optional_ranges.setdefault(uri, []).append(span)
     if missing_repo:
         raise ValueError("Repository read lacks intact native delivery")
@@ -345,14 +345,7 @@ def _collect_verified_spans(
     return ranges, optional_ranges
 
 
-def verify_reads(scope: dict, audit: bytes, *, delivered_output_digests: frozenset[str] | None = None) -> dict:
-    """Require continuous byte delivery of resources absent from the inline prompt.
-
-    The original invocation owns the scope/audit identities. When native delivery
-    digests are supplied, only server read responses matched to intact native
-    tool outputs earn coverage credit.
-    Inline instructions, context and SKILL.md are already in the sealed prompt.
-    """
+def _verified_reads(scope: dict, audit: bytes, delivered_output_digests: frozenset[str] | None) -> tuple[dict, dict, dict]:
     required: dict[str, dict[str, Any]] = {}
     optional_refs: dict[str, dict[str, Any]] = {}
     for uri, details in scope['files'].items():
@@ -368,6 +361,31 @@ def verify_reads(scope: dict, audit: bytes, *, delivered_output_digests: frozens
     if scope_digest is not None and any(event.get("scope_sha256") != scope_digest for event in events):
         raise ValueError("Read receipt belongs to a different task scope")
     ranges, optional_ranges = _collect_verified_spans(scope, events, required, optional_refs, delivered_output_digests)
+    optional_read = {
+        uri: {
+            'sha256': optional_refs[uri]['sha256'],
+            'size': int(optional_refs[uri]['size']),
+            'read_bytes': sum(e - s for s, e in mcp_paging.merge_byte_spans(intervals)),
+        }
+        for uri, intervals in sorted(optional_ranges.items())
+    }
+    return required, ranges, optional_read
+
+
+def optional_reads(scope: dict, audit: bytes, delivered_output_digests: frozenset[str] | None) -> dict:
+    """Authenticate delivered spans without claiming complete mandatory coverage."""
+    return _verified_reads(scope, audit, delivered_output_digests)[2]
+
+
+def verify_reads(scope: dict, audit: bytes, *, delivered_output_digests: frozenset[str] | None = None) -> dict:
+    """Require continuous byte delivery of resources absent from the inline prompt.
+
+    The original invocation owns the scope/audit identities. When native delivery
+    digests are supplied, only server read responses matched to intact native
+    tool outputs earn coverage credit.
+    Inline instructions, context and SKILL.md are already in the sealed prompt.
+    """
+    required, ranges, optional_read = _verified_reads(scope, audit, delivered_output_digests)
     coverage = {}
     missing: list[dict[str, Any]] = []
     for uri in sorted(ranges):
@@ -383,14 +401,6 @@ def verify_reads(scope: dict, audit: bytes, *, delivered_output_digests: frozens
             'Required scoped resource was not completely read: ' + missing[0]['uri'],
             missing=missing,
         )
-    optional_read = {
-        uri: {
-            'sha256': optional_refs[uri]['sha256'],
-            'size': int(optional_refs[uri]['size']),
-            'read_bytes': sum(e - s for s, e in mcp_paging.merge_byte_spans([(s, e) for s, e in intervals if e > s])),
-        }
-        for uri, intervals in sorted(optional_ranges.items())
-    }
     basis = ('Complete sealed inline material and intact native read responses matched to server receipts'
              if delivered_output_digests is not None
              else 'Complete sealed inline material and continuous successful native read responses')

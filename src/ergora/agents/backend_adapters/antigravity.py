@@ -1224,8 +1224,7 @@ class AntigravityBackend(HeadlessCliBackend):
 
     @staticmethod
     def _check_event_conversation(event: dict, identity: str) -> None:
-        top_cid = event.get("conversation_id")
-        if top_cid is not None and top_cid != identity:
+        if (top_cid := event.get("conversation_id")) is not None and top_cid != identity:
             raise ValueError("Antigravity event belongs to an unknown conversation")
         if event.get("event") == "step_update":
             step = event.get("step_update")
@@ -1234,18 +1233,19 @@ class AntigravityBackend(HeadlessCliBackend):
                 raise ValueError("Antigravity step_update belongs to an unknown conversation")
 
     @classmethod
-    def native_read_output_digests(cls, output: Path) -> frozenset[str]:
+    def native_read_output_digests(cls, output: Path, *, interrupted: bool = False) -> frozenset[str]:
         """Collect canonical digests of intact DONE mcp_ergora_task_read outputs from stdout.txt."""
         try:
             raw = read_regular_bytes(output / "stdout.txt", max_bytes=_AGY_MAX_TRANSCRIPT_BYTES, reject_symlink_ancestors=True)
             events = list(provider_events(raw))
         except (OSError, ValueError, RecursionError) as error:
             raise ValueError("Antigravity native read transcript is missing or invalid") from error
-        opening, terminal = headless_turn(events, "event", "init", "result")
+        opening, terminal = headless_turn(events, "event", "init", "result", interrupted=interrupted)
         identity = opening.get("conversation_id")
         result = terminal.get("result")
-        if (not isinstance(identity, str) or not identity or not isinstance(result, dict)
-                or result.get("conversation_id") != identity or result.get("status") != "SUCCESS"):
+        if (not isinstance(identity, str) or not identity
+                or (terminal and (not isinstance(result, dict) or result.get("conversation_id") != identity))
+                or (not interrupted and (not isinstance(result, dict) or result.get("status") != "SUCCESS"))):
             raise ValueError("Antigravity transcript lacks a valid completed conversation")
         digests: set[str] = set()
         in_turn = False
@@ -1259,10 +1259,10 @@ class AntigravityBackend(HeadlessCliBackend):
                 digests.add(digest)
         return frozenset(digests)
 
-    def delivered_task_mcp_read_digests(self, output: Path, scope: dict) -> frozenset[str] | None:
+    def delivered_task_mcp_read_digests(self, output: Path, scope: dict, *, interrupted: bool = False) -> frozenset[str] | None:
         if "max_response_bytes" not in scope:
             return None
-        return self.native_read_output_digests(output)
+        return self.native_read_output_digests(output, interrupted=interrupted)
 
     def task_prompt_framing_bytes(self, mode: str, tools: list[str]) -> int:
         notice = _workspace_task_notice if mode == "workspace-task-mcp" else _task_notice

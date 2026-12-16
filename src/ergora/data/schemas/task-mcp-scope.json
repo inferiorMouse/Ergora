@@ -120,6 +120,7 @@
   "$defs": {
     "digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
     "definitionSource": {
+      "dependentRequired": {"indexed_skill": ["optional_reference"]},
       "type": "object", "additionalProperties": false,
       "required": ["instance", "definition", "resource_id", "path", "uri"],
       "properties": {

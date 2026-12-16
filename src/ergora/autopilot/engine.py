@@ -490,26 +490,6 @@ def _admit_topology(stub_run, previewed, bundled):
     return slots, kind
 
 
-def _swap_review_models(config: dict, previewed: dict, prior_rounds: list[dict] | None = None) -> list[dict]:
-    routing = config["routing"]
-    swap = routing.get("swap_review_models")
-    if swap is False:
-        return [{"code": "review_rotation_disabled", "severity": "info", "message": "Reviewer rotation disabled"}]
-    if not swap and not prior_rounds:
-        return []
-    targets, skipped = _provenance.plan_rotation(previewed, routing, prior_rounds[-1] if prior_rounds else {})
-    diagnostics = []
-    if skipped:
-        message = "Review rotation skipped " + ", ".join(skipped) + " (" + "; ".join(sorted(set(skipped.values()))) + ")"
-        if swap:
-            raise ValueError(message)
-        diagnostics.append({"code": "review_rotation_skipped", "severity": "warning", "message": message, "axes": skipped})
-    if targets:
-        reason = "Explicit routing.swap_review_models" if swap else "Automatic follow-up review model rotation"
-        diagnostics.append(_provenance.apply_rotation(routing, targets, reason))
-    return diagnostics
-
-
 def _round_options(previewed, config, leaves, opts, timeouts):
     if "feedback_node" in config.get("loop", {}) and not any(item["kind"] == "agent" and item["path"] == config["loop"]["feedback_node"]
                                     for item in previewed["instances"]):
@@ -660,7 +640,7 @@ def _unsupported_override_paths(overrides: dict, leaves: list[dict]) -> set[str]
     paths = {leaf["path"] for leaf in leaves}
     return {
         path for path, fields in overrides.items() if path not in paths and (
-            fields.keys() - profiles.TIMEOUT_FIELDS or not any(leaf.startswith(path + "/") for leaf in paths)
+            profiles.has_route_override(fields) or not any(leaf.startswith(path + "/") for leaf in paths)
         )
     }
 
@@ -809,8 +789,7 @@ def _freeze_execution_capabilities(admission: dict, bound: graph_bindings.BoundR
     for path, row in bound.tool_bindings.items():
         if row["capability"] == "job.local":
             intent = row["intent"]
-            rows[path] = {"requested": intent.get("isolation"), "effective": intent.get("qualified_cpu_profile", "host"),
-                          **({"requested_network_isolated": True} if intent.get("network_isolated") else {})}
+            rows[path] = {"requested": intent.get("isolation"), "effective": intent.get("qualified_cpu_profile", "host")}
             operations.add("resource_limits")
     if operations:
         matrix = execution_capability_matrix(strict_acceptance_enforced="strict_acceptance" in operations)
@@ -876,14 +855,30 @@ def _validate_review_candidate(config: dict, graph: dict, context: dict) -> None
         raise ValueError("Re-review requires an unchanged baseline and requirements with a new candidate")
 
 
-def _bind_budget(stub_run: dict, kind: str, limit: int) -> None:
-    config, effective_leaves = stub_run["config"], stub_run["leaves"]
-    profiles.bind_workflow_budget(config, kind)
-    budget = config["budget"]
-    if ("max_concurrency" in budget["defaulted_fields"] and limit > profiles.DEFAULT_MAX_CONCURRENCY
-            and _projections.is_reviewer_only_workflow(stub_run)
-            and all(leaf["readonly_safe"] and "capability" not in leaf for leaf in effective_leaves)):
-        budget["max_concurrency"] = min(limit, profiles.MAX_MAX_CONCURRENCY)
+def _review_concurrency(stub_run: dict, previewed: dict) -> int:
+    """Inherit a larger grant only for independent reviewers with no shared serial scope."""
+    leaves = stub_run["leaves"]
+    grant = previewed["grant"]
+    limit = min(grant["limits"]["concurrency"], profiles.MAX_MAX_CONCURRENCY)
+    if (limit <= profiles.DEFAULT_MAX_CONCURRENCY or grant["permissions"]["write"]
+            or not _projections.is_reviewer_only_workflow(stub_run)
+            or any(not leaf["readonly_safe"] or "capability" in leaf for leaf in leaves)
+            or any(n["permissions"]["write"] for n in previewed["instances"] if n["kind"] == "workflow")):
+        return profiles.DEFAULT_MAX_CONCURRENCY
+    ancestors = graph_contracts.ancestors_map(leaves)
+    serial = {leaf["path"]: {scope["path"] for scope in leaf.get("concurrency_scopes", ()) if scope["limit"] == 1}
+              for leaf in leaves}
+    if any(a != b and a not in ancestors[b] and b not in ancestors[a] and not serial[a] & serial[b]
+           for a in ancestors for b in ancestors):
+        return limit
+    return profiles.DEFAULT_MAX_CONCURRENCY
+
+
+def _validate_routes(config: dict, bound: graph_bindings.BoundRoundOptions) -> None:
+    routing = config["routing"]
+    for path, pin in bound.leaf_bindings.items():
+        _provenance.require_allowed_backend(routing, path, pin["binding"]["tool"])
+    _routing.validate_codex_routing(config, bound.bindings)
 
 
 def _prepare_start_admission(
@@ -904,7 +899,7 @@ def _prepare_start_admission(
     admission_meta = _initial_admission_meta(previewed["root"], effective_leaves, preset_map)
     stub_run = _admission_stub_run(config, effective_leaves, admission=admission_meta)
     slots, kind = _admit_topology(stub_run, previewed, bundled)
-    _bind_budget(stub_run, kind, grant["limits"]["concurrency"])
+    profiles.bind_workflow_budget(config, kind, default_concurrency=_review_concurrency(stub_run, previewed))
     benchmark_grant = config.get("loop", {}).get("benchmark")
     base_resolved_checkpoints = _checkpoints.resolve_checkpoint_map(config["checkpoints"], effective_leaves)
     effective_checkpoints = _apply_runtime_checkpoint_overrides(base_resolved_checkpoints, config, effective_leaves, opts)
@@ -918,7 +913,7 @@ def _prepare_start_admission(
     _check_review_inputs(stub_run, opts)
     # Resolve verified history before routes, and freeze evidence only after modes are known.
     initial_context = _admit_review_context(state, opts, config, previewed)
-    rotation_diags = _swap_review_models(config, previewed, initial_context.get("prior_review"))
+    rotation_diags = _provenance.rotate_review_models(config, previewed, initial_context.get("prior_review"))
     _validate_override_paths(config, effective_leaves)
     timeouts = profiles.resolve_timeouts(config, effective_leaves, previewed["instances"], preset_map, kind)
     options = _round_options(previewed, config, effective_leaves, opts, timeouts)
@@ -934,7 +929,7 @@ def _prepare_start_admission(
                   for leaf in effective_leaves}
     overrides = config["routing"]["node_overrides"]
     options = replace(options, review_packet=packet, mode=config["mode"], modes=leaf_modes,
-                      report_effort=any(fields.keys() - profiles.TIMEOUT_FIELDS for fields in overrides.values()))
+                      report_effort=any(profiles.has_route_override(fields) for fields in overrides.values()))
     owner_clock = _owner_receipts.admit(state.root, config, effective_leaves, opts, leaf_modes)
     root_inputs = config["inputs"]["extra"]
     if benchmark_grant:
@@ -952,7 +947,7 @@ def _prepare_start_admission(
             raise detailed from error
         raise
     routes = bound.bindings
-    _routing.validate_codex_routing(config, routes)
+    _validate_routes(config, bound)
     evidence_trust, trust_diags = _admit_evidence_trust(initial_context)
     flow_map_reqs, flow_map_diags = _build_flow_map_requirements(effective_leaves, initial_context)
     workspace_requested = any(
@@ -967,13 +962,12 @@ def _prepare_start_admission(
         routes,
         _snapshots.AdmissionSections(
             workspace_requested=workspace_requested,
-            diagnostics=[*mode_diags, *flow_map_diags, *trust_diags, *skill_diagnostics],
+            diagnostics=[*mode_diags, *flow_map_diags, *trust_diags, *skill_diagnostics, *rotation_diags],
             metadata=admission_meta,
             flow_map_requirements=flow_map_reqs,
             evidence_trust=evidence_trust,
         ),
     )
-    admission["diagnostics"].extend(rotation_diags)
     _admission.record_skill_attachments(admission, mandatory_skills, optional_skills)
     _bind_revision_target(admission, config, bundled.get("revise_from", slots.planner if slots else None), effective_leaves)
     admission.update(configured_max_concurrency=config["budget"]["max_concurrency"], effective_max_concurrency=bound.concurrency)

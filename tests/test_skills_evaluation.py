@@ -2091,7 +2091,7 @@ def test_project_skill_activation_events_and_cli(skill_project, capsys):
     assert cli.main([*command, "import", "demo", str(source)]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["active_head"] and result["activation"] == "index" and result["digest"] == baseline["digest"]
-    assert result["applies_to"] == "general-non-review-workflows"
+    assert result["applies_to"] == {} and "non-review" in result["hint"]
     assert "ergora project skill deactivate demo test-skill" in result["hint"] and "--no-project-skills" in result["hint"]
     assert cli.main([*command, "deactivate", "demo", "test-skill", "--reason", "Pause"]) == 0
     assert json.loads(capsys.readouterr().out)["revision"] == 2
@@ -2099,10 +2099,63 @@ def test_project_skill_activation_events_and_cli(skill_project, capsys):
     assert not head["active"] and head["digest"] == baseline["digest"]
     with pytest.raises(ValueError, match="Active skill changed"):
         skill_assets.activate(state, "demo", "test-skill", expected_revision=1)
-    assert cli.main([*command, "activate", "demo", "test-skill"]) == 0
+    before = skill_assets.versions(state, "demo")
+    assert cli.main([*command, "deactivate", "demo", "test-skill", "--expected-revision", "1"]) == 2
+    assert "Active skill changed" in capsys.readouterr().err
+    assert skill_assets.versions(state, "demo") == before
+    assert cli.main([*command, "activate", "demo", "test-skill", "--expected-revision", "2"]) == 0
     assert json.loads(capsys.readouterr().out)["action"] == "activate"
     skill_assets.deactivate(state, "demo", "test-skill", expected_revision=3)
     skill_assets.rollback(state, "demo", "test-skill", baseline["digest"], 4, "Restore")
     versions = skill_assets.versions(state, "demo")
     assert versions["active"][0]["active"] and versions["active"][0]["revision"] == 5
     assert [e["action"] for e in versions["history"]] == ["rollback", "deactivate", "activate", "deactivate", "baseline"]
+
+@pytest.mark.parametrize("field", ["activaton: manual", "applies_too: {roles: [reviewer]}"])
+def test_unknown_skill_scope_keys_fail_before_publication(skill_project, field):
+    state, _, source, _, _ = skill_project
+    text = f"---\nname: test-skill\ndescription: Demo\n{field}\n---\nBody"
+    (source / "SKILL.md").write_text(text)
+    before = skill_assets.versions(state, "demo")
+    with pytest.raises(ValueError, match="Unknown Skill frontmatter keys"):
+        skill_assets.parse_metadata(text)
+    with pytest.raises(ValueError, match="Unknown Skill frontmatter keys"):
+        skill_assets.import_bundle(state, "demo", source)
+    assert skill_assets.versions(state, "demo") == before
+
+
+@pytest.mark.parametrize("activation", ["manual", "eager"])
+def test_import_hint_matches_activation(skill_project, activation, capsys):
+    from ergora.interfaces import cli
+
+    state, _, source, _, _ = skill_project
+    scope = {"roles": ["reviewer"]} if activation == "eager" else {}
+    (source / "SKILL.md").write_text(f"---\nname: test-skill\ndescription: Demo\nactivation: {activation}\n"
+                                     f"applies_to: {json.dumps(scope)}\n---\nRule")
+    assert cli.main(["--home", str(state.root), "project", "skill", "import", "other", str(source)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["applies_to"] == scope and result["activation"] == activation
+    hint = result["hint"]
+    if activation == "manual":
+        assert "Manual only" in hint and f"project:test-skill@{result['digest']}" in hint
+        assert "deactivate" not in hint and "non-review" not in hint and "--no-project-skills" not in hint
+    else:
+        assert "Matching leaves" in hint and "--no-project-skills" in hint and "deactivate" in hint
+
+
+def test_unmigrated_skill_head_defaults_to_index_on_admission(skill_project):
+    from ergora.autopilot import engine
+
+    state, _, _, baseline, _ = skill_project
+    legacy = dict(baseline)
+    del legacy["activation"]
+    with state.transaction() as db:
+        db.execute("INSERT OR REPLACE INTO skill_versions VALUES (?, ?, ?)", ("demo", legacy["digest"], json.dumps(legacy)))
+    head, = skill_assets.versions(state, "demo")["active"]
+    assert head["activation"] == "index" and head["active"]
+    config = {"project": "demo", "workflow": "evidence-report", "mode": "text-only", "goal": "Analyze"}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    skipped, = [d for d in run["admission"]["diagnostics"] if d["code"] == "project_skills_require_task_mcp"]
+    assert skipped["names"] == ["test-skill"]
+    with pytest.raises(ValueError, match="Unknown project:"):
+        skill_assets.deactivate(state, "missing", "test-skill")

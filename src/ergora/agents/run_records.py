@@ -12,6 +12,9 @@ from typing import Any
 import ergora.agents.backends as agent_backends
 import ergora.agents.invocation as agents
 import ergora.evidence.agent_sources as agent_sources
+from ergora.agents import mcp_audit, mcp_scope, run_delivery
+from ergora.definitions import workflows
+from ergora.evidence import mcp_cleanup
 from ergora.storage.assets import is_link, publish_directory
 from ergora.storage.state import State, now
 
@@ -83,7 +86,64 @@ def _record_pre_launch_stage_timing(
         document.pop("stage_timing_sha256", None)
 
 
+def _seal_failed_reads(state: State, document: dict) -> None:
+    native = document.get("task_mcp")
+    if not native or "native" in native or "preflight" not in native:
+        return
+    audit = state.root / "runs" / (document["id"] + ".mcp-native.jsonl")
+    # Failure can precede server startup. Never replace the original error with a missing receipt.
+    with suppress(OSError, ValueError):
+        native["native"] = mcp_audit.verify_native(
+            audit, native["scope"]["sha256"], expected_tools=document["policy"]["capabilities"]["task_mcp"]["tools"],
+        )
+
+
+def verified_failed_reads(state: State, project: str, parent: str, dispatch: dict) -> dict:
+    """Reopen failed native deliveries under the dispatch's original leaf and grant."""
+    attempt = dispatch["agent_run_id"]
+    record = agent_sources.find_run(state, project, attempt)
+    if record is None or not (record.get("task_mcp") or {}).get("native"):
+        return {}
+    if record["status"] not in ("failed", "timed_out", "cancelled"):
+        raise ValueError("Expected a failed Task MCP attempt")
+    directory = state.root / "runs"
+    path = directory / f"{attempt}.scope.json"
+    native = record["task_mcp"]
+    digest = native["scope"]["sha256"]
+    scope = mcp_cleanup.read_scope(path, digest)
+    prepared = workflows.inspect_input(directory / f"{attempt}.input", material=True,
+                                        expected_digest=dispatch["input_digest"], expected_owner=record.get("inventory_root"))
+    _verify_failed_scope(record, prepared, scope, dispatch, parent)
+    mcp_scope.verify_input_inventory(prepared, scope, path)
+    audit = directory / f"{attempt}.mcp-native.jsonl"
+    raw = mcp_audit.read_audit(audit)
+    receipt = mcp_audit.native_receipt(raw, audit, digest, expected_tools=scope["tools"])
+    if not mcp_audit.same_receipt(native["native"], receipt, audit):
+        raise ValueError("Task MCP native audit differs from the recorded receipt")
+    adapter = agent_backends.for_binding(record["binding"])
+    delivered = adapter.delivered_task_mcp_read_digests(
+        directory / attempt, scope, interrupted=not record.get("host_validation"),
+    )
+    return mcp_audit.optional_reads(scope, raw, delivered)
+
+
+def _verify_failed_scope(record, prepared, scope, dispatch, parent):
+    envelope = prepared.get("leaf_envelope") or {}
+    external = {**scope.get("external_artifacts", {}), **scope.get("packet_files", {})}
+    grant = run_delivery.task_mcp_grant_digest(external_artifacts=external, repo_view=scope.get("repo_view"))
+    if (record.get("kind") != "composition-agent-run" or record.get("formal_execution_authorized") is not False
+            or record["policy"]["mode"] != dispatch["mode"] or record["input_request"] != prepared["request"]
+            or record["input_digest"] != prepared["digest"] or scope["input_digest"] != prepared["digest"]
+            or scope["run_id"] != record["id"] or scope["instance"] != dispatch["node"]
+            or prepared["request"]["instance"] != dispatch["node"] or envelope.get("parent_run_id") != parent
+            or envelope.get("dispatch_round") != dispatch["round"]
+            or grant != (dispatch.get("grant_sha256") or run_delivery.task_mcp_grant_digest())):
+        raise ValueError("Failed Task MCP scope differs from the original dispatch")
+
+
 def _store(state: State, document: dict) -> None:
+    if document.get("status") in ("failed", "timed_out", "cancelled"):
+        _seal_failed_reads(state, document)
     with state.transaction() as db:
         written = db.execute("INSERT INTO agent_runs VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET document=excluded.document "
                              "WHERE agent_runs.project=excluded.project",

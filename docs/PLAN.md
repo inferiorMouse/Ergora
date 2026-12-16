@@ -6,7 +6,7 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
-[Project Skills and reviewer rotation](delivery/graph-execution.md#project-skills-and-reviewer-rotation) freezes per-leaf indexes and routes, records verified reads and reports isolation downgrades. Local source checks passed. Publication and rollout remain separate.
+[Project Skills and reviewer rotation](delivery/graph-execution.md#project-skills-and-reviewer-rotation) now accounts for failed and retried reads, caps automatic selections against the full bundle and checks all admitted backends. Step 4 R1 passed local source checks. Publication and rollout remain separate.
 
 [Plan A round 3 remediation](delivery/graph-execution.md#plan-a-round-3-remediation) binds inherited review history at admission, commits decisions with their journal and requires verified cumulative file changes for repair cards. [Test governance Phase 1](delivery/bundled-presets.md#test-governance-phase-1) tracks the current baseline. Local source and bilingual documentation checks passed. Four-axis review remains pending.
 

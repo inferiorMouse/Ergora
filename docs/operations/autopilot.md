@@ -73,11 +73,11 @@ Keep private framework or infrastructure notes in a Skill directory outside the 
 ergora project skill import demo-opt ../local-guide
 ```
 
-The first import activates the baseline. Later candidates replace the head only on adoption. The default `activation: index` adds a one-line description to Task MCP leaves, up to 12 entries and 4096 bytes per leaf. The body and every attachment are optional reads. Unread entries stay out of Skill exposure records. Text-only leaves report skipped entries.
+The first import activates the baseline. Later candidates replace the head only on adoption. The default `activation: index` adds a one-line description to Task MCP leaves, up to 12 entries and 4096 bytes per leaf. The body and every attachment are optional reads. Unread entries stay out of Skill exposure records. Text-only leaves report skipped entries. Only verified reads that delivered bytes count, including reads before a failure or retry. The 10 MB manifest limit covers the definitions, compiled materials and each distinct Skill tree. If automatic selection would exceed it, admission reports `project_skill_budget_capped` and skips the excess.
 
 Use frontmatter such as `applies_to: {workflows: [engineering-review], roles: [reviewer], leaves: [root/correctness]}`. Any value within a dimension can match and every specified dimension must match. Reviewer-only workflows require an explicit scope for automatic selection. Blind proposers are excluded. Use `activation: eager` to attach instructions within the automatic prompt budget. It requires a scope. Use `activation: manual` for explicit bindings only.
 
-Pause automatic selection with `ergora project skill deactivate demo-opt local-guide` and resume with `activate`. Use `--no-project-skills` for one run or `project_skills: false` in a profile. Explicit bindings still apply.
+Pause automatic selection with `ergora project skill deactivate demo-opt local-guide` and resume with `activate`. Both commands accept `--expected-revision` from the current head and reject stale changes. Use `--no-project-skills` for one run or `project_skills: false` in a profile. Use `--project-skills` to enable automatic selection for one run. Explicit bindings still apply.
 
 Set `DIGEST` to the full `digest` from the import (64 lowercase hex digits) before starting `engineering-review` in the same project.
 

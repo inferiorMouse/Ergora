@@ -23,6 +23,10 @@ INPUT_LIMIT = 1_048_576
 MAX_TREE_BYTES = 10_000_000
 
 
+class BundleCapacityError(ValueError):
+    """The combined tree exceeds its byte or file count limit."""
+
+
 class WindowsReparsePointError(ValueError):
     """The opened Windows handle names a reparse point."""
 
@@ -1097,16 +1101,15 @@ def inventory_tree(directory: Path, *, label: str = "Skill", max_directories: in
                     raise ValueError(f"{label} bundle exceeds directory count or depth limit")
             elif stat.S_ISREG(details.st_mode):
                 if len(files) >= 500:
-                    raise ValueError(f"{label} bundle exceeds 10 MB / 500 files")
+                    raise BundleCapacityError(f"{label} bundle exceeds 10 MB / 500 files")
                 size, digest, executable_bits = _hash_regular_entry(
                     path, label=label, max_bytes=MAX_TREE_BYTES - total,
                     strict=reject_symlink_ancestors, dir_fd=dir_fd,
                 )
                 total += size
                 if total > MAX_TREE_BYTES:
-                    raise ValueError(f"{label} bundle exceeds 10 MB / 500 files")
-                files[path.relative_to(directory).as_posix()] = {
-                    "sha256": digest, "executable_bits": executable_bits}
+                    raise BundleCapacityError(f"{label} bundle exceeds 10 MB / 500 files")
+                files[path.relative_to(directory).as_posix()] = {"sha256": digest, "executable_bits": executable_bits}
             else:
                 raise ValueError(f"{label} bundles cannot contain special files: {path.name}")
     files = dict(sorted(files.items()))

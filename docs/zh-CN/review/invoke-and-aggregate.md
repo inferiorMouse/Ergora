@@ -34,6 +34,10 @@ Round 1 审查（2+2 四轴） -> 外部执行器修复剩余 P0/P1 -> Round 2 �
 
 用 `--no-swap-review-models` 或 `routing.swap_review_models: false` 关闭轮换。用 `--swap-review-models` 或 `routing.swap_review_models: true` 强制交换未覆盖的轴，首轮也可使用。强制交换缺少可用的兼容家族时，准入会失败。
 
+只覆盖超时时间时仍可轮换。所有轴均已指定路由时，强制轮换会失败。`routing.allowed_backends` 限制所有智能体叶节点，包括首轮审查和其他工作流。自动复审时，若默认后端被禁用或不可用，即使仅剩一个家族，系统也可选用许可范围内的兼容后端。
+
+通过 HTTP 发起复审时，向 `POST /api/autopilot/runs` 提交上一轮运行 ID `prior_review` 和新材料包的 JSON 对象 `review_packet`。接口拒绝服务器路径，并沿用项目、基线和候选检查。命令行启动时指定 `--json` 或 `--stream-format ndjson`，启动错误会以一条 JSON 事件写入标准错误，退出码为 2。
+
 ### 复核既有异议
 
 ```sh

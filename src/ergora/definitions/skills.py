@@ -5,6 +5,7 @@ import json
 import re
 import shutil
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 from ergora.configuration.document_yaml import load_document_yaml
@@ -19,6 +20,10 @@ def _valid_name(name: object) -> bool:
 def _check_project_name(name: str) -> None:
     if name.startswith("ergora-"):
         raise ValueError("The ergora- prefix is reserved for bundled Skills")
+
+
+def project_selector(name: str, digest: str) -> str:
+    return f"project:{name}@{digest}"
 
 
 def parse_leaf_selector(selector: object) -> tuple[str, str | None]:
@@ -114,6 +119,10 @@ def parse_metadata(text: str) -> dict:
     frontmatter = load_document_yaml(text[4:].split("\n---\n", 1)[0], "skill YAML frontmatter")
     if not isinstance(frontmatter, dict):
         raise ValueError("Skill frontmatter must be a mapping")
+    supported = {"name", "description", "license", "compatibility", "metadata", "allowed-tools",
+                 "optional_references", "activation", "applies_to"}
+    if unknown := frontmatter.keys() - supported:
+        raise ValueError(f"Unknown Skill frontmatter keys: {sorted(unknown)}")
     name = frontmatter.get("name")
     description = frontmatter.get("description")
     if not _valid_name(name) or not isinstance(description, str) or not 1 <= len(description) <= 1024:
@@ -140,7 +149,7 @@ def versions(state: State, project_id: str, *, heads_only: bool = False) -> dict
             head = dict(row)
             version = json.loads(head.pop("document"))
             head.update(active=json.loads(head.pop("latest") or "{}").get("action") != "deactivate",
-                        activation=version["activation"], description=version["description"], applies_to=version.get("applies_to", {}))
+                        activation=version.get("activation", "index"), description=version["description"], applies_to=version.get("applies_to", {}))
             active.append(head)
         if heads_only:
             return {"active": active}
@@ -151,30 +160,46 @@ def versions(state: State, project_id: str, *, heads_only: bool = False) -> dict
                     "SELECT document FROM skill_events WHERE project=? ORDER BY rowid DESC", (project_id,))]}
 
 
-def _set_active(state: State, project_id: str, name: str, change: dict, expected_revision: int | None) -> dict:
-    if not change["reason"].strip():
-        raise ValueError("A reason is required to change Skill activation")
-    with state.transaction() as db:
-        head = db.execute("SELECT digest,revision FROM skill_heads WHERE project=? AND name=?", (project_id, name)).fetchone()
-        if head is None:
-            raise ValueError(f"Unknown project Skill: {name}")
-        if expected_revision is not None and head["revision"] != expected_revision:
-            raise ValueError("Active skill changed; reload the current revision")
-        revision = head["revision"] + 1
-        event = {**change, "from": head["digest"], "to": head["digest"], "revision": revision, "at": now()}
-        db.execute("UPDATE skill_heads SET revision=? WHERE project=? AND name=?", (revision, project_id, name))
-        db.execute("INSERT INTO skill_events VALUES (?, ?, ?)", (project_id, name, json.dumps(event)))
-    return event
+@dataclass(frozen=True)
+class _SkillActivation:
+    state: State
+
+    def _set_active(self, project_id: str, name: str, action: str, reason: str | None, expected_revision: int | None) -> dict:
+        self.state.project(project_id)
+        if reason is None:
+            reason = f"Operator {action}d project skill"
+        if not reason.strip():
+            raise ValueError("A reason is required to change Skill activation")
+        with self.state.transaction() as db:
+            head = db.execute("SELECT digest,revision FROM skill_heads WHERE project=? AND name=?", (project_id, name)).fetchone()
+            if head is None:
+                raise ValueError(f"Unknown project Skill: {name}")
+            if expected_revision is not None and head["revision"] != expected_revision:
+                raise ValueError("Active skill changed; reload the current revision")
+            revision = head["revision"] + 1
+            event = {"action": action, "reason": reason, "from": head["digest"], "to": head["digest"], "revision": revision, "at": now()}
+            db.execute("UPDATE skill_heads SET revision=? WHERE project=? AND name=?", (revision, project_id, name))
+            db.execute("INSERT INTO skill_events VALUES (?, ?, ?)", (project_id, name, json.dumps(event)))
+        return event
 
 
-def deactivate(state: State, project_id: str, name: str, reason: str = "Operator deactivated project skill",
+def deactivate(state: State, project_id: str, name: str, reason: str | None = None,
                *, expected_revision: int | None = None) -> dict:
-    return _set_active(state, project_id, name, {"action": "deactivate", "reason": reason}, expected_revision)
+    return _SkillActivation(state)._set_active(project_id, name, "deactivate", reason, expected_revision)
 
 
-def activate(state: State, project_id: str, name: str, reason: str = "Operator activated project skill",
+def activate(state: State, project_id: str, name: str, reason: str | None = None,
              *, expected_revision: int | None = None) -> dict:
-    return _set_active(state, project_id, name, {"action": "activate", "reason": reason}, expected_revision)
+    return _SkillActivation(state)._set_active(project_id, name, "activate", reason, expected_revision)
+
+
+def import_hint(version: dict) -> str:
+    name, project = version["name"], version["project"]
+    if version.get("activation") == "manual":
+        return f"Manual only. Use --leaf-skill PATH={project_selector(name, version['digest'])}"
+    scope = "Matching leaves" if version.get("applies_to") else "General non-review workflows"
+    return (f"{scope} when active. To opt out, run ergora project skill deactivate {project} {name} "
+            "or use --no-project-skills for one run")
 
 
 def get(state: State, project_id: str, digest: str) -> dict:

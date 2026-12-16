@@ -2,8 +2,10 @@
 
 import asyncio
 import hashlib
+import importlib.util
 import json
 import os
+import sys
 from copy import deepcopy
 from pathlib import Path
 
@@ -20,6 +22,10 @@ from ergora.evidence import mcp_cleanup
 from ergora.improvement import retrospectives
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import State
+
+requires_task_mcp = pytest.mark.skipif(
+    sys.platform != "linux" or importlib.util.find_spec("mcp") is None, reason="Native Task MCP requires Linux or WSL2 and the MCP SDK",
+)
 
 
 def _write_skill(directory: Path, name: str, *, optional_refs: list[str] | None = None,
@@ -114,6 +120,31 @@ def test_metadata_and_retrospective_reject_missing_and_symlinked_optional_refere
             skills.metadata(sym_root)
 
 
+def _check_optional_listing(view, card_a_uri, card_empty_uri, mandatory_uri):
+    # Compact (<65536B) MCP tool metadata also surfaces optional_reference=true guidance for Antigravity scopes.
+    if importlib.util.find_spec("mcp") is not None:
+        tools = asyncio.run(task_mcp._build_server(view).list_tools())
+        descriptions = {tool.name: tool.description or "" for tool in tools}
+        assert "optional_reference=true" in descriptions["list"]
+        assert "optional_reference=true" in descriptions["read"]
+
+    listed, offset = [], 0
+    while offset is not None:
+        page = view.list(offset=offset)
+        listed.extend(page["files"])
+        offset = page["next_offset"]
+    by_uri = {item["uri"]: item for item in listed}
+    assert by_uri[card_a_uri]["inlined_in_prompt"] is False and by_uri[card_a_uri]["optional_reference"] is True
+    assert by_uri[card_empty_uri]["inlined_in_prompt"] is False and by_uri[card_empty_uri]["optional_reference"] is True
+    assert by_uri[mandatory_uri]["inlined_in_prompt"] is False and "optional_reference" not in by_uri[mandatory_uri]
+
+    # Observable read paging: reading mandatory.md drops required_remaining to 0 without counting optional cards.
+    card_page = view.read(card_a_uri, start_line=2, end_line=2)
+    assert card_page["content"] == "Line two detail.\n" and "unread_ranges" not in card_page
+    mand_page = view.read(mandatory_uri)
+    assert mand_page["required_remaining"] == 0 and mand_page["next_required"] is None
+
+
 def test_project_skill_optional_references_end_to_end_scope_audit_and_text_only(tmp_path):
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
@@ -195,27 +226,7 @@ def test_project_skill_optional_references_end_to_end_scope_audit_and_text_only(
     scope_doc = json.loads(scope_path.read_text(encoding="utf-8"))
     view = mcp_view.ResourceView.load(scope_path, frozen["sha256"])
 
-    # Compact (<65536B) MCP tool metadata also surfaces optional_reference=true guidance for Antigravity scopes.
-    tools = asyncio.run(task_mcp._build_server(view).list_tools())
-    descriptions = {tool.name: tool.description or "" for tool in tools}
-    assert "optional_reference=true" in descriptions["list"]
-    assert "optional_reference=true" in descriptions["read"]
-
-    listed, offset = [], 0
-    while offset is not None:
-        page = view.list(offset=offset)
-        listed.extend(page["files"])
-        offset = page["next_offset"]
-    by_uri = {item["uri"]: item for item in listed}
-    assert by_uri[card_a_uri]["inlined_in_prompt"] is False and by_uri[card_a_uri]["optional_reference"] is True
-    assert by_uri[card_empty_uri]["inlined_in_prompt"] is False and by_uri[card_empty_uri]["optional_reference"] is True
-    assert by_uri[mandatory_uri]["inlined_in_prompt"] is False and "optional_reference" not in by_uri[mandatory_uri]
-
-    # Observable read paging: reading mandatory.md drops required_remaining to 0 without counting optional cards.
-    card_page = view.read(card_a_uri, start_line=2, end_line=2)
-    assert card_page["content"] == "Line two detail.\n" and "unread_ranges" not in card_page
-    mand_page = view.read(mandatory_uri)
-    assert mand_page["required_remaining"] == 0 and mand_page["next_required"] is None
+    _check_optional_listing(view, card_a_uri, card_empty_uri, mandatory_uri)
 
     mand_sha = scope_doc["files"][mandatory_uri]["sha256"]
     card_a_sha = scope_doc["files"][card_a_uri]["sha256"]
@@ -243,7 +254,7 @@ def test_project_skill_optional_references_end_to_end_scope_audit_and_text_only(
     assert set(verified_zero_opt["attachments"]) == {mandatory_uri}
     assert "optional_references_read" not in verified_zero_opt
 
-    # 3) Overlapping, repeated, and disjoint optional reads compute exact merged union bytes; empty file records read_bytes=0.
+    # 3) Overlapping, repeated, and disjoint optional reads compute exact merged union bytes; empty files expose no bytes.
     overlap_start = slice_offset + 5
     overlap_len = 15  # extends 3 bytes past slice_offset + slice_len
     disjoint_start = card_a.index(b"Line four")
@@ -260,7 +271,6 @@ def test_project_skill_optional_references_end_to_end_scope_audit_and_text_only(
     )
     assert verified_merged["optional_references_read"] == {
         card_a_uri: {"sha256": card_a_sha, "size": len(card_a), "read_bytes": expected_union},
-        card_empty_uri: {"sha256": card_empty_sha, "size": 0, "read_bytes": 0},
     }
 
     # 4) Tampered/missing native delivery digest on an optional reference read fails closed.
@@ -271,6 +281,7 @@ def test_project_skill_optional_references_end_to_end_scope_audit_and_text_only(
         )
 
 
+@requires_task_mcp
 def test_optional_only_workspace_writer_retains_mcp_receipt_and_text_only_permits_optional_only(tmp_path):
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
@@ -380,6 +391,14 @@ def test_operator_evidence_and_non_reference_cannot_spoof_optional_reference():
         "path": "leaf-skills/demo",
         "uri": f"definitions/shared-skills/demo/{'c' * 64}",
     }
+    indexed = {**shared_source, "indexed_skill": True}
+    for uri in (indexed["uri"], indexed["uri"] + "/", indexed["uri"] + "-other/SKILL.md"):
+        assert not mcp_resources.is_optional_reference(uri, {"sources": [indexed]})
+    assert not mcp_resources.is_optional_reference(def_source["uri"] + "/references/card.md",
+                                                    {"sources": [{**def_source, "indexed_skill": True}]})
+    schema = {**mcp_cleanup.SCOPE_SCHEMA["$defs"]["definitionSource"], "$defs": mcp_cleanup.SCOPE_SCHEMA["$defs"]}
+    with pytest.raises(ValueError, match="optional_reference.*dependency"):
+        contracts.validate({k: v for k, v in indexed.items() if k != "optional_reference"}, schema, "definitionSource")
     # Nested assets/references/, non-references/, trailing slash, and unrelated roots are all rejected.
     for spoofed_uri, source in (
         ("definitions/agent/demo/1.0.0/skills/demo/assets/template.md", def_source),
@@ -409,6 +428,7 @@ def _report_run(state, **overrides):
     return engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False, **overrides))
 
 
+@requires_task_mcp
 def test_default_project_skill_catalog_is_frozen_optional_and_exposure_requires_a_read(tmp_path):
     from ergora.autopilot import _admission, _incident_projection, _store
 
@@ -462,7 +482,7 @@ def test_default_project_skill_catalog_is_frozen_optional_and_exposure_requires_
     assert projection["skill_digests"] == {} and projection["indexed_skills_unread"] == expected
     eof = _read_event(attempt, artifact, data["sha256"], data["size"], data["size"], 0, "b" * 64)
     empty = mcp_audit.verify_reads(scope, _audit_bytes(scope, [eof]), delivered_output_digests=frozenset({"b" * 64}))
-    assert empty["optional_references_read"][artifact]["read_bytes"] == 0
+    assert "optional_references_read" not in empty
     _incident_projection._project_index_reads(projection, index, {attempt: {"node": path, **empty}})
     assert projection["skill_digests"] == {} and projection["indexed_skills_unread"] == expected
     _incident_projection._project_index_reads(projection, index, {attempt: {"node": "root/other", **reads}})
@@ -472,6 +492,7 @@ def test_default_project_skill_catalog_is_frozen_optional_and_exposure_requires_
 
 
 @pytest.mark.parametrize("description", ["Short", "字" * 255])
+@requires_task_mcp
 def test_project_skill_index_orders_scoped_heads_and_caps_by_count_and_utf8(tmp_path, description):
     from ergora.autopilot import _store
 
@@ -498,3 +519,77 @@ def test_project_skill_index_orders_scoped_heads_and_caps_by_count_and_utf8(tmp_
         return checked["composition"]["usage"]["material_bytes"]
 
     assert 0 < size(run) - size(baseline) <= 4096
+
+
+@requires_task_mcp
+@pytest.mark.usefixtures("source_task_mcp")
+@pytest.mark.parametrize("failure", [None, "incomplete", "exit"])
+def test_native_index_reads_survive_failure_and_retry(tmp_path, monkeypatch, failure):
+    from fixtures.autopilot_support import install_reader, workspace_reply
+
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {"README.md": "demo\n"}, message="init")
+    projects.create(state, "demo", repo)
+    workflow = install_reader(state, tmp_path, "author")
+    path = "root/author"
+    versions = {name: skills.import_bundle(state, "demo", _write_skill(tmp_path / name, name))["digest"]
+                for name in ("seen", "unseen")}
+    config = {"project": "demo", "workflow": workflow, "goal": "Analyze", "mode": "task-mcp",
+              "auto_accept": True, "routing": {"node_overrides": {path: {
+                  "backend": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh"}}}}
+    mandatory = []
+    if failure == "incomplete":
+        tree = _write_skill(tmp_path / "required", "required", extra_files={"references/check.txt": b"Check"})
+        digest = skills.import_bundle(state, "demo", tree)["digest"]
+        config["leaf_skills"] = {path: [skills.project_selector("required", digest)]}
+        mandatory = [{"path": f"definitions/shared-skills/required/{digest}/references/check.txt"}]
+    calls = []
+
+    def command(self, request):
+        argv, stdin = workspace_reply(request, {"summary": "Done", "artifacts": {"response": "Analyzed"}})
+        reads = mandatory if calls else [{"path": f"definitions/shared-skills/seen/{versions['seen']}/SKILL.md"}]
+        argv[4] = json.dumps(reads)
+        if failure == "exit" and not calls:
+            # Keep the authenticated DONE response, then stop before any terminal result.
+            argv[2] = argv[2].rsplit("print(json.dumps(", 1)[0] + "sys.exit(1)"
+        calls.append(reads)
+        return argv, stdin
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    run = engine.start_run(state, raw_config=config)
+    assert run["status"] == ("failed" if failure else "completed"), run["node_states"]
+
+    def check():
+        projection = observer_input.read_incident_projection(State(state.root, read_only=True), run["run_id"])
+        assert projection["skill_digests"][path]["seen"] == versions["seen"], projection
+        assert "unseen" not in projection["skill_digests"][path]
+        assert projection["indexed_skills_unread"] == {path: {"unseen": versions["unseen"]}}
+        return projection
+
+    check()
+    original = run["node_states"][path]["last_run_id"]
+    if not failure:
+        from ergora.autopilot import _incident_projection
+
+        dispatched, = [e for e in engine.read_run_events(state, run["run_id"])["events"] if e["event"] == "leaf_dispatched"]
+        waiting = {"event": "external_wait_recorded", "details": {"node": path, "agent_run_id": original, "round": 1}}
+        receipts = _incident_projection.interrupted_reads(state, run, [dispatched, waiting])
+        assert set(receipts[original]["optional_references_read"]) == {calls[0][0]["path"]}
+    if failure:
+        run = engine.retry_failed_run(state, run["run_id"])
+        assert run["status"] == "completed", run["node_states"]
+        assert len(calls) == 2 and calls[1] == mandatory
+        assert check()["completeness"] == "verified"
+    scope = state.root / "runs" / f"{original}.scope.json"
+    raw = scope.read_bytes()
+    scope.write_bytes(raw + b" ")
+    with pytest.raises(ValueError, match="scope|Scope"):
+        observer_input.read_incident_projection(state, run["run_id"])
+    scope.write_bytes(raw)
+    audit = state.root / "runs" / f"{original}.mcp-native.jsonl"
+    audit.write_bytes(audit.read_bytes().replace(b"{", b"{ ", 1))
+    with pytest.raises(ValueError, match="audit|receipt"):
+        observer_input.read_incident_projection(state, run["run_id"])

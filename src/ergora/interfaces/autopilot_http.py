@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Query
@@ -37,6 +40,8 @@ class StartRunPayload(AutopilotPayload):
     max_concurrency: int | None = Field(default=None, ge=profiles.MIN_MAX_CONCURRENCY, le=profiles.MAX_MAX_CONCURRENCY)
     project_skills: bool | None = None
     swap_review_models: bool | None = None
+    prior_review: str | None = None
+    review_packet: dict[str, Any] | None = None
     leaf_skills: dict[str, str | list[str]] | None = None
     human_gates: list[str] = Field(default_factory=list, max_length=128)
     auto_accept: bool | None = None
@@ -143,9 +148,15 @@ def _start_run_action(state: State, body: StartRunPayload) -> dict[str, Any]:
         raw_config = _parse_inline_content(body.content, body.format)
     else:
         raw_config = body.config
-    overrides = body.model_dump(exclude_unset=True, exclude={"profile", "config", "content", "format", "advance"})
-    options = engine.bind_start_options(overrides, auto_advance=body.advance)
-    run = engine.start_run(state, profile_name=profile_name, raw_config=raw_config, options=options)
+    overrides = body.model_dump(exclude_unset=True, exclude={"profile", "config", "content", "format", "advance", "review_packet"})
+    with TemporaryDirectory() as staging:
+        if body.review_packet is not None:
+            # HTTP accepts packet content only. The same packet reader and candidate checks run at admission.
+            packet = Path(staging) / "packet.json"
+            packet.write_bytes((json.dumps(body.review_packet, sort_keys=True, ensure_ascii=False, indent=2) + "\n").encode())
+            overrides["review_packet"] = packet.parent
+        options = engine.bind_start_options(overrides, auto_advance=body.advance)
+        run = engine.start_run(state, profile_name=profile_name, raw_config=raw_config, options=options)
     return _run_payload(state, run)
 
 

@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 
 from ergora.autopilot import _admission, _agent_receipts, _capacity, _projections
 from ergora.definitions import skill_material, skills, workflows
+from ergora.storage.assets import MAX_TREE_BYTES, BundleCapacityError
 from ergora.storage.state import State
 
 _INDEX_LIMIT = 12
@@ -51,10 +52,12 @@ class _Plan:
     state: State
     run: dict
     mcp: set[str]
+    versions: dict[str, dict] = field(default_factory=dict)
+    remaining: int = MAX_TREE_BYTES
     sources: dict[str, Path] = field(default_factory=dict)
     selection: dict[str, list[str]] = field(default_factory=dict)
     indexed: dict[str, list[str]] = field(default_factory=dict)
-    eager: list[str] = field(default_factory=list)
+    accepted: list[tuple[str, str]] = field(default_factory=list)
     skipped: dict[str, set[str]] = field(default_factory=dict)
     pinned: dict[str, str] = field(default_factory=dict)
 
@@ -68,15 +71,22 @@ class _Plan:
                 name, digest = skills.parse_leaf_selector(selector)
                 self.pinned[name] = selector
                 if digest is not None:
-                    self.resolve(name, digest)
+                    self.sources[selector] = Path(self.resolve(name, digest)["path"])
 
     def resolve(self, name: str, digest: str) -> dict:
-        selector = f"project:{name}@{digest}"
+        selector = skills.project_selector(name, digest)
+        if selector in self.versions:
+            return self.versions[selector]
         version = skills.get(self.state, self.run["project"], digest)
         if version["name"] != name:
             raise ValueError(f"Project Skill name differs from selector: {selector}")
-        self.sources[selector] = Path(version["path"])
+        self.versions[selector] = version
         return version
+
+    def reserve_manifest(self, base: dict, trees: Path | None, owner: str | None) -> None:
+        self.remaining -= workflows.manifest_bytes(self.state.root, base, owner)
+        if trees:
+            self.remaining -= sum(p.stat().st_size for p in trees.rglob("*") if p.is_file())
 
     def stage(self, staging: ExitStack, base: dict) -> tuple[Path | None, dict]:
         if not self.selection:
@@ -87,17 +97,36 @@ class _Plan:
         root = base["root"]
         return directory, workflows.preview(self.state.root, root["id"], root["version"], base["grant"], leaf_skill_root=directory)
 
+    def drop_last(self) -> None:
+        path, selector = self.accepted.pop()
+        name, _ = skills.parse_leaf_selector(selector)
+        self.selection[path].remove(selector)
+        if not self.selection[path]:
+            del self.selection[path]
+        if name in self.indexed.get(path, ()):
+            self.indexed[path].remove(name)
+            if not self.indexed[path]:
+                del self.indexed[path]
+        if all(selector not in items for items in self.selection.values()):
+            del self.sources[selector]
+        self.skip("project_skill_budget_capped", name)
+
     def skip(self, code: str, name: str) -> None:
         self.skipped.setdefault(code, set()).add(name)
 
     def report(self) -> None:
+        eager = []
+        for path, selector in self.accepted:
+            if self.versions[selector]["name"] not in self.indexed.get(path, ()):
+                eager.append(self.versions[selector]["name"])
+                self.run["config"].setdefault("leaf_skills", {}).setdefault(path, []).append(selector)
         diagnostics = self.run["admission"]["diagnostics"]
         indexed = [name for names in self.indexed.values() for name in names]
-        if indexed or self.eager:
-            counts = {"indexed": len(indexed), "eager": len(self.eager)}
-            names = sorted(set(indexed + self.eager))
+        if indexed or eager:
+            counts = {"indexed": len(indexed), "eager": len(eager)}
+            names = sorted(set(indexed + eager))
             diagnostics.append({"code": "project_skills_active", "severity": "info", "names": names, **counts,
-                                "message": f"Project Skills ({len(indexed)} indexed, {len(self.eager)} eager) " + ", ".join(names)})
+                                "message": f"Project Skills ({len(indexed)} indexed, {len(eager)} eager) " + ", ".join(names)})
         messages = {
             "project_skills_require_task_mcp": "Text-only leaves skipped indexed Skills requiring Task MCP",
             "project_skill_index_capped": "Project Skill index limit reached, skipped",
@@ -133,7 +162,7 @@ class _LeafBudget:
 
 def _consider(plan: _Plan, node: dict, head: dict, budget: _LeafBudget) -> None:
     name, digest, path = head["name"], head["digest"], node["path"]
-    selector = f"project:{name}@{digest}"
+    selector = skills.project_selector(name, digest)
     indexed = head["activation"] == "index"
     if indexed and path not in plan.mcp:
         plan.skip("project_skills_require_task_mcp", name)
@@ -142,22 +171,30 @@ def _consider(plan: _Plan, node: dict, head: dict, budget: _LeafBudget) -> None:
             or not workflows.scope_covers(skill_material.uri(name, digest), node["permissions"]["read"])):
         plan.skip("project_skill_unavailable", name)
         return
+    if indexed and len(plan.indexed.get(path, ())) >= _INDEX_LIMIT:
+        plan.skip("project_skill_index_capped", name)
+        return
+    version = plan.resolve(name, digest)
+    tree = Path(version["path"])
+    cost = 0 if selector in plan.sources else sum((tree / rel).stat().st_size for rel in version["files"])
+    if cost > plan.remaining:
+        plan.skip("project_skill_budget_capped", name)
+        return
     if indexed:
-        size = len(skill_material.catalog_line(name, digest, head["description"]).encode("utf-8")) + 2
-        if len(plan.indexed.get(path, ())) >= _INDEX_LIMIT or not budget.consume(size, indexed=True):
+        line = skill_material.catalog_line(name, digest, head["description"])
+        size = skill_material.rendered_bytes({"indexed_skill": True, "text": line})
+        if not budget.consume(size, indexed=True):
             plan.skip("project_skill_index_capped", name)
             return
-        if selector not in plan.sources:
-            plan.resolve(name, digest)
         plan.indexed.setdefault(path, []).append(name)
     else:
-        version = plan.resolve(name, digest)
         size = workflows.eager_skill_bytes(node, version, inline=path not in plan.mcp)
         if not budget.consume(size, indexed=False):
             plan.skip("project_skill_budget_capped", name)
             return
-        plan.run["config"].setdefault("leaf_skills", {}).setdefault(path, []).append(selector)
-        plan.eager.append(name)
+    plan.remaining -= cost
+    plan.sources[selector] = tree
+    plan.accepted.append((path, selector))
     plan.selection.setdefault(path, []).append(selector)
 
 
@@ -183,7 +220,30 @@ def _select(plan: _Plan, base: dict, heads: list[dict]) -> None:
                              [s for parent, s in scopes.items() if path.startswith(parent + "/")])
         for head in candidates:
             _consider(plan, node, head, budget)
+
+
+def _freeze(plan: _Plan, preview: dict, staging: ExitStack, directory: Path, owner: str | None):
+    root = preview["root"]
+    trees, expected = plan.stage(staging, preview)
+    heads = _heads(plan.state, plan.run)
+    if heads:
+        plan.reserve_manifest(expected, trees, owner)
+        _select(plan, expected, heads)
+        if plan.accepted:
+            trees, expected = plan.stage(staging, preview)
+    while True:
+        try:
+            manifest = workflows.prepare_manifest(plan.state.root, root["id"], root["version"], preview["grant"], directory,
+                                                   owner_run_id=owner, leaf_skill_root=trees)
+            break
+        except BundleCapacityError:
+            # Final serialized bindings and compiled prompts can consume the last bytes of the bundle.
+            if not plan.accepted:
+                raise
+            plan.drop_last()
+            trees, expected = plan.stage(staging, preview)
     plan.report()
+    return manifest, expected
 
 
 def prepare_manifest(state: State, directory: Path, run: dict, preview: dict, owner_run_id: str | None) -> dict:
@@ -193,14 +253,7 @@ def prepare_manifest(state: State, directory: Path, run: dict, preview: dict, ow
     plan = _Plan(state, run, mcp)
     plan.explicit()
     with ExitStack() as staging:
-        root = preview["root"]
-        trees, expected = plan.stage(staging, preview)
-        if heads := _heads(state, run):
-            _select(plan, expected, heads)
-            if plan.eager or plan.indexed:
-                trees, expected = plan.stage(staging, preview)
-        manifest = workflows.prepare_manifest(state.root, root["id"], root["version"], preview["grant"], directory,
-                                               owner_run_id=owner_run_id, leaf_skill_root=trees)
+        manifest, expected = _freeze(plan, preview, staging, directory, owner_run_id)
     checked = workflows.inspect_manifest(directory, material=True, include_inventory=True)
     if (checked["manifest"]["preview_sha256"] != expected["preview_sha256"]
             or checked["digest"] != manifest["digest"]

@@ -231,7 +231,12 @@ def read(state: State, project: str, run_id: str, snapshot: str) -> dict:
 
 
 def read_incident_projection(state: State, run_id: str, *, project: str | None = None):
-    return _incident_projection.read(state, run_id, project, _completed, _failed_lesson)
+    return _incident_projection.read(state, run_id, project, _completed, _failed_incident)
+
+
+def _failed_incident(state, directory, run, receipts):
+    receipts.update(_incident_projection.interrupted_reads(state, run, _raw_events(directory, run)))
+    return _failed_lesson(state, directory, run)
 
 
 def _completed(state, directory, run, project, snapshot, *, verified_excerpts=False):

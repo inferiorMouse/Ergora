@@ -3,6 +3,7 @@
 from pathlib import Path
 from typing import TypedDict
 
+from ergora.agents import run_delivery, run_records
 from ergora.autopilot import _admission, _agent_receipts, _receipts, _resolution_signals, _rounds, _scheduler, _store
 from ergora.autopilot.workspace import identity, seal
 from ergora.definitions import graph_contracts, workflows
@@ -99,10 +100,42 @@ def _project_index_reads(result, index, receipts):
     for path, items in index.items():
         for item in items:
             prefix = item["uri_prefix"]
-            read = any(uri == prefix or uri.startswith(prefix + "/") for uri in by_leaf.get(path, ()))
+            read = any(uri.startswith(prefix + "/") for uri in by_leaf.get(path, ()))
             target = result["skill_digests"] if read else unread
             target.setdefault(path, {})[item["name"]] = item["digest"]
     result["indexed_skills_unread"] = unread
+
+
+def _interrupted_reads(state, run, dispatch, event):
+    if event == "leaf_failed":
+        return run_records.verified_failed_reads(state, run["project"], run["run_id"], dispatch)
+    verified = run_delivery.verify_task_mcp_receipt(
+        state, run["project"], dispatch["agent_run_id"], input_digest=dispatch["input_digest"],
+        parent_run_id=run["run_id"], instance=dispatch["node"], dispatch_round=dispatch["round"],
+        grant_sha256=dispatch.get("grant_sha256"),
+    )
+    return verified["coverage"].get("optional_references_read", {})
+
+
+def interrupted_reads(state, run, events):
+    """Authenticate individual reads independently of the lesson's token and coverage requirements."""
+    index = run["admission"].get("project_skill_index", {})
+    dispatched, reads = {}, {}
+    for event in events:
+        row = event["details"]
+        path, attempt = row.get("node"), row.get("agent_run_id")
+        if path not in index or not attempt:
+            continue
+        if event["event"] == "leaf_dispatched":
+            dispatched[attempt] = row
+        elif event["event"] in ("leaf_failed", "external_wait_recorded"):
+            dispatch = dispatched.pop(attempt)
+            if dispatch["node"] != path or dispatch["round"] != row["round"]:
+                raise ValueError("Failed Skill read differs from its dispatch")
+            if dispatch["mode"] in ("task-mcp", "workspace-task-mcp"):
+                optional = _interrupted_reads(state, run, dispatch, event["event"])
+                reads[attempt] = {"node": path, "optional_references_read": optional}
+    return reads
 
 
 def _verify_attempts(state, run, leaves, result, completed):
@@ -120,12 +153,15 @@ def _verify_attempts(state, run, leaves, result, completed):
             item["verified"] = True
             if receipt.get("result_relpath"):
                 item["result_sha256"] = receipt["result_sha256"]
+    if completed is not None:
+        receipts.update(interrupted_reads(state, run, completed["events"]))
     _project_index_reads(result, run["admission"].get("project_skill_index", {}), receipts)
     if receipts and all(item.get("verified") for item in result["attempts"]):
         result["completeness"] = "verified"
+    return receipts
 
 
-def _project(state, directory, run, completed=None):
+def _project(state, directory, run, completed=None, receipts=None):
     result: IncidentProjection = {
         "run_id": run["run_id"], "status": run["status"], "project": run["project"],
         "fencing_epoch": run["fencing_epoch"], "execution_authorized": False,
@@ -145,7 +181,9 @@ def _project(state, directory, run, completed=None):
         _project_index_reads(result, _admission.project_skill_index(checked), {})
         if any(item["status"] != "verified" for item in result["captures"]):
             return result
-        _verify_attempts(state, run, leaves, result, completed)
+        verified = _verify_attempts(state, run, leaves, result, completed)
+        if receipts is not None:
+            receipts.update(verified)
     except _INVALID:
         if completed is not None:
             raise
@@ -172,10 +210,11 @@ def read(state, run_id, project, verify_completed, verify_failure) -> IncidentPr
         completed = verify_completed(local, directory, run, run["project"], root["digest"])
         result = _project(local, directory, run, completed)
     else:
-        result = project_non_completed_incident(local, directory, run)
+        receipts = {}
+        result = _project(local, directory, run, receipts=receipts)
         if run["status"] == "failed" and all(c["status"] == "verified" for c in result["captures"]):
             try:
-                _, signals = verify_failure(local, directory, run)
+                _, signals = verify_failure(local, directory, run, receipts)
                 if result["workflow_digest"]:
                     verified = {signal["attempt"] for signal in signals}
                     for item in result["attempts"]:
@@ -184,6 +223,8 @@ def read(state, run_id, project, verify_completed, verify_failure) -> IncidentPr
                     result["completeness"] = "verified"
             except _INVALID:
                 result["completeness"] = "incomplete"
+            if result["workflow_digest"]:
+                _project_index_reads(result, run["admission"].get("project_skill_index", {}), receipts)
     if _store.load_run_projection(local, run_id)[1]["fencing_epoch"] != run["fencing_epoch"]:
         raise ValueError("Run changed during incident inspection")
     return result

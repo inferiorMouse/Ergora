@@ -618,10 +618,8 @@ def stage_leaf_skills(directory: Path, selection: dict[str, list[str]], *, index
         _leaf_skill_instructions(target, original[1])
         names[selector] = identity
         pins[identity] = {"tree_digest": original[0], "directories": original[2], "selector": selector}
-    (directory / "bindings.json").write_bytes(_encoded({
-        "leaves": {path: [names[item] for item in items] for path, items in selection.items()},
-        "trees": pins, "indexed_leaves": sorted(indexed_leaves), "indexed_only": indexed_only or {},
-    }))
+    leaves = {path: [names[item] for item in items] for path, items in selection.items()}
+    skill_material.SkillBindings(pins, leaves, sorted(indexed_leaves), indexed_only or {}).write(directory)
 
 
 def _shared_skill_resource(directory: Path, identity: str, pin: dict, *, inline: bool) -> dict:
@@ -659,8 +657,7 @@ def eager_skill_bytes(node: dict, version: dict, *, inline: bool) -> int:
     origin = {"instance": node["path"], "definition": node["ref"], "resource_id": name,
               "path": f"leaf-skills/{name}", "uri": skill_material.uri(name, version["digest"])}
     body = _skill_body(tree, files, text, meta, inline)
-    rendered = skill_material.render_resource({"ids": [name], "kind": "skill", "sources": [origin], "text": body})
-    return len(rendered.encode("utf-8")) + 2
+    return skill_material.rendered_bytes({"ids": [name], "kind": "skill", "sources": [origin], "text": body})
 
 
 def _leaf_skill_resources(directory: Path | None) -> dict[str, list[dict]]:
@@ -668,15 +665,16 @@ def _leaf_skill_resources(directory: Path | None) -> dict[str, list[dict]]:
         return {}
     raw = read_regular_bytes(directory / "bindings.json", max_bytes=MAX_TREE_BYTES, reject_symlink_ancestors=True)
     bindings = parse_json(raw.decode("utf-8"), "Leaf Skill bindings")
-    trees, leaves, indexed, catalog = skill_material.validated_bindings(directory, bindings)
+    selection = skill_material.validated_bindings(directory, bindings)
     @cache
     def resource(identity: str, inline: bool, indexed_only: bool) -> dict:
-        item = _shared_skill_resource(directory, identity, trees[identity], inline=inline)
+        item = _shared_skill_resource(directory, identity, selection.trees[identity], inline=inline)
         if indexed_only:
             item.update(indexed_skill=True, text=skill_material.catalog_line(identity, item["digest"], item["skill"]["description"]))
         return item
 
-    return {path: [resource(identity, path not in indexed, identity in catalog.get(path, ())) for identity in ids] for path, ids in leaves.items()}
+    return {path: [resource(identity, path not in selection.indexed_leaves, identity in selection.indexed_only.get(path, ()))
+                   for identity in ids] for path, ids in selection.leaves.items()}
 
 
 def _materials(inherited: list[dict], document: dict, kind: str, path: str, attached: tuple | list = ()) -> list[dict]:
@@ -1000,7 +998,7 @@ def _measure_leaf(leaf: dict) -> dict:
     resources = [{
         "ids": item["ids"], "kind": item["kind"], "content_digest": item["content_digest"],
         "sources": item["sources"], "inline_bytes": len(item["text"].encode("utf-8")),
-        "rendered_bytes": len(skill_material.render_resource(item).encode("utf-8")) + (2 if index else 0),
+        "rendered_bytes": skill_material.rendered_bytes(item, separator=bool(index)),
     } for index, item in enumerate(leaf["resources"])]
     return {"path": leaf["path"], "ref": leaf["ref"], "material_bytes": leaf["material_bytes"], "resources": resources}
 
@@ -2331,6 +2329,18 @@ def prepare_input(root: Path, identity: str, version: str, instance: str, grant:
     documents = _input_documents(composition, instance, task, max_prompt_bytes, input_origin="operator-supplied",
                                  **rendering)
     return _prepare_bundle(root, composition, destination, documents, inspect_input)
+
+
+def manifest_bytes(root: Path, composition: dict, owner: str | None) -> int:
+    """Size of the compiled documents and distinct definitions before adding shared Skill trees."""
+    size = len(_encoded(composition)) + len(_encoded(_manifest_fields(composition)))
+    if owner is not None:
+        size += len(_owner_marker_bytes(owner))
+    for ref in bundle_references(composition):
+        store = agent_definitions.library(root) if ref["kind"] == "agent" else library(root)
+        doc = store.get(ref["id"], ref["version"])
+        size += sum((Path(doc["path"]) / rel).stat().st_size for rel in doc["files"])
+    return size
 
 
 def prepare_manifest(root: Path, identity: str, version: str, grant: dict, destination: Path, *,

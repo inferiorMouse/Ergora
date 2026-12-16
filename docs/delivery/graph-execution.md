@@ -6,6 +6,25 @@ This record describes the implementations and checks at the revisions cited belo
 
 ## Project Skills and reviewer rotation
 
+### Step 4 R1 remediation
+
+Project Skill imports reject unknown frontmatter keys. Existing heads without an activation field default to indexing. The CLI exposes revision checks for both activation changes. Admission counts distinct Skill trees against the complete manifest, applies backend restrictions to every Agent and lifts default concurrency only for independent read-only reviewers. HTTP follow-up accepts inline packets. Local worker controls survive command failure and recovery.
+
+Initial regressions exposed stale expectations for empty reads and unavailable reviewer defaults. An incomplete delivery also showed that lesson metering could hide an authenticated read. The corrected observer checks frozen scope, audit identity and delivered bytes independently of lesson eligibility. Integration review extended this to a provider exiting before its terminal result and to external waits. Native substitutes exercised failure, retry without rereading, audit and scope mutation, and a second unread Skill. Provider success still requires full mandatory coverage.
+
+Local Linux source validation passed 1,276 cases across 14 suites, including 345 Autopilot, 246 Task MCP, 163 Skill evaluation and 129 governance and architecture cases. Another 23 external-wait cases passed. Both code maps, preset synchronization, Ruff, complexity, Pyright and public-content checks passed. Hosted CI, deployment and live inference remain unverified.
+
+#### Sibling Sweep
+
+The two searches below covered successful, failed, retried and suspended attempts, local and Kubernetes Job paths, direct and recovered results, explicit and automatic routes, and CLI, profile and HTTP starts. They identified the empty-file assertion, suspended reads and fallback routing. The catalog check compared seven agent backends and seven presets. Only Antigravity requires matching native read outputs. No additional in-scope peers remain.
+
+```bash
+rg -n 'optional_references_read|_verify_task_mcp_common|_require_result\(|execution_controls|worker_warning\(' src/ergora/{agents,autopilot}
+rg -n 'allowed_backends|swap_review_models|project_selector\(|\["activation"\]|bind_workflow_budget\(' src/ergora/{autopilot,definitions,interfaces}
+```
+
+### Initial implementation
+
 [Autopilot](../operations/autopilot.md) freezes project Skill catalogs and complete trees per leaf. Verified Task MCP reads distinguish exposure from unread entries. Activation uses head revisions and events. Follow-up review rotates per axis and read-only parallel reviews inherit workflow concurrency. Isolation warnings stay in operator diagnostics. Timing tests measure silence against the recorded process exit.
 
 The first shared-input test placed its manifest, input and scope under different owners. Correcting the fixture passed all 16 optional-reference cases.

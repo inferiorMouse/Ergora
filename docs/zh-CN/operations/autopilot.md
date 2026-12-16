@@ -73,11 +73,11 @@ ergora workflow autopilot start review.json --leaf-skill root/correctness=ergora
 ergora project skill import demo-opt ../local-guide
 ```
 
-首次导入会启用该名称的基线。后续候选需采纳后才会替换当前版本。默认 `activation: index` 只在任务 MCP 叶节点上列出一行说明。每个叶节点最多列出 12 项，共 4096 字节。正文及所有附件都可按需读取，未读的索引项不计入技能使用记录。文本模式跳过索引并给出提示。
+首次导入会启用该名称的基线。后续候选需采纳后才会替换当前版本。默认 `activation: index` 只在任务 MCP 叶节点上列出一行说明。每个叶节点最多列出 12 项，共 4096 字节。正文及所有附件都可按需读取，未读的索引项不计入技能使用记录。文本模式跳过索引并给出提示。只有实际返回内容且通过核验的读取才计入使用记录，失败或重试前的读取也保留。清单的 10 MB 上限包括定义、编译材料和每棵不同的技能目录树。自动选择超限时，系统跳过超出部分并报告 `project_skill_budget_capped`。
 
 在文件头设置 `applies_to: {workflows: [engineering-review], roles: [reviewer], leaves: [root/correctness]}` 可限定范围。同一维度内匹配任一项，不同维度须同时匹配。纯审查工作流只自动选择显式限定范围的技能。盲提案叶始终排除。使用 `activation: eager` 可在预算内直接附加，必须指定范围。使用 `activation: manual` 可仅保留显式绑定。
 
-用 `ergora project skill deactivate demo-opt local-guide` 暂停自动选择，使用 `activate` 恢复。单次运行可传入 `--no-project-skills`，配置档可写 `project_skills: false`。显式绑定仍然生效。
+用 `ergora project skill deactivate demo-opt local-guide` 暂停自动选择，使用 `activate` 恢复。两条命令均可传入当前版本头的 `--expected-revision`，修订号过期时拒绝变更。单次运行可用 `--no-project-skills` 禁用或用 `--project-skills` 启用自动选择，配置档可写 `project_skills: false`。显式绑定仍然生效。
 
 将导入结果中的完整 `digest`（64 位小写十六进制）赋给 `DIGEST`，在同一项目的 `engineering-review` 运行中使用。
 
