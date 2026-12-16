@@ -1,8 +1,10 @@
 """Exercise the signed CLI handoff and recovery using a sealed local incident."""
 
+import hmac
 import json
 import os
 import shlex
+import socket
 import subprocess
 import sys
 import time
@@ -15,7 +17,9 @@ from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
 from ergora.improvement import rsi_custody as custody
 from ergora.interfaces import cli, exp_cli
 from ergora.operations import experience
+from ergora.runtime import process_identity
 from ergora.storage import blobs
+from ergora.storage.artifact_query import MAX_OUTPUT_BYTES
 from ergora.storage.state import State, now
 
 
@@ -128,6 +132,18 @@ def test_invalid_proposals_and_conflicting_replays(incident, capsys):
     assert "Conflicting" in _triage(state, capsys, {"decision": {**other, "reason": "not_reproduced"}}, code=2)
 
 
+def test_oversized_expanded_proposal_leaves_no_packet(incident):
+    state, packet, decision = incident
+    policy = {"decision": decision}
+    decision["proposal"]["sibling_sweep"] += "x" * (MAX_OUTPUT_BYTES - len(canonical_json_bytes(policy)))
+    assert len(canonical_json_bytes(policy)) == MAX_OUTPUT_BYTES
+    with pytest.raises(ValueError, match="RSI record exceeds 64 KiB"):
+        custody.triage_packet(state, packet=packet, policy=policy)
+    with state.connect() as db:
+        assert db.execute("SELECT count(*) FROM optimizations").fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM artifact_blobs").fetchone()[0] == 0
+
+
 @pytest.fixture
 def staged(incident, tmp_path):
     state, packet, decision = incident
@@ -155,6 +171,27 @@ def test_nonfinite_before_replay_or_budget_writes(staged, capsys, number):
     assert not marker.exists() and custody.list_optimizations(state)["decisions"] == [doc]
     with state.connect() as db:
         assert db.execute("SELECT count(*) FROM artifact_blobs").fetchone()[0] == 1
+
+
+def test_malformed_ledger_fails_before_publication_or_replay(staged, capsys, tmp_path):
+    state, doc, args = staged
+    marker = tmp_path / "started"
+    verifier = Path(args[-1])
+    verifier.write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()\n" + verifier.read_text())
+    ledger = tmp_path / "ledger.json"
+    verify = [*args, "--delta-cost=1", "--reported-cost-complete", "--path-b-authorized", "--ledger", ledger]
+    valid = {"incremental_cost": 1, "avoided_failure": "timeout"}
+    for invalid in ({"incremental_cost": "invalid"}, {"incremental_cost": True}, {"incremental_cost": 10**320},
+                    {"avoided_failure": "  "}, {"avoided_failure": 2}, {"extra": 1}):
+        ledger.write_bytes(canonical_json_bytes({**valid, **invalid}))
+        assert "ledger" in _cli(state, capsys, *verify, code=2)
+        assert not marker.exists()
+        assert custody.list_optimizations(state)["decisions"] == [doc]
+        with state.connect() as db:
+            assert db.execute("SELECT count(*) FROM artifact_blobs").fetchone()[0] == 1
+    ledger.write_bytes(canonical_json_bytes(valid))
+    assert _cli(state, capsys, *verify)["verdict"] == "eligible"
+    assert marker.exists()
 
 
 def test_ledger_must_fit_the_signed_handoff(staged, capsys, tmp_path):
@@ -200,6 +237,46 @@ def test_canonical_receipt_recovery_signature_and_strict_adoption(staged, tmp_pa
     assert not list((state.root / "tmp").iterdir())
 
 
+@pytest.mark.parametrize("defect", ["verdict", "key"])
+def test_receipt_authentication_rejects_rebound_blobs(staged, capsys, tmp_path, defect):
+    state, doc, args = staged
+    signed = _cli(state, capsys, *args, "--delta-cost=0", "--reported-cost-complete")
+    current, = custody.list_optimizations(state)["decisions"]
+    key = blobs.get_blob(state, current["key_blob"])
+    unsigned = {k: v for k, v in signed.items() if k != "signature"}
+    assert hmac.digest(key, canonical_json_bytes(unsigned), "sha256").hex() == signed["signature"]
+    if defect == "verdict":
+        changed = {**signed, "verdict": "rejected"}
+        current["verification_blob"] = blobs.put_blob(state, canonical_json_bytes(changed))
+        assert current["verification_blob"] == canonical_sha256(changed) != canonical_sha256(signed)
+    else:
+        current["key_blob"] = blobs.put_blob(state, b"wrong key")
+    with state.transaction() as db:
+        db.execute("UPDATE optimizations SET document=? WHERE id=?", (json.dumps(current), doc["id"]))
+    path = tmp_path / "recovered.json"
+    error = _cli(state, capsys, "receipt", "--id", doc["id"], "--expected-revision", signed["revision"],
+                 "--out", path, code=2)
+    assert "Invalid verification signature" in error
+    assert not path.exists() and custody.list_optimizations(state)["decisions"] == [current]
+
+
+@pytest.mark.parametrize("unbuffered", [False, True])
+def test_strict_adoption_preserves_failure_on_closed_stdout(staged, capsys, tmp_path, unbuffered):
+    state, doc, args = staged
+    path = tmp_path / "signed"
+    signed = _cli(state, capsys, *args, "--delta-cost=1", "--reported-cost-complete", "--out", path)
+    command = [sys.executable, *(["-u"] if unbuffered else []), "-m", "ergora", "--home", str(state.root),
+               "exp", "adopt", "--id", doc["id"], "--expected-revision", str(signed["revision"]),
+               "--verification", str(path), "--selected-digest", signed["selected_digest"], "--strict", "--json"]
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, "wb") as stream:
+        result = subprocess.run(command, stdout=stream, stderr=subprocess.PIPE, timeout=20, check=False)
+    assert (result.returncode, result.stderr) == (1, b"")
+    current, = custody.list_optimizations(state)["decisions"]
+    assert current["status"] == "rejected" and current["revision"] == signed["revision"] + 1
+
+
 def test_reopening_without_evidence_cannot_publish_a_new_packet(staged, incident, capsys, tmp_path):
     state, doc, args = staged
     signed = _cli(state, capsys, *args, "--delta-cost=1", "--reported-cost-complete", "--out", tmp_path / "signed")
@@ -216,6 +293,42 @@ def test_reopening_without_evidence_cannot_publish_a_new_packet(staged, incident
         assert db.execute("SELECT count(*) FROM optimizations").fetchone()[0] == 1
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux process generations")
+def test_live_local_verifier_outlasts_lease(staged, incident):
+    state, doc, _ = staged
+    owner = {**process_identity.identity(os.getpid()), "host": socket.gethostname(), "nonce": "local"}
+    active = {**doc, "status": "verifying", "verification_owner": owner,
+              "verification_lease_expires_at": "2000-01-01T00:00:00+00:00"}
+    with state.transaction() as db:
+        db.execute("UPDATE optimizations SET document=? WHERE id=?", (json.dumps(active), doc["id"]))
+    assert not custody._interrupted(active)
+    assert custody.reserve_triage(state, project="demo", packet=incident[1]) == active
+    with pytest.raises(ValueError, match="interrupted"):
+        custody.reconcile_optimization(state, optimization_id=doc["id"], expected_revision=doc["revision"], resolution="retry")
+    assert custody.list_optimizations(state)["decisions"] == [active]
+    for key in ("start_ticks", "boot_id"):
+        missing = {k: v for k, v in owner.items() if k != key}
+        assert custody._interrupted({**active, "verification_owner": missing})
+        assert custody._interrupted({**active, "verification_owner": {**owner, key: "different"}})
+
+
+_READONLY_CACHE = (
+    "from pathlib import Path\n"
+    "cache = Path('cache')\n"
+    "cache.mkdir()\n"
+    "(cache / 'item').touch(mode=0o444)\n"
+    "cache.chmod(0o555)\n"
+)
+
+
+def test_verifier_cleans_nonempty_readonly_cache(staged, capsys):
+    state, _, args = staged
+    verifier = Path(args[-1])
+    verifier.write_text(_READONLY_CACHE + verifier.read_text())
+    assert _cli(state, capsys, *args, "--delta-cost=0", "--reported-cost-complete")["verdict"] == "eligible"
+    assert not list((state.root / "tmp").iterdir())
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux PID generation and SIGKILL recovery")
 @pytest.mark.parametrize("resolution", ["retry", "abort"])
 def test_direct_reconcile_after_owner_kill(staged, capsys, resolution):
@@ -224,7 +337,7 @@ def test_direct_reconcile_after_owner_kill(staged, capsys, resolution):
     other = root / "rsi-unrelated"
     other.mkdir(parents=True)
     marker = state.root.parent / "ready"
-    Path(args[-1]).write_text(f"import time\nfrom pathlib import Path\nPath({str(marker)!r}).touch()\ntime.sleep(30)\n")
+    Path(args[-1]).write_text(_READONLY_CACHE + f"import time\nPath({str(marker)!r}).touch()\ntime.sleep(30)\n")
     command = [sys.executable, "-m", "ergora", "--home", str(state.root), "exp", *args, "--delta-cost=0"]
     with subprocess.Popen(command) as child:
         try:
@@ -239,7 +352,9 @@ def test_direct_reconcile_after_owner_kill(staged, capsys, resolution):
             assert "interrupted" in _cli(state, capsys, *reconcile, code=2)
             scratch, = set(root.iterdir()) - {other}
             assert (scratch / "before" / "candidate.py").read_bytes() == b"old"
+            assert (scratch / "before" / "cache" / "item").is_file()
             (scratch / "external").symlink_to(other, target_is_directory=True)
+            other.chmod(0o750)
         finally:
             child.kill()
             child.wait(timeout=10)
@@ -247,4 +362,5 @@ def test_direct_reconcile_after_owner_kill(staged, capsys, resolution):
     assert result["status"] == ("reserved" if resolution == "retry" else "rejected")
     assert result["revision"] == active["revision"] + 1
     assert list(root.iterdir()) == [other]
+    assert other.stat().st_mode & 0o777 == 0o750
     assert "revision" in _cli(state, capsys, *reconcile, code=2)

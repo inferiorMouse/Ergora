@@ -72,11 +72,15 @@ Use `ergora exp adopt --verification receipt.json` with the record ID, selected 
 
 After an interruption, get the current revision from `ergora exp decisions`. On Linux, reconciliation detects an exited local verifier directly, removes its private scratch directory and refuses to interrupt a live verifier. Remote recovery relies on lease expiry. Use `ergora exp reconcile --id "$id" --expected-revision "$revision" --resolution retry` to reserve it again or choose `abort` to reject it. Both reopening and approval verify all discriminator bytes. Assessment and rollback require the current selection's record ID even when a later selection reuses a digest.
 
-Local source checks passed 249 Task MCP tests, 37 existing custody tests and 19 hardening tests. Repository search skips files with NUL in the first 64 KiB, including on resume. Symbol reads accept absolute lines or a byte offset within the declaration. Continue while `truncated` is true. The recovery checks killed a live Linux verifier and exercised both resolutions. The Linux CI group now includes the custody suite.
+Repository search skips files with NUL in the first 64 KiB, including on resume. Symbol reads accept absolute lines or a byte offset within the declaration. Continue while `truncated` is true. The recovery checks killed a live Linux verifier and exercised both resolutions. The Linux CI group now includes the custody suite.
 
 The inspection, triage and dismissal hints retain the selected state directory. Inspection and triage share an output directory derived from the cluster, project, runs and milestone. Task MCP indexes Python declarations without emitting escape warnings from the target source. Its launcher, artifact queries, the local benchmark wrapper, both workspace helpers, the isolation probe and the Linux subreaper now disable bytecode writes explicitly in isolated mode.
 
-Local source checks passed 555 cases across the selected suites, including 251 Task MCP cases, 92 experiment and custody cases, 120 governance and architecture cases and 92 launcher and benchmark cases.
+Triage checks the complete decision and stores the incident packet in one transaction. Verification rejects malformed cost ledgers before replay so the same revision remains available for retry. On Linux, a live local verifier retains ownership past lease expiry when its start time and boot ID match. Both normal cleanup and recovery remove read-only child directories. Strict adoption preserves the failure exit code if the stdout pipe closes.
+
+The current Linux source run covered 12 test files with 939 passed and 4 Windows-only process tests skipped. Task MCP passed 253 cases, custody and triage 37, verification and recovery 28, experiment evidence and lessons 35, and governance and architecture 120. The remaining 6 files passed 466 cases covering artifact queries, backend execution, Job runners, processes, workspaces and unified graph loops.
+
+### Earlier pilots and validation
 
 The offline pilot used synthetic failure receipts and a supplied triage decision. The original reviewer retry repeated its input digest. After the fix, a 140-byte allowance retained a verified attempt prefix and eight bytes failed closed. Separate child replays of the saved original module, corrected module and clean control exited 1, 0 and 0. The local decision progressed from insufficient exposure through one clean run to recurrence in one of two eligible runs, then rollback. No live provider, production adoption or deployment was exercised.
 

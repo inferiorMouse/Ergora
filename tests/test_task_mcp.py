@@ -6945,7 +6945,10 @@ def test_context_file_cli_spills_text_with_bounded_navigation_and_size_guard(sco
     scope = {"schema_version": 1, "kind": "task-mcp-scope", "run_id": "a" * 32, "input_digest": "b" * 64,
              "instance": leaf["path"], "tools": ["list", "query", "read"], "files": {}, "external_artifacts": grants}
     with mcp_view.ResourceView(scope) as view:
-        task_mcp._build_server(view)
+        tools = asyncio.run(task_mcp._build_server(view).list_tools())
+        description = next(tool.description or "" for tool in tools if tool.name == "read")
+        assert description.count("Use symbol") == 1 and "context/" in description
+        assert "outline" not in description and "repo/" not in description and "packet/" not in description
         assert view.read("context/0000", symbol="Model.forward")["content"] == "    def forward(self):\n        return 7\n"
         assert view.read("context/0001", start_line=3)["content"] == "## Method\n"
     raw = json.loads(config.read_bytes())
@@ -7003,6 +7006,9 @@ def test_optional_packet_sides_bind_divergent_commits_and_never_cover_required_b
         server = task_mcp._build_server(view)
         tool = next(tool for tool in asyncio.run(server.list_tools()) if tool.name == "read")
         assert "symbol" in tool.input_schema["properties"] and "packet/" in (tool.description or "")
+        description = tool.description or ""
+        assert description.count("Use symbol") == 1
+        assert "outline" not in description and "repo/" not in description
         result = json.loads(_tool_text(asyncio.run(server.call_tool("read", {"path": path, "symbol": "total"}))))
         assert result["content"] == "def total():\n    return 'π'\n"
         assert result["commit"] == options["head"] and result["packet_sha256"] == meta["packet_sha256"]
@@ -7024,7 +7030,7 @@ def test_grep_binary_resume_and_text_cursor(scoped, tmp_path, git):
     else:
         view = mcp_view.ResourceView(_seal_repo_view(tmp_path, "mesh", files))
     with view:
-        for cursor in (0, 65536):
+        for cursor in (0, 65536, len(mesh) - 1):
             first = view.grep("hit", cursor=cursor, max_hits=1, max_scan_bytes=len(mesh) + 7 if git else 7)
             assert first["skipped_files"] == [{"uri": "repo/a.stl", "size": len(mesh), "reason": "binary"}]
             assert first["scanned_bytes"] == 7 and first["next_cursor"] == len(mesh) + 1
@@ -7033,6 +7039,20 @@ def test_grep_binary_resume_and_text_cursor(scoped, tmp_path, git):
             assert [(h["uri"], h["offset"]) for h in first["hits"] + last["hits"]] == [
                 ("repo/b.txt", 0), ("repo/b.txt", 4),
             ]
+
+
+@pytest.mark.parametrize("git", [False, True])
+def test_grep_classifies_binary_shorter_than_literal(scoped, tmp_path, git):
+    files = {"binary": b"\0x", "text": b"ab"}
+    if git:
+        desc = _snapshot(tmp_path, _checkout(tmp_path / "short", files))
+        view = _open_git_view(_frozen_git_scope(scoped, tmp_path, desc))
+    else:
+        view = mcp_view.ResourceView(_seal_repo_view(tmp_path, "short", files))
+    with view:
+        page = view.grep("abc")
+        assert page["skipped_files"] == [{"uri": "repo/binary", "size": 2, "reason": "binary"}]
+        assert page["hits"] == [] and page["next_cursor"] is None
 
 
 def test_symbol_pages_are_absolute_and_bounded(tmp_path):

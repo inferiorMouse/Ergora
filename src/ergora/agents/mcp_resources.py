@@ -234,7 +234,8 @@ def _declarations(raw: bytes, python: bool) -> tuple[str, list[dict]]:
     tree = None
     if python:
         with suppress(SyntaxError, ValueError, RecursionError), warnings.catch_warnings():
-            warnings.simplefilter("ignore", (SyntaxWarning, DeprecationWarning))
+            warnings.simplefilter("ignore", SyntaxWarning)
+            warnings.simplefilter("ignore", DeprecationWarning)
             tree = ast.parse(text, filename="<task-mcp>")
     nodes = _python_declarations(tree) if tree is not None else _lexical_declarations(text)
     symbols = []

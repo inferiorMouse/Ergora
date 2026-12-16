@@ -21,7 +21,7 @@ from ergora.improvement.rsi_policy import ObserverBudget
 from ergora.runtime import process_identity, processes
 from ergora.storage import blobs
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS
-from ergora.storage.assets import check_document_tree, fixed_directory, read_regular_bytes
+from ergora.storage.assets import check_document_tree, fixed_directory, is_link, read_regular_bytes
 from ergora.storage.state import State, now
 
 NO_CHANGE_REASONS = frozenset({"already_fixed", "guard_worked", "insufficient_evidence", "not_reproduced",
@@ -172,9 +172,9 @@ def _reserve(state, project, packet, policy, *, triage):
     state.project(project)
     fields = _decision_fields(state, packet, decision) if decision is not None else {}
     oid = optimization_id(project, milestone, packet["incident_id"], policy_digest)
-    blob = _publish_packet(state, packet, oid, fields)
+    payload = _encode(packet)
     doc = {"id": oid, "project": project, "incident_id": packet["incident_id"], "milestone_id": milestone,
-           "policy_digest": policy_digest, "packet_blob": blob, "budget": budget, "revision": 1,
+           "policy_digest": policy_digest, "packet_blob": sha256_bytes(payload), "budget": budget, "revision": 1,
            "status": "reserved", "execution_authorized": False,
            "triage": {"mode": "task-mcp", "triage_skill_role": "rsi_triage", "write": [], "shell": False, "network": []}}
     with state.transaction() as db:
@@ -194,16 +194,10 @@ def _reserve(state, project, packet, policy, *, triage):
             if "admitted" not in tags:
                 reason = "guard_worked" if tags == {"guard_worked"} else "insufficient_evidence"
                 fields = {"decision_kind": "NoChange", "reason": reason}
-        return _record_decision(state, db, doc, fields) if fields else doc
-
-
-def _publish_packet(state, packet, oid, fields):
-    # Check negative history before publishing new evidence. Recheck under the decision write lock.
-    if "hypothesis_key" in fields:
-        with state.connect() as db:
-            if not db.execute("SELECT 1 FROM optimizations WHERE id=?", (oid,)).fetchone():
-                _allowed(state, db, packet["project"], fields["hypothesis_key"], fields["causal_discriminator"])
-    return blobs.put_blob(state, _encode(packet), "application/json")
+        result = _record_decision(state, db, doc, fields) if fields else doc
+        # Publish only after eligibility and the expanded decision fit, under the same writer lock.
+        blobs.put_blob(state, payload, "application/json", db=db)
+        return result
 
 
 def _lease(timeout):
@@ -230,7 +224,7 @@ def _interrupted(doc):
         return True
     except OSError:
         return False
-    return any(owner.get(key, value) != value for key, value in live.items())
+    return any(owner.get(key) != value for key, value in live.items())
 
 
 def _scratch_path(state, doc):
@@ -240,8 +234,25 @@ def _scratch_path(state, doc):
 
 def _remove_scratch(path, directory_fd):
     if directory_fd is None:
-        shutil.rmtree(path)
-    else:
+        def retry_readonly(remove, name, info):
+            target = Path(name)
+            if (not isinstance(info[1], PermissionError) or remove not in (os.unlink, os.rmdir)
+                    or not target.is_relative_to(path) or ".." in target.parts):
+                raise info[1]
+            with fixed_directory(target.parent, "Replay scratch"):
+                if is_link(target) or target.stat().st_nlink > 1:
+                    raise info[1]
+                target.chmod(0o700 if target.is_dir() else 0o600)
+                remove(target)
+
+        shutil.rmtree(path, onerror=retry_readonly)
+        return
+    try:
+        shutil.rmtree(path.name, dir_fd=directory_fd)
+    except PermissionError:
+        # POSIX unlink needs write access to the parent only. Never chmod a linked file.
+        for _, _, _, fd in os.fwalk(path.name, dir_fd=directory_fd, follow_symlinks=False):
+            os.fchmod(fd, 0o700)
         shutil.rmtree(path.name, dir_fd=directory_fd)
 
 
@@ -422,7 +433,13 @@ def _sign(key, receipt):
     return hmac.digest(key, _encode(receipt), "sha256").hex()
 
 
-def verify_candidate_in_subprocess(state, *, optimization_id, expected_revision, replay: CandidateReplay, timeout: float = 30):
+def _valid_ledger(ledger):
+    return (isinstance(ledger, dict) and ledger.keys() == {"incremental_cost", "avoided_failure"}
+            and _finite_number(ledger["incremental_cost"])
+            and isinstance(ledger["avoided_failure"], str) and bool(ledger["avoided_failure"].strip()))
+
+
+def _preflight(replay, timeout):
     if not _finite_number(timeout) or timeout <= 0:
         raise ValueError("Expected a finite positive replay timeout")
     if not _finite_number(replay.delta_cost):
@@ -432,10 +449,16 @@ def verify_candidate_in_subprocess(state, *, optimization_id, expected_revision,
         # Leave room for the signed bindings, verdict and all three child exit codes.
         if len(_encode(replay.ledger)) > MAX_OUTPUT_BYTES - 1024:
             raise ValueError("Ledger exceeds the signed receipt size limit")
+        if not _valid_ledger(replay.ledger):
+            raise ValueError("Expected a ledger with finite incremental_cost and non-empty avoided_failure")
     try:
-        lease = _lease(timeout)
+        return _lease(timeout)
     except OverflowError as error:
         raise ValueError("Replay timeout exceeds the supported lease") from error
+
+
+def verify_candidate_in_subprocess(state, *, optimization_id, expected_revision, replay: CandidateReplay, timeout: float = 30):
+    lease = _preflight(replay, timeout)
     before, after, verifier = map(_artifact, (replay.before, replay.after, replay.verifier))
     with state.connect() as db:
         doc = _load(db, optimization_id, expected_revision)
@@ -486,9 +509,7 @@ def _verify(state, verifying, replay, artifacts, timeout):
 
 def _valid_tradeoff(receipt, delta):
     ledger = receipt.get("ledger")
-    return (receipt.get("path_b_authorized") is True and isinstance(ledger, dict)
-            and type(ledger.get("incremental_cost")) in (int, float) and ledger["incremental_cost"] == delta
-            and isinstance(ledger.get("avoided_failure"), str) and bool(ledger["avoided_failure"].strip()))
+    return receipt.get("path_b_authorized") is True and _valid_ledger(ledger) and ledger["incremental_cost"] == delta
 
 
 def _verdict(receipt):

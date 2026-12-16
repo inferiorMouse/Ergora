@@ -3,6 +3,7 @@
 import hashlib
 import re
 import sqlite3
+from contextlib import nullcontext
 from pathlib import Path
 
 from ergora.storage.assets import (
@@ -36,8 +37,9 @@ def _read(root: Path, row: sqlite3.Row) -> bytes:
     return data
 
 
-def put_blob(state: State, payload: bytes, media_type: str = "application/octet-stream") -> str:
-    """Publish durable bytes before committing their reference, including on a concurrent put."""
+def put_blob(state: State, payload: bytes, media_type: str = "application/octet-stream", *,
+             db: sqlite3.Connection | None = None) -> str:
+    """Publish durable bytes, optionally binding the row to the caller's State transaction."""
     if state.read_only:
         raise ValueError("Cannot publish artifacts to read-only state")
     digest = hashlib.sha256(payload).hexdigest()
@@ -56,13 +58,14 @@ def put_blob(state: State, payload: bytes, media_type: str = "application/octet-
             fsync_directory(target.parent)
         if read_regular_bytes(target, max_bytes=len(payload), reject_symlink_ancestors=True) != payload:
             raise ValueError("Artifact digest mismatch")
-    with state.transaction() as db:
-        inserted = db.execute(
+    with state.transaction() if db is None else nullcontext(db) as writer:
+        inserted = writer.execute(
             "INSERT INTO artifact_blobs VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(sha256) DO NOTHING",
             (digest, len(payload), media_type, None if relative else payload, relative, now()),
         ).rowcount
-    if not inserted:
-        get_blob(state, digest)
+        existing = None if inserted else writer.execute("SELECT * FROM artifact_blobs WHERE sha256=?", (digest,)).fetchone()
+    if existing is not None:
+        _read(state.root, existing)
     return digest
 
 

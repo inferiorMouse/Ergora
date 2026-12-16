@@ -198,9 +198,8 @@ def _write_receipt(path, result):
             else:
                 assets.write_exclusive_bytes_at(fd, path.name, encoded)
         except FileExistsError:
-            with assets.without_publication_recovery():
-                if read_regular_bytes(path, max_bytes=MAX_OUTPUT_BYTES, reject_symlink_ancestors=True) != encoded:
-                    raise ValueError("Receipt output already exists with different content") from None
+            if read_regular_bytes(path, max_bytes=MAX_OUTPUT_BYTES, reject_symlink_ancestors=True) != encoded:
+                raise ValueError("Receipt output already exists with different content") from None
 
 
 def handle_exp(args):

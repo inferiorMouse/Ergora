@@ -1618,15 +1618,12 @@ _COMMAND_HANDLERS = {
 }
 
 
-class _BrokenStdoutPipeError(Exception):
-    """Sentinel raised when writing or flushing CLI stdout loses its pipe reader."""
-
-
 class _GuardedStdout:
-    """Translate a closed stdout pipe into the CLI's normal early exit."""
+    """Discard output after a pipe closes so the handler still returns its exit status."""
 
     def __init__(self, stream: Any) -> None:
         self._stream = stream
+        self._broken = False
 
     def _is_broken_pipe(self, error: OSError) -> bool:
         if isinstance(error, BrokenPipeError):
@@ -1637,29 +1634,36 @@ class _GuardedStdout:
                 return stat.S_ISFIFO(os.fstat(self._stream.fileno()).st_mode)
         return False
 
+    def _handle_error(self, error: OSError) -> None:
+        if not self._is_broken_pipe(error):
+            raise error
+        self._broken = True
+        _silence_broken_stream(self._stream, sys.__stdout__)
+
     def write(self, data: str) -> int:
+        if self._broken:
+            return len(data)
         try:
             return self._stream.write(data)
         except OSError as error:
-            if self._is_broken_pipe(error):
-                raise _BrokenStdoutPipeError() from error
-            raise
+            self._handle_error(error)
+            return len(data)
 
     def writelines(self, lines: Any) -> None:
+        if self._broken:
+            return
         try:
             self._stream.writelines(lines)
         except OSError as error:
-            if self._is_broken_pipe(error):
-                raise _BrokenStdoutPipeError() from error
-            raise
+            self._handle_error(error)
 
     def flush(self) -> None:
+        if self._broken:
+            return
         try:
             self._stream.flush()
         except OSError as error:
-            if self._is_broken_pipe(error):
-                raise _BrokenStdoutPipeError() from error
-            raise
+            self._handle_error(error)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._stream, name)
@@ -1721,14 +1725,6 @@ def _resolve_argv(command_parser: argparse.ArgumentParser, argv: list[str]) -> t
             raise
 
 
-def _flush_exit_streams(original_stdout: Any) -> None:
-    try:
-        _flush_stdout()
-    except _BrokenStdoutPipeError:
-        _silence_broken_stream(original_stdout, sys.__stdout__)
-    _flush_stderr_safely()
-
-
 def _dispatch_parsed(command_parser: argparse.ArgumentParser, resolved_argv: tuple[str, ...]) -> int:
     original_stdout = sys.stdout
     if original_stdout is not None:
@@ -1738,11 +1734,9 @@ def _dispatch_parsed(command_parser: argparse.ArgumentParser, resolved_argv: tup
         code = _COMMAND_HANDLERS[args.command](args)
         _flush_stdout()
         return code
-    except _BrokenStdoutPipeError:
-        _silence_broken_stream(original_stdout, sys.__stdout__)
-        return 0
     except SystemExit:
-        _flush_exit_streams(original_stdout)
+        _flush_stdout()
+        _flush_stderr_safely()
         raise
     except (ValueError, OSError, RuntimeError) as error:
         _write_stderr_error(f"ERROR: {error}")

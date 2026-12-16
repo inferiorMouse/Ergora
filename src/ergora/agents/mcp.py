@@ -120,16 +120,19 @@ def _build_server(view: mcp_view.ResourceView, observe=None):
 
     has_context = any(uri.startswith("context/") for uri in view.external)
 
-    @wraps(_SymbolReadArguments if has_repo or has_context or view.packet_files else _ReadArguments)
+    symbol_roots = [root for root, granted in (("repo/", has_repo), ("context/", has_context),
+                                              ("packet/", view.packet_files)) if granted]
+
+    @wraps(_SymbolReadArguments if symbol_roots else _ReadArguments)
     def read_resource(**arguments):
         return view.read(**arguments)
 
     description = _read_tool_description(view.max_response_bytes)
-    if has_context or view.packet_files:
-        description += " Use symbol for granted Python files under context/ or packet/."
-    if has_repo or has_context or view.packet_files:
-        description += (" Use symbol (from outline for repo/) with absolute lines or byte offset. Repeat symbol with next_line or "
-                        "next_offset while truncated=true. eof refers to the entire file.")
+    if symbol_roots:
+        description += f" Use symbol for Python files under {', '.join(symbol_roots)} with absolute lines or a byte offset."
+        if has_repo:
+            description += " Find repo/ symbols with outline."
+        description += " Repeat symbol with next_line or next_offset while truncated=true. eof refers to the entire file."
     server.add_tool(_client_errors(view.list), name="list", description=_LIST_TOOL_DESCRIPTION, annotations=annotations)
     server.add_tool(_client_errors(read_resource), name="read", description=description, annotations=annotations, structured_output=False)
     if has_repo:

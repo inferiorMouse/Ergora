@@ -318,7 +318,7 @@ class RepositorySearch:
         hits, skipped_files, counters = state
         size = self.repo_files[uri]["size"]
         pos = max(0, query.cursor - base)
-        if pos + len(query.needle) > size:
+        if pos >= size:
             return None
         if query.max_scan_bytes - counters[0] < len(query.needle):
             return base + pos
