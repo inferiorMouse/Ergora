@@ -1238,7 +1238,21 @@ def _workspace_run(base, monkeypatch, workflow, *, incomplete=False, linked=Fals
         repo = branch
         base_head = commit_files(repo, "Branch baseline", {"model.py": "VALUE = 0\n"})
     replies = responses or {}
-    workflows.install_preset(state, workflow)
+    if workflow == "dual-review":
+        import shutil
+
+        from ergora._paths import DATA_ROOT
+
+        workflows.install_preset(state, "dev-loop")
+        stage = shutil.copytree(DATA_ROOT / "presets/workflows/ergora-dev-loop", workspace / workflow)
+        path = stage / "workflow.json"
+        definition = json.loads(path.read_bytes())
+        definition["id"] = workflow
+        definition["nodes"].append({**definition["nodes"][-1], "id": "review-peer"})
+        path.write_text(json.dumps(definition))
+        workflows.import_bundle(state, stage)
+    else:
+        workflows.install_preset(state, workflow)
     trial = workflow == "training-optimization-loop"
     candidate = None
 
@@ -1266,7 +1280,7 @@ def _workspace_run(base, monkeypatch, workflow, *, incomplete=False, linked=Fals
                     (drop / f"{index:02d}.log").write_text(log)
             return {"summary": "Patched epoch abort path", "artifacts": {"response": replies.get("writer", "fixed")}}
         assert "Target Leaf: root/review" in request.prompt and candidate
-        response = json.dumps({"evidence_incomplete": True}) if incomplete else "ok"
+        response = json.dumps({"evidence_incomplete": True}) if incomplete and "Target Leaf: root/review-peer " not in request.prompt else "ok"
         if trial:
             payload = persistence.trial_review(candidate, base_head)["artifacts"]["response"]
             response = json.dumps({**json.loads(payload), "evidence_incomplete": True})
@@ -1291,6 +1305,9 @@ def _workspace_run(base, monkeypatch, workflow, *, incomplete=False, linked=Fals
             "backend_reason": "Offline workspace-loop distillation fixture",
         },
     }
+    if workflow == "dual-review":
+        projections = dict.fromkeys(("root/review", "root/review-peer"), "reviewer_factual_manifest")
+        config["inputs"] = {"extra": {"leaf_projections": projections}}
     if host is not None:
         persistence.use_host_acceptance_abi(monkeypatch)
         script = "import model; assert model.VALUE == 2" if change == "edit" else "import model; assert model.VALUE == 1"
@@ -1374,6 +1391,27 @@ def _resolution_evidence(state, run):
     if not evidence["signals"]:
         assert evidence["reason"] == "incomplete-evidence"
     return evidence["signals"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
+def test_verified_resolution_rejects_shadow_reviewer_dependencies(base, monkeypatch):
+    from ergora.autopilot import observer_input
+    from ergora.improvement import memory
+
+    state, run, _, _ = _workspace_run(base, monkeypatch, "dual-review", incomplete=True)
+    assert "owner_clock" not in run and run["acceptance_report"]["all_reviews_approved"]
+    assert not _resolution_evidence(state, run)
+    directory = state.root / "autopilot" / "runs" / run["run_id"]
+    stored = persistence.document(directory)
+    reviewer, = (leaf for leaf in stored["leaves"] if leaf["path"] == "root/review")
+    assert reviewer["depends_on"] == ["root/develop"]
+    reviewer["leaf_depends_on"] = []
+    persistence.replace_document(directory, stored)
+    snapshot = run["admission"]["coverage"]["root_digest"]
+    evidence = observer_input.lesson_evidence(state, "demo", run["run_id"], snapshot)
+    assert not evidence["verified"] and not evidence["signals"] and not memory.records(state, "demo")
+    with pytest.raises(ValueError, match="root/review dependencies differ from its frozen graph"):
+        observer_input.read(state, "demo", run["run_id"], snapshot)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")

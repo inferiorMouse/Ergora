@@ -3061,7 +3061,7 @@ def review_ledger_candidates(tmp_path, monkeypatch):
 
     disputed = {**row, "trigger": "Entry receives negative size", "summary": "Reject negative size", "fix": "Check sign"}
 
-    def start(index, prior, state_name, *, dispute=False, advance=True, followup_findings=()):
+    def start(index, prior, state_name, *, dispute=False, advance=True, followup_findings=(), reviewer_cli=None):
         directory = tmp_path / f"packet-{index}"
         if index > 1:
             (repo / "src/train.py").write_text(f"VALUE = {index + 1}\n")
@@ -3069,7 +3069,7 @@ def review_ledger_candidates(tmp_path, monkeypatch):
             options["head"] = packet_commit(repo, f"Change candidate {index}")
         packets.prepare(repo, destination=directory, **options)
         clean = {"findings": [], "evidence": [], "limitations": []}
-        write_stub_cli(tmp_path / "stub-bin", "claude", f"""import sys, json
+        write_stub_cli(tmp_path / "stub-bin", "claude", reviewer_cli or f"""import sys, json
 prompt = sys.stdin.read()
 owner = 'Target Leaf: root/correctness ' in prompt
 response = {clean!r}
@@ -3102,6 +3102,60 @@ print(json.dumps({{"type": "result", "structured_output": result, "is_error": Fa
             options=engine.StartOptions(review_packet=directory, prior_review=prior, auto_advance=advance))
 
     return state, config, options, start
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+@pytest.mark.parametrize(("evidence_bytes", "citations", "error"), [
+    (270_000, 0, "2097152 byte limit"),
+    (0, 128, "100000 values"),
+    (240_000, 0, None),
+])
+def test_engineering_review_ledger_followup_storage_budget(
+    review_ledger_candidates, tmp_path, evidence_bytes, citations, error,
+):
+    state, config, _, start = review_ledger_candidates
+    config["budget"]["max_prompt_bytes"] = 196_608
+    calls = tmp_path / "reviewers"
+    reviewer = f"""import json, sys
+prompt = sys.stdin.read()
+axis = prompt.split('Target Leaf: root/')[1].split()[0]
+with open({str(calls)!r}, 'a') as stream:
+    print(axis, file=stream)
+response = dict(findings=[], evidence=[], limitations=[])
+decision = 'approve'
+if '"re_review":' not in prompt:
+    row = dict(axis=axis, file='src/train.py', line=1, summary='Check size', fix='Check sign')
+    if {evidence_bytes}:
+        decision = 'request-changes'
+        response.update(findings=[dict(row, severity='P1', trigger='Negative size')], evidence=['x' * {evidence_bytes}])
+    else:
+        response['findings'] = [dict(row, severity='P2', line=i, evidence_refs=['a'] * {citations}) for i in range(1, 85)]
+result = dict(decision=decision, summary='Reviewed', artifacts=dict(response=json.dumps(response)))
+print(json.dumps(dict(type='result', structured_output=result, is_error=False)))
+"""
+    first = start(1, None, "open", reviewer_cli=reviewer)
+    run_id = first["run_id"]
+    history = first["acceptance_report"]["review_ledger"]
+    if evidence_bytes:
+        items = [{"finding_id": key, "disposition": "dismissed", "reason": "Guarded", "evidence_ref": "caller.py:1"}
+                 for key in history["states"]]
+        assert len(items) == 4
+        engine.decide_run(state, run_id, "approve", engine.DecisionOptions(finding_adjudications=items))
+    else:
+        assert len(history["states"]) == 4 * 84
+    initial_calls = calls.read_text().splitlines()
+    assert len(set(initial_calls)) == 4
+    if error:
+        with pytest.raises(ValueError, match=f"Projected settled Autopilot run state exceeds .*{error}"):
+            start(2, run_id, "verified", reviewer_cli=reviewer)
+        assert calls.read_text().splitlines() == initial_calls
+        assert [run["run_id"] for run in engine.list_runs(state)] == [run_id]
+    else:
+        second = start(2, run_id, "verified", reviewer_cli=reviewer)
+        reopened = engine.inspect_run(State(state.root), second["run_id"])
+        assert reopened["status"] == "completed"
+        assert reopened["acceptance_report"]["review_ledger"]["rounds"][:-1] == history["rounds"]
+        assert len(calls.read_text().splitlines()) == 8
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
@@ -3464,7 +3518,11 @@ def test_non_owner_status_omits_ids_for_unknown_adjudication(review_ledger_candi
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
-def test_decision_replay_preserves_review_journal_after_interruption(review_ledger_candidates, monkeypatch):
+@pytest.mark.parametrize(("mutation", "error"), [
+    ("malformed-plan", "Invalid decision planned_events"),
+    ("reversed-order", "Committed decision history contradicts the event log"),
+])
+def test_decision_replay_preserves_review_journal_after_interruption(review_ledger_candidates, monkeypatch, mutation, error):
     state, config, _, start = review_ledger_candidates
     config["checkpoints"] = {"correctness": {"mode": "human", "when": "before"}}
     pending = start(1, None, "open")
@@ -3496,6 +3554,12 @@ def test_decision_replay_preserves_review_journal_after_interruption(review_ledg
     assert rounds == replayed["acceptance_report"]["review_ledger"]["rounds"] and not carried
     snapshot = replayed["admission"]["coverage"]["root_digest"]
     assert observer_input.read(reopened, replayed["project"], run_id, snapshot)["run"] == run_id
-    changed = mutate_run(reopened, run_id, lambda doc: doc["decision_history"][0].update(planned_events=[None]))
-    with pytest.raises(ValueError, match="Invalid decision planned_events"):
+    if mutation == "reversed-order":
+        changed = mutate_run(reopened, run_id, lambda doc: doc["decision_history"].reverse())
+    else:
+        changed = mutate_run(reopened, run_id, lambda doc: doc["decision_history"][0].update(planned_events=[None]))
+    assert persistence.events(directory) == before
+    with pytest.raises(ValueError, match=error):
         engine.verified_review_history(reopened, changed)
+    with pytest.raises(ValueError, match=error):
+        observer_input.read(reopened, replayed["project"], run_id, snapshot)

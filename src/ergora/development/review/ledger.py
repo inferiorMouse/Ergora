@@ -232,9 +232,12 @@ def settled(context: dict, report: dict) -> bool:
     if "review_ledger" not in report:
         return not prior and not prior_adj
     history = report["review_ledger"]
-    if not isinstance(history, dict) or not (rounds := history.get("rounds")):
+    if not isinstance(history, dict):
         return False
-    if canonical_json_bytes(rounds[:-1]) != canonical_json_bytes(prior):
+    rounds = history.get("rounds")
+    if not isinstance(rounds, list):
+        raise ValueError("Review ledger rounds must be a list")
+    if not rounds or canonical_json_bytes(rounds[:-1]) != canonical_json_bytes(prior):
         return False
     try:
         validate_carried(prior, prior_adj)

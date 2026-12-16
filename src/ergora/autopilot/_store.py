@@ -30,6 +30,7 @@ from ergora.autopilot._types import (
     LeafRunner,
 )
 from ergora.definitions import workflows as workflow_definitions
+from ergora.development.review import ledger
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256, check_document_tree
 from ergora.storage.state import State, file_lock, is_transient_sqlite_error, now, owner_epoch
 
@@ -303,6 +304,30 @@ class _SaveRunOptions:
     write_db: Callable[[sqlite3.Connection], Any] | None = None
 
 
+def _encode_run_state(projection: dict, label: str) -> bytes:
+    encoded = canonical_json_bytes(projection)
+    if len(encoded) > MAX_RUN_STATE_BYTES:
+        raise ValueError(f"{label} exceeds {MAX_RUN_STATE_BYTES} byte limit")
+    return encoded
+
+
+def _check_settled_review_budget(projection: dict) -> None:
+    """Reserve the inherited ledger in both locations before publishing a follow-up."""
+    context = projection.get("initial_context", {})
+    if not (prior := context.get("prior_review")) or projection.get("acceptance_report"):
+        return
+    # New reviews are unknown. Every inherited ID still needs at least the shortest state.
+    history = {
+        "rounds": [*prior, {**ledger.candidate(context), "reviews": []}],
+        "states": dict.fromkeys(ledger.latest(prior), "open"),
+    }
+    if adjudications := context.get("prior_adjudications"):
+        history["adjudications"] = adjudications
+    projected = {**projection, "acceptance_report": {"review_ledger": history}}
+    label = "Projected settled Autopilot run state"
+    check_document_tree(json.loads(_encode_run_state(projected, label)), label)
+
+
 def _persist_run_state(directory: Path, run: dict[str, Any], options: _SaveRunOptions) -> dict[str, Any]:
     """Prepare frozen artifacts before taking the writer, then compare and advance the original epoch."""
     state = _records.database(directory, write=True)
@@ -314,9 +339,9 @@ def _persist_run_state(directory: Path, run: dict[str, Any], options: _SaveRunOp
     projection = dict(_evidence.compact(_rounds.compact_round_history(directory, body)))
     projection.pop("fencing_epoch", None)
     _records.run_round(projection)
-    encoded = canonical_json_bytes(projection)
-    if len(encoded) > MAX_RUN_STATE_BYTES:
-        raise ValueError(f"Autopilot run state exceeds {MAX_RUN_STATE_BYTES} byte limit")
+    encoded = _encode_run_state(projection, "Autopilot run state")
+    if options.opening:
+        _check_settled_review_budget(projection)
     if ("owner_clock" in run) != _owner_receipts.requires_owner_receipts(directory):
         raise ValueError("Owner-backed Autopilot state requires its original owner receipts")
     if "owner_clock" in run:

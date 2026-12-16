@@ -1731,6 +1731,11 @@ def test_cumulative_disposition_limit_applies_per_reviewer_before_dispatch():
         ledger.brief(_brief_context(rounds), _OWNER)
 
 
+def test_settlement_rejects_non_list_rounds():
+    with pytest.raises(ValueError, match="Review ledger rounds must be a list"):
+        ledger.settled({}, {"review_ledger": {"rounds": {"bad": 1}}})
+
+
 @pytest.mark.parametrize("replacement", [True, 1.0])
 def test_settlement_preserves_json_types_in_carried_history(replacement):
     first = _observed_round("a", "P2")

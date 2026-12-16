@@ -275,7 +275,7 @@ def _latest_fallback_event_decision_id(
     return latest_id
 
 
-def verify_decision_events(run_dir: Path, run: dict[str, Any], entry: dict[str, Any]) -> list[str]:
+def verify_decision_events(run_dir: Path, run: dict[str, Any], entry: dict[str, Any]) -> None:
     run_id = run.get("run_id")
     decision_id = str(entry["decision_id"])
     expected = decision_events(entry)
@@ -295,7 +295,6 @@ def verify_decision_events(run_dir: Path, run: dict[str, Any], entry: dict[str, 
         raise ValueError(
             f"Committed decision {decision_id!r} is absent from or contradicts the event log"
         )
-    return [name for _, _, name, _ in expected]
 
 
 def _verify_fallback_events_in_log(run_dir: Path, run: dict, entry: dict) -> None:

@@ -131,7 +131,7 @@ def _verify_frozen_leaf_dependencies(
     if active != resolved_by_path.keys():
         raise ValueError(f"Autopilot run {run['run_id']} leaves differ from its frozen graph")
     for saved in run["leaves"]:
-        if saved.get("depends_on") != resolved_by_path[saved["path"]]["depends_on"]:
+        if "leaf_depends_on" in saved or saved.get("depends_on") != resolved_by_path[saved["path"]]["depends_on"]:
             raise ValueError(f"Autopilot leaf {saved['path']} dependencies differ from its frozen graph")
     if complete and isinstance(manifest.get("path"), str):
         _admission.verify_admitted_agent_membership(Path(manifest["path"]).parent, run, resolved, complete=True)

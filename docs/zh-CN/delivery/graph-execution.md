@@ -6,33 +6,35 @@
 
 ## 计划 A 第四轮整改
 
-### 第五轮修复与验证
+### 第六轮修复与验证
 
-每名审查者每轮最多新增 256 个问题，跨轮累计最多回复 2048 条处置记录。准入和简报生成都会按审查者统计未解决的 P0/P1。超过上限时，系统在派发前报告审查者、必答数和上限。回归测试在前两轮分别新增 128 和 129 个阻塞项，第三轮逐项核验全部 257 项，并验证单人需要 2049 条处置记录时拒绝派发。
+派发和观察时，系统拒绝持久化叶节点上的 `leaf_depends_on`。双审查者回归保留原有 `depends_on`，只在报告证据不完整的审查者上注入空依赖列表。观察器拒绝该记录，无法生成 `verified_resolution`。
 
-复审与观察器逐条验证所有检查点的事件计划，按顺序比对决策标识、事件序号、名称和详情。最终批准仍须包含完成和决策记录事件。核验账本、前序轮次和继承裁决时均比较规范 JSON 字节，区分整数、浮点数和布尔值。
+复审首次写入前，系统按实际存储格式估算结算时至少要保存的内容。初始上下文和验收账本均保留历史轮次与裁决，账本还计入本次候选信息和已有问题的状态。四名审查者合计 1,080,000 字节的已裁决证据或超过 50,000 个 JSON 值的历史，在复制后分别超过 2,097,152 字节或 100,000 个值。两种情况均未创建复审记录，未调用审查者。960,000 字节的对照组完成结算并重新打开。新回复的大小未知，实际保存时仍校验完整记录。
+
+复审和观察器均拒绝与原始事件日志顺序相反的两条完整决策。`settled` 在切片前检查轮次列表类型。单条决策核验不再返回未使用的事件名列表。
 
 下表记录本提交在 Linux 上的源码检查。横线表示并行筛选时 pytest 未报告未选中数。预设和双语代码地图一致。Ruff 与扩展复杂度检查通过，Pyright 零错误、零警告。两种语言的文档均通过严格构建。测试使用本地 Git、模拟提供方和测试用沙箱策略。真实提供方、生产隔离、安装、托管 CI 和下一轮四轴复核尚未验证。
 
 | 按命令顺序列出的 pytest 选集 | 通过 | 跳过 | 未选中 |
 |---|---:|---:|---:|
-| 治理、预设、材料包、指标、经验与共享用例 | 467 | 0 | 0 |
-| RSI 策略与记忆 | 367 | 0 | 0 |
+| 治理、预设、材料包、指标、经验与共享用例 | 468 | 0 | 0 |
+| RSI 策略与记忆 | 368 | 0 | 0 |
 | Autopilot | 90 | 0 | — |
-| 交接 | 22 | 0 | 137 |
+| 交接 | 26 | 0 | 137 |
 | 存储与沙箱 | 18 | 0 | 35 |
 | 安装 FastAPI 与 MCP 的检查点回滚 | 28 | 0 | 0 |
 | 系统 Python 回滚，缺少 FastAPI（两项 HTTP 测试）和 MCP（一项交接测试） | 25 | 3 | 0 |
 | 配额与来源核验 | 60 | 0 | 0 |
 | 工作区试验、超时、产物和仓库视图 | 22 | 0 | — |
-| Autopilot 与交接全量，包含上面两组筛选用例 | 490 | 0 | 0 |
+| Autopilot 与交接全量，包含上面两组筛选用例 | 494 | 0 | 0 |
 
 ```bash
 source .venv-dev/bin/activate
 PYTHONPATH=src python3 scripts/dev/sync_presets.py --check
 python3 scripts/dev/gen_code_map.py --check
 ruff check src/ tests/
-ruff check --select C901,PLR0911,PLR0912,PLR0913,PLR0915 src/ergora/autopilot/{_acceptance,_agent_receipts,_completion,_decisions,_events,_provenance,_records,_resolution_signals,_store,_task_context,engine,slice_metrics}.py src/ergora/{development/review/ledger,interfaces/autopilot_cli}.py
+ruff check --select C901,PLR0911,PLR0912,PLR0913,PLR0915 src/ergora/autopilot/{_acceptance,_agent_receipts,_completion,_decisions,_events,_provenance,_records,_resolution_signals,_scheduler,_store,_task_context,engine,slice_metrics}.py src/ergora/{development/review/ledger,interfaces/autopilot_cli}.py
 pyright src/ergora
 PYTHONPATH=src python3 - <<'PY'
 import json
@@ -40,7 +42,7 @@ from pathlib import Path
 from runpy import run_path
 sloc = run_path("tests/test_architecture_boundaries.py")["_sloc"]
 caps = json.loads(Path("tests/architecture/sloc_ratchet.json").read_bytes())
-names = "engine observer_input _agent_receipts _completion _provenance _records _store _task_context"
+names = "engine observer_input _agent_receipts _completion _provenance _records _scheduler _store _task_context"
 paths = [f"autopilot/{name}.py" for name in names.split()]
 for path in paths + ["interfaces/autopilot_cli.py", "development/review/ledger.py"]:
     size = sloc((Path("src/ergora") / path).read_text())
@@ -75,11 +77,11 @@ assert not Path(site).exists()
 PY
 ```
 
-**Sibling Sweep** 对照响应中的全部数组，只有处置记录需要覆盖跨轮累计的阻塞项。复审和观察器共用完整日志核验，重放与提供方切换逐项核验决策。对照账本和来源记录时，在 `settled` 中找到两处同类比较，已一并修复前序轮次与继承裁决的比较。 基线 `da01a423` 的交接测试仍匹配旧报错。逐项对照阶段、决策轮次、运行轮次和报告版本后，只更新两条布尔轮次断言，分别匹配最终批准核验和运行解码的拒绝原因。
+**Sibling Sweep** 对照了七处依赖读取模块，包括经验提取、事件投影、视图、预核验、任务投影、任务上下文和引擎。只有交接清单写入备用依赖字段，持久化叶节点写入点为零。对照首次写入、普通保存和事务保存后，仅首次写入需要在派发前估算预算。复审与观察器共用完整日志核验，重放和提供方切换均未使用单条核验的返回值。仅 `settled` 对轮次做前缀切片。
 
 ```bash
-git grep -nE 'maxItems|_required\(|required_dispositions|blocker_owners\(' -- src/ergora/data/schemas/engineering-review-response.json src/ergora/development/review/ledger.py src/ergora/autopilot
-git grep -nE 'decision_events\(|verify_decision_history|_verify_recorded_decisions|review_ledger.*!=|rounds\[:-1\]|prior_adj\)|canonical_json_bytes\(recorded\)' -- src/ergora/autopilot src/ergora/development/review/ledger.py
+git grep -nE 'leaf_depends_on|ancestors_map\(' -- src/ergora
+git grep -nE '"prior_review"|MAX_RUN_STATE_BYTES|_persist_run_state\(|_verify_recorded_decisions|verify_decision_(events|history)\(|rounds\[:-1\]' -- src/ergora/autopilot src/ergora/development/review
 ```
 
 以下章节仅记录此前各自版本的结果。第三轮对应 `02f0163d`。第二轮前加固记录对应 `3f8be17f`。

@@ -270,16 +270,12 @@ def _has_human_final_approval(run: dict[str, Any], *, require_waiver: bool = Fal
                for item in _final_approvals(run))
 
 
-def _verify_recorded_decisions(directory: Path, prior: dict) -> None:
-    _provenance.verify_decision_history(prior, _events._iter_events(directory))
-
-
 def carried_adjudications(directory: Path, prior: dict, rounds: list[dict]) -> list[dict]:
     """Carry only final approval decisions bound to the verified report and decision journal."""
     context = prior["initial_context"]
     combined = list(context.get("prior_adjudications", ()))
     ledger.validate_carried(context.get("prior_review", []), combined)
-    _verify_recorded_decisions(directory, prior)
+    _provenance.verify_decision_history(prior, _events._iter_events(directory))
     for entry in _final_approvals(prior):
         if prior["status"] != "completed" or not entry.get("decision_id") or not entry.get("recorded_at"):
             raise ValueError("Missing completed approval for finding adjudications")
