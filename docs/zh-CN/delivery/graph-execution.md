@@ -8,37 +8,39 @@
 
 ### 审查轮次存储
 
-Autopilot 在 SQLite 中按序保留各轮元数据。`initial_context.prior_review` 和 `acceptance_report.review_ledger.rounds` 中，每位审查人的记录通过 `review_entry_blob` 引用 `review-rounds/review-<sha256>.json`。`prior_adjudications` 和 `review_ledger.adjudications` 中，每条继承的裁决通过 `review_adjudication_blob` 引用 `review-rounds/adj-<sha256>.json`。同一次运行中相同记录共用一个文件。引用仅含存储标识、版本 1、相对路径和完整 SHA-256。写入方在提交 SQLite 前同步固定的归档目录。读取方核验普通文件、规范字节和摘要。每个文件单独受 2 MiB、64 层、100,000 个值的限制。备份数据库时需保留运行目录。当前格式拒绝内联条目和旧的整轮引用。
+针对 `f4921551` 的交换模型复核确认第九轮十项问题均已解决，并提出七项修改。本次整改覆盖这七项。上一候选的 Autopilot 与交接全量测试通过 510 项，归档测试通过 63 项。
 
-四个可选列表在保存和回放时均拒绝显式空值。即使检查点逾期或驱动已退出，STOP 也会先记录 `stop_requested` 再报告 `RoundHistoryError`。只有 STOP 延后轮次校验。把整数轮次改成 `true` 或 `1.0` 时，普通读取和推进立即失败。两个真实子进程用例均核实了日志事件、原生尝试取消和进程退出。驱动已退出的用例还核对了工具及工作区取消调用使用原尝试标识。
+SQLite 的 `initial_context.prior_review` 和 `acceptance_report.review_ledger.rounds` 均按序为每轮保存一个 `review_round_blob` 引用。`review-rounds/round-<sha256>.json` 保存变更、元数据及每位审查人的 `review_entry_blob` 引用。审查结果保存在 `review-<sha256>.json`，两个裁决列表均以 `review_adjudication_blob` 引用同目录的 `adj-<sha256>.json`。同一次运行中相同内容共用文件。引用仅含 `schema_version`（1）、`storage`、`blob_relpath` 和 `blob_sha256`。写入方先同步归档再提交 SQLite。读取方拒绝内联轮次元数据，逐层校验路径、普通文件、规范字节和摘要。备份数据库时需保留运行目录。
 
-四个本地审查进程共核验 800 条处置。每条含 128 个单字符引用时，整轮有 108,201 个值。SQLite 在结算和批准后分别有 3,422 和 3,430 个值。三个候选连续复核时，前两次批准各驳回 64 个问题。128 条理由共占 1,048,576 个 UTF-8 字节。第三个候选批准后重开时，裁决文件共 128 个，SQLite 有 4,540 个值。
+每个文件单独受 2 MiB、64 层和 100,000 个 JSON 值的限制。叶节点核验时，计入推理强度、审查人身份和路由来源。证据字符串达 2 MiB 的响应，以及原含 96,017 个值、补齐元数据后超限的响应，均标记为 `review_contract_gap`。三位审查人各返回 750,000 字节证据且第四份响应格式错误时，`leaf_results` 未保留任何临时审查内容。三种情况均可在验收处重新打开并中止。
 
-四个带所有者回执的审查进程串行执行，每人有 125 条处置各含 118 个引用，另有 75 条各含 117 个引用。共 99,901 个值的审查轮次生成了含 487 个值的交接文件。完整核验决策后，导出、检查和列表均使用移除 `review_observation` 后的同一回执摘要。交接和证据写入方在发布前均检查整棵树。测试还附加了证据并核验落盘的证据包。
+连续 20 轮、每轮 500 条路径时，SQLite 文档小于 16 KiB。四人审查共 108,201 个值，SQLite 在结算和批准后分别有 3,230 和 3,238 个值。三个候选连续复核时保留了 128 条裁决，理由共占 1,048,576 字节，批准后 SQLite 有 4,220 个值。复核提示保留裁决标识、处置、理由摘要值和 UTF-8 节选，理由和证据引用分别限 240 和 120 字节。`history_sha256` 仍绑定完整裁决。已有 64 条长裁决、剩余一项 P1 时，原审查人收到的简报小于 96 KiB，并核实了该阻塞项。
 
-裁决用例首次运行时，模拟审查人改名后仍返回旧轴名。修正响应后，账本通过核验。收紧一处归档异常断言后，同步删除了一条失效的测试豁免。下表记录提交前的 Linux 源码测试，使用本地 Git、模拟提供方和测试沙箱策略。各选集重叠，横线表示并行 pytest 未报告未选中数。独立测量命令重跑了其中十项。提交后的候选还需单独验收并交换模型复核。安装、生产隔离和托管 CI 不在本次证据范围内。
+只有 STOP 延后严格轮次校验。活动驱动观察独立本地作业时，STOP 先记录 `stop_requested`，按原 UID 取消作业，再报告 `RoundHistoryError`。两种驱动状态下均通过调度入口替身验证了工具和工作区取消。另有三项原作业取消测试通过。交接与证据树超限时均未新增文件。证据测试放宽了更小的字段字节限制，以单独检验发布前的整树检查。
+
+下表记录提交前的 Linux 源码测试，使用本地 Git、模拟提供方和测试沙箱策略。存储套件首次并发执行时通过 17 项，另有一项在 0.4 秒期限下未确认进程清理。表中采用原断言不变的单独重跑结果。各选集重叠，横线表示并行 pytest 未报告未选中数。测量命令另跑其中十项。合并前需单独验证已提交的候选。安装、生产隔离和托管 CI 不在本次证据范围内。
 
 | 按命令顺序列出的 pytest 选集 | 通过 | 跳过 | 未选中 |
 |---|---:|---:|---:|
 | 治理、预设、材料包、指标、经验与共享用例 | 468 | 0 | 0 |
 | RSI 策略与记忆 | 368 | 0 | 0 |
 | Autopilot | 90 | 0 | — |
-| 交接 | 40 | 0 | 137 |
+| 交接 | 44 | 0 | 138 |
 | 存储与沙箱 | 18 | 0 | 35 |
 | 安装 FastAPI 与 MCP 的检查点回滚 | 28 | 0 | 0 |
 | 系统 Python 回滚，缺少 FastAPI（两项 HTTP 测试）和 MCP（一项交接测试） | 25 | 3 | 0 |
 | 配额与来源核验 | 60 | 0 | 0 |
 | 工作区试验、超时、产物和仓库视图 | 22 | 0 | — |
-| Autopilot 与交接全量，包含上面两组筛选用例 | 510 | 0 | 0 |
-| 轮次归档与恢复 | 63 | 0 | 0 |
+| Autopilot 与交接全量，包含上面两组筛选用例 | 515 | 0 | 0 |
+| 轮次归档与恢复 | 69 | 0 | 0 |
 
 ```bash
 source .venv-dev/bin/activate
 PYTHONPATH=src python3 scripts/dev/sync_presets.py --check
 python3 scripts/dev/gen_code_map.py --check
 ruff check src/ tests/
-ruff check --select C901,PLR0911,PLR0912,PLR0913,PLR0915 src/ergora/autopilot/{_admission,_incident_projection,_rounds,handoff,_handoff_receipts,_acceptance,_agent_receipts,_completion,_decisions,_events,_provenance,_records,_resolution_signals,_scheduler,_store,_task_context,engine,slice_metrics}.py src/ergora/{development/review/ledger,improvement/lessons,evidence/workspace,interfaces/autopilot_cli}.py
-ruff check --preview --select C901,PLR0911,PLR0912,PLR0913,PLR0915 src/ergora/autopilot/{_admission,_incident_projection,_rounds,handoff,_handoff_receipts,_acceptance,_agent_receipts,_completion,_decisions,_events,_provenance,_records,_resolution_signals,_scheduler,_store,_task_context,engine,slice_metrics}.py src/ergora/{development/review/ledger,improvement/lessons,evidence/workspace,interfaces/autopilot_cli}.py
+ruff check --select C901,PLR0911,PLR0912,PLR0913,PLR0915 src/ergora/autopilot/{_admission,_incident_projection,_rounds,handoff,_handoff_receipts,_acceptance,_agent_receipts,_receipt_inputs,_completion,_decisions,_events,_provenance,_records,_resolution_signals,_scheduler,_store,_task_context,engine,slice_metrics}.py src/ergora/{development/review/ledger,improvement/lessons,evidence/workspace,interfaces/autopilot_cli}.py
+ruff check --preview --select C901,PLR0911,PLR0912,PLR0913,PLR0915 src/ergora/autopilot/{_admission,_incident_projection,_rounds,handoff,_handoff_receipts,_acceptance,_agent_receipts,_receipt_inputs,_completion,_decisions,_events,_provenance,_records,_resolution_signals,_scheduler,_store,_task_context,engine,slice_metrics}.py src/ergora/{development/review/ledger,improvement/lessons,evidence/workspace,interfaces/autopilot_cli}.py
 pyright src/ergora
 PYTHONPATH=src python3 - <<'PY'
 import json
@@ -46,14 +48,14 @@ from pathlib import Path
 from runpy import run_path
 sloc = run_path("tests/test_architecture_boundaries.py")["_sloc"]
 caps = json.loads(Path("tests/architecture/sloc_ratchet.json").read_bytes())
-names = "engine observer_input _agent_receipts _completion _provenance _records _scheduler _rounds _store handoff _handoff_receipts _owner_receipts _task_context"
+names = "engine observer_input _agent_receipts _receipt_inputs _acceptance _completion _provenance _records _scheduler _rounds _store handoff _handoff_receipts _owner_receipts _task_context"
 paths = [f"autopilot/{name}.py" for name in names.split()]
 for path in paths + ["interfaces/autopilot_cli.py", "development/review/ledger.py", "improvement/lessons.py", "evidence/workspace.py"]:
     size = sloc((Path("src/ergora") / path).read_text())
     print(path, size, caps.get(path, 600))
     assert size <= caps.get(path, 600)
     if path == "autopilot/engine.py":
-        assert size == 1684
+        assert size == 1682
     if path == "interfaces/autopilot_cli.py":
         assert size == 1190
     if path == "autopilot/_scheduler.py":
@@ -72,6 +74,7 @@ PYTHONPATH=src python3 -m pytest -q -n 4 tests/test_quota_pause_and_provenance.p
 PYTHONPATH=src python3 -m pytest -q -n 4 tests/test_stage2_workspace_loop.py -k 'trial_review or invalid_trial or timeout or artifact or repo_view'
 PYTHONPATH=src python3 -m pytest -q -n 8 tests/test_autopilot.py tests/test_autopilot_handoff.py
 PYTHONPATH=src python3 -m pytest -q tests/test_round_offload.py
+PYTHONPATH=src python3 -m pytest -q tests/test_external_operations.py -k stop_cancels_original_detached_job
 PYTHONPATH=src python3 -m pytest -q --log-cli-level=INFO tests/test_autopilot_handoff.py -k 'engineering_review_ledger_large_followup'
 python3 - <<'PY'
 import subprocess
@@ -85,12 +88,16 @@ assert not Path(site).exists()
 PY
 ```
 
-**Sibling Sweep** 找到两处只检查字节数的发布入口，分别是交接导出与证据附加。两者现已与有界读取对齐。没有交接调用方依赖内联审查内容。首次写入、普通保存和事务保存共用一处归档逻辑。运行、列表、交接和两处所有者检查共用四个列表的展开逻辑。仅 STOP 延后校验，删除、检查、工具与 GPU 所有权入口仍严格校验。
+**Sibling Sweep** 验收报告是唯一有条件清理临时观测的入口，交接回执已无条件清理。逐项核对普通轮次、审查轮次、单人结果与裁决，发现轮次元数据仍内联，单人结果校验缺失。工具和工作区共用同一处提前退出。复核简报仅有一处复制完整裁决。双语基线各一处过期，两个发布入口均补齐拒绝测试。未发现其他同类遗漏。
 
 ```bash
-git grep -nE 'review_observation|receipts_sha256|check_document_tree|bounded=True' -- src/ergora/autopilot/{_acceptance,_agent_receipts,_provenance,_rounds,_store,_handoff*,handoff}.py
-git grep -nE 'load_run_projection\(|_records\.(projection|decode)\(|write_stop_flag\(|resolve_round_history\(|compact_round_history\(|prior_adjudications|prior_review"' -- src/ergora/autopilot
+git grep -nE 'review_observation|review_(round|entry|adjudication)_blob|_blob_bytes|check_document_tree|driver_is_active|refresh_(tool|workspace)_attempts|_brief_findings' -- src/ergora/autopilot src/ergora/development/review
+git grep -nE '179 unchecked|43 个文件中 179|178 unchecked|42 个文件中 178|Autopilot (handoff|evidence packet) exceeds' -- docs/*/bundled-presets.md docs/zh-CN/delivery/bundled-presets.md tests
 ```
+
+### 第十轮复核前的结果
+
+在 `f4921551` 中，轮次元数据仍内联。108,201 个值的用例在结算和批准后分别有 3,422 和 3,430 个 SQLite 值，128 条裁决的用例在批准后有 4,540 个值。99,901 个值的用例生成含 487 个值的交接文件。该版本的测试曾因模拟审查人改名后仍使用旧轴名而失败，修正响应后通过。
 
 ### 第九轮结果
 

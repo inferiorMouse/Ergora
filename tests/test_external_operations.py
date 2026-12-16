@@ -9,9 +9,9 @@ import time
 from dataclasses import asdict
 
 import pytest
-from fixtures.autopilot_support import document, install_job_workflow, seed_run
+from fixtures.autopilot_support import document, events, install_job_workflow, mutate_run, seed_run
 
-from ergora.autopilot import engine, external_ops
+from ergora.autopilot import _rounds, engine, external_ops
 from ergora.identity import canonical_json_bytes
 from ergora.interfaces import cli
 from ergora.runtime.jobs import JobHandle, JobObservation
@@ -278,6 +278,38 @@ def test_stop_cancels_original_detached_job(base, monkeypatch, lose_first):
         assert run["status"] == "stopped" and not run["in_flight"]
         op = external_ops.operation_for_attempt(state, run["run_id"], attempt)
         assert op and op["state"] == "cancelled"
+    finally:
+        (repo / "finish").touch()
+
+
+def test_stop_cancels_original_detached_job_during_corrupt_advance(base, monkeypatch):
+    state = base[0]
+    repo, config = _workflow(base, agents=False)
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(allowed_tools=("job.local",)))
+    rid = run["run_id"]
+    observe, cancel = LocalJobRunner.observe, LocalJobRunner.cancel
+    cancelled = []
+
+    def track_cancel(self, handle):
+        assert events(state.root / "autopilot" / "runs" / rid)[-1]["event"] == "stop_requested"
+        cancelled.append(handle.uid)
+        return cancel(self, handle)
+
+    def interrupt(self, handle, **kwargs):
+        monkeypatch.setattr(LocalJobRunner, "observe", observe)
+        mutate_run(state, rid, lambda doc: doc.update(round=True))
+        with pytest.raises(_rounds.RoundHistoryError, match="Invalid autopilot run round"):
+            engine.stop_run(state, rid)
+        assert cancelled == [handle.uid]
+        return observe(self, handle, **kwargs)
+
+    try:
+        assert run["status"] == "waiting_external"
+        monkeypatch.setattr(LocalJobRunner, "cancel", track_cancel)
+        monkeypatch.setattr(LocalJobRunner, "observe", interrupt)
+        with pytest.raises(ValueError, match="Invalid autopilot run round"):
+            engine.advance_run(state, rid)
+        assert len(cancelled) == 1
     finally:
         (repo / "finish").touch()
 

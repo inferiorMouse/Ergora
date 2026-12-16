@@ -8,37 +8,39 @@ This record describes the implementations and checks at the revisions cited belo
 
 ### Review round storage
 
-Autopilot keeps ordered round headers in SQLite. Each reviewer in `initial_context.prior_review` and `acceptance_report.review_ledger.rounds` references `review-rounds/review-<sha256>.json` with storage tag `review_entry_blob`. Each carried decision in `prior_adjudications` and `review_ledger.adjudications` references `review-rounds/adj-<sha256>.json` with tag `review_adjudication_blob`. Equal entries share one file per run. Each reference contains exactly the tag, schema version 1, relative path and full SHA-256. Writers sync the pinned archive before committing SQLite. Readers verify regular files, canonical bytes and digests. Each file has its own 2 MiB, 64-level and 100,000-value limit. Back up the run directory with the database. This format rejects inline entries and the previous whole-round references.
+The swapped review of `f4921551` verified all ten round 9 findings and requested seven changes. The current implementation addresses those changes. The earlier candidate passed 510 full Autopilot and handoff cases and 63 archive cases.
 
-All four optional lists reject explicit null on save and replay. For overdue checkpoints and inactive drivers, STOP records `stop_requested` before reporting `RoundHistoryError`. Only STOP defers round validation. With the stored integer changed to `true` or `1.0`, normal reads and advance failed immediately. Both live process tests verified the journal entry, a cancelled native attempt and process exit. Inactive-driver tests checked tool and workspace cancellation against the saved attempt.
+SQLite stores one ordered `review_round_blob` reference per round in both `initial_context.prior_review` and `acceptance_report.review_ledger.rounds`. Each `review-rounds/round-<sha256>.json` holds the changes and metadata plus one `review_entry_blob` reference per reviewer. Observations live in `review-<sha256>.json`. The two adjudication lists use `review_adjudication_blob` references to `adj-<sha256>.json` in the same directory. Identical files are shared within the run. A reference contains only `schema_version` (1), `storage`, `blob_relpath` and `blob_sha256`. Writers sync the archive before SQLite commits. Readers reject inline headers and verify paths, regular files, canonical bytes and digests at both levels. Back up the run directory with the database.
 
-Local reviewers verified 800 dispositions across four leaves. With 128 one-character citations per disposition, the round contained 108,201 values. SQLite held 3,422 at settlement and 3,430 after approval. In a three-candidate test, two approvals dismissed 64 findings apiece. The 128 reasons used 1,048,576 UTF-8 bytes. The third candidate reopened with 128 distinct decision files and 4,540 SQLite values after approval.
+Each file is limited to 2 MiB, 64 levels and 100,000 JSON values. Leaf verification includes effort, reviewer identity and route provenance in that check. A 2 MiB evidence string and a 96,017-value response that exceeded the tree limit after enrichment both produced `review_contract_gap`. With three 750,000-byte evidence strings and one malformed response, no temporary observations remained in `leaf_results`. All three cases reopened at acceptance and allowed abort.
 
-For each of four serial owner-backed reviewers, 125 dispositions had 118 citations each and 75 had 117 each. The 99,901-value round produced a 487-value handoff. Export, inspection and listing use the same receipt digest after full decision verification removes the need to repeat `review_observation`. Both handoff and evidence writers check the entire tree before publication. The test also attached evidence and verified the saved packet.
+Twenty rounds with 500 paths each kept the SQLite document below 16 KiB. A four-reviewer round with 108,201 values left 3,230 SQLite values at settlement and 3,238 after approval. The three-candidate case retained 128 decisions with 1,048,576 bytes of reasons and 4,220 SQLite values after approval. Follow-up prompts retain decision identifiers, disposition, the reason digest and UTF-8 excerpts of up to 240 bytes for the reason and 120 for the evidence reference. The full decisions remain bound by `history_sha256`. With 64 long decisions and one open P1, the original reviewer received a brief below 96 KiB and verified the blocker.
 
-The initial adjudication fixture used the old axis name after renaming a reviewer. Correcting the response restored ledger verification. Tightening an archive exception assertion also removed one stale hygiene allowance. The table records pre-commit Linux source tests with local Git, substitute providers and test sandbox policies. Selections overlap. A dash means parallel pytest omitted the deselection count. The separate measurement command reran ten cases. The committed candidate needs its own checks and swapped review. Installation, production isolation and hosted CI remain outside this evidence.
+Only STOP defers strict round validation. With an active driver observing a detached local Job, STOP recorded `stop_requested` and cancelled the original UID before reporting `RoundHistoryError`. Scheduler substitutes verified tool and workspace cancellation for both driver states. Three additional original Job cancellation cases passed. Oversized handoff and evidence trees left no new files. The evidence test raised the smaller field byte limits to isolate the final tree check.
+
+The table covers pre-commit Linux source tests with local Git, substitute providers and test sandbox policies. The first concurrent storage run reported 17 passes and one cleanup failure at a 0.4-second deadline. The table uses the isolated rerun with unchanged assertions. Selections overlap. A dash means parallel pytest omitted the deselection count. The measurement command repeats ten cases. Verify the committed candidate separately before merge. These checks exclude installation, production isolation and hosted CI.
 
 | Pytest selection in command order | Passed | Skipped | Deselected |
 |---|---:|---:|---:|
 | Governance, presets, packets, metrics, experience and shared cases | 468 | 0 | 0 |
 | RSI policy and memory | 368 | 0 | 0 |
 | Autopilot | 90 | 0 | — |
-| Handoff | 40 | 0 | 137 |
+| Handoff | 44 | 0 | 138 |
 | Storage and sandbox | 18 | 0 | 35 |
 | Checkpoint rollback with FastAPI and MCP | 28 | 0 | 0 |
 | System Python rollback without FastAPI (two HTTP cases) or MCP (one handoff) | 25 | 3 | 0 |
 | Quota and provenance | 60 | 0 | 0 |
 | Workspace trials, timeouts, artifacts and repository views | 22 | 0 | — |
-| Full Autopilot and handoff suites, including both filtered selections above | 510 | 0 | 0 |
-| Round offload and recovery | 63 | 0 | 0 |
+| Full Autopilot and handoff suites, including both filtered selections above | 515 | 0 | 0 |
+| Round offload and recovery | 69 | 0 | 0 |
 
 ```bash
 source .venv-dev/bin/activate
 PYTHONPATH=src python3 scripts/dev/sync_presets.py --check
 python3 scripts/dev/gen_code_map.py --check
 ruff check src/ tests/
-ruff check --select C901,PLR0911,PLR0912,PLR0913,PLR0915 src/ergora/autopilot/{_admission,_incident_projection,_rounds,handoff,_handoff_receipts,_acceptance,_agent_receipts,_completion,_decisions,_events,_provenance,_records,_resolution_signals,_scheduler,_store,_task_context,engine,slice_metrics}.py src/ergora/{development/review/ledger,improvement/lessons,evidence/workspace,interfaces/autopilot_cli}.py
-ruff check --preview --select C901,PLR0911,PLR0912,PLR0913,PLR0915 src/ergora/autopilot/{_admission,_incident_projection,_rounds,handoff,_handoff_receipts,_acceptance,_agent_receipts,_completion,_decisions,_events,_provenance,_records,_resolution_signals,_scheduler,_store,_task_context,engine,slice_metrics}.py src/ergora/{development/review/ledger,improvement/lessons,evidence/workspace,interfaces/autopilot_cli}.py
+ruff check --select C901,PLR0911,PLR0912,PLR0913,PLR0915 src/ergora/autopilot/{_admission,_incident_projection,_rounds,handoff,_handoff_receipts,_acceptance,_agent_receipts,_receipt_inputs,_completion,_decisions,_events,_provenance,_records,_resolution_signals,_scheduler,_store,_task_context,engine,slice_metrics}.py src/ergora/{development/review/ledger,improvement/lessons,evidence/workspace,interfaces/autopilot_cli}.py
+ruff check --preview --select C901,PLR0911,PLR0912,PLR0913,PLR0915 src/ergora/autopilot/{_admission,_incident_projection,_rounds,handoff,_handoff_receipts,_acceptance,_agent_receipts,_receipt_inputs,_completion,_decisions,_events,_provenance,_records,_resolution_signals,_scheduler,_store,_task_context,engine,slice_metrics}.py src/ergora/{development/review/ledger,improvement/lessons,evidence/workspace,interfaces/autopilot_cli}.py
 pyright src/ergora
 PYTHONPATH=src python3 - <<'PY'
 import json
@@ -46,14 +48,14 @@ from pathlib import Path
 from runpy import run_path
 sloc = run_path("tests/test_architecture_boundaries.py")["_sloc"]
 caps = json.loads(Path("tests/architecture/sloc_ratchet.json").read_bytes())
-names = "engine observer_input _agent_receipts _completion _provenance _records _scheduler _rounds _store handoff _handoff_receipts _owner_receipts _task_context"
+names = "engine observer_input _agent_receipts _receipt_inputs _acceptance _completion _provenance _records _scheduler _rounds _store handoff _handoff_receipts _owner_receipts _task_context"
 paths = [f"autopilot/{name}.py" for name in names.split()]
 for path in paths + ["interfaces/autopilot_cli.py", "development/review/ledger.py", "improvement/lessons.py", "evidence/workspace.py"]:
     size = sloc((Path("src/ergora") / path).read_text())
     print(path, size, caps.get(path, 600))
     assert size <= caps.get(path, 600)
     if path == "autopilot/engine.py":
-        assert size == 1684
+        assert size == 1682
     if path == "interfaces/autopilot_cli.py":
         assert size == 1190
     if path == "autopilot/_scheduler.py":
@@ -72,6 +74,7 @@ PYTHONPATH=src python3 -m pytest -q -n 4 tests/test_quota_pause_and_provenance.p
 PYTHONPATH=src python3 -m pytest -q -n 4 tests/test_stage2_workspace_loop.py -k 'trial_review or invalid_trial or timeout or artifact or repo_view'
 PYTHONPATH=src python3 -m pytest -q -n 8 tests/test_autopilot.py tests/test_autopilot_handoff.py
 PYTHONPATH=src python3 -m pytest -q tests/test_round_offload.py
+PYTHONPATH=src python3 -m pytest -q tests/test_external_operations.py -k stop_cancels_original_detached_job
 PYTHONPATH=src python3 -m pytest -q --log-cli-level=INFO tests/test_autopilot_handoff.py -k 'engineering_review_ledger_large_followup'
 python3 - <<'PY'
 import subprocess
@@ -85,12 +88,16 @@ assert not Path(site).exists()
 PY
 ```
 
-**Sibling Sweep** found two publication sites with byte checks alone, export and evidence attachment. Both now match their bounded readers. No handoff consumer needs the inline observation. Opening, normal and transactional saves share one compactor. Run, list, handoff and both owner gates expand the same four lists. STOP is the only caller that defers validation. Delete, inspection, tool and GPU ownership checks stay strict.
+**Sibling Sweep** found one conditional cleanup in acceptance. Handoff receipts already stripped observations. Comparing execution rounds, review rounds, reviewer entries and adjudications exposed inline headers and the missing leaf bound. Tool and workspace cancellation shared one early exit. Only the follow-up brief copied full decisions. Both baseline pages were stale and both publication guards lacked rejection tests. No other omissions surfaced.
 
 ```bash
-git grep -nE 'review_observation|receipts_sha256|check_document_tree|bounded=True' -- src/ergora/autopilot/{_acceptance,_agent_receipts,_provenance,_rounds,_store,_handoff*,handoff}.py
-git grep -nE 'load_run_projection\(|_records\.(projection|decode)\(|write_stop_flag\(|resolve_round_history\(|compact_round_history\(|prior_adjudications|prior_review"' -- src/ergora/autopilot
+git grep -nE 'review_observation|review_(round|entry|adjudication)_blob|_blob_bytes|check_document_tree|driver_is_active|refresh_(tool|workspace)_attempts|_brief_findings' -- src/ergora/autopilot src/ergora/development/review
+git grep -nE '179 unchecked|178 unchecked|Autopilot (handoff|evidence packet) exceeds' -- docs/*/bundled-presets.md docs/zh-CN/delivery/bundled-presets.md tests
 ```
+
+### Results before the round 10 review
+
+At `f4921551`, SQLite still held round headers. The 108,201-value case stored 3,422 values at settlement and 3,430 after approval. The 128-decision case stored 4,540 after approval. The 99,901-value case produced a 487-value handoff. The original adjudication fixture failed after a reviewer rename and passed after the response used the new axis.
 
 ### Round 9 results
 

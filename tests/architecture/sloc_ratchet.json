@@ -3,7 +3,6 @@
   "agents/backend_adapters/codex.py": 692,
   "agents/invocation.py": 1048,
   "agents/job_tool.py": 634,
-  "autopilot/_agent_receipts.py": 920,
   "autopilot/_projections.py": 1571,
   "autopilot/_scheduler.py": 1938,
   "autopilot/engine.py": 1684,

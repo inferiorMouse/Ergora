@@ -261,8 +261,8 @@ def build_acceptance_report(
     }
     if history := _provenance.review_ledger(run, leaf_rows, review_provenance):
         report["review_ledger"] = history
-        for row in leaf_rows:
-            row.pop("review_observation", None)
+    for row in leaf_rows:
+        row.pop("review_observation", None)
     report.update(incumbent_fields(run))
     report.update(verified_revision(ctx, run))
     start = _control_flow.revision_target(run, report)

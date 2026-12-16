@@ -1558,8 +1558,6 @@ def stop_run(
         try:
             run = resolve_round_history(run_dir, run)
         except RoundHistoryError as error:
-            if _store.driver_is_active(run_dir):
-                raise
             return run, None, error
         return run, _record_stop_locked(state, run_dir, run, cleaned), None
 

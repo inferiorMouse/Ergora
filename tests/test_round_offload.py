@@ -59,6 +59,27 @@ def _revise(ctx, run, partial):
         _progression.begin_next_round(run, source="operator-acceptance", note="Review evidence")
 
 
+def test_twenty_review_rounds_share_archived_headers_across_both_histories(tmp_path):
+    state = State(tmp_path / "data")
+    directory, run = _run(state)
+    changes = {f"src/module{i}.py": {"before": "a" * 40, "after": "b" * 40} for i in range(500)}
+    rounds = [{"candidate_head": f"{i:040x}", "changes": changes,
+               "reviews": [{"reviewer_instance": "root/a", "run_id": str(i)}]} for i in range(20)]
+    run.update(initial_context={"prior_review": rounds[:-1]}, acceptance_report={"review_ledger": {"rounds": rounds}})
+    assert len(canonical_json_bytes(run)) > MAX_RUN_STATE_BYTES
+    _store.save_run_state(directory, run)
+    doc = persistence.document(directory)
+    refs = doc["acceptance_report"]["review_ledger"]["rounds"]
+    assert doc["initial_context"]["prior_review"] == refs[:-1]
+    assert len(refs) == 20 and all(len(ref) == 4 and ref["storage"] == "review_round_blob" for ref in refs)
+    assert len(canonical_json_bytes(doc)) < 16_384
+    assert len(list((directory / "review-rounds").glob("round-*.json"))) == 20
+    assert len(list((directory / "review-rounds").glob("review-*.json"))) == 20
+    _, loaded = _store.load_run_state(state, directory.name)
+    assert loaded["acceptance_report"]["review_ledger"]["rounds"] == rounds
+    assert loaded["initial_context"]["prior_review"] == rounds[:-1]
+
+
 def test_fifty_archived_rounds_keep_the_state_bounded(tmp_path):
     state = State(tmp_path / "data")
     directory, run = _run(state)
@@ -219,7 +240,8 @@ def test_stop_fences_the_current_attempt_with_damaged_history(tmp_path, monkeypa
     with _store.advance_lock(directory) if active else nullcontext(), pytest.raises(_rounds.RoundHistoryError):
         engine.stop_run(state, directory.name, reason="Cancel the original attempt")
     assert _store.read_stop_reason(directory, {}) == "Cancel the original attempt"
-    assert cancellations == ([] if active else run["in_flight_leaves"] * 2)
+    assert persistence.events(directory)[-1]["event"] == "stop_requested"
+    assert cancellations == run["in_flight_leaves"] * 2
     assert persistence.document(directory) == doc
 
 
@@ -273,6 +295,7 @@ def _start_review(base, monkeypatch, owner):
 @pytest.mark.skipif(sys.platform != "linux", reason="Owner receipts use the Linux boot clock")
 @pytest.mark.parametrize("damage", [
     "missing", "tamper", "symlink", "linked_directory", "path", "extra", "inline", "order",
+    "review_missing", "review_tamper", "inline_review", "review_schema", "review_kind",
     "schema", "digest", "prior_type", "ledger_type", "noncanonical", "storage", "reviews", "invalid_json",
     "prior_review", "prior_adjudications", "rounds", "adjudications", "inline_adj", "adj_tamper", "wrong_kind",
 ])
@@ -292,9 +315,13 @@ def test_review_blob_damage_blocks_replay_but_preserves_stop(base, monkeypatch, 
     clean = persistence.document(directory)
     doc = copy.deepcopy(clean)
     ledger = doc["acceptance_report"]["review_ledger"]
-    ref = ledger["adjudications"][0] if damage == "adj_tamper" else ledger["rounds"][1]["reviews"][0]
+    ref = ledger["adjudications"][0] if damage == "adj_tamper" else ledger["rounds"][1]
     path = directory / ref["blob_relpath"]
     raw = path.read_bytes()
+    header = json.loads(raw)
+    if damage in ("review_missing", "review_tamper"):
+        path = directory / header["reviews"][0]["blob_relpath"]
+        raw = path.read_bytes()
     if damage in ("prior_review", "prior_adjudications", "rounds", "adjudications"):
         (doc["initial_context"] if damage.startswith("prior_") else ledger)[damage] = None
         doc["pending_decision"].update(expires_at_epoch=1, expires_at="1970-01-01T00:00:01Z")
@@ -303,14 +330,14 @@ def test_review_blob_damage_blocks_replay_but_preserves_stop(base, monkeypatch, 
         ledger["adjudications"] = decisions
     elif damage == "wrong_kind":
         ledger["adjudications"] = [ref]
-    elif damage == "missing":
+    elif damage in ("missing", "review_missing"):
         path.unlink()
-    elif damage in ("tamper", "adj_tamper"):
+    elif damage in ("tamper", "adj_tamper", "review_tamper"):
         path.write_bytes(raw + b" ")
     elif damage in ("symlink", "linked_directory"):
         _replace_with_link(path if damage == "symlink" else path.parent, tmp_path / "elsewhere")
     elif damage == "path":
-        ref["blob_relpath"] = ledger["rounds"][0]["reviews"][0]["blob_relpath"]
+        ref["blob_relpath"] = ledger["rounds"][0]["blob_relpath"]
     elif damage == "extra":
         ref["extra"] = True
     elif damage == "inline":
@@ -326,10 +353,13 @@ def test_review_blob_damage_blocks_replay_but_preserves_stop(base, monkeypatch, 
     elif damage == "ledger_type":
         ledger["rounds"] = ""
     else:
-        payload = {"noncanonical": raw + b" ", "storage": b'{"reviewer_instance":"root/b","storage":null}',
-                   "reviews": b'{"reviews":{}}', "invalid_json": b"{"}[damage]
+        nested = header["reviews"][0]
+        payload = {"noncanonical": raw + b" ", "storage": b'{"reviews":[],"storage":null}',
+                   "reviews": b'{"reviews":{}}', "invalid_json": b"{", "inline_review": canonical_json_bytes(current),
+                   "review_schema": canonical_json_bytes({"reviews": [{**nested, "schema_version": True}]}),
+                   "review_kind": canonical_json_bytes({"reviews": ledger["adjudications"]})}[damage]
         digest = hashlib.sha256(payload).hexdigest()
-        ref.update(blob_sha256=digest, blob_relpath=f"review-rounds/review-{digest}.json")
+        ref.update(blob_sha256=digest, blob_relpath=f"review-rounds/round-{digest}.json")
         (directory / ref["blob_relpath"]).write_bytes(payload)
     _write_state(directory, doc)
     for operation in (
@@ -348,7 +378,7 @@ def test_review_blob_damage_blocks_replay_but_preserves_stop(base, monkeypatch, 
         link = path if damage == "symlink" else path.parent
         link.unlink()
         (tmp_path / "elsewhere").rename(link)
-    elif damage in ("missing", "tamper", "adj_tamper"):
+    elif damage in ("missing", "tamper", "adj_tamper", "review_missing", "review_tamper"):
         path.write_bytes(raw)
     _write_state(directory, clean)
     assert engine.stop_run(state, run_id, reason="Damaged review")["status"] == "stopped"

@@ -195,8 +195,9 @@ def _blob_relpath(number: Any, digest: Any) -> str:
 class _ReviewBlob(NamedTuple):
     storage: str
     prefix: str
-    identity: str
+    field: str
     label: str
+    field_type: type = str
 
     def reference(self, digest: str) -> dict:
         if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
@@ -207,10 +208,11 @@ class _ReviewBlob(NamedTuple):
         }
 
     def check(self, entry: dict) -> None:
-        if not isinstance(entry, dict) or "storage" in entry or not isinstance(entry.get(self.identity), str):
+        if not isinstance(entry, dict) or "storage" in entry or not isinstance(entry.get(self.field), self.field_type):
             raise ValueError(f"Invalid {self.label} payload")
 
 
+_ROUND = _ReviewBlob("review_round_blob", "round", "reviews", "Autopilot review round blob", list)
 _REVIEW = _ReviewBlob("review_entry_blob", "review", "reviewer_instance", "Autopilot review entry blob")
 _ADJUDICATION = _ReviewBlob("review_adjudication_blob", "adj", "finding_id", "Autopilot review adjudication blob")
 
@@ -232,23 +234,18 @@ def _review_lists(run: dict) -> tuple[list, list, list, list]:
 
 
 def _check_review_order(lists: tuple[list, list, list, list]) -> None:
-    # Compare compact headers and references, never a combined document of reviewer outputs.
+    # Compare ordered round references, never a combined document of reviewer outputs.
     prior, _, rounds, _ = lists
     if prior and rounds and canonical_json_bytes(prior) != canonical_json_bytes(rounds[:-1]):
         raise ValueError("Autopilot review rounds differ from the ordered prior history")
 
 
 def _with_reviews(run: dict, lists: tuple[list, list, list, list], convert: Callable[[_ReviewBlob, dict], dict]) -> dict:
-    def review_round(header):
-        if not isinstance(header, dict) or "storage" in header or not isinstance(header.get("reviews"), list):
-            raise ValueError("Invalid Autopilot review round header")
-        return {**header, "reviews": [convert(_REVIEW, row) for row in header["reviews"]]}
-
     prior, carried, rounds, adjudications = lists
     if prior or carried:
         context = dict(run["initial_context"])
         if prior:
-            context["prior_review"] = [review_round(row) for row in prior]
+            context["prior_review"] = [convert(_ROUND, row) for row in prior]
         if carried:
             context["prior_adjudications"] = [convert(_ADJUDICATION, row) for row in carried]
         run = {**run, "initial_context": context}
@@ -256,7 +253,7 @@ def _with_reviews(run: dict, lists: tuple[list, list, list, list], convert: Call
         report = run["acceptance_report"]
         ledger = dict(report["review_ledger"])
         if rounds:
-            ledger["rounds"] = [review_round(row) for row in rounds]
+            ledger["rounds"] = [convert(_ROUND, row) for row in rounds]
         if adjudications:
             ledger["adjudications"] = [convert(_ADJUDICATION, row) for row in adjudications]
         run = {**run, "acceptance_report": {**report, "review_ledger": ledger}}
@@ -313,6 +310,8 @@ def _load_review(directory: Path, kind: _ReviewBlob, entry: dict) -> dict:
         raise ValueError(f"Invalid {kind.label} reference")
     snapshot = _read_blob(directory, expected["blob_relpath"], digest, kind.label)
     kind.check(snapshot)
+    if kind is _ROUND:
+        snapshot["reviews"] = [_load_review(directory, _REVIEW, row) for row in snapshot["reviews"]]
     return snapshot
 
 
@@ -362,6 +361,12 @@ def _blob_bytes(entry: dict, label: str) -> bytes:
     return raw
 
 
+def check_review_entry(entry: dict) -> None:
+    """Check the complete, provenance-bound observation before accepting a leaf."""
+    _REVIEW.check(entry)
+    _blob_bytes(entry, _REVIEW.label)
+
+
 def _store_entry(directory: Path, descriptor: int | None, number: int, entry: dict) -> dict:
     if entry.get("round") != number:
         raise ValueError("Autopilot archived rounds must be in order")
@@ -373,6 +378,9 @@ def _store_entry(directory: Path, descriptor: int | None, number: int, entry: di
 
 def _store_review(directory: Path, descriptor: int | None, kind: _ReviewBlob, entry: dict) -> dict:
     kind.check(entry)
+    if kind is _ROUND:
+        refs = [_store_review(directory, descriptor, _REVIEW, row) for row in entry["reviews"]]
+        entry = {**entry, "reviews": refs}
     raw = _blob_bytes(entry, kind.label)
     ref = kind.reference(hashlib.sha256(raw).hexdigest())
     _publish_blob(directory / ref["blob_relpath"], raw, descriptor)

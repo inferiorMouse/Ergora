@@ -3139,7 +3139,9 @@ def _check_review_storage(state, run, case):
             assert path.read_bytes() == canonical_json_bytes(snapshot)
             files.add(path)
 
-    for header, snapshot in zip(stored["rounds"], rounds, strict=True):
+    for ref, snapshot in zip(stored["rounds"], rounds, strict=True):
+        header = json.loads((directory / ref["blob_relpath"]).read_bytes())
+        check_entries([ref], [header], "round", "review_round_blob")
         assert {**header, "reviews": snapshot["reviews"]} == snapshot
         check_entries(header["reviews"], snapshot["reviews"], "review", "review_entry_blob")
     carried = history.get("adjudications", [])
@@ -3149,6 +3151,114 @@ def _check_review_storage(state, run, case):
     assert engine.verified_review_history(state, loaded) == (rounds, carried)
     if "owner_clock" in run and run["status"] == "completed":
         assert _owner_receipts.confirm_acceptance(directory, loaded) == canonical_sha256(doc["owner_history"])
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+@pytest.mark.parametrize("case", ["mixed", "bytes", "tree"])
+def test_engineering_review_ledger_persists_contract_gap(review_ledger_candidates, case):
+    state, config, _, start = review_ledger_candidates
+    config["budget"].update(max_prompt_bytes=262_144, max_rounds=1)
+    reviewer = f"""import json, sys
+prompt = sys.stdin.read()
+axis = prompt.split('Target Leaf: root/')[1].split()[0]
+owner = axis == 'correctness'
+row = dict(axis=axis, file='src/train.py', line=1, summary='Size', fix='Guard')
+response = dict(findings=[], evidence=[], limitations=[])
+decision = 'approve'
+if {case == 'tree'} and owner:
+    brief = json.JSONDecoder().raw_decode(prompt.split('"re_review":', 1)[1].lstrip())[0] if '"re_review":' in prompt else None
+    prior = brief['prior_findings'] if brief else []
+    full = len(prior) == 440
+    response['findings'] = [dict(row, line=i+1, severity='P2', evidence_refs=['x'] * (128 if full else 1))
+                            for i in range(256 if full else 220)]
+    if full:
+        response['dispositions'] = [dict(finding_id=item['finding_id'], state='verified', evidence_refs=['x'] * 128)
+                                    for item in prior]
+elif {case == 'mixed'} or (owner and {case == 'bytes'}):
+    decision = 'request-changes'
+    response.update(findings=[dict(row, severity='P1', trigger='Empty')], evidence=['x' * (2097152 if owner else 750000)])
+text = 'LGTM' if owner and {case == 'mixed'} else json.dumps(response)
+result = dict(decision=decision, summary='Reviewed', artifacts=dict(response=text))
+print(json.dumps(dict(type='result', structured_output=result, is_error=False)))
+"""
+    prior = None
+    if case == "tree":
+        for index in (1, 2):
+            first = start(index, prior, "open", reviewer_cli=reviewer)
+            assert first["status"] == "completed", first.get("stop_reason")
+            prior = first["run_id"]
+    run = start(3 if prior else 1, prior, "open", reviewer_cli=reviewer)
+    assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
+    report = engine.inspect_run(State(state.root), run["run_id"])["acceptance_report"]
+    assert report == run["acceptance_report"] and "review_ledger" not in report
+    rows = report["leaf_results"]
+    assert len(rows) == 4 and all("review_observation" not in row and row["status"] == "completed" for row in rows)
+    assert [row["node"] for row in rows if row.get("review_contract_gap")] == ["root/correctness"]
+    if case == "tree":
+        result = state.root / "runs" / run["node_states"]["root/correctness"]["last_run_id"] / "result.json"
+        raw = json.loads(json.loads(result.read_bytes())["artifacts"]["response"])
+        assert _json_values(raw) == 96_017
+    assert not report["all_reviews_approved"] and "approve" not in run["pending_decision"]["options"]
+    assert engine.decide_run(state, run["run_id"], "abort")["status"] == "aborted"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+def test_engineering_review_ledger_compacts_adjudications_for_remaining_owner(review_ledger_candidates):
+    state, config, _, start = review_ledger_candidates
+    config["budget"].update(max_prompt_bytes=196_608, max_rounds=1)
+    reason = "🧪" * 2048
+    reviewer = f"""import json, sys
+prompt = sys.stdin.read()
+response = dict(findings=[], evidence=[], limitations=[])
+decision = 'approve'
+if 'Target Leaf: root/correctness ' in prompt:
+    if '"re_review":' in prompt:
+        brief, _ = json.JSONDecoder().raw_decode(prompt.split('"re_review":', 1)[1].lstrip())
+        assert len(json.dumps(brief, ensure_ascii=False).encode()) < 98304
+        cleared = [r['adjudication'] for r in brief['prior_findings'] if r['state'] == 'dismissed']
+        assert len(cleared) == 64
+        assert all(d['reason_sha256'] == '{hashlib.sha256(reason.encode()).hexdigest()}' and
+                   len(d['reason'].encode()) <= 240 and d['decision_id'] for d in cleared)
+        fid, = brief['required_dispositions']
+        response['dispositions'] = [dict(finding_id=fid, state='verified', evidence_refs=['src/train.py:1'])]
+    else:
+        decision = 'request-changes'
+        response['findings'] = [dict(axis='correctness', file='src/train.py', line=i, summary='Size',
+                                     fix='Guard', trigger='Empty', severity='P1') for i in range(1, 66)]
+result = dict(decision=decision, summary='Reviewed', artifacts=dict(response=json.dumps(response)))
+print(json.dumps(dict(type='result', structured_output=result, is_error=False)))
+"""
+    first = start(1, None, "open", reviewer_cli=reviewer)
+    ids = list(first["acceptance_report"]["review_ledger"]["states"])
+    items = [dict(finding_id=fid, disposition="dismissed", reason=reason, evidence_ref="x") for fid in ids[:-1]]
+    engine.decide_run(state, first["run_id"], "approve", engine.DecisionOptions(finding_adjudications=items))
+    second = start(2, first["run_id"], "verified", reviewer_cli=reviewer)
+    assert second["status"] == "completed", second.get("stop_reason")
+    history = second["acceptance_report"]["review_ledger"]
+    assert history["states"][ids[-1]] == "verified"
+    assert [item["reason"] for item in history["adjudications"]] == [reason] * 64
+
+
+def test_publication_tree_limits_leave_no_handoff_or_evidence_files(tmp_path, monkeypatch):
+    state, repo = _training_project(tmp_path)
+    _install_stub_backends(tmp_path, monkeypatch)
+    rid = _run_accepted_proposal(state, auto_accept=True)["run_id"]
+    directory = _store.run_dir(state, rid) / "handoffs"
+    output = tmp_path / "exports"
+    with monkeypatch.context() as patch:
+        patch.setattr(handoff._acceptance, "incumbent_fields", lambda run: {"trajectory": [0] * 100_000})
+        with pytest.raises(ValueError, match="Autopilot handoff exceeds 64 levels / 100000 values"):
+            handoff.export_execution_handoff(state, rid, kind="training-experiment", output_dir=output)
+    assert not list(directory.glob("*")) and not list(output.glob("*"))
+    packet = handoff.export_execution_handoff(state, rid, kind="training-experiment")
+    before = {file: file.read_bytes() for file in directory.iterdir()}
+    # Isolate the final tree guard from the smaller per-field byte budgets.
+    monkeypatch.setattr(_handoff_files, "MAX_METRICS_BYTES", 131_072)
+    monkeypatch.setattr(profiles, "MAX_EXTRA_BYTES", 131_072)
+    submission = handoff.EvidenceSubmission([repo / "notes.md"], True, metrics={"samples": [0] * 50_000})
+    with pytest.raises(ValueError, match="Autopilot evidence packet exceeds 64 levels / 100000 values"):
+        handoff.attach_execution_evidence(state, rid, packet["handoff_id"], submission)
+    assert {file: file.read_bytes() for file in directory.iterdir()} == before and not list(output.glob("*"))
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")

@@ -1,5 +1,6 @@
 """Immutable engineering review observations and explicit cross-candidate dispositions."""
 
+import hashlib
 import json
 import re
 from collections import Counter
@@ -336,17 +337,26 @@ def display_sources(rounds: list[dict], adjudications: list[dict]) -> tuple[dict
     return reviews, decisions, states
 
 
+def _compact_finding(item: dict) -> dict:
+    fields = ("finding_id", "reviewer_instance", "axis", "severity", "state", "file", "line", "summary",
+              "location_fingerprint", "superseded_by")
+    row = {field: item[field] for field in fields if field in item}
+    if decision := item.get("adjudication"):
+        reason = decision["reason"].encode()
+        row["adjudication"] = {
+            **{key: decision[key] for key in ("finding_id", "disposition", "decision_id", "source_run_id") if key in decision},
+            "reason_sha256": hashlib.sha256(reason).hexdigest(),
+            "reason": reason[:240].decode(errors="ignore"),
+            "evidence_ref": decision["evidence_ref"].encode()[:120].decode(errors="ignore"),
+        }
+    return row
+
+
 def _brief_findings(rounds: list[dict], path: str, prior: dict) -> tuple[list[dict], dict]:
     recent = {row["finding_id"] for review in rounds[-1]["reviews"] for row in review["findings"]}
     full = {key for key, item in prior.items() if item["state"] not in CLEARED_STATES
             and (item["severity"] != "P2" or key in recent)}
-    fields = ("finding_id", "reviewer_instance", "axis", "severity", "state", "file", "line", "summary",
-              "location_fingerprint", "adjudication", "superseded_by")
-    rows = [
-        item if key in full
-        else {field: item[field] for field in fields if field in item}
-        for key, item in prior.items()
-    ]
+    rows = [item if key in full else _compact_finding(item) for key, item in prior.items()]
     evidence = {
         review["run_id"]: review["evidence"] for record in rounds for review in record["reviews"]
         if review["reviewer_instance"] == path and review["evidence"]

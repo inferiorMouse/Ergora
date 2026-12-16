@@ -6,7 +6,7 @@ English · [简体中文](../zh-CN/delivery/bundled-presets.md) · [Current plan
 
 Development and engineering review presets now share evidence requirements for blockers and restrict new structural findings on follow-up. Generic reviewers use portable graph and collection rules. Rollback request and CLI replay checks run independently of optional HTTP dependencies. [Best practices](../operations/best-practices.md) covers workflow selection, large changes and audited decisions.
 
-[Source gates](../architecture/testing.md) enable strict expected failures and narrow `PT011`. The temporary baseline records 53 long tests, 239 private patches across 150 targets (including 14 injections across 9 reviewed targets) and 179 unchecked exception assertions across 43 files. Cleanup must shrink the baseline.
+[Source gates](../architecture/testing.md) enable strict expected failures and narrow `PT011`. The temporary baseline records 53 long tests, 239 private patches across 150 targets (including 14 injections across 9 reviewed targets) and 178 unchecked exception assertions across 42 files. Cleanup must shrink the baseline.
 
 The hygiene visitor checks direct and aliased imports of `pytest.raises`. [Round 3 verification](graph-execution.md#plan-a-round-3-remediation) records the full rollback suite in both dependency environments and identifies the skipped cases. Later sections retain their original historical results.
 

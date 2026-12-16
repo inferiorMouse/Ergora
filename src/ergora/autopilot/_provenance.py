@@ -639,17 +639,20 @@ def achieved_rotation(previous: dict, current: dict) -> bool:
     return bool(original and actual and original != actual)
 
 
+def review_route(run: dict, actual: dict) -> dict:
+    prior = run["initial_context"].get("prior_review", [])
+    reviews = prior[-1]["reviews"] if prior else ()
+    previous = next((row["provenance"] for row in reviews if row["reviewer_instance"] == actual["node"]), {})
+    return {**actual, "rotation_achieved": achieved_rotation(previous, actual)}
+
+
 def review_ledger(run: dict, receipts: list[dict], provenance: list[dict]) -> dict | None:
     if not receipts or not all(item.get("review_observation") for item in receipts):
         return None
     context = run["initial_context"]
-    prior = context.get("prior_review", [])
-    previous = {row["reviewer_instance"]: row["provenance"] for row in prior[-1]["reviews"]} if prior else {}
-    routes = {item["node"]: item for item in provenance}
-    reviews = []
-    for item in receipts:
-        path = item["node"]
-        actual = routes[path]
-        route = {**actual, "rotation_achieved": achieved_rotation(previous.get(path, {}), actual)}
-        reviews.append({**item["review_observation"], "provenance": route})
-    return ledger.append(prior, ledger.candidate(context), reviews, adjudications=context.get("prior_adjudications", ()))
+    reviews = [item["review_observation"] for item in receipts]
+    routes = {actual["node"]: review_route(run, actual) for actual in provenance}
+    if any(row["provenance"] != routes.get(row["reviewer_instance"]) for row in reviews):
+        raise ValueError("Review observations differ from verified reviewer provenance")
+    return ledger.append(context.get("prior_review", []), ledger.candidate(context), reviews,
+                         adjudications=context.get("prior_adjudications", ()))
