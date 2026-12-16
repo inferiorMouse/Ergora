@@ -128,6 +128,12 @@ def test_advisory_budget_json_and_versioned_dismissal(lake, capsys, monkeypatch)
     clock = [10.0]
     monkeypatch.setattr(experience, "monotonic", lambda: clock[0])
     monkeypatch.setattr(incident_clusters, "monotonic", lambda: clock[0])
+    with monkeypatch.context() as snapshot:
+        snapshot.setattr(State, "read_query", lambda *args, **kwargs: pytest.fail("Unexpected secondary read"))
+        assert experience.advisory_hint(lake, _HOST)
+        ticks = iter((10.0, 10.1))
+        snapshot.setattr(experience, "monotonic", lambda: next(ticks, 10.1))
+        assert experience.advisory_hint(lake, _HOST) is None
     for rid in (_HEALTHY, _REMOTE, _GUARD):
         assert experience.advisory_hint(lake, rid) is None
     assert experience.advisory_hint(lake, _FIRST, window_runs=1) is None

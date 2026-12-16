@@ -15,8 +15,12 @@ from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
 from ergora.improvement import rsi_custody as custody
 from ergora.interfaces import cli, exp_cli
 from ergora.operations import experience
+from ergora.runtime import landlock
 from ergora.storage import blobs
 from ergora.storage.state import State, now
+
+requires_landlock = pytest.mark.skipif(sys.platform != "linux" or not landlock.probe_landlock().supported,
+                                       reason="Linux Landlock verification")
 
 
 @pytest.fixture
@@ -157,6 +161,15 @@ def test_nonfinite_before_replay_or_budget_writes(staged, capsys, number):
         assert db.execute("SELECT count(*) FROM artifact_blobs").fetchone()[0] == 1
 
 
+def test_unavailable_landlock_preserves_custody(staged, capsys, monkeypatch):
+    state, doc, args = staged
+    monkeypatch.setattr(landlock, "probe_landlock", lambda: landlock.LandlockProbe(False, None, "", "", 0, "unavailable"))
+    assert "Linux Landlock" in _cli(state, capsys, *args, "--delta-cost=0", code=2)
+    assert custody.list_optimizations(state)["decisions"] == [doc]
+    with state.connect() as db:
+        assert db.execute("SELECT count(*) FROM artifact_blobs").fetchone()[0] == 1
+
+
 def test_ledger_must_fit_the_signed_handoff(staged, capsys, tmp_path):
     state, doc, args = staged
     ledger = tmp_path / "ledger.json"
@@ -170,6 +183,7 @@ def test_ledger_must_fit_the_signed_handoff(staged, capsys, tmp_path):
 @pytest.mark.parametrize(("delta", "complete", "verdict", "expected"), [
     ("0", True, "eligible", "adopted"), ("1", True, "rejected", "rejected"), ("0", False, "inconclusive", "inconclusive"),
 ])
+@requires_landlock
 def test_canonical_receipt_recovery_signature_and_strict_adoption(staged, tmp_path, capsys, delta, complete, verdict, expected):
     state, doc, args = staged
     path = tmp_path / "receipt.json"
@@ -200,6 +214,7 @@ def test_canonical_receipt_recovery_signature_and_strict_adoption(staged, tmp_pa
     assert not list((state.root / "tmp").iterdir())
 
 
+@requires_landlock
 def test_reopening_without_evidence_cannot_publish_a_new_packet(staged, incident, capsys, tmp_path):
     state, doc, args = staged
     signed = _cli(state, capsys, *args, "--delta-cost=1", "--reported-cost-complete", "--out", tmp_path / "signed")
@@ -218,6 +233,7 @@ def test_reopening_without_evidence_cannot_publish_a_new_packet(staged, incident
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux PID generation and SIGKILL recovery")
 @pytest.mark.parametrize("resolution", ["retry", "abort"])
+@requires_landlock
 def test_direct_reconcile_after_owner_kill(staged, capsys, resolution):
     state, doc, args = staged
     root = state.root / "tmp"

@@ -4,7 +4,7 @@ import json
 import re
 from pathlib import Path
 
-from ergora.identity import canonical_json_bytes, canonical_sha256
+from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
 from ergora.storage import assets, blobs
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS
 from ergora.storage.git import GitMaterials
@@ -119,23 +119,27 @@ def record(state, *, read_projection, **options):
     snapshot, projection = _snapshot(local, project, rid, read_projection)
     verdicts = _guard(projection, kind, leaf)
     evidence, raw = _evidence(local, options, read_projection)
-    evidence["blob"] = blobs.put_blob(state, raw)
+    evidence["blob"] = sha256_bytes(raw)
     body = {"project": project, "run_id": rid, "kind": kind, "defect_class": options["defect_class"],
             "leaf": leaf, "summary": options["summary"], "workflow_id": projection["outcome"]["workflow_id"],
             "verdicts": verdicts, "snapshot": snapshot, "evidence": evidence}
     with state.transaction() as db:
         check_fences(db, body)
-        for key, _, encoded in _rows(db, rid):
+        rows = _rows(db, rid)
+        for key, _, encoded in rows:
             current = _decode(key, encoded)
             if _identity(current) == _identity(body):
                 if any(current[k] != v for k, v in body.items()):
                     raise ValueError("Conflicting feedback for the same observation")
                 return current
+        if len(rows) >= MAX_ROWS:
+            raise ValueError("Feedback inventory at inspection limit")
         body["recorded_at"] = now()
         doc = {"id": _PREFIX + canonical_sha256(body), **body}
         encoded = canonical_json_bytes(doc)
         if len(encoded) > MAX_OUTPUT_BYTES:
             raise ValueError("Feedback exceeds 64 KiB")
+        blobs.put_blob(state, raw, db=db)
         db.execute("INSERT INTO optimizations VALUES (?,?,?)", (doc["id"], project, encoded.decode()))
     return doc
 
@@ -163,12 +167,14 @@ def _verify_evidence(state, doc, reader):
 
 
 def _advanced(db, snapshot):
-    # An accepted, revised or aborted checkpoint supersedes observations of the old round.
     old = snapshot["fence"]
-    if old["status"] != "awaiting_acceptance":
+    if old["status"] not in {"awaiting_acceptance", "failed"}:
         return False
-    row = db.execute("""SELECT fencing_epoch, (SELECT max(seq) FROM autopilot_events WHERE run_id=?)
-        FROM autopilot_runs WHERE project=? AND run_id=?""", (old["run_id"], old["project"], old["run_id"])).fetchone()
+    # Failed observations expire only on a recorded retry, never on incidental epoch drift.
+    row = db.execute("""SELECT fencing_epoch,
+        coalesce((SELECT max(seq) FROM autopilot_events WHERE run_id=:run_id
+                  AND (:status='awaiting_acceptance' OR event='failed_leaves_retried')), 0)
+        FROM autopilot_runs WHERE project=:project AND run_id=:run_id""", old).fetchone()
     return bool(row and row[0] > old["fencing_epoch"] and row[1] > old["latest_seq"])
 
 

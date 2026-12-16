@@ -2,11 +2,11 @@
 
 import json
 import os
-import shlex
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from ergora._paths import IMPORT_ROOT
 from ergora.definitions import agents, bundles, packages, skills, workflows
 from ergora.identity import canonical_json_bytes, sha256_bytes
 from ergora.runtime import landlock, processes
@@ -14,7 +14,6 @@ from ergora.storage import assets, blobs
 
 _MARKERS = {"agent": "agent.json", "workflow": "workflow.json", "skill": "SKILL.md"}
 _OWNERS = {"workflow": workflows, "agent": agents}
-KINDS = frozenset({"file", *_MARKERS})
 
 
 def read_file(path):
@@ -201,10 +200,9 @@ def require_confinement():
 
 def _command(script, candidate, mode, output):
     argv = [sys.executable, "-I", "-B", str(script), str(candidate), mode]
-    policy = landlock.build_policy("landlock-workspace", workspace=output, extra_readonly_paths=[script.parent, Path(__file__).parents[2]])
-    argv = landlock.wrap_command(argv, policy, isolated_python=True, python_executable=sys.executable)
-    argv.insert(2, "-B")
-    return argv
+    policy = landlock.build_policy("landlock-workspace", workspace=output, extra_readonly_paths=[script.parent, IMPORT_ROOT])
+    python, *launcher = landlock.wrap_command(argv, policy, isolated_python=True, python_executable=sys.executable)
+    return [python, "-B", *launcher]
 
 
 def replay_phase(state, work, phase, frozen, timeout):
@@ -269,30 +267,36 @@ def activation(state, doc, *, revert=False):
     snapshot = json.loads(blobs.get_blob(state, doc[key]))
     ref = _ref(snapshot)
     project = doc["project"]
-    commands, unavailable = [], []
+    imports, unavailable = [], []
+    installed = False
     for member in [*snapshot["dependencies"], snapshot]:
         item = _ref(member)
+        if item["kind"] == "skill" and doc["skill_source"] != "project":
+            reason = ("Embedded skill requires a parent definition revision" if doc["skill_source"] == "embedded"
+                      else "Bundled skill requires a preset revision")
+            unavailable.append({"ref": item, "reason": reason})
+            continue
         installed = _installed(state, project, item)
         if item["kind"] == "file" or installed:
             continue
-        command = {"workflow": ["workflow", "import"], "agent": ["workflow", "agents", "import"],
-                   "skill": ["project", "skill", "import", project]}[item["kind"]]
         source = doc["source_paths"].get(item["digest"])
         if installed is None:
             unavailable.append({"ref": item, "reason": "Version occupied by another digest. Publish a new version."})
-        elif item["kind"] == "skill" and item["id"].startswith("ergora-"):
-            unavailable.append({"ref": item, "reason": "Bundled skill requires a parent definition revision"})
         elif source and _matches_source(source, member):
-            commands.append(shlex.join(["ergora", "--home", str(state.root), *command, source]))
+            imports.append({"kind": item["kind"], "source": source})
         else:
             unavailable.append({"ref": item, "reason": "Restore the verified source before import"})
-    guidance = {"bundle_ref": ref, "unavailable": unavailable, "installed": bool(_installed(state, project, ref)), "commands": [] if unavailable else commands}
+    guidance = {"bundle_ref": ref, "unavailable": unavailable, "installed": bool(installed),
+                "imports": [] if unavailable else imports}
     if ref["kind"] == "workflow":
         guidance["config"] = {"workflow": ref["id"], "workflow_version": ref["version"]}
     elif ref["kind"] == "agent":
         guidance["next"] = "Pin bundle_ref in the parent workflow and select its verified version."
-    elif ref["kind"] == "skill" and not unavailable:
-        guidance["leaf_skill"] = "project:" + ref["id"] + "@" + ref["digest"]
+    elif ref["kind"] == "skill":
+        if unavailable:
+            guidance["next"] = unavailable[0]["reason"]
+        else:
+            guidance["leaf_skill"] = "project:" + ref["id"] + "@" + ref["digest"]
     else:
         guidance["next"] = "Deploy through the code owner and obtain a host execution witness."
     return {"activation_performed": False, "activation": guidance}

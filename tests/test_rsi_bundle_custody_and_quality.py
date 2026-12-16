@@ -9,16 +9,23 @@ from pathlib import Path
 import pytest
 from fixtures import git_support
 from fixtures import workflow_support as wf
+from fixtures.autopilot_support import workspace_reply
 
+from ergora.agents import run_delivery
+from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.autopilot import _incident_projection, engine, observer_input
 from ergora.configuration.catalog import DEFAULT_BINDINGS
-from ergora.definitions import agents, workflows
+from ergora.definitions import agents, skills, workflows
 from ergora.identity import canonical_json_bytes, sha256_bytes
 from ergora.improvement import incident_clusters, rsi_artifacts
 from ergora.interfaces import cli
 from ergora.operations import experience
+from ergora.runtime import landlock
 from ergora.storage import assets, blobs
 from ergora.storage.state import now
+
+requires_landlock = pytest.mark.skipif(sys.platform != "linux" or not landlock.probe_landlock().supported,
+                                       reason="Linux Landlock verification")
 
 _LEAF = "root/audit"
 
@@ -32,6 +39,8 @@ def _exp(state, capsys, *args, code=0):
 
 @pytest.fixture
 def lab(base, monkeypatch):
+    if os.name == "nt":
+        pytest.skip("Executable POSIX provider fixture")
     state, reviewer, folder = base
     repo = folder / "repo"
     git_support.init_git_repo(repo)
@@ -99,7 +108,7 @@ def _propose(state, packet, kind, digest, ratio):
     proposal = {"cluster_key": packet["incidents"][0]["cluster_key"], "layer": "L2" if kind == "skill" else "L1",
                 "causal_signature": "review delivery", "target": {"kind": kind, "id": packet["runs"][0]["artifact_ids"][digest]},
                 "intervention_class": "skill" if kind == "skill" else "constraint", "canonical_intervention": "require checks",
-                "applicability_scope": {"workflow": "review", "node": _LEAF}, "incumbent_digest": digest,
+                "applicability_scope": {"workflow": packet["runs"][0]["artifact_ids"][packet["runs"][0]["workflow_digest"]], "node": _LEAF}, "incumbent_digest": digest,
                 "sibling_sweep": "Checked inherited and embedded instructions"}
     decision = {"decision_kind": "RsiProposal", "proposal": proposal}
     return experience.triage_packet(state, packet=packet, policy={"budget_ratio": ratio, "decision": decision})
@@ -139,6 +148,7 @@ sys.exit(int((path / 'SKILL.md').exists() and 'Check all callers.' not in (path 
     return doc
 
 
+@requires_landlock
 def test_witnessed_bundle_upgrade_and_unrelated_declaration(lab, capsys):
     state, _, _ = lab
     pairs = _bundles(lab)
@@ -151,6 +161,9 @@ def test_witnessed_bundle_upgrade_and_unrelated_declaration(lab, capsys):
     for index, (kind, pair) in enumerate(pairs.items(), 1):
         deps = ["--dep", pairs["agent"][1]] if kind == "workflow" else []
         docs.append(_adopt(state, capsys, packet, pair, (kind, deps, index / 100)))
+    guidance = docs[-1]["activation"]
+    assert not guidance["commands"] and "leaf_skill" not in guidance
+    assert "parent definition" in guidance["next"] and guidance["unavailable"][0]["ref"]["id"] == "architecture-evidence"
     spoof = _run(state, inputs={"extra": {"selected_digest": docs[0]["selected_digest"]}})
     assert spoof["status"] == "completed"
     assert not _exp(state, capsys, "assess", "--id", docs[0]["id"])["eligible_exposures"]
@@ -173,13 +186,28 @@ def test_witnessed_bundle_upgrade_and_unrelated_declaration(lab, capsys):
     assert assessed["status"] == "demotion_recommended" and assessed["new_failure_classes"] == ["quality_escape"]
 
 
-def test_indexed_body_requires_verified_positive_coverage():
+def test_indexed_body_requires_verified_positive_coverage(monkeypatch):
     index = {_LEAF: [{"name": "guide", "uri_prefix": "skills/guide/", "digest": "1" * 64}]}
-    for reads, exposed in (([], False), (["skills/guide/index"], False), (["skills/guide/SKILL.md"], True)):
-        result = {"skill_digests": {}, "indexed_skills_unread": {}, "dispatched_leaves": [_LEAF]}
-        _incident_projection.project_indexed_skills(result, index, lambda _, reads=reads: reads)
+    run = {"run_id": "review", "project": "demo", "round": 1, "admission": {"project_skill_index": index},
+           "node_states": {_LEAF: {"last_run_id": "audit"}}}
+    receipt = {"node": _LEAF, "scope_sha256": "scope", "agent_run_id": "audit", "input_digest": "input", "grant_sha256": "grant"}
+    delivery = {"scope_sha256": "scope"}
+
+    def verify(state, project, attempt, **bindings):
+        assert (project, attempt, bindings["instance"], bindings["parent_run_id"]) == ("demo", "audit", _LEAF, "review")
+        return delivery
+
+    monkeypatch.setattr(run_delivery, "verify_task_mcp_receipt", verify)
+    body = "skills/guide/SKILL.md"
+    for reads, exposed in (({}, False), ({"skills/guide/index": 1}, False), ({body: 0}, False), ({body: 1}, True)):
+        delivery["coverage"] = {"optional_references_read": {key: {"read_bytes": size} for key, size in reads.items()}}
+        result = {"skill_digests": {_LEAF: {"guide": "1" * 64}}, "indexed_skills_unread": {}, "dispatched_leaves": [_LEAF]}
+        _incident_projection.project_indexed_skills(result, None, run, {"audit": receipt})
         assert incident_clusters.witnessed(result, "skill", "1" * 64, _LEAF) is exposed
         assert bool(result["indexed_skills_unread"]) is not exposed
+    delivery["scope_sha256"] = "other"
+    with pytest.raises(ValueError, match="scope changed"):
+        _incident_projection.project_indexed_skills(result, None, run, {"audit": receipt})
 
 
 def test_snapshot_inventory_pins_modes_directories_and_dependencies(lab):
@@ -216,19 +244,30 @@ def test_snapshot_inventory_pins_modes_directories_and_dependencies(lab):
         rsi_artifacts.authenticate(state, {**doc, **frozen.bindings})
 
 
-def _metrics(state, run, digest, **fields):
+def _metrics(state, run, digest, group):
     doc = {"project": "demo", "adopted_at": "2000-01-01T00:00:00+00:00", "artifact_kind": "agent",
-           "selected_digest": digest, "applicability_scope": {}, "cluster_key": "0" * 64, "failure_classes": [], **fields}
+           "selected_digest": digest, "applicability_scope": {}, "cluster_key": group["cluster_key"],
+           "target_taxonomy": group["taxonomy"], "failure_classes": []}
     return incident_clusters.adoption_metrics(state, doc, run, observer_input.read_incident_projection)
 
 
-def test_producer_exhaustion_and_review_only_denominators(lab, capsys):
+def _loop(lab):
     state, reviewer, _ = lab
     writer = wf.ref(agents.import_bundle(state, wf.EXAMPLES / "agents/validation-implementer"), "agent")
     producer = {**wf.leaf("write", writer), "role": "implementer"}
     audit = {**wf.leaf("audit", reviewer), "depends_on": ["write"]}
     wf.imported(lab, wf.definition("loop", [producer, audit]))
-    runs = [_run(state, "Reject patch", workflow="loop", budget={"max_rounds": 2}, accept=False) for _ in range(2)]
+
+
+def test_producer_exhaustion_and_review_only_denominators(lab, capsys):
+    state, reviewer, _ = lab
+    _loop(lab)
+    runs = []
+    for _ in range(2):
+        first = _run(state, "Reject patch", workflow="loop", budget={"max_rounds": 1}, accept=False)
+        assert experience.show_run(state, first["run_id"])["incidents"][0]["operator_tightened"]
+        options = engine.DecisionOptions(expected_decision_id=first["pending_decision"]["decision_id"], max_rounds=2)
+        runs.append(engine.decide_run(state, first["run_id"], "extend", options))
     assert all(run["status"] == "awaiting_acceptance" and run["round"] == 2 for run in runs), runs[0].get("stop_reason")
     ids = [run["run_id"] for run in runs]
     groups = _exp(state, capsys, "failures", "--project", "demo")["clusters"]
@@ -237,20 +276,11 @@ def test_producer_exhaustion_and_review_only_denominators(lab, capsys):
     assert group["signature"] == "non_convergence:loop:max_rounds:root/audit"
     packet = experience.inspect_incidents(state, project="demo", run_ids=ids, milestone="loop")
     assert packet["incidents"][0]["decision"] == "admitted"
-    metrics = _metrics(state, ids, reviewer["digest"])
+    assert _propose(state, packet, "agent", reviewer["digest"], 0.01)["status"] == "proposed"
+    metrics = _metrics(state, ids, reviewer["digest"], group)
+    assert metrics["target_recurrences"] == 2
     assert metrics["eligible_exposures"] == 2 and metrics["verified_completion_rate"] == 0
     assert metrics["new_failure_classes"] == ["quality_non_convergence"]
-    pending = _run(state, workflow="loop", accept=False)
-    metrics = _metrics(state, [pending["run_id"]], reviewer["digest"])
-    assert metrics["eligible_exposures"] == 0 and metrics["pending_exposures"] == 1
-    _exp(state, capsys, "feedback", pending["run_id"], "--project", "demo", "--kind", "operator_rejection",
-         "--defect-class", "missed_check", "--summary", "Independent check failed", "--evidence-run", ids[0])
-    metrics = _metrics(state, [pending["run_id"]], reviewer["digest"])
-    assert metrics["pending_exposures"] == metrics["new_quality_escapes"] == 1
-    assert metrics["new_failure_classes"] == ["quality_escape"]
-    options = engine.DecisionOptions(expected_decision_id=pending["pending_decision"]["decision_id"])
-    engine.decide_run(state, pending["run_id"], "approve", options)
-    assert not experience.show_run(state, pending["run_id"])["quality_feedback"]
     wf.imported(lab, wf.definition("axes", [wf.leaf(name, reviewer) for name in ("logic", "design", "tests", "style")]))
     review = _run(state, "Reject patch", workflow="axes", accept=False)
     diff = _exp(state, capsys, "diff", ids[0], review["run_id"])
@@ -258,8 +288,64 @@ def test_producer_exhaustion_and_review_only_denominators(lab, capsys):
     assert diff["b"]["status"] == "awaiting_acceptance" and not diff["b"]["all_reviews_approved"]
     assert list(diff["b"]["verdicts"].values()) == ["request-changes"] * 4
     assert diff["b"]["finding_counts"] is None and not diff["b"]["failures"]
-    metrics = _metrics(state, [review["run_id"]], reviewer["digest"])
+    metrics = _metrics(state, [review["run_id"]], reviewer["digest"], group)
     assert metrics["eligible_exposures"] == metrics["verified_completion_rate"] == 1
+
+
+@requires_landlock
+def test_pending_and_completed_target_feedback_with_project_leaf_skill(lab, capsys):
+    state, _, folder = lab
+    _loop(lab)
+    before, after = folder / "old/local-guide", folder / "new/local-guide"
+    for path, text in ((before, "Check."), (after, "Check all callers.")):
+        path.mkdir(parents=True)
+        (path / "SKILL.md").write_text(f"---\nname: local-guide\ndescription: Required checks\n---\n{text}\n")
+    config = folder / "config.json"
+    config.write_text(json.dumps({"project": "demo", "workflow": "loop", "workflow_version": "1.0.0", "goal": "Review",
+                                  "mode": "text-only", "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "high"}}))
+
+    def start(selector):
+        assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", str(config),
+                         "--leaf-skill", f"{_LEAF}={selector}"]) == 0
+        run = json.loads(capsys.readouterr().out)
+        assert run["status"] == "awaiting_acceptance"
+        return run
+
+    def feedback(rid, defect="missed_check"):
+        return _exp(state, capsys, "feedback", rid, "--project", "demo", "--kind", "false_approval", "--leaf", _LEAF,
+                    "--defect-class", defect, "--summary", "Independent check failed", "--evidence-file", config)
+
+    old = skills.import_bundle(state, "demo", before)
+    ids = [start("project:local-guide@" + old["digest"])["run_id"] for _ in range(2)]
+    for rid in ids:
+        feedback(rid)
+    packet = experience.inspect_incidents(state, project="demo", run_ids=ids, milestone="repair")
+    group, = packet["incidents"]
+    assert group["decision"] == "admitted" and group["taxonomy"] == "quality_escape"
+    doc = _adopt(state, capsys, packet, (before, after), ("skill", [], 0.01))
+    assert doc["activation"]["commands"] and doc["skill_source"] == "project"
+    new = skills.import_bundle(state, "demo", after)
+    assert doc["activation"]["leaf_skill"] == "project:local-guide@" + new["digest"]
+    pending = start(doc["activation"]["leaf_skill"])
+    rid = pending["run_id"]
+    assess = ("assess", "--id", doc["id"])
+    clean = _exp(state, capsys, *assess)
+    assert clean["pending_exposures"] == 1 and clean["eligible_exposures"] == clean["target_evaluable"] == 0
+    feedback(rid)
+    recurrence = _exp(state, capsys, *assess)
+    assert recurrence["target_evaluable"] == recurrence["target_recurrences"] == recurrence["pending_exposures"] == 1
+    assert recurrence["status"] == "demotion_recommended" and recurrence["assessment"] == "recurrence"
+    assert recurrence["eligible_exposures"] == recurrence["new_quality_escapes"] == 0
+    feedback(rid, "unrelated")
+    other = _exp(state, capsys, *assess)
+    assert other["new_quality_escapes"] == 1 and other["new_failure_classes"] == ["quality_escape"]
+    options = engine.DecisionOptions(expected_decision_id=pending["pending_decision"]["decision_id"])
+    engine.decide_run(state, rid, "approve", options)
+    assert not experience.show_run(state, rid)["quality_feedback"]
+    feedback(rid)
+    settled = _exp(state, capsys, *assess)
+    assert settled["target_evaluable"] == settled["target_recurrences"] == settled["eligible_exposures"] == 1
+    assert settled["assessment"] == "recurrence" and settled["pending_exposures"] == settled["new_quality_escapes"] == 0
 
 
 def test_feedback_cli_seals_three_evidence_sources_and_rechecks(lab, capsys):
@@ -298,7 +384,8 @@ def test_feedback_cli_seals_three_evidence_sources_and_rechecks(lab, capsys):
     for ref in refs:
         data = _exp(state, capsys, "read", ref["run_id"], "--ref", ref["ref_id"])
         assert data["source_trust"] == "operator_feedback_evidence" and data["slice_sha256"] == ref["sha256"]
-    metrics = _metrics(state, targets, reviewer["digest"])
+    metrics = _metrics(state, targets, reviewer["digest"], group)
+    assert metrics["target_recurrences"] == metrics["target_evaluable"] == 3
     assert metrics["eligible_exposures"] == 3 and metrics["new_failure_classes"] == ["quality_escape"]
     verify = incident_clusters.verify_triage_evidence
     reader = observer_input.read_incident_projection
@@ -312,36 +399,82 @@ def test_feedback_cli_seals_three_evidence_sources_and_rechecks(lab, capsys):
         experience.cluster_failures(state)
 
 
-@pytest.mark.parametrize("name", ["result.json", "result.txt"])
-def test_failed_result_ref_requires_original_digest(lab, monkeypatch, capsys, name):
-    state, _, _ = lab
-    failed = _run(state, "Invalid reply")
-    rid = failed["run_id"]
-    projection = observer_input.read_incident_projection(state, rid)
-    attempt, = projection["attempts"]
-    aid = attempt["attempt"]
-    directory = state.root / "runs" / aid
-    output = directory / name
-    raw = canonical_json_bytes({"decision": "approve", "summary": "验证失败"})
-    output.write_bytes(raw)
-    original = {"id": aid, "result": str(output), "result_sha256": sha256_bytes(raw), "status": "failed",
-                "stage_timing_sha256": attempt["stage_timing_sha256"]}
-    observed = {"run": original, "stage_timing": {"status": "succeeded"}, "prompt": {"sha256": attempt["prompt_sha256"]}}
-
-    def project(*args, **kwargs):
-        row = _incident_projection.failure_observation(state, observed, attempt, 340, ("rejected", "错" * 1024))
-        return {**projection, "attempts": [{**attempt, **row}]}
-
-    monkeypatch.setattr(observer_input, "read_incident_projection", project)
+def _failed_refs(state, capsys, rid, aid):
     view = _exp(state, capsys, "show", rid)
-    assert view["attempts"][0]["status"] == "failed" and len(view["attempts"][0]["failure_diagnostic"].encode()) <= 2048
-    ref = next(r for r in view["evidence_refs"] if r["kind"] == "result")
+    attempt = next(a for a in view["attempts"] if a["attempt"] == aid)
+    assert attempt["verified"] and attempt["status"] == "failed" and attempt["provider_status"] == "succeeded"
+    assert attempt["failure_kind"] == "incomplete_evidence_delivery" and attempt["result_name"] == "result.json"
+    assert 0 < len(attempt["failure_diagnostic"].encode()) <= 2048
     packet = _exp(state, capsys, "inspect", "--project", "demo", "--run", rid, "--milestone", "delivery")
-    assert {"run_id": rid, **ref} in packet["evidence_refs"]
-    data = _exp(state, capsys, "read", rid, "--ref", ref["ref_id"], "--length", raw.index("验".encode()) + 1)
-    assert data["next_offset"] == raw.index("验".encode()) and raw.startswith(data["content"].encode())
+    refs = {ref["kind"]: ref for ref in view["evidence_refs"] if ref["key"] == aid}
+    folder = state.root / "runs"
+    paths = {"result": folder / aid / "result.json", "timing": folder / aid / "stage-timing.json",
+             "prompt": folder / (aid + ".protocol") / "prompt.txt"}
+    for kind, path in paths.items():
+        ref = refs[kind]
+        assert {"run_id": rid, **ref} in packet["evidence_refs"]
+        raw = path.read_bytes()
+        assert ref["sha256"] == sha256_bytes(raw)
+        data = _exp(state, capsys, "read", rid, "--ref", ref["ref_id"], "--length", 65536)
+        assert data["slice_sha256"] == ref["sha256"]
+    return refs
+
+
+@requires_landlock
+def test_native_failed_reviewer_retry_preserves_receipts(lab, monkeypatch, capsys):
+    state, _, folder = lab
+    pair = _bundles(lab)["agent"]
+    seeds = [_run(state, "Invalid reply")["run_id"] for _ in range(2)]
+    packet = experience.inspect_incidents(state, project="demo", run_ids=seeds, milestone="retry")
+    adopted = _adopt(state, capsys, packet, pair, ("agent", [], 0.01))
+    reviewer = wf.ref(agents.import_bundle(state, pair[1]), "agent")
+    evidence = folder / "required.txt"
+    evidence.write_text("Required review material")
+    calls = []
+
+    def command(self, request):
+        calls.append(request.role)
+        reply = {"summary": "Checked 验证", "decision": "approve", "artifacts": {"response": "Evidence"}}
+        return workspace_reply(request, reply, read=len(calls) != 2,
+                               usage={"input_tokens": 300, "output_tokens": 40, "cache_read_tokens": 0, "cache_write_tokens": 0, "total_tokens": 340})
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    workflow = wf.definition("review", [wf.leaf("audit", reviewer),
+                                        {**wf.leaf("second", reviewer), "depends_on": ["audit"]}])
+    wf.imported(lab, {**workflow, "version": "2.0.0"})
+    config = {"project": "demo", "workflow": "review", "workflow_version": "2.0.0", "goal": "Review", "mode": "task-mcp",
+              "routing": {"backend": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh",
+                          "allow_provider_switch": True, "backend_reason": "Exercise scoped native review"}}
+    failed = engine.start_run(state, raw_config=config, options=engine.StartOptions(evidence_files=(evidence,)))
+    rid = failed["run_id"]
+    assert failed["status"] == "failed", failed.get("stop_reason")
+    aid = failed["node_states"]["root/second"]["last_run_id"]
+    refs = _failed_refs(state, capsys, rid, aid)
+    oracle = _run(state)["run_id"]
+    args = ["--project", "demo", "--kind", "false_approval", "--leaf", _LEAF, "--defect-class", "missing_check",
+            "--summary", "Independent check failed"]
+    _exp(state, capsys, "feedback", rid, *args, "--evidence-file", evidence)
+    _exp(state, capsys, "feedback", oracle, *args, "--evidence-run", rid)
+    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "advance", rid, "--retry-failed"]) == 0
+    recovered = json.loads(capsys.readouterr().out)
+    assert len(calls) == 3 and recovered["status"] == "awaiting_acceptance"
+    assert _failed_refs(state, capsys, rid, aid) == refs
+    options = engine.DecisionOptions(expected_decision_id=recovered["pending_decision"]["decision_id"])
+    assert engine.decide_run(state, rid, "approve", options)["status"] == "completed"
+    assert _failed_refs(state, capsys, rid, aid) == refs
+    diff = _exp(state, capsys, "diff", rid, oracle)
+    assert not diff["a"]["quality_feedback"] and not diff["b"]["quality_feedback"]
+    assert all(g["taxonomy"] != "quality_escape" for g in _exp(state, capsys, "failures")["clusters"])
+    metrics = _exp(state, capsys, "assess", "--id", adopted["id"])
+    assert metrics["eligible_exposures"] == 1 and not metrics["new_quality_escapes"]
+    output = state.root / "runs" / aid / "result.json"
+    raw = output.read_bytes()
+    pos = raw.index("验".encode())
+    data = _exp(state, capsys, "read", rid, "--ref", refs["result"]["ref_id"], "--length", pos + 1)
+    assert data["next_offset"] == pos and data["content"].encode() == raw[:pos]
+    output.chmod(0o600)
     output.write_bytes(b"tampered")
-    assert "reference" in _exp(state, capsys, "read", rid, "--ref", ref["ref_id"], code=2)
+    assert "reference" in _exp(state, capsys, "read", rid, "--ref", refs["result"]["ref_id"], code=2)
 
 
 def test_quality_reducer_does_not_promote_tightened_or_review_only():
@@ -361,12 +494,14 @@ def test_quality_reducer_does_not_promote_tightened_or_review_only():
     assert row["signature"] == "non_convergence:loop:acceptance_failed:acceptance_command"
 
 
-def test_decision_pauses_and_aborts_require_a_dispatched_artifact(lab):
-    state, reviewer, _ = lab
+def test_decision_pauses_and_aborts_require_a_dispatched_artifact(base):
+    state, reviewer, _ = base
     digest = reviewer["digest"]
     doc = {"project": "demo", "adopted_at": "2000-01-01T00:00:00+00:00", "artifact_kind": "agent",
-           "selected_digest": digest, "applicability_scope": {}, "cluster_key": "0" * 64, "failure_classes": []}
+           "selected_digest": digest, "applicability_scope": {}, "cluster_key": incident_clusters.incident_key(
+               {"taxonomy": "budget_exhausted", "node": _LEAF, "signature": "wall timeout"}), "failure_classes": []}
     with state.transaction() as db:
+        db.execute("INSERT INTO projects VALUES(?,?)", ("demo", '{"id":"demo"}'))
         for index, kind in enumerate(("budget_exhausted", "provider_quota_exhausted", "manual", "abort")):
             stamp = now()
             status = "aborted" if kind == "abort" else "awaiting_decision"
@@ -394,3 +529,38 @@ def test_misbound_bundle_is_rejected_before_reserving(lab):
         _propose(state, packet, "workflow", digest, 0.05)
     with state.connect() as db:
         assert not db.execute("SELECT 1 FROM optimizations").fetchone()
+
+
+def test_native_cancelled_sibling_on_quota_pause_and_abort(lab):
+    state, reviewer, folder = lab
+    wf.imported(lab, wf.definition("parallel", [wf.leaf("audit", reviewer), wf.leaf("sibling", reviewer)]))
+    (folder / "codex").write_text(f"""#!{sys.executable}
+import json, pathlib, sys, time
+task = sys.stdin.read()
+marker = pathlib.Path(__file__).with_suffix(".ready")
+print(json.dumps({{'type':'thread.started','thread_id':'quota'}}), flush=True)
+if "Target Leaf: root/audit" in task:
+    for _ in range(500):
+        if marker.exists():
+            break
+        time.sleep(.01)
+    print(json.dumps({{'type':'turn.failed','usage':{{'input_tokens':300,'output_tokens':40}},
+                      'error':{{'message':"You've hit your usage limit. Try again later."}}}}))
+    sys.exit(1)
+marker.touch()
+time.sleep(10)
+""")
+    run = _run(state, workflow="parallel", budget={"max_concurrency": 2})
+    assert run["status"] == "awaiting_decision", run["stop_reason"]
+    assert run["pending_decision"]["kind"] == "provider_quota_exhausted"
+    assert run["node_states"]["root/sibling"]["status"] == "cancelled"
+    rid = run["run_id"]
+    for status in ("awaiting_decision", "aborted"):
+        projection = observer_input.read_incident_projection(state, rid)
+        assert projection["status"] == status and projection["completeness"] == "verified"
+        assert projection["dispatched_leaves"] == [_LEAF, "root/sibling"]
+        group = experience.cluster_failures(state)["clusters"][0]
+        assert _metrics(state, [rid], reviewer["digest"], group)["eligible_exposures"] == 1
+        if status == "awaiting_decision":
+            options = engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"])
+            engine.decide_run(state, rid, "abort", options)

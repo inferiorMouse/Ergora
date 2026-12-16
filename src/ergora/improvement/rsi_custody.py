@@ -297,7 +297,7 @@ def _verify_discriminator(state, discriminator):
     blobs.verify_blob(state, _digest(discriminator["evidence_digest"]))
 
 
-def _target(packet, proposal, scope):
+def _target(packet, proposal, scope, intervention_class):
     target = proposal.get("target", {})
     if not isinstance(target, dict) or ("target" in proposal and target.keys() != {"kind", "id"}):
         raise ValueError("Invalid artifact target")
@@ -305,9 +305,9 @@ def _target(packet, proposal, scope):
     layer = proposal["layer"]
     digest = _digest(proposal.get("incumbent_digest"))
     allowed = {"workflow", "agent", "skill"} if layer in {"L1", "L3"} else {"file"}
-    if layer == "L2" and proposal["intervention_class"] != "tool":
+    if layer == "L2" and intervention_class != "tool":
         allowed = {"skill"}
-    if kind is not None:
+    if "artifact_kind" in proposal or target:
         if not isinstance(kind, str) or kind not in allowed or target.get("kind", kind) != kind:
             raise ValueError("Conflicting artifact kind or intervention layer")
         allowed = {kind}
@@ -327,6 +327,17 @@ def _target(packet, proposal, scope):
     return {"kind": kind, "id": identity}
 
 
+def _skill_source(packet, proposal, scope):
+    group = next(g for g in packet["incidents"] if g["cluster_key"] == proposal["cluster_key"])
+    sources = {run["skill_sources"][path][name]
+               for run in packet["runs"] if run["run_id"] in group["run_ids"]
+               for path in run["dispatched_leaves"] if not scope.get("node") or path == scope["node"]
+               for name, digest in run["skill_digests"].get(path, {}).items() if digest == proposal["incumbent_digest"]}
+    if len(sources) != 1:
+        raise ValueError("Ambiguous witnessed Skill origin")
+    return sources.pop()
+
+
 def _proposal(packet, proposal):
     allowed = {"layer", "applicability_scope", "causal_signature", "intervention_class",
                "canonical_intervention", "hypothesis_key", "cluster_key", "incumbent_digest", "sibling_sweep",
@@ -343,7 +354,7 @@ def _proposal(packet, proposal):
     if scope.get("project", packet["project"]) != packet["project"]:
         raise ValueError("Invalid applicability scope")
     fields: dict = {k: _text(proposal.get(k)) for k in ("causal_signature", "intervention_class")}
-    target = _target(packet, proposal, scope)
+    target = _target(packet, proposal, scope, fields["intervention_class"])
     fields["target"] = target
     change = _semantic(proposal.get("canonical_intervention"))
     if not change or not isinstance(change, str | dict):
@@ -351,6 +362,8 @@ def _proposal(packet, proposal):
     key = hypothesis_key(**fields, canonical_intervention=change, applicability_scope=scope)
     if proposal.get("hypothesis_key", key) != key:
         raise ValueError("Hypothesis identity mismatch")
+    if target["kind"] == "skill":
+        fields["skill_source"] = _skill_source(packet, proposal, scope)
     tool = fields["intervention_class"] == "tool"
     kind = "code_repair" if layer == "L4" or (layer == "L2" and tool) else "template_evolution"
     builder = {"builder_kind": kind, "execution_mode": "staged_no_advance", "isolation": "detached-worktree",
@@ -570,14 +583,14 @@ def _require_head(db, doc):
         raise ValueError("Expected an active adoption, candidate may have been superseded")
 
 
-def _approve(state, db, doc):
+def _approve(state, db, doc, activation):
     head = _head(db, doc)
     if head and head["selected_digest"] != doc["incumbent_digest"]:
         raise ValueError("Incumbent changed since proposal")
     previous = head if head and head["status"] in _ACTIVE else None
     _allowed(state, db, doc["project"], doc["hypothesis_key"], doc["causal_discriminator"])
     return _save(db, doc, "adopted", selected_digest=doc["candidate_digest"], operator_approved=True, adopted_at=now(),
-                 **rsi_artifacts.activation(state, doc),
+                 **activation,
                  previous_optimization_id=previous["id"] if previous else None,
                  selection_depth=previous.get("selection_depth", 0) + 1 if previous else 1)
 
@@ -593,12 +606,14 @@ def record_verification_and_adopt(state, *, optimization_id, expected_revision, 
     with state.connect() as db:
         doc = _load(db, optimization_id, expected_revision)
     status = _authenticate(state, doc, promotion.verification_receipt, _digest(promotion.selected_digest))
+    approve = status == "eligible" and promotion.operator_approved is True
+    activation = rsi_artifacts.activation(state, doc) if approve else None
     with state.transaction() as db:
         current = _load(db, optimization_id, expected_revision)
         if current["status"] == "verifying":
             current = _save(db, current, status)
-        if status == "eligible" and promotion.operator_approved is True:
-            return _approve(state, db, current)
+        if activation is not None:
+            return _approve(state, db, current, activation)
         return current
 
 
@@ -623,11 +638,15 @@ def assess_adoption(state, *, optimization_id, read_projection, after_runs=None)
 
 
 def revert_adoption(state, *, optimization_id, expected_revision, reason):
+    with state.connect() as db:
+        doc = _load(db, optimization_id, expected_revision)
+        _require_head(db, doc)
+    activation = rsi_artifacts.activation(state, doc, revert=True)
     with state.transaction() as db:
         doc = _load(db, optimization_id, expected_revision)
         _require_head(db, doc)
         reverted = _save(db, doc, "reverted", reason=_text(reason), reverted_at=now(),
-                         selected_digest=doc["incumbent_digest"], **rsi_artifacts.activation(state, doc, revert=True))
+                         selected_digest=doc["incumbent_digest"], **activation)
         head = _head(db, doc)
         if (not head or head["selected_digest"] != reverted["selected_digest"]
                 or (head["id"] if head["status"] in _ACTIVE else None) != doc.get("previous_optimization_id")):

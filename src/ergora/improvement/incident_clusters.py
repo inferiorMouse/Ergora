@@ -143,13 +143,14 @@ def failures(stream, *, observe=None):
         if observe is not None:
             item = {**item, "verified": complete and verified}
         key = (event.get("run_id"), item["node"], item["signature"])
-        if item["operator_tightened"]:
+        if item["taxonomy"] == "budget_exhausted" and item["operator_tightened"]:
             tightened.add(key)
         priority = (_SEVERITY.index(item["taxonomy"]), complete and verified, complete)
         if key not in winners or priority > winners[key][0]:
             winners[key] = (priority, item)
     for key, (_, item) in winners.items():
-        item["operator_tightened"] = key in tightened and item["taxonomy"] in {"budget_exhausted", "quality_non_convergence"}
+        if item["taxonomy"] == "budget_exhausted":
+            item["operator_tightened"] = key in tightened
         yield item
 
 
@@ -219,7 +220,7 @@ def _read_feedback(db, packet, group, run, witness):
 
 def _read_failure(db, packet, group, run, deadline):
     rid = run["run_id"]
-    row = db.execute("""SELECT fencing_epoch, (SELECT max(seq) FROM autopilot_events WHERE run_id=?)
+    row = db.execute("""SELECT fencing_epoch, coalesce((SELECT max(seq) FROM autopilot_events WHERE run_id=?), 0)
         FROM autopilot_runs WHERE project=? AND run_id=?""", (rid, packet["project"], rid)).fetchone()
     if not row or tuple(row) != (run["fencing_epoch"], run["latest_seq"]) or run["completeness"] != "verified":
         raise ValueError("Incident snapshot changed")
@@ -232,7 +233,7 @@ def _read_failure(db, packet, group, run, deadline):
 
     def verify_attempt(event, item):
         if item and item["taxonomy"] == "quality_non_convergence":
-            return matches_outcome(event, run["outcome"])
+            return True if matches_outcome(event, run["outcome"]) else None
         return corroborated(item, run["attempts"], True) if item else None
 
     _, stream = next(indexed(db, [rid], deadline, observe=verify_attempt))
@@ -250,7 +251,7 @@ def _read_failure(db, packet, group, run, deadline):
     return [expected["ref_id"]]
 
 
-INVENTORY = ("workflow_digest", "workflow_digests", "agent_digests", "skill_digests", "dispatched_leaves", "artifact_ids")
+INVENTORY = ("workflow_digest", "workflow_digests", "agent_digests", "skill_digests", "dispatched_leaves", "artifact_ids", "skill_sources")
 
 
 def _verified_runs(state, packet, ids, deadline, *, read_projection):
@@ -414,8 +415,9 @@ def adoption_metrics(state, doc, after_runs, read_projection):
     require_projection_reader(read_projection)
     local = State(state.root, read_only=True)
     deadline = monotonic() + MAX_SECONDS
-    outcomes, pending, escapes = [], [], set()
-    completed = 0
+    observed, escapes = set(), set()
+    count = pending = completed = hits = 0
+    target = doc["cluster_key"]
     for snapshot in _inventory(local, doc, after_runs):
         if monotonic() >= deadline:
             raise TimeoutError("Exposure inspection timed out")
@@ -423,24 +425,22 @@ def adoption_metrics(state, doc, after_runs, read_projection):
         if evaluated is None:
             continue
         success, incidents = evaluated
-        escapes.update(incident_key(i) for i in incidents if i["taxonomy"] == "quality_escape"
-                       and incident_key(i) != doc["cluster_key"])
+        quality = {incident_key(i) for i in incidents if i["taxonomy"] == "quality_escape"}
+        escapes.update(quality - {target})
         if success is None:
-            pending.append(snapshot[0])
-        else:
-            outcomes.append((snapshot[0], incidents))
-            completed += success
-    groups = clusters(outcomes, "signature")
-    count = len(outcomes)
-    hits = sum(g["distinct_runs"] for g in groups if g["cluster_key"] == doc["cluster_key"])
-    new = {g["taxonomy"] for g in groups} - set(doc["failure_classes"]) - PASSIVE_TAXONOMIES
+            pending += 1
+            hits += target in quality
+            continue
+        count += 1
+        completed += success
+        hits += any(incident_key(i) == target for i in incidents)
+        observed.update(i["taxonomy"] for i in incidents)
+    new = observed - set(doc["failure_classes"]) - PASSIVE_TAXONOMIES
     if escapes:
         new.add("quality_escape")
-    evaluable = count
-    if doc.get("target_taxonomy") == "quality_escape":
-        evaluable = sum(any(incident_key(i) == doc["cluster_key"] for i in rows) for _, rows in outcomes)
+    evaluable = hits if doc.get("target_taxonomy") == "quality_escape" else count
     return {"new_quality_escapes": len(escapes), "exposure_unverifiable": doc["artifact_kind"] == "file" and not count and not pending,
-            "eligible_exposures": count, "pending_exposures": len(pending), "verified_completions": completed,
+            "eligible_exposures": count, "pending_exposures": pending, "verified_completions": completed,
             "target_evaluable": evaluable, "target_recurrences": hits,
             "target_failure_rate": hits / evaluable if evaluable else None,
             "verified_completion_rate": completed / count if count else None, "new_failure_classes": sorted(new)}

@@ -145,7 +145,7 @@ def _streams(state, ids, project):
         _recheck(state, snap)
 
 
-def _quality_stream(state, rid, stream, snap=None):
+def _quality_stream(state, rid, stream, snap):
     rows = list(stream)
     if any(item["taxonomy"] == "quality_non_convergence" for item in rows):
         view = _view(state, rid, {})
@@ -153,14 +153,19 @@ def _quality_stream(state, rid, stream, snap=None):
         yield from (item for item in view["incidents"] if item["taxonomy"] != "quality_non_convergence" or item["verified"])
         return
     yield from rows
-    if snap is None or snap["feedback_digest"] != canonical_sha256([]):
+    if snap["feedback_digest"] != canonical_sha256([]):
         docs = rsi_feedback.verified(state, rid, observer_input.read_incident_projection)
         yield from rsi_feedback.incidents(docs)
 
 
-def _advisory_streams(state, db, ids, deadline):
-    for rid, rows in incident_clusters.indexed(db, ids, deadline):
-        yield rid, _quality_stream(state, rid, rows)
+def _advisory_streams(db, ids, deadline):
+    # The prompt has only a SQLite snapshot. Quality evidence needs live receipt
+    # and possibly Git verification, which belongs in failures and inspection.
+    for rid in ids:
+        if monotonic() >= deadline:
+            raise TimeoutError("Advisory budget exhausted")
+        _, rows = next(incident_clusters.indexed(db, [rid], deadline))
+        yield rid, (item for item in rows if item["taxonomy"] != "quality_non_convergence")
 
 
 def _window(state, project, limit):
@@ -218,7 +223,7 @@ def advisory_hint(state, run_id, *, project=None, window_runs=30) -> dict | None
             project = row[0]
             ids = [run_id, *(r[0] for r in db.execute("SELECT run_id FROM autopilot_runs WHERE project=? AND run_id!=? "
                     "ORDER BY updated_at DESC,run_id DESC LIMIT ?", (project, run_id, _limit(window_runs) - 1)))]
-            for group in incident_clusters.clusters(_advisory_streams(_reader(state), db, ids, deadline), "signature"):
+            for group in incident_clusters.clusters(_advisory_streams(db, ids, deadline), "signature"):
                 if (group["actionable"] and run_id in group["run_ids"]
                         and not rsi_custody.is_advisory_dismissed(db, project, group["cluster_key"])):
                     return _hint(group, project, run_id) if monotonic() < deadline else None
@@ -290,7 +295,7 @@ def _incidents(events, options, attempts, refs, projected):
         if item or event["seq"] == 1:
             refs.append(incident_clusters.evidence_reference(event["run_id"], "event", event["seq"], canonical_sha256(event)))
         if item and item["taxonomy"] == "quality_non_convergence":
-            return complete and incident_clusters.matches_outcome(event, projected.get("outcome", {}))
+            return complete if incident_clusters.matches_outcome(event, projected.get("outcome", {})) else None
         return incident_clusters.corroborated(item, attempts, complete) if item else None
 
     return list(incident_clusters.failures(events, observe=observe))

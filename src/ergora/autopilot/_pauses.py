@@ -249,7 +249,6 @@ def _quota_pause_fields(
     raw_excerpt = diag.get("excerpt")
     excerpt = raw_excerpt if isinstance(raw_excerpt, str) and raw_excerpt.strip() else nstate.get("summary")
     raw_signal = diag.get("signal")
-    signal = raw_signal if isinstance(raw_signal, str) else None
     backend_label = f"{backend}:{model}" if backend and model else (backend or "provider")
     if "owner_clock" in run:
         summary = (
@@ -268,7 +267,7 @@ def _quota_pause_fields(
         "exhausted_backend": backend,
         "exhausted_model": model,
         "diagnostic_excerpt": excerpt,
-        "failure_signal": signal,
+        "failure_signal": raw_signal if isinstance(raw_signal, str) else None,
     }
     return summary, options, extra
 

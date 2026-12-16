@@ -43,6 +43,7 @@ class IncidentProjection(TypedDict):
     agent_digests: dict[str, str]
     dispatched_leaves: list[str]
     skill_digests: dict[str, dict[str, str]]
+    skill_sources: dict[str, dict[str, str]]
     indexed_skills_unread: dict[str, dict[str, str]]
     artifact_ids: dict[str, str]
     outcome: dict
@@ -110,6 +111,19 @@ def _settlements(run, receipts):
                                             "review_sha256", "verdict", "evidence_incomplete") if key in record}
 
 
+def verify_cancelled(ctx, observed, dispatch, budget):
+    _, directory, run, leaf, _ = ctx
+    orig, supplied = observed["run"], observed["input"]
+    if (orig["status"] != "cancelled" or orig["id"] != dispatch["agent_run_id"]
+            or orig["project"] != run["project"] or orig["role"] != leaf["role"]
+            or not supplied["available"] or orig["input_digest"] != supplied["digest"]
+            or supplied["digest"] != dispatch["input_digest"]
+            or supplied["request"]["instance"] != leaf["path"]
+            or supplied["request"]["preview_sha256"] != run["preview_sha256"]):
+        raise ValueError("Cancelled attempt differs from the original dispatch")
+    _agent_receipts.read_bound_leaf_task(supplied, run, leaf, dispatch["round"], directory, dispatch_budget=budget)
+
+
 def failure_observation(state, observed, dispatch, tokens, diagnostic):
     original = observed["run"]
     kind, error = diagnostic
@@ -167,9 +181,10 @@ def _optional_reads(state, run, receipts, path):
                 yield uri
 
 
-def project_indexed_skills(result, index, reads):
+def project_indexed_skills(result, state, run, receipts):
+    index = run.get("admission", {}).get("project_skill_index", {})
     for path, entries in index.items():
-        delivered = set(reads(path))
+        delivered = set(_optional_reads(state, run, receipts, path))
         for entry in entries:
             prefix = entry["uri_prefix"].rstrip("/")
             body = prefix if prefix.endswith("/SKILL.md") else prefix + "/SKILL.md"
@@ -224,7 +239,7 @@ def _attempts(result, receipts, failures):
         if receipt.get("result_relpath"):
             item.update(result_sha256=receipt["result_sha256"], result_name="result.json")
     result["attempts"] = list(attempts.values())
-    result["dispatched_leaves"] = sorted({a["node"] for a in attempts.values() if a.get("verified")})
+    result["dispatched_leaves"] = sorted({a["node"] for a in attempts.values() if a.get("verified") and a.get("launched", True)})
 
 
 def _verify_attempts(state, directory, run, result, readers):
@@ -247,9 +262,11 @@ def _verify_attempts(state, directory, run, result, readers):
             failures = readers[1](state, directory, run, checked, leaves)
     result["settlements"] = list(_settlements(run, receipts))
     _attempts(result, receipts, failures)
-    index = run.get("admission", {}).get("project_skill_index", {})
-    project_indexed_skills(result, index, lambda path: _optional_reads(state, run, receipts, path))
-    for row in result["skill_digests"].values():
+    project_indexed_skills(result, state, run, receipts)
+    bindings = _admission.leaf_skill_bindings(checked)
+    for path, row in result["skill_digests"].items():
+        sources = {item["tree_digest"]: item.get("source_kind", "bundled") for item in bindings.get(path, [])}
+        result["skill_sources"][path] = {name: sources.get(digest, "embedded") for name, digest in row.items()}
         result["artifact_ids"].update({digest: name for name, digest in row.items()})
     if result["attempts"] and all(item.get("verified") for item in result["attempts"]):
         _outcome(directory, run, leaves, receipts, result)
@@ -262,7 +279,7 @@ def _project(state, directory, run, readers=None):
         "fencing_epoch": run["fencing_epoch"], "execution_authorized": False,
         "attempts": [], "settlements": [], "captures": [], "completeness": "incomplete",
         "workflow_digest": None, "workflow_digests": {}, "agent_digests": {}, "skill_digests": {},
-        "dispatched_leaves": [], "indexed_skills_unread": {}, "outcome": {}, "artifact_ids": {},
+        "dispatched_leaves": [], "skill_sources": {}, "indexed_skills_unread": {}, "outcome": {}, "artifact_ids": {},
     }
     _inventory(directory, run, result)
     try:

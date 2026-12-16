@@ -82,16 +82,7 @@ def register_exp_parser(commands):
     inspect.add_argument("--milestone", required=True)
     inspect.add_argument("--out", type=Path, dest="out_dir")
 
-    feedback = action("feedback", "Attach independent evidence to a verified outcome")
-    feedback.add_argument("run_id")
-    feedback.add_argument("--kind", choices=rsi_feedback.KINDS, required=True)
-    feedback.add_argument("--defect-class", required=True)
-    feedback.add_argument("--summary", required=True, help="Concise observation (up to 512 characters)")
-    feedback.add_argument("--leaf")
-    evidence = feedback.add_mutually_exclusive_group(required=True)
-    evidence.add_argument("--evidence-file", type=Path)
-    evidence.add_argument("--evidence-run")
-    evidence.add_argument("--evidence-commit")
+    _feedback_arguments(action("feedback", "Attach independent evidence to a verified outcome"))
 
     dismiss = action("dismiss", "Dismiss a project cluster for this version of Ergora")
     dismiss.add_argument("--cluster", dest="cluster_key", required=True)
@@ -141,6 +132,18 @@ def register_exp_parser(commands):
     action("revert", "Restore the prior selection").add_argument("--reason", required=True)
 
 
+def _feedback_arguments(feedback):
+    feedback.add_argument("run_id")
+    feedback.add_argument("--kind", choices=rsi_feedback.KINDS, required=True)
+    feedback.add_argument("--defect-class", required=True)
+    feedback.add_argument("--summary", required=True, help="Concise observation (up to 512 characters)")
+    feedback.add_argument("--leaf")
+    evidence = feedback.add_mutually_exclusive_group(required=True)
+    evidence.add_argument("--evidence-file", type=Path)
+    evidence.add_argument("--evidence-run")
+    evidence.add_argument("--evidence-commit")
+
+
 def _document(path):
     raw = read_regular_bytes(path, max_bytes=MAX_OUTPUT_BYTES, reject_symlink_ancestors=True)
     value = assets.parse_json(raw.decode("utf-8"), "experiment document", finite=True, bounded=True)
@@ -181,8 +184,16 @@ def render_advisory(hint, *, home=None):
                                            "--cluster", dismiss["cluster_key"]])}
 
 
-def _decision(doc):
+def _decision(doc, home):
     result = dict(doc)
+    if activation := doc.get("activation"):
+        guidance = dict(activation)
+        prefix = ["ergora", "--home", str(home)] if home is not None else ["ergora"]
+        commands = {"workflow": ["workflow", "import"], "agent": ["workflow", "agents", "import"],
+                    "skill": ["project", "skill", "import", doc["project"]]}
+        guidance["commands"] = [shlex.join([*prefix, *commands[item["kind"]], item["source"]])
+                                for item in guidance.pop("imports")]
+        result["activation"] = guidance
     if triage := doc.get("triage"):
         role = triage["triage_skill_role"]
         result["triage"] = {k: v for k, v in triage.items() if k != "triage_skill_role"}
@@ -200,10 +211,10 @@ def _render(result, home):
     if hint := result.get("rsi_advisory"):
         result = {**result, "rsi_advisory": render_advisory(hint, home=home)}
     if "decisions" in result:
-        result = {**result, "decisions": [_decision(doc) for doc in result["decisions"]]}
+        result = {**result, "decisions": [_decision(doc, home) for doc in result["decisions"]]}
         if len(canonical_json_bytes(result)) >= MAX_OUTPUT_BYTES:
             return incident_clusters.bounded_lists(result)
-    return _decision(result)
+    return _decision(result, home)
 
 
 def _write_receipt(path, result):
