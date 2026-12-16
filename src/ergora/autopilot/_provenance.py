@@ -12,6 +12,21 @@ import ergora.definitions.workflows as workflow_definitions
 from ergora.agents import graph_bindings, run_admission
 from ergora.agents.backend_adapters.quota import PROVIDER_QUOTA_EXHAUSTED
 from ergora.autopilot import _events, _records
+from ergora.autopilot._review_rotation import (
+    achieved_rotation as achieved_rotation,
+)
+from ergora.autopilot._review_rotation import (
+    require_allowed_backend as require_allowed_backend,
+)
+from ergora.autopilot._review_rotation import (
+    review_ledger as review_ledger,
+)
+from ergora.autopilot._review_rotation import (
+    review_route as review_route,
+)
+from ergora.autopilot._review_rotation import (
+    rotate_review_models as rotate_review_models,
+)
 from ergora.development.review import findings, ledger
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256
 
@@ -25,6 +40,9 @@ QUOTA_REOPEN_EVENTS = frozenset({QUOTA_RETRY_EVENT, FALLBACK_APPROVED_EVENT})
 def control_bindings(config: dict) -> dict:
     """Pin operator controls that are absent from the immutable composition."""
     result = {}
+    routing = config.get("routing", {})
+    if "allowed_backends" in routing:
+        result["allowed_backends"] = routing["allowed_backends"]
     if routes := config.get("loop", {}).get("revise_routes"):
         result["revise_routes"] = routes
     if floor := config.get("budget", {}).get("min_leaf_start_seconds"):
@@ -524,7 +542,9 @@ def validate_fallback_binding(
     leaf_mode: str,
 ) -> dict[str, Any]:
     """Fail-closed validation of an operator-approved fallback backend/model for a paused leaf."""
+    pins = read_admitted_leaf_bindings(run_dir, run)
     fallback_backend, fallback_model = fallback
+    require_allowed_backend(run["config"]["routing"], target_path, fallback_backend)
     component = catalog.COMPONENTS.get(fallback_backend)
     if not isinstance(component, dict) or component.get("kind") != "agent":
         raise ValueError(f"Unknown or unsupported fallback backend: {fallback_backend!r}")
@@ -551,7 +571,6 @@ def validate_fallback_binding(
         resolved_model = graph_bindings.effective_leaf_model(candidate, codex_config, leaf_mode)
         if resolved_model is not None:
             candidate["model"] = resolved_model
-    pins = read_admitted_leaf_bindings(run_dir, run)
     if fallback_backend == "codex" and leaf_mode == "workspace-task-mcp":
         admitted_binding = (pins.get(target_path) or {}).get("binding") or {}
         if admitted_binding.get("tool") == "codex" and admitted_binding.get("sandbox") == "current-container":
@@ -565,94 +584,3 @@ def validate_fallback_binding(
         mode=leaf_mode,
     )
     return candidate
-
-
-def model_family(model: object) -> str | None:
-    if not isinstance(model, str):
-        return None
-    return next((name for name in ("gpt", "gemini", "claude") if model.startswith(name + "-")), None)
-
-
-def reviewer_requests(previewed: dict) -> dict[str, tuple[str, str, str]]:
-    requests = {}
-    for node in previewed["instances"]:
-        if node["kind"] not in ("agent", "tool"):
-            continue
-        if node.get("role") != "reviewer" or node["kind"] != "agent":
-            raise ValueError("Model rotation requires reviewer-only leaves")
-        request = node.get("backend_request") or {}
-        spec = catalog.tool_effort_spec(request.get("tool", ""))
-        if not spec or not request.get("model") or not request.get(spec[0]):
-            raise ValueError("Model rotation requires declared model and effort bindings")
-        requests[node["path"]] = (request["tool"], request["model"], request[spec[0]])
-    if len(set(requests.values())) != 2:
-        raise ValueError("Model rotation requires exactly two distinct reviewer backend requests")
-    return requests
-
-
-def needs_rotation(requests: dict[str, tuple[str, str, str]], routing: dict, previous: dict) -> bool:
-    """Swap only when every untouched default repeats the last observed family."""
-    if routing.get("use_project_bindings") or any(
-        routing.get(key) is not None
-        for key in ("backend", "model", "effort", "review_backend", "review_model", "review_effort")
-    ):
-        return False
-    overrides = routing.get("node_overrides", {})
-    if any({"backend", "model", "effort"}.intersection(overrides.get(path, {})) for path in requests):
-        return False
-    defaults = {path: model_family(model) for path, (_, model, _) in requests.items()}
-    families = set(defaults.values())
-    if None in families or len(families) != 2:
-        return False
-    observed = {row["reviewer_instance"]: model_family(row.get("provenance", {}).get("effective_model"))
-                for row in previous["reviews"]}
-    return all(observed.get(path) == family for path, family in defaults.items())
-
-
-def rotation_compatible(previewed: dict, requests: dict[str, tuple[str, str, str]]) -> bool:
-    """Confirm every swapped reviewer binding can be represented without losing fields or floor."""
-    bindings = set(requests.values())
-    instances = {node["path"]: node for node in previewed["instances"] if node["kind"] == "agent"}
-    for path, current in requests.items():
-        declared = instances[path].get("backend_request") or {}
-        declared_spec = catalog.tool_effort_spec(declared.get("tool", ""))
-        if not declared_spec or set(declared) - {"tool", "model", declared_spec[0]}:
-            return False
-        (backend, model, effort), = bindings - {current}
-        spec = catalog.tool_effort_spec(backend)
-        if not spec:
-            return False
-        candidate = {"tool": backend, "model": model, spec[0]: effort}
-        try:
-            catalog.validate_agent_minimum(
-                candidate, instances[path].get("invocation_minimum"), allow_provider_switch=True,
-            )
-        except ValueError:
-            return False
-    return True
-
-
-def achieved_rotation(previous: dict, current: dict) -> bool:
-    """Count only observed transitions between known model families."""
-    original = model_family(previous.get("effective_model"))
-    actual = model_family(current.get("effective_model"))
-    return bool(original and actual and original != actual)
-
-
-def review_route(run: dict, actual: dict) -> dict:
-    prior = run["initial_context"].get("prior_review", [])
-    reviews = prior[-1]["reviews"] if prior else ()
-    previous = next((row["provenance"] for row in reviews if row["reviewer_instance"] == actual["node"]), {})
-    return {**actual, "rotation_achieved": achieved_rotation(previous, actual)}
-
-
-def review_ledger(run: dict, receipts: list[dict], provenance: list[dict]) -> dict | None:
-    if not receipts or not all(item.get("review_observation") for item in receipts):
-        return None
-    context = run["initial_context"]
-    reviews = [item["review_observation"] for item in receipts]
-    routes = {actual["node"]: review_route(run, actual) for actual in provenance}
-    if any(row["provenance"] != routes.get(row["reviewer_instance"]) for row in reviews):
-        raise ValueError("Review observations differ from verified reviewer provenance")
-    return ledger.append(context.get("prior_review", []), ledger.candidate(context), reviews,
-                         adjudications=context.get("prior_adjudications", ()))

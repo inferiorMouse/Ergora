@@ -12,6 +12,7 @@ from typing import Any
 import ergora.agents.backends as agent_backends
 import ergora.agents.invocation as agents
 import ergora.evidence.agent_sources as agent_sources
+from ergora.agents import mcp_audit
 from ergora.storage.assets import is_link, publish_directory
 from ergora.storage.state import State, now
 
@@ -83,7 +84,21 @@ def _record_pre_launch_stage_timing(
         document.pop("stage_timing_sha256", None)
 
 
+def _seal_failed_reads(state: State, document: dict) -> None:
+    native = document.get("task_mcp")
+    if not native or "native" in native or "preflight" not in native:
+        return
+    audit = state.root / "runs" / (document["id"] + ".mcp-native.jsonl")
+    # Failure can precede server startup. Never replace the original error with a missing receipt.
+    with suppress(OSError, ValueError):
+        native["native"] = mcp_audit.verify_native(
+            audit, native["scope"]["sha256"], expected_tools=document["policy"]["capabilities"]["task_mcp"]["tools"],
+        )
+
+
 def _store(state: State, document: dict) -> None:
+    if document.get("status") in ("failed", "timed_out", "cancelled"):
+        _seal_failed_reads(state, document)
     with state.transaction() as db:
         written = db.execute("INSERT INTO agent_runs VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET document=excluded.document "
                              "WHERE agent_runs.project=excluded.project",

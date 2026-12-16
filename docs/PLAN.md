@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+[Project Skills and reviewer rotation](delivery/graph-execution.md#project-skills-and-reviewer-rotation) checks sealed transcripts across waits and retries, preserves verified reads after STOP and isolates packet snapshots and oversized Skills.
+
 [Incident and research checks](delivery/graph-execution.md#incident-and-research-checks) recheck live receipts before recording a proposal, pin public research probes to validated addresses and gate URL observation controls by tool capability.
 
 [Plan A round 10 fixes](delivery/graph-execution.md#review-round-storage) address seven findings from the swapped review. Round headers and individual reviews have separate archives. Operators can abort after malformed or oversized responses. STOP cancels original attempts despite round corruption. [Test governance Phase 1](delivery/bundled-presets.md#test-governance-phase-1) tracks the baseline. [Linux test groups](delivery/site-and-wheel.md#linux-test-groups) cover 90 modules across 6 groups with faster HTTP server teardown (`0f2e0d36` to `ccc8519b`, 81.58s to 27.41s, 121 passed).

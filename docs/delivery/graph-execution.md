@@ -107,6 +107,73 @@ At `9801d155`, whole-round storage passed 505 full Autopilot and handoff cases a
 
 At `62a56790`, the 23-citation fixture reached 99,806 values. Adding 97 citations reached the 100,000-value waiting state and one more triggered rejection at 100,002. That check stopped before terminal decisions. The next review identified gaps in approval, abort, owner receipts, human leaf gates, measured adoption and dissent. The earlier ten selections included 502 full Autopilot and handoff cases.
 
+## Project Skills and reviewer rotation
+
+### Step 4 R3 remediation
+
+Local regressions reproduced acceptance of edited completed and empty interrupted transcripts at the receipt verifier, lost Skill exposure after STOP or abandonment, colliding hotspot snapshots, eviction of a valid Skill and incorrect structured CLI errors. Replay now checks the saved transcript digest even without optional reads. Separate provider fixtures emit a wrong read output or a foreign nested conversation ID before sealing. Missing writer captures keep the incident incomplete while authenticated reads remain visible.
+
+Admission copies hotspot bindings, syncs the snapshot parent and reuses each full digest within the run. It checks individual tree limits before reserving shared capacity. Start errors use the last stream format from the public command option reader.
+
+All 931 Linux source cases passed across ten suites. An additional check with an isolated provider configuration confirmed that a 501-directory Skill left the valid Skill on all four reviewers, as in the 33-level regression. Code maps, presets, Ruff, Pyright and public content checks passed. The two existing wall grant complexity exceptions and the test hygiene baseline stayed unchanged. Providers were local substitutes. Hosted CI and rollout remain unverified.
+
+#### Sibling Sweep
+
+Compared all seven registered backends across completed, rejected, failed and waiting turns. Only Antigravity verifies native read outputs. The initial coverage check at `agents/runs.py:129` precedes persistence. Of the four registered workflow tools, only `review.hotspots` snapshots review packets. Indexed and eager Skills share the tree check used at `definitions/workflows.py:611` and `:628`. Explicit pins still fail on invalid trees. The CLI start path and command completion share argument consumption. No further affected siblings.
+
+```bash
+rg -n 'delivered_task_mcp_read_digests|verify_task_mcp_receipt\(|verified_failed_reads\(|interrupted_reads\(|_project_index_reads\(|_capture_expected\(' src/ergora/{agents,autopilot}
+rg -n 'snapshot=|review\.hotspots|drop_last\(|max_directories=500, max_depth=32|_structured_start\(|completion\._|_consume_option_arguments\(' src/ergora/{autopilot,agents,development,definitions,interfaces}
+```
+
+### Step 4 R2 remediation
+
+Task MCP now verifies dispatch identity, input inventory, grants, preflight and native audit through one path. Completed turns retain mandatory coverage checks. Interrupted Antigravity attempts only credit intact delivered reads. An existing transcript digest detects edits after exit. The observer merges those reads before evaluating lesson eligibility, including manual acceptance and external waits.
+
+The first workspace pause test exposed a missing final capture while a writer still held its reservation. The observer now checks recorded captures and permits a pending capture during suspension and resumed dispatch. The test follows the original operation through resolution, a second invocation without rereading, and acceptance. Local provider substitutes also exercised exit before initialization, exit before delivery, a partial final line, and transcript changes before and after retry.
+
+Admission pins the normalized backend allowlist and freezes the exact hotspot packet bytes under the run. Automatic Skills reserve shared capacity in priority order and release superseded staging directories on eviction. The initial capacity change lost the file-specific error detail. Restoring it passed all 40 workflow-package cases. Integration review extended the checks to priority across leaves, the active resumed writer, and abbreviated options on argument errors.
+
+All 1,301 local Linux source cases passed across 14 suites, including 350 Autopilot, 25 optional reference, 246 Task MCP, 62 quota and 129 governance and architecture cases. Three parallel pytest processes warned while removing old temporary directories. All 257 affected cases passed again with separate temporary roots and no warnings. Another 11 command completion cases passed with the optional terminal dependency available. Both code maps, preset synchronization, Ruff, Pyright and public content checks passed. The test hygiene baseline stayed fixed. Four receipt complexity findings were removed. The two remaining wall grant exemptions cover unchanged functions. Live providers, hosted CI and deployment remain unverified.
+
+#### Sibling Sweep
+
+Compared all seven registered backends, seven preset roots, completed and interrupted Task MCP readers, live and recovered Jobs, indexed and eager selection, both inventory modes, and CLI, profile and HTTP admission. Only Antigravity checks native output digests. The shared fixes cover suspended attempts, quota fallback, tree eviction and deferred hotspot execution. The separate definition revision planner at `definitions/bundles.py:503` rejects invalid directory edits before inventory and never retries automatic Skill admission.
+
+```bash
+rg -n 'delivered_task_mcp_read_digests|optional_reads\(|verify_task_mcp_receipt\(|external_wait_recorded|_project_index_reads|_require_result\(' src/ergora/{agents,autopilot}
+rg -n 'allowed_backends|control_bindings\(|BundleCapacityError|bundle exceeds|drop_last\(|packet\.json|review\.hotspots|_structured_start|_set_active\(' src/ergora/{autopilot,definitions,development,interfaces,storage}
+```
+
+### Step 4 R1 remediation
+
+Project Skill imports reject unknown frontmatter keys. Existing heads without an activation field default to indexing. The CLI exposes revision checks for both activation changes. Admission counts distinct Skill trees against the complete manifest, applies backend restrictions to every Agent and lifts default concurrency only for independent read-only reviewers. HTTP follow-up accepts inline packets. Local worker controls survive command failure and recovery.
+
+Initial regressions exposed stale expectations for empty reads and unavailable reviewer defaults. An incomplete delivery also showed that lesson metering could hide an authenticated read. The corrected observer checks frozen scope, audit identity and delivered bytes independently of lesson eligibility. Integration review extended this to a provider exiting before its terminal result and to external waits. Native substitutes exercised failure, retry without rereading, audit and scope mutation, and a second unread Skill. Provider success still requires full mandatory coverage.
+
+Local Linux source validation passed 1,276 cases across 14 suites, including 345 Autopilot, 246 Task MCP, 163 Skill evaluation and 129 governance and architecture cases. Another 23 external-wait cases passed. Both code maps, preset synchronization, Ruff, complexity, Pyright and public-content checks passed. Hosted CI, deployment and live inference remain unverified.
+
+#### Sibling Sweep
+
+The two searches below covered successful, failed, retried and suspended attempts, local and Kubernetes Job paths, direct and recovered results, explicit and automatic routes, and CLI, profile and HTTP starts. They identified the empty-file assertion, suspended reads and fallback routing. The catalog check compared seven agent backends and seven presets. Only Antigravity requires matching native read outputs. No additional in-scope peers remain.
+
+```bash
+rg -n 'optional_references_read|_verify_task_mcp_common|_require_result\(|execution_controls|worker_warning\(' src/ergora/{agents,autopilot}
+rg -n 'allowed_backends|swap_review_models|project_selector\(|\["activation"\]|bind_workflow_budget\(' src/ergora/{autopilot,definitions,interfaces}
+```
+
+### Initial implementation
+
+[Autopilot](../operations/autopilot.md) freezes project Skill catalogs and complete trees per leaf. Verified Task MCP reads distinguish exposure from unread entries. Activation uses head revisions and events. Follow-up review rotates per axis and read-only parallel reviews inherit workflow concurrency. Isolation warnings stay in operator diagnostics. Timing tests measure silence against the recorded process exit.
+
+The first shared-input test placed its manifest, input and scope under different owners. Correcting the fixture passed all 16 optional-reference cases.
+
+The profile test pinned the previous normalized digest. It now checks the Skill switch, default concurrency provenance and the updated digest. Independent review added checks for zero-byte reads, preset matching by exact installed root and isolation warnings beyond the diagnostic display limit.
+
+A three-family case verifies rotation when one backend is excluded. A concurrent check detected stale code maps during that change. Both maps were regenerated and checked again.
+
+Local Linux source validation passed 1,162 cases. Governance and architecture passed 129, Autopilot 336, Task MCP 246, optional references 16, quota and timing 101, Skills, model switching and web interfaces 251, and experience and control flow 83. Another 63 selected preset and timeout cases exercised related paths. Both code maps, preset synchronization, Ruff, complexity, Pyright and local public-content scans passed. Live inference, production isolation, hosted CI and installation remain unverified.
+
 ## Plan A round 3 remediation
 
 Every engineering review binds prior reviews and adjudications at admission, defaulting to two empty lists. Dispatch, settlement and follow-up reject missing or mismatched digests. When verification fails, human status warns the operator and shows readable findings from the original response without IDs.

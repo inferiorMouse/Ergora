@@ -15,7 +15,6 @@ from ergora.autopilot import (
     _agent_receipts,
     _completion,
     _dispatch,
-    _events,
     _external_wait,
     _grants,
     _incident_projection,
@@ -38,7 +37,7 @@ from ergora.evidence import agent_sources, mcp_cleanup
 from ergora.graph import kernel
 from ergora.improvement import lessons, memory
 from ergora.storage import assets
-from ergora.storage.assets import canonical_json_bytes, canonical_sha256, decode_record, read_regular_bytes
+from ergora.storage.assets import canonical_sha256, decode_record, read_regular_bytes
 from ergora.storage.git import GitMaterials
 from ergora.storage.state import State
 
@@ -46,24 +45,8 @@ _MAX_BYTES = 8 * 1024 * 1024
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 
 
-def _raw_events(directory: Path, run: dict) -> list[dict]:
-    events = []
-    size = 0
-    for seq, event in enumerate(_events._iter_events(directory), 1):
-        if (type(event.get("seq")) is not int or event["seq"] != seq or event.get("run_id") != run["run_id"]
-                or not isinstance(event.get("details"), dict) or "_truncated" in event["details"]
-                or not event.get("timestamp")):
-            raise ValueError(f"Incomplete, truncated or foreign raw event at sequence {seq}")
-        size += len(canonical_json_bytes(event))
-        if size > _MAX_BYTES:
-            raise ValueError("Complete raw event stream exceeds observer capacity")
-        events.append(event)
-    _provenance.verify_decision_history(run, events)
-    return events
-
-
 def _events_for(directory: Path, run: dict) -> list[dict]:
-    events = _raw_events(directory, run)
+    events = _incident_projection.raw_events(directory, run)
     terminal = [e for e in events if e["event"] == "run_completed"]
     if (not events or events[0]["event"] != "run_started"
             or events[0]["details"].get("manifest_digest") != run["manifest_digest"]
@@ -751,7 +734,7 @@ def _verify_failure_reservations(directory, run, events):
 
 def _failed_lesson(state, directory, run):
     leaves = _admission.bind_frozen_review_requirements(directory, run, complete=True)
-    raw = _raw_events(directory, run)
+    raw = _incident_projection.raw_events(directory, run)
     events = _failure_events(raw, run)
     _verify_failure_reservations(directory, run, events)
     _grants.external_context(directory, run["initial_context"], verify=True)
@@ -794,7 +777,7 @@ def _failed_lesson(state, directory, run):
             tokens = None if count is None or tokens is None else tokens + count
             if signal and view["round"] == run["round"]:
                 signals.append(signal)
-    if events or not signals or _raw_events(directory, run) != raw:
+    if events or not signals or _incident_projection.raw_events(directory, run) != raw:
         raise ValueError("Incomplete original terminal evidence")
     return tokens, signals
 

@@ -17,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ergora.agents import job_tool, workflow_tools
-from ergora.autopilot import _agent_receipts, _owner_receipts, _store, benchmark, external_ops
+from ergora.autopilot import _agent_receipts, _isolation_hints, _owner_receipts, _store, benchmark, external_ops
 from ergora.autopilot._types import DispatchTicket, LeafOutcome
 from ergora.runtime import budget_clock
 from ergora.runtime.jobs import JobHandle, JobObservation, get_job_runner
@@ -34,16 +34,18 @@ from ergora.storage.assets import (
 
 
 class ToolEnded(ValueError):
-    def __init__(self, status: str, capability: str, timeout_source: str | None = None):
+    def __init__(self, status: str, capability: str, timeout_source: str | None = None, warning: dict | None = None):
+        self.warning = warning
         self.timeout_source = timeout_source
         cancellation = "timed_out" if timeout_source == "deadline" else "cancelled"
         self.status = {"native_failed": "failed", "not_dispatched": cancellation, "cancelled": cancellation}.get(status, status)
         super().__init__(f"{capability} ended with {status}")
 
 
-def _require_result(status, capability, timeout_source=None):
+def _require_result(status, record, receipt):
     if status in {"failed", "timed_out", "cancelled", "native_failed", "not_dispatched"}:
-        raise ToolEnded(status, capability, timeout_source)
+        warning = _isolation_hints.worker_warning(record, receipt.get("execution_controls", {}))
+        raise ToolEnded(status, record["binding"]["capability"], receipt.get("timeout_source"), warning)
 
 
 def grant_clock(seconds):
@@ -289,7 +291,7 @@ def _outcome(record, result, *, elapsed_seconds: float | None = None):
     doc = document(record, result)
     return LeafOutcome(
         "succeeded", doc["summary"], None, canonical_sha256(doc), doc["artifacts"]["response"][:8192],
-        elapsed_seconds=elapsed_seconds,
+        elapsed_seconds=elapsed_seconds, isolation_warning=_isolation_hints.worker_warning(record, result),
     )
 
 
@@ -379,7 +381,7 @@ def inspect(state, run, leaf, entry, *, recover=False, cancel=False):
     else:
         observed = tool.reconcile(*args, cancel=cancel) if recover and tool.reconcile else tool.observe(*args)
     status = observed["native_status"]
-    _require_result(status, leaf["capability"], observed.get("timeout_source"))
+    _require_result(status, record, observed)
     if status != tool.result_status or "result" not in observed:
         raise ValueError(f"Original {leaf['capability']} operation has status {status}")
     result = observed["result"]
@@ -445,7 +447,8 @@ def _ended_outcome(error: ToolEnded, sources: dict, path: str) -> LeafOutcome:
                 detail += f" ({sources[reason]})"
         else:
             reason = "tool_timeout"
-    return LeafOutcome(error.status, detail, None, None, None, error=detail, timeout_reason=reason)
+    return LeafOutcome(error.status, detail, None, None, None, error=detail, timeout_reason=reason,
+                       isolation_warning=error.warning)
 
 
 def reconcile(state, run, leaf, entry, *, refresh=False, cancel=False):
@@ -523,7 +526,7 @@ def execute(ctx, ticket: DispatchTicket, stopped):
 
     def record_terminal(terminal):
         write_immutable_record(ticket.input_dir / "terminal.json", terminal)
-        _require_result(terminal["status"], binding["capability"], terminal.get("timeout_source"))
+        _require_result(terminal["status"], record, terminal)
 
     try:
         if "parameters" in record:

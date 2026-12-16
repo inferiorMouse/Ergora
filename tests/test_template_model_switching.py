@@ -1711,3 +1711,17 @@ def test_fixed_effort_antigravity_model_infers_tier_when_effort_omitted():
     switched_rev = _routing.routing_for_leaf(switched_cfg["routing"], "reviewer", leaf_path="root/correctness")
     assert switched_rev["backend"] == "antigravity-cli"
     assert switched_rev["model"] == "gemini-4-neon-high" and switched_rev["effort"] == "high"
+
+
+@pytest.mark.parametrize(("model", "tool", "expected"), [
+    ("openai/gpt-6.3-astra", None, "gpt"), ("o1", None, "gpt"), ("o3-mini", None, "gpt"),
+    ("o4", None, "gpt"), ("google/gemini-pro", None, "gemini"), ("claude", None, "claude"),
+    ("anthropic/claude-opus", None, "claude"), ("deepseek/deepseek-chat", None, "deepseek"),
+    (None, "deepseek-cli", "deepseek"), ("", "deepseek-cli", "deepseek"),
+    ("unknown", "deepseek-cli", None), (None, "codex", None), (None, "deepseek-harness", None),
+    ("gptish", "codex", None), ("o10", None, None), (14, "deepseek-cli", None),
+])
+def test_observed_model_family(model, tool, expected):
+    from ergora.configuration.routing import model_family
+
+    assert model_family(model, tool=tool) == expected

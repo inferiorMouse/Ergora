@@ -61,6 +61,7 @@ from ergora.autopilot import (
     _outcomes,
     _progression,
     _projections,
+    _provenance,
     _routing,
     _scheduler,
     _settlement,
@@ -929,6 +930,7 @@ def test_non_readonly_leaf_never_silently_escalates_permissions(tmp_path: Path):
     )
     leaf, = run["leaves"]
     assert leaf["readonly_safe"] is False
+    assert run["admission"]["configured_max_concurrency"] == run["admission"]["effective_max_concurrency"] == 2
 
     paused = engine.advance_run(state, run["run_id"])
     assert paused["status"] == "awaiting_decision"
@@ -3160,7 +3162,21 @@ def test_blind_and_workspace_modes_precede_capability_default(tmp_path, monkeypa
     with pytest.raises(ValueError, match="full workspace write"):
         run_admission.check_input(state, "demo-proj", source, mode="workspace-task-mcp")
     doc = _import_project_skill(state, tmp_path)
-    for selector in (_REVIEW_SKILL, f"project:local-guide@{doc['digest']}"):
+    source = tmp_path / "blind-only"
+    source.mkdir()
+    (source / "SKILL.md").write_text("---\nname: blind-only\ndescription: Demo\nactivation: eager\n"
+                                     "applies_to: {leaves: [root/propose]}\n---\nPrivate proposer instruction")
+    blind = skills.import_bundle(state, "demo-proj", source)
+    admitted = engine.start_run(state, raw_config=cfg, options=opts)
+    indexed = admitted["admission"]
+    frozen = _store.run_dir(state, admitted["run_id"]) / "manifest"
+    graph = workflow_definitions.inspect_manifest(frozen, material=True)["composition"]
+    prompt = next(n["prompt"] for n in graph["instances"] if n["path"] == "root/propose")
+    assert "Private proposer instruction" not in prompt and "blind-only" not in prompt
+    assert "root/propose" not in graph.get("leaf_skills", {})
+    assert set(indexed["project_skill_index"]) == {"root/calibrate", "root/review"}
+    assert not indexed["leaf_skills"] and indexed["effective_max_concurrency"] <= profiles.DEFAULT_MAX_CONCURRENCY
+    for selector in (_REVIEW_SKILL, f"project:local-guide@{doc['digest']}", f"project:blind-only@{blind['digest']}"):
         with pytest.raises(ValueError, match="blind proposer"):
             engine.start_run(state, raw_config={**cfg, "leaf_skills": {"root/propose": selector}}, options=opts)
     for path, reason in (("root/calibrate", "workspace-task-mcp"), ("root/review", "requires native task-mcp")):
@@ -6862,7 +6878,11 @@ def test_leaf_mode_profile_preserves_only_explicit_fields():
     assert canonical_sha256(empty) == canonical_sha256(legacy)
     assert legacy["mode_defaulted"] is True
     explicit = profiles.normalize_config({**base, "mode": "text-only"})
-    assert canonical_sha256(explicit) == "749d883259a62568ded48e9a3b3b2fa4a1aff7f5c3d97f3c9d454a7c2ea766be"
+    disabled = profiles.normalize_config({**base, "project_skills": False})
+    assert profiles.parse_config_bytes(profiles.export_profile_yaml(disabled).encode(), ".yaml")["project_skills"] is False
+    assert explicit["project_skills"] is True and "max_concurrency" in explicit["budget"]["defaulted_fields"]
+    assert "mode_defaulted" not in explicit and explicit["mode"] == "text-only"
+    assert canonical_sha256(explicit) == "f507e2f23036d8fb41582b7f094312b18ff44a4a88f88e3902b381a169252b3e"
     assert profiles.export_profile_yaml(empty).encode() == profiles.export_profile_yaml(legacy).encode()
 
     overrides = {
@@ -7044,6 +7064,11 @@ def test_review_leaves_budget_defaults_and_coverage_classification(tmp_path: Pat
     started = engine.start_run(state, raw_config=cfg, options=engine.StartOptions(auto_advance=False))
     assert started["config"]["inputs"]["extra"]["review_scope"] == "static-only"
     assert started["admission"]["review_scope"] == "static-only"
+    assert started["admission"]["effective_max_concurrency"] == started["config"]["budget"]["max_concurrency"] == 4
+    for raw, option in (({**cfg, "budget": {"max_concurrency": 2}}, None), (cfg, 2)):
+        pinned = engine.start_run(state, raw_config=raw, options=engine.StartOptions(auto_advance=False, max_concurrency=option))
+        assert pinned["admission"]["effective_max_concurrency"] == 2
+        assert "max_concurrency" not in pinned["config"]["budget"]["defaulted_fields"]
     coverage = started["admission"]["coverage"]
     assert coverage["coverage_status"] == "review-leaves"
     assert coverage["kind"] == "review-leaves"
@@ -7663,13 +7688,26 @@ def test_leaf_skill_exceeding_compiled_prompt_budget_refuses_dispatch(tmp_path):
         engine.start_run(state, raw_config={**cfg, "budget": {"max_prompt_bytes": size - 1}},
                          options=engine.StartOptions(leaf_runner=lambda _: pytest.fail("Dispatched over budget")))
 
-def test_leaf_skill_change_after_reservation_blocks_backend_launch(tmp_path):
+@pytest.mark.parametrize("indexed", [False, True])
+def test_leaf_skill_change_after_reservation_blocks_backend_launch(tmp_path, indexed):
     state, _ = _make_project(tmp_path)
-    started = engine.start_run(state, raw_config={**_REVIEW_CONFIG, "leaf_skills": {_CORRECTNESS: _REVIEW_SKILL}},
-                               options=engine.StartOptions(auto_advance=False))
+    if indexed:
+        if sys.platform != "linux":
+            pytest.skip("Task MCP scope admission requires Linux or WSL2")
+        pytest.importorskip("mcp")
+        _import_project_skill(state, tmp_path)
+        config = {"project": "demo-proj", "workflow": "evidence-report", "goal": "Check", "mode": "task-mcp"}
+    else:
+        config = {**_REVIEW_CONFIG, "leaf_skills": {_CORRECTNESS: _REVIEW_SKILL}}
+    started = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
     directory = _store.run_dir(state, started["run_id"])
-    record, = started["admission"]["leaf_skills"][_CORRECTNESS]
-    member = directory / record["relative_path"] / "SKILL.md"
+    if indexed:
+        assert not started["admission"]["leaf_skills"]
+        assert started["admission"]["project_skill_index"]["root/author"][0]["name"] == "local-guide"
+        member = directory / "manifest/assets/leaf-skills/local-guide/SKILL.md"
+    else:
+        record, = started["admission"]["leaf_skills"][_CORRECTNESS]
+        member = directory / record["relative_path"] / "SKILL.md"
 
     def damage_after_reservation(event):
         if event["event"] == "leaf_dispatched" and member.exists():
@@ -7745,7 +7783,8 @@ def test_after_gate_settled_during_publication_drains_booked_independent_leaf(tm
     assert resumed["node_states"]["root/fast-b"]["last_run_id"] == booked
 
 
-def test_shell_free_hotspot_from_selected_review_packet(tmp_path):
+@pytest.mark.parametrize("inline", [False, True])
+def test_shell_free_hotspot_from_selected_review_packet(tmp_path, monkeypatch, inline):
     from fixtures.review_support import make_packet_source
 
     from ergora.development.review import packets
@@ -7759,13 +7798,86 @@ def test_shell_free_hotspot_from_selected_review_packet(tmp_path):
               "depends_on": [], "inputs": {"request": {"input": "request"}}}])
     doc["inputs"] = ["request"]
     workflow_definitions.import_bundle(state, write_bundle(tmp_path / "workflow", doc))
-    run = engine.start_run(state, raw_config={"project": "demo", "workflow": doc["id"], "goal": "Analyze the packet"},
-                           options=engine.StartOptions(review_packet=directory))
+    config = {"project": "demo", "workflow": doc["id"], "goal": "Analyze the packet"}
+    if inline:
+        import tempfile
+
+        client = pytest.importorskip("fastapi.testclient")
+        from ergora.interfaces.web import create_app
+
+        link = tmp_path / "linked-temp"
+        link.symlink_to(tmp_path, target_is_directory=True)
+        monkeypatch.setenv("TMPDIR", str(link))
+        monkeypatch.setattr(tempfile, "tempdir", None)
+        assert Path(tempfile.gettempdir()) == link
+        with client.TestClient(create_app(state.root), base_url="http://127.0.0.1", headers={"X-Ergora-Request": "1"}) as http:
+            url = "/api/autopilot/runs"
+            response = http.post(url, json={"config": config, "review_packet": json.loads((directory / "packet.json").read_bytes()),
+                                            "advance": False})
+            assert response.status_code == 200, response.text
+            run_id = response.json()["run_id"]
+            assert response.json()["node_states"]["root/scan"]["status"] != "completed"
+            advanced = http.post(f"{url}/{run_id}/advance")
+            assert advanced.status_code == 200, advanced.text
+            run = advanced.json()
+    else:
+        run = engine.start_run(state, raw_config=config, options=engine.StartOptions(review_packet=directory))
+    frozen = _store.run_dir(state, run["run_id"]) / "artifacts" / f"review-packet-{selected['packet_sha256'][:12]}"
+    assert (frozen / "packet.json").read_bytes() == (directory / "packet.json").read_bytes()
     assert run["pending_decision"]["kind"] == "final_acceptance"
     assert run["node_states"]["root/scan"]["status"] == "completed"
     binding = run["admission"]["tool_bindings"]["root/scan"]
-    assert binding["request"] == {"directory": str(directory), "packet_sha256": selected["packet_sha256"]}
+    assert binding["request"] == {"directory": str(frozen), "packet_sha256": selected["packet_sha256"]}
     assert not run["leaves"][0]["permissions"]["shell"]
+
+
+def test_hotspot_packets_survive_admission_rollback_and_share_only_identical_snapshots(tmp_path, monkeypatch):
+    from fixtures.review_support import make_packet_source
+
+    from ergora.development.review import packets
+
+    repo, _, options = make_packet_source(tmp_path)
+    state = State(tmp_path / "state")
+    projects.create(state, "demo", repo)
+    requests = {}
+    for name in ("first", "second"):
+        directory = tmp_path / name
+        options["requirements"].write_text(f"Review {name}")
+        selected = packets.prepare(repo, destination=directory, **options)
+        requests[name] = {"directory": str(directory), "packet_sha256": selected["packet_sha256"]}
+    duplicate = tmp_path / "duplicate"
+    duplicate.mkdir()
+    (duplicate / "packet.json").write_bytes((tmp_path / "first" / "packet.json").read_bytes())
+    requests["again"] = {**requests["first"], "directory": str(duplicate)}
+    doc = workflow_definition("packet-analysis", [
+        {"id": name, "operation": "tool", "capability": "review.hotspots",
+         "depends_on": [], "inputs": {"request": {"input": name}}} for name in requests
+    ])
+    doc["inputs"] = list(requests)
+    workflow_definitions.import_bundle(state, write_bundle(tmp_path / "workflow", doc))
+    config = {"project": "demo", "workflow": doc["id"], "goal": "Compare", "inputs": {"extra": requests}}
+    original = json.loads(json.dumps(config))
+    opts = engine.StartOptions(allowed_tools=("review.hotspots",), auto_advance=False)
+
+    def fail_manifest(*args, **kwargs):
+        raise OSError("Cannot publish manifest")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(workflow_definitions, "prepare_manifest", fail_manifest)
+        with pytest.raises(OSError, match="Cannot publish manifest"):
+            engine.start_run(state, raw_config=config, options=opts)
+    assert config == original and not engine.list_runs(state)
+    run = engine.start_run(state, raw_config=config, options=opts)
+    assert config == original
+    artifacts = _store.run_dir(state, run["run_id"]) / "artifacts"
+    assert len(list(artifacts.glob("review-packet-*"))) == 2
+    for name, request in requests.items():
+        binding = run["admission"]["tool_bindings"][f"root/{name}"]
+        frozen = artifacts / f"review-packet-{request['packet_sha256'][:12]}"
+        assert binding["intent"]["directory"] == binding["request"]["directory"] == str(frozen)
+        assert (frozen / "packet.json").read_bytes() == (Path(request["directory"]) / "packet.json").read_bytes()
+    advanced = engine.advance_run(state, run["run_id"])
+    assert all(node["status"] == "completed" for node in advanced["node_states"].values())
 
 
 def test_external_tool_action_requires_its_displayed_decision(tmp_path):
@@ -9013,9 +9125,13 @@ def test_prior_review_respects_explicit_model_delegation_and_leaf_routes(review_
         baseline = json.loads(capsys.readouterr().out)
         assert cli.main([*command, "--prior-review", first["run_id"]]) == 0
         followup = json.loads(capsys.readouterr().out)
-        assert followup["config"]["routing"] == baseline["config"]["routing"]
         routes = followup["admission"]["routes"]
-        assert routes == baseline["admission"]["routes"]
+        if "node_overrides" in routing:
+            active, = [d for d in followup["admission"]["diagnostics"] if d["code"] == "review_rotation_active"]
+            assert set(active["axes"]) == {r["path"] for r in routes} - {"root/architecture"}
+        else:
+            assert followup["config"]["routing"] == baseline["config"]["routing"]
+            assert routes == baseline["admission"]["routes"]
         assert next(row for row in routes if row["path"] == "root/architecture")["model"] == "gpt-custom-reviewer"
     # Unauthorized top-level provider switch and use_project_bindings must not be bypassed by automatic rotation.
     for blocked in ({"backend": "codex", "effort": "xhigh"}, {"use_project_bindings": True}):
@@ -9027,14 +9143,14 @@ def test_prior_review_respects_explicit_model_delegation_and_leaf_routes(review_
                     auto_advance=False, prior_review=first["run_id"], review_packet=candidate, codex_config=str(codex),
                 ),
             )
-    # Non-model node overrides (mode + timeout) preserve fields across automatic rotation.
+    # A mode and timeout override leaves that axis untouched.
     preserved = engine.start_run(
         state,
         raw_config={**config, "routing": {"node_overrides": {"root/architecture": {"mode": "text-only", "leaf_timeout_seconds": 600}}}},
         options=engine.StartOptions(auto_advance=False, prior_review=first["run_id"], review_packet=candidate),
     )
     arch = preserved["config"]["routing"]["node_overrides"]["root/architecture"]
-    assert arch["backend"] == "codex" and arch["mode"] == "text-only" and arch["leaf_timeout_seconds"] == 600
+    assert "backend" not in arch and arch["mode"] == "text-only" and arch["leaf_timeout_seconds"] == 600
     assert preserved["config"]["routing"]["backend_reason"] == "Automatic follow-up review model rotation"
 
 
@@ -9042,7 +9158,7 @@ def test_prior_review_respects_explicit_model_delegation_and_leaf_routes(review_
     "case",
     ["same-family", "renamed", "unknown", "declared-unknown", "partial", "incompatible-minimum", "custom-executable", "fallback-shifted"],
 )
-def test_automatic_swap_requires_two_families_and_complete_matching_history(case):
+def test_automatic_swap_uses_observed_history_and_compatible_targets_per_axis(case):
     codex = {"tool": "codex", "model": "gpt-6.3-astra", "reasoning_effort": "high" if case == "incompatible-minimum" else "xhigh"}
     other = (dict(codex, reasoning_effort="high") if case == "same-family" else
              {"tool": "codex", "model": "custom-reviewer", "reasoning_effort": "xhigh"} if case == "declared-unknown" else
@@ -9061,8 +9177,15 @@ def test_automatic_swap_requires_two_families_and_complete_matching_history(case
          "provenance": {"declared_model": other["model"], "effective_model": prior}},
     ]
     config = {"routing": {}}
-    engine._swap_review_models(config, graph, [{"reviews": reviews}])
-    assert config == {"routing": {}}
+    diagnostics = _provenance.rotate_review_models(config, graph, [{"reviews": reviews}])
+    if case in ("same-family", "declared-unknown", "custom-executable"):
+        assert config == {"routing": {}}
+        assert diagnostics[0]["code"] == "review_rotation_skipped"
+    else:
+        assert set(config["routing"]["node_overrides"]) == {"root/a"}
+        assert diagnostics[-1]["code"] == "review_rotation_active"
+        if case == "incompatible-minimum":
+            assert "root/b" in diagnostics[0]["axes"] and "invocation_minimum" in diagnostics[0]["message"]
     # Paired positive control: swapped declared_model with matching effective_model DOES rotate.
     if case == "fallback-shifted":
         matched = [
@@ -9070,7 +9193,7 @@ def test_automatic_swap_requires_two_families_and_complete_matching_history(case
             {"reviewer_instance": "root/b", "provenance": {"declared_model": codex["model"], "effective_model": other["model"]}},
         ]
         rotated = {"routing": {}}
-        engine._swap_review_models(rotated, graph, [{"reviews": matched}])
+        _provenance.rotate_review_models(rotated, graph, [{"reviews": matched}])
         assert rotated["routing"]["backend_reason"] == "Automatic follow-up review model rotation"
         assert rotated["routing"]["node_overrides"]["root/a"]["backend"] == "antigravity-cli"
         assert rotated["routing"]["node_overrides"]["root/b"]["backend"] == "codex"
@@ -9128,7 +9251,7 @@ def test_swap_review_models_rejects_wrong_workflow_and_nonboolean(tmp_path):
     assert disabled["routing"]["swap_review_models"] is False
     state, _ = _make_project(tmp_path)
     single = install_review_fork(state, tmp_path / "fork", single=True)
-    for workflow, message in [("dev-loop", "reviewer-only"), (single, "exactly two")]:
+    for workflow, message in [("dev-loop", "reviewer-only"), (single, "at least two eligible")]:
         with pytest.raises(ValueError, match=message):
             engine.start_run(state, raw_config={**_REVIEW_CONFIG, "workflow": workflow},
                              options=engine.StartOptions(auto_advance=False, swap_review_models=True))
@@ -9576,3 +9699,392 @@ def test_retry_failed_forwards_failure_diagnostic_to_factual_reviewer_and_verifi
     blind_done = engine.retry_failed_run(state, blind_run["run_id"], leaf_runner=fail_blind_once)
     assert blind_done["status"] in {"completed", "awaiting_acceptance"} and len(blind_tasks) == 2
     assert blind_tasks[0] == blind_tasks[1] and "SECRET_BLIND_DIAGNOSTIC_MARKER" not in blind_tasks[1]
+
+
+@pytest.mark.parametrize("block", ["allowed_backends", "host"])
+def test_review_rotation_distinguishes_auto_and_explicit_unavailability(review_candidates, monkeypatch, block):
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+
+    state, config, first, packet = review_candidates
+    candidate = packet(2)
+
+    def unavailable(self):
+        raise OSError("host unavailable")
+
+    if block == "host":
+        monkeypatch.setattr(AntigravityBackend, "check_invocation", unavailable)
+    routing = {"allowed_backends": [" codex ", "codex"]} if block == "allowed_backends" else {}
+    raw = {**config, "routing": routing}
+    start = {"auto_advance": False, "prior_review": first["run_id"], "review_packet": candidate}
+    run = engine.start_run(state, raw_config=raw, options=engine.StartOptions(**start))
+    skipped, = [d for d in run["admission"]["diagnostics"] if d["code"] == "review_rotation_skipped"]
+    assert len(skipped["axes"]) == 4 and block in skipped["message"] and "antigravity-cli" in skipped["message"]
+    assert {r["tool"] for r in run["admission"]["routes"]} == {"codex"}
+    if block == "allowed_backends":
+        assert run["config"]["routing"]["allowed_backends"] == ["codex"]
+        with pytest.raises(ValueError, match="blocked by routing.allowed_backends"):
+            engine.start_run(state, raw_config=raw, options=engine.StartOptions(auto_advance=False))
+    with pytest.raises(ValueError, match=r"^Explicit review rotation cannot be satisfied: Review rotation skipped .*requires at least two eligible families") as exc:
+        engine.start_run(state, raw_config=raw, options=engine.StartOptions(**start, swap_review_models=True))
+    assert block in str(exc.value)
+    blocked = {"allowed_backends": [] if block == "allowed_backends" else ["antigravity-cli"]}
+    with pytest.raises(ValueError, match="No permitted compatible reviewer route"):
+        engine.start_run(state, raw_config={**config, "routing": blocked}, options=engine.StartOptions(**start))
+
+
+def test_project_skill_scopes_eager_budget_and_run_opt_out(tmp_path, capsys, monkeypatch):
+    state, _ = _make_project(tmp_path)
+    for name, scope, activation, size in [
+        ("plain", "", "index", 1), ("matching", "{roles: [reviewer]}", "index", 1),
+        ("role", "{workflows: [engineering-review], roles: [writer, reviewer], leaves: [root/correctness]}", "eager", 1),
+        ("wrong-flow", "{workflows: [dev-loop], roles: [writer, reviewer], leaves: [root/correctness]}", "eager", 1),
+        ("wrong", "{roles: [writer], leaves: [root/correctness]}", "eager", 1),
+        ("huge", "{roles: [reviewer]}", "eager", 18000), ("manual", "{roles: [reviewer]}", "manual", 1),
+    ]:
+        source = tmp_path / name
+        source.mkdir()
+        (source / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Demo\nactivation: {activation}\n"
+                                         f"applies_to: {scope or '{}'}\n---\n{name} rule " + "x" * size)
+        skills.import_bundle(state, "demo-proj", source)
+    original_get = skills.get
+    resolved = []
+
+    def count_resolution(*args):
+        version = original_get(*args)
+        resolved.append(version["name"])
+        return version
+
+    cfg = {**_REVIEW_CONFIG, "mode": "text-only"}
+    with monkeypatch.context() as patch:
+        patch.setattr(skills, "get", count_resolution)
+        run = engine.start_run(state, raw_config=cfg, options=engine.StartOptions(auto_advance=False))
+    assert resolved.count("huge") == 1
+    profiles.save_profile(state, "opted-out", {**cfg, "project_skills": False})
+    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", "--profile", "opted-out",
+                     "--no-advance", "--project-skills", "--compact", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["config"]["project_skills"] is True
+    assert set(run["admission"]["leaf_skills"]) == {_CORRECTNESS}
+    record, = run["admission"]["leaf_skills"][_CORRECTNESS]
+    assert record["skill_id"] == "role"
+    for version in (None, run["workflow"]["version"]):
+        installed = engine.start_run(state, raw_config={**cfg, "workflow": run["workflow"]["id"], "workflow_version": version},
+                                     options=engine.StartOptions(auto_advance=False))
+        assert installed["admission"]["leaf_skills"] == run["admission"]["leaf_skills"]
+    skipped, = [d for d in run["admission"]["diagnostics"] if d["code"] == "project_skills_require_task_mcp"]
+    assert skipped["names"] == ["matching"]
+    capped, = [d for d in run["admission"]["diagnostics"] if d["code"] == "project_skill_budget_capped"]
+    assert capped["names"] == ["huge"]
+    graph = workflow_definitions.inspect_manifest(_store.run_dir(state, run["run_id"]) / "manifest", material=True)["composition"]
+    node = next(n for n in graph["instances"] if n["path"] == _CORRECTNESS)
+    assert "role rule" in node["prompt"] and "matching rule" not in node["prompt"]
+    assert "wrong-flow rule" not in node["prompt"]
+    profiles.save_profile(state, "review", cfg)
+    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", "--no-advance", "--profile", "review",
+                     "--no-project-skills", "--leaf-skill", f"{_CORRECTNESS}={record['selector']}"]) == 0
+    explicit = json.loads(capsys.readouterr().out)
+    assert explicit["admission"]["leaf_skills"] == run["admission"]["leaf_skills"]
+    assert [d["code"] for d in explicit["admission"]["diagnostics"] if d["code"].startswith("project_skill")] == ["project_skills_disabled"]
+
+
+def test_isolation_diagnostics_only_for_observed_reductions(tmp_path, monkeypatch, capsys):
+    from ergora.agents.backend_adapters.codex import CodexBackend
+    from ergora.autopilot import _isolation_hints, tool_nodes
+
+    state, _ = _make_project(tmp_path)
+    admission = {"execution_capabilities": {
+        "x": {"requested": "host", "effective": "host", "network_isolated": False},
+        "y": {"requested": "none", "effective": "host"}, "z": {"requested": "bwrap", "effective": "bwrap", "network_isolated": True},
+        "w": {"requested": "landlock", "effective": "landlock", "network_isolated": False},
+    }}
+    _isolation_hints.warn_degraded_isolation(admission)
+    assert not admission.get("diagnostics")
+    policy = CodexBackend.composition_policy
+
+    def reduced(self, mode):
+        value = policy(self, mode)
+        value["capabilities"]["backend_sandbox"].update(requested="bwrap", effective="landlock", network_isolated=False)
+        return value
+
+    monkeypatch.setattr(CodexBackend, "composition_policy", reduced)
+    run = engine.start_run(state, raw_config={**_REVIEW_CONFIG, "mode": "text-only"}, options=engine.StartOptions(auto_advance=False))
+    diag = run["admission"]["diagnostics"][-1]
+    assert diag["code"] == "isolation_degraded" and diag["severity"] == "warning"
+    assert engine.read_run_events(state, run["run_id"])["events"][0]["details"]["diagnostics"][-1] == diag
+    assert "isolation_degraded" in autopilot_cli.format_run_human(run)
+    bounded = {"diagnostics": [{"code": "evidence_defect", "severity": "error"}, {"code": "later"}, diag]}
+    summary = "\n".join(autopilot_cli.format_admission_lines(bounded, limits=autopilot_cli.AdmissionFormatLimits(max_diagnostics=1)))
+    assert summary.index("evidence_defect") < summary.index("isolation_degraded") and "+1 more diagnostics" in summary
+    stripped = {**run, "admission": {**run["admission"], "diagnostics": run["admission"]["diagnostics"][:-1]}}
+    manifest = _store.run_dir(state, run["run_id"]) / "manifest"
+    graph = workflow_definitions.inspect_manifest(manifest, material=True)["composition"]
+
+    def prompt(snapshot, leaf):
+        task = _tasks.build_leaf_task(snapshot, leaf)
+        return workflow_definitions.compile_input(graph, leaf["path"], task.content, run["config"]["budget"]["max_prompt_bytes"])[1]
+
+    for leaf in run["leaves"]:
+        rendered = prompt(run, leaf)
+        assert rendered == prompt(stripped, leaf)
+        assert b"isolation_degraded" not in rendered and diag["message"].encode() not in rendered
+    config = tmp_path / "isolation.json"
+    config.write_text(json.dumps({**_REVIEW_CONFIG, "mode": "text-only"}))
+    command = ["--home", str(state.root), "workflow", "autopilot", "start", str(config), "--no-advance"]
+    capsys.readouterr()
+    for flags in (["--json"], ["--json", "--stream"], ["--stream", "--stream-format", "ndjson"]):
+        assert cli.main([*command, *flags]) == 0
+        captured = capsys.readouterr()
+        assert json.loads(captured.out)["admission"]["diagnostics"][-1]["code"] == "isolation_degraded"
+        assert all(json.loads(line)["event"] for line in captured.err.splitlines())
+    record = {"binding": {"capability": "job.local", "intent": {"isolation": "auto_bwrap_or_fallback", "qualified_cpu_profile": "bwrap"}}}
+    outcome = tool_nodes._outcome(record, {"effective_isolation": "landlock", "network_isolated": False, "abi_version": 3})
+    run["node_states"]["job"] = {}
+    _scheduler._apply_observed_leaf_result(run, "job", outcome)
+    _scheduler._apply_observed_leaf_result(run, "job", outcome)
+    assert [d["code"] for d in run["admission"]["diagnostics"]].count("isolation_degraded") == 1
+    assert diag["observations"][-1]["phase"] == "worker" and diag["observations"][-1]["network_isolation_lost"]
+
+
+def test_review_rotation_uses_remaining_families_when_a_third_destination_is_blocked():
+    from ergora.agents import graph_bindings
+
+    bindings = [
+        {"tool": "codex", "model": "gpt-6.3-astra", "reasoning_effort": "high"},
+        {"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh"},
+        {"tool": "claude-code", "model": "claude-opus-4-6", "effort": "high"},
+    ]
+    graph = {"instances": [{"kind": "agent", "role": "reviewer", "path": f"root/{i}", "backend_request": b}
+                           for i, b in enumerate(bindings)]}
+    config = {"routing": {"allowed_backends": ["codex", "claude-code"], "swap_review_models": True}}
+    active, = _provenance.rotate_review_models(config, graph)
+    assert {path: row["to_backend"] for path, row in active["axes"].items()} == {
+        "root/0": "claude-code", "root/1": "claude-code", "root/2": "codex",
+    }
+
+    expected = {"backend": "claude-code", "model": "claude-opus-4-6", "effort": "high"}
+    assert config["routing"]["node_overrides"] == {
+        "root/0": expected, "root/1": expected,
+        "root/2": {"backend": "codex", "model": "gpt-6.3-astra", "effort": "high"},
+    }
+    routes = graph_bindings.RoundOptions("autopilot", 65536, leaf_routes=config["routing"]["node_overrides"])
+    selected = [graph_bindings.select_graph_leaf_binding({}, leaf, {}, routes)[0] for leaf in graph["instances"]]
+    assert selected == [bindings[2], bindings[2], bindings[0]]
+
+    # A pinned destination still supplies its declared family to untouched axes.
+    pinned = {"routing": {"node_overrides": {"root/2": {"mode": "text-only"}}, "swap_review_models": True,
+                          "allowed_backends": ["codex", "claude-code"]}}
+    partial, = _provenance.rotate_review_models(pinned, graph)
+    assert set(partial["axes"]) == {"root/0", "root/1"}
+    assert pinned["routing"]["node_overrides"] == {"root/0": expected, "root/1": expected, "root/2": {"mode": "text-only"}}
+
+
+@pytest.mark.parametrize("case", ["parallel", "serial", "write"])
+def test_reviewer_default_concurrency_requires_parallel_readonly_graph(tmp_path, case):
+    state, _ = _make_project(tmp_path)
+    ref = workflow_ref(agent_definitions.import_bundle(state, EXAMPLES / "agents/architecture-reviewer"), "agent")
+    a, b, c = (workflow_leaf(name, ref) for name in ("a", "b", "c"))
+    b["depends_on"] = ["a"]
+    c["depends_on"] = ["b" if case == "serial" else "a"]
+    doc = workflow_definition("review-test", [a, b, c])
+    if case == "write":
+        doc["permissions"]["write"] = ["workspace"]
+    workflow_definitions.import_bundle(state, write_bundle(tmp_path / "workflow", doc))
+    config = {**_REVIEW_CONFIG, "workflow": doc["id"], "mode": "text-only"}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    admission = run["admission"]
+    assert admission["configured_max_concurrency"] == admission["effective_max_concurrency"] == (4 if case == "parallel" else 2)
+
+
+def test_backend_allowlist_applies_outside_reviews(tmp_path):
+    state, _ = _make_project(tmp_path)
+    cfg = {"project": "demo-proj", "workflow": "evidence-report", "goal": "Analyze", "mode": "text-only"}
+    for bad in ("codez", "sqlite", "  ", 3):
+        with pytest.raises(ValueError, match="routing.allowed_backends"):
+            profiles.normalize_config({**cfg, "routing": {"allowed_backends": [bad]}})
+    with pytest.raises(ValueError, match="root/author: .*blocked by routing.allowed_backends"):
+        engine.start_run(state, raw_config={**cfg, "routing": {"allowed_backends": []}},
+                         options=engine.StartOptions(auto_advance=False))
+    assert not engine.list_runs(state)
+
+
+def test_explicit_rotation_respects_timeout_only_and_rejects_all_pinned_axes(tmp_path, capsys):
+    state, _ = _make_project(tmp_path)
+    cfg = {**_REVIEW_CONFIG, "mode": "text-only"}
+    opts = engine.StartOptions(auto_advance=False, swap_review_models=True)
+    override = {_CORRECTNESS: {"leaf_timeout_seconds": 600}}
+    rotated = engine.start_run(state, raw_config={**cfg, "routing": {"node_overrides": override}}, options=opts)
+    overrides = rotated["config"]["routing"]["node_overrides"]
+    assert overrides[_CORRECTNESS]["leaf_timeout_seconds"] == 600 and "backend" in overrides[_CORRECTNESS]
+    for routing in ({"backend": "codex"}, {"review_backend": "codex"}, {"node_overrides": overrides}):
+        with pytest.raises(ValueError, match="Explicit review rotation cannot be satisfied: routing overrides cover all reviewer axes"):
+            engine.start_run(state, raw_config={**cfg, "routing": routing}, options=opts)
+    profiles.save_profile(state, "pinned", {**cfg, "routing": {"review_backend": "codex"}})
+    command = ["--home", str(state.root), "workflow", "autopilot", "start", "--profile", "pinned",
+               "--no-advance", "--swap-review-models"]
+    for flags in (["--json", "--compact"], ["--stream", "--stream-format", "ndjson"], ["--json", "--format", "human"],
+                  ["--jso", "--format", "human"]):
+        assert cli.main([*command, *flags]) == 2
+        result = capsys.readouterr()
+        assert not result.out and "ERROR:" not in result.err
+        error = json.loads(result.err)
+        assert error["event"] == "error"
+        assert ("--json conflicts" if "human" in flags else "Explicit review rotation cannot be satisfied") in error["error"]
+    for flags in (["--json"], ["--jso"], ["--stream-format=ndjson"], ["--stream-for=ndjson"]):
+        assert cli.main([*command, *flags, "--max-concurrency", "invalid"]) == 2
+        assert "--max-concurrency" in json.loads(capsys.readouterr().err)["error"]
+
+
+def test_start_stream_format_uses_last_option_on_argument_error(capsys):
+    args = ["workflow", "autopilot", "start", "--stream-format", "ndjson", "--stream-format", "human"]
+    with pytest.raises(SystemExit) as exc:
+        cli.main([*args, "--max-concurrency", "invalid"])
+    assert exc.value.code == 2
+    assert "usage:" in capsys.readouterr().err
+
+
+def test_http_followup_review_accepts_only_inline_packet(review_candidates):
+    client = pytest.importorskip("fastapi.testclient")
+    from ergora.interfaces.web import create_app
+
+    state, config, first, packet = review_candidates
+    candidate = packet(2)
+    payload = {"config": config, "prior_review": first["run_id"]}
+    with client.TestClient(create_app(state.root), base_url="http://127.0.0.1", headers={"X-Ergora-Request": "1"}) as http:
+        url = "/api/autopilot/runs"
+        assert http.post(url, json={**payload, "review_packet": str(candidate)}).status_code == 422
+        response = http.post(url, json={**payload, "review_packet": json.loads((candidate / "packet.json").read_bytes())})
+        assert response.status_code == 200, response.text
+        followup = response.json()
+        assert followup["initial_context"]["prior_review"] == first["acceptance_report"]["review_ledger"]["rounds"]
+        assert followup["initial_context"]["review_packet"]["packet_sha256"] == hashlib.sha256((candidate / "packet.json").read_bytes()).hexdigest()
+        assert any(d["code"] == "review_rotation_active" for d in followup["admission"]["diagnostics"])
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Task MCP scope admission requires Linux or WSL2")
+@pytest.mark.parametrize("limit", ["bytes", "files"])
+def test_project_skill_manifest_caps_distinct_indexed_trees(tmp_path, limit):
+    pytest.importorskip("mcp")
+    state, _ = _make_project(tmp_path)
+    for name in ("first", "second"):
+        source = tmp_path / name
+        source.mkdir()
+        (source / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Demo\napplies_to: {{roles: [reviewer]}}\n---\nRead")
+        if limit == "bytes":
+            (source / "notes.md").write_bytes(b"x" * 5_010_000)
+        else:
+            for number in range(249 if name == "first" else 259):
+                (source / f"note-{number}.md").write_text("note")
+        skills.import_bundle(state, "demo-proj", source)
+    run = engine.start_run(state, raw_config={**_REVIEW_CONFIG, "mode": "task-mcp"}, options=engine.StartOptions(auto_advance=False))
+    index = run["admission"]["project_skill_index"]
+    assert len(index) == 4 and all([item["name"] for item in items] == ["first"] for items in index.values())
+    capped, = [d for d in run["admission"]["diagnostics"] if d["code"] == "project_skill_budget_capped"]
+    assert capped["names"] == ["second"]
+    trees = _store.run_dir(state, run["run_id"]) / "manifest/assets/leaf-skills"
+    assert {file.name for file in trees.iterdir()} == {"first", "bindings.json"}
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Task MCP scope admission requires Linux or WSL2")
+def test_overdeep_project_skill_does_not_evict_valid_review_skill(tmp_path):
+    pytest.importorskip("mcp")
+    state, _ = _make_project(tmp_path)
+    for name in ("alpha", "zulu"):
+        source = tmp_path / name
+        source.mkdir()
+        (source / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Demo\napplies_to: {{roles: [reviewer]}}\n---\nRead")
+        if name == "alpha":
+            nested = source.joinpath(*(["sub"] * 33))
+            nested.mkdir(parents=True)
+            (nested / "note.md").write_text("Too deep")
+        skills.import_bundle(state, "demo-proj", source)
+    run = engine.start_run(state, raw_config={**_REVIEW_CONFIG, "mode": "task-mcp"}, options=engine.StartOptions(auto_advance=False))
+    index = run["admission"]["project_skill_index"]
+    assert len(index) == 4 and all([item["name"] for item in items] == ["zulu"] for items in index.values())
+    capped, = [d for d in run["admission"]["diagnostics"] if d["code"] == "project_skill_budget_capped"]
+    assert capped["names"] == ["alpha"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Task MCP scope admission requires Linux or WSL2")
+def test_project_skill_byte_budget_prioritizes_later_leaf_over_role(tmp_path):
+    pytest.importorskip("mcp")
+    state, _ = _make_project(tmp_path)
+    config = {**_REVIEW_CONFIG, "mode": "task-mcp"}
+    opts = engine.StartOptions(auto_advance=False)
+    baseline = engine.start_run(state, raw_config=config, options=opts)
+    last = baseline["leaves"][-1]["path"]
+    for name, scope in (("general", "{roles: [reviewer]}"), ("specific", f"{{leaves: [{last}]}}")):
+        source = tmp_path / name
+        source.mkdir()
+        (source / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Demo\napplies_to: {scope}\n---\nRead")
+        (source / "notes.md").write_bytes(b"x" * 5_100_000)
+        skills.import_bundle(state, "demo-proj", source)
+    run = engine.start_run(state, raw_config=config, options=opts)
+    index = run["admission"]["project_skill_index"]
+    assert list(index) == [last] and [item["name"] for item in index[last]] == ["specific"]
+    capped, = [d for d in run["admission"]["diagnostics"] if d["code"] == "project_skill_budget_capped"]
+    assert capped["names"] == ["general"]
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_bundle_capacity_types(tmp_path, strict):
+    from ergora.storage.assets import MAX_TREE_BYTES, BundleCapacityError, inventory_tree
+
+    tree = tmp_path / "bundle"
+    (tree / "one" / "two").mkdir(parents=True)
+    for limit in ({"max_directories": 1}, {"max_depth": 1}):
+        with pytest.raises(BundleCapacityError, match="directory count or depth limit"):
+            inventory_tree(tree, reject_symlink_ancestors=strict, **limit)
+    with (tree / "large").open("wb") as stream:
+        stream.truncate(MAX_TREE_BYTES + 1)
+    with pytest.raises(BundleCapacityError, match="10 MB / 500 files"):
+        inventory_tree(tree, reject_symlink_ancestors=strict)
+
+
+def test_failed_worker_preserves_verified_isolation_loss_through_recovery(tmp_path):
+    from ergora.agents import job_tool
+    from ergora.autopilot import tool_nodes
+    from ergora.runtime.jobs import JobHandle, JobObservation
+    from ergora.runtime.jobs.contract import resource_name
+    from ergora.storage.assets import write_immutable_record
+
+    state, _ = _make_project(tmp_path)
+    operation = "a" * 32
+    request = {"isolation": "auto_bwrap_or_fallback", "command": ["false"], "timeout_seconds": 5}
+    intent = {**request, "qualified_cpu_profile": "bwrap", "provider": "local"}
+    leaf = {"path": "root/job", "capability": "job.local", "depends_on": []}
+    bindings = {"root/job": {"capability": "job.local", "intent": intent, "request": request}}
+    run = {"run_id": "a" * 16, "project": "demo-proj", "project_revision": 1, "manifest_digest": "b" * 64,
+           "round": 1, "config": {}, "admission": {"tool_bindings": bindings, "tool_clock": tool_nodes.grant_clock(60)},
+           "node_states": {"root/job": {}}}
+    run_dir = _store.run_dir(state, run["run_id"], create=True)
+    write_immutable_record(run_dir / "tool-grant.json", {
+        "run_id": run["run_id"], "manifest_digest": run["manifest_digest"], "project_revision": 1,
+        "bindings": bindings, "clock": run["admission"]["tool_clock"],
+    })
+    source = run_dir / "inputs" / operation
+    source.mkdir(parents=True)
+    record = tool_nodes.request(state, run, leaf, operation)
+    entry = {"input_dir": str(source), "input_digest": tool_nodes.prepare(source, record)["digest"],
+             "round": 1, "agent_run_id": operation}
+    identity = tool_nodes.dispatch_identity(record)
+    directory = state.root / "graph-jobs" / operation
+    worker = directory / resource_name(operation, "job")
+    worker.mkdir(parents=True)
+    write_immutable_record(directory / "intent.json", identity)
+    controls = {"effective_isolation": "landlock", "network_isolated": False, "abi_version": 3,
+                "handled_access_fs": landlock.FS_TRUNCATE, "confinement_enforced": True,
+                "device_control": "host", "verifier_sha256": "a" * 64}
+    raw = json.dumps(controls).encode()
+    (worker / "isolation.json").write_bytes(raw)
+    handle = JobHandle("local", operation, "job", "uid")
+    terminal = job_tool._terminal(state, identity, None, directory, handle, JobObservation("failed", 1))
+    assert terminal["status"] == "failed" and terminal["execution_controls"]["abi_version"] == 3
+    outcome = tool_nodes.reconcile(state, run, leaf, entry)
+    _scheduler._apply_observed_leaf_result(run, "root/job", outcome)
+    assert run["node_states"]["root/job"]["status"] == "failed"
+    diag, = run["admission"]["diagnostics"]
+    assert diag["code"] == "isolation_degraded"
+    assert diag["observations"] == [{"path": "root/job", "phase": "worker", "requested": "bwrap",
+                                     "effective": "landlock", "network_isolation_lost": True, "abi_version": 3}]
+    (worker / "isolation.json").write_bytes(raw + b" ")
+    with pytest.raises(ValueError, match="Failed Job execution controls"):
+        job_tool.observe(state, identity, request)

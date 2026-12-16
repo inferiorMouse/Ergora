@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Query
@@ -10,6 +13,7 @@ from fastapi.responses import JSONResponse
 from pydantic import ConfigDict, Field
 
 from ergora.autopilot import engine, profiles, supervisor
+from ergora.development.review import packets
 from ergora.interfaces.http_models import Payload
 from ergora.storage.state import State
 
@@ -35,6 +39,10 @@ class StartRunPayload(AutopilotPayload):
     mode: Literal["text-only", "task-mcp"] | None = None
     inactivity_timeout_seconds: int | None = Field(default=None, ge=1, le=86_400)
     max_concurrency: int | None = Field(default=None, ge=profiles.MIN_MAX_CONCURRENCY, le=profiles.MAX_MAX_CONCURRENCY)
+    project_skills: bool | None = None
+    swap_review_models: bool | None = None
+    prior_review: str | None = None
+    review_packet: dict[str, Any] | None = None
     leaf_skills: dict[str, str | list[str]] | None = None
     human_gates: list[str] = Field(default_factory=list, max_length=128)
     auto_accept: bool | None = None
@@ -141,9 +149,15 @@ def _start_run_action(state: State, body: StartRunPayload) -> dict[str, Any]:
         raw_config = _parse_inline_content(body.content, body.format)
     else:
         raw_config = body.config
-    overrides = body.model_dump(exclude_unset=True, exclude={"profile", "config", "content", "format", "advance"})
-    options = engine.bind_start_options(overrides, auto_advance=body.advance)
-    run = engine.start_run(state, profile_name=profile_name, raw_config=raw_config, options=options)
+    overrides = body.model_dump(exclude_unset=True, exclude={"profile", "config", "content", "format", "advance", "review_packet"})
+    with ExitStack() as staging:
+        if body.review_packet is not None:
+            # HTTP accepts packet content only. The same packet reader and candidate checks run at admission.
+            directory = Path(staging.enter_context(TemporaryDirectory(dir=state.root.resolve())))
+            (directory / "packet.json").write_bytes(packets.encode(body.review_packet))
+            overrides["review_packet"] = directory
+        options = engine.bind_start_options(overrides, auto_advance=body.advance)
+        run = engine.start_run(state, profile_name=profile_name, raw_config=raw_config, options=options)
     return _run_payload(state, run)
 
 

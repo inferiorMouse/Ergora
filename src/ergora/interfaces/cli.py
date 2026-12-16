@@ -8,8 +8,9 @@ import signal
 import stat
 import sys
 from contextlib import suppress
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 
 import ergora.agents.backends as agent_backends
 import ergora.agents.invocation as agents
@@ -28,6 +29,7 @@ import ergora.improvement.research as research
 import ergora.improvement.skill_adoption as skills
 import ergora.interfaces.autopilot_cli as autopilot_cli
 import ergora.interfaces.cluster_cli as cluster_cli
+import ergora.interfaces.command_completion as completion
 import ergora.interfaces.exp_cli as exp_cli
 import ergora.interfaces.review_cli as review_cli
 import ergora.interfaces.routing_cli as routing_cli
@@ -47,7 +49,6 @@ from ergora.agents import (
 )
 from ergora.configuration import role_contracts
 from ergora.configuration import validation as contracts
-from ergora.interfaces.command_completion import CommandCompletionError, resolve_command_argv
 from ergora.storage.state import State, resolve_home
 from ergora.storage.urls import direct_https, parse_http_url
 
@@ -746,12 +747,16 @@ def _register_skill_parser(commands) -> None:
     skill = commands.add_parser("skill", help="Import, evaluate, adopt and roll back Agent Skills")
     skill.set_defaults(command="skill")
     operations = skill.add_subparsers(dest="operation", required=True)
-    for name in ("import", "list", "export", "adopt", "rollback"):
+    for name in ("import", "list", "export", "adopt", "rollback", "activate", "deactivate"):
         operation = operations.add_parser(name)
         operation.add_argument("project")
         if name == "import":
             operation.add_argument("directory", type=Path)
             operation.add_argument("--hypothesis", default="Imported candidate")
+        if name in ("activate", "deactivate"):
+            operation.add_argument("name")
+            operation.add_argument("--reason")
+            operation.add_argument("--expected-revision", type=int)
         if name in ("export", "rollback"):
             if name == "rollback":
                 operation.add_argument("name")
@@ -852,8 +857,23 @@ def _command_group(commands, name, help_text, registrars) -> None:
         register(actions)
 
 
+_structured_errors = ContextVar("structured_errors", default=False)
+
+
+def _structured_start(parser, argv: tuple[str, ...]) -> bool:
+    options = completion.command_options(parser, argv, ("workflow", "autopilot", "start"))
+    return "json" in options or options.get("stream_format") == "ndjson"
+
+
+class _CommandParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        if _structured_errors.get():
+            raise ValueError(message)
+        super().error(message)
+
+
 def parser() -> argparse.ArgumentParser:
-    result = argparse.ArgumentParser(prog="ergora", description="Run and manage project workflows")
+    result = _CommandParser(prog="ergora", description="Run and manage project workflows")
     result.add_argument("--version", action="version", version=__version__)
     result.add_argument("--home", type=Path, help="Set the persistent state directory")
     commands = result.add_subparsers(dest="group", required=True, metavar="COMMAND", title="commands")
@@ -1546,10 +1566,19 @@ def _handle_memory(args) -> int:
     return _emit(operations[args.operation]())
 
 
+def _import_skill(state, args):
+    version = skill_assets.import_bundle(state, args.project, args.directory, args.hypothesis)
+    heads = skill_assets.versions(state, args.project, heads_only=True)["active"]
+    return {**version, "active_head": any(h["active"] and h["digest"] == version["digest"] for h in heads),
+            "applies_to": version.get("applies_to", {}), "hint": skill_assets.import_hint(version)}
+
+
 def _handle_skill(args) -> int:
     state = State(args.home)
     operations = {
-        "import": lambda: skill_assets.import_bundle(state, args.project, args.directory, args.hypothesis),
+        "import": lambda: _import_skill(state, args),
+        "activate": lambda: skill_assets.activate(state, args.project, args.name, args.reason, expected_revision=args.expected_revision),
+        "deactivate": lambda: skill_assets.deactivate(state, args.project, args.name, args.reason, expected_revision=args.expected_revision),
         "list": lambda: {**skill_assets.versions(state, args.project), "available_shared_skills": workflow_definitions.bundled_skill_ids()},
         "export": lambda: skill_assets.export(state, args.project, args.digest, args.destination),
         "adopt": lambda: skills.adopt(state, args.project, args.baseline_run, args.candidate_run,
@@ -1720,8 +1749,8 @@ def _write_stderr_error(message: str) -> None:
 
 def _resolve_argv(command_parser: argparse.ArgumentParser, argv: list[str]) -> tuple[str, ...]:
     try:
-        return resolve_command_argv(command_parser, argv).argv
-    except CommandCompletionError as error:
+        return completion.resolve_command_argv(command_parser, argv).argv
+    except completion.CommandCompletionError as error:
         try:
             command_parser.error(str(error))
         except BrokenPipeError:
@@ -1741,6 +1770,8 @@ def _flush_exit_streams(original_stdout: Any) -> None:
 
 
 def _dispatch_parsed(command_parser: argparse.ArgumentParser, resolved_argv: tuple[str, ...]) -> int:
+    structured = _structured_start(command_parser, resolved_argv)
+    token = _structured_errors.set(structured)
     original_stdout = sys.stdout
     if original_stdout is not None:
         sys.stdout = cast(Any, _GuardedStdout(original_stdout))
@@ -1756,9 +1787,13 @@ def _dispatch_parsed(command_parser: argparse.ArgumentParser, resolved_argv: tup
         _flush_exit_streams(original_stdout)
         raise
     except (ValueError, OSError, RuntimeError) as error:
-        _write_stderr_error(f"ERROR: {error}")
+        if structured:
+            _write_stderr_error(json.dumps({"event": "error", "error": str(error)}, ensure_ascii=False))
+        else:
+            _write_stderr_error(f"ERROR: {error}")
         return 2
     finally:
+        _structured_errors.reset(token)
         sys.stdout = original_stdout
 
 

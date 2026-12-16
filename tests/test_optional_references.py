@@ -2,8 +2,11 @@
 
 import asyncio
 import hashlib
+import importlib.util
 import json
 import os
+import subprocess
+import sys
 from copy import deepcopy
 from pathlib import Path
 
@@ -11,15 +14,19 @@ import pytest
 from fixtures.git_support import init_git_repo
 
 from ergora.agents import mcp as task_mcp
-from ergora.agents import mcp_audit, mcp_resources, mcp_scope, mcp_view
+from ergora.agents import mcp_audit, mcp_resources, mcp_scope, mcp_view, run_delivery
 from ergora.autopilot import _agent_receipts, engine, observer_input
 from ergora.configuration import projects
 from ergora.configuration import validation as contracts
 from ergora.definitions import skills, workflows
-from ergora.evidence import mcp_cleanup
+from ergora.evidence import agent_sources, mcp_cleanup
 from ergora.improvement import retrospectives
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import State
+
+requires_task_mcp = pytest.mark.skipif(
+    sys.platform != "linux" or importlib.util.find_spec("mcp") is None, reason="Native Task MCP requires Linux or WSL2 and the MCP SDK",
+)
 
 
 def _write_skill(directory: Path, name: str, *, optional_refs: list[str] | None = None,
@@ -114,6 +121,31 @@ def test_metadata_and_retrospective_reject_missing_and_symlinked_optional_refere
             skills.metadata(sym_root)
 
 
+def _check_optional_listing(view, card_a_uri, card_empty_uri, mandatory_uri):
+    # Compact (<65536B) MCP tool metadata also surfaces optional_reference=true guidance for Antigravity scopes.
+    if importlib.util.find_spec("mcp") is not None:
+        tools = asyncio.run(task_mcp._build_server(view).list_tools())
+        descriptions = {tool.name: tool.description or "" for tool in tools}
+        assert "optional_reference=true" in descriptions["list"]
+        assert "optional_reference=true" in descriptions["read"]
+
+    listed, offset = [], 0
+    while offset is not None:
+        page = view.list(offset=offset)
+        listed.extend(page["files"])
+        offset = page["next_offset"]
+    by_uri = {item["uri"]: item for item in listed}
+    assert by_uri[card_a_uri]["inlined_in_prompt"] is False and by_uri[card_a_uri]["optional_reference"] is True
+    assert by_uri[card_empty_uri]["inlined_in_prompt"] is False and by_uri[card_empty_uri]["optional_reference"] is True
+    assert by_uri[mandatory_uri]["inlined_in_prompt"] is False and "optional_reference" not in by_uri[mandatory_uri]
+
+    # Observable read paging: reading mandatory.md drops required_remaining to 0 without counting optional cards.
+    card_page = view.read(card_a_uri, start_line=2, end_line=2)
+    assert card_page["content"] == "Line two detail.\n" and "unread_ranges" not in card_page
+    mand_page = view.read(mandatory_uri)
+    assert mand_page["required_remaining"] == 0 and mand_page["next_required"] is None
+
+
 def test_project_skill_optional_references_end_to_end_scope_audit_and_text_only(tmp_path):
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
@@ -195,27 +227,7 @@ def test_project_skill_optional_references_end_to_end_scope_audit_and_text_only(
     scope_doc = json.loads(scope_path.read_text(encoding="utf-8"))
     view = mcp_view.ResourceView.load(scope_path, frozen["sha256"])
 
-    # Compact (<65536B) MCP tool metadata also surfaces optional_reference=true guidance for Antigravity scopes.
-    tools = asyncio.run(task_mcp._build_server(view).list_tools())
-    descriptions = {tool.name: tool.description or "" for tool in tools}
-    assert "optional_reference=true" in descriptions["list"]
-    assert "optional_reference=true" in descriptions["read"]
-
-    listed, offset = [], 0
-    while offset is not None:
-        page = view.list(offset=offset)
-        listed.extend(page["files"])
-        offset = page["next_offset"]
-    by_uri = {item["uri"]: item for item in listed}
-    assert by_uri[card_a_uri]["inlined_in_prompt"] is False and by_uri[card_a_uri]["optional_reference"] is True
-    assert by_uri[card_empty_uri]["inlined_in_prompt"] is False and by_uri[card_empty_uri]["optional_reference"] is True
-    assert by_uri[mandatory_uri]["inlined_in_prompt"] is False and "optional_reference" not in by_uri[mandatory_uri]
-
-    # Observable read paging: reading mandatory.md drops required_remaining to 0 without counting optional cards.
-    card_page = view.read(card_a_uri, start_line=2, end_line=2)
-    assert card_page["content"] == "Line two detail.\n" and "unread_ranges" not in card_page
-    mand_page = view.read(mandatory_uri)
-    assert mand_page["required_remaining"] == 0 and mand_page["next_required"] is None
+    _check_optional_listing(view, card_a_uri, card_empty_uri, mandatory_uri)
 
     mand_sha = scope_doc["files"][mandatory_uri]["sha256"]
     card_a_sha = scope_doc["files"][card_a_uri]["sha256"]
@@ -243,7 +255,7 @@ def test_project_skill_optional_references_end_to_end_scope_audit_and_text_only(
     assert set(verified_zero_opt["attachments"]) == {mandatory_uri}
     assert "optional_references_read" not in verified_zero_opt
 
-    # 3) Overlapping, repeated, and disjoint optional reads compute exact merged union bytes; empty file records read_bytes=0.
+    # 3) Overlapping, repeated, and disjoint optional reads compute exact merged union bytes; empty files expose no bytes.
     overlap_start = slice_offset + 5
     overlap_len = 15  # extends 3 bytes past slice_offset + slice_len
     disjoint_start = card_a.index(b"Line four")
@@ -260,7 +272,6 @@ def test_project_skill_optional_references_end_to_end_scope_audit_and_text_only(
     )
     assert verified_merged["optional_references_read"] == {
         card_a_uri: {"sha256": card_a_sha, "size": len(card_a), "read_bytes": expected_union},
-        card_empty_uri: {"sha256": card_empty_sha, "size": 0, "read_bytes": 0},
     }
 
     # 4) Tampered/missing native delivery digest on an optional reference read fails closed.
@@ -271,6 +282,7 @@ def test_project_skill_optional_references_end_to_end_scope_audit_and_text_only(
         )
 
 
+@requires_task_mcp
 def test_optional_only_workspace_writer_retains_mcp_receipt_and_text_only_permits_optional_only(tmp_path):
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
@@ -380,6 +392,14 @@ def test_operator_evidence_and_non_reference_cannot_spoof_optional_reference():
         "path": "leaf-skills/demo",
         "uri": f"definitions/shared-skills/demo/{'c' * 64}",
     }
+    indexed = {**shared_source, "indexed_skill": True}
+    for uri in (indexed["uri"], indexed["uri"] + "/", indexed["uri"] + "-other/SKILL.md"):
+        assert not mcp_resources.is_optional_reference(uri, {"sources": [indexed]})
+    assert not mcp_resources.is_optional_reference(def_source["uri"] + "/references/card.md",
+                                                    {"sources": [{**def_source, "indexed_skill": True}]})
+    schema = {**mcp_cleanup.SCOPE_SCHEMA["$defs"]["definitionSource"], "$defs": mcp_cleanup.SCOPE_SCHEMA["$defs"]}
+    with pytest.raises(ValueError, match="optional_reference.*dependency"):
+        contracts.validate({k: v for k, v in indexed.items() if k != "optional_reference"}, schema, "definitionSource")
     # Nested assets/references/, non-references/, trailing slash, and unrelated roots are all rejected.
     for spoofed_uri, source in (
         ("definitions/agent/demo/1.0.0/skills/demo/assets/template.md", def_source),
@@ -400,3 +420,350 @@ def test_operator_evidence_and_non_reference_cannot_spoof_optional_reference():
     assert mcp_resources.is_optional_reference(emb_ref, {"sources": [def_source, mandatory_source]}) is False
     assert mcp_resources.is_required_attachment(emb_ref, {"sources": [def_source, mandatory_source]}) is True
     assert mcp_resources.is_required_attachment(emb_ref, {"sources": [def_source]}) is False
+
+
+def _report_run(state, **overrides):
+    config = {"project": "demo", "workflow": "evidence-report", "goal": "Analyze", "mode": "task-mcp",
+              "routing": {"node_overrides": {"root/author": {
+                  "backend": "codex", "model": "gpt-6.3-astra", "effort": "high"}}}}
+    return engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False, **overrides))
+
+
+@requires_task_mcp
+def test_default_project_skill_catalog_is_frozen_optional_and_exposure_requires_a_read(tmp_path):
+    from ergora.autopilot import _admission, _incident_projection, _store
+
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {"README.md": "demo\n"}, message="init")
+    projects.create(state, "demo", repo)
+    source = _write_skill(tmp_path / "local-guide", "local-guide",
+                          extra_files={"references/hint.md": b"Hint", "assets/example.txt": b"Example"})
+    (source / "SKILL.md").write_text("---\nname: local-guide\ndescription: |\n  Alpha\n  Beta\n---\n" + "private body" * 20000)
+    doc = skills.import_bundle(state, "demo", source)
+    path, prefix = "root/author", f"definitions/shared-skills/local-guide/{doc['digest']}"
+    run = _report_run(state)
+    index = run["admission"]["project_skill_index"]
+    assert index == {path: [{"name": "local-guide", "digest": doc["digest"], "uri_prefix": prefix}]}
+    assert not run["admission"]["leaf_skills"] and path in run["admission"]["optional_skill_references"]
+    assert path not in run["admission"]["mandatory_skill_attachments"]
+    directory = _store.run_dir(state, run["run_id"])
+    manifest = directory / "manifest"
+    checked = workflows.inspect_manifest(manifest, material=True)
+    skills.deactivate(state, "demo", "local-guide")
+    assert not _report_run(state)["admission"].get("project_skill_index")
+    _admission.verify_leaf_skill_bindings(checked, run)
+    forged = deepcopy(run)
+    forged["admission"]["project_skill_index"][path][0]["uri_prefix"] += "-forged"
+    with pytest.raises(ValueError, match="project_skill_index"):
+        _admission.verify_leaf_skill_bindings(checked, forged)
+    attempt = "8" * 32
+    destination = directory / (attempt + ".input")
+    workflows.prepare_input_from_manifest(manifest, path, b"Inspect", destination, 65536,
+                                          inventory_root=directory, manifest_digest=checked["digest"])
+    prompt = (destination / "prompt.txt").read_text()
+    assert f"- local-guide: Alpha Beta [Task MCP: {prefix}/SKILL.md]" in prompt
+    assert "private body" not in prompt and prompt.count(prefix) == 1
+    scope_path = directory / (attempt + ".scope.json")
+    prepared = workflows.inspect_input(destination, material=True)
+    mcp_scope.freeze(prepared, attempt, scope_path, max_response_bytes=9216)
+    scope = json.loads(scope_path.read_bytes())
+    for rel in ("SKILL.md", "references/hint.md", "assets/example.txt"):
+        uri = f"{prefix}/{rel}"
+        details = scope["files"][uri]
+        assert details["sources"][0]["indexed_skill"] and details["sources"][0]["optional_reference"]
+        assert not mcp_resources.is_inlined_in_prompt(uri, details) and mcp_resources.is_optional_reference(uri, details)
+    artifact = prefix + "/SKILL.md"
+    data = scope["files"][artifact]
+    event = _read_event(attempt, artifact, data["sha256"], data["size"], 0, 50, "a" * 64)
+    reads = mcp_audit.verify_reads(scope, _audit_bytes(scope, [event]), delivered_output_digests=frozenset({"a" * 64}))
+    assert set(reads["optional_references_read"]) == {artifact}
+    projection = _incident_projection.project_non_completed_incident(State(state.root, read_only=True), directory, run)
+    expected = {path: {"local-guide": doc["digest"]}}
+    assert projection["skill_digests"] == {} and projection["indexed_skills_unread"] == expected
+    eof = _read_event(attempt, artifact, data["sha256"], data["size"], data["size"], 0, "b" * 64)
+    empty = mcp_audit.verify_reads(scope, _audit_bytes(scope, [eof]), delivered_output_digests=frozenset({"b" * 64}))
+    assert "optional_references_read" not in empty
+    _incident_projection._project_index_reads(projection, index, {attempt: {"node": path, **empty}})
+    assert projection["skill_digests"] == {} and projection["indexed_skills_unread"] == expected
+    _incident_projection._project_index_reads(projection, index, {attempt: {"node": "root/other", **reads}})
+    assert projection["skill_digests"] == {}
+    _incident_projection._project_index_reads(projection, index, {attempt: {"node": path, **reads}})
+    assert projection["skill_digests"] == expected and projection["indexed_skills_unread"] == {}
+
+
+@pytest.mark.parametrize("description", ["Short", "字" * 255])
+@requires_task_mcp
+def test_project_skill_index_orders_scoped_heads_and_caps_by_count_and_utf8(tmp_path, description):
+    from ergora.autopilot import _store
+
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {"README.md": "demo\n"}, message="init")
+    projects.create(state, "demo", repo)
+    for name in [*(f"guide-{i:02}" for i in range(13)), "role", "specific"]:
+        source = tmp_path / name
+        source.mkdir()
+        scope = {"specific": "leaves: [author]", "role": "roles: [implementer]"}.get(name, "")
+        (source / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {description}\napplies_to: {{{scope}}}\n---\nBody")
+        skills.import_bundle(state, "demo", source)
+    baseline = _report_run(state, project_skills=False)
+    run = _report_run(state)
+    names = [item["name"] for item in run["admission"]["project_skill_index"]["root/author"]]
+    assert names[:2] == ["specific", "role"] and names[2:] == sorted(names[2:])
+    assert len(names) == 12 if description == "Short" else 2 < len(names) < 12
+    capped, = [d for d in run["admission"]["diagnostics"] if d["code"] == "project_skill_index_capped"]
+    assert len(capped["names"]) == 15 - len(names)
+
+    def size(record):
+        checked = workflows.inspect_manifest(_store.run_dir(state, record["run_id"]) / "manifest", material=True)
+        return checked["composition"]["usage"]["material_bytes"]
+
+    assert 0 < size(run) - size(baseline) <= 4096
+
+
+def _interrupt_provider(argv, failure):
+    program = argv[2].rsplit("print(json.dumps(", 1)[0]
+    if failure == "before-init":
+        program = program[:program.index("print(json.dumps(init_ev")] + program[program.index("p = subprocess.Popen"):]
+    elif failure == "before-done":
+        program = program[:program.index("print(json.dumps({'event': 'step_update'", program.index("out :="))] + (
+            "None) for i, u in enumerate(req_uris)]; p.stdin.close(); p.wait(); "
+        )
+    elif failure == "wrong-output":
+        program = program.replace("'output': out", "'output': '{}'")
+    elif failure == "foreign-step":
+        program = program.replace("'conversation_id': cid, 'step_type': 'tool'",
+                                  "'conversation_id': 'another-turn', 'step_type': 'tool'")
+    elif failure == "partial":
+        program += """import os, signal; print('{"event":', end='', flush=True); os.kill(os.getpid(), signal.SIGKILL); """
+    argv[2] = program + "sys.exit(1)"
+
+
+def _sealed_stdout(state, original):
+    stdout = state.root / "runs" / original / "stdout.txt"
+    raw = stdout.read_bytes()
+    digest = agent_sources.record(state, "demo", original)["telemetry"]["source_sha256"]
+    assert digest == hashlib.sha256(raw).hexdigest()
+    return stdout, raw
+
+
+def _reject_edited_transcript(state, run, original):
+    stdout, raw = _sealed_stdout(state, original)
+    events = engine.read_run_events(state, run["run_id"])["events"]
+    dispatch, = [e["details"] for e in events if e["event"] == "leaf_dispatched" and e["details"]["agent_run_id"] == original]
+    stdout.write_bytes(b" " + raw)
+    try:
+        with pytest.raises(ValueError, match="native read transcript"):
+            if agent_sources.record(state, "demo", original)["status"] == "failed":
+                run_delivery.verified_failed_reads(state, "demo", run["run_id"], dispatch)
+            else:
+                run_delivery.verify_task_mcp_receipt(
+                    state, "demo", original, instance=dispatch["node"], input_digest=dispatch["input_digest"],
+                    parent_run_id=run["run_id"], dispatch_round=dispatch["round"], grant_sha256=dispatch.get("grant_sha256"),
+                )
+        if run["status"] == "completed":
+            with pytest.raises(ValueError, match="transcript|telemetry|original attempt"):
+                observer_input.read_incident_projection(state, run["run_id"])
+        else:
+            rejected = observer_input.read_incident_projection(state, run["run_id"])
+            assert rejected["completeness"] == "incomplete"
+            assert "seen" not in rejected["skill_digests"].get("root/author", {})
+    finally:
+        stdout.write_bytes(raw)
+
+
+@requires_task_mcp
+@pytest.mark.usefixtures("source_task_mcp")
+@pytest.mark.parametrize("failure", [None, "incomplete", "exit", "before-init", "before-done", "partial", "manual",
+                                     "wrong-output", "foreign-step"])
+def test_native_index_reads_survive_failure_and_retry(tmp_path, monkeypatch, failure):
+    from fixtures.autopilot_support import install_reader, workspace_reply
+
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {"README.md": "demo\n"}, message="init")
+    projects.create(state, "demo", repo)
+    workflow = install_reader(state, tmp_path, "author")
+    path = "root/author"
+    versions = {name: skills.import_bundle(state, "demo", _write_skill(tmp_path / name, name))["digest"]
+                for name in ("seen", "unseen")}
+    config = {"project": "demo", "workflow": workflow, "goal": "Analyze", "mode": "task-mcp",
+              "auto_accept": failure != "manual", "routing": {"node_overrides": {path: {
+                  "backend": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh"}}}}
+    mandatory = []
+    if failure == "incomplete":
+        tree = _write_skill(tmp_path / "required", "required", extra_files={"references/check.txt": b"Check"})
+        digest = skills.import_bundle(state, "demo", tree)["digest"]
+        config["leaf_skills"] = {path: [skills.project_selector("required", digest)]}
+        mandatory = [{"path": f"definitions/shared-skills/required/{digest}/references/check.txt"}]
+    calls = []
+
+    def command(self, request):
+        argv, stdin = workspace_reply(request, {"summary": "Done", "artifacts": {"response": "Analyzed"}})
+        reads = mandatory if calls else [{"path": f"definitions/shared-skills/seen/{versions['seen']}/SKILL.md"}]
+        if failure == "before-init":
+            reads = []
+        argv[4] = json.dumps(reads)
+        if failure and failure != "incomplete" and not calls:
+            _interrupt_provider(argv, failure)
+        calls.append(reads)
+        return argv, stdin
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    run = engine.start_run(state, raw_config=config)
+    assert run["status"] == ("failed" if failure else "completed"), run["node_states"]
+
+    def check():
+        projection = observer_input.read_incident_projection(State(state.root, read_only=True), run["run_id"])
+        assert projection["workflow_digest"], projection
+        if failure in ("before-init", "before-done", "wrong-output"):
+            assert "seen" not in projection["skill_digests"].get(path, {})
+            assert projection["indexed_skills_unread"] == {path: versions}
+        else:
+            assert projection["skill_digests"].get(path, {}).get("seen") == versions["seen"], str(projection)
+            assert "unseen" not in projection["skill_digests"][path]
+            assert projection["indexed_skills_unread"] == {path: {"unseen": versions["unseen"]}}
+        return projection
+
+    original = run["node_states"][path]["last_run_id"]
+    if failure in ("wrong-output", "foreign-step"):
+        stdout, raw = _sealed_stdout(state, original)
+        event = json.loads(raw.splitlines()[-1])
+        step = event["step_update"]
+        assert step["state"] == "DONE" and step["tool_name"] == "mcp_ergora_task_read"
+        read = AntigravityBackend.native_read_output_digests
+        if failure == "foreign-step":
+            assert step["conversation_id"] != event["conversation_id"]
+            with pytest.raises(ValueError, match="step_update belongs to an unknown conversation"):
+                read(stdout.parent, interrupted=True)
+            rejected = observer_input.read_incident_projection(state, run["run_id"])
+            assert rejected["completeness"] == "incomplete" and not rejected["workflow_digest"]
+            assert "seen" not in rejected["skill_digests"].get(path, {})
+            return
+        assert read(stdout.parent, interrupted=True) == {canonical_sha256({})}
+    check()
+    if failure == "before-init":
+        assert _sealed_stdout(state, original)[1] == b""
+    if failure in (None, "exit", "before-init"):
+        _reject_edited_transcript(state, run, original)
+    if failure:
+        audit = (state.root / "runs" / f"{original}.mcp-native.jsonl").read_bytes()
+        assert b"tools/list" in audit
+        assert (b"tools/call" in audit) == (failure != "before-init")
+        run = engine.retry_failed_run(state, run["run_id"])
+        assert run["status"] == ("awaiting_acceptance" if failure == "manual" else "completed"), run["node_states"]
+        assert len(calls) == 2 and calls[1] == mandatory
+        assert check()["completeness"] == "verified"
+        if failure == "manual":
+            return
+        if failure in ("exit", "before-init"):
+            _reject_edited_transcript(state, run, original)
+    scope = state.root / "runs" / f"{original}.scope.json"
+    raw = scope.read_bytes()
+    scope.write_bytes(raw + b" ")
+    with pytest.raises(ValueError, match="scope|Scope"):
+        observer_input.read_incident_projection(state, run["run_id"])
+    scope.write_bytes(raw)
+    audit = state.root / "runs" / f"{original}.mcp-native.jsonl"
+    audit.write_bytes(audit.read_bytes().replace(b"{", b"{ ", 1))
+    with pytest.raises(ValueError, match="audit|receipt"):
+        observer_input.read_incident_projection(state, run["run_id"])
+
+
+@requires_task_mcp
+@pytest.mark.usefixtures("source_task_mcp", "supported_headless_preflight")
+@pytest.mark.parametrize("action", ["complete", "stop", "abandon"])
+def test_workspace_index_reads_survive_external_wait_and_resume(tmp_path, monkeypatch, action):
+    from fixtures.autopilot_support import trial_review, workspace_reply
+
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+    from ergora.autopilot import external_ops
+
+    state, repo = State(tmp_path / "state"), tmp_path / "repo"
+    init_git_repo(repo, {"model.py": "VALUE = 0\n"}, message="Baseline")
+    projects.create(state, "demo", repo)
+    versions = {name: skills.import_bundle(state, "demo", _write_skill(tmp_path / name, name))["digest"]
+                for name in ("seen", "unseen")}
+    config = {"project": "demo", "workflow": "training-optimization-loop", "workspace_dir": str(repo),
+              "goal": "Reduce latency", "budget": {"max_rounds": 1},
+              "routing": {"backend": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh",
+                          "allow_provider_switch": True, "backend_reason": "Local CLI fixture"}}
+    baseline = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    writers = []
+
+    def command(self, request):
+        reply = {"summary": "Plan", "artifacts": {"response": "Test candidate"}}
+        if request.role == "implementer":
+            assert request.mode == "workspace-task-mcp"
+            writers.append(request)
+            if len(writers) == 1:
+                (repo / "model.py").write_text("VALUE = 1\n")
+                subprocess.run(["git", "commit", "-qam", "Trial"], cwd=repo, check=True)
+                wait = {"provider": "slurm", "external_handle": "job-42", "summary": "Queued"}
+                reply = {"summary": "Wait", "artifacts": {"response": json.dumps({"external_wait": wait})}}
+            else:
+                assert check()["completeness"] == "incomplete"
+                reply = {"summary": "Measured", "artifacts": {"response": "Benchmark complete"}}
+        elif request.role != "experiment-planner":
+            candidate = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            reply = {"summary": "Approved", "decision": "approve", **trial_review(candidate, baseline, delta="+12%")}
+        argv, stdin = workspace_reply(request, reply)
+        if request.role == "implementer" and len(writers) == 1:
+            argv[4] = json.dumps([{"path": f"definitions/shared-skills/seen/{versions['seen']}/SKILL.md"}])
+        argv[2] = argv[2].replace("'structured_output': reply}}",
+                                  "'structured_output': reply, 'usage': {'input_tokens': 100, 'output_tokens': 20, 'total_tokens': 120}}}")
+        return argv, stdin
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    paused = engine.start_run(state, raw_config=config)
+    assert paused["status"] == "waiting_external", paused["node_states"]
+    run_id = paused["run_id"]
+
+    def check():
+        projection = observer_input.read_incident_projection(state, run_id)
+        path = "root/execute"
+        assert projection["skill_digests"].get(path, {}).get("seen") == versions["seen"], str(projection)
+        assert projection["indexed_skills_unread"][path] == {"unseen": versions["unseen"]}
+        return projection
+
+    assert check()["status"] == "waiting_external"
+    original = paused["in_flight"]["agent_run_id"]
+    op = external_ops.operation_for_attempt(state, run_id, original)
+    if action == "stop":
+        resumed = engine.stop_run(state, run_id)
+    else:
+        external_ops.resolve_external_operation(state, op["op_id"], action=action, note="Operator resolution")
+        resumed = engine.advance_run(state, run_id)
+    if action != "complete":
+        assert resumed["status"] == "stopped" and len(writers) == 1
+        projection = check()
+        assert projection["completeness"] == "incomplete"
+        assert any(c["attempt"] == original and c["status"] == "missing_receipt" for c in projection["captures"])
+        return
+    assert len(writers) == 2 and resumed["status"] == "awaiting_acceptance", resumed["node_states"]
+    completed = engine.decide_run(state, run_id, action="approve")
+    assert completed["status"] == "completed"
+    assert check()["completeness"] == "verified"
+    _reject_edited_transcript(state, completed, original)
+
+
+def test_interrupted_native_transcript_requires_intact_complete_lines(tmp_path):
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+
+    stdout = tmp_path / "stdout.txt"
+    stdout.write_bytes(b'{"event":')
+    read = AntigravityBackend.native_read_output_digests
+    assert read(tmp_path, interrupted=True) == frozenset()
+    opening = b'{"event":"init","conversation_id":"original"}\n'
+    stdout.write_bytes(opening + b'{"event":')
+    with pytest.raises(ValueError, match="native read transcript"):
+        read(tmp_path)
+    stdout.write_bytes(opening + b'broken\n{"event":')
+    with pytest.raises(ValueError, match="native read transcript"):
+        read(tmp_path, interrupted=True)
+    stdout.write_bytes(opening + b'{"event":"step_update","conversation_id":"foreign"}\n{"event":')
+    with pytest.raises(ValueError, match="unknown conversation"):
+        read(tmp_path, interrupted=True)

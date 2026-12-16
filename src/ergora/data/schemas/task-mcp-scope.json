@@ -120,6 +120,7 @@
   "$defs": {
     "digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
     "definitionSource": {
+      "dependentRequired": {"indexed_skill": ["optional_reference"]},
       "type": "object", "additionalProperties": false,
       "required": ["instance", "definition", "resource_id", "path", "uri"],
       "properties": {
@@ -137,6 +138,7 @@
         "resource_id": {"type": "string", "maxLength": 64},
         "path": {"type": "string", "maxLength": 512},
         "uri": {"type": "string", "maxLength": 1100},
+        "indexed_skill": {"const": true},
         "optional_reference": {"const": true}
       }
     },

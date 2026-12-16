@@ -14,6 +14,7 @@ from contextlib import ExitStack, suppress
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
+from ergora.agents.backend_adapters import headless
 from ergora.agents.backend_adapters.base import (
     Invocation,
     ProviderMetrics,
@@ -24,7 +25,6 @@ from ergora.agents.backend_adapters.base import (
     token,
     unique_model,
 )
-from ergora.agents.backend_adapters.headless import HeadlessCliBackend, check_headless_cwd, headless_turn, read_events
 from ergora.agents.backend_adapters.quota import has_diagnostic_payload, iter_json_lines, read_bounded_tail
 from ergora.agents.git_proxy import GIT_STORE_AUTH_ENV, GIT_STORE_SOCKET_ENV, GitObjectProxyServer
 from ergora.configuration import catalog as components
@@ -1143,7 +1143,7 @@ class ReadonlyToolAudit:
         return None
 
 
-class AntigravityBackend(HeadlessCliBackend):
+class AntigravityBackend(headless.HeadlessCliBackend):
     default_executable = "agy"
     invocation_modes = ("native", "text-only", "task-mcp", "workspace-task-mcp")
     guidance = ("Sign in interactively with agy before a headless call.",
@@ -1164,7 +1164,7 @@ class AntigravityBackend(HeadlessCliBackend):
                 raise ValueError("Antigravity telemetry init lacks conversation_id")
             model = unique_model((fields(events[0].get("init")).get("model"),)) if events else None
             return ProviderMetrics(model)
-        opening, terminal = headless_turn(events, "event", "init", "result")
+        opening, terminal = headless.headless_turn(events, "event", "init", "result")
         result = fields(terminal.get("result"))
         if not opening.get("conversation_id") or result.get("conversation_id") != opening["conversation_id"]:
             raise ValueError("Antigravity telemetry belongs to an unknown conversation")
@@ -1224,8 +1224,7 @@ class AntigravityBackend(HeadlessCliBackend):
 
     @staticmethod
     def _check_event_conversation(event: dict, identity: str) -> None:
-        top_cid = event.get("conversation_id")
-        if top_cid is not None and top_cid != identity:
+        if (top_cid := event.get("conversation_id")) is not None and top_cid != identity:
             raise ValueError("Antigravity event belongs to an unknown conversation")
         if event.get("event") == "step_update":
             step = event.get("step_update")
@@ -1234,35 +1233,32 @@ class AntigravityBackend(HeadlessCliBackend):
                 raise ValueError("Antigravity step_update belongs to an unknown conversation")
 
     @classmethod
-    def native_read_output_digests(cls, output: Path) -> frozenset[str]:
+    def native_read_output_digests(cls, output: Path, *, interrupted: bool = False,
+                                   expected_sha256: str | None = None) -> frozenset[str]:
         """Collect canonical digests of intact DONE mcp_ergora_task_read outputs from stdout.txt."""
         try:
-            raw = read_regular_bytes(output / "stdout.txt", max_bytes=_AGY_MAX_TRANSCRIPT_BYTES, reject_symlink_ancestors=True)
-            events = list(provider_events(raw))
+            events = headless.transcript_events(output, _AGY_MAX_TRANSCRIPT_BYTES, interrupted=interrupted, expected_sha256=expected_sha256)
         except (OSError, ValueError, RecursionError) as error:
             raise ValueError("Antigravity native read transcript is missing or invalid") from error
-        opening, terminal = headless_turn(events, "event", "init", "result")
+        if interrupted and not any(e.get("event") in ("init", "result") for e in events):
+            return frozenset()
+        opening, terminal = headless.headless_turn(events, "event", "init", "result", interrupted=interrupted)
         identity = opening.get("conversation_id")
         result = terminal.get("result")
-        if (not isinstance(identity, str) or not identity or not isinstance(result, dict)
-                or result.get("conversation_id") != identity or result.get("status") != "SUCCESS"):
+        if (not isinstance(identity, str) or not identity
+                or (terminal and (not isinstance(result, dict) or result.get("conversation_id") != identity))
+                or (not interrupted and (not isinstance(result, dict) or result.get("status") != "SUCCESS"))):
             raise ValueError("Antigravity transcript lacks a valid completed conversation")
-        digests: set[str] = set()
-        in_turn = False
         for event in events:
             cls._check_event_conversation(event, identity)
-            if event is opening:
-                in_turn = True
-            elif event is terminal:
-                in_turn = False
-            elif in_turn and (digest := cls._intact_read_output_digest(event)):
-                digests.add(digest)
-        return frozenset(digests)
+        turn = events[events.index(opening) + 1:events.index(terminal) if terminal else None]
+        return frozenset(digest for event in turn if (digest := cls._intact_read_output_digest(event)))
 
-    def delivered_task_mcp_read_digests(self, output: Path, scope: dict) -> frozenset[str] | None:
+    def delivered_task_mcp_read_digests(self, output: Path, scope: dict, *, interrupted: bool = False,
+                                        expected_sha256: str | None = None) -> frozenset[str] | None:
         if "max_response_bytes" not in scope:
             return None
-        return self.native_read_output_digests(output)
+        return self.native_read_output_digests(output, interrupted=interrupted, expected_sha256=expected_sha256)
 
     def task_prompt_framing_bytes(self, mode: str, tools: list[str]) -> int:
         notice = _workspace_task_notice if mode == "workspace-task-mcp" else _task_notice
@@ -1636,12 +1632,12 @@ class AntigravityBackend(HeadlessCliBackend):
             _cleanup_readonly_scratch(request)
         elif request.mode == "workspace-task-mcp" and not cleanup_workspace_scratch_dir(request.protocol, request.cwd):
             raise ValueError("Antigravity workspace scratch HOME cleanup is unconfirmed")
-        events = list(read_events(output))
-        opening, terminal = headless_turn(events, "event", "init", "result")
+        events = list(headless.read_events(output))
+        opening, terminal = headless.headless_turn(events, "event", "init", "result")
         init = opening.get("init")
         if not isinstance(init, dict):
             raise ValueError("Antigravity did not report invocation settings")
-        check_headless_cwd(init.get("cwd"), request.cwd)
+        headless.check_headless_cwd(init.get("cwd"), request.cwd)
         if request.mode == "task-mcp" and init.get("agent") != _AGY_TASK_AGENT:
             raise ValueError("Antigravity task-mcp did not report the isolated primary agent")
         result = terminal.get("result")

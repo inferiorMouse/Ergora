@@ -3,7 +3,19 @@
 from pathlib import Path
 from typing import TypedDict
 
-from ergora.autopilot import _admission, _agent_receipts, _receipts, _resolution_signals, _rounds, _scheduler, _store
+from ergora.agents import run_delivery
+from ergora.autopilot import (
+    _admission,
+    _agent_receipts,
+    _events,
+    _provenance,
+    _receipts,
+    _resolution_signals,
+    _rounds,
+    _scheduler,
+    _store,
+    external_ops,
+)
 from ergora.autopilot.workspace import identity, seal
 from ergora.definitions import graph_contracts, workflows
 from ergora.improvement import lessons
@@ -24,6 +36,7 @@ class IncidentProjection(TypedDict):
     completeness: str
     workflow_digest: str | None
     skill_digests: dict
+    indexed_skills_unread: dict
     execution_authorized: bool
 
 
@@ -40,6 +53,18 @@ def _capture(directory, run, path, node, round_number):
     return result["status"]
 
 
+def _capture_expected(run, leaves, path, node):
+    if node.get("workspace_receipt") or node.get("workspace_artifact"):
+        return True
+    # Suspended and actively executing writers seal their captures only at settlement.
+    if node.get("status") in ("dispatched", external_ops.WAITING) and any(
+        entry["agent_run_id"] == node["last_run_id"] and entry["node"] == path
+        for entry in _store.active_in_flight_list(run)
+    ):
+        return False
+    return path in leaves and identity.workspace_authorized(run.get("config", {}), leaves[path])
+
+
 def _inventory(directory, run, projection):
     seen = set()
     leaves = {leaf["path"]: leaf for leaf in run.get("leaves", [])}
@@ -53,8 +78,7 @@ def _inventory(directory, run, projection):
                     "status": node.get("status"), "prompt_bytes": node.get("prompt_bytes"),
                     "input_digest": node.get("last_input_digest"), "output_sha256": node.get("output_sha256")}
             projection["attempts"].append(item)
-            if (node.get("workspace_receipt") or node.get("workspace_artifact")
-                    or (path in leaves and identity.workspace_authorized(run.get("config", {}), leaves[path]))):
+            if _capture_expected(run, leaves, path, node):
                 status = _capture(directory, run, path, node, item["round"])
                 capture = {"node": path, "attempt": attempt, "round": item["round"], "status": status}
                 if status == "verified":
@@ -88,6 +112,70 @@ def _settlements(run, receipts):
                                             "review_sha256", "verdict", "evidence_incomplete") if key in record}
 
 
+def _project_index_reads(result, index, receipts):
+    by_leaf = {}
+    for receipt in receipts.values():
+        if reads := receipt.get("optional_references_read"):
+            # An empty file or a read exactly at EOF produces an audit record but exposes no content.
+            by_leaf.setdefault(receipt["node"], set()).update(uri for uri, info in reads.items() if info["read_bytes"] > 0)
+    unread = {}
+    for path, items in index.items():
+        for item in items:
+            prefix = item["uri_prefix"]
+            read = any(uri.startswith(prefix + "/") for uri in by_leaf.get(path, ()))
+            target = result["skill_digests"] if read else unread
+            target.setdefault(path, {})[item["name"]] = item["digest"]
+    result["indexed_skills_unread"] = unread
+
+
+def raw_events(directory: Path, run: dict) -> list[dict]:
+    events = []
+    size = 0
+    for seq, event in enumerate(_events._iter_events(directory), 1):
+        if (type(event.get("seq")) is not int or event["seq"] != seq or event.get("run_id") != run["run_id"]
+                or not isinstance(event.get("details"), dict) or "_truncated" in event["details"]
+                or not event.get("timestamp")):
+            raise ValueError(f"Incomplete, truncated or foreign raw event at sequence {seq}")
+        size += len(assets.canonical_json_bytes(event))
+        if size > 8 * 1024 * 1024:
+            raise ValueError("Complete raw event stream exceeds observer capacity")
+        events.append(event)
+    _provenance.verify_decision_history(run, events)
+    return events
+
+
+def _interrupted_reads(state, run, dispatch, event):
+    if event == "leaf_failed":
+        return run_delivery.verified_failed_reads(state, run["project"], run["run_id"], dispatch)
+    verified = run_delivery.verify_task_mcp_receipt(
+        state, run["project"], dispatch["agent_run_id"], input_digest=dispatch["input_digest"],
+        parent_run_id=run["run_id"], instance=dispatch["node"], dispatch_round=dispatch["round"],
+        grant_sha256=dispatch.get("grant_sha256"),
+    )
+    return verified["coverage"].get("optional_references_read", {})
+
+
+def interrupted_reads(state, run, events):
+    """Authenticate individual reads independently of the lesson's token and coverage requirements."""
+    index = run["admission"].get("project_skill_index", {})
+    dispatched, reads = {}, {}
+    for event in events:
+        row = event["details"]
+        path, attempt = row.get("node"), row.get("agent_run_id")
+        if path not in index or not attempt:
+            continue
+        if event["event"] == "leaf_dispatched":
+            dispatched[attempt] = row
+        elif event["event"] in ("leaf_failed", "external_wait_recorded"):
+            dispatch = dispatched.pop(attempt)
+            if dispatch["node"] != path or dispatch["round"] != row["round"]:
+                raise ValueError("Failed Skill read differs from its dispatch")
+            if dispatch["mode"] in ("task-mcp", "workspace-task-mcp"):
+                optional = _interrupted_reads(state, run, dispatch, event["event"])
+                reads[attempt] = {"node": path, "optional_references_read": optional}
+    return reads
+
+
 def _verify_attempts(state, run, leaves, result, completed):
     if completed is None:
         receipts = {attempt: _receipts.verify_leaf(state, view, leaf).receipt
@@ -103,8 +191,7 @@ def _verify_attempts(state, run, leaves, result, completed):
             item["verified"] = True
             if receipt.get("result_relpath"):
                 item["result_sha256"] = receipt["result_sha256"]
-    if receipts and all(item.get("verified") for item in result["attempts"]):
-        result["completeness"] = "verified"
+    return receipts
 
 
 def _project(state, directory, run, completed=None):
@@ -112,7 +199,7 @@ def _project(state, directory, run, completed=None):
         "run_id": run["run_id"], "status": run["status"], "project": run["project"],
         "fencing_epoch": run["fencing_epoch"], "execution_authorized": False,
         "attempts": [], "settlements": [], "captures": [], "completeness": "incomplete",
-        "workflow_digest": None, "skill_digests": {},
+        "workflow_digest": None, "skill_digests": {}, "indexed_skills_unread": {},
     }
     _inventory(directory, run, result)
     try:
@@ -122,11 +209,18 @@ def _project(state, directory, run, completed=None):
         result["workflow_digest"] = checked["manifest"]["root"]["digest"]
         result["skill_digests"] = {
             path: {item["skill_id"]: item["tree_digest"] for item in items}
-            for path, items in checked["composition"].get("leaf_skills", {}).items()
+            for path, items in _admission.leaf_skill_bindings(checked).items()
         }
-        if any(item["status"] != "verified" for item in result["captures"]):
-            return result
-        _verify_attempts(state, run, leaves, result, completed)
+        index = _admission.project_skill_index(checked)
+        _project_index_reads(result, index, {})
+        verified = _verify_attempts(state, run, leaves, result, completed)
+        if index:
+            events = completed["events"] if completed is not None else raw_events(directory, run)
+            verified.update(interrupted_reads(state, run, events))
+            _project_index_reads(result, index, verified)
+        if (result["attempts"] and all(item.get("verified") for item in result["attempts"])
+                and all(item["status"] == "verified" for item in result["captures"])):
+            result["completeness"] = "verified"
     except _INVALID:
         if completed is not None:
             raise
@@ -154,15 +248,15 @@ def read(state, run_id, project, verify_completed, verify_failure) -> IncidentPr
         result = _project(local, directory, run, completed)
     else:
         result = project_non_completed_incident(local, directory, run)
-        if run["status"] == "failed" and all(c["status"] == "verified" for c in result["captures"]):
+        if (run["status"] == "failed" and result["workflow_digest"]
+                and all(c["status"] == "verified" for c in result["captures"])):
             try:
                 _, signals = verify_failure(local, directory, run)
-                if result["workflow_digest"]:
-                    verified = {signal["attempt"] for signal in signals}
-                    for item in result["attempts"]:
-                        if item["attempt"] in verified:
-                            item["verified"] = True
-                    result["completeness"] = "verified"
+                verified = {signal["attempt"] for signal in signals}
+                for item in result["attempts"]:
+                    if item["attempt"] in verified:
+                        item["verified"] = True
+                result["completeness"] = "verified"
             except _INVALID:
                 result["completeness"] = "incomplete"
     if _store.load_run_projection(local, run_id)[1]["fencing_epoch"] != run["fencing_epoch"]:

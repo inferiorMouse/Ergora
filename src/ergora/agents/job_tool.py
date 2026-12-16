@@ -14,9 +14,8 @@ from dataclasses import asdict, replace
 from functools import partial
 from pathlib import Path
 
-from ergora.agents import job_gpu
+from ergora.agents import _job_controls, job_gpu
 from ergora.graph.kernel import WorkflowTool
-from ergora.runtime import landlock
 from ergora.runtime.isolation import probe_blackbox_isolation
 from ergora.runtime.jobs import JobHandle, JobSpec, get_job_runner
 from ergora.runtime.jobs.contract import BLACKBOX_KIND, DeclaredOutput, JobPreparationStopped, resource_name
@@ -471,6 +470,7 @@ def _terminal(state, identity, runner, folder, handle, observation):
         terminal["timeout_source"] = read_raw(folder / "timeout-source", 64).decode("ascii")
     if observation.state == "cancelled" and _cancel_cause(folder, handle) == "deadline":
         terminal["timeout_source"] = "deadline"
+    terminal.update(_job_controls.failure(folder, intent, terminal))
     if observation.state == "succeeded":
         artifacts = runner.fetch_artifacts(handle)
         result = {"handle": asdict(handle), "observation": asdict(observation), "artifacts": {}}
@@ -510,29 +510,7 @@ def _execution_controls(intent, handle, raw):
             raise ValueError("Kubernetes Job lacks its Pod execution receipt")
         return {"effective_isolation": "kubernetes", "confinement_enforced": True,
                 "verifier_sha256": verified_image_digest(decode_record(raw), handle, intent["image"], list(intent["command"]))}
-    if raw is None:
-        raise ValueError("Local Job lacks its execution controls receipt")
-    controls = decode_record(raw)
-    mode = controls.get("effective_isolation")
-    if "verifier_sha256" not in controls or "confinement_enforced" not in controls:
-        raise ValueError("Incomplete local Job controls")
-    if mode == "landlock":
-        abi, mask = controls.get("abi_version"), controls.get("handled_access_fs")
-        if type(abi) is not int or abi < 3 or type(mask) is not int or mask < 0 or not mask & landlock.FS_TRUNCATE:
-            raise ValueError("Local Job requires Landlock ABI 3 with truncation control")
-    permitted = {"landlock", "bwrap"}
-    if intent.get("isolation") == "landlock":
-        permitted = {"landlock"}
-    elif intent.get("isolation") == "isolated_env" and intent.get("trusted_host_command") is True:
-        permitted = {"isolated_env"}
-    enforced = mode != "isolated_env"
-    if mode not in permitted or controls["confinement_enforced"] is not enforced:
-        raise ValueError("Local Job execution differs from its isolation grant")
-    expected_device = "CUDA_VISIBLE_DEVICES" if intent.get("gpu_count") else "host"
-    if controls.get("network_isolated") is not (mode == "bwrap") or controls.get("device_control") != expected_device:
-        raise ValueError("Local Job network or device controls differ from its execution profile")
-    return {key: controls[key] for key in ("effective_isolation", "confinement_enforced", "verifier_sha256",
-                                           "network_isolated", "device_control")}
+    return _job_controls.local(intent, raw)
 
 
 def _verify_execution_controls(folder, intent, handle, output):
@@ -550,11 +528,6 @@ def _verify_execution_controls(folder, intent, handle, output):
     if hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError(f"Original Job {name} receipt changed")
     controls = _execution_controls(intent, handle, raw)
-    # Original local outputs projected only the isolation and verifier. Always
-    # authenticate and validate the complete raw controls before comparing them.
-    details = {"network_isolated", "device_control"}
-    if "qualified_cpu_profile" not in intent and details.isdisjoint(output):
-        controls = {key: value for key, value in controls.items() if key not in details}
     if any(key not in output or output[key] != value for key, value in controls.items()):
         raise ValueError("Recorded Job execution differs from its original provider receipt")
 
@@ -630,7 +603,7 @@ def observe(state, identity, request) -> dict:
                 return {"native_status": "unknown"}
         except (OSError, KeyError, ValueError):
             return {"native_status": "unknown"}
-    answer: dict = {"native_status": terminal["status"]}
+    answer: dict = {"native_status": terminal["status"], **_job_controls.reopen(folder, identity["intent"], terminal)}
     if terminal.get("timeout_source"):
         answer["timeout_source"] = terminal["timeout_source"]
     if terminal["status"] == "succeeded":

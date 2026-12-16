@@ -227,7 +227,8 @@ class AgentBackend(ABC):
         """Return the serialized Task MCP tool response limit for this backend, if bounded."""
         return None
 
-    def delivered_task_mcp_read_digests(self, output: Path, scope: dict) -> frozenset[str] | None:
+    def delivered_task_mcp_read_digests(self, output: Path, scope: dict, *, interrupted: bool = False,
+                                        expected_sha256: str | None = None) -> frozenset[str] | None:
         """Return intact native Task MCP read output digests when delivery must be cross-checked."""
         return None
 

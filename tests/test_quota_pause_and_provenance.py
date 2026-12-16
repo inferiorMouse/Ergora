@@ -481,6 +481,39 @@ class TestQuotaPauseAndFallbackDecisions:
             "fallback_reason": None,
         }]
 
+    @pytest.mark.parametrize("change", ["drop", "extend"])
+    def test_quota_fallback_requires_admitted_allowlist(self, tmp_path, change):
+        state, _ = _make_git_project(tmp_path)
+        workflow = _install_plan_review_workflow(state, tmp_path)
+        config = {**_base_config("demo", workflow), "routing": {"allowed_backends": [" codex ", "codex"]}}
+        calls = []
+
+        def runner(req):
+            calls.append(req["leaf"]["path"])
+            if calls[-1] == "root/plan":
+                return {"status": "succeeded", "result": {"summary": "Plan ready"}}
+            return _quota_failure_doc()
+
+        paused = engine.start_run(state, raw_config=config, options=StartOptions(leaf_runner=runner))
+        assert paused["status"] == "awaiting_decision"
+        assert paused["config"]["routing"]["allowed_backends"] == ["codex"]
+        options = DecisionOptions(expected_decision_id=paused["pending_decision"]["decision_id"],
+                                  fallback_backend="claude-code", leaf_runner=runner)
+        with pytest.raises(ValueError, match=r"claude-code blocked by routing\.allowed_backends"):
+            engine.decide_run(state, paused["run_id"], "retry", options)
+
+        def tamper(document):
+            routing = document["config"]["routing"]
+            if change == "drop":
+                del routing["allowed_backends"]
+            else:
+                routing["allowed_backends"].append("claude-code")
+
+        persistence.mutate_run(state, paused["run_id"], tamper)
+        with pytest.raises(ValueError, match="leaf bindings differ from the original admission"):
+            engine.decide_run(state, paused["run_id"], "retry", options)
+        assert calls == ["root/plan", "root/review"]
+
     def test_quota_pause_approved_fallback_backend_and_immutability(self, tmp_path: Path) -> None:
         state, _ = _make_git_project(tmp_path, "fallback-ok")
         workflow = _install_plan_review_workflow(

@@ -22,6 +22,10 @@ def _check_project_name(name: str) -> None:
         raise ValueError("The ergora- prefix is reserved for bundled Skills")
 
 
+def project_selector(name: str, digest: str) -> str:
+    return f"project:{name}@{digest}"
+
+
 def parse_leaf_selector(selector: object) -> tuple[str, str | None]:
     """Return the loading name and, for a project Skill, its required tree digest."""
     if isinstance(selector, str):
@@ -90,6 +94,23 @@ def metadata(directory: Path) -> dict:
     return meta
 
 
+def _activation(frontmatter: dict) -> dict:
+    activation = frontmatter.get("activation", "index")
+    if activation not in ("index", "eager", "manual"):
+        raise ValueError("Skill activation must be index, eager or manual")
+    scope = frontmatter.get("applies_to", {})
+    if not isinstance(scope, dict) or scope.keys() - {"workflows", "roles", "leaves"}:
+        raise ValueError("Skill applies_to must be a mapping with only workflows, roles or leaves")
+    normalized = {}
+    for key, items in scope.items():
+        if not isinstance(items, list) or not items or not all(isinstance(i, str) and i.strip() for i in items):
+            raise ValueError(f"Skill applies_to.{key} requires a non-empty list of non-empty strings")
+        normalized[key] = list(dict.fromkeys(i.strip() for i in items))
+    if activation == "eager" and not normalized:
+        raise ValueError("Skill activation eager requires a non-empty applies_to mapping")
+    return {"activation": activation, **({"applies_to": normalized} if normalized else {})}
+
+
 def parse_metadata(text: str) -> dict:
     """Read the same Agent Skills metadata before or after directory publication."""
     text = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
@@ -102,7 +123,11 @@ def parse_metadata(text: str) -> dict:
     description = frontmatter.get("description")
     if not _valid_name(name) or not isinstance(description, str) or not 1 <= len(description) <= 1024:
         raise ValueError("Agent Skills requires a lowercase kebab name (1–64) and description (1–1024)")
-    result: dict = {"name": name, "description": description}
+    supported = {"name", "description", "license", "compatibility", "metadata", "allowed-tools",
+                 "optional_references", "activation", "applies_to"}
+    if unknown := frontmatter.keys() - supported:
+        raise ValueError(f"Unknown Skill frontmatter keys: {sorted(unknown)}")
+    result: dict = {"name": name, "description": description, **_activation(frontmatter)}
     if "optional_references" in frontmatter:
         optional_refs = _valid_optional_references(frontmatter["optional_references"])
         if optional_refs:
@@ -113,7 +138,19 @@ def parse_metadata(text: str) -> dict:
 def versions(state: State, project_id: str, *, heads_only: bool = False) -> dict:
     state.project(project_id)
     with state.connect() as db:
-        active = [dict(row) for row in db.execute("SELECT * FROM skill_heads WHERE project=?", (project_id,))]
+        rows = db.execute("""
+            SELECT h.*, v.document, (SELECT document FROM skill_events
+                WHERE project=h.project AND name=h.name ORDER BY rowid DESC LIMIT 1) AS latest
+            FROM skill_heads h JOIN skill_versions v ON v.project=h.project AND v.digest=h.digest
+            WHERE h.project=? ORDER BY h.name
+        """, (project_id,))
+        active = []
+        for row in rows:
+            head = dict(row)
+            version = json.loads(head.pop("document"))
+            head.update(active=json.loads(head.pop("latest") or "{}").get("action") != "deactivate",
+                        activation=version.get("activation", "index"), description=version["description"], applies_to=version.get("applies_to", {}))
+            active.append(head)
         if heads_only:
             return {"active": active}
         return {"versions": [json.loads(row[0]) for row in db.execute(
@@ -121,6 +158,44 @@ def versions(state: State, project_id: str, *, heads_only: bool = False) -> dict
                 "active": active,
                 "history": [json.loads(row[0]) for row in db.execute(
                     "SELECT document FROM skill_events WHERE project=? ORDER BY rowid DESC", (project_id,))]}
+
+
+def _set_active(state: State, project_id: str, name: str, event: dict, expected_revision: int | None) -> dict:
+    state.project(project_id)
+    if event["reason"] is None:
+        event["reason"] = f"Operator {event['action']}d project skill"
+    if not event["reason"].strip():
+        raise ValueError("A reason is required to change Skill activation")
+    with state.transaction() as db:
+        head = db.execute("SELECT digest,revision FROM skill_heads WHERE project=? AND name=?", (project_id, name)).fetchone()
+        if head is None:
+            raise ValueError(f"Unknown project Skill: {name}")
+        if expected_revision is not None and head["revision"] != expected_revision:
+            raise ValueError("Active skill changed; reload the current revision")
+        revision = head["revision"] + 1
+        event.update({"from": head["digest"], "to": head["digest"], "revision": revision, "at": now()})
+        db.execute("UPDATE skill_heads SET revision=? WHERE project=? AND name=?", (revision, project_id, name))
+        db.execute("INSERT INTO skill_events VALUES (?, ?, ?)", (project_id, name, json.dumps(event)))
+    return event
+
+
+def deactivate(state: State, project_id: str, name: str, reason: str | None = None,
+               *, expected_revision: int | None = None) -> dict:
+    return _set_active(state, project_id, name, {"action": "deactivate", "reason": reason}, expected_revision)
+
+
+def activate(state: State, project_id: str, name: str, reason: str | None = None,
+             *, expected_revision: int | None = None) -> dict:
+    return _set_active(state, project_id, name, {"action": "activate", "reason": reason}, expected_revision)
+
+
+def import_hint(version: dict) -> str:
+    name, project = version["name"], version["project"]
+    if version.get("activation") == "manual":
+        return f"Manual only. Use --leaf-skill PATH={project_selector(name, version['digest'])}"
+    scope = "Matching leaves" if version.get("applies_to") else "General non-review workflows"
+    return (f"{scope} when active. To opt out, run ergora project skill deactivate {project} {name} "
+            "or use --no-project-skills for one run")
 
 
 def get(state: State, project_id: str, digest: str) -> dict:

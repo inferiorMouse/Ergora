@@ -564,6 +564,8 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict) -> VerifiedLeafReceip
         except (OSError, ValueError) as error:
             raise ReceiptVerificationError(path, str(error)) from error
         scope = {key: verified[key] for key in ("grant_sha256", "scope_sha256")}
+        if reads := verified["coverage"].get("optional_references_read"):
+            scope["optional_references_read"] = reads
     binding = observed["run"].get("binding") or {}
     provenance = _verify_leaf_provenance(run_dir, run, path, binding, dispatch_round)
     receipt = {

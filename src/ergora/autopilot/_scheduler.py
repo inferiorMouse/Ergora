@@ -24,6 +24,7 @@ from ergora.autopilot import (
     _feedback,
     _grants,
     _invocation,
+    _isolation_hints,
     _outcomes,
     _pauses,
     _preverify,
@@ -158,6 +159,7 @@ def _apply_observed_leaf_result(
     leaf_path: str,
     outcome: LeafOutcome,
 ) -> None:
+    _isolation_hints.record(run["admission"], leaf_path, outcome.isolation_warning)
     nstate = run["node_states"][leaf_path]
     if outcome.workspace_receipt is not None:
         nstate.update(workspace_receipt=outcome.workspace_receipt, workspace_artifact=outcome.workspace_artifact,
@@ -168,8 +170,7 @@ def _apply_observed_leaf_result(
             nstate["workspace_round"]["interrupted_head"] = outcome.workspace_receipt["round_end_head"]
     nstate.pop("external_wait", None)
     if outcome.status == "succeeded":
-        nstate["status"] = "completed"
-        nstate["completed_round"] = run["round"]
+        nstate.update(status="completed", completed_round=run["round"])
         nstate["summary"] = outcome.summary
         nstate["response_excerpt"] = outcome.response_excerpt
         nstate["verdict"] = outcome.verdict
